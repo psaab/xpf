@@ -64,6 +64,16 @@
 # split is recorded, not papered over with a dead v6 (see
 # target-services.sh).
 #
+# THE LAN v6 RETURN ROUTE IS DECLARED HERE TOO (#19016). tcp and udp ROUTE
+# the LAN v6 block instead of SNATing it (docs/incus-tcp-udp-plan.md section
+# 2.4.2), so this host sees the LAN host's real source and must send replies
+# back via the firewall's VLAN-80 v6 address. The env names both
+# (LAN_ROUTED_PREFIX6 via WAN_GW80_6); loss SNATs v6 and leaves the prefix
+# empty. On udp the route was a hand `ip -6 route add`: the 2026-11-05 host
+# reboot dropped it, replies followed the RA default to the lab router, and
+# every v6 cell failed while the firewall was fine. `up` now writes it as
+# xpf-target-return-route.service, and removes that unit where v6 is SNATed.
+#
 # WHY A VF AND NOT A BRIDGE. The firewall's own WAN interface is an SR-IOV VF
 # on the same PF, UNTAGGED — the firewall does the VLAN 50/80 tagging itself
 # (`reth0.80`). A VF tagged 80 by the hypervisor lands on the same L2 as
@@ -107,6 +117,11 @@ TARGET_ALIAS_V4="${TARGET_ALIAS_V4-172.16.80.202}"
 # #19022: who serves iperf3 5200-5211 on this target, declared per cluster
 # (cluster-env.sh; tcp/udp env files set `socket`). See the header.
 MOUSE_TARGET_IPERF_PROVIDER="${MOUSE_TARGET_IPERF_PROVIDER:-units}"
+# #19016: the LAN v6 return route, from the env (cluster-env.sh). Empty or
+# unset LAN_ROUTED_PREFIX6 means the cluster SNATs v6: no route.
+LAN_ROUTED_PREFIX6="${LAN_ROUTED_PREFIX6:-}"
+WAN_GW80_6="${WAN_GW80_6:-}"
+RETURN_ROUTE_UNIT="xpf-target-return-route.service"
 
 IPERF_PORTS=(5200 5201 5202 5203 5204 5205 5206 5207 5208 5209 5210 5211)
 
@@ -127,6 +142,8 @@ Environment: MOUSE_TARGET_NAME MOUSE_TARGET_V4 MOUSE_TARGET_V6
              MOUSE_TARGET_IPERF_PROVIDER=units|socket (default units; who
              serves 5200-5211: mouse-iperf3 units, or the target's own
              iperf3@<port>.socket units, which \`up\` only verifies)
+             LAN_ROUTED_PREFIX6 WAN_GW80_6 (#19016: the LAN v6 return
+             route on clusters that route v6; empty prefix = none)
              MOUSE_TARGET_CLAIM_PROBE=skip (skip the #18576 claim probe;
              use only when no control address can answer, and say why;
              recorded in mouse-addr.service and shown by \`status\`)
@@ -311,6 +328,35 @@ socket_restore_hint() {
     printf '%s' "A socket-provider target serves 5200-5211 through the iperf3 package's iperf3@<port>.socket units, which no script in this repo provisions (hand-provisioned lab state). Restore them with: incus exec ${ref} -- sh -c 'apt-get install -y iperf3 && for p in \$(seq 5200 5211); do systemctl enable --now iperf3@\$p.socket; done'. If this target is meant to run mouse-iperf3 units instead, declare MOUSE_TARGET_IPERF_PROVIDER=units in its cluster env file, not as a one-shot override (#19022)"
 }
 
+# return_route6_spec: "<LAN_ROUTED_PREFIX6> via <WAN_GW80_6>" when this host
+# must carry the LAN v6 return route (#19016), else nothing. Only a VLAN-80
+# host takes it: WAN_GW80_6 is on-link there and nowhere else (the VLAN-50
+# DMZ prober reuses this script). A prefix with no next hop is refused rather
+# than silently skipped, since that is exactly the dead-v6 shape.
+return_route6_spec() {
+    [[ "$MOUSE_TARGET_VLAN" == 80 && -n "$LAN_ROUTED_PREFIX6" ]] || return 0
+    if [[ -z "$WAN_GW80_6" ]]; then
+        echo "REFUSE: LAN_ROUTED_PREFIX6=${LAN_ROUTED_PREFIX6} is set but WAN_GW80_6 (the firewall's VLAN-80 v6 next hop) is empty (#19016)" >&2
+        return 1
+    fi
+    # Reject newlines, whitespace, or invalid IPv6 syntax before heredoc
+    # interpolation into a systemd unit file.
+    local pfx_re='^[0-9A-Fa-f:]+/([0-9]{1,3})$'
+    local gw_re='^[0-9A-Fa-f:]+$'
+    if [[ "$LAN_ROUTED_PREFIX6" == *$'\n'* || "$LAN_ROUTED_PREFIX6" != *:* \
+          || ! "$LAN_ROUTED_PREFIX6" =~ $pfx_re ]] \
+       || (( 10#${BASH_REMATCH[1]} > 128 )); then
+        echo "REFUSE: invalid LAN_ROUTED_PREFIX6='${LAN_ROUTED_PREFIX6}' (want IPv6 CIDR <addr>/<0..128>, no whitespace/newlines) (#19016)" >&2
+        return 1
+    fi
+    if [[ "$WAN_GW80_6" == *$'\n'* || "$WAN_GW80_6" != *:* \
+          || ! "$WAN_GW80_6" =~ $gw_re ]]; then
+        echo "REFUSE: invalid WAN_GW80_6='${WAN_GW80_6}' (want bare IPv6 address with no /prefixlen, whitespace, or newlines) (#19016)" >&2
+        return 1
+    fi
+    printf '%s via %s\n' "$LAN_ROUTED_PREFIX6" "$WAN_GW80_6"
+}
+
 # claim_skip_markers: the "# claim-probe: SKIPPED ..." lines of the
 # installed mouse-addr.service, if any (#18576).
 claim_skip_markers() {
@@ -354,7 +400,10 @@ socket_unit_precheck() {
 }
 
 do_up() {
-    local echo_source_hash echo_installed_hash echo_content_changed=false presence
+    local echo_source_hash echo_installed_hash echo_content_changed=false presence route6
+    # #19016: validate the return-route spec BEFORE any target inspection or
+    # mutation (matches #19022's "refuse before ANY change" contract).
+    route6="$(return_route6_spec)" || return 1
     # #19022: decide existence ONCE; an unreadable answer refuses instead of
     # falling through. Then, under `socket`, refuse before ANY change while
     # a mouse-iperf3 unit is enabled or active (a new instance has none).
@@ -443,6 +492,40 @@ ExecStart=/sbin/ip link set eth0 up
 WantedBy=multi-user.target
 UNIT"
 
+    if [[ -n "$route6" ]]; then
+        echo "installing the LAN v6 return route unit (${route6})"
+        # #19016: if an existing unit is already installed, stop it BEFORE
+        # overwriting so its old ExecStop removes any previous
+        # LAN_ROUTED_PREFIX6 route (e.g. on a prefix change). `up` holds the
+        # cluster lock, so the brief gap before restart below meets no gate
+        # traffic.
+        inc exec "$ref" -- sh -c "if [ -f /etc/systemd/system/${RETURN_ROUTE_UNIT} ]; then systemctl stop ${RETURN_ROUTE_UNIT} || true; fi"
+        # After mouse-addr: the next hop is on-link only once eth0 is up and
+        # carries its VLAN-80 v6 address. Avoid network-online.target so a
+        # wedged systemd-networkd never stalls boot for 120s. `replace` is
+        # idempotent, so a netplan copy of the same route (tcp) is harmless.
+        inc exec "$ref" -- sh -c "cat > /etc/systemd/system/${RETURN_ROUTE_UNIT} <<'UNIT'
+[Unit]
+Description=#19016 route the cluster's LAN v6 block back via the firewall's VLAN-80 address
+After=mouse-addr.service network.target
+Wants=mouse-addr.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/ip -6 route replace ${route6} dev eth0
+ExecStop=-/sbin/ip -6 route del ${route6} dev eth0
+
+[Install]
+WantedBy=multi-user.target
+UNIT" || return 1
+    else
+        # v6 is SNATed here (loss) or this is not a VLAN-80 host: no return
+        # route. Remove a unit a previous env left behind (fail closed if
+        # disable/removal fails so a stale route unit cannot linger silently).
+        inc exec "$ref" -- sh -c "if [ -f /etc/systemd/system/${RETURN_ROUTE_UNIT} ]; then systemctl disable --now ${RETURN_ROUTE_UNIT} && rm -f /etc/systemd/system/${RETURN_ROUTE_UNIT}; fi" || return 1
+    fi
+
     echo_source_hash="$(sha256sum "${SCRIPT_DIR}/mouse-target-echo.py")" || return 1
     echo_source_hash="${echo_source_hash%% *}"
     echo_installed_hash="$(inc exec "$ref" -- sha256sum /usr/local/bin/mouse-echo.py 2>/dev/null || true)"
@@ -483,7 +566,7 @@ WantedBy=multi-user.target
 UNIT"
     fi
 
-    inc exec "$ref" -- systemctl daemon-reload
+    inc exec "$ref" -- systemctl daemon-reload || return 1
     inc exec "$ref" -- systemctl enable --now mouse-addr.service >/dev/null 2>&1
     inc exec "$ref" -- systemctl enable mouse-echo.service >/dev/null 2>&1
     if [[ "$echo_content_changed" == true ]]; then
@@ -502,6 +585,15 @@ UNIT"
     # idempotent and never removes an address, so the restart is safe on a
     # live target.
     inc exec "$ref" -- systemctl restart mouse-addr.service >/dev/null 2>&1 || return 1
+    if [[ -n "$route6" ]]; then
+        # Restart, not `enable --now`: a RemainAfterExit oneshot that already
+        # ran would not re-run, so a changed prefix or next hop would wait for
+        # a reboot (the mouse-addr lesson above). `up` holds the cluster lock,
+        # so the stop/start gap meets no gate traffic. Keep stderr visible on
+        # failure.
+        inc exec "$ref" -- systemctl enable "$RETURN_ROUTE_UNIT" >/dev/null || return 1
+        inc exec "$ref" -- systemctl restart "$RETURN_ROUTE_UNIT" >/dev/null || return 1
+    fi
     case "$MOUSE_TARGET_IPERF_PROVIDER" in
         units)
             for p in "${IPERF_PORTS[@]}"; do
@@ -543,6 +635,21 @@ do_status() {
         else
             echo "alias:    ${TARGET_ALIAS_V4} MISSING — run '${0##*/} up' to re-pin it (mouse-addr.service, #16213)"
         fi
+    fi
+    # #19016: the LAN v6 return route must be PRESENT, not merely configured.
+    local route6 route6_err
+    if route6="$(return_route6_spec 2>&1)"; then
+        if [[ -n "$route6" ]]; then
+            if inc exec "$ref" -- ip -6 route show "${route6%% *}" 2>/dev/null \
+                | grep -qF "via ${route6##* } dev eth0"; then
+                echo "return6:  ${route6} present (${RETURN_ROUTE_UNIT}, #19016)"
+            else
+                echo "return6:  ${route6} MISSING — run '${0##*/} up' (${RETURN_ROUTE_UNIT}, #19016)"
+            fi
+        fi
+    else
+        route6_err="$(tr '\n' ' ' <<<"$route6")"
+        echo "return6:  INVALID — ${route6_err} (#19016)"
     fi
     # #19022: report the DECLARED provider and, per port, whether a listener
     # exists on the target's v4 address. No ownership is inferred.

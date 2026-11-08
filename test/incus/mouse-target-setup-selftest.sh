@@ -106,6 +106,10 @@ case "$1" in
           *) printf '%s\n' "$STUB_UNIT_STATE" ;;
         esac
         exit 0 ;;
+      *"ip -6 route show"*)
+        # #19016: the target's installed LAN v6 return route, staged per case.
+        [[ -n "${STUB_ROUTE6:-}" ]] && echo "$STUB_ROUTE6"
+        exit 0 ;;
       *systemctl*is-active*) echo active; exit 0 ;;
       *) exit 0 ;;
     esac ;;
@@ -130,6 +134,33 @@ run_up() { # run_up [ENV=VAL ...] -> prints the recorded unit payload; rc in ${T
     # The unit payload crosses as ONE multi-line argv (heredoc in sh -c);
     # the stub log holds it whole — extract from its header to the UNIT end.
     awk '/cat > \/etc\/systemd\/system\/mouse-addr\.service/{f=1} f{print} f&&/^UNIT/{exit}' "$elog"
+}
+route_unit_of() { # the recorded return-route unit payload, if any (#19016)
+    awk '/cat > \/etc\/systemd\/system\/xpf-target-return-route\.service/{f=1} f{print} f&&/^UNIT/{exit}' "${TMP}/exec.log"
+}
+# route_unit_ordered <target-ref> <unit-payload>: verifies #19016 unit
+# dependencies and stop -> write -> daemon-reload -> enable/restart-after-
+# mouse-addr ordering ON THE TARGET (exec.log.ref excludes with-cluster.sh's
+# firewall VM execs).
+route_unit_ordered() {
+    local tref="$1" unit="$2" stop_line write_line reload_line enable_line restart_line addr_line
+    stop_line="$(grep -nF "${tref} :: sh -c if [ -f /etc/systemd/system/xpf-target-return-route.service ]; then systemctl stop xpf-target-return-route.service" "${TMP}/exec.log.ref" | head -1 | cut -d: -f1)"
+    write_line="$(grep -nF "${tref} :: sh -c cat > /etc/systemd/system/xpf-target-return-route.service <<" "${TMP}/exec.log.ref" | head -1 | cut -d: -f1)"
+    reload_line="$(grep -nF "${tref} :: systemctl daemon-reload" "${TMP}/exec.log.ref" | tail -1 | cut -d: -f1)"
+    enable_line="$(grep -nF "${tref} :: systemctl enable xpf-target-return-route.service" "${TMP}/exec.log.ref" | head -1 | cut -d: -f1)"
+    restart_line="$(grep -nF "${tref} :: systemctl restart xpf-target-return-route.service" "${TMP}/exec.log.ref" | head -1 | cut -d: -f1)"
+    addr_line="$(grep -nF "${tref} :: systemctl restart mouse-addr.service" "${TMP}/exec.log.ref" | head -1 | cut -d: -f1)"
+    [[ -n "$unit" \
+       && "$unit" == *"After=mouse-addr.service network.target"* \
+       && "$unit" == *"Wants=mouse-addr.service"* \
+       && "$unit" != *"network-online.target"* \
+       && -n "$stop_line" && -n "$write_line" && -n "$reload_line" \
+       && -n "$enable_line" && -n "$restart_line" && -n "$addr_line" \
+       && "$stop_line" -lt "$write_line" \
+       && "$write_line" -lt "$reload_line" \
+       && "$reload_line" -lt "$enable_line" \
+       && "$reload_line" -lt "$restart_line" \
+       && "$addr_line" -lt "$restart_line" ]]
 }
 
 # --- 1. loss shape: pinned .201 + declarative .202 alias, no ::200 -------
@@ -584,14 +615,19 @@ else
                 for p in 5206 5207 5208 5209 5210; do echo "$p loaded disabled inactive"; done
                 echo "5211 loaded disabled failed")"
     run_ns "$(specs_for 6,:: "${ALL_IPERF[@]}")" up "${TCP_ENV[@]}" STUB_UNIT_STATE="$UNITS_7D"
+    unit_7d="$(route_unit_of)"
     if [[ "$(<"${TMP}/rc")" == 0 && "$(iperf_counts)" == "0 0 0" ]] && ! template_written \
             && ! grep -q 'mouse-iperf3@' <(grep -E '^systemctl ' "${TMP}/exec.log") \
             && grep -q 'iperf3 provider socket: all 12 ports have a listener on 172.16.80.210; no mouse-iperf3 unit installed or changed' "${TMP}/up.out" \
             && grep -q 'iperf3:   provider socket; 12 / 12 per-class ports have a listener on 172.16.80.210' "${TMP}/up.out" \
-            && ! grep -q 'mouse-iperf3 units enabled or running under' "${TMP}/up.out"; then
-        pass "provider socket, all 12 listening, our units absent, stood down or disabled+failed (5211): proceeds untouched, status lists none"
+            && ! grep -q 'mouse-iperf3 units enabled or running under' "${TMP}/up.out" \
+            && [[ "$unit_7d" == *"ExecStart=/sbin/ip -6 route replace 2001:559:8585:aa00::/56 via 2001:559:8585:80::a dev eth0"* ]] \
+            && route_unit_ordered "tcp:xpf-tcp-target" "$unit_7d"; then
+        pass "provider socket, all 12 listening, our units absent, stood down or disabled+failed (5211): proceeds untouched, status lists none, and #19016 return route is installed/reloaded/restarted"
     else
-        fail "#19022: provider socket, all listening: rc=$(<"${TMP}/rc") enable/disable/reset = $(iperf_counts) (want 0, 0 0 0); output:
+        fail "#19022/#19016: provider socket, all listening: rc=$(<"${TMP}/rc") enable/disable/reset = $(iperf_counts) (want 0, 0 0 0 + return-route unit); route unit:
+${unit_7d:-<missing>}
+output:
 $(<"${TMP}/up.out")"
     fi
     # 7e. socket, three ports not reachable on .210: 5203 has no listener
@@ -712,6 +748,174 @@ else
 $(cat "${TMP}/echo.log" 2>/dev/null)"
     fi
 fi
+
+# --- 9. the LAN v6 return route follows the cluster's v6 NAT mode (#19016) -
+# tcp and udp ROUTE the LAN v6 block (no v6 source-nat rule), so the VLAN-80
+# target sees the LAN host's real source and must send replies back via the
+# firewall's reth0.80 v6 address. loss SNATs v6 (rule snat6) and needs none.
+# On udp that route was a hand `ip -6 route add`; the 2026-11-05 host reboot
+# dropped it, the replies went to the lab router, and every v6 cell on udp
+# failed for three days while the firewall was fine.
+# The EXPECTATION is read from each env's CLUSTER_CONF (the firewall config
+# is the source of truth for "routed or SNATed" and for the next hop), never
+# from the env values the script itself uses: an env that disagrees with its
+# firewall config fails here as well.
+conf_v6_facts() { # <conf> -> "snat6=<0|1> snat4=<0|1> gw80=<addr> lan64=<addr>"
+    python3 -I - "$1" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+rule = r"match\s*\{\s*source-address\s+(%s)\s*;\s*\}\s*then\s*\{\s*source-nat\b"
+snat6 = re.findall(rule % r"[0-9A-Fa-f]*:[0-9A-Fa-f:]*/\d+", s)
+snat4 = re.findall(rule % r"\d+\.\d+\.\d+\.\d+/\d+", s)
+gw = re.search(r"\breth0\s*\{.*?\bunit 80\s*\{.*?family inet6\s*\{\s*address\s+([0-9A-Fa-f:]+)/64;", s, re.S)
+lan = re.search(r"\breth1\s*\{.*?\bunit 0\s*\{.*?family inet6\s*\{\s*address\s+([0-9A-Fa-f:]+)/64;", s, re.S)
+print("snat6=%d snat4=%d gw80=%s lan64=%s" % (bool(snat6), bool(snat4),
+      gw.group(1) if gw else "", lan.group(1) if lan else ""))
+PY
+}
+# route_matches_conf <unit-payload> <gw80> <lan64>: the unit's one route line
+# goes via the conf's reth0.80 v6 address and covers the conf's LAN /64.
+route_matches_conf() {
+    python3 -I - "$1" "$2" "$3" <<'PY'
+import ipaddress, re, sys
+unit, gw, lan = sys.argv[1:4]
+routes = re.findall(r"^ExecStart=/sbin/ip -6 route replace (\S+) via (\S+) dev eth0$", unit, re.M)
+if len(routes) != 1:
+    sys.exit("want exactly one ExecStart route line, got %d" % len(routes))
+pfx, via = routes[0]
+net = ipaddress.ip_network(pfx)
+if ipaddress.ip_address(via) != ipaddress.ip_address(gw):
+    sys.exit("next hop %s is not the conf's reth0.80 v6 address %s" % (via, gw))
+if ipaddress.ip_address(lan) not in net or net.prefixlen > 64:
+    sys.exit("prefix %s does not cover the conf's LAN %s/64" % (pfx, lan))
+PY
+}
+for envf in loss tcp udp; do
+    env_path="test/incus/${envf}-userspace-cluster.env"
+    conf="$(env BPFRX_CLUSTER_ENV="$env_path" bash -c 'source "$1/cluster-env.sh" >/dev/null 2>&1; printf %s "$CLUSTER_CONF"' _ "$SCRIPT_DIR")"
+    facts="$(conf_v6_facts "$conf")"
+    # Positive control: the parser must see each conf's v4 SNAT rule, its
+    # reth0.80 v6 address and its LAN v6 /64, or "no v6 SNAT" proves nothing.
+    if [[ "$facts" != *"snat4=1"* || "$facts" == *"gw80= "* || "$facts" == *"lan64=" ]]; then
+        fail "#19016: ${envf}: conf parser blind on ${conf} (${facts})"
+        continue
+    fi
+    gw80="$(sed -n 's/.*gw80=\([^ ]*\).*/\1/p' <<<"$facts")"
+    lan64="$(sed -n 's/.*lan64=\([^ ]*\).*/\1/p' <<<"$facts")"
+    # #19022: tcp/udp default to provider=socket, whose listener scan needs
+    # real netns listeners (§7d); override the provider here so each real
+    # env's v6 return-route contract is tested hermetically without netns.
+    run_up BPFRX_CLUSTER_ENV="$env_path" MOUSE_TARGET_IPERF_PROVIDER=units > /dev/null
+    rc="$(<"${TMP}/rc")"
+    unit="$(route_unit_of)"
+    if [[ "$facts" == *"snat6=1"* ]]; then
+        # v6 SNATed: no return route anywhere, and a stale unit is removed fail-closed.
+        if [[ "$rc" == 0 && -z "$unit" ]] && ! grep -q 'ip -6 route replace' "${TMP}/exec.log" \
+           && grep -qF 'systemctl disable --now xpf-target-return-route.service && rm -f /etc/systemd/system/xpf-target-return-route.service' "${TMP}/exec.log"; then
+            pass "${envf} SNATs v6: no LAN v6 return route, and a stale unit is removed fail-closed"
+        else
+            fail "#19016: ${envf} SNATs v6 (${conf##*/}) but up emitted a return route or did not fail-closed remove a stale unit (rc=${rc}):
+${unit}
+$(grep -E 'route|xpf-target-return-route' "${TMP}/exec.log")"
+        fi
+    else
+        why="$(route_matches_conf "$unit" "$gw80" "$lan64" 2>&1)"
+        if [[ "$rc" == 0 && -n "$unit" && -z "$why" ]] && route_unit_ordered "${envf}:xpf-${envf}-target" "$unit"; then
+            pass "${envf} routes v6: up stops old unit, installs (no network-online.target), daemon-reloads, enables and restarts the LAN v6 return route via ${gw80}"
+        else
+            fail "#19016: ${envf} routes v6 (no v6 source-nat in ${conf##*/}) but up did not persist/order the LAN v6 return route via ${gw80} covering ${lan64}/64 (rc=${rc}; ${why:-route line ok}):
+${unit:-<no xpf-target-return-route.service written>}"
+        fi
+    fi
+done
+# Invalid/missing return-route specs are refused BEFORE ANY target incus/exec
+# call (neither info/init/config/start/apt-get nor unit writes).
+refuse_route6_case() { # <label> <want-grep> [ENV=VAL ...]
+    local label="$1" pat="$2"; shift 2
+    run_up "$@" MOUSE_TARGET_VLAN=80 MOUSE_TARGET_V4=172.16.80.201 \
+        MOUSE_TARGET_V6=2001:559:8585:80::201 > /dev/null
+    if [[ "$(<"${TMP}/rc")" != 0 ]] && grep -q "$pat" "${TMP}/up.out" \
+       && ! grep -q 'xpf-mouse-target' "${TMP}/incus.log" \
+       && ! grep -q '^loss:xpf-mouse-target :: ' "${TMP}/exec.log.ref"; then
+        pass "$label"
+    else
+        fail "#19016: ${label} was not refused before any target incus/exec call (rc=$(<"${TMP}/rc")); incus.log:
+$(<"${TMP}/incus.log")
+exec.log.ref:
+$(<"${TMP}/exec.log.ref")
+output:
+$(<"${TMP}/up.out")"
+    fi
+}
+refuse_route6_case \
+    "a routed env without WAN_GW80_6 is refused before any target incus/exec call" \
+    'REFUSE: LAN_ROUTED_PREFIX6' \
+    LAN_ROUTED_PREFIX6=2001:db8:aa00::/56 WAN_GW80_6=
+refuse_route6_case \
+    "a CIDR /64 typo on WAN_GW80_6 is refused before any target incus/exec call" \
+    'REFUSE: invalid WAN_GW80_6' \
+    LAN_ROUTED_PREFIX6=2001:db8:aa00::/56 WAN_GW80_6=2001:559:8585:80::b/64
+refuse_route6_case \
+    "newline injection in LAN_ROUTED_PREFIX6 is refused before any target incus/exec call" \
+    'REFUSE: invalid LAN_ROUTED_PREFIX6' \
+    LAN_ROUTED_PREFIX6=$'2001:db8:aa00::/56\nExecStart=/bin/evil' WAN_GW80_6=2001:559:8585:80::b
+refuse_route6_case \
+    "newline injection in WAN_GW80_6 is refused before any target incus/exec call" \
+    'REFUSE: invalid WAN_GW80_6' \
+    LAN_ROUTED_PREFIX6=2001:db8:aa00::/56 WAN_GW80_6=$'2001:559:8585:80::b\nExecStart=/bin/evil'
+refuse_route6_case \
+    "whitespace injection in WAN_GW80_6 is refused before any target incus/exec call" \
+    'REFUSE: invalid WAN_GW80_6' \
+    LAN_ROUTED_PREFIX6=2001:db8:aa00::/56 WAN_GW80_6='2001:559:8585:80::b dev eth1'
+refuse_route6_case \
+    "prefixlen > 128 in LAN_ROUTED_PREFIX6 is refused before any target incus/exec call" \
+    'REFUSE: invalid LAN_ROUTED_PREFIX6' \
+    LAN_ROUTED_PREFIX6=2001:db8:aa00::/129 WAN_GW80_6=2001:559:8585:80::b
+# The VLAN-50 DMZ prober (same script) never takes the VLAN-80 return route.
+run_up BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env MOUSE_TARGET_VLAN=50 \
+    MOUSE_TARGET_NAME=xpf-zone-matrix-dmz MOUSE_TARGET_V4=172.16.50.212 \
+    MOUSE_TARGET_V6=2001:559:8585:50::212 MOUSE_TARGET_IPERF_PROVIDER=units > /dev/null
+[[ "$(<"${TMP}/rc")" == 0 && -z "$(route_unit_of)" ]] \
+    && pass "the VLAN-50 DMZ prober gets no VLAN-80 return route" \
+    || fail "#19016: the VLAN-50 prober was given the VLAN-80 return route (rc=$(<"${TMP}/rc")):
+$(route_unit_of)"
+# status reports the route as present or MISSING, rejects wrong nexthop/dev
+# (including ::b1 substring), and surfaces invalid specs instead of hiding them.
+st="$(run_status BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env \
+    STUB_ROUTE6="2001:559:8585:ba00::/56 via 2001:559:8585:80::b dev eth0 metric 1024 pref medium")"
+st_missing="$(run_status BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env)"
+[[ "$st" == *"return6:  2001:559:8585:ba00::/56 via 2001:559:8585:80::b present"* \
+   && "$st_missing" == *"return6:  2001:559:8585:ba00::/56 via 2001:559:8585:80::b MISSING"* ]] \
+    && pass "status reports the LAN v6 return route present / MISSING" \
+    || fail "#19016: status does not report the LAN v6 return route state:
+${st}
+---
+${st_missing}"
+st_b1="$(run_status BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env \
+    STUB_ROUTE6="2001:559:8585:ba00::/56 via 2001:559:8585:80::b1 dev eth0 metric 1024 pref medium")"
+st_dev="$(run_status BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env \
+    STUB_ROUTE6="2001:559:8585:ba00::/56 via 2001:559:8585:80::b dev eth1 metric 1024 pref medium")"
+[[ "$st_b1" == *"return6:  2001:559:8585:ba00::/56 via 2001:559:8585:80::b MISSING"* \
+   && "$st_dev" == *"return6:  2001:559:8585:ba00::/56 via 2001:559:8585:80::b MISSING"* ]] \
+    && pass "status rejects ::b1 substring nexthop and non-eth0 device as MISSING" \
+    || fail "#19016: status matched wrong nexthop or dev as present:
+${st_b1}
+---
+${st_dev}"
+st_inv="$(run_status LAN_ROUTED_PREFIX6=2001:db8:aa00::/56 WAN_GW80_6= MOUSE_TARGET_VLAN=80)"
+st_cidr="$(run_status LAN_ROUTED_PREFIX6=2001:db8:aa00::/56 WAN_GW80_6=2001:559:8585:80::b/64 MOUSE_TARGET_VLAN=80)"
+[[ "$st_inv" == *"return6:  INVALID — REFUSE: LAN_ROUTED_PREFIX6"* \
+   && "$st_cidr" == *"return6:  INVALID — REFUSE: invalid WAN_GW80_6"* ]] \
+    && pass "status surfaces invalid return-route specs instead of hiding them" \
+    || fail "#19016: status hid invalid return-route spec:
+${st_inv}
+---
+${st_cidr}"
+st="$(run_status BPFRX_CLUSTER_ENV=test/incus/loss-userspace-cluster.env)"
+[[ "$st" != *"return6:"* ]] \
+    && pass "status prints no return-route line where v6 is SNATed" \
+    || fail "#19016: status reports a return route on loss:
+${st}"
 
 if [[ $fails -eq 0 ]]; then
     echo "mouse-target-setup selftest: all checks passed"

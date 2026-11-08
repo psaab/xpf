@@ -77,8 +77,8 @@ eq "loss IPERF_TARGET6"    "$(resolve IPERF_TARGET6)"    "2001:559:8585:80::200"
 # more. tcp/udp held .10/.11 (octet - 200) until a live ARP probe showed both
 # addresses held by non-xpf devices on the shared segment; they moved to
 # .42/.43, so the gateway octet is pinned per cluster in the spec.
-for spec in "tcp 10.0.62 210 xpf-tcp-target 42" "udp 10.0.63 211 xpf-udp-target 43"; do
-	read -r cname lanpfx octet tname wan50 <<<"$spec"
+for spec in "tcp 10.0.62 210 xpf-tcp-target 42 a aa00" "udp 10.0.63 211 xpf-udp-target 43 b ba00"; do
+	read -r cname lanpfx octet tname wan50 gw6hex lan6hex <<<"$spec"
 	envfile="BPFRX_CLUSTER_ENV=test/incus/${cname}-userspace-cluster.env"
 	eq "${cname} LAN_PREFIX4"   "$(resolve LAN_PREFIX4 "$envfile")"   "${lanpfx}.0/24"
 	eq "${cname} DMZ_ADDR"      "$(resolve DMZ_ADDR "$envfile")"      "172.16.50.$((octet + 1))"
@@ -96,6 +96,8 @@ for spec in "tcp 10.0.62 210 xpf-tcp-target 42" "udp 10.0.63 211 xpf-udp-target 
 	eq "${cname} DMZ_GW4"       "$(resolve DMZ_GW4 "$envfile")"       "172.16.50.${wan50}"
 	eq "${cname} WAN_VIP4"      "$(resolve WAN_VIP4 "$envfile")"      "172.16.50.${wan50}"
 	eq "${cname} WAN_GW80_4"    "$(resolve WAN_GW80_4 "$envfile")"    "172.16.80.$((octet - 200))"
+	eq "${cname} WAN_GW80_6"    "$(resolve WAN_GW80_6 "$envfile")"    "2001:559:8585:80::${gw6hex}"
+	eq "${cname} LAN_ROUTED_PREFIX6" "$(resolve LAN_ROUTED_PREFIX6 "$envfile")" "2001:559:8585:${lan6hex}::/56"
 	eq "${cname} IPERF_TARGET6" "$(resolve IPERF_TARGET6 "$envfile")" "2001:559:8585:80::${octet}"
 done
 # Loss derivation must reproduce the historical literals exactly. The DMZ
@@ -112,6 +114,8 @@ eq "loss INCUS_REMOTE"    "$(resolve INCUS_REMOTE)"    "loss"
 eq "loss DMZ_TARGET_PF"   "$(resolve DMZ_TARGET_PF)"   "mlx0"
 eq "loss DMZ_GW4"         "$(resolve DMZ_GW4)"         "172.16.50.8"
 eq "loss WAN_GW80_4"      "$(resolve WAN_GW80_4)"      "172.16.80.8"
+eq "loss WAN_GW80_6"      "$(resolve WAN_GW80_6)"      ""
+eq "loss LAN_ROUTED_PREFIX6" "$(resolve LAN_ROUTED_PREFIX6)" ""
 eq "loss WAN_VIP4" "$(resolve WAN_VIP4)" "172.16.50.8"
 eq "loss DMZ_TARGET_VLAN" "$(resolve DMZ_TARGET_VLAN)" "50"
 # The loss env pins its DMZ prober with ${VAR:-...}, so a caller override
@@ -252,6 +256,14 @@ for mode in shell child; do
 	# served by mouse-iperf3 units), and loss's `units` not into tcp.
 	eq "tcp then loss (${mode}) MOUSE_TARGET_IPERF_PROVIDER" "$(seq_resolve "$mode" MOUSE_TARGET_IPERF_PROVIDER "$TCP_ENV" "$LOSS_ENV")" "units"
 	eq "loss then tcp (${mode}) MOUSE_TARGET_IPERF_PROVIDER" "$(seq_resolve "$mode" MOUSE_TARGET_IPERF_PROVIDER "$LOSS_ENV" "$TCP_ENV")" "socket"
+	# #19016: tcp's LAN v6 return route must never leak into loss (SNATed v6),
+	# and switching between routed clusters must switch both vars cleanly.
+	eq "tcp then loss (${mode}) WAN_GW80_6"         "$(seq_resolve "$mode" WAN_GW80_6 "$TCP_ENV" "$LOSS_ENV")"         ""
+	eq "tcp then loss (${mode}) LAN_ROUTED_PREFIX6" "$(seq_resolve "$mode" LAN_ROUTED_PREFIX6 "$TCP_ENV" "$LOSS_ENV")" ""
+	eq "loss then tcp (${mode}) WAN_GW80_6"         "$(seq_resolve "$mode" WAN_GW80_6 "$LOSS_ENV" "$TCP_ENV")"         "2001:559:8585:80::a"
+	eq "loss then tcp (${mode}) LAN_ROUTED_PREFIX6" "$(seq_resolve "$mode" LAN_ROUTED_PREFIX6 "$LOSS_ENV" "$TCP_ENV")" "2001:559:8585:aa00::/56"
+	eq "tcp then udp (${mode}) WAN_GW80_6"          "$(seq_resolve "$mode" WAN_GW80_6 "$TCP_ENV" "$UDP_ENV")"          "2001:559:8585:80::b"
+	eq "tcp then udp (${mode}) LAN_ROUTED_PREFIX6"  "$(seq_resolve "$mode" LAN_ROUTED_PREFIX6 "$TCP_ENV" "$UDP_ENV")"  "2001:559:8585:ba00::/56"
 done
 # loss-only names (and arrays) must not stay set when tcp is loaded next:
 # Group12 would judge tcp in split mode against loss's external box.
