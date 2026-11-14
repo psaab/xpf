@@ -227,16 +227,24 @@
 #   below the census (147 vs 146, then 141 vs 140) with no live unbanked site
 #   left. The floor is raised by that one: priv-absent 140 -> 141, total
 #   654 -> 655.
-total        = 655
+# #19110 adds five sites in pkg/dataplane/xdp_stale_link_release_19110_test.go,
+# the real-kernel stale-link and upper-device cells. Four are priv-absent: the
+# three memlock guards and the euid check. One is other: no writable bpffs.
+# They skip only in an unprivileged run. The privileged leg (make
+# test-memlock-guards, where XPF_REQUIRE_MEMLOCK_GUARDS=1) runs them, checks
+# that each registered name ran, and turns the euid and bpffs skips into
+# failures. Banking these 5 on top of #19104 moves total 655 -> 660,
+# priv-absent 141 -> 145, other 495 -> 496.
+total        = 660
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
 # the gap, it swaps which subjects go unexamined.
-priv-absent  = 141
+priv-absent  = 145
 priv-present = 18
 
 # Everything else: environment-, tool- and fixture-gated skips.
-other        = 495
+other        = 496
 
 # Skips this census counted but could NOT classify: `t.SkipNow()` (no message
 # by construction) and non-literal messages. Deliberately a REPORTED bucket
