@@ -227,20 +227,20 @@
 #   below the census (147 vs 146, then 141 vs 140) with no live unbanked site
 #   left. The floor is raised by that one: priv-absent 140 -> 141, total
 #   654 -> 655.
-# #19110 adds six sites in pkg/dataplane/xdp_stale_link_release_19110_test.go,
-# the real-kernel stale-link and upper-device cells. Five are priv-absent: the
-# four memlock guards and the euid check. One is other: no writable bpffs.
+# #19110 adds seven sites in pkg/dataplane/xdp_stale_link_release_19110_test.go,
+# the real-kernel stale-link and upper-device cells. Six are priv-absent: the
+# five memlock guards and the euid check. One is other: no writable bpffs.
 # They skip only in an unprivileged run. The privileged leg (make
 # test-memlock-guards, where XPF_REQUIRE_MEMLOCK_GUARDS=1) runs them, checks
 # that each registered name ran, and turns the euid and bpffs skips into
-# failures. Banking these 6 on top of #19104 moves total 655 -> 661,
-# priv-absent 141 -> 146, other 495 -> 496.
-total        = 661
+# failures. Banking these 7 on top of #19104 moves total 655 -> 662,
+# priv-absent 141 -> 147, other 495 -> 496.
+total        = 662
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
 # the gap, it swaps which subjects go unexamined.
-priv-absent  = 146
+priv-absent  = 147
 priv-present = 18
 
 # Everything else: environment-, tool- and fixture-gated skips.
