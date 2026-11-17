@@ -10,6 +10,10 @@
 # Exits 0 with "ALL n CASES PASS" or non-zero naming the failed case.
 set -euo pipefail
 
+# #19165: do not inherit an enclosing with-cluster.sh cell's wrapper targets,
+# or the probe would bypass this selftest's mock cluster-env.sh.
+unset XPF_CLUSTER_WRAPPER_TARGETS
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 T=$(mktemp -d /tmp/xpf-build-id-selftest.XXXXXX)
 trap 'rm -rf "$T"' EXIT
