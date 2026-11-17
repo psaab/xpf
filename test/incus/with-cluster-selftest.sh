@@ -18,6 +18,9 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 cat >"$T/bin/incus" <<'STUB'
 #!/usr/bin/env bash
+# #19165: when INCUS_CALL_LOG is set, record every call (which instance the
+# wrapper's own guard and probe touched).
+[[ -n "${INCUS_CALL_LOG:-}" ]] && printf '%s\n' "$*" >>"$INCUS_CALL_LOG"
 if [[ "$1" == list ]]; then
 	if [[ "${2:-}" == *: ]]; then name="${3:-}"; else name="${2#*:}"; fi
 	printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
@@ -245,5 +248,133 @@ ok "XPF_CLUSTER_APT_QUIET=1 passes when quiet and VOIDs (rc=2) before running ce
 ' || fail "(l) nested reentrant XPF_CLUSTER_APT_QUIET=1 check failed (rc=$?)"
 [[ ! -f "$XPF_CLUSTER_OWNER" ]] || fail "(l) outer cell did not clean owner on exit"
 ok "nested reentrant cell enforces XPF_CLUSTER_APT_QUIET=1 (passes quiet, VOIDs rc=2 when busy)"
+
+# ── #19165: the wrapper's OWN targets come from the held lock's cluster.
+#    wc_cell <tag> <lock-cluster> [VAR=val ...] -- <cmd...>: one cell under
+#    that cluster's canonical lock name in $T/<tag>, with the build probe ON
+#    and every incus call logged to $T/<tag>/incus.log; prints the status.
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+UDP_ENV="${REPO_ROOT}/test/incus/udp-userspace-cluster.env"
+LOSS_ENV="${REPO_ROOT}/test/incus/loss-userspace-cluster.env"
+LOSS_LEGACY_ENV="${REPO_ROOT}/test/incus/loss-cluster.env"
+wc_cell() {
+	local tag=$1 cl=$2 sfx=; shift 2
+	[[ "$cl" == loss ]] || sfx="-$cl"
+	local -a opts=() vars=()
+	while [[ $# -gt 0 && "$1" != -- ]]; do
+		if [[ "$1" == -u ]]; then opts+=("$1" "$2"); shift 2; else vars+=("$1"); shift; fi
+	done
+	shift
+	mkdir -p "$T/$tag/xpf-cluster-state"
+	set +e
+	env "${opts[@]}" XPF_CLUSTER_LOCK="$T/$tag/xpf-cluster${sfx}.lock" XPF_CLUSTER_OWNER="$T/$tag/xpf-cluster${sfx}.owner" \
+		XPF_CLUSTER_EPOCH="$T/$tag/xpf-cluster-state/epoch${sfx}" XPF_CLUSTER_BUILD_PROBE=1 INCUS_CALL_LOG="$T/$tag/incus.log" \
+		"${vars[@]}" "$WC" "case-$tag" -- "$@" >"$T/$tag.out" 2>&1
+	echo $?
+	set -e
+}
+# wrapper_touched <tag>: the instances the wrapper's own guard and build probe
+# addressed (the command below touches none).
+wrapper_touched() { sed -E 's/(loss|tcp|udp): /\1:/g' "$T/$1/incus.log" 2>/dev/null | grep -oE '(loss|tcp|udp):[a-z0-9-]+|xpf-fw[01]' | sort -u | tr '\n' ' '; }
+# (m) the INCIDENT: a udp lock tuple with BPFRX_CLUSTER_ENV unset. The guard
+#     and probe now act on udp only, and the command gets the udp env file.
+rc=$(wc_cell m udp -u BPFRX_CLUSTER_ENV -- bash -c 'printf "%s\n" "$BPFRX_CLUSTER_ENV" >"$0/env"' "$T/m")
+[[ $rc -eq 0 && "$(wrapper_touched m)" == "udp:xpf-udp-fw0 udp:xpf-udp-fw1 " && "$(cat "$T/m/env")" == "$UDP_ENV" ]] ||
+	fail "(m) udp tuple, no env: rc=$rc touched=[$(wrapper_touched m)] env=[$(cat "$T/m/env" 2>/dev/null)]: $(tr '\n' '|' <"$T/m.out")"
+# (m_nohome) stripped HOME (e.g. `env -i PATH=...` in wire-zone-matrix.sh)
+#            must not abort under set -u.
+rc=$(wc_cell m_nohome udp -u HOME BPFRX_CLUSTER_ENV="$UDP_ENV" -- touch "$T/m_nohome/ran")
+[[ $rc -eq 0 && -e "$T/m_nohome/ran" && "$(wrapper_touched m_nohome)" == "udp:xpf-udp-fw0 udp:xpf-udp-fw1 " ]] ||
+	fail "(m_nohome) unset HOME: rc=$rc touched=[$(wrapper_touched m_nohome)]: $(tr '\n' '|' <"$T/m_nohome.out")"
+# (n) a mismatched env: refused before the lock, nothing run or touched.
+rc=$(wc_cell n udp BPFRX_CLUSTER_ENV="$LOSS_ENV" -- touch "$T/n/ran")
+[[ $rc -eq 2 && ! -e "$T/n/ran" && ! -s "$T/n/xpf-cluster-udp.owner" && ! -e "$T/n/xpf-cluster-udp.lock" && ! -e "$T/n/xpf-cluster-state/epoch-udp" && -z "$(wrapper_touched n)" ]] &&
+	grep -q 'REFUSED: BPFRX_CLUSTER_ENV=.*loss-userspace-cluster.env is not the udp cluster' "$T/n.out" ||
+	fail "(n) udp tuple + loss env: rc=$rc touched=[$(wrapper_touched n)]: $(tr '\n' '|' <"$T/n.out")"
+# (o) inherited target overrides are IGNORED for the wrapper's own actions
+#     (and not policed for the command, which still runs).
+rc=$(wc_cell o udp BPFRX_CLUSTER_ENV="$UDP_ENV" INCUS_REMOTE=loss FW0=loss:xpf-userspace-fw0 FW1=xpf-fw1 \
+	CLUSTER_LAN_HOST=loss:cluster-userspace-host -- touch "$T/o/ran")
+[[ $rc -eq 0 && -e "$T/o/ran" && "$(wrapper_touched o)" == "udp:xpf-udp-fw0 udp:xpf-udp-fw1 " ]] ||
+	fail "(o) inherited overrides: rc=$rc touched=[$(wrapper_touched o)]: $(tr '\n' '|' <"$T/o.out")"
+# (o2)/(o3) #19114 + #19165: XPF_CLUSTER_APT_QUIET=1 (top-level AND reentrant)
+#           also uses the held lock's cleanly-resolved wrapper targets and
+#           ignores inherited FW0/FW1/INCUS_REMOTE overrides.
+rc=$(wc_cell o2 udp BPFRX_CLUSTER_ENV="$UDP_ENV" STUB_APT_MODE=quiet XPF_CLUSTER_APT_QUIET=1 \
+	INCUS_REMOTE=loss FW0=loss:xpf-userspace-fw0 FW1=xpf-fw1 -- touch "$T/o2/ran")
+[[ $rc -eq 0 && -e "$T/o2/ran" && "$(wrapper_touched o2)" == "udp:xpf-udp-fw0 udp:xpf-udp-fw1 " ]] ||
+	fail "(o2) top-level apt-quiet with inherited overrides: rc=$rc touched=[$(wrapper_touched o2)]: $(tr '\n' '|' <"$T/o2.out")"
+rc=$(wc_cell o3 udp BPFRX_CLUSTER_ENV="$UDP_ENV" -- bash -c '
+	INCUS_CALL_LOG="'"$T"'/o3/inner.incus.log" STUB_APT_MODE=quiet XPF_CLUSTER_APT_QUIET=1 \
+		INCUS_REMOTE=loss FW0=loss:xpf-userspace-fw0 FW1=xpf-fw1 \
+		"'"$WC"'" "case-o3 inner" -- touch "'"$T"'/o3/ran"
+')
+o3_inner_touched=$(sed -E 's/(loss|tcp|udp): /\1:/g' "$T/o3/inner.incus.log" 2>/dev/null | grep -oE '(loss|tcp|udp):[a-z0-9-]+|xpf-fw[01]' | sort -u | tr '\n' ' ')
+[[ $rc -eq 0 && -e "$T/o3/ran" && "$o3_inner_touched" == "udp:xpf-udp-fw0 udp:xpf-udp-fw1 " ]] ||
+	fail "(o3) reentrant apt-quiet with inherited overrides: rc=$rc inner_touched=[$o3_inner_touched]: $(tr '\n' '|' <"$T/o3.out")"
+# (p) the legacy local cluster (BPFRX_CLUSTER_ENV empty) pairs with the
+#     default (loss) tuple only; its own targets are the bare local names.
+rc=$(wc_cell p loss BPFRX_CLUSTER_ENV= -- touch "$T/p/ran")
+[[ $rc -eq 0 && -e "$T/p/ran" && "$(wrapper_touched p)" == "xpf-fw0 xpf-fw1 " ]] ||
+	fail "(p) legacy empty env + loss tuple: rc=$rc touched=[$(wrapper_touched p)]: $(tr '\n' '|' <"$T/p.out")"
+rc=$(wc_cell p2 udp BPFRX_CLUSTER_ENV= -- touch "$T/p2/ran")
+[[ $rc -eq 2 && ! -e "$T/p2/ran" ]] && grep -q 'BPFRX_CLUSTER_ENV is empty (the legacy local cluster) but the lock tuple is the udp' "$T/p2.out" ||
+	fail "(p2) legacy empty env + udp tuple: rc=$rc: $(tr '\n' '|' <"$T/p2.out")"
+# (q) the lock's own env file named relatively (as the Makefile does) is the
+#     same file: accepted.
+rc=$(cd "$REPO_ROOT" && wc_cell q udp BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env -- touch "$T/q/ran")
+[[ $rc -eq 0 && -e "$T/q/ran" ]] || fail "(q) relative udp env path: rc=$rc: $(tr '\n' '|' <"$T/q.out")"
+# (q2) legacy loss-cluster.env (`make loss-cluster-*`) is accepted under the
+#      loss lock tuple and resolves loss:xpf-fw0/1; refused under udp.
+rc=$(wc_cell q2 loss BPFRX_CLUSTER_ENV="$LOSS_LEGACY_ENV" -- touch "$T/q2/ran")
+[[ $rc -eq 0 && -e "$T/q2/ran" && "$(wrapper_touched q2)" == "loss:xpf-fw0 loss:xpf-fw1 " ]] ||
+	fail "(q2) loss-cluster.env + loss tuple: rc=$rc touched=[$(wrapper_touched q2)]: $(tr '\n' '|' <"$T/q2.out")"
+rc=$(wc_cell q2b udp BPFRX_CLUSTER_ENV="$LOSS_LEGACY_ENV" -- touch "$T/q2b/ran")
+[[ $rc -eq 2 && ! -e "$T/q2b/ran" && -z "$(wrapper_touched q2b)" ]] &&
+	grep -q 'REFUSED: BPFRX_CLUSTER_ENV=.*loss-cluster.env is not the udp cluster' "$T/q2b.out" ||
+	fail "(q2b) loss-cluster.env + udp tuple: rc=$rc touched=[$(wrapper_touched q2b)]: $(tr '\n' '|' <"$T/q2b.out")"
+# (q3) cross-worktree absolute BPFRX_CLUSTER_ENV sharing git-common-dir is
+#      accepted (top-level and nested reentrant), while wrong cluster, foreign
+#      git repo, and fake subdirectories inside the same worktree are refused.
+mkdir -p "$T/q3/main/test/incus" "$T/q3/main/test/support/host-bin-shims" "$T/q3/main/scripts"
+for _f in with-cluster.sh cluster-lock.sh cluster-build-identity.sh cluster-env.sh \
+	vm-target-guard.sh ha-assurance-lib.sh xpf-testguard-boot-proof.service \
+	udp-userspace-cluster.env loss-userspace-cluster.env loss-cluster.env; do
+	cp "${SCRIPT_DIR}/${_f}" "$T/q3/main/test/incus/${_f}"
+done
+cp "${REPO_ROOT}/test/support/host-bin-shims/"* "$T/q3/main/test/support/host-bin-shims/"
+cp "${REPO_ROOT}/scripts/mark-test-vm.sh" "$T/q3/main/scripts/"
+git -C "$T/q3/main" init -q
+git -C "$T/q3/main" add .
+git -C "$T/q3/main" -c user.name=selftest -c user.email=selftest@example.com commit -qm init
+git -C "$T/q3/main" worktree add -q -b wt2 "$T/q3/wt2"
+mkdir -p "$T/q3/main/sub/test/incus"
+cp "${SCRIPT_DIR}/udp-userspace-cluster.env" "$T/q3/main/sub/test/incus/udp-userspace-cluster.env"
+mkdir -p "$T/q3/foreign/test/incus"
+cp "${SCRIPT_DIR}/udp-userspace-cluster.env" "$T/q3/foreign/test/incus/udp-userspace-cluster.env"
+git -C "$T/q3/foreign" init -q
+git -C "$T/q3/foreign" add .
+git -C "$T/q3/foreign" -c user.name=selftest -c user.email=selftest@example.com commit -qm init
+WC_WT2="$T/q3/wt2/test/incus/with-cluster.sh"
+rc=$(WC="$WC_WT2" wc_cell q3a udp BPFRX_CLUSTER_ENV="$T/q3/main/test/incus/udp-userspace-cluster.env" -- bash -c '
+	INCUS_CALL_LOG="'"$T"'/q3a/inner.incus.log" STUB_APT_MODE=quiet XPF_CLUSTER_APT_QUIET=1 \
+		"'"$WC_WT2"'" "case-q3a inner" -- touch "'"$T"'/q3a/ran"
+')
+q3a_inner_touched=$(sed -E 's/(loss|tcp|udp): /\1:/g' "$T/q3a/inner.incus.log" 2>/dev/null | grep -oE '(loss|tcp|udp):[a-z0-9-]+|xpf-fw[01]' | sort -u | tr '\n' ' ')
+[[ $rc -eq 0 && -e "$T/q3a/ran" && "$(wrapper_touched q3a)" == "udp:xpf-udp-fw0 udp:xpf-udp-fw1 " && "$q3a_inner_touched" == "udp:xpf-udp-fw0 udp:xpf-udp-fw1 " ]] ||
+	fail "(q3a) cross-worktree udp env (top+reentrant): rc=$rc touched=[$(wrapper_touched q3a)] inner=[$q3a_inner_touched]: $(tr '\n' '|' <"$T/q3a.out")"
+rc=$(WC="$WC_WT2" wc_cell q3b loss BPFRX_CLUSTER_ENV="$T/q3/main/test/incus/loss-cluster.env" -- touch "$T/q3b/ran")
+[[ $rc -eq 0 && -e "$T/q3b/ran" && "$(wrapper_touched q3b)" == "loss:xpf-fw0 loss:xpf-fw1 " ]] ||
+	fail "(q3b) cross-worktree loss-cluster.env: rc=$rc touched=[$(wrapper_touched q3b)]: $(tr '\n' '|' <"$T/q3b.out")"
+rc=$(WC="$WC_WT2" wc_cell q3c udp BPFRX_CLUSTER_ENV="$T/q3/main/test/incus/loss-userspace-cluster.env" -- touch "$T/q3c/ran")
+[[ $rc -eq 2 && ! -e "$T/q3c/ran" && -z "$(wrapper_touched q3c)" ]] ||
+	fail "(q3c) cross-worktree wrong cluster must refuse: rc=$rc: $(tr '\n' '|' <"$T/q3c.out")"
+rc=$(WC="$WC_WT2" wc_cell q3d udp BPFRX_CLUSTER_ENV="$T/q3/foreign/test/incus/udp-userspace-cluster.env" -- touch "$T/q3d/ran")
+[[ $rc -eq 2 && ! -e "$T/q3d/ran" && -z "$(wrapper_touched q3d)" ]] ||
+	fail "(q3d) foreign git repo env must refuse: rc=$rc: $(tr '\n' '|' <"$T/q3d.out")"
+rc=$(WC="$WC_WT2" wc_cell q3e udp BPFRX_CLUSTER_ENV="$T/q3/main/sub/test/incus/udp-userspace-cluster.env" -- touch "$T/q3e/ran")
+[[ $rc -eq 2 && ! -e "$T/q3e/ran" && -z "$(wrapper_touched q3e)" ]] ||
+	fail "(q3e) non-toplevel subdir inside worktree must refuse: rc=$rc: $(tr '\n' '|' <"$T/q3e.out")"
+ok "#19165: the wrapper's own guard, apt-quiet check, and probe act on the held lock's cluster only (incident shape, unset HOME, mismatched env refused, inherited overrides ignored, legacy/loss-cluster pairing, relative and cross-worktree env paths)"
 
 echo "ALL ${PASS} CASES PASS"
