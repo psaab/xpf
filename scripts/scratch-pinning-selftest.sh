@@ -8,6 +8,7 @@
 # mutate-*.py one-offs (their wt-* worktrees are historical), and the
 # shipped installer scripts/dist/install.sh (#16539: it runs on customer
 # hosts, so it uses mktemp -t honouring TMPDIR / falling back to /tmp).
+# shellcheck disable=SC1007  # `CDPATH= cd` clears CDPATH for this command only
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 fail=0
 bad='TMPDIR=/tmp|TMPDIR:-/tmp|TMPDIR:-/var/tmp|MUTATE_WORKDIR:-/var/tmp|ARTIFACT_DIR:-/tmp|"/tmp"|/dev/shm|get\("TMPDIR", "/tmp"\)|TMPDIR", "/tmp"|environ\.get\("TMPDIR", "/tmp"\)'
@@ -39,6 +40,9 @@ scripts/dist/selftest.sh
 scripts/image/test-grow-root.sh
 scripts/image/bake.py
 scripts/run-selftests.sh
+scripts/test-git-leg.sh
+scripts/vm-test-run.sh
+scripts/vm-test-run-selftest.sh
 scripts/ci_affected_go_tests_selftest.sh
 scripts/go-test-json-selftest.sh
 scripts/refactoring-audit-refresh.sh
