@@ -771,6 +771,14 @@ run_bash scripts/go-skip-census.sh
 hdr "host mutation census"
 run_shell scripts/host-mutation-census.sh
 
+# #19080: the Go tests that need a git checkout. In a lane synced with
+# `scripts/vm-test-run.sh --with-git` they run and must all PASS; anywhere
+# without a git work tree this is a named SKIP (77) pointing at that leg.
+# Placed outside §4 (like the census legs above): it is a Go test leg, not a
+# shell self-test, so scripts/selftest-census.sh's §4 odd-name set stays exact.
+hdr "git-checkout Go test leg"
+run_bash scripts/test-git-leg.sh
+
 # -- interpreter census (#8153) --
 #
 # run_shell forces `sh` regardless of the script's shebang. That is correct for
