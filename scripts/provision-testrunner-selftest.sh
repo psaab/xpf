@@ -18,7 +18,8 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/provision-testrunner.sh"
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/provision-selftest.XXXXXX")
+mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" &&
+	tmp=$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/provision-selftest.XXXXXX") || exit 2
 trap 'rm -rf "$tmp"' EXIT
 pass=0
 fail=0
@@ -98,5 +99,34 @@ if mutant install-deletes-old 's|^\tmv -T "$stage/go" "$dir"$|\trm -rf "$(dirnam
 	run_cells "$tmp/install-deletes-old.sh" >"$tmp/m2.txt"
 	[[ "$(result upgrade "$tmp/m2.txt")" != "go1.25.0 old=go1.24.9" ]] && ok "mutation install-deletes-old: the upgrade cell loses the old tree" || bad "mutation install-deletes-old: the upgrade cell still passes"
 fi
+# The lane-sweep units: hourly, running the pushed sweep with the 6 h whole-
+# lane idle rule on /work, written atomically with mode 0644, and installed
+# for timers.target. Also pin the staged root-owned push of xpf-lane-sweep.
+units="$tmp/units"
+mkdir -p "$units"
+(
+	umask 0077
+	# shellcheck source=provision-testrunner.sh
+	source "$here/provision-testrunner.sh"
+	write_lane_sweep_units "$units"
+)
+if grep -qx 'ExecStart=/usr/local/sbin/xpf-lane-sweep --root /work --idle-s 21600' "$units/xpf-lane-sweep.service" &&
+	grep -qx 'Type=oneshot' "$units/xpf-lane-sweep.service" &&
+	grep -qx 'OnUnitActiveSec=1h' "$units/xpf-lane-sweep.timer" &&
+	grep -qx 'WantedBy=timers.target' "$units/xpf-lane-sweep.timer" &&
+	[[ "$(stat -c %a "$units/xpf-lane-sweep.service")" == 644 ]] &&
+	[[ "$(stat -c %a "$units/xpf-lane-sweep.timer")" == 644 ]] &&
+	! compgen -G "$units/.xpf-lane-sweep.*" >/dev/null; then
+	ok "the lane-sweep units run the sweep hourly with the 6 h whole-lane rule on /work and mode 0644"
+else
+	bad "the lane-sweep units: $(cat "$units"/xpf-lane-sweep.* | tr '\n' '|')"
+fi
+if grep -q -- '--uid 0 --gid 0 --mode 0755.*runner-lane-sweep\.sh' "$script" &&
+	grep -q 'mv -T "\$XPF_SWEEP_STAGE" /usr/local/sbin/xpf-lane-sweep' "$script"; then
+	ok "runner-lane-sweep is pushed root-owned (0:0 0755) to a staged path and renamed atomically"
+else
+	bad "runner-lane-sweep install is not staged root-owned atomic"
+fi
+
 echo "provision-testrunner selftest: ${pass} passed, ${fail} failed"
 [[ "$fail" -eq 0 ]]
