@@ -40,6 +40,9 @@ scripts/dist/selftest.sh
 scripts/image/test-grow-root.sh
 scripts/image/bake.py
 scripts/run-selftests.sh
+scripts/provision-testrunner-selftest.sh
+scripts/runner-lane-sweep.sh
+scripts/runner-lane-sweep-selftest.sh
 scripts/test-git-leg.sh
 scripts/vm-test-run.sh
 scripts/vm-test-run-selftest.sh
