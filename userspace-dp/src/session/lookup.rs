@@ -796,6 +796,9 @@ impl SessionTable {
 
     /// #16042: [`Self::lookup_with_origin_with_payload`] carrying the
     /// parsed segment ack so the SYN-ACK / completing-ACK gates validate it.
+    /// #19175 fold 1: test-only. Its one production caller, the Owner replay
+    /// (`apply_deferred_owner_hit_with_ack`), now calls the lookup core
+    /// directly to learn whether it completed a handshake or made close progress.
     #[cfg(test)]
     pub fn lookup_with_origin_with_ack(
         &mut self,
@@ -859,16 +862,20 @@ impl SessionTable {
         &mut self,
         query: &SessionQuery<'_>,
     ) -> SessionExpiryProbe<(SessionLookup, SessionOrigin)> {
-        self.lookup_with_origin_inner(query).0
+        self.lookup_with_origin_inner(query, None)
     }
 
+    /// `outcome`: #18530 / #19175. When `Some`, records the one-shot handshake
+    /// completion forward key (for the BPF conntrack timeout restamp) and/or
+    /// the matched row's canonical key when this lookup made TCP close
+    /// progress (`stamp_tcp_close`, so the Owner replay can publish that close
+    /// to the shared maps). Written only inside state-transition blocks, never
+    /// per packet.
     fn lookup_with_origin_inner(
         &mut self,
         query: &SessionQuery<'_>,
-    ) -> (
-        SessionExpiryProbe<(SessionLookup, SessionOrigin)>,
-        Option<SessionKey>,
-    ) {
+        mut outcome: Option<&mut OwnerReplayOutcome>,
+    ) -> SessionExpiryProbe<(SessionLookup, SessionOrigin)> {
         let key = query.key;
         let now_ns = query.now_ns;
         let tcp_flags = query.tcp_flags;
@@ -883,7 +890,7 @@ impl SessionTable {
         // to a displaced/wrong session. The in-borrow alias check below
         // re-validates the same predicate as a stale-index guard.
         let Some((handle, via_alias)) = self.resolve_lookup_handle(key) else {
-            return (SessionExpiryProbe::Absent, None);
+            return SessionExpiryProbe::Absent;
         };
         // Pre-compute the timeout before borrowing &mut self.entries
         // so the inner block doesn't need to access self.timeouts.
@@ -911,7 +918,7 @@ impl SessionTable {
         // the peer once the borrow has ended.
         let (result, actual_key, propagate, close_class_before, handshake_state_before, progress_key, became_closing) = {
             let Some(record) = self.entries.get_mut(handle as usize) else {
-                return (SessionExpiryProbe::Absent, None);
+                return SessionExpiryProbe::Absent;
             };
             // #964 Step 1: path-specific validation defends against
             // a stale secondary index pointing at a slab slot that
@@ -919,14 +926,14 @@ impl SessionTable {
             // not just debug). Direct-primary checks record.key ==
             // *key; alias path verifies the NAT-translation roundtrip.
             if !Self::lookup_record_matches_key(record, key, via_alias) {
-                return (SessionExpiryProbe::Absent, None);
+                return SessionExpiryProbe::Absent;
             }
             // A hit is usable only before its strict idle deadline. The wheel
             // remains the owner of physical removal (and HA HOLD/SELF-HEAL
             // retention), but an idle-crossed entry cannot be re-admitted by
             // traffic before that sweep runs.
             if now_ns.saturating_sub(record.entry.last_seen_ns) > record.entry.expires_after_ns {
-                return (SessionExpiryProbe::IdleCrossed, None);
+                return SessionExpiryProbe::IdleCrossed;
             }
             let is_tcp = matches!(key.protocol, PROTO_TCP);
             let entry = &mut record.entry;
@@ -1143,7 +1150,6 @@ impl SessionTable {
         // Skipped entirely when there is nothing to propagate.
         let state_transition = !defer_all
             && (propagate.close || propagate.established || propagate.handshake_completed);
-        let mut completed_forward_key = None;
         if state_transition {
             // Only a COMPLETED handshake stamps node proof; a mere
             // promotion (SYN-ACK seen, still pending) is the #6752
@@ -1165,8 +1171,14 @@ impl SessionTable {
             } else {
                 None
             };
+            let close_progress = propagate.close;
             self.propagate_tcp_state_to_companion(&actual_key, now_ns, propagate);
             self.emit_session_state_update(&actual_key, close_class_before, handshake_state_before);
+            if close_progress {
+                if let Some(out) = outcome.as_deref_mut() {
+                    out.closed_key = Some(actual_key.clone());
+                }
+            }
             // #16223: a serving completion/promotion here is the
             // node-level proof sibling replicas key on — stamp it so
             // replica tables on other workers (and this table's GC)
@@ -1177,7 +1189,9 @@ impl SessionTable {
                     TcpHandshakeState::Established.to_wire(),
                     rev,
                 );
-                completed_forward_key = Some(fwd_key);
+                if let Some(out) = outcome.as_deref_mut() {
+                    out.completed_forward_key = Some(fwd_key);
+                }
             }
         }
         // #16223: companion-aware completion when this hit carried
@@ -1271,7 +1285,9 @@ impl SessionTable {
                         TcpHandshakeState::Established.to_wire(),
                         rev2.max(1),
                     );
-                    completed_forward_key = Some(fwd_key2);
+                    if let Some(out) = outcome.as_deref_mut() {
+                        out.completed_forward_key = Some(fwd_key2);
+                    }
                 }
             }
         }
@@ -1282,7 +1298,7 @@ impl SessionTable {
         if !defer_all {
             self.push_to_wheel(&actual_key, now_ns);
         }
-        (SessionExpiryProbe::Live(result), completed_forward_key)
+        SessionExpiryProbe::Live(result)
     }
 
     /// #10636: stamp the sticky close bits for an inline close.
@@ -1333,9 +1349,15 @@ impl SessionTable {
 
     /// #16042: Owner replay carrying the parsed segment ack.
     ///
-    /// #18530: returns the canonical forward key when this replay transitions
-    /// a TCP handshake into `Established`, so the slow path can refresh the
-    /// forward BPF conntrack mirror timeout on that one-shot edge.
+    /// #18530 / #19175: returns an [`OwnerReplayOutcome`] carrying:
+    /// - `completed_forward_key`: the canonical forward key when this replay
+    ///   transitions a TCP handshake into `Established`, so the slow path can
+    ///   refresh the forward BPF conntrack mirror timeout on that one-shot
+    ///   edge; and
+    /// - `closed_key`: the canonical key of the matched row when this replay
+    ///   made TCP close progress (the first RST, or a FIN in a direction not
+    ///   yet FINed), so `session_glue::replay_owner_hit` can publish that close
+    ///   to the shared maps.
     pub fn apply_deferred_owner_hit_with_ack(
         &mut self,
         key: &SessionKey,
@@ -1343,17 +1365,17 @@ impl SessionTable {
         tcp_flags: u8,
         payload_len: u32,
         ack: Option<u32>,
-    ) -> Option<SessionKey> {
-        let (probe, completed_forward_key) = self.lookup_with_origin_inner(&SessionQuery::with_ack(
-            key,
-            now_ns,
-            tcp_flags,
-            payload_len,
-            ack,
-        ));
+    ) -> OwnerReplayOutcome {
+        let mut outcome = OwnerReplayOutcome::default();
+        let probe = self.lookup_with_origin_inner(
+            &SessionQuery::with_ack(key, now_ns, tcp_flags, payload_len, ack),
+            Some(&mut outcome),
+        );
         match probe {
-            SessionExpiryProbe::Live(_) => completed_forward_key,
-            SessionExpiryProbe::IdleCrossed | SessionExpiryProbe::Absent => None,
+            SessionExpiryProbe::Live(_) => outcome,
+            SessionExpiryProbe::IdleCrossed | SessionExpiryProbe::Absent => {
+                OwnerReplayOutcome::default()
+            }
         }
     }
 
