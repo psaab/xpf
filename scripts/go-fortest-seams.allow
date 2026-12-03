@@ -91,9 +91,13 @@ pkg/configstore.HoldCommitCheckSlotForTest	cross-package seam: called by tests i
 pkg/daemon.(dhcpApplier).ApplyFailedForTesting	interface method: the daemon's dhcpServer field is this interface, so the #6535 converger cells in pkg/daemon read the production Manager's ApplyFailedForTesting through it
 pkg/dataplane.(Manager).SetDetachDebtForTest	cross-package seam: called by tests in pkg/api, pkg/dataplane/userspace
 pkg/dataplane.(Manager).SetLinkForTest	cross-package seam: called by tests in pkg/dataplane/userspace
+pkg/dataplane.GuardProductionPinDirForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
 pkg/dataplane.SetDetachXDPFlagClearFnForTest	cross-package seam: called by tests in pkg/dataplane/userspace
+pkg/dataplane.SetLinkPinPathForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
+pkg/dataplane.SetXDPOccupancyBudgetForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
 pkg/dataplane.SetXDPTransitionSeamForTest	cross-package seam: called by tests in pkg/dataplane/userspace
 pkg/dataplane/userspace.(EventStream).SetLastAppliedSequenceForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/dataplane/userspace.(Manager).HoldMuForTest	cross-package seam: called by tests in pkg/daemon (#18711)
 pkg/dataplane/userspace.(Manager).ReleaseHeldRGsForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.(Manager).ResolveIngressFoldForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).ManagerForTest	cross-package seam: called by tests in pkg/daemon
@@ -101,6 +105,7 @@ pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).RegenerateNeighbo
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).ScriptLostNextApplyAckForTest	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).StateForTest	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).TickForTest	cross-package seam: called by tests in pkg/daemon
+pkg/dataplane/userspace.NewModeManagerForTest	cross-package seam: called by tests in pkg/daemon (#18711)
 pkg/dataplane/userspace.NewPolicySnapshotRecoveryFixtureForTest	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.NewSessionInventoryOverflowManagerForTest	cross-package seam: called by tests in pkg/cluster
 pkg/dataplane/userspace.StableRethLinkLocalTargetsForTest	cross-package seam: called by tests in pkg/daemon
