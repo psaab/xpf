@@ -68,6 +68,31 @@ type memberShimVerdictSource interface {
 	DataMemberShimVerdict() (dpuserspace.DataMemberShimVerdict, bool)
 }
 
+// hasMissingMemberShim reports whether the #19110/#19140 lock-free verdict
+// positively classifies any configured RETH data member as missing its XDP
+// shim (#19118). Unverified, unchecked, or absent-source verdicts return false
+// so an apply immediately after a config update is not blocked waiting for the
+// next 1 s observation tick.
+func (d *Daemon) hasMissingMemberShim() bool {
+	if d == nil {
+		return false
+	}
+	src, ok := d.dataplane().(memberShimVerdictSource)
+	if !ok || src == nil {
+		return false
+	}
+	v, ok := src.DataMemberShimVerdict()
+	if !ok || !v.Checked {
+		return false
+	}
+	for _, m := range v.Members {
+		if m.Status == dpuserspace.DataMemberShimMissing {
+			return true
+		}
+	}
+	return false
+}
+
 // memberShimTracker is the producer's episode state. Guarded by
 // Daemon.transitGateMu (reassertTransitGate holds it).
 type memberShimTracker struct {

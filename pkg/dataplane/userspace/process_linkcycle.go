@@ -869,6 +869,7 @@ func (m *Manager) notifyLinkCycle(release bool) error {
 	// previous XSK sockets and the new ones need re-validation.
 	m.xskLivenessProven = false
 	m.xskLivenessFailed = false
+	m.publishXSKLivenessProvenLocked()
 	m.xskProbeStart = time.Time{}
 	m.lastXSKRX = 0
 

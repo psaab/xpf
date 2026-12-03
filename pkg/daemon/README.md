@@ -3325,14 +3325,25 @@ never lock an operator out of a remote box it manages.
     failure** — `rt.Start` has exactly two call sites (boot and bootstrap
     exit), and the boot one runs once — so that node stays transit-closed until
     xpfd restarts. Fixing the config and re-committing is not enough;
-    `systemctl restart xpfd` is. The same latch holds for an APPLY-stage
-    disarm (the #7191 arm-coverage gate is one-way): even after the #9811
-    retry re-attaches every interface, the node stays transit-closed with
-    arm debt. #19118 tracks a bounded re-arm path. With a live peer, that
-    retry can also wedge on the empty-diff policy authority fence (#19111).
-    The most common trigger measured on loss, the restart's XDP attach
-    racing the dead process's link release after a SIGKILL, is removed by
-    #19110 (see `pkg/dataplane/README.md`, "Stale XDP links and refused
+    `systemctl restart xpfd` is. By contrast, an APPLY-stage arm-coverage
+    disarm (#7191) has a bounded apply-boundary re-arm path (#19118): when a
+    later synchronous, non-deferred full apply completes (`phase.Dataplane == nil`,
+    no `SnapshotPublishDeferred` or failed `reapplyAfterDeferredMAC`) with
+    complete arm coverage (`total > 0`), live kernel XDP links (`> 0`), a
+    running, non-crash-looping, election-ready helper supervisor with no active
+    #18791 unexpected-exit grace (`!HelperExitedUnexpectedly()`), a lock-free
+    proven XSK liveness gate (`XSKLivenessProven()`), and no #19110
+    `DataMemberShimMissing` verdict, that apply boundary re-verifies all
+    preconditions atomically under `transitGateMu` and calls
+    `rearmDataplaneFromApply("apply-recovered")` (through the same
+    `markDataplaneArmedLocked` writer), re-evaluates the transit gate, and
+    clears `DataplaneArmMonitorIface` debt. If an earlier #9811 retry
+    re-attached every interface before XSK liveness finished proving, the
+    #9811 retry loop runs one full apply once `applyRearmReady()` turns true
+    so recovery stays owned by the apply boundary (never the #9725 diagnostic
+    tick). With a live peer, #19111 separately removed the empty-diff policy
+    authority wedge on that retry, and #19110 removed the SIGKILL XDP attach
+    race (see `pkg/dataplane/README.md`, "Stale XDP links and refused
     attaches").
   - **How to tell.** The failure logs at **Error**: `dataplane arm FAILED;
     kernel transit forwarding DISABLED (fail-closed, degraded)` with a
@@ -3390,12 +3401,17 @@ never lock an operator out of a remote box it manages.
     the apply tail and disarms through the SAME `markDataplaneArmFailed` path a
     Start failure uses — one arm state, one set of side effects.
 
-    The gate is one-way (it can only disarm) and three-state: a report that has
-    never been published, or one that could not classify, does **not** disarm,
-    because gating on a reading that never happened is a brick rather than a
-    fence. Note the proof currently conflates "no tracked link" with "the
-    link's identity could not be read", so a readback fault disarms like a real
-    attach failure — the conservative direction, recorded in
+    The gate is three-state and strictly one-way for Start/boot failures,
+    deliberate not-armed states, and rxvlan quarantines: a report that has
+    never been published, or one that could not classify, does **not** disarm
+    (because gating on a reading that never happened is a brick rather than a
+    fence) and never re-arms. An apply-stage disarm alone may be recovered at
+    a later completed apply boundary once coverage is complete, the helper
+    supervisor is healthy and ready, and XSK liveness is proven (#19118);
+    diagnostic ticks (#9725) never re-arm. Note the proof currently conflates
+    "no tracked link" with "the link's identity could not be read", so a
+    readback fault disarms like a real attach failure (and withholds re-arm
+    until readback succeeds) — the conservative direction, recorded in
     `daemon_arm_coverage_7191.go`.
     **#9804 classification.** A known raw-L3 refusal (the #8279 `gr-0-0-0`
     shape) is reported as `CoverageSkipped` with an `Unshimmable` marker:

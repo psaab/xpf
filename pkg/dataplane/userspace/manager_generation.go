@@ -132,6 +132,7 @@ func (m *Manager) BumpFIBGeneration() (uint32, error) {
 	if prevPublished == prevSnapGen && !m.applySnapshotOutcomeUnknown &&
 		m.partialOutcomeUnknown == 0 {
 		m.publishedSnapshot = m.generation
+		m.publishXSKLivenessProvenLocked()
 	}
 	stampCaptureAuthorityWithRoutesNoFallback(m.lastSnapshot, m.captureEpochProvider, prefetch)
 
@@ -217,6 +218,7 @@ func (m *Manager) BumpFIBGeneration() (uint32, error) {
 			m.lastSnapshot.Generation = prevSnapGen
 			m.generation = prevAlloc
 			m.publishedSnapshot = prevPublished
+			m.publishXSKLivenessProvenLocked()
 			m.lastSnapshot.PermitEpoch = prevPermitEpoch
 			m.lastSnapshot.QueueEpochs = prevQueueEpochs
 			m.lastSnapshot.IpsecTunnelSnapshotGeneration = prevTunnelSnapshotGeneration
@@ -325,6 +327,7 @@ func (m *Manager) advanceGenerationAfterPartialUpdateLocked() {
 		return
 	}
 	m.publishedSnapshot = m.lastSnapshot.Generation
+	m.publishXSKLivenessProvenLocked()
 	if h, ok := snapshotContentHash(m.lastSnapshot); ok {
 		m.lastSnapshotHash = h
 	}

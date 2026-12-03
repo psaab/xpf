@@ -261,6 +261,7 @@ func (m *Manager) advanceXSKLivenessLocked(
 		}
 	} else if xskReceiveLive {
 		m.xskLivenessProven = true
+		m.publishXSKLivenessProvenLocked()
 		m.xskProbeStart = time.Time{}
 		if !m.bpfShim.UsingUserspaceXDPShimEntryProgram() {
 			if err := m.bpfShim.SwapToUserspaceXDPShimEntryProgram(); err != nil {
@@ -301,6 +302,7 @@ func (m *Manager) resolveXSKLivenessProbeTimeoutLocked(
 ) {
 	if m.shouldAutoProveIdleStandbyXSKLocked(currentRX, allBindingsBound) {
 		m.xskLivenessProven = true
+		m.publishXSKLivenessProvenLocked()
 		m.xskProbeStart = time.Time{}
 		if !m.bpfShim.UsingUserspaceXDPShimEntryProgram() {
 			if err := m.bpfShim.SwapToUserspaceXDPShimEntryProgram(); err != nil {
@@ -315,6 +317,7 @@ func (m *Manager) resolveXSKLivenessProbeTimeoutLocked(
 		return
 	}
 	m.xskLivenessFailed = true
+	m.publishXSKLivenessProvenLocked()
 	m.xskProbeStart = time.Time{}
 	ctrl.Enabled = 0
 	if m.configuredMode == ModeUserspaceStrict {

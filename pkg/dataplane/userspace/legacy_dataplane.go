@@ -350,6 +350,17 @@ func (a *LegacyDataPlaneAdapter) ArmCoverageSummary() (uncovered, total int, ran
 	return m.ArmCoverageSummary()
 }
 
+// XSKLivenessProven forwards the #19118 XSK liveness gate verdict through the
+// production adapter published to the daemon. A nil adapter or manager reports
+// false (fail-closed).
+func (a *LegacyDataPlaneAdapter) XSKLivenessProven() bool {
+	m, err := a.managerOrErr()
+	if err != nil {
+		return false
+	}
+	return m.XSKLivenessProven()
+}
+
 func (a *LegacyDataPlaneAdapter) ApplyConfig(ctx context.Context, cfg *config.Config) (*dataplane.ApplyResult, error) {
 	m, err := a.managerOrErr()
 	if err != nil {
