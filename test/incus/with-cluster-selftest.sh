@@ -52,6 +52,9 @@ export XPF_CLUSTER_EPOCH="$T/epoch"
 # samples it at acquire/release; these cases are about the LOCK).
 export XPF_CLUSTER_BUILD_PROBE=0
 export XPF_CLUSTER_OWNER="$T/owner"
+# #19165: a private lock tuple is refused unless the caller declares itself a
+# hermetic selftest with a mock incus on PATH (the stub above).
+export XPF_WITH_CLUSTER_TEST_MODE=1
 
 PASS=0
 ok()   { PASS=$((PASS + 1)); echo "PASS ($PASS): $*"; }
@@ -250,9 +253,12 @@ ok "XPF_CLUSTER_APT_QUIET=1 passes when quiet and VOIDs (rc=2) before running ce
 ok "nested reentrant cell enforces XPF_CLUSTER_APT_QUIET=1 (passes quiet, VOIDs rc=2 when busy)"
 
 # ── #19165: the wrapper's OWN targets come from the held lock's cluster.
-#    wc_cell <tag> <lock-cluster> [VAR=val ...] -- <cmd...>: one cell under
-#    that cluster's canonical lock name in $T/<tag>, with the build probe ON
-#    and every incus call logged to $T/<tag>/incus.log; prints the status.
+#    wc_cell <tag> <loss|tcp|udp> [-u VAR ...] [VAR=val ...] -- <cmd...>: one
+#    cell whose lock tuple is that cluster's CANONICAL tuple laid out under the
+#    private test root $T/<tag> (XPF_WITH_CLUSTER_TEST_ROOT), with the build
+#    probe ON and every incus call logged to $T/<tag>/incus.log; prints the
+#    status. VAR=val entries come after the default tuple, so a cell can
+#    override any of its paths.
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 UDP_ENV="${REPO_ROOT}/test/incus/udp-userspace-cluster.env"
 LOSS_ENV="${REPO_ROOT}/test/incus/loss-userspace-cluster.env"
@@ -267,14 +273,13 @@ wc_cell() {
 	shift
 	mkdir -p "$T/$tag/xpf-cluster-state"
 	set +e
-	env "${opts[@]}" XPF_CLUSTER_LOCK="$T/$tag/xpf-cluster${sfx}.lock" XPF_CLUSTER_OWNER="$T/$tag/xpf-cluster${sfx}.owner" \
-		XPF_CLUSTER_EPOCH="$T/$tag/xpf-cluster-state/epoch${sfx}" XPF_CLUSTER_BUILD_PROBE=1 INCUS_CALL_LOG="$T/$tag/incus.log" \
-		"${vars[@]}" "$WC" "case-$tag" -- "$@" >"$T/$tag.out" 2>&1
+	env "${opts[@]}" XPF_WITH_CLUSTER_TEST_ROOT="$T/$tag" XPF_CLUSTER_LOCK="$T/$tag/xpf-cluster${sfx}.lock" \
+		XPF_CLUSTER_OWNER="$T/$tag/xpf-cluster${sfx}.owner" XPF_CLUSTER_EPOCH="$T/$tag/xpf-cluster-state/epoch${sfx}" \
+		XPF_CLUSTER_BUILD_PROBE=1 INCUS_CALL_LOG="$T/$tag/incus.log" "${vars[@]}" \
+		"$WC" "case-$tag" -- "$@" >"$T/$tag.out" 2>&1
 	echo $?
 	set -e
 }
-# wrapper_touched <tag>: the instances the wrapper's own guard and build probe
-# addressed (the command below touches none).
 wrapper_touched() { sed -E 's/(loss|tcp|udp): /\1:/g' "$T/$1/incus.log" 2>/dev/null | grep -oE '(loss|tcp|udp):[a-z0-9-]+|xpf-fw[01]' | sort -u | tr '\n' ' '; }
 # (m) the INCIDENT: a udp lock tuple with BPFRX_CLUSTER_ENV unset. The guard
 #     and probe now act on udp only, and the command gets the udp env file.
@@ -376,5 +381,51 @@ rc=$(WC="$WC_WT2" wc_cell q3e udp BPFRX_CLUSTER_ENV="$T/q3/main/sub/test/incus/u
 [[ $rc -eq 2 && ! -e "$T/q3e/ran" && -z "$(wrapper_touched q3e)" ]] ||
 	fail "(q3e) non-toplevel subdir inside worktree must refuse: rc=$rc: $(tr '\n' '|' <"$T/q3e.out")"
 ok "#19165: the wrapper's own guard, apt-quiet check, and probe act on the held lock's cluster only (incident shape, unset HOME, mismatched env refused, inherited overrides ignored, legacy/loss-cluster pairing, relative and cross-worktree env paths)"
+# (r) a tuple that is not one of the three canonical ones names no cluster and
+#     is refused before the wrapper's first incus action (codex-c: a basename
+#     like xpf-cluster-loss.lock is NOT loss's mutex xpf-cluster.lock).
+#     r0: outside test mode, a private path; the test root is NOT honoured
+#     there, so even a canonical layout under it is refused.
+#     r1: under the test root, loss's look-alike basename.
+#     r2: a mixed tuple (udp lock, loss owner and epoch).
+#     r3: the right basename in another directory.
+#     r4: leaf symlinks on lock, owner, or epoch are refused before mapping.
+r_refused() { # <tag> <rc>: refused, nothing run, no incus call, no owner
+	[[ $2 -eq 2 && ! -e "$T/$1/ran" && -z "$(wrapper_touched "$1")" && ! -s "$T/$1/xpf-cluster.owner" && ! -s "$T/$1/xpf-cluster-udp.owner" ]] &&
+		grep -q 'REFUSED: lock tuple .* is not one of the canonical loss/tcp/udp tuples' "$T/$1.out"
+}
+rc=$(wc_cell r0 loss XPF_WITH_CLUSTER_TEST_MODE= -- touch "$T/r0/ran")
+r_refused r0 "$rc" || fail "(r0) canonical layout under a test root, outside test mode: rc=$rc touched=[$(wrapper_touched r0)]: $(tr '\n' '|' <"$T/r0.out")"
+rc=$(wc_cell r1 loss XPF_CLUSTER_LOCK="$T/r1/xpf-cluster-loss.lock" -- touch "$T/r1/ran")
+r_refused r1 "$rc" || fail "(r1) xpf-cluster-loss.lock: rc=$rc touched=[$(wrapper_touched r1)]: $(tr '\n' '|' <"$T/r1.out")"
+rc=$(wc_cell r2 udp XPF_CLUSTER_OWNER="$T/r2/xpf-cluster.owner" XPF_CLUSTER_EPOCH="$T/r2/xpf-cluster-state/epoch" -- touch "$T/r2/ran")
+r_refused r2 "$rc" || fail "(r2) mixed udp/loss tuple: rc=$rc touched=[$(wrapper_touched r2)]: $(tr '\n' '|' <"$T/r2.out")"
+mkdir -p "$T/r3/elsewhere"
+rc=$(wc_cell r3 udp XPF_CLUSTER_LOCK="$T/r3/elsewhere/xpf-cluster-udp.lock" -- touch "$T/r3/ran")
+r_refused r3 "$rc" || fail "(r3) canonical basename, other directory: rc=$rc touched=[$(wrapper_touched r3)]: $(tr '\n' '|' <"$T/r3.out")"
+mkdir -p "$T/r4a/xpf-cluster-state" "$T/r4b/xpf-cluster-state" "$T/r4c/xpf-cluster-state"
+ln -s "$T/r4a/xpf-cluster-udp.lock" "$T/r4a/alias.lock"
+rc=$(wc_cell r4a udp XPF_CLUSTER_LOCK="$T/r4a/alias.lock" -- touch "$T/r4a/ran")
+[[ $rc -eq 2 && ! -e "$T/r4a/ran" && -z "$(wrapper_touched r4a)" ]] &&
+	grep -q 'REFUSED: lock tuple path must not be a symlink' "$T/r4a.out" ||
+	fail "(r4a) symlink lock path must refuse: rc=$rc: $(tr '\n' '|' <"$T/r4a.out")"
+ln -s "$T/r4b/real.owner" "$T/r4b/xpf-cluster-udp.owner"
+rc=$(wc_cell r4b udp -- touch "$T/r4b/ran")
+[[ $rc -eq 2 && ! -e "$T/r4b/ran" && -z "$(wrapper_touched r4b)" ]] &&
+	grep -q 'REFUSED: lock tuple path must not be a symlink' "$T/r4b.out" ||
+	fail "(r4b) symlink owner path must refuse: rc=$rc: $(tr '\n' '|' <"$T/r4b.out")"
+ln -s "$T/r4c/real.epoch" "$T/r4c/xpf-cluster-state/epoch-udp"
+rc=$(wc_cell r4c udp -- touch "$T/r4c/ran")
+[[ $rc -eq 2 && ! -e "$T/r4c/ran" && -z "$(wrapper_touched r4c)" ]] &&
+	grep -q 'REFUSED: lock tuple path must not be a symlink' "$T/r4c.out" ||
+	fail "(r4c) symlink epoch path must refuse: rc=$rc: $(tr '\n' '|' <"$T/r4c.out")"
+# (s) test mode is accepted only with a MOCK incus: a compiled binary named
+#     incus first on PATH is refused before anything runs or is locked.
+mkdir -p "$T/s/bin" && cp "$(type -P true)" "$T/s/bin/incus"
+rc=$(wc_cell s udp PATH="$T/s/bin:$PATH" -- touch "$T/s/ran")
+[[ $rc -eq 2 && ! -e "$T/s/ran" && ! -s "$T/s/xpf-cluster-udp.owner" ]] &&
+	grep -q 'incus resolves to a real binary' "$T/s.out" ||
+	fail "(s) test mode with a compiled incus: rc=$rc: $(tr '\n' '|' <"$T/s.out")"
+ok "#19165: only the three canonical lock tuples map to a cluster; non-canonical and symlink tuples are refused before an incus action, and test mode needs a mock incus"
 
 echo "ALL ${PASS} CASES PASS"
