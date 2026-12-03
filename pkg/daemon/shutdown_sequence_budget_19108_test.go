@@ -236,11 +236,12 @@ func TestShutdownBudgetClampAndReserve19108(t *testing.T) {
 
 // TestRunShutdownSequenceCompletesWithinTotalBudgetWhenAllStepsHang19108 drives
 // the REAL runShutdownSequence with a short injected budget (170ms) while every
-// major step hangs simultaneously (DHCP Quiesce callback, applySem, run wg,
-// rg_active, Kea, FRR #19083 owed NHT rebind, schedulerWg, pinRetryWg,
-// dataplane Teardown, flowRetry.wg, aggWg, ipsecRebindWg, snmpWg, slogHandler)
-// and proves the sequence finishes within the overall budget instead of summing
-// 37+3N s or blocking forever.
+// major step hangs simultaneously (applySem, run wg, rg_active, Kea, FRR #19083
+// owed NHT rebind, schedulerWg, pinRetryWg, dataplane Teardown, flowRetry.wg,
+// aggWg, ipsecRebindWg, snmpWg, slogHandler; hung DHCP Quiesce is covered by
+// TestRunShutdownSequenceBoundsHungDHCPQuiesce19108) and proves the sequence
+// finishes within the overall budget instead of summing 37+3N s or blocking
+// forever.
 func TestRunShutdownSequenceCompletesWithinTotalBudgetWhenAllStepsHang19108(t *testing.T) {
 	seamTransitClose9686(t)
 	store := commitShutdownFixture9686(t, haClusterConfigBody19108())
@@ -982,3 +983,94 @@ type blockingCloseDP19108 struct {
 func (d *blockingCloseDP19108) Start(context.Context) error { return nil }
 func (d *blockingCloseDP19108) Close() error                { <-d.gate; return nil }
 func (d *blockingCloseDP19108) Teardown() error             { <-d.gate; return nil }
+
+// TestRunShutdownSequenceResetMarksHandoffDirtyWhenSweepSkippedOrTimedOut19108
+// pins the fail-closed #10769/#19108 guard when dataplane-stop SUCCEEDS
+// (dataplaneStopped == true) but reset-helper-state-sweep itself is skipped or
+// times out because the remaining shutdown budget is exhausted: shutdown must
+// synchronously mark the reset handoff dirty rather than silently leaving an
+// unswept helper state file behind.
+func TestRunShutdownSequenceResetMarksHandoffDirtyWhenSweepSkippedOrTimedOut19108(t *testing.T) {
+	seamTransitClose9686(t)
+	root := t.TempDir()
+	origFlag := configstore.ResetHandoffPath
+	configstore.ResetHandoffPath = filepath.Join(root, "run", "xpf", "reset-handoff.json")
+	if err := os.MkdirAll(filepath.Dir(configstore.ResetHandoffPath), 0o755); err != nil {
+		t.Fatalf("mkdir reset handoff dir: %v", err)
+	}
+	t.Cleanup(func() { configstore.ResetHandoffPath = origFlag })
+
+	stateFile := filepath.Join(root, "run", "xpf", "userspace-state.json")
+	if err := os.WriteFile(stateFile, []byte(`{"residue":true}`), 0o600); err != nil {
+		t.Fatalf("seed helper state file: %v", err)
+	}
+	store, err := configstore.New(filepath.Join(root, "xpf.conf"))
+	if err != nil {
+		t.Fatalf("configstore.New: %v", err)
+	}
+	if err := store.EnterConfigure(); err != nil {
+		t.Fatalf("EnterConfigure: %v", err)
+	}
+	setCfg := "set system dataplane-type userspace\nset system dataplane state-file " + stateFile + "\n"
+	if _, err := store.LoadSet(setCfg); err != nil {
+		t.Fatalf("LoadSet: %v", err)
+	}
+	if _, err := store.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	store.ExitConfigure()
+
+	dp := &budgetTestDP19108{ha: &budgetTestHA19108{}}
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	t.Cleanup(cancelDaemon)
+
+	var dataplaneCompleted atomic.Bool
+	var sweepObserved atomic.Bool
+	var sweepCompleted atomic.Bool
+	const injectedBudget = 30 * time.Millisecond
+	d := &Daemon{
+		store:                  store,
+		applySem:               semaphore.NewWeighted(1),
+		daemonCtx:              daemonCtx,
+		shutdownBudgetOverride: injectedBudget,
+		shutdownStepObserver: func(step string, completed bool) {
+			switch step {
+			case "dataplane-stop":
+				dataplaneCompleted.Store(completed)
+				// Exhaust the remaining shutdown budget right after
+				// dataplane-stop succeeds so reset-helper-state-sweep sees 0
+				// remaining budget and is skipped (sweepOK == false).
+				time.Sleep(injectedBudget + 15*time.Millisecond)
+			case "reset-helper-state-sweep":
+				sweepObserved.Store(true)
+				sweepCompleted.Store(completed)
+			}
+		},
+	}
+	d.setDataplane(dp)
+	d.enterResetGeneration()
+
+	var runWg sync.WaitGroup
+	if err := d.runShutdownSequence(context.Background(), &runWg, func() {}, nil); err != nil {
+		t.Fatalf("runShutdownSequence: %v", err)
+	}
+
+	if !dataplaneCompleted.Load() {
+		t.Fatal("fixture: dataplane-stop did not succeed; this test covers dataplaneStopped==true with sweepOK==false")
+	}
+	if !sweepObserved.Load() || sweepCompleted.Load() {
+		t.Fatalf("fixture: reset-helper-state-sweep observed=%v completed=%v, want observed=true completed=false",
+			sweepObserved.Load(), sweepCompleted.Load())
+	}
+	_, dirty, _, present, err := configstore.ReadResetHandoff()
+	if err != nil || !present || dirty == "" {
+		t.Fatalf("reset handoff must be marked dirty when reset-helper-state-sweep is skipped/timed out: dirty=%q present=%v err=%v",
+			dirty, present, err)
+	}
+	if !strings.Contains(dirty, configstore.ResetHandoffReasonHelper) || !strings.Contains(dirty, "timed out or skipped") {
+		t.Errorf("dirty reason %q does not identify helper sweep timeout/skip", dirty)
+	}
+	if err := configstore.CheckResetHandoff(); !errors.Is(err, configstore.ErrResetHandoffDirty) {
+		t.Fatalf("CheckResetHandoff() = %v, want ErrResetHandoffDirty", err)
+	}
+}

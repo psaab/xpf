@@ -607,7 +607,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 				logFinalStats(ready, rt.Telemetry())
 			})
 		}
-		dataplaneStopped = budget.runStep("dataplane-stop", shutdownDataplaneStopCap, 0, func() {
+		resetReserve := time.Duration(0)
+		if d.isResetting() {
+			resetReserve = shutdownResetSweepCap
+		}
+		dataplaneStopped = budget.runStep("dataplane-stop", shutdownDataplaneStopCap, resetReserve, func() {
 			if hitless {
 				// Hitless: close Go handles only — BPF programs keep running (#9847).
 				if err := rt.Close(); err != nil {
@@ -625,8 +629,8 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 
 	// #10769 d05-F6 / #19108: on a reset shutdown, remove the helper's final
 	// state file ONLY once the helper is proven stopped. If dataplane-stop
-	// timed out, the helper may still be alive and rewrite its state file after
-	// a sweep, so fail closed by marking the reset handoff dirty.
+	// timed out, or if reset-helper-state-sweep itself timed out or was skipped
+	// due to budget exhaustion, fail closed by marking the reset handoff dirty.
 	if d.isResetting() {
 		if !dataplaneStopped {
 			slog.Error("reset shutdown: dataplane/helper stop timed out; helper may still recreate its state file — marking reset handoff dirty (#10769, #19108)")
@@ -635,9 +639,15 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			}
 			budget.observe("reset-helper-state-sweep", false)
 		} else {
-			budget.runStep("reset-helper-state-sweep", shutdownResetSweepCap, 0, func() {
+			sweepOK := budget.runStep("reset-helper-state-sweep", shutdownResetSweepCap, 0, func() {
 				d.removeResetHelperStateAfterStop(cfg)
 			})
+			if !sweepOK {
+				slog.Error("reset shutdown: helper state sweep timed out or skipped; marking reset handoff dirty (#10769, #19108)")
+				if derr := configstore.MarkResetHandoffDirty(configstore.ResetHandoffReasonHelper + ": helper state sweep timed out or skipped during shutdown"); derr != nil {
+					slog.Error("reset shutdown: cannot mark reset handoff dirty", "err", derr)
+				}
+			}
 		}
 	}
 
