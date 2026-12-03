@@ -421,6 +421,7 @@ func controlLinkVLANParentPlan18606For(cfg *config.Config, ifc *config.Interface
 	}
 	excludedZones := config.ZoneQuarantineExclusionsForConfig(cfg)
 	quarantined := config.QuarantinedZoneInterfaceKeys(cfg)
+	rgOwners := cfg.RethRGOwners()
 	for zoneName, zone := range cfg.Security.Zones {
 		if zone == nil {
 			continue
@@ -460,7 +461,7 @@ func controlLinkVLANParentPlan18606For(cfg *config.Config, ifc *config.Interface
 			if vlanID != 0 || controlLinkPlanDevice18623(cfg, ref, split.Base, split.HasUnit, plannedIfc, unit, tunnelNames) != bareDevice {
 				continue
 			}
-			if plannedIfc.RedundancyGroup > 0 || plannedIfc.LocalFabricMember != "" {
+			if rg, owned := cfg.RefRGFromOwners(ref, rgOwners); (owned && rg > 0) || plannedIfc.LocalFabricMember != "" {
 				plan.skipAddrs = true
 			}
 			if unit == nil || unit.Disable {
