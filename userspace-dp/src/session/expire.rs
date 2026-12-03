@@ -520,17 +520,17 @@ impl SessionTable {
                     // `closing_counters_keep_alive` for the
                     // change-detection bound; TIME_WAIT/RST keep
                     // their fixed fuse.
+                    let e_terminal = e_reset || (e_fin_own && e_fin_peer);
                     if companion_eligible
                         && e_closing
-                        && !e_reset
-                        && !(e_fin_own && e_fin_peer)
+                        && !e_terminal
                         && self.closing_counters_keep_alive(&key, e_nat, now_ns)
                     {
                         self.last_pop_stats.kept_alive_by_companion += 1;
                         continue;
                     }
                     if companion_eligible
-                        && self.companion_keeps_alive(&key, e_nat, e_reset, now_ns)
+                        && self.companion_keeps_alive(&key, e_nat, e_terminal, now_ns)
                     {
                         self.last_pop_stats.kept_alive_by_companion += 1;
                         continue;
@@ -1086,17 +1086,22 @@ impl SessionTable {
     /// both cross the timeout, and the flow reaps within one timeout window of
     /// its last activity in either direction (bounded, terminating).
     ///
-    /// #10885: close state constrains which direction can keep its peer alive.
-    /// A RST has no active half, and traffic from a FIN-owning companion must
-    /// not keep the opposite entry fresh. A non-FINed companion may still keep
-    /// its FINed peer alive for legitimate half-close traffic.
+    /// #10885 / #19086: close state constrains which direction can keep its
+    /// peer alive. A terminal expiring entry (RST or TIME_WAIT / both FINs)
+    /// always keeps its fixed fuse regardless of its companion's state (e.g. a
+    /// delayed pre-close import supplying a mixed-state ESTABLISHED reverse),
+    /// and a reset or FIN-owning companion cannot refresh its peer. A
+    /// non-FINed companion may still keep a single-FIN half-closed peer alive.
     fn companion_keeps_alive(
         &mut self,
         key: &SessionKey,
         entry_nat: NatDecision,
-        entry_reset: bool,
+        entry_terminal: bool,
         now_ns: u64,
     ) -> bool {
+        if entry_terminal {
+            return false;
+        }
         let companion_key = reverse_session_key(key, entry_nat);
         let companion_last_seen = match self.entry_by_key(&companion_key) {
             Some(companion) => {
@@ -1123,8 +1128,8 @@ impl SessionTable {
                 }
                 // #10885: a reset or a FIN-owning companion cannot provide
                 // refresh for this entry. A non-FINed companion remains eligible
-                // to keep a FINed peer alive during a legitimate half-close.
-                if entry_reset || companion.reset || (companion.closing && companion.fin_own) {
+                // to keep a single-FIN half-closed peer alive.
+                if companion.reset || (companion.closing && companion.fin_own) {
                     return false;
                 }
                 // Companion still within ITS idle window (complement of the

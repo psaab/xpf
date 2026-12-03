@@ -1746,3 +1746,122 @@ fn a_half_closed_copy_idle_while_another_worker_serves_stays_fenced_19063() {
     }
     assert!(f.has_row(2), "the half-closed copy stays fenced while the session is served");
 }
+
+/// #19086 (Codex R2 on #19063 cycle 2): a locally owned TIME_WAIT (both-FIN)
+/// forward whose reverse half is absent, followed by a delayed pre-close
+/// import supplying an ESTABLISHED pair. The incoming forward half is refused
+/// (the local terminal forward is still owned), while the absent reverse half
+/// installs as ESTABLISHED and non-closing. Even with fresh activity on the
+/// imported ESTABLISHED reverse, `companion_keeps_alive` must honour the
+/// expiring forward's both-FIN terminal state so the forward closes on its
+/// fixed fuse without sliding `last_seen_ns`.
+#[test]
+fn a_time_wait_forward_with_mixed_imported_reverse_closes_on_its_fixed_fuse_19086() {
+    let fin = crate::tcp_flags::TCP_FIN | crate::tcp_flags::TCP_ACK;
+    let ack = crate::tcp_flags::TCP_ACK;
+    let mut f = Fixture::new(0);
+    let t0 = f.t0;
+    f.activate(t0);
+    let key = f.row.key.clone();
+    let reverse = crate::session::reverse_session_key(&key, f.row.decision.nat);
+
+    // 1. Locally owned forward sees both FINs (TIME_WAIT), then its reverse
+    //    half is absent.
+    let t_term = {
+        let table = &mut f.workers[2].table;
+        assert!(table.lookup_with_origin(&key, t0 + SEC, fin).is_some());
+        table.account_packet_at(&key, 64, fin, 0, t0 + SEC);
+        assert!(table.lookup_with_origin(&reverse, t0 + 2 * SEC, fin).is_some());
+        table.account_packet_at(&reverse, 64, fin, 0, t0 + 2 * SEC);
+        assert_eq!(
+            table.close_class_wire_for(&key),
+            crate::session::TcpCloseClass::TimeWait.to_wire(),
+            "FIXTURE: forward is TIME_WAIT (both FINs)"
+        );
+        table.delete(&reverse);
+        assert!(
+            table.entry_with_origin(&reverse).is_none(),
+            "FIXTURE: reverse half is absent before the delayed import"
+        );
+        t0 + 2 * SEC
+    };
+    let fuse_s = u64::from(f.workers[2].table.timeout_secs_for(&key));
+    assert!(fuse_s > 0, "FIXTURE: forward has a fixed TIME_WAIT fuse");
+
+    // 2. Delayed pre-close import supplies an ESTABLISHED forward + reverse
+    //    pair to worker 2 through the production command queue.
+    let mut delayed_fwd = f.row.clone();
+    delayed_fwd.origin = SessionOrigin::SyncImport;
+    delayed_fwd.tcp_close_class = 0;
+    delayed_fwd.tcp_handshake_state = crate::session::TcpHandshakeState::Established.to_wire();
+    delayed_fwd.tcp_flags = ack;
+    delayed_fwd.metadata.is_reverse = false;
+    delayed_fwd.metadata.inactivity_timeout_ns = Some(120 * SEC);
+
+    let mut delayed_rev = delayed_fwd.clone();
+    delayed_rev.key = reverse.clone();
+    delayed_rev.metadata.is_reverse = true;
+    delayed_rev.decision.resolution = test_resolution();
+
+    {
+        let mut q = f.workers[2].queue.lock().expect("worker 2 queue");
+        q.push_back(WorkerCommand::UpsertSynced(delayed_fwd));
+        q.push_back(WorkerCommand::UpsertSynced(delayed_rev));
+    }
+    f.apply_commands(t_term + SEC);
+
+    // 3. Assert the mixed state: forward refused the import and stays
+    //    TIME_WAIT (SharedPromote), while the absent reverse installed as
+    //    ESTABLISHED non-closing (SyncImport).
+    {
+        let table = &f.workers[2].table;
+        assert_eq!(
+            table.entry_with_origin(&key).map(|(_, _, o)| o),
+            Some(SessionOrigin::SharedPromote),
+            "FIXTURE: locally owned terminal forward refused the delayed import"
+        );
+        assert_eq!(
+            table.close_class_wire_for(&key),
+            crate::session::TcpCloseClass::TimeWait.to_wire(),
+            "FIXTURE: forward stayed TIME_WAIT"
+        );
+        assert_eq!(
+            table.origin_and_closing_for(&reverse),
+            Some((SessionOrigin::SyncImport, false)),
+            "FIXTURE: absent reverse installed as non-closing SyncImport"
+        );
+        assert_eq!(
+            table.close_class_wire_for(&reverse),
+            0,
+            "FIXTURE: imported reverse is non-closing"
+        );
+        assert!(
+            u64::from(table.timeout_secs_for(&reverse)) > fuse_s,
+            "FIXTURE: imported reverse has a longer established timeout than the TIME_WAIT fuse"
+        );
+    }
+
+    // 4. Advance time 1s at a time. Activity on the established reverse keeps
+    //    the reverse's `last_seen_ns` fresh well past `t_term`; the TIME_WAIT
+    //    forward must still close on its fixed fuse (and never slide).
+    let mut now = t_term;
+    let mut gone = None;
+    while now < t_term + (fuse_s + 60) * SEC {
+        now += SEC;
+        if f.workers[2].table.entry_with_origin(&reverse).is_some() {
+            let _ = f.workers[2].table.lookup_with_origin(&reverse, now, ack);
+        }
+        f.round(now);
+        if !f.has_row(2) {
+            gone = Some((now - t_term) / SEC);
+            break;
+        }
+    }
+    eprintln!(
+        "#19086 mixed-state TIME_WAIT fuse: fuse_s={fuse_s} removed_after_s={gone:?}"
+    );
+    assert!(
+        gone.is_some_and(|s| s <= fuse_s + 3),
+        "#19086: TIME_WAIT forward with mixed-state imported ESTABLISHED reverse overran its fixed fuse {fuse_s}s (removed_after_s={gone:?})"
+    );
+}
