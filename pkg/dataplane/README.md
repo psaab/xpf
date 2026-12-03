@@ -2588,17 +2588,29 @@ compares verdicts, so the resolvable length is measured on both sides.
 - **Not derived from `boot_id`.** Every local user can read `boot_id`, and it
   travels in journal metadata (`_BOOT_ID`). An unkeyed derivation would be
   predictable, and a keyed one would need a long-lived secret at rest.
-- **Trust.** A stored file that is not a regular file owned by xpfd's user,
-  that has group or other permissions, or that holds anything but exactly
-  one record, is ignored and replaced: a planted key is a known key. The
-  checks run on the OPENED descriptor (`O_NOFOLLOW|O_NONBLOCK`, then
-  `f.Stat()`), so the file judged is the file read, a final symlink is
-  refused, and a FIFO planted at the path cannot block the apply, which
-  runs inside `CompileConfig` before XDP attach. Hardening against a hostile
-  parent directory is a tracked residual (#19095): `/run/xpf` is root-owned
-  0750 on a correct install, so writing it is already root-equivalent. The
-  unit keeps `/run/xpf` across stops (`RuntimeDirectoryPreserve=yes`,
-  `test/incus/xpfd.service`).
+- **Trust.** Both the parent directory and the key file are verified on open
+  descriptors before reading or publishing:
+  - **Parent directory & ancestors (#19095):** walked top-down from `/` one
+    component at a time via `openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`
+    and `fstat`-verified on every opened descriptor (no post-hoc path `stat`
+    or `EvalSymlinks` TOCTOU). Every ancestor must be a directory owned by
+    root (or the process's euid) without non-sticky world write or untrusted
+    group write; the immediate parent directory must additionally have no
+    group or world write (`mode & 0o022 == 0`). Non-absolute paths and raw
+    `.`/`..` segments are rejected before cleaning. On write, missing
+    components are created step by step via `mkdirat` (mode 0750), immediately
+    opened with `O_DIRECTORY|O_NOFOLLOW`, and `fstat`-validated before
+    descending so symlinks at any depth are never traversed. All reads and
+    atomic writes (`openat` with `O_CREAT|O_EXCL|O_NOFOLLOW`, `fchmod(0600)`,
+    `fsync`, `renameat`, `unlinkat` on error, and parent `fsync`) run relative
+    to that verified `dirfd` using only the validated base filename.
+  - **Key file (#19072):** opened via `openat` (`O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`)
+    and `fstat`-checked to require a regular file owned by xpfd's euid with
+    no group or other permissions (`mode & 0o077 == 0`) and holding exactly
+    one record. A final symlink is refused, and a FIFO planted at the path
+    cannot block `CompileConfig` before XDP attach.
+  - The unit keeps `/run/xpf` across stops (`RuntimeDirectoryPreserve=yes`,
+    `test/incus/xpfd.service`).
 - **Fallbacks.** With no readable `boot_id`, or no writable `/run/xpf`, the
   process uses a fresh key of its own, which was the behaviour before #19072.
   It is never a fixed key.
@@ -2617,12 +2629,20 @@ compares verdicts, so the resolvable length is measured on both sides.
   measurement.
 - **Tests.** The package `TestMain` points `rssBootKeyPath` at a temporary
   directory, so no test writes `/run/xpf`.
-  `compiler_rss_boot_key_19072_test.go` pins:
+  `compiler_rss_boot_key_19072_test.go` and `rss_boot_key_test.go` pin:
   - the same key across starts in one boot, and a different key across
     boots;
-  - every trust predicate: mode, owner (root only, and it fails rather than
-    skips without root), a symlink, a FIFO with and without a writer (each
-    bounded at 5 s), and exact-record format;
+  - every file trust predicate: mode, owner (root only, and it fails rather
+    than skips without root), a symlink, a FIFO with and without a writer
+    (each bounded at 5 s), and exact-record format;
+  - every parent-directory and ancestor trust predicate (#19095): symlink
+    parent (safe target, dangling, intermediate symlink with existing leaf,
+    and intermediate symlink 2 levels above missing leaf), group-writable
+    (`0770`) and world-writable (`0777` / `0757` / `1777`) parent,
+    foreign-owned parent and foreign-owned `0755` / sticky `1777` ancestors,
+    non-sticky swappable ancestor vs sticky ancestor, non-absolute / raw
+    `.`/`..` / invalid base paths, production `/` root walk, and dirfd-pinned
+    atomic write + ephemeral fallback without touching hostile targets;
   - the fallbacks.
 
   Each predicate has a mutant that only its own cell kills (#19072

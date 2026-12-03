@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,9 @@ const (
 func rssTestFiles(t *testing.T, bootID string) (keyPath, bootPath string) {
 	t.Helper()
 	dir := t.TempDir()
+	origRoot := rssBootKeyRootDir
+	rssBootKeyRootDir = dir
+	t.Cleanup(func() { rssBootKeyRootDir = origRoot })
 	keyPath = filepath.Join(dir, "run", "xpf", "rss-hash-key")
 	bootPath = filepath.Join(dir, "boot_id")
 	if err := os.WriteFile(bootPath, []byte(strings.ToUpper(bootID)+"\n"), 0o444); err != nil {
@@ -191,6 +195,113 @@ func TestRSSBootKeyRefusesAForeignOwner19072(t *testing.T) {
 	if err != nil || got != rssTestKey(0x56) {
 		t.Fatalf("key %x err %v: a key file owned by uid 65534 was used, want a fresh draw", got, err)
 	}
+
+	// #19095: a real kernel chown of the parent directory to a foreign uid must
+	// refuse both read and write and fall back to an ephemeral process key
+	// without overwriting the file in the foreign-owned directory.
+	keyPath2, bootPath2 := rssTestFiles(t, rssTestBootA)
+	if _, err := loadOrCreateBootRSSKey(keyPath2, bootPath2, rssTestRandom(0x12)); err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(keyPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(filepath.Dir(keyPath2), 65534, 65534); err != nil {
+		t.Fatalf("FIXTURE: chown parent dir: %v", err)
+	}
+	if _, err := readRSSBootKeyFile(keyPath2, rssTestBootA); !errors.Is(err, errUntrustedRSSBootKeyDir) {
+		t.Fatalf("readRSSBootKeyFile in real foreign-owned parent = %v, want errUntrustedRSSBootKeyDir", err)
+	}
+	if err := writeRSSBootKeyFile(keyPath2, rssTestBootA, rssTestKey(0x57)); !errors.Is(err, errUntrustedRSSBootKeyDir) {
+		t.Fatalf("writeRSSBootKeyFile in real foreign-owned parent = %v, want errUntrustedRSSBootKeyDir", err)
+	}
+	got2, err := loadOrCreateBootRSSKey(keyPath2, bootPath2, rssTestRandom(0x58))
+	if err != nil || got2 != rssTestKey(0x58) {
+		t.Fatalf("key %x err %v: foreign-owned parent was used, want ephemeral draw", got2, err)
+	}
+	afterBytes, err := os.ReadFile(keyPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(origBytes) {
+		t.Fatalf("file in real foreign-owned parent was overwritten despite refusal")
+	}
+	rssAssertNoTempFiles(t, filepath.Dir(keyPath2))
+
+	// #19095: real kernel chown of an ANCESTOR directory (both 0755 and sticky
+	// 1777) must refuse read and write because on POSIX/Linux the directory
+	// owner can rename/unlink children even under 0755 or sticky 1777.
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"0755 foreign ancestor", 0o755},
+		{"1777 sticky foreign ancestor", 0o777 | os.ModeSticky},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyPath3, bootPath3 := rssTestFiles(t, rssTestBootA)
+			if _, err := loadOrCreateBootRSSKey(keyPath3, bootPath3, rssTestRandom(0x13)); err != nil {
+				t.Fatal(err)
+			}
+			orig3, err := os.ReadFile(keyPath3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ancestor := filepath.Dir(filepath.Dir(keyPath3)) // .../run
+			if err := os.Chmod(ancestor, tc.mode); err != nil {
+				t.Fatalf("FIXTURE: chmod ancestor: %v", err)
+			}
+			if err := os.Chown(ancestor, 65534, 65534); err != nil {
+				t.Fatalf("FIXTURE: chown ancestor: %v", err)
+			}
+			if _, err := readRSSBootKeyFile(keyPath3, rssTestBootA); !errors.Is(err, errUntrustedRSSBootKeyDir) || !strings.Contains(err.Error(), ancestor) {
+				t.Fatalf("readRSSBootKeyFile under %s = %v, want errUntrustedRSSBootKeyDir naming %s", tc.name, err, ancestor)
+			}
+			if err := writeRSSBootKeyFile(keyPath3, rssTestBootA, rssTestKey(0x59)); !errors.Is(err, errUntrustedRSSBootKeyDir) || !strings.Contains(err.Error(), ancestor) {
+				t.Fatalf("writeRSSBootKeyFile under %s = %v, want errUntrustedRSSBootKeyDir naming %s", tc.name, err, ancestor)
+			}
+			got3, err := loadOrCreateBootRSSKey(keyPath3, bootPath3, rssTestRandom(0x5a))
+			if err != nil || got3 != rssTestKey(0x5a) {
+				t.Fatalf("loadOrCreateBootRSSKey under %s = (%x, %v), want ephemeral 0x5a", tc.name, got3, err)
+			}
+			after3, err := os.ReadFile(keyPath3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after3) != string(orig3) {
+				t.Fatalf("file under %s was overwritten despite refusal", tc.name)
+			}
+			rssAssertNoTempFiles(t, filepath.Dir(keyPath3))
+		})
+	}
+
+	// #19095: verify the unmodified production "/" top-down walk end-to-end on
+	// the root leg (under /tmp, which is root-owned in the testguard overlay).
+	t.Run("production root walk from /", func(t *testing.T) {
+		origRoot := rssBootKeyRootDir
+		rssBootKeyRootDir = "/"
+		t.Cleanup(func() { rssBootKeyRootDir = origRoot })
+
+		tmpDir, err := os.MkdirTemp("/tmp", "xpf-rss-root-19095-")
+		if err != nil {
+			t.Fatalf("FIXTURE: mkdirtemp /tmp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+		bootPath4 := filepath.Join(tmpDir, "boot_id")
+		if err := os.WriteFile(bootPath4, []byte(rssTestBootA+"\n"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		keyPath4 := filepath.Join(tmpDir, "run", "xpf", "rss-hash-key")
+		first, err := loadOrCreateBootRSSKey(keyPath4, bootPath4, rssTestRandom(0x5b))
+		if err != nil || first != rssTestKey(0x5b) {
+			t.Fatalf("first load from /: (%x, %v), want 0x5b", first, err)
+		}
+		second, err := loadOrCreateBootRSSKey(keyPath4, bootPath4, rssTestRandom(0x5c))
+		if err != nil || second != first {
+			t.Fatalf("second load from /: (%x, %v), want reused %x", second, err, first)
+		}
+	})
 }
 
 // It launches a goroutine (the 5 s bound), so the ./pkg/dataplane/ race leg
@@ -263,7 +374,7 @@ func TestRSSBootKeyFallsBackToAProcessKey19072(t *testing.T) {
 	})
 	t.Run("store unwritable", func(t *testing.T) {
 		_, bootPath := rssTestFiles(t, rssTestBootA)
-		blocker := filepath.Join(t.TempDir(), "file")
+		blocker := filepath.Join(filepath.Dir(bootPath), "file")
 		if err := os.WriteFile(blocker, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
