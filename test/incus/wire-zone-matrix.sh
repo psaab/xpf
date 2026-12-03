@@ -542,7 +542,7 @@ DMZSTUB
             STUB_INCUS_LOG="$ilog" STUB_EXEC_LOG="$elog" STUB_CREATED="${d}/created" \
             XPF_CLUSTER_LOCK="${d}/lock/lock" XPF_CLUSTER_OWNER="${d}/lock/owner" \
             XPF_CLUSTER_EPOCH="${d}/lock/epoch" XPF_CLUSTER_EPOCH_STATE_DIR="${d}/lock" \
-            XPF_CLUSTER_BUILD_PROBE=0 \
+            XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
             WIRE_ZONE_DMZ_UP_DEF="$dmz_up_def" \
             bash -c '
                 eval "$WIRE_ZONE_DMZ_UP_DEF"

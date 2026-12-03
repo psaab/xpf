@@ -2089,6 +2089,10 @@ they repeatedly bite:
   sibling git worktree sharing `git-common-dir` match), and the targets
   resolve from it in a clean environment, ignoring any inherited
   `FW0`/`FW1`/`INCUS_REMOTE`.
+  The map is keyed on the FULL canonical lock/owner/epoch paths (leaf
+  symlinks on lock/owner/epoch are refused). Any other tuple is refused,
+  except in a hermetic selftest with a mock incus
+  (`XPF_WITH_CLUSTER_TEST_MODE=1`).
   - `BPFRX_CLUSTER_ENV` unset: the wrapper exports the lock's env file.
   - Set to another cluster's file: the cell is refused.
   - Empty (the legacy local cluster): allowed only with the default tuple.
