@@ -1966,6 +1966,7 @@ func (d *Daemon) reconcileRGState() {
 		// skips ForceRGMaster so VRRP respects non-preempt config.
 		// The priority update fixes the dropped-event case (#86) while
 		// letting VRRP's preempt logic decide whether to transition.
+		postureResigned := false
 		if d.vrrpMgr != nil && !d.vrrpMgr.InSyncHold() && !noRethVRRP {
 			switch s.CheckVRRPPosture(time.Now(), expectedVRRP[rgID]) {
 			case vrrpPostureNeedsMaster:
@@ -1977,7 +1978,11 @@ func (d *Daemon) reconcileRGState() {
 					"rg", rgID)
 				// #18716 fold 3: the stable link-local leaves after
 				// this resign's burst, not on the BACKUP event.
-				d.resignRethRGReleasingLL(rgID, func(rg int) vipReleaseBarrier { return d.vrrpMgr.ResignRG(rg) })
+				// #19177: record postureResigned so the steady-state
+				// stable-LL pass below does not re-add or bump tenure
+				// in the same reconcile iteration.
+				postureResigned = true
+				d.resignRethRGReleasingLL(rgID, d.resignRethRG)
 			}
 		}
 
@@ -2030,9 +2035,20 @@ func (d *Daemon) reconcileRGState() {
 		// so stale addresses can exist without a state transition.
 		// Direct mode owns this inside reconcileDirectVIPOwnership();
 		// VRRP mode keeps the legacy per-tick add/remove behavior here.
+		// #19177: only genuine activation edges (tr.Changed && tr.Active)
+		// advance tenure via addStableRethLinkLocal; steady-state ticks use
+		// ensureStableRethLinkLocal (no tenure bump, no-op while a resign of
+		// the current tenure is pending), and a tick that just fired
+		// vrrpPostureNeedsResign skips the add/ensure entirely.
 		if !noRethVRRP {
 			if tr.Active {
-				d.addStableRethLinkLocal(rgID)
+				if !postureResigned {
+					if tr.Changed {
+						d.addStableRethLinkLocal(rgID)
+					} else {
+						d.ensureStableRethLinkLocal(rgID)
+					}
+				}
 			} else {
 				d.removeStableRethLinkLocal(rgID)
 			}

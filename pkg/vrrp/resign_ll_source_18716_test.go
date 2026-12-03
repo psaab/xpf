@@ -115,12 +115,33 @@ func TestResignBurstKeepsTheLearnedLinkLocalSource18716(t *testing.T) {
 			// consumer has taken that BACKUP event, so the event lands while
 			// the burst is gated; the consumer, like the fold-3 BACKUP arm
 			// with a resign pending, leaves the address alone.
+			// #19177: arm the BACKUP gate only after observing MASTER so the
+			// startup BACKUP event emitted by old.run() does not satisfy it.
+			masterSeen := make(chan struct{})
 			backupSeen := make(chan struct{})
+			stopEvents := make(chan struct{})
+			t.Cleanup(func() { close(stopEvents) })
 			go func() {
-				for ev := range oldMgr.Events() {
-					if ev.State == StateBackup {
-						close(backupSeen)
+				sawMaster := false
+				for {
+					select {
+					case <-stopEvents:
 						return
+					case ev, ok := <-oldMgr.Events():
+						if !ok {
+							return
+						}
+						if !sawMaster {
+							if ev.State == StateMaster {
+								sawMaster = true
+								close(masterSeen)
+							}
+							continue
+						}
+						if ev.State == StateBackup {
+							close(backupSeen)
+							return
+						}
 					}
 				}
 			}()
@@ -193,6 +214,16 @@ func TestResignBurstKeepsTheLearnedLinkLocalSource18716(t *testing.T) {
 			t.Cleanup(func() { stopPrio0RunTestInstance(t, old) })
 			t.Cleanup(func() { stopPrio0RunTestInstance(t, peer) })
 			oldMgr.ForceRGMaster(1)
+			select {
+			case <-masterSeen:
+			case <-time.After(2 * time.Second):
+				t.Fatal("setup: old master never emitted StateMaster")
+			}
+			select {
+			case <-backupSeen:
+				t.Fatal("setup: backupSeen closed before forced resign")
+			default:
+			}
 			waitPrio0TestMasterPriority(t, peer, 200) // the peer learned the master, from the stable LL
 			if peer.getState() != StateBackup {
 				t.Fatalf("setup: peer state %s, want BACKUP", peer.getState())
