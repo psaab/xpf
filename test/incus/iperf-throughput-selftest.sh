@@ -837,7 +837,7 @@ legacy_expected = {
     "stream_zero_intervals_total": 16,
     "stream_zero_intervals_outside_events_total": 16,
     "stream_zero_intervals_outside_events": [
-        {"stream": str(sid), "start": float(sec), "end": float(sec + 1), "gbps": 0.0}
+        {"stream": str(sid), "start": float(sec), "end": float(sec + 1), "gbps": 0.0, "wall_start_utc": ""}
         for sec in (4, 5)
         for sid in range(1, 9)
     ],
@@ -1145,8 +1145,8 @@ assert fixB["stream_zero_intervals_resume_excused_total"] == 2, fixB
 assert post_out["stream_zero_intervals_resume_excused_total"] == 2, post_out
 assert post_out["stream_zero_intervals_outside_events_total"] == 2, post_out
 assert post_out["stream_zero_intervals_outside_events"] == [
-    {"stream": "1", "start": 70.001, "end": 71.001, "gbps": 0.046},
-    {"stream": "1", "start": 71.001, "end": 72.001, "gbps": 0.0},
+    {"stream": "1", "start": 70.001, "end": 71.001, "gbps": 0.046, "wall_start_utc": ""},
+    {"stream": "1", "start": 71.001, "end": 72.001, "gbps": 0.0, "wall_start_utc": ""},
 ], post_out
 
 # Genuine outside intervals past T + 10s (74s) STILL fail and populate events.
@@ -1203,6 +1203,23 @@ details_line="$(
 )"
 [[ "$details_line" == $'0.05\t2\ts1 [70.001-71.001s]=0.0460G, s1 [71.001-72.001s]=0.0000G' ]] \
 	|| bad "#19188: ha_zero_interval_details must emit threshold, excused count, and offending events, got: $details_line"
+python3 - "${align19188_dir}/post-outside.metrics.json" "${align19188_dir}/post-outside-utc.metrics.json" <<'PY'
+import json, sys
+
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+m["stream_zero_intervals_outside_events"][0]["wall_start_utc"] = "2026-11-01T13:35:05.763Z"
+m["stream_zero_intervals_outside_events"][1]["wall_start_utc"] = "2026-11-01T13:35:06.763Z"
+json.dump(m, open(sys.argv[2], "w", encoding="utf-8"))
+PY
+details_utc_line="$(
+	(
+		set +eu
+		eval "$zero_details_src"
+		ha_zero_interval_details "${align19188_dir}/post-outside-utc.metrics.json"
+	)
+)"
+[[ "$details_utc_line" == $'0.05\t2\ts1 [70.001-71.001s @2026-11-01T13:35:05.763Z]=0.0460G, s1 [71.001-72.001s @2026-11-01T13:35:06.763Z]=0.0000G' ]] \
+	|| bad "#19188/#19168: ha_zero_interval_details must include @wall_start_utc when present, got: $details_utc_line"
 grep -qF '<= ${zero_gbps_threshold} Gbit/s' "$FAILOVER" \
 	|| bad "#19188: test-failover.sh must state the <= zero_gbps_threshold Gbit/s threshold in zero-interval reporting"
 grep -qF '${outside_events_note}' "$FAILOVER" \

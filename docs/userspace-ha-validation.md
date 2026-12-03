@@ -790,11 +790,39 @@ named in the cell's text.
 **The cells.**
 
 - **Outside the windows:** `stream_zero_intervals_outside_events_total`, the
-  "per-stream zero intervals outside the crash and planned-move windows" cell
-  (`MAX_STREAM_ZERO_INTERVALS`, default 0). It counts every zero interval that
-  is not wholly inside a registered window. Planned-move zeros are scored by
-  their move cell instead, so they are never counted twice. A stall that
-  outlasts its window counts here too.
+  "per-stream zero/low (`<= zero_gbps_threshold` Gbit/s) intervals outside the
+  crash and planned-move windows" cell (`MAX_STREAM_ZERO_INTERVALS`, default
+  0). It counts every zero/low interval that is not wholly inside a registered
+  window. Planned-move zeros are scored by their move cell instead, so they
+  are never counted twice. A stall that outlasts its window counts here too.
+  The producer records up to 64 offending intervals in
+  `stream_zero_intervals_outside_events` as 5-key objects
+  (`{"stream", "start", "end", "gbps", "wall_start_utc"}`), where
+  `wall_start_utc` is the iperf3 client's test-start timestamp plus the
+  per-stream interval offset (degrading cleanly to `""` when the log has no
+  valid start timestamp). When non-zero, `ha_zero_interval_details` appends up
+  to 16 entries (`s<id> [<start>-<end>s @<utc>]=<gbps>G`, omitting `@<utc>`
+  when empty, plus `+<N> more` when truncated) and `; evidence <dir>` (only
+  when archiving succeeded) to the verdict line (#19188, #19168).
+- **Evidence (#19168).** Every run, PASS or FAIL, runs
+  `failover_archive_evidence` right after the capture/gate block and before
+  any verdict, copying its iperf3 evidence into `FAILOVER_ARTIFACT_DIR`
+  (default `${TMPDIR:-/var/worktrees/.cache/tmpdir}/failover-evidence/<UTC>-<pid>`)
+  and printing `==> failover iperf3 evidence archived to <dir> (#19168)` on
+  success. The evidence is:
+  - the per-stream json-stream log, whose LAN-host copy at
+    `/tmp/iperf3-failover.log` the next run overwrites;
+  - the metrics JSON;
+  - the producer and gate stderr;
+  - `outside-zero-intervals.tsv` (`stream`, `start_s`, `end_s`, `gbps`,
+    `wall_start_utc`), written atomically only when `metrics.ok` is `true`
+    (skipped with a warning when `ok != true`).
+  Archiving refuses symlinks and same-file source/destination paths, cleans up
+  partial copies on error, and never aborts the run. Retention under the
+  default `failover-evidence/` root is capped by `FAILOVER_ARTIFACT_KEEP`
+  (default `20`), pruning only oldest `<UTC>-<pid>` run dirs; caller-supplied
+  custom `FAILOVER_ARTIFACT_DIR` paths are never pruned. A gate that keeps a
+  result dir per run should point `FAILOVER_ARTIFACT_DIR` into it.
 - **Whole run:** `zero_intervals_total` is aggregate zero intervals PLUS
   per-stream zero intervals, with no window excluded. The crash alone zeroes
   every stream for 1–3 intervals (8 streams give 8–24), so a fixed limit of 2
