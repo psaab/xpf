@@ -358,18 +358,36 @@ func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
 	printSessionFooter(resp)
 }
 
+// maxSessionLimit mirrors the daemon's hard ceiling in
+// pkg/grpcapi/server_sessions.go (getSessionsLegacy / getSessionsCursor).
+// Once a response already contains maxSessionLimit rows, raising `limit`
+// cannot return more entries; the operator must narrow with a filter.
+const maxSessionLimit = 10000
+
 // printSessionFooter prints the section's `Total sessions:` terminator and,
 // when the response returned fewer rows than matched (#19039), an explicit
 // truncation notice so operators cannot mistake a capped hash-order slice
 // (default limit 100 or server cap 10000) for the full table.
 //
 // `Total sessions: <N>` stays unchanged on its own line so existing harness
-// parsers (#19038) keep matching it.
+// parsers (#19038) keep matching it. The hint names the full gate-accepted
+// `show security flow session limit <n>` form (with `limit <n>` before flag
+// leaves like `brief`/`nat`, because `limit` is not yet registered in
+// pkg/cmdtree/tree.go's `show security flow session` option map).
 func printSessionFooter(resp *pb.GetSessionsResponse) {
+	if resp == nil {
+		return
+	}
 	fmt.Printf("Total sessions: %d\n", resp.Total)
-	if int(resp.Total) > len(resp.Sessions) {
-		fmt.Printf("Showing %d of %d sessions (truncated); use 'limit <n>' or a filter\n",
-			len(resp.Sessions), resp.Total)
+	shown := len(resp.Sessions)
+	if int(resp.Total) > shown {
+		if shown >= maxSessionLimit {
+			fmt.Printf("Showing %d of %d sessions (truncated at server cap); narrow with a filter\n",
+				shown, resp.Total)
+		} else {
+			fmt.Printf("Showing %d of %d sessions (truncated); use 'show security flow session limit <n>' or a filter\n",
+				shown, resp.Total)
+		}
 	}
 }
 
