@@ -951,17 +951,6 @@ func (e *Engine) startWorker() {
 	go e.actionWorker()
 }
 
-// Close stops the action worker and explicitly abandons any queued or in-flight
-// actions (#9916 F-131). Safe to call even if the worker was never started, and
-// safe to call twice (the second drain finds an empty queue). Called from the
-// daemon shutdown path.
-//
-// Shutdown does NOT run the queued remediations: up to 64 serial commits (each
-// with a 60s lock-retry deadline plus FRR reload and Rust sync) would risk the
-// systemd TimeoutStopSec, and the lifetime context is already cancelled so the
-// commits would abort anyway. Instead every abandoned action is counted in
-// DroppedShutdown, the queue gauge is reset to zero, and a single INFO log names
-// the count — the drain the old docstring claimed, made honest.
 // BeginShutdown non-blockingly closes stopCh and cancels the engine's lifetime
 // context so no new remediation actions start and any in-flight commitFn aborts
 // immediately (#19108). Safe to call ahead of Close; Close still joins workers
@@ -980,6 +969,17 @@ func (e *Engine) BeginShutdown() {
 	})
 }
 
+// Close stops the action worker and explicitly abandons any queued or in-flight
+// actions (#9916 F-131). Safe to call even if the worker was never started, and
+// safe to call twice (the second drain finds an empty queue). Called from the
+// daemon shutdown path.
+//
+// Shutdown does NOT run the queued remediations: up to 64 serial commits (each
+// with a 60s lock-retry deadline plus FRR reload and Rust sync) would risk the
+// systemd TimeoutStopSec, and the lifetime context is already cancelled so the
+// commits would abort anyway. Instead every abandoned action is counted in
+// DroppedShutdown, the queue gauge is reset to zero, and a single INFO log names
+// the count — the drain the old docstring claimed, made honest.
 func (e *Engine) Close() {
 	e.BeginShutdown()
 	e.workerWG.Wait()

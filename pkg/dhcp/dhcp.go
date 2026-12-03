@@ -1130,10 +1130,12 @@ func (m *Manager) QuiesceBegin() {
 	m.mu.Unlock()
 }
 
-// WaitRecompileTimeout joins any recompile callback that was already in flight
-// when QuiesceBegin latched, bounded by timeout (#19108). Returns true if the
-// join completed before timeout.
+// WaitRecompileTimeout latches QuiesceBegin (idempotent, preventing a race
+// between scheduleRecompile's recompileWG.Add(1) and Wait) and joins any
+// recompile callback already in flight, bounded by timeout (#19108). Returns
+// true if the join completed before timeout.
 func (m *Manager) WaitRecompileTimeout(timeout time.Duration) bool {
+	m.QuiesceBegin()
 	if timeout <= 0 {
 		return false
 	}
