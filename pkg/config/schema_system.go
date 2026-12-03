@@ -267,7 +267,13 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 				"source-address":   {desc: "Source address for this peer", args: 1, placeholder: "<ip>", valueType: ValueIPAddress, validator: ValidateIPAddress, children: nil},
 			}},
 		"trusted-key": {desc: "Trusted authentication key id", args: 1, multi: true, placeholder: "<key-id>", valueType: ValueInteger, validator: ValidateIntegerMin(1), refuseNonLeafBlockChildren: true, children: nil},
-		"authentication-key": {desc: "NTP authentication key", args: 1, placeholder: "<key-id>", children: map[string]*schemaNode{
+		// #19195: leaf-complete body (type, value); arm closedWorld so
+		// typos inside an authentication-key stanza fail at commit.
+		// packedFlatRun + packedTail keep the one-line Junos forms
+		// (`set system ntp authentication-key 5 type md5 value <key>` and
+		// `authentication-key 5 type md5 value <key>;`) valid while still
+		// rejecting unknown sibling keywords.
+		"authentication-key": {desc: "NTP authentication key", args: 1, placeholder: "<key-id>", closedWorld: true, packedFlatRun: true, packedTail: true, children: map[string]*schemaNode{
 			"type":  {desc: "Key type", args: 1, placeholder: "<type>", children: nil},
 			"value": {desc: "Key value", args: 1, placeholder: "<value>", children: nil},
 		}},
@@ -346,10 +352,17 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 			wildcard: syslogFacilitySeverityLeaf(),
 			children: syslogDestinationModifiers(nil)},
 		"source-address": {desc: "Default source address for syslog hosts", args: 1, placeholder: "<ip>", valueType: ValueIPAddress, validator: ValidateIPAddress, children: nil},
-		"time-format": {desc: "Syslog timestamp format", args: 1, placeholder: "<format>", children: map[string]*schemaNode{
-			"year":        {desc: "Include year in timestamp", children: nil},
-			"millisecond": {desc: "Include milliseconds in timestamp", children: nil},
-		}},
+		// #19195: leaf-complete body (year, millisecond); arm closedWorld
+		// + keyValidator so unknown keywords fail at commit in both the
+		// braced block (`time-format { year; xpfbogus 5; }`) and inline/set
+		// forms (`time-format year { xpfbogus 5; }`, `time-format xpfbogus`).
+		"time-format": {desc: "Syslog timestamp format", args: 1, placeholder: "<format>", closedWorld: true, packedFlatRun: true, packedTail: true,
+			keyValueType: ValueEnumOf, keyValueDesc: "year | millisecond", keyValueExamples: []string{"year", "millisecond"},
+			keyValidator: ValidateEnum([]string{"year", "millisecond"}),
+			children: map[string]*schemaNode{
+				"year":        {desc: "Include year in timestamp", children: nil},
+				"millisecond": {desc: "Include milliseconds in timestamp", children: nil},
+			}},
 		"archive": {desc: "Global syslog archive settings", children: map[string]*schemaNode{
 			"size":              {desc: "Maximum file size before rotation", args: 1, placeholder: "<size>", children: nil},
 			"files":             {desc: "Number of archive files to retain", args: 1, placeholder: "<count>", children: nil},
