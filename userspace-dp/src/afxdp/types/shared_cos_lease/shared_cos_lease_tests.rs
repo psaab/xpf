@@ -2535,42 +2535,67 @@ fn v8_release_unused_v8_counter_excludes_step3_noop() {
 #[test]
 fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
     // N worker threads hammer acquire+release on their own slots within a
-    // single epoch (fixed clock -> no rotation). Under ANY interleaving the
-    // class ledger must equal the sum of the per-worker grants at
-    // quiescence, stay within [0, cap], and never underflow. An over- or
-    // under-decrement in the release CAS would break the invariant.
+    // single epoch (fixed clock -> no rotation). Under ANY interleaving:
+    // - each worker's slot returns to its pre-churn balance (seed = 1 B),
+    // - the class ledger stays within [sum(worker_grants), cap] and never
+    //   underflows or over-admits,
+    // - `packed_granted == sum(worker_grants) + unrecredited` holds EXACTLY
+    //   to the single byte, where `unrecredited = total_released - recredited`
+    //   is strictly bounded by `exhausted..=512 * exhausted` (#19079), and
+    // - the next epoch rotation clears any rollback-exhausted slack back to 0.
+    // An over- or under-decrement in the release CAS, a silent class-ledger
+    // leak without a rollback-exhaustion count, or a recredit counter mismatch
+    // breaks the invariant immediately.
     use std::sync::Arc as StdArc;
+    const PER_ACQUIRE_BYTES: u64 = 512;
     let lease = StdArc::new(SharedCoSQueueLease::new_v8(12_500_000, 4 * 1024 * 1024, 4, 3));
     for w in 0..4 {
         lease.rehydrate_worker_active_count(w, 1);
     }
     // Publish the epoch once (single-threaded) so all threads share a tag.
     let now = EPOCH_DURATION_NS;
-    let _ = lease.acquire_v8(0, now, 1);
+    let seed = lease.acquire_v8(0, now, 1);
+    assert_eq!(seed, 1, "initial seed acquire must grant 1 byte");
     const ROUNDS: u64 = 3_000;
     let mut handles = Vec::new();
     for w in 0..4usize {
         let lease = StdArc::clone(&lease);
-        handles.push(std::thread::spawn(move || {
+        handles.push(std::thread::spawn(move || -> u64 {
+            let mut released: u64 = 0;
             for _ in 0..ROUNDS {
-                let g = lease.acquire_v8(w, now, 512);
+                let g = lease.acquire_v8(w, now, PER_ACQUIRE_BYTES);
                 if g > 0 {
                     lease.release_unused_v8(w, g);
+                    released += g;
                 }
             }
+            released
         }));
     }
+    let mut total_released: u64 = 0;
     for h in handles {
-        h.join().unwrap();
+        total_released += h.join().unwrap();
     }
+    assert!(
+        total_released > 0,
+        "concurrent churn must exercise acquire+release"
+    );
     let v8 = lease.v8.as_ref().unwrap();
-    let (_c_tag, class_granted) =
+    let (c_tag, class_granted) =
         PackedEpochGrant::unpack(v8.epoch.packed_granted.0.load(Ordering::Acquire));
     let mut sum: u64 = 0;
     for slot in v8.worker_grants.iter() {
-        let (_t, g) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
+        let (t, g) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
+        assert_eq!(
+            t, c_tag,
+            "all worker slots must remain on the single epoch tag"
+        );
         sum += g as u64;
     }
+    assert_eq!(
+        sum, seed,
+        "per-worker grant slots must return to the {seed}-byte seed after every worker releases its grants"
+    );
     // sum <= class always (release under-decrement / mid-acquire is the only
     // slack, both keep class >= sum). cap = 12.5MB/s * 200µs = 2500 B.
     assert!(
@@ -2615,10 +2640,66 @@ fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
          box was busy: do not raise the bound (#7062)",
         4 * ROUNDS
     );
-    assert_eq!(
-        sum, class_granted as u64,
-        "ledger invariant sum(worker_grants) == packed_granted after concurrent churn"
+    // #19079: bounded-retry rollback exhaustion (`MAX_ROLLBACK_RETRIES = 16`)
+    // is accepted production behaviour (#1229 v7 §7.3, `epoch.rs`, `lease.rs`):
+    // when `tag_checked_rollback` exhausts under contention, Step 3 leaves the
+    // claimed grant debited in `packed_granted` until the next 200 µs epoch
+    // rotation (fail-closed bounded under-admission, never over-admission) and
+    // skips `release_recredited_bytes`.
+    //
+    // #7062 relaxed `exhausted == 0` above to `< ROUNDS` but left a bare
+    // `assert_eq!(sum, class_granted)` here, which failed on every single
+    // exhaustion (`left: 1, right: 513` / `1025` / `1537`). Instead of
+    // loosening the ledger check, assert the EXACT byte-for-byte conservation
+    // law and couple every un-recredited byte tightly to `exhausted`:
+    //   - `class_granted == sum + (total_released - recredited)` (0-byte slack)
+    //   - `exhausted <= unrecredited <= PER_ACQUIRE_BYTES * exhausted`
+    //     (each exhaustion drops one grant in 1..=512; a partial grant <512
+    //     can occur if an earlier exhaustion pushed packed_granted near cap).
+    // When `exhausted == 0`, this collapses strictly to `unrecredited == 0`
+    // and `class_granted == sum == 1`.
+    let recredited = lease.v8_release_recredited_bytes();
+    assert!(
+        recredited <= total_released,
+        "re-credited bytes ({recredited}) must never exceed released bytes ({total_released})"
     );
+    let unrecredited = total_released - recredited;
+    assert_eq!(
+        class_granted as u64,
+        sum + unrecredited,
+        "exact ledger conservation: packed_granted ({class_granted}) must equal \
+         sum(worker_grants) ({sum}) + un-recredited rollback-exhausted bytes \
+         ({unrecredited} = released {total_released} - recredited {recredited}; \
+         exhausted={exhausted})"
+    );
+    assert!(
+        unrecredited >= exhausted && unrecredited <= PER_ACQUIRE_BYTES * exhausted,
+        "un-recredited bytes ({unrecredited}) must lie in [{exhausted}, {}] \
+         for {exhausted} rollback exhaustions of 1..={PER_ACQUIRE_BYTES}-byte grants",
+        PER_ACQUIRE_BYTES * exhausted
+    );
+    // Prove any exhausted-rollback slack is strictly single-epoch bounded:
+    // the next epoch rotation atomically resets both class and worker ledgers.
+    lease.maybe_rotate_epoch_v8(now + EPOCH_DURATION_NS);
+    let (next_c_tag, next_class_granted) =
+        PackedEpochGrant::unpack(v8.epoch.packed_granted.0.load(Ordering::Acquire));
+    assert_eq!(
+        next_c_tag,
+        c_tag.wrapping_add(1),
+        "rotation must advance epoch tag"
+    );
+    assert_eq!(
+        next_class_granted, 0,
+        "rotation must clear packed_granted (including any rollback-exhausted slack)"
+    );
+    for (w, slot) in v8.worker_grants.iter().enumerate() {
+        let (t, g) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
+        assert_eq!(
+            t, next_c_tag,
+            "worker {w} slot must advance to next epoch tag"
+        );
+        assert_eq!(g, 0, "rotation must clear worker {w} grant slot");
+    }
 }
 
 /// #4260 (hb166 R-3) — v8 epoch seqlock writer/reader ordering.
