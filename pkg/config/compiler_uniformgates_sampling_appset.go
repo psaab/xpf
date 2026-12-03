@@ -109,6 +109,18 @@ func runUniformGatesSamplingAppSet(tree *ConfigTree, cfg *Config, opts compileOp
 		}
 	}
 
+	// #19202: port-mirroring ingress-interface definedness gate. Strict
+	// commit rejects an ingress interface naming no configured interface or
+	// logical unit; tolerant load / peer-sync downgrades to a warning (#1960).
+	if err := validatePortMirroringIngressInterfaceDefinedStrict(cfg); err != nil {
+		if opts.lenientPortMirroringIngressDefined19202 {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("port-mirroring ingress interface defined (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #2217 Finding B: application-set member cross-reference. An
 	// `applications application-set <set>` member referencing neither a defined
 	// application (user / junos-* predefined) nor a defined nested

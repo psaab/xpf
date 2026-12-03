@@ -46,6 +46,10 @@ func mirrorSurfaceCLIStore(t *testing.T) *configstore.Store {
 		t.Fatalf("EnterConfigure() error = %v", err)
 	}
 	if err := store.LoadOverride(`
+interfaces {
+    ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
+    ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
+}
 forwarding-options {
     port-mirroring {
         instance armed {

@@ -19,6 +19,7 @@ func zoneChildrenConfig15670(t *testing.T, extra string) *ConfigTree {
  ge-0/0/0 { unit 0 { family inet { address 192.0.2.1/24; } } }
 }
 security {
+ address-book { global { address wl1 192.0.2.10/32; address wl2 192.0.2.20/32; } }
  screen { ids-option safe { tcp { land; } } }
  zones { security-zone trust {
   interfaces { ge-0/0/0.0; }
@@ -125,6 +126,8 @@ func TestStandardZoneChildrenCommitAndStayBound15670(t *testing.T) {
 func TestStandardZoneChildrenFlatSet15670(t *testing.T) {
 	cfg, err := CompileConfig(buildTree(t, []string{
 		"set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24",
+		"set security address-book global address wl1 192.0.2.10/32",
+		"set security address-book global address wl2 192.0.2.20/32",
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 		"set security zones security-zone trust application-tracking",
 		"set security zones security-zone trust source-identity-log",

@@ -2288,7 +2288,7 @@ func compilePortMirroring(node *Node, fo *ForwardingOptionsConfig, lenient bool,
 					shapeErr("port-mirroring instance %q: unknown input statement %q is not modelled; it would be silently dropped — remove it", inst.name, child.Name())
 				}
 			}
-			if ingressNode := inputNode.FindChild("ingress"); ingressNode != nil {
+			for _, ingressNode := range inputNode.FindChildren("ingress") {
 				for _, child := range ingressNode.Children {
 					if child.Name() != "interface" {
 						shapeErr("port-mirroring instance %q: unknown ingress statement %q is not modelled; it would be silently dropped — remove it", inst.name, child.Name())
@@ -2318,7 +2318,7 @@ func compilePortMirroring(node *Node, fo *ForwardingOptionsConfig, lenient bool,
 					mi.InputRate = n
 				}
 			}
-			if ingressNode := inputNode.FindChild("ingress"); ingressNode != nil {
+			for _, ingressNode := range inputNode.FindChildren("ingress") {
 				addIngress := func(v string) error {
 					key := LinuxIfName(v)
 					if owner, dup := ingressOwner[key]; dup {
@@ -2342,17 +2342,35 @@ func compilePortMirroring(node *Node, fo *ForwardingOptionsConfig, lenient bool,
 				}
 				for _, child := range ingressNode.Children {
 					if child.Name() == "interface" {
-						vals := child.Keys[1:]
-						if len(vals) == 0 {
-							if v := nodeVal(child); v != "" {
-								vals = []string{v}
-							}
+						// #19199: validate and read ALL values across
+						// child.Keys[1:] and leaf child.Children; reject empty
+						// `interface;` / `interface { }`, empty quoted tokens,
+						// nested sub-blocks (including empty `{ }`), and
+						// multi-token block children via shapeErr (strict
+						// reject, lenient warn).
+						if len(child.Keys) <= 1 && len(child.Children) == 0 {
+							shapeErr("port-mirroring instance %q: `input ingress interface` requires at least one interface name — add an interface or remove the empty statement (#19199)", inst.name)
+							continue
 						}
-						for _, v := range vals {
+						for _, v := range child.Keys[1:] {
 							if v == "" {
+								shapeErr("port-mirroring instance %q: `input ingress interface` contains an empty interface name — remove it (#19199)", inst.name)
 								continue
 							}
 							if err := addIngress(v); err != nil {
+								return err
+							}
+						}
+						for _, vn := range child.Children {
+							if vn == nil || len(vn.Children) > 0 || !vn.IsLeaf || len(vn.Keys) != 1 || vn.Keys[0] == "" {
+								tok := ""
+								if vn != nil && len(vn.Keys) > 0 {
+									tok = strings.Join(vn.Keys, " ")
+								}
+								shapeErr("port-mirroring instance %q: malformed `input ingress interface` block entry %q (expected one bare interface name per statement, no nested block) — fix or remove it (#19199)", inst.name, tok)
+								continue
+							}
+							if err := addIngress(vn.Keys[0]); err != nil {
 								return err
 							}
 						}

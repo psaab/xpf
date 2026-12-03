@@ -28,7 +28,12 @@ func TestPortMirroringSplitHierarchicalMerges15650(t *testing.T) {
 	// Two port-mirroring blocks inside one forwarding-options, same instance
 	// split input/output, plus a second forwarding-options root with another
 	// instance. All must survive merged.
-	text := `forwarding-options {
+	text := `interfaces {
+    ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+    ge-0/0/2 { unit 0 { family inet { address 10.0.2.1/24; } } }
+    ge-0/0/4 { unit 0 { family inet { address 10.0.4.1/24; } } }
+}
+forwarding-options {
     port-mirroring {
         instance span1 {
             input {
@@ -94,7 +99,11 @@ forwarding-options {
 
 func TestPortMirroringSplitInputOutputChildren15650(t *testing.T) {
 	// Repeated input / output children inside a single instance block.
-	text := `forwarding-options {
+	text := `interfaces {
+    ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+    ge-0/0/1 { unit 0 { family inet { address 10.0.1.1/24; } } }
+}
+forwarding-options {
     port-mirroring {
         instance span1 {
             input { ingress { interface ge-0/0/0.0; } }
@@ -143,7 +152,10 @@ func TestPortMirroringSplitLenientMerges15650(t *testing.T) {
 func TestPortMirroringOutputFirstAcrossRoots15650(t *testing.T) {
 	// Output fragment arrives before any ingress, in an earlier root: the
 	// zero-ingress gate must fire only on the final merged instance.
-	text := `forwarding-options {
+	text := `interfaces {
+    ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } }
+}
+forwarding-options {
     port-mirroring {
         instance span1 { output { interface ge-0/0/1.0; } }
     }

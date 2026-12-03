@@ -433,6 +433,19 @@ func runUniformGatesClusterZone(tree *ConfigTree, cfg *Config, opts compileOpts)
 		}
 	}
 
+	// #19202: security-zone white-list address-book definedness gate. Strict
+	// commit rejects a white-list entry naming no defined address or
+	// address-set in the zone or global address book; tolerant load / peer-sync
+	// downgrades to a warning (#1960).
+	if err := validateZoneWhiteListDefinedStrict(cfg); err != nil {
+		if opts.lenientZoneWhiteListDefined19202 {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("zone white-list defined (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #11061: fabric ingress zone stamps identify a security zone, not a
 	// routing instance. Reject zones whose members are split across routing
 	// instances so a valid zone stamp cannot resolve to MAIN or an arbitrary RI.

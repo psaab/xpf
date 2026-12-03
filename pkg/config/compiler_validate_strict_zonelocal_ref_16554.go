@@ -97,6 +97,9 @@ func reservedZoneLocalRefs(cfg *Config) []reservedZoneLocalRef {
 			continue
 		}
 		checkBook(fmt.Sprintf("security-zone %q address-book ", zn), z.AddressBook)
+		for _, tok := range z.WhiteList {
+			add(fmt.Sprintf("security zones security-zone %q white-list", zn), tok)
+		}
 	}
 	// Security policies (zone-pair, then global).
 	checkPolicy := func(scope string, pol *Policy) {

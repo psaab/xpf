@@ -1144,10 +1144,10 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"unit scheduler-map",
 		"unit shaping-rate":
 		return true
-	// forwarding-options: 22 pairs (#16580 adds dhcp-relay
-	// active-server-group; the pair reaches exactly the v4
-	// dhcp-relay level and the dhcpv6 family level, both of which
-	// compile the relay-level default).
+	// forwarding-options: 26 pairs (#16580 adds dhcp-relay
+	// active-server-group; #19204 adds the 4 port-mirroring elision pairs;
+	// the dhcp-relay pair reaches exactly the v4 dhcp-relay level and the
+	// dhcpv6 family level, both of which compile the relay-level default).
 	case "dhcp-relay active-server-group",
 		"dhcp-relay group",
 		"dhcp-relay server-group",
@@ -1160,11 +1160,19 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"inet6 mode",
 		"inet output",
 		"inet6 output",
+		// #19204: complete the elided chain under `forwarding-options
+		// port-mirroring instance <I>` (`input ingress interface <if>` and
+		// `output interface <if>`). All four pairs are unique to
+		// port-mirroring in setSchema.
+		"ingress interface",
+		"input ingress",
 		"input rate",
 		"instance input",
 		"instance family",
+		"instance output",
 		"output flow-server",
 		"output inline-jflow",
+		"output interface",
 		"output source-address",
 		"overrides maximum-hop-count",
 		"overrides maximum-packet-rate",

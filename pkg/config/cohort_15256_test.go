@@ -74,6 +74,7 @@ func TestScreen15256_UnknownStillRejected(t *testing.T) {
 
 func TestPortMirroring15256_ProbeCasesRefusedOrWarn(t *testing.T) {
 	valid := []string{
+		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set forwarding-options port-mirroring instance pm1 input ingress interface ge-0/0/0.0",
 		"set forwarding-options port-mirroring instance pm1 output interface ge-0/0/1.0",
 	}

@@ -96,8 +96,11 @@ func TestCompactNormalizeScopePreservesCompiledResult8690(t *testing.T) {
 		ctx := contextFor(parent)
 		pre := ""
 		switch siteKeyEarly {
+		case "forwarding-options port-mirroring instance":
+			pre = `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } } } `
 		case "forwarding-options port-mirroring instance xpfarg input rate":
 			v1, v2 = "1", "2"
+			pre = `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.0.1/24; } } } } `
 			ctx = "input { ingress { interface ge-0/0/0.0; } } output { interface ge-0/0/1.0; } "
 		case "system archival configuration archive-sites":
 			v1, v2 = "scp://backup@10.0.0.1:/configs", "scp://backup@10.0.0.2:/configs"
@@ -112,7 +115,7 @@ func TestCompactNormalizeScopePreservesCompiledResult8690(t *testing.T) {
 			elidedText = pre + nest(parent, ctx+stanza+" "+s.leaf+";")
 		}
 		if siteKeyEarly == "forwarding-options port-mirroring instance" {
-			elidedText = nest(parent,
+			elidedText = pre + nest(parent,
 				"port-mirroring instance "+v1+" input ingress interface ge-0/0/0.0; "+
 					"port-mirroring instance "+v1+" output interface ge-0/0/1.0;")
 		}
@@ -161,8 +164,8 @@ func TestCompactNormalizeScopePreservesCompiledResult8690(t *testing.T) {
 					" { input { ingress { interface ge-0/0/0.0; } } " +
 					"output { interface ge-0/0/1.0; } } }"
 			}
-			bracedV1 = nest(parent, mirror(v1))
-			bracedV2 = nest(parent, mirror(v2))
+			bracedV1 = pre + nest(parent, mirror(v1))
+			bracedV2 = pre + nest(parent, mirror(v2))
 		}
 		if siteKeyEarly == "security nat nat64 rule-set xpfarg source-pool" {
 			bracedV1 = pre + nest(parent, "rule-set xpfarg { prefix 64:ff9b::/96; source-pool "+v1+"; }")
@@ -553,6 +556,7 @@ func TestCompactNormalizeScopePreservesCompiledResult8690(t *testing.T) {
 		// dropped value, not a bypass of the missing-AS gate (which still
 		// rejects a genuinely absent process AS).
 		"protocols bgp local-as":                           "HAND-MEASURED: the braced form compiles with both pass modes; the elided form is rejected without normalization by the #11313 missing-router-AS gate, and accepted with normalization on. The census also asserts the normalized output equals the braced compiled config, preserving the authored process local-AS.",
+		"forwarding-options port-mirroring instance":       "HAND-MEASURED (#19204): the braced form compiles with both pass modes; with normalization disabled, the elided form (`port-mirroring instance V input ingress interface ge-0/0/0.0; port-mirroring instance V output interface ge-0/0/1.0;`) leaves `instance` packed onto the `port-mirroring` node's Keys and trips the #15256 `len(node.Keys) > 1` shape gate (`statement \"instance\" is not modelled (only `instance <name>` is supported)`), while genuine instance-less global `port-mirroring input ...` stays rejected because `(\"port-mirroring\", \"input\")` is excluded from scope. With normalization enabled, the elided chain folds and compiles identically to the braced form.",
 		"routing-instances xpfname protocols bgp local-as": "HAND-MEASURED: the per-instance braced form compiles with both pass modes; the elided form is rejected without normalization by #11313 and accepted with normalization on. The census asserts the normalized output equals the braced compiled config, preserving the authored process local-AS.",
 		"security dynamic-address feed-server xpfarg hostname": "the gate refuses the CONSEQUENCE of the drop. " +
 			"Measured with the pass disabled, elided `feed-server f1 hostname " +

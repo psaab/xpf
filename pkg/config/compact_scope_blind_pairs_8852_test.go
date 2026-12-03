@@ -181,7 +181,14 @@ var knownBlindScopePairs8852 = map[string]string{
 	// #12810 admits these schema pairs; the census has no compact site for
 	// a zero-argument container head, so per-pair equivalence is measured by
 	// the sampling-instance and family-only fixtures instead.
-	"instance input":            "plain-container",
+	"instance input": "plain-container",
+	// #19204: complete the elided chain under port-mirroring instance
+	// (`input ingress interface <if>` and `output interface <if>`). Both heads
+	// are plain containers (args==0, no wildcard, has children); fold
+	// correctness is measured by the port-mirroring elision tests and
+	// TestCompactNormalizeScopePreservesCompiledResult8690.
+	"input ingress":             "plain-container",
+	"instance output":           "plain-container",
 	"inet output":               "plain-container",
 	"inet6 output":              "plain-container",
 	"forwarding-options family": "plain-container",

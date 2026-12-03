@@ -34,13 +34,16 @@ func mirrorOrderStore(t *testing.T) *configstore.Store {
 		"zulu", "delta", "november", "alpha", "kilo", "echo", "mike", "golf",
 	}
 	for i, name := range names {
+		ifName := "ge-0/0/" + string(rune('1'+i))
 		for _, line := range []string{
+			// #19202: port-mirroring ingress interfaces must be defined under `interfaces`.
+			"set interfaces " + ifName + " unit 0 family inet address 10.0." + string(rune('1'+i)) + ".1/24",
 			// #16723: one ingress interface may be mirrored by only one
 			// instance (later strict gate), so each instance mirrors a
 			// distinct ingress interface; the ordering subject (instance
 			// names from a map) is unchanged.
 			"set forwarding-options port-mirroring instance " + name + " output interface ge-0/0/9",
-			"set forwarding-options port-mirroring instance " + name + " input ingress interface ge-0/0/" + string(rune('1'+i)),
+			"set forwarding-options port-mirroring instance " + name + " input ingress interface " + ifName,
 		} {
 			if _, err := store.LoadSet(line); err != nil {
 				t.Fatalf("LoadSet(%q) error = %v", line, err)

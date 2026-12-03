@@ -1027,6 +1027,80 @@ func validatePortMirroringIngressAliasStrict(cfg *Config) error {
 	return nil
 }
 
+// validatePortMirroringIngressInterfaceDefinedStrict (#19202) hard-rejects, at
+// commit / commit-check, a `forwarding-options port-mirroring instance <I>
+// input ingress interface <if>` naming an interface or logical unit that is not
+// defined under `interfaces` (nor materialized as lo0 / an IPsec secure-tunnel
+// bind-interface / an interface-level tunnel's implicit unit 0). Without this
+// gate, typos and absorbed multi-leaf tokens committed cleanly and silently
+// dropped at runtime in the mirror snapshot builder.
+//
+// Declared-ness is judged through the shared declaredInterfaceIndex +
+// unresolvedInterfaceRef helpers so Junos (`ge-0/0/0.0`) and Linux
+// (`ge-0-0-0.0`) spellings, bare interfaces, logical/VLAN units, RETHs, and
+// legitimately dotted declared names all stay legal. Instances are walked in
+// sorted name order so the first-reported error is deterministic.
+func validatePortMirroringIngressInterfaceDefinedStrict(cfg *Config) error {
+	if cfg == nil || cfg.ForwardingOptions.PortMirroring == nil {
+		return nil
+	}
+	insts := cfg.ForwardingOptions.PortMirroring.Instances
+	if len(insts) == 0 {
+		return nil
+	}
+	declared := declaredInterfaceIndex(cfg)
+	names := make([]string, 0, len(insts))
+	for name := range insts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		inst := insts[name]
+		if inst == nil {
+			continue
+		}
+		for _, input := range inst.Input {
+			if input == "" {
+				continue
+			}
+			if ok, reason := portMirroringIngressRefDefined19202(cfg, declared, input); !ok {
+				return fmt.Errorf("forwarding-options port-mirroring instance %q: input ingress interface %q is not defined (%s); define it under `interfaces` in the same commit (#19202)",
+					name, input, reason)
+			}
+		}
+	}
+	return nil
+}
+
+func portMirroringIngressRefDefined19202(cfg *Config, declared map[string]*InterfaceConfig, ref string) (bool, string) {
+	reason := unresolvedInterfaceRef(declared, ref)
+	if reason == "" {
+		return true, ""
+	}
+	if ref == "lo0" || ref == "lo0.0" {
+		return true, ""
+	}
+	if _, bound := cfg.SecureTunnelNetdevForRef(ref); bound {
+		return true, ""
+	}
+	s := splitInterfaceRefWithDeclared(func(n string) bool {
+		_, ok := declared[n]
+		return ok
+	}, ref)
+	if !s.HasUnit {
+		if _, unitZeroBound := cfg.SecureTunnelNetdevForRef(ref + ".0"); unitZeroBound {
+			return true, ""
+		}
+		return false, reason
+	}
+	if unitNum, _, err := CanonicalLogicalUnit(s.UnitTok); err == nil && unitNum == 0 {
+		if ifc := declared[s.Base]; ifc != nil && ifc.Tunnel != nil && !ifc.AuthoredUnits {
+			return true, ""
+		}
+	}
+	return false, reason
+}
+
 // validateSamplingSourceAddressesStrict rejects source-address values that
 // cannot be bound by the flow exporter (#11445). Sampling source addresses
 // belong to an explicit inet/inet6 family, and a literal collector address

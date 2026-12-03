@@ -967,7 +967,7 @@ var schemaForwardingOptions = &schemaNode{desc: "Packet forwarding options", chi
 			"input": {desc: "Mirrored input traffic (rate, ingress interfaces)", children: map[string]*schemaNode{
 				"rate": {desc: "Sample 1-in-N packets (0 mirrors every packet)", args: 1, placeholder: "<rate>", children: nil},
 				"ingress": {desc: "Interfaces to mirror at ingress", children: map[string]*schemaNode{
-					"interface": {desc: "Ingress interface to mirror", args: 1, multi: true, placeholder: "<interface>", children: nil},
+					"interface": {desc: "Ingress interface to mirror", args: 1, multi: true, placeholder: "<interface>", children: nil, refuseNonLeafBlockChildren: true},
 				}},
 				"egress": {desc: "Egress mirroring (not modelled; rejected by compiler gate)", children: map[string]*schemaNode{
 					"interface": {desc: "Egress interface", args: 1, multi: true, placeholder: "<interface>", children: nil},

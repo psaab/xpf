@@ -38,8 +38,6 @@ firewall policer xpfarg logical-interface-policer	UNCLASSIFIED
 firewall policer xpfarg then discard	UNCLASSIFIED
 firewall policer xpfarg then forwarding-class	UNCLASSIFIED
 firewall policer xpfarg then loss-priority	UNCLASSIFIED
-forwarding-options port-mirroring instance xpfarg input ingress interface	REFUSED
-forwarding-options port-mirroring instance xpfarg output interface	UNCLASSIFIED
 interfaces xpfname aggregated-ether-options lacp active	COMMITS-DIFFERENT
 interfaces xpfname aggregated-ether-options lacp passive	COMMITS-DIFFERENT
 interfaces xpfname aggregated-ether-options lacp periodic	COMMITS-DIFFERENT
@@ -214,7 +212,7 @@ security zones security-zone xpfarg interfaces xpfname host-inbound-traffic prot
 security zones security-zone xpfarg interfaces xpfname host-inbound-traffic system-services	UNCLASSIFIED
 security zones security-zone xpfarg source-identity-log	REFUSED
 security zones security-zone xpfarg unidirectional-session-refreshing	REFUSED
-security zones security-zone xpfarg white-list	REFUSED
+security zones security-zone xpfarg white-list	UNCLASSIFIED
 services flow-monitoring version9 template xpfarg template-refresh-rate seconds	COMMITS-DIFFERENT
 services flow-monitoring version-ipfix template xpfarg ipv4-template export-extension	COMMITS-DIFFERENT
 services flow-monitoring version-ipfix template xpfarg ipv6-template export-extension	COMMITS-DIFFERENT

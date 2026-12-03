@@ -870,6 +870,52 @@ func validateZoneInterfaceDefinedStrict(cfg *Config) error {
 	return nil
 }
 
+// validateZoneWhiteListDefinedStrict (#19202) hard-rejects, at commit /
+// commit-check, a `security zones security-zone <z> white-list <name>` entry
+// that names no defined address or address-set in either the zone's address
+// book (zone-local or attached named address book, already folded by
+// resolveNamedAddressBooks15672) or the global address book. Without this gate,
+// typos and absorbed multi-leaf tokens committed cleanly as references to
+// nothing. Zones are walked in sorted name order so the first-reported error is
+// deterministic.
+func validateZoneWhiteListDefinedStrict(cfg *Config) error {
+	if cfg == nil {
+		return nil
+	}
+	ab := cfg.Security.AddressBook
+	for _, zoneName := range sortedZoneNames(cfg) {
+		zone := cfg.Security.Zones[zoneName]
+		if zone == nil || len(zone.WhiteList) == 0 {
+			continue
+		}
+		for _, name := range zone.WhiteList {
+			if name == "" {
+				continue
+			}
+			defined := false
+			if zone.AddressBook != nil {
+				if _, ok := zone.AddressBook.Addresses[name]; ok {
+					defined = true
+				} else if _, ok := zone.AddressBook.AddressSets[name]; ok {
+					defined = true
+				}
+			}
+			if !defined && !isReservedZoneLocalToken(name) && ab != nil {
+				if _, ok := ab.Addresses[name]; ok {
+					defined = true
+				} else if _, ok := ab.AddressSets[name]; ok {
+					defined = true
+				}
+			}
+			if !defined {
+				return fmt.Errorf("security zone %q white-list %q is not a defined address or address-set in the zone or global address book; define `security address-book global address %s <prefix>` (or in the zone's address book) in the same commit (#19202)",
+					zoneName, name, name)
+			}
+		}
+	}
+	return nil
+}
+
 // validateHostInboundTokensStrict rejects an unknown / typo'd
 // `security zones <z> host-inbound-traffic { system-services <tok>; protocols
 // <tok>; }` token at commit (#3200). The schema models system-services /

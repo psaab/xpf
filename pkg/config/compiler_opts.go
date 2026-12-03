@@ -1650,6 +1650,13 @@ type compileOpts struct {
 	// tolerant load / peer-sync (#1960); the userspace builder's scoped
 	// duplicate check still scope-drops the second claimant at runtime.
 	lenientPortMirroringIngressAlias15651 bool
+	// lenientPortMirroringIngressDefined19202 (#19202) downgrades the
+	// post-section port-mirroring ingress-interface definedness gate
+	// (validatePortMirroringIngressInterfaceDefinedStrict) to a cfg.Warnings
+	// entry on tolerant load / peer-sync (#1960); an already-persisted or
+	// peer-synced config still boots and the mirror builder skips the
+	// unresolved input interface at runtime.
+	lenientPortMirroringIngressDefined19202 bool
 	// lenientSamplingSourceAddress (#11445) downgrades invalid sampling flow
 	// export source-address literals or family mismatches to warnings during
 	// tolerant load / peer-sync. Strict commit rejects them because the
@@ -2327,6 +2334,12 @@ type compileOpts struct {
 	// legitimate dynamic-interface reference (the #4191 over-rejection class).
 	// Same doctrine as lenientZoneInterfaceMembership.
 	lenientZoneInterfaceDefined bool
+	// lenientZoneWhiteListDefined19202 (#19202) downgrades the security-zone
+	// white-list address-book definedness gate (validateZoneWhiteListDefinedStrict)
+	// to a cfg.Warnings entry on tolerant load / peer-sync (#1960); an
+	// already-persisted or peer-synced config still boots and white-list
+	// remains accepted-only (#15670).
+	lenientZoneWhiteListDefined19202 bool
 	// lenientZoneInterfacesNonEmpty (#6525) downgrades the zone-interfaces
 	// NON-EMPTY gate (validateZoneInterfacesNonEmptyStrict) from a hard compile
 	// error to a cfg.Warnings entry. The strict commit / commit-check path
@@ -4136,6 +4149,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientSamplingInstanceConflicts = true
 	o.lenientSamplingInputRate = true
 	o.lenientPortMirroringIngressAlias15651 = true
+	o.lenientPortMirroringIngressDefined19202 = true
 	o.lenientSamplingSourceAddress = true
 	o.lenientFamilyMembers17196 = true
 	o.lenientSSHKnownHosts16770 = true
@@ -4207,6 +4221,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientZoneInterfaceMembership = true
 	o.lenientFabricZoneRoutingInstance = true
 	o.lenientZoneInterfaceDefined = true
+	o.lenientZoneWhiteListDefined19202 = true
 	o.lenientZoneInterfacesNonEmpty = true
 	o.lenientNestedZonePair = true
 	o.lenientZoneInterfacePackedTail = true

@@ -1245,14 +1245,30 @@ func compileZoneBody15668(instNode *Node, instName string, schema *schemaNode, s
 				recordUnknownSecurityZoneChild11575(zone, prop.Keys)
 			}
 		case "white-list":
-			// Junos: `white-list [ name ... ]` — screen-bypass allowlist
-			// refs. Empty (no name) is malformed and poisons.
-			names := prop.Keys[1:]
-			bad := len(names) == 0 || len(prop.Children) > 0
-			for _, n := range names {
+			// Junos: `white-list [ name ... ]` / `white-list { name; ... }` —
+			// screen-bypass allowlist refs (#15670, #19199). Empty (no name),
+			// empty tokens, or nested sub-blocks under a member are malformed
+			// and poison the zone.
+			var names []string
+			bad := false
+			for _, n := range prop.Keys[1:] {
 				if n == "" {
 					bad = true
+					break
 				}
+				names = append(names, n)
+			}
+			if !bad {
+				for _, ch := range prop.Children {
+					if ch == nil || len(ch.Children) > 0 || !ch.IsLeaf || len(ch.Keys) != 1 || ch.Keys[0] == "" {
+						bad = true
+						break
+					}
+					names = append(names, ch.Keys[0])
+				}
+			}
+			if len(names) == 0 {
+				bad = true
 			}
 			if bad {
 				recordUnknownSecurityZoneChild11575(zone, prop.Keys)

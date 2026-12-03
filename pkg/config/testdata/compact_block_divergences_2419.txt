@@ -313,7 +313,6 @@ firewall family inet6 filter xpfarg interface-specific	empty
 firewall filter xpfarg interface-specific	empty
 firewall policer xpfarg logical-interface-policer	empty
 forwarding-options allow-dataplane-sleep	empty
-forwarding-options port-mirroring instance xpfarg output interface	empty
 interfaces xpfname aggregated-ether-options lacp active	empty
 interfaces xpfname aggregated-ether-options lacp passive	empty
 interfaces xpfname unit xpfarg family inet address xpfarg preferred	empty

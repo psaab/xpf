@@ -463,7 +463,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 				"timeout":                         {desc: "Timeout in seconds for advanced-connection-tracking table", args: 1, scalar: true, placeholder: "<seconds>", valueType: ValueInteger, valueDesc: "timeout in seconds", valueExamples: []string{"60", "300"}, validator: ValidateInteger(0, 86400), children: nil},
 				"track-all-policies-to-this-zone": {desc: "Mandate all policies to this zone to do connection track lookup", nodeValidator: validateZoneFlagNode15670, children: nil},
 			}},
-			"white-list":           {desc: "Allowlist for all IP screen options in this zone", args: 1, multi: true, scalar: true, placeholder: "<white-list-name>", children: nil},
+			"white-list":           {desc: "Allowlist for all IP screen options in this zone", args: 1, multi: true, scalar: true, placeholder: "<white-list-name>", children: nil, refuseNonLeafBlockChildren: true},
 			"screen":               {desc: "Screen profile name", args: 1, scalar: true, placeholder: "<screen-name>", children: nil},
 			"host-inbound-traffic": {desc: "Host inbound traffic", children: hostInboundSchemaChildren()},
 			// #3061: zone-local address book. Same entry grammar as the

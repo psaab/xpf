@@ -8,7 +8,6 @@ firewall policer xpfarg logical-interface-policer
 firewall policer xpfarg then discard
 firewall policer xpfarg then forwarding-class
 firewall policer xpfarg then loss-priority
-forwarding-options port-mirroring instance xpfarg input ingress interface
 interfaces xpfname aggregated-ether-options lacp periodic
 interfaces xpfname tunnel routing-instance destination
 interfaces xpfname tunnel wireguard listen-port
