@@ -465,7 +465,9 @@ if [[ "$MODE" == selftest ]]; then
             rm -rf "${MATRIX_DMZ_TMPDIRS[@]}"
         fi
     }
-    trap matrix_dmz_cleanup EXIT INT TERM
+    trap matrix_dmz_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     matrix_dmz_up_case() {
         local cname="$1" tname="$2" want_v4="$3" want_v6="$4" want_gw4="$5"
         local tmp_base="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
@@ -558,7 +560,7 @@ DMZSTUB
         grep -q "^init images:debian/trixie ${want_ref}$" "$ilog" || ok=0
         grep -q "^config device add ${want_ref} eth0 nic nictype=sriov parent=mlx0 vlan=50$" "$ilog" || ok=0
         ! grep -q "$tname" "$ilog" || ok=0
-        grep -q "^${want_ref} :: python3 - ${want_v4} ${want_gw4} eth0$" "${elog}.ref" || ok=0
+        grep -qxF "${want_ref} :: python3 - ${want_v4} ${want_gw4} eth0" "${elog}.ref" || ok=0
         [[ "$unit" == *"addr replace ${want_v4}/24 dev eth0"* \
             && "$unit" == *"addr replace ${want_v6}/64 dev eth0"* \
             && "$unit" != *"172.16.80."* ]] || ok=0
