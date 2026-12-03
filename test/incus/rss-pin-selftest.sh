@@ -543,6 +543,7 @@ soak_stub_tree() { # <soak script>
 	cp "$LIB" "$d/rss-pin.sh"
 	printf '%s\n' 'xpf_enter_destructive_cluster_cell() { :; }' >"$d/cluster-cell.sh"
 	printf '%s\n' 'FW0=fw0 FW1=fw1 CLUSTER_LAN_HOST=lan IPERF_TARGET4=192.0.2.1 IPERF_TARGET6=' >"$d/cluster-env.sh"
+	printf '%s\n' 'ha_assert_no_apt_activity() { return 0; }' >"$d/ha-assurance-lib.sh"
 	cat >"$d/rg_move_soak.py" <<'PY'
 import json, os, sys
 args = sys.argv[1:]
@@ -564,7 +565,7 @@ soak_run() { # <label> <pass|fail> <drift: yes|no> -> "rc verdict reason"
 	lab_nodes
 	bash -c 'source "$1"; rss_pin fw0 fw1' _ "$LIB" >/dev/null 2>&1
 	rm -rf "$out"
-	(cd "$T/soakstub" && env XPF_RSS_PIN=1 XPF_SKIP_APT_QUIET=1 SOAK_OUT="$out" STUB_SOAK_MODE="$mode" STUB_SOAK_DRIFT="$drift" \
+	(cd "$T/soakstub" && env XPF_RSS_PIN=1 SOAK_OUT="$out" STUB_SOAK_MODE="$mode" STUB_SOAK_DRIFT="$drift" \
 		STUB_SOAK_DRIFT_KEY="$RANDKEY_B" bash ./rg-move-soak.sh >"$T/soak-$label.log" 2>&1)
 	rc=$?
 	adapt=$(bash -c 'source "$1"; harness_adapt_smoke_cells "$2" "$3"' _ "$SCRIPT_DIR/harness-result.sh" "$rc" "$T/soak-$label.log" 2>/dev/null | tail -1)

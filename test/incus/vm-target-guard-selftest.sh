@@ -238,7 +238,10 @@ case "${1:-}" in
 			echo "host-tool-shim: refusing systemctl" >&2
 			exit 125
 		fi
-		echo masked >"$g/systemd/masked-${2:-unknown}"
+		shift
+		for unit in "$@"; do
+			echo masked >"$g/systemd/masked-${unit}"
+		done
 		;;
 	*)
 		exit 1
@@ -335,15 +338,16 @@ grep -q 'exec loss:target -- systemctl show ' "$CALLS" || fail "#19114 drifted s
 grep -q 'daemon-reload' "$CALLS" && fail "#19114 drifted systemctl shim with loaded/enabled unit must NOT run daemon-reload"
 ok "#19114 drifted systemctl shim repairs shim first and re-queries systemctl show via verified shim"
 
-# 9. xpf_mask_apt_daily_timers masks both timers idempotently (including absent units) and fails closed on mask or exec errors.
+# 9. xpf_mask_apt_daily_timers stops both, disables both with --no-reload, and masks both in one call (tolerating absent units) and fails closed on mask or exec errors.
 : >"$GUEST_ROOT/systemd/systemctl.log"
 INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="$GUEST_BIN" \
 	xpf_mask_apt_daily_timers loss:target || fail "#19114 mask apt timers failed"
-for unit in apt-daily.timer apt-daily-upgrade.timer; do
-	grep -qx "stop $unit" "$GUEST_ROOT/systemd/systemctl.log" || fail "#19114 did not stop $unit"
-	grep -qx "disable $unit" "$GUEST_ROOT/systemd/systemctl.log" || fail "#19114 did not disable $unit"
-	grep -qx "mask $unit" "$GUEST_ROOT/systemd/systemctl.log" || fail "#19114 did not mask $unit"
-done
+expected_mask_log=$'stop apt-daily.timer apt-daily-upgrade.timer\ndisable --no-reload apt-daily.timer apt-daily-upgrade.timer\nmask apt-daily.timer apt-daily-upgrade.timer'
+actual_mask_log=$(cat "$GUEST_ROOT/systemd/systemctl.log")
+[[ "$actual_mask_log" == "$expected_mask_log" ]] \
+	|| fail "#19114 unexpected systemctl ordering in xpf_mask_apt_daily_timers: got [$actual_mask_log]"
+[[ -f "$GUEST_ROOT/systemd/masked-apt-daily.timer" && -f "$GUEST_ROOT/systemd/masked-apt-daily-upgrade.timer" ]] \
+	|| fail "#19114 mask apt timers did not mask both timers"
 INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="$GUEST_BIN" GUEST_ABSENT_TIMERS=1 \
 	xpf_mask_apt_daily_timers loss:target || fail "#19114 mask apt timers failed when units absent"
 if INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="$GUEST_BIN" GUEST_MASK_FAIL=1 \
@@ -354,7 +358,7 @@ if INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="
 	xpf_mask_apt_daily_timers loss:target 2>/dev/null; then
 	fail "#19114 mask apt timers should fail closed on incus exec error"
 fi
-ok "#19114 xpf_mask_apt_daily_timers stops/disables/masks both timers idempotently and fails closed on mask/exec errors"
+ok "#19114 xpf_mask_apt_daily_timers runs stop-both -> disable-both --no-reload -> mask-both and fails closed on mask/exec errors"
 
 # 10. Provisioning wiring: cluster-setup.sh and setup.sh both mask apt-daily timers during VM provisioning.
 prov_cluster=$(sed -n '/^provision_vm() {/,/^}/p' "$SCRIPT_DIR/cluster-setup.sh")
