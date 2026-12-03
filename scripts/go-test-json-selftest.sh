@@ -690,7 +690,7 @@ EOT
 chmod +x "$SG/killed" "$SG/logged"
 out=$(bash "$here/go-test-json.sh" "" "$SG/killed" ./... 2>&1); rc=$?
 check "signal death: go-test-json keeps the ordinary FAIL (exit 1, not VOID 3)" "$rc" "1"
-case "$out" in *"go-test TRUNCATED: fake/pkg: the test binary was killed by signal hangup"*) ok "signal death: the truncated package and signal are named";;
+case "$out" in *"go-test TRUNCATED: fake/pkg: output ended with \"signal: hangup\""*) ok "signal death: the truncated package and signal are named";;
 	*) bad "signal death: no TRUNCATED banner in: $out";; esac
 wout=$(bash "$here/go-test-watch.sh" "$SG/killed" test ./... 2>&1); wrc=$?
 check "signal death: go-test-watch keeps the ordinary FAIL (exit 1)" "$wrc" "1"
@@ -705,7 +705,7 @@ for sig in "segmentation fault (core dumped)" "aborted (core dumped)" "user defi
 	chmod +x "$SG/named$i"
 	out=$(bash "$here/go-test-json.sh" "" "$SG/named$i" ./... 2>&1); rc=$?
 	check "signal death \"$sig\": ordinary FAIL (exit 1)" "$rc" "1"
-	case "$out" in *"go-test TRUNCATED: fake/pkg: the test binary was killed by signal $sig;"*) ok "signal death \"$sig\": named";;
+	case "$out" in *"go-test TRUNCATED: fake/pkg: output ended with \"signal: $sig\""*) ok "signal death \"$sig\": named";;
 		*) bad "signal death \"$sig\": no TRUNCATED banner in: $out";; esac
 done
 cat > "$SG/partial" <<'EOT'
@@ -715,7 +715,7 @@ exit 1
 EOT
 chmod +x "$SG/partial"
 out=$(bash "$here/go-test-json.sh" "" "$SG/partial" ./... 2>&1); rc=$?
-case "$out" in *"go-test TRUNCATED: fake/pkg: the test binary was killed by signal killed;"*) ok "signal death after a partial write: named";;
+case "$out" in *"go-test TRUNCATED: fake/pkg: output ended with \"signal: killed\""*) ok "signal death after a partial write: named";;
 	*) bad "signal death after a partial write: no TRUNCATED banner in: $out";; esac
 # Codex F2: the binary reached its own summary ("FAIL") and THEN printed a
 # bare "signal: killed" (a TestMain reporting a child's death): not a death.
@@ -752,7 +752,7 @@ EOT
 sed -i 's/^import (/import (\n\t"fmt"/' "$SG/m/s_test.go"
 out=$(cd "$SG/m" && bash "$here/go-test-json.sh" "" go -count=1 ./... 2>&1); rc=$?
 check "real signal death, text path: ordinary FAIL (exit 1)" "$rc" "1"
-case "$out" in *"go-test TRUNCATED: sigdeath: the test binary was killed by signal killed"*) ok "real signal death, text path: named";;
+case "$out" in *"go-test TRUNCATED: sigdeath: output ended with \"signal: killed\""*) ok "real signal death, text path: named";;
 	*) bad "real signal death, text path: no TRUNCATED banner in: $out";; esac
 SJ="$SG/s.json"; : > "$SJ"
 out=$(cd "$SG/m" && bash "$here/go-test-json.sh" "$SJ" go -count=1 ./... 2>&1); rc=$?
@@ -809,11 +809,17 @@ case "$out" in *"TRUNCATED"*) bad "D3 stub: a signal line after \"working...PASS
 	*) bad "D3 stub: no SIGNAL-AMBIGUOUS banner in: $out";; esac
 out=$(bash "$here/go-test-json.sh" "" "$SG/d4" ./... 2>&1); rc=$?
 check "D4 stub: ordinary FAIL (exit 1)" "$rc" "1"
-case "$out" in *"go-test TRUNCATED: fake/pkg: the test binary was killed by signal killed;"*) ok "D4 stub: an earlier PASS line does not hide the death";;
+case "$out" in *"go-test TRUNCATED: fake/pkg: output ended with \"signal: killed\""*) ok "D4 stub: an earlier PASS line does not hide the death";;
 	*) bad "D4 stub: an earlier PASS line hid the death: $out";; esac
 out=$(bash "$here/go-test-json.sh" "" "$SG/d4adj" ./... 2>&1); rc=$?
 case "$out" in *"TRUNCATED"*) bad "D4 adjacent stub: text-only ambiguity claimed as a death: $out";;
-	*"go-test SIGNAL-AMBIGUOUS: fake/pkg:"*) ok "D4 adjacent stub: a death right after a PASS line is named as ambiguous, not hidden";;
+	*"go-test SIGNAL-AMBIGUOUS: fake/pkg:"*)
+		case "$out" in
+		*"binary's summary line"*) bad "D4 adjacent stub: SIGNAL-AMBIGUOUS falsely asserts a binary summary: $out";;
+		*"text alone cannot decide"*) ok "D4 adjacent stub: a death right after a PASS line is named as ambiguous, not hidden";;
+		*) bad "D4 adjacent stub: SIGNAL-AMBIGUOUS wording missing uncertainty explanation: $out";;
+		esac
+		;;
 	*) bad "D4 adjacent stub: hidden, no banner: $out";; esac
 # D3 as a real module (Codex's stand-in): every test passes, the last leaves
 # "working..." unterminated, TestMain prints "signal: killed" and exits 1.
@@ -897,15 +903,187 @@ func TestSecondRunDies(t *testing.T) {
 EOT
 for d in d4m:sigd4 d4r:sigd4r; do
 	dir=${d%%:*} pkg=${d#*:}
+	# In JSON mode (scoped events), test-printed PASS stays test-scoped and a
+	# second m.Run starts with === RUN, so both D4 real modules stay TRUNCATED.
+	jf="$SG/$dir.json"; : > "$jf"
+	out=$(cd "$SG/$dir" && bash "$here/go-test-json.sh" "$jf" go -count=1 ./... 2>&1); rc=$?
+	check "D4 real module $pkg, json path: ordinary FAIL (exit 1)" "$rc" "1"
+	case "$out" in *"go-test TRUNCATED: $pkg: output ended with \"signal: killed\""*) ok "D4 real module $pkg, json path: named TRUNCATED";;
+		*) bad "D4 real module $pkg, json path: an earlier PASS line hid or downgraded the death: $out";; esac
+	# In non-verbose text mode, PASS + <line> + signal: killed is byte-identical
+	# to a post-summary cleanup log (#19092 R1), so it is named SIGNAL-AMBIGUOUS
+	# (never hidden, never falsely claiming certainty).
+	out=$(cd "$SG/$dir" && bash "$here/go-test-json.sh" "" go -count=1 ./... 2>&1); rc=$?
+	check "D4 real module $pkg, text path: ordinary FAIL (exit 1)" "$rc" "1"
+	case "$out" in *"go-test SIGNAL-AMBIGUOUS: $pkg:"*) ok "D4 real module $pkg, text path: named SIGNAL-AMBIGUOUS (never hidden)";;
+		*) bad "D4 real module $pkg, text path: expected SIGNAL-AMBIGUOUS banner, got: $out";; esac
+done
+# In verbose text mode, the second m.Run emits === RUN before dying, so sigd4r
+# is still TRUNCATED on the text path.
+out=$(cd "$SG/d4r" && bash "$here/go-test-json.sh" "" go -v -count=1 ./... 2>&1); rc=$?
+check "D4 real module sigd4r, verbose text path: ordinary FAIL (exit 1)" "$rc" "1"
+case "$out" in *"go-test TRUNCATED: sigd4r: output ended with \"signal: killed\""*) ok "D4 real module sigd4r, verbose text path: named TRUNCATED";;
+	*) bad "D4 real module sigd4r, verbose text path: expected TRUNCATED, got: $out";; esac
+if grep -q '"Test":"TestZNeverRuns"' "$SG/d4m.json"; then bad "D4 real module: a test after the death reported"; else ok "D4 real module: the test after the death never reported"; fi
+
+# ── #19092: Codex cycle-3 signal-banner residuals (R1, R2, R3) ────────────
+# R1a: completed failing suite + prefixed cleanup log ("cleanup: signal: killed")
+# R1b: completed failing suite + intervening log line + bare "signal: killed"
+# Neither is a killed binary; both must stay exit 1 and emit SIGNAL-AMBIGUOUS
+# (NEVER false TRUNCATED, NEVER claiming "binary's summary line").
+mkdir -p "$SG/r1a" "$SG/r1b"
+printf 'module sig19092r1a\n\ngo 1.21\n' > "$SG/r1a/go.mod"
+cat > "$SG/r1a/r1a_test.go" <<'EOT'
+package sig19092r1a
+
+import (
+	"fmt"
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	fmt.Fprintln(os.Stderr, "cleanup: signal: killed")
+	os.Exit(code)
+}
+
+func TestOrdinaryFailure(t *testing.T) { t.Error("ordinary failure") }
+EOT
+printf 'module sig19092r1b\n\ngo 1.21\n' > "$SG/r1b/go.mod"
+cat > "$SG/r1b/r1b_test.go" <<'EOT'
+package sig19092r1b
+
+import (
+	"fmt"
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	fmt.Fprintln(os.Stderr, "cleanup started")
+	fmt.Fprintln(os.Stderr, "signal: killed")
+	os.Exit(code)
+}
+
+func TestOrdinaryFailure(t *testing.T) { t.Error("ordinary failure") }
+EOT
+for d in r1a:sig19092r1a r1b:sig19092r1b; do
+	dir=${d%%:*} pkg=${d#*:}
+	for mode in text json watch; do
+		case $mode in
+		text)  out=$(cd "$SG/$dir" && bash "$here/go-test-json.sh" "" go -count=1 ./... 2>&1); rc=$? ;;
+		json)  jf="$SG/$dir.json"; : > "$jf"; out=$(cd "$SG/$dir" && bash "$here/go-test-json.sh" "$jf" go -count=1 ./... 2>&1); rc=$? ;;
+		watch) out=$(cd "$SG/$dir" && bash "$here/go-test-watch.sh" go test -count=1 ./... 2>&1); rc=$? ;;
+		esac
+		check "#19092 $dir, $mode path: ordinary FAIL (exit 1)" "$rc" "1"
+		case "$out" in
+		*"TRUNCATED"*) bad "#19092 $dir, $mode path: cleanup log produced false TRUNCATED: $out";;
+		*"go-test SIGNAL-AMBIGUOUS: $pkg:"*)
+			case "$out" in
+			*"binary's summary line"*) bad "#19092 $dir, $mode path: SIGNAL-AMBIGUOUS still claims binary's summary line: $out";;
+			*"text alone cannot decide"*) ok "#19092 $dir, $mode path: SIGNAL-AMBIGUOUS with honest wording, no TRUNCATED";;
+			*) bad "#19092 $dir, $mode path: SIGNAL-AMBIGUOUS missing uncertainty wording: $out";;
+			esac
+			;;
+		*) bad "#19092 $dir, $mode path: expected SIGNAL-AMBIGUOUS banner, got: $out";;
+		esac
+	done
+done
+
+# R2: a verbose/json test named TestFAIL (or TestPASS) immediately self-SIGKILLs
+# before TestZNeverRuns. The "=== RUN   TestFAIL" heading is NOT a summary line,
+# so it must emit TRUNCATED (never SIGNAL-AMBIGUOUS claiming a summary).
+mkdir -p "$SG/r2"
+printf 'module sig19092r2\n\ngo 1.21\n' > "$SG/r2/go.mod"
+cat > "$SG/r2/r2_test.go" <<'EOT'
+package sig19092r2
+
+import (
+	"syscall"
+	"testing"
+)
+
+func TestFAIL(t *testing.T) {
+	_ = syscall.Kill(syscall.Getpid(), syscall.SIGKILL)
+	select {}
+}
+
+func TestZNeverRuns(t *testing.T) {}
+EOT
+for mode in text json; do
+	jf=""; extra="-v"; [ "$mode" = json ] && { jf="$SG/r2.json"; : > "$jf"; extra=""; }
+	out=$(cd "$SG/r2" && bash "$here/go-test-json.sh" "$jf" go $extra -count=1 ./... 2>&1); rc=$?
+	check "#19092 R2 (TestFAIL), $mode path: ordinary FAIL (exit 1)" "$rc" "1"
+	case "$out" in
+	*"SIGNAL-AMBIGUOUS"*) bad "#19092 R2 (TestFAIL), $mode path: === RUN TestFAIL misread as summary: $out";;
+	*"go-test TRUNCATED: sig19092r2: output ended with \"signal: killed\""*) ok "#19092 R2 (TestFAIL), $mode path: named TRUNCATED";;
+	*) bad "#19092 R2 (TestFAIL), $mode path: expected TRUNCATED, got: $out";;
+	esac
+done
+if grep -q '"Test":"TestZNeverRuns"' "$SG/r2.json"; then bad "#19092 R2: TestZNeverRuns reported"; else ok "#19092 R2: TestZNeverRuns never reported"; fi
+
+# R3: a 1,024-byte unterminated write ending in "PASS" splits at test2json's
+# 1,024-byte chunk boundary into "<1020 x>PASS" (no newline) + "signal: killed\n".
+# Fragment reassembly in go-test-json.sh must keep both on one line so JSON
+# matches text mode and emits TRUNCATED (never SIGNAL-AMBIGUOUS). Tested both
+# inside a test (Codex R3 exact shape, r3) and at package scope in TestMain
+# (r3p, where scope=P so fragment reassembly alone prevents after_summary=1).
+mkdir -p "$SG/r3" "$SG/r3p"
+printf 'module sig19092r3\n\ngo 1.21\n' > "$SG/r3/go.mod"
+cat > "$SG/r3/r3_test.go" <<'EOT'
+package sig19092r3
+
+import (
+	"fmt"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+func TestLongPartialEndingInPASS(t *testing.T) {
+	fmt.Print(strings.Repeat("x", 1020) + "PASS")
+	_ = syscall.Kill(syscall.Getpid(), syscall.SIGKILL)
+	select {}
+}
+
+func TestZNeverRuns(t *testing.T) {}
+EOT
+printf 'module sig19092r3p\n\ngo 1.21\n' > "$SG/r3p/go.mod"
+cat > "$SG/r3p/r3p_test.go" <<'EOT'
+package sig19092r3p
+
+import (
+	"fmt"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	fmt.Print(strings.Repeat("x", 1020) + "PASS")
+	_ = syscall.Kill(syscall.Getpid(), syscall.SIGKILL)
+	select {}
+}
+
+func TestZNeverRuns(t *testing.T) {}
+EOT
+for d in r3:sig19092r3 r3p:sig19092r3p; do
+	dir=${d%%:*} pkg=${d#*:}
 	for mode in text json; do
 		jf=""; [ "$mode" = json ] && { jf="$SG/$dir.json"; : > "$jf"; }
 		out=$(cd "$SG/$dir" && bash "$here/go-test-json.sh" "$jf" go -count=1 ./... 2>&1); rc=$?
-		check "D4 real module $pkg, $mode path: ordinary FAIL (exit 1)" "$rc" "1"
-		case "$out" in *"go-test TRUNCATED: $pkg: the test binary was killed by signal killed"*) ok "D4 real module $pkg, $mode path: named TRUNCATED";;
-			*) bad "D4 real module $pkg, $mode path: an earlier PASS line hid the death: $out";; esac
+		check "#19092 R3 ($pkg), $mode path: ordinary FAIL (exit 1)" "$rc" "1"
+		case "$out" in
+		*"SIGNAL-AMBIGUOUS"*) bad "#19092 R3 ($pkg), $mode path: 1024-byte fragment manufactured false SIGNAL-AMBIGUOUS: $out";;
+		*"go-test TRUNCATED: $pkg: output ended with \"signal: killed\""*) ok "#19092 R3 ($pkg), $mode path: named TRUNCATED";;
+		*) bad "#19092 R3 ($pkg), $mode path: expected TRUNCATED, got: $out";;
+		esac
 	done
 done
-if grep -q '"Test":"TestZNeverRuns"' "$SG/d4m.json"; then bad "D4 real module: a test after the death reported"; else ok "D4 real module: the test after the death never reported"; fi
+if grep -q '"Test":"TestZNeverRuns"' "$SG/r3.json"; then bad "#19092 R3 (sig19092r3): TestZNeverRuns reported"; else ok "#19092 R3 (sig19092r3): TestZNeverRuns never reported"; fi
+if grep -q '"Test":"TestZNeverRuns"' "$SG/r3p.json"; then bad "#19092 R3 (sig19092r3p): TestZNeverRuns reported"; else ok "#19092 R3 (sig19092r3p): TestZNeverRuns never reported"; fi
 rm -rf "$SG"
 
 printf '\ngo-test-json-selftest: passed=%d failed=%d\n' "$pass" "$fail"

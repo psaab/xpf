@@ -30,9 +30,13 @@
 #                  "FAIL<TAB><pkg>" line.
 #   -v DETECTONLY=1  the same, printing nothing (mutate-lib reads a saved log).
 #   -v TAGGED=1    "<pkg><TAB><output line>" lines built from a `go test -json`
-#                  stream. Prints nothing. -json interleaves packages line by
-#                  line (measured: 582 package switches in a two-package run),
-#                  so "the next line" is only meaningful WITHIN a package and
+#                  stream (or "<pkg><TAB><T|P><TAB><output line>" when SCOPED=1
+#                  is also passed, where T is test-scoped output carrying .Test
+#                  and P is package-scoped output with no .Test, after
+#                  reassembling partial .Output chunks per package, #19092).
+#                  Prints nothing. -json interleaves packages line by line
+#                  (measured: 582 package switches in a two-package run), so
+#                  "the next line" is only meaningful WITHIN a package and
 #                  the state is kept per package.
 #
 # Exit 3 with a banner on stderr naming every timed-out package; 0 otherwise.
@@ -48,22 +52,30 @@
 # every test after the one running at a death never ran, and a by-name census
 # of the results cannot see a test that never reported.
 #
-# Which banner depends on the binary's FINAL line only, never on an earlier
-# PASS/FAIL line (#19070 Codex D3/D4): a test can print a bare "PASS" (a
-# re-executed child's summary), and a TestMain can call m.Run twice, so an
-# earlier summary-looking line does not show that the run finished.
-#   - Text before "signal: " on the same line ("working...signal: killed"):
-#     cmd/go appended its report to the binary's unterminated last write, and
-#     a summary line is always terminated, so the binary did not end on its
-#     summary. Definitive: TRUNCATED.
-#   - "signal: <name>" alone on its line, and the line before it is not a
-#     summary (does not end in PASS or FAIL): TRUNCATED.
-#   - "signal: <name>" alone, right after a line ending in PASS or FAIL
-#     ("FAIL", or "working...PASS" when the last passing test left its output
-#     unterminated): the text cannot tell a binary killed right after its
-#     summary from a TestMain that printed the line itself after every test
-#     finished (Codex F2/D3). That gets a separate SIGNAL-AMBIGUOUS banner that
-#     names the package and says so, never the TRUNCATED claim.
+# Which banner depends on whether a summary-like PASS/FAIL line was seen
+# since the most recent test heading (`=== RUN`/`CONT`/`PAUSE`) in this
+# package (#19070, #19092):
+#   - When SCOPED=1 (`go test -json`), test-scoped output (scope T, i.e.
+#     events carrying `.Test`) never sets `after_summary`: Go's test2json
+#     uses ^V framing so a real testing.M `PASS`/`FAIL` summary is always
+#     package-scoped (scope P), while a test printing a bare `PASS` stays
+#     scope T.
+#   - A `=== RUN`/`CONT`/`PAUSE` heading always clears `after_summary` and
+#     is never treated as a summary (so `=== RUN   TestFAIL` followed by
+#     `signal: killed` is TRUNCATED, never falsely blamed on a summary, #19092).
+#   - With no prior summary-like line (`after_summary == 0`), a line ending
+#     in `signal: <name>` immediately before `FAIL<TAB><pkg>` gets TRUNCATED
+#     (diagnostic wording qualified as an inference, not proof).
+#   - With a prior summary-like line (`after_summary == 1`) — including
+#     `FAIL` + `cleanup: signal: killed` or `FAIL` + `cleanup started` +
+#     `signal: killed` (#19092 R1) as well as `working...PASS` + `signal:
+#     killed` (D3) — text alone cannot decide whether the binary was killed
+#     by the signal (truncating later tests) or exited normally after printing
+#     that text, so it gets SIGNAL-AMBIGUOUS (never false TRUNCATED, and never
+#     silently hidden). Non-verbose text mode shares the same shape for a
+#     forwarded `PASS` or second `m.Run()` death and therefore also reports
+#     SIGNAL-AMBIGUOUS (documented text-only limit; `-v` and `-json` retain
+#     TRUNCATED).
 function hit(k, s) { if (!pending[k]) shape[k] = s; pending[k] = 1 }
 function record(k, name) {
 	if (!(name in named)) { named[name] = 1; order[++n] = name; why[name] = shape[k] }
@@ -73,9 +85,18 @@ function record(k, name) {
 	if (TAGGED) {
 		i = index($0, "\t")
 		k = substr($0, 1, i - 1)
-		line = substr($0, i + 1)
+		rest = substr($0, i + 1)
+		if (SCOPED) {
+			j = index(rest, "\t")
+			scope = substr(rest, 1, j - 1)
+			line = substr(rest, j + 1)
+		} else {
+			scope = ""
+			line = rest
+		}
 	} else {
 		k = ""
+		scope = ""
 		line = $0
 		if (!DETECTONLY) { print; fflush() }
 	}
@@ -89,14 +110,19 @@ function record(k, name) {
 			} else if (!(tname in truncated)) { truncated[tname] = sigline[k]; torder[++tn] = tname }
 		}
 		sigline[k] = ""
+		sigafter[k] = 0
 	}
 	if (match(line, /signal: [A-Za-z][^\t]*$/)) {
 		sigline[k] = substr(line, RSTART + 8)
-		# Ambiguous only when the signal text starts its line AND the line
-		# before it is a summary: the binary's final line, nothing earlier.
-		sigafter[k] = (RSTART == 1 && prev[k] ~ /(PASS|FAIL)$/)
+		sigafter[k] = (after_summary[k] ? 1 : 0)
 	}
-	prev[k] = line
+	if (line ~ /^=== (RUN|CONT|PAUSE)[ \t]/) {
+		after_summary[k] = 0
+	} else if (line ~ /^(FAIL|ok)[ \t]+[^ \t]/) {
+		after_summary[k] = 0
+	} else if (scope != "T" && line !~ /^--- (PASS|FAIL|SKIP): / && line ~ /(PASS|FAIL)$/) {
+		after_summary[k] = 1
+	}
 	# Alarm shapes A and B share the dump sequence; only A has the running-test
 	# list. An adjacent printed panic+list pair is not enough: a failing test
 	# can print both. Keep the candidate until the alarm goroutine's first frame,
@@ -145,11 +171,11 @@ function record(k, name) {
 END {
 	if (tn > 0) {
 		for (j = 1; j <= tn; j++)
-			print "go-test TRUNCATED: " torder[j] ": the test binary was killed by signal " truncated[torder[j]] "; every test after the one running at that moment NEVER RAN (#19070)." > "/dev/stderr"
+			print "go-test TRUNCATED: " torder[j] ": output ended with \"signal: " truncated[torder[j]] "\" before the package FAIL (no prior PASS/FAIL summary; test binary appears killed by signal " truncated[torder[j]] "; if so, every test after the one running at that moment NEVER RAN) (#19070, #19092)." > "/dev/stderr"
 	}
 	if (an > 0) {
 		for (j = 1; j <= an; j++)
-			print "go-test SIGNAL-AMBIGUOUS: " aorder[j] ": a \"signal: " ambiguous[aorder[j]] "\" line came right after the binary's summary line; the output cannot tell a binary killed just after its summary from a TestMain that printed that line after its tests finished. If it was a kill, the tests after it never ran (#19070)." > "/dev/stderr"
+			print "go-test SIGNAL-AMBIGUOUS: " aorder[j] ": output ended with \"signal: " ambiguous[aorder[j]] "\" after an earlier PASS/FAIL-ending line; text alone cannot decide whether the test binary was killed by signal " ambiguous[aorder[j]] " (truncating later tests) or exited normally after printing that text (e.g. a cleanup log) (#19070, #19092)." > "/dev/stderr"
 	}
 	for (k in pending) {
 		if (pending[k]) record(k, (TAGGED && k != "") ? k : "(package not named in the output)")
