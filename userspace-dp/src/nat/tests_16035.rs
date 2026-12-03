@@ -177,3 +177,69 @@ fn recycled_phase_retains_quarantined_token_16035() {
         "token must be claimable once the delay elapses"
     );
 }
+
+/// #19166 (#17024 parity): `rollback_flow` undoes an unpublished,
+/// untransmitted allocation (selector fence, TTL-exceeded, session
+/// admission refusal) and MUST NOT put the never-exposed port into the
+/// 60s #16035 small-pool quarantine — both for plain PAT and for a fresh
+/// persistent-lease rollback. A normal `release_flow` of a published
+/// flow still quarantines as before.
+#[test]
+fn tiny_pool_rollback_unpublished_skips_quarantine_19166() {
+    // Plain PAT on a 1-port pool.
+    let alloc = PortAllocator::new(1, 5000, 5000);
+    let fenced = flow(6, 40_001, 443);
+    let tf = alloc_at(&alloc, fenced, T0);
+    assert_eq!(tf.port, 5000);
+    assert!(alloc.rollback_flow(fenced, tf, T0, NatHolder::Untracked));
+    let next = flow(6, 40_002, 443);
+    let tn = alloc_at(&alloc, next, T0);
+    assert_eq!(
+        tn.port, 5000,
+        "#19166: rolled-back unpublished port must be immediately reusable"
+    );
+    // Contrast: releasing the published flow DOES quarantine the port.
+    assert!(alloc.release_flow(next, tn, T0, NatHolder::Untracked));
+    assert!(
+        alloc_err_at(&alloc, flow(6, 40_003, 443), T0),
+        "#16035: published flow release must still quarantine the small-pool port"
+    );
+
+    // Fresh persistent-lease rollback on a 1-port pool.
+    let palloc = PortAllocator::new(1, 5000, 5000);
+    let addrs = [POOL];
+    let pf = flow(17, 41_001, 53);
+    let pt = palloc
+        .allocate_translation(
+            pf,
+            PoolAddressFamily::V4(&addrs),
+            0,
+            false,
+            true,
+            PersistentNatPermit::AnyRemoteHost,
+            0,
+            60_000_000_000,
+            T0,
+            NatHolder::Untracked,
+            0,
+        )
+        .expect("fresh persistent allocation");
+    assert_eq!(pt.port, 5000);
+    assert!(palloc.rollback_flow(pf, pt, T0, NatHolder::Untracked));
+    let pt2 = palloc
+        .allocate_translation(
+            flow(17, 41_002, 53),
+            PoolAddressFamily::V4(&addrs),
+            0,
+            false,
+            true,
+            PersistentNatPermit::AnyRemoteHost,
+            0,
+            60_000_000_000,
+            T0,
+            NatHolder::Untracked,
+            0,
+        )
+        .expect("#19166: rolled-back fresh persistent lease must not quarantine port");
+    assert_eq!(pt2.port, 5000);
+}

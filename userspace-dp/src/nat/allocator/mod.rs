@@ -3776,14 +3776,14 @@ impl PortAllocator {
     }
 
     /// [`Self::free_translated_port`] stamping the recycle token at
-    /// monotonic `now_ns` (#16035). Paths that carry a real clock
-    /// (flow release, allocation give-backs, expiry GC) pass it so a
-    /// small pool's minimum reuse delay is measured from the actual
-    /// free. Clock-less internal frees stamp 0, which the quarantine
-    /// treats as unstamped (no delay) — every production flow free
-    /// (release / rollback / give-back / expiry GC) carries a clock,
-    /// so the unstamped path is only internal bookkeeping frees whose
-    /// port was never exposed to a remote endpoint.
+    /// monotonic `now_ns` (#16035). Paths that carry a real clock for a
+    /// port that was exposed as a live translation (flow release,
+    /// expiry GC, operator clear) pass it so a small pool's minimum
+    /// reuse delay is measured from the actual free. Clock-less
+    /// internal frees and unpublished rollbacks (#17024, #19166) stamp
+    /// 0, which the quarantine treats as unstamped (no delay) because
+    /// the port was never published to a session or exposed on the
+    /// wire.
     fn free_translated_port_at(&self, addr_index: usize, port: u16, now_ns: u64) -> bool {
         let Some(occ) = self.shared.occupancy.get(addr_index) else {
             return false;
@@ -5033,7 +5033,12 @@ impl PortAllocator {
         }
         // #6528: the shared mode-correct unlink. Rollback keeps its OWN lease
         // arm below — it undoes an activation rather than completing a flow.
-        self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, now_ns);
+        // #19166 (#17024 parity): pass 0 (unstamped) for port freeing because
+        // rollback undoes an unpublished, untransmitted allocation — stamping
+        // `now_ns` would put the unused port into the 60s #16035 small-pool
+        // quarantine and let fenced/TTL-expired/refused packets exhaust small
+        // pools with zero live sessions.
+        self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, 0);
         drop(__shard);
         if let Some(key) = existing.persistent_key {
             let mut remove_lease = false;
@@ -5076,9 +5081,10 @@ impl PortAllocator {
                 live.remove_persistent_lease(&key);
                 // #6041: an address-only lease holds no pool port bit — only a
                 // PAT lease frees its port when the fresh-activation rollback
-                // removes it.
+                // removes it. #19166: unpublished fresh-lease rollback skips
+                // the #16035 small-pool quarantine (never exposed on the wire).
                 if !existing.address_only {
-                    self.free_translated_port_at(existing.addr_index, translated.port, now_ns);
+                    self.free_unpublished_translated_port(existing.addr_index, translated.port);
                 }
             }
             if let Some((addr_index, expires_at_ns)) = insert_expiry {

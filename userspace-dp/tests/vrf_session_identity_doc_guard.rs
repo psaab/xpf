@@ -136,50 +136,65 @@ fn vrf_session_identity_doc_claims_still_match_the_code() {
     //     non-contained VRF flow's replies. That is a forwarding outage, not a
     //     hardening.
     //
-    // Counted, not merely searched, both ways: a partial revert that "restores
-    // symmetry" on one reverse transform and not the other, or that zeroes a
-    // same-direction transform, is exactly the plausible mistake — and no
-    // single-instance test can see either, because the field is 0 everywhere
-    // in a single-instance config.
-    let preserved = key_rs.matches("routing_domain: forward_key.routing_domain,").count()
-        + key_rs.matches("routing_domain: key.routing_domain,").count();
+    // Counted, not merely searched, both ways (#17088 single-sourced the four
+    // NAT transforms through `nat_applied_key(..., Domain::Keep | Domain::Zero)`
+    // while `reverse_canonical_key` kept its explicit zeroing): a partial revert
+    // that "restores symmetry" on one reverse transform and not the other, or
+    // that zeroes a same-direction transform, is exactly the plausible mistake —
+    // and no single-instance test can see either, because the field is 0
+    // everywhere in a single-instance config.
+    assert!(
+        key_rs.contains("Domain::Keep => key.routing_domain,")
+            && key_rs.contains("Domain::Zero => 0,"),
+        "nat_applied_key lost its explicit Domain::Keep / Domain::Zero routing_domain arms (#17088)"
+    );
+    let preserved = key_rs.matches("Domain::Keep)").count();
     assert_eq!(
         preserved, 3,
         "expected the 3 SAME-DIRECTION key transforms (forward_wire_key, \
-         translated_session_key, reverse_session_key) to carry the source \
-         key's routing_domain, found {preserved}. A transform that zeroes one \
+         translated_session_key, reverse_session_key) to pass Domain::Keep \
+         into nat_applied_key, found {preserved}. A transform that zeroes one \
          of those loses the discriminator on a path that shares the forward \
          direction's identity."
     );
+    let zeroed_wrappers = key_rs.matches("Domain::Zero)").count();
+    assert_eq!(
+        zeroed_wrappers, 1,
+        "expected reverse_wire_key (1 wrapper) to pass Domain::Zero into \
+         nat_applied_key, found {zeroed_wrappers}."
+    );
     let zeroed = key_rs
-        .matches("// #7160 (#2387): REVERSE-MATCH key")
+        .matches("// #7160/#11298: REVERSE-MATCH key")
         .count();
     assert_eq!(
         zeroed, 2,
-        "expected the 2 REVERSE-MATCH transforms (reverse_wire_key, \
-         reverse_canonical_key) to build a domain-agnostic key, found \
-         {zeroed} carrying the #7160 marker comment. Preserving the domain \
-         there blackholes the replies of every flow whose reply arrives in \
-         another routing domain."
+        "expected the 2 REVERSE-MATCH zeroing sites (nat_applied_key's \
+         Domain::Zero arm for reverse_wire_key, plus reverse_canonical_key) \
+         to carry the #7160/#11298 marker comment, found {zeroed}. Preserving \
+         the domain there blackholes the replies of every flow whose reply \
+         arrives in another routing domain."
     );
 
-    // The zeroing above is only SAFE because the reverse bucket walk spends
-    // the reply's own domain on a PREFERENCE instead. Delete the preference
-    // and the reverse direction silently becomes first-installed-wins across
-    // tenants while every test still passes, because a single-instance bucket
-    // has one candidate either way.
+    // The zeroing above is only SAFE because the reverse bucket walk validates
+    // each candidate against the forward session's egress-interface domain
+    // (#11298 strict egress-domain admission, superseding the earlier #7160
+    // two-pass preference). Delete that check and the reverse direction
+    // silently becomes first-installed-wins across tenants while every
+    // single-instance test still passes.
     let lookup_rs = read(&root.join("userspace-dp/src/session/lookup.rs"));
     assert!(
-        lookup_rs.contains("if record.key.routing_domain == reply_key.routing_domain {"),
-        "find_forward_nat_match lost the #7160 two-pass domain preference over \
-         the reverse bucket. The reverse-match index is keyed domain-agnostically \
-         on purpose; the preference is the only thing that demuxes two contained \
-         tenants sharing a 5-tuple on the reply direction."
+        lookup_rs.contains("egress_routing_domain(entry.decision.resolution.egress_ifindex)")
+            && lookup_rs.contains("!= reply_key.routing_domain"),
+        "find_forward_nat_match lost the #11298 strict egress-interface domain \
+         check over the reverse bucket. The reverse-match index is keyed \
+         domain-agnostically on purpose; comparing the reply's arrival domain \
+         with each candidate's forward egress-interface domain is what demuxes \
+         overlapping tenants on the reply direction."
     );
     assert!(
         lookup_rs.contains("zeroed = reverse_match_key(reply_key);"),
         "find_forward_nat_match no longer zeroes the reply key before probing \
-         the reverse bucket — the two halves of the #7160 domain-agnostic \
+         the reverse bucket — the two halves of the #7160/#11298 domain-agnostic \
          reverse-match convention have drifted apart, and a reply that resolved \
          a domain now looks for a bucket that was never inserted."
     );
@@ -201,36 +216,58 @@ fn vrf_session_identity_doc_claims_still_match_the_code() {
          fact that has to mean the same thing on the HA peer."
     );
     let poll_rs = read(&root.join("userspace-dp/src/afxdp/poll_descriptor/mod.rs"));
-    let stamps = poll_rs
-        .matches("flow.forward_key.routing_domain =")
+    let primary_stamps = poll_rs
+        .matches("flow.forward_key.routing_domain =\n                        crate::afxdp::forwarding::ingress_routing_domain(")
         .count();
     assert_eq!(
-        stamps, 1,
-        "expected EXACTLY ONE site stamping the flow's routing domain in the \
-         poll path, found {stamps}. Every key the descriptor derives — lookup \
-         key, installed forward key, reverse companion, index entries — has to \
-         carry ONE domain; a second stamp is how they come to disagree."
+        primary_stamps, 1,
+        "expected EXACTLY ONE primary stage-9b site stamping the flow's \
+         routing domain via ingress_routing_domain in the poll path, found \
+         {primary_stamps}."
+    );
+    // #12257 adds the narrow `absent_fabric_ingress_suspect` exception right
+    // below stage 9b (temporarily zeroes to 0 to probe a unique established
+    // reverse match, then assigns `matched.key.routing_domain`, dropping on
+    // any non-unique match). Together with stage 9b that is exactly 3 writes,
+    // all strictly after fabric-ingress classification.
+    let all_stamp_positions: Vec<usize> = poll_rs
+        .match_indices("flow.forward_key.routing_domain =")
+        .map(|(idx, _)| idx)
+        .collect();
+    assert_eq!(
+        all_stamp_positions.len(),
+        3,
+        "expected EXACTLY 3 routing_domain writes in the poll path (1 primary \
+         stage-9b ingress_routing_domain stamp + the 2-step #12257 \
+         absent_fabric_ingress_suspect unique-match exception), found {}. \
+         Every downstream key must see ONE settled domain.",
+        all_stamp_positions.len()
+    );
+    assert!(
+        poll_rs.contains("flow.forward_key.routing_domain = 0;")
+            && poll_rs.contains("flow.forward_key.routing_domain = matched.key.routing_domain;"),
+        "expected the two non-primary routing_domain writes to be the #12257 \
+         absent_fabric_ingress_suspect probe/restore pair"
     );
 
-    // The stamp must run AFTER fabric-ingress classification. A frame that
+    // Every stamp must run AFTER fabric-ingress classification. A frame that
     // arrived over the fabric link did not arrive on the flow's real ingress
     // interface, so the fabric link's own membership is a WRONG answer rather
     // than a missing one, and the peer's zone encoding is the only ingress
-    // identity this node can resolve a domain from. Move the stamp above
+    // identity this node can resolve a domain from. Move a stamp above
     // stage 9 and that input is simply not available yet.
     let fabric_stage = poll_rs
         .find("stage_classify_fabric_ingress(packet_frame, &mut meta, now_secs, worker_ctx)")
         .expect("poll path should still call stage_classify_fabric_ingress");
-    let stamp_at = poll_rs
-        .find("flow.forward_key.routing_domain =")
-        .expect("poll path should still stamp the routing domain");
-    assert!(
-        stamp_at > fabric_stage,
-        "the #7160 routing-domain stamp moved ABOVE fabric-ingress \
-         classification, so a fabric-redirected frame is now stamped with the \
-         FABRIC LINK's routing domain instead of the peer-encoded ingress \
-         zone's."
-    );
+    for &stamp_at in &all_stamp_positions {
+        assert!(
+            stamp_at > fabric_stage,
+            "a #7160/#12257 routing-domain stamp moved ABOVE fabric-ingress \
+             classification, so a fabric-redirected frame is now stamped with \
+             the FABRIC LINK's routing domain instead of the peer-encoded \
+             ingress zone's."
+        );
+    }
 
     // The HA peer DERIVES the domain from the #7095 cluster-stable ingress
     // identity rather than reading a wire field. That is what keeps
