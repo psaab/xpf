@@ -733,6 +733,10 @@ mod tests_neighbor_epoch_refresh_19034;
 #[cfg(test)]
 #[path = "owner_rg_bound_8486_tests.rs"]
 mod owner_rg_bound_8486_tests;
+// #18530: slow-path 3-way TCP handshake conntrack mirror timeout refresh.
+#[cfg(test)]
+#[path = "tests_slow_path_conntrack_timeout_18530.rs"]
+mod tests_slow_path_conntrack_timeout_18530;
 #[cfg(test)]
 #[path = "tests_embedded_poll_filter.rs"]
 mod tests_embedded_poll_filter;

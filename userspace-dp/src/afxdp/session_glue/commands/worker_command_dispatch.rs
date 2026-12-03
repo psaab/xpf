@@ -164,12 +164,23 @@ pub(in crate::afxdp::session_glue) fn dispatch_worker_commands(
             WorkerCommand::VacateAllSharedExactSlots => {
                 *ctx.vacate_all_shared_exact_slots = true;
             }
-            // #18520: apply a sibling's cross-worker handshake transition.
-            // Session-table mutation only (no BPF, no shared-map lock); a
-            // relay that does not match this table's incarnation/stage is a
-            // no-op.
+            // #18520/#18530: apply a sibling's cross-worker handshake transition.
+            // A relay that does not match this table's incarnation/stage is a
+            // no-op. When a Completed relay advances this table to Established,
+            // refresh the forward conntrack mirror timeout as defense-in-depth
+            // (lookup-only no-op if already updated by the completing worker).
             WorkerCommand::HandshakeRelay(relay) => {
-                ctx.sessions.apply_handshake_relay(&relay, ctx.now_ns);
+                if ctx.sessions.apply_handshake_relay(&relay, ctx.now_ns)
+                    && relay.stage == crate::session::HandshakeRelayStage::Completed
+                {
+                    let timeout_secs = ctx.sessions.timeout_secs_for(&relay.forward_key);
+                    crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
+                        ctx.conntrack_v4_fd,
+                        ctx.conntrack_v6_fd,
+                        &relay.forward_key,
+                        timeout_secs,
+                    );
+                }
             }
         }
     }

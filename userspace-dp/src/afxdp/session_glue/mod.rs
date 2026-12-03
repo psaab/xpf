@@ -142,6 +142,10 @@ mod probe_policy_17058_tests;
 #[cfg(test)]
 #[path = "cross_worker_handshake_18520_tests.rs"]
 mod cross_worker_handshake_18520_tests;
+// #18530: synced-promotion and Completed-relay conntrack timeout refresh.
+#[cfg(test)]
+#[path = "conntrack_timeout_18530_tests.rs"]
+mod conntrack_timeout_18530_tests;
 
 // #6600: the coordinator's pre-publish NAT reservation resolves the synced zone
 // pair through the SAME helper the worker-side upsert uses, so the two cannot
