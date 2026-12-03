@@ -201,14 +201,29 @@ fn flowless_fragment_source_nat_error_drops_19132() {
     // The error arms, from two different failures: interface SNAT with no
     // egress address (InterfaceNoEgressAddress), and a pool rule, which
     // cannot port-map a non-first fragment (NonFirstFragment).
-    for (label, forwarding) in [
-        ("interface SNAT, no egress address", frag_forwarding_19132(interface_rule, None)),
-        ("pool SNAT on a non-first fragment", frag_forwarding_19132(pool_rule(5000, 5099), Some(Ipv4Addr::new(192, 0, 2, 2)))),
+    // #19146: these now surface as `SourceNatFailure(failure)` so the caller
+    // in `neighbor_dispatch` still fails closed AND records the failure via
+    // `record_source_nat_failure_for_binding`.
+    for (label, forwarding, expected_reason) in [
+        (
+            "interface SNAT, no egress address",
+            frag_forwarding_19132(interface_rule, None),
+            crate::nat::SourceNatFailureReason::InterfaceNoEgressAddress,
+        ),
+        (
+            "pool SNAT on a non-first fragment",
+            frag_forwarding_19132(pool_rule(5000, 5099), Some(Ipv4Addr::new(192, 0, 2, 2))),
+            crate::nat::SourceNatFailureReason::NonFirstFragment,
+        ),
     ] {
         let got = retry_udp_tail_19132(&forwarding);
         assert!(
-            matches!(got, RetryFlowlessFragmentNat::Drop),
-            "{label}: a source-NAT error must drop the tail, not pass it untranslated or translate it"
+            matches!(
+                got,
+                RetryFlowlessFragmentNat::SourceNatFailure(ref failure)
+                    if failure.reason == expected_reason
+            ),
+            "{label}: a source-NAT error must fail closed with SourceNatFailure({expected_reason:?}), not pass untranslated or translate"
         );
     }
 }

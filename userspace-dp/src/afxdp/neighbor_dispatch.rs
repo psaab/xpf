@@ -661,6 +661,27 @@ pub(super) fn retry_pending_neigh(
                         binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
                         continue;
                     }
+                    super::poll_descriptor::frag_assoc::RetryFlowlessFragmentNat::SourceNatFailure(
+                        failure,
+                    ) => {
+                        super::poll_descriptor::nat_exception::record_source_nat_failure_for_binding(
+                            super::poll_descriptor::nat_exception::SourceNatFailureSink {
+                                counters,
+                                recent_exceptions,
+                                ident: &binding.identity(),
+                                forwarding,
+                            },
+                            meta,
+                            &flow,
+                            from_zone_id,
+                            to_zone_id,
+                            pkt.desc.len,
+                            &failure,
+                        );
+                        counters.record_nat_frag_untranslated_dropped();
+                        binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                        continue;
+                    }
                 }
             }
         }

@@ -1523,6 +1523,11 @@ pub(in crate::afxdp) enum RetryFlowlessFragmentNat {
         counter: Option<std::sync::Arc<crate::nat::NatRuleCounter>>,
     },
     Drop,
+    /// #19146: `source_nat_decision_for_flow` returned `Err(failure)`. The
+    /// caller still fails closed (drops and recycles the fragment) and records
+    /// the failure through the same `record_source_nat_failure` chokepoint
+    /// (`nat_alloc_fail`, `exception_packets`, and recent-exception ring).
+    SourceNatFailure(crate::nat::SourceNatFailure),
 }
 
 /// Re-evaluate a parked flowless fragment using the wire protocol recovered
@@ -1655,7 +1660,8 @@ pub(in crate::afxdp) fn retry_flowless_fragment_nat(
         Ok(decision) if decision.rewrite_src.is_some() => {
             RetryFlowlessFragmentNat::Translate { decision, counter }
         }
-        _ => RetryFlowlessFragmentNat::Drop,
+        Err(failure) => RetryFlowlessFragmentNat::SourceNatFailure(failure),
+        Ok(_) => RetryFlowlessFragmentNat::Drop,
     }
 }
 

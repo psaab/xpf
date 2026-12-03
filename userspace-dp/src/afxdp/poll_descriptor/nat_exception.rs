@@ -369,6 +369,49 @@ pub(super) fn syn_cookie_challenge_fence(
     }
 }
 
+/// #19146: counter + exception-ring sink for [`record_source_nat_failure_for_binding`]
+/// so callers outside `poll_descriptor/mod.rs` (such as
+/// `neighbor_dispatch::retry_pending_neigh`) record source-NAT failures through
+/// the exact same chokepoint as the new-session and missing-neighbor-seed paths.
+pub(in crate::afxdp) struct SourceNatFailureSink<'a> {
+    pub(in crate::afxdp) counters: &'a mut BatchCounters,
+    pub(in crate::afxdp) recent_exceptions: &'a Arc<Mutex<ExceptionEventRing>>,
+    pub(in crate::afxdp) ident: &'a BindingIdentity,
+    pub(in crate::afxdp) forwarding: &'a ForwardingState,
+}
+
+#[cold]
+#[inline(never)]
+pub(in crate::afxdp) fn record_source_nat_failure_for_binding(
+    sink: SourceNatFailureSink<'_>,
+    meta: UserspaceDpMeta,
+    flow: &SessionFlow,
+    from_zone_id: u32,
+    to_zone_id: u32,
+    packet_length: u32,
+    failure: &SourceNatFailure,
+) {
+    sink.counters.touched = true;
+    sink.counters.exception_packets += 1;
+    // #4477: this is the single source-NAT allocation-failure chokepoint (every
+    // `SourceNatLookup::Unavailable` funnels here). Tally it so the dead
+    // `GlobalCtrNATAllocFail` counter surfaced by `show security flow
+    // statistics`, REST, Prometheus, and the CLI reports a real, non-zero value.
+    sink.counters.nat_alloc_fail += 1;
+    let mut debug = ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow);
+    debug.from_zone = Some(from_zone_id);
+    debug.to_zone = Some(to_zone_id);
+    record_source_nat_exception(
+        sink.recent_exceptions,
+        sink.ident,
+        packet_length,
+        Some(meta),
+        Some(&debug),
+        sink.forwarding,
+        failure,
+    );
+}
+
 #[cold]
 #[inline(never)]
 pub(super) fn record_source_nat_failure(
@@ -381,23 +424,18 @@ pub(super) fn record_source_nat_failure(
     packet_length: u32,
     failure: &SourceNatFailure,
 ) {
-    telemetry.counters.touched = true;
-    telemetry.counters.exception_packets += 1;
-    // #4477: this is the single source-NAT allocation-failure chokepoint (every
-    // `SourceNatLookup::Unavailable` funnels here). Tally it so the dead
-    // `GlobalCtrNATAllocFail` counter surfaced by `show security flow
-    // statistics`, REST, Prometheus, and the CLI reports a real, non-zero value.
-    telemetry.counters.nat_alloc_fail += 1;
-    let mut debug = ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow);
-    debug.from_zone = Some(from_zone_id);
-    debug.to_zone = Some(to_zone_id);
-    record_source_nat_exception(
-        worker_ctx.recent_exceptions,
-        &worker_ctx.ident,
+    record_source_nat_failure_for_binding(
+        SourceNatFailureSink {
+            counters: telemetry.counters,
+            recent_exceptions: worker_ctx.recent_exceptions,
+            ident: &worker_ctx.ident,
+            forwarding: worker_ctx.forwarding,
+        },
+        meta,
+        flow,
+        from_zone_id,
+        to_zone_id,
         packet_length,
-        Some(meta),
-        Some(&debug),
-        worker_ctx.forwarding,
         failure,
     );
 }

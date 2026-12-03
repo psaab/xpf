@@ -47,13 +47,19 @@ fn egress_entry(mtu: usize) -> EgressInterface {
     }
 }
 
-/// Park `frame` on bindings[0], run one retry sweep, return the bindings.
-fn flush(
+/// Park `frame` on bindings[0], run one retry sweep, return the bindings,
+/// batch counters, and recent-exception ring.
+fn flush_with_telemetry(
     forwarding: &ForwardingState,
     frame: &[u8],
     meta: UserspaceDpMeta,
     flow_key: Option<SessionKey>,
-) -> Vec<BindingWorker> {
+    fabric_ingress_zone: Option<u32>,
+) -> (
+    Vec<BindingWorker>,
+    BatchCounters,
+    Arc<Mutex<ExceptionEventRing>>,
+) {
     let mut bindings = vec![
         BindingWorker::new_for_mirror_test(0, 0, 11, 0),
         BindingWorker::new_for_mirror_test(1, 0, 22, 0),
@@ -78,7 +84,7 @@ fn flush(
                 options: 0,
             },
             meta,
-            fabric_ingress_zone: None,
+            fabric_ingress_zone,
             decision: decision(),
             flow_key,
             queued_ns,
@@ -131,7 +137,17 @@ fn flush(
         &recent_exceptions,
         &mut dbg,
     );
-    bindings
+    (bindings, counters, recent_exceptions)
+}
+
+/// Park `frame` on bindings[0], run one retry sweep, return the bindings.
+fn flush(
+    forwarding: &ForwardingState,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    flow_key: Option<SessionKey>,
+) -> Vec<BindingWorker> {
+    flush_with_telemetry(forwarding, frame, meta, flow_key, None).0
 }
 
 fn meta_for(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, pkt_len: usize) -> UserspaceDpMeta {
@@ -420,4 +436,239 @@ fn retry_segmented_fragment_overlap_admission_commits_14661() {
         1,
         "the recorded fragment entry remains as an anchor"
     );
+}
+
+fn snat_forwarding_19146(
+    rule: crate::SourceNATRuleSnapshot,
+    egress_v4: Option<Ipv4Addr>,
+) -> ForwardingState {
+    let mut forwarding = ForwardingState::default();
+    let mut egress = egress_entry(1500);
+    egress.primary_v4 = egress_v4;
+    forwarding.egress.insert(EGRESS, egress);
+    forwarding
+        .zone_id_to_name
+        .insert(TEST_LAN_ZONE_ID, "lan".into());
+    forwarding
+        .zone_id_to_name
+        .insert(TEST_WAN_ZONE_ID, "wan".into());
+    forwarding.ifindex_to_zone_id.insert(11, TEST_LAN_ZONE_ID);
+    forwarding
+        .ifindex_unambiguous_zone_id
+        .insert(EGRESS, TEST_WAN_ZONE_ID);
+    forwarding.source_nat_rules = crate::nat::parse_source_nat_rules(&[rule]);
+    forwarding
+}
+
+/// #19146: a flowless non-first fragment whose SNAT retry hits a pool or
+/// interface-egress failure must still fail closed (drop + recycle once, never
+/// transmit) AND record the failure through `record_source_nat_failure_for_binding`
+/// (`nat_alloc_fail`, `exception_packets`, and recent-exception entry with
+/// exact reason, rule_name, pool_name, and zone IDs).
+#[test]
+fn retry_flowless_fragment_snat_failures_record_source_nat_failure_19146() {
+    let src = Ipv4Addr::new(10, 0, 0, 8);
+    let dst = Ipv4Addr::new(198, 51, 100, 7);
+    let frame = non_first_udp_fragment(src, dst);
+    let meta = meta_for(src, dst, PROTO_UDP, frame.len());
+
+    let cases: [(&str, crate::SourceNATRuleSnapshot, Option<Ipv4Addr>, &str, &str, Option<&str>); 5] = [
+        (
+            "missing pool",
+            crate::SourceNATRuleSnapshot {
+                name: "snat-missing-19146".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                source_addresses: vec!["0.0.0.0/0".into()],
+                pool_name: "pool-missing-19146".into(),
+                pool_unusable: true,
+                pool_unusable_reason: "missing_pool".into(),
+                ..Default::default()
+            },
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            "source_nat_pool_missing",
+            "snat-missing-19146",
+            Some("pool-missing-19146"),
+        ),
+        (
+            "empty pool",
+            crate::SourceNATRuleSnapshot {
+                name: "snat-empty-19146".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                source_addresses: vec!["0.0.0.0/0".into()],
+                pool_name: "pool-empty-19146".into(),
+                pool_unusable: true,
+                pool_unusable_reason: "empty_pool".into(),
+                ..Default::default()
+            },
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            "source_nat_pool_empty",
+            "snat-empty-19146",
+            Some("pool-empty-19146"),
+        ),
+        (
+            "invalid port range",
+            crate::SourceNATRuleSnapshot {
+                name: "snat-bad-ports-19146".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                source_addresses: vec!["0.0.0.0/0".into()],
+                pool_name: "pool-bad-ports-19146".into(),
+                pool_addresses: vec!["203.0.113.10".into()],
+                port_low: 5000,
+                port_high: 4999,
+                ..Default::default()
+            },
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            "source_nat_pool_invalid_port_range",
+            "snat-bad-ports-19146",
+            Some("pool-bad-ports-19146"),
+        ),
+        (
+            "valid pool on non-first fragment",
+            crate::SourceNATRuleSnapshot {
+                name: "snat-pool-frag-19146".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                source_addresses: vec!["0.0.0.0/0".into()],
+                pool_name: "pool-valid-19146".into(),
+                pool_addresses: vec!["203.0.113.10".into()],
+                port_low: 5000,
+                port_high: 5099,
+                ..Default::default()
+            },
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            "source_nat_non_first_fragment",
+            "snat-pool-frag-19146",
+            Some("pool-valid-19146"),
+        ),
+        (
+            "interface SNAT without egress address",
+            crate::SourceNATRuleSnapshot {
+                name: "snat-iface-no-addr-19146".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                source_addresses: vec!["0.0.0.0/0".into()],
+                interface_mode: true,
+                ..Default::default()
+            },
+            None,
+            "source_nat_interface_no_egress_address",
+            "snat-iface-no-addr-19146",
+            None,
+        ),
+    ];
+
+    for (label, rule, egress_v4, expected_reason, expected_rule, expected_pool) in cases {
+        let forwarding = snat_forwarding_19146(rule, egress_v4);
+        let (bindings, counters, recent_exceptions) =
+            flush_with_telemetry(&forwarding, &frame, meta, None, None);
+
+        assert!(bindings[0].pending_neigh.is_empty(), "{label}: resolved entry consumed");
+        assert!(
+            bindings[1].tx_pipeline.pending_tx_prepared.is_empty()
+                && bindings[1].tx_pipeline.pending_tx_local.is_empty()
+                && bindings[0].tx_pipeline.pending_tx_prepared.is_empty()
+                && bindings[0].tx_pipeline.pending_tx_local.is_empty(),
+            "{label}: fail-closed drop must never enqueue TX"
+        );
+        assert_eq!(
+            bindings[0].tx_pipeline.pending_fill_frames.len(),
+            1,
+            "{label}: dropped fragment must be recycled exactly once"
+        );
+        assert_eq!(
+            bindings[0].tx_pipeline.pending_fill_frames.front(),
+            Some(&0),
+            "{label}: recycled frame address must match parked frame"
+        );
+        assert!(counters.touched, "{label}: counters must be marked touched");
+        assert_eq!(
+            counters.nat_alloc_fail, 1,
+            "{label}: nat_alloc_fail must increment on flowless-fragment SNAT failure"
+        );
+        assert_eq!(
+            counters.exception_packets, 1,
+            "{label}: exception_packets must increment on flowless-fragment SNAT failure"
+        );
+        assert_eq!(
+            counters.nat_frag_untranslated_dropped, 1,
+            "{label}: nat_frag_untranslated_dropped must remain counted"
+        );
+        let ring = recent_exceptions.lock().expect("recent_exceptions lock");
+        let ev = ring
+            .back()
+            .unwrap_or_else(|| panic!("{label}: expected recent_exceptions entry"));
+        assert_eq!(ev.reason, expected_reason, "{label}: exception reason mismatch");
+        assert_eq!(
+            ev.rule_name.as_deref(),
+            Some(expected_rule),
+            "{label}: exception rule_name mismatch"
+        );
+        assert_eq!(
+            ev.pool_name.as_deref(),
+            expected_pool,
+            "{label}: exception pool_name mismatch"
+        );
+        assert_eq!(
+            ev.from_zone_id,
+            Some(TEST_LAN_ZONE_ID),
+            "{label}: exception from_zone_id mismatch"
+        );
+        assert_eq!(
+            ev.to_zone_id,
+            Some(TEST_WAN_ZONE_ID),
+            "{label}: exception to_zone_id mismatch"
+        );
+        assert_eq!(
+            ev.packet_length,
+            frame.len() as u32,
+            "{label}: exception packet_length mismatch"
+        );
+    }
+}
+
+/// #19146 controls: (a) working interface SNAT translates and forwards with 0
+/// SNAT failures; (b) a non-SNAT-failure `RetryFlowlessFragmentNat::Drop`
+/// (fabric-stamped tail) drops with `nat_frag_untranslated_dropped == 1` and
+/// does NOT falsely record `nat_alloc_fail` or a source-NAT exception.
+#[test]
+fn retry_flowless_fragment_snat_controls_19146() {
+    let src = Ipv4Addr::new(10, 0, 0, 8);
+    let dst = Ipv4Addr::new(198, 51, 100, 7);
+    let frame = non_first_udp_fragment(src, dst);
+    let meta = meta_for(src, dst, PROTO_UDP, frame.len());
+    let iface_rule = crate::SourceNATRuleSnapshot {
+        name: "snat-iface-ok-19146".into(),
+        from_zone: "lan".into(),
+        to_zone: "wan".into(),
+        source_addresses: vec!["0.0.0.0/0".into()],
+        interface_mode: true,
+        ..Default::default()
+    };
+    let forwarding = snat_forwarding_19146(iface_rule, Some(Ipv4Addr::new(192, 0, 2, 1)));
+
+    // Control (a): working interface SNAT translates and transmits with 0 failures.
+    let (bindings, counters, recent_exceptions) =
+        flush_with_telemetry(&forwarding, &frame, meta, None, None);
+    assert_eq!(counters.nat_alloc_fail, 0);
+    assert_eq!(counters.exception_packets, 0);
+    assert_eq!(counters.nat_frag_untranslated_dropped, 0);
+    assert!(recent_exceptions.lock().expect("ring").back().is_none());
+    assert!(
+        !bindings[1].tx_pipeline.pending_tx_prepared.is_empty()
+            || !bindings[1].tx_pipeline.pending_tx_local.is_empty(),
+        "control: working interface SNAT must enqueue the translated fragment for TX"
+    );
+
+    // Control (b): fabric-stamped drop takes RetryFlowlessFragmentNat::Drop,
+    // NOT SourceNatFailure.
+    let (bindings, counters, recent_exceptions) =
+        flush_with_telemetry(&forwarding, &frame, meta, None, Some(TEST_LAN_ZONE_ID));
+    assert_eq!(counters.nat_frag_untranslated_dropped, 1);
+    assert_eq!(counters.nat_alloc_fail, 0);
+    assert_eq!(counters.exception_packets, 0);
+    assert!(recent_exceptions.lock().expect("ring").back().is_none());
+    assert_eq!(bindings[0].tx_pipeline.pending_fill_frames.front(), Some(&0));
 }

@@ -67,12 +67,13 @@ pins this layout with a crate-wide census:
     same arm records the failure and recycles the frame before the seed session
     is installed.
 - `poll_descriptor/frag_assoc.rs`: the flowless-fragment NAT retry (#10957) makes
-  its own `source_nat_decision_for_flow(...)` decision and DROPS the fragment on
-  any failure, which is fail-closed. It does not call
-  `record_source_nat_failure`. A pool failure there is counted only by the
-  generic `nat_frag_untranslated_dropped` (shared with the retry's other drop
-  reasons), with no `nat_alloc_fail` and no source-NAT exception. That is a
-  visibility gap, not a fail-open (#19146).
+  its own `source_nat_decision_for_flow(...)` decision and fails closed on any
+  failure. Under #19146, an `Err(failure)` returns
+  `RetryFlowlessFragmentNat::SourceNatFailure(failure)` to
+  `neighbor_dispatch.rs`, which records it through the same
+  `record_source_nat_failure` chokepoint (`nat_alloc_fail`, `exception_packets`,
+  and the recent-exception ring with rule/pool names) alongside
+  `nat_frag_untranslated_dropped` before recycling the frame.
 
 > #3121 reduction (was four sites): NPTv6 outbound source translation now
 > COMPOSES with destination NAT. Each path (the normal new-session Permit-NAT
