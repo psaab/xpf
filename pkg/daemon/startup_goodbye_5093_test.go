@@ -85,7 +85,9 @@ func TestStartupGoodbyeBeginSerializesInFlight(t *testing.T) {
 }
 
 func TestRunStartupGoodbyeSkipsSharedRouterIdentity10789(t *testing.T) {
-	store := raClusterStore(t, "2001:db8:1::/64")
+	// #17049/#19158: reth0.50 needs an IPv6 address so it carries a stable
+	// RETH link-local placement and buildRAConfigs binds the shared source.
+	store := raClusterStore17049(t, "2001:db8:1::/64")
 	d := &Daemon{
 		store:                  store,
 		startupGoodbyeInflight: map[int]bool{1: true},
