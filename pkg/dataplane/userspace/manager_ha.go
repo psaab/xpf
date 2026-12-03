@@ -528,8 +528,18 @@ func (m *Manager) TakeoverReady() (bool, []string) {
 // peer-alive form so an unresolved fabric still surfaces as a blocker
 // while it can still matter.
 func (m *Manager) TakeoverReadyForPeer(peerAlive bool) (bool, []string) {
+	return m.TakeoverReadyForPeerRG(peerAlive, 0)
+}
+
+// TakeoverReadyForPeerRG is TakeoverReadyForPeer scoped to a single redundancy
+// group (#19176). Truly node-global gates (helper down, forwarding unarmed,
+// XSK liveness, snapshot/session debt, fabric installability, etc.) apply to
+// every RG. Per-RETH-member XDP gates (missing/unverified shim and unintended
+// generic XDP) apply only to the RG(s) of that member's RETH, failing closed
+// to all RGs when rgID <= 0 or when a member's owning RG cannot be determined.
+func (m *Manager) TakeoverReadyForPeerRG(peerAlive bool, rgID int) (bool, []string) {
 	m.mu.Lock()
-	ready, reasons := m.takeoverReadyLocked(peerAlive)
+	ready, reasons := m.takeoverReadyForRGLocked(peerAlive, rgID)
 	request := m.sessionInventoryRequester
 	requestAt := time.Time{}
 	generation := m.sessionInventoryDebtGen
@@ -920,6 +930,10 @@ func (m *Manager) rejectStaleSessionInventoryCompletionLocked(generation, reques
 }
 
 func (m *Manager) takeoverReadyLocked(peerAlive bool) (bool, []string) {
+	return m.takeoverReadyForRGLocked(peerAlive, 0)
+}
+
+func (m *Manager) takeoverReadyForRGLocked(peerAlive bool, rgID int) (bool, []string) {
 	var reasons []string
 	if m.proc == nil || m.proc.Process == nil {
 		reasons = append(reasons, "userspace helper not running")
@@ -1009,13 +1023,14 @@ func (m *Manager) takeoverReadyLocked(peerAlive bool) (bool, []string) {
 	if m.pendingHAStateReplay {
 		reasons = append(reasons, "userspace HA state replay pending")
 	}
-	// #19110 F4: a RETH data member in unintended generic XDP mode. Only with
-	// a live peer; see generic_data_member_19110.go.
-	reasons = append(reasons, m.genericDataMemberReasonsLocked(peerAlive)...)
-	// #19110: a configured RETH data member the kernel shows with NO shim XDP
-	// on its current ifindex (live, by name); same scope as F4. See
-	// missing_data_member_19110.go.
-	reasons = append(reasons, m.missingDataMemberReasonsLocked(peerAlive)...)
+	// #19110 F4 / #19176: a RETH data member in unintended generic XDP mode.
+	// Only with a live peer, scoped to the member's RG(s) (fail-closed when
+	// rgID <= 0 or owning RG is unknown); see generic_data_member_19110.go.
+	reasons = append(reasons, m.genericDataMemberReasonsForRGLocked(peerAlive, rgID)...)
+	// #19110 / #19176: a configured RETH data member the kernel shows with NO
+	// shim XDP on its current ifindex (live, by name); same peer-alive and
+	// per-RG scope as F4. See missing_data_member_19110.go.
+	reasons = append(reasons, m.missingDataMemberReasonsForRGLocked(peerAlive, rgID)...)
 	// #15918: a fabric the daemon marked populated is not takeover-ready
 	// unless the helper can actually install it. The predicate mirrors the
 	// Go-checkable half of Rust build_fabric_link_or_skip: parseable peer

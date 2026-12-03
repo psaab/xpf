@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -67,6 +68,22 @@ type DataMemberShimState struct {
 	ConfigName string
 	Status     DataMemberShimStatus
 	Detail     string
+	// RGs is the sorted unique positive redundancy-group IDs of the RETH(s)
+	// this member serves, derived from the verdict's config authority (#19176).
+	RGs []int
+	// RGUnknown is true when at least one RETH served by this member has no
+	// determinable positive redundancy group; readiness fails closed to all RGs.
+	RGUnknown bool
+}
+
+// AppliesToRG reports whether this member's readiness applies to rgID (#19176).
+// rgID <= 0 is an unscoped (node-wide) query and matches every member. A
+// member whose owning RG could not be determined fails closed to every RG.
+func (s DataMemberShimState) AppliesToRG(rgID int) bool {
+	if rgID <= 0 || s.RGUnknown || len(s.RGs) == 0 {
+		return true
+	}
+	return slices.Contains(s.RGs, rgID)
 }
 
 // DataMemberShimVerdict is one published classification. It is immutable once
@@ -112,7 +129,12 @@ func (m *Manager) classifyDataMembersLocked() (members []DataMemberShimState, ch
 	}
 	out := make([]DataMemberShimState, 0, len(configured))
 	for _, mem := range configured {
-		st := DataMemberShimState{LinuxName: mem.linuxName, ConfigName: mem.cfgName}
+		st := DataMemberShimState{
+			LinuxName:  mem.linuxName,
+			ConfigName: mem.cfgName,
+			RGs:        mem.rgs,
+			RGUnknown:  mem.rgUnknown,
+		}
 		o, observed := v.obs[mem.linuxName]
 		switch {
 		case mem.disabled:
@@ -168,6 +190,14 @@ func (m *Manager) DataMemberShimVerdict() (DataMemberShimVerdict, bool) {
 		return DataMemberShimVerdict{}, false
 	}
 	out := *p
-	out.Members = append([]DataMemberShimState(nil), p.Members...)
+	if len(p.Members) > 0 {
+		out.Members = make([]DataMemberShimState, len(p.Members))
+		for i, mem := range p.Members {
+			if len(mem.RGs) > 0 {
+				mem.RGs = append([]int(nil), mem.RGs...)
+			}
+			out.Members[i] = mem
+		}
+	}
 	return out, true
 }

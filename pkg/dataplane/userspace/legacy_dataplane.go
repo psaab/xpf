@@ -1371,6 +1371,16 @@ func (a *LegacyDataPlaneAdapter) TakeoverReadyForPeer(peerAlive bool) (bool, []s
 	return m.TakeoverReadyForPeer(peerAlive)
 }
 
+// TakeoverReadyForPeerRG forwards the per-RG, peer-liveness-aware readiness
+// query (#19176).
+func (a *LegacyDataPlaneAdapter) TakeoverReadyForPeerRG(peerAlive bool, rgID int) (bool, []string) {
+	m, err := a.managerOrErr()
+	if err != nil {
+		return false, []string{err.Error()}
+	}
+	return m.TakeoverReadyForPeerRG(peerAlive, rgID)
+}
+
 // HATakeoverReadiness forwards the bounded HA readiness snapshot through the
 // adapter published by Boot, so Prometheus probes the production runtime type.
 func (a *LegacyDataPlaneAdapter) HATakeoverReadiness() HATakeoverReadiness {

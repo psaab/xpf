@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -150,7 +151,19 @@ var programIDFn = func(p *ebpf.Program) (uint32, error) {
 // dataMember is one configured local RETH data member.
 type dataMember struct {
 	cfgName, linuxName string
-	disabled           bool // baseRowAdminDisabled: the snapshot's AdminDisabled for its base row
+	disabled           bool  // baseRowAdminDisabled: the snapshot's AdminDisabled for its base row
+	rgs                []int // sorted unique positive RG IDs of the RETH(s) this member serves (#19176)
+	rgUnknown          bool  // true when any RETH served by this member has no determinable positive RG
+}
+
+// appliesToRG reports whether this member's readiness affects rgID (#19176).
+// rgID <= 0 is an unscoped (node-wide) query, so every member applies. When a
+// member's owning RG could not be determined, it fails closed to every RG.
+func (m dataMember) appliesToRG(rgID int) bool {
+	if rgID <= 0 || m.rgUnknown || len(m.rgs) == 0 {
+		return true
+	}
+	return slices.Contains(m.rgs, rgID)
 }
 
 // localDataMembers is the config's local RETH data members, sorted by Linux name.
@@ -158,16 +171,47 @@ func localDataMembers(cfg *config.Config) []dataMember {
 	if cfg == nil || cfg.Chassis.Cluster == nil {
 		return nil
 	}
+	rethToPhys := cfg.RethToPhysical()
+	if len(rethToPhys) == 0 {
+		return nil
+	}
+	owners := cfg.RethRGOwners()
+	reths := make([]string, 0, len(rethToPhys))
+	for reth := range rethToPhys {
+		reths = append(reths, reth)
+	}
+	sort.Strings(reths)
 	seen := map[string]dataMember{}
-	for _, phys := range cfg.RethToPhysical() {
-		mem := dataMember{cfgName: phys, linuxName: config.LinuxIfName(phys)}
+	for _, reth := range reths {
+		phys := rethToPhys[reth]
+		linuxName := config.LinuxIfName(phys)
+		disabled := false
 		if ifc := cfg.Interfaces.Interfaces[phys]; ifc != nil {
-			mem.disabled = baseRowAdminDisabled(cfg, phys, ifc, snapshotLinuxName(cfg, phys, ifc, nil))
+			disabled = baseRowAdminDisabled(cfg, phys, ifc, snapshotLinuxName(cfg, phys, ifc, nil))
 		}
-		seen[mem.linuxName] = mem
+		mem, exists := seen[linuxName]
+		if !exists {
+			mem = dataMember{cfgName: phys, linuxName: linuxName, disabled: disabled}
+		} else {
+			if phys < mem.cfgName {
+				mem.cfgName = phys
+			}
+			// Fail closed: exclude a shared Linux netdev as administratively
+			// disabled only when EVERY config stanza resolving to it is disabled.
+			mem.disabled = mem.disabled && disabled
+		}
+		if rg, ok := cfg.RefRGFromOwners(reth, owners); ok && rg > 0 {
+			if !slices.Contains(mem.rgs, rg) {
+				mem.rgs = append(mem.rgs, rg)
+			}
+		} else {
+			mem.rgUnknown = true
+		}
+		seen[linuxName] = mem
 	}
 	out := make([]dataMember, 0, len(seen))
 	for _, mem := range seen {
+		sort.Ints(mem.rgs)
 		out = append(out, mem)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].linuxName < out[j].linuxName })
@@ -421,10 +465,19 @@ func sortedObsNames(obs map[string]memberObservation) []string {
 	return out
 }
 
-// missingDataMemberReasonsLocked is the readiness half. It serves the last
-// tick's verdict and makes no syscall: every member classified missing or
-// unverified by classifyDataMembersLocked is a reason. Caller holds m.mu.
+// missingDataMemberReasonsLocked is the unscoped (node-wide) readiness half.
+// Caller holds m.mu.
 func (m *Manager) missingDataMemberReasonsLocked(peerAlive bool) []string {
+	return m.missingDataMemberReasonsForRGLocked(peerAlive, 0)
+}
+
+// missingDataMemberReasonsForRGLocked is the readiness half scoped to rgID
+// (#19176). It serves the last tick's verdict and makes no syscall: every
+// member applicable to rgID classified missing or unverified by
+// classifyDataMembersLocked is a reason. When rgID <= 0 (node-wide query) or a
+// member's owning RG cannot be determined, that member applies fail-closed.
+// Caller holds m.mu.
+func (m *Manager) missingDataMemberReasonsForRGLocked(peerAlive bool, rgID int) []string {
 	if !peerAlive {
 		return nil
 	}
@@ -434,6 +487,9 @@ func (m *Manager) missingDataMemberReasonsLocked(peerAlive bool) []string {
 	}
 	var reasons []string
 	for _, mem := range members {
+		if !mem.AppliesToRG(rgID) {
+			continue
+		}
 		if mem.Status != DataMemberShimMissing && mem.Status != DataMemberShimUnverified {
 			continue
 		}

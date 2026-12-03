@@ -1704,7 +1704,7 @@ func (d *Daemon) reconcileRGState() {
 	// #18701/#18711: with an unresponsive local helper, release every
 	// non-owned RG's direct VIPs FIRST, before any call in this pass that can
 	// wait on the userspace Manager's mu. The per-RG takeover readiness below
-	// (takeoverReadinessForRG -> TakeoverReadyForPeer) takes it, and its
+	// (takeoverReadinessForRG -> TakeoverReadyForPeerRG) takes it, and its
 	// holders can sit in 3 s round trips against the wedged helper (an
 	// abandoned UpdateRGActive), so a release placed after that loop (#18701)
 	// waited behind them. The predicate reads only lock-free helper state and
