@@ -1583,6 +1583,8 @@ pub(super) fn restamp_bpf_conntrack_timeout(
     if timeout_secs == 0 {
         return true;
     }
+    #[cfg(test)]
+    count_conntrack_timeout_restamp_call();
     with_conntrack_rmw(key, false, || {
         restamp_bpf_conntrack_timeout_raw(
             conntrack_v4_fd,
@@ -1603,6 +1605,8 @@ pub(super) fn restamp_bpf_conntrack_timeout_under_permit(
     if timeout_secs == 0 {
         return true;
     }
+    #[cfg(test)]
+    count_conntrack_timeout_restamp_call();
     debug_assert!(
         permits.iter().any(|permit| permit.covers(key)),
         "#18530/#18552: timeout restamp under a permit that does not fence {key:?}"
@@ -1877,11 +1881,25 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
             // conflation being investigated.
             max_session_volume =
                 max_session_volume.max(counters.fwd_packets.saturating_add(counters.rev_packets));
+            // #18530 (B1) / #7919: an unserved zero-counter `WorkerLocalImport`
+            // replica was fanned out at SYN install and never saw traffic on
+            // this worker (it intentionally refuses `HandshakeRelay::Completed`
+            // and retains its 20s Opening window). Skipping its BPF refresh
+            // prevents idle siblings from clobbering the live Established
+            // timeout back to 20s, regressing `last_seen`, or burning
+            // per-sibling tuple-gate + BPF RMW syscalls every 10s slice.
+            if origin == Some(SessionOrigin::WorkerLocalImport)
+                && counters.fwd_packets == 0
+                && counters.rev_packets == 0
+            {
+                return;
+            }
             // #3395: re-resolve the live-row policy_id from the bound rule handle
             // against the current rule table (frozen-at-install id would mis-map
             // after a live policy reorder).
             let reresolved_policy_id = policy
                 .reresolve_session_policy_id(metadata.policy_counter.as_ref(), metadata.policy_id);
+            let candidate_last_seen = now_secs.saturating_sub(idle_ns / 1_000_000_000);
             let _rmw = with_conntrack_rmw(key, (), || {
                 let target = conntrack_target(conntrack_v4_fd, conntrack_v6_fd, key);
                 match target {
@@ -1895,8 +1913,7 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         {
                             return;
                         }
-                        value.last_seen =
-                            now_secs.saturating_sub(idle_ns / 1_000_000_000);
+                        value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
                         if expires_after_ns > 0 {
                             value.timeout = (expires_after_ns / 1_000_000_000) as u32;
@@ -1931,8 +1948,7 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         {
                             return;
                         }
-                        value.last_seen =
-                            now_secs.saturating_sub(idle_ns / 1_000_000_000);
+                        value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
                         if expires_after_ns > 0 {
                             value.timeout = (expires_after_ns / 1_000_000_000) as u32;

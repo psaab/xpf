@@ -1191,7 +1191,7 @@ impl SessionTable {
                 if let Some((matched_key, nat)) =
                     self.cache_hit_handshake_progress(progress_key, tcp_flags, query.ack)
                 {
-                    if let Some(entry) = self.entry_by_key_mut(&matched_key) {
+                    let matched_present = if let Some(entry) = self.entry_by_key_mut(&matched_key) {
                         entry.established = true;
                         entry.handshake_pending = false;
                         entry.syn_ack_first = false;
@@ -1204,25 +1204,56 @@ impl SessionTable {
                             entry.metadata.inactivity_timeout_ns,
                             opening_override_ns,
                         );
+                        true
+                    } else {
+                        false
+                    };
+                    if matched_present {
+                        self.propagate_tcp_state_to_companion(
+                            &matched_key,
+                            now_ns,
+                            TcpStatePropagation {
+                                nat,
+                                close: false,
+                                reset: false,
+                                fin: false,
+                                established: false,
+                                handshake_completed: true,
+                            },
+                        );
+                        self.emit_session_state_update(
+                            &matched_key,
+                            close_class_before,
+                            handshake_state_before,
+                        );
+                        self.push_to_wheel(&matched_key, now_ns);
                     }
-                    self.propagate_tcp_state_to_companion(
-                        &matched_key,
-                        now_ns,
-                        TcpStatePropagation {
-                            nat,
-                            close: false,
-                            reset: false,
-                            fin: false,
-                            established: false,
-                            handshake_completed: true,
-                        },
-                    );
-                    self.emit_session_state_update(
-                        &matched_key,
-                        close_class_before,
-                        handshake_state_before,
-                    );
-                    self.push_to_wheel(&matched_key, now_ns);
+                    // #18530 (B2): when a reverse-only SNAT entry triggers the
+                    // #16223 companion-progress arm with no local forward
+                    // companion, `matched_key` is absent and `nat` is the
+                    // reverse entry's `NatDecision` (so companion propagation
+                    // from `matched_key` would compute a mismatched key and
+                    // leave `actual_key` pending). Update `actual_key` directly
+                    // to Established so `handshake_pending` clears and the
+                    // completion stays strictly one-shot.
+                    if (!matched_present || actual_key != matched_key)
+                        && let Some(entry) = self.entry_by_key_mut(&actual_key)
+                        && !entry.closing
+                        && (!entry.established || entry.handshake_pending)
+                    {
+                        entry.established = true;
+                        entry.handshake_pending = false;
+                        entry.syn_ack_first = false;
+                        entry.last_seen_ns = now_ns;
+                        entry.expires_after_ns = session_timeout_ns(
+                            actual_key.protocol,
+                            tcp_flags,
+                            true,
+                            &timeouts,
+                            entry.metadata.inactivity_timeout_ns,
+                            opening_override_ns,
+                        );
+                    }
                     let fwd_key2 = if self
                         .entry_by_key(&matched_key)
                         .is_some_and(|e| e.metadata.is_reverse)
