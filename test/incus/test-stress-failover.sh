@@ -75,6 +75,8 @@ die() { echo "FATAL: $*" >&2; exit 2; }
 # polling; functions call the gate's PASS/FAIL/info recorders at runtime.
 # shellcheck source=test/incus/stress-failover-lib.sh
 source "${SCRIPT_DIR}/stress-failover-lib.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 
 instance_running() {
 	local status
@@ -84,6 +86,8 @@ instance_running() {
 
 
 cleanup() {
+	local rc=$?
+	trap - EXIT INT TERM
 	info "Cleanup: killing iperf3, resetting failover flags"
 	incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
 	for rg in 0 1 2; do
@@ -94,9 +98,15 @@ cleanup() {
 	# Explicitly request RG1 back to fw0 so the next test starts clean.
 	incus exec "$FW0" -- cli -c 'request chassis cluster failover redundancy-group 1 node 0' 2>/dev/null || true
 	sleep 2
+	# #18757: clear ManualFailover holds left by the failback/preflight moves
+	# on both nodes and verify no Manual=yes remains.
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
+	exit "$rc"
 }
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ── Preflight ────────────────────────────────────────────────────────
 

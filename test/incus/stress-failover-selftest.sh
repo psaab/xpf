@@ -533,6 +533,9 @@ cp "${WHOLE_RESET_FW0:?}" "$WHOLE_FW0"
 cp "${WHOLE_RESET_FW1:?}" "$WHOLE_FW1"
 fi
 ;;
+*"request chassis cluster failover reset redundancy-group "*)
+exit 0
+;;
 *"request chassis cluster failover redundancy-group 1 node 0"*)
 if [[ "$WHOLE_MODE" == mover || ! -s "${WHOLE_MOVED_MARKER:?}" ]]; then
 cp "${WHOLE_INIT_FW0:?}" "$WHOLE_FW0"
@@ -595,7 +598,7 @@ WHOLE_READS=$(wc -l < "$whole_dir/status-calls")
 }
 
 run_whole_harness unchanged
-if [[ "$WHOLE_RC" -eq 1 && "$WHOLE_READS" -eq 8 && \
+if [[ "$WHOLE_RC" -eq 1 && "$WHOLE_READS" -eq 10 && \
 $(<"$whole_dir/run-unchanged.out") == *'cycle 1 failover: RG1 did not move'* && \
 $(<"$whole_dir/run-unchanged.out") == *'all streams alive'* && \
 $(<"$whole_dir/run-unchanged.out") == *'iperf3 throughput: 8.0000 Gbps'* && \
@@ -606,7 +609,7 @@ bad "unchanged-owner whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READS,
 fi
 
 run_whole_harness mover
-if [[ "$WHOLE_RC" -eq 0 && "$WHOLE_READS" -eq 8 && \
+if [[ "$WHOLE_RC" -eq 0 && "$WHOLE_READS" -eq 10 && \
 $(<"$whole_dir/run-mover.out") == *'cycle 1 failover: RG1 settled on node1'* && \
 $(<"$whole_dir/run-mover.out") == *'cycle 1 failback: RG1 settled on node0'* && \
 $(<"$whole_dir/run-mover.out") == *'final RG1 owner is fw0 (both node queries)'* && \
@@ -617,7 +620,7 @@ bad "real-output mover whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READ
 fi
 
 run_whole_harness stuck
-if [[ "$WHOLE_RC" -eq 1 && "$WHOLE_READS" -eq 8 && \
+if [[ "$WHOLE_RC" -eq 1 && "$WHOLE_READS" -eq 10 && \
 $(<"$whole_dir/run-stuck.out") == *'cycle 1 failback: RG1 did not move'* && \
 $(<"$whole_dir/run-stuck.out") == *'final RG1 owner is not proven on fw0'* && \
 $(<"$whole_dir/run-stuck.out") != *'all 1 failover cycles completed'* ]]; then

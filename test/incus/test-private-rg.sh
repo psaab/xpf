@@ -45,6 +45,8 @@ source "${SCRIPT_DIR}/cluster-env.sh"
 CONF="${CLUSTER_CONF:-${PROJECT_ROOT}/docs/ha-cluster.conf}"
 # shellcheck source=test/incus/private-rg-lib.sh
 source "${SCRIPT_DIR}/private-rg-lib.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 
 WAN_CAPTURE_IFACE=$(privrg_reth_member "$CONF" reth0) || {
 	echo "FATAL: ERROR: cannot find the node0 WAN RETH (reth0) member in $CONF" >&2
@@ -60,6 +62,12 @@ PRIVRG_SNAPSHOT_DIR=""
 PRIVRG_DEPLOY_ATTEMPTED=0
 PRIVRG_BASE_MODE=""
 PRIVRG_CONF_TRACKED_CLEAN=0
+PRIVRG_FAILOVER_MOVED=0
+
+privrg_teardown_manual_holds() {
+	[[ "${PRIVRG_FAILOVER_MOVED:-0}" == "1" ]] || return 0
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 1 || true
+}
 
 privrg_deploy_config() {
 	PRIVRG_DEPLOY_ATTEMPTED=1
@@ -76,6 +84,10 @@ privrg_finish_full_cycle() {
 	# cleanup writes diagnostics or completes the restore deploy.
 	trap '' PIPE
 	set +e
+
+	# #18757: clear any ManualFailover hold left by check_manual_failover on
+	# both nodes and verify no Manual=yes remains.
+	privrg_teardown_manual_holds
 
 	if [[ -n "$PRIVRG_SNAPSHOT" && -f "$PRIVRG_SNAPSHOT" ]]; then
 		if ! privrg_restore_conf "$CONF" "$PRIVRG_SNAPSHOT"; then
@@ -294,6 +306,7 @@ check_connectivity() {
 check_manual_failover() {
 	info "Testing manual failover..."
 	# Failover RG1 to node1
+	PRIVRG_FAILOVER_MOVED=1
 	incus exec "$FW0" -- bash -c "echo 'request chassis cluster failover redundancy-group 1 node 1' | xpfd cli" &>/dev/null 2>&1 || true
 	sleep 3
 
@@ -346,8 +359,8 @@ check_manual_failover() {
 		fail "Manual failover: $newflow_lost of 3 new flows lost their FIRST packet across the held RG split (#7770 — the LAN-owning node has no session for a flow the peer adjudicated, so the peer's return hits the wan->lan default deny)"
 	fi
 
-	# Reset failover
-	incus exec "$FW0" -- bash -c "echo 'request chassis cluster failover reset redundancy-group 1' | xpfd cli" &>/dev/null 2>&1 || true
+	# Reset failover on both nodes and verify no Manual=yes remains (#18757).
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 1 || true
 	sleep 5
 }
 
@@ -402,6 +415,9 @@ main() {
 
 	case "$mode" in
 		enable)
+			trap 'rc=$?; trap - EXIT INT TERM; privrg_teardown_manual_holds; exit "$rc"' EXIT
+			trap 'exit 130' INT
+			trap 'exit 143' TERM
 			enable_private_rg
 			test_private_rg_enabled
 			;;

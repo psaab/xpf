@@ -19,15 +19,21 @@ from unittest import mock
 import rg_move_soak as soak
 
 
-def status_text(owner: dict, me: int, fwd_extra: str = "", dup: bool = False) -> str:
+def status_text(owner: dict, me: int, fwd_extra: str = "", dup: bool = False, manual: dict = None) -> str:
     """Render node `me`'s own `show chassis cluster status` for {rg: owner}."""
     out = ["Cluster ID: 22", f"Node name: node{me}", "",
            "Node   Priority Status         Preempt  Manual   Monitor-failures", ""]
+    manual = manual or {}
     for rg in sorted(owner):
         out.append(f"Redundancy group: {rg} , Failover count: 3")
         for node in (0, 1):
-            role = "primary" if owner[rg] == node else "secondary"
-            out.append(f"node{node}  {200 - 100 * node}      {role:<14} no       no       None")
+            is_manual = bool(manual.get((me, rg))) if node == me else False
+            if owner[rg] == node:
+                role = "primary"
+            else:
+                role = "secondary-hold" if is_manual else "secondary"
+            man_str = "yes" if is_manual else "no"
+            out.append(f"node{node}  {200 - 100 * node}      {role:<14} no       {man_str:<8} None")
             if node == me:
                 act = "active" if owner[rg] == node else "inactive"
                 out.append(f"  Forwarding: rg-active={act} vrrp-master=none{fwd_extra}")
@@ -686,6 +692,8 @@ class FakeCluster:
         self.untargeted_reply = untargeted_reply
         self.owner = dict(owner)
         self.initial = dict(owner)
+        self.manual = {}
+        self.stuck_manual = set()
         self.skew_s = skew_s
         self.cli_rc_on_error = cli_rc_on_error
         self.lag_polls = lag_polls
@@ -848,11 +856,18 @@ class FakeCluster:
 
     def cli(self, node, cmd):
         self.commands.append((node, cmd))
+        m_reset = re.match(r"request chassis cluster failover reset redundancy-group (\d+)$", cmd)
+        if m_reset:
+            rg = int(m_reset.group(1))
+            if (node, rg) not in self.stuck_manual:
+                self.manual[(node, rg)] = False
+            return 0, f"Manual failover reset for redundancy group {rg}\n"
         m = re.match(r"request chassis cluster failover redundancy-group (\d+)(?: node (\d))?$", cmd)
         rg = int(m.group(1))
         untargeted = m.group(2) is None
         # The untargeted form moves the RG away from the node it runs on.
         target = 1 - node if untargeted else int(m.group(2))
+        self.manual[(1 - target, rg)] = True
         self.moves_seen += 1
         lan_now = self.clock_.t + self.lan_off
         fault = self.faults.get(self.moves_seen)
@@ -919,9 +934,9 @@ class FakeCluster:
             self._apply_time(self.clock_.t)
             if self.clock_.t < self.dual_until or node in self.dual_reads:
                 self.dual_reads.discard(node)
-                view = status_text({rg: node for rg in self.owner}, node)
+                view = status_text({rg: node for rg in self.owner}, node, manual=self.manual)
             else:
-                view = status_text(self.owner, node)
+                view = status_text(self.owner, node, manual=self.manual)
         self.clock_.sleep(self.STATUS_READ_S)
         return view
 
@@ -1837,7 +1852,8 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(result["moves"], [])
         self.assertEqual(c.owner[2], 0)
         self.assertIn("restored", result["preflight"]["restore"])
-        self.assertEqual([cmd.rsplit(" ", 1)[-1] for _, cmd in c.commands], ["1", "0"])
+        move_cmds = [cmd for _, cmd in c.commands if "failover reset " not in cmd]
+        self.assertEqual([cmd.rsplit(" ", 1)[-1] for cmd in move_cmds], ["1", "0"])
 
     def test_restore_refreshes_owner_when_one_rg_cli_throws_after_change_18631(self):
         class ApplyThenVoid(FakeCluster):
@@ -1860,7 +1876,8 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(result["moves"], [])
         self.assertEqual(c.owner[2], 0)
         self.assertIn("restored", result["preflight"]["restore"])
-        self.assertEqual([cmd.rsplit(" ", 1)[-1] for _, cmd in c.commands], ["1", "0"])
+        move_cmds = [cmd for _, cmd in c.commands if "failover reset " not in cmd]
+        self.assertEqual([cmd.rsplit(" ", 1)[-1] for cmd in move_cmds], ["1", "0"])
 
 
     def test_owner_change_without_one_rg_cli_still_restores_18631(self):
@@ -1878,7 +1895,8 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(result["moves"], [])
         self.assertEqual(c.owner[2], 0)
         self.assertIn("restored", result["preflight"]["restore"])
-        self.assertEqual([cmd.rsplit(" ", 1)[-1] for _, cmd in c.commands], ["0"])
+        move_cmds = [cmd for _, cmd in c.commands if "failover reset " not in cmd]
+        self.assertEqual([cmd.rsplit(" ", 1)[-1] for cmd in move_cmds], ["0"])
 
     def test_preflight_records_peer_clock_line(self):
         clock = FakeClock()
@@ -2001,7 +2019,8 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(c.owner[2], 0)
         self.assertIn("retrying before restore decision", "\n".join(logs))
         self.assertIn("restored", result["preflight"]["restore"])
-        self.assertEqual([cmd.rsplit(" ", 1)[-1] for _, cmd in c.commands], ["0"])
+        move_cmds = [cmd for _, cmd in c.commands if "failover reset " not in cmd]
+        self.assertEqual([cmd.rsplit(" ", 1)[-1] for cmd in move_cmds], ["0"])
 
 
     def test_known_change_survives_unknown_retry_for_another_rg_18631(self):
@@ -2030,8 +2049,9 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(c.owner, {1: 0, 2: 0})
         self.assertIn("retrying before restore decision", "\n".join(logs))
         self.assertIn("restored", result["preflight"]["restore"])
-        self.assertEqual(len(c.commands), 1)
-        self.assertIn("failover redundancy-group 2 node 0", c.commands[0][1])
+        move_cmds = [cmd for _, cmd in c.commands if "failover reset " not in cmd]
+        self.assertEqual(len(move_cmds), 1)
+        self.assertIn("failover redundancy-group 2 node 0", move_cmds[0])
 
 
     def test_preflight_timeout_voids_without_moving_rg_18631(self):
@@ -3221,6 +3241,79 @@ class V6RouterPreflight19192(unittest.TestCase):
         self.assertEqual(s._capture_lan_v6_owner_addrs(info, None), "")
         self.assertEqual(c2.v6_owner_addrs_calls, [])
         self.assertNotIn("lan_v6_owner_node", info)
+
+
+class ManualHoldTeardown18757(unittest.TestCase):
+    """#18757: rg-move-soak must reset Manual failover holds on both nodes
+    and verify show chassis cluster status on exit."""
+
+    def test_teardown_resets_both_nodes_and_verifies_clean(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {0: 0, 1: 0, 2: 0})
+        rc, res, logs = run_fake(c, clock, moves=2, rgs="all")
+        self.assertEqual(rc, 0, res["moves"])
+        reset_cmds = [(n, cmd) for n, cmd in c.commands if "failover reset " in cmd]
+        for rg in (0, 1, 2):
+            self.assertIn((0, f"request chassis cluster failover reset redundancy-group {rg}"), reset_cmds)
+            self.assertIn((1, f"request chassis cluster failover reset redundancy-group {rg}"), reset_cmds)
+        # Resets must run AFTER all move/restore commands.
+        last_move_idx = max(i for i, (_, cmd) in enumerate(c.commands) if "failover reset " not in cmd)
+        first_reset_idx = min(i for i, (_, cmd) in enumerate(c.commands) if "failover reset " in cmd)
+        self.assertGreater(first_reset_idx, last_move_idx)
+        self.assertIn("cleared and verified Manual=no", res["preflight"]["manual_reset"])
+        self.assertFalse(any(c.manual.values()), f"leftover manual holds: {c.manual}")
+        self.assertTrue(any("manual_reset: cleared and verified Manual=no" in line for line in logs))
+
+    def test_teardown_resets_even_when_restore_disabled(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=1, restore=False)
+        self.assertEqual(rc, 0, res["moves"])
+        reset_cmds = [(n, cmd) for n, cmd in c.commands if "failover reset " in cmd]
+        self.assertEqual(
+            reset_cmds,
+            [
+                (0, "request chassis cluster failover reset redundancy-group 2"),
+                (1, "request chassis cluster failover reset redundancy-group 2"),
+            ],
+        )
+        self.assertIn("cleared and verified Manual=no", res["preflight"]["manual_reset"])
+        self.assertFalse(any(c.manual.values()))
+
+    def test_stuck_manual_hold_on_peer_is_reported_never_hidden(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {0: 0, 2: 0})
+        c.stuck_manual.add((1, 0))
+        rc, res, logs = run_fake(c, clock, moves=2, rgs="0,2")
+        self.assertEqual(rc, 0, res["moves"])
+        msg = res["preflight"]["manual_reset"]
+        self.assertIn("WARNING: Manual=yes remains after failover reset", msg)
+        self.assertIn("node1 RG0", msg)
+        self.assertNotIn("RG2", msg)
+        self.assertTrue(any("WARNING: Manual=yes remains" in line and "node1 RG0" in line for line in logs))
+
+    def test_unreadable_status_after_reset_is_reported_fail_closed(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        soak_run = soak.Soak(soak.Config(moves=1, rgs="2", traffic=False, helper_check=False, outdir="/tmp"), c)
+        c.status = lambda node: "" if node == 1 else status_text({2: 0}, 0)
+        msg = soak_run.reset_manual_holds([2])
+        self.assertIn("WARNING: could not verify Manual failover state", msg)
+        self.assertIn("node1 RG2", msg)
+
+    def test_stuck_hold_and_unreadable_peer_are_both_reported(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {0: 0})
+        c.manual[(0, 0)] = True
+        c.stuck_manual.add((0, 0))
+        soak_run = soak.Soak(soak.Config(moves=1, rgs="0", traffic=False, helper_check=False, outdir="/tmp"), c)
+        orig_status = c.status
+        c.status = lambda node: "" if node == 1 else orig_status(node)
+        msg = soak_run.reset_manual_holds([0])
+        self.assertIn("Manual=yes remains after failover reset", msg)
+        self.assertIn("node0 RG0", msg)
+        self.assertIn("could not verify Manual failover state", msg)
+        self.assertIn("node1 RG0", msg)
 
 
 if __name__ == "__main__":

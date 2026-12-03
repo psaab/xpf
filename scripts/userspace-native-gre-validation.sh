@@ -64,6 +64,29 @@ done
 
 # shellcheck disable=SC1090
 source "$ENV_FILE"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${PROJECT_ROOT}/test/incus/ha-assurance-lib.sh"
+
+GRE_FAILOVER_ISSUED=0
+gre_teardown_cli() {
+	run_vm "$1" "cli -c \"$2\""
+}
+gre_cleanup() {
+	local rc=$?
+	trap - EXIT INT TERM
+	set +e
+	if [[ "${GRE_FAILOVER_ISSUED:-0}" == "1" ]]; then
+		# #18757: clear ManualFailover holds left by active-node pinning
+		# on both nodes and verify no Manual=yes remains.
+		# shellcheck disable=SC2086
+		HA_TEARDOWN_CLI_RUNNER=gre_teardown_cli \
+			ha_teardown_reset_manual_holds "$FW0" "$FW1" ${PREFERRED_ACTIVE_RGS} || true
+	fi
+	exit "$rc"
+}
+trap gre_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 REMOTE_PREFIX="${INCUS_REMOTE:+${INCUS_REMOTE}:}"
 FW0="${REMOTE_PREFIX}${VM0}"
@@ -304,6 +327,7 @@ pin_active_node() {
 		if [[ "$current" == "$preferred_name" ]]; then
 			continue
 		fi
+		GRE_FAILOVER_ISSUED=1
 		run_vm "$FW0" "cli -c \"request chassis cluster failover redundancy-group ${rg} node ${target_node}\" >/tmp/userspace-native-gre-rg${rg}.out"
 	done
 	local tries=45

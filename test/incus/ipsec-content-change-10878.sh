@@ -23,7 +23,7 @@ fixture_active=0
 
 cleanup() {
     local rc=$? cleanup_rc=0
-    trap - EXIT
+    trap - EXIT INT TERM
 	if ((fixture_active)); then
 		if fix9506_teardown "$count" "$workdir"; then
 			:
@@ -39,6 +39,8 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 append_selectors() {
     local set_file="$1" selector="$2" i vpn peer_ts

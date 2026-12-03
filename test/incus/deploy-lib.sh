@@ -1537,15 +1537,13 @@ deploy_reassert_primary_node0() {
 	while read -r rg; do
 		[[ -n "$rg" ]] || continue
 		# Clear the PEER's manual pin FIRST. A pinned peer cannot participate
-		# in the election this transfer depends on -- test-failover.sh says it
-		# outright: "ManualFailover blocks election even when the peer is
-		# lost." Because the flag is local and unsynced, resetting it on node0
-		# (below) does nothing for a pin left on node1 by an earlier smoke:
-		# every HA smoke resets BOTH nodes as a preamble but none as a
-		# teardown, so the cluster is routinely left pinned on exit. The next
-		# deploy is then what fails, and it fails as "node0 is not primary for
-		# every redundancy group" -- indistinguishable from an HA regression in
-		# whatever branch happened to deploy next (#7688).
+		# in normal preemption or election-driven moves (peer loss clears
+		# ManualFailover since f3184e8621, but a live peer remains pinned).
+		# Because the flag is local and unsynced, resetting it on node0
+		# (below) does nothing for a pin left on node1 by an earlier run;
+		# clearing both sides before transferring prevents the next deploy
+		# from failing as "node0 is not primary for every redundancy group"
+		# -- indistinguishable from an HA regression (#7688, #18757).
 		if [[ -n "$pinst" ]]; then
 			incus exec -n "$pinst" -- cli -c "request chassis cluster failover reset redundancy-group $rg" >/dev/null 2>&1 || true
 		fi

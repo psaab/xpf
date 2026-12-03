@@ -238,6 +238,11 @@ rg_primary_node() {
 	return 1
 }
 
+USERSPACE_FAILOVER_ISSUED=0
+userspace_teardown_cli() {
+	run_vm "$1" "cli -c \"$2\""
+}
+
 ensure_preferred_active_node() {
 	local preferred_name="node0"
 	if [[ "$PREFERRED_ACTIVE_NODE" == "1" ]]; then
@@ -254,6 +259,7 @@ ensure_preferred_active_node() {
 			if [[ "$current" != "$preferred_name" ]]; then
 				local failover_cmd
 				all_good=0
+				USERSPACE_FAILOVER_ISSUED=1
 				failover_cmd="cli -c \"request chassis cluster failover redundancy-group ${rg} node ${PREFERRED_ACTIVE_NODE}\""
 				failover_cmd+=" >/tmp/userspace-failover-rg${rg}.out 2>&1 || true"
 				run_vm "$FW0" "$failover_cmd"
@@ -891,8 +897,23 @@ validate_iperf_runtime_knobs
 
 summary_file="$(mkdir -p /var/worktrees/.cache/tmpdir && TMPDIR=/var/worktrees/.cache/tmpdir mktemp)"
 COS_OFF_MATRIX_PRECHECKED=0
-cleanup() { rm -f "$summary_file"; }
+cleanup() {
+	local rc=$?
+	trap - EXIT INT TERM
+	set +e
+	rm -f "$summary_file"
+	if [[ "${USERSPACE_FAILOVER_ISSUED:-0}" == "1" ]]; then
+		# #18757: clear ManualFailover holds left by preferred-node pinning
+		# on both nodes and verify no Manual=yes remains.
+		# shellcheck disable=SC2086
+		HA_TEARDOWN_CLI_RUNNER=userspace_teardown_cli \
+			ha_teardown_reset_manual_holds "$FW0" "$FW1" ${PREFERRED_ACTIVE_RGS} || true
+	fi
+	exit "$rc"
+}
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if (( DRY_RUN_MATRIX == 1 )); then
 	info "dry-running userspace HA validation smoke matrix"
