@@ -23,13 +23,18 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${REPO:?set REPO to the worktree to mutate}"
 SPEC="${1:?usage: mutate.sh <spec.tsv> [out.tsv]}"
 # #8231: per-cell `go test -json` side file, truncated by gate_go before each run.
-GOTESTJSON_LOG="${GOTESTJSON_LOG:-$({ [ -n "${TMPDIR:-}" ] || mkdir -p /var/worktrees/.cache/tmpdir; } && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp -t mutate-gotest-json.XXXXXX)}"
+if [ -z "${GOTESTJSON_LOG:-}" ]; then
+	GOTESTJSON_LOG="$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp -t mutate-gotest-json.XXXXXX)" || {
+		echo "FATAL: mktemp failed" >&2
+		exit 1
+	}
+fi
 OUT="${2:-$REPO/.mutation-results.tsv}"
-WORK="${MUTATE_WORKDIR:-/var/worktrees/.cache/tmpdir/xpf-mutate-$$}"
+WORK="${MUTATE_WORKDIR:-${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-mutate-$$}"
 # Scratch goes on real disk under /var/worktrees (#14833): /tmp is a 32G
 # tmpfs here and a full one fails the build, which a harness keying on
 # FAIL-count scores as an escape.
-mkdir -p "$WORK"
+mkdir -p "$WORK" || { echo "FATAL: cannot create WORK dir $WORK" >&2; exit 1; }
 
 # The gates this harness can run. A cell touching a language absent from this
 # list is REFUSED rather than scored -- the property the whole design exists for.

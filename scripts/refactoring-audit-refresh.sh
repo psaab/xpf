@@ -57,7 +57,7 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
 artifact="docs/refactoring-audit-current.txt"
-tmp="$({ [ -n "${TMPDIR:-}" ] || mkdir -p /var/worktrees/.cache/tmpdir; } && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp)"
+tmp="$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
 bash scripts/refactoring-audit.sh > "$tmp"

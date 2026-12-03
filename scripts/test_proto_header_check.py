@@ -11,6 +11,7 @@ Hermetic: fixture trees in a temp dir, no network/protoc.
 
 from __future__ import annotations
 
+import os
 import sys
 import textwrap
 import unittest
@@ -56,7 +57,9 @@ def make_tree(root: Path, pb=PB, grpc=GRPC, readme=README, gomod=GOMOD) -> None:
 
 class CheckTests(unittest.TestCase):
     def run_check(self, **kw) -> list[str]:
-        with TemporaryDirectory(dir="/var/worktrees/.cache/tmpdir") as d:
+        tmpdir = Path(os.environ.get("TMPDIR") or "/var/worktrees/.cache/tmpdir")
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=tmpdir) as d:
             root = Path(d)
             make_tree(root, **kw)
             return mod.check(root)

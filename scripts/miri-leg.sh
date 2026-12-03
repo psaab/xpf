@@ -44,8 +44,15 @@ TOOLCHAIN=${MIRI_TOOLCHAIN:-+nightly}
 # #9920 F-148: the explicit +toolchain above overrides the userspace-dp pin
 # (rust-toolchain.toml) — this leg intentionally runs Miri's nightly, not the
 # Makefile's pinned helper toolchain.
-LOGDIR=${MIRI_LOG_DIR:-$({ [ -n "${TMPDIR:-}" ] || mkdir -p /var/worktrees/.cache/tmpdir; } && mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/miri-leg.XXXXXXXX")}
-mkdir -p "$LOGDIR"
+if [ -n "${MIRI_LOG_DIR:-}" ]; then
+	LOGDIR=$MIRI_LOG_DIR
+else
+	LOGDIR=$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/miri-leg.XXXXXXXX") || {
+		echo "FATAL: mktemp failed" >&2
+		exit 1
+	}
+fi
+mkdir -p "$LOGDIR" || { echo "FATAL: cannot create LOGDIR $LOGDIR" >&2; exit 1; }
 
 [ -f "$REGISTRY" ] || { echo "miri leg: missing $REGISTRY" >&2; exit 1; }
 

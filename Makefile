@@ -42,6 +42,9 @@ LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildTime
 # falling back to a long root. The executed canary in
 # scripts/scratch-pinning-selftest.sh pins this bound both ways.
 TMPDIR ?= /var/worktrees/.cache/tmpdir
+ifeq ($(strip $(TMPDIR)),)
+override TMPDIR := /var/worktrees/.cache/tmpdir
+endif
 GOCACHE ?= /var/worktrees/.cache/go-build
 GOTMPDIR ?= /wtgt
 # #18839: the default CARGO_TARGET_DIR is BOX-WIDE, shared by every worktree
@@ -637,7 +640,7 @@ test-race-dp:
 DEBUG_LOG_CELLS_16439 := afxdp::worker::loop_body::debug_report::policy_revoked_sessions_fold_tests::accumulate_carries_policy_revoked_sessions_10021 afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_tuple_mismatch_recycles_frame_exactly_once afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_pat_translation_is_not_a_tuple_mismatch_9782 afxdp::tx::dispatch::tests::segmentation::segmentation_pat_translation_survives_expected_ports_9782
 # #19133: one file per `make` run (each recipe line is its own `sh -c` whose
 # parent is make, so $PPID names the run) where each failed leg records itself.
-TEST_RUST_LEGS_FAILED = "$${TMPDIR:-/tmp}/xpf-test-rust-failed-legs.$$PPID"
+TEST_RUST_LEGS_FAILED = "$${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-test-rust-failed-legs.$$PPID"
 test-rust: lint-rust-baseline check-userspace-dt-needed
 
 	# #19133: EVERY leg runs. A failed leg records itself instead of stopping
@@ -813,7 +816,8 @@ test-miri-census-lib:
 # being a gate). The per-struct signal is reviewable in the artifact diff.
 .PHONY: audit-structs
 audit-structs:
-	@mkdir -p "$$TMPDIR"; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	@mkdir -p "$$TMPDIR" && tmp=$$(mktemp) || { echo "ERROR: failed to create temp file in $$TMPDIR" >&2; exit 1; }; \
+	trap 'rm -f "$$tmp"' EXIT; \
 	bash scripts/refactoring-audit-structs.sh > "$$tmp" || { \
 		echo "ERROR: scripts/refactoring-audit-structs.sh failed."; exit 1; }; \
 	if [ ! -s "$$tmp" ]; then \
@@ -830,7 +834,8 @@ audit-structs:
 
 .PHONY: audit-check
 audit-check:
-	@mkdir -p "$$TMPDIR"; tmp=$$(mktemp); com=$$(mktemp); gen=$$(mktemp); \
+	@mkdir -p "$$TMPDIR" && tmp=$$(mktemp) && com=$$(mktemp) && gen=$$(mktemp) || { \
+		rm -f "$${tmp:-}" "$${com:-}" "$${gen:-}"; echo "ERROR: failed to create temp files in $$TMPDIR" >&2; exit 1; }; \
 	trap 'rm -f "$$tmp" "$$com" "$$gen"' EXIT; \
 	bash scripts/refactoring-audit.sh > "$$tmp" || { \
 		echo "ERROR: scripts/refactoring-audit.sh failed."; \
@@ -2113,21 +2118,21 @@ COS_IFINDEX ?= 5
 	test-fairness-cos-class-sweep test-fairness-cos-throughput-headroom cos-fairness-eval
 test-cos-simul-load:
 	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/with-cluster.sh "test-cos-simul-load #11769" -- \
-		bash -c 'art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/cos-simul-load.XXXXXX"); export ART="$$art"; exec ./test/incus/harness-result.sh run \
+		bash -c 'set -e; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/cos-simul-load.XXXXXX"); export ART="$$art"; exec ./test/incus/harness-result.sh run \
 		--gate cos-simul-load-smoke --adapter cos-gate --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		--artifacts "$$art" -- ./test/incus/cos-simul-load-smoke.sh'
 
 test-cos-gate1:
 	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/with-cluster.sh "test-cos-gate1 #11769" -- \
-		bash -c 'art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/cos-gate1.XXXXXX"); export ART="$$art"; exec ./test/incus/harness-result.sh run \
+		bash -c 'set -e; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/cos-gate1.XXXXXX"); export ART="$$art"; exec ./test/incus/harness-result.sh run \
 		--gate cos-gate1-small-four-alone --adapter cos-gate --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		--artifacts "$$art" -- ./test/incus/cos-gate1-small-four-alone.sh'
 
 test-cos-be-contention:
 	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/with-cluster.sh "test-cos-be-contention #11769" -- \
-		bash -c 'art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/cos-be-contention.XXXXXX"); export ARTIFACT_ROOT="$$art"; exec ./test/incus/harness-result.sh run \
+		bash -c 'set -e; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/cos-be-contention.XXXXXX"); export ARTIFACT_ROOT="$$art"; exec ./test/incus/harness-result.sh run \
 		--gate cos-be-contention-harness --adapter cos-gate --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		--artifacts "$$art" -- ./test/incus/cos-be-contention-harness.sh'
@@ -2149,7 +2154,7 @@ cos-fairness-eval:
 test-fairness-cos-class-sweep: cos-fairness-eval
 	@test -n "$(METRICS_URL)" || { echo "set METRICS_URL to a reachable active-primary metrics proxy" >&2; exit 2; }
 	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/with-cluster.sh "test-fairness-cos-class-sweep #11769" -- \
-		bash -c 'source ./test/incus/cluster-env.sh; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/fairness-cos-sweep.XXXXXX"); exec env \
+		bash -c 'set -e; source ./test/incus/cluster-env.sh; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/fairness-cos-sweep.XXXXXX"); exec env \
 		COS_IFINDEX="$(COS_IFINDEX)" METRICS_URL="$(METRICS_URL)" FAIRNESS_EVAL="$(FAIRNESS_EVAL)" ARTIFACT_ROOT="$$art" \
 		IPERF_LAUNCH_ARG_0=/usr/bin/incus IPERF_LAUNCH_ARG_1=exec \
 		IPERF_LAUNCH_ARG_2="$$CLUSTER_LAN_HOST" IPERF_LAUNCH_ARG_3=-- \
@@ -2161,7 +2166,7 @@ test-fairness-cos-class-sweep: cos-fairness-eval
 test-fairness-cos-throughput-headroom: cos-fairness-eval
 	@test -n "$(METRICS_URL)" || { echo "set METRICS_URL to a reachable active-primary metrics proxy" >&2; exit 2; }
 	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/with-cluster.sh "test-fairness-cos-throughput-headroom #11769" -- \
-		bash -c 'source ./test/incus/cluster-env.sh; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/fairness-cos-headroom.XXXXXX"); exec env \
+		bash -c 'set -e; source ./test/incus/cluster-env.sh; art=$$(mkdir -p "$$TMPDIR" && mktemp -d "$$TMPDIR/fairness-cos-headroom.XXXXXX"); exec env \
 		COS_IFINDEX="$(COS_IFINDEX)" METRICS_URL="$(METRICS_URL)" FAIRNESS_EVAL="$(FAIRNESS_EVAL)" ARTIFACT_ROOT="$$art" \
 		IPERF_LAUNCH_ARG_0=/usr/bin/incus IPERF_LAUNCH_ARG_1=exec \
 		IPERF_LAUNCH_ARG_2="$$CLUSTER_LAN_HOST" IPERF_LAUNCH_ARG_3=-- \
