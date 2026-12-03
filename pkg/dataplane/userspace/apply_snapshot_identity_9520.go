@@ -508,6 +508,7 @@ func (m *Manager) recordApplySnapshotOutcomeLocked(err error) {
 	switch {
 	case err == nil:
 		m.applySnapshotOutcomeUnknown = false
+		m.hasPublishedSnapshot = true
 		m.retryDebtSince = time.Time{}
 		m.lastRetryDebtWarn = time.Time{}
 	case errors.Is(err, errHelperRejected):

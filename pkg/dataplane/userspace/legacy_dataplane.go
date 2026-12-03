@@ -114,6 +114,15 @@ func (a *LegacyDataPlaneAdapter) AppliedSnapshotGeneration() uint64 {
 	return 0
 }
 
+// PolicyReadNeverPublished forwards the manager's never-published policy
+// authority check (#19111).
+func (a *LegacyDataPlaneAdapter) PolicyReadNeverPublished() bool {
+	if m := a.Manager(); m != nil {
+		return m.PolicyReadNeverPublished()
+	}
+	return false
+}
+
 // AppliedNATView exposes the manager's last-applied NAT view through the
 // adapter so the gRPC/REST/CLI deterministic-mapping lookup (#5794) can
 // reach it via a single narrow interface (no packet-path I/O). Returns an

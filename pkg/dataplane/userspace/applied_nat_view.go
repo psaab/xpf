@@ -135,6 +135,7 @@ func (m *Manager) markAppliedSnapshotLocked() {
 		// snapshot once the helper's forwarding state is the new generation.
 		return
 	}
+	m.hasPublishedSnapshot = true
 	m.appliedSnapshot = appliedSnapshot{
 		Config:            m.lastSnapshot.Config,
 		Generation:        m.lastSnapshot.Generation,
