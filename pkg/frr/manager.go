@@ -134,6 +134,13 @@ type Manager struct {
 	// (heldStaticNHTRestoreLocked19083).
 	staticNHTHeldAttempts19083 int
 	staticNHTHeldLastLog19083  time.Time
+	// hardReloadFail19137 rate-limits the "FRR reload failed" WARN per
+	// hard-failure episode (#19137), resetting when reload converges or drops
+	// back to additive fallback. Guarded by reloadMu.
+	hardReloadFail19137 ReloadFailLogEpisode19137
+	// nowFn optionally overrides time.Now for deterministic reload-failure
+	// rate-limit tests (#19137).
+	nowFn func() time.Time
 	// nhtRebindMu (a leaf, after reloadMu) guards the coalesced #19083
 	// re-evaluation: nhtRebindOwed = a request is outstanding;
 	// nhtRebindScheduled = a drain is scheduled and has not taken reloadMu yet
@@ -1161,7 +1168,7 @@ func (m *Manager) commitManagedSectionIf(section string, overlays map[string]str
 	err = m.reloadLocked()
 	m.noteReloadOutcomeLocked(err)
 	if err != nil && !errors.Is(err, ErrFRRReloadDegraded) {
-		slog.Warn("FRR reload failed", "err", err)
+		m.logHardReloadFailureLocked19137(err)
 	}
 	return err
 }
@@ -1918,7 +1925,8 @@ func (m *Manager) reloadLocked() error {
 	// (pythontools missing, a remaining diff, a failed re-check) falls
 	// through to the additive fallback below: fail closed, never certify
 	// on an unproven re-check.
-	if isFrrReloadPyMissing(perr) {
+	pytoolsMissing := isFrrReloadPyMissing(perr)
+	if pytoolsMissing {
 		m.warnPytoolsOnce(perr)
 	} else if m.reloadTestConverged15203() {
 		slog.Info("FRR reload converged on re-check: primary frr-reload.py failed but frr-reload.py --test shows no diff (#15203)", "primary_err", perr)
@@ -1927,7 +1935,12 @@ func (m *Manager) reloadLocked() error {
 		}
 		return nil
 	} else {
-		slog.Warn("frr-reload.py reload failed; falling back to additive vtysh -f", "err", perr)
+		// #19137: log at Debug before attempting the fallback. If the
+		// fallback succeeds we emit the degraded WARN below; if the fallback
+		// also fails, commitManagedSectionIf emits the rate-limited hard
+		// failure WARN carrying BOTH errors — avoiding a second unthrottled
+		// WARN on every 3 s ip-monitoring retry.
+		slog.Debug("frr-reload.py reload failed; falling back to additive vtysh -f", "err", perr)
 	}
 
 	fctx, fcancel := context.WithTimeout(m.lifetimeCtx(), reloadTimeout)
@@ -1937,7 +1950,11 @@ func (m *Manager) reloadLocked() error {
 		// Preserve BOTH causes: dropping perr would hide a pytools-missing
 		// primary behind the fallback error, defeating IsFRRReloadPyMissing
 		// (slow-cadence retry + the daemon's persistent-cause message, #9947).
-		loadErr := fmt.Errorf("vtysh reload: %w (primary frr-reload.py also failed: %w): %s", err, perr, string(output))
+		var loadErr error = &vtyshReloadHardError19137{
+			vtyshErr: err,
+			primary:  perr,
+			output:   string(output),
+		}
 		// #15183: frr-reload.py deletes lines absent from frr.conf —
 		// including the memory-only QNH `set metric` overlay — BEFORE it
 		// reaches the line FRR rejects, and the failed additive load may
@@ -1951,6 +1968,9 @@ func (m *Manager) reloadLocked() error {
 	}
 	if err := m.reconcileQNHMetricOverlaysLocked(m.lifetimeCtx()); err != nil {
 		return fmt.Errorf("reconcile QNH metric overlays after additive reload: %w (primary frr-reload.py failed: %w)", err, perr)
+	}
+	if !pytoolsMissing {
+		slog.Warn("frr-reload.py reload failed; fell back to additive vtysh -f", "err", perr)
 	}
 	return fmt.Errorf("%w: %w", ErrFRRReloadDegraded, perr)
 }
@@ -2029,6 +2049,7 @@ func (m *Manager) noteReloadOutcomeLocked(err error) {
 	switch {
 	case err == nil:
 		m.degraded.Store(false)
+		m.logHardReloadRecoveredLocked19137("full diff converged")
 		// #19050 (R4 B1): a successful reload proves nothing about a fast
 		// line FRR may still apply after this reload read the running
 		// config. While lines are in doubt the retry keeps running.
@@ -2037,6 +2058,7 @@ func (m *Manager) noteReloadOutcomeLocked(err error) {
 		}
 	case errors.Is(err, ErrFRRReloadDegraded):
 		m.degraded.Store(true)
+		m.logHardReloadRecoveredLocked19137("degraded additive fallback applied")
 		m.ensureRetryLocked(isFrrReloadPyMissing(err))
 	default:
 		// Hard reload failure: nothing converged, but frr.conf on disk is
@@ -2205,6 +2227,7 @@ func (m *Manager) retryReloadOnce(ctx context.Context) (stop, notFound bool) {
 		return false, false
 	}
 	m.degraded.Store(false)
+	m.logHardReloadRecoveredLocked19137("degraded retry converged")
 	slog.Info("FRR reload converged after degraded fallback", "generation", gen)
 	// #19050: in-doubt fast lines still need their own verification.
 	return m.fastInDoubt == nil, false
