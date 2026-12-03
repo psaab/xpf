@@ -1181,7 +1181,10 @@ func (d *Daemon) reconcileAfterRethLinkCycle(cfg *config.Config, needLinkCycleRe
 					}
 					s := d.getOrCreateRGState(rg.ID)
 					if s.IsActive() {
-						d.addStableRethLinkLocal(rg.ID)
+						// #19177: link-cycle recovery is a steady-state repair,
+						// not a new MASTER activation — never bump tenure or
+						// supersede an in-flight forced resign.
+						d.ensureStableRethLinkLocal(rg.ID)
 					}
 				}
 			}

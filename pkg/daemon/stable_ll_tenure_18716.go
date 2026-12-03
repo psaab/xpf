@@ -21,19 +21,25 @@ import (
 // delete the address a NEWER MASTER tenure had just added.
 //
 // stableLLTenure fixes both:
-//   - Every add and every remove of the address runs under mu.
-//   - Every add bumps the RG's tenure, so a removal that captured the tenure
-//     at resign start sees a re-promotion, and the check and the delete
-//     happen under the lock the add takes: no promotion can land between
-//     them.
-//   - A forced resign registers itself as pending for its RG. While any
-//     resign is pending, removeStableRethLinkLocal (the BACKUP arm, the
-//     reconcile tick) defers: the pending resign removes the address once
-//     its burst barrier settles.
+//   - Every add, steady-state repair, and remove of the address runs under mu.
+//   - Every genuine activation add (addStableRethLinkLocal) bumps the RG's
+//     tenure, so a removal that captured the tenure at resign start sees a
+//     re-promotion, and the check and the delete happen under the lock the add
+//     takes: no promotion can land between them. Steady-state repairs
+//     (ensureStableRethLinkLocal) do not bump tenure and return immediately
+//     when a resign of the current tenure is pending (#19177).
+//   - A forced resign registers itself as pending for its RG together with the
+//     tenure generation it captured. While any resign of the RG's current
+//     tenure is pending, removeStableRethLinkLocal (the BACKUP arm, the
+//     reconcile tick) defers: the pending resign removes the address once its
+//     burst barrier settles. Obsolete pending resigns from an earlier tenure
+//     (< current gen) can never remove the current tenure's address, so they
+//     never block removeStableRethLinkLocal and are never treated as valid
+//     hand-off successors (#19177).
 type stableLLTenure struct {
 	mu      sync.Mutex
-	gen     map[int]uint64              // per RG; bumped by every add
-	pending map[int]map[uint64]struct{} // per RG; forced resigns awaiting their burst
+	gen     map[int]uint64            // per RG; bumped by every genuine activation add
+	pending map[int]map[uint64]uint64 // per RG; pending resign id -> captured tenure
 	nextID  uint64
 }
 
@@ -53,26 +59,39 @@ func (t *stableLLTenure) bumpLocked(rgID int) {
 	t.gen[rgID]++
 }
 
-// beginResign registers a pending forced resign for rgID and returns the
-// tenure it captured and its id.
+// beginResign registers a pending forced resign for rgID with its captured
+// tenure and returns that tenure and its id.
 func (t *stableLLTenure) beginResign(rgID int) (tenure, id uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.pending == nil {
-		t.pending = make(map[int]map[uint64]struct{})
+		t.pending = make(map[int]map[uint64]uint64)
 	}
 	if t.pending[rgID] == nil {
-		t.pending[rgID] = make(map[uint64]struct{})
+		t.pending[rgID] = make(map[uint64]uint64)
 	}
 	t.nextID++
-	t.pending[rgID][t.nextID] = struct{}{}
-	return t.gen[rgID], t.nextID
+	tenure = t.gen[rgID]
+	t.pending[rgID][t.nextID] = tenure
+	return tenure, t.nextID
 }
 
-// pendingLocked reports whether a forced resign of rgID still owns the
-// removal. Caller holds mu.
+// pendingLocked reports whether a forced resign of rgID's current tenure still
+// owns the removal. Stale pending entries from earlier tenures (< t.gen[rgID])
+// are superseded and ignored (#19177). Caller holds mu.
 func (t *stableLLTenure) pendingLocked(rgID int) bool {
-	return len(t.pending[rgID]) > 0
+	return t.pendingForTenureLocked(rgID, t.gen[rgID])
+}
+
+// pendingForTenureLocked reports whether any pending forced resign of rgID
+// captured the given tenure. Caller holds mu.
+func (t *stableLLTenure) pendingForTenureLocked(rgID int, tenure uint64) bool {
+	for _, ten := range t.pending[rgID] {
+		if ten == tenure {
+			return true
+		}
+	}
+	return false
 }
 
 // resignRethRGReleasingLL starts rgID's forced RETH VRRP resign and gives the
@@ -144,8 +163,8 @@ func (d *Daemon) stableLLReleaseBarrier(rgID int, inner vipReleaseBarrier, tenur
 // releaseStableLL is the resign side of the single remover. It drops this
 // resign's pending mark and, under the same lock every add takes, removes the
 // stable link-local only if (a) no add happened since the resign captured
-// tenure, and (b) no other resign of the RG is still pending. It confirms the
-// address absent before releasing the lock.
+// tenure, and (b) no other resign of the same tenure is still pending
+// (#19177). It confirms the address absent before releasing the lock.
 func (d *Daemon) releaseStableLL(rgID int, tenure, id uint64) error {
 	if d.stableLLReleaseHoldFn != nil {
 		d.stableLLReleaseHoldFn(rgID) // unit-test seam: park before the check
@@ -160,7 +179,7 @@ func (d *Daemon) releaseStableLL(rgID int, tenure, id uint64) error {
 	if t.gen[rgID] != tenure {
 		return errStableLLSuperseded
 	}
-	if t.pendingLocked(rgID) {
+	if t.pendingForTenureLocked(rgID, tenure) {
 		return errStableLLHandedOn
 	}
 	d.deleteStableRethLinkLocalLocked(rgID)

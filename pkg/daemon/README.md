@@ -5930,41 +5930,38 @@ BEFORE the forced resign's burst, so a BACKUP-arm removal (or a reconcile tick
 between the two) could still take the burst's source away, and a delayed
 resign could delete a NEWER tenure's address. `stableLLTenure`
 (`stable_ll_tenure_18716.go`) closes both:
-- every add (`addStableRethLinkLocal`: the MASTER arm, the reconcile tick,
-  config apply, direct mode) and every removal runs under one mutex, and
-  every add bumps the RG's tenure;
+- every add, steady-state repair, and removal runs under one mutex
+  (`stableLL.mu`). Genuine activation adds (`addStableRethLinkLocal`: the
+  MASTER arm, a reconcile activation edge `tr.Changed && tr.Active`, and
+  direct-mode adds) bump the RG's tenure. Steady-state repairs
+  (`ensureStableRethLinkLocal`: reconcile ticks with `!tr.Changed && tr.Active`
+  and legacy-mode link-cycle recovery) do **not** bump tenure and return
+  immediately if a forced resign of the current tenure is pending; a reconcile
+  tick that fires `vrrpPostureNeedsResign` skips the add/ensure in that
+  iteration altogether (#19177);
 - every daemon-initiated forced resign (the helper-down handler, the plain
   handler resign, the reconcile posture net and the bootstrap rollback's
   relinquish) goes through `resignRethRGReleasingLL`. A mechanical census
   (`TestEveryForcedResignOwnsTheLinkLocal18716`) fails the build's tests on
-  any other `ResignRG(` or `resignRethRG(` call. That captures the tenure and registers the resign
-  as pending;
-- while any resign of the RG is pending, `removeStableRethLinkLocal` (the
-  BACKUP arm, the reconcile tick) does nothing;
+  any other `ResignRG(` or `resignRethRG(` call. That captures the tenure and
+  registers the resign as pending together with that captured tenure (#19177);
+- while any resign of the RG's **current** tenure is pending,
+  `removeStableRethLinkLocal` (the BACKUP arm, the reconcile tick) does
+  nothing. Obsolete pending resigns from an earlier tenure (`< gen`) can never
+  remove the current tenure's address and do not suppress removal (#19177);
 - the resign's release, after its barrier settles, removes the address only
-  if the tenure is unchanged and no other resign of the RG is still pending.
-  The check, the delete and the absence read all happen under the add's
-  mutex, so a promotion cannot land between them.
+  if the tenure is unchanged and no other resign of the **same** tenure is
+  still pending (#19177). The check, the delete and the absence read all
+  happen under the add's mutex, so a promotion cannot land between them.
   - A re-activation in between: the address is kept, and the release reports
     `errStableLLSuperseded`.
-  - Another pending resign: it reports `errStableLLHandedOn`, and the last
-    one removes.
+  - Another pending resign of the same tenure: it reports
+    `errStableLLHandedOn`, and the last one of that tenure removes. An
+    obsolete pending resign from an earlier tenure is never treated as a valid
+    hand-off successor.
 - the plain handler resign and the bootstrap relinquish keep the VRRP
   barrier alone as their fence, as before fold 3.
-- **Known residual (#19177).** `pending` records resign IDs without their
-  tenures, so a hand-off can go to a resign that can no longer remove. The
-  sequence:
-  - resign R1 captures tenure 1 and is delayed before its release;
-  - a MASTER activation adds the address (tenure 2);
-  - resign R2's release runs first and hands the removal to the still
-    pending R1 (`errStableLLHandedOn`);
-  - R1 then finds tenure 2 and returns `errStableLLSuperseded`.
 
-  Neither deletes the address, so it stays on the resigned node until the
-  reconcile pass removes it (2 s cadence). A helper-down fence waiting on R2
-  reports a failure meanwhile. Accepted at landing; #19177 tracks the fix
-  (successor accounting per tenure) and the VRRP cell's gate, which can
-  consume the startup BACKUP rather than the forced resign's.
 In the target shape no handler write happens, so the release alone decides the
 ack.
 

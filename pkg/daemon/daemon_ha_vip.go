@@ -270,13 +270,35 @@ func (d *Daemon) directRemoveVIPs(rgID int) int {
 // THAT unit only, and the netdev is selected by unit.VlanID > 0 — a tagged
 // unit 0 lives on <member>.<vlan-id>, not the bare member.
 //
-// #18716 fold 3: every add bumps the RG's stable link-local tenure under
-// stableLL.mu, so a forced resign's delayed removal sees a re-activation and
-// keeps the new tenure's address (stable_ll_tenure_18716.go).
+// #18716 fold 3 / #19177: every genuine activation add bumps the RG's stable
+// link-local tenure under stableLL.mu, so a forced resign's delayed removal
+// sees a re-activation and keeps the new tenure's address
+// (stable_ll_tenure_18716.go). Steady-state repairs (reconcile ticks with
+// !tr.Changed and link-cycle recovery) must use ensureStableRethLinkLocal so
+// they never bump tenure or supersede an in-flight forced resign.
 func (d *Daemon) addStableRethLinkLocal(rgID int) {
 	d.stableLL.mu.Lock()
 	defer d.stableLL.mu.Unlock()
 	d.stableLL.bumpLocked(rgID)
+	d.installStableRethLinkLocalLocked(rgID)
+}
+
+// ensureStableRethLinkLocal repairs a missing stable router link-local on an
+// already-active RG without advancing tenure. If a forced resign of the RG's
+// current tenure is pending, it returns immediately so steady-state reconcile
+// ticks and link-cycle recovery never re-add or supersede an in-flight resign
+// (#19177).
+func (d *Daemon) ensureStableRethLinkLocal(rgID int) {
+	d.stableLL.mu.Lock()
+	defer d.stableLL.mu.Unlock()
+	if d.stableLL.pendingLocked(rgID) {
+		return
+	}
+	d.installStableRethLinkLocalLocked(rgID)
+}
+
+// installStableRethLinkLocalLocked does the add. Caller holds stableLL.mu.
+func (d *Daemon) installStableRethLinkLocalLocked(rgID int) {
 	if d.addStableRethLLFn != nil {
 		d.addStableRethLLFn(rgID)
 		return
@@ -313,9 +335,11 @@ func addStableLLToInterface(ifName string, ll net.IP) {
 
 // removeStableRethLinkLocal removes the stable router link-local address
 // from all RETH interfaces for the given RG. Called on BACKUP transition
-// and by the reconcile tick. #18716 fold 3: while a forced resign of the RG
-// is pending it does nothing; that resign removes the address after its
-// priority-0 burst, whose IPv6 source it is (stable_ll_tenure_18716.go).
+// and by the reconcile tick. #18716 fold 3 / #19177: while a forced resign
+// of the RG's current tenure is pending it does nothing; that resign removes
+// the address after its priority-0 burst, whose IPv6 source it is
+// (stable_ll_tenure_18716.go). Stale resigns from an earlier tenure do not
+// suppress removal.
 func (d *Daemon) removeStableRethLinkLocal(rgID int) {
 	d.stableLL.mu.Lock()
 	defer d.stableLL.mu.Unlock()
