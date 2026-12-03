@@ -144,6 +144,18 @@ This instrumentation changes no batch size and no assert.
   writer exists.
 - TCP segmentation is `#[cold]`. The fast path is direct submit;
   segmentation only fires for over-MSS forwarded frames.
+- **CoS enqueue capacity guard (#19096).** `enqueue_cos_item` rejects any
+  `CoSPendingTxItem` (`Local` or `Prepared`) whose wire length exceeds
+  `tx_frame_capacity()` (one UMEM frame, 4,096 bytes) BEFORE admission,
+  accounting it on `tx_errors` + `tx_submit_error_drops` + `set_error` via
+  `TxDropReason::*FrameExceedsCapacity` (and recycling the UMEM slot on the
+  `Prepared` arm) instead of queuing it. A shaped root whose outstanding
+  lease cap `C` is at or below `tx_frame_capacity()` can never grant enough
+  credit to select an oversize head, so admitting it would root-park and
+  block valid traffic behind it indefinitely. `enqueue_local_into_cos` and
+  `enqueue_prepared_into_cos` also short-circuit oversize items before
+  queue-demotion / UMEM-clone fallbacks; the transmit-path capacity checks
+  in `transmit/` and `cos/queue_service/drain.rs` remain as defense in depth.
 
 ## Ongoing refactor: `enqueue_pending_forwards` outlining (#4408)
 

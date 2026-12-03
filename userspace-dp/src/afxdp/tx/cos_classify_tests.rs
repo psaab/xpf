@@ -8984,3 +8984,397 @@ fn fast_map_swap_refreshes_materialized_queue_vtime_floor_15949() {
     assert_eq!(floor_new.slots[0].read(), Some(4242), "#15949: backlogged queue must republish into new floor immediately");
     assert_eq!(floor_old.slots[0].read(), None, "old floor slot must stay NOT_PARTICIPATING (never published)");
 }
+
+/// #19096: an oversize local request entering `enqueue_local_into_cos` on a
+/// prepared-mode queue must be dropped at CoS enqueue with
+/// `LocalFrameExceedsCapacity` accounting WITHOUT demoting existing prepared
+/// items to local or consuming a free TX UMEM slot.
+#[test]
+fn enqueue_local_oversize_drops_without_demoting_prepared_queue_19096() {
+    const IFINDEX: i32 = 42;
+    const QUEUE_ID: u8 = 0;
+    const OVERSIZE_LEN: usize = 5_000;
+
+    let root = test_cos_runtime_with_queues(
+        1_000_000_000 / 8,
+        vec![CoSQueueConfig {
+            queue_id: QUEUE_ID,
+            forwarding_class: "exact-be".into(),
+            priority: 5,
+            transmit_rate_bytes: 1_000_000_000 / 8,
+            guarantee_enabled: true,
+            exact: true,
+            surplus_sharing: false,
+            equal_flow_enforcement: false,
+            equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+            surplus_weight: 1,
+            buffer_bytes: 96_000,
+            dscp_rewrite: None,
+            codel_target_ns: 0,
+        }],
+    );
+    let fast_interfaces = test_cos_fast_interfaces(
+        IFINDEX,
+        IFINDEX,
+        QUEUE_ID,
+        vec![(QUEUE_ID, test_queue_fast_path(false, 0, None, None))],
+        None,
+        None,
+    );
+    let fast_path = fast_interfaces.get(&IFINDEX).expect("fast").clone();
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, IFINDEX, root, fast_path);
+    let forwarding = ForwardingState::default();
+
+    // Seed one valid prepared item so the queue is in prepared-only mode.
+    let valid_offset = binding
+        .tx_pipeline
+        .free_tx_frames
+        .pop_front()
+        .expect("free tx slot");
+    let valid_prepared = PreparedTxRequest {
+        offset: valid_offset,
+        len: 1_500,
+        recycle: PreparedTxRecycle::FreeTxFrame,
+        expected_ports: None,
+        expected_addr_family: libc::AF_INET as u8,
+        expected_protocol: PROTO_TCP,
+        flow_key: Some(test_session_key(5001, 5201)),
+        egress_ifindex: IFINDEX,
+        cos_queue_id: Some(QUEUE_ID),
+        dscp_rewrite: None,
+        mirror_clone: false,
+        overlap_admissions: None,
+        enqueue_ns: 0,
+    };
+    assert!(
+        enqueue_cos_item(
+            &mut binding,
+            IFINDEX,
+            Some(QUEUE_ID),
+            1_500,
+            CoSPendingTxItem::Prepared(valid_prepared),
+            100,
+            None,
+        )
+        .is_ok()
+    );
+    let free_before = binding.tx_pipeline.free_tx_frames.len();
+    assert_eq!(
+        binding.cos.cos_interfaces[&IFINDEX].queues[0]
+            .hot
+            .local_item_count,
+        0,
+        "precondition: queue is prepared-only",
+    );
+
+    let oversize_req = TxRequest {
+        bytes: vec![0u8; OVERSIZE_LEN].into(),
+        expected_ports: None,
+        expected_addr_family: libc::AF_INET as u8,
+        expected_protocol: PROTO_TCP,
+        flow_key: Some(test_session_key(5002, 5201)),
+        egress_ifindex: IFINDEX,
+        cos_queue_id: Some(QUEUE_ID),
+        dscp_rewrite: None,
+        mirror_clone: false,
+        overlap_admissions: None,
+        enqueue_ns: 0,
+    };
+    let mut shared_recycles = Vec::new();
+    assert!(
+        enqueue_local_into_cos(
+            &mut binding,
+            &forwarding,
+            oversize_req,
+            200,
+            Some(&mut shared_recycles),
+        )
+        .is_ok(),
+        "oversize local item must be consumed (dropped) by CoS",
+    );
+
+    let queue = &binding.cos.cos_interfaces[&IFINDEX].queues[0];
+    assert_eq!(
+        queue.hot.queued_bytes, 1_500,
+        "oversize local item must not add to queued_bytes",
+    );
+    assert_eq!(
+        queue.hot.local_item_count, 0,
+        "oversize local drop must not demote existing prepared items to local",
+    );
+    assert_eq!(
+        binding.tx_pipeline.free_tx_frames.len(),
+        free_before,
+        "oversize local drop must not consume or leak free_tx_frames",
+    );
+    assert_eq!(
+        binding.live.tx_submit_error_drops.load(Ordering::Relaxed),
+        1,
+    );
+    assert_eq!(binding.live.tx_errors.load(Ordering::Relaxed), 1);
+    assert!(
+        binding.live.snapshot().last_error.contains(&format!(
+            "local tx frame exceeds UMEM frame capacity: len={OVERSIZE_LEN} cap={}",
+            tx_frame_capacity()
+        )),
+    );
+}
+
+/// #19096: an oversize `PreparedTxRequest` (`len == tx_frame_capacity() + 1`)
+/// entering `enqueue_prepared_into_cos` — on BOTH a prepared-mode queue and a
+/// local-mode queue — must be dropped immediately with
+/// `PreparedFrameExceedsCapacity`, recycle its UMEM slot (including cross-slot
+/// `FillOnSlot` into `shared_recycles`), and never enter the queue.
+#[test]
+fn enqueue_prepared_oversize_recycles_and_drops_without_queuing_19096() {
+    const IFINDEX: i32 = 42;
+    const QUEUE_ID: u8 = 0;
+    let oversize_len = (tx_frame_capacity() + 1) as u32;
+
+    let root = test_cos_runtime_with_queues(
+        1_000_000_000 / 8,
+        vec![CoSQueueConfig {
+            queue_id: QUEUE_ID,
+            forwarding_class: "be".into(),
+            priority: 5,
+            transmit_rate_bytes: 1_000_000_000 / 8,
+            guarantee_enabled: false,
+            exact: false,
+            surplus_sharing: false,
+            equal_flow_enforcement: false,
+            equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+            surplus_weight: 1,
+            buffer_bytes: 96_000,
+            dscp_rewrite: None,
+            codel_target_ns: 0,
+        }],
+    );
+    let fast_interfaces = test_cos_fast_interfaces(
+        IFINDEX,
+        IFINDEX,
+        QUEUE_ID,
+        vec![(QUEUE_ID, test_queue_fast_path(false, 0, None, None))],
+        None,
+        None,
+    );
+    let fast_path = fast_interfaces.get(&IFINDEX).expect("fast").clone();
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, IFINDEX, root, fast_path);
+    let forwarding = ForwardingState::default();
+
+    // Case 1: prepared-mode queue + cross-slot FillOnSlot recycle.
+    let foreign_slot = binding.slot + 3;
+    let foreign_offset = 128u64;
+    let oversize_prepared_cross = PreparedTxRequest {
+        offset: foreign_offset,
+        len: oversize_len,
+        recycle: PreparedTxRecycle::FillOnSlot(foreign_slot),
+        expected_ports: None,
+        expected_addr_family: libc::AF_INET as u8,
+        expected_protocol: PROTO_TCP,
+        flow_key: Some(test_session_key(6001, 5201)),
+        egress_ifindex: IFINDEX,
+        cos_queue_id: Some(QUEUE_ID),
+        dscp_rewrite: None,
+        mirror_clone: false,
+        overlap_admissions: None,
+        enqueue_ns: 0,
+    };
+    let mut shared_recycles = Vec::new();
+    assert!(
+        enqueue_prepared_into_cos(
+            &mut binding,
+            &forwarding,
+            oversize_prepared_cross,
+            100,
+            Some(&mut shared_recycles),
+        )
+        .is_ok()
+    );
+    assert_eq!(shared_recycles, vec![(foreign_slot, foreign_offset)]);
+    assert_eq!(
+        binding.cos.cos_interfaces[&IFINDEX].queues[0]
+            .hot
+            .queued_bytes,
+        0,
+    );
+    assert_eq!(
+        binding.live.tx_submit_error_drops.load(Ordering::Relaxed),
+        1,
+    );
+    assert_eq!(binding.live.tx_errors.load(Ordering::Relaxed), 1);
+    assert!(
+        binding.live.snapshot().last_error.contains(&format!(
+            "prepared tx frame exceeds UMEM frame capacity: len={oversize_len} cap={}",
+            tx_frame_capacity()
+        )),
+    );
+
+    // Case 2: local-mode queue (`local_item_count > 0`) + FreeTxFrame recycle.
+    assert!(
+        enqueue_cos_item(
+            &mut binding,
+            IFINDEX,
+            Some(QUEUE_ID),
+            1_500,
+            test_flow_cos_item(6002, 1_500),
+            150,
+            None,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        binding.cos.cos_interfaces[&IFINDEX].queues[0]
+            .hot
+            .local_item_count,
+        1,
+    );
+    let free_offset = binding
+        .tx_pipeline
+        .free_tx_frames
+        .pop_front()
+        .expect("free tx slot");
+    let free_after_pop = binding.tx_pipeline.free_tx_frames.len();
+    let oversize_prepared_local_mode = PreparedTxRequest {
+        offset: free_offset,
+        len: oversize_len,
+        recycle: PreparedTxRecycle::FreeTxFrame,
+        expected_ports: None,
+        expected_addr_family: libc::AF_INET as u8,
+        expected_protocol: PROTO_TCP,
+        flow_key: Some(test_session_key(6003, 5201)),
+        egress_ifindex: IFINDEX,
+        cos_queue_id: Some(QUEUE_ID),
+        dscp_rewrite: None,
+        mirror_clone: false,
+        overlap_admissions: None,
+        enqueue_ns: 0,
+    };
+    assert!(
+        enqueue_prepared_into_cos(
+            &mut binding,
+            &forwarding,
+            oversize_prepared_local_mode,
+            200,
+            Some(&mut shared_recycles),
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        binding.tx_pipeline.free_tx_frames.len(),
+        free_after_pop + 1,
+        "oversize prepared item on local-mode queue must recycle its UMEM slot",
+    );
+    assert_eq!(
+        binding.cos.cos_interfaces[&IFINDEX].queues[0]
+            .hot
+            .queued_bytes,
+        1_500,
+        "oversize prepared item must not enter the local-mode queue",
+    );
+    assert_eq!(
+        binding.live.tx_submit_error_drops.load(Ordering::Relaxed),
+        2,
+    );
+    assert_eq!(binding.live.tx_errors.load(Ordering::Relaxed), 2);
+}
+
+/// #19096: dropping an oversize item at CoS enqueue on a flow-fair exact queue
+/// leaves zero queue occupancy, zero flow-bucket occupancy, zero admission /
+/// overflow counter noise, zero shared exact-backlog publication, and still
+/// returns `Err(item)` untouched when the interface has no CoS runtime.
+#[test]
+fn enqueue_oversize_leaves_flow_fair_occupancy_and_backlog_clean_19096() {
+    const IFINDEX: i32 = 42;
+    const UNMANAGED_IFINDEX: i32 = 99;
+    const QUEUE_ID: u8 = 4;
+    const OVERSIZE_LEN: usize = 5_000;
+
+    let mut root = test_cos_runtime_with_queues(
+        25_000_000_000 / 8,
+        vec![CoSQueueConfig {
+            queue_id: QUEUE_ID,
+            forwarding_class: "exact-ff".into(),
+            priority: 5,
+            transmit_rate_bytes: 125_000_000,
+            guarantee_enabled: true,
+            exact: true,
+            surplus_sharing: false,
+            equal_flow_enforcement: false,
+            equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+            surplus_weight: 1,
+            buffer_bytes: 4_000_000,
+            dscp_rewrite: None,
+            codel_target_ns: 0,
+        }],
+    );
+    enable_test_flow_fair(&mut root.queues[0]);
+    let mut fast_interfaces = test_cos_fast_interfaces(
+        IFINDEX,
+        IFINDEX,
+        QUEUE_ID,
+        vec![(QUEUE_ID, test_queue_fast_path(false, 0, None, None))],
+        None,
+        None,
+    );
+    let shared_exact_backlog = Arc::new(SharedCoSExactBacklog::new(1));
+    fast_interfaces
+        .get_mut(&IFINDEX)
+        .expect("fast")
+        .shared_exact_backlog = Some(shared_exact_backlog.clone());
+    let fast_path = fast_interfaces.get(&IFINDEX).expect("fast").clone();
+    let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, IFINDEX, root, fast_path);
+
+    // Unmanaged interface: returns Err(item) without dropping or counting.
+    assert!(
+        enqueue_cos_item(
+            &mut binding,
+            UNMANAGED_IFINDEX,
+            Some(QUEUE_ID),
+            OVERSIZE_LEN as u64,
+            test_flow_cos_item(7001, OVERSIZE_LEN),
+            100,
+            None,
+        )
+        .is_err(),
+        "oversize item for non-CoS interface must return Err unchanged",
+    );
+    assert_eq!(binding.live.tx_submit_error_drops.load(Ordering::Relaxed), 0);
+    assert_eq!(binding.live.tx_errors.load(Ordering::Relaxed), 0);
+
+    // CoS-managed flow-fair exact queue: drops cleanly with zero occupancy or
+    // backlog leak.
+    assert!(
+        enqueue_cos_item(
+            &mut binding,
+            IFINDEX,
+            Some(QUEUE_ID),
+            OVERSIZE_LEN as u64,
+            test_flow_cos_item(7001, OVERSIZE_LEN),
+            200,
+            None,
+        )
+        .is_ok(),
+    );
+    let cos_root = &binding.cos.cos_interfaces[&IFINDEX];
+    let queue = &cos_root.queues[0];
+    let ff = queue.flow_fair_state.as_ref().expect("flow-fair state");
+    assert_eq!(queue.hot.queued_bytes, 0);
+    assert_eq!(queue.hot.local_item_count, 0);
+    assert_eq!(cos_root.nonempty_queues, 0);
+    assert_eq!(cos_root.runnable_queues, 0);
+    assert_eq!(binding.cos.cos_nonempty_interfaces, 0);
+    assert_eq!(ff.active_flow_buckets, 0);
+    assert!(
+        ff.flow_bucket_bytes.iter().all(|&b| b == 0),
+        "no flow bucket may retain bytes after an oversize enqueue drop",
+    );
+    assert!(
+        !shared_exact_backlog.has_peer_backlog(1),
+        "oversize drop must not publish exact backlog to peers",
+    );
+    assert_eq!(queue.telemetry.drop_counters.admission_buffer_drops, 0);
+    assert_eq!(queue.telemetry.drop_counters.admission_flow_share_drops, 0);
+    assert_eq!(binding.telemetry.dbg_cos_queue_overflow, 0);
+    assert_eq!(binding.live.tx_submit_error_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(binding.live.tx_errors.load(Ordering::Relaxed), 1);
+}

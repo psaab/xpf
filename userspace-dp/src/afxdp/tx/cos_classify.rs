@@ -1815,11 +1815,16 @@ pub(in crate::afxdp) fn enqueue_local_into_cos(
     if !ensure_cos_interface_runtime(binding, forwarding, egress_ifindex, now_ns) {
         return Err(req);
     }
-    if binding
-        .cos
-        .cos_interfaces
-        .get(&egress_ifindex)
-        .is_some_and(|root| cos_queue_accepts_prepared(root, req.cos_queue_id))
+    // #19096: do not attempt UMEM preparation or demote an existing prepared
+    // queue to local when the incoming local request exceeds one UMEM frame
+    // (`tx_frame_capacity()`). `enqueue_cos_item` rejects it immediately before
+    // admission so zero-copy prepared items on the queue stay untouched.
+    if req.bytes.len() <= tx_frame_capacity()
+        && binding
+            .cos
+            .cos_interfaces
+            .get(&egress_ifindex)
+            .is_some_and(|root| cos_queue_accepts_prepared(root, req.cos_queue_id))
     {
         match prepare_local_request_for_cos(
             binding.umem.area(),
@@ -1987,11 +1992,15 @@ pub(super) fn enqueue_prepared_into_cos(
     if !ensure_cos_interface_runtime(binding, forwarding, egress_ifindex, now_ns) {
         return Err(req);
     }
-    if binding
-        .cos
-        .cos_interfaces
-        .get(&egress_ifindex)
-        .is_some_and(|root| cos_queue_accepts_prepared(root, req.cos_queue_id))
+    // #19096: route an oversize prepared request directly to `enqueue_cos_item`
+    // so it is dropped and recycled as `PreparedFrameExceedsCapacity` without
+    // copying >`tx_frame_capacity()` bytes out of UMEM on a local-mode queue.
+    if req.len as usize > tx_frame_capacity()
+        || binding
+            .cos
+            .cos_interfaces
+            .get(&egress_ifindex)
+            .is_some_and(|root| cos_queue_accepts_prepared(root, req.cos_queue_id))
     {
         let item_len = req.len as u64;
         match enqueue_cos_item(
@@ -2290,6 +2299,45 @@ pub(in crate::afxdp) fn enqueue_cos_item_for_test(
     enqueue_cos_item(binding, egress_ifindex, Some(queue_id), item_len, item, now_ns, None)
 }
 
+/// #19096: drop a CoS item whose length exceeds `tx_frame_capacity()` (one
+/// UMEM frame) before it can enter a CoS queue. A single AF_XDP descriptor
+/// cannot carry more than `tx_frame_capacity()` bytes, and a shaped root whose
+/// outstanding lease cap `C` is at or below `tx_frame_capacity()` can never
+/// grant enough credit to select an oversize head — queuing it would root-park
+/// and block every valid item behind it indefinitely.
+///
+/// Out-of-line `#[cold]` so the normal enqueue hot path pays only a single
+/// integer compare (`item_len > tx_frame_capacity() as u64`) with zero
+/// allocations and zero locks. Telemetry matches the transmit-path capacity
+/// drops (`tx_errors`, `tx_submit_error_drops`, and
+/// `TxDropReason::*FrameExceedsCapacity` via `set_error`).
+#[cold]
+#[inline(never)]
+fn drop_oversize_cos_item(
+    binding: &mut BindingWorker,
+    item: CoSPendingTxItem,
+    shared_recycles: Option<&mut Vec<(u32, u64)>>,
+) {
+    let cap = tx_frame_capacity();
+    let reason = match item {
+        CoSPendingTxItem::Local(req) => TxDropReason::LocalFrameExceedsCapacity {
+            len: req.bytes.len(),
+            cap,
+        },
+        CoSPendingTxItem::Prepared(req) => {
+            let len = req.len;
+            recycle_prepared_immediately_with_shared(binding, &req, shared_recycles);
+            TxDropReason::PreparedFrameExceedsCapacity { len, cap }
+        }
+    };
+    binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
+    binding
+        .live
+        .tx_submit_error_drops
+        .fetch_add(1, Ordering::Relaxed);
+    binding.live.set_error(reason.message());
+}
+
 fn enqueue_cos_item(
     binding: &mut BindingWorker,
     egress_ifindex: i32,
@@ -2299,6 +2347,20 @@ fn enqueue_cos_item(
     now_ns: u64,
     mut shared_recycles: Option<&mut Vec<(u32, u64)>>,
 ) -> Result<(), CoSPendingTxItem> {
+    debug_assert_eq!(item_len, crate::afxdp::cos::cos_item_len(&item));
+    if item_len > tx_frame_capacity() as u64 {
+        let has_queue = binding
+            .cos
+            .cos_interfaces
+            .get(&egress_ifindex)
+            .and_then(|root| resolve_cos_queue_idx(root, requested_queue))
+            .is_some();
+        if !has_queue {
+            return Err(item);
+        }
+        drop_oversize_cos_item(binding, item, shared_recycles);
+        return Ok(());
+    }
     // #1829 Phase 1: stamp the CoS enqueue timestamp at the single
     // admission choke point. Every item entering a CoS queue passes
     // through here exactly once per admission attempt; promote
