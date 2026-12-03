@@ -210,6 +210,7 @@ pub(in crate::afxdp) fn resolve_forwarding(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         });
     };
     lookup_forwarding_resolution_with_dynamic(state, dynamic_neighbors, dst)
@@ -1059,6 +1060,7 @@ fn local_delivery_resolution_v4_suppressing(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     })
 }
 
@@ -1151,6 +1153,7 @@ fn local_delivery_resolution_v6_suppressing(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     })
 }
 
@@ -1193,6 +1196,7 @@ fn lookup_forwarding_resolution_v4_inner(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         });
     }
     if evaluate_leaks {
@@ -1323,6 +1327,7 @@ fn lookup_forwarding_resolution_v4_inner(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             };
             populate_egress_resolution(state, ifindex, &mut resolution);
             selected_route_lookup_result(state, table, resolution)
@@ -1378,6 +1383,7 @@ fn lookup_forwarding_resolution_v4_inner(
                             source_ifindex: 0,
                             route_mtu: 0,
                             transport_route_mtu: 0,
+                            outer_egress_ifindex: 0,
                         };
                         populate_egress_resolution(state, ifindex, &mut resolution);
                         return selected_route_lookup_result(state, table, resolution);
@@ -1402,6 +1408,7 @@ fn lookup_forwarding_resolution_v4_inner(
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 };
                 if route.cluster_terminal {
                     // #15742: stamp the selected forwarding default's
@@ -1457,6 +1464,7 @@ fn lookup_forwarding_resolution_v4_inner(
                 source_ifindex: 0,
                 route_mtu: route.mtu,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             };
             populate_egress_resolution(state, ifindex, &mut resolution);
             selected_route_lookup_result(state, table, resolution)
@@ -1633,6 +1641,7 @@ fn lookup_forwarding_resolution_v6_inner(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         });
     }
     if evaluate_leaks {
@@ -1754,6 +1763,7 @@ fn lookup_forwarding_resolution_v6_inner(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             };
             populate_egress_resolution(state, ifindex, &mut resolution);
             selected_route_lookup_result(state, table, resolution)
@@ -1796,6 +1806,7 @@ fn lookup_forwarding_resolution_v6_inner(
                             source_ifindex: 0,
                             route_mtu: 0,
                             transport_route_mtu: 0,
+                            outer_egress_ifindex: 0,
                         };
                         populate_egress_resolution(state, ifindex, &mut resolution);
                         return selected_route_lookup_result(state, table, resolution);
@@ -1820,6 +1831,7 @@ fn lookup_forwarding_resolution_v6_inner(
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 };
                 if route.cluster_terminal {
                     // #15742: see the v4 twin.
@@ -1871,6 +1883,7 @@ fn lookup_forwarding_resolution_v6_inner(
                 source_ifindex: 0,
                 route_mtu: route.mtu,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             };
             populate_egress_resolution(state, ifindex, &mut resolution);
             selected_route_lookup_result(state, table, resolution)
@@ -1916,6 +1929,7 @@ pub(in crate::afxdp) fn no_route_resolution(next_hop: Option<IpAddr>) -> Forward
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 #[inline]
@@ -1958,6 +1972,7 @@ pub(in crate::afxdp) fn table_unavailable_resolution() -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -2186,6 +2201,7 @@ fn reject_route_lookup_result() -> ForwardingLookupResult {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     })
 }
 

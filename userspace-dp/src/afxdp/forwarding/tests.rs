@@ -192,6 +192,7 @@ fn cached_forward_candidate_with_unowned_egress_is_invalid_16220() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         };
         assert_eq!(
             cached_flow_decision_invalid_reason(
@@ -354,6 +355,7 @@ fn wireguard_peer_outer_egress_rg_is_gated_13980() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     assert_eq!(owner_rg_for_flow(&state, 12), 2, "outer L3 egress is RG2");
     let ha = BTreeMap::from([(1, active_ha_runtime(now)), (2, inactive_ha_runtime(now))]);
@@ -1499,6 +1501,7 @@ fn demoted_cluster_terminal_discard_route_rescues_via_fabric_16216() {
         source_ifindex: 12,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
 
     // Locally-owned at demotion time: demotes to DiscardRoute, and the
@@ -2556,6 +2559,7 @@ fn gate_fabric_zone_override_on_owner_rg_6458() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     // Owner RG (1) locally active -> honored (legitimate punt).
     let active = BTreeMap::from([(1, active_ha_runtime(now_secs))]);
@@ -3709,6 +3713,7 @@ fn missing_neighbor_session_metadata_preserves_fabric_ingress() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -3950,6 +3955,7 @@ fn embedded_icmp_to_inactive_owner_rg_uses_zone_encoded_fabric_redirect() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
         egress_zone: TEST_LAN_ZONE_ID,
@@ -4019,6 +4025,7 @@ fn embedded_icmp_no_route_uses_zone_encoded_fabric_redirect() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
         egress_zone: TEST_LAN_ZONE_ID,
@@ -4088,6 +4095,7 @@ fn embedded_icmp_discard_route_uses_zone_encoded_fabric_redirect() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
         egress_zone: TEST_LAN_ZONE_ID,
@@ -4153,6 +4161,7 @@ fn embedded_icmp_from_fabric_does_not_redirect_back_to_fabric() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_WAN_ZONE_ID,
         egress_zone: TEST_LAN_ZONE_ID,
@@ -4204,6 +4213,7 @@ fn fabric_ingress_does_not_redirect_back_to_fabric() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     assert_eq!(
         redirect_via_fabric_if_needed(&state, blocked, 21, None).disposition,

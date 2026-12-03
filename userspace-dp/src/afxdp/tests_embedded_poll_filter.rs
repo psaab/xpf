@@ -757,6 +757,7 @@ fn same_family_icmp_quote_uses_read_only_plain_probe_9990() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -868,6 +869,7 @@ fn embedded_icmp_nat_match_uses_shared_nat_session_for_ipv4() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -1046,6 +1048,7 @@ fn embedded_icmp_nat_match_translates_redirect_v4() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -1495,6 +1498,7 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_on_flowless_path_5690_impl_w
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         };
         assert!(
             !super::poll_descriptor::enforce_queued_embedded_icmp_policy(
@@ -1573,6 +1577,7 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_on_flowless_path_5690_impl_w
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: forward_nat,
             install_table_domain: 0,
@@ -1620,6 +1625,7 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_on_flowless_path_5690_impl_w
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: forward_nat.reverse(
                     IpAddr::V4(client_ip),
@@ -2507,6 +2513,7 @@ fn poll_descriptor_co_moved_pmtud_admitted_as_related_16053() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -2577,6 +2584,7 @@ fn poll_descriptor_co_moved_pmtud_admitted_as_related_16053() {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision {
                     rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -2788,6 +2796,7 @@ fn poll_descriptor_unowned_claimed_zone_pmtud_denied_16053() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -2857,6 +2866,7 @@ fn poll_descriptor_unowned_claimed_zone_pmtud_denied_16053() {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision {
                     rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -3079,6 +3089,7 @@ fn poll_descriptor_unowned_peer_owned_stale_local_reverse_pmtud_denied_19164() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -3148,6 +3159,7 @@ fn poll_descriptor_unowned_peer_owned_stale_local_reverse_pmtud_denied_19164() {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision {
                     rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -3367,6 +3379,7 @@ fn poll_descriptor_unowned_peer_owned_stored_redirect_pmtud_not_out_the_wan_1916
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -3634,6 +3647,7 @@ fn poll_descriptor_unzoned_non_fabric_icmp_error_never_forges_zone_stamp_19164()
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: forward_nat,
                 install_table_domain: 0,
@@ -3838,6 +3852,7 @@ fn n6472_install_sessions_in_domain(sessions: &mut SessionTable, now_ns: u64, do
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: fwd_nat,
             install_table_domain: 0,
@@ -3894,6 +3909,7 @@ fn n6472_install_sessions_in_domain(sessions: &mut SessionTable, now_ns: u64, do
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: fwd_nat.reverse(
                 IpAddr::V6(n6472_client_v6()),
@@ -5320,6 +5336,7 @@ fn poll_descriptor_same_family_builder_none_refunds_budget_15152() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: forward_nat,
             install_table_domain: 0,
@@ -6138,6 +6155,7 @@ fn poll_descriptor_same_family_reversal_not_stolen_by_nat64_arm_6472() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -6304,6 +6322,7 @@ fn n6474_install_snat_session(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(snat_ip),
@@ -6796,6 +6815,7 @@ fn poll_descriptor_snat_outbound_icmp_error_fabric_redirect_judges_pre_snat_src_
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: forward_nat.reverse(IpAddr::V4(client_ip), IpAddr::V4(server_ip), 12345, 80,),
                 install_table_domain: 0,
@@ -7389,6 +7409,7 @@ fn embedded_icmp_outbound_snat_marker_scoping_6474() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: None,
@@ -7542,6 +7563,7 @@ fn n14665_install_composed_session(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     assert!(sessions.install_with_protocol(
         forward_key.clone(),
@@ -7595,6 +7617,7 @@ fn n14665_install_composed_session(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: forward_nat.reverse(client, vip, 12345, 443),
             install_table_domain: 0,
@@ -9049,6 +9072,7 @@ fn poll_descriptor_session_hit_rechecks_dscp_input_filter() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -9496,6 +9520,7 @@ fn poll_descriptor_lo0_filter_drops_cached_local_delivery_session_hit() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -9834,6 +9859,7 @@ fn input_filter_discard_drops_the_embedded_icmp_reversal_7359() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -10168,6 +10194,7 @@ fn input_filter_count_term_advances_for_the_embedded_icmp_reversal_7359() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -10565,6 +10592,7 @@ fn gre_decapped_embedded_icmp_reversal_reads_the_inner_frame_8271() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -10995,6 +11023,7 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_for_pure_dnat_9030() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 // PURE DNAT: no source rewrite at all. This is the decision
@@ -11209,6 +11238,7 @@ fn embedded_icmp_resolves_a_translated_gre_tunnel_9031() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             // ADDRESS-ONLY source NAT: `match_rules.rs` routes a protocol
@@ -11379,6 +11409,7 @@ fn embedded_icmp_does_not_resolve_a_different_gre_tunnel_9031() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -11526,6 +11557,7 @@ fn the_as_is_embedded_key_carries_the_discriminator_9031() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: None,
@@ -11636,6 +11668,7 @@ fn the_as_is_embedded_key_does_not_cross_tunnels_9031() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: None,
@@ -11787,6 +11820,7 @@ fn publish_pptp_gre_session_9298(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             // ADDRESS-ONLY source NAT: `match_rules.rs` routes a protocol
@@ -12145,6 +12179,7 @@ fn embedded_icmp_session_match_resolves_a_pptp_call_9298() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -12373,6 +12408,7 @@ fn g9528_run_same_family(term: Option<FirewallTermSnapshot>) -> (usize, usize, O
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -12665,6 +12701,7 @@ fn n9901_floor_fixture() -> (
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -12841,6 +12878,7 @@ fn n9901_install_snat_session(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -13460,6 +13498,7 @@ fn poll_descriptor_untranslated_v4_error_admission_knob_impl(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -13969,6 +14008,7 @@ fn poll_descriptor_untranslated_ptb_v6_admitted_10286_impl(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -14327,6 +14367,7 @@ fn poll_descriptor_quoted_reply_frag_needed_reaches_server_10672_impl() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -14381,6 +14422,7 @@ fn poll_descriptor_quoted_reply_frag_needed_reaches_server_10672_impl() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -14700,6 +14742,7 @@ fn poll_descriptor_quoted_reply_ptb_v6_reaches_server_10672() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -14754,6 +14797,7 @@ fn poll_descriptor_quoted_reply_ptb_v6_reaches_server_10672() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -16663,6 +16707,7 @@ fn n14628_install_snat_session_both_halves(
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: forward_nat,
                 install_table_domain: 0,
@@ -16709,6 +16754,7 @@ fn n14628_install_snat_session_both_halves(
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: forward_nat.reverse(client_ip, server_ip, 12345, 80),
                 install_table_domain: 0,
@@ -16777,6 +16823,7 @@ fn n14628_install_snat_session_both_halves(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: forward_nat.reverse(client_ip, server_ip, 12345, 80),
             install_table_domain: 0,
@@ -17255,6 +17302,7 @@ fn generic_embedded_error_output_drop_counts_transit_15941() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),

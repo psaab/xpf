@@ -251,6 +251,7 @@ fn row(key: &SessionKey, nat: crate::nat::NatDecision, session_id: u64) -> Synce
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat,
             install_table_domain: 0,

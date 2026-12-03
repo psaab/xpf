@@ -2092,3 +2092,137 @@ fn next_generation_packet_misses_a_straddled_seed_19034() {
         "a G+1 packet is sent to the gateway's current MAC"
     );
 }
+
+/// #19078 held-pass variant: a native-GRE transit flow whose outer route is
+/// 2-member dynamic-only IPv6 link-local ECMP (`fe80::1@reth0.80` and
+/// `fe80::1@reth0.81`) with NO static outer neighbor rows and only the
+/// non-static-pick member live in `dynamic_neighbors`. Seed under view 7/9
+/// through the real descriptor path, park three 7/9 packets behind view 8/9,
+/// then replace or delete the live outer member's neighbor. The held pass
+/// must evict on `PostHitNeighborMac` and drop all three packets instead of
+/// forwarding them to the stale outer MAC.
+#[test]
+fn held_pass_drops_tunnel_over_dynamic_only_outer_ecmp_on_live_member_change_19078() {
+    let nh: IpAddr = "fe80::1".parse().expect("link-local next hop");
+    let old_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let new_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x66];
+    let b_ifindex = (13..300)
+        .find(|i| {
+            *i != 362
+                && ShardedNeighborMap::shard_index(&(*i, nh))
+                    != ShardedNeighborMap::shard_index(&(12, nh))
+        })
+        .expect("distinct shard ifindex");
+
+    for withdraw in [false, true] {
+        let mut snapshot = native_gre_pbr_snapshot(false);
+        snapshot.default_policy = "deny".to_string();
+        snapshot.policies = vec![crate::PolicyRuleSnapshot {
+            name: "lan-sfmix".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "sfmix".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            application_terms: Vec::new(),
+            action: "permit".to_string(),
+            ..Default::default()
+        }];
+        let mut b_iface = snapshot.interfaces[0].clone();
+        b_iface.name = "reth0.81".to_string();
+        b_iface.linux_name = "ge-0-0-2.81".to_string();
+        b_iface.ifindex = b_ifindex;
+        b_iface.vlan_id = 81;
+        b_iface.addresses[0].address = "2001:559:8585:81::8/64".to_string();
+        snapshot.interfaces.push(b_iface);
+        let route = snapshot
+            .routes
+            .iter_mut()
+            .find(|route| route.table == "inet6.0")
+            .expect("outer inet6.0 route");
+        route.next_hops = vec!["fe80::1@reth0.80".to_string(), "fe80::1@reth0.81".to_string()];
+        let forwarding = Arc::new(build_forwarding_state(&snapshot));
+
+        let static_pick = crate::afxdp::forwarding::resolve_tunnel_outer(&forwarding, None, 1, 0)
+            .expect("premise: outer route resolves static-only")
+            .resolution
+            .egress_ifindex;
+        let live_member = if static_pick == 12 { b_ifindex } else { 12 };
+        let live_key = (live_member, nh);
+        let dynamic = Arc::new(ShardedNeighborMap::new());
+        assert!(
+            dynamic.insert_if_changed(live_key, NeighborEntry { mac: old_mac }),
+            "premise: only the non-static-pick outer member has a dynamic neighbor"
+        );
+
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 5, 0);
+        binding.interface = Arc::<str>::from("reth1.0");
+        let source = Ipv4Addr::new(10, 0, 61, 100);
+        let destination = Ipv4Addr::new(10, 255, 192, 41);
+        let mut frame = build_udp_frame_v4_full(TEST_RETH1_PARENT_MAC, source, destination, 64);
+        frame[34..36].copy_from_slice(&40001u16.to_be_bytes());
+        frame[36..38].copy_from_slice(&5000u16.to_be_bytes());
+        let mut meta = txn_meta_v4(5, 0, frame.len() as u16);
+        meta.protocol = PROTO_UDP;
+        meta.payload_offset = 42;
+        meta.config_generation = STAMPED.config_generation;
+        meta.fib_generation = STAMPED.fib_generation;
+        meta.flow_src_addr[..4].copy_from_slice(&source.octets());
+        meta.flow_dst_addr[..4].copy_from_slice(&destination.octets());
+        meta.flow_src_port = 40001;
+        meta.flow_dst_port = 5000;
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let mut fx = GreFixture {
+            binding,
+            sessions: SessionTable::new(),
+            forwarding: Arc::clone(&forwarding),
+            rx,
+            deliveries: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            frame,
+            meta,
+        };
+
+        let views = seed_and_park_19034(&mut fx, &forwarding, &dynamic);
+        let cached_entry = fx
+            .binding
+            .flow
+            .flow_cache
+            .entries
+            .iter()
+            .flatten()
+            .next()
+            .expect("premise: flow cache holds the tunnel entry");
+        assert_eq!(
+            cached_entry.decision.resolution.outer_egress_ifindex, live_member,
+            "#19078: seeded tunnel entry must record the live outer ECMP member"
+        );
+        assert_eq!(
+            cached_entry.neighbor_shard,
+            ShardedNeighborMap::shard_index(&live_key) as u16,
+            "#19078: seeded tunnel entry must stamp the live outer ECMP member's shard"
+        );
+
+        if withdraw {
+            assert!(
+                dynamic.remove_if_present(&live_key),
+                "premise: DELNEIGH withdraws the live outer member"
+            );
+        } else {
+            assert!(
+                dynamic.insert_if_changed(live_key, NeighborEntry { mac: new_mac }),
+                "premise: MAC replacement updates the live outer member"
+            );
+        }
+
+        run_held_19034(&mut fx, &views, &dynamic);
+        assert_held_backlog_dropped_19034(
+            &fx,
+            old_mac,
+            if withdraw {
+                "#19078 DELNEIGH on live dynamic-only outer ECMP member"
+            } else {
+                "#19078 MAC replacement on live dynamic-only outer ECMP member"
+            },
+        );
+    }
+}

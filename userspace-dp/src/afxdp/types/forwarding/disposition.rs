@@ -171,6 +171,13 @@ pub(crate) struct ForwardingResolution {
     /// Outer transport route's MTU for native tunnel resolutions. Kept
     /// distinct from `route_mtu`, which constrains the inner/overlay packet.
     pub(crate) transport_route_mtu: u32,
+    /// #19078: selected outer transport L3 egress ifindex for native tunnel
+    /// resolutions (`map_outer_onto_tunnel_logical`). Records the exact ECMP
+    /// member whose neighbor produced `next_hop` and `neighbor_mac`, so
+    /// flow-cache epoch/shard stamping and live-MAC checks key
+    /// `(outer_egress_ifindex, next_hop)` directly without re-resolving the
+    /// outer route. Zero on non-tunnel / unresolved resolutions.
+    pub(crate) outer_egress_ifindex: i32,
 }
 
 impl ForwardingResolution {

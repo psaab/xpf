@@ -523,6 +523,7 @@ pub(super) fn build_local_time_exceeded_request(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 },
         apply_nat_on_fabric: false,
         expected_ports: None,

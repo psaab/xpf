@@ -745,6 +745,7 @@ mod tunnel_kind_17199_tests {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: crate::afxdp::NatDecision::default(),
             install_table_domain: 0,

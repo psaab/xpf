@@ -203,6 +203,7 @@ pub(in crate::afxdp) fn ingress_interface_local_resolution(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     })
 }
 

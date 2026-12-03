@@ -106,6 +106,7 @@ pub(in crate::afxdp) fn map_outer_onto_tunnel_logical(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: outer.route_mtu,
+        outer_egress_ifindex: outer.egress_ifindex,
     }
 }
 
@@ -149,17 +150,19 @@ pub(in crate::afxdp) fn resolve_tunnel_forwarding_resolution(
 /// neighbors are keyed by the L3 subif, so `tx_ifindex` would be the wrong
 /// key).
 ///
-/// Computed from LIVE forwarding state at use time, so it is inherently
-/// peer-local and needs no wire field / HA-sync trust — synced sessions
-/// re-resolve on upsert. The outer re-resolution reuses the shared
-/// `resolve_tunnel_outer` SSOT (the same lookup the original resolution
-/// ran), so there is no logic duplication. Cold-path only (MissingNeighbor
-/// arm), never the fast path.
+/// #19078: for a tunnel-marked resolution produced by
+/// `map_outer_onto_tunnel_logical`, `resolution.outer_egress_ifindex`
+/// ALREADY records the exact outer L3 egress ifindex selected when
+/// `resolution.next_hop` and `resolution.neighbor_mac` were chosen. Return
+/// it directly without re-resolving: a static-only re-resolution picks the
+/// wrong ECMP member when only one member has a dynamic neighbor, and even
+/// a live re-resolution can pick a different member after a concurrent
+/// neighbor change.
 ///
-/// The `> 0` guard (vs `== 0`) is the conservative fallback: if the
-/// endpoint vanished or the re-resolved outer egress is non-positive, fall
-/// back to `resolution.egress_ifindex` rather than emit a probe on ifindex
-/// 0.
+/// Only when `outer_egress_ifindex <= 0` (e.g. a peer-synced or synthetic
+/// resolution that did not go through `map_outer_onto_tunnel_logical`) do
+/// we fall back to `resolve_tunnel_outer`, with the `> 0` guard falling
+/// back to `resolution.egress_ifindex` rather than probing ifindex 0.
 pub(in crate::afxdp) fn outer_neighbor_ifindex(
     state: &ForwardingState,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
@@ -167,6 +170,9 @@ pub(in crate::afxdp) fn outer_neighbor_ifindex(
 ) -> i32 {
     if resolution.tunnel_endpoint_id == 0 {
         return resolution.egress_ifindex;
+    }
+    if resolution.outer_egress_ifindex > 0 {
+        return resolution.outer_egress_ifindex;
     }
     match resolve_tunnel_outer(state, dynamic_neighbors, resolution.tunnel_endpoint_id, 0) {
         Some(outer) if outer.resolution.egress_ifindex > 0 => outer.resolution.egress_ifindex,

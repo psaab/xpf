@@ -168,6 +168,7 @@ fn sessions_with_blue_reverse() -> SessionTable {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let (blue_domain, blue_check) = crate::session::install_table_identity("blue");
     let mut sessions = SessionTable::new();

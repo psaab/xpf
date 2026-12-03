@@ -304,6 +304,7 @@ fn decision() -> SessionDecision {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -2856,6 +2857,7 @@ fn tunneled_hit_stays_pinned_truth_table_10630() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     // Steady egress is the tunnel netdev on both sides (77); rows that vary
     // it pin the #10793 egress-identity arm.

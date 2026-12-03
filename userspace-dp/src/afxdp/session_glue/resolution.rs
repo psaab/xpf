@@ -70,6 +70,7 @@ pub(in crate::afxdp) fn local_resolution_without_install_table(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     })
 }
 
@@ -149,6 +150,7 @@ cached: ForwardingResolution,) -> Option<ForwardingResolution> {
     // stale. The subsequent first learn after removal does not advance the
     // #3048 shard epoch, so accepting the cached MAC while absent could leave
     // it in the flow cache through recovery.
+    let mut fallback = cached;
     if let (Some(next_hop), Some(stored_mac)) = (cached.next_hop, cached.neighbor_mac) {
         let ifindex = super::outer_neighbor_ifindex(forwarding, Some(dynamic_neighbors), &cached);
         let Some(live) =
@@ -159,8 +161,18 @@ cached: ForwardingResolution,) -> Option<ForwardingResolution> {
         if live.mac != stored_mac {
             return None;
         }
+        // #19078: a peer-synced tunnel resolution does not carry peer-local
+        // `outer_egress_ifindex` on the wire. Once we validate its live outer
+        // neighbor on `ifindex`, stamp that exact ifindex onto the returned
+        // resolution so flow-cache epoch and shard stamping never re-resolve.
+        if fallback.tunnel_endpoint_id != 0
+            && fallback.outer_egress_ifindex <= 0
+            && ifindex > 0
+            && ifindex != fallback.egress_ifindex
+        {
+            fallback.outer_egress_ifindex = ifindex;
+        }
     }
-    let mut fallback = cached;
     fallback.disposition = ForwardingDisposition::ForwardCandidate;
     if fallback.tx_ifindex <= 0 {
         fallback.tx_ifindex = resolve_tx_binding_ifindex(forwarding, fallback.egress_ifindex);

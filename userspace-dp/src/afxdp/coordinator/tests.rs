@@ -1663,6 +1663,7 @@ fn build_injected_packet_uses_wire_tuple_source_ipv4() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
 
     let frame = build_injected_packet(&req, src, dst, 0x3456, resolution, &egress)
@@ -11552,6 +11553,7 @@ fn f4_seed_shared_only(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: crate::nat::NatDecision {
             rewrite_src: Some(translated.ip),
@@ -11781,6 +11783,7 @@ fn nat64_14961_seed(coordinator: &mut Coordinator, worker_id: u32, port: u16) {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat,
         install_table_domain: 0,
@@ -12125,6 +12128,7 @@ fn import_entry_9718(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: crate::nat::NatDecision {
             rewrite_src: Some("203.0.113.1".parse().unwrap()),
@@ -14629,6 +14633,7 @@ fn delete_synced_tunnel_variants_removes_discriminator_siblings_only_10511() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: crate::nat::NatDecision::default(),
             install_table_domain: 0,
@@ -14738,6 +14743,7 @@ fn delete_synced_tunnel_variants_strict_reports_mirror_failure_12886() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: crate::nat::NatDecision::default(),
         install_table_domain: 0,
@@ -14841,6 +14847,7 @@ fn synced_delete_mode_parity_exact_vs_tunnel_variants_17133() {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: crate::nat::NatDecision::default(),
                 install_table_domain: 0,

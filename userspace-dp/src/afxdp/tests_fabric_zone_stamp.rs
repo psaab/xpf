@@ -455,6 +455,7 @@ fn established_ri_snat_forward_11061(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat,
         install_table_domain: tenant_domain,
@@ -2971,6 +2972,7 @@ mod pressure_shed_matrix_17012 {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -3468,6 +3470,7 @@ fn a_fabric_punted_packet_keeps_the_entrys_ingress_zone_9384() {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision::default(),
                 install_table_domain: 0,
@@ -3895,6 +3898,7 @@ fn foreign_fabric_stamp_cannot_serve_reverse_cache_10670() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -4358,6 +4362,7 @@ fn unstamped_parent_session_hit_not_redirected_10314() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -4666,6 +4671,7 @@ fn flowless_icmp_error_pbr_discard_on_quarantine_counts_11061() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(snat_ip)),
@@ -5201,6 +5207,7 @@ fn fabric_stamped_icmp_error_resolves_tenant_session_13647() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: tenant_domain,
@@ -5369,6 +5376,7 @@ fn fabric_stamped_icmpv6_error_gates_nptv6_on_stamped_zone_13647() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -6117,6 +6125,7 @@ fn ha_synced_reverse_sessions_impl_15958(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let dyn_neigh = Arc::new(ShardedNeighborMap::default());
     let mut sessions = SessionTable::new();
@@ -6435,6 +6444,7 @@ fn fw0_both_halves_sessions_15958b(forwarding: &ForwardingState, now_ns: u64) ->
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let dyn_neigh = Arc::new(ShardedNeighborMap::default());
     let mut sessions = SessionTable::new();
@@ -6926,6 +6936,7 @@ fn missing_neighbor_wan_18659() -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -6943,6 +6954,7 @@ fn stored_fabric_redirect_18659() -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -7318,6 +7330,7 @@ fn fw0_both_halves_sessions_v6_15958b(forwarding: &ForwardingState, now_ns: u64)
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let dyn_neigh = Arc::new(ShardedNeighborMap::default());
     let mut sessions = SessionTable::new();
@@ -7927,6 +7940,7 @@ fn fw0_both_halves_sessions_15958b_allow_unresolved_15958b(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let dyn_neigh = Arc::new(ShardedNeighborMap::default());
     let mut sessions = SessionTable::new();
@@ -8882,6 +8896,7 @@ fn failback_routed_destination_rehomes_16524() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let wan_candidate = ForwardingResolution {
         disposition: ForwardingDisposition::ForwardCandidate,
@@ -8896,6 +8911,7 @@ fn failback_routed_destination_rehomes_16524() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     // Routed cell (DEFECT pre-fix): dst 8.8.8.8, dest_rg == 0.
     let routed_target = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
@@ -8937,6 +8953,7 @@ fn failback_routed_destination_rehomes_16524() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let out2 = crate::afxdp::session_glue::rehome_or_retain_fabric_redirect(
         &forwarding,
@@ -8996,6 +9013,7 @@ fn failback_routed_destination_rehomes_16524() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     // egress 4 is not in egress map, so ingress_is_fabric is false;
     // the egress>0 guard still returns it — pin that routed re-home
@@ -9013,6 +9031,7 @@ fn failback_routed_destination_rehomes_16524() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let out4 = crate::afxdp::session_glue::rehome_or_retain_fabric_redirect(
         &forwarding,
@@ -9072,6 +9091,7 @@ fn failback_routed_refresh_rehomes_16524() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let candidate = ForwardingResolution {
         disposition: ForwardingDisposition::ForwardCandidate,
@@ -9086,6 +9106,7 @@ fn failback_routed_refresh_rehomes_16524() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let target = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
     // Typed Unknown entry: re-homes the routed destination.
@@ -9148,6 +9169,7 @@ fn reresolve_destination_owner_fabric_table_17047() {
             local_ifindex: 0, egress_ifindex: 4, tx_ifindex: 4, tunnel_endpoint_id: 0,
             next_hop: None, neighbor_mac: None, src_mac: None, tx_vlan_id: 0,
             source_ifindex: 0, route_mtu: 0, transport_route_mtu: 0,
+ outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -9177,6 +9199,7 @@ fn reresolve_destination_owner_fabric_table_17047() {
         next_hop: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 1))),
         neighbor_mac: None, src_mac: None, tx_vlan_id: 80,
         source_ifindex: 0, route_mtu: 0, transport_route_mtu: 0,
+ outer_egress_ifindex: 0,
     };
     let lan = ForwardingResolution { egress_ifindex: 5, tx_ifindex: 5, tx_vlan_id: 0, next_hop: None, ..wan };
     let ha_both_active = BTreeMap::from([(1, active_rg(now_secs)), (2, active_rg(now_secs))]);

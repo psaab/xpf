@@ -1265,6 +1265,7 @@ mod return_resolution_15771 {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -1532,6 +1533,7 @@ mod reply_reverse_guards_19164 {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision {
                     nat64: true,
@@ -1634,6 +1636,7 @@ mod reply_reverse_guards_19164 {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision {
                     nat64: true,
@@ -1747,6 +1750,7 @@ mod reply_reverse_guards_19164 {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,

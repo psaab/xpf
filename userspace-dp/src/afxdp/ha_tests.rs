@@ -8854,6 +8854,7 @@ fn rg_activation_at_full_queue_refreshes_worker_9720() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,
@@ -9306,6 +9307,7 @@ fn queued_stale_reverse_upsert_healed_by_positioned_refresh_9720() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: test_decision().nat.reverse(
             forward_key.src_ip,
@@ -9724,6 +9726,7 @@ fn split_debt_supersedes_and_dispatches_per_rg_9720() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,

@@ -243,6 +243,7 @@ fn all_tcp_clamps_plain_forwarded_ipv6_syn() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let built = build_forwarded_frame_from_frame(&frame, meta, &decision, &forwarding, false, None, None).map(|(frame, _)| frame)
         .expect("plain forward v6 build");
@@ -704,6 +705,7 @@ fn all_tcp_clamps_in_place_v6_syn_9954() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,

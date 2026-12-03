@@ -53,6 +53,7 @@ fn test_forwarding_decision_to_bound_ifindex(tx_ifindex: i32) -> SessionDecision
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,

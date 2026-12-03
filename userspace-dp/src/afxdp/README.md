@@ -2737,13 +2737,17 @@ own view's flow-cache entry:
       includes an entry a worker seeded under the old view in the middle of
       a snapshot refresh: the refresh bumps its changed keys once with the
       row removals and again after it publishes (Codex review F6-1).
-    - Residual, pre-existing and not changed by #19034 (#19078): a tunnel
-      flow whose OUTER route is ECMP with only one member's neighbor in the
-      dynamic map stamps the shard of the member a static-only re-resolution
-      picks (`outer_neighbor_ifindex(.., None, ..)`), not the member the
-      decision used. A MAC change or withdrawal on the used member then
-      does not evict it. Probe cells: `n1_probe_*` in `flow_cache_tests.rs`,
-      ignored until #19078 lands.
+    - Tunnel outer ECMP (#19078): `ForwardingResolution::outer_egress_ifindex`
+      records the exact outer transport L3 egress ifindex selected by
+      `map_outer_onto_tunnel_logical`, and `outer_neighbor_ifindex` returns it
+      directly without re-resolving. Both the seed epoch stamp
+      (`flow_cache_seed.rs`) and `FlowCacheEntry::neighbor_shard`
+      (`flow_cache.rs`) therefore key the member the live resolution actually
+      used — even over dynamic-only outer ECMP or across a concurrent neighbor
+      change — so a MAC change or withdrawal on that member evicts the entry
+      (including on a held pass). Cells: `n1_probe_*` in `flow_cache_tests.rs`
+      and `held_pass_drops_tunnel_over_dynamic_only_outer_ecmp_on_live_member_change_19078`
+      in `tests_matched_view_18560.rs`.
   - This describes the ordinary flow-cache route, not every pre-cache arm.
     An admitted IPsec passthrough can reinject before the cache, and a
     pending reverse PMech packet can be deferred before it; those paths are

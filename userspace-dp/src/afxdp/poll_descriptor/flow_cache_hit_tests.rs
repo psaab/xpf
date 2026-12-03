@@ -346,6 +346,7 @@ fn cached_entry() -> FlowCacheEntry {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -4964,6 +4965,7 @@ fn flow_cache_seed_refuses_stale_neighbor_mac_v6_11315() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -7058,6 +7060,7 @@ fn adopted_flow_survives_subsequent_packet_revalidation_16217() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat,
         install_table_domain: 0,
@@ -7473,6 +7476,7 @@ fn lookup_fence_departed_candidate_reaches_hit_stage_16217() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let enforced = crate::afxdp::session_glue::enforce_session_ha_resolution(
         &forwarding,
@@ -7737,6 +7741,7 @@ fn adopted_mark_revalidates_ownership_each_hit_16217() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let mut active_ha = BTreeMap::new();
     active_ha.insert(
@@ -7830,6 +7835,7 @@ fn adopted_mark_fresh_set_revalidation_16217() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let fresh_owner: std::collections::BTreeSet<i32> = [1].into_iter().collect();
     let fresh_departed: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();

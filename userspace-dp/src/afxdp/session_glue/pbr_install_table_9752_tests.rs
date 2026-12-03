@@ -228,6 +228,7 @@ fn unusable_resolution() -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -924,6 +925,7 @@ fn validation_judges_installing_table_candidate() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let target_default_only = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
     assert!(
@@ -1053,6 +1055,7 @@ fn install_table_precedence_pins() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let resolved = lookup_forwarding_resolution_for_session(
         &empty,
@@ -1422,6 +1425,7 @@ fn tunnel_resolution_bypasses_install_table() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let stamped = lookup_forwarding_resolution_for_session(
         &forwarding,

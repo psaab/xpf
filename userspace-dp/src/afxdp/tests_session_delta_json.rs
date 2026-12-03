@@ -49,6 +49,7 @@ fn delta_with_session_id(session_id: u64) -> SessionDelta {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,

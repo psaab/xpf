@@ -55,6 +55,7 @@ fn golden_decision() -> SessionDecision {
             source_ifindex: 13,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 10))),

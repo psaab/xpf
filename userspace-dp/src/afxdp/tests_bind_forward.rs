@@ -141,6 +141,7 @@ fn split_owner_fabric_redirect_skips_local_reverse_placeholder() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),
@@ -170,6 +171,7 @@ fn fabric_redirect_reply_from_real_fabric_ingress_keeps_local_reverse() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),
@@ -277,6 +279,7 @@ fn build_live_forward_request_from_frame_uses_precomputed_hints() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -370,6 +373,7 @@ fn build_live_forward_request_threads_nat64_reverse_info_5606() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V6(orig_server)),
@@ -568,6 +572,7 @@ fn v2_stamp_request_15246(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -678,6 +683,7 @@ fn build_live_forward_request_from_frame_drops_logged_output_filter_discard() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -860,6 +866,7 @@ fn build_live_forward_request_from_frame_output_filter_reject_sends_rst_3608() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -1062,6 +1069,7 @@ fn output_filter_reject_carries_the_configured_icmp_code_6854() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -1318,6 +1326,7 @@ fn output_filter_matches_post_snat_source_forward_leg_3642() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         // SNAT: source rewritten to the pool address on the wire.
         nat: NatDecision {
@@ -1457,6 +1466,7 @@ fn output_filter_matches_post_snat_dest_reverse_leg_3642() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         // Reverse of the SNAT: restore the original client as the wire dst.
         nat: NatDecision {
@@ -1592,6 +1602,7 @@ fn output_filter_matches_post_dnat_dest_3642() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         // DNAT: destination rewritten to the internal server on the wire.
         nat: NatDecision {
@@ -2035,6 +2046,7 @@ fn replay_synced_sessions_publishes_kernel_local_for_local_delivery_13675() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 61, 254))),
@@ -2140,6 +2152,7 @@ fn resolution_target_uses_rewritten_destination_for_reverse_dnat() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: None,
@@ -2187,6 +2200,7 @@ fn session_resolution_absent_neighbor_is_stale_live_binding_reuses_cache_12255()
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -2403,6 +2417,7 @@ fn build_forwarded_frame_uses_fabric_header_without_nat() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),

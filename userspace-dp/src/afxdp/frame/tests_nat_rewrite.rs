@@ -471,6 +471,7 @@ fn build_forwarded_frame_keeps_tcp_checksum_valid_after_snat() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         }, nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),
             rewrite_dst: None,
@@ -534,6 +535,7 @@ fn rewrite_forwarded_frame_in_place_keeps_icmpv6_checksum_valid_after_snat() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -808,6 +810,7 @@ fn rewrite_forwarded_frame_in_place_keeps_icmpv6_echo_identifier_and_sequence() 
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:50::8".parse().unwrap())),
         ..NatDecision::default()
@@ -2382,6 +2385,7 @@ fn rewrite_in_place_leaves_mss_untouched_through_ah_10729() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let rewrite_result = rewrite_forwarded_frame_in_place(
         &area,

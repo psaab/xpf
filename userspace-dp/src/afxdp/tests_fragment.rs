@@ -200,6 +200,7 @@ fn h18_14239_live_forward_fragment_uses_frame_derived_ingress_protocol() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
 
     // Real non-first fragment: IP Protocol byte = TCP, src 10.0.61.100 ->

@@ -1703,6 +1703,7 @@ fn an_answer_on_the_withheld_rows_own_interface_is_adopted_19171() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,

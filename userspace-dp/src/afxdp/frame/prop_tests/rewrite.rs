@@ -160,6 +160,7 @@ fn make_decision(pkt: &ValidPacket, nat: NatDecision, tx_vlan: u16) -> SessionDe
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat, install_table_domain: 0, install_table_check: 0 }
 }
 /// Build the non-NAT descriptor fields for a packet while deriving all

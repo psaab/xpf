@@ -64,6 +64,7 @@ fn make_resolution(disposition: ForwardingDisposition) -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -1036,6 +1037,7 @@ fn from_forward_decision_round_trip() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 50, 8))),
@@ -1293,6 +1295,7 @@ fn make_v4_round_trip_inputs() -> (
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 50, 8))),
@@ -1777,6 +1780,7 @@ fn make_v6_round_trip_inputs() -> (
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: None,
@@ -2114,6 +2118,7 @@ fn fabric_redirect_cache_entry_uses_flow_owner_rg_for_epoch_invalidation() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -4303,13 +4308,13 @@ fn eviction_arm_labels_match_go_collector_18656() {
 // ── #19078 (N1 in Codex's review of b5a55949e3; pre-existing on master): a tunnel
 // whose OUTER route is IPv6 link-local ECMP over two interfaces, with only one
 // member's neighbor in the dynamic map. The live resolver picks the live
-// member; the seed (`flow_cache_seed.rs`) and the entry (`flow_cache.rs`)
-// re-resolve the outer route STATIC-ONLY (`outer_neighbor_ifindex(.., None,
-// ..)`) and may stamp the other member's shard. Expected behaviour asserted.
-// RED on master 93d699ce62 and on the #19034 branch (runner, 2026-11-10):
-// static-only picks ifindex 13, the decision uses ifindex 12, the entry
-// stamps shard 37 instead of 55, and it stays valid after the live member's
-// MAC is replaced or deleted. Ignored until #19078 lands.
+// member and stamps its outer L3 egress ifindex onto
+// `ForwardingResolution::outer_egress_ifindex`; both the seed
+// (`flow_cache_seed.rs`) and `FlowCacheEntry::from_forward_decision`
+// (`flow_cache.rs`) read that recorded ifindex via `outer_neighbor_ifindex`
+// without re-resolving. Before #19078 both sites re-resolved STATIC-ONLY,
+// stamped the other member's shard, and failed to evict on MAC replacement or
+// DELNEIGH of the member the decision actually used.
 fn n1_ecmp_tunnel_probe() -> (
     ForwardingState,
     Arc<crate::afxdp::sharded_neighbor::ShardedNeighborMap>,
@@ -4352,6 +4357,10 @@ fn n1_ecmp_tunnel_probe() -> (
     assert_eq!(live.disposition, ForwardingDisposition::ForwardCandidate, "premise: the tunnel forwards");
     assert_eq!(live.neighbor_mac, Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]), "premise: via the live member's MAC");
     assert_eq!(
+        live.outer_egress_ifindex, live_member,
+        "#19078: live tunnel resolution must record the selected outer egress ifindex"
+    );
+    assert_eq!(
         crate::afxdp::forwarding::resolve_tunnel_outer(&forwarding, Some(&dynamic), 1, 0)
             .unwrap()
             .resolution
@@ -4374,6 +4383,11 @@ fn n1_ecmp_tunnel_probe() -> (
         crate::afxdp::forwarding::outer_neighbor_ifindex(&forwarding, None, &decision.resolution),
         nh,
     );
+    assert_eq!(
+        seed_key,
+        (live_member, nh),
+        "#19078: seed epoch stamp must key the live outer ECMP member, not static-only"
+    );
     let epoch = dynamic.snapshot_shard_epochs().epoch_for(&seed_key);
     let rg_epochs = default_rg_epochs();
     let entry = FlowCacheEntry::from_forward_decision(
@@ -4393,12 +4407,21 @@ fn n1_ecmp_tunnel_probe() -> (
         epoch,
     )
     .expect("premise: the tunnel decision is cacheable");
+    assert_eq!(
+        entry.neighbor_shard,
+        ShardedNeighborMap::shard_index(&(live_member, nh)) as u16,
+        "#19078: flow-cache entry must stamp the live outer ECMP member's shard"
+    );
+    assert_ne!(
+        entry.neighbor_shard,
+        ShardedNeighborMap::shard_index(&(static_pick, nh)) as u16,
+        "#19078: flow-cache entry must not stamp the static-only ECMP member's shard"
+    );
     assert!(!entry.neighbor_mac_epoch_stale(&dynamic), "premise: a fresh entry is not stale");
     (forwarding, dynamic, entry, (static_pick, nh), (live_member, nh))
 }
 
 #[test]
-#[ignore = "#19078: dynamic-only outer ECMP stamps the static-only member's shard"]
 fn n1_probe_replacing_the_live_outer_member_mac_evicts() {
     use crate::afxdp::types::NeighborEntry;
     let (_forwarding, dynamic, entry, static_key, live_key) = n1_ecmp_tunnel_probe();
@@ -4422,7 +4445,6 @@ fn n1_probe_replacing_the_live_outer_member_mac_evicts() {
 }
 
 #[test]
-#[ignore = "#19078: dynamic-only outer ECMP stamps the static-only member's shard"]
 fn n1_probe_deleting_the_live_outer_member_evicts() {
     let (_forwarding, dynamic, entry, _static_key, live_key) = n1_ecmp_tunnel_probe();
     assert!(dynamic.remove_if_present(&live_key), "premise: DELNEIGH removes the live member's row");
@@ -4434,5 +4456,117 @@ fn n1_probe_deleting_the_live_outer_member_evicts() {
     assert!(
         entry.neighbor_mac_epoch_stale(&dynamic),
         "withdrawing the outer member the decision used must evict the entry"
+    );
+}
+
+/// #19078: re-resolving with `Some(dynamic_neighbors)` at seed time is NOT
+/// sufficient either: if a concurrent neighbor change withdraws the member
+/// the live resolution selected and makes the OTHER ECMP member live between
+/// resolve and seed, a live re-resolve would stamp the other member's shard
+/// and miss the withdrawal. Because `outer_egress_ifindex` records the
+/// originally selected member without re-resolving, both the pre-resolve epoch
+/// and `neighbor_shard` still name the withdrawn member and the entry is
+/// immediately stale.
+#[test]
+fn n1_probe_concurrent_outer_ecmp_switch_stamps_selected_member_19078() {
+    use crate::afxdp::sharded_neighbor::ShardedNeighborMap;
+    use crate::afxdp::types::NeighborEntry;
+    let nh: IpAddr = "fe80::1".parse().unwrap();
+    let b_ifindex = (13..300)
+        .find(|i| {
+            *i != 362
+                && ShardedNeighborMap::shard_index(&(*i, nh))
+                    != ShardedNeighborMap::shard_index(&(12, nh))
+        })
+        .unwrap();
+    let mut snapshot = crate::afxdp::test_fixtures::native_gre_snapshot(false);
+    let mut b_iface = snapshot.interfaces[0].clone();
+    b_iface.name = "reth0.81".to_string();
+    b_iface.linux_name = "ge-0-0-2.81".to_string();
+    b_iface.ifindex = b_ifindex;
+    b_iface.vlan_id = 81;
+    b_iface.addresses[0].address = "2001:559:8585:81::8/64".to_string();
+    snapshot.interfaces.push(b_iface);
+    let route = snapshot
+        .routes
+        .iter_mut()
+        .find(|route| route.table == "inet6.0")
+        .unwrap();
+    route.next_hops = vec!["fe80::1@reth0.80".to_string(), "fe80::1@reth0.81".to_string()];
+    let forwarding = crate::afxdp::forwarding_build::build_forwarding_state(&snapshot);
+
+    let static_pick = crate::afxdp::forwarding::resolve_tunnel_outer(&forwarding, None, 1, 0)
+        .expect("premise: static-only resolves")
+        .resolution
+        .egress_ifindex;
+    let live_member = if static_pick == 12 { b_ifindex } else { 12 };
+    let live_key = (live_member, nh);
+    let other_key = (static_pick, nh);
+    let dynamic = Arc::new(ShardedNeighborMap::new());
+    assert!(dynamic.insert_if_changed(live_key, NeighborEntry { mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55] }));
+
+    // 1. Pre-resolve epoch snapshot + live resolution pick `live_member`.
+    let pre_resolve_epochs = dynamic.snapshot_shard_epochs();
+    let live = crate::afxdp::forwarding::resolve_tunnel_forwarding_resolution(
+        &forwarding,
+        Some(&dynamic),
+        1,
+        0,
+    );
+    assert_eq!(live.outer_egress_ifindex, live_member);
+
+    // 2. Concurrent neighbor churn BEFORE seed/from_forward_decision:
+    //    `live_member` is withdrawn (bumping its shard) and `static_pick`
+    //    learns a neighbor so a live re-resolve would now choose `static_pick`.
+    assert!(dynamic.remove_if_present(&live_key));
+    assert!(dynamic.insert_if_changed(other_key, NeighborEntry { mac: [0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee] }));
+    assert_eq!(
+        crate::afxdp::forwarding::resolve_tunnel_outer(&forwarding, Some(&dynamic), 1, 0)
+            .unwrap()
+            .resolution
+            .egress_ifindex,
+        static_pick,
+        "premise: a live re-resolve after the churn now picks the other ECMP member"
+    );
+
+    // 3. Seed epoch & FlowCacheEntry must STILL key `live_member` (no re-resolve).
+    let (flow, meta, validation, mut decision, _direct, ha_state) = make_v4_round_trip_inputs();
+    decision.resolution = live;
+    let seed_ifindex = crate::afxdp::forwarding::outer_neighbor_ifindex(
+        &forwarding,
+        Some(&dynamic),
+        &decision.resolution,
+    );
+    assert_eq!(
+        seed_ifindex, live_member,
+        "#19078: outer_neighbor_ifindex must keep the selected member even after concurrent ECMP churn"
+    );
+    let epoch = pre_resolve_epochs.epoch_for(&(seed_ifindex, nh));
+    let rg_epochs = default_rg_epochs();
+    let entry = FlowCacheEntry::from_forward_decision(
+        &flow,
+        meta,
+        validation,
+        decision,
+        1,
+        Some(3),
+        Some(7),
+        None,
+        crate::filter::CachedFilterCounters::default(),
+        &forwarding,
+        &ha_state,
+        false,
+        &rg_epochs,
+        epoch,
+    )
+    .expect("premise: cacheable");
+    assert_eq!(
+        entry.neighbor_shard,
+        ShardedNeighborMap::shard_index(&live_key) as u16,
+        "#19078: neighbor_shard must match the originally selected member"
+    );
+    assert!(
+        entry.neighbor_mac_epoch_stale(&dynamic),
+        "#19078: withdrawal of the originally selected member must make the entry stale"
     );
 }

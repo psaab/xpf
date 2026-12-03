@@ -233,6 +233,7 @@ pub(in crate::afxdp) fn interface_nat_local_resolution(
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 })
         }
         IpAddr::V6(ip) => {
@@ -261,6 +262,7 @@ pub(in crate::afxdp) fn interface_nat_local_resolution(
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 })
         }
     }

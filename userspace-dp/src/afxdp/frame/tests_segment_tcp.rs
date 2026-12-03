@@ -84,6 +84,7 @@ fn segment_forwarded_tcp_frames_splits_ipv6_snat_payload_by_mtu() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -203,6 +204,7 @@ fn segment_forwarded_tcp_frames_repairs_ipv6_tcp_ports_when_metadata_disagrees()
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -308,6 +310,7 @@ fn segment_forwarded_tcp_frames_prefers_expected_ipv6_ports_over_wrong_live_port
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -416,6 +419,7 @@ fn segment_forwarded_tcp_frames_repairs_wrong_ipv6_frame_ports_from_expected_tup
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -798,6 +802,7 @@ fn segment_forwarded_tcp_frames_keeps_ipv4_tcp_ports_after_vlan_snat() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),
         ..NatDecision::default()
@@ -935,6 +940,7 @@ fn segment_forwarded_tcp_frames_honors_sub_1280_ipv4_egress_mtu_5159() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let mut forwarding = ForwardingState::default();
     forwarding.egress.insert(
@@ -1188,6 +1194,7 @@ fn segment_forwarded_tcp_frames_refuses_first_ipv4_fragment() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let mut forwarding = ForwardingState::default();
     forwarding.egress.insert(
@@ -1305,6 +1312,7 @@ fn segment_forwarded_tcp_frames_refuses_ipv6_fragment_header() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let mut forwarding = ForwardingState::default();
     forwarding.egress.insert(
@@ -1455,6 +1463,7 @@ fn seg5191_segments(frame: &[u8]) -> Vec<Vec<u8>> {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let mut forwarding = ForwardingState::default();
     forwarding.egress.insert(
@@ -1680,6 +1689,7 @@ fn segment_forwarded_tcp_frames_refuses_cross_frame_span_9900() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
