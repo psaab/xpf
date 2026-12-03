@@ -13,13 +13,17 @@ import (
 )
 
 // configMutationStatus maps a store mutation/commit error to the right gRPC
-// status code. A config-lock ownership violation (#5059,
-// configstore.ErrConfigLockedByOther) is PermissionDenied; every other error
-// (bad path, parse failure, read-only secondary, etc.) keeps the historical
-// InvalidArgument mapping so existing clients see no behavior change.
+// status code. A config-lock ownership refusal (#5059, #14990, #19071,
+// configstore.ErrConfigLockedByOther) is FailedPrecondition — matching
+// EnterConfigure's lock refusal and keeping codes.PermissionDenied strictly for
+// authorization denials so clients and tests can distinguish "you lack
+// permission" from "another session holds (or you do not hold) the config
+// lock". Every other error (bad path, parse failure, read-only secondary, etc.)
+// keeps the historical InvalidArgument mapping so existing clients see no
+// behavior change.
 func configMutationStatus(err error) error {
 	if errors.Is(err, configstore.ErrConfigLockedByOther) {
-		return status.Errorf(codes.PermissionDenied, "%v", err)
+		return status.Errorf(codes.FailedPrecondition, "%v", err)
 	}
 	if errors.Is(err, configstore.ErrCommitCheckBusy) {
 		return status.Errorf(codes.ResourceExhausted, "%v", err)
@@ -348,6 +352,9 @@ func (s *Server) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.CommitR
 	// edits are committed rather than silently dropped.
 	if s.store.ConfirmOnly() {
 		if err := s.store.ConfirmCommitPrincipalAs(sessionID, journalPrincipalForContext(s, ctx, sessionID)); err != nil {
+			if errors.Is(err, configstore.ErrConfigLockedByOther) {
+				return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+			}
 			return nil, status.Errorf(codes.Internal, "%v", err)
 		}
 		return &pb.CommitResponse{}, nil
@@ -420,12 +427,12 @@ func (s *Server) CommitConfirmed(ctx context.Context, req *pb.CommitConfirmedReq
 }
 
 func (s *Server) ConfirmCommit(ctx context.Context, _ *pb.ConfirmCommitRequest) (*pb.ConfirmCommitResponse, error) {
-	// #5059: only the config-lock holder may confirm (and cancel the auto-
-	// rollback of) the pending commit-confirmed.
+	// #5059, #19071: only the config-lock holder may confirm (and cancel the
+	// auto-rollback of) the pending commit-confirmed. Both a lock-holder
+	// refusal (ErrConfigLockedByOther) and a missing pending window are
+	// session/state preconditions (FailedPrecondition), never PermissionDenied
+	// (reserved for authorization denials).
 	if err := s.store.ConfirmCommitPrincipalAs(connSessionID(ctx), journalPrincipalForContext(s, ctx, connSessionID(ctx))); err != nil {
-		if errors.Is(err, configstore.ErrConfigLockedByOther) {
-			return nil, status.Errorf(codes.PermissionDenied, "%v", err)
-		}
 		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
 	}
 	return &pb.ConfirmCommitResponse{}, nil

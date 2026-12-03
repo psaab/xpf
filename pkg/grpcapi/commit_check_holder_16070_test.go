@@ -11,13 +11,13 @@ import (
 )
 
 // #16070, gRPC half: CommitCheck must deny a non-holder connection with
-// PermissionDenied before it can obtain compile diagnostics about the
-// holder's staged candidate, admit the holder, and map the compile
-// admission refusal to ResourceExhausted.
+// FailedPrecondition (#19071 — distinct from authz PermissionDenied) before it
+// can obtain compile diagnostics about the holder's staged candidate, admit the
+// holder, and map the compile admission refusal to ResourceExhausted.
 //
 // FAIL-ON-REVERT: revert CommitCheck to s.store.CommitCheck() and the
 // non-holder case returns the holder's compile result instead of
-// PermissionDenied. Drop the ErrCommitCheckBusy arm from
+// FailedPrecondition. Drop the ErrCommitCheckBusy arm from
 // configMutationStatus and the busy case maps to InvalidArgument.
 
 func TestGRPCCommitCheckHolderGate_16070(t *testing.T) {
@@ -31,12 +31,12 @@ func TestGRPCCommitCheckHolderGate_16070(t *testing.T) {
 		t.Fatalf("CommitCheck(holder) = %v, want nil", err)
 	}
 
-	// Non-holder (a different connection): denied, no diagnostics.
+	// Non-holder (a different connection): refused FailedPrecondition, no diagnostics.
 	otherCtx := clientCtx(16071)
 	if _, err := s.CommitCheck(otherCtx, &pb.CommitCheckRequest{}); err == nil {
-		t.Fatal("CommitCheck(non-holder) succeeded, want PermissionDenied")
-	} else if st, ok := status.FromError(err); !ok || st.Code() != codes.PermissionDenied {
-		t.Fatalf("CommitCheck(non-holder) = %v, want PermissionDenied", err)
+		t.Fatal("CommitCheck(non-holder) succeeded, want FailedPrecondition")
+	} else if st, ok := status.FromError(err); !ok || st.Code() != codes.FailedPrecondition {
+		t.Fatalf("CommitCheck(non-holder) = %v, want FailedPrecondition", err)
 	}
 }
 
@@ -52,11 +52,11 @@ func TestGRPCCommitCheckBusyMapping_16070(t *testing.T) {
 	if st, ok := status.FromError(err); !ok || st.Code() != codes.ResourceExhausted {
 		t.Fatalf("configMutationStatus(ErrCommitCheckBusy) = %v, want ResourceExhausted", err)
 	}
-	// Holder sentinel stays PermissionDenied (no regression on the
-	// mapping this change extended).
+	// Holder sentinel maps to FailedPrecondition (#19071 — distinct from
+	// authz PermissionDenied).
 	err = configMutationStatus(configstore.ErrConfigLockedByOther)
-	if st, ok := status.FromError(err); !ok || st.Code() != codes.PermissionDenied {
-		t.Fatalf("configMutationStatus(ErrConfigLockedByOther) = %v, want PermissionDenied", err)
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.FailedPrecondition {
+		t.Fatalf("configMutationStatus(ErrConfigLockedByOther) = %v, want FailedPrecondition", err)
 	}
 
 	// End-to-end through the handler: a store whose candidate holds a
