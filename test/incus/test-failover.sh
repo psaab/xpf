@@ -1866,6 +1866,8 @@ failover_teardown() {
 	trap - EXIT INT TERM
 	set +e
 	failover_stop_main_iperf /tmp/iperf3-failover.pid "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" || true
+	failover_crash_probe_cleanup "${FAILOVER_CRASH_PROBE_PIDFILE:-}" "${FAILOVER_CRASH_PROBE_REMOTE:-}" \
+		"${FAILOVER_CRASH_PROBE_READY:-}" "${FAILOVER_CRASH_PROBE_NONCE:-}" || true
 	if [[ "${RG1_UDP_STARTED:-false}" == true ]]; then
 		ha_udp_probe_stop "$CLUSTER_LAN_HOST" "$RG1_UDP_REMOTE_DIR" || true
 		RG1_UDP_STARTED=false
@@ -1916,6 +1918,7 @@ for attempt in 1 2 3; do
 	failover_stop_main_iperf /tmp/iperf3-failover.pid "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" || true
 	sleep 1
 	iperf_start_seconds=$SECONDS
+	FAILOVER_LAN_CLOCK_START=$(failover_lan_clock_sample) || FAILOVER_LAN_CLOCK_START=""
 	failover_start_main_iperf "$IPERF_DURATION" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" \
 		/tmp/iperf3-failover.log /tmp/iperf3-failover.pid
 
@@ -2131,15 +2134,69 @@ info "Crashing fw0 (sysrq reboot — unclean shutdown, tests worst-case failover
 # iperf3_sum_parse.py looks for the aggregate's own stop inside that window
 # and anchors on it; with no stop there, or any reading missing, the cell
 # falls back to the integer anchor (judged at it and +/-1 s).
+# #19123 v4: start the LAN-host-only ICMP/MAC crash prober right before the
+# crash so fast takeovers without an aggregate stop get bounded [T_lo, T_hi]
+# strictly on the LAN host's own clock. Best effort: any launch/init failure
+# declines cleanly and falls back to the integer three-anchor cell unchanged.
+FAILOVER_CRASH_PROBE_NONCE=""
+FAILOVER_CRASH_PROBE_REMOTE=""
+FAILOVER_CRASH_PROBE_PIDFILE=""
+FAILOVER_CRASH_PROBE_READY=""
+FAILOVER_CRASH_PROBE_UDP_PORT=""
+LOCAL_CRASH_PROBE_LOG="${TMPDIR:-/var/worktrees/.cache/tmpdir}/iperf3-failover.$$.crash-probe.jsonl"
+rm -f "$LOCAL_CRASH_PROBE_LOG"
+if [[ -n "${FAILOVER_LAN_CLOCK_START:-}" && -n "${LAN_VIP4:-}" && -n "${LAN_HOST_IP:-}" ]]; then
+	read -r _probe_start_rt _probe_start_mono _probe_start_boot <<<"$FAILOVER_LAN_CLOCK_START"
+	if _probe_macs=$(failover_lan_reth_macs "${CLUSTER_CONF:-}" "$LAN_VIP4") &&
+		[[ -n "$_probe_start_rt" && -n "$_probe_start_mono" && -n "$_probe_start_boot" ]]; then
+		read -r _probe_fw0_mac _probe_fw1_mac <<<"$_probe_macs"
+		if FAILOVER_CRASH_PROBE_NONCE=$(failover_crash_probe_nonce) && [[ -n "$FAILOVER_CRASH_PROBE_NONCE" ]]; then
+			FAILOVER_CRASH_PROBE_REMOTE="/tmp/failover-crash-probe-$$-${FAILOVER_CRASH_PROBE_NONCE}.jsonl"
+			FAILOVER_CRASH_PROBE_PIDFILE="/tmp/failover-crash-probe-$$-${FAILOVER_CRASH_PROBE_NONCE}.pid"
+			FAILOVER_CRASH_PROBE_READY="/tmp/failover-crash-probe-$$-${FAILOVER_CRASH_PROBE_NONCE}.ready"
+			if failover_crash_probe_init "$FAILOVER_CRASH_PROBE_REMOTE" &&
+				FAILOVER_CRASH_PROBE_UDP_PORT=$(failover_crash_probe_start \
+					"$FAILOVER_CRASH_PROBE_REMOTE" "$FAILOVER_CRASH_PROBE_PIDFILE" \
+					"$FAILOVER_CRASH_PROBE_READY" "$FAILOVER_CRASH_PROBE_NONCE" \
+					"$LAN_VIP4" "$LAN_HOST_IP" "$_probe_fw0_mac" "$_probe_fw1_mac" \
+					"$_probe_start_rt" "$_probe_start_mono" "$_probe_start_boot" \
+					/tmp/iperf3-failover.log 30) &&
+				[[ "$FAILOVER_CRASH_PROBE_UDP_PORT" =~ ^[0-9]+$ ]]; then
+				sleep 0.5
+			else
+				failover_crash_probe_cleanup "$FAILOVER_CRASH_PROBE_PIDFILE" \
+					"$FAILOVER_CRASH_PROBE_REMOTE" "$FAILOVER_CRASH_PROBE_READY" \
+					"$FAILOVER_CRASH_PROBE_NONCE"
+				FAILOVER_CRASH_PROBE_UDP_PORT=""
+				FAILOVER_CRASH_PROBE_REMOTE=""
+				FAILOVER_CRASH_PROBE_PIDFILE=""
+				FAILOVER_CRASH_PROBE_READY=""
+			fi
+		fi
+	fi
+fi
+
 failover_client_clock=$(_failover_clock_offset "$CLUSTER_LAN_HOST" 3) || failover_client_clock=""
+# #19123 v4 Mitigation 1: when the LAN-host crash prober is active, send one
+# nonce-tagged UDP marker to the LAN host in program order immediately before
+# sysrq-b (if the marker arrives after T_hi, fw0 was still alive past T_hi and
+# the parser declines). Keep the #18692 epoch/sysrq/epoch_after bracket intact.
 failover_epoch=$(date +%s.%N)
 failover_at_seconds=$((SECONDS - iperf_start_seconds))
-{ timeout -k 5 10 incus exec "$FW0" -- bash -c 'echo b > /proc/sysrq-trigger' || true; } 2>/dev/null
+{ timeout -k 5 10 incus exec "$FW0" -- env PROBE_NONCE="${FAILOVER_CRASH_PROBE_NONCE:-}" PROBE_IP="${LAN_HOST_IP:-}" PROBE_PORT="${FAILOVER_CRASH_PROBE_UDP_PORT:-}" bash -c 'if [[ -n "$PROBE_NONCE" && -n "$PROBE_IP" && "$PROBE_PORT" =~ ^[0-9]+$ ]]; then python3 -I -c "import os,socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto((\"XPF19123-MARKER:\"+os.environ[\"PROBE_NONCE\"]).encode(),(os.environ[\"PROBE_IP\"],int(os.environ[\"PROBE_PORT\"]))); s.close(); time.sleep(0.001); fd=os.open(\"/proc/sysrq-trigger\",os.O_WRONLY); os.write(fd,b\"b\"); os.close(fd)" 2>/dev/null || printf "XPF19123-MARKER:%s" "$PROBE_NONCE" >"/dev/udp/$PROBE_IP/$PROBE_PORT" 2>/dev/null || true; fi; echo b > /proc/sysrq-trigger' || true; } 2>/dev/null
 failover_epoch_after=$(date +%s.%N)
 info "#18692 crash anchor: integer ${failover_at_seconds}s after iperf start; epochs ${failover_epoch}..${failover_epoch_after}; LAN-host clock offset/rtt ${failover_client_clock:-unread}"
 
 # Wait for fw1 to detect failure and become primary
 sleep 3
+if [[ "${FAILOVER_CRASH_PROBE_UDP_PORT:-}" =~ ^[0-9]+$ ]]; then
+	failover_crash_probe_stop "$FAILOVER_CRASH_PROBE_PIDFILE" "$FAILOVER_CRASH_PROBE_REMOTE" \
+		"$FAILOVER_CRASH_PROBE_READY" "$FAILOVER_CRASH_PROBE_NONCE" "$LOCAL_CRASH_PROBE_LOG"
+	FAILOVER_CRASH_PROBE_PIDFILE=""
+	FAILOVER_CRASH_PROBE_REMOTE=""
+	FAILOVER_CRASH_PROBE_READY=""
+	info "#19123 v4 crash prober: $({ wc -l <"$LOCAL_CRASH_PROBE_LOG"; } 2>/dev/null || echo 0) lines captured (nonce ${FAILOVER_CRASH_PROBE_NONCE:0:8}...)"
+fi
 if ha_target_reachability_cell "after crash takeover"; then :; else :; fi
 ha_external_sweep "crash takeover immediate"
 ha_recent_dead_streams_cell "crash takeover immediate"
@@ -2588,6 +2645,10 @@ ha_crash_resume_at() {
 			--client-clock-rtt "${failover_client_clock#* }"
 			--crash-epoch "${failover_epoch:-}" --crash-epoch-after "${failover_epoch_after:-}")
 	fi
+	if [[ -s "${LOCAL_CRASH_PROBE_LOG:-}" && -n "${FAILOVER_CRASH_PROBE_NONCE:-}" ]]; then
+		anchor_args+=(--crash-probe "$LOCAL_CRASH_PROBE_LOG"
+			--crash-probe-nonce "$FAILOVER_CRASH_PROBE_NONCE")
+	fi
 	if line=$(python3 "${SCRIPT_DIR}/iperf3_sum_parse.py" --print-crash-anchor \
 		--crash-at "$failover_at_seconds" "${anchor_args[@]}" <"$1" 2>/dev/null) &&
 		[[ "$line" =~ ^(-?[0-9]+(\.[0-9]+)?)[[:space:]]+([0-9]+(\.[0-9]+)?)([[:space:]]|$) ]]; then
@@ -3028,6 +3089,10 @@ if [[ "$iperf_gate_ok" == true ]]; then
 		fi
 	else
 		info "#18692: the LAN-host clock reading is missing; the stream cells use the integer anchors"
+	fi
+	if [[ -s "${LOCAL_CRASH_PROBE_LOG:-}" && -n "${FAILOVER_CRASH_PROBE_NONCE:-}" ]]; then
+		oracle_anchor_args+=(--crash-probe "$LOCAL_CRASH_PROBE_LOG"
+			--crash-probe-nonce "$FAILOVER_CRASH_PROBE_NONCE")
 	fi
 	if failover_oracles=$(python3 "${SCRIPT_DIR}/iperf3_sum_parse.py" \
 		--failover-check --json-stream --streams "$IPERF_STREAMS" \

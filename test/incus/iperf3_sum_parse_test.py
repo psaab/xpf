@@ -824,6 +824,7 @@ _PARSER_PATH = os.path.join(_HERE, "iperf3_sum_parse.py")
 # in which three streams resumed inside the interval after the crash, so the
 # AGGREGATE never emptied (8 % there) while five streams stopped together.
 _FAST = os.path.join(_HERE, "failover-crash-fast-takeover.jsonl")
+_FAST_UDP = os.path.join(_HERE, "failover-crash-fast-takeover-udp.jsonl")
 _FAST_EPOCHS = (1793540088.881948012, 1793540103.885568244, 0.005, 0.197)
 _INSIDE = os.path.join(_HERE, "failover-crash-straggler-2s91.jsonl")
 _OUTSIDE = os.path.join(_HERE, "failover-crash-straggler-4s05.jsonl")
@@ -1262,6 +1263,1045 @@ class PreciseCrashAnchorTests(unittest.TestCase):
             "        stop = None\n",
             lambda module: module.integer_stream_cell(self.outside, 54, 8, json_stream=True),
             "COST",
+        )
+
+
+def _synth_iperf_json(
+    start_ms=1794699657069,
+    duration=30,
+    start_sec=48,
+    crash_sec=58,
+    streams=(5, 7, 9, 11, 13, 15, 17, 19),
+    collapse_fraction=0.25,
+    held_streams=None,
+    flicker_streams=None,
+    pre_bps=3_500_000_000,
+):
+    """Synthesize a clean iperf3 JSON-stream log for #19123 v4 tests.
+
+    ``held_streams`` maps ``stream_id -> resume_start_sec`` (or ``None`` for dead).
+    ``flicker_streams`` maps ``stream_id -> (first_start_sec, drop_start_sec)``
+    where the stream carries data at ``first_start_sec`` then drops to 0 at
+    ``drop_start_sec``.
+    """
+    held_streams = held_streams or {}
+    flicker_streams = flicker_streams or {}
+    lines = [
+        json.dumps(
+            {
+                "event": "start",
+                "data": {
+                    "timestamp": {
+                        "timesecs": start_ms // 1000,
+                        "timemillisecs": start_ms,
+                    },
+                    "test_start": {"num_streams": len(streams), "interval": 1},
+                },
+            },
+            separators=(",", ":"),
+        )
+    ]
+    for sec in range(start_sec, start_sec + duration):
+        s_rows = []
+        for sid in streams:
+            bps = pre_bps
+            if sec == crash_sec:
+                bps = int(pre_bps * collapse_fraction)
+            if sid in held_streams:
+                resume_at = held_streams[sid]
+                if sec >= crash_sec + 1 and (resume_at is None or sec < resume_at):
+                    bps = 0
+            if sid in flicker_streams:
+                first_s, drop_s = flicker_streams[sid]
+                if sec >= crash_sec + 1:
+                    if sec < first_s or sec >= drop_s:
+                        bps = 0
+            s_rows.append(
+                {
+                    "socket": sid,
+                    "start": float(sec),
+                    "end": float(sec + 1),
+                    "seconds": 1.0,
+                    "bytes": bps // 8,
+                    "bits_per_second": float(bps),
+                }
+            )
+        total_bps = sum(r["bits_per_second"] for r in s_rows)
+        lines.append(
+            json.dumps(
+                {
+                    "event": "interval",
+                    "data": {
+                        "streams": s_rows,
+                        "sum": {
+                            "start": float(sec),
+                            "end": float(sec + 1),
+                            "seconds": 1.0,
+                            "bytes": int(total_bps // 8),
+                            "bits_per_second": float(total_bps),
+                        },
+                    },
+                },
+                separators=(",", ":"),
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _synth_prober_capture(
+    start_epoch,
+    *,
+    last_fw0_s=58.250,
+    first_unanswered_s=58.255,
+    rtt_s=0.001,
+    nonce="0123456789abcdef0123456789abcdef",
+    fw0_mac="02:bf:72:18:02:02",
+    fw1_mac="02:bf:72:18:02:03",
+    version=1,
+    initialized_empty=True,
+    clock_step_s=0.0,
+    send_step_s=0.0,
+    include_marker=True,
+    marker_offset_from_t_hi=-0.001,
+    transient_drop_seq=None,
+    fw1_takeover_offset_s=0.400,
+    tail_s=1.0,
+    include_fw0_replies=True,
+    include_post_sends=True,
+    include_arrivals=True,
+    startup_gap_s=0.0,
+    arrival_backward_s=0.0,
+    bad_send_nonce=None,
+    bad_reply_nonce=None,
+    bad_marker_nonce=None,
+    bad_arrival_nonce=None,
+    socket_errors=0,
+    boot_crash="boot-aaa",
+    truncated_tail=False,
+):
+    """Build a synthetic LAN-host ICMP/MAC prober JSONL capture."""
+    mono_base = 5000.0
+    boot_start = "boot-aaa"
+    recs = [
+        {
+            "type": "header",
+            "version": version,
+            "nonce": nonce,
+            "vip": "10.0.63.1",
+            "fw0_mac": fw0_mac,
+            "fw1_mac": fw1_mac,
+            "interval_ms": 5,
+            "initialized_empty": initialized_empty,
+            "capture_path": f"/tmp/failover-crash-probe-test-{nonce}.jsonl",
+        },
+        {
+            "type": "clock",
+            "stage": "start",
+            "rt": round(start_epoch, 6),
+            "mono": round(mono_base, 6),
+            "boot_id": boot_start,
+        },
+        {
+            "type": "clock",
+            "stage": "probe_start",
+            "rt": round(start_epoch + last_fw0_s - 0.5, 6),
+            "mono": round(mono_base + last_fw0_s - 0.5, 6),
+            "boot_id": boot_start,
+        },
+    ]
+    if include_arrivals:
+        arr_nonce = bad_arrival_nonce if bad_arrival_nonce is not None else nonce
+        arr_end = max(1.0, float(int(last_fw0_s) - 1))
+        recs.append(
+            {
+                "type": "interval_arrival",
+                "rt": round(start_epoch + startup_gap_s - arrival_backward_s + arr_end, 6),
+                "mono": round(mono_base + startup_gap_s - arrival_backward_s + arr_end, 6),
+                "end": arr_end,
+                "nonce": arr_nonce,
+            }
+        )
+
+    # Pre-crash sends (every 5 ms leading up to last_fw0_s).
+    seq = 0
+    for step_idx in range(20):
+        seq += 1
+        offset_s = last_fw0_s - (19 - step_idx) * 0.005
+        rt = start_epoch + offset_s + (send_step_s if step_idx == 10 else 0.0)
+        mono = mono_base + offset_s
+        s_nonce = bad_send_nonce if (bad_send_nonce is not None and step_idx == 5) else nonce
+        recs.append(
+            {
+                "type": "send",
+                "seq": seq,
+                "rt": round(rt, 6),
+                "rt_after": round(rt, 6),
+                "mono": round(mono, 6),
+                "mono_after": round(mono, 6),
+                "nonce": s_nonce,
+            }
+        )
+        if include_fw0_replies and seq != transient_drop_seq:
+            r_nonce = bad_reply_nonce if (bad_reply_nonce is not None and step_idx == 10) else nonce
+            recs.append(
+                {
+                    "type": "reply",
+                    "seq": seq,
+                    "rt": round(rt + rtt_s, 6),
+                    "mono": round(mono + rtt_s, 6),
+                    "src_mac": fw0_mac,
+                    "nonce": r_nonce,
+                }
+            )
+
+    if include_post_sends:
+        # First probe after which fw0 never answers again.
+        seq += 1
+        rt_u = start_epoch + first_unanswered_s + (clock_step_s if clock_step_s < 0 else 0.0)
+        mono_u = mono_base + first_unanswered_s
+        recs.append(
+            {
+                "type": "send",
+                "seq": seq,
+                "rt": round(rt_u, 6),
+                "rt_after": round(rt_u, 6),
+                "mono": round(mono_u, 6),
+                "mono_after": round(mono_u, 6),
+                "nonce": nonce,
+            }
+        )
+        # Follow-up probes through tail_s; fw1 starts answering after takeover.
+        n_tail = max(0, int(round(tail_s / 0.005)))
+        for j in range(1, n_tail + 1):
+            seq += 1
+            off = first_unanswered_s + j * 0.005
+            rt_j = start_epoch + off + (clock_step_s if clock_step_s < 0 else 0.0)
+            mono_j = mono_base + off
+            recs.append(
+                {
+                    "type": "send",
+                    "seq": seq,
+                    "rt": round(rt_j, 6),
+                    "rt_after": round(rt_j, 6),
+                    "mono": round(mono_j, 6),
+                    "mono_after": round(mono_j, 6),
+                    "nonce": nonce,
+                }
+            )
+            if fw1_takeover_offset_s is not None and j * 0.005 >= fw1_takeover_offset_s:
+                recs.append(
+                    {
+                        "type": "reply",
+                        "seq": seq,
+                        "rt": round(rt_j + rtt_s, 6),
+                        "mono": round(mono_j + rtt_s, 6),
+                        "src_mac": fw1_mac,
+                        "nonce": nonce,
+                    }
+                )
+
+    t_hi_rt = start_epoch + first_unanswered_s + (clock_step_s if clock_step_s < 0 else 0.0) + 2.0 * rtt_s
+    t_hi_mono = mono_base + first_unanswered_s + 2.0 * rtt_s
+    if include_marker and marker_offset_from_t_hi is not None:
+        m_nonce = bad_marker_nonce if bad_marker_nonce is not None else nonce
+        recs.append(
+            {
+                "type": "marker",
+                "rt": round(t_hi_rt + marker_offset_from_t_hi, 6),
+                "mono": round(t_hi_mono + marker_offset_from_t_hi, 6),
+                "nonce": m_nonce,
+            }
+        )
+
+    crash_off = first_unanswered_s + max(0.0, tail_s)
+    recs.append(
+        {
+            "type": "clock",
+            "stage": "crash",
+            "rt": round(start_epoch + crash_off + clock_step_s, 6),
+            "mono": round(mono_base + crash_off, 6),
+            "boot_id": boot_crash,
+            "socket_errors": socket_errors,
+        }
+    )
+    out = "\n".join(json.dumps(r, separators=(",", ":")) for r in recs) + "\n"
+    if truncated_tail:
+        out += '{"type":"send","seq":99999,"rt":179469'
+    return out
+
+
+class ProberBoundedCrashWindowTests(unittest.TestCase):
+    """#19123 Revisit Plan v4: LAN-host-only ICMP/MAC prober bounds, gates,
+    two-ended judging, and executable mutant-killing cells."""
+
+    NONCE = "0123456789abcdef0123456789abcdef"
+
+    def setUp(self):
+        import iperf3_sum_parse as module
+
+        self.module = module
+        self.fast_udp = _read(_FAST_UDP)
+        self.fast_udp_start = module.json_stream_start_epoch(self.fast_udp)
+        self.outside = _read(_OUTSIDE)
+        self.outside_start = module.json_stream_start_epoch(self.outside)
+
+    def assert_flips(self, anchor, replacement, judge, expected):
+        self.assertEqual(judge(self.module)[0], expected)
+        control = types.SimpleNamespace(**_mutant(anchor, anchor))
+        self.assertEqual(judge(control)[0], expected, "no-op control moved the row")
+        mutant = types.SimpleNamespace(**_mutant(anchor, replacement))
+        status, reason = judge(mutant)
+        self.assertNotEqual(status, expected, f"mutant did not flip the row: {reason}")
+
+    def run_cli_with_probe(self, text, probe_text, *, crash_at=58, nonce=NONCE, extra=()):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as fh:
+            if probe_text is not None:
+                fh.write(probe_text)
+            probe_path = fh.name
+        try:
+            cmd = [
+                sys.executable,
+                _PARSER_PATH,
+                "--failover-check",
+                "--json-stream",
+                "--streams",
+                "8",
+                "--min-throughput-gbps",
+                "1",
+                "--crash-at",
+                str(crash_at),
+                "--straggler-cost",
+                "--crash-probe",
+                probe_path,
+                *(() if nonce is None else ("--crash-probe-nonce", nonce)),
+                *extra,
+            ]
+            return subprocess.run(cmd, input=text, capture_output=True, text=True)
+        finally:
+            os.unlink(probe_path)
+
+    def test_real_fast_takeover_udp_void_becomes_bounded_pass(self):
+        # On master (no prober), the real #19034 UDP fast-takeover log VOIDs
+        # with the exact N-1 COST / N PASS / N+1 PASS signature.
+        status_master, msg_master = self.module.integer_three_anchor_cell(
+            self.fast_udp, 58, 8, json_stream=True
+        )
+        self.assertEqual(status_master, "VOID", msg_master)
+        self.assertIn("57s COST, 58s PASS, 59s PASS", msg_master)
+        self.assertIsNone(
+            self.module.resolve_anchor(
+                self.fast_udp, 58, before=None, after=None, offset=None, rtt=None, crash=True
+            )
+        )
+
+        # With the LAN-host prober capture around 58.250..58.257 s, both ends
+        # agree PASS, end-of-interval <= 3 s holds, and sustained coverage holds.
+        probe = _synth_prober_capture(
+            self.fast_udp_start,
+            last_fw0_s=58.250,
+            first_unanswered_s=58.255,
+            rtt_s=0.001,
+            nonce=self.NONCE,
+            marker_offset_from_t_hi=-0.001,
+        )
+        res = self.run_cli_with_probe(
+            self.fast_udp, probe, crash_at=58, extra=("--emit-metrics",)
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertTrue(lines[1].startswith("PASS all 8 pre-failover streams"), lines[1])
+        self.assertIn("judged at both ends: PASS at the earliest, PASS at the latest", lines[1])
+        metrics = dict(line[len("METRIC "):].split("=", 1) for line in lines[2:])
+        self.assertEqual(metrics["crash_anchor_precise"], "0")
+        self.assertEqual(metrics["crash_anchor_bounded"], "1")
+        self.assertEqual(metrics["prober_valid"], "1")
+        self.assertAlmostEqual(float(metrics["prober_t_lo"]), 58.250, delta=0.001)
+        self.assertAlmostEqual(float(metrics["prober_t_hi"]), 58.257, delta=0.001)
+        self.assertAlmostEqual(float(metrics["prober_width_s"]), 0.007, delta=0.001)
+        for v in metrics.values():
+            float(v)
+
+        # --print-crash-anchor prints "<T_lo> <width> bounded".
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as fh:
+            fh.write(probe)
+            probe_path = fh.name
+        try:
+            out = subprocess.run(
+                [
+                    sys.executable,
+                    _PARSER_PATH,
+                    "--print-crash-anchor",
+                    "--crash-at",
+                    "58",
+                    "--crash-probe",
+                    probe_path,
+                    "--crash-probe-nonce",
+                    self.NONCE,
+                ],
+                input=self.fast_udp,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(out, "58.250 0.007 bounded")
+        finally:
+            os.unlink(probe_path)
+
+    def test_precise_stop_is_unchanged_and_emits_observe_only_prober_metrics(self):
+        probe = _synth_prober_capture(
+            self.outside_start,
+            last_fw0_s=53.920,
+            first_unanswered_s=53.950,
+            rtt_s=0.002,
+            nonce=self.NONCE,
+            marker_offset_from_t_hi=-0.002,
+        )
+        res = self.run_cli_with_probe(
+            self.outside, probe, crash_at=54, extra=("--emit-metrics",)
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertTrue(lines[1].startswith("COST streams 11 resumed after failover"), lines[1])
+        metrics = dict(line[len("METRIC "):].split("=", 1) for line in lines[2:])
+        self.assertEqual(metrics["crash_anchor_precise"], "1")
+        self.assertEqual(metrics["crash_anchor_bounded"], "0")
+        self.assertEqual(metrics["prober_valid"], "1")
+        self.assertEqual(metrics["prober_stop_in_bounds"], "1")
+
+    def test_transient_pre_crash_drop_does_not_pull_t_hi_early(self):
+        # Seq 10 dropped while fw0 is alive; seq 11..20 still answered by fw0.
+        probe = _synth_prober_capture(
+            self.fast_udp_start,
+            last_fw0_s=58.250,
+            first_unanswered_s=58.255,
+            rtt_s=0.001,
+            nonce=self.NONCE,
+            transient_drop_seq=10,
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            self.fast_udp, probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNotNone(anchor, reason)
+        self.assertAlmostEqual(anchor.seconds, 58.250, delta=0.001)
+        self.assertAlmostEqual(anchor.latest, 58.257, delta=0.001)
+
+    def test_startup_gap_interval_arrival_shifts_t_lo_earlier_conservatively(self):
+        probe = _synth_prober_capture(
+            self.fast_udp_start,
+            last_fw0_s=58.250,
+            first_unanswered_s=58.255,
+            rtt_s=0.001,
+            nonce=self.NONCE,
+            startup_gap_s=0.250,
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            self.fast_udp, probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNotNone(anchor, reason)
+        self.assertAlmostEqual(anchor.seconds, 58.000, delta=0.001)
+        self.assertAlmostEqual(anchor.latest, 58.257, delta=0.001)
+
+    def test_bounded_cost_fail_void_disagreement_and_dead_stream_rows(self):
+        # COST: stream 11 held until 62 (resumes > 3 s after T_hi = 58.257).
+        cost_log = _with_stream_held(self.fast_udp, 11, 59.0, 62.0)
+        probe = _synth_prober_capture(
+            self.fast_udp_start,
+            last_fw0_s=58.250,
+            first_unanswered_s=58.255,
+            rtt_s=0.001,
+            nonce=self.NONCE,
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            cost_log, probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNotNone(anchor, reason)
+        status, msg = self.module.bounded_stream_cell(cost_log, anchor, 8)
+        self.assertEqual(status, "COST", msg)
+
+        # FAIL: stream 11 never resumes after crash.
+        dead_log = _with_stream_held(self.fast_udp, 11, 59.0, 1e9)
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            dead_log, probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNotNone(anchor, reason)
+        status, msg = self.module.bounded_stream_cell(dead_log, anchor, 8)
+        self.assertEqual(status, "FAIL", msg)
+
+        # VOID on disagreement between T_lo and T_hi: stream 11 resumes in
+        # [61.0, 62.0) with T_lo = 57.90, T_hi = 58.40 -> T_lo reads COST
+        # (61.0 - 57.90 = 3.10 > 3.0) while T_hi reads PASS (61.0 - 58.40 = 2.60 <= 3.0).
+        ambig_log = _synth_iperf_json(
+            start_ms=1794699657069,
+            crash_sec=58,
+            held_streams={11: 61},
+        )
+        ambig_probe = _synth_prober_capture(
+            1794699657.069,
+            last_fw0_s=57.900,
+            first_unanswered_s=58.396,
+            rtt_s=0.002,
+            nonce=self.NONCE,
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            ambig_log, ambig_probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNotNone(anchor, reason)
+        status, msg = self.module.bounded_stream_cell(ambig_log, anchor, 8)
+        self.assertEqual(status, "VOID", msg)
+        self.assertIn("COST at the earliest, PASS at the latest", msg)
+
+        # Dead stream with pre-crash bytes in [58.0, 59.0) where T_lo = 57.90
+        # and T_hi = 58.40: evidence MUST start only at T_hi (interval [59, 60)),
+        # so the dead stream stays FAIL (never reads PASS from [58, 59)!).
+        dead_pre_log = _synth_iperf_json(
+            start_ms=1794699657069,
+            crash_sec=58,
+            held_streams={11: None},
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            dead_pre_log, ambig_probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNotNone(anchor, reason)
+        status, msg = self.module.bounded_stream_cell(dead_pre_log, anchor, 8)
+        self.assertEqual(status, "FAIL", msg)
+
+    def test_all_decline_gates_fall_back_to_integer_cell_unchanged(self):
+        # 1. Missing / empty capture
+        self.assertIsNone(self.module.prober_bounded_anchor(self.fast_udp, None)[0])
+        self.assertIsNone(self.module.prober_bounded_anchor(self.fast_udp, "")[0])
+
+        # 2. Stale / unverified capture path (initialized_empty=False)
+        stale = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, initialized_empty=False
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            self.fast_udp, stale, expected_nonce=self.NONCE
+        )
+        self.assertIsNone(anchor)
+        self.assertIn("not verified empty", reason)
+
+        # 3. Nonce mismatch (header, send, reply)
+        wrong_hdr = _synth_prober_capture(
+            self.fast_udp_start, nonce="fedcba9876543210fedcba9876543210"
+        )
+        self.assertIsNone(
+            self.module.prober_bounded_anchor(
+                self.fast_udp, wrong_hdr, expected_nonce=self.NONCE
+            )[0]
+        )
+        wrong_send = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, bad_send_nonce="deadbeefdeadbeefdeadbeefdeadbeef"
+        )
+        self.assertIsNone(
+            self.module.prober_bounded_anchor(
+                self.fast_udp, wrong_send, expected_nonce=self.NONCE
+            )[0]
+        )
+        wrong_reply = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, bad_reply_nonce="deadbeefdeadbeefdeadbeefdeadbeef"
+        )
+        self.assertIsNone(
+            self.module.prober_bounded_anchor(
+                self.fast_udp, wrong_reply, expected_nonce=self.NONCE
+            )[0]
+        )
+
+        # 4. LAN host realtime - monotonic clock step > 1 ms
+        stepped = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, clock_step_s=0.002
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            self.fast_udp, stepped, expected_nonce=self.NONCE
+        )
+        self.assertIsNone(anchor)
+        self.assertIn("stepped", reason)
+        # Sub-1ms drift is accepted.
+        tiny_drift = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, clock_step_s=0.0005
+        )
+        self.assertIsNotNone(
+            self.module.prober_bounded_anchor(
+                self.fast_udp, tiny_drift, expected_nonce=self.NONCE
+            )[0]
+        )
+
+        # 5. Pre-sysrq UDP marker arrived AFTER T_hi
+        late_marker = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, marker_offset_from_t_hi=0.005
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            self.fast_udp, late_marker, expected_nonce=self.NONCE
+        )
+        self.assertIsNone(anchor)
+        self.assertIn("marker arrived", reason)
+
+        # 6. No >= 50% aggregate collapse inside [T_lo, T_hi + 1 s]
+        no_drop_log = _synth_iperf_json(
+            start_ms=1794699657069, crash_sec=58, collapse_fraction=0.75
+        )
+        probe = _synth_prober_capture(1794699657.069, nonce=self.NONCE)
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            no_drop_log, probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNone(anchor)
+        self.assertIn("50% aggregate collapse", reason)
+
+        # 7. Empty fw0 replies, no post-crash sends, short silence, missing fw1
+        # replies, missing arrivals, missing marker, bad marker/arrival nonce,
+        # socket_errors, boolean version, truncated JSONL tail, mid-capture
+        # send clock step, backward arrival > 3ms, boot mismatch, non-RETH or
+        # node1 fw0_mac, capture ending before T_hi.
+        for kwargs in (
+            {"include_fw0_replies": False},
+            {"include_post_sends": False},
+            {"tail_s": 0.02, "fw1_takeover_offset_s": 0.01},
+            {"fw1_takeover_offset_s": None},
+            {"include_arrivals": False},
+            {"include_marker": False},
+            {"bad_marker_nonce": "deadbeefdeadbeefdeadbeefdeadbeef"},
+            {"bad_arrival_nonce": "deadbeefdeadbeefdeadbeefdeadbeef"},
+            {"socket_errors": 1},
+            {"version": True},
+            {"truncated_tail": True},
+            {"send_step_s": 0.002},
+            {"arrival_backward_s": 0.010},
+            {"boot_crash": "boot-bbb"},
+            {"fw0_mac": "02:bf:72:18:02:03"},  # odd = node1, invalid for fw0
+            {"fw0_mac": "aa:bb:cc:dd:ee:ff"},  # non-RETH MAC
+            {"tail_s": 0.10, "fw1_takeover_offset_s": 0.05, "rtt_s": 0.15, "marker_offset_from_t_hi": -0.10},  # capture ends before T_hi
+        ):
+            bad_probe = _synth_prober_capture(self.fast_udp_start, nonce=self.NONCE, **kwargs)
+            self.assertIsNone(
+                self.module.prober_bounded_anchor(
+                    self.fast_udp, bad_probe, expected_nonce=self.NONCE
+                )[0],
+                f"expected decline for {kwargs}",
+            )
+
+        # 8. Cross-check against #18692 clock_window[0]: T_hi before dispatch declines.
+        good_probe = _synth_prober_capture(self.fast_udp_start, nonce=self.NONCE)
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            self.fast_udp, good_probe, expected_nonce=self.NONCE, clock_window_lo=59.0
+        )
+        self.assertIsNone(anchor)
+        self.assertIn("predates #18692 clock_window[0]", reason)
+
+        # 9. Backward 0.5 ms NTP slew: t_lo stays purely monotonic while t_hi
+        # widens by + clock_step so true T_hi is never pulled early.
+        slew_probe = _synth_prober_capture(
+            self.fast_udp_start,
+            last_fw0_s=58.250,
+            first_unanswered_s=58.255,
+            rtt_s=0.001,
+            nonce=self.NONCE,
+            clock_step_s=-0.0005,
+        )
+        anchor, reason, _ = self.module.prober_bounded_anchor(
+            self.fast_udp, slew_probe, expected_nonce=self.NONCE
+        )
+        self.assertIsNotNone(anchor, reason)
+        self.assertAlmostEqual(anchor.seconds, 58.250, delta=1e-6)
+        self.assertAlmostEqual(anchor.latest, 58.257, delta=1e-6)
+
+        # CLI decline falls back to integer three-anchor cell unchanged (VOID on fast_udp).
+        res = self.run_cli_with_probe(
+            self.fast_udp, stepped, crash_at=58, extra=("--emit-metrics",)
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertTrue(lines[1].startswith("VOID the integer failover anchor"), lines[1])
+        self.assertIn("METRIC prober_valid=0", lines)
+        self.assertIn("METRIC crash_anchor_bounded=0", lines)
+
+    # ── Explicit mutant-killing cells for EVERY gate ─────────────────────
+
+    def test_mutant_t_hi_only_judging_flips_ambiguous_row(self):
+        # Ambiguous row: T_lo reads COST (3.10 s), T_hi reads PASS (2.60 s) -> VOID.
+        ambig_log = _synth_iperf_json(
+            start_ms=1794699657069, crash_sec=58, held_streams={11: 61}
+        )
+        ambig_probe = _synth_prober_capture(
+            1794699657.069, last_fw0_s=57.900, first_unanswered_s=58.396, rtt_s=0.002, nonce=self.NONCE
+        )
+
+        def judge(module):
+            anchor, _, _ = module.prober_bounded_anchor(
+                ambig_log, ambig_probe, expected_nonce=self.NONCE
+            )
+            return module.bounded_stream_cell(ambig_log, anchor, 8)
+
+        # Mutant 1: judging at T_hi only turns ambiguous VOID into PASS.
+        self.assert_flips(
+            "    status_lo, message_lo = precise_stream_cell(\n"
+            "        text, earliest, expected_streams, json_stream=True, event_label=event_label\n"
+            "    )\n",
+            "    return precise_stream_cell(\n"
+            "        text, latest, expected_streams, json_stream=True, event_label=event_label\n"
+            "    )\n",
+            judge,
+            "VOID",
+        )
+
+        # Mutant 2: dropping the status_lo != status_hi disagreement guard flips
+        # a FAIL/COST straddle row (VOID -> FAIL).
+        fail_cost_log = _synth_iperf_json(
+            start_ms=1794699657069, crash_sec=58, held_streams={11: 68}
+        )
+
+        def judge_fc(module):
+            anchor, _, _ = module.prober_bounded_anchor(
+                fail_cost_log, ambig_probe, expected_nonce=self.NONCE
+            )
+            return module.bounded_stream_cell(fail_cost_log, anchor, 8)
+
+        self.assert_flips(
+            "    if status_lo != status_hi:\n",
+            "    if False:\n",
+            judge_fc,
+            "VOID",
+        )
+
+    def test_mutant_evidence_from_t_lo_flips_dead_stream_row(self):
+        # Dead stream 11 has pre-crash bytes in [58.0, 59.0) where T_lo = 57.90
+        # and T_hi = 58.40. Accepting resume evidence from T_lo turns FAIL into PASS/VOID!
+        dead_log = _synth_iperf_json(
+            start_ms=1794699657069, crash_sec=58, held_streams={11: None}
+        )
+        probe = _synth_prober_capture(
+            1794699657.069, last_fw0_s=57.900, first_unanswered_s=58.396, rtt_s=0.002, nonce=self.NONCE
+        )
+
+        def judge(module):
+            anchor, _, _ = module.prober_bounded_anchor(
+                dead_log, probe, expected_nonce=self.NONCE
+            )
+            return module.bounded_stream_cell(dead_log, anchor, 8)
+
+        self.assert_flips(
+            "    earliest = EventAnchor(anchor.seconds, anchor.uncertainty, anchor.source)\n",
+            "    earliest = EventAnchor(anchor.seconds, 0.0, anchor.source)\n",
+            judge,
+            "FAIL",
+        )
+
+    def test_mutant_missing_clock_step_check_flips_stepped_capture(self):
+        stepped = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, clock_step_s=0.005
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, stepped, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if clock_step > _PROBER_MAX_CLOCK_STEP_S:\n",
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_missing_nonce_check_flips_mismatched_capture(self):
+        wrong_hdr = _synth_prober_capture(
+            self.fast_udp_start, nonce="fedcba9876543210fedcba9876543210"
+        )
+
+        def judge_hdr(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, wrong_hdr, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if expected_nonce is not None and nonce != expected_nonce:\n",
+            "    if False:\n",
+            judge_hdr,
+            "declined",
+        )
+
+        wrong_reply = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, bad_reply_nonce="deadbeefdeadbeefdeadbeefdeadbeef"
+        )
+
+        def judge_reply(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, wrong_reply, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            '            if not isinstance(rec_nonce, str) or rec_nonce != header.get("nonce"):\n'
+            '                return None, f"prober reply record at line {lineno} missing or mismatched nonce", None\n',
+            "            if False:\n"
+            '                return None, f"prober reply record at line {lineno} missing or mismatched nonce", None\n',
+            judge_reply,
+            "declined",
+        )
+
+    def test_mutant_ignored_pre_sysrq_udp_marker_flips_late_marker_capture(self):
+        late_marker = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, marker_offset_from_t_hi=0.050
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, late_marker, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    for marker in markers:\n",
+            "    for marker in ():\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_missing_aggregate_collapse_gate_flips_no_collapse_capture(self):
+        no_drop_log = _synth_iperf_json(
+            start_ms=1794699657069, crash_sec=58, collapse_fraction=0.75
+        )
+        probe = _synth_prober_capture(1794699657.069, nonce=self.NONCE)
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                no_drop_log, probe, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    collapsed, collapse_reason = _has_aggregate_collapse(text, t_lo, t_hi)\n",
+            '    collapsed, collapse_reason = True, "ok"\n',
+            judge,
+            "declined",
+        )
+
+    def test_mutant_stale_capture_path_gate_flips_uninitialized_capture(self):
+        stale = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, initialized_empty=False
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, stale, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            '    if header.get("initialized_empty") is not True:\n',
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_end_of_interval_check_flips_straddling_pass_row(self):
+        # Stream 11 resumes in [61.0, 62.0) with T_lo = 58.60, T_hi = 58.61:
+        # in-interval read is 61.0 (2.40 s <= 3.0 s) at both ends, but interval
+        # ends at 62.0 (3.40 s > 3.0 s), so end-of-interval check MUST VOID.
+        straddle_log = _synth_iperf_json(
+            start_ms=1794699657069, crash_sec=58, held_streams={11: 61}
+        )
+        probe = _synth_prober_capture(
+            1794699657.069, last_fw0_s=58.600, first_unanswered_s=58.605, rtt_s=0.001, nonce=self.NONCE
+        )
+
+        def judge(module):
+            anchor, _, _ = module.prober_bounded_anchor(
+                straddle_log, probe, expected_nonce=self.NONCE
+            )
+            return module.bounded_stream_cell(straddle_log, anchor, 8)
+
+        self.assert_flips(
+            "            if first is None or first[1] - anchor.seconds > line\n",
+            "            if False\n",
+            judge,
+            "VOID",
+        )
+
+    def test_mutant_sustained_coverage_check_flips_flicker_stream_row(self):
+        # Stream 11 sends in [59.0, 60.0) then drops back to 0 at 61.0 (within 3 s).
+        flicker_log = _synth_iperf_json(
+            start_ms=1794699657069, crash_sec=58, flicker_streams={11: (59, 61)}
+        )
+        probe = _synth_prober_capture(
+            1794699657.069, last_fw0_s=58.250, first_unanswered_s=58.255, rtt_s=0.001, nonce=self.NONCE
+        )
+
+        def judge(module):
+            anchor, _, _ = module.prober_bounded_anchor(
+                flicker_log, probe, expected_nonce=self.NONCE
+            )
+            return module.bounded_stream_cell(flicker_log, anchor, 8)
+
+        self.assert_flips(
+            "        uncovered = _uncovered_resumes(rows, firsts)\n",
+            "        uncovered = []\n",
+            judge,
+            "VOID",
+        )
+
+    def test_mutant_capture_end_before_t_hi_flips_truncated_capture(self):
+        truncated = _synth_prober_capture(
+            self.fast_udp_start,
+            nonce=self.NONCE,
+            tail_s=0.10,
+            fw1_takeover_offset_s=0.05,
+            rtt_s=0.15,
+            marker_offset_from_t_hi=-0.10,
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, truncated, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if capture_end_rt < t_hi_rt:\n",
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_empty_arrivals_gate_flips_missing_arrival_capture(self):
+        no_arr = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, include_arrivals=False
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, no_arr, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if not arrivals:\n"
+            '        return None, "prober capture missing interval_arrival records (cannot bound interval clock zero)", None\n',
+            "    if not arrivals:\n"
+            "        arrivals = [(start_epoch + 57.0, start_mono + 57.0, 57.0)]\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_missing_udp_marker_gate_flips_no_marker_capture(self):
+        no_marker = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, include_marker=False
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, no_marker, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if not markers:\n",
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_fw1_liveness_gate_flips_no_fw1_reply_capture(self):
+        no_fw1 = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, fw1_takeover_offset_s=None
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, no_fw1, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if fw1_reply_count < 1:\n",
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_post_crash_silence_gate_flips_short_silence_capture(self):
+        short_silence = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, tail_s=0.02, fw1_takeover_offset_s=0.01
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, short_silence, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if len(post_sends) < _PROBER_MIN_POST_SENDS:\n"
+            "        return None, (\n"
+            '            f"fewer than {_PROBER_MIN_POST_SENDS} post-crash unanswered probes "\n'
+            '            f"({len(post_sends)} observed)"\n'
+            "        ), None\n"
+            "\n"
+            "    last_fw0_send = sends[last_fw0_idx]\n"
+            "    first_unanswered = post_sends[0]\n"
+            "    if post_sends[-1].mono - first_unanswered.mono < _PROBER_MIN_SILENCE_S:\n",
+            "    last_fw0_send = sends[last_fw0_idx]\n"
+            "    first_unanswered = post_sends[0]\n"
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_socket_errors_gate_flips_error_capture(self):
+        errored = _synth_prober_capture(
+            self.fast_udp_start, nonce=self.NONCE, socket_errors=1
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, errored, expected_nonce=self.NONCE
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if socket_errors > 0:\n",
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_clock_window_lo_crosscheck_flips_early_t_hi_capture(self):
+        probe = _synth_prober_capture(self.fast_udp_start, nonce=self.NONCE)
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, probe, expected_nonce=self.NONCE, clock_window_lo=59.0
+            )
+            return ("declined" if anchor is None else "bounded"), reason
+
+        self.assert_flips(
+            "    if clock_window_lo is not None and t_hi < clock_window_lo - clock_step - 0.05:\n",
+            "    if False:\n",
+            judge,
+            "declined",
+        )
+
+    def test_mutant_t_hi_clock_step_widening_flips_backward_slew_bound(self):
+        slew_probe = _synth_prober_capture(
+            self.fast_udp_start,
+            last_fw0_s=58.250,
+            first_unanswered_s=58.255,
+            rtt_s=0.001,
+            nonce=self.NONCE,
+            clock_step_s=-0.0005,
+        )
+
+        def judge(module):
+            anchor, reason, _ = module.prober_bounded_anchor(
+                self.fast_udp, slew_probe, expected_nonce=self.NONCE
+            )
+            return ("safe" if anchor is not None and anchor.latest >= 58.257 - 1e-9 else "early"), reason
+
+        self.assert_flips(
+            "    t_hi = (t_hi_rt - start_epoch) + clock_step\n",
+            "    t_hi = t_hi_rt - start_epoch\n",
+            judge,
+            "safe",
         )
 
 
