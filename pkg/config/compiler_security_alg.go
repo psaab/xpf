@@ -29,31 +29,8 @@ func validateALGPackedTokens(node *Node, parent *schemaNode) error {
 }
 
 func validateALGBody16814(proto string, tail []string, children []*Node, schema *schemaNode) error {
-	owned, err := validateALGTokens19190(proto, tail, schema)
-	if err != nil || owned {
-		return err // owned: the rest is an accepted-but-inert statement's body.
-	}
-	for _, child := range children {
-		if isApplyStatementKeyword(child.Name()) {
-			continue
-		}
-		statement := schema.children[child.Name()]
-		if statement == nil {
-			return fmt.Errorf("unknown configuration keyword %q under ALG %q", child.Name(), proto)
-		}
-		// #19190: a flag's or valued statement's own line (the flat-set
-		// shape nests the rest of the line under it) is validated like a
-		// packed tail: after its arity, tokens are class-level again.
-		if statement.closedWorldOpaque && algInertArity19190(child.Name()) >= 0 {
-			if _, err := validateALGTokens19190(proto, flattenALGNode19190(child), schema); err != nil {
-				return err
-			}
-		}
-		if child.Name() == "disable" && (len(child.Keys) != 1 || len(child.Children) != 0) {
-			return fmt.Errorf("ALG %q disable does not take arguments or children", proto)
-		}
-	}
-	return nil
+	v := algBodyVisit19190{proto: proto, schema: schema, strict: true}
+	return walkALGBody19190(tail, children, 0, len(tail) == 0, &v)
 }
 
 // algInertArity19190 is an inert statement's value arity: 0 for a bodiless
@@ -69,100 +46,87 @@ func algInertArity19190(statement string) int {
 	return -1
 }
 
-// algScanTokens19190 walks one ALG class line. It reports whether a
-// class-level `disable` occurs, and whether an inert statement OWNS the rest
-// (then any later tokens and children are that statement's body). A flag owns
-// no following token and a valued statement owns exactly its value, so a
-// `disable` after either is the class's (#19190). Unknown tokens keep the old
-// tolerant-load scan; strict admission rejects them before compilation.
-func algScanTokens19190(tokens []string, schema *schemaNode) (disable, owned bool) {
-	for i := 0; i < len(tokens); i++ {
-		token := tokens[i]
-		if token == "disable" {
-			return true, false
-		}
-		statement := schema.children[token]
-		if statement == nil || !statement.closedWorldOpaque {
-			continue
-		}
-		arity := algInertArity19190(token)
-		if arity < 0 {
-			return false, true
-		}
-		i += algValueTokens19190(tokens, i, arity)
-	}
-	return false, false
+type algBodyVisit19190 struct {
+	proto   string
+	schema  *schemaNode
+	strict  bool
+	disable bool
+	onInert func(keyword string)
 }
 
-// algValueTokens19190 is how many tokens after tokens[i] its statement owns:
-// its arity, except that a literal `disable` is never a value. No Junos
-// valued ALG statement takes `disable` as its value, so `doctoring disable`
-// is a doctoring with its value omitted followed by the class's disable.
-func algValueTokens19190(tokens []string, i, arity int) int {
-	n := 0
-	for n < arity && i+1+n < len(tokens) && tokens[i+1+n] != "disable" {
-		n++
-	}
-	return n
-}
-
-// validateALGTokens19190 is algScanTokens19190 for strict admission: after a
-// flag, or a valued statement's value, a token must be class-level again.
-func validateALGTokens19190(proto string, tokens []string, schema *schemaNode) (owned bool, err error) {
-	for i := 0; i < len(tokens); i++ {
-		token := tokens[i]
-		if token == "disable" {
-			continue
-		}
-		if statement := schema.children[token]; statement != nil && statement.closedWorldOpaque {
-			arity := algInertArity19190(token)
-			if arity < 0 {
-				return true, nil
+// walkALGTokens19190 walks one token slice of an ALG class body starting with
+// `pending` remaining value slots from a preceding valued inert statement.
+// It enforces one unified ownership rule for strict validation, disable
+// detection, and inert advisory recording (#19190):
+//   - a valued statement consumes its value tokens, except a literal `disable`
+//     is never consumed as a value (no Junos valued ALG statement takes it);
+//   - a container (arity < 0) or an apply statement (`apply-groups`,
+//     `apply-groups-except`, `apply-macro`) owns the rest of its line and any
+//     children under the current node;
+//   - a bodiless flag (arity 0) or a valued statement after its value leaves
+//     subsequent tokens and child branches at class level.
+//
+// In lenient (non-strict) mode, unknown tokens are skipped so legacy tolerant
+// loads still honor a trailing `disable` (#16814).
+func walkALGTokens19190(tokens []string, pending int, v *algBodyVisit19190) (nextPending int, owned bool, err error) {
+	for _, token := range tokens {
+		if pending > 0 {
+			if token != "disable" {
+				pending--
+				continue
 			}
-			i += algValueTokens19190(tokens, i, arity)
+			pending = 0
+		}
+		if token == "disable" {
+			v.disable = true
 			continue
 		}
 		if isApplyStatementKeyword(token) {
-			return true, nil
+			return 0, true, nil
 		}
-		return false, fmt.Errorf("unknown configuration keyword %q under ALG %q", token, proto)
+		if v.schema != nil {
+			if statement := v.schema.children[token]; statement != nil && statement.closedWorldOpaque {
+				if v.onInert != nil {
+					v.onInert(token)
+				}
+				arity := algInertArity19190(token)
+				if arity < 0 {
+					return 0, true, nil
+				}
+				pending = arity
+				continue
+			}
+		}
+		if v.strict {
+			return 0, false, fmt.Errorf("unknown configuration keyword %q under ALG %q", token, v.proto)
+		}
 	}
-	return false, nil
+	return pending, false, nil
 }
 
-// flattenALGNode19190 is a node's own tokens followed by its descendants',
-// depth first: the flat-set shape of one packed line nests each remaining
-// token under the previous statement.
-func flattenALGNode19190(n *Node) []string {
-	tokens := append([]string(nil), n.Keys...)
-	for _, child := range n.Children {
-		tokens = append(tokens, flattenALGNode19190(child)...)
-	}
-	return tokens
-}
-
-// algPackedDisable reads class-level disable flags: from the packed tail,
-// from a `disable` child, and from the rest of a flag's or valued
-// statement's line (#19190). An inert statement that owns the rest of its
-// line (a container) also owns its children, as #16814 designed.
-func algPackedDisable(tail []string, children []*Node, schema *schemaNode) bool {
-	disable, owned := algScanTokens19190(tail, schema)
-	if disable || owned {
-		return disable
+// walkALGBody19190 walks an ALG node's own tokens followed by each child
+// branch independently. Walking per child branch (rather than flattening all
+// siblings together) preserves branch isolation for repeated `set` values and
+// sibling statements under a shared flat-set head, while still supporting
+// mixed packed+braced forms (`alg dns maximum-message-length { 1024; }`,
+// `alg ftp allow-mismatch-ip-address { disable; ftps-extension; }`) (#19190).
+func walkALGBody19190(tokens []string, children []*Node, pending int, directProtoChildren bool, v *algBodyVisit19190) error {
+	nextPending, owned, err := walkALGTokens19190(tokens, pending, v)
+	if err != nil || owned {
+		return err
 	}
 	for _, child := range children {
-		if child.Name() == "disable" {
-			return true
-		}
-		statement := schema.children[child.Name()]
-		if statement == nil || !statement.closedWorldOpaque || algInertArity19190(child.Name()) < 0 {
+		if child == nil {
 			continue
 		}
-		if d, _ := algScanTokens19190(flattenALGNode19190(child), schema); d {
-			return true
+		if v.strict && child.Name() == "disable" && ((directProtoChildren && len(child.Keys) != 1) || len(child.Children) != 0) {
+			return fmt.Errorf("ALG %q disable does not take arguments or children", v.proto)
+		}
+		if err := walkALGBody19190(child.Keys, child.Children, nextPending, false, v); err != nil {
+			return err
 		}
 	}
-	return false
+	return nil
 }
 
 func compileALG(node *Node, sec *SecurityConfig) error {
@@ -193,45 +157,13 @@ func compileALGProto16814(proto string, tail []string, children []*Node, alg *AL
 		alg.UnsupportedProtos = append(alg.UnsupportedProtos, proto)
 		return
 	}
-	schema := schemaForPath("security", "alg", proto)
-	*control = *control || algPackedDisable(tail, children, schema)
-	record := func(keyword string) {
-		if statement := schema.children[keyword]; statement != nil && statement.closedWorldOpaque {
+	v := algBodyVisit19190{
+		proto:  proto,
+		schema: schemaForPath("security", "alg", proto),
+		onInert: func(keyword string) {
 			alg.InertSubstatements = append(alg.InertSubstatements, proto+" "+keyword)
-		}
+		},
 	}
-	packedStatement := false
-	for _, token := range tail {
-		if token == "disable" {
-			continue
-		}
-		packedStatement = true
-		record(token)
-	}
-	if packedStatement {
-		return // Children belong to the packed statement, not the class.
-	}
-	for _, child := range children {
-		record(child.Name())
-		// #19190: the flat-set shape nests the rest of a packed line under
-		// the first statement. After a flag or a valued statement's value
-		// the line is class-level again, so later inert statements on it
-		// are the class's too (until a container claims the rest).
-		if statement := schema.children[child.Name()]; statement != nil && statement.closedWorldOpaque && algInertArity19190(child.Name()) >= 0 {
-			line := flattenALGNode19190(child)
-			for i := 1 + algValueTokens19190(line, 0, algInertArity19190(child.Name())); i < len(line); i++ {
-				token := line[i]
-				st := schema.children[token]
-				if st == nil || !st.closedWorldOpaque {
-					continue
-				}
-				record(token)
-				arity := algInertArity19190(token)
-				if arity < 0 {
-					break
-				}
-				i += algValueTokens19190(line, i, arity)
-			}
-		}
-	}
+	_ = walkALGBody19190(tail, children, 0, len(tail) == 0, &v)
+	*control = *control || v.disable
 }
