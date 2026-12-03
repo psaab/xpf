@@ -196,16 +196,31 @@ impl SessionTable {
         }
         let forward_key = reverse_session_key(&record.key, reverse.decision.nat);
         let reverse_split = reverse.handshake_split_across_workers();
-        let Some(forward) = self.entry_by_key_quiet(&forward_key) else {
-            return;
+        let reverse_session_id = reverse.session_id;
+        let same_key = forward_key == record.key;
+        let session_id = match self.entry_by_key_quiet(&forward_key) {
+            Some(forward) => {
+                if forward.metadata.is_reverse
+                    || forward.session_id == 0
+                    || !(reverse_split || forward.handshake_split_across_workers())
+                {
+                    return;
+                }
+                forward.session_id
+            }
+            None => {
+                // #18530: on split-RSS flows, Worker B may materialize the
+                // reverse half from `shared_sessions` on server SYN-ACK before
+                // draining Worker A's queued `UpsertSynced(forward)` command.
+                // Reverse companions carry the forward incarnation's full
+                // session id (#18718), so fall back to `reverse.session_id`
+                // and route `HandshakeRelay::Promoted` directly to Worker A.
+                if !reverse_split || reverse_session_id == 0 || same_key {
+                    return;
+                }
+                reverse_session_id
+            }
         };
-        if forward.metadata.is_reverse
-            || forward.session_id == 0
-            || !(reverse_split || forward.handshake_split_across_workers())
-        {
-            return;
-        }
-        let session_id = forward.session_id;
         let target_worker = self.same_node_author_worker(session_id);
         self.push_handshake_relay(HandshakeRelay {
             forward_key,

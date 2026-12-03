@@ -104,6 +104,42 @@ fn run_one_poll_with_conntrack_18530(
     meta: UserspaceDpMeta,
     now_ns: u64,
 ) -> (BatchCounters, DebugPollCounters) {
+    let empty_peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    run_one_poll_with_conntrack_and_peers_18530(
+        binding,
+        sessions,
+        forwarding,
+        ha_state,
+        shared_sessions,
+        shared_nat_sessions,
+        shared_forward_wire_sessions,
+        shared_owner_rg_indexes,
+        &empty_peers,
+        crate::afxdp::empty_worker_commands_by_id(),
+        0,
+        frame,
+        meta,
+        now_ns,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#18530 test harness with multi-worker queues")]
+fn run_one_poll_with_conntrack_and_peers_18530(
+    binding: &mut BindingWorker,
+    sessions: &mut SessionTable,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_commands_by_id: &WorkerCommandQueues,
+    worker_id: u32,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    now_ns: u64,
+) -> (BatchCounters, DebugPollCounters) {
     let meta_len = std::mem::size_of::<UserspaceDpMeta>();
     let frame_offset = 128;
     let meta_offset = frame_offset - meta_len;
@@ -138,7 +174,6 @@ fn run_one_poll_with_conntrack_18530(
     let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
     let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
     let last_resolution = Arc::new(Mutex::new(None));
-    let peer_worker_commands = Vec::new();
     let rg_epochs = std::array::from_fn(|_| AtomicU32::new(0));
     let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
     let worker_ctx = WorkerContext {
@@ -161,8 +196,8 @@ fn run_one_poll_with_conntrack_18530(
         local_tunnel_deliveries: &local_tunnel_deliveries,
         recent_exceptions: &recent_exceptions,
         last_resolution: &last_resolution,
-        peer_worker_commands: &peer_worker_commands,
-        worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+        peer_worker_commands,
+        worker_commands_by_id,
         rg_epochs: &rg_epochs,
         cold_path_sample_mask: 0xff,
     };
@@ -190,7 +225,7 @@ fn run_one_poll_with_conntrack_18530(
         now_ns,
         now_ns / 1_000_000_000,
         0,
-        0,
+        worker_id,
         crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
         -1,
         &worker_ctx,
@@ -1058,4 +1093,832 @@ fn reverse_only_snat_companion_progress_completes_once_without_clobber_18530() {
             .timeout_secs,
         established_secs
     );
+}
+
+fn drain_worker_commands_18530(
+    sessions: &mut SessionTable,
+    queue: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    worker_id: u32,
+) {
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
+    let mut scratch = VecDeque::new();
+    let _ = crate::afxdp::session_glue::apply_worker_commands(
+        queue,
+        sessions,
+        crate::afxdp::bpf_map::SteeringMap::unshared_for_test(-1),
+        crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD,
+        -1,
+        forwarding,
+        ha_state,
+        &dynamic_neighbors,
+        worker_id,
+        &mut scratch,
+    );
+}
+
+/// #18530 (split-RSS live race): reproduces the exact 5-step multi-worker race
+/// observed on `loss`:
+/// (1) Worker A installs `SYN` (`ForwardFlow`, `Opening`, 20s), publishes both
+///     halves to `shared_sessions`, and enqueues `UpsertSynced` to Worker B
+///     without Worker B draining yet;
+/// (2) Worker B (empty table) receives server `SYN-ACK`: shared-hit
+///     materializes `reverse` -> Owner replay promotes `reverse` to
+///     `HandshakePending` + `served_here` -> `note_tcp_seq_scaled` queues
+///     `HandshakeRelay::Promoted` targeted directly to Worker A via
+///     `reverse.session_id` fallback;
+/// (3) Worker B drains Worker A's queued `Opening` `UpsertSynced(forward)` +
+///     `UpsertSynced(reverse)`: companion monotonicity keeps BOTH halves at
+///     `HandshakePending`;
+/// (4) Worker A drains `HandshakeRelay::Promoted` and processes Packet 3 `ACK`:
+///     Worker A transitions to `Established (1800s)`, BPF conntrack restamps to
+///     `1800`, and `HandshakeRelay::Completed` is queued;
+/// (5) Worker B drains `HandshakeRelay::Completed`: BOTH halves on Worker B
+///     transition to `Established (1800s)`.
+#[test]
+fn split_rss_synack_materializes_before_upsert_drain_completes_handshake_18530() {
+    let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
+    crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
+
+    let mut forwarding = build_forwarding_state(&nat_snapshot());
+    forwarding.publish_epoch = 1;
+    let base_ns = monotonic_nanos();
+    let base_secs = base_ns / 1_000_000_000;
+    let ha_state: BTreeMap<i32, HAGroupRuntime> = [1, 2]
+        .into_iter()
+        .map(|rg| {
+            (
+                rg,
+                HAGroupRuntime {
+                    active: true,
+                    watchdog_timestamp: base_secs,
+                    lease: HAGroupRuntime::active_lease_until(base_secs, base_secs + 60),
+                },
+            )
+        })
+        .collect();
+
+    let mut lan_binding_a = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+    lan_binding_a.interface = Arc::<str>::from("reth1.0");
+    let mut wan_binding_b = BindingWorker::new_for_mirror_test(1, 1, 11, 0);
+    wan_binding_b.interface = Arc::<str>::from("reth0.80");
+
+    let mut sessions_a = SessionTable::new();
+    sessions_a.set_session_id_namespace(0, 0);
+    let mut sessions_b = SessionTable::new();
+    sessions_b.set_session_id_namespace(0, 1);
+
+    let queue_a = Arc::new(Mutex::new(VecDeque::new()));
+    let queue_b = Arc::new(Mutex::new(VecDeque::new()));
+    let queue_c = Arc::new(Mutex::new(VecDeque::new()));
+    let worker_queues = WorkerCommandQueues::new(BTreeMap::from([
+        (0u32, Arc::clone(&queue_a)),
+        (1u32, Arc::clone(&queue_b)),
+        (2u32, Arc::clone(&queue_c)),
+    ]));
+    let peers_of_a = vec![Arc::clone(&queue_b), Arc::clone(&queue_c)];
+    let peers_of_b = vec![Arc::clone(&queue_a), Arc::clone(&queue_c)];
+
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+
+    let opening_secs =
+        (crate::session::SessionTimeouts::default().tcp_opening_ns / 1_000_000_000) as u32;
+    let established_secs =
+        (crate::session::SessionTimeouts::default().tcp_established_ns / 1_000_000_000) as u32;
+    assert_eq!(opening_secs, 20);
+    assert_eq!(established_secs, 1800);
+
+    let client = Ipv4Addr::new(10, 0, 61, 102);
+    let server = Ipv4Addr::new(8, 8, 8, 8);
+    let client_port = 41870;
+    let server_port = 443;
+    let client_isn = 10_000u32;
+    let server_isn = 50_000u32;
+    let forward = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(client),
+        dst_ip: IpAddr::V4(server),
+        src_port: client_port,
+        dst_port: server_port,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+
+    // Step 1: Worker A receives SYN, installs forward+reverse Opening,
+    // publishes to shared_sessions, and enqueues UpsertSynced to Worker B
+    // (NOT drained by Worker B yet).
+    let syn = build_tcp_frame_v4_18530(
+        client,
+        server,
+        client_port,
+        server_port,
+        client_isn,
+        0,
+        TCP_FLAG_SYN,
+        TEST_LAN_MAC,
+        0,
+    );
+    let (syn_batch, syn_dbg) = run_one_poll_with_conntrack_and_peers_18530(
+        &mut lan_binding_a,
+        &mut sessions_a,
+        &forwarding,
+        &ha_state,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &peers_of_a,
+        &worker_queues,
+        0,
+        &syn,
+        txn_meta_v4(24, TCP_FLAG_SYN, syn.len() as u16),
+        base_ns,
+    );
+    assert_eq!(syn_dbg.rx, 1, "premise: Worker A received SYN");
+    assert_eq!(syn_batch.session_creates, 2, "premise: Worker A installed pair");
+    let (installed_fwd, _) = sessions_a
+        .probe_with_origin(&forward)
+        .expect("premise: forward installed on Worker A");
+    let forward_sid = sessions_a.session_id_for(&forward);
+    assert_ne!(forward_sid, 0, "premise: forward has a nonzero session id");
+    let reverse = crate::session::reverse_session_key(&forward, installed_fwd.decision.nat);
+    assert_eq!(
+        sessions_a.session_id_for(&reverse),
+        forward_sid,
+        "premise (#18718): reverse companion shares forward session id"
+    );
+    assert!(
+        shared_sessions.lock().unwrap().contains_key(&reverse),
+        "premise: SYN published reverse companion to shared_sessions"
+    );
+    assert!(
+        queue_b.lock().unwrap().len() >= 2,
+        "premise: Worker A enqueued Opening UpsertSynced(forward + reverse) to Worker B"
+    );
+    assert!(
+        sessions_b.probe_with_origin(&forward).is_none()
+            && sessions_b.probe_with_origin(&reverse).is_none(),
+        "premise: Worker B has not drained UpsertSynced yet"
+    );
+    assert_eq!(
+        crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+            .expect("premise: SYN published conntrack row")
+            .timeout_secs,
+        opening_secs
+    );
+
+    // Step 2: Worker B (still missing both halves locally) receives server
+    // SYN-ACK -> shared-hit materialize -> Owner replay -> note_tcp_seq_scaled.
+    let nat_ip = match installed_fwd.decision.nat.rewrite_src {
+        Some(IpAddr::V4(ip)) => ip,
+        other => panic!("premise: nat_snapshot applies SNAT, got {other:?}"),
+    };
+    let nat_port = installed_fwd
+        .decision
+        .nat
+        .rewrite_src_port
+        .unwrap_or(client_port);
+    let syn_ack_flags = TCP_FLAG_SYN | crate::tcp_flags::TCP_ACK;
+    let syn_ack = build_tcp_frame_v4_18530(
+        server,
+        nat_ip,
+        server_port,
+        nat_port,
+        server_isn,
+        client_isn + 1,
+        syn_ack_flags,
+        TEST_WAN_MAC_18530,
+        80,
+    );
+    let mut syn_ack_meta = txn_meta_v4(11, syn_ack_flags, syn_ack.len() as u16);
+    syn_ack_meta.ingress_vlan_id = 80;
+    syn_ack_meta.ingress_vlan_present = 1;
+    syn_ack_meta.l3_offset = 18;
+    syn_ack_meta.l4_offset = 38;
+    syn_ack_meta.payload_offset = 58;
+    let (synack_batch, synack_dbg) = run_one_poll_with_conntrack_and_peers_18530(
+        &mut wan_binding_b,
+        &mut sessions_b,
+        &forwarding,
+        &ha_state,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &peers_of_b,
+        &worker_queues,
+        1,
+        &syn_ack,
+        syn_ack_meta,
+        base_ns + 10_000_000,
+    );
+    assert_eq!(synack_dbg.rx, 1, "premise: Worker B received SYN-ACK");
+    assert_eq!(synack_batch.session_hits, 1, "premise: SYN-ACK hit shared_sessions");
+    assert!(
+        sessions_b.probe_with_origin(&forward).is_none(),
+        "premise: Worker B still has no local forward entry before command drain"
+    );
+    assert_eq!(
+        sessions_b.handshake_state_wire_for(&reverse),
+        crate::session::TcpHandshakeState::HandshakePending.to_wire(),
+        "#18530 part 1: Owner replay after materialize must promote reverse to HandshakePending"
+    );
+    assert!(
+        sessions_b.has_pending_handshake_relays(),
+        "#18530 part 2: Worker B must queue HandshakeRelay::Promoted via reverse.session_id fallback"
+    );
+    let mut relay_scratch = Vec::new();
+    crate::afxdp::session_glue::fan_out_handshake_relays(
+        &mut sessions_b,
+        &peers_of_b,
+        &worker_queues,
+        &mut relay_scratch,
+    );
+    {
+        let a_cmds = queue_a.lock().unwrap();
+        let promoted: Vec<_> = a_cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                WorkerCommand::HandshakeRelay(relay)
+                    if relay.stage == crate::session::HandshakeRelayStage::Promoted =>
+                {
+                    Some(relay)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            promoted.len(),
+            1,
+            "#18530 part 2: Worker A must receive exactly one Promoted relay"
+        );
+        assert_eq!(promoted[0].forward_key, forward);
+        assert_eq!(promoted[0].session_id, forward_sid);
+        assert_eq!(promoted[0].target_worker, Some(0));
+        assert_eq!(promoted[0].synack_ack, Some(client_isn + 1));
+        assert_eq!(promoted[0].server_ack_end, Some(server_isn + 1));
+    }
+    assert!(
+        !queue_c
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|cmd| matches!(cmd, WorkerCommand::HandshakeRelay(_))),
+        "#18530 part 2: targeted Promoted relay must go only to author Worker A, not Worker C"
+    );
+
+    // Step 3: Worker B now drains Worker A's queued Opening UpsertSynced
+    // (forward + reverse). Companion monotonicity must install forward at
+    // HandshakePending and keep reverse at HandshakePending.
+    drain_worker_commands_18530(
+        &mut sessions_b,
+        &queue_b,
+        &forwarding,
+        &ha_state,
+        1,
+    );
+    assert_eq!(
+        sessions_b.handshake_state_wire_for(&forward),
+        crate::session::TcpHandshakeState::HandshakePending.to_wire(),
+        "#18530 part 3: queued Opening UpsertSynced(forward) must inherit companion HandshakePending"
+    );
+    assert_eq!(
+        sessions_b.handshake_state_wire_for(&reverse),
+        crate::session::TcpHandshakeState::HandshakePending.to_wire(),
+        "#18530 part 3: queued Opening UpsertSynced(reverse) must keep HandshakePending"
+    );
+
+    // Step 4: Worker A drains HandshakeRelay::Promoted and processes Packet 3
+    // completing ACK -> Established (1800s), BPF conntrack -> 1800s, queues
+    // HandshakeRelay::Completed.
+    drain_worker_commands_18530(
+        &mut sessions_a,
+        &queue_a,
+        &forwarding,
+        &ha_state,
+        0,
+    );
+    assert_eq!(
+        sessions_a.handshake_state_wire_for(&forward),
+        crate::session::TcpHandshakeState::HandshakePending.to_wire(),
+        "step 4: Worker A advanced to HandshakePending from Promoted relay"
+    );
+    let ack = build_tcp_frame_v4_18530(
+        client,
+        server,
+        client_port,
+        server_port,
+        client_isn + 1,
+        server_isn + 1,
+        crate::tcp_flags::TCP_ACK,
+        TEST_LAN_MAC,
+        0,
+    );
+    let (ack_batch, ack_dbg) = run_one_poll_with_conntrack_and_peers_18530(
+        &mut lan_binding_a,
+        &mut sessions_a,
+        &forwarding,
+        &ha_state,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &peers_of_a,
+        &worker_queues,
+        0,
+        &ack,
+        txn_meta_v4(24, crate::tcp_flags::TCP_ACK, ack.len() as u16),
+        monotonic_nanos(),
+    );
+    assert_eq!(ack_dbg.rx, 1, "premise: Worker A received Packet 3 ACK");
+    assert_eq!(ack_batch.session_hits, 1);
+    assert_eq!(
+        sessions_a.handshake_state_wire_for(&forward),
+        crate::session::TcpHandshakeState::Established.to_wire(),
+        "step 4: Worker A forward transitioned to Established"
+    );
+    assert_eq!(
+        sessions_a.timeout_secs_for(&forward),
+        established_secs,
+        "step 4: Worker A forward moved to 1800s timeout"
+    );
+    assert_eq!(
+        crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+            .expect("conntrack row present after Packet 3 ACK")
+            .timeout_secs,
+        established_secs,
+        "step 4: BPF conntrack restamped immediately to 1800s"
+    );
+    assert!(
+        sessions_a.has_pending_handshake_relays(),
+        "step 4: Worker A queued HandshakeRelay::Completed"
+    );
+    crate::afxdp::session_glue::fan_out_handshake_relays(
+        &mut sessions_a,
+        &peers_of_a,
+        &worker_queues,
+        &mut relay_scratch,
+    );
+    assert!(
+        queue_b.lock().unwrap().iter().any(|cmd| matches!(
+            cmd,
+            WorkerCommand::HandshakeRelay(relay)
+                if relay.stage == crate::session::HandshakeRelayStage::Completed
+                    && relay.forward_key == forward
+                    && relay.session_id == forward_sid
+        )),
+        "step 4: Worker B received HandshakeRelay::Completed"
+    );
+
+    // Step 5: Worker B drains HandshakeRelay::Completed -> both halves on
+    // Worker B advance to Established (1800s).
+    drain_worker_commands_18530(
+        &mut sessions_b,
+        &queue_b,
+        &forwarding,
+        &ha_state,
+        1,
+    );
+    assert_eq!(
+        sessions_b.handshake_state_wire_for(&forward),
+        crate::session::TcpHandshakeState::Established.to_wire(),
+        "step 5: Worker B forward transitioned to Established after Completed relay"
+    );
+    assert_eq!(
+        sessions_b.handshake_state_wire_for(&reverse),
+        crate::session::TcpHandshakeState::Established.to_wire(),
+        "step 5: Worker B reverse transitioned to Established after Completed relay"
+    );
+    assert_eq!(
+        sessions_b.timeout_secs_for(&forward),
+        established_secs,
+        "step 5: Worker B forward timeout is 1800s"
+    );
+    assert_eq!(
+        sessions_b.timeout_secs_for(&reverse),
+        established_secs,
+        "step 5: Worker B reverse timeout is 1800s"
+    );
+    assert_eq!(
+        crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+            .expect("conntrack row remains present")
+            .timeout_secs,
+        established_secs
+    );
+}
+
+/// #18530 part 1 (completing ACK after shared materialization): when Packet 3
+/// ACK hits a worker that misses locally and materializes a `HandshakePending`
+/// forward row from `shared_sessions`, Owner replay must complete it to
+/// `Established (1800s)`, emit an HA Update, queue `HandshakeRelay::Completed`,
+/// and immediately restamp the BPF conntrack row from 20s to 1800s.
+#[test]
+fn materialized_handshake_pending_forward_completes_on_ack_and_restamps_conntrack_18530() {
+    let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
+    crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
+
+    let mut forwarding = build_forwarding_state(&nat_snapshot());
+    forwarding.publish_epoch = 1;
+    let ha_state = txn_ha_state();
+
+    let mut lan_binding_a = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+    lan_binding_a.interface = Arc::<str>::from("reth1.0");
+    let mut wan_binding_a = BindingWorker::new_for_mirror_test(1, 0, 11, 0);
+    wan_binding_a.interface = Arc::<str>::from("reth0.80");
+    let mut lan_binding_b = BindingWorker::new_for_mirror_test(2, 1, 24, 0);
+    lan_binding_b.interface = Arc::<str>::from("reth1.0");
+
+    let mut sessions_a = SessionTable::new();
+    sessions_a.set_session_id_namespace(0, 0);
+    let mut sessions_b = SessionTable::new();
+    sessions_b.set_session_id_namespace(0, 1);
+
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+
+    let opening_secs =
+        (crate::session::SessionTimeouts::default().tcp_opening_ns / 1_000_000_000) as u32;
+    let established_secs =
+        (crate::session::SessionTimeouts::default().tcp_established_ns / 1_000_000_000) as u32;
+
+    let client = Ipv4Addr::new(10, 0, 61, 102);
+    let server = Ipv4Addr::new(8, 8, 8, 8);
+    let client_port = 41871;
+    let server_port = 443;
+    let client_isn = 20_000u32;
+    let server_isn = 60_000u32;
+    let forward = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(client),
+        dst_ip: IpAddr::V4(server),
+        src_port: client_port,
+        dst_port: server_port,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+
+    // Worker A sees SYN + SYN-ACK -> HandshakePending (20s), then publishes the
+    // HandshakePending forward row into shared_sessions.
+    let syn = build_tcp_frame_v4_18530(
+        client,
+        server,
+        client_port,
+        server_port,
+        client_isn,
+        0,
+        TCP_FLAG_SYN,
+        TEST_LAN_MAC,
+        0,
+    );
+    let _ = run_one_poll_with_conntrack_18530(
+        &mut lan_binding_a,
+        &mut sessions_a,
+        &forwarding,
+        &ha_state,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &syn,
+        txn_meta_v4(24, TCP_FLAG_SYN, syn.len() as u16),
+        123_000_000_000,
+    );
+    let (installed_fwd, _) = sessions_a
+        .probe_with_origin(&forward)
+        .expect("premise: forward installed");
+    let nat_ip = match installed_fwd.decision.nat.rewrite_src {
+        Some(IpAddr::V4(ip)) => ip,
+        other => panic!("premise: nat_snapshot applies SNAT, got {other:?}"),
+    };
+    let nat_port = installed_fwd
+        .decision
+        .nat
+        .rewrite_src_port
+        .unwrap_or(client_port);
+    let syn_ack_flags = TCP_FLAG_SYN | crate::tcp_flags::TCP_ACK;
+    let syn_ack = build_tcp_frame_v4_18530(
+        server,
+        nat_ip,
+        server_port,
+        nat_port,
+        server_isn,
+        client_isn + 1,
+        syn_ack_flags,
+        TEST_WAN_MAC_18530,
+        80,
+    );
+    let mut syn_ack_meta = txn_meta_v4(11, syn_ack_flags, syn_ack.len() as u16);
+    syn_ack_meta.ingress_vlan_id = 80;
+    syn_ack_meta.ingress_vlan_present = 1;
+    syn_ack_meta.l3_offset = 18;
+    syn_ack_meta.l4_offset = 38;
+    syn_ack_meta.payload_offset = 58;
+    let _ = run_one_poll_with_conntrack_18530(
+        &mut wan_binding_a,
+        &mut sessions_a,
+        &forwarding,
+        &ha_state,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &syn_ack,
+        syn_ack_meta,
+        123_010_000_000,
+    );
+    assert_eq!(
+        sessions_a.handshake_state_wire_for(&forward),
+        crate::session::TcpHandshakeState::HandshakePending.to_wire()
+    );
+    let shared_pending_fwd = sessions_a
+        .synced_entry_for(&forward)
+        .expect("premise: forward synced entry");
+    crate::afxdp::shared_ops::publish_shared_session(
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &shared_pending_fwd,
+    );
+    assert_eq!(
+        crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+            .expect("premise: conntrack row exists")
+            .timeout_secs,
+        opening_secs
+    );
+
+    // Worker B (empty local table) receives Packet 3 ACK -> materializes
+    // HandshakePending forward row -> Owner replay completes it to Established
+    // (1800s), emits Update, queues Completed relay, and restamps conntrack.
+    let ack = build_tcp_frame_v4_18530(
+        client,
+        server,
+        client_port,
+        server_port,
+        client_isn + 1,
+        server_isn + 1,
+        crate::tcp_flags::TCP_ACK,
+        TEST_LAN_MAC,
+        0,
+    );
+    let (ack_batch, ack_dbg) = run_one_poll_with_conntrack_18530(
+        &mut lan_binding_b,
+        &mut sessions_b,
+        &forwarding,
+        &ha_state,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &ack,
+        txn_meta_v4(24, crate::tcp_flags::TCP_ACK, ack.len() as u16),
+        123_020_000_000,
+    );
+    assert_eq!(ack_dbg.rx, 1);
+    assert_eq!(ack_batch.session_hits, 1);
+    assert_eq!(
+        sessions_b.handshake_state_wire_for(&forward),
+        crate::session::TcpHandshakeState::Established.to_wire(),
+        "#18530 part 1: Packet 3 ACK after materializing HandshakePending must complete to Established"
+    );
+    assert_eq!(
+        sessions_b.timeout_secs_for(&forward),
+        established_secs
+    );
+    assert_eq!(
+        crate::afxdp::bpf_map::conntrack_row_for_test(&forward)
+            .expect("conntrack row remains present")
+            .timeout_secs,
+        established_secs,
+        "#18530 part 1: completing ACK on materialized forward must restamp conntrack to 1800s"
+    );
+    let deltas = sessions_b.drain_deltas(16);
+    assert!(
+        deltas.iter().any(|d| d.kind == crate::session::SessionDeltaKind::Update
+            && d.key == forward
+            && d.tcp_handshake_state
+                == crate::session::TcpHandshakeState::Established.to_wire()),
+        "#18530 part 1: completing ACK on materialized forward must emit Established HA Update"
+    );
+    let mut relays = Vec::new();
+    sessions_b.drain_handshake_relays_into(&mut relays);
+    assert!(
+        relays.iter().any(|r| r.stage == crate::session::HandshakeRelayStage::Completed
+            && r.forward_key == forward),
+        "#18530 part 1: completing ACK on materialized forward must queue HandshakeRelay::Completed"
+    );
+}
+
+/// #18530 part 4 (defense-in-depth): a SERVED (`rev_packets > 0`) non-closing
+/// `Opening (20s)` `WorkerLocalImport` replica refreshing BPF conntrack via
+/// `refresh_bpf_conntrack_last_seen` must NEVER regress `timeout_secs` from
+/// `1800` back to `20`, while a `closing` (`FIN`/`RST`) replica still shortens
+/// `1800 -> 30 / 2` (both IPv4 and IPv6).
+#[test]
+fn ct_slice_served_non_closing_worker_replica_never_regresses_conntrack_timeout_18530() {
+    let _publish_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
+
+    let opening_secs =
+        (crate::session::SessionTimeouts::default().tcp_opening_ns / 1_000_000_000) as u32;
+    let established_secs =
+        (crate::session::SessionTimeouts::default().tcp_established_ns / 1_000_000_000) as u32;
+    let closing_secs =
+        (crate::session::SessionTimeouts::default().tcp_closing_ns / 1_000_000_000) as u32;
+    let rst_secs = (crate::session::TCP_RST_TIMEOUT_NS_FOR_TEST / 1_000_000_000) as u32;
+    assert_eq!(opening_secs, 20);
+    assert_eq!(established_secs, 1800);
+    assert_eq!(closing_secs, 30);
+    assert_eq!(rst_secs, 2);
+
+    let v4_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        src_port: 41875,
+        dst_port: 443,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let v6_key = SessionKey {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V6("2001:559:8585:ef00::102".parse().unwrap()),
+        dst_ip: IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+        src_port: 41876,
+        dst_port: 443,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let test_fd = crate::afxdp::bpf_map::CONNTRACK_TEST_MAP_FD;
+    let policy = crate::policy::PolicyState::default();
+    let decision = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 12,
+            tx_ifindex: 12,
+            tunnel_endpoint_id: 0,
+            next_hop: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 1))),
+            neighbor_mac: Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            src_mac: Some(TEST_WAN_MAC_18530),
+            tx_vlan_id: 80,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+        },
+        nat: NatDecision::default(),
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let metadata = SessionMetadata {
+        forward_wire_alias_origin: false,
+        ingress_zone: TEST_LAN_ZONE_ID,
+        egress_zone: TEST_WAN_ZONE_ID,
+        ingress_zone_check: 0,
+        egress_zone_check: 0,
+        ingress_ifindex: 24,
+        ingress_vlan_id: 0,
+        forward_ingress_vlan_id: None,
+        owner_rg_id: 1,
+        fabric_ingress: false,
+        is_reverse: false,
+        nat64_reverse: None,
+        log_session_init: false,
+        log_session_close: false,
+        policy_id: 1,
+        inactivity_timeout_ns: None,
+        policy_counter_idx: 0,
+        policy_counter: None,
+        nat_scope_ifindex: None,
+    };
+    let mut zone_map = FastMap::default();
+    zone_map.insert("lan".to_string(), TEST_LAN_ZONE_ID);
+    zone_map.insert("wan".to_string(), TEST_WAN_ZONE_ID);
+
+    for (label, key, v4_fd, v6_fd) in [
+        ("v4", &v4_key, test_fd, -1),
+        ("v6", &v6_key, -1, test_fd),
+    ] {
+        crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
+        assert_eq!(
+            crate::afxdp::bpf_map::publish_bpf_conntrack_entry(
+                v4_fd,
+                v6_fd,
+                key,
+                decision,
+                &metadata,
+                &zone_map,
+                0,
+                1,
+                185309,
+                established_secs,
+                SessionOrigin::ForwardFlow,
+            ),
+            crate::afxdp::bpf_map::ConntrackPublishResult::Written
+        );
+
+        // Served, non-closing Opening (20s) WorkerLocalImport replica with rev_packets > 0.
+        let mut replica = SessionTable::new();
+        assert!(replica.upsert_synced_with_origin(
+            crate::session::SessionInstall {
+                key: key.clone(),
+                decision,
+                metadata: metadata.clone(),
+                origin: SessionOrigin::WorkerLocalImport,
+                now_ns: 1_000_000_000,
+                protocol: PROTO_TCP,
+                tcp_flags: TCP_FLAG_SYN,
+                session_id: 185309,
+                tcp_close_class: 0,
+                tcp_handshake_state: crate::session::TcpHandshakeState::Opening.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: 0,
+                rev_packets: 13_250,
+                source_nat_static: None,
+            },
+            true,
+        ));
+        assert_eq!(replica.timeout_secs_for(key), opening_secs);
+
+        let _ = crate::afxdp::bpf_map::refresh_bpf_conntrack_last_seen(
+            v4_fd,
+            v6_fd,
+            &replica,
+            &policy,
+            12_000_000_000,
+            0,
+            4096,
+        );
+        assert_eq!(
+            crate::afxdp::bpf_map::conntrack_refresh_writes_for_test(),
+            1,
+            "premise ({label}): served WorkerLocalImport replica still refreshes counters/last_seen"
+        );
+        assert_eq!(
+            crate::afxdp::bpf_map::conntrack_row_for_test(key)
+                .expect("row remains present")
+                .timeout_secs,
+            established_secs,
+            "#18530 part 4 ({label}): served non-closing Opening WorkerLocalImport must NEVER regress conntrack 1800 -> 20"
+        );
+
+        // Control 1: FIN on the served WorkerLocalImport replica (closing = true)
+        // still shortens 1800 -> 30.
+        assert!(replica
+            .lookup_with_origin(
+                key,
+                13_000_000_000,
+                crate::tcp_flags::TCP_FIN | crate::tcp_flags::TCP_ACK
+            )
+            .is_some());
+        assert_eq!(replica.timeout_secs_for(key), closing_secs);
+        let _ = crate::afxdp::bpf_map::refresh_bpf_conntrack_last_seen(
+            v4_fd,
+            v6_fd,
+            &replica,
+            &policy,
+            13_000_000_000,
+            0,
+            4096,
+        );
+        assert_eq!(
+            crate::afxdp::bpf_map::conntrack_row_for_test(key)
+                .expect("row remains present")
+                .timeout_secs,
+            closing_secs,
+            "control ({label}): closing FIN WorkerLocalImport replica still shortens 1800 -> 30"
+        );
+
+        // Control 2: RST on the served WorkerLocalImport replica (closing = true,
+        // reset = true) still shortens 30 -> 2.
+        assert!(replica
+            .lookup_with_origin(key, 14_000_000_000, crate::tcp_flags::TCP_RST)
+            .is_some());
+        assert_eq!(replica.timeout_secs_for(key), rst_secs);
+        let _ = crate::afxdp::bpf_map::refresh_bpf_conntrack_last_seen(
+            v4_fd,
+            v6_fd,
+            &replica,
+            &policy,
+            14_000_000_000,
+            0,
+            4096,
+        );
+        assert_eq!(
+            crate::afxdp::bpf_map::conntrack_row_for_test(key)
+                .expect("row remains present")
+                .timeout_secs,
+            rst_secs,
+            "control ({label}): closing RST WorkerLocalImport replica still shortens to 2s"
+        );
+    }
 }

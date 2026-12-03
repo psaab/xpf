@@ -1869,11 +1869,15 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
             if metadata.is_reverse {
                 return;
             }
-            // Read the origin alongside the table row. Refresh must retain the
-            // normal packet/counter behavior for every replica; after the lookup,
-            // it re-stamps only bit 9 from authoritative provenance so a stale
-            // sibling read cannot resurrect a cleared local-origin bit.
-            let origin = sessions.entry_with_origin(key).map(|(_, _, origin)| origin);
+            // Read origin + closing without cloning metadata/policy_counter.
+            // Refresh retains normal packet/counter behavior for served
+            // replicas; after lookup, it re-stamps bit 9 from authoritative
+            // provenance and keeps timeout non-regressing for non-closing
+            // `WorkerLocalImport` rows (#18530).
+            let (origin, closing) = match sessions.origin_and_closing_for(key) {
+                Some((origin, closing)) => (Some(origin), closing),
+                None => (None, false),
+            };
             // #7919: sample BEFORE the map work and independently of whether the
             // BPF lookup below succeeds — this measures what the worker's TABLE
             // holds, which is the question. Folding it in after a successful update
@@ -1916,7 +1920,21 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
                         if expires_after_ns > 0 {
-                            value.timeout = (expires_after_ns / 1_000_000_000) as u32;
+                            let candidate_timeout = (expires_after_ns / 1_000_000_000) as u32;
+                            // #18530: defense-in-depth — a non-closing
+                            // `WorkerLocalImport` replica must never regress a
+                            // live Established BPF conntrack timeout (1800 ->
+                            // 20) even when it served reverse traffic locally;
+                            // closing (`FIN`/`RST`) replicas and authoritative
+                            // rows still write directly so close shortening
+                            // (1800 -> 30 / 2) is preserved.
+                            value.timeout = if origin == Some(SessionOrigin::WorkerLocalImport)
+                                && !closing
+                            {
+                                value.timeout.max(candidate_timeout)
+                            } else {
+                                candidate_timeout
+                            };
                         }
                         let (fp, fb, rp, rb) = mirrored_counters(
                             (
@@ -1951,7 +1969,21 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         value.last_seen = value.last_seen.max(candidate_last_seen);
                         value.policy_id = reresolved_policy_id;
                         if expires_after_ns > 0 {
-                            value.timeout = (expires_after_ns / 1_000_000_000) as u32;
+                            let candidate_timeout = (expires_after_ns / 1_000_000_000) as u32;
+                            // #18530: defense-in-depth — a non-closing
+                            // `WorkerLocalImport` replica must never regress a
+                            // live Established BPF conntrack timeout (1800 ->
+                            // 20) even when it served reverse traffic locally;
+                            // closing (`FIN`/`RST`) replicas and authoritative
+                            // rows still write directly so close shortening
+                            // (1800 -> 30 / 2) is preserved.
+                            value.timeout = if origin == Some(SessionOrigin::WorkerLocalImport)
+                                && !closing
+                            {
+                                value.timeout.max(candidate_timeout)
+                            } else {
+                                candidate_timeout
+                            };
                         }
                         let (fp, fb, rp, rb) = mirrored_counters(
                             (

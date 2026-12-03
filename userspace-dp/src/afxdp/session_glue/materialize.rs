@@ -797,18 +797,28 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
 ///   hit (`ResolvedSessionLookup::shared`) and left false, so nothing is
 ///   replayed. The poll site recycles the frame before its replay arm anyway.
 ///
-/// #19175, the packet's TCP close: a FIN or RST whose materialize INSTALLED a
-/// row equal to the capture (`Installed` or `SharedLocal`, divergence `None`)
-/// left the close out of the install ([`close_owed_to_owner_replay`]). This
-/// sets `resolved.authority_deferred`, so the poll site's #13938 Owner replay
-/// (`apply_deferred_owner_hit_with_ack` on `resolved.key`, the installed key)
-/// applies it as it does for a local hit: after the deferred promotion and the
-/// forwarding revalidation, through `stamp_tcp_close`, so the companion (F17),
-/// the HA Update, the close relay and the closing-counter baseline run from
-/// that one place. Every disposition replays, `FabricRedirect` included, as a
-/// local hit does. Nothing else owes it: a non-closing packet's flags are
-/// still installed as before; a refusal, a fence or a `Drop` installed this
-/// packet's nothing and replays nothing.
+/// #19175 / #18530, Owner hit replay after materialization: whenever a
+/// materialize INSTALLED a row equal to the capture (`Installed` or
+/// `SharedLocal`, divergence `None`) under `resolved.key == captured.key`,
+/// this sets `resolved.authority_deferred = true` so the poll site's #13938
+/// Owner replay (`apply_deferred_owner_hit_with_ack` on `resolved.key`, the
+/// installed key) runs after the deferred promotion and forwarding
+/// revalidation, exactly as for a local hit:
+/// - on a TCP FIN or RST, the install left the close out
+///   ([`close_owed_to_owner_replay`]), so `stamp_tcp_close` runs here with
+///   companion propagation (F17), HA Update, close relay, shared close
+///   publication, and closing-counter baseline;
+/// - on a split-RSS TCP SYN-ACK materializing a sibling's `Opening` reverse
+///   row (`WorkerLocalImport`), the replay marks `served_here = true` and runs
+///   `promote_from_reverse` (`Opening -> HandshakePending`) so the subsequent
+///   `note_tcp_seq_scaled` queues `HandshakeRelay::Promoted` to the author;
+/// - on a completing TCP ACK materializing a `HandshakePending` row, the
+///   replay transitions to `Established (1800s)`, emits the HA Update, queues
+///   `HandshakeRelay::Completed`, and returns `completed_forward_key` so the
+///   poll site restamps BPF conntrack to `1800s`.
+/// Every disposition replays, `FabricRedirect` included, as a local hit does;
+/// a refusal, a fence, or a `Drop` installed none of this packet's state and
+/// replays nothing.
 ///
 /// Refusals keep their pre-fold handling: a held pair, a #10582 local
 /// incumbent, or a refused install of a row equal to the capture forwards on
@@ -873,19 +883,22 @@ pub(in crate::afxdp::session_glue) fn apply_deferred_shared_materialization(
     };
     resolved.install_failed = install_failed;
     resolved.materialize_divergence = divergence;
-    // #19175: the install left this packet's FIN or RST out (the core's
-    // `close_owed_to_owner_replay` rule); the poll site's Owner replay applies
-    // it on the installed row. The replay targets `resolved.key`, which for a
-    // shared hit IS the captured key (`ResolvedSessionLookup::shared` resolves
-    // to `Canonical(entry.key)`); on any other key it would mutate a row this
-    // packet did not install, so the close is withheld rather than misapplied.
-    if installed
-        && divergence == MaterializeDivergence::None
-        && close_owed_to_owner_replay(captured.key.protocol, tcp_flags)
-    {
+    // #19175 / #18530: run the poll site's #13938 Owner replay on any row this
+    // materialize installed without divergence, matching a local hit:
+    // - TCP FIN/RST (withheld from the install by `close_owed_to_owner_replay`)
+    //   applies close progress, F17, HA Update, close relay, and shared close;
+    // - split-RSS TCP SYN-ACK marks `served_here` and promotes `Opening ->
+    //   HandshakePending` so `note_tcp_seq_scaled` queues `Promoted` relay;
+    // - completing TCP ACK transitions `HandshakePending -> Established` and
+    //   restamps BPF conntrack timeout.
+    // The replay targets `resolved.key`, which for a shared hit IS the
+    // captured key (`ResolvedSessionLookup::shared` resolves to
+    // `Canonical(entry.key)`); on any other key it would mutate a row this
+    // packet did not install, so replay is withheld rather than misapplied.
+    if installed && divergence == MaterializeDivergence::None {
         debug_assert_eq!(
             resolved.key, captured.key,
-            "#19175: a materialized close is replayed on a key the materialize did not install"
+            "#18530/#19175: a materialized hit is replayed on a key the materialize did not install"
         );
         if resolved.key == captured.key {
             resolved.authority_deferred = true;
