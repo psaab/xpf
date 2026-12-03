@@ -543,8 +543,14 @@ func (m *Manager) AdoptPersistedLeases(specs []ClientSpec) {
 	if adopted {
 		return
 	}
+	gwChanged := false
 	for _, s := range specs {
-		m.adoptPersistedLease(clientKey{iface: s.Iface, family: s.Family})
+		if lease, _ := m.adoptPersistedLease(clientKey{iface: s.Iface, family: s.Family}); lease != nil && lease.Gateway.IsValid() {
+			gwChanged = true
+		}
+	}
+	if gwChanged {
+		m.fireGatewayChange()
 	}
 }
 
@@ -641,19 +647,49 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 			"interface", ifaceName, "family", af)
 		return false
 	}
+	_, alreadyAdopted := m.leases[key]
 	m.mu.Unlock()
 
-	// #16566: re-adopt a persisted unexpired lease before spawning the
-	// client, so Leases()/DelegatedPrefixesForRA() render it in the
-	// startup apply that precedes/contends with this Start, and the run
-	// loop resumes in the renewal cycle instead of DISCOVER/SOLICIT.
-	// Adoption confirms the kernel still holds the address (the #15071
-	// kernel lifetime may have expired it during the outage). Done
-	// OUTSIDE m.mu: adoption does file I/O and a netlink AddrList, and
-	// takes m.mu itself to install the lease.
-	m.adoptPersistedLease(key)
+	// #16566 / #18989: re-adopt a persisted unexpired lease before spawning the
+	// client if AdoptPersistedLeases did not already install it into m.leases.
+	// Adoption confirms the kernel still holds the address (the #15071 kernel
+	// lifetime may have expired it during the outage). Done OUTSIDE m.mu:
+	// adoption does file I/O and a netlink AddrList, and takes m.mu itself to
+	// install the lease. When Start itself is the path that adopts the lease
+	// (backstop when no pre-apply AdoptPersistedLeases ran for this key), the
+	// run loop enters the renewal cycle directly without calling commitLease,
+	// so notify onGatewayChange / scheduleRecompile below to install its
+	// management-VRF/FRR routes, DNS, and PD-RA immediately instead of waiting
+	// until T1.
+	var newlyAdopted *Lease
+	if !alreadyAdopted {
+		newlyAdopted, _ = m.adoptPersistedLease(key)
+	}
 
 	m.mu.Lock()
+	if _, exists := m.clients[key]; exists {
+		m.mu.Unlock()
+		return true
+	}
+	desired = false
+	switch af {
+	case AFInet:
+		_, desired = m.v4opts[ifaceName]
+	case AFInet6:
+		_, desired = m.v6opts[ifaceName]
+	}
+	if !desired {
+		if newlyAdopted != nil {
+			delete(m.leases, key)
+			if af == AFInet6 {
+				delete(m.delegatedPDs, ifaceName)
+			}
+		}
+		m.mu.Unlock()
+		slog.Info("DHCP: start refused; client removed from config during adoption",
+			"interface", ifaceName, "family", af)
+		return false
+	}
 
 	// Use an independent context so DHCP clients are decoupled from the
 	// daemon lifecycle. Only an explicit stop (Reconcile removal, Renew,
@@ -670,6 +706,13 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 	m.clients[key] = dc
 	runFn := m.runClientForTest
 	m.mu.Unlock()
+
+	if newlyAdopted != nil {
+		if newlyAdopted.Gateway.IsValid() {
+			m.fireGatewayChange()
+		}
+		m.scheduleRecompile()
+	}
 
 	slog.Info("DHCP: starting client", "interface", ifaceName, "family", af)
 
