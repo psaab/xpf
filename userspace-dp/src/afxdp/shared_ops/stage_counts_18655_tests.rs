@@ -1139,29 +1139,60 @@ fn retained_alias_fanout_resumes_with_constant_invocation_budget_18662() {
             443,
             crate::ip_proto::PROTO_TCP,
         );
-        let mut query_nat = snat(Some(30_000));
-        for i in 0..alias_count {
-            query_nat = snat(Some(30_000 + i as u16));
-            let stage = if i % 3 == 0 {
-                TcpHandshakeState::Established.to_wire()
-            } else {
-                TcpHandshakeState::HandshakePending.to_wire()
-            };
-            publish_shared_session(
-                &shared,
-                &nat_map,
-                &wire_map,
-                &indexes,
-                &row(
+        let last_idx = alias_count - 1;
+        let query_nat = snat(Some(30_000 + last_idx as u16));
+        let last_stage = if last_idx % 3 == 0 {
+            TcpHandshakeState::Established.to_wire()
+        } else {
+            TcpHandshakeState::HandshakePending.to_wire()
+        };
+        publish_shared_session(
+            &shared,
+            &nat_map,
+            &wire_map,
+            &indexes,
+            &row(
+                &forward,
+                query_nat,
+                last_stage,
+                10 + last_idx as u64,
+                20 + last_idx as u64,
+                false,
+                8_000 + last_idx as u64,
+            ),
+        );
+        // #19179: `publish_shared_session` now retires obsolete forward-wire
+        // aliases on translation-changing republishes, so seed the extra
+        // fanout alias slots directly into `wire_map` and the stage-counts
+        // entry-key index (as other multi-alias cells in this module do) to
+        // exercise `StageCountsTraversal`'s per-invocation fanout cap.
+        if last_idx > 0 {
+            let mut wires = lock_shared_recover(&wire_map);
+            for i in 0..last_idx {
+                let alias_nat = snat(Some(30_000 + i as u16));
+                let stage = if i % 3 == 0 {
+                    TcpHandshakeState::Established.to_wire()
+                } else {
+                    TcpHandshakeState::HandshakePending.to_wire()
+                };
+                let alias_row = row(
                     &forward,
-                    query_nat,
+                    alias_nat,
                     stage,
                     10 + i as u64,
                     20 + i as u64,
                     false,
                     8_000 + i as u64,
-                ),
-            );
+                );
+                let map_key = crate::session::forward_wire_key(&forward, alias_nat);
+                let previous = wires.insert(map_key.clone(), alias_row.clone());
+                update_stage_counts_entry_key_index(
+                    &indexes.stage_counts_forward_wire_sessions,
+                    &map_key,
+                    previous.as_ref(),
+                    Some(&alias_row),
+                );
+            }
         }
         let alias_count_live = lock_shared_recover(&indexes.stage_counts_forward_wire_sessions)
             .get(&forward)

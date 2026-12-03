@@ -429,17 +429,28 @@ fn in_window_change_on_the_wire_alias_path_drops_one_packet_19153() {
 }
 
 /// Control: the canonical row is the alias's capture only when it names the
-/// alias's incarnation. Worker A's flow is replaced by a new incarnation under
-/// the same canonical key (a new session id and source port); the old wire key
-/// still resolves the old alias. A packet under the old translation must not
-/// forward on the replacement's decision, and installs nothing. Every packet.
+/// alias's incarnation and translation. Worker A's flow is replaced by a new
+/// incarnation under the same canonical key (a new session id and source port).
+/// Since #19179 a completed `publish_shared_session` retires the old wire alias
+/// synchronously, so this control publishes the canonical half into `fx.shared`
+/// against throwaway alias maps/indexes (matching `Lag::Republish`) to hold the
+/// stale alias in `fx.shared_wire` and exercise `lookup_shared_forward_wire_capture`'s
+/// translation-mismatch guard directly. A packet under the old translation must
+/// not forward on the replacement's decision, and installs nothing. Every packet.
 #[test]
 fn wire_alias_of_a_replaced_incarnation_is_never_forwarded_19153() {
     let mut fx = AliasFixture::served_by_a_sibling(Family::V4, TcpHandshakeState::Established);
     let mut replacement = fx.forward.clone();
     replacement.session_id = fx.forward.session_id + 1;
     replacement.decision.nat.rewrite_src_port = Some(40_001);
-    fx.publish(&replacement);
+    let scratch_indexes = SharedSessionOwnerRgIndexes::default();
+    crate::afxdp::shared_ops::publish_shared_session(
+        &fx.shared,
+        &scratch(),
+        &scratch(),
+        &scratch_indexes,
+        &replacement,
+    );
     assert_eq!(
         fx.canonical().session_id,
         replacement.session_id,
