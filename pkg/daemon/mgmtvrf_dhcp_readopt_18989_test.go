@@ -452,3 +452,78 @@ func TestApplyConfigLocked_PrimaryPathReadoptsDHCPv6PDForRA_18989(t *testing.T) 
 	}
 	assertRAPrefixAndPin("post-Reconcile")
 }
+
+// #18989 (seat-3 item 4): switching a running management-VRF interface (fxp0)
+// from DHCP to static in a day-2 commit (Apply 2) MUST withdraw the stale
+// RTPROT_DHCP default route from table 999 synchronously before Apply 2
+// returns, rather than leaving it live until the 2 s debounced
+// onDHCPAddressChange callback fires.
+func TestApplyConfigLocked_RunningMgmtDHCPToStaticWithdrawsTable999RouteSynchronously_18989(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Now()
+	persistMgmtLeases18989(t, stateDir,
+		&dhcp.Lease{
+			Interface: "fxp0",
+			Family:    dhcp.AFInet,
+			Address:   netip.MustParsePrefix("192.0.2.50/24"),
+			Gateway:   netip.MustParseAddr("192.0.2.1"),
+			LeaseTime: time.Hour,
+			Obtained:  now.Add(-time.Minute),
+		},
+		nil,
+	)
+
+	cfgDHCP := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"fxp0": {
+					Name:  "fxp0",
+					Units: map[int]*config.InterfaceUnit{0: {Number: 0, DHCP: true}},
+				},
+			},
+		},
+	}
+	cfgStatic := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"fxp0": {
+					Name:  "fxp0",
+					Units: map[int]*config.InterfaceUnit{0: {Number: 0, Addresses: []string{"192.0.2.50/24"}}},
+				},
+			},
+		},
+	}
+
+	mgmtFake := &fakeMgmtProgrammer{
+		links: map[string]int{"fxp0": 2},
+		v4:    []netlink.Route{staleDefaultV4("192.0.2.1", 2)},
+	}
+
+	d := setupReadoptApplyFixture18989(t, stateDir, mgmtFake)
+
+	// Apply 1: fxp0 DHCP re-adopted and client started; table-999 route kept.
+	if err := d.applyConfigLocked(context.Background(), cfgDHCP); err != nil {
+		t.Fatalf("apply 1 (DHCP): %v", err)
+	}
+	if len(mgmtFake.v4) != 1 || len(mgmtFake.deleted) != 0 {
+		t.Fatalf("after apply 1: v4=%+v deleted=%v, want 1 route and 0 deletes", mgmtFake.v4, mgmtFake.deleted)
+	}
+	if handles := d.dhcp.RunningClientHandlesForTesting(); handles["fxp0/4"] == nil {
+		t.Fatalf("precondition: fxp0/4 client not running after apply 1: %v", handles)
+	}
+
+	// Apply 2: fxp0 switches from DHCP to static. Even without waiting for any
+	// debounced callback, table 999 must be cleaned up before apply 2 returns.
+	if err := d.applyConfigLocked(context.Background(), cfgStatic); err != nil {
+		t.Fatalf("apply 2 (static): %v", err)
+	}
+	if len(d.dhcp.Leases()) != 0 {
+		t.Fatalf("fxp0 DHCP lease survived switch to static: %+v", d.dhcp.Leases())
+	}
+	if len(mgmtFake.v4) != 0 {
+		t.Fatalf("stale RTPROT_DHCP route remained in table 999 when apply 2 returned: %+v", mgmtFake.v4)
+	}
+	if len(mgmtFake.deleted) != 1 || mgmtFake.deleted[0] != "0.0.0.0/0" {
+		t.Fatalf("want synchronous withdrawal of 0.0.0.0/0 on DHCP->static apply, got deleted=%v", mgmtFake.deleted)
+	}
+}

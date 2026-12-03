@@ -407,20 +407,33 @@ type prunedOrphanLease struct {
 }
 
 // pruneOrphanLeasesLocked removes any in-memory lease or delegated-prefix
-// record that has NO running client in m.clients and is NOT in desired
-// (#18989). This closes the aborting-apply gap where AdoptPersistedLeases
-// installed a lease before an early apply abort (before Reconcile/Start ever
-// registered a client) and a subsequent commit removed DHCP from that
-// interface: without orphan pruning, Reconcile only stops entries in
-// m.clients and the stale lease would remain in Leases() indefinitely.
-// Caller MUST hold m.mu.
+// record that has NO running client in m.clients and is either NOT in desired
+// or already expired (#18989). This closes two aborting-apply gaps where
+// AdoptPersistedLeases installed a lease before an early apply abort (before
+// Reconcile/Start ever registered a client):
+//   - a subsequent commit removes DHCP from that interface (without orphan
+//     pruning, Reconcile only stops entries in m.clients and the stale lease
+//     would remain in Leases() indefinitely), or
+//   - the unstarted adopted lease expires before the next apply while DHCP
+//     remains configured (without expiry pruning, applyMgmtVRFRoutes would
+//     keep programming a route for an already-expired lease).
+//
+// Running clients in m.clients are never touched here (they own their own
+// lifecycle and expiry timers). Caller MUST hold m.mu.
 func (m *Manager) pruneOrphanLeasesLocked(desired map[clientKey]ClientSpec) []prunedOrphanLease {
+	now := time.Now()
 	var pruned []prunedOrphanLease
 	for key, lease := range m.leases {
 		if _, running := m.clients[key]; running {
 			continue
 		}
-		if _, ok := desired[key]; ok {
+		expired := false
+		if lease != nil {
+			if exp := lease.ExpiresAt(); !exp.IsZero() && !now.Before(exp) {
+				expired = true
+			}
+		}
+		if _, ok := desired[key]; ok && !expired {
 			continue
 		}
 		delete(m.leases, key)
