@@ -155,6 +155,9 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
     let _ = sessions.drain_deltas(16);
 
     let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    if let Some(entry) = sessions.synced_entry_for(&key) {
+        shared_sessions.lock().unwrap().insert(key.clone(), entry);
+    }
     let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
     let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
@@ -200,15 +203,19 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
         deferred_shared_materialization: None,
         deferred_synced_purge: None,
         fabric_adopted: false,
+        materialize_divergence: crate::afxdp::session_glue::MaterializeDivergence::None,
+        promotion_deferred: false,
     };
 
     let publishes_before = crate::afxdp::bpf_map::conntrack_publishes().len();
     let mut evicted_keys = Vec::new();
+    let ha_state = std::collections::BTreeMap::new();
     maybe_promote_synced_session_with_conntrack(
         &mut sessions,
         SteeringMap::unshared_for_test(-1),
         shared,
         &forwarding,
+        &ha_state,
         crate::tcp_flags::TCP_ACK,
         0,
         SessionHitVerdict::Owner,
