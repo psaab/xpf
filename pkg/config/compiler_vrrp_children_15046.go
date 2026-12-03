@@ -178,13 +178,17 @@ func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]b
 		// the v4 leaf set, so one lookup covers both group spellings.
 		if child := vrrpGroupSchemaNode(true).children[tok]; child != nil {
 			i += child.args
-			// A multi-value leaf (`virtual-address`, args=1, multi)
-			// packs a whole bracketed list into the run: skip every
-			// bracketed value token so the second address is not
-			// misread as a group-level property (#15050). Mirror
-			// parseVRRPGroups, which consumes the same run.
+			// A multi-value leaf (`virtual-address` /
+			// `virtual-inet6-address`, args=1, multi) packs either a
+			// bracketed list (`[ A B ]`) or a bare multi-value run
+			// (`A B`) into Keys (#15050, #19198). Skip every bracketed
+			// value token and every bare trailing VIP literal so the
+			// second address is not misread as a group-level property,
+			// while unknown statements (`zzbogus`) and sibling keywords
+			// (`priority`, `track`, `apply-groups`) stop the run and
+			// remain judged by this loop.
 			if child.multi {
-				for i+1 < len(keys) && vg.KeyBracketed(i+1) {
+				for i+1 < len(keys) && (vg.KeyBracketed(i+1) || isPackedVRRPMultiValue19198(tok, keys[i+1], child)) {
 					i++
 				}
 			}
@@ -229,6 +233,29 @@ func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]b
 		}
 	}
 	return nil
+}
+
+// isPackedVRRPMultiValue19198 reports whether tok is a bare continuation
+// value for a Keys-packed multi-value VRRP leaf (`virtual-address` or
+// `virtual-inet6-address`, both args=1, multi=true, valueType=ValueCIDR).
+// ParseVRRPVIP (the repo-wide VIP parse, #17150) recognizes every IPv4/IPv6
+// CIDR or bare IP literal (#16558) while refusing unknown statements
+// (`zzbogus`) and sibling keywords (`priority`, `track`, `apply-groups`), so
+// strict unknown-statement rejection (#15046) stays intact. For the v6-only
+// `virtual-inet6-address` leaf, IPv4 tokens are rejected fail-closed even on
+// dual-stack units.
+func isPackedVRRPMultiValue19198(leafName, tok string, child *schemaNode) bool {
+	if child == nil || !child.multi || child.valueType != ValueCIDR {
+		return false
+	}
+	p, ok := ParseVRRPVIP(tok)
+	if !ok {
+		return false
+	}
+	if leafName == "virtual-inet6-address" && !p.Addr().Is6() {
+		return false
+	}
+	return true
 }
 
 // consumePackedNested15046 advances past declared nested keywords in a
