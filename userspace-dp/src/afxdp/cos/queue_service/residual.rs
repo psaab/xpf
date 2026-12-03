@@ -164,7 +164,7 @@ pub(super) fn build_colocated_nonexact_turn_batch(
         root,
         now_ns,
         pass,
-        Some(turn_bytes),
+        NonExactSurplusBudget::Local(turn_bytes),
         root_limit,
         local_scratch,
         prepared_scratch,
@@ -448,44 +448,64 @@ pub(super) fn residual_rate_and_burst(
     Some((residual_rate, residual_burst))
 }
 
+/// How non-exact queues are metered during `select_cos_surplus_batch_filtered`
+/// (#19144).
+#[derive(Clone, Copy)]
+pub(super) enum NonExactSurplusBudget<'a> {
+    /// No residual cap (exact demand is zero or the root is unshaped).
+    Unbounded,
+    /// Fixed/local byte cap: private-interface residual tokens,
+    /// `residual_rate == 0` (`Local(0)`), or a colocated turn's worker-local
+    /// byte credit (#19100). Never touches `SharedCoSExactBacklog`.
+    Local(u64),
+    /// Shared interface-wide residual token bucket (#19144): atomically
+    /// reserve before acquiring per-batch root / building the batch, and
+    /// immediately refund any unbuilt excess (`reserved - batch_bytes`, or
+    /// 100% on an aborted/empty build).
+    Shared {
+        backlog: &'a SharedCoSExactBacklog,
+        rate_bytes: u64,
+        burst_bytes: u64,
+    },
+}
+
 #[inline]
-pub(super) fn nonexact_surplus_budget_under_exact_demand(
+pub(super) fn nonexact_surplus_budget_under_exact_demand<'a>(
     root: &mut CoSInterfaceRuntime,
     binding_slot: u32,
     now_ns: u64,
     exact_demand_rate: u64,
-    shared_exact_backlog: Option<&SharedCoSExactBacklog>,
-) -> Option<u64> {
+    shared_exact_backlog: Option<&'a SharedCoSExactBacklog>,
+) -> NonExactSurplusBudget<'a> {
     let Some((residual_rate, residual_burst)) = residual_rate_and_burst(root, exact_demand_rate)
     else {
         reset_nonexact_surplus_under_exact_budget(root, now_ns, shared_exact_backlog);
-        return None;
+        return NonExactSurplusBudget::Unbounded;
     };
     if residual_rate == 0 {
         reset_nonexact_surplus_under_exact_budget(root, now_ns, shared_exact_backlog);
-        return Some(0);
+        return NonExactSurplusBudget::Local(0);
     }
     if let Some(backlog) = shared_exact_backlog {
         root.nonexact_surplus_under_exact_tokens = 0;
         root.nonexact_surplus_under_exact_last_refill_ns = now_ns;
-        // The budget bounds non-exact queues only, so with none queued it is
-        // never read: skip the pool's refill. (Under #19025's per-binding
-        // claims this was an invariant, since asking reserved a claim. #19100
-        // removed the claims; asking reserves nothing, and this exit is now
-        // an optimisation only.)
+        // The budget bounds non-exact queues only, so with none queued skip
+        // touching the shared pool altogether.
         if !root
             .queues
             .iter()
             .any(|queue| !queue.config.exact && !cos_queue_is_empty(queue))
         {
-            return Some(0);
+            return NonExactSurplusBudget::Local(0);
         }
-        // The interface-wide residual pool (#18748's metering), first-come,
-        // for ordinary (non-turn) surplus. `binding_slot` is unused since
-        // #19100 removed #19025's per-binding claims; dropping the parameter
-        // is filed as a follow-up so this fold changes no signature.
+        // The interface-wide residual pool (#18748 metering, #19144
+        // reserve-before-submit) for ordinary (non-turn) surplus.
         let _ = binding_slot;
-        return Some(backlog.residual_surplus_budget(now_ns, residual_rate, residual_burst));
+        return NonExactSurplusBudget::Shared {
+            backlog,
+            rate_bytes: residual_rate,
+            burst_bytes: residual_burst,
+        };
     }
     refill_cos_tokens(
         &mut root.nonexact_surplus_under_exact_tokens,
@@ -494,5 +514,5 @@ pub(super) fn nonexact_surplus_budget_under_exact_demand(
         &mut root.nonexact_surplus_under_exact_last_refill_ns,
         now_ns,
     );
-    Some(root.nonexact_surplus_under_exact_tokens)
+    NonExactSurplusBudget::Local(root.nonexact_surplus_under_exact_tokens)
 }

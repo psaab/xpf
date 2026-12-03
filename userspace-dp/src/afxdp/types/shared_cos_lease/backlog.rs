@@ -112,7 +112,7 @@ struct PaddedResidualBudget {
     tokens: AtomicU64,
     last_refill_ns: AtomicU64,
     /// #7206 A1-b5-F4: bumped by every `reset_residual_surplus_budget`, so a
-    /// refill that computed `added` from a PRE-reset epoch can detect that a
+    /// refill or refund that belongs to a PRE-reset epoch can detect that a
     /// reset landed underneath it and decline to resurrect the burst.
     ///
     /// `tokens` and `last_refill_ns` are two independent atomics, so a reset
@@ -120,8 +120,24 @@ struct PaddedResidualBudget {
     /// refill claims its window with a CAS on `last_refill_ns` and then adds
     /// to `tokens` in a SEPARATE loop, and a reset interleaving between those
     /// two steps leaves non-zero tokens after a completed reset. The
-    /// generation is the third value that lets the refill notice.
+    /// generation is the third value that lets the refill (and #19144 refunds)
+    /// notice.
     generation: AtomicU64,
+}
+
+const _: () = assert!(std::mem::size_of::<PaddedResidualBudget>() == 64);
+
+/// #19144: an atomic reservation taken from `SharedCoSExactBacklog`'s
+/// interface-wide residual token bucket before batch build / transmit, to be
+/// settled after transmit by refunding `reserved_bytes - sent_bytes`.
+///
+/// Carried by value on `CoSBatch` (24 bytes, `Copy`, zero heap allocation,
+/// zero `Arc::clone` on the hot path — #4972).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct ResidualSurplusReservation {
+    pub(in crate::afxdp) reserved_bytes: u64,
+    pub(in crate::afxdp) burst_bytes: u64,
+    pub(in crate::afxdp) generation: u64,
 }
 
 /// Interface-global exact-backlog visibility for diagnostics and
@@ -270,6 +286,92 @@ impl SharedCoSExactBacklog {
             .store(now_ns, Ordering::Release);
     }
 
+    /// #19144: refill the shared residual token bucket and atomically reserve
+    /// between `min_bytes` and `max_bytes` (inclusive) BEFORE building or
+    /// transmitting a non-exact surplus batch.
+    ///
+    /// Lock-free CAS, zero mutexes, zero allocations:
+    /// - If `residual_rate_bytes == 0 || residual_burst_bytes == 0`, resets
+    ///   the bucket and returns an empty reservation.
+    /// - Always refills first (opening the refill epoch if `last_refill_ns == 0`).
+    /// - If available tokens (clamped to `residual_burst_bytes`) are strictly
+    ///   less than `min_bytes`, leaves `tokens` untouched and returns empty
+    ///   so a large-frame worker never transiently withholds small tokens from
+    ///   a concurrent small-frame worker or bounces the cache line on a miss.
+    /// - Otherwise atomically takes `take = available.min(max_bytes)` out of
+    ///   `tokens` (clamping any burst-shrink excess) and returns a
+    ///   `ResidualSurplusReservation` carrying the pre-CAS `generation` so
+    ///   any later refund obeys #7206 A1-b5-F4 reset linearizability.
+    pub(in crate::afxdp) fn reserve_residual_surplus_budget(
+        &self,
+        now_ns: u64,
+        residual_rate_bytes: u64,
+        residual_burst_bytes: u64,
+        min_bytes: u64,
+        max_bytes: u64,
+    ) -> ResidualSurplusReservation {
+        if residual_rate_bytes == 0 || residual_burst_bytes == 0 {
+            self.reset_residual_surplus_budget(now_ns);
+            return ResidualSurplusReservation::default();
+        }
+        self.refill_residual_surplus_budget(now_ns, residual_rate_bytes, residual_burst_bytes);
+        if max_bytes == 0 || min_bytes > max_bytes {
+            return ResidualSurplusReservation::default();
+        }
+        loop {
+            // Sample generation BEFORE reading tokens: if a reset lands before
+            // or after our CAS, any subsequent refund carrying this generation
+            // sees the mismatch and drops instead of resurrecting tokens into
+            // the post-reset epoch (#7206 A1-b5-F4).
+            let generation = self.residual_budget.generation.load(Ordering::Acquire);
+            let tokens = self.residual_budget.tokens.load(Ordering::Acquire);
+            let available = tokens.min(residual_burst_bytes);
+            if available == 0 || available < min_bytes {
+                return ResidualSurplusReservation::default();
+            }
+            let take = available.min(max_bytes);
+            let new_tokens = available - take;
+            if self
+                .residual_budget
+                .tokens
+                .compare_exchange_weak(tokens, new_tokens, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return ResidualSurplusReservation {
+                    reserved_bytes: take,
+                    burst_bytes: residual_burst_bytes,
+                    generation,
+                };
+            }
+        }
+    }
+
+    /// #19144: return unused bytes from a prior `reserve_residual_surplus_budget`
+    /// back into the shared residual token bucket, clamped to
+    /// `residual_burst_bytes`.
+    ///
+    /// If a reset has since advanced `generation`, the refund is dropped so it
+    /// cannot resurrect tokens across a reset or overwrite tokens accrued in
+    /// the newer epoch (#7206 A1-b5-F4).
+    pub(in crate::afxdp) fn refund_residual_surplus_budget(
+        &self,
+        bytes: u64,
+        generation: u64,
+        residual_burst_bytes: u64,
+    ) {
+        if bytes == 0 || residual_burst_bytes == 0 {
+            return;
+        }
+        if self.residual_budget.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        self.commit_refill_tokens(generation, bytes, residual_burst_bytes);
+    }
+
+    /// Test-only read-only refill + peek helper (production code uses
+    /// `reserve_residual_surplus_budget` + `refund_residual_surplus_budget`,
+    /// #19144).
+    #[cfg(test)]
     pub(in crate::afxdp) fn residual_surplus_budget(
         &self,
         now_ns: u64,
@@ -285,24 +387,6 @@ impl SharedCoSExactBacklog {
             .tokens
             .load(Ordering::Acquire)
             .min(residual_burst_bytes)
-    }
-
-    pub(in crate::afxdp) fn consume_residual_surplus_budget(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        loop {
-            let tokens = self.residual_budget.tokens.load(Ordering::Acquire);
-            let new_tokens = tokens.saturating_sub(bytes);
-            if self
-                .residual_budget
-                .tokens
-                .compare_exchange_weak(tokens, new_tokens, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
-            }
-        }
     }
 
     fn refill_residual_surplus_budget(

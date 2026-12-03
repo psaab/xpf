@@ -4,12 +4,14 @@
 use super::*;
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn submit_prepared(
     binding: &mut BindingWorker,
     root_ifindex: i32,
     queue_idx: usize,
     phase: CoSServicePhase,
     batch_bytes: u64,
+    residual_reservation: ResidualSurplusReservation,
     mut items: VecDeque<PreparedTxRequest>,
     now_ns: u64,
     shared_recycles: &mut Vec<(u32, u64)>,
@@ -104,6 +106,7 @@ pub(super) fn submit_prepared(
                 queue_idx,
                 phase,
                 batch_bytes,
+                residual_reservation,
                 bytes,
                 packets,
                 items,
@@ -171,6 +174,17 @@ pub(super) fn submit_prepared(
             cos_batch_tx_made_progress(Ok((packets, bytes)))
         }
         Err(TxError::Retry(reason)) => {
+            // #19144: nothing was transmitted, so refund 100% of any
+            // pre-submit shared residual reservation before restoring items.
+            refund_unused_residual_surplus(
+                binding
+                    .cos
+                    .cos_fast_interfaces
+                    .get(&root_ifindex)
+                    .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_deref()),
+                residual_reservation,
+                0,
+            );
             // #4971: expected TX backpressure — lock-free status, no
             // `last_error` mutex on the send hot path.
             binding.live.set_tx_retry_status(reason);
@@ -205,6 +219,17 @@ pub(super) fn submit_prepared(
             cos_batch_tx_made_progress(Err(TxError::Retry(reason)))
         }
         Err(TxError::Drop(reason)) => {
+            // #19144: nothing was transmitted, so refund 100% of any
+            // pre-submit shared residual reservation before restoring items.
+            refund_unused_residual_surplus(
+                binding
+                    .cos
+                    .cos_fast_interfaces
+                    .get(&root_ifindex)
+                    .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_deref()),
+                residual_reservation,
+                0,
+            );
             // #15786: all-invalid batch — every frame was already
             // recycled + counted per frame in `record_prepared_drop`,
             // and `items` is empty, so there is nothing to restore.

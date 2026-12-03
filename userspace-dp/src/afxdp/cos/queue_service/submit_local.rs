@@ -13,12 +13,14 @@
 use super::*;
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn submit_local(
     binding: &mut BindingWorker,
     root_ifindex: i32,
     queue_idx: usize,
     phase: CoSServicePhase,
     batch_bytes: u64,
+    residual_reservation: ResidualSurplusReservation,
     mut items: VecDeque<TxRequest>,
     now_ns: u64,
     shared_recycles: &mut Vec<(u32, u64)>,
@@ -135,6 +137,7 @@ pub(super) fn submit_local(
                 queue_idx,
                 phase,
                 batch_bytes,
+                residual_reservation,
                 bytes,
                 packets,
                 items,
@@ -212,6 +215,17 @@ pub(super) fn submit_local(
             cos_batch_tx_made_progress(Ok((packets, bytes)))
         }
         Err(TxError::Retry(reason)) => {
+            // #19144: nothing was transmitted, so refund 100% of any
+            // pre-submit shared residual reservation before restoring items.
+            refund_unused_residual_surplus(
+                binding
+                    .cos
+                    .cos_fast_interfaces
+                    .get(&root_ifindex)
+                    .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_deref()),
+                residual_reservation,
+                0,
+            );
             // #4971: expected TX backpressure — record the reason
             // lock-free instead of taking the `last_error` mutex.
             binding.live.set_tx_retry_status(reason);
@@ -247,6 +261,17 @@ pub(super) fn submit_local(
             cos_batch_tx_made_progress(Err(TxError::Retry(reason)))
         }
         Err(TxError::Drop(reason)) => {
+            // #19144: nothing was transmitted, so refund 100% of any
+            // pre-submit shared residual reservation before restoring items.
+            refund_unused_residual_surplus(
+                binding
+                    .cos
+                    .cos_fast_interfaces
+                    .get(&root_ifindex)
+                    .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_deref()),
+                residual_reservation,
+                0,
+            );
             binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
             // #710: frame-level submit drop during CoS batch
             // transmit; items are restored to the queue head,

@@ -1077,7 +1077,7 @@ fn a_colocated_turn_takes_at_most_its_packet_limit_of_mixed_sizes_19100() {
         &mut root,
         now,
         SurplusPass::Colocated { max_packets: 2 },
-        Some(3_000),
+        NonExactSurplusBudget::Local(3_000),
         RootGrantLimit::FULL,
         &mut local_scratch,
         &mut prepared_scratch,

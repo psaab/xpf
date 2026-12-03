@@ -397,6 +397,7 @@ fn tx_retry_status_lock_free_4971() {
         0,
         CoSServicePhase::Surplus,
         128,
+        ResidualSurplusReservation::default(),
         items,
         now_ns,
         &mut shared_recycles,

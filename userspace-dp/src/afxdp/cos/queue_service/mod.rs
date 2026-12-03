@@ -22,8 +22,8 @@ use crate::afxdp::neighbor::monotonic_nanos;
 use crate::afxdp::types::{
     CoSInterfaceRuntime, CoSOversubscriptionPolicy, CoSPendingTxItem, CoSQueueRuntime,
     ExactDemandQueueMask, ExactLocalScratchTxRequest, ExactPreparedScratchTxRequest,
-    PreparedTxRecycle, PreparedTxRequest, SharedCoSExactBacklog, SharedCoSRootLease, TxRequest,
-    WorkerCoSQueueFastPath, COS_PRIORITY_LEVELS,
+    PreparedTxRecycle, PreparedTxRequest, ResidualSurplusReservation, SharedCoSExactBacklog,
+    SharedCoSRootLease, TxRequest, WorkerCoSQueueFastPath, COS_PRIORITY_LEVELS,
 };
 use crate::afxdp::umem::MmapArea;
 use crate::afxdp::worker::BindingWorker;
@@ -83,7 +83,10 @@ pub(in crate::afxdp) use residual::{
 mod selectors;
 mod settle;
 mod waterfill;
-use residual::{build_colocated_nonexact_turn_batch, nonexact_surplus_budget_under_exact_demand};
+use residual::{
+    build_colocated_nonexact_turn_batch, nonexact_surplus_budget_under_exact_demand,
+    NonExactSurplusBudget,
+};
 #[cfg(test)]
 use residual::residual_rate_and_burst;
 
@@ -136,9 +139,10 @@ use super::tx_completion::{
     count_park_reason, count_tx_ring_full_submit_stall,
     count_tx_ring_full_submit_stall_on_interfaces, park_cos_queue, prime_cos_root_for_service,
     publish_cos_exact_backlog_on_cos, record_exact_park_demand, refresh_cos_interface_activity,
-    refresh_cos_interface_activity_on_cos, republish_cos_exact_demand_if_changed,
-    restore_cos_local_items_inner, restore_cos_prepared_items_inner,
-    return_unspent_batch_root_credit, CoSServicePhase, ParkReason, RootGrantLimit,
+    refresh_cos_interface_activity_on_cos, refund_unused_residual_surplus,
+    republish_cos_exact_demand_if_changed, restore_cos_local_items_inner,
+    restore_cos_prepared_items_inner, return_unspent_batch_root_credit, CoSServicePhase,
+    ParkReason, RootGrantLimit,
 };
 // Back-edges to crate::afxdp::tx are XSK-ring / worker-binding /
 // prepared-frame primitives — primitives that own the kernel ring
@@ -155,14 +159,45 @@ pub(in crate::afxdp) enum CoSBatch {
         queue_idx: usize,
         phase: CoSServicePhase,
         batch_bytes: u64,
+        /// #19144: pre-submit reservation taken from `SharedCoSExactBacklog`
+        /// (0 bytes unless this is an ordinary non-exact surplus batch under
+        /// shared exact demand). Settled on transmit/retry/drop.
+        residual_reservation: ResidualSurplusReservation,
         items: VecDeque<TxRequest>,
     },
     Prepared {
         queue_idx: usize,
         phase: CoSServicePhase,
         batch_bytes: u64,
+        /// #19144: pre-submit reservation taken from `SharedCoSExactBacklog`
+        /// (0 bytes unless this is an ordinary non-exact surplus batch under
+        /// shared exact demand). Settled on transmit/retry/drop.
+        residual_reservation: ResidualSurplusReservation,
         items: VecDeque<PreparedTxRequest>,
     },
+}
+
+impl CoSBatch {
+    #[inline]
+    pub(super) fn batch_bytes(&self) -> u64 {
+        match self {
+            Self::Local { batch_bytes, .. } | Self::Prepared { batch_bytes, .. } => *batch_bytes,
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_residual_reservation(&mut self, reservation: ResidualSurplusReservation) {
+        match self {
+            Self::Local {
+                residual_reservation,
+                ..
+            }
+            | Self::Prepared {
+                residual_reservation,
+                ..
+            } => *residual_reservation = reservation,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -537,23 +537,15 @@ and nothing is owed.
   from the pool (CoV 0.49 against 0.333).
 - **The class bound.** Class 11 may exceed the residual R by the colocated
   share (lab: 1.34 against 1.0).
-  - Ordinary surplus is held to R by the shared pool only up to the pool's
-    read-then-debit race. The pool is read before transmit and debited after
-    it, with a saturating debit.
-    - **The bound holds for one group.** For ONE group of overlapping batch
-      attempts, each spender contributing at most one batch, the overspend
-      is at most (spenders − 1) × B, with B the largest batch. That excess is
-      forgiven, not carried.
-    - **It does not hold for an arbitrary spender's read-to-debit
-      interval.** A stalled reader can straddle later races. W1 reads B and
-      stalls; W2 and W3 race twice more after refills; W1 then sends. That is
-      7B sent against 3B credited, an excess of 4B, more than 2B.
-    - **Excess accumulates.** Every race's excess is forgiven, so repeated
-      races add up. With k spenders in lockstep, ordinary surplus can run
-      near k × R in the long run, capped only by the root lease and the
-      shaping rate.
-  - That race predates this stack: it is on master since fb33f3ae9a.
-    Reserve-before-submit is tracked as #19144.
+  - Ordinary surplus is strictly held to R (plus burst) by the shared residual
+    pool via lock-free **reserve-before-submit** (#19144): the selector
+    atomically reserves a bounded visit budget via CAS before building or
+    transmitting the batch, immediately refunds any unbuilt excess
+    (`reserved - batch_bytes`, or 100% on an aborted/empty build), and
+    settlement refunds any unsent remainder (`reserved - sent_bytes`, or 100%
+    on `Retry`/`Drop`), clamped to the burst ceiling and generation-guarded
+    against resets (#7206 A1-b5-F4). Overlapping concurrent spenders cannot
+    overspend the pool.
 - **Not addressed here.** A small exact class on a slow worker beside a large
   residual (8g of 25g on a 6g worker) loses about 20% of its rate through the
   ordinary shared-pool path. That loss exists unchanged on master and is

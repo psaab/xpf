@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::afxdp::tx_frame_capacity;
 use crate::afxdp::types::{
     CoSInterfaceRuntime, CoSPendingTxItem, CoSQueueRuntime, ExactDemandQueueMask,
-    PreparedTxRequest, SharedCoSQueueLease, SharedCoSRootLease, TxRequest,
-    COS_TIMER_WHEEL_L0_SLOTS, COS_TIMER_WHEEL_L1_SLOTS,
+    PreparedTxRequest, ResidualSurplusReservation, SharedCoSExactBacklog, SharedCoSQueueLease,
+    SharedCoSRootLease, TxRequest, COS_TIMER_WHEEL_L0_SLOTS, COS_TIMER_WHEEL_L1_SLOTS,
 };
 use crate::afxdp::worker::BindingWorker;
 
@@ -815,18 +815,25 @@ fn interface_has_backlogged_exact_queue(
     root_has_backlogged_exact_queue(root) || peer_exact_backlogged
 }
 
+/// #19144: settle an in-flight shared residual-surplus reservation by
+/// refunding any reserved bytes that were not transmitted (partial submit,
+/// zero-byte submit, Retry, Drop, or root teardown).
 #[inline]
-fn peer_exact_demand_queue_mask(
-    binding: &BindingWorker,
-    root_ifindex: i32,
-) -> ExactDemandQueueMask {
-    binding
-        .cos
-        .cos_fast_interfaces
-        .get(&root_ifindex)
-        .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_ref())
-        .map(|backlog| backlog.peer_exact_demand_queue_mask(binding.slot))
-        .unwrap_or(ExactDemandQueueMask::EMPTY)
+pub(in crate::afxdp) fn refund_unused_residual_surplus(
+    shared_exact_backlog: Option<&SharedCoSExactBacklog>,
+    reservation: ResidualSurplusReservation,
+    sent_bytes: u64,
+) {
+    let unused = reservation.reserved_bytes.saturating_sub(sent_bytes);
+    if unused > 0
+        && let Some(backlog) = shared_exact_backlog
+    {
+        backlog.refund_residual_surplus_budget(
+            unused,
+            reservation.generation,
+            reservation.burst_bytes,
+        );
+    }
 }
 
 #[inline]
@@ -1077,6 +1084,7 @@ pub(in crate::afxdp) fn apply_cos_send_result(
     queue_idx: usize,
     phase: CoSServicePhase,
     batch_bytes: u64,
+    residual_reservation: ResidualSurplusReservation,
     sent_bytes: u64,
     sent_packets: u64,
     mut retry: VecDeque<TxRequest>,
@@ -1093,44 +1101,42 @@ pub(in crate::afxdp) fn apply_cos_send_result(
     let binding_slot = binding.slot;
     // #4972: borrow the shared exact-backlog `Arc` from the disjoint
     // `cos_fast_interfaces` field instead of cloning it per settlement.
-    // The mutable borrow below is of `cos_interfaces` (a separate field),
-    // and `peer_exact_demand_queue_mask` takes `&BindingWorker`, so the
-    // read-borrow held across both is sound.
+    // #19144: settle the pre-submit shared residual reservation BEFORE any
+    // early exit (including root teardown) so unsent bytes are never leaked.
     let shared_exact_backlog = binding
         .cos
         .cos_fast_interfaces
         .get(&root_ifindex)
         .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_ref());
-    let peer_exact_backlogged = binding
-        .cos
-        .cos_fast_interfaces
-        .get(&root_ifindex)
-        .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_ref())
-        .is_some_and(|backlog| backlog.has_peer_backlog(binding_slot));
-    let peer_exact_demand_mask = peer_exact_demand_queue_mask(binding, root_ifindex);
+    refund_unused_residual_surplus(
+        shared_exact_backlog.map(|backlog| &**backlog),
+        residual_reservation,
+        sent_bytes,
+    );
+    let peer_exact_backlogged =
+        shared_exact_backlog.is_some_and(|backlog| backlog.has_peer_backlog(binding_slot));
+    let has_shared_backlog = shared_exact_backlog.is_some();
     {
         let Some(root) = binding.cos.cos_interfaces.get_mut(&root_ifindex) else {
             return retry;
         };
-        let exact_demand_mask = local_exact_demand_mask(root) | peer_exact_demand_mask;
-        let exact_demand_rate = exact_demand_rate_bytes_for_mask(root, exact_demand_mask);
         let exact_backlogged = sent_bytes > 0
             && root
                 .queues
                 .get(queue_idx)
                 .is_some_and(|queue| !queue.config.exact)
             && interface_has_backlogged_exact_queue(root, peer_exact_backlogged);
-        let mut debit_nonexact_surplus_budget = false;
+        let mut debit_private_nonexact_surplus_budget = false;
         // #19100 v6-local: a turn is charged to its own credit and pace, not
         // to the shared residual pool.
         let turn = std::mem::take(&mut root.v6_inflight_turn);
         if let Some(queue) = root.queues.get_mut(queue_idx) {
             lease_consume_queue_idx = Some(queue_idx);
-            debit_nonexact_surplus_budget = !turn
+            debit_private_nonexact_surplus_budget = !has_shared_backlog
+                && !turn
                 && sent_bytes > 0
                 && !queue.config.exact
-                && matches!(phase, CoSServicePhase::Surplus)
-                && exact_demand_rate > 0;
+                && matches!(phase, CoSServicePhase::Surplus);
             let retry_bytes = restore_cos_local_items_inner(queue, &mut retry);
             queue.hot.queued_bytes = queue
                 .hot
@@ -1164,14 +1170,12 @@ pub(in crate::afxdp) fn apply_cos_send_result(
             // pace and to both credits, carrying debt (`v61_settle_turn`).
             crate::afxdp::cos::queue_service::v61_settle_turn(root, sent_bytes, sent_packets);
         }
-        if debit_nonexact_surplus_budget {
-            if let Some(backlog) = shared_exact_backlog {
-                backlog.consume_residual_surplus_budget(sent_bytes);
-            } else {
-                root.nonexact_surplus_under_exact_tokens = root
-                    .nonexact_surplus_under_exact_tokens
-                    .saturating_sub(sent_bytes);
-            }
+        if debit_private_nonexact_surplus_budget
+            && exact_demand_rate_bytes_for_mask(root, local_exact_demand_mask(root)) > 0
+        {
+            root.nonexact_surplus_under_exact_tokens = root
+                .nonexact_surplus_under_exact_tokens
+                .saturating_sub(sent_bytes);
         }
         root.tokens = root.tokens.saturating_sub(sent_bytes);
     }
@@ -1210,6 +1214,7 @@ pub(in crate::afxdp) fn apply_cos_prepared_result(
     queue_idx: usize,
     phase: CoSServicePhase,
     batch_bytes: u64,
+    residual_reservation: ResidualSurplusReservation,
     sent_bytes: u64,
     sent_packets: u64,
     mut retry: VecDeque<PreparedTxRequest>,
@@ -1225,43 +1230,43 @@ pub(in crate::afxdp) fn apply_cos_prepared_result(
     let mut lease_consume_queue_idx = None;
     let binding_slot = binding.slot;
     // #4972: borrow the shared exact-backlog `Arc` from the disjoint
-    // `cos_fast_interfaces` field instead of cloning it per settlement
-    // (see `apply_cos_send_result` for the borrow-split rationale).
+    // `cos_fast_interfaces` field instead of cloning it per settlement.
+    // #19144: settle the pre-submit shared residual reservation BEFORE any
+    // early exit (including root teardown) so unsent bytes are never leaked.
     let shared_exact_backlog = binding
         .cos
         .cos_fast_interfaces
         .get(&root_ifindex)
         .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_ref());
-    let peer_exact_backlogged = binding
-        .cos
-        .cos_fast_interfaces
-        .get(&root_ifindex)
-        .and_then(|iface_fast| iface_fast.shared_exact_backlog.as_ref())
-        .is_some_and(|backlog| backlog.has_peer_backlog(binding_slot));
-    let peer_exact_demand_mask = peer_exact_demand_queue_mask(binding, root_ifindex);
+    refund_unused_residual_surplus(
+        shared_exact_backlog.map(|backlog| &**backlog),
+        residual_reservation,
+        sent_bytes,
+    );
+    let peer_exact_backlogged =
+        shared_exact_backlog.is_some_and(|backlog| backlog.has_peer_backlog(binding_slot));
+    let has_shared_backlog = shared_exact_backlog.is_some();
     {
         let Some(root) = binding.cos.cos_interfaces.get_mut(&root_ifindex) else {
             return retry;
         };
-        let exact_demand_mask = local_exact_demand_mask(root) | peer_exact_demand_mask;
-        let exact_demand_rate = exact_demand_rate_bytes_for_mask(root, exact_demand_mask);
         let exact_backlogged = sent_bytes > 0
             && root
                 .queues
                 .get(queue_idx)
                 .is_some_and(|queue| !queue.config.exact)
             && interface_has_backlogged_exact_queue(root, peer_exact_backlogged);
-        let mut debit_nonexact_surplus_budget = false;
+        let mut debit_private_nonexact_surplus_budget = false;
         // #19100 v6-local: a turn is charged to its own credit and pace, not
         // to the shared residual pool.
         let turn = std::mem::take(&mut root.v6_inflight_turn);
         if let Some(queue) = root.queues.get_mut(queue_idx) {
             lease_consume_queue_idx = Some(queue_idx);
-            debit_nonexact_surplus_budget = !turn
+            debit_private_nonexact_surplus_budget = !has_shared_backlog
+                && !turn
                 && sent_bytes > 0
                 && !queue.config.exact
-                && matches!(phase, CoSServicePhase::Surplus)
-                && exact_demand_rate > 0;
+                && matches!(phase, CoSServicePhase::Surplus);
             let retry_bytes = restore_cos_prepared_items_inner(queue, &mut retry);
             queue.hot.queued_bytes = queue
                 .hot
@@ -1297,14 +1302,12 @@ pub(in crate::afxdp) fn apply_cos_prepared_result(
             // pace and to both credits, carrying debt (`v61_settle_turn`).
             crate::afxdp::cos::queue_service::v61_settle_turn(root, sent_bytes, sent_packets);
         }
-        if debit_nonexact_surplus_budget {
-            if let Some(backlog) = shared_exact_backlog {
-                backlog.consume_residual_surplus_budget(sent_bytes);
-            } else {
-                root.nonexact_surplus_under_exact_tokens = root
-                    .nonexact_surplus_under_exact_tokens
-                    .saturating_sub(sent_bytes);
-            }
+        if debit_private_nonexact_surplus_budget
+            && exact_demand_rate_bytes_for_mask(root, local_exact_demand_mask(root)) > 0
+        {
+            root.nonexact_surplus_under_exact_tokens = root
+                .nonexact_surplus_under_exact_tokens
+                .saturating_sub(sent_bytes);
         }
         root.tokens = root.tokens.saturating_sub(sent_bytes);
     }
