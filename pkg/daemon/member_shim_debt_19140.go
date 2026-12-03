@@ -264,13 +264,40 @@ func memberShimRGs(cfg *config.Config) map[string][]int {
 	owners := cfg.RethRGOwners()
 	out := map[string][]int{}
 	for reth, phys := range cfg.RethToPhysical() {
-		rg := owners[reth]
-		if rg <= 0 {
+		rg, ok := cfg.RefRGFromOwners(reth, owners)
+		if !ok || rg <= 0 {
 			continue
 		}
 		name := config.LinuxIfName(phys)
 		out[name] = append(out[name], rg)
 	}
+	return out
+}
+
+// memberShimMembersForRG returns the sorted Linux names of local RETH data
+// members whose readiness applies to rgID (#19176): members of RETHs owned by
+// rgID, plus any configured local RETH member whose RETH has no determinable
+// positive RG (fail-closed to every data RG).
+func memberShimMembersForRG(cfg *config.Config, rgID int) []string {
+	if cfg == nil || cfg.Chassis.Cluster == nil || rgID <= 0 {
+		return nil
+	}
+	owners := cfg.RethRGOwners()
+	seen := map[string]struct{}{}
+	for reth, phys := range cfg.RethToPhysical() {
+		rg, ok := cfg.RefRGFromOwners(reth, owners)
+		if (ok && rg == rgID) || !ok || rg <= 0 {
+			seen[config.LinuxIfName(phys)] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
 	return out
 }
 

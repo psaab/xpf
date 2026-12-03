@@ -2898,21 +2898,25 @@ re-resolves that config's members to their (possibly new) ifindexes. A stale
 retained publication can never install its own, older membership. So a post-
 acceptance `DetachXDP` lifts the blocker at once. Two scope choices are
 deliberate:
-- **The reason is node-global.** One generic member makes the node not
-  takeover-ready for EVERY RG while the peer is alive, including an RG whose
-  members are native. Readiness has no per-RG input here, and a generic member
-  is a node fault.
-- **A symmetric fault costs up to 2 min on a cold boot.** If both nodes are
-  provisioned identically (both members generic), each sees the other alive and
-  neither is ready. On a cold boot no node owns the RGs until the degraded
-  fallback (`DefaultDegradedPromoteTimeout`, 2 min). A crash takeover is NOT
-  delayed: on a genuine peer loss the election bypasses readiness.
+- **The reason is per-RG for takeover readiness (#19176), node-wide for
+  metrics.** `TakeoverReadyForPeerRG(peerAlive, rgID)` scopes a generic or
+  missing/unverified RETH member to the RG(s) of that member's RETH (failing
+  closed to all data RGs only when a member's owning RG cannot be determined),
+  so a broken member on RG2 does not withhold RG1. Unscoped queries
+  (`TakeoverReady`, `TakeoverReadyForPeer`, `HATakeoverReadiness`) pass
+  `rgID <= 0`, so node-wide Prometheus metrics still surface any broken member.
+- **A symmetric fault on the same RG costs up to 2 min on a cold boot.** If
+  both nodes are provisioned identically (both members generic or missing on
+  the same RG), each sees the other alive and neither is ready for that RG. On
+  a cold boot no node owns that RG until the degraded fallback
+  (`DefaultDegradedPromoteTimeout`, 2 min). A crash takeover is NOT delayed:
+  on a genuine peer loss the election bypasses readiness.
 
 A member with NO XDP at all (a failed refresh attach) is the companion
 `xdp_missing_data_member` reason, with the same two scope choices and no
 automatic retry; see "The refresh never waits" above. A PRIMARY in that state
-keeps its RGs (readiness gates taking an RG, not keeping one); that policy is
-#19140.
+keeps its RGs on readiness alone (readiness gates taking an RG, not keeping
+one); peer-driven takeover on member-shim debt is #19140.
 
 Cells:
 - `xdp_attach_occupied_19110_test.go` and `xdp_stale_link_release_19110_test.go`
@@ -2933,9 +2937,16 @@ data member as one of:
 - **unverified;**
 - **not-required.**
 
-`missingDataMemberReasonsLocked` formats readiness reasons from it (missing
-and unverified members). So readiness and the published view cannot
-disagree; `TestMemberShimVerdictMatchesReadiness19140` pins that.
+`missingDataMemberReasonsForRGLocked` and `genericDataMemberReasonsForRGLocked`
+format readiness reasons from the config authority scoped to the queried RG
+(`TakeoverReadyForPeerRG`, #19176): each `DataMemberShimState` carries the
+sorted positive RG IDs of the RETH(s) it serves (`RGs`) plus `RGUnknown` when
+any served RETH has no determinable positive RG (fail-closed to all data RGs).
+Unscoped queries (`TakeoverReady`, `TakeoverReadyForPeer`, `HATakeoverReadiness`)
+pass `rgID <= 0` so node-wide Prometheus metrics continue to surface any broken
+member. So readiness and the published view cannot disagree;
+`TestMemberShimVerdictMatchesReadiness19140` and `missing_data_member_19176_test.go`
+pin that.
 
 The classification is published under the mutex into an `atomic.Pointer`
 whenever an input changes:

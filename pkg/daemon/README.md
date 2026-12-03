@@ -5478,9 +5478,12 @@ member-shim debt and the peer-driven takeover"):
 - a lone owner, or one whose peer predates #19140, keeps the RG;
 - two charged nodes do not move.
 
-The daemon's readiness pass (`reconcileRGState`) is unchanged by #19140: the
-requester's gate is the same `SetRGReady` readiness and live transfer-readiness
-callback an operator transfer uses.
+The daemon's readiness pass (`reconcileRGState`) queries userspace readiness
+per RG via `TakeoverReadyForPeerRG(peerAlive, rgID)` (#19176), so a broken or
+unverified RETH member on RG2 does not mark RG1 not-ready in `SetRGReady` (while
+truly node-global reasons and any member with an undeterminable RG fail closed
+to all data RGs). `memberShimTransferReadiness(rgID)` applies the same per-RG
+scoping and unknown-RG fail-closed rule at live transfer reservation.
 
 **Level-triggered** (r23 P3-2): every tick re-installs a charge the producer
 still holds when the cluster no longer carries it (`HasMonitorDebt`, which runs
@@ -5512,7 +5515,7 @@ sourced through the callback-free `cluster.Manager.MonitorFailuresByGroup()`
 accessor (#19169 — never `GroupStates`, which runs transfer-readiness probes)
 and reading debt PRESENCE rather than RG weight (the debt moves no weight).
 
-Cells, in `member_shim_debt_19140_test.go`:
+Cells, in `member_shim_debt_19140_test.go` and `member_shim_readiness_19176_test.go`:
 - **D1:** the grace, on the member's RG only;
 - **D2:** unverified and stale evidence install and clear nothing;
 - **D3:** the clear-hold, and a flutter inside it;
@@ -5757,7 +5760,8 @@ The helper-side part of each RG's demotion still runs per RG, in turn. What
       `clearRethServicesForRG` also does RA, DHCP-enqueue and DDNS /
       proxy-ARP work, but none of it touches the userspace Manager.
 - **The RECONCILE pass** releases a helper-down demotion's direct VIPs
-  FIRST, above its per-RG takeover readiness. `TakeoverReadyForPeer` takes
+  FIRST, above its per-RG takeover readiness. `TakeoverReadyForPeerRG` (and
+  legacy `TakeoverReadyForPeer`) takes
   `m.mu`, so the pass's own RG writes can still wait behind it. Only the VIP
   release moved ahead of that wait.
 

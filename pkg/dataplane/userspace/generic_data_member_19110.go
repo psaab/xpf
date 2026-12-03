@@ -151,12 +151,39 @@ func logGenericDataMembers(reasons []string) {
 	slog.Info("no RETH data member is in generic XDP mode any more", "issue", "#19110")
 }
 
-// genericDataMemberReasonsLocked returns the readiness reasons, computed from
-// the shim's LIVE record. Caller holds m.mu (lock order: userspace m.mu, then
-// the shim manager's own mutex, as for XDPLinks in the refresh reconcile).
+// genericDataMemberReasonsLocked returns the unscoped (node-wide) readiness
+// reasons, computed from the shim's LIVE record. Caller holds m.mu (lock order:
+// userspace m.mu, then the shim manager's own mutex, as for XDPLinks in the
+// refresh reconcile).
 func (m *Manager) genericDataMemberReasonsLocked(peerAlive bool) []string {
+	return m.genericDataMemberReasonsForRGLocked(peerAlive, 0)
+}
+
+// genericDataMemberReasonsForRGLocked returns the unintended-generic-XDP
+// readiness reasons scoped to rgID (#19176). When rgID <= 0 (node-wide query)
+// or when a member's owning RG cannot be determined from genericDataMemberCfg,
+// that member applies fail-closed. Caller holds m.mu.
+func (m *Manager) genericDataMemberReasonsForRGLocked(peerAlive bool, rgID int) []string {
 	if !peerAlive || len(m.genericDataMemberNames) == 0 {
 		return nil
 	}
-	return genericDataMemberReasonsFor(m.genericDataMemberNames, m.unintendedGenericXDP())
+	if rgID <= 0 {
+		return genericDataMemberReasonsFor(m.genericDataMemberNames, m.unintendedGenericXDP())
+	}
+	configured := localDataMembers(m.genericDataMemberCfg)
+	byName := make(map[string]dataMember, len(configured))
+	for _, mem := range configured {
+		byName[mem.linuxName] = mem
+	}
+	scoped := make(map[int]string, len(m.genericDataMemberNames))
+	for ifindex, name := range m.genericDataMemberNames {
+		mem, ok := byName[name]
+		if !ok || mem.appliesToRG(rgID) {
+			scoped[ifindex] = name
+		}
+	}
+	if len(scoped) == 0 {
+		return nil
+	}
+	return genericDataMemberReasonsFor(scoped, m.unintendedGenericXDP())
 }

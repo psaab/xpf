@@ -306,7 +306,7 @@ ANDs four inputs and calls `SetRGReady`:
 | interfaces | `Monitor.RGInterfaceReady` (`monitor.go`) | a LOCAL required interface is missing or down. An interface whose FPC slot maps to the peer node is skipped — it cannot exist locally. |
 | VRRP | `vrrp.Manager.RGVRRPReady` + `InSyncHold` (#14406) | a desired RETH instance is in `unbuiltDesired` (#5641), or the RG has RETH interfaces and no instance at all, or the VRRP sync-hold is active (bounded startup hold until bulk session sync, mirroring the NoRETH #7162 term). `checkNoRethTakeoverReadiness` replaces this in no-RETH-VRRP mode. |
 | fabric | `d.fabricPopulated` | the fabric forwarding path is unpopulated. Forced ready when the peer is not alive. |
-| userspace dataplane | `TakeoverReady()` on the published runtime | fail-closed: config says userspace but no dataplane is published. |
+| userspace dataplane | `TakeoverReadyForPeerRG(peerAlive, rgID)` on the published runtime (#16844, #19176) | fail-closed: config says userspace but no dataplane is published. Node-global gates (helper, arm, XSK liveness, fabric) apply to all data RGs; per-RETH-member XDP gates (missing/unverified shim, unintended generic XDP) apply only to the RG(s) of that member's RETH (fail-closed to all RGs if owning RG is unknown). |
 
 `SetRGReady` (`readiness.go`) stamps `ReadySince` on the not-ready -> ready edge
 and arms a `holdTimer` to re-run the election when the hold expires; the
@@ -4254,9 +4254,15 @@ evaluates one chain per RG:
   same gate an operator transfer uses, re-checked at the commit. It is no
   longer a value advertised by another node. r23's R2 (the stamping pass's
   window) went with the stamp.
-- **The requester's member-shim reason is node-global** (#19176). One
-  shim-less or unverified member on the requester makes `rg.Ready` false for
-  every data RG, so it requests none. It fails safe: the owner keeps the RG.
+- **Per-RG member-shim readiness** (#19176, retiring the prior node-global
+  residual). The userspace readiness query (`TakeoverReadyForPeerRG`) scopes
+  missing/unverified RETH data-member and unintended-generic-XDP reasons to the
+  RG(s) of that member's RETH, failing closed to all data RGs only when a
+  member's owning RG cannot be determined. A peer with a broken RG2 member and
+  healthy RG1 members keeps `rg.Ready` true for RG1 and takes over RG1 while
+  leaving RG2 alone; active/active nodes with different broken RGs swap both.
+  Truly node-global blockers (helper not running, forwarding unarmed, XSK
+  liveness, unpublished snapshot, unresolved fabric) remain node-global.
 - **The #18715 ownerless re-promotion guard stays arm-only.** A node with one
   broken RETH member reclaiming an ownerless RG beats leaving it ownerless;
   #19110 readiness still gates it.
@@ -4268,13 +4274,15 @@ staleness one layer down, the last to the cached inputs of the evaluation
 itself. The user chose to remove the mechanism (`docs/log/19140.md`). The
 `XPFR` section never shipped, so it was removed without a compatibility shim.
 
-Cells: `member_shim_debt_19140_test.go`, P1 to P9. They drive two real
-Managers both ways through the #18715 transfer harness: the takeover as one
-transfer, the owner keeping the RG without a request (old requester, old
-owner), a charged requester never requesting, the requester's readiness
-(unready, refused live, lapsing after the ack), the owner recovering before
-the request, the backoff across a readiness flap, the takeover running the
-other way, a lone owner, and the debt moving no weight.
+Cells: `member_shim_debt_19140_test.go`, P1 to P9, and `member_shim_per_rg_19176_test.go`.
+They drive two real Managers both ways through the #18715 transfer harness:
+the takeover as one transfer, the owner keeping the RG without a request (old
+requester, old owner), a charged requester never requesting, the requester's
+readiness (unready, refused live, lapsing after the ack), the owner recovering
+before the request, the backoff across a readiness flap, the takeover running
+the other way, a lone owner, the debt moving no weight, and per-RG scoping
+(#19176: different broken RGs, active/active swap, same broken RG fail-safe,
+and node-global not-ready withholding all data RGs).
 
 ## A clamped monitor weight is visible to the operator (#6589)
 

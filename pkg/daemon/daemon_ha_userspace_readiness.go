@@ -28,6 +28,16 @@ type userspacePeerAwareTakeoverReadiness interface {
 	TakeoverReadyForPeer(peerAlive bool) (bool, []string)
 }
 
+// userspacePeerRGAwareTakeoverReadiness is the #19176 per-RG,
+// peer-liveness-aware form of the userspace readiness query. Per-RETH-member
+// reasons (missing/unverified XDP shim and unintended generic XDP) apply only
+// to the RG(s) that the affected member serves, while truly node-global
+// reasons continue to apply to every RG. Backends implementing only the
+// coarser interfaces keep their node-global behavior.
+type userspacePeerRGAwareTakeoverReadiness interface {
+	TakeoverReadyForPeerRG(peerAlive bool, rgID int) (bool, []string)
+}
+
 func (d *Daemon) tryPrepareUserspaceRGDemotion(rgID int) {
 	if d.tryPrepareDemotionFn != nil {
 		d.tryPrepareDemotionFn(rgID)
@@ -170,30 +180,26 @@ func (d *Daemon) memberShimTransferReadiness(rgID int) (bool, []string) {
 		activeCfg = d.store.ActiveConfig()
 	}
 	if activeCfg != nil && v.Config != activeCfg {
-		for _, rgs := range memberShimRGs(activeCfg) {
-			for _, id := range rgs {
-				if id == rgID {
-					return false, []string{fmt.Sprintf(
-						"userspace RETH member XDP shim verdict not yet observed against current config for RG %d", rgID)}
-				}
-			}
+		if len(memberShimMembersForRG(activeCfg, rgID)) > 0 {
+			return false, []string{fmt.Sprintf(
+				"userspace RETH member XDP shim verdict not yet observed against current config for RG %d", rgID)}
 		}
 		return true, nil
 	}
-	memberRGs := memberShimRGs(v.Config)
 	var rgMembers []string
-	for name, rgs := range memberRGs {
-		for _, id := range rgs {
-			if id == rgID {
-				rgMembers = append(rgMembers, name)
-				break
+	if v.Config != nil {
+		rgMembers = memberShimMembersForRG(v.Config, rgID)
+	} else {
+		for _, mem := range v.Members {
+			if mem.AppliesToRG(rgID) {
+				rgMembers = append(rgMembers, mem.LinuxName)
 			}
 		}
+		sort.Strings(rgMembers)
 	}
 	if len(rgMembers) == 0 {
 		return true, nil
 	}
-	sort.Strings(rgMembers)
 	byName := make(map[string]dpuserspace.DataMemberShimState, len(v.Members))
 	for _, mem := range v.Members {
 		byName[mem.LinuxName] = mem
@@ -438,6 +444,9 @@ func (d *Daemon) checkUserspaceTakeoverReadinessFor(rt dataplane.RuntimeDataPlan
 	// not ready — never report takeover-ready for an absent backend.
 	if rt == nil {
 		return false, []string{fmt.Sprintf("userspace dataplane not initialized for RG %d", rgID)}
+	}
+	if rgAware, ok := rt.(userspacePeerRGAwareTakeoverReadiness); ok {
+		return rgAware.TakeoverReadyForPeerRG(peerAlive, rgID)
 	}
 	if peerAware, ok := rt.(userspacePeerAwareTakeoverReadiness); ok {
 		return peerAware.TakeoverReadyForPeer(peerAlive)
