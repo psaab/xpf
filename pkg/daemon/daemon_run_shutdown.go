@@ -457,7 +457,8 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 
 	// #9686 / #10643: close kernel transit before detaching/closing the
 	// dataplane (fail-closed HA stop and standalone stop; HA hitless-restart
-	// leaves forwarding open while the peer takes over via resign/priority-0).
+	// leaves kernel-transit sysctls/barrier untouched while the peer takes over
+	// via resign/priority-0 and userspace Close() stops the helper, #19101).
 	if !hitless || !haMode {
 		reason := "HA fail-closed stop: closing kernel transit before the dataplane detach"
 		if !haMode {
@@ -613,7 +614,9 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		}
 		dataplaneStopped = budget.runStep("dataplane-stop", shutdownDataplaneStopCap, resetReserve, func() {
 			if hitless {
-				// Hitless: close Go handles only — BPF programs keep running (#9847).
+				// Hitless: preserve pinned BPF maps and XDP links instead of
+				// tearing them down (#9847); on the userspace dataplane, Close()
+				// still stops the helper so transit pauses (#19101).
 				if err := rt.Close(); err != nil {
 					slog.Error("hitless shutdown degraded: BPF state not preserved", "err", err)
 				} else {
