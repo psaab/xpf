@@ -192,6 +192,12 @@ func (m *Manager) awaitPeerFenceLocked() bool {
 	m.mu.Unlock()
 	ack, err := fn(FenceConfirmTimeout)
 	m.mu.Lock()
+	// #19181: Manager.Stop() may have run while m.mu was released across the
+	// fence wait; bail before mutating peerAlive/fenceUnconfirmedReason or
+	// recording EventFence history on a quiesced manager.
+	if m.stopped {
+		return false
+	}
 	// THE SAME WINDOW, READ IN THE OPPOSITE DIRECTION (#14158).
 	//
 	// A heartbeat that landed during the wait set peerAlive=true and rebuilt
