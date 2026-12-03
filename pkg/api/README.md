@@ -1404,8 +1404,10 @@ the drop fails loudly instead of going quietly vacuous.
   configured API-key verifier with bcrypt and does not stop at the first match;
   duplicate key identities matching one presented secret are denied as
   ambiguous. Basic users also use bcrypt verifiers, and unknown usernames pay
-  the same bcrypt cost through a dummy verifier before the existence result is
-  applied. A SHA-256 prehash prevents bcrypt's 72-byte truncation behavior.
+  the same bcrypt cost through a dummy verifier (lazily initialized on first
+  use, #19094, pinned by `auth_dummy_lazy_19094_test.go`) before the existence
+  result is applied. A SHA-256 prehash prevents bcrypt's 72-byte truncation
+  behavior.
   The #10825 failure budget runs before verification to bound attacker-driven
   bcrypt CPU. Bcrypt-backed HTTP authentication is exercised by
   `api_auth_https_10826_test.go`; usable verifier compilation is pinned by

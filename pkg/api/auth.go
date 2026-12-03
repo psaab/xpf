@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -35,10 +36,26 @@ type AuthConfig struct {
 	MetricsRequireAuth bool
 }
 
-var dummyAPIAuthVerifier = func() string {
-	hash, _ := config.HashAPIAuthSecret("xpf-internal-dummy-api-auth-value")
-	return hash
-}()
+var (
+	dummyAPIAuthVerifierOnce  sync.Once
+	dummyAPIAuthVerifierValue string
+)
+
+// dummyAPIAuthVerifier lazily computes the cost-12 bcrypt dummy verifier on
+// first auth use so binaries, tests, and re-exec children that import pkg/api
+// never pay bcrypt during package init (#19094). Once computed, every unknown-
+// user or reserved-tag-corruption comparison pays the same real bcrypt cost as
+// a configured credential.
+func dummyAPIAuthVerifier() string {
+	dummyAPIAuthVerifierOnce.Do(func() {
+		hash, err := config.HashAPIAuthSecret("xpf-internal-dummy-api-auth-value")
+		if err != nil {
+			panic("api: compute dummy auth verifier: " + err.Error())
+		}
+		dummyAPIAuthVerifierValue = hash
+	})
+	return dummyAPIAuthVerifierValue
+}
 
 // AuthForRetainedListener returns the credential set that may be published while
 // some live listener is RETAINED at an address the committed config does not
@@ -345,7 +362,7 @@ func checkAuthorizationIdentity(auth string, cfg AuthConfig) (verified string, m
 	if !exists || verifier == "" {
 		// Every unknown-user attempt still pays the bcrypt cost of a known
 		// credential. The REST throttle runs first, bounding this CPU.
-		verifier = dummyAPIAuthVerifier
+		verifier = dummyAPIAuthVerifier()
 	}
 	passMatch := verifyAuthSecret(verifier, pass)
 	if !exists || expected == "" || !credentialExpiryActive(cfg.UserExpires[user]) || !passMatch {
@@ -361,7 +378,7 @@ func verifyAuthSecret(encoded, presented string) bool {
 	if strings.HasPrefix(encoded, "$xpf-bcrypt$") || strings.HasPrefix(encoded, "$xpf-invalid$") {
 		// Reserved-tag corruption is a hard denial, but still pays the normal
 		// verifier cost so it does not create an account-existence timing signal.
-		_ = config.VerifyAPIAuthSecret(dummyAPIAuthVerifier, presented)
+		_ = config.VerifyAPIAuthSecret(dummyAPIAuthVerifier(), presented)
 		return false
 	}
 	// AuthConfig is also an embedding API used by tests and external callers.
