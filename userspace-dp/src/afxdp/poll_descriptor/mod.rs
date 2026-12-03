@@ -3192,13 +3192,34 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         if foreign_arrival_zone.is_none() && resolved.authority_deferred {
                             // #16042: the Owner replay validates the parsed ack.
                             let ack = pending_tcp_seq_note.map(|(_, ack, _, _)| ack);
-                            sessions.apply_deferred_owner_hit_with_ack(
-                                &resolved.key,
-                                now_ns,
-                                meta.tcp_flags,
-                                tcp_payload_len(packet_frame, meta),
-                                ack,
-                            );
+                            if let Some(stage_forward_key) = sessions
+                                .apply_deferred_owner_hit_with_ack(
+                                    &resolved.key,
+                                    now_ns,
+                                    meta.tcp_flags,
+                                    tcp_payload_len(packet_frame, meta),
+                                    ack,
+                                )
+                            {
+                                // #18530: Packet 3 (the completing ACK of a fresh TCP
+                                // 3-way handshake) takes this slow path because SYN and
+                                // SYN-ACK are flow-cache-ineligible. Refresh only the
+                                // forward conntrack row timeout at this one-shot
+                                // Established transition so CLI conntrack reflects the
+                                // established timeout immediately without waiting for
+                                // ct-slice or taking shared-map locks.
+                                let timeout_secs = match sessions.timeout_secs_for(&stage_forward_key)
+                                {
+                                    0 => sessions.timeout_secs_for(&resolved.key),
+                                    secs => secs,
+                                };
+                                crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(
+                                    conntrack_v4_fd,
+                                    conntrack_v6_fd,
+                                    &stage_forward_key,
+                                    timeout_secs,
+                                );
+                            }
                         }
                         // The zone the filter and host-inbound consumers below
                         // judge by: the entry's for an owner, exactly as before

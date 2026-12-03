@@ -1593,6 +1593,23 @@ pub(super) fn restamp_bpf_conntrack_timeout(
     })
 }
 
+pub(super) fn restamp_bpf_conntrack_timeout_under_permit(
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    key: &SessionKey,
+    timeout_secs: u32,
+    permits: &[InstallPermit],
+) -> bool {
+    if timeout_secs == 0 {
+        return true;
+    }
+    debug_assert!(
+        permits.iter().any(|permit| permit.covers(key)),
+        "#18530/#18552: timeout restamp under a permit that does not fence {key:?}"
+    );
+    restamp_bpf_conntrack_timeout_raw(conntrack_v4_fd, conntrack_v6_fd, key, timeout_secs)
+}
+
 fn restamp_bpf_conntrack_timeout_raw(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,

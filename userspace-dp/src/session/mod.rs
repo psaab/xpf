@@ -1140,12 +1140,14 @@ mod lookup;
 // another). Producers queue into the table's bounded outbox; the worker loop
 // fans it out to sibling command queues once per pass.
 mod handshake_relay;
-pub(crate) use handshake_relay::{HANDSHAKE_RELAY_OUTBOX_DROPS, HandshakeRelay};
-// Only the cross-worker tests name the stage (and the per-thread drop
-// mirror) outside this module.
+pub(crate) use handshake_relay::{
+    HANDSHAKE_RELAY_OUTBOX_DROPS, HandshakeRelay, HandshakeRelayStage,
+};
+// Only the cross-worker tests name the outbox cap, close-bit constants, and
+// per-thread drop mirror outside this module.
 #[cfg(test)]
 pub(crate) use handshake_relay::{
-    HANDSHAKE_RELAY_OUTBOX_CAP as HANDSHAKE_RELAY_OUTBOX_CAP_FOR_TEST, HandshakeRelayStage,
+    HANDSHAKE_RELAY_OUTBOX_CAP as HANDSHAKE_RELAY_OUTBOX_CAP_FOR_TEST,
     RELAY_CLOSE_FIN_FORWARD, RELAY_CLOSE_FIN_REVERSE, handshake_relay_outbox_drops_this_thread_for_test,
 };
 // #7342: the read path's close/promotion signal bundle, applied to the

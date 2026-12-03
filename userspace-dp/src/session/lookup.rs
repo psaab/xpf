@@ -796,6 +796,7 @@ impl SessionTable {
 
     /// #16042: [`Self::lookup_with_origin_with_payload`] carrying the
     /// parsed segment ack so the SYN-ACK / completing-ACK gates validate it.
+    #[cfg(test)]
     pub fn lookup_with_origin_with_ack(
         &mut self,
         key: &SessionKey,
@@ -858,13 +859,16 @@ impl SessionTable {
         &mut self,
         query: &SessionQuery<'_>,
     ) -> SessionExpiryProbe<(SessionLookup, SessionOrigin)> {
-        self.lookup_with_origin_inner(query)
+        self.lookup_with_origin_inner(query).0
     }
 
     fn lookup_with_origin_inner(
         &mut self,
         query: &SessionQuery<'_>,
-    ) -> SessionExpiryProbe<(SessionLookup, SessionOrigin)> {
+    ) -> (
+        SessionExpiryProbe<(SessionLookup, SessionOrigin)>,
+        Option<SessionKey>,
+    ) {
         let key = query.key;
         let now_ns = query.now_ns;
         let tcp_flags = query.tcp_flags;
@@ -879,7 +883,7 @@ impl SessionTable {
         // to a displaced/wrong session. The in-borrow alias check below
         // re-validates the same predicate as a stale-index guard.
         let Some((handle, via_alias)) = self.resolve_lookup_handle(key) else {
-            return SessionExpiryProbe::Absent;
+            return (SessionExpiryProbe::Absent, None);
         };
         // Pre-compute the timeout before borrowing &mut self.entries
         // so the inner block doesn't need to access self.timeouts.
@@ -907,7 +911,7 @@ impl SessionTable {
         // the peer once the borrow has ended.
         let (result, actual_key, propagate, close_class_before, handshake_state_before, progress_key, became_closing) = {
             let Some(record) = self.entries.get_mut(handle as usize) else {
-                return SessionExpiryProbe::Absent;
+                return (SessionExpiryProbe::Absent, None);
             };
             // #964 Step 1: path-specific validation defends against
             // a stale secondary index pointing at a slab slot that
@@ -915,14 +919,14 @@ impl SessionTable {
             // not just debug). Direct-primary checks record.key ==
             // *key; alias path verifies the NAT-translation roundtrip.
             if !Self::lookup_record_matches_key(record, key, via_alias) {
-                return SessionExpiryProbe::Absent;
+                return (SessionExpiryProbe::Absent, None);
             }
             // A hit is usable only before its strict idle deadline. The wheel
             // remains the owner of physical removal (and HA HOLD/SELF-HEAL
             // retention), but an idle-crossed entry cannot be re-admitted by
             // traffic before that sweep runs.
             if now_ns.saturating_sub(record.entry.last_seen_ns) > record.entry.expires_after_ns {
-                return SessionExpiryProbe::IdleCrossed;
+                return (SessionExpiryProbe::IdleCrossed, None);
             }
             let is_tcp = matches!(key.protocol, PROTO_TCP);
             let entry = &mut record.entry;
@@ -1139,6 +1143,7 @@ impl SessionTable {
         // Skipped entirely when there is nothing to propagate.
         let state_transition = !defer_all
             && (propagate.close || propagate.established || propagate.handshake_completed);
+        let mut completed_forward_key = None;
         if state_transition {
             // Only a COMPLETED handshake stamps node proof; a mere
             // promotion (SYN-ACK seen, still pending) is the #6752
@@ -1172,6 +1177,7 @@ impl SessionTable {
                     TcpHandshakeState::Established.to_wire(),
                     rev,
                 );
+                completed_forward_key = Some(fwd_key);
             }
         }
         // #16223: companion-aware completion when this hit carried
@@ -1234,6 +1240,7 @@ impl SessionTable {
                         TcpHandshakeState::Established.to_wire(),
                         rev2.max(1),
                     );
+                    completed_forward_key = Some(fwd_key2);
                 }
             }
         }
@@ -1244,7 +1251,7 @@ impl SessionTable {
         if !defer_all {
             self.push_to_wheel(&actual_key, now_ns);
         }
-        SessionExpiryProbe::Live(result)
+        (SessionExpiryProbe::Live(result), completed_forward_key)
     }
 
     /// #10636: stamp the sticky close bits for an inline close.
@@ -1290,10 +1297,14 @@ impl SessionTable {
         tcp_flags: u8,
         payload_len: u32,
     ) {
-        self.apply_deferred_owner_hit_with_ack(key, now_ns, tcp_flags, payload_len, None);
+        let _ = self.apply_deferred_owner_hit_with_ack(key, now_ns, tcp_flags, payload_len, None);
     }
 
     /// #16042: Owner replay carrying the parsed segment ack.
+    ///
+    /// #18530: returns the canonical forward key when this replay transitions
+    /// a TCP handshake into `Established`, so the slow path can refresh the
+    /// forward BPF conntrack mirror timeout on that one-shot edge.
     pub fn apply_deferred_owner_hit_with_ack(
         &mut self,
         key: &SessionKey,
@@ -1301,8 +1312,18 @@ impl SessionTable {
         tcp_flags: u8,
         payload_len: u32,
         ack: Option<u32>,
-    ) {
-        let _ = self.lookup_with_origin_with_ack(key, now_ns, tcp_flags, payload_len, ack);
+    ) -> Option<SessionKey> {
+        let (probe, completed_forward_key) = self.lookup_with_origin_inner(&SessionQuery::with_ack(
+            key,
+            now_ns,
+            tcp_flags,
+            payload_len,
+            ack,
+        ));
+        match probe {
+            SessionExpiryProbe::Live(_) => completed_forward_key,
+            SessionExpiryProbe::IdleCrossed | SessionExpiryProbe::Absent => None,
+        }
     }
 
 

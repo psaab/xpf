@@ -772,6 +772,8 @@ fn promote_synced_session_with_conntrack(
         }
         ForwardPartner::Skip(outcome) => return (promoted, outcome),
     };
+    let established_wire = crate::session::TcpHandshakeState::Established.to_wire();
+    let handshake_before = sessions.handshake_state_wire_for(key);
     // #13939/#17092: `promote_synced_with_origin` strips any FIN/RST; the
     // Owner-only `Defer::None` replay (`apply_deferred_owner_hit`) after the
     // authority verdict re-applies the close and propagates it.
@@ -876,6 +878,31 @@ fn promote_synced_session_with_conntrack(
             crate::afxdp::bpf_map::SESSION_PUBLISH_ERRORS_SHARED
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+    // #18530: if promotion itself completed a pending TCP handshake into
+    // Established (before the deferred Owner replay runs), refresh only
+    // the canonical forward conntrack row timeout on this one-shot edge,
+    // under the held #18552 install permits (covering both `key` and `companion_key`).
+    if handshake_before != 0
+        && handshake_before != established_wire
+        && sessions.handshake_state_wire_for(key) == established_wire
+    {
+        let forward_key = if promoted.is_reverse {
+            companion_key.clone()
+        } else {
+            key.clone()
+        };
+        let timeout_secs = match sessions.timeout_secs_for(&forward_key) {
+            0 => sessions.timeout_secs_for(key),
+            secs => secs,
+        };
+        crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout_under_permit(
+            shared.conntrack.v4,
+            shared.conntrack.v6,
+            &forward_key,
+            timeout_secs,
+            &install_permits,
+        );
     }
     publish_shared_session(
         shared.sessions,
