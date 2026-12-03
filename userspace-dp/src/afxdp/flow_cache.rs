@@ -399,6 +399,18 @@ pub(super) struct FlowCacheEntry {
     /// the forwarding snapshot and target it was computed for. See
     /// [`FlowCacheEntry::destination_owner_rg`].
     pub(super) dest_owner_memo: DestOwnerMemo,
+    /// #19173: the `install_epoch` of the session record this entry was
+    /// seeded from, read by `stage_flow_cache_seed` through
+    /// `SessionTable::backing_install_epoch_for_cache_hit` after the slow
+    /// path's own installs, replacements and promotions for the packet. The
+    /// fused cache-hit probe refuses a record with another epoch
+    /// (`ProbeHitVerdict::Replaced`, counted under the
+    /// `post_hit_session_dead_no_record` eviction arm). Every same-key replacement stamps a new
+    /// epoch; in-place updates never move it (#9856), so a steady flow keeps
+    /// hitting. `PROBE_NO_BACKING_ROW` when the seed's key resolved no
+    /// record; `PROBE_ANY_INCARNATION` (no check) only on an entry built
+    /// without the seed (deny entries never reach the probe; tests).
+    pub(super) backing_install_epoch: u64,
 }
 
 /// #18534: `(ForwardingState::publish_epoch, target, owner RG)` for the
@@ -887,6 +899,9 @@ impl FlowCacheEntry {
             neighbor_shard,
             fabric_established: false,
             dest_owner_memo: DestOwnerMemo::default(),
+            // #19173: bound by `stage_flow_cache_seed`, which owns the
+            // session table; unbound until then.
+            backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
         })
     }
     #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
@@ -1022,6 +1037,9 @@ impl FlowCacheEntry {
             neighbor_shard: NEIGHBOR_SHARD_NONE,
             fabric_established: false,
             dest_owner_memo: DestOwnerMemo::default(),
+            // #19173: a deny entry carries no backing-session dependency
+            // and never reaches the fused probe.
+            backing_install_epoch: crate::session::PROBE_ANY_INCARNATION,
         })
     }
 }
@@ -1079,7 +1097,12 @@ pub(super) enum FlowCacheEvictionArm {
     /// #18656 sub-arms of PostHitSessionDead: which refusal inside the
     /// fused cache-hit probe (`SessionTable::probe_hit_inner`) fired.
     /// NoRecord: the packet key resolved no record on this worker's table
-    /// (direct key or reverse-translated alias). IdleCrossed: the record
+    /// (direct key or reverse-translated alias), or (#19173) it resolved a
+    /// record of another incarnation than the one the entry was seeded from
+    /// (`ProbeHitVerdict::Replaced`): the seeded record is gone either way.
+    /// #19173 measured a dedicated arm and dropped it: the extra slot
+    /// shifted `FlowCache`/`BindingLiveState` and cost the whole established
+    /// hit about 6 ns per packet (docs/log/19173.md). IdleCrossed: the record
     /// was found but its idle deadline had passed and no companion proved
     /// the flow live (#16223). PostHitSessionDead keeps the TTL-expiring
     /// liveness-only probe, which does not attribute.
@@ -1088,6 +1111,47 @@ pub(super) enum FlowCacheEvictionArm {
 }
 
 pub(super) const FLOW_CACHE_EVICTION_ARM_COUNT: usize = 22;
+
+/// #19173 fold (r24 P3-2): flow-cache hits refused because the backing key
+/// resolved ANOTHER incarnation of its row than the one the entry was seeded
+/// from (`ProbeHitVerdict::Replaced`). Each is also counted under the
+/// `post_hit_session_dead_no_record` eviction arm, so this is the replaced
+/// SUBSET of that arm: no-record minus this is the genuine no-record count
+/// (the #18656 moved-session signature).
+///
+/// Process-global and cold on purpose: a dedicated eviction arm grew the
+/// per-binding eviction array inside `FlowCache`/`BindingLiveState` and cost
+/// the whole established hit about 6 ns per packet in layout shift
+/// (docs/log/19173.md). This lives outside every hot struct and is written
+/// only on the refusal path (`note_flow_cache_replaced_eviction`). Exported
+/// as `ProcessStatus.flow_cache_replaced_evictions` and the Prometheus
+/// counter `xpf_userspace_flow_cache_replaced_evictions_total`.
+pub(in crate::afxdp) static FLOW_CACHE_REPLACED_EVICTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only per-thread mirror of [`FLOW_CACHE_REPLACED_EVICTIONS`], so a
+    /// cell can assert an exact count while other cells bump the global.
+    pub(in crate::afxdp) static FLOW_CACHE_REPLACED_EVICTIONS_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Count one `Replaced` refusal. Out of line and cold; called only from the
+/// hit stage's out-of-line refusal handler (`evict_refused_cache_hit`).
+#[cold]
+#[inline(never)]
+pub(in crate::afxdp) fn note_flow_cache_replaced_eviction() {
+    FLOW_CACHE_REPLACED_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    FLOW_CACHE_REPLACED_EVICTIONS_THIS_THREAD.with(|count| count.set(count.get() + 1));
+}
+
+/// The status surface's read of [`FLOW_CACHE_REPLACED_EVICTIONS`]
+/// (`Coordinator::flow_cache_replaced_evictions_total`).
+pub(in crate::afxdp) fn flow_cache_replaced_evictions() -> u64 {
+    FLOW_CACHE_REPLACED_EVICTIONS.load(Ordering::Relaxed)
+}
 
 impl FlowCacheEvictionArm {
     pub(super) const ALL: [Self; FLOW_CACHE_EVICTION_ARM_COUNT] = [

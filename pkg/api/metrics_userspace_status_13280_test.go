@@ -36,6 +36,7 @@ func TestUserspaceOperationalAndHACountersEmit13280(t *testing.T) {
 		SessionDeleteReplicaDropRepaired:   27,
 		TupleGatePoisonRecoveries:          35,
 		MaterializeDivergenceDrops:         36,
+		FlowCacheReplacedEvictions:         37,
 		S5Reinject: &dpuserspace.S5ReinjectStatus{
 			Reinjected:         28,
 			CompletedPermitted: 29,
@@ -61,10 +62,11 @@ func TestUserspaceOperationalAndHACountersEmit13280(t *testing.T) {
 	// HATransitionDropped labels + 2 HATransitionStaleSkipped labels + 7
 	// WG-uncovered outcomes + 1 WG queue-poison counter + #18281
 	// (668ab4cdc4) TupleGate poison counter (+1) + #19153 materialize
-	// divergence drops (+1) + 1 S5 reinjected + 4 S5 completion outcomes =
-	// 38. The stale 36 omitted only the #18281 series.
-	if len(got) != 38 {
-		t.Fatalf("emitted %d metrics, want 38 counters / labeled series / gauges", len(got))
+	// divergence drops (+1) + #19173 flow-cache replaced evictions (+1)
+	// + 1 S5 reinjected + 4 S5 completion outcomes = 39. The stale 36
+	// omitted only the #18281 series.
+	if len(got) != 39 {
+		t.Fatalf("emitted %d metrics, want 39 counters / labeled series / gauges", len(got))
 	}
 	// #15104: the four ambiguity gauges carry live values, not counters.
 	for _, gauge := range []struct {
@@ -114,6 +116,7 @@ func TestUserspaceOperationalAndHACountersEmit13280(t *testing.T) {
 		{c.userspaceSessionDeleteReplicaDropRepaired, 27},
 		{c.userspaceTupleGatePoison, 35},
 		{c.userspaceMaterializeDivergenceDrops, 36},
+		{c.userspaceFlowCacheReplacedEvictions, 37},
 		{c.userspaceS5Reinject, 28},
 	} {
 		assertCounterClose(t, got, counter.desc, nil, counter.value)
