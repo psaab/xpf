@@ -1896,31 +1896,36 @@ they repeatedly bite:
     FAIL is indistinguishable from test-printed text and is not classified as
     VOID; the run remains an ordinary failure rather than a false timeout.
 
-    **A test binary killed by a signal is NAMED (#19070).** cmd/go appends
+    **A test binary killed by a signal is NAMED (#19070, #19092).** cmd/go appends
     os/exec's `signal: <name>` (`killed`, `hangup`, `segmentation fault (core
     dumped)`, `user defined signal 1`, ...) without a newline of its own, so
     after a partial write it ends a line such as `working...signal: killed`,
     and then prints the package's `FAIL<TAB><pkg>` line. The watcher counts
     the signal text at the end of a line only when the very next line is that
-    FAIL line, and picks the banner from the binary's FINAL line only. An
-    earlier `PASS`/`FAIL` line proves nothing: a test can print a bare `PASS`
-    (a re-executed child's summary) and a TestMain can call `m.Run` twice, so
-    the run may still have died later. Text before `signal: ` on the same
-    line, or a line before it that does not end in `PASS`/`FAIL`, gives
-    `go-test TRUNCATED: <pkg>: the test binary was killed by signal <name>` on
-    stderr. A bare `signal: <name>` line right after a line ending in `PASS`
-    or `FAIL` (`FAIL`, or `working...PASS` when the last passing test left its
-    output unterminated) is genuinely ambiguous: a binary killed right after
-    its summary and a TestMain that printed the line after every test
-    finished produce the same text. That gets `go-test SIGNAL-AMBIGUOUS:
-    <pkg>: ...`, which names the package and says it cannot tell, never the
-    TRUNCATED claim. Text alone also cannot rule out a TestMain that prints
-    that line and exits BEFORE its summary; TRUNCATED is a strong diagnostic,
-    not proof. The status stays the
-    ordinary FAIL (not VOID): the death is a real failure, but every test after
-    the one running at that moment never ran, and a by-name census of the
-    results cannot see a test that never reported. #19070's SIGHUP deaths, at
-    about test 5,200 of pkg/daemon, were the case.
+    FAIL line. On the `-json` side-file path, `go-test-json.sh` reassembles
+    partial `.Output` fragments per package until a real newline boundary
+    (so `test2json`'s 1,024-byte chunk splits never manufacture a fake line
+    break, #19092 R3) and preserves test-vs-package scope (test-scoped `PASS`
+    lines never look like `testing.M`'s package summary). A `=== RUN`/`CONT`/
+    `PAUSE` heading clears any prior summary state and is never treated as a
+    summary (`=== RUN   TestFAIL` followed by `signal: killed` stays
+    `TRUNCATED`, #19092 R2). When no prior summary-like `PASS`/`FAIL` line
+    occurred since the last test heading, the watcher prints `go-test
+    TRUNCATED: <pkg>: output ended with "signal: <name>" ...` (qualified as
+    an inference, not proof). When a summary-like `PASS`/`FAIL` line occurred
+    earlier without a subsequent test heading — including post-summary
+    TestMain cleanup logs such as `cleanup: signal: killed` or an intervening
+    `cleanup started` line (#19092 R1), `working...PASS` + `signal: killed`
+    (D3), or a non-verbose text run after a forwarded `PASS` or first `m.Run`
+    (where non-verbose text is byte-indistinguishable from a post-summary
+    cleanup log; `-v` and `-json` retain `TRUNCATED`) — the watcher prints
+    `go-test SIGNAL-AMBIGUOUS: <pkg>: ...`, stating explicitly that text alone
+    cannot decide whether the binary was killed by that signal (truncating
+    later tests) or exited normally after printing that text. The status stays
+    the ordinary FAIL (not VOID): the death is a real failure, but every test
+    after the one running at that moment never ran, and a by-name census of
+    the results cannot see a test that never reported. #19070's SIGHUP deaths,
+    at about test 5,200 of pkg/daemon, were the case.
 
     The default text paths pin `-json=false` at the go command line, and the
     side-file path explicitly requests `-json`, so inherited `GOFLAGS` cannot

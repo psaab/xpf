@@ -139,16 +139,48 @@ if [ "${rc[2]}" -ne 0 ]; then
 	echo "go-test-json.sh: jq failed (rc=${rc[2]}); the reconstructed output above is truncated" >&2
 	exit 2
 fi
-# The timeout check runs over THIS leg's events, tagged by package. -json
-# interleaves packages line by line, so the watcher's "next line" pairing is
-# only sound within one package's Output; the reconstructed human stream above
-# cannot be used for it. Every Output chunk is split on newline so each line
-# keeps its package tag. An empty chunk stays ONE empty line: jq's
-# `"" | split("\n")` is [], and losing the blank line after a hung Example's
-# panic breaks shape B's sequence (measured).
+# The timeout check runs over THIS leg's events, tagged by package and scope
+# (T = test-scoped event carrying .Test, P = package-scoped event with no
+# .Test). -json interleaves packages line by line, so the watcher's "next
+# line" pairing is only sound within one package's Output; the reconstructed
+# human stream above cannot be used for it.
+#
+# #19092 (R3): test2json splits long unterminated writes at 1,024-byte chunk
+# boundaries, so partial .Output fragments (chunks without a trailing "\n")
+# are reassembled per package until a real line boundary before emitting to
+# awk. Empty lines ("\n") still emit one empty line so shape B's blank-line
+# sequence after a hung Example's panic stays intact.
 tail -c +"$((off + 1))" "$json" |
-	jq -r 'select(.Output != null) | (.Package // "") as $p | (.Output | rtrimstr("\n")) as $o | (if $o == "" then [""] else ($o | split("\n")) end)[] | $p + "\t" + .' |
-	awk -v TAGGED=1 -f "$here/go-timeout-watch.awk"
+	jq -rn '
+		foreach (inputs, {"_eof": true}) as $ev (
+			{buf: {}, pkg: {}, emit: []};
+			if $ev._eof then
+				{buf: {}, pkg: {}, emit: (. as $s | .buf | to_entries | map(select(.value != "") | .key + "\t" + (if $s.pkg[.key] then "P" else "T" end) + "\t" + .value))}
+			elif $ev.Output == null then
+				.emit = []
+			else
+				($ev.Package // "") as $p |
+				($ev.Test == null) as $isP |
+				(.buf[$p] // "") as $prev |
+				(if $prev == "" then $isP else ((.pkg[$p] // false) or $isP) end) as $prevIsP |
+				($ev.Output | split("\n")) as $parts |
+				if ($parts | length) == 1 then
+					.buf[$p] = ($prev + $parts[0]) |
+					.pkg[$p] = $prevIsP |
+					.emit = []
+				else
+					.buf[$p] = $parts[-1] |
+					.pkg[$p] = (if $parts[-1] == "" then false else $isP end) |
+					.emit = (
+						[$p + "\t" + (if $prevIsP then "P" else "T" end) + "\t" + ($prev + $parts[0])] +
+						($parts[1:-1] | map($p + "\t" + (if $isP then "P" else "T" end) + "\t" + .))
+					)
+				end
+			end;
+			.emit[]
+		)
+	' |
+	awk -v TAGGED=1 -v SCOPED=1 -f "$here/go-timeout-watch.awk"
 wrc=("${PIPESTATUS[@]}")
 if [ "${wrc[1]}" -ne 0 ]; then
 	echo "go-test-json.sh: jq failed reading $json for the timeout check (rc=${wrc[1]}); cannot tell whether a package timed out" >&2

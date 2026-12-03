@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -110,9 +111,10 @@ func TestSIGHUPCaptureReleasedOnlyAfterDelivery19070(t *testing.T) {
 }
 
 // runSIGHUPChild19070 re-executes this test binary for one test with env=1
-// and judges the child: killed by a signal is a named FAIL (a SIGHUP outlived
-// a capture), and only the child's own "--- PASS: <name> (" line with a zero
-// exit is a pass.
+// and judges the child: exceeding the 2-minute bound is reported as a timeout
+// (#19092 R13 NIT), killed by a signal otherwise is a named FAIL (a SIGHUP
+// outlived a capture), and only the child's own "--- PASS: <name> (" line with
+// a zero exit is a pass.
 func runSIGHUPChild19070(t *testing.T, name, env string) {
 	t.Helper()
 	exe, err := os.Executable()
@@ -124,13 +126,50 @@ func runSIGHUPChild19070(t *testing.T, name, env string) {
 	cmd := exec.CommandContext(ctx, exe, "-test.run", "^"+name+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), env+"=1")
 	out, runErr := cmd.CombinedOutput()
+	if msg := judgeSIGHUPChild19070(name, ctx.Err(), runErr, out); msg != "" {
+		t.Fatal(msg)
+	}
+}
+
+func judgeSIGHUPChild19070(name string, ctxErr, runErr error, out []byte) string {
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return fmt.Sprintf("the child exceeded its 2-minute bound (#19092)\n--- child output ---\n%s", out)
+	}
 	if ee, ok := runErr.(*exec.ExitError); ok {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			t.Fatalf("the child was killed by %v: a SIGHUP outlived the capture (#19070)\n--- child output ---\n%s", ws.Signal(), out)
+			return fmt.Sprintf("the child was killed by %v: a SIGHUP outlived the capture (#19070)\n--- child output ---\n%s", ws.Signal(), out)
 		}
 	}
 	if runErr != nil || !regexp.MustCompile(`(?m)^--- PASS: `+regexp.QuoteMeta(name)+` \(`).Match(out) {
-		t.Fatalf("the child did not pass (exit: %v)\n--- child output ---\n%s", runErr, out)
+		return fmt.Sprintf("the child did not pass (exit: %v)\n--- child output ---\n%s", runErr, out)
+	}
+	return ""
+}
+
+// TestSIGHUPChildTimeoutReportsBound19092 pins R13's #19070 review NIT tracked
+// on #19092: when exec.CommandContext SIGKILLs a hung child at the context
+// deadline, judgeSIGHUPChild19070 must report that the child exceeded its
+// 2-minute bound rather than blaming a leaked SIGHUP.
+func TestSIGHUPChildTimeoutReportsBound19092(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sleep", "5")
+	out, runErr := cmd.CombinedOutput()
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("FIXTURE: expected DeadlineExceeded, got ctx.Err()=%v runErr=%v", ctx.Err(), runErr)
+	}
+	msg := judgeSIGHUPChild19070("TestHungChild", ctx.Err(), runErr, out)
+	if !strings.Contains(msg, "exceeded its 2-minute bound") {
+		t.Fatalf("deadline-killed child reported %q, want 2-minute bound reason", msg)
+	}
+	if strings.Contains(msg, "SIGHUP outlived the capture") {
+		t.Fatalf("deadline-killed child misattributed to leaked SIGHUP: %q", msg)
+	}
+	// Control: the same SIGKILL ExitError without a context deadline still
+	// reports the signal death as a leaked SIGHUP.
+	sigMsg := judgeSIGHUPChild19070("TestKilledChild", nil, runErr, out)
+	if !strings.Contains(sigMsg, "the child was killed by killed: a SIGHUP outlived the capture") {
+		t.Fatalf("non-deadline signal death reported %q, want SIGHUP capture message", sigMsg)
 	}
 }
 
