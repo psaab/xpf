@@ -443,6 +443,7 @@ func (m *Manager) manualFailoverWith(rgID int, admit func(rg *RedundancyGroupSta
 	m.clearRemoteTransferOutLeaseLocked(rgID)
 	rg.transferCommitRolePinned = false
 	rg.ManualFailover = true
+	rg.manualFailoverDemotedFromPrimary = oldState == StatePrimary
 	rg.ManualFailoverAt = time.Now()
 	m.setLocalRGStateLocked(rg, StateSecondaryHold)
 	rg.FailoverCount++
@@ -533,6 +534,7 @@ func (m *Manager) ForceSecondary() error {
 		rg.Weight = 0
 		rg.forcedSecondary = true
 		rg.ManualFailover = true
+		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Now()
 		m.setLocalRGStateLocked(rg, StateSecondary)
 		if oldState != rg.State {
@@ -644,6 +646,7 @@ func (m *Manager) ResetFailover(rgID int) error {
 	}
 	rg.ManualFailover = false
 	rg.forcedSecondary = false
+	rg.manualFailoverDemotedFromPrimary = false
 	rg.forcedPrimary = false
 	rg.transferCommitRolePinned = false
 	rg.ManualFailoverAt = time.Time{}
@@ -851,6 +854,7 @@ func (m *Manager) restoreOperatorHoldLocked(rgID int, snapshot operatorHoldSnaps
 	oldState := rg.State
 	rg.ManualFailover = true
 	rg.forcedSecondary = snapshot.forcedSecondary
+	rg.manualFailoverDemotedFromPrimary = false
 	// #16743: a forced hold's weight is pinned 0 regardless of the debt
 	// comparison captured at snapshot time.
 	if snapshot.restoreWeight || snapshot.forcedSecondary {
@@ -1036,6 +1040,7 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 		hold.abortedFence, hold.hasAbortedFence = abortedPeerTransferFence{}, false
 		rg.ManualFailover = false
 		rg.forcedSecondary = false
+		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Time{}
 		m.recalcWeight(rg)
 	}
@@ -1157,7 +1162,9 @@ func (m *Manager) abortRequestedPeerFailover(rgID int, reqID uint64, hold operat
 		delete(m.peerTransferCommitGraceUntil, rgID)
 	}
 	m.restoreOperatorHoldLocked(rgID, hold, "Manual failover restored after failed peer transfer")
-	m.runElection()
+	if !m.stopped {
+		m.runElection()
+	}
 	m.mu.Unlock()
 	if abortFn != nil {
 		if err := abortFn(rgID, reqID); err != nil {
@@ -1384,8 +1391,10 @@ func (m *Manager) AbortRemoteTransferOut(rgID int, reqID uint64) error {
 	if !rg.ManualFailover {
 		return nil
 	}
+	wasIncumbentPrimary := rg.manualFailoverDemotedFromPrimary
 	rg.ManualFailover = false
 	rg.forcedSecondary = false
+	rg.manualFailoverDemotedFromPrimary = false
 	rg.ManualFailoverAt = time.Time{}
 	m.manualFailoverRestoreWeightLocked(rg)
 	if hasPrior {
@@ -1396,9 +1405,13 @@ func (m *Manager) AbortRemoteTransferOut(rgID int, reqID uint64) error {
 		slog.Info("cluster: remote transfer-out aborted by requester, restoring the hold this node had before it (#18715)",
 			"rg", rgID, "req_id", reqID, "drain_pin", prior.forcedSecondary)
 	} else {
+		if wasIncumbentPrimary {
+			rg.restoringAbortedTransferPrimary = true
+		}
 		slog.Info("cluster: remote transfer-out aborted by requester, restoring owner", "rg", rgID, "req_id", reqID)
 	}
 	m.runElection()
+	rg.restoringAbortedTransferPrimary = false
 	return nil
 }
 
@@ -1471,6 +1484,7 @@ func (m *Manager) FinalizePeerTransferOut(rgID int) error {
 	if keepDrain {
 		rg.ManualFailover = true
 		rg.forcedSecondary = true
+		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = prior.at
 		rg.Weight = prior.weight
 		m.setLocalRGStateLocked(rg, prior.state)
@@ -1481,6 +1495,7 @@ func (m *Manager) FinalizePeerTransferOut(rgID int) error {
 	} else {
 		rg.ManualFailover = false
 		rg.forcedSecondary = false
+		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Time{}
 		m.setLocalRGStateLocked(rg, StateSecondary)
 		rg.transferCommitRolePinned = true
@@ -1654,6 +1669,7 @@ func (m *Manager) ManualFailoverBatch(rgIDs []int) (BatchFailoverResult, error) 
 		rg.transferCommitRolePinned = false
 		res.Applied = append(res.Applied, rgID)
 		rg.ManualFailover = true
+		rg.manualFailoverDemotedFromPrimary = oldState == StatePrimary
 		rg.ManualFailoverAt = now
 		m.setLocalRGStateLocked(rg, StateSecondaryHold)
 		rg.FailoverCount++
@@ -1785,6 +1801,7 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 			holdSnapshots[rgID] = snap
 			rg.ManualFailover = false
 			rg.forcedSecondary = false
+			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.recalcWeight(rg)
 		}
@@ -1890,7 +1907,9 @@ func (m *Manager) abortRequestedPeerFailoverBatch(rgIDs []int, reqID uint64, hol
 	for _, rgID := range rgIDs {
 		m.restoreOperatorHoldLocked(rgID, holds[rgID], "Manual failover restored after failed peer transfer")
 	}
-	m.runElection()
+	if !m.stopped {
+		m.runElection()
+	}
 	m.mu.Unlock()
 	if abortFn != nil {
 		if err := abortFn(rgIDs, reqID); err != nil {
@@ -1949,6 +1968,7 @@ func (m *Manager) FinalizePeerTransferOutBatch(rgIDs []int) error {
 		oldState := rg.State
 		rg.ManualFailover = false
 		rg.forcedSecondary = false
+		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Time{}
 		m.setLocalRGStateLocked(rg, StateSecondary)
 		rg.transferCommitRolePinned = true

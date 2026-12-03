@@ -67,6 +67,18 @@ type RedundancyGroupState struct {
 	// ForceSecondary inherits the pin (State becomes SecondaryHold, weight
 	// stays 0) until one of the clears above.
 	forcedSecondary bool
+	// manualFailoverDemotedFromPrimary records that the current ManualFailover
+	// hold demoted an incumbent StatePrimary RG (via ManualFailover or
+	// ManualFailoverBatch). Used exclusively when an outbound remote transfer
+	// aborts or its lease expires without a peer takeover so runElection can
+	// immediately restore the incumbent instead of stranding it in
+	// StateSecondaryHold behind the cold-boot readiness gate (#19140).
+	manualFailoverDemotedFromPrimary bool
+	// restoringAbortedTransferPrimary is a one-shot handoff from
+	// AbortRemoteTransferOut or electRG lease expiry into the immediately
+	// following readiness-gate check in runElection, cleared unconditionally
+	// on consumption.
+	restoringAbortedTransferPrimary bool
 	// forcedPrimary pins the break-glass #16016 recovery ownership until an
 	// explicit ResetFailover establishes a new operator decision.
 	forcedPrimary bool
@@ -1352,6 +1364,10 @@ func (m *Manager) Stop() {
 	// fired and its closure is parked on m.mu: it acquires the lock after this
 	// section releases it, observes m.stopped, and returns without electing.
 	m.stopped = true
+	// #19140/#19181: cancel any pending or in-flight peer-driven takeover
+	// chains before releasing m.mu so a stopped manager neither launches new
+	// requests nor mutates state on a returning goroutine.
+	m.cancelAllMemberShimTakeoversLocked("manager stopped")
 	// #16751: the Manager-owned never-seen clock is torn down with the
 	// manager; confirmNeverSeenIfDue also checks m.stopped for a callback
 	// already parked on m.mu.

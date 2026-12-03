@@ -13,10 +13,10 @@ import (
 // #19110 stops a STANDBY whose RETH data member has no XDP shim from taking an
 // RG (a takeover-readiness reason). It does nothing for the current PRIMARY,
 // whose link is still up, so it keeps full weight and black-holes that member's
-// transit indefinitely. #19140's daemon tick charges such a primary an
-// election debt at the arm floor. It needs the same per-member verdict that
-// readiness uses, without waiting on m.mu (which the HA cutover holds across
-// helper round trips, #18711).
+// transit indefinitely. #19140's daemon tick charges such an RG a weightless
+// member-shim marker so a healthy peer requests the RG through the transfer
+// protocol. It needs the same per-member verdict that readiness uses, without
+// waiting on m.mu (which the HA cutover holds across helper round trips, #18711).
 //
 // So the classification lives in ONE function, classifyDataMembersLocked,
 // which readiness formats into its reasons and the publisher snapshots. The

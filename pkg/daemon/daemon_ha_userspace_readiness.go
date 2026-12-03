@@ -3,6 +3,7 @@ package daemon
 import (
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -140,6 +141,93 @@ func (d *Daemon) userspaceTransferReadiness(rgID int) (bool, []string) {
 	routingReady, routingReasons := d.haRoutingTransferReadiness(rgID)
 	if !routingReady {
 		return false, routingReasons
+	}
+	shimReady, shimReasons := d.memberShimTransferReadiness(rgID)
+	if !shimReady {
+		return false, shimReasons
+	}
+	return true, nil
+}
+
+// memberShimTransferReadiness checks the lock-free #19140/#19110 data-member
+// XDP shim verdict for rgID's configured local RETH members so a requester
+// whose own member shim failed within the 2 s reconcileRGState window is
+// rejected live at reservation without contending on userspace.Manager.mu.
+func (d *Daemon) memberShimTransferReadiness(rgID int) (bool, []string) {
+	if d == nil || rgID <= 0 {
+		return true, nil
+	}
+	src, ok := d.dataplane().(memberShimVerdictSource)
+	if !ok {
+		return true, nil
+	}
+	v, ok := src.DataMemberShimVerdict()
+	if !ok || !v.Checked {
+		return true, nil
+	}
+	var activeCfg *config.Config
+	if d.store != nil {
+		activeCfg = d.store.ActiveConfig()
+	}
+	if activeCfg != nil && v.Config != activeCfg {
+		for _, rgs := range memberShimRGs(activeCfg) {
+			for _, id := range rgs {
+				if id == rgID {
+					return false, []string{fmt.Sprintf(
+						"userspace RETH member XDP shim verdict not yet observed against current config for RG %d", rgID)}
+				}
+			}
+		}
+		return true, nil
+	}
+	memberRGs := memberShimRGs(v.Config)
+	var rgMembers []string
+	for name, rgs := range memberRGs {
+		for _, id := range rgs {
+			if id == rgID {
+				rgMembers = append(rgMembers, name)
+				break
+			}
+		}
+	}
+	if len(rgMembers) == 0 {
+		return true, nil
+	}
+	sort.Strings(rgMembers)
+	byName := make(map[string]dpuserspace.DataMemberShimState, len(v.Members))
+	for _, mem := range v.Members {
+		byName[mem.LinuxName] = mem
+	}
+	now := memberShimNow()
+	stale := v.At.IsZero() || now.Sub(v.At) > memberShimVerdictMaxAge
+	var reasons []string
+	for _, name := range rgMembers {
+		st, found := byName[name]
+		if found && st.Status == dpuserspace.DataMemberShimNotRequired {
+			continue
+		}
+		if stale {
+			reasons = append(reasons, fmt.Sprintf(
+				"userspace data interface %s XDP shim verdict stale (age > %s)", name, memberShimVerdictMaxAge))
+			continue
+		}
+		if !found {
+			reasons = append(reasons, fmt.Sprintf(
+				"userspace data interface %s XDP shim unverified (not observed yet)", name))
+			continue
+		}
+		switch st.Status {
+		case dpuserspace.DataMemberShimAttached:
+		case dpuserspace.DataMemberShimMissing:
+			reasons = append(reasons, fmt.Sprintf(
+				"userspace data interface %s has no XDP shim attached (%s)", name, st.Detail))
+		default:
+			reasons = append(reasons, fmt.Sprintf(
+				"userspace data interface %s XDP shim unverified (%s)", name, st.Detail))
+		}
+	}
+	if len(reasons) > 0 {
+		return false, reasons
 	}
 	return true, nil
 }
