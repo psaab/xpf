@@ -814,7 +814,15 @@ fn promote_synced_session_with_conntrack(
     promoted_entry.metadata = promoted.clone();
     promoted_entry.origin = SessionOrigin::SharedPromote;
     promoted_entry.protocol = protocol;
-    promoted_entry.tcp_flags = tcp_flags;
+    // #19175 fold 2 (M3): `promote_synced_with_origin` already stripped FIN/RST
+    // from the local row (the Owner replay applies the close after promotion).
+    // Strip them from the pre-replay published/replicated row too so sibling
+    // `UpsertSynced` replicas never stamp a close before replay or on a drop.
+    promoted_entry.tcp_flags = if protocol == PROTO_TCP {
+        tcp_flags & !(crate::tcp_flags::TCP_FIN | crate::tcp_flags::TCP_RST)
+    } else {
+        tcp_flags
+    };
     // #18552 (B1): flip F after R's entry is read, so no early return can
     // leave F flipped. The flip carries no TCP flags or ack: the packet belongs
     // to R, so F's TCP state is untouched (its last-seen is refreshed: a live

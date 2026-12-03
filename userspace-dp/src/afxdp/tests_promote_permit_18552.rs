@@ -2886,12 +2886,27 @@ fn fabric_redirect_materialize_replays_like_a_local_hit_19175() {
             rst,
         );
         // The poll site's replay: owed by the materialize, or the local hit's
-        // own deferral (`authority_deferred` from the lookup).
+        // own deferral (`authority_deferred` from the lookup). Run through the
+        // production `replay_owner_hit` helper so B3's shared-map non-poisoning
+        // gate is exercised for both `SharedMaterialize` and `SyncImport`.
         let replayed = hit.owes_owner_replay || reverse_present;
         if replayed {
-            fx.worker_sessions
-                .apply_deferred_owner_hit(&reply, monotonic_nanos(), rst);
+            let _ = crate::afxdp::session_glue::replay_owner_hit(
+                &mut fx.worker_sessions,
+                &fx.coordinator.sessions.synced,
+                &fx.coordinator.sessions.nat,
+                &fx.coordinator.sessions.forward_wire,
+                &reply,
+                monotonic_nanos(),
+                rst,
+                0,
+                None,
+            );
         }
+        let shared_classes = (
+            fx.shared(&key).map(|entry| entry.tcp_close_class),
+            fx.shared(&reply).map(|entry| entry.tcp_close_class),
+        );
         let updates = fx
             .worker_sessions
             .drain_deltas(64)
@@ -2908,11 +2923,12 @@ fn fabric_redirect_materialize_replays_like_a_local_hit_19175() {
             fx.worker_sessions.close_state_for_test(&reply),
             updates,
             relays.len(),
+            shared_classes,
         )
     };
     let materialized = run(false);
     let twin = run(true);
-    let (hit, _, forward_origin, forward, reply, updates, relays) = materialized;
+    let (hit, _, forward_origin, forward, reply, updates, relays, shared_classes) = materialized;
     assert_legs(
         &format!("FabricRedirect materialize {materialized:?} vs local hit {twin:?}"),
         &[
@@ -2935,6 +2951,10 @@ fn fabric_redirect_materialize_replays_like_a_local_hit_19175() {
             ),
             (updates == 0, "a peer-synced F announced the peer's close (an HA echo)"),
             (relays == 1, "the close relay is not pending"),
+            (
+                shared_classes == (Some(0), Some(0)) && twin.7 == (Some(0), Some(0)),
+                "#19175 B3: FabricRedirect replay poisoned peer-owned shared maps",
+            ),
             (
                 (forward, reply, updates, relays) == (twin.3, twin.4, twin.5, twin.6),
                 "the materialized arm differs from the local hit",

@@ -678,6 +678,12 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     install.origin = shared_origin.materialized_shared_hit_origin();
     if let Some(packet_tcp_flags) = packet_tcp_flags {
         install.tcp_flags = packet_tcp_flags;
+    } else if install.protocol == PROTO_TCP {
+        // #19175 fold 2 (M3): when the packet's flags are withheld (either Drop
+        // divergence or close owed to Owner replay), strip FIN/RST from the
+        // carried replica flags so install close state derives strictly from
+        // `wire_close` + `carry_close_progress`.
+        install.tcp_flags &= !(crate::tcp_flags::TCP_FIN | crate::tcp_flags::TCP_RST);
     }
     install.persistent_lease_hold = acquired_persistent_hold;
     // #19175 fold 1 (Codex P2-2): a close this worker already applied to the

@@ -4598,35 +4598,98 @@ impl SessionTable {
             .unwrap_or(0)
     }
 
-    /// #19175 fold 1: the close an Owner replay just applied, as the shared
-    /// map must carry it. `matched` is the canonical key the replay reported
-    /// (`apply_deferred_owner_hit_with_ack`). Returns that row and its
+    /// #19175 fold 1 / fold 2 (B3): the close an Owner replay just applied, as
+    /// the shared map must carry it. `matched` is the canonical key the replay
+    /// reported (`apply_deferred_owner_hit_with_ack`). Returns that row and its
     /// companion (`reverse_session_key`), each only when it is in this table,
     /// closing, and carries a session id: the companion is the row F17 just
     /// closed. A companion that lives only in shared or on a sibling is not
     /// published here (its identity is not in hand; see
     /// `session_glue::replay_owner_hit`). Cold: one call per close transition.
+    ///
+    /// #19175 B3 origin gates:
+    /// - Peer-owned rows (`SyncImport`, `SyncLiveness`, `SharedMaterialize`)
+    ///   that were not promoted to local ownership (`FabricRedirect`,
+    ///   `Deferred`, `NotCurrent`, standby) publish nothing, preventing a
+    ///   blind RST on a non-owner packet from poisoning standby shared maps.
+    ///   (When a locally owned forward hit promoted F alone, leaving its
+    ///   reverse companion R as `SyncImport`, F's authoritative close still
+    ///   publishes R.)
+    /// - `WorkerLocalImport` replicas mirror #18537's downgrade
+    ///   (`TcpCloseClass::Reset` -> `TcpCloseClass::Closing`, matching
+    ///   `emit_session_state_update_inner`), so an unverified replica RST
+    ///   never latches `Reset (3)` into shared maps or HA bulk export.
     pub(crate) fn shared_close_publications(
         &self,
         matched: &SessionKey,
     ) -> [Option<SharedClosePublication>; 2] {
-        let publication = |key: &SessionKey| {
+        let Some(matched_entry) = self.entry_by_key(matched) else {
+            return [None, None];
+        };
+        if matched_entry.origin.is_cluster_synced_origin() {
+            return [None, None];
+        }
+        let matched_is_worker_replica =
+            matched_entry.origin == SessionOrigin::WorkerLocalImport;
+        let publication = |key: &SessionKey, allow_unpromoted_companion: bool| {
             self.entry_by_key(key).and_then(|entry| {
-                (entry.closing && entry.session_id != 0).then(|| SharedClosePublication {
+                if !entry.closing || entry.session_id == 0 {
+                    return None;
+                }
+                if !allow_unpromoted_companion && entry.origin.is_cluster_synced_origin() {
+                    return None;
+                }
+                let local_close_class = entry.tcp_close_class_wire();
+                let close_class = if (matched_is_worker_replica
+                    || entry.origin == SessionOrigin::WorkerLocalImport)
+                    && local_close_class == TcpCloseClass::Reset.to_wire()
+                {
+                    TcpCloseClass::Closing.to_wire()
+                } else {
+                    local_close_class
+                };
+                Some(SharedClosePublication {
                     key: key.clone(),
                     session_id: entry.session_id,
                     nat: entry.decision.nat,
-                    close_class: entry.tcp_close_class_wire(),
+                    close_class,
                     is_reverse: entry.metadata.is_reverse,
                 })
             })
         };
-        let Some(hit) = publication(matched) else {
+        let Some(hit) = publication(matched, false) else {
             return [None, None];
         };
-        let companion = reverse_session_key(matched, hit.nat);
-        let companion = publication(&companion);
+        let companion_key = reverse_session_key(matched, hit.nat);
+        let allow_unpromoted_companion = !matched_entry.origin.is_peer_synced();
+        let companion = publication(&companion_key, allow_unpromoted_companion);
         [Some(hit), companion]
+    }
+
+    /// #19175 fold 2 (M1): closing state to seed onto a freshly synthesized
+    /// reverse companion `R` from its already-closing local forward row `F`,
+    /// mirroring `F`'s FIN directions (`F.fin_own -> R.fin_peer`,
+    /// `F.fin_peer -> R.fin_own`). Keeps `R` and `F` in sync when `R` crossed
+    /// its strict idle deadline while `F` was `CLOSING` and a server FIN
+    /// synthesizes `R` (both halves then transition to `TIME_WAIT`).
+    pub(crate) fn companion_close_progress_from_forward(
+        &self,
+        forward_key: &SessionKey,
+        session_id: u64,
+        nat: NatDecision,
+    ) -> Option<CarriedCloseProgress> {
+        let entry = self.entry_by_key(forward_key)?;
+        if !entry.closing || entry.decision.nat != nat {
+            return None;
+        }
+        if session_id != 0 && entry.session_id != 0 && entry.session_id != session_id {
+            return None;
+        }
+        Some(CarriedCloseProgress {
+            reset: entry.reset,
+            fin_own: entry.fin_peer,
+            fin_peer: entry.fin_own,
+        })
     }
 
     /// #19175 fold 1 (Codex P2-2): the close state of the row under `key`
