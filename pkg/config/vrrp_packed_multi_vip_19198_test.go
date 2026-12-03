@@ -328,6 +328,26 @@ func TestVRRPPackedUnknownChildStillRejected19198(t *testing.T) {
 			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24; } family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 virtual-inet6-address 2001:db8::1/64 10.0.61.3/24; } } } } }`,
 			wantToken: "10.0.61.3/24",
 		},
+		{
+			name:      "first-pos-unknown-then-valid-vip",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address zzbogus 10.0.61.3/24; } } } } }`,
+			wantToken: "zzbogus",
+		},
+		{
+			name:      "first-pos-invalid-cidr-then-valid-vip",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address 10.0.61.3/33 10.0.61.1/24; } } } } }`,
+			wantToken: "10.0.61.3/33",
+		},
+		{
+			name:      "first-pos-ipv4-in-virtual-inet6-address-dual-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24; } family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 virtual-inet6-address 10.0.61.3/24 2001:db8::1/64; } } } } }`,
+			wantToken: "10.0.61.3/24",
+		},
+		{
+			name:      "ipv4-second-vip-in-vrrp-inet6-group-virtual-address-dual-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24; } family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 virtual-address 2001:db8::1/64 10.0.61.3/24; } } } } }`,
+			wantToken: "10.0.61.3/24",
+		},
 	}
 
 	for _, tc := range unknownCells {
