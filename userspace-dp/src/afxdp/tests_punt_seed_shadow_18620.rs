@@ -564,6 +564,17 @@ fn peer_delete_removes_punt_seed_but_not_authored_row_18620() {
     );
 }
 
+/// Read a `kB` metric (e.g. `"VmRSS:"` or `"VmHWM:"`) from `/proc/self/status`.
+fn proc_self_status_kb(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 /// Review of #18638 (seat V): the retirement must cost nothing on a packet
 /// that does not hit a seed. Exploratory timing cell, IGNORED (it gates
 /// nothing; read the printed numbers). It times the slow-path session resolve
@@ -573,6 +584,12 @@ fn peer_delete_removes_punt_seed_but_not_authored_row_18620() {
 ///   - `hit+probe`: the resolve plus one `entry_with_origin` probe, the
 ///     per-packet cost the first #18638 revision paid (an extra table probe and
 ///     a `SessionMetadata` clone).
+///
+/// #19180: construct ONE `SteeringMapRef` (and reuse its `Copy` handle) and
+/// `SharedSessionRefs` outside the timed closure, matching production workers.
+/// Calling `SteeringMap::unshared_for_test(-1)` inside the loop previously
+/// leaked one ~16 KiB `SteeringRowOwners` per op (~32 GB by phase 2, OOM-killed)
+/// and polluted phase-1 latency with per-op 16 KiB allocation + page faults.
 ///
 /// Run: cargo test --release --bin xpf-userspace-dp -- --ignored --exact
 ///      afxdp::tests_punt_seed_shadow_18620::bench_resolve_non_seed_hit_18620 --nocapture
@@ -607,26 +624,32 @@ fn bench_resolve_non_seed_hit_18620() {
         forward_key: entry.key.clone(),
     };
     let key = entry.key.clone();
+    let steering_map = crate::afxdp::bpf_map::SteeringMapRef::new(
+        -1,
+        Arc::default(),
+        crate::afxdp::bpf_map::SteeringHolder::Worker(0),
+    );
+    let session_map = steering_map.handle();
+    let refs = crate::afxdp::session_glue::SharedSessionRefs::detached(
+        &shared,
+        &nat,
+        &wire,
+        &indexes,
+        &peers,
+        empty_worker_commands_by_id(),
+    )
+    .with_conntrack_tick(
+        crate::afxdp::session_glue::ConntrackFds { v4: -1, v6: -1 },
+        crate::afxdp::session_glue::Tick::from_ns(now_ns),
+    );
     let one = |sessions: &mut SessionTable, probe: bool| {
         if probe {
             std::hint::black_box(sessions.entry_with_origin(&key));
         }
-        let refs = crate::afxdp::session_glue::SharedSessionRefs::detached(
-            &shared,
-            &nat,
-            &wire,
-            &indexes,
-            &peers,
-            empty_worker_commands_by_id(),
-        )
-        .with_conntrack_tick(
-            crate::afxdp::session_glue::ConntrackFds { v4: -1, v6: -1 },
-            crate::afxdp::session_glue::Tick::from_ns(now_ns),
-        );
         let resolved =
             crate::afxdp::session_glue::resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
                 sessions,
-                crate::afxdp::bpf_map::SteeringMap::unshared_for_test(-1),
+                session_map,
                 refs,
                 &forwarding,
                 &ha,
@@ -651,6 +674,7 @@ fn bench_resolve_non_seed_hit_18620() {
             "the ForwardFlow must hit"
         );
     };
+    let rss_before_kb = proc_self_status_kb("VmRSS:");
     const N: u32 = 200_000;
     for (label, probe) in [
         ("hit", false),
@@ -685,5 +709,240 @@ fn bench_resolve_non_seed_hit_18620() {
     eprintln!(
         "#18620 bench {:>10}: median {:.1} ns/op (min {:.1}, max {:.1}) over 7 x {N}",
         "probe", rounds[3], rounds[0], rounds[6]
+    );
+    let rss_after_kb = proc_self_status_kb("VmRSS:");
+    let hwm_kb = proc_self_status_kb("VmHWM:");
+    eprintln!(
+        "#18620 bench memory: VmRSS before={rss_before_kb:?} kB, after={rss_after_kb:?} kB, VmHWM={hwm_kb:?} kB"
+    );
+}
+
+/// #19180 regression: `SteeringMap::unshared_for_test` reuses a single
+/// permanently-empty `SteeringRowOwners` for every negative fd (`-1`, `-2`, ...)
+/// instead of leaking a ~16 KiB sharded registry per call; non-negative fds
+/// (`0`, `RECORDER_ONLY_MAP_FD`) still get distinct isolated registries (#9560);
+/// and deferred staging/commit on `fd < 0` never mutates the shared registry.
+#[test]
+fn unshared_for_test_negative_fd_reuses_empty_registry_19180() {
+    let owners_size = std::mem::size_of::<crate::afxdp::bpf_map::SteeringRowOwners>();
+    assert!(
+        owners_size >= 16_384,
+        "SteeringRowOwners is expected to be >= 16 KiB (2 x 64 cache-padded shards), got {owners_size}"
+    );
+    let first = crate::afxdp::bpf_map::SteeringMap::unshared_for_test(-1);
+    for _ in 0..5_000 {
+        let next = crate::afxdp::bpf_map::SteeringMap::unshared_for_test(-1);
+        assert!(
+            std::ptr::eq(first.owners, next.owners),
+            "unshared_for_test(-1) must reuse the shared empty registry, not Box::leak per call"
+        );
+    }
+    // Boundary fds: -2 shares the negative-fd registry (kills `fd == -1` mutant);
+    // 0 gets its own distinct registry per call (kills `fd <= 0` mutant).
+    let neg_two = crate::afxdp::bpf_map::SteeringMap::unshared_for_test(-2);
+    assert!(
+        std::ptr::eq(first.owners, neg_two.owners),
+        "unshared_for_test(-2) must reuse the shared negative-fd empty registry"
+    );
+    let zero_a = crate::afxdp::bpf_map::SteeringMap::unshared_for_test(0);
+    let zero_b = crate::afxdp::bpf_map::SteeringMap::unshared_for_test(0);
+    assert!(
+        !std::ptr::eq(first.owners, zero_a.owners),
+        "fd=0 must not share the negative-fd registry"
+    );
+    assert!(
+        !std::ptr::eq(zero_a.owners, zero_b.owners),
+        "fd=0 must retain isolated owner registries across calls (#9560)"
+    );
+    let rec_a = crate::afxdp::bpf_map::SteeringMap::unshared_for_test(
+        crate::afxdp::bpf_map::RECORDER_ONLY_MAP_FD,
+    );
+    let rec_b = crate::afxdp::bpf_map::SteeringMap::unshared_for_test(
+        crate::afxdp::bpf_map::RECORDER_ONLY_MAP_FD,
+    );
+    assert!(
+        !std::ptr::eq(rec_a.owners, rec_b.owners),
+        "non-negative test fds must retain isolated owner registries (#9560)"
+    );
+    assert!(
+        !std::ptr::eq(first.owners, rec_a.owners),
+        "negative-fd shared registry must stay distinct from recorder-fd registries"
+    );
+
+    // Deferred publish on fd < 0 must NOT touch the shared empty registry at
+    // stage time, must emit no write records, and must fail with EBADF on
+    // commit when non-empty (Ok(()) when empty).
+    let key = forward_key();
+    let row = crate::afxdp::bpf_map::session_map_row(&key);
+    let rows = [(key.clone(), USERSPACE_SESSION_ACTION_REDIRECT)];
+    crate::afxdp::bpf_map::clear_session_map_writes();
+    let staged = crate::afxdp::bpf_map::stage_session_map_rows_deferred(first, &key, &rows);
+    assert_eq!(
+        first.owners.owner_count(&row),
+        0,
+        "staging on fd < 0 must not record a row claim in NO_MAP_OWNERS"
+    );
+    assert_eq!(
+        first.owners.held_row_count(&key, 0),
+        0,
+        "staging on fd < 0 must not record a holding in NO_MAP_OWNERS"
+    );
+    let err = crate::afxdp::bpf_map::commit_deferred_steering_publish(first, staged)
+        .expect_err("committing non-empty deferred publish on fd < 0 must fail");
+    assert_eq!(
+        err.raw_os_error(),
+        Some(libc::EBADF),
+        "committing deferred publish on fd < 0 must return EBADF"
+    );
+    assert_eq!(first.owners.owner_count(&row), 0);
+    assert_eq!(first.owners.held_row_count(&key, 0), 0);
+    assert!(
+        crate::afxdp::bpf_map::session_map_writes().is_empty(),
+        "deferred publish on fd < 0 must not record an unlocked steering write"
+    );
+    let empty_staged = crate::afxdp::bpf_map::stage_session_map_rows_deferred(first, &key, &[]);
+    assert!(
+        crate::afxdp::bpf_map::commit_deferred_steering_publish(first, empty_staged).is_ok(),
+        "committing empty deferred publish on fd < 0 must succeed"
+    );
+}
+
+/// #19180 regression: repeated non-seed session-hit resolves (both `hit` and
+/// `hit+probe`) across advancing ticks must not accumulate table entries,
+/// deltas, probe-undo records, timer-wheel refreshes, shared-map rows,
+/// steering-owner claims, write-recorder entries, or conntrack publishes.
+#[test]
+fn resolve_non_seed_hit_stays_bounded_without_state_growth_19180() {
+    let forwarding = fw1_owner_forwarding();
+    let now_ns = monotonic_nanos();
+    let now_secs = now_ns / 1_000_000_000;
+    let ha = owner_ha(now_secs);
+    let entry = imported_pair_entry(&forwarding, forward_key(), IpAddr::V4(SNAT_IP));
+    let mut sessions = SessionTable::new();
+    sessions.set_forwarding_revalidation_gen(7, 9);
+    assert!(sessions.install_with_protocol_with_origin(
+        entry.key.clone(),
+        entry.decision,
+        entry.metadata.clone(),
+        SessionOrigin::ForwardFlow,
+        now_ns,
+        PROTO_TCP,
+        TCP_ACK,
+    ));
+    let _ = sessions.drain_deltas(usize::MAX);
+    let shared = Arc::new(Mutex::new(FastMap::default()));
+    let nat = Arc::new(Mutex::new(FastMap::default()));
+    let wire = Arc::new(Mutex::new(FastMap::default()));
+    let indexes = SharedSessionOwnerRgIndexes::default();
+    let peers: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let neighbors = Arc::new(ShardedNeighborMap::default());
+    let flow = SessionFlow {
+        src_ip: entry.key.src_ip,
+        dst_ip: entry.key.dst_ip,
+        forward_key: entry.key.clone(),
+    };
+    let key = entry.key.clone();
+    // Use RECORDER_ONLY_MAP_FD so any unintended steering publish/delete would
+    // succeed into `steering_map.owners` and `session_map_writes()` (non-vacuous).
+    let steering_map = crate::afxdp::bpf_map::SteeringMapRef::new(
+        crate::afxdp::bpf_map::RECORDER_ONLY_MAP_FD,
+        Arc::default(),
+        crate::afxdp::bpf_map::SteeringHolder::Worker(0),
+    );
+    let session_map = steering_map.handle();
+    let base_refs = crate::afxdp::session_glue::SharedSessionRefs::detached(
+        &shared,
+        &nat,
+        &wire,
+        &indexes,
+        &peers,
+        empty_worker_commands_by_id(),
+    );
+
+    let initial_last_seen_ns = sessions.last_seen_ns(&key);
+    let initial_wheel_tick = sessions.held_wheel_tick_for(&key);
+    assert_eq!(initial_last_seen_ns, Some(now_ns));
+    let timeout_secs = sessions.timeout_secs_for(&key);
+    assert!(
+        timeout_secs >= 10,
+        "fixture: session idle window must exceed stepped tick span (got {timeout_secs}s)"
+    );
+
+    crate::afxdp::bpf_map::clear_session_map_writes();
+    let _ct_guard = crate::afxdp::bpf_map::take_conntrack_publish_guard();
+    // Advance tick across 5 seconds (5,000 x 1 ms) well inside the idle window
+    // so any non-deferring refresh/wheel-push mutant would advance last_seen_ns.
+    for probe in [false, true] {
+        for iter in 0..5_000u64 {
+            let tick_ns = now_ns + iter * 1_000_000;
+            let refs = base_refs.with_conntrack_tick(
+                crate::afxdp::session_glue::ConntrackFds { v4: -1, v6: -1 },
+                crate::afxdp::session_glue::Tick::from_ns(tick_ns),
+            );
+            if probe {
+                assert!(sessions.entry_with_origin(&key).is_some());
+            }
+            let resolved =
+                crate::afxdp::session_glue::resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
+                    &mut sessions,
+                    session_map,
+                    refs,
+                    &forwarding,
+                    &ha,
+                    &neighbors,
+                    &flow,
+                    PROTO_TCP,
+                    TCP_ACK,
+                    0,
+                    LAN_IFINDEX,
+                    0,
+                    false,
+                    false,
+                    0,
+                    0,
+                    None,
+                    None,
+                    false,
+                    None,
+                );
+            assert!(resolved.is_some(), "the ForwardFlow must hit");
+        }
+    }
+
+    assert_eq!(sessions.len(), 1, "session-hit resolves must not add rows");
+    assert!(
+        sessions.drain_deltas(usize::MAX).is_empty(),
+        "deferring-authority session-hit resolves must not enqueue deltas"
+    );
+    assert_eq!(
+        sessions.pending_probe_undo_len_for_test(),
+        0,
+        "non-seed resolves must not accumulate pending probe-undo records"
+    );
+    assert_eq!(
+        sessions.last_seen_ns(&key),
+        initial_last_seen_ns,
+        "deferring-authority resolves must not refresh last_seen_ns across advancing ticks"
+    );
+    assert_eq!(
+        sessions.held_wheel_tick_for(&key),
+        initial_wheel_tick,
+        "deferring-authority resolves must not mutate held_wheel_tick across advancing ticks"
+    );
+    assert!(shared.lock().expect("shared").is_empty());
+    assert!(nat.lock().expect("nat").is_empty());
+    assert!(wire.lock().expect("wire").is_empty());
+    assert_eq!(
+        steering_map.owners.held_row_count(&key, 0),
+        0,
+        "non-seed hits must not claim steering rows"
+    );
+    assert!(
+        crate::afxdp::bpf_map::session_map_writes().is_empty(),
+        "non-seed hits must not record steering-map writes"
+    );
+    assert!(
+        crate::afxdp::bpf_map::conntrack_publishes().is_empty(),
+        "non-seed hits must not publish conntrack entries"
     );
 }

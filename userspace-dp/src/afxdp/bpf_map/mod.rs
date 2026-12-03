@@ -202,17 +202,32 @@ pub(crate) struct SteeringMap<'a> {
 
 #[cfg(test)]
 impl SteeringMap<'static> {
-    /// A worker-0 handle on `fd` with its OWN empty owner registry, leaked so the handle
-    /// outlives any call it is passed to. No other call can claim a row in that registry,
-    /// so a delete through it is never suppressed as `Remaining`: exactly what a bare
-    /// descriptor did before #9560. Pass `-1` for "no map" (the `< 0` early returns fire),
-    /// or a non-negative never-open descriptor to reach the syscall and the write recorder.
-    /// A cell that exercises row sharing must build ONE `SteeringRowOwners` and hand it to
-    /// every call.
+    /// A worker-0 handle on `fd` with an empty owner registry.
+    ///
+    /// Pass `-1` (or any negative fd) for "no map": the `< 0` early returns and
+    /// `EBADF` syscall failures never record a claim, so negative fds reuse one
+    /// permanently-empty `LazyLock<SteeringRowOwners>` instead of leaking a fresh
+    /// ~16 KiB sharded registry per call (#19180).
+    ///
+    /// Pass a non-negative never-open descriptor (such as `RECORDER_ONLY_MAP_FD`
+    /// or `NOT_A_MAP_FD`) to reach the syscall and the write recorder with its
+    /// OWN empty owner registry, leaked so the handle outlives any call it is
+    /// passed to: no other call can claim a row in that registry, so a delete
+    /// through it is never suppressed as `Remaining`, exactly what a bare
+    /// descriptor did before #9560. A cell that exercises row sharing, or any
+    /// tight loop / benchmark, should build ONE `SteeringRowOwners` (or
+    /// `SteeringMapRef`) outside the loop and pass its `.handle()`.
     pub(crate) fn unshared_for_test(fd: c_int) -> Self {
+        let owners: &'static SteeringRowOwners = if fd < 0 {
+            static NO_MAP_OWNERS: std::sync::LazyLock<SteeringRowOwners> =
+                std::sync::LazyLock::new(SteeringRowOwners::default);
+            &NO_MAP_OWNERS
+        } else {
+            Box::leak(Box::default())
+        };
         SteeringMap {
             fd,
-            owners: Box::leak(Box::default()),
+            owners,
             holder: SteeringHolder::Worker(0),
         }
     }
@@ -2399,11 +2414,19 @@ pub(in crate::afxdp) struct DeferredSteeringPublish {
     owner: SessionKey,
     rows: smallvec::SmallVec<[(SteeringRow, SessionKey); 4]>,
     stale: DeferredSteeringOps,
+    /// #19180: true when staged against a negative ("no map") fd, so phase 1
+    /// recorded no claims in `map.owners` and phase 2 fails fast without
+    /// touching `map.owners` or emitting an unlocked write record.
+    no_map: bool,
 }
 
 /// #19145 (review Seat 2): phase 1 of a deferred steering publish. Records
 /// coordinator claims in `SteeringRowOwners` and collects any stale-row ops
 /// under the caller's `shared_sessions` lock with ZERO BPF syscalls.
+///
+/// #19180: when `map.fd < 0` ("no map"), skips touching `map.owners` entirely
+/// (no transient claim is recorded and no stale ops are collected) and marks
+/// the handoff `no_map: true`.
 pub(in crate::afxdp) fn stage_session_map_rows_deferred(
     map: SteeringMap<'_>,
     owner: &SessionKey,
@@ -2420,6 +2443,14 @@ pub(in crate::afxdp) fn stage_session_map_rows_deferred(
         claims.push((row, *value));
         commit_rows.push((row, key.clone()));
     }
+    if map.fd < 0 {
+        return DeferredSteeringPublish {
+            owner: owner.clone(),
+            rows: commit_rows,
+            stale: DeferredSteeringOps::default(),
+            no_map: true,
+        };
+    }
     let mut deletes = smallvec::SmallVec::new();
     let mut restores = smallvec::SmallVec::new();
     map.owners.claim_entry_deferred(
@@ -2433,6 +2464,7 @@ pub(in crate::afxdp) fn stage_session_map_rows_deferred(
         owner: owner.clone(),
         rows: commit_rows,
         stale: DeferredSteeringOps { deletes, restores },
+        no_map: false,
     }
 }
 
@@ -2447,6 +2479,13 @@ pub(in crate::afxdp) fn commit_deferred_steering_publish(
     map: SteeringMap<'_>,
     staged: DeferredSteeringPublish,
 ) -> io::Result<()> {
+    if staged.no_map {
+        return if staged.rows.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EBADF))
+        };
+    }
     let mut first_err: Option<io::Error> = None;
     for (row, key) in &staged.rows {
         if let Err(err) = map.owners.commit_deferred_publish_row(
