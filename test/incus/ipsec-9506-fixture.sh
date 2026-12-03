@@ -85,6 +85,13 @@ fix9506_remote() {
     sg incus-admin -c "incus exec -n $(printf '%q' "$node") -- bash -lc $(printf '%q' "$command")"
 }
 
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${FIX9506_SCRIPT_DIR}/ha-assurance-lib.sh"
+
+fix9506_teardown_cli() {
+    fix9506_remote "$1" "/usr/local/sbin/cli -c '$2'"
+}
+
 fix9506_incus() {
     sg incus-admin -c "incus $*"
 }
@@ -525,7 +532,9 @@ fix9506_rg_restore() {
             done
             [[ "$got_owner" == "$want" ]] || return 1
         fi
-        fix9506_remote "$FIX9506_NODE0" "/usr/local/sbin/cli -c 'request chassis cluster failover reset redundancy-group $rg'" >/dev/null 2>&1 || return 1
+        # #18757: reset ManualFailover on BOTH nodes and verify no Manual=yes remains.
+        HA_TEARDOWN_CLI_RUNNER=fix9506_teardown_cli \
+            ha_teardown_reset_manual_holds "$FIX9506_NODE0" "$FIX9506_NODE1" "$rg" || return 1
     else
         fix9506_remote "$FIX9506_NODE0" "/usr/local/sbin/cli -c 'request chassis cluster failover redundancy-group $rg node ${want#node}'" >/dev/null 2>&1 || return 1
     fi

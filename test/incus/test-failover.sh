@@ -1653,8 +1653,9 @@ if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
 fi
 
 # Reset any stale manual failover flags from previous test runs.
-# Without this, fw1 can't take over during the reboot test because
-# ManualFailover blocks election even when the peer is lost.
+# Peer loss clears ManualFailover (f3184e8621), so a crash takeover still
+# proceeds, but stale Manual=yes holds still block preemption and
+# election-driven moves and leave the cluster in an unintended state (#18757).
 for rg in 0 1 2; do
 	incus exec "$FW0" -- cli -c "request chassis cluster failover reset redundancy-group $rg" 2>/dev/null || true
 	incus exec "$FW1" -- cli -c "request chassis cluster failover reset redundancy-group $rg" 2>/dev/null || true
@@ -1829,16 +1830,24 @@ pool_src_teardown() {
 		ip addr del "${POOL_SRC}/24" dev "$POOL_LAN_IF" 2>/dev/null || true
 }
 failover_teardown() {
+	local rc=$?
+	trap - EXIT INT TERM
 	failover_stop_main_iperf /tmp/iperf3-failover.pid "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" || true
 	if [[ "${RG1_UDP_STARTED:-false}" == true ]]; then
 		ha_udp_probe_stop "$CLUSTER_LAN_HOST" "$RG1_UDP_REMOTE_DIR"
 		RG1_UDP_STARTED=false
 	fi
 	pool_src_teardown
+	# #18757: clear any ManualFailover holds left by RG0/RG1/RG2 operator moves
+	# on both nodes and verify no Manual=yes remains on either node.
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
+	exit "$rc"
 }
-# The cluster is SHARED: the secondary address must not outlive this run
-# whatever happens, including a die() in the middle of a phase.
+# The cluster is SHARED: the secondary address and any Manual failover holds
+# must not outlive this run whatever happens, including a die() or interrupt.
 trap failover_teardown EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ "$POOL_NAT_SMOKE" != 1 ]]; then
 	POOL_LAN_IF=""

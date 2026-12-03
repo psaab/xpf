@@ -111,7 +111,10 @@ PASS, FAIL, VOID, COST = "PASS", "FAIL", "VOID", "COST"
 # ---------------------------------------------------------------------------
 
 _RG_HEADER = re.compile(r"^Redundancy group:\s*(\d+)\s*,")
-_NODE_ROW = re.compile(r"^node(\d+)\s+\d+\s+(\S+)")
+_NODE_ROW = re.compile(
+    r"^node(\d+)\s+\d+\s+(\S+)(?:\s+\(local:[^)]*\))?(?:\s+(yes|no)\s+(yes|no))?",
+    re.IGNORECASE,
+)
 _FWD = re.compile(r"^\s+Forwarding:\s+(.*)$")
 
 
@@ -120,6 +123,8 @@ class RGView:
     """One node's own view of one redundancy group."""
 
     roles: Dict[int, str] = field(default_factory=dict)
+    # Manual column ("yes"/"no") per node row when present in cluster status.
+    manual: Dict[int, str] = field(default_factory=dict)
     # Each node prints a `Forwarding:` line only under its OWN row; this is
     # that node's dataplane-applied state ("active"/"inactive"), plus any
     # trailing DIVERGENCE text. `forwarding_node` is the node whose row the
@@ -156,6 +161,8 @@ def parse_status(text: str) -> Dict[int, RGView]:
             if node in v.roles:
                 v.duplicate = True
             v.roles[node] = role
+            if m.group(4) is not None:
+                v.manual[node] = m.group(4).lower()
             last_node = node
             continue
         m = _FWD.match(line)
@@ -1990,6 +1997,49 @@ class Soak:
         except Exception as exc:
             return f"error: {exc}"
 
+    def reset_manual_holds(self, rgs: List[int]) -> str:
+        """#18757: clear ManualFailover holds on BOTH nodes for every moved RG
+        and verify via `show chassis cluster status` on both nodes that no
+        Manual=yes remains. Never silently repairs or hides a stuck hold."""
+        for rg in rgs:
+            for node in (0, 1):
+                try:
+                    self.c.cli(node, f"request chassis cluster failover reset redundancy-group {rg}")
+                except Exception as e:
+                    self.log(f"WARNING: failover reset RG{rg} on node{node} failed: {e}")
+        try:
+            v0, v1 = self.views()
+        except Exception as e:
+            return f"WARNING: could not verify Manual failover holds after reset: {e}"
+        views_by_node = {0: v0, 1: v1}
+        stuck: List[str] = []
+        unreadable: List[str] = []
+        for node in (0, 1):
+            view = views_by_node[node]
+            for rg in rgs:
+                rg_view = view.get(rg)
+                if rg_view is None or rg_view.duplicate:
+                    unreadable.append(f"node{node} RG{rg} missing/duplicate")
+                    continue
+                manual = rg_view.manual.get(node)
+                if manual is None:
+                    unreadable.append(f"node{node} RG{rg} Manual column missing")
+                elif manual == "yes":
+                    role = rg_view.roles.get(node, "unknown")
+                    stuck.append(f"node{node} RG{rg} (status={role} Manual=yes)")
+        warnings: List[str] = []
+        if stuck:
+            warnings.append(
+                "Manual=yes remains after failover reset (precondition change — not silently repaired): "
+                + ", ".join(stuck))
+        if unreadable:
+            warnings.append(
+                "could not verify Manual failover state after reset: "
+                + ", ".join(unreadable))
+        if warnings:
+            return "WARNING: " + "; ".join(warnings)
+        return f"cleared and verified Manual=no on node0/node1 for RG {rgs}"
+
     def run(self) -> int:
         cfg = self.cfg
         self.move_commands_issued = 0
@@ -2218,37 +2268,42 @@ class Soak:
                 if not self.terminated:
                     self.sleep(1.0)
                 self.stop_traffic()
-            if cfg.restore and not self.terminated:
-                def read_current_owners():
-                    try:
-                        return self._refresh_owners(rgs)
-                    except Exception as e:
-                        self.log(f"WARNING: could not read current RG owners before restore decision: {e}")
-                        return {rg: None for rg in rgs}
+            if not self.terminated:
+                owner_changed = False
+                if cfg.restore:
+                    def read_current_owners():
+                        try:
+                            return self._refresh_owners(rgs)
+                        except Exception as e:
+                            self.log(f"WARNING: could not read current RG owners before restore decision: {e}")
+                            return {rg: None for rg in rgs}
 
-                current_owners = read_current_owners()
-                owner_changed = any(
-                    current_owners.get(rg) is not None
-                    and current_owners[rg] != initial_owners.get(rg)
-                    for rg in rgs)
-                unknown_rgs = [rg for rg in rgs if current_owners.get(rg) is None]
-                if unknown_rgs:
-                    self.log(f"WARNING: current owner unreadable for RG(s) {unknown_rgs}; retrying before restore decision")
-                    self.sleep(0.2)
                     current_owners = read_current_owners()
-                    # Merge evidence: an unknown retry must not erase a known
-                    # owner change observed in the first read.
-                    owner_changed = owner_changed or any(
+                    owner_changed = any(
                         current_owners.get(rg) is not None
                         and current_owners[rg] != initial_owners.get(rg)
                         for rg in rgs)
                     unknown_rgs = [rg for rg in rgs if current_owners.get(rg) is None]
                     if unknown_rgs:
-                        self.log(f"WARNING: current owner remains unreadable for RG(s) {unknown_rgs}; "
-                                 "unknown is not treated as an ownership change")
+                        self.log(f"WARNING: current owner unreadable for RG(s) {unknown_rgs}; retrying before restore decision")
+                        self.sleep(0.2)
+                        current_owners = read_current_owners()
+                        # Merge evidence: an unknown retry must not erase a known
+                        # owner change observed in the first read.
+                        owner_changed = owner_changed or any(
+                            current_owners.get(rg) is not None
+                            and current_owners[rg] != initial_owners.get(rg)
+                            for rg in rgs)
+                        unknown_rgs = [rg for rg in rgs if current_owners.get(rg) is None]
+                        if unknown_rgs:
+                            self.log(f"WARNING: current owner remains unreadable for RG(s) {unknown_rgs}; "
+                                     "unknown is not treated as an ownership change")
                 if self.move_commands_issued or owner_changed:
-                    info["restore"] = self.restore_node0(rgs)
-                    self.log(f"restore: {info['restore']}")
+                    if cfg.restore:
+                        info["restore"] = self.restore_node0(rgs)
+                        self.log(f"restore: {info['restore']}")
+                    info["manual_reset"] = self.reset_manual_holds(rgs)
+                    self.log(f"manual_reset: {info['manual_reset']}")
         end_offs = {n: measure_offset(self.c.clock, self.c.fw[n], self.wall) for n in (0, 1)}
         if end_offs[0] and end_offs[1]:
             info["end_node1_minus_node0_s"] = round(end_offs[1][0] - end_offs[0][0], 2)
@@ -2480,7 +2535,7 @@ def main(argv=None) -> int:
         return soak.run()
     except SystemExit:
         soak.stop_traffic()
-        print("FATAL: harness terminated by signal (generators stopped)")
+        print("FATAL: harness terminated by signal (generators stopped; RG restore and Manual failover reset intentionally skipped because lock wrapper may have exited)")
         return 2
     except Exception as e:  # a harness fault is VOID, never a FAIL
         soak.stop_traffic()

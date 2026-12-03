@@ -79,6 +79,8 @@ xpf_enter_destructive_cluster_cell "test-v6-na-recovery-12495 $*" "$0" "$@"
 source "${_CELL_DIR}/cluster-env.sh"
 # shellcheck source=v6-na-recovery-lib-12495.sh
 source "${_CELL_DIR}/v6-na-recovery-lib-12495.sh"
+# shellcheck source=ha-assurance-lib.sh
+source "${_CELL_DIR}/ha-assurance-lib.sh"
 
 V6_NA_RG="${V6_NA_RG:-2}"
 V6_NA_WINDOW_MS="${V6_NA_WINDOW_MS:-20000}"
@@ -154,9 +156,15 @@ T="$(mktemp -d /tmp/xpf-v6na-12495.XXXXXX)"
 # must never mask or change the run's own exit status, and must never
 # fail-open into deleting the only copy when the copy itself fails.
 V6_NA_LOG_DIR="${V6_NA_LOG_DIR:-${_CELL_DIR}/logs}"
+V6_NA_FAILOVER_ISSUED=0
 v6na_on_exit() {
 	local rc=$?
-	trap - EXIT
+	trap - EXIT INT TERM
+	if [[ "${V6_NA_FAILOVER_ISSUED:-0}" == "1" ]]; then
+		# #18757: clear ManualFailover holds left by the failover/failback
+		# on both nodes and verify no Manual=yes remains.
+		ha_teardown_reset_manual_holds "$FW0" "$FW1" "$V6_NA_RG" || true
+	fi
 	if [[ "$rc" -eq 0 ]]; then
 		rm -rf "$T"
 		exit 0
@@ -180,6 +188,8 @@ v6na_on_exit() {
 	exit "$rc"
 }
 trap v6na_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ── 1. Prime the discriminating entry ────────────────────────────────────
 incus exec "$CLUSTER_LAN_HOST" -- ping6 -c 1 -W 2 "$LAN_VIP6" >/dev/null 2>&1 ||
@@ -231,6 +241,7 @@ info "requesting RG${V6_NA_RG} failover on ${REQUEST_NODE} (${PRIMARY_BEFORE} is
 # t0 is taken BEFORE the request (#18559): the request now blocks through the
 # peer's promotion, whose NA/GARP burst must fall inside [t0, t0+window].
 T0="$(date +%s%3N)"
+V6_NA_FAILOVER_ISSUED=1
 incus exec "$REQUEST_NODE" -- cli -c "request chassis cluster failover redundancy-group ${V6_NA_RG}" >/dev/null 2>&1 || true
 
 # ── 4. Sample the neighbor timeline through the window ──────────────────

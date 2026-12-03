@@ -71,6 +71,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/cluster-env.sh"
 # shellcheck source=test/incus/cos-apply-lib.sh
 source "${SCRIPT_DIR}/cos-apply-lib.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 
 # LAN DHCP client fixture (the container/host that DISCOVERs behind the reth).
 # The default smoke LAN host is a STATIC address; a lab run points this at a
@@ -373,7 +375,9 @@ restore_cluster_state() {
 
 	# Reproduce the recorded manual state only after every owner is correct.
 	# The normal lab state has manual=no, so reset both nodes to clear the
-	# transfer pins; a pre-existing manual=yes state is explicitly re-pinned.
+	# transfer pins and verify neither node retains Manual=yes (#18757); a
+	# pre-existing manual=yes state is explicitly re-pinned.
+	local -a reset_rgs=()
 	for rg in "${!ORIGINAL_RG_PRIMARY[@]}"; do
 		target_node="${ORIGINAL_RG_PRIMARY[$rg]}"
 		if [[ "${ORIGINAL_RG_MANUAL[$rg]:-no}" == "yes" ]]; then
@@ -386,13 +390,13 @@ restore_cluster_state() {
 				"request chassis cluster failover redundancy-group $rg node ${target_node#node}" \
 				>/dev/null 2>&1 || true
 		else
-			for node in "$FW0" "$FW1"; do
-				incus exec "$node" -- /usr/local/sbin/cli -c \
-					"request chassis cluster failover reset redundancy-group $rg" \
-					>/dev/null 2>&1 || true
-			done
+			reset_rgs+=("$rg")
 		fi
 	done
+	if [[ "${#reset_rgs[@]}" -gt 0 ]]; then
+		HA_TEARDOWN_CLI_BIN=/usr/local/sbin/cli \
+			ha_teardown_reset_manual_holds "$FW0" "$FW1" "${reset_rgs[@]}" || true
+	fi
 
 	for ((try = 0; try < 30; try++)); do
 		status="$(cluster_status)"
@@ -410,6 +414,12 @@ restore_cluster_state() {
 				all_ok=0
 			fi
 		done
+		if ((all_ok)) && [[ "${#reset_rgs[@]}" -gt 0 ]]; then
+			if ! HA_TEARDOWN_CLI_BIN=/usr/local/sbin/cli \
+				ha_verify_no_manual_holds "$FW0" "$FW1" "${reset_rgs[@]}"; then
+				all_ok=0
+			fi
+		fi
 		if ((all_ok)); then
 			info "cleanup verified original cluster ownership and manual-pin state"
 			return 0
@@ -539,7 +549,7 @@ restore_dhcp() {
 
 cleanup_on_exit() {
 	local run_rc="$?"
-	trap - EXIT ERR
+	trap - EXIT INT TERM ERR
 	set +e
 	restore_dhcp
 	local cleanup_rc="$?"
@@ -635,6 +645,8 @@ assert_memfile_header() {
 main() {
 	install_abort_trap
 	trap cleanup_on_exit EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 	record_cluster_state
 	record_dhcp_config_state
 	preflight

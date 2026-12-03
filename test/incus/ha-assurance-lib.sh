@@ -2435,3 +2435,226 @@ fi
 	fi
 	return 0
 }
+
+# ── Teardown: reset and verify Manual failover holds (#18757) ──────────────
+#
+# Every HA smoke harness that issues `request chassis cluster failover
+# redundancy-group ...` must clear ManualFailover holds on BOTH nodes in a
+# trap-based teardown (EXIT/INT/TERM) and then VERIFY via
+# `show chassis cluster status` on BOTH nodes that no Manual=yes remains for
+# any moved RG. ManualFailover is local, unsynced node state (a pin on node1
+# is invisible in node0's status output), so BOTH nodes must be reset and
+# verified. Never silently repair or hide a stuck hold: report any remaining
+# Manual=yes or unreadable status clearly with node + RG identity.
+
+# ha_status_manual_holds_for_rgs [rg1 rg2 ...]
+# Reads `show chassis cluster status` from stdin and inspects the requested
+# redundancy groups (or all RGs present when called with no arguments).
+#   Status 0: all requested RGs observed, NO Manual=yes on any row.
+#   Status 1: one or more requested RGs still show Manual=yes; prints one
+#             `<node> RG<rg> status=<status> Manual=yes` line per hold to stdout.
+#   Status 2: status input is empty, unreadable, or missing a requested RG;
+#             writes reason to stderr.
+ha_status_manual_holds_for_rgs() {
+	python3 -c '
+import re
+import sys
+
+want_rgs = []
+for raw in sys.argv[1:]:
+    for tok in raw.split():
+        if not re.fullmatch(r"\d+", tok):
+            print(f"manual-hold check: invalid RG id {tok!r}", file=sys.stderr)
+            raise SystemExit(2)
+        if tok not in want_rgs:
+            want_rgs.append(tok)
+
+text = sys.stdin.read()
+if not text.strip():
+    print("manual-hold check: empty show chassis cluster status output", file=sys.stderr)
+    raise SystemExit(2)
+
+rg_header = re.compile(r"^Redundancy group:\s*(\d+)\b")
+# Production FormatStatus row (pkg/cluster/status.go):
+#   node0  200      secondary-hold no       yes      None
+# Peer row with local override:
+#   node1  100      secondary-hold (local: reason) no       no       None
+node_row = re.compile(
+    r"^(node\d+)\s+\d+\s+(\S+)(?:\s+\(local:[^)]*\))?\s+(yes|no)\s+(yes|no)(?:\s|$)",
+    re.IGNORECASE,
+)
+
+seen_rgs = set()
+seen_node_rows = {}
+holds = []
+current_rg = None
+
+for line in text.splitlines():
+    m = rg_header.match(line)
+    if m:
+        current_rg = m.group(1)
+        seen_rgs.add(current_rg)
+        seen_node_rows.setdefault(current_rg, 0)
+        continue
+    if current_rg is None:
+        continue
+    m = node_row.match(line)
+    if m:
+        node, status, _preempt, manual = m.group(1), m.group(2), m.group(3), m.group(4).lower()
+        seen_node_rows[current_rg] = seen_node_rows.get(current_rg, 0) + 1
+        if want_rgs and current_rg not in want_rgs:
+            continue
+        if manual == "yes":
+            holds.append(f"{node} RG{current_rg} status={status} Manual=yes")
+
+if not seen_rgs:
+    print("manual-hold check: no Redundancy group sections in status output", file=sys.stderr)
+    raise SystemExit(2)
+
+check_rgs = want_rgs if want_rgs else sorted(seen_rgs, key=int)
+missing = [rg for rg in check_rgs if rg not in seen_rgs or seen_node_rows.get(rg, 0) == 0]
+if missing:
+    missing_csv = ",".join(missing)
+    print(
+        f"manual-hold check: RG(s) missing or unreadable in status output: {missing_csv}",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+if holds:
+    for item in holds:
+        print(item)
+    raise SystemExit(1)
+
+raise SystemExit(0)
+' "$@"
+}
+
+_ha_teardown_run_cli() {
+	local node="$1" cmd="$2"
+	if [[ -n "${HA_TEARDOWN_CLI_RUNNER:-}" ]]; then
+		"$HA_TEARDOWN_CLI_RUNNER" "$node" "$cmd" </dev/null
+		return $?
+	fi
+	# Redirect stdin from /dev/null rather than passing `-n` so callers inside
+	# stdin-fed loops do not drain input and fake `incus exec <node> --` stubs
+	# remain compatible. Bound each call with `timeout` so a wedged/mid-boot VM
+	# during crash tests cannot hang the EXIT trap indefinitely while holding
+	# the cluster lock.
+	timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" \
+		incus exec "$node" -- "${HA_TEARDOWN_CLI_BIN:-cli}" -c "$cmd" </dev/null
+}
+
+# ha_verify_no_manual_holds <fw0> <fw1> <rg1> [rg2 ...]
+# Queries `show chassis cluster status` on BOTH nodes and verifies that no
+# Manual=yes remains for any listed RG. Never repairs a stuck hold.
+#   Status 0: both nodes readable and clean (no Manual=yes for listed RGs).
+#   Status 1: one or more nodes still report Manual=yes (diagnostic on stderr).
+#   Status 2: invalid arguments or status unreadable on either node (stderr).
+ha_verify_no_manual_holds() {
+	if [[ $# -lt 3 ]]; then
+		printf 'WARN: ha_verify_no_manual_holds: expected <fw0> <fw1> <rg1> [rg2 ...]\n' >&2
+		return 2
+	fi
+	local fw0="$1" fw1="$2"
+	shift 2
+	local -a rgs=()
+	local tok rg seen existing
+	for tok in "$@"; do
+		for rg in $tok; do
+			if [[ ! "$rg" =~ ^[0-9]+$ ]]; then
+				printf 'WARN: ha_verify_no_manual_holds: invalid RG id %q\n' "$rg" >&2
+				return 2
+			fi
+			seen=0
+			for existing in "${rgs[@]+"${rgs[@]}"}"; do
+				[[ "$existing" == "$rg" ]] && { seen=1; break; }
+			done
+			(( seen == 0 )) && rgs+=("$rg")
+		done
+	done
+	if [[ "${#rgs[@]}" -eq 0 ]]; then
+		printf 'WARN: ha_verify_no_manual_holds: no redundancy groups specified\n' >&2
+		return 2
+	fi
+
+	local node status out rc overall=0 line
+	for node in "$fw0" "$fw1"; do
+		if [[ -z "$node" ]]; then
+			printf 'WARN: teardown manual-hold verify: empty node name\n' >&2
+			(( overall == 0 )) && overall=2
+			continue
+		fi
+		status=""
+		if ! status="$(_ha_teardown_run_cli "$node" "show chassis cluster status" 2>/dev/null)"; then
+			printf 'WARN: teardown manual-hold verify: could not read show chassis cluster status on %s for RG(s) %s\n' \
+				"$node" "${rgs[*]}" >&2
+			(( overall == 0 )) && overall=2
+			continue
+		fi
+		out=""
+		if out="$(printf '%s\n' "$status" | ha_status_manual_holds_for_rgs "${rgs[@]}" 2>&1)"; then
+			rc=0
+		else
+			rc=$?
+		fi
+		if [[ "$rc" -eq 1 ]]; then
+			overall=1
+			while IFS= read -r line; do
+				[[ -n "$line" ]] || continue
+				printf 'WARN: teardown manual-hold verify: %s still reports %s after failover reset (precondition change — not silently repaired)\n' \
+					"$node" "$line" >&2
+			done <<<"$out"
+		elif [[ "$rc" -ne 0 ]]; then
+			(( overall == 0 )) && overall=2
+			printf 'WARN: teardown manual-hold verify: %s status unreadable for RG(s) %s (%s)\n' \
+				"$node" "${rgs[*]}" "${out:-parse error}" >&2
+		fi
+	done
+	return "$overall"
+}
+
+# ha_teardown_reset_manual_holds <fw0> <fw1> <rg1> [rg2 ...]
+# Teardown helper (#18757):
+#   1. Resets ManualFailover on BOTH nodes for every listed RG.
+#   2. Verifies via `show chassis cluster status` on BOTH nodes that no
+#      Manual=yes remains for any listed RG (emitting a clear WARN diagnostic
+#      naming node + RG if any hold remains or status is unreadable).
+# Returns: 0=cleared and verified, 1=Manual=yes still present, 2=unreadable/bad args.
+ha_teardown_reset_manual_holds() {
+	if [[ $# -lt 3 ]]; then
+		printf 'WARN: ha_teardown_reset_manual_holds: expected <fw0> <fw1> <rg1> [rg2 ...]\n' >&2
+		return 2
+	fi
+	local fw0="$1" fw1="$2"
+	shift 2
+	local -a rgs=()
+	local tok rg seen existing
+	for tok in "$@"; do
+		for rg in $tok; do
+			if [[ ! "$rg" =~ ^[0-9]+$ ]]; then
+				printf 'WARN: ha_teardown_reset_manual_holds: invalid RG id %q\n' "$rg" >&2
+				return 2
+			fi
+			seen=0
+			for existing in "${rgs[@]+"${rgs[@]}"}"; do
+				[[ "$existing" == "$rg" ]] && { seen=1; break; }
+			done
+			(( seen == 0 )) && rgs+=("$rg")
+		done
+	done
+	if [[ "${#rgs[@]}" -eq 0 ]]; then
+		printf 'WARN: ha_teardown_reset_manual_holds: no redundancy groups specified\n' >&2
+		return 2
+	fi
+
+	local node
+	for rg in "${rgs[@]}"; do
+		for node in "$fw0" "$fw1"; do
+			[[ -n "$node" ]] || continue
+			_ha_teardown_run_cli "$node" "request chassis cluster failover reset redundancy-group ${rg}" >/dev/null 2>&1 || true
+		done
+	done
+
+	ha_verify_no_manual_holds "$fw0" "$fw1" "${rgs[@]}"
+}

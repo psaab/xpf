@@ -220,6 +220,11 @@ wait_for_rg_owner() {
 	return 1
 }
 
+MOVED_RGS=""
+userspace_teardown_cli() {
+	run_vm "$1" "cli -c \"$2\""
+}
+
 ensure_rg_owner() {
 	local rg="$1"
 	local target_node="$2"
@@ -229,6 +234,7 @@ ensure_rg_owner() {
 		return 0
 	fi
 	info "pinning RG${rg} to $(node_name "$target_node")"
+	MOVED_RGS="${MOVED_RGS:+$MOVED_RGS }${rg}"
 	run_vm "$FW0" "cli -c \"request chassis cluster failover redundancy-group ${rg} node ${target_node}\" >/tmp/userspace-rg${rg}-pin.out"
 	wait_for_rg_owner "$rg" "$target_node" 45 || die "RG${rg} did not move to $(node_name "$target_node")"
 }
@@ -1749,15 +1755,26 @@ validate_whole_run_metrics() {
 }
 
 cleanup() {
-	copy_artifacts
+	local rc=$?
+	trap - EXIT INT TERM
+	set +e
+	copy_artifacts || true
 	run_host "systemctl stop ${REMOTE_IPERF_UNIT} >/dev/null 2>&1 || true; systemctl reset-failed ${REMOTE_IPERF_UNIT} >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
-	restore_cluster
+	restore_cluster || true
+	# #18757: clear ManualFailover holds left by moves/restore on both nodes
+	# and verify no Manual=yes remains on either node.
+	# shellcheck disable=SC2086
+	HA_TEARDOWN_CLI_RUNNER=userspace_teardown_cli \
+		ha_teardown_reset_manual_holds "$FW0" "$FW1" ${MOVED_RGS} "$RG" || true
 	printf 'Artifacts: %s\n' "${ARTIFACT_DIR}"
+	exit "$rc"
 }
 if [[ "${HA_ASSURANCE_SOURCE_ONLY:-0}" == "1" && "${BASH_SOURCE[0]}" != "$0" ]]; then
 	return 0
 fi
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "${ARTIFACT_DIR}"
 

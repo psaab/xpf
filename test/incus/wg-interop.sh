@@ -52,6 +52,40 @@ source "${SCRIPT_DIR}/cluster-lock.sh"
 # rather than on the session exit status, which proves nothing.
 # shellcheck source=./cos-apply-lib.sh
 source "${SCRIPT_DIR}/cos-apply-lib.sh"
+# shellcheck source=./ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+
+WG_FAILOVER_RGS=""
+wg_teardown_cli() {
+    local q
+    q=$(printf '%q ' incus exec "$1" -- /usr/local/sbin/cli -c "$2")
+    if xpf_cluster_lock_held; then
+        timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" sg incus-admin -c "$q" </dev/null
+    else
+        timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" flock "${WG_CLUSTER_LOCK}" sg incus-admin -c "$q" </dev/null
+    fi
+}
+wg_record_failover_rgs() {
+    WG_FAILOVER_RGS="$1"
+    if [[ -n "${EVID:-}" && -d "${EVID}" ]]; then
+        printf '%s\n' "$1" >"${EVID}/failover-rgs" 2>/dev/null || true
+    fi
+}
+wg_reset_manual_holds() {
+    local rgs="${WG_FAILOVER_RGS:-}"
+    if [[ -z "$rgs" && -n "${EVID:-}" && -f "${EVID}/failover-rgs" ]]; then
+        rgs="$(cat "${EVID}/failover-rgs" 2>/dev/null || true)"
+    fi
+    [[ -n "$rgs" ]] || return 0
+    # shellcheck disable=SC2086
+    HA_TEARDOWN_CLI_RUNNER=wg_teardown_cli \
+        ha_teardown_reset_manual_holds "$FW0" "$FW1" ${rgs} || true
+}
+wg_arm_manual_hold_trap() {
+    trap 'rc=$?; trap - EXIT INT TERM; wg_reset_manual_holds; exit "$rc"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
 
 R="${WG_REMOTE}"
 FW0="${R}:${WG_FW0}"
@@ -346,6 +380,7 @@ EOF
     # back to /dev/null when EVID is unavailable (GPT round-6).
     local fbf
     fbf=$(evidence_path "$1-failback.txt")
+    wg_record_failover_rgs "${rgs}"
     for rg in ${rgs}; do
         inc exec "${FW0}" -- /usr/local/sbin/cli <<EOF >> "$fbf" 2>&1
 request chassis cluster failover redundancy-group ${rg} node 0
@@ -362,6 +397,7 @@ EOF
     for t in $(seq 1 24); do
         if fw0_has_wg_vip && peer_arp_resolves_to_fw0 && fw0_is_rg0_primary; then
             log "$1: WG VIP + peer ARP + RG0 primaryship restored after failback (t=${t})"
+            wg_reset_manual_holds
             return 0
         fi
         sleep 2
@@ -1326,6 +1362,7 @@ EOF
         inc delete -f "${PEER}" 2>/dev/null || true
     fi
     ish "${FW0}" "ping -c 3 -W 2 ${WG_IPERF_TARGET4} >/dev/null" || warn "teardown: fast-path ping check failed"
+    wg_reset_manual_holds
     pass "teardown (both nodes clean)"
 }
 
@@ -1340,9 +1377,13 @@ case "${CMD}" in
         [ "$#" -eq 1 ] || usage
         p5_complete_fragment_sets "$1"
         exit 0 ;;
-    preflight) preflight ;;
+    preflight)
+        wg_arm_manual_hold_trap
+        preflight ;;
     provision) provision ;;
-    configure) configure_p1 ;;
+    configure)
+        wg_arm_manual_hold_trap
+        configure_p1 ;;
     test)
         # Validate BEFORE arming cleanup: a typo'd phase must usage-exit
         # without tearing down a live setup.
@@ -1350,10 +1391,13 @@ case "${CMD}" in
         # Failure cleanup: a mid-phase failure must not leave stanzas/peer
         # behind. `fail()` exits directly, which never fires an ERR trap —
         # and this path previously had no trap at all. The EXIT trap runs
-        # run_teardown_on_fail on any nonzero exit; the helper always
-        # returns 0, so the original status is preserved. --keep still
-        # keeps the peer for triage.
-        trap 'rc=$?; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail; fi; fi; exit ${CLEANED_RC:-0}' EXIT
+        # run_teardown_on_fail on any nonzero exit and always clears any
+        # Manual failover holds (even if teardown itself aborted via fail());
+        # the helper always returns 0, so the original status is preserved.
+        # --keep still keeps the peer for triage.
+        trap 'rc=$?; trap - EXIT INT TERM; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail; fi; fi; wg_reset_manual_holds; exit ${CLEANED_RC:-$rc}' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         gen_keys   # idempotent — reloads persisted keys for standalone phases
         case "${1:-all}" in
             p2)  test_p2 ;; p4a) test_p4a ;; p3) test_p3 ;; p4b) test_p4b ;;
@@ -1361,17 +1405,23 @@ case "${CMD}" in
             all) test_p2; test_p4a; test_p3; test_p4b; test_p5; test_p6; test_p7; test_p8_twoport ;;
             *) usage ;;
         esac ;;
-    teardown) teardown ;;
+    teardown)
+        wg_arm_manual_hold_trap
+        teardown ;;
     all)
         # Same failure-cleanup discipline as `test)` above, replacing the old
         # ERR trap (which `fail()`'s direct exits never fired). See
         # run_teardown_on_fail: cleanup cannot mask the phase status.
-        trap 'rc=$?; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail; fi; fi; exit ${CLEANED_RC:-0}' EXIT
+        trap 'rc=$?; trap - EXIT INT TERM; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail; fi; fi; wg_reset_manual_holds; exit ${CLEANED_RC:-$rc}' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         preflight; provision; configure_p1
         test_p2; test_p4a; test_p3; test_p4b; test_p5; test_p6; test_p7; test_p8_twoport
-        trap - EXIT
-        teardown
+        # Mark CLEANED=1 before running teardown so the EXIT/INT/TERM trap
+        # remains armed for wg_reset_manual_holds even if teardown aborts early,
+        # without re-entering run_teardown_on_fail.
         CLEANED=1
+        teardown
         if [ "${TAINTS}" -gt 0 ]; then
             summary
             warn "${TAINTS} recovery restart(s) used — evidence TAINTED; rerun clean for merge evidence"

@@ -47,6 +47,24 @@ journalctl)
 	exit 0
 	;;
 cli)
+	case " $* " in
+	*"request chassis cluster failover reset redundancy-group"*)
+		exit 0
+		;;
+	*"show chassis cluster status"*)
+		cat <<'STATUS'
+Cluster ID: 22
+Node name: node0
+
+Node   Priority Status         Preempt  Manual   Monitor-failures
+
+Redundancy group: 1 , Failover count: 1
+node0  200      primary        no       no       None
+node1  100      secondary      no       no       None
+STATUS
+		exit 0
+		;;
+	esac
 	printf '%s %s\n' "$node" "$(cat "$S/deploys" 2>/dev/null || echo 0)" >>"$S/cli.log"
 	[[ -f "$S/cli-fail" ]] && exit 88
 	if [[ -f "$S/$node.conf" ]]; then
@@ -108,7 +126,7 @@ run_case() { # run_case <label> <wanted-rc> [VAR=val...]
 	mkdir -p "$T/test/incus" "$T/docs" "$S/tmp"
 	cp "$SCRIPT" "$T/test/incus/test-private-rg.sh"
 	cp "$SRC/test/incus/cluster-env.sh" "$SRC/test/incus/loss-userspace-cluster.env" "$T/test/incus/"
-	cp "$SRC/test/incus/private-rg-lib.sh" "$T/test/incus/"
+	cp "$SRC/test/incus/private-rg-lib.sh" "$SRC/test/incus/ha-assurance-lib.sh" "$T/test/incus/"
 	cp "$SRC/docs/ha-cluster-userspace.conf" "$T/docs/"
 	echo 'xpf_enter_destructive_cluster_cell() { :; }' >"$T/test/incus/cluster-cell.sh"
 	git -C "$T" init -q && git -C "$T" add -A &&

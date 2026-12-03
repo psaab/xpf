@@ -89,6 +89,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/cluster-env.sh"
 # shellcheck source=test/incus/host-inbound-lib.sh
 source "${SCRIPT_DIR}/host-inbound-lib.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 CLUSTER_WAN_VLAN50_HOST="$(_xpf_cluster_ref "${CLUSTER_WAN_VLAN50_HOST:-${DMZ_TARGET_NAME}}")"
 CLUSTER_WAN_VLAN80_HOST="$(_xpf_cluster_ref "${CLUSTER_WAN_VLAN80_HOST:-${MOUSE_TARGET_NAME}}")"
 
@@ -424,12 +426,13 @@ if [[ "$WITH_FAILOVER" -eq 1 ]]; then
 			incus exec "$FW0" -- "$CLI" -c "request chassis cluster failover redundancy-group $rg node 0" >/dev/null 2>&1 || true
 		done
 		sleep "$HI_SETTLE"
-		for rg in 1 2; do
-			incus exec "$FW0" -- "$CLI" -c "request chassis cluster failover reset redundancy-group $rg" >/dev/null 2>&1 || true
-			incus exec "$FW1" -- "$CLI" -c "request chassis cluster failover reset redundancy-group $rg" >/dev/null 2>&1 || true
-		done
+		# #18757: reset ManualFailover holds on both nodes and verify no
+		# Manual=yes remains on either node.
+		HA_TEARDOWN_CLI_BIN="$CLI" ha_teardown_reset_manual_holds "$FW0" "$FW1" 1 2 || true
 	}
-	trap 'restore_primacy; cleanup_ssh_probe_listener' EXIT
+	trap 'rc=$?; trap - EXIT INT TERM; restore_primacy; cleanup_ssh_probe_listener; exit "$rc"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 
 	info "Phase 2: manual failover of RG1 (WAN/reth0) and RG2 (LAN/reth1) to node1"
 	FAILED_OVER=1

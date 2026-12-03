@@ -3929,3 +3929,301 @@ for wired in \
 	grep -q 'ha_assert_no_apt_activity' "$wired" \
 		|| fail_test "apt-quiet wiring missing in ${wired}"
 done
+
+# ── #18757: HA smoke teardown manual-hold reset + verify + structural census ──
+printf '#18757 HA smoke teardown reset and verify Manual failover holds\n'
+
+TD_DIR="${TMP_DIR}/teardown-18757"
+mkdir -p "${TD_DIR}/bin" "${TD_DIR}/state"
+cat >"${TD_DIR}/bin/incus" <<'STUB_INCUS'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${TD_STATE:?}"
+[[ "$1" == exec ]] || exit 2
+node="$2"
+shift 2
+[[ "${1:-}" == -- ]] && shift
+cli_bin="$1"
+shift
+[[ "$1" == -c ]] && shift
+cmd="$1"
+printf '%s|%s|%s\n' "$node" "$cli_bin" "$cmd" >>"${state}/calls.log"
+reset_pat='^request chassis cluster failover reset redundancy-group ([0-9]+)$'
+if [[ "$cmd" =~ $reset_pat ]]; then
+	rg="${BASH_REMATCH[1]}"
+	if [[ ! -f "${state}/stuck.${node}.${rg}" ]]; then
+		rm -f "${state}/hold.${node}.${rg}"
+	fi
+	printf 'Manual failover reset for redundancy group %s\n' "$rg"
+	exit 0
+fi
+if [[ "$cmd" == "show chassis cluster status" ]]; then
+	if [[ -f "${state}/fail_status.${node}" ]]; then
+		exit 1
+	fi
+	if [[ -f "${state}/empty_status.${node}" ]]; then
+		exit 0
+	fi
+	local_node=node0 peer_node=node1
+	[[ "$node" == *fw1 ]] && { local_node=node1; peer_node=node0; }
+	printf 'Cluster ID: 22\nNode name: %s\n\n' "$local_node"
+	printf 'Node   Priority Status         Preempt  Manual   Monitor-failures\n\n'
+	for rg in 0 1 2; do
+		printf 'Redundancy group: %s , Failover count: 4\n' "$rg"
+		if [[ -f "${state}/hold.${node}.${rg}" ]]; then
+			printf '%-6s %-8s %-14s %-8s %-8s %s\n' "$local_node" 100 secondary-hold no yes None
+		else
+			role=primary
+			[[ "$local_node" == node1 ]] && role=secondary
+			printf '%-6s %-8s %-14s %-8s %-8s %s\n' "$local_node" 200 "$role" no no None
+		fi
+		printf '  Takeover ready: yes\n  Transfer ready: yes\n  Forwarding: rg-active=active\n'
+		# Peer row always prints Manual=no in production (unsynced local state).
+		printf '%-6s %-8s %-14s %-8s %-8s %s\n\n' "$peer_node" 100 secondary no no None
+	done
+	exit 0
+fi
+exit 0
+STUB_INCUS
+chmod +x "${TD_DIR}/bin/incus"
+
+td_reset_state() {
+	rm -rf "${TD_DIR}/state"
+	mkdir -p "${TD_DIR}/state"
+	: >"${TD_DIR}/state/calls.log"
+	: >"${OUT}"
+	: >"${ERR}"
+}
+
+# Case 1: holds on BOTH nodes (fw1 RG0 secondary-hold + fw0 RG1) are cleared
+# and verified clean after reset.
+td_reset_state
+touch "${TD_DIR}/state/hold.loss:fw1.0" "${TD_DIR}/state/hold.loss:fw0.1"
+if PATH="${TD_DIR}/bin:$PATH" TD_STATE="${TD_DIR}/state" \
+	ha_teardown_reset_manual_holds loss:fw0 loss:fw1 0 1 2 >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 0 '#18757 teardown passes when both nodes clear Manual=yes'
+assert_eq "$(<"${ERR}")" "" '#18757 clean teardown emits no warning'
+for rg in 0 1 2; do
+	for node in loss:fw0 loss:fw1; do
+		grep -qxF "${node}|cli|request chassis cluster failover reset redundancy-group ${rg}" "${TD_DIR}/state/calls.log" ||
+			fail_test "#18757 missing reset for ${node} RG${rg}"
+	done
+done
+# Verify status reads happened AFTER all 6 resets on both nodes.
+last_reset_ln="$(grep -n 'failover reset redundancy-group' "${TD_DIR}/state/calls.log" | tail -1 | cut -d: -f1)"
+first_status_ln="$(grep -n 'show chassis cluster status' "${TD_DIR}/state/calls.log" | head -1 | cut -d: -f1)"
+[[ -n "$last_reset_ln" && -n "$first_status_ln" && "$first_status_ln" -gt "$last_reset_ln" ]] ||
+	fail_test "#18757 status verification must run after all resets (last_reset=${last_reset_ln:-none}, first_status=${first_status_ln:-none})"
+grep -qxF 'loss:fw0|cli|show chassis cluster status' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 missing status verification on fw0'
+grep -qxF 'loss:fw1|cli|show chassis cluster status' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 missing status verification on fw1'
+
+# Case 2: stuck Manual=yes on peer (fw1 RG0) is reported clearly with node+RG
+# and never silently hidden or retried into hiding.
+td_reset_state
+touch "${TD_DIR}/state/hold.loss:fw1.0" "${TD_DIR}/state/stuck.loss:fw1.0"
+if PATH="${TD_DIR}/bin:$PATH" TD_STATE="${TD_DIR}/state" \
+	ha_teardown_reset_manual_holds loss:fw0 loss:fw1 0 1 2 >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 1 '#18757 stuck Manual=yes on peer returns status 1'
+assert_contains "$(<"${ERR}")" 'loss:fw1' '#18757 stuck diagnostic names peer instance'
+assert_contains "$(<"${ERR}")" 'node1 RG0' '#18757 stuck diagnostic names node and RG'
+assert_contains "$(<"${ERR}")" 'Manual=yes' '#18757 stuck diagnostic names Manual=yes'
+assert_eq "$(grep -c 'loss:fw1|cli|request chassis cluster failover reset redundancy-group 0' "${TD_DIR}/state/calls.log")" 1 \
+	'#18757 stuck hold is reported, not silently repaired in a retry loop'
+
+# Case 3: unreadable status on peer fails closed (status 2, names node).
+td_reset_state
+touch "${TD_DIR}/state/fail_status.loss:fw1"
+if PATH="${TD_DIR}/bin:$PATH" TD_STATE="${TD_DIR}/state" \
+	ha_teardown_reset_manual_holds loss:fw0 loss:fw1 0 1 2 >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 2 '#18757 unreadable peer status returns status 2'
+assert_contains "$(<"${ERR}")" 'loss:fw1' '#18757 unreadable status diagnostic names node'
+
+# Case 4: SIGTERM routes through EXIT trap and clears both nodes' holds.
+td_reset_state
+touch "${TD_DIR}/state/hold.loss:fw0.1" "${TD_DIR}/state/hold.loss:fw1.1"
+PATH="${TD_DIR}/bin:$PATH" TD_STATE="${TD_DIR}/state" bash -c '
+	set -euo pipefail
+	source "$1"
+	cleanup() {
+		local rc=$?
+		trap - EXIT INT TERM
+		ha_teardown_reset_manual_holds loss:fw0 loss:fw1 1 || true
+		exit "$rc"
+	}
+	trap cleanup EXIT
+	trap "exit 130" INT
+	trap "exit 143" TERM
+	kill -TERM "$$"
+' _ "${ROOT}/test/incus/ha-assurance-lib.sh" >"${OUT}" 2>"${ERR}" && td_rc=0 || td_rc=$?
+assert_eq "$td_rc" 143 '#18757 SIGTERM preserves exit 143 after teardown'
+[[ ! -e "${TD_DIR}/state/hold.loss:fw0.1" && ! -e "${TD_DIR}/state/hold.loss:fw1.1" ]] ||
+	fail_test '#18757 SIGTERM teardown did not clear Manual holds on both nodes'
+
+# Case 4b: parser edge cases — (local: ...) peer rows, missing RG (rc=2),
+# RG 1 vs RG 10 non-collision, invalid RG rejected before any CLI reset, and
+# HA_TEARDOWN_CLI_RUNNER custom runner dispatch (with closed stdin).
+TD_EDGE_STATUS='Cluster ID: 22
+Node name: node0
+
+Node   Priority Status         Preempt  Manual   Monitor-failures
+
+Redundancy group: 1 , Failover count: 2
+node0  200      primary        no       no       None
+  Takeover ready: yes
+  Transfer ready: yes
+  Forwarding: rg-active=active
+node1  100      secondary-hold (local: peer override) no       no       None
+
+Redundancy group: 10 , Failover count: 1
+node0  100      secondary-hold no       yes      None
+node1  200      primary        no       no       None
+'
+assert_helper_status 0 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual_holds_for_rgs 1' _ \
+	"${ROOT}/test/incus/ha-assurance-lib.sh" "$TD_EDGE_STATUS"
+assert_helper_status 1 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual_holds_for_rgs 10' _ \
+	"${ROOT}/test/incus/ha-assurance-lib.sh" "$TD_EDGE_STATUS"
+assert_contains "$(<"${OUT}")" 'node0 RG10 status=secondary-hold Manual=yes' '#18757 RG 10 hold detected without colliding with RG 1'
+assert_helper_status 2 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual_holds_for_rgs 2' _ \
+	"${ROOT}/test/incus/ha-assurance-lib.sh" "$TD_EDGE_STATUS"
+assert_contains "$(<"${ERR}")" 'missing or unreadable' '#18757 missing RG returns rc=2'
+
+td_reset_state
+if PATH="${TD_DIR}/bin:$PATH" TD_STATE="${TD_DIR}/state" \
+	ha_teardown_reset_manual_holds loss:fw0 loss:fw1 "1;bad" >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 2 '#18757 non-numeric RG id rejected with rc=2'
+assert_eq "$(wc -l <"${TD_DIR}/state/calls.log")" 0 '#18757 invalid RG id rejected before issuing any CLI reset'
+
+td_reset_state
+td_custom_runner() {
+	local node="$1" cmd="$2"
+	# Verify stdin is redirected from /dev/null (no outer stdin drained).
+	local extra=""
+	IFS= read -r extra || true
+	printf 'RUNNER|%s|%s|stdin=%s\n' "$node" "$cmd" "$extra" >>"${TD_DIR}/state/calls.log"
+	if [[ "$cmd" == "show chassis cluster status" ]]; then
+		printf 'Redundancy group: 1 , Failover count: 1\nnode0 200 primary no no None\nnode1 100 secondary no no None\n'
+	fi
+}
+if printf 'MUST_NOT_DRAIN\n' | HA_TEARDOWN_CLI_RUNNER=td_custom_runner \
+	ha_teardown_reset_manual_holds custom-fw0 custom-fw1 1 >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 0 '#18757 HA_TEARDOWN_CLI_RUNNER dispatches reset and verify cleanly'
+grep -qxF 'RUNNER|custom-fw0|request chassis cluster failover reset redundancy-group 1|stdin=' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 custom runner missing fw0 reset or drained stdin'
+grep -qxF 'RUNNER|custom-fw1|show chassis cluster status|stdin=' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 custom runner missing fw1 status check or drained stdin'
+
+# Case 5: static/structural census — EVERY HA smoke harness issuing an operator
+# `request chassis cluster failover redundancy-group ...` (non-reset) invokes
+# `ha_teardown_reset_manual_holds` from an EXIT/INT/TERM trap (and rg_move_soak.py
+# calls reset_manual_holds in finally), and the stale comment is gone.
+python3 - "${ROOT}" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+
+def check_shell_harness(path: pathlib.Path, text: str):
+    """Return list of structural violations for a shell harness that issues
+    an operator failover redundancy-group command."""
+    issues_failover = False
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if "failover reset redundancy-group" in line:
+            continue
+        if re.search(r"request chassis cluster failover redundancy-group\b", line):
+            issues_failover = True
+            break
+    if not issues_failover:
+        return []
+    violations = []
+    if "ha_teardown_reset_manual_holds" not in text:
+        violations.append("missing ha_teardown_reset_manual_holds teardown call")
+    if "ha-assurance-lib.sh" not in text:
+        violations.append("missing ha-assurance-lib.sh source")
+    # Library-only fixture (ipsec-9506-fixture.sh) is invoked by caller traps;
+    # every runnable harness must trap EXIT (and INT/TERM).
+    if path.name != "ipsec-9506-fixture.sh":
+        if not re.search(r"^\s*trap\b.*\bEXIT\b", text, re.M):
+            violations.append("missing EXIT trap")
+        if not re.search(r"^\s*trap\b.*\bINT\b", text, re.M) or not re.search(r"^\s*trap\b.*\bTERM\b", text, re.M):
+            violations.append("missing INT/TERM trap routing to teardown")
+    return violations
+
+# Positive control: a synthetic harness that issues failover without teardown
+# MUST be caught by check_shell_harness so this census can never pass vacuously.
+synthetic_bad = """#!/usr/bin/env bash
+incus exec "$FW0" -- cli -c 'request chassis cluster failover redundancy-group 1 node 0'
+"""
+ctrl_violations = check_shell_harness(pathlib.Path("synthetic-bad.sh"), synthetic_bad)
+assert len(ctrl_violations) == 4, f"positive control did not flag all 4 defects: {ctrl_violations}"
+
+skip_names = {"deploy-lib.sh", "ha-assurance-lib.sh"}
+candidates = sorted(root.glob("test/incus/*.sh")) + sorted(root.glob("scripts/userspace-*.sh"))
+checked = []
+failures = []
+for path in candidates:
+    if path.name.endswith("-selftest.sh") or path.name in skip_names:
+        continue
+    text = path.read_text(encoding="utf-8")
+    # Also check ipsec-9506-fixture.sh callers that invoke fix9506_rg_failover or fix9506_setup.
+    if ("fix9506_rg_failover" in text or "fix9506_setup" in text) and path.name != "ipsec-9506-fixture.sh":
+        if "fix9506_teardown" not in text:
+            failures.append(f"{path.relative_to(root)}: calls fix9506_rg_failover/fix9506_setup without fix9506_teardown")
+        if not re.search(r"^\s*trap\b.*\bEXIT\b", text, re.M) or not re.search(r"^\s*trap\b.*\bTERM\b", text, re.M):
+            failures.append(f"{path.relative_to(root)}: calls fix9506_rg_failover/fix9506_setup without EXIT/INT/TERM trap")
+        checked.append(str(path.relative_to(root)))
+        continue
+    v = check_shell_harness(path, text)
+    if v:
+        failures.append(f"{path.relative_to(root)}: {'; '.join(v)}")
+    else:
+        for line in text.splitlines():
+            if not line.lstrip().startswith("#") and "failover reset redundancy-group" not in line and re.search(r"request chassis cluster failover redundancy-group\b", line):
+                checked.append(str(path.relative_to(root)))
+                break
+
+# Check rg_move_soak.py too.
+soak_path = root / "test/incus/rg_move_soak.py"
+soak_text = soak_path.read_text(encoding="utf-8")
+if "def reset_manual_holds(" not in soak_text or "self.reset_manual_holds(" not in soak_text:
+    failures.append("test/incus/rg_move_soak.py: missing reset_manual_holds teardown")
+checked.append("test/incus/rg_move_soak.py")
+
+# Stale comment must be gone from test-failover.sh and deploy-lib.sh (#18757).
+for rel in ("test/incus/test-failover.sh", "test/incus/deploy-lib.sh"):
+    t = (root / rel).read_text(encoding="utf-8")
+    if "ManualFailover blocks election even when the peer is lost" in t:
+        failures.append(f"{rel}: stale comment 'ManualFailover blocks election even when the peer is lost' still present")
+
+assert len(checked) >= 10, f"expected >= 10 audited HA harnesses, found only {len(checked)}: {checked}"
+if failures:
+    for item in failures:
+        print(f"FAIL #18757 census: {item}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"#18757 structural census: {len(checked)} HA harnesses verified clean")
+PY

@@ -51,6 +51,8 @@ source "${SCRIPT_DIR}/deploy-lib.sh"
 source "${SCRIPT_DIR}/iperf-throughput-lib.sh"
 # shellcheck source=test/incus/ha-smoke-iperf-lib.sh
 source "${SCRIPT_DIR}/ha-smoke-iperf-lib.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 IPERF_TARGET="${IPERF_TARGET:-$IPERF_TARGET4}"
 # #9691: measure the UNSHAPED class. iperf3 defaults to port 5201, which
 # cos-iperf-config.set classifies as iperf-100m (transmit-rate 100m exact) on
@@ -89,6 +91,8 @@ instance_running() {
 }
 
 cleanup() {
+	local rc=$?
+	trap - EXIT INT TERM
 	# Stop only this harness's tracked iperf3 client.
 	failover_stop_main_iperf "$PIDFILE" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" || true
 	incus exec "$FW0" -- cli -c 'request chassis cluster failover reset redundancy-group 1' 2>/dev/null || true
@@ -97,9 +101,15 @@ cleanup() {
 	# Explicitly request RG1 back to fw0 so the next test starts clean.
 	incus exec "$FW0" -- cli -c 'request chassis cluster failover redundancy-group 1 node 0' 2>/dev/null || true
 	sleep 2
+	# #18757: clear ManualFailover holds left by the failback/preflight moves
+	# on both nodes and verify no Manual=yes remains.
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
+	exit "$rc"
 }
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ── Preflight ────────────────────────────────────────────────────────
 
