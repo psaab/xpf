@@ -386,6 +386,29 @@ func policyInvalidationAppliedConfig(rt any) *config.Config {
 	}
 	return nil
 }
+
+// policyInvalidationSnapshotNeverPublished reports whether rt explicitly proves
+// that no snapshot has ever been acknowledged in this dataplane Manager's
+// lifetime and no apply_snapshot outcome is unknown (#19111). Any dataplane
+// that does not expose that proof returns false (fail closed).
+func policyInvalidationSnapshotNeverPublished(rt any) bool {
+	if rt == nil {
+		return false
+	}
+	unwrapped := dataplane.Unwrap(rt)
+	if unwrapped == nil {
+		return false
+	}
+	if provider, ok := unwrapped.(interface{ Manager() *dpuserspace.Manager }); ok {
+		if manager := provider.Manager(); manager != nil {
+			return manager.PolicyReadNeverPublished()
+		}
+	}
+	if provider, ok := unwrapped.(interface{ PolicyReadNeverPublished() bool }); ok {
+		return provider.PolicyReadNeverPublished()
+	}
+	return false
+}
 func hasSessionTimeoutCaptureAuthority(rt any) bool {
 	unwrapped := dataplane.Unwrap(rt)
 	if unwrapped == nil {
@@ -672,6 +695,12 @@ func (d *Daemon) capturePolicyInvalidationLocked(cfg *config.Config) {
 		// Refuse publication under unknown or mismatched authority so the retry
 		// can re-anchor to the helper's reconciled C2 snapshot and capture its
 		// sessions before applying C1.
+		// #19111: distinguish a helper that has never acknowledged a snapshot
+		// in this Manager's lifetime (outcome known: never published,
+		// !applySnapshotOutcomeUnknown) from unknown or changed authority. A
+		// never-published helper has no policy under which it locally admitted
+		// a session, so an empty diff has nothing to invalidate; refusing its
+		// first publish wedges #9811 retries forever.
 		// This runs under applySem, so no daemon config publication can change
 		// the sampled authority before the matching ApplyConfig.
 		if rt := d.dataplane(); rt != nil && plan.oldCfg != nil {
@@ -680,7 +709,8 @@ func (d *Daemon) capturePolicyInvalidationLocked(cfg *config.Config) {
 			// distinguish unknown publication outcomes.
 			if _, ok := rt.(interface {
 				ListSessionsByPolicy(dpuserspace.SessionPolicyListRequest) (dpuserspace.ControlResponse, error)
-			}); ok && policyInvalidationAppliedConfig(rt) != plan.oldCfg {
+			}); ok && policyInvalidationAppliedConfig(rt) != plan.oldCfg &&
+				!policyInvalidationSnapshotNeverPublished(rt) {
 				refusal := fmt.Errorf(
 					"%w: empty-diff policy invalidation authority is unknown or changed",
 					dpuserspace.ErrPolicyReadAuthority)
@@ -711,6 +741,17 @@ func (d *Daemon) capturePolicyInvalidationLocked(cfg *config.Config) {
 		// authority is unknown or changed after the daemon-side check.
 		appliedCfg := policyInvalidationAppliedConfig(rt)
 		if appliedCfg != plan.oldCfg {
+			if policyInvalidationSnapshotNeverPublished(rt) {
+				// #19111: the helper has never acknowledged a snapshot in this
+				// Manager's lifetime and no apply_snapshot outcome is unknown.
+				// It has no policy namespace under which it locally admitted
+				// sessions (and any peer-synced sessions installed before first
+				// publish are unbound and excluded from prepublish ID matching,
+				// with peer commit-time invalidation replicating deletes).
+				// Record the empty capture so the first publish is not wedged.
+				d.retainPolicyInvalidationCaptureLocked(mergePolicyInvalidationCaptures(previousCapture, capture))
+				return
+			}
 			refusal := fmt.Errorf(
 				"%w: policy session READ authority is unknown or changed during capture",
 				dpuserspace.ErrPolicyReadAuthority)

@@ -617,6 +617,13 @@ type Manager struct {
 	// this Manager never saw it accept, so lastSnapshot and lastSnapshotHash may
 	// not describe it. See recordApplySnapshotOutcomeLocked.
 	applySnapshotOutcomeUnknown bool
+	// hasPublishedSnapshot (#19111) is a monotonic lifetime latch set the first
+	// time the helper acknowledges a snapshot in this Manager's lifetime (via
+	// recordApplySnapshotOutcomeLocked(nil) or markAppliedSnapshotLocked).
+	// Unlike publishedSnapshot/appliedSnapshot, resetAfterHelperGoneLocked never
+	// clears it, so PolicyReadNeverPublished distinguishes a cold-boot
+	// never-published Manager from post-crash/post-stop or unknown-outcome states.
+	hasPublishedSnapshot bool
 	// retryDebtSince (#9642) marks when the current unknown-outcome debt began:
 	// stamped by the outcome recorder on every mark-setting transition, so it
 	// covers all producers (including direct-producer failures later converted

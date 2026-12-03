@@ -67,6 +67,29 @@ func (m *Manager) PolicyReadConfig() *config.Config {
 	return m.appliedSnapshot.Config
 }
 
+// PolicyReadNeverPublished reports whether no snapshot has ever been
+// acknowledged by the helper in this Manager's lifetime and no apply_snapshot
+// outcome is currently unknown. The fields are read together under Manager.mu.
+//
+// #19111: a never-published helper has no policy snapshot under which it could
+// have locally admitted sessions. By contrast, a lost-ACK / timed-out apply
+// sets applySnapshotOutcomeUnknown=true (keeping #12515 fail-closed), a
+// deferred-workers publish advances publishedSnapshot and hasPublishedSnapshot,
+// and a helper crash/restart after an earlier publish preserves
+// hasPublishedSnapshot=true.
+func (m *Manager) PolicyReadNeverPublished() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.applySnapshotOutcomeUnknown &&
+		!m.hasPublishedSnapshot &&
+		m.publishedSnapshot == 0 &&
+		m.appliedSnapshot.Config == nil &&
+		m.appliedSnapshot.Generation == 0
+}
+
 // ListSessionsByPolicy performs the #10512 READ phase against the helper-owned
 // session authority. It deliberately uses the control socket: this request is
 // the commit-time discovery boundary and must not be accepted on the dedicated
