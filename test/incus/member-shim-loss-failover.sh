@@ -90,6 +90,8 @@ PIDS=()
 DETACHED_0=0
 DETACHED_1=0
 LONE_XPFD_STOPPED=0
+IFACE_PATH_0=""
+IFACE_PATH_1=""
 TMP_BASE="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
 mkdir -p "$TMP_BASE"
 WORK="$(mktemp -d "${TMP_BASE}/member-shim-19140.XXXXXX")"
@@ -100,14 +102,17 @@ cleanup() {
 	local p
 	for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
 	if [[ "${LONE_XPFD_STOPPED:-0}" == 1 ]]; then
-		incus exec "$FW1" -- systemctl start xpfd >/dev/null 2>&1 || true
+		timeout 15 incus exec "$FW1" -- systemctl start xpfd >/dev/null 2>&1 || true
+		wait_xpfd_active "$FW1" 15 || true
 		LONE_XPFD_STOPPED=0
 	fi
 	if [[ "${DETACHED_0:-0}" == 1 && -n "${M0:-}" ]] && [[ -z "$(xdp_link_id 0 "$M0")" ]]; then
 		commit_reattach 0 "$M0" || true
+		wait_xdp_link_id 0 "$M0" 15 >/dev/null 2>&1 || true
 	fi
 	if [[ "${DETACHED_1:-0}" == 1 && -n "${M1:-}" ]] && [[ -z "$(xdp_link_id 1 "$M1")" ]]; then
 		commit_reattach 1 "$M1" || true
+		wait_xdp_link_id 1 "$M1" 15 >/dev/null 2>&1 || true
 	fi
 	if [[ -n "${FW0:-}" && -n "${FW1:-}" && -n "${RG:-}" ]]; then
 		ha_teardown_reset_manual_holds "$FW0" "$FW1" "$RG" || true
@@ -127,10 +132,15 @@ elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.2f", b - a }'; }
 member_of() {
 	local n="$1" fpc set reth
 	fpc=$([[ "$n" == 0 ]] && echo 0 || echo 7)
-	set=$(timeout 20 incus exec "$(node_ref "$n")" -- cli -c "show configuration interfaces | display set" 2>/dev/null || true)
-	reth=$(awk -v rg="$RG" '$2 == "interfaces" && $4 == "redundant-ether-options" && $5 == "redundancy-group" && $6 == rg { print $3; exit }' <<<"$set")
+	set=$(timeout 20 incus exec "$(node_ref "$n")" -- cli -c "show configuration | display set" 2>/dev/null || true)
+	reth=$(awk -v rg="$RG" '
+		$1 == "set" && $2 == "interfaces" && $4 == "redundant-ether-options" && $5 == "redundancy-group" && $6 == rg { print $3; exit }
+	' <<<"$set")
 	[[ -n "$reth" ]] || return 1
-	awk -v reth="$reth" -v fpc="ge-$fpc/" '$2 == "interfaces" && index($3, fpc) == 1 && $5 == "redundant-parent" && $6 == reth { gsub("/", "-", $3); print $3; exit }' <<<"$set"
+	awk -v reth="$reth" -v fpc="ge-$fpc/" -v grp="node$n" '
+		$1 == "set" && $2 == "groups" && $3 == grp && $4 == "interfaces" && index($5, fpc) == 1 && $7 == "redundant-parent" && $8 == reth { gsub("/", "-", $5); print $5; exit }
+		$1 == "set" && $2 == "interfaces" && index($3, fpc) == 1 && $5 == "redundant-parent" && $6 == reth { gsub("/", "-", $3); print $3; exit }
+	' <<<"$set"
 }
 
 # Role of node<n> for RG, from `show chassis cluster status` on fw0 (or fw1).
@@ -157,11 +167,37 @@ owner_of_rg() { # prints 0, 1, none or both
 
 # The XDP bpf_link id on <member> of node<n>, or empty.
 xdp_link_id() {
-	local ref ifindex
+	local ref ifindex raw
 	ref=$(node_ref "$1")
 	ifindex=$(incus exec "$ref" -- cat "/sys/class/net/$2/ifindex" 2>/dev/null) || return 0
-	incus exec "$ref" -- bpftool -j link show 2>/dev/null |
-		jq -r --argjson ifx "$ifindex" '.[] | select(.type == "xdp" and .ifindex == $ifx) | .id' | head -1
+	raw=$(incus exec "$ref" -- bpftool -j link show 2>/dev/null || true)
+	[[ -n "$raw" ]] || return 0
+	jq -r --argjson ifx "$ifindex" '[.[] | select(.type == "xdp" and .ifindex == $ifx) | .id][0] // empty' <<<"$raw" 2>/dev/null || true
+}
+wait_xdp_link_id() { # node member [seconds]
+	local n="$1" m="$2" secs="${3:-15}" deadline id
+	deadline=$(($(date +%s) + secs))
+	while true; do
+		id=$(xdp_link_id "$n" "$m")
+		if [[ -n "$id" ]]; then
+			echo "$id"
+			return 0
+		fi
+		(($(date +%s) < deadline)) || return 1
+		sleep 0.5
+	done
+}
+wait_xpfd_active() { # incus-ref [seconds]
+	local ref="$1" secs="${2:-15}" deadline
+	deadline=$(($(date +%s) + secs))
+	while true; do
+		if timeout 5 incus exec "$ref" -- systemctl is-active --quiet xpfd 2>/dev/null &&
+			timeout 5 incus exec "$ref" -- cli -c "show version" >/dev/null 2>&1; then
+			return 0
+		fi
+		(($(date +%s) < deadline)) || return 1
+		sleep 0.5
+	done
 }
 detach() { # node member
 	local id
@@ -195,9 +231,10 @@ journal_since() {
 	off=$([[ "$1" == 0 ]] && echo "$OFF0" || echo "$OFF1")
 	since=$(awk -v t="$2" -v o="$off" 'BEGIN { printf "%d", t + o - 2 }')
 	incus exec "$(node_ref "$1")" -- journalctl -u xpfd --since "@$since" -o short-unix --no-pager 2>/dev/null |
-		grep -E "$3" | awk -v o="$off" '{ $1 = sprintf("%.3f", $1 - o); print }' || true
+		awk -v pat="$3" -v o="$off" '$0 ~ pat { $1 = sprintf("%.3f", $1 - o); print }' || true
 }
 first_stamp() { awk 'NR == 1 { print $1 }'; }
+first_stamp_rg() { awk -v pat="$1" '!found && $0 ~ pat { print $1; found = 1 }'; }
 
 # A ping train from the LAN host; replies are stamped (-D) on the LAN host's
 # clock for gap analysis. The -w deadline ends it even if this script dies.
@@ -210,22 +247,72 @@ max_gap_after() {
 	awk -v t0="$2" -v o="$OFFL" -F'[][]' '/bytes from/ { t = $2 - o; if (t < t0) { last = t; next } if (last == "") last = t0; g = t - last; if (g > max) max = g; last = t } END { printf "%.2f", max + 0 }' "$1"
 }
 
+# Convert a Linux RETH member name (e.g. ge-0-0-2) back to Junos syntax
+# (ge-0/0/2), preserving the interface-type hyphen.
+linux_to_junos_if() {
+	if [[ "$1" =~ ^([a-z]+-[0-9]+)-([0-9]+)-([0-9]+)$ ]]; then
+		printf '%s/%s/%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+	else
+		printf '%s\n' "$1"
+	fi
+}
+
+# Resolve the commit host (always the RG0 primary, since a secondary rejects
+# `configure`) and interface path (`groups node<n> interfaces ...` when present,
+# else top-level `interfaces ...`).
+reattach_commit_ref() { # node
+	local rg0_owner
+	rg0_owner=$(owner_of_rg 0)
+	if [[ "$rg0_owner" == 0 || "$rg0_owner" == 1 ]]; then
+		node_ref "$rg0_owner"
+	else
+		node_ref "$1"
+	fi
+}
+reattach_iface_path() { # commit_ref node member
+	local commit_ref="$1" n="$2" junos_if cfg
+	junos_if=$(linux_to_junos_if "$3")
+	cfg=$(timeout 20 incus exec "$commit_ref" -- cli -c "show configuration | display set" 2>/dev/null || true)
+	[[ -n "$cfg" ]] || return 1
+	if awk -v grp="node$n" -v iface="$junos_if" '
+		$1 == "set" && $2 == "groups" && $3 == grp && $4 == "interfaces" && $5 == iface { found = 1; exit }
+		END { exit !found }
+	' <<<"$cfg"; then
+		echo "groups node$n interfaces $junos_if"
+	else
+		echo "interfaces $junos_if"
+	fi
+}
+cached_iface_path() { # node
+	if [[ "$1" == 0 ]]; then
+		echo "${IFACE_PATH_0:-}"
+	else
+		echo "${IFACE_PATH_1:-}"
+	fi
+}
 # Re-attach by an operator commit (a description toggle forces a compile,
 # which re-attaches; #19110 has no automatic retry).
-commit_reattach() { # node member
-	local ref out
-	ref=$(node_ref "$1")
-	out="$WORK/commit-$1.txt"
-	incus exec "$ref" -- /usr/local/sbin/cli >"$out" 2>&1 <<EOF || true
+commit_reattach() { # node member [commit_ref] [iface_path]
+	local n="$1" member="$2" commit_ref="${3:-}" iface_path="${4:-}" out count
+	[[ -n "$commit_ref" ]] || commit_ref=$(reattach_commit_ref "$n")
+	if [[ -z "$iface_path" ]]; then
+		iface_path=$(cached_iface_path "$n")
+	fi
+	if [[ -z "$iface_path" ]]; then
+		iface_path=$(reattach_iface_path "$commit_ref" "$n" "$member") || return 1
+	fi
+	out="$WORK/commit-$n.txt"
+	timeout 30 incus exec "$commit_ref" -- /usr/local/sbin/cli >"$out" 2>&1 <<EOF || true
 configure
-set interfaces ${2//-//} description member-shim-19140
+set $iface_path description member-shim-19140
 commit
-delete interfaces ${2//-//} description
+delete $iface_path description
 commit
 exit
 quit
 EOF
-	grep -q "commit complete" "$out"
+	count=$(grep -c "commit complete" "$out" 2>/dev/null || true)
+	((${count:-0} >= 2))
 }
 
 restore_rg_to_node0() {
@@ -245,7 +332,11 @@ done
 M0=$(member_of 0) || true
 M1=$(member_of 1) || true
 [[ -n "${M0:-}" && -n "${M1:-}" ]] || void_exit "could not derive RG$RG's RETH members from the config (node0='${M0:-}' node1='${M1:-}')"
-info "RG$RG members: node0 $M0, node1 $M1"
+IFACE_PATH_0=$(reattach_iface_path "$(reattach_commit_ref 0)" 0 "$M0") ||
+	void_exit "could not resolve config path for node0 $M0"
+IFACE_PATH_1=$(reattach_iface_path "$(reattach_commit_ref 1)" 1 "$M1") ||
+	void_exit "could not resolve config path for node1 $M1"
+info "RG$RG members: node0 $M0 ($IFACE_PATH_0), node1 $M1 ($IFACE_PATH_1)"
 
 OFF0=$(offset_of "$FW0")
 OFF1=$(offset_of "$FW1")
@@ -318,12 +409,12 @@ SERVE_RE='remote failover request from peer'
 err0=$(journal_since 0 "$T0" "$ERR_RE" | first_stamp)
 debt0=$(journal_since 0 "$T0" "$DEBT_RE")
 debt1=$(journal_since 1 "$T0" "$DEBT_RE")
-debt0_rg=$(grep -E "rg=$RG( |$)" <<<"$debt0" | first_stamp)
-debt0_other=$(grep -E "rg=(0|$OTHER_RG)( |$)" <<<"$debt0" | first_stamp)
-debt1_rg=$(grep -E "rg=$RG( |$)" <<<"$debt1" | first_stamp)
-req1_rg=$(journal_since 1 "$T0" "$REQ_RE" | grep -E "rg=$RG( |$)" | first_stamp)
-commit1_rg=$(journal_since 1 "$T0" "$COMMIT_RE" | grep -E "rg=$RG( |$)" | first_stamp)
-serve0_rg=$(journal_since 0 "$T0" "$SERVE_RE" | grep -E "rg=$RG( |$)" | first_stamp)
+debt0_rg=$(first_stamp_rg "rg=$RG( |$)" <<<"$debt0")
+debt0_other=$(first_stamp_rg "rg=(0|$OTHER_RG)( |$)" <<<"$debt0")
+debt1_rg=$(first_stamp_rg "rg=$RG( |$)" <<<"$debt1")
+req1_rg=$(journal_since 1 "$T0" "$REQ_RE" | first_stamp_rg "rg=$RG( |$)")
+commit1_rg=$(journal_since 1 "$T0" "$COMMIT_RE" | first_stamp_rg "rg=$RG( |$)")
+serve0_rg=$(journal_since 0 "$T0" "$SERVE_RE" | first_stamp_rg "rg=$RG( |$)")
 
 in_band() { awk -v x="$1" -v lo="$2" -v hi="$3" 'BEGIN { exit !(x >= lo && x <= hi) }'; }
 
@@ -398,10 +489,21 @@ fi
 
 # ── Recover (P7 on the main arm) and restore ──────────────────────────
 for n in 0 1; do
+	if [[ "$n" == 1 && "$LONE_XPFD_STOPPED" == 1 ]]; then
+		if timeout 15 incus exec "$FW1" -- systemctl start xpfd && wait_xpfd_active "$FW1" 15; then
+			LONE_XPFD_STOPPED=0
+		else
+			fail "restore: starting node1's xpfd failed"
+			continue
+		fi
+	fi
 	m=$([[ "$n" == 0 ]] && echo "$M0" || echo "$M1")
 	if [[ -z "$(xdp_link_id "$n" "$m")" ]]; then
+		commit_ref=$(reattach_commit_ref "$n")
+		iface_path=$(cached_iface_path "$n")
 		A0=$(now)
-		if commit_reattach "$n" "$m" && [[ -n "$(xdp_link_id "$n" "$m")" ]]; then
+		if commit_reattach "$n" "$m" "$commit_ref" "$iface_path" && [[ -n "$(wait_xdp_link_id "$n" "$m" 15 || true)" ]]; then
+			A1=$(now)
 			if [[ "$n" == 0 ]]; then
 				DETACHED_0=0
 			else
@@ -409,26 +511,21 @@ for n in 0 1; do
 			fi
 			info "node$n $m re-attached by a commit"
 		else
-			fail "recovery: a commit on node$n did not re-attach $m"
+			fail "recovery: a commit on $commit_ref did not re-attach node$n $m"
 			continue
 		fi
 		if [[ "$VARIANT" == main && "$n" == 0 ]]; then
 			sleep $((CLEAR_HOLD + TOL + 2))
-			cleared=$(journal_since 0 "$A0" 'member-shim election debt cleared' | grep -E "rg=$RG( |$)" | first_stamp)
-			if [[ -n "$cleared" ]] && in_band "$(elapsed "$A0" "$cleared")" $((CLEAR_HOLD - TOL)) $((CLEAR_HOLD + TOL)); then
-				pass "P7 debt cleared $(elapsed "$A0" "$cleared")s after the re-attach"
+			cleared=$(journal_since 0 "$A0" 'member-shim election debt cleared' | first_stamp_rg "rg=$RG( |$)")
+			if [[ -n "$cleared" ]] && in_band "$(elapsed "$A1" "$cleared")" $((CLEAR_HOLD - TOL)) $((CLEAR_HOLD + TOL)); then
+				pass "P7 debt cleared $(elapsed "$A1" "$cleared")s after the re-attach"
 			else
-				fail "P7 debt clear after the re-attach: ${cleared:+$(elapsed "$A0" "$cleared")s}${cleared:-never}"
+				fail "P7 debt clear after the re-attach: ${cleared:+$(elapsed "$A1" "$cleared")s}${cleared:-never}"
 			fi
 		fi
 	fi
 done
-if [[ "$VARIANT" == lone ]]; then
-	if incus exec "$FW1" -- systemctl start xpfd; then
-		LONE_XPFD_STOPPED=0
-	else
-		fail "restore: starting node1's xpfd failed"
-	fi
+if [[ "$VARIANT" == lone && "$LONE_XPFD_STOPPED" == 0 ]]; then
 	sleep 10
 fi
 restore_rg_to_node0
