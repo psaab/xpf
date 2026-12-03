@@ -22,7 +22,9 @@ func newMirrorFailManager5305(t *testing.T) *Manager {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("RemoveMemlock: %v", err)
 	}
-	dir := t.TempDir()
+	// #19105: short socket dir — callers have 64-char test names, so t.TempDir()
+	// pushes the derived userspace-dp-sessions.sock past the 107-byte sun_path limit.
+	dir := shortSockDir9322(t)
 	m := New()
 	m.proc = &exec.Cmd{Process: &os.Process{Pid: 1}}
 	// No listener at <dir>/userspace-dp-sessions.sock -> mirror connect fails.
@@ -39,7 +41,10 @@ func newMirrorOKManager5305(t *testing.T) *Manager {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("RemoveMemlock: %v", err)
 	}
-	dir := t.TempDir()
+	// #19105: short socket dir — t.TempDir() embeds the full test name and leaves
+	// userspace-dp-sessions.sock at 106 bytes under TMPDIR=/wtgt (115 under a
+	// 14-char TMPDIR), violating the 107-byte sun_path limit.
+	dir := shortSockDir9322(t)
 	sessionSock := filepath.Join(dir, "userspace-dp-sessions.sock")
 	ln, err := net.Listen("unix", sessionSock)
 	if err != nil {
