@@ -362,14 +362,14 @@ func (m *Manager) kernelHasAddress(ifaceName string, lease *Lease) bool {
 	return false
 }
 
-// adoptPersistedLease re-adopts the persisted lease for key when it is
-// unexpired and (for addressed leases) the kernel still holds the
-// address. On success the lease (+PDs) is installed into the in-memory
-// maps so Leases()/DelegatedPrefixesForRA() render it in the startup
-// apply, and it is returned for the run loop to resume renewal from.
-// On any failure the persisted file is removed so a stale address is
-// never resurrected after its kernel lifetime ended.
-func (m *Manager) adoptPersistedLease(key clientKey) (*Lease, []DelegatedPrefix) {
+// loadVerifiedPersistedLease reads, validates, and kernel-verifies the
+// persisted lease for key without mutating in-memory lease maps (#18989).
+// On any validation or kernel-address failure the stale persisted file is
+// removed so an expired or kernel-absent address is never resurrected.
+// Callers install the returned lease atomically under m.mu via
+// installAdoptedLeaseLocked after verifying preconditions (no running client,
+// still desired, no concurrent lease).
+func (m *Manager) loadVerifiedPersistedLease(key clientKey) (*Lease, []DelegatedPrefix) {
 	lease, pds, ok := m.loadPersistedLease(key, time.Now())
 	if !ok {
 		return nil, nil
@@ -380,7 +380,16 @@ func (m *Manager) adoptPersistedLease(key clientKey) (*Lease, []DelegatedPrefix)
 		m.deletePersistedLease(key)
 		return nil, nil
 	}
-	m.mu.Lock()
+	return lease, pds
+}
+
+// installAdoptedLeaseLocked installs a verified persisted lease (+PDs for v6)
+// into the in-memory maps ONLY if no lease is already present for key.
+// Caller MUST hold m.mu. Returns true iff the lease was installed.
+func (m *Manager) installAdoptedLeaseLocked(key clientKey, lease *Lease, pds []DelegatedPrefix) bool {
+	if lease == nil || m.leases[key] != nil {
+		return false
+	}
 	m.leases[key] = lease
 	if key.family == AFInet6 {
 		if len(pds) > 0 {
@@ -389,11 +398,73 @@ func (m *Manager) adoptPersistedLease(key clientKey) (*Lease, []DelegatedPrefix)
 			delete(m.delegatedPDs, key.iface)
 		}
 	}
-	m.mu.Unlock()
-	slog.Info("DHCP: re-adopted persisted lease after restart",
-		"interface", key.iface, "family", key.family,
-		"address", lease.Address, "expires", lease.ExpiresAt())
-	return lease, pds
+	return true
+}
+
+type prunedOrphanLease struct {
+	key   clientKey
+	lease *Lease
+}
+
+// pruneOrphanLeasesLocked removes any in-memory lease or delegated-prefix
+// record that has NO running client in m.clients and is NOT in desired
+// (#18989). This closes the aborting-apply gap where AdoptPersistedLeases
+// installed a lease before an early apply abort (before Reconcile/Start ever
+// registered a client) and a subsequent commit removed DHCP from that
+// interface: without orphan pruning, Reconcile only stops entries in
+// m.clients and the stale lease would remain in Leases() indefinitely.
+// Caller MUST hold m.mu.
+func (m *Manager) pruneOrphanLeasesLocked(desired map[clientKey]ClientSpec) []prunedOrphanLease {
+	var pruned []prunedOrphanLease
+	for key, lease := range m.leases {
+		if _, running := m.clients[key]; running {
+			continue
+		}
+		if _, ok := desired[key]; ok {
+			continue
+		}
+		delete(m.leases, key)
+		if key.family == AFInet6 {
+			delete(m.delegatedPDs, key.iface)
+		}
+		pruned = append(pruned, prunedOrphanLease{key: key, lease: lease})
+	}
+	for iface := range m.delegatedPDs {
+		k6 := clientKey{iface: iface, family: AFInet6}
+		if _, running := m.clients[k6]; running {
+			continue
+		}
+		if _, ok := desired[k6]; ok {
+			continue
+		}
+		delete(m.delegatedPDs, iface)
+	}
+	for iface := range m.adoptedV6RAOpts {
+		k6 := clientKey{iface: iface, family: AFInet6}
+		if _, ok := desired[k6]; !ok {
+			delete(m.adoptedV6RAOpts, iface)
+		}
+	}
+	return pruned
+}
+
+// cleanupPrunedOrphans completes the out-of-lock teardown (persisted-file
+// removal and gateway-change notification) for orphan leases removed by
+// pruneOrphanLeasesLocked.
+func (m *Manager) cleanupPrunedOrphans(pruned []prunedOrphanLease) {
+	if len(pruned) == 0 {
+		return
+	}
+	gwChanged := false
+	for _, p := range pruned {
+		m.deletePersistedLease(p.key)
+		if p.lease != nil && p.lease.Gateway.IsValid() {
+			gwChanged = true
+		}
+	}
+	if gwChanged {
+		m.fireGatewayChange()
+	}
 }
 
 // adoptedLease returns the lease Start already re-adopted for key (plus

@@ -136,7 +136,15 @@ func (m *Manager) Reconcile(specs []ClientSpec) {
 			delete(m.duidTypes, iface)
 		}
 	}
+	// #18989: m.v6opts is now authoritative for every desired DHCPv6 client,
+	// so drop any pre-Reconcile RA metadata staged by AdoptPersistedLeases,
+	// and defensively prune any orphan leases/PDs left behind by an earlier
+	// apply that aborted between AdoptPersistedLeases and Reconcile.
+	clear(m.adoptedV6RAOpts)
+	pruned := m.pruneOrphanLeasesLocked(desired)
 	m.mu.Unlock()
+
+	m.cleanupPrunedOrphans(pruned)
 
 	for _, s := range stops {
 		slog.Info("DHCP: stopping client",
