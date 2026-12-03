@@ -567,13 +567,9 @@ func (m *Manager) AttachXDP(ifindex int, forceGeneric bool) error {
 		return fmt.Errorf("%s not found", entryProg)
 	}
 
-	if l, exists := m.xdpLinkFor(ifindex); exists {
-		// #9847: the short-circuit never reaches the fresh-attach Pin below,
-		// so re-pin a registered link whose pin is missing — otherwise this
-		// process's first Close detaches it. Best-effort (warns inside);
-		// same error either way.
-		_ = ensureXDPLinkPinned(ifindex, l)
-		return fmt.Errorf("XDP already attached to ifindex %d", ifindex)
+	evicted, err := m.reconcileExistingXDPLink(ifindex)
+	if err != nil {
+		return err
 	}
 
 	// #863: defer setting IFACE_FLAG_XDP_ATTACHED on iface_zone_map
@@ -606,22 +602,25 @@ func (m *Manager) AttachXDP(ifindex int, forceGeneric bool) error {
 	pinFile := filepath.Join(linkPinPath, fmt.Sprintf("xdp_%d", ifindex))
 
 	// Fresh attachment (first boot or pin was removed/incompatible).
-	opts := link.XDPOptions{
-		Program:   prog,
-		Interface: ifindex,
-	}
+	opts := link.XDPOptions{Program: prog, Interface: ifindex, Flags: link.XDPDriverMode}
 	if forceGeneric {
 		opts.Flags = link.XDPGenericMode
-	} else {
-		opts.Flags = link.XDPDriverMode
 	}
 
 	// Test backstop BEFORE the kernel attach (R23 NEW-3): a test that reaches
 	// this path against the production pin directory must panic before it
 	// holds a real link, not after.
 	guardPinDir(pinFile)
-	l, err := link.AttachXDP(opts)
+	var l link.Link
+	if attachXDPLinkFn != nil {
+		l, err = attachXDPLinkFn(opts)
+	} else {
+		l, err = link.AttachXDP(opts)
+	}
 	if err != nil {
+		if evicted {
+			m.finishFailedPostEvictionAttach(ifindex)
+		}
 		return fmt.Errorf("attach XDP to ifindex %d: %w", ifindex, err)
 	}
 

@@ -70,6 +70,10 @@ func (f *pinTrackingLink9847) Close() error {
 	return nil
 }
 
+func (f *pinTrackingLink9847) Info() (*link.Info, error) {
+	return nil, errors.New("pinTrackingLink9847 has no kernel info")
+}
+
 // withTempPinDir9847 redirects linkPinPath at a temp dir for one test. The
 // package has t.Parallel AST-inventory tests, but none of them execute the
 // pin paths (they never call Attach/Detach/Close or the sweep), so the swap
