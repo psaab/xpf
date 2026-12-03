@@ -534,22 +534,39 @@ Actual deletions use the same targeted invalidation:
   published, and they rely on the writers' bumps instead of bumping
   themselves (Codex review of b5a55949e3).
 
-  So a cached flow whose stamped epoch is current holds the resolution of
-  the published view, and a refresh that leaves the resolution alone has
-  nothing to invalidate. This holds only because every writer also bumps
-  AFTER its publish.
-  - The snapshot refresh bumps its changed keys twice: early, together
-    with the row removals (a removed row must never leave silently), and
-    again after the view is published.
-  - A worker tick between the two loads the old view and can seed the old
-    resolution with the early-bump epoch. Without the second bump, that G
-    entry would stay current and serve a #18560 held pass under the
-    retained old view for up to `MATCHED_VIEW_GRACE_NS`. An ordinary G+1
-    pass never hits it. (Codex review of 57dbf877ff, F6-1;
-    `held_pass_drops_a_seed_that_straddled_a_refresh_publish_19034`.) The
-  refresh's old blanket bump had been hiding the push's missing static-table
-  bump. Without the push fix, a gateway moving A→B through the push and
-  then a refresh naming B would leave flows on MAC A
+  So once a publish-then-invalidate sequence completes, a cached flow whose
+  stamped epoch is current holds the resolution of the published view, and a
+  refresh that leaves the resolution alone has nothing to invalidate. (That
+  statement describes the completed publish-then-invalidate protocol, not an
+  atomic guarantee for the interval between the view store and the final
+  post-publish bump, e.g. `publish_runtime_view` and
+  `bump_resolution_changed` in `coordinator/snapshot_refresh.rs`.) Two
+  mechanisms enforce it, depending on the writer class (#19082):
+  - Immutable-view resolution publishers — the snapshot refresh, Go's
+    neighbor push (`apply_manager_neighbors`), and `refresh_fabric_links` —
+    invalidate AFTER publication (`bump_resolution_changed`, Release),
+    pairing with the worker's pre-view-load Acquire snapshot.
+    - The snapshot refresh bumps its changed keys twice: early, together
+      with the row removals (a removed row must never leave silently), and
+      again after the view is published.
+    - A worker tick between the two loads the old view and can seed the old
+      resolution with the early-bump epoch. Without the second bump, that G
+      entry would stay current and serve a #18560 held pass under the
+      retained old view for up to `MATCHED_VIEW_GRACE_NS`. An ordinary G+1
+      pass never hits it. (Codex review of 57dbf877ff, F6-1;
+      `held_pass_drops_a_seed_that_straddled_a_refresh_publish_19034`.)
+  - Dynamic neighbor map mutations (`insert_confirmed_if_unchanged`,
+    `insert_ndp_na_if_override_allows_inner`, and the removal/bulk helpers in
+    `sharded_neighbor.rs`) and their invalidation are protected by the same
+    shard lock as the dynamic lookup (`ShardedNeighborMap::get`). The two
+    single-key insert paths bump under the shard lock before inserting into
+    the map; that is sound not because the Release bump follows the map
+    write, but because any later dynamic lookup acquires the same shard lock
+    and cannot observe the pre-insert entry after the lock is released.
+
+  The refresh's old blanket bump had been hiding the push's missing
+  static-table bump. Without the push fix, a gateway moving A→B through the
+  push and then a refresh naming B would leave flows on MAC A
   (`held_pass_drops_after_a_genuine_mac_change_and_a_refresh_19034`).
 
 `FlowCacheEntry` carries a `neighbor_mac_epoch` PLUS (per #5147) a
