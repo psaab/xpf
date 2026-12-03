@@ -175,6 +175,7 @@ fn peer_resolution() -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -279,6 +280,7 @@ fn upsert_synced_stale_standby_stamp_does_not_clobber_active_local_14669() {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: local_nat,
             install_table_domain: 0,

@@ -10527,6 +10527,7 @@ fn stale_session_never_adopts_reowned_tunnel_id() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: crate::nat::NatDecision::default(),
         install_table_domain: 0,
@@ -10602,6 +10603,7 @@ fn stale_owner_resolution_does_not_inherit_new_owner_rg() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     assert_eq!(owner_rg_for_resolution(&state, resolution), 2);
     // Stale owner: a different netdev owned this id when the session

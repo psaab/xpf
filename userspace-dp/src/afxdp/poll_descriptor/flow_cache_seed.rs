@@ -16,7 +16,8 @@
 // Epoch-handling contract (moved verbatim from the inline block): the
 // stamped neighbor-MAC epoch MUST come from the caller's PRE-RESOLVE
 // whole-vector snapshot (`neighbor_epoch_snapshot`), keyed by the SAME
-// `outer_neighbor_ifindex(.., None, ..)` ifindex that
+// `outer_neighbor_ifindex` ifindex (reading `resolution.outer_egress_ifindex`
+// directly for tunnel resolutions per #19078, never re-resolving) that
 // `FlowCacheEntry::from_forward_decision` derives internally and that
 // `insert_if_changed` bumps on — never from a fresh post-resolve read
 // (#3918 TOCTOU) and never keyed by the logical egress ifindex for a
@@ -80,23 +81,21 @@ pub(super) fn stage_flow_cache_seed(
     // (DNS fast-path, fabric-return) keep the flag
     // false and cache as before.
     //
-    // #5147: extract the pre-resolve epoch of THIS flow's
+    // #5147 / #19078: extract the pre-resolve epoch of THIS flow's
     // resolved next-hop shard from the whole-vector
     // snapshot taken before the resolve. Computed here,
     // while `decision` is still owned (it is moved into
     // `from_forward_decision` below), from the neighbor's
-    // ACTUAL key ifindex — the OUTER transport ifindex for a
-    // tunnel egress, the `egress_ifindex` for a direct
-    // resolution — via `outer_neighbor_ifindex`, the same
-    // ifindex `insert_if_changed` bumps on. `from_forward_decision`
-    // derives `neighbor_shard` with the IDENTICAL
-    // `outer_neighbor_ifindex(.., None, ..)` call, so the
-    // stamped epoch and the hit-path re-read agree on the
-    // shard (both `None` for the neighbor handle: the outer
-    // ifindex is route-derived, so `None` yields the same
-    // ifindex as the live resolve and keeps the two sites
-    // coupled). Keying on the logical `egress_ifindex` for
-    // tunnels was the review MAJOR — it stamped a different
+    // ACTUAL key ifindex — the selected OUTER transport ifindex
+    // recorded on `decision.resolution.outer_egress_ifindex` for a
+    // tunnel egress, or `egress_ifindex` for a direct resolution —
+    // via `outer_neighbor_ifindex`, the same ifindex
+    // `insert_if_changed` bumps on. Neither this site nor
+    // `from_forward_decision` re-resolves the outer route once
+    // `outer_egress_ifindex` is stamped, so dynamic-only outer ECMP
+    // and concurrent neighbor churn still stamp the exact member the
+    // live resolution chose. Keying on the logical `egress_ifindex`
+    // for tunnels was the review MAJOR — it stamped a different
     // shard than the bump, so a tunnel flow never evicted on
     // its outer gateway's mapping change (#3048 blackhole). A
     // resolution with no next-hop stamps 0 (paired with a

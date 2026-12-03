@@ -49,6 +49,7 @@ fn marker_forward_10038() -> (SessionDecision, SessionMetadata, SessionOrigin) {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,
@@ -369,6 +370,7 @@ fn gate_current_base_10507() -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -1299,6 +1301,7 @@ fn permitted_stale_hit_restamps_conntrack_app_id_12191() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -1529,6 +1532,7 @@ fn reverse_stale_hit_restamps_forward_ipv6_conntrack_row_12191() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -1688,6 +1692,7 @@ fn app_id_revalidation_decision(nat: NatDecision) -> SessionDecision {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat,
         install_table_domain: 0,
@@ -2249,6 +2254,7 @@ fn snat_vlan_trunk_case_12861(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
@@ -4131,6 +4137,7 @@ fn reverse_only_icmp_pat_survives_revalidation_14128() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: forward_nat,
         install_table_domain: 0,
@@ -4567,6 +4574,7 @@ fn decision_14315(nat: NatDecision) -> SessionDecision {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat,
         install_table_domain: 0,
@@ -5356,6 +5364,7 @@ fn pair_14941(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -6841,6 +6850,7 @@ fn nat64_deterministic_stale_geometry_revokes_15178() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: crate::nat::NatDecision {
             rewrite_src: Some(IpAddr::V4(pool_ip)),
@@ -7029,6 +7039,7 @@ fn nat64_scoped_cross_generation_revalidation_15932() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: crate::nat::NatDecision {
             rewrite_src: Some(IpAddr::V4(pool_b)),
@@ -8183,6 +8194,7 @@ fn fabric_nat64_scopeless_revoked_when_geometry_withdrawn_15948() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: crate::nat::NatDecision {
             rewrite_src: Some(IpAddr::V4(pool_ip)),

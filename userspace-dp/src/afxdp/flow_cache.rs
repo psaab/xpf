@@ -791,8 +791,10 @@ impl FlowCacheEntry {
         // FabricRedirect) always carries a next-hop; the `None` arm marks a
         // no-dynamic-neighbor-dependency flow that is never neighbor-stale.
         // NOTE: this MUST use the IDENTICAL computation as the pre-resolve epoch
-        // snapshot key in poll_descriptor (`outer_neighbor_ifindex(.., None,
-        // ..)`), or the stamped epoch and this shard would key different shards.
+        // snapshot key in poll_descriptor (`outer_neighbor_ifindex`, which per
+        // #19078 reads the stamped `resolution.outer_egress_ifindex` directly
+        // without re-resolving), or the stamped epoch and this shard would key
+        // different shards.
         let neighbor_shard = match decision.resolution.next_hop {
             Some(nh) => crate::afxdp::sharded_neighbor::ShardedNeighborMap::shard_index(&(
                 crate::afxdp::forwarding::outer_neighbor_ifindex(

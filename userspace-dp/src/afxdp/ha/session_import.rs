@@ -3030,6 +3030,7 @@ impl crate::afxdp::ha::SessionDomain {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         };
         let metadata = SessionMetadata { forward_wire_alias_origin: false, ingress_zone: 1,
         egress_zone: 3,
@@ -3197,6 +3198,7 @@ mod rejected_mirror_reservation_10790_tests {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat,
             install_table_domain: 0,
@@ -3332,6 +3334,7 @@ mod rejected_mirror_reservation_10790_tests {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),

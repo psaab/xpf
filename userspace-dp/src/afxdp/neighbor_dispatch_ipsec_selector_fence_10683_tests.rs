@@ -75,6 +75,7 @@ fn retry_pending_neighbor_rechecks_selector_after_nat_10683() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 8))),

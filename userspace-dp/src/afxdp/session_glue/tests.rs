@@ -757,6 +757,7 @@ fn test_local_delivery_decision() -> SessionDecision {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -1572,6 +1573,7 @@ fn cached_session_resolution_skips_fabric_redirect() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
 
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
@@ -9220,6 +9222,7 @@ fn apply_worker_commands_demote_split_reverse_owner_rg_rewrites_to_fabric_redire
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,
@@ -9310,6 +9313,7 @@ fn apply_worker_commands_refresh_split_reverse_owner_rg_rewrites_to_forward_cand
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,
@@ -9405,6 +9409,7 @@ fn apply_worker_commands_refresh_split_reverse_owner_rg_updates_stale_indexed_se
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,
@@ -9503,6 +9508,7 @@ fn apply_worker_commands_refresh_owner_rg_updates_reverse_session_owned_by_other
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,
@@ -9601,6 +9607,7 @@ fn apply_worker_commands_refresh_owner_rg_rewrites_remote_reverse_session_on_pee
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,
@@ -9694,6 +9701,7 @@ fn apply_worker_commands_refresh_owner_rg_rewrites_shared_promote_reverse_on_pee
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: test_decision().nat.reverse(
                 forward_key.src_ip,
@@ -10489,6 +10497,7 @@ fn session_hit_ha_inactive_uses_zone_encoded_fabric_redirect() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         false,
         TEST_SFMIX_ZONE_ID,
@@ -10530,6 +10539,7 @@ fn session_hit_ha_inactive_does_not_redirect_actual_fabric_ingress() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         true,
         5,
@@ -10558,6 +10568,7 @@ fn fabric_ingress_session_hit_obeys_ha_inactive_gate() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         21,
         0,
@@ -10587,6 +10598,7 @@ fn tunnel_ingress_session_hit_bypasses_unseeded_ha_during_startup_grace() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         586,
         110,
@@ -10632,6 +10644,7 @@ fn reverse_session_from_tunnel_forward_bypasses_unseeded_ha_during_startup_grace
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision {
                     rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(10, 255, 192, 42))),
@@ -10972,6 +10985,7 @@ fn reverse_session_from_split_owner_fabric_redirect_uses_fabric_return_when_clie
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: NatDecision {
                     rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),
@@ -11126,6 +11140,7 @@ fn synced_session_hit_recomputes_local_resolution_after_failover() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -15153,6 +15168,7 @@ fn synced_local_delivery_decision_unowned_egress() -> SessionDecision {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -20373,6 +20389,7 @@ fn drive_trunk_reply_9383(arrival_vlan: u16) -> (bool, usize) {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat,
         install_table_domain: 0,
@@ -23026,6 +23043,7 @@ fn session_hit_reresolves_on_live_neighbor_mac_change_v4_11315() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -23156,6 +23174,7 @@ fn session_hit_reresolves_on_live_neighbor_mac_change_v6_11315() {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,

@@ -724,6 +724,7 @@ pub(in crate::afxdp) fn resolve_fabric_redirect_from_list(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     })
 }
 

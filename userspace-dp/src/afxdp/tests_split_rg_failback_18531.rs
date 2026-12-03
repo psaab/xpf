@@ -152,6 +152,7 @@ pub(super) fn imported_pair_entry(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision {
                 rewrite_src: Some(rewrite_src),

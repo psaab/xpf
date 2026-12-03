@@ -315,6 +315,7 @@ fn active_flow_debug_test_entry(
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,

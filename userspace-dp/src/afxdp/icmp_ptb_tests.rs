@@ -1158,6 +1158,7 @@ fn tunnel_resolution() -> ForwardingResolution {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -1185,6 +1186,7 @@ fn nat64_decision(nat64: bool) -> SessionDecision {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision {
             nat64,
@@ -1711,6 +1713,7 @@ fn wg_logical_tunnel_decision(logical_ifindex: i32, tunnel_endpoint_id: u16) -> 
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,

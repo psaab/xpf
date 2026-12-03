@@ -91,6 +91,7 @@ mod flow_cache_invalidation_tests {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         }
     }
 
@@ -2586,6 +2587,7 @@ mod gc_reap_source_nat_release_tests_6901 {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat: nat_for(pool_addr, snat_port),
                 install_table_domain: 0,
@@ -2804,6 +2806,7 @@ mod gc_reap_nat64_release_tests_7740 {
                     source_ifindex: 0,
                     route_mtu: 0,
                     transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
                 },
                 nat,
                 install_table_domain: 0,
@@ -3155,6 +3158,7 @@ mod expiry_resync_lossless_wait_18780_tests {
                 source_ifindex: 0,
                 route_mtu: 0,
                 transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
             },
             nat: NatDecision::default(),
             install_table_domain: 0,

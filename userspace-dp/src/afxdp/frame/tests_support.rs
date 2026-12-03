@@ -528,6 +528,7 @@ pub(super) fn l2_rewrite_test_decision(vlan_id: u16) -> SessionDecision {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 }
 }
 
@@ -614,6 +615,7 @@ pub(super) fn icmp_test_decision(nat: NatDecision) -> SessionDecision {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat, install_table_domain: 0, install_table_check: 0 }
 }
 
@@ -797,6 +799,7 @@ pub(super) fn build_oversized_tcp_frame_for_ttl_gate(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         // No NAT — the test isolates the TTL/hop-limit gate.
         nat: NatDecision::default(),
@@ -1041,6 +1044,7 @@ pub(super) fn plain_forward_decision_v4(dst: Ipv4Addr) -> SessionDecision {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 }
 }
 

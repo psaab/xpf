@@ -148,6 +148,7 @@ fn rewrite_forwarded_frame_in_place_keeps_ipv6_tcp_ports_after_vlan_snat() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -236,6 +237,7 @@ fn build_forwarded_frame_into_keeps_ipv6_tcp_ports_after_vlan_snat() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -325,6 +327,7 @@ fn build_forwarded_frame_into_ignores_ipv6_tcp_metadata_port_mismatch() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -421,6 +424,7 @@ fn build_live_forward_request_prefers_session_flow_ports_over_frame() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -525,6 +529,7 @@ fn build_live_forward_request_uses_live_frame_ports_when_no_session_flow() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -672,6 +677,7 @@ fn build_live_forward_request_meters_non_l4_metadata_flow() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let ingress = BindingIdentity {
         slot: 0,
@@ -785,6 +791,7 @@ fn build_live_forward_request_marks_empty_cos_selection_resolved() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let ingress = BindingIdentity {
         slot: 0,
@@ -911,6 +918,7 @@ fn build_live_forward_request_emits_output_filter_log_event() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let ingress = BindingIdentity {
         slot: 0,
@@ -1067,6 +1075,7 @@ fn live_forward_filter_log_zones_6722(egress_ifindex: i32) -> (ForwardingState, 
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -1255,6 +1264,7 @@ fn build_live_forward_request_uses_flow_or_metadata_ports_when_frame_ports_unava
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -1400,6 +1410,7 @@ fn build_live_forward_request_caches_target_binding_index() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision::default(), install_table_domain: 0, install_table_check: 0 };
     let mut forwarding = ForwardingState::default();
     forwarding.egress.insert(
@@ -1559,6 +1570,7 @@ fn build_forwarded_frame_into_keeps_ipv6_ports_when_frame_and_metadata_disagree(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -1638,6 +1650,7 @@ fn build_forwarded_frame_into_prefers_expected_ipv6_ports_over_wrong_live_ports(
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -1720,6 +1733,7 @@ fn build_forwarded_frame_into_repairs_wrong_ipv6_frame_ports_from_expected_tuple
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V6("2001:559:8585:80::8".parse().unwrap())),
         ..NatDecision::default()
@@ -1804,6 +1818,7 @@ fn build_forwarded_frame_into_ignores_wrong_ipv4_offsets() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }, nat: NatDecision {
         rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8))),
         ..NatDecision::default()

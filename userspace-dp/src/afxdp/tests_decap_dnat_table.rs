@@ -205,6 +205,7 @@ fn replay_filter_drops_purged_forward_and_derived_reverse_companion() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let plain_resolution = ForwardingResolution {
         tunnel_endpoint_id: 0,
@@ -345,6 +346,7 @@ fn replay_filter_preserves_order_and_survivors_across_many_drops() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let make =
         |key: &SessionKey, resolution: ForwardingResolution, is_reverse: bool| SyncedSessionEntry {
@@ -513,6 +515,7 @@ fn replay_filter_drops_stale_zone_pair_and_keeps_tunnel_semantics_10612() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let make = |key: &SessionKey,
                 tunnel_endpoint_id: u16,

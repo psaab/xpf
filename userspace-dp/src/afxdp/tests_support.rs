@@ -575,6 +575,7 @@ pub(super) fn icmp_err_resolution_v4(next_hop: Ipv4Addr) -> ForwardingResolution
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     }
 }
 
@@ -795,6 +796,7 @@ pub(super) fn icmpv6_te_match_fixture(
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         metadata: SessionMetadata { forward_wire_alias_origin: false, ingress_zone: TEST_UNTRUST_ZONE_ID,
         egress_zone: TEST_TRUST_ZONE_ID,
@@ -1170,6 +1172,7 @@ pub(super) fn record_noroute_with_dst(counters: &mut BatchCounters, dst: std::ne
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         64,
         None,
@@ -3196,6 +3199,7 @@ pub(super) fn tunnel_marked_decision(disposition: ForwardingDisposition) -> Sess
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,
@@ -4148,6 +4152,7 @@ pub(super) fn frag_test_decision() -> SessionDecision {
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
         },
         nat: NatDecision::default(),
         install_table_domain: 0,

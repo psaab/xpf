@@ -1185,6 +1185,7 @@ fn install_table_stamp_matrix_9752() {
         source_ifindex: 0,
         route_mtu: 0,
         transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
     };
     let (blue, blue_h2) = install_table_identity("blue");
     // Table arm + live override -> the identity.
