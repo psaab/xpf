@@ -72,6 +72,7 @@ test/incus/wire-routing-separation.sh
 test/incus/wire-zone-matrix.sh
 test/incus/test-private-rg.sh
 test/incus/test-failover.sh
+test/incus/failover-evidence-selftest.sh
 test/incus/test-rolling-upgrade.sh
 test/incus/t12-g2-9506.sh
 test/incus/cluster-lock.sh

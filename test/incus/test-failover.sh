@@ -145,6 +145,12 @@ MAX_FAILOVER_POLICY_DENIED_DELTA="${MAX_FAILOVER_POLICY_DENIED_DELTA:-0}"
 # Set MAX_ZERO_INTERVALS to gate it absolutely anyway.
 MAX_ZERO_INTERVALS="${MAX_ZERO_INTERVALS:-}"
 MAX_STREAM_ZERO_INTERVALS="${MAX_STREAM_ZERO_INTERVALS:-0}"
+# #19168: FAILOVER_ARTIFACT_DIR receives this run's iperf3 evidence (the
+# json-stream log, metrics JSON, stderr, and outside-zero-intervals.tsv when
+# metrics ok==true), PASS or FAIL; default
+# ${TMPDIR:-/var/worktrees/.cache/tmpdir}/failover-evidence/<UTC>-<pid>.
+# FAILOVER_ARTIFACT_KEEP (default 20) caps retained run dirs under the default
+# root only (never pruning a caller-supplied custom FAILOVER_ARTIFACT_DIR).
 # #12618: the whole-run per-stream budget applies only outside the transition
 # windows (full intervals only); see the producer's --event-sec (the crash:
 # EXCUSED) and --planned-move (the harness's own moves: scored PASS/COST/FAIL,
@@ -2576,11 +2582,11 @@ else
 fi
 # M1 JSON capture/gate fixture end
 
-# ha_zero_interval_details <metrics_json> -- #19188: extract the active
+# ha_zero_interval_details <metrics_json> -- #19188/#19168: extract the active
 # zero/low-throughput threshold (Gbit/s), crash-resume excused count, and
-# concrete outside-window offending (stream, start-end, gbps) tuples so
-# verdicts state the threshold honestly and failures reconcile directly
-# against the json-stream log.
+# concrete outside-window offending (stream, start-end, optional @wall_start_utc,
+# gbps) tuples so verdicts state the threshold honestly and failures reconcile
+# directly against the json-stream log and wall-clock journal timestamps.
 ha_zero_interval_details() {
 	python3 - "$1" <<'PY'
 import json, sys
@@ -2592,17 +2598,269 @@ resume_excused = int(m.get("stream_zero_intervals_resume_excused_total", 0))
 outside_total = int(m.get("stream_zero_intervals_outside_events_total", 0))
 events = m.get("stream_zero_intervals_outside_events") or []
 max_show = 16
-parts = [
-    f"s{ev['stream']} [{ev['start']:.3f}-{ev['end']:.3f}s]={ev['gbps']:.4f}G"
-    for ev in events[:max_show]
-    if isinstance(ev, dict)
-]
+parts = []
+for ev in events[:max_show]:
+    if not isinstance(ev, dict):
+        continue
+    wall = ev.get("wall_start_utc") or ""
+    wall_suffix = f" @{wall}" if isinstance(wall, str) and wall else ""
+    parts.append(
+        f"s{ev['stream']} [{ev['start']:.3f}-{ev['end']:.3f}s{wall_suffix}]={ev['gbps']:.4f}G"
+    )
 extra = outside_total - len(parts)
 if parts and extra > 0:
     parts.append(f"+{extra} more")
 print(f"{thr_str}\t{resume_excused}\t{', '.join(parts)}")
 PY
 }
+
+# #19168: failover_archive_evidence <dir> copies this run's iperf3 evidence
+# (the per-stream json-stream log the LAN host keeps at a fixed path that the
+# next run overwrites, the metrics JSON, and producer/gate stderr) into <dir>,
+# and atomically writes outside-zero-intervals.tsv when metrics.ok is true.
+# Runs PASS or FAIL right after the capture/gate block and before any verdict,
+# safely under `set -euo pipefail`. Sets FAILOVER_EVIDENCE_ARCHIVED=1 only on
+# actual success; any failure warns, cleans up partial files, and returns 0.
+failover_archive_evidence() {
+	FAILOVER_EVIDENCE_ARCHIVED=0
+	local dir="${1:-}" f dst created_dir=0 failed=0 tsv_rc=0
+	local -a copied=()
+	local default_root keep
+	if [[ -z "$dir" ]]; then
+		echo "WARNING: empty evidence dir; this run's iperf3 evidence is not archived (#19168)" >&2
+		return 0
+	fi
+	while [[ "$dir" == */ && "$dir" != "/" ]]; do
+		dir="${dir%/}"
+	done
+	if [[ -L "$dir" ]]; then
+		echo "WARNING: refusing symlinked evidence dir ${dir}; this run's iperf3 evidence is not archived (#19168)" >&2
+		return 0
+	fi
+	if [[ -e "$dir" && ! -d "$dir" ]]; then
+		echo "WARNING: evidence path ${dir} exists and is not a directory; this run's iperf3 evidence is not archived (#19168)" >&2
+		return 0
+	fi
+	if [[ ! -d "$dir" ]]; then
+		if ! mkdir -p -- "$dir" 2>/dev/null; then
+			echo "WARNING: cannot create the evidence dir ${dir}; this run's iperf3 evidence is not archived (#19168)" >&2
+			return 0
+		fi
+		created_dir=1
+	fi
+	if [[ -L "$dir" || ! -d "$dir" ]]; then
+		echo "WARNING: evidence path ${dir} is not a real directory; this run's iperf3 evidence is not archived (#19168)" >&2
+		return 0
+	fi
+	for f in "${LOCAL_IPERF_LOG:-}" "${LOCAL_IPERF_METRICS:-}" "${LOCAL_IPERF_PRODUCER_ERR:-}" "${LOCAL_IPERF_GATE_ERR:-}"; do
+		if [[ -z "$f" ]]; then
+			continue
+		fi
+		if [[ -L "$f" ]]; then
+			echo "WARNING: refusing symlinked evidence source ${f} (#19168)" >&2
+			failed=1
+			break
+		fi
+		if [[ ! -e "$f" ]]; then
+			continue
+		fi
+		if [[ ! -f "$f" ]]; then
+			echo "WARNING: refusing non-regular evidence source ${f} (#19168)" >&2
+			failed=1
+			break
+		fi
+		dst="${dir}/$(basename -- "$f")"
+		if [[ -L "$dst" ]]; then
+			echo "WARNING: refusing symlinked evidence destination ${dst} (#19168)" >&2
+			failed=1
+			break
+		fi
+		if [[ -e "$dst" && "$f" -ef "$dst" ]]; then
+			echo "WARNING: refusing evidence archive into source dir (${f} == ${dst}) (#19168)" >&2
+			failed=1
+			break
+		fi
+		if [[ -d "$dst" ]]; then
+			echo "WARNING: refusing directory evidence destination ${dst} (#19168)" >&2
+			failed=1
+			break
+		fi
+		if cp -p -- "$f" "$dst" 2>/dev/null; then
+			copied+=("$dst")
+		else
+			echo "WARNING: failed to archive ${f} to ${dir} (#19168)" >&2
+			failed=1
+			break
+		fi
+	done
+	if [[ "$failed" -eq 0 && "${#copied[@]}" -eq 0 ]]; then
+		echo "WARNING: no iperf3 evidence files found to archive into ${dir} (#19168)" >&2
+		failed=1
+	fi
+	if [[ "$failed" -eq 0 && -n "${LOCAL_IPERF_METRICS:-}" && -f "${LOCAL_IPERF_METRICS:-}" && ! -L "${LOCAL_IPERF_METRICS:-}" ]]; then
+		tsv_rc=0
+		python3 - "$LOCAL_IPERF_METRICS" "$dir" <<'PY' || tsv_rc=$?
+import json, os, stat, sys, tempfile
+
+metrics_path, out_dir = sys.argv[1], sys.argv[2]
+tsv_path = os.path.join(out_dir, "outside-zero-intervals.tsv")
+
+if os.path.islink(out_dir) or not os.path.isdir(out_dir):
+    print(f"WARNING: evidence dir {out_dir} is not a real directory (#19168)", file=sys.stderr)
+    sys.exit(2)
+if os.path.islink(tsv_path):
+    print(f"WARNING: refusing symlinked TSV destination {tsv_path} (#19168)", file=sys.stderr)
+    sys.exit(2)
+
+try:
+    fd = os.open(metrics_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception as exc:
+    print(f"WARNING: cannot read metrics {metrics_path} for TSV ({exc}); skipping outside-zero-intervals.tsv (#19168)", file=sys.stderr)
+    sys.exit(3)
+
+if not isinstance(data, dict) or data.get("ok") is not True:
+    print(f"WARNING: metrics ok!=true in {metrics_path}; skipping outside-zero-intervals.tsv (#19168)", file=sys.stderr)
+    sys.exit(3)
+
+rows = data.get("stream_zero_intervals_outside_events")
+if rows is None:
+    rows = []
+if not isinstance(rows, list):
+    print(f"WARNING: malformed stream_zero_intervals_outside_events in {metrics_path}; skipping outside-zero-intervals.tsv (#19168)", file=sys.stderr)
+    sys.exit(3)
+
+tmp_path = None
+try:
+    dir_fd = os.open(out_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st_dir = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            raise OSError("not a directory")
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".outside-zero-intervals.", suffix=".tmp", dir=out_dir)
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
+                out.write("stream\tstart_s\tend_s\tgbps\twall_start_utc\n")
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    out.write(
+                        f"{r.get('stream', '?')}\t{r.get('start', '')}\t{r.get('end', '')}\t{r.get('gbps', '')}\t{r.get('wall_start_utc', '')}\n"
+                    )
+                out.flush()
+                os.fsync(out.fileno())
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+        if os.path.islink(tsv_path):
+            os.unlink(tmp_path)
+            print(f"WARNING: refusing symlinked TSV destination {tsv_path} (#19168)", file=sys.stderr)
+            sys.exit(2)
+        os.replace(tmp_path, tsv_path)
+        tmp_path = None
+    finally:
+        os.close(dir_fd)
+except SystemExit:
+    raise
+except Exception as exc:
+    if tmp_path and os.path.exists(tmp_path):
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    print(f"WARNING: failed writing {tsv_path}: {exc} (#19168)", file=sys.stderr)
+    sys.exit(2)
+PY
+		if [[ "$tsv_rc" -eq 0 ]]; then
+			copied+=("${dir}/outside-zero-intervals.tsv")
+		elif [[ "$tsv_rc" -ne 3 ]]; then
+			failed=1
+		fi
+	fi
+	if [[ "$failed" -ne 0 ]]; then
+		if (( ${#copied[@]} > 0 )); then
+			rm -f -- "${copied[@]}" 2>/dev/null || true
+		fi
+		if [[ "$created_dir" -eq 1 ]]; then
+			rmdir -- "$dir" 2>/dev/null || true
+		fi
+		echo "WARNING: failover iperf3 evidence archiving to ${dir} failed; partial files cleaned up (#19168)" >&2
+		return 0
+	fi
+	FAILOVER_EVIDENCE_ARCHIVED=1
+	if [[ "${FAILOVER_ARTIFACT_CUSTOM:-0}" -eq 0 ]]; then
+		default_root="${TMPDIR:-/var/worktrees/.cache/tmpdir}/failover-evidence"
+		keep="${FAILOVER_ARTIFACT_KEEP:-20}"
+		if [[ ! -L "$default_root" && -d "$default_root" ]]; then
+			python3 - "$default_root" "$dir" "$keep" <<'PY' || true
+import os, re, shutil, sys
+
+root, current_dir, keep_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    keep = int(keep_raw)
+except ValueError:
+    print(f"WARNING: invalid FAILOVER_ARTIFACT_KEEP={keep_raw!r}; skipping evidence retention prune (#19168)", file=sys.stderr)
+    sys.exit(0)
+if keep < 1:
+    print(f"WARNING: FAILOVER_ARTIFACT_KEEP={keep} < 1; skipping evidence retention prune (#19168)", file=sys.stderr)
+    sys.exit(0)
+if os.path.islink(root) or not os.path.isdir(root):
+    sys.exit(0)
+root_real = os.path.realpath(root)
+cur_real = os.path.realpath(current_dir)
+if os.path.dirname(cur_real) != root_real:
+    sys.exit(0)
+cur_name = os.path.basename(cur_real)
+run_pat = re.compile(r"^\d{8}T\d{6}Z-\d+$")
+entries = []
+try:
+    for entry in os.scandir(root_real):
+        if not run_pat.match(entry.name):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        ts_part = entry.name.split("-", 1)[0]
+        entries.append((ts_part, st.st_mtime_ns, entry.name, entry.path))
+except OSError as exc:
+    print(f"WARNING: cannot scan evidence root {root_real}: {exc} (#19168)", file=sys.stderr)
+    sys.exit(0)
+entries.sort()
+to_remove = len(entries) - keep
+removed = 0
+for _, _, name, path in entries:
+    if removed >= to_remove:
+        break
+    if name == cur_name:
+        continue
+    try:
+        shutil.rmtree(path)
+        removed += 1
+    except OSError as exc:
+        print(f"WARNING: failed pruning old evidence dir {path}: {exc} (#19168)", file=sys.stderr)
+PY
+		fi
+	fi
+	echo "==> failover iperf3 evidence archived to ${dir} (#19168)"
+}
+
+FAILOVER_ARTIFACT_KEEP="${FAILOVER_ARTIFACT_KEEP:-20}"
+if [[ -z "${FAILOVER_ARTIFACT_DIR:-}" ]]; then
+	FAILOVER_ARTIFACT_DIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}/failover-evidence/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+	FAILOVER_ARTIFACT_CUSTOM=0
+else
+	FAILOVER_ARTIFACT_CUSTOM=1
+fi
+FAILOVER_EVIDENCE_ARCHIVED=0
+failover_archive_evidence "$FAILOVER_ARTIFACT_DIR"
 
 if [[ "$iperf_gate_ok" == true ]]; then
 	zero_gbps_threshold="0.05"
@@ -2625,6 +2883,9 @@ if [[ "$iperf_gate_ok" == true ]]; then
 	outside_events_note=""
 	if [[ -n "$outside_zero_events" ]]; then
 		outside_events_note="; events: ${outside_zero_events}"
+	fi
+	if [[ "$stream_zero_intervals_outside_events_total" != 0 && "${FAILOVER_EVIDENCE_ARCHIVED:-0}" -eq 1 ]]; then
+		outside_events_note="${outside_events_note}; evidence ${FAILOVER_ARTIFACT_DIR}"
 	fi
 	ha_emit_verdict "iperf3 whole-run per-stream zero/low (<= ${zero_gbps_threshold} Gbit/s) intervals outside the crash and planned-move windows (${stream_zero_intervals_outside_events_total}, limit ${MAX_STREAM_ZERO_INTERVALS} via MAX_STREAM_ZERO_INTERVALS; ${zero_streams_outside_events_total} affected stream(s); ${stream_zero_intervals_total} total${outside_events_note})" \
 		ha_counter_at_most_verdict "$stream_zero_intervals_outside_events_total" "$MAX_STREAM_ZERO_INTERVALS" "whole-run per-stream zero/low (<= ${zero_gbps_threshold} Gbit/s) intervals outside the [T, T+3] windows (MAX_STREAM_ZERO_INTERVALS)"

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import datetime
 import json
 import math
 import statistics
@@ -246,6 +247,55 @@ def score_planned_move(move, rows, args, inside):
     }
 
 
+def _extract_start_ms(start_obj):
+    """#19168: return the client's test-start timestamp in milliseconds since
+    Unix epoch from start.timestamp (timemillisecs, falling back to timesecs),
+    or None when absent or malformed."""
+    if not isinstance(start_obj, dict):
+        return None
+    ts_obj = start_obj.get("timestamp")
+    if not isinstance(ts_obj, dict):
+        return None
+    raw_ms = ts_obj.get("timemillisecs")
+    if raw_ms is not None and not isinstance(raw_ms, bool):
+        try:
+            ms = float(raw_ms)
+        except (TypeError, ValueError, OverflowError):
+            ms = None
+        if ms is not None and math.isfinite(ms):
+            return ms
+    raw_sec = ts_obj.get("timesecs")
+    if raw_sec is not None and not isinstance(raw_sec, bool):
+        try:
+            sec = float(raw_sec)
+        except (TypeError, ValueError, OverflowError):
+            sec = None
+        if sec is not None and math.isfinite(sec):
+            ms = sec * 1000.0
+            if math.isfinite(ms):
+                return ms
+    return None
+
+
+def _wall_start_utc(start_ms, offset_sec):
+    """#19168: format client test-start timestamp + per-stream interval offset
+    as ISO-8601 UTC with millisecond precision, or "" when unavailable/invalid."""
+    if start_ms is None:
+        return ""
+    try:
+        epoch_sec = float(start_ms) / 1000.0 + float(offset_sec)
+        if not math.isfinite(epoch_sec):
+            return ""
+        return (
+            datetime.datetime.fromtimestamp(epoch_sec, datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%f"
+            )[:-3]
+            + "Z"
+        )
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
 def summarize(path, args):
     transition_mode = bool(args.event_sec or args.planned_move)
     summary = {
@@ -300,13 +350,20 @@ def summarize(path, args):
     summary["client_error"] = client_error
     # An interrupted client's `end` block is a local stub, not a completion.
     summary["completed"] = bool(end) and not client_error
-    test_start = {}
+    start_obj = {}
     if payload["format"] == "json":
-        test_start = data.get("start", {}).get("test_start", {}) or {}
+        raw_start = data.get("start") if isinstance(data, dict) else None
+        start_obj = raw_start if isinstance(raw_start, dict) else {}
     elif payload["format"] == "json-stream":
-        start = next((event.get("data") or {} for event in data if event.get("event") == "start"), {})
-        test_start = start.get("test_start", {}) or {}
+        raw_start = next(
+            (event.get("data") for event in data if isinstance(event, dict) and event.get("event") == "start"),
+            None,
+        )
+        start_obj = raw_start if isinstance(raw_start, dict) else {}
+    raw_test_start = start_obj.get("test_start")
+    test_start = raw_test_start if isinstance(raw_test_start, dict) else {}
     summary["protocol"] = str(test_start.get("protocol") or "").upper()
+    start_ms = _extract_start_ms(start_obj)
     sum_sent = end.get("sum_sent") or end.get("sum") or {}
     sum_received = end.get("sum_received") or {}
     throughput_summary = end_throughput_summary(end)
@@ -503,6 +560,7 @@ def summarize(path, args):
                                 "start": round(stream_start, 3),
                                 "end": round(stream_end, 3),
                                 "gbps": round(bps / 1e9, 6),
+                                "wall_start_utc": _wall_start_utc(start_ms, stream_start),
                             }
                         )
         rows.append((interval_start, interval_end, interval_total, stall_by_stream, zero_by_stream, rate_by_stream))
