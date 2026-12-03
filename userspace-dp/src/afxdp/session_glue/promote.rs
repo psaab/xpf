@@ -602,6 +602,44 @@ impl SyncedPromotion {
     }
 }
 
+/// #19149: synced-session promotion attempts deferred because the non-blocking
+/// tuple-gate install permit was refused (an HA import or delete holds the
+/// tuple lease, a sibling worker holds an install or publish permit, the gate
+/// shard is full, or a map-wide clear fence is active).
+///
+/// Cold and process-global on purpose (mirroring `MATERIALIZE_DIVERGENCE_DROPS`
+/// and `FLOW_CACHE_REPLACED_EVICTIONS`): lives outside `BindingLiveState` and
+/// `BatchCounters`, so it introduces zero hot-struct layout shift and zero
+/// work on the uncontended fast path. Never logs per packet. Exported as
+/// `ProcessStatus.synced_promotion_deferred_permit` and the Prometheus counter
+/// `xpf_userspace_synced_promotion_deferred_permit_total`.
+pub(in crate::afxdp) static SYNCED_PROMOTION_DEFERRED_PERMIT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only per-thread mirror of [`SYNCED_PROMOTION_DEFERRED_PERMIT`], so
+    /// a unit test can assert exact deltas while sibling tests bump the global.
+    pub(in crate::afxdp) static SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Count one synced-promotion deferral caused by an install-permit refusal.
+/// Out of line and cold: called only on the two `SyncedPromotion::Deferred`
+/// returns in `promote_synced_session_with_conntrack`.
+#[cold]
+#[inline(never)]
+fn note_synced_promotion_deferred_permit() {
+    SYNCED_PROMOTION_DEFERRED_PERMIT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD.with(|count| count.set(count.get() + 1));
+}
+
+/// The status surface's read of [`SYNCED_PROMOTION_DEFERRED_PERMIT`]
+/// (`Coordinator::synced_promotion_deferred_permit_total`).
+pub(in crate::afxdp) fn synced_promotion_deferred_permit() -> u64 {
+    SYNCED_PROMOTION_DEFERRED_PERMIT.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::afxdp) enum SessionHitVerdict {
     Owner,
@@ -726,11 +764,14 @@ fn promote_synced_session_with_conntrack(
     let companion_key = reverse_session_key(key, decision.nat);
     let gate = crate::afxdp::bpf_map::global_tuple_gate();
     // Review r24 P3-1: refuse without allocating while a holder lasts.
+    // #19149: count permit-refusal deferrals (never log per packet).
     if gate.install_claim_would_refuse(&[key, &companion_key]) {
+        note_synced_promotion_deferred_permit();
         return (promoted, SyncedPromotion::Deferred);
     }
     let Ok(install_permits) = gate.try_acquire_installs([key.clone(), companion_key.clone()])
     else {
+        note_synced_promotion_deferred_permit();
         return (promoted, SyncedPromotion::Deferred);
     };
     // #18552 (review F2): an import or delete that completed BEFORE the permit

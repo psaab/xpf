@@ -810,6 +810,17 @@ pub(crate) struct ProcessStatus {
     /// as `xpf_userspace_flow_cache_replaced_evictions_total`.
     #[serde(rename = "flow_cache_replaced_evictions", default)]
     pub flow_cache_replaced_evictions: u64,
+    /// #19149: synced-session promotion attempts deferred because the
+    /// non-blocking tuple-gate install permit was refused (an HA import or
+    /// delete holds the tuple lease, a sibling worker holds an install or
+    /// publish permit, the gate shard is full, or a map-wide clear fence is
+    /// active; `afxdp::session_glue::SYNCED_PROMOTION_DEFERRED_PERMIT`). The
+    /// packet still forwards on the synced hit, the row stays promotable, and
+    /// the flow-cache seed is suppressed so the next resolved owner hit
+    /// retries. Additive / defaulted for compatibility with older helpers.
+    /// Surfaced as `xpf_userspace_synced_promotion_deferred_permit_total`.
+    #[serde(rename = "synced_promotion_deferred_permit", default)]
+    pub synced_promotion_deferred_permit: u64,
     /// #2170/#7398: stale-generation session INSTALLS refused by the helper's
     /// in-memory `SyncedSessionEntry` guard (the delayed-stale-install
     /// variant). The authoritative guard is the Go cluster apply layer; this

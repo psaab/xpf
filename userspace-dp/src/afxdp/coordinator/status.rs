@@ -76,6 +76,16 @@ impl super::Coordinator {
         crate::afxdp::flow_cache::flow_cache_replaced_evictions()
     }
 
+    /// #19149: synced-session promotion attempts deferred because the
+    /// non-blocking tuple-gate install permit was refused (import/delete
+    /// lease, sibling install/publish permit, full gate shard, or map-wide
+    /// clear fence). Process-global cold atomic, read directly like the
+    /// materialize-divergence and flow-cache-replaced twins above. Surfaced as
+    /// `xpf_userspace_synced_promotion_deferred_permit_total`.
+    pub fn synced_promotion_deferred_permit_total(&self) -> u64 {
+        crate::afxdp::session_glue::synced_promotion_deferred_permit()
+    }
+
     pub fn dynamic_neighbor_status(&self) -> (usize, u64) {
         let entries = self.neighbors.dynamic.len();
         let generation = self.neighbors.generation.load(Ordering::Relaxed);

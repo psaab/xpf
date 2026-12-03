@@ -597,6 +597,7 @@ var collectorDescUserspaceStatus13280 = []int{
 	xpfCollectorDescFieldIndex("userspaceTupleGatePoison"),
 	xpfCollectorDescFieldIndex("userspaceMaterializeDivergenceDrops"),
 	xpfCollectorDescFieldIndex("userspaceFlowCacheReplacedEvictions"),
+	xpfCollectorDescFieldIndex("userspaceSyncedPromotionDeferredPermit"),
 }
 
 // initUserspaceIoUring13292Descriptors (metrics_descriptors_userspace_io_uring_13292.go).

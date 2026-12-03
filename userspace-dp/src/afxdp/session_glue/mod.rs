@@ -14,10 +14,13 @@ pub(in crate::afxdp) use install_table_purge::{
     InstallTablePurge, install_table_purge_predicate,
 };
 pub(in crate::afxdp) use promote::{
-    ConntrackFds, SharedSessionRefs, Tick, maybe_promote_synced_session_with_conntrack, SessionHitVerdict,
+    ConntrackFds, SessionHitVerdict, SharedSessionRefs, Tick,
+    maybe_promote_synced_session_with_conntrack, synced_promotion_deferred_permit,
 };
 #[cfg(test)]
-pub(in crate::afxdp) use promote::maybe_promote_synced_session;
+pub(in crate::afxdp) use promote::{
+    SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD, maybe_promote_synced_session,
+};
 #[cfg(test)]
 pub(in crate::afxdp) use promote::{
     set_promote_after_flip_hook_for_test, set_promote_before_fanout_hook_for_test,

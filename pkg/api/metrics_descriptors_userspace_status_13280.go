@@ -138,4 +138,9 @@ func (c *xpfCollector) initUserspaceStatus13280Descriptors() {
 		"Flow-cache hits refused because the backing session row was replaced by another incarnation since the entry was seeded; the replaced subset of the post_hit_session_dead_no_record eviction arm (#19173).",
 		nil, nil,
 	)
+	c.userspaceSyncedPromotionDeferredPermit = prometheus.NewDesc(
+		"xpf_userspace_synced_promotion_deferred_permit_total",
+		"Synced-session promotion attempts deferred because the non-blocking tuple-gate install permit was refused (import/delete lease, sibling install/publish permit, full gate shard, or map-wide clear fence) (#19149).",
+		nil, nil,
+	)
 }

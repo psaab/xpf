@@ -698,6 +698,14 @@ type ProcessStatus struct {
 	// xpf_userspace_flow_cache_replaced_evictions_total. Decodes to 0 for an
 	// older helper that does not send the key.
 	FlowCacheReplacedEvictions uint64 `json:"flow_cache_replaced_evictions,omitempty"`
+	// #19149: synced-session promotion attempts deferred because the
+	// non-blocking tuple-gate install permit was refused (import/delete
+	// lease, sibling install/publish permit, full gate shard, or map-wide
+	// clear fence). The packet forwards on the synced hit, the row stays
+	// promotable, and the next resolved owner hit retries. Surfaced as
+	// xpf_userspace_synced_promotion_deferred_permit_total. Decodes to 0
+	// for an older helper that does not send the key.
+	SyncedPromotionDeferredPermit uint64 `json:"synced_promotion_deferred_permit,omitempty"`
 
 	// #9900 F-092: TX completions reaped beyond outstanding_tx (kernel
 	// over-delivery, including completions drained at gauge 0). Surfaced as

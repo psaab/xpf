@@ -3640,3 +3640,362 @@ fn proven_current_promotion_keeps_worker_fields_v4_18552() {
 fn proven_current_promotion_keeps_worker_fields_v6_18552() {
     assert_proven_current_promotion_keeps_worker_fields(true);
 }
+
+// ---------------------------------------------------------------------------
+// #19149: count synced-promotion deferrals on install-permit refusal.
+// ---------------------------------------------------------------------------
+
+fn promote_deferred_this_thread_19149() -> u64 {
+    crate::afxdp::session_glue::SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD.with(|c| c.get())
+}
+
+fn assert_promotion_deferred_counter_on_import_lease_19149(v6: bool) {
+    let mut fx = seeded_fixture(v6);
+    let key = fx.key();
+    let row = fx.original.clone();
+    let forwarding = fx.coordinator.forwarding.clone();
+
+    let lease = global_tuple_gate()
+        .acquire_lease([key.clone(), fx.local_reply()])
+        .expect("premise: an idle tuple leases");
+
+    let thread_before = promote_deferred_this_thread_19149();
+    let global_before = crate::afxdp::session_glue::synced_promotion_deferred_permit();
+    let coord_before = fx.coordinator.synced_promotion_deferred_permit_total();
+
+    let deferred = fx.promote_row_on_hit(&row, &forwarding);
+    let thread_after_defer = promote_deferred_this_thread_19149();
+    let global_after_defer = crate::afxdp::session_glue::synced_promotion_deferred_permit();
+    let coord_after_defer = fx.coordinator.synced_promotion_deferred_permit_total();
+
+    assert_legs(
+        &format!("import lease deferral counter (v6={v6})"),
+        &[
+            (
+                deferred.seed_suppressed,
+                "deferred hit must suppress flow-cache seed so the next resolved hit retries",
+            ),
+            (
+                fx.worker_origin(&key)
+                    .is_some_and(|(_, origin)| origin.is_promotable_synced()),
+                "deferred hit must keep worker row promotable",
+            ),
+            (
+                fx.shared(&key).map(|entry| entry.origin) == Some(SessionOrigin::SyncImport),
+                "deferred hit must leave shared row peer-synced",
+            ),
+            (
+                fx.conntrack_peer_synced() == Some(true),
+                "deferred hit must keep conntrack peer-synced origin bit set",
+            ),
+            (
+                thread_after_defer - thread_before == 1,
+                "permit refusal must increment the deferral counter by exactly 1",
+            ),
+            (
+                global_after_defer > global_before,
+                "process-global SYNCED_PROMOTION_DEFERRED_PERMIT must advance",
+            ),
+            (
+                coord_after_defer > coord_before,
+                "Coordinator::synced_promotion_deferred_permit_total must expose the increment",
+            ),
+        ],
+    );
+
+    drop(lease);
+
+    let promoted = fx.promote_row_on_hit(&row, &forwarding);
+    let thread_after_retry = promote_deferred_this_thread_19149();
+    assert_legs(
+        &format!("retry after lease release (v6={v6})"),
+        &[
+            (
+                !promoted.seed_suppressed,
+                "uncontended retry must not suppress flow-cache seed",
+            ),
+            (
+                fx.worker_origin(&key) == Some((snat(v6, LOCAL_PORT), SessionOrigin::SharedPromote)),
+                "uncontended retry must promote worker row",
+            ),
+            (
+                fx.shared(&key).map(|entry| entry.origin) == Some(SessionOrigin::SharedPromote),
+                "uncontended retry must publish SharedPromote to shared",
+            ),
+            (
+                fx.conntrack_peer_synced() == Some(false),
+                "uncontended retry must clear conntrack peer-synced origin bit",
+            ),
+            (
+                thread_after_retry == thread_after_defer,
+                "successful retry must NOT increment the deferral counter",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn promotion_deferred_counter_counts_import_lease_and_not_retry_v4_19149() {
+    assert_promotion_deferred_counter_on_import_lease_19149(false);
+}
+
+#[test]
+fn promotion_deferred_counter_counts_import_lease_and_not_retry_v6_19149() {
+    assert_promotion_deferred_counter_on_import_lease_19149(true);
+}
+
+fn assert_promotion_deferred_counter_on_sibling_permit_19149(v6: bool) {
+    let mut fx = seeded_fixture(v6);
+    let key = fx.key();
+    let row = fx.original.clone();
+    let forwarding = fx.coordinator.forwarding.clone();
+
+    let sibling_permit = global_tuple_gate()
+        .try_acquire_installs([key.clone()])
+        .expect("premise: sibling worker holds install permit on forward key");
+
+    let thread_before = promote_deferred_this_thread_19149();
+    let deferred = fx.promote_row_on_hit(&row, &forwarding);
+    let thread_after_defer = promote_deferred_this_thread_19149();
+
+    assert!(deferred.seed_suppressed, "v6={v6}: sibling permit refusal suppresses seed");
+    assert_eq!(
+        thread_after_defer - thread_before,
+        1,
+        "v6={v6}: sibling install permit refusal must increment deferral counter by 1"
+    );
+    assert_eq!(
+        fx.worker_origin(&key).map(|(_, origin)| origin),
+        Some(SessionOrigin::SyncImport),
+        "v6={v6}: row must stay promotable while sibling permit is held"
+    );
+
+    drop(sibling_permit);
+
+    let promoted = fx.promote_row_on_hit(&row, &forwarding);
+    assert!(!promoted.seed_suppressed, "v6={v6}: retry promotes cleanly");
+    assert_eq!(
+        fx.worker_origin(&key).map(|(_, origin)| origin),
+        Some(SessionOrigin::SharedPromote),
+        "v6={v6}: row promotes after sibling permit drops"
+    );
+    assert_eq!(
+        promote_deferred_this_thread_19149(),
+        thread_after_defer,
+        "v6={v6}: retry after sibling permit drops must not increment counter"
+    );
+}
+
+#[test]
+fn promotion_deferred_counter_counts_sibling_install_permit_v4_19149() {
+    assert_promotion_deferred_counter_on_sibling_permit_19149(false);
+}
+
+#[test]
+fn promotion_deferred_counter_counts_sibling_install_permit_v6_19149() {
+    assert_promotion_deferred_counter_on_sibling_permit_19149(true);
+}
+
+#[test]
+fn promotion_deferred_counter_counts_reply_lease_and_clear_fence_v4_19149() {
+    let mut fx = seeded_fixture(false);
+    let key = fx.key();
+    let row = fx.original.clone();
+    let forwarding = fx.coordinator.forwarding.clone();
+
+    // (a) Reply-only lease refuses promotion of the forward hit and counts +1.
+    let reply_lease = global_tuple_gate()
+        .acquire_lease([fx.local_reply()])
+        .expect("premise: reply tuple leases");
+    let before = promote_deferred_this_thread_19149();
+    let deferred_reply = fx.promote_row_on_hit(&row, &forwarding);
+    assert!(deferred_reply.seed_suppressed);
+    assert_eq!(
+        promote_deferred_this_thread_19149() - before,
+        1,
+        "reply-only lease refusal must increment deferral counter by 1"
+    );
+    drop(reply_lease);
+
+    // (b) Map-wide clear fence refuses promotion and counts +1.
+    let clear_fence = global_tuple_gate()
+        .begin_clear()
+        .expect("premise: clear fence acquires on idle per-thread gate");
+    let before_clear = promote_deferred_this_thread_19149();
+    let deferred_clear = fx.promote_row_on_hit(&row, &forwarding);
+    assert!(deferred_clear.seed_suppressed);
+    assert_eq!(
+        promote_deferred_this_thread_19149() - before_clear,
+        1,
+        "map-clear fence refusal must increment deferral counter by 1"
+    );
+    drop(clear_fence);
+
+    // (c) Uncontended retry after both clear promotes cleanly with +0.
+    let before_retry = promote_deferred_this_thread_19149();
+    let promoted = fx.promote_row_on_hit(&row, &forwarding);
+    assert!(!promoted.seed_suppressed);
+    assert_eq!(
+        fx.worker_origin(&key).map(|(_, origin)| origin),
+        Some(SessionOrigin::SharedPromote)
+    );
+    assert_eq!(
+        promote_deferred_this_thread_19149(),
+        before_retry,
+        "uncontended retry must not increment deferral counter"
+    );
+}
+
+#[test]
+fn promotion_deferred_counter_ignores_non_permit_outcomes_v4_19149() {
+    // 1. Uncontended normal promotion -> +0.
+    let mut fx = seeded_fixture(false);
+    let row = fx.original.clone();
+    let forwarding = fx.coordinator.forwarding.clone();
+    let before = promote_deferred_this_thread_19149();
+    let _ = fx.promote_row_on_hit(&row, &forwarding);
+    assert_eq!(
+        fx.worker_origin(&fx.key()).map(|(_, origin)| origin),
+        Some(SessionOrigin::SharedPromote)
+    );
+    assert_eq!(
+        promote_deferred_this_thread_19149(),
+        before,
+        "normal promotion must not increment deferral counter"
+    );
+
+    // 2. Non-promotable origin (`Local`) and non-`ForwardCandidate` disposition -> +0.
+    let mut fx_not_attempted = seeded_fixture(false);
+    let mut local_decision = fx_not_attempted.original.decision;
+    local_decision.resolution.disposition = ForwardingDisposition::LocalDelivery;
+    let now_ns = monotonic_nanos();
+    let siblings = vec![Arc::clone(&fx_not_attempted.sibling)];
+    let shared_refs = SharedSessionRefs {
+        sessions: &fx_not_attempted.coordinator.sessions.synced,
+        nat_sessions: &fx_not_attempted.coordinator.sessions.nat,
+        forward_wire_sessions: &fx_not_attempted.coordinator.sessions.forward_wire,
+        owner_rg_indexes: &fx_not_attempted.coordinator.sessions.owner_rg_indexes,
+        peer_worker_commands: &siblings,
+        worker_commands_by_id: empty_worker_commands_by_id(),
+        conntrack: ConntrackFds {
+            v4: CONNTRACK_TEST_MAP_FD,
+            v6: CONNTRACK_TEST_MAP_FD,
+        },
+        tick: Tick::from_ns(now_ns),
+    };
+    // Even while holding a lease, non-promotable / non-ForwardCandidate / Foreign
+    // hits exit before touching the gate and must NOT count as permit deferrals.
+    let na_key = fx_not_attempted.key();
+    let na_reply = fx_not_attempted.local_reply();
+    let na_decision = fx_not_attempted.original.decision;
+    let na_metadata = fx_not_attempted.original.metadata.clone();
+    let lease = global_tuple_gate()
+        .acquire_lease([na_key.clone(), na_reply])
+        .expect("premise: lease acquires");
+    let before_non_promotable = promote_deferred_this_thread_19149();
+    let _ = crate::afxdp::session_glue::maybe_promote_synced_session(
+        &mut fx_not_attempted.worker_sessions,
+        SteeringMap::unshared_for_test(RECORDER_ONLY_MAP_FD),
+        shared_refs,
+        &forwarding,
+        &na_key,
+        na_decision,
+        na_metadata.clone(),
+        SessionOrigin::ForwardFlow,
+        false,
+        PROTO_TCP,
+        0x10,
+        SessionHitVerdict::Owner,
+    );
+    let _ = crate::afxdp::session_glue::maybe_promote_synced_session(
+        &mut fx_not_attempted.worker_sessions,
+        SteeringMap::unshared_for_test(RECORDER_ONLY_MAP_FD),
+        shared_refs,
+        &forwarding,
+        &na_key,
+        local_decision,
+        na_metadata.clone(),
+        SessionOrigin::SyncImport,
+        false,
+        PROTO_TCP,
+        0x10,
+        SessionHitVerdict::Owner,
+    );
+    let _ = crate::afxdp::session_glue::maybe_promote_synced_session(
+        &mut fx_not_attempted.worker_sessions,
+        SteeringMap::unshared_for_test(RECORDER_ONLY_MAP_FD),
+        shared_refs,
+        &forwarding,
+        &na_key,
+        na_decision,
+        na_metadata,
+        SessionOrigin::SyncImport,
+        false,
+        PROTO_TCP,
+        0x10,
+        SessionHitVerdict::Foreign,
+    );
+    assert_eq!(
+        promote_deferred_this_thread_19149(),
+        before_non_promotable,
+        "non-promotable origin, non-ForwardCandidate disposition, and Foreign verdict must not increment deferral counter"
+    );
+    drop(lease);
+
+    // 3. Stale-replay fenced (`StaleReplayFenced`) -> +0.
+    let mut fx_stale = seeded_fixture(false);
+    let mut zones_vanished = fx_stale.coordinator.forwarding.clone();
+    zones_vanished.zone_set_validated = true;
+    zones_vanished.zone_id_to_name.clear();
+    zones_vanished
+        .zone_id_to_name
+        .insert(fx_stale.original.metadata.ingress_zone, "lan".to_string());
+    let before_stale = promote_deferred_this_thread_19149();
+    let _ = fx_stale.promote_row_on_hit(&fx_stale.original.clone(), &zones_vanished);
+    assert_eq!(
+        promote_deferred_this_thread_19149(),
+        before_stale,
+        "stale-replay fence must not increment permit-deferral counter"
+    );
+
+    // 4. Shared absent (`NotCurrent(SharedAbsent)`) -> +0.
+    let mut fx_absent = seeded_fixture(false);
+    fx_absent
+        .coordinator
+        .sessions
+        .synced
+        .lock()
+        .expect("shared lock")
+        .remove(&fx_absent.key());
+    let before_absent = promote_deferred_this_thread_19149();
+    let _ = fx_absent.promote_row_on_hit(&fx_absent.original.clone(), &forwarding);
+    assert_eq!(
+        promote_deferred_this_thread_19149(),
+        before_absent,
+        "NotCurrent(SharedAbsent) must not increment permit-deferral counter"
+    );
+
+    // 5. Flip declined (worker row already promoted to Local) -> +0.
+    let mut fx_declined = seeded_fixture(false);
+    let declined_key = fx_declined.key();
+    let declined_row = fx_declined.original.clone();
+    assert!(fx_declined.worker_sessions.promote_synced_with_origin(
+        crate::session::SessionUpdate {
+            key: &declined_key,
+            decision: declined_row.decision,
+            metadata: declined_row.metadata.clone(),
+            origin: SessionOrigin::SharedPromote,
+            now_ns,
+            protocol: PROTO_TCP,
+            tcp_flags: 0x10,
+            ack: None,
+        }
+    ));
+    let before_declined = promote_deferred_this_thread_19149();
+    let _ = fx_declined.promote_row_on_hit(&declined_row, &forwarding);
+    assert_eq!(
+        promote_deferred_this_thread_19149(),
+        before_declined,
+        "FlipDeclined must not increment permit-deferral counter"
+    );
+}

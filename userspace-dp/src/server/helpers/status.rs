@@ -329,6 +329,9 @@ pub(crate) fn project_status(state: &mut ServerState) {
     // #19173: replaced-row flow-cache refusals (process-global, cold).
     state.status.flow_cache_replaced_evictions =
         state.afxdp.flow_cache_replaced_evictions_total();
+    // #19149: synced-promotion deferrals on install-permit refusal (process-global, cold).
+    state.status.synced_promotion_deferred_permit =
+        state.afxdp.synced_promotion_deferred_permit_total();
     // #9900 F-091/F-092: TX completion skew (over-delivery), invalid
     // completions dropped, duplicate completions dropped, and invalid fill
     // offsets dropped. All four are kernel-fault signals: zero in a healthy

@@ -79,6 +79,8 @@ func (c *xpfCollector) emitUserspaceStatus13280(ch chan<- prometheus.Metric, sta
 		prometheus.CounterValue, float64(status.MaterializeDivergenceDrops))
 	c.emitConstMetric(ch, c.userspaceFlowCacheReplacedEvictions,
 		prometheus.CounterValue, float64(status.FlowCacheReplacedEvictions))
+	c.emitConstMetric(ch, c.userspaceSyncedPromotionDeferredPermit,
+		prometheus.CounterValue, float64(status.SyncedPromotionDeferredPermit))
 	if status.S5Reinject != nil {
 		c.emitConstMetric(ch, c.userspaceS5Reinject, prometheus.CounterValue,
 			float64(status.S5Reinject.Reinjected))

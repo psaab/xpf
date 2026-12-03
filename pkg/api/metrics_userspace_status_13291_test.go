@@ -31,11 +31,11 @@ func TestUserspaceHASplitBrainCountersEmit13291(t *testing.T) {
 	// HATransitionStaleSkipped labels + 7 WG-uncovered outcomes + 1 WG
 	// queue-poison counter + #18281 (668ab4cdc4) TupleGate poison (+1)
 	// + #19153 materialize divergence drops (+1) + #19173 flow-cache
-	// replaced evictions (+1) = 34. The 30 -> 32 delta is one series each
-	// from #17144 and #18281; #17144's series is already included in the
-	// 15-single subtotal.
-	if len(got) != 34 {
-		t.Fatalf("emitted %d metrics, want 34 (including WG uncovered, three HA split-brain counters, and #16561, #17144, #18281, #19153, and #19173 status series)", len(got))
+	// replaced evictions (+1) + #19149 synced-promotion deferred permit (+1)
+	// = 35. The 30 -> 32 delta is one series each from #17144 and #18281;
+	// #17144's series is already included in the 15-single subtotal.
+	if len(got) != 35 {
+		t.Fatalf("emitted %d metrics, want 35 (including WG uncovered, three HA split-brain counters, and #16561, #17144, #18281, #19153, #19173, and #19149 status series)", len(got))
 	}
 	for _, tc := range []struct {
 		desc  *prometheus.Desc

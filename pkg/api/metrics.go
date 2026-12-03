@@ -751,6 +751,8 @@ type xpfCollector struct {
 	userspaceMaterializeDivergenceDrops *prometheus.Desc
 	// #19173: replaced-row flow-cache refusals.
 	userspaceFlowCacheReplacedEvictions *prometheus.Desc
+	// #19149: synced-promotion deferrals on install-permit refusal.
+	userspaceSyncedPromotionDeferredPermit *prometheus.Desc
 	// #13300: userspace maps-sync failure and watchdog telemetry.
 	userspaceRSTSuppressionDegraded  *prometheus.Desc
 	userspaceRSTSuppressionFailures  *prometheus.Desc
