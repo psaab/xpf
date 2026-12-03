@@ -155,12 +155,12 @@ tail -c +"$((off + 1))" "$json" |
 		foreach (inputs, {"_eof": true}) as $ev (
 			{buf: {}, pkg: {}, emit: []};
 			if $ev._eof then
-				{buf: {}, pkg: {}, emit: (. as $s | .buf | to_entries | map(select(.value != "") | .key + "\t" + (if $s.pkg[.key] then "P" else "T" end) + "\t" + .value))}
-			elif $ev.Output == null then
+				{buf: {}, pkg: {}, emit: (. as $s | .buf | to_entries | map(select(.value != null and .value != "") | .key + "\t" + (if $s.pkg[.key] then "P" else "T" end) + "\t" + .value))}
+			elif ($ev.Output == null or $ev.Output == "") then
 				.emit = []
 			else
 				($ev.Package // "") as $p |
-				($ev.Test == null) as $isP |
+				($ev.Test == null or $ev.Test == "") as $isP |
 				(.buf[$p] // "") as $prev |
 				(if $prev == "" then $isP else ((.pkg[$p] // false) or $isP) end) as $prevIsP |
 				($ev.Output | split("\n")) as $parts |

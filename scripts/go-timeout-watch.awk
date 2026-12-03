@@ -53,16 +53,19 @@
 # of the results cannot see a test that never reported.
 #
 # Which banner depends on whether a summary-like PASS/FAIL line was seen
-# since the most recent test heading (`=== RUN`/`CONT`/`PAUSE`) in this
-# package (#19070, #19092):
+# since the most recent test heading (`=== RUN`/`CONT`/`PAUSE`/`NAME <test>`)
+# in this package (#19070, #19092):
 #   - When SCOPED=1 (`go test -json`), test-scoped output (scope T, i.e.
-#     events carrying `.Test`) never sets `after_summary`: Go's test2json
-#     uses ^V framing so a real testing.M `PASS`/`FAIL` summary is always
-#     package-scoped (scope P), while a test printing a bare `PASS` stays
-#     scope T.
-#   - A `=== RUN`/`CONT`/`PAUSE` heading always clears `after_summary` and
-#     is never treated as a summary (so `=== RUN   TestFAIL` followed by
-#     `signal: killed` is TRUNCATED, never falsely blamed on a summary, #19092).
+#     events carrying a non-empty `.Test`) never sets `after_summary`: Go's
+#     test2json uses ^V framing so a real testing.M `PASS`/`FAIL` summary is
+#     always package-scoped (scope P), while a test printing a bare `PASS`
+#     stays scope T.
+#   - A `=== RUN`/`CONT`/`PAUSE` or non-empty `=== NAME <test>` heading always
+#     clears `after_summary`, and no `=== ...` testing framing line (`ATTR`,
+#     `ARTIFACTS`, bare `=== NAME  `, etc.) is ever treated as a summary (so
+#     `=== RUN   TestFAIL` or `=== NAME  TestFAIL` followed by `signal: killed`
+#     is TRUNCATED, while a bare `=== NAME  ` package reset preserves prior
+#     summary state, #19092).
 #   - With no prior summary-like line (`after_summary == 0`), a line ending
 #     in `signal: <name>` immediately before `FAIL<TAB><pkg>` gets TRUNCATED
 #     (diagnostic wording qualified as an inference, not proof).
@@ -74,8 +77,11 @@
 #     that text, so it gets SIGNAL-AMBIGUOUS (never false TRUNCATED, and never
 #     silently hidden). Non-verbose text mode shares the same shape for a
 #     forwarded `PASS` or second `m.Run()` death and therefore also reports
-#     SIGNAL-AMBIGUOUS (documented text-only limit; `-v` and `-json` retain
-#     TRUNCATED).
+#     SIGNAL-AMBIGUOUS (documented text-only limit: `-json` retains TRUNCATED
+#     for both via test-vs-package scoping and headings, whereas `-v` text mode
+#     retains TRUNCATED only when a test heading intervenes, e.g. a second
+#     `m.Run()` or a later test, not a death inside the same test that printed
+#     bare `PASS`).
 function hit(k, s) { if (!pending[k]) shape[k] = s; pending[k] = 1 }
 function record(k, name) {
 	if (!(name in named)) { named[name] = 1; order[++n] = name; why[name] = shape[k] }
@@ -116,11 +122,11 @@ function record(k, name) {
 		sigline[k] = substr(line, RSTART + 8)
 		sigafter[k] = (after_summary[k] ? 1 : 0)
 	}
-	if (line ~ /^=== (RUN|CONT|PAUSE)[ \t]/) {
+	if (line ~ /^=== (RUN|CONT|PAUSE)[ \t]/ || line ~ /^=== NAME[ \t]+[^ \t]/) {
 		after_summary[k] = 0
 	} else if (line ~ /^(FAIL|ok)[ \t]+[^ \t]/) {
 		after_summary[k] = 0
-	} else if (scope != "T" && line !~ /^--- (PASS|FAIL|SKIP): / && line ~ /(PASS|FAIL)$/) {
+	} else if (scope != "T" && line !~ /^=== / && line !~ /^--- (PASS|FAIL|SKIP): / && line ~ /(PASS|FAIL)$/) {
 		after_summary[k] = 1
 	}
 	# Alarm shapes A and B share the dump sequence; only A has the running-test

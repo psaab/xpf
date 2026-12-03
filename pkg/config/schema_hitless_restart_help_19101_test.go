@@ -49,6 +49,9 @@ func TestHitlessRestartHelpTextAccurate19101(t *testing.T) {
 	for _, required := range []string{
 		"bpf",
 		"helper",
+		"stops",
+		"pauses",
+		"resign",
 		"fail-closed",
 	} {
 		if !strings.Contains(lower, required) {
