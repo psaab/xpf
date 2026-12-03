@@ -103,9 +103,21 @@ else
 fi
 check_file /usr/local/bin/apt 755 "$2" && echo "SHIM_apt_OK=1" || echo "SHIM_apt_OK=0"
 check_file /usr/local/bin/apt-get 755 "$3" && echo "SHIM_apt_get_OK=1" || echo "SHIM_apt_get_OK=0"
-check_file /usr/local/bin/systemctl 755 "$4" && echo "SHIM_systemctl_OK=1" || echo "SHIM_systemctl_OK=0"
+if check_file /usr/local/bin/systemctl 755 "$4"; then
+	s_systemctl_ok=1
+	echo "SHIM_systemctl_OK=1"
+else
+	s_systemctl_ok=0
+	echo "SHIM_systemctl_OK=0"
+fi
 check_file /usr/local/bin/dpkg 755 "$5" && echo "SHIM_dpkg_OK=1" || echo "SHIM_dpkg_OK=0"
-check_file /usr/local/bin/refuse-host-tool 755 "$6" && echo "SHIM_refuse_host_tool_OK=1" || echo "SHIM_refuse_host_tool_OK=0"
+if check_file /usr/local/bin/refuse-host-tool 755 "$6"; then
+	s_refuse_ok=1
+	echo "SHIM_refuse_host_tool_OK=1"
+else
+	s_refuse_ok=0
+	echo "SHIM_refuse_host_tool_OK=0"
+fi
 check_file /usr/local/sbin/xpf-testguard-mark-vm.sh 755 "$7" && echo "HELPER_OK=1" || echo "HELPER_OK=0"
 check_file /etc/systemd/system/xpf-testguard-boot-proof.service 644 "$8" && echo "UNIT_FILE_OK=1" || echo "UNIT_FILE_OK=0"
 proof=/run/xpf-testguard-vm-boot-id
@@ -113,7 +125,9 @@ owner_mode=$(stat -c "%u %a" "$proof" 2>/dev/null || true)
 expected=$(cat "$proof" 2>/dev/null || true)
 if [ -f "$proof" ] && [ ! -L "$proof" ] && [ "$owner_mode" = "0 444" ] && [ "$expected" = "$1" ]; then
 	echo "MARKER_OK=1"
-	if out=$(systemctl show -p LoadState -p UnitFileState -p NeedDaemonReload xpf-testguard-boot-proof.service 2>/dev/null) && [ -n "$out" ]; then
+	if [ "$s_systemctl_ok" = 1 ] && [ "$s_refuse_ok" = 1 ] \
+		&& out=$(systemctl show -p LoadState -p UnitFileState -p NeedDaemonReload xpf-testguard-boot-proof.service 2>/dev/null) \
+		&& [ -n "$out" ]; then
 		echo "UNIT_QUERY_OK=1"
 		printf "%s\n" "$out"
 	else
@@ -167,15 +181,21 @@ fi
 		return 0
 	fi
 
-	local -a missing_shims=()
-	[[ "$shim_apt_ok" == 1 ]] || missing_shims+=(apt)
-	[[ "$shim_apt_get_ok" == 1 ]] || missing_shims+=(apt-get)
-	[[ "$shim_systemctl_ok" == 1 ]] || missing_shims+=(systemctl)
-	[[ "$shim_dpkg_ok" == 1 ]] || missing_shims+=(dpkg)
-	[[ "$shim_refuse_ok" == 1 ]] || missing_shims+=(refuse-host-tool)
+	local -a missing_shims=() rm_paths=()
+	[[ "$shim_apt_ok" == 1 ]] || { missing_shims+=(apt); rm_paths+=(/usr/local/bin/apt); }
+	[[ "$shim_apt_get_ok" == 1 ]] || { missing_shims+=(apt-get); rm_paths+=(/usr/local/bin/apt-get); }
+	[[ "$shim_systemctl_ok" == 1 ]] || { missing_shims+=(systemctl); rm_paths+=(/usr/local/bin/systemctl); }
+	[[ "$shim_dpkg_ok" == 1 ]] || { missing_shims+=(dpkg); rm_paths+=(/usr/local/bin/dpkg); }
+	[[ "$shim_refuse_ok" == 1 ]] || { missing_shims+=(refuse-host-tool); rm_paths+=(/usr/local/bin/refuse-host-tool); }
+	[[ "$helper_ok" == 1 ]] || rm_paths+=(/usr/local/sbin/xpf-testguard-mark-vm.sh)
+	[[ "$unit_file_ok" == 1 ]] || rm_paths+=(/etc/systemd/system/xpf-testguard-boot-proof.service)
 
-	if (( ${#missing_shims[@]} > 0 )) || [[ "$helper_ok" != 1 || "$unit_file_ok" != 1 ]]; then
+	if (( ${#rm_paths[@]} > 0 )); then
 		incus exec "$ref" -- mkdir -p /usr/local/bin /usr/local/sbin /etc/systemd/system || return 1
+		# Unlink before pushing: real `incus file push` follows symlinks rather
+		# than replacing them (so pushing over a symlink to /dev/null would leave
+		# the symlink in place).
+		incus exec "$ref" -- rm -f "${rm_paths[@]}" || return 1
 	fi
 	for tool in "${missing_shims[@]}"; do
 		incus file push "$shim_dir/$tool" "$ref/usr/local/bin/$tool" --mode 0755 || {
@@ -210,7 +230,10 @@ fi
 		return 0
 	fi
 
-	if [[ "$unit_query_ok" != 1 ]]; then
+	if [[ "$unit_query_ok" != 1 || "$shim_systemctl_ok" != 1 || "$shim_refuse_ok" != 1 ]]; then
+		_XPF_UNIT_LOAD_STATE=""
+		_XPF_UNIT_FILE_STATE=""
+		_XPF_UNIT_NEED_RELOAD=""
 		local unit_out=""
 		if unit_out=$(incus exec "$ref" -- systemctl show -p LoadState -p UnitFileState -p NeedDaemonReload xpf-testguard-boot-proof.service 2>/dev/null) \
 			&& [[ -n "$unit_out" ]]; then
@@ -237,7 +260,7 @@ xpf_mask_apt_daily_timers() {
 		for unit in apt-daily.timer apt-daily-upgrade.timer; do
 			systemctl stop "$unit" 2>/dev/null || true
 			systemctl disable "$unit" 2>/dev/null || true
-			systemctl mask "$unit" 2>/dev/null || true
+			systemctl mask "$unit" || exit 1
 		done
 	'
 }

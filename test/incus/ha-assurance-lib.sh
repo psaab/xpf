@@ -2271,7 +2271,7 @@ ha_udp_probe_survival_verdict() {
 # that Type=oneshot services report "activating" with rc=3 while running, and
 # Ubuntu's unattended-upgrades.service stays active while idle waiting for
 # shutdown, so we check the active upgrade process instead of that unit) AND
-# checks running processes via `ps -eo pid=,args=` for apt, apt-get, dpkg,
+# checks running processes via `ps -ww -eo pid=,args=` for apt, apt-get, dpkg,
 # unattended-upgrade, or apt.systemd.daily.
 #
 # Status 0: every named node is confirmed quiet (stdout and stderr empty).
@@ -2293,7 +2293,7 @@ for u in apt-daily.service apt-daily-upgrade.service; do
 	state=$(printf "%s\n" "$out" | head -n 1 | tr -d "\r")
 	printf "UNIT|%s|%s|%s\n" "$u" "$rc" "$state"
 done
-if procs=$(ps -eo pid=,args= 2>&1); then
+if procs=$(ps -ww -eo pid=,args= 2>&1); then
 	printf "PS_OK\n"
 	printf "%s\n" "$procs" | awk -v self="$$" '\''
 	function base(s) {

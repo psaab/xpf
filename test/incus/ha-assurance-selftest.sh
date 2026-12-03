@@ -3797,6 +3797,7 @@ STUB
 cat >"${APT_TMP}/bin/ps" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+[[ " $* " == *" -ww "* ]] || { echo "ps must pass -ww to avoid 80-col truncation: $*" >&2; exit 2; }
 node="${APT_MOCK_NODE:?}"
 if [[ "${APT_MOCK_MODE:?}" == "ps-fail" && "$node" == "tcp:fw1" ]]; then
 	echo "ps: /proc unavailable" >&2
