@@ -123,6 +123,18 @@ func ntpServerSchema9792() *schemaNode {
 	return refNTPServer.resolve()
 }
 
+func staticRouteSchema9792() *schemaNode {
+	return refStaticRoute.resolve()
+}
+
+func pkiCAProfileEnrollmentSchema9792() *schemaNode {
+	return refPKICAProfileEnrollment.resolve()
+}
+
+func pkiCAProfileRevocationCRLSchema9792() *schemaNode {
+	return refPKICAProfileRevocationCRL.resolve()
+}
+
 // expandResolvingRuns9792 expands a child only when it is unambiguously a
 // packed leaf run of `container`, and passes every other child through
 // untouched. It is used at every #9792 site.
@@ -251,4 +263,133 @@ func allDescendantsDeclared9792(n *Node, container *schemaNode) bool {
 		}
 	}
 	return true
+}
+
+// expandWireguardRuns19193 expands scalar-headed flat-set and packed runs
+// under `tunnel wireguard`, including runs whose continuation is the declared
+// `peer` container (#19193, restoring #13215 after #14681).
+//
+// #14681 tightened allDescendantsDeclared9792 globally to reject container and
+// wildcard descendants because readers such as compilePolicy call
+// expandResolvingRun9792 only for scalar leaves while reading containers
+// (`match`/`then`) from the unexpanded node — hoisting a container there left
+// nobody compiling it. parseTunnelWireguard compiles EVERY declared child
+// (`listen-port`, `private-key`, and `peer`) from the expanded slice (#13215),
+// so hoisting a declared `peer` tail out of a scalar leaf (`listen-port 51820
+// peer <key> allowed-ips ...`) preserves the authored peer on both strict and
+// lenient loads without relaxing the shared #14681 guard for policy or any
+// other #9792 caller.
+//
+// After hoisting, any childless `peer` leaf node carrying trailing top-level
+// `wireguard` keywords (`peer`, `listen-port`, `private-key`) past the peer's
+// pubkey argument is split into sibling nodes so multi-peer and post-peer
+// flat-set runs (`listen-port 51820 peer <k1> allowed-ips ... peer <k2> ...`
+// or `... private-key <kA>`) compile identically to separate `set` lines.
+func expandWireguardRuns19193(children []*Node, container *schemaNode) []*Node {
+	if container == nil || len(children) == 0 {
+		return children
+	}
+	out := make([]*Node, 0, len(children))
+	for _, c := range children {
+		if wireguardContainerTailRun19193(c, container) {
+			hoisted := hoistAndSplitRun8939([]*Node{c}, container)
+			out = append(out, splitWireguardPackedPeerRun19193(hoisted, container)...)
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func wireguardContainerTailRun19193(c *Node, container *schemaNode) bool {
+	if c == nil || len(c.Keys) == 0 {
+		return false
+	}
+	head := container.children[c.Keys[0]]
+	if head == nil || len(head.children) > 0 || head.wildcard != nil || head.multi {
+		return false
+	}
+	if len(c.Children) == 0 {
+		cont := 1 + head.args
+		return cont < len(c.Keys) && container.children[c.Keys[cont]] != nil
+	}
+	if head.args > 0 && len(c.Keys) < 2 {
+		return false
+	}
+	return allDescendantsDeclaredOrContainer19193(c, container)
+}
+
+func allDescendantsDeclaredOrContainer19193(n *Node, container *schemaNode) bool {
+	for _, ch := range n.Children {
+		if ch == nil || len(ch.Keys) == 0 {
+			return false
+		}
+		child := container.children[ch.Keys[0]]
+		if child == nil {
+			return false
+		}
+		// A declared container/wildcard child (e.g. `peer <pubkey>`) owns its
+		// own body; its children (`allowed-ips`, `endpoint`, ...) belong to
+		// `peer`, not to the enclosing `wireguard` schema. A `multi` child's
+		// children are its values (#2419).
+		if len(child.children) > 0 || child.wildcard != nil || child.multi {
+			continue
+		}
+		if !allDescendantsDeclaredOrContainer19193(ch, container) {
+			return false
+		}
+	}
+	return true
+}
+
+// splitWireguardPackedPeerRun19193 splits a hoisted childless `peer` leaf node
+// whose Keys carry additional top-level `wireguard` statements (`peer`,
+// `listen-port`, `private-key`) past the peer's pubkey slot (`Keys[2:]`).
+// None of `peer`'s body keywords (`allowed-ips`, `endpoint`,
+// `persistent-keepalive`, `preshared-key`) appear in `wireguard`'s schema, so
+// top-level boundaries are unambiguous; unknown tokens inside a peer stay
+// attached to that peer for downstream fail-closed handling.
+func splitWireguardPackedPeerRun19193(nodes []*Node, container *schemaNode) []*Node {
+	var out []*Node
+	for _, n := range nodes {
+		if n == nil || len(n.Children) > 0 || len(n.Keys) <= 2 || n.Keys[0] != "peer" {
+			out = append(out, n)
+			continue
+		}
+		cut := []int{0}
+		for i := 2; i < len(n.Keys); i++ {
+			sib := container.children[n.Keys[i]]
+			if sib == nil {
+				continue
+			}
+			cut = append(cut, i)
+			i += sib.args
+		}
+		if len(cut) == 1 {
+			out = append(out, n)
+			continue
+		}
+		for idx, start := range cut {
+			end := len(n.Keys)
+			if idx+1 < len(cut) {
+				end = cut[idx+1]
+			}
+			seg := &Node{
+				Keys:       append([]string(nil), n.Keys[start:end]...),
+				IsLeaf:     true,
+				Annotation: n.Annotation,
+				Inactive:   n.Inactive,
+				Line:       n.Line,
+				Column:     n.Column,
+			}
+			if len(n.KeysQuoted) == len(n.Keys) {
+				seg.setKeysQuoted(n.KeysQuoted[start:end])
+			}
+			if len(n.KeysBracketed) == len(n.Keys) {
+				seg.setKeysBracketed(n.KeysBracketed[start:end], n.BracketedClosed)
+			}
+			out = append(out, seg)
+		}
+	}
+	return out
 }

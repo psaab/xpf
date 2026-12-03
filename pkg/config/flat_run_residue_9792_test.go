@@ -39,6 +39,10 @@ func TestFlatRunResidueSchemasResolve9792(t *testing.T) {
 		{"preferred-route routing-instance route", preferredRouteSchema9792(true), []string{"next-hop", "preferred-metric"}},
 		{"system", systemSchema9792(), []string{"dataplane-type", "domain-name"}},
 		{"ntp server", ntpServerSchema9792(), []string{"key", "routing-instance"}},
+		{"static route", staticRouteSchema9792(), []string{"next-table", "preference"}},
+		{"routing-instances static route", resolveSchemaPath9235("routing-instances", "xpfname", "routing-options", "static", "route"), []string{"next-table", "preference"}},
+		{"pki ca-profile enrollment", pkiCAProfileEnrollmentSchema9792(), []string{"retry", "retry-interval", "url"}},
+		{"pki ca-profile revocation-check crl", pkiCAProfileRevocationCRLSchema9792(), []string{"refresh-interval", "url"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.got == nil {
@@ -187,4 +191,92 @@ func guardSchema9792() *schemaNode {
 		"named": {wildcard: &schemaNode{}},
 		"list":  {multi: true},
 	}}
+}
+
+// TestWireguardContainerTailRunGuard19193 pins the #19193 WireGuard-scoped
+// predicate and expansion: declared peer tails under scalar leaves expand
+// (including multi-peer and post-peer runs), while valueless scalar heads
+// (`listen-port { 51820; }`, `listen-port { peer keyB; }`), container heads
+// (`peer` carrying `listen-port`), and unknown tails stay untouched. The
+// shared #14681 guard (packedOrNestedLeafRun9792) remains strict for all other
+// containers.
+func TestWireguardContainerTailRunGuard19193(t *testing.T) {
+	leaf := func(keys ...string) *Node { return &Node{Keys: keys} }
+	with := func(n *Node, kids ...*Node) *Node { n.Children = kids; return n }
+	wg := tunnelWireguardSchema9792()
+	if wg == nil {
+		t.Fatal("PREMISE: tunnelWireguardSchema9792 returned nil")
+	}
+	for _, tc := range []struct {
+		name string
+		node *Node
+		want bool
+	}{
+		{"flat-set listen-port with nested peer tail",
+			with(leaf("listen-port", "51820"), leaf("peer", "keyB", "allowed-ips", "10.0.0.0/24")), true},
+		{"flat-set private-key with nested peer tail",
+			with(leaf("private-key", "keyA"), leaf("peer", "keyB", "allowed-ips", "10.0.0.0/24")), true},
+		{"braced nested peer block under listen-port",
+			with(leaf("listen-port", "51820"), with(leaf("peer", "keyB"), leaf("allowed-ips", "10.0.0.0/24"))), true},
+		{"braced packed listen-port with peer tail",
+			leaf("listen-port", "51820", "peer", "keyB", "allowed-ips", "10.0.0.0/24"), true},
+		{"braced scalar value listen-port { 51820; } stays untouched",
+			with(leaf("listen-port"), leaf("51820")), false},
+		// Mutant killer for `head.args > 0 && len(c.Keys) < 2`: the child is
+		// declared so only the missing-value check on the head can reject it.
+		{"valueless listen-port head with declared peer child stays untouched",
+			with(leaf("listen-port"), leaf("peer", "keyB")), false},
+		{"unknown nested tail under listen-port stays untouched",
+			with(leaf("listen-port", "51820"), leaf("bogus", "x")), false},
+		{"unknown packed tail under listen-port stays untouched",
+			leaf("listen-port", "51820", "bogus", "x"), false},
+		{"peer container head stays untouched",
+			with(leaf("peer", "keyB"), leaf("allowed-ips", "10.0.0.0/24")), false},
+		// Mutant killer for `len(head.children) > 0 || head.wildcard != nil`:
+		// the child is declared in wireguard so only the container-head arm
+		// can reject it.
+		{"peer container head with declared listen-port child stays untouched",
+			with(leaf("peer", "keyB"), leaf("listen-port", "51820")), false},
+		{"mixed declared peer + unknown sibling stays untouched",
+			with(leaf("listen-port", "51820"), leaf("peer", "keyB"), leaf("bogus", "x")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := wireguardContainerTailRun19193(tc.node, wg); got != tc.want {
+				t.Errorf("wireguardContainerTailRun19193 = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("expandWireguardRuns19193 output shapes", func(t *testing.T) {
+		// Multi-peer flat-set run splits into listen-port + two peer siblings.
+		multiPeer := expandWireguardRuns19193([]*Node{
+			with(leaf("listen-port", "51820"),
+				leaf("peer", "keyB", "allowed-ips", "10.0.0.0/24", "peer", "keyC", "allowed-ips", "10.0.1.0/24")),
+		}, wg)
+		if len(multiPeer) != 3 ||
+			strings.Join(multiPeer[0].Keys, " ") != "listen-port 51820" ||
+			strings.Join(multiPeer[1].Keys, " ") != "peer keyB allowed-ips 10.0.0.0/24" ||
+			strings.Join(multiPeer[2].Keys, " ") != "peer keyC allowed-ips 10.0.1.0/24" {
+			t.Fatalf("multi-peer expansion got %d nodes: %+v", len(multiPeer), multiPeer)
+		}
+
+		// Post-peer scalar (`listen-port -> peer -> private-key`) splits cleanly.
+		postPeer := expandWireguardRuns19193([]*Node{
+			with(leaf("listen-port", "51820"),
+				leaf("peer", "keyB", "allowed-ips", "10.0.0.0/24", "private-key", "keyA")),
+		}, wg)
+		if len(postPeer) != 3 ||
+			strings.Join(postPeer[0].Keys, " ") != "listen-port 51820" ||
+			strings.Join(postPeer[1].Keys, " ") != "peer keyB allowed-ips 10.0.0.0/24" ||
+			strings.Join(postPeer[2].Keys, " ") != "private-key keyA" {
+			t.Fatalf("post-peer expansion got %d nodes: %+v", len(postPeer), postPeer)
+		}
+
+		// Unknown tail stays completely unexpanded (single node with child).
+		orig := with(leaf("listen-port", "51820"), leaf("bogus", "x"))
+		untouched := expandWireguardRuns19193([]*Node{orig}, wg)
+		if len(untouched) != 1 || untouched[0] != orig || len(untouched[0].Children) != 1 {
+			t.Fatalf("unknown tail must stay untouched, got %+v", untouched)
+		}
+	})
 }

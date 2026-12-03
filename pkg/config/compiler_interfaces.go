@@ -1391,7 +1391,7 @@ func parseTunnelWireguard(tc *TunnelConfig, wgNode *Node) {
 	// both AST shapes via namedInstances and append one WgPeerConfig
 	// per instance (preserving config order — the snapshot builder
 	// sorts by pubkey for HA determinism).
-	expanded := expandResolvingRuns9792(wgNode.Children, tunnelWireguardSchema9792()) // #9792: expand a lenient-path packed run (#9235).
+	expanded := expandWireguardRuns19193(wgNode.Children, tunnelWireguardSchema9792()) // #9792/#13215/#19193: expand scalar and declared-peer flat/packed runs.
 	for _, prop := range expanded {
 		switch prop.Name() {
 		case "listen-port":

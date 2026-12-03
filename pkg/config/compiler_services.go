@@ -2629,7 +2629,7 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 	// readers below see the braced shape.
 	node = dhcpRelayExpandPacked16580(node)
 	for _, prop := range node.FindChildren("active-server-group") {
-		if prop != nil && len(prop.Children) == 0 {
+		if prop != nil && len(prop.Children) == 0 && len(prop.Keys) == 2 {
 			if v := nodeVal(prop); v != "" {
 				relay.ActiveServerGroup = v
 			}
@@ -2826,10 +2826,13 @@ func compileDHCPRelay(node *Node, fo *ForwardingOptionsConfig) error {
 }
 
 // dhcpRelayExpandPacked16580 expands a packed run that arrives as a
-// single child (or as the relay node's own tail beyond its first
-// statement) into the braced shape. Only runs whose head is a known
-// relay statement are expanded; anything else is returned unchanged
-// so unknown tokens stay exactly as authored for the gates.
+// single child, as a SetPath-nested chain under `active-server-group`
+// (`active-server-group G1 server-group G2 10.0.0.2`, #19200), or as
+// the relay node's own tail beyond its first statement into the braced
+// shape. Only runs whose head (and, when nested, every hoisted child)
+// is a known relay statement are expanded; anything else is returned
+// unchanged so malformed blocks and unknown tokens stay exactly as
+// authored for the gates.
 func dhcpRelayExpandPacked16580(node *Node) *Node {
 	if node == nil {
 		return node
@@ -2839,17 +2842,17 @@ func dhcpRelayExpandPacked16580(node *Node) *Node {
 			(len(expanded.Children) == 1 && len(node.Children) > 0) {
 			out := &Node{Keys: []string{"dhcp-relay"}}
 			out.Children = append(out.Children, expanded.Children...)
-			out.Children = append(out.Children, node.Children...)
+			for _, ch := range node.Children {
+				out.Children = append(out.Children, dhcpRelayExpandChild19200(ch)...)
+			}
 			return out
 		}
 	}
 	needs := false
 	for _, ch := range node.Children {
-		if ch != nil && len(ch.Children) == 0 && len(ch.Keys) > 2 {
-			switch ch.Keys[0] {
-			case "active-server-group", "server-group", "group":
-				needs = true
-			}
+		if dhcpRelayChildNeedsExpand19200(ch) {
+			needs = true
+			break
 		}
 	}
 	if !needs {
@@ -2857,16 +2860,130 @@ func dhcpRelayExpandPacked16580(node *Node) *Node {
 	}
 	out := &Node{Keys: append([]string(nil), node.Keys...)}
 	for _, ch := range node.Children {
-		if ch != nil && len(ch.Children) == 0 && len(ch.Keys) > 2 {
-			switch ch.Keys[0] {
-			case "active-server-group", "server-group", "group":
-				out.Children = append(out.Children, dhcpRelayV4PackedNode16580(ch, 0).Children...)
-				continue
-			}
-		}
-		out.Children = append(out.Children, ch)
+		out.Children = append(out.Children, dhcpRelayExpandChild19200(ch)...)
 	}
 	return out
+}
+
+func dhcpRelayKnownStmt19200(tok string) bool {
+	switch tok {
+	case "active-server-group", "server-group", "group":
+		return true
+	}
+	return false
+}
+
+// dhcpRelayPackedKeysValid19200 reports whether keys parses strictly into
+// known DHCPv4 relay statements with valid arities and ZERO unknown tokens
+// (no `default:` remainder in dhcpRelayV4PackedNode16580).
+func dhcpRelayPackedKeysValid19200(keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	for i := 0; i < len(keys); {
+		switch keys[i] {
+		case "active-server-group":
+			if i+1 >= len(keys) || dhcpRelayKnownStmt19200(keys[i+1]) {
+				return false
+			}
+			i += 2
+		case "server-group":
+			if i+1 >= len(keys) || dhcpRelayKnownStmt19200(keys[i+1]) {
+				return false
+			}
+			i += 2
+			for i < len(keys) && !dhcpRelayKnownStmt19200(keys[i]) {
+				i++
+			}
+		case "group":
+			if i+1 >= len(keys) || dhcpRelayKnownStmt19200(keys[i+1]) {
+				return false
+			}
+			i += 2
+			for i < len(keys) && keys[i] != "server-group" && keys[i] != "group" {
+				i++
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// dhcpRelayNestedRun19200 reports whether ch is a SetPath-nested flat-set run
+// headed by `active-server-group <name>` whose own Keys and every hoisted
+// descendant parse strictly as known relay statements (zero unknown tokens).
+// `server-group` heads are deliberately NOT hoisted here: a trailing
+// `active-server-group` on a flat `server-group <name> <ip> ...` line lands in
+// server-group's IP list and fails closed at #11693 rather than risking
+// splitting server address tokens.
+func dhcpRelayNestedRun19200(ch *Node) bool {
+	if ch == nil || len(ch.Keys) < 2 || len(ch.Children) == 0 || ch.Keys[0] != "active-server-group" {
+		return false
+	}
+	if !dhcpRelayPackedKeysValid19200(ch.Keys) {
+		return false
+	}
+	for _, grand := range ch.Children {
+		if grand == nil || len(grand.Keys) == 0 || !dhcpRelayKnownStmt19200(grand.Keys[0]) {
+			return false
+		}
+		if grand.Keys[0] == "active-server-group" {
+			if len(grand.Keys) < 2 || !dhcpRelayPackedKeysValid19200(grand.Keys) {
+				return false
+			}
+			if len(grand.Children) > 0 && !dhcpRelayNestedRun19200(grand) {
+				return false
+			}
+		} else if len(grand.Keys) > 2 && !dhcpRelayPackedKeysValid19200(grand.Keys) {
+			return false
+		}
+	}
+	return true
+}
+
+func dhcpRelayChildNeedsExpand19200(ch *Node) bool {
+	if ch == nil || len(ch.Keys) == 0 {
+		return false
+	}
+	if len(ch.Children) == 0 && len(ch.Keys) > 2 && dhcpRelayKnownStmt19200(ch.Keys[0]) {
+		return dhcpRelayPackedKeysValid19200(ch.Keys)
+	}
+	return dhcpRelayNestedRun19200(ch)
+}
+
+func dhcpRelayExpandChild19200(ch *Node) []*Node {
+	if ch == nil {
+		return nil
+	}
+	if len(ch.Keys) == 0 {
+		return []*Node{ch}
+	}
+	if len(ch.Children) == 0 && len(ch.Keys) > 2 && dhcpRelayKnownStmt19200(ch.Keys[0]) && dhcpRelayPackedKeysValid19200(ch.Keys) {
+		return dhcpRelayV4PackedNode16580(ch, 0).Children
+	}
+	if dhcpRelayNestedRun19200(ch) {
+		var out []*Node
+		if len(ch.Keys) > 2 {
+			out = append(out, dhcpRelayV4PackedNode16580(ch, 0).Children...)
+		} else {
+			head := &Node{
+				Keys:       append([]string(nil), ch.Keys...),
+				IsLeaf:     true,
+				Annotation: ch.Annotation,
+				Inactive:   ch.Inactive,
+				Line:       ch.Line,
+				Column:     ch.Column,
+			}
+			head.copyKeyProvenance(ch)
+			out = append(out, head)
+		}
+		for _, grand := range ch.Children {
+			out = append(out, dhcpRelayExpandChild19200(grand)...)
+		}
+		return out
+	}
+	return []*Node{ch}
 }
 
 // dhcpRelayV4PackedNode16580 turns a fully packed
@@ -2914,10 +3031,26 @@ func dhcpRelayV4PackedNode16580(src *Node, offset int) *Node {
 			relay.Children = append(relay.Children, n)
 		case "active-server-group":
 			if i+1 < len(keys) {
-				relay.Children = append(relay.Children, &Node{Keys: []string{tok, keys[i+1]}, IsLeaf: true})
+				n := &Node{
+					Keys:       []string{tok, keys[i+1]},
+					IsLeaf:     true,
+					Annotation: src.Annotation,
+					Inactive:   src.Inactive,
+					Line:       src.Line,
+					Column:     src.Column,
+				}
+				relay.Children = append(relay.Children, n)
 				i += 2
 			} else {
-				relay.Children = append(relay.Children, &Node{Keys: []string{tok}, IsLeaf: true})
+				n := &Node{
+					Keys:       []string{tok},
+					IsLeaf:     true,
+					Annotation: src.Annotation,
+					Inactive:   src.Inactive,
+					Line:       src.Line,
+					Column:     src.Column,
+				}
+				relay.Children = append(relay.Children, n)
 				i++
 			}
 		default:

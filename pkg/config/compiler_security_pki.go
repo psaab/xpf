@@ -24,7 +24,8 @@ func compilePKI(node *Node, sec *SecurityConfig) {
 			case "ca-identity":
 				prof.CAIDentity = nodeVal(c)
 			case "enrollment":
-				for _, e := range c.Children {
+				// #19200: expand lenient-path packed/nested leaf runs (`retry -> retry-interval`).
+				for _, e := range expandResolvingRuns9792(c.Children, pkiCAProfileEnrollmentSchema9792()) {
 					switch e.Name() {
 					case "url":
 						prof.EnrollmentURL = nodeVal(e)
@@ -43,7 +44,8 @@ func compilePKI(node *Node, sec *SecurityConfig) {
 					switch r.Name() {
 					case "crl":
 						prof.RevocationCheck = "crl"
-						for _, cr := range r.Children {
+						// #19200: expand lenient-path packed/nested leaf runs (`refresh-interval -> url`).
+						for _, cr := range expandResolvingRuns9792(r.Children, pkiCAProfileRevocationCRLSchema9792()) {
 							if cr.Name() == "url" {
 								prof.CRLURL = nodeVal(cr)
 							}

@@ -1043,7 +1043,10 @@ func compileStaticRoutes(staticNode *Node, existing []*StaticRoute) []*StaticRou
 		}
 
 		// Handle children (hierarchical syntax)
-		for _, prop := range routeInst.node.Children {
+		// #19200: expand a lenient-path packed or nested scalar leaf run
+		// (`next-table -> preference`, etc.) while leaving multi/container
+		// children (`next-hop`, `qualified-next-hop`) untouched.
+		for _, prop := range expandResolvingRuns9792(routeInst.node.Children, staticRouteSchema9792()) {
 			switch prop.Name() {
 			case "next-hop":
 				// #3872: `next-hop [ gw1 gw2 ]` is canonical Junos ECMP — the
