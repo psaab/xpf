@@ -348,6 +348,66 @@ func TestVRRPPackedUnknownChildStillRejected19198(t *testing.T) {
 			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24; } family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 virtual-address 2001:db8::1/64 10.0.61.3/24; } } } } }`,
 			wantToken: "10.0.61.3/24",
 		},
+		// Bracketed invalid/unknown/wrong-family/keyword-in-brackets controls:
+		// bracketed tokens must be validated symmetrically with bare tokens
+		// and fail closed instead of bypassing or escaping to the outer loop.
+		{
+			name:      "bracketed-first-pos-unknown-then-valid-vip",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address [ zzbogus 10.0.61.3/24 ]; } } } } }`,
+			wantToken: "zzbogus",
+		},
+		{
+			name:      "bracketed-second-pos-unknown",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address [ 10.0.61.1/24 zzbogus ]; } } } } }`,
+			wantToken: "zzbogus",
+		},
+		{
+			name:      "bracketed-second-pos-invalid-cidr",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address [ 10.0.61.1/24 10.0.61.3/33 ]; } } } } }`,
+			wantToken: "10.0.61.3/33",
+		},
+		{
+			name:      "bracketed-keyword-inside-vip-list",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address [ 10.0.61.1/24 priority 200 ] 10.0.61.3/24; } } } } }`,
+			wantToken: "priority",
+		},
+		{
+			name:      "bracketed-keyword-at-group-level",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 [ priority ] 200 virtual-address 10.0.61.1/24; } } } } }`,
+			wantToken: "priority",
+		},
+		{
+			name:      "bracketed-ipv4-in-virtual-inet6-address-dual-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24; } family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 virtual-inet6-address [ 2001:db8::1/64 10.0.61.3/24 ]; } } } } }`,
+			wantToken: "10.0.61.3/24",
+		},
+		// Enclosing family inet / family inet6 enforcement on both single-stack
+		// and dual-stack units, across both family AST shapes.
+		{
+			name:      "cross-family-v6-in-family-inet-single-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address 10.0.61.1/24 2001:db8::3/64; } } } } }`,
+			wantToken: "2001:db8::3/64",
+		},
+		{
+			name:      "cross-family-v6-in-family-inet-dual-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address 10.0.61.1/24 2001:db8::3/64; } } family inet6 { address 2001:db8::2/64; } } } }`,
+			wantToken: "2001:db8::3/64",
+		},
+		{
+			name:      "cross-family-v4-in-family-inet6-dual-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24; } family inet6 { address 2001:db8::2/64 { vrrp-group 1 virtual-address 2001:db8::1/64 10.0.61.3/24; } } } } }`,
+			wantToken: "10.0.61.3/24",
+		},
+		{
+			name:      "cross-family-v6-in-nested-family-inet-dual-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family { inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address 10.0.61.1/24 2001:db8::3/64; } } inet6 { address 2001:db8::2/64; } } } } }`,
+			wantToken: "2001:db8::3/64",
+		},
+		{
+			name:      "cross-family-v4-in-nested-family-inet6-dual-stack",
+			text:      `interfaces { ge-0/0/0 { unit 0 { family { inet { address 10.0.61.2/24; } inet6 { address 2001:db8::2/64 { vrrp-group 1 virtual-address 2001:db8::1/64 10.0.61.3/24; } } } } } }`,
+			wantToken: "10.0.61.3/24",
+		},
 	}
 
 	for _, tc := range unknownCells {
@@ -371,16 +431,66 @@ func TestVRRPPackedUnknownChildStillRejected19198(t *testing.T) {
 		})
 	}
 
-	// Cross-family second VIP in a packed bare run must still be rejected by
-	// the #3013 subnet containment gate (not silently accepted).
-	t.Run("cross-family-second-vip-rejected-by-subnet-gate", func(t *testing.T) {
-		text := `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address 10.0.61.1/24 2001:db8::3/64; } } } } }`
-		_, err := CompileConfig(parseHierText(t, text))
-		if err == nil {
-			t.Fatal("strict CompileConfig must reject cross-family second VIP")
-		}
-		if !strings.Contains(err.Error(), "2001:db8::3/64") || !strings.Contains(err.Error(), "family inet6 subnet") {
-			t.Fatalf("expected #3013 subnet error naming 2001:db8::3/64, got: %v", err)
-		}
-	})
+	// Valueless packed `virtual-address` / `virtual-inet6-address` (zero valid
+	// VIP values before a sibling keyword, apply-statement, or end-of-keys)
+	// must fail closed on strict compile and warn on lenient compile.
+	valuelessCells := []struct {
+		name     string
+		text     string
+		wantLeaf string
+	}{
+		{
+			name:     "valueless-virtual-address-before-priority",
+			text:     `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address priority 200 virtual-address 10.0.61.1/24; } } } } }`,
+			wantLeaf: "virtual-address",
+		},
+		{
+			name:     "valueless-virtual-address-before-no-preempt",
+			text:     `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address no-preempt virtual-address 10.0.61.1/24; } } } } }`,
+			wantLeaf: "virtual-address",
+		},
+		{
+			name:     "trailing-valueless-virtual-address",
+			text:     `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address 10.0.61.1/24 virtual-address; } } } } }`,
+			wantLeaf: "virtual-address",
+		},
+		{
+			name:     "valueless-virtual-inet6-address-before-priority",
+			text:     `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 virtual-inet6-address priority 200 virtual-inet6-address 2001:db8::1/64; } } } } }`,
+			wantLeaf: "virtual-inet6-address",
+		},
+		{
+			name:     "trailing-valueless-virtual-inet6-address",
+			text:     `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 virtual-inet6-address 2001:db8::1/64 virtual-inet6-address; } } } } }`,
+			wantLeaf: "virtual-inet6-address",
+		},
+		{
+			name:     "valueless-virtual-address-before-apply-groups",
+			text:     `groups { G { interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 priority 200; } } } } } } } interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 virtual-address 10.0.61.1/24 virtual-address apply-groups G; } } } } }`,
+			wantLeaf: "virtual-address",
+		},
+	}
+
+	for _, tc := range valuelessCells {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CompileConfig(parseHierText(t, tc.text))
+			if err == nil {
+				t.Fatalf("strict CompileConfig must reject valueless %q", tc.wantLeaf)
+			}
+			if !strings.Contains(err.Error(), tc.wantLeaf) ||
+				!strings.Contains(err.Error(), "missing value") ||
+				!strings.Contains(err.Error(), strictTail15046) {
+				t.Fatalf("unexpected strict error for valueless %q: %v", tc.wantLeaf, err)
+			}
+			lcfg, err := CompileConfigLenient(parseHierText(t, tc.text))
+			if err != nil {
+				t.Fatalf("lenient must boot: %v", err)
+			}
+			if !hasWarningContaining(lcfg.Warnings, tc.wantLeaf) ||
+				!hasWarningContaining(lcfg.Warnings, "missing value") ||
+				!hasWarningContaining(lcfg.Warnings, lenientTail15046) {
+				t.Fatalf("lenient must warn missing value for %q with #15046 lenient tail, got: %v", tc.wantLeaf, lcfg.Warnings)
+			}
+		})
+	}
 }
