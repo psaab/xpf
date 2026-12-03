@@ -5614,22 +5614,36 @@ ever adds a Keys read will miss this one.
 sub-statement "own" the rest of its packed line, including a token named
 `disable`. So `set security alg ftp allow-mismatch-ip-address disable`, one
 line with a bodiless flag first, committed clean and compiled `FTPDisable:
-false`: the ALG stayed **ENABLED** (dns and sip likewise). The inert
-statements now carry a value ARITY (`algInertFlags19190` /
-`algInertValued19190`):
+false`: the ALG stayed **ENABLED** (dns and sip likewise, including `sip
+bulk-call-mode disable`). The inert statements now carry a value ARITY
+(`algInertFlags19190` / `algInertValued19190`):
 - a bodiless flag owns no following token;
 - a valued statement owns exactly its value, and a literal `disable` is never
   that value (no Junos valued ALG statement takes it), so `doctoring disable`
   is a value-less doctoring followed by the class's disable;
-- every other inert statement (a container such as `traceoptions`, or one
-  whose Junos arity is not recorded) still owns the rest of its line and body.
+- every other inert statement (a container such as `traceoptions`, `sip
+  application-screen`, `sip distribution-ip`, or `sip dscp-rewrite`) and
+  Junos apply statements (`apply-groups`, `apply-groups-except`, `apply-macro`)
+  still own the rest of their line and children.
 
-So after a flag, or after a valued statement's value, `disable` is the class's
-and compiles exactly like the split spelling, in both the hierarchical and
-flat-set packed shapes. `traceoptions flag disable` remains a traceoptions
-body. Strict admission applies the same rule (`validateALGTokens19190`): a
-token after a bodiless flag that is not class-level is now an unknown keyword
-instead of a swallowed "body".
+One shared per-branch walker (`walkALGBody19190`) drives strict admission,
+disable detection, and inert advisory recording so the three cannot drift and
+sibling child branches under a shared flat-set head never bleed ownership into
+each other. After a flag, or after a valued statement's value, `disable` is
+the class's and compiles identically to the split spelling across hierarchical,
+mixed packed+braced, and flat-set shapes. `traceoptions flag disable` remains
+a traceoptions body, `apply-* disable` never disables the ALG or emits fake
+advisories, and strict admission rejects unknown tokens after a bodiless flag
+or valued argument instead of swallowing them as a "body".
+
+Named residuals:
+- `tftp` and `pptp` declare only `traceoptions` (a container). A flat-set
+  `traceoptions disable` has the exact tree shape of the braced
+  `traceoptions { disable; }` body pinned by #16814, so it keeps the body
+  reading and leaves the ALG enabled (only a split `disable` disables it).
+- `sip application-screen` (a container) owns the rest of its line and
+  children, so any inert statement packed after it on the same line is part of
+  its opaque body and does not emit a separate advisory.
 
 **One reader, not two (`tcpMSSOptionNodes`).** `tcp-mss` had two independent
 Children walks — the compiler's and the range validator's — which is precisely

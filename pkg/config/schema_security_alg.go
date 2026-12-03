@@ -11,8 +11,8 @@ package config
 // and left the ALG ENABLED.
 var algInertFlags19190 = map[string]bool{
 	"allow-mismatch-ip-address": true, "ftps-extension": true, "line-break-extension": true,
-	"oversize-message-drop": true, "enable-call-distribution": true, "hide-via-headers": true,
-	"retain-hold-resource": true,
+	"oversize-message-drop": true, "bulk-call-mode": true, "enable-call-distribution": true,
+	"hide-via-headers": true, "retain-hold-resource": true,
 }
 
 var algInertValued19190 = map[string]bool{
