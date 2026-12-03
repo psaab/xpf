@@ -266,14 +266,21 @@ func (m *Manager) pruneDelegatedFor(iface string, committed []DelegatedPrefix, n
 
 // Manager manages DHCP clients for multiple interfaces.
 type Manager struct {
-	mu              sync.Mutex
-	clients         map[clientKey]*dhcpClient
-	leases          map[clientKey]*Lease
-	delegatedPDs    map[string][]DelegatedPrefix // interface name -> delegated prefixes
-	duids           map[string]dhcpv6.DUID       // interface name -> cached DUID
-	duidTypes       map[string]string            // interface name -> "duid-ll" or "duid-llt"
-	v4opts          map[string]*DHCPv4Options    // interface name -> DHCPv4 options
-	v6opts          map[string]*DHCPv6Options    // interface name -> DHCPv6 options
+	mu           sync.Mutex
+	clients      map[clientKey]*dhcpClient
+	leases       map[clientKey]*Lease
+	delegatedPDs map[string][]DelegatedPrefix // interface name -> delegated prefixes
+	duids        map[string]dhcpv6.DUID       // interface name -> cached DUID
+	duidTypes    map[string]string            // interface name -> "duid-ll" or "duid-llt"
+	v4opts       map[string]*DHCPv4Options    // interface name -> DHCPv4 options
+	v6opts       map[string]*DHCPv6Options    // interface name -> DHCPv6 options
+	// adoptedV6RAOpts holds DHCPv6 RA/PD metadata (RAIface, PDSubLen,
+	// PinnedPrefixes) staged by AdoptPersistedLeases before Reconcile runs
+	// (#18989), so buildRAConfigs -> DelegatedPrefixesForRA/PinnedPrefixesForRA
+	// sees re-adopted IA_PD prefixes during the initial boot apply without
+	// overloading m.v6opts (which remains Reconcile/Start's desired-client
+	// membership signal). Cleared once Reconcile populates m.v6opts.
+	adoptedV6RAOpts map[string]*DHCPv6Options
 	onAddressChange func()
 	// onUnchangedLease is the debt-gated escape hatch for a content-identical
 	// successful renewal. Set before Start; copied under mu, invoked outside it
@@ -454,13 +461,24 @@ func (m *Manager) SetDHCPv6Options(ifaceName string, opts *DHCPv6Options) {
 	m.v6opts[ifaceName] = opts
 }
 
+// v6RAOptsLocked returns the DHCPv6 options used for RA/PD projection:
+// Reconcile's authoritative m.v6opts when populated, falling back to
+// AdoptPersistedLeases' pre-Reconcile staged options during startup apply
+// (#18989). Caller MUST hold m.mu.
+func (m *Manager) v6RAOptsLocked(ifaceName string) *DHCPv6Options {
+	if opts := m.v6opts[ifaceName]; opts != nil {
+		return opts
+	}
+	return m.adoptedV6RAOpts[ifaceName]
+}
+
 // PinnedPrefixesForRA returns the parsed pin set of the DHCPv6 client
 // on ifaceName (#12533), for the daemon to stamp onto the RA config of
 // that client's RA target. Nil when the client has no pins.
 func (m *Manager) PinnedPrefixesForRA(ifaceName string) []netip.Prefix {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	opts := m.v6opts[ifaceName]
+	opts := m.v6RAOptsLocked(ifaceName)
 	if opts == nil {
 		return nil
 	}
@@ -504,7 +522,7 @@ func (m *Manager) DelegatedPrefixesForRA() []PDRAMapping {
 	changed := m.pruneExpiredDelegatedLocked(now)
 	var result []PDRAMapping
 	for ifName, pds := range m.delegatedPDs {
-		opts := m.v6opts[ifName]
+		opts := m.v6RAOptsLocked(ifName)
 		if opts == nil || opts.RAIface == "" {
 			continue
 		}
@@ -528,25 +546,86 @@ func (m *Manager) DelegatedPrefixesForRA() []PDRAMapping {
 }
 
 // AdoptPersistedLeases re-adopts persisted unexpired leases for the
-// given specs (#16566), installing them into Leases() /
+// given specs (#16566, #18989), installing them into Leases() /
 // DelegatedPrefixesForRA() so the startup apply renders the DHCP
-// default/classless routes, DNS and PD-RA before any client starts.
-// Callers (the daemon) invoke it once at boot, before the first
-// applyConfig; Start re-checks per client as a backstop. Specs whose
-// persisted lease is expired or whose kernel address is gone are
-// skipped (and their state file removed).
+// default/classless routes, DNS, ipmon next-hops, and PD-RA before any
+// client starts. Callers (the daemon) invoke it in applyConfigLocked before
+// applyMgmtVRFRoutes; Start re-checks per client as a backstop.
+//
+// On every call (including after the one-shot adoption latch has fired),
+// AdoptPersistedLeases also prunes any orphan lease/PD entries that have no
+// running client in m.clients and are absent from specs — closing the case
+// where an earlier apply adopted a lease, aborted before Reconcile/Start,
+// and a subsequent commit removed DHCP from that interface.
 func (m *Manager) AdoptPersistedLeases(specs []ClientSpec) {
+	desired := make(map[clientKey]ClientSpec, len(specs))
+	for _, s := range specs {
+		desired[clientKey{iface: s.Iface, family: s.Family}] = s
+	}
+
 	m.mu.Lock()
+	pruned := m.pruneOrphanLeasesLocked(desired)
+	// Stage DHCPv6 RA/PD metadata for desired v6 specs that Reconcile has not
+	// yet populated into m.v6opts, so startup buildRAConfigs sees re-adopted
+	// IA_PD prefixes and pins before reconcileDHCPClients runs (#18989).
+	for key, s := range desired {
+		if key.family != AFInet6 {
+			continue
+		}
+		if _, hasLiveOpts := m.v6opts[key.iface]; hasLiveOpts {
+			delete(m.adoptedV6RAOpts, key.iface)
+			continue
+		}
+		if s.V6 != nil {
+			if m.adoptedV6RAOpts == nil {
+				m.adoptedV6RAOpts = make(map[string]*DHCPv6Options)
+			}
+			m.adoptedV6RAOpts[key.iface] = s.V6
+		} else {
+			delete(m.adoptedV6RAOpts, key.iface)
+		}
+	}
 	adopted := m.adoptedOnce
 	m.adoptedOnce = true
+	var candidates []clientKey
+	if !adopted {
+		for _, s := range specs {
+			key := clientKey{iface: s.Iface, family: s.Family}
+			if _, running := m.clients[key]; running {
+				continue
+			}
+			if m.leases[key] != nil {
+				continue
+			}
+			candidates = append(candidates, key)
+		}
+	}
 	m.mu.Unlock()
+
+	m.cleanupPrunedOrphans(pruned)
 	if adopted {
 		return
 	}
+
 	gwChanged := false
-	for _, s := range specs {
-		if lease, _ := m.adoptPersistedLease(clientKey{iface: s.Iface, family: s.Family}); lease != nil && lease.Gateway.IsValid() {
-			gwChanged = true
+	for _, key := range candidates {
+		lease, pds := m.loadVerifiedPersistedLease(key)
+		if lease == nil {
+			continue
+		}
+		m.mu.Lock()
+		installed := false
+		if _, running := m.clients[key]; !running {
+			installed = m.installAdoptedLeaseLocked(key, lease, pds)
+		}
+		m.mu.Unlock()
+		if installed {
+			slog.Info("DHCP: re-adopted persisted lease after restart",
+				"interface", key.iface, "family", key.family,
+				"address", lease.Address, "expires", lease.ExpiresAt())
+			if lease.Gateway.IsValid() {
+				gwChanged = true
+			}
 		}
 	}
 	if gwChanged {
@@ -647,48 +726,42 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 			"interface", ifaceName, "family", af)
 		return false
 	}
-	_, alreadyAdopted := m.leases[key]
-	m.mu.Unlock()
-
-	// #16566 / #18989: re-adopt a persisted unexpired lease before spawning the
-	// client if AdoptPersistedLeases did not already install it into m.leases.
-	// Adoption confirms the kernel still holds the address (the #15071 kernel
-	// lifetime may have expired it during the outage). Done OUTSIDE m.mu:
-	// adoption does file I/O and a netlink AddrList, and takes m.mu itself to
-	// install the lease. When Start itself is the path that adopts the lease
-	// (backstop when no pre-apply AdoptPersistedLeases ran for this key), the
-	// run loop enters the renewal cycle directly without calling commitLease,
-	// so notify onGatewayChange / scheduleRecompile below to install its
-	// management-VRF/FRR routes, DNS, and PD-RA immediately instead of waiting
-	// until T1.
-	var newlyAdopted *Lease
-	if !alreadyAdopted {
-		newlyAdopted, _ = m.adoptPersistedLease(key)
-	}
-
-	m.mu.Lock()
-	if _, exists := m.clients[key]; exists {
+	_, alreadyHasLease := m.leases[key]
+	var (
+		candLease    *Lease
+		candPDs      []DelegatedPrefix
+		newlyAdopted bool
+	)
+	if !alreadyHasLease {
 		m.mu.Unlock()
-		return true
-	}
-	desired = false
-	switch af {
-	case AFInet:
-		_, desired = m.v4opts[ifaceName]
-	case AFInet6:
-		_, desired = m.v6opts[ifaceName]
-	}
-	if !desired {
-		if newlyAdopted != nil {
-			delete(m.leases, key)
-			if af == AFInet6 {
-				delete(m.delegatedPDs, ifaceName)
-			}
+
+		// #16566 / #18989: load and kernel-verify any persisted unexpired
+		// lease outside m.mu (file I/O + netlink AddrList) WITHOUT mutating
+		// m.leases / m.delegatedPDs yet. Re-acquire m.mu once below to verify
+		// !exists && desired && m.leases[key] == nil and atomically install
+		// the lease alongside m.clients[key], eliminating lock-drop clobber
+		// and removed-key publication races.
+		candLease, candPDs = m.loadVerifiedPersistedLease(key)
+
+		m.mu.Lock()
+		if _, exists := m.clients[key]; exists {
+			m.mu.Unlock()
+			return true
 		}
-		m.mu.Unlock()
-		slog.Info("DHCP: start refused; client removed from config during adoption",
-			"interface", ifaceName, "family", af)
-		return false
+		desired = false
+		switch af {
+		case AFInet:
+			_, desired = m.v4opts[ifaceName]
+		case AFInet6:
+			_, desired = m.v6opts[ifaceName]
+		}
+		if !desired {
+			m.mu.Unlock()
+			slog.Info("DHCP: start refused; client removed from config during adoption",
+				"interface", ifaceName, "family", af)
+			return false
+		}
+		newlyAdopted = m.installAdoptedLeaseLocked(key, candLease, candPDs)
 	}
 
 	// Use an independent context so DHCP clients are decoupled from the
@@ -707,8 +780,16 @@ func (m *Manager) Start(ctx context.Context, ifaceName string, af AddressFamily)
 	runFn := m.runClientForTest
 	m.mu.Unlock()
 
-	if newlyAdopted != nil {
-		if newlyAdopted.Gateway.IsValid() {
+	if newlyAdopted {
+		slog.Info("DHCP: re-adopted persisted lease after restart",
+			"interface", key.iface, "family", key.family,
+			"address", candLease.Address, "expires", candLease.ExpiresAt())
+		// When Start itself is the path that adopts the lease (backstop when
+		// no pre-apply AdoptPersistedLeases ran for this key), runDHCPv4 /
+		// runDHCPv6 enters the T1 renewal cycle directly without calling
+		// commitLease, so notify onGatewayChange / scheduleRecompile now to
+		// install management-VRF/FRR routes, DNS, and PD-RA immediately.
+		if candLease.Gateway.IsValid() {
 			m.fireGatewayChange()
 		}
 		m.scheduleRecompile()
