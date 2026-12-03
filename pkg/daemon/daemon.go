@@ -593,6 +593,13 @@ type Daemon struct {
 	// Mutated only by route-overlay actuators and interface-link refreshes under
 	// applySem.
 	pendingFIBBump bool
+	// ipmonFRRFail19137 rate-limits repeated hard FRR reload failure WARNs
+	// while the ip-monitoring route overlay stays dirty (#19137). Mutated
+	// only inside actuateRouteOverlayLocked under applySem.
+	ipmonFRRFail19137 frr.ReloadFailLogEpisode19137
+	// ipmonNowFn optionally overrides time.Now for deterministic ip-monitoring
+	// failure-log rate-limit tests (#19137).
+	ipmonNowFn func() time.Time
 	// interfaceLinkSnapshotPending is the health signal for a failed RTNL
 	// snapshot refresh or its FIB-generation invalidation. The single worker
 	// retries the owed refresh; metrics read this atomically.

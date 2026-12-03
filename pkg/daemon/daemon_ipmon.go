@@ -433,6 +433,10 @@ func frrRouteTableVRF(table string) (string, bool) {
 // warn, so a removal that did not happen is never reported as an
 // unqualified success.
 func (d *Daemon) applyFRRConfig(fc *frr.FullConfig) error {
+	return d.applyFRRConfigWithLog(fc, true)
+}
+
+func (d *Daemon) applyFRRConfigWithLog(fc *frr.FullConfig, logHardErr bool) error {
 	if d.frr == nil {
 		return nil
 	}
@@ -440,7 +444,7 @@ func (d *Daemon) applyFRRConfig(fc *frr.FullConfig) error {
 	if err != nil {
 		if errors.Is(err, frr.ErrFRRReloadDegraded) {
 			slog.Warn("FRR reload degraded: additive vtysh -f applied; stale-config removal deferred to the in-manager retry", "err", err)
-		} else {
+		} else if logHardErr {
 			slog.Warn("failed to apply FRR config", "err", err)
 		}
 	}
@@ -651,14 +655,19 @@ func (d *Daemon) actuateRouteOverlayLocked(cfg *config.Config) bool {
 	// returns the degraded sentinel verbatim so the commit path can
 	// fail closed on it; the actuator's contract is unchanged and is
 	// therefore branched explicitly here rather than via a nil return.)
-	if err := d.applyFRRConfig(d.assembleFRRConfigForActiveConfig(cfg, overlay)); err != nil {
+	// #19137: suppress applyFRRConfig's generic hard-error WARN here because
+	// this actuator logs the hard failure itself with episode rate-limiting
+	// (preventing a 3 s retry loop from flooding WARN while dirty).
+	degraded := false
+	if err := d.applyFRRConfigWithLog(d.assembleFRRConfigForActiveConfig(cfg, overlay), false); err != nil {
 		if !errors.Is(err, frr.ErrFRRReloadDegraded) {
-			slog.Warn("ip-monitoring: FRR reload failed — NOT publishing the userspace snapshot (would split the FIB); staying dirty for retry",
-				"err", err)
+			d.logIPMonFRRReloadFailure19137(err)
 			return false
 		}
+		degraded = true
 		// Degraded: fall through to publish (both FIBs agree on the new routes).
 	}
+	d.logIPMonFRRReloadRecovered19137(degraded)
 
 	// 2. Publish the dataplane snapshot (routes-only partial republish,
 	// no Compile, no helper restart).
@@ -708,6 +717,45 @@ func (d *Daemon) actuateRouteOverlayLocked(cfg *config.Config) bool {
 	}
 	slog.Info("ip-monitoring route overlay actuated", "overlay_routes", len(overlay))
 	return true
+}
+
+func (d *Daemon) ipmonNow19137() time.Time {
+	if d.ipmonNowFn != nil {
+		return d.ipmonNowFn()
+	}
+	return time.Now()
+}
+
+// logIPMonFRRReloadFailure19137 rate-limits the ip-monitoring hard FRR reload
+// failure WARN across 3 s dirty retries (#19137). Caller holds applySem.
+func (d *Daemon) logIPMonFRRReloadFailure19137(err error) {
+	action, attempts, suppressed := d.ipmonFRRFail19137.RecordFailure(
+		d.ipmonNow19137(), frr.DefaultReloadFailLogInterval19137, err,
+	)
+	switch action {
+	case frr.ReloadFailLogFirst19137:
+		slog.Warn("ip-monitoring: FRR reload failed — NOT publishing the userspace snapshot (would split the FIB); staying dirty for retry",
+			"err", err)
+	case frr.ReloadFailLogChanged19137:
+		slog.Warn("ip-monitoring: FRR reload failed (failure class changed) — NOT publishing the userspace snapshot (would split the FIB); staying dirty for retry",
+			"failed_attempts", attempts, "suppressed", suppressed, "err", err)
+	case frr.ReloadFailLogPeriodic19137:
+		slog.Warn("ip-monitoring: FRR reload still failing — NOT publishing the userspace snapshot (would split the FIB); staying dirty for retry",
+			"failed_attempts", attempts, "suppressed", suppressed, "err", err)
+	case frr.ReloadFailLogSuppressed19137:
+		slog.Debug("ip-monitoring: FRR reload still failing (suppressed) — staying dirty for retry",
+			"failed_attempts", attempts, "suppressed", suppressed, "err", err)
+	}
+}
+
+// logIPMonFRRReloadRecovered19137 ends an active ip-monitoring FRR reload
+// failure episode with one INFO once FRR reload succeeds or falls back to
+// publishable additive mode (#19137). Caller holds applySem.
+func (d *Daemon) logIPMonFRRReloadRecovered19137(degraded bool) {
+	if had, attempts, suppressed := d.ipmonFRRFail19137.Reset(); had {
+		slog.Info("ip-monitoring: FRR reload recovered; resuming route overlay actuation",
+			"failed_attempts", attempts, "suppressed", suppressed, "degraded", degraded)
+	}
 }
 
 // reconcileIPMon applies the committed ip-monitoring policy set to the
