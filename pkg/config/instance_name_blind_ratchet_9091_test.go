@@ -168,6 +168,9 @@ var instanceNameBlindBaseline9091 = []string{
 	"/firewall/filter/term",
 	"/firewall/filter/term/from/flexible-match-range/range",
 	"/firewall/three-color-policer",
+	// #19195: validator-closed by validateDHCPRelayDHCPv6AST (#9553 RFC 8415
+	// subset gate rejects any unknown child or packed tail token).
+	"/forwarding-options/dhcp-relay/dhcpv6/group",
 	"/forwarding-options/dhcp-relay/group",
 	"/forwarding-options/sampling/instance",
 	"/forwarding-options/sampling/instance/family/inet/output/flow-server",
@@ -183,7 +186,21 @@ var instanceNameBlindBaseline9091 = []string{
 	"/policy-options/policy-statement",
 	"/policy-options/policy-statement/term",
 	"/protocols/bgp/group",
+	// #19195: validator-closed by tailValidator ValidateBGPPrefixLimitTeardownTail15010
+	// (#15010; validateTailLeaf returns before container closedWorld descent).
+	"/protocols/bgp/group/family/inet/unicast/prefix-limit/teardown",
+	"/protocols/bgp/group/family/inet6/unicast/prefix-limit/teardown",
+	// #19195: validator-closed by nodeValidator validateBGPMultihop16679 +
+	// typed-leaf validateModifierChild (#16679/#17833; returns before container
+	// closedWorld descent).
+	"/protocols/bgp/group/multihop",
 	"/protocols/bgp/group/neighbor",
+	// #19195: validator-closed by tailValidator ValidateBGPPrefixLimitTeardownTail15010 (#15010).
+	"/protocols/bgp/group/neighbor/family/inet/unicast/prefix-limit/teardown",
+	"/protocols/bgp/group/neighbor/family/inet6/unicast/prefix-limit/teardown",
+	// #19195: validator-closed by nodeValidator validateBGPMultihop16679 (#16679/#17833).
+	"/protocols/bgp/group/neighbor/multihop",
+	"/protocols/bgp/multihop",
 	"/protocols/isis/interface",
 	"/protocols/lldp/interface",
 	"/protocols/ospf/area",
@@ -196,7 +213,16 @@ var instanceNameBlindBaseline9091 = []string{
 	"/protocols/router-advertisement/interface/nat64prefix",
 	"/protocols/router-advertisement/interface/prefix",
 	"/routing-instances/*/protocols/bgp/group",
+	// #19195: routing-instance mirrors of the validator-closed BGP teardown
+	// (#15010 tailValidator) and multihop (#16679/#17833 nodeValidator) nodes.
+	"/routing-instances/*/protocols/bgp/group/family/inet/unicast/prefix-limit/teardown",
+	"/routing-instances/*/protocols/bgp/group/family/inet6/unicast/prefix-limit/teardown",
+	"/routing-instances/*/protocols/bgp/group/multihop",
 	"/routing-instances/*/protocols/bgp/group/neighbor",
+	"/routing-instances/*/protocols/bgp/group/neighbor/family/inet/unicast/prefix-limit/teardown",
+	"/routing-instances/*/protocols/bgp/group/neighbor/family/inet6/unicast/prefix-limit/teardown",
+	"/routing-instances/*/protocols/bgp/group/neighbor/multihop",
+	"/routing-instances/*/protocols/bgp/multihop",
 	"/routing-instances/*/protocols/isis/interface",
 	"/routing-instances/*/protocols/ospf/area",
 	"/routing-instances/*/protocols/ospf/area/interface",
@@ -210,7 +236,6 @@ var instanceNameBlindBaseline9091 = []string{
 	"/routing-instances/*/routing-options/static/route",
 	"/routing-instances/*/routing-options/static/route/next-hop",
 	"/routing-instances/*/routing-options/static/route/qualified-next-hop",
-	"/routing-options/generate/route",
 	"/routing-options/rib",
 	"/routing-options/rib/static/route",
 	"/routing-options/rib/static/route/next-hop",
@@ -238,14 +263,22 @@ var instanceNameBlindBaseline9091 = []string{
 	"/snmp/trap-group",
 	"/snmp/v3/usm/local-engine/user",
 	"/system/login/user",
+	// #19195: validator-closed typed leaf (ValidateNTPServer + validateModifierChild,
+	// #15709), same shape as /system/ntp/server.
+	"/system/ntp/peer",
 	"/system/ntp/server",
 	"/system/ntp/threshold",
 	"/system/services/dhcp-local-server/group",
 	"/system/services/dhcp-local-server/group/interface",
 	"/system/services/dhcp-local-server/group/pool",
+	// #19195: validator-closed by tailValidator validateDHCPAddressRangeTail15691
+	// (#15691; rejects any token outside `low <ip>` / `high <ip>`).
+	"/system/services/dhcp-local-server/group/pool/address-range",
 	"/system/services/dhcpv6-local-server/group",
 	"/system/services/dhcpv6-local-server/group/interface",
 	"/system/services/dhcpv6-local-server/group/pool",
+	// #19195: validator-closed by tailValidator validateDHCPAddressRangeTail15691 (#15691).
+	"/system/services/dhcpv6-local-server/group/pool/address-range",
 	"/system/services/dynamic-dns/provider",
 }
 
@@ -283,6 +316,11 @@ var instanceNameBlindCeiling9091 = len(instanceNameBlindBaseline9091)
 // #15125: /firewall/policer moves blind -> armed (closedWorld on policer);
 // its grammar is leaf-complete, so if-exceding/bandwith-limit typos are
 // refused instead of compiling to a 0-limit blackhole.
+// #19195 moves 60 -> 77: records 13 newly armed containers inside closed
+// subtrees (#15136/#17680 OSPF auth ×8, #15672 address-book *, #10078 security
+// root ×3, #15752 PKI ca-profile) and arms closedWorld on the 3 remaining blind
+// leaf-complete containers (routing-options generate route ×2, system ntp
+// authentication-key, system syslog time-format).
 var instanceNameArmedBaseline9091 = []string{
 	"/chassis/cluster/control-ports/fpc",
 	"/chassis/cluster/redundancy-group/node",
@@ -301,49 +339,66 @@ var instanceNameArmedBaseline9091 = []string{
 	"/interfaces/*/unit/family/inet6/address/vrrp-inet6-group/track/interface",
 	"/policy-options/community",
 	"/protocols/ospf/area/interface/authentication/md5",
+	"/protocols/ospf/area/virtual-link/authentication/md5",
+	"/protocols/ospf/area/virtual-link/authentication/simple-password",
+	"/protocols/ospf3/area/interface/authentication/md5",
+	"/protocols/ospf3/area/interface/authentication/simple-password",
 	"/protocols/rip/group",
 	"/routing-instances/*/protocols/ospf/area/interface/authentication/md5",
+	"/routing-instances/*/protocols/ospf/area/virtual-link/authentication/md5",
+	"/routing-instances/*/protocols/ospf/area/virtual-link/authentication/simple-password",
+	"/routing-instances/*/protocols/ospf3/area/interface/authentication/md5",
+	"/routing-instances/*/protocols/ospf3/area/interface/authentication/simple-password",
 	"/routing-instances/*/protocols/rip/group",
+	"/routing-instances/*/routing-options/generate/route",
+	"/routing-options/generate/route",
 	"/schedulers/scheduler",
+	"/security/address-book/*/address-set",
 	"/security/address-book/global/address-set",
+	"/security/dynamic-address/address-name",
+	"/security/dynamic-address/feed-server",
+	"/security/dynamic-address/feed-server/feed-name",
+	"/security/flow/traceoptions/file",
+	"/security/flow/traceoptions/packet-filter",
+	"/security/ike/gateway",
+	"/security/ike/policy",
 	"/security/ike/proposal",
+	"/security/ipsec/gateway",
+	"/security/ipsec/policy",
 	"/security/ipsec/proposal",
+	"/security/ipsec/vpn",
 	"/security/ipsec/vpn/traffic-selector",
+	"/security/log/profile",
+	"/security/log/stream",
+	"/security/log/stream/host",
+	"/security/nat/destination/pool",
+	"/security/nat/destination/rule-set",
+	"/security/nat/destination/rule-set/rule",
 	"/security/nat/nat64/rule-set",
 	"/security/nat/proxy-arp/interface",
 	"/security/nat/proxy-ndp/interface",
+	"/security/nat/source/pool",
+	"/security/nat/source/rule-set",
+	"/security/nat/source/rule-set/rule",
+	"/security/nat/source/rule-set/rule/then/source-nat/pool",
+	"/security/nat/static/rule-set",
+	"/security/nat/static/rule-set/rule",
+	"/security/pki/ca-profile",
 	"/security/policies/from-zone",
 	"/security/policies/from-zone/policy",
 	"/security/policies/global/policy",
+	"/security/screen/ids-option",
 	"/security/zones/security-zone",
 	"/security/zones/security-zone/address-book/address-set",
 	"/snmp/community/routing-instance",
 	"/system/backup-router",
 	"/system/login/class",
+	"/system/ntp/authentication-key",
 	"/system/services/dhcp-local-server/group/pool/static-binding",
 	"/system/services/dhcpv6-local-server/group/pool/static-binding",
 	"/system/services/web-management/api-auth/key",
 	"/system/services/web-management/api-auth/user",
-	"/security/dynamic-address/address-name",
-	"/security/dynamic-address/feed-server",
-	"/security/dynamic-address/feed-server/feed-name",
-	"/security/flow/traceoptions/packet-filter",
-	"/security/ike/gateway",
-	"/security/ike/policy",
-	"/security/ipsec/gateway",
-	"/security/ipsec/policy",
-	"/security/ipsec/vpn",
-	"/security/log/profile",
-	"/security/log/stream",
-	"/security/nat/destination/pool",
-	"/security/nat/destination/rule-set",
-	"/security/nat/destination/rule-set/rule",
-	"/security/nat/source/pool",
-	"/security/nat/source/rule-set",
-	"/security/nat/source/rule-set/rule",
-	"/security/nat/static/rule-set",
-	"/security/nat/static/rule-set/rule",
-	"/security/screen/ids-option",
+	"/system/syslog/time-format",
 }
 
 var instanceNameArmedFloor9091 = len(instanceNameArmedBaseline9091)
