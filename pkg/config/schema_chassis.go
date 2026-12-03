@@ -180,7 +180,13 @@ var schemaChassis = &schemaNode{desc: "Chassis configuration", children: map[str
 			validator:     ValidateInteger(10, 40959),
 			children:      nil,
 		},
-		"hitless-restart": {desc: "Keep dataplane forwarding active during daemon shutdown (HA default is fail-closed)", children: nil},
+		// #19101: on the userspace dataplane (the only runtime path since #1476),
+		// rt.Close() stops and reaps the helper, so transit forwarding pauses
+		// across the stop/start gap and ResignForPlannedShutdown still hands RGs
+		// to a live peer. The knob preserves pinned BPF maps and XDP attachments
+		// instead of full teardown (and leaves kernel-transit sysctls/barrier
+		// untouched); pinned rg_active is not inherited as ownership (#19093).
+		"hitless-restart": {desc: "Preserve pinned BPF maps and XDP links across daemon shutdown instead of full teardown (userspace helper still stops so transit pauses, and RGs still resign to a live peer; HA default is fail-closed)", children: nil},
 		// xpf extension. Only the two values below are acted on by the
 		// runtime (pkg/cluster/heartbeat_manager.go handlePeerTimeout); any
 		// other string compiled silently no-ops — the enum closes that.

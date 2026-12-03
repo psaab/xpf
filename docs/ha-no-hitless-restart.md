@@ -32,18 +32,39 @@ HA.
 
 When `chassis cluster` is enabled:
 
-1. Disable hitless-restart semantics by default.
+1. Disable hitless-restart semantics by default (call `rt.Teardown()` to
+   remove pinned BPF maps/links, clear `rg_active`, and close kernel transit).
 2. On daemon exit/failure, transition to fail-closed behavior for local
    forwarding ownership state.
-3. Preserve current hitless behavior in non-HA standalone mode.
-4. Provide an explicit opt-in if operators want hitless behavior in HA.
+3. Preserve pin-retaining `rt.Close()` behavior in non-HA standalone mode.
+4. Provide an explicit `set chassis cluster hitless-restart` opt-in in HA.
+
+### What `hitless-restart` actually preserves on the userspace dataplane (#19101)
+
+Since #1476 the userspace dataplane is the only runtime path. On that path,
+`hitless-restart` **does not keep transit forwarding active** across daemon
+shutdown:
+
+- **Preserved:** pinned BPF maps (sessions, counters, `rg_active`) and XDP
+  link attachments/pins (`runShutdownSequence` calls `rt.Close()` instead of
+  `rt.Teardown()`, and skips the HA fail-closed `rg_active` clear and
+  kernel-transit close).
+- **Not preserved:** transit forwarding through the userspace helper
+  (`userspace.Manager.Close()` calls `stopLocked()`, which stops and reaps the
+  helper, pausing transit across the stop/start gap), and RG ownership
+  (`ResignForPlannedShutdown` and VRRP priority-0 still run on every HA stop
+  with a live peer; on a lone node the restarted daemon re-elects, and since
+  #19093 pinned `rg_active` is never inherited as ownership by the next
+  process).
 
 ## Acceptance criteria
 
 - In HA mode, stopping or crashing `xpfd` does not leave stale active
   forwarding on that node.
 - Peer failover converges without prolonged dual-active forwarding.
-- Standalone mode continues to support hitless restart.
+- Standalone mode continues to preserve pinned BPF state via `rt.Close()` on
+  shutdown (while `Close()` still stops the userspace helper and closes kernel
+  transit).
 
 ## Standalone <-> cluster transitions require a restart (#5840)
 
