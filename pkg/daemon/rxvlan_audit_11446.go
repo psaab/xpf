@@ -352,6 +352,7 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 		// the unconditional barrier is installed; isolate the physical parent
 		// and keep the daemon unarmed if that closeout cannot be established.
 		d.dataplaneArmed.Store(false)
+		d.dataplaneDisarmOrigin.Store(uint32(dataplaneDisarmRxVlan))
 		_, crashLooping := d.helperSupervisorState()
 		d.applyTransitElectionDebt(false, crashLooping)
 		state.transitSuppressed = true
@@ -371,6 +372,7 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 	detacher, ok := backend.(interface{ DetachXDP(int) error })
 	if !ok {
 		d.dataplaneArmed.Store(false)
+		d.dataplaneDisarmOrigin.Store(uint32(dataplaneDisarmRxVlan))
 		_, crashLooping := d.helperSupervisorState()
 		d.applyTransitElectionDebt(false, crashLooping)
 		state.transitSuppressed = true
@@ -381,6 +383,7 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 	attached, known := rxVlanXDPAttached(backend, attrs.Index)
 	if detachErr != nil && (!known || attached) {
 		d.dataplaneArmed.Store(false)
+		d.dataplaneDisarmOrigin.Store(uint32(dataplaneDisarmRxVlan))
 		_, crashLooping := d.helperSupervisorState()
 		d.applyTransitElectionDebt(false, crashLooping)
 		state.transitSuppressed = true
@@ -389,6 +392,7 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 	}
 	if detachErr == nil && known && attached {
 		d.dataplaneArmed.Store(false)
+		d.dataplaneDisarmOrigin.Store(uint32(dataplaneDisarmRxVlan))
 		_, crashLooping := d.helperSupervisorState()
 		d.applyTransitElectionDebt(false, crashLooping)
 		state.transitSuppressed = true

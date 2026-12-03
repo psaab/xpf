@@ -411,21 +411,32 @@ func writeTransitForwardSysctls(on bool) {
 	applyNoRedirectsPosture()
 }
 
+// dataplaneDisarmOrigin classifies why dataplaneArmed is false (#19118).
+// Only dataplaneDisarmApplyCoverage is eligible for apply-boundary recovery;
+// boot/Start failures, deliberate not-armed states, rxvlan quarantines, and
+// the initial never-armed zero value stay strictly latched against apply
+// recovery.
+type dataplaneDisarmOrigin uint32
+
+const (
+	dataplaneDisarmNone dataplaneDisarmOrigin = iota
+	dataplaneDisarmStartOrFatal
+	dataplaneDisarmNotArmed
+	dataplaneDisarmRxVlan
+	dataplaneDisarmApplyCoverage
+)
+
 // DataplaneArmed reports whether the runtime dataplane has been successfully
 // started in this daemon's lifetime. Kernel transit additionally requires a
 // kernel-truth XDP-link count and, for userspace runtimes, a live helper
 // supervisor; transit_gate_tick_9725.go continuously re-evaluates both.
 func (d *Daemon) DataplaneArmed() bool { return d.dataplaneArmed.Load() }
 
-// markDataplaneArmed records a successful Start. It leaves the transit gate
-// closed until both the kernel proves a live XDP link and any userspace helper
-// is alive; first ApplyConfig or the supervisor/link wake opens it.
-func (d *Daemon) markDataplaneArmed(stage string) {
-	if d == nil || !d.shouldManageTransitGate() {
-		return
-	}
-	d.transitGateMu.Lock()
+// markDataplaneArmedLocked sets the armed state and re-evaluates the transit
+// gate and synthetic RG election debt. Caller holds d.transitGateMu.
+func (d *Daemon) markDataplaneArmedLocked(stage string) bool {
 	d.dataplaneArmed.Store(true)
+	d.dataplaneDisarmOrigin.Store(uint32(dataplaneDisarmNone))
 	kernelReady := d.attachedXDPLinks() > 0
 	helperRunning, crashLooping := d.helperSupervisorState()
 	notReady := d.helperElectionNotReady()
@@ -441,9 +452,51 @@ func (d *Daemon) markDataplaneArmed(stage string) {
 	} else {
 		d.applyTransitElectionDebt(kernelReady && opened && !notReady, crashLooping)
 	}
+	return opened
+}
+
+// markDataplaneArmed records a successful Start (or owning-boundary recovery).
+// It leaves the transit gate closed until both the kernel proves a live XDP
+// link and any userspace helper is alive; first ApplyConfig or the
+// supervisor/link wake opens it.
+func (d *Daemon) markDataplaneArmed(stage string) {
+	if d == nil || !d.shouldManageTransitGate() {
+		return
+	}
+	d.transitGateMu.Lock()
+	opened := d.markDataplaneArmedLocked(stage)
 	d.transitGateMu.Unlock()
 	slog.Info("dataplane armed; transit gate re-evaluated", "stage", stage,
 		"kernel_transit_open", opened)
+}
+
+// rearmDataplaneFromApply re-arms a node whose disarm came ONLY from an
+// apply-stage coverage failure (#19118). Re-verifies the disarm origin and ALL
+// apply-boundary re-arm preconditions atomically under transitGateMu (every
+// check is lock-free or leaf-locked, never acquiring userspace Manager.mu) so
+// a concurrent shutdown, reset, Start failure, rxvlan quarantine, helper exit,
+// XSK reset, or member-shim loss cannot race past the gate.
+func (d *Daemon) rearmDataplaneFromApply(stage string) bool {
+	if d == nil || !d.shouldManageTransitGate() {
+		return false
+	}
+	d.transitGateMu.Lock()
+	if d.dataplaneArmed.Load() ||
+		dataplaneDisarmOrigin(d.dataplaneDisarmOrigin.Load()) != dataplaneDisarmApplyCoverage {
+		d.transitGateMu.Unlock()
+		return false
+	}
+	if ok, reason := d.applyRearmPreconditionsMet(); !ok {
+		d.transitGateMu.Unlock()
+		slog.Info("apply re-arm withheld under transit gate lock",
+			"stage", stage, "reason", reason)
+		return false
+	}
+	opened := d.markDataplaneArmedLocked(stage)
+	d.transitGateMu.Unlock()
+	slog.Info("dataplane armed; transit gate re-evaluated", "stage", stage,
+		"kernel_transit_open", opened)
+	return true
 }
 
 // applyTransitElectionDebt mirrors kernel dataplane readiness and persistent
@@ -501,19 +554,33 @@ func (d *Daemon) applyTransitElectionDebtKeepArm(dataplaneReady, crashLooping, k
 	}
 }
 
-// markDataplaneArmFailed records an arm FAILURE and closes kernel transit
-// forwarding. This is the degraded fail-closed posture, so it logs at Error
-// (not Warn) and names the remediation: the node is up and manageable but
-// forwards no transit until the dataplane arms.
+// markDataplaneArmFailed records a non-apply arm FAILURE (boot/Start failure,
+// retired backend, etc.) and closes kernel transit forwarding. It stamps
+// dataplaneDisarmStartOrFatal so the node stays strictly one-way latched
+// against apply-boundary recovery (#19118).
 //
 // The daemon deliberately does NOT exit — management/CLI/gRPC must stay
 // reachable so the operator can correct the config in-band (#1960 no-brick).
 func (d *Daemon) markDataplaneArmFailed(stage, remediation string, err error) {
+	d.markDataplaneArmFailedWithOrigin(dataplaneDisarmStartOrFatal, stage, remediation, err)
+}
+
+// markDataplaneArmFailedWithOrigin is the single writer for arm-failure
+// transitions, recording origin under transitGateMu alongside dataplaneArmed=false.
+func (d *Daemon) markDataplaneArmFailedWithOrigin(origin dataplaneDisarmOrigin, stage, remediation string, err error) {
 	if d == nil || !d.shouldManageTransitGate() {
 		return
 	}
 	d.transitGateMu.Lock()
+	if origin == dataplaneDisarmApplyCoverage && !d.dataplaneArmed.Load() {
+		// #19118: never downgrade an existing non-apply (Start/boot, NotArmed,
+		// RxVlan) or never-armed (None) state into an apply-recoverable origin,
+		// and do not emit duplicate Error lines for an already-closed box.
+		d.transitGateMu.Unlock()
+		return
+	}
 	d.dataplaneArmed.Store(false)
+	d.dataplaneDisarmOrigin.Store(uint32(origin))
 	// #7191: install the nft barrier FIRST on the closing path. Both legs
 	// close, so the order only affects how early closure is complete.
 	_ = d.writeTransitGateLocked(stage, false)
@@ -542,6 +609,7 @@ func (d *Daemon) markDataplaneNotArmed(stage, reason string) {
 	}
 	d.transitGateMu.Lock()
 	d.dataplaneArmed.Store(false)
+	d.dataplaneDisarmOrigin.Store(uint32(dataplaneDisarmNotArmed))
 	d.writeTransitGateLocked(stage, false)
 	// #7178: DELIBERATE and FAILED are the same fact to a peer — this node
 	// forwards no transit either way, so it must not outbid one that does. The

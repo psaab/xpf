@@ -29,6 +29,7 @@ func NewSessionInventoryOverflowManagerForTest(eventStream *EventStream) *Manage
 	m.haGroups = map[int]HAGroupStatus{1: {RGID: 1, Active: false}}
 	m.sessionRepairOverflowErr = "test worker repair overflow"
 	m.sessionRepairOverflowGen = m.procGen
+	m.publishXSKLivenessProvenLocked()
 	return m
 }
 
@@ -131,6 +132,7 @@ func NewPolicySnapshotRecoveryFixtureForTest(oldCfg, nextCfg *config.Config, soc
 	m.lastSnapshot = &ConfigSnapshot{Version: ProtocolVersion, Generation: 7, Config: nextCfg}
 	m.generation = 7
 	m.publishedSnapshot = 6
+	m.publishXSKLivenessProvenLocked()
 	m.pendingFullSnapshotMetadata = true
 	m.lastStatus = f.statusLocked()
 	m.helperStatusObserved = true

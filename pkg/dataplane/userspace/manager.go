@@ -662,16 +662,22 @@ type Manager struct {
 	// is replaced. Read under m.mu (existing snapshot lock).
 	neighborIndex map[neighborIndexKey]*NeighborSnapshot
 	// #1197: ifindex set for listener filter; rebuilt on config commit.
-	monitoredIfindexes      map[int]struct{}
-	lastBindingIndices      []uint32
-	neighborsPrewarmed      bool
-	ctrlEnableAt            time.Time
-	ctrlWasEnabled          bool
-	initialCtrlCleanupDone  bool
-	ctrlDisabledAt          uint64    // monotonic ktime_ns when ctrl was last disabled
-	lastDemotionTime        time.Time // wall clock when last RG demotion occurred
-	xskLivenessFailed       bool
-	xskLivenessProven       bool
+	monitoredIfindexes     map[int]struct{}
+	lastBindingIndices     []uint32
+	neighborsPrewarmed     bool
+	ctrlEnableAt           time.Time
+	ctrlWasEnabled         bool
+	initialCtrlCleanupDone bool
+	ctrlDisabledAt         uint64    // monotonic ktime_ns when ctrl was last disabled
+	lastDemotionTime       time.Time // wall clock when last RG demotion occurred
+	xskLivenessFailed      bool
+	xskLivenessProven      bool
+	// xskLivenessProvenAtomic (#19118) is the lock-free mirror of
+	// (m.proc != nil && m.proc.Process != nil && m.publishedSnapshot != 0 &&
+	// m.xskLivenessProven && !m.xskLivenessFailed). Published under m.mu by
+	// publishXSKLivenessProvenLocked at every mutation of those fields so the
+	// daemon's transit/apply gates never acquire m.mu.
+	xskLivenessProvenAtomic atomic.Bool
 	xskProbeStart           time.Time
 	lastXSKRX               uint64
 	lastNAPIBootstrap       time.Time
@@ -1479,4 +1485,30 @@ func (m *Manager) ArmCoverageSummary() (uncovered, total int, ran, seen bool) {
 		return 0, 0, false, false
 	}
 	return m.bpfShim.ArmCoverageSummary()
+}
+
+// publishXSKLivenessProvenLocked updates the lock-free XSK-liveness mirror
+// from the current manager state (#19118). Caller holds m.mu.
+func (m *Manager) publishXSKLivenessProvenLocked() {
+	if m == nil {
+		return
+	}
+	m.xskLivenessProvenAtomic.Store(
+		m.proc != nil &&
+			m.proc.Process != nil &&
+			m.publishedSnapshot != 0 &&
+			m.xskLivenessProven &&
+			!m.xskLivenessFailed,
+	)
+}
+
+// XSKLivenessProven reports whether a live userspace helper with a published
+// snapshot has proven its XSK liveness gate without failure (#19118). Lock-free
+// (reads xskLivenessProvenAtomic, never takes m.mu); a nil manager reports
+// false (fail-closed).
+func (m *Manager) XSKLivenessProven() bool {
+	if m == nil {
+		return false
+	}
+	return m.xskLivenessProvenAtomic.Load()
 }

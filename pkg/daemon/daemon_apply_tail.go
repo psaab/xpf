@@ -94,9 +94,10 @@ func (e applyPhaseErrors) join(locals applyTailLocals) error {
 // bails before the routing/service/tail reconciles, while a Phase.Dataplane
 // error is deferred — the OLD policy stays live and the tail MUST still run.
 type applyCoreResult struct {
-	Overlay  []config.RouteOverlayEntry
-	Phase    applyPhaseErrors
-	Terminal error
+	Overlay               []config.RouteOverlayEntry
+	Phase                 applyPhaseErrors
+	Terminal              error
+	DataplaneRearmBlocked bool
 }
 
 // applyTailReconciles runs steps 8–21 of applyConfigLocked — the tail of the
@@ -127,6 +128,7 @@ type applyCoreResult struct {
 // order (#1778/#2987/#4433/#5083/#5310/#5679/#5696/#5700/#6790/#6792/#9947) —
 // see applyPhaseErrors.join.
 type peerSyncClusterConfigApplyContextKey struct{}
+type dataplaneRearmBlockedContextKey struct{}
 
 func withPeerSyncClusterConfigApply(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -141,6 +143,21 @@ func isPeerSyncClusterConfigApply(ctx context.Context) bool {
 	}
 	peerSync, _ := ctx.Value(peerSyncClusterConfigApplyContextKey{}).(bool)
 	return peerSync
+}
+
+func withDataplaneRearmBlocked(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, dataplaneRearmBlockedContextKey{}, true)
+}
+
+func isDataplaneRearmBlocked(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	blocked, _ := ctx.Value(dataplaneRearmBlockedContextKey{}).(bool)
+	return blocked
 }
 
 func (d *Daemon) applyTailReconciles(cfg *config.Config, phase applyPhaseErrors) error {
@@ -235,7 +252,7 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// 9.5. Apply system hostname, timezone, and kernel tuning
 	d.applyHostname(cfg)
 	d.applyTimezone(cfg)
-	d.applyKernelTuning(cfg)
+	d.applyKernelTuningWithDataplaneOK(cfg, phase.Dataplane == nil && !isDataplaneRearmBlocked(ctx))
 	// #14969: this tail is a new host-auth authority — advancing the
 	// generation here is what supersedes any abandoned closeout owner
 	// from an earlier abort, so its next seam check abstains instead of

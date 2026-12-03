@@ -112,6 +112,7 @@ func (m *Manager) adoptPublishedSnapshotLocked(next *ConfigSnapshot, pub prehash
 	m.rebuildNeighborIndex()
 	m.rebuildMonitoredIfindexes()
 	m.publishedSnapshot = next.Generation
+	m.publishXSKLivenessProvenLocked()
 	m.pendingFullSnapshotMetadata = false
 	m.publishedPlanKey = snapshotBindingPlanKey(&pub.snap)
 	m.markAppliedSnapshotLocked()

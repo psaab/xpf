@@ -29,12 +29,26 @@ import (
 // side effects (sysctls, #7191 barrier, #7178 RG weight). This deliberately
 // does NOT introduce a second arm flag.
 //
-// THE GATE IS ONE-WAY: it can only DISARM. Coverage returning to full does not
-// re-arm the box, because arming is owned by the Start boundary and re-arming
-// from a diagnostic would be exactly the second, independently-derived notion
-// of armed the issue forbids. That matches the existing posture — pkg/daemon
-// README records that there is no re-arm path after a boot arm failure either;
-// the node stays transit-closed until a restart.
+// BOUNDED APPLY-BOUNDARY RE-ARM (#19118, refining #7191).
+// #7191 forbade re-arming "from a diagnostic" (such as the #9725 periodic
+// transit tick), because that would create a second, independently derived
+// notion of armed. That invariant stays intact:
+//
+//   - A Start/boot failure, retired-backend failure, deliberate not-armed
+//     state, or rxvlan-audit quarantine remains strictly one-way latched
+//     against apply recovery (Start owns arming there).
+//   - Diagnostic ticks (#9725) NEVER re-arm.
+//   - ONLY when the disarm came from the apply-stage coverage gate itself
+//     (dataplaneDisarmApplyCoverage), a later full apply that completes
+//     cleanly is itself an arm boundary. When that apply proves:
+//       1. complete arm-coverage proof from that apply (uncovered == 0,
+//          ran && seen),
+//       2. helper supervisor healthy (running, not crash-looping, and not
+//          helper-election-not-ready per #18697/#18685), and
+//       3. XSK liveness gate proven (for userspace runtimes),
+//     it re-arms through rearmDataplaneFromApply("apply-recovered"), which
+//     invokes the same markDataplaneArmedLocked transition, re-evaluates the
+//     transit gate, and clears DataplaneArmMonitorIface debt.
 //
 // KNOWN SHARP EDGE, recorded rather than hidden. ProveArmCoverage's coverDirect
 // collapses "no tracked link" and "the link's identity could not be read" into
@@ -43,9 +57,9 @@ import (
 // attach failure. That is the conservative direction and matches the proof's
 // own stated stance ("a tracked link whose identity cannot be read is NOT proof
 // of coverage"), but it means a readback fault disarms a box whose shim is
-// actually attached. Distinguishing them belongs in coverDirect, not here —
-// splitting the verdict at the consumer would put the classification in two
-// places.
+// actually attached — and blocks re-arming until a later apply's readback
+// succeeds. Distinguishing them belongs in coverDirect, not here — splitting
+// the verdict at the consumer would put the classification in two places.
 
 // armCoverageSource is the narrow optional capability the gate needs. It is a
 // type assertion rather than a method on RuntimeDataPlane so the broad runtime
@@ -57,6 +71,100 @@ import (
 // wrong direction.
 type armCoverageSource interface {
 	ArmCoverageSummary() (uncovered, total int, ran, seen bool)
+}
+
+// xskLivenessSource is the narrow optional capability implemented by userspace
+// runtimes that gate AF_XDP forwarding readiness on XSK liveness (#19118).
+// Non-userspace runtimes do not have an XSK liveness gate and satisfy this
+// condition by default.
+type xskLivenessSource interface {
+	XSKLivenessProven() bool
+}
+
+// xskLivenessProven reports whether the runtime's XSK liveness gate is proven.
+// A nil daemon or nil dataplane returns false (fail-closed); a non-nil runtime
+// that does not implement xskLivenessSource (non-userspace / minimal test
+// fakes) has no XSK gate and returns true.
+func (d *Daemon) xskLivenessProven() bool {
+	if d == nil {
+		return false
+	}
+	dp := d.dataplane()
+	if dp == nil {
+		return false
+	}
+	src, ok := dp.(xskLivenessSource)
+	if !ok {
+		return true
+	}
+	return src.XSKLivenessProven()
+}
+
+// helperExitedUnexpectedly reports the lock-free #18791 unexpected-exit signal
+// (true during the 2.5 s restart grace and until the replacement becomes
+// forwarding-ready, even while HelperElectionNotReady is suppressed).
+func (d *Daemon) helperExitedUnexpectedly() bool {
+	if d == nil {
+		return false
+	}
+	src, ok := d.dataplane().(helperExitSource)
+	return ok && src != nil && src.HelperExitedUnexpectedly()
+}
+
+// applyRearmPreconditionsMet checks every precondition required to re-arm an
+// apply-stage coverage disarm (#19118). Every check is lock-free or leaf-locked
+// (never acquires userspace Manager.mu), so the same predicate is safe both in
+// applyRearmReady() and atomically under d.transitGateMu inside
+// rearmDataplaneFromApply().
+func (d *Daemon) applyRearmPreconditionsMet() (bool, string) {
+	if d == nil {
+		return false, "nil daemon"
+	}
+	dp := d.dataplane()
+	if dp == nil {
+		return false, "nil dataplane"
+	}
+	src, ok := dp.(armCoverageSource)
+	if !ok || src == nil {
+		return false, "no arm-coverage source"
+	}
+	uncovered, total, ran, seen := src.ArmCoverageSummary()
+	if classifyArmCoverageVerdict(uncovered, ran, seen) != armCoverageComplete || total <= 0 {
+		return false, "arm coverage incomplete or empty"
+	}
+	if d.attachedXDPLinks() <= 0 {
+		return false, "no attached XDP links"
+	}
+	helperRunning, crashLooping := d.helperSupervisorState()
+	if !helperRunning || crashLooping || d.helperElectionNotReady() || d.helperExitedUnexpectedly() {
+		return false, "helper supervisor unhealthy or unready"
+	}
+	if !d.xskLivenessProven() {
+		return false, "XSK liveness not proven"
+	}
+	if d.hasMissingMemberShim() {
+		return false, "RETH data member XDP shim missing"
+	}
+	return true, ""
+}
+
+// applyRearmReady reports whether this daemon was disarmed ONLY by an
+// apply-stage arm-coverage failure and currently satisfies all apply-boundary
+// re-arm preconditions (non-nil dataplane, complete coverage with total > 0,
+// attached XDP links > 0, healthy/ready helper with no active #18791 exit
+// grace, proven XSK liveness, and no #19110 missing RETH member shim). This
+// NEVER re-arms on its own — it only lets the #9811 retry owner drive a full
+// apply when an earlier converging retry attached all interfaces before XSK
+// liveness finished proving (#19118).
+func (d *Daemon) applyRearmReady() bool {
+	if d == nil || d.DataplaneArmed() {
+		return false
+	}
+	if dataplaneDisarmOrigin(d.dataplaneDisarmOrigin.Load()) != dataplaneDisarmApplyCoverage {
+		return false
+	}
+	ok, _ := d.applyRearmPreconditionsMet()
+	return ok
 }
 
 // armCoverageVerdict is the three-state classification of a coverage report.
@@ -86,27 +194,52 @@ func classifyArmCoverageVerdict(uncovered int, ran, seen bool) armCoverageVerdic
 	}
 }
 
-// evaluateArmCoverage consults the post-attach proof and disarms if any surface
-// is uncovered. Called from the apply tail, after ApplyConfig has run the
-// attach, so the proof it reads describes the attachment that just happened.
+// evaluateArmCoverage consults the post-attach proof, disarming if any surface
+// is uncovered and re-arming at the apply boundary when an apply-stage disarm
+// has fully recovered (#7191, #19118). Called from the apply tail, after
+// ApplyConfig has run the attach, so the proof it reads describes the
+// attachment that just happened.
 func (d *Daemon) evaluateArmCoverage(stage string) {
-	if !d.DataplaneArmed() {
-		// Already closed. Re-disarming would emit a duplicate Error line on
-		// every commit for a box that is already in the posture.
-		return
-	}
+	d.evaluateArmCoverageWithRearm(stage, true)
+}
+
+func (d *Daemon) evaluateArmCoverageWithRearm(stage string, allowRearm bool) {
 	src, ok := d.dataplane().(armCoverageSource)
-	if !ok {
+	if !ok || src == nil {
 		return
 	}
 	uncovered, total, ran, seen := src.ArmCoverageSummary()
-	switch classifyArmCoverageVerdict(uncovered, ran, seen) {
-	case armCoverageIncomplete:
-		d.markDataplaneArmFailed(stage,
-			"an interface has no XDP shim attached, so nothing adjudicates its transit; "+
-				"check the attach warnings in the log, then restart xpfd once the interface is present",
-			fmt.Errorf("arm coverage incomplete: %d of %d surface(s) uncovered", uncovered, total))
-	case armCoverageComplete:
-		slog.Debug("arm coverage complete", "stage", stage, "surfaces", total)
+	verdict := classifyArmCoverageVerdict(uncovered, ran, seen)
+	if d.DataplaneArmed() {
+		switch verdict {
+		case armCoverageIncomplete:
+			origin := dataplaneDisarmStartOrFatal
+			if stage == "apply" {
+				origin = dataplaneDisarmApplyCoverage
+			}
+			d.markDataplaneArmFailedWithOrigin(origin, stage,
+				"an interface has no XDP shim attached, so nothing adjudicates its transit; "+
+					"check the attach warnings in the log, then re-apply once the interface is present or restart xpfd",
+				fmt.Errorf("arm coverage incomplete: %d of %d surface(s) uncovered", uncovered, total))
+		case armCoverageComplete:
+			slog.Debug("arm coverage complete", "stage", stage, "surfaces", total)
+		}
+		return
 	}
+	// Already closed. Only a completed apply-stage boundary may recover an
+	// apply-stage coverage disarm (#19118); Start/boot failures, deliberate
+	// not-armed states, and rxvlan quarantines stay strictly latched.
+	if !allowRearm || stage != "apply" ||
+		dataplaneDisarmOrigin(d.dataplaneDisarmOrigin.Load()) != dataplaneDisarmApplyCoverage {
+		return
+	}
+	if verdict != armCoverageComplete {
+		return
+	}
+	if ok, reason := d.applyRearmPreconditionsMet(); !ok {
+		slog.Info("apply arm coverage complete, but re-arm withheld",
+			"stage", stage, "surfaces", total, "reason", reason)
+		return
+	}
+	d.rearmDataplaneFromApply("apply-recovered")
 }

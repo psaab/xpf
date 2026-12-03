@@ -269,6 +269,7 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 			// feed onUpdate retry (#5646, via applyConfigResult) re-applies and
 			// self-heals a transient helper / control-socket error.
 			result.Phase.Dataplane = err
+			result.DataplaneRearmBlocked = true
 		} else {
 			d.recordCompileSuccess()
 			// #9637-D1/F1-B: the reinject accept may be installed ONLY if the
@@ -281,6 +282,9 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 			// PublishedSnapshotTailError is the exception to the ordinary
 			// failure arm: its non-nil result says the snapshot already landed.
 			fresh := applyResult == nil || !applyResult.SnapshotPublishDeferred
+			if !fresh {
+				result.DataplaneRearmBlocked = true
+			}
 			d.hostInboundDataplaneFresh.Store(fresh)
 			if fresh && !hasSessionTimeoutCaptureAuthority(rt) {
 				d.updateSessionSyncTimeoutProfile(cfg)
@@ -609,6 +613,7 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 		if err := rt.Link().NotifyLinkCycle(); err != nil {
 			slog.Error("failed to rebind AF_XDP sockets after the RETH MAC link cycle; "+
 				"workers stay stopped", "err", err)
+			result.DataplaneRearmBlocked = true
 			result.Phase.Networkd = errors.Join(result.Phase.Networkd,
 				fmt.Errorf("%w: %w", errRethPrepareLinkCycle, err))
 		}
@@ -623,7 +628,9 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 		// MAC set live (no link cycle) but workers were deferred.
 		// Trigger a re-apply to start workers with the now-correct MAC.
 		// This is cheaper than NotifyLinkCycle (no stop_workers/rebind).
-		d.reapplyAfterDeferredMAC(cfg)
+		// #19118: a synchronous non-deferred replay clears a prior deferred
+		// block; a failed or still-deferred replay withholds apply re-arm.
+		result.DataplaneRearmBlocked = d.reapplyAfterDeferredMAC(cfg)
 	}
 
 	// #7007: the LAST repair of the apply releases, and this is the arm that
@@ -1467,10 +1474,10 @@ func (d *Daemon) setDataplaneDeferWorkers(deferWorkers bool) {
 // generation debt so the status reconcile loop retries the DeferWorkers=false
 // publish until the workers bind, self-healing a transient helper /
 // control-socket error.
-func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) {
+func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) (rearmBlocked bool) {
 	rt := d.dataplane()
 	if rt == nil {
-		return
+		return false
 	}
 	// Compile consumes single-use rename metadata after copying it onto the
 	// first full-apply snapshot. This direct same-commit replay is the one
@@ -1498,7 +1505,7 @@ func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) {
 			if err := d.captureAndStagePolicyRenameAncestry(cfg); err != nil {
 				slog.Warn("deferred-MAC replay held until policy READ authority is known", "err", err)
 				d.recordDataplaneWorkerArmDebt()
-				return
+				return true
 			}
 		}
 	}
@@ -1513,7 +1520,7 @@ func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) {
 		slog.Warn("failed to re-apply after deferred MAC; recording worker-arm debt for retry",
 			"err", err)
 		d.recordDataplaneWorkerArmDebt()
-		return
+		return true
 	}
 	// #9637-D1: the re-apply ran this commit's snapshot (same cfg, so
 	// views/addresses are identical to the first apply's) — the reinject
@@ -1533,7 +1540,9 @@ func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) {
 			d.updateSessionSyncTimeoutProfile(cfg)
 		}
 		d.policyInvalidationPublishLanded = true
+		return false
 	}
+	return true
 }
 
 // recordDataplaneWorkerArmDebt records the #5134 deferred-MAC worker-arm debt on

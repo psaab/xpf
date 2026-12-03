@@ -524,6 +524,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 	_ = binary.Close()
 	m.cfg = cfg
 	m.proc = cmd
+	m.publishXSKLivenessProvenLocked()
 	// #5838: one waiter per generation, started here and nowhere else. Until
 	// this existed a helper that died AFTER reporting ready was never reaped,
 	// never noticed, and left every `m.proc == nil` liveness test reading TRUE.
@@ -1146,6 +1147,7 @@ func (m *Manager) stopLocked() {
 	}
 	m.proc = nil
 	m.procSup = nil
+	m.publishXSKLivenessProvenLocked()
 	// The child has now exited and been reaped, so its control channel is
 	// unavailable. Publishing earlier could acknowledge a failed demotion write
 	// while this generation is still alive.
@@ -1215,6 +1217,7 @@ func (m *Manager) resetAfterHelperGoneLocked() {
 	m.sessionRepairOverflowReplayOverflow = false
 
 	m.publishedSnapshot = 0
+	m.publishXSKLivenessProvenLocked()
 	// #19167 fold 2: the dedup hash describes what the GONE helper acknowledged.
 	// Kept, a rebuilt snapshot equal to it would be skipped as "unchanged" for
 	// a replacement helper that never received it. The restart replay records

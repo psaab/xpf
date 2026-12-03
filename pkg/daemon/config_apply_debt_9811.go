@@ -178,15 +178,21 @@ func (d *Daemon) configApplyReassertLoop(ctx context.Context) {
 // (see configApplyReassertFn), so a daemon stop aborts it at the next #2926
 // boundary; a cancelled acquire or apply leaves the debt owed, never
 // discharged without an apply.
+// #19118: if an earlier retry re-attached every interface and cleared config
+// apply debt BEFORE XSK liveness finished proving, the node stays disarmed
+// with dataplaneDisarmApplyCoverage until a full apply observes proven XSK
+// liveness. Re-running one full apply when applyRearmReady() becomes true
+// keeps re-arming strictly owned by the apply boundary (never the #9725 tick)
+// while still recovering automatically without an operator restart or commit.
 func (d *Daemon) reassertConfigApplyOnce(ctx context.Context) {
-	if d.store == nil || !d.configApplyOwed() {
+	if d.store == nil || (!d.configApplyOwed() && !d.applyRearmReady()) {
 		return
 	}
 	if !d.beginBackgroundApply(ctx, "configApplyReassert") {
 		return
 	}
 	defer d.applySem.Release(1)
-	if !d.configApplyOwed() {
+	if !d.configApplyOwed() && !d.applyRearmReady() {
 		return
 	}
 	appliedDigest := d.store.ActiveDigest()

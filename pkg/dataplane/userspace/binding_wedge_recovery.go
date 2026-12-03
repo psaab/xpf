@@ -267,6 +267,7 @@ func (m *Manager) maybeAutoRebindBusyBindingsLocked(now time.Time, repaired bool
 	m.neighborsPrewarmed = false
 	m.xskLivenessProven = false
 	m.xskLivenessFailed = false
+	m.publishXSKLivenessProvenLocked()
 	m.xskProbeStart = time.Time{}
 	m.lastXSKRX = 0
 	if err := m.requestLocked(ControlRequest{Type: "rebind"}, &status); err != nil {

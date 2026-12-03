@@ -1753,6 +1753,10 @@ func (d *Daemon) applySystemNTP(cfg *config.Config) {
 // applyKernelTuning sets kernel sysctl parameters from config.
 // Handles system { no-redirects } and system { internet-options }.
 func (d *Daemon) applyKernelTuning(cfg *config.Config) {
+	d.applyKernelTuningWithDataplaneOK(cfg, true)
+}
+
+func (d *Daemon) applyKernelTuningWithDataplaneOK(cfg *config.Config, dataplaneOK bool) {
 	// Linux's `all` setting does not disable IPv6 Redirect acceptance on
 	// existing interfaces. Apply the posture to every current sysctl
 	// interface, and remember it so transit-gate ip_forward writes can
@@ -1780,8 +1784,9 @@ func (d *Daemon) applyKernelTuning(cfg *config.Config) {
 	//
 	// This tail runs on every apply, so it is also a useful latency path, but
 	// the periodic tick remains authoritative for changes that happen outside
-	// apply/writer call sites.
-	d.evaluateArmCoverage("apply")
+	// apply/writer call sites. Only a completed dataplane apply (dataplaneOK)
+	// may recover an apply-stage coverage disarm (#19118).
+	d.evaluateArmCoverageWithRearm("apply", dataplaneOK)
 	d.reassertTransitGate("apply-tail")
 }
 

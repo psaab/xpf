@@ -423,6 +423,7 @@ func (m *Manager) handleUnexpectedHelperExitLocked(g *helperGeneration) {
 	// the truth.
 	m.proc = nil
 	m.procSup = nil
+	m.publishXSKLivenessProvenLocked()
 	// Retire the crashed generation's liveness after preserving the lock-free
 	// unexpected-exit election debt above. Intentional stop/retry teardown has
 	// its own preservation-aware retirement in stopLocked.
@@ -576,6 +577,7 @@ func (m *Manager) publishHelperSupervisorStateLocked() {
 		state.crashLooping = m.procGen == m.helperCrash.restartGen && m.helperCrash.CrashLooping()
 	}
 	m.helperSupervisorState.Store(state)
+	m.publishXSKLivenessProvenLocked()
 }
 
 // HelperSupervisorState reports whether a helper process is currently

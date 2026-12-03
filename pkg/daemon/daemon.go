@@ -156,6 +156,14 @@ type Daemon struct {
 	// torn-down backend published on purpose (#6741), so a non-nil cell is
 	// not proof of an armed forwarding path.
 	dataplaneArmed atomic.Bool
+	// dataplaneDisarmOrigin records why dataplaneArmed is currently false
+	// (#19118). Cleared to dataplaneDisarmNone whenever the dataplane arms, and
+	// stamped under transitGateMu on every disarm transition. Only an
+	// apply-stage arm-coverage failure (dataplaneDisarmApplyCoverage) is
+	// eligible for apply-boundary re-arm; boot/Start failures, deliberate
+	// not-armed states, and rxvlan-audit quarantines remain strictly one-way
+	// until their own owning boundary acts.
+	dataplaneDisarmOrigin atomic.Uint32
 	// bondGhostReapDone latches after this process's first interface
 	// reconcile so the #16587 untracked peer-fabric ghost reap runs only
 	// in the upgrade window, never on every commit.

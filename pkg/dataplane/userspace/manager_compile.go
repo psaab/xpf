@@ -800,6 +800,7 @@ func (m *Manager) applyCompiledSnapshot(
 	m.rebuildMonitoredIfindexes()
 	m.pendingFullSnapshotMetadata = false
 	m.publishedSnapshot = snap.Generation
+	m.publishXSKLivenessProvenLocked()
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
 	// #2079: this full apply_snapshot succeeded — record the applied
 	// (config, generation) for the NAT pool-utilization-alarm monitor.

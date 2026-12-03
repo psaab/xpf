@@ -103,6 +103,7 @@ func (m *Manager) syncSnapshotLocked() error {
 		// or break the same-plan-during-XSK-startup exception.
 		hash, hashOK := snapshotContentHash(m.lastSnapshot)
 		m.publishedSnapshot = m.lastSnapshot.Generation
+		m.publishXSKLivenessProvenLocked()
 		m.pendingFullSnapshotMetadata = false
 		m.publishedPlanKey = snapshotBindingPlanKey(m.lastSnapshot)
 		// #2079: the helper already reports this generation as applied
@@ -245,6 +246,7 @@ func (m *Manager) syncSnapshotLocked() error {
 		// Still update the published generation so subsequent checks pass.
 		m.pendingFullSnapshotMetadata = false
 		m.publishedSnapshot = m.lastSnapshot.Generation
+		m.publishXSKLivenessProvenLocked()
 		// The retained snapshot is content-equivalent to the helper's already
 		// published state, so this is a successful convergence boundary for its
 		// scheduler metadata even though no control request is needed.
@@ -331,6 +333,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	m.pendingFullSnapshotMetadata = false
 	m.rebuildMonitoredIfindexes()
 	m.publishedSnapshot = m.lastSnapshot.Generation
+	m.publishXSKLivenessProvenLocked()
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
 	// #2079: deferred full apply_snapshot succeeded — record applied.
 	m.markAppliedSnapshotLocked()
