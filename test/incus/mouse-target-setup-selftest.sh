@@ -234,7 +234,7 @@ for spec in \
         MOUSE_TARGET_VLAN=50 \
         MOUSE_TARGET_IPERF_PROVIDER=units)"
     if [[ "$(<"${TMP}/rc")" == 0 ]] \
-        && grep -q "^${want_ref} :: python3 - ${dmz4} ${gw4} eth0$" "${TMP}/exec.log.ref" \
+        && grep -qxF "${want_ref} :: python3 - ${dmz4} ${gw4} eth0" "${TMP}/exec.log.ref" \
         && ! grep -q "$tname" "${TMP}/incus.log" \
         && [[ "$unit" == *"addr replace ${dmz4}/24 dev eth0"* \
            && "$unit" == *"addr replace ${dmz6}/64 dev eth0"* \
