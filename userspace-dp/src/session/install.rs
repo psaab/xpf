@@ -1023,16 +1023,43 @@ impl SessionTable {
         // id takes the incoming state. TCP with a carried id only, so other
         // imports pay no extra lookup.
         let wire_handshake = match wire_handshake {
-            Some(incoming) if wire_session_id != 0 => match self.entry_by_key_quiet(&key) {
-                Some(existing)
-                    if existing.session_id == wire_session_id
-                        && TcpHandshakeState::stage_rank(existing.tcp_handshake_state_wire(protocol))
-                            > TcpHandshakeState::stage_rank(incoming.to_wire()) =>
+            Some(incoming)
+                if wire_session_id != 0 && incoming != TcpHandshakeState::Established =>
+            {
+                let mut best_wire = incoming.to_wire();
+                let mut best_rank = TcpHandshakeState::stage_rank(best_wire);
+                if let Some(existing) = self.entry_by_key_quiet(&key)
+                    && existing.session_id == wire_session_id
                 {
-                    TcpHandshakeState::from_wire(existing.tcp_handshake_state_wire(protocol))
+                    let existing_wire = existing.tcp_handshake_state_wire(protocol);
+                    let existing_rank = TcpHandshakeState::stage_rank(existing_wire);
+                    if existing_rank > best_rank {
+                        best_wire = existing_wire;
+                        best_rank = existing_rank;
+                    }
                 }
-                _ => Some(incoming),
-            },
+                // #18530: keep same-incarnation companion handshake stage
+                // monotonic across halves on synced import too. On a split-RSS
+                // flow, Worker B can materialize and promote `reverse` to
+                // `HandshakePending` before draining Worker A's queued
+                // `Opening` `UpsertSynced(forward)`; inheriting the non-closing
+                // opposite-direction companion's higher stage prevents
+                // installing `forward` behind `reverse` at `Opening` (which
+                // would later refuse `HandshakeRelay::Completed`).
+                let companion_key = reverse_session_key(&key, decision.nat);
+                if companion_key != key
+                    && let Some(companion) = self.entry_by_key_quiet(&companion_key)
+                    && companion.session_id == wire_session_id
+                    && companion.metadata.is_reverse != metadata.is_reverse
+                    && !companion.closing
+                {
+                    let companion_wire = companion.tcp_handshake_state_wire(protocol);
+                    if TcpHandshakeState::stage_rank(companion_wire) > best_rank {
+                        best_wire = companion_wire;
+                    }
+                }
+                TcpHandshakeState::from_wire(best_wire)
+            }
             other => other,
         };
         // Reject peer data that would clobber a locally-owned session

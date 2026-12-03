@@ -2297,6 +2297,13 @@ impl SessionTable {
             .map(|entry| (entry.decision, entry.metadata.clone(), entry.origin))
     }
 
+    /// Zero-clone `(origin, closing)` query for conntrack refresh slices (#18530).
+    #[inline]
+    pub(crate) fn origin_and_closing_for(&self, key: &SessionKey) -> Option<(SessionOrigin, bool)> {
+        self.entry_by_key_quiet(key)
+            .map(|entry| (entry.origin, entry.closing))
+    }
+
     /// The reverse policy path needs the forward companion's route provenance
     /// as well as its verdict and origin: a fresh reply stamp cannot make a
     /// FIB-stale forward decision current.
