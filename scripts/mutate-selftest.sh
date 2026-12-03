@@ -12,7 +12,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/mutate-lib.sh"
 
 fails=0
-W="$({ [ -n "${TMPDIR:-}" ] || mkdir -p /var/worktrees/.cache/tmpdir; } && mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-mutate-selftest.XXXXXX")"
+W="$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-mutate-selftest.XXXXXX")" || { echo "FATAL: mktemp failed" >&2; exit 1; }
 trap 'rm -rf "$W"' EXIT
 
 ck() { # ck <desc> <want> <got>

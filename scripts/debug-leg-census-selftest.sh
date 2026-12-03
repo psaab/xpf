@@ -23,7 +23,10 @@ fi
 
 mk_fixture() {
 	local d
-	d=$({ [ -n "${TMPDIR:-}" ] || mkdir -p /var/worktrees/.cache/tmpdir; } && mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/debug-leg-census-cell.XXXXXXXX")
+	d=$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/debug-leg-census-cell.XXXXXXXX") || {
+		echo "FATAL: mktemp failed" >&2
+		return 1
+	}
 	cat >"$d/census.json" <<'EOF'
 {"targets":[{"name":"fixture-bin","kind":"bin","listed":["frame::keep","nat::ignored","nat::second_ignored"],"ignored":["nat::ignored","nat::second_ignored"]},{"name":"fixture-test","kind":"test","listed":["session::keep","checksum::excluded"],"ignored":[]}]}
 EOF
@@ -47,7 +50,7 @@ expect_fail() {
 	local needle=$2
 	local mutator=$3
 	local d
-	d=$(mk_fixture)
+	d=$(mk_fixture) || exit 1
 	"$mutator" "$d"
 	if run_fixture "$d" >"$d/out" 2>&1; then
 		bad "ESCAPE: $name -- validator still passed"
@@ -65,7 +68,7 @@ expect_fail_both() {
 	local needle_two=$3
 	local mutator=$4
 	local d
-	d=$(mk_fixture)
+	d=$(mk_fixture) || exit 1
 	"$mutator" "$d"
 	if run_fixture "$d" >"$d/out" 2>&1; then
 		bad "ESCAPE: $name -- validator still passed"
@@ -85,7 +88,7 @@ if python3 "$VALIDATOR" --self-test >/dev/null 2>&1; then
 else
 	bad "parser/classifier positive controls"
 fi
-d=$(mk_fixture)
+d=$(mk_fixture) || exit 1
 if run_fixture "$d" >"$d/out" 2>&1; then
 	ok "unmutated fixture: validator OK"
 else

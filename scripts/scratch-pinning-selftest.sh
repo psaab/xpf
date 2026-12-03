@@ -85,16 +85,29 @@ echo "ok: audited $(printf '%s\n' "$FILES" | wc -l) files for forbidden defaults
 # Positive pins.
 grep -q 'TMPDIR ?= /var/worktrees/.cache/tmpdir' "$root/Makefile" || { echo "FAIL: Makefile TMPDIR default missing"; fail=1; }
 grep -q 'GOTMPDIR ?= /wtgt' "$root/Makefile" || { echo "FAIL: Makefile GOTMPDIR default missing or not the short /wtgt root (#16494)"; fail=1; }
-# The EFFECTIVE default, read through make with the variable unset: #18839
-# (cd42a4572d) moved the literal behind CARGO_TARGET_DIR_SHARED with the same
-# value, and a grep for the old line read that as "missing".
-ctd_default=$(cd "$root" && env -u CARGO_TARGET_DIR make -s --no-print-directory --eval 'xpf-print-cargo-target-dir: ; @echo $(CARGO_TARGET_DIR)' xpf-print-cargo-target-dir 2>/dev/null)
+# The EFFECTIVE default, read through make with the variable (and inherited
+# MAKEFLAGS/MFLAGS) unset: #18839 (cd42a4572d) moved the literal behind
+# CARGO_TARGET_DIR_SHARED with the same value, and a grep for the old line
+# read that as "missing". Shadow mkdir in PATH with a no-op shim so
+# Makefile:58's parse-time `$(shell mkdir -p ... $(CARGO_TARGET_DIR))` does
+# not mutate /var/worktrees during read-only inspection (#19040).
+ctd_default=""
+ctd_shim=$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-ctd-shim.XXXXXX") || { echo "FAIL: cannot create shim dir for CARGO_TARGET_DIR check"; fail=1; }
+if [ -n "${ctd_shim:-}" ]; then
+  printf '#!/bin/sh\nexit 0\n' > "$ctd_shim/mkdir"
+  chmod +x "$ctd_shim/mkdir"
+  ctd_default=$(cd "$root" && env -u CARGO_TARGET_DIR -u MAKEFLAGS -u MFLAGS \
+    PATH="$ctd_shim:$PATH" \
+    TMPDIR="$ctd_shim" GOCACHE="$ctd_shim" GOTMPDIR="$ctd_shim" \
+    make -s --no-print-directory --eval 'xpf-print-cargo-target-dir: ; @echo $(CARGO_TARGET_DIR)' xpf-print-cargo-target-dir 2>/dev/null)
+  rm -rf "$ctd_shim"
+fi
 [ "$ctd_default" = /var/worktrees/.cache/cargo ] || { echo "FAIL: Makefile CARGO_TARGET_DIR default is '$ctd_default', not /var/worktrees/.cache/cargo"; fail=1; }
 grep -q 'TMPDIR=/wtgt' "$root/Makefile" || { echo "FAIL: memlock TMPDIR not pinned to the short root"; fail=1; }
 grep -q 'GOTMPDIR:-/wtgt' "$root/scripts/run-selftests.sh" || { echo "FAIL: run-selftests GOTMPDIR default missing or not the short /wtgt root (#16494)"; fail=1; }
 grep -q 'TMPDIR:-/var/worktrees/.cache/tmpdir' "$root/scripts/run-selftests.sh" || { echo "FAIL: run-selftests TMPDIR default missing"; fail=1; }
 grep -q 'mkdir -p "$WORK"' "$root/scripts/mutate.sh" || { echo "FAIL: mutate.sh lost mkdir -p \$WORK"; fail=1; }
-grep -q 'MUTATE_WORKDIR:-/var/worktrees/.cache/tmpdir' "$root/scripts/mutate.sh" || { echo "FAIL: mutate WORK not pinned"; fail=1; }
+grep -qF 'MUTATE_WORKDIR:-${TMPDIR:-/var/worktrees/.cache/tmpdir}' "$root/scripts/mutate.sh" || { echo "FAIL: mutate WORK not pinned"; fail=1; }
 # #16477: a templated mktemp whose parent may not exist (clean CI runner:
 # no /var/worktrees, TMPDIR unset) must create the pinned parent first or
 # check mktemp's status — an unchecked one leaves WORK empty and every
@@ -121,11 +134,12 @@ done
 # canary that stops binding reds here too. If /wtgt cannot be created
 # (unprivileged host without the dir), the positive leg SKIPs loudly
 # rather than falling back to a long root; the negative leg still runs.
-# #19040: create a workstation default only where its variable is unset; a
-# runner lane sets TMPDIR, GOCACHE and CARGO_TARGET_DIR and has no
-# /var/worktrees for this user to create.
-[ -n "${TMPDIR:-}" ] || mkdir -p /var/worktrees/.cache/tmpdir || { echo "FAIL: cannot create scratch dir /var/worktrees/.cache/tmpdir"; fail=1; }
-[ -n "${GOCACHE:-}" ] || mkdir -p /var/worktrees/.cache/go-build || { echo "FAIL: cannot create scratch dir /var/worktrees/.cache/go-build"; fail=1; }
+# #19040: ensure the active scratch dirs exist without touching /var/worktrees
+# when the caller sets TMPDIR/GOCACHE/CARGO_TARGET_DIR (a runner lane sets
+# these and has no /var/worktrees for this user to create, and TMPDIR may
+# point at a fresh directory that does not exist yet).
+mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" || { echo "FAIL: cannot create scratch dir ${TMPDIR:-/var/worktrees/.cache/tmpdir}"; fail=1; }
+mkdir -p "${GOCACHE:-/var/worktrees/.cache/go-build}" || { echo "FAIL: cannot create scratch dir ${GOCACHE:-/var/worktrees/.cache/go-build}"; fail=1; }
 [ -n "${CARGO_TARGET_DIR:-}" ] || mkdir -p /var/worktrees/.cache/cargo || { echo "FAIL: cannot create scratch dir /var/worktrees/.cache/cargo"; fail=1; }
 GO=${GO:-go}
 canary_out=""
@@ -139,8 +153,9 @@ else
   echo "SKIP: cannot create /wtgt; sunpath canary positive leg not run (create /wtgt writable to enable it)"
 fi
 # Any root past the budget reds the canary (a 28-char root already overruns
-# it); this one sits under TMPDIR when set (#19040) and is at least 51 chars
-# either way.
+# it); this one sits under TMPDIR when set (#19040). The 28-char suffix alone
+# makes sunpath-canary's full socket path at least 121 octets (even for
+# TMPDIR=/), well past the 107-octet AF_UNIX sun_path bound.
 longroot="${TMPDIR:-/var/worktrees/.cache}/go-tmp-canary-longroot-16494"
 mkdir -p "$longroot" || { echo "FAIL: cannot create long canary root"; fail=1; }
 if canary_out=$(GOTMPDIR="$longroot" TMPDIR="$longroot" GOCACHE="${GOCACHE:-/var/worktrees/.cache/go-build}" "$GO" run ./scripts/sunpath-canary 2>&1); then
@@ -149,24 +164,49 @@ else
   echo "ok: sunpath canary reds under long root ($longroot): $canary_out"
 fi
 rmdir "$longroot" 2>/dev/null || true
-# #19040: the workstation tmpdir default is created ONLY when TMPDIR is unset,
-# and a set TMPDIR is never overridden. A runner lane sets TMPDIR and has no
-# /var/worktrees; an unconditional `mkdir -p /var/worktrees/.cache/tmpdir`
-# failed there and a forced `TMPDIR=/var/worktrees/... mktemp` wrote outside
-# the lane, so selftests went red on every runner. Allowed forms carry their
-# guard on the same line: `[ -n "${TMPDIR:-}" ] || mkdir -p ...` or
-# `if [ -z "${TMPDIR:-}" ]; then mkdir -p ...`.
-scratch_unguarded=$(cd "$root" && grep -rnE --include='*.sh' --include='Makefile' \
-  'mkdir -p /var/worktrees/\.cache/tmpdir|TMPDIR=/var/worktrees/\.cache/tmpdir +mktemp' scripts test Makefile 2>/dev/null |
+# #19040: two independent censuses. The workstation tmpdir default is created
+# ONLY when TMPDIR is unset, and a set TMPDIR is never overridden. A runner
+# lane sets TMPDIR and has no /var/worktrees; an unconditional
+# `mkdir -p /var/worktrees/.cache/tmpdir` failed there and a forced
+# `TMPDIR=/var/worktrees/...` wrote outside the lane.
+# (a) Unguarded `mkdir -p /var/worktrees/.cache/tmpdir` (prefer
+#     `mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}"`, or guard on the
+#     same line with `[ -n "${TMPDIR:-}" ] ||` / `-z "${TMPDIR:-}"`).
+scratch_unguarded_mkdir=$(cd "$root" && grep -rnE --include='*.sh' --include='Makefile' \
+  'mkdir -p ["'\'']?/var/worktrees/\.cache/tmpdir' scripts test Makefile 2>/dev/null |
   grep -vE '\[ -n "\$\{TMPDIR:-\}" \] \|\||-z "\$\{TMPDIR:-\}"' |
   grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' |
   grep -v '^scripts/scratch-pinning-selftest\.sh:' || true)
-if [ -n "$scratch_unguarded" ]; then
-  echo "FAIL: the workstation tmpdir default is created or forced without a TMPDIR-unset guard (#19040):"
-  printf '%s\n' "$scratch_unguarded" | head -10
+if [ -n "$scratch_unguarded_mkdir" ]; then
+  echo "FAIL: unguarded mkdir -p /var/worktrees/.cache/tmpdir without a TMPDIR-unset guard (#19040):"
+  printf '%s\n' "$scratch_unguarded_mkdir" | head -10
   fail=1
 else
-  echo "ok: every /var/worktrees/.cache/tmpdir default is guarded by an unset TMPDIR (#19040)"
+  echo "ok: no unguarded mkdir -p /var/worktrees/.cache/tmpdir (#19040)"
+fi
+# (b) Forced `TMPDIR=/var/worktrees/.cache/tmpdir` assignment or command
+#     prefix (NEVER exempted by a same-line guard, and NOT restricted to
+#     `+mktemp`; only a standalone fallback inside `if [ -z "${TMPDIR:-}" ]; then`
+#     is allowed).
+scratch_forced_tmpdir=$(cd "$root" && { printf 'Makefile\0'; find scripts test -type f -name '*.sh' ! -path 'scripts/scratch-pinning-selftest.sh' -print0; } |
+  xargs -0 awk '
+    FNR == 1 { prev = "" }
+    /^[[:space:]]*#/ { prev = $0; next }
+    /(^|[^A-Za-z0-9_])TMPDIR=["'\'']?\/var\/worktrees\/\.cache\/tmpdir/ {
+      guarded_fallback = (prev ~ /^[[:space:]]*if[[:space:]]+\[\[?[[:space:]]+-z[[:space:]]+"\$\{TMPDIR:-\}"[[:space:]]+\]\]?;[[:space:]]*then[[:space:]]*$/ &&
+                          $0 ~ /^[[:space:]]*(export[[:space:]]+)?TMPDIR=["'\'']?\/var\/worktrees\/\.cache\/tmpdir["'\'']?[[:space:]]*$/)
+      if (!guarded_fallback) {
+        print FILENAME ":" FNR ":" $0
+      }
+    }
+    { prev = $0 }
+  ' || true)
+if [ -n "$scratch_forced_tmpdir" ]; then
+  echo "FAIL: forced TMPDIR=/var/worktrees/.cache/tmpdir overrides caller TMPDIR (#19040):"
+  printf '%s\n' "$scratch_forced_tmpdir" | head -10
+  fail=1
+else
+  echo "ok: no forced TMPDIR=/var/worktrees/.cache/tmpdir overrides (#19040)"
 fi
 echo "scratch-pinning-selftest: fail=$fail"
 exit $fail

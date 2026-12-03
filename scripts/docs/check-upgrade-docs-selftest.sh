@@ -10,7 +10,7 @@
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 guard="$here/check-upgrade-docs.sh"
-tmp="$({ [ -n "${TMPDIR:-}" ] || mkdir -p /var/worktrees/.cache/tmpdir; } && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp -d)"
+tmp="$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && TMPDIR="${TMPDIR:-/var/worktrees/.cache/tmpdir}" mktemp -d)" || { echo "FATAL: mktemp failed" >&2; exit 1; }
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 

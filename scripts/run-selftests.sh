@@ -260,9 +260,6 @@ for s in $SH_SCRIPTS; do
 		skipl "$interp -n $s ($interp not installed)"
 		continue
 	fi
-	# #19040: the workstation default only when TMPDIR is unset; a runner lane
-	# sets TMPDIR and has no /var/worktrees.
-	if [ -z "${TMPDIR:-}" ]; then mkdir -p /var/worktrees/.cache/tmpdir; fi
 	if "$interp" -n "$s" 2>"$shn_err"; then
 		passl "$interp -n $s"
 	else
