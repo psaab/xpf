@@ -3009,6 +3009,7 @@ T12_FIXTURE_CLEANED=0
 t12_fixture_cleanup() {
     local rc=$?
     trap - EXIT INT TERM
+    set +e
     if [[ "$ACTIVE_FIXTURE_SETUP" == 1 ]]; then
         echo "t12-g2-9506: EXIT cleanup for live fixture count=$ACTIVE_FIXTURE_COUNT dir=$ACTIVE_FIXTURE_DIR" >&2
         if ! fix9506_teardown "$ACTIVE_FIXTURE_COUNT" "$ACTIVE_FIXTURE_DIR"; then

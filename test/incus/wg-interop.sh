@@ -66,23 +66,58 @@ wg_teardown_cli() {
     fi
 }
 wg_record_failover_rgs() {
-    WG_FAILOVER_RGS="$1"
-    if [[ -n "${EVID:-}" && -d "${EVID}" ]]; then
-        printf '%s\n' "$1" >"${EVID}/failover-rgs" 2>/dev/null || true
+    local -a merged=() parts=()
+    local src line rg existing seen file_rgs=""
+    if [[ -n "${EVID:-}" && -f "${EVID}/failover-rgs" ]]; then
+        file_rgs="$(cat "${EVID}/failover-rgs" 2>/dev/null || true)"
+    fi
+    for src in "${WG_FAILOVER_RGS:-}" "$file_rgs" "${1:-}"; do
+        [[ -n "$src" ]] || continue
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            parts=()
+            IFS=$' \t' read -r -a parts <<<"$line"
+            for rg in "${parts[@]+"${parts[@]}"}"; do
+                [[ -n "$rg" ]] || continue
+                seen=0
+                for existing in "${merged[@]+"${merged[@]}"}"; do
+                    [[ "$existing" == "$rg" ]] && { seen=1; break; }
+                done
+                (( seen == 0 )) && merged+=("$rg")
+            done
+        done <<<"$src"
+    done
+    WG_FAILOVER_RGS="${merged[*]}"
+    if [[ -n "${EVID:-}" && -d "${EVID}" && -n "$WG_FAILOVER_RGS" ]]; then
+        printf '%s\n' "$WG_FAILOVER_RGS" >"${EVID}/failover-rgs" 2>/dev/null || true
     fi
 }
 wg_reset_manual_holds() {
-    local rgs="${WG_FAILOVER_RGS:-}"
-    if [[ -z "$rgs" && -n "${EVID:-}" && -f "${EVID}/failover-rgs" ]]; then
-        rgs="$(cat "${EVID}/failover-rgs" 2>/dev/null || true)"
+    local -a merged=() parts=()
+    local src line rg existing seen file_rgs=""
+    if [[ -n "${EVID:-}" && -f "${EVID}/failover-rgs" ]]; then
+        file_rgs="$(cat "${EVID}/failover-rgs" 2>/dev/null || true)"
     fi
-    [[ -n "$rgs" ]] || return 0
-    # shellcheck disable=SC2086
+    for src in "${WG_FAILOVER_RGS:-}" "$file_rgs"; do
+        [[ -n "$src" ]] || continue
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            parts=()
+            IFS=$' \t' read -r -a parts <<<"$line"
+            for rg in "${parts[@]+"${parts[@]}"}"; do
+                [[ -n "$rg" ]] || continue
+                seen=0
+                for existing in "${merged[@]+"${merged[@]}"}"; do
+                    [[ "$existing" == "$rg" ]] && { seen=1; break; }
+                done
+                (( seen == 0 )) && merged+=("$rg")
+            done
+        done <<<"$src"
+    done
+    [[ "${#merged[@]}" -gt 0 ]] || return 0
     HA_TEARDOWN_CLI_RUNNER=wg_teardown_cli \
-        ha_teardown_reset_manual_holds "$FW0" "$FW1" ${rgs} || true
+        ha_teardown_reset_manual_holds "$FW0" "$FW1" "${merged[@]}" || true
 }
 wg_arm_manual_hold_trap() {
-    trap 'rc=$?; trap - EXIT INT TERM; wg_reset_manual_holds; exit "$rc"' EXIT
+    trap 'rc=$?; trap - EXIT INT TERM; set +e; wg_reset_manual_holds; exit "$rc"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
@@ -151,10 +186,16 @@ run_teardown_on_fail() {
     if ! : >>"$tf" 2>/dev/null; then
         tf=/dev/null
     fi
-    ( teardown >>"$tf" 2>&1 ) 2>/dev/null || ts=$?
+    (
+        trap 'rc=$?; trap - EXIT; set +e; wg_reset_manual_holds; exit "$rc"' EXIT
+        { teardown >>"$tf" 2>&1; } 2>/dev/null
+    ) || ts=$?
     if [ "$ts" -ne 0 ]; then
         ts=0
-        ( teardown >>/dev/null 2>&1 ) 2>/dev/null || ts=$?
+        (
+            trap 'rc=$?; trap - EXIT; set +e; wg_reset_manual_holds; exit "$rc"' EXIT
+            { teardown >>/dev/null 2>&1; } 2>/dev/null
+        ) || ts=$?
     fi
     [ "$ts" -eq 0 ] || warn "failure-teardown itself failed (rc=$ts)" || true
     return 0
@@ -1395,7 +1436,7 @@ case "${CMD}" in
         # Manual failover holds (even if teardown itself aborted via fail());
         # the helper always returns 0, so the original status is preserved.
         # --keep still keeps the peer for triage.
-        trap 'rc=$?; trap - EXIT INT TERM; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail; fi; fi; wg_reset_manual_holds; exit ${CLEANED_RC:-$rc}' EXIT
+        trap 'rc=$?; trap - EXIT INT TERM; set +e; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail || true; fi; fi; wg_reset_manual_holds; exit ${CLEANED_RC:-$rc}' EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
         gen_keys   # idempotent — reloads persisted keys for standalone phases
@@ -1412,7 +1453,7 @@ case "${CMD}" in
         # Same failure-cleanup discipline as `test)` above, replacing the old
         # ERR trap (which `fail()`'s direct exits never fired). See
         # run_teardown_on_fail: cleanup cannot mask the phase status.
-        trap 'rc=$?; trap - EXIT INT TERM; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail; fi; fi; wg_reset_manual_holds; exit ${CLEANED_RC:-$rc}' EXIT
+        trap 'rc=$?; trap - EXIT INT TERM; set +e; if [ -z "${CLEANED:-}" ]; then CLEANED=1; CLEANED_RC=$rc; if [ $rc -ne 0 ]; then warn "FAILURE rc=${rc} — running teardown (peer kept for triage if --keep)" || true; run_teardown_on_fail || true; fi; fi; wg_reset_manual_holds; exit ${CLEANED_RC:-$rc}' EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
         preflight; provision; configure_p1

@@ -425,12 +425,12 @@ if [[ "$WITH_FAILOVER" -eq 1 ]]; then
 			# left inverted for the next lane.
 			incus exec "$FW0" -- "$CLI" -c "request chassis cluster failover redundancy-group $rg node 0" >/dev/null 2>&1 || true
 		done
-		sleep "$HI_SETTLE"
+		sleep "$HI_SETTLE" || true
 		# #18757: reset ManualFailover holds on both nodes and verify no
 		# Manual=yes remains on either node.
 		HA_TEARDOWN_CLI_BIN="$CLI" ha_teardown_reset_manual_holds "$FW0" "$FW1" 1 2 || true
 	}
-	trap 'rc=$?; trap - EXIT INT TERM; restore_primacy; cleanup_ssh_probe_listener; exit "$rc"' EXIT
+	trap 'rc=$?; trap - EXIT INT TERM; set +e; restore_primacy || true; cleanup_ssh_probe_listener || true; exit "$rc"' EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 

@@ -222,7 +222,10 @@ wait_for_rg_owner() {
 
 MOVED_RGS=""
 userspace_teardown_cli() {
-	run_vm "$1" "cli -c \"$2\""
+	local inner q
+	inner="$(printf 'cli -c %q' "$2")"
+	q="$(printf '%q ' incus exec "$1" -- bash -lc "$inner")"
+	timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" sg incus-admin -c "$q" </dev/null
 }
 
 ensure_rg_owner() {
@@ -1308,7 +1311,7 @@ recent_interval_metric() {
 		printf 'recent iperf3 event stream: capture unavailable\n' >&2
 		return 2
 	fi
-	if ! recent_file=$(mkdir -p /var/worktrees/.cache/tmpdir && mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/ha-recent-iperf.XXXXXX"); then
+	if ! recent_file=$(mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" && mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/ha-recent-iperf.XXXXXX"); then
 		printf 'recent iperf3 event stream: local capture unavailable\n' >&2
 		return 2
 	fi

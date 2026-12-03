@@ -2450,11 +2450,15 @@ fi
 # ha_status_manual_holds_for_rgs [rg1 rg2 ...]
 # Reads `show chassis cluster status` from stdin and inspects the requested
 # redundancy groups (or all RGs present when called with no arguments).
-#   Status 0: all requested RGs observed, NO Manual=yes on any row.
+# When a `Node name: nodeN` header is present, requires the local node's own
+# row to appear exactly once for every checked RG (a peer-only or duplicate
+# local row fails closed with status 2).
+#   Status 0: all requested RGs observed with local row, NO Manual=yes.
 #   Status 1: one or more requested RGs still show Manual=yes; prints one
 #             `<node> RG<rg> status=<status> Manual=yes` line per hold to stdout.
-#   Status 2: status input is empty, unreadable, or missing a requested RG;
-#             writes reason to stderr.
+#   Status 2: status input is empty, unreadable, or missing/duplicated a
+#             requested RG or its local-node row; writes reason to stderr
+#             (still prints any detected Manual=yes holds to stdout first).
 ha_status_manual_holds_for_rgs() {
 	python3 -c '
 import re
@@ -2474,6 +2478,7 @@ if not text.strip():
     print("manual-hold check: empty show chassis cluster status output", file=sys.stderr)
     raise SystemExit(2)
 
+node_name_header = re.compile(r"^Node name:\s*(node\d+)\b", re.IGNORECASE)
 rg_header = re.compile(r"^Redundancy group:\s*(\d+)\b")
 # Production FormatStatus row (pkg/cluster/status.go):
 #   node0  200      secondary-hold no       yes      None
@@ -2484,17 +2489,28 @@ node_row = re.compile(
     re.IGNORECASE,
 )
 
+local_node = None
+conflicting_node_name = False
 seen_rgs = set()
 seen_node_rows = {}
+seen_local_rows = {}
 holds = []
 current_rg = None
 
 for line in text.splitlines():
+    m = node_name_header.match(line)
+    if m:
+        parsed_node = m.group(1).lower()
+        if local_node is not None and local_node != parsed_node:
+            conflicting_node_name = True
+        local_node = parsed_node
+        continue
     m = rg_header.match(line)
     if m:
         current_rg = m.group(1)
         seen_rgs.add(current_rg)
         seen_node_rows.setdefault(current_rg, 0)
+        seen_local_rows.setdefault(current_rg, 0)
         continue
     if current_rg is None:
         continue
@@ -2502,28 +2518,51 @@ for line in text.splitlines():
     if m:
         node, status, _preempt, manual = m.group(1), m.group(2), m.group(3), m.group(4).lower()
         seen_node_rows[current_rg] = seen_node_rows.get(current_rg, 0) + 1
+        if local_node is not None and node.lower() == local_node:
+            seen_local_rows[current_rg] = seen_local_rows.get(current_rg, 0) + 1
         if want_rgs and current_rg not in want_rgs:
             continue
         if manual == "yes":
             holds.append(f"{node} RG{current_rg} status={status} Manual=yes")
+
+if holds:
+    for item in holds:
+        print(item)
+
+if conflicting_node_name:
+    print("manual-hold check: conflicting Node name headers in status output", file=sys.stderr)
+    raise SystemExit(2)
 
 if not seen_rgs:
     print("manual-hold check: no Redundancy group sections in status output", file=sys.stderr)
     raise SystemExit(2)
 
 check_rgs = want_rgs if want_rgs else sorted(seen_rgs, key=int)
-missing = [rg for rg in check_rgs if rg not in seen_rgs or seen_node_rows.get(rg, 0) == 0]
+missing = []
+for rg in check_rgs:
+    if rg not in seen_rgs:
+        missing.append(rg)
+    elif local_node is not None:
+        if seen_local_rows.get(rg, 0) != 1:
+            missing.append(rg)
+    elif seen_node_rows.get(rg, 0) == 0:
+        missing.append(rg)
+
 if missing:
     missing_csv = ",".join(missing)
-    print(
-        f"manual-hold check: RG(s) missing or unreadable in status output: {missing_csv}",
-        file=sys.stderr,
-    )
+    if local_node is not None:
+        print(
+            f"manual-hold check: RG(s) missing, duplicated, or lacking local {local_node} row in status output: {missing_csv}",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"manual-hold check: RG(s) missing or unreadable in status output: {missing_csv}",
+            file=sys.stderr,
+        )
     raise SystemExit(2)
 
 if holds:
-    for item in holds:
-        print(item)
     raise SystemExit(1)
 
 raise SystemExit(0)
@@ -2558,20 +2597,24 @@ ha_verify_no_manual_holds() {
 	fi
 	local fw0="$1" fw1="$2"
 	shift 2
-	local -a rgs=()
-	local tok rg seen existing
+	local -a rgs=() parts=()
+	local tok tok_line rg seen existing
 	for tok in "$@"; do
-		for rg in $tok; do
-			if [[ ! "$rg" =~ ^[0-9]+$ ]]; then
-				printf 'WARN: ha_verify_no_manual_holds: invalid RG id %q\n' "$rg" >&2
-				return 2
-			fi
-			seen=0
-			for existing in "${rgs[@]+"${rgs[@]}"}"; do
-				[[ "$existing" == "$rg" ]] && { seen=1; break; }
+		while IFS= read -r tok_line || [[ -n "$tok_line" ]]; do
+			parts=()
+			IFS=$' \t' read -r -a parts <<<"$tok_line"
+			for rg in "${parts[@]+"${parts[@]}"}"; do
+				if [[ ! "$rg" =~ ^[0-9]+$ ]]; then
+					printf 'WARN: ha_verify_no_manual_holds: invalid RG id %q\n' "$rg" >&2
+					return 2
+				fi
+				seen=0
+				for existing in "${rgs[@]+"${rgs[@]}"}"; do
+					[[ "$existing" == "$rg" ]] && { seen=1; break; }
+				done
+				(( seen == 0 )) && rgs+=("$rg")
 			done
-			(( seen == 0 )) && rgs+=("$rg")
-		done
+		done <<<"$tok"
 	done
 	if [[ "${#rgs[@]}" -eq 0 ]]; then
 		printf 'WARN: ha_verify_no_manual_holds: no redundancy groups specified\n' >&2
@@ -2607,8 +2650,16 @@ ha_verify_no_manual_holds() {
 			done <<<"$out"
 		elif [[ "$rc" -ne 0 ]]; then
 			(( overall == 0 )) && overall=2
-			printf 'WARN: teardown manual-hold verify: %s status unreadable for RG(s) %s (%s)\n' \
-				"$node" "${rgs[*]}" "${out:-parse error}" >&2
+			while IFS= read -r line; do
+				[[ -n "$line" ]] || continue
+				if [[ "$line" == *"Manual=yes"* ]]; then
+					printf 'WARN: teardown manual-hold verify: %s still reports %s after failover reset (precondition change — not silently repaired)\n' \
+						"$node" "$line" >&2
+				else
+					printf 'WARN: teardown manual-hold verify: %s status unreadable for RG(s) %s (%s)\n' \
+						"$node" "${rgs[*]}" "$line" >&2
+				fi
+			done <<<"${out:-parse error}"
 		fi
 	done
 	return "$overall"
@@ -2628,20 +2679,24 @@ ha_teardown_reset_manual_holds() {
 	fi
 	local fw0="$1" fw1="$2"
 	shift 2
-	local -a rgs=()
-	local tok rg seen existing
+	local -a rgs=() parts=()
+	local tok tok_line rg seen existing
 	for tok in "$@"; do
-		for rg in $tok; do
-			if [[ ! "$rg" =~ ^[0-9]+$ ]]; then
-				printf 'WARN: ha_teardown_reset_manual_holds: invalid RG id %q\n' "$rg" >&2
-				return 2
-			fi
-			seen=0
-			for existing in "${rgs[@]+"${rgs[@]}"}"; do
-				[[ "$existing" == "$rg" ]] && { seen=1; break; }
+		while IFS= read -r tok_line || [[ -n "$tok_line" ]]; do
+			parts=()
+			IFS=$' \t' read -r -a parts <<<"$tok_line"
+			for rg in "${parts[@]+"${parts[@]}"}"; do
+				if [[ ! "$rg" =~ ^[0-9]+$ ]]; then
+					printf 'WARN: ha_teardown_reset_manual_holds: invalid RG id %q\n' "$rg" >&2
+					return 2
+				fi
+				seen=0
+				for existing in "${rgs[@]+"${rgs[@]}"}"; do
+					[[ "$existing" == "$rg" ]] && { seen=1; break; }
+				done
+				(( seen == 0 )) && rgs+=("$rg")
 			done
-			(( seen == 0 )) && rgs+=("$rg")
-		done
+		done <<<"$tok"
 	done
 	if [[ "${#rgs[@]}" -eq 0 ]]; then
 		printf 'WARN: ha_teardown_reset_manual_holds: no redundancy groups specified\n' >&2

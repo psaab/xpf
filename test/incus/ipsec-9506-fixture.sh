@@ -89,7 +89,9 @@ fix9506_remote() {
 source "${FIX9506_SCRIPT_DIR}/ha-assurance-lib.sh"
 
 fix9506_teardown_cli() {
-    fix9506_remote "$1" "/usr/local/sbin/cli -c '$2'"
+    local q
+    q="$(printf '%q ' incus exec -n "$1" -- /usr/local/sbin/cli -c "$2")"
+    timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" sg incus-admin -c "$q" </dev/null
 }
 
 fix9506_incus() {
@@ -522,19 +524,26 @@ fix9506_rg_restore() {
     local rg="$1" want="$2" manual="$3" state got_owner got_manual n
     fix9506_cluster_env
     if [[ "$manual" == no ]]; then
+        local move_rc=0
         got_owner="$(fix9506_rg_primary "$FIX9506_NODE0" "$rg" 2>/dev/null || true)"
         if [[ "$got_owner" != "$want" ]]; then
-            fix9506_remote "$FIX9506_NODE0" "/usr/local/sbin/cli -c 'request chassis cluster failover redundancy-group $rg node ${want#node}'" >/dev/null 2>&1 || return 1
-            for ((n = 0; n < 60; n++)); do
-                got_owner="$(fix9506_rg_primary "$FIX9506_NODE0" "$rg" 2>/dev/null || true)"
-                [[ "$got_owner" == "$want" ]] && break
-                sleep 5
-            done
-            [[ "$got_owner" == "$want" ]] || return 1
+            if fix9506_remote "$FIX9506_NODE0" "/usr/local/sbin/cli -c 'request chassis cluster failover redundancy-group $rg node ${want#node}'" >/dev/null 2>&1; then
+                for ((n = 0; n < 60; n++)); do
+                    got_owner="$(fix9506_rg_primary "$FIX9506_NODE0" "$rg" 2>/dev/null || true)"
+                    [[ "$got_owner" == "$want" ]] && break
+                    sleep 5
+                done
+                [[ "$got_owner" == "$want" ]] || move_rc=1
+            else
+                move_rc=1
+            fi
         fi
-        # #18757: reset ManualFailover on BOTH nodes and verify no Manual=yes remains.
+        # #18757: reset ManualFailover on BOTH nodes and verify no Manual=yes remains
+        # (including before returning on a failed/timed-out restore move so we never
+        # leave a fresh Manual pin behind).
         HA_TEARDOWN_CLI_RUNNER=fix9506_teardown_cli \
             ha_teardown_reset_manual_holds "$FIX9506_NODE0" "$FIX9506_NODE1" "$rg" || return 1
+        (( move_rc == 0 )) || return 1
     else
         fix9506_remote "$FIX9506_NODE0" "/usr/local/sbin/cli -c 'request chassis cluster failover redundancy-group $rg node ${want#node}'" >/dev/null 2>&1 || return 1
     fi

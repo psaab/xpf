@@ -3315,6 +3315,26 @@ class ManualHoldTeardown18757(unittest.TestCase):
         self.assertIn("could not verify Manual failover state", msg)
         self.assertIn("node1 RG0", msg)
 
+    def test_transport_exception_on_one_node_still_checks_peer_hold(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {0: 0})
+        c.manual[(1, 0)] = True
+        c.stuck_manual.add((1, 0))
+        soak_run = soak.Soak(soak.Config(moves=1, rgs="0", traffic=False, helper_check=False, outdir="/tmp"), c)
+        orig_status = c.status
+
+        def flaky_status(node):
+            if node == 0:
+                raise RuntimeError("incus transport timeout")
+            return orig_status(node)
+
+        c.status = flaky_status
+        msg = soak_run.reset_manual_holds([0])
+        self.assertIn("Manual=yes remains after failover reset", msg)
+        self.assertIn("node1 RG0", msg)
+        self.assertIn("could not verify Manual failover state", msg)
+        self.assertIn("node0 status read failed (incus transport timeout)", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

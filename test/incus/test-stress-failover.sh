@@ -88,7 +88,8 @@ instance_running() {
 cleanup() {
 	local rc=$?
 	trap - EXIT INT TERM
-	info "Cleanup: killing iperf3, resetting failover flags"
+	set +e
+	info "Cleanup: killing iperf3, resetting failover flags" || true
 	incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
 	for rg in 0 1 2; do
 		incus exec "$FW0" -- cli -c "request chassis cluster failover reset redundancy-group $rg" 2>/dev/null || true
@@ -97,7 +98,7 @@ cleanup() {
 	# With preempt=false, resetting the flag alone doesn't move VRRP.
 	# Explicitly request RG1 back to fw0 so the next test starts clean.
 	incus exec "$FW0" -- cli -c 'request chassis cluster failover redundancy-group 1 node 0' 2>/dev/null || true
-	sleep 2
+	sleep 2 || true
 	# #18757: clear ManualFailover holds left by the failback/preflight moves
 	# on both nodes and verify no Manual=yes remains.
 	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true

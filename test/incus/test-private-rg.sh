@@ -415,7 +415,7 @@ main() {
 
 	case "$mode" in
 		enable)
-			trap 'rc=$?; trap - EXIT INT TERM; privrg_teardown_manual_holds; exit "$rc"' EXIT
+			trap 'rc=$?; trap - EXIT INT TERM; set +e; privrg_teardown_manual_holds; exit "$rc"' EXIT
 			trap 'exit 130' INT
 			trap 'exit 143' TERM
 			enable_private_rg

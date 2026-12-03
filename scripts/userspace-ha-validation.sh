@@ -240,7 +240,10 @@ rg_primary_node() {
 
 USERSPACE_FAILOVER_ISSUED=0
 userspace_teardown_cli() {
-	run_vm "$1" "cli -c \"$2\""
+	local inner q
+	inner="$(printf 'cli -c %q' "$2")"
+	q="$(printf '%q ' incus exec "$1" -- bash -lc "$inner")"
+	timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" sg incus-admin -c "$q" </dev/null
 }
 
 ensure_preferred_active_node() {
