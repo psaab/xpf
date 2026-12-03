@@ -86,6 +86,9 @@ type rollbackJoin16678 struct {
 	mu     sync.Mutex
 	closed bool
 	wg     sync.WaitGroup
+	// gens records the generation argument passed to every admitted rollback
+	// execution in admission order (#19107).
+	gens []uint64
 	// beforeRun, when set, runs after admission and before the execution
 	// (a cell holds a retry here until its fault has cleared).
 	beforeRun func()
@@ -107,6 +110,7 @@ func (j *rollbackJoin16678) wrap(run func(gen uint64)) func(gen uint64) {
 			return
 		}
 		j.wg.Add(1)
+		j.gens = append(j.gens, gen)
 		before, after := j.beforeRun, j.afterRun
 		j.mu.Unlock()
 		defer j.wg.Done()
@@ -118,6 +122,12 @@ func (j *rollbackJoin16678) wrap(run func(gen uint64)) func(gen uint64) {
 			after()
 		}
 	}
+}
+
+func (j *rollbackJoin16678) gensSnapshot() []uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return append([]uint64(nil), j.gens...)
 }
 
 // close refuses every later execution (a timer that fires after the test,
@@ -559,5 +569,138 @@ func TestRollbackJoinWaitsForAPromotedRetry19089(t *testing.T) {
 	case <-joined:
 	case <-time.After(10 * time.Second):
 		t.Fatal("cleanup never returned after the retry finished")
+	}
+}
+
+// TestRollbackRetryPinsGenerationAcrossNestedCommitConfirmed19107 pins the
+// generation of the daemon's 1 s commit-confirmed rollback retry (#19107,
+// kills R19's mutant where RetryConfirmedRollback dispatches the store's
+// current confirmGen instead of its gen argument):
+//  1. A first-commit rollback at g1 fails BeginFirstCommitHostAuthCloseout
+//     (non-empty dir at .configdb/first-commit-hostauth-closeout.json),
+//     leaving the window pending and scheduling RetryConfirmedRollback(g1).
+//  2. Before storage recovers, a nested CommitConfirmed(10) re-arms the
+//     window as g2 != g1.
+//  3. Storage recovers and the scheduled retry runs.
+//  4. The retry MUST carry g1 (not g2), be ignored as superseded, and leave
+//     g2's window pending (box NOT rolled back to bootstrap).
+//  5. Positive twin: RetryConfirmedRollback(g2) carries g2 and rolls back g2
+//     to bootstrap cleanly.
+func TestRollbackRetryPinsGenerationAcrossNestedCommitConfirmed19107(t *testing.T) {
+	rec := &rollbackDHCPRecorder16678{recordingDHCPApplier9349: &recordingDHCPApplier9349{}}
+	d, s, join := newFirstCommitRollbackDaemonJoined16678(t, rec)
+	armFirstCommitConfirmed16678(t, s)
+	g1 := s.ConfirmGenForTesting()
+
+	block := filepath.Join(join.stateDir, ".configdb", "first-commit-hostauth-closeout.json")
+	if err := os.MkdirAll(filepath.Join(block, "keep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		admitted          atomic.Int32
+		runs              atomic.Int32
+		pendingAfterFirst atomic.Bool
+		g2Val             atomic.Uint64
+		setupErr          atomic.Value
+		ready             = make(chan struct{})
+		retryRan          = make(chan struct{})
+		readyOnce         sync.Once
+		retryOnce         sync.Once
+	)
+	signalReady := func() { readyOnce.Do(func() { close(ready) }) }
+	defer signalReady()
+
+	join.setBeforeRun(func() {
+		if admitted.Add(1) == 2 {
+			<-ready
+		}
+	})
+	join.setAfterRun(func() {
+		switch runs.Add(1) {
+		case 1:
+			// First attempt failed and scheduled RetryConfirmedRollback(g1).
+			// Re-arm with a nested CommitConfirmed(10) -> g2, then recover
+			// storage before letting the scheduled retry execute.
+			pendingAfterFirst.Store(s.IsConfirmPending())
+			if err := s.EnterConfigure(); err != nil {
+				setupErr.Store("EnterConfigure: " + err.Error())
+				signalReady()
+				return
+			}
+			if err := s.LoadOverride("system { host-name box-g2; }"); err != nil {
+				s.ExitConfigure()
+				setupErr.Store("LoadOverride: " + err.Error())
+				signalReady()
+				return
+			}
+			if _, err := s.CommitConfirmed(10); err != nil {
+				s.ExitConfigure()
+				setupErr.Store("CommitConfirmed(10): " + err.Error())
+				signalReady()
+				return
+			}
+			s.ExitConfigure()
+			g2Val.Store(s.ConfirmGenForTesting())
+			if err := os.RemoveAll(block); err != nil {
+				setupErr.Store("RemoveAll: " + err.Error())
+			}
+			signalReady()
+		case 2:
+			retryOnce.Do(func() { close(retryRan) })
+		}
+	})
+
+	go s.InvokeRollbackTimerForTesting(g1)
+
+	select {
+	case <-retryRan:
+	case <-time.After(10 * time.Second):
+		if err, _ := setupErr.Load().(string); err != "" {
+			t.Fatalf("FIXTURE: %s", err)
+		}
+		t.Fatalf("#19107: scheduled rollback retry did not run (admitted=%d runs=%d pending=%v)",
+			admitted.Load(), runs.Load(), s.IsConfirmPending())
+	}
+	if err, _ := setupErr.Load().(string); err != "" {
+		t.Fatalf("FIXTURE: %s", err)
+	}
+	if !pendingAfterFirst.Load() {
+		t.Fatal("FIXTURE: first attempt promoted; no retry was scheduled")
+	}
+	g2 := g2Val.Load()
+	if g2 == 0 || g2 == g1 {
+		t.Fatalf("FIXTURE: nested CommitConfirmed did not advance generation (g1=%d g2=%d)", g1, g2)
+	}
+
+	gens := join.gensSnapshot()
+	if len(gens) < 2 || gens[0] != g1 || gens[1] != g1 {
+		t.Fatalf("#19107: rollback retry carried wrong generation: gens=%v, want [%d %d] (current confirmGen=%d)",
+			gens, g1, g1, g2)
+	}
+	if !s.IsConfirmPending() || s.ConfirmGenForTesting() != g2 {
+		t.Fatalf("#19107: stale g1 retry disturbed g2 confirm window (pending=%v gen=%d, want pending=true gen=%d)",
+			s.IsConfirmPending(), s.ConfirmGenForTesting(), g2)
+	}
+	if d.inBootstrap() {
+		t.Fatalf("#19107: stale g1 retry rolled the daemon back to bootstrap despite active g2=%d window", g2)
+	}
+	if active := s.ActiveConfig(); active == nil || active.System.HostName != "box-g2" {
+		t.Fatalf("#19107: active config disturbed by stale g1 retry: got %v, want box-g2", active)
+	}
+
+	// Positive twin: RetryConfirmedRollback(g2) dispatches g2 and rolls back
+	// g2 to bootstrap cleanly.
+	join.setBeforeRun(nil)
+	join.setAfterRun(nil)
+	s.RetryConfirmedRollback(g2)
+
+	gens = join.gensSnapshot()
+	if len(gens) < 3 || gens[len(gens)-1] != g2 {
+		t.Fatalf("#19107: positive RetryConfirmedRollback(%d) did not dispatch g2: gens=%v", g2, gens)
+	}
+	if s.IsConfirmPending() || !d.inBootstrap() {
+		t.Fatalf("#19107: positive RetryConfirmedRollback(%d) did not roll back g2 to bootstrap (pending=%v bootstrap=%v)",
+			g2, s.IsConfirmPending(), d.inBootstrap())
 	}
 }
