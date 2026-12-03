@@ -782,10 +782,10 @@ pub(super) fn refresh_runtime_view(
 /// pair (Go's neighbor push, `refresh_fabric_links`) publish first and bump
 /// second (Release). The snapshot loads Acquire, so if it already shows such
 /// a bump, the view load after it returns that publish or a later one. Every
-/// flow-cache seed of the tick stamps from this snapshot
-/// (`BindingWorker::tick_neighbor_epochs`). Loading the view first would let
-/// a seed pair the bumped epoch with the view published before the bump, and
-/// that entry would never be evicted.
+/// neighbor-dependent forwarding seed of the tick (deny seeds carry no epoch)
+/// stamps from this snapshot (`BindingWorker::tick_neighbor_epochs`). Loading
+/// the view first would let a seed pair the bumped epoch with the view
+/// published before the bump, and that entry would never be evicted.
 ///
 /// `after_snapshot` is a deterministic test seam that runs between the two
 /// steps. `worker_loop` passes a no-op closure, which this `#[inline]` generic
