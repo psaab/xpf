@@ -731,7 +731,9 @@ func TestSetClusterSyncedSessionV4PublishesReverseSessionToHelper(t *testing.T) 
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("RemoveMemlock: %v", err)
 	}
-	dir := t.TempDir()
+	// #19105: short socket dir — t.TempDir() embeds the full test name and
+	// pushes userspace-dp-sessions.sock to/past the 107-byte sun_path limit.
+	dir := shortSockDir9322(t)
 	controlSock := filepath.Join(dir, "control.sock")
 	sessionSock := filepath.Join(dir, "userspace-dp-sessions.sock")
 	ln, err := net.Listen("unix", sessionSock)
@@ -859,7 +861,9 @@ func TestSetClusterSyncedSessionV4MirrorFailureMarksHelperUnhealthy(t *testing.T
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("RemoveMemlock: %v", err)
 	}
-	dir := t.TempDir()
+	// #19105: keep derived userspace-dp-sessions.sock under sun_path so the
+	// dial fails with ENOENT (no listener) rather than EINVAL (path too long).
+	dir := shortSockDir9322(t)
 	m := New()
 	m.proc = &exec.Cmd{Process: &os.Process{Pid: 1}}
 	m.cfg.ControlSocket = filepath.Join(dir, "control.sock")
@@ -892,7 +896,9 @@ func TestSetClusterSyncedSessionV6MirrorFailureMarksHelperUnhealthy(t *testing.T
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("RemoveMemlock: %v", err)
 	}
-	dir := t.TempDir()
+	// #19105: keep derived userspace-dp-sessions.sock under sun_path so the
+	// dial fails with ENOENT (no listener) rather than EINVAL (path too long).
+	dir := shortSockDir9322(t)
 	m := New()
 	m.proc = &exec.Cmd{Process: &os.Process{Pid: 1}}
 	m.cfg.ControlSocket = filepath.Join(dir, "control.sock")
@@ -934,7 +940,10 @@ func TestSetClusterSyncedSessionV4MirrorSuccessClearsStickyFailure(t *testing.T)
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Skipf("RemoveMemlock: %v", err)
 	}
-	dir := t.TempDir()
+	// #19105: short socket dir — t.TempDir() embeds the 61-char test name and
+	// pushes userspace-dp-sessions.sock to 108 bytes under TMPDIR=/wtgt (> 107
+	// sun_path limit), failing net.Listen with bind: invalid argument ~77% of runs.
+	dir := shortSockDir9322(t)
 	sessionSock := filepath.Join(dir, "userspace-dp-sessions.sock")
 	ln, err := net.Listen("unix", sessionSock)
 	if err != nil {
