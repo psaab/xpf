@@ -652,10 +652,25 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
     // instead of keeping the HA terminal. Unknown destination owner
     // (dest_rg == 0) is not peer-ownership and never converts;
     // locally-owned destinations keep the ordinary enforced path.
+    // #19171 fold 1/2: only exempt a more-specific route when the HA-enforced
+    // resolution itself remains locally forwardable (`ForwardCandidate |
+    // MissingNeighbor`). If the more-specific route ALSO egresses an inactive
+    // RG (`HAInactive`), never skip the fabric redirect — and never restore an
+    // un-enforced `resolved` whose own egress RG is inactive just because the
+    // covering connected prefix's RG happens to be active.
+    let enforced = enforce_ha_resolution_snapshot(forwarding, ha_state, now_secs, resolved);
+    let more_specific = dest_rg > 0
+        && super::forwarding::more_specific_route_than_connected(forwarding, target_ip, table);
+    let more_specific_locally_forwardable = more_specific
+        && matches!(
+            enforced.disposition,
+            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+        );
     if !fabric_ingress
         && forward_is_fabric_redirect
         && dest_rg > 0
         && !destination_owner_known_active
+        && !more_specific_locally_forwardable
         && let Some(redirect) =
             super::forwarding::resolve_zone_encoded_fabric_redirect_by_id(forwarding, ingress_zone)
     {
@@ -673,9 +688,9 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
     {
         return redirect;
     }
-    let enforced = enforce_ha_resolution_snapshot(forwarding, ha_state, now_secs, resolved);
     if enforced.disposition == ForwardingDisposition::HAInactive
         && destination_owner_known_active
+        && !more_specific
         && resolved.disposition == ForwardingDisposition::ForwardCandidate
     {
         return resolved;

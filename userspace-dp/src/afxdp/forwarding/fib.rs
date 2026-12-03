@@ -2300,6 +2300,97 @@ pub(in crate::afxdp) enum ConnectedSources {
     RowsThenLedger,
 }
 
+/// #19171 fold 1 (codex-e P2-2): does a route STRICTLY more specific than the
+/// connected prefix covering `target` exist in the lookup table? Since #19171
+/// a destination inside a connected prefix, peer-owned or not, answers that
+/// prefix's interface unless a more specific route wins longest-prefix match
+/// (connected wins ties). So when this is true, a local candidate on another
+/// interface is that operator or learned route, not the default-route
+/// mis-resolution the destination-owner compensations (#16217, the
+/// #15958b/#18659/#18672 retain, #18566, the reverse-synth fabric arm) were
+/// built to catch, and they must leave it standing. False when no connected
+/// prefix covers the target. `table` is the install table; `None` is the
+/// default table.
+pub(in crate::afxdp) fn more_specific_route_than_connected(
+    state: &ForwardingState,
+    target: IpAddr,
+    table: Option<&str>,
+) -> bool {
+    match target {
+        IpAddr::V4(ip) => {
+            let table = table
+                .map(|name| canonical_route_table(name, false))
+                .unwrap_or(Cow::Borrowed(DEFAULT_V4_TABLE));
+            let table = table.as_ref();
+            // The MOST specific covering connected prefix, independent of row
+            // order (lane C3): nested connected prefixes in one table must not
+            // let a shorter one decide.
+            let Some(connected_len) = state
+                .connected_v4
+                .iter()
+                .filter(|row| row.table == table && row.prefix.contains(ip))
+                .map(|row| row.prefix.prefix_len())
+                .max()
+            else {
+                return false;
+            };
+            // Pre-table (`!post_table`) rib-group leaks preempt the source
+            // table's connected lookup whenever their canonical target table
+            // owns a usable route for `ip`.
+            if state.leak_rules_v4.get(table).is_some_and(|leaks| {
+                leaks.iter().any(|leak| {
+                    if leak.post_table || !leak.prefix.contains(ip) {
+                        return false;
+                    }
+                    let next_table = canonical_next_table(&leak.next_table, false);
+                    table_has_v4_route_suppressing(state, ip, next_table.as_ref(), true, None)
+                })
+            }) {
+                return true;
+            }
+            state.routes_v4.get(table).is_some_and(|routes| {
+                routes
+                    .iter()
+                    .any(|route| route.prefix.prefix_len() > connected_len && route.prefix.contains(ip))
+            })
+        }
+        IpAddr::V6(ip) => {
+            let table = table
+                .map(|name| canonical_route_table(name, true))
+                .unwrap_or(Cow::Borrowed(DEFAULT_V6_TABLE));
+            let table = table.as_ref();
+            // The MOST specific covering connected prefix, independent of row
+            // order (lane C3): nested connected prefixes in one table must not
+            // let a shorter one decide.
+            let Some(connected_len) = state
+                .connected_v6
+                .iter()
+                .filter(|row| row.table == table && row.prefix.contains(ip))
+                .map(|row| row.prefix.prefix_len())
+                .max()
+            else {
+                return false;
+            };
+            if state.leak_rules_v6.get(table).is_some_and(|leaks| {
+                leaks.iter().any(|leak| {
+                    if leak.post_table || !leak.prefix.contains(ip) {
+                        return false;
+                    }
+                    let next_table = canonical_next_table(&leak.next_table, true);
+                    table_has_v6_route_suppressing(state, ip, next_table.as_ref(), true, None)
+                })
+            }) {
+                return true;
+            }
+            state.routes_v6.get(table).is_some_and(|routes| {
+                routes
+                    .iter()
+                    .any(|route| route.prefix.prefix_len() > connected_len && route.prefix.contains(ip))
+            })
+        }
+    }
+}
+
 /// #17053: canonical connected-prefix LPM dispatcher — the single
 /// source of truth for connected attribution. Longest prefix wins;
 /// equal-length ties pick the LOWEST ifindex (#10645 precedent), so

@@ -218,12 +218,31 @@ fn arm_scope_guards_18566() {
 /// redirect, so the arm must not accept an HAInactive answer. The third
 /// shape judges with stamp owner RG2 (active), so the stamp-owner guard
 /// cannot mask a candidate-disposition defect.
+///
+/// #19171 re-base: the "withheld" shapes marked the row peer-owned while HA
+/// already had RG2 active (the FIB lagging HA). The marked row now stays in
+/// transit, so the FIB answers the LAN and the live HA state (RG2 active)
+/// re-homes in all three shapes. Before, the two marked shapes kept the
+/// redirect. The property this cell exists for, the arm agreeing with the
+/// slow path, is asserted unchanged.
 #[test]
 fn arm_agrees_with_slow_path_rehome_18566() {
     let now_secs = monotonic_nanos() / 1_000_000_000;
     let ha_both = BTreeMap::from([(1, active(now_secs)), (2, active(now_secs))]);
     let ha_rg1_down = BTreeMap::from([(1, inactive(now_secs)), (2, active(now_secs))]);
-    for (withheld, ha, stamp_owner) in [(true, &ha_both, 1), (false, &ha_both, 1), (true, &ha_rg1_down, 2)] {
+    let ha_rg2_down = BTreeMap::from([(1, active(now_secs)), (2, inactive(now_secs))]);
+    let routed_dst = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    // Positive polarity (RG2 active -> rehomes) + negative polarity:
+    // - connected LAN target with RG2 inactive under active stamp_owner=1
+    // - gateway-routed target (dest_owner_rg=0) whose WAN candidate is
+    //   HAInactive (RG1 down) under active stamp_owner=2
+    for (withheld, ha, stamp_owner, target, expect_rehome) in [
+        (true, &ha_both, 1, LAN_CLIENT, true),
+        (false, &ha_both, 1, LAN_CLIENT, true),
+        (true, &ha_rg1_down, 2, LAN_CLIENT, true),
+        (true, &ha_rg2_down, 1, LAN_CLIENT, false),
+        (false, &ha_rg1_down, 2, routed_dst, false),
+    ] {
         let mut snapshot = nat_snapshot_with_fabric();
         if withheld {
             for iface in &mut snapshot.interfaces {
@@ -235,9 +254,10 @@ fn arm_agrees_with_slow_path_rehome_18566() {
         let state = build_forwarding_state(&snapshot);
         let redirect = resolve_fabric_redirect(&state).expect("premise: fabric redirect resolves");
         let neighbors = Arc::new(ShardedNeighborMap::new());
-        let key = reverse_ack_key();
+        let mut key = reverse_ack_key();
+        key.dst_ip = target;
         let looked_up =
-            lookup_forwarding_resolution_with_dynamic_for_flow(&state, &neighbors, LAN_CLIENT, &key).resolution;
+            lookup_forwarding_resolution_with_dynamic_for_flow(&state, &neighbors, target, &key).resolution;
         let stored = crate::session::SessionDecision {
             resolution: redirect,
             nat: crate::nat::NatDecision::default(),
@@ -252,7 +272,7 @@ fn arm_agrees_with_slow_path_rehome_18566() {
             ingress_ifindex: 12,
             ingress_vlan_id: 80,
             forward_ingress_vlan_id: None,
-            owner_rg_id: 1,
+            owner_rg_id: stamp_owner,
             fabric_ingress: false,
             is_reverse: true,
             nat64_reverse: None,
@@ -272,7 +292,7 @@ fn arm_agrees_with_slow_path_rehome_18566() {
             &stored,
             &metadata,
             &key,
-            LAN_CLIENT,
+            target,
             looked_up,
             crate::afxdp::session_glue::FabricArrival::Packet {
                 fabric_ingress: false,
@@ -284,22 +304,39 @@ fn arm_agrees_with_slow_path_rehome_18566() {
             },
         );
         let slow_keeps_redirect = slow.disposition == ForwardingDisposition::FabricRedirect;
-        let arm_evicts = judge(&state, ha, now_secs, stamp_owner, false, LAN_CLIENT, redirect)
+        let arm_evicts = judge(&state, ha, now_secs, stamp_owner, false, target, redirect)
             == Some(CachedDecisionInvalid::FabricRedirectDestinationNowLocal);
         assert_eq!(
             arm_evicts, !slow_keeps_redirect,
-            "withheld={withheld} rg1_active={}: the cache arm (evict={arm_evicts}) must agree with the slow path (keeps redirect={slow_keeps_redirect}, {slow:?})",
+            "withheld={withheld} target={target} stamp_owner={stamp_owner} rg1_active={}: the cache arm (evict={arm_evicts}) must agree with the slow path (keeps redirect={slow_keeps_redirect}, {slow:?})",
             ha.get(&1).is_some_and(|g| g.active)
         );
-        if withheld {
-            assert!(slow_keeps_redirect, "premise: with the row withheld the slow path keeps the redirect");
-        }
-        if std::ptr::eq(ha, &ha_rg1_down) {
-            let looked_up = enforce_ha_resolution_snapshot(&state, ha, now_secs, looked_up);
+        assert_eq!(
+            !slow_keeps_redirect, expect_rehome,
+            "#19171 (marked={withheld} target={target} stamp_owner={stamp_owner}): expected rehome={expect_rehome}, got {slow:?}"
+        );
+        if !expect_rehome {
+            let enforced = enforce_ha_resolution_snapshot(&state, ha, now_secs, looked_up);
             assert_eq!(
-                looked_up.disposition,
+                enforced.disposition,
                 ForwardingDisposition::HAInactive,
-                "premise: with RG1 down the fresh answer is HAInactive ({looked_up:?})"
+                "negative-polarity premise: fresh candidate for {target} must be HAInactive ({enforced:?})"
+            );
+            assert!(
+                !arm_evicts,
+                "negative-polarity premise: arm must not evict on HAInactive candidate under active stamp_owner={stamp_owner}"
+            );
+        } else if std::ptr::eq(ha, &ha_rg1_down) {
+            // #19171 re-base: before, the withheld FIB answered via the WAN
+            // and RG1 down made that HAInactive. The LAN row is now in
+            // transit, so the fresh answer is the LAN, and RG2 is active.
+            let looked_up = enforce_ha_resolution_snapshot(&state, ha, now_secs, looked_up);
+            assert!(
+                matches!(
+                    looked_up.disposition,
+                    ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+                ) && looked_up.egress_ifindex == 24,
+                "#19171: with RG1 down the fresh answer is the active LAN ({looked_up:?})"
             );
         }
     }
