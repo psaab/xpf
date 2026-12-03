@@ -135,8 +135,6 @@ schedulers scheduler xpfarg wednesday start-time	COMMITS-DIFFERENT
 schedulers scheduler xpfarg wednesday stop-time	COMMITS-DIFFERENT
 security address-book global description	COMMITS-DIFFERENT
 security address-book xpfname address-set	COMMITS-DIFFERENT
-security address-book xpfname address-set xpfarg address	COMMITS-DIFFERENT
-security address-book xpfname address-set xpfarg address-set	COMMITS-DIFFERENT
 security address-book xpfname description	COMMITS-DIFFERENT
 security dynamic-address address-name xpfarg profile fail-mode	UNCLASSIFIED
 security dynamic-address address-name xpfarg profile feed-name	UNCLASSIFIED

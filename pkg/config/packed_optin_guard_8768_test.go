@@ -967,6 +967,46 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				return strings.Join(names, ",")
 			},
 		},
+		// #19203: named address books (`security/address-book/*`, #15672)
+		// opt into packedStatements. Before #19203 the wildcard node asked the
+		// scope predicate with the book name ("b1") instead of "address-book",
+		// so packed runs like `b1 address a1 ... address-set s1 address a1;`
+		// never split and compiled EMPTY (or kept only `attach` and lost `address`).
+		"security/address-book/*": {
+			prefix: "security { zones { security-zone trust { } security-zone untrust { } } address-book { ",
+			open:   "b1",
+			closer: " } }",
+			stmts: map[string]string{
+				"address":     "address a1 10.0.0.1/32",
+				"address-set": "address-set s1 address a1",
+				"attach":      "attach zone trust",
+			},
+			// Note: Loop 2 skips `!ln.multi && ln.args < 1`, so `attach+attach`
+			// is not driven by `second`; two-instance `attach` is directly
+			// covered by TestNamedAddressBookPackedRun19203.
+			second: map[string]string{
+				"address":     "address a2 10.0.0.2/32",
+				"address-set": "address-set s2 address a1",
+			},
+			read: func(c *Config) string {
+				nb := c.Security.NamedAddressBooks["b1"]
+				if nb == nil {
+					return "<no book>"
+				}
+				var names []string
+				for k := range nb.Addresses {
+					names = append(names, k)
+				}
+				for k := range nb.AddressSets {
+					names = append(names, "set:"+k)
+				}
+				for _, z := range nb.AttachedZones {
+					names = append(names, "attach:"+z)
+				}
+				sort.Strings(names)
+				return strings.Join(names, ",")
+			},
+		},
 		// #12810: instance tails may pack input and family siblings onto the
 		// instance key. Both direct statement classes are compared together,
 		// so a split which preserves only one remains observable.
@@ -1151,6 +1191,7 @@ func TestPackedOptInHoldsForEveryLeafPair8768(t *testing.T) {
 	divergesByNestedElision := map[string]bool{
 		"security/zones/security-zone/address-book address-set+address": true,
 		"security/address-book/global address-set+address":              true,
+		"security/address-book/* address-set+address":                   true,
 		// The reverse order, which surfaced only once the fixture was written
 		// FLAT and the parse guard above stopped the arm failing silently.
 		// Re-derived against origin/master rather than carried over:
@@ -1195,6 +1236,7 @@ func TestPackedOptInHoldsForEveryLeafPair8768(t *testing.T) {
 		// updated -- the stale check below is what forces that.
 		"security/zones/security-zone/address-book address-set+address-set": "nested elision: container head absorbs the run (identical at master)",
 		"security/address-book/global address-set+address-set":              "nested elision: container head absorbs the run (identical at master)",
+		"security/address-book/* address-set+address-set":                   "nested elision: container head absorbs the run (identical at master)",
 	}
 	sawSameLeaf := map[string]bool{}
 

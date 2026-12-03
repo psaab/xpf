@@ -155,6 +155,9 @@ security policies global policy xpfarg then deny count
 security policies global policy xpfarg then deny log
 security policies global policy xpfarg then permit
 security policies global policy xpfarg then reject
+security zones functional-zone management description
+security zones functional-zone management interfaces
+security zones functional-zone management screen
 security zones security-zone xpfarg address-book description
 services flow-monitoring version-ipfix template xpfarg ipv4-template export-extension
 services flow-monitoring version-ipfix template xpfarg ipv6-template export-extension

@@ -754,6 +754,15 @@ func walkSchemaNode(node *Node, parent *schemaNode, path []string, vc *walkConte
 			if len(c.Keys) <= 1 {
 				return nil
 			}
+			// #19197: admit valid `<value> <modifier>` block children (e.g.
+			// `source-prefix-list { PL except; }`) where the compiler reader
+			// consumes the trailing modifier on the preceding value.
+			if childSchema.blockChildTrailingModifier != "" &&
+				len(c.Keys) == 2 &&
+				c.Keys[1] == childSchema.blockChildTrailingModifier &&
+				!c.KeyQuoted(1) {
+				return nil
+			}
 			err := typedLeafErrorf(
 				leafPath,
 				"only one value per statement inside a value block; write %q as separate statements (%s { %s; %s; }) or a bracket list (%s [ %s %s ])",

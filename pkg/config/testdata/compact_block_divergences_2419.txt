@@ -339,7 +339,6 @@ routing-instances xpfname protocols bgp log-updown	empty
 routing-instances xpfname protocols bgp multipath ibgp	empty
 routing-instances xpfname protocols bgp multipath multiple-as	empty
 security address-book global description	empty
-security address-book xpfname address-set	partial
 security address-book xpfname description	empty
 security ike policy xpfarg local-certificate	empty
 security log report	empty

@@ -490,6 +490,15 @@ func treeHasChild16150(tree *ConfigTree, container, head string) bool {
 					if c != nil && len(c.Keys) > 0 && c.Keys[0] == head {
 						found = true
 					}
+					// #19203: wildcard container (e.g. `address-book { xpfname { attach ...; } }`):
+					// normalizeCompactNodes asks (container, head) on the wildcard instance `xpfname`.
+					if c != nil && len(c.Keys) > 0 && c.Keys[0] == "xpfname" {
+						for _, gc := range c.Children {
+							if gc != nil && len(gc.Keys) > 0 && gc.Keys[0] == head {
+								found = true
+							}
+						}
+					}
 				}
 			}
 			walk(n.Children)

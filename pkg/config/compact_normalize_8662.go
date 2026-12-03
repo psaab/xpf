@@ -107,6 +107,13 @@ func normalizeCompactNodesWithPackedTailGate18771(nodes []*Node, schema *schemaN
 		if !readOnly && kw == "interfaces" && child == schemaInterfaces {
 			n += normalizeElidedInterface15062(node)
 		}
+		// #19201: fold elided `bgp multihop { ttl N; }` / `bgp multihop ttl N;`
+		// before packed-tail recording, validation, duplicate-block merge, and
+		// compilation so the elided body's `ttl` is never dropped to default 64.
+		if !readOnly && kw == "bgp" && len(node.Keys) >= 2 && node.Keys[1] == "multihop" &&
+			child.children["multihop"] != nil && !declineStrandingFold8880(nodes, i, child) {
+			n += normalizeElidedBGPMultihop19201(node)
+		}
 		// The node's own identity is its keyword plus its declared args.
 		identity := 1 + child.args
 		// #8763: a compoundKey container carries its second key as an
@@ -163,6 +170,16 @@ func normalizeCompactNodesWithPackedTailGate18771(nodes []*Node, schema *schemaN
 			ckw := kw
 			if childSub != child && identity >= 2 {
 				ckw = node.Keys[identity-1]
+			}
+			// #19203: `security/address-book/*` (named address books, #15672)
+			// declares `packedStatements: true`, but its wildcard node carries
+			// the operator's book name in `kw` rather than the `address-book`
+			// keyword, so `inScope(kw, head)` never matched and packed runs
+			// like `b1 address a1 10.0.0.1/32 address-set s1 address a1;` were
+			// never split. Resolve named books against the `"address-book"`
+			// container keyword (matching `TestPackedOptInHoldsForEveryLeafPair8768`).
+			if schema == schemaSecurity.children["address-book"] && child == schema.wildcard && !isApplyStatementNode(node) {
+				ckw = "address-book"
 			}
 			fold18771, removed18771 := false, false
 			if _, isBody := childSub.children[head]; isBody {

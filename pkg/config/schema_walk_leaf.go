@@ -518,7 +518,11 @@ func validateMultiValueLeaf(node *Node, leafSchema *schemaNode, parentPath []str
 			}
 			return err
 		}
-		if len(c.Keys) > 1 && !leafSchema.allChildKeysAreValues {
+		hasTrailingModifier := leafSchema.blockChildTrailingModifier != "" &&
+			len(c.Keys) == 2 &&
+			c.Keys[1] == leafSchema.blockChildTrailingModifier &&
+			!c.KeyQuoted(1)
+		if len(c.Keys) > 1 && !leafSchema.allChildKeysAreValues && !hasTrailingModifier {
 			err := typedLeafErrorf(path, "only one value per statement inside a value block; write %q as separate statements (%s { %s; %s; }) or a bracket list (%s [ %s %s ])", strings.Join(c.Keys, " "), leafName, c.Keys[0], c.Keys[1], leafName, c.Keys[0], c.Keys[1])
 			if vc.recordTypedLeaf(err) {
 				continue

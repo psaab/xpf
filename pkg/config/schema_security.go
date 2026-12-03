@@ -1121,7 +1121,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 	// declared child (declared children win in schemaChildFor).
 	"address-book": {desc: "Address books", children: map[string]*schemaNode{
 		"global": {desc: "Global address book", packedStatements: true, children: addressBookEntryChildren15672()},
-	}, wildcard: &schemaNode{desc: "Named address book", placeholder: "<book-name>", packedStatements: true, children: map[string]*schemaNode{
+	}, wildcard: &schemaNode{desc: "Named address book", placeholder: "<book-name>", packedStatements: true, packedTail: true, children: map[string]*schemaNode{
 		"description": {desc: "Address book description", args: 1, placeholder: "<text>", children: nil},
 		"address":     {desc: "Named address (name and prefix)", args: 2, multi: true, placeholder: "<address-name>", children: nil},
 		"address-set": {desc: "Address set name", args: 1, valueHint: ValueHintAddressName, placeholder: "<address-set-name>", closedWorld: true, children: map[string]*schemaNode{
@@ -1129,7 +1129,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 			"address-set": {desc: "Nested address set to include", args: 1, multi: true, valueHint: ValueHintAddressName, placeholder: "<address-set-name>", children: nil},
 			"description": {desc: "Address set description", args: 1, placeholder: "<text>", children: nil},
 		}},
-		"attach": {desc: "Attach this book to security zones", children: map[string]*schemaNode{
+		"attach": {desc: "Attach this book to security zones", packedTail: true, children: map[string]*schemaNode{
 			"zone": {desc: "Zone to attach this book to", args: 1, multi: true, valueHint: ValueHintZoneName, placeholder: "<zone-name>", children: nil},
 		}},
 	}}},

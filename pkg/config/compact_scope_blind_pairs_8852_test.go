@@ -149,6 +149,16 @@ var knownBlindScopePairs8852 = map[string]string{
 	"vpn vpn-monitor":                "plain-container",
 	"policy perfect-forward-secrecy": "plain-container",
 	"web-management api-auth":        "plain-container",
+	// #19194: functional-zone management elision admissions; both heads are
+	// plain containers with no single-arg leaf site in arm 2, so equivalence
+	// is pinned by TestFunctionalZoneManagementElision19194 (with EMPTY row).
+	"zones functional-zone":      "plain-container",
+	"functional-zone management": "plain-container",
+	// #19203: named address-book packed `attach zone <z>` admission; `attach`
+	// is a plain container on `security/address-book/*`, so equivalence is
+	// pinned by TestNamedAddressBookPackedRun19203 and
+	// TestPackedOptInHoldsForEveryLeafPair8768 (`security/address-book/*`).
+	"address-book attach": "plain-container",
 	// #10078: tcp-mss is now a declared kind container so the arm can reject
 	// misspelled kinds while its value tail stays opaque. The compact census
 	// therefore sees a plain container again and emits no site for this pair.

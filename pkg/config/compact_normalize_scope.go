@@ -1012,6 +1012,17 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 	}
 	switch containerKeyword + " " + head {
 	case "zones security-zone",
+		// #19194: `security zones functional-zone management { ... }` doubly-elided
+		// measured DROP (compiles identical to EMPTY while braced compiles the
+		// management functional zone; `zones` exists only at `security/zones`,
+		// and `functional-zone` exists only at `security/zones/functional-zone`).
+		// Admitting both `(zones, functional-zone)` and `(functional-zone, management)`
+		// folds both `security zones functional-zone management { ... }` and
+		// `security { zones { functional-zone management { ... } } }` into the
+		// canonical `functional-zone { management { ... } }` shape so SchemaValidate
+		// and CompileConfig agree across every braced/elided spelling.
+		"zones functional-zone",
+		"functional-zone management",
 		"security-zone screen",
 		"security-zone description",
 		"security-zone interfaces",
@@ -1022,6 +1033,12 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"address-set address",
 		"address-set address-set",
 		"address-book address",
+		// #19203: named address-book `b1 attach zone trust address a1 10.0.0.1/32;`
+		// (`attach` is declared only on `security/address-book/*`, not on `global`
+		// or zone-local books). Admitting `address-book attach` lets the packed
+		// run split through `splitPackedStatements8768` so trailing statements
+		// after `attach zone <z>` are preserved instead of silently dropped.
+		"address-book attach",
 		"global address",
 		"address-book address-set",
 		"policies default-policy-log",

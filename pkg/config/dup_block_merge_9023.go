@@ -561,10 +561,31 @@ func mergeDuplicateNamedChildren9023(parent *Node, path []string) []string {
 			kept = append(kept, child)
 			continue
 		}
-		if tail := child.Keys[1:]; len(tail) > 0 {
-			prev.Children = append(prev.Children, child.keySpan(1, len(child.Keys)))
+		if len(prev.Keys) > 1 {
+			prevTail := prev.keySpan(1, len(prev.Keys))
+			if len(prev.Children) > 0 {
+				prevTail.Children = prev.Children
+				prevTail.IsLeaf = false
+			}
+			prev.replaceKeys(
+				prev.Keys[:1],
+				maskSlice(keyMask(prev.KeysQuoted, len(prev.Keys)), 0, 1),
+				maskSlice(keyMask(prev.KeysBracketed, len(prev.Keys)), 0, 1),
+				prev.BracketedClosed,
+			)
+			prev.Children = []*Node{prevTail}
+			prev.IsLeaf = false
 		}
-		prev.Children = append(prev.Children, child.Children...)
+		if tail := child.Keys[1:]; len(tail) > 0 {
+			tailNode := child.keySpan(1, len(child.Keys))
+			if len(child.Children) > 0 {
+				tailNode.Children = append(tailNode.Children, child.Children...)
+				tailNode.IsLeaf = false
+			}
+			prev.Children = append(prev.Children, tailNode)
+		} else {
+			prev.Children = append(prev.Children, child.Children...)
+		}
 		prev.IsLeaf = false
 		parentPath := appendDuplicateMergeNodePath9023(path, parent)
 		if parent.Name() == "routing-instances" {
@@ -615,10 +636,31 @@ func mergeDuplicateUnnamedRoutingChildrenRecursion9023(children []*Node, keyword
 			kept = make([]*Node, 0, len(children)-1)
 			kept = append(kept, children[:i]...)
 		}
-		if tail := child.Keys[1:]; len(tail) > 0 {
-			first.Children = append(first.Children, child.keySpan(1, len(child.Keys)))
+		if len(first.Keys) > 1 {
+			firstTail := first.keySpan(1, len(first.Keys))
+			if len(first.Children) > 0 {
+				firstTail.Children = first.Children
+				firstTail.IsLeaf = false
+			}
+			first.replaceKeys(
+				first.Keys[:1],
+				maskSlice(keyMask(first.KeysQuoted, len(first.Keys)), 0, 1),
+				maskSlice(keyMask(first.KeysBracketed, len(first.Keys)), 0, 1),
+				first.BracketedClosed,
+			)
+			first.Children = []*Node{firstTail}
+			first.IsLeaf = false
 		}
-		first.Children = append(first.Children, child.Children...)
+		if tail := child.Keys[1:]; len(tail) > 0 {
+			tailNode := child.keySpan(1, len(child.Keys))
+			if len(child.Children) > 0 {
+				tailNode.Children = append(tailNode.Children, child.Children...)
+				tailNode.IsLeaf = false
+			}
+			first.Children = append(first.Children, tailNode)
+		} else {
+			first.Children = append(first.Children, child.Children...)
+		}
 		first.IsLeaf = false
 		if recurse {
 			mergeSiblingContainers9209WithParentAndPath(first, 0, "", parentPath)

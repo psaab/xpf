@@ -55,6 +55,13 @@ type schemaNode struct {
 	// 178 unique untyped multi leaves, including proxy-arp address whose reader
 	// keeps only Keys[0] of each child. See docs/log/18844.md.
 	snmpClientRestrictionList bool
+	// blockChildTrailingModifier admits a two-token block child
+	// `<value> <modifier>` (e.g. `source-prefix-list { PL except; }`) under a
+	// multi-value leaf whose compiler reader pairs that trailing modifier with
+	// the preceding value (#19197). Any other second token (`{ PL bogus; }`),
+	// quoted modifier (`{ PL "except"; }`), reversed pair (`{ except PL; }`),
+	// or third token (`{ PL except extra; }`) remains refused at commit.
+	blockChildTrailingModifier string
 	// refuseNonLeafBlockChildren opts a multi-value leaf into refusing any
 	// hierarchical block-list child that is not a plain leaf value. The leaf's
 	// reader consumes direct child keys but does not descend into child blocks,

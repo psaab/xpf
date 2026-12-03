@@ -1478,7 +1478,20 @@ func TestDepth2UnadmittedPopulation8929(t *testing.T) {
 	// doubly-elided spellings of every protocol (the wider #8823 cell covers
 	// the two intermediate spellings too). These pairs therefore read SAME,
 	// not drops, and belong in the population lower bound.
-	wantPopulation = 30
+	// #19194 / #19201: reconciled the 8 depth-2 pairs that entered the schema
+	// since wantPopulation=30:
+	//   - `zones functional-zone` (#15668): measured DROP (#19194) and admitted
+	//     to compactNormalizeInScope, so it leaves this un-admitted population.
+	//   - `bgp multihop` (#16679): measured partial drop (TTL 64 instead of N,
+	//     #19201), fixed via normalizeElidedBGPMultihop19201 + duplicate-block
+	//     merge body preservation (TestBGPMultihopDoublyElided19201, with EMPTY
+	//     row -> SAME).
+	//   - `alg pptp`, `ntp peer`, `ntp authentication-key`, `syslog archive`,
+	//     `syslog console`, `syslog time-format`: each measured non-vacuously
+	//     braced vs doubly-elided against an EMPTY row in
+	//     TestDepth2MeasuredSamePairs19194_19201 -> all 6 read SAME.
+	// Net delta: 30 + 7 measured-SAME = 37 (with `zones functional-zone` admitted).
+	wantPopulation = 37
 
 	parentAdmitted := func(mid string) bool {
 		for stanza := range setSchema.children {
