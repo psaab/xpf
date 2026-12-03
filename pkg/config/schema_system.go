@@ -272,10 +272,11 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 		// packedFlatRun + packedTail keep the one-line Junos forms
 		// (`set system ntp authentication-key 5 type md5 value <key>` and
 		// `authentication-key 5 type md5 value <key>;`) valid while still
-		// rejecting unknown sibling keywords.
+		// rejecting unknown sibling keywords; scalar:true on type/value
+		// rejects trailing tokens appended after the last leaf of a flat run.
 		"authentication-key": {desc: "NTP authentication key", args: 1, placeholder: "<key-id>", closedWorld: true, packedFlatRun: true, packedTail: true, children: map[string]*schemaNode{
-			"type":  {desc: "Key type", args: 1, placeholder: "<type>", children: nil},
-			"value": {desc: "Key value", args: 1, placeholder: "<value>", children: nil},
+			"type":  {desc: "Key type", args: 1, scalar: true, placeholder: "<type>", children: nil},
+			"value": {desc: "Key value", args: 1, scalar: true, placeholder: "<value>", children: nil},
 		}},
 		"boot-server":    {desc: "Boot-time NTP server", args: 1, placeholder: "<address>", valueType: ValueHostname, validator: ValidateNTPServer, children: nil},
 		"source-address": {desc: "Source address for NTP queries", args: 1, placeholder: "<ip>", valueType: ValueIPAddress, validator: ValidateIPAddress, children: nil},
