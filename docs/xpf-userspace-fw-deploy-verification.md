@@ -37,8 +37,9 @@ the same procedure.
   test/incus/cluster-env.sh`; loss today `172.16.80.202`, #18576) on ports
   5200..5211. The canonical 1 Gbps exact class is port 5202
   (`iperf-1g`, queue 2); ports 5200 and 5211 are non-exact/root-shaped.
-<!-- Expires-when: #18576 closed -->
-- The dual-held `172.16.80.200` must not be used as the IPv4 target.
+- Do not use `172.16.80.200` as the IPv4 target; it belongs to the external
+  v6 target box (`f6:f0:06:10:77:d5`, retired from `loss:xpf-mouse-target` in
+  #18576).
 - TCP echo listeners for mouse-latency tests listen on ports 6200..6211
   and use the same CoS classes as the corresponding 5200..5211 ports.
 - CoS config from `test/incus/cos-iperf-config.set` must be committed

@@ -165,19 +165,24 @@ sub-criterion (a)–(c), and H10 by its numbers, so a PR cannot make a red
 cell worse unnoticed. After a merge wave, these are the only cells expected
 to be red, until their issue closes; any other red cell is a new failure.
 
-- **H11 transition cost: #18559.** H11's COST verdict (a recovered gap or
-  stall over its budget) is this issue's transition cost; H11 judges it
-  master-relative, and correctness (FAIL/VOID) absolutely.
-  <!-- Expires-when: #18559 closed -->
-- **H10 hitless targets: #18559** (with #18560 and #18561). The row's
-  baseline (master plus #18556) misses the targets, so HA PRs are gated on H10's
-  master-relative numbers until #18559 closes.
-  <!-- Expires-when: #18559 closed -->
+- *None active.* Previously tracked product-failure rows have closed and live
+  under "Resolved product-failure records (historical)" below.
 
 ## Resolved product-failure records (historical)
 
 These entries preserve prior findings and dispositions; they do not extend the
 active exceptions permitted by "Known product failures (tracked)" above.
+
+- **H10 hitless targets and H11 transition cost: #18559 (closed; with #18560,
+  #18561, and residual #19034 closed).** While #18559 was open, HA PRs were
+  gated on H10's master-relative numbers against the pre-fix baseline (master
+  plus #18556), and H11's COST verdict tracked #18559's transition cost
+  master-relative while judging correctness (FAIL/VOID) absolutely. #18559
+  landed at `cd9adfaca4`, #19034 landed at `d8491ffec9`, and post-landing
+  combined-master HA smoke on loss (`bd1a23d3fe`) passed H11 160/160, H1
+  72/0/0, `test-ha-crash` 44/0, and `test-restart-connectivity` 11/0. H10 and
+  H11's master-relative COST / variance judging rules remain documented in
+  their table rows above.
 
 - **MTR / traceroute cells: #18174, fixed by #18556.** Every cluster MTR
   cell in `test-connectivity`: "mtr LAN→WAN gateway (via RETH link-local)",
@@ -241,8 +246,11 @@ failure.
     MAC. Either check failing is a VOID, never a PASS.
   - **Delete when:** loss's v4 and v6 targets are one host (or the v6 box
     is renumbered). Remove both env lines; the same-host identity check then
-    applies.
-    <!-- Expires-when: loss's v4 and v6 iperf targets are one host; Review-by: 2026-11-30 -->
+    applies. Re-checked 2026-12-03: loss v4 target `172.16.80.202` on
+    `xpf-mouse-target` (`10:66:6a:8b:91:a4`) and v6 target
+    `2001:559:8585:80::200` on the external box (`f6:f0:06:10:77:d5`) remain
+    separate hosts.
+    <!-- Expires-when: loss's v4 and v6 iperf targets are one host; Review-by: 2027-01-31 -->
 - **tcp and udp host SR-IOV VFs.** Two host faults have each left a
   force-stopped firewall VM unable to restart or forward. This is
   environment only while the host check below shows the fault in the same
@@ -326,14 +334,10 @@ failure.
     env. The dedicated loss WireGuard profile retains `WG_IPERF_TARGET4=.202`;
     the flooder accepts `IPERF_TARGET4` and falls back to `.202`. Remaining
     `.200` literals are history, test fixtures, or the external gRPC endpoint.
-  <!-- Expires-when: #18576 closed -->
-  - **Dual-holder cleanup (`.200`).** The v4 smoke target is `.202`;
-    `.200` is the external v6 target box's address and is not a test target.
-    Removing the unit pin does not remove an address already assigned on the
-    live container. After the cleanup PR merges, run
-    `mouse-target-setup.sh up` under the loss lock, then delete
-    `172.16.80.200/24` from the container's `eth0`. Keep #18576 open until
-    the live address is gone and the census shows only the external holder.
+    PR #18915 (`5e65228f29`) removed the `.200` unit pin, and the 2026-12-03
+    live cleanup deleted `172.16.80.200/24` from `loss:xpf-mouse-target`
+    (#18576 closed; RFC 5227 census verified `.200` answered only by
+    `f6:f0:06:10:77:d5` and `.202` answered only by `10:66:6a:8b:91:a4`).
   - **`mouse-target-setup.sh up`** probes each NEW v4 address from the
     container before it writes the unit, and refuses if another MAC
     answers or the control is silent. It runs under the cluster lock.

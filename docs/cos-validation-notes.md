@@ -375,7 +375,6 @@ bulk data-plane traffic** — it only sees slow-path packets that fell back
 through the kernel. This makes firewall-side netdev captures useless for
 confirming what reached or left the dataplane on the hot path.
 
-<!-- Expires-when: #18576 closed -->
 The `iperf-grpc-tcpdump` skill in `.codex/skills/iperf-grpc-tcpdump/SKILL.md`
 solves this by running `tcpdump` on the iperf3 **server** over a family-6-only
 gRPC capture endpoint at `172.16.80.200:50051` on the external v6-only target
@@ -383,7 +382,6 @@ box, synchronised with LAN/WAN captures on the active firewall and an iperf3
 run from the client. For family 4, capture on the IPv4 target container with
 `tcpdump` (`MOUSE_TARGET_NAME`); do not use this gRPC endpoint.
 
-<!-- Expires-when: #18576 closed -->
 Ad-hoc family-6 capture (no iperf3 coordination) looks like:
 
 ```bash
@@ -405,7 +403,6 @@ before/after), use the skill's helper:
 .codex/skills/iperf-grpc-tcpdump/scripts/capture_iperf.sh --family 4 --parallel 16 --duration 30
 ```
 
-<!-- Expires-when: #18576 closed -->
 This family-6 gRPC capture path is how #728 was diagnosed: server-side
 `tcpdump` confirmed ECT(0) bits were present on ingress frames **before**
 the firewall's marker ran, ruling out "the endpoint doesn't negotiate
@@ -522,7 +519,6 @@ firewall-side capture doesn't see dataplane traffic at all, and even a
 local client-side capture can be misleading if the path crosses a VLAN
 boundary.
 
-<!-- Expires-when: #18576 closed -->
 For family 6 only, use the gRPC server-side capture at
 `172.16.80.200:50051` to disambiguate where in the chain the ECT bits are
 being lost (or mis-read). For family 4, capture on the IPv4 target container

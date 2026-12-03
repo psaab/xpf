@@ -433,7 +433,7 @@ the cadence gates (6.6), not per PR.
 
 | Cell | PASS | Blocks merge |
 |---|---|---|
-| Connectivity (F1) | no failures, except: a "Known product failures (tracked)" cell is judged against the machine's recorded master baseline by its constituent numbers (worsening blocks), and a "Known environment rows" cell is excused **only** when its same-run off-path control also fails. The standing fw0↔fw1 fabric pair is tracked in `docs/regression-test-matrix.md`, "Known product failures (tracked)". <!-- Expires-when: #18212 closed --> | any other forwarding failure, or a tracked failure that worsened vs baseline |
+| Connectivity (F1) | no failures, except: a "Known product failures (tracked)" cell is judged against the machine's recorded master baseline by its constituent numbers (worsening blocks), and a "Known environment rows" cell is excused **only** when its same-run off-path control also fails. Active tracked cells live under "Known product failures (tracked)" in `docs/regression-test-matrix.md` (closed records such as #18212 under "Resolved product-failure records (historical)" do not extend active exceptions). | any other forwarding failure, or a tracked failure that worsened vs baseline |
 | Single-stream | flows; PR retrans ≤ master same cell | no flow |
 | Multi-stream rate (screen) | PR 5-run median ≥ 90% of same-machine master median | median >10% **below** master (above-band never blocks) |
 | F2 perf-matrix (matrix-path PRs, 6.3) | every cell: PR best rep ≥ 90% of master best rep **and** every rep inside the cell band once master reached it (loss `-P8`: one sub-floor rep is a re-run, two are a regression) | any cell failing either leg |

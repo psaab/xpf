@@ -246,14 +246,14 @@ note that the generator "only needs ping, mtr, iperf3".
   network at least at L3 via their own upstream — whether traffic from a
   *new fw's SR-IOV VF* will reach the same gateway depends on switchport /
   VF-VLAN plumbing (§6-R1, Q3).
-<!-- Expires-when: #18576 closed -->
-- `172.16.80.200`/`…80::200` (elephant target): **external lab hardware**, no
-  SSH, no Incus handle (`target-services.sh:35-43`). On `loss` today that
-  address is *also* aliased onto `xpf-mouse-target` (`ip -br a` shows
-  `172.16.80.200/24` and `2001:559:8585:80::200/64` on its eth0 alongside
-  `.201`/`::201`) — i.e. the "external" target may in practice be answered
-  by that container right now; the two must not be conflated when planning
-  new targets (§6-R5).
+- `172.16.80.200`/`…80::200`: **external lab hardware** (`f6:f0:06:10:77:d5`),
+  no SSH, no Incus handle (`target-services.sh:35-43`). Previously, `loss`
+  also aliased `.200` onto `xpf-mouse-target`; `#18576` retired that alias
+  (moved `loss` v4 `IPERF_TARGET4` to `.202` on `xpf-mouse-target` and
+  deleted `.200` from the container, verified 2026-12-03), leaving `.200` /
+  `::200` solely on the external box. Do not target `.200` for IPv4 or
+  conflate the external box with Incus target containers when planning new
+  targets (§6-R5).
 - `xpf-mouse-target` service grid (observed `ss -tlnp`): iperf3 on
   `5200-5211` (one process per port), python echo on `6200-6211` + `7`.
   `mouse-target-setup.sh` is the provisioning path; `target-services.sh
@@ -1487,29 +1487,23 @@ address — same expectation.
   place where "copy what loss does" is ambiguous. This plan resolves each
   explicitly (§1.3.1, §1.6, S2); the approver should confirm those
   resolutions rather than re-derive them at build time.
-<!-- Expires-when: #18576 closed -->
-- **R5 — The `.200` target ambiguity.** `xpf-mouse-target` on loss holds v4
-  `.200` (pinned by `mouse-addr.service`). It does not hold `::200`. That
-  address is configured on the container but `dadfailed tentative`, checked
-  read-only on 2026-10-31 (`ip -6 addr show dev eth0`); #16213 first found
-  it. It belongs to the external box (`target-services.sh`).
-  **Measured 2026-10-31 (#18576):** v4 `.200` is ALSO answered by that
-  external box (`f6:f0:06:10:77:d5`). So the loss smoke's v4 target is
-  dual-held, not just ambiguous by name. Its v6 target is a different host
-  from its v4 target. If the new clusters' tests ever point at
-  `.200` "because loss does", they may be measuring an SR-IOV container on
-  loss, not the external box. The plan's dedicated `.210/.211` targets
-  eliminate this for the new stacks; do not "reuse the existing target to
-  save time" without deciding which `.200` you mean.
-  **Resolved for loss (#18576):** loss's v4 target is `.202`, a static
-  alias only the container holds (claim-probed 2026-10-31), so loss
-  measures the container in v4 and the external box in v6, each through an
-  address with one holder. `.200` must not be measured. The cleanup PR
-  removes the deprecated pin from the generated unit, but does not remove
-  the already assigned live address. After merge, run
-  `mouse-target-setup.sh up` under the loss lock, then delete
-  `172.16.80.200/24` from the container's `eth0`. Keep #18576 open until
-  that live address is gone.
+- **R5 — The `.200` target ambiguity (resolved in #18576).** Previously,
+  `xpf-mouse-target` on loss held v4 `.200` (pinned by `mouse-addr.service`)
+  while `::200` was `dadfailed tentative` on the container (#16213) and
+  lived on the external box (`target-services.sh`).
+  **Measured 2026-10-31 (#18576):** v4 `.200` was ALSO answered by that
+  external box (`f6:f0:06:10:77:d5`), making the old loss v4 target
+  dual-held. The plan's dedicated `.210/.211` targets avoid this for the
+  new stacks; do not reuse `.200`.
+  **Resolved for loss (#18576, closed 2026-12-03):** loss's v4 target is
+  `.202`, a static alias only `xpf-mouse-target` (`10:66:6a:8b:91:a4`)
+  holds, so loss measures the container in v4 and the external box
+  (`f6:f0:06:10:77:d5`) in v6, each through an address with one holder.
+  PR `#18915` (`5e65228f29`) removed the `.200` unit pin, and the
+  2026-12-03 live cleanup deleted `172.16.80.200/24` from
+  `loss:xpf-mouse-target` (RFC 5227 census verified `.200` answered only
+  by `f6:f0:06:10:77:d5` and `.202` answered only by `10:66:6a:8b:91:a4`).
+  `.200` must not be used as an IPv4 iperf target.
 - **R6 — UDP load realism.** `iperf3 -u` at high rates is host-bound and its
   loss numbers conflate generator/target CPU with dataplane loss. The V4
   knee-finding + fw counter reconciliation is the guard; dedicated UDP
@@ -1604,7 +1598,6 @@ address — same expectation.
   routed v6 with v4-only SNAT so the `/56` is exercised (*recommended*)?
   And: v4 delegated block needed, or v4 stays NAT-only (*assumed NAT-only*)?
   If pool-SNAT exercise is wanted per stack, confirm `.12/.13` pool addresses.
-<!-- Expires-when: #18576 closed -->
 - **Q8 (targets)** — Dedicated per-stack target containers `.210/.211`
   (*recommended*); ~~reuse external `.200`~~ (**rejected by R5**: `.200`
   must not be measured). For UDP: is `iperf3 -u` sufficient evidence, or is

@@ -257,8 +257,9 @@ every deploy), and the iperf3 target is the env-selected
 172.16.100.x). Source `test/incus/cluster-env.sh` first. Run on the RG0
 primary (`loss:xpf-userspace-fw0`).
 
-<!-- Expires-when: #18576 closed -->
-The dual-held `172.16.80.200` must not be used as the IPv4 target.
+Do not use `172.16.80.200` as an IPv4 iperf target; it belongs to the
+external v6 target box (`f6:f0:06:10:77:d5`, retired from
+`loss:xpf-mouse-target` in #18576).
 
 ```bash
 # 1. Apply the fixture atomically (same pattern as apply-cos-config.sh:

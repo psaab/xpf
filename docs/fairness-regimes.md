@@ -387,10 +387,8 @@ declarative alias of the incus-managed `xpf-mouse-target` host (#16213:
 pinned by `mouse-addr.service`, previously a hand `ip addr add` a reboot
 dropped). `target-services.sh up` delegates to `mouse-target-setup.sh`, so
 every listener is systemd-pinned; only the v6 `::200` remains external
-hardware.
-<!-- Expires-when: #18576 closed -->
-Before #18576, the loss v4 target was `.200`, which the external v6 box also
-answers ARP for.
+hardware. Before #18576, the loss v4 target was `.200`, which the external v6
+box also answers ARP for (retired from `loss:xpf-mouse-target` in #18576).
 For a target no instance holds, `up` prints exactly what must be started
 and where — the tooling cannot invent a management path that does not
 exist, but no harness should ever rediscover the fact again.
@@ -484,9 +482,8 @@ A measurement run **PASSES** iff ALL of:
    **Loss has two IPv4 target addresses on one host, not two target hosts.**
    #8259's blocker was not the check but the lab: at the time there was
    nowhere to move a flow to (the standing target was then believed external).
-   <!-- Expires-when: #18576 closed -->
-   #16213 later found the legacy v4 alias `.200` on the incus-managed host;
-   only v6 `::200` is external. `test/incus/mouse-target-setup.sh`
+   #16213 later found the legacy v4 alias `.200` on the incus-managed host
+   (since retired in #18576 in favour of `.202`); only v6 `::200` is external. `test/incus/mouse-target-setup.sh`
    provisions `xpf-mouse-target` at `172.16.80.201`, an incus container with
    an SR-IOV VF tagged into VLAN 80, running the same service grid
    (`target-services.sh`'s contract: iperf3 5200-5211, echo 6200-6211, plus
@@ -536,10 +533,8 @@ A measurement run **PASSES** iff ALL of:
    Distinct strings satisfy only the reducer's equality check, not target-host
    isolation. Do not describe that pair as restoring attribution or treat a
    non-VOID result as host-attributable. A separate host for one role is still
-   required.
-   <!-- Expires-when: #18576 closed -->
-   Before #18576, the loss v4 primary was `.200`, a legacy alias on the
-   incus-managed `xpf-mouse-target` host (#16213).
+   required. Before #18576, the loss v4 primary was `.200`, a legacy alias on
+   the incus-managed `xpf-mouse-target` host (#16213).
    Artifacts predating the two-target model declare no targets and are never
    voided on their absence: the void fires on positive evidence that the two
    are equal.
