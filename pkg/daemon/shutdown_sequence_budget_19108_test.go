@@ -1,0 +1,628 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/sync/semaphore"
+
+	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/dhcpserver"
+	"github.com/psaab/xpf/pkg/frr"
+	"github.com/psaab/xpf/pkg/logging"
+)
+
+// budgetTestHA19108 implements dataplane.HAController with optional blocking
+// and call recording so #19108 tests can simulate both hung and healthy
+// rg_active / ha_watchdog clears without real BPF maps.
+type budgetTestHA19108 struct {
+	dataplane.HAController
+
+	blockCh   <-chan struct{}
+	mu        sync.Mutex
+	rgClears  []int
+	watchdogs []int
+	onClear   func(rgID int)
+}
+
+func (h *budgetTestHA19108) SetRGActive(ctx context.Context, rgID int, active bool) error {
+	if h.blockCh != nil {
+		select {
+		case <-h.blockCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if !active {
+		h.mu.Lock()
+		h.rgClears = append(h.rgClears, rgID)
+		h.mu.Unlock()
+		if h.onClear != nil {
+			h.onClear(rgID)
+		}
+	}
+	return nil
+}
+
+func (h *budgetTestHA19108) SetHAWatchdog(ctx context.Context, rgID int, timestamp uint64) error {
+	if h.blockCh != nil {
+		select {
+		case <-h.blockCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	h.mu.Lock()
+	h.watchdogs = append(h.watchdogs, rgID)
+	h.mu.Unlock()
+	return nil
+}
+
+// budgetTestDP19108 implements dataplane.RuntimeDataPlane for #19108 shutdown
+// budget and priority tests.
+type budgetTestDP19108 struct {
+	dataplane.RuntimeDataPlane
+
+	ha             *budgetTestHA19108
+	teardownGate   <-chan struct{}
+	mu             sync.Mutex
+	teardownCalls  int
+	closeCalls     int
+	onTeardown     func()
+	controlBounded bool
+}
+
+func (d *budgetTestDP19108) Start(context.Context) error { return nil }
+func (d *budgetTestDP19108) HA() dataplane.HAController  { return d.ha }
+func (d *budgetTestDP19108) BeginControlShutdown() {
+	d.mu.Lock()
+	d.controlBounded = true
+	d.mu.Unlock()
+}
+func (d *budgetTestDP19108) Close() error { d.mu.Lock(); d.closeCalls++; d.mu.Unlock(); return nil }
+func (d *budgetTestDP19108) Teardown() error {
+	if d.teardownGate != nil {
+		<-d.teardownGate
+	}
+	d.mu.Lock()
+	d.teardownCalls++
+	d.mu.Unlock()
+	if d.onTeardown != nil {
+		d.onTeardown()
+	}
+	return nil
+}
+
+func haClusterConfigBody19108() string {
+	return `
+chassis {
+    cluster {
+        cluster-id 1;
+        control-interface em0;
+        peer-address 10.99.0.2;
+        node 0;
+        authentication-key "cyaLE6jUXcHqZBB6xSJP7CVc5S9dHRBAtF5vTBqFEss=";
+        redundancy-group 0 {
+            node 0 priority 200;
+            node 1 priority 100;
+        }
+        redundancy-group 1 {
+            node 0 priority 200;
+            node 1 priority 100;
+        }
+    }
+}
+`
+}
+
+// TestShutdownTotalBudgetStrictlyBelowSystemdTimeoutStopSec19108 pins the
+// production shutdown budget constant directly against TimeoutStopSec parsed
+// from test/incus/xpfd.service, ensuring the daemon's overall shutdown ceiling
+// always retains explicit headroom below systemd's SIGKILL deadline (#19108).
+func TestShutdownTotalBudgetStrictlyBelowSystemdTimeoutStopSec19108(t *testing.T) {
+	const unitPath = "../../test/incus/xpfd.service"
+	b, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", unitPath, err)
+	}
+	m := regexp.MustCompile(`(?m)^TimeoutStopSec=(\d+)`).FindStringSubmatch(string(b))
+	if m == nil {
+		t.Fatalf("no TimeoutStopSec=<N> found in %s", unitPath)
+	}
+	secs, err := strconv.Atoi(m[1])
+	if err != nil || secs <= 0 {
+		t.Fatalf("invalid TimeoutStopSec %q in %s: %v", m[1], unitPath, err)
+	}
+	timeoutStopSec := time.Duration(secs) * time.Second
+
+	if shutdownTotalBudget <= 0 {
+		t.Fatalf("shutdownTotalBudget = %v, must be positive", shutdownTotalBudget)
+	}
+	if shutdownSystemdMargin < 2*time.Second {
+		t.Fatalf("shutdownSystemdMargin = %v, want >= 2s", shutdownSystemdMargin)
+	}
+	if shutdownTotalBudget >= timeoutStopSec {
+		t.Errorf("shutdownTotalBudget (%v) must be strictly less than TimeoutStopSec (%v) in %s",
+			shutdownTotalBudget, timeoutStopSec, unitPath)
+	}
+	if maxAllowed := timeoutStopSec - shutdownSystemdMargin; shutdownTotalBudget > maxAllowed {
+		t.Errorf("shutdownTotalBudget (%v) exceeds TimeoutStopSec - margin (%v - %v = %v)",
+			shutdownTotalBudget, timeoutStopSec, shutdownSystemdMargin, maxAllowed)
+	}
+	if shutdownTier1Max+shutdownHACriticalReserve != shutdownTotalBudget {
+		t.Errorf("Tier 1 max (%v) + HA reserve (%v) = %v, want shutdownTotalBudget (%v)",
+			shutdownTier1Max, shutdownHACriticalReserve,
+			shutdownTier1Max+shutdownHACriticalReserve, shutdownTotalBudget)
+	}
+	if shutdownTier2Max > shutdownHACriticalReserve {
+		t.Errorf("Tier 2 HA-critical caps sum to %v, exceeding guaranteed HA reserve %v; "+
+			"worst-case Tier 1 + early Tier 2 hangs could starve later HA steps",
+			shutdownTier2Max, shutdownHACriticalReserve)
+	}
+	if shutdownTier1Max+shutdownTier2Max > shutdownTotalBudget {
+		t.Errorf("Tier 1 (%v) + Tier 2 (%v) = %v exceeds shutdownTotalBudget (%v)",
+			shutdownTier1Max, shutdownTier2Max, shutdownTier1Max+shutdownTier2Max, shutdownTotalBudget)
+	}
+}
+
+// TestShutdownBudgetClampAndReserve19108 pins clampBudget and reserve math.
+func TestShutdownBudgetClampAndReserve19108(t *testing.T) {
+	cases := []struct {
+		name      string
+		remaining time.Duration
+		stepCap   time.Duration
+		want      time.Duration
+	}{
+		{"cap smaller than remaining", 10 * time.Second, 2 * time.Second, 2 * time.Second},
+		{"cap larger than remaining", 500 * time.Millisecond, 2 * time.Second, 500 * time.Millisecond},
+		{"zero remaining", 0, 2 * time.Second, 0},
+		{"negative remaining", -time.Second, 2 * time.Second, 0},
+		{"zero cap", 5 * time.Second, 0, 0},
+		{"negative cap", 5 * time.Second, -time.Second, 0},
+	}
+	for _, tc := range cases {
+		if got := clampBudget(tc.remaining, tc.stepCap); got != tc.want {
+			t.Errorf("clampBudget(%v, %v) [%s] = %v, want %v",
+				tc.remaining, tc.stepCap, tc.name, got, tc.want)
+		}
+	}
+
+	// Reserve enforcement: a Tier 1 step must never dip into the Tier 2 reserve.
+	b := &shutdownBudget{
+		total:    shutdownTotalBudget,
+		deadline: time.Now().Add(shutdownHACriticalReserve - 100*time.Millisecond),
+	}
+	if got := b.stepBudget(shutdownApplyDrainCap, shutdownHACriticalReserve); got != 0 {
+		t.Errorf("stepBudget with remaining below reserve = %v, want 0", got)
+	}
+	// Tier 2 (reserve=0) still sees full remaining budget.
+	if got := b.stepBudget(shutdownRGClearCap, 0); got != shutdownRGClearCap {
+		t.Errorf("Tier 2 stepBudget with reserve=0 = %v, want %v", got, shutdownRGClearCap)
+	}
+}
+
+// TestRunShutdownSequenceCompletesWithinTotalBudgetWhenAllStepsHang19108 drives
+// the REAL runShutdownSequence with a short injected budget (160ms) while every
+// major step hangs simultaneously (applySem, run wg, rg_active, Kea, FRR #19083
+// owed NHT rebind, schedulerWg, pinRetryWg, dataplane Teardown, flowRetry.wg,
+// aggWg, ipsecRebindWg, snmpWg, slogHandler) and proves the sequence finishes
+// within the overall budget instead of summing 37+3N s or blocking forever.
+func TestRunShutdownSequenceCompletesWithinTotalBudgetWhenAllStepsHang19108(t *testing.T) {
+	seamTransitClose9686(t)
+	store := commitShutdownFixture9686(t, haClusterConfigBody19108())
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockAll := func() { releaseOnce.Do(func() { close(release) }) }
+	var blockerWg sync.WaitGroup
+
+	// Park a fake blocker on any WaitGroup, released cleanly in t.Cleanup.
+	parkWG := func(wg *sync.WaitGroup) {
+		wg.Add(1)
+		blockerWg.Add(1)
+		go func() {
+			defer blockerWg.Done()
+			defer wg.Done()
+			<-release
+		}()
+	}
+
+	// Real Kea manager whose `systemctl stop` hangs until release.
+	keaRec := newKeaRecorder6787()
+	keaDir := t.TempDir()
+	kea := dhcpserver.NewManagerForTesting(
+		filepath.Join(keaDir, "kea-dhcp4.conf"),
+		filepath.Join(keaDir, "kea-dhcp6.conf"),
+		func(args ...string) error {
+			if len(args) >= 1 && args[0] == "stop" {
+				<-release
+			}
+			return keaRec.run(args...)
+		},
+		keaRec.isActive,
+	)
+	if err := kea.Apply(servingDHCPConfig6787()); err != nil {
+		t.Fatalf("precondition kea.Apply: %v", err)
+	}
+
+	// Real FRR manager with an owed #19083 static NHT rebind gated on release.
+	frrRec := &frr.RecordingExecutor{}
+	frrMgr := frr.NewForTest(filepath.Join(t.TempDir(), "frr.conf"), frrRec)
+	if err := frrMgr.ApplyFull(&frr.FullConfig{ClusterMode: true}); err != nil {
+		t.Fatalf("precondition frr.ApplyFull: %v", err)
+	}
+	frrRec.ConfigBatchGate = release
+	frrMgr.RequestStaticNHTReeval19083()
+
+	// Real cluster manager with an alive peer.
+	cm := cluster.NewManager(0, 1)
+	cm.UpdateConfig(store.ActiveConfig().Chassis.Cluster)
+	alivePeer18540(cm)
+
+	// Real gated syslog handler whose collector hangs until release.
+	syslogConn := &gatedSyslogConn16083{gate: make(chan struct{})}
+	syslogClient := logging.NewSyslogClientWithConn(syslogConn, "tcp")
+	slogHandler := logging.NewSyslogSlogHandler(slog.NewTextHandler(io.Discard, nil))
+	slogHandler.SetClients([]*logging.SyslogClient{syslogClient})
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	applyCtx, applyCancel := context.WithCancel(context.Background())
+	_ = applyCtx
+
+	dp := &budgetTestDP19108{
+		ha:           &budgetTestHA19108{blockCh: release},
+		teardownGate: release,
+	}
+	snmpWg := &sync.WaitGroup{}
+	const injectedBudget = 160 * time.Millisecond
+	d := &Daemon{
+		store:                  store,
+		applySem:               semaphore.NewWeighted(1),
+		applyCancel:            applyCancel,
+		daemonCtx:              daemonCtx,
+		dhcpServer:             kea,
+		cluster:                cm,
+		frr:                    frrMgr,
+		snmpWg:                 snmpWg,
+		slogHandler:            slogHandler,
+		shutdownBudgetOverride: injectedBudget,
+	}
+	d.setDataplane(dp)
+	d.dataplaneArmed.Store(true)
+
+	// Hold applySem so Tier 1's drain hangs for its full clamped allowance.
+	if err := d.applySem.Acquire(context.Background(), 1); err != nil {
+		t.Fatalf("precondition applySem.Acquire: %v", err)
+	}
+
+	// Hang run wg + every background loop WaitGroup.
+	var runWg sync.WaitGroup
+	parkWG(&runWg)
+	parkWG(&d.schedulerWg)
+	parkWG(&d.pinRetryWg)
+	parkWG(&d.flowRetry.wg)
+	parkWG(&d.aggWg)
+	parkWG(&d.ipsecRebindWg)
+	parkWG(snmpWg)
+
+	t.Cleanup(func() {
+		unblockAll()
+		syslogConn.release()
+		d.applySem.Release(1)
+		blockerWg.Wait()
+		cancelDaemon()
+		applyCancel()
+	})
+
+	sentinel := errors.New("shutdown-all-hung-sentinel-19108")
+	start := time.Now()
+	gotErr := d.runShutdownSequence(context.Background(), &runWg, func() {}, sentinel)
+	elapsed := time.Since(start)
+
+	if !errors.Is(gotErr, sentinel) {
+		t.Fatalf("runShutdownSequence returned %v, want sentinel %v", gotErr, sentinel)
+	}
+	// With 160ms total budget, worst-case even under heavy scheduler jitter
+	// must finish far below 600ms (whereas unbudgeted waits hang indefinitely
+	// or sum to 37+3N seconds).
+	const upperBound = 600 * time.Millisecond
+	if elapsed > upperBound {
+		t.Fatalf("runShutdownSequence took %v against %v total budget (upper bound %v): "+
+			"steps are not bounded by one shared shutdown deadline (#19108)",
+			elapsed, injectedBudget, upperBound)
+	}
+	dp.mu.Lock()
+	bounded := dp.controlBounded
+	dp.mu.Unlock()
+	if !bounded {
+		t.Error("BeginControlShutdown did not run before blocked steps (#8526)")
+	}
+}
+
+// TestRunShutdownSequenceRunsHACriticalStepsBeforeLowPriorityJoins19108 proves
+// two structural guarantees simultaneously:
+//  1. Even when Tier 1 (applySem + run wg) hangs and burns its entire pre-fence
+//     allowance, HA-critical steps (transit close, rg_active clear, Kea stop,
+//     planned-shutdown resign, cluster stop, FRR #19083 static-NHT settle,
+//     dataplane Teardown) STILL execute and complete inside the guaranteed
+//     Tier 2 reserve.
+//  2. Every HA-critical step executes STRICTLY BEFORE any Tier 3 non-critical
+//     join (flow-export retry, aggregator, IPsec rebind, SNMP, flow/IPFIX
+//     exporters, host-tunable restore), and hanging Tier 3 joins cannot push
+//     total shutdown past the budget.
+func TestRunShutdownSequenceRunsHACriticalStepsBeforeLowPriorityJoins19108(t *testing.T) {
+	v4, v6, fakeNft := seamTransitClose9686(t)
+	store := commitShutdownFixture9686(t, haClusterConfigBody19108())
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockAll := func() { releaseOnce.Do(func() { close(release) }) }
+	var blockerWg sync.WaitGroup
+	parkWG := func(wg *sync.WaitGroup) {
+		wg.Add(1)
+		blockerWg.Add(1)
+		go func() {
+			defer blockerWg.Done()
+			defer wg.Done()
+			<-release
+		}()
+	}
+
+	var orderMu sync.Mutex
+	var stepOrder []string
+	stepCompleted := make(map[string]bool)
+	recordStep := func(step string, completed bool) {
+		orderMu.Lock()
+		stepOrder = append(stepOrder, step)
+		if completed {
+			stepCompleted[step] = true
+		}
+		orderMu.Unlock()
+	}
+
+	// Real Kea manager (fast stop, records completion).
+	keaRec := newKeaRecorder6787()
+	keaDir := t.TempDir()
+	kea := dhcpserver.NewManagerForTesting(
+		filepath.Join(keaDir, "kea-dhcp4.conf"),
+		filepath.Join(keaDir, "kea-dhcp6.conf"),
+		keaRec.run,
+		keaRec.isActive,
+	)
+	if err := kea.Apply(servingDHCPConfig6787()); err != nil {
+		t.Fatalf("precondition kea.Apply: %v", err)
+	}
+
+	// Real FRR manager with an owed #19083 static NHT rebind that can settle
+	// cleanly during Tier 2's FRR stop.
+	frrRec := &frr.RecordingExecutor{}
+	frrMgr := frr.NewForTest(filepath.Join(t.TempDir(), "frr.conf"), frrRec)
+	if err := frrMgr.ApplyFull(&frr.FullConfig{ClusterMode: true}); err != nil {
+		t.Fatalf("precondition frr.ApplyFull: %v", err)
+	}
+	// Hold the background drain on a gate until just before Stop so Stop itself
+	// exercises the #19083 settle path, or simply let it complete cleanly.
+	frrMgr.RequestStaticNHTReeval19083()
+
+	// Real cluster manager with alive peer so ResignForPlannedShutdown acts.
+	cm := cluster.NewManager(0, 1)
+	cm.UpdateConfig(store.ActiveConfig().Chassis.Cluster)
+	alivePeer18540(cm)
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	_, applyCancel := context.WithCancel(context.Background())
+
+	haCtrl := &budgetTestHA19108{}
+	dp := &budgetTestDP19108{ha: haCtrl}
+	snmpWg := &sync.WaitGroup{}
+	// 400ms (1/40th of 16s) gives fast Tier 2 steps comfortable -race headroom
+	// (~12.5ms+ each) while keeping total runtime under ~200ms.
+	const injectedBudget = 400 * time.Millisecond
+	d := &Daemon{
+		store:                  store,
+		applySem:               semaphore.NewWeighted(1),
+		applyCancel:            applyCancel,
+		daemonCtx:              daemonCtx,
+		dhcpServer:             kea,
+		cluster:                cm,
+		frr:                    frrMgr,
+		snmpWg:                 snmpWg,
+		shutdownBudgetOverride: injectedBudget,
+		shutdownStepObserver:   recordStep,
+	}
+	d.setDataplane(dp)
+	d.dataplaneArmed.Store(true)
+
+	// Hang Tier 1 (applySem + run wg) so Tier 1 burns its full pre-fence cap.
+	if err := d.applySem.Acquire(context.Background(), 1); err != nil {
+		t.Fatalf("precondition applySem.Acquire: %v", err)
+	}
+	var runWg sync.WaitGroup
+	parkWG(&runWg)
+
+	// Hang Tier 3 background joins so Tier 3 burns whatever budget remains.
+	parkWG(&d.flowRetry.wg)
+	parkWG(&d.aggWg)
+	parkWG(&d.ipsecRebindWg)
+	parkWG(snmpWg)
+
+	t.Cleanup(func() {
+		unblockAll()
+		d.applySem.Release(1)
+		blockerWg.Wait()
+		cm.Stop()
+		frrMgr.Stop()
+		cancelDaemon()
+		applyCancel()
+	})
+
+	sentinel := errors.New("shutdown-priority-sentinel-19108")
+	start := time.Now()
+	gotErr := d.runShutdownSequence(context.Background(), &runWg, func() {}, sentinel)
+	elapsed := time.Since(start)
+
+	if !errors.Is(gotErr, sentinel) {
+		t.Fatalf("runShutdownSequence returned %v, want sentinel %v", gotErr, sentinel)
+	}
+	if elapsed > 1000*time.Millisecond {
+		t.Fatalf("runShutdownSequence took %v against %v budget despite Tier 3 hangs", elapsed, injectedBudget)
+	}
+
+	// 1. Verify every HA-critical action COMPLETED despite hung Tier 1.
+	if d.DataplaneArmed() {
+		t.Error("HA fail-closed stop left dataplaneArmed=true (#9686)")
+	}
+	assertTransitForwarding(t, v4, v6, "0", "after HA fail-closed stop")
+	if len(fakeNft.barrierCalls) == 0 || fakeNft.barrierCalls[0] != "install" {
+		t.Errorf("transit barrier calls = %v, want [install]", fakeNft.barrierCalls)
+	}
+	haCtrl.mu.Lock()
+	rgClears := append([]int(nil), haCtrl.rgClears...)
+	watchdogs := append([]int(nil), haCtrl.watchdogs...)
+	haCtrl.mu.Unlock()
+	if len(rgClears) != 2 {
+		t.Errorf("SetRGActive(false) cleared %d RGs (%v), want 2 (#19093)", len(rgClears), rgClears)
+	}
+	if len(watchdogs) != 2 {
+		t.Errorf("SetHAWatchdog(0) cleared %d RGs (%v), want 2", len(watchdogs), watchdogs)
+	}
+	if keaRec.anyActive() {
+		t.Errorf("Kea units remained active after HA shutdown (#6787): calls=%v", keaRec.snapshot())
+	}
+	if all, _ := hasPlannedShutdownDebt18540(cm); !all {
+		t.Error("cluster did not resign all RGs during HA shutdown (#18540)")
+	}
+	dp.mu.Lock()
+	teardowns := dp.teardownCalls
+	dp.mu.Unlock()
+	if teardowns != 1 {
+		t.Errorf("dataplane Teardown() calls = %d, want 1", teardowns)
+	}
+
+	// 2. Verify STRICT priority order: every Tier 2 HA-critical step ran and
+	// completed BEFORE every Tier 3 non-critical join.
+	orderMu.Lock()
+	pos := make(map[string]int, len(stepOrder))
+	for i, s := range stepOrder {
+		if _, exists := pos[s]; !exists {
+			pos[s] = i
+		}
+	}
+	snapshotOrder := append([]string(nil), stepOrder...)
+	orderMu.Unlock()
+
+	haCriticalSteps := []string{
+		"transit-close",
+		"rg-active-clear",
+		"kea-shutdown",
+		"cluster-resign",
+		"cluster-stop",
+		"frr-stop",
+		"dataplane-stop",
+	}
+	lowPrioritySteps := []string{
+		"flow-export-retry-stop",
+		"aggregator-stop",
+		"ipsec-rebind-stop",
+		"snmp-teardown",
+		"flow-exporter-stop",
+		"ipfix-exporter-stop",
+		"restore-step0-tunables",
+	}
+
+	maxHA := -1
+	for _, s := range haCriticalSteps {
+		idx, ok := pos[s]
+		if !ok {
+			t.Fatalf("HA-critical step %q never executed; order=%v", s, snapshotOrder)
+		}
+		if !stepCompleted[s] {
+			t.Errorf("HA-critical step %q did not complete within its guaranteed reserve; order=%v",
+				s, snapshotOrder)
+		}
+		if idx > maxHA {
+			maxHA = idx
+		}
+	}
+	for _, s := range lowPrioritySteps {
+		idx, ok := pos[s]
+		if !ok {
+			t.Fatalf("low-priority step %q was never reached in observer; order=%v", s, snapshotOrder)
+		}
+		if idx < maxHA {
+			t.Errorf("low-priority step %q (pos %d) ran BEFORE an HA-critical step (last HA pos %d); order=%v",
+				s, idx, maxHA, snapshotOrder)
+		}
+	}
+}
+
+// TestRunShutdownSequenceDeferredLoopStopsDoNotReWaitAfterTimeout19108 pins
+// that once runShutdownSequence has latched and timed out on hung background
+// loops, Run()'s defensive defer calls return immediately instead of re-waiting
+// another 3s+3s+3s+unbounded past TimeoutStopSec.
+func TestRunShutdownSequenceDeferredLoopStopsDoNotReWaitAfterTimeout19108(t *testing.T) {
+	seamTransitClose9686(t)
+	store := commitShutdownFixture9686(t, "system {\n    host-name fw19108;\n}\n")
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockAll := func() { releaseOnce.Do(func() { close(release) }) }
+	var blockerWg sync.WaitGroup
+	parkWG := func(wg *sync.WaitGroup) {
+		wg.Add(1)
+		blockerWg.Add(1)
+		go func() {
+			defer blockerWg.Done()
+			defer wg.Done()
+			<-release
+		}()
+	}
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	d := &Daemon{
+		store:                  store,
+		applySem:               semaphore.NewWeighted(1),
+		daemonCtx:              daemonCtx,
+		shutdownBudgetOverride: 80 * time.Millisecond,
+	}
+	parkWG(&d.pinRetryWg)
+	parkWG(&d.schedulerWg)
+	parkWG(&d.flowRetry.wg)
+	parkWG(&d.aggWg)
+	parkWG(&d.ipsecRebindWg)
+
+	t.Cleanup(func() {
+		unblockAll()
+		blockerWg.Wait()
+		cancelDaemon()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var runWg sync.WaitGroup
+	if err := d.runShutdownSequence(ctx, &runWg, func() {}, nil); err != nil {
+		t.Fatalf("runShutdownSequence: %v", err)
+	}
+
+	// Simulate Run()'s defensive defers after runShutdownSequence returns.
+	start := time.Now()
+	d.stopPinRetryLoop()
+	d.stopPolicySchedulerLoopWithContext(ctx)
+	d.stopIPsecRebindLoop()
+	d.stopFlowExportRetryLoop()
+	d.stopAggregator()
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("Run's deferred loop stops re-waited %v after runShutdownSequence already latched them (#19108)",
+			elapsed)
+	}
+}

@@ -130,7 +130,19 @@ const ipsecRebindJoinTimeout = 3 * time.Second
 // join would deadlock. Mirrors the #5308 stopPinRetryLoop, plus the #6395
 // aggregator's bounded-join shape.
 func (d *Daemon) stopIPsecRebindLoop() {
+	d.stopIPsecRebindLoopWithBudget(ipsecRebindJoinTimeout)
+}
+
+// stopIPsecRebindLoopWithBudget cancels and latches the IPsec DHCP-rebind retry
+// loop, bounding the WaitGroup join to min(budget, ipsecRebindJoinTimeout)
+// (#19108). A non-positive budget still latches and cancels so Run's defensive
+// defer never re-waits.
+func (d *Daemon) stopIPsecRebindLoopWithBudget(budget time.Duration) bool {
 	d.ipsecRebindMu.Lock()
+	if d.ipsecRebindStopped {
+		d.ipsecRebindMu.Unlock()
+		return true
+	}
 	d.ipsecRebindStopped = true
 	cancel := d.ipsecRebindCancel
 	d.ipsecRebindCancel = nil
@@ -139,18 +151,28 @@ func (d *Daemon) stopIPsecRebindLoop() {
 		cancel()
 	}
 
+	wait := clampBudget(budget, ipsecRebindJoinTimeout)
+	if wait <= 0 {
+		slog.Warn("shutdown: skipping IPsec DHCP-rebind retry loop join because shutdown budget is exhausted",
+			"issue", "#19108")
+		return false
+	}
 	done := make(chan struct{})
 	go func() {
 		d.ipsecRebindWg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(ipsecRebindJoinTimeout):
+		return true
+	case <-timer.C:
 		slog.Warn("shutdown: timed out joining IPsec DHCP-rebind retry loop; "+
 			"proceeding to teardown (a mid-apply swanctl shell-out runs under a "+
 			"background context and finishes as the process exits)",
-			"timeout", ipsecRebindJoinTimeout)
+			"timeout", wait)
+		return false
 	}
 }
 

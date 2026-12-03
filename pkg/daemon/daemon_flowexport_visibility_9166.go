@@ -245,10 +245,22 @@ func (d *Daemon) activeConfigForFlowRetry() *config.Config {
 // ctx.Done and converged branches, so holding it across the join would
 // deadlock. Mirrors stopIPsecRebindLoop (#6397).
 func (d *Daemon) stopFlowExportRetryLoop() {
+	d.stopFlowExportRetryLoopWithBudget(flowExportRetryJoinTimeout)
+}
+
+// stopFlowExportRetryLoopWithBudget cancels and latches the retry loop,
+// bounding the WaitGroup join to min(budget, flowExportRetryJoinTimeout)
+// (#19108). A non-positive budget still latches and cancels so Run's defensive
+// defer never re-waits.
+func (d *Daemon) stopFlowExportRetryLoopWithBudget(budget time.Duration) bool {
 	if d == nil {
-		return
+		return true
 	}
 	d.flowRetry.mu.Lock()
+	if d.flowRetry.stopped {
+		d.flowRetry.mu.Unlock()
+		return true
+	}
 	d.flowRetry.stopped = true
 	cancel := d.flowRetry.cancel
 	d.flowRetry.cancel = nil
@@ -257,15 +269,25 @@ func (d *Daemon) stopFlowExportRetryLoop() {
 		cancel()
 	}
 
+	wait := clampBudget(budget, flowExportRetryJoinTimeout)
+	if wait <= 0 {
+		slog.Warn("shutdown: skipping flow-export retry loop join because shutdown budget is exhausted",
+			"issue", "#19108")
+		return false
+	}
 	done := make(chan struct{})
 	go func() {
 		d.flowRetry.wg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(flowExportRetryJoinTimeout):
+		return true
+	case <-timer.C:
 		slog.Warn("shutdown: timed out joining flow-export retry loop; proceeding to teardown",
-			"timeout", flowExportRetryJoinTimeout)
+			"timeout", wait)
+		return false
 	}
 }
