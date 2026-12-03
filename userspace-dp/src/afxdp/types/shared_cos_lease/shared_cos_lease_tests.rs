@@ -2553,6 +2553,7 @@ fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
         lease.rehydrate_worker_active_count(w, 1);
     }
     // Publish the epoch once (single-threaded) so all threads share a tag.
+    const EPOCH_CAP_BYTES: u64 = 2_500;
     let now = EPOCH_DURATION_NS;
     let seed = lease.acquire_v8(0, now, 1);
     assert_eq!(seed, 1, "initial seed acquire must grant 1 byte");
@@ -2576,25 +2577,32 @@ fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
     for h in handles {
         total_released += h.join().unwrap();
     }
-    assert!(
-        total_released > 0,
-        "concurrent churn must exercise acquire+release"
-    );
     let v8 = lease.v8.as_ref().unwrap();
     let (c_tag, class_granted) =
         PackedEpochGrant::unpack(v8.epoch.packed_granted.0.load(Ordering::Acquire));
     let mut sum: u64 = 0;
-    for slot in v8.worker_grants.iter() {
+    for (w, slot) in v8.worker_grants.iter().enumerate() {
         let (t, g) = PackedEpochGrant::unpack(slot.0.load(Ordering::Acquire));
         assert_eq!(
             t, c_tag,
             "all worker slots must remain on the single epoch tag"
+        );
+        let expected_worker_grant = if w == 0 { seed as u32 } else { 0 };
+        assert_eq!(
+            g, expected_worker_grant,
+            "worker {w} grant slot must return to {expected_worker_grant} after releasing all churn grants"
         );
         sum += g as u64;
     }
     assert_eq!(
         sum, seed,
         "per-worker grant slots must return to the {seed}-byte seed after every worker releases its grants"
+    );
+    let (_, outstanding) =
+        unpack_shared_cos_lease_credits(lease.state.credits.load(Ordering::Acquire));
+    assert_eq!(
+        outstanding, seed,
+        "legacy outstanding credits must return to the {seed}-byte seed after release_unused_v8 Step 1"
     );
     // sum <= class always (release under-decrement / mid-acquire is the only
     // slack, both keep class >= sum). cap = 12.5MB/s * 200µs = 2500 B.
@@ -2603,33 +2611,21 @@ fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
         "class ledger {class_granted} must never drop below sum of grants {sum} (over-admission)"
     );
     assert!(
-        class_granted as u64 <= 2_500,
-        "class total {class_granted} must never exceed the epoch cap 2500"
+        class_granted as u64 <= EPOCH_CAP_BYTES,
+        "class total {class_granted} must never exceed the epoch cap {EPOCH_CAP_BYTES}"
     );
-    // #7062: a SYSTEMIC-regression backstop, not a contention reading.
-    //
-    // This was `== 0`: no tag-checked-rollback may exhaust its retries under
-    // the contention this test happens to generate. That is a statement about
-    // the machine, not about the lease. It red once during a full
-    // `--test-threads=1` run while several other build jobs saturated the box,
-    // with `left: 1, right: 0` — one exhaustion across 4 threads x 3 000 rounds
-    // = 12 000 operations, while the two ledger invariants asserted immediately
-    // above (which ARE the properties, and are contention-independent) held.
-    //
-    // The bound distinguishes the two causes by ORDER OF MAGNITUDE rather than
-    // by calibration. Load produces a handful of exhaustions out of 12 000. A
-    // regression that made the retry budget structurally too small produces one
-    // on a large fraction of them, because every operation would hit the same
-    // ceiling. ROUNDS (3 000, a quarter of the operations) sits far above the
-    // former and far below the latter, so no amount of CPU contention reaches
-    // it and a real regression cannot avoid it.
-    //
-    // If this ever reds, do NOT raise it. It is not measuring contention, so a
-    // higher number cannot make it correct — a value near this bound means
-    // rollback is exhausting on a quarter of all operations, which is the
-    // condition it exists to catch. The counter's zero-at-rest contract is
-    // bound separately and deterministically by
-    // v8_telemetry_rollback_metric_starts_zero.
+    // #7062: kept as the historical order-of-magnitude check on rollback
+    // exhaustion counts. Note (#19079 review): within a single epoch of cap
+    // 2 500 B and seed 1 B, at most `cap - seed = 2 499 < ROUNDS` (3 000)
+    // bytes can be stranded before ClassCap halts further acquires, so
+    // `exhausted < ROUNDS` alone cannot catch a dead `tag_checked_rollback`
+    // (`MAX_ROLLBACK_RETRIES = 0` stops after ~5 exhaustions and 2 499 B).
+    // The real non-tautological liveness backstop against dead rollback
+    // retries is `recredited > 0 && total_released > EPOCH_CAP_BYTES` below:
+    // releasing more than one full epoch's 2 500 B cap within a single epoch
+    // is only possible if Step 3 genuinely re-credited `packed_granted`.
+    // The counter's zero-at-rest contract is bound separately and
+    // deterministically by `v8_telemetry_rollback_metric_starts_zero`.
     let exhausted = lease.v8_rollback_retry_exceeded();
     assert!(
         exhausted < ROUNDS,
@@ -2641,7 +2637,7 @@ fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
         4 * ROUNDS
     );
     // #19079: bounded-retry rollback exhaustion (`MAX_ROLLBACK_RETRIES = 16`)
-    // is accepted production behaviour (#1229 v7 §7.3, `epoch.rs`, `lease.rs`):
+    // is accepted production behaviour (#1229 v7.3, `epoch.rs`, `lease.rs`):
     // when `tag_checked_rollback` exhausts under contention, Step 3 leaves the
     // claimed grant debited in `packed_granted` until the next 200 µs epoch
     // rotation (fail-closed bounded under-admission, never over-admission) and
@@ -2651,7 +2647,9 @@ fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
     // `assert_eq!(sum, class_granted)` here, which failed on every single
     // exhaustion (`left: 1, right: 513` / `1025` / `1537`). Instead of
     // loosening the ledger check, assert the EXACT byte-for-byte conservation
-    // law and couple every un-recredited byte tightly to `exhausted`:
+    // law, non-tautological Step 3 liveness, and tight exhaustion coupling:
+    //   - `recredited > 0 && total_released > EPOCH_CAP_BYTES` (kills a dead
+    //     Step 3 / `MAX_ROLLBACK_RETRIES = 0` mutant that stalls at 2 499 B)
     //   - `class_granted == sum + (total_released - recredited)` (0-byte slack)
     //   - `exhausted <= unrecredited <= PER_ACQUIRE_BYTES * exhausted`
     //     (each exhaustion drops one grant in 1..=512; a partial grant <512
@@ -2659,6 +2657,14 @@ fn v8_release_unused_v8_concurrent_preserves_ledger_invariant() {
     // When `exhausted == 0`, this collapses strictly to `unrecredited == 0`
     // and `class_granted == sum == 1`.
     let recredited = lease.v8_release_recredited_bytes();
+    assert!(
+        recredited > 0,
+        "release_unused_v8 Step 3 must genuinely re-credit packed_granted (got recredited=0, exhausted={exhausted})"
+    );
+    assert!(
+        total_released > EPOCH_CAP_BYTES,
+        "concurrent churn must cycle past one full epoch cap ({EPOCH_CAP_BYTES} B) via Step 3 re-crediting (got total_released={total_released}, recredited={recredited}, exhausted={exhausted})"
+    );
     assert!(
         recredited <= total_released,
         "re-credited bytes ({recredited}) must never exceed released bytes ({total_released})"
