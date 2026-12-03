@@ -382,29 +382,38 @@ func TestCachedIPsecSANameIndexBuildsOncePerActiveConfig9511(t *testing.T) {
 // and two copies of every warning, which is what the cache is for.
 //
 // Detecting UNserialised misses needs the builds to overlap. Round 7 of the #9511
-// mutation matrix showed a 40-VPN build is short enough for a loaded machine to run
+// mutation matrix showed a small build is short enough for a loaded machine to run
 // the callers one after another, so the mutant with the miss mutex removed escaped.
-// The config therefore carries 120 VPNs, which lengthens every build, and the check
-// repeats over 10 fresh cold starts, failing on the first one that yields more than one
-// index.
+// Under #17779 strict commit caps route-based VPN claimants at 32 with distinct
+// bind-interfaces (#19157), so the fixture carries 32 VPNs on st0.0..st0.31 with
+// 10 traffic selectors each (320 rendered child SAs, heavier than the prior 120×2),
+// and repeats over 10 fresh cold starts, failing on the first one that yields more
+// than one index.
 func TestCachedIPsecSANameIndexColdMissesBuildOnce9511(t *testing.T) {
+	const (
+		vpnCount      = config.MaxRouteBasedVPNCaptureTunnels
+		selectorCount = 10
+	)
 	lines := append([]string{}, clusterTwoRethIPsec9511...)
-	for i := 0; i < 120; i++ {
+	for i := 0; i < vpnCount; i++ {
 		v := fmt.Sprintf("vpn-gen%03d", i)
 		lines = append(lines,
 			"set security ipsec vpn "+v+" ike gateway gw-rg1",
 			"set security ipsec vpn "+v+" pre-shared-key fixture-secret",
-			"set security ipsec vpn "+v+" bind-interface st0",
-			fmt.Sprintf("set security ipsec vpn %s traffic-selector a local-ip 10.1.%d.0/24", v, i),
-			fmt.Sprintf("set security ipsec vpn %s traffic-selector a remote-ip 10.2.%d.0/24", v, i),
-			fmt.Sprintf("set security ipsec vpn %s traffic-selector b local-ip 10.3.%d.0/24", v, i),
-			fmt.Sprintf("set security ipsec vpn %s traffic-selector b remote-ip 10.4.%d.0/24", v, i),
+			fmt.Sprintf("set security ipsec vpn %s bind-interface st0.%d", v, i),
 		)
+		for s := 0; s < selectorCount; s++ {
+			sel := string(rune('a' + s))
+			lines = append(lines,
+				fmt.Sprintf("set security ipsec vpn %s traffic-selector %s local-ip 10.%d.%d.0/24", v, sel, 1+2*s, i),
+				fmt.Sprintf("set security ipsec vpn %s traffic-selector %s remote-ip 10.%d.%d.0/24", v, sel, 2+2*s, i),
+			)
+		}
 	}
 	store := testStoreWithSetConfig(t, lines)
 	cfg := store.ActiveConfig()
-	if got := len(cfg.Security.IPsec.VPNs); got != 120 {
-		t.Fatalf("FIXTURE: expected 120 VPNs, got %d", got)
+	if got := len(cfg.Security.IPsec.VPNs); got != vpnCount {
+		t.Fatalf("FIXTURE: expected %d VPNs, got %d", vpnCount, got)
 	}
 
 	const callers, trials = 16, 10
