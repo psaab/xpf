@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/psaab/xpf/pkg/api"
+	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/eventengine"
@@ -1116,6 +1117,16 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 				return nil
 			}
 			return srv
+		},
+		// #19170: per-RG monitor failures via the callback-free #19169 accessor
+		// (never GroupStates, which runs transfer-readiness probes) for
+		// xpf_cluster_rg_member_shim_debt{rg}. Standalone nodes (d.cluster == nil)
+		// return nil, omitting the family.
+		ClusterRGMonitorFailuresFn: func() []cluster.GroupMonitorFailures {
+			if d.cluster == nil {
+				return nil
+			}
+			return d.cluster.MonitorFailuresByGroup()
 		},
 	}
 }

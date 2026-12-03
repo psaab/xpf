@@ -11,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
@@ -489,6 +490,15 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 				},
 			}}
 		},
+		// #19170: wire a non-nil cluster RG monitor-failure source so the
+		// xpf_cluster_rg_member_shim_debt{rg} gauge emits and the canary
+		// covers its descriptor declaration.
+		clusterRGMonitorFailuresFn: func() []cluster.GroupMonitorFailures {
+			return []cluster.GroupMonitorFailures{
+				{GroupID: 0},
+				{GroupID: 1, MonitorFails: []string{cluster.RethMemberShimMonitorIface}},
+			}
+		},
 		// #1387 inc-2: wire a non-nil DDNS stats source so the
 		// xpf_dhcp_ddns_* family emits and the canary covers its
 		// descriptor declarations.
@@ -740,6 +750,7 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		"xpf_feed_shrink_refusals_total",             // active feed manager counter
 		"xpf_feed_shrink_refused",                    // active feed refusal alarm
 		"xpf_event_stream_subscriber_refusals_total", // shared REST SSE + gRPC admission refusals
+		"xpf_cluster_rg_member_shim_debt",            // #19170 per-RG RETH member-shim election debt
 	}
 	if ifaceResolvable {
 		want = append(want, "xpf_interface_packets_total") // collectInterfaceCounters (lo)

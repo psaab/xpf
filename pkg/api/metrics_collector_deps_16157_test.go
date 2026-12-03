@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/feeds"
 )
 
@@ -31,6 +32,29 @@ func TestCollectorHasNoServerField16157(t *testing.T) {
 	}
 }
 
+// #19170: xpfCollector and collectorDeps must never hold a *cluster.Manager
+// directly. Exposing *cluster.Manager to scrapers would let a future collector
+// call GroupStates()/GroupState(), which run transfer-readiness probes (up to
+// 2 s per RG). Cluster metrics must come through narrow callback-free snapshot
+// hooks such as clusterRGMonitorFailuresFn (backed by MonitorFailuresByGroup).
+func TestCollectorDepsHasNoClusterManager19170(t *testing.T) {
+	clusterMgrType := reflect.TypeOf((*cluster.Manager)(nil))
+	for _, st := range []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{"xpfCollector", reflect.TypeOf(xpfCollector{})},
+		{"collectorDeps", reflect.TypeOf(collectorDeps{})},
+	} {
+		for i := range st.typ.NumField() {
+			f := st.typ.Field(i)
+			if f.Type == clusterMgrType {
+				t.Fatalf("%s field %s is *cluster.Manager; scrape collectors must use callback-free snapshot hooks, never *cluster.Manager (#19170)", st.name, f.Name)
+			}
+		}
+	}
+}
+
 func TestCollectorDepsFromNilServer16157(t *testing.T) {
 	deps := collectorDepsFromServer(nil)
 	if !reflect.DeepEqual(deps, collectorDeps{}) {
@@ -54,6 +78,9 @@ func TestNewCollectorBridgesServerDeps16157(t *testing.T) {
 		startTime:               now,
 		configPersistDegradedFn: func() bool { sentinel++; return true },
 		feedsFn:                 func() map[string]feeds.FeedInfo { return nil },
+		clusterRGMonitorFailuresFn: func() []cluster.GroupMonitorFailures {
+			return []cluster.GroupMonitorFailures{{GroupID: 1, MonitorFails: []string{cluster.RethMemberShimMonitorIface}}}
+		},
 	}
 	_ = sentinel
 	c := newCollector(srv)
@@ -68,6 +95,9 @@ func TestNewCollectorBridgesServerDeps16157(t *testing.T) {
 	}
 	if c.deps.feedsFn == nil {
 		t.Fatal("newCollector did not bridge Server.feedsFn into collectorDeps")
+	}
+	if c.deps.clusterRGMonitorFailuresFn == nil || len(c.deps.clusterRGMonitorFailuresFn()) != 1 {
+		t.Fatal("newCollector did not bridge Server.clusterRGMonitorFailuresFn into collectorDeps")
 	}
 	if c.deps.restConnRefusals == nil || c.deps.restConnActive == nil {
 		t.Fatal("newCollector did not bridge the REST conn-gate accessors into collectorDeps")

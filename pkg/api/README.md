@@ -1320,7 +1320,7 @@ under the daemon's errgroup. Nothing else imports this package.
 
 ## Dependencies
 
-`authz`, `config`, `configstore`, `dataplane`, `dhcp`, `frr`,
+`authz`, `cluster`, `config`, `configstore`, `dataplane`, `dhcp`, `frr`,
 `ipsec`, `logging`, `routing`, `vrrp`.
 
 ## NAT show views delegate to `pkg/natshow` (#6565)

@@ -114,6 +114,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "flowexport", init: (*xpfCollector).initFlowExportDescriptors, fields: collectorDescFlowExport},
 	{name: "fwdstatus", init: (*xpfCollector).initFwdStatusDescriptors, fields: collectorDescFwdStatus},
 	{name: "hatakeover", init: (*xpfCollector).initHATakeoverDescriptors13301, fields: collectorDescHATakeover},
+	{name: "clusterrgmembershimdebt", init: (*xpfCollector).initClusterRGMemberShimDebtDescriptors, fields: collectorDescClusterRGMemberShimDebt},
 	{name: "snmpservebudget", init: (*xpfCollector).initSNMPServeBudgetDescriptors, fields: collectorDescSNMPServeBudget},
 	{name: "flowexportlivefeed", init: (*xpfCollector).initFlowExportLiveFeedDescriptors, fields: collectorDescFlowExportLiveFeed},
 	{name: "restconn", init: (*xpfCollector).initRESTConnDescriptors, fields: collectorDescRESTConn},
@@ -914,6 +915,11 @@ var collectorDescHATakeover = []int{
 	xpfCollectorDescFieldIndex("userspaceSessionSocketErrorsTotal"),
 	xpfCollectorDescFieldIndex("userspaceSessionSocketTimeoutsTotal"),
 	xpfCollectorDescFieldIndex("userspaceSyncedImportRefusalsTotal"),
+}
+
+// initClusterRGMemberShimDebtDescriptors (metrics_cluster_rg_member_shim_debt_19170.go).
+var collectorDescClusterRGMemberShimDebt = []int{
+	xpfCollectorDescFieldIndex("clusterRGMemberShimDebt"),
 }
 
 // initFlowExportLiveFeedDescriptors (metrics_flowexport_livefeed_16760.go).
