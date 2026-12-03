@@ -210,6 +210,15 @@ source "${SCRIPT_DIR}/vm-target-guard.sh"
 xpf_assert_vm_target "$FW0"
 xpf_assert_vm_target "$FW1"
 
+# #19114: measured cells can opt into cell-entry apt-quiet enforcement
+# (XPF_CLUSTER_APT_QUIET=1) so active apt-daily/unattended-upgrade activity
+# VOIDs (exit 2) before the cell runs.
+if [[ "${XPF_CLUSTER_APT_QUIET:-0}" == "1" ]]; then
+	# shellcheck source=ha-assurance-lib.sh
+	source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+	ha_assert_no_apt_activity "$FW0" "$FW1" || exit 2
+fi
+
 
 # Run the cell with the lock fd closed: children never inherit fd 9,
 # so killing the cell's tree releases the lock the instant this

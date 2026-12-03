@@ -477,6 +477,11 @@ provision_vm() {
 		fi
 	done
 
+	# #19114: mask stock Ubuntu persistent apt timers so they cannot fire
+	# mid-deploy or mid-measured-cell (either on schedule or on daemon-reload).
+	info "Masking apt-daily timers ($vm)..."
+	xpf_mask_apt_daily_timers "$rinst" || die "failed to mask apt-daily timers on $vm"
+
 	# Interface naming (fxp0, em0, ge-X/0/Y) is now handled by xpfd itself
 	# at startup — no external script needed.
 

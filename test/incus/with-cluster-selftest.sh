@@ -25,6 +25,17 @@ fi
 if [[ "$*" == *"/proc/sys/kernel/random/boot_id"* ]]; then
 	printf '00000000-0000-0000-0000-000000000001\n'
 fi
+if [[ "${1:-}" == exec && "$*" == *"apt-daily.service"* && -n "${STUB_APT_MODE:-}" ]]; then
+	node="$2"
+	if [[ "$STUB_APT_MODE" == "busy" && "$node" == *"fw0"* ]]; then
+		printf 'UNIT|apt-daily.service|3|activating\n'
+	else
+		printf 'UNIT|apt-daily.service|3|inactive\n'
+	fi
+	printf 'UNIT|apt-daily-upgrade.service|3|inactive\n'
+	printf 'PS_OK\n'
+	exit 0
+fi
 exit 0
 STUB
 chmod +x "$T/bin/incus"
@@ -201,5 +212,20 @@ wait "$J_PID" || true
 XPF_CLUSTER_LOCK_TIMEOUT=99999999999999999999 "$WC" "case-j huge" -- true \
 	|| fail "(j) absurd timeout value broke acquire"
 ok "timeout env normalizes base-10 and degrades absurd values safely"
+
+# ── (k) #19114: XPF_CLUSTER_APT_QUIET=1 runs the apt-quiet preflight before
+#        the cell command; active apt-daily VOIDs (rc=2) without running it.
+STUB_APT_MODE=quiet XPF_CLUSTER_APT_QUIET=1 "$WC" "case-k quiet" -- touch "$T/k.quiet.ran" \
+	|| fail "(k) quiet cluster failed under XPF_CLUSTER_APT_QUIET=1"
+[[ -f "$T/k.quiet.ran" ]] || fail "(k) quiet cluster did not run cell command"
+set +e
+STUB_APT_MODE=busy XPF_CLUSTER_APT_QUIET=1 "$WC" "case-k busy" -- touch "$T/k.busy.ran" >"$T/k.out" 2>&1
+K_RC=$?
+set -e
+[[ $K_RC -eq 2 ]] || fail "(k) busy apt-daily expected exit 2 (VOID), got $K_RC (out: $(cat "$T/k.out"))"
+[[ ! -e "$T/k.busy.ran" ]] || fail "(k) cell command ran despite active apt-daily"
+grep -q "apt-daily.service=activating" "$T/k.out" || fail "(k) missing apt-daily diagnostic: $(cat "$T/k.out")"
+[[ ! -f "$XPF_CLUSTER_OWNER" ]] || fail "(k) owner file leaked after apt-quiet VOID"
+ok "XPF_CLUSTER_APT_QUIET=1 passes when quiet and VOIDs (rc=2) before running cell when apt-daily is active"
 
 echo "ALL ${PASS} CASES PASS"

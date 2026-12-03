@@ -3756,3 +3756,175 @@ assert_eq "$FAILED" 0 'blind fabric-path counters are not FAIL'
 assert_eq "$VOIDS" 1 'blind fabric-path counters increment VOID'
 assert_contains "$(<"${ERR}")" 'VOID status summary' 'fabric-path VOID diagnostic'
 assert_contains "$(<"${ERR}")" 'cycle 1 failover: node0: unable to read post Session misses' 'fabric-path VOID context'
+
+# ── #19114: measured-cell apt-quiet preflight (ha_assert_no_apt_activity) ──
+printf 'Measured-cell apt-quiet preflight (#19114)\n'
+APT_TMP="${TMP_DIR}/apt-quiet-19114"
+mkdir -p "${APT_TMP}/bin"
+cat >"${APT_TMP}/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" == "is-active" ]] || exit 2
+unit="${2:?}"
+node="${APT_MOCK_NODE:?}"
+case "${APT_MOCK_MODE:?}:${node}:${unit}" in
+	quiet:*:*|proc-*:*:*)
+		if [[ "$unit" == "apt-daily-upgrade.service" && "${APT_MOCK_UNKNOWN:-0}" == 1 ]]; then
+			echo "unknown"
+			exit 4
+		fi
+		echo "inactive"
+		exit 3
+		;;
+	daily-activating:tcp:fw0:apt-daily.service)
+		echo "activating"
+		exit 3
+		;;
+	upgrade-active:tcp:fw1:apt-daily-upgrade.service)
+		echo "active"
+		exit 0
+		;;
+	systemctl-shim-fail:tcp:fw0:apt-daily.service)
+		echo "host-tool-shim: refusing systemctl without a current root-owned VM boot-ID proof" >&2
+		exit 125
+		;;
+	*:*:*)
+		echo "inactive"
+		exit 3
+		;;
+esac
+STUB
+cat >"${APT_TMP}/bin/ps" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+node="${APT_MOCK_NODE:?}"
+if [[ "${APT_MOCK_MODE:?}" == "ps-fail" && "$node" == "tcp:fw1" ]]; then
+	echo "ps: /proc unavailable" >&2
+	exit 1
+fi
+cat <<'PS'
+    1 /sbin/init
+  200 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal
+  210 /usr/bin/tcpdump -w /tmp/capture.pcap
+  220 /usr/local/bin/xpf-adapter --run
+  230 /bin/bash -c echo apt-get update is mentioned only in a string
+PS
+case "${APT_MOCK_MODE}:${node}" in
+	proc-unattended:tcp:fw0)
+		echo " 4102 /usr/bin/python3 -Es /usr/bin/unattended-upgrade"
+		;;
+	proc-apt-get:tcp:fw1)
+		echo " 4201 /usr/bin/apt-get -y install foo"
+		;;
+	proc-dpkg:tcp:fw0)
+		echo " 4301 /usr/bin/dpkg --configure -a"
+		;;
+	proc-daily-script:tcp:fw1)
+		echo " 4401 /bin/sh /usr/lib/apt/apt.systemd.daily update"
+		;;
+	proc-env-apt:tcp:fw0)
+		echo " 4501 /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update"
+		;;
+esac
+STUB
+chmod +x "${APT_TMP}/bin/systemctl" "${APT_TMP}/bin/ps"
+
+run_apt_quiet_case() {
+	local mode="$1" out_file="${APT_TMP}/out" err_file="${APT_TMP}/err" rc=0
+	shift
+	: >"$out_file"
+	: >"$err_file"
+	set +e
+	(
+		incus() {
+			[[ "${1:-}" == "exec" ]] || return 1
+			local n="$2"
+			shift 2
+			[[ "${1:-}" == "--" ]] && shift
+			if [[ "$mode" == "exec-fail" && "$n" == "tcp:fw1" ]]; then
+				echo "Error: websocket: close 1006" >&2
+				return 1
+			fi
+			PATH="${APT_TMP}/bin:$PATH" APT_MOCK_MODE="$mode" APT_MOCK_NODE="$n" "$@"
+		}
+		ha_assert_no_apt_activity "$@"
+	) >"$out_file" 2>"$err_file"
+	rc=$?
+	set -e
+	APT_LAST_RC="$rc"
+	APT_LAST_OUT="$(<"$out_file")"
+	APT_LAST_ERR="$(<"$err_file")"
+}
+
+# 1. Quiet cluster (including benign unattended-upgrade-shutdown, capture, adapter, bash -c): PASS (rc 0).
+run_apt_quiet_case quiet tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 0 'apt-quiet: quiet cluster returns 0'
+assert_eq "$APT_LAST_OUT" '' 'apt-quiet: quiet cluster produces no stdout'
+assert_eq "$APT_LAST_ERR" '' 'apt-quiet: quiet cluster produces no stderr'
+
+# 2. Unknown unit state (unit absent) is also quiet: PASS (rc 0).
+APT_MOCK_UNKNOWN=1 run_apt_quiet_case quiet tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 0 'apt-quiet: unknown (absent) unit state is treated as quiet'
+
+# 3. Type=oneshot apt-daily.service in activating state (rc=3) on fw0: VOID (rc 2) naming node and unit.
+run_apt_quiet_case daily-activating tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: activating apt-daily.service VOIDs with rc 2'
+assert_eq "$APT_LAST_OUT" '' 'apt-quiet: VOID produces empty stdout'
+assert_contains "$APT_LAST_ERR" 'tcp:fw0' 'apt-quiet: activating apt-daily diagnostic names tcp:fw0'
+assert_contains "$APT_LAST_ERR" 'active units: apt-daily.service=activating' 'apt-quiet: activating apt-daily diagnostic classifies unit as active'
+assert_contains "$APT_LAST_ERR" 'ABORT_CAUSE=apt-quiet:' 'apt-quiet: emits ABORT_CAUSE for harness-result.sh'
+
+# 4. Active apt-daily-upgrade.service on fw1 only: VOID (rc 2) naming fw1 and unit, not fw0.
+run_apt_quiet_case upgrade-active tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: active apt-daily-upgrade.service VOIDs with rc 2'
+assert_contains "$APT_LAST_ERR" 'tcp:fw1' 'apt-quiet: active upgrade diagnostic names tcp:fw1'
+assert_contains "$APT_LAST_ERR" 'active units: apt-daily-upgrade.service=active' 'apt-quiet: active upgrade diagnostic classifies unit as active'
+[[ "$APT_LAST_ERR" != *"tcp:fw0"* ]] || fail_test "apt-quiet: unexpectedly blamed quiet tcp:fw0: $APT_LAST_ERR"
+
+# 5. Active unattended-upgrade Python script, apt-get, dpkg, apt.systemd.daily, env+apt-get: VOID (rc 2).
+run_apt_quiet_case proc-unattended tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: running unattended-upgrade process VOIDs with rc 2'
+assert_contains "$APT_LAST_ERR" 'unattended-upgrade(pid=4102)' 'apt-quiet: diagnostic names unattended-upgrade pid'
+
+run_apt_quiet_case proc-apt-get tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: running apt-get process VOIDs with rc 2'
+assert_contains "$APT_LAST_ERR" 'apt-get(pid=4201)' 'apt-quiet: diagnostic names apt-get pid'
+
+run_apt_quiet_case proc-dpkg tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: running dpkg process VOIDs with rc 2'
+assert_contains "$APT_LAST_ERR" 'dpkg(pid=4301)' 'apt-quiet: diagnostic names dpkg pid'
+
+run_apt_quiet_case proc-daily-script tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: running apt.systemd.daily script VOIDs with rc 2'
+assert_contains "$APT_LAST_ERR" 'apt.systemd.daily(pid=4401)' 'apt-quiet: diagnostic names apt.systemd.daily pid'
+
+run_apt_quiet_case proc-env-apt tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: env-wrapped apt-get VOIDs with rc 2'
+assert_contains "$APT_LAST_ERR" 'apt-get(pid=4501)' 'apt-quiet: diagnostic names env-wrapped apt-get pid'
+
+# 6. Fail-closed on unreachable node, refused systemctl shim, failed ps, or zero arguments.
+run_apt_quiet_case exec-fail tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: incus exec failure fails closed with rc 2'
+assert_contains "$APT_LAST_ERR" 'tcp:fw1: probe failed' 'apt-quiet: exec failure names node'
+
+run_apt_quiet_case systemctl-shim-fail tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: unreadable systemctl fails closed with rc 2'
+assert_contains "$APT_LAST_ERR" 'unreadable units:' 'apt-quiet: systemctl failure names unreadable unit'
+
+run_apt_quiet_case ps-fail tcp:fw0 tcp:fw1
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: ps failure fails closed with rc 2'
+assert_contains "$APT_LAST_ERR" 'ps failed:' 'apt-quiet: ps failure names reason'
+
+run_apt_quiet_case quiet
+assert_eq "$APT_LAST_RC" 2 'apt-quiet: zero arguments fails closed with rc 2'
+
+# 7. Measured-cell wiring checks.
+for wired in \
+	"${ROOT}/test/incus/with-cluster.sh" \
+	"${ROOT}/test/incus/test-failover.sh" \
+	"${ROOT}/test/incus/rg-move-soak.sh" \
+	"${ROOT}/test/incus/iperf-matrix.sh" \
+	"${ROOT}/test/incus/test-ha-crash.sh"; do
+	grep -q 'ha_assert_no_apt_activity' "$wired" \
+		|| fail_test "apt-quiet wiring missing in ${wired}"
+done

@@ -144,6 +144,13 @@ case "$IPERF_TARGET4" in
 	exit 2
 	;;
 esac
+# #19114: VOID (exit 2) before measurement if background apt activity is running.
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source test/incus/ha-assurance-lib.sh
+if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
+	echo "iperf-matrix: VOID: background apt activity on firewall node(s) (#19114)" >&2
+	exit 2
+fi
 # Every run gets its own directory, so a rerun or another cluster's run can
 # never leave an older PASS or JSON file where this run's verdict is read.
 OUT="$BASE/$(date -u +%Y%m%dT%H%M%SZ)-$$"
