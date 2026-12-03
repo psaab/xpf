@@ -44,6 +44,28 @@ func (d *malformedRecordWarnDetector) observeV6(nbytes int, droppedTotal uint64)
 	})
 }
 
+// syncMidFrameReadGraceMax caps the bounded completion grace granted to finish
+// reading an already-started frame (partial header remainder, payload, and
+// auth trailer) when it straddles the #16041 absolute epoch deadline (#19120).
+// Matches syncWriteDeadline (2s): if a peer cannot finish delivering the
+// remaining bytes within its own write deadline, the stream is genuinely
+// stalled and must drop.
+const syncMidFrameReadGraceMax = syncWriteDeadline
+
+func syncMidFrameReadGrace(readDeadline time.Duration) time.Duration {
+	if readDeadline <= 0 {
+		return syncMidFrameReadGraceMax
+	}
+	grace := readDeadline / 2
+	if grace <= 0 {
+		return readDeadline
+	}
+	if grace > syncMidFrameReadGraceMax {
+		return syncMidFrameReadGraceMax
+	}
+	return grace
+}
+
 func (s *SessionSync) receiveLoop(ctx context.Context, conn net.Conn) {
 	// #18521: every return below names itself. exit is logged ONCE per
 	// connection and becomes the disconnect reason; before this, three of
@@ -61,6 +83,7 @@ func (s *SessionSync) receiveLoop(ctx context.Context, conn net.Conn) {
 	}()
 	hdrBuf := make([]byte, syncHeaderSize)
 	readDeadline := s.readDeadlineDuration()
+	midFrameGrace := syncMidFrameReadGrace(readDeadline)
 	missedHeartbeats := 0
 	// #16041 fold: the read deadline is ABSOLUTE per connection epoch,
 	// not restarted per frame. It is armed once here, re-armed only when
@@ -83,42 +106,71 @@ func (s *SessionSync) receiveLoop(ctx context.Context, conn net.Conn) {
 		default:
 		}
 		conn.SetReadDeadline(nextReadDeadline)
-		if _, err := io.ReadFull(conn, hdrBuf); err != nil {
+		midFrameDeadlineArmed := false
+		if n, err := io.ReadFull(conn, hdrBuf); err != nil {
 			if ctx.Err() != nil {
 				exit = recvExit{reason: recvExitContextDone}
 				return
 			}
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				// #16039 fold 2: the read-timeout tick is the timer for a
-				// silent peer, which by definition sends no next frame for
-				// the on-receive check to run on. Expire the bulk window
-				// here (before the heartbeat-ack teardown, so the tick
-				// that closes the connection still expires exactly once).
-				s.expireBulkWindowIfStale()
-				if s.peerIncarnationState().peerHeartbeatAckEver.Load() {
-					missedHeartbeats++
+				if n > 0 {
+					// #19120: a partial frame header already arrived before
+					// nextReadDeadline expired. Grant ONE bounded mid-frame
+					// completion grace (shared across the header remainder,
+					// payload, and auth trailer) without advancing
+					// nextReadDeadline, rather than dropping n bytes and
+					// desynchronizing the stream.
+					if err := conn.SetReadDeadline(time.Now().Add(midFrameGrace)); err != nil {
+						if ctx.Err() != nil {
+							exit = recvExit{reason: recvExitContextDone}
+							return
+						}
+						exit = classifyRecvReadErr("header", err)
+						return
+					}
+					midFrameDeadlineArmed = true
+					if _, err := io.ReadFull(conn, hdrBuf[n:]); err != nil {
+						if ctx.Err() != nil {
+							exit = recvExit{reason: recvExitContextDone}
+							return
+						}
+						slog.Debug("cluster sync: read header error", "err", err)
+						exit = classifyRecvReadErr("header", err)
+						return
+					}
+				} else {
+					// #16039 fold 2: the read-timeout tick is the timer for a
+					// silent peer, which by definition sends no next frame for
+					// the on-receive check to run on. Expire the bulk window
+					// here (before the heartbeat-ack teardown, so the tick
+					// that closes the connection still expires exactly once).
+					s.expireBulkWindowIfStale()
+					if s.peerIncarnationState().peerHeartbeatAckEver.Load() {
+						missedHeartbeats++
+					}
+					if missedHeartbeats >= 2 {
+						slog.Warn("cluster sync: heartbeat ack timeout, closing stale connection", "local", connLocalAddrString(conn), "remote", connRemoteAddrString(conn), "missed_heartbeats", missedHeartbeats)
+						exit = recvExit{reason: "heartbeat ack timeout"}
+						return
+					}
+					s.writeMu.Lock()
+					err := s.writeFrameLocked(conn, syncMsgHeartbeat, nil, nil)
+					s.writeMu.Unlock()
+					if err != nil {
+						exit = recvExit{reason: "heartbeat probe write failed", err: err}
+						return
+					}
+					// The probe earns the peer one fresh absolute window to
+					// answer in; without this the already-expired deadline
+					// would spin-timeout without ever reading the ack.
+					nextReadDeadline = time.Now().Add(readDeadline)
+					continue
 				}
-				if missedHeartbeats >= 2 {
-					slog.Warn("cluster sync: heartbeat ack timeout, closing stale connection", "local", connLocalAddrString(conn), "remote", connRemoteAddrString(conn), "missed_heartbeats", missedHeartbeats)
-					exit = recvExit{reason: "heartbeat ack timeout"}
-					return
-				}
-				s.writeMu.Lock()
-				err := s.writeFrameLocked(conn, syncMsgHeartbeat, nil, nil)
-				s.writeMu.Unlock()
-				if err != nil {
-					exit = recvExit{reason: "heartbeat probe write failed", err: err}
-					return
-				}
-				// The probe earns the peer one fresh absolute window to
-				// answer in; without this the already-expired deadline
-				// would spin-timeout without ever reading the ack.
-				nextReadDeadline = time.Now().Add(readDeadline)
-				continue
+			} else {
+				slog.Debug("cluster sync: read header error", "err", err)
+				exit = classifyRecvReadErr("header", err)
+				return
 			}
-			slog.Debug("cluster sync: read header error", "err", err)
-			exit = classifyRecvReadErr("header", err)
-			return
 		}
 		var hdr syncHeader
 		copy(hdr.Magic[:], hdrBuf[:4])
@@ -141,14 +193,41 @@ func (s *SessionSync) receiveLoop(ctx context.Context, conn net.Conn) {
 			exit = recvExit{reason: "oversize frame for type " + syncMsgName(hdr.Type)}
 			return
 		}
+		if hdr.Length > maxSyncPayload {
+			s.stats.Errors.Add(1)
+			slog.Warn("cluster sync: payload too large", "len", hdr.Length)
+			exit = recvExit{reason: "payload too large"}
+			return
+		}
+		ac, isAuthConn := conn.(*authConn)
+		needAuthTrailer := isAuthConn && ac.readAuthed()
+		// #19120: a legitimate frame whose header arrived right at
+		// nextReadDeadline can still have its payload and/or auth trailer in
+		// flight (or even already buffered in the kernel socket) when
+		// nextReadDeadline expires, causing io.ReadFull to fail immediately
+		// with i/o timeout and tear down a live authenticated connection.
+		// Grant ONE bounded completion deadline covering payload+trailer
+		// without overwriting nextReadDeadline: if handleFrame rejects the
+		// frame, the next iteration immediately arms the (already expired)
+		// nextReadDeadline so #16041's anti-junk-stream schedule holds.
+		if !midFrameDeadlineArmed && (hdr.Length > 0 || needAuthTrailer) {
+			if minDeadline := time.Now().Add(midFrameGrace); minDeadline.After(nextReadDeadline) {
+				if err := conn.SetReadDeadline(minDeadline); err != nil {
+					if ctx.Err() != nil {
+						exit = recvExit{reason: recvExitContextDone}
+						return
+					}
+					stage := "auth trailer"
+					if hdr.Length > 0 {
+						stage = "payload"
+					}
+					exit = classifyRecvReadErr(stage, err)
+					return
+				}
+			}
+		}
 		var payload []byte
 		if hdr.Length > 0 {
-			if hdr.Length > maxSyncPayload {
-				s.stats.Errors.Add(1)
-				slog.Warn("cluster sync: payload too large", "len", hdr.Length)
-				exit = recvExit{reason: "payload too large"}
-				return
-			}
 			payload = make([]byte, hdr.Length)
 			if _, err := io.ReadFull(conn, payload); err != nil {
 				if ctx.Err() != nil {
@@ -163,7 +242,7 @@ func (s *SessionSync) receiveLoop(ctx context.Context, conn net.Conn) {
 		// per-connection sequence + HMAC trailer. Read and verify it before the
 		// message is trusted; a bad HMAC (forgery/tamper) or a non-increasing
 		// sequence (replay/regression) drops the connection.
-		if ac, ok := conn.(*authConn); ok && ac.readAuthed() {
+		if needAuthTrailer {
 			trailer := make([]byte, syncAuthFrameTrailerSize)
 			if _, err := io.ReadFull(conn, trailer); err != nil {
 				if ctx.Err() != nil {
