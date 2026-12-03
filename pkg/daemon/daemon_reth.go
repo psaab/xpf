@@ -281,6 +281,12 @@ func deriveKernelName(ifName string) string {
 // them onto one name and resolve the wrong RETH member. systemd scans the
 // sysfs address fields as hex and prints them decimal, so parse hex / render
 // decimal for every component (domain, bus, slot, func) to match.
+// pciMultifunctionFn resolves whether a PCI address is a multifunction device.
+// Production reads sysfs PCI_HEADER_TYPE via netname.Multifunction; unit tests
+// may override it so PCI name derivation tests stay hermetic against host
+// hardware topology (#19159).
+var pciMultifunctionFn = netname.Multifunction
+
 func pciAddrToEnp(pciAddr string) string {
 	// #7426: single-sourced onto pkg/netname, shared with the dataplane
 	// compile path. This copy had the domain segment and the hex function
@@ -294,7 +300,7 @@ func pciAddrToEnp(pciAddr string) string {
 	// alternates between physical at boot and virtual once the daemon programs
 	// the RETH virtual MAC — so a wrong name here is not self-correcting at the
 	// next boot.
-	return netname.FromPCIAddr(pciAddr, netname.Multifunction(pciAddr))
+	return netname.FromPCIAddr(pciAddr, pciMultifunctionFn(pciAddr))
 }
 
 // rethLinkOps groups the netlink primitives that renameRethMember and

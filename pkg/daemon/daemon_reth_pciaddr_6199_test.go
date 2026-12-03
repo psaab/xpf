@@ -24,22 +24,31 @@ import "testing"
 // — while the domain0_* subtests (the pinned common case) stay GREEN. Clean
 // assertion failure, not a compile break.
 func TestPCIAddrToEnp_Domain_6199(t *testing.T) {
+	// #19159: pin pciMultifunctionFn per row instead of probing live host sysfs,
+	// so hosts with a multifunction device at e.g. 0000:01:00.0 do not alter
+	// single-function expectations.
+	origMultifunction := pciMultifunctionFn
+	t.Cleanup(func() { pciMultifunctionFn = origMultifunction })
+
 	tests := []struct {
-		name string
-		pci  string
-		want string
+		name          string
+		pci           string
+		multifunction bool
+		want          string
 	}{
 		// Domain 0000: bare enp<bus>s<slot>[f<func>]. These MUST stay
 		// bit-identical to the pre-fix output — the single-domain deployments
 		// (test VM, loss cluster) are all domain 0 and must not regress.
-		{"domain0_basic", "0000:08:00.0", "enp8s0"},
-		{"domain0_slot1", "0000:01:00.0", "enp1s0"},
-		{"domain0_func1", "0000:03:00.1", "enp3s0f1"},
+		{"domain0_basic", "0000:08:00.0", false, "enp8s0"},
+		{"domain0_slot1", "0000:01:00.0", false, "enp1s0"},
+		{"domain0_slot1_multifunc", "0000:01:00.0", true, "enp1s0f0"},
+		{"domain0_func1", "0000:03:00.1", false, "enp3s0f1"},
 		// Non-zero domain: systemd prepends P<domain> (decimal) ->
 		// enP<domain>p<bus>s<slot>[f<func>]. 0x10000 == 65536.
-		{"domainN_65536", "10000:01:00.0", "enP65536p1s0"},
+		{"domainN_65536", "10000:01:00.0", false, "enP65536p1s0"},
+		{"domainN_65536_multifunc", "10000:01:00.0", true, "enP65536p1s0f0"},
 		// Non-zero domain AND non-zero function together.
-		{"domainN_func1", "0001:03:00.1", "enP1p3s0f1"},
+		{"domainN_func1", "0001:03:00.1", false, "enP1p3s0f1"},
 		// #7426: NON-ZERO SLOT rows. Every fixture above sits at slot 0, and
 		// under ARI the slot term is `slot << 3`, which at slot 0 is
 		// identically zero — so this file was STRUCTURALLY INCAPABLE of failing
@@ -47,17 +56,20 @@ func TestPCIAddrToEnp_Domain_6199(t *testing.T) {
 		// It also explains why an ARI probe on a slot-0/VF-only host comes back
 		// negative. These rows are taken from the ARI development host's real
 		// topology (bus 0xb7 == 183, slots 2 and 6 are SR-IOV VFs).
-		{"slot2", "0000:b7:02.0", "enp183s2"},
-		{"slot6_func3", "0000:b7:06.3", "enp183s6f3"},
-		{"slot31_func7", "0000:ff:1f.7", "enp255s31f7"},
+		{"slot2", "0000:b7:02.0", false, "enp183s2"},
+		{"slot6_func3", "0000:b7:06.3", false, "enp183s6f3"},
+		{"slot31_func7", "0000:ff:1f.7", false, "enp255s31f7"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			pciMultifunctionFn = func(string) bool { return tt.multifunction }
 			if got := pciAddrToEnp(tt.pci); got != tt.want {
 				t.Fatalf("pciAddrToEnp(%q) = %q, want %q", tt.pci, got, tt.want)
 			}
 		})
 	}
+
+	pciMultifunctionFn = func(string) bool { return false }
 
 	// The domain must actually disambiguate: two NICs at the same bus/slot in
 	// different PCI domains must NOT map to the same predictable name.
