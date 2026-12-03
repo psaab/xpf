@@ -4099,7 +4099,68 @@ assert_helper_status 1 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual
 assert_contains "$(<"${OUT}")" 'node0 RG10 status=secondary-hold Manual=yes' '#18757 RG 10 hold detected without colliding with RG 1'
 assert_helper_status 2 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual_holds_for_rgs 2' _ \
 	"${ROOT}/test/incus/ha-assurance-lib.sh" "$TD_EDGE_STATUS"
-assert_contains "$(<"${ERR}")" 'missing or unreadable' '#18757 missing RG returns rc=2'
+assert_contains "$(<"${ERR}")" 'lacking local node0 row in status output: 2' '#18757 missing RG returns rc=2'
+
+# Case 4c: local-node row verification & combined hold+missing reporting (#18757).
+# (a) Peer-only row (Node name: node0 present, only node1 row present) fails closed rc=2.
+TD_PEER_ONLY_STATUS='Cluster ID: 22
+Node name: node0
+
+Node   Priority Status         Preempt  Manual   Monitor-failures
+
+Redundancy group: 1 , Failover count: 2
+node1  200      primary        no       no       None
+'
+assert_helper_status 2 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual_holds_for_rgs 1' _ \
+	"${ROOT}/test/incus/ha-assurance-lib.sh" "$TD_PEER_ONLY_STATUS"
+assert_contains "$(<"${ERR}")" 'lacking local node0 row in status output: 1' '#18757 peer-only row fails closed rc=2'
+
+# (a2) Duplicate local-node row in same RG fails closed rc=2.
+TD_DUP_LOCAL_STATUS='Cluster ID: 22
+Node name: node0
+
+Redundancy group: 1 , Failover count: 2
+node0  200      primary        no       no       None
+node0  100      secondary      no       no       None
+'
+assert_helper_status 2 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual_holds_for_rgs 1' _ \
+	"${ROOT}/test/incus/ha-assurance-lib.sh" "$TD_DUP_LOCAL_STATUS"
+assert_contains "$(<"${ERR}")" 'lacking local node0 row in status output: 1' '#18757 duplicate local row fails closed rc=2'
+
+# (b) RG0 Manual=yes + RG2 missing STILL prints RG0 hold on stdout AND returns rc=2.
+TD_HOLD_AND_MISSING='Cluster ID: 22
+Node name: node0
+
+Redundancy group: 0 , Failover count: 3
+node0  100      secondary-hold no       yes      None
+node1  200      primary        no       no       None
+'
+assert_helper_status 2 bash -c 'source "$1"; printf "%s" "$2" | ha_status_manual_holds_for_rgs 0 2' _ \
+	"${ROOT}/test/incus/ha-assurance-lib.sh" "$TD_HOLD_AND_MISSING"
+assert_contains "$(<"${OUT}")" 'node0 RG0 status=secondary-hold Manual=yes' '#18757 combined hold+missing still emits RG0 hold'
+assert_contains "$(<"${ERR}")" 'lacking local node0 row in status output: 2' '#18757 combined hold+missing still reports missing RG2'
+
+# Verify ha_verify_no_manual_holds surfaces BOTH hold and unreadable warnings when combined.
+td_reset_state
+td_combined_runner() {
+	local node="$1" cmd="$2"
+	if [[ "$cmd" == "show chassis cluster status" ]]; then
+		if [[ "$node" == "comb-fw0" ]]; then
+			printf '%s\n' "$TD_HOLD_AND_MISSING"
+		else
+			printf 'Cluster ID: 22\nNode name: node1\n\nRedundancy group: 0 , Failover count: 1\nnode1 200 primary no no None\nRedundancy group: 2 , Failover count: 1\nnode1 200 primary no no None\n'
+		fi
+	fi
+}
+if HA_TEARDOWN_CLI_RUNNER=td_combined_runner \
+	ha_verify_no_manual_holds comb-fw0 comb-fw1 0 2 >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 2 '#18757 combined hold+missing in verify returns rc=2'
+assert_contains "$(<"${ERR}")" 'comb-fw0 still reports node0 RG0 status=secondary-hold Manual=yes' '#18757 verify surfaces RG0 hold even when RG2 missing'
+assert_contains "$(<"${ERR}")" 'comb-fw0 status unreadable for RG(s) 0 2' '#18757 verify also surfaces missing RG2'
 
 td_reset_state
 if PATH="${TD_DIR}/bin:$PATH" TD_STATE="${TD_DIR}/state" \
@@ -4110,6 +4171,17 @@ else
 fi
 assert_eq "$td_rc" 2 '#18757 non-numeric RG id rejected with rc=2'
 assert_eq "$(wc -l <"${TD_DIR}/state/calls.log")" 0 '#18757 invalid RG id rejected before issuing any CLI reset'
+
+# Glob pattern "*" must not expand via unquoted word splitting.
+td_reset_state
+if PATH="${TD_DIR}/bin:$PATH" TD_STATE="${TD_DIR}/state" \
+	ha_teardown_reset_manual_holds loss:fw0 loss:fw1 "*" >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 2 '#18757 glob pattern RG id rejected with rc=2 without globbing'
+assert_eq "$(wc -l <"${TD_DIR}/state/calls.log")" 0 '#18757 glob pattern rejected before issuing any CLI reset'
 
 td_reset_state
 td_custom_runner() {
@@ -4134,10 +4206,119 @@ grep -qxF 'RUNNER|custom-fw0|request chassis cluster failover reset redundancy-g
 grep -qxF 'RUNNER|custom-fw1|show chassis cluster status|stdin=' "${TD_DIR}/state/calls.log" ||
 	fail_test '#18757 custom runner missing fw1 status check or drained stdin'
 
+# Case 4d: custom HA_TEARDOWN_CLI_RUNNER timeout enforcement (behavioral).
+# Stub `sg` to hang; userspace_teardown_cli (sourced from userspace-ha-failover-validation.sh)
+# must time out with rc=124 under HA_TEARDOWN_CLI_TIMEOUT=1.
+mkdir -p "${TD_DIR}/hangbin"
+cat >"${TD_DIR}/hangbin/sg" <<'STUB_SG'
+#!/usr/bin/env bash
+sleep 30
+STUB_SG
+chmod +x "${TD_DIR}/hangbin/sg"
+if PATH="${TD_DIR}/hangbin:$PATH" HA_TEARDOWN_CLI_TIMEOUT=1 \
+	userspace_teardown_cli loss:fw0 "show chassis cluster status" >"${OUT}" 2>"${ERR}"; then
+	td_rc=0
+else
+	td_rc=$?
+fi
+assert_eq "$td_rc" 124 '#18757 userspace_teardown_cli enforces HA_TEARDOWN_CLI_TIMEOUT via timeout'
+
+# Case 4e: wg-interop.sh wg_record_failover_rgs + wg_reset_manual_holds union
+# both WG_FAILOVER_RGS and ${EVID}/failover-rgs without shadowing, and preserve
+# multiline RG lists (e.g., ensure_wg_mastership()'s sed output $'0\n1\n2').
+WG_HELPERS="${TD_DIR}/wg-helpers.sh"
+python3 - "${ROOT}/test/incus/wg-interop.sh" "$WG_HELPERS" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+blocks = []
+for name in ("wg_record_failover_rgs", "wg_reset_manual_holds"):
+    m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S)
+    assert m, f"cannot extract {name} from wg-interop.sh"
+    blocks.append(m.group(0))
+pathlib.Path(sys.argv[2]).write_text("".join(blocks), encoding="utf-8")
+PY
+td_reset_state
+mkdir -p "${TD_DIR}/wg-evid"
+printf '1\n2\n' >"${TD_DIR}/wg-evid/failover-rgs"
+bash -c '
+	set -euo pipefail
+	source "$1"
+	source "$2"
+	EVID="$3"
+	WG_STATE="$4"
+	FW0="wg-fw0"
+	FW1="wg-fw1"
+	WG_FAILOVER_RGS="0"
+	wg_teardown_cli() {
+		printf "%s|%s\n" "$1" "$2" >>"${WG_STATE}/calls.log"
+		if [[ "$2" == "show chassis cluster status" ]]; then
+			local ln=node0
+			[[ "$1" == wg-fw1 ]] && ln=node1
+			printf "Cluster ID: 22\nNode name: %s\n\n" "$ln"
+			for rg in 0 1 2; do
+				printf "Redundancy group: %s , Failover count: 1\n%s 200 primary no no None\n" "$rg" "$ln"
+			done
+		fi
+	}
+	wg_reset_manual_holds
+' _ "${ROOT}/test/incus/ha-assurance-lib.sh" "$WG_HELPERS" "${TD_DIR}/wg-evid" "${TD_DIR}/state" >"${OUT}" 2>"${ERR}"
+assert_eq "$(<"${ERR}")" "" '#18757 wg_reset_manual_holds union+multiline verify clean'
+for rg in 0 1 2; do
+	for node in wg-fw0 wg-fw1; do
+		grep -qxF "${node}|request chassis cluster failover reset redundancy-group ${rg}" "${TD_DIR}/state/calls.log" ||
+			fail_test "#18757 wg_reset_manual_holds union+multiline missed ${node} RG${rg}"
+	done
+done
+grep -qxF 'wg-fw0|show chassis cluster status' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 wg_reset_manual_holds union+multiline missed fw0 verify'
+grep -qxF 'wg-fw1|show chassis cluster status' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 wg_reset_manual_holds union+multiline missed fw1 verify'
+
+# Multiline wg_record_failover_rgs $'0\n1\n2' (ensure_wg_mastership sed output).
+td_reset_state
+rm -rf "${TD_DIR}/wg-evid-ml"
+mkdir -p "${TD_DIR}/wg-evid-ml"
+bash -c '
+	set -euo pipefail
+	source "$1"
+	source "$2"
+	EVID="$3"
+	WG_STATE="$4"
+	FW0="wg-fw0"
+	FW1="wg-fw1"
+	WG_FAILOVER_RGS=""
+	wg_teardown_cli() {
+		printf "%s|%s\n" "$1" "$2" >>"${WG_STATE}/calls.log"
+		if [[ "$2" == "show chassis cluster status" ]]; then
+			local ln=node0
+			[[ "$1" == wg-fw1 ]] && ln=node1
+			printf "Cluster ID: 22\nNode name: %s\n\n" "$ln"
+			for rg in 0 1 2; do
+				printf "Redundancy group: %s , Failover count: 1\n%s 200 primary no no None\n" "$rg" "$ln"
+			done
+		fi
+	}
+	wg_record_failover_rgs $'\''0\n1\n2'\''
+	wg_reset_manual_holds
+' _ "${ROOT}/test/incus/ha-assurance-lib.sh" "$WG_HELPERS" "${TD_DIR}/wg-evid-ml" "${TD_DIR}/state" >"${OUT}" 2>"${ERR}"
+assert_eq "$(<"${ERR}")" "" '#18757 wg_record_failover_rgs multiline verify clean'
+for rg in 0 1 2; do
+	for node in wg-fw0 wg-fw1; do
+		grep -qxF "${node}|request chassis cluster failover reset redundancy-group ${rg}" "${TD_DIR}/state/calls.log" ||
+			fail_test "#18757 wg_record_failover_rgs multiline missed ${node} RG${rg}"
+	done
+done
+grep -qxF 'wg-fw0|show chassis cluster status' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 wg_record_failover_rgs multiline missed fw0 verify'
+grep -qxF 'wg-fw1|show chassis cluster status' "${TD_DIR}/state/calls.log" ||
+	fail_test '#18757 wg_record_failover_rgs multiline missed fw1 verify'
+
 # Case 5: static/structural census — EVERY HA smoke harness issuing an operator
-# `request chassis cluster failover redundancy-group ...` (non-reset) invokes
-# `ha_teardown_reset_manual_holds` from an EXIT/INT/TERM trap (and rg_move_soak.py
-# calls reset_manual_holds in finally), and the stale comment is gone.
+# `request chassis cluster failover redundancy-group ...` (non-reset) or calling
+# `deploy_restore_fw0_primary` invokes `ha_teardown_reset_manual_holds` from an
+# EXIT/INT/TERM trap (and rg_move_soak.py calls reset_manual_holds in finally),
+# every custom HA_TEARDOWN_CLI_RUNNER enforces HA_TEARDOWN_CLI_TIMEOUT, and the
+# stale comment is gone.
 python3 - "${ROOT}" <<'PY'
 import pathlib
 import re
@@ -4147,7 +4328,7 @@ root = pathlib.Path(sys.argv[1])
 
 def check_shell_harness(path: pathlib.Path, text: str):
     """Return list of structural violations for a shell harness that issues
-    an operator failover redundancy-group command."""
+    an operator failover redundancy-group command or calls deploy_restore_fw0_primary."""
     issues_failover = False
     for line in text.splitlines():
         stripped = line.lstrip()
@@ -4156,6 +4337,9 @@ def check_shell_harness(path: pathlib.Path, text: str):
         if "failover reset redundancy-group" in line:
             continue
         if re.search(r"request chassis cluster failover redundancy-group\b", line):
+            issues_failover = True
+            break
+        if re.search(r"\bdeploy_restore_fw0_primary\b", line):
             issues_failover = True
             break
     if not issues_failover:
@@ -4174,22 +4358,60 @@ def check_shell_harness(path: pathlib.Path, text: str):
             violations.append("missing INT/TERM trap routing to teardown")
     return violations
 
-# Positive control: a synthetic harness that issues failover without teardown
-# MUST be caught by check_shell_harness so this census can never pass vacuously.
+def check_custom_runners(path: pathlib.Path, text: str):
+    """Every custom HA_TEARDOWN_CLI_RUNNER function must bound sg incus-admin
+    with timeout \"${HA_TEARDOWN_CLI_TIMEOUT:-15}\"."""
+    runners = sorted(set(re.findall(r"HA_TEARDOWN_CLI_RUNNER=([A-Za-z_][A-Za-z0-9_]*)", text)))
+    violations = []
+    for fn in runners:
+        m = re.search(rf"^{fn}\(\)\s*\{{\n(.*?)^\}}\n", text, re.M | re.S)
+        if not m:
+            violations.append(f"cannot locate custom runner definition {fn}()")
+            continue
+        body = m.group(1)
+        if 'timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}"' not in body:
+            violations.append(f"custom runner {fn}() missing bounded timeout \"${{HA_TEARDOWN_CLI_TIMEOUT:-15}}\"")
+        if "sg incus-admin" in body and not re.search(r'timeout\s+"\$\{HA_TEARDOWN_CLI_TIMEOUT:-15\}"[^\n]*sg incus-admin', body):
+            violations.append(f"custom runner {fn}() does not wrap sg incus-admin with HA_TEARDOWN_CLI_TIMEOUT")
+    return runners, violations
+
+# Positive controls: synthetic bad harnesses MUST be caught so this census can
+# never pass vacuously.
 synthetic_bad = """#!/usr/bin/env bash
 incus exec "$FW0" -- cli -c 'request chassis cluster failover redundancy-group 1 node 0'
 """
 ctrl_violations = check_shell_harness(pathlib.Path("synthetic-bad.sh"), synthetic_bad)
 assert len(ctrl_violations) == 4, f"positive control did not flag all 4 defects: {ctrl_violations}"
 
+synthetic_bad_restore = """#!/usr/bin/env bash
+deploy_restore_fw0_primary "preflight"
+"""
+ctrl_restore_violations = check_shell_harness(pathlib.Path("synthetic-restore.sh"), synthetic_bad_restore)
+assert len(ctrl_restore_violations) == 4, f"deploy_restore_fw0_primary positive control failed: {ctrl_restore_violations}"
+
+synthetic_bad_runner = """#!/usr/bin/env bash
+bad_teardown_cli() {
+    sg incus-admin -c "incus exec $1 -- cli -c $2"
+}
+HA_TEARDOWN_CLI_RUNNER=bad_teardown_cli ha_teardown_reset_manual_holds fw0 fw1 0
+"""
+_, ctrl_runner_violations = check_custom_runners(pathlib.Path("synthetic-runner.sh"), synthetic_bad_runner)
+assert ctrl_runner_violations, "custom runner positive control did not catch unbounded sg incus-admin"
+
 skip_names = {"deploy-lib.sh", "ha-assurance-lib.sh"}
 candidates = sorted(root.glob("test/incus/*.sh")) + sorted(root.glob("scripts/userspace-*.sh"))
 checked = []
+checked_runners = []
 failures = []
 for path in candidates:
     if path.name.endswith("-selftest.sh") or path.name in skip_names:
         continue
     text = path.read_text(encoding="utf-8")
+    runners, rv = check_custom_runners(path, text)
+    if rv:
+        failures.append(f"{path.relative_to(root)}: {'; '.join(rv)}")
+    for fn in runners:
+        checked_runners.append(f"{path.relative_to(root)}:{fn}")
     # Also check ipsec-9506-fixture.sh callers that invoke fix9506_rg_failover or fix9506_setup.
     if ("fix9506_rg_failover" in text or "fix9506_setup" in text) and path.name != "ipsec-9506-fixture.sh":
         if "fix9506_teardown" not in text:
@@ -4203,7 +4425,10 @@ for path in candidates:
         failures.append(f"{path.relative_to(root)}: {'; '.join(v)}")
     else:
         for line in text.splitlines():
-            if not line.lstrip().startswith("#") and "failover reset redundancy-group" not in line and re.search(r"request chassis cluster failover redundancy-group\b", line):
+            if not line.lstrip().startswith("#") and "failover reset redundancy-group" not in line and (
+                re.search(r"request chassis cluster failover redundancy-group\b", line)
+                or re.search(r"\bdeploy_restore_fw0_primary\b", line)
+            ):
                 checked.append(str(path.relative_to(root)))
                 break
 
@@ -4220,10 +4445,11 @@ for rel in ("test/incus/test-failover.sh", "test/incus/deploy-lib.sh"):
     if "ManualFailover blocks election even when the peer is lost" in t:
         failures.append(f"{rel}: stale comment 'ManualFailover blocks election even when the peer is lost' still present")
 
-assert len(checked) >= 10, f"expected >= 10 audited HA harnesses, found only {len(checked)}: {checked}"
+assert len(checked) >= 17, f"expected >= 17 audited HA harnesses, found only {len(checked)}: {checked}"
+assert len(checked_runners) >= 5, f"expected >= 5 custom HA_TEARDOWN_CLI_RUNNERs, found only {len(checked_runners)}: {checked_runners}"
 if failures:
     for item in failures:
         print(f"FAIL #18757 census: {item}", file=sys.stderr)
     raise SystemExit(1)
-print(f"#18757 structural census: {len(checked)} HA harnesses verified clean")
+print(f"#18757 structural census: {len(checked)} HA harnesses and {len(checked_runners)} custom runners verified clean")
 PY

@@ -35,6 +35,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/cluster-env.sh"
 # shellcheck source=test/incus/deploy-lib.sh
 source "${SCRIPT_DIR}/deploy-lib.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 
 IPERF_TARGET="${IPERF_TARGET:-$IPERF_TARGET4}"
 RESTART_CYCLES="${RESTART_CYCLES:-3}"
@@ -75,18 +77,21 @@ restore_fw0_primary() {
 }
 
 cleanup() {
+	local rc=$?
+	trap - EXIT INT TERM
+	set +e
 	incus exec "$CLUSTER_LAN_HOST" -- pkill -9 ping 2>/dev/null || true
 	# Ensure fw0 xpfd is running
 	incus exec "$FW0" -- systemctl start xpfd 2>/dev/null || true
-	sleep 5
-	# Reset failover flags
-	for rg in 0 1 2; do
-		incus exec "$FW0" -- cli -c "request chassis cluster failover reset redundancy-group $rg" 2>/dev/null || true
-		incus exec "$FW1" -- cli -c "request chassis cluster failover reset redundancy-group $rg" 2>/dev/null || true
-	done
+	sleep 5 || true
+	# #18757: reset ManualFailover holds on both nodes and verify no Manual=yes remains.
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
+	exit "$rc"
 }
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ── Preflight ────────────────────────────────────────────────────────
 

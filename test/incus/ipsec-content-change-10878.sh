@@ -24,6 +24,7 @@ fixture_active=0
 cleanup() {
     local rc=$? cleanup_rc=0
     trap - EXIT INT TERM
+    set +e
 	if ((fixture_active)); then
 		if fix9506_teardown "$count" "$workdir"; then
 			:
@@ -31,7 +32,7 @@ cleanup() {
 			cleanup_rc=$?
 		fi
 	fi
-    rm -rf "$workdir"
+    rm -rf "$workdir" || true
     if ((cleanup_rc != 0)); then
         echo "10878: fixture teardown failed" >&2
         exit 1

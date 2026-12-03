@@ -2007,15 +2007,14 @@ class Soak:
                     self.c.cli(node, f"request chassis cluster failover reset redundancy-group {rg}")
                 except Exception as e:
                     self.log(f"WARNING: failover reset RG{rg} on node{node} failed: {e}")
-        try:
-            v0, v1 = self.views()
-        except Exception as e:
-            return f"WARNING: could not verify Manual failover holds after reset: {e}"
-        views_by_node = {0: v0, 1: v1}
         stuck: List[str] = []
         unreadable: List[str] = []
         for node in (0, 1):
-            view = views_by_node[node]
+            try:
+                view = parse_status(self.c.status(node))
+            except Exception as e:
+                unreadable.append(f"node{node} status read failed ({e})")
+                continue
             for rg in rgs:
                 rg_view = view.get(rg)
                 if rg_view is None or rg_view.duplicate:

@@ -1832,12 +1832,13 @@ pool_src_teardown() {
 failover_teardown() {
 	local rc=$?
 	trap - EXIT INT TERM
+	set +e
 	failover_stop_main_iperf /tmp/iperf3-failover.pid "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS" || true
 	if [[ "${RG1_UDP_STARTED:-false}" == true ]]; then
-		ha_udp_probe_stop "$CLUSTER_LAN_HOST" "$RG1_UDP_REMOTE_DIR"
+		ha_udp_probe_stop "$CLUSTER_LAN_HOST" "$RG1_UDP_REMOTE_DIR" || true
 		RG1_UDP_STARTED=false
 	fi
-	pool_src_teardown
+	pool_src_teardown || true
 	# #18757: clear any ManualFailover holds left by RG0/RG1/RG2 operator moves
 	# on both nodes and verify no Manual=yes remains on either node.
 	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true

@@ -261,7 +261,10 @@ restore_fw0_primary() {
 }
 
 cleanup() {
-	info "Cleanup: killing iperf3, resetting cluster state"
+	local rc=$?
+	trap - EXIT INT TERM
+	set +e
+	info "Cleanup: killing iperf3, resetting cluster state" || true
 	incus exec "$CLUSTER_LAN_HOST" -- pkill -9 iperf3 2>/dev/null || true
 	# Ensure fw0 is running
 	if ! instance_running "$FW0"; then
@@ -270,18 +273,18 @@ cleanup() {
 	fi
 	# Ensure xpfd is running on fw0
 	incus exec "$FW0" -- systemctl start xpfd 2>/dev/null || true
-	sleep 5
+	sleep 5 || true
 	# Clear stale sessions
 	incus exec "$FW0" -- cli -c "clear security flow session all" 2>/dev/null || true
 	incus exec "$FW1" -- cli -c "clear security flow session all" 2>/dev/null || true
-	# Reset failover flags
-	for rg in 0 1 2; do
-		incus exec "$FW0" -- cli -c "request chassis cluster failover reset redundancy-group $rg" 2>/dev/null || true
-		incus exec "$FW1" -- cli -c "request chassis cluster failover reset redundancy-group $rg" 2>/dev/null || true
-	done
+	# #18757: reset ManualFailover holds on both nodes and verify no Manual=yes remains.
+	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
+	exit "$rc"
 }
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ── Preflight ────────────────────────────────────────────────────────
 

@@ -160,6 +160,7 @@ V6_NA_FAILOVER_ISSUED=0
 v6na_on_exit() {
 	local rc=$?
 	trap - EXIT INT TERM
+	set +e
 	if [[ "${V6_NA_FAILOVER_ISSUED:-0}" == "1" ]]; then
 		# #18757: clear ManualFailover holds left by the failover/failback
 		# on both nodes and verify no Manual=yes remains.

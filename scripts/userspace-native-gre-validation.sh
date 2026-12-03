@@ -69,7 +69,10 @@ source "${PROJECT_ROOT}/test/incus/ha-assurance-lib.sh"
 
 GRE_FAILOVER_ISSUED=0
 gre_teardown_cli() {
-	run_vm "$1" "cli -c \"$2\""
+	local inner q
+	inner="$(printf 'cli -c %q' "$2")"
+	q="$(printf '%q ' incus exec "$1" -- bash -lc "$inner")"
+	timeout "${HA_TEARDOWN_CLI_TIMEOUT:-15}" sg incus-admin -c "$q" </dev/null
 }
 gre_cleanup() {
 	local rc=$?
