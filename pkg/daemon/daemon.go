@@ -2327,6 +2327,13 @@ type Daemon struct {
 	fabricNeighSubscribe func(ch chan<- netlink.NeighUpdate, done <-chan struct{}, onErr func(error)) error
 	// fabricStateResubBackoff: Zero ⇒ nlWatchBackoffDefault (#4031).
 	fabricStateResubBackoff time.Duration
+
+	// #19108 shutdown-budget test seams (zero/nil in production).
+	// shutdownBudgetOverride replaces shutdownTotalBudget (16s) with a short
+	// test budget so hang/priority tests finish in milliseconds.
+	// shutdownStepObserver records each bounded step's name and completion.
+	shutdownBudgetOverride time.Duration
+	shutdownStepObserver   func(step string, completed bool)
 }
 
 // grpcReadyChan returns the lazily initialized notification channel for

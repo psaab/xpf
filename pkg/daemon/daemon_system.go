@@ -1186,7 +1186,19 @@ const aggregatorFlushJoinTimeout = 3 * time.Second
 // has a live forwarding path (SetLogFunc -> er.ForwardLogMsg). Mirrors the
 // #5308 stopPinRetryLoop shape.
 func (d *Daemon) stopAggregator() {
+	d.stopAggregatorWithBudget(aggregatorFlushJoinTimeout)
+}
+
+// stopAggregatorWithBudget cancels and latches the session-aggregation flush
+// goroutine, bounding the WaitGroup join to min(budget, aggregatorFlushJoinTimeout)
+// (#19108). A non-positive budget still latches and cancels so Run's defensive
+// defer never re-waits.
+func (d *Daemon) stopAggregatorWithBudget(budget time.Duration) bool {
 	d.aggReconMu.Lock()
+	if d.aggStopped {
+		d.aggReconMu.Unlock()
+		return true
+	}
 	d.aggStopped = true
 	cancel := d.aggCancel
 	d.aggCancel = nil
@@ -1197,17 +1209,27 @@ func (d *Daemon) stopAggregator() {
 		cancel()
 	}
 
+	wait := clampBudget(budget, aggregatorFlushJoinTimeout)
+	if wait <= 0 {
+		slog.Warn("shutdown: skipping session-aggregation final flush join because shutdown budget is exhausted",
+			"issue", "#19108")
+		return false
+	}
 	done := make(chan struct{})
 	go func() {
 		d.aggWg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(aggregatorFlushJoinTimeout):
+		return true
+	case <-timer.C:
 		slog.Warn("shutdown: timed out waiting for session-aggregation final "+
 			"flush; proceeding to teardown (partial report dropped)",
-			"timeout", aggregatorFlushJoinTimeout)
+			"timeout", wait)
+		return false
 	}
 }
 

@@ -619,6 +619,10 @@ func (d *Daemon) maybeStartPinRetryLoopLocked() {
 // failures) joins cleanly.
 func (d *Daemon) stopPinRetryLoop() {
 	d.rpmMu.Lock()
+	if d.pinRetryStopped {
+		d.rpmMu.Unlock()
+		return
+	}
 	d.pinRetryStopped = true
 	cancel := d.pinRetryCancel
 	d.pinRetryCancel = nil
@@ -627,6 +631,26 @@ func (d *Daemon) stopPinRetryLoop() {
 		cancel()
 	}
 	d.pinRetryWg.Wait()
+}
+
+// stopPinRetryLoopWithBudget cancels and latches the probe-pin retry loop,
+// bounding the WaitGroup join to budget (#19108). Setting pinRetryStopped
+// ensures Run's defensive defer stopPinRetryLoop is an immediate no-op even if
+// the join timed out.
+func (d *Daemon) stopPinRetryLoopWithBudget(budget time.Duration) bool {
+	d.rpmMu.Lock()
+	if d.pinRetryStopped {
+		d.rpmMu.Unlock()
+		return true
+	}
+	d.pinRetryStopped = true
+	cancel := d.pinRetryCancel
+	d.pinRetryCancel = nil
+	d.rpmMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return waitGroupWithBudget(&d.pinRetryWg, "pin-retry-loop", budget)
 }
 
 // probePinRetryLoop verifies pins on link/address notifications and on
