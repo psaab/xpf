@@ -1369,3 +1369,453 @@ fn residual_synthetic_be_does_not_starve_rateless_strict_high_14637() {
         "control: guarantee-enabled BE at full rate must take guarantee service"
     );
 }
+
+/// #19144: two overlapping bindings sharing one `SharedCoSExactBacklog` must
+/// reserve from the residual pool BEFORE submit. When only one 1500B packet's
+/// worth of residual tokens is available, binding 0's `build_nonexact_cos_batch`
+/// takes it immediately so overlapping binding 1 cannot build a second batch
+/// against the same tokens while binding 0 is still in flight.
+#[test]
+fn overlapping_bindings_reserve_shared_residual_before_submit_19144() {
+    let make_nonexact_root = || {
+        let mut root = residual_and_exact_test_root(false);
+        // Only queue 0 (best-effort) is queued locally; peer slot 2 holds exact demand.
+        root.queues[1].hot.items.clear();
+        root.queues[1].hot.queued_bytes = 0;
+        root.queues[1].hot.runnable = false;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+        root
+    };
+    let shared_exact_backlog = Arc::new(SharedCoSExactBacklog::new(2));
+    shared_exact_backlog.publish_demand(2, 1500, ExactDemandQueueMask::EMPTY.with_queue(1));
+
+    // residual_rate = 1 Gb/s = 125_000_000 B/s. Over 12_000 ns that accrues
+    // exactly 1500 bytes (one packet).
+    let start_ns = 1_000_000_000u64;
+    let t_refill = start_ns + 12_000;
+    let residual_rate = 125_000_000u64;
+    let residual_burst = residual_rate / 100;
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(start_ns, residual_rate, residual_burst),
+        0
+    );
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(t_refill, residual_rate, residual_burst),
+        1500,
+        "premise: exactly one packet of residual credit accrued"
+    );
+
+    let fast0 = residual_and_exact_fast_interfaces(Some(shared_exact_backlog.clone()))
+        .get(&42)
+        .expect("fast0")
+        .clone();
+    let fast1 = residual_and_exact_fast_interfaces(Some(shared_exact_backlog.clone()))
+        .get(&42)
+        .expect("fast1")
+        .clone();
+    let mut binding0 = BindingWorker::new_for_cos_drain_test(0, 0, 42, make_nonexact_root(), fast0);
+    let mut binding1 = BindingWorker::new_for_cos_drain_test(1, 1, 42, make_nonexact_root(), fast1);
+
+    // Binding 0 builds its batch (reserving the 1500 bytes BEFORE transmit).
+    let batch0 = build_nonexact_cos_batch(&mut binding0, 42, t_refill)
+        .expect("binding 0 must claim the 1500-byte residual budget");
+    match &batch0 {
+        CoSBatch::Local {
+            queue_idx,
+            phase: CoSServicePhase::Surplus,
+            batch_bytes,
+            residual_reservation,
+            ..
+        } => {
+            assert_eq!(*queue_idx, 0);
+            assert_eq!(*batch_bytes, 1500);
+            assert_eq!(residual_reservation.reserved_bytes, 1500);
+        }
+        _ => panic!("expected Local Surplus batch with 1500B reservation"),
+    }
+    assert_eq!(
+        shared_exact_backlog.residual_tokens_for_test(),
+        0,
+        "residual pool must be debited immediately at batch build, before submit"
+    );
+
+    // While binding 0 is STILL in flight (unsubmitted), overlapping binding 1
+    // tries to build at the same timestamp — must get None (zero overspend!).
+    assert!(
+        build_nonexact_cos_batch(&mut binding1, 42, t_refill).is_none(),
+        "#19144: overlapping binding 1 must not overspend tokens already reserved by binding 0"
+    );
+
+    // Binding 0 commits its batch; tokens stay at 0 (no double-debit or spurious refund).
+    let mut recycles = Vec::new();
+    assert!(
+        submit_cos_batch(&mut binding0, 42, batch0, t_refill, &mut recycles),
+        "binding 0 batch must commit"
+    );
+    assert_eq!(shared_exact_backlog.residual_tokens_for_test(), 0);
+}
+
+/// #19144: zero-leak verification across EVERY non-sent / partial / abort exit:
+/// (a) immediate post-build excess refund (`reserved - batch_bytes`),
+/// (b) `per_batch` root-lease shortfall abort (RAII guard refund),
+/// (c) `submit_local` `Err(TxError::Retry)` and `Err(TxError::Drop)`,
+/// (d) `submit_local` partial commit (`reserved - sent_bytes` refunded),
+/// (e) `submit_prepared` `Err(TxError::Drop)` and `Err(TxError::Retry)`,
+/// (f) exact `surplus_sharing` selection leaves shared residual untouched.
+#[test]
+fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
+    let start_ns = 1_000_000_000u64;
+    let residual_rate = 125_000_000u64;
+    let residual_burst = residual_rate / 100; // 1_250_000 B
+
+    let seed_pool = |tokens_wanted: u64| -> (Arc<SharedCoSExactBacklog>, u64) {
+        let backlog = Arc::new(SharedCoSExactBacklog::new(2));
+        backlog.publish_demand(2, 1500, ExactDemandQueueMask::EMPTY.with_queue(1));
+        let _ = backlog.residual_surplus_budget(start_ns, residual_rate, residual_burst);
+        // 125_000_000 B/s = 1 B per 8 ns.
+        let now = start_ns + tokens_wanted * 8;
+        let seeded = backlog.residual_surplus_budget(now, residual_rate, residual_burst);
+        assert_eq!(seeded, tokens_wanted, "premise: exact seeded tokens");
+        (backlog, now)
+    };
+
+    // (a) Immediate post-build refund of unused reservation (`surplus_weight = 4`
+    //     -> quantum = 6000, but only one 1500B packet queued -> 4500B refunded
+    //     immediately before submit!).
+    {
+        let (backlog, now) = seed_pool(10_000);
+        let mut root = residual_and_exact_test_root(false);
+        root.queues[0].config.surplus_weight = 4;
+        root.queues[1].hot.items.clear();
+        root.queues[1].hot.queued_bytes = 0;
+        root.queues[1].hot.runnable = false;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+        let fast = residual_and_exact_fast_interfaces(Some(backlog.clone()))
+            .get(&42)
+            .expect("fast")
+            .clone();
+        let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast);
+        let batch = build_nonexact_cos_batch(&mut binding, 42, now).expect("batch");
+        assert_eq!(batch.batch_bytes(), 1500);
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            8_500,
+            "unbuilt excess (6000 - 1500 = 4500) must be refunded immediately after build"
+        );
+    }
+
+    // (b) `per_batch` root-lease shortfall: RAII guard refunds 100% of reservation.
+    {
+        let (backlog, now) = seed_pool(10_000);
+        let root_lease = Arc::new(SharedCoSRootLease::new(25_000_000_000 / 8, 64 * 1024, 2));
+        // Drain the entire root lease so acquire_root_for_batch grants 0.
+        while root_lease.acquire(now, u64::MAX) > 0 {}
+        let mut root = residual_and_exact_test_root(false);
+        root.tokens = 0;
+        root.shared_root_lease = Some(root_lease.clone());
+        root.queues[1].hot.items.clear();
+        root.queues[1].hot.queued_bytes = 0;
+        root.queues[1].hot.runnable = false;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+        let mut fast = residual_and_exact_fast_interfaces(Some(backlog.clone()))
+            .get(&42)
+            .expect("fast")
+            .clone();
+        fast.shared_root_lease = Some(root_lease);
+        let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast);
+        assert!(
+            build_nonexact_cos_batch(&mut binding, 42, now).is_none(),
+            "premise: root lease exhausted so batch cannot be built"
+        );
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            10_000,
+            "root-starvation abort in selector must refund 100% of reserved residual bytes"
+        );
+    }
+
+    // (c) `submit_local` Err(TxError::Retry) (no free TX frames) & Err(TxError::Drop)
+    //     (oversized Local payload) both refund 100%.
+    {
+        let (backlog, now) = seed_pool(10_000);
+        let mut root = residual_and_exact_test_root(false);
+        root.queues[1].hot.items.clear();
+        root.queues[1].hot.queued_bytes = 0;
+        root.queues[1].hot.runnable = false;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+        let fast = residual_and_exact_fast_interfaces(Some(backlog.clone()))
+            .get(&42)
+            .expect("fast")
+            .clone();
+        let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast);
+        binding.tx_pipeline.free_tx_frames.clear();
+        let batch = build_nonexact_cos_batch(&mut binding, 42, now).expect("retry batch");
+        assert_eq!(backlog.residual_tokens_for_test(), 8_500);
+        let mut recycles = Vec::new();
+        assert!(
+            !submit_cos_batch(&mut binding, 42, batch, now, &mut recycles),
+            "premise: empty free_tx_frames forces Retry"
+        );
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            10_000,
+            "submit_local Retry must refund 100% of reserved residual bytes"
+        );
+
+        // Now test Err(TxError::Drop) via an oversized payload > tx_frame_capacity().
+        let oversized = tx_frame_capacity() + 64;
+        let res = backlog.reserve_residual_surplus_budget(
+            now,
+            residual_rate,
+            residual_burst,
+            oversized as u64,
+            oversized as u64,
+        );
+        assert_eq!(res.reserved_bytes, oversized as u64);
+        assert_eq!(backlog.residual_tokens_for_test(), 10_000 - oversized as u64);
+        let mut drop_items = VecDeque::new();
+        drop_items.push_back(TxRequest {
+            bytes: vec![0u8; oversized].into(),
+            expected_ports: None,
+            expected_addr_family: libc::AF_INET as u8,
+            expected_protocol: crate::afxdp::PROTO_TCP,
+            flow_key: None,
+            egress_ifindex: 42,
+            cos_queue_id: Some(0),
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: now,
+        });
+        assert!(
+            !submit_local(
+                &mut binding,
+                42,
+                0,
+                CoSServicePhase::Surplus,
+                oversized as u64,
+                res,
+                drop_items,
+                now,
+                &mut recycles,
+            ),
+            "premise: oversized frame triggers Drop"
+        );
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            10_000,
+            "submit_local Drop must refund 100% of reserved residual bytes"
+        );
+    }
+
+    // (d) `submit_local` partial commit (2x 1500B batch, only 1 free TX frame ->
+    //     1500B sent, 1500B retried) refunds exactly 1500B.
+    {
+        let (backlog, now) = seed_pool(10_000);
+        let mut root = residual_and_exact_test_root(false);
+        root.queues[0].config.surplus_weight = 2; // quantum = 3000 -> fits 2x 1500B
+        root.queues[0].hot.items.push_back(test_cos_item(1500));
+        root.queues[0].hot.queued_bytes = 3000;
+        root.queues[1].hot.items.clear();
+        root.queues[1].hot.queued_bytes = 0;
+        root.queues[1].hot.runnable = false;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+        let fast = residual_and_exact_fast_interfaces(Some(backlog.clone()))
+            .get(&42)
+            .expect("fast")
+            .clone();
+        let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast);
+        binding.tx_pipeline.free_tx_frames.truncate(1);
+        let batch = build_nonexact_cos_batch(&mut binding, 42, now).expect("partial batch");
+        assert_eq!(batch.batch_bytes(), 3000);
+        assert_eq!(backlog.residual_tokens_for_test(), 7_000);
+        let mut recycles = Vec::new();
+        assert!(
+            submit_cos_batch(&mut binding, 42, batch, now, &mut recycles),
+            "premise: 1 of 2 packets commits"
+        );
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            8_500,
+            "partial submit_local commit (1500/3000) must refund exactly 1500 unused bytes"
+        );
+    }
+
+    // (e) `submit_prepared` Err(TxError::Drop) (invalid prepared len) and
+    //     Err(TxError::Retry) (full TX ring) both refund 100%.
+    {
+        let (backlog, now) = seed_pool(10_000);
+        let mut root = residual_and_exact_test_root(false);
+        root.queues[1].hot.items.clear();
+        root.queues[1].hot.queued_bytes = 0;
+        root.queues[1].hot.runnable = false;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+        let fast = residual_and_exact_fast_interfaces(Some(backlog.clone()))
+            .get(&42)
+            .expect("fast")
+            .clone();
+        let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast);
+        let mut recycles = Vec::new();
+
+        // Prepared Drop: len > tx_frame_capacity().
+        let drop_res = backlog.reserve_residual_surplus_budget(
+            now,
+            residual_rate,
+            residual_burst,
+            1500,
+            1500,
+        );
+        assert_eq!(backlog.residual_tokens_for_test(), 8_500);
+        let bad_prepared = VecDeque::from([PreparedTxRequest {
+            offset: 0,
+            len: (tx_frame_capacity() + 64) as u32,
+            recycle: PreparedTxRecycle::FreeTxFrame,
+            expected_ports: None,
+            expected_addr_family: libc::AF_INET as u8,
+            expected_protocol: crate::afxdp::PROTO_TCP,
+            flow_key: None,
+            egress_ifindex: 42,
+            cos_queue_id: Some(0),
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: now,
+        }]);
+        assert!(
+            !submit_prepared(
+                &mut binding,
+                42,
+                0,
+                CoSServicePhase::Surplus,
+                1500,
+                drop_res,
+                bad_prepared,
+                now,
+                &mut recycles,
+            ),
+            "premise: invalid prepared length triggers Drop"
+        );
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            10_000,
+            "submit_prepared Drop must refund 100% of reserved residual bytes"
+        );
+
+        // Prepared Retry: fill the 64-slot test TX ring first, then submit a
+        // valid prepared item with a 1500B reservation.
+        let fill: VecDeque<PreparedTxRequest> = (0..64u64)
+            .map(|i| PreparedTxRequest {
+                offset: i << crate::afxdp::UMEM_FRAME_SHIFT,
+                len: 100,
+                recycle: PreparedTxRecycle::FreeTxFrame,
+                expected_ports: None,
+                expected_addr_family: libc::AF_INET as u8,
+                expected_protocol: crate::afxdp::PROTO_TCP,
+                flow_key: None,
+                egress_ifindex: 42,
+                cos_queue_id: Some(0),
+                dscp_rewrite: None,
+                mirror_clone: false,
+                overlap_admissions: None,
+                enqueue_ns: now,
+            })
+            .collect();
+        assert!(
+            submit_prepared(
+                &mut binding,
+                42,
+                0,
+                CoSServicePhase::Surplus,
+                6400,
+                ResidualSurplusReservation::default(),
+                fill,
+                now,
+                &mut recycles,
+            ),
+            "premise: fill test TX ring"
+        );
+        let retry_res = backlog.reserve_residual_surplus_budget(
+            now,
+            residual_rate,
+            residual_burst,
+            1500,
+            1500,
+        );
+        assert_eq!(backlog.residual_tokens_for_test(), 8_500);
+        let stalled = VecDeque::from([PreparedTxRequest {
+            offset: 0,
+            len: 1500,
+            recycle: PreparedTxRecycle::FreeTxFrame,
+            expected_ports: None,
+            expected_addr_family: libc::AF_INET as u8,
+            expected_protocol: crate::afxdp::PROTO_TCP,
+            flow_key: None,
+            egress_ifindex: 42,
+            cos_queue_id: Some(0),
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: now,
+        }]);
+        assert!(
+            !submit_prepared(
+                &mut binding,
+                42,
+                0,
+                CoSServicePhase::Surplus,
+                1500,
+                retry_res,
+                stalled,
+                now,
+                &mut recycles,
+            ),
+            "premise: full TX ring forces Prepared Retry"
+        );
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            10_000,
+            "submit_prepared Retry must refund 100% of reserved residual bytes"
+        );
+    }
+
+    // (f) Exact `surplus_sharing` selection must leave shared residual untouched.
+    {
+        let (backlog, now) = seed_pool(10_000);
+        let mut root = residual_and_exact_test_root(true);
+        // Only the exact surplus-sharing queue (idx 1) is queued.
+        root.queues[0].hot.items.clear();
+        root.queues[0].hot.queued_bytes = 0;
+        root.queues[0].hot.runnable = false;
+        root.nonempty_queues = 1;
+        root.runnable_queues = 1;
+        let fast = residual_and_exact_fast_interfaces(Some(backlog.clone()))
+            .get(&42)
+            .expect("fast")
+            .clone();
+        let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast);
+        let batch = build_nonexact_cos_batch(&mut binding, 42, now)
+            .expect("exact surplus-sharing queue must still be selected");
+        match &batch {
+            CoSBatch::Local {
+                queue_idx,
+                residual_reservation,
+                ..
+            } => {
+                assert_eq!(*queue_idx, 1);
+                assert_eq!(residual_reservation.reserved_bytes, 0);
+            }
+            _ => panic!("expected Local exact surplus-sharing batch"),
+        }
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            10_000,
+            "exact surplus-sharing batch must not reserve from the shared residual pool"
+        );
+    }
+}

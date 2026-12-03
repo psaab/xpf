@@ -517,6 +517,7 @@ pub(super) fn build_cos_batch_from_queue_capped(
                     queue_idx,
                     phase,
                     batch_bytes,
+                    residual_reservation: ResidualSurplusReservation::default(),
                     items: core::mem::take(local_scratch),
                 })
             }
@@ -575,6 +576,7 @@ pub(super) fn build_cos_batch_from_queue_capped(
                     queue_idx,
                     phase,
                     batch_bytes,
+                    residual_reservation: ResidualSurplusReservation::default(),
                     items: core::mem::take(prepared_scratch),
                 })
             }
@@ -597,6 +599,7 @@ pub(super) fn submit_cos_batch(
             queue_idx,
             phase,
             batch_bytes,
+            residual_reservation,
             items,
         } => submit_local(
             binding,
@@ -604,6 +607,7 @@ pub(super) fn submit_cos_batch(
             queue_idx,
             phase,
             batch_bytes,
+            residual_reservation,
             items,
             now_ns,
             shared_recycles,
@@ -612,6 +616,7 @@ pub(super) fn submit_cos_batch(
             queue_idx,
             phase,
             batch_bytes,
+            residual_reservation,
             items,
         } => submit_prepared(
             binding,
@@ -619,6 +624,7 @@ pub(super) fn submit_cos_batch(
             queue_idx,
             phase,
             batch_bytes,
+            residual_reservation,
             items,
             now_ns,
             shared_recycles,

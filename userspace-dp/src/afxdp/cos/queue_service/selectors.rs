@@ -503,7 +503,7 @@ pub(in crate::afxdp) fn select_cos_surplus_batch(
         root,
         now_ns,
         SurplusPass::Ordinary,
-        None,
+        NonExactSurplusBudget::Unbounded,
         RootGrantLimit::FULL,
         &mut local_scratch,
         &mut prepared_scratch,
@@ -535,12 +535,80 @@ impl SurplusPass {
     }
 }
 
+/// #19144: stack-allocated RAII guard for a pre-submit reservation taken from
+/// `SharedCoSExactBacklog` inside `select_cos_surplus_batch_filtered`.
+///
+/// Any early exit (`continue`, root shortfall, empty/aborted build) drops the
+/// guard and automatically refunds 100% of `reserved_bytes`. On a successful
+/// batch build, `commit_built(batch_bytes)` immediately refunds the unbuilt
+/// excess (`reserved_bytes - batch_bytes`) before transmit even begins and
+/// transfers the exact `batch_bytes` reservation onto `CoSBatch`.
+struct ResidualReservationGuard<'a> {
+    backlog: Option<&'a SharedCoSExactBacklog>,
+    reservation: ResidualSurplusReservation,
+}
+
+impl<'a> ResidualReservationGuard<'a> {
+    #[inline]
+    fn none() -> Self {
+        Self {
+            backlog: None,
+            reservation: ResidualSurplusReservation::default(),
+        }
+    }
+
+    #[inline]
+    fn new(backlog: &'a SharedCoSExactBacklog, reservation: ResidualSurplusReservation) -> Self {
+        Self {
+            backlog: Some(backlog),
+            reservation,
+        }
+    }
+
+    #[inline]
+    fn commit_built(mut self, built_bytes: u64) -> ResidualSurplusReservation {
+        let taken = core::mem::take(&mut self.reservation);
+        let Some(backlog) = self.backlog.take() else {
+            return ResidualSurplusReservation::default();
+        };
+        debug_assert!(
+            built_bytes <= taken.reserved_bytes,
+            "#19144: built batch bytes ({built_bytes}) exceeded reserved residual budget ({})",
+            taken.reserved_bytes
+        );
+        let unused = taken.reserved_bytes.saturating_sub(built_bytes);
+        if unused > 0 {
+            backlog.refund_residual_surplus_budget(unused, taken.generation, taken.burst_bytes);
+        }
+        ResidualSurplusReservation {
+            reserved_bytes: taken.reserved_bytes.min(built_bytes),
+            burst_bytes: taken.burst_bytes,
+            generation: taken.generation,
+        }
+    }
+}
+
+impl Drop for ResidualReservationGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.reservation.reserved_bytes > 0
+            && let Some(backlog) = self.backlog
+        {
+            backlog.refund_residual_surplus_budget(
+                self.reservation.reserved_bytes,
+                self.reservation.generation,
+                self.reservation.burst_bytes,
+            );
+        }
+    }
+}
+
 #[inline]
 pub(super) fn select_cos_surplus_batch_filtered(
     root: &mut CoSInterfaceRuntime,
     now_ns: u64,
     pass: SurplusPass,
-    nonexact_surplus_budget: Option<u64>,
+    nonexact_surplus_budget: NonExactSurplusBudget<'_>,
     root_limit: RootGrantLimit,
     local_scratch: &mut VecDeque<TxRequest>,
     prepared_scratch: &mut VecDeque<PreparedTxRequest>,
@@ -563,10 +631,10 @@ pub(super) fn select_cos_surplus_batch_filtered(
             if pass.colocated() && queue.config.exact {
                 continue;
             }
-            if !queue.config.exact {
-                if nonexact_surplus_budget.is_some_and(|budget| budget == 0) {
-                    continue;
-                }
+            if !queue.config.exact
+                && matches!(nonexact_surplus_budget, NonExactSurplusBudget::Local(0))
+            {
+                continue;
             }
             // #915: exact queues are excluded from surplus by default
             // (preserves Junos `transmit-rate exact` hard-cap
@@ -582,17 +650,84 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 continue;
             };
             let head_len = cos_item_len(head);
+
+            // #19144: reserve-before-submit for ordinary non-exact surplus
+            // under shared exact demand. Exact surplus-sharing queues and
+            // colocated turns (`NonExactSurplusBudget::Local`) never touch the
+            // shared residual pool.
+            let mut residual_guard = ResidualReservationGuard::none();
+            let effective_nonexact_budget = if !queue.config.exact {
+                match nonexact_surplus_budget {
+                    NonExactSurplusBudget::Unbounded => None,
+                    NonExactSurplusBudget::Local(budget) => {
+                        if per_batch && budget < head_len {
+                            continue;
+                        }
+                        Some(budget)
+                    }
+                    NonExactSurplusBudget::Shared {
+                        backlog,
+                        rate_bytes,
+                        burst_bytes,
+                    } => {
+                        if !per_batch && root.tokens < head_len {
+                            if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
+                                root.tokens,
+                                root.shaping_rate_bytes,
+                                queue.hot.tokens,
+                                queue.transmit_rate_bytes(),
+                                head_len,
+                                now_ns,
+                                false,
+                            ) {
+                                count_park_reason(root, queue_idx, ParkReason::RootTokenStarvation);
+                                record_exact_park_demand(root, queue_idx, false);
+                                park_cos_queue(root, queue_idx, wake_tick);
+                            }
+                            continue;
+                        }
+                        let deficit = if queue.hot.surplus_deficit < head_len {
+                            queue
+                                .hot
+                                .surplus_deficit
+                                .saturating_add(cos_surplus_quantum_bytes(queue))
+                        } else {
+                            queue.hot.surplus_deficit
+                        };
+                        if deficit < head_len {
+                            queue.hot.surplus_deficit = deficit;
+                            continue;
+                        }
+                        let mut want = deficit.min(cos_guarantee_visit_cap_bytes()).max(head_len);
+                        if !per_batch {
+                            want = want.min(root.tokens).max(head_len);
+                        }
+                        let reservation = backlog.reserve_residual_surplus_budget(
+                            now_ns,
+                            rate_bytes,
+                            burst_bytes,
+                            head_len,
+                            want,
+                        );
+                        if reservation.reserved_bytes < head_len {
+                            debug_assert_eq!(reservation.reserved_bytes, 0);
+                            continue;
+                        }
+                        let reserved = reservation.reserved_bytes;
+                        residual_guard = ResidualReservationGuard::new(backlog, reservation);
+                        Some(reserved)
+                    }
+                }
+            } else {
+                None
+            };
+
             if per_batch {
                 // #18748 (Rule 2 and the pool floor): surplus takes root per
                 // batch, leaving the pool floor (`root_limit`), and only for a
                 // batch it can build: a non-exact queue needs the residual
                 // budget to cover its head, and a visit needs its deficit
                 // (after this visit's quantum) to.
-                if !queue.config.exact
-                    && nonexact_surplus_budget.is_some_and(|budget| budget < head_len)
-                {
-                    continue;
-                }
                 let deficit = if queue.hot.surplus_deficit < head_len {
                     queue
                         .hot
@@ -610,7 +745,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 let budget = if queue.config.exact {
                     deficit
                 } else {
-                    deficit.min(nonexact_surplus_budget.unwrap_or(u64::MAX))
+                    deficit.min(effective_nonexact_budget.unwrap_or(u64::MAX))
                 };
                 acquire_root_for_batch(
                     &mut root.tokens,
@@ -656,7 +791,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 queue
                     .hot
                     .surplus_deficit
-                    .min(nonexact_surplus_budget.unwrap_or(u64::MAX))
+                    .min(effective_nonexact_budget.unwrap_or(u64::MAX))
             } else {
                 queue.hot.surplus_deficit
             };
@@ -664,7 +799,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 SurplusPass::Colocated { max_packets } => usize::try_from(max_packets).unwrap_or(usize::MAX),
                 SurplusPass::Ordinary => TX_BATCH_SIZE,
             };
-            if let Some(batch) = build_cos_batch_from_queue_capped(
+            if let Some(mut batch) = build_cos_batch_from_queue_capped(
                 queue,
                 queue_idx,
                 root.tokens,
@@ -674,6 +809,8 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 local_scratch,
                 prepared_scratch,
             ) {
+                let batch_reservation = residual_guard.commit_built(batch.batch_bytes());
+                batch.set_residual_reservation(batch_reservation);
                 return Some(batch);
             }
         }

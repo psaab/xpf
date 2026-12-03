@@ -295,22 +295,23 @@ mod.rs for further file-level breakdown.
   interface-wide residual token bucket in `SharedCoSExactBacklog` (private
   interfaces use the per-root bucket), so ordinary non-exact traffic is held
   to the residual, and residual one binding cannot use stays available to the
-  others. The bucket is first-come.
-  It is read before transmit and debited after it, with a saturating debit.
-  - **The bound holds for one group.** For ONE group of overlapping batch
-    attempts, each spender contributing at most one batch, the overspend is
-    at most (spenders − 1) × B, with B the largest batch. That excess is
-    forgiven, not carried.
-  - **It does not hold for an arbitrary spender's read-to-debit interval.**
-    A stalled reader can straddle later races. W1 reads B and stalls; W2 and
-    W3 race twice more after refills; W1 then sends. That is 7B sent against
-    3B credited, an excess of 4B.
-  - **Excess accumulates.** Every race's excess is forgiven, so repeated
-    races add up. With k spenders in lockstep, ordinary surplus can run near
-    k × R in the long run, capped only by the root lease and the shaping
-    rate.
-  - This predates the #19100 stack (fb33f3ae9a). Reserve-before-submit is
-    #19144.
+  others. The bucket is first-come and uses **reserve-before-submit** (#19144):
+  - Before building/transmitting an ordinary non-exact surplus batch, the
+    selector atomically reserves a bounded visit budget (capped by the visit's
+    deficit and `cos_guarantee_visit_cap_bytes()`, leaving tokens untouched on
+    a `head_len` miss) via lock-free CAS
+    (`SharedCoSExactBacklog::reserve_residual_surplus_budget`).
+  - Any unbuilt excess (`reserved - batch_bytes`, or 100% on an aborted/empty
+    build via `ResidualReservationGuard`) is refunded immediately before
+    transmit starts, so concurrent workers never wait on unused reservation.
+  - The batch carries the exact `batch_bytes` `ResidualSurplusReservation` into
+    `submit_local` / `submit_prepared`; settlement refunds
+    `reserved - sent_bytes` (0 on full commit, remainder on partial commit,
+    100% on `Retry`/`Drop` or root teardown), clamped to the burst ceiling and
+    generation-guarded against resets (#7206 A1-b5-F4).
+  - Overlapping concurrent spenders therefore strictly conserve the pool
+    (`total_sent <= initial_tokens + accrued`, zero `(k - 1) * batch`
+    overspend).
   #19025 added a turn for the colocated non-exact queue on a binding whose
   exact class was just served, first drawn on that bucket through accruing
   per-binding claims. #19100 removed the claims and made the turn

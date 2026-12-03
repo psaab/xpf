@@ -177,6 +177,7 @@ fn apply_cos_send_result_counts_nonexact_bytes_when_exact_queue_backlogged() {
         1,
         CoSServicePhase::Surplus,
         1500,
+        ResidualSurplusReservation::default(),
         1500,
         1,
         std::collections::VecDeque::new(),
@@ -242,6 +243,7 @@ fn apply_cos_send_result_counts_nonexact_bytes_when_peer_exact_queue_backlogged(
         1,
         CoSServicePhase::Surplus,
         1500,
+        ResidualSurplusReservation::default(),
         1500,
         1,
         std::collections::VecDeque::new(),
@@ -371,6 +373,7 @@ fn apply_cos_send_result_counts_same_worker_sibling_exact_backlog() {
         1,
         CoSServicePhase::Surplus,
         1500,
+        ResidualSurplusReservation::default(),
         1500,
         1,
         std::collections::VecDeque::new(),
@@ -409,7 +412,7 @@ fn apply_cos_send_result_debits_shared_residual_surplus_budget() {
     );
     let before =
         shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst);
-    assert!(before >= 1500, "test must seed enough residual budget");
+    assert!(before >= 3000, "test must seed enough residual budget");
 
     let mut fast_interfaces = test_cos_fast_interfaces(
         42,
@@ -431,12 +434,29 @@ fn apply_cos_send_result_debits_shared_residual_surplus_budget() {
     let fast_path = fast_interfaces.get(&42).expect("test fast path").clone();
     let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast_path);
 
+    // #19144: reserve-before-submit takes 3000 bytes upfront; partial commit
+    // of 1500 bytes must refund exactly 1500 bytes (no double-debit, no leak).
+    let reservation = shared_exact_backlog.reserve_residual_surplus_budget(
+        1_000_001,
+        residual_rate,
+        residual_burst,
+        1500,
+        3000,
+    );
+    assert_eq!(reservation.reserved_bytes, 3000);
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst),
+        before - 3000,
+        "reservation must be deducted from the shared residual pool before submit"
+    );
+
     apply_cos_send_result(
         &mut binding,
         42,
         1,
         CoSServicePhase::Surplus,
-        1500,
+        3000,
+        reservation,
         1500,
         1,
         std::collections::VecDeque::new(),
@@ -447,7 +467,33 @@ fn apply_cos_send_result_debits_shared_residual_surplus_budget() {
     assert_eq!(
         after,
         before - 1500,
-        "non-exact surplus send must debit the shared residual budget, not a per-worker bucket"
+        "partial non-exact surplus send must refund reserved - sent_bytes to the shared residual budget"
+    );
+
+    // Zero-byte settlement refunds 100% of the reservation.
+    let zero_res = shared_exact_backlog.reserve_residual_surplus_budget(
+        1_000_001,
+        residual_rate,
+        residual_burst,
+        1500,
+        1500,
+    );
+    assert_eq!(zero_res.reserved_bytes, 1500);
+    apply_cos_send_result(
+        &mut binding,
+        42,
+        1,
+        CoSServicePhase::Surplus,
+        1500,
+        zero_res,
+        0,
+        0,
+        std::collections::VecDeque::new(),
+    );
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst),
+        after,
+        "zero-byte settlement must refund 100% of the reservation"
     );
 }
 
@@ -472,7 +518,7 @@ fn apply_cos_prepared_result_debits_shared_residual_surplus_budget() {
     );
     let before =
         shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst);
-    assert!(before >= 1500, "test must seed enough residual budget");
+    assert!(before >= 3000, "test must seed enough residual budget");
 
     let mut fast_interfaces = test_cos_fast_interfaces(
         42,
@@ -494,12 +540,27 @@ fn apply_cos_prepared_result_debits_shared_residual_surplus_budget() {
     let fast_path = fast_interfaces.get(&42).expect("test fast path").clone();
     let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast_path);
 
+    let reservation = shared_exact_backlog.reserve_residual_surplus_budget(
+        1_000_001,
+        residual_rate,
+        residual_burst,
+        1500,
+        3000,
+    );
+    assert_eq!(reservation.reserved_bytes, 3000);
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst),
+        before - 3000,
+        "prepared reservation must be deducted from the shared residual pool before submit"
+    );
+
     apply_cos_prepared_result(
         &mut binding,
         42,
         1,
         CoSServicePhase::Surplus,
-        1500,
+        3000,
+        reservation,
         1500,
         1,
         std::collections::VecDeque::new(),
@@ -510,7 +571,32 @@ fn apply_cos_prepared_result_debits_shared_residual_surplus_budget() {
     assert_eq!(
         after,
         before - 1500,
-        "non-exact surplus prepared send must debit the shared residual budget, not a per-worker bucket"
+        "partial prepared non-exact surplus send must refund reserved - sent_bytes to the shared residual budget"
+    );
+
+    let zero_res = shared_exact_backlog.reserve_residual_surplus_budget(
+        1_000_001,
+        residual_rate,
+        residual_burst,
+        1500,
+        1500,
+    );
+    assert_eq!(zero_res.reserved_bytes, 1500);
+    apply_cos_prepared_result(
+        &mut binding,
+        42,
+        1,
+        CoSServicePhase::Surplus,
+        1500,
+        zero_res,
+        0,
+        0,
+        std::collections::VecDeque::new(),
+    );
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst),
+        after,
+        "zero-byte prepared settlement must refund 100% of the reservation"
     );
 }
 
@@ -576,6 +662,7 @@ fn apply_cos_send_result_nonempty_retry_readds_restored_bytes() {
         queue_idx,
         CoSServicePhase::Surplus,
         batch_bytes,
+        ResidualSurplusReservation::default(),
         1500,
         1,
         retry,
@@ -656,6 +743,7 @@ fn apply_cos_prepared_result_nonempty_retry_readds_restored_bytes() {
         queue_idx,
         CoSServicePhase::Surplus,
         batch_bytes,
+        ResidualSurplusReservation::default(),
         1500,
         1,
         retry,

@@ -3142,25 +3142,15 @@ fn newly_active_worker_is_excluded_not_class_wide_fail_open_9117() {
 /// over. It is the test's own checking window, not an overspend window.
 const EPOCH_19025: u64 = 1_000_000;
 
-/// Conservation as a SERIALIZED property: when each spender's read and debit
-/// run back to back, what the bindings are granted and spend never exceeds
-/// what the single-clock pool accrued.
+/// Conservation under reserve-before-submit (#19144) when each spender's
+/// reserve and settle run sequentially: what the bindings are granted and
+/// commit never exceeds what the single-clock pool accrued.
 /// - Varied over binding count, residual rate and burst.
 /// - The set of asking bindings changes every 1 ms, and bindings join and
 ///   leave in between.
-/// - Spends are whole, partial or nothing.
+/// - Spends are whole, partial (refunding remainder) or nothing (refunding
+///   all).
 /// - Checked at every step (cumulative) and per 1 ms window.
-///
-/// It does NOT cover overlapping readers. The pool is read before transmit
-/// and debited after, with a saturating debit.
-/// - One group of overlapping batch attempts, each spender contributing at
-///   most one batch, can overspend it by up to (spenders − 1) × the largest
-///   batch.
-/// - A stalled reader can straddle later races, so no such bound holds over
-///   an arbitrary read-to-debit interval.
-/// - Every race's excess is forgiven, so repeated races accumulate: with k
-///   spenders in lockstep, near k × R in the long run.
-/// That race predates the #19100 stack; reserve-before-submit is #19144.
 #[test]
 fn residual_pool_grants_never_exceed_the_residual_when_read_and_debit_serialize_19025() {
     for slots in [2usize, 4, 8] {
@@ -3205,13 +3195,21 @@ fn residual_pool_grants_never_exceed_the_residual_when_read_and_debit_serialize_
                         if !active[slot] || next() % 4 == 0 {
                             continue;
                         }
-                        let available = backlog.residual_surplus_budget(now, rate, burst);
+                        let reservation =
+                            backlog.reserve_residual_surplus_budget(now, rate, burst, 1, burst);
                         let spend = match next() % 3 {
-                            0 => available,
-                            1 => available / 2,
+                            0 => reservation.reserved_bytes,
+                            1 => reservation.reserved_bytes / 2,
                             _ => 0,
                         };
-                        backlog.consume_residual_surplus_budget(spend);
+                        let unused = reservation.reserved_bytes - spend;
+                        if unused > 0 {
+                            backlog.refund_residual_surplus_budget(
+                                unused,
+                                reservation.generation,
+                                reservation.burst_bytes,
+                            );
+                        }
                         spent_total += spend;
                         spent_in_epoch += spend;
                     }
@@ -3225,6 +3223,327 @@ fn residual_pool_grants_never_exceed_the_residual_when_read_and_debit_serialize_
             }
         }
     }
+}
+
+/// #19144: overlapping concurrent spenders interleaving reserve -> transmit ->
+/// settle (including stalled spenders straddling multiple refills, partial
+/// sends, and zero-sent retries) MUST NEVER overspend the shared residual pool
+/// (`total_sent <= accrued`, zero `(k - 1) * batch` overspend).
+#[test]
+fn residual_pool_reserve_before_submit_conserves_under_overlapping_spenders_19144() {
+    // 1. Exact regression fixture from #19144 / README: W1 reserves B and
+    //    stalls while W2 and W3 race across two more refills, then W1 sends.
+    //    Pre-fix read-then-debit allowed 7B sent against 3B credited; reserve-
+    //    before-submit holds total sent to <= 3B (strictly conserving 3B).
+    {
+        const B: u64 = 16_000;
+        const RATE: u64 = 16_000_000; // 16 KB per ms
+        let backlog = SharedCoSExactBacklog::new(2);
+        let start = 1_000_000_000u64;
+        // Open epoch closed (0 initial tokens).
+        let _ = backlog.reserve_residual_surplus_budget(start, RATE, B, 1, B);
+
+        // Refill 1 (+B): W1, W2, W3 all overlap before anyone settles.
+        let t1 = start + 1_000_000;
+        let w1 = backlog.reserve_residual_surplus_budget(t1, RATE, B, 1, B);
+        let w2_r1 = backlog.reserve_residual_surplus_budget(t1, RATE, B, 1, B);
+        let w3_r1 = backlog.reserve_residual_surplus_budget(t1, RATE, B, 1, B);
+        assert_eq!(w1.reserved_bytes, B, "W1 must claim refill 1");
+        assert_eq!(w2_r1.reserved_bytes, 0, "overlapping W2 must not double-spend refill 1");
+        assert_eq!(w3_r1.reserved_bytes, 0, "overlapping W3 must not double-spend refill 1");
+
+        // W1 stays stalled in flight across Refill 2 (+B) and Refill 3 (+B).
+        let t2 = start + 2_000_000;
+        let w2_r2 = backlog.reserve_residual_surplus_budget(t2, RATE, B, 1, B);
+        let w3_r2 = backlog.reserve_residual_surplus_budget(t2, RATE, B, 1, B);
+        assert_eq!(w2_r2.reserved_bytes + w3_r2.reserved_bytes, B);
+
+        let t3 = start + 3_000_000;
+        let w2_r3 = backlog.reserve_residual_surplus_budget(t3, RATE, B, 1, B);
+        let w3_r3 = backlog.reserve_residual_surplus_budget(t3, RATE, B, 1, B);
+        assert_eq!(w2_r3.reserved_bytes + w3_r3.reserved_bytes, B);
+
+        // Now all in-flight batches (including stalled W1) commit in full.
+        let total_sent = w1.reserved_bytes
+            + w2_r1.reserved_bytes
+            + w3_r1.reserved_bytes
+            + w2_r2.reserved_bytes
+            + w3_r2.reserved_bytes
+            + w2_r3.reserved_bytes
+            + w3_r3.reserved_bytes;
+        assert_eq!(
+            total_sent,
+            3 * B,
+            "stalled + racing spenders across 3 refills must commit at most 3B (got {total_sent})"
+        );
+    }
+
+    // 2. General overlapping-interleaving matrix across binding counts, rates,
+    //    bursts, and batch caps: multiple bindings hold in-flight reservations
+    //    simultaneously, settle out of order with full/partial/zero commits,
+    //    and refund unsent bytes.
+    for slots in [2usize, 4, 8] {
+        for rate in [125_000_000u64, 625_000_000] {
+            for burst in [rate / 100, 16_000] {
+                let batch_cap = (burst / 2).max(1500);
+                let backlog = SharedCoSExactBacklog::new(slots - 1);
+                let mut rng: u64 = 0x1914_4000 ^ (slots as u64) ^ rate ^ burst;
+                let mut next = || {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    rng
+                };
+                let start = 1_000_000_000u64;
+                // Start closed (0 initial tokens).
+                let _ = backlog.reserve_residual_surplus_budget(start, rate, burst, 1, batch_cap);
+                let mut inflight: Vec<Option<ResidualSurplusReservation>> = vec![None; slots];
+                let mut spent_total = 0u64;
+                let step = 20_000u64;
+                let mut now = start;
+
+                for _ in 0..2_000 {
+                    now += step;
+                    // Phase A: multiple bindings reserve concurrently BEFORE
+                    // earlier in-flight reservations settle.
+                    for slot in 0..slots {
+                        if inflight[slot].is_none() && next() % 3 != 0 {
+                            let min_b = 1 + (next() % 1500);
+                            let max_b = (min_b + (next() % batch_cap)).min(batch_cap).max(min_b);
+                            let res = backlog
+                                .reserve_residual_surplus_budget(now, rate, burst, min_b, max_b);
+                            if res.reserved_bytes > 0 {
+                                assert!(res.reserved_bytes >= min_b);
+                                assert!(res.reserved_bytes <= max_b);
+                                inflight[slot] = Some(res);
+                            }
+                        }
+                    }
+                    // Phase B: settle a random subset (leaving others stalled
+                    // across subsequent refills!).
+                    for slot in 0..slots {
+                        if next() % 2 == 0
+                            && let Some(res) = inflight[slot].take()
+                        {
+                            let sent = match next() % 4 {
+                                0 => res.reserved_bytes,
+                                1 => res.reserved_bytes / 2,
+                                2 => res.reserved_bytes / 3,
+                                _ => 0,
+                            };
+                            let unused = res.reserved_bytes - sent;
+                            if unused > 0 {
+                                backlog.refund_residual_surplus_budget(
+                                    unused,
+                                    res.generation,
+                                    res.burst_bytes,
+                                );
+                            }
+                            spent_total += sent;
+                        }
+                    }
+                    let inflight_bytes: u64 = inflight
+                        .iter()
+                        .flatten()
+                        .map(|res| res.reserved_bytes)
+                        .sum();
+                    let accrued = (now - start) as u128 * rate as u128 / 1_000_000_000u128;
+                    assert!(
+                        (spent_total + inflight_bytes) as u128 <= accrued,
+                        "slots {slots} rate {rate} burst {burst}: spent ({spent_total}) + \
+                         inflight ({inflight_bytes}) exceeded accrued ({accrued})"
+                    );
+                    assert!(
+                        backlog.residual_tokens_for_test() <= burst,
+                        "bucket tokens exceeded burst {burst}"
+                    );
+                }
+                // Drain remaining in-flight reservations as full commits.
+                for res in inflight.into_iter().flatten() {
+                    spent_total += res.reserved_bytes;
+                }
+                let total_accrued = (now - start) as u128 * rate as u128 / 1_000_000_000u128;
+                assert!(
+                    spent_total as u128 <= total_accrued,
+                    "slots {slots} rate {rate} burst {burst}: final spent ({spent_total}) \
+                     exceeded total accrued ({total_accrued})"
+                );
+                assert!(
+                    spent_total > 0,
+                    "positive control: overlapping spenders must actually commit bytes"
+                );
+            }
+        }
+    }
+}
+
+/// #19144: real multi-threaded concurrent stress test across 4 OS threads
+/// reserving, sending (full / partial / zero), and refunding from one shared
+/// `SharedCoSExactBacklog` against a shared monotonic clock.
+#[test]
+fn residual_pool_concurrent_spenders_never_overspend_or_exceed_burst_19144() {
+    use std::sync::atomic::{AtomicU64, Ordering as O};
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 4;
+    const ITERS_PER_THREAD: u64 = 10_000;
+    const RATE: u64 = 125_000_000; // 1 Gb/s
+    const BURST: u64 = 64_000;
+    const BATCH_CAP: u64 = 16_000;
+    const START_NS: u64 = 1_000_000_000;
+
+    let backlog = Arc::new(SharedCoSExactBacklog::new(THREADS - 1));
+    // Open the epoch closed (0 initial tokens).
+    let _ = backlog.reserve_residual_surplus_budget(START_NS, RATE, BURST, 1, BATCH_CAP);
+
+    let clock_ns = Arc::new(AtomicU64::new(START_NS));
+    let total_sent = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(Barrier::new(THREADS));
+
+    let handles: Vec<_> = (0..THREADS)
+        .map(|tid| {
+            let backlog = Arc::clone(&backlog);
+            let clock_ns = Arc::clone(&clock_ns);
+            let total_sent = Arc::clone(&total_sent);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut local_sent = 0u64;
+                for iter in 0..ITERS_PER_THREAD {
+                    // Advance shared monotonic clock slightly so threads race
+                    // on the same and neighboring timestamps.
+                    let now = if (iter + tid as u64) % 4 == 0 {
+                        clock_ns.fetch_add(2_000, O::Relaxed) + 2_000
+                    } else {
+                        clock_ns.load(O::Relaxed)
+                    };
+                    let res = backlog.reserve_residual_surplus_budget(
+                        now,
+                        RATE,
+                        BURST,
+                        64,
+                        BATCH_CAP,
+                    );
+                    assert!(
+                        backlog.residual_tokens_for_test() <= BURST,
+                        "tokens exceeded burst {BURST} under concurrency"
+                    );
+                    if res.reserved_bytes == 0 {
+                        continue;
+                    }
+                    // Mix full commits, partial commits, and zero-sent retries
+                    // to hammer both reserve and refund CAS loops under load.
+                    let sent = match (iter + tid as u64) % 4 {
+                        0 => res.reserved_bytes,
+                        1 => res.reserved_bytes / 2,
+                        2 => res.reserved_bytes.min(1500),
+                        _ => 0,
+                    };
+                    let unused = res.reserved_bytes - sent;
+                    if unused > 0 {
+                        backlog.refund_residual_surplus_budget(
+                            unused,
+                            res.generation,
+                            res.burst_bytes,
+                        );
+                    }
+                    local_sent += sent;
+                }
+                total_sent.fetch_add(local_sent, O::Relaxed);
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("spender thread panicked");
+    }
+
+    let end_ns = clock_ns.load(O::Acquire);
+    let accrued = (end_ns - START_NS) as u128 * RATE as u128 / 1_000_000_000u128;
+    let committed = total_sent.load(O::Acquire);
+    assert!(
+        committed > 0,
+        "positive control: concurrent spenders must make progress"
+    );
+    assert!(
+        committed as u128 <= accrued,
+        "concurrent spenders overspent the shared residual pool: committed {committed} > \
+         accrued {accrued} (elapsed {} ns)",
+        end_ns - START_NS
+    );
+    assert!(
+        backlog.residual_tokens_for_test() <= BURST,
+        "final residual tokens exceeded burst {BURST}"
+    );
+}
+
+/// #19144: refund zero-leak, burst ceiling clamping, non-destructive miss
+/// (`available < min_bytes`), and `#7206 A1-b5-F4` generation safety on reset.
+#[test]
+fn residual_pool_refund_clamps_to_burst_and_respects_reset_generation_19144() {
+    const RATE: u64 = 100_000_000;
+    const BURST: u64 = 10_000;
+    let backlog = SharedCoSExactBacklog::new(1);
+
+    // Seed 5_000 tokens.
+    let _ = backlog.reserve_residual_surplus_budget(1_000_000, RATE, BURST, 1, 1);
+    let _ = backlog.residual_surplus_budget(1_050_000, RATE, BURST);
+    assert_eq!(backlog.residual_tokens_for_test(), 5_000);
+
+    // 1. min_bytes > available must leave tokens untouched (no leak, no
+    //    starvation of a smaller concurrent packet).
+    let miss = backlog.reserve_residual_surplus_budget(1_050_000, RATE, BURST, 6_000, 8_000);
+    assert_eq!(miss.reserved_bytes, 0);
+    assert_eq!(
+        backlog.residual_tokens_for_test(),
+        5_000,
+        "a min_bytes miss must not consume any tokens"
+    );
+
+    // 2. Reserve 4_000, then let refill top the bucket back to BURST (10_000),
+    //    then refund all 4_000 -> must clamp at BURST (never 14_000).
+    let res = backlog.reserve_residual_surplus_budget(1_050_000, RATE, BURST, 1_500, 4_000);
+    assert_eq!(res.reserved_bytes, 4_000);
+    assert_eq!(backlog.residual_tokens_for_test(), 1_000);
+    let _ = backlog.residual_surplus_budget(1_200_000, RATE, BURST);
+    assert_eq!(backlog.residual_tokens_for_test(), BURST);
+    backlog.refund_residual_surplus_budget(res.reserved_bytes, res.generation, res.burst_bytes);
+    assert_eq!(
+        backlog.residual_tokens_for_test(),
+        BURST,
+        "refund must never exceed residual_burst_bytes"
+    );
+
+    // 3. Stale refund after reset must NOT resurrect tokens when new epoch is 0.
+    let pre_reset = backlog.reserve_residual_surplus_budget(1_200_000, RATE, BURST, 1_500, 3_000);
+    assert_eq!(pre_reset.reserved_bytes, 3_000);
+    backlog.reset_residual_surplus_budget(2_000_000);
+    assert_eq!(backlog.residual_tokens_for_test(), 0);
+    backlog.refund_residual_surplus_budget(
+        pre_reset.reserved_bytes,
+        pre_reset.generation,
+        pre_reset.burst_bytes,
+    );
+    assert_eq!(
+        backlog.residual_tokens_for_test(),
+        0,
+        "a stale pre-reset refund must not resurrect tokens after reset"
+    );
+
+    // 4. Stale refund after reset AND new-epoch refill must NOT clobber the
+    //    new epoch's tokens either.
+    let _ = backlog.residual_surplus_budget(2_050_000, RATE, BURST);
+    assert_eq!(backlog.residual_tokens_for_test(), 5_000);
+    backlog.refund_residual_surplus_budget(
+        pre_reset.reserved_bytes,
+        pre_reset.generation,
+        pre_reset.burst_bytes,
+    );
+    assert_eq!(
+        backlog.residual_tokens_for_test(),
+        5_000,
+        "a stale pre-reset refund must not clobber tokens accrued in a newer epoch"
+    );
 }
 
 /// #19100 v6.1 (Codex v6 P1-4): the pace share is read as ONE coherent

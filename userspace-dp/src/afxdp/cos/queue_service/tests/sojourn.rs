@@ -420,6 +420,7 @@ fn submit_local_publishes_committed_vtime_on_settle() {
         0,
         CoSServicePhase::Surplus,
         128,
+        ResidualSurplusReservation::default(),
         items,
         now_ns,
         &mut shared_recycles,
