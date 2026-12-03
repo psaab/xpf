@@ -50,9 +50,10 @@ func wantCode(t *testing.T, err error, want codes.Code, what string) {
 
 // TestConfigLockHolderEnforced_TwoClients is the #5059 fail-on-revert guard:
 // once client A holds the config lock, a second client B that never entered
-// config mode must be rejected (PermissionDenied) from every mutating/commit
-// RPC on A's shared candidate, while A itself keeps working. Reverting the
-// holder enforcement lets B's mutations through → RED.
+// config mode must be rejected (FailedPrecondition, #19071 — distinct from
+// authz PermissionDenied) from every mutating/commit RPC on A's shared
+// candidate, while A itself keeps working. Reverting the holder enforcement
+// lets B's mutations through → RED.
 func TestConfigLockHolderEnforced_TwoClients(t *testing.T) {
 	store := newConfigStore(t, filepath.Join(t.TempDir(), "xpf.conf"))
 	s := &Server{
@@ -70,27 +71,28 @@ func TestConfigLockHolderEnforced_TwoClients(t *testing.T) {
 	}
 
 	// B never entered config mode: every mutation/commit it attempts on the
-	// shared candidate is rejected PermissionDenied.
+	// shared candidate is rejected FailedPrecondition (never PermissionDenied,
+	// which is reserved for authorization denials — #19071).
 	_, err := s.Set(ctxB, &pb.SetRequest{Input: "system host-name evil"})
-	wantCode(t, err, codes.PermissionDenied, "B Set")
+	wantCode(t, err, codes.FailedPrecondition, "B Set")
 
 	_, err = s.Delete(ctxB, &pb.DeleteRequest{Input: "system host-name"})
-	wantCode(t, err, codes.PermissionDenied, "B Delete")
+	wantCode(t, err, codes.FailedPrecondition, "B Delete")
 
 	_, err = s.Load(ctxB, &pb.LoadRequest{Mode: "set", Content: "set system host-name evil"})
-	wantCode(t, err, codes.PermissionDenied, "B Load set")
+	wantCode(t, err, codes.FailedPrecondition, "B Load set")
 
 	_, err = s.Load(ctxB, &pb.LoadRequest{Mode: "override", Content: "system { host-name evil; }"})
-	wantCode(t, err, codes.PermissionDenied, "B Load override")
+	wantCode(t, err, codes.FailedPrecondition, "B Load override")
 
 	_, err = s.Rollback(ctxB, &pb.RollbackRequest{N: 0})
-	wantCode(t, err, codes.PermissionDenied, "B Rollback")
+	wantCode(t, err, codes.FailedPrecondition, "B Rollback")
 
 	_, err = s.Commit(ctxB, &pb.CommitRequest{})
-	wantCode(t, err, codes.PermissionDenied, "B Commit")
+	wantCode(t, err, codes.FailedPrecondition, "B Commit")
 
 	_, err = s.CommitConfirmed(ctxB, &pb.CommitConfirmedRequest{Minutes: 5})
-	wantCode(t, err, codes.PermissionDenied, "B CommitConfirmed")
+	wantCode(t, err, codes.FailedPrecondition, "B CommitConfirmed")
 
 	// A (the holder) can mutate normally.
 	if _, err := s.Set(ctxA, &pb.SetRequest{Input: "system host-name good"}); err != nil {

@@ -692,14 +692,11 @@ func TestProductionServerEnforcesRealPeerIdentity_5278(t *testing.T) {
 		//
 		// The session enters configure mode FIRST, as every real committer
 		// does. Since #14990 (530d56a0e4) the store refuses a Commit from a
-		// session that does not hold the configuration lock, and the gRPC
-		// handler reports that refusal as PermissionDenied too ("configuration
-		// candidate is held by another session"). A bare Commit therefore read
-		// as an authz denial of uid 0 although the gate had admitted it; this
-		// arm went red the day that landed and stayed red, because the suite
-		// runs as uid 0 under scripts/testguard-run.sh (#19049). Holding the
-		// lock removes the store's refusal and leaves the gate's verdict as the
-		// only source of PermissionDenied, which is what this arm measures.
+		// session that does not hold the configuration lock; before #19071
+		// the gRPC handler mapped that refusal to PermissionDenied too, so a
+		// bare Commit misread as an authz denial of uid 0 (#19049). #19071 now
+		// maps lock-holder refusals to FailedPrecondition, and holding the lock
+		// here exercises both EnterConfigure and Commit through the real gate.
 		_, err := client.EnterConfigure(ctx, &pb.EnterConfigureRequest{})
 		assertNotDenied(t, "root real-identity EnterConfigure", err)
 		_, err = client.Commit(ctx, &pb.CommitRequest{})

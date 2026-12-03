@@ -12,6 +12,7 @@ import (
 	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore"
 )
 
 var errExit = fmt.Errorf("exit")
@@ -135,7 +136,7 @@ func (c *CLI) dispatch(line string) error {
 						return c.dispatchConfig(line)
 					}
 				}
-				return fmt.Errorf("permission denied: configuration is locked by another session")
+				return fmt.Errorf("%w: configuration is locked by another session", configstore.ErrConfigLockedByOther)
 			}
 			// Non-foreign, not owned: a PermConfig class may use config
 			// verbs; a view class may still use config-mode `show`.
@@ -517,7 +518,7 @@ func (c *CLI) dispatchConfig(line string) error {
 		switch parts[0] {
 		case "show", "?", "help":
 		default:
-			return fmt.Errorf("permission denied: configuration is locked by another session")
+			return fmt.Errorf("%w: configuration is locked by another session", configstore.ErrConfigLockedByOther)
 		}
 	}
 	sessionID := ""

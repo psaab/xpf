@@ -481,6 +481,10 @@ func (s *Server) configCommitHandler(w http.ResponseWriter, r *http.Request) {
 	// silently dropped.
 	if s.store.ConfirmOnly() {
 		if err := s.store.ConfirmCommitPrincipalAs(sessionID, journalPrincipalForRequest(r, sessionID)); err != nil {
+			if errors.Is(err, configstore.ErrConfigLockedByOther) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}

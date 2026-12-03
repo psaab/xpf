@@ -1826,7 +1826,8 @@ callback (`Commit`, `CommitConfirmed`) call the exported `EnsureConfigHolder`
 first. The gRPC handlers thread `connSessionID(ctx)` — the connection-scoped id
 (#5849), the same identifier `EnterConfigureSession` records — into every one
 of these, so a second remote session is rejected with `ErrConfigLockedByOther`
-(mapped to `codes.PermissionDenied`).
+(mapped to `codes.FailedPrecondition` on gRPC, #19071 — keeping
+`codes.PermissionDenied` strictly for authorization denials).
 
 Two deliberate bypasses keep the internal paths working:
 
