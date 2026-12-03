@@ -142,8 +142,14 @@ func validateBGPMultihop16679(node *Node, _ *schemaNode) error {
 	// anything past the value is a fused statement — refuse by name
 	// (Rev18059Opus B1).
 	if len(node.Keys) >= 3 && node.Keys[1] == "ttl" {
-		if len(node.Keys) > 3 && node.Keys[3] != "passive" {
-			return fmt.Errorf("multihop ttl: unexpected token %q after the value — author it as its own statement (#16679)", node.Keys[3])
+		if len(node.Keys) > 3 {
+			if len(node.Keys) > 4 || node.Keys[3] != "passive" {
+				bad := node.Keys[3]
+				if bad == "passive" && len(node.Keys) > 4 {
+					bad = node.Keys[4]
+				}
+				return fmt.Errorf("multihop ttl: unexpected token %q after the value — author it as its own statement (#16679)", bad)
+			}
 		}
 		if err := ValidateInteger(1, 255)(node.Keys[2]); err != nil {
 			return fmt.Errorf("multihop ttl: invalid value %q: %v (#16679)", node.Keys[2], err)
@@ -152,16 +158,42 @@ func validateBGPMultihop16679(node *Node, _ *schemaNode) error {
 	// Flat-set packed shape: `multihop ttl` with the TTL as the sole
 	// CHILD token (child Keys=["256"], or ["3","passive"] fused).
 	// The child is a value, not a `ttl` child node, so the loop below
-	// never sees it; range-check its first token here. #17833: with
-	// no keyed child there is no TTL at all — a MISSING value, not
-	// the bare presence form (`multihop;`) that defaults to 64.
+	// never sees it; range-check every keyed child here (#19195):
+	// refuse trailing tokens (other than the #16679/#17833 fused
+	// `passive` tail), nested children under the value leaf, and extra
+	// sibling children (which bgpMultihopTTLOf16679 cannot honour).
+	// #17833: with no keyed child there is no TTL at all — a MISSING
+	// value, not the bare presence form (`multihop;`) that defaults to 64.
 	if len(node.Keys) == 2 && node.Keys[1] == "ttl" {
-		v := firstKeyedChildToken17833(node)
-		if v == "" {
-			return fmt.Errorf("multihop ttl: missing value — `multihop ttl <1..255>` requires a TTL, or author bare `multihop;` for the Junos default 64 (#16679)")
+		seenVal := false
+		for _, c := range node.Children {
+			if c == nil || len(c.Keys) == 0 {
+				continue
+			}
+			if seenVal {
+				return fmt.Errorf("multihop ttl: unexpected statement %q — `multihop ttl` takes a single TTL value (1..255) (#16679)", c.Keys[0])
+			}
+			seenVal = true
+			if err := ValidateInteger(1, 255)(c.Keys[0]); err != nil {
+				return fmt.Errorf("multihop ttl: invalid value %q: %v (#16679)", c.Keys[0], err)
+			}
+			if len(c.Keys) > 1 {
+				if len(c.Keys) > 2 || c.Keys[1] != "passive" {
+					bad := c.Keys[1]
+					if bad == "passive" && len(c.Keys) > 2 {
+						bad = c.Keys[2]
+					}
+					return fmt.Errorf("multihop ttl: unexpected token %q after the value — author it as its own statement (#16679)", bad)
+				}
+			}
+			for _, gc := range c.Children {
+				if gc != nil && len(gc.Keys) > 0 {
+					return fmt.Errorf("multihop ttl: unexpected token %q after the value — author it as its own statement (#16679)", gc.Keys[0])
+				}
+			}
 		}
-		if err := ValidateInteger(1, 255)(v); err != nil {
-			return fmt.Errorf("multihop ttl: invalid value %q: %v (#16679)", v, err)
+		if !seenVal {
+			return fmt.Errorf("multihop ttl: missing value — `multihop ttl <1..255>` requires a TTL, or author bare `multihop;` for the Junos default 64 (#16679)")
 		}
 	}
 	// Blocked / flat-set children: `multihop { ttl 2; }`, and the
@@ -189,18 +221,47 @@ func validateBGPMultihop16679(node *Node, _ *schemaNode) error {
 		if len(c.Keys) > 2 {
 			return fmt.Errorf("multihop ttl: unexpected token %q after the value — author it as its own statement (#16679)", c.Keys[2])
 		}
-		// The ttl value rides Keys[1], a sole grandchild (flat-set),
-		// or — brace-elided — deeper packed keys; nodeVal reads the
-		// first two, the Keys fallback covers the third.
-		v := nodeVal(c)
-		if v == "" && len(c.Keys) >= 2 {
-			v = c.Keys[1]
+		// #19195: `ttl 2 { xpfbogus 5; }` packs the value on Keys[1]
+		// while carrying an unexpected nested block; refuse every
+		// keyed child under a valued `ttl` statement.
+		if len(c.Keys) == 2 {
+			for _, gc := range c.Children {
+				if gc != nil && len(gc.Keys) > 0 {
+					return fmt.Errorf("multihop ttl: unexpected statement %q under `ttl %s` — `ttl` takes only a single integer value (1..255) (#16679)", gc.Keys[0], c.Keys[1])
+				}
+			}
+			if err := ValidateInteger(1, 255)(c.Keys[1]); err != nil {
+				return fmt.Errorf("multihop ttl: invalid value %q: %v (#16679)", c.Keys[1], err)
+			}
+			continue
 		}
-		if v == "" {
+		// `len(c.Keys) == 1` (`ttl { 2; }` or flat-set child `ttl` ->
+		// value grandchild): validate EVERY keyed child so `ttl { 2;
+		// xpfbogus 5; }`, `ttl { 2 xpfbogus; }`, and nested children
+		// under the value cannot slip past nodeVal (#19195).
+		seenTTL := false
+		for _, gc := range c.Children {
+			if gc == nil || len(gc.Keys) == 0 {
+				continue
+			}
+			if seenTTL {
+				return fmt.Errorf("multihop ttl: unexpected statement %q — `ttl` takes a single integer value (1..255) (#16679)", gc.Keys[0])
+			}
+			seenTTL = true
+			if len(gc.Keys) > 1 {
+				return fmt.Errorf("multihop ttl: unexpected token %q after the value — author it as its own statement (#16679)", gc.Keys[1])
+			}
+			for _, ggc := range gc.Children {
+				if ggc != nil && len(ggc.Keys) > 0 {
+					return fmt.Errorf("multihop ttl: unexpected token %q after the value — author it as its own statement (#16679)", ggc.Keys[0])
+				}
+			}
+			if err := ValidateInteger(1, 255)(gc.Keys[0]); err != nil {
+				return fmt.Errorf("multihop ttl: invalid value %q: %v (#16679)", gc.Keys[0], err)
+			}
+		}
+		if !seenTTL {
 			return fmt.Errorf("multihop ttl: missing value — `multihop { ttl <1..255>; }` requires a TTL, or author bare `multihop;` for the Junos default 64 (#16679)")
-		}
-		if err := ValidateInteger(1, 255)(v); err != nil {
-			return fmt.Errorf("multihop ttl: invalid value %q: %v (#16679)", v, err)
 		}
 	}
 	return nil
@@ -416,20 +477,6 @@ func bgpMultihopHasNoNexthopChange16679(node *Node) bool {
 		}
 	}
 	return false
-}
-
-// firstKeyedChildToken17833 returns the first token of the first
-// child carrying keys, or "" when the node has no keyed child — the
-// flat-set `multihop ttl` value-child probe shared by the validator
-// (missing-value refusal) and the extractor (no default TTL without
-// a value).
-func firstKeyedChildToken17833(node *Node) string {
-	for _, c := range node.Children {
-		if c != nil && len(c.Keys) > 0 {
-			return c.Keys[0]
-		}
-	}
-	return ""
 }
 
 // warnBGPMultihop16679 returns a specific warning for each authored

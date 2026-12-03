@@ -6,10 +6,11 @@ import (
 )
 
 // #19195: end-to-end strict-commit (CheckText) TRUE/FALSE twins across all 21
-// new #9091 instance-name containers (the 3 newly armed containers plus the 18
-// validator-closed containers). Every valid body must commit cleanly and every
-// unknown-keyword twin (`xpfbogus 5` / `tll 2`) placed inside the member's OWN
-// body must be rejected at strict commit.
+// new #9091 instance-name containers (the 3 newly armed containers, the 17
+// schema-walk-closed containers, and the 1 compiler-prewalk-closed container
+// forwarding-options dhcp-relay dhcpv6 group). Every valid body must commit
+// cleanly and every unknown-keyword twin (`xpfbogus 5` / `tll 2`) placed inside
+// the member's OWN body must be rejected at strict commit.
 func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 	bgpGlobal := func(body string) string {
 		return "routing-options { autonomous-system 65001; }\nprotocols { bgp { " + body + " } }\n"
@@ -32,6 +33,12 @@ func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 			wantTok: "xpfbogus",
 		},
 		{
+			name:    "global generate route peeled packed",
+			valid:   `routing-options { generate { route { 10.0.0.0/8 discard; } } }`,
+			invalid: `routing-options { generate { route { 10.0.0.0/8 xpfbogus 5; } } }`,
+			wantTok: "xpfbogus",
+		},
+		{
 			name:    "global generate route set",
 			valid:   "set routing-options generate route 10.0.0.0/8 discard",
 			invalid: "set routing-options generate route 10.0.0.0/8 discard xpfbogus 5",
@@ -43,9 +50,9 @@ func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 			invalid: `routing-instances { V { instance-type virtual-router; routing-options { generate { route 10.0.0.0/8 { discard; xpfbogus 5; } } } } }`,
 			wantTok: "xpfbogus",
 		},
-		// 2. Newly armed: system ntp authentication-key (braced + Junos one-line).
-		// Under `authentication-key`, schemaErrorf redacts path/keyword tokens
-		// so credential material cannot leak (#8258/#16731).
+		// 2. Newly armed: system ntp authentication-key (braced + Junos one-line + non-vacuous secret non-leakage).
+		// Under `authentication-key`, schemaErrorf / schemaPathErrorf redacts
+		// path/keyword tokens so credential material cannot leak (#8258/#16731).
 		{
 			name:    "system ntp authentication-key braced",
 			valid:   `system { ntp { authentication-key 5 { type md5; value NTPSECRET19195; } } }`,
@@ -56,13 +63,43 @@ func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 			name:    "system ntp authentication-key set one-line",
 			valid:   "set system ntp authentication-key 5 type md5 value NTPSECRET19195",
 			invalid: "set system ntp authentication-key 5 type md5 xpfbogus 5",
+			wantTok: "system ntp authentication-key",
+		},
+		{
+			name:    "system ntp authentication-key set secret trailing unknown",
+			valid:   "set system ntp authentication-key 5 type md5 value NTPSECRET19195",
+			invalid: "set system ntp authentication-key 5 type md5 value NTPSECRET19195 xpfbogus 5",
+			wantTok: "system ntp authentication-key",
+		},
+		{
+			name:    "system ntp authentication-key hier one-line secret trailing unknown",
+			valid:   `system { ntp { authentication-key 5 type md5 value NTPSECRET19195; } }`,
+			invalid: `system { ntp { authentication-key 5 type md5 value NTPSECRET19195 xpfbogus 5; } }`,
 			wantTok: "unknown configuration keyword",
 		},
-		// 3. Newly armed: system syslog time-format (braced + inline + set).
+		{
+			name:    "system ntp authentication-key peeled packed secret trailing unknown",
+			valid:   `system { ntp { authentication-key { 5 type md5 value NTPSECRET19195; } } }`,
+			invalid: `system { ntp { authentication-key { 5 value NTPSECRET19195 xpfbogus 5; } } }`,
+			wantTok: "unknown configuration keyword",
+		},
+		{
+			name:    "system ntp authentication-key braced secret as unknown keyword",
+			valid:   `system { ntp { authentication-key 5 { type md5; value NTPSECRET19195; } } }`,
+			invalid: `system { ntp { authentication-key 5 { NTPSECRET19195; } } }`,
+			wantTok: "unknown configuration keyword",
+		},
+		// 3. Newly armed: system syslog time-format (braced + peeled packed + inline + set).
 		{
 			name:    "system syslog time-format braced",
 			valid:   `system { syslog { time-format { year; millisecond; } } }`,
 			invalid: `system { syslog { time-format { year; xpfbogus 5; } } }`,
+			wantTok: "xpfbogus",
+		},
+		{
+			name:    "system syslog time-format peeled packed",
+			valid:   `system { syslog { time-format { year millisecond; } } }`,
+			invalid: `system { syslog { time-format { year xpfbogus 5; } } }`,
 			wantTok: "xpfbogus",
 		},
 		{
@@ -77,7 +114,7 @@ func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 			invalid: "set system syslog time-format year xpfbogus 5",
 			wantTok: "xpfbogus",
 		},
-		// 4. Validator-closed: BGP multihop (6 paths: top/group/neighbor × global/RI).
+		// 4. Schema-walk-closed: BGP multihop (6 paths: top/group/neighbor × global/RI + 4 #19195 ttl bypass shapes).
 		{
 			name:    "global bgp multihop",
 			valid:   bgpGlobal(`multihop { ttl 2; } group g1 { type external; peer-as 65002; neighbor 192.0.2.1; }`),
@@ -94,6 +131,47 @@ func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 			name:    "global bgp neighbor multihop",
 			valid:   bgpGlobal(`group g1 { type external; peer-as 65002; neighbor 192.0.2.1 { multihop { ttl 2; } } }`),
 			invalid: bgpGlobal(`group g1 { type external; peer-as 65002; neighbor 192.0.2.1 { multihop { ttl 2; xpfbogus 5; } } }`),
+			wantTok: "xpfbogus",
+		},
+		{
+			name: "global bgp group multihop set ttl trailing",
+			valid: "set routing-options autonomous-system 65001\n" +
+				"set protocols bgp group g1 type external\n" +
+				"set protocols bgp group g1 peer-as 65002\n" +
+				"set protocols bgp group g1 multihop ttl 2\n" +
+				"set protocols bgp group g1 neighbor 192.0.2.1",
+			invalid: "set routing-options autonomous-system 65001\n" +
+				"set protocols bgp group g1 type external\n" +
+				"set protocols bgp group g1 peer-as 65002\n" +
+				"set protocols bgp group g1 multihop ttl 2 xpfbogus 5\n" +
+				"set protocols bgp group g1 neighbor 192.0.2.1",
+			wantTok: "xpfbogus",
+		},
+		{
+			name: "global bgp group multihop set ttl second line",
+			valid: "set routing-options autonomous-system 65001\n" +
+				"set protocols bgp group g1 type external\n" +
+				"set protocols bgp group g1 peer-as 65002\n" +
+				"set protocols bgp group g1 multihop ttl 2\n" +
+				"set protocols bgp group g1 neighbor 192.0.2.1",
+			invalid: "set routing-options autonomous-system 65001\n" +
+				"set protocols bgp group g1 type external\n" +
+				"set protocols bgp group g1 peer-as 65002\n" +
+				"set protocols bgp group g1 multihop ttl 2\n" +
+				"set protocols bgp group g1 multihop ttl xpfbogus 5\n" +
+				"set protocols bgp group g1 neighbor 192.0.2.1",
+			wantTok: "xpfbogus",
+		},
+		{
+			name:    "global bgp neighbor multihop ttl nested block",
+			valid:   bgpGlobal(`group g1 { type external; peer-as 65002; neighbor 192.0.2.1 { multihop { ttl 2; } } }`),
+			invalid: bgpGlobal(`group g1 { type external; peer-as 65002; neighbor 192.0.2.1 { multihop { ttl 2 { xpfbogus 5; } } } }`),
+			wantTok: "xpfbogus",
+		},
+		{
+			name:    "global bgp neighbor multihop ttl block extra stmt",
+			valid:   bgpGlobal(`group g1 { type external; peer-as 65002; neighbor 192.0.2.1 { multihop { ttl 2; } } }`),
+			invalid: bgpGlobal(`group g1 { type external; peer-as 65002; neighbor 192.0.2.1 { multihop { ttl { 2; xpfbogus 5; } } } }`),
 			wantTok: "xpfbogus",
 		},
 		{
@@ -114,11 +192,17 @@ func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 			invalid: bgpRI(`group g1 { type external; peer-as 65002; neighbor 192.0.2.1 { multihop { ttl 2; xpfbogus 5; } } }`),
 			wantTok: "xpfbogus",
 		},
-		// 5. Validator-closed: BGP prefix-limit teardown (8 paths: group/neighbor × inet/inet6 × global/RI).
+		// 5. Schema-walk-closed: BGP prefix-limit teardown (8 paths: group/neighbor × inet/inet6 × global/RI, braced + packed).
 		{
 			name:    "global bgp group inet teardown",
 			valid:   bgpGlobal(`group g1 { type external; peer-as 65002; family inet { unicast { prefix-limit { maximum 100; teardown 75 idle-timeout 30; } } } neighbor 192.0.2.1; }`),
 			invalid: bgpGlobal(`group g1 { type external; peer-as 65002; family inet { unicast { prefix-limit { maximum 100; teardown { idle-timeout 30; xpfbogus 5; } } } } neighbor 192.0.2.1; }`),
+			wantTok: "xpfbogus",
+		},
+		{
+			name:    "global bgp group inet teardown packed",
+			valid:   bgpGlobal(`group g1 { type external; peer-as 65002; family inet { unicast { prefix-limit { maximum 100; teardown 75 idle-timeout 30; } } } neighbor 192.0.2.1; }`),
+			invalid: bgpGlobal(`group g1 { type external; peer-as 65002; family inet { unicast { prefix-limit { maximum 100; teardown 75 xpfbogus 5; } } } neighbor 192.0.2.1; }`),
 			wantTok: "xpfbogus",
 		},
 		{
@@ -163,7 +247,7 @@ func TestCheckTextInstanceNameClosedWorld19195(t *testing.T) {
 			invalid: bgpRI(`group g1 { type external; peer-as 65002; neighbor 2001:db8::1 { family inet6 { unicast { prefix-limit { maximum 100; teardown { idle-timeout 30; xpfbogus 5; } } } } } }`),
 			wantTok: "xpfbogus",
 		},
-		// 6. Validator-closed: system ntp peer, dhcp-relay dhcpv6 group, dhcp/dhcpv6 address-range.
+		// 6. Schema-walk-closed (ntp peer, dhcp/dhcpv6 address-range) & compiler-prewalk-closed (dhcp-relay dhcpv6 group).
 		{
 			name:    "system ntp peer",
 			valid:   `system { ntp { peer 192.0.2.1 { prefer; } } }`,

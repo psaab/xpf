@@ -1267,14 +1267,26 @@ func walkInstanceChildren(node *Node, containerSchema *schemaNode, remaining, ba
 			// with args=0 (same children) divides the tail as body
 			// statements.
 			shallow := *containerSchema
-			shallow.args = 0
+			shallow.args = consume - 1
 			wrapper = &Node{
 				Keys:          append([]string(nil), node.Keys...),
 				Children:      node.Children,
 				InheritedFrom: node.InheritedFrom,
 			}
 			wrapper.copyKeyProvenance(node)
-			if expanded := packedBodyChildren(wrapper, &shallow); len(expanded) != len(node.Children) || len(expanded) == 0 || (len(expanded) > 0 && len(node.Children) > 0 && &expanded[0] != &node.Children[0]) {
+			expanded := packedBodyChildren(wrapper, &shallow)
+			declined := len(expanded) == len(node.Children) && (len(expanded) == 0 || (len(node.Children) > 0 && &expanded[0] == &node.Children[0]))
+			if declined {
+				// #19195 (mirroring #16662 at walkSchemaNode:1122-1127):
+				// packedBodyChildren declines when a peeled instance's
+				// packed tail leaves the modelled grammar; under a closed
+				// world that tail token is an unknown keyword and must
+				// reject instead of being silently ignored.
+				if closed {
+					return schemaErrorf(newPath, "%s: unknown configuration keyword %q under closed-world subtree",
+						strings.Join(redactSecretPath(newPath), " "), node.Keys[consume])
+				}
+			} else {
 				walkChildren = expanded
 			}
 		}

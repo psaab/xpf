@@ -168,8 +168,12 @@ var instanceNameBlindBaseline9091 = []string{
 	"/firewall/filter/term",
 	"/firewall/filter/term/from/flexible-match-range/range",
 	"/firewall/three-color-policer",
-	// #19195: validator-closed by validateDHCPRelayDHCPv6AST (#9553 RFC 8415
-	// subset gate rejects any unknown child or packed tail token).
+	// #19195: /forwarding-options/dhcp-relay/dhcpv6/group stays SCHEMA-blind
+	// on purpose (matching /snmp/community's #15124 precedent) — arming
+	// closedWorld in the schema would supersede the #9553 RFC 8415 subset
+	// diagnostics — and is closed instead by the compiler prewalk gate
+	// validateDHCPRelayDHCPv6AST (pkg/config/compiler_dhcp_relay_dhcpv6_9411.go:
+	// strict reject at CompileConfig/CheckText, lenient warn on tolerant load).
 	"/forwarding-options/dhcp-relay/dhcpv6/group",
 	"/forwarding-options/dhcp-relay/group",
 	"/forwarding-options/sampling/instance",
