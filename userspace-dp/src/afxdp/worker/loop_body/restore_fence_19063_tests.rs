@@ -1865,3 +1865,426 @@ fn a_time_wait_forward_with_mixed_imported_reverse_closes_on_its_fixed_fuse_1908
         "#19086: TIME_WAIT forward with mixed-state imported ESTABLISHED reverse overran its fixed fuse {fuse_s}s (removed_after_s={gone:?})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #19065: restored copies promoted from a fabric hit on a non-forwarding node
+// must obey the standby hold and emit zero HA or RT_FLOW Closes.
+// ---------------------------------------------------------------------------
+
+/// HA map where RG 1 moved away to the peer while RG 2 stays active here
+/// (split-RG active/active: `node_active = true`, `forwards_rg(1) = false`).
+fn ha_rg1_moved_away(now_ns: u64) -> BTreeMap<i32, HAGroupRuntime> {
+    let mut ha = ha_at(now_ns);
+    if let Some(rg1) = ha.get_mut(&1) {
+        rg1.active = false;
+    }
+    ha
+}
+
+impl Fixture {
+    /// Like `round`, but drives housekeeping and the REAL flush with an
+    /// explicit HA map (e.g. RG 1 moved away, or whole-node standby) so every
+    /// Close emitted by a non-forwarding worker lands on the event stream.
+    fn round_with_ha(&mut self, now_ns: u64, ha: &BTreeMap<i32, HAGroupRuntime>) {
+        let queues = self.queues();
+        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+            .iter()
+            .enumerate()
+            .map(|(w, q)| (w as u32, q.clone()))
+            .collect();
+        let command_queues = crate::afxdp::types::WorkerCommandQueues::new(by_id.clone());
+        let shared_runtime = self.runtime.reader();
+        for w in 0..WORKERS {
+            if !self.alive[w] {
+                continue;
+            }
+            let peers: Vec<_> = queues
+                .iter()
+                .enumerate()
+                .filter(|(p, _)| *p != w)
+                .map(|(_, q)| q.clone())
+                .collect();
+            let worker = &mut self.workers[w];
+            let collected = &mut worker.pending_flush;
+            let mut collect =
+                |_: &mut SessionTable, _: &mut [BindingWorker], _: &mut bool, deltas: &[SessionDelta]| {
+                    collected.extend(deltas.iter().cloned());
+                };
+            let _ = run_session_housekeeping(
+                &mut worker.table,
+                &mut Vec::new(),
+                &WorkerBindingLookup::default(),
+                &self.forwarding,
+                ha,
+                now_ns,
+                now_ns / SEC,
+                &self.rg_epochs,
+                SteeringMap::unshared_for_test(-1),
+                -1,
+                -1,
+                w as u32,
+                &command_queues,
+                &self.pptp,
+                Some(&worker.queue),
+                &peers,
+                &self.shared_sessions,
+                &self.shared_nat,
+                &self.shared_wire,
+                &self.indexes,
+                &shared_runtime,
+                &mut worker.wedged,
+                &mut worker.recycles,
+                &mut worker.overflow,
+                &mut worker.barrier,
+                &mut collect,
+            );
+        }
+        for w in 0..WORKERS {
+            if !self.alive[w] {
+                continue;
+            }
+            let peers: Vec<_> = queues
+                .iter()
+                .enumerate()
+                .filter(|(p, _)| *p != w)
+                .map(|(_, q)| q.clone())
+                .collect();
+            let worker = &mut self.workers[w];
+            let deltas = std::mem::take(&mut worker.pending_flush);
+            if deltas.is_empty() {
+                continue;
+            }
+            super::flush_session_deltas_loop(
+                &mut worker.table,
+                &[],
+                SteeringMap::unshared_for_test(-1),
+                -1,
+                -1,
+                &self.shared_sessions,
+                &self.shared_nat,
+                &self.shared_wire,
+                &self.indexes,
+                &self.recent,
+                &peers,
+                &by_id,
+                &self.event_stream,
+                &self.forwarding,
+                &shared_runtime,
+                &mut worker.wedged,
+                &mut false,
+                w as u32,
+                &deltas,
+            );
+        }
+        for (w, worker) in self.workers.iter_mut().enumerate() {
+            if !self.alive[w] {
+                continue;
+            }
+            crate::afxdp::session_glue::apply_worker_commands(
+                &worker.queue,
+                &mut worker.table,
+                SteeringMap::unshared_for_test(-1),
+                -1,
+                -1,
+                &self.forwarding,
+                ha,
+                &self.neighbors,
+                w as u32,
+                &mut VecDeque::new(),
+            );
+        }
+    }
+
+    /// Promote a peer-synced (`SyncImport`) row via the REAL fabric-hit
+    /// promotion path (`maybe_promote_synced_session` with
+    /// `fabric_ingress = true`), then prewarm-restore the promoted
+    /// `SharedPromote` copies across all workers.
+    fn promote_via_fabric_hit_and_restore(&mut self, now_ns: u64) {
+        let mut synced = self.row.clone();
+        synced.origin = SessionOrigin::SyncImport;
+        synced.metadata.fabric_ingress = false;
+        crate::afxdp::shared_ops::publish_shared_session(
+            &self.shared_sessions,
+            &self.shared_nat,
+            &self.shared_wire,
+            &self.indexes,
+            &synced,
+        );
+        assert!(
+            self.workers[0]
+                .table
+                .upsert_synced_with_origin(synced.clone().into_session_install(now_ns), true),
+            "FIXTURE: install SyncImport before fabric hit"
+        );
+        let queues = self.queues();
+        let peers: Vec<_> = queues[1..].to_vec();
+        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+            .iter()
+            .enumerate()
+            .map(|(w, q)| (w as u32, q.clone()))
+            .collect();
+        let command_queues = crate::afxdp::types::WorkerCommandQueues::new(by_id);
+        let shared_refs = crate::afxdp::session_glue::SharedSessionRefs {
+            sessions: &self.shared_sessions,
+            nat_sessions: &self.shared_nat,
+            forward_wire_sessions: &self.shared_wire,
+            owner_rg_indexes: &self.indexes,
+            peer_worker_commands: &peers,
+            worker_commands_by_id: &command_queues,
+            conntrack: crate::afxdp::session_glue::ConntrackFds { v4: -1, v6: -1 },
+            tick: crate::afxdp::session_glue::Tick::from_ns(now_ns),
+        };
+        let promoted_md = crate::afxdp::session_glue::maybe_promote_synced_session(
+            &mut self.workers[0].table,
+            SteeringMap::unshared_for_test(-1),
+            shared_refs,
+            &self.forwarding,
+            &synced.key,
+            synced.decision,
+            synced.metadata.clone(),
+            SessionOrigin::SyncImport,
+            true, // fabric hit
+            synced.key.protocol,
+            synced.tcp_flags,
+            crate::afxdp::session_glue::SessionHitVerdict::Owner,
+        );
+        assert!(
+            promoted_md.fabric_ingress,
+            "FIXTURE: fabric-hit promotion must stamp fabric_ingress = true"
+        );
+        self.row.metadata = promoted_md;
+        self.row.origin = SessionOrigin::SharedPromote;
+        // Restore copies onto every worker (same prewarm path as RG activation).
+        self.prewarm(now_ns);
+        self.apply_commands(now_ns);
+        for w in 0..WORKERS {
+            let (_, md, origin) = self.workers[w]
+                .table
+                .entry_with_origin(&self.row.key)
+                .expect("FIXTURE: worker holds restored fabric-promoted copy");
+            assert_eq!(origin, SessionOrigin::SharedPromote);
+            assert!(
+                md.fabric_ingress,
+                "FIXTURE: worker {w} restored copy carries fabric_ingress = true"
+            );
+        }
+    }
+}
+
+/// #19065 Acceptance #1: RG 1 moved away to the peer (this node still forwards
+/// RG 2, so `node_active = true`, `forwards_rg(1) = false`); a fabric hit
+/// promoted a restored copy on this old owner (`SharedPromote` +
+/// `fabric_ingress = true`) while the session is still live on the new owner.
+/// The old owner MUST obey the standby hold and emit ZERO Closes (neither HA
+/// nor RT_FLOW) — both across the idle window and even past the stale ceiling.
+#[test]
+fn fabric_promoted_restored_copy_on_non_forwarding_node_emits_no_close_19065() {
+    let mut f = Fixture::with_key(0, udp_v4_key());
+    let t0 = f.t0;
+    f.promote_via_fabric_hit_and_restore(t0);
+    let id = f.row.session_id;
+    let window = f.window_ns();
+
+    // Advance past the idle window with RG 1 moved away (split-RG standby).
+    let hold_check = t0 + window + 15 * SEC;
+    let mut now = t0;
+    while now < hold_check {
+        now += SEC;
+        let ha = ha_rg1_moved_away(now);
+        f.round_with_ha(now, &ha);
+        assert_eq!(
+            (f.ha_closes(), f.rt_flow_closes(id)),
+            (0, 0),
+            "#19065: old owner emitted Close for fabric-promoted copy while RG 1 is owned by peer (t=t0+{}s)",
+            (now - t0) / SEC
+        );
+    }
+    for w in 0..WORKERS {
+        assert!(
+            f.has_row(w),
+            "#19065: worker {w}'s copy must be HELD on standby, not aged out"
+        );
+        assert!(
+            f.workers[w].table.cumulative_pop_stats().held_standby >= 1,
+            "#19065: worker {w} must have recorded standby hold"
+        );
+    }
+
+    // Even past the 3x stale-synced ceiling (local leak reaper), a
+    // non-forwarding node must emit ZERO HA or RT_FLOW Closes.
+    let past_ceiling = t0 + 4 * window + 30 * SEC;
+    now = hold_check;
+    while now < past_ceiling {
+        now += 15 * SEC;
+        let ha = ha_rg1_moved_away(now);
+        f.round_with_ha(now, &ha);
+        assert_eq!(
+            (f.ha_closes(), f.rt_flow_closes(id)),
+            (0, 0),
+            "#19065: ReapStaleSynced on non-forwarding node must emit zero Closes (t=t0+{}s)",
+            (now - t0) / SEC
+        );
+    }
+}
+
+/// #19065 whole-node standby twin: ALL RGs moved away (`node_active = false`),
+/// for both `fabric_ingress = true` and `fabric_ingress = false` restored
+/// `SharedPromote` copies. Both must obey the standby hold and emit ZERO HA or
+/// RT_FLOW Closes.
+#[test]
+fn restored_copy_on_whole_node_standby_emits_no_close_19065() {
+    for fabric_hit in [true, false] {
+        let mut f = Fixture::with_key(0, udp_v4_key());
+        let t0 = f.t0;
+        if fabric_hit {
+            f.promote_via_fabric_hit_and_restore(t0);
+        } else {
+            f.activate(t0);
+        }
+        let id = f.row.session_id;
+        let window = f.window_ns();
+
+        let hold_check = t0 + window + 15 * SEC;
+        let mut now = t0;
+        while now < hold_check {
+            now += SEC;
+            let ha = ha_inactive(now);
+            f.round_with_ha(now, &ha);
+            assert_eq!(
+                (f.ha_closes(), f.rt_flow_closes(id)),
+                (0, 0),
+                "#19065 (fabric_hit={fabric_hit}): whole-node standby emitted Close (t=t0+{}s)",
+                (now - t0) / SEC
+            );
+        }
+        for w in 0..WORKERS {
+            assert!(
+                f.has_row(w),
+                "#19065 (fabric_hit={fabric_hit}): worker {w} must hold copy on whole-node standby"
+            );
+            assert!(
+                f.workers[w].table.cumulative_pop_stats().held_standby >= 1,
+                "#19065 (fabric_hit={fabric_hit}): worker {w} must record held_standby"
+            );
+        }
+
+        // Past the 3x stale-synced ceiling: still zero HA or RT_FLOW Closes.
+        let past_ceiling = t0 + 4 * window + 30 * SEC;
+        now = hold_check;
+        while now < past_ceiling {
+            now += 15 * SEC;
+            let ha = ha_inactive(now);
+            f.round_with_ha(now, &ha);
+            assert_eq!(
+                (f.ha_closes(), f.rt_flow_closes(id)),
+                (0, 0),
+                "#19065 (fabric_hit={fabric_hit}): whole-node standby stale reap emitted Close (t=t0+{}s)",
+                (now - t0) / SEC
+            );
+        }
+    }
+}
+
+/// #19065 positive twin: when THIS node IS the active owner of RG 1, an idle
+/// fabric-promoted restored copy still expires cleanly (after its window + the
+/// #19063 restore fence hold), emits its HA and RT_FLOW Close, and leaves no
+/// state behind. While another worker serves it on the active owner, the
+/// #19063 fence still keeps it alive with zero Closes.
+#[test]
+fn fabric_promoted_restored_copy_on_active_owner_closes_cleanly_when_idle_19065() {
+    // Part A: genuinely idle on active owner -> closes cleanly.
+    let mut f = Fixture::with_key(0, udp_v4_key());
+    let t0 = f.t0;
+    f.promote_via_fabric_hit_and_restore(t0);
+    let id = f.row.session_id;
+    let window = f.window_ns();
+    f.rounds(t0, t0 + window + 10 * SEC);
+    assert_eq!(
+        (f.ha_closes(), f.rt_flow_closes(id)),
+        (0, 0),
+        "no Close inside window + restore-fence hold"
+    );
+    let horizon = f.idle_close_horizon();
+    f.rounds(t0 + window + 10 * SEC, horizon);
+    let (ha, rt) = (f.ha_closes(), f.rt_flow_closes(id));
+    assert!(
+        (1..=WORKERS).contains(&ha),
+        "#19065 positive twin: active owner idle fabric-promoted copy must emit HA Close (got {ha})"
+    );
+    assert!(
+        (1..=WORKERS).contains(&rt),
+        "#19065 positive twin: active owner idle fabric-promoted copy must emit RT_FLOW Close (got {rt})"
+    );
+    assert!(!f.shared_present(), "shared row retired on active owner");
+    for w in 0..WORKERS {
+        assert!(!f.has_row(w), "worker {w}'s copy retired on active owner");
+    }
+
+    // Part B: live service on active owner -> #19063 restore fence keeps it alive.
+    let mut live = Fixture::with_key(0, udp_v4_key());
+    let lt0 = live.t0;
+    live.promote_via_fabric_hit_and_restore(lt0);
+    let end = lt0 + 3 * live.window_ns();
+    live.serve_without_close(1, false, lt0, end, "#19065 active owner live fabric-promoted");
+    assert!(live.shared_present());
+    for w in 0..WORKERS {
+        assert!(live.has_row(w), "worker {w} survives while active owner serves");
+    }
+}
+
+/// #19065 failback twin: a fabric-promoted restored copy held while RG 1 was
+/// on the peer self-heals ONCE when RG 1 fails back (epoch bumped) before
+/// RefreshOwnerRGS lands, then expires cleanly after one idle window on the
+/// same epoch.
+#[test]
+fn held_fabric_promoted_copy_self_heals_on_rg_failback_then_ages_19065() {
+    let mut f = Fixture::with_key(0, udp_v4_key());
+    let t0 = f.t0;
+    f.promote_via_fabric_hit_and_restore(t0);
+    let id = f.row.session_id;
+    let window = f.window_ns();
+
+    // Hold on standby after RG 1 moves away.
+    let hold_at = t0 + window + 5 * SEC;
+    let mut now = t0;
+    while now < hold_at {
+        now += SEC;
+        let ha = ha_rg1_moved_away(now);
+        f.round_with_ha(now, &ha);
+    }
+    assert_eq!((f.ha_closes(), f.rt_flow_closes(id)), (0, 0));
+    for w in 0..WORKERS {
+        assert!(f.has_row(w), "FIXTURE: worker {w} held on standby");
+        assert!(
+            f.workers[w].table.first_held_ns_for(&f.row.key).is_some(),
+            "FIXTURE: worker {w} armed first_held_ns"
+        );
+    }
+
+    // RG 1 fails back (epoch bumped to 1) without RefreshOwnerRGS: held copies
+    // self-heal once when their held horizon tick fires.
+    f.rg_epochs[1].store(1, std::sync::atomic::Ordering::Relaxed);
+    let failback_at = hold_at + 256 * SEC;
+    f.round(failback_at);
+    assert_eq!(
+        (f.ha_closes(), f.rt_flow_closes(id)),
+        (0, 0),
+        "#19065 failback: self-heal must keep held copy alive on RG failback"
+    );
+    for w in 0..WORKERS {
+        assert!(f.has_row(w), "worker {w} survived failback via SelfHeal");
+        assert_eq!(
+            f.workers[w].table.cumulative_pop_stats().healed_on_promote,
+            1,
+            "worker {w} self-healed once on failback"
+        );
+    }
+
+    // With no traffic after failback on the same epoch, it expires cleanly.
+    let end = failback_at + 2 * window + 30 * SEC;
+    f.rounds(failback_at, end);
+    let (ha, rt) = (f.ha_closes(), f.rt_flow_closes(id));
+    assert!((1..=WORKERS).contains(&ha), "idle post-failback copy emits HA Close: {ha}");
+    assert!((1..=WORKERS).contains(&rt), "idle post-failback copy emits RT_FLOW Close: {rt}");
+    assert!(!f.shared_present());
+}

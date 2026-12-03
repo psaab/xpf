@@ -385,6 +385,7 @@ impl SessionTable {
                     // halves (it `continue`s before this point), so the probe is
                     // redundant there regardless.
                     let mut companion_eligible = true;
+                    let mut emit_expiry_close = true;
                     if let Some(ha) = ha {
                         match self.standby_gate_decision(
                             ha,
@@ -474,6 +475,13 @@ impl SessionTable {
                                 // ceiling) — the companion probe must NOT keep
                                 // this entry alive past the ceiling.
                                 companion_eligible = false;
+                                // #19065: a non-forwarding node reaping a held
+                                // standby entry at its stale ceiling (e.g. a
+                                // `SharedPromote` or pre-demote local copy
+                                // whose RG moved to the peer) has no Close
+                                // authority for the RG — reap locally without
+                                // emitting HA or RT_FLOW Close deltas.
+                                emit_expiry_close = false;
                                 // fall through to remove_entry below
                             }
                             StandbyGateDecision::AgedOwnerRgZeroActiveNode => {
@@ -686,7 +694,11 @@ impl SessionTable {
                         // #13974: a MissingNeighborSeed is local-only for HA,
                         // but must produce the close delta consumed by RT_FLOW
                         // and flow export. Fabric punt and TUN origins stay silent.
-                        let overflow_close = if !metadata.is_reverse
+                        // #19065: `ReapStaleSynced` clears `emit_expiry_close`
+                        // so a non-forwarding node never emits HA or RT_FLOW
+                        // Close deltas when reclaiming a held standby entry.
+                        let overflow_close = if emit_expiry_close
+                            && !metadata.is_reverse
                             && !removed.origin.is_peer_synced()
                             && !removed.origin.is_local_tun_origin()
                             && removed.origin != crate::session::SessionOrigin::FabricPuntSeed
@@ -1439,9 +1451,16 @@ impl SessionTable {
         first_held_ns: u64,
         seen_rg_epoch: u32,
     ) -> StandbyGateDecision {
+        let is_shared_promote = origin == SessionOrigin::SharedPromote;
         // Fabric-ingress sessions age normally — they are not held
-        // standby state (matches the existing fabric-skip convention).
-        if fabric_ingress {
+        // standby state (matches the existing fabric-skip convention),
+        // EXCEPT `SharedPromote` copies (#19065): a fabric hit on a
+        // peer-synced session stamps `fabric_ingress = true` alongside
+        // `SharedPromote` (`promote.rs`), and an expiring `SharedPromote`
+        // row emits HA and RT_FLOW Close deltas. Bypassing the standby
+        // hold for it on a non-forwarding node lets the old owner Close
+        // a session the new owner still serves.
+        if fabric_ingress && !is_shared_promote {
             return StandbyGateDecision::Age;
         }
         // #10888/#16218: an opening import has only its original opening
@@ -1470,22 +1489,32 @@ impl SessionTable {
         let forwards_here = (ha.forwards_rg)(owner_rg_id);
         let current_epoch = (ha.epoch_of)(owner_rg_id);
 
-        // (1) SELF-HEAL edge: peer-synced, this node now forwards the RG,
-        //     but the recorded epoch predates the activation. Fire once;
+        // (1) SELF-HEAL edge: peer-synced (or a `SharedPromote` copy that was
+        //     actually held while off-RG, #19065), this node now forwards the
+        //     RG, but the recorded epoch predates the activation. Fire once;
         //     the re-stamp + epoch record make the next pass AGE-eligible.
-        if peer_synced && forwards_here && current_epoch != seen_rg_epoch {
+        //     Unheld `SharedPromote` copies (`first_held_ns == 0`) do NOT
+        //     self-heal on initial activation so idle restored copies still
+        //     age after one window (+ #19063 restore fence).
+        if (peer_synced || (is_shared_promote && first_held_ns != 0))
+            && forwards_here
+            && current_epoch != seen_rg_epoch
+        {
             return StandbyGateDecision::SelfHeal {
                 new_epoch: current_epoch,
             };
         }
 
         // (2) HOLD: this node does not forward the session, and it is
-        //     peer-synced OR this node forwards something (the "real
-        //     cluster node" guard — a standalone node forwards nothing and
-        //     holds nothing). Reverse-flow synced entries are held too;
-        //     they back the same flow as their forward partner and must
-        //     survive to failover identically.
-        if !forwards_here && (peer_synced || ha.node_active) {
+        //     peer-synced, `SharedPromote` (#19065: synced-derived, only
+        //     exists in an HA cluster — never standalone, so a whole-node
+        //     standby holds it instead of aging and emitting a live Close),
+        //     OR this node forwards something (the "real cluster node"
+        //     guard — a standalone node forwards nothing and holds
+        //     nothing). Reverse-flow synced entries are held too; they back
+        //     the same flow as their forward partner and must survive to
+        //     failover identically.
+        if !forwards_here && (peer_synced || is_shared_promote || ha.node_active) {
             // owner_rg_id <= 0 active/active residual: a node-level
             // standby entry (owner_rg_id == 0) on a node that IS active
             // for some other RG is AGED (node_active true ⇒ forwards_here

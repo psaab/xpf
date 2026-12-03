@@ -2222,11 +2222,18 @@ every idle entry ages, exactly as before):
   being self-healed a second time. Rows still within their window, the
   standby, and local rows are untouched.
 - **HOLD** — this node does NOT forward the entry (standby / demotion
-  window) and it is peer-synced or this node forwards something
-  (`peer_synced || node_active`, the "in a cluster" guard that excludes a
-  standalone node). Held unless held past the stale-synced ceiling.
-- **AGE** — normal removal: active-node-owned, standalone, fabric-ingress,
-  or a held entry past the ceiling.
+  window) and it is peer-synced, `SharedPromote` (#19065: synced-derived,
+  cluster-only, including fabric-promoted `fabric_ingress = true` copies so
+  off-RG restored copies never bypass HOLD on split-RG or whole-node standby),
+  or this node forwards something (`peer_synced || is_shared_promote || node_active`,
+  the "in a cluster" guard that excludes a standalone node). Held unless held
+  past the stale-synced ceiling. `ReapStaleSynced` reaps locally without
+  emitting HA or RT_FLOW Close deltas (#19065). A held `SharedPromote` copy
+  (`first_held_ns != 0`) self-heals once if its RG fails back before
+  `RefreshOwnerRGS` lands; an unheld `SharedPromote` copy (`first_held_ns == 0`)
+  never self-heals on initial activation.
+- **AGE** — normal removal: active-node-owned, standalone, non-`SharedPromote`
+  fabric-ingress, or a held entry past the ceiling (`ReapStaleSynced`, silent).
 
 Held entries are rechecked on the far edge of the timer-wheel window
 (255 seconds), not on each worker tick. Each next recheck is aligned to
@@ -2312,8 +2319,8 @@ other copies AGE one window after the activation re-stamp.
 **The fence** (`SessionTable::promote_fence_step`, expire.rs).
 - **Where it runs:** on an expiring FORWARD `SharedPromote` row, on a node
   that forwards the row's owner RG, after every existing keep-alive arm
-  (#18722 for TCP). Off the RG the standby arms govern (#19065 tracks their
-  fabric-ingress and whole-node-standby bypass).
+  (#18722 for TCP). Off the RG the standby arms govern (#19065 closed their
+  fabric-ingress, whole-node-standby, and stale-ceiling Close bypasses).
 - **Where it does not run: a copy that saw RST or both FINs.** That copy
   observed the terminal event itself, so its Close is the legitimate one.
   It keeps the #10885/#14935 FIXED fuse (RST 2 s, TIME_WAIT) and takes
@@ -2443,7 +2450,10 @@ other copies AGE one window after the activation re-stamp.
     another worker serves A. Timely publication does not prevent it.
   - **#19047** (a parked Close's tuple re-materializes).
   - The same-key/same-id restart collision (above).
-  - Off-RG copies, until #19065.
+  - Off-RG copies are held by the #2120/#19065 standby gate (including
+    fabric-promoted copies and whole-node standby) and emit zero HA or
+    RT_FLOW Closes while this node does not forward the RG (including at the
+    `ReapStaleSynced` ceiling).
 - **RT_FLOW close of an idle restored session.**
   - For a fixed cohort of N restored copies, at most N emit attempts:
     typically 1, because the first non-stale flush fans `DeleteSynced` out
