@@ -786,8 +786,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// after five seconds, so a boot-time netlink failure (a parent NIC still
 	// being renamed after a power cycle) otherwise left the node with no
 	// cluster heartbeat and no session-sync transport until an operator
-	// happened to commit. It also covers the deferred (OnXSKBound) overlays,
-	// which are created after the apply has returned and so cannot report
+	// happened to commit. It also covers the post-XSK-bind (OnXSKBound)
+	// reconcile, which runs after the apply has returned and so cannot report
 	// failure to the commit at all. The gate is one netlink name lookup per
 	// configured fab device, so it costs nothing on a healthy node and nothing
 	// at all on a config with no fabric interfaces.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -47,11 +46,10 @@ var fabricIPVLANRetryDelay = time.Second
 // and no session-sync transport, having reported (before this change) a
 // successful commit.
 //
-// It also covers the post-bind re-ensure: with the userspace dataplane active,
-// the OnXSKBound callback re-ensures the fabric overlays after the XSK bind,
-// outside any apply, so a failure there cannot reach a commit result. (The
-// overlays themselves are created in the apply; the deferral to OnXSKBound was
-// disabled in dcc59c67df, #17343.)
+// It also covers the post-bind reconcile: with the userspace dataplane active,
+// the OnXSKBound callback reconciles the active config's fabric overlays after
+// the XSK bind, outside any apply, so a failure there cannot reach a commit
+// result (#17343/#19150).
 //
 // Always-on and mode-agnostic, mirroring the two sibling loops: it re-reads the
 // active config each tick rather than capturing one at start, so a fabric
@@ -90,28 +88,15 @@ func (d *Daemon) fabricIPVLANReassertLoop(ctx context.Context) {
 // rather than restarting a working overlay. The gate answers "is there a
 // usable fab device at all" — usable now includes carrying the fabric
 // address.
-func (d *Daemon) missingFabricOverlays(cfg *config.Config) []deferredIPVLAN {
-	var out []deferredIPVLAN
-	config.RangeInterfaces(cfg, func(ifName string, ifCfg *config.InterfaceConfig) {
-		if ifCfg.LocalFabricMember == "" || !strings.HasPrefix(ifName, "fab") {
-			return
+func (d *Daemon) missingFabricOverlays(cfg *config.Config) []fabricOverlaySpec {
+	var out []fabricOverlaySpec
+	for _, ov := range configuredFabricOverlays(cfg) {
+		link, err := d.fabricLinkByName(ov.name)
+		if err == nil && link != nil && d.fabricOverlayAddrReady(link, ov.addrs) {
+			continue // present, up, and carrying its configured addresses
 		}
-		fabLinux := config.LinuxIfName(ifName)
-		var addrs []string
-		if unit, ok := config.LookupUnit(ifCfg, 0); ok {
-			addrs = unit.Addresses
-		}
-		link, err := d.fabricLinkByName(fabLinux)
-		if err == nil && link != nil && d.fabricOverlayAddrReady(link, addrs) {
-			return // present, up, and carrying its configured addresses
-		}
-		out = append(out, deferredIPVLAN{
-			parent: config.LinuxIfName(ifCfg.LocalFabricMember),
-			name:   fabLinux,
-			addrs:  addrs,
-			mtu:    ifCfg.MTU,
-		})
-	})
+		out = append(out, ov)
+	}
 	return out
 }
 
@@ -141,23 +126,22 @@ func (d *Daemon) fabricOverlayAddrReady(link netlink.Link, addrs []string) bool 
 // exits -- and the stale-overlay sweep inside `applyInterfaces` runs on the
 // next interface apply, i.e. the next COMMIT.
 //
-// So a fabric IPVLAN recreated by the deferred `OnXSKBound` closure after a
-// later apply dropped it persisted for the daemon's lifetime and past it,
-// healable only by an operator action. That is HA-relevant: it carries the
-// fabric / session-sync address, possibly on a parent the config no longer
-// designates.
+// Historically a fabric IPVLAN recreated by the deferred `OnXSKBound` closure
+// after a later apply dropped it persisted for the daemon's lifetime and past
+// it, healable only by an operator action. #19150 retired that stale-list
+// capture and serialized the post-bind reconcile on applySem; this reaper
+// remains the persistent recovery owner for any stale fabric IPVLAN left on
+// the host (carrying the fabric / session-sync address, possibly on a parent
+// the config no longer designates).
 //
 // #6791 designated this loop the persistent recovery owner; it owned only the
 // create half. This is the other half, and it re-reads the active config every
 // 30 s, which is exactly the information needed.
 func (d *Daemon) staleFabricOverlays(cfg *config.Config) []netlink.Link {
 	configured := make(map[string]bool)
-	config.RangeInterfaces(cfg, func(ifName string, ifCfg *config.InterfaceConfig) {
-		if ifCfg.LocalFabricMember == "" || !strings.HasPrefix(ifName, "fab") {
-			return
-		}
-		configured[config.LinuxIfName(ifName)] = true
-	})
+	for _, ov := range configuredFabricOverlays(cfg) {
+		configured[ov.name] = true
+	}
 	var out []netlink.Link
 	for _, name := range fabricOverlayNames() {
 		if configured[name] {
@@ -237,17 +221,11 @@ func (d *Daemon) reassertFabricIPVLANOnce(ctx context.Context) {
 
 	// Reap AFTER the ensure, in the same pass and under the same semaphore.
 	//
-	// Ordering matters for the race the issue warns about. `OnXSKBound` runs on
-	// its own goroutine and can be creating an overlay concurrently, so a reap
-	// can in principle delete a link that path is mid-way through building. The
-	// ordering does not prevent that -- nothing can, without joining a
-	// goroutine nobody joins -- but it makes the outcome CONVERGENT rather than
-	// oscillating: the set is re-derived from the current config on every pass,
-	// so a configured overlay deleted by a racing reap is recreated by the next
-	// ensure 30 s later, and a stale one recreated by a racing closure is reaped
-	// by the next pass. The closure fires ONCE per manager lifetime
-	// (`xskBoundNotified`), so the race window is the startup one and does not
-	// recur.
+	// Ordering keeps the pass CONVERGENT rather than oscillating even if an
+	// out-of-band creator races: the desired set is re-derived from the active
+	// config on every pass under applySem (#19150 also serializes OnXSKBound
+	// on applySem and re-reads the active config), so any stale overlay is
+	// reaped on the next pass rather than lingering.
 	for _, link := range d.staleFabricOverlays(cfg) {
 		name := ""
 		if link.Attrs() != nil {

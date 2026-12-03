@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,24 +15,57 @@ import (
 	"github.com/psaab/xpf/pkg/routing"
 )
 
-// deferredIPVLAN names one fabric overlay to (re)create: the physical parent,
-// the fab* device name, the addresses it carries, and the configured MTU that
-// must be reconciled after userspace XSK binding.
-type deferredIPVLAN struct {
+// fabricOverlaySpec names one configured fabric IPVLAN overlay: the physical
+// parent, the fab* device name, the addresses it carries, and the configured
+// MTU to reconcile.
+type fabricOverlaySpec struct {
 	parent string
 	name   string
 	addrs  []string
 	mtu    int
 }
 
-// applyFabricIPVLAN creates the fabric-member IPVLAN overlays (fab0/fab1) for
-// cluster heartbeat + VRRP, and cleans up stale fabric IPVLAN overlays not in
-// the current config. Before the userspace dataplane's XSK bind it first
-// removes an existing overlay (an existing IPVLAN broke zero-copy bind, #128),
-// then re-creates it IN THIS APPLY; a creation failure is joined into the
-// commit. OnXSKBound re-ensures it after the bind. The creation was deferred
-// to OnXSKBound until dcc59c67df disabled that (#17343). Extracted
-// verbatim from applyConfigLocked (#4407); runs in the same slot, after the
+// configuredFabricOverlays extracts the configured fabric IPVLAN overlays
+// (fab* interfaces with a LocalFabricMember) from cfg, sorted by Linux
+// interface name for deterministic reconciliation.
+func configuredFabricOverlays(cfg *config.Config) []fabricOverlaySpec {
+	var out []fabricOverlaySpec
+	config.RangeInterfaces(cfg, func(ifName string, ifCfg *config.InterfaceConfig) {
+		if ifCfg.LocalFabricMember == "" || !strings.HasPrefix(ifName, "fab") {
+			return
+		}
+		var addrs []string
+		if unit, ok := config.LookupUnit(ifCfg, 0); ok {
+			addrs = unit.Addresses
+		}
+		out = append(out, fabricOverlaySpec{
+			parent: config.LinuxIfName(ifCfg.LocalFabricMember),
+			name:   config.LinuxIfName(ifName),
+			addrs:  addrs,
+			mtu:    ifCfg.MTU,
+		})
+	})
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].name < out[j].name
+	})
+	return out
+}
+
+// applyFabricIPVLAN creates/reconciles the fabric-member IPVLAN overlays
+// (fab0/fab1) for cluster heartbeat + VRRP in this apply, and cleans up stale
+// fabric IPVLAN overlays not in the current config. A creation or
+// reconciliation failure is joined into the commit (#6791/#17343).
+//
+// With the userspace dataplane active and the XSK bind not yet notified, it
+// does not delete an existing configured overlay before reconciling it (#19150:
+// the pre-bind deferral was disabled in dcc59c67df, so deleting before
+// immediately recreating only caused a first-apply link flap). Instead it
+// registers a single post-XSK-bind reconcile callback (OnXSKBound) that
+// re-reads the active config from the store rather than capturing a stale
+// slice from this apply (#8372/#19150), ensuring configured overlays and their
+// #9813 vrf-mgmt bind after XSK binding completes.
+//
+// Extracted from applyConfigLocked (#4407); runs in the same slot, after the
 // interface-creation reconcile and before the RETH-MAC pre-check.
 func (d *Daemon) applyFabricIPVLAN(cfg *config.Config) error {
 	// #6791: accumulates the overlays whose creation is genuinely terminal —
@@ -43,52 +77,11 @@ func (d *Daemon) applyFabricIPVLAN(cfg *config.Config) error {
 	// The physical member (ge-0-0-0) keeps its name; fab0 is IPVLAN L2
 	// on top for IP addressing. BPF attaches to the parent.
 	// Track which overlays are configured so stale ones can be cleaned up (#128).
-	//
-	// With the userspace dataplane active and the XSK bind not yet notified,
-	// an existing overlay is removed and then re-created IN THIS APPLY
-	// (#17343). The removal was meant to let the fabric parent bind XSK in
-	// zerocopy (the kernel refuses zerocopy with an upper device such as an
-	// IPVLAN; copy mode is ~3 Gbps), with creation deferred until after the
-	// bind. dcc59c67df disabled that deferral because it broke forwarding, so
-	// creation falls through to fabricEnsureFn below and its failure is
-	// joined into the commit. The OnXSKBound callback re-ensures these
-	// overlays after the bind.
-	activeFabricOverlays := make(map[string]bool)
-	var deferredOverlays []deferredIPVLAN
-	bindingCtrl, isUserspaceDP := d.dataplane().(userspaceXSKBindingController)
-	for ifName, ifCfg := range cfg.Interfaces.Interfaces {
-		if ifCfg == nil || ifCfg.LocalFabricMember == "" || !strings.HasPrefix(ifName, "fab") {
-			continue
-		}
-		parentLinux := config.LinuxIfName(ifCfg.LocalFabricMember)
-		fabLinux := config.LinuxIfName(ifName)
-		activeFabricOverlays[fabLinux] = true
-		var addrs []string
-		if unit, ok := ifCfg.Units[0]; ok {
-			addrs = unit.Addresses
-		}
-		// Before the first XSK bind: remove any existing IPVLAN, then fall
-		// through to create it now (see the function comment; #17343). Once
-		// the bind is notified, the guard skips the removal and the overlay
-		// is only reconciled.
-		if isUserspaceDP {
-			if bindingCtrl != nil && !bindingCtrl.XSKBoundNotified() {
-				// First applyConfig: remove the stale IPVLAN; it is
-				// re-created below in this apply.
-				if link, err := netlink.LinkByName(fabLinux); err == nil {
-					_ = d.deleteFabricOverlay(link, "pre-XSK-bind reset, re-created in this apply")
-				}
-				deferredOverlays = append(deferredOverlays, deferredIPVLAN{
-					parent: parentLinux, name: fabLinux, addrs: addrs, mtu: ifCfg.MTU,
-				})
-				slog.Info("creating fabric IPVLAN before the XSK bind; it is re-ensured after the bind",
-					"parent", parentLinux, "name", fabLinux, "mtu", fabricMTU10216(ifCfg.MTU))
-				// No `continue`: deferring creation broke forwarding
-				// (dcc59c67df), so it is created below in this apply.
-			}
-			// XSK already bound — fall through to reconcile.
-		}
-		if err := fabricEnsureFn(parentLinux, fabLinux, addrs, ifCfg.MTU); err != nil {
+	overlays := configuredFabricOverlays(cfg)
+	activeFabricOverlays := make(map[string]bool, len(overlays))
+	for _, ov := range overlays {
+		activeFabricOverlays[ov.name] = true
+		if err := fabricEnsureFn(ov.parent, ov.name, ov.addrs, ov.mtu); err != nil {
 			// Fabric overlay is critical for cluster heartbeat and VRRP.
 			// Retry up to 5 times with 1s delay — the parent interface
 			// might not be ready yet after a power cycle.
@@ -96,29 +89,33 @@ func (d *Daemon) applyFabricIPVLAN(cfg *config.Config) error {
 			for retry := 0; retry < 5; retry++ {
 				time.Sleep(fabricIPVLANRetryDelay)
 				slog.Info("retrying fabric IPVLAN creation/reconciliation",
-					"parent", parentLinux, "name", fabLinux,
-					"mtu", fabricMTU10216(ifCfg.MTU), "attempt", retry+2)
-				retryErr = fabricEnsureFn(parentLinux, fabLinux, addrs, ifCfg.MTU)
+					"parent", ov.parent, "name", ov.name,
+					"mtu", fabricMTU10216(ov.mtu), "attempt", retry+2)
+				retryErr = fabricEnsureFn(ov.parent, ov.name, ov.addrs, ov.mtu)
 				if retryErr == nil {
 					break
 				}
 			}
 			if retryErr != nil {
 				slog.Error("CRITICAL: fabric IPVLAN creation/reconciliation failed after retries — cluster heartbeat will not work",
-					"parent", parentLinux, "name", fabLinux,
-					"mtu", fabricMTU10216(ifCfg.MTU), "err", retryErr)
+					"parent", ov.parent, "name", ov.name,
+					"mtu", fabricMTU10216(ov.mtu), "err", retryErr)
 				// #6791/#10216: do not acknowledge a fabric whose overlay
 				// or configured MTU has no usable writer.
 				fabricErrs = append(fabricErrs, fmt.Errorf(
-					"fabric IPVLAN %s on %s: %w", fabLinux, parentLinux, retryErr))
+					"fabric IPVLAN %s on %s: %w", ov.name, ov.parent, retryErr))
 			}
 			continue
 		}
 	}
-	// Register the post-bind re-ensure (OnXSKBound) on the userspace manager.
-	// The overlays were already created above, in this apply (#17343).
-	if len(deferredOverlays) > 0 && bindingCtrl != nil {
-		bindingCtrl.SetOnXSKBound(func() { d.createDeferredFabricOverlays(deferredOverlays) })
+	// Register a single post-bind reconcile (OnXSKBound) on the userspace
+	// manager when the bind has not yet been notified. The callback re-reads
+	// the active config from d.store instead of capturing this apply's list
+	// (#19150), and preserves the #9813 vrf-mgmt bind.
+	if len(overlays) > 0 {
+		if bindingCtrl, ok := d.dataplane().(userspaceXSKBindingController); ok && bindingCtrl != nil && !bindingCtrl.XSKBoundNotified() {
+			bindingCtrl.SetOnXSKBound(func() { d.reconcileFabricOverlaysAfterXSKBind() })
+		}
 	}
 	// Clean up stale fabric IPVLAN overlays not in current config (#128).
 	// Enumerated via the #8372 single source (#17224).
@@ -134,9 +131,10 @@ func (d *Daemon) applyFabricIPVLAN(cfg *config.Config) error {
 	}
 	// Every overlay above was created (or failed) in this apply, and a failure
 	// is joined into the commit here, including the pre-XSK-bind ones (#17343).
-	// The OnXSKBound callback re-ensures those after the bind, outside the
-	// apply; fabricIPVLANReassertLoop (#6791) is the retry owner for a failure
-	// there and for a transient failure outlasting the in-apply retries.
+	// The OnXSKBound callback re-reconciles the active config after the bind,
+	// outside the apply; fabricIPVLANReassertLoop (#6791) is the retry owner
+	// for a failure there and for a transient failure outlasting the in-apply
+	// retries.
 	return errors.Join(fabricErrs...)
 }
 

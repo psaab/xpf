@@ -9,6 +9,7 @@ pkg/daemon/daemon_proxyarp_test.go	netlink	private-net+mount	package-TestMain:te
 pkg/daemon/daemon_rpm_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/dhcp_vrf_backstop_12127_test.go	netlink+nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/direct_vip_kernel_18573_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
+pkg/daemon/fabric_ipvlan_post_bind_19150_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/fabric_overlay_vrf_9813_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/host_inbound_ingress_9637_test.go	ip	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/host_inbound_lifeline_ingress_deny_12229_test.go	nft+ip	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run

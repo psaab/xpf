@@ -4275,12 +4275,15 @@ never lock an operator out of a remote box it manages.
   standalone and cluster nodes, so a netlink failure outlasting those five seconds
   (a parent NIC still being renamed after a power cycle) left the fabric absent
   until an operator happened to commit. It also covers the post-bind
-  re-ensure. With the userspace dataplane active, `applyFabricIPVLAN` removes
-  an existing overlay before the first XSK bind and re-creates it IN THE SAME
-  APPLY, so that failure does reach the commit. The deferral to `OnXSKBound` was
-  disabled in dcc59c67df because it broke forwarding (#17343). The `OnXSKBound`
-  callback then re-ensures the overlays after the bind, outside any apply, where
-  only this loop can retry a failure. Started
+  reconcile. With the userspace dataplane active, `applyFabricIPVLAN` reconciles
+  each configured overlay in place IN THE SAME APPLY with no pre-bind delete
+  (#19150 retired the pre-bind delete and `deferredIPVLAN` capture; the deferral
+  to `OnXSKBound` had already been disabled in dcc59c67df, #17343), so a
+  creation/reconcile failure reaches the commit without a first-apply link flap.
+  The `OnXSKBound` callback (`reconcileFabricOverlaysAfterXSKBind`) then
+  acquires `applySem` under the background-apply fence, re-reads `ActiveConfig()`,
+  reconciles the currently configured overlays, and binds each into `vrf-mgmt`,
+  outside any apply, where only this loop can retry a failure. Started
   unconditionally in `Run` alongside `proxyARPReassertLoop` /
   `raDeadSenderReassertLoop`, it takes `applySem` BEFORE reading `ActiveConfig`
   (#4001) and re-checks its gate inside the semaphore; the gate is one netlink name
@@ -4292,22 +4295,26 @@ never lock an operator out of a remote box it manages.
   failure with a healthy-path control; the `applyTailReconciles` commit-join WIRING
   proof; gate quiet-when-up-with-address / fires-when-down /
   fires-when-address-absent; the re-assert re-creates; and a
-  loop-START cell asserting `Run` launches it unconditionally).
+  loop-START cell asserting `Run` launches it unconditionally), plus
+  `fabric_ipvlan_inapply_17343_test.go` and
+  `fabric_ipvlan_post_bind_19150_test.go`.
 
   **Fabric overlay management-VRF membership (#9813).** A fabric overlay carries
   the session-sync address, and session sync binds its sockets to `vrf-mgmt`, so
   the overlay must be a member of that VRF. Only the apply bound it: step 0b
   before networkd, and the authoritative step-2.7 re-bind after it. Two paths
-  create an overlay outside an apply, and neither sets a master: the re-assert
-  loop above and the deferred `OnXSKBound` callback. An overlay can also lose its
+  reconcile an overlay outside an apply, and `ensureFabricIPVLAN` sets no master:
+  the re-assert loop above and the post-XSK-bind `OnXSKBound` callback
+  (`reconcileFabricOverlaysAfterXSKBind`, #19150). An overlay can also lose its
   master without being re-created, for example through an out-of-band
   `ip link set nomaster`. Session sync over that fabric then stayed down until the
   next apply of any kind.
   - After its ensure step, the re-assert pass binds every configured overlay that
     the last apply published in the management-VRF set but whose master is not
     `vrf-mgmt`. Its cheap gate counts such an overlay too.
-  - `createDeferredFabricOverlays`, the `OnXSKBound` callback, binds each overlay
-    it creates.
+  - `reconcileFabricOverlaysAfterXSKBind`, the `OnXSKBound` callback, acquires
+    `applySem` under the background-apply fence, re-reads `ActiveConfig()`,
+    reconciles each configured overlay, and binds each into `vrf-mgmt`.
   - Nothing is bound when the last apply did not manage `vrf-mgmt`.
   - Tests: `fabric_overlay_vrf_9813_test.go`. It includes a kernel cell that runs
     in a private netns (`unshare -rn`) and skips without `CAP_NET_ADMIN`.

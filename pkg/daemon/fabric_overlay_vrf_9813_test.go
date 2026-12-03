@@ -140,15 +140,15 @@ func TestDeferredFabricOverlayIsBoundWhenCreated_9813(t *testing.T) {
 		return nil
 	})
 
-	d.createDeferredFabricOverlays([]deferredIPVLAN{{parent: "ge-0-0-0", name: "fab0", addrs: []string{"10.99.0.1/24"}}})
+	d.reconcileFabricOverlaysAfterXSKBind()
 
 	if got := ops.bound(); len(got) != 1 || got[0] != "fab0->vrf-mgmt" {
-		t.Fatalf("#9813: the deferred OnXSKBound creation made %v binds, want [fab0->vrf-mgmt]. It can "+
-			"run after the apply's step-2.7 re-bind, so the overlay it creates would stay outside vrf-mgmt", got)
+		t.Fatalf("#9813: the post-XSK-bind reconcile made %v binds, want [fab0->vrf-mgmt]. It can "+
+			"run after the apply's step-2.7 re-bind, so the overlay it reconciles would stay outside vrf-mgmt", got)
 	}
 }
 
-// applyFabricIPVLAN's OnXSKBound callback must be the binding creator.
+// applyFabricIPVLAN's OnXSKBound callback must be the binding reconciler.
 func TestApplyFabricIPVLANDefersThroughTheBindingCreator_9813(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "daemon_apply_interfaces.go", nil, 0)
@@ -167,7 +167,7 @@ func TestApplyFabricIPVLANDefersThroughTheBindingCreator_9813(t *testing.T) {
 		}
 		ast.Inspect(call.Args[0], func(m ast.Node) bool {
 			if c, ok := m.(*ast.CallExpr); ok {
-				if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "createDeferredFabricOverlays" {
+				if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "reconcileFabricOverlaysAfterXSKBind" {
 					found = true
 				}
 			}
@@ -176,8 +176,8 @@ func TestApplyFabricIPVLANDefersThroughTheBindingCreator_9813(t *testing.T) {
 		return true
 	})
 	if !found {
-		t.Errorf("#9813: applyFabricIPVLAN's OnXSKBound callback does not call createDeferredFabricOverlays, " +
-			"so a deferred overlay is created without its management-VRF bind")
+		t.Errorf("#9813: applyFabricIPVLAN's OnXSKBound callback does not call reconcileFabricOverlaysAfterXSKBind, " +
+			"so a post-bind overlay reconcile would run without its management-VRF bind")
 	}
 }
 

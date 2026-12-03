@@ -27,6 +27,9 @@ import (
 // TestBareCrossSpelledMemberEnslavesVLANChildrenInKernel10174, and the
 // DHCP probe subtests under the three 12127 parents).
 var daemonKernelCells16470 = []string{
+	// #19150: pre-XSK-bind apply preserves an existing configured fab0
+	// overlay in place (same kernel ifindex, zero delete-then-recreate flap).
+	"TestApplyFabricIPVLANNoPreBindDeleteInKernel_19150",
 	"TestBackupRouterFollowsGatewayMoveOnKernel12583",
 	"TestBackupRouterLeavesNonManagementLinkOnKernel12583",
 	"TestBackupRouterRemovedOnKernel14972",

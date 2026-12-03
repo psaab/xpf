@@ -98,8 +98,9 @@ func (m *Manager) resolveCtrlEnableLocked(status *ProcessStatus, ctrl *userspace
 		}
 		m.ensureCtrlEnablePrewarmLocked(!allBindingsBound)
 		// Fire OnXSKBound callback once when all bindings are bound.
-		// This lets the daemon create fabric IPVLAN overlays after XSK
-		// has bound in zerocopy mode on the parent interface.
+		// This lets the daemon reconcile configured fabric IPVLAN overlays
+		// and their vrf-mgmt bind from the active config after XSK binding
+		// completes (#19150).
 		if allBindingsBound && !m.xskBoundNotified && m.OnXSKBound != nil {
 			m.xskBoundNotified = true
 			go m.OnXSKBound()

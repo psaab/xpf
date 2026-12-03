@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"log/slog"
-	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/routing"
@@ -14,10 +13,10 @@ import (
 // that VRF. Only the apply path bound it: step 0b before networkd, and the
 // authoritative re-bind at step 2.7 after it. An overlay created outside an
 // apply stayed outside vrf-mgmt, and session sync over that fabric stayed down
-// until the next apply of any kind. Two paths create one outside an apply: the
-// #6791 re-assert loop and the deferred OnXSKBound closure. An overlay can also
-// lose its master without being re-created, for example through an
-// out-of-band `ip link set nomaster`.
+// until the next apply of any kind. Two paths reconcile one outside an apply:
+// the #6791 re-assert loop and the post-XSK-bind OnXSKBound reconcile (#19150).
+// An overlay can also lose its master without being re-created, for example
+// through an out-of-band `ip link set nomaster`.
 
 // mgmtVRFDeviceName is the management VRF's kernel device, named the way
 // routing.BindInterfaceToVRF names it.
@@ -72,14 +71,11 @@ func (d *Daemon) bindFabricOverlayToMgmtVRF(name string) (bool, error) {
 // the VRF device.
 func (d *Daemon) fabricOverlaysOutsideMgmtVRF(cfg *config.Config) []string {
 	var out []string
-	config.RangeInterfaces(cfg, func(ifName string, ifCfg *config.InterfaceConfig) {
-		if ifCfg.LocalFabricMember == "" || !strings.HasPrefix(ifName, "fab") {
-			return
+	for _, ov := range configuredFabricOverlays(cfg) {
+		if d.fabricOverlayOutsideMgmtVRF(ov.name) {
+			out = append(out, ov.name)
 		}
-		if name := config.LinuxIfName(ifName); d.fabricOverlayOutsideMgmtVRF(name) {
-			out = append(out, name)
-		}
-	})
+	}
 	return out
 }
 
@@ -97,24 +93,51 @@ func (d *Daemon) rebindFabricOverlaysToMgmtVRF(cfg *config.Config) {
 	}
 }
 
-// createDeferredFabricOverlays is the OnXSKBound callback applyFabricIPVLAN
-// registers. It creates the overlays whose creation was deferred past the XSK
-// bind. It can run after the apply's step-2.7 management-VRF re-bind, so it
-// binds each overlay it creates itself (#9813). A bind failure is left to the
-// #6791 re-assert loop, which retries it.
-func (d *Daemon) createDeferredFabricOverlays(overlays []deferredIPVLAN) {
-	for _, ov := range overlays {
-		slog.Info("XSK bound — creating deferred fabric IPVLAN",
+// reconcileFabricOverlaysAfterXSKBind is the OnXSKBound callback
+// applyFabricIPVLAN registers on the userspace dataplane (#19150). Rather than
+// replaying a slice captured at the first apply (#8372 stale-list class), it
+// serializes on applySem under the construction-time background-apply fence
+// (avoiding any boot race against d.applyCancelContext), honors daemon
+// shutdown/reset, and re-reads the active config from d.store. It can run
+// after the apply's step-2.7 management-VRF re-bind, so it binds each
+// reconciled overlay into vrf-mgmt itself (#9813). Any ensure or bind failure
+// is left to the #6791 re-assert loop, which retries it.
+func (d *Daemon) reconcileFabricOverlaysAfterXSKBind() {
+	if d == nil || d.store == nil || d.isResetting() || d.applyFencedForBackground() {
+		return
+	}
+	ctx := d.backgroundApplyCtx()
+	if ctx.Err() != nil {
+		return
+	}
+	if d.applySem != nil {
+		if err := d.applySem.Acquire(ctx, 1); err != nil {
+			return // background applies fenced (shutdown/abort) — do not reconcile.
+		}
+		defer d.applySem.Release(1)
+	}
+	if d.isResetting() || d.applyFencedForBackground() || ctx.Err() != nil {
+		return
+	}
+	cfg := d.store.ActiveConfig()
+	if cfg == nil {
+		return
+	}
+	for _, ov := range configuredFabricOverlays(cfg) {
+		if d.isResetting() || d.applyFencedForBackground() || ctx.Err() != nil {
+			return
+		}
+		slog.Info("XSK bound — reconciling fabric IPVLAN",
 			"parent", ov.parent, "name", ov.name,
 			"mtu", fabricMTU10216(ov.mtu))
 		if err := fabricEnsureFn(ov.parent, ov.name, ov.addrs, ov.mtu); err != nil {
-			slog.Error("deferred fabric IPVLAN creation/reconciliation failed",
+			slog.Error("post-XSK-bind fabric IPVLAN reconciliation failed",
 				"parent", ov.parent, "name", ov.name,
 				"mtu", fabricMTU10216(ov.mtu), "err", err)
 			continue
 		}
 		if _, err := d.bindFabricOverlayToMgmtVRF(ov.name); err != nil {
-			slog.Warn("deferred fabric IPVLAN management-VRF bind failed; the re-assert loop retries",
+			slog.Warn("post-XSK-bind fabric IPVLAN management-VRF bind failed; the re-assert loop retries",
 				"name", ov.name, "err", err)
 		}
 	}
