@@ -184,7 +184,8 @@ func TestSyncMidFrameReadGraceBounds19120(t *testing.T) {
 		{"exact 4s hits cap", 4 * time.Second, 2 * time.Second},
 		{"short 200ms halved", 200 * time.Millisecond, 100 * time.Millisecond},
 		{"short 60ms halved", 60 * time.Millisecond, 30 * time.Millisecond},
-		{"non-positive falls back to cap", 0, syncMidFrameReadGraceMax},
+		{"non-positive zero falls back to cap", 0, syncMidFrameReadGraceMax},
+		{"negative falls back to cap", -time.Second, syncMidFrameReadGraceMax},
 		{"tiny 1ns stays positive", time.Nanosecond, time.Nanosecond},
 	}
 	for _, tc := range cases {
@@ -198,9 +199,9 @@ func TestSyncMidFrameReadGraceBounds19120(t *testing.T) {
 
 func TestMidFrameReadGraceSurvivesEpochBoundary19120(t *testing.T) {
 	const (
-		readDeadline = 200 * time.Millisecond // midFrameGrace = 100ms
-		leadBefore   = 30 * time.Millisecond
-		lagAfter     = 25 * time.Millisecond
+		readDeadline = 400 * time.Millisecond // midFrameGrace = 200ms
+		leadBefore   = 80 * time.Millisecond
+		lagAfter     = 40 * time.Millisecond
 	)
 
 	var barrierPayload [8]byte
@@ -337,19 +338,19 @@ func TestMidFrameDeadlineArmedOncePerStraddlingFrame19120(t *testing.T) {
 	binary.LittleEndian.PutUint64(barrierPayload[:], 99)
 
 	t.Run("straddling frame arms one shared grace across payload and trailer", func(t *testing.T) {
-		const readDeadline = 200 * time.Millisecond // grace = 100ms
+		const readDeadline = 400 * time.Millisecond // grace = 200ms
 		h := newAuthedRecvHarness19120(t, readDeadline, true)
 		epoch := h.rec.waitNextDeadline(t)
 
 		frame := buildWireFrame19120(h.peer, syncMsgBarrier, barrierPayload[:])
-		sleepUntilOffset19120(epoch.Add(-30 * time.Millisecond))
+		sleepUntilOffset19120(epoch.Add(-80 * time.Millisecond))
 		writeAll19120(t, h.peer.Conn, frame[:syncHeaderSize])
 
 		// Deliver payload and trailer separately after epoch so both reads
 		// observe the mid-frame grace.
-		sleepUntilOffset19120(epoch.Add(15 * time.Millisecond))
+		sleepUntilOffset19120(epoch.Add(40 * time.Millisecond))
 		writeAll19120(t, h.peer.Conn, frame[syncHeaderSize:syncHeaderSize+len(barrierPayload)])
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 		writeAll19120(t, h.peer.Conn, frame[syncHeaderSize+len(barrierPayload):])
 
 		gotType, _ := readPeerFrame19120(t, h.peer, 2*time.Second)
@@ -358,6 +359,43 @@ func TestMidFrameDeadlineArmedOncePerStraddlingFrame19120(t *testing.T) {
 		}
 		// Wait for the next loop iteration to arm the fresh epoch deadline.
 		_ = h.rec.waitNextDeadline(t) // mid-frame grace
+		nextEpoch := h.rec.waitNextDeadline(t)
+		deadlines := h.rec.recordedDeadlines()
+		if len(deadlines) != 3 {
+			t.Fatalf("SetReadDeadline count = %d, want 3 (initial epoch, single shared mid-frame grace, next epoch): %v", len(deadlines), deadlines)
+		}
+		if !deadlines[1].After(epoch) {
+			t.Fatalf("mid-frame deadline %v was not after initial epoch %v", deadlines[1], epoch)
+		}
+		if !nextEpoch.After(deadlines[1]) {
+			t.Fatalf("next epoch %v should advance past mid-frame grace %v on accepted frame", nextEpoch, deadlines[1])
+		}
+	})
+
+	t.Run("partial-header straddle shares one grace across header remainder, payload, and trailer", func(t *testing.T) {
+		const readDeadline = 400 * time.Millisecond // grace = 200ms
+		h := newAuthedRecvHarness19120(t, readDeadline, true)
+		epoch := h.rec.waitNextDeadline(t)
+
+		frame := buildWireFrame19120(h.peer, syncMsgBarrier, barrierPayload[:])
+		// Write the first 6 header bytes immediately so io.ReadFull(hdrBuf)
+		// consumes them well before epoch and blocks until the epoch timeout.
+		writeAll19120(t, h.peer.Conn, frame[:6])
+
+		// After the partial-header timeout arms midFrameDeadlineArmed, deliver
+		// the remaining 6 header bytes, payload, and auth trailer separately.
+		sleepUntilOffset19120(epoch.Add(40 * time.Millisecond))
+		writeAll19120(t, h.peer.Conn, frame[6:syncHeaderSize])
+		time.Sleep(15 * time.Millisecond)
+		writeAll19120(t, h.peer.Conn, frame[syncHeaderSize:syncHeaderSize+len(barrierPayload)])
+		time.Sleep(15 * time.Millisecond)
+		writeAll19120(t, h.peer.Conn, frame[syncHeaderSize+len(barrierPayload):])
+
+		gotType, _ := readPeerFrame19120(t, h.peer, 2*time.Second)
+		if gotType != syncMsgBarrierAck {
+			t.Fatalf("reply type = %d, want syncMsgBarrierAck", gotType)
+		}
+		_ = h.rec.waitNextDeadline(t) // single shared mid-frame grace from partial-header timeout
 		nextEpoch := h.rec.waitNextDeadline(t)
 		deadlines := h.rec.recordedDeadlines()
 		if len(deadlines) != 3 {
@@ -392,7 +430,7 @@ func TestMidFrameDeadlineArmedOncePerStraddlingFrame19120(t *testing.T) {
 }
 
 func TestMidFrameSlowLorisStillTimesOut19120(t *testing.T) {
-	const readDeadline = 100 * time.Millisecond // midFrameGrace = 50ms
+	const readDeadline = 200 * time.Millisecond // midFrameGrace = 100ms
 	var barrierPayload [8]byte
 	binary.LittleEndian.PutUint64(barrierPayload[:], 7)
 
@@ -421,7 +459,7 @@ func TestMidFrameSlowLorisStillTimesOut19120(t *testing.T) {
 		epoch := h.rec.waitNextDeadline(t)
 
 		frame := buildWireFrame19120(h.peer, syncMsgBarrier, barrierPayload[:])
-		sleepUntilOffset19120(epoch.Add(-20 * time.Millisecond))
+		sleepUntilOffset19120(epoch.Add(-50 * time.Millisecond))
 		// Send header + payload, withhold the 40-byte auth trailer forever.
 		writeAll19120(t, h.peer.Conn, frame[:syncHeaderSize+len(barrierPayload)])
 
@@ -433,7 +471,7 @@ func TestMidFrameSlowLorisStillTimesOut19120(t *testing.T) {
 		epoch := h.rec.waitNextDeadline(t)
 
 		frame := buildWireFrame19120(h.peer, syncMsgBarrier, barrierPayload[:])
-		sleepUntilOffset19120(epoch.Add(-20 * time.Millisecond))
+		sleepUntilOffset19120(epoch.Add(-50 * time.Millisecond))
 		// Send only the 12-byte header, withhold payload forever.
 		writeAll19120(t, h.peer.Conn, frame[:syncHeaderSize])
 
@@ -442,7 +480,7 @@ func TestMidFrameSlowLorisStillTimesOut19120(t *testing.T) {
 
 	t.Run("stalled partial header drops cleanly without desyncing", func(t *testing.T) {
 		h := newAuthedRecvHarness19120(t, readDeadline, true)
-		epoch := h.rec.waitNextDeadline(t)
+		_ = h.rec.waitNextDeadline(t)
 
 		// Any heartbeat probe wrongly written after a partial header would
 		// surface here instead of EOF/closed.
@@ -456,8 +494,8 @@ func TestMidFrameSlowLorisStillTimesOut19120(t *testing.T) {
 		}()
 
 		frame := buildWireFrame19120(h.peer, syncMsgBarrier, barrierPayload[:])
-		sleepUntilOffset19120(epoch.Add(-20 * time.Millisecond))
-		// Send only 6 of the 12 header bytes, stall forever.
+		// Write immediately so io.ReadFull(hdrBuf) holds 6 bytes before epoch
+		// expires with no race against an idle heartbeat probe.
 		writeAll19120(t, h.peer.Conn, frame[:6])
 
 		assertTimeoutDrop(t, h, "receive loop: header: read error")
@@ -469,7 +507,7 @@ func TestMidFrameSlowLorisStillTimesOut19120(t *testing.T) {
 }
 
 func TestRejectedStraddlingFramesPreserveEpochDeadline19120(t *testing.T) {
-	const readDeadline = 120 * time.Millisecond // midFrameGrace = 60ms
+	const readDeadline = 200 * time.Millisecond // midFrameGrace = 100ms
 
 	h := newAuthedRecvHarness19120(t, readDeadline, true)
 	h.ss.peerIncarnationState().peerHeartbeatAckEver.Store(true)
@@ -568,6 +606,9 @@ func TestRejectedStraddlingFramesPreserveEpochDeadline19120(t *testing.T) {
 	}
 	if probes.Load() < 1 {
 		t.Fatalf("heartbeat probes sent = %d, want >= 1", probes.Load())
+	}
+	if got := h.ac.diag.framesRead.Load(); got == 0 {
+		t.Fatal("expected at least one rejected straddling frame to be read before teardown")
 	}
 	if h.ss.IsConnected() {
 		t.Fatal("SessionSync remained connected after missed-heartbeat teardown")
