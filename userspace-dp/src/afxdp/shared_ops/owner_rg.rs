@@ -1,5 +1,133 @@
 use super::*;
 
+// #18641: test-only seam in the RG-activation prewarm. It runs once, after
+// `prewarm_reverse_synced_sessions_for_owner_rgs` has snapshotted its
+// candidates and RELEASED the shared-session lock, and before it publishes or
+// fans out anything. A `sync_session` delete is served on its own socket and
+// thread, off the server lock `update_ha_state` runs under (#452,
+// `server/handlers/mod.rs`), so it can land exactly here; the cells run one at
+// this point.
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::afxdp) static PREWARM_AFTER_COLLECT_HOOK_18641:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+// #19145: the same kind of seam inside the republish, after it has
+// snapshotted its entries and released the shared lock, before it writes.
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::afxdp) static REPUBLISH_AFTER_COLLECT_HOOK_19145:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+// #19145: a seam in the prewarm, after a reverse has been admitted into the
+// shared map and before that reverse's steering write. It runs once, on the
+// first admitted reverse.
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::afxdp) static PREWARM_AFTER_REVERSE_PUBLISH_HOOK_19145:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+// #19145 (review Seat 2): a seam in `publish_steering_while_shared`, AFTER
+// phase 1 has staged the coordinator claims and RELEASED `shared_sessions`,
+// and BEFORE phase 2 issues the BPF steering writes. Used to prove (a) zero
+// BPF writes occurred while `shared_sessions` was held, and (b) a concurrent
+// delete landing in this gap drops the staged claim so phase 2 writes nothing.
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::afxdp) static BETWEEN_STEERING_STAGE_AND_COMMIT_19145:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+/// #19145: whether `shared` still holds the EXACT incarnation of `key` that an
+/// earlier snapshot saw (`session_id`, `nat`, `is_reverse`, `generation`).
+/// Presence is required, and `session_id == 0` NEVER wildcards a non-zero id
+/// (or a different NAT/direction/generation on a delete-and-recreate).
+pub(in crate::afxdp) fn shared_holds_incarnation(
+    shared: &FastMap<SessionKey, SyncedSessionEntry>,
+    key: &SessionKey,
+    expected: crate::afxdp::types::SharedIncarnation,
+) -> bool {
+    shared.get(key).is_some_and(|current| expected.matches(current))
+}
+
+/// #19145 (review Seat 2, mirroring #19147): two-phase activation steering
+/// write for snapshot entry `key`, made only while the shared map still holds
+/// `expected` (and, when supplied for a reverse companion, `forward_guard`).
+/// Returns `None` when it wrote nothing because the incarnation is gone, else
+/// whether the BPF commit succeeded.
+///
+/// **Two phases — ZERO BPF syscalls under `shared_sessions`:**
+/// 1. **Stage (under `shared_sessions`, bookkeeping only):** verify the
+///    incarnation and call `stage_session_map_rows_deferred` (takes
+///    `coordinator_publication` shared → `holdings` → `row`, records claims,
+///    collects stale-row ops; NO BPF I/O). Then release `shared_sessions`.
+/// 2. **Commit (after `shared_sessions` is dropped):** call
+///    `commit_deferred_steering_publish`, which re-checks each row's claim
+///    under `holdings` → `row` before issuing `write_steering_row` (rolling
+///    back the claim on error) and commits any stale-row ops via
+///    `commit_deferred_steering_ops`.
+///
+/// **Why this closes every removal race** (#9560 round 3, #19147):
+/// `remove_shared_session_if` removes the shared entry and runs
+/// `release_coordinator_held_rows_deferred` (bookkeeping) under ONE
+/// `shared_sessions` lock hold, then commits its BPF deletes/restores after
+/// unlock (`commit_deferred_steering_ops`).
+/// - If a removal ran before Phase 1: the incarnation check fails; nothing is
+///   claimed or written.
+/// - If a removal runs between Phase 1 and Phase 2: `remove_shared_session_if`
+///   drops the staged coordinator claim, so Phase 2 sees the claim absent
+///   under `holdings` → `row` and skips the BPF write.
+/// - If a removal runs after Phase 2's write: its deferred delete sees the
+///   row ownerless under `row` and deletes it.
+///
+/// **Lock order** (`steering_owners.rs`):
+/// `shared_sessions` → `coordinator_publication` → `holdings` → `row`.
+#[expect(clippy::too_many_arguments, reason = "#19145: activation steering fence parameters")]
+fn publish_steering_while_shared(
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    session_map: SteeringMap<'_>,
+    key: &SessionKey,
+    decision: crate::session::SessionDecision,
+    metadata: &crate::session::SessionMetadata,
+    expected: crate::afxdp::types::SharedIncarnation,
+    forward_guard: Option<(&SessionKey, crate::afxdp::types::SharedIncarnation)>,
+    forwarding: &ForwardingState,
+) -> Option<bool> {
+    let rows = crate::afxdp::bpf_map::session_map_rows_for_session(
+        key,
+        decision,
+        metadata,
+        SessionOrigin::ForwardFlow,
+        forwarding.has_routing_domains,
+        forwarding.has_multiple_zones,
+    );
+    let staged = {
+        let shared = lock_shared_recover(shared_sessions);
+        if !shared_holds_incarnation(&shared, key, expected) {
+            return None;
+        }
+        if let Some((fwd_key, fwd_inc)) = forward_guard
+            && !shared_holds_incarnation(&shared, fwd_key, fwd_inc)
+        {
+            return None;
+        }
+        crate::afxdp::bpf_map::stage_session_map_rows_deferred(session_map, key, &rows)
+    };
+    #[cfg(test)]
+    BETWEEN_STEERING_STAGE_AND_COMMIT_19145.with(|hook| {
+        let hook = hook.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+    let published =
+        crate::afxdp::bpf_map::commit_deferred_steering_publish(session_map, staged).is_ok();
+    Some(published)
+}
+
 pub(in crate::afxdp) fn demote_shared_owner_rgs(
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -260,7 +388,14 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
             {
                 forward_entries.push(entry.clone());
                 if allow_reverse_prewarm {
-                    reverse_entries.push(reverse);
+                    // #19145: with the forward incarnation it was synthesized
+                    // from, so its publish, steering write, and worker restore
+                    // can require that forward to still be present.
+                    reverse_entries.push((
+                        reverse,
+                        entry.key.clone(),
+                        crate::afxdp::types::SharedIncarnation::of(entry),
+                    ));
                 }
             }
         }
@@ -269,6 +404,13 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
     timings.collect = collect_started.elapsed();
     timings.forwards = forward_entries.len();
     timings.reverses = reverse_entries.len();
+    #[cfg(test)]
+    PREWARM_AFTER_COLLECT_HOOK_18641.with(|hook| {
+        let hook = hook.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
     if forward_entries.is_empty() && reverse_entries.is_empty() {
         return timings;
     }
@@ -290,16 +432,18 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
         let publish_forward =
             publish_session_map && !republished_by_caller.contains(&forward.key);
         timings.forward_steering_writes += usize::from(publish_forward);
+        // #19145: written only while the shared map still holds this forward.
         if publish_forward
-            && publish_session_map_entry_for_session(
+            && publish_steering_while_shared(
+                shared_sessions,
                 session_map,
                 &forward.key,
                 forward.decision,
                 &forward.metadata,
-                forwarding.has_routing_domains,
-                forwarding.has_multiple_zones,
-            )
-            .is_err()
+                crate::afxdp::types::SharedIncarnation::of(forward),
+                None,
+                forwarding,
+            ) == Some(false)
         {
             fwd_publish_errors += 1;
             // #1789: fold the activation-prewarm forward publish failures
@@ -325,9 +469,14 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
                 synced_replica_entry(forward)
             };
             let mut pending = worker_queue::lock_recover(commands);
+            // #19145: applied only while the shared map still holds it.
             worker_queue::push_bounded(
                 &mut pending,
-                WorkerCommand::UpsertSynced(replica),
+                WorkerCommand::PrewarmSynced {
+                    entry: replica,
+                    shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
+                    forward_guard: None,
+                },
             );
         }
         timings.forward_fanout += fanout_started.elapsed();
@@ -339,30 +488,48 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
             timings.forward_steering_writes
         );
     }
-    for reverse in reverse_entries {
+    for (reverse, forward_key, forward_incarnation) in reverse_entries {
         let shared_started = std::time::Instant::now();
-        publish_shared_session(
+        // #19145: the reverse is admitted only while the forward incarnation
+        // it was synthesized from is still present, checked under the insert's
+        // own lock hold. A delete since the snapshot removed both halves; an
+        // unconditional publish re-inserted an orphaned reverse.
+        let published = publish_shared_reverse_session_if(
             shared_sessions,
             shared_nat_sessions,
             shared_forward_wire_sessions,
             shared_owner_rg_indexes,
             &reverse,
+            |shared| shared_holds_incarnation(shared, &forward_key, forward_incarnation),
         );
         let steering_started = std::time::Instant::now();
         timings.reverse_shared += steering_started - shared_started;
+        if !published {
+            continue;
+        }
+        #[cfg(test)]
+        PREWARM_AFTER_REVERSE_PUBLISH_HOOK_19145.with(|hook| {
+            let hook = hook.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
         if publish_session_map {
             // #1789: the reverse-prewarm publish in the same activation
             // path was still swallowed with `let _ =`; count it like the
             // forward loop above.
-            if publish_session_map_entry_for_session(
+            // #19145: written only while the shared map still holds BOTH the
+            // reverse just published and its forward companion.
+            if publish_steering_while_shared(
+                shared_sessions,
                 session_map,
                 &reverse.key,
                 reverse.decision,
                 &reverse.metadata,
-                forwarding.has_routing_domains,
-                forwarding.has_multiple_zones,
-            )
-            .is_err()
+                crate::afxdp::types::SharedIncarnation::of(&reverse),
+                Some((&forward_key, forward_incarnation)),
+                forwarding,
+            ) == Some(false)
             {
                 SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
             }
@@ -373,9 +540,15 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
             // #1807: recover-and-push — `if let Ok` silently DROPPED the
             // reverse-prewarm UpsertSynced for a poisoned worker queue.
             let mut pending = worker_queue::lock_recover(commands);
+            // #19145: applied only while the shared map still holds BOTH this
+            // reverse and the forward incarnation it was synthesized from.
             worker_queue::push_bounded(
                 &mut pending,
-                WorkerCommand::UpsertSynced(synced_replica_entry(&reverse)),
+                WorkerCommand::PrewarmSynced {
+                    entry: synced_replica_entry(&reverse),
+                    shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
+                    forward_guard: Some((forward_key.clone(), forward_incarnation)),
+                },
             );
         }
         timings.reverse_fanout += fanout_started.elapsed();
@@ -420,37 +593,56 @@ pub(in crate::afxdp) fn republish_bpf_session_entries_for_owner_rgs(
         let sessions = lock_shared_recover(shared_sessions);
         keys.iter()
             .filter_map(|key| {
-                sessions
-                    .get(key)
-                    .map(|e| (e.key.clone(), e.decision, e.metadata.clone(), e.origin))
+                sessions.get(key).map(|e| {
+                    (
+                        e.key.clone(),
+                        e.decision,
+                        e.metadata.clone(),
+                        e.origin,
+                        crate::afxdp::types::SharedIncarnation::of(e),
+                    )
+                })
             })
             .collect()
     };
+    #[cfg(test)]
+    REPUBLISH_AFTER_COLLECT_HOOK_19145.with(|hook| {
+        let hook = hook.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
     let mut published = 0u32;
     let mut errors = 0u32;
-    for (key, decision, metadata, origin) in &entries {
+    for (key, decision, metadata, origin, incarnation) in &entries {
         // #10612 (N1): skip stale-zone rows (fence BEFORE the BPF publish,
         // mirroring prewarm). BPF-only gap: narrow race, heals on demotion.
         if crate::afxdp::session_glue::synced_entry_is_stale_replay(*origin, metadata, forwarding) {
             crate::afxdp::session_glue::note_stale_replay_fence_drop();
             continue;
         }
-        if publish_session_map_entry_for_session(
+        // #19145: written only while the shared map still holds the entry this
+        // snapshot read. Since #18641 step 1, this is the only activation
+        // writer of an owner-index forward's row.
+        match publish_steering_while_shared(
+            shared_sessions,
             session_map,
             key,
             *decision,
             metadata,
-            forwarding.has_routing_domains,
-            forwarding.has_multiple_zones,
-        )
-        .is_ok()
-        {
-            published += 1;
-        } else {
-            errors += 1;
-            // #1789: feed the activation-republish failures into the same
-            // always-on total as every other USERSPACE_SESSIONS publish site.
-            SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
+            *incarnation,
+            None,
+            forwarding,
+        ) {
+            None => continue,
+            Some(true) => published += 1,
+            Some(false) => {
+                errors += 1;
+                // #1789: feed the activation-republish failures into the same
+                // always-on total as every other USERSPACE_SESSIONS publish
+                // site.
+                SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     if errors > 0 {

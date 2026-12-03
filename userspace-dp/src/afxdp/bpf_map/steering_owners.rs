@@ -320,13 +320,143 @@ fn key_shard_idx(key: &SessionKey) -> usize {
     key_shard_idx_with(*SHARD_SEED, key)
 }
 
-fn lock<T>(shard: &PaddedShard<Mutex<T>>) -> MutexGuard<'_, T> {
+// #19145 / #19147 LOCK ORDER:
+// shared-session lock → coordinator_publication → holdings shard → row shard.
+//
+// The registry's locks are the innermost locks around a steering row.
+// - **holdings before row** is this registry's own rule (see the module doc).
+// - **coordinator_publication before shards** (#19147): coordinator publishes
+//   take it shared before `holdings`; `retire_coordinator` takes it exclusive
+//   and sweeps `rows` and `holdings` one shard at a time (never nested).
+// - **shared-session before all of the above** (#19145 / #19147):
+//   - `shared_ops::owner_rg::publish_steering_while_shared` (#19145) publishes
+//     while holding the shared-session lock so its presence check and
+//     coordinator claim are atomic against removal;
+//   - `shared_ops::store::remove_shared_session_if` (#19147) runs deferred
+//     release bookkeeping under the shared-session lock (committing BPF ops
+//     through `commit_deferred_row` after unlock);
+//   - `SharedSessionOwnerRgIndexes::clear` (#19147) calls `retire_coordinator`
+//     under the shared-session lock.
+// - **Nothing may take a shared-ops lock while a registry shard is held.**
+//
+// The census: every shard lock is taken through `lock()` below, and the only
+// code that runs under one is this file's bookkeeping and the caller closures
+// in `bpf_map/mod.rs`:
+// - `publish_session_rows`: `write_steering_row`, `delete_steering_row` and
+//   `session_key_for_row`;
+// - `release_session_rows` / `release_coordinator_held_rows_deferred`: a slice
+//   `position` lookup, `delete_steering_row`, `session_key_for_row`,
+//   `write_steering_row`, or collecting deferred ops;
+// - `commit_deferred_steering_ops` (`commit_deferred_row`):
+//   `delete_steering_row`, `session_key_for_row`, and `write_steering_row`;
+// - `publish_session_map_key`: `write_steering_row`;
+// - `delete_live_session_key`: `delete_steering_row` and
+//   `write_steering_row`;
+// - `retire_worker_steering_rows`: `delete_steering_row`,
+//   `session_key_for_row` and `write_steering_row`.
+// Those do BPF syscalls and touch the test recorder's thread-local, and take
+// no lock other than `shard_is_locked`'s `try_lock` on a registry shard.
+//
+// Debug builds ENFORCE the order. Each shard guard and `coordinator_publication`
+// guard counts itself on its thread, `shared_ops::lock_shared_recover` /
+// `lock_shared_publish` assert neither is held
+// (`steering_lock_held_by_this_thread`), and acquiring
+// `coordinator_publication` asserts `!registry_shard_held_by_this_thread()`.
+#[cfg(debug_assertions)]
+std::thread_local! {
+    static REGISTRY_SHARDS_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static COORDINATOR_PUB_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// #19145: whether this thread holds a steering-registry shard lock. Always
+/// false in release builds; the debug count backs the lock-order assertion.
+pub(crate) fn registry_shard_held_by_this_thread() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        REGISTRY_SHARDS_HELD.with(|held| held.get() > 0)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// #19145/#19147: whether this thread holds ANY steering-registry lock
+/// (`coordinator_publication` OR a shard lock). Always false in release builds.
+pub(crate) fn steering_lock_held_by_this_thread() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        REGISTRY_SHARDS_HELD.with(|held| held.get() > 0)
+            || COORDINATOR_PUB_HELD.with(|held| held.get() > 0)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// #19145/#19147: read guard for `coordinator_publication` that tracks this
+/// thread's held count in debug builds.
+struct CoordinatorPubReadGuard<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for CoordinatorPubReadGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        COORDINATOR_PUB_HELD.with(|held| held.set(held.get() - 1));
+    }
+}
+
+/// #19145/#19147: write guard for `coordinator_publication` that tracks this
+/// thread's held count in debug builds.
+struct CoordinatorPubWriteGuard<'a> {
+    _guard: std::sync::RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for CoordinatorPubWriteGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        COORDINATOR_PUB_HELD.with(|held| held.set(held.get() - 1));
+    }
+}
+
+/// A registry shard guard. It is the `MutexGuard` plus, in debug builds, this
+/// thread's held-shard count (#19145).
+struct ShardGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+}
+
+impl<T> std::ops::Deref for ShardGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for ShardGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ShardGuard<'_, T> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        REGISTRY_SHARDS_HELD.with(|held| held.set(held.get() - 1));
+    }
+}
+
+fn lock<T>(shard: &PaddedShard<Mutex<T>>) -> ShardGuard<'_, T> {
     // Poison-tolerant (engineering-style): a panic under one shard's lock must not
     // wedge every later steering write that lands in the same shard.
-    shard
+    let guard = shard
         .get()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    #[cfg(debug_assertions)]
+    REGISTRY_SHARDS_HELD.with(|held| held.set(held.get() + 1));
+    ShardGuard { guard }
 }
 
 /// Clear `claim` from `owner`'s claim on `row` and report what is left of the row.
@@ -389,8 +519,12 @@ impl SteeringRowOwners {
     fn coordinator_publication_shared(
         &self,
         holder: SteeringHolder,
-    ) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+    ) -> Option<CoordinatorPubReadGuard<'_>> {
         matches!(holder, SteeringHolder::Coordinator).then(|| {
+            debug_assert!(
+                !registry_shard_held_by_this_thread(),
+                "#19145/#19147 lock order: coordinator_publication taken while a steering-registry shard is held"
+            );
             #[cfg(test)]
             if matches!(
                 self.coordinator_publication.try_read(),
@@ -402,17 +536,35 @@ impl SteeringRowOwners {
                     }
                 });
             }
-            self.coordinator_publication
+            let guard = self
+                .coordinator_publication
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(debug_assertions)]
+            COORDINATOR_PUB_HELD.with(|held| held.set(held.get() + 1));
+            CoordinatorPubReadGuard { _guard: guard }
         })
     }
 
-    fn row_shard(&self, row: &SteeringRow) -> MutexGuard<'_, FastMap<SteeringRow, Owners>> {
+    fn coordinator_publication_exclusive(&self) -> CoordinatorPubWriteGuard<'_> {
+        debug_assert!(
+            !registry_shard_held_by_this_thread(),
+            "#19145/#19147 lock order: coordinator_publication taken while a steering-registry shard is held"
+        );
+        let guard = self
+            .coordinator_publication
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(debug_assertions)]
+        COORDINATOR_PUB_HELD.with(|held| held.set(held.get() + 1));
+        CoordinatorPubWriteGuard { _guard: guard }
+    }
+
+    fn row_shard(&self, row: &SteeringRow) -> ShardGuard<'_, FastMap<SteeringRow, Owners>> {
         lock(self.rows.shard_at(row_shard_idx(row)))
     }
 
-    fn holdings_shard(&self, key: &SessionKey) -> MutexGuard<'_, FastMap<SessionKey, Held>> {
+    fn holdings_shard(&self, key: &SessionKey) -> ShardGuard<'_, FastMap<SessionKey, Held>> {
         lock(self.holdings.shard_at(key_shard_idx(key)))
     }
 
@@ -491,7 +643,7 @@ impl SteeringRowOwners {
             .filter(|held| !rows.iter().any(|(row, _)| row == held))
             .collect();
         for row in &stale {
-            self.release_locked(Some(&mut holdings), row, owner, claim, &mut delete, &mut restore);
+            self.release_locked(Some(&mut *holdings), row, owner, claim, &mut delete, &mut restore);
         }
         Ok(())
     }
@@ -517,7 +669,7 @@ impl SteeringRowOwners {
         for row in rows.iter().chain(held.iter()) {
             if !released.contains(row) {
                 released.push(*row);
-                self.release_locked(Some(&mut holdings), row, owner, claim, &mut delete, &mut restore);
+                self.release_locked(Some(&mut *holdings), row, owner, claim, &mut delete, &mut restore);
             }
         }
     }
@@ -534,7 +686,7 @@ impl SteeringRowOwners {
     ) -> OwnerRemoval {
         let claim = holder.claim();
         let mut holdings = self.holdings_shard(owner);
-        self.release_locked(Some(&mut holdings), row, owner, claim, &mut delete, &mut restore)
+        self.release_locked(Some(&mut *holdings), row, owner, claim, &mut delete, &mut restore)
     }
 
     /// Drop every WORKER claim WITHOUT a BPF delete, preserving coordinator
@@ -586,10 +738,7 @@ impl SteeringRowOwners {
     pub(crate) fn retire_coordinator(&self) {
         // #19147 (review, Codex P2): exclusive across BOTH sweeps, so no
         // coordinator claim lands between them.
-        let _publication = self
-            .coordinator_publication
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _publication = self.coordinator_publication_exclusive();
         for shard in self.rows.shards().iter() {
             let mut rows = lock(shard);
             rows.retain(|_, owners| {
@@ -637,7 +786,7 @@ impl SteeringRowOwners {
             let owners: SmallVec<[SessionKey; 8]> = holdings.keys().cloned().collect();
             for owner in &owners {
                 for row in held_rows(&holdings, owner, claim) {
-                    self.release_locked(Some(&mut holdings), &row, owner, claim, &mut delete, &mut restore);
+                    self.release_locked(Some(&mut *holdings), &row, owner, claim, &mut delete, &mut restore);
                     retired += 1;
                 }
             }
@@ -729,6 +878,118 @@ impl SteeringRowOwners {
             }
         }
         outcome
+    }
+
+    /// #19145 (review Seat 2, mirroring #19147): phase 1 of a DEFERRED
+    /// publish, run under the shared-session lock with ZERO BPF syscalls.
+    /// Records every `(row, action)` claim for `(owner, holder)` under
+    /// `coordinator_publication -> holdings -> row` and collects any stale
+    /// previously-held rows into `delete` / `restore` callbacks (NO I/O).
+    /// Phase 2 (`commit_deferred_publish_row` + `commit_deferred_row`) runs
+    /// after the shared-session lock is released.
+    pub(crate) fn claim_entry_deferred(
+        &self,
+        owner: &SessionKey,
+        holder: SteeringHolder,
+        rows: &[(SteeringRow, u8)],
+        mut delete: impl FnMut(&SteeringRow),
+        mut restore: impl FnMut(&SteeringRow, u8),
+    ) {
+        let claim = holder.claim();
+        let _publication = self.coordinator_publication_shared(holder);
+        let mut holdings = self.holdings_shard(owner);
+        for &(row, action) in rows {
+            {
+                let mut row_map = self.row_shard(&row);
+                let owners = row_map.entry(row).or_default();
+                match owners.iter_mut().find(|(key, _, _)| key == owner) {
+                    Some((_, held_claim, held_action)) => {
+                        held_claim.insert(claim);
+                        *held_action = action;
+                    }
+                    None => owners.push((owner.clone(), claim, action)),
+                }
+            }
+            match holdings.get_mut(owner) {
+                Some(rows_held) => {
+                    match rows_held.iter_mut().find(|(held_row, _, _)| *held_row == row) {
+                        Some((_, held_claim, held_action)) => {
+                            held_claim.insert(claim);
+                            *held_action = action;
+                        }
+                        None => rows_held.push((row, claim, action)),
+                    }
+                }
+                None => {
+                    let mut held = Held::new();
+                    held.push((row, claim, action));
+                    holdings.insert(owner.clone(), held);
+                }
+            }
+        }
+        let stale: SmallVec<[SteeringRow; 4]> = held_rows(&holdings, owner, claim)
+            .into_iter()
+            .filter(|held| !rows.iter().any(|(row, _)| row == held))
+            .collect();
+        for row in &stale {
+            self.release_locked(
+                Some(&mut *holdings),
+                row,
+                owner,
+                claim,
+                &mut delete,
+                &mut restore,
+            );
+        }
+    }
+
+    /// #19145 (review Seat 2, mirroring #19147): phase 2 of a DEFERRED
+    /// publish, run AFTER the shared-session lock is dropped. Re-checks under
+    /// `holdings -> row` that `(owner, holder)` STILL holds `row`:
+    /// - **claim gone** (a concurrent `remove_shared_session_if` or
+    ///   `retire_coordinator` dropped it between phase 1 and phase 2): skips
+    ///   `write` completely so nothing is resurrected;
+    /// - **claim still held:** calls `write(surviving_action)` with the
+    ///   current coalesced fail-safe action; on `Err`, rolls back `(owner,
+    ///   claim)` from both `rows` and `holdings` under the same lock hold so
+    ///   no phantom claim lingers after a failed BPF syscall.
+    pub(crate) fn commit_deferred_publish_row(
+        &self,
+        row: &SteeringRow,
+        owner: &SessionKey,
+        holder: SteeringHolder,
+        write: impl FnOnce(u8) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let claim = holder.claim();
+        let mut holdings = self.holdings_shard(owner);
+        let mut rows = self.row_shard(row);
+        let Some(owners) = rows.get(row) else {
+            return Ok(());
+        };
+        if !owners
+            .iter()
+            .any(|(key, held_claim, _)| key == owner && held_claim.intersects(claim))
+        {
+            return Ok(());
+        }
+        let action = surviving_action(owners).unwrap_or(0);
+        if let Err(err) = write(action) {
+            remove_claim(&mut rows, row, owner, claim);
+            drop(rows);
+            if let Some(held) = holdings.get_mut(owner) {
+                if let Some(position) = held.iter().position(|(held_row, _, _)| held_row == row) {
+                    held[position].1.remove(claim);
+                    if held[position].1.is_empty() {
+                        held.swap_remove(position);
+                    }
+                }
+                if held.is_empty() {
+                    holdings.remove(owner);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// #19147 (review, seat r23 P3-2): phase 2 of a DEFERRED release. Phase 1
@@ -1191,6 +1452,97 @@ mod tests {
             assert!(row_shard_idx(&r) < NUM_SHARDS);
             assert!(key_shard_idx(&key(u32::from(byte), u16::from(byte))) < NUM_SHARDS);
         }
+    }
+
+    /// #19145: the lock order is enforced, not just written down. A shared-ops
+    /// lock taken while a registry shard is held must trip the debug
+    /// assertion. The fence's own order (shared, then registry) is exercised
+    /// by every activation cell that publishes with the recorder descriptor.
+    #[test]
+    #[should_panic(expected = "#19145 lock order")]
+    fn a_shared_ops_lock_inside_a_registry_shard_trips_the_order_assertion_19145() {
+        let owners = SteeringRowOwners::default();
+        let _row = owners.row_shard(&row(7));
+        let inner = std::sync::Mutex::new(());
+        let _inner = crate::afxdp::shared_ops::lock_shared_recover(&inner);
+    }
+
+    /// #19145: the held-shard count returns to zero when a guard drops, so a
+    /// later shared-ops lock on the same thread is not refused.
+    #[test]
+    fn the_registry_shard_count_returns_to_zero_19145() {
+        let owners = SteeringRowOwners::default();
+        {
+            let _row = owners.row_shard(&row(7));
+            assert!(registry_shard_held_by_this_thread());
+            assert!(steering_lock_held_by_this_thread());
+        }
+        assert!(!registry_shard_held_by_this_thread());
+        assert!(!steering_lock_held_by_this_thread());
+        publish(&owners, &key(0, 1000), W0, &[7]);
+        assert!(!registry_shard_held_by_this_thread());
+        assert!(!steering_lock_held_by_this_thread());
+    }
+
+    /// #19145/#19147 (review): taking a shared-ops lock while
+    /// `coordinator_publication` is held must trip the debug lock-order
+    /// assertion.
+    #[test]
+    #[should_panic(expected = "#19145 lock order")]
+    fn a_shared_ops_lock_inside_coordinator_publication_trips_the_order_assertion_19145() {
+        let owners = SteeringRowOwners::default();
+        let _pub_guard = owners.coordinator_publication_shared(COORDINATOR);
+        assert!(steering_lock_held_by_this_thread());
+        let inner = std::sync::Mutex::new(());
+        let _inner = crate::afxdp::shared_ops::lock_shared_recover(&inner);
+    }
+
+    /// #19145/#19147 (review): taking `coordinator_publication` while a
+    /// registry shard is held must trip the debug lock-order assertion.
+    #[test]
+    #[should_panic(expected = "#19145/#19147 lock order")]
+    fn coordinator_publication_inside_a_registry_shard_trips_the_order_assertion_19145() {
+        let owners = SteeringRowOwners::default();
+        let _row = owners.row_shard(&row(7));
+        let _pub_guard = owners.coordinator_publication_shared(COORDINATOR);
+    }
+
+    /// #19145 (review Seat 2): deferred publish skips the BPF write when a
+    /// concurrent release drops the claim before commit, and rolls back its
+    /// claim on a write error.
+    #[test]
+    fn deferred_claim_commit_skips_write_after_release_and_rolls_back_on_error_19145() {
+        let owners = SteeringRowOwners::default();
+        let owner = key(0, 19145);
+        let r = row(9);
+
+        // 1. Stage claim, release before commit -> commit must NOT write.
+        owners.claim_entry_deferred(&owner, COORDINATOR, &[(r, 1)], |_| {}, |_, _| {});
+        assert_eq!(owners.owner_count(&r), 1);
+        owners.release_entry(&owner, COORDINATOR, &[], |_| {}, |_, _| {});
+        assert_eq!(owners.owner_count(&r), 0);
+        let mut wrote = false;
+        owners
+            .commit_deferred_publish_row(&r, &owner, COORDINATOR, |_| {
+                wrote = true;
+                Ok(())
+            })
+            .expect("released claim is a no-op commit");
+        assert!(!wrote, "commit after release must issue no BPF write");
+
+        // 2. Stage claim, commit fails with I/O error -> claim rolled back.
+        owners.claim_entry_deferred(&owner, COORDINATOR, &[(r, 1)], |_| {}, |_, _| {});
+        assert_eq!(owners.owner_count(&r), 1);
+        let err = owners.commit_deferred_publish_row(&r, &owner, COORDINATOR, |_| {
+            Err(io::Error::new(io::ErrorKind::Other, "injected bpf failure"))
+        });
+        assert!(err.is_err());
+        assert_eq!(owners.owner_count(&r), 0, "failed commit must roll back row claim");
+        assert_eq!(
+            owners.held_row_count_for(&owner, COORDINATOR),
+            0,
+            "failed commit must roll back holdings claim"
+        );
     }
 
     #[test]

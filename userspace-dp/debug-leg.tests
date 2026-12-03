@@ -17,6 +17,8 @@ xpf-userspace-dp	afxdp::bpf_map::publish_conntrack::alg_type_tests::sip_session_
 xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::a_coordinator_and_a_worker_both_hold_the_same_row_9560
 xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::a_coordinator_delete_skips_a_worker_held_row_and_deletes_an_unowned_one_9560
 xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::a_coordinator_write_claims_the_row_9560
+xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::a_shared_ops_lock_inside_coordinator_publication_trips_the_order_assertion_19145
+xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::coordinator_publication_inside_a_registry_shard_trips_the_order_assertion_19145
 xpf-userspace-dp	afxdp::bpf_map::steering_owners::tests::retire_workers_preserves_coordinator_claims_14650
 xpf-userspace-dp	afxdp::bpf_map::tests::a_refresh_slice_reports_the_largest_session_volume_it_walked_7919
 xpf-userspace-dp	afxdp::bpf_map::tests::a_reverse_only_session_is_still_mirrored_7919
@@ -1052,6 +1054,12 @@ xpf-userspace-dp	afxdp::ha::tests::pbr_stamped_split_rg_reverse_prewarm_uses_nat
 xpf-userspace-dp	afxdp::ha::tests::policy_deferred_redirects_release_coordinator_claim_14840
 xpf-userspace-dp	afxdp::ha::tests::policy_shared_remove_releases_coordinator_14840
 xpf-userspace-dp	afxdp::ha::tests::prewarm_recovers_from_poisoned_shared_session_mutex
+xpf-userspace-dp	afxdp::ha::tests::prewarm_resurrection_18641::activation_prewarm_does_not_resurrect_a_session_deleted_after_its_reverse_publish_19145
+xpf-userspace-dp	afxdp::ha::tests::prewarm_resurrection_18641::activation_prewarm_does_not_resurrect_a_session_deleted_after_its_snapshot_18641
+xpf-userspace-dp	afxdp::ha::tests::prewarm_resurrection_18641::activation_republish_does_not_resurrect_a_session_deleted_after_its_snapshot_19145
+xpf-userspace-dp	afxdp::ha::tests::prewarm_resurrection_18641::prewarm_incarnation_rejects_zero_id_wildcard_and_changed_nat_or_generation_19145
+xpf-userspace-dp	afxdp::ha::tests::prewarm_resurrection_18641::prewarm_synced_preserves_incarnation_and_split_rg_redirect_carry_19145
+xpf-userspace-dp	afxdp::ha::tests::prewarm_resurrection_18641::split_rg_activation_prewarm_does_not_resurrect_a_session_deleted_after_its_snapshot_19145
 xpf-userspace-dp	afxdp::ha::tests::purge_of_a_session_without_snat_counts_no_release_8138
 xpf-userspace-dp	afxdp::ha::tests::purge_remapped_tunnel_sessions_counts_abandoned_close_suffix_18635
 xpf-userspace-dp	afxdp::ha::tests::purge_remapped_tunnel_sessions_no_drop_on_lossless_success

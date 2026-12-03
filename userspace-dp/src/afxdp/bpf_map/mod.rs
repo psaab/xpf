@@ -257,9 +257,24 @@ pub(super) fn session_map_writes() -> Vec<SessionMapWriteRecord> {
 #[cfg(test)]
 pub(super) const RECORDER_ONLY_MAP_FD: c_int = i32::MAX - 1;
 
+#[cfg(test)]
+std::thread_local! {
+    /// #19145 (review Seat 2): test-only observer fired on every
+    /// `write_steering_row` call, used to verify `shared_sessions` is NEVER
+    /// held across any BPF steering syscall.
+    pub(in crate::afxdp) static ON_STEERING_WRITE_HOOK_19145:
+        std::cell::RefCell<Option<Box<dyn Fn(&SessionKey)>>> = std::cell::RefCell::new(None);
+}
+
 /// The BPF update of one steering row. Every caller runs it inside the row's owner-shard
 /// lock (a `SteeringRowOwners` write closure).
 fn write_steering_row(map: SteeringMap<'_>, key: &SessionKey, value: u8) -> io::Result<()> {
+    #[cfg(test)]
+    ON_STEERING_WRITE_HOOK_19145.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(key);
+        }
+    });
     #[cfg(test)]
     SESSION_MAP_WRITES.with(|records| {
         records.borrow_mut().push(SessionMapWriteRecord {
@@ -2341,6 +2356,114 @@ pub(in crate::afxdp) fn release_coordinator_held_rows_deferred(
         |row, _action| restores.push(*row),
     );
     DeferredSteeringOps { deletes, restores }
+}
+
+/// #19145 (review Seat 2, mirroring #19147): compute the `(SessionKey, action)`
+/// steering rows for one session entry with zero locks and zero BPF I/O.
+pub(in crate::afxdp) fn session_map_rows_for_session(
+    key: &SessionKey,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    origin: SessionOrigin,
+    has_routing_domains: bool,
+    has_multiple_zones: bool,
+) -> smallvec::SmallVec<[(SessionKey, u8); 4]> {
+    if uses_kernel_local_session_map_entry(
+        key,
+        decision,
+        metadata,
+        origin,
+        has_routing_domains,
+        has_multiple_zones,
+    ) {
+        let mut rows: smallvec::SmallVec<[(SessionKey, u8); 4]> = smallvec::SmallVec::new();
+        rows.push((key.clone(), USERSPACE_SESSION_ACTION_PASS_TO_KERNEL));
+        if decision.nat.rewrite_src.is_some() {
+            let reverse_wire = reverse_session_key(key, decision.nat);
+            if reverse_wire != *key {
+                rows.push((reverse_wire, USERSPACE_SESSION_ACTION_REDIRECT));
+            }
+        }
+        rows
+    } else {
+        live_session_rows(key, decision.nat, metadata.is_reverse)
+    }
+}
+
+/// #19145 (review Seat 2, mirroring #19147): phase 1 -> phase 2 handoff for a
+/// deferred coordinator steering publish. Phase 1 (`stage_session_map_rows_deferred`)
+/// runs under `shared_sessions` with ZERO BPF syscalls; phase 2
+/// (`commit_deferred_steering_publish`) runs after `shared_sessions` is dropped.
+#[derive(Debug)]
+pub(in crate::afxdp) struct DeferredSteeringPublish {
+    owner: SessionKey,
+    rows: smallvec::SmallVec<[(SteeringRow, SessionKey); 4]>,
+    stale: DeferredSteeringOps,
+}
+
+/// #19145 (review Seat 2): phase 1 of a deferred steering publish. Records
+/// coordinator claims in `SteeringRowOwners` and collects any stale-row ops
+/// under the caller's `shared_sessions` lock with ZERO BPF syscalls.
+pub(in crate::afxdp) fn stage_session_map_rows_deferred(
+    map: SteeringMap<'_>,
+    owner: &SessionKey,
+    rows: &[(SessionKey, u8)],
+) -> DeferredSteeringPublish {
+    let mut claims: smallvec::SmallVec<[(SteeringRow, u8); 4]> = smallvec::SmallVec::new();
+    let mut commit_rows: smallvec::SmallVec<[(SteeringRow, SessionKey); 4]> =
+        smallvec::SmallVec::new();
+    for (key, value) in rows {
+        if !steering_key_is_publishable(key) {
+            continue;
+        }
+        let row = session_map_row(key);
+        claims.push((row, *value));
+        commit_rows.push((row, key.clone()));
+    }
+    let mut deletes = smallvec::SmallVec::new();
+    let mut restores = smallvec::SmallVec::new();
+    map.owners.claim_entry_deferred(
+        owner,
+        map.holder,
+        &claims,
+        |row| deletes.push(*row),
+        |row, _action| restores.push(*row),
+    );
+    DeferredSteeringPublish {
+        owner: owner.clone(),
+        rows: commit_rows,
+        stale: DeferredSteeringOps { deletes, restores },
+    }
+}
+
+/// #19145 (review Seat 2): phase 2 of a deferred steering publish, called
+/// AFTER `shared_sessions` is released. Re-checks each row's claim under
+/// `(holdings, row)` before issuing `write_steering_row`, so a concurrent
+/// `remove_shared_session_if` or `retire_coordinator` that already dropped the
+/// claim causes a clean skip with zero resurrection. Any failed write rolls
+/// back its own claim under the same lock hold. Finally commits any stale-row
+/// ops collected during phase 1.
+pub(in crate::afxdp) fn commit_deferred_steering_publish(
+    map: SteeringMap<'_>,
+    staged: DeferredSteeringPublish,
+) -> io::Result<()> {
+    let mut first_err: Option<io::Error> = None;
+    for (row, key) in &staged.rows {
+        if let Err(err) = map.owners.commit_deferred_publish_row(
+            row,
+            &staged.owner,
+            map.holder,
+            |action| write_steering_row(map, key, action),
+        ) && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    commit_deferred_steering_ops(map, staged.stale);
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// #19147 (review, seat r23 P3-2): phase 2, after the shared-session lock:
