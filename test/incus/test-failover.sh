@@ -1755,6 +1755,17 @@ POOL_PORT="${POOL_PORT:-5210}"
 # client on POOL_PORT for the whole run, and an iperf3 server serves one test
 # per port, so a probe on POOL_PORT is answered "server is busy" (#18567).
 POOL_POST_PORT="${POOL_POST_PORT:-5209}"
+# #19205: run the post-failback probe long enough (-t 6, timeout 12) to sample
+# fw0's session table WHILE the flow is actively transferring, then wait for
+# the probe process to exit before reading its log. A 2s transfer followed by
+# sleep 5 raced clean TCP close/expiry (#19175) and read 0 sessions on a
+# healthy flow.
+POOL_POST_DURATION="${POOL_POST_DURATION:-6}"
+POOL_POST_TIMEOUT="${POOL_POST_TIMEOUT:-12}"
+POOL_POST_POLL_COUNT="${POOL_POST_POLL_COUNT:-8}"
+POOL_POST_POLL_INTERVAL="${POOL_POST_POLL_INTERVAL:-0.5}"
+POOL_POST_POLL_WALL="${POOL_POST_POLL_WALL:-5}"
+POOL_POST_WAIT="${POOL_POST_WAIT:-14}"
 POOL_CONF_SRC=""
 POOL_CONF_ADDR=""
 POOL_CONF_COVER=""
@@ -1810,18 +1821,33 @@ POOL_LAN_IF="${POOL_LAN_IF:-$(incus exec "$CLUSTER_LAN_HOST" -- \
 # what separates "ran and found none" from "did not run".
 # POOL_QUERY_ERR carries the last query's stderr, so a VOID can say WHY.
 POOL_QUERY_ERR=""
+POOL_QUERY_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/xpf-pool-query-err.XXXXXX")
+pool_query_err_sync() {
+	if [[ -n "${POOL_QUERY_ERR_FILE:-}" && -r "$POOL_QUERY_ERR_FILE" ]]; then
+		POOL_QUERY_ERR=$(cat "$POOL_QUERY_ERR_FILE" 2>/dev/null || true)
+	fi
+}
 pool_session_count() {
-	local node="$1" out
+	local node="$1" out err_tmp
 	# stderr is CAPTURED, not discarded. Verified on the path this actually
 	# runs: cmd/cli/show_flow.go calls GetSessions and on error does
 	# `return fmt.Errorf(...)` BEFORE printing "Total sessions:", and
 	# cmd/cli/main.go writes `error: %v` to stderr. So the absence of the
 	# terminator is a sound refusal signal — and the reason is on stderr, which
 	# an earlier version threw away, leaving a VOID that could not be acted on.
-	POOL_QUERY_ERR=$(incus exec "$node" -- cli -c \
-		"show security flow session source-prefix ${POOL_SRC}" 2>&1 >/dev/null || true)
+	# Execute once, capturing stdout and stderr separately so session-scan RPC
+	# load is halved and POOL_QUERY_ERR survives $(...) subshells via
+	# POOL_QUERY_ERR_FILE (#19205).
+	err_tmp="${POOL_QUERY_ERR_FILE:-}"
+	if [[ -z "$err_tmp" ]]; then
+		err_tmp=$(mktemp "${TMPDIR:-/tmp}/xpf-pool-query-err.XXXXXX")
+	fi
 	out=$(incus exec "$node" -- cli -c \
-		"show security flow session source-prefix ${POOL_SRC}" 2>/dev/null || true)
+		"show security flow session source-prefix ${POOL_SRC}" </dev/null 2>"$err_tmp" || true)
+	POOL_QUERY_ERR=$(cat "$err_tmp" 2>/dev/null || true)
+	if [[ -z "${POOL_QUERY_ERR_FILE:-}" ]]; then
+		rm -f -- "$err_tmp"
+	fi
 	if ! grep -q "Total sessions:" <<<"$out"; then
 		echo VOID
 		return
@@ -1845,6 +1871,7 @@ failover_teardown() {
 		RG1_UDP_STARTED=false
 	fi
 	pool_src_teardown || true
+	[[ -n "${POOL_QUERY_ERR_FILE:-}" ]] && rm -f -- "$POOL_QUERY_ERR_FILE"
 	# #18757: clear any ManualFailover holds left by RG0/RG1/RG2 operator moves
 	# on both nodes and verify no Manual=yes remains on either node.
 	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
@@ -2029,6 +2056,7 @@ elif [[ -z "$POOL_LAN_IF" ]]; then
 	fail "#8280 pool-mode NAT was NOT MEASURED: the LAN interface on ${CLUSTER_LAN_HOST} could not be resolved, so no traffic took the pool path. This is a VOID for the allocator, not a pass — the rest of this run says nothing about PortAllocator"
 else
 	pool_fw0=$(pool_session_count "$FW0")
+	pool_query_err_sync
 	if [[ "$pool_fw0" == VOID ]]; then
 		fail "#8280: fw0's session query returned no listing, so pool-mode NAT was NOT MEASURED. This is most likely session-scan ADMISSION (the surface is gated on a 4-slot budget shared across REST and gRPC), not a NAT defect — re-run when nothing else is scanning rather than reading it as an allocator failure. Query stderr: ${POOL_QUERY_ERR:-<none>}"
 	elif [[ "$pool_fw0" -ge 1 ]]; then
@@ -2049,6 +2077,7 @@ else
 	check_proxy_arp_ownership "preflight, before any failover"
 
 	pool_fw1=$(pool_session_count "$FW1")
+	pool_query_err_sync
 	if [[ "$pool_fw1" == VOID ]]; then
 		fail "#8280: fw1's session query returned no listing, so the standby import was NOT MEASURED — see the admission note on the fw0 assertion above. Query stderr: ${POOL_QUERY_ERR:-<none>}"
 	elif [[ "$pool_fw1" -ge 1 ]]; then
@@ -2441,17 +2470,28 @@ if [[ "$POOL_NAT_SMOKE" == 1 && -n "$POOL_LAN_IF" ]]; then
 	incus exec "$FW0" -- cli -c "clear security flow session source-prefix ${POOL_SRC}" &>/dev/null || true
 	# A probe that never started measured nothing, and a previous run's log
 	# would otherwise be scored as this run's (#18567 review). Remove the old
-	# log in its own exec and track whether the launch happened.
+	# log and pidfile in a separate exec inside failover_start_pool_probe and
+	# track whether launch succeeded.
+	# #19205: poll fw0 sessions WHILE the live -t 6 probe is transferring, then
+	# wait for the probe process to finish before reading its log so we neither
+	# sample after clean TCP close/expiry (#19175) nor score an incomplete log
+	# before iperf3 writes "iperf Done.".
 	pool_probe_started=1
-	incus exec "$CLUSTER_LAN_HOST" -- rm -f /tmp/iperf3-pool-8280-post.log || pool_probe_started=0
-	if [[ "$pool_probe_started" == 1 ]]; then
-		incus exec "$CLUSTER_LAN_HOST" -- bash -c \
-			"timeout 6 iperf3 --connect-timeout 3000 -B ${POOL_SRC} -t 2 -c ${IPERF_TARGET} -p ${POOL_POST_PORT} > /tmp/iperf3-pool-8280-post.log 2>&1 &" || pool_probe_started=0
-	fi
+	failover_start_pool_probe "$POOL_SRC" "$IPERF_TARGET" "$POOL_POST_PORT" \
+		/tmp/iperf3-pool-8280-post.log /tmp/iperf3-pool-8280-post.pid \
+		"$POOL_POST_DURATION" "$POOL_POST_TIMEOUT" || pool_probe_started=0
 	post_pool=""
+	pool_wait_rc=0
 	if [[ "$pool_probe_started" == 1 ]]; then
-		sleep 5
-		post_pool=$(pool_session_count "$FW0")
+		post_pool=$(failover_poll_pool_sessions pool_session_count "$FW0" \
+			"$POOL_POST_POLL_COUNT" "$POOL_POST_POLL_INTERVAL" "$POOL_POST_POLL_WALL")
+		pool_query_err_sync
+		if failover_wait_pool_probe /tmp/iperf3-pool-8280-post.pid \
+			"$POOL_SRC" "$IPERF_TARGET" "$POOL_POST_PORT" "$POOL_POST_WAIT"; then
+			pool_wait_rc=0
+		else
+			pool_wait_rc=$?
+		fi
 	fi
 	if [[ "$pool_probe_started" != 1 ]]; then
 		void "#8280/#8341: the post-failback pool probe could not be started on ${CLUSTER_LAN_HOST}, so neither the allocator nor the pool-mode data path was measured after the role change (#18567)"
@@ -2471,21 +2511,28 @@ if [[ "$POOL_NAT_SMOKE" == 1 && -n "$POOL_LAN_IF" ]]; then
 		# #18567: a "server is busy" reply is a probe collision on the iperf3
 		# server, not the #8341 defect (the reply itself crossed the firewall),
 		# so it is a VOID with that reason.
-		pool_log=$(incus exec "$CLUSTER_LAN_HOST" -- tail -5 /tmp/iperf3-pool-8280-post.log 2>&1 || echo "(pool probe log unreadable)")
-		case "$(failover_pool_probe_verdict "$pool_log")" in
-		pass)
-			pass "a pool-mode TCP flow connects after the role change (data path, not just allocation)"
-			;;
-		busy)
-			void "a pool-mode TCP flow was NOT MEASURED after the role change: the iperf3 server on ${IPERF_TARGET}:${POOL_POST_PORT} answered busy (another client holds that port; #18567). The busy reply crossed the firewall, but no test ran. Pool probe log tail: ${pool_log}"
-			;;
-		fail)
-			fail "a pool-mode TCP flow did not complete after the role change; the #8341 TCP-specific data-path defect may have returned. Pool probe log tail: ${pool_log}"
-			;;
-		*)
-			fail "the pool probe verdict helper returned an unrecognised verdict; the pool-mode data path was not judged. Pool probe log tail: ${pool_log}"
-			;;
-		esac
+		# #19205: score the log only when the probe exited cleanly (rc=0) or
+		# was terminated after outliving POOL_POST_WAIT (rc=124); an inspection
+		# or transport error (rc=2) must VOID rather than score an in-flight log.
+		if [[ "$pool_wait_rc" != 0 && "$pool_wait_rc" != 124 ]]; then
+			void "a pool-mode TCP flow was NOT MEASURED after the role change: could not confirm probe completion on ${CLUSTER_LAN_HOST} (wait rc=${pool_wait_rc}; #19205)"
+		else
+			pool_log=$(incus exec "$CLUSTER_LAN_HOST" -- tail -5 /tmp/iperf3-pool-8280-post.log 2>&1 || echo "(pool probe log unreadable)")
+			case "$(failover_pool_probe_verdict "$pool_log")" in
+			pass)
+				pass "a pool-mode TCP flow connects after the role change (data path, not just allocation)"
+				;;
+			busy)
+				void "a pool-mode TCP flow was NOT MEASURED after the role change: the iperf3 server on ${IPERF_TARGET}:${POOL_POST_PORT} answered busy (another client holds that port; #18567). The busy reply crossed the firewall, but no test ran. Pool probe log tail: ${pool_log}"
+				;;
+			fail)
+				fail "a pool-mode TCP flow did not complete after the role change; the #8341 TCP-specific data-path defect may have returned. Pool probe log tail: ${pool_log}"
+				;;
+			*)
+				fail "the pool probe verdict helper returned an unrecognised verdict; the pool-mode data path was not judged. Pool probe log tail: ${pool_log}"
+				;;
+			esac
+		fi
 	else
 		fail "after the crash failover AND the manual failback, a FRESH flow from ${POOL_SRC} got NO pool translation. The ports fw1 imported as reservations while it was standby are the ones a reserve/recycle lifecycle bug strands, and this is the only assertion in this suite that enters that state (#8280 / #7174 M13)"
 	fi

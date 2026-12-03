@@ -13,7 +13,7 @@ ok() { echo "PASS: $1"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL: $1" >&2; FAIL=$((FAIL + 1)); }
 
 TMP_DIR=$(mktemp -d)
-trap 'failover_stop_main_iperf "$TMP_DIR/main.pid" 192.0.2.1 5211 8 || true; failover_stop_main_iperf "$TMP_DIR/pool.pid" 192.0.2.1 5210 2 || true; rm -rf "$TMP_DIR"' EXIT
+trap 'failover_stop_main_iperf "$TMP_DIR/main.pid" 192.0.2.1 5211 8 || true; failover_stop_main_iperf "$TMP_DIR/pool.pid" 192.0.2.1 5210 2 || true; failover_wait_pool_probe "$TMP_DIR/post-live.pid" 10.0.62.240 192.0.2.1 5209 0 0.05 || true; failover_wait_pool_probe "$TMP_DIR/post-hung.pid" 10.0.62.240 192.0.2.1 5209 0 0.05 || true; failover_wait_pool_probe "$TMP_DIR/post-other.pid" 10.0.62.240 192.0.2.1 5210 0 0.05 || true; rm -rf "$TMP_DIR"' EXIT
 
 CONNECT_ERROR_FIXTURE="${SCRIPT_DIR}/failover-client-connect-error.jsonl"
 if failover_json_stream_connect_error "$CONNECT_ERROR_FIXTURE"; then
@@ -238,6 +238,7 @@ done
 # A client killed by timeout(1) prints interval and receiver lines but no
 # "iperf Done"; the fixture above pins that it scores fail, not pass.
 TF="${SCRIPT_DIR}/test-failover.sh"
+LIB="${SCRIPT_DIR}/failover-client-lib.sh"
 # shellcheck disable=SC2016 # the patterns match the script's literal ${...}
 {
 	pool_port=$(sed -n 's/^POOL_PORT="${POOL_PORT:-\([0-9]*\)}"$/\1/p' "$TF")
@@ -245,7 +246,7 @@ TF="${SCRIPT_DIR}/test-failover.sh"
 	main_port=$(sed -n 's/^IPERF_PORT="${IPERF_PORT:-\([0-9]*\)}"$/\1/p' "$TF")
 	post_assigns=$(grep -c '^[[:space:]]*POOL_POST_PORT=' "$TF")
 	phase1b_on_pool=$(grep -c -- '-p ${POOL_PORT} -P 2 > /tmp/iperf3-pool-8280.log' "$TF")
-	probe_on_post=$(grep -c -- '-p ${POOL_POST_PORT} > /tmp/iperf3-pool-8280-post.log' "$TF")
+	probe_on_post=$(grep -Pzoc 'failover_start_pool_probe "\$POOL_SRC" "\$IPERF_TARGET" "\$POOL_POST_PORT" \\\n\s*/tmp/iperf3-pool-8280-post\.log /tmp/iperf3-pool-8280-post\.pid' "$TF" || true)
 }
 if [[ -z "$pool_port" || -z "$post_port" || -z "$main_port" ]]; then
 	bad "could not read the POOL_PORT / POOL_POST_PORT / IPERF_PORT defaults from test-failover.sh (got '${pool_port}' '${post_port}' '${main_port}'): the port cell is not measuring anything"
@@ -268,15 +269,484 @@ else
 	bad "test-failover must route pool probe verdicts: pass->pass, busy->void, fail->fail, other->fail(unrecognised)"
 fi
 # A probe whose launch failed must be a VOID, never scored from a previous
-# run's log: both launch steps record failure and the first branch checks it.
+# run's log: failover_start_pool_probe removes the stale log in its own exec
+# before launching, test-failover records launch failure, and the first branch
+# checks it.
 # shellcheck disable=SC2016 # the patterns match the script's literal text
-if grep -q -- '-- rm -f /tmp/iperf3-pool-8280-post.log || pool_probe_started=0$' "$TF" &&
-   grep -q -- '/tmp/iperf3-pool-8280-post.log 2>&1 &" || pool_probe_started=0$' "$TF" &&
+if grep -q -- '-- rm -f -- "$log" "$pidfile" </dev/null || return 1$' "$LIB" &&
+   grep -Pzq 'failover_start_pool_probe "\$POOL_SRC" "\$IPERF_TARGET" "\$POOL_POST_PORT" \\\n\s*/tmp/iperf3-pool-8280-post\.log /tmp/iperf3-pool-8280-post\.pid \\\n\s*"\$POOL_POST_DURATION" "\$POOL_POST_TIMEOUT" \|\| pool_probe_started=0' "$TF" &&
    grep -Pzq 'if \[\[ "\$pool_probe_started" != 1 \]\]; then\n\s*void "#8280/#8341: the post-failback pool probe could not be started' "$TF"; then
 	ok "a pool probe that failed to launch is a VOID, not scored from a stale log"
 else
 	bad "a pool probe that failed to launch must be a VOID, not scored from a stale log"
 fi
+
+# #19205: post-failback pool probe timing, live-transfer polling, and completion wait.
+# shellcheck disable=SC2016 # the patterns match the script's literal ${...}
+{
+	post_dur=$(sed -n 's/^POOL_POST_DURATION="${POOL_POST_DURATION:-\([0-9]*\)}"$/\1/p' "$TF")
+	post_timeout=$(sed -n 's/^POOL_POST_TIMEOUT="${POOL_POST_TIMEOUT:-\([0-9]*\)}"$/\1/p' "$TF")
+	post_polls=$(sed -n 's/^POOL_POST_POLL_COUNT="${POOL_POST_POLL_COUNT:-\([0-9]*\)}"$/\1/p' "$TF")
+	post_interval=$(sed -n 's/^POOL_POST_POLL_INTERVAL="${POOL_POST_POLL_INTERVAL:-\([0-9.]*\)}"$/\1/p' "$TF")
+	post_poll_wall=$(sed -n 's/^POOL_POST_POLL_WALL="${POOL_POST_POLL_WALL:-\([0-9]*\)}"$/\1/p' "$TF")
+	post_wait=$(sed -n 's/^POOL_POST_WAIT="${POOL_POST_WAIT:-\([0-9]*\)}"$/\1/p' "$TF")
+}
+interval_ok=0
+if [[ "$post_interval" =~ ^[0-9]+(\.[0-9]+)?$ ]] &&
+   awk -v v="$post_interval" 'BEGIN { exit !(v > 0 && v < 2) }'; then
+	interval_ok=1
+fi
+if [[ -n "$post_dur" && -n "$post_timeout" && -n "$post_polls" && -n "$post_poll_wall" && -n "$post_wait" &&
+      "$interval_ok" == 1 &&
+      "$post_dur" -ge 5 && "$post_timeout" -gt "$post_dur" && "$post_polls" -ge 2 &&
+      "$post_poll_wall" -ge 1 && "$post_poll_wall" -lt "$post_dur" &&
+      "$post_wait" -ge $(( post_timeout + 2 )) ]]; then
+	ok "post-failback pool probe timing defaults keep transfer live during polling (duration=${post_dur}s, timeout=${post_timeout}s, polls=${post_polls}, interval=${post_interval}s, poll_wall=${post_poll_wall}s, wait=${post_wait}s)"
+else
+	bad "post-failback pool probe timing defaults are invalid (duration='${post_dur}' timeout='${post_timeout}' polls='${post_polls}' interval='${post_interval}' poll_wall='${post_poll_wall}' wait='${post_wait}')"
+fi
+
+post_block=$(awk '
+	/^if \[\[ "\$POOL_NAT_SMOKE" == 1 && -n "\$POOL_LAN_IF" \]\]; then$/ { in_block=1 }
+	in_block { print }
+	in_block && /^fi$/ { exit }
+' "$TF")
+# shellcheck disable=SC2016 # match literal shell expressions in test-failover.sh
+{
+	line_clear=$(grep -n 'clear security flow session source-prefix ${POOL_SRC}' <<<"$post_block" | head -n1 | cut -d: -f1)
+	line_start=$(grep -n 'failover_start_pool_probe ' <<<"$post_block" | head -n1 | cut -d: -f1)
+	line_poll=$(grep -n 'failover_poll_pool_sessions pool_session_count "$FW0"' <<<"$post_block" | head -n1 | cut -d: -f1)
+	line_sync=$(grep -n 'pool_query_err_sync' <<<"$post_block" | head -n1 | cut -d: -f1)
+	line_wait=$(grep -n 'failover_wait_pool_probe /tmp/iperf3-pool-8280-post\.pid' <<<"$post_block" | head -n1 | cut -d: -f1)
+	line_wait_guard=$(grep -n 'if \[\[ "$pool_wait_rc" != 0 && "$pool_wait_rc" != 124 \]\]; then' <<<"$post_block" | head -n1 | cut -d: -f1)
+	line_read=$(grep -n 'tail -5 /tmp/iperf3-pool-8280-post\.log' <<<"$post_block" | head -n1 | cut -d: -f1)
+	line_verdict=$(grep -n 'failover_pool_probe_verdict "$pool_log"' <<<"$post_block" | head -n1 | cut -d: -f1)
+}
+# shellcheck disable=SC2016 # literal regex matches test-failover.sh source text
+if [[ -n "$line_clear" && -n "$line_start" && -n "$line_poll" && -n "$line_sync" && -n "$line_wait" && -n "$line_wait_guard" && -n "$line_read" && -n "$line_verdict" ]] &&
+   (( line_clear < line_start && line_start < line_poll && line_poll < line_sync && line_sync < line_wait && line_wait < line_wait_guard && line_wait_guard < line_read && line_read < line_verdict )) &&
+   grep -Pzq 'failover_poll_pool_sessions pool_session_count "\$FW0" \\\n\s*"\$POOL_POST_POLL_COUNT" "\$POOL_POST_POLL_INTERVAL" "\$POOL_POST_POLL_WALL"' <<<"$post_block" &&
+   grep -Pzq 'failover_wait_pool_probe /tmp/iperf3-pool-8280-post\.pid \\\n\s*"\$POOL_SRC" "\$IPERF_TARGET" "\$POOL_POST_PORT" "\$POOL_POST_WAIT"; then' <<<"$post_block" &&
+   ! grep -qE 'failover_wait_pool_probe.*\|\|[[:space:]]*true' <<<"$post_block" &&
+   ! grep -qE '(^|[[:space:]])-t[[:space:]]+2([[:space:]]|$)|^[[:space:]]*sleep[[:space:]]+5([[:space:]]|$)' <<<"$post_block"; then
+	ok "post-failback pool block clears, launches, polls live, syncs query stderr, checks wait rc, then scores log (no -t 2 / sleep 5 / || true)"
+else
+	bad "post-failback pool block ordering/race contract violated (clear=${line_clear} start=${line_start} poll=${line_poll} sync=${line_sync} wait=${line_wait} wait_guard=${line_wait_guard} read=${line_read} verdict=${line_verdict})"
+fi
+
+# #19205: pool_session_count runs a single incus exec and preserves POOL_QUERY_ERR across $(...).
+psc_fn=$(awk '/^pool_session_count\(\) \{$/,/^}$/' "$TF")
+psc_execs=$(grep -c 'incus exec ' <<<"$psc_fn" || true)
+if [[ "$psc_execs" == 1 ]] && grep -q 'POOL_QUERY_ERR_FILE' <<<"$psc_fn"; then
+	ok "pool_session_count executes incus exec once and records stderr via POOL_QUERY_ERR_FILE"
+else
+	bad "pool_session_count must execute incus exec once and use POOL_QUERY_ERR_FILE (execs=${psc_execs})"
+fi
+psc_behavior_ok=0
+(
+	# shellcheck disable=SC1090
+	source <(awk '/^pool_query_err_sync\(\) \{$/,/^}$/' "$TF")
+	# shellcheck disable=SC1090
+	source <(awk '/^pool_session_count\(\) \{$/,/^}$/' "$TF")
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_SRC=10.0.62.240
+	# shellcheck disable=SC2034 # referenced by sourced pool_session_count
+	POOL_NAT_ADDR=172.16.80.12
+	POOL_QUERY_ERR=""
+	POOL_QUERY_ERR_FILE="$TMP_DIR/pool-query.err"
+	: >"$POOL_QUERY_ERR_FILE"
+	psc_calls_file="$TMP_DIR/psc.calls"
+	printf '0\n' >"$psc_calls_file"
+	incus() {
+		local n
+		n=$(cat "$psc_calls_file")
+		printf '%s\n' "$((n + 1))" >"$psc_calls_file"
+		echo "error: admission slot budget full" >&2
+		return 1
+	}
+	res=$(pool_session_count fw0)
+	pool_query_err_sync
+	[[ "$res" == VOID && "$(cat "$psc_calls_file")" == 1 && "$POOL_QUERY_ERR" == *"admission slot budget full"* ]]
+) && psc_behavior_ok=1
+if [[ "$psc_behavior_ok" == 1 ]]; then
+	ok "pool_session_count single-exec preserves POOL_QUERY_ERR across command substitution"
+else
+	bad "pool_session_count failed single-exec or POOL_QUERY_ERR preservation across command substitution"
+fi
+
+# Behavioral checks for failover_poll_pool_sessions.
+poll_run_sequence() {
+	local seq_file="$TMP_DIR/poll.seq" count_file="$TMP_DIR/poll.calls"
+	printf '%s\n' "$@" >"$seq_file"
+	printf '0\n' >"$count_file"
+	# shellcheck disable=SC2329 # invoked indirectly via failover_poll_pool_sessions
+	mock_pool_query() {
+		local n
+		n=$(cat "$count_file")
+		n=$((n + 1))
+		printf '%s\n' "$n" >"$count_file"
+		sed -n "${n}p" "$seq_file"
+	}
+	failover_poll_pool_sessions mock_pool_query fw0 "$#" 0 5
+}
+got=$(poll_run_sequence 2 0 0)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == 2 && "$calls" == 1 ]]; then
+	ok "failover_poll_pool_sessions breaks immediately on first count >= 1"
+else
+	bad "failover_poll_pool_sessions immediate hit: want 2 in 1 call, got '${got}' in '${calls}'"
+fi
+
+got=$(poll_run_sequence 08)
+if [[ "$got" == 8 ]]; then
+	ok "failover_poll_pool_sessions normalizes leading-zero counts safely in base 10"
+else
+	bad "failover_poll_pool_sessions octal-safe count: want 8, got '${got}'"
+fi
+
+got=$(poll_run_sequence 0 0 1 0)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == 1 && "$calls" == 3 ]]; then
+	ok "failover_poll_pool_sessions tolerates transient 0 during handshake and returns 1 once established"
+else
+	bad "failover_poll_pool_sessions transient 0: want 1 in 3 calls, got '${got}' in '${calls}'"
+fi
+
+got=$(poll_run_sequence VOID 1 0)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == 1 && "$calls" == 2 ]]; then
+	ok "failover_poll_pool_sessions recovers from transient VOID when a later poll observes a session"
+else
+	bad "failover_poll_pool_sessions transient VOID: want 1 in 2 calls, got '${got}' in '${calls}'"
+fi
+
+got=$(poll_run_sequence VOID VOID VOID VOID)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == VOID && "$calls" == 4 ]]; then
+	ok "failover_poll_pool_sessions preserves VOID when every query returns VOID"
+else
+	bad "failover_poll_pool_sessions all-VOID: want VOID in 4 calls, got '${got}' in '${calls}'"
+fi
+
+got=$(poll_run_sequence 0 VOID VOID)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == VOID && "$calls" == 3 ]]; then
+	ok "failover_poll_pool_sessions returns VOID when early 0 is followed by admission VOIDs"
+else
+	bad "failover_poll_pool_sessions 0-then-VOIDs: want VOID in 3 calls, got '${got}' in '${calls}'"
+fi
+
+got=$(poll_run_sequence VOID 0 VOID)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == VOID && "$calls" == 3 ]]; then
+	ok "failover_poll_pool_sessions returns VOID when latest sample is VOID"
+else
+	bad "failover_poll_pool_sessions VOID/0/VOID: want VOID in 3 calls, got '${got}' in '${calls}'"
+fi
+
+got=$(poll_run_sequence VOID 0)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == 0 && "$calls" == 2 ]]; then
+	ok "failover_poll_pool_sessions returns 0 when an in-window 0 follows a transient VOID"
+else
+	bad "failover_poll_pool_sessions VOID-then-0: want 0 in 2 calls, got '${got}' in '${calls}'"
+fi
+
+# shellcheck disable=SC2329 # invoked indirectly via failover_poll_pool_sessions
+mock_pool_query_fail() { return 1; }
+got=$(set -e; failover_poll_pool_sessions mock_pool_query_fail fw0 3 0 5)
+if [[ "$got" == VOID ]]; then
+	ok "failover_poll_pool_sessions preserves VOID without aborting under set -e when query fails"
+else
+	bad "failover_poll_pool_sessions failing query under set -e: want VOID, got '${got}'"
+fi
+
+# shellcheck disable=SC2329 # invoked indirectly via failover_poll_pool_sessions
+mock_pool_query_stdout_on_fail() { echo 1; return 1; }
+got=$(set -e; failover_poll_pool_sessions mock_pool_query_stdout_on_fail fw0 2 0 5)
+if [[ "$got" == VOID ]]; then
+	ok "failover_poll_pool_sessions rejects stdout when query_fn exits non-zero"
+else
+	bad "failover_poll_pool_sessions stdout on non-zero exit: want VOID, got '${got}'"
+fi
+
+got=$(poll_run_sequence 0 0 0 0)
+calls=$(cat "$TMP_DIR/poll.calls")
+if [[ "$got" == 0 && "$calls" == 4 ]]; then
+	ok "failover_poll_pool_sessions returns 0 when no pool translation ever appears"
+else
+	bad "failover_poll_pool_sessions all-zero: want 0 in 4 calls, got '${got}' in '${calls}'"
+fi
+
+# Verify non-zero poll interval is honored and max_wall_seconds caps slow polling.
+printf '0\n' >"$TMP_DIR/wall.calls"
+# shellcheck disable=SC2329 # invoked indirectly via failover_poll_pool_sessions
+mock_pool_query_zero_counted() {
+	local n
+	n=$(cat "$TMP_DIR/wall.calls")
+	printf '%s\n' "$((n + 1))" >"$TMP_DIR/wall.calls"
+	echo 0
+}
+t_start=$(python3 -c 'import time; print(time.monotonic())')
+got=$(failover_poll_pool_sessions mock_pool_query_zero_counted fw0 3 0.2 5)
+t_end=$(python3 -c 'import time; print(time.monotonic())')
+calls=$(cat "$TMP_DIR/wall.calls")
+if [[ "$got" == 0 && "$calls" == 3 ]] &&
+   python3 -c "import sys; sys.exit(0 if float(sys.argv[2]) - float(sys.argv[1]) >= 0.45 else 1)" "$t_start" "$t_end"; then
+	ok "failover_poll_pool_sessions honors non-zero poll interval"
+else
+	bad "failover_poll_pool_sessions interval check failed (got=${got} calls=${calls} dt=$(python3 -c "print(round(float('$t_end')-float('$t_start'),3))"))"
+fi
+
+printf '0\n' >"$TMP_DIR/deadline.calls"
+# shellcheck disable=SC2329 # invoked indirectly via failover_poll_pool_sessions
+mock_pool_query_slow_zero() {
+	local n
+	n=$(cat "$TMP_DIR/deadline.calls")
+	printf '%s\n' "$((n + 1))" >"$TMP_DIR/deadline.calls"
+	sleep 0.35
+	echo 0
+}
+got=$(failover_poll_pool_sessions mock_pool_query_slow_zero fw0 20 0.1 2)
+calls=$(cat "$TMP_DIR/deadline.calls")
+if [[ "$got" == 0 && "$calls" -lt 8 ]]; then
+	ok "failover_poll_pool_sessions stops at max_wall_seconds deadline (stopped after ${calls}/20 polls)"
+else
+	bad "failover_poll_pool_sessions max_wall_seconds deadline failed (got=${got} calls=${calls})"
+fi
+
+printf '0\n' >"$TMP_DIR/overdue.calls"
+# shellcheck disable=SC2329 # invoked indirectly via failover_poll_pool_sessions
+mock_pool_query_void_then_overdue_zero() {
+	local n
+	n=$(cat "$TMP_DIR/overdue.calls")
+	n=$((n + 1))
+	printf '%s\n' "$n" >"$TMP_DIR/overdue.calls"
+	if (( n == 1 )); then
+		echo VOID
+	else
+		sleep 1.2
+		echo 0
+	fi
+}
+got=$(failover_poll_pool_sessions mock_pool_query_void_then_overdue_zero fw0 4 0 1)
+if [[ "$got" == VOID ]]; then
+	ok "failover_poll_pool_sessions refuses an overdue 0 completed after max_wall_seconds following VOID"
+else
+	bad "failover_poll_pool_sessions overdue 0 after VOID: want VOID, got '${got}'"
+fi
+
+# Behavioral checks for failover_start_pool_probe failure isolation (#18567 / #19205).
+printf 'stale iperf Done.\n' >"$TMP_DIR/stale-rmfail.log"
+RM_FAIL_LAUNCHED=0
+incus() {
+	[[ "$1" == exec && "$2" == "$CLUSTER_LAN_HOST" && "$3" == -- ]] || return 90
+	shift 3
+	if [[ "$1" == rm ]]; then
+		return 1
+	fi
+	RM_FAIL_LAUNCHED=1
+	return 0
+}
+if ! failover_start_pool_probe 10.0.62.240 192.0.2.1 5209 "$TMP_DIR/stale-rmfail.log" "$TMP_DIR/stale-rmfail.pid" 6 12 &&
+   [[ "$RM_FAIL_LAUNCHED" == 0 && ! -e "$TMP_DIR/stale-rmfail.pid" ]]; then
+	ok "failover_start_pool_probe fails without launching when stale-log rm exec fails"
+else
+	bad "failover_start_pool_probe must fail without launching when rm exec fails"
+fi
+
+printf 'stale iperf Done.\n' >"$TMP_DIR/stale-launchfail.log"
+incus() {
+	[[ "$1" == exec && "$2" == "$CLUSTER_LAN_HOST" && "$3" == -- ]] || return 90
+	shift 3
+	if [[ "$1" == rm ]]; then
+		"$@"
+		return $?
+	fi
+	return 1
+}
+if ! failover_start_pool_probe 10.0.62.240 192.0.2.1 5209 "$TMP_DIR/stale-launchfail.log" "$TMP_DIR/stale-launchfail.pid" 6 12 &&
+   [[ ! -e "$TMP_DIR/stale-launchfail.log" ]]; then
+	ok "failover_start_pool_probe removes stale log before launch failure returns non-zero"
+else
+	bad "failover_start_pool_probe must remove stale log and return non-zero on launch failure"
+fi
+
+# Behavioral end-to-end checks for failover_start_pool_probe + live polling +
+# failover_wait_pool_probe with fake iperf3 binaries.
+incus() {
+	[[ "$1" == exec && "$2" == "$CLUSTER_LAN_HOST" && "$3" == -- ]] || return 90
+	shift 3
+	"$@"
+}
+mkdir -p "$TMP_DIR/pool-bin"
+cat >"$TMP_DIR/pool-bin/iperf3" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"${POOL_MOCK_ARGS_FILE}"
+mode="${POOL_MOCK_MODE:-live}"
+case "$mode" in
+live)
+	echo "[  5]   0.00-0.50   sec   400 MBytes  6.85 Gbits/sec  sender"
+	sleep 1.2 &
+	child=$!
+	trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true' TERM EXIT
+	wait "$child"
+	echo "[  5]   0.00-1.20   sec  1.00 GBytes  6.85 Gbits/sec  receiver"
+	echo "iperf Done."
+	;;
+busy)
+	echo "iperf3: error - the server is busy running a test. try again later"
+	exit 1
+	;;
+hung)
+	echo "[  5]   0.00-1.00   sec   0.00 Bytes  0.00 bits/sec  sender"
+	sleep 60 &
+	child=$!
+	trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true' TERM EXIT
+	wait "$child"
+	;;
+sigterm_ignore)
+	trap '' TERM
+	echo "[  5]   0.00-1.00   sec   0.00 Bytes  0.00 bits/sec  sender"
+	while :; do
+		sleep 0.1
+	done
+	;;
+esac
+MOCK
+chmod +x "$TMP_DIR/pool-bin/iperf3"
+PATH="${TMP_DIR}/pool-bin:${PATH}"
+export PATH
+
+POOL_MOCK_ARGS_FILE="$TMP_DIR/post-live.args"
+POOL_MOCK_MODE=live
+export POOL_MOCK_ARGS_FILE POOL_MOCK_MODE
+if failover_start_pool_probe 10.0.62.240 192.0.2.1 5209 "$TMP_DIR/post-live.log" "$TMP_DIR/post-live.pid" 6 12; then
+	live_pid=$(cat "$TMP_DIR/post-live.pid" 2>/dev/null || true)
+	# Query returns 1 ONLY while the probe supervisor is alive, modeling clean
+	# session expiry after transfer completion (#19175 / #19205).
+	# shellcheck disable=SC2329 # invoked indirectly via failover_poll_pool_sessions
+	mock_live_session_query() {
+		if [[ -n "$live_pid" ]] && kill -0 "$live_pid" 2>/dev/null; then
+			echo 1
+		else
+			echo 0
+		fi
+	}
+	live_pool=$(failover_poll_pool_sessions mock_live_session_query fw0 8 0.1 5)
+	done_before_wait=0
+	grep -q 'iperf Done' "$TMP_DIR/post-live.log" 2>/dev/null && done_before_wait=1
+	if failover_wait_pool_probe "$TMP_DIR/post-live.pid" 10.0.62.240 192.0.2.1 5209 5 0.05; then
+		wait_rc=0
+	else
+		wait_rc=$?
+	fi
+	live_log=$(cat "$TMP_DIR/post-live.log" 2>/dev/null || true)
+	live_verdict=$(failover_pool_probe_verdict "$live_log")
+	live_args=$(cat "$TMP_DIR/post-live.args" 2>/dev/null || true)
+	if [[ "$live_pool" == 1 && "$done_before_wait" == 0 && "$wait_rc" == 0 && "$live_verdict" == pass ]] &&
+	   ! kill -0 "$live_pid" 2>/dev/null &&
+	   [[ " $live_args " == *" --connect-timeout 3000 "* && " $live_args " == *" -B 10.0.62.240 "* &&
+	      " $live_args " == *" -t 6 "* && " $live_args " == *" -c 192.0.2.1 "* && " $live_args " == *" -p 5209 "* ]]; then
+		ok "live pool probe is sampled while active and waited to completion before scoring iperf Done."
+	else
+		bad "live pool probe lifecycle failed (pool=${live_pool} done_before_wait=${done_before_wait} wait_rc=${wait_rc} verdict=${live_verdict} args='${live_args}')"
+	fi
+else
+	bad "failover_start_pool_probe failed to launch live mock probe"
+fi
+
+POOL_MOCK_ARGS_FILE="$TMP_DIR/post-busy.args"
+POOL_MOCK_MODE=busy
+export POOL_MOCK_ARGS_FILE POOL_MOCK_MODE
+if failover_start_pool_probe 10.0.62.240 192.0.2.1 5209 "$TMP_DIR/post-busy.log" "$TMP_DIR/post-busy.pid" 6 12 &&
+   failover_wait_pool_probe "$TMP_DIR/post-busy.pid" 10.0.62.240 192.0.2.1 5209 5 0.05 &&
+   [[ "$(failover_pool_probe_verdict "$(cat "$TMP_DIR/post-busy.log")")" == busy ]]; then
+	ok "failover_wait_pool_probe handles an already-exited busy probe cleanly"
+else
+	bad "failover_wait_pool_probe failed on an already-exited busy probe"
+fi
+
+# Missing, empty, and corrupt pidfiles must return inspection error code 2 (not 0 or 124).
+: >"$TMP_DIR/empty.pid"
+printf 'not-a-pid\n' >"$TMP_DIR/corrupt.pid"
+pid_err_ok=1
+for bad_pidfile in "$TMP_DIR/missing.pid" "$TMP_DIR/empty.pid" "$TMP_DIR/corrupt.pid"; do
+	if failover_wait_pool_probe "$bad_pidfile" 10.0.62.240 192.0.2.1 5209 1 0.05; then
+		rc=0
+	else
+		rc=$?
+	fi
+	if [[ "$rc" != 2 ]]; then
+		pid_err_ok=0
+		bad "failover_wait_pool_probe on ${bad_pidfile}: want rc=2, got rc=${rc}"
+	fi
+done
+if [[ "$pid_err_ok" == 1 ]]; then
+	ok "failover_wait_pool_probe returns rc=2 on missing, empty, and corrupt pidfiles"
+fi
+
+# Hung SIGTERM-ignoring probe timeout (rc=124) + SIGKILL child cleanup + negative-tuple isolation.
+POOL_MOCK_ARGS_FILE="$TMP_DIR/post-other.args"
+POOL_MOCK_MODE=hung
+export POOL_MOCK_ARGS_FILE POOL_MOCK_MODE
+failover_start_pool_probe 10.0.62.240 192.0.2.1 5210 "$TMP_DIR/post-other.log" "$TMP_DIR/post-other.pid" 60 90
+other_pid=$(cat "$TMP_DIR/post-other.pid" 2>/dev/null || true)
+
+# Negative-tuple test: wrong port against post-other.pid must exit 0 and leave other_pid untouched.
+if failover_wait_pool_probe "$TMP_DIR/post-other.pid" 10.0.62.240 192.0.2.1 5209 1 0.05 &&
+   kill -0 "$other_pid" 2>/dev/null; then
+	ok "failover_wait_pool_probe ignores a mismatched port tuple without killing the other client"
+else
+	bad "failover_wait_pool_probe mismatched port tuple check failed"
+fi
+
+POOL_MOCK_ARGS_FILE="$TMP_DIR/post-hung.args"
+POOL_MOCK_MODE=sigterm_ignore
+export POOL_MOCK_ARGS_FILE POOL_MOCK_MODE
+failover_start_pool_probe 10.0.62.240 192.0.2.1 5209 "$TMP_DIR/post-hung.log" "$TMP_DIR/post-hung.pid" 6 12
+hung_pid=$(cat "$TMP_DIR/post-hung.pid" 2>/dev/null || true)
+hung_child_pid=""
+for _ in {1..20}; do
+	hung_child_pid=$(pgrep -P "$hung_pid" 2>/dev/null | head -n1 || true)
+	[[ -n "$hung_child_pid" ]] && break
+	sleep 0.02
+done
+
+if failover_wait_pool_probe "$TMP_DIR/post-hung.pid" 10.0.62.240 192.0.2.1 5209 1 0.05; then
+	hung_rc=0
+else
+	hung_rc=$?
+fi
+if [[ "$hung_rc" == 124 && -n "$hung_child_pid" ]] &&
+   ! kill -0 "$hung_pid" 2>/dev/null &&
+   ! kill -0 "$hung_child_pid" 2>/dev/null &&
+   kill -0 "$other_pid" 2>/dev/null &&
+   [[ "$(failover_pool_probe_verdict "$(cat "$TMP_DIR/post-hung.log")")" == fail ]]; then
+	ok "failover_wait_pool_probe returns rc=124 and SIGKILLs a SIGTERM-ignoring probe + child without disturbing another port"
+else
+	bad "failover_wait_pool_probe SIGTERM-ignoring cleanup failed (rc=${hung_rc} hung_pid=${hung_pid} hung_child=${hung_child_pid})"
+fi
+failover_wait_pool_probe "$TMP_DIR/post-other.pid" 10.0.62.240 192.0.2.1 5210 0 0.05 || true
+
+# Transport failure on incus exec inside failover_wait_pool_probe returns rc=2.
+incus() { return 1; }
+if failover_wait_pool_probe "$TMP_DIR/post-busy.pid" 10.0.62.240 192.0.2.1 5209 1 0.05; then
+	transport_rc=0
+else
+	transport_rc=$?
+fi
+if [[ "$transport_rc" == 2 ]]; then
+	ok "failover_wait_pool_probe returns rc=2 on incus exec transport failure"
+else
+	bad "failover_wait_pool_probe transport failure: want rc=2, got rc=${transport_rc}"
+fi
+# Restore incus mock for EXIT trap cleanup.
+incus() {
+	[[ "$1" == exec && "$2" == "$CLUSTER_LAN_HOST" && "$3" == -- ]] || return 90
+	shift 3
+	"$@"
+}
 
 echo "----------------------------------------"
 echo "failover client selftest: $PASS passed, $FAIL failed"
