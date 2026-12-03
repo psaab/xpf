@@ -5,7 +5,9 @@
 // verbatim; shared test-support helpers live in afxdp/tests_support.rs.
 #![allow(unused_imports)]
 
-use super::poll_descriptor::{EmbeddedIcmpReversal, try_reverse_embedded_icmp_error};
+use super::poll_descriptor::{
+    EmbeddedIcmpArrival, EmbeddedIcmpReversal, try_reverse_embedded_icmp_error,
+};
 use super::test_fixtures::*;
 use super::tests_support::*;
 use super::worker::WorkerTxPipeline;
@@ -1672,6 +1674,7 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_on_flowless_path_5690_impl_w
             123,
             None,
             None,
+            EmbeddedIcmpArrival::default(),
         );
         assert!(
             matches!(outcome, EmbeddedIcmpReversal::Dropped),
@@ -2414,7 +2417,16 @@ fn poll_descriptor_co_moved_pmtud_admitted_as_related_16053() {
     ]);
     let mut snapshot = nat_snapshot_with_fabric();
     snapshot.policies.clear();
-    let forwarding = build_forwarding_state(&snapshot);
+    let mut forwarding = build_forwarding_state(&snapshot);
+    // #19164: the client's live neighbor. The ICMP return now takes the
+    // reply's route, and a reply serves the reverse's stored MAC only while
+    // that MAC is still the live neighbor (#11315, `cached_session_resolution`).
+    forwarding.neighbors.insert(
+        (24, IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102))),
+        crate::afxdp::types::NeighborEntry {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        },
+    );
     let router_ip = Ipv4Addr::new(10, 0, 0, 1);
     let snat_ip = Ipv4Addr::new(172, 16, 80, 8);
     let client_ip = Ipv4Addr::new(10, 0, 61, 102);
@@ -2682,10 +2694,23 @@ fn poll_descriptor_unowned_claimed_zone_pmtud_denied_16053() {
         }],
         ..Default::default()
     });
-    let forwarding = build_forwarding_state(&snapshot);
+    let mut forwarding = build_forwarding_state(&snapshot);
+    // #19164: the client's live neighbor. The ICMP return now takes the
+    // reply's route, and a reply serves the reverse's stored MAC only while
+    // that MAC is still the live neighbor (#11315, `cached_session_resolution`).
+    forwarding.neighbors.insert(
+        (26, IpAddr::V4(Ipv4Addr::new(10, 0, 62, 102))),
+        crate::afxdp::types::NeighborEntry {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        },
+    );
     let router_ip = Ipv4Addr::new(10, 0, 0, 1);
     let snat_ip = Ipv4Addr::new(172, 16, 80, 8);
-    let client_ip = Ipv4Addr::new(10, 0, 61, 102);
+    // #19164: the client lives on `reth3.0`'s subnet (10.0.62.0/24), so the
+    // FIB, like the stored delivery, reaches it out the RG3 interface. The
+    // ICMP return now takes the reply's route; a client the FIB places on the
+    // LAN would be delivered out the LAN, and RG3 would never be judged.
+    let client_ip = Ipv4Addr::new(10, 0, 62, 102);
     let server_ip = Ipv4Addr::new(1, 1, 1, 1);
     let snat_port: u16 = 40000;
     let client_port: u16 = 12345;
@@ -2911,6 +2936,825 @@ fn poll_descriptor_unowned_claimed_zone_pmtud_denied_16053() {
         dbg.policy_deny, 0,
         "non-ForwardCandidate refusal must not emit a policy deny"
     );
+}
+
+/// #19164 (review fold 2; rebased onto #19171 Stage A): the unowned #16053
+/// shape on a split node. RG3 (`reth3.0`, the client's subnet 10.0.62.0/24) is
+/// the peer's; since #19171 Stage A its connected prefix stays in the transit
+/// FIB (`connected_rg_peer_owned: true`) and live HA judges egress 26 as
+/// `HAInactive` rather than falling through to the active WAN default (RG1).
+/// The local reverse was resolved out `reth3.0` while RG3 was active here, and
+/// its stamp is stale (the poll pass stamps the forwarding generation, #11373).
+///
+/// The error takes the reply's verdict (`reverse_reply_resolution`), which
+/// judges RG3 inactive on this fabric-link arrival and drops it without
+/// forwarding.
+#[test]
+fn poll_descriptor_unowned_peer_owned_stale_local_reverse_pmtud_denied_19164() {
+    // The poll drivers run on a fixed clock (now_secs=123); the HA
+    // lease must be active at THAT time, not at wall-clock now.
+    let now_secs = 123;
+    let ha_state = BTreeMap::from([
+        (
+            1,
+            HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: now_secs,
+            lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        ),
+        (
+            2,
+            HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: now_secs,
+            lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        ),
+    ]);
+    let mut snapshot = nat_snapshot_with_fabric();
+    snapshot.policies.clear();
+    snapshot.interfaces.push(InterfaceSnapshot {
+        name: "reth3.0".to_string(),
+        zone: "lan".to_string(),
+        linux_name: "ge-0-0-3".to_string(),
+        ifindex: 26,
+        redundancy_group: 3,
+        // The production split shape (#19171 Stage A): RG3 is the peer's;
+        // its connected prefix stays in the transit FIB and is judged by live HA.
+        connected_rg_peer_owned: true,
+        hardware_addr: "02:bf:72:03:00:01".to_string(),
+        addresses: vec![InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "10.0.62.1/24".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut forwarding = build_forwarding_state(&snapshot);
+    forwarding.neighbors.insert(
+        (26, IpAddr::V4(Ipv4Addr::new(10, 0, 62, 102))),
+        crate::afxdp::types::NeighborEntry {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        },
+    );
+    let router_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let snat_ip = Ipv4Addr::new(172, 16, 80, 8);
+    let client_ip = Ipv4Addr::new(10, 0, 62, 102);
+    let server_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let snat_port: u16 = 40000;
+    let client_port: u16 = 12345;
+    let mut frame = build_icmp_te_frame_v4_with_mac(
+        router_ip,
+        snat_ip,
+        server_ip,
+        snat_port,
+        80,
+        PROTO_TCP,
+        TEST_FABRIC_MAC,
+    );
+    let [_, _, hi, lo] = TEST_WAN_ZONE_ID.to_be_bytes();
+    frame[6..12].copy_from_slice(&[0x02, 0xbf, 0x72, FABRIC_ZONE_MAC_MAGIC, hi, lo]);
+    n6472_patch_ptb(&mut frame, 34);
+    frame[14 + 8] = 64;
+    frame[14 + 10..14 + 12].copy_from_slice(&[0, 0]);
+    let outer_csum = checksum16(&frame[14..34]);
+    frame[14 + 10..14 + 12].copy_from_slice(&outer_csum.to_be_bytes());
+    let meta = UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+        ingress_ifindex: 21,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: frame.len() as u16,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_ICMP,
+        config_generation: 7,
+        fib_generation: 9,
+        ..UserspaceDpMeta::default()
+    };
+    assert_eq!(
+        parse_zone_encoded_fabric_ingress_from_frame(
+            &frame,
+            meta,
+            &forwarding,
+            &ha_state,
+            now_secs
+        ),
+        ZoneEncodedFabricStamp::Ambiguous {
+            zone_id: TEST_WAN_ZONE_ID,
+            ifindex: None
+        },
+        "unowned-claim PMTUD stamp must be Ambiguous at stage 9 (#16053)"
+    );
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 21, 0);
+    binding.interface = Arc::<str>::from("ge-0-0-0");
+    let mut sessions = SessionTable::new();
+    let forward_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(client_ip),
+        dst_ip: IpAddr::V4(server_ip),
+        src_port: client_port,
+        dst_port: 80,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    assert!(sessions.install_with_protocol(
+        forward_key.clone(),
+        SessionDecision {
+            resolution: ForwardingResolution {
+                disposition: ForwardingDisposition::ForwardCandidate,
+                local_ifindex: 0,
+                egress_ifindex: 26,
+                tx_ifindex: 26,
+                tunnel_endpoint_id: 0,
+                next_hop: Some(IpAddr::V4(client_ip)),
+                neighbor_mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                src_mac: Some(TEST_LAN_MAC),
+                tx_vlan_id: 0,
+                source_ifindex: 0,
+                route_mtu: 0,
+                transport_route_mtu: 0,
+            },
+            nat: NatDecision {
+                rewrite_src: Some(IpAddr::V4(snat_ip)),
+                rewrite_dst: None,
+                rewrite_src_port: Some(snat_port),
+                rewrite_dst_port: None,
+                source_nat_icmp: None,
+                nat64: false,
+                nptv6: false,
+            },
+            install_table_domain: 0,
+            install_table_check: 0,
+        },
+        SessionMetadata { forward_wire_alias_origin: false,
+            ingress_zone: TEST_LAN_ZONE_ID,
+            egress_zone: TEST_WAN_ZONE_ID,
+            ingress_zone_check: 0,
+            egress_zone_check: 0,
+            ingress_ifindex: 0,
+            ingress_vlan_id: 0,
+            forward_ingress_vlan_id: None,
+            owner_rg_id: 0,
+            fabric_ingress: false,
+            is_reverse: false,
+            nat64_reverse: None,
+            log_session_init: false,
+            log_session_close: false,
+            policy_id: 0,
+            inactivity_timeout_ns: None,
+            policy_counter_idx: 0,
+            policy_counter: None,
+            nat_scope_ifindex: None,
+        },
+        123_000_000_000,
+        PROTO_TCP,
+        0x18,
+    ));
+    // Reverse companion whose cached delivery egresses the RG-3
+    // interface (26): owner RG 3 is not forwarding-active locally.
+    {
+        let reverse_key = crate::session::reverse_session_key(
+            &forward_key,
+            NatDecision {
+            rewrite_src: Some(IpAddr::V4(snat_ip)),
+            rewrite_dst: None,
+            rewrite_src_port: Some(snat_port),
+            rewrite_dst_port: None,
+            source_nat_icmp: None,
+            nat64: false,
+            nptv6: false,
+            },
+        );
+        assert!(
+            sessions.install_with_protocol_with_origin(
+            reverse_key,
+            SessionDecision {
+                resolution: ForwardingResolution {
+                    disposition: ForwardingDisposition::ForwardCandidate,
+                    local_ifindex: 0,
+                    egress_ifindex: 26,
+                    tx_ifindex: 26,
+                    tunnel_endpoint_id: 0,
+                    next_hop: Some(IpAddr::V4(client_ip)),
+                    neighbor_mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                    src_mac: Some(TEST_LAN_MAC),
+                    tx_vlan_id: 0,
+                    source_ifindex: 0,
+                    route_mtu: 0,
+                    transport_route_mtu: 0,
+                },
+                nat: NatDecision {
+                    rewrite_src: Some(IpAddr::V4(snat_ip)),
+                    rewrite_dst: None,
+                    rewrite_src_port: Some(snat_port),
+                    rewrite_dst_port: None,
+                    source_nat_icmp: None,
+                    nat64: false,
+                    nptv6: false,
+                    }
+                    .reverse(
+                        IpAddr::V4(client_ip),
+                        IpAddr::V4(server_ip),
+                        client_port,
+                        80
+                    ),
+                install_table_domain: 0,
+                install_table_check: 0,
+            },
+            SessionMetadata { forward_wire_alias_origin: false,
+                ingress_zone: TEST_WAN_ZONE_ID,
+                egress_zone: TEST_LAN_ZONE_ID,
+                ingress_zone_check: 0,
+                egress_zone_check: 0,
+                ingress_ifindex: 0,
+                ingress_vlan_id: 0,
+                forward_ingress_vlan_id: None,
+                owner_rg_id: 0,
+                fabric_ingress: false,
+                is_reverse: true,
+                nat64_reverse: None,
+                log_session_init: false,
+                log_session_close: false,
+                policy_id: 0,
+                inactivity_timeout_ns: None,
+                policy_counter_idx: 0,
+                policy_counter: None,
+                nat_scope_ifindex: None,
+            },
+            crate::session::SessionOrigin::ReverseFlow,
+            123_000_000_000,
+            PROTO_TCP,
+            0x18,
+            )
+        );
+    }
+    let (batch, dbg) = txn_run_descriptor_checked(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &frame,
+        meta,
+        true,
+    );
+    let fib = crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic(
+        &forwarding,
+        &Arc::new(ShardedNeighborMap::new()),
+        IpAddr::V4(client_ip),
+    )
+    .resolution;
+    assert_eq!(
+        (fib.disposition, fib.egress_ifindex),
+        (ForwardingDisposition::ForwardCandidate, 26),
+        "FIXTURE (#19171 Stage A): RG3's peer-owned connected prefix stays in transit FIB \
+         (egress 26, judged HAInactive by live HA rather than falling through to WAN default) \
+         ({fib:?})"
+    );
+    assert_eq!(batch.invalid_fabric_stamp_drops, 0);
+    assert!(
+        binding.scratch.scratch_forwards.is_empty(),
+        "an unowned client's PTB must not be forwarded (#16053, #19164)"
+    );
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1, "recycled exactly once");
+    assert_eq!(dbg.ha_inactive, 1, "the unowned delivery must count HA-inactive once, as on master");
+    assert_eq!(dbg.policy_deny, 0, "no policy deny");
+}
+
+/// #19164 (review fold 2; v3): the same split shape, with the reverse's stored
+/// resolution the FabricRedirect a demote leaves behind. The error arrives over
+/// the fabric link.
+/// - The WAN answer is wrong here (#19171).
+/// - A reply arriving this way is dropped, never sent back over the fabric to the
+///   peer that redirected it (the anti-loop of
+///   `fabric_reply_on_alias_reverse_is_dropped_not_bounced_18531`).
+/// - Under v3 the error takes the reply's verdict, so it is not forwarded at
+///   all. That also covers "not by the WAN egress".
+///
+/// Master queued one forward here, as fold 2 recorded.
+#[test]
+fn poll_descriptor_unowned_peer_owned_stored_redirect_pmtud_not_out_the_wan_19164() {
+    // The poll drivers run on a fixed clock (now_secs=123); the HA
+    // lease must be active at THAT time, not at wall-clock now.
+    let now_secs = 123;
+    let ha_state = BTreeMap::from([
+        (
+            1,
+            HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: now_secs,
+            lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        ),
+        (
+            2,
+            HAGroupRuntime {
+            active: true,
+            watchdog_timestamp: now_secs,
+            lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        ),
+    ]);
+    let mut snapshot = nat_snapshot_with_fabric();
+    snapshot.policies.clear();
+    snapshot.interfaces.push(InterfaceSnapshot {
+        name: "reth3.0".to_string(),
+        zone: "lan".to_string(),
+        linux_name: "ge-0-0-3".to_string(),
+        ifindex: 26,
+        redundancy_group: 3,
+        // The production split shape (#19171 Stage A): RG3 is the peer's;
+        // its connected prefix stays in the transit FIB and is judged by live HA.
+        connected_rg_peer_owned: true,
+        hardware_addr: "02:bf:72:03:00:01".to_string(),
+        addresses: vec![InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "10.0.62.1/24".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut forwarding = build_forwarding_state(&snapshot);
+    forwarding.neighbors.insert(
+        (26, IpAddr::V4(Ipv4Addr::new(10, 0, 62, 102))),
+        crate::afxdp::types::NeighborEntry {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        },
+    );
+    let router_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let snat_ip = Ipv4Addr::new(172, 16, 80, 8);
+    let client_ip = Ipv4Addr::new(10, 0, 62, 102);
+    let server_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let snat_port: u16 = 40000;
+    let client_port: u16 = 12345;
+    let mut frame = build_icmp_te_frame_v4_with_mac(
+        router_ip,
+        snat_ip,
+        server_ip,
+        snat_port,
+        80,
+        PROTO_TCP,
+        TEST_FABRIC_MAC,
+    );
+    let [_, _, hi, lo] = TEST_WAN_ZONE_ID.to_be_bytes();
+    frame[6..12].copy_from_slice(&[0x02, 0xbf, 0x72, FABRIC_ZONE_MAC_MAGIC, hi, lo]);
+    n6472_patch_ptb(&mut frame, 34);
+    frame[14 + 8] = 64;
+    frame[14 + 10..14 + 12].copy_from_slice(&[0, 0]);
+    let outer_csum = checksum16(&frame[14..34]);
+    frame[14 + 10..14 + 12].copy_from_slice(&outer_csum.to_be_bytes());
+    let meta = UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+        ingress_ifindex: 21,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: frame.len() as u16,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_ICMP,
+        config_generation: 7,
+        fib_generation: 9,
+        ..UserspaceDpMeta::default()
+    };
+    assert_eq!(
+        parse_zone_encoded_fabric_ingress_from_frame(
+            &frame,
+            meta,
+            &forwarding,
+            &ha_state,
+            now_secs
+        ),
+        ZoneEncodedFabricStamp::Ambiguous {
+            zone_id: TEST_WAN_ZONE_ID,
+            ifindex: None
+        },
+        "unowned-claim PMTUD stamp must be Ambiguous at stage 9 (#16053)"
+    );
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 21, 0);
+    binding.interface = Arc::<str>::from("ge-0-0-0");
+    let mut sessions = SessionTable::new();
+    let forward_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(client_ip),
+        dst_ip: IpAddr::V4(server_ip),
+        src_port: client_port,
+        dst_port: 80,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    assert!(sessions.install_with_protocol(
+        forward_key.clone(),
+        SessionDecision {
+            resolution: ForwardingResolution {
+                disposition: ForwardingDisposition::ForwardCandidate,
+                local_ifindex: 0,
+                egress_ifindex: 26,
+                tx_ifindex: 26,
+                tunnel_endpoint_id: 0,
+                next_hop: Some(IpAddr::V4(client_ip)),
+                neighbor_mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                src_mac: Some(TEST_LAN_MAC),
+                tx_vlan_id: 0,
+                source_ifindex: 0,
+                route_mtu: 0,
+                transport_route_mtu: 0,
+            },
+            nat: NatDecision {
+                rewrite_src: Some(IpAddr::V4(snat_ip)),
+                rewrite_dst: None,
+                rewrite_src_port: Some(snat_port),
+                rewrite_dst_port: None,
+                source_nat_icmp: None,
+                nat64: false,
+                nptv6: false,
+            },
+            install_table_domain: 0,
+            install_table_check: 0,
+        },
+        SessionMetadata { forward_wire_alias_origin: false,
+            ingress_zone: TEST_LAN_ZONE_ID,
+            egress_zone: TEST_WAN_ZONE_ID,
+            ingress_zone_check: 0,
+            egress_zone_check: 0,
+            ingress_ifindex: 0,
+            ingress_vlan_id: 0,
+            forward_ingress_vlan_id: None,
+            owner_rg_id: 0,
+            fabric_ingress: false,
+            is_reverse: false,
+            nat64_reverse: None,
+            log_session_init: false,
+            log_session_close: false,
+            policy_id: 0,
+            inactivity_timeout_ns: None,
+            policy_counter_idx: 0,
+            policy_counter: None,
+            nat_scope_ifindex: None,
+        },
+        123_000_000_000,
+        PROTO_TCP,
+        0x18,
+    ));
+    // Reverse companion whose cached delivery egresses the RG-3
+    // interface (26): owner RG 3 is not forwarding-active locally.
+    {
+        let reverse_key = crate::session::reverse_session_key(
+            &forward_key,
+            NatDecision {
+            rewrite_src: Some(IpAddr::V4(snat_ip)),
+            rewrite_dst: None,
+            rewrite_src_port: Some(snat_port),
+            rewrite_dst_port: None,
+            source_nat_icmp: None,
+            nat64: false,
+            nptv6: false,
+            },
+        );
+        assert!(
+            sessions.install_with_protocol_with_origin(
+            reverse_key,
+            SessionDecision {
+                resolution: crate::afxdp::forwarding::resolve_fabric_redirect(&forwarding)
+                    .expect("PROBE: the fabric redirect resolves"),
+                nat: NatDecision {
+                    rewrite_src: Some(IpAddr::V4(snat_ip)),
+                    rewrite_dst: None,
+                    rewrite_src_port: Some(snat_port),
+                    rewrite_dst_port: None,
+                    source_nat_icmp: None,
+                    nat64: false,
+                    nptv6: false,
+                    }
+                    .reverse(
+                        IpAddr::V4(client_ip),
+                        IpAddr::V4(server_ip),
+                        client_port,
+                        80
+                    ),
+                install_table_domain: 0,
+                install_table_check: 0,
+            },
+            SessionMetadata { forward_wire_alias_origin: false,
+                ingress_zone: TEST_WAN_ZONE_ID,
+                egress_zone: TEST_LAN_ZONE_ID,
+                ingress_zone_check: 0,
+                egress_zone_check: 0,
+                ingress_ifindex: 0,
+                ingress_vlan_id: 0,
+                forward_ingress_vlan_id: None,
+                owner_rg_id: 0,
+                fabric_ingress: false,
+                is_reverse: true,
+                nat64_reverse: None,
+                log_session_init: false,
+                log_session_close: false,
+                policy_id: 0,
+                inactivity_timeout_ns: None,
+                policy_counter_idx: 0,
+                policy_counter: None,
+                nat_scope_ifindex: None,
+            },
+            crate::session::SessionOrigin::ReverseFlow,
+            123_000_000_000,
+            PROTO_TCP,
+            0x18,
+            )
+        );
+    }
+    let (batch, dbg) = txn_run_descriptor_checked(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &frame,
+        meta,
+        true,
+    );
+    let fib = crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic(
+        &forwarding,
+        &Arc::new(ShardedNeighborMap::new()),
+        IpAddr::V4(client_ip),
+    )
+    .resolution;
+    assert_eq!(
+        (fib.disposition, fib.egress_ifindex),
+        (ForwardingDisposition::ForwardCandidate, 26),
+        "FIXTURE (#19171 Stage A): RG3's peer-owned connected prefix stays in transit FIB \
+         (egress 26, judged HAInactive by live HA rather than falling through to WAN default) \
+         ({fib:?})"
+    );
+    assert_eq!(batch.invalid_fabric_stamp_drops, 0);
+    let targets: Vec<i32> = binding
+        .scratch
+        .scratch_forwards
+        .iter()
+        .map(|forward| forward.target_ifindex)
+        .collect();
+    assert!(
+        targets.is_empty(),
+        "a fabric-borne error for an unowned client is dropped as the reply is, never forwarded \
+         (#19164 v3, #19171): queued to {targets:?}; raw FIB egress {} / tx {}",
+        fib.egress_ifindex,
+        fib.tx_ifindex
+    );
+    assert_eq!(dbg.policy_deny, 0, "no policy deny, as on master");
+}
+
+/// #19164 review (P1-1): an unzoned non-fabric arrival (`arrival_zone == 0`) on
+/// a split-RG node whose matched reverse resolves to `FabricRedirect` must
+/// NEVER retain a session-metadata zone stamp (`FABRIC_ZONE_MAC_MAGIC` with
+/// `wan`/`lan`):
+/// - single-table (`!has_routing_domains`): re-derives an unstamped
+///   `fabric.local_mac` redirect;
+/// - routing-domain (`has_routing_domains == true`): fails closed to
+///   `HAInactive` (`TerminalDrop`), queuing zero forwards and recording
+///   `dbg.ha_inactive == 1` without escaping to the host (`dbg.local == 0`).
+#[test]
+fn poll_descriptor_unzoned_non_fabric_icmp_error_never_forges_zone_stamp_19164() {
+    let now_secs = 123;
+    let ha_state = BTreeMap::from([
+        (
+            1,
+            HAGroupRuntime {
+                active: true,
+                watchdog_timestamp: now_secs,
+                lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        ),
+        (
+            2,
+            HAGroupRuntime {
+                active: false,
+                watchdog_timestamp: now_secs,
+                lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        ),
+    ]);
+    let router_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let snat_ip = Ipv4Addr::new(172, 16, 80, 8);
+    let client_ip = Ipv4Addr::new(10, 0, 61, 102);
+    let server_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let snat_port: u16 = 40000;
+    let client_port: u16 = 12345;
+    let unzoned_ifindex: i32 = 39;
+
+    for has_routing_domains in [false, true] {
+        let mut snapshot = nat_snapshot_with_fabric();
+        snapshot.interfaces.push(InterfaceSnapshot {
+            name: "ge-0-0-9.0".to_string(),
+            zone: String::new(),
+            linux_name: "ge-0-0-9".to_string(),
+            ifindex: unzoned_ifindex,
+            redundancy_group: 1,
+            hardware_addr: "02:bf:72:09:00:01".to_string(),
+            addresses: vec![InterfaceAddressSnapshot {
+                family: "inet".to_string(),
+                address: "198.51.100.1/24".to_string(),
+                scope: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut forwarding = build_forwarding_state(&snapshot);
+        forwarding.has_routing_domains = has_routing_domains;
+        assert!(
+            !forwarding.ifindex_to_zone_id.contains_key(&unzoned_ifindex),
+            "fixture: ingress interface {unzoned_ifindex} must be unzoned"
+        );
+        let fabric_local_mac = forwarding.fabrics[0].local_mac;
+
+        let frame = build_icmp_te_frame_v4_with_mac(
+            router_ip,
+            snat_ip,
+            server_ip,
+            snat_port,
+            80,
+            PROTO_TCP,
+            [0x02, 0xbf, 0x72, 0x09, 0x00, 0x01],
+        );
+        let meta = UserspaceDpMeta {
+            magic: USERSPACE_META_MAGIC,
+            version: USERSPACE_META_VERSION,
+            length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+            ingress_ifindex: unzoned_ifindex as u32,
+            l3_offset: 14,
+            l4_offset: 34,
+            payload_offset: 42,
+            pkt_len: frame.len() as u16,
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_ICMP,
+            config_generation: 7,
+            fib_generation: 9,
+            ..UserspaceDpMeta::default()
+        };
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, unzoned_ifindex, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-9");
+        let mut sessions = SessionTable::new();
+        let forward_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(client_ip),
+            dst_ip: IpAddr::V4(server_ip),
+            src_port: client_port,
+            dst_port: 80,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let forward_nat = NatDecision {
+            rewrite_src: Some(IpAddr::V4(snat_ip)),
+            rewrite_dst: None,
+            rewrite_src_port: Some(snat_port),
+            rewrite_dst_port: None,
+            source_nat_icmp: None,
+            nat64: false,
+            nptv6: false,
+        };
+        assert!(sessions.install_with_protocol(
+            forward_key.clone(),
+            SessionDecision {
+                resolution: ForwardingResolution {
+                    disposition: ForwardingDisposition::ForwardCandidate,
+                    local_ifindex: 0,
+                    egress_ifindex: 12,
+                    tx_ifindex: 12,
+                    tunnel_endpoint_id: 0,
+                    next_hop: Some(IpAddr::V4(Ipv4Addr::new(172, 16, 80, 1))),
+                    neighbor_mac: Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+                    src_mac: Some(TEST_WAN_MAC),
+                    tx_vlan_id: 80,
+                    source_ifindex: 0,
+                    route_mtu: 0,
+                    transport_route_mtu: 0,
+                },
+                nat: forward_nat,
+                install_table_domain: 0,
+                install_table_check: 0,
+            },
+            SessionMetadata {
+                forward_wire_alias_origin: false,
+                ingress_zone: TEST_LAN_ZONE_ID,
+                egress_zone: TEST_WAN_ZONE_ID,
+                ingress_zone_check: 0,
+                egress_zone_check: 0,
+                ingress_ifindex: 0,
+                ingress_vlan_id: 0,
+                forward_ingress_vlan_id: None,
+                owner_rg_id: 2,
+                fabric_ingress: false,
+                is_reverse: false,
+                nat64_reverse: None,
+                log_session_init: false,
+                log_session_close: false,
+                policy_id: 0,
+                inactivity_timeout_ns: None,
+                policy_counter_idx: 0,
+                policy_counter: None,
+                nat_scope_ifindex: None,
+            },
+            123_000_000_000,
+            PROTO_TCP,
+            0x18,
+        ));
+        let reverse_key = crate::session::reverse_session_key(&forward_key, forward_nat);
+        // Stored reverse carries a zone-encoded FabricRedirect (e.g., stamped
+        // with TEST_WAN_ZONE_ID or TEST_LAN_ZONE_ID by reverse synthesis /
+        // demote). An unzoned non-fabric arrival MUST NOT reuse that stamp.
+        let stamped_redirect = crate::afxdp::forwarding::resolve_zone_encoded_fabric_redirect_by_id(
+            &forwarding,
+            TEST_WAN_ZONE_ID,
+        )
+        .expect("fixture: zone-encoded fabric redirect");
+        assert!(sessions.install_with_protocol_with_origin(
+            reverse_key,
+            SessionDecision {
+                resolution: stamped_redirect,
+                nat: forward_nat.reverse(
+                    IpAddr::V4(client_ip),
+                    IpAddr::V4(server_ip),
+                    client_port,
+                    80,
+                ),
+                install_table_domain: 0,
+                install_table_check: 0,
+            },
+            SessionMetadata {
+                forward_wire_alias_origin: false,
+                ingress_zone: TEST_WAN_ZONE_ID,
+                egress_zone: TEST_LAN_ZONE_ID,
+                ingress_zone_check: 0,
+                egress_zone_check: 0,
+                ingress_ifindex: 0,
+                ingress_vlan_id: 0,
+                forward_ingress_vlan_id: None,
+                owner_rg_id: 2,
+                fabric_ingress: false,
+                is_reverse: true,
+                nat64_reverse: None,
+                log_session_init: false,
+                log_session_close: false,
+                policy_id: 0,
+                inactivity_timeout_ns: None,
+                policy_counter_idx: 0,
+                policy_counter: None,
+                nat_scope_ifindex: None,
+            },
+            crate::session::SessionOrigin::ReverseFlow,
+            123_000_000_000,
+            PROTO_TCP,
+            0x18,
+        ));
+
+        let (_batch, dbg) = txn_run_descriptor_checked(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &frame,
+            meta,
+            true,
+        );
+        if has_routing_domains {
+            assert!(
+                binding.scratch.scratch_forwards.is_empty(),
+                "has_routing_domains=true: unzoned non-fabric arrival must fail closed, not forge a zone-stamped FabricRedirect"
+            );
+            assert_eq!(dbg.ha_inactive, 1, "fail-closed restamp counts HAInactive once");
+            assert_eq!(dbg.local, 0, "must not escape to host local delivery");
+            assert_eq!(dbg.host_inbound_deny, 0, "must not escape to host-inbound path");
+            assert_eq!(binding.scratch.scratch_recycle.len(), 1, "recycled once");
+        } else {
+            assert_eq!(
+                binding.scratch.scratch_forwards.len(),
+                1,
+                "single-table unzoned arrival keeps unstamped FabricRedirect"
+            );
+            let fwd = &binding.scratch.scratch_forwards[0];
+            assert_eq!(fwd.decision.resolution.disposition, ForwardingDisposition::FabricRedirect);
+            assert_eq!(
+                fwd.decision.resolution.src_mac,
+                Some(fabric_local_mac),
+                "single-table unzoned arrival must use unstamped fabric.local_mac, never a forged zone stamp"
+            );
+            let src_mac = match &fwd.frame {
+                PendingForwardFrame::PrebuiltTransit { frame: bytes, .. } => &bytes[6..12],
+                _ => panic!("expected PrebuiltTransit"),
+            };
+            assert_eq!(src_mac, &fabric_local_mac[..]);
+            assert_ne!(
+                src_mac[3], FABRIC_ZONE_MAC_MAGIC,
+                "wire frame must never carry FABRIC_ZONE_MAC_MAGIC for an unzoned arrival"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

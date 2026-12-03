@@ -1090,6 +1090,7 @@ xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::the_ipv6_quote_parser_reads_the_discriminator_too_9031
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::the_reply_key_carries_the_callers_routing_domain_9162
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::the_reply_key_carries_the_same_discriminator_9031
+xpf-userspace-dp	afxdp::icmp_embed::reply_reverse_guards_19164::nat64_reverse_half_rejected_by_same_family_icmp_matcher_19164
 xpf-userspace-dp	afxdp::icmp_ptb::tests::post_transform_inner_destination_skips_parse_when_not_needed_14300
 xpf-userspace-dp	afxdp::icmp_ptb::tests::post_transform_inner_mtu_8896_nat64_through_gre_applies_both_budgets
 xpf-userspace-dp	afxdp::icmp_ptb::tests::post_transform_inner_mtu_nat64_v4_to_v6_subtracts_header_delta

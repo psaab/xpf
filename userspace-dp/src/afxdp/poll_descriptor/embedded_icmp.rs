@@ -65,11 +65,34 @@ pub(in crate::afxdp) enum EmbeddedIcmpReversal {
     /// it as a transit output-filter drop (plus ring attribution) instead
     /// of folding it into the silent `Dropped` recycle.
     OutputFilterDropped,
+    /// #19164 review (P1-2): an authoritative non-forward verdict (such as
+    /// `HAInactive`, `DiscardRoute`, `NoRoute`, `TableUnavailable`,
+    /// `PolicyDenied`, or an unsendable `FabricRedirect`) from the reply
+    /// pipeline or fail-closed redirect restamp. Refunded before return; the
+    /// caller records the refusal counters/exception for the carried
+    /// resolution and recycles the descriptor without falling through to
+    /// `flowless_base_resolution`.
+    TerminalDrop(ForwardingResolution),
     /// No matching session / unbuildable reversed frame. The caller falls
     /// through to normal flowless enforcement, unchanged.
     NotHandled,
 }
 
+
+/// #19164 v3 (D1): the arrival facts of an embedded ICMP error, mapped onto the
+/// `FabricArrival::Packet` a reply arriving the same way would carry:
+/// - `fabric_ingress`: the session fabric-ingress flag the hit arm receives
+///   (`fabric_ingress_for_session`);
+/// - `fabric_link_ingress`: arrival on the fabric link itself (the retain verdict
+///   and #16217 are then skipped, anti-loop);
+/// - the HA startup grace. Never `fabric_adopted`: an error is not a session
+///   packet the #16217 adoption gate proved.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::afxdp) struct EmbeddedIcmpArrival {
+    pub(in crate::afxdp) fabric_ingress: bool,
+    pub(in crate::afxdp) fabric_link_ingress: bool,
+    pub(in crate::afxdp) ha_startup_grace_until_secs: u64,
+}
 
 /// Attempt the generic embedded-ICMP NAT reversal for a non-query ICMP error
 /// on the flowless poll path. Returns [`EmbeddedIcmpReversal`] telling the
@@ -103,6 +126,7 @@ pub(in crate::afxdp) fn try_reverse_embedded_icmp_error(
     now_secs: u64,
     ingress_zone_override: Option<u32>,
     ambiguous_zone: Option<u32>,
+    arrival: EmbeddedIcmpArrival,
 ) -> EmbeddedIcmpReversal {
     #[cfg(feature = "debug-log")]
     let icmpv6_trace = meta.protocol == PROTO_ICMPV6
@@ -167,16 +191,93 @@ pub(in crate::afxdp) fn try_reverse_embedded_icmp_error(
     // Fabric finalization must NOT consult the withheld claimed zone: a
     // non-owner FabricRedirect is adjudicated on the peer, and passing the
     // claim here would stamp it into the redirect before owner proof.
-    let icmp_resolution = finalize_embedded_icmp_resolution_parts(
+    // #19164 v3 (D2): a FORWARD quote that matched a reverse session returns by
+    // the verdict a REPLY on that reverse gets (`reverse_reply_resolution`: the
+    // lookup variant, the alias handoff, prefer-local, HA, fabric composition,
+    // the retain verdict, #19171 Stage A live HA / more-specific route
+    // judgment, #16217). That verdict is
+    // already HA-judged, so it replaces the finalization rather than feeding
+    // it: HA runs once. Every other match finalizes its resolution as before.
+    let used_reply_verdict = icmp_match.reply_reverse.is_some();
+    let pre_restamp_resolution = match icmp_match.reply_reverse.take() {
+        Some(reverse) => {
+            let resolved_key = reverse.hit.key.as_ref(&reverse.flow.forward_key);
+            crate::afxdp::session_glue::reverse_reply_resolution(
+                sessions,
+                worker_ctx.forwarding,
+                worker_ctx.ha_state,
+                worker_ctx.dynamic_neighbors,
+                now_secs,
+                &reverse.hit.lookup,
+                resolved_key,
+                reverse.hit.origin,
+                reverse
+                    .hit
+                    .shared_entry
+                    .as_ref()
+                    .map(|entry| entry.leak_incarnation),
+                &reverse.flow,
+                sessions.forwarding_resolution_is_stale(reverse.hit.lookup.forwarding_generation),
+                crate::afxdp::session_glue::FabricArrival::Packet {
+                    fabric_ingress: arrival.fabric_ingress,
+                    fabric_link_ingress: arrival.fabric_link_ingress,
+                    ingress_ifindex: meta.ingress_ifindex as i32,
+                    ha_startup_grace_until_secs: arrival.ha_startup_grace_until_secs,
+                    fabric_adopted: false,
+                    adopted_recovery: None,
+                },
+            )
+        }
+        None => finalize_embedded_icmp_resolution_parts(
+            worker_ctx.forwarding,
+            worker_ctx.ha_state,
+            now_secs,
+            meta.ingress_ifindex as i32,
+            icmp_match.resolution,
+            arrival_zone,
+        ),
+    };
+    let icmp_resolution = restamp_embedded_fabric_redirect(
         worker_ctx.forwarding,
-        worker_ctx.ha_state,
-        now_secs,
-        meta.ingress_ifindex as i32,
-        icmp_match.resolution,
+        meta,
+        pre_restamp_resolution,
         arrival_zone,
     );
-    let icmp_resolution =
-        restamp_embedded_fabric_redirect(worker_ctx.forwarding, meta, icmp_resolution, arrival_zone);
+    let restamped_fail_closed = pre_restamp_resolution.disposition
+        == ForwardingDisposition::FabricRedirect
+        && icmp_resolution.disposition == ForwardingDisposition::HAInactive;
+    // #19164 review (P1-2 + R2 exhaustive match): authoritative non-forward
+    // verdicts from the reply pipeline (or a fail-closed FabricRedirect
+    // restamp) must terminate HERE, before the L2 frame builders inspect
+    // `neighbor_mac`. Otherwise a neighbor-less `HAInactive` / `DiscardRoute` /
+    // `RejectRoute` / `NextTableUnsupported` / `NoRoute` / etc. causes the
+    // builder to return `None`, escaping as `NotHandled` into
+    // `flowless_base_resolution` (potentially delivering to the host or wrong
+    // route). Exhaustive match pins every `ForwardingDisposition` variant at
+    // compile time: only `ForwardCandidate`, `LocalDelivery` (host-originated
+    // flows), and `MissingNeighbor` (#15152) proceed past this guard.
+    let authoritative_drop = match icmp_resolution.disposition {
+        ForwardingDisposition::HAInactive
+        | ForwardingDisposition::ClusterTerminalHAInactive
+        | ForwardingDisposition::DiscardRoute
+        | ForwardingDisposition::RejectRoute
+        | ForwardingDisposition::NextTableUnsupported
+        | ForwardingDisposition::NoRoute
+        | ForwardingDisposition::TableUnavailable
+        | ForwardingDisposition::PolicyDenied => true,
+        ForwardingDisposition::FabricRedirect => {
+            icmp_resolution.egress_ifindex <= 0
+                || icmp_resolution.neighbor_mac.is_none()
+                || icmp_resolution.src_mac.is_none()
+        }
+        ForwardingDisposition::ForwardCandidate
+        | ForwardingDisposition::LocalDelivery
+        | ForwardingDisposition::MissingNeighbor => false,
+    };
+    if (used_reply_verdict || restamped_fail_closed) && authoritative_drop {
+        sessions.refund_icmp_error_not_delivered(&icmp_match.budget_key, now_ns);
+        return EmbeddedIcmpReversal::TerminalDrop(icmp_resolution);
+    }
     // #16053: promote the withheld ambiguous claim ONLY on this packet's
     // finalized-resolution owner-RG proof, then re-derive the arrival zone
     // from the promoted override. A proved peer punt already arrives as
@@ -677,7 +778,15 @@ pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy(
 /// failed the RELATED arrival check (expected: the forward egress zone,
 /// `wan`) and was default-denied `lan -> lan`. Re-derive the stamp from the
 /// real arrival zone; a fabric arrival is never re-stamped (it is not
-/// redirected again), and an unresolved arrival keeps what it had.
+/// redirected again).
+///
+/// #19164 review (P1-1): an unzoned non-fabric arrival (`arrival_zone == 0`)
+/// MUST NOT keep a session-metadata zone stamp (`wan`/`lan`) from the stored
+/// or re-resolved redirect — doing so would forge a trusted zone stamp on the
+/// peer. Re-derive through `resolve_fabric_redirect_for_ingress_zone`:
+/// single-table deployments (`!has_routing_domains`) receive an unstamped
+/// `fabric.local_mac` redirect, while routing-domain deployments (or any
+/// topology without a live fabric) fail closed to `HAInactive`.
 pub(super) fn restamp_embedded_fabric_redirect(
     forwarding: &ForwardingState,
     meta: UserspaceDpMeta,
@@ -685,16 +794,22 @@ pub(super) fn restamp_embedded_fabric_redirect(
     arrival_zone: u32,
 ) -> ForwardingResolution {
     if resolution.disposition != ForwardingDisposition::FabricRedirect
-        || arrival_zone == 0
         || crate::afxdp::forwarding::ingress_is_fabric(forwarding, meta.ingress_ifindex as i32)
     {
         return resolution;
     }
     crate::afxdp::forwarding::resolve_fabric_redirect_for_ingress_zone(
         forwarding,
-        Some(arrival_zone),
+        (arrival_zone != 0).then_some(arrival_zone),
     )
-    .unwrap_or(resolution)
+    .unwrap_or(ForwardingResolution {
+        disposition: ForwardingDisposition::HAInactive,
+        egress_ifindex: 0,
+        tx_ifindex: 0,
+        neighbor_mac: None,
+        src_mac: None,
+        ..resolution
+    })
 }
 
 /// #10684/#18174/#18557: the same-family RELATED path-error branch (untranslated
