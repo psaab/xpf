@@ -832,9 +832,15 @@ legacy_expected = {
     "tail_median_gbps": 64.0,
     "tail_min_gbps": 64.0,
     "tail_peak_ratio": 1.0,
+    "zero_gbps_threshold": 0.05,
     "zero_intervals_total": 18,
     "stream_zero_intervals_total": 16,
     "stream_zero_intervals_outside_events_total": 16,
+    "stream_zero_intervals_outside_events": [
+        {"stream": str(sid), "start": float(sec), "end": float(sec + 1), "gbps": 0.0}
+        for sec in (4, 5)
+        for sid in range(1, 9)
+    ],
     "stream_zero_intervals_resume_excused_total": 0,
     "zero_streams_outside_events_total": 8,
     "zero_streams_total": 8,
@@ -988,6 +994,220 @@ assert post_resume_mutant["stream_zero_intervals_resume_excused_total"] == 2, po
 assert post_resume_mutant["stream_zero_intervals_outside_events_total"] == 0, post_resume_mutant
 PY
 ok "#18708: ungated-set and post-resume-gap mutants are killed by their fixtures"
+
+# --- #19188: crash anchor uncertainty & low-rate resume-excusal alignment ---
+# Exact #19188 scenario plus isolated fixtures for (A) pre-crash bytes in
+# [T, T+U), (B) <= zero_gbps recovery crawl not terminating its own resume
+# excusal, and (C) genuine post-resume / past-window / unrecovered outside
+# intervals still failing with concrete offending event tuples.
+align19188_dir="${fixture_dir}/align-19188"
+mkdir -p "$align19188_dir"
+python3 - "$align19188_dir" <<'PY'
+import json
+import pathlib
+import sys
+
+out = pathlib.Path(sys.argv[1])
+
+def write_case(name, stream_overrides, duration=80, num_streams=4, offset=0.001):
+    events = [
+        {"event": "start", "data": {"test_start": {"protocol": "TCP", "num_streams": num_streams, "duration": duration}}}
+    ]
+    for sec in range(duration):
+        start = round(sec + offset, 3)
+        end = round(sec + 1 + offset, 3)
+        streams = []
+        total = 0.0
+        for sid in range(1, num_streams + 1):
+            bps = stream_overrides.get((sid, sec), 6_000_000_000.0)
+            total += bps
+            streams.append({"socket": sid, "start": start, "end": end, "bits_per_second": bps})
+        events.append({
+            "event": "interval",
+            "data": {
+                "sum": {"start": start, "end": end, "bits_per_second": total},
+                "streams": streams,
+            },
+        })
+    events.append({
+        "event": "end",
+        "data": {
+            "sum_sent": {"bits_per_second": 20_000_000_000.0, "end": float(duration), "retransmits": 0},
+            "sum_received": {"bits_per_second": 20_000_000_000.0, "end": float(duration)},
+        },
+    })
+    out.joinpath(name).write_text(
+        "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n",
+        encoding="utf-8",
+    )
+
+# Exact #19188 scenario: integer crash anchor 64 with uncertainty 1 (64,1):
+# - [64.001, 65.001]: pre-crash bytes on all streams (6 Gbps)
+# - [65.001, 66.001]: true zeros on streams 1 and 2 (inside [64, 67] crash window)
+# - [66.001, 67.001] and [67.001, 68.001]: stream 1 recovery crawl at 0.046 Gbps
+#   (<= 0.05 Gbps; [66.001, 67.001] straddles [64, 67] end, [67.001, 68.001] is past it)
+# - [68.001, ...]: full recovery (6 Gbps) on all streams.
+write_case("exact-19188.jsonl", {
+    (1, 65): 0.0,
+    (2, 65): 0.0,
+    (1, 66): 46_000_000.0,
+    (1, 67): 46_000_000.0,
+})
+
+# Isolated fixture (A): pre-crash bytes in [64.001, 65.001], pure zeros in
+# [65.001, 68.001] (no 0.046 Gbps crawl), then full recovery at [68.001, ...].
+write_case("pre-crash-uncertainty-A.jsonl", {
+    (1, 65): 0.0,
+    (1, 66): 0.0,
+    (1, 67): 0.0,
+})
+
+# Isolated fixture (B): no pre-crash bytes in [64.001, 65.001] (pure zero at 64, 65),
+# then 0.046 Gbps recovery crawl in [66.001, 68.001], then full recovery at [68.001, ...].
+write_case("low-rate-crawl-B.jsonl", {
+    (1, 64): 0.0,
+    (1, 65): 0.0,
+    (1, 66): 46_000_000.0,
+    (1, 67): 46_000_000.0,
+})
+
+# Genuine outside failure after true recovery (> 0.05 Gbps at 68.001):
+# stream 1 drops to 0.046 Gbps at 70.001 and 0 Gbps at 71.001, then recovers.
+write_case("post-resume-outside.jsonl", {
+    (1, 65): 0.0,
+    (1, 66): 46_000_000.0,
+    (1, 67): 46_000_000.0,
+    (1, 70): 46_000_000.0,
+    (1, 71): 0.0,
+})
+
+# Genuine outside failure past T + 10s (74s): crawl runs through [74.001, 75.001],
+# recovering at 75.001. Both [73.001, 74.001] (straddling 74) and [74.001, 75.001]
+# are past [64, 74] and must remain charged outside.
+write_case("past-window-outside.jsonl", {
+    **{(1, sec): (0.0 if sec == 65 else 46_000_000.0) for sec in range(65, 75)},
+})
+
+# Stream crawls at 0.046 Gbps and never recovers above 0.05 Gbps -> must NOT be excused.
+write_case("unrecovered-crawl.jsonl", {
+    **{(1, sec): (0.0 if sec == 65 else 46_000_000.0) for sec in range(65, 80)},
+})
+PY
+exact_19188_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/exact-19188.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64,1)
+exact_19188_flag_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/exact-19188.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64 --resume-event-uncertainty 1)
+fixA_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/pre-crash-uncertainty-A.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64,1)
+fixA_bare_ctrl=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/pre-crash-uncertainty-A.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64)
+fixB_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/low-rate-crawl-B.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64)
+post_outside_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/post-resume-outside.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64,1)
+past_window_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/past-window-outside.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64,1)
+unrecovered_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$align19188_dir/unrecovered-crawl.jsonl" --event-sec 64 --event-window-sec 3 --resume-event-sec 64,1)
+python3 - "$exact_19188_out" "$exact_19188_flag_out" "$fixA_out" "$fixA_bare_ctrl" \
+	"$fixB_out" "$post_outside_out" "$past_window_out" "$unrecovered_out" <<'PY' \
+	|| bad "#19188: anchor uncertainty and zero_gbps alignment assertions failed"
+import json
+import sys
+
+exact, exact_flag, fixA, fixA_ctrl, fixB, post_out, past_out, unrec = (
+    json.loads(arg) for arg in sys.argv[1:]
+)
+
+# Exact #19188 scenario (both T,U and --resume-event-uncertainty forms agree).
+assert exact == exact_flag, (exact, exact_flag)
+assert exact["zero_gbps_threshold"] == 0.05, exact
+assert exact["stream_zero_intervals_total"] == 4, exact
+assert exact["stream_zero_intervals_outside_events_total"] == 0, exact
+assert exact["stream_zero_intervals_outside_events"] == [], exact
+assert exact["stream_zero_intervals_resume_excused_total"] == 2, exact
+
+# Isolated (A): pre-crash bytes in [64.001, 65.001] do NOT defeat excusal with U=1,
+# while bare T (U=0) keeps the legacy T-cutoff behaviour.
+assert fixA["stream_zero_intervals_total"] == 3, fixA
+assert fixA["stream_zero_intervals_outside_events_total"] == 0, fixA
+assert fixA["stream_zero_intervals_resume_excused_total"] == 2, fixA
+assert fixA_ctrl["stream_zero_intervals_outside_events_total"] == 2, fixA_ctrl
+assert fixA_ctrl["stream_zero_intervals_resume_excused_total"] == 0, fixA_ctrl
+
+# Isolated (B): 0.046 Gbps crawl (<= 0.05 Gbps) does NOT terminate its own excusal.
+assert fixB["stream_zero_intervals_total"] == 4, fixB
+assert fixB["stream_zero_intervals_outside_events_total"] == 0, fixB
+assert fixB["stream_zero_intervals_resume_excused_total"] == 2, fixB
+
+# Genuine outside intervals AFTER true recovery (> 0.05 Gbps at 68.001) STILL fail
+# and populate stream_zero_intervals_outside_events with exact tuples.
+assert post_out["stream_zero_intervals_resume_excused_total"] == 2, post_out
+assert post_out["stream_zero_intervals_outside_events_total"] == 2, post_out
+assert post_out["stream_zero_intervals_outside_events"] == [
+    {"stream": "1", "start": 70.001, "end": 71.001, "gbps": 0.046},
+    {"stream": "1", "start": 71.001, "end": 72.001, "gbps": 0.0},
+], post_out
+
+# Genuine outside intervals past T + 10s (74s) STILL fail and populate events.
+assert past_out["stream_zero_intervals_outside_events_total"] == 2, past_out
+assert [ev["start"] for ev in past_out["stream_zero_intervals_outside_events"]] == [73.001, 74.001], past_out
+
+# A stream that crawls at 0.046 Gbps and never recovers above 0.05 Gbps is never excused.
+assert unrec["stream_zero_intervals_resume_excused_total"] == 0, unrec
+assert unrec["stream_zero_intervals_outside_events_total"] == 14, unrec
+assert len(unrec["stream_zero_intervals_outside_events"]) == 14, unrec
+PY
+ok "#19188: anchor uncertainty, <= zero_gbps crawl alignment, and outside event tuples verified"
+
+# Behavioural check of test-failover.sh's ha_crash_resume_at and ha_zero_interval_details (#19188).
+resume_at_src="$(awk '$0 == "ha_crash_resume_at() {" {f = 1} f {print} f && $0 == "}" {exit}' "$FAILOVER")"
+zero_details_src="$(awk '$0 == "ha_zero_interval_details() {" {f = 1} f {print} f && $0 == "}" {exit}' "$FAILOVER")"
+[[ -n "$resume_at_src" && -n "$zero_details_src" ]] \
+	|| bad "#19188: could not extract ha_crash_resume_at or ha_zero_interval_details from test-failover.sh"
+run_resume_at() { # <mock parser stdout> <fallback failover_at_seconds>
+	local stub_dir="${fixture_dir}/resume-at-stub"
+	mkdir -p "$stub_dir"
+	cat >"$stub_dir/iperf3_sum_parse.py" <<'PY'
+import os
+out = os.environ["STUB_ANCHOR_OUT"]
+if out == "FAIL":
+    raise SystemExit(1)
+print(out)
+PY
+	(
+		set +eu
+		SCRIPT_DIR="$stub_dir"
+		STUB_ANCHOR_OUT="$1"
+		export STUB_ANCHOR_OUT
+		failover_at_seconds="$2"
+		eval "$resume_at_src"
+		ha_crash_resume_at /dev/null
+	)
+}
+[[ "$(run_resume_at '64 1 integer' 64)" == "64,1" ]] \
+	|| bad "#19188: ha_crash_resume_at must preserve integer anchor uncertainty as 64,1"
+[[ "$(run_resume_at '53.938 0.050 precise' 54)" == "53.938,0.050" ]] \
+	|| bad "#19188: ha_crash_resume_at must preserve precise anchor uncertainty as 53.938,0.050"
+[[ "$(run_resume_at '53.938 0.000 precise' 54)" == "53.938" ]] \
+	|| bad "#19188: ha_crash_resume_at must emit bare T when uncertainty is 0"
+[[ "$(run_resume_at 'FAIL' 64)" == "64" ]] \
+	|| bad "#19188: ha_crash_resume_at must fall back to failover_at_seconds on parser failure"
+printf '%s\n' "$post_outside_out" >"${align19188_dir}/post-outside.metrics.json"
+details_line="$(
+	(
+		set +eu
+		eval "$zero_details_src"
+		ha_zero_interval_details "${align19188_dir}/post-outside.metrics.json"
+	)
+)"
+[[ "$details_line" == $'0.05\t2\ts1 [70.001-71.001s]=0.0460G, s1 [71.001-72.001s]=0.0000G' ]] \
+	|| bad "#19188: ha_zero_interval_details must emit threshold, excused count, and offending events, got: $details_line"
+grep -qF '<= ${zero_gbps_threshold} Gbit/s' "$FAILOVER" \
+	|| bad "#19188: test-failover.sh must state the <= zero_gbps_threshold Gbit/s threshold in zero-interval reporting"
+grep -qF '${outside_events_note}' "$FAILOVER" \
+	|| bad "#19188: test-failover.sh must include outside_events_note in the per-stream verdict line"
+ok "#19188: ha_crash_resume_at preserves uncertainty and test-failover reports threshold and offending events"
 
 # Completion requires an end event or evidence that the expected duration ran.
 incomplete_fixture="${fixture_dir}/incomplete.jsonl"

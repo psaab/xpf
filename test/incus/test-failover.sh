@@ -2508,14 +2508,13 @@ ha_build_planned_move_args
 # Missing, malformed, or incomplete metrics are VOID evidence, never a
 # zero-valued throughput FAIL; valid averages go through the anchored cell.
 # M1 JSON capture/gate fixture begin
-# ha_crash_resume_at <log> -- #18692's crash anchor: seconds plus uncertainty
-# from the parser's aggregate-stop evidence, else the integer anchor. The
-# stream-resume cell rejects evidence before anchor.latest (seconds plus
-# uncertainty). This shell handoff keeps only seconds, so the producer's
-# --resume-event-sec windows use raw anchor.seconds; near-boundary counter
-# classification can therefore differ from the cell's conservative cutoff.
+# ha_crash_resume_at <log> -- #18692/#19188 crash anchor: seconds plus
+# uncertainty from the parser's aggregate-stop evidence, else the integer
+# anchor. Preserves both fields as T,U when uncertainty > 0 (bare T when 0)
+# so --resume-event-sec aligns resume_first_data_start with anchor.latest
+# (T + U), matching the crash stream cell.
 ha_crash_resume_at() {
-	local anchor_args=() line
+	local anchor_args=() line sec unc
 	if [[ "${failover_client_clock:-}" =~ ^-?[0-9.]+\ [0-9.]+$ ]]; then
 		anchor_args=(--client-clock-offset "${failover_client_clock% *}"
 			--client-clock-rtt "${failover_client_clock#* }"
@@ -2523,8 +2522,14 @@ ha_crash_resume_at() {
 	fi
 	if line=$(python3 "${SCRIPT_DIR}/iperf3_sum_parse.py" --print-crash-anchor \
 		--crash-at "$failover_at_seconds" "${anchor_args[@]}" <"$1" 2>/dev/null) &&
-		[[ "$line" =~ ^-?[0-9.]+\  ]]; then
-		printf '%s\n' "${line%% *}"
+		[[ "$line" =~ ^(-?[0-9]+(\.[0-9]+)?)[[:space:]]+([0-9]+(\.[0-9]+)?)([[:space:]]|$) ]]; then
+		sec="${BASH_REMATCH[1]}"
+		unc="${BASH_REMATCH[3]}"
+		if [[ "$unc" =~ ^0+(\.0+)?$ ]]; then
+			printf '%s\n' "$sec"
+		else
+			printf '%s,%s\n' "$sec" "$unc"
+		fi
 	else
 		printf '%s\n' "$failover_at_seconds"
 	fi
@@ -2556,26 +2561,64 @@ else
 fi
 # M1 JSON capture/gate fixture end
 
+# ha_zero_interval_details <metrics_json> -- #19188: extract the active
+# zero/low-throughput threshold (Gbit/s), crash-resume excused count, and
+# concrete outside-window offending (stream, start-end, gbps) tuples so
+# verdicts state the threshold honestly and failures reconcile directly
+# against the json-stream log.
+ha_zero_interval_details() {
+	python3 - "$1" <<'PY'
+import json, sys
+
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+thr = m.get("zero_gbps_threshold", 0.05)
+thr_str = f"{thr:g}" if isinstance(thr, (int, float)) else "0.05"
+resume_excused = int(m.get("stream_zero_intervals_resume_excused_total", 0))
+outside_total = int(m.get("stream_zero_intervals_outside_events_total", 0))
+events = m.get("stream_zero_intervals_outside_events") or []
+max_show = 16
+parts = [
+    f"s{ev['stream']} [{ev['start']:.3f}-{ev['end']:.3f}s]={ev['gbps']:.4f}G"
+    for ev in events[:max_show]
+    if isinstance(ev, dict)
+]
+extra = outside_total - len(parts)
+if parts and extra > 0:
+    parts.append(f"+{extra} more")
+print(f"{thr_str}\t{resume_excused}\t{', '.join(parts)}")
+PY
+}
+
 if [[ "$iperf_gate_ok" == true ]]; then
+	zero_gbps_threshold="0.05"
+	resume_excused=0
+	outside_zero_events=""
+	if zero_details=$(ha_zero_interval_details "$LOCAL_IPERF_METRICS" 2>/dev/null); then
+		IFS=$'\t' read -r zero_gbps_threshold resume_excused outside_zero_events <<<"$zero_details"
+		[[ -n "$zero_gbps_threshold" ]] || zero_gbps_threshold="0.05"
+		[[ -n "$resume_excused" ]] || resume_excused=0
+	fi
 	# Recorded for the master-relative comparison (the ledger's
 	# whole_run_zero_intervals), gated only when MAX_ZERO_INTERVALS is set.
 	echo "HARNESS_METRIC: whole_run_zero_intervals=${zero_intervals_total}"
 	if [[ -n "$MAX_ZERO_INTERVALS" ]]; then
-		ha_emit_verdict "iperf3 whole-run zero-throughput intervals (${zero_intervals_total}, limit ${MAX_ZERO_INTERVALS})" \
-			ha_counter_at_most_verdict "$zero_intervals_total" "$MAX_ZERO_INTERVALS" "whole-run zero intervals"
+		ha_emit_verdict "iperf3 whole-run zero/low-throughput (<= ${zero_gbps_threshold} Gbit/s) intervals (${zero_intervals_total}, limit ${MAX_ZERO_INTERVALS})" \
+			ha_counter_at_most_verdict "$zero_intervals_total" "$MAX_ZERO_INTERVALS" "whole-run zero/low (<= ${zero_gbps_threshold} Gbit/s) intervals"
 	else
-		info "iperf3 whole-run zero-throughput intervals: ${zero_intervals_total} (recorded as whole_run_zero_intervals and judged master-relative, not gated: the crash's by-design detection and activation, about 1.1-1.5 s in the lab, alone zero every stream)"
+		info "iperf3 whole-run zero/low-throughput (<= ${zero_gbps_threshold} Gbit/s) intervals: ${zero_intervals_total} (recorded as whole_run_zero_intervals and judged master-relative, not gated: the crash's by-design detection and activation, about 1.1-1.5 s in the lab, alone zero every stream)"
 	fi
-	ha_emit_verdict "iperf3 whole-run per-stream zero intervals outside the crash and planned-move windows (${stream_zero_intervals_outside_events_total}, limit ${MAX_STREAM_ZERO_INTERVALS} via MAX_STREAM_ZERO_INTERVALS; ${zero_streams_outside_events_total} affected stream(s); ${stream_zero_intervals_total} total)" \
-		ha_counter_at_most_verdict "$stream_zero_intervals_outside_events_total" "$MAX_STREAM_ZERO_INTERVALS" "whole-run per-stream zero intervals outside the [T, T+3] windows (MAX_STREAM_ZERO_INTERVALS)"
-	info "iperf3 whole-run zero-throughput streams: ${zero_streams_total} (${zero_streams_outside_events_total} outside the crash and planned-move windows)"
-	# #18692: zero seconds of streams that resumed before the crash cell's
+	outside_events_note=""
+	if [[ -n "$outside_zero_events" ]]; then
+		outside_events_note="; events: ${outside_zero_events}"
+	fi
+	ha_emit_verdict "iperf3 whole-run per-stream zero/low (<= ${zero_gbps_threshold} Gbit/s) intervals outside the crash and planned-move windows (${stream_zero_intervals_outside_events_total}, limit ${MAX_STREAM_ZERO_INTERVALS} via MAX_STREAM_ZERO_INTERVALS; ${zero_streams_outside_events_total} affected stream(s); ${stream_zero_intervals_total} total${outside_events_note})" \
+		ha_counter_at_most_verdict "$stream_zero_intervals_outside_events_total" "$MAX_STREAM_ZERO_INTERVALS" "whole-run per-stream zero/low (<= ${zero_gbps_threshold} Gbit/s) intervals outside the [T, T+3] windows (MAX_STREAM_ZERO_INTERVALS)"
+	info "iperf3 whole-run zero/low-throughput (<= ${zero_gbps_threshold} Gbit/s) streams: ${zero_streams_total} (${zero_streams_outside_events_total} outside the crash and planned-move windows)"
+	# #18692: zero/low seconds of streams that resumed before the crash cell's
 	# 10 s FAIL line are that cell's COST, not "outside" zeros; the count is
 	# recorded so the excusal itself stays visible.
-	resume_excused=$(python3 -c 'import json, sys; print(int(json.load(open(sys.argv[1])).get("stream_zero_intervals_resume_excused_total", 0)))' \
-		"$LOCAL_IPERF_METRICS" 2>/dev/null) || resume_excused=0
 	echo "HARNESS_METRIC: crash_resume_excused_zero_intervals=${resume_excused}"
-	info "iperf3 per-stream zero intervals of streams that resumed within the crash cell's 10 s line (not counted outside): ${resume_excused}"
+	info "iperf3 per-stream zero/low (<= ${zero_gbps_threshold} Gbit/s) intervals of streams that resumed within the crash cell's 10 s line (not counted outside): ${resume_excused}"
 	ha_planned_move_cells "$LOCAL_IPERF_METRICS" "$planned_moves_registered"
 	pass "iperf3 sender retransmits ${retransmits}"
 	if [[ -n "$MAX_RETRANSMITS" ]]; then
