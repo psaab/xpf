@@ -84,16 +84,30 @@ func TestStaleOwnerKeyRollbackKeepsNewerMarker16830(t *testing.T) {
 		t.Fatal("premise: stale owner did not claim the key marker before parking")
 	}
 
-	// Newer authority: advance the epoch and complete the same apply
-	// uncaptured (the normal tail). It sees the marker pre-existing
-	// and is never fence-refused.
+	// Newer authority: advance the epoch and apply a distinct key K2
+	// uncaptured (the normal tail). It sees the marker pre-existing and
+	// is never fence-refused. Using K2 != stale owner's K1 matches the
+	// scenario above and ensures the resumed stale owner sees content
+	// drift and reaches its fenced durable write (and rollback) in BOTH
+	// the root leg (where WithOwner(1001,1001) succeeds and installs K2)
+	// and unprivileged userns runs (#19160).
+	const newerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI16830K2 alice@xpf"
+	newerCfg := aliceCfg15539()
+	newerCfg.System.Login.Users[0].SSHKeys = []string{newerKey}
 	beginHostAuthAuthority14969()
 	chownSSHDir = func(string, int, int) error { return nil }
-	if cerr := d.applySystemLogin(aliceCfg15539()); errors.Is(cerr, errHostAuthStaleOwner14969) {
-		t.Fatalf("newer authority apply fence-refused: %v", cerr)
+	newerErr := d.applySystemLogin(newerCfg)
+	if errors.Is(newerErr, errHostAuthStaleOwner14969) {
+		t.Fatalf("newer authority apply fence-refused: %v", newerErr)
 	}
 	if !markerExists16830(provisionedKeysDir(), "alice") {
 		t.Fatal("premise: marker missing after newer authority completed")
+	}
+	if newerErr == nil {
+		got, rerr := os.ReadFile(keysFile)
+		if rerr != nil || strings.TrimSpace(string(got)) != newerKey {
+			t.Fatalf("premise: newer authority succeeded but authorized_keys=%q (err=%v), want %q", got, rerr, newerKey)
+		}
 	}
 
 	// Release the stale owner: its fenced write now refuses stale and
@@ -109,6 +123,12 @@ func TestStaleOwnerKeyRollbackKeepsNewerMarker16830(t *testing.T) {
 	}
 	if !markerExists16830(provisionedKeysDir(), "alice") {
 		t.Fatal("stale owner's rollback withdrew the newer authority's key marker (#16830)")
+	}
+	if newerErr == nil {
+		got, rerr := os.ReadFile(keysFile)
+		if rerr != nil || strings.TrimSpace(string(got)) != newerKey {
+			t.Fatalf("stale owner disturbed newer authority's key: authorized_keys=%q (err=%v), want %q", got, rerr, newerKey)
+		}
 	}
 
 	// Revocation: retained user with an emptied key list is
