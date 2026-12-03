@@ -683,8 +683,9 @@ forward↔reverse companion (recovered by `reverse_session_key` on the entry's
 OWN key + nat, its own inverse, exactly as `account_packet` hops
 reverse↔forward). Retention requires an established, non-pending companion
 within its own idle window (the exact complement of the wheel's strict-`>`
-expiry test), and the reset/close guards must allow it: a reset entry, reset
-companion, or closing companion that owns a FIN cannot provide refresh. If
+expiry test), and the reset/close guards must allow it: a terminal expiring entry (reset or
+both-FIN TIME_WAIT, #19086), a reset companion, or a closing companion that
+owns a FIN cannot provide refresh. If
 those conditions hold, this half is re-stamped from the companion's REAL
 `last_seen_ns` and `rebucket_alive_entry`'d instead of removed, and the
 `kept_alive_by_companion` `WheelPopStats` counter is bumped. Bounded and

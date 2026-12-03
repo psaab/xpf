@@ -804,3 +804,119 @@ fn closing_synced_import_baselines_at_carried_total_16489() {
     let expired = table.expire_stale_entries(reap_ns);
     assert_eq!(expired.len(), 2, "silent imported CLOSING pair reaps at one window");
 }
+
+/// #19086: `companion_keeps_alive` must honour the expiring row's terminal
+/// state (RST or both-FIN TIME_WAIT), so a mixed-state established companion
+/// never slides a TIME_WAIT forward's `last_seen_ns` or keeps it past its
+/// fixed fuse, while normal ESTABLISHED and single-FIN half-close companions
+/// remain kept alive.
+#[test]
+fn companion_keeps_alive_honours_both_fin_time_wait_and_preserves_established_19086() {
+    use super::ctx::SessionInstall;
+    use super::tests::{decision, metadata};
+
+    const SEC: u64 = 1_000_000_000;
+
+    // Part 1: TIME_WAIT (both-FIN) forward + imported ESTABLISHED non-closing reverse.
+    let forward = key_v4();
+    let mut table = SessionTable::new();
+    table.set_timeouts(configured());
+    let t0 = 100 * SEC;
+    let reverse = install_forward_reverse_pair(&mut table, &forward, t0, TCP_ACK);
+
+    let t_fin1 = t0 + SEC;
+    let t_fin2 = t0 + 2 * SEC;
+    assert!(table.lookup(&forward, t_fin1, TCP_FIN | TCP_ACK).is_some());
+    assert!(table.lookup(&reverse, t_fin2, TCP_FIN | TCP_ACK).is_some());
+    {
+        let fwd = table.entry_by_key(&forward).expect("TIME_WAIT forward");
+        assert!(fwd.closing && fwd.fin_own && fwd.fin_peer && !fwd.reset);
+        assert_eq!(fwd.last_seen_ns, t_fin2);
+        assert_eq!(fwd.expires_after_ns, TIME_WAIT_SECS * SEC);
+    }
+
+    // Reverse half is absent, then a delayed pre-close import installs an
+    // ESTABLISHED non-closing reverse with a newer `last_seen_ns`.
+    table.delete(&reverse);
+    let t_import = t_fin2 + 50 * SEC;
+    assert!(table.upsert_synced_with_origin(
+        SessionInstall {
+            key: reverse.clone(),
+            decision: decision(),
+            metadata: {
+                let mut m = metadata();
+                m.is_reverse = true;
+                m
+            },
+            source_nat_static: None,
+            origin: SessionOrigin::SyncImport,
+            now_ns: t_import,
+            protocol: PROTO_TCP,
+            tcp_flags: TCP_ACK,
+            session_id: 0,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 1,
+            rev_packets: 1,
+        },
+        false,
+    ));
+    {
+        let rev = table.entry_by_key(&reverse).expect("imported established reverse");
+        assert!(rev.established && !rev.handshake_pending && !rev.closing && !rev.reset);
+        assert_eq!(rev.last_seen_ns, t_import);
+    }
+
+    // Cross the TIME_WAIT forward's fixed fuse while the imported reverse is
+    // still well inside its established window.
+    let reap_ns = t_fin2 + TIME_WAIT_SECS * SEC + SESSION_GC_INTERVAL_NS_FOR_TEST + 1;
+    table.last_gc_ns = reap_ns - SESSION_GC_INTERVAL_NS;
+    let expired = table.expire_stale_entries(reap_ns);
+    assert!(
+        table.entry_by_key(&forward).is_none(),
+        "#19086: TIME_WAIT forward must reap at its fixed fuse despite an ESTABLISHED reverse (last_seen_ns={:?})",
+        table.entry_by_key(&forward).map(|e| e.last_seen_ns)
+    );
+    assert!(
+        expired.iter().any(|d| d.key == forward),
+        "#19086: TIME_WAIT forward must emit its expiry delta at the fixed fuse"
+    );
+
+    // Part 2 (control): a normal non-terminal ESTABLISHED forward IS kept alive
+    // by its active ESTABLISHED reverse companion.
+    let mut est_table = SessionTable::new();
+    let est_fwd = key_v4();
+    let est_rev = install_forward_reverse_pair(&mut est_table, &est_fwd, t0, TCP_ACK);
+    let est_window = est_table.entry_by_key(&est_fwd).expect("est fwd").expires_after_ns;
+    let t_rev_hit = t0 + est_window / 2;
+    assert!(est_table.lookup(&est_rev, t_rev_hit, TCP_ACK).is_some());
+    let est_check_ns = t0 + est_window + SESSION_GC_INTERVAL_NS_FOR_TEST + 1;
+    est_table.last_gc_ns = est_check_ns - SESSION_GC_INTERVAL_NS;
+    let est_expired = est_table.expire_stale_entries(est_check_ns);
+    assert!(est_expired.is_empty(), "control: ESTABLISHED pair must not prematurely expire");
+    assert_eq!(
+        est_table.entry_by_key(&est_fwd).expect("est fwd kept").last_seen_ns,
+        t_rev_hit,
+        "control: ESTABLISHED forward must be kept alive and re-stamped from its active reverse"
+    );
+
+    // Part 3 (control): a single-FIN half-closed forward IS still kept alive by
+    // its active non-FINed reverse companion.
+    let mut hc_table = SessionTable::new();
+    hc_table.set_timeouts(configured());
+    let hc_fwd = key_v4();
+    let hc_rev = install_forward_reverse_pair(&mut hc_table, &hc_fwd, t0, TCP_ACK);
+    assert!(hc_table.lookup(&hc_fwd, t_fin1, TCP_FIN | TCP_ACK).is_some());
+    let t_hc_rev = t_fin1 + (CLOSING_SECS - 1) * SEC;
+    assert!(hc_table.lookup(&hc_rev, t_hc_rev, TCP_ACK).is_some());
+    let hc_check_ns = t_fin1 + CLOSING_SECS * SEC + SESSION_GC_INTERVAL_NS_FOR_TEST + 1;
+    hc_table.last_gc_ns = hc_check_ns - SESSION_GC_INTERVAL_NS;
+    let hc_expired = hc_table.expire_stale_entries(hc_check_ns);
+    assert!(hc_expired.is_empty(), "control: single-FIN half-close must stay alive while non-FINed peer is active");
+    assert_eq!(
+        hc_table.entry_by_key(&hc_fwd).expect("hc fwd kept").last_seen_ns,
+        t_hc_rev,
+        "control: single-FIN forward must still be refreshed by its non-FINed reverse"
+    );
+}
