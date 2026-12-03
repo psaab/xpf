@@ -889,8 +889,22 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 	d.noteRoutingReconcileResult(routingRuleErr, routeLeakErr, vrfTermErr)
 	vrfErr = errors.Join(vrfErr, vrfTermErr)
 
+	mgmtLeasesBefore := d.mgmtDHCPLeaseCount()
 	ipsecErr, dhcpServerErr := d.applyServicesReconcile(cfg)
 	ipsecErr = errors.Join(ipsecErr, captureStageErr, captureCommitErr)
+	// #18989: if reconcileDHCPClients (inside applyServicesReconcile) stopped
+	// a running management-VRF DHCP client (e.g. fxp0 switched from DHCP to
+	// static), re-reconcile table 999 synchronously so the stale RTPROT_DHCP
+	// route is withdrawn before this apply returns rather than waiting for the
+	// 2 s debounced onDHCPAddressChange callback.
+	if d.mgmtDHCPLeaseCount() < mgmtLeasesBefore {
+		if postDHCPErr := d.applyMgmtVRFRoutes(); postDHCPErr != nil {
+			d.noteMgmtRouteReconcileResult(postDHCPErr)
+			mgmtRouteErr = errors.Join(mgmtRouteErr, postDHCPErr)
+		} else {
+			d.noteMgmtRouteReconcileResult(nil)
+		}
+	}
 
 	// Steps 8–21: tail reconcile dispatches (VRRP, system config, syslog,
 	// login/SSH, archival, observability, cluster runtime, host tunables).

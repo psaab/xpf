@@ -363,15 +363,38 @@ func (d *Daemon) rebindWebMgmtLocked(cfg *config.Config) {
 // applyConfigLocked BEFORE applyMgmtVRFRoutes (and applyMgmtDNSRules /
 // applyDataplaneAndHACore / applyFRRFull) so the startup apply sees
 // pre-restart leases immediately instead of withdrawing the management-VRF
-// table-999 default route and rendering empty FRR/DNS/ipmon state. One-shot
-// (Manager.adoptedOnce): later applies are a no-op, and interfaces without
-// dhcp/dhcpv6 in cfg are never adopted so removing DHCP still withdraws stale
-// table-999 routes (#5108/#5867).
+// table-999 default route and rendering empty FRR/DNS/ipmon state. Adoption
+// itself is one-shot (Manager.adoptedOnce); subsequent applies prune any
+// unstarted orphan or expired adopted leases and refresh pre-Reconcile
+// DHCPv6 RA metadata, and interfaces without dhcp/dhcpv6 in cfg are never
+// adopted so removing DHCP still withdraws stale table-999 routes
+// (#5108/#5867).
 func (d *Daemon) adoptPersistedDHCPLeases(cfg *config.Config) {
 	if d.opts.NoDataplane || d.dhcp == nil || cfg == nil {
 		return
 	}
 	d.dhcp.AdoptPersistedLeases(buildDHCPClientSpecs(cfg))
+}
+
+// mgmtDHCPLeaseCount returns the number of active DHCP leases belonging to
+// management-VRF interfaces. Used across applyServicesReconcile to detect when
+// reconcileDHCPClients stopped a running management DHCP client so table-999
+// routes are withdrawn synchronously within the same commit (#18989).
+func (d *Daemon) mgmtDHCPLeaseCount() int {
+	if d.dhcp == nil {
+		return 0
+	}
+	mgmtSet := d.mgmtVRFIfaceSet()
+	if len(mgmtSet) == 0 {
+		return 0
+	}
+	n := 0
+	for _, lease := range d.dhcp.Leases() {
+		if mgmtSet[lease.Interface] {
+			n++
+		}
+	}
+	return n
 }
 
 // reconcileDHCPClients converges running DHCP/DHCPv6 clients with the
@@ -401,7 +424,9 @@ func (d *Daemon) reconcileDHCPClients(cfg *config.Config) {
 	specs := buildDHCPClientSpecs(cfg)
 	// #16566 / #18989: backstop for callers that reach reconcileDHCPClients
 	// outside applyConfigLocked (which already ran adoptPersistedDHCPLeases
-	// before applyMgmtVRFRoutes). Idempotent via Manager.adoptedOnce.
+	// before applyMgmtVRFRoutes). Adoption is one-shot via Manager.adoptedOnce;
+	// repeated calls prune unstarted orphans and refresh pre-Reconcile DHCPv6
+	// RA metadata before Reconcile takes over m.v6opts.
 	d.dhcp.AdoptPersistedLeases(specs)
 	if len(specs) == 0 {
 		// Reconcile(nil) stops any running clients; with none running

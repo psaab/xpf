@@ -329,9 +329,11 @@ func TestStartConcurrentLeaseInstallDuringAdoptionNeverClobbers_18989(t *testing
 	}
 }
 
-// #18989 (review finding 1): defensive orphan pruning in Reconcile(nil) must
-// remove leases, delegated PDs, staged RA options, and persisted files for
-// keys adopted by AdoptPersistedLeases that never had a client started.
+// #18989 (review finding 1 + seat-3 item 3): defensive orphan pruning in
+// Reconcile must remove leases, delegated PDs, staged RA options, and
+// persisted files for keys adopted by AdoptPersistedLeases that never had a
+// client started, while leaving a co-located running client in m.clients
+// completely untouched.
 func TestReconcilePrunesOrphanAdoptedLeaseAndPD_18989(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
@@ -366,37 +368,138 @@ func TestReconcilePrunesOrphanAdoptedLeaseAndPD_18989(t *testing.T) {
 	}
 
 	var gwChanges atomic.Int32
-	m2 := NewManagerForTestingWithHooks(nil, func() { gwChanges.Add(1) })
+	m2 := NewManagerForTestingWithHooks(func(ctx context.Context, _ string, _ AddressFamily) {
+		<-ctx.Done()
+	}, func() { gwChanges.Add(1) })
 	m2.SetStateDirForTesting(dir)
 	disarmRecompile(m2)
+	defer m2.StopAll()
+
+	// Co-located running client on wan0 whose lease must NOT be clobbered when
+	// orphan pruning cleans up unstarted fxp0/ge-0-0-3 entries.
+	wanLease := &Lease{
+		Interface: "wan0",
+		Family:    AFInet,
+		Address:   netip.MustParsePrefix("198.51.100.10/24"),
+		Gateway:   netip.MustParseAddr("198.51.100.1"),
+		LeaseTime: time.Hour,
+		Obtained:  now,
+	}
+	m2.Reconcile([]ClientSpec{{Iface: "wan0", Family: AFInet}})
+	m2.SeedLeaseForTesting("wan0", AFInet, wanLease)
+	wanHandleBefore := m2.RunningClientHandlesForTesting()["wan0/4"]
+	if wanHandleBefore == nil {
+		t.Fatal("precondition: wan0 client not running")
+	}
+
 	m2.AdoptPersistedLeases([]ClientSpec{
+		{Iface: "wan0", Family: AFInet},
 		{Iface: "fxp0", Family: AFInet},
 		{Iface: "ge-0-0-3", Family: AFInet6, V6: &DHCPv6Options{RAIface: "lan0", PDSubLen: 64}},
 	})
-	if len(m2.Leases()) != 2 || len(m2.DelegatedPrefixesForRA()) != 1 {
-		t.Fatalf("precondition: leases=%d raPDs=%d, want 2/1", len(m2.Leases()), len(m2.DelegatedPrefixesForRA()))
+	if len(m2.Leases()) != 3 || len(m2.DelegatedPrefixesForRA()) != 1 {
+		t.Fatalf("precondition: leases=%d raPDs=%d, want 3/1", len(m2.Leases()), len(m2.DelegatedPrefixesForRA()))
 	}
 	gwBefore := gwChanges.Load()
 
-	// No client was ever started; Reconcile(nil) must still prune everything.
-	m2.Reconcile(nil)
+	// Remove fxp0 and ge-0-0-3 while keeping wan0: unstarted orphans must be
+	// pruned, and the co-located running wan0 client/lease must survive intact.
+	m2.Reconcile([]ClientSpec{{Iface: "wan0", Family: AFInet}})
 
-	if got := m2.Leases(); len(got) != 0 {
-		t.Fatalf("orphan leases survived Reconcile(nil): %+v", got)
+	if got := m2.Leases(); len(got) != 1 || got[0].Interface != "wan0" || got[0].Address != wanLease.Address {
+		t.Fatalf("after Reconcile want only running wan0 lease, got %+v", got)
+	}
+	if handleAfter := m2.RunningClientHandlesForTesting()["wan0/4"]; handleAfter != wanHandleBefore {
+		t.Fatalf("co-located running wan0 client was disturbed: before=%v after=%v", wanHandleBefore, handleAfter)
 	}
 	if got := m2.DelegatedPrefixes(); len(got) != 0 {
-		t.Fatalf("orphan PDs survived Reconcile(nil): %+v", got)
+		t.Fatalf("orphan PDs survived Reconcile: %+v", got)
 	}
 	if got := m2.DelegatedPrefixesForRA(); len(got) != 0 {
-		t.Fatalf("orphan RA PDs survived Reconcile(nil): %+v", got)
+		t.Fatalf("orphan RA PDs survived Reconcile: %+v", got)
 	}
 	if gwChanges.Load() <= gwBefore {
-		t.Fatalf("Reconcile(nil) pruning gateway-bearing orphan lease must fire onGatewayChange (before=%d after=%d)",
+		t.Fatalf("Reconcile pruning gateway-bearing orphan lease must fire onGatewayChange (before=%d after=%d)",
 			gwBefore, gwChanges.Load())
 	}
 	for _, fname := range []string{"dhcp-lease-fxp0-v4", "dhcp-lease-ge-0-0-3-v6"} {
 		if _, err := os.Stat(filepath.Join(dir, fname)); !os.IsNotExist(err) {
 			t.Fatalf("persisted file %s survived orphan prune, stat err=%v", fname, err)
 		}
+	}
+}
+
+// #18989 (seat-3 item 1): an unstarted adopted lease (from an aborted Apply 1)
+// that expires before Apply 2 MUST be pruned by AdoptPersistedLeases even when
+// DHCP is still configured in desired specs, while a co-located running client
+// in m.clients is left to its own run-loop expiry timer.
+func TestAdoptPersistedLeasesPrunesExpiredUnstartedOrphan_18989(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	shortLease := &Lease{
+		Interface: "fxp0",
+		Family:    AFInet,
+		Address:   netip.MustParsePrefix("192.0.2.50/24"),
+		Gateway:   netip.MustParseAddr("192.0.2.1"),
+		LeaseTime: time.Hour,
+		Obtained:  now.Add(-time.Minute),
+	}
+	m1 := persistTestManager(t, dir)
+	if err := m1.commitLease(clientKey{iface: "fxp0", family: AFInet}, shortLease, nil, nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var gwChanges atomic.Int32
+	m2 := NewManagerForTestingWithHooks(func(ctx context.Context, _ string, _ AddressFamily) {
+		<-ctx.Done()
+	}, func() { gwChanges.Add(1) })
+	m2.SetStateDirForTesting(dir)
+	disarmRecompile(m2)
+	defer m2.StopAll()
+
+	// Start a co-located running client on wan0 so we verify pruneOrphanLeasesLocked
+	// never touches entries in m.clients.
+	m2.Reconcile([]ClientSpec{{Iface: "wan0", Family: AFInet}})
+	m2.SeedLeaseForTesting("wan0", AFInet, &Lease{
+		Interface: "wan0",
+		Family:    AFInet,
+		Address:   netip.MustParsePrefix("198.51.100.10/24"),
+		Gateway:   netip.MustParseAddr("198.51.100.1"),
+		LeaseTime: time.Hour,
+		Obtained:  now.Add(-2 * time.Hour), // expired, but owned by running client
+	})
+
+	specs := []ClientSpec{
+		{Iface: "wan0", Family: AFInet},
+		{Iface: "fxp0", Family: AFInet},
+	}
+	// Apply 1 adopts fxp0 (unstarted, simulating an abort before Reconcile).
+	m2.AdoptPersistedLeases(specs)
+	if m2.LeaseFor("fxp0", AFInet) == nil {
+		t.Fatal("precondition: fxp0 lease should be adopted")
+	}
+
+	// Simulate wall clock advancing past fxp0's expiry before Apply 2 runs.
+	m2.mu.Lock()
+	m2.leases[clientKey{iface: "fxp0", family: AFInet}].Obtained = now.Add(-2 * time.Hour)
+	m2.mu.Unlock()
+	gwBefore := gwChanges.Load()
+
+	// Apply 2 with fxp0 STILL in specs: the expired unstarted orphan must be
+	// pruned (along with its persisted file), while running wan0 stays untouched.
+	m2.AdoptPersistedLeases(specs)
+
+	if got := m2.LeaseFor("fxp0", AFInet); got != nil {
+		t.Fatalf("expired unstarted orphan lease survived AdoptPersistedLeases: %+v", got)
+	}
+	if got := m2.LeaseFor("wan0", AFInet); got == nil {
+		t.Fatal("co-located running client lease on wan0 was wrongly pruned")
+	}
+	if gwChanges.Load() <= gwBefore {
+		t.Fatalf("pruning expired gateway-bearing orphan must fire onGatewayChange (before=%d after=%d)",
+			gwBefore, gwChanges.Load())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dhcp-lease-fxp0-v4")); !os.IsNotExist(err) {
+		t.Fatalf("persisted file for expired unstarted orphan survived, stat err=%v", err)
 	}
 }
