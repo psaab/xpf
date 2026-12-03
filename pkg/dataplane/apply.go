@@ -153,6 +153,17 @@ type ApplyResult struct {
 	// deferred success as not-running-this-snapshot. Plain-bool copy in
 	// Clone is exact (no maps to deepen).
 	SnapshotPublishDeferred bool
+
+	// RSSHashKeyIfaces records the data interfaces (linux name -> ifindex)
+	// whose per-boot RSS hash key was programmed during CompileConfig (#19097).
+	// RSSHashKeyPending records interfaces whose initial ethtool -X failed
+	// transiently during CompileConfig so RSSKeyReapplier retries them.
+	RSSHashKeyIfaces  map[string]int
+	RSSHashKeyPending map[string]bool
+	// rssHashKey holds the exact per-boot key programmed for RSSHashKeyIfaces.
+	// Unexported so API/display consumers cannot serialize or log key material.
+	rssHashKey    [rssHashKeySize]byte
+	rssHashKeySet bool
 }
 
 type FilterCounterSpan struct {
@@ -253,6 +264,10 @@ func ApplyResultFromCompileResult(result *CompileResult) *ApplyResult {
 		UnconvergedMTUs:         result.sortedMTUUnconverged(),
 		DetachedWithErrors:      slices.Clone(result.DetachedWithErrors),
 		SnapshotPublishDeferred: result.SnapshotPublishDeferred,
+		RSSHashKeyIfaces:        maps.Clone(result.rssHashKeyIfaces),
+		RSSHashKeyPending:       maps.Clone(result.rssHashKeyPending),
+		rssHashKey:              result.rssHashKey,
+		rssHashKeySet:           result.rssHashKeySet,
 	}
 	for key, id := range result.NATCounterIDs {
 		out.NATCounterIDs[key] = uint32(id)
@@ -279,6 +294,8 @@ func (r *ApplyResult) Clone() *ApplyResult {
 	// mutate another's view of the published metadata.
 	out.UnconvergedMTUs = slices.Clone(r.UnconvergedMTUs)
 	out.DetachedWithErrors = slices.Clone(r.DetachedWithErrors)
+	out.RSSHashKeyIfaces = maps.Clone(r.RSSHashKeyIfaces)
+	out.RSSHashKeyPending = maps.Clone(r.RSSHashKeyPending)
 	return &out
 }
 

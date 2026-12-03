@@ -2620,13 +2620,28 @@ compares verdicts, so the resolvable length is measured on both sides.
 - **Re-rolling an unlucky placement** (two elephant flows on one worker): a
   restart no longer changes it. Delete `/run/xpf/rss-hash-key`, then restart
   xpfd, and the next start draws a new key.
-- **Lost on a driver re-init (#19097).** The key is written only by
-  `CompileConfig`, which runs on xpfd start and on config commit. A link
-  DOWN/UP or a MAC change keeps it. A VF reset, VF unbind and rebind,
-  `devlink reload` or a module reload re-inits the driver, and the NIC then
-  falls back to the kernel's per-boot default key until the next start or
-  commit. That is from R18's reading of mlx5e's structure, not a lab
-  measurement.
+- **Re-applied on driver re-init (#19097).** `CompileConfig`
+  (`tuneInterfaceBuffers` -> `applyAndRecordRSSHashKey`) records each
+  RSS-configured data interface and its `ifindex` (excluding non-RSS virtual
+  kinds: VLAN children, loopback, tunnels, IPVLAN, macvlan, veth, overlays,
+  bridges, bonds, VRFs, dummy) along with any transient initial `ethtool -X`
+  failure and the programmed per-boot key onto `ApplyResult`. The daemon feeds
+  that set into `RSSKeyReapplier`, hooked into the existing always-on
+  `transit-gate-link` RTNL subscription (`transit_gate_link_watch_9848.go`).
+  Normal link DOWN/UP (`ndo_stop`/`ndo_open`, including RETH MAC programming)
+  and MAC changes keep the same `ifindex` without `RTM_DELLINK` and do NOT
+  invoke `ethtool -X`. A VF unbind/rebind, `devlink reload`, PF-initiated VF
+  reset/FLR, or module reload that re-registers the netdev (changing `ifindex`
+  on `RTM_NEWLINK` or reappearing after `RTM_DELLINK`) schedules a bounded,
+  non-blocking, context-cancellable re-application of the exact same cached
+  per-boot key via `ethtool -X <if> hkey <key>` with exponential-backoff retry
+  on transient errors (`EBUSY`/`EAGAIN`/`ENODEV`), without running a full
+  `CompileConfig`. Netlink resubscribe gaps (`ENOBUFS`) reconcile against
+  `LinkList` (generation-fenced against concurrent link updates) to catch
+  resets that happened while notifications were dropped. Boundary: an in-place
+  driver/firmware reset that wipes RSS params without calling
+  `unregister_netdev` or changing `ifindex` emits no RTNL re-registration
+  signal and is recovered on the next commit or `xpfd` start.
 - **Tests.** The package `TestMain` points `rssBootKeyPath` at a temporary
   directory, so no test writes `/run/xpf`.
   `compiler_rss_boot_key_19072_test.go` and `rss_boot_key_test.go` pin:

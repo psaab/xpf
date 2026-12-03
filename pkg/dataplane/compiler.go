@@ -192,10 +192,19 @@ func formatRSSHashKey(key [rssHashKeySize]byte) string {
 // post-SIGKILL pipe-drain window.
 // A package var (not a plain func) so the #5268 fail-closed activation gate can
 // be unit-tested by substituting a fake ethtool without a real NIC.
-var runEthtool = func(args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+var runEthtool = defaultRunEthtool
+
+func defaultRunEthtool(args ...string) ([]byte, error) {
+	return execEthtoolContext(context.Background(), args...)
+}
+
+func execEthtoolContext(ctx context.Context, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ethtool", args...)
+	cmd := exec.CommandContext(tctx, "ethtool", args...)
 	cmd.WaitDelay = 5 * time.Second
 	return cmd.CombinedOutput()
 }
@@ -303,6 +312,17 @@ type CompileResult struct {
 	// ethtoolApplied tracks which interfaces have already had speed/duplex
 	// settings applied via ethtool -s, keyed by "iface:speed:duplex".
 	ethtoolApplied map[string]bool
+
+	// rssHashKeyIfaces records each data interface (linux name -> ifindex)
+	// whose per-boot RSS hash key was programmed in tuneInterfaceBuffers (#19097),
+	// rssHashKeyPending marks interfaces whose initial ethtool -X hit a
+	// transient error so RSSKeyReapplier retries them immediately, and
+	// rssHashKey holds the exact per-boot key programmed so re-application
+	// replays that same key.
+	rssHashKeyIfaces  map[string]int
+	rssHashKeyPending map[string]bool
+	rssHashKey        [rssHashKeySize]byte
+	rssHashKeySet     bool
 }
 
 // PolicyScheduleRuleSlot records the exact compiled policy_rules map slot for a
@@ -2443,7 +2463,7 @@ func (r *CompileResult) tuneInterfaceBuffers(link netlink.Link) {
 	if err != nil {
 		// A failed ring query does not prevent RSS programming. No subsequent
 		// ethtool -G reset can erase this key because the query failed.
-		configureRSSHashKey(name)
+		r.applyAndRecordRSSHashKey(link)
 		r.ethtoolApplied["buffers:"+name] = true
 		return
 	}
@@ -2490,9 +2510,50 @@ func (r *CompileResult) tuneInterfaceBuffers(link netlink.Link) {
 	// Set RSS hash key for better queue distribution with AF_XDP.
 	// The default Toeplitz hash key can concentrate flows with similar
 	// 5-tuples onto the same queues. This key provides better spread.
-	configureRSSHashKey(name)
+	r.applyAndRecordRSSHashKey(link)
 
 	r.ethtoolApplied["buffers:"+name] = true
+}
+
+// applyAndRecordRSSHashKey programs the per-boot Toeplitz RSS key on eligible
+// data interfaces and records the interface's current ifindex + key on the
+// CompileResult so the link watcher can re-apply the same key after a VF reset
+// or driver reload (#19097).
+func (r *CompileResult) applyAndRecordRSSHashKey(link netlink.Link) {
+	if !isRSSHashKeyLink(link) {
+		return
+	}
+	attrs := link.Attrs()
+	key, err := rssHashKeyForBoot()
+	if err != nil {
+		slog.Warn("failed to generate per-boot RSS hash key",
+			"interface", attrs.Name, "err", err)
+		return
+	}
+	out, err := applyRSSHashKeyWithKey(attrs.Name, key)
+	transientErr := false
+	if err != nil {
+		slog.Debug("failed to set RSS hash key",
+			"interface", attrs.Name, "err", fmt.Sprintf("%v: %s", err, strings.TrimSpace(string(out))))
+		if isRSSUnsupported(out, err) {
+			return
+		}
+		transientErr = true
+	}
+	if attrs.Index > 0 && isRSSHashKeyTrackableLink(link) {
+		if r.rssHashKeyIfaces == nil {
+			r.rssHashKeyIfaces = make(map[string]int)
+		}
+		r.rssHashKeyIfaces[attrs.Name] = attrs.Index
+		if transientErr {
+			if r.rssHashKeyPending == nil {
+				r.rssHashKeyPending = make(map[string]bool)
+			}
+			r.rssHashKeyPending[attrs.Name] = true
+		}
+		r.rssHashKey = key
+		r.rssHashKeySet = true
+	}
 }
 
 // configureRSSHashKey sets the per-boot Toeplitz key via ethtool -X. Sharing a
@@ -2514,7 +2575,7 @@ func configureRSSHashKey(name string) {
 // always supplies rssHashKeyForBoot(), while tests can pin known tuples/key
 // vectors without making the deployed RSS key predictable.
 func configureRSSHashKeyWithKey(name string, key [rssHashKeySize]byte) {
-	out, err := runEthtool("-X", name, "hkey", formatRSSHashKey(key))
+	out, err := applyRSSHashKeyWithKey(name, key)
 	if err != nil {
 		slog.Debug("failed to set RSS hash key",
 			"interface", name, "err", fmt.Sprintf("%v: %s", err, strings.TrimSpace(string(out))))

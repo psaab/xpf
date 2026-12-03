@@ -11,6 +11,7 @@ import (
 	"github.com/psaab/xpf/pkg/api"
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/frr"
 )
 
@@ -64,6 +65,7 @@ func redirectProductionStatePaths19084(dir string) {
 	redirectKnobSnapshotFile = filepath.Join(state, "no-redirects-capture.json")
 	eventModeSecurityLogPath = filepath.Join(dir, "var-log-xpf", "security.log")
 	_ = api.SetDefaultTLSSelfSignedDirForTesting(filepath.Join(etc, "xpf/tls"))
+	_ = dataplane.SetRSSBootKeyPathForTest(filepath.Join(dir, "run-xpf", "rss-hash-key"))
 }
 
 // TestMain points package-level external/stateful paths at disposable locations.

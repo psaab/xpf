@@ -272,6 +272,9 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 			result.DataplaneRearmBlocked = true
 		} else {
 			d.recordCompileSuccess()
+			if applyResult != nil {
+				d.rssKeyReapplier().SyncFromApplyResult(applyResult)
+			}
 			// #9637-D1/F1-B: the reinject accept may be installed ONLY if the
 			// helper actually runs this generation's snapshot. A success that
 			// DEFERRED its publish (XSK-startup: helper still serves the
@@ -1519,6 +1522,10 @@ func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) (rearmBlocked bool)
 	// covers changes outside this caller.
 	d.reassertTransitGate("deferred-mac-reapply")
 	if err != nil {
+		var publishedTailErr *dpuserspace.PublishedSnapshotTailError
+		if errors.As(err, &publishedTailErr) && res != nil {
+			d.rssKeyReapplier().SyncFromApplyResult(res)
+		}
 		d.recordCompileFailure(err)
 		slog.Warn("failed to re-apply after deferred MAC; recording worker-arm debt for retry",
 			"err", err)
@@ -1533,6 +1540,7 @@ func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) (rearmBlocked bool)
 	// publish leaves the gate clear, like the primary site.
 	d.hostInboundDataplaneFresh.Store(res == nil || !res.SnapshotPublishDeferred)
 	if res != nil {
+		d.rssKeyReapplier().SyncFromApplyResult(res)
 		d.notePolicyInvalidationPublish(cfg, res.Generation)
 		if res.SnapshotPublishDeferred {
 			d.recordDeferredSnapshotApply(cfg, res.Generation)

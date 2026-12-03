@@ -11,8 +11,8 @@ import (
 // startTransitGateLinkWatch starts the always-on RTNL link subscription that
 // closes the transit gate when a kernel device carrying an XDP link disappears
 // outside an ApplyConfig. Relevant configured-interface events also wake one
-// debounced snapshot refresher. Both goroutines are joined by Run's shutdown
-// WaitGroup.
+// debounced snapshot refresher and notify the bounded per-boot RSS key
+// reapplier (#19097). All goroutines are joined by Run's shutdown WaitGroup.
 func (d *Daemon) startTransitGateLinkWatch(ctx context.Context, wg *sync.WaitGroup) {
 	if d == nil || ctx == nil || wg == nil {
 		return
@@ -21,7 +21,8 @@ func (d *Daemon) startTransitGateLinkWatch(ctx context.Context, wg *sync.WaitGro
 	// #18573: the direct-VIP reconcile queues a refresh after it changes a
 	// RETH address, so the helper never keeps SNATing from a removed one.
 	d.interfaceLinkRefreshWake.Store(&refreshWake)
-	wg.Add(2)
+	reapplier := d.rssKeyReapplier()
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		d.transitGateLinkWatch(ctx, refreshWake)
@@ -29,6 +30,10 @@ func (d *Daemon) startTransitGateLinkWatch(ctx context.Context, wg *sync.WaitGro
 	go func() {
 		defer wg.Done()
 		d.interfaceLinkSnapshotRefreshLoop(ctx, refreshWake)
+	}()
+	go func() {
+		defer wg.Done()
+		reapplier.Run(ctx)
 	}()
 }
 
@@ -52,6 +57,7 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 	reassert := func() {
 		d.reassertTransitGate("link-subscribe")
 		d.queueInterfaceLinkSnapshotResync(refreshWake)
+		d.rssKeyReapplier().QueueResync()
 	}
 	return nlWatch[netlink.LinkUpdate]{
 		Name:           "transit-gate-link",
@@ -63,6 +69,7 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 		OnEvent: func(update netlink.LinkUpdate) {
 			if update.Header.Type == unix.RTM_NEWLINK || update.Header.Type == unix.RTM_DELLINK {
 				d.markRouteListenerImmediately()
+				d.rssKeyReapplier().OnLinkUpdate(update)
 				linuxName := ""
 				if update.Link != nil {
 					if attrs := update.Link.Attrs(); attrs != nil {

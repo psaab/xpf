@@ -74,7 +74,7 @@ var legacyDataplaneImportAllowlist = map[string]string{
 	"pkg/cluster/sync_protocol.go":                   "wire protocol still carries legacy session records",
 	"pkg/cluster/sync_zone_rg.go":                    "#11012 per-session owner predicates and bulk-start snapshot consume legacy dataplane SessionValue/V6 wire types; no new DataPlane surface",
 	"pkg/cluster/test_seams.go":                      "#9631 test-only seam file in the production package (external HA cells drive it without internal-export tricks, peer of pkg/dhcp/test_seams.go); the generation/journal observers name the same legacy dataplane.SessionKey the sync_conn_gen.go guards already name — no new dataplane surface",
-	"pkg/daemon/daemon.go":                           "daemon owns dataplane.RuntimeDataPlane; legacyDP() accessor was deleted in #1519 — only the RuntimeDataPlane field + LastApplyResultOf adapter remain",
+	"pkg/daemon/daemon.go":                           "daemon owns dataplane.RuntimeDataPlane and the #19097 RSSKeyReapplier (NewRSSKeyReapplier); legacyDP() accessor was deleted in #1519 — only RuntimeDataPlane, RSSKeyReapplier, and LastApplyResultOf adapter remain",
 	"pkg/daemon/daemon_apply_dataplane.go":           "#5661 pure-motion split of daemon_apply.go: dataplane+HA core apply still adapts legacy compile/apply metadata",
 	"pkg/daemon/daemon_apply_tail.go":                "#5661 pure-motion split of daemon_apply.go: tail reconcile still names legacy dataplane types",
 	"pkg/daemon/daemon_apply_mtu_warnings_9841.go":   "#9841: the commit wrapper syncs the just-published unconverged-MTU records onto the committed config via dataplane.LastApplyGenerationOf/SyncMTUUnconvergedWarnings; commit-warning projection only, no legacy enforcement path",

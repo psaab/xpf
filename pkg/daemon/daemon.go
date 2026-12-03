@@ -221,6 +221,12 @@ type Daemon struct {
 	transitGateLinkSubscribe func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, onErr func(error)) error
 	// Zero means nlWatchBackoffDefault (2s).
 	transitGateLinkResubBackoff time.Duration
+	// rssKeyReapplier tracks RSS-configured data interfaces and re-applies the
+	// cached per-boot RSS hash key on netdev re-registration via the existing
+	// transit-gate RTNL link watch (#19097). Lazily initialized via
+	// rssKeyReapplier() so zero-value Daemon structs in unit tests work safely.
+	rssKeyReapplierOnce sync.Once
+	rssKeyReapplierInst *dataplane.RSSKeyReapplier
 	// ipsecTopologyLinkSubscribe is the IPsec topology owner's seam;
 	// nil uses defaultIpsecTopologyLinkSubscribe (#17064).
 	ipsecTopologyLinkSubscribe func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, onErr func(error)) error
@@ -2648,6 +2654,16 @@ func New(opts Options) (*Daemon, error) {
 	d.d11Armer.SetEnvironmentGate(func() bool { return d11ArmEnabled })
 	return d, nil
 
+}
+
+func (d *Daemon) rssKeyReapplier() *dataplane.RSSKeyReapplier {
+	if d == nil {
+		return nil
+	}
+	d.rssKeyReapplierOnce.Do(func() {
+		d.rssKeyReapplierInst = dataplane.NewRSSKeyReapplier()
+	})
+	return d.rssKeyReapplierInst
 }
 
 // NOTE (#1519, sub-#1451 S4): the (*Daemon).legacyDP() escape hatch
