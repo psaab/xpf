@@ -61,8 +61,11 @@ mod counters;
 mod lookup;
 mod owner_rg;
 mod restamp;
+mod retire;
 mod reverse_synth;
 mod store;
+#[cfg(test)]
+pub(crate) mod shared_session_wire_alias_19179_tests;
 #[cfg(test)]
 pub(crate) mod stage_counts_18655_tests;
 #[cfg(test)]
@@ -71,6 +74,7 @@ pub(super) use counters::*;
 pub(super) use lookup::*;
 pub(super) use owner_rg::*;
 pub(super) use restamp::*;
+use retire::*;
 pub(super) use reverse_synth::*;
 pub(super) use store::*;
 #[cfg(test)]

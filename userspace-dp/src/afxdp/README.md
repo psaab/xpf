@@ -1631,7 +1631,8 @@ sync.
   resolution for ICMP / ICMPv6 errors whose embedded inner header matches an
   existing session.
 - `shared_ops/` — the cross-worker shared session maps: publish (`store.rs`),
-  lookup, restamp, owner-RG indexes, reverse synthesis, and their counters.
+  alias retirement (`retire.rs`), lookup, restamp, owner-RG indexes, reverse
+  synthesis, and their counters.
 - `ha/` — HA session state on the helper side: export to and import from the
   peer (`export.rs`, `session_import.rs`), HA group state, session domains,
   counter queries and tunnel purge.
@@ -2001,8 +2002,16 @@ that holds two of them takes them in this order:
 - `remove_shared_session_if` holds `shared_sessions`, then takes the
   forward-wire map, then `wire_ambiguities` (survivor resolution needs
   both).
-- `publish_shared_session` releases `shared_sessions` before its wire
-  section, then takes the map before the index.
+- `publish_shared_session` releases `shared_sessions` before its new-alias
+  wire section, then takes the map before the index. On translation-changing or
+  translation-removing republishes (#19179), it retires the previous forward
+  row's obsolete forward-wire alias while `shared_sessions` is still held via
+  `retire::retire_forward_wire_alias_locked` (exact same `shared_sessions` →
+  forward-wire map → `wire_ambiguities` order as `remove_shared_session_if`),
+  and retires obsolete reverse-NAT aliases in `shared_sessions` → NAT map
+  (dropped) → `nat_ambiguities` order (pinned by
+  `shared_ops/shared_session_wire_alias_19179_tests.rs`). First publishes and
+  identical-NAT republishes fast-path out with zero extra locks.
 - `bare_tuple_sessions` is taken briefly under `shared_sessions` by the
   publish (`store.rs:788`), the removal (`store.rs:1133`) and the clear
   (`types/session_index.rs:651-653`), and released before anything else is locked.
