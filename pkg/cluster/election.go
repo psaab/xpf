@@ -1209,6 +1209,25 @@ func (m *Manager) SetMonitorWeight(rgID int, iface string, down bool, weight int
 	m.recalcWeight(rg)
 }
 
+// HasMonitorDebt reports whether rgID currently carries a positive debt on
+// iface. It reads only the monitor weights, never the transfer-readiness
+// callback. The #19140 member-shim producer uses it to re-assert a charge a
+// cluster-side purge dropped (an RG removed and re-added in one commit).
+func (m *Manager) HasMonitorDebt(rgID int, iface string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.monitorWeights[monitorKey{rgID: rgID, iface: iface}] > 0
+}
+
+// memberShimDebtLocked reports whether this node carries the #19140 RETH
+// member-shim debt on rgID. Caller holds m.mu.
+func (m *Manager) memberShimDebtLocked(rgID int) bool {
+	return m.monitorWeights[monitorKey{rgID: rgID, iface: RethMemberShimMonitorIface}] > 0
+}
+
 // dataplaneArmDebtLocked returns the authoritative arm-monitor debt. Marker
 // presence in MonitorFails is not sufficient because a configured cost may be 0.
 func (m *Manager) dataplaneArmDebtLocked(rgID int) int {
@@ -1279,6 +1298,27 @@ const startupSyncHoldMonitorIface = "__session-sync-startup-hold__"
 // contributes while it is active. Same value as the arm cost by design:
 // both bottom out at weight 1 and neither may resign a standalone node.
 const startupSyncHoldMonitorCost = maxRedundancyGroupWeight - 1
+
+// RethMemberShimMonitorIface is the election-debt key for a node whose RETH
+// data member has positively lost its XDP shim (#19140). The link stays up, so
+// the interface monitor sees nothing, and #19110 readiness gates only a
+// STANDBY's promotion. Meanwhile the #10302 fence drops that member's
+// transit and AF_XDP never sees it, so a primary keeping full weight would
+// black-hole the RG's traffic on that RETH indefinitely (#19110 removed the
+// background re-attach). The daemon's transit-gate tick sets this per RG after
+// a grace (pkg/daemon, member_shim_debt_19140.go).
+//
+// The debt moves nothing by itself: it carries NO weight, and the owner never
+// yields on it. It is listed with the RG's monitor failures and rides the
+// heartbeat as a reserved monitor marker (memberShimWireMonitorsLocked). A
+// HEALTHY peer that sees the marker requests the RG through the ordinary
+// transfer protocol on its own live readiness (member_shim_takeover_19140.go).
+const RethMemberShimMonitorIface = "__reth-member-shim__"
+
+// RethMemberShimMonitorCost is the value stored for the debt. It only marks
+// the debt present: monitorDebtTotalLocked skips this key, so the RG's weight
+// is unchanged (a lone owner keeps the RG at its weight).
+const RethMemberShimMonitorCost = 1
 
 // HelperCrashLoopMonitorIface is the election-debt key for a userspace helper
 // that has exhausted its restart backoff. Unlike ordinary dataplane-arm debt,
@@ -1364,6 +1404,11 @@ func (m *Manager) monitorDebtTotalLocked(rg *RedundancyGroupState) int {
 			if weight > holdLost {
 				holdLost = weight
 			}
+		case RethMemberShimMonitorIface:
+			// #19140: a marker the peer reads, never weight. At the arm
+			// floor (weight 1) it would inherit the election paths that
+			// promote a peer at that floor whatever the peer's readiness,
+			// and the RG could move outside the transfer protocol.
 		default:
 			totalLost += weight
 		}

@@ -1089,6 +1089,26 @@ thing standing between those two states.
 
 ## What Was Fixed Recently
 
+### A shim-less RETH member moves the RG (#19140) — NEEDS LIVE GATE
+
+A primary whose RETH data member lost its XDP shim kept full weight and
+black-holed that member's transit until a commit (#19110 removed the
+background re-attach). The daemon now charges the RG a member-shim debt
+(`__reth-member-shim__`) after 10 s of positive missing evidence. The debt
+carries no weight and the owner never yields on it: it is a reserved marker on
+the owner's heartbeat. A healthy peer that sees it requests the RG through the
+ordinary transfer protocol (the operator-transfer gates, #5640 fence and
+make-before-break), judged on its own live readiness. A lone owner, or one
+whose peer predates #19140, keeps the RG (`pkg/cluster/README.md`, "RETH
+member-shim debt and the peer-driven takeover"). Smoke:
+`make test-member-shim-loss`, with criteria pre-registered in
+`docs/log/19140.md`.
+
+**Wire note.** No new section: the marker is one reserved monitor entry per
+charged RG, in the existing heartbeat monitor list. An older receiver lists it
+as a down peer monitor and does nothing with it. There is no HA protocol
+version bump.
+
 ### P0: Barrier delivery during bulk sync — FIXED (PR #407)
 
 Barrier acks and bulk acks now route through a dedicated priority channel
