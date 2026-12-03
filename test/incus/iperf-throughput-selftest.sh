@@ -1914,5 +1914,61 @@ cells="$(run_cells cost 2)"
 	|| bad "planned-move cells: a registered move the producer did not score must VOID"
 ok "planned-move cells (behavioural): PASS/COST/FAIL map to pass/cost/fail; an unscored move VOIDs"
 
+# ── #19123 Revisit Plan v4: LAN-host ICMP/MAC crash prober + wiring ─────
+probe19123_dir="${fixture_dir}/probe-19123"
+mkdir -p "$probe19123_dir"
+# Verify test-failover.sh wires the unique per-run prober init, start, pre-sysrq
+# UDP marker, stop, cleanup, and --crash-probe / --crash-probe-nonce flags.
+grep -qF 'failover_crash_probe_init "$FAILOVER_CRASH_PROBE_REMOTE"' "$FAILOVER" \
+	|| bad "#19123 v4: test-failover.sh must initialize the unique per-run prober path before launch"
+grep -qF 'failover_crash_probe_start' "$FAILOVER" \
+	|| bad "#19123 v4: test-failover.sh must start the LAN-host crash prober before sysrq"
+grep -qF 'XPF19123-MARKER:' "$FAILOVER" \
+	|| bad "#19123 v4: test-failover.sh must send the pre-sysrq UDP marker in program order before sysrq"
+grep -qF 'failover_crash_probe_stop' "$FAILOVER" \
+	|| bad "#19123 v4: test-failover.sh must stop and collect the crash prober capture after crash"
+grep -qF 'failover_crash_probe_cleanup' "$FAILOVER" \
+	|| bad "#19123 v4: test-failover.sh teardown must clean up crash prober state"
+grep -qF -- '--crash-probe "$LOCAL_CRASH_PROBE_LOG"' "$FAILOVER" \
+	|| bad "#19123 v4: test-failover.sh must pass --crash-probe to iperf3_sum_parse.py"
+grep -qF -- '--crash-probe-nonce "$FAILOVER_CRASH_PROBE_NONCE"' "$FAILOVER" \
+	|| bad "#19123 v4: test-failover.sh must pass --crash-probe-nonce to iperf3_sum_parse.py"
+ok "#19123 v4: test-failover.sh wires LAN-host prober init/start/marker/stop/cleanup and parser flags"
+
+# Behavioural check: ha_crash_resume_at forwards --crash-probe / --crash-probe-nonce
+# when LOCAL_CRASH_PROBE_LOG and FAILOVER_CRASH_PROBE_NONCE are set, and preserves
+# T_lo,width for a bounded anchor.
+probe_stub_dir="${probe19123_dir}/stub"
+mkdir -p "$probe_stub_dir"
+cat >"$probe_stub_dir/iperf3_sum_parse.py" <<'PY'
+import sys
+args = sys.argv[1:]
+if "--crash-probe" not in args or "--crash-probe-nonce" not in args:
+    raise SystemExit(2)
+print("58.250 0.007 bounded")
+PY
+printf '{"type":"header"}\n' >"${probe19123_dir}/nonempty.jsonl"
+bounded_resume_at="$(
+	(
+		set +eu
+		SCRIPT_DIR="$probe_stub_dir"
+		failover_at_seconds=58
+		LOCAL_CRASH_PROBE_LOG="${probe19123_dir}/nonempty.jsonl"
+		FAILOVER_CRASH_PROBE_NONCE="0123456789abcdef0123456789abcdef"
+		eval "$resume_at_src"
+		ha_crash_resume_at /dev/null
+	)
+)"
+[[ "$bounded_resume_at" == "58.250,0.007" ]] \
+	|| bad "#19123 v4: ha_crash_resume_at must forward --crash-probe/--crash-probe-nonce and preserve T_lo,width (got '$bounded_resume_at')"
+ok "#19123 v4: ha_crash_resume_at forwards prober flags and preserves bounded T_lo,width"
+
+# End-to-end CLI verification of #19123 v4 parser + mutant suite via unittest.
+if python3 -m unittest discover -s "${SCRIPT_DIR}" -p 'iperf3_sum_parse_test.py' >/dev/null 2>&1; then
+	ok "#19123 v4: iperf3_sum_parse_test.py (prober bounds, all gates, and mutant-killing cells) passed"
+else
+	bad "#19123 v4: iperf3_sum_parse_test.py failed"
+fi
+
 echo
 echo "iperf-throughput-lib self-test: $PASS passed"

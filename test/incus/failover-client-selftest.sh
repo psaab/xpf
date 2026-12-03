@@ -748,6 +748,150 @@ incus() {
 	"$@"
 }
 
+# ── #19123 v4: LAN-host crash prober helpers ─────────────────────────────
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+for spec in \
+	"docs/ha-cluster-userspace.conf|10.0.61.1|02:bf:72:16:02:02 02:bf:72:16:02:03" \
+	"docs/ha-cluster-tcp.conf|10.0.62.1|02:bf:72:17:02:02 02:bf:72:17:02:03" \
+	"docs/ha-cluster-udp.conf|10.0.63.1|02:bf:72:18:02:02 02:bf:72:18:02:03" \
+	"docs/ha-cluster-loss.conf|10.0.89.1|02:bf:72:02:02:02 02:bf:72:02:02:03"; do
+	IFS='|' read -r conf_rel vip want_macs <<<"$spec"
+	got_macs=$(failover_lan_reth_macs "${ROOT_DIR}/${conf_rel}" "$vip" || true)
+	if [[ "$got_macs" == "$want_macs" ]]; then
+		ok "#19123 v4: failover_lan_reth_macs(${conf_rel}, ${vip}) -> ${got_macs}"
+	else
+		bad "#19123 v4: failover_lan_reth_macs(${conf_rel}, ${vip}) want '${want_macs}', got '${got_macs}'"
+	fi
+done
+if failover_lan_reth_macs "${ROOT_DIR}/docs/ha-cluster-udp.conf" "192.0.2.254" >/dev/null 2>&1; then
+	bad "#19123 v4: failover_lan_reth_macs must fail for an unknown LAN VIP"
+else
+	ok "#19123 v4: failover_lan_reth_macs rejects an unknown LAN VIP"
+fi
+
+n1=$(failover_crash_probe_nonce)
+n2=$(failover_crash_probe_nonce)
+if [[ "$n1" =~ ^[0-9a-f]{32}$ && "$n2" =~ ^[0-9a-f]{32}$ && "$n1" != "$n2" ]]; then
+	ok "#19123 v4: failover_crash_probe_nonce emits unique 32-hex-char nonces"
+else
+	bad "#19123 v4: failover_crash_probe_nonce failed: '$n1' '$n2'"
+fi
+
+clk=$(failover_lan_clock_sample)
+read -r clk_rt clk_mono clk_boot <<<"$clk"
+if [[ "$clk_rt" =~ ^[0-9]+\.[0-9]+$ && "$clk_mono" =~ ^[0-9]+\.[0-9]+$ && -n "$clk_boot" ]]; then
+	ok "#19123 v4: failover_lan_clock_sample reads LAN host rt/mono/boot_id"
+else
+	bad "#19123 v4: failover_lan_clock_sample malformed output: '$clk'"
+fi
+
+PROBE_FRESH="$TMP_DIR/probe-fresh-${n1}.jsonl"
+if failover_crash_probe_init "$PROBE_FRESH" && [[ -f "$PROBE_FRESH" && ! -s "$PROBE_FRESH" ]]; then
+	ok "#19123 v4: failover_crash_probe_init creates an empty exclusive capture file"
+else
+	bad "#19123 v4: failover_crash_probe_init failed to initialize a fresh empty capture file"
+fi
+if failover_crash_probe_init "$PROBE_FRESH"; then
+	bad "#19123 v4: failover_crash_probe_init must refuse an already-existing path (stale reuse hazard)"
+else
+	ok "#19123 v4: failover_crash_probe_init refuses an already-existing capture path"
+fi
+
+PROBE_STALE="$TMP_DIR/probe-stale.jsonl"
+printf '{"type":"header"}\n' >"$PROBE_STALE"
+if failover_crash_probe_start "$PROBE_STALE" "$TMP_DIR/p.pid" "$TMP_DIR/p.ready" "$n1" \
+	"10.0.63.1" "10.0.63.102" "02:bf:72:18:02:02" "02:bf:72:18:02:03" \
+	"$clk_rt" "$clk_mono" "$clk_boot" "/dev/null" 1 >/dev/null 2>&1; then
+	bad "#19123 v4: failover_crash_probe_start must refuse a non-empty stale capture path"
+else
+	ok "#19123 v4: failover_crash_probe_start refuses a non-empty stale capture path"
+fi
+if failover_crash_probe_start "$TMP_DIR/does-not-exist.jsonl" "$TMP_DIR/p.pid" "$TMP_DIR/p.ready" "$n1" \
+	"10.0.63.1" "10.0.63.102" "02:bf:72:18:02:02" "02:bf:72:18:02:03" \
+	"$clk_rt" "$clk_mono" "$clk_boot" "/dev/null" 1 >/dev/null 2>&1; then
+	bad "#19123 v4: failover_crash_probe_start must refuse an uninitialized missing capture path"
+else
+	ok "#19123 v4: failover_crash_probe_start refuses an uninitialized missing capture path"
+fi
+
+# Pin CPython AF_PACKET bind() host-byte-order protocol (0x0003, NOT htons(0x0003)):
+# CPython's AF_PACKET bind((ifname, proto)) applies htons() internally, so passing
+# socket.htons(0x0003) double-swaps to 0x0300 and silently captures 0 frames.
+if grep -qF 'pkt_sock.bind((ifname, 0x0003))' "${SCRIPT_DIR}/failover-client-lib.sh" &&
+   ! grep -Eq 'pkt_sock\.bind\(.*htons' "${SCRIPT_DIR}/failover-client-lib.sh"; then
+	ok "#19123 v4: AF_PACKET bind passes host-order 0x0003 (no double-htons)"
+else
+	bad "#19123 v4: AF_PACKET bind must pass host-order 0x0003 (not socket.htons(0x0003))"
+fi
+
+# Live kernel-BPF + AF_PACKET proof in an isolated user+net namespace when
+# unshare -r -n is permitted (always runs on runner VMs; gracefully skipped if
+# unprivileged user namespaces are disabled).
+if command -v unshare >/dev/null 2>&1 && unshare -r -n true 2>/dev/null; then
+	if unshare -r -n bash -c '
+		ip link set lo up
+		python3 -I - <<'\''PY'\''
+import ctypes, select, socket, struct
+
+def make_sock(bind_proto):
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+    bpf_insns = [
+        (0x28, 0, 0, 12),
+        (0x15, 0, 2, 0x0800),
+        (0x30, 0, 0, 23),
+        (0x15, 5, 6, 1),
+        (0x15, 0, 5, 0x8100),
+        (0x28, 0, 0, 16),
+        (0x15, 0, 3, 0x0800),
+        (0x30, 0, 0, 27),
+        (0x15, 0, 1, 1),
+        (0x06, 0, 0, 65535),
+        (0x06, 0, 0, 0),
+    ]
+    bpf_raw = b"".join(struct.pack("HBBI", c, jt, jf, k) for c, jt, jf, k in bpf_insns)
+    bpf_buf = ctypes.create_string_buffer(bpf_raw)
+    fprog = struct.pack("HP", len(bpf_insns), ctypes.addressof(bpf_buf))
+    s.setsockopt(socket.SOL_SOCKET, 26, fprog)
+    s.bind(("lo", bind_proto))
+    s.setblocking(False)
+    return s
+
+def icmp_csum(data):
+    if len(data) & 1:
+        data += b"\x00"
+    t = sum((data[i] << 8) | data[i + 1] for i in range(0, len(data), 2))
+    t = (t >> 16) + (t & 0xFFFF)
+    t += t >> 16
+    return (~t) & 0xFFFF
+
+good = make_sock(0x0003)
+bad_swapped = make_sock(socket.htons(0x0003))
+icmp_tx = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp_tx.sendto(b"non-icmp-noise", ("127.0.0.1", 59999))
+body = b"XPF19123:test"
+hdr0 = struct.pack("!BBHHH", 8, 0, 0, 0x1234, 1)
+pkt = struct.pack("!BBHHH", 8, 0, icmp_csum(hdr0 + body), 0x1234, 1) + body
+icmp_tx.sendto(pkt, ("127.0.0.1", 0))
+
+good_frames = []
+bad_frames = []
+while select.select([good], [], [], 0.05)[0]:
+    good_frames.append(good.recv(2048))
+while select.select([bad_swapped], [], [], 0.02)[0]:
+    bad_frames.append(bad_swapped.recv(2048))
+
+icmp_only = all(len(f) >= 34 and f[12:14] == b"\x08\x00" and f[23] == 1 for f in good_frames)
+if len(good_frames) < 2 or not icmp_only or len(bad_frames) != 0:
+    raise SystemExit(f"good={len(good_frames)} icmp_only={icmp_only} bad={len(bad_frames)}")
+PY
+	'; then
+		ok "#19123 v4: live netns AF_PACKET + BPF captures ICMP on bind(0x0003), drops UDP, and proves htons(0x0003) captures 0"
+	else
+		bad "#19123 v4: live netns AF_PACKET + BPF verification failed"
+	fi
+fi
+
 echo "----------------------------------------"
 echo "failover client selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]
