@@ -260,6 +260,15 @@ func (m *Monitor) Start() {
 	go m.run()
 }
 
+// BeginShutdown non-blockingly signals the monitor loop to exit without
+// waiting for it to finish (#19108). Safe to call ahead of Stop; idempotent.
+func (m *Monitor) BeginShutdown() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() { close(m.stop) })
+}
+
 // Stop terminates the evaluation loop and waits for it to exit. It is safe to
 // call whether or not Start was ever called (an unstarted monitor's loop never
 // ran, so there is no goroutine to join) and is idempotent.

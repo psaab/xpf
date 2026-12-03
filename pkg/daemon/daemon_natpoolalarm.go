@@ -157,6 +157,15 @@ func (d *Daemon) maybeStartNATPoolAlarm() {
 // (enterBootstrapMode) and shutdown. The atomic Swap(nil) is the single
 // read-and-clear point, so a concurrent natPoolAlarms() reader sees either
 // the old monitor or nil, never a torn pointer.
+// cancelNATPoolAlarm non-blockingly signals the active monitor to stop ahead
+// of Tier 2 HA teardown without joining its goroutine (#19108);
+// stopAndDiscardNATPoolAlarm still swaps and joins in Tier 3.
+func (d *Daemon) cancelNATPoolAlarm() {
+	if m := d.natPoolAlarm.Load(); m != nil {
+		m.BeginShutdown()
+	}
+}
+
 func (d *Daemon) stopAndDiscardNATPoolAlarm() {
 	if m := d.natPoolAlarm.Swap(nil); m != nil {
 		m.Stop()

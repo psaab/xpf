@@ -129,6 +129,20 @@ const ipsecRebindJoinTimeout = 3 * time.Second
 // (disarmIPsecRebindOnShutdown) and ticker branches, so holding it across the
 // join would deadlock. Mirrors the #5308 stopPinRetryLoop, plus the #6395
 // aggregator's bounded-join shape.
+// cancelIPsecRebindLoop non-blockingly latches ipsecRebindStopped and cancels
+// the retry loop's context ahead of Tier 2 HA teardown (#19108), while leaving
+// the bounded WaitGroup join to stopIPsecRebindLoopWithBudget in Tier 3.
+func (d *Daemon) cancelIPsecRebindLoop() {
+	d.ipsecRebindMu.Lock()
+	d.ipsecRebindStopped = true
+	cancel := d.ipsecRebindCancel
+	d.ipsecRebindCancel = nil
+	d.ipsecRebindMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (d *Daemon) stopIPsecRebindLoop() {
 	d.stopIPsecRebindLoopWithBudget(ipsecRebindJoinTimeout)
 }
@@ -139,11 +153,12 @@ func (d *Daemon) stopIPsecRebindLoop() {
 // defer never re-waits.
 func (d *Daemon) stopIPsecRebindLoopWithBudget(budget time.Duration) bool {
 	d.ipsecRebindMu.Lock()
-	if d.ipsecRebindStopped {
+	if d.ipsecRebindJoined {
 		d.ipsecRebindMu.Unlock()
 		return true
 	}
 	d.ipsecRebindStopped = true
+	d.ipsecRebindJoined = true
 	cancel := d.ipsecRebindCancel
 	d.ipsecRebindCancel = nil
 	d.ipsecRebindMu.Unlock()
@@ -245,6 +260,10 @@ func (d *Daemon) ipsecRebindRetryLoop(ctx context.Context) {
 // atomic with the lease callback's own apply+record, so the final pending
 // state always reflects the last completed apply (no lost-failure race).
 func (d *Daemon) tryIPsecRebindRetry(ctx context.Context) (stop bool) {
+	if d.applyFencedForBackground() {
+		d.disarmIPsecRebindOnShutdown()
+		return true
+	}
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
 		// Context cancelled (shutdown). Disarm and stop; the loop's ctx.Done
 		// branch would otherwise never run because we return here.
@@ -252,6 +271,10 @@ func (d *Daemon) tryIPsecRebindRetry(ctx context.Context) (stop bool) {
 		return true
 	}
 	defer d.applySem.Release(1)
+	if d.applyFencedForBackground() {
+		d.disarmIPsecRebindOnShutdown()
+		return true
+	}
 
 	// Re-check convergence under applySem: a concurrent lease-change apply may
 	// have already reconverged while this tick waited for the lock.

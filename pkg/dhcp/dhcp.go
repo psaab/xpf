@@ -984,6 +984,19 @@ var recompileDebounce = 2 * time.Second
 //
 // Idempotent, and safe on a nil-ish Manager built by a test.
 func (m *Manager) Quiesce() {
+	m.QuiesceBegin()
+	// Join a callback that was already in flight when the latch was set.
+	// scheduleRecompile's timer func takes recompileWG before it dispatches, so
+	// after the latch no new callback can start and this waits out the one that
+	// may already be running.
+	m.recompileWG.Wait()
+}
+
+// QuiesceBegin latches quiesced=true and stops any pending recompile debounce
+// timer without waiting for an already-in-flight callback (#19108). Callers
+// that need a bounded shutdown join call WaitRecompileTimeout after cancelling
+// the in-flight apply so a callback parked on applySem unwinds promptly.
+func (m *Manager) QuiesceBegin() {
 	m.mu.Lock()
 	m.quiesced = true
 	if m.recompileTimer != nil {
@@ -991,11 +1004,35 @@ func (m *Manager) Quiesce() {
 		m.recompileTimer = nil
 	}
 	m.mu.Unlock()
-	// Join a callback that was already in flight when the latch was set.
-	// scheduleRecompile's timer func takes recompileWG before it dispatches, so
-	// after the latch no new callback can start and this waits out the one that
-	// may already be running.
-	m.recompileWG.Wait()
+}
+
+// WaitRecompileTimeout joins any recompile callback that was already in flight
+// when QuiesceBegin latched, bounded by timeout (#19108). Returns true if the
+// join completed before timeout.
+func (m *Manager) WaitRecompileTimeout(timeout time.Duration) bool {
+	if timeout <= 0 {
+		return false
+	}
+	done := make(chan struct{})
+	go func() {
+		m.recompileWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// QuiesceWithTimeout latches quiesced=true, stops any pending debounce timer,
+// and joins an in-flight callback up to timeout (#19108).
+func (m *Manager) QuiesceWithTimeout(timeout time.Duration) bool {
+	m.QuiesceBegin()
+	return m.WaitRecompileTimeout(timeout)
 }
 
 // Quiesced reports whether Quiesce has latched (#6788). Exported so a caller

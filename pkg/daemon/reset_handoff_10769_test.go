@@ -1393,7 +1393,7 @@ func TestReconcileRefusesPathlessFlag10769(t *testing.T) {
 // branch can persist a PATHLESS dirty flag when a wipe is in flight but
 // has not recorded PENDING yet. Trigger chain: factoryReset marks
 // resetting before the wipe, the wipe holds applySem, a concurrent
-// shutdown times out its 5s apply drain (applyCloseoutDrainTimeout) and
+// shutdown times out its 2.5s apply drain (applyCloseoutDrainTimeout) and
 // proceeds anyway, the isResetting gate takes the shutdown sweep branch,
 // and a helper-sweep failure marks the handoff dirty while no flag
 // exists yet - MarkResetHandoffDirty preserves the recorded path, which

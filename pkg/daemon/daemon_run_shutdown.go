@@ -13,11 +13,11 @@ import (
 )
 
 // applyCloseoutDrainTimeout bounds the shared apply-semaphore acquisition
-// deadline for the shutdown sequence (and callers outside it). Sized at 2s
+// deadline for the shutdown sequence (and callers outside it). Sized at 2.5s
 // (#19108) so a wedged apply cannot starve Tier 2 HA-critical shutdown actions
 // while still giving the bounded nft/login host-authorization closeout
 // (#5643 / M35) ample time to complete.
-const applyCloseoutDrainTimeout = 2 * time.Second
+const applyCloseoutDrainTimeout = 2500 * time.Millisecond
 
 // #19108: single overall shutdown budget strictly below test/incus/xpfd.service's
 // TimeoutStopSec=20. Before #19108, nominal serial allowances summed to 37+3N s
@@ -25,60 +25,67 @@ const applyCloseoutDrainTimeout = 2 * time.Second
 // WaitGroup joins), so a graceful stop hitting several bounds was SIGKILLed by
 // systemd mid-shutdown before HA fail-closed and ownership-release steps ran.
 //
-// Sizing: 16s leaves a 4s margin below TimeoutStopSec=20 (strictly enforcing
+// Sizing: 17s leaves a 3s margin below TimeoutStopSec=20 (strictly enforcing
 // at least shutdownSystemdMargin = 2s headroom for process exit, Go runtime
 // teardown, and systemd scheduling jitter).
 //
 // Priority tiers:
-//   - Tier 0 (0s): instant guards & non-blocking prolog (signal guard, proxy
-//     ARP stop, apply fence, control-socket shutdown bound, DHCP quiesce,
-//     apply cancel).
-//   - Tier 1 (max 3.5s): pre-fence quiesce (applySem drain 2.0s, bounded run
-//     wg.Wait 1.0s, IPsec capture divert removal 0.5s). Strictly reserves
-//     shutdownHACriticalReserve (12.5s) so hung pre-fence waits can never
-//     starve Tier 2.
-//   - Tier 2 (max 11.3s <= 12.5s reserve): HA-critical fail-closed & ownership
-//     release core — transit close, rg_active clear (#19093), Kea stop (#6787),
-//     planned-shutdown resign (#18540), RA clear/withdraw, direct VIP removal,
-//     VRRP stop, cluster stop, session-sync flush, FRR writer stops + FRR stop
-//     (#19083), policy scheduler stop (#5308/#8526), dataplane Close/Teardown,
-//     and reset helper state sweep (#10769).
-//   - Tier 3 (remainder of 16.0s): best-effort background worker joins, SNMP,
+//   - Tier 0 (0s, non-blocking latches): signal guard (#16801), proxy ARP stop
+//     (#8621), background-apply fence (#6788), dataplane control-socket bound
+//     (#8526), DHCP QuiesceBegin (#6788), non-blocking cancel latches for
+//     ipsecRebindRetryLoop, rpm, eventEngine, and natPoolAlarm (preventing
+//     mid-shutdown commits/probes during Tier 2), and applyCancel (#2926).
+//   - Tier 1 (max 4.0s): bounded pre-fence quiesce — DHCP recompile join (0.5s),
+//     applySem drain (2.5s), bounded run wg.Wait (0.75s), IPsec capture divert
+//     removal (0.25s). Strictly reserves shutdownHACriticalReserve (13.0s) so
+//     hung pre-fence waits can never starve Tier 2.
+//   - Tier 2 (max 13.0s == 13.0s reserve): HA-critical fail-closed & ownership
+//     release core — transit close (0.25s), rg_active clear (0.75s, #19093),
+//     Kea stop (2.5s, #6787), planned-shutdown resign (0.15s, #18540), RA
+//     clear/withdraw (0.25s), direct VIP removal (0.25s), VRRP stop (0.35s),
+//     cluster stop (0.35s), session-sync flush (0.45s), FRR writer stops
+//     (pin-retry 0.1s + ipmon 0.15s) + FRR stop (2.5s, #19083), policy
+//     scheduler latch/cancel + bounded join (0.15s, #5308/#8526), final stats
+//     (0.1s) + dataplane Close/Teardown (4.5s — covers full 2s+2s+Kill userspace
+//     helper stop), and reset helper state sweep (0.2s, fail-closed dirty mark
+//     if dataplane-stop timed out, #10769).
+//   - Tier 3 (remainder of 17.0s): best-effort background worker joins, SNMP,
 //     NetFlow v9 / IPFIX exporters (bounded O(1), never 3*N s), feeds, RPM,
-//     archive timer, event engine, alarm monitors, LLDP, host-tunable / RSS
-//     restore, and final syslog drain (#16083).
+//     archive timer, event engine, alarms, LLDP, host-tunable / RSS restore,
+//     and final syslog drain (#16083).
 const (
-	shutdownTotalBudget   = 16 * time.Second
+	shutdownTotalBudget   = 17 * time.Second
 	shutdownSystemdMargin = 2 * time.Second
 
-	// Tier 1: Pre-fence quiesce caps (sum = 3.5s).
-	shutdownApplyDrainCap   = applyCloseoutDrainTimeout
-	shutdownRunWGJoinCap    = 1000 * time.Millisecond
-	shutdownIpsecCaptureCap = 500 * time.Millisecond
-	shutdownTier1Max        = shutdownApplyDrainCap + shutdownRunWGJoinCap + shutdownIpsecCaptureCap
+	// Tier 1: Pre-fence quiesce caps (sum = 4.0s).
+	shutdownDHCPQuiesceCap  = 500 * time.Millisecond
+	shutdownApplyDrainCap   = applyCloseoutDrainTimeout // 2.5s
+	shutdownRunWGJoinCap    = 750 * time.Millisecond
+	shutdownIpsecCaptureCap = 250 * time.Millisecond
+	shutdownTier1Max        = shutdownDHCPQuiesceCap + shutdownApplyDrainCap + shutdownRunWGJoinCap + shutdownIpsecCaptureCap
 
 	// shutdownHACriticalReserve is guaranteed to remain when entering Tier 2.
-	shutdownHACriticalReserve = shutdownTotalBudget - shutdownTier1Max
+	shutdownHACriticalReserve = shutdownTotalBudget - shutdownTier1Max // 13.0s
 
 	// Tier 2: HA-critical fail-closed, failover resign, ownership release,
 	// session sync flush, FRR cleanup (#19083), and dataplane/helper stop
-	// (sum = 11.3s <= shutdownHACriticalReserve = 12.5s).
-	shutdownTransitCloseCap  = 500 * time.Millisecond
-	shutdownRGClearCap       = 1250 * time.Millisecond
-	shutdownKeaStopCap       = 1250 * time.Millisecond
-	shutdownResignCap        = 200 * time.Millisecond
-	shutdownRAStopCap        = 400 * time.Millisecond
-	shutdownDirectVIPCap     = 400 * time.Millisecond
-	shutdownVRRPStopCap      = 750 * time.Millisecond
-	shutdownClusterStopCap   = 750 * time.Millisecond
-	shutdownSessionSyncCap   = 1000 * time.Millisecond
-	shutdownPinRetryStopCap  = 200 * time.Millisecond
-	shutdownIPMonStopCap     = 200 * time.Millisecond
-	shutdownFRRStopCap       = 1500 * time.Millisecond
-	shutdownSchedulerStopCap = 250 * time.Millisecond
-	shutdownFinalStatsCap    = 150 * time.Millisecond
-	shutdownDataplaneStopCap = 2250 * time.Millisecond
-	shutdownResetSweepCap    = 250 * time.Millisecond
+	// (sum = 13.0s == shutdownHACriticalReserve).
+	shutdownTransitCloseCap  = 250 * time.Millisecond
+	shutdownRGClearCap       = 750 * time.Millisecond
+	shutdownKeaStopCap       = 2500 * time.Millisecond
+	shutdownResignCap        = 150 * time.Millisecond
+	shutdownRAStopCap        = 250 * time.Millisecond
+	shutdownDirectVIPCap     = 250 * time.Millisecond
+	shutdownVRRPStopCap      = 350 * time.Millisecond
+	shutdownClusterStopCap   = 350 * time.Millisecond
+	shutdownSessionSyncCap   = 450 * time.Millisecond
+	shutdownPinRetryStopCap  = 100 * time.Millisecond
+	shutdownIPMonStopCap     = 150 * time.Millisecond
+	shutdownFRRStopCap       = 2500 * time.Millisecond
+	shutdownSchedulerStopCap = 150 * time.Millisecond
+	shutdownFinalStatsCap    = 100 * time.Millisecond
+	shutdownDataplaneStopCap = 4500 * time.Millisecond
+	shutdownResetSweepCap    = 200 * time.Millisecond
 	shutdownTier2Max         = shutdownTransitCloseCap +
 		shutdownRGClearCap +
 		shutdownKeaStopCap +
@@ -182,10 +189,14 @@ func (b *shutdownBudget) observe(step string, completed bool) {
 }
 
 // runStep executes fn bounded by stepBudget(nominalCap, nominalReserve).
-// When the remaining budget (after reserve) is exhausted, it skips the blocking
-// wait and returns false so the overall sequence cannot overrun its deadline.
 func (b *shutdownBudget) runStep(name string, nominalCap, nominalReserve time.Duration, fn func()) bool {
-	dur := b.stepBudget(nominalCap, nominalReserve)
+	return b.runStepWithDuration(name, b.stepBudget(nominalCap, nominalReserve), fn)
+}
+
+// runStepWithDuration executes fn bounded by an already-computed duration dur.
+// When dur <= 0, it skips the blocking wait and returns false so the overall
+// sequence cannot overrun its deadline.
+func (b *shutdownBudget) runStepWithDuration(name string, dur time.Duration, fn func()) bool {
 	if dur <= 0 {
 		slog.Warn("shutdown: skipping step because shutdown budget is exhausted",
 			"step", name, "remaining", b.remaining(), "issue", "#19108")
@@ -306,16 +317,18 @@ func (d *Daemon) shutdownSlogHandlerWithBudget(budget time.Duration) {
 type controlShutdownBounder interface{ BeginControlShutdown() }
 
 // runShutdownSequence performs ordered, priority-tiered post-run teardown under
-// one shared wall-clock budget (shutdownTotalBudget = 16s < TimeoutStopSec=20,
+// one shared wall-clock budget (shutdownTotalBudget = 17s < TimeoutStopSec=20,
 // #19108):
 //
-//   - Tier 0: instant signal/apply/control-socket guards;
-//   - Tier 1: bounded pre-fence quiesce (applySem drain, run wg.Wait, IPsec
-//     capture divert removal), strictly reserving shutdownHACriticalReserve;
+//   - Tier 0: instant signal/apply/control-socket/DHCP/RPM/event-engine/rebind
+//     cancel latches (non-blocking, 0s);
+//   - Tier 1: bounded pre-fence quiesce (DHCP recompile join, applySem drain,
+//     run wg.Wait, IPsec capture divert removal), strictly reserving
+//     shutdownHACriticalReserve (13.0s);
 //   - Tier 2: HA-critical fail-closed actions (transit close, rg_active clear,
 //     Kea stop), planned-shutdown resign, RA/VIP/VRRP/cluster/session-sync
-//     teardown, FRR cleanup (#19083), policy scheduler stop, and dataplane
-//     Close/Teardown + reset helper sweep;
+//     teardown, FRR cleanup (#19083), policy scheduler latch/cancel + bounded
+//     join, and dataplane Close/Teardown (4.5s) + fail-closed reset helper sweep;
 //   - Tier 3: best-effort background worker joins, SNMP, flow/IPFIX exporters,
 //     feeds, RPM, archive timer, event engine, alarms, LLDP, host-tunable / RSS
 //     restore, and final syslog drain.
@@ -340,27 +353,18 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		defer cancel()
 	}
 
-	// ── TIER 0: INSTANT GUARDS & NON-BLOCKING PROLOG ────────────────────
+	// ── TIER 0: INSTANT GUARDS & NON-BLOCKING CANCEL LATCHES (0s) ───────
 	// #16801: absorb any second SIGTERM/SIGINT for the WHOLE sequence.
-	// stop() below calls signal.Stop on the NotifyContext, restoring
-	// the default kill disposition; without this guard a second stop
-	// signal during wg.Wait / shutdownIpsecCapture / the fail-closed
-	// block would kill xpfd before kernel transit is closed,
-	// rg_active cleared and (HA) Kea stopped. Installed BEFORE stop()
-	// so the stop()->guard gap is never exposed; released on return.
-	// SIGKILL (TimeoutStopSec) remains the only hard stop.
+	// Installed BEFORE stop() so the stop()->guard gap is never exposed;
+	// released on return. SIGKILL (TimeoutStopSec) remains the only hard stop.
 	stopGuard := guardShutdownSignals()
 	defer stopGuard()
-	// #8621: stop answering ARP for source-NAT pool addresses FIRST. A node on
-	// its way down should stop claiming those addresses before the dataplane is
-	// torn out from under them — otherwise an upstream keeps a binding pointing
-	// at this node and sends it pool return traffic it can no longer forward.
-	// Idempotent, and safe when no responder ever started.
+	// #8621: stop answering ARP for source-NAT pool addresses FIRST.
 	d.stopProxyARPResponders()
 
 	// #2926 / #6788: fence background applies FIRST, then bound control I/O,
-	// quiesce DHCP callbacks, cancel in-flight apply, and drain applySem.
-	// Ordering is load-bearing: fence, then cancel, then drain.
+	// latch DHCP quiesce and non-blocking cancel latches for autonomous
+	// background producers, and cancel any in-flight apply.
 	d.fenceBackgroundApplies()
 
 	// #8526: bound the dataplane control socket FIRST, ahead of everything
@@ -370,16 +374,46 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		b.BeginControlShutdown()
 	}
 
-	// #6788: stop the DHCP client's address-change notifications BEFORE the
-	// drain (Quiesce, NOT StopAll — preserves DHCP addresses on management NICs).
+	// #6788 / #19108: latch DHCP quiesce and disarm its 2s debounce timer
+	// non-blockingly now (QuiesceBegin, NOT StopAll — preserves management NIC
+	// addresses). The in-flight recompile callback join runs bounded in Tier 1
+	// after applyCancel below so a parked callback unwinds cleanly.
 	if d.dhcp != nil {
-		d.dhcp.Quiesce()
+		d.dhcp.QuiesceBegin()
 	}
 
-	// ── TIER 1: BOUNDED PRE-FENCE QUIESCE (MAX 3.5s; RESERVES 12.5s) ────
+	// #19108: non-blockingly cancel autonomous background producers BEFORE
+	// Tier 2 begins so Tier 2's own VIP/FRR/dataplane teardown cannot trip
+	// RPM -> eventEngine -> commitAndApply, ipmon FRR writes, IPsec rebind
+	// applySem acquisitions, or NAT pool alarm sampling mid-shutdown. Their
+	// goroutine joins remain bounded in Tier 3.
+	if d.rpm != nil {
+		d.rpm.Cancel()
+	}
+	if d.eventEngine != nil {
+		d.eventEngine.BeginShutdown()
+	}
+	d.cancelIPsecRebindLoop()
+	d.cancelNATPoolAlarm()
+
 	if d.applyCancel != nil {
 		d.applyCancel()
+	}
 
+	// ── TIER 1: BOUNDED PRE-FENCE QUIESCE (MAX 4.0s; RESERVES 13.0s) ────
+	// Join any DHCP lease-change callback that was already in flight when
+	// QuiesceBegin latched (#6788/#17018), bounded so a wedged callback cannot
+	// starve Tier 2 (#19108).
+	if d.dhcp != nil {
+		dhcpOK := d.dhcp.WaitRecompileTimeout(budget.stepBudget(shutdownDHCPQuiesceCap, shutdownHACriticalReserve))
+		if !dhcpOK {
+			slog.Warn("shutdown: timed out waiting for in-flight DHCP lease callback; proceeding to teardown",
+				"issue", "#19108")
+		}
+		budget.observe("dhcp-quiesce-wait", dhcpOK)
+	}
+
+	if d.applyCancel != nil {
 		// #5643 (M35): drain applySem so an in-flight promoted apply completes
 		// its bounded nft/login host-authorization closeout before teardown.
 		if d.applySem != nil {
@@ -411,8 +445,8 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// Every HA-critical and fail-closed action runs BEFORE non-critical
 	// background worker joins, telemetry exporters, SNMP, feeds, RPM, LLDP,
 	// and host-tunable / RSS restoration (#9035, #19108). Because Tier 1
-	// reserves shutdownHACriticalReserve (12.5s) and Tier 2's step caps sum to
-	// 11.3s <= 12.5s, every step in this tier is guaranteed its full allowance
+	// reserves shutdownHACriticalReserve (13.0s) and Tier 2's step caps sum to
+	// 13.0s == 13.0s, every step in this tier is guaranteed its full allowance
 	// even if every pre-fence wait hung.
 	cfg := d.store.ActiveConfig()
 	haMode := cfg != nil && cfg.Chassis.Cluster != nil
@@ -536,9 +570,10 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// Stop FRR writers (probe-pin retry loop #5308 and ip-monitoring actuator)
-	// before stopping FRR, then run FRR Stop (kills any in-flight frr-reload.py
-	// #1880/#18561 and settles any owed #19083 static NHT rebind).
+	// Stop FRR writers (probe-pin retry loop #5308 and ip-monitoring actuator;
+	// RPM probes were already cancelled in Tier 0) before stopping FRR, then
+	// run FRR Stop (kills any in-flight frr-reload.py #1880/#18561 and settles
+	// any owed #19083 static NHT rebind).
 	pinOK := d.stopPinRetryLoopWithBudget(budget.stepBudget(shutdownPinRetryStopCap, 0))
 	budget.observe("pin-retry-stop", pinOK)
 	if d.ipmon != nil {
@@ -552,20 +587,27 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// #5308 / #8526 / #17014: cancel + join the policy scheduler before closing
-	// or tearing down the dataplane runtime it republishes schedule state into.
-	budget.runStep("policy-scheduler-stop", shutdownSchedulerStopCap, 0, func() {
-		d.stopPolicySchedulerLoopWithContext(shutdownApplyCtx)
-	})
+	// #5308 / #8526 / #17014 / #19108: ALWAYS latch schedulerStopped and cancel
+	// schedulerCancel directly (never skipped even if remaining budget == 0),
+	// bounding only schedulerWg.Wait to schedBudget so Run()'s defensive defer
+	// is guaranteed to be an immediate no-op.
+	schedBudget := budget.stepBudget(shutdownSchedulerStopCap, 0)
+	d.shutdownSchedulerJoined.Store(false)
+	d.shutdownSchedulerJoinBudget.Store(int64(schedBudget))
+	d.shutdownSchedulerBudgetArmed.Store(true)
+	d.stopPolicySchedulerLoopWithContext(shutdownApplyCtx)
+	d.shutdownSchedulerBudgetArmed.Store(false)
+	budget.observe("policy-scheduler-stop", d.shutdownSchedulerJoined.Load())
 
 	// #2114: second snapshot for final-stats + Close/Teardown (plan §5.3 rule 5).
+	dataplaneStopped := true
 	if rt := d.dataplane(); rt != nil {
 		if ready, ok := rt.(dataplaneReadyProbe); ok {
 			budget.runStep("dataplane-final-stats", shutdownFinalStatsCap, 0, func() {
 				logFinalStats(ready, rt.Telemetry())
 			})
 		}
-		budget.runStep("dataplane-stop", shutdownDataplaneStopCap, 0, func() {
+		dataplaneStopped = budget.runStep("dataplane-stop", shutdownDataplaneStopCap, 0, func() {
 			if hitless {
 				// Hitless: close Go handles only — BPF programs keep running (#9847).
 				if err := rt.Close(); err != nil {
@@ -581,12 +623,22 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// #10769 d05-F6: on a reset shutdown, remove the helper's final state file
-	// once the helper has stopped.
+	// #10769 d05-F6 / #19108: on a reset shutdown, remove the helper's final
+	// state file ONLY once the helper is proven stopped. If dataplane-stop
+	// timed out, the helper may still be alive and rewrite its state file after
+	// a sweep, so fail closed by marking the reset handoff dirty.
 	if d.isResetting() {
-		budget.runStep("reset-helper-state-sweep", shutdownResetSweepCap, 0, func() {
-			d.removeResetHelperStateAfterStop(cfg)
-		})
+		if !dataplaneStopped {
+			slog.Error("reset shutdown: dataplane/helper stop timed out; helper may still recreate its state file — marking reset handoff dirty (#10769, #19108)")
+			if derr := configstore.MarkResetHandoffDirty(configstore.ResetHandoffReasonHelper + ": dataplane stop timed out during shutdown"); derr != nil {
+				slog.Error("reset shutdown: cannot mark reset handoff dirty", "err", derr)
+			}
+			budget.observe("reset-helper-state-sweep", false)
+		} else {
+			budget.runStep("reset-helper-state-sweep", shutdownResetSweepCap, 0, func() {
+				d.removeResetHelperStateAfterStop(cfg)
+			})
+		}
 	}
 
 	// ── TIER 3: BEST-EFFORT BACKGROUND WORKERS, TELEMETRY & CLEANUP ─────
@@ -601,7 +653,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 
 	// #5523 C179-093: cancel + join the session-aggregation flush goroutine
 	// (before event/syslog teardown so its #5313 final flush still has a sink)
-	// and the IPsec DHCP-rebind retry loop.
+	// and join the IPsec DHCP-rebind retry loop (already cancelled in Tier 0).
 	aggOK := d.stopAggregatorWithBudget(budget.stepBudget(shutdownAggregatorStopCap, 0))
 	budget.observe("aggregator-stop", aggOK)
 	rebindOK := d.stopIPsecRebindLoopWithBudget(budget.stepBudget(shutdownIPsecRebindStopCap, 0))
@@ -627,7 +679,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// Clean up RPM probes (before eventEngine so no events arrive during teardown).
+	// Join RPM probe goroutines (contexts & callbacks already cancelled in Tier 0).
 	if d.rpm != nil {
 		budget.runStep("rpm-stop", shutdownRPMStopCap, 0, func() {
 			d.rpm.StopAll()
@@ -639,15 +691,15 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		d.stopArchiveTimer()
 	})
 
-	// Stop the event-options action worker (after RPM so no events arrive
-	// during teardown). Close drains in-flight lock-retry backoffs (#2157).
+	// Join event-options workers & account abandoned actions (already cancelled in Tier 0).
 	if d.eventEngine != nil {
 		budget.runStep("event-engine-close", shutdownEventEngineStopCap, 0, func() {
 			d.eventEngine.Close()
 		})
 	}
 
-	// #2079/#2114 / #10025: stop alarm monitors after consumers have quiesced.
+	// #2079/#2114 / #10025: join NAT-pool alarm monitor (already cancelled in
+	// Tier 0) and stop the clock-skew alarm monitor.
 	budget.runStep("alarms-stop", shutdownAlarmStopCap, 0, func() {
 		d.stopAndDiscardNATPoolAlarm()
 		d.stopAndDiscardClockSkewAlarm()
@@ -667,16 +719,19 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	})
 
 	slog.Info("shutdown complete")
-	// #16083 fold: drain queued system-syslog records last, bounded by whatever
-	// remains of shutdownTotalBudget (at most slogShutdownDrainTimeout).
+	// #16083 fold / #19108: drain queued system-syslog records last, passing
+	// the exact clamped budget to both runStepWithDuration and ShutdownTimeout.
+	// When remaining == 0, skip without calling ShutdownTimeout(0) synchronously
+	// (Close() sleeps up to 100ms per client).
 	if d.slogHandler != nil {
 		slogBudget := budget.stepBudget(slogShutdownDrainTimeout, 0)
 		if slogBudget > 0 {
-			budget.runStep("slog-drain", slogShutdownDrainTimeout, 0, func() {
+			budget.runStepWithDuration("slog-drain", slogBudget, func() {
 				d.shutdownSlogHandlerWithBudget(slogBudget)
 			})
 		} else {
-			d.shutdownSlogHandlerWithBudget(0)
+			slog.Warn("shutdown: skipping syslog drain because shutdown budget is exhausted",
+				"remaining", budget.remaining(), "issue", "#19108")
 			budget.observe("slog-drain", false)
 		}
 	}

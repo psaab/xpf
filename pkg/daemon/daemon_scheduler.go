@@ -261,7 +261,13 @@ func (d *Daemon) stopPolicySchedulerLoopWithContext(ctx context.Context) {
 	if cancel != nil {
 		cancel()
 	}
+	if d.shutdownSchedulerBudgetArmed.Load() {
+		ok := waitGroupWithBudget(&d.schedulerWg, "policy-scheduler", time.Duration(d.shutdownSchedulerJoinBudget.Load()))
+		d.shutdownSchedulerJoined.Store(ok)
+		return
+	}
 	d.schedulerWg.Wait()
+	d.shutdownSchedulerJoined.Store(true)
 }
 
 // publishPolicyScheduleState is the scheduler's updateFn. It returns a

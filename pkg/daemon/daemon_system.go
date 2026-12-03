@@ -1156,7 +1156,7 @@ func (d *Daemon) applyAggregator(er *logging.EventReader, cfg *config.Config) {
 // unbounded wait can push the whole stop past the systemd 20s TimeoutStopSec
 // (test/incus/xpfd.service) and get the process SIGKILLed before the peer
 // takeover fence runs. 3s is comfortably under a single write timeout and well
-// under both the #5643 applyCloseoutDrainTimeout (5s) and the fence's share of
+// under both the #5643/#19108 applyCloseoutDrainTimeout (2.5s) and the fence's share of
 // the stop budget, so a stalled sink can never starve the fence.
 const aggregatorFlushJoinTimeout = 3 * time.Second
 
