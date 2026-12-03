@@ -1089,7 +1089,6 @@ _SET_MEMBER = re.compile(r"^set (?:groups \S+ )?interfaces (\S+) gigether-option
 _SET_RETH_RG = re.compile(r"^set (?:groups \S+ )?interfaces (reth\d+) redundant-ether-options redundancy-group (\d+)\s*$")
 _LINK_MAC = re.compile(r"^\d+:\s+([^:@\s]+)[@:].*link/ether ([0-9a-f:]{17})")
 _NEIGH_MAC = re.compile(r"lladdr ([0-9a-f:]{17})")
-_NEIGH_FAILED = re.compile(r"\b(?:FAILED|INCOMPLETE)\b")
 
 
 def rg_members(config_set: str) -> Dict[int, List[str]]:
@@ -1135,11 +1134,6 @@ def neigh_mac(text: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def neigh_failed(text: str) -> bool:
-    """True when `ip neigh show` already reports an unresolved ND failure."""
-    return bool(_NEIGH_FAILED.search(text or ""))
-
-
 def host_ping_loop(rid: str, kind: str, dst: str, duration_s: int) -> str:
     """#19050: a node-side `ping -D` that survives a blackholed route. ping
     exits at connect() when the route is a blackhole (the standby's cluster
@@ -1166,6 +1160,7 @@ class IncusCluster:
         self.mouse_target = mouse_target
         self.timeout = timeout
         self.last_v6_route_raw: str = ""
+        self.last_neigh_rc: int = 0
 
     def _exec(self, ref: str, argv: List[str], timeout: Optional[float] = None) -> Tuple[int, str]:
         try:
@@ -1253,7 +1248,9 @@ class IncusCluster:
 
     def neigh(self, addr: str, dev: str = "") -> str:
         fam = "-6" if ":" in addr else "-4"
-        return self._exec(self.lan, ["ip", fam, "neigh", "show", addr] + (["dev", dev] if dev else []), timeout=10)[1]
+        rc, out = self._exec(self.lan, ["ip", fam, "neigh", "show", addr] + (["dev", dev] if dev else []), timeout=10)
+        self.last_neigh_rc = rc
+        return out
 
     def lan_v6_router(self) -> Optional[Tuple[str, str]]:
         """The LAN host's IPv6 default router (the RA link-local), which is
@@ -1265,23 +1262,29 @@ class IncusCluster:
     def probe_v6_router(self, addr: str, dev: str) -> Tuple[int, str]:
         """Trigger a single Neighbor Solicitation on the LAN host when the
         IPv6 default router's ND entry was absent (idle GC), without masking
-        an already-FAILED/INCOMPLETE entry (#19192)."""
+        non-absent or failed entries (#19192)."""
         target = f"{addr}%{dev}" if dev and "%" not in addr else addr
-        return self._exec(self.lan, ["ping", "-6", "-c", "1", "-W", "1", target], timeout=10)
+        return self._exec(self.lan, ["ping", "-6", "-n", "-c", "1", "-W", "1", "--", target], timeout=10)
 
     def node_v6_addrs(self, node: int, ifaces: List[str]) -> str:
         """Capture `ip -6 addr show` on a firewall node's RETH member
         interface(s) for IPv6 preflight failure diagnostics (#19192)."""
         if not ifaces:
-            return self._exec(self.fw[node], ["ip", "-6", "addr", "show"], timeout=10)[1].strip()
+            rc, out = self._exec(self.fw[node], ["ip", "-6", "addr", "show"], timeout=10)
+            text = (out or "").strip()
+            if rc != 0 and not text:
+                return f"rc={rc}"
+            return text
         chunks = []
         for iface in ifaces:
             rc, out = self._exec(self.fw[node], ["ip", "-6", "addr", "show", "dev", iface], timeout=10)
-            text = out.strip()
+            text = (out or "").strip()
             if rc == 0 and text:
                 chunks.append(text)
             elif text:
                 chunks.append(f"{iface}: {text}")
+            elif rc != 0:
+                chunks.append(f"{iface}: rc={rc}")
         return "\n".join(chunks)
 
     def clock(self, ref: str) -> Optional[float]:
@@ -1921,17 +1924,59 @@ class Soak:
             self.sleep(1.0)
         return f"node0 already primary for RG {rgs}"
 
+    def _validate_v6_router_mac(self, mac: str, info: Dict, lan_owner: Optional[int]) -> Tuple[bool, str, bool]:
+        """Validate `mac` against the active LAN-RG RETH member (#19192).
+
+        Returns (ok, mismatch_detail, capture_owner_addrs). `self.macs` holds
+        every interface on both nodes (including management/non-RETH links,
+        wrong-RG RETH members, and the standby node's member), so `mac in
+        self.macs` alone is not sufficient.
+        """
+        node_if = self.macs.get(mac)
+        if node_if is None:
+            return False, f"{mac}, which is no RETH member MAC of either node", False
+        node, ifname = node_if
+        owners = info.get("owners") or {}
+        if self._lan_rg is not None:
+            allowed_members = set(self.members.get(self._lan_rg, []))
+            if ifname not in allowed_members:
+                other_rgs = [rg for rg, mem in self.members.items() if ifname in mem]
+                if other_rgs:
+                    return (False,
+                            f"{mac} (node{node} {ifname}, member of RG{other_rgs[0]}, not LAN RG{self._lan_rg})",
+                            True)
+                return (False,
+                        f"{mac} (node{node} {ifname}, not a RETH member of LAN RG{self._lan_rg})",
+                        True)
+            expected_owner = owners.get(self._lan_rg) if self._lan_rg in owners else lan_owner
+            if expected_owner is not None and node != expected_owner:
+                return (False,
+                        f"{mac} (standby node{node} {ifname}; active owner of LAN RG{self._lan_rg} is node{expected_owner})",
+                        True)
+        else:
+            all_reth_members = {m for mem in self.members.values() for m in mem}
+            if ifname not in all_reth_members:
+                return False, f"{mac} (node{node} {ifname}, not a RETH member of any RG)", True
+            matched_rgs = [rg for rg, mem in self.members.items() if ifname in mem]
+            if matched_rgs and all(rg in owners and owners[rg] != node for rg in matched_rgs):
+                rg = matched_rgs[0]
+                return (False,
+                        f"{mac} (standby node{node} {ifname}; active owner of RG{rg} is node{owners[rg]})",
+                        True)
+        return True, "", False
+
     def _capture_lan_v6_owner_addrs(self, info: Dict, lan_owner: Optional[int]) -> str:
         """Capture `ip -6 addr show` on the LAN RG owner's RETH member(s) for
         IPv6 preflight failure diagnostics (#19192)."""
         owners = info.get("owners") or {}
+        owner: Optional[int] = None
         if self._lan_rg is not None and self._lan_rg in owners:
             owner = owners[self._lan_rg]
         elif lan_owner is not None:
             owner = lan_owner
         elif owners:
-            owner = next(iter(owners.values()))
-        else:
+            owner = next((o for o in owners.values() if o is not None), None)
+        if owner is None:
             return ""
         if self._lan_rg is not None:
             rg_ifaces = self.members.get(self._lan_rg, [])
@@ -1940,7 +1985,10 @@ class Soak:
         else:
             ifaces = []
         info["lan_v6_owner_node"] = owner
-        return self.c.node_v6_addrs(owner, ifaces)
+        try:
+            return self.c.node_v6_addrs(owner, ifaces)
+        except Exception as exc:
+            return f"error: {exc}"
 
     def run(self) -> int:
         cfg = self.cfg
@@ -1985,39 +2033,57 @@ class Soak:
                 why = "the LAN host has no IPv6 default route, so the IPv6 traffic-follow check cannot read it"
             else:
                 raw_neigh = (self.c.neigh(*self.v6_router) or "").strip()
+                neigh_rc = getattr(self.c, "last_neigh_rc", 0)
                 info["lan_v6_neigh_initial_raw"] = raw_neigh
+                info["lan_v6_neigh_initial_rc"] = neigh_rc
                 mac = neigh_mac(raw_neigh)
-                if mac not in self.macs:
-                    if mac is not None:
-                        # Foreign (non-RETH) MAC: do not probe/mask.
-                        why = (f"the LAN host's IPv6 default router {self.v6_router[0]} resolves to {mac}, "
-                               f"which is no RETH member MAC of either node (neigh: {raw_neigh})")
-                    elif neigh_failed(raw_neigh):
-                        # ND solicitation already ran and failed: do not probe/mask (#19192).
-                        info["lan_v6_owner_addrs"] = self._capture_lan_v6_owner_addrs(info, lan_owner)
-                        why = (f"the LAN host's IPv6 default router {self.v6_router[0]} resolves to no MAC "
-                               f"({raw_neigh}); not soliciting an already failed/incomplete entry")
-                    else:
-                        # Absent (idle ND GC) or no-lladdr entry that is not FAILED/INCOMPLETE:
-                        # trigger one NS probe and re-read the neighbor cache (#19192).
-                        rc, out = self.c.probe_v6_router(*self.v6_router)
-                        info["lan_v6_probe_rc"] = rc
-                        info["lan_v6_probe_out"] = (out or "").strip()
-                        raw_after = (self.c.neigh(*self.v6_router) or "").strip()
-                        info["lan_v6_neigh_after_probe"] = raw_after
-                        mac = neigh_mac(raw_after)
-                        if mac in self.macs:
-                            info["lan_v6_neigh_solicited"] = True
-                            owner_node, owner_if = self.macs[mac]
-                            prior = "was absent" if not raw_neigh else f"had no lladdr ({raw_neigh})"
-                            self.log(f"preflight: LAN v6 router {self.v6_router[0]} neighbor entry {prior}; "
-                                     f"single NS probe resolved to {mac} (node{owner_node} {owner_if}, probe rc={rc})")
-                        else:
+                if neigh_rc != 0:
+                    # `ip -6 neigh show` failed or timed out: do not probe/mask (#19192).
+                    info["lan_v6_owner_addrs"] = self._capture_lan_v6_owner_addrs(info, lan_owner)
+                    detail = raw_neigh or "<empty>"
+                    why = (f"the LAN host's IPv6 default router {self.v6_router[0]} neighbour lookup failed "
+                           f"(rc={neigh_rc}, output: {detail}); not soliciting")
+                elif mac is not None:
+                    ok, bad_detail, want_addrs = self._validate_v6_router_mac(mac, info, lan_owner)
+                    if not ok:
+                        if want_addrs:
                             info["lan_v6_owner_addrs"] = self._capture_lan_v6_owner_addrs(info, lan_owner)
-                            detail = f" (neigh: {raw_after})" if raw_after else " (neigh: <empty>)"
-                            why = (f"the LAN host's IPv6 default router {self.v6_router[0]} still resolves to "
-                                   f"{mac or 'no MAC'} after solicitation (probe rc={rc}){detail}, "
-                                   "which is no RETH member MAC of either node")
+                        why = (f"the LAN host's IPv6 default router {self.v6_router[0]} resolves to {bad_detail} "
+                               f"(neigh: {raw_neigh})")
+                elif raw_neigh != "":
+                    # Non-empty output without an lladdr (FAILED, INCOMPLETE,
+                    # STALE/PROBE/NONE without lladdr, or command error):
+                    # VOID immediately without soliciting (#19192).
+                    info["lan_v6_owner_addrs"] = self._capture_lan_v6_owner_addrs(info, lan_owner)
+                    why = (f"the LAN host's IPv6 default router {self.v6_router[0]} resolves to no MAC "
+                           f"({raw_neigh}); not soliciting a non-absent neighbour entry")
+                else:
+                    # Strict allowlist: genuinely absent entry (rc == 0 and raw_neigh == "").
+                    # Trigger one NS probe and re-read the neighbor cache (#19192).
+                    rc, out = self.c.probe_v6_router(*self.v6_router)
+                    info["lan_v6_probe_rc"] = rc
+                    info["lan_v6_probe_out"] = (out or "").strip()
+                    raw_after = (self.c.neigh(*self.v6_router) or "").strip()
+                    after_rc = getattr(self.c, "last_neigh_rc", 0)
+                    info["lan_v6_neigh_after_probe"] = raw_after
+                    info["lan_v6_neigh_after_probe_rc"] = after_rc
+                    mac = neigh_mac(raw_after) if after_rc == 0 else None
+                    ok, bad_detail, _ = (
+                        self._validate_v6_router_mac(mac, info, lan_owner)
+                        if mac is not None
+                        else (False, "no MAC", True)
+                    )
+                    if after_rc == 0 and ok:
+                        info["lan_v6_neigh_solicited"] = True
+                        owner_node, owner_if = self.macs[mac]
+                        self.log(f"preflight: LAN v6 router {self.v6_router[0]} neighbor entry was absent; "
+                                 f"single NS probe resolved to {mac} (node{owner_node} {owner_if}, probe rc={rc})")
+                    else:
+                        info["lan_v6_owner_addrs"] = self._capture_lan_v6_owner_addrs(info, lan_owner)
+                        detail = f" (neigh: {raw_after})" if raw_after else " (neigh: <empty>)"
+                        rc_note = f", neigh rc={after_rc}" if after_rc != 0 else ""
+                        why = (f"the LAN host's IPv6 default router {self.v6_router[0]} still resolves to "
+                               f"{bad_detail} after solicitation (probe rc={rc}{rc_note}){detail}")
         if why:
             if "lan_v6_owner_addrs" in info:
                 self.log(f"preflight: LAN v6 owner addrs (node{info.get('lan_v6_owner_node')}): "
