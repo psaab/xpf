@@ -360,7 +360,7 @@ pub(super) fn syn_cookie_challenge_fence(
             }
         }
         Ok(ChallengeSourceNat::Pool { ranges_v4, ranges_v6 }) => {
-            if fence.matches_with_pool_ranges(source, destination, base_nat, &ranges_v4, &ranges_v6) {
+            if fence.matches_with_pool_ranges(source, destination, base_nat, ranges_v4, ranges_v6) {
                 ChallengeFence::Fenced
             } else {
                 ChallengeFence::Clear

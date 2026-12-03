@@ -129,9 +129,8 @@ fn established_forward_v6_cache_hit_has_no_allocations_17272() {
 }
 
 #[test]
-#[ignore = "#19005: challenge path still allocates"]
 fn syn_cookie_pool_challenge_has_no_allocations_17272() {
-    // #19005 expiry: the pool fence, session-miss spine, and owned reply still allocate.
+    crate::afxdp::cos::redirect_pool::clear_for_test();
     let mut snapshot = crate::afxdp::test_fixtures::nat_snapshot();
     snapshot.source_nat_rules = vec![crate::SourceNATRuleSnapshot {
         name: "large-pool".to_string(),
@@ -182,7 +181,9 @@ fn syn_cookie_pool_challenge_has_no_allocations_17272() {
         initial_meta,
     );
     assert_eq!(initial.syn_cookie_challenges, 0);
-    binding.tx_pipeline.pending_tx_local.clear();
+    while let Some(req) = binding.tx_pipeline.pending_tx_local.pop_front() {
+        crate::afxdp::cos::redirect_pool::recycle(req.bytes);
+    }
 
     let (challenge_frame, challenge_meta) = make_syn(49201);
     let ((warm_batch, _), _) = harness.run(
@@ -195,7 +196,16 @@ fn syn_cookie_pool_challenge_has_no_allocations_17272() {
     );
     assert_eq!(warm_batch.syn_cookie_challenges, 1);
     assert_eq!(warm_batch.syn_cookie_syn_ack_sent, 1);
-    binding.tx_pipeline.pending_tx_local.clear();
+    // Mirror production TX drain/settle: recycle completed warm reply buffers
+    // back into the per-worker redirect pool before measuring the repeated poll.
+    while let Some(req) = binding.tx_pipeline.pending_tx_local.pop_front() {
+        crate::afxdp::cos::redirect_pool::recycle(req.bytes);
+    }
+    assert_eq!(
+        crate::afxdp::cos::redirect_pool::len_for_test(),
+        1,
+        "warmed SYN-ACK reply buffer must be recycled to the per-worker pool"
+    );
 
     // Repeat the same challenged tuple after warmup; fixture creation, queue
     // capacity, and the first reply are outside this allocator-counted poll.
@@ -211,6 +221,142 @@ fn syn_cookie_pool_challenge_has_no_allocations_17272() {
     assert_eq!(measured.syn_cookie_syn_ack_sent, 1);
     assert_eq!(
         allocations, 0,
-        "#17272: warmed pool-mode SYN-cookie challenge must not allocate"
+        "#17272/#19005: warmed pool-mode SYN-cookie challenge must not allocate"
     );
+    assert_eq!(
+        crate::afxdp::cos::redirect_pool::len_for_test(),
+        0,
+        "#19005: measured SYN-ACK must check out and reuse the pooled reply buffer"
+    );
+    let emitted = binding
+        .tx_pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("measured SYN-cookie challenge must enqueue a SYN-ACK frame");
+    assert_eq!(
+        emitted.bytes[14 + 20 + 13],
+        crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+        "emitted v4 cookie reply must carry SYN|ACK"
+    );
+    assert_eq!(
+        &emitted.bytes[14 + 16..14 + 20],
+        &src.octets(),
+        "emitted v4 cookie reply must target the challenged client IP"
+    );
+    crate::afxdp::cos::redirect_pool::recycle(emitted.bytes);
+}
+
+#[test]
+fn syn_cookie_pool_v6_challenge_has_no_allocations_19005() {
+    crate::afxdp::cos::redirect_pool::clear_for_test();
+    let mut snapshot = crate::afxdp::test_fixtures::nat_snapshot();
+    snapshot.source_nat_rules = vec![crate::SourceNATRuleSnapshot {
+        name: "large-pool-v6".to_string(),
+        from_zone: "lan".to_string(),
+        to_zone: "wan".to_string(),
+        source_addresses: vec!["::/0".to_string()],
+        pool_addresses: vec!["2001:db8:feed::/120".to_string()],
+        port_low: 5000,
+        port_high: 6000,
+        ..Default::default()
+    }];
+    let forwarding = crate::afxdp::forwarding_build::build_forwarding_state(&snapshot);
+    assert_eq!(forwarding.source_nat_rules[0].pool_ranges_v6.len(), 1);
+
+    let mut binding = crate::afxdp::BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+    binding.interface = std::sync::Arc::<str>::from("reth1.0");
+    binding.tx_pipeline.pending_tx_local.reserve(64);
+    binding.tx_pipeline.pending_tx_prepared.reserve(64);
+    let mut sessions = crate::session::SessionTable::new();
+    let mut harness = crate::afxdp::tests_support::TxnHarness::new(&binding);
+    harness.enable_syn_cookie_for_zone("lan", [0x42; 16]);
+    let ha_state = crate::afxdp::tests_support::txn_ha_state();
+    let src = Ipv6Addr::new(0x2001, 0x0559, 0x8585, 0xef00, 0, 0, 0, 0x103);
+    let dst = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+    let make_syn_v6 = |src_port| {
+        let frame = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v6(
+            src,
+            dst,
+            src_port,
+            443,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let mut meta = crate::afxdp::tests_support::txn_meta_v6(24, frame.len());
+        meta.flow_src_addr.copy_from_slice(&src.octets());
+        meta.flow_dst_addr.copy_from_slice(&dst.octets());
+        meta.flow_src_port = src_port;
+        meta.flow_dst_port = 443;
+        (frame, meta)
+    };
+
+    let (initial_frame, initial_meta) = make_syn_v6(49300);
+    let ((initial, _), _) = harness.run(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &initial_frame,
+        initial_meta,
+    );
+    assert_eq!(initial.syn_cookie_challenges, 0);
+    while let Some(req) = binding.tx_pipeline.pending_tx_local.pop_front() {
+        crate::afxdp::cos::redirect_pool::recycle(req.bytes);
+    }
+
+    let (challenge_frame, challenge_meta) = make_syn_v6(49301);
+    let ((warm_batch, _), _) = harness.run(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &challenge_frame,
+        challenge_meta,
+    );
+    assert_eq!(warm_batch.syn_cookie_challenges, 1);
+    assert_eq!(warm_batch.syn_cookie_syn_ack_sent, 1);
+    while let Some(req) = binding.tx_pipeline.pending_tx_local.pop_front() {
+        crate::afxdp::cos::redirect_pool::recycle(req.bytes);
+    }
+    assert_eq!(
+        crate::afxdp::cos::redirect_pool::len_for_test(),
+        1,
+        "warmed v6 SYN-ACK reply buffer must be recycled to the per-worker pool"
+    );
+
+    let ((measured, _), allocations) = harness.run(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &challenge_frame,
+        challenge_meta,
+    );
+    assert_eq!(measured.syn_cookie_challenges, 1);
+    assert_eq!(measured.syn_cookie_syn_ack_sent, 1);
+    assert_eq!(
+        allocations, 0,
+        "#19005: warmed IPv6 pool-mode SYN-cookie challenge must not allocate"
+    );
+    assert_eq!(
+        crate::afxdp::cos::redirect_pool::len_for_test(),
+        0,
+        "#19005: measured v6 SYN-ACK must check out and reuse the pooled reply buffer"
+    );
+    let emitted = binding
+        .tx_pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("measured v6 SYN-cookie challenge must enqueue a SYN-ACK frame");
+    assert_eq!(&emitted.bytes[12..14], &[0x86, 0xdd], "emitted L2 is IPv6");
+    assert_eq!(
+        emitted.bytes[14 + 40 + 13],
+        crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+        "emitted v6 cookie reply must carry SYN|ACK"
+    );
+    assert_eq!(
+        &emitted.bytes[14 + 24..14 + 40],
+        &src.octets(),
+        "emitted v6 cookie reply must target the challenged client IP"
+    );
+    crate::afxdp::cos::redirect_pool::recycle(emitted.bytes);
 }

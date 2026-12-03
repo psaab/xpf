@@ -545,18 +545,26 @@ pub(super) fn clamp_tcp_mss(packet: &mut [u8], max_mss: u16) -> bool {
     false
 }
 
-/// Build the SYN-cookie challenge reply for a threshold-exceeded SYN.
+/// Maximum wire length of a synthesized SYN-cookie or TCP-reject reply frame:
+/// 18-byte VLAN Ethernet header + 40-byte IPv6 header + 24-byte TCP header
+/// (including the 4-byte MSS option).
+pub(in crate::afxdp) const SYN_COOKIE_REPLY_MAX_FRAME_LEN: usize =
+    18 + 40 + TCP_MIN_HEADER_LEN + TCP_MSS_OPTION_LEN;
+
+/// Build the SYN-cookie challenge reply for a threshold-exceeded SYN directly
+/// into caller-provided stack/reusable storage (`out.len() >= frame_len`).
 ///
 /// The caller still owns admission and TX-frame budgeting. This builder is a
 /// pure byte-construction primitive: it swaps L2/L3/L4 identity, emits a
 /// minimal SYN+ACK with the encoded cookie as the sequence number, advertises
 /// the selected MSS when present, and recomputes checksums from scratch.
 #[inline]
-pub(in crate::afxdp) fn build_syn_cookie_syn_ack_frame(
+pub(in crate::afxdp) fn build_syn_cookie_syn_ack_frame_into(
     frame: &[u8],
     cookie_isn: u32,
     advertised_mss: u16,
-) -> Option<Vec<u8>> {
+    out: &mut [u8],
+) -> Option<usize> {
     let parsed = parse_tcp_reply_source(frame)?;
     if (parsed.flags & TCP_FLAG_SYN) == 0 || (parsed.flags & TCP_FLAG_ACK) != 0 {
         return None;
@@ -566,15 +574,31 @@ pub(in crate::afxdp) fn build_syn_cookie_syn_ack_frame(
     } else {
         TCP_MIN_HEADER_LEN
     };
-    build_syn_cookie_tcp_reply(
+    build_syn_cookie_tcp_reply_into(
         frame,
         parsed,
-        tcp_len,
-        cookie_isn,
-        parsed.seq.wrapping_add(1),
-        TCP_FLAG_SYN | TCP_FLAG_ACK,
-        advertised_mss,
+        TcpReplySpec {
+            tcp_len,
+            seq: cookie_isn,
+            ack: parsed.seq.wrapping_add(1),
+            flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+            advertised_mss,
+        },
+        out,
     )
+}
+
+/// Owned convenience wrapper for unit tests that assert directly on `Vec<u8>`.
+#[cfg(test)]
+#[inline]
+pub(in crate::afxdp) fn build_syn_cookie_syn_ack_frame(
+    frame: &[u8],
+    cookie_isn: u32,
+    advertised_mss: u16,
+) -> Option<Vec<u8>> {
+    let mut buf = [0u8; SYN_COOKIE_REPLY_MAX_FRAME_LEN];
+    let len = build_syn_cookie_syn_ack_frame_into(frame, cookie_isn, advertised_mss, &mut buf)?;
+    Some(buf[..len].to_vec())
 }
 
 /// Build a TCP RST reply rejecting a transit segment (#2089 policy
@@ -620,7 +644,20 @@ pub(in crate::afxdp) fn build_reject_rst_frame(frame: &[u8]) -> Option<Vec<u8>> 
         // and omits the ACK flag (canonical RFC reset to a closed port).
         (parsed.ack, 0u32, TCP_FLAG_RST)
     };
-    build_syn_cookie_tcp_reply(frame, parsed, TCP_MIN_HEADER_LEN, seq, ack, flags, 0)
+    let mut buf = [0u8; SYN_COOKIE_REPLY_MAX_FRAME_LEN];
+    let len = build_syn_cookie_tcp_reply_into(
+        frame,
+        parsed,
+        TcpReplySpec {
+            tcp_len: TCP_MIN_HEADER_LEN,
+            seq,
+            ack,
+            flags,
+            advertised_mss: 0,
+        },
+        &mut buf,
+    )?;
+    Some(buf[..len].to_vec())
 }
 
 /// Sequence space consumed by an inbound TCP segment: 1 for each of the
@@ -707,20 +744,33 @@ fn tcp_segment_consumed_len(frame: &[u8], parsed: TcpReplySource) -> Option<u32>
 /// held only once the key matched the eBPF `struct validated_client_key`.
 /// See `screen::SynCookieClientKey` and
 /// `docs/syn-cookie-flood-protection.md`, "Whitelist scope and lifetime".
-pub(in crate::afxdp) fn build_syn_cookie_ack_rst_frame(frame: &[u8]) -> Option<Vec<u8>> {
+pub(in crate::afxdp) fn build_syn_cookie_ack_rst_frame_into(
+    frame: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
     let parsed = parse_tcp_reply_source(frame)?;
     if (parsed.flags & TCP_FLAG_ACK) == 0 || (parsed.flags & TCP_FLAG_SYN) != 0 {
         return None;
     }
-    build_syn_cookie_tcp_reply(
+    build_syn_cookie_tcp_reply_into(
         frame,
         parsed,
-        TCP_MIN_HEADER_LEN,
-        parsed.ack,
-        parsed.seq.wrapping_add(1),
-        TCP_FLAG_RST | TCP_FLAG_ACK,
-        0,
+        TcpReplySpec {
+            tcp_len: TCP_MIN_HEADER_LEN,
+            seq: parsed.ack,
+            ack: parsed.seq.wrapping_add(1),
+            flags: TCP_FLAG_RST | TCP_FLAG_ACK,
+            advertised_mss: 0,
+        },
+        out,
     )
+}
+
+#[cfg(test)]
+pub(in crate::afxdp) fn build_syn_cookie_ack_rst_frame(frame: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = [0u8; SYN_COOKIE_REPLY_MAX_FRAME_LEN];
+    let len = build_syn_cookie_ack_rst_frame_into(frame, &mut buf)?;
+    Some(buf[..len].to_vec())
 }
 
 #[derive(Clone, Copy)]
@@ -831,57 +881,45 @@ fn parse_tcp_reply_source(frame: &[u8]) -> Option<TcpReplySource> {
     })
 }
 
-fn build_syn_cookie_tcp_reply(
-    frame: &[u8],
-    parsed: TcpReplySource,
+#[derive(Clone, Copy)]
+struct TcpReplySpec {
     tcp_len: usize,
     seq: u32,
     ack: u32,
     flags: u8,
     advertised_mss: u16,
-) -> Option<Vec<u8>> {
+}
+
+fn build_syn_cookie_tcp_reply_into(
+    frame: &[u8],
+    parsed: TcpReplySource,
+    spec: TcpReplySpec,
+    out: &mut [u8],
+) -> Option<usize> {
     match parsed.addr_family as i32 {
-        libc::AF_INET => build_syn_cookie_tcp_reply_v4(
-            frame,
-            parsed,
-            tcp_len,
-            seq,
-            ack,
-            flags,
-            advertised_mss,
-        ),
-        libc::AF_INET6 => build_syn_cookie_tcp_reply_v6(
-            frame,
-            parsed,
-            tcp_len,
-            seq,
-            ack,
-            flags,
-            advertised_mss,
-        ),
+        libc::AF_INET => build_syn_cookie_tcp_reply_v4_into(frame, parsed, spec, out),
+        libc::AF_INET6 => build_syn_cookie_tcp_reply_v6_into(frame, parsed, spec, out),
         _ => None,
     }
 }
 
-fn build_syn_cookie_tcp_reply_v4(
+fn build_syn_cookie_tcp_reply_v4_into(
     frame: &[u8],
     parsed: TcpReplySource,
-    tcp_len: usize,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    advertised_mss: u16,
-) -> Option<Vec<u8>> {
+    spec: TcpReplySpec,
+    out: &mut [u8],
+) -> Option<usize> {
     let ip = frame.get(parsed.l3..parsed.l3 + 20)?;
     let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
     let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
-    let total_len = 20usize.checked_add(tcp_len)?;
+    let total_len = 20usize.checked_add(spec.tcp_len)?;
     let frame_len = parsed
         .l3
         .checked_add(total_len)?
         .max(ETHERNET_MIN_FRAME_LEN);
-    let mut out = vec![0u8; frame_len];
-    write_reply_eth_header(frame, &mut out, parsed.l3)?;
+    let out = out.get_mut(..frame_len)?;
+    out.fill(0);
+    write_reply_eth_header(frame, out, parsed.l3)?;
     let ip_out = out.get_mut(parsed.l3..parsed.l3 + total_len)?;
     ip_out[0] = 0x45;
     ip_out[2..4].copy_from_slice(&saturate_len16(total_len).to_be_bytes());
@@ -892,17 +930,76 @@ fn build_syn_cookie_tcp_reply_v4(
     let ip_sum = checksum16(&ip_out[..20]);
     ip_out[10..12].copy_from_slice(&ip_sum.to_be_bytes());
     write_syn_cookie_tcp_header(
-        &mut ip_out[20..20 + tcp_len],
+        &mut ip_out[20..20 + spec.tcp_len],
         parsed,
-        seq,
-        ack,
-        flags,
-        advertised_mss,
+        spec.seq,
+        spec.ack,
+        spec.flags,
+        spec.advertised_mss,
     )?;
     recompute_l4_checksum_ipv4(ip_out, 20, PROTO_TCP, false)?;
-    Some(out)
+    Some(frame_len)
 }
 
+fn build_syn_cookie_tcp_reply_v6_into(
+    frame: &[u8],
+    parsed: TcpReplySource,
+    spec: TcpReplySpec,
+    out: &mut [u8],
+) -> Option<usize> {
+    let ip = frame.get(parsed.l3..parsed.l3 + 40)?;
+    let src = ip.get(8..24)?;
+    let dst = ip.get(24..40)?;
+    let frame_len = parsed.l3.checked_add(40)?.checked_add(spec.tcp_len)?;
+    let out = out.get_mut(..frame_len)?;
+    out.fill(0);
+    write_reply_eth_header(frame, out, parsed.l3)?;
+    let ip_out = out.get_mut(parsed.l3..frame_len)?;
+    ip_out[0] = 0x60;
+    ip_out[4..6].copy_from_slice(&saturate_len16(spec.tcp_len).to_be_bytes());
+    ip_out[6] = PROTO_TCP;
+    ip_out[7] = SYN_COOKIE_REPLY_HOP_LIMIT;
+    ip_out[8..24].copy_from_slice(dst);
+    ip_out[24..40].copy_from_slice(src);
+    write_syn_cookie_tcp_header(
+        &mut ip_out[40..40 + spec.tcp_len],
+        parsed,
+        spec.seq,
+        spec.ack,
+        spec.flags,
+        spec.advertised_mss,
+    )?;
+    recompute_l4_checksum_ipv6(ip_out, 40, PROTO_TCP)?;
+    Some(frame_len)
+}
+
+#[cfg(test)]
+fn build_syn_cookie_tcp_reply_v4(
+    frame: &[u8],
+    parsed: TcpReplySource,
+    tcp_len: usize,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    advertised_mss: u16,
+) -> Option<Vec<u8>> {
+    let mut buf = [0u8; SYN_COOKIE_REPLY_MAX_FRAME_LEN];
+    let len = build_syn_cookie_tcp_reply_v4_into(
+        frame,
+        parsed,
+        TcpReplySpec {
+            tcp_len,
+            seq,
+            ack,
+            flags,
+            advertised_mss,
+        },
+        &mut buf,
+    )?;
+    Some(buf[..len].to_vec())
+}
+
+#[cfg(test)]
 fn build_syn_cookie_tcp_reply_v6(
     frame: &[u8],
     parsed: TcpReplySource,
@@ -912,29 +1009,20 @@ fn build_syn_cookie_tcp_reply_v6(
     flags: u8,
     advertised_mss: u16,
 ) -> Option<Vec<u8>> {
-    let ip = frame.get(parsed.l3..parsed.l3 + 40)?;
-    let src = ip.get(8..24)?;
-    let dst = ip.get(24..40)?;
-    let frame_len = parsed.l3.checked_add(40)?.checked_add(tcp_len)?;
-    let mut out = vec![0u8; frame_len];
-    write_reply_eth_header(frame, &mut out, parsed.l3)?;
-    let ip_out = out.get_mut(parsed.l3..frame_len)?;
-    ip_out[0] = 0x60;
-    ip_out[4..6].copy_from_slice(&saturate_len16(tcp_len).to_be_bytes());
-    ip_out[6] = PROTO_TCP;
-    ip_out[7] = SYN_COOKIE_REPLY_HOP_LIMIT;
-    ip_out[8..24].copy_from_slice(dst);
-    ip_out[24..40].copy_from_slice(src);
-    write_syn_cookie_tcp_header(
-        &mut ip_out[40..40 + tcp_len],
+    let mut buf = [0u8; SYN_COOKIE_REPLY_MAX_FRAME_LEN];
+    let len = build_syn_cookie_tcp_reply_v6_into(
+        frame,
         parsed,
-        seq,
-        ack,
-        flags,
-        advertised_mss,
+        TcpReplySpec {
+            tcp_len,
+            seq,
+            ack,
+            flags,
+            advertised_mss,
+        },
+        &mut buf,
     )?;
-    recompute_l4_checksum_ipv6(ip_out, 40, PROTO_TCP)?;
-    Some(out)
+    Some(buf[..len].to_vec())
 }
 
 fn write_reply_eth_header(frame: &[u8], out: &mut [u8], l3: usize) -> Option<()> {
