@@ -284,6 +284,7 @@ func TestFabricOnlyCompiledConfigBootPinsGraceBeforeComms16016(t *testing.T) {
 	}
 
 	manager := cluster.NewManager(0, 1)
+	t.Cleanup(manager.Stop) // #19161: before the anchor restores (LIFO); uniform with every other 16016 cell
 	d := &Daemon{store: store, cluster: manager, opts: Options{NoDataplane: true}}
 	var alarmObservedBeforeSessionSync bool
 	manager.SetUnkeyedGraceAlarmHook(func(rung string, raised bool, expiry time.Time) {

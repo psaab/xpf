@@ -23,7 +23,10 @@ import (
 func newManager16016(t testing.TB, nodeID, clusterID int) *Manager {
 	t.Helper()
 	m := NewManager(nodeID, clusterID)
-	t.Cleanup(m.Stop)
+	t.Cleanup(func() {
+		m.Stop()
+		waitPeerEpochWorkerIdle(t, m)
+	})
 	return m
 }
 
@@ -81,44 +84,54 @@ func TestLeakedAuthorityManagerCannotWriteTheSharedRecord19161(t *testing.T) {
 }
 
 // The TestMain watch itself: a write of the watched record with an anchor
-// before the run is reported, naming the record; a write stamped during the
-// run, and a write to any other path, are not.
+// before the run, a future earliest or highWater, or more elapsed grace than
+// the run has lasted is reported, naming the record; a write stamped during
+// the run, and a write to any other path, are not.
 func TestSharedGraceRecordWatchReportsAFixtureAnchor19161(t *testing.T) {
 	dir := t.TempDir()
 	shared := filepath.Join(dir, "shared")
-	runStart := time.Now()
-	stop := watchSharedGraceRecord19161(shared, runStart)
-	stopped := false
-	t.Cleanup(func() {
-		if !stopped {
-			stop()
+	runStart := time.Now().Add(-5 * time.Second)
+	runCase := func(fn func() error) string {
+		t.Helper()
+		readLeak, restore := watchSharedGraceRecord19161(shared, runStart)
+		defer restore()
+		if err := fn(); err != nil {
+			t.Fatal(err)
 		}
-	})
-	if err := unkeyedAuthorityPersist(shared, runStart.Add(time.Second), runStart.Add(time.Second), 0); err != nil {
-		t.Fatal(err)
+		return readLeak()
 	}
-	if err := unkeyedAuthorityPersist(filepath.Join(dir, "own"), time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC), runStart, 0); err != nil {
-		t.Fatal(err)
-	}
-	if got := stop(); got != "" {
+	if got := runCase(func() error {
+		if err := unkeyedAuthorityPersist(shared, runStart.Add(time.Second), runStart.Add(time.Second), 0); err != nil {
+			return err
+		}
+		return unkeyedAuthorityPersist(filepath.Join(dir, "own"), time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC), runStart, 0)
+	}); got != "" {
 		t.Fatalf("a run-stamped write, or a write to another path, was reported:\n%s", got)
 	}
 	// A real wall anchor with more grace elapsed than the run has lasted: a
 	// fixture MONOTONIC clock (pkg/daemon's cells inject only that one).
-	stop = watchSharedGraceRecord19161(shared, runStart)
-	if err := unkeyedAuthorityPersist(shared, runStart.Add(time.Second), runStart.Add(time.Second), 72*time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if got := stop(); !strings.Contains(got, "elapsed=72h0m0s, more than this run has lasted") {
+	if got := runCase(func() error {
+		return unkeyedAuthorityPersist(shared, runStart.Add(time.Second), runStart.Add(time.Second), 72*time.Hour)
+	}); !strings.Contains(got, "elapsed=72h0m0s, more than this run has lasted") {
 		t.Fatalf("a real-anchored write with 72h elapsed was not reported: %q", got)
 	}
-	stop = watchSharedGraceRecord19161(shared, runStart)
-	fixture := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
-	if err := unkeyedAuthorityPersist(shared, fixture, fixture.Add(72*time.Hour), 72*time.Hour); err != nil {
-		t.Fatal(err)
+	// A future highWater wall clock with a real earliest anchor.
+	future := time.Now().Add(24 * time.Hour)
+	if got := runCase(func() error {
+		return unkeyedAuthorityPersist(shared, runStart.Add(time.Second), future, 0)
+	}); !strings.Contains(got, "highWater=") || !strings.Contains(got, "in the future") {
+		t.Fatalf("a future highWater write of the shared record was not reported: %q", got)
 	}
-	got := stop()
-	stopped = true
+	// A future earliest wall clock.
+	if got := runCase(func() error {
+		return unkeyedAuthorityPersist(shared, future, future, 0)
+	}); !strings.Contains(got, "earliest=") || !strings.Contains(got, "in the future") {
+		t.Fatalf("a future earliest write of the shared record was not reported: %q", got)
+	}
+	fixture := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	got := runCase(func() error {
+		return unkeyedAuthorityPersist(shared, fixture, fixture.Add(72*time.Hour), 72*time.Hour)
+	})
 	if !strings.Contains(got, shared) || !strings.Contains(got, "2026-11-03T12:00:00Z") || !strings.Contains(got, "goroutine") {
 		t.Fatalf("a fixture-anchored write of the shared record was not reported with its stack: %q", got)
 	}
@@ -129,22 +142,26 @@ func TestSharedGraceRecordWatchReportsAFixtureAnchor19161(t *testing.T) {
 func TestUnkeyedGraceRecordLeakCheck19161(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "unkeyed-authority-grace")
 	t.Cleanup(SetUnkeyedAuthorityGraceStatePathForTesting(path))
-	runStart := time.Now()
+	runStart := time.Now().Add(-5 * time.Second)
 	if got := UnkeyedGraceRecordLeakForTesting(runStart); got != "" {
 		t.Fatalf("no record reported as a leak: %q", got)
 	}
+	future := time.Now().Add(24 * time.Hour)
 	cases := []struct {
-		name     string
-		earliest time.Time
-		elapsed  time.Duration
-		want     string
+		name      string
+		earliest  time.Time
+		highWater time.Time
+		elapsed   time.Duration
+		want      string
 	}{
-		{"real anchor, real elapsed", runStart.Add(time.Second), time.Second, ""},
-		{"fixture wall anchor", time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC), time.Second, "before this run started"},
-		{"fixture monotonic elapsed", runStart.Add(time.Second), 72 * time.Hour, "more than this run has lasted"},
+		{"real anchor, real elapsed", runStart.Add(time.Second), runStart.Add(time.Second), time.Second, ""},
+		{"fixture wall anchor", time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC), time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC), time.Second, "before this run started"},
+		{"fixture future earliest", future, future, 0, "future earliest"},
+		{"fixture future highWater", runStart.Add(time.Second), future, 0, "highWater="},
+		{"fixture monotonic elapsed", runStart.Add(time.Second), runStart.Add(time.Second), 72 * time.Hour, "more than this run has lasted"},
 	}
 	for _, c := range cases {
-		if err := persistUnkeyedAuthorityRecord(path, c.earliest, c.earliest, c.elapsed); err != nil {
+		if err := persistUnkeyedAuthorityRecord(path, c.earliest, c.highWater, c.elapsed); err != nil {
 			t.Fatal(err)
 		}
 		got := UnkeyedGraceRecordLeakForTesting(runStart)

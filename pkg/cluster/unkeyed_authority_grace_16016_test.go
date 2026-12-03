@@ -467,9 +467,13 @@ func TestUnkeyedGraceCorruptFailsClosedAndFutureClamps16016(t *testing.T) {
 		t.Fatal("legacy v1 anchor without monotonic history did not fail closed")
 	}
 
+	m.Stop()
+	corrupt.Stop()
+	legacy.Stop()
+
 	futurePath := filepath.Join(t.TempDir(), "future-anchor")
 	restore := SetUnkeyedAuthorityGraceStatePathForTesting(futurePath)
-	defer restore()
+	t.Cleanup(restore)
 	future := clock.wallNow().Add(24 * time.Hour)
 	if err := os.WriteFile(futurePath, []byte(fmt.Sprintf("v2 %d %d 0\n", future.UnixNano(), future.UnixNano())), 0o600); err != nil {
 		t.Fatal(err)
@@ -496,17 +500,17 @@ func TestUnkeyedGraceWriteFailureExpiresInProcess16016(t *testing.T) {
 	t.Cleanup(func() { unkeyedAuthorityGrace = oldGrace })
 	tempDir := t.TempDir()
 	restorePath := SetUnkeyedAuthorityGraceStatePathForTesting(filepath.Join(tempDir, "unkeyed-authority-grace"))
-	defer restorePath()
+	t.Cleanup(restorePath)
 	restoreFabric := SetFabricAuthGraceStatePathForTesting(filepath.Join(tempDir, "fabric-auth-grace"))
-	defer restoreFabric()
+	t.Cleanup(restoreFabric)
 	restoreEpoch := SetPeerEpochStatePathForTesting(filepath.Join(tempDir, "peer-epoch"))
-	defer restoreEpoch()
+	t.Cleanup(restoreEpoch)
 	restorePersist := SetUnkeyedAuthorityPersistForTesting(func(string, time.Time, time.Time, time.Duration) error {
 		return fmt.Errorf("injected persist failure")
 	})
-	defer restorePersist()
+	t.Cleanup(restorePersist)
 	restoreClock := SetUnkeyedAuthorityClocksForTesting(clock.wallNow, clock.monoNow)
-	defer restoreClock()
+	t.Cleanup(restoreClock)
 	m := newManager16016(t, 0, 1)
 	m.UpdateConfig(&config.ClusterConfig{ControlInterface: "em0"})
 	if !m.UnkeyedGraceNotPersisted() {
@@ -1274,7 +1278,10 @@ func TestUnkeyedGraceTerminalAndKeyedSweepsDoNotRewrite16016(t *testing.T) {
 		writes++
 		return originalPersist(path, earliest, highWater, elapsed)
 	})
-	defer restorePersist()
+	t.Cleanup(func() {
+		m.Stop()
+		restorePersist()
+	})
 
 	clock.advance(73 * time.Hour)
 	if !m.UnkeyedAuthorityExpired() {
@@ -1631,7 +1638,10 @@ func TestKeyedRecoveryHoldStatusSurfacesPersistFailure16016(t *testing.T) {
 		restorePersist := SetUnkeyedAuthorityPersistForTesting(func(string, time.Time, time.Time, time.Duration) error {
 			return fmt.Errorf("injected persist failure")
 		})
-		t.Cleanup(restorePersist)
+		t.Cleanup(func() {
+			m.Stop()
+			restorePersist()
+		})
 		clock.advance(73 * time.Hour)
 		m.checkUnkeyedGraceNotices()
 		if !m.UnkeyedAuthorityExpired() {
@@ -1823,6 +1833,7 @@ func TestPeerKeyClearInterposedFrameRefuses16016(t *testing.T) {
 	t.Cleanup(func() {
 		unblockLookup()
 		unblockPersist()
+		m.Stop()
 		restorePersist()
 	})
 	ss := NewSessionSync(":0", ":0", nil)
@@ -1910,6 +1921,7 @@ func TestPeerUnkeyedNoAnchorPublishesPendingBeforePersist16016(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Error("peer config update did not finish after persistence was released")
 		}
+		m.Stop()
 		restorePersist()
 	})
 

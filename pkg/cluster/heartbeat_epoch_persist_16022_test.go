@@ -54,7 +54,7 @@ func (e *latchEnv) applyKey(t *testing.T, key []byte) {
 	e.m.UpdateConfig(&config.ClusterConfig{ControlLinkAuthKey: config.NewSecret(string(key))})
 }
 
-func waitPeerEpochWorkerIdle(t *testing.T, m *Manager) {
+func waitPeerEpochWorkerIdle(t testing.TB, m *Manager) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
