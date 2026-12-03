@@ -3188,7 +3188,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // ct-slice or taking shared-map locks.
                                 let timeout_secs = match sessions.timeout_secs_for(&stage_forward_key)
                                 {
-                                    0 => sessions.timeout_secs_for(&resolved.key),
+                                    // #18530 (B2): only fall back to the hitting key's
+                                    // timeout when it actually transitioned to
+                                    // Established; a still-pending key must never
+                                    // clobber the forward conntrack row back to 20s.
+                                    0 if sessions.handshake_state_wire_for(&resolved.key)
+                                        == crate::session::TcpHandshakeState::Established
+                                            .to_wire() =>
+                                    {
+                                        sessions.timeout_secs_for(&resolved.key)
+                                    }
                                     secs => secs,
                                 };
                                 crate::afxdp::bpf_map::restamp_bpf_conntrack_timeout(

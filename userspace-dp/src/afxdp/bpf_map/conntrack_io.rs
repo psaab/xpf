@@ -644,6 +644,8 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     static CONNTRACK_TEST_REFRESH_WRITES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    static CONNTRACK_TEST_TIMEOUT_RESTAMP_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -686,6 +688,17 @@ pub(crate) fn clear_conntrack_rows_for_test() {
     CONNTRACK_TEST_APP_ID_RESTAMP_WRITES.with(|writes| writes.set(0));
     CONNTRACK_TEST_APP_ID_RESTAMP_LOOKUPS.with(|lookups| lookups.set(0));
     CONNTRACK_TEST_REFRESH_WRITES.with(|writes| writes.set(0));
+    CONNTRACK_TEST_TIMEOUT_RESTAMP_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn count_conntrack_timeout_restamp_call() {
+    CONNTRACK_TEST_TIMEOUT_RESTAMP_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(test)]
+pub(crate) fn conntrack_timeout_restamp_calls_for_test() -> usize {
+    CONNTRACK_TEST_TIMEOUT_RESTAMP_CALLS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
