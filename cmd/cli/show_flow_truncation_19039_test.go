@@ -85,7 +85,7 @@ func TestShowFlowSessionLocalTruncatedNotice19039(t *testing.T) {
 			if !hasExactLine19039(out, "Total sessions: 312") {
 				t.Errorf("missing exact 'Total sessions: 312' line:\n%s", out)
 			}
-			wantNotice := "Showing 2 of 312 sessions (truncated); use 'limit <n>' or a filter"
+			wantNotice := "Showing 2 of 312 sessions (truncated); use 'show security flow session limit <n>' or a filter"
 			if !strings.Contains(out, wantNotice) {
 				t.Errorf("missing truncation notice %q:\n%s", wantNotice, out)
 			}
@@ -115,7 +115,7 @@ func TestShowFlowSessionPeerTruncatedNotice19039(t *testing.T) {
 			peerTotal:       250,
 			peerShown:       3,
 			wantLocalNotice: "",
-			wantPeerNotice:  "Showing 3 of 250 sessions (truncated); use 'limit <n>' or a filter",
+			wantPeerNotice:  "Showing 3 of 250 sessions (truncated); use 'show security flow session limit <n>' or a filter",
 		},
 		{
 			name:            "brief_peer_only_truncated",
@@ -125,7 +125,7 @@ func TestShowFlowSessionPeerTruncatedNotice19039(t *testing.T) {
 			peerTotal:       250,
 			peerShown:       3,
 			wantLocalNotice: "",
-			wantPeerNotice:  "Showing 3 of 250 sessions (truncated); use 'limit <n>' or a filter",
+			wantPeerNotice:  "Showing 3 of 250 sessions (truncated); use 'show security flow session limit <n>' or a filter",
 		},
 		{
 			name:            "full_both_truncated",
@@ -134,8 +134,8 @@ func TestShowFlowSessionPeerTruncatedNotice19039(t *testing.T) {
 			localShown:      2,
 			peerTotal:       410,
 			peerShown:       1,
-			wantLocalNotice: "Showing 2 of 312 sessions (truncated); use 'limit <n>' or a filter",
-			wantPeerNotice:  "Showing 1 of 410 sessions (truncated); use 'limit <n>' or a filter",
+			wantLocalNotice: "Showing 2 of 312 sessions (truncated); use 'show security flow session limit <n>' or a filter",
+			wantPeerNotice:  "Showing 1 of 410 sessions (truncated); use 'show security flow session limit <n>' or a filter",
 		},
 		{
 			name:            "brief_both_truncated",
@@ -144,8 +144,8 @@ func TestShowFlowSessionPeerTruncatedNotice19039(t *testing.T) {
 			localShown:      2,
 			peerTotal:       410,
 			peerShown:       1,
-			wantLocalNotice: "Showing 2 of 312 sessions (truncated); use 'limit <n>' or a filter",
-			wantPeerNotice:  "Showing 1 of 410 sessions (truncated); use 'limit <n>' or a filter",
+			wantLocalNotice: "Showing 2 of 312 sessions (truncated); use 'show security flow session limit <n>' or a filter",
+			wantPeerNotice:  "Showing 1 of 410 sessions (truncated); use 'show security flow session limit <n>' or a filter",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -240,34 +240,132 @@ func TestShowFlowSessionUntruncatedNoNotice19039(t *testing.T) {
 	}
 }
 
-// TestShowFlowSessionExplicitLimitHonored19039 verifies `limit <n>` is passed
-// through on GetSessionsRequest and truncation is still reported if the server
-// matches more sessions than returned (e.g. explicit limit smaller than table
-// or server-side 10000 cap).
-func TestShowFlowSessionExplicitLimitHonored19039(t *testing.T) {
-	fake := &flowSessionsFakeClient19039{
-		resp: &pb.GetSessionsResponse{
-			NodeId:   0,
-			Total:    50,
-			Limit:    25,
-			Sessions: sampleSessionEntries19039(25),
+// TestShowFlowSessionDispatchLimitHonored19039 drives the full c.dispatch path
+// (including cmdtree.ValidateOperationalGate) for the exact command advertised
+// in the truncation notice, in both full and brief forms.
+func TestShowFlowSessionDispatchLimitHonored19039(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cmd       string
+		wantLimit int32
+		wantBrief bool
+	}{
+		{
+			name:      "full_with_limit",
+			cmd:       "show security flow session limit 25",
+			wantLimit: 25,
+			wantBrief: false,
 		},
+		{
+			name:      "brief_after_limit",
+			cmd:       "show security flow session limit 25 brief",
+			wantLimit: 25,
+			wantBrief: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &flowSessionsFakeClient19039{
+				resp: &pb.GetSessionsResponse{
+					NodeId:   0,
+					Total:    50,
+					Limit:    25,
+					Sessions: sampleSessionEntries19039(25),
+				},
+			}
+			c := &ctl{client: fake}
+			out := captureStdout(t, func() {
+				if err := c.dispatch(tc.cmd); err != nil {
+					t.Fatalf("dispatch(%q) failed: %v", tc.cmd, err)
+				}
+			})
+			if len(fake.reqs) != 1 || fake.reqs[0].Limit != tc.wantLimit {
+				t.Fatalf("expected Limit=%d, got %+v", tc.wantLimit, fake.reqs)
+			}
+			if tc.wantBrief && !strings.Contains(out, "Pkts(f/r)") {
+				t.Errorf("expected brief table header for %q:\n%s", tc.cmd, out)
+			}
+			if !tc.wantBrief && !strings.Contains(out, "Session ID: 1,") {
+				t.Errorf("expected full session block for %q:\n%s", tc.cmd, out)
+			}
+			wantNotice := "Showing 25 of 50 sessions (truncated); use 'show security flow session limit <n>' or a filter"
+			if !strings.Contains(out, wantNotice) {
+				t.Errorf("missing truncation notice %q:\n%s", wantNotice, out)
+			}
+			if !hasExactLine19039(out, "Total sessions: 50") {
+				t.Errorf("missing exact 'Total sessions: 50' line:\n%s", out)
+			}
+		})
 	}
-	c := &ctl{client: fake}
-	out := captureStdout(t, func() {
-		if err := c.showFlowSession([]string{"limit", "25"}); err != nil {
-			t.Fatalf("showFlowSession(limit 25): %v", err)
+}
+
+// TestPrintSessionFooterServerCap19039 verifies the boundary at the daemon's
+// 10,000-row hard cap (pkg/grpcapi/server_sessions.go): once shown reaches
+// maxSessionLimit, the notice stops telling operators to raise `limit <n>`
+// and directs them to narrow with a filter instead.
+func TestPrintSessionFooterServerCap19039(t *testing.T) {
+	t.Run("at_server_cap_truncated", func(t *testing.T) {
+		out := captureStdout(t, func() {
+			printSessionFooter(&pb.GetSessionsResponse{
+				Total:    15000,
+				Sessions: make([]*pb.SessionEntry, maxSessionLimit),
+			})
+		})
+		if !hasExactLine19039(out, "Total sessions: 15000") {
+			t.Errorf("missing exact Total sessions line:\n%s", out)
+		}
+		want := "Showing 10000 of 15000 sessions (truncated at server cap); narrow with a filter"
+		if !strings.Contains(out, want) {
+			t.Errorf("missing server-cap notice %q:\n%s", want, out)
+		}
+		if strings.Contains(out, "limit <n>") {
+			t.Errorf("server-cap notice must not suggest raising limit:\n%s", out)
 		}
 	})
-	if len(fake.reqs) != 1 || fake.reqs[0].Limit != 25 {
-		t.Fatalf("expected Limit=25, got %+v", fake.reqs)
-	}
-	wantNotice := "Showing 25 of 50 sessions (truncated); use 'limit <n>' or a filter"
-	if !strings.Contains(out, wantNotice) {
-		t.Errorf("missing truncation notice %q:\n%s", wantNotice, out)
-	}
-	if !hasExactLine19039(out, "Total sessions: 50") {
-		t.Errorf("missing exact 'Total sessions: 50' line:\n%s", out)
+
+	t.Run("below_server_cap_truncated", func(t *testing.T) {
+		out := captureStdout(t, func() {
+			printSessionFooter(&pb.GetSessionsResponse{
+				Total:    15000,
+				Sessions: make([]*pb.SessionEntry, maxSessionLimit-1),
+			})
+		})
+		want := "Showing 9999 of 15000 sessions (truncated); use 'show security flow session limit <n>' or a filter"
+		if !strings.Contains(out, want) {
+			t.Errorf("missing below-cap notice %q:\n%s", want, out)
+		}
+	})
+
+	t.Run("at_server_cap_exact_no_notice", func(t *testing.T) {
+		out := captureStdout(t, func() {
+			printSessionFooter(&pb.GetSessionsResponse{
+				Total:    maxSessionLimit,
+				Sessions: make([]*pb.SessionEntry, maxSessionLimit),
+			})
+		})
+		if strings.Contains(out, "Showing ") || strings.Contains(out, "truncated") {
+			t.Errorf("spurious notice when Total == maxSessionLimit:\n%s", out)
+		}
+	})
+}
+
+// TestPrintSessionNilSafe19039 verifies printSessionEntries and
+// printSessionFooter tolerate nil responses without panicking or emitting
+// output.
+func TestPrintSessionNilSafe19039(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{name: "entries_full_nil", fn: func() { printSessionEntries(nil, false) }},
+		{name: "entries_brief_nil", fn: func() { printSessionEntries(nil, true) }},
+		{name: "footer_nil", fn: func() { printSessionFooter(nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := captureStdout(t, tc.fn)
+			if out != "" {
+				t.Errorf("%s emitted unexpected output %q", tc.name, out)
+			}
+		})
 	}
 }
 
