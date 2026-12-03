@@ -1,5 +1,7 @@
 use crate::session::SessionKey;
 use crate::sharded::{ShardedMap, shard_index_with_seed};
+use smallvec::SmallVec;
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -111,12 +113,60 @@ impl TupleGate {
         )
     }
 
+    /// #19148: zero-allocation deterministic total lock order on canonical
+    /// keys: primary key is the precomputed shard index, tie-broken by the
+    /// derived structural `SessionKey::Ord` across all key fields (no `Debug`
+    /// string formatting or heap allocation).
+    #[inline]
+    fn cmp_lock_order_parts(
+        idx_a: usize,
+        a: &SessionKey,
+        idx_b: usize,
+        b: &SessionKey,
+    ) -> CmpOrdering {
+        idx_a.cmp(&idx_b).then_with(|| a.cmp(b))
+    }
+
+    #[cfg(test)]
+    fn cmp_lock_order(a: &SessionKey, b: &SessionKey) -> CmpOrdering {
+        Self::cmp_lock_order_parts(Self::shard_index(a), a, Self::shard_index(b), b)
+    }
+
+    /// #19148: canonicalize, hash each key ONCE to its shard index, sort in
+    /// total lock order without allocating on the common <= 4-key path, and
+    /// deduplicate.
+    fn sorted_canonical_keys(
+        keys: impl IntoIterator<Item = SessionKey>,
+    ) -> SmallVec<[(usize, SessionKey); 4]> {
+        let mut ordered: SmallVec<[(usize, SessionKey); 4]> = keys
+            .into_iter()
+            .map(|key| {
+                let canonical = Self::canonical(&key);
+                let index = Self::shard_index(&canonical);
+                (index, canonical)
+            })
+            .collect();
+        ordered.sort_unstable_by(|(idx_a, key_a), (idx_b, key_b)| {
+            Self::cmp_lock_order_parts(*idx_a, key_a, *idx_b, key_b)
+        });
+        ordered.dedup();
+        ordered
+    }
+
     fn claim_entry(
         &self,
         key: &SessionKey,
         mode: GateClaim,
     ) -> Result<(usize, Arc<Mutex<GateEntry>>, u64), &'static str> {
-        let index = Self::shard_index(key);
+        self.claim_entry_at(Self::shard_index(key), key, mode)
+    }
+
+    fn claim_entry_at(
+        &self,
+        index: usize,
+        key: &SessionKey,
+        mode: GateClaim,
+    ) -> Result<(usize, Arc<Mutex<GateEntry>>, u64), &'static str> {
         let mut entries =
             lock_tolerant_counted(
                 &self.shards.shard_at(index).get().entries,
@@ -252,20 +302,14 @@ impl TupleGate {
         self: &Arc<Self>,
         keys: impl IntoIterator<Item = SessionKey>,
     ) -> Result<Vec<InstallPermit>, &'static str> {
-        let mut keys: Vec<_> = keys.into_iter().map(|key| Self::canonical(&key)).collect();
-        keys.sort_by(|a, b| {
-            Self::shard_index(a)
-                .cmp(&Self::shard_index(b))
-                .then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
-        });
-        keys.dedup();
+        let keys = Self::sorted_canonical_keys(keys);
         if keys.is_empty() {
             return Ok(Vec::new());
         }
         let admission = self.admit_tuple()?;
         let mut permits = Vec::with_capacity(keys.len());
-        for key in keys {
-            match self.claim_entry(&key, GateClaim::Install) {
+        for (index, key) in keys {
+            match self.claim_entry_at(index, &key, GateClaim::Install) {
                 Ok((index, entry, _)) => permits.push(InstallPermit {
                     gate: Arc::clone(self),
                     index,
@@ -326,13 +370,7 @@ impl TupleGate {
         self: &Arc<Self>,
         keys: impl IntoIterator<Item = SessionKey>,
     ) -> Result<GateLease, &'static str> {
-        let mut keys: Vec<_> = keys.into_iter().map(|key| Self::canonical(&key)).collect();
-        keys.sort_by(|a, b| {
-            Self::shard_index(a)
-                .cmp(&Self::shard_index(b))
-                .then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
-        });
-        keys.dedup();
+        let keys = Self::sorted_canonical_keys(keys);
         if keys.is_empty() {
             return Err("empty_gate_lease");
         }
@@ -341,8 +379,9 @@ impl TupleGate {
         loop {
             let mut claimed = Vec::with_capacity(keys.len());
             let mut failed = false;
-            for key in &keys {
-                let (index, entry, sequence) = match self.claim_entry(key, GateClaim::Lease) {
+            for (index, key) in &keys {
+                let (index, entry, sequence) =
+                    match self.claim_entry_at(*index, key, GateClaim::Lease) {
                     Ok(value) => value,
                     Err(err) => {
                         for (index, key, held_entry, _) in claimed.drain(..) {
@@ -779,30 +818,24 @@ mod tests {
         let gate = Arc::new(TupleGate::new());
         // Ordering is seed-dependent TWICE over (Sol/GLM/Kimi seats at
         // dd83e0dc80, Sol again at 78fcde4250): try_acquire_installs
-        // canonicalizes (domain 0) BEFORE sorting by (shard, Debug), so
-        // (a) the fixture order must be computed on canonical keys — the
+        // canonicalizes (domain 0) BEFORE sorting by (shard, SessionKey::Ord),
+        // so (a) the fixture order must be computed on canonical keys — the
         // raw domain-1 hash is never what the install sort sees — and
-        // (b) fixing the held port and searching only Debug-smaller
-        // free ports leaves ~14 candidates when the held canonical
-        // shard is 0, none of which need hash to shard 0, so an
-        // .expect on the search can still panic per seed. Determinism
-        // therefore comes from choosing BOTH keys by the canonical
-        // comparator, tracked as MINIMUM and MAXIMUM below: derived
-        // Debug includes the varying src_port, so even if every key
-        // landed on one shard the Debug tie-break still yields a
-        // strict span — the pair fails to exist only if all 65,535
-        // scanned keys compare equal, which the port variation
-        // prevents by construction. Taking the extremes is
-        // scan-order independent (an order-dependent first-pair
-        // search misses the pair whenever the scanned prefix is the
-        // minimum run — measured 11/2800 fresh-process panics before
-        // this form). Cost is bounded and test-only (~65k
-        // hash+compare iterations).
-        let sorts_before = |a: &SessionKey, b: &SessionKey| {
-            TupleGate::shard_index(a) < TupleGate::shard_index(b)
-                || (TupleGate::shard_index(a) == TupleGate::shard_index(b)
-                    && format!("{a:?}") < format!("{b:?}"))
-        };
+        // (b) fixing the held port and searching only smaller free ports
+        // leaves ~14 candidates when the held canonical shard is 0, none of
+        // which need hash to shard 0, so an .expect on the search can still
+        // panic per seed. Determinism therefore comes from choosing BOTH keys
+        // by the canonical comparator, tracked as MINIMUM and MAXIMUM below:
+        // derived Ord includes the varying src_port, so even if every key
+        // landed on one shard the structural tie-break still yields a strict
+        // span — the pair fails to exist only if all 65,535 scanned keys
+        // compare equal, which the port variation prevents by construction.
+        // Taking the extremes is scan-order independent (an order-dependent
+        // first-pair search misses the pair whenever the scanned prefix is
+        // the minimum run — measured 11/2800 fresh-process panics before
+        // this form). Cost is bounded and test-only (~65k hash+compare
+        // iterations).
+        let sorts_before = |a: &SessionKey, b: &SessionKey| TupleGate::cmp_lock_order(a, b).is_lt();
         let mut min_key: Option<SessionKey> = None;
         let mut max_key: Option<SessionKey> = None;
         for port in 1..=u16::MAX {
@@ -1105,5 +1138,224 @@ mod tests {
         let permits = gate.try_acquire_installs([key(1855, 3)]).unwrap();
         assert!(permits[0].covers(&key(1855, 9)), "the routing domain is not identity");
         assert!(!permits[0].covers(&key(1857, 3)));
+    }
+
+    /// Find two distinct canonical keys that land on the same shard under the
+    /// current process hash seed, ordered `(lo, hi)` by `cmp_lock_order`.
+    fn find_shard_tie_pair() -> (SessionKey, SessionKey) {
+        let mut by_shard: HashMap<usize, SessionKey> = HashMap::new();
+        for port in 1..=u16::MAX {
+            let candidate = TupleGate::canonical(&key(port, 0));
+            let shard = TupleGate::shard_index(&candidate);
+            if let Some(first) = by_shard.get(&shard) {
+                return if TupleGate::cmp_lock_order(first, &candidate).is_lt() {
+                    (first.clone(), candidate)
+                } else {
+                    (candidate, first.clone())
+                };
+            }
+            by_shard.insert(shard, candidate);
+        }
+        unreachable!("pigeonhole: SHARD_COUNT=256 < 65535 ports guarantees a shard tie")
+    }
+
+    /// #19148: the lock-order comparator is a strict total order across every
+    /// field of `SessionKey` (reflexive, antisymmetric, transitive, agrees with
+    /// `Eq`) with zero heap allocations.
+    #[test]
+    fn lock_order_comparator_is_strict_total_order_19148() {
+        use crate::session::TunnelDiscriminator;
+        use std::net::Ipv6Addr;
+
+        let base = key(1000, 0);
+        let mut keys = vec![base.clone()];
+        let mut add = |mutator: fn(&mut SessionKey)| {
+            let mut k = base.clone();
+            mutator(&mut k);
+            keys.push(k);
+        };
+        add(|k| k.addr_family = libc::AF_INET6 as u8);
+        add(|k| k.protocol = 17);
+        add(|k| k.src_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
+        add(|k| k.src_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+        add(|k| k.dst_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+        add(|k| k.dst_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)));
+        add(|k| k.src_port = 1001);
+        add(|k| k.dst_port = 8443);
+        add(|k| k.routing_domain = 42);
+        add(|k| k.discriminator = TunnelDiscriminator::Unkeyed);
+        add(|k| k.discriminator = TunnelDiscriminator::Keyed(0));
+        add(|k| k.discriminator = TunnelDiscriminator::Keyed(1));
+        add(|k| k.discriminator = TunnelDiscriminator::Pptp(1));
+        add(|k| k.discriminator = TunnelDiscriminator::Ipsec(1));
+        add(|k| k.discriminator = TunnelDiscriminator::Unparseable);
+        let (tie_lo, tie_hi) = find_shard_tie_pair();
+        keys.push(tie_lo);
+        keys.push(tie_hi);
+
+        let ((), allocs) = crate::test_alloc::count_allocs(|| {
+            for (i, a) in keys.iter().enumerate() {
+                assert_eq!(TupleGate::cmp_lock_order(a, a), CmpOrdering::Equal);
+                for (j, b) in keys.iter().enumerate() {
+                    let ab = TupleGate::cmp_lock_order(a, b);
+                    let ba = TupleGate::cmp_lock_order(b, a);
+                    assert_eq!(ab, ba.reverse(), "antisymmetry failed for ({i}, {j})");
+                    assert_eq!(
+                        ab == CmpOrdering::Equal,
+                        a == b,
+                        "order must agree with Eq for ({i}, {j})"
+                    );
+                    for (k_idx, c) in keys.iter().enumerate() {
+                        let bc = TupleGate::cmp_lock_order(b, c);
+                        let ac = TupleGate::cmp_lock_order(a, c);
+                        if ab.is_le() && bc.is_le() {
+                            assert!(
+                                ac.is_le(),
+                                "transitivity failed for ({i}, {j}, {k_idx})"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            allocs, 0,
+            "lock-order comparison must perform zero heap allocations across all key fields and shard ties"
+        );
+    }
+
+    /// #19148: `sorted_canonical_keys` hashes each input key once and performs
+    /// zero heap allocations for <= 4 keys, including forced shard ties and
+    /// canonical duplicates (where the old comparator always formatted Debug).
+    #[test]
+    fn sorted_canonical_keys_zero_alloc_and_single_hash_on_shard_ties_19148() {
+        let (tie_lo, tie_hi) = find_shard_tie_pair();
+        assert_eq!(
+            TupleGate::shard_index(&tie_lo),
+            TupleGate::shard_index(&tie_hi),
+            "fixture must force a shard tie"
+        );
+        assert!(TupleGate::cmp_lock_order(&tie_lo, &tie_hi).is_lt());
+
+        let mut tie_lo_d2 = tie_lo.clone();
+        tie_lo_d2.routing_domain = 99;
+        let mut tie_hi_d3 = tie_hi.clone();
+        tie_hi_d3.routing_domain = 100;
+
+        // Forward and reversed input orders yield identical sorted output with
+        // 0 heap allocations and exactly 2 key hashes (one per input key).
+        crate::session::SESSION_KEY_HASHES_FOR_TEST.with(|c| c.set(0));
+        let (fwd, fwd_allocs) =
+            crate::test_alloc::count_allocs(|| TupleGate::sorted_canonical_keys([tie_lo.clone(), tie_hi.clone()]));
+        let fwd_hashes = crate::session::SESSION_KEY_HASHES_FOR_TEST.with(|c| c.get());
+
+        crate::session::SESSION_KEY_HASHES_FOR_TEST.with(|c| c.set(0));
+        let (rev, rev_allocs) =
+            crate::test_alloc::count_allocs(|| TupleGate::sorted_canonical_keys([tie_hi.clone(), tie_lo.clone()]));
+        let rev_hashes = crate::session::SESSION_KEY_HASHES_FOR_TEST.with(|c| c.get());
+
+        assert_eq!(fwd_allocs, 0, "two-key shard tie must not allocate");
+        assert_eq!(rev_allocs, 0, "reversed two-key shard tie must not allocate");
+        assert_eq!(fwd_hashes, 2, "each key must be hashed exactly once");
+        assert_eq!(rev_hashes, 2, "each key must be hashed exactly once");
+        assert_eq!(fwd.as_slice(), rev.as_slice());
+        assert_eq!(fwd[0].1, tie_lo);
+        assert_eq!(fwd[1].1, tie_hi);
+
+        // Canonical duplicates + shard ties (4 keys) dedup to [tie_lo, tie_hi]
+        // with 0 heap allocations and 4 hashes (one per input key).
+        crate::session::SESSION_KEY_HASHES_FOR_TEST.with(|c| c.set(0));
+        let (deduped, dedup_allocs) = crate::test_alloc::count_allocs(|| {
+            TupleGate::sorted_canonical_keys([
+                tie_hi_d3.clone(),
+                tie_lo_d2.clone(),
+                tie_lo.clone(),
+                tie_hi.clone(),
+            ])
+        });
+        let dedup_hashes = crate::session::SESSION_KEY_HASHES_FOR_TEST.with(|c| c.get());
+        assert_eq!(dedup_allocs, 0, "4-key tie+dedup must stay inline with 0 allocs");
+        assert_eq!(dedup_hashes, 4, "4 input keys must hash once each");
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].1, tie_lo);
+        assert_eq!(deduped[1].1, tie_hi);
+    }
+
+    /// #19148: `try_acquire_installs` and `acquire_lease` preserve deterministic
+    /// lock order on shard ties (including rollback on contention) and pay zero
+    /// extra heap allocations on a shard tie compared to distinct shards.
+    #[test]
+    fn shard_tie_install_and_lease_lock_order_without_extra_allocs_19148() {
+        let gate = Arc::new(TupleGate::new());
+        let (tie_lo, tie_hi) = find_shard_tie_pair();
+        let tie_shard = TupleGate::shard_index(&tie_lo);
+        assert_eq!(tie_shard, TupleGate::shard_index(&tie_hi));
+
+        // Find a distinct-shard pair as an allocation-count baseline.
+        let mut distinct_a = None;
+        let mut distinct_b = None;
+        for port in 1..=u16::MAX {
+            let candidate = TupleGate::canonical(&key(port, 0));
+            let s = TupleGate::shard_index(&candidate);
+            if s != tie_shard {
+                match distinct_a {
+                    None => distinct_a = Some((s, candidate)),
+                    Some((sa, _)) if sa != s => {
+                        distinct_b = Some(candidate);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (_, distinct_a) = distinct_a.expect("distinct shard a");
+        let distinct_b = distinct_b.expect("distinct shard b");
+
+        // Warm shard HashMaps once so bucket table growth is excluded from both.
+        drop(gate.try_acquire_installs([tie_lo.clone(), tie_hi.clone()]).unwrap());
+        drop(gate.try_acquire_installs([distinct_a.clone(), distinct_b.clone()]).unwrap());
+
+        // Allocation count on a forced shard tie must equal a non-tie pair
+        // (zero Debug-string or tie-break allocations).
+        let (tie_permits, tie_allocs) = crate::test_alloc::count_allocs(|| {
+            gate.try_acquire_installs([tie_hi.clone(), tie_lo.clone()])
+                .unwrap()
+        });
+        assert_eq!(tie_permits.len(), 2);
+        assert!(tie_permits[0].covers(&tie_lo));
+        assert!(tie_permits[1].covers(&tie_hi));
+        drop(tie_permits);
+
+        let (distinct_permits, distinct_allocs) = crate::test_alloc::count_allocs(|| {
+            gate.try_acquire_installs([distinct_b.clone(), distinct_a.clone()])
+                .unwrap()
+        });
+        assert_eq!(distinct_permits.len(), 2);
+        drop(distinct_permits);
+        assert_eq!(
+            tie_allocs, distinct_allocs,
+            "shard-tie try_acquire_installs must not allocate more than a distinct-shard call"
+        );
+
+        // Same lock order on acquire_lease regardless of input order.
+        let lease_rev = gate.acquire_lease([tie_hi.clone(), tie_lo.clone()]).unwrap();
+        assert_eq!(lease_rev.entries.len(), 2);
+        assert_eq!(lease_rev.entries[0].1, tie_lo);
+        assert_eq!(lease_rev.entries[1].1, tie_hi);
+        drop(lease_rev);
+
+        // Lock-order rollback proof on a shard tie: hold tie_hi, then try to
+        // acquire [tie_hi, tie_lo]. tie_lo claims first, tie_hi fails busy,
+        // and tie_lo must be cleanly rolled back.
+        let held = gate.acquire_lease([tie_hi.clone()]).unwrap();
+        assert!(matches!(
+            gate.try_acquire_installs([tie_hi.clone(), tie_lo.clone()]),
+            Err("gate_busy")
+        ));
+        assert!(
+            gate.try_acquire_install(&tie_lo).is_ok(),
+            "prior shard-tie claim must be rolled back on busy failure"
+        );
+        drop(held);
     }
 }
