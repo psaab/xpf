@@ -94,6 +94,9 @@ func (m *Manager) SetKernelUpgradeHold(reason string) {
 	defer m.mu.Unlock()
 	m.kernelUpgradeHold = true
 	m.kernelUpgradeHoldReason = reason
+	// #19140: a node held secondary by the kernel-upgrade gate must cancel any
+	// pending or in-flight peer-driven takeover chains immediately.
+	m.cancelAllMemberShimTakeoversLocked("kernel-upgrade hold armed")
 	// Defense in depth: the daemon sets the hold before the first election, so
 	// normally no group is primary yet. But setting the hold only BLOCKS future
 	// promotions — it must also DEMOTE any group that is already primary, so the

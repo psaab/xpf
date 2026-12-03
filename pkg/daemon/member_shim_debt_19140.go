@@ -122,6 +122,20 @@ func (d *Daemon) applyMemberShimDebt() {
 		}
 		return
 	}
+	// Per RG: which members, and whether the RG still exists in config.
+	rgMembers := map[int][]string{}
+	for name, rgs := range memberRGs {
+		for _, rg := range rgs {
+			rgMembers[rg] = append(rgMembers[rg], name)
+		}
+	}
+	// An RG this producer charged whose RETH members all left the config.
+	// Run BEFORE !v.Checked so stale t.debt never lingers across RG removal.
+	for rg := range t.debt {
+		if _, ok := rgMembers[rg]; !ok {
+			d.setMemberShimDebt(rg, false, "the RG has no configured RETH data member any more", nil, now)
+		}
+	}
 	fresh := v.Checked && !v.At.IsZero() && now.Sub(v.At) <= memberShimVerdictMaxAge
 	if !v.Checked {
 		// No shim program loaded: a distinct state, blocked elsewhere. No
@@ -167,19 +181,6 @@ func (d *Daemon) applyMemberShimDebt() {
 		}
 	}
 
-	// Per RG: which members, and whether the RG still exists in config.
-	rgMembers := map[int][]string{}
-	for name, rgs := range memberRGs {
-		for _, rg := range rgs {
-			rgMembers[rg] = append(rgMembers[rg], name)
-		}
-	}
-	// An RG this producer charged whose RETH members all left the config.
-	for rg := range t.debt {
-		if _, ok := rgMembers[rg]; !ok {
-			d.setMemberShimDebt(rg, false, "the RG has no configured RETH data member any more", nil, now)
-		}
-	}
 	// Level-triggered (r23 P3-2): a charge this producer still holds is
 	// re-installed when the cluster no longer carries it. Removing and
 	// re-adding an RG in one commit purges its monitor weights (the #8338
@@ -187,8 +188,10 @@ func (d *Daemon) applyMemberShimDebt() {
 	for rg := range t.debt {
 		if _, ok := rgMembers[rg]; ok && !d.cluster.HasMonitorDebt(rg, cluster.RethMemberShimMonitorIface) {
 			d.cluster.SetMonitorWeight(rg, cluster.RethMemberShimMonitorIface, true, cluster.RethMemberShimMonitorCost)
-			slog.Warn("cluster: RETH member-shim election debt re-installed after the cluster dropped it",
-				"rg", rg, "issue", "#19140")
+			if d.cluster.HasMonitorDebt(rg, cluster.RethMemberShimMonitorIface) {
+				slog.Warn("cluster: RETH member-shim election debt re-installed after the cluster dropped it",
+					"rg", rg, "issue", "#19140")
+			}
 		}
 	}
 	if !fresh {

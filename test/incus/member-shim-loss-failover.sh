@@ -39,6 +39,8 @@ xpf_enter_destructive_cluster_cell "member-shim-loss $*" "$0" "$@"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test/incus/cluster-env.sh
 source "${SCRIPT_DIR}/cluster-env.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 
 VARIANT=main
 case "${1:-}" in
@@ -85,13 +87,37 @@ void_exit() {
 }
 
 PIDS=()
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/member-shim-19140.XXXXXX")"
+DETACHED_0=0
+DETACHED_1=0
+LONE_XPFD_STOPPED=0
+TMP_BASE="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+mkdir -p "$TMP_BASE"
+WORK="$(mktemp -d "${TMP_BASE}/member-shim-19140.XXXXXX")"
 cleanup() {
+	local rc=$?
+	trap - EXIT INT TERM
+	set +e
 	local p
 	for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-	rm -rf "$WORK"
+	if [[ "${LONE_XPFD_STOPPED:-0}" == 1 ]]; then
+		incus exec "$FW1" -- systemctl start xpfd >/dev/null 2>&1 || true
+		LONE_XPFD_STOPPED=0
+	fi
+	if [[ "${DETACHED_0:-0}" == 1 && -n "${M0:-}" ]] && [[ -z "$(xdp_link_id 0 "$M0")" ]]; then
+		commit_reattach 0 "$M0" || true
+	fi
+	if [[ "${DETACHED_1:-0}" == 1 && -n "${M1:-}" ]] && [[ -z "$(xdp_link_id 1 "$M1")" ]]; then
+		commit_reattach 1 "$M1" || true
+	fi
+	if [[ -n "${FW0:-}" && -n "${FW1:-}" && -n "${RG:-}" ]]; then
+		ha_teardown_reset_manual_holds "$FW0" "$FW1" "$RG" || true
+	fi
+	rm -rf "${WORK:-}"
+	exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 node_ref() { if [[ "$1" == 0 ]]; then echo "$FW0"; else echo "$FW1"; fi; }
 now() { date +%s.%N; }
@@ -141,6 +167,11 @@ detach() { # node member
 	local id
 	id=$(xdp_link_id "$1" "$2")
 	[[ -n "$id" ]] || void_exit "no XDP bpf_link on node$1 $2 before the injection"
+	if [[ "$1" == 0 ]]; then
+		DETACHED_0=1
+	else
+		DETACHED_1=1
+	fi
 	incus exec "$(node_ref "$1")" -- bpftool link detach id "$id" ||
 		void_exit "bpftool link detach id $id on node$1 failed"
 	sleep 0.2
@@ -233,6 +264,7 @@ sleep 3
 
 if [[ "$VARIANT" == lone ]]; then
 	info "--lone: stopping node1's xpfd"
+	LONE_XPFD_STOPPED=1
 	incus exec "$FW1" -- systemctl stop xpfd
 	sleep 5
 fi
@@ -370,6 +402,11 @@ for n in 0 1; do
 	if [[ -z "$(xdp_link_id "$n" "$m")" ]]; then
 		A0=$(now)
 		if commit_reattach "$n" "$m" && [[ -n "$(xdp_link_id "$n" "$m")" ]]; then
+			if [[ "$n" == 0 ]]; then
+				DETACHED_0=0
+			else
+				DETACHED_1=0
+			fi
 			info "node$n $m re-attached by a commit"
 		else
 			fail "recovery: a commit on node$n did not re-attach $m"
@@ -387,7 +424,11 @@ for n in 0 1; do
 	fi
 done
 if [[ "$VARIANT" == lone ]]; then
-	incus exec "$FW1" -- systemctl start xpfd || fail "restore: starting node1's xpfd failed"
+	if incus exec "$FW1" -- systemctl start xpfd; then
+		LONE_XPFD_STOPPED=0
+	else
+		fail "restore: starting node1's xpfd failed"
+	fi
 	sleep 10
 fi
 restore_rg_to_node0

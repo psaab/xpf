@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -299,5 +300,80 @@ func TestMemberShimDebtSurvivesAClusterSidePurge19140(t *testing.T) {
 	f.run(time.Second, missing)
 	if !f.charged(t, 1) {
 		t.Fatal("the producer still holds RG1's charge but did not re-install it after the cluster-side purge")
+	}
+}
+
+// Finding 3c: userspaceTransferReadiness / memberShimTransferReadiness reads
+// the lock-free DataMemberShimVerdict for rgID's configured local RETH members
+// so a requester whose own member shim failed within the 2 s reconcileRGState
+// window is rejected live at transfer reservation.
+func TestMemberShimTransferReadiness19140(t *testing.T) {
+	f := newShimFixture19140(t)
+
+	// Healthy attached members -> ready.
+	f.publish(f.now, nil)
+	if ready, reasons := f.d.memberShimTransferReadiness(1); !ready {
+		t.Fatalf("healthy RG1 refused: %v", reasons)
+	}
+	if ready, reasons := f.d.memberShimTransferReadiness(0); !ready {
+		t.Fatalf("RG0 refused: %v", reasons)
+	}
+
+	// Missing member on RG1 -> refused for RG1, RG2 unaffected.
+	f.publish(f.now, map[string]dpuserspace.DataMemberShimStatus{"ge-0-0-0": missing19140})
+	if ready, reasons := f.d.memberShimTransferReadiness(1); ready || len(reasons) == 0 || !strings.Contains(reasons[0], "ge-0-0-0") {
+		t.Fatalf("RG1 with missing member = (%v, %v), want refused naming ge-0-0-0", ready, reasons)
+	}
+	if ready, reasons := f.d.memberShimTransferReadiness(2); !ready {
+		t.Fatalf("unrelated healthy RG2 refused when RG1 member missing: %v", reasons)
+	}
+
+	// Unverified member on RG1 -> refused fail-closed.
+	f.publish(f.now, map[string]dpuserspace.DataMemberShimStatus{"ge-0-0-0": unverified19140})
+	if ready, reasons := f.d.memberShimTransferReadiness(1); ready || len(reasons) == 0 {
+		t.Fatalf("RG1 with unverified member = (%v, %v), want refused", ready, reasons)
+	}
+
+	// Stale verdict -> refused for attached member, allowed for not-required member.
+	staleAt := f.now.Add(-(memberShimVerdictMaxAge + time.Second))
+	f.publish(staleAt, nil)
+	if ready, reasons := f.d.memberShimTransferReadiness(1); ready || len(reasons) == 0 {
+		t.Fatalf("RG1 with stale verdict = (%v, %v), want refused", ready, reasons)
+	}
+	f.publish(staleAt, map[string]dpuserspace.DataMemberShimStatus{"ge-0-0-0": excluded19140})
+	if ready, reasons := f.d.memberShimTransferReadiness(1); !ready {
+		t.Fatalf("RG1 with not-required member refused on stale verdict: %v", reasons)
+	}
+}
+
+// Finding 5: removed-RG cleanup must run BEFORE !v.Checked so stale t.debt
+// never lingers when an RG's RETH leaves the config while no shim program is
+// loaded.
+func TestMemberShimDebtClearsRemovedRGWhenUnchecked19140(t *testing.T) {
+	f := newShimFixture19140(t)
+	f.run(memberShimDebtGrace+2*time.Second, map[string]dpuserspace.DataMemberShimStatus{"ge-0-0-0": missing19140})
+	if !f.charged(t, 1) {
+		t.Fatal("setup: RG1 charged")
+	}
+	cfgWithoutRG1 := fenceTestStore(t, ""+
+		"set chassis cluster cluster-id 1\n"+
+		"set chassis cluster authentication-key test-cluster-psk-19140\n"+
+		"set chassis cluster control-interface em0\n"+
+		"set chassis cluster peer-address 10.99.0.2\n"+
+		"set interfaces em0 unit 0 family inet address 10.99.0.1/24\n"+
+		"set chassis cluster redundancy-group 2 node 0 priority 200\n"+
+		"set chassis cluster redundancy-group 2 node 1 priority 100\n"+
+		"set interfaces reth1 redundant-ether-options redundancy-group 2\n"+
+		"set interfaces ge-0/0/1 gigether-options redundant-parent reth1\n"+
+		"set interfaces ge-7/0/1 gigether-options redundant-parent reth1\n"+
+		"set interfaces reth1 unit 0 family inet address 10.0.1.1/24\n").ActiveConfig()
+	f.dp.mu.Lock()
+	f.dp.v = dpuserspace.DataMemberShimVerdict{Config: cfgWithoutRG1, At: f.now, Checked: false}
+	f.dp.ok = true
+	f.dp.mu.Unlock()
+	f.d.applyMemberShimDebt()
+	if f.charged(t, 1) || f.d.memberShim.debt[1] {
+		t.Fatalf("RG1 debt survived config removal while !v.Checked: cluster=%v tracker=%v",
+			f.charged(t, 1), f.d.memberShim.debt[1])
 	}
 }

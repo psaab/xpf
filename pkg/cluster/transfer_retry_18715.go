@@ -91,6 +91,7 @@ func (m *Manager) noteOperatorFailoverLocked(rgIDs ...int) {
 	for _, rgID := range rgIDs {
 		m.operatorEpoch[rgID]++
 		m.cancelAbortedTransferRetryLocked(rgID, "operator failover or reset")
+		m.cancelMemberShimTakeoverLocked(rgID, "operator failover or reset")
 	}
 }
 

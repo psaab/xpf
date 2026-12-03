@@ -5499,13 +5499,11 @@ at ERROR, with `rg`, `member`, `detail` and `missing_for`. When it clears:
 
     cluster: RETH member-shim election debt cleared
 
-The peer that requests the RG logs, at WARN on its first attempt:
+at INFO, with `why`. The peer that requests the RG logs, at WARN on its first attempt:
 
     cluster: the peer owns this redundancy group with a RETH data member that has no XDP shim (member-shim debt); ...
 
-and at INFO when its transfer commits or the attempt is abandoned.
-
-at INFO, with `why`. `show chassis cluster status` lists
+and at INFO when its transfer commits or the attempt is abandoned. `show chassis cluster status` lists
 `__reth-member-shim__` among the RG's monitor failures. The member itself is
 already on `xpf_userspace_ha_takeover_blocker` (#19110). The per-RG debt gauge
 `xpf_cluster_rg_member_shim_debt{rg}` is deferred to #19170 (it needs collector

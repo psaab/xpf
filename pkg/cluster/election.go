@@ -151,9 +151,11 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 			slog.Warn("cluster: remote transfer-out lease expired without commit, restoring",
 				"rg", rg.GroupID, "req_id", leaseReqID)
 			prior, hasPrior := m.takeOwnerlessPriorHoldLocked(rg.GroupID, leaseReqID)
+			wasIncumbentPrimary := rg.manualFailoverDemotedFromPrimary
 			m.clearRemoteTransferOutLeaseLocked(rg.GroupID)
 			rg.ManualFailover = false
 			rg.forcedSecondary = false
+			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.manualFailoverRestoreWeightLocked(rg)
 			clearedManualFailover = true
@@ -165,6 +167,8 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 				if rg.ManualFailover {
 					return electNoChange, ""
 				}
+			} else if wasIncumbentPrimary {
+				rg.restoringAbortedTransferPrimary = true
 			}
 			// Fall through to normal priority/tie-break election below.
 		} else if leased && m.transferChannelIntactLocked(rg.GroupID) &&
@@ -261,6 +265,7 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 				"peer_weight", peerGroup.Weight)
 			rg.ManualFailover = false
 			rg.forcedSecondary = false
+			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			// Recalculate weight (recalcWeight calls runElection which would
 			// recurse back to electRG).
@@ -844,6 +849,8 @@ func (m *Manager) runElection() {
 			rg.armDebtYieldPeerPrimarySequence = peerGroup.heartbeatSequence
 		}
 		result, reason := m.electRG(rg, peerGroup)
+		restoringAbortedPrimary := rg.restoringAbortedTransferPrimary
+		rg.restoringAbortedTransferPrimary = false
 
 		// Readiness gate: block NEW promotions to primary if the RG
 		// hasn't been ready for takeoverHoldTime. This does NOT demote
@@ -868,6 +875,22 @@ func (m *Manager) runElection() {
 					"Promoted DEGRADED: %s while this node is not ready (%s); "+
 						"holding secondary would leave redundancy group %d owned by neither node",
 					yieldReason, readinessReasonText(rg), rg.GroupID)
+			} else if restoringAbortedPrimary && (peerGroup == nil || peerGroup.State != StatePrimary) {
+				// #19140: incumbent primary demoted solely for an outbound
+				// transfer that aborted (or whose lease expired) without a
+				// peer takeover. Resuming ownership is a rollback, not a cold
+				// boot or peer takeover; stranding it in secondary-hold behind
+				// the cold-boot readiness gate (e.g. #19110 missing shim on
+				// one member) would black-hole the whole RG for
+				// DefaultDegradedPromoteTimeout (2 minutes).
+				if rg.degradedTimer != nil {
+					rg.degradedTimer.Stop()
+					rg.degradedTimer = nil
+				}
+				degradedReason = fmt.Sprintf(
+					"Promoted DEGRADED: restoring incumbent primary after aborted outbound transfer "+
+						"while this node is not ready (%s); holding secondary would strand redundancy group %d",
+					readinessReasonText(rg), rg.GroupID)
 			} else {
 				slog.Info("cluster: election blocked by readiness gate",
 					"rg", rg.GroupID, "ready", rg.Ready,

@@ -197,6 +197,9 @@ func (m *Manager) cancelAllMemberShimTakeoversLocked(reason string) {
 // each admitted peer heartbeat's election, next to the #18715 retry: both read
 // the post-election roles. Caller holds m.mu.
 func (m *Manager) evaluateMemberShimTakeoversLocked(now time.Time) {
+	if m.stopped {
+		return
+	}
 	for rgID, rg := range m.groups {
 		chain := m.memberShimTakeovers[rgID]
 		if chain != nil && chain.inFlight {
@@ -268,11 +271,33 @@ func (m *Manager) runMemberShimTakeover(rgID int, chain *memberShimTakeover) {
 	// owner's fence twice.
 	reserving := true
 	admit := func() error {
-		if m.memberShimTakeovers[rgID] != chain || m.operatorEpoch[rgID] != chain.opEpoch {
+		if m.stopped || m.memberShimTakeovers[rgID] != chain || m.operatorEpoch[rgID] != chain.opEpoch {
 			return errMemberShimTakeoverStale
+		}
+		rg := m.groups[rgID]
+		if rg == nil {
+			return errMemberShimTakeoverStale
+		}
+		if rg.ManualFailover || rg.forcedSecondary || m.kernelUpgradeHold {
+			return errors.New("member-shim takeover refused: this node holds an operator or upgrade hold (#19140)")
+		}
+		if m.memberShimDebtLocked(rgID) {
+			return errors.New("member-shim takeover refused: this node carries member-shim debt of its own (#19140)")
+		}
+		if rg.Weight <= armFloorWeight {
+			return errors.New("member-shim takeover refused: this node is at or below the arm floor (#19140)")
 		}
 		if reserving {
 			reserving = false
+			if rg.State != StateSecondary {
+				return fmt.Errorf("member-shim takeover refused: this node is %s, not secondary (#19140)", rg.State)
+			}
+			if _, aborted := m.abortedPeerTransferReqID[rgID]; aborted {
+				return errors.New("member-shim takeover refused: an aborted transfer is pending (#19140)")
+			}
+			if pg, ok := m.peerGroups[rgID]; !m.peerAlive || !ok || pg.State != StatePrimary {
+				return errors.New("member-shim takeover refused: the peer is not primary (#19140)")
+			}
 			if !m.peerCarriesMemberShimDebtLocked(rgID) {
 				return errMemberShimOwnerRecovered
 			}
@@ -283,8 +308,8 @@ func (m *Manager) runMemberShimTakeover(rgID int, chain *memberShimTakeover) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.memberShimTakeovers[rgID] != chain {
-		return // cancelled while in flight
+	if m.stopped || m.memberShimTakeovers[rgID] != chain {
+		return // manager stopped or cancelled while in flight
 	}
 	chain.inFlight = false
 	if err == nil {
@@ -297,7 +322,8 @@ func (m *Manager) runMemberShimTakeover(rgID int, chain *memberShimTakeover) {
 		return
 	}
 	chain.lastErr = err.Error()
-	if errors.Is(err, errMemberShimTakeoverStale) || errors.Is(err, errMemberShimOwnerRecovered) {
+	if errors.Is(err, errMemberShimTakeoverStale) || errors.Is(err, errMemberShimOwnerRecovered) ||
+		m.operatorEpoch[rgID] != chain.opEpoch {
 		delete(m.memberShimTakeovers, rgID)
 		slog.Info("cluster: member-shim takeover abandoned (#19140)", "rg", rgID, "err", err)
 		return

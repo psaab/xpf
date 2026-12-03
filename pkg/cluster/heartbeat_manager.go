@@ -1543,6 +1543,7 @@ func (m *Manager) clearPeerIncarnationAuthorityLocked(reason string) {
 			// must be able to take over (cleared BEFORE the weight restore
 			// so debtDerivedWeightLocked recomputes the real weight).
 			rg.forcedSecondary = false
+			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.manualFailoverRestoreWeightLocked(rg)
 		}

@@ -3,6 +3,7 @@ package cluster
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -301,14 +302,22 @@ func TestRequesterReadinessGatesTheTakeover19140(t *testing.T) {
 	t.Run("lapse-after-ack", func(t *testing.T) {
 		fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
 		p := newShimPair19140(t, false)
+		// #19110: a shim-less RETH member makes the owner not takeover-ready
+		// too. An aborted transfer must still restore it immediately rather
+		// than stranding it in StateSecondaryHold behind the 2-minute cold-boot
+		// readiness gate.
+		p.a.SetRGReady(1, false, []string{"missing data-member shim"})
 		p.ab.inFlight = func(int) {
 			p.b.SetRGReady(1, false, []string{"userspace data interface ge-7-0-2 has no XDP shim attached (not-attached)"})
 		}
 		chargeMemberShim19140(p.a, true)
 		_, dual := p.rounds(20)
 		if !p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) || dual != 0 || p.ab.attempts != 1 || p.ab.commits != 0 {
-			t.Fatalf("a=%v b=%v dual=%d requests=%d commits=%d: a lapse after the ack must abort and restore the owner",
+			t.Fatalf("a=%v b=%v dual=%d requests=%d commits=%d: a lapse after the ack must abort and immediately restore the unready owner",
 				p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1), dual, p.ab.attempts, p.ab.commits)
+		}
+		if st := p.a.GroupState(1).State; st != StatePrimary {
+			t.Fatalf("owner state = %s, want primary (must not be stranded in secondary-hold)", st)
 		}
 	})
 }
@@ -349,11 +358,16 @@ func TestOwnerRecoversBeforeTheRequest19140(t *testing.T) {
 func TestMemberShimTakeoverBacksOff19140(t *testing.T) {
 	fastShim19140(t, time.Millisecond, 400*time.Millisecond, 400*time.Millisecond)
 	p := newShimPair19140(t, false)
+	// #19110: realistic unready owner whose member lost its shim.
+	p.a.SetRGReady(1, false, []string{"missing data-member shim"})
 	p.ab.fence = func(int, bool) error { return errors.New("rg_active=false refused by the helper") }
 	chargeMemberShim19140(p.a, true)
 	p.roundsFor(100 * time.Millisecond)
 	if p.ab.attempts != 1 {
 		t.Fatalf("requests=%d in the first 100 ms, want exactly 1", p.ab.attempts)
+	}
+	if !p.a.IsLocalPrimary(1) {
+		t.Fatalf("owner state = %s after failed fence abort, want primary immediately", p.a.GroupState(1).State)
 	}
 	p.b.SetRGReady(1, false, []string{"flap"})
 	p.rounds(2)
@@ -367,7 +381,7 @@ func TestMemberShimTakeoverBacksOff19140(t *testing.T) {
 		t.Fatalf("requests=%d after the backoff, want 2", p.ab.attempts)
 	}
 	if !p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) {
-		t.Fatalf("a=%v b=%v: refused requests must leave the owner in place", p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1))
+		t.Fatalf("a=%v b=%v: refused requests must leave the unready owner restored in place", p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1))
 	}
 }
 
@@ -446,4 +460,352 @@ func TestMemberShimDebtMovesNoWeight19140(t *testing.T) {
 	if got := rgWeight9842(t, m, 1).Weight; got != 155 {
 		t.Fatalf("member-shim + 100 interface debt: weight = %d, want 155", got)
 	}
+}
+
+// launchOne19140 drives heartbeats until the requester has queued one attempt
+// (without running it yet), returning once len(p.ab.pending) == 1.
+func (p *shimPair19140) launchOne() {
+	p.t.Helper()
+	for range 20 {
+		p.exchange()
+		if len(p.ab.pending) > 0 {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	p.t.Fatalf("setup: requester launched %d attempts, want 1", len(p.ab.pending))
+}
+
+// Finding 1: an incumbent primary that is not takeover-ready (real #19110
+// missing-shim posture) and demoted solely for an outbound transfer must
+// immediately resume StatePrimary on BOTH AbortRemoteTransferOut AND lease
+// expiry, while a non-incumbent secondary or an RG already taken over by the
+// peer must NOT bypass the readiness gate.
+func TestAbortedTransferRestoresUnreadyIncumbentPrimary19140(t *testing.T) {
+	t.Run("lease-expiry-restores-unready-incumbent", func(t *testing.T) {
+		for _, mode := range modes19140() {
+			t.Run(mode.name, func(t *testing.T) {
+				fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+				p := newShimPair19140(t, mode.preempt)
+				p.a.SetRGReady(1, false, []string{"missing data-member shim"})
+				p.ab.lostAbort = true
+				p.ab.inFlight = func(int) {
+					p.b.SetRGReady(1, false, []string{"requester lapsed"})
+				}
+				chargeMemberShim19140(p.a, true)
+				p.rounds(5)
+				if p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) {
+					t.Fatalf("setup: expected a held on lease and b secondary after lost abort; a=%v b=%v",
+						p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1))
+				}
+				// Expire the owner's remote transfer-out lease and run election via heartbeat.
+				p.a.mu.Lock()
+				p.a.remoteTransferOutLeaseUntil[1] = time.Now().Add(-time.Second)
+				p.a.mu.Unlock()
+				p.a.handlePeerHeartbeat(p.b.buildHeartbeat())
+				if !p.a.IsLocalPrimary(1) {
+					t.Fatalf("owner state = %s after lease expiry, want primary immediately (must not strand 2m in secondary-hold)",
+						p.a.GroupState(1).State)
+				}
+				if !p.a.GroupState(1).DegradedPromoted {
+					t.Fatal("restored unready incumbent must surface DegradedPromoted")
+				}
+			})
+		}
+	})
+
+	t.Run("peer-already-primary-does-not-bypass-readiness", func(t *testing.T) {
+		p := newShimPair19140(t, true) // preempt, a pri 200 > b pri 100
+		p.a.SetRGReady(1, false, []string{"missing data-member shim"})
+		if _, err := p.a.ManualFailover(1); err != nil {
+			t.Fatalf("ManualFailover: %v", err)
+		}
+		p.a.ArmRemoteTransferOutLease([]int{1}, 77)
+		// Simulate peer already claiming primary before a stale abort arrives.
+		p.a.mu.Lock()
+		pg := p.a.peerGroups[1]
+		pg.State = StatePrimary
+		p.a.peerGroups[1] = pg
+		p.a.mu.Unlock()
+		if err := p.a.AbortRemoteTransferOut(1, 77); err != nil {
+			t.Fatalf("AbortRemoteTransferOut: %v", err)
+		}
+		if p.a.IsLocalPrimary(1) {
+			t.Fatal("unready node bypassed readiness gate to preempt an already-primary peer")
+		}
+	})
+
+	t.Run("non-incumbent-ownerless-abort-does-not-bypass-readiness", func(t *testing.T) {
+		a, b := memberShimPair19140(t, false, 200, 100)
+		// Leave a unready in StateSecondary (never promoted), peer secondary too.
+		a.SetRGReady(1, false, []string{"cold boot unready"})
+		a.handlePeerHeartbeat(b.buildHeartbeat())
+		if a.IsLocalPrimary(1) {
+			t.Fatal("setup: unready cold-boot node should stay secondary")
+		}
+		if _, err := a.ManualFailoverOwnerless(1, 88); err != nil {
+			t.Fatalf("ManualFailoverOwnerless: %v", err)
+		}
+		a.ArmRemoteTransferOutLease([]int{1}, 88)
+		if err := a.AbortRemoteTransferOut(1, 88); err != nil {
+			t.Fatalf("AbortRemoteTransferOut: %v", err)
+		}
+		if a.IsLocalPrimary(1) {
+			t.Fatal("non-incumbent unready node bypassed readiness gate after ownerless abort")
+		}
+	})
+}
+
+// Finding 2: Manager.Stop() and ResignForPlannedShutdown() fence member-shim
+// takeovers against late heartbeats, in-flight attempts, and post-Stop
+// elections/history writes (tested under -race).
+func TestMemberShimTakeoverFencedAgainstStopAndShutdown19140(t *testing.T) {
+	t.Run("stop-blocks-late-heartbeat", func(t *testing.T) {
+		fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+		p := newShimPair19140(t, false)
+		chargeMemberShim19140(p.a, true)
+		p.b.Stop()
+		histBefore := len(p.b.history.Events(EventRG))
+		for range 10 {
+			p.b.handlePeerHeartbeat(p.frameFromA())
+			time.Sleep(2 * time.Millisecond)
+		}
+		p.b.mu.RLock()
+		chains := len(p.b.memberShimTakeovers)
+		p.b.mu.RUnlock()
+		if chains != 0 || len(p.ab.pending) != 0 || p.ab.attempts != 0 {
+			t.Fatalf("stopped manager started takeover work: chains=%d pending=%d attempts=%d",
+				chains, len(p.ab.pending), p.ab.attempts)
+		}
+		if got := len(p.b.history.Events(EventRG)); got != histBefore {
+			t.Fatalf("stopped manager recorded %d new RG history events, want 0", got-histBefore)
+		}
+	})
+
+	t.Run("stop-fences-inflight-attempt-race", func(t *testing.T) {
+		fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+		p := newShimPair19140(t, false)
+		p.a.SetRGReady(1, false, []string{"missing data-member shim"})
+		inFlight := make(chan struct{})
+		release := make(chan struct{})
+		p.ab.inFlight = func(int) {
+			close(inFlight)
+			<-release
+		}
+		var wg sync.WaitGroup
+		p.b.mu.Lock()
+		p.b.memberShimTakeoverLaunchFn = func(fn func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fn()
+			}()
+		}
+		p.b.mu.Unlock()
+		chargeMemberShim19140(p.a, true)
+		for range 30 {
+			p.exchange()
+			select {
+			case <-inFlight:
+				goto stopped
+			default:
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatal("setup: in-flight attempt did not reach barrier")
+	stopped:
+		// Drain any prior events on b, then Stop b while attempt is parked after owner ack.
+		for len(p.b.Events()) > 0 {
+			<-p.b.Events()
+		}
+		p.b.Stop()
+		histAtStop := len(p.b.history.Events(EventRG))
+		close(release)
+		wg.Wait()
+		if p.ab.commits != 0 || p.b.IsLocalPrimary(1) {
+			t.Fatalf("stopped requester committed takeover: commits=%d b_primary=%v",
+				p.ab.commits, p.b.IsLocalPrimary(1))
+		}
+		if !p.a.IsLocalPrimary(1) {
+			t.Fatalf("owner state = %s after stopped requester aborted, want primary", p.a.GroupState(1).State)
+		}
+		if got := len(p.b.Events()); got != 0 {
+			t.Fatalf("stopped manager emitted %d cluster events after Stop(), want 0", got)
+		}
+		if got := len(p.b.history.Events(EventRG)); got != histAtStop {
+			t.Fatalf("stopped manager recorded %d new RG history events after Stop(), want 0", got-histAtStop)
+		}
+	})
+
+	t.Run("planned-shutdown-resign-cancels-and-fences", func(t *testing.T) {
+		fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+		p := newShimPair19140(t, false)
+		p.a.SetRGReady(1, false, []string{"missing data-member shim"})
+		p.ab.inFlight = func(int) {
+			p.b.ResignForPlannedShutdown()
+		}
+		chargeMemberShim19140(p.a, true)
+		p.launchOne()
+		p.runPending()
+		if p.ab.commits != 0 || p.b.IsLocalPrimary(1) {
+			t.Fatalf("resigning requester committed takeover: commits=%d b_primary=%v",
+				p.ab.commits, p.b.IsLocalPrimary(1))
+		}
+		if !p.a.IsLocalPrimary(1) {
+			t.Fatalf("owner state = %s after resigning requester aborted, want primary", p.a.GroupState(1).State)
+		}
+		p.rounds(15)
+		if p.ab.attempts != 1 || p.b.IsLocalPrimary(1) {
+			t.Fatalf("resigned requester launched new attempts: attempts=%d b_primary=%v",
+				p.ab.attempts, p.b.IsLocalPrimary(1))
+		}
+	})
+}
+
+// Finding 3: requester eligibility TOCTOU in admit(), eager cancellation on
+// operator actions / kernel-upgrade hold / peer loss / peer restart.
+func TestMemberShimTakeoverEligibilityTOCTOU19140(t *testing.T) {
+	t.Run("holds-block-and-abort-before-reservation", func(t *testing.T) {
+		holds := []struct {
+			name  string
+			apply func(b *Manager)
+		}{
+			{"manual-failover", func(b *Manager) {
+				b.mu.Lock()
+				b.groups[1].ManualFailover = true
+				b.mu.Unlock()
+			}},
+			{"forced-secondary", func(b *Manager) {
+				b.mu.Lock()
+				b.groups[1].forcedSecondary = true
+				b.mu.Unlock()
+			}},
+			{"kernel-upgrade-hold", func(b *Manager) {
+				b.SetKernelUpgradeHold(KernelUpgradeHoldCandidate)
+			}},
+		}
+		for _, tc := range holds {
+			t.Run(tc.name+"/steady-blocked", func(t *testing.T) {
+				fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+				p := newShimPair19140(t, false)
+				tc.apply(p.b)
+				chargeMemberShim19140(p.a, true)
+				p.rounds(15)
+				if !p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) || p.ab.attempts != 0 {
+					t.Fatalf("a=%v b=%v attempts=%d: hold must block takeover requests",
+						p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1), p.ab.attempts)
+				}
+			})
+			t.Run(tc.name+"/abort-before-reservation", func(t *testing.T) {
+				fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+				p := newShimPair19140(t, false)
+				chargeMemberShim19140(p.a, true)
+				p.launchOne()
+				tc.apply(p.b)
+				p.runPending()
+				if !p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) || p.ab.attempts != 0 {
+					t.Fatalf("a=%v b=%v attempts=%d: hold armed before reservation must abort with zero sends",
+						p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1), p.ab.attempts)
+				}
+			})
+		}
+	})
+
+	t.Run("debt-acquired-after-ack-aborts-commit", func(t *testing.T) {
+		debts := []struct {
+			name  string
+			apply func(b *Manager)
+		}{
+			{"dataplane-arm", func(b *Manager) {
+				b.SetMonitorWeight(1, DataplaneArmMonitorIface, true, DataplaneArmMonitorCost)
+			}},
+			{"member-shim", func(b *Manager) {
+				chargeMemberShim19140(b, true)
+			}},
+		}
+		for _, tc := range debts {
+			t.Run(tc.name, func(t *testing.T) {
+				fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+				p := newShimPair19140(t, false)
+				p.a.SetRGReady(1, false, []string{"missing data-member shim"})
+				p.ab.inFlight = func(int) {
+					tc.apply(p.b)
+				}
+				chargeMemberShim19140(p.a, true)
+				_, dual := p.rounds(10)
+				if !p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) || dual != 0 || p.ab.attempts != 1 || p.ab.commits != 0 {
+					t.Fatalf("a=%v b=%v dual=%d attempts=%d commits=%d: debt acquired before commit must abort and restore unready owner",
+						p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1), dual, p.ab.attempts, p.ab.commits)
+				}
+			})
+		}
+	})
+
+	t.Run("operator-epoch-bump-refuses-inflight", func(t *testing.T) {
+		t.Run("before-reservation", func(t *testing.T) {
+			fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+			p := newShimPair19140(t, false)
+			chargeMemberShim19140(p.a, true)
+			p.launchOne()
+			if err := p.b.ResetFailover(1); err != nil {
+				t.Fatalf("ResetFailover: %v", err)
+			}
+			p.runPending()
+			if !p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) || p.ab.attempts != 0 {
+				t.Fatalf("a=%v b=%v attempts=%d: ResetFailover must cancel pending chain before reservation",
+					p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1), p.ab.attempts)
+			}
+		})
+		t.Run("after-ack-before-commit", func(t *testing.T) {
+			fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+			p := newShimPair19140(t, false)
+			p.a.SetRGReady(1, false, []string{"missing data-member shim"})
+			p.ab.inFlight = func(int) {
+				_ = p.b.ResetFailover(1)
+			}
+			chargeMemberShim19140(p.a, true)
+			p.launchOne()
+			p.runPending()
+			if !p.a.IsLocalPrimary(1) || p.b.IsLocalPrimary(1) || p.ab.commits != 0 {
+				t.Fatalf("a=%v b=%v commits=%d: operator epoch bump in flight must abort commit and restore owner",
+					p.a.IsLocalPrimary(1), p.b.IsLocalPrimary(1), p.ab.commits)
+			}
+		})
+	})
+
+	t.Run("peer-loss-and-restart-cancel-chain", func(t *testing.T) {
+		t.Run("peer-loss", func(t *testing.T) {
+			fastShim19140(t, time.Hour, time.Hour, time.Hour)
+			p := newShimPair19140(t, false)
+			chargeMemberShim19140(p.a, true)
+			p.exchange()
+			p.b.mu.RLock()
+			_, armed := p.b.memberShimTakeovers[1]
+			p.b.mu.RUnlock()
+			if !armed {
+				t.Fatal("setup: chain should be armed")
+			}
+			p.b.handlePeerTimeout()
+			p.b.mu.RLock()
+			_, stillArmed := p.b.memberShimTakeovers[1]
+			p.b.mu.RUnlock()
+			if stillArmed {
+				t.Fatal("peer loss must cancel member-shim takeover chain")
+			}
+		})
+		t.Run("peer-restart", func(t *testing.T) {
+			fastShim19140(t, time.Millisecond, time.Hour, time.Hour)
+			p := newShimPair19140(t, false)
+			chargeMemberShim19140(p.a, true)
+			p.launchOne()
+			// Simulate peer restart with a brand-new heartbeat session.
+			pkt := p.frameFromA()
+			pkt.HeartbeatSession = p.a.LocalProcessToken() + 999
+			p.b.handlePeerHeartbeat(pkt)
+			p.runPending()
+			if p.ab.attempts != 0 {
+				t.Fatalf("peer restart did not cancel launched attempt: attempts=%d", p.ab.attempts)
+			}
+		})
+	})
 }

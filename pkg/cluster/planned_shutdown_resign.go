@@ -91,6 +91,10 @@ func (m *Manager) ResignForPlannedShutdown() int {
 			"the peer cannot hear it and will take over only on heartbeat loss")
 		return 0
 	}
+	// #19140/#19108: a node resigning for planned shutdown must cancel any
+	// pending or in-flight peer-driven takeover chains immediately so it never
+	// requests or commits ownership while handing RGs away.
+	m.cancelAllMemberShimTakeoversLocked("planned shutdown")
 	if !m.peerAlive {
 		m.mu.Unlock()
 		slog.Info("cluster: planned shutdown with no live peer; keeping redundancy-group ownership " +
