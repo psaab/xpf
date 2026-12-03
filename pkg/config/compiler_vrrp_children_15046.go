@@ -177,19 +177,29 @@ func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]b
 		// Skip this property's value span. The v6 node is a superset of
 		// the v4 leaf set, so one lookup covers both group spellings.
 		if child := vrrpGroupSchemaNode(true).children[tok]; child != nil {
-			i += child.args
-			// A multi-value leaf (`virtual-address` /
-			// `virtual-inet6-address`, args=1, multi) packs either a
-			// bracketed list (`[ A B ]`) or a bare multi-value run
-			// (`A B`) into Keys (#15050, #19198). Skip every bracketed
-			// value token and every bare trailing VIP literal so the
-			// second address is not misread as a group-level property,
-			// while unknown statements (`zzbogus`) and sibling keywords
-			// (`priority`, `track`, `apply-groups`) stop the run and
-			// remain judged by this loop.
-			if child.multi {
-				for i+1 < len(keys) && (vg.KeyBracketed(i+1) || isPackedVRRPMultiValue19198(tok, keys[i+1], child)) {
+			// A multi-value VIP leaf (`virtual-address` /
+			// `virtual-inet6-address`, args=1, multi, ValueCIDR) packs
+			// either a bracketed list (`[ A B ]`) or a bare multi-value
+			// run (`A B`) into Keys (#15050, #19198). Validate position
+			// 1..N symmetrically rather than skipping `child.args`
+			// blindly before the loop: otherwise an invalid/unknown or
+			// wrong-family token in position 1 followed by a valid VIP
+			// (`virtual-address zzbogus 10.0.61.3/24;`) would slip past
+			// strict compile. Unknown statements (`zzbogus`), invalid
+			// CIDRs (`10.0.61.3/33`), wrong-family tokens on inet6
+			// groups, and sibling keywords (`priority`, `track`,
+			// `apply-groups`) stop the run and remain judged by this
+			// loop.
+			if child.multi && child.valueType == ValueCIDR {
+				for i+1 < len(keys) && (vg.KeyBracketed(i+1) || isPackedVRRPMultiValue19198(vg.Name(), tok, keys[i+1], child)) {
 					i++
+				}
+			} else {
+				i += child.args
+				if child.multi {
+					for i+1 < len(keys) && vg.KeyBracketed(i+1) {
+						i++
+					}
 				}
 			}
 			// Container properties pack a nested keyword run
@@ -235,16 +245,17 @@ func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]b
 	return nil
 }
 
-// isPackedVRRPMultiValue19198 reports whether tok is a bare continuation
-// value for a Keys-packed multi-value VRRP leaf (`virtual-address` or
+// isPackedVRRPMultiValue19198 reports whether tok is a bare value token for
+// a Keys-packed multi-value VRRP leaf (`virtual-address` or
 // `virtual-inet6-address`, both args=1, multi=true, valueType=ValueCIDR).
 // ParseVRRPVIP (the repo-wide VIP parse, #17150) recognizes every IPv4/IPv6
 // CIDR or bare IP literal (#16558) while refusing unknown statements
-// (`zzbogus`) and sibling keywords (`priority`, `track`, `apply-groups`), so
-// strict unknown-statement rejection (#15046) stays intact. For the v6-only
-// `virtual-inet6-address` leaf, IPv4 tokens are rejected fail-closed even on
-// dual-stack units.
-func isPackedVRRPMultiValue19198(leafName, tok string, child *schemaNode) bool {
+// (`zzbogus`), invalid CIDRs (`10.0.61.3/33`), and sibling keywords
+// (`priority`, `track`, `apply-groups`), so strict unknown-statement
+// rejection (#15046) stays intact across positions 1..N. For v6-only
+// contexts (`vrrp-inet6-group` or `virtual-inet6-address`), IPv4 tokens are
+// rejected fail-closed even on dual-stack units.
+func isPackedVRRPMultiValue19198(groupName, leafName, tok string, child *schemaNode) bool {
 	if child == nil || !child.multi || child.valueType != ValueCIDR {
 		return false
 	}
@@ -252,7 +263,7 @@ func isPackedVRRPMultiValue19198(leafName, tok string, child *schemaNode) bool {
 	if !ok {
 		return false
 	}
-	if leafName == "virtual-inet6-address" && !p.Addr().Is6() {
+	if (groupName == "vrrp-inet6-group" || leafName == "virtual-inet6-address") && !p.Addr().Is6() {
 		return false
 	}
 	return true
