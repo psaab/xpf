@@ -1109,6 +1109,8 @@ xpf-userspace-dp	afxdp::mirror::tests::missing_destination_binding_drop_counter
 xpf-userspace-dp	afxdp::mirror::tests::out_of_frame_drops_increment_counter
 xpf-userspace-dp	afxdp::neighbor_dispatch::ipsec_selector_fence_10683_tests::retry_pending_neighbor_rechecks_selector_after_nat_10683
 xpf-userspace-dp	afxdp::neighbor_dispatch::mirror_tests::retry_pending_neighbor_mirrors_original_frame_before_rewrite
+xpf-userspace-dp	afxdp::neighbor_dispatch::retry_nat_fence_13527_tests::retry_flowless_fragment_snat_controls_19146
+xpf-userspace-dp	afxdp::neighbor_dispatch::retry_nat_fence_13527_tests::retry_flowless_fragment_snat_failures_record_source_nat_failure_19146
 xpf-userspace-dp	afxdp::neighbor_dispatch::retry_nat_fence_13527_tests::retry_flowless_nat_populates_decision_before_ipsec_fence_13527
 xpf-userspace-dp	afxdp::neighbor_dispatch::retry_nat_fence_13527_tests::retry_pending_neighbor_segments_oversized_tcp_13527
 xpf-userspace-dp	afxdp::neighbor_dispatch::retry_nat_fence_13527_tests::retry_segmented_fragment_overlap_admission_commits_14661

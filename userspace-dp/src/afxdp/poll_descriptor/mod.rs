@@ -45,7 +45,7 @@ pub(in crate::afxdp) mod frag_assoc;
 mod hit_policy;
 mod host_inbound_policy;
 mod nat64_icmp_error;
-mod nat_exception;
+pub(in crate::afxdp) mod nat_exception;
 pub(in crate::afxdp) use nat_exception::source_nat_decision_for_flow;
 mod transit_policy;
 mod prerouting_dnat;
