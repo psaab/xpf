@@ -1084,6 +1084,58 @@ for d in r3:sig19092r3 r3p:sig19092r3p; do
 done
 if grep -q '"Test":"TestZNeverRuns"' "$SG/r3.json"; then bad "#19092 R3 (sig19092r3): TestZNeverRuns reported"; else ok "#19092 R3 (sig19092r3): TestZNeverRuns never reported"; fi
 if grep -q '"Test":"TestZNeverRuns"' "$SG/r3p.json"; then bad "#19092 R3 (sig19092r3p): TestZNeverRuns reported"; else ok "#19092 R3 (sig19092r3p): TestZNeverRuns never reported"; fi
+
+# #19092 fold: Go 1.24+ === NAME TestFAIL, === ATTR, and bare === NAME resets
+# in -v text mode; plus empty .Output: "" events mid-fragment and before EOF
+# in go-test-json.sh.
+stub r2name '=== RUN   TestA\n=== NAME  TestFAIL\nsignal: killed\nFAIL\tfake/r2name\t0.012s\n'
+out=$(bash "$here/go-test-json.sh" "" "$SG/r2name" ./... 2>&1); rc=$?
+check "#19092 R2 (=== NAME TestFAIL): ordinary FAIL (exit 1)" "$rc" "1"
+case "$out" in
+*"SIGNAL-AMBIGUOUS"*) bad "#19092 R2 (=== NAME TestFAIL): misread as summary: $out";;
+*"go-test TRUNCATED: fake/r2name: output ended with \"signal: killed\""*) ok "#19092 R2 (=== NAME TestFAIL): named TRUNCATED";;
+*) bad "#19092 R2 (=== NAME TestFAIL): expected TRUNCATED, got: $out";;
+esac
+
+stub r2attr '=== RUN   TestA\n=== ATTR  TestA k=PASS\nsignal: killed\nFAIL\tfake/r2attr\t0.012s\n'
+out=$(bash "$here/go-test-json.sh" "" "$SG/r2attr" ./... 2>&1); rc=$?
+check "#19092 R2 (=== ATTR ... PASS): ordinary FAIL (exit 1)" "$rc" "1"
+case "$out" in
+*"SIGNAL-AMBIGUOUS"*) bad "#19092 R2 (=== ATTR ... PASS): misread as summary: $out";;
+*"go-test TRUNCATED: fake/r2attr: output ended with \"signal: killed\""*) ok "#19092 R2 (=== ATTR ... PASS): named TRUNCATED";;
+*) bad "#19092 R2 (=== ATTR ... PASS): expected TRUNCATED, got: $out";;
+esac
+
+stub r2barename 'FAIL\n=== NAME  \nsignal: killed\nFAIL\tfake/r2barename\t0.012s\n'
+out=$(bash "$here/go-test-json.sh" "" "$SG/r2barename" ./... 2>&1); rc=$?
+check "#19092 R2 (bare === NAME reset): ordinary FAIL (exit 1)" "$rc" "1"
+case "$out" in
+*"TRUNCATED"*) bad "#19092 R2 (bare === NAME reset): cleared after_summary and produced false TRUNCATED: $out";;
+*"go-test SIGNAL-AMBIGUOUS: fake/r2barename:"*) ok "#19092 R2 (bare === NAME reset): preserved after_summary -> SIGNAL-AMBIGUOUS";;
+*) bad "#19092 R2 (bare === NAME reset): expected SIGNAL-AMBIGUOUS, got: $out";;
+esac
+
+cat > "$SG/jemptyfrag" <<'EOT'
+#!/usr/bin/env bash
+cat <<'JSON'
+{"Action":"output","Package":"fake/emptyfrag","Output":"working...PASS"}
+{"Action":"output","Package":"fake/emptyfrag","Output":""}
+{"Action":"output","Package":"fake/emptyfrag","Output":"signal: killed\n"}
+{"Action":"output","Package":"fake/emptyfrag","Output":"FAIL\tfake/emptyfrag\t0.012s\n"}
+{"Action":"output","Package":"fake/emptyfrag","Output":""}
+JSON
+exit 1
+EOT
+chmod +x "$SG/jemptyfrag"
+jf="$SG/emptyfrag.json"; : > "$jf"
+out=$(bash "$here/go-test-json.sh" "$jf" "$SG/jemptyfrag" ./... 2>&1); rc=$?
+check "#19092 R3 (empty .Output mid-fragment & EOF): ordinary FAIL (exit 1)" "$rc" "1"
+case "$out" in
+*"SIGNAL-AMBIGUOUS"*) bad "#19092 R3 (empty .Output): prematurely flushed partial PASS into SIGNAL-AMBIGUOUS: $out";;
+*"jq failed"*) bad "#19092 R3 (empty .Output): null buffer crashed jq at _eof: $out";;
+*"go-test TRUNCATED: fake/emptyfrag: output ended with \"signal: killed\""*) ok "#19092 R3 (empty .Output): no premature flush and clean EOF -> TRUNCATED";;
+*) bad "#19092 R3 (empty .Output): expected TRUNCATED, got: $out";;
+esac
 rm -rf "$SG"
 
 printf '\ngo-test-json-selftest: passed=%d failed=%d\n' "$pass" "$fail"

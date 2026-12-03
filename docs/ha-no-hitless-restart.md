@@ -19,14 +19,16 @@ priorities:
 - Reduced split-brain risk when a node loses control-plane health.
 - Clear operational behavior: HA node unhealthy means stop forwarding.
 
-Current code intentionally preserves dataplane state on daemon shutdown:
+At the time of Sprint #68 (the original eBPF dataplane), daemon shutdown
+intentionally preserved dataplane state:
 
-- `pkg/daemon/daemon.go` keeps control-plane state and calls non-destructive
+- `pkg/daemon/daemon.go` kept control-plane state and called non-destructive
   dataplane close (the runtime dataplane's `Close()`).
-- `pkg/dataplane/loader.go` `Close()` keeps pinned links/maps active for reuse.
+- `pkg/dataplane/loader.go` `Close()` kept pinned links/maps active for reuse.
 
-That is desirable for standalone hitless restart, but risky as the default in
-HA.
+That was desirable for standalone hitless restart, but risky as the default in
+HA. (See the userspace-dataplane note below for what `Close()` preserves since
+#1476.)
 
 ## Implemented behavior
 
@@ -63,8 +65,8 @@ shutdown:
   forwarding on that node.
 - Peer failover converges without prolonged dual-active forwarding.
 - Standalone mode continues to preserve pinned BPF state via `rt.Close()` on
-  shutdown (while `Close()` still stops the userspace helper and closes kernel
-  transit).
+  shutdown (while `Close()` still stops the userspace helper, and standalone
+  shutdown still closes kernel transit before `Close()`).
 
 ## Standalone <-> cluster transitions require a restart (#5840)
 

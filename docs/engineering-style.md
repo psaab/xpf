@@ -1907,18 +1907,23 @@ they repeatedly bite:
     (so `test2json`'s 1,024-byte chunk splits never manufacture a fake line
     break, #19092 R3) and preserves test-vs-package scope (test-scoped `PASS`
     lines never look like `testing.M`'s package summary). A `=== RUN`/`CONT`/
-    `PAUSE` heading clears any prior summary state and is never treated as a
-    summary (`=== RUN   TestFAIL` followed by `signal: killed` stays
-    `TRUNCATED`, #19092 R2). When no prior summary-like `PASS`/`FAIL` line
-    occurred since the last test heading, the watcher prints `go-test
-    TRUNCATED: <pkg>: output ended with "signal: <name>" ...` (qualified as
-    an inference, not proof). When a summary-like `PASS`/`FAIL` line occurred
-    earlier without a subsequent test heading — including post-summary
-    TestMain cleanup logs such as `cleanup: signal: killed` or an intervening
-    `cleanup started` line (#19092 R1), `working...PASS` + `signal: killed`
-    (D3), or a non-verbose text run after a forwarded `PASS` or first `m.Run`
-    (where non-verbose text is byte-indistinguishable from a post-summary
-    cleanup log; `-v` and `-json` retain `TRUNCATED`) — the watcher prints
+    `PAUSE` or non-empty `=== NAME <test>` heading clears any prior summary
+    state, and no `=== ` testing framing line (`ATTR`, `ARTIFACTS`, bare
+    `=== NAME  `, etc.) is ever treated as a summary (`=== RUN   TestFAIL` or
+    `=== NAME  TestFAIL` followed by `signal: killed` stays `TRUNCATED`,
+    #19092 R2). When no prior summary-like `PASS`/`FAIL` line occurred since
+    the last test heading, the watcher prints `go-test TRUNCATED: <pkg>:
+    output ended with "signal: <name>" ...` (qualified as an inference, not
+    proof). When a summary-like `PASS`/`FAIL` line occurred earlier without a
+    subsequent test heading — including post-summary TestMain cleanup logs
+    such as `cleanup: signal: killed` or an intervening `cleanup started` line
+    (#19092 R1), `working...PASS` + `signal: killed` (D3), or a non-verbose
+    text run after a forwarded `PASS` or first `m.Run` (where non-verbose text
+    is byte-indistinguishable from a post-summary cleanup log; `-json` retains
+    `TRUNCATED` for both via test-vs-package scoping and headings, whereas `-v`
+    text mode retains `TRUNCATED` only when a test heading intervenes — e.g. a
+    second `m.Run()` or a later test, not a death inside the same test that
+    printed bare `PASS`) — the watcher prints
     `go-test SIGNAL-AMBIGUOUS: <pkg>: ...`, stating explicitly that text alone
     cannot decide whether the binary was killed by that signal (truncating
     later tests) or exited normally after printing that text. The status stays

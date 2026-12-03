@@ -132,7 +132,7 @@ func runSIGHUPChild19070(t *testing.T, name, env string) {
 }
 
 func judgeSIGHUPChild19070(name string, ctxErr, runErr error, out []byte) string {
-	if errors.Is(ctxErr, context.DeadlineExceeded) {
+	if runErr != nil && errors.Is(ctxErr, context.DeadlineExceeded) {
 		return fmt.Sprintf("the child exceeded its 2-minute bound (#19092)\n--- child output ---\n%s", out)
 	}
 	if ee, ok := runErr.(*exec.ExitError); ok {
@@ -151,12 +151,16 @@ func judgeSIGHUPChild19070(name string, ctxErr, runErr error, out []byte) string
 // deadline, judgeSIGHUPChild19070 must report that the child exceeded its
 // 2-minute bound rather than blaming a leaked SIGHUP.
 func TestSIGHUPChildTimeoutReportsBound19092(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sleep", "5")
 	out, runErr := cmd.CombinedOutput()
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("FIXTURE: expected DeadlineExceeded, got ctx.Err()=%v runErr=%v", ctx.Err(), runErr)
+	}
+	var ee *exec.ExitError
+	if !errors.As(runErr, &ee) {
+		t.Fatalf("FIXTURE: expected *exec.ExitError from killed sleep, got ctx.Err()=%v runErr=%v", ctx.Err(), runErr)
 	}
 	msg := judgeSIGHUPChild19070("TestHungChild", ctx.Err(), runErr, out)
 	if !strings.Contains(msg, "exceeded its 2-minute bound") {
@@ -164,6 +168,11 @@ func TestSIGHUPChildTimeoutReportsBound19092(t *testing.T) {
 	}
 	if strings.Contains(msg, "SIGHUP outlived the capture") {
 		t.Fatalf("deadline-killed child misattributed to leaked SIGHUP: %q", msg)
+	}
+	// Control: a zero-exit child whose context deadline raced with
+	// CombinedOutput returning must still pass rather than report a timeout.
+	if raceMsg := judgeSIGHUPChild19070("TestPassedAtDeadline", context.DeadlineExceeded, nil, []byte("--- PASS: TestPassedAtDeadline (0.01s)\n")); raceMsg != "" {
+		t.Fatalf("zero-exit child with DeadlineExceeded race failed: %q", raceMsg)
 	}
 	// Control: the same SIGKILL ExitError without a context deadline still
 	// reports the signal death as a leaked SIGHUP.

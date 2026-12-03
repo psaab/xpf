@@ -533,6 +533,35 @@ func TestRollbackRetrySlowFaultRemovalNamesRemoval19106(t *testing.T) {
 			}
 		})
 	}
+	t.Run("removal finishes before timeout still blames executor", func(t *testing.T) {
+		timeoutCh := make(chan time.Time, 1)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		msg := runRollbackPromotedRetryCell19089(t, func(block string, recovered <-chan struct{}) error {
+			if err := os.RemoveAll(block); err != nil {
+				return err
+			}
+			// Wait for storageRecovered() (closed strictly AFTER
+			// removeDone.Store(true)), then fire the timeout before the 1s
+			// retry timer fires.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-recovered
+				timeoutCh <- time.Now()
+			}()
+			return nil
+		}, timeoutCh)
+		if msg == "" {
+			t.Fatal("expected timeout failure message, got success")
+		}
+		if !strings.Contains(msg, "registered executor") {
+			t.Fatalf("timeout message = %q, want substring %q", msg, "registered executor")
+		}
+		if strings.Contains(msg, "clearing the closeout fault") {
+			t.Fatalf("timeout message misattributed completed removal to fault clearing: %q", msg)
+		}
+	})
 }
 
 func runRollbackPromotedRetryCell19089(
@@ -599,10 +628,11 @@ func runRollbackPromotedRetryCell19089(
 	select {
 	case <-promoted:
 	case <-timeoutCh:
-		// #19106: snapshot whether removal finished before timeout, close
-		// admission and cancel any pending confirm timer, release BOTH
-		// barriers, and join the removal goroutine BEFORE inspecting
-		// removeErr or blaming the executor.
+		// #19106: snapshot whether the first attempt finished and whether
+		// removal finished before timeout, close admission and cancel any
+		// pending confirm timer, release BOTH barriers, and join the removal
+		// goroutine BEFORE inspecting removeErr or blaming the executor.
+		ranFirstBeforeTimeout := runs.Load() >= 1
 		removedBeforeTimeout := removeDone.Load()
 		join.close()
 		s.CancelConfirmTimerForTesting()
@@ -612,7 +642,7 @@ func runRollbackPromotedRetryCell19089(
 		if err, _ := removeErr.Load().(string); err != "" {
 			return fmt.Sprintf("FIXTURE: clearing the closeout fault failed: %s", err)
 		}
-		if runs.Load() >= 1 && !removedBeforeTimeout {
+		if ranFirstBeforeTimeout && !removedBeforeTimeout {
 			return "FIXTURE: clearing the closeout fault did not finish before the timeout"
 		}
 		if runs.Load() >= 1 && !pendingAfterFirst.Load() {
