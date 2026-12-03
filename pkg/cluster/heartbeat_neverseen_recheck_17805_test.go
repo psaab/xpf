@@ -6,18 +6,21 @@ import (
 	"time"
 )
 
-// #17805: the Manager-owned never-seen clock consumed its only timer when
-// fresh sync proof arrived between the clock callback's outer freshness
-// check and handlePeerNeverSeen's inner (second) freshness check, then
-// expired. The helper suppressed absence confirmation on the true inner
-// verdict and returned, but nobody rearmed the clock: with no heartbeat
-// receiver and no further UpdateConfig, absence was never confirmed and
-// every non-preempt RG stayed secondary indefinitely.
+// #17805: the Manager-owned never-seen clock previously checked freshness
+// outside handlePeerNeverSeen, unlocked m.mu, and then called
+// handlePeerNeverSeen which checked freshness a second time; if fresh sync
+// proof suppressed the inner check, nobody rearmed the clock. #19181 collapsed
+// confirmNeverSeenIfDue into a single m.mu critical section calling
+// handlePeerNeverSeenLocked directly so the two-check window no longer exists,
+// and confirmNeverSeenIfDue still reschedules when handlePeerNeverSeenLocked
+// reports fresh-proof suppression.
 //
-// The scripted source below returns false for the outer query, true for
-// the helper query, then false thereafter. The counter is atomic because
-// peerSyncFreshLocked probes the source under m.mu while the test may
-// observe the query count from another goroutine.
+// The scripted source below returns true on the first probe (fresh proof
+// suppresses confirmation and must re-arm the clock) and false thereafter so
+// the rearmed clock confirms absence with no receiver and no further
+// UpdateConfig. The counter is atomic because peerSyncFreshLocked probes the
+// source under m.mu while the test may observe the query count from another
+// goroutine.
 
 // scriptedPeerSyncSource17805 returns scripted freshness verdicts: one
 // verdict per PeerRecentlyActiveWithinSilenceWindow probe, sticking at
@@ -41,16 +44,16 @@ func (s *scriptedPeerSyncSource17805) PeerRecentlyActiveWithinSilenceWindow() bo
 }
 
 // TestNoReceiverNeverSeenFreshProofBetweenChecksRearms17805 is the
-// RED-on-revert guard for #17805. A fresh sync proof that appears only
-// between the never-seen clock's outer freshness check and
-// handlePeerNeverSeen's recheck must suppress that one confirmation
-// attempt WITHOUT consuming the clock: once the proof goes stale, the
-// rearmed clock must still confirm absence — with no receiver ever
-// created and no further UpdateConfig re-apply.
+// RED-on-revert guard for #17805: fresh sync proof reported by
+// handlePeerNeverSeenLocked must suppress that confirmation attempt WITHOUT
+// consuming the clock, so once the proof goes stale the rearmed clock still
+// confirms absence — with no receiver ever created and no further UpdateConfig
+// re-apply.
 func TestNoReceiverNeverSeenFreshProofBetweenChecksRearms17805(t *testing.T) {
 	shortenNeverSeenGrace(t, 60*time.Millisecond)
-	src := &scriptedPeerSyncSource17805{script: []bool{false, true, false}}
+	src := &scriptedPeerSyncSource17805{script: []bool{true, false}}
 	m := NewManager(0, 1)
+	t.Cleanup(m.Stop)
 	m.setPeerSyncSourceForTesting(src)
 	cfg := makeConfig(makeRG(0, false, map[int]int{0: 200}))
 	cfg.ControlInterface = "em0"
@@ -65,7 +68,7 @@ func TestNoReceiverNeverSeenFreshProofBetweenChecksRearms17805(t *testing.T) {
 	m.SetRGReady(0, true, nil)
 
 	if !waitPeerConfirmedAbsent(t, m, 5*time.Second) {
-		t.Fatal("fresh proof between the two freshness checks consumed the never-seen clock: absence never confirmed")
+		t.Fatal("fresh proof suppression consumed the never-seen clock: absence never confirmed")
 	}
 	if peerEverSeen(m) {
 		t.Fatal("confirmed absence must not rewrite peer-ever-seen history")
@@ -74,6 +77,6 @@ func TestNoReceiverNeverSeenFreshProofBetweenChecksRearms17805(t *testing.T) {
 		t.Fatal("ready lone node did not promote after Manager-confirmed absence")
 	}
 	if got := src.calls.Load(); got < 2 {
-		t.Fatalf("scripted source queried %d times; the outer and helper freshness checks must both have run", got)
+		t.Fatalf("scripted source queried %d times; initial suppressed probe and recheck must both have run", got)
 	}
 }

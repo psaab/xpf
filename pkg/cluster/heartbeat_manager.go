@@ -947,8 +947,8 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 func (m *Manager) handlePeerTimeout() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.peerAlive {
-		return // already marked lost
+	if m.stopped || !m.peerAlive {
+		return // manager stopped or already marked lost
 	}
 	if suppress, reason := m.suppressPeerTimeoutForTransferCommitLocked(time.Now()); suppress {
 		slog.Debug("cluster: suppressing peer heartbeat timeout", "reason", reason)
@@ -1078,7 +1078,15 @@ func (m *Manager) handlePeerTimeout() {
 	// state and peer-aware election outcome stand; do not run the peer-loss
 	// election or the (disable-rg-only) fence tail.
 	if m.peerFencing == PeerFencingDisableRGConfirmed {
-		if !m.awaitPeerFenceLocked() {
+		proceed := m.awaitPeerFenceLocked()
+		// #19181: awaitPeerFenceLocked released m.mu across the bounded fence
+		// wait; Manager.Stop() may have run in that window and disarmed timers.
+		// Bail before runElection (which can re-arm rg.degradedTimer) or
+		// electSingleNode (which can promote, emit events, or persist grace).
+		if m.stopped {
+			return
+		}
+		if !proceed {
 			// #15211 (A22-01): the takeover is aborted — the peer is
 			// alive and never fenced — so restore the operator intent
 			// cleared above. Restoring State here corrects the
@@ -1124,6 +1132,9 @@ func (m *Manager) handlePeerTimeout() {
 			m.mu.Unlock()
 			err := fn()
 			m.mu.Lock()
+			if m.stopped {
+				return
+			}
 			if err != nil {
 				slog.Warn("cluster: fence: peer unreachable, relying on heartbeat-driven failover", "err", err)
 				m.history.Record(EventFence, -1, fmt.Sprintf("Fence failed: %v", err))
@@ -1157,6 +1168,10 @@ func (m *Manager) handlePeerNeverSeen() bool {
 	// boots (never seen, not alive) keep the absence-confirmation path
 	// below exactly as before (#4386/#11566).
 	m.mu.RLock()
+	if m.stopped {
+		m.mu.RUnlock()
+		return false
+	}
 	seenAlive := m.peerEverSeen && m.peerAlive
 	m.mu.RUnlock()
 	if seenAlive {
@@ -1166,8 +1181,22 @@ func (m *Manager) handlePeerNeverSeen() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.peerEverSeen || m.peerConfirmedAbsent {
-		return false // a heartbeat arrived or absence was already confirmed
+	return m.handlePeerNeverSeenLocked()
+}
+
+// handlePeerNeverSeenLocked executes cold-boot peer-absence confirmation under
+// m.mu. Both handlePeerNeverSeen (receiver/direct callers) and
+// confirmNeverSeenIfDue (Manager-owned never-seen timer callback) call this
+// helper; executing it inside confirmNeverSeenIfDue's single m.mu critical
+// section eliminates the unlock-then-reacquire window where Manager.Stop or
+// UpdateConfig could disarm the clock and return before absence confirmation,
+// election, event emission, or unkeyed-grace persistence ran (#19181).
+//
+// Caller must hold m.mu. Reports true when fresh session-sync proof suppressed
+// confirmation so the Manager-owned clock can schedule a recheck.
+func (m *Manager) handlePeerNeverSeenLocked() bool {
+	if m.stopped || m.peerEverSeen || m.peerConfirmedAbsent {
+		return false // manager stopped, a heartbeat arrived, or absence was already confirmed
 	}
 	if m.peerSyncFreshLocked() {
 		slog.Debug("cluster: suppressing never-seen peer confirmation while session-sync proof is fresh")
@@ -1241,39 +1270,33 @@ func (m *Manager) disarmNeverSeenClockLocked() {
 // confirmNeverSeenIfDue is the Manager-owned never-seen clock's callback.
 // It re-checks every arming condition under m.mu — the peer may have been
 // heard, the control link removed, or the manager stopped while the timer
-// was in flight — and while fresh session-sync proof says the peer is
-// active it reschedules the check instead of confirming absence (#11566:
-// the suppression has no fixed cap, matching the receiver path). Otherwise
-// it drives the same confirmation the receiver drives.
+// was in flight — and runs handlePeerNeverSeenLocked under that same m.mu
+// critical section so Manager.Stop() cannot return while confirmation is in
+// flight and a stopped or disarmed callback cannot elect late (#19181). While
+// fresh session-sync proof says the peer is active it reschedules the check
+// instead of confirming absence (#11566: the suppression has no fixed cap,
+// matching the receiver path).
 func (m *Manager) confirmNeverSeenIfDue(gen uint64) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if gen != m.neverSeenTimerGen || m.stopped || m.controlInterface == "" ||
 		m.peerEverSeen || m.peerConfirmedAbsent {
-		m.mu.Unlock()
 		return
 	}
 	// This callback is the live timer firing: clear the handle before any
-	// re-arm so armNeverSeenClockLocked can schedule the sync-proof recheck.
+	// re-arm so scheduleNeverSeenRecheckLocked can schedule the sync-proof
+	// retry if fresh proof suppresses confirmation.
 	m.neverSeenTimer = nil
-	if m.peerSyncFreshLocked() {
-		slog.Debug("cluster: suppressing never-seen peer confirmation while session-sync proof is fresh")
+	if m.handlePeerNeverSeenLocked() {
 		m.scheduleNeverSeenRecheckLocked(gen)
-		m.mu.Unlock()
 		return
 	}
 	m.neverSeenSince = time.Time{}
-	m.mu.Unlock()
-	if m.handlePeerNeverSeen() {
-		m.mu.Lock()
-		m.scheduleNeverSeenRecheckLocked(gen)
-		m.mu.Unlock()
-	}
 }
 
 // scheduleNeverSeenRecheckLocked schedules a fresh-proof retry if this timer
-// generation still owns the never-seen clock. The helper may report fresh
-// proof after the callback's own probe was stale; in that case, re-arm only
-// if no newer timer or disarm has taken ownership in the meantime.
+// generation still owns the never-seen clock and no newer timer, disarm,
+// peer heartbeat, or Manager.Stop has intervened.
 //
 // Caller must hold m.mu.
 func (m *Manager) scheduleNeverSeenRecheckLocked(gen uint64) {

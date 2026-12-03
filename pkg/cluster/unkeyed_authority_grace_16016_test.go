@@ -150,10 +150,10 @@ func TestElectionCallerCensus16016(t *testing.T) {
 			"updateConfig.electSingleNode": 1,
 		},
 		"heartbeat_manager.go": {
-			"handlePeerHeartbeat.runElection":     1,
-			"handlePeerTimeout.runElection":       1,
-			"handlePeerTimeout.electSingleNode":   1,
-			"handlePeerNeverSeen.electSingleNode": 1,
+			"handlePeerHeartbeat.runElection":           1,
+			"handlePeerTimeout.runElection":             1,
+			"handlePeerTimeout.electSingleNode":         1,
+			"handlePeerNeverSeenLocked.electSingleNode": 1,
 		},
 		"kernel_selfrecover.go": {
 			"ClearKernelUpgradeHold.runElection":     1,
