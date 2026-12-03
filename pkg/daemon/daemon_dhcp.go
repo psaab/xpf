@@ -358,6 +358,22 @@ func (d *Daemon) rebindWebMgmtLocked(cfg *config.Config) {
 	}
 }
 
+// adoptPersistedDHCPLeases re-adopts unexpired persisted DHCP leases for
+// interfaces configured with dhcp/dhcpv6 (#16566, #18989). Called in
+// applyConfigLocked BEFORE applyMgmtVRFRoutes (and applyMgmtDNSRules /
+// applyDataplaneAndHACore / applyFRRFull) so the startup apply sees
+// pre-restart leases immediately instead of withdrawing the management-VRF
+// table-999 default route and rendering empty FRR/DNS/ipmon state. One-shot
+// (Manager.adoptedOnce): later applies are a no-op, and interfaces without
+// dhcp/dhcpv6 in cfg are never adopted so removing DHCP still withdraws stale
+// table-999 routes (#5108/#5867).
+func (d *Daemon) adoptPersistedDHCPLeases(cfg *config.Config) {
+	if d.opts.NoDataplane || d.dhcp == nil || cfg == nil {
+		return
+	}
+	d.dhcp.AdoptPersistedLeases(buildDHCPClientSpecs(cfg))
+}
+
 // reconcileDHCPClients converges running DHCP/DHCPv6 clients with the
 // given config (#1793): newly enabled units get a client, units whose
 // dhcp/dhcpv6 stanza was deleted get their client stopped (stop renewing
@@ -382,12 +398,11 @@ func (d *Daemon) reconcileDHCPClients(cfg *config.Config) {
 	// #14728: v4 analogue — keep the DHCPv4 protected set current on the
 	// same apply, before reconcile, with the same non-fingerprint rule.
 	d.dhcp.SetProtectedIPv4Prefixes(config.ConfiguredIPv4Prefixes(cfg))
-	// #16566: re-adopt persisted leases before the first client start so
-	// this apply's FRR/DNS/RA rendering (which precedes or contends with
-	// the Reconcile below) sees the pre-restart lease. Idempotent:
-	// adoption installs each lease once and later applies find it live.
-	d.dhcp.AdoptPersistedLeases(buildDHCPClientSpecs(cfg))
 	specs := buildDHCPClientSpecs(cfg)
+	// #16566 / #18989: backstop for callers that reach reconcileDHCPClients
+	// outside applyConfigLocked (which already ran adoptPersistedDHCPLeases
+	// before applyMgmtVRFRoutes). Idempotent via Manager.adoptedOnce.
+	d.dhcp.AdoptPersistedLeases(specs)
 	if len(specs) == 0 {
 		// Reconcile(nil) stops any running clients; with none running
 		// it is a no-op.

@@ -706,6 +706,19 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (ret
 	// (with a retry owner) instead of reporting a VRF configured while its device
 	// is absent — exactly like ifaceErr/routeLeakErr/routingRuleErr.
 
+	// #18989: re-adopt unexpired persisted DHCP leases BEFORE
+	// applyMgmtVRFRoutes (and applyMgmtDNSRules / applyDataplaneAndHACore /
+	// applyFRRFull). Previously AdoptPersistedLeases ran only inside
+	// reconcileDHCPClients at the end of applyServicesReconcile, so on
+	// every xpfd restart / rolling upgrade applyMgmtVRFRoutes ran with
+	// empty d.dhcp.Leases() and deleted the table-999 RTPROT_DHCP default
+	// route while Start later resumed in the renewal cycle (sleeping until
+	// T1) without re-installing it. Adopting here (after interface naming
+	// and VRF reconcile, before any Leases() consumer) is one-shot and
+	// scoped to cfg's DHCP specs, so removing DHCP from a management
+	// interface still withdraws stale table-999 routes (#5108/#5867).
+	d.adoptPersistedDHCPLeases(cfg)
+
 	// #5867: program the DHCP-learned management-VRF routes and capture the
 	// RouteReplace / cleanup failure as a DEFERRED error. A route whose
 	// destination stayed but whose gateway/output-interface changed and then
