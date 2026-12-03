@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -482,6 +483,72 @@ func TestRollbackJoinWaitsForAPromotedRollback19089(t *testing.T) {
 // recovers, and the retry must arrive through the wrapper, promote, and hold
 // the fixture's real cleanup until it finishes.
 func TestRollbackJoinWaitsForAPromotedRetry19089(t *testing.T) {
+	if msg := runRollbackPromotedRetryCell19089(t, nil, nil); msg != "" {
+		t.Fatal(msg)
+	}
+}
+
+// TestRollbackRetrySlowFaultRemovalNamesRemoval19106 pins the #19106 timeout
+// attribution fix: if the fault removal is still running when the cell's
+// timeout fires (whether it eventually fails with an error or completes slowly
+// with nil), the timeout path must release both barriers and join the removal
+// goroutine BEFORE inspecting removeErr, naming the fault removal rather than
+// blaming the rollback executor.
+func TestRollbackRetrySlowFaultRemovalNamesRemoval19106(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		returnErr   error
+		wantContain string
+	}{
+		{
+			name:        "slow removal fails after timeout",
+			returnErr:   errors.New("injected removal failure"),
+			wantContain: "clearing the closeout fault failed: injected removal failure",
+		},
+		{
+			name:        "slow removal succeeds after timeout",
+			returnErr:   nil,
+			wantContain: "clearing the closeout fault did not finish before the timeout",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timeoutCh := make(chan time.Time, 1)
+			msg := runRollbackPromotedRetryCell19089(t, func(block string, timeoutReleased <-chan struct{}) error {
+				// Trigger timeout while removal is still in flight, then wait
+				// until the timeout path has sampled removeDone and released
+				// both barriers before completing the removal.
+				timeoutCh <- time.Now()
+				<-timeoutReleased
+				_ = os.RemoveAll(block)
+				return tc.returnErr
+			}, timeoutCh)
+			if msg == "" {
+				t.Fatal("expected timeout failure message, got success")
+			}
+			if !strings.Contains(msg, tc.wantContain) {
+				t.Fatalf("timeout message = %q, want substring %q", msg, tc.wantContain)
+			}
+			if strings.Contains(msg, "registered executor") {
+				t.Fatalf("timeout message misattributed slow removal to executor: %q", msg)
+			}
+		})
+	}
+}
+
+func runRollbackPromotedRetryCell19089(
+	t *testing.T,
+	removeFn func(block string, timeoutReleased <-chan struct{}) error,
+	timeoutCh <-chan time.Time,
+) string {
+	t.Helper()
+	if removeFn == nil {
+		removeFn = func(block string, _ <-chan struct{}) error {
+			return os.RemoveAll(block)
+		}
+	}
+	if timeoutCh == nil {
+		timeoutCh = time.After(10 * time.Second)
+	}
 	rec := &rollbackDHCPRecorder16678{recordingDHCPApplier9349: &recordingDHCPApplier9349{}}
 	d, s, join := newFirstCommitRollbackDaemonJoined16678(t, rec)
 	armFirstCommitConfirmed16678(t, s)
@@ -490,7 +557,7 @@ func TestRollbackJoinWaitsForAPromotedRetry19089(t *testing.T) {
 		t.Fatal(err)
 	}
 	var admitted, runs atomic.Int32
-	var pendingAfterFirst atomic.Bool
+	var pendingAfterFirst, removeDone atomic.Bool
 	var removeErr atomic.Value
 	recovered := make(chan struct{})
 	promoted := make(chan struct{})
@@ -513,9 +580,10 @@ func TestRollbackJoinWaitsForAPromotedRetry19089(t *testing.T) {
 			// The failed first attempt has scheduled its retry. The
 			// storage recovers, so the retry can write its intent.
 			pendingAfterFirst.Store(s.IsConfirmPending())
-			if err := os.RemoveAll(block); err != nil {
+			if err := removeFn(block, recovered); err != nil {
 				removeErr.Store(err.Error())
 			}
+			removeDone.Store(true)
 			storageRecovered()
 			return
 		}
@@ -530,28 +598,40 @@ func TestRollbackJoinWaitsForAPromotedRetry19089(t *testing.T) {
 	go s.InvokeRollbackTimerForTesting(s.ConfirmGenForTesting())
 	select {
 	case <-promoted:
-	case <-time.After(10 * time.Second):
+	case <-timeoutCh:
+		// #19106: snapshot whether removal finished before timeout, close
+		// admission and cancel any pending confirm timer, release BOTH
+		// barriers, and join the removal goroutine BEFORE inspecting
+		// removeErr or blaming the executor.
+		removedBeforeTimeout := removeDone.Load()
+		join.close()
+		s.CancelConfirmTimerForTesting()
 		release()
+		storageRecovered()
+		join.teardown()
 		if err, _ := removeErr.Load().(string); err != "" {
-			t.Fatalf("FIXTURE: clearing the closeout fault failed: %s", err)
+			return fmt.Sprintf("FIXTURE: clearing the closeout fault failed: %s", err)
+		}
+		if runs.Load() >= 1 && !removedBeforeTimeout {
+			return "FIXTURE: clearing the closeout fault did not finish before the timeout"
 		}
 		if runs.Load() >= 1 && !pendingAfterFirst.Load() {
-			t.Fatal("FIXTURE: the closeout fault did not fire; the first attempt promoted")
+			return "FIXTURE: the closeout fault did not fire; the first attempt promoted"
 		}
-		t.Fatalf("#19089: the rollback retry did not run through the registered executor (admitted %d executions, want at least 2; pending after the first: %v)",
+		return fmt.Sprintf("#19089: the rollback retry did not run through the registered executor (admitted %d executions, want at least 2; pending after the first: %v)",
 			admitted.Load(), pendingAfterFirst.Load())
 	}
 	if !pendingAfterFirst.Load() {
 		release()
-		t.Fatal("FIXTURE: the first attempt promoted; there was no retry to cover")
+		return "FIXTURE: the first attempt promoted; there was no retry to cover"
 	}
 	if err, _ := removeErr.Load().(string); err != "" {
 		release()
-		t.Fatalf("FIXTURE: clearing the closeout fault failed: %s", err)
+		return fmt.Sprintf("FIXTURE: clearing the closeout fault failed: %s", err)
 	}
 	if s.IsConfirmPending() || !d.inBootstrap() {
 		release()
-		t.Fatalf("FIXTURE: the held retry must have promoted (pending=%v, bootstrap=%v)", s.IsConfirmPending(), d.inBootstrap())
+		return fmt.Sprintf("FIXTURE: the held retry must have promoted (pending=%v, bootstrap=%v)", s.IsConfirmPending(), d.inBootstrap())
 	}
 	joined := make(chan struct{})
 	go func() {
@@ -561,15 +641,16 @@ func TestRollbackJoinWaitsForAPromotedRetry19089(t *testing.T) {
 	select {
 	case <-joined:
 		release()
-		t.Fatal("#19089: cleanup returned while an admitted retry was still running")
+		return "#19089: cleanup returned while an admitted retry was still running"
 	case <-time.After(200 * time.Millisecond):
 	}
 	release()
 	select {
 	case <-joined:
 	case <-time.After(10 * time.Second):
-		t.Fatal("cleanup never returned after the retry finished")
+		return "cleanup never returned after the retry finished"
 	}
+	return ""
 }
 
 // TestRollbackRetryPinsGenerationAcrossNestedCommitConfirmed19107 pins the
