@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -76,6 +77,7 @@ def stream_client_error(payload):
 # interrupt's closing report (the time the client spent hung before the
 # signal), not a measured reporting interval.
 POST_DURATION_SLACK_SEC = 1.0
+MAX_OUTSIDE_ZERO_EVENTS = 64
 TRANSITION_COLLAPSE_POLICY = (
     "With transition windows configured, the transition-window policy is selected whenever "
     "--event-sec or --planned-move is supplied, even if no full interval is excluded. A "
@@ -125,6 +127,28 @@ def parse_planned_move(spec, width):
         "anchors": times,
         "windows": merge_windows((t, t + width) for t in times),
     }
+
+
+def parse_resume_event(spec, default_uncertainty=0.0):
+    """T[,U]: crash anchor seconds T with optional uncertainty U (>= 0).
+
+    Matches iperf3_sum_parse.py's EventAnchor(seconds=T, uncertainty=U),
+    where anchor.latest = T + U is the earliest start time guaranteed free
+    of pre-event bytes (#19188). Bare T keeps U=default_uncertainty (0.0).
+    """
+    parts = str(spec).split(",")
+    if len(parts) > 2 or any(part == "" for part in parts):
+        raise SystemExit(f"--resume-event-sec {spec!r}: expected T[,U]")
+    try:
+        event_sec = float(parts[0])
+        uncertainty = float(parts[1]) if len(parts) == 2 else float(default_uncertainty)
+    except ValueError:
+        raise SystemExit(f"--resume-event-sec {spec!r}: anchor and uncertainty must be numbers")
+    if not math.isfinite(event_sec) or not math.isfinite(uncertainty) or uncertainty < 0.0:
+        raise SystemExit(
+            f"--resume-event-sec {spec!r}: anchor must be finite and uncertainty must be finite and >= 0"
+        )
+    return event_sec, uncertainty
 
 
 def score_planned_move(move, rows, args, inside):
@@ -243,9 +267,11 @@ def summarize(path, args):
         "tail_median_gbps": 0.0,
         "tail_min_gbps": 0.0,
         "tail_peak_ratio": 0.0,
+        "zero_gbps_threshold": float(args.zero_gbps),
         "zero_intervals_total": 0,
         "stream_zero_intervals_total": 0,
         "stream_zero_intervals_outside_events_total": 0,
+        "stream_zero_intervals_outside_events": [],
         "zero_streams_outside_events_total": 0,
         "zero_streams_total": 0,
         "planned_moves": [],
@@ -370,13 +396,26 @@ def summarize(path, args):
     # a later resume as a COST; those zeros are not an "outside" outage.
     # Excusal uses only streams carrying data in the five full seconds before
     # the event, exactly the set the crash cell judges (#18708).
-    resume_event_secs = [float(event_sec) for event_sec in args.resume_event_sec]
+    default_uncertainty = float(getattr(args, "resume_event_uncertainty", 0.0))
+    if not math.isfinite(default_uncertainty) or default_uncertainty < 0.0:
+        raise SystemExit(
+            f"--resume-event-uncertainty {default_uncertainty!r}: must be finite and >= 0"
+        )
+    resume_events = [
+        parse_resume_event(spec, default_uncertainty)
+        for spec in args.resume_event_sec
+    ]
     # Match the crash cell's judged set: only streams carrying data in a full
     # interval whose start is in [event-5, event) are eligible for resume-zero
     # excusal. A stream already stalled before that window is not judged by the
     # crash cell, even if it resumes later (#18708).
-    resume_pre_streams = {event_sec: set() for event_sec in resume_event_secs}
-    resume_first_data_start = {event_sec: {} for event_sec in resume_event_secs}
+    # #19188: align resume_first_data_start with anchor.latest (T + U, matching
+    # iperf3_sum_parse.py:642, 833) so pre-crash bytes in [T, T+U) cannot mark
+    # a stream as already resumed, and with is_zero (bps > args.zero_gbps * 1e9)
+    # so a low/zero recovery interval cannot terminate its own resume excusal.
+    resume_pre_streams = [set() for _ in resume_events]
+    resume_first_data_start = [{} for _ in resume_events]
+    zero_bps = args.zero_gbps * 1e9
     last_data_start = {}
     for interval in normalized_intervals:
         _, interval_start, interval_end = interval_bps(interval)
@@ -387,28 +426,28 @@ def summarize(path, args):
             stream_start = interval_start if raw_start is None else float(raw_start)
             stream_end = interval_end if raw_end is None else float(raw_end)
             bps = float(stream.get("bits_per_second") or 0.0)
-            if bps > args.zero_gbps * 1e9:
+            if bps > zero_bps:
                 last_data_start[stream_id] = max(last_data_start.get(stream_id, interval_start), interval_start)
-            if bps > 0 and 0.5 <= stream_end - stream_start <= 1.5:
-                for event_sec in resume_event_secs:
-                    if event_sec - 5 <= stream_start < event_sec:
-                        resume_pre_streams[event_sec].add(stream_id)
-                    elif stream_start >= event_sec:
-                        resume_first_data_start[event_sec].setdefault(stream_id, stream_start)
-    # --resume-event-sec carries only the parser's raw anchor.seconds. The
-    # stream cell uses anchor.latest to reject possibly pre-event resume data;
-    # this counter uses the raw T for its [T, T+window] interval bounds.
+            if 0.5 <= stream_end - stream_start <= 1.5:
+                for idx, (event_sec, uncertainty) in enumerate(resume_events):
+                    if bps > 0 and event_sec - 5 <= stream_start < event_sec:
+                        resume_pre_streams[idx].add(stream_id)
+                    if bps > zero_bps and stream_start >= event_sec + uncertainty - 1e-9:
+                        prev = resume_first_data_start[idx].get(stream_id)
+                        if prev is None or stream_start < prev:
+                            resume_first_data_start[idx][stream_id] = stream_start
     # Keep each window paired with its own pre-event set and first post-event
-    # data interval. Once a stream resumes, a later pause is not part of that
-    # event's resume gap and must remain charged (#18708).
+    # > zero_gbps data interval (starting at or after anchor.latest = T + U).
+    # Once a stream resumes above zero_gbps, a later pause is not part of that
+    # event's resume gap and must remain charged (#18708, #19188).
     resume_window_streams = [
         (
             event_sec,
             event_sec + args.resume_window_sec,
-            resume_pre_streams[event_sec],
-            resume_first_data_start[event_sec],
+            resume_pre_streams[idx],
+            resume_first_data_start[idx],
         )
-        for event_sec in resume_event_secs
+        for idx, (event_sec, _uncertainty) in enumerate(resume_events)
     ]
 
     def resume_excused(stream_id, start, end_s):
@@ -423,6 +462,7 @@ def summarize(path, args):
 
     stream_zero_total = 0
     stream_zero_outside_total = 0
+    stream_zero_outside_events = []
     zero_stream_ids = set()
     zero_stream_ids_outside = set()
     # Per-interval rows for the planned-move scoring: bounds, aggregate rate,
@@ -439,8 +479,12 @@ def summarize(path, args):
         rate_by_stream = {}
         for stream in streams:
             stream_id = str(stream.get("socket") or stream.get("id") or "?")
+            raw_start = stream.get("start")
+            raw_end = stream.get("end")
+            stream_start = interval_start if raw_start is None else float(raw_start)
+            stream_end = interval_end if raw_end is None else float(raw_end)
             bps = float(stream.get("bits_per_second") or 0.0)
-            is_zero = bps <= args.zero_gbps * 1e9
+            is_zero = bps <= zero_bps
             zero_by_stream[stream_id] = is_zero
             stall_by_stream[stream_id] = bps < args.planned_stall_gbps * 1e9
             rate_by_stream[stream_id] = bps
@@ -452,6 +496,15 @@ def summarize(path, args):
                 elif not excluded:
                     stream_zero_outside_total += 1
                     zero_stream_ids_outside.add(stream_id)
+                    if len(stream_zero_outside_events) < MAX_OUTSIDE_ZERO_EVENTS:
+                        stream_zero_outside_events.append(
+                            {
+                                "stream": stream_id,
+                                "start": round(stream_start, 3),
+                                "end": round(stream_end, 3),
+                                "gbps": round(bps / 1e9, 6),
+                            }
+                        )
         rows.append((interval_start, interval_end, interval_total, stall_by_stream, zero_by_stream, rate_by_stream))
     moves_out = [score_planned_move(move, rows, args, inside) for move in planned]
     summary["planned_moves"] = moves_out
@@ -489,6 +542,7 @@ def summarize(path, args):
     summary["observed_end_sec"] = observed_end
     summary["stream_zero_intervals_total"] = stream_zero_total
     summary["stream_zero_intervals_outside_events_total"] = stream_zero_outside_total
+    summary["stream_zero_intervals_outside_events"] = stream_zero_outside_events
     summary["stream_zero_intervals_resume_excused_total"] = stream_zero_resume_excused
     summary["zero_streams_outside_events_total"] = len(zero_stream_ids_outside)
     summary["zero_streams_total"] = len(zero_stream_ids)
@@ -680,14 +734,23 @@ def main():
     )
     parser.add_argument(
         "--resume-event-sec",
-        type=float,
         action="append",
         default=[],
-        help="#18692: a crash instant whose per-stream cell scores a late resume as "
-        "a COST; may repeat. Full zero intervals in [T, T+--resume-window-sec] "
-        "are excluded from stream_zero_intervals_outside_events_total only for "
-        "a pre-event carrier whose zero precedes its first post-T data interval. "
-        "T is raw anchor.seconds; the crash cell uses anchor.latest.",
+        metavar="T[,U]",
+        help="#18692/#19188: a crash instant whose per-stream cell scores a late resume as "
+        "a COST; may repeat. Accepts T or T,U where U is anchor uncertainty in seconds "
+        "(default --resume-event-uncertainty, 0). Full zero/low (<= --zero-gbps) intervals "
+        "in [T, T+--resume-window-sec] are excluded from "
+        "stream_zero_intervals_outside_events_total only for a pre-event carrier whose "
+        "zero/low interval precedes its first > --zero-gbps interval starting at or after "
+        "anchor.latest = T + U.",
+    )
+    parser.add_argument(
+        "--resume-event-uncertainty",
+        type=float,
+        default=0.0,
+        help="default anchor uncertainty U (seconds, >= 0) for --resume-event-sec entries "
+        "without an explicit ',U' suffix (default 0.0; #19188)",
     )
     parser.add_argument(
         "--resume-window-sec",
