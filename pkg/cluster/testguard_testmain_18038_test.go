@@ -32,35 +32,40 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "pkg/cluster TestMain: cannot create the state dir: %v\n", err)
 		os.Exit(2)
 	}
-	restore := SetStateDirForTesting(dir)
-	stopWatch := watchSharedGraceRecord19161(unkeyedAuthorityGraceStatePath, time.Now())
+	_ = SetStateDirForTesting(dir)
+	readLeak, _ := watchSharedGraceRecord19161(unkeyedAuthorityGraceStatePath, time.Now())
 	code := m.Run()
-	if leak := stopWatch(); leak != "" {
+	if leak := readLeak(); leak != "" {
 		fmt.Fprint(os.Stderr, leak)
 		if code == 0 {
 			code = 1
 		}
 	}
-	restore()
+	// Do not restore state paths back to /var/lib/xpf/... or mutate
+	// unkeyedAuthorityPersist right before os.Exit(code) (matching
+	// pkg/daemon/reset_handoff_testmain_test.go): any stray goroutine from an
+	// unrelated test must neither race on the package globals nor write the
+	// host paths during teardown.
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }
 
 // watchSharedGraceRecord19161 reports a write of the run-shared unkeyed-grace
 // record that no real-clock Manager could make (#19161, graceRecordLeakReason:
-// an anchor from before the run, or more elapsed grace than the run has
-// lasted). Either can only be a test's fixture clock leaking out of its test:
-// in #19161 a never-stopped manager's timer wrote a fixture grace there, every
-// later Manager held its election, and the package hung far from the cell
-// that leaked. The returned func restores the persist hook and returns the
-// first offending write with its stack.
-func watchSharedGraceRecord19161(shared string, runStart time.Time) func() string {
+// an anchor from before the run, a future earliest or highWater, or more
+// elapsed grace than the run has lasted). Any of those can only be a test's
+// fixture clock leaking out of its test: in #19161 a never-stopped manager's
+// timer wrote a fixture grace there, every later Manager held its election,
+// and the package hung far from the cell that leaked. readLeak returns the
+// first offending write with its stack under mu without mutating package
+// globals; restore unwraps the persist hook for unit tests.
+func watchSharedGraceRecord19161(shared string, runStart time.Time) (readLeak func() string, restore func()) {
 	var mu sync.Mutex
 	var first string
 	inner := unkeyedAuthorityPersist
 	unkeyedAuthorityPersist = func(path string, earliest, highWater time.Time, elapsed time.Duration) error {
 		if path == shared {
-			if why := graceRecordLeakReason(earliest, elapsed, runStart, time.Now()); why != "" {
+			if why := graceRecordLeakReason(earliest, highWater, elapsed, runStart, time.Now()); why != "" {
 				mu.Lock()
 				if first == "" {
 					first = fmt.Sprintf("pkg/cluster TestMain (#19161): a write of the run-shared grace record %s %s "+
@@ -71,10 +76,13 @@ func watchSharedGraceRecord19161(shared string, runStart time.Time) func() strin
 		}
 		return inner(path, earliest, highWater, elapsed)
 	}
-	return func() string {
-		unkeyedAuthorityPersist = inner
+	readLeak = func() string {
 		mu.Lock()
 		defer mu.Unlock()
 		return first
 	}
+	restore = func() {
+		unkeyedAuthorityPersist = inner
+	}
+	return readLeak, restore
 }

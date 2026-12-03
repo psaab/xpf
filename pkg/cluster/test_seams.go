@@ -483,6 +483,8 @@ func (m *Manager) NotePeerWallClockForTesting(peerMinusLocal time.Duration) {
 	m.notePeerWallClock(now.Add(peerMinusLocal).UnixNano(), now)
 }
 
+const unkeyedGraceLeakSlack = time.Hour
+
 // UnkeyedGraceRecordLeakForTesting reports a leak into the CURRENT unkeyed-grace
 // record path (#19161): a record no Manager on the real clocks could have
 // written since runStart. A package TestMain that redirects the state dir calls
@@ -490,31 +492,44 @@ func (m *Manager) NotePeerWallClockForTesting(peerMinusLocal time.Duration) {
 func UnkeyedGraceRecordLeakForTesting(runStart time.Time) string {
 	path := unkeyedAuthorityGraceStatePath
 	now := time.Now()
-	earliest, _, elapsed, present, corrupt, _ := loadUnkeyedAuthorityRecord(path, now)
+	earliest, highWater, elapsed, present, corrupt, clamped := loadUnkeyedAuthorityRecord(path, now.Add(unkeyedGraceLeakSlack))
 	if !present && !corrupt {
 		return ""
 	}
 	if corrupt {
 		return fmt.Sprintf("the run-shared grace record %s is corrupt or legacy: something other than a run Manager wrote it", path)
 	}
-	if why := graceRecordLeakReason(earliest, elapsed, runStart, now); why != "" {
+	if clamped {
+		return fmt.Sprintf("the run-shared grace record %s carries a future earliest timestamp (more than %s ahead of %s): a fixture wall clock leaked out of its test",
+			path, unkeyedGraceLeakSlack, now.UTC().Format(time.RFC3339))
+	}
+	if why := graceRecordLeakReason(earliest, highWater, elapsed, runStart, now); why != "" {
 		return fmt.Sprintf("the run-shared grace record %s %s", path, why)
 	}
 	return ""
 }
 
-// graceRecordLeakReason says why a grace record (its earliest anchor and
-// elapsed grace) cannot come from a Manager on the real clocks since runStart,
-// or "" when it can (#19161). A real-clock Manager anchors no earlier than the
-// run and accrues no more grace than the run has lasted, so an older anchor is
-// a fixture WALL clock and a longer elapsed is a fixture MONOTONIC clock: a
-// test's Manager outliving the restores of its injected clocks. The hour of
-// slack absorbs a clock step; fixture values are days away.
-func graceRecordLeakReason(earliest time.Time, elapsed time.Duration, runStart, now time.Time) string {
-	const slack = time.Hour
+// graceRecordLeakReason says why a grace record (its earliest anchor,
+// high-water wall stamp, and elapsed grace) cannot come from a Manager on the
+// real clocks since runStart, or "" when it can (#19161). A real-clock Manager
+// anchors no earlier than the run, never stamps wall times past now, and
+// accrues no more grace than the run has lasted, so an out-of-window earliest
+// or highWater is a fixture WALL clock and a longer elapsed is a fixture
+// MONOTONIC clock: a test's Manager outliving the restores of its injected
+// clocks. The hour of slack absorbs a clock step; fixture values are days away.
+func graceRecordLeakReason(earliest, highWater time.Time, elapsed time.Duration, runStart, now time.Time) string {
+	const slack = unkeyedGraceLeakSlack
 	if earliest.Before(runStart.Add(-slack)) {
 		return fmt.Sprintf("carries earliest=%s, before this run started (%s): a fixture wall clock leaked out of its test",
 			earliest.UTC().Format(time.RFC3339), runStart.UTC().Format(time.RFC3339))
+	}
+	if earliest.After(now.Add(slack)) {
+		return fmt.Sprintf("carries earliest=%s, in the future relative to now (%s): a fixture wall clock leaked out of its test",
+			earliest.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+	}
+	if highWater.After(now.Add(slack)) {
+		return fmt.Sprintf("carries highWater=%s, in the future relative to now (%s): a fixture wall clock leaked out of its test",
+			highWater.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
 	}
 	if ran := now.Sub(runStart); elapsed > ran+slack {
 		return fmt.Sprintf("carries elapsed=%s, more than this run has lasted (%s): a fixture monotonic clock leaked out of its test",

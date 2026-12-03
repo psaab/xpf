@@ -615,9 +615,14 @@ func TestMemberShimTakeoverFencedAgainstStopAndShutdown19140(t *testing.T) {
 		t.Fatal("setup: in-flight attempt did not reach barrier")
 	stopped:
 		// Drain any prior events on b, then Stop b while attempt is parked after owner ack.
-		for len(p.b.Events()) > 0 {
-			<-p.b.Events()
+		for {
+			select {
+			case <-p.b.Events():
+			default:
+				goto drained19140
+			}
 		}
+	drained19140:
 		p.b.Stop()
 		histAtStop := len(p.b.history.Events(EventRG))
 		close(release)
