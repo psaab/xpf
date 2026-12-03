@@ -11,6 +11,41 @@
 //! a borrow bundle threaded through all four embedded-ICMP NAT
 //! match arms.
 //!
+//! **Return path (#19164).** An ICMP error that quotes a FORWARD packet of a
+//! session goes back by the route a REPLY on that session's reverse takes.
+//! - The matcher hands the matched reverse to the poll arm
+//!   (`EmbeddedIcmpMatch::reply_reverse`, a `ReplyReverse`). It does so from
+//!   both forward-quote arms: the forward half matched (then the reverse is
+//!   probed by key), and the reverse half matched directly through the reply
+//!   key.
+//! - The poll arm resolves the return with
+//!   `session_glue::reverse_reply_resolution`. That is the function the reply's
+//!   session-hit arm calls, so the error gets every stage the reply gets: the
+//!   lookup variant (#9951 leak revocation, cache-free on a stale stamp,
+//!   synced, cached), the alias handoff (#18531), prefer-local, HA, the fabric
+//!   composition, the retain verdict (#15958b/#16524), #19171 Stage A's live HA
+//!   judgment over peer-owned connected prefixes and more-specific route
+//!   preservation, and #16217.
+//! - The error's arrival is mapped onto the reply's
+//!   (`poll_descriptor::EmbeddedIcmpArrival`): its fabric-ingress flag, whether
+//!   it came in on the fabric link (anti-loop), and the HA startup grace. It is
+//!   never `fabric_adopted`: an error is not a packet the #16217 adoption gate
+//!   proved.
+//! - HA runs once. The reply's verdict is already HA-judged, so it replaces
+//!   `finalize_embedded_icmp_resolution_parts` instead of feeding it. The
+//!   #16053 owner-RG promotion and the accounting read that verdict.
+//! - Everything else still finalizes the matched resolution: a quote of a reply
+//!   packet, an outbound-SNAT match, NAT64, and the no-session domain-scoped
+//!   fallback.
+//!
+//! Before #19164 the error used the stored reverse resolution verbatim. After an
+//! RG activation an import-time FabricRedirect sent it to the demoted peer, and
+//! after a FIB or neighbor change it left by the old route or MAC. Two
+//! re-resolutions private to this module (rounds 1 and 2) each missed part of
+//! the reply pipeline, so v3 removed the private copy instead of extending it.
+//! `tests_icmp_reply_equivalence_19164.rs` drives an error and a reply through
+//! the production poll pipeline on each shape and compares where they leave.
+//!
 //! Wrapper functions in this file delegate directly to children via
 //! qualified-path calls (NOT `pub(super) use ...`) — that pattern
 //! would trigger E0364 on `pub(super)` child items, as documented
@@ -25,6 +60,7 @@ mod nat_match_v4;
 mod nat_match_v6;
 mod parse;
 mod return_resolution;
+pub(in crate::afxdp) use self::return_resolution::ReplyReverse;
 mod session_match;
 // #9901 (F-077): the quoted-L4 floor counter lives in the private `parse`
 // submodule; the status vertical (`afxdp/coordinator/status.rs`) reads it
@@ -82,6 +118,12 @@ pub(super) struct EmbeddedIcmpMatch {
     /// error, including its already-re-NAT'd fabric hand-off at the peer,
     /// #13772) keeps #10666's PMTUD-only scope.
     pub(super) quoted_is_reply: bool,
+    /// #19164 v3: the matched reverse of a FORWARD quote. The poll arm resolves
+    /// the error's return route as the reply's own verdict on it
+    /// (`session_glue::reverse_reply_resolution`, HA applied once) instead of
+    /// finalizing `resolution`. `None` for a reply quote, an outbound-SNAT
+    /// match, NAT64, and the no-session fallback.
+    pub(super) reply_reverse: Option<ReplyReverse>,
     /// #10667: the F-077 gating key this match was charged against. The
     /// poll arms refund it via
     /// `SessionTable::refund_icmp_error_not_delivered` on every post-match
@@ -1258,7 +1300,8 @@ mod return_resolution_15771 {
             plain_decision(),
             IpAddr::V4(v4_target()),
             1_000,
-        );
+        )
+        .0;
         assert_tenant(&resolution, "return v4");
     }
 
@@ -1273,7 +1316,8 @@ mod return_resolution_15771 {
             plain_decision(),
             IpAddr::V6(v6_target()),
             1_000,
-        );
+        )
+        .0;
         assert_tenant(&resolution, "return v6");
     }
 
@@ -1321,7 +1365,8 @@ mod return_resolution_15771 {
             decision,
             IpAddr::V4(v4_target()),
             1_000,
-        );
+        )
+        .0;
         assert_tenant(&resolution, "stamped return v4");
     }
 
@@ -1341,7 +1386,8 @@ mod return_resolution_15771 {
             decision,
             IpAddr::V4(v4_target()),
             1_000,
-        );
+        )
+        .0;
         assert_eq!(
             resolution.disposition,
             ForwardingDisposition::TableUnavailable,
@@ -1381,7 +1427,8 @@ mod return_resolution_15771 {
             plain_decision(),
             IpAddr::V4(v4_target()),
             1_000,
-        );
+        )
+        .0;
         assert_eq!(
             resolution.disposition,
             ForwardingDisposition::ForwardCandidate
@@ -1391,5 +1438,469 @@ mod return_resolution_15771 {
             "control: default-domain flow must keep resolving in inet.0"
         );
         assert_eq!(resolution.neighbor_mac, Some(DEFAULT_MAC));
+    }
+}
+
+/// #19164 review (P1-3 & P2): guard `nat_match_v4` / `nat_match_v6` and
+/// `embedded_icmp_return_resolution` against:
+/// 1. NAT64 fallthrough into same-family reversal (`nat.nat64 == true` or
+///    `nat64_reverse.is_some()` must return `NoMatch` without charging F-077
+///    and never populate `reply_reverse`);
+/// 2. an untranslated reply quote hitting a forward-only session
+///    (`is_reverse == false`), which must leave `reply_reverse == None`.
+#[cfg(test)]
+mod reply_reverse_guards_19164 {
+    use super::return_resolution::embedded_icmp_return_resolution;
+    use super::*;
+    use crate::afxdp::tests_support::{
+        build_icmp_te_frame_v4_with_mac, build_icmpv6_te_frame_with_mac,
+    };
+
+    fn meta_v4(len: usize) -> UserspaceDpMeta {
+        UserspaceDpMeta {
+            magic: USERSPACE_META_MAGIC,
+            version: USERSPACE_META_VERSION,
+            length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+            ingress_ifindex: 12,
+            l3_offset: 14,
+            l4_offset: 34,
+            payload_offset: 42,
+            pkt_len: len as u16,
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_ICMP,
+            ..UserspaceDpMeta::default()
+        }
+    }
+
+    fn meta_v6(len: usize) -> UserspaceDpMeta {
+        UserspaceDpMeta {
+            magic: USERSPACE_META_MAGIC,
+            version: USERSPACE_META_VERSION,
+            length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+            ingress_ifindex: 12,
+            l3_offset: 14,
+            l4_offset: 54,
+            payload_offset: 62,
+            pkt_len: len as u16,
+            addr_family: libc::AF_INET6 as u8,
+            protocol: PROTO_ICMPV6,
+            ..UserspaceDpMeta::default()
+        }
+    }
+
+    /// P1-3: a NAT64 reverse half (v4 wire tuple with `nat.nat64 == true` and
+    /// missing neighbor) must return `NoMatch` from `nat_match_v4` without
+    /// charging F-077 or populating `reply_reverse`, and a NAT64 v6 forward
+    /// half must likewise return `NoMatch` from `nat_match_v6`.
+    #[test]
+    fn nat64_reverse_half_rejected_by_same_family_icmp_matcher_19164() {
+        let forwarding = ForwardingState::default();
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let owner_indexes = crate::afxdp::types::SharedSessionOwnerRgIndexes::default();
+
+        // --- IPv4 outer quoting NAT64 v4 forward packet (hits NAT64 v4 reverse half via reply key) ---
+        let mut sessions = SessionTable::new();
+        let router_v4 = Ipv4Addr::new(198, 51, 100, 1);
+        let pool_v4 = Ipv4Addr::new(203, 0, 113, 10);
+        let server_v4 = Ipv4Addr::new(198, 51, 100, 42);
+        let nat64_rev_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(server_v4),
+            dst_ip: IpAddr::V4(pool_v4),
+            src_port: 443,
+            dst_port: 40_001,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        assert!(sessions.install_with_protocol_with_origin(
+            nat64_rev_key.clone(),
+            SessionDecision {
+                resolution: ForwardingResolution {
+                    disposition: ForwardingDisposition::MissingNeighbor,
+                    local_ifindex: 0,
+                    egress_ifindex: 24,
+                    tx_ifindex: 24,
+                    tunnel_endpoint_id: 0,
+                    next_hop: Some(IpAddr::V6("2001:db8:1::100".parse().expect("v6 client"))),
+                    neighbor_mac: None,
+                    src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x01, 0x01]),
+                    tx_vlan_id: 0,
+                    source_ifindex: 0,
+                    route_mtu: 0,
+                    transport_route_mtu: 0,
+                },
+                nat: NatDecision {
+                    nat64: true,
+                    ..NatDecision::default()
+                },
+                install_table_domain: 0,
+                install_table_check: 0,
+            },
+            SessionMetadata {
+                forward_wire_alias_origin: false,
+                ingress_zone: 2,
+                egress_zone: 1,
+                ingress_zone_check: 0,
+                egress_zone_check: 0,
+                ingress_ifindex: 0,
+                ingress_vlan_id: 0,
+                forward_ingress_vlan_id: None,
+                owner_rg_id: 0,
+                fabric_ingress: false,
+                is_reverse: true,
+                nat64_reverse: Some(crate::nat64::Nat64ReverseInfo {
+                    orig_src_v6: "2001:db8:1::100".parse().expect("v6 client"),
+                    orig_dst_v6: "64:ff9b::c633:642a".parse().expect("pref64 dst"),
+                }),
+                log_session_init: false,
+                log_session_close: false,
+                policy_id: 0,
+                inactivity_timeout_ns: None,
+                policy_counter_idx: 0,
+                policy_counter: None,
+                nat_scope_ifindex: None,
+            },
+            crate::session::SessionOrigin::ReverseFlow,
+            1_000,
+            PROTO_TCP,
+            0x18,
+        ));
+        let frame_v4 = build_icmp_te_frame_v4_with_mac(
+            router_v4,
+            pool_v4,
+            server_v4,
+            40_001,
+            443,
+            PROTO_TCP,
+            [0x02, 0xbf, 0x72, 0x00, 0x80, 0x08],
+        );
+        let outcome_v4 = try_embedded_icmp_nat_match_from_frame_with_owner_indexes(
+            &frame_v4,
+            meta_v4(frame_v4.len()),
+            &mut sessions,
+            &forwarding,
+            &dynamic_neighbors,
+            &shared_sessions,
+            &shared_nat_sessions,
+            &owner_indexes,
+            &shared_forward_wire_sessions,
+            2_000,
+            None,
+        );
+        assert!(
+            matches!(outcome_v4, EmbeddedMatchOutcome::NoMatch),
+            "NAT64 v4 reverse half must return NoMatch in nat_match_v4, got {outcome_v4:?}"
+        );
+        // Verify F-077 budget was NOT charged: all 64 burst tokens remain available.
+        for i in 0..64 {
+            assert!(
+                sessions.note_icmp_error_delivered(&nat64_rev_key, 2_000),
+                "F-077 token {i} must still be available (NAT64 rejection precedes budget charge)"
+            );
+        }
+
+        // --- IPv6 outer quoting NAT64 v6 forward packet (hits NAT64 v6 forward half) ---
+        let mut sessions_v6 = SessionTable::new();
+        let router_v6: Ipv6Addr = "2001:db8:1::1".parse().expect("router v6");
+        let client_v6: Ipv6Addr = "2001:db8:1::100".parse().expect("client v6");
+        let pref64_dst: Ipv6Addr = "64:ff9b::c633:642a".parse().expect("pref64 dst");
+        let nat64_fwd_key = SessionKey {
+            addr_family: libc::AF_INET6 as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V6(client_v6),
+            dst_ip: IpAddr::V6(pref64_dst),
+            src_port: 12345,
+            dst_port: 443,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        assert!(sessions_v6.install_with_protocol(
+            nat64_fwd_key.clone(),
+            SessionDecision {
+                resolution: ForwardingResolution {
+                    disposition: ForwardingDisposition::MissingNeighbor,
+                    local_ifindex: 0,
+                    egress_ifindex: 12,
+                    tx_ifindex: 12,
+                    tunnel_endpoint_id: 0,
+                    next_hop: Some(IpAddr::V4(server_v4)),
+                    neighbor_mac: None,
+                    src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x80, 0x08]),
+                    tx_vlan_id: 0,
+                    source_ifindex: 0,
+                    route_mtu: 0,
+                    transport_route_mtu: 0,
+                },
+                nat: NatDecision {
+                    nat64: true,
+                    rewrite_src: Some(IpAddr::V4(pool_v4)),
+                    rewrite_dst: Some(IpAddr::V4(server_v4)),
+                    rewrite_src_port: Some(40_001),
+                    ..NatDecision::default()
+                },
+                install_table_domain: 0,
+                install_table_check: 0,
+            },
+            SessionMetadata {
+                forward_wire_alias_origin: false,
+                ingress_zone: 1,
+                egress_zone: 2,
+                ingress_zone_check: 0,
+                egress_zone_check: 0,
+                ingress_ifindex: 0,
+                ingress_vlan_id: 0,
+                forward_ingress_vlan_id: None,
+                owner_rg_id: 0,
+                fabric_ingress: false,
+                is_reverse: false,
+                nat64_reverse: None,
+                log_session_init: false,
+                log_session_close: false,
+                policy_id: 0,
+                inactivity_timeout_ns: None,
+                policy_counter_idx: 0,
+                policy_counter: None,
+                nat_scope_ifindex: None,
+            },
+            1_000,
+            PROTO_TCP,
+            0x18,
+        ));
+        let frame_v6 = build_icmpv6_te_frame_with_mac(
+            router_v6,
+            client_v6,
+            pref64_dst,
+            12345,
+            443,
+            PROTO_TCP,
+            [0x02, 0xbf, 0x72, 0x00, 0x01, 0x01],
+        );
+        let outcome_v6 = try_embedded_icmp_nat_match_from_frame_with_owner_indexes(
+            &frame_v6,
+            meta_v6(frame_v6.len()),
+            &mut sessions_v6,
+            &forwarding,
+            &dynamic_neighbors,
+            &shared_sessions,
+            &shared_nat_sessions,
+            &owner_indexes,
+            &shared_forward_wire_sessions,
+            2_000,
+            None,
+        );
+        assert!(
+            matches!(outcome_v6, EmbeddedMatchOutcome::NoMatch),
+            "NAT64 v6 forward half must return NoMatch in nat_match_v6, got {outcome_v6:?}"
+        );
+        for i in 0..64 {
+            assert!(
+                sessions_v6.note_icmp_error_delivered(&nat64_fwd_key, 2_000),
+                "F-077 token {i} must still be available (NAT64 v6 rejection precedes budget charge)"
+            );
+        }
+    }
+
+    /// P2: an untranslated reply quote hitting a forward-only session
+    /// (`is_reverse == false`, no reverse half) must leave
+    /// `reply_reverse == None` in both `nat_match_v4` and `nat_match_v6`, and
+    /// `embedded_icmp_return_resolution` itself must never wrap a
+    /// non-reverse (`is_reverse == false`) lookup in `Some(ReplyReverse)`.
+    #[test]
+    fn untranslated_reply_quote_on_forward_only_leaves_reply_reverse_none_19164() {
+        let forwarding = ForwardingState::default();
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+        let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+        let owner_indexes = crate::afxdp::types::SharedSessionOwnerRgIndexes::default();
+
+        // --- IPv4 forward-only untranslated session ---
+        let mut sessions_v4 = SessionTable::new();
+        let router_v4 = Ipv4Addr::new(10, 0, 61, 1);
+        let client_v4 = Ipv4Addr::new(10, 0, 61, 102);
+        let server_v4 = Ipv4Addr::new(198, 51, 100, 42);
+        let fwd_key_v4 = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(client_v4),
+            dst_ip: IpAddr::V4(server_v4),
+            src_port: 12345,
+            dst_port: 80,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let fwd_decision = SessionDecision {
+            resolution: ForwardingResolution {
+                disposition: ForwardingDisposition::ForwardCandidate,
+                local_ifindex: 0,
+                egress_ifindex: 12,
+                tx_ifindex: 12,
+                tunnel_endpoint_id: 0,
+                next_hop: Some(IpAddr::V4(server_v4)),
+                neighbor_mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x80, 0x08]),
+                tx_vlan_id: 0,
+                source_ifindex: 0,
+                route_mtu: 0,
+                transport_route_mtu: 0,
+            },
+            nat: NatDecision::default(),
+            install_table_domain: 0,
+            install_table_check: 0,
+        };
+        let fwd_meta = SessionMetadata {
+            forward_wire_alias_origin: false,
+            ingress_zone: 1,
+            egress_zone: 2,
+            ingress_zone_check: 0,
+            egress_zone_check: 0,
+            ingress_ifindex: 0,
+            ingress_vlan_id: 0,
+            forward_ingress_vlan_id: None,
+            owner_rg_id: 0,
+            fabric_ingress: false,
+            is_reverse: false,
+            nat64_reverse: None,
+            log_session_init: false,
+            log_session_close: false,
+            policy_id: 0,
+            inactivity_timeout_ns: None,
+            policy_counter_idx: 0,
+            policy_counter: None,
+            nat_scope_ifindex: None,
+        };
+        assert!(sessions_v4.install_with_protocol(
+            fwd_key_v4.clone(),
+            fwd_decision,
+            fwd_meta.clone(),
+            1_000,
+            PROTO_TCP,
+            0x18,
+        ));
+        // Direct check on `embedded_icmp_return_resolution`: querying with the
+        // reversed tuple probes `fwd_key_v4` (`is_reverse == false`) and must
+        // return `reply_reverse == None`.
+        let rev_query_v4 = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(server_v4),
+            dst_ip: IpAddr::V4(client_v4),
+            src_port: 80,
+            dst_port: 12345,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let mut ctx = NatMatchCtx {
+            sessions: &mut sessions_v4,
+            forwarding: &forwarding,
+            dynamic_neighbors: &dynamic_neighbors,
+            shared_sessions: &shared_sessions,
+            shared_nat_sessions: &shared_nat_sessions,
+            shared_owner_rg_indexes: Some(&owner_indexes),
+            shared_forward_wire_sessions: &shared_forward_wire_sessions,
+            ingress_zone_override: None,
+        };
+        let (_, direct_reply_rev) = embedded_icmp_return_resolution(
+            &mut ctx,
+            &rev_query_v4,
+            fwd_decision,
+            IpAddr::V4(server_v4),
+            2_000,
+        );
+        assert!(
+            direct_reply_rev.is_none(),
+            "embedded_icmp_return_resolution must not return ReplyReverse for is_reverse=false"
+        );
+        // ICMPv4 error quoting the REPLY packet (server:80 -> client:12345).
+        let reply_quote_v4 = build_icmp_te_frame_v4_with_mac(
+            router_v4,
+            server_v4,
+            client_v4,
+            80,
+            12345,
+            PROTO_TCP,
+            [0x02, 0xbf, 0x72, 0x00, 0x01, 0x01],
+        );
+        match try_embedded_icmp_nat_match_from_frame_with_owner_indexes(
+            &reply_quote_v4,
+            meta_v4(reply_quote_v4.len()),
+            &mut sessions_v4,
+            &forwarding,
+            &dynamic_neighbors,
+            &shared_sessions,
+            &shared_nat_sessions,
+            &owner_indexes,
+            &shared_forward_wire_sessions,
+            2_000,
+            None,
+        ) {
+            EmbeddedMatchOutcome::Match(m) => {
+                assert!(m.quoted_is_reply, "v4 reply quote must set quoted_is_reply");
+                assert!(
+                    m.reply_reverse.is_none(),
+                    "v4 untranslated reply quote on forward-only session must leave reply_reverse=None"
+                );
+            }
+            other => panic!("expected Match for v4 untranslated reply quote, got {other:?}"),
+        }
+
+        // --- IPv6 forward-only untranslated session ---
+        let mut sessions_v6 = SessionTable::new();
+        let router_v6: Ipv6Addr = "2001:db8:1::1".parse().expect("router v6");
+        let client_v6: Ipv6Addr = "2001:db8:1::102".parse().expect("client v6");
+        let server_v6: Ipv6Addr = "2001:db8:2::42".parse().expect("server v6");
+        let fwd_key_v6 = SessionKey {
+            addr_family: libc::AF_INET6 as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V6(client_v6),
+            dst_ip: IpAddr::V6(server_v6),
+            src_port: 12345,
+            dst_port: 80,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        assert!(sessions_v6.install_with_protocol(
+            fwd_key_v6,
+            fwd_decision,
+            fwd_meta,
+            1_000,
+            PROTO_TCP,
+            0x18,
+        ));
+        let reply_quote_v6 = build_icmpv6_te_frame_with_mac(
+            router_v6,
+            server_v6,
+            client_v6,
+            80,
+            12345,
+            PROTO_TCP,
+            [0x02, 0xbf, 0x72, 0x00, 0x01, 0x01],
+        );
+        match try_embedded_icmp_nat_match_from_frame_with_owner_indexes(
+            &reply_quote_v6,
+            meta_v6(reply_quote_v6.len()),
+            &mut sessions_v6,
+            &forwarding,
+            &dynamic_neighbors,
+            &shared_sessions,
+            &shared_nat_sessions,
+            &owner_indexes,
+            &shared_forward_wire_sessions,
+            2_000,
+            None,
+        ) {
+            EmbeddedMatchOutcome::Match(m) => {
+                assert!(m.quoted_is_reply, "v6 reply quote must set quoted_is_reply");
+                assert!(
+                    m.reply_reverse.is_none(),
+                    "v6 untranslated reply quote on forward-only session must leave reply_reverse=None"
+                );
+            }
+            other => panic!("expected Match for v6 untranslated reply quote, got {other:?}"),
+        }
     }
 }

@@ -635,7 +635,6 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
             shared_leak_incarnation,
             flow,
             forwarding_stale,
-            decision,
             super::FabricArrival::Packet {
                 fabric_ingress,
                 fabric_link_ingress,
@@ -1456,7 +1455,9 @@ ha_startup_grace_until_secs: u64,) -> ForwardingResolution {
 ///    when the stamp is stale, the synced variant for a peer-synced hit, else
 ///    the cached one;
 /// 2. `reresolve_stored_session` (the alias handoff, prefer-local, HA,
-///    fabric composition, the retain verdict, the #19171 derivation);
+///    fabric composition, the retain verdict, and #19171 Stage A's live HA
+///    judgment over peer-owned connected prefixes and more-specific route
+///    preservation);
 /// 3. #16217's departed-destination conversion for a reverse hit.
 ///
 /// It returns the resolution only. The caller keeps its own post-processing
@@ -1474,10 +1475,9 @@ pub(in crate::afxdp) fn reverse_reply_resolution(
     shared_leak_incarnation: Option<u64>,
     flow: &SessionFlow,
     forwarding_stale: bool,
-    decision: SessionDecision,
     arrival: FabricArrival<'_>,
 ) -> ForwardingResolution {
-    let mut decision = decision;
+    let mut decision = resolved.decision;
     let resolution_target = resolution_target_for_session(flow, decision);
     let fabric_link_ingress = matches!(
         arrival,

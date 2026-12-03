@@ -822,6 +822,9 @@ mod raw_lookup_census_19171;
 #[path = "tests_more_specific_route_19171.rs"]
 mod tests_more_specific_route_19171;
 #[cfg(test)]
+#[path = "tests_icmp_reply_equivalence_19164.rs"]
+mod tests_icmp_reply_equivalence_19164;
+#[cfg(test)]
 #[path = "tests_lan_owner_idle_import_18691.rs"]
 mod tests_lan_owner_idle_import_18691;
 #[cfg(test)]
