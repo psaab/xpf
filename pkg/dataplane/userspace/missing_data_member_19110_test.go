@@ -173,7 +173,7 @@ func newMemberFixture19110(t *testing.T, two bool) *memberFixture19110 {
 		ForwardingArmed: true,
 		Capabilities:    UserspaceCapabilities{ForwardingSupported: true},
 	}
-	m.mode = ModeUserspaceCompat
+	m.setModeLocked(ModeUserspaceCompat)
 	m.xskLivenessProven = true
 	m.eventStream = boundEventStream(t)
 	m.mu.Unlock()
