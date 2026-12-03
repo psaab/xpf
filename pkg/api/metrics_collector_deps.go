@@ -3,6 +3,7 @@ package api
 import (
 	"time"
 
+	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/ddns"
@@ -105,6 +106,7 @@ type collectorDeps struct {
 	ipmonActuationFailuresFn             func() uint64
 	eventActionStatsFn                   func() eventengine.Stats
 	rpmPinFailedFn                       func() float64
+	clusterRGMonitorFailuresFn           func() []cluster.GroupMonitorFailures
 }
 
 // activeConfig returns the store's active config, or nil when no store is
@@ -189,5 +191,6 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		ipmonActuationFailuresFn:             srv.ipmonActuationFailuresFn,
 		eventActionStatsFn:                   srv.eventActionStatsFn,
 		rpmPinFailedFn:                       srv.rpmPinFailedFn,
+		clusterRGMonitorFailuresFn:           srv.clusterRGMonitorFailuresFn,
 	}
 }

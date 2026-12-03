@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/authz"
+	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/ddns"
@@ -664,6 +665,13 @@ type Config struct {
 	// daemon can wire a gRPC server constructed AFTER the REST server.
 	// Optional; if nil (or it returns nil) the handlers stay local-only.
 	ClusterSessionFn func() ClusterSessionService
+	// ClusterRGMonitorFailuresFn returns every configured redundancy group's
+	// current monitor failures through the callback-free cluster accessor
+	// (cluster.Manager.MonitorFailuresByGroup, #19169) — NEVER GroupStates,
+	// which runs transfer-readiness probes. Backs the per-RG
+	// xpf_cluster_rg_member_shim_debt{rg} gauge (#19170). Optional; nil (or an
+	// empty slice on standalone nodes) omits the family.
+	ClusterRGMonitorFailuresFn func() []cluster.GroupMonitorFailures
 }
 
 // Server is the HTTP API server.
@@ -871,6 +879,7 @@ type Server struct {
 	haActiveRGFn                         func(rg int) (bool, bool)
 	nodeIDFn                             func() int
 	clusterSessionFn                     func() ClusterSessionService
+	clusterRGMonitorFailuresFn           func() []cluster.GroupMonitorFailures
 	startTime                            time.Time
 }
 
@@ -1011,6 +1020,7 @@ func NewServer(cfg Config) *Server {
 		haActiveRGFn:                         cfg.HAActiveRGFn,
 		nodeIDFn:                             cfg.NodeIDFn,
 		clusterSessionFn:                     cfg.ClusterSessionFn,
+		clusterRGMonitorFailuresFn:           cfg.ClusterRGMonitorFailuresFn,
 		startTime:                            time.Now(),
 	}
 	// #5866: seed the live auth snapshot; the middleware reads it atomically per

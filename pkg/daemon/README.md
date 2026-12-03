@@ -5506,11 +5506,11 @@ at INFO, with `why`. The peer that requests the RG logs, at WARN on its first at
 and at INFO when its transfer commits or the attempt is abandoned. `show chassis cluster status` lists
 `__reth-member-shim__` among the RG's monitor failures. The member itself is
 already on `xpf_userspace_ha_takeover_blocker` (#19110). The per-RG debt gauge
-`xpf_cluster_rg_member_shim_debt{rg}` is deferred to #19170 (it needs collector
-wiring and the deps audit); until then those two surfaces are the signal. The
-gauge must read the debt's PRESENCE (`HasMonitorDebt` /
-`RethMemberShimMonitorIface` in the monitor failures), never the RG weight: the
-debt moves no weight, so a weight-derived signal would always read healthy.
+`xpf_cluster_rg_member_shim_debt{rg}` (#19170) exports `1` while the RG carries
+`cluster.RethMemberShimMonitorIface` in its monitor failures and `0` otherwise,
+sourced through the callback-free `cluster.Manager.MonitorFailuresByGroup()`
+accessor (#19169 — never `GroupStates`, which runs transfer-readiness probes)
+and reading debt PRESENCE rather than RG weight (the debt moves no weight).
 
 Cells, in `member_shim_debt_19140_test.go`:
 - **D1:** the grace, on the member's RG only;

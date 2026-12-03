@@ -47,6 +47,7 @@ type xpfCollector struct {
 
 	userspaceHATakeoverReady            *prometheus.Desc
 	userspaceHATakeoverBlocker          *prometheus.Desc
+	clusterRGMemberShimDebt             *prometheus.Desc
 	userspaceSessionSocketRequestsTotal *prometheus.Desc
 	userspaceSessionSocketErrorsTotal   *prometheus.Desc
 	userspaceSessionSocketTimeoutsTotal *prometheus.Desc
@@ -1776,6 +1777,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	c.collectDDNSMetrics(ch)
 	c.collectSurfaceADDNSMetrics(ch)
 	c.collectSystemMetrics(ch)
+	c.collectClusterRGMemberShimDebt(ch)
 	if dp != nil {
 		c.emitHATakeoverReadiness13301(ch, dp)
 	}
