@@ -76,7 +76,7 @@ fn reverse_direction_discriminator(d: TunnelDiscriminator) -> TunnelDiscriminato
 /// same fields), and hash/Eq consistency holds because equal keys build
 /// byte-identical images. The hasher itself (keyed, per-process seed) is
 /// unchanged — only the number of folds per key drops (~12 → 6/9).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SessionKey {
     pub addr_family: u8,
     pub protocol: u8,

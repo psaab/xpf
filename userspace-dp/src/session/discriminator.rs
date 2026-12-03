@@ -23,7 +23,7 @@
 /// `None` is the everything-else case: a protocol with no discriminator concept
 /// at all. `Ipsec(if_id)` is the config-stable XFRM identity, not a live ifindex
 /// or peer address. Zero is reserved and never a valid IPsec discriminator.
-#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TunnelDiscriminator {
     /// No discriminator concept for this protocol (everything but GRE today).
     #[default]
