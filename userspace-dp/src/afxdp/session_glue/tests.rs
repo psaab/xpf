@@ -15631,13 +15631,16 @@ fn purge_translated_synced_hit_releases_source_nat_reservation_5295() {
 // reserved 1024 stays leaked).
 #[test]
 fn purge_translated_synced_hit_releases_nat64_reservation_5295() {
-    // Single-address NAT64 pool: every client maps to the same snat_v4, so only
-    // the translated port disambiguates (sharpest collision case).
+    // Single-address, two-port NAT64 pool (1024..=1025): under #16011 keyed
+    // PAT allocation, narrowing to two ports keeps the collision deterministic
+    // — with 1024 held by the idle BIB mapping, 1025 is the only free port.
     let mut forwarding = ForwardingState::default();
     forwarding.nat64 = crate::nat64::Nat64State::from_snapshots(&[crate::NAT64RuleSnapshot {
         name: "nat64-single".to_string(),
         prefix: "64:ff9b::/96".to_string(),
         pool_addresses: vec!["198.51.100.1".to_string()],
+        port_low: 1024,
+        port_high: 1025,
         ..Default::default()
     }]);
 
@@ -15716,7 +15719,15 @@ fn purge_translated_synced_hit_releases_nat64_reservation_5295() {
     );
 
     // Purge drops the active flow reference but keeps its idle BIB mapping.
-    // A different source therefore allocates the next pool port (1025).
+    // On the 2-port pool (1024..=1025), 1024 stays occupied and a different
+    // source therefore allocates the only remaining free port (1025), after
+    // which a third source exhausts the pool.
+    assert!(
+        forwarding.nat64.prefixes[0]
+            .port_allocator
+            .debug_is_port_occupied(0, 1024),
+        "the idle BIB mapping must keep port 1024 occupied after purge"
+    );
     let (snat2, port2) = forwarding
         .nat64
         .allocate_source(
@@ -15733,6 +15744,19 @@ fn purge_translated_synced_hit_releases_nat64_reservation_5295() {
     assert_eq!(
         port2, 1025,
         "the idle BIB mapping remains reserved after purge"
+    );
+    assert_eq!(
+        forwarding.nat64.allocate_source(
+            0,
+            PROTO_TCP,
+            "2001:db8::3".parse().unwrap(),
+            dst_v4,
+            5000,
+            443,
+            1_000_002,
+        ),
+        Err(crate::nat::SourceNatFailureReason::AllocatorExhausted),
+        "pool must be exhausted once 1024 (idle BIB) and 1025 (flow 2) are both held"
     );
 }
 

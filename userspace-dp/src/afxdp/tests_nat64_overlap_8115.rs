@@ -33,12 +33,10 @@ const SHARED_V4: &str = "172.16.80.50";
 /// A one-port range makes "did the second feature hand out the identity the
 /// first one holds" a yes/no question rather than a probability.
 ///
-/// 1024 rather than an arbitrary port because the NAT64 prefix carries its OWN
-/// port range and no snapshot knob narrows it here — its first mint is the
-/// bottom of that range. Pinning the source pool to the same value is what makes
-/// the two features contend; with the source pool at 20000 they minted 20000 and
-/// 1024 and never collided, so the first version of these cells was measuring
-/// nothing.
+/// Under #16011 keyed PAT allocation (RFC 6056), a full-range NAT64 pool
+/// picks a per-flow keyed port instead of 1024; `snapshot_one_port` pins
+/// NAT64's `port_low`/`port_high` (#15283) to `PORT..=PORT` too so both
+/// features deterministically contend on `(SHARED_V4, PORT)`.
 const PORT: u16 = 1024;
 
 fn snapshot_with(source_pool_addr: &str, nat64_pool_addr: &str) -> ConfigSnapshot {
@@ -60,6 +58,13 @@ fn snapshot_with(source_pool_addr: &str, nat64_pool_addr: &str) -> ConfigSnapsho
         pool_addresses: vec![nat64_pool_addr.to_string()],
         ..Default::default()
     }];
+    snapshot
+}
+
+fn snapshot_one_port(source_pool_addr: &str, nat64_pool_addr: &str) -> ConfigSnapshot {
+    let mut snapshot = snapshot_with(source_pool_addr, nat64_pool_addr);
+    snapshot.nat64_rules[0].port_low = PORT;
+    snapshot.nat64_rules[0].port_high = PORT;
     snapshot
 }
 
@@ -185,7 +190,7 @@ fn disjoint_nat64_and_source_pools_are_not_registered_8115() {
 /// DIRECTION A: a source-NAT flow owns the identity; the NAT64 mint must refuse.
 #[test]
 fn a_nat64_mint_is_refused_when_a_source_pool_owns_the_identity_8115() {
-    let state = build_forwarding_state(&snapshot_with(SHARED_V4, SHARED_V4));
+    let state = build_forwarding_state(&snapshot_one_port(SHARED_V4, SHARED_V4));
 
     let local = snat_mint(&state, "10.0.61.7");
     assert_eq!(
@@ -211,7 +216,7 @@ fn a_nat64_mint_is_refused_when_a_source_pool_owns_the_identity_8115() {
 /// that only queried from the NAT64 side passes the cell above and fails here.
 #[test]
 fn a_source_nat_mint_is_refused_when_a_nat64_prefix_owns_the_identity_8115() {
-    let state = build_forwarding_state(&snapshot_with(SHARED_V4, SHARED_V4));
+    let state = build_forwarding_state(&snapshot_one_port(SHARED_V4, SHARED_V4));
 
     let minted = nat64_mint(&state, "2001:db8::7").expect("the NAT64 mint must succeed first");
     assert_eq!(

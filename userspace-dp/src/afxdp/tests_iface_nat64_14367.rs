@@ -150,14 +150,14 @@ fn interface_then_nat64_is_refused_14367() {
         SourceNatLookup::Matched(d) => assert_eq!(d.rewrite_src_port, None, "first iface preserves"),
         other => panic!("iface mint {other:?}"),
     }
-    // NAT64 allocator will choose its own port (1024..), not necessarily 40000.
-    // To force collision we need NAT64 to mint 40000: its BIB reuses per
-    // (proto,src_v6,src_port) — allocate_translation picks next port from
-    // cursor, not src_port. So this order cannot deterministically collide
-    // via allocate_source_for_worker alone. Instead mint interface at the
-    // port NAT64 WOULD pick: first NAT64 mint on a fresh state picks 1024.
-    // Rebuild fresh and preserve 1024 first.
-    let state2 = build_forwarding_state(&snap_iface_nat64(E));
+    // Under #16011 keyed PAT allocation, NAT64 chooses a keyed port in its
+    // configured port range rather than sequential 1024. Pin NAT64 to the
+    // 1-port range 1024..=1024 (#15283) so NAT64 deterministically contends
+    // with the interface-owned (E, 1024) toward SRV.
+    let mut snap2 = snap_iface_nat64(E);
+    snap2.nat64_rules[0].port_low = 1024;
+    snap2.nat64_rules[0].port_high = 1024;
+    let state2 = build_forwarding_state(&snap2);
     match iface_admit(&state2, "10.0.0.2", 1024, SRV) {
         SourceNatLookup::Matched(d) => assert_eq!(d.rewrite_src_port, None),
         other => panic!("iface mint2 {other:?}"),

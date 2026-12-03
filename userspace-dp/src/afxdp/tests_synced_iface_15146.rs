@@ -435,14 +435,14 @@ fn a_synced_interface_import_is_refused_when_a_pool_flow_owns_the_identity_15146
     );
 }
 
-/// THE DEFECT, interface-vs-NAT64: a local NAT64 mint owns (E,1024); a
-/// synced interface import naming (E,1024) toward the same remote must
-/// refuse.
+/// THE DEFECT, interface-vs-NAT64: a local NAT64 mint owns (E, minted_port);
+/// a synced interface import naming that exact identity toward the same remote
+/// must refuse.
 #[test]
 fn a_synced_interface_import_is_refused_when_a_nat64_flow_owns_the_identity_15146() {
     let state = build_forwarding_state(&snap_iface_nat64());
 
-    let minted = state
+    let (minted_ip, minted_port) = state
         .nat64
         .allocate_source_for_worker(
             0,
@@ -464,9 +464,13 @@ fn a_synced_interface_import_is_refused_when_a_nat64_flow_owns_the_identity_1514
         )
         .expect("fixture: the NAT64 mint must succeed first");
     assert_eq!(
-        minted,
-        (E.parse::<Ipv4Addr>().unwrap(), 1024),
-        "fixture: the NAT64 flow must own (E,1024) toward SRV"
+        minted_ip,
+        E.parse::<Ipv4Addr>().unwrap(),
+        "fixture: the NAT64 flow must mint on E"
+    );
+    assert!(
+        (1024..=65535).contains(&minted_port),
+        "fixture: the NAT64 keyed PAT port {minted_port} must fall in the default range"
     );
 
     let nat = crate::nat::NatDecision {
@@ -475,8 +479,8 @@ fn a_synced_interface_import_is_refused_when_a_nat64_flow_owns_the_identity_1514
         ..Default::default()
     };
     assert!(
-        !import_synced_snat(&state, &snat_key("10.0.0.9", 1024, SRV), nat),
-        "the synced interface import must REFUSE (E,1024) toward {SRV}: a \
+        !import_synced_snat(&state, &snat_key("10.0.0.9", minted_port, SRV), nat),
+        "the synced interface import must REFUSE ({E},{minted_port}) toward {SRV}: a \
          local NAT64 flow already owns that wire identity (#15146)"
     );
 }

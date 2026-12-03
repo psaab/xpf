@@ -2,6 +2,7 @@ frag_assoc_reverse_unreachable_9957	production_fragment_association_lookups_pres
 session_id_node_namespace_6311_guard	session_id_node_discriminator_is_plumbed_from_the_snapshot_6311
 snat_contract_doc_guard	snat_contract_documents_current_fail_closed_runtime
 vrf_session_identity_doc_guard	vrf_session_identity_decision_record_exists_and_matches_runtime
+vrf_session_identity_doc_guard	vrf_session_identity_doc_claims_still_match_the_code
 xpf-userspace-dp	afxdp::bind::umem_sizing_contract_tests::rx_fill_frames_is_total_minus_reserved_tx_15096
 xpf-userspace-dp	afxdp::binding_state::tests::latency_buckets::redirect_sample_sequence_is_producer_local_not_destination_shared
 xpf-userspace-dp	afxdp::bpf_map::metrics::tests::decode_session_map_key_from_misaligned_buffer
@@ -1719,6 +1720,7 @@ xpf-userspace-dp	afxdp::session_glue::tests::purge_sessions_for_changed_input_fi
 xpf-userspace-dp	afxdp::session_glue::tests::purge_sessions_for_changed_input_filter_resolves_vlan_unit_16889
 xpf-userspace-dp	afxdp::session_glue::tests::purge_sessions_for_input_filter_rotation_keeps_unchanged_ingress_16889
 xpf-userspace-dp	afxdp::session_glue::tests::purge_translated_synced_hit_full_teardown_13674
+xpf-userspace-dp	afxdp::session_glue::tests::purge_translated_synced_hit_releases_nat64_reservation_5295
 xpf-userspace-dp	afxdp::session_glue::tests::purge_translated_synced_hit_releases_source_nat_reservation_5295
 xpf-userspace-dp	afxdp::session_glue::tests::purge_translated_synced_hit_reverse_entry_releases_nothing_5295
 xpf-userspace-dp	afxdp::session_glue::tests::quarantined_reply_domain_not_synthesized_from_main_forward_11061
@@ -1880,6 +1882,7 @@ xpf-userspace-dp	afxdp::tests_bind_forward::static_nat_snat_matches_when_zone_is
 xpf-userspace-dp	afxdp::tests_bind_forward::static_nat_snat_rewrites_outbound_source
 xpf-userspace-dp	afxdp::tests_bind_forward::static_nat_takes_priority_over_interface_snat
 xpf-userspace-dp	afxdp::tests_bind_forward::static_nat_v6_dnat_and_snat
+xpf-userspace-dp	afxdp::tests_bindless_fence_ordering_12904::fenced_miss_publishes_no_session_and_holds_no_pool_identity_12904
 xpf-userspace-dp	afxdp::tests_bindless_fence_ordering_12904::fenced_noroute_frame_is_never_delegated_to_kernel_slow_path_12904
 xpf-userspace-dp	afxdp::tests_decap_dnat_table::replay_filter_drops_purged_forward_and_derived_reverse_companion
 xpf-userspace-dp	afxdp::tests_decap_dnat_table::replay_filter_drops_stale_zone_pair_and_keeps_tunnel_semantics_10612
@@ -2063,6 +2066,7 @@ xpf-userspace-dp	afxdp::tests_idle_served_keepalive_18722::shared_node_served_fo
 xpf-userspace-dp	afxdp::tests_idle_served_keepalive_18722::shared_node_served_nat_no_nat_collision_blocks_plain_reverse_in_both_orders_18663
 xpf-userspace-dp	afxdp::tests_iface_nat64_14367::disjoint_pool_does_not_block_interface_14367
 xpf-userspace-dp	afxdp::tests_iface_nat64_14367::interface_different_remote_translates_14367
+xpf-userspace-dp	afxdp::tests_iface_nat64_14367::interface_then_nat64_is_refused_14367
 xpf-userspace-dp	afxdp::tests_iface_nat64_14367::interface_then_pool_is_refused_14367
 xpf-userspace-dp	afxdp::tests_iface_nat64_14367::nat64_then_interface_does_not_duplicate_14367
 xpf-userspace-dp	afxdp::tests_iface_nat64_14367::pool_then_interface_does_not_duplicate_14367
@@ -2122,8 +2126,10 @@ xpf-userspace-dp	afxdp::tests_nat64_local_10685::nat64_localdelivery_without_pol
 xpf-userspace-dp	afxdp::tests_nat64_local_10685::nat64_nonfirst_no_route_reinjects_after_l3_translation_14114
 xpf-userspace-dp	afxdp::tests_nat64_local_10685::nat64_nonlocal_ipv4_destination_still_translates_and_forwards_10685
 xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_deterministic_nat64_mint_is_refused_and_leaves_no_reservation_8115
+xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_nat64_mint_is_refused_when_a_source_pool_owns_the_identity_8115
 xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_nat64_prefix_sharing_a_source_pool_address_is_registered_8115
 xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_refused_synced_nat64_redecision_keeps_the_incumbent_15145
+xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_source_nat_mint_is_refused_when_a_nat64_prefix_owns_the_identity_8115
 xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_synced_nat64_import_books_only_the_nat64_allocator_under_dual_reference_10706
 xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_synced_nat64_import_is_refused_when_a_source_pool_owns_the_identity_9021
 xpf-userspace-dp	afxdp::tests_nat64_overlap_8115::a_synced_nat64_import_over_disjoint_pools_is_unaffected_9021
@@ -2355,6 +2361,7 @@ xpf-userspace-dp	afxdp::tests_split_rg_failback_18531::split_rg_failback_keeps_p
 xpf-userspace-dp	afxdp::tests_split_rg_failback_18531::wide_prefix_identity_dnat_reverse_is_not_handed_to_peer_18927
 xpf-userspace-dp	afxdp::tests_static_pool_overlap_14368::nat64_mint_on_static_external_is_refused_14368
 xpf-userspace-dp	afxdp::tests_static_pool_overlap_14368::nat64_mint_outside_static_external_still_mints_14368
+xpf-userspace-dp	afxdp::tests_synced_iface_15146::a_synced_interface_import_is_refused_when_a_nat64_flow_owns_the_identity_15146
 xpf-userspace-dp	afxdp::tests_synced_iface_15146::a_synced_nat64_import_is_refused_when_an_interface_flow_owns_the_identity_15146
 xpf-userspace-dp	afxdp::tests_synced_iface_15146::a_synced_nat64_import_on_another_port_still_succeeds_15146
 xpf-userspace-dp	afxdp::tests_synced_iface_15146::a_synced_nat64_import_still_succeeds_when_no_interface_flow_owns_it_15146
@@ -2699,6 +2706,8 @@ xpf-userspace-dp	nat64::tests::match_ipv6_dest_no_match
 xpf-userspace-dp	nat64::tests::napt64_deterministic_v6_host_count_overflow_warns_operator
 xpf-userspace-dp	nat64::tests::napt64_deterministic_v6_routes_through_block_allocator
 xpf-userspace-dp	nat64::tests::napt64_deterministic_v6_unsupported_prefix_len_falls_back
+xpf-userspace-dp	nat64::tests::napt64_without_deterministic_stays_round_robin
+xpf-userspace-dp	nat64::tests::nat64_10788_untracked_release_leaves_idle_bib_lease
 xpf-userspace-dp	nat64::tests::nat64_10788_untracked_release_preserves_adopted_worker_holder
 xpf-userspace-dp	nat64::tests::nat64_10860_drops_post_fragment_extension_headers_only
 xpf-userspace-dp	nat64::tests::nat64_13946_same_transport_address_reuses_mapping_across_destinations
@@ -2711,6 +2720,8 @@ xpf-userspace-dp	nat64::tests::nat64_15178_noop_reapply_reuses_allocator_and_eim
 xpf-userspace-dp	nat64::tests::nat64_15178_tuple_matches_new_geometry_only
 xpf-userspace-dp	nat64::tests::nat64_15283_default_range_unchanged
 xpf-userspace-dp	nat64::tests::nat64_15283_deterministic_blocks_use_pool_range
+xpf-userspace-dp	nat64::tests::nat64_15283_pool_port_range_is_honoured
+xpf-userspace-dp	nat64::tests::nat64_15283_range_change_resets_allocator
 xpf-userspace-dp	nat64::tests::nat64_15930_any_matches_any_source
 xpf-userspace-dp	nat64::tests::nat64_15930_mixed_any_wins
 xpf-userspace-dp	nat64::tests::nat64_15930_sentinel_and_flag_fail_closed
@@ -2736,8 +2747,14 @@ xpf-userspace-dp	nat64::tests::nat64_4381_reverse_entry_release_is_noop
 xpf-userspace-dp	nat64::tests::nat64_4381_same_flow_reuses_mapping
 xpf-userspace-dp	nat64::tests::nat64_4381_shared_icmp_identifier_gets_distinct_translated_ids
 xpf-userspace-dp	nat64::tests::nat64_4381_shared_src_port_gets_distinct_translated_ports
+xpf-userspace-dp	nat64::tests::nat64_4512_foreign_pool_addr_skips_reserve
+xpf-userspace-dp	nat64::tests::nat64_4512_non_nat64_decision_reserves_nothing
 xpf-userspace-dp	nat64::tests::nat64_4512_reserve_release_wrapper_symmetry
+xpf-userspace-dp	nat64::tests::nat64_4512_reverse_entry_reserves_nothing
+xpf-userspace-dp	nat64::tests::nat64_4512_synced_session_reserves_translated_port
 xpf-userspace-dp	nat64::tests::nat64_4518_allocator_survives_config_reload
+xpf-userspace-dp	nat64::tests::nat64_4518_new_rule_has_no_previous_to_reuse
+xpf-userspace-dp	nat64::tests::nat64_4518_pool_change_resets_allocator
 xpf-userspace-dp	nat64::tests::nat64_5623_eligible_global_unicast_source_translates
 xpf-userspace-dp	nat64::tests::nat64_5623_eligible_source_non_nat64_dest_still_routes
 xpf-userspace-dp	nat64::tests::nat64_5623_source_looping_synthesized_rejected
@@ -2917,6 +2934,7 @@ xpf-userspace-dp	nat::tests_16011::pat_overlap_exclusion_advances_probe_16011_fo
 xpf-userspace-dp	nat::tests_16011::pat_peer_overlap_retry_mints_distinct_identity_16011_fold
 xpf-userspace-dp	nat::tests_16035::large_pool_no_quarantine_16035
 xpf-userspace-dp	nat::tests_16035::recycled_phase_retains_quarantined_token_16035
+xpf-userspace-dp	nat::tests_16035::tiny_pool_rollback_unpublished_skips_quarantine_19166
 xpf-userspace-dp	nat::tests_16035::tiny_pool_tcp_control_reuses_after_delay_16035
 xpf-userspace-dp	nat::tests_16035::tiny_pool_udp_freed_port_quarantined_16035
 xpf-userspace-dp	nat::tests_addr_only_index_13690::address_only_roundrobin_records_selected_addr_index_v4_13690

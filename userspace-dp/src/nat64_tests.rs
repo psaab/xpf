@@ -184,9 +184,9 @@ fn napt64_without_deterministic_stays_round_robin() {
         state.prefixes[0].deterministic_v6.is_none(),
         "a NAT64 pool without `port deterministic` must not build a deterministic prefix"
     );
-    // Round-robin allocate_source hands out a pool member at the cursor-start
-    // port (the pool address is hash-selected from the subscriber, so assert
-    // membership + the port, not a fixed index).
+    // Non-deterministic allocate_source hands out a pool member and a keyed
+    // PAT port (#16011 RFC 6056) inside the NAT64 port range rather than a
+    // fixed deterministic block.
     let (ip, port) = state
         .allocate_source(0, PROTO_TCP, "2001:db8::1".parse().unwrap(), Ipv4Addr::new(203, 0, 113, 9), 40001, 443, 0)
         .expect("round-robin allocation");
@@ -194,7 +194,26 @@ fn napt64_without_deterministic_stays_round_robin() {
         [Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::new(198, 51, 100, 2)].contains(&ip),
         "round-robin picks a pool member"
     );
-    assert_eq!(port, 1024, "round-robin allocates from the cursor start (port_low)");
+    assert!(
+        (NAT64_PORT_LOW..=NAT64_PORT_HIGH).contains(&port),
+        "non-deterministic PAT allocates within the NAT64 port range, got {port}"
+    );
+    let (ip2, port2) = state
+        .allocate_source(0, PROTO_TCP, "2001:db8::2".parse().unwrap(), Ipv4Addr::new(203, 0, 113, 9), 40002, 443, 1)
+        .expect("second non-deterministic allocation");
+    assert!(
+        [Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::new(198, 51, 100, 2)].contains(&ip2),
+        "second flow picks a pool member"
+    );
+    assert!(
+        (NAT64_PORT_LOW..=NAT64_PORT_HIGH).contains(&port2),
+        "second flow allocates within the NAT64 port range, got {port2}"
+    );
+    assert_ne!(
+        (ip2, port2),
+        (ip, port),
+        "distinct non-deterministic flows must get distinct translated tuples"
+    );
 }
 
 /// #7413: serialises the two tests that assert on `DETERMINISTIC_V6_DOWNGRADE_COUNT`.
@@ -4828,21 +4847,28 @@ fn nat64_probe_alloc(state: &Nat64State) -> (Ipv4Addr, u16) {
 // makes the "new flow must NOT get the synced port" assertion RED.
 #[test]
 fn nat64_4512_synced_session_reserves_translated_port() {
-    let state = Nat64State::from_snapshots(&[single_addr_prefix()]);
+    // Two-port range (1024..=1025) keeps the skip check deterministic under
+    // #16011 keyed PAT allocation: reserving 1024 leaves 1025 as the only free
+    // port, and a third source must exhaust the pool.
+    let mut snap = single_addr_prefix();
+    snap.port_low = 1024;
+    snap.port_high = 1025;
+    let state = Nat64State::from_snapshots(&[snap]);
     let snat = Ipv4Addr::new(198, 51, 100, 1);
     let dst_v4 = Ipv4Addr::new(8, 8, 8, 8);
 
-    // The active node translated a synced flow to (198.51.100.1, 1024) — 1024 is
-    // the FIRST sequential NAT64 port, the sharpest collision case: a fresh
-    // allocation's cursor picks it first unless the reservation forces a skip.
     let key = nat64_synced_key("2001:db8::1");
     let synced = Nat64State::forward_decision(snat, dst_v4, 1024);
     reserve_synced_nat64_allocation(&state, &key, synced, false, 0);
+    assert!(
+        state.prefixes[0]
+            .port_allocator
+            .debug_is_port_occupied(0, 1024),
+        "synced reservation must occupy port 1024 in the local NAT64 allocator"
+    );
 
-    // A NEW local flow (different client) allocates from the same one-address
-    // pool: it MUST skip the reserved 1024 and hand out 1025. On revert (no
-    // reservation) it returns 1024 — a collision with the still-live synced
-    // session.
+    // A NEW local flow (different client) allocates from the same one-address,
+    // two-port pool: it MUST skip the reserved 1024 and hand out 1025.
     let (snat2, port2) = nat64_probe_alloc(&state);
     assert_eq!(snat2, snat, "single-address pool => same snat_v4");
     assert_eq!(
@@ -4850,13 +4876,29 @@ fn nat64_4512_synced_session_reserves_translated_port() {
         "a post-failover local flow must NOT reuse the synced session's \
          reserved port 1024 (#4512 collision)"
     );
+    assert_eq!(
+        state.allocate_source(
+            0,
+            crate::ip_proto::PROTO_TCP,
+            "2001:db8::3".parse().unwrap(),
+            dst_v4,
+            5000,
+            443,
+            2,
+        ),
+        Err(crate::nat::SourceNatFailureReason::AllocatorExhausted),
+        "pool must be exhausted once synced 1024 and local 1025 are both occupied"
+    );
 }
 
 // #10788-F1: release drops the active reference but preserves the persistent
 // BIB lease. An adopted worker still holds its reference until its own release.
 #[test]
 fn nat64_10788_untracked_release_leaves_idle_bib_lease() {
-    let state = Nat64State::from_snapshots(&[single_addr_prefix()]);
+    let mut snap = single_addr_prefix();
+    snap.port_low = 1024;
+    snap.port_high = 1025;
+    let state = Nat64State::from_snapshots(&[snap]);
     let key = nat64_synced_key("2001:db8::1");
     let flow = nat64_synced_flow("2001:db8::1");
     let nat = Nat64State::forward_decision(
@@ -4881,6 +4923,19 @@ fn nat64_10788_untracked_release_leaves_idle_bib_lease() {
         nat64_probe_alloc(&state).1,
         1025,
         "a new source must not claim a port held by an idle BIB lease"
+    );
+    assert_eq!(
+        state.allocate_source(
+            0,
+            crate::ip_proto::PROTO_TCP,
+            "2001:db8::3".parse().unwrap(),
+            Ipv4Addr::new(8, 8, 8, 8),
+            5000,
+            443,
+            2,
+        ),
+        Err(crate::nat::SourceNatFailureReason::AllocatorExhausted),
+        "pool must be exhausted while 1024 is held by the idle BIB lease and 1025 by flow 2"
     );
 }
 
@@ -4927,16 +4982,27 @@ fn nat64_10788_untracked_release_preserves_adopted_worker_holder() {
 
 // #4512: a peer-synced REVERSE entry carries the destination rewrite, not the
 // translated source port, and must reserve nothing (mirrors the is_reverse
-// guard on the release path). A fresh flow then gets the first port 1024.
+// guard on the release path). On a 1-port pool (1024..=1024), port 1024 stays
+// free and a fresh flow claims it cleanly under #16011 keyed PAT.
 #[test]
 fn nat64_4512_reverse_entry_reserves_nothing() {
-    let state = Nat64State::from_snapshots(&[single_addr_prefix()]);
+    let mut snap = single_addr_prefix();
+    snap.port_low = 1024;
+    snap.port_high = 1024;
+    let state = Nat64State::from_snapshots(&[snap]);
     let snat = Ipv4Addr::new(198, 51, 100, 1);
     let dst_v4 = Ipv4Addr::new(8, 8, 8, 8);
     let key = nat64_synced_key("2001:db8::1");
     // is_reverse = true: the reserve is a no-op.
     let synced = Nat64State::forward_decision(snat, dst_v4, 1024);
     reserve_synced_nat64_allocation(&state, &key, synced, true, 0);
+    assert!(
+        !state.prefixes[0]
+            .port_allocator
+            .debug_is_port_occupied(0, 1024),
+        "a reverse synced entry must not occupy port 1024"
+    );
+    assert_eq!(state.prefixes[0].port_allocator.live_flow_count(), 0);
     let (_, port) = nat64_probe_alloc(&state);
     assert_eq!(port, 1024, "a reverse synced entry must not reserve a port");
 }
@@ -4947,7 +5013,10 @@ fn nat64_4512_reverse_entry_reserves_nothing() {
 // disjoint even when the source-NAT pool address happens to match a NAT64 pool.
 #[test]
 fn nat64_4512_non_nat64_decision_reserves_nothing() {
-    let state = Nat64State::from_snapshots(&[single_addr_prefix()]);
+    let mut snap = single_addr_prefix();
+    snap.port_low = 1024;
+    snap.port_high = 1024;
+    let state = Nat64State::from_snapshots(&[snap]);
     let snat = Ipv4Addr::new(198, 51, 100, 1);
     let dst_v4 = Ipv4Addr::new(8, 8, 8, 8);
     let key = nat64_synced_key("2001:db8::1");
@@ -4955,6 +5024,13 @@ fn nat64_4512_non_nat64_decision_reserves_nothing() {
     // translated (snat, port). The NAT64 reserve must ignore it.
     let source_nat = NatDecision { rewrite_src: Some(IpAddr::V4(snat)), rewrite_dst: Some(IpAddr::V4(dst_v4)), rewrite_src_port: Some(1024), rewrite_dst_port: None, source_nat_icmp: None, nat64: false, nptv6: false };
     reserve_synced_nat64_allocation(&state, &key, source_nat, false, 0);
+    assert!(
+        !state.prefixes[0]
+            .port_allocator
+            .debug_is_port_occupied(0, 1024),
+        "a non-NAT64 decision must not occupy port 1024 on the NAT64 allocator"
+    );
+    assert_eq!(state.prefixes[0].port_allocator.live_flow_count(), 0);
     let (_, port) = nat64_probe_alloc(&state);
     assert_eq!(
         port, 1024,
@@ -4964,15 +5040,25 @@ fn nat64_4512_non_nat64_decision_reserves_nothing() {
 
 // #4512: if the synced pool address is not a member of ANY local NAT64 pool
 // (config drift between HA nodes), the reserve is skipped gracefully — no panic,
-// nothing reserved, so a fresh flow gets the first port on the real pool.
+// nothing reserved, so a fresh flow gets the only port on the 1-port pool.
 #[test]
 fn nat64_4512_foreign_pool_addr_skips_reserve() {
-    let state = Nat64State::from_snapshots(&[single_addr_prefix()]);
+    let mut snap = single_addr_prefix();
+    snap.port_low = 1024;
+    snap.port_high = 1024;
+    let state = Nat64State::from_snapshots(&[snap]);
     let dst_v4 = Ipv4Addr::new(8, 8, 8, 8);
     let key = nat64_synced_key("2001:db8::1");
     // 203.0.113.9 is NOT in the local pool [198.51.100.1] (config drift).
     let foreign = Nat64State::forward_decision(Ipv4Addr::new(203, 0, 113, 9), dst_v4, 1024);
     reserve_synced_nat64_allocation(&state, &key, foreign, false, 0);
+    assert!(
+        !state.prefixes[0]
+            .port_allocator
+            .debug_is_port_occupied(0, 1024),
+        "a foreign pool address must not occupy port 1024 on the local pool"
+    );
+    assert_eq!(state.prefixes[0].port_allocator.live_flow_count(), 0);
     let (snat, port) = nat64_probe_alloc(&state);
     assert_eq!(snat, Ipv4Addr::new(198, 51, 100, 1));
     assert_eq!(
@@ -5144,9 +5230,9 @@ fn nat64_4518_allocator_survives_config_reload() {
 }
 
 // A pool CHANGE (addresses added/removed/reordered) must NOT reuse the old
-// allocator — the round-robin counters are pool-position indexed, so stale
-// reservations against a different pool must not be replayed. The new flow
-// therefore starts fresh at the low port on the new pool address.
+// allocator — the occupancy bitmaps are pool-position indexed, so stale
+// reservations against a different pool must not be replayed. The reloaded
+// prefix therefore starts with an empty fresh allocator on the new pool.
 #[test]
 fn nat64_4518_pool_change_resets_allocator() {
     let state1 = Nat64State::from_snapshots(&[single_addr_prefix()]);
@@ -5164,6 +5250,17 @@ fn nat64_4518_pool_change_resets_allocator() {
         1,
         0,
     );
+    assert_eq!(
+        state3.prefixes[0].port_allocator.live_flow_count(),
+        0,
+        "#4518: a changed pool starts a fresh allocator with zero carried-over flows"
+    );
+    assert!(
+        !state3.prefixes[0]
+            .port_allocator
+            .debug_is_port_occupied(0, pa),
+        "#4518: a changed pool must not carry over the old pool's occupancy bit"
+    );
     let (sb, pb) = state3
         .allocate_source(0, crate::ip_proto::PROTO_TCP, c2, dst_v4, 5000, 443, 2)
         .expect("alloc B on changed pool");
@@ -5172,9 +5269,9 @@ fn nat64_4518_pool_change_resets_allocator() {
         Ipv4Addr::new(203, 0, 113, 9),
         "#4518: changed pool must translate to the NEW pool address"
     );
-    assert_eq!(
-        pb, pa,
-        "#4518: a changed pool starts a fresh allocator at the low port"
+    assert!(
+        (NAT64_PORT_LOW..=NAT64_PORT_HIGH).contains(&pb),
+        "#4518: fresh allocator allocates within the NAT64 port range, got {pb}"
     );
 
     // And flow A's original mapping is NOT resurrected on the changed pool.
@@ -5195,13 +5292,22 @@ fn nat64_4518_new_rule_has_no_previous_to_reuse() {
     let empty = Nat64State::default();
     let state =
         Nat64State::from_snapshots_with_previous(&[single_addr_prefix()], Some(&empty), 1, 0);
+    assert_eq!(
+        state.prefixes[0].port_allocator.live_flow_count(),
+        0,
+        "a rule with no previous match starts with an empty allocator"
+    );
     let dst_v4 = Ipv4Addr::new(8, 8, 8, 8);
     let c: Ipv6Addr = "2001:db8::1".parse().unwrap();
     let (snat, port) = state
         .allocate_source(0, crate::ip_proto::PROTO_TCP, c, dst_v4, 5000, 443, 1)
         .expect("alloc on fresh rule");
     assert_eq!(snat, Ipv4Addr::new(198, 51, 100, 1));
-    assert_eq!(port, 1024, "a rule with no previous match starts fresh");
+    assert!(
+        (NAT64_PORT_LOW..=NAT64_PORT_HIGH).contains(&port),
+        "a rule with no previous match allocates within the NAT64 port range, got {port}"
+    );
+    assert_eq!(state.prefixes[0].port_allocator.live_flow_count(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -10114,6 +10220,7 @@ fn nat64_15283_pool_port_range_is_honoured() {
         "#15283: the allocator must be built over the pool's port range"
     );
     let dst_v4 = Ipv4Addr::new(203, 0, 113, 9);
+    let mut seen_ports = std::collections::HashSet::new();
     for i in 0..8u16 {
         let src: Ipv6Addr = format!("2001:db8::{:x}", i + 1).parse().unwrap();
         let (_ip, port) = state
@@ -10131,13 +10238,12 @@ fn nat64_15283_pool_port_range_is_honoured() {
             (2000..=3000).contains(&port),
             "#15283: translated port {port} outside the pool range 2000..=3000"
         );
-        if i == 0 {
-            assert_eq!(
-                port, 2000,
-                "#15283: first flow starts at the honoured window low (1024 on revert)"
-            );
-        }
+        assert!(
+            seen_ports.insert(port),
+            "#15283: distinct flows must receive distinct ports inside 2000..=3000 (duplicate {port})"
+        );
     }
+    assert_eq!(seen_ports.len(), 8);
 }
 
 // #15283 deterministic leg: with range 2000..=3000 (1001 ports) and
@@ -10212,21 +10318,55 @@ fn nat64_15283_range_change_resets_allocator() {
     let (_sa, pa) = state1
         .allocate_source(0, crate::ip_proto::PROTO_TCP, c1, dst_v4, 5000, 443, 1)
         .expect("alloc A");
-    assert_eq!(pa, 2000);
-    // Same range: reuse — a new flow must not reclaim pa.
+    assert!(
+        (2000..=3000).contains(&pa),
+        "#15283: initial allocation {pa} must fall inside 2000..=3000"
+    );
+    // Same range: reuse — the live allocator and its occupied port survive.
     let state2 =
         Nat64State::from_snapshots_with_previous(&[ranged(2000, 3000)], Some(&state1), 1, 0);
+    assert_eq!(
+        state2.prefixes[0].port_allocator.live_flow_count(),
+        1,
+        "#15283: same-range reload must reuse the live allocator"
+    );
+    assert!(
+        state2.prefixes[0]
+            .port_allocator
+            .debug_is_port_occupied(0, pa),
+        "#15283: same-range reload must retain flow A's occupied port {pa}"
+    );
     let (_sb, pb) = state2
         .allocate_source(0, crate::ip_proto::PROTO_TCP, c2, dst_v4, 5000, 443, 2)
         .expect("alloc B same range");
-    assert_ne!(pb, pa, "#15283: same-range reload must reuse the live allocator");
-    // Changed range: fresh allocator at the new low.
+    assert!(
+        (2000..=3000).contains(&pb),
+        "#15283: reused allocator must stay inside 2000..=3000, got {pb}"
+    );
+    assert_ne!(pb, pa, "#15283: same-range reload must not reclaim pa");
+    // Changed range: fresh allocator over the new window with zero carried-over flows.
     let state3 =
         Nat64State::from_snapshots_with_previous(&[ranged(4000, 5000)], Some(&state1), 1, 0);
+    assert_eq!(
+        (
+            state3.prefixes[0].port_allocator.port_low,
+            state3.prefixes[0].port_allocator.port_high
+        ),
+        (4000, 5000),
+        "#15283: changed range must build a fresh allocator over 4000..=5000"
+    );
+    assert_eq!(
+        state3.prefixes[0].port_allocator.live_flow_count(),
+        0,
+        "#15283: changed range must start a fresh allocator with zero carried-over flows"
+    );
     let (_sc, pc) = state3
         .allocate_source(0, crate::ip_proto::PROTO_TCP, c2, dst_v4, 5000, 443, 2)
         .expect("alloc C changed range");
-    assert_eq!(pc, 4000, "#15283: changed range must start a fresh allocator at the new low");
+    assert!(
+        (4000..=5000).contains(&pc),
+        "#15283: changed range must allocate inside the new 4000..=5000 window, got {pc}"
+    );
 }
 
 // #15678: scoped NAT64 classification. A zone-scoped prefix must not match
