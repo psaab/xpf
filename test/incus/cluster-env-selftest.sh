@@ -86,6 +86,10 @@ for spec in "tcp 10.0.62 210 xpf-tcp-target 42" "udp 10.0.63 211 xpf-udp-target 
 	eq "${cname} MOUSE_TARGET_V4" "$(resolve MOUSE_TARGET_V4 "$envfile")" "172.16.80.${octet}"
 	eq "${cname} MOUSE_TARGET_NAME" "$(resolve MOUSE_TARGET_NAME "$envfile")" "${tname}"
 	eq "${cname} MOUSE_TARGET_REF" "$(resolve MOUSE_TARGET_REF "$envfile")" "${cname}:${tname}"
+	# #19042: inline MOUSE_TARGET_NAME override (wire-zone-matrix's DMZ prober)
+	# must win under tcp/udp envs rather than being overwritten with xpf-{tcp,udp}-target.
+	eq "${cname} + MOUSE_TARGET_NAME override" "$(resolve MOUSE_TARGET_NAME "$envfile" MOUSE_TARGET_NAME=xpf-zone-matrix-dmz)" "xpf-zone-matrix-dmz"
+	eq "${cname} + MOUSE_TARGET_NAME override -> MOUSE_TARGET_REF" "$(resolve MOUSE_TARGET_REF "$envfile" MOUSE_TARGET_NAME=xpf-zone-matrix-dmz)" "${cname}:xpf-zone-matrix-dmz"
 	eq "${cname} DMZ_TARGET_REF" "$(resolve DMZ_TARGET_REF "$envfile")" "${cname}:xpf-zone-matrix-dmz"
 	eq "${cname} INCUS_REMOTE"  "$(resolve INCUS_REMOTE "$envfile")"  "${cname}"
 	eq "${cname} IPERF_TARGET4" "$(resolve IPERF_TARGET4 "$envfile")" "172.16.80.${octet}"
@@ -226,15 +230,24 @@ seq_resolve() { # <mode> <var> <first-env> <second-env> [override]
 	env -i PATH="$PATH" PROJECT_ROOT="$PROJECT_ROOT" bash "${SEQ_TMP}/seq.sh" "$@"
 }
 TCP_ENV=test/incus/tcp-userspace-cluster.env
+UDP_ENV=test/incus/udp-userspace-cluster.env
 LOSS_ENV=test/incus/loss-userspace-cluster.env
 for mode in shell child; do
 	eq "tcp then loss (${mode}) MOUSE_TARGET_V4"  "$(seq_resolve "$mode" MOUSE_TARGET_V4 "$TCP_ENV" "$LOSS_ENV")"  "172.16.80.201"
 	eq "tcp then loss (${mode}) TARGET_ALIAS_V4"  "$(seq_resolve "$mode" TARGET_ALIAS_V4 "$TCP_ENV" "$LOSS_ENV")"  "172.16.80.202"
 	eq "tcp then loss (${mode}) DMZ_ADDR"         "$(seq_resolve "$mode" DMZ_ADDR "$TCP_ENV" "$LOSS_ENV")"         "172.16.50.201"
+	eq "tcp then loss (${mode}) MOUSE_TARGET_NAME" "$(seq_resolve "$mode" MOUSE_TARGET_NAME "$TCP_ENV" "$LOSS_ENV")" "xpf-mouse-target"
 	eq "tcp then loss (${mode}) MOUSE_TARGET_REF" "$(seq_resolve "$mode" MOUSE_TARGET_REF "$TCP_ENV" "$LOSS_ENV")" "loss:xpf-mouse-target"
 	eq "tcp then loss (${mode}) FW0"              "$(seq_resolve "$mode" FW0 "$TCP_ENV" "$LOSS_ENV")"              "loss:xpf-userspace-fw0"
 	eq "loss then tcp (${mode}) MOUSE_TARGET_V4"  "$(seq_resolve "$mode" MOUSE_TARGET_V4 "$LOSS_ENV" "$TCP_ENV")"  "172.16.80.210"
+	eq "loss then tcp (${mode}) MOUSE_TARGET_NAME" "$(seq_resolve "$mode" MOUSE_TARGET_NAME "$LOSS_ENV" "$TCP_ENV")" "xpf-tcp-target"
 	eq "loss then tcp (${mode}) MOUSE_TARGET_REF" "$(seq_resolve "$mode" MOUSE_TARGET_REF "$LOSS_ENV" "$TCP_ENV")" "tcp:xpf-tcp-target"
+	# #19042: with conditional MOUSE_TARGET_NAME in tcp/udp env files, the
+	# #18576 leak guard must still clear the previous cluster's target name on switch.
+	eq "tcp then udp (${mode}) MOUSE_TARGET_NAME" "$(seq_resolve "$mode" MOUSE_TARGET_NAME "$TCP_ENV" "$UDP_ENV")" "xpf-udp-target"
+	eq "tcp then udp (${mode}) MOUSE_TARGET_REF"  "$(seq_resolve "$mode" MOUSE_TARGET_REF "$TCP_ENV" "$UDP_ENV")"  "udp:xpf-udp-target"
+	eq "udp then tcp (${mode}) MOUSE_TARGET_NAME" "$(seq_resolve "$mode" MOUSE_TARGET_NAME "$UDP_ENV" "$TCP_ENV")" "xpf-tcp-target"
+	eq "udp then tcp (${mode}) MOUSE_TARGET_REF"  "$(seq_resolve "$mode" MOUSE_TARGET_REF "$UDP_ENV" "$TCP_ENV")"  "tcp:xpf-tcp-target"
 	# #19022: tcp's `socket` must not survive into loss (whose target is
 	# served by mouse-iperf3 units), and loss's `units` not into tcp.
 	eq "tcp then loss (${mode}) MOUSE_TARGET_IPERF_PROVIDER" "$(seq_resolve "$mode" MOUSE_TARGET_IPERF_PROVIDER "$TCP_ENV" "$LOSS_ENV")" "units"
@@ -252,7 +265,13 @@ eq "tcp, override, loss: override wins" \
 eq "tcp, override, loss (child): override wins" \
 	"$(seq_resolve child MOUSE_TARGET_V4 "$TCP_ENV" "$LOSS_ENV" "export MOUSE_TARGET_V4=172.16.80.99")" "172.16.80.99"
 eq "tcp, provider override, udp: override wins (#19022)" \
-	"$(seq_resolve shell MOUSE_TARGET_IPERF_PROVIDER "$TCP_ENV" test/incus/udp-userspace-cluster.env "export MOUSE_TARGET_IPERF_PROVIDER=units")" "units"
+	"$(seq_resolve shell MOUSE_TARGET_IPERF_PROVIDER "$TCP_ENV" "$UDP_ENV" "export MOUSE_TARGET_IPERF_PROVIDER=units")" "units"
+eq "tcp, MOUSE_TARGET_NAME override, tcp (child): override wins (#19042)" \
+	"$(seq_resolve child MOUSE_TARGET_NAME "$TCP_ENV" "$TCP_ENV" "export MOUSE_TARGET_NAME=xpf-zone-matrix-dmz")" "xpf-zone-matrix-dmz"
+eq "udp, MOUSE_TARGET_NAME override, udp (child): override wins (#19042)" \
+	"$(seq_resolve child MOUSE_TARGET_NAME "$UDP_ENV" "$UDP_ENV" "export MOUSE_TARGET_NAME=xpf-zone-matrix-dmz")" "xpf-zone-matrix-dmz"
+eq "tcp, MOUSE_TARGET_NAME override, udp: override wins (#19042)" \
+	"$(seq_resolve shell MOUSE_TARGET_NAME "$TCP_ENV" "$UDP_ENV" "export MOUSE_TARGET_NAME=xpf-zone-matrix-dmz")" "xpf-zone-matrix-dmz"
 # An array is compared WHOLE: changing only a later element is an override.
 eq "loss, VF_WAN_PCI[1] override, tcp: array kept" \
 	"$(seq_resolve shell 'VF_WAN_PCI[*]' "$LOSS_ENV" "$TCP_ENV" "VF_WAN_PCI=(0000:65:00.4 0000:65:00.9)")" "0000:65:00.4 0000:65:00.9"

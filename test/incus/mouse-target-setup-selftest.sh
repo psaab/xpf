@@ -212,6 +212,45 @@ unit="$(run_up TARGET_ALIAS_V4=172.16.80.202 MOUSE_TARGET_V4=172.16.50.201 MOUSE
 $unit"
 [[ "$unit" == *"addr replace 172.16.50.201/24"* && "$unit" != *"172.16.80."* ]] && pass "DMZ unit never claims the VLAN-80 alias"
 
+# --- 3b. DMZ prober under REAL tcp/udp envs (#19042) ----------------------
+# wire-zone-matrix.sh provisions the VLAN-50 DMZ prober by passing inline
+# overrides while BPFRX_CLUSTER_ENV points at the cluster env file. Before
+# #19042, tcp/udp env files assigned MOUSE_TARGET_NAME unconditionally, so
+# re-sourcing cluster-env.sh inside mouse-target-setup.sh clobbered the
+# inline name and targeted tcp:xpf-tcp-target / udp:xpf-udp-target instead
+# of tcp:xpf-zone-matrix-dmz / udp:xpf-zone-matrix-dmz.
+for spec in \
+    "tcp xpf-tcp-target 172.16.50.211 2001:559:8585:50::211 172.16.50.42" \
+    "udp xpf-udp-target 172.16.50.212 2001:559:8585:50::212 172.16.50.43"; do
+    read -r cname tname dmz4 dmz6 gw4 <<<"$spec"
+    want_ref="${cname}:xpf-zone-matrix-dmz"
+    unit="$(run_up \
+        BPFRX_CLUSTER_ENV="test/incus/${cname}-userspace-cluster.env" \
+        INCUS_REMOTE="$cname" \
+        MOUSE_TARGET_NAME=xpf-zone-matrix-dmz \
+        MOUSE_TARGET_V4="$dmz4" \
+        MOUSE_TARGET_V6="$dmz6" \
+        MOUSE_TARGET_PF=mlx0 \
+        MOUSE_TARGET_VLAN=50 \
+        MOUSE_TARGET_IPERF_PROVIDER=units)"
+    if [[ "$(<"${TMP}/rc")" == 0 ]] \
+        && grep -q "^${want_ref} :: python3 - ${dmz4} ${gw4} eth0$" "${TMP}/exec.log.ref" \
+        && ! grep -q "$tname" "${TMP}/incus.log" \
+        && [[ "$unit" == *"addr replace ${dmz4}/24 dev eth0"* \
+           && "$unit" == *"addr replace ${dmz6}/64 dev eth0"* \
+           && "$unit" != *"172.16.80."* ]] \
+        && [[ "$(grep -c "^${want_ref} :: systemctl enable --now mouse-iperf3@" "${TMP}/exec.log.ref")" == 12 ]]; then
+        pass "${cname} DMZ up targets ${want_ref} (never ${tname}), probes ${dmz4} via ${gw4}, pins VLAN 50 with provider=units"
+    else
+        fail "#19042: ${cname} DMZ up did not resolve to ${want_ref} cleanly (rc=$(<"${TMP}/rc")); incus.log:
+$(<"${TMP}/incus.log")
+unit:
+${unit}
+output:
+$(<"${TMP}/up.out")"
+    fi
+done
+
 # --- 4. disabled alias: empty TARGET_ALIAS_V4 emits nothing --------------
 # #18576: count EVERY v4 pin, not the absence of one literal. With `:-` the
 # empty value was re-derived (to 172.16.100.200 in this legacy env), and a

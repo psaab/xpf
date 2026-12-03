@@ -173,6 +173,17 @@ measure_cell() {
     echo "cell ${mode} src=${src} dst=${dst} sent=${totalp}/${totalc} observed=${CELL_P64B}/${CELL_P1400B}/${CELL_C64B}/${CELL_C1400B} control_identity_mask=${CELL_CONTROL_IDENTITY_MASK}"
     rm -f "$CAPLOG"; CAPLOG=""
 }
+# Provision the VLAN-50 DMZ prober via mouse-target-setup.sh with inline
+# overrides so the child resolves <remote>:xpf-zone-matrix-dmz on VLAN 50
+# using `units` rather than the cluster's VLAN-80 iperf target (#16328,
+# #19022, #19042). Shared with --selftest so the hermetic cell exercises the
+# exact invocation line used by the live gate.
+wire_zone_dmz_up() {
+    INCUS_REMOTE="$INCUS_REMOTE" MOUSE_TARGET_NAME="$DMZ_HOST" MOUSE_TARGET_V4="$DMZ_ADDR" \
+    MOUSE_TARGET_IPERF_PROVIDER=units \
+    MOUSE_TARGET_V6="$DMZ_TARGET_V6" MOUSE_TARGET_PF="$DMZ_TARGET_PF" MOUSE_TARGET_VLAN="$DMZ_TARGET_VLAN" \
+    $SG "bash ${SCRIPT_DIR}/mouse-target-setup.sh up"
+}
 if [[ "$MODE" == selftest ]]; then
     pass=0
     fail=0
@@ -440,6 +451,133 @@ if [[ "$MODE" == selftest ]]; then
     check "wrong pair identity is VOID" VOID 2 0 12 "${BAD[@]}"
     check "one-cell shortcut is VOID" VOID 2 0 1 deny:trust-'>'untrust 1 1000 0 1000 0 1000 1000 1000 1000
     check "checksum corruption fails" FAIL 1 3 12 "${MATRIX[@]}"
+    # #19042: hermetic DMZ prober provisioning under REAL tcp/udp/loss cluster
+    # envs. Sources cluster-env.sh, computes DMZ_HOST identically to live mode,
+    # and invokes the real wire_zone_dmz_up -> mouse-target-setup.sh up against
+    # a stubbed incus and private cluster lock. Proves the inline
+    # MOUSE_TARGET_NAME override survives re-sourcing cluster-env.sh so DMZ up
+    # targets <remote>:xpf-zone-matrix-dmz (never xpf-{tcp,udp,mouse}-target),
+    # runs the #18576 claim probe with DMZ_GW4, pins VLAN 50 only, and enables
+    # 12 mouse-iperf3 units (provider=units over tcp/udp's socket default).
+    MATRIX_DMZ_TMPDIRS=()
+    matrix_dmz_cleanup() {
+        if ((${#MATRIX_DMZ_TMPDIRS[@]} > 0)); then
+            rm -rf "${MATRIX_DMZ_TMPDIRS[@]}"
+        fi
+    }
+    trap matrix_dmz_cleanup EXIT INT TERM
+    matrix_dmz_up_case() {
+        local cname="$1" tname="$2" want_v4="$3" want_v6="$4" want_gw4="$5"
+        local tmp_base="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+        local d rc want_ref="${cname}:xpf-zone-matrix-dmz"
+        local ilog elog unit enable_cnt dmz_up_def ok=1
+        mkdir -p "$tmp_base" 2>/dev/null || true
+        d="$(mktemp -d "${tmp_base}/wire-zone-dmz-up.XXXXXX")" || {
+            echo "  FAIL  DMZ up under ${cname} env: mktemp failed under ${tmp_base}"
+            fail=$((fail + 1))
+            return 1
+        }
+        MATRIX_DMZ_TMPDIRS+=("$d")
+        mkdir -p "${d}/bin" "${d}/lock"
+        cat >"${d}/bin/incus" <<'DMZSTUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_INCUS_LOG:?}"
+case "$*" in
+  *"--format json"*)
+    if [[ "${2:-}" == *: ]]; then name="${3:-}"; else name="${2:-}"; fi
+    printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
+    exit 0 ;;
+  *"/proc/sys/kernel/random/boot_id"*) printf '00000000-0000-0000-0000-000000000001\n'; exit 0 ;;
+esac
+case "$1" in
+  info)
+    if [[ -e "${STUB_CREATED:?}" ]]; then exit 0; fi
+    echo 'Error: Failed to fetch instance "x" in project "default": Instance not found' >&2
+    exit 1 ;;
+  init)
+    : > "${STUB_CREATED:?}"
+    exit 0 ;;
+  config)
+    if [[ "${2:-}" == device && "${3:-}" == get ]]; then exit 1; fi
+    exit 0 ;;
+  list)
+    echo "${3:-xpf-zone-matrix-dmz},RUNNING"; exit 0 ;;
+  file|start) exit 0 ;;
+  exec)
+    exec_ref="${2:-}"
+    shift; shift; [[ "${1:-}" == "--" ]] && shift
+    cmd="$*"
+    printf '%s\n' "$cmd" >> "${STUB_EXEC_LOG:?}"
+    printf '%s :: %s\n' "$exec_ref" "${cmd%%$'\n'*}" >> "${STUB_EXEC_LOG}.ref"
+    case "$cmd" in
+      *"ip link show eth0"*) exit 0 ;;
+      *"ip -br -4 addr show"*) echo "eth0 UP"; exit 0 ;;
+      *"ip -4 addr show"*) exit 0 ;;
+      *"grep '^# claim-probe: SKIPPED'"*) exit 0 ;;
+      "python3 - "*)
+        read -r _ _ _target _control _ <<<"$cmd"
+        echo "iface eth0 10:66:6a:8b:91:a4"
+        echo "reply ${_control} 02:bf:72:16:01:00 probe"
+        exit 0 ;;
+      *"sha256sum /usr/local/bin/mouse-echo.py"*) echo "missing  /usr/local/bin/mouse-echo.py"; exit 0 ;;
+      *"iperf-listeners (#19022)"*) exit 1 ;;
+      *"unit-state (#19022)"*)
+        for p in $(seq 5200 5211); do echo "$p loaded enabled active"; done; exit 0 ;;
+      *systemctl*is-active*) echo active; exit 0 ;;
+      *) exit 0 ;;
+    esac ;;
+esac
+exit 0
+DMZSTUB
+        chmod +x "${d}/bin/incus"
+        ilog="${d}/incus.log"; elog="${d}/exec.log"
+        : >"$ilog"; : >"$elog"; : >"${elog}.ref"
+        dmz_up_def="$(declare -f wire_zone_dmz_up)"
+        env -i PATH="${d}/bin:${PATH}" \
+            TMPDIR="$d" \
+            SCRIPT_DIR="$SCRIPT_DIR" \
+            BPFRX_CLUSTER_ENV="test/incus/${cname}-userspace-cluster.env" \
+            STUB_INCUS_LOG="$ilog" STUB_EXEC_LOG="$elog" STUB_CREATED="${d}/created" \
+            XPF_CLUSTER_LOCK="${d}/lock/lock" XPF_CLUSTER_OWNER="${d}/lock/owner" \
+            XPF_CLUSTER_EPOCH="${d}/lock/epoch" XPF_CLUSTER_EPOCH_STATE_DIR="${d}/lock" \
+            XPF_CLUSTER_BUILD_PROBE=0 \
+            WIRE_ZONE_DMZ_UP_DEF="$dmz_up_def" \
+            bash -c '
+                eval "$WIRE_ZONE_DMZ_UP_DEF"
+                source "${SCRIPT_DIR}/cluster-env.sh"
+                INCUS_REMOTE="${INCUS_REMOTE:-loss}"
+                DMZ_HOST="${DMZ_HOST:-${DMZ_TARGET_NAME}}"
+                DMZ_HOST="${DMZ_HOST#*:}"
+                SG="sh -c"
+                wire_zone_dmz_up
+            ' >"${d}/out" 2>&1
+        rc=$?
+        unit="$(awk '/cat > \/etc\/systemd\/system\/mouse-addr\.service/{f=1} f{print} f&&/^UNIT/{exit}' "$elog")"
+        enable_cnt="$(grep -c "^${want_ref} :: systemctl enable --now mouse-iperf3@" "${elog}.ref" || true)"
+        [[ "$rc" == 0 ]] || ok=0
+        grep -q "^init images:debian/trixie ${want_ref}$" "$ilog" || ok=0
+        grep -q "^config device add ${want_ref} eth0 nic nictype=sriov parent=mlx0 vlan=50$" "$ilog" || ok=0
+        ! grep -q "$tname" "$ilog" || ok=0
+        grep -q "^${want_ref} :: python3 - ${want_v4} ${want_gw4} eth0$" "${elog}.ref" || ok=0
+        [[ "$unit" == *"addr replace ${want_v4}/24 dev eth0"* \
+            && "$unit" == *"addr replace ${want_v6}/64 dev eth0"* \
+            && "$unit" != *"172.16.80."* ]] || ok=0
+        grep -q "^${want_ref} :: sh -c cat > '/etc/systemd/system/mouse-iperf3@.service'" "${elog}.ref" || ok=0
+        [[ "$enable_cnt" == 12 ]] || ok=0
+        if ((ok)); then
+            echo "  PASS  DMZ up under ${cname} env targets ${want_ref} (never ${tname}), probes ${want_v4} via ${want_gw4}, pins VLAN 50 with provider=units"
+            pass=$((pass + 1))
+        else
+            echo "  FAIL  DMZ up under ${cname} env (rc=${rc}, want_ref=${want_ref}, enable_cnt=${enable_cnt})"
+            echo "  --- incus.log ---"; cat "$ilog"
+            echo "  --- out ---"; cat "${d}/out"
+            fail=$((fail + 1))
+        fi
+        rm -rf "$d"
+    }
+    matrix_dmz_up_case tcp xpf-tcp-target 172.16.50.211 2001:559:8585:50::211 172.16.50.42
+    matrix_dmz_up_case udp xpf-udp-target 172.16.50.212 2001:559:8585:50::212 172.16.50.43
+    matrix_dmz_up_case loss xpf-mouse-target 172.16.50.201 2001:559:8585:50::201 172.16.50.8
     echo "  wire-zone-matrix selftest: $pass passed, $fail failed"
     [[ "$fail" -eq 0 && "$pass" -gt 0 ]] || exit 1
     exit 0
@@ -710,16 +848,12 @@ if grep -q "$POLICY_PREFIX\|$APP_NAME\|$BROKEN_POLICY" <<<"$POLICY_SNAP$APP_SNAP
 # defaulting to loss, so on tcp/udp the DMZ prober was created/checked on
 # the wrong remote. Setup output is preserved on failure, not discarded.
 # The prober is a container this setup builds, so it serves its own iperf3
-# ports: `units` (#19022). That reaches the prober on loss only. The tcp/udp
-# env files assign MOUSE_TARGET_NAME unconditionally, and the child re-sources
-# cluster-env.sh, so there the inline name is overwritten. This `up` then
-# targets the cluster's VLAN-80 iperf target with VLAN-50 values and stops at
-# the #18576 claim probe before writing any unit (#19042).
+# ports: `units` (#19022). The tcp/udp env files default MOUSE_TARGET_NAME
+# with `${MOUSE_TARGET_NAME:-...}` (#19042), so the inline overrides reach
+# `${INCUS_REMOTE}:${DMZ_HOST}` (`<remote>:xpf-zone-matrix-dmz`) on loss,
+# tcp, and udp alike instead of hitting the VLAN-80 iperf target.
 DMZ_SETUP_LOG="$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-wire-zone-matrix-dmz-setup.XXXXXX")" || fail_void harness-void
-if ! INCUS_REMOTE="$INCUS_REMOTE" MOUSE_TARGET_NAME="$DMZ_HOST" MOUSE_TARGET_V4="$DMZ_ADDR" \
-MOUSE_TARGET_IPERF_PROVIDER=units \
-MOUSE_TARGET_V6="$DMZ_TARGET_V6" MOUSE_TARGET_PF="$DMZ_TARGET_PF" MOUSE_TARGET_VLAN="$DMZ_TARGET_VLAN" \
-$SG "bash ${SCRIPT_DIR}/mouse-target-setup.sh up" >"$DMZ_SETUP_LOG" 2>&1; then
+if ! wire_zone_dmz_up >"$DMZ_SETUP_LOG" 2>&1; then
     echo "REFUSE: DMZ prober setup failed on ${INCUS_REMOTE}:${DMZ_HOST}; setup output follows" >&2
     cat "$DMZ_SETUP_LOG" >&2 || true
     rm -f "$DMZ_SETUP_LOG"
