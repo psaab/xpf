@@ -127,38 +127,79 @@ func validateVRRPGroupChildrenAST15046(nodes []*Node, prefix string, lenient boo
 		}
 		return nil
 	}
-	var walk func(nodes []*Node, prefix string) error
-	walk = func(nodes []*Node, prefix string) error {
+	reportMissingValue := func(idPath, tok string) error {
+		tail := "the commit is refused"
+		if lenient {
+			tail = "it compiles to NOTHING: it commits clean, renders in `show configuration`, and has no effect"
+		}
+		msg := fmt.Sprintf("%s: %q requires a value (missing value) — %s (#15046)", idPath, tok, tail)
+		if !lenient {
+			return fmt.Errorf("%s", msg)
+		}
+		if !seen[msg] {
+			seen[msg] = true
+			warnings = append(warnings, msg)
+		}
+		return nil
+	}
+	var walk func(nodes []*Node, prefix, family string) error
+	walk = func(nodes []*Node, prefix, family string) error {
 		for _, n := range nodes {
 			if n == nil || len(n.Keys) == 0 {
 				continue
 			}
 			nodePath := joinNodePath(prefix, safeVRRPPathKeys(n))
+			// Thread the enclosing address family (`inet` / `inet6`) across
+			// both AST shapes (`family inet { ... }` with Keys=["family","inet"]
+			// and `family { inet { ... } }` with nested child nodes, #17196)
+			// so packed multi-value VIP checks enforce family match even on
+			// dual-stack units (#19198).
+			if n.Name() == "family" {
+				for _, m := range familyMembers(n) {
+					if m.AfNode == nil || len(m.AfNode.Keys) == 0 {
+						continue
+					}
+					nextFamily := ""
+					if m.Af == "inet" || m.Af == "inet6" {
+						nextFamily = m.Af
+					}
+					if m.AfNode == n {
+						if err := walk(n.Children, nodePath, nextFamily); err != nil {
+							return err
+						}
+					} else {
+						if err := walk([]*Node{m.AfNode}, nodePath, nextFamily); err != nil {
+							return err
+						}
+					}
+				}
+				continue
+			}
 			if n.Name() == "vrrp-group" {
 				idPath := joinNodePath(prefix, vrrpGroupIDKeys(n))
-				if err := checkVRRPGroupChildren15046(n, idPath, permitted, declared, trackPermitted, trackDeclared, report); err != nil {
+				if err := checkVRRPGroupChildren15046(n, idPath, family, permitted, declared, trackPermitted, trackDeclared, report, reportMissingValue); err != nil {
 					return err
 				}
 			}
 			if n.Name() == "vrrp-inet6-group" {
 				idPath := joinNodePath(prefix, vrrpGroupIDKeys(n))
-				if err := checkVRRPGroupChildren15046(n, idPath, permitted6, declared6, trackPermitted, trackDeclared, report); err != nil {
+				if err := checkVRRPGroupChildren15046(n, idPath, family, permitted6, declared6, trackPermitted, trackDeclared, report, reportMissingValue); err != nil {
 					return err
 				}
 			}
-			if err := walk(n.Children, nodePath); err != nil {
+			if err := walk(n.Children, nodePath, family); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := walk(nodes, prefix); err != nil {
+	if err := walk(nodes, prefix, ""); err != nil {
 		return warnings, err
 	}
 	return warnings, nil
 }
 
-func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]bool, declared []string, trackPermitted map[string]bool, trackDeclared []string, report func(string, string, []string) error) error {
+func checkVRRPGroupChildren15046(vg *Node, idPath, family string, permitted map[string]bool, declared []string, trackPermitted map[string]bool, trackDeclared []string, report func(string, string, []string) error, reportMissingValue func(string, string) error) error {
 	// Keys-packed run on the group node itself: tokens past the
 	// identity (`vrrp-group <id>`) are property spellings. A token
 	// that is not a declared property and not a declared property's
@@ -168,6 +209,9 @@ func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]b
 	keys := vg.Keys
 	for i := 2; i < len(keys); i++ {
 		tok := keys[i]
+		if vg.KeyBracketed(i) {
+			return report(idPath, tok, declared)
+		}
 		if isApplyStatementKeyword(tok) {
 			break
 		}
@@ -181,18 +225,34 @@ func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]b
 			// `virtual-inet6-address`, args=1, multi, ValueCIDR) packs
 			// either a bracketed list (`[ A B ]`) or a bare multi-value
 			// run (`A B`) into Keys (#15050, #19198). Validate position
-			// 1..N symmetrically rather than skipping `child.args`
-			// blindly before the loop: otherwise an invalid/unknown or
-			// wrong-family token in position 1 followed by a valid VIP
-			// (`virtual-address zzbogus 10.0.61.3/24;`) would slip past
-			// strict compile. Unknown statements (`zzbogus`), invalid
-			// CIDRs (`10.0.61.3/33`), wrong-family tokens on inet6
-			// groups, and sibling keywords (`priority`, `track`,
-			// `apply-groups`) stop the run and remain judged by this
-			// loop.
+			// 1..N symmetrically across BOTH bracketed and bare tokens
+			// rather than bypassing validation for bracketed tokens or
+			// skipping `child.args` blindly before the loop:
+			// - Any invalid/unknown/wrong-family token or keyword inside
+			//   brackets (`[ 10.0.61.1/24 priority 200 ]`) fails closed
+			//   immediately instead of escaping to the outer loop.
+			// - Zero consumed VIP values (`virtual-address;` or
+			//   `virtual-address priority 200 ...`) fails closed as a
+			//   missing value (or reports the invalid position-1 token).
+			// - Bare sibling keywords (`priority`, `track`, `apply-groups`)
+			//   after >=1 valid VIP stop the run cleanly and remain judged
+			//   by the outer loop.
 			if child.multi && child.valueType == ValueCIDR {
-				for i+1 < len(keys) && (vg.KeyBracketed(i+1) || isPackedVRRPMultiValue19198(vg.Name(), tok, keys[i+1], child)) {
+				start := i
+				for i+1 < len(keys) && isPackedVRRPMultiValue19198(family, vg.Name(), tok, keys[i+1], child) {
 					i++
+				}
+				if i+1 < len(keys) && vg.KeyBracketed(i+1) {
+					return report(idPath, keys[i+1], declared)
+				}
+				if i == start {
+					if i+1 >= len(keys) || permitted[keys[i+1]] || isApplyStatementKeyword(keys[i+1]) {
+						if err := reportMissingValue(idPath, tok); err != nil {
+							return err
+						}
+					} else {
+						return report(idPath, keys[i+1], declared)
+					}
 				}
 			} else {
 				i += child.args
@@ -245,17 +305,18 @@ func checkVRRPGroupChildren15046(vg *Node, idPath string, permitted map[string]b
 	return nil
 }
 
-// isPackedVRRPMultiValue19198 reports whether tok is a bare value token for
+// isPackedVRRPMultiValue19198 reports whether tok is a valid value token for
 // a Keys-packed multi-value VRRP leaf (`virtual-address` or
 // `virtual-inet6-address`, both args=1, multi=true, valueType=ValueCIDR).
 // ParseVRRPVIP (the repo-wide VIP parse, #17150) recognizes every IPv4/IPv6
 // CIDR or bare IP literal (#16558) while refusing unknown statements
 // (`zzbogus`), invalid CIDRs (`10.0.61.3/33`), and sibling keywords
 // (`priority`, `track`, `apply-groups`), so strict unknown-statement
-// rejection (#15046) stays intact across positions 1..N. For v6-only
-// contexts (`vrrp-inet6-group` or `virtual-inet6-address`), IPv4 tokens are
-// rejected fail-closed even on dual-stack units.
-func isPackedVRRPMultiValue19198(groupName, leafName, tok string, child *schemaNode) bool {
+// rejection (#15046) stays intact across positions 1..N for both bracketed
+// and bare runs. Family match is enforced fail-closed even on dual-stack
+// units: IPv6-only when `family == "inet6"`, `groupName == "vrrp-inet6-group"`,
+// or `leafName == "virtual-inet6-address"`; IPv4-only when `family == "inet"`.
+func isPackedVRRPMultiValue19198(family, groupName, leafName, tok string, child *schemaNode) bool {
 	if child == nil || !child.multi || child.valueType != ValueCIDR {
 		return false
 	}
@@ -263,8 +324,11 @@ func isPackedVRRPMultiValue19198(groupName, leafName, tok string, child *schemaN
 	if !ok {
 		return false
 	}
-	if (groupName == "vrrp-inet6-group" || leafName == "virtual-inet6-address") && !p.Addr().Is6() {
-		return false
+	if family == "inet6" || groupName == "vrrp-inet6-group" || leafName == "virtual-inet6-address" {
+		return p.Addr().Is6()
+	}
+	if family == "inet" {
+		return p.Addr().Is4()
 	}
 	return true
 }
