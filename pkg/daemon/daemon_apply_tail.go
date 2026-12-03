@@ -607,8 +607,14 @@ func (d *Daemon) reconcileClusterTransportBinding(cfg *config.Config, restartOwe
 		(cfg.Chassis.Cluster.FabricInterface == "" && cfg.Chassis.Cluster.Fabric1Interface == "")
 	if d.cluster == nil || d.daemonCtx == nil {
 		if removingFabric {
-			_, generation, epochActive := d.clusterCommsStateSnapshot()
-			if epochActive {
+			active, generation, epochActive := d.clusterCommsStateSnapshot()
+			activeHadFabric := active.FabricInterface != "" || active.Fabric1Interface != ""
+			// #19156: when daemonCtx is nil we cannot restart cluster comms.
+			// Do not tear down a live fabric-less cluster epoch (which stops
+			// heartbeat and clears HeartbeatRestartOwed) while cluster config
+			// is still present and the active epoch carried no fabric; only
+			// clear any stale fabric-segment watcher for this generation.
+			if epochActive && (d.cluster == nil || cfg == nil || cfg.Chassis.Cluster == nil || activeHadFabric) {
 				d.stopClusterCommsAndClearFabricWatcher()
 			} else {
 				d.clearFabricSegmentWatcherForGeneration(generation)
