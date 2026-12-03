@@ -171,7 +171,10 @@ func TestAttributionKeepsThePromotedConfigWhenItCannotBeCompared9641(t *testing.
 		"set security ike gateway gw-dhcp external-interface ge-0/0/4.0",
 		"set security ipsec vpn dyn ike gateway gw-dhcp",
 		"set security ipsec vpn dyn pre-shared-key fixture-secret",
-		"set security ipsec vpn dyn bind-interface st0",
+		// #17779/#19157: blue uses st1 and blue-red uses st0; give dyn its own
+		// bind-interface so strict compile fails on the #9624 SA-name collision
+		// alone rather than the shared-bind capture-plan gate.
+		"set security ipsec vpn dyn bind-interface st2",
 	)
 	if _, err := ipsec.ExpectedLoadedConns(store.ActiveConfig()); err == nil {
 		t.Fatal("FIXTURE: the promoted config must be uncomparable (a DHCP-derived local address)")
