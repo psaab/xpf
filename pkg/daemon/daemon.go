@@ -462,6 +462,7 @@ type Daemon struct {
 	ipsecRebindCancel  context.CancelFunc
 	ipsecRebindWg      sync.WaitGroup
 	ipsecRebindStopped bool
+	ipsecRebindJoined  bool
 	// ipsecRebindRetryEvery overrides the retry cadence (tests); 0 =
 	// ipsecRebindRetryInterval.
 	ipsecRebindRetryEvery time.Duration
@@ -2351,12 +2352,18 @@ type Daemon struct {
 	// fabricStateResubBackoff: Zero ⇒ nlWatchBackoffDefault (#4031).
 	fabricStateResubBackoff time.Duration
 
-	// #19108 shutdown-budget test seams (zero/nil in production).
-	// shutdownBudgetOverride replaces shutdownTotalBudget (16s) with a short
+	// #19108 shutdown-budget seams (zero/nil in production).
+	// shutdownBudgetOverride replaces shutdownTotalBudget (17s) with a short
 	// test budget so hang/priority tests finish in milliseconds.
 	// shutdownStepObserver records each bounded step's name and completion.
-	shutdownBudgetOverride time.Duration
-	shutdownStepObserver   func(step string, completed bool)
+	// shutdownSchedulerBudgetArmed / shutdownSchedulerJoinBudget bound
+	// stopPolicySchedulerLoopWithContext's schedulerWg.Wait inside
+	// runShutdownSequence even when the remaining budget is 0.
+	shutdownBudgetOverride       time.Duration
+	shutdownStepObserver         func(step string, completed bool)
+	shutdownSchedulerBudgetArmed atomic.Bool
+	shutdownSchedulerJoinBudget  atomic.Int64
+	shutdownSchedulerJoined      atomic.Bool
 }
 
 // grpcReadyChan returns the lazily initialized notification channel for

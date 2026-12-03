@@ -506,7 +506,9 @@ func (m *Manager) apply(ctx context.Context, cfg *config.RPMConfig, burstProbeNa
 	m.mu.Unlock()
 
 	probeCtx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
 	m.cancel = cancel
+	m.mu.Unlock()
 
 	for _, probe := range cfg.Probes {
 		for _, test := range probe.Tests {
@@ -534,12 +536,33 @@ func (m *Manager) apply(ctx context.Context, cfg *config.RPMConfig, burstProbeNa
 	}
 }
 
+// Cancel stops all running probe contexts and clears transition/event callbacks
+// without waiting for probe goroutines to exit (#19108). Called ahead of HA
+// teardown so probes cannot trip ipmon or eventEngine during Tier 2 while
+// StopAll performs the bounded goroutine join later.
+func (m *Manager) Cancel() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	cancel := m.cancel
+	m.onTransition = nil
+	m.onEvent = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // StopAll stops all running probes.
 func (m *Manager) StopAll() {
-	if m.cancel != nil {
-		m.cancel()
+	m.mu.Lock()
+	cancel := m.cancel
+	m.cancel = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
 		m.wg.Wait()
-		m.cancel = nil
 	}
 	m.mu.Lock()
 	m.results = make(map[string]*ProbeResult)

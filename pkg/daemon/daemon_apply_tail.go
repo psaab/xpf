@@ -997,6 +997,12 @@ func (d *Daemon) initEventEngine() {
 		return
 	}
 	d.eventEngine = eventengine.New(d.store, func(ctx context.Context, comment string) (*config.Config, error) {
+		// #19108: refuse autonomous event-engine commits once daemon shutdown
+		// has fenced background applies, so Tier 2's own VIP/FRR/dataplane
+		// teardown cannot trigger a mid-shutdown commitAndApply.
+		if d.applyFencedForBackground() {
+			return nil, context.Canceled
+		}
 		// #6808: the event engine is an autonomous system committer with no
 		// config-lock session, so it states that explicitly. It must never be
 		// the zero authority, which is rejected.

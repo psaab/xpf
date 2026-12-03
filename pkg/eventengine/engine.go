@@ -962,7 +962,14 @@ func (e *Engine) startWorker() {
 // commits would abort anyway. Instead every abandoned action is counted in
 // DroppedShutdown, the queue gauge is reset to zero, and a single INFO log names
 // the count — the drain the old docstring claimed, made honest.
-func (e *Engine) Close() {
+// BeginShutdown non-blockingly closes stopCh and cancels the engine's lifetime
+// context so no new remediation actions start and any in-flight commitFn aborts
+// immediately (#19108). Safe to call ahead of Close; Close still joins workers
+// and accounts abandoned actions.
+func (e *Engine) BeginShutdown() {
+	if e == nil {
+		return
+	}
 	e.stopOnce.Do(func() {
 		close(e.stopCh)
 		// Cancel the lifetime context so a remediation commit in flight
@@ -971,6 +978,10 @@ func (e *Engine) Close() {
 			e.lifeCancel()
 		}
 	})
+}
+
+func (e *Engine) Close() {
+	e.BeginShutdown()
 	e.workerWG.Wait()
 	e.deferredWorkerWG.Wait()
 	// Count parked deferred actions as shutdown-abandoned (#15021).
