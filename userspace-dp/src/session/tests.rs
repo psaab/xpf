@@ -8005,18 +8005,28 @@ fn expire_holds_all_peer_synced_origins() {
 
 #[test]
 fn expire_ages_shared_promote_origin() {
-    // SharedPromote is set only on the active node (is_peer_synced()
-    // false) -> must AGE, not hold (resolves SMR M3).
-    let mut table = SessionTable::new();
+    // SharedPromote ages on the active owner of its RG (forwards_here = true;
+    // resolves SMR M3). On a whole-node standby (`&[]`, forwards_here = false),
+    // #19065 routes SharedPromote through the standby HOLD so an off-RG
+    // restored copy never emits a live Close.
+    let mut active_table = SessionTable::new();
     let key = key_v4();
     let then = 1_000_000_000u64;
-    install_synced_tcp_origin(&mut table, &key, 1, then, SessionOrigin::SharedPromote);
-    table.last_gc_ns = then + 301_000_000_000;
-    // Node forwards nothing, but the entry is not peer-synced and
-    // node_active is false -> (peer_synced || node_active) false -> AGE.
-    let expired = run_expire_ha(&mut table, past_tcp_timeout(then), &[], &|_| 0);
-    assert_eq!(expired.len(), 1, "SharedPromote must age");
-    assert_eq!(table.last_pop_stats().held_standby, 0);
+    install_synced_tcp_origin(&mut active_table, &key, 1, then, SessionOrigin::SharedPromote);
+    active_table.last_gc_ns = then + 301_000_000_000;
+    let expired = run_expire_ha(&mut active_table, past_tcp_timeout(then), &[1], &|_| 0);
+    assert_eq!(expired.len(), 1, "SharedPromote must age on active owner");
+    assert_eq!(active_table.last_pop_stats().held_standby, 0);
+
+    let mut standby_table = SessionTable::new();
+    install_synced_tcp_origin(&mut standby_table, &key, 1, then, SessionOrigin::SharedPromote);
+    standby_table.last_gc_ns = then + 301_000_000_000;
+    let expired = run_expire_ha(&mut standby_table, past_tcp_timeout(then), &[], &|_| 0);
+    assert!(
+        expired.is_empty(),
+        "#19065: SharedPromote on whole-node standby must hold, not age"
+    );
+    assert_eq!(standby_table.last_pop_stats().held_standby, 1);
 }
 
 #[test]
@@ -8440,6 +8450,100 @@ fn expire_fabric_ingress_ages_normally() {
     let expired = run_expire_ha(&mut table, past_tcp_timeout(then), &[], &|_| 0);
     assert_eq!(expired.len(), 1, "fabric_ingress synced must age");
     assert_eq!(table.last_pop_stats().held_standby, 0);
+}
+
+#[test]
+fn expire_holds_fabric_promoted_shared_promote_on_non_forwarding_node_19065() {
+    // #19065: a SharedPromote copy promoted from a fabric hit
+    // (`fabric_ingress = true`) must obey the standby hold when this node does
+    // not forward its owner RG — both on a split-RG node (`&[2]`) and on a
+    // whole-node standby (`&[]`) — and must emit ZERO Close deltas both during
+    // HOLD and when ReapStaleSynced reclaims it past the stale ceiling.
+    for active_rgs in [&[2i32][..], &[][..]] {
+        let mut table = SessionTable::new();
+        table.set_timeouts(SessionTimeouts::from_seconds(300, 0, 0));
+        let key = key_v4();
+        let then = 1_000_000_000u64;
+        let mut md = metadata();
+        md.owner_rg_id = 1;
+        md.fabric_ingress = true;
+        assert!(table.install_with_protocol_with_origin(
+            key.clone(),
+            decision(),
+            md,
+            SessionOrigin::SharedPromote,
+            then,
+            PROTO_TCP,
+            0x10,
+        ));
+        let _ = table.drain_deltas(8);
+
+        let hold_at = past_tcp_timeout(then);
+        table.last_gc_ns = hold_at - 1_000_000_000;
+        let expired = run_expire_ha(&mut table, hold_at, active_rgs, &|_| 0);
+        assert!(
+            expired.is_empty(),
+            "#19065 (active_rgs={active_rgs:?}): fabric-promoted SharedPromote must HOLD off-RG"
+        );
+        assert_eq!(table.last_pop_stats().held_standby, 1);
+        assert!(
+            table
+                .drain_deltas(16)
+                .iter()
+                .all(|d| d.kind != SessionDeltaKind::Close),
+            "#19065 (active_rgs={active_rgs:?}): HOLD must emit zero Close deltas"
+        );
+
+        // Past the 3x stale-synced ceiling: ReapStaleSynced reclaims locally
+        // with ZERO Close deltas (neither queued nor overflow).
+        let ceiling_at = hold_at + 3 * 300_000_000_000 + 2_000_000_000;
+        table.last_gc_ns = ceiling_at - 1_000_000_000;
+        let expired = run_expire_ha(&mut table, ceiling_at, active_rgs, &|_| 0);
+        assert_eq!(expired.len(), 1, "stale ceiling reaps locally");
+        assert_eq!(table.last_pop_stats().reaped_stale_synced, 1);
+        assert!(
+            expired[0].overflow_close.is_none(),
+            "#19065 (active_rgs={active_rgs:?}): ReapStaleSynced must not produce overflow_close"
+        );
+        assert!(
+            table
+                .drain_deltas(16)
+                .iter()
+                .all(|d| d.kind != SessionDeltaKind::Close),
+            "#19065 (active_rgs={active_rgs:?}): ReapStaleSynced must emit zero Close deltas"
+        );
+    }
+
+    // Positive twin: when THIS node actively owns RG 1 (`&[1]`), an idle
+    // fabric-promoted SharedPromote copy ages cleanly and emits its Close.
+    let mut table = SessionTable::new();
+    table.set_timeouts(SessionTimeouts::from_seconds(300, 0, 0));
+    let key = key_v4();
+    let then = 1_000_000_000u64;
+    let mut md = metadata();
+    md.owner_rg_id = 1;
+    md.fabric_ingress = true;
+    assert!(table.install_with_protocol_with_origin(
+        key.clone(),
+        decision(),
+        md,
+        SessionOrigin::SharedPromote,
+        then,
+        PROTO_TCP,
+        0x10,
+    ));
+    let _ = table.drain_deltas(8);
+    table.last_gc_ns = then + 301_000_000_000;
+    let expired = run_expire_ha(&mut table, past_tcp_timeout(then), &[1], &|_| 0);
+    assert_eq!(expired.len(), 1, "active owner must age fabric-promoted SharedPromote");
+    assert_eq!(table.last_pop_stats().held_standby, 0);
+    assert!(
+        table
+            .drain_deltas(16)
+            .iter()
+            .any(|d| d.kind == SessionDeltaKind::Close && d.key == key),
+        "active owner must emit Close delta for idle fabric-promoted SharedPromote"
+    );
 }
 
 #[test]
