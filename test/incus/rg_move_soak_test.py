@@ -732,7 +732,9 @@ class FakeCluster:
         self.events = []  # (lan_t0, lan_t1, kind)
         self._status_lock = threading.Lock()
         self.v6_neigh_initial = None
+        self.v6_neigh_rc = 0
         self.v6_neigh_after = None
+        self.v6_neigh_after_rc = 0
         self.v6_probe_resolves = True
         self.v6_probe_rc = 0
         self.v6_probe_out = "1 packets transmitted, 1 received, 0% packet loss"
@@ -740,6 +742,7 @@ class FakeCluster:
         self.v6_owner_addrs_calls = []
         self._v6_probed = False
         self.last_v6_route_raw = ""
+        self.last_neigh_rc = 0
         clock.listeners.append(self._tick)
 
     # -- cluster -------------------------------------------------------
@@ -939,9 +942,13 @@ class FakeCluster:
     def neigh(self, addr, dev=""):
         if ":" in addr and self.v6_neigh_initial is not None:
             if not self._v6_probed:
+                self.last_neigh_rc = self.v6_neigh_rc
                 return self.v6_neigh_initial
+            self.last_neigh_rc = self.v6_neigh_after_rc
             if not self.v6_probe_resolves:
                 return "" if self.v6_neigh_after is None else self.v6_neigh_after
+        else:
+            self.last_neigh_rc = 0
         return f"{addr} dev {dev or 'eth0'} lladdr {MACS[(self.forwarder(2), 2)]} REACHABLE"
 
     def lan_v6_router(self):
@@ -3055,25 +3062,165 @@ class V6RouterPreflight19192(unittest.TestCase):
             calls.append((ref, argv, timeout))
             if argv[:3] == ["ip", "-6", "route"]:
                 return 0, "default via fe80::bf72:16:2 dev eth0 proto ra metric 1024\n"
+            if argv[:3] == ["ip", "-6", "neigh"]:
+                return 124, ""
             if argv[:1] == ["ping"]:
                 return 0, "1 packets transmitted, 1 received\n"
             if argv[:3] == ["ip", "-6", "addr"]:
-                return 0, f"5: {argv[-1]}: inet6 fe80::bf72:16:2/64 scope link\n"
+                if argv[-1] == "ge-0-0-1":
+                    return 0, "5: ge-0-0-1: inet6 fe80::bf72:16:2/64 scope link\n"
+                if argv[-1] == "ge-0-0-9":
+                    return 1, ""
+                return 2, ""
             return 0, ""
 
         cluster._exec = fake_exec
         self.assertEqual(cluster.lan_v6_router(), ("fe80::bf72:16:2", "eth0"))
         self.assertEqual(cluster.last_v6_route_raw, "default via fe80::bf72:16:2 dev eth0 proto ra metric 1024")
+        self.assertEqual(cluster.neigh("fe80::bf72:16:2", "eth0"), "")
+        self.assertEqual(cluster.last_neigh_rc, 124)
         rc, out = cluster.probe_v6_router("fe80::bf72:16:2", "eth0")
         self.assertEqual(rc, 0)
         self.assertIn("1 received", out)
-        addrs = cluster.node_v6_addrs(0, ["ge-0-0-1"])
+        cluster.probe_v6_router("fe80::1", "")
+        cluster.probe_v6_router("fe80::1%eth0", "eth0")
+        addrs = cluster.node_v6_addrs(0, ["ge-0-0-1", "ge-0-0-9"])
         self.assertIn("fe80::bf72:16:2/64", addrs)
+        self.assertIn("ge-0-0-9: rc=1", addrs)
+        self.assertEqual(cluster.node_v6_addrs(0, []), "rc=2")
         self.assertEqual(calls, [
             ("lan", ["ip", "-6", "route", "show", "default"], 10),
-            ("lan", ["ping", "-6", "-c", "1", "-W", "1", "fe80::bf72:16:2%eth0"], 10),
+            ("lan", ["ip", "-6", "neigh", "show", "fe80::bf72:16:2", "dev", "eth0"], 10),
+            ("lan", ["ping", "-6", "-n", "-c", "1", "-W", "1", "--", "fe80::bf72:16:2%eth0"], 10),
+            ("lan", ["ping", "-6", "-n", "-c", "1", "-W", "1", "--", "fe80::1"], 10),
+            ("lan", ["ping", "-6", "-n", "-c", "1", "-W", "1", "--", "fe80::1%eth0"], 10),
             ("fw0", ["ip", "-6", "addr", "show", "dev", "ge-0-0-1"], 10),
+            ("fw0", ["ip", "-6", "addr", "show", "dev", "ge-0-0-9"], 10),
+            ("fw0", ["ip", "-6", "addr", "show"], 10),
         ])
+
+    def _cluster_with_fxp0(self, clock):
+        c = FakeCluster(clock, {1: 0, 2: 0})
+        orig_links = c.links
+
+        def links_with_fxp0(node):
+            base = orig_links(node)
+            if node == 0:
+                return f"2: fxp0: <BROADCAST> mtu 1500\\    link/ether 10:66:6a:cc:b8:04 brd ff:ff:ff:ff:ff:ff\n{base}"
+            return base
+
+        c.links = links_with_fxp0
+        return c
+
+    def test_standby_wrong_rg_and_non_reth_mac_rejected_initially_without_probing(self):
+        cases = (
+            ("standby-node", MACS[(1, 2)], "standby node1"),
+            ("wrong-rg", MACS[(0, 1)], "member of RG1"),
+            ("non-reth-fxp0", "10:66:6a:cc:b8:04", "not a RETH member"),
+        )
+        for label, bad_mac, expected_text in cases:
+            with self.subTest(case=label):
+                clock = FakeClock()
+                c = self._cluster_with_fxp0(clock)
+                raw = f"fe80::bf72:16:2 dev eth0 lladdr {bad_mac} REACHABLE"
+                c.v6_neigh_initial = raw
+                c.v6_probe_resolves = True
+                rc, res, _ = run_fake(c, clock, moves=2, v6=True)
+                self.assertEqual(rc, 2, f"{label} MAC must VOID, not pass")
+                self.assertEqual(c.v6_probe_calls, [], f"{label} MAC must not trigger solicitation")
+                self.assertEqual(c.v6_owner_addrs_calls, [(0, ["ge-0-0-1"])])
+                self.assertIn(expected_text, res["void"])
+                self.assertIn(raw, res["void"])
+                pre = res["preflight"]
+                self.assertEqual(pre["lan_v6_neigh_initial_raw"], raw)
+                self.assertIn("fe80::bf72:16:2/64", pre["lan_v6_owner_addrs"])
+                self.assertNotIn("lan_v6_neigh_solicited", pre)
+
+    def test_standby_wrong_rg_and_non_reth_mac_rejected_after_probe(self):
+        cases = (
+            ("standby-node", MACS[(1, 2)], "standby node1"),
+            ("wrong-rg", MACS[(0, 1)], "member of RG1"),
+            ("non-reth-fxp0", "10:66:6a:cc:b8:04", "not a RETH member"),
+        )
+        for label, bad_mac, expected_text in cases:
+            with self.subTest(case=label):
+                clock = FakeClock()
+                c = self._cluster_with_fxp0(clock)
+                c.v6_neigh_initial = ""
+                c.v6_probe_resolves = False
+                c.v6_neigh_after = f"fe80::bf72:16:2 dev eth0 lladdr {bad_mac} REACHABLE"
+                rc, res, _ = run_fake(c, clock, moves=2, v6=True)
+                self.assertEqual(rc, 2, f"post-probe {label} MAC must VOID, not pass")
+                self.assertEqual(c.v6_probe_calls, [("fe80::bf72:16:2", "eth0")])
+                self.assertEqual(c.v6_owner_addrs_calls, [(0, ["ge-0-0-1"])])
+                self.assertIn(expected_text, res["void"])
+                self.assertIn("after solicitation", res["void"])
+                pre = res["preflight"]
+                self.assertIn("fe80::bf72:16:2/64", pre["lan_v6_owner_addrs"])
+                self.assertNotIn("lan_v6_neigh_solicited", pre)
+
+    def test_non_empty_no_lladdr_or_nonzero_neigh_rc_voids_without_probing(self):
+        cases = (
+            ("stale-no-lladdr", "fe80::bf72:16:2 dev eth0 STALE", 0),
+            ("probe-no-lladdr", "fe80::bf72:16:2 dev eth0 PROBE", 0),
+            ("incus-timeout-rc0", "error: incus exec fake:lan timed out", 0),
+            ("incus-timeout-rc124", "error: incus exec fake:lan timed out", 124),
+            ("empty-nonzero-rc", "", 1),
+        )
+        for label, raw, neigh_rc in cases:
+            with self.subTest(case=label):
+                clock = FakeClock()
+                c = FakeCluster(clock, {2: 0})
+                c.v6_neigh_initial = raw
+                c.v6_neigh_rc = neigh_rc
+                c.v6_probe_resolves = True  # would mask if probed!
+                rc, res, _ = run_fake(c, clock, moves=2, v6=True)
+                self.assertEqual(rc, 2, f"{label} must VOID")
+                self.assertEqual(c.v6_probe_calls, [], f"{label} must NOT call probe_v6_router")
+                self.assertEqual(c.v6_owner_addrs_calls, [(0, ["ge-0-0-1"])])
+                pre = res["preflight"]
+                self.assertEqual(pre["lan_v6_neigh_initial_raw"], raw)
+                self.assertEqual(pre["lan_v6_neigh_initial_rc"], neigh_rc)
+                self.assertIn("fe80::bf72:16:2/64", pre["lan_v6_owner_addrs"])
+                self.assertNotIn("lan_v6_probe_rc", pre)
+                self.assertNotIn("lan_v6_neigh_solicited", pre)
+
+    def test_post_probe_nonzero_neigh_rc_voids(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        c.v6_neigh_initial = ""
+        c.v6_probe_resolves = True
+        c.v6_neigh_after_rc = 124
+        rc, res, _ = run_fake(c, clock, moves=2, v6=True)
+        self.assertEqual(rc, 2)
+        self.assertEqual(c.v6_probe_calls, [("fe80::bf72:16:2", "eth0")])
+        self.assertIn("neigh rc=124", res["void"])
+        self.assertEqual(res["preflight"]["lan_v6_neigh_after_probe_rc"], 124)
+        self.assertNotIn("lan_v6_neigh_solicited", res["preflight"])
+
+    def test_capture_owner_addrs_resilient_to_exception_and_none_owner(self):
+        # Raising inside node_v6_addrs must not abort Soak.run() before writing result.json.
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        c.v6_neigh_initial = "fe80::bf72:16:2 dev eth0 FAILED"
+
+        def broken_addrs(node, ifaces):
+            raise RuntimeError("incus transport dropped")
+
+        c.node_v6_addrs = broken_addrs
+        rc, res, _ = run_fake(c, clock, moves=2, v6=True)
+        self.assertEqual(rc, 2)
+        self.assertEqual(res["preflight"]["lan_v6_owner_addrs"], "error: incus transport dropped")
+        self.assertIn("FAILED", res["void"])
+
+        # owner is None must return "" without calling node_v6_addrs or raising.
+        c2 = FakeCluster(clock, {2: 0})
+        s = soak.Soak(soak.Config(), c2, now_fn=clock.now, sleep_fn=clock.sleep, log=lambda *_: None)
+        s._lan_rg = 2
+        info = {"owners": {2: None}}
+        self.assertEqual(s._capture_lan_v6_owner_addrs(info, None), "")
+        self.assertEqual(c2.v6_owner_addrs_calls, [])
+        self.assertNotIn("lan_v6_owner_node", info)
 
 
 if __name__ == "__main__":
