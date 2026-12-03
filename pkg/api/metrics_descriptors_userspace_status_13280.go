@@ -133,4 +133,9 @@ func (c *xpfCollector) initUserspaceStatus13280Descriptors() {
 		"Packets dropped because a shared-hit materialize found a current shared row that differs from the resolve's capture, or the captured incarnation gone (#19153).",
 		nil, nil,
 	)
+	c.userspaceFlowCacheReplacedEvictions = prometheus.NewDesc(
+		"xpf_userspace_flow_cache_replaced_evictions_total",
+		"Flow-cache hits refused because the backing session row was replaced by another incarnation since the entry was seeded; the replaced subset of the post_hit_session_dead_no_record eviction arm (#19173).",
+		nil, nil,
+	)
 }

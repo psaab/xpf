@@ -695,9 +695,13 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     // as fresh progress and F17 would move the companion's close deadline.
     let carried_close =
         sessions.same_incarnation_close_progress(&replica_key, replica_session_id, replica_decision.nat);
-    let materialized = sessions.upsert_synced_with_origin(
+    // #19173: the install stamps the replica's leak incarnation itself, so
+    // its epoch carry compares it with the replaced row's. A refused install
+    // stamps nothing (the incumbent's provenance is untouched).
+    let materialized = sessions.upsert_synced_with_origin_and_leak(
         install,
         allow_replace_local,
+        replica_leak_incarnation,
     );
     if materialized && let Some(carried_close) = carried_close {
         sessions.carry_close_progress(&replica_key, carried_close, now_ns);
@@ -723,12 +727,9 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
     }
     if !materialized {
         // A refused shared repair must not mutate the incumbent local row's
-        // leak provenance; failed clobber attempts return InstallRefused.
+        // leak provenance: the install above stamps the replica's leak
+        // incarnation only when it installed (#19173 moved the stamp into it).
         return (MaterializeOutcome::InstallRefused, divergence);
-    }
-    // The stamp is evidence for the materialized replica only.
-    if replica_leak_incarnation != 0 {
-        sessions.stamp_leak_incarnation(&replica_key, replica_leak_incarnation);
     }
     let lookup = SessionLookup {
         decision: replica_decision,
