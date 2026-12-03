@@ -716,10 +716,12 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
     protocol: u8,
     tcp_flags: u8,
 ) -> (SessionLookup, bool) {
-    // #16019 fold 3: capture the forward key before the match is consumed —
-    // the reverse row's rev stamp reads the FORWARD entry's counters.
-    let _forward_key_for_rev = forward_match.key.clone();
+    // #16019 fold 3 / #19175 fold 2 (M1): capture the forward identity before
+    // the match is consumed so we can seed synthesized R's closing state from
+    // an already-closing forward row F.
+    let forward_key = forward_match.key.clone();
     let forward_session_id = forward_match.aux.session_id;
+    let forward_nat = forward_match.decision.nat;
     let reverse = build_reverse_session_from_forward_match(
         forwarding,
         ha_state,
@@ -753,6 +755,60 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
             forward_session_id,
         );
     if installed {
+        // #19175 fold 2 (M1): when the matched forward row `F` is already
+        // closing (e.g., `R` crossed its strict idle deadline while `F` was
+        // `CLOSING`), seed `R` with `F`'s mirrored closing state before
+        // publishing/replicating and before the Owner replay runs. A server
+        // FIN|ACK then transitions both halves cleanly to `TIME_WAIT` instead
+        // of leaving `R=CLOSING` / `F=TIME_WAIT`.
+        if protocol == PROTO_TCP {
+            let carried_from_forward = if sessions.entry_with_origin(&forward_key).is_some() {
+                sessions.companion_close_progress_from_forward(
+                    &forward_key,
+                    forward_session_id,
+                    forward_nat,
+                )
+            } else {
+                let shared = lock_shared_recover(shared_sessions);
+                shared.get(&forward_key).and_then(|f| {
+                    if f.decision.nat != forward_nat {
+                        return None;
+                    }
+                    if forward_session_id != 0
+                        && f.session_id != 0
+                        && f.session_id != forward_session_id
+                    {
+                        return None;
+                    }
+                    match crate::session::TcpCloseClass::from_wire(f.tcp_close_class)? {
+                        crate::session::TcpCloseClass::Reset => {
+                            Some(crate::session::CarriedCloseProgress {
+                                reset: true,
+                                fin_own: false,
+                                fin_peer: false,
+                            })
+                        }
+                        crate::session::TcpCloseClass::TimeWait => {
+                            Some(crate::session::CarriedCloseProgress {
+                                reset: false,
+                                fin_own: true,
+                                fin_peer: true,
+                            })
+                        }
+                        crate::session::TcpCloseClass::Closing => {
+                            Some(crate::session::CarriedCloseProgress {
+                                reset: false,
+                                fin_own: false,
+                                fin_peer: false,
+                            })
+                        }
+                    }
+                })
+            };
+            if let Some(carried) = carried_from_forward {
+                sessions.carry_close_progress(reverse_key, carried, now_ns);
+            }
+        }
         sessions.set_source_nat_static(reverse_key, reverse.aux.source_nat_static);
         if reverse_leak_incarnation != 0 {
             sessions.stamp_leak_incarnation(reverse_key, reverse_leak_incarnation);
@@ -776,7 +832,7 @@ pub(in crate::afxdp) fn install_reverse_session_from_forward_match(
         // identity. A worker-local allocation would lose the owner's
         // namespace and fail the shared reverse-incarnation guard.
         session_id: sessions.session_id_for(reverse_key),
-        tcp_close_class: 0, tcp_handshake_state: sessions.handshake_state_wire_for(reverse_key), rev_packets: sessions.rev_packets_for(&crate::session::reverse_session_key(reverse_key, reverse.decision.nat)), fwd_packets: sessions.fwd_packets_for(&crate::session::reverse_session_key(reverse_key, reverse.decision.nat)), pptp_call_ids: 0,
+        tcp_close_class: sessions.close_class_wire_for(reverse_key), tcp_handshake_state: sessions.handshake_state_wire_for(reverse_key), rev_packets: sessions.rev_packets_for(&crate::session::reverse_session_key(reverse_key, reverse.decision.nat)), fwd_packets: sessions.fwd_packets_for(&crate::session::reverse_session_key(reverse_key, reverse.decision.nat)), pptp_call_ids: 0,
         persistent_lease_hold: None,
         source_nat_static: reverse.aux.source_nat_static, };
         publish_shared_session(

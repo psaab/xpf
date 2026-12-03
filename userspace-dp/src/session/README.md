@@ -599,25 +599,33 @@ close after the verdict with R's own direction (`stamp_tcp_close` sets
 baseline. A non-Owner verdict, or a packet a transit guard drops first,
 applies no close, as for a local hit.
 
-**Shared close publication (#19175 fold 1).** No close a worker applied ever
+**Shared close publication (#19175 fold 1 / fold 2).** No close a worker applied ever
 reached the shared maps: this lookup and the #18520 relay consumer mutate the
 worker table only, and a promotion in the same packet publishes the
 pre-replay (open) row. Two readers act on the shared class: a same-tuple SYN
 on a worker without the local closed row takes the closing-incarnation path
 only for a nonzero shared class (`probe_closing_syn_candidate`), and a
-materialize installs the shared class. So the Owner replay now reports the
-matched canonical key when it made close progress
-(`apply_deferred_owner_hit_with_ack` returns it), and the caller,
-`session_glue::replay_owner_hit`, publishes the matched row and, when it is
-in this table, the companion F17 just closed (`shared_close_publications`)
-through `shared_ops::restamp_shared_close_classes`: the canonical row plus a
-forward row's NAT and forward-wire alias clones, written only for the same
-incarnation (same key, NAT and NONZERO session id), and only upward
-(open < CLOSING < TIME_WAIT < RESET). A companion held only in shared or on a
-sibling is not published (its identity is not in hand). Each map is locked
-alone and no permit is held; it runs only on a close transition.
+materialize installs the shared class. So the Owner replay now reports a
+stack-only `OwnerReplayOutcome` (`completed_forward_key` for #18530's
+one-shot BPF conntrack timeout restamp and `closed_key` for #19175's close
+progress), and the caller, `session_glue::replay_owner_hit`, publishes the
+matched row and, when it is in this table, the companion F17 just closed
+(`shared_close_publications`) through `shared_ops::restamp_shared_close_classes`:
+the canonical row plus a forward row's NAT and forward-wire alias clones
+(skipping the `shared_forward_wire_sessions` lock on non-NAT closes), written
+only for the same incarnation (same key, NAT and NONZERO session id), and only
+upward (open < CLOSING < TIME_WAIT < RESET). `publish_shared_session` enforces
+the same strict same-incarnation monotonicity across all three shared maps.
+Origin gates (fold 2 B3): peer-owned unpromoted rows (`SyncImport`,
+`SyncLiveness`, `SharedMaterialize` — e.g. `FabricRedirect`, `Deferred`,
+`NotCurrent`, standby) publish nothing to shared maps; `WorkerLocalImport`
+replicas mirror #18537's downgrade (`Reset` -> `Closing`) so an unverified
+replica RST never latches `Reset (3)` into shared maps or HA bulk export. A
+companion held only in shared or on a sibling is not published (its identity is
+not in hand). Each map is locked alone and no permit is held; it runs only on a
+close transition.
 
-**Same-incarnation re-install keeps its close (#19175 fold 1).** A
+**Same-incarnation re-install keeps its close (#19175 fold 1 / fold 2).** A
 materialize that replaces this worker's row of the SAME incarnation (the
 fabric wire placeholder arm re-materializes its replica on every packet)
 carries the replaced row's close bits onto the re-installed one
@@ -626,8 +634,14 @@ CLOSING class says neither FIN direction (see the import rules below), so
 the publication alone would leave the row's own FIN off the re-install, and a
 retransmitted FIN would read as fresh progress: F17 would move the
 companion's fixed close deadline (its RST fuse or TIME_WAIT window) again.
-The re-installed row's own idle anchor is still the install's (pre-existing on
-that arm).
+In `upsert_synced_with_origin` (`session/install.rs`), a `WorkerLocalImport`
+re-install whose local close class already outranks or equals the incoming
+shared class (e.g. local `Reset` vs B3-downgraded shared `Closing`) also
+preserves `last_seen_ns`, so retransmitted RSTs never slide the local Reset
+fuse. For `IdleCrossed` reverse synthesis (`shared_ops/reverse_synth.rs`), a
+synthesized `R` is seeded with `F`'s mirrored closing state
+(`companion_close_progress_from_forward`) before publish/replay so a reply FIN
+on an already-`CLOSING` `F` transitions both halves to `TIME_WAIT`.
 
 A missing companion (a `FabricRedirect` flow with no local reverse entry,
 or a half already independently reaped) is a no-op — the same fail-open

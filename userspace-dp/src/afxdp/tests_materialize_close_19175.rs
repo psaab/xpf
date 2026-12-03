@@ -1251,3 +1251,477 @@ fn a_newer_incarnation_published_mid_close_keeps_its_open_class_19175() {
         ],
     );
 }
+
+/// Fold 2 (B1): reconcile #18530 × #19175 through `OwnerReplayOutcome` and
+/// `session_glue::replay_owner_hit`. Verifies BOTH:
+/// 1. A slow-path TCP handshake completion (`HandshakePending` -> `Established`)
+///    returns `completed_forward_key == Some(forward)` (so `poll_descriptor`
+///    runs #18530's `restamp_bpf_conntrack_timeout`) and `closed_key == None`
+///    while leaving shared close classes open; and
+/// 2. A subsequent materialized reverse RST on the combined path closes both
+///    halves locally and publishes `Reset` to all 5 shared copies.
+#[test]
+fn owner_replay_preserves_handshake_completion_and_materialized_close_18530_19175() {
+    let mut fx = Fx::imported(Held::ForwardOnly);
+    let mut pending_forward = fx.forward.clone();
+    pending_forward.tcp_handshake_state =
+        crate::session::TcpHandshakeState::HandshakePending.to_wire();
+    let now_ns = monotonic_nanos();
+    // Delete the pre-seeded Established row first so `upsert_synced_with_origin`'s
+    // same-id monotonic handshake guard does not keep Established over HandshakePending.
+    fx.sessions.delete(&fx.forward.key);
+    import_as(
+        &mut fx.sessions,
+        &pending_forward,
+        SessionOrigin::SharedPromote,
+        now_ns,
+    );
+    let handshake_before = fx.sessions.handshake_state_wire_for(&fx.forward.key);
+    let timeout_before = fx.sessions.timeout_secs_for(&fx.forward.key);
+
+    let completion = crate::afxdp::session_glue::replay_owner_hit(
+        &mut fx.sessions,
+        &fx.shared,
+        &fx.shared_nat,
+        &fx.shared_wire,
+        &fx.forward.key,
+        now_ns + 1_000_000,
+        rg::TCP_ACK,
+        0,
+        None,
+    );
+    let handshake_after = fx.sessions.handshake_state_wire_for(&fx.forward.key);
+    let timeout_after = fx.sessions.timeout_secs_for(&fx.forward.key);
+    let shared_after_ack = fx.shared_close_classes();
+
+    // Now drive a materialized reverse RST through the production poll path on
+    // the same fixture (F is established locally, R is only in shared).
+    let _ = fx.sessions.drain_deltas(64);
+    fx.sessions.drain_handshake_relays_into(&mut Vec::new());
+    let seen = fx.wan_reply(RST_ACK);
+    assert_legs(
+        &format!(
+            "B1 combined replay: completion {completion:?}, handshake {handshake_before}->{handshake_after}, \
+             timeout {timeout_before}->{timeout_after}, shared_after_ack {shared_after_ack:?}, \
+             close {seen:?}, shared_after_rst {:?}",
+            fx.shared_copies()
+        ),
+        &[
+            (
+                handshake_before == crate::session::TcpHandshakeState::HandshakePending.to_wire(),
+                "premise: forward row was not HandshakePending before completing ACK",
+            ),
+            (
+                completion.completed_forward_key.as_ref() == Some(&fx.forward.key),
+                "#18530 B1: replay_owner_hit lost completed_forward_key on handshake completion",
+            ),
+            (
+                completion.closed_key.is_none(),
+                "completing ACK must not report a close",
+            ),
+            (
+                handshake_after == crate::session::TcpHandshakeState::Established.to_wire(),
+                "completing ACK did not transition forward row to Established",
+            ),
+            (
+                timeout_after > timeout_before,
+                "completing ACK did not advance forward timeout to Established window",
+            ),
+            (
+                shared_after_ack == (Some(0), Some(0)),
+                "completing ACK mutated shared close classes",
+            ),
+            (
+                seen.session_hit == 1 && seen.tx[rg::LAN] == 1,
+                "premise: materialized reverse RST was not forwarded",
+            ),
+            (
+                close_bits(seen.forward) == Some((true, true, false, false, 2))
+                    && close_bits(seen.reverse) == Some((true, true, false, false, 2)),
+                "#19175 B1: materialized reverse RST did not close both halves",
+            ),
+            (
+                fx.shared_all_closed(TcpCloseClass::Reset),
+                "#19175 B1: materialized reverse RST did not publish Reset to all shared copies",
+            ),
+        ],
+    );
+}
+
+/// Fold 2 (B3): a blind RST hitting a `WorkerLocalImport` replica keeps the
+/// replica's local 2 s Reset fuse, but mirrors #18537 by publishing at most
+/// `TcpCloseClass::Closing` (never `Reset`) into the shared maps — preventing
+/// an unverified replica RST from latching `Reset (3)` into shared maps or HA
+/// bulk export. Also verifies `session/install.rs`'s `same_tcp_state` guard:
+/// a retransmitted wire-arm RST re-materializing the local `Reset` replica
+/// from the shared `Closing` row must NOT bump `F`'s `last_seen_ns`.
+#[test]
+fn worker_local_import_blind_rst_publishes_closing_and_keeps_reset_anchor_19175() {
+    // Leg 1: wire-arm forward RST on a WorkerLocalImport replica + retransmit.
+    let mut fx = Fx::wire_arm(true);
+    let first = fx.fabric_packet(RST_ACK);
+    let copies_first = fx.shared_copies();
+    let f_last_seen_first = fx.sessions.last_seen_ns(&fx.forward.key);
+    let r_deadline_first = fx.reverse_deadline();
+    let retransmit = fx.fabric_packet(RST_ACK);
+    let f_last_seen_after = fx.sessions.last_seen_ns(&fx.forward.key);
+    let r_deadline_after = fx.reverse_deadline();
+    let copies_after = fx.shared_copies();
+
+    // Leg 2: reverse-direction blind RST on a WorkerLocalImport replica.
+    let mut rev_fx = Fx::wire_arm(true);
+    let rev_rst = rev_fx.wan_reply(RST_ACK);
+    let rev_copies = rev_fx.shared_copies();
+
+    assert_legs(
+        &format!(
+            "B3 WorkerLocalImport blind RST: first {first:?}, copies {copies_first:?}, \
+             F last_seen {f_last_seen_first:?}->{f_last_seen_after:?}, \
+             R deadline {r_deadline_first:?}->{r_deadline_after:?}, \
+             rev_rst {rev_rst:?}, rev_copies {rev_copies:?}"
+        ),
+        &[
+            (
+                first.origins == [Some(SessionOrigin::WorkerLocalImport); 2],
+                "premise: wire-arm pair is not WorkerLocalImport",
+            ),
+            (
+                close_bits(first.forward) == Some((true, true, false, false, 2))
+                    && close_bits(first.reverse) == Some((true, true, false, false, 2)),
+                "WorkerLocalImport replica lost its local 2 s Reset fuse",
+            ),
+            (
+                first.updates().len() == 1
+                    && first.updates()[0].2 == TcpCloseClass::Closing.to_wire(),
+                "#18537: WorkerLocalImport RST HA Update must carry Closing, not Reset",
+            ),
+            (
+                fx.shared_all_closed(TcpCloseClass::Closing),
+                "#19175 B3: WorkerLocalImport forward RST must publish Closing (<= Closing, never Reset) to all shared copies",
+            ),
+            (
+                f_last_seen_after == f_last_seen_first,
+                "#19175 B3 (install.rs): retransmitted RST on WorkerLocalImport bumped F's last_seen_ns",
+            ),
+            (
+                close_bits(retransmit.forward) == Some((true, true, false, false, 2)),
+                "retransmitted RST lost F's local Reset fuse",
+            ),
+            (
+                r_deadline_after == r_deadline_first,
+                "retransmitted RST moved R's Reset deadline",
+            ),
+            (
+                copies_after == copies_first
+                    && retransmit.updates().is_empty()
+                    && retransmit.closed_relays().is_empty(),
+                "retransmitted RST mutated shared copies or emitted duplicate update/relay",
+            ),
+            (
+                close_bits(rev_rst.reverse) == Some((true, true, false, false, 2)),
+                "premise: reverse WorkerLocalImport RST did not close R locally",
+            ),
+            (
+                rev_copies
+                    .iter()
+                    .filter_map(|copy| *copy)
+                    .all(|(_, wire)| wire <= TcpCloseClass::Closing.to_wire())
+                    && rev_fx.shared_close_classes().1 == Some(TcpCloseClass::Closing.to_wire()),
+                "#19175 B3: reverse WorkerLocalImport blind RST latched Reset into shared maps",
+            ),
+        ],
+    );
+}
+
+/// Fold 2 (B3): `replay_owner_hit` on peer-owned unpromoted rows (`SyncImport`
+/// and `SharedMaterialize`, the `FabricRedirect` / `Deferred` / `NotCurrent`
+/// standby shape) must NOT poison any shared map entry across `shared_sessions`,
+/// `shared_nat_sessions`, or `shared_forward_wire_sessions`.
+#[test]
+fn fabric_redirect_sync_import_replay_does_not_poison_shared_maps_19175() {
+    let mut cases = Vec::new();
+    for origin in [SessionOrigin::SyncImport, SessionOrigin::SharedMaterialize] {
+        for flags in [RST_ACK, FIN_ACK] {
+            let mut fx = Fx::imported(Held::ForwardOnly);
+            let now_ns = monotonic_nanos();
+            import_as(&mut fx.sessions, &fx.forward, origin, now_ns);
+            import_as(&mut fx.sessions, &fx.reverse, origin, now_ns);
+            let _ = fx.sessions.drain_deltas(64);
+            let outcome = crate::afxdp::session_glue::replay_owner_hit(
+                &mut fx.sessions,
+                &fx.shared,
+                &fx.shared_nat,
+                &fx.shared_wire,
+                &fx.reverse.key,
+                now_ns + 1_000_000,
+                flags,
+                0,
+                None,
+            );
+            let copies = fx.shared_copies();
+            let updates: Vec<_> = fx
+                .sessions
+                .drain_deltas(64)
+                .into_iter()
+                .filter(|d| d.kind == SessionDeltaKind::Update)
+                .collect();
+            cases.push((
+                format!(
+                    "origin {origin:?} flags {flags:#04x}: outcome {outcome:?}, shared {copies:?}, \
+                     updates {}",
+                    updates.len()
+                ),
+                vec![
+                    (
+                        outcome.closed_key.as_ref() == Some(&fx.reverse.key),
+                        "premise: replay_owner_hit did not apply the local close on R",
+                    ),
+                    (
+                        updates.is_empty(),
+                        "peer-owned unpromoted row emitted an HA Update",
+                    ),
+                    (
+                        copies.iter().all(|copy| copy.is_some_and(|(_, wire)| wire == 0)),
+                        "#19175 B3: unpromoted peer-owned replay poisoned shared maps",
+                    ),
+                ],
+            ));
+        }
+    }
+    assert_cases("peer-owned replay shared non-poisoning", cases);
+}
+
+/// Fold 2 (M1 Part A): `publish_shared_session` preserves `tcp_close_class`
+/// monotonically via `TcpCloseClass::wire_rank` under strict same-incarnation
+/// matching (`session_id != 0 && same session_id && same nat`) across ALL THREE
+/// shared maps (`shared_sessions`, `shared_nat_sessions` wire + canonical, and
+/// `shared_forward_wire_sessions`). New incarnations, zero-id entries, and
+/// changed-NAT entries must NOT inherit the old incarnation's close class.
+#[test]
+fn publish_shared_session_preserves_close_class_monotonically_19175() {
+    let fx = Fx::imported(Held::ForwardOnly);
+    let reset = TcpCloseClass::Reset.to_wire();
+    let closing = TcpCloseClass::Closing.to_wire();
+
+    let mut closed = fx.forward.clone();
+    closed.tcp_close_class = reset;
+    fx.publish(&closed);
+    let forward_copies = |fx: &Fx| {
+        let copies = fx.shared_copies();
+        [copies[0], copies[2], copies[3], copies[4]]
+    };
+    let after_reset = forward_copies(&fx);
+
+    // Same incarnation republished open (0) and as Closing (1): all 4 copies must
+    // stay at Reset (3).
+    let mut open_same = fx.forward.clone();
+    open_same.tcp_close_class = 0;
+    fx.publish(&open_same);
+    let after_open_republish = forward_copies(&fx);
+
+    let mut closing_same = fx.forward.clone();
+    closing_same.tcp_close_class = closing;
+    fx.publish(&closing_same);
+    let after_closing_republish = forward_copies(&fx);
+
+    // Control 1: different nonzero session_id (new incarnation) starts open (0).
+    let new_id = (1u64 << 48) | 777;
+    assert_ne!(new_id, fx.forward.session_id);
+    let mut new_incarnation = fx.forward.clone();
+    new_incarnation.session_id = new_id;
+    new_incarnation.tcp_close_class = 0;
+    fx.publish(&new_incarnation);
+    let after_new_incarnation = forward_copies(&fx);
+
+    // Re-seed Reset on the new incarnation, then test Control 2 (zero id) and
+    // Control 3 (changed NAT): neither may inherit Reset.
+    new_incarnation.tcp_close_class = reset;
+    fx.publish(&new_incarnation);
+    let mut zero_id = fx.forward.clone();
+    zero_id.session_id = 0;
+    zero_id.tcp_close_class = 0;
+    fx.publish(&zero_id);
+    let after_zero_id = forward_copies(&fx);
+
+    // Re-seed Reset, then publish same session_id with different NAT port.
+    fx.publish(&new_incarnation);
+    let mut diff_nat = new_incarnation.clone();
+    diff_nat.decision.nat.rewrite_src_port =
+        Some(diff_nat.decision.nat.rewrite_src_port.unwrap_or(40000).wrapping_add(1));
+    diff_nat.tcp_close_class = 0;
+    fx.publish(&diff_nat);
+    let diff_nat_canonical = crate::afxdp::shared_ops::lock_shared_recover(&fx.shared)
+        .get(&diff_nat.key)
+        .map(|entry| entry.tcp_close_class);
+
+    assert_legs(
+        &format!(
+            "M1 monotonic publish: reset {after_reset:?}, open {after_open_republish:?}, \
+             closing {after_closing_republish:?}, new_id {after_new_incarnation:?}, \
+             zero_id {after_zero_id:?}, diff_nat {diff_nat_canonical:?}"
+        ),
+        &[
+            (
+                after_reset.iter().all(|c| *c == Some((fx.forward.session_id, reset))),
+                "premise: Reset did not land on all 4 forward shared copies",
+            ),
+            (
+                after_open_republish == after_reset,
+                "#19175 M1: same-incarnation open republish regressed tcp_close_class across shared maps",
+            ),
+            (
+                after_closing_republish == after_reset,
+                "#19175 M1: same-incarnation Closing republish regressed Reset across shared maps",
+            ),
+            (
+                after_new_incarnation.iter().all(|c| *c == Some((new_id, 0))),
+                "control: a new incarnation (different session_id) must reset tcp_close_class to 0",
+            ),
+            (
+                after_zero_id.iter().all(|c| *c == Some((0, 0))),
+                "control: a zero-id row must not inherit the prior incarnation's close class",
+            ),
+            (
+                diff_nat_canonical == Some(0),
+                "control: a changed NAT decision must not inherit the prior incarnation's close class",
+            ),
+        ],
+    );
+}
+
+/// Fold 2 (M1 Part B): an `IdleCrossed` reverse half `R` synthesized from an
+/// already-`CLOSING` forward half `F` on a server `FIN|ACK` must seed `R`'s
+/// closing state (`fin_peer = F.fin_own`) before the Owner replay runs, so
+/// both `R` and `F` transition cleanly to `TIME_WAIT` (2 s) instead of
+/// desyncing `R=CLOSING (30 s)` / `F=TIME_WAIT (2 s)`.
+#[test]
+fn idle_crossed_reverse_fin_on_closing_forward_transitions_both_to_time_wait_19175() {
+    let mut fx = Fx::imported(Held::LocalPair);
+    let client_fin = fx.lan_packet(FIN_ACK);
+    assert!(
+        close_bits(client_fin.forward) == Some((true, false, true, false, 30)),
+        "premise: client FIN must put F into CLOSING (fin_own=true): {client_fin:?}"
+    );
+    assert!(
+        fx.sessions.idle_cross_for_test(&fx.reverse.key, monotonic_nanos()),
+        "premise: R must be in the table to idle-cross"
+    );
+    let seen = fx.wan_reply(FIN_ACK);
+    let updates = seen.updates();
+    assert_legs(
+        &format!(
+            "M1 IdleCrossed reverse FIN on CLOSING forward ({seen:?}), shared {:?}",
+            fx.shared_copies()
+        ),
+        &[
+            (seen.session_hit == 1 && seen.tx[rg::LAN] == 1, "premise: reply FIN did not forward"),
+            (
+                seen.origins == [Some(SessionOrigin::ForwardFlow), Some(SessionOrigin::ReverseFlow)],
+                "premise: R was not re-synthesized beside local F",
+            ),
+            (
+                close_bits(seen.reverse) == Some((true, false, true, true, 30))
+                    && fx.sessions.close_class_wire_for(&fx.reverse.key)
+                        == TcpCloseClass::TimeWait.to_wire(),
+                "#19175 M1: synthesized R stayed CLOSING instead of transitioning to TIME_WAIT",
+            ),
+            (
+                close_bits(seen.forward) == Some((true, false, true, true, 30))
+                    && fx.sessions.close_class_wire_for(&fx.forward.key)
+                        == TcpCloseClass::TimeWait.to_wire(),
+                "#19175 M1: F did not transition to TIME_WAIT",
+            ),
+            (
+                updates.len() == 1
+                    && updates[0].1 == fx.forward.key
+                    && updates[0].2 == TcpCloseClass::TimeWait.to_wire()
+                    && updates[0].3 == fx.forward.session_id,
+                "#19175 M1: HA Update must announce TimeWait for F",
+            ),
+            (
+                fx.shared_all_closed(TcpCloseClass::TimeWait),
+                "#19175 M1: all shared copies must carry TimeWait",
+            ),
+        ],
+    );
+}
+
+/// Fold 2 (M2): combined TCP flags (`SYN|ACK|FIN`, `SYN|RST`) hitting reverse
+/// synthesis must strip `TCP_SYN` alongside `TCP_FIN | TCP_RST` before install
+/// so the synthesized row never degrades into `Opening` / `SynAckFirstPending`.
+#[test]
+fn combined_syn_closing_flags_on_reverse_synthesis_never_reopen_19175() {
+    let syn_ack_fin = crate::tcp_flags::TCP_SYN | FIN_ACK;
+    let syn_rst = crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_RST;
+    let mut cases = Vec::new();
+    for (label, flags, expected_rev, expected_fwd, class) in [
+        (
+            "SYN|ACK|FIN",
+            syn_ack_fin,
+            (true, false, true, false, 30),
+            (true, false, false, true, 30),
+            TcpCloseClass::Closing,
+        ),
+        (
+            "SYN|RST",
+            syn_rst,
+            (true, true, false, false, 2),
+            (true, true, false, false, 2),
+            TcpCloseClass::Reset,
+        ),
+    ] {
+        let (fx, seen) = idle_crossed_reverse_close(flags);
+        let rev_hs = fx.sessions.handshake_state_wire_for(&fx.reverse.key);
+        let established = crate::session::TcpHandshakeState::Established.to_wire();
+        let mut legs = synthesized_close_legs(&fx, &seen, expected_rev, expected_fwd, class);
+        legs.push((
+            rev_hs == established,
+            "#19175 M2: combined SYN+closing flags degraded synthesized R out of Established",
+        ));
+        cases.push((format!("{label}: {seen:?}, rev_hs={rev_hs}"), legs));
+    }
+    assert_cases("M2 combined SYN+closing reverse synthesis", cases);
+}
+
+/// Fold 2 (M3): a shared replica carrying stale `TCP_FIN | TCP_RST` in its
+/// `tcp_flags` field (with `tcp_close_class == 0`) must still install OPEN on
+/// `materialize_current_shared_under_permit` when `packet_tcp_flags` is `None`
+/// (Drop divergence or close-owed-to-replay), so install close state derives
+/// strictly from `wire_close` + `carry_close_progress`.
+#[test]
+fn materialize_with_stale_replica_close_flags_does_not_prematurely_close_19175() {
+    let mut fx = Fx::imported(Held::ForwardOnly);
+    let mut stale_reverse = fx.reverse.clone();
+    stale_reverse.tcp_flags = FIN_ACK;
+    stale_reverse.tcp_close_class = 0;
+    fx.publish(&stale_reverse);
+    // Replace with a divergent field so the materialize takes the Drop arm
+    // (`packet_tcp_flags = None`) and installs the stale-flags row without
+    // running the Owner replay.
+    let mut divergent = stale_reverse.clone();
+    divergent.metadata.log_session_close = !divergent.metadata.log_session_close;
+    let (shared, nat, wire, indexes) = (
+        Arc::clone(&fx.shared),
+        Arc::clone(&fx.shared_nat),
+        Arc::clone(&fx.shared_wire),
+        fx.shared_indexes.clone(),
+    );
+    crate::afxdp::session_glue::set_materialize_before_claim_hook_for_test(move || {
+        crate::afxdp::shared_ops::publish_shared_session(
+            &shared, &nat, &wire, &indexes, &divergent,
+        );
+    });
+    let seen = fx.wan_reply(rg::TCP_ACK);
+    assert_legs(
+        &format!("M3 stale replica flags on Drop materialize ({seen:?})"),
+        &[
+            (seen.session_hit == 1 && seen.tx == [0, 0, 0], "premise: Drop materialize did not fire"),
+            (
+                seen.reverse.is_some_and(|(closing, reset, fin_own, fin_peer, _)| {
+                    !closing && !reset && !fin_own && !fin_peer
+                }),
+                "#19175 M3: stale replica tcp_flags prematurely closed the materialized row",
+            ),
+        ],
+    );
+}

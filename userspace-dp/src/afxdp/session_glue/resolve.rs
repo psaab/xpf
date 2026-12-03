@@ -927,9 +927,15 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
     // to shared (`replay_owner_hit`). A non-Owner verdict, or a packet a
     // transit guard drops before the replay arm, applies no close, as for a
     // local hit.
+    // #19175 fold 2 (M2): strip TCP_SYN alongside TCP_FIN | TCP_RST so
+    // combined closing flags (`SYN|ACK|FIN`, `SYN|RST`) never degrade into a
+    // bogus `Opening` / `SynAckFirstPending` install state.
     let owes_close = close_owed_to_owner_replay(protocol, tcp_flags);
     let install_tcp_flags = if owes_close {
-        tcp_flags & !(crate::tcp_flags::TCP_FIN | crate::tcp_flags::TCP_RST)
+        tcp_flags
+            & !(crate::tcp_flags::TCP_SYN
+                | crate::tcp_flags::TCP_FIN
+                | crate::tcp_flags::TCP_RST)
     } else {
         tcp_flags
     };

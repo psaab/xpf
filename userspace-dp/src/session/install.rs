@@ -1075,13 +1075,27 @@ impl SessionTable {
             match self.entry_by_key(&key) {
                 Some(existing) => {
                     let same_id = existing.session_id == wire_session_id;
+                    let existing_close = existing.tcp_close_class_wire();
+                    let incoming_close = wire_close.map(TcpCloseClass::to_wire).unwrap_or(0);
+                    // #19175 fold 2 (B3): a `WorkerLocalImport` replica keeps a
+                    // local Reset fuse while #18537 / B3 downgrades its shared
+                    // close publication to Closing. When a retransmitted RST
+                    // re-materializes that replica on the wire-placeholder arm,
+                    // `existing_close` (Reset) outranks `incoming_close`
+                    // (Closing), and `carry_close_progress` immediately restores
+                    // Reset; preserve `last_seen_ns` here so retransmitted RSTs
+                    // never slide the Reset deadline.
+                    let same_close_state = existing_close == incoming_close
+                        || (origin == SessionOrigin::WorkerLocalImport
+                            && existing.origin == SessionOrigin::WorkerLocalImport
+                            && TcpCloseClass::wire_rank(existing_close)
+                                >= TcpCloseClass::wire_rank(incoming_close));
                     let same_tcp_state = !matches!(protocol, PROTO_TCP)
                         || (existing.tcp_handshake_state_wire(protocol)
                             == wire_handshake
                                 .unwrap_or(TcpHandshakeState::Established)
                                 .to_wire()
-                            && existing.tcp_close_class_wire()
-                                == wire_close.map(TcpCloseClass::to_wire).unwrap_or(0));
+                            && same_close_state);
                     if same_id && same_tcp_state {
                         // #16043: an anchor-preserved re-import is a pure
                         // snapshot resend — it must not clear the standby

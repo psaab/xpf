@@ -370,7 +370,14 @@ pub(in crate::afxdp) fn restamp_shared_close_classes(
             }
         }
     }
-    {
+    // #19175 fold 2 (P3): skip the global `shared_forward_wire_sessions` mutex
+    // completely when no forward publication has a distinct wire alias (all
+    // non-NAT closes).
+    if publications.iter().any(|publication| {
+        !publication.is_reverse
+            && crate::session::forward_wire_key(&publication.key, publication.nat)
+                != publication.key
+    }) {
         let mut wire_sessions = lock_shared_recover(shared_forward_wire_sessions);
         for publication in publications.iter().filter(|publication| !publication.is_reverse) {
             let wire_key = crate::session::forward_wire_key(&publication.key, publication.nat);

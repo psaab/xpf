@@ -371,6 +371,29 @@ pub(crate) fn try_claim_nat_reverse_key_warn(now_ns: u64) -> bool {
         .is_ok()
 }
 
+/// #19175 fold 2 (M1): strict same-incarnation predicate for monotonic
+/// `tcp_close_class` preservation in [`publish_shared_session`]. Mirrors
+/// `restamp::raise_shared_close_class`: same canonical key, same NAT decision,
+/// and same NONZERO session id.
+#[inline]
+fn should_keep_previous_close_class(
+    entry: &SyncedSessionEntry,
+    previous: &SyncedSessionEntry,
+) -> bool {
+    let close_rank = crate::session::TcpCloseClass::wire_rank;
+    previous.key == entry.key
+        && entry.session_id != 0
+        && entry.session_id == previous.session_id
+        && entry.decision.nat == previous.decision.nat
+        && close_rank(entry.tcp_close_class) < close_rank(previous.tcp_close_class)
+}
+
+#[inline]
+fn max_close_class_wire(a: u8, b: u8) -> u8 {
+    let close_rank = crate::session::TcpCloseClass::wire_rank;
+    if close_rank(b) > close_rank(a) { b } else { a }
+}
+
 pub(in crate::afxdp) fn publish_shared_session(
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -392,7 +415,7 @@ pub(in crate::afxdp) fn publish_shared_session(
     // the publish-leg new-flow rate AND the denominator for the lock
     // contention counted by `lock_shared_publish` below.
     SHARED_SESSION_PUBLISHES.fetch_add(1, Ordering::Relaxed);
-    {
+    let effective_close_class = {
         // #2402: recover poison so a peer-sync / promote publish is never
         // silently dropped because a worker panicked under this lock.
         let mut sessions = lock_shared_publish(shared_sessions);
@@ -434,7 +457,18 @@ pub(in crate::afxdp) fn publish_shared_session(
             let keep_last_served = entry.session_id != 0
                 && entry.session_id == previous.session_id
                 && entry.last_served_ns < previous.last_served_ns;
-            if keep_stage || keep_rev || keep_fwd || keep_sibling_last_seen || keep_last_served {
+            // #19175 fold 2 (M1): close class is monotonic under strict
+            // same-incarnation matching (nonzero session_id + matching NAT)
+            // so a late open republication (HA resend / promote / barrier)
+            // cannot regress a close class already published for this flow.
+            let keep_close_class = should_keep_previous_close_class(entry, previous);
+            if keep_stage
+                || keep_rev
+                || keep_fwd
+                || keep_sibling_last_seen
+                || keep_last_served
+                || keep_close_class
+            {
                 entry_owned = entry.clone();
                 if keep_stage {
                     entry_owned.tcp_handshake_state = previous.tcp_handshake_state;
@@ -451,6 +485,9 @@ pub(in crate::afxdp) fn publish_shared_session(
                 if keep_last_served {
                     entry_owned.last_served_ns = previous.last_served_ns;
                 }
+                if keep_close_class {
+                    entry_owned.tcp_close_class = previous.tcp_close_class;
+                }
                 &entry_owned
             } else {
                 entry
@@ -458,6 +495,7 @@ pub(in crate::afxdp) fn publish_shared_session(
         } else {
             entry
         };
+        let merged_close_class = entry.tcp_close_class;
         let previous = sessions.insert(entry.key.clone(), entry.clone());
         let previous_owner_rg = previous
             .as_ref()
@@ -486,7 +524,8 @@ pub(in crate::afxdp) fn publish_shared_session(
             previous_owner_rg,
             entry.metadata.owner_rg_id,
         );
-    }
+        merged_close_class
+    };
     if !entry.metadata.is_reverse {
         // Record the lookup identity before publishing aliases, then keep this
         // lock across the NAT-map writes so readers cannot see an unindexed
@@ -510,8 +549,26 @@ pub(in crate::afxdp) fn publish_shared_session(
             );
         }
         let mut sessions = lock_shared_publish(shared_nat_sessions);
-        let displaced = sessions.insert(reverse_wire.clone(), entry.clone());
-        record_shared_nat_displacement(displaced.as_ref(), entry);
+        // #19175 fold 2 (M1): preserve `tcp_close_class` monotonically under
+        // strict same-incarnation matching in `shared_nat_sessions` too.
+        let mut wire_owned;
+        let wire_entry = {
+            let merged_close = sessions
+                .get(&reverse_wire)
+                .filter(|previous| should_keep_previous_close_class(entry, previous))
+                .map_or(effective_close_class, |previous| {
+                    max_close_class_wire(effective_close_class, previous.tcp_close_class)
+                });
+            if merged_close != entry.tcp_close_class {
+                wire_owned = entry.clone();
+                wire_owned.tcp_close_class = merged_close;
+                &wire_owned
+            } else {
+                entry
+            }
+        };
+        let displaced = sessions.insert(reverse_wire.clone(), wire_entry.clone());
+        record_shared_nat_displacement(displaced.as_ref(), wire_entry);
         let wire_displaced = displaced
             .as_ref()
             .is_some_and(|existing| existing.key != entry.key);
@@ -523,8 +580,24 @@ pub(in crate::afxdp) fn publish_shared_session(
             entry.metadata.owner_rg_id,
         );
         let canonical_displaced = if reverse_canonical != reverse_wire {
-            let displaced = sessions.insert(reverse_canonical.clone(), entry.clone());
-            record_shared_nat_displacement(displaced.as_ref(), entry);
+            let mut canonical_owned;
+            let canonical_entry = {
+                let merged_close = sessions
+                    .get(&reverse_canonical)
+                    .filter(|previous| should_keep_previous_close_class(entry, previous))
+                    .map_or(effective_close_class, |previous| {
+                        max_close_class_wire(effective_close_class, previous.tcp_close_class)
+                    });
+                if merged_close != entry.tcp_close_class {
+                    canonical_owned = entry.clone();
+                    canonical_owned.tcp_close_class = merged_close;
+                    &canonical_owned
+                } else {
+                    entry
+                }
+            };
+            let displaced = sessions.insert(reverse_canonical.clone(), canonical_entry.clone());
+            record_shared_nat_displacement(displaced.as_ref(), canonical_entry);
             let ambiguous = displaced
                 .as_ref()
                 .is_some_and(|existing| existing.key != entry.key);
@@ -599,7 +672,13 @@ pub(in crate::afxdp) fn publish_shared_session(
                     && rank(entry.tcp_handshake_state) < rank(previous.tcp_handshake_state);
                 let keep_rev = same_incarnation && entry.rev_packets < previous.rev_packets;
                 let keep_fwd = same_incarnation && entry.fwd_packets < previous.fwd_packets;
-                if keep_stage || keep_rev || keep_fwd {
+                let merged_close = if should_keep_previous_close_class(entry, previous) {
+                    max_close_class_wire(effective_close_class, previous.tcp_close_class)
+                } else {
+                    effective_close_class
+                };
+                let keep_close_class = merged_close != entry.tcp_close_class;
+                if keep_stage || keep_rev || keep_fwd || keep_close_class {
                     alias_owned = entry.clone();
                     if keep_stage {
                         alias_owned.tcp_handshake_state = previous.tcp_handshake_state;
@@ -610,10 +689,17 @@ pub(in crate::afxdp) fn publish_shared_session(
                     if keep_fwd {
                         alias_owned.fwd_packets = previous.fwd_packets;
                     }
+                    if keep_close_class {
+                        alias_owned.tcp_close_class = merged_close;
+                    }
                     &alias_owned
                 } else {
                     entry
                 }
+            } else if effective_close_class != entry.tcp_close_class {
+                alias_owned = entry.clone();
+                alias_owned.tcp_close_class = effective_close_class;
+                &alias_owned
             } else {
                 entry
             };
