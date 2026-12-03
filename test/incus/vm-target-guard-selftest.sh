@@ -72,6 +72,13 @@ case "${1:-}" in
 				done
 				exit 0
 			fi
+			if [[ "$1" == rm && "${2:-}" == -f ]]; then
+				shift 2
+				for p in "$@"; do
+					rm -f "${g}${p}"
+				done
+				exit 0
+			fi
 			if [[ "$1" == /usr/local/sbin/xpf-testguard-mark-vm.sh ]]; then
 				[[ -x "${g}/usr/local/sbin/xpf-testguard-mark-vm.sh" ]] || exit 1
 				[[ "${GUEST_VIRT:-kvm}" != none && -n "${GUEST_VIRT:-kvm}" ]] || exit 1
@@ -113,8 +120,10 @@ case "${1:-}" in
 			rel="/${dest#*/}"
 			target="${GUEST_ROOT:?}${rel}"
 			mkdir -p "$(dirname "$target")"
-			rm -f "$target"
-			cp "$src" "$target"
+			# Mirror real `incus file push`: follow an existing symlink rather
+			# than unlinking it, so missing unlink in vm-target-guard.sh leaves
+			# the symlink intact and fails the selftest.
+			cat "$src" >"$target"
 			[[ -n "$mode" ]] && chmod "$mode" "$target"
 		fi
 		;;
@@ -225,6 +234,10 @@ case "${1:-}" in
 		fi
 		;;
 	mask)
+		if [[ "${GUEST_MASK_FAIL:-0}" == 1 ]]; then
+			echo "host-tool-shim: refusing systemctl" >&2
+			exit 125
+		fi
 		echo masked >"$g/systemd/masked-${2:-unknown}"
 		;;
 	*)
@@ -270,12 +283,15 @@ grep -q 'systemctl daemon-reload' "$CALLS" || fail "#19114 modified unit must ru
 grep -q 'systemctl enable xpf-testguard-boot-proof.service' "$CALLS" || fail "#19114 modified unit must run enable"
 ok "#19114 modified boot-proof unit file pushes only the unit and runs daemon-reload + enable"
 
-# 4. Symlinked unit file: treated as invalid, replaced, reloaded.
-ln -sf /dev/null "$GUEST_ROOT/etc/systemd/system/xpf-testguard-boot-proof.service"
+# 4. Symlinked unit file: treated as invalid, unlinked before push, replaced, reloaded.
+: >"$WORK/symlink-victim"
+ln -sf "$WORK/symlink-victim" "$GUEST_ROOT/etc/systemd/system/xpf-testguard-boot-proof.service"
 run_guest_guard || fail "#19114 symlinked unit guard failed"
 [[ ! -L "$GUEST_ROOT/etc/systemd/system/xpf-testguard-boot-proof.service" ]] || fail "#19114 symlinked unit was not replaced"
+[[ ! -s "$WORK/symlink-victim" ]] || fail "#19114 symlinked unit push wrote through symlink instead of unlinking first"
+grep -q 'rm -f /etc/systemd/system/xpf-testguard-boot-proof.service' "$CALLS" || fail "#19114 symlinked unit did not unlink before push"
 grep -q 'systemctl daemon-reload' "$CALLS" || fail "#19114 symlinked unit must run daemon-reload"
-ok "#19114 symlinked unit file is replaced and triggers daemon-reload"
+ok "#19114 symlinked unit file is unlinked before push, replaced, and triggers daemon-reload"
 
 # 5. Unchanged unit file, but systemd reports NeedDaemonReload=yes: must run daemon-reload.
 echo yes >"$GUEST_ROOT/systemd/need-reload"
@@ -310,7 +326,16 @@ grep -q 'daemon-reload' "$CALLS" && fail "#19114 modified shim must NOT run daem
 grep -q 'systemctl enable' "$CALLS" && fail "#19114 modified shim must NOT run enable"
 ok "#19114 modified shim pushes only that shim and skips daemon-reload + enable"
 
-# 9. xpf_mask_apt_daily_timers masks both timers idempotently (including absent units) and fails closed on exec error.
+# 8b. Drifted systemctl shim: does not trust probe-time systemctl show; repairs shim first, then queries verified shim.
+printf '\n# drifted\n' >>"$GUEST_ROOT/usr/local/bin/systemctl"
+run_guest_guard || fail "#19114 drifted systemctl shim guard failed"
+[[ "$(grep -c '^file push ' "$CALLS")" -eq 1 ]] || fail "#19114 drifted systemctl shim expected 1 push, got: $(cat "$CALLS")"
+grep -q '/usr/local/bin/systemctl' "$CALLS" || fail "#19114 drifted systemctl shim did not push systemctl"
+grep -q 'exec loss:target -- systemctl show ' "$CALLS" || fail "#19114 drifted systemctl shim did not re-query systemctl show after repairing shim"
+grep -q 'daemon-reload' "$CALLS" && fail "#19114 drifted systemctl shim with loaded/enabled unit must NOT run daemon-reload"
+ok "#19114 drifted systemctl shim repairs shim first and re-queries systemctl show via verified shim"
+
+# 9. xpf_mask_apt_daily_timers masks both timers idempotently (including absent units) and fails closed on mask or exec errors.
 : >"$GUEST_ROOT/systemd/systemctl.log"
 INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="$GUEST_BIN" \
 	xpf_mask_apt_daily_timers loss:target || fail "#19114 mask apt timers failed"
@@ -321,11 +346,15 @@ for unit in apt-daily.timer apt-daily-upgrade.timer; do
 done
 INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="$GUEST_BIN" GUEST_ABSENT_TIMERS=1 \
 	xpf_mask_apt_daily_timers loss:target || fail "#19114 mask apt timers failed when units absent"
+if INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="$GUEST_BIN" GUEST_MASK_FAIL=1 \
+	xpf_mask_apt_daily_timers loss:target 2>/dev/null; then
+	fail "#19114 mask apt timers should fail closed on systemctl mask error"
+fi
 if INCUS_CASE=vm-guest INCUS_CALLS="$CALLS" GUEST_ROOT="$GUEST_ROOT" GUEST_BIN="$GUEST_BIN" GUEST_EXEC_FAIL=1 \
 	xpf_mask_apt_daily_timers loss:target 2>/dev/null; then
 	fail "#19114 mask apt timers should fail closed on incus exec error"
 fi
-ok "#19114 xpf_mask_apt_daily_timers stops/disables/masks both timers idempotently and fails closed on exec error"
+ok "#19114 xpf_mask_apt_daily_timers stops/disables/masks both timers idempotently and fails closed on mask/exec errors"
 
 # 10. Provisioning wiring: cluster-setup.sh and setup.sh both mask apt-daily timers during VM provisioning.
 prov_cluster=$(sed -n '/^provision_vm() {/,/^}/p' "$SCRIPT_DIR/cluster-setup.sh")
