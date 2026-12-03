@@ -300,18 +300,31 @@ pub(super) fn enqueue_syn_cookie_reply(
         return false;
     }
 
-    let (bytes, sent_counter): (Option<Vec<u8>>, fn(&mut BatchCounters)) = match reply {
+    // #19005: synthesize the reply into fixed stack storage first so output
+    // classification and dropped/malformed replies never touch the heap or
+    // buffer pool; only admitted replies check out a reusable `PooledBuffer`
+    // from `cos::redirect_pool` (which the TX drain/settle paths already
+    // recycle back to the per-worker pool).
+    let mut reply_buf = [0u8; SYN_COOKIE_REPLY_MAX_FRAME_LEN];
+    let (reply_len, sent_counter): (Option<usize>, fn(&mut BatchCounters)) = match reply {
         SynCookieReply::SynAck(challenge) => (
-            build_syn_cookie_syn_ack_frame(packet_frame, challenge.cookie_isn, challenge.peer_mss),
+            build_syn_cookie_syn_ack_frame_into(
+                packet_frame,
+                challenge.cookie_isn,
+                challenge.peer_mss,
+                &mut reply_buf,
+            ),
             |counters| counters.syn_cookie_syn_ack_sent += 1,
         ),
-        SynCookieReply::AckRst => (build_syn_cookie_ack_rst_frame(packet_frame), |counters| {
-            counters.syn_cookie_ack_rst_sent += 1
-        }),
+        SynCookieReply::AckRst => (
+            build_syn_cookie_ack_rst_frame_into(packet_frame, &mut reply_buf),
+            |counters| counters.syn_cookie_ack_rst_sent += 1,
+        ),
     };
-    let Some(bytes) = bytes else {
+    let Some(reply_len) = reply_len else {
         return false;
     };
+    let reply_bytes = &reply_buf[..reply_len];
 
     // #2238: classify the GENERATED SYN-cookie reply (SYN-ACK or ACK-RST) by
     // its OWN egress 5-tuple + egress interface — the reply egresses on the
@@ -340,8 +353,11 @@ pub(super) fn enqueue_syn_cookie_reply(
             .unwrap_or(ifindex);
     // #15268: deferred classification (no zone token on this generator, so
     // admission is the successful settle below).
-    let mut verdict =
-        crate::afxdp::tx::classify_generated_reply_deferred(forwarding, classify_ifindex, &bytes);
+    let mut verdict = crate::afxdp::tx::classify_generated_reply_deferred(
+        forwarding,
+        classify_ifindex,
+        reply_bytes,
+    );
     if verdict.drop {
         counters.touched = true;
         if verdict.parse_error {
@@ -352,7 +368,7 @@ pub(super) fn enqueue_syn_cookie_reply(
                 super::filter::emit_generated_reply_filter_log(
                     forwarding,
                     event_stream,
-                    &bytes,
+                    reply_bytes,
                     meta,
                     classify_ifindex,
                     log_match,
@@ -370,7 +386,7 @@ pub(super) fn enqueue_syn_cookie_reply(
             super::filter::emit_generated_reply_filter_log(
                 forwarding,
                 event_stream,
-                &bytes,
+                reply_bytes,
                 meta,
                 classify_ifindex,
                 log_match,
@@ -384,7 +400,7 @@ pub(super) fn enqueue_syn_cookie_reply(
         super::filter::emit_generated_reply_filter_log(
             forwarding,
             event_stream,
-            &bytes,
+            reply_bytes,
             meta,
             classify_ifindex,
             log_match,
@@ -393,8 +409,9 @@ pub(super) fn enqueue_syn_cookie_reply(
         );
     }
 
+    let bytes = crate::afxdp::cos::redirect_pool::checkout(reply_bytes);
     tx_pipeline.pending_tx_local.push_back(TxRequest {
-        bytes: bytes.into(),
+        bytes,
         expected_ports: None,
         expected_addr_family: meta.addr_family,
         expected_protocol: meta.protocol,

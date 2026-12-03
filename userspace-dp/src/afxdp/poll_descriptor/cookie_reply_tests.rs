@@ -819,3 +819,134 @@ fn native_syn_cookie_reply_still_enqueues_syn_ack_15131() {
         crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK
     );
 }
+
+/// #19005: a SYN-cookie reply dropped by an output filter must allocate zero
+/// heap bytes even when `redirect_pool` is empty, because the frame is built
+/// on the stack and classified before any pool checkout.
+#[test]
+fn syn_cookie_output_filter_drop_has_no_allocations_19005() {
+    crate::afxdp::cos::redirect_pool::clear_for_test();
+    let (frame, meta, flow) = tcp_v4_syn_frame();
+    let mut pipeline = tx_pipeline(
+        SYN_COOKIE_REPLY_PENDING_RESERVE * 2,
+        SYN_COOKIE_REPLY_PENDING_RESERVE + 1,
+        0,
+    );
+    pipeline.pending_tx_local.reserve(16);
+    let filter_state = crate::filter::parse_filter_state(
+        &[crate::FirewallFilterSnapshot {
+            name: "drop-tcp".into(),
+            family: "inet".into(),
+            terms: vec![crate::FirewallTermSnapshot {
+                name: "drop-tcp".into(),
+                action: "discard".into(),
+                protocols: vec!["tcp".into()],
+                ..Default::default()
+            }],
+        }],
+        &[],
+        &[crate::InterfaceSnapshot {
+            name: "ge-0/0/1.0".into(),
+            ifindex: 5,
+            filter_output_v4: "drop-tcp".into(),
+            ..Default::default()
+        }],
+        "",
+        "",
+    )
+    .expect("filter state compiles");
+    let forwarding = ForwardingState {
+        filter_state,
+        tx_selection_enabled_v4: true,
+        ..ForwardingState::default()
+    };
+    let mut counters = BatchCounters::default();
+    let (sent, allocs) = crate::test_alloc::count_allocs(|| {
+        enqueue_syn_cookie_reply(
+            &mut pipeline,
+            &forwarding,
+            None,
+            5,
+            &frame,
+            meta,
+            Some(&flow),
+            SynCookieReply::SynAck(SynCookieChallenge {
+                cookie_isn: 0xaabb_ccdd,
+                peer_mss: 1460,
+            }),
+            &mut counters,
+        )
+    });
+    assert!(!sent);
+    assert_eq!(counters.syn_cookie_output_filter_drops, 1);
+    assert_eq!(
+        allocs, 0,
+        "#19005: output-filter-dropped SYN-cookie reply must not allocate"
+    );
+    assert_eq!(crate::afxdp::cos::redirect_pool::len_for_test(), 0);
+}
+
+/// #19005: warmed ACK-RST reply enqueue also reuses `redirect_pool` with zero
+/// heap allocations.
+#[test]
+fn syn_cookie_ack_rst_reply_reuses_pool_without_allocations_19005() {
+    crate::afxdp::cos::redirect_pool::clear_for_test();
+    let (mut frame, mut meta, flow) = tcp_v4_syn_frame();
+    frame[47] = crate::tcp_flags::TCP_ACK;
+    meta.tcp_flags = crate::tcp_flags::TCP_ACK;
+    let forwarding = ForwardingState::default();
+    let mut pipeline = tx_pipeline(
+        SYN_COOKIE_REPLY_PENDING_RESERVE * 2,
+        SYN_COOKIE_REPLY_PENDING_RESERVE + 1,
+        0,
+    );
+    pipeline.pending_tx_local.reserve(16);
+    let mut counters = BatchCounters::default();
+    assert!(enqueue_syn_cookie_reply(
+        &mut pipeline,
+        &forwarding,
+        None,
+        5,
+        &frame,
+        meta,
+        Some(&flow),
+        SynCookieReply::AckRst,
+        &mut counters,
+    ));
+    let warm = pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("warm ACK-RST queued");
+    crate::afxdp::cos::redirect_pool::recycle(warm.bytes);
+    assert_eq!(crate::afxdp::cos::redirect_pool::len_for_test(), 1);
+
+    let (sent, allocs) = crate::test_alloc::count_allocs(|| {
+        enqueue_syn_cookie_reply(
+            &mut pipeline,
+            &forwarding,
+            None,
+            5,
+            &frame,
+            meta,
+            Some(&flow),
+            SynCookieReply::AckRst,
+            &mut counters,
+        )
+    });
+    assert!(sent);
+    assert_eq!(counters.syn_cookie_ack_rst_sent, 2);
+    assert_eq!(
+        allocs, 0,
+        "#19005: warmed ACK-RST reply enqueue must not allocate"
+    );
+    assert_eq!(crate::afxdp::cos::redirect_pool::len_for_test(), 0);
+    let measured = pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("measured ACK-RST queued");
+    assert_eq!(
+        measured.bytes[14 + 20 + 13],
+        crate::tcp_flags::TCP_RST | crate::tcp_flags::TCP_ACK
+    );
+    crate::afxdp::cos::redirect_pool::recycle(measured.bytes);
+}

@@ -1621,22 +1621,24 @@ pub(crate) fn pool_address_ranges_v6(addresses: &[Ipv6Addr]) -> Vec<(Ipv6Addr, I
     ranges
 }
 
-/// #16537: result of the O(1)-in-pool-size challenge fence predicate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ChallengeSourceNat {
+/// #16537/#19005: result of the O(1)-in-pool-size challenge fence predicate.
+/// Pool range spans borrow directly from the matched [`SourceNatRule`] so
+/// pool-mode challenges never clone range vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChallengeSourceNat<'a> {
     NoTranslation,
     Single(NatDecision),
     Pool {
-        ranges_v4: Vec<(Ipv4Addr, Ipv4Addr)>,
-        ranges_v6: Vec<(Ipv6Addr, Ipv6Addr)>,
+        ranges_v4: &'a [(Ipv4Addr, Ipv4Addr)],
+        ranges_v6: &'a [(Ipv6Addr, Ipv6Addr)],
     },
 }
 
 /// #16537: predicate-only source-NAT shape mirroring
 /// [`candidate_source_nat_translations`] without enumerating pool addresses.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(crate) fn challenge_source_nat_shape(
-    rules: &[SourceNatRule],
+pub(crate) fn challenge_source_nat_shape<'a>(
+    rules: &'a [SourceNatRule],
     scope: &NatScopeCtx<'_>,
     from_zone: &str,
     to_zone: &str,
@@ -1648,7 +1650,7 @@ pub(crate) fn challenge_source_nat_shape(
     packet_icmp: Option<(u8, u8)>,
     egress_v4: Option<Ipv4Addr>,
     egress_v6: Option<Ipv6Addr>,
-) -> Result<ChallengeSourceNat, SourceNatFailure> {
+) -> Result<ChallengeSourceNat<'a>, SourceNatFailure> {
     for rule in rules {
         if rule.matches(scope, from_zone, to_zone, src_ip, dst_ip, false, protocol, src_port, dst_port, false, packet_icmp) == L4Match::NoMatch {
             continue;
@@ -1687,13 +1689,19 @@ pub(crate) fn challenge_source_nat_shape(
                         };
                         return Ok(ChallengeSourceNat::Single(NatDecision { rewrite_src: Some(IpAddr::V4(*addr)), ..NatDecision::default() }));
                     }
-                    return Ok(ChallengeSourceNat::Pool { ranges_v4: rule.pool_ranges_v4.clone(), ranges_v6: Vec::new() });
+                    return Ok(ChallengeSourceNat::Pool {
+                        ranges_v4: &rule.pool_ranges_v4,
+                        ranges_v6: &[],
+                    });
                 }
                 IpAddr::V6(_) => {
                     if rule.pool_addresses_v6.is_empty() {
                         return Err(SourceNatFailure::for_rule(rule, SourceNatFailureReason::WrongAddressFamily));
                     }
-                    return Ok(ChallengeSourceNat::Pool { ranges_v4: Vec::new(), ranges_v6: rule.pool_ranges_v6.clone() });
+                    return Ok(ChallengeSourceNat::Pool {
+                        ranges_v4: &[],
+                        ranges_v6: &rule.pool_ranges_v6,
+                    });
                 }
             }
         }
