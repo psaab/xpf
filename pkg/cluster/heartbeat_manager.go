@@ -645,6 +645,9 @@ func (m *Manager) buildHeartbeat() *HeartbeatPacket {
 	// #18540: the planned-shutdown resign markers go FIRST, so the
 	// monitor-section cap (#14704) can never truncate them away.
 	pkt.Monitors = append(pkt.Monitors, m.plannedShutdownWireMonitorsLocked()...)
+	// #19140: the member-shim debt markers, also ahead of the cap. The peer
+	// requests a marked RG it can serve; the marker itself moves nothing.
+	pkt.Monitors = append(pkt.Monitors, m.memberShimWireMonitorsLocked()...)
 	// Include local interface monitor statuses.
 	for _, ls := range localStatuses {
 		pkt.Monitors = append(pkt.Monitors, HeartbeatMonitor{
@@ -941,6 +944,8 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 	// #18715: after the election has applied this frame, so the retry
 	// condition reads the post-election roles.
 	m.evaluateAbortedTransferRetriesLocked(now)
+	// #19140: same placement, same reason.
+	m.evaluateMemberShimTakeoversLocked(now)
 }
 
 // handlePeerTimeout is called when the peer heartbeat timeout expires.
@@ -1528,6 +1533,7 @@ func (m *Manager) clearPeerIncarnationAuthorityLocked(reason string) {
 	// Peer loss also ends every hold below, the drain pin included, so no
 	// ownerless prior hold is left to restore.
 	m.cancelAllAbortedTransferRetriesLocked(reason)
+	m.cancelAllMemberShimTakeoversLocked(reason) // #19140: same incarnation rule
 	clear(m.ownerlessPriorHolds)
 	for _, rg := range m.groups {
 		if rg.ManualFailover {

@@ -893,6 +893,13 @@ type Manager struct {
 	// abortedTransferRetryLaunchFn starts one retry attempt; nil runs it on
 	// its own goroutine. Tests capture it to run attempts deterministically.
 	abortedTransferRetryLaunchFn func(func())
+	// memberShimTakeovers is the requester-side #19140 chain, one per RG:
+	// this healthy node requests an RG its peer owns with RETH member-shim
+	// debt (member_shim_takeover_19140.go). Under m.mu.
+	memberShimTakeovers map[int]*memberShimTakeover
+	// memberShimTakeoverLaunchFn starts one attempt; nil runs it on its own
+	// goroutine. Tests capture it to run attempts deterministically.
+	memberShimTakeoverLaunchFn func(func())
 
 	// stopped is set by Stop() to mark the manager quiesced. It guards the
 	// per-RG hold-timer closure (readiness.go) so a takeover-hold timer that

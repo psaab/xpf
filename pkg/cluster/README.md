@@ -4171,6 +4171,111 @@ Gated end-to-end on `set chassis cluster dhcp-lease-synchronization`
 (`config.ClusterConfig.DHCPLeaseSync`); standalone / knob-off renders the Kea
 config bit-identical to pre-#2239 (no control-socket, no hook).
 
+## RETH member-shim debt and the peer-driven takeover (#19140)
+
+`RethMemberShimMonitorIface` (`__reth-member-shim__`) is the debt the daemon
+installs on a data RG whose RETH member has positively lost its XDP shim
+(`pkg/daemon/README.md`, "A RETH data member that lost its XDP shim: the peer
+takes the RG"). The link stays up, so the interface monitor charges nothing,
+and #19110 readiness gates only a standby's promotion. Without this debt, a
+primary at full weight black-holed that member's transit indefinitely.
+
+**The owner only carries the debt.** It never yields on it.
+- **No weight.** `monitorDebtTotalLocked` skips the key, so the RG keeps its
+  weight (`RethMemberShimMonitorCost` = 1 only marks the debt present). It is
+  NOT the arm floor: election treats a peer at weight 1 as unable to serve and
+  promotes over it whatever its own readiness ("peer yielded at the arm-debt
+  floor", `peerYieldedOwnership`, the committed-pin release). A cell built at
+  weight 1 promoted an UNREADY requester after an aborted transfer, with no
+  commit. That is the handoff this design removes.
+- **Visible.** It stays in the RG's monitor failures (`show chassis cluster
+  status`), and it is in `reservedMonitorNames`, so a config apply's monitor
+  reconcile cannot drop it. The #8338 survival cell judges every reserved debt
+  by its PRESENCE in the monitor failures as well as by weight: weight alone
+  cannot see a weightless debt being deleted.
+- **On the wire.** Every heartbeat carries one reserved monitor entry per
+  charged RG (`memberShimWireMonitorsLocked`), placed with the planned-shutdown
+  markers ahead of the #14704 monitor cap. An older receiver lists it as a down
+  peer monitor and does nothing else with it.
+
+**The healthy peer requests the RG** (`member_shim_takeover_19140.go`). After
+each admitted peer heartbeat's election, next to the #18715 retry, a node
+evaluates one chain per RG:
+- **The episode** (the chain lives while it holds): the peer is alive, its
+  latest frame carries the marker for the RG, and this node is not primary for
+  it. When it ends, the chain ends.
+- **The request** goes only when this node is SECONDARY with no operator or
+  upgrade hold, the peer is PRIMARY, this node carries NO member-shim debt of
+  its own and is above the arm floor (no arm debt, startup-sync hold or worse),
+  it is takeover-ready (the matured `IsReadyForTakeover` gate), no aborted
+  transfer is pending (#18715 owns that), and no transfer is in progress.
+- **Through the ordinary transfer** (`requestPeerFailover`, not as an operator
+  command): the live transfer-readiness callback at the reservation, the
+  #18559 make-before-break pre-activation, the owner's #5640 fence before its
+  applied ack, the commit-time readiness re-check, and the abort path. The node
+  about to take over judges its OWN readiness when it acts. Nothing the peer
+  advertises about readiness is read.
+- **Throttled.** A quiet period (two heartbeat timeouts) before the first
+  attempt, one attempt in flight, then 5 s doubling to 30 s after a refusal.
+  The backoff lives on the episode's chain, so a requester whose own readiness
+  flaps between attempts does not reset it. At the minimum spacing an attempt
+  costs the owner one transfer request, one session-sync barrier and one helper
+  `rg_active` write every 5 s, inside the control-socket budget.
+- **The owner's debt clearing mid-request.** Before anything is sent (the
+  reservation's admission), the attempt is abandoned and nothing reaches the
+  owner. Once the owner has fenced and acked, the transfer completes to the
+  ready requester: aborting would bounce the RG through the owner's fence
+  twice.
+- **An operator action** on the RG (any failover or reset, which moves its
+  operator epoch) ends the chain, and an in-flight attempt refuses to commit.
+  A new chain starts with a new quiet period.
+- **Peer loss or restart** ends every chain, with the other peer-incarnation
+  authority (`clearPeerIncarnationAuthorityLocked`). Removing the RG from the
+  config ends its chain in UpdateConfig's removal loop (the #8435 incarnation
+  boundary, which the struct-enumerating census enforces).
+
+**Outcomes.**
+- Two equally broken nodes: neither requests, and the RG stays where it is.
+- A lone owner, or an owner whose peer predates #19140: no request, so the
+  owner keeps the RG, the conservative default.
+- An older owner sends no marker, so a new peer never requests.
+- A committed takeover is an ordinary completed transfer and pins both roles
+  (`transferCommitRolePinned`): the old owner stays secondary while the new
+  owner is primary, even under preempt and after its own debt clears. The RG
+  goes back by an operator reset or failover, or by this takeover running the
+  other way when the new owner is charged in turn. A debtor never preempts on
+  its own anyway: #19110 makes its shim-less member a readiness reason.
+
+**Residuals.**
+- **R1 (r23), now on the requester's own state.** The requester's readiness is
+  its own cached verdicts: a helper that wedges without exiting still reads
+  ready until its health detection notices, and a positive member verdict is
+  accepted up to `memberVerdictMaxAge` (3 s), as codex-d found. This is the
+  same gate an operator transfer uses, re-checked at the commit. It is no
+  longer a value advertised by another node. r23's R2 (the stamping pass's
+  window) went with the stamp.
+- **The requester's member-shim reason is node-global** (#19176). One
+  shim-less or unverified member on the requester makes `rg.Ready` false for
+  every data RG, so it requests none. It fails safe: the owner keeps the RG.
+- **The #18715 ownerless re-promotion guard stays arm-only.** A node with one
+  broken RETH member reclaiming an ownerless RG beats leaving it ownerless;
+  #19110 readiness still gates it.
+
+**History.** Four rounds made the OWNER yield on the peer's advertised
+readiness (a received frame, then an echoed post-charge heartbeat, then an
+`XPFR` readiness section with an evaluation stamp). Each round moved the
+staleness one layer down, the last to the cached inputs of the evaluation
+itself. The user chose to remove the mechanism (`docs/log/19140.md`). The
+`XPFR` section never shipped, so it was removed without a compatibility shim.
+
+Cells: `member_shim_debt_19140_test.go`, P1 to P9. They drive two real
+Managers both ways through the #18715 transfer harness: the takeover as one
+transfer, the owner keeping the RG without a request (old requester, old
+owner), a charged requester never requesting, the requester's readiness
+(unready, refused live, lapsing after the ack), the owner recovering before
+the request, the backoff across a readiness flap, the takeover running the
+other way, a lone owner, and the debt moving no weight.
+
 ## A clamped monitor weight is visible to the operator (#6589)
 
 An out-of-range `interface-monitor ... weight` is bounded to `[0,255]` by

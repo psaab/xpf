@@ -175,6 +175,7 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 			delete(m.remoteTransferOutLeaseChannel, id)
 			m.clearAbortedPeerTransferLocked(id)
 			m.cancelAbortedTransferRetryLocked(id, "redundancy group removed")
+			m.cancelMemberShimTakeoverLocked(id, "redundancy group removed") // #19140
 			delete(m.operatorEpoch, id)
 			delete(m.ownerlessPriorHolds, id)
 			delete(m.groups, id)
