@@ -260,6 +260,9 @@ func sessionHAStateLabel(se *pb.SessionEntry) string {
 }
 
 func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
+	if resp == nil {
+		return
+	}
 	if brief {
 		fmt.Printf("%-5s %-22s %-22s %-5s %-20s %-3s %-5s %5s %s\n",
 			"ID", "Source", "Destination", "Proto", "Zone", "NAT", "State", "Age", "Pkts(f/r)")
@@ -297,7 +300,7 @@ func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
 				st, se.AgeSeconds,
 				se.FwdPackets, se.RevPackets)
 		}
-		fmt.Printf("Total sessions: %d\n", resp.Total)
+		printSessionFooter(resp)
 		return
 	}
 
@@ -352,7 +355,22 @@ func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
 			se.Protocol, outIf, outZone, se.RevPackets, se.RevBytes)
 		fmt.Println()
 	}
+	printSessionFooter(resp)
+}
+
+// printSessionFooter prints the section's `Total sessions:` terminator and,
+// when the response returned fewer rows than matched (#19039), an explicit
+// truncation notice so operators cannot mistake a capped hash-order slice
+// (default limit 100 or server cap 10000) for the full table.
+//
+// `Total sessions: <N>` stays unchanged on its own line so existing harness
+// parsers (#19038) keep matching it.
+func printSessionFooter(resp *pb.GetSessionsResponse) {
 	fmt.Printf("Total sessions: %d\n", resp.Total)
+	if int(resp.Total) > len(resp.Sessions) {
+		fmt.Printf("Showing %d of %d sessions (truncated); use 'limit <n>' or a filter\n",
+			len(resp.Sessions), resp.Total)
+	}
 }
 
 // summaryRequestFromParse projects the parsed list request's selector
