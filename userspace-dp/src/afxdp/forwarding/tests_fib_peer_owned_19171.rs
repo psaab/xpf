@@ -386,3 +386,108 @@ fn more_specific_route_than_connected_uses_the_most_specific_covering_row_v6_191
         "a /56 is not more specific than the /64 covering the target"
     );
 }
+
+/// #19171 fold 2: a pre-table (`!post_table`) rib-group leak rule covering `ip`
+/// whose canonical target table owns a usable route preempts a peer-owned
+/// connected prefix in the source table, so `more_specific_route_than_connected`
+/// returns `true`. Deferred (`post_table`) leaks and target tables without a
+/// usable route remain `false`.
+#[test]
+fn more_specific_route_than_connected_recognizes_pre_table_leak_over_connected_19171() {
+    let target4 = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200));
+    let target6 = IpAddr::V6("2001:559:8585:80::200".parse().expect("target6"));
+
+    let mut state = ForwardingState::default();
+    state.connected_v4.push(ConnectedRouteV4 {
+        prefix: PrefixV4::from_net("172.16.80.0/24".parse().expect("prefix4")),
+        host: Ipv4Addr::new(172, 16, 80, 1),
+        ifindex: 12,
+        tunnel_endpoint_id: 0,
+        table: "inet.0".to_string(),
+    });
+    state.connected_v6.push(ConnectedRouteV6 {
+        prefix: PrefixV6::from_net("2001:559:8585:80::/64".parse().expect("prefix6")),
+        host: "2001:559:8585:80::1".parse().expect("host6"),
+        scope: 0,
+        ifindex: 12,
+        tunnel_endpoint_id: 0,
+        table: "inet6.0".to_string(),
+    });
+    state.leak_rules_v4.insert(
+        "inet.0".to_string(),
+        vec![LeakRuleV4 {
+            prefix: PrefixV4::from_net("172.16.80.0/24".parse().expect("leak4")),
+            next_table: "vrf-a".to_string(),
+            rule_priority: 500,
+            post_table: false,
+            incarnation: 1,
+        }],
+    );
+    state.leak_rules_v6.insert(
+        "inet6.0".to_string(),
+        vec![LeakRuleV6 {
+            prefix: PrefixV6::from_net("2001:559:8585:80::/64".parse().expect("leak6")),
+            next_table: "vrf-a".to_string(),
+            rule_priority: 500,
+            post_table: false,
+            incarnation: 1,
+        }],
+    );
+
+    // Without a usable route in the target table, the pre-table leak misses.
+    assert!(
+        !more_specific_route_than_connected(&state, target4, None),
+        "v4 pre-table leak with empty target table must return false"
+    );
+    assert!(
+        !more_specific_route_than_connected(&state, target6, None),
+        "v6 pre-table leak with empty target table must return false"
+    );
+
+    // Populate usable routes in the canonical target tables ("vrf-a.inet.0" / "vrf-a.inet6.0").
+    state.routes_v4.insert(
+        "vrf-a.inet.0".to_string(),
+        vec![RouteEntryV4::single(
+            PrefixV4::from_net("172.16.80.0/24".parse().expect("route4")),
+            8,
+            0,
+            Some(Ipv4Addr::new(172, 16, 90, 1)),
+            false,
+            String::new(),
+            5,
+        )],
+    );
+    state.routes_v6.insert(
+        "vrf-a.inet6.0".to_string(),
+        vec![RouteEntryV6::single(
+            PrefixV6::from_net("2001:559:8585:80::/64".parse().expect("route6")),
+            8,
+            0,
+            Some("2001:559:8585:90::1".parse().expect("gw6")),
+            false,
+            String::new(),
+            5,
+        )],
+    );
+    assert!(
+        more_specific_route_than_connected(&state, target4, None),
+        "v4 pre-table leak with usable route in canonical target table must return true"
+    );
+    assert!(
+        more_specific_route_than_connected(&state, target6, None),
+        "v6 pre-table leak with usable route in canonical target table must return true"
+    );
+
+    // A deferred (`post_table: true`) leak runs AFTER the source table's
+    // connected lookup and must not preempt the covering connected prefix.
+    state.leak_rules_v4.get_mut("inet.0").unwrap()[0].post_table = true;
+    state.leak_rules_v6.get_mut("inet6.0").unwrap()[0].post_table = true;
+    assert!(
+        !more_specific_route_than_connected(&state, target4, None),
+        "v4 post-table leak must not preempt covering connected prefix"
+    );
+    assert!(
+        !more_specific_route_than_connected(&state, target6, None),
+        "v6 post-table leak must not preempt covering connected prefix"
+    );
+}

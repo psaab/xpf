@@ -2318,7 +2318,10 @@ pub(in crate::afxdp) fn more_specific_route_than_connected(
 ) -> bool {
     match target {
         IpAddr::V4(ip) => {
-            let table = table.unwrap_or("inet.0");
+            let table = table
+                .map(|name| canonical_route_table(name, false))
+                .unwrap_or(Cow::Borrowed(DEFAULT_V4_TABLE));
+            let table = table.as_ref();
             // The MOST specific covering connected prefix, independent of row
             // order (lane C3): nested connected prefixes in one table must not
             // let a shorter one decide.
@@ -2331,6 +2334,20 @@ pub(in crate::afxdp) fn more_specific_route_than_connected(
             else {
                 return false;
             };
+            // Pre-table (`!post_table`) rib-group leaks preempt the source
+            // table's connected lookup whenever their canonical target table
+            // owns a usable route for `ip`.
+            if state.leak_rules_v4.get(table).is_some_and(|leaks| {
+                leaks.iter().any(|leak| {
+                    if leak.post_table || !leak.prefix.contains(ip) {
+                        return false;
+                    }
+                    let next_table = canonical_next_table(&leak.next_table, false);
+                    table_has_v4_route_suppressing(state, ip, next_table.as_ref(), true, None)
+                })
+            }) {
+                return true;
+            }
             state.routes_v4.get(table).is_some_and(|routes| {
                 routes
                     .iter()
@@ -2338,7 +2355,10 @@ pub(in crate::afxdp) fn more_specific_route_than_connected(
             })
         }
         IpAddr::V6(ip) => {
-            let table = table.unwrap_or("inet6.0");
+            let table = table
+                .map(|name| canonical_route_table(name, true))
+                .unwrap_or(Cow::Borrowed(DEFAULT_V6_TABLE));
+            let table = table.as_ref();
             // The MOST specific covering connected prefix, independent of row
             // order (lane C3): nested connected prefixes in one table must not
             // let a shorter one decide.
@@ -2351,6 +2371,17 @@ pub(in crate::afxdp) fn more_specific_route_than_connected(
             else {
                 return false;
             };
+            if state.leak_rules_v6.get(table).is_some_and(|leaks| {
+                leaks.iter().any(|leak| {
+                    if leak.post_table || !leak.prefix.contains(ip) {
+                        return false;
+                    }
+                    let next_table = canonical_next_table(&leak.next_table, true);
+                    table_has_v6_route_suppressing(state, ip, next_table.as_ref(), true, None)
+                })
+            }) {
+                return true;
+            }
             state.routes_v6.get(table).is_some_and(|routes| {
                 routes
                     .iter()

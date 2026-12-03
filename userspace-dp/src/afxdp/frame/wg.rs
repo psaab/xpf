@@ -530,80 +530,59 @@ pub(in crate::afxdp) fn wg_selected_peer_outer(
 /// tx_ifindex == 0 (no-default-route) path — the previously-DROPPED case — so
 /// no working (default-route) traffic pays a second FIB LPM.
 
-pub(in crate::afxdp) fn wg_transit_egress_physical_egress_ifindex(
+#[inline]
+fn wg_transit_inner_dst(
     decision: &SessionDecision,
-    forwarding: &ForwardingState,
     inner_frame: &[u8],
     inner_addr_family: u8,
     inner_l3_offset: u16,
+    nat64_reverse: Option<&Nat64ReverseInfo>,
+) -> Option<Option<IpAddr>> {
+    // Same inner-destination peer selection the encap builder / PTB path use:
+    // - NAT64 reverse (IPv4 -> IPv6): the translated IPv6 destination carried
+    //   in `nat64_reverse.orig_src_v6` (fail-closed when absent);
+    // - NAT64 forward (IPv6 -> IPv4): `decision.nat.rewrite_dst` (fail-closed
+    //   when absent);
+    // - non-NAT64: `decision.nat.rewrite_dst` when DNAT/NPTv6 applies, else
+    //   the frame's parsed inner dst (with nibble-trusted `l3_offset` fallback).
+    if decision.nat.nat64 {
+        let translated = if inner_addr_family as i32 == libc::AF_INET {
+            nat64_reverse.map(|info| IpAddr::V6(info.orig_src_v6))
+        } else {
+            decision.nat.rewrite_dst
+        };
+        // A NAT64 packet with no translated destination has no valid AllowedIPs
+        // key: fail closed instead of letting `wg_peer_outer_dst` substitute an
+        // arbitrary first peer.
+        return translated.map(Some);
+    }
+    Some(decision.nat.rewrite_dst.or_else(|| {
+        frame_l3_offset(inner_frame)
+            .or_else(|| {
+                crate::afxdp::frame::nibble_trusted_stamp(
+                    inner_frame,
+                    inner_l3_offset,
+                    inner_addr_family,
+                )
+            })
+            .and_then(|l3| inner_frame.get(l3..))
+            .and_then(|pkt| crate::afxdp::gre::inner_dst_ip(pkt, inner_addr_family))
+    }))
+}
+
+#[inline]
+fn wg_transit_egress_physical_egress_ifindex_for_dst(
+    resolution: ForwardingResolution,
+    forwarding: &ForwardingState,
+    inner_dst: Option<IpAddr>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
 ) -> Option<i32> {
-    let id = decision.resolution.tunnel_endpoint_id;
+    let id = resolution.tunnel_endpoint_id;
     if id == 0 {
         return None;
     }
     let endpoint = forwarding.tunnel_endpoints.get(&id)?;
     if endpoint.kind != TunnelKind::WireGuard {
-        return None;
-    }
-    // #6340: DISPATCH must select the SAME peer `wg_encap_frame` emits bytes
-    // for. The encap builder applies DNAT into the outgoing frame BEFORE
-    // `wg_encap_frame` LPMs the AllowedIPs table on the POST-NAT inner dst
-    // (`build_forwarded_frame_into_from_frame` writes `nat.rewrite_dst` into
-    // `out` via `apply_nat_ipv4/6`, then wg.rs reads `inner_dst_ip(&out)`).
-    // Under a DNAT that rewrites the inner dst ACROSS AllowedIPs peers on
-    // DISTINCT physical underlays, selecting the peer from the PRE-NAT frame dst
-    // here would dispatch to the wrong peer's NIC while the encap bytes carry
-    // the OTHER peer's L2 — a wire mismatch. Resolve the peer from the POST-NAT
-    // dst so dispatch and bytes agree on ONE physical NIC.
-    //
-    // #14117: NAT64 composes the same way. `build_nat64_inner_frame` writes
-    // the translated destination into the inner frame before encapsulation:
-    // for the forward direction (IPv6 ingress) that is `rewrite_dst` (an IPv4
-    // address), and the encapsulator LPMs AllowedIPs on it. So a NAT64 forward
-    // packet must ALSO select its peer from `rewrite_dst` — excluding it made
-    // dispatch fall back to the pre-translation resolution (the logical wgN
-    // ifindex or an unrelated default route), splitting dispatch from the
-    // encapsulated bytes. The reverse direction (IPv4 ingress) translates to
-    // the original IPv6 destination carried only in `Nat64ReverseInfo`, which
-    // this helper does not receive; its translated destination cannot be
-    // derived from the decision, so it keeps the logical fallback rather than
-    // guessing a peer from the pre-translation IPv4 destination (fail-closed,
-    // never a mis-selected NIC). Fragmented forward packets carry the same
-    // `rewrite_dst` on their association decision, so they follow the same
-    // peer as their first fragment.
-    if decision.nat.nat64 && inner_addr_family as i32 == libc::AF_INET {
-        return None;
-    }
-    // Same inner-destination peer selection the encap builder / PTB path use,
-    // but keyed on the POST-DNAT dst (`nat.rewrite_dst`) when a DNAT or a
-    // forward NAT64 translation applies, else the frame's parsed inner dst
-    // (with the `meta.l3_offset` fallback) — which for a non-DNAT flow is
-    // byte-identical to the frame the encap path reads. Then LPM the
-    // AllowedIPs table to the covering peer's endpoint. For NAT64 the frame
-    // destination is the pre-translation family and must never be used as an
-    // AllowedIPs key: if the translated destination is absent, fail closed to
-    // the caller's logical fallback instead of falling back to the frame.
-    let inner_dst = if decision.nat.nat64 {
-        decision.nat.rewrite_dst
-    } else {
-        decision.nat.rewrite_dst.or_else(|| {
-            frame_l3_offset(inner_frame)
-                .or_else(|| {
-                    crate::afxdp::frame::nibble_trusted_stamp(
-                        inner_frame,
-                        inner_l3_offset,
-                        inner_addr_family,
-                    )
-                })
-                .and_then(|l3| inner_frame.get(l3..))
-                .and_then(|pkt| crate::afxdp::gre::inner_dst_ip(pkt, inner_addr_family))
-        })
-    };
-    // A NAT64 forward packet with no translated destination has no valid
-    // AllowedIPs key: fail closed instead of letting `wg_peer_outer_dst`
-    // substitute an arbitrary first peer.
-    if decision.nat.nat64 && inner_dst.is_none() {
         return None;
     }
     let outer_dst = wg_peer_outer_dst(forwarding, endpoint, inner_dst, None)?;
@@ -613,9 +592,74 @@ pub(in crate::afxdp) fn wg_transit_egress_physical_egress_ifindex(
         outer_dst,
         dynamic_neighbors,
     );
-    Some(outer_egress_ifindex_or_fallback(
-        decision, forwarding, &outer,
+    Some(outer_egress_ifindex_for_fallback(
+        resolution.egress_ifindex,
+        forwarding,
+        &outer,
     ))
+}
+
+pub(in crate::afxdp) fn wg_transit_egress_physical_egress_ifindex(
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    inner_frame: &[u8],
+    inner_addr_family: u8,
+    inner_l3_offset: u16,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<i32> {
+    if decision.resolution.tunnel_endpoint_id == 0 {
+        return None;
+    }
+    let inner_dst = wg_transit_inner_dst(
+        decision,
+        inner_frame,
+        inner_addr_family,
+        inner_l3_offset,
+        None,
+    )?;
+    wg_transit_egress_physical_egress_ifindex_for_dst(
+        decision.resolution,
+        forwarding,
+        inner_dst,
+        dynamic_neighbors,
+    )
+}
+
+/// #19171 (raw-lookup census U1): HA judgment of a WireGuard transit
+/// resolution's SELECTED peer for an already-computed post-translation inner
+/// destination (used on the miss path before session/NAT admission, where
+/// `effective_resolution_target` already covers native v4/v6, DNAT, NPTv6, and
+/// NAT64 forward).
+///
+/// Passes `None` for `dynamic_neighbors` because only the route-derived
+/// `egress_ifindex` is needed and `neighbor_mac` is never read — eliminating a
+/// redundant `ShardedNeighborMap` lookup per WireGuard packet.
+#[inline]
+pub(in crate::afxdp) fn wg_transit_selected_peer_inactive_rg_for_dst(
+    resolution: ForwardingResolution,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    now_secs: u64,
+    inner_dst: Option<IpAddr>,
+) -> Option<i32> {
+    if resolution.tunnel_endpoint_id == 0
+        || ha_state.is_empty()
+        || !matches!(
+            resolution.disposition,
+            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+        )
+    {
+        return None;
+    }
+    let peer_egress = wg_transit_egress_physical_egress_ifindex_for_dst(
+        resolution, forwarding, inner_dst, None,
+    )?;
+    let rg = crate::afxdp::forwarding::owner_rg_for_flow(forwarding, peer_egress);
+    (rg > 0
+        && !ha_state
+            .get(&rg)
+            .is_some_and(|group| group.is_forwarding_active(now_secs)))
+    .then_some(rg)
 }
 
 /// #19171 (raw-lookup census U1): the HA judgment of a WireGuard transit
@@ -630,11 +674,14 @@ pub(in crate::afxdp) fn wg_transit_egress_physical_egress_ifindex(
 /// #19171 a peer-owned connected prefix answers the peer route with the
 /// peer-owned interface, so a peer endpoint inside one transmitted there.
 ///
-/// This uses the same per-packet selection the dispatch and the encapsulated
-/// bytes use (`wg_transit_egress_physical_egress_ifindex`). An empty HA map
-/// is a standalone node (no gate), as in enforce. Non-tunnel and
-/// non-forwardable decisions return `None` before any lookup.
-#[expect(clippy::too_many_arguments, reason = "#19171: mirrors the dispatch helper plus HA")]
+/// Threads `nat64_reverse` so NAT64 reverse (IPv4 -> IPv6) WireGuard transit
+/// selects its peer from the translated IPv6 destination (`orig_src_v6`),
+/// judged identically to native v4/v6 and NAT64 forward. Passes `None` for
+/// `dynamic_neighbors` (only the route-derived `egress_ifindex` is needed,
+/// never `neighbor_mac`). An empty HA map is a standalone node (no gate), as
+/// in enforce. Non-tunnel and non-forwardable decisions return `None` before
+/// any lookup.
+#[expect(clippy::too_many_arguments, reason = "#19171: mirrors the dispatch helper plus HA and NAT64 reverse")]
 #[inline]
 pub(in crate::afxdp) fn wg_transit_selected_peer_inactive_rg(
     decision: &SessionDecision,
@@ -644,7 +691,7 @@ pub(in crate::afxdp) fn wg_transit_selected_peer_inactive_rg(
     inner_frame: &[u8],
     inner_addr_family: u8,
     inner_l3_offset: u16,
-    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    nat64_reverse: Option<&Nat64ReverseInfo>,
 ) -> Option<i32> {
     if decision.resolution.tunnel_endpoint_id == 0
         || ha_state.is_empty()
@@ -655,20 +702,20 @@ pub(in crate::afxdp) fn wg_transit_selected_peer_inactive_rg(
     {
         return None;
     }
-    let peer_egress = wg_transit_egress_physical_egress_ifindex(
+    let inner_dst = wg_transit_inner_dst(
         decision,
-        forwarding,
         inner_frame,
         inner_addr_family,
         inner_l3_offset,
-        dynamic_neighbors,
+        nat64_reverse,
     )?;
-    let rg = crate::afxdp::forwarding::owner_rg_for_flow(forwarding, peer_egress);
-    (rg > 0
-        && !ha_state
-            .get(&rg)
-            .is_some_and(|group| group.is_forwarding_active(now_secs)))
-    .then_some(rg)
+    wg_transit_selected_peer_inactive_rg_for_dst(
+        decision.resolution,
+        forwarding,
+        ha_state,
+        now_secs,
+        inner_dst,
+    )
 }
 
 pub(in crate::afxdp) struct WgEncapCommit {

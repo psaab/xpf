@@ -89,7 +89,7 @@ fn pct(sorted: &[u64], p: f64) -> u64 {
 }
 
 #[test]
-#[ignore = "#19171 cost bench: cargo test --release --bins connected_owner_cost_bench -- --ignored --nocapture"]
+#[ignore = "MEASUREMENT: #19171 cost bench: cargo test --release --bins connected_owner_cost_bench -- --ignored --nocapture"]
 fn connected_owner_cost_bench_19171() {
     const ROWS: u16 = 10_000;
     let honest = forwarding(false);

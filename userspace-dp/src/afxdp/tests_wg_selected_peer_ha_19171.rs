@@ -82,6 +82,9 @@ fn forwarding() -> ForwardingState {
     let mut endpoint = wg_outer_mtu_snapshot().tunnel_endpoints.remove(0);
     endpoint.zone = "wan".into();
     endpoint.wg_peers[0].wg_endpoint = format!("{PEER_ENDPOINT}:51820");
+    endpoint.wg_peers[0]
+        .wg_allowed_ips
+        .push("2001:db8:123::/48".into());
     snapshot.tunnel_endpoints = vec![endpoint];
     // `v5` derives each pushed interface's egress zone, as for the base fixture.
     build_forwarding_state(&v5(snapshot))
@@ -285,6 +288,79 @@ fn wg_selected_peer_inactive_rg_follows_the_selected_peers_egress_19171() {
     );
 }
 
+/// #19171: NAT64 reverse (IPv4 -> IPv6) WireGuard transit selects its peer
+/// from `nat64_reverse.orig_src_v6` (the translated IPv6 inner destination),
+/// judged identically to native v4/v6 and NAT64 forward.
+#[test]
+fn wg_selected_peer_inactive_rg_judges_nat64_reverse_v4_to_v6_19171() {
+    let forwarding = forwarding();
+    let mut decision = wg_decision(&forwarding);
+    decision.nat.nat64 = true;
+    decision.nat.rewrite_dst = None;
+    // Incoming packet is IPv4 (pre-translation server reply); the translated
+    // IPv6 inner destination (2001:db8:123::9) matches the peer on RG3.
+    let frame = build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(198, 51, 100, 10),
+        Ipv4Addr::new(192, 0, 2, 1),
+        443,
+        40000,
+        crate::tcp_flags::TCP_ACK,
+        TEST_LAN_MAC,
+    );
+    let meta = txn_meta_v4(
+        LAN_UNIT as u32,
+        crate::tcp_flags::TCP_ACK,
+        frame.len() as u16,
+    );
+    let nat64_reverse = Nat64ReverseInfo {
+        orig_src_v6: Ipv6Addr::new(0x2001, 0x0db8, 0x0123, 0, 0, 0, 0, 9),
+        orig_dst_v6: Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0xc633, 0x640a),
+    };
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    assert_eq!(
+        crate::afxdp::frame::wg_transit_selected_peer_inactive_rg(
+            &decision,
+            &forwarding,
+            &ha(false),
+            now_secs,
+            &frame,
+            meta.addr_family,
+            meta.l3_offset,
+            Some(&nat64_reverse),
+        ),
+        Some(3),
+        "NAT64 reverse v4->v6 selects the IPv6 AllowedIPs peer on inactive RG3"
+    );
+    assert_eq!(
+        crate::afxdp::frame::wg_transit_selected_peer_inactive_rg(
+            &decision,
+            &forwarding,
+            &ha(true),
+            now_secs,
+            &frame,
+            meta.addr_family,
+            meta.l3_offset,
+            Some(&nat64_reverse),
+        ),
+        None,
+        "NAT64 reverse v4->v6 is allowed when RG3 is active"
+    );
+    assert_eq!(
+        crate::afxdp::frame::wg_transit_selected_peer_inactive_rg(
+            &decision,
+            &forwarding,
+            &ha(false),
+            now_secs,
+            &frame,
+            meta.addr_family,
+            meta.l3_offset,
+            None,
+        ),
+        None,
+        "without nat64_reverse metadata, NAT64 reverse fails closed (does not guess from IPv4 dst)"
+    );
+}
+
 const SYN: u8 = crate::tcp_flags::TCP_SYN;
 const ACK: u8 = crate::tcp_flags::TCP_ACK;
 
@@ -318,6 +394,37 @@ fn wg_transit_to_a_peer_owned_peer_endpoint_crosses_the_fabric_19171() {
             "RG3 active here = {rg3_active}: active sends on the selected peer's unit, \
              inactive crosses the fabric to the owner"
         );
+        if !rg3_active {
+            let mut installed = Vec::new();
+            sessions.iter_with_origin(|key, _decision, meta, origin| {
+                installed.push((key.clone(), meta.owner_rg_id, meta.is_reverse, origin));
+            });
+            assert_eq!(
+                installed.len(),
+                1,
+                "direct WG SYN miss with inactive peer RG must seed only a FabricPuntSeed \
+                 (no authoritative local session or reverse companion): {installed:?}"
+            );
+            assert_eq!(
+                installed[0].0,
+                forward_key(),
+                "FabricPuntSeed must be keyed on the forward 5-tuple: {installed:?}"
+            );
+            assert_eq!(
+                installed[0].3,
+                SessionOrigin::FabricPuntSeed,
+                "direct WG SYN miss must not install an authoritative ForwardFlow session: {installed:?}"
+            );
+            assert_eq!(
+                installed[0].1,
+                3,
+                "FabricPuntSeed must carry the selected peer's inactive RG (3), not RG1: {installed:?}"
+            );
+            assert!(
+                !installed[0].2,
+                "FabricPuntSeed must be forward-direction only: {installed:?}"
+            );
+        }
     }
 }
 
@@ -349,6 +456,11 @@ fn wg_transit_to_a_peer_owned_peer_endpoint_on_a_fabric_link_arrival_is_refused_
                 seen.is_empty(),
                 "RG3 inactive: a fabric-link arrival is refused, got {seen:?}"
             );
+            assert_eq!(
+                sessions.len(),
+                0,
+                "RG3 inactive: refused fabric-link WG SYN miss must install zero sessions"
+            );
         }
     }
 }
@@ -356,13 +468,16 @@ fn wg_transit_to_a_peer_owned_peer_endpoint_on_a_fabric_link_arrival_is_refused_
 /// RED before the census fix. A WireGuard decision cached while RG3 was active
 /// here is evicted once RG3 goes inactive, and the packet crosses the fabric.
 /// Unjudged, the cache kept serving the peer-owned unit: its revalidation
-/// judges only the default gateway's RG.
+/// judges only the default gateway's RG. Once redirected, subsequent packets
+/// hit the cached FabricRedirect without thrashing while RG3 stays inactive,
+/// and rehome cleanly once RG3 activates again.
 #[test]
 fn a_cached_wg_transit_decision_is_evicted_when_the_selected_peers_rg_departs_19171() {
     let forwarding = forwarding();
     let mut binding = binding_for(Arrival::Direct);
     let mut sessions = SessionTable::new();
     let active = (ForwardingDisposition::ForwardCandidate, PEER_UNIT);
+    let redirect = (ForwardingDisposition::FabricRedirect, FABRIC_PARENT);
     assert_eq!(
         send(
             &forwarding,
@@ -399,7 +514,48 @@ fn a_cached_wg_transit_decision_is_evicted_when_the_selected_peers_rg_departs_19
             Arrival::Direct,
             ACK
         ),
-        vec![(ForwardingDisposition::FabricRedirect, FABRIC_PARENT)],
+        vec![redirect],
         "RG3 departed: the cached decision is evicted and the packet crosses the fabric"
+    );
+    assert_eq!(
+        txn_flow_cache_entries(&binding),
+        1,
+        "redirected WG transit re-seeds the flow cache under the inactive peer RG"
+    );
+    let hits_before = binding.flow.flow_cache.hits;
+    let misses_before = binding.flow.flow_cache.misses;
+    assert_eq!(
+        send(
+            &forwarding,
+            &ha(false),
+            &mut binding,
+            &mut sessions,
+            Arrival::Direct,
+            ACK
+        ),
+        vec![redirect],
+        "RG3 still inactive: steady-state ACK continues crossing the fabric"
+    );
+    assert_eq!(
+        binding.flow.flow_cache.hits,
+        hits_before + 1,
+        "steady-state second ACK must hit the cached FabricRedirect without eviction"
+    );
+    assert_eq!(
+        binding.flow.flow_cache.misses,
+        misses_before,
+        "steady-state second ACK must not thrash/evict the cached FabricRedirect"
+    );
+    assert_eq!(
+        send(
+            &forwarding,
+            &ha(true),
+            &mut binding,
+            &mut sessions,
+            Arrival::Direct,
+            ACK
+        ),
+        vec![active],
+        "RG3 activated: cached FabricRedirect (stamped with RG3) evicts and rehomes cleanly"
     );
 }

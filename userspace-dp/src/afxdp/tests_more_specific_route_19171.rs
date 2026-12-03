@@ -445,3 +445,65 @@ fn reverse_repair_fabric_redirect_arm_keeps_a_more_specific_route_19171() {
         );
     }
 }
+
+/// #19171 fold 2: a more-specific route whose OWN egress RG (RG4) is inactive
+/// must NEVER suppress the FabricRedirect arm in `reverse_synth`, and must
+/// NEVER be restored from `HAInactive` to `ForwardCandidate` when the covering
+/// connected prefix's RG (RG1) happens to be active.
+#[test]
+fn reverse_repair_more_specific_route_via_inactive_rg_still_redirects_19171() {
+    for v6 in [false, true] {
+        let now_secs = monotonic_nanos() / 1_000_000_000;
+        let state = forwarding(true);
+        let neighbors = Arc::new(ShardedNeighborMap::default());
+        // Both covering /24 RG1 and more-specific /32 RG4 are inactive here:
+        // reverse_synth must still emit FabricRedirect (never drop as HAInactive).
+        let both_inactive = BTreeMap::from([
+            (1, rg(false, now_secs)),
+            (2, rg(true, now_secs)),
+            (4, rg(false, now_secs)),
+        ]);
+        let redirected = crate::afxdp::shared_ops::reverse_resolution_for_session_in_table_gated(
+            &state,
+            &both_inactive,
+            &neighbors,
+            host(v6),
+            TEST_LAN_ZONE_ID,
+            false,
+            now_secs,
+            false,
+            None,
+            true,
+        );
+        assert_eq!(
+            redirected.disposition,
+            ForwardingDisposition::FabricRedirect,
+            "v6={v6}: more-specific route via inactive RG4 must still FabricRedirect, got {redirected:?}"
+        );
+        // Covering /24 RG1 is active, but the winning more-specific /32 egress
+        // RG4 is inactive: reverse_synth must NOT restore the un-enforced
+        // ForwardCandidate on inactive RG4.
+        let covering_active_route_inactive = BTreeMap::from([
+            (1, rg(true, now_secs)),
+            (2, rg(true, now_secs)),
+            (4, rg(false, now_secs)),
+        ]);
+        let enforced = crate::afxdp::shared_ops::reverse_resolution_for_session_in_table_gated(
+            &state,
+            &covering_active_route_inactive,
+            &neighbors,
+            host(v6),
+            TEST_LAN_ZONE_ID,
+            false,
+            now_secs,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            enforced.disposition,
+            ForwardingDisposition::HAInactive,
+            "v6={v6}: active covering /24 RG1 must not restore inactive /32 RG4, got {enforced:?}"
+        );
+    }
+}

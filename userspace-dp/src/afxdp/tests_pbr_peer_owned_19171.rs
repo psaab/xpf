@@ -287,6 +287,7 @@ fn reverse_pbr_reselection_on_a_fabric_link_arrival_is_refused_19171() {
         for neighbor in [true, false] {
             let seen = reply(selection, neighbor, Arrival::FabricLink);
             let ctx = format!("{selection:?} neighbor={neighbor}: {seen:?}");
+            assert_eq!(seen.session_hit, 1, "the reply hits the reverse ({ctx})");
             assert!(seen.forwards.is_empty(), "a fabric-link arrival is refused, never sent ({ctx})");
             assert_eq!(seen.missing_neigh, 0, "and never probes ({ctx})");
         }

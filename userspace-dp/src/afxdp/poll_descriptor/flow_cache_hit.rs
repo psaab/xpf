@@ -344,7 +344,7 @@ pub(super) fn stage_flow_cache_hit(
                 packet_frame,
                 meta.addr_family,
                 meta.l3_offset,
-                Some(worker_ctx.dynamic_neighbors),
+                cached.metadata.nat64_reverse.as_ref(),
             )
             .map(|_| crate::afxdp::forwarding::CachedDecisionInvalid::EnforceChanged)
         });

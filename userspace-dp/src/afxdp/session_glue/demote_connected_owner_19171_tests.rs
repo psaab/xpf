@@ -1038,7 +1038,7 @@ fn a_forward_hit_behind_a_lagging_fib_is_delivered_on_the_connected_interface_19
 /// - **forward:** a forward packet, inside the domain, whose answer is the
 ///   stored egress (the derivation's single comparison).
 #[test]
-#[ignore = "#19171 cost bench: cargo test --release --bins reresolve_uncontradicted_cost_bench -- --ignored --nocapture"]
+#[ignore = "MEASUREMENT: #19171 cost bench: cargo test --release --bins reresolve_uncontradicted_cost_bench -- --ignored --nocapture"]
 fn reresolve_uncontradicted_cost_bench_19171() {
     const N: u32 = 500_000;
     let state = forwarding(false);

@@ -230,7 +230,19 @@ fn arm_agrees_with_slow_path_rehome_18566() {
     let now_secs = monotonic_nanos() / 1_000_000_000;
     let ha_both = BTreeMap::from([(1, active(now_secs)), (2, active(now_secs))]);
     let ha_rg1_down = BTreeMap::from([(1, inactive(now_secs)), (2, active(now_secs))]);
-    for (withheld, ha, stamp_owner) in [(true, &ha_both, 1), (false, &ha_both, 1), (true, &ha_rg1_down, 2)] {
+    let ha_rg2_down = BTreeMap::from([(1, active(now_secs)), (2, inactive(now_secs))]);
+    let routed_dst = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    // Positive polarity (RG2 active -> rehomes) + negative polarity:
+    // - connected LAN target with RG2 inactive under active stamp_owner=1
+    // - gateway-routed target (dest_owner_rg=0) whose WAN candidate is
+    //   HAInactive (RG1 down) under active stamp_owner=2
+    for (withheld, ha, stamp_owner, target, expect_rehome) in [
+        (true, &ha_both, 1, LAN_CLIENT, true),
+        (false, &ha_both, 1, LAN_CLIENT, true),
+        (true, &ha_rg1_down, 2, LAN_CLIENT, true),
+        (true, &ha_rg2_down, 1, LAN_CLIENT, false),
+        (false, &ha_rg1_down, 2, routed_dst, false),
+    ] {
         let mut snapshot = nat_snapshot_with_fabric();
         if withheld {
             for iface in &mut snapshot.interfaces {
@@ -242,9 +254,10 @@ fn arm_agrees_with_slow_path_rehome_18566() {
         let state = build_forwarding_state(&snapshot);
         let redirect = resolve_fabric_redirect(&state).expect("premise: fabric redirect resolves");
         let neighbors = Arc::new(ShardedNeighborMap::new());
-        let key = reverse_ack_key();
+        let mut key = reverse_ack_key();
+        key.dst_ip = target;
         let looked_up =
-            lookup_forwarding_resolution_with_dynamic_for_flow(&state, &neighbors, LAN_CLIENT, &key).resolution;
+            lookup_forwarding_resolution_with_dynamic_for_flow(&state, &neighbors, target, &key).resolution;
         let stored = crate::session::SessionDecision {
             resolution: redirect,
             nat: crate::nat::NatDecision::default(),
@@ -259,7 +272,7 @@ fn arm_agrees_with_slow_path_rehome_18566() {
             ingress_ifindex: 12,
             ingress_vlan_id: 80,
             forward_ingress_vlan_id: None,
-            owner_rg_id: 1,
+            owner_rg_id: stamp_owner,
             fabric_ingress: false,
             is_reverse: true,
             nat64_reverse: None,
@@ -279,7 +292,7 @@ fn arm_agrees_with_slow_path_rehome_18566() {
             &stored,
             &metadata,
             &key,
-            LAN_CLIENT,
+            target,
             looked_up,
             crate::afxdp::session_glue::FabricArrival::Packet {
                 fabric_ingress: false,
@@ -291,20 +304,29 @@ fn arm_agrees_with_slow_path_rehome_18566() {
             },
         );
         let slow_keeps_redirect = slow.disposition == ForwardingDisposition::FabricRedirect;
-        let arm_evicts = judge(&state, ha, now_secs, stamp_owner, false, LAN_CLIENT, redirect)
+        let arm_evicts = judge(&state, ha, now_secs, stamp_owner, false, target, redirect)
             == Some(CachedDecisionInvalid::FabricRedirectDestinationNowLocal);
         assert_eq!(
             arm_evicts, !slow_keeps_redirect,
-            "withheld={withheld} rg1_active={}: the cache arm (evict={arm_evicts}) must agree with the slow path (keeps redirect={slow_keeps_redirect}, {slow:?})",
+            "withheld={withheld} target={target} stamp_owner={stamp_owner} rg1_active={}: the cache arm (evict={arm_evicts}) must agree with the slow path (keeps redirect={slow_keeps_redirect}, {slow:?})",
             ha.get(&1).is_some_and(|g| g.active)
         );
-        // #19171: RG2 is active in every shape, and a marked row is in
-        // transit, so the slow path re-homes even with the row marked.
-        assert!(
-            !slow_keeps_redirect,
-            "#19171 (marked={withheld}): RG2 is active, so the slow path re-homes ({slow:?})"
+        assert_eq!(
+            !slow_keeps_redirect, expect_rehome,
+            "#19171 (marked={withheld} target={target} stamp_owner={stamp_owner}): expected rehome={expect_rehome}, got {slow:?}"
         );
-        if std::ptr::eq(ha, &ha_rg1_down) {
+        if !expect_rehome {
+            let enforced = enforce_ha_resolution_snapshot(&state, ha, now_secs, looked_up);
+            assert_eq!(
+                enforced.disposition,
+                ForwardingDisposition::HAInactive,
+                "negative-polarity premise: fresh candidate for {target} must be HAInactive ({enforced:?})"
+            );
+            assert!(
+                !arm_evicts,
+                "negative-polarity premise: arm must not evict on HAInactive candidate under active stamp_owner={stamp_owner}"
+            );
+        } else if std::ptr::eq(ha, &ha_rg1_down) {
             // #19171 re-base: before, the withheld FIB answered via the WAN
             // and RG1 down made that HAInactive. The LAN row is now in
             // transit, so the fresh answer is the LAN, and RG2 is active.

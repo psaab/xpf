@@ -1070,11 +1070,13 @@ fn fabric_redirect_rehome_agrees(
         return false;
     }
     let destination_owner_rg = destination_owner_rg();
-    // #19171 fold 1: the slow path's rehome keeps a local candidate that a
+    // #19171 fold 1/2: the slow path's rehome keeps a local candidate that a
     // route more specific than the covering connected prefix serves, whatever
     // that prefix's owner; this arm must agree, or a cached redirect would
-    // keep sending the flow over the fabric.
-    let more_specific = more_specific_route_than_connected(forwarding, target_ip, install_table);
+    // keep sending the flow over the fabric. Gate on `destination_owner_rg > 0`
+    // so gateway-routed rehome checks do not pay the connected/route scan.
+    let more_specific = destination_owner_rg > 0
+        && more_specific_route_than_connected(forwarding, target_ip, install_table);
     if destination_owner_rg > 0
         && !more_specific
         && !fabric_redirect_destination_now_local(

@@ -233,8 +233,6 @@ fn bare_gateway_never_binds_a_non_peer_owned_ledger_row_18517() {
 /// `sort_connected` and the stable sort keeps snapshot order, binding 12.
 /// #19171: the peer-owned rows now stay in transit, so the binding is the
 /// transit LPM, and the tie-break that decides it is the transit sort's.
-/// #19171: the peer-owned rows now stay in transit, so the binding is the
-/// transit LPM, and the tie-break that decides it is the transit sort's.
 #[test]
 fn equal_length_peer_owned_rows_bind_the_lowest_ifindex_18517() {
     let mut snapshot = split_node_snapshot();

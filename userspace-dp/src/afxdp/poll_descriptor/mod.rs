@@ -5570,7 +5570,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             continue;
                         }
                         let fabric_ingress = packet_fabric_ingress;
-                        let resolution = prefer_local_forward_candidate_for_fabric_ingress(
+                        let mut resolution = prefer_local_forward_candidate_for_fabric_ingress(
                             worker_ctx.forwarding,
                             worker_ctx.ha_state,
                             worker_ctx.dynamic_neighbors,
@@ -5580,6 +5580,29 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             route_table_override.as_deref(),
                             resolution,
                         );
+                        // #19171 (raw-lookup census U1): judge a WireGuard
+                        // transit miss on its SELECTED peer's outer egress
+                        // right after HA enforcement (before session/NAT
+                        // admission and punt-seed handling). Using
+                        // `effective_resolution_target` covers native v4/v6,
+                        // DNAT, NPTv6, and NAT64 forward without reparsing the
+                        // frame. Converting to HAInactive here prevents a
+                        // direct miss from installing a poisoned authoritative
+                        // local session/SNAT/HA-sync (it seeds a FabricPuntSeed
+                        // under the peer's RG instead) and lets a fabric-link
+                        // miss drop cleanly with zero sessions.
+                        let miss_wg_selected_peer_inactive_rg =
+                            crate::afxdp::frame::wg_transit_selected_peer_inactive_rg_for_dst(
+                                resolution,
+                                worker_ctx.forwarding,
+                                worker_ctx.ha_state,
+                                now_secs,
+                                Some(effective_resolution_target),
+                            );
+                        if let Some(peer_rg) = miss_wg_selected_peer_inactive_rg {
+                            resolution.disposition = ForwardingDisposition::HAInactive;
+                            flow_cache_owner_rg_id = peer_rg;
+                        }
                         let nptv6_nat = nptv6_inbound.map(|internal_dst| NatDecision {
                             rewrite_src: None,
                             rewrite_dst: Some(IpAddr::V6(internal_dst)),
@@ -8645,7 +8668,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             } else {
                                 0
                             };
-                            let owner_rg_id = if terminal_source > 0 {
+                            let owner_rg_id = if let Some(peer_rg) =
+                                miss_wg_selected_peer_inactive_rg
+                            {
+                                peer_rg
+                            } else if terminal_source > 0 {
                                 owner_rg_for_flow(worker_ctx.forwarding, terminal_source)
                             } else {
                                     owner_rg_for_resolution(
@@ -8891,10 +8918,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // a defensive nicety — are documented on that
                             // function, which is a function precisely so they can
                             // be driven directly.
-                                let owner_rg_id = owner_rg_for_resolution(
-                                    worker_ctx.forwarding,
-                                    decision.resolution,
-                                );
+                                let owner_rg_id = miss_wg_selected_peer_inactive_rg
+                                    .unwrap_or_else(|| {
+                                        owner_rg_for_resolution(
+                                            worker_ctx.forwarding,
+                                            decision.resolution,
+                                        )
+                                    });
+                                if owner_rg_id > 0 {
+                                    flow_cache_owner_rg_id = owner_rg_id;
+                                }
                             if let Some(seed_metadata) = fabric_punt_seed_metadata(
                                 worker_ctx.forwarding,
                                 route_from_zone_id,
@@ -10560,7 +10593,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         packet_frame,
                         meta.addr_family,
                         meta.l3_offset,
-                        Some(worker_ctx.dynamic_neighbors),
+                        session_nat64_reverse.as_ref(),
                     );
                 if wg_selected_peer_inactive_rg.is_some() {
                     decision.resolution.disposition = ForwardingDisposition::HAInactive;
@@ -10585,7 +10618,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 ) && egress_rg > 0
                     && !fabric_link_ingress
                 {
-                    if flow_cache_owner_rg_id <= 0 {
+                    // #19171: when the selected WireGuard peer's outer egress RG
+                    // is inactive, unconditionally stamp the flow-cache entry
+                    // with that peer RG (even if the stored session carried the
+                    // active default-gateway RG), so the seeded FabricRedirect
+                    // stays cached while the peer RG is inactive and rehomes
+                    // cleanly once it activates.
+                    if let Some(peer_rg) = wg_selected_peer_inactive_rg {
+                        flow_cache_owner_rg_id = peer_rg;
+                    } else if flow_cache_owner_rg_id <= 0 {
                         flow_cache_owner_rg_id = egress_rg;
                     }
                     // #919: prefer the cached u32 zone ID; fall back to
