@@ -56,7 +56,7 @@ export TMPDIR GOCACHE GOTMPDIR CARGO_TARGET_DIR
 # #18038: test recipes that invoke Go get the fail-closed shims without
 # changing PATH for packaging/build targets such as `make deb`.
 HOST_BIN_SHIMS := $(CURDIR)/test/support/host-bin-shims
-TEST_COMMAND_TARGETS := test-go test-race-dp test-shim-run test-memlock-guards
+TEST_COMMAND_TARGETS := test-go test-race-dp test-shim-run test-memlock-guards test-frrconf-root
 $(TEST_COMMAND_TARGETS): export PATH := $(HOST_BIN_SHIMS):$(PATH)
 $(shell mkdir -p $(TMPDIR) $(GOCACHE) $(GOTMPDIR) $(CARGO_TARGET_DIR))
 # #18839: what `make clean` may do with CARGO_TARGET_DIR, decided here by make
@@ -266,6 +266,7 @@ vm-test-root:
 	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-memlock-guards
 	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-xfrm-lifecycle
 	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-ctrl-row-root
+	@XPF_SACRIFICIAL_HOST=1 $(MAKE) --no-print-directory test-frrconf-root
 	@$(MAKE) --no-print-directory test-testguard-overlay
 	@echo "make vm-test-root: the privilege-gated VM legs ran."
 	@echo "  NOTE: some cells skip BECAUSE you are root (10 at last census)."
@@ -280,6 +281,28 @@ vm-test-root:
 test-ctrl-row-root:
 	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp XPF_REQUIRE_CTRL_ROW_ROOT=1 $(CARGO) +$$pinned test --manifest-path userspace-dp/Cargo.toml --release \
 		--bin xpf-userspace-dp -- --exact afxdp::bpf_map::ctrl_row::ctrl_row_root_tests::ctrl_row_root_18560
+
+# #19077: 4484 Case 1 (`frr.conf` group migration from root:root 0644 to
+# root:<frr-gid> 0640) needs a gid the process can fchown its own file to.
+# Under unprivileged testguard (`unshare -Urp`, only gid 0 mapped) it SKIPs;
+# this real-root leg sets XPF_REQUIRE_FRRCONF_ROOT=1 so a missing gid fails
+# it instead. Pin -json=false (#12599) and require the exact Case 1 subtest
+# to appear as both `=== RUN` and `--- PASS` so a rename or silent skip
+# cannot exit 0.
+.PHONY: test-frrconf-root
+test-frrconf-root:
+	@out=$$(XPF_REQUIRE_FRRCONF_ROOT=1 $(GO) test -json=false -count=1 -v -run '^TestFRRConfRootRoot0644MigratesToServiceGroup$$' ./pkg/frr/ 2>&1); \
+	status=$$?; \
+	echo "$$out"; \
+	if [ $$status -ne 0 ]; then exit $$status; fi; \
+	if ! printf '%s\n' "$$out" | grep -q '^=== RUN   TestFRRConfRootRoot0644MigratesToServiceGroup/group_resolves:_migrate_and_tighten$$'; then \
+		echo "test-frrconf-root: Case 1 subtest did not run (the -run predicate or subtest name drifted)."; \
+		exit 1; \
+	fi; \
+	if ! printf '%s\n' "$$out" | grep -q '^    --- PASS: TestFRRConfRootRoot0644MigratesToServiceGroup/group_resolves:_migrate_and_tighten ('; then \
+		echo "test-frrconf-root: Case 1 subtest did not report PASS (skipped or missing)."; \
+		exit 1; \
+	fi
 
 # #9337: the leg the 42 memlock-gated guards defer to.
 #

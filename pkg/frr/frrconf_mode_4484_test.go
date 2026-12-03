@@ -193,11 +193,19 @@ func TestFRRConfRootRoot0644MigratesToServiceGroup(t *testing.T) {
 	// Case 1: frr group resolves → migrate group, tighten to 0640.
 	t.Run("group resolves: migrate and tighten", func(t *testing.T) {
 		frrGID, ok := migrationServiceGID19058(t)
-		if !ok {
+		mustRun := os.Getenv(requireFRRConfRootEnv19077) != ""
+		switch frrConfRootGateDecision19077(ok, mustRun) {
+		case frrConfRootFail:
+			t.Fatalf("%s is set, but no candidate gid passed a chown probe (euid %d, egid %d, groups %v; candidates: %d "+
+				"when root, then each supplementary group): a user namespace that maps only gid 0, as "+
+				"testguard-run.sh's unshare -Urp does, rejects every other gid. Case 1 must run under "+
+				"real root (make test-frrconf-root / make vm-test-root)",
+				requireFRRConfRootEnv19077, os.Geteuid(), os.Getegid(), mustGetgroups19058(t), rootServiceGID19058)
+		case frrConfRootSkip:
 			t.Skipf("no candidate gid passed a chown probe (euid %d, egid %d, groups %v; candidates: %d "+
 				"when root, then each supplementary group): a user namespace that maps only gid 0, as "+
 				"testguard-run.sh's unshare -Urp does, rejects every other gid. The migration runs "+
-				"under real root, or for a caller with a chown-able supplementary group",
+				"under real root (make test-frrconf-root / make vm-test-root), or for a caller with a chown-able supplementary group",
 				os.Geteuid(), os.Getegid(), mustGetgroups19058(t), rootServiceGID19058)
 		}
 		resolveFRRGroup = func() (int, bool) { return frrGID, true }
@@ -249,6 +257,47 @@ func TestFRRConfRootRoot0644MigratesToServiceGroup(t *testing.T) {
 			t.Fatalf("rejected write changed mode to %04o, want untouched 0644", fi2.Mode().Perm())
 		}
 	})
+}
+
+// requireFRRConfRootEnv19077 forces Case 1 of
+// TestFRRConfRootRoot0644MigratesToServiceGroup to FAIL rather than SKIP when
+// no chown-able candidate gid is available (set by `make test-frrconf-root` /
+// `make vm-test-root`, mirroring XPF_REQUIRE_CTRL_ROW_ROOT).
+const requireFRRConfRootEnv19077 = "XPF_REQUIRE_FRRCONF_ROOT"
+
+type frrConfRootGateAction int
+
+const (
+	frrConfRootContinue frrConfRootGateAction = iota
+	frrConfRootSkip
+	frrConfRootFail
+)
+
+func frrConfRootGateDecision19077(capable, mustRun bool) frrConfRootGateAction {
+	if capable {
+		return frrConfRootContinue
+	}
+	if mustRun {
+		return frrConfRootFail
+	}
+	return frrConfRootSkip
+}
+
+// TestFRRConfRootGateDecision19077 pins the four-row forcing-switch decision
+// table for Case 1 of TestFRRConfRootRoot0644MigratesToServiceGroup (#19077).
+func TestFRRConfRootGateDecision19077(t *testing.T) {
+	if got := frrConfRootGateDecision19077(true, false); got != frrConfRootContinue {
+		t.Fatalf("capable=true mustRun=false: got %v, want Continue", got)
+	}
+	if got := frrConfRootGateDecision19077(true, true); got != frrConfRootContinue {
+		t.Fatalf("capable=true mustRun=true: got %v, want Continue", got)
+	}
+	if got := frrConfRootGateDecision19077(false, false); got != frrConfRootSkip {
+		t.Fatalf("capable=false mustRun=false: got %v, want Skip", got)
+	}
+	if got := frrConfRootGateDecision19077(false, true); got != frrConfRootFail {
+		t.Fatalf("capable=false mustRun=true: got %v, want Fail", got)
+	}
 }
 
 // rootServiceGID19058 is the synthetic frr gid Case 1 migrates to as root.
