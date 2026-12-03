@@ -57,6 +57,8 @@ source "${SCRIPT_DIR}/failover-clock-lib.sh"
 source "${SCRIPT_DIR}/deploy-lib.sh"
 # shellcheck source=test/incus/iperf-throughput-lib.sh
 source "${SCRIPT_DIR}/iperf-throughput-lib.sh"
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 
 IPERF_TARGET="${IPERF_TARGET:-$IPERF_TARGET4}"
 # #9692: the recovery cell below measures throughput, so measure the UNSHAPED
@@ -288,6 +290,11 @@ info "Preflight checks"
 for inst in "$FW0" "$FW1" "$CLUSTER_LAN_HOST"; do
 	instance_running "$inst" || die "$inst is not running"
 done
+
+# #19114: VOID before measurement if background apt/unattended-upgrade is active.
+if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
+	die "background apt activity detected on firewall node(s) — measured cell is VOID (#19114)"
+fi
 
 # Reset any stale manual failover flags
 for rg in 0 1 2; do

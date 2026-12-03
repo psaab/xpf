@@ -564,7 +564,7 @@ soak_run() { # <label> <pass|fail> <drift: yes|no> -> "rc verdict reason"
 	lab_nodes
 	bash -c 'source "$1"; rss_pin fw0 fw1' _ "$LIB" >/dev/null 2>&1
 	rm -rf "$out"
-	(cd "$T/soakstub" && env XPF_RSS_PIN=1 SOAK_OUT="$out" STUB_SOAK_MODE="$mode" STUB_SOAK_DRIFT="$drift" \
+	(cd "$T/soakstub" && env XPF_RSS_PIN=1 XPF_SKIP_APT_QUIET=1 SOAK_OUT="$out" STUB_SOAK_MODE="$mode" STUB_SOAK_DRIFT="$drift" \
 		STUB_SOAK_DRIFT_KEY="$RANDKEY_B" bash ./rg-move-soak.sh >"$T/soak-$label.log" 2>&1)
 	rc=$?
 	adapt=$(bash -c 'source "$1"; harness_adapt_smoke_cells "$2" "$3"' _ "$SCRIPT_DIR/harness-result.sh" "$rc" "$T/soak-$label.log" 2>/dev/null | tail -1)

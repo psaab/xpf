@@ -2262,3 +2262,176 @@ ha_udp_probe_survival_verdict() {
 	python3 "${lib_dir}/udp_session_probe.py" classify "$1" "$2" "$3" \
 		--before-session-id "$4" --after-session-id "$5"
 }
+
+# ha_assert_no_apt_activity <node>...
+# #19114: measured-cell preflight that verifies no background apt/dpkg or
+# unattended-upgrade activity is running on any firewall node.
+# Checks `systemctl is-active` on apt-daily.service and apt-daily-upgrade.service
+# (treating active/activating/reloading/deactivating/maintenance as busy — note
+# that Type=oneshot services report "activating" with rc=3 while running, and
+# Ubuntu's unattended-upgrades.service stays active while idle waiting for
+# shutdown, so we check the active upgrade process instead of that unit) AND
+# checks running processes via `ps -eo pid=,args=` for apt, apt-get, dpkg,
+# unattended-upgrade, or apt.systemd.daily.
+#
+# Status 0: every named node is confirmed quiet (stdout and stderr empty).
+# Status 2: VOID; stdout is empty and stderr carries exact diagnostics naming
+#           each affected node and active unit/process (or why the check was
+#           blind), plus an `ABORT_CAUSE=apt-quiet: ...` line for harness-result.sh.
+ha_assert_no_apt_activity() {
+	if [[ $# -lt 1 ]]; then
+		printf 'VOID: apt-quiet preflight: expected at least one firewall node\n' >&2
+		printf 'ABORT_CAUSE=apt-quiet: expected at least one firewall node\n' >&2
+		return 2
+	fi
+
+	local probe_script
+	probe_script='
+for u in apt-daily.service apt-daily-upgrade.service; do
+	out=$(systemctl is-active "$u" 2>&1)
+	rc=$?
+	state=$(printf "%s\n" "$out" | head -n 1 | tr -d "\r")
+	printf "UNIT|%s|%s|%s\n" "$u" "$rc" "$state"
+done
+if procs=$(ps -eo pid=,args= 2>&1); then
+	printf "PS_OK\n"
+	printf "%s\n" "$procs" | awk -v self="$$" '\''
+	function base(s) {
+		sub(/^.*\//, "", s)
+		return s
+	}
+	function is_apt(b) {
+		return (b == "apt" || b == "apt-get" || b == "dpkg" || b == "unattended-upgrade" || b == "apt.systemd.daily")
+	}
+	NF >= 2 {
+		pid = $1
+		if (pid == self) next
+		b1 = base($2)
+		if (is_apt(b1)) {
+			printf "PROC|%s|%s\n", pid, b1
+			next
+		}
+		if (b1 == "env" && NF >= 3) {
+			for (i = 3; i <= NF; i++) {
+				if ($i ~ /^-/ || $i ~ /=/) continue
+				b2 = base($i)
+				if (is_apt(b2)) {
+					printf "PROC|%s|%s\n", pid, b2
+				} else if (b2 ~ /^(python[0-9.]*|sh|bash|dash)$/ && i < NF) {
+					for (j = i + 1; j <= NF; j++) {
+						if ((b2 ~ /^(sh|bash|dash)$/ && $j == "-c") || (b2 ~ /^python/ && ($j == "-c" || $j == "-m"))) break
+						if ($j ~ /^-/) continue
+						b3 = base($j)
+						if (is_apt(b3)) {
+							printf "PROC|%s|%s\n", pid, b3
+						}
+						break
+					}
+				}
+				break
+			}
+		} else if (b1 ~ /^(python[0-9.]*|sh|bash|dash)$/ && NF >= 3) {
+			for (i = 3; i <= NF; i++) {
+				if ((b1 ~ /^(sh|bash|dash)$/ && $i == "-c") || (b1 ~ /^python/ && ($i == "-c" || $i == "-m"))) break
+				if ($i ~ /^-/) continue
+				b2 = base($i)
+				if (is_apt(b2)) {
+					printf "PROC|%s|%s\n", pid, b2
+				}
+				break
+			}
+		}
+	}
+	'\''
+else
+	err=$(printf "%s\n" "$procs" | head -n 1 | tr -d "\r")
+	printf "PS_ERR|%s\n" "$err"
+fi
+'
+	local node out tag f1 f2 f3
+	local -a issues=()
+	for node in "$@"; do
+		if [[ -z "$node" ]]; then
+			issues+=("empty node name")
+			continue
+		fi
+		if ! out=$(incus exec "$node" -- sh -c "$probe_script" 2>&1); then
+			out=${out%%$'\n'*}
+			out=${out%$'\r'}
+			issues+=("${node}: probe failed (${out:-incus exec error})")
+			continue
+		fi
+		local seen_daily=0 seen_upgrade=0 ps_ok=0 ps_err=""
+		local -a active_units=() active_procs=() unknown_units=()
+		while IFS='|' read -r tag f1 f2 f3; do
+			tag=${tag%$'\r'}
+			f1=${f1%$'\r'}
+			f2=${f2%$'\r'}
+			f3=${f3%$'\r'}
+			case "$tag" in
+			UNIT)
+				case "$f1" in
+				apt-daily.service) seen_daily=1 ;;
+				apt-daily-upgrade.service) seen_upgrade=1 ;;
+				esac
+				case "$f3" in
+				active|activating|reloading|deactivating|maintenance)
+					active_units+=("${f1}=${f3}")
+					;;
+				inactive|failed|unknown)
+					;;
+				*)
+					unknown_units+=("${f1}=${f3:-empty}(rc=${f2:-?})")
+					;;
+				esac
+				;;
+			PS_OK)
+				ps_ok=1
+				;;
+			PS_ERR)
+				ps_err=${f1:-ps failed}
+				;;
+			PROC)
+				active_procs+=("${f2}(pid=${f1})")
+				;;
+			esac
+		done <<<"$out"
+
+		local -a node_reasons=()
+		if (( ${#active_units[@]} > 0 )); then
+			node_reasons+=("active units: ${active_units[*]}")
+		fi
+		if (( ${#active_procs[@]} > 0 )); then
+			node_reasons+=("active procs: ${active_procs[*]}")
+		fi
+		if (( seen_daily == 0 || seen_upgrade == 0 )); then
+			node_reasons+=("missing systemd unit status")
+		fi
+		if (( ${#unknown_units[@]} > 0 )); then
+			node_reasons+=("unreadable units: ${unknown_units[*]}")
+		fi
+		if [[ -n "$ps_err" ]]; then
+			node_reasons+=("ps failed: ${ps_err}")
+		elif (( ps_ok == 0 )); then
+			node_reasons+=("missing process list")
+		fi
+		if (( ${#node_reasons[@]} > 0 )); then
+			local joined="" r
+			for r in "${node_reasons[@]}"; do
+				joined+="${joined:+; }${r}"
+			done
+			issues+=("${node} (${joined})")
+		fi
+	done
+
+	if (( ${#issues[@]} > 0 )); then
+		local summary="" item
+		for item in "${issues[@]}"; do
+			summary+="${summary:+ | }${item}"
+		done
+		printf 'VOID: apt-quiet preflight: background apt activity or unreadable state: %s\n' "$summary" >&2
+		printf 'ABORT_CAUSE=apt-quiet: %s\n' "$summary" >&2
+		return 2
+	fi
+	return 0
+}

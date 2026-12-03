@@ -1647,6 +1647,11 @@ for inst in "$FW0" "$FW1" "$CLUSTER_LAN_HOST"; do
 	instance_running "$inst" || die "$inst is not running"
 done
 
+# #19114: VOID before measurement if background apt/unattended-upgrade is active.
+if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
+	die_precondition "background apt activity detected on firewall node(s) — measured cell is VOID (#19114)"
+fi
+
 # Reset any stale manual failover flags from previous test runs.
 # Without this, fw1 can't take over during the reboot test because
 # ManualFailover blocks election even when the peer is lost.
