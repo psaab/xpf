@@ -95,13 +95,11 @@ if [[ "${XPF_RSS_PIN:-}" == "1" ]] && ! rss_verify "$FW0" "$FW1"; then
 	exit 2
 fi
 # #19114: VOID before measurement if background apt/unattended-upgrade is active.
-if [[ "${XPF_SKIP_APT_QUIET:-0}" != "1" ]]; then
-	# shellcheck source=test/incus/ha-assurance-lib.sh
-	source "${SCRIPT_DIR}/ha-assurance-lib.sh"
-	if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
-		echo "rg-move-soak: VOID: background apt activity on firewall node(s) (#19114)" >&2
-		exit 2
-	fi
+# shellcheck source=test/incus/ha-assurance-lib.sh
+source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
+	echo "rg-move-soak: VOID: background apt activity on firewall node(s) (#19114)" >&2
+	exit 2
 fi
 # The pipeline's status is tee's under `|| true`; take python's from
 # PIPESTATUS with errexit off instead.

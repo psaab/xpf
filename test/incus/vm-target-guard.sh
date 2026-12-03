@@ -121,9 +121,15 @@ fi
 check_file /usr/local/sbin/xpf-testguard-mark-vm.sh 755 "$7" && echo "HELPER_OK=1" || echo "HELPER_OK=0"
 check_file /etc/systemd/system/xpf-testguard-boot-proof.service 644 "$8" && echo "UNIT_FILE_OK=1" || echo "UNIT_FILE_OK=0"
 proof=/run/xpf-testguard-vm-boot-id
-owner_mode=$(stat -c "%u %a" "$proof" 2>/dev/null || true)
-expected=$(cat "$proof" 2>/dev/null || true)
-if [ -f "$proof" ] && [ ! -L "$proof" ] && [ "$owner_mode" = "0 444" ] && [ "$expected" = "$1" ]; then
+marker_ok=0
+if [ -f "$proof" ] && [ ! -L "$proof" ]; then
+	owner_mode=$(stat -c "%u %a" "$proof" 2>/dev/null || true)
+	if [ "$owner_mode" = "0 444" ]; then
+		expected=$(cat "$proof" 2>/dev/null || true)
+		[ "$expected" = "$1" ] && marker_ok=1
+	fi
+fi
+if [ "$marker_ok" = 1 ]; then
 	echo "MARKER_OK=1"
 	if [ "$s_systemctl_ok" = 1 ] && [ "$s_refuse_ok" = 1 ] \
 		&& out=$(systemctl show -p LoadState -p UnitFileState -p NeedDaemonReload xpf-testguard-boot-proof.service 2>/dev/null) \
@@ -257,10 +263,8 @@ xpf_mask_apt_daily_timers() {
 	local ref=${1:?missing Incus instance reference}
 	incus exec "$ref" -- sh -c '
 		command -v systemctl >/dev/null 2>&1 || exit 0
-		for unit in apt-daily.timer apt-daily-upgrade.timer; do
-			systemctl stop "$unit" 2>/dev/null || true
-			systemctl disable "$unit" 2>/dev/null || true
-			systemctl mask "$unit" || exit 1
-		done
+		systemctl stop apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+		systemctl disable --no-reload apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+		systemctl mask apt-daily.timer apt-daily-upgrade.timer || exit 1
 	'
 }

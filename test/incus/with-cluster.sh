@@ -62,6 +62,15 @@ shift
 # wrapper shell, drop the lock early, and skip the cleanup trap (Codex
 # code-r1 F1). Cells are processes by contract.
 if xpf_cluster_lock_held; then
+	# #19114: enforce opt-in apt-quiet preflight on reentrant cells too so a
+	# measured inner cell cannot skip the check under an outer lock cell.
+	if [[ "${XPF_CLUSTER_APT_QUIET:-0}" == "1" ]]; then
+		# shellcheck source=cluster-env.sh
+		source "${SCRIPT_DIR}/cluster-env.sh"
+		# shellcheck source=ha-assurance-lib.sh
+		source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+		ha_assert_no_apt_activity "$FW0" "$FW1" || exit 2
+	fi
 	exec env -- "$@"
 fi
 

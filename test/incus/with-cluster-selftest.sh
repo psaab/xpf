@@ -228,4 +228,22 @@ grep -q "apt-daily.service=activating" "$T/k.out" || fail "(k) missing apt-daily
 [[ ! -f "$XPF_CLUSTER_OWNER" ]] || fail "(k) owner file leaked after apt-quiet VOID"
 ok "XPF_CLUSTER_APT_QUIET=1 passes when quiet and VOIDs (rc=2) before running cell when apt-daily is active"
 
+# ── (l) #19114: nested reentrant cell still enforces XPF_CLUSTER_APT_QUIET=1
+#        even when the outer cell did not enable it (and preserves outer owner metadata).
+"$WC" "case-l outer" -- bash -c '
+	STUB_APT_MODE=quiet XPF_CLUSTER_APT_QUIET=1 "'"$WC"'" "case-l inner quiet" -- touch "'"$T"'/l.quiet.ran" || exit 40
+	[ -f "'"$T"'/l.quiet.ran" ] || exit 41
+	set +e
+	STUB_APT_MODE=busy XPF_CLUSTER_APT_QUIET=1 "'"$WC"'" "case-l inner busy" -- touch "'"$T"'/l.busy.ran" >"'"$T"'/l.out" 2>&1
+	inner_rc=$?
+	set -e
+	[ "$inner_rc" -eq 2 ] || exit 42
+	[ ! -e "'"$T"'/l.busy.ran" ] || exit 43
+	grep -q "apt-daily.service=activating" "'"$T"'/l.out" || exit 44
+	[ -f "'"$T"'/owner" ] || exit 45
+	grep -q "case-l outer" "'"$T"'/owner" || exit 46
+' || fail "(l) nested reentrant XPF_CLUSTER_APT_QUIET=1 check failed (rc=$?)"
+[[ ! -f "$XPF_CLUSTER_OWNER" ]] || fail "(l) outer cell did not clean owner on exit"
+ok "nested reentrant cell enforces XPF_CLUSTER_APT_QUIET=1 (passes quiet, VOIDs rc=2 when busy)"
+
 echo "ALL ${PASS} CASES PASS"
