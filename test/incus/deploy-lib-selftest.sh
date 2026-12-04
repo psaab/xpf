@@ -7008,6 +7008,848 @@ test_sriov_wan_vf_wiring_and_gate_cell_18582() {
 	rm -rf "$d"
 }
 
+# ── #18991: 5-way control-link key-ID parity helper & preflight ─────────
+
+test_key_id_derivation_and_active_json_parser_18991() {
+	local d fails="" key key2 expect_id expect_id2 got err rc
+	d=$(mktemp -d)
+	mkdir -m 0700 "$d/keys"
+	key="K8vQ2mNpX7rT4wYz9bCdEfGhIjKlMnOpQrStUvWx01="
+	key2="Z9yX8wV7uT6sR5qP4oN3mL2kJ1iH0gF9eD8cB7aA65="
+
+	# Independent reference vector matching pkg/cluster/control_key_rotation.go
+	expect_id=$(python3 -I -c 'import hashlib, hmac, sys; print(hmac.new(sys.argv[1].encode(), b"xpf cluster control-link key-id v1", hashlib.sha256).hexdigest()[:8])' "$key")
+	expect_id2=$(python3 -I -c 'import hashlib, hmac, sys; print(hmac.new(sys.argv[1].encode(), b"xpf cluster control-link key-id v1", hashlib.sha256).hexdigest()[:8])' "$key2")
+
+	# 1. Host key file: valid (with and without trailing newline), symlink, open-perms, missing, redacted, placeholder, bad bytes
+	printf '%s\n' "$key" >"$d/keys/ok.key"; chmod 0600 "$d/keys/ok.key"
+	got=$(deploy_cluster_auth_key_id "$d/keys/ok.key" 2>"$d/h.err") || fails+=" host-ok-rc"
+	[[ "$got" == "$expect_id" && ! -s "$d/h.err" && "$got" != *"$key"* ]] || fails+=" host-ok(got=$got,want=$expect_id)"
+
+	printf '%s' "$key" >"$d/keys/nonl.key"; chmod 0600 "$d/keys/nonl.key"
+	got=$(deploy_cluster_auth_key_id "$d/keys/nonl.key" 2>/dev/null) || fails+=" host-nonl-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" host-nonl(got=$got)"
+
+	ln -s "$d/keys/ok.key" "$d/keys/sym.key"
+	err=$(deploy_cluster_auth_key_id "$d/keys/sym.key" 2>&1) && fails+=" host-sym-accepted"
+	[[ "$err" == "symlink" && "$err" != *"$key"* ]] || fails+=" host-sym-err($err)"
+
+	cp "$d/keys/ok.key" "$d/keys/open.key"; chmod 0644 "$d/keys/open.key"
+	err=$(deploy_cluster_auth_key_id "$d/keys/open.key" 2>&1) && fails+=" host-open-accepted"
+	[[ "$err" == "open-perms" && "$err" != *"$key"* ]] || fails+=" host-open-err($err)"
+
+	err=$(deploy_cluster_auth_key_id "$d/keys/absent.key" 2>&1) && fails+=" host-missing-accepted"
+	[[ "$err" == "missing" ]] || fails+=" host-missing-err($err)"
+
+	local red
+	for red in "##SECRET-DATA##" "<redacted>" '$9$SpRrMLYgaZDirexdwgUDzFn9uO1RhlKW'; do
+		printf '%s\n' "$red" >"$d/keys/red.key"; chmod 0600 "$d/keys/red.key"
+		err=$(deploy_cluster_auth_key_id "$d/keys/red.key" 2>&1) && fails+=" host-redacted($red)"
+		[[ "$err" == "redacted" && "$err" != *"$red"* ]] || fails+=" host-redacted-err($red:$err)"
+	done
+
+	printf '%s\n' "$DEPLOY_CLUSTER_KEY_TOKEN" >"$d/keys/tok.key"; chmod 0600 "$d/keys/tok.key"
+	err=$(deploy_cluster_auth_key_id "$d/keys/tok.key" 2>&1) && fails+=" host-tok-accepted"
+	[[ "$err" == "placeholder" ]] || fails+=" host-tok-err($err)"
+
+	printf 'shortkey\n' >"$d/keys/short.key"; chmod 0600 "$d/keys/short.key"
+	err=$(deploy_cluster_auth_key_id "$d/keys/short.key" 2>&1) && fails+=" host-short-accepted"
+	[[ "$err" == "invalid" ]] || fails+=" host-short-err($err)"
+
+	# 2. active.json parser: realistic enveloped ConfigTree with real slotted body-sha256, siblings, Children:null, KeysQuoted, unquoted, legacy, packed, chained, multiple chassis blocks
+	cat >"$d/active-body.json" <<EOF
+{
+  "Children": [
+    {
+      "Keys": ["system"],
+      "Children": [
+        {"Keys": ["host-name", "fw0"], "Children": null, "IsLeaf": true},
+        {"Keys": ["ntp"], "Children": [{"Keys": ["authentication-key", "1", "type", "md5", "value", "${key2}"], "Children": null, "IsLeaf": true}]}
+      ]
+    },
+    {
+      "Keys": ["groups"],
+      "Children": [
+        {"Keys": ["node0"], "Children": [{"Keys": ["chassis"], "Children": [{"Keys": ["cluster"], "Children": [{"Keys": ["authentication-key", "${key2}"], "IsLeaf": true}]}]}]}
+      ]
+    },
+    {
+      "Keys": ["protocols"],
+      "Children": [
+        {"Keys": ["bgp"], "Children": [{"Keys": ["authentication-key", "${key2}"], "IsLeaf": true}]}
+      ]
+    },
+    {
+      "Keys": ["chassis"],
+      "Children": [
+        {
+          "Keys": ["cluster"],
+          "Children": [
+            {"Keys": ["cluster-id", "22"], "Children": null, "IsLeaf": true},
+            {"Keys": ["authentication-key", "${key2}"], "Children": null, "IsLeaf": true, "Inactive": true},
+            {"Keys": ["additional-authentication-key", "${key2}"], "Children": null, "IsLeaf": true},
+            {"Keys": ["authentication-key", "${key}"], "Children": null, "IsLeaf": true, "KeysQuoted": [false, true]},
+            {"Keys": ["reth-count", "2"], "Children": null, "IsLeaf": true}
+          ]
+        }
+      ]
+    }
+  ]
+}
+EOF
+	# Compute real #9898 F-035 slotted header+body SHA-256 matching pkg/configstore/envelope.go
+	python3 -I - "$d/active-body.json" "$d/active-enveloped-quoted.json" <<'PY'
+import hashlib, sys
+body = open(sys.argv[1], "rb").read()
+base = b"#xpf-config-envelope v=2 writer=0.1.0-test ast=1 min-reader=1 rollback-fmt=1 committed=1 body-sha256="
+slotted = base + (b"0" * 64) + b"\n"
+digest = hashlib.sha256(slotted + body).hexdigest().encode("ascii")
+open(sys.argv[2], "wb").write(base + digest + b"\n" + body)
+PY
+	got=$(deploy_parse_active_config_key_id "$d/active-enveloped-quoted.json" 2>"$d/a.err") || fails+=" active-enveloped-quoted-rc"
+	[[ "$got" == "$expect_id" && ! -s "$d/a.err" && "$got" != *"$key"* ]] || fails+=" active-enveloped-quoted(got=$got)"
+
+	# v=1 envelope omitting committed= (migration rule C3) and body-sha256 succeeds
+	got=$(printf '#xpf-config-envelope v=1 writer=0.1.0 ast=1 min-reader=1 rollback-fmt=1\n{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","%s"],"IsLeaf":true}]}]}]}\n' "$key" | deploy_parse_active_config_key_id 2>/dev/null) || fails+=" active-v1-legacy-env-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-v1-legacy-env(got=$got)"
+
+	# Legacy non-enveloped unquoted active.json via stdin
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}]}
+EOF
+	) || fails+=" active-unquoted-legacy-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-unquoted-legacy(got=$got)"
+
+	# Packed #6672 forms and chained flat-set #8939 forms in active.json
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[{"Keys":["chassis","cluster"],"Children":[{"Keys":["authentication-key"],"Children":[{"Keys":["${key}"],"IsLeaf":true}]}]}]}
+EOF
+	) || fails+=" active-packed-childval-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-packed-childval(got=$got)"
+
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[{"Keys":["chassis","cluster","cluster-id","22","authentication-key","${key}"],"IsLeaf":true}]}
+EOF
+	) || fails+=" active-packed-root-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-packed-root(got=$got)"
+
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster","cluster-id","22","authentication-key","${key}"],"IsLeaf":true}]}]}
+EOF
+	) || fails+=" active-packed-cluster-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-packed-cluster(got=$got)"
+
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["cluster-id","22","authentication-key","${key}"],"IsLeaf":true}]}]}]}
+EOF
+	) || fails+=" active-packed-child-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-packed-child(got=$got)"
+
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["cluster-id","22"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}]}]}
+EOF
+	) || fails+=" active-chained-8939-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-chained-8939(got=$got)"
+
+	# Deeply chained #8939 promotable leaves (`cluster-id` -> `node` -> `authentication-key`) succeed
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["cluster-id","22"],"Children":[{"Keys":["node","0"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}]}]}]}
+EOF
+	) || fails+=" active-chained-8939-deep-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-chained-8939-deep(got=$got)"
+
+	# Seat 2 MAJOR 1: valueless `authentication-key` on `cluster` / `chassis cluster` Keys must NOT steal sibling child ("cluster-id") as key value
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster","authentication-key"],"Children":[{"Keys":["cluster-id","22"],"IsLeaf":true}]}]}]}
+EOF
+	) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" ]] || fails+=" active-cluster-valueless-authkey(rc=$rc,err=$err)"
+
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[{"Keys":["chassis","cluster","authentication-key"],"Children":[{"Keys":["cluster-id","22"],"IsLeaf":true}]}]}
+EOF
+	) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" ]] || fails+=" active-chassis-cluster-valueless-authkey(rc=$rc,err=$err)"
+
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster","authentication-key"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}]}
+EOF
+	) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* ]] || fails+=" active-cluster-valueless-authkey-before-child(rc=$rc,err=$err)"
+
+	# Seat 2 MAJOR 2: #8939 leaf promotion strictly gated on single-statement promotable schema leaves
+	# (never promote under `control-ports`, unknown container keywords, or packed multi-statement children len(stmts) > 1)
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["control-ports"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}]}]}
+EOF
+	) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* ]] || fails+=" active-no-promote-control-ports(rc=$rc,err=$err)"
+
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["unknown-stanza"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}]}]}
+EOF
+	) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* ]] || fails+=" active-no-promote-unknown(rc=$rc,err=$err)"
+
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["cluster-id","22","node","0"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}]}]}
+EOF
+	) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* ]] || fails+=" active-no-promote-packed-multi(rc=$rc,err=$err)"
+
+	# Multiple active top-level chassis blocks match compileChassis:
+	# - later device-map-only chassis block (no cluster) preserves prior cluster key
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[
+  {"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]},
+  {"Keys":["chassis"],"Children":[{"Keys":["device-map"],"Children":[{"Keys":["unmapped-interface-policy","ignore"],"IsLeaf":true}]}]}
+]}
+EOF
+	) || fails+=" active-chassis-devmap-keep-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-chassis-devmap-keep(got=$got)"
+
+	# - later chassis block WITH a cluster stanza replaces cluster last-wins
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[
+  {"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]},
+  {"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","${key2}"],"IsLeaf":true}]}]}
+]}
+EOF
+	) || fails+=" active-chassis-lastwins-rc"
+	[[ "$got" == "$expect_id2" ]] || fails+=" active-chassis-lastwins(got=$got)"
+
+	# - later chassis block with unkeyed cluster replaces prior cluster -> missing
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[
+  {"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]},
+  {"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["cluster-id","22"],"IsLeaf":true}]}]}
+]}
+EOF
+	) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" ]] || fails+=" active-chassis-unkeyed-replace(rc=$rc,err=$err)"
+
+	# Inactive chassis block ignored while active second chassis block succeeds
+	got=$(deploy_parse_active_config_key_id <<EOF
+{"Children":[
+  {"Keys":["chassis"],"Inactive":true,"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","${key2}"],"IsLeaf":true}]}]},
+  {"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","${key}"],"IsLeaf":true}]}]}
+]}
+EOF
+	) || fails+=" active-inactive-skip-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" active-inactive-skip(got=$got)"
+
+	# Conflicting duplicate active authentication-key inside the SAME cluster block -> ambiguous, zero secret leak
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<EOF
+{"Children":[
+  {"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[
+    {"Keys":["authentication-key","${key}"],"IsLeaf":true},
+    {"Keys":["authentication-key","${key2}"],"IsLeaf":true}
+  ]}]}
+]}
+EOF
+	) || rc=$?
+	if (( rc == 0 )) || [[ "$err" != "ambiguous" || "$err" == *"$key"* || "$err" == *"$key2"* ]]; then
+		fails+=" active-ambiguous(rc=$rc,err=$err)"
+	fi
+
+	# Missing authentication-key stanza -> missing
+	rc=0
+	err=$(deploy_parse_active_config_key_id 2>&1 <<<'{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["cluster-id","1"],"IsLeaf":true}]}]}]}') || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" ]] || fails+=" active-missing(rc=$rc,err=$err)"
+
+	# Malformed JSON, null, array, unknown top-level key, bad envelopes (bad committed=, unsupported v/min-reader/ast/rollback-fmt, tampered body-sha256) -> malformed
+	local ok_body
+	ok_body=$(printf '{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","%s"],"IsLeaf":true}]}]}]}\n' "$key")
+	local bad_json
+	for bad_json in '{truncated' 'null' '[]' '{"bogus":{}}' '#xpf-config-envelope v=2' '#bad-header\n{}'; do
+		rc=0
+		err=$(printf '%b' "$bad_json" | deploy_parse_active_config_key_id 2>&1) || rc=$?
+		(( rc != 0 )) && [[ "$err" == "malformed" ]] || fails+=" active-malformed($bad_json:rc=$rc,err=$err)"
+	done
+	local bad_env
+	for bad_env in \
+		"#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=2" \
+		"#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=false" \
+		"#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=" \
+		"#xpf-config-envelope v=99 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=2 writer=dev ast=1 min-reader=99 rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=2 writer=dev ast=2 min-reader=1 rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=2 committed=1" \
+		"#xpf-config-envelope v=2 writer=dev rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=2 bogus-no-eq ast=1 rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=1 body-sha256=short" \
+		"#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=1 body-sha256=0000000000000000000000000000000000000000000000000000000000000000" \
+		"#xpf-config-envelope v=٢ writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=2 writer=dev ast=١ min-reader=1 rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=² writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=1" \
+		"#xpf-config-envelope v=2 writer=dev ast=¹ min-reader=1 rollback-fmt=1 committed=1"; do
+		rc=0
+		err=$(printf '%s\n%s' "$bad_env" "$ok_body" | deploy_parse_active_config_key_id 2>&1) || rc=$?
+		(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" active-bad-env($bad_env:rc=$rc,err=$err)"
+	done
+
+	# Tampered body on a validly signed envelope -> malformed
+	sed 's/"reth-count", "2"/"reth-count", "3"/' "$d/active-enveloped-quoted.json" >"$d/active-tampered.json"
+	rc=0; err=$(deploy_parse_active_config_key_id "$d/active-tampered.json" 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" active-tampered-sha(rc=$rc,err=$err)"
+
+	# committed=0 envelope -> uncommitted
+	rc=0
+	err=$(printf '#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=0\n%s' "$ok_body" | deploy_parse_active_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "uncommitted" && "$err" != *"$key"* ]] || fails+=" active-uncommitted(rc=$rc,err=$err)"
+
+	# Encrypted active.json -> encrypted
+	rc=0
+	err=$(printf '{"format":"xpf-master-password-v1","prf":"sha256","salt":"aa","nonce":"bb","data":"cc"}\n' | deploy_parse_active_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "encrypted" ]] || fails+=" active-encrypted(rc=$rc,err=$err)"
+
+	# Redacted markers in active.json -> redacted (never hashed!)
+	for red in "##SECRET-DATA##" "<redacted>" '$9$SpRrMLYgaZDirexdwgUDzFn9uO1RhlKW'; do
+		rc=0
+		err=$(printf '{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","%s"],"IsLeaf":true}]}]}]}\n' "$red" | deploy_parse_active_config_key_id 2>&1) || rc=$?
+		(( rc != 0 )) && [[ "$err" == "redacted" && "$err" != *"$red"* ]] || fails+=" active-redacted($red:rc=$rc,err=$err)"
+	done
+
+	# Placeholder token in active.json -> placeholder
+	rc=0
+	err=$(printf '{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","%s"],"IsLeaf":true}]}]}]}\n' "$DEPLOY_CLUSTER_KEY_TOKEN" | deploy_parse_active_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "placeholder" ]] || fails+=" active-placeholder(rc=$rc,err=$err)"
+
+	# 3. Disk config parser: hierarchical quoted/unquoted, comments, sibling stanzas, inactive, set format, real rendered repo confs
+	cat >"$d/disk-hier.conf" <<EOF
+# chassis { cluster { authentication-key "${key2}"; } }
+/*
+chassis { cluster { authentication-key "${key2}"; } }
+*/
+groups {
+    node0 {
+        chassis { cluster { authentication-key "${key2}"; } }
+    }
+}
+protocols {
+    bgp {
+        group g1 {
+            neighbor 192.0.2.1 {
+                authentication-key "${key2}";
+            }
+        }
+    }
+}
+inactive: chassis {
+    cluster {
+        authentication-key "${key2}";
+    }
+}
+chassis {
+    cluster {
+        // authentication-key "${key2}";
+        cluster-id 22;
+        inactive: authentication-key "${key2}";
+        additional-authentication-key "${key2}";
+        authentication-key "${key}";
+    }
+}
+EOF
+	got=$(deploy_parse_disk_config_key_id "$d/disk-hier.conf" 2>"$d/d.err") || fails+=" disk-hier-rc"
+	[[ "$got" == "$expect_id" && ! -s "$d/d.err" && "$got" != *"$key"* ]] || fails+=" disk-hier(got=$got)"
+
+	# Unquoted hierarchical + packed #6672 forms + flat set semantics (last-wins, delete, deactivate/activate, chained)
+	got=$(printf 'chassis { cluster { authentication-key %s; } }\n' "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-unquoted-rc"
+	[[ "$got" == "$expect_id2" ]] || fails+=" disk-unquoted(got=$got)"
+
+	got=$(printf 'chassis cluster cluster-id 22 authentication-key "%s";\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-packed-root-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-packed-root(got=$got)"
+
+	got=$(printf 'chassis { cluster cluster-id 22 authentication-key "%s"; }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-packed-cluster-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-packed-cluster(got=$got)"
+
+	got=$(printf 'chassis { cluster { cluster-id 22 authentication-key "%s"; } }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-packed-body-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-packed-body(got=$got)"
+
+	got=$(printf 'chassis cluster { cluster-id 22 authentication-key "%s"; }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-packed-hdr-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-packed-hdr(got=$got)"
+
+	# Multiple top-level chassis blocks on disk: device-map-only preserves prior cluster; later cluster replaces last-wins
+	got=$(printf 'chassis { cluster { authentication-key "%s"; } }\nchassis { device-map { unmapped-interface-policy ignore; } }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-chassis-devmap-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-chassis-devmap(got=$got)"
+
+	got=$(printf 'chassis { cluster { authentication-key "%s"; } }\nchassis { cluster { authentication-key "%s"; } }\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-chassis-lastwins-rc"
+	[[ "$got" == "$expect_id2" ]] || fails+=" disk-chassis-lastwins(got=$got)"
+
+	# Flat set: chained #8939, repeated set last-wins, delete chassis / cluster / key, deactivate + activate
+	got=$(printf 'set protocols bgp group g authentication-key "%s"\nset chassis cluster cluster-id 22 authentication-key "%s"\n' "$key2" "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-chained-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-set-chained(got=$got)"
+
+	got=$(printf 'set chassis cluster authentication-key "%s"\nset chassis cluster authentication-key "%s"\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-lastwins-rc"
+	[[ "$got" == "$expect_id2" ]] || fails+=" disk-set-lastwins(got=$got)"
+
+	rc=0; err=$(printf 'set chassis cluster authentication-key "%s"\ndelete chassis\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" ]] || fails+=" disk-set-del-chassis(rc=$rc,err=$err)"
+
+	rc=0; err=$(printf 'set chassis cluster authentication-key "%s"\ndelete chassis cluster\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" ]] || fails+=" disk-set-del-cluster(rc=$rc,err=$err)"
+
+	rc=0; err=$(printf 'set chassis cluster authentication-key "%s"\ndeactivate chassis\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" ]] || fails+=" disk-set-deact-chassis(rc=$rc,err=$err)"
+
+	got=$(printf 'set chassis cluster authentication-key "%s"\ndeactivate chassis cluster\nactivate chassis cluster\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-react-cluster-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-set-react-cluster(got=$got)"
+
+	# Seat 2 MAJOR 3: mixing top-level flat verbs with hierarchical blocks/statements fails closed (malformed)
+	rc=0; err=$(printf 'chassis { cluster { authentication-key "%s"; } }\nset chassis cluster authentication-key "%s"\n' "$key" "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" disk-mixed-hier-then-set(rc=$rc,err=$err)"
+
+	rc=0; err=$(printf 'system { host-name fw0; }\nset chassis cluster authentication-key "%s"\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" disk-mixed-sys-then-set(rc=$rc,err=$err)"
+
+	rc=0; err=$(printf 'set system host-name fw0\nchassis { cluster { authentication-key "%s"; } }\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" disk-mixed-set-then-hier(rc=$rc,err=$err)"
+
+	rc=0; err=$(printf 'chassis cluster authentication-key "%s";\nset system host-name fw0\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" disk-mixed-hierstmt-then-set(rc=$rc,err=$err)"
+
+	# Positive control (#16698): flat-verb statement inside a hierarchical block stays hierarchical
+	got=$(printf 'event-options { policy p { then { change-configuration { commands { set system host-name foo; } } } } }\nchassis { cluster { authentication-key "%s"; } }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-hier-inner-set-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-hier-inner-set(got=$got)"
+
+	# Seat 2 MAJOR 4: single chained `set` line with conflicting duplicate authentication-key -> ambiguous
+	rc=0; err=$(printf 'set chassis cluster authentication-key "%s" authentication-key "%s"\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "ambiguous" && "$err" != *"$key"* && "$err" != *"$key2"* ]] || fails+=" disk-set-chained-dup-ambiguous(rc=$rc,err=$err)"
+
+	got=$(printf 'set chassis cluster authentication-key "%s" authentication-key "%s"\n' "$key" "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-chained-dup-same-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-set-chained-dup-same(got=$got)"
+
+	# Seat 2 MAJOR 5a: inline bare `inactive:` (#4335/#15713) on statements and before `{`
+	rc=0; err=$(printf 'chassis cluster node 0 inactive: authentication-key "%s";\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* ]] || fails+=" disk-inline-inact-stmt(rc=$rc,err=$err)"
+
+	got=$(printf 'chassis { cluster { cluster-id 22 inactive: authentication-key "%s"; authentication-key "%s"; } }\n' "$key2" "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-inline-inact-stmt-keep-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-inline-inact-stmt-keep(got=$got)"
+
+	got=$(printf 'chassis { cluster { authentication-key "%s" inactive: node 0; } }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-inline-inact-stmt-prefix-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-inline-inact-stmt-prefix(got=$got)"
+
+	rc=0; err=$(printf 'chassis cluster inactive: { authentication-key "%s"; }\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* ]] || fails+=" disk-inline-inact-blk(rc=$rc,err=$err)"
+
+	got=$(printf 'chassis { cluster { authentication-key "%s"; } }\nchassis cluster inactive: { authentication-key "%s"; }\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-inline-inact-blk-preserve-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-inline-inact-blk-preserve(got=$got)"
+
+	got=$(printf 'chassis { cluster { authentication-key "%s"; } }\nchassis inactive: cluster { authentication-key "%s"; }\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-inline-inact-subblk-15713-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-inline-inact-subblk-15713(got=$got)"
+
+	# Seat 2 MAJOR 5b: bracket-list sugar (#2419), mid-token brackets (#8453), and IPv6 endpoint literals (#5182)
+	got=$(printf 'chassis { cluster { authentication-key [ "%s" ]; } }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-bracket-spaced-quoted-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-bracket-spaced-quoted(got=$got)"
+
+	got=$(printf 'chassis { cluster { authentication-key ["%s"]; } }\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-bracket-tight-quoted-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-bracket-tight-quoted(got=$got)"
+
+	got=$(printf 'chassis { cluster { authentication-key [%s]; } }\n' "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-bracket-tight-unquoted-rc"
+	[[ "$got" == "$expect_id2" ]] || fails+=" disk-bracket-tight-unquoted(got=$got)"
+
+	got=$(printf 'set chassis cluster authentication-key [ "%s" ]\n' "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-bracket-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-set-bracket(got=$got)"
+
+	local midb_key="my[key]18991abcdef" expect_midb
+	expect_midb=$(python3 -I -c 'import hashlib, hmac, sys; print(hmac.new(sys.argv[1].encode(), b"xpf cluster control-link key-id v1", hashlib.sha256).hexdigest()[:8])' "$midb_key")
+	got=$(printf 'interfaces { wg0 { peer p1 { endpoint [2001:db8::1]:51820; } } }\nchassis { cluster { authentication-key %s; } }\n' "$midb_key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-midbracket-and-ipv6-rc"
+	[[ "$got" == "$expect_midb" ]] || fails+=" disk-midbracket-and-ipv6(got=$got,want=$expect_midb)"
+
+	# Seat 2 MINOR: value-scoped delete/deactivate/activate on chassis cluster authentication-key
+	got=$(printf 'set chassis cluster authentication-key "%s"\ndelete chassis cluster authentication-key "%s"\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-del-unrelated-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-set-del-unrelated(got=$got)"
+
+	rc=0; err=$(printf 'set chassis cluster authentication-key "%s"\ndelete chassis cluster authentication-key "%s"\n' "$key" "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* ]] || fails+=" disk-set-del-matching(rc=$rc,err=$err)"
+
+	got=$(printf 'set chassis cluster authentication-key "%s"\ndeactivate chassis cluster authentication-key "%s"\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-deact-unrelated-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-set-deact-unrelated(got=$got)"
+
+	rc=0; err=$(printf 'set chassis cluster authentication-key "%s"\ndeactivate chassis cluster authentication-key "%s"\nactivate chassis cluster authentication-key "%s"\n' "$key" "$key" "$key2" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "missing" && "$err" != *"$key"* && "$err" != *"$key2"* ]] || fails+=" disk-set-act-unrelated(rc=$rc,err=$err)"
+
+	got=$(printf 'set chassis cluster authentication-key "%s"\ndeactivate chassis cluster authentication-key "%s"\nactivate chassis cluster authentication-key "%s"\n' "$key" "$key" "$key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-set-act-matching-rc"
+	[[ "$got" == "$expect_id" ]] || fails+=" disk-set-act-matching(got=$got)"
+
+	local bad_verb
+	for bad_verb in delete deactivate activate; do
+		rc=0; err=$(printf 'set chassis cluster authentication-key "%s"\n%s chassis cluster authentication-key "%s" extra-tok\n' "$key" "$bad_verb" "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+		(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" disk-set-${bad_verb}-extra(rc=$rc,err=$err)"
+	done
+
+	# Standalone quoted space/UTF-8 secrets allowed on disk & active (matching Go controlLinkKeyID), rejected on host key file
+	local utf8_key="café secret key 18991" expect_utf8
+	expect_utf8=$(python3 -I -c 'import hashlib, hmac, sys; print(hmac.new(sys.argv[1].encode("utf-8"), b"xpf cluster control-link key-id v1", hashlib.sha256).hexdigest()[:8])' "$utf8_key")
+	printf '%s\n' "$utf8_key" >"$d/keys/utf8.key"; chmod 0600 "$d/keys/utf8.key"
+	err=$(deploy_cluster_auth_key_id "$d/keys/utf8.key" 2>&1) && fails+=" host-utf8-accepted"
+	[[ "$err" == "invalid" ]] || fails+=" host-utf8-err($err)"
+	got=$(printf 'chassis { cluster { authentication-key "%s"; } }\n' "$utf8_key" | deploy_parse_disk_config_key_id 2>/dev/null) || fails+=" disk-utf8-rc"
+	[[ "$got" == "$expect_utf8" ]] || fails+=" disk-utf8(got=$got,want=$expect_utf8)"
+	got=$(printf '{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","%s"],"IsLeaf":true}]}]}]}\n' "$utf8_key" | deploy_parse_active_config_key_id 2>/dev/null) || fails+=" active-utf8-rc"
+	[[ "$got" == "$expect_utf8" ]] || fails+=" active-utf8(got=$got,want=$expect_utf8)"
+
+	# All 3 real tokenized repo cluster configs: unrendered -> placeholder, rendered -> exact host key ID
+	local repo_root="$SCRIPT_DIR/../.." cbase
+	for cbase in ha-cluster-userspace.conf ha-cluster-tcp.conf ha-cluster-udp.conf; do
+		rc=0
+		err=$(deploy_parse_disk_config_key_id "$repo_root/docs/$cbase" 2>&1) || rc=$?
+		(( rc != 0 )) && [[ "$err" == "placeholder" ]] || fails+=" disk-unrendered-$cbase(rc=$rc,err=$err)"
+
+		deploy_render_cluster_conf "$repo_root/docs/$cbase" "$d/keys/ok.key" "$d/rendered-$cbase" >/dev/null 2>&1 || fails+=" render-$cbase"
+		got=$(deploy_parse_disk_config_key_id "$d/rendered-$cbase" 2>/dev/null) || fails+=" disk-rendered-$cbase-rc"
+		[[ "$got" == "$expect_id" ]] || fails+=" disk-rendered-$cbase(got=$got)"
+	done
+
+	# Disk malformed (unbalanced brace, unterminated string), redacted, conflicting duplicate
+	rc=0; err=$(printf 'chassis { cluster { authentication-key "%s"; }\n' "$key" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "malformed" && "$err" != *"$key"* ]] || fails+=" disk-unbalanced(rc=$rc,err=$err)"
+
+	rc=0; err=$(printf 'chassis { cluster { authentication-key "##SECRET-DATA##"; } }\n' | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "redacted" ]] || fails+=" disk-redacted(rc=$rc,err=$err)"
+
+	rc=0; err=$(printf 'chassis { cluster { authentication-key "%s"; authentication-key "%s"; } }\n' "$key" "$key2" | deploy_parse_disk_config_key_id 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == "ambiguous" && "$err" != *"$key"* && "$err" != *"$key2"* ]] || fails+=" disk-ambiguous(rc=$rc,err=$err)"
+
+	if [[ -z "$fails" ]]; then
+		ok "key-id-parity (#18991): HMAC-SHA256[:8] derivation, host key file, active.json tree parser, and disk config parser handle all valid/fail-closed cases without secret leaks"
+	else
+		bad "key-id-parity (#18991): derivation/parser check failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
+test_verify_key_id_parity_end_to_end_18991() {
+	local d fails="" key_a key_b id_a id_b rc out err
+	d=$(mktemp -d)
+	mkdir -m 0700 "$d/keys"
+	key_a="SecretAlphaKey18991-0123456789ABCDEFGH=="
+	key_b="SecretBravoKey18991-ZYXWVUTSRQPONMLKJI=="
+	id_a=$(python3 -I -c 'import hashlib, hmac, sys; print(hmac.new(sys.argv[1].encode(), b"xpf cluster control-link key-id v1", hashlib.sha256).hexdigest()[:8])' "$key_a")
+	id_b=$(python3 -I -c 'import hashlib, hmac, sys; print(hmac.new(sys.argv[1].encode(), b"xpf cluster control-link key-id v1", hashlib.sha256).hexdigest()[:8])' "$key_b")
+
+	_write_node_files() {
+		local dir="$1" dkey="$2" akey="$3"
+		mkdir -p "$dir/etc/xpf/.configdb"
+		if [[ "$dkey" != "__ABSENT__" ]]; then
+			printf 'chassis { cluster { cluster-id 22; authentication-key "%s"; } }\n' "$dkey" >"$dir/etc/xpf/xpf.conf"
+		fi
+		if [[ "$akey" != "__ABSENT__" ]]; then
+			printf '#xpf-config-envelope v=2 writer=dev ast=1 min-reader=1 rollback-fmt=1 committed=1\n{"Children":[{"Keys":["chassis"],"Children":[{"Keys":["cluster"],"Children":[{"Keys":["authentication-key","%s"],"IsLeaf":true,"KeysQuoted":[false,true]}]}]}]}\n' "$akey" >"$dir/etc/xpf/.configdb/active.json"
+		fi
+	}
+
+	_run_parity_case() {
+		local name="$1" host_key_val="$2" d0="$3" d1="$4" a0="$5" a1="$6" leak_mode="${7:-}"
+		local case_dir="$d/$name"
+		local host_file="$case_dir/keys/cluster.key"
+		mkdir -p "$case_dir/n0" "$case_dir/n1"
+		mkdir -m 0700 "$case_dir/keys"
+		if [[ "$host_key_val" != "__ABSENT__" ]]; then
+			printf '%s\n' "$host_key_val" >"$host_file"
+			chmod 0600 "$host_file"
+		fi
+		_write_node_files "$case_dir/n0" "$d0" "$a0"
+		_write_node_files "$case_dir/n1" "$d1" "$a1"
+		(
+			# Stub incus: executes the REAL remote python3 -I -c script in-memory against per-node fixture roots
+			incus() {
+				[[ "$1" == "exec" ]] || return 1
+				shift
+				[[ "${1:-}" == "-n" ]] && shift
+				local rinst="$1"; shift
+				[[ "${1:-}" == "--" ]] && shift
+				local pybin="$1" pyflag1="$2" pyflag2="$3" pycode="$4" rpath="$5"
+				[[ "$pybin" == "python3" && "$pyflag1" == "-I" && "$pyflag2" == "-c" ]] || return 1
+				if [[ "$leak_mode" == "poison-active1" && "$rinst" == "udp:fw1" && "$rpath" == *active.json ]]; then
+					printf '%s\n' "$key_a"
+					printf 'LEAKED %s\n' "$key_a" >&2
+					return 0
+				fi
+				if [[ "$leak_mode" == "missing-py-node1" && "$rinst" == "udp:fw1" ]]; then
+					printf 'Error: exec: "python3": executable file not found in $PATH\n' >&2
+					return 127
+				fi
+				local root=""
+				case "$rinst" in
+				udp:fw0) root="$case_dir/n0" ;;
+				udp:fw1) root="$case_dir/n1" ;;
+				*) return 1 ;;
+				esac
+				python3 -I -c "$pycode" "${root}${rpath}"
+			}
+			deploy_verify_key_id_parity "$host_file" udp:fw0 udp:fw1
+		) >"$case_dir/out" 2>"$case_dir/err"
+	}
+
+	_assert_no_secret_leak() {
+		local tag="$1" case_dir="$2"
+		if grep -Fq "$key_a" "$case_dir/out" "$case_dir/err" 2>/dev/null ||
+			grep -Fq "$key_b" "$case_dir/out" "$case_dir/err" 2>/dev/null; then
+			fails+=" ${tag}-SECRET-LEAKED"
+		fi
+	}
+
+	# 1. All 5 match -> PASS, stdout has all 5 8-char IDs and ZERO raw secret bytes
+	rc=0; _run_parity_case all-match "$key_a" "$key_a" "$key_a" "$key_a" "$key_a" || rc=$?
+	out=$(cat "$d/all-match/out"); err=$(cat "$d/all-match/err")
+	if (( rc != 0 )) || [[ "$out" != *"host=${id_a}"* || "$out" != *"disk0(udp:fw0)=${id_a}"* || "$out" != *"disk1(udp:fw1)=${id_a}"* || "$out" != *"active0(udp:fw0)=${id_a}"* || "$out" != *"active1(udp:fw1)=${id_a}"* || -n "$err" ]]; then
+		fails+=" all-match(rc=$rc,out=$out,err=$err)"
+	fi
+	_assert_no_secret_leak all-match "$d/all-match"
+
+	# 2. Each of the 5 differing individually -> FAIL closed with exact ABORT_CAUSE=key-id-parity: and ZERO secret leak
+	rc=0; _run_parity_case host-diff "$key_b" "$key_a" "$key_a" "$key_a" "$key_a" || rc=$?
+	err=$(cat "$d/host-diff/err")
+	(( rc != 0 )) && [[ "$err" == *"VOID:"* && "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_b} disk0=${id_a} disk1=${id_a} active0=${id_a} active1=${id_a} (#18991)"* ]] || fails+=" host-diff(rc=$rc,err=$err)"
+	_assert_no_secret_leak host-diff "$d/host-diff"
+
+	rc=0; _run_parity_case disk0-diff "$key_a" "$key_b" "$key_a" "$key_a" "$key_a" || rc=$?
+	err=$(cat "$d/disk0-diff/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_b} disk1=${id_a} active0=${id_a} active1=${id_a} (#18991)"* ]] || fails+=" disk0-diff(rc=$rc,err=$err)"
+	_assert_no_secret_leak disk0-diff "$d/disk0-diff"
+
+	rc=0; _run_parity_case disk1-diff "$key_a" "$key_a" "$key_b" "$key_a" "$key_a" || rc=$?
+	err=$(cat "$d/disk1-diff/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_a} disk1=${id_b} active0=${id_a} active1=${id_a} (#18991)"* ]] || fails+=" disk1-diff(rc=$rc,err=$err)"
+	_assert_no_secret_leak disk1-diff "$d/disk1-diff"
+
+	rc=0; _run_parity_case active0-diff "$key_a" "$key_a" "$key_a" "$key_b" "$key_a" || rc=$?
+	err=$(cat "$d/active0-diff/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_a} disk1=${id_a} active0=${id_b} active1=${id_a} (#18991)"* ]] || fails+=" active0-diff(rc=$rc,err=$err)"
+	_assert_no_secret_leak active0-diff "$d/active0-diff"
+
+	rc=0; _run_parity_case active1-diff "$key_a" "$key_a" "$key_a" "$key_a" "$key_b" || rc=$?
+	err=$(cat "$d/active1-diff/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_a} disk1=${id_a} active0=${id_a} active1=${id_b} (#18991)"* ]] || fails+=" active1-diff(rc=$rc,err=$err)"
+	_assert_no_secret_leak active1-diff "$d/active1-diff"
+
+	# 3. Missing/unreadable active.json on node0 or node1, missing host key, redacted marker, placeholder token -> FAIL closed
+	rc=0; _run_parity_case active0-missing "$key_a" "$key_a" "$key_a" "__ABSENT__" "$key_a" || rc=$?
+	err=$(cat "$d/active0-missing/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_a} disk1=${id_a} active0=missing active1=${id_a} (#18991)"* ]] || fails+=" active0-missing(rc=$rc,err=$err)"
+	_assert_no_secret_leak active0-missing "$d/active0-missing"
+
+	rc=0; _run_parity_case active1-redacted "$key_a" "$key_a" "$key_a" "$key_a" "##SECRET-DATA##" || rc=$?
+	err=$(cat "$d/active1-redacted/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_a} disk1=${id_a} active0=${id_a} active1=redacted (#18991)"* ]] || fails+=" active1-redacted(rc=$rc,err=$err)"
+	_assert_no_secret_leak active1-redacted "$d/active1-redacted"
+
+	rc=0; _run_parity_case disk0-placeholder "$key_a" "$DEPLOY_CLUSTER_KEY_TOKEN" "$key_a" "$key_a" "$key_a" || rc=$?
+	err=$(cat "$d/disk0-placeholder/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=placeholder disk1=${id_a} active0=${id_a} active1=${id_a} (#18991)"* ]] || fails+=" disk0-placeholder(rc=$rc,err=$err)"
+	_assert_no_secret_leak disk0-placeholder "$d/disk0-placeholder"
+
+	rc=0; _run_parity_case host-missing "__ABSENT__" "$key_a" "$key_a" "$key_a" "$key_a" || rc=$?
+	err=$(cat "$d/host-missing/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=missing disk0=${id_a} disk1=${id_a} active0=${id_a} active1=${id_a} (#18991)"* ]] || fails+=" host-missing(rc=$rc,err=$err)"
+	_assert_no_secret_leak host-missing "$d/host-missing"
+
+	# 4. Poisoned remote output containing raw secret bytes -> sanitized to unreadable, ZERO secret leak!
+	rc=0; _run_parity_case poison-leak "$key_a" "$key_a" "$key_a" "$key_a" "$key_a" "poison-active1" || rc=$?
+	err=$(cat "$d/poison-leak/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_a} disk1=${id_a} active0=${id_a} active1=unreadable (#18991)"* ]] || fails+=" poison-leak(rc=$rc,err=$err)"
+	_assert_no_secret_leak poison-leak "$d/poison-leak"
+
+	# 4b. Missing python3 / transport error on node1 -> sanitized to unreadable
+	rc=0; _run_parity_case missing-py "$key_a" "$key_a" "$key_a" "$key_a" "$key_a" "missing-py-node1" || rc=$?
+	err=$(cat "$d/missing-py/err")
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity: host=${id_a} disk0=${id_a} disk1=unreadable active0=${id_a} active1=unreadable (#18991)"* ]] || fails+=" missing-py(rc=$rc,err=$err)"
+	_assert_no_secret_leak missing-py "$d/missing-py"
+
+	# 4c. Remediation guidance distinguishes bootstrap, post-rotation disk drift, and host drift vs agreeing active DBs
+	rc=0; _run_parity_case bootstrap "$key_a" "__ABSENT__" "__ABSENT__" "__ABSENT__" "__ABSENT__" || rc=$?
+	err=$(cat "$d/bootstrap/err")
+	(( rc != 0 )) && [[ "$err" == *"initial bootstrap"* && "$err" == *"XPF_CHECK_KEY_PARITY=0"* && "$err" != *"recover host key"* ]] || fails+=" bootstrap-remediation(rc=$rc,err=$err)"
+	_assert_no_secret_leak bootstrap "$d/bootstrap"
+
+	rc=0; _run_parity_case post-rotation "$key_a" "$key_b" "$key_b" "$key_a" "$key_a" || rc=$?
+	err=$(cat "$d/post-rotation/err")
+	(( rc != 0 )) && [[ "$err" == *"post-rotation"* && "$err" == *"do NOT overwrite host key from stale disk"* && "$err" == *"XPF_CHECK_KEY_PARITY=0"* ]] || fails+=" post-rotation-remediation(rc=$rc,err=$err)"
+	_assert_no_secret_leak post-rotation "$d/post-rotation"
+
+	err=$(cat "$d/host-diff/err")
+	[[ "$err" == *"recover host key from a node's active config DB"* ]] || fails+=" host-drift-remediation(err=$err)"
+
+	err=$(cat "$d/active0-diff/err")
+	[[ "$err" == *"inspect host key file, node disk configs, and node active config DBs in-memory"* && "$err" == *"pass XPF_CHECK_KEY_PARITY=0 only for deliberate recovery"* && "$err" != *"recover host key from a node's active config DB"* && "$err" != *"post-rotation"* && "$err" != *"initial bootstrap"* ]] || fails+=" split-active-remediation(err=$err)"
+
+	# 5. Empty node instance fails closed without invoking incus or reading local host
+	rc=0
+	err=$(deploy_verify_key_id_parity "$d/all-match/keys/cluster.key" "" udp:fw1 2>&1) || rc=$?
+	(( rc != 0 )) && [[ "$err" == *"ABORT_CAUSE=key-id-parity:"* && "$err" != *"$key_a"* ]] || fails+=" empty-node(rc=$rc,err=$err)"
+
+	unset -f _write_node_files _run_parity_case _assert_no_secret_leak
+	if [[ -z "$fails" ]]; then
+		ok "key-id-parity (#18991): deploy_verify_key_id_parity passes on 5-way match, fails closed on any 1-of-5 mismatch/missing/redacted/placeholder/poisoned output, and never leaks raw key material"
+	else
+		bad "key-id-parity (#18991): end-to-end parity check failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
+test_key_id_parity_wiring_and_gate_cell_18991() {
+	local d fails="" cs="$SCRIPT_DIR/cluster-setup.sh" tc="$SCRIPT_DIR/test-connectivity.sh" mk="$SCRIPT_DIR/../../Makefile"
+	local reset_body tc_body preflight_src cell_src out row rc
+	local val_line kp_line phase0_line start_line cell_line end_line
+	d=$(mktemp -d)
+
+	# 1. cluster-setup.sh: lock-free check-key-parity verb, pre-reset order, AND cmd_deploy pre-invalidation/pre-rolling order
+	grep -Fq 'check-key-parity) cmd_check_key_parity "${2:-}" ;;' "$cs" || fails+=" check-key-parity-cmd"
+	reset_body=$(awk '/^canonical_reset_cluster_config\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	val_line=$(grep -n 'deploy_validate_cluster_conf' <<<"$reset_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	kp_line=$(grep -n 'deploy_key_parity_preflight' <<<"$reset_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	phase0_line=$(grep -n 'push_shared_umem_phase0_artifact' <<<"$reset_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	[[ -n "$val_line" && -n "$kp_line" && -n "$phase0_line" && val_line -lt kp_line && kp_line -lt phase0_line ]] || fails+=" reset-preflight-order"
+
+	local deploy_body deploy_kp_line deploy_inv_line deploy_roll_line
+	deploy_body=$(awk '/^cmd_deploy\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	deploy_kp_line=$(grep -n 'deploy_key_parity_preflight' <<<"$deploy_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	deploy_inv_line=$(grep -n 'deploy_manifest_invalidate' <<<"$deploy_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	deploy_roll_line=$(grep -n 'deploy_rolling' <<<"$deploy_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	[[ -n "$deploy_kp_line" && -n "$deploy_inv_line" && -n "$deploy_roll_line" && deploy_kp_line -lt deploy_inv_line && deploy_inv_line -lt deploy_roll_line ]] || fails+=" cmd_deploy-kp-before-invalidate-and-rolling"
+	grep -Fq 'canonical_reset_cluster_config --skip-key-parity' <<<"$deploy_body" || fails+=" cmd_deploy-skip-repeat-kp"
+
+	# Cross-env leak guard in cluster-setup.sh: switching from tcp to empty/legacy unsets exported CLUSTER_AUTH_KEY_FILE while preserving explicit caller override
+	local guard_src leaked_val override_val
+	guard_src=$(awk '/^_xpf_setup_env=/,/^unset _xpf_setup_env$/' "$cs")
+	leaked_val=$(env -i PATH="$PATH" PROJECT_ROOT="$SCRIPT_DIR/../.." \
+		BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+		bash -c 'source "$PROJECT_ROOT/test/incus/cluster-env.sh" >/dev/null 2>&1
+		         BPFRX_CLUSTER_ENV=""
+		         eval "$1"
+		         printf "%s" "${CLUSTER_AUTH_KEY_FILE-__UNSET__}"' _ "$guard_src")
+	[[ "$leaked_val" == "__UNSET__" ]] || fails+=" cross-env-keyfile-leaked($leaked_val)"
+	override_val=$(env -i PATH="$PATH" PROJECT_ROOT="$SCRIPT_DIR/../.." \
+		BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+		bash -c 'source "$PROJECT_ROOT/test/incus/cluster-env.sh" >/dev/null 2>&1
+		         CLUSTER_AUTH_KEY_FILE=/custom/override.key
+		         BPFRX_CLUSTER_ENV=""
+		         eval "$1"
+		         printf "%s" "${CLUSTER_AUTH_KEY_FILE-__UNSET__}"' _ "$guard_src")
+	[[ "$override_val" == "/custom/override.key" ]] || fails+=" cross-env-keyfile-override-clobbered($override_val)"
+
+	# Makefile targets
+	grep -q '^cluster-check-key-parity:' "$mk" || fails+=" makefile-check-key-parity"
+	grep -q '^userspace-cluster-check-key-parity: cluster-check-key-parity$' "$mk" || fails+=" makefile-userspace-check-key-parity"
+
+	# test-connectivity.sh: key_id_parity_cell wired between F-158 START and END probes
+	tc_body=$(awk '/^test_cluster\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$tc")
+	start_line=$(grep -n 'xpf_assert_cluster_lock_idle "start"' <<<"$tc_body" | head -1 | cut -d: -f1)
+	cell_line=$(grep -n 'key_id_parity_cell' <<<"$tc_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	end_line=$(grep -n 'xpf_assert_cluster_lock_idle "end"' <<<"$tc_body" | head -1 | cut -d: -f1)
+	[[ -n "$start_line" && -n "$cell_line" && -n "$end_line" && start_line -lt cell_line && cell_line -lt end_line ]] || fails+=" tc-cell-order"
+
+	# Behavioral test of deploy_key_parity_preflight from cluster-setup.sh
+	preflight_src=$(awk '/^deploy_key_parity_preflight\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	printf 'chassis { cluster { authentication-key "hand-keyed-legacy-0123456789"; } }\n' >"$d/legacy.conf"
+	printf 'chassis { cluster { authentication-key "%s"; } }\n' "$DEPLOY_CLUSTER_KEY_TOKEN" >"$d/tok.conf"
+
+	# Opt-out XPF_CHECK_KEY_PARITY=0 skips without calling parity helper
+	rc=0
+	(
+		export VM0=fw0 VM1=fw1 CLUSTER_AUTH_KEY_FILE=/tmp/k.key CLUSTER_CONF="$d/tok.conf"
+		r() { printf 'udp:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_verify_key_id_parity() { echo "CALLED" >"$d/kp.called"; return 1; }
+		eval "$preflight_src"
+		XPF_CHECK_KEY_PARITY=0 deploy_key_parity_preflight
+	) >/dev/null 2>&1 || rc=$?
+	(( rc == 0 )) && [[ ! -e "$d/kp.called" ]] || fails+=" preflight-disabled(rc=$rc)"
+
+	# Legacy hand-keyed cluster (unset CLUSTER_AUTH_KEY_FILE + untokenised conf) skips cleanly
+	rc=0
+	(
+		export VM0=fw0 VM1=fw1 CLUSTER_AUTH_KEY_FILE="" CLUSTER_CONF="$d/legacy.conf"
+		r() { printf 'udp:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_verify_key_id_parity() { echo "CALLED" >"$d/kp.legacy"; return 1; }
+		eval "$preflight_src"
+		deploy_key_parity_preflight
+	) >/dev/null 2>&1 || rc=$?
+	(( rc == 0 )) && [[ ! -e "$d/kp.legacy" ]] || fails+=" preflight-legacy-skip(rc=$rc)"
+
+	# Active key-file cluster passes through exact args and fails closed on parity mismatch
+	rc=0
+	(
+		export VM0=fw0 VM1=fw1 CLUSTER_AUTH_KEY_FILE=/var/worktrees/.cache/cluster-keys/udp.key CLUSTER_CONF="$d/tok.conf"
+		r() { printf 'udp:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_verify_key_id_parity() { printf '%s\n' "$*" >"$d/kp.args"; return 0; }
+		eval "$preflight_src"
+		deploy_key_parity_preflight
+	) >/dev/null 2>&1 || rc=$?
+	(( rc == 0 )) && [[ "$(cat "$d/kp.args" 2>/dev/null)" == "/var/worktrees/.cache/cluster-keys/udp.key udp:fw0 udp:fw1" ]] || fails+=" preflight-pass(rc=$rc)"
+
+	rc=0
+	(
+		export VM0=fw0 VM1=fw1 CLUSTER_AUTH_KEY_FILE="" CLUSTER_CONF="$d/tok.conf"
+		r() { printf 'udp:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_verify_key_id_parity() { return 1; }
+		eval "$preflight_src"
+		deploy_key_parity_preflight
+	) >"$d/kp-fail.out" 2>"$d/kp-fail.err" || rc=$?
+	(( rc != 0 )) && grep -q '5-way control-link key-ID parity preflight failed (#18991)' "$d/kp-fail.err" || fails+=" preflight-fail(rc=$rc)"
+
+	# Behavioral test of key_id_parity_cell + harness_adapt_smoke_cells VOID & FAIL precedence
+	cell_src=$(awk '/^key_id_parity_cell\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$tc")
+	out=$(
+		FW0=udp:fw0 FW1=udp:fw1 PASS=0 FAIL=0 SKIP=0 VOID=0
+		pass() { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+		skip() { echo "  SKIP  $*"; SKIP=$((SKIP + 1)); }
+		void() { echo "  VOID  $*"; VOID=$((VOID + 1)); }
+		deploy_verify_key_id_parity() { echo "==> Key-ID 5-way parity verified: host=708917de disk0(udp:fw0)=708917de disk1(udp:fw1)=708917de active0(udp:fw0)=708917de active1(udp:fw1)=708917de (#18991)."; return 0; }
+		eval "$cell_src"
+		CLUSTER_AUTH_KEY_FILE=/tmp/k.key CLUSTER_CONF="$d/tok.conf" XPF_CHECK_KEY_PARITY=1 key_id_parity_cell
+		CLUSTER_AUTH_KEY_FILE=/tmp/k.key CLUSTER_CONF="$d/tok.conf" XPF_CHECK_KEY_PARITY=0 key_id_parity_cell
+		CLUSTER_AUTH_KEY_FILE="" CLUSTER_CONF="$d/legacy.conf" XPF_CHECK_KEY_PARITY=1 key_id_parity_cell
+		printf 'COUNTS %s %s %s\n' "$PASS" "$SKIP" "$VOID"
+	)
+	[[ "$out" == *"COUNTS 1 2 0"* && "$out" == *"host=708917de"* ]] || fails+=" cell-pass-skip($out)"
+
+	(
+		export CLUSTER_AUTH_KEY_FILE=/tmp/k.key CLUSTER_CONF="$d/tok.conf"
+		FW0=udp:fw0 FW1=udp:fw1 PASS=0 FAIL=0 SKIP=0 VOID=0
+		pass() { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+		skip() { echo "  SKIP  $*"; SKIP=$((SKIP + 1)); }
+		void() { echo "  VOID  $*"; VOID=$((VOID + 1)); }
+		deploy_verify_key_id_parity() {
+			printf 'VOID: control-link 5-way key-ID parity failed: host=708917de disk0(udp:fw0)=708917de disk1(udp:fw1)=708917de active0(udp:fw0)=deadbeef active1(udp:fw1)=708917de (#18991)\n' >&2
+			printf 'ABORT_CAUSE=key-id-parity: host=708917de disk0=708917de disk1=708917de active0=deadbeef active1=708917de (#18991)\n' >&2
+			return 1
+		}
+		eval "$cell_src"
+		key_id_parity_cell
+		printf '  Results: 3 passed, 0 failed, 0 skipped\n'
+	) >"$d/kp-void.log" 2>&1
+	row=$(bash -c 'source "$1"; harness_adapt_smoke_cells 2 "$2"' _ "$SCRIPT_DIR/harness-result.sh" "$d/kp-void.log" 2>/dev/null | tail -1)
+	if [[ "$row" != VOID$'\t'* || "$row" != *"ABORT_CAUSE=key-id-parity:"* || "$row" != *"(#18991)"* ]]; then
+		fails+=" smoke-cells-void($row)"
+	fi
+
+	sed 's/3 passed, 0 failed/2 passed, 1 failed/' "$d/kp-void.log" >"$d/kp-fail-and-void.log"
+	row=$(bash -c 'source "$1"; harness_adapt_smoke_cells 1 "$2"' _ "$SCRIPT_DIR/harness-result.sh" "$d/kp-fail-and-void.log" 2>/dev/null | tail -1)
+	if [[ "$row" != FAIL$'\t'* ]]; then
+		fails+=" smoke-cells-fail-precedence($row)"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "key-id-parity (#18991): cluster-setup.sh (check-key-parity, pre-reset preflight), Makefile targets, test-connectivity.sh cell, and smoke-cells VOID/FAIL-precedence wire cleanly"
+	else
+		bad "key-id-parity (#18991): wiring/gate cell check failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
 test_verify_pushed_sha_match
 test_verify_pushed_sha_mismatch_hardfails
 test_verify_pushed_sha_absent_hardfails
@@ -7167,6 +8009,9 @@ test_hugepages_wiring_cluster_setup_and_gates_18789
 test_sriov_wan_vf_parser_cases_18582
 test_check_wan_vf_vlan_zero_end_to_end_18582
 test_sriov_wan_vf_wiring_and_gate_cell_18582
+test_key_id_derivation_and_active_json_parser_18991
+test_verify_key_id_parity_end_to_end_18991
+test_key_id_parity_wiring_and_gate_cell_18991
 echo "----------------------------------------"
 echo "deploy-lib selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

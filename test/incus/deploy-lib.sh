@@ -4218,3 +4218,935 @@ deploy_check_wan_vf_vlan_zero() {
 	fi
 	return 0
 }
+
+# ── Control-link 5-way key-ID parity preflight (#18991, plan §6.1 step 1) ──
+#
+# Plan §6.1 step 1 requires all five control-link PSK key IDs to match before a
+# canonical reset or measured gate:
+#   1. Host key file ($CLUSTER_AUTH_KEY_FILE)
+#   2. node0 disk config (/etc/xpf/xpf.conf)
+#   3. node1 disk config (/etc/xpf/xpf.conf)
+#   4. node0 active config DB (/etc/xpf/.configdb/active.json)
+#   5. node1 active config DB (/etc/xpf/.configdb/active.json)
+#
+# Key-ID derivation matches pkg/cluster/control_key_rotation.go byte-for-byte:
+#   hex(HMAC-SHA256(key, "xpf cluster control-link key-id v1"))[:8]
+#
+# Security & fail-closed invariants:
+#   - Node-side disk and active-config files are parsed and hashed STRICTLY
+#     in-memory on the target node (`incus exec -n ... -- python3 -I -c ...`).
+#     No temp files, no `incus file pull`, and NO raw key bytes ever leave the
+#     node or reach argv, stdout, stderr, VOID, or ABORT_CAUSE diagnostics.
+#   - Every parser error is mapped through an allowlisted reason token before
+#     rendering (`missing`, `unreadable`, `malformed`, `redacted`,
+#     `placeholder`, `encrypted`, `uncommitted`, `ambiguous`, `invalid`,
+#     `open-perms`, `symlink`). Output is accepted ONLY when it matches
+#     `^[0-9a-f]{8}$`.
+#   - Redacted CLI markers (`##SECRET-DATA##`, `<redacted>`, `$9$...`) and
+#     published placeholder tokens (`DEPLOY_CLUSTER_KEY_TOKEN`, `*CHANGE-ME*`,
+#     `*EXAMPLE-ONLY*`) are explicitly refused so they can never hash into a
+#     bogus key ID.
+DEPLOY_CLUSTER_KEY_ID_TAG="xpf cluster control-link key-id v1"
+DEPLOY_CLUSTER_DISK_CONF_PATH="/etc/xpf/xpf.conf"
+DEPLOY_CLUSTER_ACTIVE_JSON_PATH="/etc/xpf/.configdb/active.json"
+
+_deploy_key_info() {
+	if declare -F info >/dev/null 2>&1; then
+		info "$*"
+	else
+		printf '==> %s\n' "$*"
+	fi
+}
+
+_deploy_key_err() {
+	printf 'ERROR: %s\n' "$*" >&2
+}
+
+# _deploy_sanitize_key_id_err <raw_stderr>: map raw stderr from a key-ID helper
+# to an allowlisted non-secret reason code so unexpected output can NEVER leak
+# key material into VOID or ABORT_CAUSE lines. Pure bash (no pipe/SIGPIPE).
+_deploy_sanitize_key_id_err() {
+	local raw="${1:-}" first
+	first="${raw%%$'\n'*}"
+	first="${first%$'\r'}"
+	case "$first" in
+	missing|unreadable|malformed|redacted|placeholder|encrypted|uncommitted|ambiguous|invalid|open-perms|symlink)
+		printf '%s\n' "$first"
+		;;
+	*)
+		printf 'unreadable\n'
+		;;
+	esac
+}
+
+# Shared Python key-ID validator, packed cluster-statement splitter (#6672/
+# #8939), and HMAC-SHA256[:8] derivation (SSOT matching
+# pkg/cluster/control_key_rotation.go and
+# pkg/config/compiler_chassis_cluster_packed.go). Embedded into the host, disk,
+# and active-config readers so all five sources use the exact same formula.
+_DEPLOY_KEY_ID_CORE_PY="import hashlib, hmac, sys
+KEY_ID_TAG = b\"${DEPLOY_CLUSTER_KEY_ID_TAG}\"
+KEY_TOKEN = b\"${DEPLOY_CLUSTER_KEY_TOKEN}\"
+"'REDACTED_EXACT = (b"##SECRET-DATA##", b"<redacted>")
+
+CLUSTER_STATEMENTS = {
+    "cluster-id": 1,
+    "node": 1,
+    "reth-count": 1,
+    "heartbeat-interval": 1,
+    "heartbeat-threshold": 1,
+    "authentication-key": 1,
+    "additional-authentication-key": 1,
+    "control-interface": 1,
+    "peer-address": 1,
+    "fabric-interface": 1,
+    "fabric-peer-address": 1,
+    "fabric1-interface": 1,
+    "fabric1-peer-address": 1,
+    "reth-advertise-interval": 1,
+    "peer-fencing": 1,
+    "takeover-hold-time": 1,
+    "redundancy-group": 1,
+    "control-link-recovery": 0,
+    "strict-session-auth": 0,
+    "configuration-synchronize": 0,
+    "nat-state-synchronization": 0,
+    "ipsec-session-synchronization": 0,
+    "dhcp-lease-synchronization": 0,
+    "fabric-interface-authenticated": 0,
+    "fabric1-interface-authenticated": 0,
+    "fabric-interface-private": 0,
+    "fabric1-interface-private": 0,
+    "hitless-restart": 0,
+    "no-reth-vrrp": 0,
+    "private-rg-election": 0,
+    "no-private-rg-election": 0,
+    "control-ports": 0,
+}
+RG_STATEMENTS = {
+    "node": 1,
+    "gratuitous-arp-count": 1,
+    "preempt": 0,
+    "strict-vip-ownership": 0,
+    "allow-degraded-routing-takeover": 0,
+    "interface-monitor": 1,
+    "ip-monitoring": 0,
+}
+
+def split_cluster_tokens(toks):
+    stmts = []
+    cur = None
+    pending = 0
+    in_rg = False
+    rg_pending = 0
+    for tok in toks:
+        if pending > 0:
+            pending -= 1
+            cur.append(tok)
+            continue
+        if in_rg and tok != "redundancy-group":
+            if rg_pending > 0:
+                rg_pending -= 1
+                cur.append(tok)
+                continue
+            if tok in RG_STATEMENTS:
+                rg_pending = RG_STATEMENTS[tok]
+                cur.append(tok)
+                continue
+        if cur is None or tok in CLUSTER_STATEMENTS:
+            cur = [tok]
+            stmts.append(cur)
+            pending = CLUSTER_STATEMENTS.get(tok, 0)
+            in_rg = (tok == "redundancy-group")
+            rg_pending = 0
+            continue
+        cur.append(tok)
+    return stmts
+
+def fail(code):
+    sys.stderr.write(code + "\n")
+    sys.exit(1)
+
+def compute_key_id(secret_bytes, strict_host=False):
+    if not isinstance(secret_bytes, (bytes, bytearray)) or not secret_bytes:
+        fail("missing")
+    if secret_bytes in REDACTED_EXACT or secret_bytes.startswith(b"$9$"):
+        fail("redacted")
+    lower = secret_bytes.lower()
+    if secret_bytes == KEY_TOKEN or b"change-me" in lower or b"example-only" in lower:
+        fail("placeholder")
+    if strict_host:
+        if len(secret_bytes) < 16 or any(b < 0x21 or b > 0x7e or b in b"\"\\" for b in secret_bytes):
+            fail("invalid")
+    else:
+        if any(b < 0x20 or b == 0x7f for b in secret_bytes):
+            fail("invalid")
+    return hmac.new(bytes(secret_bytes), KEY_ID_TAG, hashlib.sha256).hexdigest()[:8]
+
+def read_source_bytes(path):
+    try:
+        if path == "-":
+            return sys.stdin.buffer.read()
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        fail("missing")
+    except OSError:
+        fail("unreadable")
+'
+
+_DEPLOY_HOST_KEY_ID_PY="${_DEPLOY_KEY_ID_CORE_PY}"'
+path = sys.argv[1] if len(sys.argv) > 1 else "-"
+raw = read_source_bytes(path).rstrip(b"\n")
+print(compute_key_id(raw, strict_host=True))
+'
+
+# Disk-config parser (Junos hierarchical + packed #6672 + flat `set` format).
+# Tokenizes comments (`# ...`, `// ...`, `/* ... */`) and double-quoted strings
+# per pkg/config/lexer.go, tracks `{`/`}` nesting and `inactive:` markers,
+# matches compileChassis last-wins replacement across multiple top-level
+# `chassis` blocks, handles `set`/`delete`/`deactivate`/`activate` flat-set
+# semantics cleanly, ignores non-`chassis cluster` stanzas (groups, protocols,
+# system, etc.) and `additional-authentication-key`, and computes the 8-char
+# key ID strictly in-memory.
+_DEPLOY_DISK_KEY_ID_PY="${_DEPLOY_KEY_ID_CORE_PY}"'
+path = sys.argv[1] if len(sys.argv) > 1 else "-"
+raw = read_source_bytes(path)
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    fail("malformed")
+
+_IDENT_EXTRA = set("-_./:*+%=,<>")
+def is_ident_char(c):
+    return ("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9") or c in _IDENT_EXTRA
+
+tokens = []
+bracket_depth = 0
+i = 0
+n = len(text)
+while i < n:
+    ch = text[i]
+    if ch == "\n":
+        tokens.append(("NL", "\n"))
+        i += 1
+        continue
+    if ch in " \t\r":
+        i += 1
+        continue
+    if ch == "#":
+        nl = text.find("\n", i)
+        if nl == -1:
+            break
+        i = nl
+        continue
+    if ch == "/" and i + 1 < n and text[i + 1] == "/":
+        nl = text.find("\n", i)
+        if nl == -1:
+            break
+        i = nl
+        continue
+    if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        end = text.find("*/", i + 2)
+        if end == -1:
+            fail("malformed")
+        if "\n" in text[i + 2:end]:
+            tokens.append(("NL", "\n"))
+        i = end + 2
+        continue
+    if ch == "{":
+        tokens.append(("LBRACE", "{"))
+        i += 1
+        continue
+    if ch == "}":
+        tokens.append(("RBRACE", "}"))
+        i += 1
+        continue
+    if ch == ";":
+        tokens.append(("SEMI", ";"))
+        i += 1
+        continue
+    if ch == "[":
+        # #5182: preserve bracketed IPv6 socket literals `[<addr>]:port` whole;
+        # otherwise strip token-boundary `[` as bracket-list sugar (#2419, lexer.go:204-242).
+        j = i + 1
+        if j < n and is_ident_char(text[j]):
+            while j < n and is_ident_char(text[j]):
+                j += 1
+            if j < n and text[j] == "]" and j + 1 < n and text[j + 1] == ":":
+                j += 1
+                while j < n and is_ident_char(text[j]):
+                    j += 1
+                tokens.append(("IDENT", text[i:j]))
+                i = j
+                continue
+        bracket_depth += 1
+        i += 1
+        continue
+    if ch == "]":
+        if bracket_depth > 0:
+            bracket_depth -= 1
+        i += 1
+        continue
+    if ch == "\"":
+        i += 1
+        buf = []
+        closed = False
+        while i < n:
+            c = text[i]
+            if c == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt == "\"":
+                    buf.append("\"")
+                elif nxt == "\\":
+                    buf.append("\\")
+                elif nxt == "n":
+                    buf.append("\n")
+                else:
+                    buf.append("\\")
+                    buf.append(nxt)
+                i += 2
+                continue
+            if c == "\"":
+                i += 1
+                closed = True
+                break
+            buf.append(c)
+            i += 1
+        if not closed:
+            fail("malformed")
+        tokens.append(("STRING", "".join(buf)))
+        continue
+    start = i
+    while i < n and text[i] not in " \t\r\n{};\"#" and not (bracket_depth > 0 and text[i] in "[]"):
+        i += 1
+    tokens.append(("IDENT", text[start:i]))
+
+stack = []
+cur = []
+saw_hier_stmt = False
+saw_flat_stmt = False
+hier_key = None
+cur_chassis_has_cluster = False
+cur_chassis_keys = []
+
+set_key = None
+set_inact_chassis = False
+set_inact_cluster = False
+set_inact_authkey = False
+
+def collect_cluster_body(body_toks, out_list):
+    for s in split_cluster_tokens(body_toks):
+        if s and s[0] == "authentication-key":
+            if len(s) < 2:
+                fail("missing")
+            out_list.append(s[1])
+
+def finalize_chassis_cluster(has_cl, cl_keys):
+    global hier_key
+    if not has_cl:
+        return
+    if len(set(cl_keys)) > 1:
+        fail("ambiguous")
+    hier_key = cl_keys[0] if cl_keys else None
+
+def handle_set_stmt(stmt):
+    global set_key, set_inact_chassis, set_inact_cluster, set_inact_authkey
+    verb = stmt[0][1]
+    rest = [v for _, v in stmt[1:]]
+    if not rest or rest[0] != "chassis":
+        return
+    if verb == "set":
+        if len(rest) >= 2 and rest[1] == "cluster":
+            line_keys = []
+            for s in split_cluster_tokens(rest[2:]):
+                if s and s[0] == "authentication-key":
+                    if len(s) < 2:
+                        fail("missing")
+                    line_keys.append(s[1])
+            if len(set(line_keys)) > 1:
+                fail("ambiguous")
+            if line_keys:
+                set_key = line_keys[0]
+    elif verb == "delete":
+        if len(rest) == 1:
+            set_key = None
+            set_inact_chassis = False
+            set_inact_cluster = False
+            set_inact_authkey = False
+        elif len(rest) == 2 and rest[1] == "cluster":
+            set_key = None
+            set_inact_cluster = False
+            set_inact_authkey = False
+        elif len(rest) >= 3 and rest[1] == "cluster" and rest[2] == "authentication-key":
+            if len(rest) > 4:
+                fail("malformed")
+            if len(rest) == 3 or (len(rest) == 4 and rest[3] == set_key):
+                set_key = None
+                set_inact_authkey = False
+    elif verb == "deactivate":
+        if len(rest) == 1:
+            set_inact_chassis = True
+        elif len(rest) == 2 and rest[1] == "cluster":
+            set_inact_cluster = True
+        elif len(rest) >= 3 and rest[1] == "cluster" and rest[2] == "authentication-key":
+            if len(rest) > 4:
+                fail("malformed")
+            if len(rest) == 3 or (len(rest) == 4 and rest[3] == set_key):
+                set_inact_authkey = True
+    elif verb == "activate":
+        if len(rest) == 1:
+            set_inact_chassis = False
+        elif len(rest) == 2 and rest[1] == "cluster":
+            set_inact_cluster = False
+        elif len(rest) >= 3 and rest[1] == "cluster" and rest[2] == "authentication-key":
+            if len(rest) > 4:
+                fail("malformed")
+            if len(rest) == 3 or (len(rest) == 4 and rest[3] == set_key):
+                set_inact_authkey = False
+
+def handle_hier_stmt(stmt):
+    global cur_chassis_has_cluster
+    if not stmt:
+        return
+    if any(body_inact for _, _, body_inact in stack):
+        return
+    # Leading or inline bare `inactive:` (#4335 / pkg/config/parser.go:615-631):
+    # drop the marker and its governed tail; quoted "inactive:" is a literal value (#4348).
+    for idx, (k, v) in enumerate(stmt):
+        if k == "IDENT" and v == "inactive:":
+            stmt = stmt[:idx]
+            break
+    vals = [v for _, v in stmt]
+    if not vals:
+        return
+    if not stack:
+        if len(vals) >= 2 and vals[0] == "chassis" and vals[1] == "cluster":
+            cl_keys = []
+            collect_cluster_body(vals[2:], cl_keys)
+            finalize_chassis_cluster(True, cl_keys)
+        return
+    prefix = [tok for blk, _, _ in stack for tok in blk]
+    if len(prefix) == 1 and prefix[0] == "chassis":
+        if vals[0] == "cluster":
+            cur_chassis_has_cluster = True
+            collect_cluster_body(vals[1:], cur_chassis_keys)
+    elif len(prefix) == 2 and prefix[0] == "chassis" and prefix[1] == "cluster":
+        collect_cluster_body(vals, cur_chassis_keys)
+
+SET_VERBS = ("set", "delete", "deactivate", "activate")
+
+for kind, val in tokens:
+    if kind == "NL":
+        if not stack and cur and cur[0][0] == "IDENT" and cur[0][1] in SET_VERBS:
+            saw_flat_stmt = True
+            handle_set_stmt(cur)
+            cur = []
+        continue
+    if kind == "LBRACE":
+        if not stack:
+            if cur and cur[0][0] == "IDENT" and cur[0][1] in SET_VERBS:
+                fail("malformed")
+            saw_hier_stmt = True
+        outer_inact = False
+        body_inact = False
+        inact_pos = None
+        for idx, (k, v) in enumerate(cur):
+            if k == "IDENT" and v == "inactive:":
+                inact_pos = idx
+                break
+        if inact_pos is None:
+            blk_toks = [v for _, v in cur]
+        elif inact_pos == 0:
+            outer_inact = True
+            body_inact = True
+            blk_toks = [v for _, v in cur[1:]]
+        elif inact_pos == len(cur) - 1:
+            # Inline `inactive:` immediately before `{` deactivates the whole block (parser.go:626-628).
+            outer_inact = True
+            body_inact = True
+            blk_toks = [v for _, v in cur[:inact_pos]]
+        else:
+            # #15713: `outer inactive: sub { ... }` keeps `outer` active while
+            # deactivating the governed sub-block and its body (parser.go:617-625).
+            outer_inact = False
+            body_inact = True
+            blk_toks = [v for _, v in cur[:inact_pos]]
+        if not stack and not outer_inact and blk_toks and blk_toks[0] == "chassis":
+            cur_chassis_has_cluster = False
+            cur_chassis_keys = []
+            if len(blk_toks) >= 2 and blk_toks[1] == "cluster":
+                cur_chassis_has_cluster = True
+                collect_cluster_body(blk_toks[2:], cur_chassis_keys)
+                blk_toks = ["chassis", "cluster"]
+        elif stack and not outer_inact and not any(bi for _, _, bi in stack):
+            prefix = [tok for blk, _, _ in stack for tok in blk]
+            if prefix == ["chassis"] and blk_toks and blk_toks[0] == "cluster":
+                cur_chassis_has_cluster = True
+                collect_cluster_body(blk_toks[1:], cur_chassis_keys)
+                blk_toks = ["cluster"]
+        stack.append((blk_toks, outer_inact, body_inact))
+        cur = []
+        continue
+    if kind == "RBRACE":
+        if cur or not stack:
+            fail("malformed")
+        popped_toks, popped_outer_inact, _ = stack.pop()
+        if not stack and not popped_outer_inact and popped_toks and popped_toks[0] == "chassis":
+            finalize_chassis_cluster(cur_chassis_has_cluster, cur_chassis_keys)
+            cur_chassis_has_cluster = False
+            cur_chassis_keys = []
+        continue
+    if kind == "SEMI":
+        if cur:
+            if not stack and cur[0][0] == "IDENT" and cur[0][1] in SET_VERBS:
+                saw_flat_stmt = True
+                handle_set_stmt(cur)
+            else:
+                if not stack:
+                    saw_hier_stmt = True
+                handle_hier_stmt(cur)
+            cur = []
+        continue
+    cur.append((kind, val))
+
+if stack:
+    fail("malformed")
+if cur:
+    if cur[0][0] == "IDENT" and cur[0][1] in SET_VERBS:
+        saw_flat_stmt = True
+        handle_set_stmt(cur)
+    else:
+        fail("malformed")
+
+# Match pkg/config/authz_config_load_9892.go ClassifyLoadContent: mixing top-level
+# flat verbs with hierarchical blocks/statements is invalid and fails closed.
+if saw_flat_stmt and saw_hier_stmt:
+    fail("malformed")
+
+if saw_flat_stmt:
+    final_key = set_key if (set_key is not None and not (set_inact_chassis or set_inact_cluster or set_inact_authkey)) else None
+else:
+    final_key = hier_key
+
+if final_key is None:
+    fail("missing")
+print(compute_key_id(final_key.encode("utf-8"), strict_host=False))
+'
+
+# Active-config DB (/etc/xpf/.configdb/active.json) parser. Strictly validates
+# the #1917/#7176/#9898 `#xpf-config-envelope` header (k=v tokens, v in 1..2,
+# min-reader<=2, ast=1, rollback-fmt=1, strictly binary committed=0|1, and
+# zero-slotted header+body SHA-256 verification whenever `body-sha256=` is
+# present, matching pkg/configstore/envelope.go byte-for-byte), rejects
+# encrypted xpf-master-password-v1 bodies and non-object / unknown-root-key
+# JSON (#5474/#9898), normalizes packed #6672 and chained flat-set #8939
+# cluster nodes, matches compileChassis last-wins across multiple active
+# `chassis` blocks, and computes the 8-char key ID strictly in-memory.
+_DEPLOY_ACTIVE_KEY_ID_PY="${_DEPLOY_KEY_ID_CORE_PY}"'
+import json
+
+path = sys.argv[1] if len(sys.argv) > 1 else "-"
+raw = read_source_bytes(path)
+
+def parse_strict_int(val):
+    if not val or val != val.strip():
+        fail("malformed")
+    sign_off = 1 if val[0] in "+-" else 0
+    if sign_off >= len(val) or len(val) > 20 or not all("0" <= c <= "9" for c in val[sign_off:]):
+        fail("malformed")
+    return int(val)
+
+def verify_envelope(data):
+    nl = data.find(b"\n")
+    if nl < 0:
+        fail("malformed")
+    stored_line = data[:nl + 1]
+    body_bytes = data[nl + 1:]
+    try:
+        hdr_text = data[:nl].rstrip(b"\r").decode("utf-8")
+    except UnicodeDecodeError:
+        fail("malformed")
+    fields = hdr_text.split()
+    if len(fields) < 2 or fields[0] != "#xpf-config-envelope":
+        fail("malformed")
+    committed = True
+    seen_v = False
+    seen_ast = False
+    seen_rb = False
+    fmt_ver = 0
+    ast_ver = 0
+    rb_ver = 0
+    min_reader = None
+    for f in fields[1:]:
+        k, sep, v = f.partition("=")
+        if not sep or not k:
+            fail("malformed")
+        if k == "v":
+            fmt_ver = parse_strict_int(v)
+            seen_v = True
+        elif k == "ast":
+            ast_ver = parse_strict_int(v)
+            seen_ast = True
+        elif k == "min-reader":
+            min_reader = parse_strict_int(v)
+        elif k == "rollback-fmt":
+            rb_ver = parse_strict_int(v)
+            seen_rb = True
+        elif k == "committed":
+            if v == "0":
+                committed = False
+            elif v == "1":
+                committed = True
+            else:
+                fail("malformed")
+    if not seen_v or not seen_ast or not seen_rb:
+        fail("malformed")
+    if fmt_ver < 1 or fmt_ver > 2:
+        fail("malformed")
+    if min_reader is not None and (min_reader < 1 or min_reader > 2):
+        fail("malformed")
+    if ast_ver != 1 or rb_ver != 1:
+        fail("malformed")
+
+    # #9898 F-035: verify body-sha256 over (slotted header line + body), matching
+    # pkg/configstore/envelope.go verifyBodySHA256 byte-for-byte.
+    tok = b"body-sha256="
+    val_start = -1
+    val_end = -1
+    pos = 0
+    while pos + len(tok) <= len(stored_line):
+        j = stored_line.find(tok, pos)
+        if j < 0:
+            break
+        if j > 0 and stored_line[j - 1] not in b" \t\r\n":
+            pos = j + len(tok)
+            continue
+        vs = j + len(tok)
+        ve = vs
+        while ve < len(stored_line) and stored_line[ve] not in b" \t\r\n":
+            ve += 1
+        if val_start >= 0:
+            fail("malformed")
+        val_start, val_end = vs, ve
+        pos = ve
+    if val_start >= 0:
+        val_bytes = stored_line[val_start:val_end]
+        if len(val_bytes) != 64 or any(c not in b"0123456789abcdef" for c in val_bytes):
+            fail("malformed")
+        slotted = stored_line[:val_start] + (b"0" * 64) + stored_line[val_end:]
+        got = hashlib.sha256(slotted + body_bytes).hexdigest().encode("ascii")
+        if got != val_bytes:
+            fail("malformed")
+    if not committed:
+        fail("uncommitted")
+    return body_bytes
+
+if raw.startswith(b"#xpf-config-envelope"):
+    body = verify_envelope(raw)
+elif raw.lstrip(b" \t\r\n").startswith(b"#"):
+    fail("malformed")
+else:
+    body = raw
+
+try:
+    doc = json.loads(body.decode("utf-8"))
+except Exception:
+    fail("malformed")
+
+if not isinstance(doc, dict):
+    fail("malformed")
+
+lower_map = {k.lower(): v for k, v in doc.items()}
+if lower_map.get("format") == "xpf-master-password-v1" or ("format" in lower_map and "data" in lower_map and "children" not in lower_map):
+    fail("encrypted")
+
+for k in doc:
+    if k.lower() != "children":
+        fail("malformed")
+
+def field_ci(node, name, default=None):
+    if name in node:
+        return node[name]
+    lname = name.lower()
+    for k, v in node.items():
+        if k.lower() == lname:
+            return v
+    return default
+
+def norm_children(obj):
+    ch = field_ci(obj, "Children", None)
+    if ch is None:
+        return []
+    if not isinstance(ch, list):
+        fail("malformed")
+    for item in ch:
+        if not isinstance(item, dict):
+            fail("malformed")
+    return ch
+
+def norm_keys(node):
+    ks = field_ci(node, "Keys", None)
+    if ks is None:
+        return []
+    if not isinstance(ks, list) or not all(isinstance(x, str) for x in ks):
+        fail("malformed")
+    return ks
+
+def is_inactive(node):
+    val = field_ci(node, "Inactive", False)
+    if not isinstance(val, bool):
+        fail("malformed")
+    return val
+
+def first_child_val(node):
+    for c in norm_children(node):
+        if is_inactive(c):
+            continue
+        ck = norm_keys(c)
+        if ck:
+            return ck[0]
+    return None
+
+PROMOTABLE_CLUSTER_LEAVES = frozenset(CLUSTER_STATEMENTS) - {"redundancy-group", "control-ports"}
+
+def walk_cluster_child(node, out_keys):
+    if is_inactive(node):
+        return
+    nk = norm_keys(node)
+    stmts = split_cluster_tokens(nk)
+    last_kw = None
+    for idx, s in enumerate(stmts):
+        if not s:
+            continue
+        last_kw = s[0]
+        if s[0] == "authentication-key":
+            if len(s) >= 2:
+                out_keys.append(s[1])
+            elif idx == len(stmts) - 1:
+                v = first_child_val(node)
+                if v is not None:
+                    out_keys.append(v)
+                    return
+    # #8939 chained flat-set leaves (e.g. [cluster-id, 22] -> [authentication-key, K]):
+    # promote children strictly when Keys carry a single statement whose keyword
+    # is a schema leaf with no declared children (matching promoteChainedClusterLeaf8939).
+    if len(stmts) == 1 and last_kw in PROMOTABLE_CLUSTER_LEAVES:
+        for ch in norm_children(node):
+            walk_cluster_child(ch, out_keys)
+
+def extract_from_cluster(cluster_node, start_idx, out_keys):
+    ck = norm_keys(cluster_node)
+    for s in split_cluster_tokens(ck[start_idx:]):
+        if s and s[0] == "authentication-key":
+            if len(s) < 2:
+                fail("missing")
+            out_keys.append(s[1])
+    for child in norm_children(cluster_node):
+        walk_cluster_child(child, out_keys)
+
+effective_key = None
+for root_child in norm_children(doc):
+    if is_inactive(root_child):
+        continue
+    rk = norm_keys(root_child)
+    if not rk or rk[0] != "chassis":
+        continue
+    block_has_cluster = False
+    block_keys = []
+    # Match normalizedClusterNode: direct `cluster` children first, else packed `chassis cluster ...`.
+    direct_clusters = [sub for sub in norm_children(root_child) if not is_inactive(sub) and norm_keys(sub) and norm_keys(sub)[0] == "cluster"]
+    if direct_clusters:
+        block_has_cluster = True
+        for sub in direct_clusters:
+            extract_from_cluster(sub, 1, block_keys)
+    elif len(rk) >= 2 and rk[1] == "cluster":
+        block_has_cluster = True
+        extract_from_cluster(root_child, 2, block_keys)
+    if block_has_cluster:
+        if len(set(block_keys)) > 1:
+            fail("ambiguous")
+        # Match compileChassis: a later active chassis block with a cluster
+        # stanza replaces cfg.Chassis.Cluster last-wins (a device-map-only
+        # chassis block with no cluster leaves the prior cluster intact).
+        effective_key = block_keys[0] if block_keys else None
+
+if effective_key is None:
+    fail("missing")
+print(compute_key_id(effective_key.encode("utf-8"), strict_host=False))
+'
+
+# _deploy_run_key_id_cmd <cmd...>: execute a key-ID derivation command inside a
+# subshell with an EXIT cleanup trap for its stderr temp file, validate stdout
+# strictly matches `^[0-9a-f]{8}$`, and emit only an allowlisted error token on
+# failure so raw secret bytes or unexpected remote stderr can never escape.
+_deploy_run_key_id_cmd() (
+	err_file=$(mktemp) || { printf 'unreadable\n' >&2; exit 1; }
+	trap 'rm -f "$err_file"' EXIT HUP INT TERM
+	rc=0
+	id=$("$@" 2>"$err_file") || rc=$?
+	err=$(_deploy_sanitize_key_id_err "$(cat "$err_file" 2>/dev/null || true)")
+	if (( rc != 0 )) || [[ ! "$id" =~ ^[0-9a-f]{8}$ ]]; then
+		printf '%s\n' "$err" >&2
+		exit 1
+	fi
+	printf '%s\n' "$id"
+)
+
+# deploy_cluster_auth_key_id <key_file>
+# Compute the 8-hex-char control-link key ID for the host key file without
+# ever placing secret bytes in argv/env or printing them. Fails closed on
+# missing path, symlink, open permissions, unreadable file, redacted marker,
+# placeholder token, or invalid key bytes.
+deploy_cluster_auth_key_id() {
+	local key_file="${1:-}"
+	if [[ -z "$key_file" ]]; then
+		printf 'missing\n' >&2
+		return 1
+	fi
+	if [[ -L "$key_file" ]]; then
+		printf 'symlink\n' >&2
+		return 1
+	fi
+	if [[ ! -e "$key_file" ]]; then
+		printf 'missing\n' >&2
+		return 1
+	fi
+	if [[ ! -f "$key_file" || ! -r "$key_file" ]]; then
+		printf 'unreadable\n' >&2
+		return 1
+	fi
+	if ! deploy_cluster_key_mode_problem "$key_file" >/dev/null 2>&1; then
+		printf 'open-perms\n' >&2
+		return 1
+	fi
+	_deploy_run_key_id_cmd python3 -I -c "$_DEPLOY_HOST_KEY_ID_PY" "$key_file"
+}
+
+# deploy_parse_disk_config_key_id [conf_path]
+# Pure local parser + key-ID computer for a Junos config file (or stdin when
+# omitted or `-`). Outputs ONLY the 8 lowercase hex chars; fails closed with a
+# sanitized reason token on stderr.
+deploy_parse_disk_config_key_id() {
+	local conf_path="${1:--}"
+	_deploy_run_key_id_cmd python3 -I -c "$_DEPLOY_DISK_KEY_ID_PY" "$conf_path"
+}
+
+# deploy_parse_active_config_key_id [active_json_path]
+# Pure local parser + key-ID computer for an /etc/xpf/.configdb/active.json
+# file (or stdin when omitted or `-`). Outputs ONLY the 8 lowercase hex chars;
+# fails closed with a sanitized reason token on stderr.
+deploy_parse_active_config_key_id() {
+	local active_path="${1:--}"
+	_deploy_run_key_id_cmd python3 -I -c "$_DEPLOY_ACTIVE_KEY_ID_PY" "$active_path"
+}
+
+# deploy_disk_config_key_id <rinst> [conf_path]
+# Compute the 8-hex-char control-link key ID from <rinst>'s on-disk config
+# (default /etc/xpf/xpf.conf) strictly in-memory on <rinst>. No secret bytes
+# leave <rinst> or reach stdout/stderr.
+deploy_disk_config_key_id() {
+	local rinst="${1:-}" conf_path="${2:-$DEPLOY_CLUSTER_DISK_CONF_PATH}"
+	if [[ -z "$rinst" || -z "$conf_path" ]]; then
+		printf 'unreadable\n' >&2
+		return 1
+	fi
+	_deploy_run_key_id_cmd incus exec -n "$rinst" -- python3 -I -c "$_DEPLOY_DISK_KEY_ID_PY" "$conf_path"
+}
+
+# deploy_active_config_key_id <rinst> [active_json_path]
+# Compute the 8-hex-char control-link key ID from <rinst>'s active config DB
+# (default /etc/xpf/.configdb/active.json) strictly in-memory on <rinst>
+# (#18991). No secret bytes leave <rinst> or reach stdout/stderr.
+deploy_active_config_key_id() {
+	local rinst="${1:-}" active_path="${2:-$DEPLOY_CLUSTER_ACTIVE_JSON_PATH}"
+	if [[ -z "$rinst" || -z "$active_path" ]]; then
+		printf 'unreadable\n' >&2
+		return 1
+	fi
+	_deploy_run_key_id_cmd incus exec -n "$rinst" -- python3 -I -c "$_DEPLOY_ACTIVE_KEY_ID_PY" "$active_path"
+}
+
+# _deploy_capture_key_id <fn> <args...>
+# Capture either a validated 8-hex-char key ID (stdout) or an allowlisted error
+# code (stdout) without ever allowing raw secret material to escape.
+_deploy_capture_key_id() (
+	fn="$1"
+	shift
+	err_file=$(mktemp) || { printf 'unreadable\n'; exit 1; }
+	trap 'rm -f "$err_file"' EXIT HUP INT TERM
+	rc=0
+	out=$("$fn" "$@" 2>"$err_file") || rc=$?
+	err=$(_deploy_sanitize_key_id_err "$(cat "$err_file" 2>/dev/null || true)")
+	if (( rc == 0 )) && [[ "$out" =~ ^[0-9a-f]{8}$ ]]; then
+		printf '%s\n' "$out"
+		exit 0
+	fi
+	printf '%s\n' "$err"
+	exit 1
+)
+
+# deploy_verify_key_id_parity <host_key_file> <node0> <node1> [disk_conf_path] [active_json_path]
+# Plan §6.1 step 1 / #18991 fail-closed 5-way control-link key-ID parity check.
+# Verifies that:
+#   1. Host key file (<host_key_file>)
+#   2. <node0> disk config (<disk_conf_path>, default /etc/xpf/xpf.conf)
+#   3. <node1> disk config (<disk_conf_path>)
+#   4. <node0> active config DB (<active_json_path>, default /etc/xpf/.configdb/active.json)
+#   5. <node1> active config DB (<active_json_path>)
+# all yield valid, identical 8-hex-char HMAC-SHA256 key IDs (matching
+# pkg/cluster/control_key_rotation.go; key material is NEVER printed).
+#
+# On failure, emits VOID + `ABORT_CAUSE=key-id-parity: ... (#18991)` on stderr
+# naming ONLY the five key IDs or sanitized reason codes and returns 1.
+deploy_verify_key_id_parity() {
+	local host_key_file="${1:-}" node0="${2:-}" node1="${3:-}"
+	local disk_conf="${4:-$DEPLOY_CLUSTER_DISK_CONF_PATH}"
+	local active_json="${5:-$DEPLOY_CLUSTER_ACTIVE_JSON_PATH}"
+	local host_id disk0_id disk1_id active0_id active1_id
+	local ok=1
+
+	if [[ -z "$node0" || -z "$node1" ]]; then
+		local host_label="missing"
+		[[ -n "$host_key_file" ]] && host_label="unchecked"
+		_deploy_key_err "deploy_verify_key_id_parity: both node instances are required (#18991)"
+		printf 'VOID: control-link 5-way key-ID parity failed: node0=%s node1=%s (#18991)\n' \
+			"${node0:-missing}" "${node1:-missing}" >&2
+		printf 'ABORT_CAUSE=key-id-parity: host=%s disk0=unreadable disk1=unreadable active0=unreadable active1=unreadable (#18991)\n' \
+			"$host_label" >&2
+		return 1
+	fi
+
+	host_id=$(_deploy_capture_key_id deploy_cluster_auth_key_id "$host_key_file") || ok=0
+	disk0_id=$(_deploy_capture_key_id deploy_disk_config_key_id "$node0" "$disk_conf") || ok=0
+	disk1_id=$(_deploy_capture_key_id deploy_disk_config_key_id "$node1" "$disk_conf") || ok=0
+	active0_id=$(_deploy_capture_key_id deploy_active_config_key_id "$node0" "$active_json") || ok=0
+	active1_id=$(_deploy_capture_key_id deploy_active_config_key_id "$node1" "$active_json") || ok=0
+
+	if (( ok )) &&
+		[[ "$host_id" =~ ^[0-9a-f]{8}$ ]] &&
+		[[ "$host_id" == "$disk0_id" ]] &&
+		[[ "$host_id" == "$disk1_id" ]] &&
+		[[ "$host_id" == "$active0_id" ]] &&
+		[[ "$host_id" == "$active1_id" ]]; then
+		_deploy_key_info "Key-ID 5-way parity verified: host=${host_id} disk0(${node0})=${disk0_id} disk1(${node1})=${disk1_id} active0(${node0})=${active0_id} active1(${node1})=${active1_id} (#18991)."
+		return 0
+	fi
+
+	local remediation=""
+	if [[ "$disk0_id" == "missing" && "$disk1_id" == "missing" && "$active0_id" == "missing" && "$active1_id" == "missing" ]]; then
+		remediation="nodes have no disk or active config yet (initial bootstrap); pass XPF_CHECK_KEY_PARITY=0 for initial config push/reset after verifying host key file"
+	elif [[ "$host_id" =~ ^[0-9a-f]{8}$ && "$active0_id" == "$host_id" && "$active1_id" == "$host_id" ]]; then
+		remediation="host and both active configs agree (${host_id}) while on-disk ${disk_conf} drifted (post-rotation); re-sync disk config (or pass XPF_CHECK_KEY_PARITY=0 to reset-config after verifying host == active0 == active1) — do NOT overwrite host key from stale disk"
+	elif [[ "$active0_id" =~ ^[0-9a-f]{8}$ && "$active0_id" == "$active1_id" && "$host_id" != "$active0_id" ]]; then
+		remediation="recover host key from a node's active config DB (${active_json}) in-memory (never print key material; never rotate as a first move)"
+	else
+		remediation="inspect host key file, node disk configs, and node active config DBs in-memory (never print key material; never rotate as a first move; pass XPF_CHECK_KEY_PARITY=0 only for deliberate recovery)"
+	fi
+
+	printf 'VOID: control-link 5-way key-ID parity failed: host=%s disk0(%s)=%s disk1(%s)=%s active0(%s)=%s active1(%s)=%s — %s (#18991)\n' \
+		"$host_id" "$node0" "$disk0_id" "$node1" "$disk1_id" "$node0" "$active0_id" "$node1" "$active1_id" "$remediation" >&2
+	printf 'ABORT_CAUSE=key-id-parity: host=%s disk0=%s disk1=%s active0=%s active1=%s (#18991)\n' \
+		"$host_id" "$disk0_id" "$disk1_id" "$active0_id" "$active1_id" >&2
+	return 1
+}

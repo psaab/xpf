@@ -139,6 +139,40 @@ wan_vf_vlan_cell() {
 		void "${desc} (#18582): ${out//$'\n'/'; '}"
 	fi
 }
+
+# key_id_parity_cell: #18991 (plan §6.1 step 1) read-only 5-way control-link
+# key-ID parity preflight across host key file, both nodes' disk configs, and
+# both nodes' active config DBs (/etc/xpf/.configdb/active.json). Skips cleanly
+# on legacy hand-keyed clusters (unset CLUSTER_AUTH_KEY_FILE and untokenised
+# CLUSTER_CONF) or when XPF_CHECK_KEY_PARITY=0. Emits VOID +
+# ABORT_CAUSE=key-id-parity: on any unreadable/redacted/mismatched key ID
+# without ever printing raw key material.
+key_id_parity_cell() {
+	local desc="cluster: 5-way control-link key-ID parity (host, disk, active.json) on ${FW0} and ${FW1}"
+	local out abort_line summary
+	if [[ "${XPF_CHECK_KEY_PARITY:-1}" == "0" ]]; then
+		skip "${desc} (XPF_CHECK_KEY_PARITY=0)"
+		return 0
+	fi
+	if [[ -z "${CLUSTER_AUTH_KEY_FILE:-}" ]]; then
+		if [[ ! -f "${CLUSTER_CONF:-}" ]] || ! grep -aqF -- "$DEPLOY_CLUSTER_KEY_TOKEN" "$CLUSTER_CONF"; then
+			skip "${desc} (legacy hand-keyed cluster without CLUSTER_AUTH_KEY_FILE)"
+			return 0
+		fi
+	fi
+	if out=$(deploy_verify_key_id_parity "${CLUSTER_AUTH_KEY_FILE:-}" "$FW0" "$FW1" 2>&1); then
+		summary=$(printf '%s\n' "$out" | tail -1)
+		pass "${desc}: ${summary#==> }"
+	else
+		abort_line=$(printf '%s\n' "$out" | grep -E '^ABORT_CAUSE=key-id-parity:' | tail -1 || true)
+		if [[ -n "$abort_line" ]]; then
+			printf '%s\n' "$abort_line"
+		else
+			printf 'ABORT_CAUSE=key-id-parity: 5-way control-link key-ID parity failed on %s/%s (#18991)\n' "$FW0" "$FW1"
+		fi
+		void "${desc} (#18991): ${abort_line:-key-id parity check failed}"
+	fi
+}
 # #11581 M3.1/M3.2 precedence contract (documentation only; no probe behavior change).
 #
 # Ordinary capture VOID means a specific cell's evidence is blind: missing,
@@ -582,6 +616,9 @@ test_cluster() {
 
 	# #18582: read-only host-side SR-IOV WAN VF vlan 0 preflight (no-op on bridge-only VMs).
 	wan_vf_vlan_cell
+
+	# #18991 (plan §6.1 step 1): read-only 5-way control-link key-ID parity preflight.
+	key_id_parity_cell
 
 	# Heartbeat/fabric peer addresses come from the cluster conf:
 	# each `groups { nodeN { ... } }` block's peer-address is the

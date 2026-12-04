@@ -417,13 +417,14 @@ ping_test() { :; }
 ping6_test() { :; }
 mtr_test() { :; }
 internet_test() { :; }
-# test_cluster's own probe cells (#18558 / #18576 / #18789 / #18582) are covered by
+# test_cluster's own probe cells (#18558 / #18576 / #18789 / #18582 / #18991) are covered by
 # ha-assurance-selftest and deploy-lib-selftest; here they are no-ops like the
 # other helpers.
 wan_claim_cell() { :; }
 iperf_target_claim_cell() { :; }
 hugepage_backing_cell() { :; }
 wan_vf_vlan_cell() { :; }
+key_id_parity_cell() { :; }
 incus() {
 	local command="$*"
 	printf '%s\n' "$command" >>"$INCUS_TRACE"

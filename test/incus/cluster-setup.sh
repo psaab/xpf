@@ -22,6 +22,7 @@
 #   ./test/incus/cluster-setup.sh hugepages [0|1|all] # Persist + apply 2 MiB hugepages (/etc/sysctl.d/99-xpf-hugepages.conf) on VM(s)
 #   ./test/incus/cluster-setup.sh check-hugepages [0|1|all] # Verify 2 MiB hugepage backing, /proc/meminfo, and sysctl persistence on VM(s)
 #   ./test/incus/cluster-setup.sh check-sriov-vf [0|1|all]  # Verify SR-IOV WAN VF has host port vlan 0 (clean trunk, #18582)
+#   ./test/incus/cluster-setup.sh check-key-parity          # Verify 5-way control-link key-ID parity (host, disk0/1, active0/1, #18991)
 #   ./test/incus/cluster-setup.sh ssh 0|1            # Shell into VM
 #   ./test/incus/cluster-setup.sh status             # Show all VM status
 #   ./test/incus/cluster-setup.sh logs 0|1           # Show xpfd logs
@@ -45,13 +46,14 @@ source "${SCRIPT_DIR}/cluster-lock.sh"
 # shellcheck source=cluster-build-identity.sh
 source "${SCRIPT_DIR}/cluster-build-identity.sh"
 
-# #18576/#18789: cluster-setup.sh sources $BPFRX_CLUSTER_ENV directly rather
-# than cluster-env.sh. If the caller previously sourced cluster-env.sh for a
-# DIFFERENT cluster env (which exports XPF_CLUSTER_HUGEPAGES), reset
-# XPF_CLUSTER_HUGEPAGES whenever it still equals the previous env's recorded
-# value so switching envs (e.g. loss -> tcp, tcp -> loss-cluster.env, or
-# tcp -> legacy empty BPFRX_CLUSTER_ENV) cannot leak the old pool size, while
-# genuine caller overrides (value != recorded) are preserved.
+# #18576/#18789/#18991: cluster-setup.sh sources $BPFRX_CLUSTER_ENV directly
+# rather than cluster-env.sh. If the caller previously sourced cluster-env.sh
+# for a DIFFERENT cluster env (which exports XPF_CLUSTER_HUGEPAGES and
+# CLUSTER_AUTH_KEY_FILE), reset each variable whenever it still equals the
+# previous env's recorded value so switching envs (e.g. loss -> tcp, tcp ->
+# loss-cluster.env, or tcp -> legacy empty BPFRX_CLUSTER_ENV) cannot leak the
+# old pool size or key file path, while genuine caller overrides (value !=
+# recorded) are preserved.
 _xpf_setup_env="${BPFRX_CLUSTER_ENV:-}"
 if [[ -n "$_xpf_setup_env" ]]; then
 	_xpf_setup_env="${_xpf_setup_env#./}"
@@ -63,12 +65,18 @@ fi
 if [[ -v _XPF_CLUSTER_ENV_FILE && "$_XPF_CLUSTER_ENV_FILE" != "$_xpf_setup_env" ]]; then
 	read -r -a _xpf_prev_state <<<"${_XPF_CLUSTER_ENV_STATE:-}"
 	for _xpf_kv in "${_xpf_prev_state[@]}"; do
-		if [[ "$_xpf_kv" == XPF_CLUSTER_HUGEPAGES=* ]]; then
-			if [[ -v XPF_CLUSTER_HUGEPAGES && "$XPF_CLUSTER_HUGEPAGES" == "${_xpf_kv#*=}" ]]; then
-				unset XPF_CLUSTER_HUGEPAGES
-			fi
-			break
-		fi
+		case "$_xpf_kv" in
+			XPF_CLUSTER_HUGEPAGES=*)
+				if [[ -v XPF_CLUSTER_HUGEPAGES && "$XPF_CLUSTER_HUGEPAGES" == "${_xpf_kv#*=}" ]]; then
+					unset XPF_CLUSTER_HUGEPAGES
+				fi
+				;;
+			CLUSTER_AUTH_KEY_FILE=*)
+				if [[ -v CLUSTER_AUTH_KEY_FILE && "$CLUSTER_AUTH_KEY_FILE" == "${_xpf_kv#*=}" ]]; then
+					unset CLUSTER_AUTH_KEY_FILE
+				fi
+				;;
+		esac
 	done
 	unset _xpf_prev_state _xpf_kv
 fi
@@ -807,6 +815,14 @@ cmd_deploy() {
 	# SR-IOV WAN trunk VF carries a stale non-zero host port VLAN. Clean no-op
 	# on non-SR-IOV / bridge-only setups; bypass only via XPF_CHECK_SRIOV_WAN_VF=0.
 	deploy_sriov_wan_vf_preflight "$target"
+	# #18991 (plan §6.1 step 1): when a canonical reset is requested alongside
+	# deploy all, verify 5-way control-link key-ID parity BEFORE invalidating
+	# the attestation manifest or starting the rolling deploy (the raw rolling
+	# path wipes .configdb mid-deploy; any mismatch must refuse before mutating
+	# the cluster or destroying prior attestation).
+	if [[ "${XPF_DEPLOY_CANONICAL_RESET:-0}" == "1" ]]; then
+		deploy_key_parity_preflight
+	fi
 	deploy_manifest_invalidate "$PROJECT_ROOT" "$target" ||
 		die "cannot invalidate prior executable attestation manifest"
 	# #16290: from here the prior attestation is gone, so ANY abort before
@@ -868,10 +884,11 @@ cmd_deploy() {
 	# dedicated stop-both -> push/clear -> staggered-start -> parity-verified
 	# reset AFTER the rolling upgrade so deploy_rolling stays hitless for normal
 	# upgrades while canonical resets cannot have peer config sync restore the
-	# pre-reset config.
+	# pre-reset config. Key-ID parity was already checked BEFORE manifest
+	# invalidation and deploy_rolling above (#18991), so skip repeating it here.
 	if [[ "${XPF_DEPLOY_CANONICAL_RESET:-0}" == "1" ]]; then
 		deploy_manifest_guard_step "canonical config reset"
-		canonical_reset_cluster_config
+		canonical_reset_cluster_config --skip-key-parity
 	fi
 
 	# Record the deployed image identity before the gate has a chance to build
@@ -1167,12 +1184,32 @@ deploy_rolling() {
 	info "Rolling deploy complete."
 }
 
-# canonical_reset_cluster_config resets both nodes cleanly to $CLUSTER_CONF
-# using the #19112 stop-both -> push/clear -> staggered-start -> parity-check
-# sequence (deploy-lib.sh deploy_canonical_reset). Leaves deploy_rolling
-# untouched for hitless rolling deploys.
+# deploy_key_parity_preflight (#18991, plan §6.1 step 1): fail closed BEFORE a
+# canonical reset if the host key file, either node's disk config, or either
+# node's active config DB disagree on the control-link key ID. Clean no-op on
+# legacy hand-keyed clusters (no CLUSTER_AUTH_KEY_FILE and no token in
+# CLUSTER_CONF). Set XPF_CHECK_KEY_PARITY=0 only for explicit bootstrap or
+# operator recovery.
+deploy_key_parity_preflight() {
+	[[ "${XPF_CHECK_KEY_PARITY:-1}" == "0" ]] && return 0
+	if [[ -z "${CLUSTER_AUTH_KEY_FILE:-}" ]]; then
+		if [[ ! -f "${CLUSTER_CONF:-}" ]] || ! grep -aqF -- "$DEPLOY_CLUSTER_KEY_TOKEN" "$CLUSTER_CONF"; then
+			return 0
+		fi
+	fi
+	deploy_verify_key_id_parity "${CLUSTER_AUTH_KEY_FILE:-}" "$(r "$VM0")" "$(r "$VM1")" ||
+		die "5-way control-link key-ID parity preflight failed (#18991); follow the VOID remediation above (never print key material; set XPF_CHECK_KEY_PARITY=0 only for deliberate bootstrap or recovery)"
+}
+
+# canonical_reset_cluster_config [--skip-key-parity] resets both nodes cleanly
+# to $CLUSTER_CONF using the #19112 stop-both -> push/clear -> staggered-start
+# -> parity-check sequence (deploy-lib.sh deploy_canonical_reset). Leaves
+# deploy_rolling untouched for hitless rolling deploys.
 canonical_reset_cluster_config() {
-	local r0 r1 idx vm
+	local skip_key_parity=0 r0 r1 idx vm
+	if [[ "${1:-}" == "--skip-key-parity" ]]; then
+		skip_key_parity=1
+	fi
 	for idx in 0 1; do
 		vm=$(vm_name "$idx")
 		if ! incus info "$(r "$vm")" &>/dev/null 2>&1; then
@@ -1183,6 +1220,12 @@ canonical_reset_cluster_config() {
 	# Validate full config/key render BEFORE pushing Phase-0 artifacts or stopping daemons.
 	deploy_validate_cluster_conf "$CLUSTER_CONF" "${CLUSTER_AUTH_KEY_FILE:-}" \
 		|| die "Canonical reset: refusing before touching cluster — $CLUSTER_CONF failed config/key render validation"
+	# #18991 (plan §6.1 step 1): verify 5-way control-link key-ID parity
+	# (host, disk0/1, active0/1) BEFORE pushing Phase-0 artifacts or stopping daemons
+	# (skipped when cmd_deploy already verified it prior to manifest invalidation).
+	if (( ! skip_key_parity )); then
+		deploy_key_parity_preflight
+	fi
 	r0=$(r "$VM0")
 	r1=$(r "$VM1")
 	push_shared_umem_phase0_artifact 1 "$r1"
@@ -1518,10 +1561,26 @@ cmd_check_sriov_vf() {
 		|| die "SR-IOV WAN VF host port VLAN preflight failed (#18582)"
 }
 
+cmd_check_key_parity() {
+	if [[ -n "${1:-}" ]]; then
+		die "Usage: $0 check-key-parity"
+	fi
+	local idx vm rinst
+	for idx in 0 1; do
+		vm=$(vm_name "$idx")
+		rinst=$(r "$vm")
+		if ! incus info "$rinst" &>/dev/null 2>&1; then
+			die "Instance $vm does not exist. Run '$0 create' first."
+		fi
+	done
+	deploy_verify_key_id_parity "${CLUSTER_AUTH_KEY_FILE:-}" "$(r "$VM0")" "$(r "$VM1")" \
+		|| die "5-way control-link key-ID parity preflight failed (#18991)"
+}
+
 # ── Main ─────────────────────────────────────────────────────────────
 
 usage() {
-	echo "Usage: $0 {init|create|destroy|deploy|reset-config|hugepages|check-hugepages|check-sriov-vf|ssh|status|logs|journal|start|stop|restart} [args]"
+	echo "Usage: $0 {init|create|destroy|deploy|reset-config|hugepages|check-hugepages|check-sriov-vf|check-key-parity|ssh|status|logs|journal|start|stop|restart} [args]"
 	echo ""
 	echo "Commands:"
 	echo "  init                 Create networks and profile"
@@ -1532,6 +1591,7 @@ usage() {
 	echo "  hugepages [0|1|all]  Persist + apply 2 MiB hugepage pool (/etc/sysctl.d/99-xpf-hugepages.conf) on VM(s) (default: all)"
 	echo "  check-hugepages [0|1|all] Verify 2 MiB hugepage backing, /proc/meminfo, and sysctl persistence on VM(s) (default: all)"
 	echo "  check-sriov-vf [0|1|all]  Verify SR-IOV WAN VF has host port vlan 0 (clean trunk) on VM(s) (default: all)"
+	echo "  check-key-parity          Verify 5-way control-link key-ID parity (host, disk0/1, active0/1, #18991)"
 	echo "  ssh 0|1              Shell into VM"
 	echo "  status               Show all VM/container/network status"
 	echo "  logs 0|1             Show recent xpfd logs for VM"
@@ -1546,8 +1606,9 @@ usage() {
 # creates/deletes networks+profiles; create/destroy launch/remove
 # instances; start/stop/restart flip the daemon and VRRP mastership).
 # deploy locks itself inside cmd_deploy (the build stays outside the
-# lock). Read-only verbs (ssh/status/logs/journal/check-hugepages/check-sriov-vf)
-# stay lock-free — ssh is interactive and must never hold the cluster lock.
+# lock). Read-only verbs (ssh/status/logs/journal/check-hugepages/
+# check-sriov-vf/check-key-parity) stay lock-free — ssh is interactive
+# and must never hold the cluster lock.
 case "${1:-}" in
 	init)       require_cluster_cell init; cmd_init ;;
 	create)     require_cluster_cell create; cmd_create ;;
@@ -1557,6 +1618,7 @@ case "${1:-}" in
 	hugepages)    require_cluster_cell hugepages "${2:-all}"; cmd_hugepages "${2:-all}" ;;
 	check-hugepages) cmd_check_hugepages "${2:-all}" ;;
 	check-sriov-vf)  cmd_check_sriov_vf "${2:-all}" ;;
+	check-key-parity) cmd_check_key_parity "${2:-}" ;;
 	ssh)          cmd_ssh "${2:-}" ;;
 	status)     cmd_status ;;
 	logs)       cmd_logs "${2:-}" ;;

@@ -334,6 +334,18 @@ removes the temp copy even when the push is interrupted
   import otherwise), which in practice means after a raw deploy, and a raw
   deploy pushes a fresh render. Do not edit node files by hand; bootstrap a
   node from text only through the raw deploy, so the key is rendered in.
+- **5-way key-ID parity preflight (#18991).** Before a canonical reset or
+  measured gate, verify that the host key file (`$CLUSTER_AUTH_KEY_FILE`), both
+  nodes' disk configs (`/etc/xpf/xpf.conf`), and both nodes' active config DBs
+  (`/etc/xpf/.configdb/active.json`) all derive the same 8-hex-char
+  `HMAC-SHA256(key, "xpf cluster control-link key-id v1")[:8]` key ID via
+  `./test/incus/cluster-setup.sh check-key-parity` (lock-free; also
+  `make cluster-check-key-parity`, `deploy_verify_key_id_parity` in
+  `deploy-lib.sh`, pre-reset in `canonical_reset_cluster_config`, and
+  `key_id_parity_cell` in `test-connectivity.sh`). Disk and active configs are
+  parsed and hashed strictly in-memory on each node — raw key material never
+  leaves the node or reaches stdout/stderr. Set `XPF_CHECK_KEY_PARITY=0` only
+  for explicit operator recovery.
 - Self-tests: `make test-deploy-lib` ("cluster key" cells).
 
 Never hardcode a node: source `cluster-env.sh` (directly or via

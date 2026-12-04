@@ -2272,8 +2272,8 @@ HARNESS_ENV := $(if $(CLUSTER_ENV),$(notdir $(basename $(CLUSTER_ENV))),local-cl
 LOSS_CLUSTER_ENV ?= test/incus/loss-cluster.env
 CLUSTER_SETUP = BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/cluster-setup.sh
 LOSS_CLUSTER_SETUP = BPFRX_CLUSTER_ENV=$(LOSS_CLUSTER_ENV) ./test/incus/cluster-setup.sh
-.PHONY: cluster-init cluster-create cluster-deploy cluster-destroy cluster-status cluster-ssh cluster-logs cluster-start cluster-stop cluster-restart cluster-hugepages cluster-check-hugepages
-.PHONY: userspace-cluster-init userspace-cluster-create userspace-cluster-deploy userspace-cluster-destroy userspace-cluster-status userspace-cluster-ssh userspace-cluster-logs userspace-cluster-start userspace-cluster-stop userspace-cluster-restart userspace-cluster-hugepages userspace-cluster-check-hugepages
+.PHONY: cluster-init cluster-create cluster-deploy cluster-destroy cluster-status cluster-ssh cluster-logs cluster-start cluster-stop cluster-restart cluster-hugepages cluster-check-hugepages cluster-check-key-parity
+.PHONY: userspace-cluster-init userspace-cluster-create userspace-cluster-deploy userspace-cluster-destroy userspace-cluster-status userspace-cluster-ssh userspace-cluster-logs userspace-cluster-start userspace-cluster-stop userspace-cluster-restart userspace-cluster-hugepages userspace-cluster-check-hugepages userspace-cluster-check-key-parity
 
 cluster-init:
 	$(CLUSTER_SETUP) init
@@ -2300,6 +2300,9 @@ export XPF_CLUSTER_HUGEPAGES
 endif
 ifneq ($(XPF_REQUIRE_HUGEPAGES),)
 export XPF_REQUIRE_HUGEPAGES
+endif
+ifneq ($(XPF_CHECK_KEY_PARITY),)
+export XPF_CHECK_KEY_PARITY
 endif
 # #16308/#17305: prepare-deb (order-only) delegates to
 # deploy_select_deb_for_checkout (deploy-lib.sh) to reuse an exact stock deb
@@ -2372,6 +2375,12 @@ cluster-hugepages:
 cluster-check-hugepages:
 	$(CLUSTER_SETUP) check-hugepages $(NODE)
 
+# #18991 (plan §6.1 step 1): read-only preflight asserting 5-way control-link
+# key-ID parity across host key file, both nodes' disk configs, and both nodes'
+# active config DBs (/etc/xpf/.configdb/active.json).
+cluster-check-key-parity:
+	$(CLUSTER_SETUP) check-key-parity
+
 userspace-cluster-init: cluster-init
 userspace-cluster-create: cluster-create
 userspace-cluster-deploy: cluster-deploy
@@ -2384,6 +2393,7 @@ userspace-cluster-stop: cluster-stop
 userspace-cluster-restart: cluster-restart
 userspace-cluster-hugepages: cluster-hugepages
 userspace-cluster-check-hugepages: cluster-check-hugepages
+userspace-cluster-check-key-parity: cluster-check-key-parity
 
 # Legacy remote "loss" cluster using the older xpf-fw0/xpf-fw1 instance names.
 .PHONY: loss-cluster-init loss-cluster-create loss-cluster-deploy loss-cluster-destroy loss-cluster-status loss-cluster-ssh loss-cluster-logs loss-cluster-start loss-cluster-stop loss-cluster-restart
