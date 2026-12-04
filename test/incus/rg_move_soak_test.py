@@ -159,18 +159,26 @@ class CLIClassify(unittest.TestCase):
         self.assertEqual(soak.classify_cli(0, text, 2)[0], soak.CLI_OTHER)
 
     def test_no_longer_primary_reply_is_a_fallback_18559(self):
-        # clusterfailover.UntargetedNoLongerPrimaryMessage, verbatim for both
-        # owner shapes. An OK reply, but the group left by election, not by
-        # the transfer: VOID like the other fallbacks, never "unexpected CLI
-        # output" (docs/ha-rg-move-correctness.md troubleshooting row).
-        for text in ("Redundancy group 2 is no longer primary on this node (now secondary); node 1 reports it "
-                     "primary. Nothing to resign: the group already left this node during the request",
-                     "Redundancy group 2 is no longer primary on this node (now secondary); no node reports it "
-                     "primary yet (an election is in progress). Nothing to resign: the group already left this "
-                     "node during the request"):
-            self.assertEqual(soak.classify_cli(0, text, 2, untargeted=True)[0], soak.CLI_FALLBACK)
-            self.assertEqual(soak.classify_cli(0, text, 1, untargeted=True)[0], soak.CLI_OTHER)
-            self.assertEqual(soak.classify_cli(0, text, 2)[0], soak.CLI_OTHER)
+        # clusterfailover.UntargetedNoLongerPrimaryMessage:
+        # - peer-owned shape is OK, but the group left by election rather than
+        #   by the transfer: VOID like the other fallbacks, never "unexpected
+        #   CLI output" (docs/ha-rg-move-correctness.md troubleshooting row).
+        # - ownerless shape ("no node reports it primary yet") returns
+        #   codes.Unknown since #19033, so the CLI emits an rpc error and the
+        #   soak classifies it as CLI_ERROR.
+        peer_owned = ("Redundancy group 2 is no longer primary on this node (now secondary); node 1 reports it "
+                      "primary. Nothing to resign: the group already left this node during the request")
+        self.assertEqual(soak.classify_cli(0, peer_owned, 2, untargeted=True)[0], soak.CLI_FALLBACK)
+        self.assertEqual(soak.classify_cli(0, peer_owned, 1, untargeted=True)[0], soak.CLI_OTHER)
+        self.assertEqual(soak.classify_cli(0, peer_owned, 2)[0], soak.CLI_OTHER)
+
+        ownerless = ("error: rpc error: code = Unknown desc = Redundancy group 2 is no longer primary on this node "
+                     "(now secondary); no node reports it primary yet (an election is in progress). Nothing to "
+                     "resign: the group already left this node during the request. Check `show chassis cluster "
+                     "status` before retrying")
+        for rc in (0, 1):
+            self.assertEqual(soak.classify_cli(rc, ownerless, 2, untargeted=True)[0], soak.CLI_ERROR)
+            self.assertEqual(soak.classify_cli(rc, ownerless, 2)[0], soak.CLI_ERROR)
 
     def test_dual_active_reply_is_a_fallback_18559(self):
         # clusterfailover.ResignNoteDualActive; the Go cell

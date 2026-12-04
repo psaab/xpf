@@ -4760,9 +4760,9 @@ Operator-visible consequences:
 | success | not primary | The committed transfer; the peer's reply is returned. |
 | success (an ACTUAL peer reply) | primary at the **same** epoch | The peer answered "already primary": both nodes claim the RG. A local resign fenced to that epoch (`Manager.ManualFailoverIfMastership`) ends the dual-active state. Reply: `... (the peer is also primary; resigned locally)`. Residual: see below (#19029). |
 | success | primary at a **newer** epoch | Ownership changed during the request, by a newer move or an automatic election (the code cannot tell which). Nothing resigns, and the command returns `codes.Aborted`: `ownership of redundancy group N changed during the request (a newer move or an automatic election): ... the group did not move and no local resign ran`. |
-| proxy deadline, **reconciled** (#15081/#16432) from this node's cached heartbeat view | any | Returned exactly as the targeted form returns it (`... transfer committed on node M; proxy response timed out ...`, or the `codes.Unknown` verify text), and **nothing resigns**. A reconciled "committed" is this node's cached view of the peer, not the peer's answer. If that view is stale (the peer just lost a dual-active election), resigning on it would leave the group ownerless. |
+| proxy deadline, **reconciled** (#15081/#16432/#19033) from this node's cached heartbeat view | any | Returned exactly as the targeted form returns it (`... transfer committed on node M; proxy response timed out ...` only when the peer reports primary and `!IsLocalPrimary`; otherwise the `codes.Unknown` verify text, including when this node is still primary against a stale cached peer view, #19033), and **nothing resigns**. A cached "peer is primary" bit is not the peer's answer; resigning on a stale view would leave the group ownerless. |
 | never reached: the #18585 clock refusal, or no fabric address accepted a TCP connection | still primary at the epoch | A local resign fenced to the epoch. The peer claims the RG on its next heartbeat. The fallback is logged at Info with the reason. Reply: `... (peer unreachable; resigned locally, break-before-make)`. |
-| never reached, or dual-active | **no longer primary** (the peer claimed the group meanwhile) | OK, nothing resigns: `Redundancy group N is no longer primary on this node (now <state>); node M reports it primary. Nothing to resign: ...`. The group left this node, which is what the operator asked for. |
+| never reached, or dual-active | **no longer primary** (the group left this node meanwhile) | Nothing resigns. When the peer reports primary (`IsPeerPrimary`), OK: `Redundancy group N is no longer primary on this node (now <state>); node M reports it primary. Nothing to resign: ...`. When no node reports primary yet (ownerless / mid-election, #19033), `codes.Unknown` with `... no node reports it primary yet (an election is in progress). ... Check \`show chassis cluster status\` before retrying`. |
 | anything else | — | Returned, never resigned on top of (below). |
 
 The fence is evaluated under the cluster lock, in the same critical section
@@ -4772,7 +4772,8 @@ re-promotes this node while the barrier runs, can therefore never lead to a
 resign of the newer ownership incarnation: the resign returns
 `ErrMastershipChanged` (primary again at a newer epoch, reported as
 `codes.Aborted`) or `ErrNoLongerPrimary` (wraps it; not primary at all,
-reported as OK with the owner).
+reported as OK when the peer owns the group or `codes.Unknown` when no node
+reports primary yet, #19033).
 
 **Known residual: the peer yields after answering "already primary"
 (#19029).** The epoch fence sees only THIS node's ownership edges. In a

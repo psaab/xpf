@@ -236,13 +236,14 @@ func ClassifyRefusal(codeName, msg string) RefusalClass {
 }
 
 // inProgressRelayedFromLocal reports whether peerMessage is a SessionSync
-// failoverAckError relay (pkg/cluster/sync_failover.go) carrying THIS node's
-// own reservation refusal back from the peer (#19033). From the peer's
-// perspective "peer" is this node (1 - targetNode).
+// failoverAckError / failoverCommitAckError relay (pkg/cluster/sync_failover.go)
+// carrying THIS node's own reservation refusal back from the peer (#19033).
+// From the peer's perspective "peer" is this node (1 - targetNode).
 func inProgressRelayedFromLocal(peerMessage string) bool {
 	return strings.Contains(peerMessage, "peer rejected failover ") ||
 		strings.Contains(peerMessage, "peer failed failover ") ||
-		(strings.Contains(peerMessage, "failover request for ") && strings.Contains(peerMessage, " aborted: "))
+		(strings.Contains(peerMessage, "failover request for ") && strings.Contains(peerMessage, " aborted: ")) ||
+		(strings.Contains(peerMessage, "failover commit for ") && strings.Contains(peerMessage, " aborted: "))
 }
 
 // inProgressHolderLabel names the node holding the in-progress failover

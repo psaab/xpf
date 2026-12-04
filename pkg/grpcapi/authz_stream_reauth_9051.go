@@ -171,6 +171,9 @@ func (w *authzRecvStream) RecvMsg(m any) error {
 // helper goroutine cleanly. We never touch m after a timeout or context cancel,
 // avoiding any data race with the in-flight RecvMsg.
 func (w *authzRecvStream) recvFirstBounded(m any) error {
+	if err := w.baseCtx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
 	remaining := time.Until(w.firstMsgDeadline)
 	if remaining <= 0 {
 		slog.Warn("gRPC stream terminated: first request message not received within bound (#18768)",
@@ -294,8 +297,11 @@ func (s *Server) authorizeStreamContinuously(
 
 	s.streamWatchersActive.Add(1)
 	go func() {
-		defer s.streamWatchersActive.Add(-1)
+		// LIFO defer order: decrement active count strictly BEFORE closing
+		// watcherExited so <-watcherExited gives a strict happens-before edge
+		// for callers/tests observing streamWatchersActive.Load() == 0.
 		defer close(watcherExited)
+		defer s.streamWatchersActive.Add(-1)
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,15 +31,20 @@ func shortenStreamFirstMsgTimeout18768(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { streamFirstMsgTimeout18768 = prev })
 }
 
-func waitZeroAtomic18768(t *testing.T, label string, v *atomic.Int64) {
+func waitAtomicEq18768(t *testing.T, label string, v *atomic.Int64, want int64) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
-	for v.Load() != 0 {
+	for v.Load() != want {
 		if time.Now().After(deadline) {
-			t.Fatalf("%s stayed non-zero (%d); goroutine leaked (#18768)", label, v.Load())
+			t.Fatalf("%s = %d, want %d (#18768)", label, v.Load(), want)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func waitZeroAtomic18768(t *testing.T, label string, v *atomic.Int64) {
+	t.Helper()
+	waitAtomicEq18768(t, label+" (goroutine leaked)", v, 0)
 }
 
 // allStreamsStub18768 implements all four server-streaming RPCs on BpfrxService
@@ -157,8 +163,9 @@ func TestStreamNeverSendsFirstMessageEndsWithDeadlineExceeded18768(t *testing.T)
 			err = stream.RecvMsg(tc.resp())
 			elapsed := time.Since(start)
 
-			if status.Code(err) != codes.DeadlineExceeded {
-				t.Fatalf("%s: RecvMsg error = %v (code %v), want codes.DeadlineExceeded (#18768)",
+			if status.Code(err) != codes.DeadlineExceeded ||
+				!strings.Contains(err.Error(), "did not receive its first request message") {
+				t.Fatalf("%s: RecvMsg error = %v (code %v), want codes.DeadlineExceeded from #18768 first-message window",
 					tc.name, err, status.Code(err))
 			}
 			// Must finish well under streamWatcherExitBound18761 (2s), proving
@@ -191,6 +198,7 @@ func TestStreamHalfOpenWithoutCloseSendEndsWithDeadlineExceeded18768(t *testing.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	start := time.Now()
 	// Pass ClientStreams: true on the client side so grpc-go sends the DATA
 	// frame WITHOUT END_STREAM (simulating a peer that never half-closes, while
 	// the server descriptor still has ClientStreams: false and waits for EOF).
@@ -203,8 +211,13 @@ func TestStreamHalfOpenWithoutCloseSendEndsWithDeadlineExceeded18768(t *testing.
 	}
 	// Deliberately omit stream.CloseSend().
 	err = stream.RecvMsg(&pb.PingResponse{})
-	if status.Code(err) != codes.DeadlineExceeded {
-		t.Fatalf("half-open RecvMsg error = %v (code %v), want codes.DeadlineExceeded (#18768)", err, status.Code(err))
+	elapsed := time.Since(start)
+	if status.Code(err) != codes.DeadlineExceeded ||
+		!strings.Contains(err.Error(), "did not receive its first request message") {
+		t.Fatalf("half-open RecvMsg error = %v (code %v), want codes.DeadlineExceeded from #18768 first-message window", err, status.Code(err))
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("half-open stream took %v to end with DeadlineExceeded (want well under 1s for 60ms window; must not rely on 5s client ctx)", elapsed)
 	}
 	if got := stub.entered.Load(); got != 0 {
 		t.Fatalf("handler entered %d times on half-open stream without CloseSend", got)
@@ -252,56 +265,34 @@ func TestStreamFirstMessageWithinWindowSurvivesPastTimeout18768(t *testing.T) {
 	waitZeroAtomic18768(t, "positive-control streamFirstMsgRecvActive", &s.streamFirstMsgRecvActive)
 }
 
-// blockingRecvStream18768 is a fake ServerStream whose RecvMsg blocks until
-// release is closed, letting a direct interceptor test observe mid-wait
-// revocation before the first-message window expires.
-type blockingRecvStream18768 struct {
-	grpc.ServerStream
-	ctx     context.Context
-	release chan struct{}
-	entered chan struct{}
-}
-
-func (b *blockingRecvStream18768) Context() context.Context { return b.ctx }
-
-func (b *blockingRecvStream18768) RecvMsg(any) error {
-	close(b.entered)
-	<-b.release
-	return context.Canceled
-}
-
-// TestStreamRevokedWhileWaitingForFirstMessageUnblocks18768 verifies that if
-// the #9051 watcher revokes a principal while RecvMsg is parked waiting for
-// the first message (before streamFirstMsgTimeout18768 expires), RecvMsg
-// unblocks promptly and surfaces codes.PermissionDenied.
+// TestStreamRevokedWhileWaitingForFirstMessageUnblocks18768 verifies over a
+// real bufconn HTTP/2 transport that if the #9051 watcher revokes a principal
+// while RecvMsg is parked waiting for the first message (before
+// streamFirstMsgTimeout18768 expires), RecvMsg unblocks promptly, returns
+// codes.PermissionDenied, never enters the handler, and exits BOTH the watcher
+// goroutine and the bounded-RecvMsg helper goroutine cleanly.
 func TestStreamRevokedWhileWaitingForFirstMessageUnblocks18768(t *testing.T) {
 	shortenStreamReauth9051(t)
 	// Keep the first-message window long so revocation must be what ends it.
 	shortenStreamFirstMsgTimeout18768(t, 5*time.Second)
 
-	s := streamServer17175(t, streamAuthzConfig17175)
-	ctx, cancel := context.WithCancel(ctxWithPeerUID(uidDiagAllow17175))
+	stub := &allStreamsStub18768{}
+	s, conn := bufconnStreamFixture18768(t, uidDiagAllow17175, stub)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	release := make(chan struct{})
-	defer close(release)
-	inRecv := make(chan struct{})
-	bs := &blockingRecvStream18768{ctx: ctx, release: release, entered: inRecv}
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, pb.BpfrxService_Ping_FullMethodName)
+	if err != nil {
+		t.Fatalf("NewStream: %v", err)
+	}
+	// Wait until the server is parked inside recvFirstBounded's helper goroutine.
+	waitAtomicEq18768(t, "streamFirstMsgRecvActive parked", &s.streamFirstMsgRecvActive, 1)
 
 	errc := make(chan error, 1)
 	go func() {
-		errc <- s.principalStreamInterceptor(nil, bs,
-			&grpc.StreamServerInfo{FullMethod: pb.BpfrxService_Ping_FullMethodName},
-			func(_ any, stream grpc.ServerStream) error {
-				return stream.RecvMsg(&pb.PingRequest{})
-			})
+		errc <- stream.RecvMsg(&pb.PingResponse{})
 	}()
-
-	select {
-	case <-inRecv:
-	case <-time.After(2 * time.Second):
-		t.Fatal("RecvMsg never started")
-	}
 
 	// Revoke allowuser's login class wholesale while RecvMsg is blocked
 	// (removing the user from login config causes the open-time coarse floor
@@ -311,6 +302,7 @@ system {
     host-name authz-18768;
 }
 `
+	start := time.Now()
 	if err := s.store.EnterConfigure(); err != nil {
 		t.Fatalf("EnterConfigure: %v", err)
 	}
@@ -324,13 +316,21 @@ system {
 
 	select {
 	case err := <-errc:
+		elapsed := time.Since(start)
 		if status.Code(err) != codes.PermissionDenied {
 			t.Fatalf("mid-wait revocation returned %v (code %v), want codes.PermissionDenied", err, status.Code(err))
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("mid-wait revocation took %v (want well under 1s, before the 5s first-message timeout)", elapsed)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("stream did not unblock promptly on mid-wait revocation before the 5s first-message timeout")
 	}
+	if got := stub.entered.Load(); got != 0 {
+		t.Fatalf("handler entered %d times on mid-wait revoked stream", got)
+	}
 	if got := s.streamWatchersActive.Load(); got != 0 {
 		t.Fatalf("streamWatchersActive = %d after revocation return", got)
 	}
+	waitZeroAtomic18768(t, "revoked-while-waiting streamFirstMsgRecvActive", &s.streamFirstMsgRecvActive)
 }

@@ -1293,11 +1293,20 @@ ha_planned_reply_verdict() {
 ha_planned_reply_note() {
 	local rg="$1" text="$2" kind
 	case "$text" in
+	*"Redundancy group $rg is no longer primary on this node"*)
+		# Match BEFORE the generic error arm (#19033): both the peer-owned OK
+		# reply and the ownerless codes.Unknown error ("no node reports it
+		# primary yet") mean the transfer did not run (the group left by
+		# election while the request ran; docs/ha-rg-move-correctness.md).
+		# Counted as fallbacks so ha_planned_reply_verdict VOIDs the run.
+		kind=fallback
+		PLANNED_REPLY_FALLBACK=$((PLANNED_REPLY_FALLBACK + 1))
+		;;
 	*"rpc error: code = "* | "error:"* | *"ownership of redundancy group $rg changed during the request"*)
-		# An error reply FIRST: the Aborted "ownership changed" text quotes
-		# the peer's reply, which can itself say "(transfer committed)", so a
-		# transfer-first match would count a move that did not happen as a
-		# transfer (#18559 review cycle 3).
+		# An error reply before "(transfer committed": the Aborted "ownership
+		# changed" text quotes the peer's reply, which can itself say
+		# "(transfer committed)", so a transfer-first match would count a move
+		# that did not happen as a transfer (#18559 review cycle 3).
 		kind=error
 		PLANNED_REPLY_OTHER=$((PLANNED_REPLY_OTHER + 1))
 		;;
@@ -1305,12 +1314,9 @@ ha_planned_reply_note() {
 		kind=transfer
 		PLANNED_REPLY_TRANSFER=$((PLANNED_REPLY_TRANSFER + 1))
 		;;
-	*"Manual failover triggered for redundancy group $rg ("* | \
-		*"Redundancy group $rg is no longer primary on this node"*)
-		# Both shapes did not run the transfer: a local-resign note, or the
-		# OK "no longer primary" reply (the group left by election while the
-		# request ran; docs/ha-rg-move-correctness.md). Counted as fallbacks,
-		# so ha_planned_reply_verdict VOIDs the run.
+	*"Manual failover triggered for redundancy group $rg ("*)
+		# Local-resign note (peer unreachable or dual-active): the transfer
+		# did not run, so ha_planned_reply_verdict VOIDs the run.
 		kind=fallback
 		PLANNED_REPLY_FALLBACK=$((PLANNED_REPLY_FALLBACK + 1))
 		;;
