@@ -569,6 +569,15 @@ fn publish_shared_session_inner(
         };
         let merged_close_class = entry.tcp_close_class;
         let previous = sessions.insert(entry.key.clone(), entry.clone());
+        // #19030: publishing a session into `shared_sessions` either installs
+        // a live worker's local authority (local create / promote / re-earn)
+        // or replaces the row with a non-re-earnable origin (`SyncImport` /
+        // TUN / seed). Clear any pending post-respawn unowned-authority mark
+        // under the same `shared_sessions` lock (single relaxed load in steady
+        // state when no unowned rows exist).
+        shared_owner_rg_indexes
+            .unowned_local_authority
+            .remove_under_shared_lock(&entry.key);
         let previous_owner_rg = previous
             .as_ref()
             .map(|existing| existing.metadata.owner_rg_id);
@@ -999,6 +1008,11 @@ pub(in crate::afxdp) fn remove_shared_session_if(
         return SharedRemoval::Declined;
     }
     let removed_entry = sessions.remove(key);
+    // #19030: a removed or absent shared row has no lingering unowned
+    // local-authority mark (single relaxed load no-op in steady state).
+    shared_owner_rg_indexes
+        .unowned_local_authority
+        .remove_under_shared_lock(key);
     if let Some(entry) = removed_entry.as_ref() {
         {
             let mut served_aliases =

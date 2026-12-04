@@ -152,6 +152,11 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
                 }
                 let previous = entry.clone();
                 entry.origin = SessionOrigin::SyncImport;
+                // #19030: demoted to peer-synced `SyncImport`, no longer a
+                // locally-owned unowned row.
+                shared_owner_rg_indexes
+                    .unowned_local_authority
+                    .remove_under_shared_lock(&key);
                 demoted_entries.push((previous, entry.clone()));
             }
         }
@@ -456,6 +461,7 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
         }
         let fanout_started = std::time::Instant::now();
         timings.forward_steering += fanout_started - steering_started;
+        let mut restored_shared_promote = false;
         for commands in worker_commands {
             // #1807: recover-and-push — `if let Ok` silently DROPPED the
             // activation-prewarm UpsertSynced for a poisoned worker queue.
@@ -470,14 +476,30 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
             };
             let mut pending = worker_queue::lock_recover(commands);
             // #19145: applied only while the shared map still holds it.
-            worker_queue::push_bounded(
+            if worker_queue::push_bounded(
                 &mut pending,
                 WorkerCommand::PrewarmSynced {
                     entry: replica,
                     shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
                     forward_guard: None,
                 },
-            );
+            ) && forward.origin == SessionOrigin::SharedPromote
+            {
+                restored_shared_promote = true;
+            }
+        }
+        // #19030: RG-activation prewarm restored `SharedPromote` authority onto
+        // live workers (fenced by #19063), so clear any post-respawn unowned
+        // mark for this forward key. Raw `ForwardFlow`/`LocalMiss` rows were
+        // fanned out as `WorkerLocalImport` replicas and stay unowned until a
+        // packet hit re-earns them.
+        if restored_shared_promote
+            && shared_owner_rg_indexes.unowned_local_authority.has_any()
+        {
+            let _sessions = lock_shared_recover(shared_sessions);
+            shared_owner_rg_indexes
+                .unowned_local_authority
+                .remove_under_shared_lock(&forward.key);
         }
         timings.forward_fanout += fanout_started.elapsed();
     }

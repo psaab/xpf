@@ -737,6 +737,21 @@ impl SessionOrigin {
         )
     }
 
+    /// #19030: returns true for durable locally-owned origins whose worker
+    /// authority is lost when workers respawn and replay them as
+    /// `WorkerLocalImport` (`ForwardFlow`, `ReverseFlow`, `LocalMiss`,
+    /// `SharedPromote`). Excludes peer-synced origins (which replay as
+    /// `SyncImport` and use the ordinary promotable-synced path), `TunOrigin`
+    /// (which survives replay as `TunOrigin` and never emits HA closes), and
+    /// transient local seeds (`MissingNeighborSeed`, `FabricPuntSeed`, which
+    /// must never be laundered into HA-exportable `SharedPromote`).
+    pub(crate) fn is_reearnable_local_authority(self) -> bool {
+        matches!(
+            self,
+            Self::ForwardFlow | Self::ReverseFlow | Self::LocalMiss | Self::SharedPromote
+        )
+    }
+
     pub(crate) fn worker_replica_origin(self) -> Self {
         // #10038 item 5: TUN provenance survives replication (a replica of a
         // TUN-origin entry is TUN-origin); anything else keeps the old map.

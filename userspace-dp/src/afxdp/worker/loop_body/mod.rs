@@ -92,6 +92,9 @@ mod superseded_close_ha_leg_19026_tests;
 #[cfg(test)]
 #[path = "restore_fence_19063_tests.rs"]
 mod restore_fence_19063_tests;
+#[cfg(test)]
+#[path = "respawn_authority_reearn_19030_tests.rs"]
+mod respawn_authority_reearn_19030_tests;
 
 #[cfg(test)]
 #[path = "rx_poll_epoch_19032_tests.rs"]

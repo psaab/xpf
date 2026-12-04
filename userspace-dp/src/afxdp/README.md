@@ -2986,6 +2986,42 @@ SESSION_CLOSE still run.
   its non-superseded twin, the other-scope flush, the exact-key gate, and the
   non-announcing replacement twins).
 
+## Post-respawn local-authority re-earn (#19030)
+
+After a worker teardown/respawn that preserves `shared_sessions`
+(`Coordinator::stop_inner(false)` + `replay_synced_sessions` /
+`replay_late_synced_sessions`), every preserved locally-owned row
+(`ForwardFlow`, `ReverseFlow`, `LocalMiss`, `SharedPromote`) is replayed to the
+fresh workers as a `WorkerLocalImport` replica (preserving translated-port
+reservations). Without an authority re-earn path, no worker holds local
+authority to emit expiry `Close`, HA delete, or RT_FLOW `SESSION_CLOSE`.
+
+- **Signal (`SharedSessionOwnerRgIndexes::unowned_local_authority`):** a
+  `shared_sessions`-synchronized set paired with a lock-free `AtomicUsize`
+  count (`types/session_index.rs`). Marked in `stop_inner(false)` and
+  `replay_synced_sessions`; cleared on `publish_shared_session`,
+  `remove_shared_session_if`, `demote_shared_owner_rgs`, `clear`, and
+  `prewarm_reverse_synced_sessions_for_owner_rgs` restoring `SharedPromote`.
+  In steady state (`count == 0`), `WorkerLocalImport` hits and shared-map
+  publishes/removals pay a single atomic load and zero mutexes.
+- **Re-earn path (`session_glue/promote.rs`, `session_glue/materialize.rs`):**
+  on a `WorkerLocalImport` hit (or pre-drain shared-hit materialize, or a
+  reverse hit's forward partner `F`), when this node forwards the session's RG
+  (`node_forwards_session_rg`, rejecting standby / expired-lease /
+  non-forwarding RGs even on fabric hits), the shared row is the same non-zero
+  incarnation with `SessionOrigin::is_reearnable_local_authority()`, and no
+  live worker holds authority, the worker atomically claims the key under the
+  `#18552` install permit + `shared_sessions` lock (`UnownedAuthorityClaim`),
+  promotes to `SharedPromote`, publishes, and replicates `WorkerLocalImport`
+  to siblings with no Close and no delete fan-out. Exactly one racing worker
+  wins; subsequent idle expiry closes the session once (1 HA Close, 1 RT_FLOW
+  `SESSION_CLOSE`, shared row removed, NAT reservation released).
+- **Scope / residual:** Design `(a')` in `#19030` covers packet-hit re-earn.
+  An idle preserved locally-owned session that receives zero packets after
+  respawn (and no RG-activation prewarm) remains as `WorkerLocalImport`
+  replicas until traffic hits it or its RG activates.
+- Cells: `worker/loop_body/respawn_authority_reearn_19030_tests.rs`.
+
 ## Hot-path constants
 
 - `RX_BATCH_SIZE = 64`
