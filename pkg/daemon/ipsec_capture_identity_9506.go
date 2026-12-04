@@ -121,7 +121,7 @@ func removeIpsecDivert9506(owner *xnft.IpsecDivertSpec) error {
 			LabelSchema:     owner.LabelSchema,
 		}
 	}
-	if remover, ok := inst.(ipsecIdentityRemover9506); ok {
+	if remover, ok := nftInstIpsecIdentityRemover(); ok {
 		return remover.RemoveIpsecDivertWithIdentity9506(request)
 	}
 	return inst.RemoveIpsecDivert()
@@ -136,11 +136,10 @@ func installIpsecQuarantine9506(spec xnft.IpsecDivertSpec) error {
 	if err != nil {
 		return err
 	}
-	inst := nftInst()
-	if guardInstaller, ok := inst.(ipsecCaptureQuarantineInstaller); ok {
+	if guardInstaller, ok := nftInstIpsecQuarantineInstaller(); ok {
 		return guardInstaller.InstallIpsecQuarantineGuard(stamped)
 	}
-	return inst.InstallIpsecDivert(stamped)
+	return nftInst().InstallIpsecDivert(stamped)
 }
 
 // installIpsecQuarantineForDaemon16618 is installIpsecQuarantine9506 with

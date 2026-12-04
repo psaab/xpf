@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -370,16 +371,24 @@ func (d *Daemon) ownsInputBarrier16458() bool {
 // no-brick); the release is attempted once per bootstrap entry and never
 // falls back to installing the guard.
 func (d *Daemon) removeUnownedBootInputBarrier16458() bool {
+	removed, _ := d.removeUnownedBootInputBarrier16458Status()
+	return removed
+}
+
+func (d *Daemon) removeUnownedBootInputBarrier16458Status() (bool, error) {
 	if d == nil || d.ownsInputBarrier16458() || nftInst() == nil {
-		return false
+		return false, nil
 	}
 	if err := nftInst().RemoveEarlyInputBarrier(); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return false, err
+		}
 		slog.Warn("failed to remove unowned boot input barrier; foreign-host services on non-lifeline NICs stay fenced until the barrier is removed",
 			"err", err)
-		return false
+		return false, err
 	}
 	slog.Info("removed boot input barrier on unowned host; existing host input posture preserved")
-	return true
+	return true, nil
 }
 
 // writeTransitForwardSysctls drives both transit knobs to on/off.

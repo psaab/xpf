@@ -718,6 +718,9 @@ type hostInboundConntrackFlushRequest struct {
 // earlier one. Retaining stale debt after a good flush would make the owner
 // re-drive a revocation whose target no longer exists.
 func (d *Daemon) noteHostInboundConntrackFlush(req hostInboundConntrackFlushRequest, ok bool) {
+	if hostAuthSeamStale14969() {
+		return
+	}
 	if ok {
 		d.hostInboundConntrackDebt.Store(nil)
 		return

@@ -187,6 +187,9 @@ func (d *Daemon) requireEarlyInputProtectionPreApply(cfg *config.Config) error {
 		if errors.Is(err, errHostAuthStaleOwner14969) {
 			return err
 		}
+		if staleErr := checkHostAuthSeam14969(); staleErr != nil {
+			return staleErr
+		}
 		err = tagNftInstallErr(err)
 		d.noteHostInboundApplyFailed(time.Now())
 		return fmt.Errorf("install early host-input guard before first handoff: %w", err)
@@ -228,10 +231,16 @@ func (d *Daemon) ensureEarlyInputBootstrapGuardErr() error {
 		if errors.Is(err, errHostAuthStaleOwner14969) {
 			return err
 		}
+		if staleErr := checkHostAuthSeam14969(); staleErr != nil {
+			return staleErr
+		}
 		d.earlyInputGuardSwapFailed.Store(true)
 		slog.Error("bootstrap cannot install lifeline-admitting input guard; global barrier retained — use the console if management is unreachable",
 			"lifelines", lifelines, "err", tagNftInstallErr(err))
 		return err
+	}
+	if staleErr := checkHostAuthSeam14969(); staleErr != nil {
+		return staleErr
 	}
 	d.earlyInputGuardSwapFailed.Store(false)
 	slog.Warn("bootstrap swapped the global input barrier for a lifeline-admitting guard; data-interface services stay closed until the first commit",
@@ -258,16 +267,27 @@ func (d *Daemon) rearmEarlyInputBootstrapGuard() error {
 		return err
 	}
 	if !d.ownsInputBarrier16458() {
+		if _, err := d.removeUnownedBootInputBarrier16458Status(); errors.Is(err, errHostAuthStaleOwner14969) {
+			return err
+		}
+		if err := checkHostAuthSeam14969(); err != nil {
+			return err
+		}
 		d.earlyInputHandoffDone.Store(false)
-		d.removeUnownedBootInputBarrier16458()
 		return nil
 	}
 	if err := d.ensureEarlyInputBootstrapGuardErr(); err != nil {
 		if errors.Is(err, errHostAuthStaleOwner14969) {
 			return err
 		}
+		if staleErr := checkHostAuthSeam14969(); staleErr != nil {
+			return staleErr
+		}
 		d.earlyInputHandoffDone.Store(false)
 		return errors.New("bootstrap lifeline input guard could not be installed")
+	}
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
 	}
 	d.earlyInputHandoffDone.Store(false)
 	return nil
@@ -472,7 +492,7 @@ func (d *Daemon) removeEarlyInputBarrierAtHandoff(cfg *config.Config, expectedTa
 		return nftInst().RemoveEarlyInputBarrier()
 	}
 	defer func() {
-		if refusal != nil && !errors.Is(refusal, errHostAuthStaleOwner14969) {
+		if refusal != nil && !errors.Is(refusal, errHostAuthStaleOwner14969) && !hostAuthSeamStale14969() {
 			d.noteEarlyInputHandoffRefused18746(refusal)
 		}
 	}()
@@ -659,10 +679,15 @@ func EarlyInputHandoffMarked() bool {
 // off" invariant after a restart. Best-effort; failures are silent (a stale
 // marker only makes the CLI conservative until the next handoff).
 func clearEarlyInputHandoffMarker() {
+	markerLockMu.Lock()
+	defer markerLockMu.Unlock()
 	if hostAuthSeamStale14969() {
 		return
 	}
-	releaseMarkerLock(&earlyInputHandoffLockFile)
+	if earlyInputHandoffLockFile != nil {
+		_ = earlyInputHandoffLockFile.Close()
+		earlyInputHandoffLockFile = nil
+	}
 	_ = os.Remove(EarlyInputHandoffMarkerPath)
 }
 
@@ -723,6 +748,8 @@ func writeMarkerLocked(path, content string, slot **os.File) error {
 		_ = (*slot).Close()
 		*slot = nil
 	}
+	_, statErr := os.Stat(path)
+	existed := !errors.Is(statErr, os.ErrNotExist)
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return err
@@ -745,6 +772,9 @@ func writeMarkerLocked(path, content string, slot **os.File) error {
 	}
 	if err := checkHostAuthSeam14969(); err != nil {
 		_ = f.Close()
+		if !existed {
+			_ = os.Remove(path)
+		}
 		return err
 	}
 	// Tighten pre-existing group/other bits (a 0644 file from before the

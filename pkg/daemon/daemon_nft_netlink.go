@@ -16,6 +16,7 @@ package daemon
 // are promoted here to production, unchanged, exactly as the PR-2 plan noted.
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -64,6 +65,9 @@ var nftUnavailableLogOnce sync.Once
 func tagNftInstallErr(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, errHostAuthStaleOwner14969) {
+		return err
 	}
 	if !nftSubsystemUnavailable(err) {
 		return err
