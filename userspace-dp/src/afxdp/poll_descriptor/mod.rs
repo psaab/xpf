@@ -1148,42 +1148,46 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 telemetry.counters.metadata_packets += 1;
             }
             let mut disposition = classify_metadata(meta, validation);
-            // #19059 (AHEAD at FIB-only bumps): on an AHEAD FIB mismatch in an
-            // ordinary native pass, check whether the coordinator published a
-            // validation-only FIB advance over the exact same
-            // `Arc<ForwardingState>` this worker already holds. Adopting it in
-            // place preserves #6592 (same forwarding Arc, zero table tear) and
-            // eliminates mid-tick/mid-batch AHEAD drops while staying strictly
-            // fail-closed on any forwarding-Arc rotation, config change,
-            // rollback, or spoofed ahead stamp.
-            if disposition == PacketDisposition::FibGenerationMismatch
-                && !pass.held_pass
-                && !is_injected
-                && !was_replay
-                && !parked_in_batch
-                && meta.fib_generation > validation.fib_generation
-                && let Some(eager) = eager_fib.as_mut()
-                && let Some(live) = crate::afxdp::try_adopt_validation_only_fib_advance(
-                    eager.forwarding,
-                    validation,
-                    eager.shared_runtime,
-                )
-            {
-                eager
-                    .prev_views
-                    .on_tick(validation, eager.forwarding, live, now_ns);
-                binding.seen_current_stamp = false;
-                for sibling in left.iter_mut().chain(right.iter_mut()) {
-                    sibling.seen_current_stamp = false;
+            if disposition != PacketDisposition::Valid {
+                // #19059 (AHEAD at FIB-only bumps): on an AHEAD FIB mismatch in an
+                // ordinary native pass, check whether the coordinator published a
+                // validation-only FIB advance over the exact same
+                // `Arc<ForwardingState>` this worker already holds. Adopting it in
+                // place preserves #6592 (same forwarding Arc, zero table tear) and
+                // eliminates mid-tick/mid-batch AHEAD drops while staying strictly
+                // fail-closed on any forwarding-Arc rotation, config change,
+                // rollback, or spoofed ahead stamp. Guarded behind
+                // `disposition != Valid` so the `Valid` hot path adds zero extra
+                // compares/branches.
+                if disposition == PacketDisposition::FibGenerationMismatch
+                    && !pass.held_pass
+                    && !is_injected
+                    && !was_replay
+                    && !parked_in_batch
+                    && meta.fib_generation > validation.fib_generation
+                    && let Some(eager) = eager_fib.as_mut()
+                    && let Some(live) = crate::afxdp::try_adopt_validation_only_fib_advance(
+                        eager.forwarding,
+                        validation,
+                        eager.shared_runtime,
+                    )
+                {
+                    eager
+                        .prev_views
+                        .on_tick(validation, eager.forwarding, live, now_ns);
+                    binding.seen_current_stamp = false;
+                    for sibling in left.iter_mut().chain(right.iter_mut()) {
+                        sibling.seen_current_stamp = false;
+                    }
+                    validation = live;
+                    *eager.validation = live;
+                    sessions.set_forwarding_revalidation_gen_with_neighbor(
+                        live.config_generation,
+                        live.fib_generation,
+                        live.neighbor_generation,
+                    );
+                    disposition = classify_metadata(meta, validation);
                 }
-                validation = live;
-                *eager.validation = live;
-                sessions.set_forwarding_revalidation_gen_with_neighbor(
-                    live.config_generation,
-                    live.fib_generation,
-                    live.neighbor_generation,
-                );
-                disposition = classify_metadata(meta, validation);
             }
             if disposition == PacketDisposition::Valid {
                 telemetry.counters.validated_packets += 1;

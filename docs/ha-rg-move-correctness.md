@@ -583,8 +583,9 @@ nodes):
   while the old-generation flow-cache entries are still intact, then the next
   batch processes the newer tail in FIFO order.
 
-Neither residual is a forwarding change: both are fail-closed drops of
-packets whose result the publish did not change.
+With `#19059`, only AHEAD drops at publishes that rotate the forwarding `Arc`
+(config/route rebuilds, kept strictly fail-closed under `#6592`) and
+multi-CPU RPS reorder windows on generic rings remain.
 
 Measured on loss on 2026-11-09, same session, against master cd9adfaca4.
 These numbers are for the first form of the fix: a held-pass re-check of each

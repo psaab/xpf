@@ -1426,58 +1426,156 @@ fn socket_create_passes_inhibit_prog_load_to_libxdp_9726() {
 /// back to the RX ring so `release()` advances only past the consumed prefix
 /// and `Drop` cancels the unread tail (including the unread descriptor) back
 /// onto the ring without leaking consumer slots, both at 0 and across u32 wrap.
+/// Covers index 0 (0 released, all 4 cancelled), mid-batch, last index N-1,
+/// multiple consecutive `unread_last()` + immediate `read()`, and `Drop`
+/// without an explicit `release()`.
 #[test]
 fn read_rx_unread_last_cancels_descriptor_back_to_ring_19059() {
     for origin in CURSOR_ORIGINS {
-        let mut rx = RingRx::new_for_test(-1, 8);
-        seed_cons_at(&mut rx.ring, origin);
-        rx.push_for_test(desc(0xA0));
-        rx.push_for_test(desc(0xA1));
-        rx.push_for_test(desc(0xA2));
-        rx.push_for_test(desc(0xA3));
-
+        // (a) Index 0: read 1 of 4, unread_last() -> read_count == 0,
+        // release() is a no-op, Drop cancels all 4.
         {
-            let mut r = rx.receive(4);
-            assert_eq!(r.read().expect("d0").addr, 0xA0);
-            assert_eq!(r.read().expect("d1").addr, 0xA1);
-            assert_eq!(r.read().expect("d2").addr, 0xA2);
-            r.unread_last();
-            r.release();
+            let mut rx = RingRx::new_for_test(-1, 8);
+            seed_cons_at(&mut rx.ring, origin);
+            for a in [0xA0, 0xA1, 0xA2, 0xA3] {
+                rx.push_for_test(desc(a));
+            }
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("d0").addr, 0xA0);
+                r.unread_last();
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin, "origin={origin} (a): 0 released");
+            assert_eq!(rx.ring.cached_cons, origin, "origin={origin} (a): all 4 cancelled");
+            assert_eq!(rx.available(), 4, "origin={origin} (a): all 4 remain available");
+            {
+                let mut r = rx.receive(4);
+                for expected in [0xA0, 0xA1, 0xA2, 0xA3] {
+                    assert_eq!(r.read().expect("re-read").addr, expected);
+                }
+                assert!(r.read().is_none());
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(4));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(4));
         }
 
-        assert_eq!(
-            unsafe { *rx.ring.consumer },
-            origin.wrapping_add(2),
-            "origin={origin}: consumer must advance only past the 2 consumed descriptors"
-        );
-        assert_eq!(
-            rx.ring.cached_cons,
-            origin.wrapping_add(2),
-            "origin={origin}: cached_cons must cancel back to consumer (zero leaked slots)"
-        );
-        assert_eq!(
-            rx.available(),
-            2,
-            "origin={origin}: unread descriptor + tail must remain available on the ring"
-        );
-
+        // (b) Mid-batch: read 3 of 4, unread_last(), release() + Drop -> 2 released, 2 cancelled.
         {
-            let mut r = rx.receive(4);
-            assert_eq!(r.read().expect("re-read d2").addr, 0xA2);
-            assert_eq!(r.read().expect("d3").addr, 0xA3);
-            assert!(r.read().is_none(), "origin={origin}: ring must now be empty");
-            r.release();
+            let mut rx = RingRx::new_for_test(-1, 8);
+            seed_cons_at(&mut rx.ring, origin);
+            for a in [0xA0, 0xA1, 0xA2, 0xA3] {
+                rx.push_for_test(desc(a));
+            }
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("d0").addr, 0xA0);
+                assert_eq!(r.read().expect("d1").addr, 0xA1);
+                assert_eq!(r.read().expect("d2").addr, 0xA2);
+                r.unread_last();
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(2));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(2));
+            assert_eq!(rx.available(), 2);
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("re-read d2").addr, 0xA2);
+                assert_eq!(r.read().expect("re-read d3").addr, 0xA3);
+                assert!(r.read().is_none());
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(4));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(4));
         }
 
-        assert_eq!(
-            unsafe { *rx.ring.consumer },
-            origin.wrapping_add(4),
-            "origin={origin}: all 4 descriptors consumed across the two batches"
-        );
-        assert_eq!(
-            rx.ring.cached_cons,
-            origin.wrapping_add(4),
-            "origin={origin}: cached_cons stays aligned with consumer"
-        );
+        // (c) Last index N-1: read 4 of 4, unread_last(), release() + Drop -> 3 released, 1 cancelled.
+        {
+            let mut rx = RingRx::new_for_test(-1, 8);
+            seed_cons_at(&mut rx.ring, origin);
+            for a in [0xA0, 0xA1, 0xA2, 0xA3] {
+                rx.push_for_test(desc(a));
+            }
+            {
+                let mut r = rx.receive(4);
+                for expected in [0xA0, 0xA1, 0xA2, 0xA3] {
+                    assert_eq!(r.read().expect("d").addr, expected);
+                }
+                r.unread_last();
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(3));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(3));
+            assert_eq!(rx.available(), 1);
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("re-read d3").addr, 0xA3);
+                assert!(r.read().is_none());
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(4));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(4));
+        }
+
+        // (d) Multiple consecutive unread_last() + immediate r.read() on same guard.
+        {
+            let mut rx = RingRx::new_for_test(-1, 8);
+            seed_cons_at(&mut rx.ring, origin);
+            for a in [0xA0, 0xA1, 0xA2, 0xA3] {
+                rx.push_for_test(desc(a));
+            }
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("d0").addr, 0xA0);
+                assert_eq!(r.read().expect("d1").addr, 0xA1);
+                assert_eq!(r.read().expect("d2").addr, 0xA2);
+                r.unread_last();
+                r.unread_last();
+                assert_eq!(r.read().expect("immediate re-read d1").addr, 0xA1);
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(2));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(2));
+            assert_eq!(rx.available(), 2);
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("re-read d2").addr, 0xA2);
+                assert_eq!(r.read().expect("re-read d3").addr, 0xA3);
+                assert!(r.read().is_none());
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(4));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(4));
+        }
+
+        // (e) unread_last() followed by Drop without calling release().
+        {
+            let mut rx = RingRx::new_for_test(-1, 8);
+            seed_cons_at(&mut rx.ring, origin);
+            for a in [0xA0, 0xA1, 0xA2, 0xA3] {
+                rx.push_for_test(desc(a));
+            }
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("d0").addr, 0xA0);
+                assert_eq!(r.read().expect("d1").addr, 0xA1);
+                assert_eq!(r.read().expect("d2").addr, 0xA2);
+                r.unread_last();
+                // Deliberately drop without calling r.release().
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(2));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(2));
+            assert_eq!(rx.available(), 2);
+            {
+                let mut r = rx.receive(4);
+                assert_eq!(r.read().expect("re-read d2").addr, 0xA2);
+                assert_eq!(r.read().expect("re-read d3").addr, 0xA3);
+                assert!(r.read().is_none());
+                r.release();
+            }
+            assert_eq!(unsafe { *rx.ring.consumer }, origin.wrapping_add(4));
+            assert_eq!(rx.ring.cached_cons, origin.wrapping_add(4));
+        }
     }
 }

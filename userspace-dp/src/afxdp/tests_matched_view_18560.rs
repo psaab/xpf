@@ -2448,6 +2448,36 @@ fn ahead_fib_only_bump_eagerly_adopts_mid_batch_without_drops_19059() {
         (7, 10),
         "flow cache entry must be re-seeded at (7, 10)"
     );
+    let stamp_old = crate::session::ForwardingGenerationStamp {
+        config_generation: 7,
+        fib_generation: 9,
+        neighbor_generation: 0,
+        valid: true,
+    };
+    let stamp_new = crate::session::ForwardingGenerationStamp {
+        config_generation: 7,
+        fib_generation: 10,
+        neighbor_generation: 0,
+        valid: true,
+    };
+    assert!(
+        fx.sessions.forwarding_resolution_is_stale(stamp_old),
+        "eager FIB adoption must advance SessionTable forwarding_revalidation_gen past (7, 9)"
+    );
+    assert!(
+        !fx.sessions.forwarding_resolution_is_stale(stamp_new),
+        "SessionTable forwarding_revalidation_gen must match adopted (7, 10)"
+    );
+    let live_forwarding_gen = fx
+        .sessions
+        .probe_with_origin(&cached.key)
+        .expect("established session must exist after adopted pass")
+        .0
+        .forwarding_generation;
+    assert_eq!(
+        live_forwarding_gen, stamp_new,
+        "re-resolved session row must be stamped with adopted (7, 10)"
+    );
 }
 
 /// #19059 (item 2 fail-closed — #6592): when the published `(7, 10)` view
@@ -2569,6 +2599,55 @@ fn ahead_config_bump_and_spoofed_fib_stamp_fail_closed_19059() {
         "spoofed ahead FIB stamp with no published advance must drop as AHEAD"
     );
     assert_eq!(worker_validation, STAMPED);
+
+    // Subcase (c): live publishes a genuine validation-only (7, 10) advance
+    // reusing `fwd`, while a packet arrives stamped even further ahead (7, 99).
+    // The worker adopts (7, 10) AND re-classifies the packet against (7, 10),
+    // which MUST still fail closed as an AHEAD drop (never force Valid).
+    let fib_next = ValidationState {
+        fib_generation: 10,
+        ..STAMPED
+    };
+    channel.publish_for_test(fib_next, Arc::clone(&fwd));
+    push_stamped_batch_19059(&mut fx, 8, &[(7, 99)]);
+    let batch_spoofed = run_batch_19059(
+        &mut fx,
+        &mut [],
+        &fwd,
+        worker_validation,
+        1,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+    assert_eq!(
+        worker_validation, fib_next,
+        "worker adopts the legitimately published validation-only (7, 10)"
+    );
+    assert_eq!(
+        prev_views.find(7, 9, NOW_NS),
+        Some(0),
+        "left view (7, 9) retained upon adoption"
+    );
+    assert_eq!(
+        batch_spoofed.validated_packets, 0,
+        "packet stamped (7, 99) must NOT validate against adopted (7, 10)"
+    );
+    assert!(
+        fx.binding.scratch.scratch_forwards.is_empty(),
+        "packet stamped (7, 99) must not forward after adopting (7, 10)"
+    );
+    assert_eq!(
+        fx.binding.live.generation_mismatch_ahead.load(Ordering::Relaxed),
+        4,
+        "re-classified (7, 99) packet must still drop as generation_mismatch_ahead"
+    );
 }
 
 /// #19059 (item 2): after eager validation-only FIB adoption mid-batch, any
@@ -2958,38 +3037,105 @@ fn straddling_batch_parked_old_then_ahead_fib_bump_drains_held_first_19059() {
     assert_eq!(fx.binding.scratch.scratch_forwards.len(), 2);
 }
 
-/// #19059: pin the production wiring of both the straddling-batch unread guard
-/// and eager validation-only FIB adoption across `poll_descriptor`, `lifecycle`,
-/// and `worker/loop_body`.
+/// #19059: behavioral pin for the `#11075/#12074` route-change alarm across
+/// mid-tick eager FIB adoption. `worker_loop` keeps `last_alarmed_fib_generation`
+/// separate from `validation.fib_generation` so a mid-tick eager adoption
+/// (`9 -> 10`) still fires `should_alarm_route_change` once on the next tick
+/// (zero suppression and zero double-emission).
 #[test]
-fn wiring_19059_eager_fib_and_unread_guard_present() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/afxdp");
-    let descriptor =
-        std::fs::read_to_string(root.join("poll_descriptor/mod.rs")).expect("read descriptor");
-    assert_eq!(
-        descriptor.matches("received.unread_last();").count(),
-        1,
-        "poll_descriptor must unread the first post-park current/ahead-FIB descriptor"
+fn route_change_alarm_fires_once_after_mid_tick_eager_fib_adoption_19059() {
+    let mut last_alarmed_fib_generation: u32 = 9;
+    let mut last_alarm_ns: u64 = 0;
+
+    // Mid-tick eager adoption moved `validation.fib_generation` 9 -> 10,
+    // leaving `last_alarmed_fib_generation` at 9. Comparing against
+    // `validation.fib_generation` (10 -> 10) would have suppressed the alarm:
+    assert!(
+        !super::poll_descriptor::should_alarm_route_change(10, 10, 4, last_alarm_ns, NOW_NS),
+        "premise: comparing already-adopted fib_generation suppresses the alarm"
     );
-    assert_eq!(
-        descriptor
-            .matches("try_adopt_validation_only_fib_advance(")
-            .count(),
-        1,
-        "poll_descriptor must call try_adopt_validation_only_fib_advance on AHEAD FIB mismatch"
+    // Comparing against `last_alarmed_fib_generation` (9 -> 10) fires once:
+    assert!(
+        super::poll_descriptor::should_alarm_route_change(
+            last_alarmed_fib_generation,
+            10,
+            4,
+            last_alarm_ns,
+            NOW_NS,
+        ),
+        "next tick must still emit the #11075/#12074 alarm after mid-tick eager adoption"
     );
-    let lifecycle =
-        std::fs::read_to_string(root.join("worker/lifecycle.rs")).expect("read lifecycle");
-    assert_eq!(
-        lifecycle.matches("EagerFibAdoption {").count(),
-        1,
-        "poll_binding must wire EagerFibAdoption on ordinary passes"
+    last_alarm_ns = NOW_NS;
+    last_alarmed_fib_generation = 10;
+
+    // Subsequent tick at steady 10 -> 10 does not double-emit.
+    assert!(
+        !super::poll_descriptor::should_alarm_route_change(
+            last_alarmed_fib_generation,
+            10,
+            4,
+            last_alarm_ns,
+            NOW_NS + 1_000_000_000,
+        ),
+        "steady generation must not double-emit"
     );
-    let loop_body =
-        std::fs::read_to_string(root.join("worker/loop_body/mod.rs")).expect("read loop_body");
-    assert_eq!(
-        loop_body.matches("last_alarmed_fib_generation").count(),
-        4,
-        "worker_loop must track last_alarmed_fib_generation across eager FIB adoption"
+    // A second bump inside the rate-limit window is rate-limited; once the
+    // cooldown elapses, a new advance fires again.
+    assert!(
+        !super::poll_descriptor::should_alarm_route_change(
+            last_alarmed_fib_generation,
+            11,
+            4,
+            last_alarm_ns,
+            NOW_NS + 1_000_000_000,
+        ),
+        "cooldown rate-limit remains intact"
     );
+    assert!(
+        super::poll_descriptor::should_alarm_route_change(
+            last_alarmed_fib_generation,
+            11,
+            4,
+            last_alarm_ns,
+            NOW_NS + 60_000_000_000,
+        ),
+        "subsequent FIB advance fires again after cooldown"
+    );
+}
+
+/// #19059: behavioral pin for `BatchShape` across the straddling-batch
+/// park-and-unread -> held-pass -> unread-tail multi-batch progression so
+/// `poll_binding` drains both halves without prematurely ending the poll.
+#[test]
+fn batch_shape_drives_held_pass_then_unread_tail_without_sleeping_19059() {
+    // Pass 1 (ordinary): 6 descriptors on RX ring, view_held empty.
+    let s1 = BatchShape::for_binding(0, 6);
+    assert!(!s1.held_pass);
+    assert_eq!(s1.available, 6);
+    assert!(s1.take_injected);
+    assert!(s1.loop_continues(), "ordinary batch with RX work continues");
+
+    // Pass 1 parked 3 older descriptors and unread 3 newer descriptors.
+    // Pass 2 (held): view_held=3, ring still has 3 unread descriptors.
+    let s2 = BatchShape::for_binding(3, 3);
+    assert!(s2.held_pass, "non-empty view_held must run a held pass first");
+    assert_eq!(s2.available, 0, "held pass must not read RX descriptors");
+    assert!(!s2.take_injected, "held pass must not take injected packets");
+    assert!(
+        s2.loop_continues(),
+        "held pass must continue the poll loop so the unread tail drains next"
+    );
+
+    // Pass 2 drained view_held; Pass 3 (ordinary) reads the 3 unread descriptors.
+    let s3 = BatchShape::for_binding(0, 3);
+    assert!(!s3.held_pass);
+    assert_eq!(s3.available, 3);
+    assert!(s3.take_injected);
+    assert!(s3.loop_continues());
+
+    // Pass 4 (idle): both empty -> poll loop terminates cleanly.
+    let s4 = BatchShape::for_binding(0, 0);
+    assert!(!s4.held_pass);
+    assert_eq!(s4.available, 0);
+    assert!(!s4.loop_continues());
 }

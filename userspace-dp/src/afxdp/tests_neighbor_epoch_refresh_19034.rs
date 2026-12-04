@@ -929,9 +929,15 @@ fn stale_same_mac_refresh_preserves_monitor_learned_newer_mac_19059() {
     );
 
     // Stale routes-only refresh sampled before the neighbor changed (still MAC_A).
+    let before_stale = epoch(&coordinator);
     coordinator
         .refresh_runtime_snapshot(&snap(Some(MAC_A), 2))
         .expect("stale routes-only refresh");
+    assert_eq!(
+        epoch(&coordinator),
+        before_stale,
+        "a stale same-MAC refresh must not advance the shard epoch"
+    );
     assert_eq!(
         coordinator.dynamic_neighbors_ref().get(&key()).map(|e| e.mac),
         Some(MAC_B),
