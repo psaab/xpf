@@ -510,6 +510,9 @@ impl EventFrame {
     /// name-hash zone IDs > 255 round-trip. #9752 adds a length-gated
     /// purge-retirement marker after the routing domain. #11070 appends the
     /// ingress ifindex/VLAN pair after that marker, preserving its legacy offset.
+    /// #19045 appends the 8-byte LE `session_id` after the ingress pair so
+    /// streamed closes carry exact incarnation identity for fallback fencing
+    /// and scoped deletes (older Go decoders length-skip the trailing 8 bytes).
     pub(crate) fn encode_session_close(
         seq: u64,
         key: &SessionKey,
@@ -542,6 +545,33 @@ impl EventFrame {
         purge_retirement: bool,
         ingress_ifindex: u32,
         ingress_vlan_id: u16,
+    ) -> Self {
+        Self::encode_session_close_with_identity(
+            seq,
+            key,
+            owner_rg_id,
+            close_flags,
+            ingress_zone_id,
+            egress_zone_id,
+            purge_retirement,
+            ingress_ifindex,
+            ingress_vlan_id,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_session_close_with_identity(
+        seq: u64,
+        key: &SessionKey,
+        owner_rg_id: i32,
+        close_flags: u8,
+        ingress_zone_id: u16,
+        egress_zone_id: u16,
+        purge_retirement: bool,
+        ingress_ifindex: u32,
+        ingress_vlan_id: u16,
+        session_id: u64,
     ) -> Self {
         let mut buf = [0u8; EVENT_FRAME_CAPACITY];
         let mut pos = FRAME_HEADER_SIZE;
@@ -622,6 +652,12 @@ impl EventFrame {
         pos += 4;
         buf[pos..pos + 2].copy_from_slice(&ingress_vlan_id.to_le_bytes());
         pos += 2;
+
+        // #19045: trailing session_id (u64 LE), length-gated after the #11070
+        // ingress identity so streamed Closes carry the closed incarnation's ID
+        // (older Go decoders length-skip these 8 bytes).
+        buf[pos..pos + 8].copy_from_slice(&session_id.to_le_bytes());
+        pos += 8;
 
         let payload_len = (pos - FRAME_HEADER_SIZE) as u32;
         write_header(&mut buf, payload_len, MSG_SESSION_CLOSE, seq);

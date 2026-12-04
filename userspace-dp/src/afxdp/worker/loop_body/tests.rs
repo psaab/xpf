@@ -5370,6 +5370,10 @@ mod expiry_resync_lossless_wait_18780_tests {
             it.incremental_waits, 1,
             "#19045: once the single iteration deadline expires, incremental must fail and wedge once"
         );
+        assert_eq!(
+            it.bulk_waits, 1,
+            "#19045: bulk LossResync must observe the already-expired iteration deadline and fail once without waiting a second budget"
+        );
         assert!(
             sessions.delta_loss_pending(),
             "#19045: losslessness preserved — hitting the iteration deadline keeps resync owed"

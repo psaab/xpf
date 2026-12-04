@@ -136,7 +136,7 @@ fn specimen_session_close_v4() -> EventFrame {
         routing_domain: 88,
         ..golden_key_v4()
     };
-    EventFrame::encode_session_close_with_ingress(
+    EventFrame::encode_session_close_with_identity(
         171_310_2,
         &key,
         40_001,
@@ -146,6 +146,7 @@ fn specimen_session_close_v4() -> EventFrame {
         true,
         424_243,
         2346,
+        0x1904_5000_0000_0004,
     )
 }
 
@@ -160,7 +161,7 @@ fn specimen_session_close_v6() -> EventFrame {
         discriminator: TunnelDiscriminator::Unkeyed,
         routing_domain: 89,
     };
-    EventFrame::encode_session_close_with_ingress(
+    EventFrame::encode_session_close_with_identity(
         171_310_3,
         &key,
         -7,
@@ -170,6 +171,7 @@ fn specimen_session_close_v6() -> EventFrame {
         false,
         70_001,
         4094,
+        0x1904_5000_0000_0006,
     )
 }
 

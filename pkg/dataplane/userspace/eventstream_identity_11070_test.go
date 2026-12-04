@@ -147,3 +147,44 @@ func TestDecodeSessionCloseCarriesIngressIdentity11070(t *testing.T) {
 		t.Fatalf("legacy close decode: ok=%v delta=%+v", ok, got)
 	}
 }
+
+func TestDecodeSessionCloseCarriesSessionID19045(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		af         byte
+		legacyLen  int
+		wantID     uint64
+		markerOff  int
+		ingressOff int
+	}{
+		{"v4", 4, 42, 0x0001000000001904, 35, 36},
+		{"v6", 6, 66, 0x0002000000001905, 59, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := make([]byte, tc.legacyLen+8)
+			payload[0] = tc.af
+			payload[tc.markerOff] = 1
+			binary.LittleEndian.PutUint32(payload[tc.ingressOff:tc.ingressOff+4], 4242)
+			binary.LittleEndian.PutUint16(payload[tc.ingressOff+4:tc.ingressOff+6], 51)
+			binary.LittleEndian.PutUint64(payload[tc.legacyLen:tc.legacyLen+8], tc.wantID)
+
+			got, ok := decodeSessionCloseEvent(payload)
+			if !ok {
+				t.Fatal("decodeSessionCloseEvent rejected full frame with session_id")
+			}
+			if got.RTFlowSessionID != tc.wantID || got.IngressIfindex != 4242 || got.IngressVLANID != 51 || !got.PurgeRetirement {
+				t.Fatalf("full close decode: got=%+v want sessionID=%#x", got, tc.wantID)
+			}
+
+			// Shorter legacy frame (without trailing 8-byte session_id) must
+			// remain decodable with RTFlowSessionID == 0.
+			legacy, ok := decodeSessionCloseEvent(payload[:tc.legacyLen])
+			if !ok {
+				t.Fatal("decodeSessionCloseEvent rejected legacy frame without session_id")
+			}
+			if legacy.RTFlowSessionID != 0 || legacy.IngressIfindex != 4242 || legacy.IngressVLANID != 51 || !legacy.PurgeRetirement {
+				t.Fatalf("legacy close decode: got=%+v want sessionID=0", legacy)
+			}
+		})
+	}
+}

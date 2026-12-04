@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/dataplane"
@@ -55,8 +57,10 @@ func (s *orderingSessionStore19045) DeleteWithCompanionsV6(key dataplane.Session
 // Item 1 (Codex F2 / R7 R3; #16627 class): an unsequenced (StreamSeq == 0)
 // fallback Open/Update drained while the event stream is connected must NEVER
 // overtake a newer streamed Close and resurrect the closed session on the peer,
-// even when the original Open never reached the stream and the binary Close
-// carried RTFlowSessionID == 0.
+// even when the original Open never reached the stream and a legacy binary Close
+// carried RTFlowSessionID == 0. Also verifies stale seq-0 Updates (older ID or
+// ID 0) and stale seq-0 Closes cannot clobber or delete a live successor S2,
+// and that an admitted seq-0 Close on !found fences a trailing seq-0 Open.
 func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -78,8 +82,7 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 			staleUpdate := staleOpen
 			staleUpdate.Event = "update"
 
-			// Step 2: S1 closes on the event stream (binary SessionClose carries
-			// RTFlowSessionID == 0 and a monotonic StreamSeq > 0).
+			// Step 2: S1 closes on the event stream (testing legacy id=0 close).
 			streamClose := tc.base()
 			streamClose.Event = "close"
 			streamClose.RTFlowSessionID = 0
@@ -151,7 +154,7 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 			}
 		})
 
-		t.Run(tc.name+"/successor_survives_stale_seq0_open_and_close", func(t *testing.T) {
+		t.Run(tc.name+"/successor_survives_stale_seq0_open_update_and_close", func(t *testing.T) {
 			d, ss, _ := resyncFixture9767(t)
 			cfg := d.store.ActiveConfig()
 
@@ -162,7 +165,7 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 			open1.StreamSeq = 1
 			close1 := tc.base()
 			close1.Event = "close"
-			close1.RTFlowSessionID = 0
+			close1.RTFlowSessionID = 101
 			close1.StreamSeq = 2
 			open2 := tc.base()
 			open2.RTFlowSessionID = 202
@@ -190,10 +193,18 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 				t.Fatalf("apply stream sequence: %v", err)
 			}
 
-			// Fallback buffer carries stale S1 open + stale S1 close (both StreamSeq=0),
+			// Fallback buffer carries stale S1 open, stale S1 update (id=101),
+			// unknown-ID update (id=0), and stale S1 close (all StreamSeq=0),
 			// plus a genuine S2 update (same id=202, TCPCloseClass=1, StreamSeq=0).
 			staleOpen1 := open1
 			staleOpen1.StreamSeq = 0
+			staleUpdate1 := open1
+			staleUpdate1.Event = "update"
+			staleUpdate1.StreamSeq = 0
+			staleUpdateZero := open1
+			staleUpdateZero.Event = "update"
+			staleUpdateZero.RTFlowSessionID = 0
+			staleUpdateZero.StreamSeq = 0
 			staleClose1 := open1
 			staleClose1.Event = "close"
 			staleClose1.StreamSeq = 0
@@ -203,14 +214,14 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 			liveUpdate2.StreamSeq = 0
 
 			drainer := &discardDrainer16627{
-				batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen1, staleClose1, liveUpdate2}},
+				batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen1, staleUpdate1, staleUpdateZero, staleClose1, liveUpdate2}},
 			}
 			discarded, err := d.discardUserspaceSessionDeltasLocked(drainer, cfg, 3)
 			if err != nil {
 				t.Fatalf("connected discard drain: %v", err)
 			}
-			if discarded != 2 {
-				t.Fatalf("#19045: discarded = %d, want 2 (stale S1 open + stale S1 close)", discarded)
+			if discarded != 4 {
+				t.Fatalf("#19045: discarded = %d, want 4 (stale S1 open + stale S1 update + id-0 update + stale S1 close)", discarded)
 			}
 			if _, err := ss.ApplyQueuedMessagesForTesting(receiver); err != nil {
 				t.Fatalf("apply fallback batch: %v", err)
@@ -224,7 +235,7 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 					t.Fatal("#19045: stale seq-0 Close of S1 deleted live successor S2 (v6)")
 				}
 				if got.FibIfindex != 13 {
-					t.Fatalf("#19045: stale seq-0 Open of S1 overwrote S2: fib=%d want 13 (v6)", got.FibIfindex)
+					t.Fatalf("#19045: stale seq-0 Open/Update of S1 overwrote S2: fib=%d want 13 (v6)", got.FibIfindex)
 				}
 			} else {
 				k2, _, _ := userspaceSessionFromDeltaV4(open2, zoneIDs)
@@ -233,7 +244,7 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 					t.Fatal("#19045: stale seq-0 Close of S1 deleted live successor S2 (v4)")
 				}
 				if got.FibIfindex != 13 {
-					t.Fatalf("#19045: stale seq-0 Open of S1 overwrote S2: fib=%d want 13 (v4)", got.FibIfindex)
+					t.Fatalf("#19045: stale seq-0 Open/Update of S1 overwrote S2: fib=%d want 13 (v4)", got.FibIfindex)
 				}
 			}
 
@@ -267,13 +278,43 @@ func TestFallbackSeq0OpenCannotResurrectNewerStreamedClose_19045(t *testing.T) {
 				}
 			}
 		})
+
+		t.Run(tc.name+"/admitted_seq0_close_on_miss_fences_trailing_seq0_open", func(t *testing.T) {
+			d, ss, _ := resyncFixture9767(t)
+			cfg := d.store.ActiveConfig()
+
+			// Neither Open nor Close reached the stream; cross-binding fallback
+			// FIFO delivers Close(S1, seq=0) ahead of Open(S1, seq=0).
+			close1 := tc.base()
+			close1.Event = "close"
+			close1.RTFlowSessionID = 777
+			close1.StreamSeq = 0
+			open1 := tc.base()
+			open1.RTFlowSessionID = 777
+			open1.StreamSeq = 0
+
+			drainer := &discardDrainer16627{
+				batches: [][]dpuserspace.SessionDeltaInfo{{close1, open1}},
+			}
+			discarded, err := d.discardUserspaceSessionDeltasLocked(drainer, cfg, 0)
+			if err != nil {
+				t.Fatalf("connected discard drain (cross-binding seq-0 close->open): %v", err)
+			}
+			if discarded != 1 {
+				t.Fatalf("#19045: discarded = %d, want 1 (admitted seq-0 Close on !found must fence trailing seq-0 Open)", discarded)
+			}
+			types := queuedTypes9767(ss)
+			if len(types) != 1 || (types[0] != "delete_v4" && types[0] != "delete_v6") {
+				t.Fatalf("#19045: queued = %v, want only the delete", types)
+			}
+		})
 	}
 }
 
 // TestFallbackSeq0FenceRespectsRoutingDomainAndDiscriminator_19045 ensures the
 // streamed-event fallback fence isolates distinct VRFs (routing domains) and
-// GRE tunnel discriminators while keeping unstated-domain legacy closes
-// fail-closed.
+// GRE tunnel discriminators while ordering unstated-domain closes against
+// explicit-VRF opens by stream sequence in both directions (IPv4 and IPv6).
 func TestFallbackSeq0FenceRespectsRoutingDomainAndDiscriminator_19045(t *testing.T) {
 	d, ss, _ := resyncFixture9767(t)
 	cfg := d.store.ActiveConfig()
@@ -337,29 +378,107 @@ func TestFallbackSeq0FenceRespectsRoutingDomainAndDiscriminator_19045(t *testing
 	}
 	queuedTypes9767(ss)
 
-	// Unstated-domain (wire 0) streamed Close conservatively fences named VRF.
-	closeUnstated := transitOpen9767()
-	closeUnstated.SrcPort = 43002
-	closeUnstated.Event = "close"
-	closeUnstated.RoutingDomain = 0
-	closeUnstated.StreamSeq = 7
-	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, closeUnstated) {
-		t.Fatal("setup: close unstated domain failed")
-	}
-	queuedTypes9767(ss)
+	// Unstated-domain Close vs explicit-VRF Open in BOTH directions (v4 and v6):
+	//  (a) older explicit-VRF Open (seq=10) + newer unstated Close (seq=11):
+	//      newer unstated Close must override the older explicit-VRF Open so
+	//      a seq-0 Update for the old VRF session is fenced (connected + disconnected).
+	//  (b) older unstated Close (seq=12) + newer explicit-VRF Open (seq=13):
+	//      newer explicit-VRF Open must win over the older unstated Close so
+	//      a live seq-0 Update for the new VRF session is admitted.
+	for _, fam := range []struct {
+		name string
+		base func() dpuserspace.SessionDeltaInfo
+	}{
+		{"v4", transitOpen9767},
+		{"v6", transitOpenV6_9767},
+	} {
+		t.Run(fam.name+"/unstated_close_vs_explicit_vrf_open_ordering", func(t *testing.T) {
+			dFam, ssFam, _ := resyncFixture9767(t)
+			cfgFam := dFam.store.ActiveConfig()
 
-	openNamed := transitOpen9767()
-	openNamed.SrcPort = 43002
-	openNamed.RoutingDomain = 100004
-	drainer3 := &discardDrainer16627{
-		batches: [][]dpuserspace.SessionDeltaInfo{{openNamed}},
-	}
-	discarded3, err := d.discardUserspaceSessionDeltasLocked(drainer3, cfg, 7)
-	if err != nil {
-		t.Fatalf("discard drain (unstated): %v", err)
-	}
-	if discarded3 != 1 {
-		t.Fatalf("#19045 unstated close: discarded = %d, want 1", discarded3)
+			// (a) Explicit VRF Open at seq=10, then newer unstated Close at seq=11.
+			oldVrfOpen := fam.base()
+			oldVrfOpen.SrcPort = 43101
+			oldVrfOpen.RoutingDomain = 100004
+			oldVrfOpen.RTFlowSessionID = 401
+			oldVrfOpen.StreamSeq = 10
+			newerUnstatedClose := fam.base()
+			newerUnstatedClose.SrcPort = 43101
+			newerUnstatedClose.Event = "close"
+			newerUnstatedClose.RoutingDomain = 0
+			newerUnstatedClose.RTFlowSessionID = 401
+			newerUnstatedClose.StreamSeq = 11
+
+			if !dFam.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, oldVrfOpen) {
+				t.Fatal("setup: oldVrfOpen failed")
+			}
+			if !dFam.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, newerUnstatedClose) {
+				t.Fatal("setup: newerUnstatedClose failed")
+			}
+			queuedTypes9767(ssFam)
+
+			staleVrfUpdate := oldVrfOpen
+			staleVrfUpdate.Event = "update"
+			staleVrfUpdate.StreamSeq = 0
+			staleVrfOpen := oldVrfOpen
+			staleVrfOpen.StreamSeq = 0
+
+			// Connected drain must fence BOTH stale update and stale open.
+			discA, err := dFam.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
+				batches: [][]dpuserspace.SessionDeltaInfo{{staleVrfUpdate, staleVrfOpen}},
+			}, cfgFam, 11)
+			if err != nil {
+				t.Fatalf("connected drain (a): %v", err)
+			}
+			if discA != 2 {
+				t.Fatalf("#19045 (%s): newer unstated Close must override older VRF Open; discarded=%d want 2", fam.name, discA)
+			}
+
+			// Disconnected drain must also fence stale VRF Open/Update via checkUnstatedClose=true.
+			queuedA, err := dFam.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
+				batches: [][]dpuserspace.SessionDeltaInfo{{staleVrfOpen, staleVrfUpdate}},
+			}, cfgFam)
+			if err != nil {
+				t.Fatalf("disconnected drain (a): %v", err)
+			}
+			if queuedA != 0 {
+				t.Fatalf("#19045 (%s): disconnected drain must honor newer unstated Close; queued=%d want 0", fam.name, queuedA)
+			}
+
+			// (b) Older unstated Close at seq=12, then newer explicit VRF Open at seq=13.
+			olderUnstatedClose := fam.base()
+			olderUnstatedClose.SrcPort = 43102
+			olderUnstatedClose.Event = "close"
+			olderUnstatedClose.RoutingDomain = 0
+			olderUnstatedClose.RTFlowSessionID = 501
+			olderUnstatedClose.StreamSeq = 12
+			newerVrfOpen := fam.base()
+			newerVrfOpen.SrcPort = 43102
+			newerVrfOpen.RoutingDomain = 100005
+			newerVrfOpen.RTFlowSessionID = 502
+			newerVrfOpen.StreamSeq = 13
+
+			if !dFam.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, olderUnstatedClose) {
+				t.Fatal("setup: olderUnstatedClose failed")
+			}
+			if !dFam.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, newerVrfOpen) {
+				t.Fatal("setup: newerVrfOpen failed")
+			}
+			queuedTypes9767(ssFam)
+
+			liveVrfUpdate := newerVrfOpen
+			liveVrfUpdate.Event = "update"
+			liveVrfUpdate.StreamSeq = 0
+			discB, err := dFam.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
+				batches: [][]dpuserspace.SessionDeltaInfo{{liveVrfUpdate}},
+			}, cfgFam, 13)
+			if err != nil {
+				t.Fatalf("connected drain (b): %v", err)
+			}
+			if discB != 0 {
+				t.Fatalf("#19045 (%s): newer VRF Open (seq=13) must win over older unstated Close (seq=12); discarded=%d want 0", fam.name, discB)
+			}
+		})
 	}
 
 	// Distinct GRE tunnel discriminators sharing one 5-tuple fence independently.
@@ -396,59 +515,391 @@ func TestFallbackSeq0FenceRespectsRoutingDomainAndDiscriminator_19045(t *testing
 }
 
 // TestDisconnectedFallbackFenceBlocksExactClosedIncarnationAllowsSuccessor_19045
-// verifies that after a stream disconnect, a stale seq-0 Open for the exact
-// closed incarnation is still blocked while a genuinely new post-disconnect
-// incarnation (different RTFlowSessionID) is admitted.
+// verifies all disconnected-drain fencing invariants:
+//   - exact closed incarnation blocked (including duplicate id-0 close preserving ID);
+//   - missed-Open + streamed-Close (both carrying session_id and legacy id=0) +
+//     disconnect NEVER resurrects dead S1;
+//   - live streamed successor S2 (id=202) + disconnect rejects stale S1
+//     Open/Update/Close (id=101) and id-0 Update without clobbering S2, while
+//     admitting live S2 Update/Close and a post-close S3 Open;
+//   - StreamSeq <= lastStreamSeq discarded while StreamSeq > lastStreamSeq admitted;
+//   - admitted seq-0 Close on !found fences a trailing seq-0 Open.
 func TestDisconnectedFallbackFenceBlocksExactClosedIncarnationAllowsSuccessor_19045(t *testing.T) {
+	t.Run("exact_closed_incarnation_and_duplicate_id0_close_preserves_id", func(t *testing.T) {
+		d, ss, _ := resyncFixture9767(t)
+		cfg := d.store.ActiveConfig()
+
+		open1 := transitOpen9767()
+		open1.RTFlowSessionID = 501
+		open1.StreamSeq = 1
+		close1 := transitOpen9767()
+		close1.Event = "close"
+		close1.RTFlowSessionID = 0 // legacy binary close preserves open1's sessionID=501
+		close1.StreamSeq = 2
+		dupClose1 := close1
+		dupClose1.StreamSeq = 3 // duplicate id-0 binary close must NOT wipe sessionID to 0
+
+		if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, open1) ||
+			!d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, close1) ||
+			!d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, dupClose1) {
+			t.Fatal("setup: stream steps failed")
+		}
+		queuedTypes9767(ss)
+
+		staleOpen1 := open1
+		staleOpen1.StreamSeq = 0
+		alreadyApplied := open1
+		alreadyApplied.SrcPort = 45001
+		alreadyApplied.RTFlowSessionID = 600
+		alreadyApplied.StreamSeq = 3 // <= lastStreamSeq(3) -> must be discarded
+		newerSequenced := open1
+		newerSequenced.SrcPort = 45002
+		newerSequenced.RTFlowSessionID = 601
+		newerSequenced.StreamSeq = 4 // > lastStreamSeq(3) -> must be admitted
+		newOpen2 := open1
+		newOpen2.RTFlowSessionID = 502
+		newOpen2.EgressIfindex = 13
+		newOpen2.TXIfindex = 13
+		newOpen2.StreamSeq = 0
+
+		drainer := &fakeUserspaceDeltaDrainer{
+			batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen1, alreadyApplied, newerSequenced, newOpen2}},
+		}
+		queued, err := d.drainUserspaceSessionDeltasLocked(drainer, cfg)
+		if err != nil {
+			t.Fatalf("disconnected drain: %v", err)
+		}
+		if queued != 2 {
+			t.Fatalf("#19045 disconnected drain: queued = %d, want 2 (newerSequenced seq=4 + newOpen2 id=502)", queued)
+		}
+
+		receiverStore := newOrderingSessionStore19045()
+		receiver := cluster.NewSessionSync("127.0.0.1:0", "127.0.0.1:1", nil)
+		receiver.SetRuntimeDomains(receiverStore, nil)
+		if _, err := ss.ApplyQueuedMessagesForTesting(receiver); err != nil {
+			t.Fatalf("apply disconnected drain: %v", err)
+		}
+		zoneIDs := buildZoneIDs(cfg)
+		k2, _, _ := userspaceSessionFromDeltaV4(newOpen2, zoneIDs)
+		got, ok := receiverStore.v4[k2]
+		if !ok || got.FibIfindex != 13 {
+			t.Fatalf("#19045 disconnected drain: receiver got ok=%v fib=%d, want ok=true fib=13", ok, got.FibIfindex)
+		}
+		kApplied, _, _ := userspaceSessionFromDeltaV4(alreadyApplied, zoneIDs)
+		if _, present := receiverStore.v4[kApplied]; present {
+			t.Fatal("#19045 disconnected drain: StreamSeq <= lastStreamSeq must be discarded")
+		}
+		kNewerSeq, _, _ := userspaceSessionFromDeltaV4(newerSequenced, zoneIDs)
+		if _, present := receiverStore.v4[kNewerSeq]; !present {
+			t.Fatal("#19045 disconnected drain: StreamSeq > lastStreamSeq must be admitted")
+		}
+	})
+
+	t.Run("missed_open_streamed_close_then_disconnect_never_resurrects", func(t *testing.T) {
+		for _, closeID := range []uint64{101, 0} {
+			d, ss, _ := resyncFixture9767(t)
+			cfg := d.store.ActiveConfig()
+
+			// Open(S1, id=101) missed the connected stream (only seq-0 in FIFO).
+			// Close(S1) streamed with either session_id=101 (new helper) or 0 (legacy helper).
+			streamClose := transitOpen9767()
+			streamClose.Event = "close"
+			streamClose.RTFlowSessionID = closeID
+			streamClose.StreamSeq = 10
+			if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, streamClose) {
+				t.Fatal("setup: streamed close failed")
+			}
+			queuedTypes9767(ss)
+
+			// Stream disconnects before the 5s connected drain runs.
+			staleOpen1 := transitOpen9767()
+			staleOpen1.RTFlowSessionID = 101
+			staleOpen1.StreamSeq = 0
+			staleUpdate1 := staleOpen1
+			staleUpdate1.Event = "update"
+
+			queued, err := d.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
+				batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen1, staleUpdate1}},
+			}, cfg)
+			if err != nil {
+				t.Fatalf("disconnected drain (closeID=%d): %v", closeID, err)
+			}
+			if queued != 0 {
+				t.Fatalf("#19045 P0 (closeID=%d): disconnected drain resurrected dead S1 (queued=%d want 0)", closeID, queued)
+			}
+		}
+	})
+
+	t.Run("live_successor_S2_survives_stale_S1_open_update_close_after_disconnect", func(t *testing.T) {
+		d, ss, _ := resyncFixture9767(t)
+		cfg := d.store.ActiveConfig()
+
+		open2 := transitOpen9767()
+		open2.RTFlowSessionID = 202
+		open2.EgressIfindex = 13
+		open2.TXIfindex = 13
+		open2.StreamSeq = 5
+		if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, open2) {
+			t.Fatal("setup: streamed S2 open failed")
+		}
+
+		receiverStore := newOrderingSessionStore19045()
+		receiver := cluster.NewSessionSync("127.0.0.1:0", "127.0.0.1:1", nil)
+		receiver.SetRuntimeDomains(receiverStore, nil)
+		if _, err := ss.ApplyQueuedMessagesForTesting(receiver); err != nil {
+			t.Fatalf("apply S2 open: %v", err)
+		}
+
+		// Stream disconnects while stale S1 (id=101, seq=0) Open/Update/Close
+		// and id-0 Update sit in the fallback FIFO.
+		staleOpen1 := transitOpen9767()
+		staleOpen1.RTFlowSessionID = 101
+		staleOpen1.EgressIfindex = 12
+		staleOpen1.TXIfindex = 12
+		staleOpen1.StreamSeq = 0
+		staleUpdate1 := staleOpen1
+		staleUpdate1.Event = "update"
+		staleUpdateZero := staleUpdate1
+		staleUpdateZero.RTFlowSessionID = 0
+		staleClose1 := staleOpen1
+		staleClose1.Event = "close"
+
+		queued, err := d.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
+			batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen1, staleUpdate1, staleUpdateZero, staleClose1}},
+		}, cfg)
+		if err != nil {
+			t.Fatalf("disconnected drain (stale S1 vs live S2): %v", err)
+		}
+		if queued != 0 {
+			t.Fatalf("#19045 P0: stale S1 deltas must all be discarded against live S2 (queued=%d want 0)", queued)
+		}
+		if _, err := ss.ApplyQueuedMessagesForTesting(receiver); err != nil {
+			t.Fatalf("apply stale S1 batch: %v", err)
+		}
+		k, _, _ := userspaceSessionFromDeltaV4(open2, buildZoneIDs(cfg))
+		if got, ok := receiverStore.v4[k]; !ok || got.FibIfindex != 13 {
+			t.Fatalf("#19045 P0: live S2 clobbered or deleted after disconnect: ok=%v fib=%d want true/13", ok, got.FibIfindex)
+		}
+
+		// Genuine post-disconnect Update(S2), Close(S2), and new Open(S3, id=303)
+		// must all be admitted in order.
+		liveUpdate2 := open2
+		liveUpdate2.Event = "update"
+		liveUpdate2.StreamSeq = 0
+		liveClose2 := open2
+		liveClose2.Event = "close"
+		liveClose2.StreamSeq = 0
+		newOpen3 := open2
+		newOpen3.RTFlowSessionID = 303
+		newOpen3.EgressIfindex = 14
+		newOpen3.TXIfindex = 14
+		newOpen3.StreamSeq = 0
+
+		queued2, err := d.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
+			batches: [][]dpuserspace.SessionDeltaInfo{{liveUpdate2, liveClose2, newOpen3}},
+		}, cfg)
+		if err != nil {
+			t.Fatalf("disconnected drain (live S2->S3): %v", err)
+		}
+		if queued2 != 3 {
+			t.Fatalf("#19045: genuine post-disconnect S2 update/close + S3 open queued=%d want 3", queued2)
+		}
+		if _, err := ss.ApplyQueuedMessagesForTesting(receiver); err != nil {
+			t.Fatalf("apply S2->S3 batch: %v", err)
+		}
+		if got, ok := receiverStore.v4[k]; !ok || got.FibIfindex != 14 {
+			t.Fatalf("#19045: S3 not installed after post-disconnect S2 close: ok=%v fib=%d want true/14", ok, got.FibIfindex)
+		}
+	})
+
+	t.Run("disconnected_admitted_seq0_close_on_miss_fences_trailing_seq0_open", func(t *testing.T) {
+		d, ss, _ := resyncFixture9767(t)
+		cfg := d.store.ActiveConfig()
+
+		close1 := transitOpen9767()
+		close1.Event = "close"
+		close1.RTFlowSessionID = 888
+		close1.StreamSeq = 0
+		open1 := transitOpen9767()
+		open1.RTFlowSessionID = 888
+		open1.StreamSeq = 0
+
+		queued, err := d.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
+			batches: [][]dpuserspace.SessionDeltaInfo{{close1, open1}},
+		}, cfg)
+		if err != nil {
+			t.Fatalf("disconnected drain (cross-binding seq-0 close->open): %v", err)
+		}
+		if queued != 1 {
+			t.Fatalf("#19045: queued = %d, want 1 (close admitted, trailing stale open fenced)", queued)
+		}
+		if types := queuedTypes9767(ss); len(types) != 1 || types[0] != "delete_v4" {
+			t.Fatalf("#19045: queued types = %v, want [delete_v4]", types)
+		}
+	})
+}
+
+// TestFallbackFenceStreamBindAndRespawnRewind_19045 verifies #19045 P1:
+//   - re-wiring callbacks onto the SAME *EventStream (day-2 cluster-comms
+//     restart) preserves the fence so stale seq-0 fallback Opens remain blocked;
+//   - wiring a brand-new *EventStream (rollback/re-arm) resets the fence;
+//   - a helper respawn reconnecting to the SAME *EventStream restarts wire
+//     sequences at 1 (< lastStreamSeq), which resets the fence and admits
+//     post-restart deltas cleanly.
+func TestFallbackFenceStreamBindAndRespawnRewind_19045(t *testing.T) {
 	d, ss, _ := resyncFixture9767(t)
 	cfg := d.store.ActiveConfig()
+	tmp := t.TempDir()
+	es1 := dpuserspace.NewEventStream(filepath.Join(tmp, "es1.sock"))
+	es2 := dpuserspace.NewEventStream(filepath.Join(tmp, "es2.sock"))
 
-	open1 := transitOpen9767()
-	open1.RTFlowSessionID = 501
-	open1.StreamSeq = 1
-	close1 := transitOpen9767()
-	close1.Event = "close"
-	close1.RTFlowSessionID = 0 // binary close preserves open1's sessionID=501 in the fence
-	close1.StreamSeq = 2
-	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, open1) {
-		t.Fatal("setup: open1 failed")
-	}
-	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, close1) {
-		t.Fatal("setup: close1 failed")
+	// Initial bind onto es1 + streamed Close at seq=10.
+	d.installEventStreamCallbacks(es1)
+	closedDelta := transitOpen9767()
+	closedDelta.Event = "close"
+	closedDelta.RTFlowSessionID = 101
+	closedDelta.StreamSeq = 10
+	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, closedDelta) {
+		t.Fatal("setup: close on es1 failed")
 	}
 	queuedTypes9767(ss)
 
-	// Stream disconnects; fallback drain pops stale open1 (id=501, seq=0) and
-	// new post-disconnect successor open2 (id=502, seq=0).
-	staleOpen1 := open1
-	staleOpen1.StreamSeq = 0
-	newOpen2 := open1
-	newOpen2.RTFlowSessionID = 502
-	newOpen2.EgressIfindex = 13
-	newOpen2.TXIfindex = 13
-	newOpen2.StreamSeq = 0
-	drainer := &fakeUserspaceDeltaDrainer{
-		batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen1, newOpen2}},
-	}
-	queued, err := d.drainUserspaceSessionDeltasLocked(drainer, cfg)
+	// Re-install callbacks onto the SAME es1 (cluster-comms restart): fence must stay intact.
+	d.installEventStreamCallbacks(es1)
+	staleOpen := transitOpen9767()
+	staleOpen.RTFlowSessionID = 101
+	staleOpen.StreamSeq = 0
+	disc, err := d.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
+		batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen}},
+	}, cfg, 10)
 	if err != nil {
-		t.Fatalf("disconnected drain: %v", err)
+		t.Fatalf("drain after same-stream rewire: %v", err)
 	}
-	if queued != 1 {
-		t.Fatalf("#19045 disconnected drain: queued = %d, want 1 (only new incarnation id=502)", queued)
+	if disc != 1 {
+		t.Fatalf("#19045 P1: same-*EventStream re-wire must preserve fence (discarded=%d want 1)", disc)
 	}
 
-	receiverStore := newOrderingSessionStore19045()
-	receiver := cluster.NewSessionSync("127.0.0.1:0", "127.0.0.1:1", nil)
-	receiver.SetRuntimeDomains(receiverStore, nil)
-	if _, err := ss.ApplyQueuedMessagesForTesting(receiver); err != nil {
-		t.Fatalf("apply disconnected drain: %v", err)
+	// Helper respawn on the SAME *EventStream: wire sequence rewinds 10 -> 1.
+	respawnOpen := transitOpen9767()
+	respawnOpen.SrcPort = 46001
+	respawnOpen.RTFlowSessionID = 1
+	respawnOpen.StreamSeq = 1
+	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, respawnOpen) {
+		t.Fatal("setup: post-respawn open seq=1 failed")
 	}
-	k, _, _ := userspaceSessionFromDeltaV4(newOpen2, buildZoneIDs(cfg))
-	got, ok := receiverStore.v4[k]
-	if !ok || got.FibIfindex != 13 {
-		t.Fatalf("#19045 disconnected drain: receiver got ok=%v fib=%d, want ok=true fib=13", ok, got.FibIfindex)
+	queuedTypes9767(ss)
+
+	// After sequence rewind, old helper's high watermark (10) is cleared, so a
+	// post-respawn disconnected drain carrying seq=2 is NOT discarded as <= 10,
+	// and old helper's closed key (port 39906) is no longer fenced.
+	postRespawnSeq2 := transitOpen9767()
+	postRespawnSeq2.SrcPort = 46002
+	postRespawnSeq2.RTFlowSessionID = 2
+	postRespawnSeq2.StreamSeq = 2
+	queued, err := d.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
+		batches: [][]dpuserspace.SessionDeltaInfo{{postRespawnSeq2, staleOpen}},
+	}, cfg)
+	if err != nil {
+		t.Fatalf("drain after helper respawn rewind: %v", err)
 	}
+	if queued != 2 {
+		t.Fatalf("#19045 P1: helper respawn sequence rewind (10->1) must reset fence (queued=%d want 2)", queued)
+	}
+	queuedTypes9767(ss)
+
+	// Record a fresh Close on es1 at seq=5, then replace es1 with a NEW es2:
+	// fence must reset.
+	closeAgain := transitOpen9767()
+	closeAgain.Event = "close"
+	closeAgain.RTFlowSessionID = 55
+	closeAgain.StreamSeq = 5
+	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, closeAgain) {
+		t.Fatal("setup: closeAgain failed")
+	}
+	queuedTypes9767(ss)
+
+	d.installEventStreamCallbacks(es2)
+	freshOpen := transitOpen9767()
+	freshOpen.RTFlowSessionID = 55
+	freshOpen.StreamSeq = 0
+	disc2, err := d.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
+		batches: [][]dpuserspace.SessionDeltaInfo{{freshOpen}},
+	}, cfg, 0)
+	if err != nil {
+		t.Fatalf("drain after new-stream replace: %v", err)
+	}
+	if disc2 != 0 {
+		t.Fatalf("#19045 P1: replacing *EventStream must reset fence (discarded=%d want 0)", disc2)
+	}
+}
+
+// TestFallbackFenceFullResyncRecordsOnlyAdmittedAndCompleted_19045 verifies
+// #19045 P1: FullResync must NOT record filtered-out deltas (local_delivery,
+// non-primary RG) and must NOT record ANY delta when sink.missed > 0, while
+// recording admitted+enqueued deltas on a completed FullResync.
+func TestFallbackFenceFullResyncRecordsOnlyAdmittedAndCompleted_19045(t *testing.T) {
+	t.Run("failed_full_resync_records_nothing", func(t *testing.T) {
+		live := transitOpen9767()
+		live.RTFlowSessionID = 901
+		d, ss, _ := resyncFixture9767(t, live)
+		d.fullResyncInstallWaitForTest = 5 * time.Millisecond
+		cfg := d.store.ActiveConfig()
+
+		// Fill the send queue so QueueSessionV4Paced times out (sink.missed > 0).
+		ss.FillSendQueueForTesting()
+		if _, err := d.queueUserspaceSessionDeltasComplete(buildZoneIDs(cfg), []dpuserspace.SessionDeltaInfo{live}, 5*time.Millisecond); err == nil {
+			t.Fatal("setup: expected queueUserspaceSessionDeltasComplete to fail on full queue")
+		}
+		if got := d.userspaceStreamFallbackFence.len(); got != 0 {
+			t.Fatalf("#19045 P1: failed FullResync (sink.missed > 0) must not pollute fence (len=%d want 0)", got)
+		}
+
+		// Streaming form must also record nothing when sink.missed > 0.
+		if d.handleEventStreamFullResync() {
+			t.Fatal("setup: expected handleEventStreamFullResync to fail on full queue")
+		}
+		if got := d.userspaceStreamFallbackFence.len(); got != 0 {
+			t.Fatalf("#19045 P1: failed streaming FullResync must not pollute fence (len=%d want 0)", got)
+		}
+	})
+
+	t.Run("completed_full_resync_records_only_admitted_deltas", func(t *testing.T) {
+		admitted := transitOpen9767()
+		admitted.SrcPort = 47001
+		admitted.RTFlowSessionID = 902
+
+		localDelivery := transitOpen9767()
+		localDelivery.SrcPort = 47002
+		localDelivery.Disposition = "local_delivery"
+		localDelivery.RTFlowSessionID = 903
+
+		nonPrimaryRG := transitOpen9767()
+		nonPrimaryRG.SrcPort = 47003
+		nonPrimaryRG.OwnerRGID = 2 // fixture owns only RG 0 and RG 1
+		nonPrimaryRG.RTFlowSessionID = 904
+
+		d, ss, _ := resyncFixture9767(t, admitted, localDelivery, nonPrimaryRG)
+		if !d.handleEventStreamFullResync() {
+			t.Fatal("setup: completed FullResync returned false")
+		}
+		queuedTypes9767(ss)
+
+		if got := d.userspaceStreamFallbackFence.len(); got != 1 {
+			t.Fatalf("#19045 P1: FullResync fence len = %d, want 1 (only admitted delta; local_delivery and non-primary RG excluded)", got)
+		}
+
+		// Admitted delta is fenced against stale seq-0 Open; filtered-out deltas
+		// are NOT in the fence.
+		if !d.userspaceStreamFallbackFence.shouldDiscardConnectedFallback(admitted) {
+			t.Fatal("#19045 P1: admitted FullResync delta must be recorded in fence")
+		}
+		if d.userspaceStreamFallbackFence.shouldDiscardConnectedFallback(localDelivery) {
+			t.Fatal("#19045 P1: filtered local_delivery delta must not be in fence")
+		}
+		if d.userspaceStreamFallbackFence.shouldDiscardConnectedFallback(nonPrimaryRG) {
+			t.Fatal("#19045 P1: filtered non-primary RG delta must not be in fence")
+		}
+	})
 }
 
 func TestFallbackFenceBoundedFIFOEviction_19045(t *testing.T) {
@@ -464,15 +915,42 @@ func TestFallbackFenceBoundedFIFOEviction_19045(t *testing.T) {
 	if got := f.len(); got != 4 {
 		t.Fatalf("#19045 fence len = %d, want 4 (bounded FIFO cap)", got)
 	}
-	// Oldest (port 44000) was evicted; newest (port 44009) is still fenced.
-	old := transitOpen9767()
-	old.SrcPort = 44000
-	if f.shouldDiscardConnectedFallback(old) {
-		t.Fatal("#19045 FIFO eviction: oldest evicted key should no longer be fenced")
+	// Exact boundary: 44000..44005 evicted, 44006..44009 retained.
+	for _, port := range []uint16{44000, 44005} {
+		evicted := transitOpen9767()
+		evicted.SrcPort = port
+		if f.shouldDiscardConnectedFallback(evicted) {
+			t.Fatalf("#19045 FIFO eviction boundary: port %d should have been evicted", port)
+		}
 	}
-	newest := transitOpen9767()
-	newest.SrcPort = 44009
-	if !f.shouldDiscardConnectedFallback(newest) {
-		t.Fatal("#19045 FIFO eviction: newest key must remain fenced")
+	for _, port := range []uint16{44006, 44009} {
+		kept := transitOpen9767()
+		kept.SrcPort = port
+		if !f.shouldDiscardConnectedFallback(kept) {
+			t.Fatalf("#19045 FIFO eviction boundary: port %d must remain fenced", port)
+		}
+	}
+
+	// MoveToBack refresh on re-record: re-recording 44006 moves it to the back
+	// so inserting 44010 evicts 44007 (not 44006).
+	refresh := transitOpen9767()
+	refresh.SrcPort = 44006
+	refresh.Event = "close"
+	f.recordDelta(refresh, 11)
+
+	extra := transitOpen9767()
+	extra.SrcPort = 44010
+	extra.Event = "close"
+	f.recordDelta(extra, 12)
+
+	evicted44007 := transitOpen9767()
+	evicted44007.SrcPort = 44007
+	if f.shouldDiscardConnectedFallback(evicted44007) {
+		t.Fatal("#19045 FIFO MoveToBack: 44007 should be evicted after 44006 was refreshed")
+	}
+	kept44006 := transitOpen9767()
+	kept44006.SrcPort = 44006
+	if !f.shouldDiscardConnectedFallback(kept44006) {
+		t.Fatal("#19045 FIFO MoveToBack: refreshed 44006 must remain fenced")
 	}
 }

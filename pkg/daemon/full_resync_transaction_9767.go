@@ -160,11 +160,11 @@ func (d *Daemon) queueUserspaceSessionDeltasComplete(
 	}
 	sink := &pacedQueueDeltaSink{ss: ss, wait: installWait}
 	n := d.walkUserspaceSessionDeltas(ss, zoneIDs, deltas, sink)
-	d.recordFullResyncDeltasFenceLocked(deltas)
 	if sink.missed > 0 {
 		return n - sink.missed, fmt.Errorf("%d of %d session installs did not reach the session-sync send queue",
 			sink.missed, sink.installs)
 	}
+	d.recordFullResyncFenceRecordsLocked(sink.admitted)
 	return n, nil
 }
 
@@ -197,6 +197,7 @@ func (d *Daemon) queueUserspaceSessionDeltasCompleteStream(
 		return sink.installs - sink.missed, fmt.Errorf("%d of %d session installs did not reach the session-sync send queue",
 			sink.missed, sink.installs)
 	}
+	d.recordFullResyncFenceRecordsLocked(sink.admitted)
 	return sink.installs - sink.missed, nil
 }
 
@@ -220,6 +221,5 @@ func (d *Daemon) walkPageIntoPacedSink(sink *pacedQueueDeltaSink, zoneIDs map[st
 		return errUserspaceDeltaSchemaWithheld
 	}
 	d.walkUserspaceSessionDeltas(ss, zoneIDs, deltas, sink)
-	d.recordFullResyncDeltasFenceLocked(deltas)
 	return nil
 }

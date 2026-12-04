@@ -2062,6 +2062,14 @@ func decodeSessionCloseEvent(payload []byte) (SessionDeltaInfo, bool) {
 		d.IngressVLANID = binary.LittleEndian.Uint16(payload[off+4 : off+6])
 		off += 6
 	}
+	// #19045: trailing session_id (u64 LE), length-gated after the #11070
+	// ingress identity so streamed closes carry the exact incarnation ID for
+	// fallback fencing and scoped deletes while shorter legacy close frames
+	// decode with RTFlowSessionID = 0.
+	if len(payload) >= off+8 {
+		d.RTFlowSessionID = binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+	}
 
 	return d, true
 }

@@ -879,7 +879,7 @@ impl EventStreamWorkerHandle {
                 delta.counters.fwd_packets,
                 delta.counters.rev_packets,
             ),
-            SessionDeltaKind::Close => EventFrame::encode_session_close_with_ingress(
+            SessionDeltaKind::Close => EventFrame::encode_session_close_with_identity(
                 seq,
                 &delta.key,
                 delta.metadata.owner_rg_id,
@@ -889,6 +889,7 @@ impl EventStreamWorkerHandle {
                 delta.purge_retirement,
                 delta.metadata.ingress_ifindex,
                 delta.metadata.ingress_vlan_id,
+                delta.session_id,
             ),
         }
     }

@@ -1494,13 +1494,13 @@ fn session_open_update_rule_id_len_sweep_never_panics_14621() {
 
 #[test]
 fn test_encode_session_close_carries_ingress_after_legacy_marker11070() {
-    for (key, want_af, want_len) in [(test_key_v4(), 4u8, 42usize), (test_key_v6(), 6u8, 66usize)] {
+    for (key, want_af, want_len) in [(test_key_v4(), 4u8, 50usize), (test_key_v6(), 6u8, 74usize)] {
         let frame =
             EventFrame::encode_session_close_with_ingress(7, &key, 1, 0, 300, 1000, true, 4242, 51);
         let payload = &frame.data[FRAME_HEADER_SIZE..frame.len as usize];
         assert_eq!(payload[0], want_af);
         assert_eq!(payload.len(), want_len);
-        let marker = payload.len() - 7;
+        let marker = payload.len() - 15;
         assert_eq!(
             payload[marker], 1,
             "the purge marker must retain its legacy position before the new identity"
@@ -1512,6 +1512,25 @@ fn test_encode_session_close_carries_ingress_after_legacy_marker11070() {
         assert_eq!(
             u16::from_le_bytes(payload[marker + 5..marker + 7].try_into().unwrap()),
             51
+        );
+    }
+}
+
+#[test]
+fn session_close_frames_carry_session_id_19045() {
+    for (key, want_af, want_len, want_id) in [
+        (test_key_v4(), 4u8, 50usize, 0x0001_0000_0000_1904u64),
+        (test_key_v6(), 6u8, 74usize, 0x0002_0000_0000_1905u64),
+    ] {
+        let frame = EventFrame::encode_session_close_with_identity(
+            9, &key, 1, 0, 300, 1000, true, 4242, 51, want_id,
+        );
+        let payload = &frame.data[FRAME_HEADER_SIZE..frame.len as usize];
+        assert_eq!(payload[0], want_af);
+        assert_eq!(payload.len(), want_len);
+        assert_eq!(
+            u64::from_le_bytes(payload[payload.len() - 8..].try_into().unwrap()),
+            want_id
         );
     }
 }
@@ -1827,7 +1846,7 @@ fn session_close_frames_carry_the_routing_domain_7239() {
     let mut key = keyed_gre_key_7188(200);
     key.routing_domain = 100_007;
     let frame = EventFrame::encode_session_close(7, &key, 1, 0, 300, 1000, false);
-    let end = frame.len as usize - 7; // discount the legacy marker and appended ingress identity
+    let end = frame.len as usize - 15; // discount legacy marker, ingress identity, and #19045 session_id
     assert_eq!(
         u32::from_le_bytes(frame.data[end - 4..end].try_into().unwrap()),
         100_007,
@@ -1843,7 +1862,7 @@ fn session_close_frames_carry_the_routing_domain_7239() {
 fn session_close_frames_carry_the_tunnel_discriminator_7188() {
     let frame =
         EventFrame::encode_session_close(7, &keyed_gre_key_7188(200), 1, 0, 300, 1000, false);
-    let end = frame.len as usize - 7; // discount the legacy marker and appended ingress identity
+    let end = frame.len as usize - 15; // discount legacy marker, ingress identity, and #19045 session_id
     assert_eq!(
         u64::from_le_bytes(frame.data[end - 12..end - 4].try_into().unwrap()),
         crate::session::TunnelDiscriminator::Keyed(200).to_wire()
@@ -2157,20 +2176,20 @@ fn session_close_frame_carries_the_purge_retirement_marker_9752() {
     for (retire, want) in [(true, 1u8), (false, 0u8)] {
         let frame = EventFrame::encode_session_close(7, &test_key_v4(), 1, 0, 300, 1000, retire);
         let payload = &frame.data[FRAME_HEADER_SIZE..frame.len as usize];
-        assert_eq!(payload[payload.len() - 7], want);
+        assert_eq!(payload[payload.len() - 15], want);
     }
 }
 
 /// IPv6 preserves the same close trailer order: legacy purge marker followed
-/// by the new ingress identity.
+/// by the ingress identity and #19045 session_id.
 #[test]
 fn session_close_frame_carries_the_purge_retirement_marker_v6_10068() {
     for (retire, want) in [(true, 1u8), (false, 0u8)] {
         let frame = EventFrame::encode_session_close(7, &test_key_v6(), 1, 0, 300, 1000, retire);
         let payload = &frame.data[FRAME_HEADER_SIZE..frame.len as usize];
         assert_eq!(payload[0], 6, "a v6 close must carry wire AF 6");
-        assert_eq!(payload.len(), 66);
-        assert_eq!(payload[payload.len() - 7], want);
+        assert_eq!(payload.len(), 74);
+        assert_eq!(payload[payload.len() - 15], want);
     }
 }
 

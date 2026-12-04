@@ -335,9 +335,10 @@ func (d *Daemon) watchUserspaceEventStreamCallbacks(ctx context.Context) {
 // callback-not-ready queue instead of reaching session sync. The fallback
 // loop now re-installs whenever it observes a different stream instance.
 func (d *Daemon) installEventStreamCallbacks(es *dpuserspace.EventStream) {
-	// #19045: a brand-new EventStream instance starts a fresh sequence space,
-	// so reset the per-key streamed-event fallback fence before wiring callbacks.
-	d.resetUserspaceStreamFallbackFence()
+	// #19045: preserve the fallback fence when re-installing callbacks onto the
+	// same *EventStream (day-2 cluster-comms restart), and reset it when a
+	// brand-new *EventStream instance replaces the previous stream.
+	d.bindUserspaceStreamFallbackFence(es)
 	es.SetOnEvent(func(eventType uint8, seq uint64, delta dpuserspace.SessionDeltaInfo) bool {
 		// #16627: stamp the wire sequence onto the delta so the queued
 		// copy and any fallback copy share one identity; the connected
@@ -878,6 +879,11 @@ type pacedQueueDeltaSink struct {
 	// install is queued.
 	gateChecked    bool
 	schemaWithheld bool
+	// #19045: deltas that passed walkUserspaceSessionDeltas filtering AND
+	// were actually enqueued into SessionSync. Recorded into
+	// userspaceStreamFallbackFence only once the FullResync succeeds
+	// (sink.missed == 0).
+	admitted []streamFallbackFenceRecord
 }
 
 // installWait is the next install's wait: none once an install has timed out.
@@ -1001,6 +1007,7 @@ func (d *Daemon) walkUserspaceSessionDeltas(
 	deltas []dpuserspace.SessionDeltaInfo,
 	sink userspaceDeltaSink,
 ) int {
+	ps, _ := sink.(*pacedQueueDeltaSink)
 	n := 0
 	for _, delta := range deltas {
 		switch strings.ToLower(delta.Event) {
@@ -1021,7 +1028,21 @@ func (d *Daemon) walkUserspaceSessionDeltas(
 				if !d.shouldSyncUserspaceDelta(ss, delta, val.IngressZone) {
 					continue
 				}
+				missedBefore := 0
+				if ps != nil {
+					missedBefore = ps.missed
+				}
 				sink.openV4(key, val)
+				if ps != nil && ps.missed == missedBefore {
+					ps.admitted = append(ps.admitted, streamFallbackFenceRecord{
+						keyV4: streamFallbackFenceKeyV4{
+							key:           key,
+							domain:        normalizeFallbackFenceDomain(delta.RoutingDomain),
+							discriminator: delta.TunnelDiscriminator,
+						},
+						sessionID: delta.RTFlowSessionID,
+					})
+				}
 				// #16742: a peer-synced open queued for the peer is
 				// also the promoted node's only open signal (no
 				// SESSION_CREATE, #15126); register it for flow
@@ -1043,7 +1064,22 @@ func (d *Daemon) walkUserspaceSessionDeltas(
 				if !ok || !d.shouldSyncUserspaceDelta(ss, delta, val.IngressZone) {
 					continue
 				}
+				missedBefore := 0
+				if ps != nil {
+					missedBefore = ps.missed
+				}
 				sink.openV6(key, val)
+				if ps != nil && ps.missed == missedBefore {
+					ps.admitted = append(ps.admitted, streamFallbackFenceRecord{
+						isV6: true,
+						keyV6: streamFallbackFenceKeyV6{
+							key:           key,
+							domain:        normalizeFallbackFenceDomain(delta.RoutingDomain),
+							discriminator: delta.TunnelDiscriminator,
+						},
+						sessionID: delta.RTFlowSessionID,
+					})
+				}
 				d.trackFlowOpenFromSync(delta)
 				n++
 				if delta.FabricRedirect && !delta.FabricIngress {
@@ -1059,6 +1095,18 @@ func (d *Daemon) walkUserspaceSessionDeltas(
 				key, val, ok := userspaceSessionFromDeltaV4(delta, zoneIDs)
 				if ok && d.shouldSyncUserspaceDelta(ss, delta, val.IngressZone) {
 					sink.deleteV4(key, val)
+					if ps != nil {
+						ps.admitted = append(ps.admitted, streamFallbackFenceRecord{
+							keyV4: streamFallbackFenceKeyV4{
+								key:           key,
+								domain:        normalizeFallbackFenceDomain(delta.RoutingDomain),
+								discriminator: delta.TunnelDiscriminator,
+							},
+							sessionID:      delta.RTFlowSessionID,
+							closed:         true,
+							domainUnstated: delta.RoutingDomain == 0,
+						})
+					}
 					n++
 					if delta.FabricRedirect && !delta.FabricIngress {
 						wireKey := userspaceForwardWireKeyV4(key, val)
@@ -1072,6 +1120,19 @@ func (d *Daemon) walkUserspaceSessionDeltas(
 				key, val, ok := userspaceSessionFromDeltaV6(delta, zoneIDs)
 				if ok && d.shouldSyncUserspaceDelta(ss, delta, val.IngressZone) {
 					sink.deleteV6(key, val)
+					if ps != nil {
+						ps.admitted = append(ps.admitted, streamFallbackFenceRecord{
+							isV6: true,
+							keyV6: streamFallbackFenceKeyV6{
+								key:           key,
+								domain:        normalizeFallbackFenceDomain(delta.RoutingDomain),
+								discriminator: delta.TunnelDiscriminator,
+							},
+							sessionID:      delta.RTFlowSessionID,
+							closed:         true,
+							domainUnstated: delta.RoutingDomain == 0,
+						})
+					}
 					n++
 					if delta.FabricRedirect && !delta.FabricIngress {
 						wireKey := userspaceForwardWireKeyV6(key, val)

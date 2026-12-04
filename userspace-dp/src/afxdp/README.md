@@ -1996,7 +1996,7 @@ metric, unlike its #1807 twin
 The shared-session maps and their indexes are separate mutexes. Any path
 that holds two of them takes them in this order:
 
-    frag-assoc shard  →  shared_sessions  →  bare_tuple_sessions
+    frag-assoc shard  →  shared_sessions  →  bare_tuple_sessions / session_id_keys
                                           →  forward-wire map  →  wire_ambiguities  →  owner-RG index
 
 - `remove_shared_session_if` holds `shared_sessions`, then takes the
@@ -2012,9 +2012,10 @@ that holds two of them takes them in this order:
   (dropped) → `nat_ambiguities` order (pinned by
   `shared_ops/shared_session_wire_alias_19179_tests.rs`). First publishes and
   identical-NAT republishes fast-path out with zero extra locks.
-- `bare_tuple_sessions` is taken briefly under `shared_sessions` by the
-  publish (`store.rs:788`), the removal (`store.rs:1133`) and the clear
-  (`types/session_index.rs:651-653`), and released before anything else is locked.
+- `bare_tuple_sessions` and `session_id_keys` (#19045) are leaf locks taken
+  briefly under `shared_sessions` by the publish (`store.rs`), removal
+  (`store.rs`), clear (`types/session_index.rs`), and keyed replica fence
+  (`gc_teardown.rs`), and released before anything else is locked.
 - A fragment-association lookup (`fragment_assoc::lookup_with_session`)
   holds its shard while its `session_is_live` closure locks
   `shared_sessions` (`poll_descriptor/mod.rs:8754`, `:8784`). So never lock

@@ -2581,6 +2581,7 @@ xpf-userspace-dp	afxdp::worker::loop_body::tests::gc_reap_source_nat_release_tes
 xpf-userspace-dp	event_stream::codec::goldens::test_event_frame_goldens_match_go_testdata_17131
 xpf-userspace-dp	event_stream::codec::tests::session_close_frame_carries_the_purge_retirement_marker_9752
 xpf-userspace-dp	event_stream::codec::tests::session_close_frame_carries_the_purge_retirement_marker_v6_10068
+xpf-userspace-dp	event_stream::codec::tests::session_close_frames_carry_session_id_19045
 xpf-userspace-dp	event_stream::codec::tests::session_close_frames_carry_the_routing_domain_7239
 xpf-userspace-dp	event_stream::codec::tests::session_close_frames_carry_the_tunnel_discriminator_7188
 xpf-userspace-dp	event_stream::codec::tests::session_frames_carry_the_install_table_identity_9752

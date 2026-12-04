@@ -189,6 +189,9 @@ func TestEventFrameGoldensDecode17131(t *testing.T) {
 		if d.IngressIfindex != 424243 || d.IngressVLANID != 2346 {
 			t.Fatalf("ingress identity = %d vlan %d, want 424243/2346", d.IngressIfindex, d.IngressVLANID)
 		}
+		if d.RTFlowSessionID != 0x1904500000000004 {
+			t.Fatalf("RTFlowSessionID = %#x, want 0x1904500000000004", d.RTFlowSessionID)
+		}
 	})
 
 	t.Run("session_close_v6", func(t *testing.T) {
@@ -228,6 +231,9 @@ func TestEventFrameGoldensDecode17131(t *testing.T) {
 		}
 		if d.IngressIfindex != 70001 || d.IngressVLANID != 4094 {
 			t.Fatalf("ingress identity = %d vlan %d, want 70001/4094", d.IngressIfindex, d.IngressVLANID)
+		}
+		if d.RTFlowSessionID != 0x1904500000000006 {
+			t.Fatalf("RTFlowSessionID = %#x, want 0x1904500000000006", d.RTFlowSessionID)
 		}
 	})
 
