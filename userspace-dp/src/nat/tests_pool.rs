@@ -13733,34 +13733,51 @@ fn dense_v4_pool_9163(count: usize, base: u32) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// THE BOUND. One `MAX_POOL_PREFIX_HOSTS` prefix member (65,536 addresses)
-/// gaining a single address — the ordinary "operator widened the pool" edit —
-/// must remap in well under the 10 s HA forwarding lease, with room to spare
-/// for everything else snapshot apply does under the same mutex.
+/// THE BOUND. A pool sized at two `MAX_POOL_PREFIX_HOSTS` prefix members in
+/// release (131,072 addresses, 1/8 of the 16x
+/// `MaxSourceNATAggregatePoolAddresses` commit gate) — or one member (65,536
+/// addresses) in debug — gaining a single address (the ordinary "operator
+/// widened the pool" edit) must remap in well under the 10 s HA forwarding
+/// lease, with room to spare for everything else snapshot apply does under the
+/// same mutex.
 ///
-/// FAIL-ON-REVERT: the nested scan runs ~n²/2 = 2.1e9 address compares here.
-/// Measured at `--release` (the full `make test-rust` leg): ~1.2 s for the
-/// oracle against ~4 ms for the indexed probe, so the release bound is 250 ms.
-/// The debug exact-test leg is substantially slower: three serial exact-test
-/// runs on an oversubscribed host measured the fixed path at 633 ms, 706 ms
-/// and 1.478 s (the oracle took 114 s, 121 s and 175 s). Its separate 2 s bound
-/// keeps the same complexity control with headroom for CPU contention.
+/// FAIL-ON-REVERT: the nested scan runs ~n²/2 address compares here (~8.6e9
+/// in release at N = 131,072; ~2.1e9 in debug at N = 65,536).
+/// At N = 65,536 in `--release`, fast-layout binaries ran the O(N²) oracle in
+/// ~243 ms, only 3% under the 250 ms bound (#19044). Doubling release N to
+/// 131,072 quadruples the quadratic oracle work (~1.0-2.0 s, >= ~4x above the
+/// unrelaxed 250 ms bound across layouts) while keeping the O(N) fix at
+/// ~10 ms (< 250 ms) and the total release cell at ~1-2 s.
+/// The debug exact-test leg is substantially slower: at N = 65,536 three
+/// serial exact-test runs on an oversubscribed host measured the fixed path at
+/// 633 ms, 706 ms and 1.478 s (the oracle took 114 s, 121 s and 175 s). Debug
+/// therefore keeps N = 65,536 with its separate 2 s bound and huge positive-
+/// control headroom.
 ///
 /// POSITIVE CONTROL, in the same run on the same machine: the oracle — a
 /// verbatim copy of the old loop — is timed over the SAME inputs and must NOT
-/// satisfy the build-profile-specific bound. If it does, raise `N`.
+/// satisfy the build-profile-specific bound, and must be at least
+/// `MIN_ORACLE_SPEEDUP`x slower than the indexed path. If it finishes inside
+/// the bound, raise `N`; never relax the bound.
 #[test]
 fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
     use std::time::{Duration, Instant};
 
-    // One MAX_POOL_PREFIX_HOSTS prefix member. The aggregate gate admits 16x
-    // this in a single pool.
-    const N: usize = 65_536;
+    // Release uses 2 * MAX_POOL_PREFIX_HOSTS (131,072, 1/8 of the 16x
+    // aggregate commit gate) so the O(N^2) oracle clears the 250 ms bound by
+    // ~4x+ even on fast-layout binaries (#19044). Debug keeps 65,536 where the
+    // unoptimized oracle already takes >100 s (>50x the 2 s debug bound).
+    const N: usize = if cfg!(debug_assertions) {
+        65_536
+    } else {
+        131_072
+    };
     const BOUND: Duration = if cfg!(debug_assertions) {
         Duration::from_secs(2)
     } else {
         Duration::from_millis(250)
     };
+    const MIN_ORACLE_SPEEDUP: u32 = 10;
 
     let prev = dense_v4_pool_9163(N, 0x0a00_0000);
     let mut new = prev.clone();
@@ -13787,12 +13804,19 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
         "#9163 is a pure complexity change; the mapping must be identical",
     );
 
+    eprintln!(
+        "nat #9163 (N={N}, bound={BOUND:?}): fixed={fixed:?} ({:.2} ms), oracle={nested:?} ({:.2} ms), ratio={:.1}x",
+        fixed.as_secs_f64() * 1_000.0,
+        nested.as_secs_f64() * 1_000.0,
+        nested.as_secs_f64() / fixed.as_secs_f64().max(1e-9),
+    );
+
     assert!(
         nested > BOUND,
         "POSITIVE CONTROL FAILED: the pre-#9163 nested scan finished {nested:?} over \
          {N} addresses, inside the {BOUND:?} bound this cell asserts. The bound can no \
          longer distinguish the fix from the defect on this machine — raise N, do not \
-         relax the bound (#9163).",
+         relax the bound (#9163 / #19044).",
     );
     assert!(
         fixed < BOUND,
@@ -13801,6 +13825,12 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
          snapshot-apply critical section under the same mutex that serializes the control \
          socket, and holding it past ~7 s expires the helper's 10 s per-RG forwarding \
          lease (#9163).",
+    );
+    assert!(
+        nested >= fixed.saturating_mul(MIN_ORACLE_SPEEDUP),
+        "COMPLEXITY SEPARATION FAILED: nested-scan oracle ({nested:?}) was less than \
+         {MIN_ORACLE_SPEEDUP}x slower than fixed path ({fixed:?}) over {N} addresses \
+         (#9163 / #19044).",
     );
 }
 
