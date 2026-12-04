@@ -65,6 +65,12 @@ pub(in crate::afxdp) struct CoSQueueLeaseAcquireTelemetry {
     /// PER-CALL value before merging, so accumulation semantics never
     /// drive counting.
     pub(in crate::afxdp) v8_shortfall_cause: AcquireV8ShortfallCause,
+    /// #19031: remaining aggregate class-cap room in the v8 epoch when an
+    /// active worker hit `ShareExhausted` without `EqualFlowSuppress`
+    /// enforcement (0 otherwise). Read per-call at the exact selector's
+    /// `QueueTokenStarvation` park site to distinguish v8 under-grants from
+    /// aggregate `ClassCap` parks.
+    pub(in crate::afxdp) v8_share_under_granted_room: u64,
     /// #1782 Step-1 (ii): per-cause under-grant counts recorded by the
     /// selector sites via `count_v8_undergrant` (only when the
     /// post-top-up `queue.hot.tokens < head_len` comparison fails).
@@ -78,15 +84,17 @@ impl CoSQueueLeaseAcquireTelemetry {
         self.v8_granted_bytes = self.v8_granted_bytes.wrapping_add(other.v8_granted_bytes);
         if other.v8_shortfall_cause != AcquireV8ShortfallCause::None {
             self.v8_shortfall_cause = other.v8_shortfall_cause;
+            self.v8_share_under_granted_room = other.v8_share_under_granted_room;
         }
         self.v8_undergrants.add_assign(&other.v8_undergrants);
     }
 
     #[inline]
-    fn record_v8_grant(&mut self, granted: u64, cause: AcquireV8ShortfallCause) {
+    fn record_v8_grant(&mut self, granted: u64, cause: AcquireV8ShortfallCause, under_granted_room: u64) {
         self.v8_calls = self.v8_calls.wrapping_add(1);
         self.v8_granted_bytes = self.v8_granted_bytes.wrapping_add(granted);
         self.v8_shortfall_cause = cause;
+        self.v8_share_under_granted_room = under_granted_room;
     }
 
     /// #1782 Step-1 (ii): attribute one under-grant observation
@@ -170,9 +178,9 @@ fn acquire_via_lease(
 ) -> (u64, CoSQueueLeaseAcquireTelemetry) {
     if lease.is_v8() {
         let worker_id = queue.v_min.worker_id as usize;
-        let (granted, cause) = lease.acquire_v8_with_cause(worker_id, now_ns, requested);
+        let (granted, cause, room) = lease.acquire_v8_with_room(worker_id, now_ns, requested);
         let mut telemetry = CoSQueueLeaseAcquireTelemetry::default();
-        telemetry.record_v8_grant(granted, cause);
+        telemetry.record_v8_grant(granted, cause, room);
         (granted, telemetry)
     } else {
         (
@@ -445,6 +453,12 @@ pub(in crate::afxdp) fn release_all_cos_root_leases(binding: &mut BindingWorker)
 }
 
 pub(in crate::afxdp) fn release_all_cos_queue_leases(binding: &mut BindingWorker) {
+    // #19031: invalidate any cached v8-undergrant park demand across all roots
+    // on lease teardown / live lease-set swap, including queues that parked
+    // with `hot.tokens == 0` and thus are not in `queue_keys` below.
+    for root in binding.cos.cos_interfaces.values_mut() {
+        root.parked_v8_undergrant_demand = crate::afxdp::types::ExactDemandQueueMask::EMPTY;
+    }
     let queue_keys = binding
         .cos
         .cos_interfaces
@@ -498,7 +512,14 @@ pub(in crate::afxdp) fn release_all_cos_queue_leases(binding: &mut BindingWorker
             .cos
             .cos_interfaces
             .get_mut(&root_ifindex)
-            .and_then(|root| root.queues.get_mut(queue_idx))
+            .and_then(|root| {
+                // #18748 F2: lease teardown returns any parked queue's lease
+                // tokens and invalidates its cached root-park demand
+                // (`parked_v8_undergrant_demand` is already cleared across all
+                // roots above).
+                root.parked_exact_demand = root.parked_exact_demand.without_queue(queue_idx);
+                root.queues.get_mut(queue_idx)
+            })
             .map(|queue| {
                 (
                     queue.v_min.worker_id as usize,

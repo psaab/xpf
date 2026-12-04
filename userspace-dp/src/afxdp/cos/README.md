@@ -370,36 +370,56 @@ mod.rs for further file-level breakdown.
   demand would keep its rate reserved on every surviving binding. Cells:
   `queue_service/tests/colocated_share_19025.rs`,
   `coordinator/cos_backlog_dead_worker_19025_tests.rs`.
-- **What counts as exact demand (#hb166 T-6(b), #18748).** An exact
+- **What counts as exact demand (#hb166 T-6(b), #18748, #19031).** An exact
   guarantee queue is in the demand mask (`exact_demand.rs`
   `local_exact_demand_mask`, published by `publish_cos_exact_backlog` through
-  `SharedCoSExactBacklog::publish_demand`) while it is backlogged and its OWN
-  token bucket covers its head
-  (`queue_ops::cos_exact_queue_demands_reservation`). A queue limited by
-  itself (empty, parked on its own queue tokens, v8 lease not granting)
-  releases its reservation so best-effort does not idle the link behind a
-  class that ships nothing. A queue short only of ROOT tokens keeps it,
-  runnable or parked on `RootTokenStarvation`. Every exact selector checks
-  the root before the queue tokens (the guarantee selectors park a root-short
-  queue; waterfill phase 2 and surplus-sharing exact queues skip it without
-  parking), so under the old "serviceable right now" predicate a root-short
-  queue dropped out of both masks, peers' surplus ran unconstrained, the
-  greedy root lease gave its worker about 1/N of the root, and the exact
-  class (capped near one worker's share) starved the non-exact queue on its
-  own worker (#18748).
-  - A PARKED queue's demand is decided where it parks: every exact park site
-    calls `tx_completion::record_exact_park_demand` (a root park with the
-    queue's own tokens covering its head demands; an own-token park does
-    not) into `CoSInterfaceRuntime::parked_exact_demand`, and the predicate
-    reads that bit. The check is O(1) on the per-packet publish path instead
-    of an MQFQ head search over up to 4,096 flow buckets, and a head change
-    while parked (a short packet in a lower-finish bucket) cannot flip it.
-    Runnable queues still compare their own tokens with the current head.
-    A queue with no own tokens never demands, and that is checked BEFORE the
-    cached bit: a live lease-set replacement (`release_all_cos_queue_leases`)
-    returns a parked queue's tokens and leaves it parked, so the recorded
-    decision would otherwise outlive the credit it was made on (up to its
-    wake tick, 1.5 s at an 8 kb/s root).
+  `SharedCoSExactBacklog::publish_demand`) while it is backlogged and either
+  its OWN token bucket covers its head
+  (`queue_ops::cos_exact_queue_demands_reservation`) OR it is parked on a
+  per-worker v8 `ShareExhausted` under-grant while the class still has live
+  aggregate `ClassCap` headroom (#19031,
+  `queue_ops::cos_exact_queue_v8_undergrant_demands_reservation`). A queue
+  limited by itself (empty, un-leased or aggregate-`ClassCap`-capped own-token
+  park, or `EqualFlowSuppress`-enforced v8 shortfall) releases its reservation
+  so best-effort does not idle the link behind a class that ships nothing. A
+  queue short only of ROOT tokens keeps it, runnable or parked on
+  `RootTokenStarvation`. Every exact selector checks the root before the queue
+  tokens (the guarantee selectors park a root-short queue; waterfill phase 2
+  and surplus-sharing exact queues skip it without parking), so under the old
+  "serviceable right now" predicate a root-short queue dropped out of both
+  masks, peers' surplus ran unconstrained, the greedy root lease gave its
+  worker about 1/N of the root, and the exact class (capped near one worker's
+  share) starved the non-exact queue on its own worker (#18748).
+  - A PARKED queue's demand is decided where it parks: every exact root-park
+    site calls `tx_completion::record_exact_park_demand` (a root park with the
+    queue's own tokens covering its head sets
+    `CoSInterfaceRuntime::parked_exact_demand` and clears
+    `parked_v8_undergrant_demand`), and every exact `QueueTokenStarvation` park
+    site calls `tx_completion::record_exact_v8_undergrant_park_demand` (which
+    clears `parked_exact_demand` and sets
+    `CoSInterfaceRuntime::parked_v8_undergrant_demand` when
+    `top_up.v8_share_under_granted_room >= head_len` — i.e., a per-worker v8
+    `ShareExhausted` under-grant with live aggregate class room above rounding
+    dust and no `EqualFlowSuppress` enforcement). Reading those bits is O(1) on
+    the per-packet publish path instead of an MQFQ head search over up to 4,096
+    flow buckets, and a head change while parked (a short packet in a
+    lower-finish bucket) cannot flip them. Runnable queues still compare their
+    own tokens with the current head.
+    - `cos_exact_queue_demands_reservation` still checks `hot.tokens > 0`
+      BEFORE `parked_exact_demand`, so `#19100` colocated funded turns still
+      require unspent own tokens and a live lease-set replacement
+      (`release_all_cos_queue_leases`) cannot leave stale root-parked demand
+      after returning tokens.
+    - Separately, `local_exact_demand_mask` preserves exact demand for a parked
+      queue whose `parked_v8_undergrant_demand` bit is set even when
+      `hot.tokens == 0`, provided the lock-free O(1) read-only
+      `v8_epoch_has_class_room` check still sees live aggregate `ClassCap`
+      headroom (so peers exhausting `ClassCap` release the reservation
+      immediately without waking the parked queue, preserving T-6(b)).
+      `release_all_cos_queue_leases` clears `parked_v8_undergrant_demand`
+      unconditionally across all roots on lease teardown / live lease-set swap
+      so cached v8-undergrant demand cannot outlive the retiring lease even
+      when `hot.tokens == 0`.
   - The published mask is refreshed after a drain pass that selected
     nothing (`republish_cos_exact_demand_if_changed`): a selector top-up can
     turn a queue into demand and park it on root with no enqueue, service or
@@ -606,8 +626,14 @@ mod.rs for further file-level breakdown.
     best-effort). A non-exact transmit-rate guarantee is not surplus: it
     keeps its rate beside such demand (`exact_starvation_18748.rs`, R4's
     G1a/G2). An exact class whose v8 lease under-grants one of its workers
-    still runs below its rate (#19031). `exact_starvation_18748.rs` pins the
-    oversubscribed and the under-grant shapes.
+    (`ShareExhausted` while the class still has aggregate configured-rate
+    headroom and is not actively `EqualFlowSuppress`-enforced) now retains its
+    reservation across that own-token park via `parked_v8_undergrant_demand`
+    and a lock-free O(1) live room check (`v8_epoch_has_class_room`, #19031),
+    while classes capped by their own aggregate rate (`ClassCap`, including
+    multi-worker floor-division rounding dust) still release immediately under
+    T-6(b). `exact_starvation_18748.rs` and `v8_undergrant_19031.rs` pin the
+    oversubscribed, under-grant, and skewed T-6(b) shapes.
   - Small root caps. A root with an explicit burst below four frames previously
     left its outstanding cap (`burst / 4`) below one frame and sent nothing;
     #19051 floors `max_total_leased` at `min(tx_frame_capacity, burst)` so a

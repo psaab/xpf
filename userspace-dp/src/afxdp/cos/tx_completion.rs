@@ -789,7 +789,8 @@ pub(in crate::afxdp) fn republish_cos_exact_demand_if_changed(
 /// #18748: record, at an exact queue's park site, whether it parks still
 /// demanding its reservation (`cos_exact_queue_demands_reservation` reads
 /// this while the queue is parked). A root park with the queue's own tokens
-/// covering its head demands; an own-token park does not.
+/// covering its head demands; an own-token park does not. Clears any stale
+/// `#19031` v8-undergrant park demand for this queue.
 #[inline]
 pub(in crate::afxdp) fn record_exact_park_demand(
     root: &mut CoSInterfaceRuntime,
@@ -800,6 +801,26 @@ pub(in crate::afxdp) fn record_exact_park_demand(
         root.parked_exact_demand.with_queue(queue_idx)
     } else {
         root.parked_exact_demand.without_queue(queue_idx)
+    };
+    root.parked_v8_undergrant_demand = root.parked_v8_undergrant_demand.without_queue(queue_idx);
+}
+
+/// #19031: record, at an exact queue's `QueueTokenStarvation` park site,
+/// whether the park was caused by a per-worker v8 fair-share under-grant
+/// (`ShareExhausted`) while the class still had aggregate configured-rate
+/// headroom (`class_granted < cap`, not `EqualFlowSuppress`-enforced).
+/// Clears `parked_exact_demand` because own tokens do not cover the head.
+#[inline]
+pub(in crate::afxdp) fn record_exact_v8_undergrant_park_demand(
+    root: &mut CoSInterfaceRuntime,
+    queue_idx: usize,
+    under_granted: bool,
+) {
+    root.parked_exact_demand = root.parked_exact_demand.without_queue(queue_idx);
+    root.parked_v8_undergrant_demand = if under_granted {
+        root.parked_v8_undergrant_demand.with_queue(queue_idx)
+    } else {
+        root.parked_v8_undergrant_demand.without_queue(queue_idx)
     };
 }
 

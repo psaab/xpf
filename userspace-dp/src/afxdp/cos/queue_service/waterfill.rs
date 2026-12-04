@@ -355,7 +355,11 @@ fn waterfill_phase1_select(
                 true,
             ) {
                 count_park_reason(root, queue_idx, ParkReason::QueueTokenStarvation);
-                record_exact_park_demand(root, queue_idx, false);
+                record_exact_v8_undergrant_park_demand(
+                    root,
+                    queue_idx,
+                    top_up.v8_share_under_granted_room >= head_len,
+                );
                 park_cos_queue(root, queue_idx, wake_tick);
             }
             continue;

@@ -117,6 +117,7 @@ mod colocated_share_19025;
 mod small_cap_19075;
 mod turn_scan_and_cleanups_19143;
 mod small_root_burst_19051;
+mod v8_undergrant_19031;
 
 // #13065 (source finding D1-14) FAIL-ON-REVERT modularity guard: every
 // production .rs file at the top level of cos/queue_service/ must stay

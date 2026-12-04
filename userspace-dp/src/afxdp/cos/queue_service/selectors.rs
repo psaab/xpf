@@ -64,14 +64,14 @@ pub(in crate::afxdp) fn select_cos_guarantee_batch_with_fast_path(
         if cos_queue_is_empty(queue) || !queue.hot.runnable || !queue.config.guarantee_enabled {
             continue;
         }
-        if queue.config.exact {
-            let _ = maybe_top_up_cos_queue_lease(
+        let top_up = if queue.config.exact {
+            maybe_top_up_cos_queue_lease(
                 queue,
                 queue_fast_path
                     .get(queue_idx)
                     .and_then(|queue_fast| queue_fast.shared_queue_lease.as_ref()),
                 now_ns,
-            );
+            )
         } else {
             let transmit_rate_bytes = queue.transmit_rate_bytes();
             let buffer_bytes = cos_effective_burst_bytes(queue.config.buffer_bytes);
@@ -82,7 +82,8 @@ pub(in crate::afxdp) fn select_cos_guarantee_batch_with_fast_path(
                 &mut queue.hot.last_refill_ns,
                 now_ns,
             );
-        }
+            CoSQueueLeaseAcquireTelemetry::default()
+        };
         let Some(head) = cos_queue_front(queue) else {
             continue;
         };
@@ -117,7 +118,11 @@ pub(in crate::afxdp) fn select_cos_guarantee_batch_with_fast_path(
                     true,
                 ) {
                     count_park_reason(root, queue_idx, ParkReason::QueueTokenStarvation);
-                    record_exact_park_demand(root, queue_idx, false);
+                    record_exact_v8_undergrant_park_demand(
+                        root,
+                        queue_idx,
+                        top_up.v8_share_under_granted_room >= head_len,
+                    );
                     park_cos_queue(root, queue_idx, wake_tick);
                 }
             }
@@ -319,7 +324,11 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
                 true,
             ) {
                 count_park_reason(root, queue_idx, ParkReason::QueueTokenStarvation);
-                record_exact_park_demand(root, queue_idx, false);
+                record_exact_v8_undergrant_park_demand(
+                    root,
+                    queue_idx,
+                    top_up.v8_share_under_granted_room >= head_len,
+                );
                 park_cos_queue(root, queue_idx, wake_tick);
             }
             continue;

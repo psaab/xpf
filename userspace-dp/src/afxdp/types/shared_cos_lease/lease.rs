@@ -648,26 +648,44 @@ impl SharedCoSQueueLease {
         now_ns: u64,
         requested: u64,
     ) -> u64 {
-        self.acquire_v8_with_cause(worker_id, now_ns, requested).0
+        self.acquire_v8_with_room(worker_id, now_ns, requested).0
     }
 
     /// #1782 Step-1: `acquire_v8` plus the shortfall cause that ended
     /// the call short of `requested` (`AcquireV8ShortfallCause::None`
-    /// when fully granted). The cause is tracked at the existing break
-    /// sites — no extra atomics, no extra loop work — so the hot path
-    /// cost is a couple of register writes.
+    /// when fully granted). Production callers use `acquire_v8_with_room`
+    /// (#19031); this 2-tuple wrapper is retained for unit tests.
+    #[cfg(test)]
     pub(in crate::afxdp) fn acquire_v8_with_cause(
         &self,
         worker_id: usize,
         now_ns: u64,
         requested: u64,
     ) -> (u64, AcquireV8ShortfallCause) {
+        let (granted, cause, _) = self.acquire_v8_with_room(worker_id, now_ns, requested);
+        (granted, cause)
+    }
+
+    /// #19031: `acquire_v8_with_cause` plus the remaining aggregate class-cap
+    /// room (`cap - class_granted`) when an active worker ended short on
+    /// `ShareExhausted` without `EqualFlowSuppress` enforcement (0 otherwise).
+    ///
+    /// Checking `class_granted >= cap` before `my_consumed >= my_effective_share`
+    /// ensures a worker whose own fair share equals the class cap (e.g. a
+    /// single-worker class at its configured rate) reports `ClassCap` with
+    /// zero room rather than `ShareExhausted`.
+    pub(in crate::afxdp) fn acquire_v8_with_room(
+        &self,
+        worker_id: usize,
+        now_ns: u64,
+        requested: u64,
+    ) -> (u64, AcquireV8ShortfallCause, u64) {
         let Some(v8) = self.v8.as_ref() else {
             debug_assert!(false, "acquire_v8 called on legacy lease");
-            return (0, AcquireV8ShortfallCause::None);
+            return (0, AcquireV8ShortfallCause::None, 0);
         };
         if requested == 0 {
-            return (0, AcquireV8ShortfallCause::None);
+            return (0, AcquireV8ShortfallCause::None, 0);
         }
         if v8.worker_grants.get(worker_id).is_none() {
             debug_assert!(
@@ -676,7 +694,7 @@ impl SharedCoSQueueLease {
                 worker_id,
                 v8.worker_grants.len()
             );
-            return (0, AcquireV8ShortfallCause::None);
+            return (0, AcquireV8ShortfallCause::None, 0);
         }
         // #1863 Step-0: count the ask unconditionally (even calls that
         // end 0-granted on SeqlockGiveUp / CapZero / rotation) — the
@@ -693,10 +711,10 @@ impl SharedCoSQueueLease {
         // Phase 2: seqlock snapshot of stable epoch state.
         let Some((cap, my_share, grace, my_tag)) = self.snapshot_epoch_v8(worker_id) else {
             // gave up after MAX_SEQ_SPINS
-            return (0, AcquireV8ShortfallCause::SeqlockGiveUp);
+            return (0, AcquireV8ShortfallCause::SeqlockGiveUp, 0);
         };
         if cap == 0 {
-            return (0, AcquireV8ShortfallCause::CapZero);
+            return (0, AcquireV8ShortfallCause::CapZero, 0);
         }
         // #1782 Step-1: last limiting bound observed at a break site.
         // Overwritten as the call progresses; only reported when the
@@ -739,6 +757,20 @@ impl SharedCoSQueueLease {
             if still_needed == 0 {
                 break;
             }
+            // #19031: check class-wide cap BEFORE per-worker share so a
+            // worker whose share equals the class cap (e.g. a single-worker
+            // class at its configured rate) reports `ClassCap`, not
+            // `ShareExhausted`.
+            let class_curr = v8.epoch.packed_granted.0.load(Ordering::Acquire);
+            let (class_tag, class_granted) = PackedEpochGrant::unpack(class_curr);
+            if class_tag != my_tag {
+                shortfall = AcquireV8ShortfallCause::EpochRotated;
+                break;
+            }
+            if (class_granted as u64) >= cap {
+                shortfall = AcquireV8ShortfallCause::ClassCap;
+                break;
+            }
             // Tag-checked snapshot of my_consumed.
             let my_curr = my_pg.0.load(Ordering::Acquire);
             let (my_curr_tag, my_consumed) = PackedEpochGrant::unpack(my_curr);
@@ -749,16 +781,6 @@ impl SharedCoSQueueLease {
             if (my_consumed as u64) >= my_effective_share {
                 shortfall = AcquireV8ShortfallCause::ShareExhausted;
                 break; // primary share exhausted
-            }
-            let class_curr = v8.epoch.packed_granted.0.load(Ordering::Acquire);
-            let (class_tag, class_granted) = PackedEpochGrant::unpack(class_curr);
-            if class_tag != my_tag {
-                shortfall = AcquireV8ShortfallCause::EpochRotated;
-                break;
-            }
-            if (class_granted as u64) >= cap {
-                shortfall = AcquireV8ShortfallCause::ClassCap;
-                break;
             }
             let class_room = cap - class_granted as u64;
             let my_room = my_effective_share - my_consumed as u64;
@@ -812,6 +834,7 @@ impl SharedCoSQueueLease {
             .bypass_grace_rotations_remaining
             .load(Ordering::Relaxed)
             > 0;
+        let mut share_under_granted_room: u64 = 0;
         if still_needed > 0 && active {
             // Cheap predicates passed; do the expensive tag-checked reads
             // to confirm the narrow exit "primary exhausted AND class
@@ -833,15 +856,17 @@ impl SharedCoSQueueLease {
                 // missed bump per epoch is fine (rotation only checks
                 // count > 0).
                 bump_epoch_event(&v8.worker_starvation_events[worker_id], my_tag);
+                let room = cap - class_granted_now as u64;
                 if equal_flow_enforced {
                     v8.equal_flow.cap_hit_events.fetch_add(1, Ordering::Relaxed);
-                    let suppressed =
-                        still_needed.min((cap - class_granted_now as u64).min(u32::MAX as u64));
+                    let suppressed = still_needed.min(room.min(u32::MAX as u64));
                     if suppressed > 0 {
                         v8.equal_flow
                             .suppressed_grant_bytes
                             .fetch_add(suppressed, Ordering::Relaxed);
                     }
+                } else {
+                    share_under_granted_room = room;
                 }
             }
         }
@@ -928,11 +953,54 @@ impl SharedCoSQueueLease {
         // call actually ended short. A fully-granted call may have
         // touched a break site on an earlier loop iteration via the
         // `still_needed == 0` exit and must report `None`.
+        // #19031: only report `share_under_granted_room` when the final
+        // shortfall is still `ShareExhausted` (the bypass/surplus path did
+        // not exhaust `ClassCap` or hit `OutstandingCap`/`EpochRotated`) and
+        // room exceeds per-worker integer-division rounding dust.
         if still_needed == 0 {
-            (total_granted, AcquireV8ShortfallCause::None)
+            (total_granted, AcquireV8ShortfallCause::None, 0)
         } else {
-            (total_granted, shortfall)
+            let room = if shortfall == AcquireV8ShortfallCause::ShareExhausted
+                && share_under_granted_room >= v8.worker_grants.len() as u64
+            {
+                share_under_granted_room
+            } else {
+                0
+            };
+            (total_granted, shortfall, room)
         }
+    }
+
+    /// #19031: lock-free, tear-free read-only check of whether this v8 lease's
+    /// current epoch still has at least `min_bytes` (and at least
+    /// `worker_grants.len()`, excluding integer-division rounding dust across
+    /// workers) of ungranted aggregate class cap, and is NOT actively
+    /// suppressed by `EqualFlowSuppress`.
+    #[inline]
+    pub(in crate::afxdp) fn v8_epoch_has_class_room(
+        &self,
+        worker_id: usize,
+        min_bytes: u64,
+    ) -> bool {
+        let Some(v8) = self.v8.as_ref() else {
+            return false;
+        };
+        let Some((cap, _share, _grace, tag)) = self.snapshot_epoch_v8(worker_id) else {
+            return false;
+        };
+        let threshold = (v8.worker_grants.len() as u64).max(min_bytes);
+        if cap < threshold {
+            return false;
+        }
+        if v8.rate_mode == V8RateMode::EqualFlowSuppress
+            && v8.equal_flow.epoch_tag.load(Ordering::Acquire) == tag
+            && v8.equal_flow.enforced.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let (class_tag, class_granted) =
+            PackedEpochGrant::unpack(v8.epoch.packed_granted.0.load(Ordering::Acquire));
+        class_tag == tag && cap.saturating_sub(u64::from(class_granted)) >= threshold
     }
 
     /// #1863 Step-0: per-worker cumulative (requested, granted) byte

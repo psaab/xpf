@@ -461,6 +461,33 @@ pub(in crate::afxdp) fn cos_exact_queue_demands_reservation(
     cos_queue_front(queue).is_some_and(|head| queue.hot.tokens >= cos_item_len(head))
 }
 
+/// #19031: whether a parked exact queue that parked on `QueueTokenStarvation`
+/// due to a v8 fair-share under-grant (`ShareExhausted` while the class still
+/// had aggregate cap headroom) still demands its reservation.
+///
+/// O(1) — zero flow-bucket scan (preserving `#18748` R4 F1 / R6 P3). Checks
+/// the live v8 epoch cap room (`v8_epoch_has_class_room`) so that if peer
+/// workers subsequently exhaust the class's aggregate configured rate
+/// (`ClassCap`), demand releases immediately on the next publish without even
+/// waiting for the parked queue's wake tick (live T-6(b) preservation).
+#[inline]
+pub(in crate::afxdp) fn cos_exact_queue_v8_undergrant_demands_reservation(
+    parked_v8_undergrant: ExactDemandQueueMask,
+    queue_idx: usize,
+    queue: &CoSQueueRuntime,
+) -> bool {
+    const V8_UNDERGRANT_MIN_ROOM_BYTES: u64 = 64;
+    if !queue.hot.parked
+        || !parked_v8_undergrant.counts(queue_idx)
+        || cos_queue_is_empty(queue)
+    {
+        return false;
+    }
+    queue.queue_lease_v8.as_ref().is_some_and(|lease| {
+        lease.v8_epoch_has_class_room(queue.v_min.worker_id as usize, V8_UNDERGRANT_MIN_ROOM_BYTES)
+    })
+}
+
 #[cfg(test)]
 mod tests;
 

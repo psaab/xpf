@@ -2239,9 +2239,15 @@ Each carries a RED-on-revert unit test.
   (`exact_classes_summing_past_the_root_leave_best_effort_nothing_18748`;
   `guarantee-rate` splits the root between exact classes and reserves
   nothing for best-effort); a class whose v8 lease under-grants one
-  worker still runs below its rate (#19031: 8.1–9.4 of 12 Gb/s in the
-  simulation against 4.8–5.8 on master's predicate; floor-pinned by
-  `exact_class_whose_v8_lease_under_grants_a_worker_keeps_most_of_its_rate_18748`);
+  worker (`ShareExhausted` while the class still has aggregate cap headroom
+  and is not actively `EqualFlowSuppress`-enforced) now keeps its reservation
+  across that own-token park and releases live as soon as aggregate `ClassCap`
+  binds (#19031: `V8UNDER` 12 Gb/s floor raised 7.0 -> 11.4 Gb/s in
+  `exact_class_whose_v8_lease_under_grants_a_worker_keeps_most_of_its_rate_18748`,
+  and `V8UNDER-20g` lifted from 18.17–20.00 median 18.72 Gb/s to 19.90–19.99
+  median 19.96 Gb/s with non-exact held to the 5 Gb/s residual, pinned in
+  `exact_class_with_small_residual_keeps_rate_across_v8_undergrant_parks_19031`
+  and `multi_worker_skewed_self_limited_exact_class_releases_residual_19031`);
   a root whose outstanding cap was under one frame could not send at all
   (#19051, fixed by flooring `max_total_leased` at `min(tx_frame_capacity, burst)`,
   pinned in `small_root_burst_19051.rs`); and a root WITHOUT an exact class

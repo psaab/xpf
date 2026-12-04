@@ -168,16 +168,15 @@ fn exact_classes_held_by_their_own_rate_release_the_rest_18748() {
 /// the class is configured at 12 Gb/s with one 12 Gb/s flow on worker 0 and
 /// fifteen 0.2 Gb/s flows on worker 1; best-effort on workers 2 and 3. The
 /// lease splits the class by flows, so worker 0 keeps parking on its own
-/// tokens between grants and, under the T-6(b) rule, releases its
-/// reservation there. Worker 1's light flows must get all they offer, the
-/// link must stay full, and the class must keep at least `V8_FLOOR_GBIT` of
-/// the 12 Gb/s it is owed. That floor is NOT the target: over 100 seeds
-/// (docs/log/18748.md) this branch ran 8.06-9.39 Gb/s, the master predicate
-/// 4.81-5.84, and reserve-whenever-backlogged 12.0 (with best-effort at 13
-/// and the link full). The gap to 12 is #19031; raise the floor with it.
+/// tokens between grants; under #19031 a v8 `ShareExhausted` park while the
+/// class still has aggregate cap headroom keeps the reservation (while
+/// aggregate `ClassCap` parks still release it under T-6(b)). Worker 1's light
+/// flows must get all they offer, the link must stay full, and the class must
+/// reach at least 95% of the 12 Gb/s it is owed (`V8_FLOOR_GBIT = 11.4`,
+/// raised from 7.0 with #19031; 100-seed sweep recorded in docs/log/19031.md).
 #[test]
 fn exact_class_whose_v8_lease_under_grants_a_worker_keeps_most_of_its_rate_18748() {
-    const V8_FLOOR_GBIT: f64 = 7.0;
+    const V8_FLOOR_GBIT: f64 = 0.95 * 12.0;
     let mut arm = Arm::new(4, 15, 12, &[12, 3]);
     arm.exact[0].flows = vec![1, 15, 1, 1];
     arm.nonexact_backlogged = vec![false, false, true, true];

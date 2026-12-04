@@ -358,6 +358,101 @@ fn v8_rehydrate_then_acquire_grants_proportional_share() {
 }
 
 #[test]
+fn v8_acquire_with_room_distinguishes_class_cap_from_share_exhausted_19031() {
+    // Part A: single-worker class hitting its aggregate configured rate cap
+    // (`my_share == cap`) must report `ClassCap` with zero room (not
+    // `ShareExhausted`), and `v8_epoch_has_class_room` must return false.
+    let single = SharedCoSQueueLease::new_v8(375_000_000, 1024 * 1024, 1, 0);
+    single.rehydrate_worker_active_count(0, 1);
+    let now = EPOCH_DURATION_NS;
+    let (g1, cause1, room1) = single.acquire_v8_with_room(0, now, 100_000);
+    assert_eq!(g1, 75_000, "3 Gb/s x 200 us epoch cap is 75,000 B");
+    assert_eq!(
+        cause1,
+        AcquireV8ShortfallCause::ClassCap,
+        "single-worker cap exhaustion must be ClassCap, not ShareExhausted"
+    );
+    assert_eq!(room1, 0, "no class room remains at ClassCap");
+    assert!(
+        !single.v8_epoch_has_class_room(0, 64),
+        "live room check must return false at ClassCap"
+    );
+    let (g2, cause2, room2) = single.acquire_v8_with_room(0, now, 4_096);
+    assert_eq!(g2, 0);
+    assert_eq!(cause2, AcquireV8ShortfallCause::ClassCap);
+    assert_eq!(room2, 0);
+
+    // Part B: two-worker skewed class (1 flow on w0, 15 flows on w1;
+    // cap = 75,000 B -> share_0 = 4,687 B, share_1 = 70,312 B, sum = 74,999 B,
+    // leaving 1 B of integer-division rounding dust).
+    let skewed = SharedCoSQueueLease::new_v8(375_000_000, 4 * 1024 * 1024, 2, 1);
+    skewed.rehydrate_worker_active_count(0, 1);
+    skewed.rehydrate_worker_active_count(1, 15);
+    let (gw0, cw0, rw0) = skewed.acquire_v8_with_room(0, now, 32_768);
+    assert_eq!(gw0, 4_687, "w0 receives its 1/16 primary share");
+    assert_eq!(cw0, AcquireV8ShortfallCause::ShareExhausted);
+    assert_eq!(
+        rw0,
+        75_000 - 4_687,
+        "w0 under-grant must report remaining class-cap room"
+    );
+    assert!(
+        skewed.v8_epoch_has_class_room(0, 64),
+        "live room check must be true while w1 has not spent its share"
+    );
+
+    // Once w1 exhausts its 70,312 B share, only 1 B of floor-division dust
+    // remains (< worker_grants.len() == 2 and < 64 B). Both the live room
+    // check and w0's re-acquire must now report zero room (T-6(b) release).
+    let (gw1, _, _) = skewed.acquire_v8_with_room(1, now, 100_000);
+    assert_eq!(gw1, 70_312, "w1 receives its 15/16 primary share");
+    assert!(
+        !skewed.v8_epoch_has_class_room(0, 64),
+        "1 B floor-division rounding dust must not count as class room"
+    );
+    let (gw0_after, _, rw0_after) = skewed.acquire_v8_with_room(0, now, 4_096);
+    assert_eq!(gw0_after, 0);
+    assert_eq!(
+        rw0_after, 0,
+        "re-acquire after peers exhaust class cap must report 0 room"
+    );
+
+    // Part C: actively enforced `EqualFlowSuppress` deliberately caps workers
+    // below `cap`; it must report 0 under-grant room and `v8_epoch_has_class_room == false`
+    // so suppressed classes release residual capacity under T-6(b).
+    let eq = SharedCoSQueueLease::new_v8_with_rate_mode(
+        50_000_000,
+        4 * 1024 * 1024,
+        2,
+        1,
+        V8RateMode::EqualFlowSuppress,
+    );
+    eq.rehydrate_worker_active_count(0, 4);
+    eq.rehydrate_worker_active_count(1, 1);
+    for epoch in 1..=2u64 {
+        let t = epoch * EPOCH_DURATION_NS;
+        let _ = eq.acquire_v8_with_room(0, t, 8_000);
+        let _ = eq.acquire_v8_with_room(1, t, 1_800);
+    }
+    let t3 = 3 * EPOCH_DURATION_NS;
+    let _ = eq.acquire_v8_with_room(1, t3, 1);
+    assert!(
+        eq.v8_equal_flow_enforced(),
+        "premise: EqualFlowSuppress must be actively enforcing"
+    );
+    let (_g_eq, c_eq, r_eq) = eq.acquire_v8_with_room(0, t3, 8_000);
+    assert_eq!(c_eq, AcquireV8ShortfallCause::ShareExhausted);
+    assert_eq!(
+        r_eq, 0,
+        "actively enforced EqualFlowSuppress must not report under-grant room"
+    );
+    assert!(
+        !eq.v8_epoch_has_class_room(0, 64),
+        "live room check must return false under active EqualFlowSuppress"
+    );
+}
+
+#[test]
 fn v8_acquire_respects_aggregate_cap_under_serial_calls() {
     // Force two workers each with 1 active flow → fair_share = cap/2 each.
     // Serial calls should not collectively exceed cap.

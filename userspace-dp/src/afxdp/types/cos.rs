@@ -676,15 +676,15 @@ pub(in crate::afxdp) struct CoSInterfaceRuntime {
     pub(in crate::afxdp) tokens: u64,
     pub(in crate::afxdp) nonexact_surplus_under_exact_tokens: u64,
     pub(in crate::afxdp) nonexact_surplus_under_exact_last_refill_ns: u64,
-    /// #18748: whether each parked exact queue demanded its reservation when
-    /// it parked (one bit per index into `queues`). A queue parked on ROOT
-    /// with its own tokens covering its head demands; a queue parked on its
-    /// own tokens does not. Recorded by the selectors at the park site
-    /// (`record_exact_park_demand`) so a parked queue's demand is read in
-    /// O(1) instead of re-running the MQFQ head search, which walks every
-    /// active flow bucket, on each publish and surplus build. Bits of
-    /// runnable queues are stale and never read.
+    /// #18748 / #19031: O(1) parked exact-queue demand masks (one bit per
+    /// `queues` index; runnable bits are stale and never read).
+    /// `parked_exact_demand`: root-parked with own tokens >= head (also gates
+    /// #19100 colocated turns). `parked_v8_undergrant_demand`: own-token-parked
+    /// on v8 `ShareExhausted` while aggregate class cap has headroom (kept
+    /// separate from `parked_exact_demand`; `local_exact_demand_mask` checks
+    /// live class headroom via `v8_epoch_has_class_room` for T-6(b) release).
     pub(in crate::afxdp) parked_exact_demand: ExactDemandQueueMask,
+    pub(in crate::afxdp) parked_v8_undergrant_demand: ExactDemandQueueMask,
     /// #18748 (the demand-gated pool floor): the last time a non-exact batch
     /// build on this root saw an exact class with work (0 = never). The pool
     /// floor stays on for `COS_EXACT_FLOOR_HOLD_NS` after it.

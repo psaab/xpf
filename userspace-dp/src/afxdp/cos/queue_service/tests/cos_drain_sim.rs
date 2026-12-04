@@ -363,6 +363,10 @@ pub(super) struct SimDiag {
     pub(super) tx_blocked_steps: u64,
     /// Steps on which any worker had published exact demand.
     pub(super) demand_steps: u64,
+    /// #19031 discrimination: non-exact bytes sent in drain passes where any
+    /// exact class was present in the demand mask vs absent from it.
+    pub(super) nonexact_bytes_with_demand: u64,
+    pub(super) nonexact_bytes_without_demand: u64,
 }
 
 /// The marks of `Outcome::exact_class_bytes_by_mark`.
@@ -687,6 +691,7 @@ pub(super) fn simulate(arm: &Arm, seed: u64) -> Outcome {
                 }
                 let before = tx_total(binding);
                 let nonexact_before = queue_sent(binding, nonexact_idx);
+                let demand_present = !backlog.peer_exact_demand_queue_mask(u32::MAX).is_empty();
                 drains_in_step += 1;
                 let serviced = drain_shaped_tx(binding, now, &mut recycles);
                 descs.clear();
@@ -704,6 +709,11 @@ pub(super) fn simulate(arm: &Arm, seed: u64) -> Outcome {
                     if nonexact_sent > 0 {
                         d.nonexact_drains += 1;
                         d.nonexact_drain_bytes += nonexact_sent;
+                        if demand_present {
+                            d.nonexact_bytes_with_demand += nonexact_sent;
+                        } else {
+                            d.nonexact_bytes_without_demand += nonexact_sent;
+                        }
                     }
                     if sent > nonexact_sent {
                         d.exact_drains += 1;
