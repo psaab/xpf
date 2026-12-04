@@ -184,15 +184,22 @@ func bgpNeighborAuthoredIsGlobal(own []string) bool {
 	return !hasNonEmptyPolicy(own)
 }
 
-// bgpNeighborExportRef / bgpNeighborImportRef are what the four neighbor render
-// sites call: the effective route-map name for the attachment, "" for none.
-func bgpNeighborExportRef(n *config.BGPNeighbor, bgp *config.BGPConfig, globalExportChain []string, po *config.PolicyOptionsConfig) string {
+// bgpNeighborExportChainRef resolves the neighbor's export policy chain or the
+// #7625 emptied-chain deny ("" when no authored chain applies). Neighbor render
+// sites in protocols_render_bgp.go do NOT call this directly: they call
+// bgpNeighborExportRef (bgp_default_export_15157.go), which wraps this helper
+// and adds the #15157 generated default-export map when the instance has
+// origination and the chain resolves to "".
+func bgpNeighborExportChainRef(n *config.BGPNeighbor, bgp *config.BGPConfig, globalExportChain []string, po *config.PolicyOptionsConfig) string {
 	return bgpChainRefOrEmptiedDeny(
 		bgpNeighborAuthoredExport(n, bgp),
 		bgpNeighborExportChain(n, globalExportChain, po), po,
 		bgpNeighborAuthoredIsGlobal(n.Export))
 }
 
+// bgpNeighborImportRef is what the neighbor render sites in
+// protocols_render_bgp.go call for inbound attachments (paired with
+// bgpNeighborExportRef for outbound): the effective route-map name, "" for none.
 func bgpNeighborImportRef(n *config.BGPNeighbor, bgp *config.BGPConfig, globalImportChain []string, po *config.PolicyOptionsConfig) string {
 	return bgpChainRefOrEmptiedDeny(
 		bgpNeighborAuthoredImport(n, bgp),
@@ -211,7 +218,7 @@ func bgpUsesEmptiedChainDeny(bgp *config.BGPConfig, po *config.PolicyOptionsConf
 		if n == nil {
 			continue
 		}
-		if bgpNeighborExportRef(n, bgp, globalExportChain, po) == emptiedChainDenyName {
+		if bgpNeighborExportChainRef(n, bgp, globalExportChain, po) == emptiedChainDenyName {
 			return true
 		}
 		if bgpNeighborImportRef(n, bgp, globalImportChain, po) == emptiedChainDenyName {

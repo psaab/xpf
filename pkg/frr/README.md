@@ -860,9 +860,11 @@ into two shapes, because they are not the same defect:
 **Emptied → bounded deny.** Every member unresolvable meant no `route-map`
 line at all, and an *absent* attachment is the one shape FRR permits. So the
 direction the operator filtered hardest ended up unfiltered — a hole, not a
-degradation. The attachment sites now resolve through `bgpNeighborImportRef` /
-`bgpNeighborExportRef` (`policy_chain_emptied_deny_7625.go`), which reference a
-reserved `xpf-emptied-chain-xpf-chain` deny. Reference and definition are
+degradation. The attachment sites now resolve through `bgpNeighborImportRef`
+(`policy_chain_emptied_deny_7625.go`) / `bgpNeighborExportRef`
+(`bgp_default_export_15157.go`, wrapping `bgpNeighborExportChainRef` in
+`policy_chain_emptied_deny_7625.go`), which reference a reserved
+`xpf-emptied-chain-xpf-chain` deny. Reference and definition are
 emitted together, so #6807's "every referenced name is defined in this section"
 property holds **by construction** rather than by the reference being dropped.
 The name is quarantine-counted, so it shows up in

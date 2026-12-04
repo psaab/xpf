@@ -1080,7 +1080,7 @@ func ResolveTopUpPrefix15082(editPath, parts []string, quoted []bool) (target, i
 			// navigation. With a command, consume it.
 			n = v
 			rest = 2
-		} else if isAllDigits15082(parts[1]) {
+		} else if isNonEmptyASCIIDigits(parts[1]) {
 			// Numeric but out of range: malformed, never guess.
 			return nil, nil, nil, false
 		}
@@ -1146,7 +1146,10 @@ func parseUpCount15082(tok string) (int, error) {
 	return v, nil
 }
 
-func isAllDigits15082(tok string) bool {
+// isNonEmptyASCIIDigits reports whether tok is non-empty and consists solely
+// of ASCII digits ('0'..'9'). Unlike secret.go's isAllDigits (which returns
+// true on "" for an empty port), an empty token returns false here.
+func isNonEmptyASCIIDigits(tok string) bool {
 	if tok == "" {
 		return false
 	}

@@ -88,15 +88,16 @@ func bgpNeighborNeedsDefaultExport15157(n *config.BGPNeighbor, bgp *config.BGPCo
 	if !bgpExportBGPOnlyDefault15157(bgp, po) {
 		return false
 	}
-	ref := bgpNeighborExportRef(n, bgp, globalExportChain, po)
+	ref := bgpNeighborExportChainRef(n, bgp, globalExportChain, po)
 	return ref == ""
 }
 
-// bgpNeighborExportRef15157 is the export attachment the render sites
-// use: the normal chain reference (or the #7625 emptied deny), else the
-// generated default-export map when #15157 requires it, else "".
-func bgpNeighborExportRef15157(n *config.BGPNeighbor, bgp *config.BGPConfig, globalExportChain []string, po *config.PolicyOptionsConfig) string {
-	if ref := bgpNeighborExportRef(n, bgp, globalExportChain, po); ref != "" {
+// bgpNeighborExportRef is what the neighbor export render sites in
+// protocols_render_bgp.go call: the normal chain reference or the #7625
+// emptied-chain deny (via bgpNeighborExportChainRef), else the generated
+// default-export map when #15157 requires it, else "".
+func bgpNeighborExportRef(n *config.BGPNeighbor, bgp *config.BGPConfig, globalExportChain []string, po *config.PolicyOptionsConfig) string {
+	if ref := bgpNeighborExportChainRef(n, bgp, globalExportChain, po); ref != "" {
 		return ref
 	}
 	if bgpNeighborNeedsDefaultExport15157(n, bgp, globalExportChain, po) {

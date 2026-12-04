@@ -626,6 +626,10 @@ bad idea".
 - **Helpers over duplication, always.** The moment you write the same
   formula in two places, even if they look right today, extract it.
   This is a future-correctness guarantee, not a style choice.
+- **No same-package `<name><issue>` twins (#17275).** A fix that changes what
+  callers must use changes or renames the old function rather than adding
+  `<name><issue>` beside `<name>` in the same package (guarded by
+  `pkg/refactoraudit/issue_suffix_twins_17275_test.go`).
 - **Operator-visible units match operator config.** Tests that exercise
   admission boundaries use the same units the operator types. If the
   operator writes `buffer-size 125k` and that parses to 125000 bytes,

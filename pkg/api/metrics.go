@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1467,7 +1466,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	// across scrapes (Go map iteration is not).
 	if c.deps.managedServiceReloadOwedFn != nil {
 		owed := c.deps.managedServiceReloadOwedFn()
-		for _, svc := range sortedKeys6800(owed) {
+		for _, svc := range sortedKeys(owed) {
 			v := 0.0
 			if owed[svc] {
 				v = 1
@@ -1478,7 +1477,7 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 	}
 	if c.deps.managedServiceReloadFailuresFn != nil {
 		failures := c.deps.managedServiceReloadFailuresFn()
-		for _, svc := range sortedKeys6800(failures) {
+		for _, svc := range sortedKeys(failures) {
 			c.emitConstMetric(ch, c.managedServiceReloadFailures,
 				prometheus.CounterValue, float64(failures[svc]), svc)
 		}
@@ -1865,18 +1864,6 @@ func bucketUpperBoundNs(i int) uint64 {
 
 func policyCounterID(policySetID uint32, ruleIndex int) uint32 {
 	return dpuserspace.PolicyCounterID(policySetID, uint32(ruleIndex))
-}
-
-// sortedKeys6800 returns a map's keys in a stable order. Prometheus does not
-// require a sample order, but an unstable one makes a golden scrape diff noise
-// and makes a test that reads "the first sample" quietly nondeterministic.
-func sortedKeys6800[V any](m map[string]V) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // collectHelperCrashEpisodes emits #8397's

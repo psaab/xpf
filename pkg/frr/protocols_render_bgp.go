@@ -516,7 +516,7 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 				// references the composed route-map that preserves the ordered
 				// Junos policy chain (#5277) instead of dropping all but the
 				// last.
-				rm := bgpNeighborExportRef15157(n, bgp, globalExportChain, policyOptions)
+				rm := bgpNeighborExportRef(n, bgp, globalExportChain, policyOptions)
 				if alias := m.narrowedAliasRef10129(n, bgp, globalExportChain, policyOptions, true); alias != "" {
 					rm = alias
 				}
@@ -569,7 +569,7 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 					fmt.Fprintf(b, "  neighbor %s default-originate\n", n.Address)
 				}
 				writeBGPMaximumPrefix15010(b, n.Address, "inet6", bgpPrefixLimitInet6_15010(n))
-				rm := bgpNeighborExportRef15157(n, bgp, globalExportChain, policyOptions)
+				rm := bgpNeighborExportRef(n, bgp, globalExportChain, policyOptions)
 				if alias := m.narrowedAliasRef10129(n, bgp, globalExportChain, policyOptions, true); alias != "" {
 					rm = alias
 				}
