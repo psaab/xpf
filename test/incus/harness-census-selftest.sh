@@ -697,12 +697,43 @@ fi
 # ── cell L — the real tree must be GREEN ──────────────────────────────────
 # This is what `make harness-census` runs. Kept here so the self-test and the
 # gate cannot drift into testing different things.
-out="$(sh "$CENSUS" 2>&1)" && rc=0 || rc=$?
+out="$(CENSUS_VERBOSE=1 sh "$CENSUS" 2>&1)" && rc=0 || rc=$?
 if [[ $rc -eq 0 ]]; then
 	ok "the real tree passes the census ($(printf '%s' "$out" | sed -n 's/^harness census: \(.*\)$/\1/p' | head -1))"
 else
 	bad "the real tree FAILS the census — a harness was added or a recipe removed"
 	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+# ── #18785: test/mutation/*.sh is in the default census scope ─────────────
+# Runs against the real tree with NO CENSUS_HARNESS_GLOBS override so the
+# default glob itself is exercised: all three test/mutation/*.sh scripts must
+# classify REACHED, and removing selftest-shim-ext-parity-acceptance.sh's
+# Makefile reach must RED the census naming it.
+if [[ $rc -eq 0 &&
+	"$out" == *"test/mutation/shim-ext-parity-acceptance.sh"* &&
+	"$out" == *"test/mutation/selftest-shim-ext-parity-acceptance.sh"* &&
+	"$out" == *"test/mutation/selftest-bpf-exist-cannot-create_6923.sh"* ]]; then
+	ok "#18785 default census scope reaches all three test/mutation/*.sh harnesses"
+else
+	bad "#18785 default census scope did not reach all test/mutation/*.sh harnesses (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+MK_NO_SHIM="$WORK/Makefile.no-shim-selftest"
+grep -v 'selftest-shim-ext-parity-acceptance\.sh' "$REPO_ROOT/Makefile" >"$MK_NO_SHIM"
+if cmp -s "$REPO_ROOT/Makefile" "$MK_NO_SHIM"; then
+	bad "#18785 fixture: removing selftest-shim-ext-parity-acceptance.sh changed nothing in Makefile"
+else
+	out="$(CENSUS_MAKEFILE="$MK_NO_SHIM" sh "$CENSUS" 2>&1)" && rc=0 || rc=$?
+	if [[ $rc -ne 0 &&
+		"$out" == *"UNREACHED and undeclared"* &&
+		"$out" == *"test/mutation/selftest-shim-ext-parity-acceptance.sh"* ]]; then
+		ok "#18785 removing selftest-shim-ext-parity-acceptance.sh's Makefile reach reds the default census"
+	else
+		bad "#18785 removing selftest-shim-ext-parity-acceptance.sh's Makefile reach did not red the census (rc=$rc)"
+		printf '%s\n' "$out" | sed 's/^/         /' >&2
+	fi
 fi
 
 # ── #9006: the UNTRACKED branch, asserted in BOTH directions ──────────────
