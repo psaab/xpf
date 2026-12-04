@@ -687,7 +687,7 @@ type Store struct {
 // without one would trade this precise boot-time error for a delayed
 // nil-pointer panic on the first Load/Save/commit.
 func New(filePath string) (*Store, error) {
-	dbDir := filepath.Join(filepath.Dir(filePath), ".configdb")
+	dbDir := dbDirFor(filePath)
 	db, err := NewDB(dbDir)
 	if err != nil {
 		return nil, fmt.Errorf("config db %s unusable: %w (no file-only fallback exists; refusing to run without config persistence)", dbDir, err)
@@ -697,7 +697,7 @@ func New(filePath string) (*Store, error) {
 
 	return &Store{
 		active:                 &config.ConfigTree{},
-		history:                NewHistory(50),
+		history:                NewHistory(defaultRollbackHistoryMax),
 		filePath:               filePath,
 		db:                     db,
 		journal:                journal.New(journalPath),
@@ -735,8 +735,8 @@ func (s *Store) Close() {
 // ConfigPath returns the absolute path of the primary config file this Store
 // loads from and persists to — the daemon's `-config` path (New's filePath).
 // Its DIRECTORY is the configuration ROOT that holds the on-disk state a factory
-// reset must erase: the `.configdb` SSOT + master.key (built at
-// filepath.Join(filepath.Dir(filePath), ".configdb")), the numbered text
+// reset must erase: the `.configdb` SSOT + master.key (built via
+// dbDirFor(filePath)), the numbered text
 // rollback slots (`<base>.N`), and the audit journal
 // (filepath.Join(filepath.Dir(filePath), ".config.journal")). The grpcapi
 // zeroize handler reads it so the wipe targets the ACTUAL configured root rather

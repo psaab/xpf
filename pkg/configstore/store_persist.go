@@ -109,8 +109,10 @@ func (s *Store) Load() error {
 	if tree == nil {
 		// An absent active.json is the genuine fresh-store signal ONLY when
 		// no rollback/.configdb markers survive. A numbered text rollback
-		// slot (the canonical history), a DB rollback slot, or a pending
-		// confirm record proves this store previously persisted configuration.
+		// slot (the canonical history) or a .configdb recovery marker
+		// (historyArtifactNames: confirm.json, first-commit-teardown.json,
+		// api-auth-migration-staging.json) proves this store previously
+		// persisted configuration.
 		// Treating that deleted active DB as fresh would import the stale
 		// day-0 xpf.conf and the next commit would overwrite surviving history
 		// (#10297). A master.key alone is deliberately NOT a marker: encrypted
@@ -799,11 +801,7 @@ func (s *Store) absentActiveHasRecoveryMarkers() bool {
 		return true
 	}
 	for _, entry := range entries {
-		name := entry.Name()
-		switch {
-		case (strings.HasPrefix(name, "rollback.") && strings.HasSuffix(name, ".json")) ||
-			name == "confirm.json" || name == firstCommitTeardownMarkerBase ||
-			name == apiAuthMigrationStagingFilename:
+		if isHistoryArtifactName(entry.Name()) {
 			return true
 		}
 	}
@@ -834,22 +832,17 @@ func TransitGateOwnedOnDisk(configFile string) bool {
 	if ownedOnDisk(TransitOwnershipRecordPath) {
 		return true
 	}
-	dbDir := filepath.Join(dir, ".configdb")
-	if ownedOnDisk(filepath.Join(dbDir, firstCommitTeardownMarkerBase)) {
-		return true
-	}
+	dbDir := dbDirFor(configFile)
 	if entries, err := os.ReadDir(dbDir); err == nil {
 		for _, entry := range entries {
-			name := entry.Name()
-			if (strings.HasPrefix(name, "rollback.") && strings.HasSuffix(name, ".json")) ||
-				name == "confirm.json" || name == apiAuthMigrationStagingFilename {
+			if isHistoryArtifactName(entry.Name()) {
 				return true
 			}
 		}
 	} else if !os.IsNotExist(err) {
 		return true
 	}
-	for i := 1; i <= 50; i++ {
+	for i := 1; i <= defaultRollbackHistoryMax; i++ {
 		slot := filepath.Join(dir, fmt.Sprintf("%s.%d", filepath.Base(configFile), i))
 		if _, err := os.Lstat(slot); err == nil {
 			return true

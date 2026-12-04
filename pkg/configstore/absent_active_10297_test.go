@@ -196,21 +196,22 @@ func TestLoadAbsentActiveWithConfirmMarkerFailsClosed_10297(t *testing.T) {
 	}
 }
 
-// TestLoadAbsentActiveWithDBRollbackMarkerFailsClosed_10297 covers the
-// .configdb marker arm independently of the canonical text-slot arm.
-func TestLoadAbsentActiveWithDBRollbackMarkerFailsClosed_10297(t *testing.T) {
+// TestLoadAbsentActiveWithDBTeardownMarkerFailsClosed_10297 covers a non-confirm
+// .configdb recovery marker arm independently of the canonical text-slot arm.
+// (#17289 dropped the dead .configdb/rollback.N.json arm that no build ever wrote.)
+func TestLoadAbsentActiveWithDBTeardownMarkerFailsClosed_10297(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "xpf.conf")
 	newTestStoreAt(t, path)
-	marker := filepath.Join(filepath.Dir(path), ".configdb", "rollback.1.json")
-	if err := os.WriteFile(marker, []byte(`{"Children":[]}`), 0o600); err != nil {
+	marker := filepath.Join(dbDirFor(path), firstCommitTeardownMarkerBase)
+	if err := os.WriteFile(marker, []byte(firstCommitTeardownMarkerText), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	reloaded := newTestStoreAt(t, path)
 	if err := reloaded.Load(); !errors.Is(err, ErrConfigAbsentWithHistory) {
-		t.Fatalf("Load with surviving DB rollback marker = %v; want ErrConfigAbsentWithHistory", err)
+		t.Fatalf("Load with surviving teardown marker = %v; want ErrConfigAbsentWithHistory", err)
 	}
 	if !reloaded.EverCommitted() {
-		t.Fatal("surviving DB rollback marker: EverCommitted=false; want true")
+		t.Fatal("surviving teardown marker: EverCommitted=false; want true")
 	}
 }

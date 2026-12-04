@@ -113,7 +113,7 @@ func (s *Store) rollbackMetadataPath() string {
 	if s.db != nil {
 		return filepath.Join(s.db.dir, rollbackMetadataFilename)
 	}
-	return filepath.Join(filepath.Dir(s.filePath), ".configdb", rollbackMetadataFilename)
+	return filepath.Join(dbDirFor(s.filePath), rollbackMetadataFilename)
 }
 
 func rollbackSlotHash(data []byte) string {
@@ -577,7 +577,7 @@ func (s *Store) rollbackActivePath() string {
 	if s.db != nil {
 		return s.db.activePath()
 	}
-	return filepath.Join(filepath.Dir(s.filePath), ".configdb", "active.json")
+	return ActiveDBPath(dbDirFor(s.filePath))
 }
 
 func (s *Store) rollbackActiveBindingForWrite() (string, rollbackSlotIdentity) {
@@ -688,7 +688,7 @@ func (s *Store) apiAuthMigrationStagingPath() string {
 	if s.db != nil {
 		return filepath.Join(s.db.dir, apiAuthMigrationStagingFilename)
 	}
-	return filepath.Join(filepath.Dir(s.filePath), ".configdb", apiAuthMigrationStagingFilename)
+	return filepath.Join(dbDirFor(s.filePath), apiAuthMigrationStagingFilename)
 }
 
 func (s *Store) writeAPIAuthMigrationStaging(oldHash string, oldIdentity rollbackSlotIdentity, newHash string,

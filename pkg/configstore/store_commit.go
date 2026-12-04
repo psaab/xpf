@@ -2049,7 +2049,7 @@ func (s *Store) rollbackPath(n int) string {
 // Must be called under write lock.
 //
 // All slots are canonical rollback history (loadRollbackHistory reads them
-// at boot; the DB rollback slots have no production callers). Every slot is
+// at boot; the unused DB rollback API was removed in #13469). Every slot is
 // written durably so a successful commit cannot leave any rollback target
 // as a zero-length or otherwise unsynced file after a power cut. One trailing
 // SyncDir also makes the whole shuffle and stale-slot unlinks durable.

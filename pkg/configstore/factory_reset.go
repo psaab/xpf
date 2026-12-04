@@ -801,9 +801,10 @@ func canonicalForbiddenAlias(resolved string) string {
 //     with the key that decrypts it. Without the barrier both unlinks sit in
 //     the page cache and the filesystem is free to persist the ciphertext
 //     removal while losing the key removal, breaking the guarantee.
-//   - .configdb/            — the SSOT: active.json, candidate.json,
-//     rollback.N.json. Store.Load reloads active.json on the next boot, so the
-//     whole tree must go or the "erased" config is restored.
+//   - .configdb/            — the SSOT: active.json, confirm.json,
+//     rollback-metadata.json, and durable recovery/state markers. Store.Load
+//     reloads active.json on the next boot, so the whole tree must go or the
+//     "erased" config is restored.
 //   - .configdb.restore.partial / .configdb.old — key-bearing DB recovery copies
 //     that can remain after an interrupted rollback restore (#9236).
 //   - tls/                     — the generated REST API certificate and private
@@ -894,12 +895,12 @@ func FactoryResetConfigDirWithSync(configDir, configBase string, syncDir func(st
 	var skipped []SymlinkedTarget
 	var hardlinks []HardlinkedPath
 
-	dbDir := filepath.Join(configDir, ".configdb")
+	dbDir := dbDirIn(configDir)
 	// #9013: this check precedes EVERY removal in the DB block, and the ordering
 	// is the whole point. If .configdb is a symlink, the key removal resolves
 	// THROUGH it and destroys the real master.key, while the RemoveAll that
-	// follows only unlinks the directory link — leaving active.json /
-	// candidate.json / rollback.N.json behind. Checking afterwards, or merely
+	// follows only unlinks the directory link — leaving active.json and the
+	// .configdb state markers behind. Checking afterwards, or merely
 	// folding the error in later, would still have destroyed the key first.
 	if sk, isLink := SymlinkTarget(dbDir); isLink {
 		slog.Warn("zeroize: .configdb is a symlink; NOT erasing it — removing it "+
@@ -1129,8 +1130,9 @@ func eraseConfigDB(dbDir string, fail func(error), syncDir func(string) error) [
 		// fail() excludes (nothing was removed, so nothing to make durable).
 		fail(syncDir(dbDir))
 	}
-	// The config SSOT (active.json, candidate.json, rollback.N.json + any
-	// residual key). RemoveAll erases the whole tree and is nil on absent.
+	// The config SSOT (active.json, confirm.json, rollback-metadata.json,
+	// state markers, and any residual key). RemoveAll erases the whole tree and
+	// is nil on absent.
 	fail(os.RemoveAll(dbDir))
 	return skipped
 }
