@@ -121,11 +121,6 @@ func TestCompileZonesKeepsControlPlaneNetdevsOutOfTheAttachSet18740(t *testing.T
 		t.Fatalf("pendingXDP = %v, want only the dataplane link %d: control-plane netdevs "+
 			"must never reach the shim's attach set (#18740)", got, dataLink18740.index)
 	}
-	for _, ifidx := range result.pendingTC {
-		if ifidx == ctrlLink18740.index || ifidx == mgmtLink18740.index {
-			t.Fatalf("pendingTC carries control-plane ifindex %d", ifidx)
-		}
-	}
 	for _, want := range []netdev18740{ctrlLink18740, mgmtLink18740} {
 		var found *UnarmedSurface
 		for i := range result.unarmedSurfaces {

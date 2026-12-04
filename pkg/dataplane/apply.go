@@ -332,16 +332,11 @@ func (m *Manager) Telemetry() Telemetry {
 	return NewDataPlaneTelemetry(m)
 }
 
+// ApplyConfig is retired along with the legacy eBPF forwarding backend
+// (#1373, #17297). Production config apply runs through
+// (*userspace.Manager).ApplyConfig.
 func (m *Manager) ApplyConfig(ctx context.Context, cfg *config.Config) (*ApplyResult, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
-	if _, err := m.Compile(cfg); err != nil {
-		return nil, err
-	}
-	return m.LastApplyResult(), nil
+	return nil, ErrEBPFBackendRetired
 }
 
 func (m *Manager) LastApplyResult() *ApplyResult {

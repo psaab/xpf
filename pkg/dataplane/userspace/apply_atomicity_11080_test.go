@@ -303,3 +303,16 @@ func TestCompileUsesPostCompileVLANSnapshot11080(t *testing.T) {
 			got, vlanIfindex)
 	}
 }
+
+func TestApplyConfigHonorsCanceledContextBeforeCompile(t *testing.T) {
+	m := New()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := m.ApplyConfig(ctx, nil); err != context.Canceled {
+		t.Fatalf("ApplyConfig canceled error = %v, want context.Canceled", err)
+	}
+	if got := m.LastApplyResult(); got != nil {
+		t.Fatalf("LastApplyResult after canceled apply = %+v, want nil", got)
+	}
+}

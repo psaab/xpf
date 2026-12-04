@@ -102,7 +102,7 @@ func TestDetachXDPIsSerializedWithFenceLease7547(t *testing.T) {
 var serializingAuthority = map[string]string{
 	// Measured, not assumed — the census below rejected an earlier hand-written
 	// version of this map, which is the point of having it.
-	"pkg/dataplane/compiler.go:Compile": "dataplane XDP ownership lease plus daemon applySem",
+	// (#17297 retired pkg/dataplane/compiler.go:Compile and its duplicate attach loop.)
 	// #19110: the refusal-retry loop, and since R23 NEW-2 the ONLY AttachXDP
 	// call of both attach paths. attachUserspaceShimXDP (the compile, under
 	// applySem) and attachShimOne (the #14133 refresh / status-loop

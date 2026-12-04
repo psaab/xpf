@@ -43,10 +43,9 @@ import (
 // from the source without removing it here also fails: "fixing" one of these
 // would silently change a documented best-effort contract, so it must be a
 // deliberate edit to this table.
+// #17297 retired (*Manager).Compile and its redirect_capable write, leaving
+// UpdatePolicyScheduleState as the sole deliberate discard.
 var discardedUpdateAllowlist = map[string]string{
-	"compiler.go:(*Manager).Compile": "redirect_capable is a per-interface optimisation HINT whose " +
-		"unset default fails safe (XDP_PASS to the kernel forwarding path), and this is the " +
-		"config-commit path, not an operator clear.",
 	"maps_policy.go:(*Manager).UpdatePolicyScheduleState": "#3780: the function's documented contract " +
 		"is that it ALWAYS reports success so the daemon's scheduler self-heal never spins on this " +
 		"retired eBPF path, which pkg/dataplane/userspace shadows at runtime.",
@@ -264,7 +263,7 @@ func TestNoUndocumentedDiscardedMapUpdate(t *testing.T) {
 			"so a clean result here means nothing was examined")
 	}
 	if len(sc.discards) == 0 {
-		t.Fatal("the scan matched ZERO discarded calls, but the two allowlisted deliberate discards " +
+		t.Fatal("the scan matched ZERO discarded calls, but the allowlisted deliberate discard " +
 			"must always be found; the discard-shape detection is broken")
 	}
 

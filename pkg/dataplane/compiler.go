@@ -20,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cilium/ebpf"
 	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
@@ -265,11 +264,10 @@ type CompileResult struct {
 	// attachment reconciliation failed after the accepted snapshot advanced.
 	// ApplyResult copies this stable operator surface.
 	DetachedWithErrors []int
-	// pendingXDP/TC collect interface indexes for deferred program attachment.
-	// Attachment happens AFTER all compilation phases so that link.Update()
-	// atomically switches to programs with fully-populated maps.
+	// pendingXDP collects interface indexes for deferred XDP shim attachment.
+	// Attachment happens AFTER all compilation phases so the shim only attaches
+	// once compilation and pre-mutation validation succeed.
 	pendingXDP          []int
-	pendingTC           []int
 	tunnelIfindexes     map[int]bool // tunnel interfaces: XDP ingress only, no redirect
 	genericXDPIfindexes map[int]bool // interfaces that must use generic XDP only
 
@@ -414,49 +412,6 @@ func (r *CompileResult) fetchLinkByIndex(idx int) (netlink.Link, error) {
 		r.linkCache[name] = link
 	}
 	return link, nil
-}
-
-// skipGenericAttachForVLANChild reports whether the generic-attach loop should
-// SKIP ifidx entirely because the VLAN parent it delegates to already fell back
-// to generic XDP. Attaching generic XDP to the child as well can raise EEXIST on
-// the parent, since the parent's generic hook already sees the tagged frames
-// (netif_receive_generic_xdp runs before kernel VLAN demuxing in
-// __netif_receive_skb_core).
-//
-// #6917: the parent is read from LinkAttrs.ParentIndex, which is only a VLAN
-// delegation once the KIND and the NAMESPACE are proven — see
-// vlanDelegationDefect. vishvananda/netlink folds IFLA_LINK into that field for
-// every link kind, so on an unproven device it can be a veth's peer or an
-// ifindex belonging to another namespace, free to alias a local interface
-// numerically. Read blind, an aliased value that happens to name a locally
-// failed interface returns true here and the interface gets NO XDP attach at
-// all: a live forwarding surface with no program on it.
-//
-// So an unproven device NEVER skips. Falling through to the generic attach is
-// the direction that cannot hide a surface, and the WARN names why.
-//
-// SECOND BELT, and labelled as one. The only production writer of
-// genericXDPIfindexes is the VLAN-child append in compiler_iface.go, whose
-// ifindex now comes from an adoption that refuses a wrong-kind or foreign
-// device (#6916) — so this is not independently reachable in first-order
-// production and is not claimed to be. What it covers is the distance between
-// check and use: the adoption runs in compile phase 2 through
-// netlink.LinkByName, this runs in the attach loop after program load through
-// cachedLinkByIndex, and the cache holds this child only when a unit MTU
-// happened to be configured. The two are not guaranteed to be looking at the
-// same device.
-func (r *CompileResult) skipGenericAttachForVLANChild(ifidx int, failedNativeXDP map[int]bool) bool {
-	link, err := r.cachedLinkByIndex(ifidx)
-	if err != nil {
-		return false
-	}
-	if why := vlanDelegationDefect(link); why != "" {
-		slog.Warn("VLAN child is not a local 802.1Q delegation; not skipping its "+
-			"XDP attach on an unverifiable parent", "ifindex", ifidx, "why", why)
-		return false
-	}
-	parentIfindex := link.Attrs().ParentIndex
-	return parentIfindex > 0 && failedNativeXDP[parentIfindex]
 }
 
 // peekLinkByIndex resolves idx WITHOUT writing to the result's link caches.
@@ -806,145 +761,11 @@ func (m *Manager) rethRecoveryExclusionsSnapshot() map[string]struct{} {
 	return copied
 }
 
+// Compile is retired along with the legacy eBPF forwarding backend (#1373,
+// #17297). Production config compilation runs through
+// (*userspace.Manager).Compile -> (*Manager).CompileUserspaceShim.
 func (m *Manager) Compile(cfg *config.Config) (*CompileResult, error) {
-	result, err := CompileConfig(m, cfg, m.lastCompile != nil)
-	if err != nil {
-		return nil, err
-	}
-
-	// Scoped early-warning gate (#5836): if an interface XPF actually
-	// references (result.pendingXDP) exceeds MaxInterfaces, fail with a
-	// named-interface error. Scoping to the compiled port set means an
-	// unrelated high-ifindex host link no longer aborts every compile. See
-	// issue #814 — the call-site cap checks in loader.go's AddTxPort and
-	// userspace/maps_sync.go remain the real fail-closed guardrails since
-	// interfaces can appear via netlink at any time; this preflight just
-	// makes the first-compile failure legible.
-	if err := m.preflightCheckIfindexCaps(ifindexSet(result.pendingXDP)); err != nil {
-		return nil, err
-	}
-
-	// eBPF-specific: attach XDP/TC programs AFTER all maps are populated.
-	// link.Update() atomically switches to programs with complete config.
-	for _, ifidx := range result.pendingTC {
-		// Skip TC egress for tunnel interfaces — kernel forwards the
-		// inner packet to the tunnel device before encapsulation, and
-		// TC egress would see it with ingress_ifindex != 0 and drop it.
-		if result.tunnelIfindexes[ifidx] {
-			m.DetachTC(ifidx)
-			slog.Info("skipping TC for tunnel interface", "ifindex", ifidx)
-			continue
-		}
-		if err := m.AttachTC(ifidx); err != nil {
-			if !strings.Contains(err.Error(), "already attached") {
-				return nil, fmt.Errorf("attach TC to ifindex %d: %w", ifidx, err)
-			}
-		}
-	}
-
-	if len(result.pendingXDP) > 0 {
-		// #2114 A3: OPTIONAL access — an absent redirect_capable SKIPS the
-		// redirect-map population and CONTINUES into the attachment work
-		// (master's exact outcome; this path is CompileConfig-gated to the
-		// armed state upstream).
-		rcMap, _, _ := m.lookupMapLocked("redirect_capable")
-
-		// Populate redirect_capable BEFORE link.Update() swaps programs.
-		// Skip tunnel interfaces — bpf_redirect_map sends Ethernet frames
-		// but POINTOPOINT tunnels (GRE, ip6gre, XFRM) expect raw IP.
-		// Those interfaces still get XDP for ingress decapsulated traffic.
-		if rcMap != nil {
-			for _, ifidx := range result.pendingXDP {
-				if result.tunnelIfindexes[ifidx] {
-					continue
-				}
-				// #6959 DELIBERATE DISCARD (allowlisted in
-				// discarded_map_update_6959_test.go). redirect_capable is
-				// a per-interface OPTIMISATION HINT, not policy: an unset
-				// flag makes xdp_forward take XDP_PASS and hand the packet
-				// to the kernel forwarding path instead of
-				// bpf_redirect_map, which is slower but forwards
-				// correctly. The default is unset, so a rejected write
-				// fails SAFE. This is also the config-commit path, not an
-				// operator clear — a hard error here aborts a commit over
-				// a lost performance hint. The absent-map skip above is
-				// the matching #2114 A3 optional-access contract.
-				rcMap.Update(uint32(ifidx), uint8(1), ebpf.UpdateAny)
-			}
-		}
-
-		// Try native XDP first on non-tunnel interfaces.
-		// Tunnel interfaces (GRE, ip6gre, XFRM) lack native XDP support
-		// and must always use generic mode. A native attach failure on one
-		// interface should not force unrelated interfaces into generic mode.
-		failedNativeXDP := make(map[int]bool)
-		for _, ifidx := range result.pendingXDP {
-			if result.tunnelIfindexes[ifidx] || result.genericXDPIfindexes[ifidx] {
-				continue // tunnels always get generic below
-			}
-			if err := m.AttachXDP(ifidx, false); err != nil {
-				if strings.Contains(err.Error(), "already attached") {
-					continue
-				}
-				// #864: raise to WARN so operators at default log level
-				// see the demotion.  Generic XDP runs in skb-mode with
-				// significantly higher CPU cost and a ~6 Gbps cap.
-				slog.Warn("native XDP unavailable; falling back to generic (skb-mode)",
-					"ifindex", ifidx, "err", err,
-					"impact", "higher CPU, ~6 Gbps cap; fix driver/firmware to restore driver-mode XDP")
-				m.DetachXDP(ifidx)
-				failedNativeXDP[ifidx] = true
-			}
-		}
-
-		if len(failedNativeXDP) > 0 {
-			failed := make([]int, 0, len(failedNativeXDP))
-			for ifidx := range failedNativeXDP {
-				failed = append(failed, ifidx)
-			}
-			// Clear IFACE_FLAG_NATIVE_XDP only for interfaces that actually
-			// fell back to generic mode.
-			m.clearNativeXDPFlagsForIfindexes(failed)
-		}
-		// Attach remaining interfaces: generic-only for tunnels,
-		// VLAN child subinterfaces, or interfaces whose native attach failed.
-		// Skip VLAN sub-interfaces when the userspace shim is active or when
-		// their parent physical interface already fell back to generic mode.
-		// In that case the parent's generic XDP sees VLAN-tagged frames before
-		// kernel VLAN demuxing (netif_receive_generic_xdp runs first in
-		// __netif_receive_skb_core), and attaching generic XDP to the child
-		// can create a kernel-level conflict on the parent (EEXIST).
-		// Also skip with the userspace XDP shim — XDP_PASS on generic mode
-		// doesn't properly deliver NDP to kernel on VLAN devices.
-		isUserspaceShim := m.UsingUserspaceXDPShimEntryProgram()
-		for _, ifidx := range result.pendingXDP {
-			forceGeneric := failedNativeXDP[ifidx] || result.tunnelIfindexes[ifidx] || result.genericXDPIfindexes[ifidx]
-			if !forceGeneric {
-				continue // already attached native above
-			}
-			if result.genericXDPIfindexes[ifidx] && !result.tunnelIfindexes[ifidx] {
-				if isUserspaceShim {
-					continue // skip VLAN sub-interfaces — parent handles VLAN traffic
-				}
-				if result.skipGenericAttachForVLANChild(ifidx, failedNativeXDP) {
-					continue
-				}
-			}
-			if err := m.AttachXDP(ifidx, true); err != nil {
-				if !strings.Contains(err.Error(), "already attached") {
-					return nil, fmt.Errorf("attach XDP generic to ifindex %d: %w", ifidx, err)
-				}
-			}
-		}
-	}
-
-	// Record VLAN sub-interfaces so userspace-shim swaps can skip them.
-	// The shim on VLAN sub-interfaces breaks NDP because generic XDP
-	// + XDP_PASS doesn't deliver properly to kernel NDP on VLAN devices.
-	m.markVLANSubInterfaces(result)
-	m.lastCompile = result
-	m.recordApplyResult(ApplyResultFromCompileResult(result))
-	return result, nil
+	return nil, ErrEBPFBackendRetired
 }
 
 // resolveInterfaceRef parses an interface reference like "enp6s0" or "enp6s0.100"
@@ -1475,10 +1296,6 @@ func resolveAddrList(dp DataPlane, cfg *config.Config, names []string, result *C
 		}
 		return id, nil
 	}
-	isShim := false
-	if _, ok := dp.(userspaceShimCompileDataplane); ok {
-		isShim = true
-	}
 	resolve := func(name string) (uint32, error) {
 		if v4, v6, ok := config.PolicyAddressWildcardFamilies(name); ok && v4 != v6 {
 			return resolveFamily(name)
@@ -1541,18 +1358,12 @@ func resolveAddrList(dp DataPlane, cfg *config.Config, names []string, result *C
 			return id, nil
 		}
 		if cfg != nil && cfg.Security.DynamicAddress.AddressBindings[name] != nil {
-			if isShim || isValidationPass(dp) {
-				return allocSyntheticID(name)
-			}
-			return 0, fmt.Errorf("dynamic address %q has no feed prefixes in the legacy dataplane compiler", name)
+			return allocSyntheticID(name)
 		}
 		if cfg != nil {
 			if _, authored, ok := config.ZoneLocalUnqualify(name); ok {
 				if cfg.Security.DynamicAddress.AddressBindings[authored] != nil {
-					if isShim || isValidationPass(dp) {
-						return allocSyntheticID(name)
-					}
-					return 0, fmt.Errorf("dynamic address %q has no feed prefixes in the legacy dataplane compiler", authored)
+					return allocSyntheticID(name)
 				}
 			}
 		}

@@ -304,14 +304,16 @@ func TestManager_ArmedGate_FreshOutcomes(t *testing.T) {
 	if err := m.AttachTC(1); err == nil || err.Error() != "eBPF programs not loaded" {
 		t.Errorf("fresh AttachTC = %v, want master's loaded rejection", err)
 	}
-	if _, err := m.Compile(nil); err == nil || err.Error() != "nil config" {
-		t.Errorf("fresh Compile(nil) = %v, want the nil-config validation error (pure validation precedes the gate)", err)
+	// Retired legacy eBPF apply path (#17297): Compile and ApplyConfig return
+	// ErrEBPFBackendRetired unconditionally in fresh, retained, and loaded states.
+	if _, err := m.Compile(nil); !errors.Is(err, ErrEBPFBackendRetired) {
+		t.Errorf("fresh Compile(nil) = %v, want ErrEBPFBackendRetired", err)
 	}
-
-	// The CompileConfig path's own loaded rejection (the carve-out):
-	// fires on the fresh state with master's text.
-	if _, err := m.Compile(&config.Config{}); err == nil || err.Error() != "dataplane not loaded" {
-		t.Errorf("fresh Compile(empty) = %v, want master's CompileConfig loaded rejection", err)
+	if _, err := m.Compile(&config.Config{}); !errors.Is(err, ErrEBPFBackendRetired) {
+		t.Errorf("fresh Compile(empty) = %v, want ErrEBPFBackendRetired", err)
+	}
+	if _, err := m.ApplyConfig(context.Background(), &config.Config{}); !errors.Is(err, ErrEBPFBackendRetired) {
+		t.Errorf("fresh ApplyConfig(empty) = %v, want ErrEBPFBackendRetired", err)
 	}
 
 	// Class 4 getters.
@@ -370,8 +372,11 @@ func TestManager_ArmedGate_RetainedOutcomes(t *testing.T) {
 	if err := m.AttachXDP(1, false); err == nil || err.Error() != "eBPF programs not loaded" {
 		t.Errorf("retained AttachXDP = %v, want master's loaded rejection", err)
 	}
-	if _, err := m.Compile(&config.Config{}); err == nil || err.Error() != "dataplane not loaded" {
-		t.Errorf("retained Compile(empty) = %v, want master's CompileConfig loaded rejection", err)
+	if _, err := m.Compile(&config.Config{}); !errors.Is(err, ErrEBPFBackendRetired) {
+		t.Errorf("retained Compile(empty) = %v, want ErrEBPFBackendRetired", err)
+	}
+	if _, err := m.ApplyConfig(context.Background(), &config.Config{}); !errors.Is(err, ErrEBPFBackendRetired) {
+		t.Errorf("retained ApplyConfig(empty) = %v, want ErrEBPFBackendRetired", err)
 	}
 
 	// Class 4: master's missing outcomes.
@@ -1073,24 +1078,13 @@ func TestManager_ArmedGate_SeedInterfaceCounterNilGuard(t *testing.T) {
 // the mixed-method CONTINUATION behavior that a premature optional-miss
 // return would break. Skips where BPF map creation is unavailable.
 //
-// Coverage note (Codex PR #6743 r2-6 — the r1 production-coverage
-// disposition was REBUTTED and is corrected here): root
-// (*dataplane.Manager).Compile is DEAD IN PRODUCTION — the daemon's
-// runtime dataplane is always the userspace adapter, whose compile path
-// runs CompileUserspaceShim (userspace/manager_compile.go), never the
-// root Compile (compiler.go:316). The root Compile remains only as a
-// retired-DataPlane interface obligation, so its :353 continuation
-// outcome is a dead-surface property; reaching :353 in a unit test would
-// require a full successful zone compile (every required map seeded)
-// plus netlink interface mutation, which no test environment may perform
-// safely. What IS pinned: (a) the :353 read goes through the scoped
-// registry helper, so even a hypothetical live call is race-safe; (b)
-// the daemon-constructor pin in pkg/daemon
-// (TestRuntimeDataplaneNeverBareRootManager) fails if the root Manager
-// ever becomes the daemon's dataplane again — which would make :353
-// live and REQUIRE a continuation leg at that time; (c) Compile's
-// fresh/retained outcomes (the CompileConfig loaded rejection on both
-// unarmed states) are asserted directly in the fresh/retained legs above.
+// Coverage note (Codex PR #6743 r2-6, updated #17297): root
+// (*dataplane.Manager).Compile is retired (#17297) and returns
+// ErrEBPFBackendRetired directly without touching the registry (its
+// redirect_capable lookup was deleted with the legacy eBPF apply body).
+// Production compilation runs through userspace.Manager.Compile ->
+// CompileUserspaceShim (userspace/manager_compile.go). The fresh/retained
+// retirement errors are asserted directly in the fresh/retained legs above.
 func TestManager_ArmedGate_ContinuationLegsPrivileged(t *testing.T) {
 	newArray := func(st *testing.T, name string, valueSize, maxEntries uint32) *ebpf.Map {
 		m, err := ebpf.NewMap(&ebpf.MapSpec{

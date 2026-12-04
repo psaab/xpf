@@ -10,11 +10,10 @@ import (
 // TestCompileUserspaceShim_DynamicAddressAndZoneLocalAddressBook is the
 // #14335 regression: a config referencing a security dynamic-address
 // binding, or a zone-attached address-book entry/set, must succeed through
-// CompileUserspaceShim (the production userspace path), not abort in the
-// legacy pre-mutation validation. It also pins that a same-named zone-local
-// entry wins over the global entry and that a name defined only in another
-// zone does not leak, and that the legacy (non-shim) compiler stays
-// fail-closed on dynamic bindings.
+// CompileUserspaceShim (the production userspace path), not abort in
+// pre-mutation validation. It also pins that a same-named zone-local entry
+// wins over the global entry and that a name defined only in another zone
+// does not leak. (The legacy non-shim eBPF apply path was retired in #17297.)
 func TestCompileUserspaceShim_DynamicAddressAndZoneLocalAddressBook(t *testing.T) {
 	origPinPath := linkPinPath
 	linkPinPath = t.TempDir()
@@ -161,38 +160,5 @@ func TestCompileUserspaceShim_DynamicAddressAndZoneLocalAddressBook(t *testing.T
 	m2.loaded.Store(true)
 	if _, err := CompileConfig(userspaceShimCompileDataplane{Manager: m2}, leak, false, func(*CompileResult) error { return nil }); err == nil || !strings.Contains(err.Error(), `address "local-only" not found`) {
 		t.Fatalf("zone-local name leaked across zones or failed differently: %v", err)
-	}
-
-	// Fail-closed is preserved off the shim: a plain legacy dataplane
-	// (neither shim nor validation marker) must still reject a dynamic
-	// binding rather than widening it to match-any. The #4960 pre-pass
-	// itself is keyed to the shim production path, so it accepts here;
-	// legacy rejection is pinned at the compiler entry it guards.
-	legacyCfg := newCfg()
-	legacyCfg.Security.Policies = []*config.ZonePairPolicies{{
-		FromZone: "trust", ToZone: "untrust",
-		Policies: []*config.Policy{{
-			Name:   "legacy-dynamic",
-			Action: config.PolicyPermit,
-			Match: config.PolicyMatch{
-				SourceAddresses:      []string{"threat-feed"},
-				DestinationAddresses: []string{"any"},
-				Applications:         []string{"any"},
-			},
-		}},
-	}}
-	legacyCfg.Security.GlobalPolicies = nil
-	dp := &dp13162{}
-	res := &CompileResult{
-		ZoneIDs: make(map[string]uint32), addrIDs: make(map[string]uint32),
-		AppIDs: make(map[string]config.AssignedAppID), implicitSets: make(map[string]uint32),
-		nextAddrID: 1,
-	}
-	assignZoneIDs(res, legacyCfg)
-	if err := compileAddressBook(dp, legacyCfg, res); err != nil {
-		t.Fatalf("compileAddressBook(legacy): %v", err)
-	}
-	if err := compilePolicies(dp, legacyCfg, res); err == nil || !strings.Contains(err.Error(), "no feed prefixes") {
-		t.Fatalf("legacy compiler must stay fail-closed on dynamic bindings, got %v", err)
 	}
 }

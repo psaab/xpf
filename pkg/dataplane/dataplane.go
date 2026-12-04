@@ -71,18 +71,20 @@ var ErrDPDKBackendRetired = errors.New(
 )
 
 // ErrEBPFBackendRetired is returned from NewDataPlane,
-// NewRuntimeDataPlane, and Manager.Load() when caller code still asks
-// for the legacy eBPF backend after the #1476 source-removal phase of
-// the #1373 eBPF retirement umbrella.  Operators must migrate to
+// NewRuntimeDataPlane, Manager.Load(), Manager.Compile(), and
+// Manager.ApplyConfig() when caller code still asks for the legacy eBPF
+// backend after the #1476 source-removal phase of the #1373 eBPF retirement
+// umbrella (#17297).  Operators must migrate to
 // "set system dataplane-type userspace" (or omit the directive
 // entirely for the default).
 //
 // Chain A (commit-time validator validateDataplaneTypeStrictEBPF in
 // pkg/config) handles user-facing rejection at commit time; this
 // sentinel covers the runtime factory path for callers that still
-// pass TypeEBPF through, the Manager.Load() interface contract method
-// that remains in tree for DataPlane assertion compatibility, and
-// stored-config rolling-upgrade paths surfaced by AGY r4.
+// pass TypeEBPF through, the Manager.Load()/Compile()/ApplyConfig()
+// interface contract methods that remain in tree for DataPlane/RuntimeDataPlane
+// assertion compatibility, and stored-config rolling-upgrade paths surfaced
+// by AGY r4.
 var ErrEBPFBackendRetired = errors.New(
 	"the legacy eBPF dataplane backend has been retired; use " +
 		"'set system dataplane-type userspace' (see #1373)",

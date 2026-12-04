@@ -123,8 +123,13 @@ func TestCompilePoliciesAddressTokens13162(t *testing.T) {
 		}
 		assertToken("destination", dp.rules[0].DstAddrID)
 	}
-	if _, _, err := compile13162(t, cfg13162("threat-feed-addrs", "any")); err == nil || !strings.Contains(err.Error(), "no feed prefixes") {
-		t.Errorf("dynamic feed without feed data: expected fail-closed error, got %v", err)
+	// #17297 retired the legacy non-shim eBPF compiler path and folded
+	// resolveAddrList to the userspace shim behavior: dynamic address bindings
+	// allocate a non-zero synthetic address ID rather than matching any.
+	if dynDP, dynRes, err := compile13162(t, cfg13162("threat-feed-addrs", "any")); err != nil {
+		t.Errorf("dynamic feed binding: unexpected error %v", err)
+	} else if len(dynDP.rules) != 1 || dynDP.rules[0].SrcAddrID == 0 || dynRes.addrIDs["threat-feed-addrs"] == 0 {
+		t.Errorf("dynamic feed binding did not allocate a synthetic non-any ID: rules=%+v addrIDs=%v", dynDP.rules, dynRes.addrIDs)
 	}
 
 	// Mixed named + literal + wildcard: literal materializes, wildcard drops.

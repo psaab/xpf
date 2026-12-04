@@ -9,7 +9,7 @@ import (
 // #16244 trace, daemon level: config mtu -> netdev propagation already
 // happens in-order — planPhysDesired resolves one MTU per netdev and
 // mapZoneInterface writes it (attemptPhysMTU9841) BEFORE LinkSetUp and
-// before the deferred XDP attach (st.xdpIfindexes / pendingTC are only
+// before the deferred XDP attach (st.xdpIfindexes is only
 // queued in the same call, actuated after all compile phases). So the
 // MTU write survives XDP attach by construction; what cannot survive is
 // the frame itself, because the AF_XDP helper binds without

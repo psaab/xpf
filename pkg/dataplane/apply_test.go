@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -197,15 +198,18 @@ func TestOperatorSurfacesUseApplyResultMetadata(t *testing.T) {
 	}
 }
 
-func TestApplyConfigHonorsCanceledContextBeforeCompile(t *testing.T) {
+func TestManagerApplyConfigReturnsRetiredError(t *testing.T) {
 	m := New()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := m.ApplyConfig(ctx, nil); err != context.Canceled {
-		t.Fatalf("ApplyConfig canceled error = %v, want context.Canceled", err)
+	if res, err := m.ApplyConfig(context.Background(), &config.Config{}); res != nil || !errors.Is(err, ErrEBPFBackendRetired) {
+		t.Fatalf("ApplyConfig(active ctx) = (%v, %v), want (nil, ErrEBPFBackendRetired)", res, err)
+	}
+	if res, err := m.ApplyConfig(ctx, nil); res != nil || !errors.Is(err, ErrEBPFBackendRetired) {
+		t.Fatalf("ApplyConfig(canceled ctx) = (%v, %v), want (nil, ErrEBPFBackendRetired)", res, err)
 	}
 	if got := m.LastApplyResult(); got != nil {
-		t.Fatalf("LastApplyResult after canceled apply = %+v, want nil", got)
+		t.Fatalf("LastApplyResult after retired apply = %+v, want nil", got)
 	}
 }

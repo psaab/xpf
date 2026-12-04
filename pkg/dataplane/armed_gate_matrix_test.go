@@ -80,7 +80,6 @@ var managerMethodClasses = map[string]string{
 	// --- class 2: neutral-outcome, any signature, WITH the uniform
 	// synchronization rule (fresh outcome == master's missing-map outcome,
 	// byte-for-byte) ---
-	"Compile":      "class2", // redirect_capable optional skip-and-continue
 	"SessionCount": "class2", "SessionCountContext": "class2",
 	"GetMapStats":                 "class2",
 	"ClearSessionCounts":          "class2",
@@ -115,6 +114,7 @@ var managerMethodClasses = map[string]string{
 	// --- category L: lifecycle (arming/teardown path itself; ungated by
 	// construction) + the retired-path no-op stubs ---
 	"Load":                 "catL",
+	"Compile":              "catL", // retired-path stub returning ErrEBPFBackendRetired (#17297)
 	"LoadUserspaceShim":    "catL",
 	"Start":                "catL",
 	"CompileUserspaceShim": "catL",
@@ -130,7 +130,7 @@ var managerMethodClasses = map[string]string{
 	"Sessions":          "catF",
 	"SessionDeltas":     "catF",
 	"Telemetry":         "catF",
-	"ApplyConfig":       "catF", // delegates Compile (classed) then LastApplyResult
+	"ApplyConfig":       "catF", // retired-path stub returning ErrEBPFBackendRetired (#17297)
 	"LastApplyResult":   "catF",
 	"LastCompileResult": "catF",
 
@@ -349,12 +349,6 @@ var armedGateInvokeExemptions = map[string]string{
 	// cells (TestShimInterfaceAttachIsClassified19110 and the userspace refresh
 	// cells).
 	"AttachShimXDPInterfaces": "carve-out by delegation to AttachXDP: unarmed outcome asserted by AttachXDP's legs; classification by the #19110 cells",
-	// Compile's only direct registry access (redirect_capable) runs past
-	// CompileConfig's loaded check, so it never blocks pre-arm and cannot
-	// join the blocked legs; its fresh/retained outcomes are asserted
-	// directly and its armed continuation maps to production smoke (the
-	// shim registry never carries redirect_capable).
-	"Compile": "carve-out path: fresh/retained loaded-rejection asserted directly; armed continuation via production smoke",
 }
 
 // registryAccessAllowlist names the ONLY functions permitted to touch
@@ -1198,7 +1192,6 @@ type registryCallsiteManifestEntry struct {
 }
 
 var registryCallsiteManifest = []registryCallsiteManifestEntry{
-	{"compiler.go", "Compile", "map", `"redirect_capable"`, "optional"}, // leg: Compile continuation (absent redirect_capable skips AND CONTINUES into attachment work)
 	{"loader.go", "AddTxPort", "map", `"tx_ports"`, "required"},
 	{"loader.go", "AttachTC", "prog", `"tc_main_prog"`, "carveout"},     // carve-out: the pre-registry loaded rejection fires first on both unarmed states; the lookup keeps master's not-found text
 	{"loader.go", "AttachXDP", "prog", "<ident:entryProg>", "carveout"}, // carve-out

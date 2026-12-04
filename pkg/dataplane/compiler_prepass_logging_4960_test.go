@@ -486,12 +486,13 @@ func TestOverReachArmCoversEveryReachableGate_4960(t *testing.T) {
 		"compiler_nat.go:NAT64 rule-set source pool has no valid addresses, skipping rule-set": "#16422 both-pass warn-and-skip",
 		"compiler.go:policy from-zone not found, skipping zone-pair":                           "#16422 both-pass warn-and-skip",
 		"compiler.go:policy to-zone not found, skipping zone-pair":                             "#16422 both-pass warn-and-skip",
-		"base drift a (pre-#16422)":                                                            "counted on clean master (60 vs 49 accounted) before #16422; drift is recorded per-site (a-f) so the total reconciles without silently absorbing it",
-		"base drift b (pre-#16422)":                                                            "pre-existing drift (b)",
-		"base drift c (pre-#16422)":                                                            "pre-existing drift (c)",
-		"base drift d (pre-#16422)":                                                            "pre-existing drift (d)",
-		"base drift e (pre-#16422)":                                                            "pre-existing drift (e)",
-		"base drift f (pre-#16422)":                                                            "pre-existing drift (f)",
+		// #17297 removed the two isValidationPass(dp) sites in resolveAddrList
+		// when folding dynamic-address resolution to the shim path (base drift
+		// reduced from 6 to 4 entries: a-d).
+		"base drift a (pre-#16422)": "counted on clean master (60 vs 49 accounted) before #16422; drift is recorded per-site (a-d) so the total reconciles without silently absorbing it",
+		"base drift b (pre-#16422)": "pre-existing drift (b)",
+		"base drift c (pre-#16422)": "pre-existing drift (c)",
+		"base drift d (pre-#16422)": "pre-existing drift (d)",
 	}
 
 	sites := countValidationPassGates(t)

@@ -1604,8 +1604,8 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 			// #18740: the userspace dataplane never adjudicates fxp*/em*, so
 			// a shim attached here was only detached again at acceptance —
 			// two XDP program changes per commit on the HA control link.
-			// Keep them out of the attach set (XDP and TC) and record the
-			// skip; see controlplane_netdev_18740.go.
+			// Keep them out of the attach set and record the skip; see
+			// controlplane_netdev_18740.go.
 			slog.Debug("keeping control-plane netdev out of the XDP attach set",
 				"name", physName, "ifindex", physIface.Index, "class", class)
 			result.recordUnarmedSurface(
@@ -1613,22 +1613,10 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		} else {
 			// #14680: the #10915 S-tag gate fires above, before
 			// MTU/LinkSetUp; no second check here.
-			// Defer actual XDP/TC attachment to after all compile phases
-			// so link.Update() switches to programs with fully-populated maps.
+			// Defer actual XDP shim attachment to after all compile phases.
 			if !st.attachedXDP[physIface.Index] {
 				st.xdpIfindexes = append(st.xdpIfindexes, physIface.Index)
 				st.attachedXDP[physIface.Index] = true
-			}
-			// Skip TC egress for tunnel interfaces — kernel forwards
-			// the inner packet to the tunnel device, and TC egress
-			// would see it with ingress_ifindex != 0 and drop it.
-			// Tunnels need XDP for ingress (decapsulated traffic)
-			// but not TC for egress (encapsulation is kernel work).
-			if !st.tunnelIfindexes[physIface.Index] {
-				result.pendingTC = append(result.pendingTC, physIface.Index)
-			} else {
-				slog.Info("skipping TC for tunnel interface",
-					"name", physName, "ifindex", physIface.Index)
 			}
 		}
 		st.attached[physIface.Index] = true
