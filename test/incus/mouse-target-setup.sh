@@ -231,15 +231,51 @@ _mouse_test_mode_ok() {
     return 0
 }
 
-# #19036: map a lock tuple to its canonical cluster (loss/tcp/udp) under a
-# given root directory, matching with-cluster.sh (#19165).
+# #19036: validate that a lock-tuple (or test-root) path is strictly absolute,
+# lexically canonical (no `.`, `..`, `//`, or trailing `/`), and free of
+# symlinks at both the leaf and every intermediate parent directory.
+_mouse_validate_lock_path() {
+    local label="$1" raw="$2" stripped cur lex phys
+    if [[ -z "$raw" || "$raw" != /* ]]; then
+        echo "REFUSE: ${label} must be an absolute path, got '${raw}'; nothing was changed (#19036)" >&2
+        return 2
+    fi
+    stripped="$raw"
+    while [[ "$stripped" != "/" && "$stripped" == */ ]]; do
+        stripped="${stripped%/}"
+    done
+    # Walk the stripped leaf and every ancestor directory to reject symlinks at
+    # any level (including dangling or circular symlinks and multi-slash forms
+    # like `path//`).
+    cur="$stripped"
+    while :; do
+        if [[ -L "$cur" ]]; then
+            echo "REFUSE: ${label} path '${raw}' traverses symlink '${cur}'; nothing was changed (#19036)" >&2
+            return 2
+        fi
+        [[ "$cur" == "/" ]] && break
+        cur="${cur%/*}"
+        [[ -n "$cur" ]] || cur="/"
+    done
+    if ! lex="$(realpath -s -m -- "$raw" 2>/dev/null)" || ! phys="$(realpath -m -- "$raw" 2>/dev/null)"; then
+        echo "REFUSE: ${label} path '${raw}' could not be canonicalized; nothing was changed (#19036)" >&2
+        return 2
+    fi
+    if [[ "$raw" != "$lex" ]]; then
+        echo "REFUSE: ${label} path '${raw}' is non-canonical (canonical form is '${lex}'); nothing was changed (#19036)" >&2
+        return 2
+    fi
+    if [[ "$phys" != "$lex" ]]; then
+        echo "REFUSE: ${label} path '${raw}' resolves via symlink to '${phys}'; nothing was changed (#19036)" >&2
+        return 2
+    fi
+    return 0
+}
+
+# #19036: map a canonical lock tuple to its cluster (loss/tcp/udp) under a
+# canonical root directory, matching with-cluster.sh (#19165).
 _mouse_tuple_cluster_under() {
-    local root_dir="$1" lock_p="$2" owner_p="$3" epoch_p="$4"
-    local root lock owner epoch cl suffix
-    root="$(realpath -m -- "$root_dir")"
-    lock="$(realpath -m -- "$lock_p")"
-    owner="$(realpath -m -- "$owner_p")"
-    epoch="$(realpath -m -- "$epoch_p")"
+    local root="$1" lock="$2" owner="$3" epoch="$4" cl suffix
     for cl in loss tcp udp; do
         suffix="-${cl}"
         [[ "$cl" == loss ]] && suffix=
@@ -321,8 +357,9 @@ resolve_and_verify_cluster_lock() {
     local prod_root="/var/worktrees/.cache/tmpdir"
     local canon_root="$prod_root"
     local suffix want_lock want_owner want_epoch
+    local cand_lock cand_owner cand_epoch derived=0
     local has_lock=0 has_owner=0 has_epoch=0
-    local tuple_cl prod_cl held_path held_canon want_canon
+    local tuple_cl prod_cl held_path held_canon
 
     case "$target_cluster" in
         loss|tcp|udp) ;;
@@ -336,6 +373,7 @@ resolve_and_verify_cluster_lock() {
             echo "REFUSE: XPF_WITH_CLUSTER_TEST_MODE=1 with XPF_WITH_CLUSTER_TEST_ROOT requires a mocked incus on PATH; nothing was changed (#19036)" >&2
             return 2
         fi
+        _mouse_validate_lock_path "XPF_WITH_CLUSTER_TEST_ROOT" "$XPF_WITH_CLUSTER_TEST_ROOT" || return 2
         canon_root="$XPF_WITH_CLUSTER_TEST_ROOT"
     fi
 
@@ -350,35 +388,43 @@ resolve_and_verify_cluster_lock() {
     [[ -n "${XPF_CLUSTER_EPOCH:-}" ]] && has_epoch=1
 
     if (( has_lock == 0 && has_owner == 0 && has_epoch == 0 )); then
-        export XPF_CLUSTER_LOCK="$want_lock"
-        export XPF_CLUSTER_OWNER="$want_owner"
-        export XPF_CLUSTER_EPOCH="$want_epoch"
+        cand_lock="$want_lock"
+        cand_owner="$want_owner"
+        cand_epoch="$want_epoch"
+        derived=1
     elif (( has_lock + has_owner + has_epoch != 3 )); then
         echo "REFUSE: partial XPF_CLUSTER_* lock tuple (XPF_CLUSTER_LOCK='${XPF_CLUSTER_LOCK:-}' XPF_CLUSTER_OWNER='${XPF_CLUSTER_OWNER:-}' XPF_CLUSTER_EPOCH='${XPF_CLUSTER_EPOCH:-}'); export all three paths for cluster '${target_cluster}' or leave all three unset to derive them; nothing was changed (#19036)" >&2
         return 2
-    elif [[ -L "${XPF_CLUSTER_LOCK%/}" || -L "${XPF_CLUSTER_OWNER%/}" || -L "${XPF_CLUSTER_EPOCH%/}" ]]; then
-        echo "REFUSE: lock tuple path must not be a symlink (XPF_CLUSTER_LOCK=${XPF_CLUSTER_LOCK} XPF_CLUSTER_OWNER=${XPF_CLUSTER_OWNER} XPF_CLUSTER_EPOCH=${XPF_CLUSTER_EPOCH}); nothing was changed (#19036)" >&2
-        return 2
     else
-        tuple_cl="$(_mouse_tuple_cluster_under "$canon_root" "$XPF_CLUSTER_LOCK" "$XPF_CLUSTER_OWNER" "$XPF_CLUSTER_EPOCH")"
+        cand_lock="$XPF_CLUSTER_LOCK"
+        cand_owner="$XPF_CLUSTER_OWNER"
+        cand_epoch="$XPF_CLUSTER_EPOCH"
+    fi
+
+    # Validate ALL three paths unconditionally (both derived and explicit) so
+    # leaf symlinks, multi-slash symlinks, intermediate symlinked directories,
+    # relative paths, and `..` traversals are refused before exporting.
+    _mouse_validate_lock_path "XPF_CLUSTER_LOCK" "$cand_lock" || return 2
+    _mouse_validate_lock_path "XPF_CLUSTER_OWNER" "$cand_owner" || return 2
+    _mouse_validate_lock_path "XPF_CLUSTER_EPOCH" "$cand_epoch" || return 2
+
+    if (( derived == 0 )); then
+        tuple_cl="$(_mouse_tuple_cluster_under "$canon_root" "$cand_lock" "$cand_owner" "$cand_epoch")"
         if [[ -n "$tuple_cl" ]]; then
             if [[ "$tuple_cl" != "$target_cluster" ]]; then
-                echo "REFUSE: lock tuple belongs to cluster '${tuple_cl}' (${XPF_CLUSTER_LOCK}), not target cluster '${target_cluster}' (${want_lock}); nothing was changed (#19036)" >&2
+                echo "REFUSE: lock tuple belongs to cluster '${tuple_cl}' (${cand_lock}), not target cluster '${target_cluster}' (${want_lock}); nothing was changed (#19036)" >&2
                 return 2
             fi
-            export XPF_CLUSTER_LOCK XPF_CLUSTER_OWNER XPF_CLUSTER_EPOCH
         else
             if [[ "$canon_root" != "$prod_root" ]]; then
-                prod_cl="$(_mouse_tuple_cluster_under "$prod_root" "$XPF_CLUSTER_LOCK" "$XPF_CLUSTER_OWNER" "$XPF_CLUSTER_EPOCH")"
+                prod_cl="$(_mouse_tuple_cluster_under "$prod_root" "$cand_lock" "$cand_owner" "$cand_epoch")"
                 if [[ -n "$prod_cl" ]]; then
-                    echo "REFUSE: lock tuple belongs to production cluster '${prod_cl}' (${XPF_CLUSTER_LOCK}), not test root '${canon_root}' for '${target_cluster}'; nothing was changed (#19036)" >&2
+                    echo "REFUSE: lock tuple belongs to production cluster '${prod_cl}' (${cand_lock}), not test root '${canon_root}' for '${target_cluster}'; nothing was changed (#19036)" >&2
                     return 2
                 fi
             fi
-            if [[ "$canon_root" == "$prod_root" ]] && _mouse_test_mode_ok; then
-                export XPF_CLUSTER_LOCK XPF_CLUSTER_OWNER XPF_CLUSTER_EPOCH
-            else
-                echo "REFUSE: lock tuple (XPF_CLUSTER_LOCK=${XPF_CLUSTER_LOCK} XPF_CLUSTER_OWNER=${XPF_CLUSTER_OWNER} XPF_CLUSTER_EPOCH=${XPF_CLUSTER_EPOCH}) does not match cluster '${target_cluster}' canonical tuple (${want_lock}) under ${canon_root}; nothing was changed (#19036)" >&2
+            if [[ "$canon_root" != "$prod_root" ]] || ! _mouse_test_mode_ok; then
+                echo "REFUSE: lock tuple (XPF_CLUSTER_LOCK=${cand_lock} XPF_CLUSTER_OWNER=${cand_owner} XPF_CLUSTER_EPOCH=${cand_epoch}) does not match cluster '${target_cluster}' canonical tuple (${want_lock}) under ${canon_root}; nothing was changed (#19036)" >&2
                 return 2
             fi
         fi
@@ -386,13 +432,16 @@ resolve_and_verify_cluster_lock() {
 
     if _mouse_lock_held_live_ancestor; then
         held_path="${XPF_CLUSTER_LOCK_HELD%:*}"
-        held_canon="$(realpath -m -- "$held_path")"
-        want_canon="$(realpath -m -- "$XPF_CLUSTER_LOCK")"
-        if [[ "$held_canon" != "$want_canon" ]]; then
-            echo "REFUSE: active cluster lock cell holds '${held_path}' which does not match target cluster '${target_cluster}' lock '${XPF_CLUSTER_LOCK}'; nothing was changed (#19036)" >&2
+        held_canon="$(realpath -m -- "$held_path" 2>/dev/null || true)"
+        if [[ -z "$held_canon" || "$held_canon" != "$cand_lock" ]]; then
+            echo "REFUSE: active cluster lock cell holds '${held_path}' which does not match target cluster '${target_cluster}' lock '${cand_lock}'; nothing was changed (#19036)" >&2
             return 2
         fi
     fi
+
+    export XPF_CLUSTER_LOCK="$cand_lock"
+    export XPF_CLUSTER_OWNER="$cand_owner"
+    export XPF_CLUSTER_EPOCH="$cand_epoch"
     return 0
 }
 

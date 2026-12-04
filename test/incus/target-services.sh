@@ -76,8 +76,16 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=/dev/null
-[[ -f "${SCRIPT_DIR}/cluster-env.sh" ]] && source "${SCRIPT_DIR}/cluster-env.sh" 2>/dev/null || true
+if [[ -f "${SCRIPT_DIR}/cluster-env.sh" ]]; then
+    # #19036: fail closed if cluster-env.sh fails to load (e.g. nonexistent
+    # BPFRX_CLUSTER_ENV or broken env file) rather than silently falling open
+    # to loss/units defaults.
+    # shellcheck source=cluster-env.sh
+    if ! source "${SCRIPT_DIR}/cluster-env.sh"; then
+        echo "REFUSE: failed to load ${SCRIPT_DIR}/cluster-env.sh (BPFRX_CLUSTER_ENV='${BPFRX_CLUSTER_ENV:-}'); refusing to fall back to defaults (#19036)" >&2
+        exit 2
+    fi
+fi
 
 TARGET_V4="${TARGET_V4:-${IPERF_TARGET4:-172.16.80.202}}"
 # #16213: the primary target's address as a declarative alias of the
@@ -359,24 +367,26 @@ pid_in_unit_cgroup() {
     local pid="$1" unit_cgroup="$2" line path
     [[ -r "/proc/${pid}/cgroup" ]] || return 2
     while IFS= read -r line; do
-        path="${line##*:}"
+        [[ "$line" == *:*:* ]] || continue
+        path="${line#*:*:}"
         [[ "$path" == "$unit_cgroup" || "$path" == "$unit_cgroup/"* ]] && return 0
     done < "/proc/${pid}/cgroup"
     return 1
 }
 
-# #19036: return 0 if <pid> lives in /init.scope or any systemd .service/.socket
-# unit cgroup, 1 if confirmed outside them, 2 if /proc/<pid>/cgroup cannot be
-# read (fail closed: never kill a process whose unit ownership is unknown).
+# #19036: return 0 if <pid> lives in init.scope (root or nested) or any
+# systemd .service/.socket unit cgroup, 1 if confirmed outside them, 2 if
+# /proc/<pid>/cgroup cannot be read or has no valid hierarchy:ctrl:path entry
+# (fail closed: never kill a process whose unit ownership is unknown).
 pid_in_systemd_unit_cgroup() {
     local pid="$1" line path seen=0
     [[ -r "/proc/${pid}/cgroup" ]] || return 2
     while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
+        [[ "$line" == *:*:* ]] || continue
         seen=1
-        path="${line##*:}"
+        path="${line#*:*:}"
         case "$path" in
-            /init.scope|/init.scope/*) return 0 ;;
+            /init.scope|/init.scope/*|*/init.scope|*/init.scope/*) return 0 ;;
             *.service|*.service/*|*.socket|*.socket/*) return 0 ;;
         esac
     done < "/proc/${pid}/cgroup"
