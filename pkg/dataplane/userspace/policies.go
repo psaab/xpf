@@ -103,19 +103,16 @@ func (s policyRuleSlot) policyID() uint32 {
 // Since #16560 IDs are allocated as contiguous per-set ranges: each set's
 // first expanded rule starts at the cumulative expanded-rule offset of all
 // earlier non-quarantined sets, and each policy's application-set expansion
-// advances its set-local rule index by userspacePolicyRuleExpansionCount.
+// advances its set-local rule index by config.PolicyRuleExpansionSpan.
 // A set may therefore hold far more than the legacy 256-ID block; the only
 // expansion bound is MaxTotalPolicyRuleExpansion across all sets, plus
 // MaxPolicySets on the number of sets (the legacy counter-handle geometry).
-// MaxTotalPolicyRuleExpansion caps the TOTAL expanded rule count across all
-// zone-pair sets and globals (#11081): the Rust evaluator scans pair +
-// wildcard + global tiers linearly per new flow — an unbounded set list is
-// per-packet CPU amplification under new-flow flood with no ceiling.
-// 65536 expanded rules is far above legitimate configs and catches
-// runaway application expansion with a clear error instead of a silent
-// slowdown. Overflow is rejected fail-closed so the apply path retains
-// the prior good dataplane state.
-const MaxTotalPolicyRuleExpansion = 65536
+// MaxTotalPolicyRuleExpansion aliases config.MaxTotalPolicyRuleExpansion
+// (#11081/#17328): the Rust evaluator scans pair + wildcard + global tiers
+// linearly per new flow — an unbounded set list is per-packet CPU
+// amplification under new-flow flood with no ceiling. Overflow is rejected
+// fail-closed so the apply path retains the prior good dataplane state.
+const MaxTotalPolicyRuleExpansion = config.MaxTotalPolicyRuleExpansion
 
 func walkPolicyRuleSlots(cfg *config.Config, fn func(slot policyRuleSlot) error) error {
 	if cfg == nil {
@@ -127,18 +124,11 @@ func walkPolicyRuleSlots(cfg *config.Config, fn func(slot policyRuleSlot) error)
 	policySetID := uint32(0)
 	// The snapshot quarantine later removes collision losers and poisoned
 	// zones' zone-pair rules. Exclude those sets before expansion accounting
-	// too: discarded rules must neither overflow a namespace / total cap nor
-	// appear in policy-ID maps. Keep the raw set index stable for survivors.
-	quarantined := config.ZoneQuarantineExclusionsForConfig(cfg)
-	// #14329: reserved policy sentinels are never policy-quarantine members.
-	// A poisoned reserved definition (DroppedEnforcementChild) must go
-	// through its dedicated poison path (#9570 zone-pair junos-global,
-	// #12249 defined-any) rather than silently erasing global rules
-	// (From/To == junos-global), wildcard rules (any) or host rules
-	// (junos-host). Delete unconditionally, even when poisoned.
-	for _, name := range []string{config.JunosGlobalZoneName, config.ReservedWildcardZoneName, "junos-host"} {
-		delete(quarantined, name)
-	}
+	// too (with reserved sentinels junos-global / any / junos-host excluded
+	// via the shared config.PolicyQuarantineSet, #14329/#17328): discarded
+	// rules must neither overflow a namespace / total cap nor appear in
+	// policy-ID maps. Keep the raw set index stable for survivors.
+	quarantined := config.PolicyQuarantineSet(cfg)
 	for _, zpp := range cfg.Security.Policies {
 		if zpp == nil {
 			policySetID++
@@ -159,7 +149,7 @@ func walkPolicyRuleSlots(cfg *config.Config, fn func(slot policyRuleSlot) error)
 			if pol == nil {
 				continue
 			}
-			span := userspacePolicyRuleExpansionCount(cfg, pol.Match.Applications)
+			span := uint32(config.PolicyRuleExpansionSpan(cfg, pol.Match.Applications))
 			if err := fn(policyRuleSlot{
 				PolicySetID: policySetID,
 				BaseID:      baseID,
@@ -220,7 +210,7 @@ func walkPolicyRuleSlots(cfg *config.Config, fn func(slot policyRuleSlot) error)
 			setCount++
 			globalCounted = true
 		}
-		span := userspacePolicyRuleExpansionCount(cfg, pol.Match.Applications)
+		span := uint32(config.PolicyRuleExpansionSpan(cfg, pol.Match.Applications))
 		if err := fn(policyRuleSlot{
 			PolicySetID: policySetID,
 			BaseID:      globalBase,

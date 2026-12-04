@@ -125,26 +125,3 @@ func RuntimePolicyIndex(ids map[[2]uint32]uint32, policySetID, sliceIndex uint32
 	}
 	return PolicyCounterID(policySetID, sliceIndex)
 }
-
-func userspacePolicyRuleExpansionCount(cfg *config.Config, apps []string) uint32 {
-	if len(apps) == 0 {
-		return 1
-	}
-	seen := make(map[string]struct{}, len(apps))
-	for _, appName := range apps {
-		if appName == "" || appName == "any" {
-			return 1
-		}
-		resolved, ok := resolveUserspaceApplicationNames(cfg, appName)
-		if !ok || len(resolved) == 0 {
-			return 1
-		}
-		for _, name := range resolved {
-			seen[name] = struct{}{}
-		}
-	}
-	if len(seen) == 0 {
-		return 1
-	}
-	return uint32(len(seen))
-}

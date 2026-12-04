@@ -19,34 +19,50 @@ const MaxPolicyRulesPerSet = 256
 // policy_rules has MAX_POLICIES*MAX_RULES_PER_POLICY entries, so the
 // slice-index counter handle (setOrdinal*256+sliceIndex, setOrdinal <
 // MaxPolicySets) and the span-accumulated runtime ID (bounded by
-// MaxTotalPolicyRuleExpansion) both stay in range. Mirrored as
-// dataplane.MaxPolicySets; pkg/config cannot import pkg/dataplane.
+// MaxTotalPolicyRuleExpansion) both stay in range. dataplane.MaxPolicySets
+// aliases this constant so commit and apply cannot diverge (#8317/#17328).
 const MaxPolicySets = 4096
 
-// MaxTotalPolicyRuleExpansion mirrors
-// pkg/dataplane/userspace.MaxTotalPolicyRuleExpansion (#11081): the TOTAL
-// expanded rule count across all non-quarantined zone-pair sets and
-// globals. pkg/config cannot import the dataplane package (the dataplane
-// imports config), so the value is mirrored here; the dataplane walker
-// remains fail-closed at apply if the two ever diverge.
+// MaxTotalPolicyRuleExpansion is the canonical cap on the TOTAL expanded
+// rule count across all non-quarantined zone-pair sets and globals (#11081):
+// the Rust evaluator scans pair + wildcard + global tiers linearly per new
+// flow, so an unbounded expansion is per-packet CPU amplification.
+// pkg/dataplane/userspace.MaxTotalPolicyRuleExpansion aliases this constant
+// (the #8317 single-source direction) so commit and apply cannot diverge
+// (#17328).
 const MaxTotalPolicyRuleExpansion = 65536
 
-// expandedPolicyApplicationCount14353 is the config-side span of one
-// policy, mirroring userspacePolicyRuleExpansionCount
-// (pkg/dataplane/userspace/policies_ids.go) bit-for-bit: no applications,
-// an empty token, or `any` spans 1; a name resolving to an application
-// spans 1; a name resolving to an application-set spans its deduplicated
-// expansion; an unresolved name or an expansion error falls back to
-// span 1 (the dataplane's `!ok || len == 0 -> 1` arm). The undefined-name
-// reject itself belongs to validatePolicyMatchApplicationsStrict
-// (#3144), not to the counting.
-func expandedPolicyApplicationCount14353(cfg *Config, memo *appSetMemo, pol *Policy) int {
-	if pol == nil || len(pol.Match.Applications) == 0 {
+// PolicyRuleExpansionSpan returns the number of expanded policy slots a
+// single policy's match-application list consumes. Both the commit-time
+// #14353 gate and the dataplane walker (walkPolicyRuleSlots) call this
+// single source of truth so commit and apply can never diverge (#17328):
+//   - empty apps list, empty token "", or "any" -> 1
+//   - nil cfg (when apps contains any concrete non-empty, non-"any" name) -> 1
+//   - a name resolving to an application -> adds that name to the dedup set
+//   - a name resolving to an application-set -> expands members into the dedup
+//     set; an expansion error or empty expansion collapses the whole policy to 1
+//   - an unresolved name -> collapses the whole policy to 1 (matching
+//     expandUserspacePolicyApplications, which refuses the whole policy on an
+//     unresolved reference)
+//   - otherwise len(seen) (or 1 if empty)
+func PolicyRuleExpansionSpan(cfg *Config, apps []string) int {
+	return policyRuleExpansionSpanMemo(cfg, nil, apps)
+}
+
+// policyRuleExpansionSpanMemo is the memoized core of PolicyRuleExpansionSpan
+// (#8889), shared by validatePolicyExpandedRuleCountStrict so repeated
+// references to nested application-sets across thousands of policies do not
+// re-expand exponentially.
+func policyRuleExpansionSpanMemo(cfg *Config, memo *appSetMemo, apps []string) int {
+	if len(apps) == 0 {
 		return 1
 	}
-	seen := make(map[string]struct{})
-	for _, name := range pol.Match.Applications {
+	seen := make(map[string]struct{}, len(apps))
+	for _, name := range apps {
 		if name == "" || name == "any" {
+			return 1
+		}
+		if cfg == nil {
 			return 1
 		}
 		if _, ok := ResolveApplication(name, cfg.Applications.Applications); ok {
@@ -61,14 +77,32 @@ func expandedPolicyApplicationCount14353(cfg *Config, memo *appSetMemo, pol *Pol
 			for _, app := range expanded {
 				seen[app] = struct{}{}
 			}
+			continue
 		}
-		// An unresolved name falls through: the walker's resolver also
-		// fails it to span 1, and #3144 rejects/warns it independently.
+		// An unresolved name collapses the whole policy to span 1 (matching
+		// expandUserspacePolicyApplications' whole-policy refusal). The
+		// undefined-name reject/warn itself belongs to
+		// validatePolicyMatchApplicationsStrict (#3144).
+		return 1
 	}
 	if len(seen) == 0 {
 		return 1
 	}
 	return len(seen)
+}
+
+// PolicyQuarantineSet returns the zone names excluded from zone-pair policy
+// accounting in both the commit-time #14353 gate and the dataplane walker
+// (walkPolicyRuleSlots). It starts from ZoneQuarantineExclusionsForConfig(cfg)
+// and unconditionally deletes the reserved policy sentinels (junos-global,
+// any, junos-host) so dedicated poison paths govern them (#14329/#17328)
+// rather than erasing global, wildcard, or host policies.
+func PolicyQuarantineSet(cfg *Config) map[string]struct{} {
+	quarantined := ZoneQuarantineExclusionsForConfig(cfg)
+	for _, name := range []string{JunosGlobalZoneName, ReservedWildcardZoneName, "junos-host"} {
+		delete(quarantined, name)
+	}
+	return quarantined
 }
 
 // validatePolicyExpandedRuleCountStrict rejects a config whose total
@@ -95,12 +129,7 @@ func validatePolicyExpandedRuleCountStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil
 	}
-	quarantined := ZoneQuarantineExclusionsForConfig(cfg)
-	// #14329: reserved policy sentinels are never policy-quarantine
-	// members (same unconditional delete as walkPolicyRuleSlots).
-	for _, name := range []string{JunosGlobalZoneName, ReservedWildcardZoneName, "junos-host"} {
-		delete(quarantined, name)
-	}
+	quarantined := PolicyQuarantineSet(cfg)
 	// The walker's scoped-global test uses quarantinedZoneNamesForConfig:
 	// collision losers + poisoned zones, reserved sentinels excluded.
 	policyQuarantined := make(map[string]struct{}, len(quarantined))
@@ -119,7 +148,7 @@ func validatePolicyExpandedRuleCountStrict(cfg *Config) error {
 			if pol == nil {
 				continue
 			}
-			total += expandedPolicyApplicationCount14353(cfg, memo, pol)
+			total += policyRuleExpansionSpanMemo(cfg, memo, pol.Match.Applications)
 		}
 	}
 	for _, zpp := range cfg.Security.Policies {
