@@ -18,8 +18,6 @@ type quarantineRecordingDP13164 struct {
 	calls []ZoneConfig
 }
 
-func (*quarantineRecordingDP13164) xpfValidationPass() bool { return false }
-
 func (d *quarantineRecordingDP13164) SetZoneConfig(_ uint32, zc ZoneConfig) error {
 	d.calls = append(d.calls, zc)
 	return nil

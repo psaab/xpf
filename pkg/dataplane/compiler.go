@@ -339,13 +339,18 @@ type PolicyScheduleRuleSlot struct {
 	SchedulerName string
 }
 
+// interfaceByNameFn is the net.InterfaceByName seam behind
+// cachedInterfaceByName so tests can script interface visibility transitions
+// across pre-Phase-2 and Phase-2 without touching real host links (#17301).
+var interfaceByNameFn = net.InterfaceByName
+
 // cachedInterfaceByName returns a cached *net.Interface, performing the
 // syscall only on the first lookup for each name.
 func (r *CompileResult) cachedInterfaceByName(name string) (*net.Interface, error) {
 	if iface, ok := r.ifCache[name]; ok {
 		return iface, nil
 	}
-	iface, err := net.InterfaceByName(name)
+	iface, err := interfaceByNameFn(name)
 	if err != nil {
 		return nil, err
 	}
@@ -431,6 +436,19 @@ func (r *CompileResult) peekLinkByIndex(idx int) (netlink.Link, error) {
 	return netlink.LinkByIndex(idx)
 }
 
+// resetLinkCaches clears interface and netlink lookup caches populated before
+// Phase 2 (for example by interface-mode SNAT in compileNATWithStaging) so
+// Phase 2 (compileZones) and subsequent phases observe fresh post-mutation
+// kernel link state (#17301).
+func (r *CompileResult) resetLinkCaches() {
+	if r == nil {
+		return
+	}
+	clear(r.ifCache)
+	clear(r.linkCache)
+	clear(r.linkIdxMap)
+}
+
 // recordUnappliedFilterBinding records a filter binding the compiler could not
 // assign (#6893). Deduped on (Interface, Reason) so one unresolvable interface
 // with several units does not fan out into near-identical rows.
@@ -514,22 +532,8 @@ func assignZoneIDs(result *CompileResult, cfg *config.Config) {
 // deterministic. Id 0 is reserved for "no profile", which is why the counter
 // starts at 1.
 //
-// This is a single site DELIBERATELY. Three verbatim copies of this loop used
-// to exist — here, in validateBeforeMutateWithResult, and in the ID-stability
-// probe's own driver (compiler_idprobe_4960_test.go) — and the third copy is
-// what made TestPrePassDoesNotPerturbIDAssignment_4960's ScreenIDs column
-// unable to observe a CROSS-PASS drift: the probe re-implemented the
-// assignment instead of calling it, so that column compared the test's own
-// loop against itself. Measured at the time: seeding this assignment from a
-// package-level counter, at EITHER production site, left the whole package
-// green. Keep every caller on this function; a fourth copy re-opens the hole.
-//
-// Note the limit of what that column can bind, which is narrower than "the ids
-// are right" — see compileIDsOnce's doc. The probe compares two passes, so a
-// change applied identically to both (a different seed, a different sort key)
-// leaves pass 1 == pass 2 and stays green by construction. What it detects is
-// state outliving a CompileResult. Correctness of the assignment itself is not
-// measured here.
+// This is a single site DELIBERATELY. Keep every caller on this function so
+// screen-profile ID assignment stays deterministic and single-sourced.
 func assignScreenIDs(result *CompileResult, cfg *config.Config) {
 	screenID := uint16(1)
 	screenNames := make([]string, 0, len(cfg.Security.Screen))
@@ -582,37 +586,34 @@ func CompileConfig(dp DataPlane, cfg *config.Config, isRecompile bool, beforeMut
 		return nil, fmt.Errorf("dataplane not loaded")
 	}
 
-	rethRecoveryExclusions := rethRecoveryExclusionsFor(dp)
 	result := newValidationResult()
-	result.rethRecoveryExclusions = rethRecoveryExclusions
+	result.rethRecoveryExclusions = rethRecoveryExclusionsFor(dp)
 
-	// Phase 1: Assign STABLE zone IDs (#3075).
-	assignZoneIDs(result, cfg)
+	// Stage persistent-NAT registrations against dp's live table during the
+	// single pre-Phase-2 table pass, and commit atomically only after every
+	// post-Phase-2 compile phase succeeds (#14679, #17301).
+	natStaging := newNATPersistentStaging(dp)
 
-	// Phase 1.5: Assign screen profile IDs (1-based; 0 = no profile).
-	assignScreenIDs(result, cfg)
-
-	// #4960: validate every fallible HOST-PURE phase against a discarding
-	// dataplane BEFORE Phase 2 touches the host. compileZones below is the
-	// first and only destructive netlink mutation in this function -- VLAN
-	// create/link-up and address delete/add, AND netlink.LinkDel /
-	// LinkSetDown on unmanaged interfaces via stripUnmanagedInterfaces
-	// (compiler_iface.go, stripUnmanagedInterfaces' netlink.LinkDel / LinkSetDown), plus ethtool and /proc/sys writes
-	// (#6894 r1 F5: the earlier parenthetical understated this) -- and
-	// nothing after it has an undo path, so a config that trips a later phase must be rejected here rather
-	// than half-applied. See compiler_validate_4960.go for what is and is not
-	// covered, and why this is additive rather than a reordering.
-	preflightResult := newValidationResult()
-	preflightResult.rethRecoveryExclusions = rethRecoveryExclusions
-	if err := validateBeforeMutateWithResult(discardingDataPlane{}, cfg, preflightResult); err != nil {
+	// #4960 / #17301: run Phases 1/1.5 and the 11 host-pure table phases ONCE,
+	// against the real result and discardingDataPlane{} (no-op legacy eBPF map
+	// setters), BEFORE Phase 2 (`compileZones`) touches the host. compileZones
+	// below is the first and only destructive netlink mutation in this function
+	// -- VLAN create/link-up and address delete/add, plus netlink.LinkDel /
+	// LinkSetDown on unmanaged interfaces via stripUnmanagedInterfaces, ethtool
+	// and /proc/sys writes -- and nothing after it has an undo path, so any
+	// table-phase failure aborts here before host mutation.
+	if err := compileTablePhasesBeforeMutation(discardingDataPlane{}, cfg, result, natStaging); err != nil {
 		return nil, err
 	}
-	finalizeNATCounterIDs(preflightResult)
 	if len(beforeMutation) == 1 && beforeMutation[0] != nil {
-		if err := beforeMutation[0](preflightResult); err != nil {
+		if err := beforeMutation[0](result); err != nil {
 			return nil, fmt.Errorf("pre-mutation check: %w", err)
 		}
 	}
+
+	// #17301: clear any pre-Phase-2 link/interface cache entries (e.g. from
+	// interface-mode SNAT) so Phase 2 and later phases read fresh kernel state.
+	result.resetLinkCaches()
 
 	// Phase 2: Compile zones — FIRST HOST MUTATION. Everything above this line
 	// must be non-destructive.
@@ -629,82 +630,28 @@ func CompileConfig(dp DataPlane, cfg *config.Config, isRecompile bool, beforeMut
 		return result, fmt.Errorf("compile zones: %w", err)
 	}
 
-	// Phase 3: Compile address book
-	if err := compileAddressBook(dp, cfg, result); err != nil {
-		return result, fmt.Errorf("compile address book: %w", err)
-	}
-
-	// Phase 4: Compile applications
-	if err := compileApplications(dp, cfg, result); err != nil {
-		return result, fmt.Errorf("compile applications: %w", err)
-	}
-
-	// Phase 5: Compile policies
-	if err := compilePolicies(dp, cfg, result); err != nil {
-		return result, fmt.Errorf("compile policies: %w", err)
-	}
-
-	// Phase 6: Compile NAT (#14679: persistent registrations staged across
-	// NAT+NAT64 and swapped atomically only after both succeed). #15943:
-	// a failure here is post-Phase-2, so return the partial result (the
-	// staging swap is correctly skipped on error by construction).
-	natStaging := newNATPersistentStaging(dp)
-	if err := compileNATWithStaging(dp, cfg, result, natStaging); err != nil {
-		return result, fmt.Errorf("compile nat: %w", err)
-	}
-
-	// Phase 6.5: Compile static NAT
-	if err := compileStaticNAT(dp, cfg, result); err != nil {
-		return result, fmt.Errorf("compile static nat: %w", err)
-	}
-
-	// SNAT, DNAT, and static NAT have now recorded every per-rule counter key.
-	// Re-derive the authoritative counter IDs in a stable order so a distinct-
-	// key hash collision resolves the same way regardless of the order the rules
-	// compiled in — the streaming assignment alone is compile-order dependent
-	// on a collision (#5099).
-	finalizeNATCounterIDs(result)
-
-	// Phase 6.6: Compile NAT64 prefixes
-	if err := compileNAT64WithStaging(dp, cfg, result, natStaging); err != nil {
-		return result, fmt.Errorf("compile nat64: %w", err)
-	}
-	natStaging.commit()
-
-	// Phase 6.7: Compile NPTv6 (RFC 6296) prefix translation rules
-	if err := compileNPTv6(dp, cfg); err != nil {
-		return result, fmt.Errorf("compile nptv6: %w", err)
-	}
-
-	// Phase 7: Compile screen profiles
-	if err := compileScreenProfiles(dp, cfg, result); err != nil {
-		return result, fmt.Errorf("compile screen profiles: %w", err)
-	}
-
-	// Phase 8: Compile default policy
-	if err := compileDefaultPolicy(dp, cfg); err != nil {
-		return result, fmt.Errorf("compile default policy: %w", err)
-	}
-
-	// Phase 9: Compile flow timeouts
-	if err := compileFlowTimeouts(dp, cfg); err != nil {
-		return result, fmt.Errorf("compile flow timeouts: %w", err)
-	}
-
-	// Phase 10: Compile firewall filters (before flow config so lo0 IDs are available)
+	// Phase 10: Compile firewall filters (after Phase 2 so newly created VLAN
+	// sub-interfaces resolve, and before flow config so lo0 IDs are available).
 	if err := compileFirewallFilters(dp, cfg, result); err != nil {
 		return result, fmt.Errorf("compile firewall filters: %w", err)
 	}
 
-	// Phase 10b: Compile flow config (TCP MSS clamp, lo0 filter IDs, etc.)
+	// Phase 10b: Compile flow config (TCP MSS clamp, lo0 filter IDs, etc.).
+	// Runs once after compileFirewallFilters so lo0_filter_v4/v6 reflect the
+	// real armed filter IDs.
 	if err := compileFlowConfig(dp, cfg, result); err != nil {
 		return result, fmt.Errorf("compile flow config: %w", err)
 	}
 
-	// Phase 11: Compile port mirroring
+	// Phase 11: Compile port mirroring (after Phase 2 so VLAN mirror links
+	// resolve).
 	if err := compilePortMirroring(dp, cfg, result); err != nil {
 		return result, fmt.Errorf("compile port mirroring: %w", err)
 	}
+
+	// Commit staged persistent-NAT pool registrations atomically now that
+	// every fallible compile phase has succeeded (#14679, #17301).
+	natStaging.commit()
 
 	// Bump FIB generation counter on recompile so sessions re-run
 	// bpf_fib_lookup with potentially changed interface indices or MAC
@@ -1052,7 +999,7 @@ func compileApplications(dp DataPlane, cfg *config.Config, result *CompileResult
 		// Parse destination port range boundaries.
 		dstLow, dstHigh, err := parsePortRange(app.DestinationPort)
 		if err != nil {
-			compileWarn(dp, "bad port for application",
+			slog.Warn("bad port for application",
 				"name", appName, "port", app.DestinationPort, "err", err)
 			continue
 		}
@@ -1073,7 +1020,7 @@ func compileApplications(dp DataPlane, cfg *config.Config, result *CompileResult
 			var srcErr error
 			srcLow, srcHigh, srcErr = parsePortRange(app.SourcePort)
 			if srcErr != nil {
-				compileWarn(dp, "bad source-port for application",
+				slog.Warn("bad source-port for application",
 					"name", appName, "port", app.SourcePort, "err", srcErr)
 				srcOK = false
 			} else {
@@ -1133,7 +1080,7 @@ func compileApplications(dp DataPlane, cfg *config.Config, result *CompileResult
 		if rangeSize > 256 && rangeIdx < MaxAppRanges {
 			for _, p := range protos {
 				if rangeIdx >= MaxAppRanges {
-					compileWarn(dp, "app_ranges full, falling back to HASH expansion",
+					slog.Warn("app_ranges full, falling back to HASH expansion",
 						"name", appName)
 					break
 				}
@@ -1458,17 +1405,14 @@ func compilePolicies(dp DataPlane, cfg *config.Config, result *CompileResult) er
 			}
 		}
 		if !ok {
-			// #16422: warn-and-skip on BOTH passes. The tolerant path
-			// downgrades the undefined-zone gate (#2401) to a warning.
-			// The userspace helper rejects a snapshot carrying an
-			// unresolvable zone reference whole — fail-closed,
-			// previous-good retained (#9410) — so skipping this
-			// zone-pair here cannot install anything the helper would
-			// accept piecemeal; it only stops the Go compile from
-			// aborting after Phase 2 has mutated the host, before
-			// that scoped rejection. policySetID stays consumed so
-			// survivor IDs do not shift between passes.
-			compileWarn(dp, "policy from-zone not found, skipping zone-pair",
+			// #16422 / #17301: warn-and-skip in the single table pass. The
+			// tolerant path downgrades the undefined-zone gate (#2401) to a
+			// warning. The userspace helper rejects a snapshot carrying an
+			// unresolvable zone reference whole — fail-closed, previous-good
+			// retained (#9410) — so skipping this zone-pair here cannot
+			// install anything the helper would accept piecemeal. policySetID
+			// stays consumed so survivor IDs stay stable.
+			slog.Warn("policy from-zone not found, skipping zone-pair",
 				"from-zone", zpp.FromZone, "to-zone", zpp.ToZone)
 			policySetID++
 			continue
@@ -1483,8 +1427,8 @@ func compilePolicies(dp DataPlane, cfg *config.Config, result *CompileResult) er
 			toZone, ok = config.ZoneIDReservedMin, true
 		}
 		if !ok {
-			// #16422: warn-and-skip on BOTH passes (see from-zone).
-			compileWarn(dp, "policy to-zone not found, skipping zone-pair",
+			// #16422 / #17301: warn-and-skip in the single table pass (see from-zone).
+			slog.Warn("policy to-zone not found, skipping zone-pair",
 				"from-zone", zpp.FromZone, "to-zone", zpp.ToZone)
 			policySetID++
 			continue
@@ -1797,9 +1741,9 @@ func compileDefaultPolicy(dp DataPlane, cfg *config.Config) error {
 		return fmt.Errorf("set default policy: %w", err)
 	}
 	if action == ActionPermit {
-		compileInfo(dp, "default policy compiled", "action", "permit-all")
+		slog.Info("default policy compiled", "action", "permit-all")
 	} else {
-		compileInfo(dp, "default policy compiled", "action", "deny-all")
+		slog.Info("default policy compiled", "action", "deny-all")
 	}
 	return nil
 }
@@ -1825,14 +1769,10 @@ func compileFlowTimeouts(dp DataPlane, cfg *config.Config) error {
 		}
 	}
 
-	// Log only if any non-default value was set, and only on the REAL pass:
-	// the pre-pass's SetFlowTimeout is a no-op, so logging here records
-	// "compiled" for a write that never happened and an operator reading the
-	// journal of a FAILED apply sees success followed by failure, for a
-	// compile whose result was thrown away (#6894 r8 F6).
+	// Log only if any non-default value was set.
 	for _, v := range timeouts {
 		if v > 0 {
-			compileInfo(dp, "flow timeouts compiled",
+			slog.Info("flow timeouts compiled",
 				"tcp_established", timeouts[FlowTimeoutTCPEstablished],
 				"tcp_initial", timeouts[FlowTimeoutTCPInitial],
 				"tcp_closing", timeouts[FlowTimeoutTCPClosing],
@@ -1921,7 +1861,7 @@ func compileFlowConfig(dp DataPlane, cfg *config.Config, result *CompileResult) 
 		return err
 	}
 
-	compileInfo(dp, "flow config compiled",
+	slog.Info("flow config compiled",
 		"tcp_mss_ipsec", fc.TCPMSSIPsec,
 		"tcp_mss_gre_in", fc.TCPMSSGreIn,
 		"tcp_mss_gre_out", fc.TCPMSSGreOut,

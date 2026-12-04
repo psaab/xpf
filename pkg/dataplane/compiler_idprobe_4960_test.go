@@ -1,14 +1,13 @@
 package dataplane
 
-// #4960 probe: is CompileConfig's ID assignment deterministic across two
-// passes with a fresh CompileResult each time?
+// #4960 / #17301 probe: is CompileConfig's ID assignment deterministic across
+// consecutive compiles with a fresh CompileResult each time?
 //
-// The additive validate-pre-pass design compiles the config TWICE and discards
-// the first result. That is only free if no ID assignment reads or mutates
-// state outliving a single CompileResult -- a process-global, a counter on the
-// DataPlane, an interned table. A fresh result isolates state IN the result and
-// nothing else, so this is measured rather than reasoned about: run the
-// ID-assigning phases twice and compare every ID map.
+// Even under #17301's single-pass compile, repeated daemon applies/reloads
+// must assign identical IDs when no ID assignment reads or mutates state
+// outliving a single CompileResult -- a process-global, a package-level
+// counter, or an interned table. Run the ID-assigning phases twice with fresh
+// results and compare every ID map.
 //
 // NOT "against the same dp" (#6894 r7 C5): compileIDsOnce constructs a FRESH
 // idProbeDP{} per invocation, so a per-instance counter on the dataplane would
@@ -292,10 +291,9 @@ func idProbeConfig() *config.Config {
 }
 
 // compileIDsOnce runs the ID-ASSIGNING phases against a fresh CompileResult
-// and returns the assigned IDs. Deliberately NOT the pre-pass's phase set: it
-// is the ID-assigning subset PLUS finalizeNATCounterIDs, which the pre-pass
-// does not call. The question here is ID stability across two compiles, not
-// pre-pass coverage (#6894 r1 F5).
+// and returns the assigned IDs (the ID-assigning subset of the single
+// pre-Phase-2 table pass plus finalizeNATCounterIDs). The question here is ID
+// stability across consecutive compiles (#6894 r1 F5, #17301).
 //
 // The subset and its ORDER are CompileConfig's, and both matter (#6894 r4).
 // Until r4 this ran address book -> applications -> NAT -> finalize, which
@@ -330,16 +328,15 @@ func idProbeConfig() *config.Config {
 //
 // WHAT A GREEN HERE DOES AND DOES NOT MEAN — this applies to EVERY column, not
 // just ScreenIDs, and reading it wrong overstates all of them. The test
-// compares two passes of the SAME phases over the SAME config, so it detects
-// perturbation ACROSS passes: state outliving a CompileResult — a
-// process-global, a package-level sequence, an interned table — which is the
-// #4960 question, since the pre-pass compiles twice and throws the first result
-// away. It does NOT detect incorrect assignment WITHIN a pass. Anything applied
-// identically to both passes (a wrong seed, a wrong sort key, a wrong id
-// formula) produces two identical maps and stays green by construction. A green
-// says "compiling twice is free", not "the ids are right"; the correctness of
-// each assignment is owned by that phase's own tests. The non-vacuity floors
-// below are a separate matter again — they only keep a column from being an
+// compares two compiles of the SAME phases over the SAME config, so it detects
+// perturbation ACROSS compiles: state outliving a CompileResult — a
+// process-global, a package-level sequence, an interned table. It does NOT
+// detect incorrect assignment WITHIN a pass. Anything applied identically to
+// both compiles (a wrong seed, a wrong sort key, a wrong id formula) produces
+// two identical maps and stays green by construction. A green says "consecutive
+// compiles are deterministic", not "the ids are right"; the correctness of each
+// assignment is owned by that phase's own tests. The non-vacuity floors below
+// are a separate matter again — they only keep a column from being an
 // empty-vs-empty comparison.
 func compileIDsOnce(t *testing.T, cfg *config.Config) map[string]any {
 	t.Helper()

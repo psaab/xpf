@@ -24,29 +24,28 @@ import (
 // the abort (bound by TestCompileUserspaceShimWiresHostDivergence8285's
 // ordering plus the CompileConfig-level contract here).
 
-// postPhase2DP completes Phase 2 and fails first in Phase 3. Its zone path
-// is deliberately interface-free: programZoneMaps succeeds without calling
-// SetZoneConfig (a hook that is per-zone only when a zone exists), and the
-// caller stubs host interface enumeration to empty. CompileConfig's Phase 3
-// calls ClearAddressBookV4 before any address entries, which is the first
-// staged failure. zonesComplete is therefore an ordering counter: Clear*
+// postPhase2DP completes Phase 2 (and empty Phase 10) and fails first in
+// Phase 10b (compileFlowConfig — the unconditional post-Phase-2 dataplane call
+// after #17301 hoisted the 11 host-pure table phases ahead of Phase 2). Its
+// zone path is deliberately interface-free and the caller stubs host interface
+// enumeration to empty. zonesComplete is an ordering counter: SetFlowConfig
 // must be reached exactly once and only after compileZones returns.
 type postPhase2DP struct {
 	discardingDataPlane
-	zonesComplete bool
-	clearV4Calls  int
+	zonesComplete  bool
+	flowConfigCall int
 }
 
-func (d *postPhase2DP) xpfValidationPass() bool { return false }
-
-func (d *postPhase2DP) DeleteStaleIfaceZone(map[IfaceZoneKey]bool) {}
-func (d *postPhase2DP) DeleteStaleVlanIface(map[uint32]bool)       {}
-func (d *postPhase2DP) ClearAddressBookV4() error {
-	d.clearV4Calls++
+func (d *postPhase2DP) DeleteStaleIfaceZone(map[IfaceZoneKey]bool)     {}
+func (d *postPhase2DP) DeleteStaleVlanIface(map[uint32]bool)           {}
+func (d *postPhase2DP) DeleteStaleIfaceFilter(map[IfaceFilterKey]bool) {}
+func (d *postPhase2DP) ZeroStaleFilterConfigs(uint32)                  {}
+func (d *postPhase2DP) SetFlowConfig(FlowConfigValue) error {
+	d.flowConfigCall++
 	if !d.zonesComplete {
-		return errors.New("ClearAddressBookV4 reached before compileZones completed")
+		return errors.New("SetFlowConfig reached before compileZones completed")
 	}
-	return errors.New("postPhase2DP: staged Phase-3 failure (#15943)")
+	return errors.New("postPhase2DP: staged post-Phase-2 failure (#15943)")
 }
 
 func TestCompileConfigReturnsPartialResultAfterPhase2_15943(t *testing.T) {
@@ -68,13 +67,13 @@ func TestCompileConfigReturnsPartialResultAfterPhase2_15943(t *testing.T) {
 	dp2 := &postPhase2CompletingDP{}
 	result, err := CompileConfig(dp2, cfg, false)
 	if err == nil {
-		t.Fatal("expected the staged Phase-3 failure")
+		t.Fatal("expected the staged post-Phase-2 failure")
 	}
-	if !strings.Contains(err.Error(), "compile address book") || !strings.Contains(err.Error(), "staged Phase-3 failure") {
-		t.Fatalf("failure did not occur in Phase 3 after Phase 2: %v", err)
+	if !strings.Contains(err.Error(), "compile flow config") || !strings.Contains(err.Error(), "staged post-Phase-2 failure") {
+		t.Fatalf("failure did not occur in Phase 10b after Phase 2: %v", err)
 	}
-	if dp2.clearV4Calls != 1 {
-		t.Fatalf("Phase 3 ClearAddressBookV4 calls = %d, want 1", dp2.clearV4Calls)
+	if dp2.flowConfigCall != 1 {
+		t.Fatalf("Phase 10b SetFlowConfig calls = %d, want 1", dp2.flowConfigCall)
 	}
 	if result == nil {
 		t.Fatalf("post-Phase-2 failure returned a nil result (err=%v) — CompileUserspaceShim would drop divergence accounting (#15943)", err)

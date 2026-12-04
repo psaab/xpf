@@ -255,7 +255,7 @@ func TestHelperAcceptedNPTv6PrefixIsSkippedNotRejected_7077(t *testing.T) {
 	// compiler cannot parse the string at all, so there is nothing correct for
 	// it to write. Post-#7268 there is no write to count, so the tripwire says
 	// it from the other side — a reintroduced write ERRORS and the row fails.
-	dp := &natWriteTripwireDP{validationPass: true}
+	dp := &natWriteTripwireDP{}
 	if err := validateBeforeMutateWith(dp, cfg); err != nil {
 		t.Fatalf("validateBeforeMutateWith disagreed with validateBeforeMutate, or a "+
 			"retired NPTv6 map write was reintroduced for a prefix Go cannot parse: %v", err)
@@ -323,7 +323,7 @@ func TestHelperRefusedNPTv6PrefixStillHardErrors_7077(t *testing.T) {
 // must be neither skipped nor rejected. Without it, both tests above are
 // satisfied by a compileNPTv6 that never writes anything.
 func TestValidNPTv6StillCompiles_7077(t *testing.T) {
-	dp := &natWriteTripwireDP{validationPass: true}
+	dp := &natWriteTripwireDP{}
 	if err := validateBeforeMutateWith(dp, nptv6GrammarConfig("2602:fd41:70::/48", "fd00:beef::/48")); err != nil {
 		t.Fatalf("a valid NPTv6 rule must compile: %v", err)
 	}
@@ -343,7 +343,7 @@ func TestValidNPTv6StillCompiles_7077(t *testing.T) {
 	// compileNPTv6's per-rule body, so it certifies the fixture for the accept
 	// case above — and unlike a write counter, it survives the writes going away.
 	refused := nptv6GrammarConfig("2602:fd41:70::/48", "not-a-prefix")
-	err := validateBeforeMutateWith(&natWriteTripwireDP{validationPass: true}, refused)
+	err := validateBeforeMutateWith(&natWriteTripwireDP{}, refused)
 	if err == nil {
 		t.Fatal("the fixture no longer reaches compileNPTv6's per-rule body: a prefix " +
 			"the helper refuses produced no error, so the accept assertions above " +

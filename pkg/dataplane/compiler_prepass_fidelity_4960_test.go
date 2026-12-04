@@ -23,22 +23,18 @@ var prePassShimDivergence = map[string]string{
 		"(*Manager).IsLoaded. Stronger than 'harmless': CompileConfig's single " +
 		"IsLoaded call is on the REAL dp, above the pre-pass, so the fake's " +
 		"answer is never consulted on a path that could half-apply.",
-	"GetPersistentNAT": "the fake returns a typed-nil *PersistentNATTable; the " +
-		"shim promotes to (*Manager).GetPersistentNAT, which returns the live " +
-		"m.PersistentNAT. Every compile-path call site nil-guards, so the " +
-		"pre-pass SKIPS the whole persistent-NAT block that production runs. " +
-		"No method it would have called can return an error -- asserted " +
-		"mechanically by TestPrePassPersistentNATCallsCannotFail_4960 rather " +
-		"than by naming them here, because naming them goes stale the moment a " +
-		"fourth call is added (#6894 r7 F8).\n\n" +
-		"The typed nil is load-bearing in the SAFE direction, which inverts the " +
-		"obvious 'improvement'. Teaching the fake to model a real table would " +
-		"make the pre-pass CLEAR and REPOPULATE the LIVE persistent-NAT table " +
-		"from a compile whose result is then discarded, blanking poolConfigs / " +
-		"natIPToPool for any concurrent LookupPool. Under master compileNAT ran " +
-		"once against the real dp; under the pre-pass it is skipped and then run " +
-		"once by the real pass, so the live table sees an identical sequence. Do " +
-		"not 'fix' this by modelling the table.",
+	"GetPersistentNAT": "discardingDataPlane returns a typed-nil " +
+		"*PersistentNATTable, whereas userspaceShimCompileDataplane promotes to " +
+		"(*Manager).GetPersistentNAT. Under #17301's single-pass design, " +
+		"CompileConfig constructs natStaging := newNATPersistentStaging(dp) " +
+		"from the real dp before calling compileTablePhasesBeforeMutation " +
+		"(passing discardingDataPlane{} for all other table writes) and calls " +
+		"natStaging.commit() only after every post-Phase-2 compile phase " +
+		"succeeds. Nothing on PersistentNATTable can return an error -- " +
+		"asserted mechanically by TestPrePassPersistentNATCallsCannotFail_4960 " +
+		"(#6894 r7 F8). Keeping discardingDataPlane.GetPersistentNAT returning " +
+		"a typed nil ensures standalone validateBeforeMutate test runs never " +
+		"touch a live PersistentNATTable.",
 }
 
 // #6894 r5 F1: the pre-pass fake must not be MORE PERMISSIVE than the dataplane
@@ -72,12 +68,10 @@ var prePassShimDivergence = map[string]string{
 // against userspaceShimCompileDataplane's. It says nothing about the RUST
 // helper, which is the actual enforcement plane and which rejects snapshots the
 // Go shim accepted — and does so at publish, after compileZones has mutated the
-// host. NPTv6 was a live instance: an unparseable `then` prefix cleared this
-// test, cleared the pre-pass, and then failed the apply post-mutation. That
-// half is fixed in compileNPTv6 and bound by
-// compiler_nptv6_prepass_4960_test.go, NOT here; the residual (overlapping
-// prefixes, #2241/#5176) is named in compiler_validate_4960.go. Do not read a
-// green result here as "the pre-pass predicts the apply".
+// host. NPTv6 prefix faults and zone-partitioned overlaps are caught before
+// Phase 2 in compileNPTv6 and bound by compiler_nptv6_prepass_4960_test.go and
+// compiler_nptv6_overlap_7078_test.go, NOT here. Do not read a green result
+// here as "the Go table pass predicts every Rust helper rejection".
 //
 // WHAT IT DOES CHECK, and why the shape matters. The equivalence is a PROPERTY
 // OF THE SHIM, not a law, so:
@@ -107,7 +101,7 @@ func TestPrePassFakeIsNoMorePermissiveThanProduction_4960(t *testing.T) {
 	fakeDecl, _ := declaredMethodsInPackage(t, "discardingDataPlane")
 
 	// FLOOR: a rename or file move would empty either scan and pass vacuously.
-	if len(shimDecl) < 32 || len(fakeDecl) < 20 {
+	if len(shimDecl) < 32 || len(fakeDecl) < 19 {
 		t.Fatalf("scan found %d shim and %d fake methods — it is not reaching the "+
 			"real types, so a divergence could be introduced without this test "+
 			"noticing", len(shimDecl), len(fakeDecl))
@@ -137,14 +131,6 @@ func TestPrePassFakeIsNoMorePermissiveThanProduction_4960(t *testing.T) {
 	var undocumented []string
 	for name := range fakeDecl {
 		if shimDecl[name] {
-			continue
-		}
-		// #6894 r7 C2: xpfValidationPass is NOT a DataPlane method at all — it is
-		// the unexported marker isValidationPass keys on, defined only on the
-		// fake by construction. It never had a production counterpart, so it is
-		// not a fake-vs-shim divergence and does not belong in the allowlist on
-		// the same footing as the two that are.
-		if name == "xpfValidationPass" {
 			continue
 		}
 		if _, ok := prePassShimDivergence[name]; !ok {
@@ -300,27 +286,10 @@ func returnsOnlyNilOrNothing(ret *ast.ReturnStmt) bool {
 	return true
 }
 
-// TestPrePassPersistentNATCallsCannotFail_4960 discharges the GetPersistentNAT
-// exemption's obligation MECHANICALLY (#6894 r7 F8).
-//
-// The exemption says the pre-pass may skip the persistent-NAT block because
-// nothing in it can fail. Stating that in prose under-described it: the
-// rationale named ClearPoolConfigs and SetPoolConfig and said "neither returns
-// an error" — a two-item word for a set that also contains RegisterNATIP, which
-// compileNAT calls twice. The conclusion held, but a reviewer re-checking the
-// premise would have verified two of three methods and never looked at the
-// third.
-//
-// Naming three would have the same decay, one call later. So derive the set:
-// find every method called on `pnat` inside compileNAT, then assert each of
-// those methods is declared with an EMPTY result list. A fourth call is covered
-// the moment it is written.
-//
-// It also discharges an obligation that previously had NO consumer at all. The
-// exemption said "if either ever gains an error return this entry must go" —
-// but both call sites are bare statements, so adding an error return compiles
-// silently at both and nothing observes the transition. This assertion fires on
-// the declaration, not on anyone remembering to check a result.
+// TestPrePassPersistentNATCallsCannotFail_4960 proves mechanically that every
+// PersistentNATTable method called by NAT staging / commit has an empty result
+// list (#6894 r7 F8, #14679, #17301), so deferring natStaging.commit() until
+// after Phase 2 cannot introduce a post-Phase-2 failure.
 func TestPrePassPersistentNATCallsCannotFail_4960(t *testing.T) {
 	fset := token.NewFileSet()
 	natFile, err := parser.ParseFile(fset, "compiler_nat.go", nil, 0)
@@ -468,15 +437,10 @@ func TestPrePassPersistentNATCallsCannotFail_4960(t *testing.T) {
 			unresolved)
 	}
 	if len(fallible) > 0 {
-		t.Errorf("compileNAT calls pnat.%v, which now RETURN something.\n\n"+
-			"The GetPersistentNAT exemption in prePassShimDivergence rests on the "+
-			"pre-pass being able to skip the whole persistent-NAT block because "+
-			"nothing in it can fail. With a result to return, the real pass can "+
-			"now reject where the pre-pass silently did nothing — a config clears "+
-			"the pre-pass, compileZones mutates the host, and the real compileNAT "+
-			"then fails. That is the #4960 shape.\n\nRemove the exemption and make "+
-			"discardingDataPlane model the table, or establish that the new result "+
-			"cannot be non-nil for any config reaching it.", fallible)
+		t.Errorf("compileNAT/staging calls pnat.%v, which now RETURN something.\n\n"+
+			"Under #17301's single-pass design, natStaging.commit() runs after "+
+			"Phase 2 has mutated the host and assumes PersistentNATTable calls "+
+			"cannot fail. A fallible call here could fail post-mutation (#4960).", fallible)
 	}
 }
 

@@ -267,13 +267,13 @@ const maxSourceNATPoolID uint8 = 255
 
 // natPersistentStaging accumulates persistent-NAT registrations across
 // compileNATWithStaging and compileNAT64WithStaging so the live table is
-// swapped only after both succeed (#14679, #17307). Discarded pre-pass
-// compiles have pnat==nil.
+// swapped only after all compile phases succeed (#14679, #17307, #17301).
 type natPersistentStaging struct {
 	pnat        *PersistentNATTable
 	poolConfigs map[string]PersistentNATPoolInfo
 	natIPToPool map[netip.Addr]string
 	registered  map[string]bool
+	stagedOrder []string
 }
 
 func newNATPersistentStaging(dp DataPlane) *natPersistentStaging {
@@ -293,6 +293,13 @@ func (s *natPersistentStaging) commit() {
 		return
 	}
 	s.pnat.ReplacePoolConfigs(s.poolConfigs, s.natIPToPool)
+	for _, poolName := range s.stagedOrder {
+		info := s.poolConfigs[poolName]
+		slog.Info("persistent NAT pool registered",
+			"pool", poolName,
+			"timeout", info.Timeout,
+			"permit", string(info.Permit))
+	}
 }
 
 // registerPool stages one pool's persistent registration using exact
@@ -300,7 +307,7 @@ func (s *natPersistentStaging) commit() {
 // NAT64 host addresses for NAT64-only pools. Duplicate pool names keep the
 // first staged config, mirroring compileNATWithStaging's compiledPools
 // de-duplication.
-func (s *natPersistentStaging) registerPool(pool *config.NATPool, effPNAT *config.PersistentNATConfig, addrs []netip.Addr, dp DataPlane) {
+func (s *natPersistentStaging) registerPool(pool *config.NATPool, effPNAT *config.PersistentNATConfig, addrs []netip.Addr) {
 	if s == nil || s.pnat == nil || pool == nil || effPNAT == nil {
 		return
 	}
@@ -313,13 +320,10 @@ func (s *natPersistentStaging) registerPool(pool *config.NATPool, effPNAT *confi
 		timeout = 300 * time.Second
 	}
 	s.poolConfigs[pool.Name] = PersistentNATPoolInfo{Timeout: timeout, Permit: effPNAT.Permit}
+	s.stagedOrder = append(s.stagedOrder, pool.Name)
 	for _, addr := range addrs {
 		s.natIPToPool[addr] = pool.Name
 	}
-	compileInfo(dp, "persistent NAT pool registered",
-		"pool", pool.Name,
-		"timeout", timeout,
-		"permit", string(effPNAT.Permit))
 }
 
 // compileNATWithStaging resolves the source- and destination-NAT configuration
@@ -327,8 +331,8 @@ func (s *natPersistentStaging) registerPool(pool *config.NATPool, effPNAT *confi
 // the configurations that cannot be enforced.
 //
 // Callers must pass a non-nil *natPersistentStaging shared with
-// compileNAT64WithStaging and call staging.commit() once after both phases
-// succeed (#14679, #17307).
+// compileNAT64WithStaging and call staging.commit() once after all compile
+// phases succeed (#14679, #17307, #17301).
 //
 // What escapes this function, i.e. what it exists for after #6420:
 //
@@ -387,7 +391,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 		// every apply. A cfg without the record (strict, hand-built, or
 		// JSON-round-tripped) keeps the fail-closed errors below.
 		if cfg.LenientNATUndefinedZoneRuleSets[config.NATRuleSetRef{Kind: "source", Name: rs.Name}] {
-			compileWarn(dp, "source NAT rule-set skipped: undefined zone",
+			slog.Warn("source NAT rule-set skipped: undefined zone",
 				"rule-set", rs.Name, "from", rs.FromZone, "to", rs.ToZone)
 			continue
 		}
@@ -412,7 +416,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 		}
 		for _, rule := range rs.Rules {
 			if !rule.Then.Interface && rule.Then.PoolName == "" && !rule.Then.Off {
-				compileWarn(dp, "SNAT rule has no action",
+				slog.Warn("SNAT rule has no action",
 					"rule", rule.Name, "rule-set", rs.Name)
 				continue
 			}
@@ -442,7 +446,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 								rs.Name, rule.Name, dstAddr, err)
 						}
 
-						compileInfo(dp, "source NAT off rule compiled",
+						slog.Info("source NAT off rule compiled",
 							"rule-set", rs.Name, "rule", rule.Name,
 							"from", rs.FromZone, "to", rs.ToZone,
 							"counter_id", counterID,
@@ -471,7 +475,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 				// rule, warning only when the operator named a to-zone.
 				if !ok || toZoneCfg == nil || len(toZoneCfg.Interfaces) == 0 {
 					if rs.ToZone != "" {
-						compileWarn(dp, "to-zone has no interfaces",
+						slog.Warn("to-zone has no interfaces",
 							"zone", rs.ToZone, "rule-set", rs.Name)
 					}
 					continue
@@ -496,21 +500,14 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 					ifCfg, ifOK := cfg.Interfaces.Interfaces[cfgName]
 					if ifOK && ifCfg.RedundancyGroup > 0 {
 						// RETH: read addresses from config (VIPs may not be on this node)
-						if unit, uOK := ifCfg.Units[unitNum]; uOK {
-							for _, addr := range unit.Addresses {
-								ip, _, perr := net.ParseCIDR(addr)
-								if perr != nil {
-									continue
-								}
-								if ip4 := ip.To4(); ip4 != nil && unitV4 == nil {
-									unitV4 = ip4
-								} else if ip.IsGlobalUnicast() && unitV6 == nil {
-									unitV6 = ip
-								}
-							}
-						}
+						unitV4, unitV6 = configuredUnitSNATAddrs(ifCfg, unitNum)
 					} else {
-						// Non-RETH: query live interface
+						// Non-RETH: query live interface first; when
+						// compileNATWithStaging runs before Phase 2 creates a
+						// new VLAN or reconciles new static addresses (#17301),
+						// fall back to configured unit addresses so commits
+						// adding a new non-RETH VLAN/IP do not emit spurious
+						// no-IP warnings while unaddressed zones still warn.
 						subName := physName
 						if vlanID > 0 {
 							subName = fmt.Sprintf("%s.%d", physName, vlanID)
@@ -520,6 +517,15 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 						}
 						if ip, ierr := getInterfaceIPv6Fn(subName, result); ierr == nil {
 							unitV6 = ip
+						}
+						if ifOK && (unitV4 == nil || unitV6 == nil) {
+							cfgV4, cfgV6 := configuredUnitSNATAddrs(ifCfg, unitNum)
+							if unitV4 == nil {
+								unitV4 = cfgV4
+							}
+							if unitV6 == nil {
+								unitV6 = cfgV6
+							}
 						}
 					}
 
@@ -533,13 +539,13 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 					if unitV6 != nil {
 						v6IPs = append(v6IPs, unitV6)
 					}
-					compileInfo(dp, "SNAT egress IP resolved",
+					slog.Info("SNAT egress IP resolved",
 						"interface", ifaceRef, "ifindex", physIface.Index,
 						"vlan", vlanID, "v4", unitV4, "v6", unitV6)
 				}
 
 				if len(v4IPs) == 0 && len(v6IPs) == 0 {
-					compileWarn(dp, "no IP addresses for interface SNAT",
+					slog.Warn("no IP addresses for interface SNAT",
 						"zone", rs.ToZone)
 					continue
 				}
@@ -552,15 +558,13 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 				// Pool mode: look up named pool
 				pool, ok := natCfg.SourcePools[rule.Then.PoolName]
 				if !ok {
-					// #16422: warn-and-skip on BOTH passes. The tolerant
-					// load / peer-sync path downgrades the missing-pool
-					// gate (#5626) to a warning, and the userspace builder
-					// ships this rule with pool_unusable=missing_pool —
-					// fail-closed, the rule translates nothing. A hard
-					// rejection here would abort the real apply after
-					// Phase 2 has mutated the host and publish no
-					// snapshot; strict rejection stays in pkg/config.
-					compileWarn(dp, "source NAT pool not found, skipping rule",
+					// #16422 / #17301: warn-and-skip in the single table pass.
+					// The tolerant load / peer-sync path downgrades the
+					// missing-pool gate (#5626) to a warning, and the
+					// userspace builder ships this rule with
+					// pool_unusable=missing_pool — fail-closed, the rule
+					// translates nothing. Strict rejection stays in pkg/config.
+					slog.Warn("source NAT pool not found, skipping rule",
 						"pool", rule.Then.PoolName, "rule", rule.Name, "rule-set", rs.Name)
 					continue
 				}
@@ -599,11 +603,11 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 								usable = false
 							}
 							if !usable {
-								compileWarn(dp, "persistent NAT pool not registered: pool installs no dataplane allocator",
+								slog.Warn("persistent NAT pool not registered: pool installs no dataplane allocator",
 									"pool", pool.Name)
 								staging.registered[pool.Name] = true
 							} else {
-								staging.registerPool(pool, effPNAT, expanded, dp)
+								staging.registerPool(pool, effPNAT, expanded)
 							}
 						}
 					}
@@ -630,7 +634,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 							rs.Name, rule.Name, dstAddr, err)
 					}
 
-					compileInfo(dp, "source NAT rule compiled",
+					slog.Info("source NAT rule compiled",
 						"rule-set", rs.Name, "rule", rule.Name,
 						"from", rs.FromZone, "to", rs.ToZone,
 						"pool_id", curPoolID,
@@ -650,7 +654,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 			}
 			// #15001: tolerant skip, as for source NAT above.
 			if cfg.LenientNATUndefinedZoneRuleSets[config.NATRuleSetRef{Kind: "destination", Name: rs.Name}] {
-				compileWarn(dp, "destination NAT rule-set skipped: undefined zone",
+				slog.Warn("destination NAT rule-set skipped: undefined zone",
 					"rule-set", rs.Name, "from", rs.FromZone)
 				continue
 			}
@@ -677,10 +681,10 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 
 				pool, ok := natCfg.Destination.Pools[rule.Then.PoolName]
 				if !ok {
-					// #16422: warn-and-skip on BOTH passes (see SNAT).
-					// The userspace builder drops this rule
+					// #16422 / #17301: warn-and-skip in the single table pass
+					// (see SNAT). The userspace builder drops this rule
 					// (DestinationNATRuleExcludedReason) — fail-closed.
-					compileWarn(dp, "DNAT pool not found, skipping rule",
+					slog.Warn("DNAT pool not found, skipping rule",
 						"pool", rule.Then.PoolName, "rule", rule.Name, "rule-set", rs.Name)
 					continue
 				}
@@ -688,7 +692,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 				// Validate source-address-name if present (config compatibility)
 				for _, name := range rule.Match.SourceAddressNameList() {
 					if _, ok := result.addrIDs[name]; !ok {
-						compileWarn(dp, "DNAT source-address-name not found in address-book",
+						slog.Warn("DNAT source-address-name not found in address-book",
 							"rule", rule.Name, "name", name)
 					}
 				}
@@ -696,7 +700,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 				// #3229: validate destination-address-name (config compat)
 				for _, name := range rule.Match.DestinationAddressNameList() {
 					if _, ok := result.addrIDs[name]; !ok {
-						compileWarn(dp, "DNAT destination-address-name not found in address-book",
+						slog.Warn("DNAT destination-address-name not found in address-book",
 							"rule", rule.Name, "name", name)
 					}
 				}
@@ -708,7 +712,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 				// A scalar-only (older-peer) match still yields one entry.
 				destAddrs := rule.Match.DestinationAddressList()
 				if len(destAddrs) == 0 {
-					compileWarn(dp, "DNAT rule has no match destination-address",
+					slog.Warn("DNAT rule has no match destination-address",
 						"rule", rule.Name)
 					continue
 				}
@@ -719,7 +723,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 				if err != nil {
 					poolIP = net.ParseIP(pool.Address)
 					if poolIP == nil {
-						compileWarn(dp, "invalid DNAT pool address",
+						slog.Warn("invalid DNAT pool address",
 							"addr", pool.Address)
 						continue
 					}
@@ -727,10 +731,10 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 					// DNAT requires exact host address — reject non-host CIDRs.
 					ones, bits := poolNet.Mask.Size()
 					if (bits == 32 && ones != 32) || (bits == 128 && ones != 128) {
-						// #16422: warn-and-skip on BOTH passes. The
-						// userspace builder drops this rule
+						// #16422 / #17301: warn-and-skip in the single table
+						// pass. The userspace builder drops this rule
 						// (DestinationNATRuleExcludedReason) — fail-closed.
-						compileWarn(dp, "DNAT pool address is a network prefix, skipping rule",
+						slog.Warn("DNAT pool address is a network prefix, skipping rule",
 							"pool", pool.Name, "addr", pool.Address, "rule", rule.Name, "rule-set", rs.Name)
 						continue
 					}
@@ -742,7 +746,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 						// Try as plain IP
 						matchIP = net.ParseIP(destAddr)
 						if matchIP == nil {
-							compileWarn(dp, "invalid DNAT match address",
+							slog.Warn("invalid DNAT match address",
 								"addr", destAddr)
 							continue
 						}
@@ -762,24 +766,24 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 								// Expand application-set to individual terms
 								expanded, eerr := config.ExpandApplicationSet(appName, &cfg.Applications)
 								if eerr != nil {
-									compileWarn(dp, "DNAT expand application-set failed",
+									slog.Warn("DNAT expand application-set failed",
 										"rule", rule.Name, "application", appName, "err", eerr)
 								} else {
 									for _, termName := range expanded {
 										if _, ok := config.ResolveApplication(termName, userApps); !ok {
-											compileWarn(dp, "DNAT application-set term not found",
+											slog.Warn("DNAT application-set term not found",
 												"rule", rule.Name, "term", termName)
 										}
 									}
 								}
 							} else {
-								compileWarn(dp, "DNAT application not found, ignoring",
+								slog.Warn("DNAT application not found, ignoring",
 									"rule", rule.Name, "application", appName)
 							}
 						}
 					}
 
-					compileInfo(dp, "destination NAT rule compiled",
+					slog.Info("destination NAT rule compiled",
 						"rule-set", rs.Name, "rule", rule.Name,
 						"match_ip", matchIP,
 						"pool", pool.Name, "pool_ip", poolIP)
@@ -791,6 +795,32 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 	// Record highest pool ID so compileNAT64WithStaging can auto-assign additional pools.
 	result.nextPoolID = poolID
 	return nil
+}
+
+// configuredUnitSNATAddrs returns the first configured IPv4 and global-unicast
+// IPv6 addresses on ifCfg.Units[unitNum], used for RETH interfaces and as the
+// pre-Phase-2 fallback for non-RETH interfaces whose VLAN or static address has
+// not yet been materialized on the host (#17301).
+func configuredUnitSNATAddrs(ifCfg *config.InterfaceConfig, unitNum int) (v4, v6 net.IP) {
+	if ifCfg == nil {
+		return nil, nil
+	}
+	unit, ok := ifCfg.Units[unitNum]
+	if !ok || unit == nil {
+		return nil, nil
+	}
+	for _, addr := range unit.Addresses {
+		ip, _, err := net.ParseCIDR(addr)
+		if err != nil {
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil && v4 == nil {
+			v4 = ip4
+		} else if ip.To4() == nil && ip.IsGlobalUnicast() && v6 == nil {
+			v6 = ip
+		}
+	}
+	return v4, v6
 }
 
 // compileStaticNAT validates the static-NAT rule-sets and assigns their
@@ -817,7 +847,7 @@ func compileStaticNAT(dp DataPlane, cfg *config.Config, result *CompileResult) e
 		// static NAT has no dataplane zone error, and the strict gate
 		// already rejected the typo at commit.
 		if cfg.LenientNATUndefinedZoneRuleSets[config.NATRuleSetRef{Kind: "static", Name: rs.Name}] {
-			compileWarn(dp, "static NAT rule-set skipped: undefined zone",
+			slog.Warn("static NAT rule-set skipped: undefined zone",
 				"rule-set", rs.Name, "from", rs.FromZone)
 			continue
 		}
@@ -826,7 +856,7 @@ func compileStaticNAT(dp DataPlane, cfg *config.Config, result *CompileResult) e
 				continue // handled by compileNPTv6
 			}
 			if rule.Match == "" || rule.Then == "" {
-				compileWarn(dp, "static NAT rule missing match or then",
+				slog.Warn("static NAT rule missing match or then",
 					"rule-set", rs.Name, "rule", rule.Name)
 				continue
 			}
@@ -842,7 +872,7 @@ func compileStaticNAT(dp DataPlane, cfg *config.Config, result *CompileResult) e
 			}
 			extIP, _, err := net.ParseCIDR(matchCIDR)
 			if err != nil {
-				compileWarn(dp, "invalid static NAT match address",
+				slog.Warn("invalid static NAT match address",
 					"addr", rule.Match, "err", err)
 				continue
 			}
@@ -858,7 +888,7 @@ func compileStaticNAT(dp DataPlane, cfg *config.Config, result *CompileResult) e
 			}
 			intIP, _, err := net.ParseCIDR(thenCIDR)
 			if err != nil {
-				compileWarn(dp, "invalid static NAT then address",
+				slog.Warn("invalid static NAT then address",
 					"addr", rule.Then, "err", err)
 				continue
 			}
@@ -867,13 +897,12 @@ func compileStaticNAT(dp DataPlane, cfg *config.Config, result *CompileResult) e
 			extIsV4 := extIP.To4() != nil
 			intIsV4 := intIP.To4() != nil
 			if extIsV4 != intIsV4 {
-				// #16422: warn-and-skip on BOTH passes (no counter ID,
-				// so `show` does not claim hits for an inert rule).
-				// The tolerant path downgrades the mixed-family gate
-				// (#13922) to a warning; the snapshot builder ships
-				// the pair keyed by family on each side and it simply
-				// never matches — fail-closed.
-				compileWarn(dp, "static NAT rule has mixed address families, skipping rule",
+				// #16422 / #17301: warn-and-skip in the single table pass (no
+				// counter ID, so `show` does not claim hits for an inert rule).
+				// The tolerant path downgrades the mixed-family gate (#13922)
+				// to a warning; the snapshot builder ships the pair keyed by
+				// family on each side and it simply never matches — fail-closed.
+				slog.Warn("static NAT rule has mixed address families, skipping rule",
 					"rule", rule.Name, "rule-set", rs.Name, "match", rule.Match, "then", rule.Then)
 				continue
 			}
@@ -884,14 +913,14 @@ func compileStaticNAT(dp DataPlane, cfg *config.Config, result *CompileResult) e
 			_ = assignNATCounterID(result, NATCounterTypeStatic, rs.Name, rule.Name)
 
 			count++
-			compileInfo(dp, "static NAT rule compiled",
+			slog.Info("static NAT rule compiled",
 				"rule-set", rs.Name, "rule", rule.Name,
 				"external", rule.Match, "internal", rule.Then)
 		}
 	}
 
 	if count > 0 {
-		compileInfo(dp, "static NAT compilation complete", "entries", count)
+		slog.Info("static NAT compilation complete", "entries", count)
 	}
 
 	return nil
@@ -911,8 +940,7 @@ func compileStaticNAT(dp DataPlane, cfg *config.Config, result *CompileResult) e
 // would DROP or would INSTALL keeps warn-and-skip, because erroring on those
 // would fail an apply that succeeds today.
 //
-// dp is still taken so the phase keeps the shared row signature, and it is still
-// READ — isValidationPass(dp) gates the log records so the pre-pass stays quiet.
+// dp is retained in the signature for consistency with sibling table phases.
 func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 	count := 0
 
@@ -976,7 +1004,7 @@ func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 		helperInstalls := nptv6HelperWouldInstallFn(rule.Match, rule.Then)
 		reject := func(reason string, attrs ...any) error {
 			if !installed || helperInstalls {
-				compileWarn(dp, "nptv6: "+reason, attrs...)
+				slog.Warn("nptv6: "+reason, attrs...)
 				return nil
 			}
 			return fmt.Errorf("rule-set %q rule %q: %s (match %q, nptv6-prefix %q); "+
@@ -1060,7 +1088,7 @@ func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 		// retired map surface is removed.
 
 		count++
-		compileInfo(dp, "nptv6 rule compiled",
+		slog.Info("nptv6 rule compiled",
 			"rule-set", rs.Name, "rule", rule.Name,
 			"external", rule.Match, "internal", rule.Then,
 			"prefix_len", extOnes)
@@ -1093,7 +1121,7 @@ func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 	}
 
 	if count > 0 {
-		compileInfo(dp, "nptv6 compilation complete", "rules", count)
+		slog.Info("nptv6 compilation complete", "rules", count)
 	}
 
 	return nil
@@ -1104,8 +1132,8 @@ func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 // referenced.
 //
 // Callers must pass the same non-nil *natPersistentStaging used for
-// compileNATWithStaging and call staging.commit() once after both phases
-// succeed (#14679, #17307).
+// compileNATWithStaging and call staging.commit() once after all compile
+// phases succeed (#14679, #17307, #17301).
 //
 // The nat64_configs / nat64_count / nat64_prefix_map and nat_pool_* writes
 // went with the eBPF dataplane (#1373/#1476/#6420) — SetNAT64Config,
@@ -1133,47 +1161,45 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 	// (#6982) remains the single fail-closed bound on prefix count.
 	count := uint32(0)
 	for _, rs := range ruleSets {
-		// #15278 (D02-01): empty prefix skips this rule-set on BOTH passes,
-		// mirroring buildNAT64Snapshots. Before this, the real pass returned
-		// an invalid-CIDR error and aborted every apply for a strict-clean
-		// (pre-fix) or leniently-loaded config with no prefix.
+		// #15278 (D02-01): empty prefix skips this rule-set in the single
+		// table pass, mirroring buildNAT64Snapshots so a leniently-loaded
+		// config with no prefix never aborts the apply.
 		if rs.Prefix == "" {
-			compileWarn(dp, "NAT64 rule-set has no prefix, skipping rule-set", "rule-set", rs.Name)
+			slog.Warn("NAT64 rule-set has no prefix, skipping rule-set", "rule-set", rs.Name)
 			continue
 		}
 
-		// #16422: on BOTH passes, every fault below that the tolerant
-		// config path downgrades to a warning (the NAT64 prefix gate
-		// #3886/#8667, a dangling or unusable source pool) warns-and-
-		// skips this rule-set instead of aborting the whole apply:
-		// the userspace builder emits the rule-set (prefix through
-		// the #8667 normaliser) and the Rust loader skips an
-		// unparseable/non-/96 prefix or installs no allocator for a
-		// missing/unusable pool, scoped to this rule-set (#3888).
-		// The normalised prefix is parsed (not rs.Prefix verbatim)
-		// so a spelling the helper accepts via the normaliser is
-		// not warn-skipped here.
+		// #16422 / #17301: every fault below that the tolerant config path
+		// downgrades to a warning (the NAT64 prefix gate #3886/#8667, a
+		// dangling or unusable source pool) warns-and-skips this rule-set
+		// instead of aborting the whole apply: the userspace builder emits
+		// the rule-set (prefix through the #8667 normaliser) and the Rust
+		// loader skips an unparseable/non-/96 prefix or installs no allocator
+		// for a missing/unusable pool, scoped to this rule-set (#3888).
+		// The normalised prefix is parsed (not rs.Prefix verbatim) so a
+		// spelling the helper accepts via the normaliser is not warn-skipped
+		// here.
 		norm := config.NormaliseNAT64PrefixForSnapshot(rs.Prefix)
 		normIP, normNet, nerr := net.ParseCIDR(norm)
 		if nerr != nil {
-			compileWarn(dp, "NAT64 rule-set has invalid prefix, skipping rule-set",
+			slog.Warn("NAT64 rule-set has invalid prefix, skipping rule-set",
 				"rule-set", rs.Name, "prefix", rs.Prefix, "err", nerr)
 			continue
 		}
 		if ones, _ := normNet.Mask.Size(); ones != 96 || normIP.To16() == nil {
-			compileWarn(dp, "NAT64 rule-set prefix is not an IPv6 /96, skipping rule-set",
+			slog.Warn("NAT64 rule-set prefix is not an IPv6 /96, skipping rule-set",
 				"rule-set", rs.Name, "prefix", rs.Prefix)
 			continue
 		}
 		if _, pooled := result.poolIDs[rs.SourcePool]; !pooled {
 			pool, poolExists := cfg.Security.NAT.SourcePools[rs.SourcePool]
 			if !poolExists || pool == nil {
-				compileWarn(dp, "NAT64 rule-set source pool not found, skipping rule-set",
+				slog.Warn("NAT64 rule-set source pool not found, skipping rule-set",
 					"rule-set", rs.Name, "pool", rs.SourcePool)
 				continue
 			}
 			if _, usable := config.NAT64PoolHostAddresses(pool); !usable {
-				compileWarn(dp, "NAT64 rule-set source pool has no valid addresses, skipping rule-set",
+				slog.Warn("NAT64 rule-set source pool has no valid addresses, skipping rule-set",
 					"rule-set", rs.Name, "pool", pool.Name)
 				continue
 			}
@@ -1193,7 +1219,7 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 				// every later apply) over one unresolvable rule-set.
 				// buildNAT64Snapshots emits it with an empty pool, which
 				// the Rust helper fail-closes per-packet (#2291).
-				compileWarn(dp, "NAT64 source pool not found, skipping rule-set",
+				slog.Warn("NAT64 source pool not found, skipping rule-set",
 					"rule-set", rs.Name, "source-pool", rs.SourcePool)
 				continue
 			}
@@ -1209,17 +1235,17 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 			poolID = newID
 
 			if pool.PersistentNAT != nil && staging.pnat != nil && !staging.registered[pool.Name] {
-				staging.registerPool(pool, pool.PersistentNAT, hosts, dp)
+				staging.registerPool(pool, pool.PersistentNAT, hosts)
 			}
-			compileInfo(dp, "auto-assigned NAT64 source pool",
+			slog.Info("auto-assigned NAT64 source pool",
 				"pool", pool.Name, "pool_id", newID, "v4_ips", len(hosts), "v6_ips", 0)
 		}
-		compileInfo(dp, "compiled NAT64 prefix",
+		slog.Info("compiled NAT64 prefix",
 			"rule-set", rs.Name, "prefix", rs.Prefix,
 			"pool", rs.SourcePool, "pool_id", poolID)
 		count++
 	}
 
-	compileInfo(dp, "NAT64 compilation complete", "prefixes", count)
+	slog.Info("NAT64 compilation complete", "prefixes", count)
 	return nil
 }

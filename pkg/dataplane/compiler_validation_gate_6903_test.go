@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
-	"os"
-	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -13,33 +11,19 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// #6903 — the validation pre-pass must not duplicate the records its phases
-// emit, AND must not delete records only one pass produces.
+// #6903 / #17301 — single-pass CompileConfig must emit every operator INFO/WARN
+// record once: zero duplicates and zero dropped records.
 //
-// `CompileConfig` runs `validationPhases` against a discarding shim before the
-// real pass runs the same phases for real. A covered-phase record emitted
-// unconditionally is therefore printed TWICE for one apply, and the copies can
-// disagree — the operator-facing harm #6894 fixed for `lo0_filter_v4`.
-//
-// WHY A CENSUS AND NOT A COUNT OF ONE RECORD. The dangerous mistake here is not
-// a missed duplicate, it is routing a record through the gate that only ONE
-// pass emits — `compilePortMirroring` is not a pre-pass phase, so gating it
-// would delete its record from operator output entirely. A count assertion on
-// one record watches one phase and stays green while another phase's records
-// vanish. So the census asserts the SET of distinct records, which is the
-// condition that catches a deletion.
+// Before #17301, CompileConfig ran validationPhases twice (once against
+// discardingDataPlane and once against dp) and relied on compileInfo/compileWarn
+// to suppress the first run. Single-pass compilation eliminates the second run
+// structurally; this census keeps the behavioral guarantee pinned so neither a
+// duplicated phase nor a vanished operator record can sneak back in.
 
-// censusDP6903 is a full no-op DataPlane that the compiler treats as the REAL
-// pass.
-//
-// Neither existing fixture works: `recordingDP` tripwires on `SetZoneConfig` by
-// design, and BOTH it and `discardingDataPlane` inherit
-// `xpfValidationPass() -> true`, so they present as the pre-pass — see #7754.
-// The explicit override below is what makes this a real-pass fixture, and the
-// zone-phase methods are needed because the pre-pass never reaches them.
+// censusDP6903 is a full no-op DataPlane for the #6903 single-pass log census.
+// The zone/filter/mirror methods are needed because CompileConfig drives
+// Phase 2 and post-Phase-2 phases against dp.
 type censusDP6903 struct{ discardingDataPlane }
-
-func (censusDP6903) xpfValidationPass() bool { return false }
 
 func (censusDP6903) SetZoneConfig(uint32, ZoneConfig) error { return nil }
 func (censusDP6903) SetZone(int, uint16, uint32, uint32, uint8, uint8, uint32) error {
@@ -350,99 +334,4 @@ func TestFlowTimeoutRecordEmittedOnce6903(t *testing.T) {
 	if n != 1 {
 		t.Errorf("the flow-timeouts record was emitted %d times, want exactly 1", n)
 	}
-}
-
-// TestCoveredPhasesUseTheLoggingChokePoint6903 is the guard that makes the
-// omission a test failure rather than a silent gap.
-//
-// #6894's gate was correct where wired and simply INCOMPLETE, and nothing
-// detected the gap — which is why #6903 exists. Converting ~19 sites without
-// this leaves the 20th equally forgettable.
-//
-// The rule it encodes is "a function the pre-pass RUNS must not call
-// slog.Info/slog.Warn directly". It is NOT "any function with dp in scope":
-// `compilePortMirroring` has dp and is not a pre-pass phase, so it must keep
-// its raw calls.
-//
-// The covered set is DERIVED from validationPhases' own table rather than
-// hand-listed, so a phase added there is covered without anyone maintaining an
-// allowlist.
-func TestCoveredPhasesUseTheLoggingChokePoint6903(t *testing.T) {
-	gateSrc, err := os.ReadFile("compiler_validate_4960.go")
-	if err != nil {
-		t.Fatalf("read the phase table: %v", err)
-	}
-	// Each row is `{"name", func() error { return compileX(dp, ...) }}`.
-	phaseRe := regexp.MustCompile(`\{"[^"]+",\s*func\(\) error \{ return (\w+)\(`)
-	covered := map[string]bool{}
-	for _, m := range phaseRe.FindAllStringSubmatch(stripComments6903(string(gateSrc)), -1) {
-		covered[m[1]] = true
-	}
-	// FAIL LOUDLY on a derivation that finds nothing: a pattern that sweeps zero
-	// rows would otherwise pass by covering no functions at all.
-	if len(covered) < 5 {
-		t.Fatalf("derived only %d covered phases from validationPhases (%v) — the table's "+
-			"shape changed and this guard is now scanning almost nothing", len(covered), covered)
-	}
-
-	rawRe := regexp.MustCompile(`\bslog\.(Info|Warn)\(`)
-	chokeRe := regexp.MustCompile(`\bcompile(Info|Warn)\(dp,`)
-	funcRe := regexp.MustCompile(`^func (?:\([^)]*\) )?(\w+)`)
-
-	var offenders []string
-	chokeUses := 0
-	for _, path := range []string{"compiler.go", "compiler_nat.go"} {
-		src, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		fn := ""
-		for i, line := range strings.Split(stripComments6903(string(src)), "\n") {
-			if m := funcRe.FindStringSubmatch(line); m != nil {
-				fn = m[1]
-			}
-			if chokeRe.MatchString(line) {
-				chokeUses++
-			}
-			if covered[fn] && rawRe.MatchString(line) {
-				offenders = append(offenders, path+":"+itoa6903(i+1)+" in "+fn)
-			}
-		}
-	}
-	// Non-vacuity: a broken choke-point pattern must not pass by matching zero.
-	if chokeUses == 0 {
-		t.Fatal("found no compileInfo/compileWarn calls at all — the choke-point pattern " +
-			"matches nothing, so the offender scan above proves nothing")
-	}
-	if len(offenders) > 0 {
-		t.Errorf("covered phases calling slog directly instead of compileInfo/compileWarn "+
-			"(each is a record the pre-pass duplicates, #6903):\n  %s",
-			strings.Join(offenders, "\n  "))
-	}
-}
-
-// stripComments6903 removes // and /* */ comments so this guard cannot be
-// satisfied by its own doc comment quoting the pattern it greps for.
-func stripComments6903(s string) string {
-	s = regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(s, "")
-	out := make([]string, 0, 512)
-	for _, l := range strings.Split(s, "\n") {
-		if i := strings.Index(l, "//"); i >= 0 {
-			l = l[:i]
-		}
-		out = append(out, l)
-	}
-	return strings.Join(out, "\n")
-}
-
-func itoa6903(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }

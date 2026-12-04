@@ -35,6 +35,25 @@ import (
 // strictly stronger than the euid+name skip it replaces, which guarded only
 // the two fixture interface names while the hazard was every OTHER link on the
 // host.
+// validateBeforeMutate runs the 11 host-pure table phases against
+// discardingDataPlane{} into a fresh CompileResult (test helper for the single
+// pre-Phase-2 table pass, #17301).
+func validateBeforeMutate(cfg *config.Config) error {
+	return validateBeforeMutateWith(discardingDataPlane{}, cfg)
+}
+
+// validateBeforeMutateWith is validateBeforeMutate with an injectable
+// DataPlane so tests can fault a specific dataplane method per row.
+func validateBeforeMutateWith(dp DataPlane, cfg *config.Config) error {
+	return validateBeforeMutateWithResult(dp, cfg, newValidationResult())
+}
+
+// validateBeforeMutateWithResult is validateBeforeMutateWith with an
+// injectable CompileResult (e.g., seeded ifCache for interface-mode SNAT tests).
+func validateBeforeMutateWithResult(dp DataPlane, cfg *config.Config, result *CompileResult) error {
+	return compileTablePhasesBeforeMutation(dp, cfg, result, newNATPersistentStaging(dp))
+}
+
 var errStopBeforeHostReconcile = errors.New(
 	"recordingDP tripwire: compileZones was entered (SetZoneConfig reached)")
 
@@ -79,20 +98,6 @@ type recordingDP struct {
 	vlanIfaceInfoCall int
 	ifaceSetupCalls   int
 }
-
-// #7754: recordingDP presents as the REAL pass. Stated explicitly rather than
-// inherited: it embeds discardingDataPlane, which carries
-// `xpfValidationPass() -> true`, and Go embedding is transitive — so without
-// this override every CompileConfig(&recordingDP{}, ...) in the package runs
-// the real pass against a DataPlane the compiler believes is the discarded
-// validation pre-pass.
-//
-// Measured before changing: adding this override moves NOTHING in the package
-// (full `go test ./pkg/dataplane/` green, zero FAILs). The existing recordingDP
-// tests assert on host mutation — SetZoneConfig call counts and the tripwire
-// error — not on anything isValidationPass gates, so the fixture was simply
-// mis-marked rather than depending on the wrong classification.
-func (*recordingDP) xpfValidationPass() bool { return false }
 
 func (r *recordingDP) SetZoneConfig(zoneID uint32, zc ZoneConfig) error {
 	r.zoneConfigCalls++
@@ -294,27 +299,26 @@ func failLaterNATPhaseConfig() *config.Config {
 }
 
 func TestNoHostMutationWhenNATPhaseFails_4960(t *testing.T) {
-	// #16422: the dangling SNAT pool now warn-and-skips on BOTH
-	// passes (the userspace builder ships the rule
-	// pool_unusable=missing_pool), so this fixture can no longer
-	// bind "the NAT phase is caught before the host mutation".
-	// What stays bound, and is still load-bearing:
+	// #16422 / #17301: the dangling SNAT pool warn-and-skips in the single
+	// table pass (the userspace builder ships the rule
+	// pool_unusable=missing_pool), so this fixture can no longer bind
+	// "the NAT phase is caught before the host mutation". What stays bound:
 	//
-	//   - BOTH passes accept the dangling pool (warn-and-skip);
+	//   - single-pass compile accepts the dangling pool (warn-and-skip);
 	//   - strict pkg/config compile still rejects it (pinned in
 	//     compiler_tolerant_prepass_15002_test.go).
 	//
-	// The pre-mutation binding for the NAT family now lives in the
-	// "nat" row of TestEachValidationPhaseRowRunsItsOwnCompiler_4960
-	// (an unknown rule-set zone, still a hard pre-pass error).
+	// The pre-mutation binding for the NAT family lives in the "nat" row of
+	// TestEachValidationPhaseRowRunsItsOwnCompiler_4960 (an unknown rule-set
+	// zone, still a hard pre-Phase-2 error).
 	cfg := failLaterNATPhaseConfig()
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
 	if err := compileNATPhases(&recordingDP{}, cfg, result); err != nil {
-		t.Fatalf("both passes must warn-and-skip a dangling SNAT pool (#16422), got: %v", err)
+		t.Fatalf("compileNATPhases must warn-and-skip a dangling SNAT pool (#16422), got: %v", err)
 	}
 	if err := validateBeforeMutate(failLaterNATPhaseConfig()); err != nil {
-		t.Fatalf("the validation pass must warn-and-skip a "+
+		t.Fatalf("single-pass table compile must warn-and-skip a "+
 			"dangling SNAT pool, got: %v", err)
 	}
 }
@@ -333,17 +337,18 @@ func TestNoHostMutationWhenNATPhaseFails_4960(t *testing.T) {
 // NAME -> BODY; neither test substitutes for the other.
 func TestValidationPhaseTableMatchesDocumentedCoverage_4960(t *testing.T) {
 	// #17316: "zone screen references" was retired when dangling zone->screen
-	// references became infallible in pkg/dataplane (resolving to ID/flags 0)
-	// with the userspace snapshot builder as single apply-path owner.
-	// "address book" now leads, matching CompileConfig's production order
-	// (bound structurally by TestPrePassRowOrderMatchesCompileConfig_4960).
+	// references became infallible in pkg/dataplane.
+	// #17301: "flow config" moved out of the pre-Phase-2 table so
+	// compileFlowConfig runs once after compileFirewallFilters (with real lo0
+	// filter IDs). The 11 rows below are the single production execution order
+	// for the host-pure table phases before Phase 2.
 	want := []string{
 		"address book", "applications", "policies", "nat", "static nat",
 		"nat64", "nptv6", "screen profiles",
 		"default policy", "flow timeouts",
-		"firewall filter protocols", "flow config",
+		"firewall filter protocols",
 	}
-	got := validationPhases(discardingDataPlane{}, &config.Config{}, newValidationResult())
+	got := validationPhases(discardingDataPlane{}, &config.Config{}, newValidationResult(), nil)
 
 	if len(got) != len(want) {
 		t.Fatalf("the pre-pass covers %d phases but the documented coverage is "+
@@ -353,9 +358,9 @@ func TestValidationPhaseTableMatchesDocumentedCoverage_4960(t *testing.T) {
 	}
 	for i, w := range want {
 		if got[i].name != w {
-			t.Errorf("phase %d is %q, documented as %q — the table order must "+
-				"match CompileConfig so a multi-phase failure reports the same "+
-				"phase it would post-mutation", i, got[i].name, w)
+			t.Errorf("phase %d is %q, documented as %q — validationPhases is "+
+				"the single authoritative phase order before Phase 2 (#17301)",
+				i, got[i].name, w)
 		}
 	}
 }
@@ -415,88 +420,15 @@ func seededEgressResult() *CompileResult {
 	return result
 }
 
-// notAValidationDP is a DataPlane that reports FALSE for the pre-pass marker.
-//
-// It shadows the embedded shim's xpfValidationPass rather than being written
-// from scratch, which is deliberate: inheriting all 40 no-op overrides means a
-// pre-pass that wrongly accepted it would run to completion instead of
-// nil-panicking part way, so removing the guard fails the assertions below
-// rather than crashing the test. What it models is a caller handing
-// validateBeforeMutateWith a REAL dataplane — the one input the marker exists
-// to refuse, and the one a unit test cannot construct.
-type notAValidationDP struct {
-	discardingDataPlane
-	writes int
-}
-
-func (*notAValidationDP) xpfValidationPass() bool { return false }
-
-func (d *notAValidationDP) SetAddressBookEntry(cidr string, addressID uint32) error {
-	d.writes++
-	return nil
-}
-
-// #6894 r3 F4: "any dp passed here MUST embed discardingDataPlane" was a note
-// in the doc comment with nothing enforcing it. The pre-pass compiles the
-// config and throws the result away, so running it against a dataplane that
-// actually writes would program the live tables from a discarded compile —
-// the inverse of the property this whole file exists to establish.
-func TestPrePassRejectsADataPlaneWithoutTheMarker_4960(t *testing.T) {
-	dp := &notAValidationDP{}
-
-	err := validateBeforeMutateWith(dp, idProbeConfig())
-	if err == nil {
-		t.Fatal("the pre-pass accepted a dataplane that does not carry the " +
-			"discardingDataPlane marker — a real dataplane would have been " +
-			"programmed from a compile whose result is discarded (#6894 r3 F4)")
-	}
-	if !strings.Contains(err.Error(), "does not carry the discardingDataPlane marker") {
-		t.Fatalf("rejected for the wrong reason: %v", err)
-	}
-	// The guard has to fire BEFORE the first phase, not merely somewhere: a
-	// check placed after the phase loop would return this same error having
-	// already written the whole address book.
-	if dp.writes != 0 {
-		t.Errorf("the pre-pass wrote %d address-book entries to a non-marker "+
-			"dataplane before rejecting it — the guard must precede the phase "+
-			"loop", dp.writes)
-	}
-
-	// Positive control: the real shim is still accepted, so the guard rejects
-	// the marker's absence rather than everything.
-	if err := validateBeforeMutate(idProbeConfig()); err != nil {
-		t.Fatalf("the guard rejected the production shim: %v", err)
-	}
-}
-
 // errPhaseBodyProbe is the sentinel failOneDP hands back from whichever single
 // dataplane method a case names.
 var errPhaseBodyProbe = errors.New("phase-body probe: this dp method was called")
 
 // failOneDP fails EXACTLY ONE dataplane method and succeeds at everything else.
-//
-// It exists for the five rows that have no config-shaped hard error at all --
-// nptv6, screen profiles, default policy, flow timeouts, flow config. Read
-// their compilers: every bad input inside them is `slog.Warn(...); continue`
-// (compileNPTv6 soft-skips an unparseable prefix, a length mismatch and a
-// non-/48-or-/64 length alike), and the ONLY `return err` in each is the
-// dataplane call. Handing that call a failure is therefore the sole way to make
-// those rows produce an error, and without it they cannot be bound to their
-// bodies by any config whatsoever.
-//
-// Each of the five methods below has exactly one caller in the compiler
-// (verified by grep over pkg/dataplane), so the row a failure surfaces at is
-// unambiguous.
 type failOneDP struct {
 	discardingDataPlane
 	fail string
 }
-
-// #7754: failOneDP presents as the PRE-PASS, which is correct — it exists to
-// probe the pre-pass's own phase bodies. Declared explicitly anyway, because an
-// inherited classification is indistinguishable from an unconsidered one, and
-// the census below requires every embedder to say which pass it is.
-func (failOneDP) xpfValidationPass() bool { return true }
 
 func (d failOneDP) errIf(method string) error {
 	if d.fail == method {
@@ -578,13 +510,11 @@ func TestEachValidationPhaseRowRunsItsOwnCompiler_4960(t *testing.T) {
 			want: "no-such-application-6894",
 		},
 		{
-			// #16422: an undefined policy zone warn-and-skips on
-			// BOTH passes — the tolerant path warns and the helper
-			// rejects the snapshot whole (#9410). The row stays
-			// bound through the REAL pass instead: recordingDP
-			// presents as the real pass (#7754), so CompileConfig
-			// must also accept it without host mutation. Driven
-			// below, not through validateBeforeMutateWith.
+			// #16422 / #17301: an undefined policy zone warn-and-skips in the
+			// single table pass — the tolerant path warns and the helper
+			// rejects the snapshot whole (#9410). Driven through both
+			// validateBeforeMutateWith and CompileConfig below to assert no
+			// abort or host mutation.
 			phase: "policies",
 			dp:    discardingDataPlane{},
 			cfg: emptyCfgWith(func(c *config.Config) {
@@ -710,12 +640,6 @@ func TestEachValidationPhaseRowRunsItsOwnCompiler_4960(t *testing.T) {
 			}),
 			want: "bogus-proto-6894",
 		},
-		{
-			phase: "flow config",
-			dp:    failOneDP{fail: "SetFlowConfig"},
-			cfg:   emptyCfgWith(func(*config.Config) {}), // called unconditionally
-			want:  errPhaseBodyProbe.Error(),             // compileFlowConfig returns the dp error unwrapped
-		},
 	}
 
 	for _, tc := range cases {
@@ -779,7 +703,7 @@ func TestEachValidationPhaseRowRunsItsOwnCompiler_4960(t *testing.T) {
 	for _, tc := range cases {
 		covered[tc.phase] = true
 	}
-	for _, p := range validationPhases(discardingDataPlane{}, &config.Config{}, newValidationResult()) {
+	for _, p := range validationPhases(discardingDataPlane{}, &config.Config{}, newValidationResult(), nil) {
 		if !covered[p.name] {
 			t.Errorf("phase %q has no rejection case in this test, so its BODY "+
 				"is unbound: it could be replaced with `func() error { return nil }` "+

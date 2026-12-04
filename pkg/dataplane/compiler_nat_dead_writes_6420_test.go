@@ -46,14 +46,8 @@ var errNATWriteTripwire = errors.New("retired eBPF NAT map writer was called (#6
 // so it is part of the KEPT half.
 type natWriteTripwireDP struct {
 	discardingDataPlane
-	validationPass bool
-	calls          []string
+	calls []string
 }
-
-// xpfValidationPass shadows the embedded discardingDataPlane marker so the same
-// tripwire can drive both the #4960 pre-pass (marker true) and a real pass
-// (marker false, i.e. the `!isValidationPass(dp)` branches taken).
-func (d *natWriteTripwireDP) xpfValidationPass() bool { return d.validationPass }
 
 func (d *natWriteTripwireDP) trip(method string) error {
 	d.calls = append(d.calls, method)
@@ -151,107 +145,66 @@ func TestNATWriteTripwireIsArmed_6420(t *testing.T) {
 // `dp.SetNAT64Config` (or their siblings) in compiler_nat.go and the row fails
 // with `validate nat: ... SetSNATRule: retired eBPF NAT map writer was called`.
 //
-// Both marker arms are driven because `!isValidationPass(dp)` gates only the
-// log records, not the writes: a write reintroduced inside a gated block would
-// be invisible to the pre-pass arm alone.
+// #17301 collapsed the dual-run pre-pass/real-pass split into a single table
+// pass, so one drive through validateBeforeMutateWithResult covers the entire
+// production NAT compilation path.
 func TestNATCompilerCallsNoDataplaneNATWriter_6420(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		validationPass bool
-	}{
-		{"pre-pass", true},
-		{"real-pass", false},
+	// logProbeConfig is the richest NAT fixture in the package: pool-mode
+	// SNAT (v4 and v6-only), interface-mode SNAT that resolves an egress
+	// address AND one that resolves none, the no-NAT exemption branch, a
+	// persistent-NAT pool, destination NAT v4 and v6, static NAT v4 and
+	// v6, and a NAT64 rule-set whose source pool is auto-assigned.
+	cfg := logProbeConfig()
+	dp := &natWriteTripwireDP{}
+	// seededEgressResult, not newValidationResult: compileNAT's
+	// interface-SNAT branch resolves its egress member through
+	// result.cachedInterfaceByName and soft-skips on a miss, so without
+	// the seed that whole branch is never entered and the arm covering
+	// its retired writes would be vacuous (#6894 r3 F1 uses the same
+	// seed for the same reason).
+	result := seededEgressResult()
+
+	if err := validateBeforeMutateWithResult(dp, cfg, result); err != nil {
+		t.Fatalf("the NAT compiler still calls a retired eBPF NAT map "+
+			"writer — the #6420 deletion was reverted, and the record "+
+			"it builds is discarded by userspaceShimCompileDataplane on "+
+			"every production apply: %v", err)
+	}
+
+	if len(dp.calls) != 0 {
+		t.Errorf("the NAT compiler called %v — every one of these is a "+
+			"`return nil` on the only production compile path "+
+			"(userspaceShimCompileDataplane, loader.go), so the record it "+
+			"is handed is built and dropped (#6420)", dp.calls)
+	}
+
+	// NON-VACUITY, and the KEPT half in one assertion set. A compile that
+	// never entered the NAT phases would satisfy the check above for the
+	// wrong reason, and these are exactly the values the deletion had to
+	// preserve: each escapes compileNAT and is read by an operator
+	// surface or a later phase.
+	for _, want := range []string{"pool-a", "pool-b", "pool-v6", "pool-nat64"} {
+		if _, ok := result.poolIDs[want]; !ok {
+			t.Errorf("NAT pool %q is absent from result.poolIDs — either the "+
+				"fixture stopped reaching the NAT phases (making the "+
+				"tripwire assertion above vacuous) or the deletion took the "+
+				"pool numbering with it", want)
+		}
+	}
+	for _, want := range []string{
+		NATCounterKey(NATCounterTypeSource, "rs-trust-untrust", "r-web"),
+		NATCounterKey(NATCounterTypeDest, "rs-dnat", "d-v4"),
+		NATCounterKey(NATCounterTypeStatic, "rs-static", "s-v4"),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// logProbeConfig is the richest NAT fixture in the package: pool-mode
-			// SNAT (v4 and v6-only), interface-mode SNAT that resolves an egress
-			// address AND one that resolves none, the no-NAT exemption branch, a
-			// persistent-NAT pool, destination NAT v4 and v6, static NAT v4 and
-			// v6, and a NAT64 rule-set whose source pool is auto-assigned.
-			cfg := logProbeConfig()
-			dp := &natWriteTripwireDP{validationPass: tc.validationPass}
-			// seededEgressResult, not newValidationResult: compileNAT's
-			// interface-SNAT branch resolves its egress member through
-			// result.cachedInterfaceByName and soft-skips on a miss, so without
-			// the seed that whole branch is never entered and the arm covering
-			// its retired writes would be vacuous (#6894 r3 F1 uses the same
-			// seed for the same reason).
-			result := seededEgressResult()
-
-			if tc.validationPass {
-				// Drive the PRODUCTION pre-pass entry point so the wrapping is
-				// bound too, not just the row bodies.
-				if err := validateBeforeMutateWithResult(dp, cfg, result); err != nil {
-					t.Fatalf("the NAT compiler still calls a retired eBPF NAT map "+
-						"writer — the #6420 deletion was reverted, and the record "+
-						"it builds is discarded by userspaceShimCompileDataplane on "+
-						"every production apply: %v", err)
-				}
-			} else {
-				// validateBeforeMutateWithResult refuses an unmarked dp by
-				// design, so the real-pass arm drives the same rows directly.
-				assignZoneIDs(result, cfg)
-				assignScreenIDs(result, cfg)
-				for _, phase := range validationPhases(dp, cfg, result) {
-					if err := phase.run(); err != nil {
-						t.Fatalf("row %q: the NAT compiler still calls a retired "+
-							"eBPF NAT map writer on the real pass — the #6420 "+
-							"deletion was reverted inside an `!isValidationPass(dp)` "+
-							"block, which the pre-pass arm cannot see: %v",
-							phase.name, err)
-					}
-				}
-			}
-
-			if len(dp.calls) != 0 {
-				t.Errorf("the NAT compiler called %v — every one of these is a "+
-					"`return nil` on the only production compile path "+
-					"(userspaceShimCompileDataplane, loader.go), so the record it "+
-					"is handed is built and dropped (#6420)", dp.calls)
-			}
-
-			// NON-VACUITY, and the KEPT half in one assertion set. A compile that
-			// never entered the NAT phases would satisfy the check above for the
-			// wrong reason, and these are exactly the values the deletion had to
-			// preserve: each escapes compileNAT and is read by an operator
-			// surface or a later phase.
-			//
-			//   poolIDs        -> compile-internal source-NAT pool numbering
-			//                     (unexported on CompileResult, omitted from
-			//                     ApplyResult, #17310); pool-nat64 proves
-			//                     compileNAT64's auto-assign branch ran off
-			//                     result.nextPoolID.
-			//   NATCounterIDs  -> the userspace config snapshot's per-rule
-			//                     translation hit counter IDs, read back by every
-			//                     operator NAT surface. Both SNAT and static-NAT
-			//                     keys, i.e. compileNAT AND compileStaticNAT.
-			//   addrIDs        -> compile-internal scratch holding
-			//                     resolveSNATMatchAddr's implicit address-book
-			//                     entry for an SNAT match CIDR.
-			for _, want := range []string{"pool-a", "pool-b", "pool-v6", "pool-nat64"} {
-				if _, ok := result.poolIDs[want]; !ok {
-					t.Errorf("NAT pool %q is absent from result.poolIDs — either the "+
-						"fixture stopped reaching the NAT phases (making the "+
-						"tripwire assertion above vacuous) or the deletion took the "+
-						"pool numbering with it", want)
-				}
-			}
-			for _, want := range []string{
-				NATCounterKey(NATCounterTypeSource, "rs-trust-untrust", "r-web"),
-				NATCounterKey(NATCounterTypeDest, "rs-dnat", "d-v4"),
-				NATCounterKey(NATCounterTypeStatic, "rs-static", "s-v4"),
-			} {
-				if id, ok := result.NATCounterIDs[want]; !ok || id == 0 {
-					t.Errorf("NAT counter key %q resolved to (%d, %v) — the per-rule "+
-						"translation hit counter ID the userspace snapshot is stamped "+
-						"with is part of the KEPT half of #6420", want, id, ok)
-				}
-			}
-			if _, ok := result.addrIDs["_snat_match_10.1.0.0/16"]; !ok {
-				t.Error("the implicit \"_snat_match_10.1.0.0/16\" address-book entry " +
-					"is absent — resolveSNATMatchAddr's contribution to " +
-					"result.addrIDs is part of the KEPT half of #6420")
-			}
-		})
+		if id, ok := result.NATCounterIDs[want]; !ok || id == 0 {
+			t.Errorf("NAT counter key %q resolved to (%d, %v) — the per-rule "+
+				"translation hit counter ID the userspace snapshot is stamped "+
+				"with is part of the KEPT half of #6420", want, id, ok)
+		}
+	}
+	if _, ok := result.addrIDs["_snat_match_10.1.0.0/16"]; !ok {
+		t.Error("the implicit \"_snat_match_10.1.0.0/16\" address-book entry " +
+			"is absent — resolveSNATMatchAddr's contribution to " +
+			"result.addrIDs is part of the KEPT half of #6420")
 	}
 }

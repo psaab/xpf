@@ -1945,14 +1945,19 @@ snap`, and there are two of them — one per acceptance path).
   attachment path (`loader.go`, `compiler.go`). `CompileConfig` runs against
   `userspaceShimCompileDataplane` (no-op legacy map setters) to validate the
   config, converge Linux interface state, and build `CompileResult` metadata;
-  phases in `compiler.go`: zone IDs, screen profile IDs,
-  **validate-before-mutate pre-pass**, zones, address book, applications,
-  policies, NAT, static NAT, NAT64 prefixes, NPTv6, screen profiles, default
-  policy, flow timeouts, firewall filters, flow config, port mirroring.
+  phases in `compiler.go`: **single-pass host-pure table compilation before
+  Phase 2** (`compileTablePhasesBeforeMutation` — zone IDs, screen profile IDs,
+  address book, applications, policies, NAT, static NAT, NAT64 prefixes, NPTv6,
+  screen profiles, default policy, flow timeouts, firewall filter protocols,
+  plus `finalizeNATCounterIDs`, #4960/#17301), optional `beforeMutation`
+  callback receiving that exact `*CompileResult`, `resetLinkCaches()`, then
+  Phase 2 zones (`compileZones`), firewall filters, flow config (with real lo0
+  filter IDs), port mirroring, atomic persistent-NAT staging commit
+  (`natStaging.commit()`), and FIB generation bump.
   - **The NAT phases no longer build eBPF NAT map records (#6420).**
     `compileNATWithStaging` / `compileStaticNAT` / `compileNAT64WithStaging` (`compiler_nat.go`,
-    sharing one `natPersistentStaging` committed once after both NAT and NAT64
-    succeed, #14679/#17307)
+    sharing one `natPersistentStaging` committed once after all compile phases
+    succeed, #14679/#17307/#17301)
     used to construct `SNATValue`, `SNATValueV6`, `SNATEgressValue`,
     `NATPoolConfig`, static-NAT and `NAT64Config` records and
     hand them to `SetSNATRule` / `SetNATPoolConfig` / the
@@ -1999,24 +2004,28 @@ snap`, and there are two of them — one per acceptance path).
     misses on the deployed dataplane — so their commit-path cost is one
     mutex-guarded map miss, not a write, and retiring them would edit the
     COMPILE PATH rather than delete an unreferenced declaration.
-  - The pre-pass (`compiler_validate_4960.go`, #4960) re-runs the fallible
-    HOST-PURE phases against a discarding dataplane BEFORE the zones phase
+  - Single-pass host-pure table compilation (`compiler_validate_4960.go`,
+    #4960/#17301) runs the 11 host-pure table phases ONCE into the real
+    `*CompileResult` against `discardingDataPlane{}` BEFORE `compileZones`
     performs the first destructive host netlink mutation, so a config that
-    passes `commit check` but trips a later phase is REJECTED with nothing
-    mutated instead of half-applied with no undo path. It can therefore fail
-    the whole compile on its own. It is additive — every real phase keeps its
-    position — but it does change WHICH error an operator sees when a config
-    carries more than one fault. Precedence is the pre-pass ROW ORDER
-    (`validationPhases`), because the pre-pass returns on the first failing
-    row. Dangling zone→screen-profile references are intentionally NOT a
-    pre-pass or `compileZones` fault (#17316): strict commits reject them in
+    passes `commit check` but trips a table phase is REJECTED with nothing
+    mutated instead of half-applied with no undo path. The same `*CompileResult`
+    is handed to `beforeMutation` and returned on success; pre-Phase-2 link
+    caches are cleared (`resetLinkCaches()`) before `compileZones` runs, and
+    only the Phase-2-dependent phases (`compileFirewallFilters`,
+    `compileFlowConfig` for real lo0 filter IDs, `compilePortMirroring`,
+    `natStaging.commit()`, and the FIB bump) run after `compileZones`.
+    Precedence is the `validationPhases` phase order because
+    `compileTablePhasesBeforeMutation` returns on the first failing row.
+    Dangling zone→screen-profile references are intentionally NOT a
+    table-phase or `compileZones` fault (#17316): strict commits reject them in
     `pkg/config`, `buildZoneConfig` and `mapZoneInterface` (`compiler_iface.go`)
     resolve a missing profile to ID/flags `0` (infallible, preserving #4960),
     and the userspace snapshot builder (`userspace/screens.go`) is the single
     apply-path owner that records `ScreenMissingProfiles` for the #7168
     conservative default. Read the order off `validationPhases` in
-    `compiler_validate_4960.go`; that file states what the pre-pass does and
-    does not cover, and the coverage table is not the whole compile.
+    `compiler_validate_4960.go`; that file states what runs before vs after
+    Phase 2.
   - **An abort AFTER the mutation point is now REPORTED** (`compiler_hostmutation_4960.go`,
     #4960). The pre-pass covers the config-shape classes, but three fallible
     steps still run after the zones phase has mutated the host, and there is no
@@ -2122,32 +2131,30 @@ snap`, and there are two of them — one per acceptance path).
     `TestTwoAppliesOfOneConfigConverge_8119_8120`: a single apply is
     self-consistent and passes on both defects, so the assertion has to span
     two.
-  - **The pre-pass is only as good as the phases' own strictness** (#6894 r9,
-    #4960). A row that ACCEPTS what the Rust helper later REJECTS puts the
-    half-applied state back: the helper's rejection lands at
+  - **Pre-Phase-2 validation is only as good as the phases' own strictness**
+    (#6894 r9, #4960, #17301). A row that ACCEPTS what the Rust helper later
+    REJECTS puts the half-applied state back: the helper's rejection lands at
     `publishPreparedSnapshotFailClosedLocked`, after the zones phase has already
     created VLANs and reconciled addresses. NPTv6 was such a row —
     `compileNPTv6` warned and skipped an unparseable / length-mismatched /
     host-bits-set prefix while `Nptv6State::try_from_snapshots` rejects the
     WHOLE snapshot over it (`userspace-dp/src/nptv6.rs`, #2240/#4519). It now
-    returns an error for those, so the same certain failure happens BEFORE the
-    mutation. The error is scoped to rules the helper actually REFUSES, which is
-    not the same as "Go cannot parse it" (#7077): Rust's `parse_prefix` takes a
-    leading `+` on the mask (`u8::from_str`) where Go's `net.ParseCIDR` does not,
-    so `fd00:9::/+48` is a Go parse error and a helper ACCEPT whose apply
-    succeeds today. `nptv6HelperWouldInstall` mirrors the helper's grammar (drift
-    is bound by a rustc-measured parity table) so that class keeps warn-and-skip;
-    a skipped rule still reaches the helper because `buildNptv6Snapshots` copies
-    the config strings independently. The error is also scoped to rules that
-    actually reach the helper at all:
-    `config.NPTv6ScopeUnsupported` is the shared predicate the snapshot builder
-    uses to DROP a rule (#5818), and a dropped rule keeps the warn-and-skip
-    disposition because today's apply succeeds without it. **Residual:** the
-    helper also rejects OVERLAPPING NPTv6 prefixes (#2241) partitioned by zone
-    scope (#5176); the pre-pass does not replicate that partitioning, so an
-    overlap still fails post-mutation. Replicating it coarsely would REJECT
-    configs the helper accepts, which is worse than the residual.
-  - **No-brick note.** A pre-pass rejection cannot strand a boot or an HA
+    returns an error for those — and for zone-partitioned overlapping prefixes
+    via `config.NPTv6OverlapConflict` (#2241, #5176, #7078) — so the same
+    certain failure happens BEFORE the mutation. The error is scoped to rules
+    the helper actually REFUSES, which is not the same as "Go cannot parse it"
+    (#7077): Rust's `parse_prefix` takes a leading `+` on the mask
+    (`u8::from_str`) where Go's `net.ParseCIDR` does not, so `fd00:9::/+48` is
+    a Go parse error and a helper ACCEPT whose apply succeeds today.
+    `nptv6HelperWouldInstall` mirrors the helper's grammar (drift is bound by a
+    rustc-measured parity table) so that class keeps warn-and-skip; a skipped
+    rule still reaches the helper because `buildNptv6Snapshots` copies the
+    config strings independently. The error is also scoped to rules that
+    actually reach the helper at all: `config.NPTv6ScopeUnsupported` is the
+    shared predicate the snapshot builder uses to DROP a rule (#5818), and a
+    dropped rule keeps the warn-and-skip disposition because today's apply
+    succeeds without it.
+  - **No-brick note.** A pre-Phase-2 rejection cannot strand a boot or an HA
     peer-sync: `configstore.Store.Load` and `Store.SyncApply` compile through
     `pkg/config.compileTreeLenient` and never reach `pkg/dataplane.CompileConfig`
     at all. The config still loads with the warning `validateNPTv6Strict` emits

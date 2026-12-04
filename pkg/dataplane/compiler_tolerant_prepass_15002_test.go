@@ -381,7 +381,7 @@ security {
 `)
 	result := newValidationResult()
 	assignZoneIDs(result, bad)
-	if err := compileNATPhases(&natWriteTripwireDP{validationPass: false}, bad, result); err != nil {
+	if err := compileNATPhases(&natWriteTripwireDP{}, bad, result); err != nil {
 		t.Fatalf("real pass must warn-and-skip the bad NAT64 prefix (#16422), got: %v", err)
 	}
 }
