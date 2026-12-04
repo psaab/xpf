@@ -2,7 +2,7 @@ use super::super::*;
 use super::worker_command_dispatch::WorkerCommandDispatchContext;
 use super::{
     DeleteOrigin, handle_delete_synced_conditional, handle_delete_synced_with_guard,
-    handle_demote_owner_rgs, handle_refresh_owner_rgs, handle_upsert_synced,
+    handle_demote_owner_rgs, handle_upsert_synced,
 };
 
 /// Keep the terminal-transition purge side effect beside the delegated
@@ -11,6 +11,7 @@ pub(in crate::afxdp::session_glue) fn handle_demote_owner_rgs_command(
     ctx: &mut WorkerCommandDispatchContext<'_>,
     owner_rgs: Vec<i32>,
 ) {
+    ctx.refresh_sweep.on_demote(&owner_rgs);
     if handle_demote_owner_rgs(
         ctx.sessions,
         ctx.session_map,
@@ -29,24 +30,13 @@ pub(in crate::afxdp::session_glue) fn handle_demote_owner_rgs_command(
     }
 }
 
-/// Keep the terminal-transition purge side effect beside the delegated
-/// refresh handler rather than in the dispatcher match arm.
+/// Arm/restart the bounded `RefreshOwnerRGS` cursor sweep (#19027) instead of
+/// running an unbudgeted O(table) scan inside one command dispatch.
 pub(in crate::afxdp::session_glue) fn handle_refresh_owner_rgs_command(
     ctx: &mut WorkerCommandDispatchContext<'_>,
     owner_rgs: Vec<i32>,
 ) {
-    if handle_refresh_owner_rgs(
-        ctx.sessions,
-        ctx.session_map,
-        ctx.forwarding,
-        ctx.ha_state,
-        ctx.dynamic_neighbors,
-        owner_rgs,
-        ctx.now_ns,
-        ctx.now_secs,
-    ) {
-        flag_install_table_purge(ctx.worker_id);
-    }
+    let _ = ctx.refresh_sweep.arm(ctx.sessions, &owner_rgs);
 }
 
 /// Apply the existing stale-replay fence before delegating a synced upsert.

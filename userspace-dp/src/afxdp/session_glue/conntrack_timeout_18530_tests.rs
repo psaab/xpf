@@ -374,6 +374,7 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
         close_bits: 0,
     }));
     {
+        let mut refresh_sweep = RefreshOwnerRgsSweep::default();
         let mut ctx = commands::WorkerCommandDispatchContext {
             sessions: &mut sessions,
             session_map: SteeringMap::unshared_for_test(-1),
@@ -396,6 +397,7 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
             deleted_pptp_control_channels: &mut deleted_pptp_control_channels,
             shaped_tx_requests: &mut shaped_tx_requests,
             vacate_all_shared_exact_slots: &mut vacate_all_shared_exact_slots,
+            refresh_sweep: &mut refresh_sweep,
         };
         commands::dispatch_worker_commands(&mut ctx, &mut scratch);
     }
@@ -419,6 +421,7 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
         close_bits: 0,
     }));
     {
+        let mut refresh_sweep = RefreshOwnerRgsSweep::default();
         let mut ctx = commands::WorkerCommandDispatchContext {
             sessions: &mut sessions,
             session_map: SteeringMap::unshared_for_test(-1),
@@ -441,6 +444,7 @@ fn cross_worker_completed_handshake_relay_refreshes_conntrack_timeout_18530() {
             deleted_pptp_control_channels: &mut deleted_pptp_control_channels,
             shaped_tx_requests: &mut shaped_tx_requests,
             vacate_all_shared_exact_slots: &mut vacate_all_shared_exact_slots,
+            refresh_sweep: &mut refresh_sweep,
         };
         commands::dispatch_worker_commands(&mut ctx, &mut scratch);
     }

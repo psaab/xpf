@@ -509,6 +509,8 @@ pub(crate) fn worker_loop(
     // #9752: the installing-table purge walk is resumable and budgeted, like
     // the sweep above. Armed by re-resolve terminal observations.
     let mut install_table_purge = crate::afxdp::session_glue::InstallTablePurge::default();
+    // #19027: resumable, budgeted cursor for HA RefreshOwnerRGS activation scans.
+    let mut refresh_owner_rgs_sweep = crate::afxdp::session_glue::RefreshOwnerRgsSweep::default();
     // #9720: the transition-debt epoch this worker has already applied
     // against, plus the carried pending flag. Seeded from CURRENT (same
     // no-spurious-first-pass argument as the delete-drop epoch above);
@@ -1139,7 +1141,7 @@ pub(crate) fn worker_loop(
             session_import_repair_pending,
         );
         let command_results = if should_apply {
-            apply_worker_commands(
+            apply_worker_commands_with_refresh_sweep(
                 &commands,
                 &mut sessions,
                 session_map.handle(),
@@ -1150,6 +1152,7 @@ pub(crate) fn worker_loop(
                 &dynamic_neighbors,
                 worker_id,
                 &mut command_scratch,
+                &mut refresh_owner_rgs_sweep,
             )
         } else {
             WorkerCommandResults::empty()
@@ -1309,6 +1312,23 @@ pub(crate) fn worker_loop(
                 }
             }
         }
+        // #19027: step one bounded RefreshOwnerRGS slice per iteration (256
+        // slots scanned / 32 eligible rows evaluated, zero table-sized Vec) so
+        // RG activation never stalls RX/TX polling or heartbeat updates.
+        if refresh_owner_rgs_sweep.is_running() {
+            let step = refresh_owner_rgs_sweep.step(
+                &mut sessions,
+                session_map.handle(),
+                &forwarding,
+                ha_runtime.as_ref(),
+                &dynamic_neighbors,
+                loop_now_ns,
+                loop_now_secs,
+            );
+            if step.observed_terminal {
+                crate::afxdp::session_glue::flag_install_table_purge(worker_id);
+            }
+        }
         heartbeat.store(loop_now_ns, Ordering::Relaxed);
         // #13075: the housekeeping fn cannot see the loop-local flush
         // macro, so it flushes through this closure over
@@ -1437,8 +1457,10 @@ pub(crate) fn worker_loop(
         // behind a 1 ms `poll(2)`, so the budget would trade a bounded 3.85 ms
         // stall for ~16 ms of drain. Seeded here rather than OR-ed after the
         // sweep so there is one assignment to reason about.
-        let mut did_work =
-            commands_backlogged || !session_import_repairs.is_empty() || pending_timer_fired;
+        let mut did_work = commands_backlogged
+            || !session_import_repairs.is_empty()
+            || pending_timer_fired
+            || refresh_owner_rgs_sweep.is_running();
         let mut dbg_poll = DebugPollCounters::default();
         // #1620: read the cold-path sample mask from forwarding state once
         // per poll cycle (rather than per-binding) — it's a daemon-wide

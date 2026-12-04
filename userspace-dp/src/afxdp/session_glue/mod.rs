@@ -13,6 +13,11 @@ pub(in crate::afxdp) use delete_drop_sweep::DELETE_DROP_SWEEP_BUDGET;
 pub(in crate::afxdp) use install_table_purge::{
     InstallTablePurge, install_table_purge_predicate,
 };
+pub(in crate::afxdp) use commands::RefreshOwnerRgsSweep;
+#[cfg(test)]
+pub(in crate::afxdp) use commands::{
+    REFRESH_OWNER_RGS_SCAN_BUDGET, REFRESH_OWNER_RGS_WORK_BUDGET,
+};
 pub(in crate::afxdp) use promote::{
     ConntrackFds, SessionHitVerdict, SharedSessionRefs, Tick,
     maybe_promote_synced_session_with_conntrack, synced_promotion_deferred_permit,
@@ -173,6 +178,10 @@ mod cross_worker_handshake_18520_tests;
 #[cfg(test)]
 #[path = "conntrack_timeout_18530_tests.rs"]
 mod conntrack_timeout_18530_tests;
+// #19027: budgeted per-iteration RefreshOwnerRGS cursor sweep.
+#[cfg(test)]
+#[path = "refresh_owner_rgs_budget_19027_tests.rs"]
+mod refresh_owner_rgs_budget_19027_tests;
 
 // #6600: the coordinator's pre-publish NAT reservation resolves the synced zone
 // pair through the SAME helper the worker-side upsert uses, so the two cannot

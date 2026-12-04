@@ -128,7 +128,142 @@ has_routing_domains: bool,
 has_multiple_zones: bool,) -> bool { allow_replace_local
     && uses_kernel_local_session_map_entry(key, decision, metadata, origin, has_routing_domains, has_multiple_zones) }
 
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn apply_worker_commands(
+    commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    worker_id: u32,
+    scratch: &mut VecDeque<WorkerCommand>,
+) -> WorkerCommandResults {
+    let mut refresh_sweep = RefreshOwnerRgsSweep::default();
+    let results = apply_worker_commands_with_refresh_sweep(
+        commands,
+        sessions,
+        session_map,
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        forwarding,
+        ha_state,
+        dynamic_neighbors,
+        worker_id,
+        scratch,
+        &mut refresh_sweep,
+    );
+    if refresh_sweep.is_running() {
+        let now_ns = monotonic_nanos();
+        let now_secs = now_ns / 1_000_000_000;
+        while refresh_sweep.is_running() {
+            let step = refresh_sweep.step(
+                sessions,
+                session_map,
+                forwarding,
+                ha_state,
+                dynamic_neighbors,
+                now_ns,
+                now_secs,
+            );
+            if step.observed_terminal {
+                flag_install_table_purge(worker_id);
+            }
+        }
+    }
+    results
+}
+
+/// Dispatch one position-ready transition-debt op (the #9720 filter).
+///
+/// Each RG is filtered against CURRENT HA state with the same `.active`
+/// predicate transition detection uses (`forwarding/ha.rs`): a demote RG
+/// applies iff its group is not active (absent counts inactive, matching
+/// removal-demotes), a refresh RG iff active (absent skipped). A newer
+/// transition for the RG — in-band or a superseding debt op — already moved
+/// it on, so dispatching the stale op would corrupt post-transition state
+/// (parent GPT-2 failback: an unguarded demote flips newly established local
+/// origins without any ownership check); the skip is counted per RG (O8) so
+/// `DROPPED = applied-late + stale-skipped` stays reconcilable. Filtered
+/// debt is consumed, not requeued: the countdown already spent its position.
+///
+/// Vacate is unconditional: it is idempotent and the next organic publish
+/// heals the one-publish-cycle false-zero window (O4 notes vacate does not
+/// COMMUTE with publish — the countdown is what keeps it positioned like
+/// in-band rather than trailing the drain).
+///
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+fn dispatch_transition_debt_op(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    worker_id: u32,
+    op: worker_queue::TransitionDebtOp,
+    now_ns: u64,
+    now_secs: u64,
+    cancelled_keys: &mut Vec<SessionKey>,
+    cancelled_keys_seen: &mut rustc_hash::FxHashSet<SessionKey>,
+    vacate_all_shared_exact_slots: &mut bool,
+    refresh_sweep: &mut RefreshOwnerRgsSweep,
+) {
+    use worker_queue::TransitionDebtKind;
+    let rg_is_active = |rg: &i32| ha_state.get(rg).map(|r| r.active).unwrap_or(false);
+    match op.kind() {
+        TransitionDebtKind::Demote => {
+            let surviving: Vec<i32> = op
+                .rgs()
+                .iter()
+                .copied()
+                .filter(|rg| !rg_is_active(rg))
+                .collect();
+            worker_queue::HA_TRANSITION_DEMOTE_STALE_SKIPPED
+                .fetch_add((op.rgs().len() - surviving.len()) as u64, Ordering::Relaxed);
+            if !surviving.is_empty() {
+                refresh_sweep.on_demote(&surviving);
+                if commands::handle_demote_owner_rgs(
+                    sessions,
+                    session_map,
+                    conntrack_v4_fd,
+                    conntrack_v6_fd,
+                    forwarding,
+                    ha_state,
+                    dynamic_neighbors,
+                    surviving,
+                    now_ns,
+                    now_secs,
+                    cancelled_keys,
+                    cancelled_keys_seen,
+                ) {
+                    flag_install_table_purge(worker_id);
+                }
+            }
+        }
+        TransitionDebtKind::Refresh => {
+            let surviving: Vec<i32> = op.rgs().iter().copied().filter(rg_is_active).collect();
+            worker_queue::HA_TRANSITION_REFRESH_STALE_SKIPPED
+                .fetch_add((op.rgs().len() - surviving.len()) as u64, Ordering::Relaxed);
+            if !surviving.is_empty() {
+                let _ = refresh_sweep.arm(sessions, &surviving);
+            }
+        }
+        TransitionDebtKind::Vacate => {
+            *vacate_all_shared_exact_slots = true;
+        }
+    }
+}
+
+/// Worker-loop entry point that routes `RefreshOwnerRGS` (both in-band and
+/// #9720 transition debt) into the loop-owned budgeted [`RefreshOwnerRgsSweep`]
+/// cursor instead of running an O(table) scan inside one command pass (#19027).
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
     commands: &Arc<Mutex<VecDeque<WorkerCommand>>>,
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
@@ -147,6 +282,7 @@ pub(in crate::afxdp) fn apply_worker_commands(
     // to regrow it from zero capacity on every pass) and this buffer keeps its
     // own. Entered empty and left empty — the dispatch loop below drains it.
     scratch: &mut VecDeque<WorkerCommand>,
+    refresh_sweep: &mut RefreshOwnerRgsSweep,
 ) -> WorkerCommandResults {
     // Sample monotonic time ONCE per tick so every handler sees the same
     // `now_ns` / `now_secs` and there is no intra-tick clock skew between
@@ -214,26 +350,12 @@ pub(in crate::afxdp) fn apply_worker_commands(
             deleted_pptp_control_channels: &mut deleted_pptp_control_channels,
             shaped_tx_requests: &mut shaped_tx_requests,
             vacate_all_shared_exact_slots: &mut vacate_all_shared_exact_slots,
+            refresh_sweep,
         };
         commands::dispatch_worker_commands(&mut dispatch_context, scratch);
-
     }
     // #9720: step the refused-transition debt by the drained slice and
-    // dispatch the ops whose position is reached — AFTER the slice. The
-    // refused command is newer than the backlog it was refused by (v2's
-    // dispatch-ahead ran it first, which installs transitions before older
-    // queued mutations); the countdown restores its true FIFO position
-    // between pre-transition backlog and post-transition arrivals, bounded
-    // by ~1 slice however long the overload lasts. The emptiness below is
-    // the drain's own observation from the slice critical section (S3) —
-    // never a re-lock — and the debt lock is released before any handler
-    // runs (leaf discipline). Scope, apply-level only: on a contended pass
-    // the position is unknowable, so debt is left untouched and only the
-    // carry flag is reported; the PRODUCTION scheduling (calling apply on
-    // debt alone) lives in the worker loop gate, not here (SPARK-F3).
-    // #11360 repair positions are advanced while the queue lock is held above,
-    // so an importer cannot capture a prefix that the consumer has already
-    // drained without its sequence being reflected in the target.
+    // dispatch the ops whose position is reached — AFTER the slice.
     let transition_debt_pending = if queue_lock_acquired {
         let (ready, pending) =
             worker_queue::take_ready_transition_debt(worker_id, drained, !commands_backlogged);
@@ -253,6 +375,7 @@ pub(in crate::afxdp) fn apply_worker_commands(
                 &mut cancelled_keys,
                 &mut cancelled_keys_seen,
                 &mut vacate_all_shared_exact_slots,
+                refresh_sweep,
             );
         }
         pending
@@ -282,97 +405,6 @@ pub(in crate::afxdp) fn apply_worker_commands(
         transition_debt_pending,
         session_import_repair_pending,
         deleted_pptp_control_channels,
-    }
-}
-
-/// Dispatch one position-ready transition-debt op (the #9720 filter).
-///
-/// Each RG is filtered against CURRENT HA state with the same `.active`
-/// predicate transition detection uses (`forwarding/ha.rs`): a demote RG
-/// applies iff its group is not active (absent counts inactive, matching
-/// removal-demotes), a refresh RG iff active (absent skipped). A newer
-/// transition for the RG — in-band or a superseding debt op — already moved
-/// it on, so dispatching the stale op would corrupt post-transition state
-/// (parent GPT-2 failback: an unguarded demote flips newly established local
-/// origins without any ownership check); the skip is counted per RG (O8) so
-/// `DROPPED = applied-late + stale-skipped` stays reconcilable. Filtered
-/// debt is consumed, not requeued: the countdown already spent its position.
-///
-/// Vacate is unconditional: it is idempotent and the next organic publish
-/// heals the one-publish-cycle false-zero window (O4 notes vacate does not
-/// COMMUTE with publish — the countdown is what keeps it positioned like
-/// in-band rather than trailing the drain).
-///
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn dispatch_transition_debt_op(
-    sessions: &mut SessionTable,
-    session_map: SteeringMap<'_>,
-    conntrack_v4_fd: c_int,
-    conntrack_v6_fd: c_int,
-    forwarding: &ForwardingState,
-    ha_state: &BTreeMap<i32, HAGroupRuntime>,
-    dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    worker_id: u32,
-    op: worker_queue::TransitionDebtOp,
-    now_ns: u64,
-    now_secs: u64,
-    cancelled_keys: &mut Vec<SessionKey>,
-    cancelled_keys_seen: &mut rustc_hash::FxHashSet<SessionKey>,
-    vacate_all_shared_exact_slots: &mut bool,
-) {
-    use worker_queue::TransitionDebtKind;
-    let rg_is_active = |rg: &i32| ha_state.get(rg).map(|r| r.active).unwrap_or(false);
-    match op.kind() {
-        TransitionDebtKind::Demote => {
-            let surviving: Vec<i32> = op
-                .rgs()
-                .iter()
-                .copied()
-                .filter(|rg| !rg_is_active(rg))
-                .collect();
-            worker_queue::HA_TRANSITION_DEMOTE_STALE_SKIPPED
-                .fetch_add((op.rgs().len() - surviving.len()) as u64, Ordering::Relaxed);
-            if !surviving.is_empty()
-                && commands::handle_demote_owner_rgs(
-                    sessions,
-                    session_map,
-                    conntrack_v4_fd,
-                    conntrack_v6_fd,
-                    forwarding,
-                    ha_state,
-                    dynamic_neighbors,
-                    surviving,
-                    now_ns,
-                    now_secs,
-                    cancelled_keys,
-                    cancelled_keys_seen,
-                )
-            {
-                flag_install_table_purge(worker_id);
-            }
-        }
-        TransitionDebtKind::Refresh => {
-            let surviving: Vec<i32> = op.rgs().iter().copied().filter(rg_is_active).collect();
-            worker_queue::HA_TRANSITION_REFRESH_STALE_SKIPPED
-                .fetch_add((op.rgs().len() - surviving.len()) as u64, Ordering::Relaxed);
-            if !surviving.is_empty()
-                && commands::handle_refresh_owner_rgs(
-                    sessions,
-                    session_map,
-                    forwarding,
-                    ha_state,
-                    dynamic_neighbors,
-                    surviving,
-                    now_ns,
-                    now_secs,
-                )
-            {
-                flag_install_table_purge(worker_id);
-            }
-        }
-        TransitionDebtKind::Vacate => {
-            *vacate_all_shared_exact_slots = true;
-        }
     }
 }
 

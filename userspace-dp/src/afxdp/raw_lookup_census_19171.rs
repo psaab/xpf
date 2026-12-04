@@ -297,7 +297,7 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/poll_descriptor/mod.rs", "poll_binding_process_descriptor_in_view", "revalidate_static_pbr_route_on_session_hit", 1, Class::Judged),
     ("afxdp/poll_descriptor/policy_revalidation.rs", "resolve_current_forward_companion", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::Judged),
     ("afxdp/session_glue/commands/demote_owner_rgs.rs", "handle_demote_owner_rgs", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::Judged),
-    ("afxdp/session_glue/commands/refresh_owner_rgs.rs", "collect_refresh_owner_rgs_items", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::Judged),
+    ("afxdp/session_glue/commands/refresh_owner_rgs.rs", "evaluate_refresh_owner_rgs_row", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::Judged),
     ("afxdp/session_glue/commands/upsert_synced.rs", "handle_upsert_synced", "lookup_forwarding_resolution_for_session_without_cache", 1, Class::StandbyReadiness),
     ("afxdp/session_glue/resolution.rs", "lookup_forwarding_resolution_for_session", "lookup_forwarding_resolution_for_session_with_cache", 1, Class::Implementation),
     ("afxdp/session_glue/resolution.rs", "lookup_forwarding_resolution_for_session_with_cache", "lookup_forwarding_resolution_with_dynamic_for_flow", 1, Class::Implementation),

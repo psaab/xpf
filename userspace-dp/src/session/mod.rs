@@ -315,6 +315,8 @@ pub(crate) const SESSION_GC_INTERVAL_NS_FOR_TEST: u64 = SESSION_GC_INTERVAL_NS;
 #[cfg(test)]
 pub(crate) const WHEEL_TICK_NS_FOR_TEST: u64 = wheel::WHEEL_TICK_NS;
 #[cfg(test)]
+pub(crate) const HELD_RECHECK_HORIZON_NS_FOR_TEST: u64 = expire::HELD_RECHECK_HORIZON_NS;
+#[cfg(test)]
 pub(crate) const WHEEL_BUCKETS_FOR_TEST: usize = wheel::WHEEL_BUCKETS;
 pub(crate) const DEFAULT_MAX_SESSIONS: usize = 131072;
 /// #18687: the replicated node's per-table LOCAL admission ceiling, in entries.
@@ -2765,6 +2767,11 @@ impl SessionTable {
             // restart from slot 0 (stream-scoped probe-first stays intact).
             self.loss_resync_resume_slot = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_owner_rg_demoted(&self, owner_rg_id: i32) -> bool {
+        self.demoted_owner_rgs.contains(&owner_rg_id)
     }
 
     pub fn new() -> Self {
@@ -7928,10 +7935,24 @@ impl SessionTable {
         metadata: SessionMetadata,
         now_ns: u64,
     ) -> bool {
+        self.refresh_for_ha_transition_ref(key, decision, &metadata, now_ns)
+    }
+
+    /// Borrow-taking variant of [`Self::refresh_for_ha_transition`] (#19027),
+    /// avoiding a redundant `SessionMetadata` clone (and `Arc<PolicyRuleCounter>`
+    /// atomic refcount traffic) when the caller still needs `&SessionMetadata`
+    /// for BPF steering-map publication.
+    pub fn refresh_for_ha_transition_ref(
+        &mut self,
+        key: &SessionKey,
+        decision: SessionDecision,
+        metadata: &SessionMetadata,
+        now_ns: u64,
+    ) -> bool {
         self.refresh_in_place(
             key,
             decision,
-            &metadata,
+            metadata,
             now_ns,
             RefreshPolicy::HaTransition,
             "refresh_for_ha_transition",

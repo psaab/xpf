@@ -2916,6 +2916,31 @@ impl SessionTable {
         if end >= cap { 0 } else { end }
     }
 
+    /// Exclusive upper bound on live slab slot indices for budgeted table walks
+    /// (#6297, #19027). No occupied slot ever sits at or above this index.
+    #[inline]
+    pub fn slot_walk_bound(&self) -> usize {
+        self.slot_high_watermark.min(self.entries.capacity())
+    }
+
+    /// Borrow one slab slot's session record by raw slot index without copying
+    /// or allocating a table-sized scratch vector (#19027). Returns `None` for
+    /// vacant or out-of-range slots.
+    #[inline]
+    pub fn slot_entry_with_origin(
+        &self,
+        slot: usize,
+    ) -> Option<(&SessionKey, SessionDecision, &SessionMetadata, SessionOrigin)> {
+        self.entries.get(slot).map(|record| {
+            (
+                &record.key,
+                record.entry.decision,
+                &record.entry.metadata,
+                record.entry.origin,
+            )
+        })
+    }
+
     pub fn iter_with_idle_budgeted(
         &self,
         cursor: usize,
