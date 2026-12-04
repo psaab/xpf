@@ -367,17 +367,22 @@ func tunnelsWithTheirOwnRIStanza(cfg *config.Config) map[string]bool {
 		if ifc == nil {
 			continue
 		}
-		if tc := ifc.Tunnel; tc != nil && tc.RoutingInstance != "" && tc.Name != "" {
-			out[tc.Name] = true
-		}
+		// #19007: mirror collectAppliedTunnels unit precedence — a unit tunnel
+		// sharing the interface's Linux device shadows the parent stanza.
+		parentOverridden := false
 		for _, unit := range ifc.Units {
-			if unit == nil || unit.Tunnel == nil || unit.Tunnel.RoutingInstance == "" {
+			if unit == nil || unit.Tunnel == nil {
 				continue
 			}
-			name := unit.Tunnel.Name
-			if name != "" {
-				out[name] = true
+			if ifc.Tunnel != nil && ifc.Tunnel.Name != "" && unit.Tunnel.Name == ifc.Tunnel.Name {
+				parentOverridden = true
 			}
+			if unit.Tunnel.RoutingInstance != "" && unit.Tunnel.Name != "" {
+				out[unit.Tunnel.Name] = true
+			}
+		}
+		if tc := ifc.Tunnel; tc != nil && !parentOverridden && tc.RoutingInstance != "" && tc.Name != "" {
+			out[tc.Name] = true
 		}
 	}
 	return out
