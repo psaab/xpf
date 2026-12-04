@@ -4688,10 +4688,10 @@ test_cluster_key_symlink_is_refused() {
 	ln -s "$d/real.key" "$d/keys/live.key"
 	ln -s "$d/nowhere.key" "$d/keys/dangling.key"
 	deploy_render_cluster_conf "$src" "$d/keys/live.key" "$d/o1" >/dev/null 2>&1 && fails+=" live-symlink"
-	XPF_CLUSTER_KEY_GENERATE=1 deploy_render_cluster_conf "$src" "$d/keys/dangling.key" "$d/o2" >/dev/null 2>&1 && fails+=" dangling-symlink"
+	deploy_ensure_cluster_key "$d/keys/dangling.key" generate >/dev/null 2>&1 && fails+=" dangling-symlink"
 	[[ -e "$d/nowhere.key" ]] && fails+=" generated-through-symlink"
 	if [[ -z "$fails" ]]; then
-		ok "cluster key: a symlink at the key path is refused, live or dangling, even with generation enabled"
+		ok "cluster key: a symlink at the key path is refused, live or dangling, even on the create generate path"
 	else
 		bad "cluster key: a symlinked key path must be refused:$fails"
 	fi
@@ -4699,15 +4699,15 @@ test_cluster_key_symlink_is_refused() {
 }
 
 test_cluster_key_generation_refuses_an_unfixable_dir() {
-	local d src
-	d=$(mktemp -d); src=$(_ck_conf "$d")
+	local d
+	d=$(mktemp -d)
 	# A directory the generator cannot set to 0700 (one owned by someone else,
 	# or on a read-only mount) must stop generation before a key is written.
 	# Only the directory chmod fails; the file chmod still works, so the cell
 	# sees whether generation stopped at the directory or carried on.
 	if (chmod() { [[ "$1" == 0700 ]] && return 1; command chmod "$@"; }
-		XPF_CLUSTER_KEY_GENERATE=1 deploy_render_cluster_conf "$src" "$d/keys/new.key" "$d/out.conf") >/dev/null 2>&1 ||
-		[[ -n "$(ls -A "$d/keys" 2>/dev/null)" || -e "$d/out.conf" ]]; then
+		deploy_ensure_cluster_key "$d/keys/new.key" generate) >/dev/null 2>&1 ||
+		[[ -n "$(ls -A "$d/keys" 2>/dev/null)" ]]; then
 		bad "cluster key: a key dir that cannot be set to 0700 must refuse generation and write no key"
 	else
 		ok "cluster key: a key dir that cannot be set to 0700 refuses generation and writes no key"
@@ -4730,17 +4730,51 @@ test_cluster_key_create_mints_the_key() {
 test_cluster_key_generated_when_absent() {
 	local d src key
 	d=$(mktemp -d); src=$(_ck_conf "$d")
-	if (umask 022 && XPF_CLUSTER_KEY_GENERATE=1 deploy_render_cluster_conf "$src" "$d/keys/new.key" "$d/out.conf") >/dev/null 2>&1; then
+	if (umask 022 && deploy_ensure_cluster_key "$d/keys/new.key" generate &&
+		deploy_render_cluster_conf "$src" "$d/keys/new.key" "$d/out.conf") >/dev/null 2>&1; then
 		key="$(<"$d/keys/new.key")"
 		if [[ "$(stat -c %a "$d/keys/new.key")" == 600 && "$(stat -c %a "$d/keys")" == 700 &&
 			-z "$(deploy_cluster_key_problem "$key")" && ${#key} -ge 40 &&
 			"$(<"$d/out.conf")" == *"authentication-key \"$key\";"* ]]; then
-			ok "cluster key: with XPF_CLUSTER_KEY_GENERATE=1 an absent key file is generated (0700 dir, 0600 file, openssl base64) and used"
+			ok "cluster key: create-path generate mints an absent key file (0700 dir, 0600 file, openssl base64) and deploy renders it"
 		else
 			bad "cluster key: a generated key must be 0600 in a 0700 dir, valid, and rendered in"
 		fi
 	else
-		bad "cluster key: XPF_CLUSTER_KEY_GENERATE=1 must generate an absent key file"
+		bad "cluster key: deploy_ensure_cluster_key generate must mint an absent key file"
+	fi
+	rm -rf "$d"
+}
+
+# #18756: an exported XPF_CLUSTER_KEY_GENERATE=1 (or any value) must NOT cause
+# a deploy after key-cache wipe to silently mint and push a fresh key.
+test_cluster_key_generate_env_refused_on_deploy() {
+	local d src fails="" rc=0 deploy_body
+	d=$(mktemp -d); mkdir "$d/tmp"; src=$(_ck_conf "$d")
+	for val in 1 loss tcp; do
+		rm -rf "$d/keys" "$d/out.conf" "$d/pushed" "$d/tmp"/*
+		if (export XPF_CLUSTER_KEY_GENERATE="$val"; deploy_render_cluster_conf "$src" "$d/keys/loss.key" "$d/out.conf") >/dev/null 2>&1 ||
+			[[ -e "$d/keys/loss.key" || -e "$d/out.conf" ]]; then
+			fails+=" render($val)"
+		fi
+		rc=0
+		(
+			export XPF_CLUSTER_KEY_GENERATE="$val"
+			incus() { printf 'called\n' >"$d/pushed"; return 0; }
+			TMPDIR="$d/tmp" deploy_push_cluster_conf "$src" "$d/keys/loss.key" "inst:vm" /etc/xpf/xpf.conf
+		) >/dev/null 2>&1 || rc=$?
+		if [[ "$rc" != 2 || -e "$d/keys/loss.key" || -e "$d/pushed" || -n "$(ls -A "$d/tmp")" ]]; then
+			fails+=" push($val,rc=$rc)"
+		fi
+	done
+	deploy_body=$(awk '/^deploy_vm\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$SCRIPT_DIR/cluster-setup.sh")
+	if grep -Eq 'deploy_ensure_cluster_key.*generate' <<<"$deploy_body"; then
+		fails+=" deploy_vm-calls-generate"
+	fi
+	if [[ -z "$fails" ]]; then
+		ok "cluster key: exported XPF_CLUSTER_KEY_GENERATE with wiped cache still refuses on deploy (#18756)"
+	else
+		bad "cluster key: exported XPF_CLUSTER_KEY_GENERATE must not mint or push on deploy (#18756):$fails"
 	fi
 	rm -rf "$d"
 }
@@ -4762,18 +4796,35 @@ test_cluster_key_existing_file_is_never_rewritten() {
 }
 
 test_cluster_key_refuses_unusable_keys() {
-	local d src k bad_keys=0 cases=('short' 'xpf-lab-ha-psk-cluster-22-CHANGE-ME' 'has"a-double-quote-0123456789' 'has a space 0123456789abcdef')
+	local d src k fails="" cases=('short' 'xpf-lab-ha-psk-cluster-22-CHANGE-ME' 'has"a-double-quote-0123456789' 'has a space 0123456789abcdef')
 	d=$(mktemp -d); src=$(_ck_conf "$d")
 	for k in "${cases[@]}"; do
 		printf '%s\n' "$k" >"$d/k.key"; chmod 0600 "$d/k.key"; rm -f "$d/out.conf"
 		if deploy_render_cluster_conf "$src" "$d/k.key" "$d/out.conf" >/dev/null 2>&1 || [[ -e "$d/out.conf" ]]; then
-			bad_keys=$((bad_keys + 1))
+			fails+=" text($k)"
 		fi
 	done
-	if ((bad_keys == 0)); then
-		ok "cluster key: a short, placeholder, quote- or space-carrying key is refused and nothing is written"
+	# #18756: exercise the Python byte-range check directly. Bash's $(<)
+	# silently strips NUL bytes, and deploy_cluster_key_problem only tests
+	# [[:space:]"\\], so NUL, non-ASCII, and non-whitespace control bytes
+	# (0x01, 0x7f) reach the Python check only when written raw to the file.
+	local label fmt
+	while IFS='|' read -r label fmt; do
+		# shellcheck disable=SC2059 # intentional raw escape sequences in fixture
+		printf "$fmt" >"$d/k.key"; chmod 0600 "$d/k.key"; rm -f "$d/out.conf"
+		if deploy_render_cluster_conf "$src" "$d/k.key" "$d/out.conf" >/dev/null 2>&1 || [[ -e "$d/out.conf" ]]; then
+			fails+=" bytes($label)"
+		fi
+	done <<'EOF'
+nul|AbCdEfGhIjKlMnOp\0QrStUvWxYz012345\n
+non-ascii|AbCdEfGhIjKlMnOp\xc3\xa9QrStUvWxYz0123\n
+ctrl-soh|AbCdEfGhIjKlMnOp\x01QrStUvWxYz012345\n
+ctrl-del|AbCdEfGhIjKlMnOp\x7fQrStUvWxYz012345\n
+EOF
+	if [[ -z "$fails" ]]; then
+		ok "cluster key: short, placeholder, quote/space, NUL, non-ASCII and control-byte keys are refused and nothing is written (#18756)"
 	else
-		bad "cluster key: $bad_keys unusable key(s) were rendered into a conf"
+		bad "cluster key: unusable key(s) were rendered into a conf:$fails"
 	fi
 	rm -rf "$d"
 }
@@ -4793,17 +4844,34 @@ test_cluster_key_deploy_pushes_only_the_rendered_conf() {
 # with TMPDIR=<dir>/tmp. mode "ok" records the push; "TERM"/"INT"/"HUP"
 # signals the push subshell mid-push, the shape of an operator's ^C or a
 # killed session. Prints the exit status.
+#
+# #18756: launch bash via python3 with SIGTERM/SIGINT/SIGHUP reset to SIG_DFL.
+# POSIX non-interactive shells cannot un-ignore a signal inherited as SIG_IGN
+# (e.g. when the selftest runs as a background job), which previously caused
+# a false red INT(rc=0).
 _ck_push() {
 	local d="$1" mode="$2" src
 	src=$(_ck_conf "$d")
-	(
-		incus() {
-			printf '%s\n' "$*" >"$d/args"
-			cp "${@: -2:1}" "$d/pushed"
-			[[ "$mode" == ok ]] || kill -s "$mode" "$BASHPID"
-		}
-		TMPDIR="$d/tmp" deploy_push_cluster_conf "$src" "$d/k.key" "inst:vm" /etc/xpf/xpf.conf
-	) >/dev/null 2>&1
+	python3 -I - "$SCRIPT_DIR/deploy-lib.sh" "$src" "$d" "$mode" <<'PY' >/dev/null 2>&1
+import os, signal, sys
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, signal.SIG_DFL)
+lib, src, d, mode = sys.argv[1:5]
+script = r'''
+info() { :; }
+warn() { :; }
+die() { exit 1; }
+ck_lib="$1" ck_src="$2" ck_dir="$3" ck_mode="$4"
+source "$ck_lib"
+incus() {
+	printf '%s\n' "$*" >"$ck_dir/args"
+	cp "${@: -2:1}" "$ck_dir/pushed"
+	[[ "$ck_mode" == ok ]] || kill -s "$ck_mode" "$BASHPID"
+}
+TMPDIR="$ck_dir/tmp" deploy_push_cluster_conf "$ck_src" "$ck_dir/k.key" "inst:vm" /etc/xpf/xpf.conf
+'''
+os.execvp("bash", ["bash", "-c", script, "ck-push", lib, src, d, mode])
+PY
 	printf '%s' "$?"
 }
 
@@ -4821,6 +4889,53 @@ test_cluster_key_push_renders_and_cleans_up() {
 	rm -rf "$d"
 }
 
+# #18756: deploy_push_cluster_conf MUST have a subshell body `()`, not braces
+# `{}`. Calling it directly in a shell that owns an EXIT trap (as deploy_vm
+# does for the manifest-invalidation trap) must neither overwrite trap -p EXIT
+# nor terminate the caller on rc=2/3.
+test_cluster_key_push_preserves_caller_trap_and_shell() {
+	local d src key fails=""
+	d=$(mktemp -d); mkdir "$d/tmp"; key="AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB="
+	printf '%s\n' "$key" >"$d/k.key"; chmod 0600 "$d/k.key"
+	src=$(_ck_conf "$d")
+	(
+		expected_trap=""
+		trap ': deploy-manifest-sentinel' EXIT
+		expected_trap=$(trap -p EXIT)
+
+		# 1. Success path: trap -p EXIT unchanged.
+		incus() { return 0; }
+		rc=0
+		TMPDIR="$d/tmp" deploy_push_cluster_conf "$src" "$d/k.key" "inst:vm" /etc/xpf/xpf.conf >/dev/null 2>&1 || rc=$?
+		[[ "$rc" == 0 ]] || printf 'ok-rc=%s\n' "$rc" >>"$d/err"
+		[[ "$(trap -p EXIT)" == "$expected_trap" ]] || printf 'ok-trap=%s\n' "$(trap -p EXIT)" >>"$d/err"
+
+		# 2. Render refusal (missing key -> rc=2): caller survives and trap unchanged.
+		rc=0
+		TMPDIR="$d/tmp" deploy_push_cluster_conf "$src" "$d/missing.key" "inst:vm" /etc/xpf/xpf.conf >/dev/null 2>&1 || rc=$?
+		[[ "$rc" == 2 ]] || printf 'rc2=%s\n' "$rc" >>"$d/err"
+		[[ "$(trap -p EXIT)" == "$expected_trap" ]] || printf 'rc2-trap=%s\n' "$(trap -p EXIT)" >>"$d/err"
+
+		# 3. Push failure (incus rc=1 -> rc=3): caller survives and trap unchanged.
+		incus() { return 1; }
+		rc=0
+		TMPDIR="$d/tmp" deploy_push_cluster_conf "$src" "$d/k.key" "inst:vm" /etc/xpf/xpf.conf >/dev/null 2>&1 || rc=$?
+		[[ "$rc" == 3 ]] || printf 'rc3=%s\n' "$rc" >>"$d/err"
+		[[ "$(trap -p EXIT)" == "$expected_trap" ]] || printf 'rc3-trap=%s\n' "$(trap -p EXIT)" >>"$d/err"
+
+		printf 'survived\n' >"$d/survived"
+	)
+	[[ -f "$d/survived" ]] || fails+=" caller-exited"
+	[[ ! -s "$d/err" ]] || fails+=" $(tr '\n' ' ' <"$d/err")"
+	[[ -z "$(ls -A "$d/tmp")" ]] || fails+=" tmp-leftover"
+	if [[ -z "$fails" ]]; then
+		ok "cluster key: deploy_push_cluster_conf runs in its own subshell (caller EXIT trap and shell survive rc 0/2/3) (#18756)"
+	else
+		bad "cluster key: deploy_push_cluster_conf must preserve caller EXIT trap and survive rc 0/2/3 (#18756):$fails"
+	fi
+	rm -rf "$d"
+}
+
 test_cluster_key_push_cleans_up_on_a_signal() {
 	local d sig rc left=""
 	d=$(mktemp -d); mkdir "$d/tmp"
@@ -4834,8 +4949,14 @@ test_cluster_key_push_cleans_up_on_a_signal() {
 		fi
 		rm -f "$d/pushed"; rm -rf "$d/tmp"/*
 	done
+	# #18756: prove INT still works when the outer shell inherits SIG_IGN for INT.
+	rc=$(trap '' INT; _ck_push "$d" INT)
+	if [[ ! -s "$d/pushed" || "$rc" == 0 || -n "$(ls -A "$d/tmp")" ]]; then
+		left+=" INT-under-SIG_IGN(rc=$rc)"
+	fi
+	rm -f "$d/pushed"; rm -rf "$d/tmp"/*
 	if [[ -z "$left" ]]; then
-		ok "cluster key: a TERM, INT or HUP during the push still removes the rendered copy from TMPDIR"
+		ok "cluster key: a TERM, INT (incl. under inherited SIG_IGN) or HUP during the push still removes the rendered copy from TMPDIR (#18756)"
 	else
 		bad "cluster key: a signal during the push must not leave the rendered copy behind:$left"
 	fi
@@ -5051,10 +5172,12 @@ test_cluster_key_symlink_is_refused
 test_cluster_key_generation_refuses_an_unfixable_dir
 test_cluster_key_create_mints_the_key
 test_cluster_key_generated_when_absent
+test_cluster_key_generate_env_refused_on_deploy
 test_cluster_key_existing_file_is_never_rewritten
 test_cluster_key_refuses_unusable_keys
 test_cluster_key_deploy_pushes_only_the_rendered_conf
 test_cluster_key_push_renders_and_cleans_up
+test_cluster_key_push_preserves_caller_trap_and_shell
 test_cluster_key_push_cleans_up_on_a_signal
 test_cluster_key_refuses_open_permissions
 test_cluster_key_each_env_names_its_own_key_file

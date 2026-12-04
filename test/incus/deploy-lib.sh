@@ -2335,10 +2335,12 @@ deploy_cluster_key_mode_problem() {
 # usable key. An existing file is never rewritten: it is the key the live
 # cluster runs. A MISSING file is a refusal, because minting a fresh key on a
 # deploy to a live cluster splits the pair. It is generated (`openssl rand
-# -base64 32`, directory 0700, file 0600) only on an explicit opt-in: the
-# second argument `generate`, which `cluster-setup.sh create` passes for a
-# newly created cluster, or XPF_CLUSTER_KEY_GENERATE=1. A symlink at the key
-# path is refused outright, dangling or not.
+# -base64 32`, directory 0700, file 0600) ONLY when the caller passes the
+# explicit second argument `generate` (which `cluster-setup.sh create` passes
+# for a newly created cluster). An exported XPF_CLUSTER_KEY_GENERATE is NOT
+# honoured here, so a stale shell export can never silently mint and push a
+# key on deploy after a key-cache wipe (#18756). A symlink at the key path is
+# refused outright, dangling or not.
 deploy_ensure_cluster_key() {
 	local file="$1" mode="${2:-}" dir key problem tmp
 	[[ -n "$file" ]] || {
@@ -2349,8 +2351,8 @@ deploy_ensure_cluster_key() {
 		warn "cluster key: $file is a symlink; refusing it. Point CLUSTER_AUTH_KEY_FILE at the real file"
 		return 1
 	fi
-	if [[ ! -e "$file" && "$mode" != generate && "${XPF_CLUSTER_KEY_GENERATE:-0}" != 1 ]]; then
-		warn "cluster key: $file does not exist. It holds the key the running cluster signs with, so a deploy never mints one: restore the file, or re-key the cluster with the rolling additional-authentication-key rotation (pkg/cluster/README.md, \"Rotation\"). For a NEW cluster, \`cluster-setup.sh create\` generates it, or set XPF_CLUSTER_KEY_GENERATE=1"
+	if [[ ! -e "$file" && "$mode" != generate ]]; then
+		warn "cluster key: $file does not exist. It holds the key the running cluster signs with, so a deploy never mints one (XPF_CLUSTER_KEY_GENERATE is ignored on deploy): restore the file, or re-key the cluster with the rolling additional-authentication-key rotation (pkg/cluster/README.md, \"Rotation\"). For a NEW cluster, \`cluster-setup.sh create\` generates it"
 		return 1
 	fi
 	if [[ ! -e "$file" ]]; then

@@ -264,16 +264,25 @@ removes the temp copy even when the push is interrupted
 - **A deploy never mints a key.** A missing key file is a refusal: a fresh
   key on a deploy to a live cluster would split the pair. Restore the file,
   or re-key the cluster with the rotation below.
-  - `cluster-setup.sh create` generates the file (`openssl rand -base64 32`)
-    for a newly created cluster, and so does `XPF_CLUSTER_KEY_GENERATE=1`.
+  - Only `cluster-setup.sh create` generates the file (`openssl rand -base64 32`)
+    for a newly created cluster (via the explicit `generate` argument to
+    `deploy_ensure_cluster_key`). An exported `XPF_CLUSTER_KEY_GENERATE=1` is
+    ignored on deploy so a stale shell export cannot silently mint and push a
+    key after a key-cache wipe (#18756).
   - An existing file is never rewritten: it is the key the live cluster runs.
   - `/var/worktrees/.cache/cluster-keys/` must never be pruned. The campaign
     skill's never-prune list names it.
+- **Legacy-conf exemption (#18724/#18756).** The two legacy confs no userspace
+  env selects (`docs/ha-cluster.conf` and `docs/ha-cluster-loss.conf`) are
+  exempt from tokenisation so their regression clusters are not re-keyed
+  mid-way through a rolling raw deploy. They may carry ONLY published
+  placeholders (`CHANGE-ME` or `EXAMPLE-ONLY`), never a real key (enforced by
+  `deploy-lib-selftest.sh` and `pkg/config`'s `#18744` census).
 - The key file and its directory must grant no group or other permission
   bits. A symlink at the key path is refused, live or dangling.
 - A conf carrying the token is refused when no key file is named, or when the
-  key is short, a published placeholder, or contains a quote, backslash or
-  whitespace.
+  key is short, a published placeholder, or contains a quote, backslash,
+  whitespace, NUL, control byte, or non-ASCII byte.
 - A conf without the token is pushed byte for byte. A tokenised conf changes
   only at the token: final newlines and NUL bytes are kept. The substitution
   runs in python3, which reads the key from the file, so the key never reaches
