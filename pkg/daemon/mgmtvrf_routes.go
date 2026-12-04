@@ -223,9 +223,7 @@ func mgmtRouteCoveringPrefixAtPriority(
 			continue
 		}
 		prefix, ok := mgmtRoutePrefix(route, family)
-		if !ok || prefix.Bits() > learned.Bits() ||
-			prefix.Addr().BitLen() != learned.Addr().BitLen() ||
-			!prefix.Contains(learned.Addr()) {
+		if !ok || !dhcp.ClasslessPrefixCovers(prefix, learned, false) {
 			continue
 		}
 		if !found || prefix.Bits() > bestPrefix.Bits() {
@@ -245,4 +243,79 @@ func mgmtRouteCoveredByOperator(learned netip.Prefix, operators []netlink.Route,
 		return prefix.String()
 	}
 	return ""
+}
+
+type mgmtVRFClasslessMeta struct {
+	fencedIfaces  map[netip.Prefix]string
+	dynamicProtos map[netip.Prefix]netlink.RouteProtocol
+}
+
+func (m mgmtVRFClasslessMeta) fencedInterface(p netip.Prefix) string {
+	return m.fencedIfaces[p]
+}
+
+func (m mgmtVRFClasslessMeta) dynamicProtocol(p netip.Prefix) any {
+	if proto, ok := m.dynamicProtos[p]; ok {
+		return proto
+	}
+	return nil
+}
+
+// mgmtVRFClasslessAdmitFacts projects live management-VRF netlink and address
+// inventories into the backend-independent admission facts evaluated by
+// pkg/dhcp.EvaluateClasslessAdmit (#17329).
+func mgmtVRFClasslessAdmitFacts(
+	learned netip.Prefix,
+	family int,
+	controlFabricInventoryErr error,
+	controlConnected []netlink.Route,
+	controlFabricLinks map[int]string,
+	connectedPrefixes []netip.Prefix,
+	operatorInventoryErr error,
+	operators []netlink.Route,
+	dynamicRoutes []netlink.Route,
+) (dhcp.ClasslessAdmitFacts, mgmtVRFClasslessMeta) {
+	facts := dhcp.ClasslessAdmitFacts{
+		Learned:            learned,
+		FencedInventoryErr: controlFabricInventoryErr,
+		Connected:          connectedPrefixes,
+		InventoryErr:       operatorInventoryErr,
+	}
+	meta := mgmtVRFClasslessMeta{}
+	if len(controlConnected) > 0 {
+		facts.Fenced = make([]netip.Prefix, 0, len(controlConnected))
+		meta.fencedIfaces = make(map[netip.Prefix]string, len(controlConnected))
+		for _, route := range controlConnected {
+			if prefix, ok := mgmtRoutePrefix(route, family); ok {
+				facts.Fenced = append(facts.Fenced, prefix)
+				if _, seen := meta.fencedIfaces[prefix]; !seen {
+					meta.fencedIfaces[prefix] = controlFabricLinks[route.LinkIndex]
+				}
+			}
+		}
+	}
+	if operatorInventoryErr == nil && len(operators) > 0 {
+		facts.Operators = make([]netip.Prefix, 0, len(operators))
+		for _, route := range operators {
+			if route.Priority > dhcpRoutePriorityLimit {
+				continue
+			}
+			if prefix, ok := mgmtRoutePrefix(route, family); ok {
+				facts.Operators = append(facts.Operators, prefix)
+			}
+		}
+	}
+	if len(dynamicRoutes) > 0 {
+		facts.Dynamic = make([]netip.Prefix, 0, len(dynamicRoutes))
+		meta.dynamicProtos = make(map[netip.Prefix]netlink.RouteProtocol, len(dynamicRoutes))
+		for _, route := range dynamicRoutes {
+			if prefix, ok := mgmtRoutePrefix(route, family); ok {
+				facts.Dynamic = append(facts.Dynamic, prefix)
+				if _, seen := meta.dynamicProtos[prefix]; !seen {
+					meta.dynamicProtos[prefix] = route.Protocol
+				}
+			}
+		}
+	}
+	return facts, meta
 }

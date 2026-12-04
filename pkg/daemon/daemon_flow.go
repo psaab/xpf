@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"os"
 	"sort"
 	"strings"
 
@@ -204,7 +203,7 @@ func (d *Daemon) collectDHCPRoutes() []frr.DHCPRoute {
 		connected[vrf] = append(connected[vrf], lease.Address.Masked())
 	}
 
-	trustClassless := os.Getenv(dhcpClasslessTrustOverrideEnv) == "1"
+	trust := dhcp.TrustClasslessOverride()
 	var routes []frr.DHCPRoute
 	for _, lease := range leases {
 		if mgmtSet[lease.Interface] {
@@ -225,23 +224,20 @@ func (d *Daemon) collectDHCPRoutes() []frr.DHCPRoute {
 		// lease may carry these with or without a default gateway.
 		for _, cr := range lease.ClasslessRoutes {
 			// Suppress only a connected prefix at least as broad as the
-			// learned route. A learned route covering a connected prefix is
-			// harmless: longest-prefix match still selects the connected one.
-			if covering := dhcpConnectedCoveringPrefix(connected[vrf], cr.Destination); covering.IsValid() {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-						"inside a connected subnet (#10762)",
-						"destination", cr.Destination.String(), "connected", covering.String(),
-						"gateway", cr.Gateway.String(), "interface", lease.Interface,
-						"env", dhcpClasslessTrustOverrideEnv, "vrf", vrf)
-				} else {
-					slog.Warn("SECURITY: suppressing DHCP classless route inside "+
-						"a connected subnet (#10762)",
-						"destination", cr.Destination.String(), "connected", covering.String(),
-						"gateway", cr.Gateway.String(), "interface", lease.Interface,
-						"vrf", vrf)
-					continue
-				}
+			// learned route via the shared classless evaluator (#10762, #17329).
+			verdict := dhcp.EvaluateClasslessAdmitGate(dhcp.ClasslessGateConnected, dhcp.ClasslessAdmitFacts{
+				Learned:   cr.Destination,
+				Connected: connected[vrf],
+			}, trust)
+			dhcp.LogClasslessAdmitVerdict(verdict, dhcp.ClasslessAdmitLogContext{
+				Backend:     dhcp.ClasslessBackendFRR,
+				Destination: cr.Destination.String(),
+				Gateway:     cr.Gateway.String(),
+				Interface:   lease.Interface,
+				VRF:         vrf,
+			})
+			if !verdict.Admit {
+				continue
 			}
 			routes = append(routes, frr.DHCPRoute{
 				Destination: cr.Destination.String(),
@@ -322,24 +318,6 @@ func dhcpConnectedPrefixesByVRF(cfg *config.Config, mgmtSet map[string]bool) map
 	return out
 }
 
-// dhcpConnectedCoveringPrefix reports a connected prefix that contains a
-// DHCP-learned destination, or an invalid prefix if none does. A connected
-// prefix only suppresses when it is at least as broad as the learned prefix.
-func dhcpConnectedCoveringPrefix(connected []netip.Prefix, learned netip.Prefix) netip.Prefix {
-	if !learned.IsValid() {
-		return netip.Prefix{}
-	}
-	for _, prefix := range connected {
-		if !prefix.IsValid() || prefix.Addr().BitLen() != learned.Addr().BitLen() {
-			continue
-		}
-		if prefix.Bits() <= learned.Bits() && prefix.Contains(learned.Addr()) {
-			return prefix
-		}
-	}
-	return netip.Prefix{}
-}
-
 // mgmtVRFAddressConnectedPrefixes gathers lease and configured management prefixes.
 func mgmtVRFAddressConnectedPrefixes(cfg *config.Config, leases []*dhcp.Lease,
 	mgmtSet map[string]bool, family int) []netip.Prefix {
@@ -382,17 +360,6 @@ func mgmtVRFAddressConnectedPrefixes(cfg *config.Config, leases []*dhcp.Lease,
 // mgmtVRFTableID is the kernel routing table backing the management VRF, for
 // the netlink route reconcile below (#9622: config.ManagementVRFTableID).
 const mgmtVRFTableID = config.ManagementVRFTableID
-const dhcpClasslessTrustOverrideEnv = "XPF_DHCP_TRUST_CLASSLESS_OVERRIDE"
-
-func mgmtClasslessPrefixSafetyFailure(prefix netip.Prefix) string {
-	if dhcp.ClasslessRouteIsTooBroad(prefix) {
-		return "broad"
-	}
-	if dhcp.ClasslessRouteIsMartian(prefix) {
-		return "martian"
-	}
-	return ""
-}
 
 // The management-VRF route reconcile (applyMgmtVRFRoutes /
 // applyMgmtVRFRoutesTo) programs configured management-scoped statics and the
@@ -498,7 +465,7 @@ func (d *Daemon) applyMgmtVRFRoutesTo(nlh mgmtRouteProgrammer, leases []*dhcp.Le
 	// (#5867). When no management interface has a route-bearing lease it stays
 	// empty and the reconcile deletes every xpf-owned route in the table.
 	applied := make(map[string]struct{})
-	trustClassless := os.Getenv(dhcpClasslessTrustOverrideEnv) == "1"
+	trust := dhcp.TrustClasslessOverride()
 	needsInventory := mgmtVRFNeedsOperatorInventory(leases, mgmtSet)
 	needsControlFabricInventory := mgmtVRFNeedsControlFabricInventory(leases, mgmtSet)
 	var operatorV4, operatorV6 []netlink.Route
@@ -529,7 +496,7 @@ func (d *Daemon) applyMgmtVRFRoutesTo(nlh mgmtRouteProgrammer, leases []*dhcp.Le
 				mgmtVRFRouteInventory(nlh, netlink.FAMILY_V6, controlFabricLinks)
 		}
 		if operatorInventoryErr != nil {
-			if needsControlFabricInventory {
+			if len(controlFabricInterfaces) > 0 && controlFabricInventoryErr == nil {
 				controlFabricInventoryErr = operatorInventoryErr
 			}
 			slog.Warn("SECURITY: refusing DHCP routes because management-VRF "+
@@ -687,123 +654,36 @@ func (d *Daemon) applyMgmtVRFRoutesTo(nlh mgmtRouteProgrammer, leases []*dhcp.Le
 		}
 
 		// RFC 3442 classless static routes.
+		controlConnected := controlConnectedV4
+		connectedPrefixes := connectedPrefixesV4
+		operators := operatorV4
+		dynamicRoutes := dynamicV4
+		if nlFamily == netlink.FAMILY_V6 {
+			controlConnected = controlConnectedV6
+			connectedPrefixes = connectedPrefixesV6
+			operators = operatorV6
+			dynamicRoutes = dynamicV6
+		}
 		for _, cr := range lease.ClasslessRoutes {
-			if controlFabricInventoryErr != nil {
-				slog.Warn("SECURITY: refusing management-VRF DHCP classless route "+
-					"without a complete cluster control/fabric prefix inventory (#11362)",
-					"interface", lease.Interface, "destination", cr.Destination,
-					"table", mgmtVRFTableID, "err", controlFabricInventoryErr)
+			facts, meta := mgmtVRFClasslessAdmitFacts(
+				cr.Destination, nlFamily,
+				controlFabricInventoryErr, controlConnected, controlFabricLinks,
+				connectedPrefixes,
+				operatorInventoryErr, operators,
+				dynamicRoutes,
+			)
+			verdict := dhcp.EvaluateClasslessAdmit(facts, trust)
+			dhcp.LogClasslessAdmitVerdict(verdict, dhcp.ClasslessAdmitLogContext{
+				Backend:         dhcp.ClasslessBackendMgmtVRF,
+				Destination:     cr.Destination.String(),
+				Interface:       lease.Interface,
+				Table:           mgmtVRFTableID,
+				FencedInterface: meta.fencedInterface,
+				DynamicProtocol: meta.dynamicProtocol,
+				InventoryErr:    controlFabricInventoryErr,
+			})
+			if !verdict.Admit {
 				continue
-			}
-			controlConnected := controlConnectedV4
-			if nlFamily == netlink.FAMILY_V6 {
-				controlConnected = controlConnectedV6
-			}
-			if connectedPrefix, route, ok := mgmtRouteCoveringPrefix(
-				cr.Destination, controlConnected, nlFamily); ok {
-				slog.Warn("SECURITY: suppressing management-VRF DHCP classless route "+
-					"inside a cluster control/fabric connected prefix (#11362)",
-					"interface", lease.Interface, "destination", cr.Destination,
-					"control_interface", controlFabricLinks[route.LinkIndex],
-					"connected_prefix", connectedPrefix, "table", mgmtVRFTableID)
-				continue
-			}
-			// The cluster control/fabric fence above never yields to this
-			// override; ordinary management connected overlaps use the same
-			// trust hatch as non-management DHCP routes (#10762).
-			connectedPrefixes := connectedPrefixesV4
-			if nlFamily == netlink.FAMILY_V6 {
-				connectedPrefixes = connectedPrefixesV6
-			}
-			if connectedPrefix := dhcpConnectedCoveringPrefix(connectedPrefixes, cr.Destination); connectedPrefix.IsValid() {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-						"inside a connected subnet (#11383)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"connected_prefix", connectedPrefix, "env", dhcpClasslessTrustOverrideEnv,
-						"table", mgmtVRFTableID)
-				} else {
-					slog.Warn("SECURITY: suppressing management-VRF DHCP classless route "+
-						"inside a connected subnet (#11383)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"connected_prefix", connectedPrefix, "table", mgmtVRFTableID)
-					continue
-				}
-			}
-			safetyReason := mgmtClasslessPrefixSafetyFailure(cr.Destination)
-			staticDestination := ""
-			if operatorInventoryErr == nil {
-				operators := operatorV4
-				if nlFamily == netlink.FAMILY_V6 {
-					operators = operatorV6
-				}
-				staticDestination = mgmtRouteCoveredByOperator(cr.Destination, operators, nlFamily)
-			}
-			if safetyReason != "" {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows "+
-						"an unsafe management-VRF route (#9943)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"reason", safetyReason, "env", dhcpClasslessTrustOverrideEnv,
-						"table", mgmtVRFTableID,
-						"operator_destination", staticDestination)
-				} else {
-					slog.Warn("SECURITY: refusing unsafe management-VRF DHCP "+
-						"classless route (broad/martian prefix, #9943)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"reason", safetyReason, "table", mgmtVRFTableID,
-						"operator_destination", staticDestination)
-					continue
-				}
-			}
-			if operatorInventoryErr != nil {
-				if !trustClassless {
-					slog.Warn("SECURITY: refusing management-VRF DHCP classless route "+
-						"without a complete route inventory (#9943)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"table", mgmtVRFTableID)
-					continue
-				}
-				slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-					"despite incomplete route inventory (#9943)",
-					"interface", lease.Interface, "destination", cr.Destination,
-					"env", dhcpClasslessTrustOverrideEnv, "table", mgmtVRFTableID)
-			}
-			if staticDestination != "" {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-						"covered by an operator route (#9943)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"operator_destination", staticDestination,
-						"env", dhcpClasslessTrustOverrideEnv, "table", mgmtVRFTableID)
-				} else {
-					slog.Warn("SECURITY: suppressing management-VRF DHCP classless route "+
-						"covered by an operator route (#9943)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"operator_destination", staticDestination, "table", mgmtVRFTableID)
-					continue
-				}
-			}
-			dynamicRoutes := dynamicV4
-			if nlFamily == netlink.FAMILY_V6 {
-				dynamicRoutes = dynamicV6
-			}
-			if dynamicDestination, route, covered := mgmtRouteCoveringPrefix(
-				cr.Destination, dynamicRoutes, nlFamily); covered && dynamicDestination.Bits() > 0 {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-						"covered by a live management-VRF RIB route (#11426)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"rib_destination", dynamicDestination, "protocol", route.Protocol,
-						"env", dhcpClasslessTrustOverrideEnv, "table", mgmtVRFTableID)
-				} else {
-					slog.Warn("SECURITY: suppressing management-VRF DHCP classless route "+
-						"covered by a live RIB route (#11426)",
-						"interface", lease.Interface, "destination", cr.Destination,
-						"rib_destination", dynamicDestination, "protocol", route.Protocol,
-						"table", mgmtVRFTableID)
-					continue
-				}
 			}
 
 			dst := &net.IPNet{

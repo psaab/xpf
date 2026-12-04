@@ -14,10 +14,10 @@
 package frr
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"os"
 	"sort"
 	"strings"
 
@@ -25,7 +25,7 @@ import (
 	"github.com/psaab/xpf/pkg/dhcp"
 )
 
-const dhcpClasslessTrustOverrideEnv = "XPF_DHCP_TRUST_CLASSLESS_OVERRIDE"
+var errFRRRIBInventoryIncomplete = errors.New("incomplete same-table RIB inventory")
 
 // DeclaredNetdevsForConfig builds the authored-interface → kernel-device map
 // consumed by static-route rendering. In addition to interface declarations,
@@ -305,23 +305,11 @@ func renderStaticRouteWithISISDistanceGuard17735(m *Manager, sr *config.StaticRo
 	return m.generateStaticRouteInTable(sr, vrfName, tableID, rethMap, ipv6NextHopInterfaces, declaredNetdevs)
 }
 
-// dhcpClasslessCoveredByStatic reports the rendered static route that contains
-// a DHCP-learned classless prefix in the same FRR table. A static route only
-// suppresses a learned prefix when it is at least as broad and its effective
-// distance is no worse than DHCP's distance 200: a less-specific learned route
-// does not override a more-specific static route, and suppressing it would
-// remove legitimate coverage outside the static prefix. Equal-prefix routes
-// are suppressed only when the static route wins on distance.
-//
-// Trust handling belongs to the caller so it can emit a visible warning when
-// an operator explicitly permits a covered route.
-func dhcpClasslessCoveredByStatic(fc *FullConfig, dr DHCPRoute) string {
-	if fc == nil || dr.Destination == "" {
-		return ""
-	}
-	learned, err := netip.ParsePrefix(dr.Destination)
-	if err != nil {
-		return ""
+// frrClasslessOperatorPrefixes extracts renderable configured static prefixes
+// in the same FRR table/family whose effective distance beats DHCP's 200.
+func frrClasslessOperatorPrefixes(fc *FullConfig, dr DHCPRoute) []netip.Prefix {
+	if fc == nil {
+		return nil
 	}
 	staticRoutes := fc.StaticRoutes
 	if dr.IsIPv6 {
@@ -341,27 +329,64 @@ func dhcpClasslessCoveredByStatic(fc *FullConfig, dr DHCPRoute) string {
 			break
 		}
 	}
+	out := make([]netip.Prefix, 0, len(staticRoutes))
 	for _, sr := range staticRoutes {
 		if sr == nil || !staticRouteBeatsDHCP(sr) {
 			continue
 		}
-		static, err := netip.ParsePrefix(sr.Destination)
-		if err != nil || static.Addr().BitLen() != learned.Addr().BitLen() {
-			continue
-		}
-		if static.Bits() <= learned.Bits() && static.Contains(learned.Addr()) {
-			return static.String()
+		if p, err := netip.ParsePrefix(sr.Destination); err == nil {
+			out = append(out, p.Masked())
 		}
 	}
-	return ""
+	return out
 }
 
-// dhcpClasslessCoveredByRIB reports a live same-VRF RIB or preferred-overlay
-// route that contains a DHCP-learned classless prefix. Static routes are handled
-// by dhcpClasslessCoveredByStatic because only renderable configured statics
-// have operator precedence; importing staticd routes here would let an already
-// installed DHCP classless route suppress itself on a later apply.
-func dhcpClasslessCoveredByRIB(fc *FullConfig, dr DHCPRoute) string {
+// ClasslessAdmitFacts projects an FRR FullConfig and candidate DHCP/RIO
+// classless route into the backend-independent admission facts evaluated by
+// pkg/dhcp.EvaluateClasslessAdmit (#17329).
+func ClasslessAdmitFacts(fc *FullConfig, dr DHCPRoute) dhcp.ClasslessAdmitFacts {
+	var facts dhcp.ClasslessAdmitFacts
+	if fc == nil {
+		return facts
+	}
+	if learned, err := netip.ParsePrefix(dr.Destination); err == nil {
+		facts.Learned = learned
+	}
+	if fc.RIBRouteInventoryFailed {
+		facts.InventoryErr = errFRRRIBInventoryIncomplete
+	}
+	facts.Operators = frrClasslessOperatorPrefixes(fc, dr)
+	for _, route := range fc.ConnectedRoutes {
+		if route.VRF != dr.VRF {
+			continue
+		}
+		if p, err := netip.ParsePrefix(route.Destination); err == nil {
+			facts.Connected = append(facts.Connected, p.Masked())
+		}
+	}
+	for _, route := range fc.RIBRoutes {
+		if route.VRF != dr.VRF {
+			continue
+		}
+		if p, err := netip.ParsePrefix(route.Destination); err == nil {
+			facts.Dynamic = append(facts.Dynamic, p.Masked())
+		}
+	}
+	for _, route := range fc.PreferredRoutes {
+		if route.RoutingInstance != dr.VRF {
+			continue
+		}
+		if p, err := netip.ParsePrefix(route.Destination); err == nil {
+			facts.Dynamic = append(facts.Dynamic, p.Masked())
+		}
+	}
+	return facts
+}
+
+// dhcpClasslessCoveredByStatic reports the rendered static route that contains
+// a DHCP-learned classless prefix in the same FRR table via the shared
+// classless covering predicate (#9943, #17329).
+func dhcpClasslessCoveredByStatic(fc *FullConfig, dr DHCPRoute) string {
 	if fc == nil || dr.Destination == "" {
 		return ""
 	}
@@ -369,50 +394,8 @@ func dhcpClasslessCoveredByRIB(fc *FullConfig, dr DHCPRoute) string {
 	if err != nil {
 		return ""
 	}
-	for _, route := range fc.RIBRoutes {
-		if route.VRF != dr.VRF {
-			continue
-		}
-		if destination := dhcpClasslessCoveredByPrefix(route.Destination, learned); destination != "" {
-			return destination
-		}
-	}
-	for _, route := range fc.PreferredRoutes {
-		if route.RoutingInstance != dr.VRF {
-			continue
-		}
-		if destination := dhcpClasslessCoveredByPrefix(route.Destination, learned); destination != "" {
-			return destination
-		}
-	}
-	return ""
-}
-
-func dhcpClasslessCoveredByPrefix(destination string, learned netip.Prefix) string {
-	prefix, err := netip.ParsePrefix(destination)
-	// A dynamic default is only a fallback and does not protect a more-specific
-	// learned route. An equal default, however, is the same installed prefix
-	// and must participate in the live-RIB precedence check.
-	if err != nil || (prefix.Bits() == 0 && learned.Bits() != 0) {
-		return ""
-	}
-	if prefix.Addr().BitLen() != learned.Addr().BitLen() ||
-		prefix.Bits() > learned.Bits() || !prefix.Contains(learned.Addr()) {
-		return ""
-	}
-	return prefix.String()
-}
-
-func dhcpClasslessPrefixSafetyFailure(destination string) string {
-	prefix, err := netip.ParsePrefix(destination)
-	if err != nil {
-		return ""
-	}
-	if dhcp.ClasslessRouteIsTooBroad(prefix) {
-		return "broad"
-	}
-	if dhcp.ClasslessRouteIsMartian(prefix) {
-		return "martian"
+	if cov, ok := dhcp.ClasslessCoveringPrefix(frrClasslessOperatorPrefixes(fc, dr), learned, false); ok {
+		return cov.String()
 	}
 	return ""
 }
@@ -703,7 +686,7 @@ func renderDHCPDefaults(b *strings.Builder, fc *FullConfig) {
 	if len(fc.DHCPRoutes) == 0 {
 		return
 	}
-	trustClassless := os.Getenv(dhcpClasslessTrustOverrideEnv) == "1"
+	trust := dhcp.TrustClasslessOverride()
 	// A static default suppresses DHCP only when it renders an FIB entry at an
 	// effective distance no worse than DHCP's 200. Qualified next-hops use
 	// their own preference; a floating backup above 200 must not mask the
@@ -771,66 +754,15 @@ func renderDHCPDefaults(b *strings.Builder, fc *FullConfig) {
 				}
 			}
 		} else {
-			safetyReason := dhcpClasslessPrefixSafetyFailure(dest)
-			staticDestination := dhcpClasslessCoveredByStatic(fc, dr)
-			ribDestination := dhcpClasslessCoveredByRIB(fc, dr)
-			if fc.RIBRouteInventoryFailed {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-						"despite incomplete RIB inventory (#11426)",
-						"destination", dest, "gateway", dr.Gateway,
-						"env", dhcpClasslessTrustOverrideEnv, "vrf", dr.VRF)
-				} else {
-					slog.Warn("SECURITY: refusing DHCP classless route without a "+
-						"complete same-table RIB inventory (#11426)",
-						"destination", dest, "gateway", dr.Gateway, "vrf", dr.VRF)
-					continue
-				}
-			}
-			if safetyReason != "" {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows "+
-						"an unsafe route (#9943)",
-						"destination", dest, "reason", safetyReason,
-						"gateway", dr.Gateway, "env", dhcpClasslessTrustOverrideEnv,
-						"static_destination", staticDestination, "vrf", dr.VRF)
-				} else {
-					slog.Warn("SECURITY: refusing unsafe DHCP classless route "+
-						"(broad/martian prefix, #9943)",
-						"destination", dest, "reason", safetyReason,
-						"gateway", dr.Gateway, "static_destination", staticDestination,
-						"vrf", dr.VRF)
-					continue
-				}
-			}
-			if staticDestination != "" {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-						"covered by a configured static route (#9943)",
-						"destination", dest, "static_destination", staticDestination,
-						"gateway", dr.Gateway, "env", dhcpClasslessTrustOverrideEnv,
-						"vrf", dr.VRF)
-				} else {
-					slog.Warn("SECURITY: suppressing DHCP classless route covered by "+
-						"a configured static route (#9943)",
-						"destination", dest, "static_destination", staticDestination,
-						"gateway", dr.Gateway, "vrf", dr.VRF)
-					continue
-				}
-			} else if ribDestination != "" {
-				if trustClassless {
-					slog.Warn("SECURITY: DHCP classless trust override allows a route "+
-						"covered by a live same-table RIB route (#11426)",
-						"destination", dest, "rib_destination", ribDestination,
-						"gateway", dr.Gateway, "env", dhcpClasslessTrustOverrideEnv,
-						"vrf", dr.VRF)
-				} else {
-					slog.Warn("SECURITY: suppressing DHCP classless route covered by "+
-						"a live same-table RIB route (#11426)",
-						"destination", dest, "rib_destination", ribDestination,
-						"gateway", dr.Gateway, "vrf", dr.VRF)
-					continue
-				}
+			verdict := dhcp.EvaluateClasslessAdmit(ClasslessAdmitFacts(fc, dr), trust)
+			dhcp.LogClasslessAdmitVerdict(verdict, dhcp.ClasslessAdmitLogContext{
+				Backend:     dhcp.ClasslessBackendFRR,
+				Destination: dest,
+				Gateway:     dr.Gateway,
+				VRF:         dr.VRF,
+			})
+			if !verdict.Admit {
+				continue
 			}
 		}
 		// #14977: dest (default-normalized or classless) and dr.Gateway

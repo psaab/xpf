@@ -1453,9 +1453,15 @@ R22 #5).
   rows are excluded because staticd also stamps installed DHCP classless
   routes, which would otherwise self-suppress on the next apply. The active
   preferred-route overlay is checked directly. A dynamic `/0` is not
-  classless-prefix coverage. A failed/partial RIB read refuses classless
-  installs unless `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1` is explicitly set;
-  DHCP defaults remain on their existing path.
+  classless-prefix coverage (an equal explicit IPv6 RIO `::/0` still matches a
+  live `::/0` RIB route, #11738). All classless admission gates are evaluated
+  through the single canonical table in `pkg/dhcp/classless_admit.go`
+  (`EvaluateClasslessAdmit`, `TrustClasslessOverride`, #17329). A failed/partial
+  RIB read refuses classless installs unless
+  `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1` is explicitly set (the same knob also
+  overrides the #10728 martian DHCPv4 option-3/option-121 gateway gate, while
+  never overriding the #11362 cluster control/fabric fence); DHCP defaults
+  remain on their existing path.
 - **Export references are validated at commit (#2144).** A dynamic-protocol
   `export` (OSPF/OSPFv3/BGP/IS-IS), a RIP `redistribute`, a BGP
   group/neighbor `export`, and a `routing-options forwarding-table export`

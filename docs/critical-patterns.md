@@ -207,11 +207,16 @@ non-trivial code. This page is the quick-reference gotcha list.
   (#11363); classless routes from other leases still apply. An option-121 `/0`
   follows the normal DHCP-default suppression contract. Unusually broad
   classless `/1` prefixes and non-forwardable martian ranges (`0/8`, `127/8`,
-  `169.254/16`, `224/4`, `240/4`) are refused by default. The deliberate
-  escape hatch `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1` restores operator-covered,
-  dynamic-RIB-covered, general connected-overlap, broad, and martian classless
-  routes except the cluster control/fabric-prefix fence, and emits a loud
-  security warning; it is unset by default.
+  `169.254/16`, `224/4`, `240/4`) are refused by default. Both FRR render and
+  the management-VRF netlink reconciler (plus the non-management connected
+  collector) delegate to the single pure evaluator and ordered gate table in
+  `pkg/dhcp/classless_admit.go` (`EvaluateClasslessAdmit`,
+  `TrustClasslessOverride`, #17329). The deliberate escape hatch
+  `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1` restores operator-covered,
+  dynamic-RIB-covered, general connected-overlap, incomplete-inventory, broad,
+  and martian classless routes **and** martian DHCPv4 gateways supplied via
+  option 3 or option 121 (#10728), except the cluster control/fabric-prefix
+  fence (#11362), and emits a loud security warning; it is unset by default.
 
 ## XDP on SR-IOV interfaces
 

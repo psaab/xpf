@@ -19,7 +19,7 @@ back safely to their documented defaults.
 
 | Variable | Reader (`file:symbol`) | Read-time | Parse rule & bounds | Default | Owning process |
 | --- | --- | --- | --- | --- | --- |
-| `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE` | `pkg/dhcp/dhcpv4.go:dhcpDefaultGatewayAcceptable`, `pkg/frr/config_render.go:renderDHCPDefaults`, `pkg/daemon/daemon_flow.go:collectDHCPRoutes`, `pkg/daemon/daemon_flow.go:applyMgmtVRFRoutesTo` | Live on each DHCP gateway check, FRR config render, and DHCP route reconciliation pass | Exact string match `== "1"`; any other value or unset disables the override | Unset (disabled — martian DHCP gateways and classless static routes colliding with connected/RIB/management prefixes are refused/suppressed) | `xpfd` (`xpfd.service`) |
+| `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE` | `pkg/dhcp/classless_admit.go:TrustClasslessOverride` (shared by `pkg/dhcp/dhcpv4.go:dhcpDefaultGatewayAcceptable`, `pkg/frr/config_render.go:renderDHCPDefaults`, `pkg/daemon/daemon_flow.go:collectDHCPRoutes`, `pkg/daemon/daemon_flow.go:applyMgmtVRFRoutesTo`) | Live on each DHCP gateway check (#10728), FRR config render, non-mgmt connected route collection, and mgmt-VRF netlink reconciliation pass | Exact string match `== "1"`; any other value or unset disables the override | Unset (disabled — martian DHCP option-3/option-121 gateways (#10728) and broad/martian/connected/operator/dynamic-RIB/incomplete-inventory classless static routes are refused/suppressed; the #11362 cluster control/fabric connected fence never yields to this override) | `xpfd` (`xpfd.service`) |
 | `XPF_KERNEL_BEACON_TARGET` | `pkg/upgrade/kernel_linux.go:NewKernelSystem` (validated by `pkg/upgrade/kernel_beacon_target_7157.go:beaconTargetEligible`) | Once at `NewKernelSystem()` construction | IPv4/IPv6 address string reachable over a dataplane interface; local, loopback, and management-only targets are rejected fail-closed | Empty (auto-discovers IPv4 default gateway; fails closed if no eligible dataplane target exists) | `xpfd upgrade kernel promote` (`xpf-kernel-promote.service` or operator shell) |
 | `XPF_KERNEL_WATCHDOG_TIMEOUT_SECS` | `pkg/upgrade/kernel_linux.go:watchdogTimeoutSecs` (called by `(*realKernelSystem).ArmWatchdog`) | On each `ArmWatchdog()` call immediately before candidate-kernel reboot | Strict whole-string base-10 integer via `envknob.PositiveInt`, bounded to `[1, 3600]` before narrowing to `int32`; malformed or out-of-range values emit a one-time warning and use the default | `600` (seconds) | `xpfd upgrade kernel arm` (operator shell or upgrade orchestrator invoking `xpfd`) |
 | `XPF_NEIGHBOR_PROBE_MAX_TARGETS` | `pkg/daemon/daemon_neighbor_listener.go:readNeighborProbeMaxTargets` (called once by `pkg/daemon/daemon.go:New` and stored on `Daemon.neighborProbeMaxTargets`) | Once at `daemon.New()` startup (frozen for daemon lifetime) | Strict whole-string base-10 integer via `envknob.PositiveIntWithAlias`, bounded to `[1, 65536]`; malformed or out-of-range values emit a one-time warning and use the default. Takes precedence over deprecated alias `BPFRX_NEIGHBOR_PROBE_MAX_TARGETS` | `256` targets per 15 s force-probe tick | `xpfd` (`xpfd.service`) |
@@ -58,7 +58,9 @@ Create `/etc/systemd/system/xpfd.service.d/20-runtime-env.conf`:
 Environment="XPF_NEIGHBOR_PROBE_MAX_TARGETS=1024"
 
 # Uncomment ONLY as an explicit escape hatch for trusted lab/provider DHCP
-# classless routes colliding with connected/RIB prefixes:
+# classless routes colliding with connected/RIB prefixes or martian DHCP
+# option-3/option-121 gateways (#10728); never overrides the #11362 cluster
+# control/fabric fence:
 # Environment="XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1"
 
 # Uncomment ONLY during short-lived #1782 cold-start neighbor captures:

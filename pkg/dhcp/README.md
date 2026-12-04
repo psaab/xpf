@@ -422,9 +422,15 @@ External only: `github.com/insomniacslk/dhcp`, `github.com/vishvananda/netlink`.
   other-protocol routes are warned and ignored. An option-121 `/0` follows the
   normal DHCP-default suppression contract. Unusually broad classless `/1`
   prefixes and non-forwardable martian ranges (`0/8`, `127/8`, `169.254/16`,
-  `224/4`, `240/4`) are refused by default. `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1`
-  is an explicit escape hatch for covered/broad/martian learned classless
-  routes and emits a loud security warning.
+  `224/4`, `240/4`) are refused by default. All classless route admission
+  decisions share the single pure evaluator in `pkg/dhcp/classless_admit.go`
+  (`EvaluateClasslessAdmit`), and `TrustClasslessOverride()` is the sole reader
+  of `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE` (#17329). Setting
+  `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1` is an explicit escape hatch for
+  covered/broad/martian/incomplete-inventory learned classless routes **and**
+  for martian DHCPv4 gateways supplied via option 3 or option 121 (#10728),
+  emitting a loud security warning on each use; the cluster control/fabric
+  connected fence (#11362) never yields to this override.
 - **DHCPv6 IA_NA holds one address, selected deterministically** (#4383):
   a reply may carry multiple IAADDR options within an IA_NA (and multiple
   IA_NA options), but xpf's `Lease` model installs a single `/128`.
@@ -610,10 +616,15 @@ External only: `github.com/insomniacslk/dhcp`, `github.com/vishvananda/netlink`.
   default-router gateway (it is not an RIO route). Explicit IPv6 RIO `::/0`
   and IPv4/IPv6 `/1` classless routes, plus non-forwardable destinations in
   either family (including IPv6 link-local and multicast prefixes), are
-  refused by default. `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1`
+  refused by default. Both backends and the non-management connected collector
+  evaluate the same canonical ordered gate table via
+  `pkg/dhcp/classless_admit.go` (`EvaluateClasslessAdmit`,
+  `TrustClasslessOverride`, #17329). `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1`
   is an explicit, unset-by-default escape hatch that permits connected-covered,
-  static-covered, broad, or martian classless routes and emits a loud security
-  warning at each use.
+  static-covered, dynamic-RIB-covered, incomplete-inventory, broad, or martian
+  classless routes **as well as** martian DHCPv4 option-3 and option-121
+  gateways (#10728), emitting a loud security warning at each use (the #11362
+  cluster control/fabric fence is never overridable).
   `leaseContentChanged` diffs `ClasslessRoutes`, so routes are withdrawn/re-installed in lock-step with
   the lease on renew/expiry, like the default route. For the management VRF
   the withdrawal is enforced by a full RECONCILE, not an append-only apply

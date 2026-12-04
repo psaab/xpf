@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"os"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
@@ -18,12 +17,6 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 )
-
-// dhcpClasslessTrustOverrideEnv is the explicit operator escape hatch shared
-// with the FRR/management-VRF classless consumers (#9943). When set to "1" an
-// otherwise-refused DHCPv4 default gateway is honored with a loud security
-// warning. Unset by default.
-const dhcpClasslessTrustOverrideEnv = "XPF_DHCP_TRUST_CLASSLESS_OVERRIDE"
 
 // runDHCPv4 runs the DHCPv4 acquisition and renewal cycle. The initial
 // acquisition is a full DORA (Discover→Offer→Request→Ack). At T1 the
@@ -854,12 +847,15 @@ func ClasslessRouteIsMartian(prefix netip.Prefix) bool {
 // next-hop and a neighbor entry. The XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1
 // escape hatch honors it anyway, matching the destination consumers.
 func dhcpDefaultGatewayAcceptable(gw netip.Addr, source string) bool {
-	if !ClasslessRouteIsMartian(netip.PrefixFrom(gw, 32)) {
+	verdict := EvaluateClasslessAdmit(ClasslessAdmitFacts{
+		Learned: netip.PrefixFrom(gw, 32),
+	}, TrustClasslessOverride())
+	if len(verdict.Hits) == 0 {
 		return true
 	}
-	if os.Getenv(dhcpClasslessTrustOverrideEnv) == "1" {
+	if verdict.Admit {
 		slog.Warn("dhcp: honoring martian DHCP gateway under explicit override",
-			"source", source, "gateway", gw.String(), "override", dhcpClasslessTrustOverrideEnv)
+			"source", source, "gateway", gw.String(), "override", ClasslessTrustOverrideEnv)
 		return true
 	}
 	slog.Warn("dhcp: refusing martian DHCP gateway; no next-hop installed from this option",

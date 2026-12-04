@@ -517,7 +517,10 @@ type FullConfig struct {
 	Inet6StaticRoutes []*config.StaticRoute // rib inet6.0 static routes
 	GenerateRoutes    []*config.GenerateRoute
 	DHCPRoutes        []DHCPRoute
-	RIBRoutes         []RIBRoute
+	// ConnectedRoutes carries optional same-VRF connected subnets for the
+	// shared classless route admission evaluator (#17329).
+	ConnectedRoutes []RIBRoute
+	RIBRoutes       []RIBRoute
 	// RIBRouteInventoryFailed makes classless routes fail closed after an
 	// incomplete live-RIB read; DHCP defaults retain their independent path.
 	RIBRouteInventoryFailed bool
