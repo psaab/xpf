@@ -73,6 +73,7 @@ func TestPolicyAddressLoweringEmptyAndSentinel17314(t *testing.T) {
 		{name: "single empty-string token", src: []string{""}},
 		{name: "multiple empty-string tokens", src: []string{"", ""}},
 		{name: "empty-string mixed with valid CIDR", src: []string{"", "10.0.0.1/32"}},
+		{name: "empty-string mixed with book reference", src: []string{"", "web"}},
 		{name: "whitespace token", src: []string{"   "}},
 	} {
 		t.Run(tc.name+" fails closed", func(t *testing.T) {

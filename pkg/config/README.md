@@ -725,15 +725,16 @@ empty set has `hasMember=false`, a prefix-less address has no usable prefix —
 so `buildOneRuleSnapshot` emits the `__unsupported_address__` sentinel → the
 dataplane refuses to arm that policy. The operator got a green commit and a
 silently DISARMED allow/deny path — a commit/apply split, fail-open.
-`validatePolicyMatchAddressSetMembersStrict` (`compiler_validate_strict.go`)
+`validatePolicyMatchAddressSetMembersStrict` (`compiler_validate_strict_policy.go`)
 hard-rejects such a reference (zone-pair OR global, source AND destination,
 including the recursive address-set-of-address-sets case) at commit, naming the
 policy scope, policy, field, and the inner failure. Resolution mirrors the
 runtime resolver EXACTLY (`policyMatchAddressBookResolves` replicates
 `nameRepresentable`'s structural + concrete-contribution semantics), so the
-commit gate and the runtime gate cannot diverge. Every match-all keyword (#9523), the empty token and literal CIDR/IP
-tokens are passed through; a wholly-undefined token stays the domain of
-`validatePolicyMatchAddressesStrict` (#2008), which runs first. **#3147
+commit gate and the runtime gate cannot diverge. Every match-all keyword (#9523)
+and literal CIDR/IP tokens are passed through; explicit empty-string tokens and
+wholly-undefined tokens stay the domain of
+`validatePolicyMatchAddressesStrict` (#2008/#17314), which runs first. **#3147
 excluded-inversion safety:** the resolver runs on the same address lists the
 runtime gate checks, regardless of `*-address-excluded`, so rejecting an empty /
 dangling set at COMMIT is fail-CLOSED for the excluded case too — an empty

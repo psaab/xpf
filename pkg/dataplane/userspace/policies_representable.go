@@ -143,7 +143,7 @@ func sideDNSMatchNone(cfg *config.Config, addrRepresentable func(string) bool, a
 // name as TWO INDEPENDENT bits — structural-resolvability is DECOUPLED from
 // concrete-ness. For ordinary static/feed rows this is the parity contract
 // with the strict commit validator `policyMatchAddressBookResolves`
-// (pkg/config/compiler_validate_strict.go): the dataplane's accept/reject
+// (pkg/config/compiler_validate_strict_policy.go): the dataplane's accept/reject
 // decision must EXACTLY equal strict's so a commit-valid config never has its
 // snapshot silently over-rejected (Codex MERGE-NEEDS-MAJOR). The #10014
 // fail-mode-drop empty row is runtime provenance supplied by SnapshotForBindings

@@ -22,7 +22,6 @@ func TestAddressFormsPublishAllPrefixes15673(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = nameToID
 	var rngRow *AddressBookSnapshot
 	for i := range books {
 		if books[i].Name == "rng" {

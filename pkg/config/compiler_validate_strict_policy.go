@@ -62,16 +62,18 @@ func policyMatchNamedAddressRefs(cfg *Config) map[string]bool {
 
 // policyMatchAddressTokenRecognized reports whether tok is a syntactically
 // recognized policy source/destination-address reference of ANY form: the
-// reserved wildcards (`any` / `any-ipv4` / `any4` / `any-ipv6` / `any6` / the
-// empty token), a literal CIDR or bare IP, or a name in `named` (an address-book
-// entry or dynamic-address feed binding — see policyMatchNamedAddressRefs). It is
-// the exact acceptance predicate validatePolicyMatchAddressesStrict (#2008/#3294)
-// uses, factored out so the warn pass agrees with strict (#3958). It reports
-// only that the token is a well-formed reference form, NOT that a named
-// address-set's members fully resolve — that deeper check is #3149's domain
+// reserved wildcards (`any` / `any-ipv4` / `any4` / `any-ipv6` / `any6`), a
+// literal CIDR or bare IP, or a name in `named` (an address-book entry or
+// dynamic-address feed binding — see policyMatchNamedAddressRefs). Explicit
+// empty-string tokens are rejected to match the fail-closed runtime lowering
+// (#17314). It is the exact acceptance predicate
+// validatePolicyMatchAddressesStrict (#2008/#3294) uses, factored out so the
+// warn pass agrees with strict (#3958). It reports only that the token is a
+// well-formed reference form, NOT that a named address-set's members fully
+// resolve — that deeper check is #3149's domain
 // (validatePolicyMatchAddressSetMembersStrict).
 func policyMatchAddressTokenRecognized(tok string, named map[string]bool) bool {
-	if tok == "" || IsPolicyAddressWildcardKeyword(tok) {
+	if IsPolicyAddressWildcardKeyword(tok) {
 		return true
 	}
 	if named[tok] {
@@ -505,8 +507,9 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 // policies_representable.go and addressBookExpansionResolver in
 // policies_addrbook.go — see policyMatchAddressBookResolves), so the commit
 // gate and the runtime gate cannot diverge. `any` / `any-ipv4` /
-// `any4` / `any-ipv6` / `any6` / the empty token and literal CIDR/IP tokens are
-// not book names and are passed through (the #2008 gate already covers literals).
+// `any4` / `any-ipv6` / `any6` and literal CIDR/IP tokens are
+// not book names and are passed through (the #2008 gate already covers literals
+// and rejects explicit empty tokens, #17314).
 // Covers zone-pair + global policies and both source and destination, including
 // address-set-of-address-sets case.
 //
@@ -534,7 +537,7 @@ func validatePolicyMatchAddressSetMembersStrict(cfg *Config, lenient bool) error
 		return false
 	}
 	checkToken := func(scope, policyName, field, tok string) error {
-		if tok == "" || IsPolicyAddressWildcardKeyword(tok) {
+		if IsPolicyAddressWildcardKeyword(tok) {
 			return nil
 		}
 		// A wholly-undefined token / literal is the domain of

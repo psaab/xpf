@@ -15168,8 +15168,9 @@ configs almost universally name an address object after its prefix —
 so the NAME legitimately contains `/` (the lexer already permits `/` in an
 identifier, needed for the CIDR VALUE too). `/` in a name is a display
 identifier, never a structural token: the whole downstream resolution path
-(`policyMatchNamedAddressRefs`, `resolveUserspaceAddressBookEntry`,
-`classifyPolicyAddresses`, the wire snapshot) keys objects by the FULL name via
+(`policyMatchNamedAddressRefs`, `nameRepresentability` /
+`addressBookExpansionResolver`, `classifyPolicyAddresses`, the wire snapshot)
+keys objects by the FULL name via
 direct map lookups, so a `/`-bearing name resolves correctly end to end.
 `validateAddressBookEntryNamesStrict` (run BEFORE the fold, on the pristine
 global book) therefore enforces only the two invariants the synthetic
@@ -15196,7 +15197,8 @@ key that already exists).
 
 After this pass the whole downstream resolution path
 (wire snapshot, `nameToID`, `classifyPolicyAddresses`, the strict/warn
-validators, the `resolveUserspaceAddressBookEntry` runtime resolver) keeps
+validators, the `nameRepresentability` / `addressBookExpansionResolver` runtime
+resolvers) keeps
 operating on a single flat global book.
 
 **Scoping:** a name present only in zone A's book is invisible to a policy in

@@ -143,10 +143,11 @@ func buildOneRuleSnapshot(
 	activeState map[string]bool,
 	failClosed bool,
 ) PolicyRuleSnapshot {
-	// #1606 v3 fields reference address-book content once on the snapshot and
-	// carry only IDs on each rule. Legacy expanded lists remain for non-v3
-	// sides; v3 readers use the book IDs/literals and the exact protocol gate
-	// prevents older readers from observing snapshots that omit book payloads.
+	// #1606/#17314: v3 fields reference address-book content once on the
+	// snapshot and carry only IDs and literals on each rule. The legacy
+	// SourceAddresses/DestinationAddresses fields hold nil for representable
+	// rules (including empty slices, which Rust treats as EmptyMeans::MatchAny)
+	// and [unsupportedAddressSentinel] when a side is unrepresentable.
 	srcBookIDs, srcLiterals := classifyPolicyAddresses(cfg, nameToID, pol.Match.SourceAddresses)
 	dstBookIDs, dstLiterals := classifyPolicyAddresses(cfg, nameToID, pol.Match.DestinationAddresses)
 	var srcDroppedFeedRefs, dstDroppedFeedRefs []string
