@@ -6,6 +6,7 @@
 package envknob
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -36,7 +37,7 @@ func warnOnce(kind warnKind, name, msg string, attrs ...any) {
 // PositiveInt reads environment variable name as a strict base-10 integer in
 // [1, max] (or >= 1 when max <= 0). Unset or empty values return def without
 // warning. Malformed or out-of-range values emit a one-time warning and return
-// def.
+// def. Panics on programmer misconfiguration (def < 1 or max > 0 && def > max).
 func PositiveInt(name string, def, max int) int {
 	return PositiveIntWithAlias(name, "", def, max)
 }
@@ -46,8 +47,12 @@ func PositiveInt(name string, def, max int) int {
 // deprecatedAlias is non-empty, it falls back to deprecatedAlias and logs a
 // one-time deprecation warning. When both name and deprecatedAlias are set,
 // canonical name takes precedence. Malformed or out-of-range values emit a
-// one-time warning and return def.
+// one-time warning and return def. Panics on programmer misconfiguration
+// (def < 1 or max > 0 && def > max).
 func PositiveIntWithAlias(name, deprecatedAlias string, def, max int) int {
+	if def < 1 || (max > 0 && def > max) {
+		panic(fmt.Sprintf("envknob: invalid default/max contract for %q: def=%d max=%d (require def >= 1 and max <= 0 || def <= max)", name, def, max))
+	}
 	activeName := name
 	raw := os.Getenv(name)
 	if raw == "" && deprecatedAlias != "" {
@@ -68,14 +73,19 @@ func PositiveIntWithAlias(name, deprecatedAlias string, def, max int) int {
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 || (max > 0 && n > max) {
+		attrs := []any{
+			"env", activeName,
+			"value", raw,
+			"default", def,
+		}
+		if max > 0 {
+			attrs = append(attrs, "max", max)
+		}
 		warnOnce(
 			warnInvalid,
 			activeName,
 			"invalid environment variable value; using default",
-			"env", activeName,
-			"value", raw,
-			"default", def,
-			"max", max,
+			attrs...,
 		)
 		return def
 	}

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/vishvananda/netlink"
 )
@@ -456,7 +457,7 @@ func TestNeighborProbeMaxTargetsAliasPrecedence_17331(t *testing.T) {
 	})
 
 	t.Run("deprecated alias rejects malformed values", func(t *testing.T) {
-		for _, bad := range []string{"15m", "900s", "4294967297", "2147483648", "-1", "0"} {
+		for _, bad := range []string{"65537", "15m", "900s", "10 minutes", "4294967297", "2147483648", "-1", "0"} {
 			t.Setenv(neighborProbeMaxTargetsEnv, "")
 			t.Setenv(neighborProbeMaxTargetsLegacyEnv, bad)
 			if got := readNeighborProbeMaxTargets(); got != neighborProbeMaxTargetsDefault {
@@ -511,5 +512,68 @@ func TestNeighborProbeMaxTargetsReadOnceAtConstruction_17330(t *testing.T) {
 	t.Setenv(neighborProbeMaxTargetsEnv, "1024")
 	if got := d.neighborProbeMaxTargetsCap(); got != 512 {
 		t.Fatalf("cap after env mutation = %d, want frozen 512", got)
+	}
+}
+
+type forceProbeCapDP17330 struct {
+	warmNeighborTestDP
+	neighbors []net.IP
+}
+
+func (f *forceProbeCapDP17330) RegenerateNeighborSnapshot() {}
+func (f *forceProbeCapDP17330) LookupSnapshotNeighbor(int, net.IP) *userspace.NeighborSnapshot {
+	return nil
+}
+func (f *forceProbeCapDP17330) SnapshotHasIfindex(int) bool { return true }
+func (f *forceProbeCapDP17330) IsMonitoredIfindex(int) bool { return true }
+func (f *forceProbeCapDP17330) ForEachSnapshotNeighbor(fn func(int, net.IP)) {
+	for _, ip := range f.neighbors {
+		// Non-existent ifindex so netlink.LinkByIndex errors cleanly and no
+		// live ARP/ICMP probe goroutine is spawned.
+		fn(999999, ip)
+	}
+}
+
+func TestForceProbeNeighborsUsesCachedCap_17330(t *testing.T) {
+	origLockPath := DaemonLockPath
+	t.Cleanup(func() { DaemonLockPath = origLockPath })
+	DaemonLockPath = filepath.Join(t.TempDir(), "xpfd.lock")
+
+	t.Setenv(neighborProbeMaxTargetsEnv, "2")
+	t.Setenv(neighborProbeMaxTargetsLegacyEnv, "")
+	d, err := New(Options{
+		ConfigFile:  filepath.Join(t.TempDir(), "xpf.conf"),
+		NoDataplane: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		if d.daemonLockLease != nil {
+			d.daemonLockLease.release()
+		}
+	})
+
+	// Mutate env to a larger cap after construction; forceProbeNeighbors must
+	// still enforce the frozen construction cap of 2 rather than re-reading env.
+	t.Setenv(neighborProbeMaxTargetsEnv, "100")
+
+	d.setDataplane(&forceProbeCapDP17330{
+		neighbors: []net.IP{
+			net.ParseIP("192.0.2.1"),
+			net.ParseIP("192.0.2.2"),
+			net.ParseIP("192.0.2.3"),
+			net.ParseIP("192.0.2.4"),
+			net.ParseIP("192.0.2.5"),
+		},
+	})
+
+	d.forceProbeNeighbors(&config.Config{})
+
+	// With 5 targets and frozen cap=2, forceProbeWindow truncates and advances
+	// the cursor by 2. Had forceProbeNeighbors re-read env=100, 5 <= 100 would
+	// not truncate and cursor would remain 0.
+	if got := d.neighborGuards.forceProbeCursor.Load(); got != 2 {
+		t.Fatalf("forceProbeCursor = %d, want 2 (frozen cap must be used by forceProbeNeighbors)", got)
 	}
 }

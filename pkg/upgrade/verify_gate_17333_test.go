@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,20 @@ func TestRunVerifyGateClassification_17333(t *testing.T) {
 		})
 	}
 
+	t.Run("signal killed returns error rather than exit-3 reject", func(t *testing.T) {
+		bin := filepath.Join(dir, "killed.sh")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nkill -9 $$\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := runVerifyGate(exec.Command(bin))
+		if ok {
+			t.Fatalf("runVerifyGate(SIGKILL) ok = true, want false")
+		}
+		if err == nil {
+			t.Fatalf("runVerifyGate(SIGKILL) error = nil, want non-nil error")
+		}
+	})
+
 	t.Run("exec error returns error", func(t *testing.T) {
 		missing := filepath.Join(dir, "does-not-exist")
 		ok, err := runVerifyGate(exec.Command(missing))
@@ -70,13 +85,25 @@ func TestRunVerifyGateClassification_17333(t *testing.T) {
 		}
 	})
 
-	t.Run("realSystem.VerifyDataplane delegates to runVerifyGate", func(t *testing.T) {
-		passBin := filepath.Join(dir, "sys-pass.sh")
-		rejectBin := filepath.Join(dir, "sys-reject.sh")
-		errBin := filepath.Join(dir, "sys-err.sh")
-		writeFakeVersionBin(t, passBin, "PASS\n", 0)
-		writeFakeVersionBin(t, rejectBin, "REJECT\n", 3)
-		writeFakeVersionBin(t, errBin, "LOW-HEADROOM\n", 4)
+	t.Run("realSystem.VerifyDataplane invokes verify-dataplane subcommand and delegates to runVerifyGate", func(t *testing.T) {
+		writeArgCheckingStub := func(name, out string, code int) string {
+			p := filepath.Join(dir, name)
+			script := "#!/bin/sh\n" +
+				"if [ \"$#\" -ne 1 ] || [ \"$1\" != \"verify-dataplane\" ]; then\n" +
+				"  printf 'unexpected args: %s\\n' \"$*\"\n" +
+				"  exit 99\n" +
+				"fi\n" +
+				"printf '%s' \"" + shellEscape(out) + "\"\n" +
+				"exit " + itoa(code) + "\n"
+			if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+
+		passBin := writeArgCheckingStub("sys-pass.sh", "PASS\n", 0)
+		rejectBin := writeArgCheckingStub("sys-reject.sh", "REJECT\n", 3)
+		errBin := writeArgCheckingStub("sys-err.sh", "LOW-HEADROOM\n", 4)
 
 		sys := &realSystem{}
 		if ok, err := sys.VerifyDataplane(passBin); err != nil || !ok {

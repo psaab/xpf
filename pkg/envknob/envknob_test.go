@@ -3,10 +3,15 @@ package envknob
 import (
 	"bytes"
 	"log/slog"
+	"math"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
+// resetWarningsForTest clears the package-global one-time warning cache.
+// Sequential-only: callers must NOT invoke t.Parallel() while using this helper.
 func resetWarningsForTest(t *testing.T) {
 	t.Helper()
 	warnedOnce.Range(func(k, _ any) bool {
@@ -19,6 +24,23 @@ func resetWarningsForTest(t *testing.T) {
 			return true
 		})
 	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestPositiveIntValidation(t *testing.T) {
@@ -39,6 +61,8 @@ func TestPositiveIntValidation(t *testing.T) {
 		{"10 minutes", defVal},
 		{"4294967297", defVal},
 		{"2147483648", defVal},
+		{strconv.Itoa(math.MaxInt), defVal},
+		{strconv.Itoa(math.MinInt), defVal},
 		{"-1", defVal},
 		{"0", defVal},
 		{"", defVal},
@@ -56,6 +80,50 @@ func TestPositiveIntValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPositiveIntContractPanicsAndUnboundedMax(t *testing.T) {
+	const envName = "XPF_TEST_ENVKNOB_CONTRACT"
+
+	for _, tc := range []struct {
+		name string
+		def  int
+		max  int
+	}{
+		{"zero default", 0, 100},
+		{"negative default", -5, 100},
+		{"default exceeds max", 10, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("PositiveInt(%q, %d, %d) did not panic", envName, tc.def, tc.max)
+				}
+			}()
+			_ = PositiveInt(envName, tc.def, tc.max)
+		})
+	}
+
+	t.Run("unbounded max<=0 accepts large int and omits max from warning", func(t *testing.T) {
+		resetWarningsForTest(t)
+		var buf bytes.Buffer
+		orig := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(orig) })
+
+		t.Setenv(envName, strconv.Itoa(math.MaxInt))
+		if got := PositiveInt(envName, 10, 0); got != math.MaxInt {
+			t.Fatalf("got %d, want math.MaxInt", got)
+		}
+
+		t.Setenv(envName, "bad")
+		if got := PositiveInt(envName, 10, 0); got != 10 {
+			t.Fatalf("got %d, want 10", got)
+		}
+		if strings.Contains(buf.String(), "max=") {
+			t.Fatalf("warning for max<=0 unexpectedly included max attr: %q", buf.String())
+		}
+	})
 }
 
 func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
@@ -83,12 +151,23 @@ func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
 		}
 	})
 
-	t.Run("malformed canonical does not fall back to alias", func(t *testing.T) {
+	t.Run("malformed canonical does not fall back to alias and does not warn deprecation", func(t *testing.T) {
 		resetWarningsForTest(t)
+		var buf bytes.Buffer
+		orig := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(orig) })
+
 		t.Setenv(canonical, "15m")
 		t.Setenv(alias, "1024")
 		if got := PositiveIntWithAlias(canonical, alias, defVal, maxVal); got != defVal {
 			t.Fatalf("got %d, want default %d", got, defVal)
+		}
+		if strings.Contains(buf.String(), "deprecated environment variable set") {
+			t.Fatalf("unexpected deprecation warning when canonical is set (even malformed): %q", buf.String())
+		}
+		if !strings.Contains(buf.String(), "invalid environment variable value") {
+			t.Fatalf("expected invalid-value warning for malformed canonical, got %q", buf.String())
 		}
 	})
 
@@ -133,4 +212,45 @@ func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
 			t.Fatalf("invalid warning count = %d, want 1 (output: %q)", lines, buf.String())
 		}
 	})
+}
+
+func TestPositiveIntWithAliasConcurrentWarnOnce(t *testing.T) {
+	resetWarningsForTest(t)
+	var buf syncBuffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	const (
+		canonical = "XPF_TEST_ENVKNOB_CONCURRENT_CANONICAL"
+		alias     = "BPFRX_TEST_ENVKNOB_CONCURRENT_ALIAS"
+		defVal    = 256
+		maxVal    = 65536
+		workers   = 16
+	)
+	t.Setenv(canonical, "")
+	t.Setenv(alias, "bad-value")
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			<-start
+			if got := PositiveIntWithAlias(canonical, alias, defVal, maxVal); got != defVal {
+				t.Errorf("got %d, want %d", got, defVal)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	out := buf.String()
+	if got := strings.Count(out, "deprecated environment variable set"); got != 1 {
+		t.Fatalf("concurrent deprecation warning count = %d, want 1 (output: %q)", got, out)
+	}
+	if got := strings.Count(out, "invalid environment variable value"); got != 1 {
+		t.Fatalf("concurrent invalid warning count = %d, want 1 (output: %q)", got, out)
+	}
 }
