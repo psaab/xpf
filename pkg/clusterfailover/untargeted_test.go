@@ -99,6 +99,7 @@ func TestUntargetedTransferRefusal18559(t *testing.T) {
 		"peer rejected failover request for redundancy group 1: failover already in progress for redundancy group 1, please wait",
 		"peer failed failover commit for redundancy group 1: failover already in progress for redundancy group 1, please wait",
 		"failover request for redundancy group 1 aborted: failover already in progress for redundancy group 1, please wait",
+		"failover commit for redundancy group 1 aborted: failover already in progress for redundancy group 1, please wait",
 	} {
 		ipLocal := clusterfailover.UntargetedTransferRefusal(1, 1, clusterfailover.ClassifyRefusal("FailedPrecondition", relayed), relayed)
 		if !strings.Contains(ipLocal, "already running on node 0 (this node).") || strings.Contains(ipLocal, "already running on node 1") {

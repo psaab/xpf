@@ -1833,9 +1833,10 @@ run_reply_notes() {
 		# The Aborted reply quotes the peer's "(transfer committed)": not a transfer.
 		ha_planned_reply_note 2 "error: rpc error: code = Aborted desc = ownership of redundancy group 2 changed during the request (a newer move or an automatic election): this node is primary again at a newer ownership epoch, so the group did not move and no local resign ran; node 1 had replied: Manual failover completed for redundancy group 2 (transfer committed). Check \`show chassis cluster status\` before retrying"
 		# clusterfailover.UntargetedNoLongerPrimaryMessage, both owner shapes:
-		# the transfer did not run, so it is a fallback (H1 VOIDs).
+		# peer-owned (OK) and ownerless (codes.Unknown since #19033). In both
+		# cases the transfer did not run, so both count as fallbacks (H1 VOIDs).
 		ha_planned_reply_note 2 "Redundancy group 2 is no longer primary on this node (now secondary); node 1 reports it primary. Nothing to resign: the group already left this node during the request"
-		ha_planned_reply_note 1 "Redundancy group 1 is no longer primary on this node (now secondary); no node reports it primary yet (an election is in progress). Nothing to resign: the group already left this node during the request"
+		ha_planned_reply_note 1 "error: rpc error: code = Unknown desc = Redundancy group 1 is no longer primary on this node (now secondary); no node reports it primary yet (an election is in progress). Nothing to resign: the group already left this node during the request. Check \`show chassis cluster status\` before retrying"
 		echo "t=$PLANNED_REPLY_TRANSFER f=$PLANNED_REPLY_FALLBACK g=$PLANNED_REPLY_TRIGGERED o=$PLANNED_REPLY_OTHER"
 	)
 }
