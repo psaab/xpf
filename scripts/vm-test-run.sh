@@ -12,6 +12,9 @@
 #   With several arguments after --, they are a command and its words, quoted
 #   one by one. A single argument is run as a shell command string, so
 #   'XPF_REQUIRE_NETNS=1 make test-target-services-lib' works as written.
+#   Ad-hoc full-package `go test` commands (e.g. ./pkg/dataplane/userspace,
+#   ./pkg/daemon, ./pkg/config) inherit Go's 10m default unless an explicit
+#   `-timeout` (matching Makefile's GOTEST_TIMEOUT=60m) is passed (#19099).
 #
 #   --runner   test-runner instance (default: $XPF_TEST_RUNNER, else
 #              udp:xpf-testrunner). The provisioned runners are

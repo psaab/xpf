@@ -155,20 +155,20 @@ func buildTypedDataplaneEventV4Payload(
 	return buf
 }
 
+// writeFrame writes a framed header+payload in a single Write call, matching
+// production EventStream.writeFrame. Splitting header and payload across two
+// writes races EventStream.readLoop on session-sync gaps (#19099): readLoop
+// detects the gap from the 16-byte header and closes the connection without
+// draining the payload, so under CPU load a preempted second Write fails with
+// EPIPE (write: broken pipe).
 func writeFrame(w io.Writer, typ uint8, seq uint64, payload []byte) error {
-	var hdr [EventFrameHeaderSize]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(payload)))
-	hdr[4] = typ
-	binary.LittleEndian.PutUint64(hdr[8:16], seq)
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
-	}
-	return nil
+	buf := make([]byte, EventFrameHeaderSize+len(payload))
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(payload)))
+	buf[4] = typ
+	binary.LittleEndian.PutUint64(buf[8:16], seq)
+	copy(buf[EventFrameHeaderSize:], payload)
+	_, err := w.Write(buf)
+	return err
 }
 
 func readFrame(r io.Reader) (typ uint8, seq uint64, payload []byte, err error) {
@@ -2429,25 +2429,30 @@ func TestEventStreamSessionGapTriggersResyncWithholdsAck(t *testing.T) {
 
 	es := NewEventStream(sockPath)
 	es.SetOnEvent(func(uint8, uint64, SessionDeltaInfo) bool { return true })
-	var resyncCalled atomic.Bool
+	resyncCalled := make(chan struct{}, 1)
 	es.SetOnFullResync(func() bool {
-		resyncCalled.Store(true)
+		select {
+		case resyncCalled <- struct{}{}:
+		default:
+		}
 		return true
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	es.Start(ctx)
+	if err := es.Start(ctx); err != nil {
+		t.Fatalf("start event stream: %v", err)
+	}
 	defer es.Close()
 
-	time.Sleep(50 * time.Millisecond)
 	conn, err := net.Dial("unix", sockPath)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer conn.Close()
 
-	dl := time.Now().Add(2 * time.Second)
+	const waitBudget = 10 * time.Second
+	dl := time.Now().Add(waitBudget)
 	for !es.IsConnected() {
 		if time.Now().After(dl) {
 			t.Fatal("not connected")
@@ -2463,12 +2468,12 @@ func TestEventStreamSessionGapTriggersResyncWithholdsAck(t *testing.T) {
 		[6]byte{}, [6]byte{}, [4]byte{},
 	)
 
-	// Send the first contiguous frame and wait for it to be applied + acked so
+	// Send the first contiguous frame and wait for it to be applied so
 	// the ACK watermark is established at seq 1.
 	if err := writeFrame(conn, EventTypeSessionOpen, 1, payload); err != nil {
 		t.Fatalf("write seq 1: %v", err)
 	}
-	dl = time.Now().Add(2 * time.Second)
+	dl = time.Now().Add(waitBudget)
 	for es.lastAppliedSeq.Load() != 1 {
 		if time.Now().After(dl) {
 			t.Fatalf("seq 1 not applied; lastApplied=%d", es.lastAppliedSeq.Load())
@@ -2481,10 +2486,18 @@ func TestEventStreamSessionGapTriggersResyncWithholdsAck(t *testing.T) {
 		t.Fatalf("write seq 5: %v", err)
 	}
 
-	dl = time.Now().Add(2 * time.Second)
-	for !resyncCalled.Load() {
+	select {
+	case <-resyncCalled:
+	case <-time.After(waitBudget):
+		t.Fatal("onFullResync not called on session-sync gap")
+	}
+
+	// Wait for the gap handler's readLoop return and acceptLoop teardown so
+	// ackLoop has exited before inspecting final watermarks.
+	dl = time.Now().Add(waitBudget)
+	for es.IsConnected() {
 		if time.Now().After(dl) {
-			t.Fatal("onFullResync not called on session-sync gap")
+			t.Fatal("stream still connected after session-sync gap")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -2499,6 +2512,44 @@ func TestEventStreamSessionGapTriggersResyncWithholdsAck(t *testing.T) {
 	}
 	if acked := es.lastAckSeq.Load(); acked > 1 {
 		t.Fatalf("ACK advanced past hole: lastAckSeq=%d, want <=1", acked)
+	}
+}
+
+type writeCountRecorder19099 struct {
+	writes int
+	buf    bytes.Buffer
+}
+
+func (r *writeCountRecorder19099) Write(p []byte) (int, error) {
+	r.writes++
+	return r.buf.Write(p)
+}
+
+// TestWriteFrameSingleWrite19099 pins that test frame writers emit header and
+// payload in one Write call (#19099). A split header/payload write races
+// readLoop's header-only gap disconnect and causes spurious EPIPE under load.
+func TestWriteFrameSingleWrite19099(t *testing.T) {
+	payload := []byte{1, 2, 3, 4, 5, 6}
+	var rec writeCountRecorder19099
+	if err := writeFrame(&rec, EventTypeSessionOpen, 5, payload); err != nil {
+		t.Fatalf("writeFrame: %v", err)
+	}
+	if rec.writes != 1 {
+		t.Fatalf("writeFrame Write calls = %d, want 1", rec.writes)
+	}
+	if got, want := rec.buf.Len(), EventFrameHeaderSize+len(payload); got != want {
+		t.Fatalf("writeFrame bytes = %d, want %d", got, want)
+	}
+
+	var over writeCountRecorder19099
+	if err := writeOversizedFrameHeader(&over, EventTypeSessionOpen, 10, 2000, payload); err != nil {
+		t.Fatalf("writeOversizedFrameHeader: %v", err)
+	}
+	if over.writes != 1 {
+		t.Fatalf("writeOversizedFrameHeader Write calls = %d, want 1", over.writes)
+	}
+	if got, want := over.buf.Len(), EventFrameHeaderSize+len(payload); got != want {
+		t.Fatalf("writeOversizedFrameHeader bytes = %d, want %d", got, want)
 	}
 }
 

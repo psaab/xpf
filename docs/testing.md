@@ -66,7 +66,17 @@ scripts/vm-test-run.sh -- make test
 scripts/vm-test-run.sh --runner tcp:xpf-testrunner --name my-lane -- \
     cargo test --release --manifest-path userspace-dp/Cargo.toml 18748
 scripts/vm-test-run.sh --root -- make vm-test-root
+scripts/vm-test-run.sh -- scripts/testguard-run.sh go test -timeout 60m -count=1 ./pkg/dataplane/...
 ```
+
+Note on `-timeout` for ad-hoc Go runs (#18778, #19099): `make test-go` and
+`make test-race-dp` pass `-timeout $(GOTEST_TIMEOUT)` (`60m`), whereas bare
+`vm-test-run.sh -- scripts/testguard-run.sh go test ...` inherits Go's 10m
+default. Under runner load, large packages (`pkg/daemon`, `pkg/config`,
+`pkg/dataplane/userspace`) can exceed 10m and abort mid-package with
+`panic: test timed out after 10m0s`. Always pass an explicit `-timeout` (e.g.
+`-timeout 20m` or `-timeout 60m`) on ad-hoc full-package runner invocations, or
+use `make test-go`.
 
 The script syncs tracked and untracked-but-not-ignored files (uncommitted
 edits included) into `/work/<lane>/src`, then runs the command there. Cargo
@@ -934,10 +944,15 @@ last without creating it; a `TMPDIR` or `GOCACHE` spelled through
 VM-proof run; and on a non-VM the selftest refuses before touching anything.
 
 Because those cells now run, `pkg/daemon` under testguard takes longer: about
-4 more minutes, measured at 691 s at runner load 4-8. That is above go test's
-10-minute default `-timeout`, which aborts the package mid-run like a panic.
-The make legs pass `GOTEST_TIMEOUT` (60m, #18778). A hand-run
-`testguard-run.sh go test ./pkg/daemon/` needs an explicit `-timeout` too.
+4 more minutes, measured at 691 s at runner load 4-8. `pkg/dataplane/userspace`
+can also cross 600 s on a loaded runner (in #19099, heavy parallel cells such
+as `TestOwnerRGExportStreamsSixteenWorkerWindow16515` at 400 s and
+`TestStatusStalledHelperIsSilence18293` at 144 s pushed full-package runs past
+10 minutes). Both exceed go test's 10-minute default `-timeout`, which aborts
+the package mid-run like a panic. The make legs pass `GOTEST_TIMEOUT` (60m,
+#18778). Any hand-run `testguard-run.sh go test` of a full package (such as
+`./pkg/daemon/`, `./pkg/config/`, or `./pkg/dataplane/userspace`) needs an
+explicit `-timeout` (e.g. `-timeout 20m` or `-timeout 60m`) too.
 
 ### The go-skip census, and the thing it found
 

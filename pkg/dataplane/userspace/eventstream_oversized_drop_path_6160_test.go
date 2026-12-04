@@ -43,19 +43,13 @@ func waitForDisconnected(t *testing.T, es *EventStream) {
 //     but the drain hits EOF early and errors, falling through to the SAME drop
 //     tail.
 func writeOversizedFrameHeader(w io.Writer, typ uint8, seq uint64, declaredLen uint32, actual []byte) error {
-	var hdr [EventFrameHeaderSize]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], declaredLen)
-	hdr[4] = typ
-	binary.LittleEndian.PutUint64(hdr[8:16], seq)
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(actual) > 0 {
-		if _, err := w.Write(actual); err != nil {
-			return err
-		}
-	}
-	return nil
+	buf := make([]byte, EventFrameHeaderSize+len(actual))
+	binary.LittleEndian.PutUint32(buf[0:4], declaredLen)
+	buf[4] = typ
+	binary.LittleEndian.PutUint64(buf[8:16], seq)
+	copy(buf[EventFrameHeaderSize:], actual)
+	_, err := w.Write(buf)
+	return err
 }
 
 // readAckThenDrop reads frames from the CLIENT (helper) side of the event socket
