@@ -6,21 +6,6 @@ import (
 	"testing"
 )
 
-// compileRouteFilterCmd parses a single flat-set route-filter command into a
-// tree (per the project's flat-set testing rule: ParseSetCommand + SetPath).
-func compileRouteFilterCmd(t *testing.T, cmd string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	path, err := ParseSetCommand(cmd)
-	if err != nil {
-		t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-	}
-	if err := tree.SetPath(path); err != nil {
-		t.Fatalf("SetPath: %v", err)
-	}
-	return tree
-}
-
 // TestRouteFilterPrefixLengthRangeCompile verifies the #2525 compiler change:
 // "prefix-length-range /low-/high" captures the two bounds into
 // RouteFilter.RangeLow/RangeHigh (they stayed 0 before the fix — the range was
@@ -37,7 +22,7 @@ func TestRouteFilterPrefixLengthRangeCompile(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := compileRouteFilterCmd(t, tc.cmd)
+			tree := parseSetCommands(t, tc.cmd)
 			cfg, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("compile: %v", err)
@@ -87,7 +72,7 @@ func TestRouteFilterPrefixLengthRangeBrace(t *testing.T) {
 // actionable error. Fail-on-revert: drop the validateRouteFilterMatchTypesStrict
 // call (or its through arm) and CompileConfig succeeds — this test fails.
 func TestRouteFilterThroughRejectedAtCommit(t *testing.T) {
-	tree := compileRouteFilterCmd(t,
+	tree := parseSetCommands(t,
 		"set policy-options policy-statement p term t1 from route-filter 10.0.0.0/8 through 10.1.0.0/16")
 	_, err := CompileConfig(tree)
 	if err == nil {
@@ -102,7 +87,7 @@ func TestRouteFilterThroughRejectedAtCommit(t *testing.T) {
 // the lenient compile (load / peer-sync) accepts a stored `through` and records
 // a warning instead of failing, so an already-persisted config still boots.
 func TestRouteFilterThroughLenientWarn(t *testing.T) {
-	tree := compileRouteFilterCmd(t,
+	tree := parseSetCommands(t,
 		"set policy-options policy-statement p term t1 from route-filter 10.0.0.0/8 through 10.1.0.0/16")
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
@@ -167,7 +152,7 @@ func TestRouteFilterPrefixLengthRangeValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := compileRouteFilterCmd(t, tc.cmd)
+			tree := parseSetCommands(t, tc.cmd)
 			_, err := CompileConfig(tree)
 			if tc.wantError {
 				if err == nil {
@@ -193,7 +178,7 @@ func TestRouteFilterMatchTypesStrictUnaffected(t *testing.T) {
 		"set policy-options policy-statement p term t1 from route-filter 10.0.0.0/8 upto /24",
 	}
 	for _, cmd := range cmds {
-		tree := compileRouteFilterCmd(t, cmd)
+		tree := parseSetCommands(t, cmd)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Errorf("compile of %q must succeed: %v", cmd, err)
 		}

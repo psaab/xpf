@@ -56,37 +56,37 @@ func TestScopedRenderMatrixContextGatedSecrets17277(t *testing.T) {
 		skipInheritance bool     // true for `groups` template path stripped by expandForInheritance
 	}
 
-	snmpBase := buildRedactTree(t, []string{
-		"set snmp community " + leakSNMP + " authorization read-only",
-		"set snmp community " + leakSNMP2 + " authorization read-only",
+	snmpBase := parseSetCommands(t,
+		"set snmp community "+leakSNMP+" authorization read-only",
+		"set snmp community "+leakSNMP2+" authorization read-only",
 		"set system host-name fw-17277",
-	})
+	)
 	snmpChanged := snmpBase.Clone()
 	if err := snmpChanged.SetPath([]string{"snmp", "community", leakSNMP, "authorization", "read-write"}); err != nil {
 		t.Fatalf("SetPath snmp: %v", err)
 	}
 
-	ospfBase := buildRedactTree(t, []string{
-		"set protocols ospf area 0.0.0.0 interface ge-0-0-1 authentication md5 1 key " + leakOSPF,
-	})
-	ospfChanged := buildRedactTree(t, []string{
-		"set protocols ospf area 0.0.0.0 interface ge-0-0-1 authentication md5 1 key " + leakOSPFNew,
-	})
+	ospfBase := parseSetCommands(t,
+		"set protocols ospf area 0.0.0.0 interface ge-0-0-1 authentication md5 1 key "+leakOSPF,
+	)
+	ospfChanged := parseSetCommands(t,
+		"set protocols ospf area 0.0.0.0 interface ge-0-0-1 authentication md5 1 key "+leakOSPFNew,
+	)
 
-	archiveBase := buildRedactTree(t, []string{
-		`set system archival configuration archive-sites "scp://user:` + leakArchiveU + `@host/dir" password "` + leakArchivePW + `"`,
+	archiveBase := parseSetCommands(t,
+		`set system archival configuration archive-sites "scp://user:`+leakArchiveU+`@host/dir" password "`+leakArchivePW+`"`,
 		"set system archival configuration transfer-on-commit",
-	})
+	)
 	archiveChanged := archiveBase.Clone()
 	if err := archiveChanged.SetPath([]string{"system", "archival", "configuration", "transfer-interval", "60"}); err != nil {
 		t.Fatalf("SetPath archive: %v", err)
 	}
 
-	ddnsBase := buildRedactTree(t, []string{
+	ddnsBase := parseSetCommands(t,
 		"set system services dynamic-dns provider dy backend dyndns2",
-		`set system services dynamic-dns provider dy server "https://user:` + leakDDNSU + `@ddns.example/nic/update"`,
-		"set system services dynamic-dns provider dy password " + leakDDNSPW,
-	})
+		`set system services dynamic-dns provider dy server "https://user:`+leakDDNSU+`@ddns.example/nic/update"`,
+		"set system services dynamic-dns provider dy password "+leakDDNSPW,
+	)
 	ddnsChanged := ddnsBase.Clone()
 	if err := ddnsChanged.SetPath([]string{"system", "services", "dynamic-dns", "provider", "dy", "backend", "noip"}); err != nil {
 		t.Fatalf("SetPath ddns: %v", err)
@@ -478,10 +478,10 @@ security {
 	}
 
 	// Whole-tree redacted scoped calls with nil path must match RedactedClone().Format*().
-	withSecret := buildRedactTree(t, []string{
+	withSecret := parseSetCommands(t,
 		"set snmp community TOP-SECRET-17277 authorization read-only",
 		"set system host-name fw-whole",
-	})
+	)
 	cloned := withSecret.RedactedClone()
 	if got, want := withSecret.FormatPathRedacted(nil), cloned.Format(); got != want {
 		t.Errorf("FormatPathRedacted(nil) != RedactedClone().Format():\ngot:\n%s\nwant:\n%s", got, want)
@@ -568,10 +568,10 @@ func TestScopedRenderEdgeCases17277(t *testing.T) {
 	})
 
 	t.Run("missing_and_partial_paths", func(t *testing.T) {
-		tree := buildRedactTree(t, []string{
+		tree := parseSetCommands(t,
 			"set snmp community SECRET-17277 authorization read-only",
 			"set system host-name fw-1",
-		})
+		)
 		for _, miss := range [][]string{
 			{"nonexistent"},
 			{"snmp", "community", "wrong"},
@@ -618,9 +618,9 @@ func TestScopedRenderEdgeCases17277(t *testing.T) {
 
 	t.Run("one_sided_compare_added_and_deleted_secret", func(t *testing.T) {
 		empty := &ConfigTree{}
-		withSecret := buildRedactTree(t, []string{
+		withSecret := parseSetCommands(t,
 			"set snmp community ONE-SIDED-17277 authorization read-only",
-		})
+		)
 		path := []string{"snmp", "community", "ONE-SIDED-17277"}
 
 		added := FormatCompareRedactedAtPath(empty, withSecret, path)
@@ -656,36 +656,36 @@ func TestScopedRenderSingleKeyDescentNoLeak17277(t *testing.T) {
 		leakArchivePWNew = "LEAK-ARCHIVE-DEEP-PW-NEW-17277"
 	)
 
-	apiUserOld := buildRedactTree(t, []string{
-		"set system services web-management api-auth user alice password " + leakUserAlice,
-		"set system services web-management api-auth user bob password " + leakUserBob,
-	})
-	apiUserNew := buildRedactTree(t, []string{
-		"set system services web-management api-auth user alice password " + leakUserAliceNew,
-		"set system services web-management api-auth user bob password " + leakUserBob,
-	})
+	apiUserOld := parseSetCommands(t,
+		"set system services web-management api-auth user alice password "+leakUserAlice,
+		"set system services web-management api-auth user bob password "+leakUserBob,
+	)
+	apiUserNew := parseSetCommands(t,
+		"set system services web-management api-auth user alice password "+leakUserAliceNew,
+		"set system services web-management api-auth user bob password "+leakUserBob,
+	)
 
-	apiKeyOld := buildRedactTree(t, []string{
-		"set system services web-management api-auth key k1 secret " + leakAPIKey,
-	})
-	apiKeyNew := buildRedactTree(t, []string{
-		"set system services web-management api-auth key k1 secret " + leakAPIKeyNew,
-	})
+	apiKeyOld := parseSetCommands(t,
+		"set system services web-management api-auth key k1 secret "+leakAPIKey,
+	)
+	apiKeyNew := parseSetCommands(t,
+		"set system services web-management api-auth key k1 secret "+leakAPIKeyNew,
+	)
 
-	ddnsOld := buildRedactTree(t, []string{
-		"set system services dynamic-dns provider dy password " + leakDDNSPW,
-	})
-	ddnsNew := buildRedactTree(t, []string{
-		"set system services dynamic-dns provider dy password " + leakDDNSPWNew,
-	})
+	ddnsOld := parseSetCommands(t,
+		"set system services dynamic-dns provider dy password "+leakDDNSPW,
+	)
+	ddnsNew := parseSetCommands(t,
+		"set system services dynamic-dns provider dy password "+leakDDNSPWNew,
+	)
 
 	archiveSiteURL := "scp://user:" + leakArchiveURL + "@host/dir"
-	archiveFlatOld := buildRedactTree(t, []string{
-		`set system archival configuration archive-sites "` + archiveSiteURL + `" password "` + leakArchivePW + `"`,
-	})
-	archiveFlatNew := buildRedactTree(t, []string{
-		`set system archival configuration archive-sites "` + archiveSiteURL + `" password "` + leakArchivePWNew + `"`,
-	})
+	archiveFlatOld := parseSetCommands(t,
+		`set system archival configuration archive-sites "`+archiveSiteURL+`" password "`+leakArchivePW+`"`,
+	)
+	archiveFlatNew := parseSetCommands(t,
+		`set system archival configuration archive-sites "`+archiveSiteURL+`" password "`+leakArchivePWNew+`"`,
+	)
 	archiveHierOld := parseHierText(t, `system {
     archival {
         configuration {

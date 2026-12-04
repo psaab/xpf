@@ -24,21 +24,6 @@ import (
 // carried from the lexer's tokInBracket), never the regex text: the mangled
 // form is byte-identical to a legitimately-authored bare `0-9 +`.
 
-// buildFlat9881 builds a tree through the production flat-set pair — the same
-// parser+setter Store.SetFromInputAs uses for every operator `set`.
-func buildFlat9881(t *testing.T, line string) *ConfigTree {
-	t.Helper()
-	path, quoted, grouped, err := ParseSetCommandGrouped(line)
-	if err != nil {
-		t.Fatalf("parse %q: %v", line, err)
-	}
-	tree := &ConfigTree{}
-	if err := tree.SetPathQuotedGrouped(path, quoted, grouped); err != nil {
-		t.Fatalf("set %q: %v", line, err)
-	}
-	return tree
-}
-
 // Hierarchical trees are built via parseHierText (#16139 kit).
 
 // strictRejects9881 asserts the strict commit path rejects with a diagnostic
@@ -65,7 +50,7 @@ func strictRejects9881(t *testing.T, label, aspath string, tree *ConfigTree) {
 // FAIL-ON-REVERT: deleting the RegexUnquotedBracket branch from the strict
 // gate makes every leg return nil and reds.
 func TestLeadingBracketUnquotedRejectedStrict_9881(t *testing.T) {
-	flat := func(line string) *ConfigTree { return buildFlat9881(t, line) }
+	flat := func(line string) *ConfigTree { return parseSetCommands(t, line) }
 	hier := func(src string) *ConfigTree { return parseHierText(t, src) }
 	for _, tc := range []struct {
 		name  string
@@ -124,7 +109,7 @@ func TestLeadingBracketQuotedCommits_9881(t *testing.T) {
 		build func() *ConfigTree
 	}{
 		{"set flat", func() *ConfigTree {
-			return buildFlat9881(t, `set policy-options as-path AP1 "[123-125]"`)
+			return parseSetCommands(t, `set policy-options as-path AP1 "[123-125]"`)
 		}},
 		{"hierarchical", func() *ConfigTree {
 			return parseHierText(t, `policy-options { as-path AP1 "[123-125]"; }`)
@@ -182,7 +167,7 @@ func TestMidTokenAndMultitokenUnaffected_9881(t *testing.T) {
 			name string
 			tree *ConfigTree
 		}{
-			{"set flat", buildFlat9881(t, tc.line)},
+			{"set flat", parseSetCommands(t, tc.line)},
 			{"hierarchical", parseHierText(t, tc.hier)},
 		} {
 			cfg, err := CompileConfig(built.tree)
@@ -206,7 +191,7 @@ func TestQuotedInsideBracketsAccepted_9881(t *testing.T) {
 		build func() *ConfigTree
 	}{
 		{"set flat", func() *ConfigTree {
-			return buildFlat9881(t, `set policy-options as-path AP1 [ "[123-125]" ]`)
+			return parseSetCommands(t, `set policy-options as-path AP1 [ "[123-125]" ]`)
 		}},
 		{"hierarchical", func() *ConfigTree {
 			return parseHierText(t, `policy-options { as-path AP1 [ "[123-125]" ]; }`)
@@ -452,7 +437,7 @@ func TestMemberDeleteKeepsBracketLockstep_9881(t *testing.T) {
 // must not take the group with it (#9799 doctrine).
 func TestBracketGroupWholeDelete_9881(t *testing.T) {
 	build := func() *ConfigTree {
-		return buildFlat9881(t, `set security zones security-zone [ trust dmz ] `+
+		return parseSetCommands(t, `set security zones security-zone [ trust dmz ] `+
 			`host-inbound-traffic system-services ssh`)
 	}
 	del := func(tree *ConfigTree, line string) error {
@@ -491,7 +476,7 @@ func TestBracketGroupWholeDelete_9881(t *testing.T) {
 // would render the copy bare and let replay split a surplus member into the
 // body (the #6668 defect).
 func TestWideContainerCopyPreservesGrouping_9881(t *testing.T) {
-	tree := buildFlat9881(t, `set security zones security-zone [ trust dmz ] `+
+	tree := parseSetCommands(t, `set security zones security-zone [ trust dmz ] `+
 		`host-inbound-traffic system-services ssh`)
 	src := []string{"security", "zones", "security-zone", "trust", "dmz"}
 	dst := []string{"security", "zones", "security-zone", "za", "zb"}
@@ -519,7 +504,7 @@ func TestWideContainerCopyPreservesGrouping_9881(t *testing.T) {
 // in-place re-key keeps the grouping for the same reason — same shape,
 // same key count, still one authored group.
 func TestWideContainerRenamePreservesGrouping_9881(t *testing.T) {
-	tree := buildFlat9881(t, `set security zones security-zone [ trust dmz ] `+
+	tree := parseSetCommands(t, `set security zones security-zone [ trust dmz ] `+
 		`host-inbound-traffic system-services ssh`)
 	if err := tree.RenamePath(
 		[]string{"security", "zones", "security-zone", "trust", "dmz"},
@@ -575,7 +560,7 @@ func assertWideGroupRoundTrips9881(t *testing.T, tree *ConfigTree, za, zb string
 // own identity is a no-op and must not launder the bracket bit — otherwise
 // `rename` becomes a strict-gate bypass (rename AP1 to AP1, commit clean).
 func TestSamePathRenamePreservesBracketProvenance_9881(t *testing.T) {
-	tree := buildFlat9881(t, `set policy-options as-path AP1 [0-9]+`)
+	tree := parseSetCommands(t, `set policy-options as-path AP1 [0-9]+`)
 	p := []string{"policy-options", "as-path", "AP1", "0-9", "+"}
 	if err := tree.RenamePath(p, p); err != nil {
 		t.Fatalf("same-path rename: %v", err)
@@ -697,7 +682,7 @@ func TestTokenlessBracketsRejectAtCommit_9881(t *testing.T) {
 			`policy-options { as-path AP1 ]foo; }`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			strictRejects9881(t, tc.name+" flat", "AP1", buildFlat9881(t, tc.flat))
+			strictRejects9881(t, tc.name+" flat", "AP1", parseSetCommands(t, tc.flat))
 			strictRejects9881(t, tc.name+" hier", "AP1", parseHierText(t, tc.hier))
 		})
 	}

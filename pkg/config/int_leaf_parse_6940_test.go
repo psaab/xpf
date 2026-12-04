@@ -45,19 +45,6 @@ var bareLeaves6940 = []leafProbe6940{
 	{"ntp threshold", "set system ntp threshold", "128", "banana"},
 }
 
-func buildTree6940(t *testing.T, cmd string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	p, err := ParseSetCommand(cmd)
-	if err != nil {
-		t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-	}
-	if err := tree.SetPath(p); err != nil {
-		t.Fatalf("SetPath(%q): %v", cmd, err)
-	}
-	return tree
-}
-
 // TestBareIntegerLeavesRejectMalformedAtCommit_6940 is the strict half, paired
 // on the same path so only the VALUE differs.
 func TestBareIntegerLeavesRejectMalformedAtCommit_6940(t *testing.T) {
@@ -67,12 +54,12 @@ func TestBareIntegerLeavesRejectMalformedAtCommit_6940(t *testing.T) {
 			// cannot be told apart from a path the schema walk never reached —
 			// which is exactly how a probe of mine read `ring-entries` as
 			// protected when the control value itself was invalid.
-			if err := SchemaValidate(buildTree6940(t, tc.path+" "+tc.okValue)); err != nil {
+			if err := SchemaValidate(parseSetCommands(t, tc.path+" "+tc.okValue)); err != nil {
 				t.Fatalf("PATH CONTROL FAILED: the VALID value %q was rejected (%v). "+
 					"A rejection of the malformed value below would prove nothing.",
 					tc.okValue, err)
 			}
-			err := SchemaValidate(buildTree6940(t, tc.path+" "+tc.badValue))
+			err := SchemaValidate(parseSetCommands(t, tc.path+" "+tc.badValue))
 			if err == nil {
 				t.Fatalf("`%s %s` was ACCEPTED at commit-check. `strconv.Atoi` "+
 					"discards its error, so this compiles to 0 — and for this leaf "+
@@ -105,7 +92,7 @@ func TestMalformedIntegerLeafWarnsOnTheLenientPath_6940(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(buildTree6940(t, tc.cmd))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.cmd))
 			if err != nil {
 				t.Fatalf("the tolerant path must NOT reject: a persisted config would "+
 					"fail to boot and an HA sync would fail (#1960): %v", err)

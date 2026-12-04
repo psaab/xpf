@@ -40,11 +40,6 @@ func compileSystem13532Roots(t *testing.T, blocks ...string) *Config {
 	return cfg
 }
 
-func compileSystem13532Set(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	return compileSetStrict(t, lines...)
-}
-
 // carrying a `syslog` block must keep BOTH blocks' destinations.
 func TestSystemRepeatedSyslogBlocks13532(t *testing.T) {
 	cfg := compileSystem13532Roots(t,
@@ -104,7 +99,7 @@ func TestSystemRepeatedSyslogChildren13532(t *testing.T) {
 // TestSystemFlatServices13532: flat-set `system services ssh` must
 // populate System.Services exactly like the braced spelling.
 func TestSystemFlatServices13532(t *testing.T) {
-	cfg := compileSystem13532Set(t,
+	cfg := compileSetStrict(t,
 		"set system services ssh root-login allow",
 		"set system services ssh protocol-version v2",
 	)
@@ -144,7 +139,7 @@ func TestSystemPackedServicesAndSNMP13532(t *testing.T) {
 // TestSystemFlatSNMP13532: flat-set `system snmp` must populate
 // System.SNMP exactly like the braced spelling.
 func TestSystemFlatSNMP13532(t *testing.T) {
-	cfg := compileSystem13532Set(t,
+	cfg := compileSetStrict(t,
 		`set system snmp location lab`,
 		`set system snmp contact "ops@example.com"`,
 		`set system snmp community public authorization read-only`,

@@ -21,25 +21,8 @@ import (
 // password" and "privacy without authentication" are both false when the
 // privacy protocol was DISCARDED before the gate ran. A gate downstream of a
 // dropping compiler is blind to precisely what it drops.
-func compileOneLine9155R02(t *testing.T, line string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	path, err := ParseSetCommand(line)
-	if err != nil {
-		t.Fatalf("ParseSetCommand: %v", err)
-	}
-	if err := tree.SetPath(path); err != nil {
-		t.Fatalf("SetPath: %v", err)
-	}
-	cfg, cerr := CompileConfig(tree)
-	if cerr != nil {
-		t.Fatalf("committed with an error: %v", cerr)
-	}
-	return cfg
-}
-
 func TestOneLineAuthPrivKeepsBothCredentials9155R02(t *testing.T) {
-	cfg := compileOneLine9155R02(t,
+	cfg := compileSetStrict(t,
 		`set snmp v3 usm local-engine user alice authentication-sha256 `+
 			`authentication-password Auth12345 privacy-aes128 privacy-password Priv12345`)
 	u := cfg.System.SNMP.V3Users["alice"]
@@ -87,7 +70,7 @@ func TestBracedAuthPrivStillCompiles9155R02(t *testing.T) {
 // NARROWNESS: a one-line AUTH-ONLY user must stay authNoPriv. The hoist must
 // lift a genuinely-authored privacy stanza, not invent one.
 func TestOneLineAuthOnlyStaysAuthNoPriv9155R02(t *testing.T) {
-	cfg := compileOneLine9155R02(t,
+	cfg := compileSetStrict(t,
 		`set snmp v3 usm local-engine user bob authentication-sha256 authentication-password Auth12345`)
 	u := cfg.System.SNMP.V3Users["bob"]
 	if u == nil {

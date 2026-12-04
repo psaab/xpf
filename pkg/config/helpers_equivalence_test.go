@@ -99,7 +99,7 @@ const kitChildMode16139 = "XPF_KIT_CHILD_16139"
 // that succeeds means the helper accepted input it must reject (guard
 // dropped or channel flattened); a child that fails without wantSubstr
 // means it failed for the wrong reason.
-func runKitChild16139(t *testing.T, testName, mode, wantSubstr string) {
+func runKitChild16139(t *testing.T, testName, mode string, wantSubstrs ...string) {
 	t.Helper()
 	child := exec.Command(os.Args[0], "-test.run=^"+testName+"$", "-test.v")
 	child.Env = append(os.Environ(), kitChildMode16139+"="+mode)
@@ -107,8 +107,10 @@ func runKitChild16139(t *testing.T, testName, mode, wantSubstr string) {
 	if err == nil {
 		t.Fatalf("%s child (mode %q) unexpectedly succeeded; helper accepted input it must reject:\n%s", testName, mode, out)
 	}
-	if !strings.Contains(string(out), wantSubstr) {
-		t.Fatalf("%s child (mode %q) failed without %q in output:\n%s", testName, mode, wantSubstr, out)
+	for _, wantSubstr := range wantSubstrs {
+		if !strings.Contains(string(out), wantSubstr) {
+			t.Fatalf("%s child (mode %q) failed without %q in output:\n%s", testName, mode, wantSubstr, out)
+		}
 	}
 }
 
@@ -349,7 +351,7 @@ func TestKitParseSetCommandsRejectsBadInput17284(t *testing.T) {
 	}
 	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "set-unterminated-quote", "ApplySetLine(")
 	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "set-empty", "ApplySetLine(")
-	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "set-12516-refusal", "ApplySetLine(")
+	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "set-12516-refusal", "ApplySetLine(", "#12516")
 	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "nilmask-unterminated-quote", "ParseSetCommand(")
 }
 

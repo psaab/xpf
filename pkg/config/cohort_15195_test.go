@@ -221,7 +221,7 @@ func TestRenameLegitControl_15195(t *testing.T) {
 // wide node's key prefix while the SOURCE is spelled in full.
 func TestCopyRenameWidePrefixParent_15195(t *testing.T) {
 	build := func() *ConfigTree {
-		return buildFlat9881(t, `set policy-options as-path AP1 [0-9]+`)
+		return parseSetCommands(t, `set policy-options as-path AP1 [0-9]+`)
 	}
 	src := []string{"policy-options", "as-path", "AP1", "0-9", "+"}
 	dst := []string{"policy-options", "as-path", "AP2", "0-9", "+"}

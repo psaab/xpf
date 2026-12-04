@@ -33,11 +33,12 @@ package config
 // parseHierText shape (single string arg, *ConfigTree return, only
 // NewParser(param).Parse() + len(errs) guard + return) were found by
 // scripted census; #16139 migrated that one clone family and deleted
-// every clone. #17284 migrated the set-command clone family (126 pure
+// every clone. #17284 migrated the set-command clone family (131 pure
 // clones of parseSetCommands / compileSetStrict / compileSetLenient across
-// variadic and []string shapes, plus 48 error-discarding SetPath sites)
-// onto this kit and pinned the ratchet in TestNoSetCommandLoaderClones
-// (set_kit_hygiene_17284_test.go). Helpers that wrap text, inject fixtures,
+// variadic, []string, and single-string shapes, plus 48 error-discarding
+// SetPath sites) onto this kit and pinned the ratchet in
+// TestNoSetCommandLoaderClones (set_kit_hygiene_17284_test.go). Helpers
+// that wrap text, inject fixtures,
 // expand groups, mutate warnings, or assert extra premises are NOT clones
 // and are left untouched. Permanent clone-equivalence is pinned by
 // helpers_equivalence_test.go against independent expected fixtures (a

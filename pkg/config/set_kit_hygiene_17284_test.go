@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -16,17 +17,18 @@ import (
 //
 // Prevents two regressions across pkg/config/*_test.go:
 //  1. Non-kit clones of parseSetCommands / compileSetStrict / compileSetLenient
-//     in `package config` test files (variadic or []string, via ParseSetCommand
-//     + SetPath, ParseSetCommandQuoted/Grouped + SetPathQuoted/Grouped, or
-//     ApplySetLine / thin wrappers over parseSetCommands).
+//     in `package config` test files (variadic, []string, or single string; via
+//     ParseSetCommand+SetPath, ParseSetCommandQuoted/Grouped+SetPathQuoted/Grouped,
+//     ApplySetLine, or thin wrappers over the kit helpers).
 //  2. Statement-form or blank-assigned SetPath / SetPathQuoted /
-//     SetPathQuotedGrouped calls that discard the returned error across all
-//     pkg/config/*_test.go files.
+//     SetPathQuotedGrouped / ApplySetLine calls that discard the returned error
+//     across all pkg/config/*_test.go files.
 
 type setKitViolation struct {
 	file   string
 	line   int
 	kind   string
+	name   string
 	detail string
 }
 
@@ -37,35 +39,35 @@ func (v setKitViolation) String() string {
 func scanSetKitHygieneFile(fset *token.FileSet, file *ast.File, filename string) (clones []setKitViolation, drops []setKitViolation) {
 	base := filepath.Base(filename)
 
-	// 1. Bare-statement and blank-assigned SetPath* error drops across ALL
-	//    pkg/config/*_test.go (both package config and package config_test).
+	// 1. Bare-statement and blank-assigned SetPath* / ApplySetLine error drops
+	//    across ALL pkg/config/*_test.go (both package config and package config_test).
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch stmt := n.(type) {
 		case *ast.ExprStmt:
 			if call, ok := stmt.X.(*ast.CallExpr); ok {
-				if method, ok := setPathMethodName(call); ok {
+				if fnName, ok := errorDropCallName(call); ok {
 					pos := fset.Position(call.Pos())
 					drops = append(drops, setKitViolation{
 						file:   base,
 						line:   pos.Line,
-						kind:   "bare-setpath",
-						detail: fmt.Sprintf("statement-form %s(...) discards returned error; use parseSetCommands/ApplySetLine or check the error", method),
+						kind:   "bare-error-drop",
+						name:   fnName,
+						detail: fmt.Sprintf("statement-form %s(...) discards returned error; use parseSetCommands/ApplySetLine or check the error", fnName),
 					})
 				}
 			}
 		case *ast.AssignStmt:
-			if len(stmt.Lhs) == 1 && len(stmt.Rhs) == 1 {
-				if id, ok := stmt.Lhs[0].(*ast.Ident); ok && id.Name == "_" {
-					if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok {
-						if method, ok := setPathMethodName(call); ok {
-							pos := fset.Position(call.Pos())
-							drops = append(drops, setKitViolation{
-								file:   base,
-								line:   pos.Line,
-								kind:   "blank-setpath",
-								detail: fmt.Sprintf("blank-assigned %s(...) discards returned error; check the error or use parseSetCommands", method),
-							})
-						}
+			if allBlankIdents(stmt.Lhs) && len(stmt.Rhs) == 1 {
+				if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok {
+					if fnName, ok := errorDropCallName(call); ok {
+						pos := fset.Position(call.Pos())
+						drops = append(drops, setKitViolation{
+							file:   base,
+							line:   pos.Line,
+							kind:   "blank-error-drop",
+							name:   fnName,
+							detail: fmt.Sprintf("blank-assigned %s(...) discards returned error; check the error or use parseSetCommands", fnName),
+						})
 					}
 				}
 			}
@@ -97,6 +99,7 @@ func scanSetKitHygieneFile(fset *token.FileSet, file *ast.File, filename string)
 				file:   base,
 				line:   pos.Line,
 				kind:   kind,
+				name:   name,
 				detail: fmt.Sprintf("helper %s clones kit %s; delete it and call %s directly", name, kind, kind),
 			})
 		}
@@ -105,16 +108,32 @@ func scanSetKitHygieneFile(fset *token.FileSet, file *ast.File, filename string)
 	return clones, drops
 }
 
-func setPathMethodName(call *ast.CallExpr) (string, bool) {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return "", false
-	}
-	switch sel.Sel.Name {
-	case "SetPath", "SetPathQuoted", "SetPathQuotedGrouped":
-		return sel.Sel.Name, true
+func errorDropCallName(call *ast.CallExpr) (string, bool) {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		if fun.Name == "ApplySetLine" {
+			return "ApplySetLine", true
+		}
+	case *ast.SelectorExpr:
+		switch fun.Sel.Name {
+		case "SetPath", "SetPathQuoted", "SetPathQuotedGrouped", "ApplySetLine":
+			return fun.Sel.Name, true
+		}
 	}
 	return "", false
+}
+
+func allBlankIdents(lhs []ast.Expr) bool {
+	if len(lhs) == 0 {
+		return false
+	}
+	for _, expr := range lhs {
+		id, ok := expr.(*ast.Ident)
+		if !ok || id.Name != "_" {
+			return false
+		}
+	}
+	return true
 }
 
 func isTestingTParam(expr ast.Expr) bool {
@@ -133,8 +152,10 @@ func isTestingTParam(expr ast.Expr) bool {
 	return false
 }
 
-func isStringSeqParam(expr ast.Expr) bool {
+func isStringInputParam(expr ast.Expr) bool {
 	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name == "string"
 	case *ast.Ellipsis:
 		id, ok := t.Elt.(*ast.Ident)
 		return ok && id.Name == "string"
@@ -164,8 +185,8 @@ func ptrIdentName(expr ast.Expr) (string, bool) {
 // parseSetCommands, compileSetStrict, or compileSetLenient.
 //
 // Helpers that inject hardcoded fixture lines, preprocess strings (TrimSpace,
-// Split, Fields, append), call ExpandGroups or SchemaValidate, or return
-// custom tuples/errors are NOT flagged.
+// Split, Fields, append), call ExpandGroups or SchemaValidate, mutate fields
+// (e.g. cfg.Warnings = nil), or return custom tuples/errors are NOT flagged.
 func classifySetKitClone(fn *ast.FuncDecl) (string, bool) {
 	if fn.Type.Params == nil || fn.Type.Results == nil {
 		return "", false
@@ -181,7 +202,7 @@ func classifySetKitClone(fn *ast.FuncDecl) (string, bool) {
 			paramTypes = append(paramTypes, field.Type)
 		}
 	}
-	if len(paramTypes) != 2 || !isTestingTParam(paramTypes[0]) || !isStringSeqParam(paramTypes[1]) {
+	if len(paramTypes) != 2 || !isTestingTParam(paramTypes[0]) || !isStringInputParam(paramTypes[1]) {
 		return "", false
 	}
 	// Flatten result types.
@@ -280,7 +301,7 @@ func classifySetKitClone(fn *ast.FuncDecl) (string, bool) {
 				return false
 			}
 			switch cname {
-			case "Helper", "Fatal", "Fatalf", "Error", "Errorf", "NewConfigTree", "new":
+			case "Helper", "Fatal", "Fatalf", "Error", "Errorf", "NewConfigTree", "new", "len":
 				// allowed boilerplate
 			case "ParseSetCommand", "ParseSetCommandQuoted", "ParseSetCommandGrouped", "ParseSetVerbGroupedClosed":
 				hasParse = true
@@ -291,6 +312,12 @@ func classifySetKitClone(fn *ast.FuncDecl) (string, bool) {
 			case "CompileConfig", "compileTreeStrictKit":
 				hasCompileStrict = true
 			case "CompileConfigLenient", "compileTreeLenientKit":
+				hasCompileLen = true
+			case "compileSetStrict":
+				hasApplyOrKit = true
+				hasCompileStrict = true
+			case "compileSetLenient":
+				hasApplyOrKit = true
 				hasCompileLen = true
 			default:
 				disqualified = true
@@ -356,6 +383,15 @@ func cloneSlice(t *testing.T, cmds []string) *ConfigTree {
 	return tree
 }
 
+func cloneSingle(t *testing.T, cmd string) *ConfigTree {
+	t.Helper()
+	tree := &ConfigTree{}
+	if err := ApplySetLine(tree, cmd); err != nil {
+		t.Fatalf("apply %q: %v", cmd, err)
+	}
+	return tree
+}
+
 func cloneCompileStrict(t *testing.T, cmds []string) *Config {
 	t.Helper()
 	tree := parseSetCommands(t, cmds...)
@@ -364,6 +400,11 @@ func cloneCompileStrict(t *testing.T, cmds []string) *Config {
 		t.Fatalf("compile: %v", err)
 	}
 	return cfg
+}
+
+func cloneCompileStrictWrapper(t *testing.T, cmds ...string) *Config {
+	t.Helper()
+	return compileSetStrict(t, cmds...)
 }
 
 func cloneCompileLenient(t *testing.T, cmds ...string) *Config {
@@ -385,6 +426,11 @@ func cloneCompileLenient(t *testing.T, cmds ...string) *Config {
 	return cfg
 }
 
+func cloneCompileLenientWrapper(t *testing.T, cmds []string) *Config {
+	t.Helper()
+	return compileSetLenient(t, cmds...)
+}
+
 func TestSyntheticDrops(t *testing.T) {
 	tree := &ConfigTree{}
 	p, err := ParseSetCommand("set system host-name fw")
@@ -393,6 +439,9 @@ func TestSyntheticDrops(t *testing.T) {
 	}
 	tree.SetPath(p)
 	_ = tree.SetPath(p)
+	ApplySetLine(tree, "set system host-name fw")
+	_ = ApplySetLine(tree, "set system host-name fw")
+	_, _ = tree.SetPath(p)
 }
 
 // Legitimate non-clones that MUST NOT be flagged:
@@ -400,6 +449,11 @@ func fixtureHelper(t *testing.T, extra ...string) *ConfigTree {
 	t.Helper()
 	cmds := append([]string{"set system host-name fw"}, extra...)
 	return parseSetCommands(t, cmds...)
+}
+
+func prefixSingleHelper(t *testing.T, tail string) *ConfigTree {
+	t.Helper()
+	return parseSetCommands(t, "set system host-name "+tail)
 }
 
 func schemaCheckHelper(t *testing.T, cmds ...string) error {
@@ -429,11 +483,37 @@ func postProcessLenient(t *testing.T, cmds ...string) *Config {
 			t.Fatalf("parse synthetic source: %v", err)
 		}
 		clones, drops := scanSetKitHygieneFile(fset, file, "synthetic_test.go")
-		if len(clones) != 4 {
-			t.Fatalf("positive control clones = %d (%v), want 4", len(clones), clones)
+
+		var gotClones []string
+		for _, v := range clones {
+			gotClones = append(gotClones, v.kind+":"+v.name)
 		}
-		if len(drops) != 2 {
-			t.Fatalf("positive control drops = %d (%v), want 2", len(drops), drops)
+		wantClones := []string{
+			"parseSetCommands:cloneVariadic",
+			"parseSetCommands:cloneSlice",
+			"parseSetCommands:cloneSingle",
+			"compileSetStrict:cloneCompileStrict",
+			"compileSetStrict:cloneCompileStrictWrapper",
+			"compileSetLenient:cloneCompileLenient",
+			"compileSetLenient:cloneCompileLenientWrapper",
+		}
+		if !reflect.DeepEqual(gotClones, wantClones) {
+			t.Fatalf("positive control clones =\n got %q\nwant %q", gotClones, wantClones)
+		}
+
+		var gotDrops []string
+		for _, v := range drops {
+			gotDrops = append(gotDrops, v.kind+":"+v.name)
+		}
+		wantDrops := []string{
+			"bare-error-drop:SetPath",
+			"blank-error-drop:SetPath",
+			"bare-error-drop:ApplySetLine",
+			"blank-error-drop:ApplySetLine",
+			"blank-error-drop:SetPath",
+		}
+		if !reflect.DeepEqual(gotDrops, wantDrops) {
+			t.Fatalf("positive control drops =\n got %q\nwant %q", gotDrops, wantDrops)
 		}
 	})
 
@@ -480,7 +560,7 @@ func postProcessLenient(t *testing.T, cmds ...string) *Config {
 	}
 	if len(allDrops) > 0 {
 		var b strings.Builder
-		fmt.Fprintf(&b, "found %d SetPath error-discarding call(s) in pkg/config/*_test.go:\n", len(allDrops))
+		fmt.Fprintf(&b, "found %d SetPath/ApplySetLine error-discarding call(s) in pkg/config/*_test.go:\n", len(allDrops))
 		for _, v := range allDrops {
 			fmt.Fprintf(&b, "  %s\n", v)
 		}
