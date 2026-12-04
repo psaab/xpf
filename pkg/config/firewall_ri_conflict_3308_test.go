@@ -19,7 +19,7 @@ import (
 // CompileConfig accepts the contradictory term.
 
 func TestFilterRoutingInstanceDiscardConflict_3308(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set routing-instances blue instance-type forwarding",
 		"set firewall family inet filter f term t then routing-instance blue",
 		"set firewall family inet filter f term t then discard",
@@ -44,7 +44,7 @@ func TestFilterRoutingInstanceDiscardConflict_3308(t *testing.T) {
 }
 
 func TestFilterRoutingInstanceRejectConflict_3308(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set routing-instances red instance-type forwarding",
 		"set firewall family inet filter f term t then routing-instance red",
 		"set firewall family inet filter f term t then reject",
@@ -65,7 +65,7 @@ func TestFilterRoutingInstanceRejectConflict_3308(t *testing.T) {
 
 // inet6 must be gated identically (the validator walks both families).
 func TestFilterRoutingInstanceConflictV6_3308(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set routing-instances blue6 instance-type forwarding",
 		"set firewall family inet6 filter f6 term t then routing-instance blue6",
 		"set firewall family inet6 filter f6 term t then discard",
@@ -82,7 +82,7 @@ func TestFilterRoutingInstanceConflictV6_3308(t *testing.T) {
 // A routing-instance term with `then accept` (or no terminal action) is the
 // legitimate filter-based-forwarding case and must compile cleanly.
 func TestFilterRoutingInstanceAcceptAllowed_3308(t *testing.T) {
-	accept := buildFilterTree(t,
+	accept := parseSetCommands(t,
 		"set routing-instances blue instance-type forwarding",
 		"set firewall family inet filter ok term t then routing-instance blue",
 		"set firewall family inet filter ok term t then accept",
@@ -90,7 +90,7 @@ func TestFilterRoutingInstanceAcceptAllowed_3308(t *testing.T) {
 	if _, err := CompileConfig(accept); err != nil {
 		t.Fatalf("routing-instance + accept (valid PBR) must compile: %v", err)
 	}
-	bare := buildFilterTree(t,
+	bare := parseSetCommands(t,
 		"set routing-instances blue instance-type forwarding",
 		"set firewall family inet filter ok2 term t then routing-instance blue",
 	)

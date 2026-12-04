@@ -31,20 +31,20 @@ import (
 
 func malformedPoisonTree12039(t *testing.T, action string) *ConfigTree {
 	t.Helper()
-	return groupedSetTree11366(t, []string{
+	return parseSetCommands(t,
 		"set security zones security-zone A",
 		"set security zones security-zone B",
 		"set security zones security-zone C",
 		"set security policies from-zone A to-zone [ B C ] policy p1 match source-address any",
 		"set security policies from-zone A to-zone [ B C ] policy p1 match destination-address any",
 		"set security policies from-zone A to-zone [ B C ] policy p1 match application any",
-		"set security policies from-zone A to-zone [ B C ] policy p1 then " + action,
+		"set security policies from-zone A to-zone [ B C ] policy p1 then "+action,
 		"set security policies global policy g-permit match source-address any",
 		"set security policies global policy g-permit match destination-address any",
 		"set security policies global policy g-permit match application any",
 		"set security policies global policy g-permit then permit",
 		"set security policies default-policy permit-all",
-	})
+	)
 }
 
 // The tolerant compile must still BOOT (#1960 no-brick) but must leave a
@@ -99,7 +99,7 @@ func TestMalformedZonePairStrictStillRejects12039(t *testing.T) {
 // OVER-POISON GUARD. A clean two-context config must compile with no poison
 // flag, no malformed-pair warning, and both contexts intact.
 func TestMalformedZonePairCleanConfigUnpoisoned12039(t *testing.T) {
-	tree := groupedSetTree11366(t, []string{
+	tree := parseSetCommands(t,
 		"set security zones security-zone A",
 		"set security zones security-zone B",
 		"set security zones security-zone C",
@@ -111,7 +111,7 @@ func TestMalformedZonePairCleanConfigUnpoisoned12039(t *testing.T) {
 		"set security policies from-zone A to-zone C policy p2 match destination-address any",
 		"set security policies from-zone A to-zone C policy p2 match application any",
 		"set security policies from-zone A to-zone C policy p2 then permit",
-	})
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("clean tolerant compile failed: %v", err)
@@ -179,7 +179,7 @@ func TestMalformedZonePairHierarchicalTolerantCompilePoisons12039(t *testing.T) 
 // and flows into the existing synthetic-global-poison path.
 func malformedFromListTree12039(t *testing.T) *ConfigTree {
 	t.Helper()
-	return groupedSetTree11366(t, []string{
+	return parseSetCommands(t,
 		"set security zones security-zone A",
 		"set security zones security-zone B",
 		"set security zones security-zone C",
@@ -192,7 +192,7 @@ func malformedFromListTree12039(t *testing.T) *ConfigTree {
 		"set security policies global policy g-permit match application any",
 		"set security policies global policy g-permit then permit",
 		"set security policies default-policy permit-all",
-	})
+	)
 }
 
 func TestMalformedFromListZonePairIsRecorded12039(t *testing.T) {
@@ -222,14 +222,14 @@ func TestMalformedFromListZonePairLeavesNoPhantomPair12039(t *testing.T) {
 
 func TestSingleFromZoneBracketStillCompiles12039(t *testing.T) {
 	prefix := "set security policies from-zone [ A ] to-zone B policy p1 "
-	tree := groupedSetTree11366(t, []string{
+	tree := parseSetCommands(t,
 		"set security zones security-zone A",
 		"set security zones security-zone B",
-		prefix + "match source-address any",
-		prefix + "match destination-address any",
-		prefix + "match application any",
-		prefix + "then deny",
-	})
+		prefix+"match source-address any",
+		prefix+"match destination-address any",
+		prefix+"match application any",
+		prefix+"then deny",
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("a single bracketed from-zone value is still one zone pair: %v", err)

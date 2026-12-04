@@ -17,21 +17,6 @@ import (
 // with DNSProxyConfigured=false. GREEN after modelling the subtree and
 // iterating FindChildren("dns").
 
-func buildTree15698(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func deletePath15698(t *testing.T, tree *ConfigTree, cmd string) {
 	t.Helper()
 	path, err := ParseSetCommand(cmd)
@@ -44,7 +29,7 @@ func deletePath15698(t *testing.T, tree *ConfigTree, cmd string) {
 }
 
 func TestDNSProxySetDeleteRoundTrip15698(t *testing.T) {
-	tree := buildTree15698(t,
+	tree := parseSetCommands(t,
 		"set system services dns dns-proxy forwarders 1.1.1.1",
 		"set system services dns dns-proxy forwarders 8.8.8.8",
 		"set system services dns dns-proxy default-domain example.net",
@@ -104,7 +89,7 @@ func TestDNSProxyBareSiblingWarning15698(t *testing.T) {
 	// proxy container: pre-fix FindChild returned the bare leaf and
 	// DNSProxyConfigured stayed false, so the unimplemented-runtime
 	// warning never fired.
-	tree := buildTree15698(t,
+	tree := parseSetCommands(t,
 		"set system services dns",
 		"set system services dns dns-proxy forwarders 1.1.1.1",
 	)
@@ -130,7 +115,7 @@ func TestDNSProxyBareSiblingWarning15698(t *testing.T) {
 }
 
 func TestDNSProxyBareDNSStillWorks15698(t *testing.T) {
-	tree := buildTree15698(t, "set system services dns")
+	tree := parseSetCommands(t, "set system services dns")
 	if got := tree.FormatSet(); !strings.Contains(got, "set system services dns") {
 		t.Fatalf("bare dns lost: %q", got)
 	}

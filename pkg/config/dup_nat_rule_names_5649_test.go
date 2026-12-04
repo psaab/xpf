@@ -22,21 +22,6 @@ import (
 // repeated rule onto one node (see the equivalence sub-test), so only the
 // hierarchical shape can express the duplicate this gate targets.
 
-func setTree5649(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestDuplicateNATRuleNameRejected is the #5649 RED-on-revert proof: strict
 // commit (CompileConfig, the stable public entrypoint) hard-rejects a duplicate
 // rule name in each of the source / destination / static NAT rule-sets. The
@@ -261,10 +246,10 @@ func TestDuplicateNATRuleNameNoFalsePositive(t *testing.T) {
 	})
 
 	t.Run("flat-set repeated rule merges (dual-AST equivalence)", func(t *testing.T) {
-		tree := setTree5649(t, []string{
+		tree := parseSetCommands(t,
 			"set security nat source rule-set RS rule R1 match source-address 10.0.0.0/24",
 			"set security nat source rule-set RS rule R1 then source-nat interface",
-		})
+		)
 		if _, err := validateDuplicateNATRuleNamesAST(tree, false); err != nil {
 			t.Fatalf("flat-set repeated rule statements merge onto one node and must pass, got: %v", err)
 		}

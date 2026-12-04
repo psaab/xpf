@@ -18,21 +18,6 @@ import (
 
 const rpmTargetSecret14379 = "SECRET14379TOKEN"
 
-func rpmTargetTree14379(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		toks, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(toks); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 // TestRPMTargetBareAndAddressSpellingsRedacted14379 is the decisive
 // regression: bare, address (flat / block / grandchild) and url spellings
 // of the RPM probe target, each across every RedactedClone format.
@@ -44,15 +29,15 @@ func TestRPMTargetBareAndAddressSpellingsRedacted14379(t *testing.T) {
 		tree func(t *testing.T) *ConfigTree
 	}{
 		{"bare target flat-set", func(t *testing.T) *ConfigTree {
-			return rpmTargetTree14379(t, []string{
-				`set services rpm probe P test t target "` + planted + `"`,
-			})
+			return parseSetCommands(t,
+				`set services rpm probe P test t target "`+planted+`"`,
+			)
 		}},
 		{"target address flat-set", func(t *testing.T) *ConfigTree {
-			return rpmTargetTree14379(t, []string{
+			return parseSetCommands(t,
 				`set services rpm probe p1 test t1 probe-type http-get`,
-				`set services rpm probe p1 test t1 target address "` + planted + `"`,
-			})
+				`set services rpm probe p1 test t1 target address "`+planted+`"`,
+			)
 		}},
 		{"target address block", func(t *testing.T) *ConfigTree {
 			return parseHierText(t, `services { rpm { probe p1 { test t1 { probe-type http-get; target { address "`+planted+`"; } } } } }`)
@@ -61,9 +46,9 @@ func TestRPMTargetBareAndAddressSpellingsRedacted14379(t *testing.T) {
 			return parseHierText(t, `services { rpm { probe p1 { test t1 { probe-type http-get; target { address { "`+planted+`"; } } } } } }`)
 		}},
 		{"target url flat-set (pre-existing control)", func(t *testing.T) *ConfigTree {
-			return rpmTargetTree14379(t, []string{
-				`set services rpm probe p1 test t1 target url "` + planted + `"`,
-			})
+			return parseSetCommands(t,
+				`set services rpm probe p1 test t1 target url "`+planted+`"`,
+			)
 		}},
 		{"target url block (pre-existing control)", func(t *testing.T) *ConfigTree {
 			return parseHierText(t, `services { rpm { probe p1 { test t1 { probe-type http-get; target { url "`+planted+`"; } } } } }`)
@@ -113,10 +98,10 @@ func TestRPMTargetBareAndAddressSpellingsRedacted14379(t *testing.T) {
 // rpm gate must not break: a credential-free RPM target renders unchanged,
 // and a `target` leaf outside an rpm ancestor is not claimed at all.
 func TestRPMTargetNonCredentialAndNonRPMControls14379(t *testing.T) {
-	tree := rpmTargetTree14379(t, []string{
+	tree := parseSetCommands(t,
 		`set services rpm probe p1 test t1 target address 10.0.0.1`,
 		`set services rpm probe p2 test t2 target 192.0.2.1`,
-	})
+	)
 	out := tree.RedactedClone().FormatSet()
 	for _, want := range []string{"10.0.0.1", "192.0.2.1"} {
 		if !strings.Contains(out, want) {
@@ -166,7 +151,7 @@ func TestRPMTargetRedactedIngestRefused14379(t *testing.T) {
 		`set services rpm probe P test t target address "https://<redacted>@host.example.com/base"`,
 		`set services rpm probe P test t target "https://host.example.com/base?<redacted>"`,
 	} {
-		tree := rpmTargetTree14379(t, []string{line})
+		tree := parseSetCommands(t, line)
 		err := checkRedactionPlaceholder(tree)
 		if err == nil {
 			t.Errorf("a redacted RPM target must be refused on commit-ingest (%s)", line)
@@ -175,9 +160,9 @@ func TestRPMTargetRedactedIngestRefused14379(t *testing.T) {
 		}
 	}
 
-	clean := rpmTargetTree14379(t, []string{
+	clean := parseSetCommands(t,
 		`set services rpm probe P test t target "https://host.example.com/base"`,
-	})
+	)
 	if err := checkRedactionPlaceholder(clean); err != nil {
 		t.Errorf("a cleartext RPM target must ingest cleanly, got %v", err)
 	}

@@ -39,7 +39,7 @@ func TestValidateWireguardRejectsMixedCaseDuplicatePeerPubkeyStrictCompile(t *te
 		"set interfaces wg0 tunnel wireguard peer " + wg14690Lower + " allowed-ips 10.90.0.0/24",
 		"set interfaces wg0 unit 1 tunnel wireguard peer " + wg14690Upper + " allowed-ips 10.91.0.0/24",
 	}
-	if _, err := CompileConfig(buildTree4953(t, lines)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil {
 		t.Fatal("strict compile must reject interface lower + unit upper spelling of same key")
 	} else if !strings.Contains(err.Error(), "duplicate peer public key") {
 		t.Errorf("error should name duplicate, got %v", err)
@@ -53,7 +53,7 @@ func TestValidateWireguardRejectsMixedCaseDuplicatePeerPubkeyStrictCompile(t *te
 		"set interfaces wg0 unit 1 tunnel wireguard peer " + wg14690Lower + " allowed-ips 10.90.0.0/24",
 		"set interfaces wg0 unit 2 tunnel wireguard peer " + wg14690Upper + " allowed-ips 10.91.0.0/24",
 	}
-	if _, err := CompileConfig(buildTree4953(t, lines2)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, lines2...)); err == nil {
 		t.Fatal("strict compile must reject cross-unit mixed-case duplicate")
 	}
 }

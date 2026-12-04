@@ -33,7 +33,7 @@ import (
 // to carry the advisory.
 func ipipWarningsFor(t *testing.T, cmds ...string) []string {
 	t.Helper()
-	cfg, err := CompileConfig(ipipTree(t, cmds...))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("compile must SUCCEED for these fixtures (nothing is emitted, so the "+
 			"strict gate is silent by design): %v", err)
@@ -219,7 +219,7 @@ func TestIpipSharedDeviceWithEmittedEndpointIsNotAnchorOnly_6861(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfig(ipipTree(t, tc.cmds...))
+			cfg, err := CompileConfig(parseSetCommands(t, tc.cmds...))
 			if err != nil {
 				t.Fatalf("compile must SUCCEED — the emitted endpoint is not ipip: %v", err)
 			}
@@ -309,7 +309,7 @@ func TestIpipIncompleteAnchorNamesTheRealCause_4785(t *testing.T) {
 func TestIpipOverriddenAnchorKeepsTheOverrideCause_4785(t *testing.T) {
 	// The interface record is COMPLETE, so nothing about it is incomplete; it is
 	// unemitted purely because the single unit carries its own tunnel.
-	cfg, err := CompileConfig(ipipTree(t,
+	cfg, err := CompileConfig(parseSetCommands(t,
 		"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 tunnel destination 10.0.0.2",
 		"set interfaces ip-0/0/0 unit 1 tunnel mode gre",
@@ -357,7 +357,7 @@ func TestIpipRemediationsNeverInstructTrafficLoss_6861(t *testing.T) {
 			"set interfaces ip-0/0/0 tunnel destination 10.0.0.2",
 			"set interfaces ip-0/0/0 unit 1 tunnel mode gre",
 		}
-		cfg, err := CompileConfig(ipipTree(t, inheriting...))
+		cfg, err := CompileConfig(parseSetCommands(t, inheriting...))
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -378,7 +378,7 @@ func TestIpipRemediationsNeverInstructTrafficLoss_6861(t *testing.T) {
 
 		// THE PROOF. Compile exactly what the old remediation instructed —
 		// the same config with the interface-level `tunnel` stanza removed.
-		stripped, err := CompileConfig(ipipTree(t, inheriting[2]))
+		stripped, err := CompileConfig(parseSetCommands(t, inheriting[2]))
 		if err != nil {
 			t.Fatalf("compile without the interface-level stanza: %v", err)
 		}
@@ -404,7 +404,7 @@ func TestIpipRemediationsNeverInstructTrafficLoss_6861(t *testing.T) {
 			"set interfaces wg0 unit 3 tunnel source 10.0.0.1",
 			"set interfaces wg0 unit 3 tunnel destination 10.0.0.2",
 		}
-		cfg, err := CompileConfig(ipipTree(t, append(ipipWgIfaceStanza(), unitStanza...)...))
+		cfg, err := CompileConfig(parseSetCommands(t, append(ipipWgIfaceStanza(), unitStanza...)...))
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -426,7 +426,7 @@ func TestIpipRemediationsNeverInstructTrafficLoss_6861(t *testing.T) {
 		// the same config with the interface-level WireGuard stanza removed.
 		// The ipip unit is now the emitted endpoint, and the strict gate that
 		// is the whole point of #4785 half 1 rejects it.
-		_, err = CompileConfig(ipipTree(t, unitStanza...))
+		_, err = CompileConfig(parseSetCommands(t, unitStanza...))
 		if err == nil {
 			t.Fatal("this arm's premise is stale: removing the interface-level " +
 				"WireGuard stanza was expected to expose the complete ipip unit to the " +
@@ -451,11 +451,11 @@ func TestIpipRemediationsNeverInstructTrafficLoss_6861(t *testing.T) {
 			"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
 			"set interfaces ip-0/0/0 unit 1 tunnel destination 10.0.0.2",
 		}
-		if _, err := CompileConfig(ipipTree(t, completing...)); err == nil {
+		if _, err := CompileConfig(parseSetCommands(t, completing...)); err == nil {
 			t.Fatal("precondition: the inheriting unit resolves to a complete IPIP " +
 				"endpoint, so the strict gate must reject this config")
 		}
-		lenientCfg, err := CompileConfigLenient(ipipTree(t, completing...))
+		lenientCfg, err := CompileConfigLenient(parseSetCommands(t, completing...))
 		if err != nil {
 			t.Fatalf("lenient compile: %v", err)
 		}
@@ -478,7 +478,7 @@ func TestIpipRemediationsNeverInstructTrafficLoss_6861(t *testing.T) {
 		}
 
 		// Unit record, incomplete: the deletion must be scoped to the unit.
-		unitCfg, err := CompileConfig(ipipTree(t,
+		unitCfg, err := CompileConfig(parseSetCommands(t,
 			"set interfaces ip-0/0/1 unit 3 tunnel source 10.0.0.1"))
 		if err != nil {
 			t.Fatalf("compile: %v", err)
@@ -502,7 +502,7 @@ func TestIpipRemediationsNeverInstructTrafficLoss_6861(t *testing.T) {
 //
 // Stays GREEN under the revert.
 func TestIpipAnchorAdvisoryIgnoresGre_4785(t *testing.T) {
-	cfg, err := CompileConfig(ipipTree(t,
+	cfg, err := CompileConfig(parseSetCommands(t,
 		"set interfaces gr-0/0/0 unit 5 tunnel destination 10.0.0.2",
 	))
 	if err != nil {
@@ -524,7 +524,7 @@ func TestIpipAnchorAdvisoryIgnoresGre_4785(t *testing.T) {
 //
 // Stays GREEN under the revert.
 func TestIpipEmittedUnitIsNotDoubleReported_4785(t *testing.T) {
-	cfg, err := CompileConfigLenient(ipipTree(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set interfaces ip-0/0/0 unit 5 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 unit 5 tunnel destination 10.0.0.2",
 	))
@@ -569,7 +569,7 @@ func TestIpipUnitUnderWireguardNamesTheSlotCause_6861(t *testing.T) {
 	// silent case. The endpoint-bearing unit here is a genuine override — both
 	// halves set — so ipipMissingEndpointHalves returns "" and the COMPLETE
 	// fallback is what renders.
-	cfg, err := CompileConfig(ipipTree(t, append(ipipWgIfaceStanza(),
+	cfg, err := CompileConfig(parseSetCommands(t, append(ipipWgIfaceStanza(),
 		"set interfaces wg0 unit 1 family inet address 10.1.1.1/30",
 		"set interfaces wg0 unit 3 tunnel mode ipip",
 		"set interfaces wg0 unit 3 tunnel source 10.0.0.1",
@@ -666,7 +666,7 @@ func TestIpipUnitUnderWireguardNamesTheSlotCause_6861(t *testing.T) {
 func TestIpipIncompleteUnitStillNamesTheMissingHalf_6861(t *testing.T) {
 	// Same two-unit shape as the slot-cause test: unit 1 owns the emitted
 	// endpoint's device, so unit 3's `wg0u3` really is dead.
-	cfg, err := CompileConfig(ipipTree(t, append(ipipWgIfaceStanza(),
+	cfg, err := CompileConfig(parseSetCommands(t, append(ipipWgIfaceStanza(),
 		"set interfaces wg0 unit 1 family inet address 10.1.1.1/30",
 		"set interfaces wg0 unit 3 tunnel mode ipip",
 		"set interfaces wg0 unit 3 tunnel source 10.0.0.1",
@@ -729,7 +729,7 @@ func ipipRethMemberShape() []string {
 // RED-on-revert: restore `LinuxIfName(ep.Name)` for the bare arm and this fails
 // at "declared DEAD ... but that device carries the emitted reth0 endpoint".
 func TestIpipBareRefResolvesLikeTheSnapshot_6861(t *testing.T) {
-	cfg, err := CompileConfigLenient(ipipTree(t, ipipRethMemberShape()...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, ipipRethMemberShape()...))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -788,7 +788,7 @@ func TestIpipBareRefResolvesLikeTheSnapshot_6861(t *testing.T) {
 // else — that is the honest extent of the binding, and it is recorded rather
 // than dressed up as behavioural coverage.
 func TestIpipDottedInterfaceNameResolvesToItsOwnDevice_6861(t *testing.T) {
-	cfg, err := CompileConfigLenient(ipipTree(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set interfaces ip-0/0/0 unit 0 tunnel mode gre",
 		"set interfaces ip-0/0/0 unit 0 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 unit 0 tunnel destination 10.0.0.2",
@@ -842,7 +842,7 @@ func TestIpipWireguardSlotRemediationIsAchievable_6861(t *testing.T) {
 		"set interfaces wg0 unit 3 tunnel mode ipip",
 		"set interfaces wg0 unit 3 tunnel source 10.0.0.1",
 	)
-	cfg, err := CompileConfig(ipipTree(t, incomplete...))
+	cfg, err := CompileConfig(parseSetCommands(t, incomplete...))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -871,7 +871,7 @@ func TestIpipWireguardSlotRemediationIsAchievable_6861(t *testing.T) {
 		"set interfaces wg0 unit 3 tunnel source 10.0.0.1",
 		"set interfaces wg0 unit 3 tunnel destination 10.0.0.2",
 	)
-	fixed, err := CompileConfig(ipipTree(t, followed...))
+	fixed, err := CompileConfig(parseSetCommands(t, followed...))
 	if err != nil {
 		t.Fatalf("compile after following the advice: %v", err)
 	}
@@ -909,7 +909,7 @@ func TestIpipWireguardSlotRemediationIsAchievable_6861(t *testing.T) {
 // RED-on-revert: drop `!emitted[t] &&` from the interface predicate and this
 // fails at "was reported as a DEAD ANCHOR even though its endpoint is emitted".
 func TestIpipEmittedRecordIsNeverAlsoAnAnchor_6861(t *testing.T) {
-	cfg, err := CompileConfigLenient(ipipTree(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set chassis cluster redundancy-group 1 node 0 priority 100",
 		"set interfaces ge-0/0/0 gigether-options redundant-parent reth0",
 		"set interfaces reth0 redundant-ether-options redundancy-group 1",
@@ -1015,7 +1015,7 @@ func TestIpipUnitDeviceMatchesTheSnapshotOrdering_6861(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(ipipTree(t, tc.cmds...))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.cmds...))
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -1118,7 +1118,7 @@ func TestIpipUnitDeviceMatchesTheSnapshotOrdering_6861(t *testing.T) {
 // (`!emittedName[t.Name]`, built from the same EmitTunnelEndpointNames walk)
 // and this fails at "the anchor advisory did not fire".
 func TestIpipAnchorEmittedClauseIsPointerKeyedNotNameKeyed_6861(t *testing.T) {
-	cfg, err := CompileConfigLenient(ipipTree(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		// Emitted, and its device DIVERGES from its record's Name: the
 		// emitted endpoint is keyed to unit 1 and resolves to unit 1's
 		// device (gr-0-0-0u1), while the record it carries is the
@@ -1261,7 +1261,7 @@ func TestIpipAnchorIgnoresAnEndpointTheRuntimeDrops_6861(t *testing.T) {
 		"set interfaces wg34524 unit 0 tunnel source 10.0.1.1",
 		"set interfaces wg34524 unit 0 tunnel destination 10.0.1.2",
 	}
-	tree := ipipTree(t, cmds...)
+	tree := parseSetCommands(t, cmds...)
 
 	// Strict commit must still REJECT — the collision gate owns that, and if it
 	// ever stopped firing this fixture would be reachable by an ordinary commit
@@ -1339,7 +1339,7 @@ func TestIpipAnchorCollisionDropDoesNotOverreach_6861(t *testing.T) {
 		"set interfaces wg1 unit 0 tunnel source 10.0.1.1",
 		"set interfaces wg1 unit 0 tunnel destination 10.0.1.2",
 	}
-	cfg, err := CompileConfig(ipipTree(t, cmds...))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("the non-colliding twin must COMMIT: %v", err)
 	}

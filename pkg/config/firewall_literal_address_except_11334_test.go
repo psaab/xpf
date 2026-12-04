@@ -24,7 +24,7 @@ func TestFirewallLiteralAddressExceptNamedUnsupported11334(t *testing.T) {
 		{
 			name: "flat source leaf",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildFilterTree(t,
+				return parseSetCommands(t,
 					"set firewall family inet filter f term t from source-address 10.0.0.0/8 except",
 					"set firewall family inet filter f term t then accept")
 			},
@@ -47,7 +47,7 @@ func TestFirewallLiteralAddressExceptNamedUnsupported11334(t *testing.T) {
 		{
 			name: "flat destination leaf",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildFilterTree(t,
+				return parseSetCommands(t,
 					"set firewall family inet filter f term t from destination-address 192.168.0.0/16 except",
 					"set firewall family inet filter f term t then accept")
 			},

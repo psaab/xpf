@@ -8,12 +8,7 @@ import (
 
 func ripSchemaVerdict9206(t *testing.T, line string) error {
 	t.Helper()
-	tree := &ConfigTree{}
-	p, err := ParseSetCommand(line)
-	if err != nil {
-		t.Fatalf("parse %q: %v", line, err)
-	}
-	tree.SetPath(p)
+	tree := parseSetCommands(t, line)
 	return SchemaValidateWithDefinitions(tree, tree)
 }
 

@@ -97,7 +97,7 @@ func TestCompileFilterThenBlockFormAndMissingValueParity13213(t *testing.T) {
 		})
 		// Flat-set spelling reaches the leaf arm: `then policer` with no value.
 		t.Run("bare-flatset/"+action, func(t *testing.T) {
-			tree := buildFilterTree(t,
+			tree := parseSetCommands(t,
 				"set firewall family inet filter f1 term t1 then "+action)
 			_, err := CompileConfig(tree)
 			if err == nil || !strings.Contains(err.Error(), action+" (missing value)") {

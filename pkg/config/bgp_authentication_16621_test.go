@@ -17,21 +17,6 @@ import (
 // level in both the default instance and routing instances, with a
 // specific warning on the tolerant path.
 
-func bgpAuthTree16621(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("setpath %q: %v", l, err)
-		}
-	}
-	return tree
-}
-
 func bgpAuthHier16621(t *testing.T, src string) *ConfigTree {
 	t.Helper()
 	tree, perrs := NewParser(src).Parse()
@@ -67,7 +52,7 @@ func bgpAuthKey16621(t *testing.T, ns []*BGPNeighbor, addr string) string {
 // --- Top-level inheritance (implemented half) ---
 
 func TestBGPTopLevelAuthKeyInherited16621(t *testing.T) {
-	ns := bgpNeighbors16621(t, bgpAuthTree16621(t,
+	ns := bgpNeighbors16621(t, parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp authentication-key topsecret",
 		"set protocols bgp group G peer-as 65002",
@@ -87,7 +72,7 @@ func TestBGPTopLevelAuthKeyHierarchical16621(t *testing.T) {
 }
 
 func TestBGPAuthKeyMostSpecificWins16621(t *testing.T) {
-	ns := bgpNeighbors16621(t, bgpAuthTree16621(t,
+	ns := bgpNeighbors16621(t, parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp authentication-key topsecret",
 		"set protocols bgp group G peer-as 65002",
@@ -119,7 +104,7 @@ func TestBGPAuthKeyOrderIndependent16621(t *testing.T) {
 }
 
 func TestBGPTopLevelAuthKeyRoutingInstance16621(t *testing.T) {
-	tree := bgpAuthTree16621(t,
+	tree := parseSetCommands(t,
 		"set routing-instances VR1 instance-type virtual-router",
 		"set routing-instances VR1 protocols bgp local-as 65010",
 		"set routing-instances VR1 protocols bgp authentication-key vrfsecret",
@@ -142,7 +127,7 @@ func TestBGPTopLevelAuthKeyRoutingInstance16621(t *testing.T) {
 // Control: no key anywhere stays empty (unchanged); group-only and
 // neighbor-only keys behave as before.
 func TestBGPAuthKeyControls16621(t *testing.T) {
-	ns := bgpNeighbors16621(t, bgpAuthTree16621(t,
+	ns := bgpNeighbors16621(t, parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp group G peer-as 65002",
 		"set protocols bgp group G neighbor 10.0.0.2",
@@ -150,7 +135,7 @@ func TestBGPAuthKeyControls16621(t *testing.T) {
 	if got := bgpAuthKey16621(t, ns, "10.0.0.2"); got != "" {
 		t.Errorf("no-key control: = %q, want empty", got)
 	}
-	ns = bgpNeighbors16621(t, bgpAuthTree16621(t,
+	ns = bgpNeighbors16621(t, parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp group G peer-as 65002",
 		"set protocols bgp group G authentication-key groupsecret",
@@ -218,7 +203,7 @@ var bgpAuthRefusedRows16621 = []struct {
 func TestBGPAuthRefusedStrict16621(t *testing.T) {
 	for _, row := range bgpAuthRefusedRows16621 {
 		t.Run(row.name, func(t *testing.T) {
-			tree := bgpAuthTree16621(t, row.lines...)
+			tree := parseSetCommands(t, row.lines...)
 			err := SchemaValidate(tree)
 			if err == nil {
 				t.Fatalf("SchemaValidate accepted %s; want strict rejection naming it", row.want)
@@ -268,7 +253,7 @@ func TestBGPAuthRefusedHierarchical16621(t *testing.T) {
 func TestBGPAuthRefusedTolerantWarning16621(t *testing.T) {
 	for _, row := range bgpAuthRefusedRows16621 {
 		t.Run(row.name, func(t *testing.T) {
-			tree := bgpAuthTree16621(t, row.lines...)
+			tree := parseSetCommands(t, row.lines...)
 			cfg, err := CompileConfigLenient(tree)
 			if err != nil {
 				t.Fatalf("lenient must boot: %v", err)
@@ -289,7 +274,7 @@ func TestBGPAuthRefusedTolerantWarning16621(t *testing.T) {
 	}
 	// Strict compile (no SchemaValidate) must also surface the specific
 	// warning so a direct CompileConfig caller sees the drop.
-	tree := bgpAuthTree16621(t, bgpAuthRefusedRows16621[0].lines...)
+	tree := parseSetCommands(t, bgpAuthRefusedRows16621[0].lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("strict compile: %v", err)
@@ -308,7 +293,7 @@ func TestBGPAuthRefusedTolerantWarning16621(t *testing.T) {
 // Controls: legitimate BGP leaves still commit strict, and an unrelated
 // protocol's keychain spelling is untouched by this gate.
 func TestBGPAuthControlsStillCommit16621(t *testing.T) {
-	tree := bgpAuthTree16621(t,
+	tree := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp authentication-key topsecret",
 		"set protocols bgp group G peer-as 65002",

@@ -5,23 +5,6 @@ import (
 	"testing"
 )
 
-// buildPolicyTree compiles a set-command list into a ConfigTree for the
-// #3043 terminal-action tests.
-func buildPolicyTree(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestPolicyNoTerminalActionFailsCommit is the #3043 fail-on-revert anchor:
 // a security policy whose `then` stanza names NO terminal action
 // (permit/deny/reject) — here a log-only audit placeholder — silently
@@ -38,7 +21,7 @@ func TestPolicyNoTerminalActionFailsCommit(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy audit match application any",
 		"set security policies from-zone trust to-zone untrust policy audit then log session-init",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatal("CompileConfig accepted a policy with no terminal action; " +
 			"expected a hard reject (silent fail-OPEN permit)")
@@ -56,7 +39,7 @@ func TestGlobalPolicyNoTerminalActionFailsCommit(t *testing.T) {
 		"set security policies global policy g match application any",
 		"set security policies global policy g then count",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatal("CompileConfig accepted a global policy with no terminal action")
 	} else if !strings.Contains(err.Error(), "global policy") ||
@@ -79,7 +62,7 @@ func TestPolicyConflictingTerminalActionsFailsCommit(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy oops then permit",
 		"set security policies from-zone trust to-zone untrust policy oops then deny",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatal("CompileConfig accepted a policy with conflicting terminal actions")
 	} else if !strings.Contains(err.Error(), "conflicting terminal actions") {
@@ -101,7 +84,7 @@ func TestPolicyNoTerminalActionLenientDefaultsDeny(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy audit match application any",
 		"set security policies from-zone trust to-zone untrust policy audit then log session-init",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("CompileConfigLenient hard-failed on an actionless policy "+
@@ -146,7 +129,7 @@ func TestPolicyExactlyOneTerminalActionCommits(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy block then deny",
 		"set security policies from-zone trust to-zone untrust policy block then log session-init",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig rejected a well-formed single-action policy: %v", err)
@@ -183,7 +166,7 @@ func TestPolicyTerminalActionErrorNamesZonePair(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy audit match application any",
 		"set security policies from-zone trust to-zone untrust policy audit then log session-init",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatal("CompileConfig accepted a zone-pair policy with no terminal action")
@@ -208,7 +191,7 @@ func TestGlobalPolicyTerminalActionErrorNamesGlobal(t *testing.T) {
 		"set security policies global policy g match application any",
 		"set security policies global policy g then count",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatal("CompileConfig accepted a global policy with no terminal action")

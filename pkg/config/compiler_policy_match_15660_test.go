@@ -28,21 +28,6 @@ import (
 // Flat-set syntax MUST be built with ParseSetCommand/SetPath — bracketed
 // lists (`[ a b ]`) require the lexer's bracket stripping, which
 // strings.Fields does not do.
-func build15660Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func global15660Base(extra ...string) []string {
 	cmds := []string{
 		"set security zones security-zone trust",
@@ -98,7 +83,7 @@ func TestGlobalPolicyZoneLeafCollapsedUnsupportedRejected15660(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := build15660Tree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig accepted a collapsed unsupported leaf on a global zone leaf; want #3113 rejection (#15660)")
@@ -179,7 +164,7 @@ func TestGlobalPolicyZoneLeafFusedZoneTokenRejected15660(t *testing.T) {
 // instead of publishing an unscoped permit (#5575/#1960).
 func TestGlobalPolicyZoneLeafCollapsedLenientPoisoned15660(t *testing.T) {
 	t.Run("from-zone collapsed dynamic-application (flat set)", func(t *testing.T) {
-		tree := build15660Tree(t, global15660Base(
+		tree := parseSetCommands(t, global15660Base(
 			"set security policies global policy p match from-zone any dynamic-application junos:FTP",
 		)...)
 		assertLenientPoisoned15660(t, tree, "dynamic-application")
@@ -248,7 +233,7 @@ func TestGlobalPolicyZoneLeafLegitValuesNotOverRejected15660(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := build15660Tree(t, global15660Base(tc.extra...)...)
+			tree := parseSetCommands(t, global15660Base(tc.extra...)...)
 			cfg, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("CompileConfig over-rejected a legit global zone scope: %v", err)

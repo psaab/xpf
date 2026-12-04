@@ -17,24 +17,9 @@ import (
 // fail-on-revert: reverting removeMultiLeafMembers makes every "member
 // survives" assertion RED (the whole bracket list disappears on the first
 // member delete; a non-first member delete errors "path not found").
-
-// buildTree3846 applies a slice of `set ...` commands via ParseSetCommand+SetPath —
-// the ONLY correct way to exercise flat-set / bracket-list shapes (NewParser
-// merges newline-separated set lines into one giant node).
-func buildTree3846(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
+//
+// Uses parseSetCommandsNilMask because these cells pin the legacy nil-mask
+// SetPath multi-value-leaf delete path (before #9799 grouped-bracket refusal).
 
 // firewallProtocols reads the compiled `from protocol` match values for a
 // firewall-filter term via the compiler (the read side, firewallMatchValues).
@@ -76,7 +61,7 @@ func TestDeleteMultiLeafMember_FirewallProtocol(t *testing.T) {
 
 	// (1) delete first member -> [udp icmp] survive.
 	t.Run("delete-first-member", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDelete(t, tree, "delete firewall family inet filter F term T from protocol tcp")
 		got := firewallProtocols(t, tree, "F", "T")
 		if want := []string{"icmp", "udp"}; !equalStrs3846(got, want) {
@@ -86,7 +71,7 @@ func TestDeleteMultiLeafMember_FirewallProtocol(t *testing.T) {
 
 	// (2) delete a NON-FIRST member -> only udp removed (was undeletable before #3846).
 	t.Run("delete-non-first-member", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDelete(t, tree, "delete firewall family inet filter F term T from protocol udp")
 		got := firewallProtocols(t, tree, "F", "T")
 		if want := []string{"icmp", "tcp"}; !equalStrs3846(got, want) {
@@ -96,7 +81,7 @@ func TestDeleteMultiLeafMember_FirewallProtocol(t *testing.T) {
 
 	// (3) delete the last-remaining member -> whole leaf gone, term has no protocol match.
 	t.Run("delete-only-member-clears-leaf", func(t *testing.T) {
-		tree := buildTree3846(t, "set firewall family inet filter F term T from protocol tcp", accept)
+		tree := parseSetCommandsNilMask(t, "set firewall family inet filter F term T from protocol tcp", accept)
 		mustDelete(t, tree, "delete firewall family inet filter F term T from protocol tcp")
 		got := firewallProtocols(t, tree, "F", "T")
 		if len(got) != 0 {
@@ -109,7 +94,7 @@ func TestDeleteMultiLeafMember_FirewallProtocol(t *testing.T) {
 
 	// (4) whole-leaf delete (no trailing member) still clears the list.
 	t.Run("delete-whole-leaf-no-member", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDelete(t, tree, "delete firewall family inet filter F term T from protocol")
 		got := firewallProtocols(t, tree, "F", "T")
 		if len(got) != 0 {
@@ -119,7 +104,7 @@ func TestDeleteMultiLeafMember_FirewallProtocol(t *testing.T) {
 
 	// (5) deleting a member that is not present is an error (not-found contract).
 	t.Run("delete-absent-member-errors", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		path, _ := ParseSetCommand("delete firewall family inet filter F term T from protocol gre")
 		if err := tree.DeletePath(path); err == nil {
 			t.Fatal("deleting an absent member should return an error")
@@ -133,7 +118,7 @@ func TestDeleteMultiLeafMember_FirewallProtocol(t *testing.T) {
 
 	// (6) multiple members in one bracketed delete are all removed.
 	t.Run("delete-multiple-members", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDelete(t, tree, "delete firewall family inet filter F term T from protocol [ tcp icmp ]")
 		got := firewallProtocols(t, tree, "F", "T")
 		if want := []string{"udp"}; !equalStrs3846(got, want) {
@@ -145,7 +130,7 @@ func TestDeleteMultiLeafMember_FirewallProtocol(t *testing.T) {
 // TestDeleteMultiLeafMember_HostInboundServices exercises the same fix on a
 // security-zone host-inbound-traffic system-services value list.
 func TestDeleteMultiLeafMember_HostInboundServices(t *testing.T) {
-	tree := buildTree3846(t,
+	tree := parseSetCommandsNilMask(t,
 		"set security zones security-zone trust host-inbound-traffic system-services [ ssh ping https ]",
 	)
 	mustDelete(t, tree, "delete security zones security-zone trust host-inbound-traffic system-services ssh")
@@ -174,7 +159,7 @@ func TestDeleteMultiLeafMember_HostInboundServices(t *testing.T) {
 // TestDeleteMultiLeafMember_PolicyMatch exercises the fix on a security policy
 // match value list (source-address).
 func TestDeleteMultiLeafMember_PolicyMatch(t *testing.T) {
-	tree := buildTree3846(t,
+	tree := parseSetCommandsNilMask(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security address-book global address a1 10.0.1.0/24",
@@ -216,7 +201,7 @@ func TestDeleteMultiLeafMember_PolicyMatch(t *testing.T) {
 // #3846 member branch must NOT touch it (deleting `address a1` removes that
 // whole entry, not just the name token).
 func TestDeleteMultiLeafMember_KeyedEntriesUnaffected(t *testing.T) {
-	tree := buildTree3846(t,
+	tree := parseSetCommandsNilMask(t,
 		"set security address-book global address a1 10.0.1.0/24",
 		"set security address-book global address a2 10.0.2.0/24",
 	)

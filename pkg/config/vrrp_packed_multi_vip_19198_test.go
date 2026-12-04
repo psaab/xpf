@@ -70,10 +70,10 @@ func TestVRRPPackedMultiVIPFiveSpellingParity19198(t *testing.T) {
 					return parseHierText(t, `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 { virtual-address [ 10.0.61.1/24 10.0.61.3/24 ]; } } } } } }`)
 				},
 				"flat-set": func(t *testing.T) *ConfigTree {
-					return replaySetLines(t, []string{
+					return parseSetCommands(t,
 						"set interfaces ge-0/0/0 unit 0 family inet address 10.0.61.2/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 						"set interfaces ge-0/0/0 unit 0 family inet address 10.0.61.2/24 vrrp-group 1 virtual-address 10.0.61.3/24",
-					})
+					)
 				},
 			},
 		},
@@ -94,10 +94,10 @@ func TestVRRPPackedMultiVIPFiveSpellingParity19198(t *testing.T) {
 					return parseHierText(t, `interfaces { ge-0/0/0 { unit 0 { family inet { address 10.0.61.2/24 { vrrp-group 1 { virtual-address [ 10.0.61.1 10.0.61.3 ]; } } } } } }`)
 				},
 				"flat-set": func(t *testing.T) *ConfigTree {
-					return replaySetLines(t, []string{
+					return parseSetCommands(t,
 						"set interfaces ge-0/0/0 unit 0 family inet address 10.0.61.2/24 vrrp-group 1 virtual-address 10.0.61.1",
 						"set interfaces ge-0/0/0 unit 0 family inet address 10.0.61.2/24 vrrp-group 1 virtual-address 10.0.61.3",
-					})
+					)
 				},
 			},
 		},
@@ -118,10 +118,10 @@ func TestVRRPPackedMultiVIPFiveSpellingParity19198(t *testing.T) {
 					return parseHierText(t, `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 { virtual-inet6-address [ 2001:db8::1/64 2001:db8::3/64 ]; } } } } } }`)
 				},
 				"flat-set": func(t *testing.T) *ConfigTree {
-					return replaySetLines(t, []string{
+					return parseSetCommands(t,
 						"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::2/64 vrrp-inet6-group 1 virtual-inet6-address 2001:db8::1/64",
 						"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::2/64 vrrp-inet6-group 1 virtual-inet6-address 2001:db8::3/64",
-					})
+					)
 				},
 			},
 		},
@@ -142,10 +142,10 @@ func TestVRRPPackedMultiVIPFiveSpellingParity19198(t *testing.T) {
 					return parseHierText(t, `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::2/64 { vrrp-inet6-group 1 { virtual-inet6-address [ 2001:db8::1 2001:db8::3 ]; } } } } } }`)
 				},
 				"flat-set": func(t *testing.T) *ConfigTree {
-					return replaySetLines(t, []string{
+					return parseSetCommands(t,
 						"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::2/64 vrrp-inet6-group 1 virtual-inet6-address 2001:db8::1",
 						"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::2/64 vrrp-inet6-group 1 virtual-inet6-address 2001:db8::3",
-					})
+					)
 				},
 			},
 		},
@@ -166,10 +166,10 @@ func TestVRRPPackedMultiVIPFiveSpellingParity19198(t *testing.T) {
 					return parseHierText(t, `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::2/64 { vrrp-group 1 { virtual-address [ 2001:db8::1/64 2001:db8::3/64 ]; } } } } } }`)
 				},
 				"flat-set": func(t *testing.T) *ConfigTree {
-					return replaySetLines(t, []string{
+					return parseSetCommands(t,
 						"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::2/64 vrrp-group 1 virtual-address 2001:db8::1/64",
 						"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::2/64 vrrp-group 1 virtual-address 2001:db8::3/64",
-					})
+					)
 				},
 			},
 		},

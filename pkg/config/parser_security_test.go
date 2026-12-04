@@ -625,14 +625,7 @@ func TestFirewallPolicer(t *testing.T) {
 
 func TestFirewallPolicerSetSyntax(t *testing.T) {
 	lines := []string{"set firewall policer my-policer if-exceeding bandwidth-limit 500k", "set firewall policer my-policer if-exceeding burst-size-limit 10k", "set firewall policer my-policer then discard", "set firewall family inet filter test-filter term t1 then policer my-policer", "set firewall family inet filter test-filter term t1 then accept"}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("parse set %q: %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2211,14 +2204,7 @@ func TestIPsecNATTraversal(t *testing.T) {
 
 func TestIPsecNATTraversalFlatSet(t *testing.T) {
 	lines := []string{`set security ike gateway gw1 address 10.0.0.1`, `set security ike gateway gw1 nat-traversal force`, `set security ike gateway gw1 version v2-only`}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -5101,14 +5087,7 @@ func TestFlexibleMatchRange(t *testing.T) {
 
 func TestFlexibleMatchRangeSetSyntax(t *testing.T) {
 	lines := []string{"set firewall family inet filter flex-set term t1 from flexible-match-range range r1 match-start layer-3", "set firewall family inet filter flex-set term t1 from flexible-match-range range r1 byte-offset 12", "set firewall family inet filter flex-set term t1 from flexible-match-range range r1 bit-length 32", "set firewall family inet filter flex-set term t1 from flexible-match-range range r1 range 0x0a000000/0xff000000", "set firewall family inet filter flex-set term t1 then discard"}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -5151,15 +5130,7 @@ func flexMatchSetLines(extra ...string) []string {
 
 func compileFlexMatchSet(t *testing.T, extra ...string) (*Config, error) {
 	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range flexMatchSetLines(extra...) {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
-	return CompileConfig(tree)
+	return CompileConfig(parseSetCommands(t, flexMatchSetLines(extra...)...))
 }
 
 // TestFlexibleMatchRangeDefaultMaskNonStandardBitLength is the #3203 #04 guard:
@@ -5233,14 +5204,7 @@ func TestFlexibleMatchRangeRejectsBadBitLength(t *testing.T) {
 // path (#1960 no-brick) downgrades a malformed flex-match to a warning instead
 // of refusing to boot — mirroring lenientFilterMatchValues.
 func TestFlexibleMatchRangeLenientDowngradesToWarning(t *testing.T) {
-	tree := &ConfigTree{}
-	for _, line := range flexMatchSetLines("bit-length 16", "match-value 0xZZZZ") {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, flexMatchSetLines("bit-length 16", "match-value 0xZZZZ")...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient compile must not hard-fail: %v", err)
@@ -5270,14 +5234,7 @@ func compileFlexMatchStart(t *testing.T, start string) (*Config, error) {
 		base + "range 0x0800/0xffff",
 		"set firewall family inet filter f term t1 then discard",
 	}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	return CompileConfig(tree)
 }
 

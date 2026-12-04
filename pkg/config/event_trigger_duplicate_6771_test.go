@@ -27,25 +27,6 @@ import "testing"
 // ordinary operator behaviour and every override would trip it. Taking the LAST
 // value IS the Junos semantic.
 
-func eventTree6771(t *testing.T, sets ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, c := range sets {
-		p, err := ParseSetCommand(c)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", c, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", c, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("CompileConfig: %v", err)
-	}
-	return cfg
-}
-
 func within6771(t *testing.T, cfg *Config) *EventWithin {
 	t.Helper()
 	for _, p := range cfg.EventOptions {
@@ -63,7 +44,7 @@ func within6771(t *testing.T, cfg *Config) *EventWithin {
 
 // TestDuplicateTriggerOnTakesTheLastValue6771 is the defect proper.
 func TestDuplicateTriggerOnTakesTheLastValue6771(t *testing.T) {
-	cfg := eventTree6771(t,
+	cfg := compileSetStrict(t,
 		"set event-options policy P events ping_probe_failed",
 		"set event-options policy P within 60 trigger on 3",
 		"set event-options policy P within 60 trigger on 9",
@@ -80,7 +61,7 @@ func TestDuplicateTriggerOnTakesTheLastValue6771(t *testing.T) {
 // `until` had the identical first-only read, and a fix applied to `on` alone
 // would leave it open while this file still looked covered.
 func TestDuplicateTriggerUntilTakesTheLastValue6771(t *testing.T) {
-	cfg := eventTree6771(t,
+	cfg := compileSetStrict(t,
 		"set event-options policy P events ping_probe_failed",
 		"set event-options policy P within 60 trigger until 4",
 		"set event-options policy P within 60 trigger until 11",
@@ -110,7 +91,7 @@ func TestDuplicateTriggerUntilTakesTheLastValue6771(t *testing.T) {
 // keyword, or reset the field before scanning, would satisfy both tests above
 // while corrupting the common config.
 func TestSingleTriggerIsUnchanged6771(t *testing.T) {
-	cfg := eventTree6771(t,
+	cfg := compileSetStrict(t,
 		"set event-options policy P events ping_probe_failed",
 		"set event-options policy P within 60 trigger on 3",
 	)
@@ -150,7 +131,7 @@ func TestContradictoryTriggerStillRejected6771(t *testing.T) {
 // still produce distinct clauses — measured as already correct, and worth
 // holding so the trigger fix cannot collapse them.
 func TestMultipleWithinClausesUnaffected6771(t *testing.T) {
-	cfg := eventTree6771(t,
+	cfg := compileSetStrict(t,
 		"set event-options policy P events ping_probe_failed",
 		"set event-options policy P within 60 trigger on 3",
 		"set event-options policy P within 120 trigger on 7",

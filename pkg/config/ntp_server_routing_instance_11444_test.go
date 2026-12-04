@@ -137,12 +137,12 @@ func TestNTPServerRoutingInstanceAdvisoryLenient_11444(t *testing.T) {
 // a plain server, and servers carrying only honoured modifiers
 // (key/version/prefer), must NOT emit the routing-instance advisory.
 func TestNTPServerRoutingInstanceAdvisoryScoped_11444(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system ntp server 10.0.0.5",
 		"set system ntp server 10.0.0.6 key 5",
 		"set system ntp server 10.0.0.7 version 4",
 		"set system ntp server 10.0.0.8 prefer",
-	})
+	)
 	all := strings.Join(cfg.Warnings, "\n")
 	if strings.Contains(all, "system ntp server routing-instance") {
 		t.Errorf("plain/honoured-modifier servers must not warn; warnings:\n%s", all)

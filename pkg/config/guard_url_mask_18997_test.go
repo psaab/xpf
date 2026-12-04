@@ -25,9 +25,9 @@ import (
 // TestRedactionPlaceholderIngestRejected and
 // TestPlaceholderGuardNeverEchoesPrecedingSecret16066 use.
 func TestPlaceholderGuardNeverEchoesPrecedingURLCredential18997(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		`set system archival configuration archive-sites "scp://user:pw@host/dir" password "##SECRET-DATA##"`,
-	})
+	)
 
 	guard := checkRedactionPlaceholder(tree)
 	if guard == nil {
@@ -66,9 +66,9 @@ func TestPlaceholderGuardNeverEchoesPrecedingURLCredential18997(t *testing.T) {
 
 	// Control: cleartext credential URL + cleartext password ingests
 	// cleanly (rejection set unchanged — only the message changed).
-	clean := buildRedactTree(t, []string{
+	clean := parseSetCommands(t,
 		`set system archival configuration archive-sites "scp://user:pw@host/dir" password "s3cr3t"`,
-	})
+	)
 	if err := checkRedactionPlaceholder(clean); err != nil {
 		t.Fatalf("guard rejected cleartext archive-sites password: %v", err)
 	}
@@ -85,9 +85,9 @@ func TestPlaceholderGuardNeverEchoesPrecedingURLCredential18997(t *testing.T) {
 // scrubbed at the SchemaValidate exit. Reachable cell: scrubSchemaErrorSecrets
 // is the exit scrub itself; this drives it exactly as schemaValidateImpl does.
 func TestSchemaExitScrubNeverEchoesURLValue18997(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		`set system archival configuration archive-sites "scp://user:pw@host/dir" password "s3cr3t"`,
-	})
+	)
 	foreign := fmt.Errorf("archive fetch failed for scp://user:pw@host/dir password s3cr3t")
 	got := scrubSchemaErrorSecrets(tree, foreign)
 	if got == nil {
@@ -108,10 +108,10 @@ func TestSchemaExitScrubNeverEchoesURLValue18997(t *testing.T) {
 // original text, so order no longer matters; tree order below still
 // puts the short needle first on purpose.
 func TestSchemaExitScrubOverlappingURLNeedles18997(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		`set system archival configuration archive-sites "@" password "s3cr3t"`,
 		`set system archival configuration archive-sites ":p@" password "s3cr3t"`,
-	})
+	)
 	foreign := fmt.Errorf("archive fetch failed for :p@")
 	got := scrubSchemaErrorSecrets(tree, foreign)
 	if strings.Contains(got.Error(), ":p@") || strings.Contains(got.Error(), ":p<") {
@@ -143,7 +143,7 @@ func TestSchemaExitScrubPartiallyOverlappingURLNeedles18997(t *testing.T) {
 			`set system archival configuration archive-sites "user:pw@host" password "redacted"`,
 		},
 	} {
-		tree := buildRedactTree(t, lines)
+		tree := parseSetCommands(t, lines...)
 		foreign := fmt.Errorf("archive fetch failed for user:pw@host?SECRET")
 		got := scrubSchemaErrorSecrets(tree, foreign).Error()
 		if strings.Contains(got, "user:pw") || strings.Contains(got, "SECRET") {
@@ -167,10 +167,10 @@ func TestSchemaExitScrubPartiallyOverlappingURLNeedles18997(t *testing.T) {
 // needles below are whole archive-sites values; the foreign error
 // carries their concatenation, quoted.
 func TestSchemaExitScrubSentinelCrossOverlap18997(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		`set system archival configuration archive-sites "user:pw@host" password "s3cr3t"`,
 		`set system archival configuration archive-sites "@host<redacted>" password "s3cr3t"`,
-	})
+	)
 	foreign := fmt.Errorf("archive fetch failed for %q", "user:pw@host<redacted>")
 	got := scrubSchemaErrorSecrets(tree, foreign).Error()
 	if strings.Contains(got, "user:pw") || strings.Contains(got, "@host") {
@@ -183,9 +183,9 @@ func TestSchemaExitScrubSentinelCrossOverlap18997(t *testing.T) {
 
 func TestSchemaExitScrubSentinelContainingEscapedCredential18997(t *testing.T) {
 	secret := "only<redacted>credential\nTAIL"
-	tree := buildRedactTree(t, []string{
-		`set system archival configuration archive-sites "scp://u:p@h/d" password "` + secret + `"`,
-	})
+	tree := parseSetCommands(t,
+		`set system archival configuration archive-sites "scp://u:p@h/d" password "`+secret+`"`,
+	)
 	if err := SchemaValidate(tree); err != nil {
 		t.Fatalf("premise: escaped sentinel-containing password must validate: %v", err)
 	}
@@ -204,9 +204,9 @@ func TestSchemaExitScrubSentinelContainingEscapedCredential18997(t *testing.T) {
 // %q-rendered diagnostics (direct emission; matching reads the
 // original text, so inserted sentinels are never re-matched).
 func TestSchemaExitScrubSentinelRewrittenOnce18997(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		`set system archival configuration archive-sites "@host<redacted>" password "s3cr3t"`,
-	})
+	)
 	for _, foreign := range []error{
 		fmt.Errorf("archive fetch failed for @host<redacted>"),
 		fmt.Errorf("archive fetch failed for %q", "@host<redacted>"),
@@ -227,9 +227,9 @@ func TestSchemaExitScrubSentinelRewrittenOnce18997(t *testing.T) {
 // occurs. The doubly-escaped interior form is spanned.
 func TestSchemaExitScrubNestedQuotedCredential18997(t *testing.T) {
 	secret := "only<redacted>credential\nTAIL"
-	tree := buildRedactTree(t, []string{
-		`set system archival configuration archive-sites "scp://u:p@h/d" password "` + secret + `"`,
-	})
+	tree := parseSetCommands(t,
+		`set system archival configuration archive-sites "scp://u:p@h/d" password "`+secret+`"`,
+	)
 	foreign := fmt.Errorf("diag %q", fmt.Sprintf("prefix %q suffix", secret))
 	got := scrubSchemaErrorSecrets(tree, foreign).Error()
 	if strings.Contains(got, "TAIL") || strings.Contains(got, "credential") {
@@ -245,9 +245,9 @@ func TestSchemaExitScrubNestedQuotedCredential18997(t *testing.T) {
 // text, an inserted sentinel is never re-matched by a "redacted"
 // needle within the call; all forms span-merge.
 func TestSchemaExitScrubSentinelContainingCredential18997(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		`set system archival configuration archive-sites "scp://u:p@h/d" password "only<redacted>credential"`,
-	})
+	)
 	if err := SchemaValidate(tree); err != nil {
 		t.Fatalf("premise: sentinel-containing password must validate: %v", err)
 	}
@@ -272,10 +272,10 @@ func TestSchemaExitScrubSentinelContainingCredential18997(t *testing.T) {
 // Drives the exit scrub SchemaValidate applies, with the foreign
 // %q-error shape that surface exists to catch.
 func TestSchemaValidateQuotedOverlapNeverEchoes18997(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		`set system archival configuration archive-sites "user:pw\nw@host" password "s3cr3t"`,
 		`set system archival configuration archive-sites "w@host\n?SECRET" password "s3cr3t"`,
-	})
+	)
 	foreign := fmt.Errorf("archive fetch failed for %q", "user:pw\nw@host\n?SECRET")
 	got := scrubSchemaErrorSecrets(tree, foreign).Error()
 	if strings.Contains(got, "user:pw") {
@@ -297,9 +297,9 @@ func TestSchemaExitScrubShortURLCredential18997(t *testing.T) {
 		if RedactURL(raw) == raw {
 			t.Fatalf("premise: RedactURL must transform %q", raw)
 		}
-		tree := buildRedactTree(t, []string{
-			`set system archival configuration archive-sites "` + raw + `" password "s3cr3t"`,
-		})
+		tree := parseSetCommands(t,
+			`set system archival configuration archive-sites "`+raw+`" password "s3cr3t"`,
+		)
 		foreign := fmt.Errorf("archive fetch failed for %s", raw)
 		got := scrubSchemaErrorSecrets(tree, foreign)
 		if strings.Contains(got.Error(), raw) {
@@ -318,9 +318,9 @@ func TestPlaceholderGuardURLVariantMatrix18997(t *testing.T) {
 		`scp://user:@host/dir`,       // empty password
 		`scp://user:p%40ss@host/dir`, // percent-encoded password
 	} {
-		tree := buildRedactTree(t, []string{
-			`set system archival configuration archive-sites "` + u + `" password "##SECRET-DATA##"`,
-		})
+		tree := parseSetCommands(t,
+			`set system archival configuration archive-sites "`+u+`" password "##SECRET-DATA##"`,
+		)
 		err := SchemaValidate(tree)
 		if err == nil {
 			t.Fatalf("premise: placeholder fixture must be rejected (%q)", u)
@@ -331,10 +331,10 @@ func TestPlaceholderGuardURLVariantMatrix18997(t *testing.T) {
 		}
 	}
 	// Multiple archive sites: neither site's credential may echo.
-	multi := buildRedactTree(t, []string{
+	multi := parseSetCommands(t,
 		`set system archival configuration archive-sites "scp://u1:p1@h1/d" password "##SECRET-DATA##"`,
 		`set system archival configuration archive-sites "scp://u2:p2@h2/d" password "s3cr3t"`,
-	})
+	)
 	err := SchemaValidate(multi)
 	if err == nil {
 		t.Fatal("premise: multi-site placeholder fixture must be rejected")
@@ -345,9 +345,9 @@ func TestPlaceholderGuardURLVariantMatrix18997(t *testing.T) {
 	}
 	// Credential-free URL: RedactURL is a no-op, so collectURLValues must
 	// not return it, and a foreign error naming it stays intact.
-	free := buildRedactTree(t, []string{
+	free := parseSetCommands(t,
 		`set system archival configuration archive-sites "https://host/dir" password "s3cr3t"`,
-	})
+	)
 	if got := collectURLValues(free); len(got) != 0 {
 		t.Errorf("credential-free URL became a scrub needle: %v", got)
 	}

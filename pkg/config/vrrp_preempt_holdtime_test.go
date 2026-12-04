@@ -12,11 +12,11 @@ import "testing"
 // TestVRRPPreemptHoldTime_FlatSet drives the flat-set path
 // (ParseSetCommand + SetPath) — the only valid way to test set syntax.
 func TestVRRPPreemptHoldTime_FlatSet(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 priority 200",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 preempt hold-time 60",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -76,10 +76,10 @@ func TestVRRPPreemptHoldTime_Hierarchical(t *testing.T) {
 // hold-time) still compiles to immediate preemption (PreemptHoldTime 0) —
 // today's behavior, unchanged.
 func TestVRRPPreemptHoldTime_BarePreemptUnchanged(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 preempt",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)

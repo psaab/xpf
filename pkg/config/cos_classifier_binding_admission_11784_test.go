@@ -6,7 +6,7 @@ import (
 )
 
 func TestCoSClassifierOnlyAllNonBestEffortWarns11784(t *testing.T) {
-	cfg := cosINetTree7080(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 best-effort",
 		"set class-of-service forwarding-classes queue 5 ef",
 		"set class-of-service classifiers dscp cls forwarding-class ef loss-priority low code-points 46",
@@ -22,7 +22,7 @@ func TestCoSClassifierOnlyAllNonBestEffortWarns11784(t *testing.T) {
 }
 
 func TestCoSRewriteOnlyAllNonBestEffortWarns11784(t *testing.T) {
-	cfg := cosINetTree7080(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 best-effort",
 		"set class-of-service forwarding-classes queue 5 ef",
 		"set class-of-service rewrite-rules dscp rw forwarding-class ef loss-priority low code-point 46",
@@ -38,7 +38,7 @@ func TestCoSRewriteOnlyAllNonBestEffortWarns11784(t *testing.T) {
 }
 
 func TestCoSRewriteOnlyWithShapingAdmissionDoesNotWarn11784(t *testing.T) {
-	cfg := cosINetTree7080(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 best-effort",
 		"set class-of-service forwarding-classes queue 5 ef",
 		"set class-of-service rewrite-rules dscp rw forwarding-class ef loss-priority low code-point 46",
@@ -54,7 +54,7 @@ func TestCoSRewriteOnlyWithShapingAdmissionDoesNotWarn11784(t *testing.T) {
 }
 
 func TestCoSClassifierWithShapingAdmissionKeepsBlackholeWarning11784(t *testing.T) {
-	cfg := cosINetTree7080(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 best-effort",
 		"set class-of-service forwarding-classes queue 5 ef",
 		"set class-of-service classifiers dscp cls forwarding-class ef loss-priority low code-points 46",

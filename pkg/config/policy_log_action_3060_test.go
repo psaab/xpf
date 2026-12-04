@@ -23,7 +23,7 @@ func TestPolicyBareLogFailsCommit(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy audit then permit",
 		"set security policies from-zone trust to-zone untrust policy audit then log",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatal("CompileConfig accepted a policy with a bare `then log`; " +
 			"expected a hard reject (reports logging enabled but emits nothing)")
@@ -42,7 +42,7 @@ func TestGlobalPolicyBareLogFailsCommit(t *testing.T) {
 		"set security policies global policy g then permit",
 		"set security policies global policy g then log",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatal("CompileConfig accepted a global policy with a bare `then log`")
 	} else if !strings.Contains(err.Error(), "global policy") ||
@@ -71,7 +71,7 @@ func TestPolicyLogSessionInitCommits(t *testing.T) {
 			"set security policies from-zone trust to-zone untrust policy audit match application any",
 			"set security policies from-zone trust to-zone untrust policy audit then permit",
 		}, variant...)
-		tree := buildPolicyTree(t, cmds)
+		tree := parseSetCommands(t, cmds...)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("CompileConfig rejected a valid `then log` variant %v: %v", variant, err)
 		}
@@ -92,7 +92,7 @@ func TestPolicyBareLogLenientWarns(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy audit then permit",
 		"set security policies from-zone trust to-zone untrust policy audit then log",
 	}
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("CompileConfigLenient rejected a bare-log config (should warn, not brick): %v", err)

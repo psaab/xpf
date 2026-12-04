@@ -238,12 +238,12 @@ func TestFirewallNamelessTermLenientWarns12092(t *testing.T) {
 // The advisory must name the term, and the printed remedy (with a name
 // substituted) must silence the advisory.
 func TestNoCatchAllAdvisoryNamesTheTerm12092(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall family inet filter protect-re term allow-ssh from destination-port 22",
 		"set firewall family inet filter protect-re term allow-ssh then accept",
 		"set interfaces ge-0-0-0 unit 0 family inet filter input protect-re",
-	})
+	)
 	got := hasNoCatchAllWarn(ValidateConfig(cfg), "protect-re")
 	if got == "" {
 		t.Fatalf("expected a no-catch-all warning for attached allowlist filter, got: %v", ValidateConfig(cfg))

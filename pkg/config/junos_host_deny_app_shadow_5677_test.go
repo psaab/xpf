@@ -35,12 +35,12 @@ func TestJunosHostDirectProjectionAppShadowsSet(t *testing.T) {
 		"set security policies from-zone untrust to-zone junos-host policy block-rpc match application junos-ms-rpc",
 		"set security policies from-zone untrust to-zone junos-host policy block-rpc then deny",
 	)
-	if _, err := CompileConfig(buildJunosHostWarnTree(t, strictCmds)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, strictCmds...)); err == nil {
 		t.Fatal("CompileConfig: #14339 expected rejection of authored application shadowing predefined set junos-ms-rpc")
 	}
 	// Resolver scenario built directly (tolerant-load shape).
 	cmds := strictCmds
-	cfg, err := CompileConfigLenient(buildJunosHostWarnTree(t, cmds))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: %v", err)
 	}

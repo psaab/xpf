@@ -113,10 +113,10 @@ func TestPackedRepeatedScreenFamilyRejected_12869(t *testing.T) {
 	})
 
 	t.Run("flat-set repeated family statements merge", func(t *testing.T) {
-		tree := setTree5180(t, []string{
+		tree := parseSetCommands(t,
 			"set security screen ids-option s1 icmp ping-death",
 			"set security screen ids-option s1 icmp fragment",
-		})
+		)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("flat-set repeated family statements must merge and compile, got: %v", err)

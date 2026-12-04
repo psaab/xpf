@@ -15,11 +15,11 @@ import (
 // Fail-on-revert: deleting the validatePreIDDefaultPolicyLogWarnings call (or
 // the append) removes the warning and this test fails.
 func TestPreIDDefaultPolicyLogWarnsInert(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set security pre-id-default-policy then log session-init",
 		"set security pre-id-default-policy then log session-close",
-	})
+	)
 
 	warnings := ValidateConfig(cfg)
 
@@ -44,10 +44,10 @@ func TestPreIDDefaultPolicyLogWarnsInert(t *testing.T) {
 // configured mode (session-init alone), mirroring the #2508 per-policy log
 // matrix where init-only and close-only are distinct.
 func TestPreIDDefaultPolicyLogInitOnlyWarns(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set security pre-id-default-policy then log session-init",
-	})
+	)
 
 	var got string
 	for _, w := range ValidateConfig(cfg) {
@@ -105,10 +105,10 @@ func TestPreIDDefaultPolicyLogCommitSucceeds(t *testing.T) {
 // with no `then log` (or no stanza at all) emits no such warning — the warn is
 // gated on the log flags being present.
 func TestPreIDDefaultPolicyNoLogNoWarning(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set security policies default-policy deny-all",
-	})
+	)
 	for _, w := range ValidateConfig(cfg) {
 		if strings.Contains(w, "pre-id-default-policy") {
 			t.Fatalf("unexpected pre-id-default-policy warning when no then-log is configured: %q", w)

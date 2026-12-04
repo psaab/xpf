@@ -78,11 +78,11 @@ func TestTolerantBadTunnelRITargetRemovesTunnel14390(t *testing.T) {
 	})
 
 	t.Run("no explicit target survives lenient", func(t *testing.T) {
-		cfg, err := CompileConfigLenient(treeFromSet(t, []string{
+		cfg, err := CompileConfigLenient(parseSetCommands(t,
 			"set interfaces gr-0/0/0 tunnel source 192.0.2.1",
 			"set interfaces gr-0/0/0 tunnel destination 192.0.2.2",
 			"set interfaces gr-0/0/0 unit 0 family inet address 10.10.10.1/30",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("tolerant compile: %v", err)
 		}
@@ -97,12 +97,12 @@ func TestTolerantBadTunnelRITargetRemovesTunnel14390(t *testing.T) {
 	// Non-colliding IPIP tunnel with a bad target: same removal via the
 	// shared claim set (no GRE-collision belt covers it today).
 	t.Run("ipip bad target removed", func(t *testing.T) {
-		cfg, err := CompileConfigLenient(treeFromSet(t, []string{
+		cfg, err := CompileConfigLenient(parseSetCommands(t,
 			"set interfaces ip-0/0/0 tunnel source 192.0.2.1",
 			"set interfaces ip-0/0/0 tunnel destination 192.0.2.2",
 			"set interfaces ip-0/0/0 tunnel routing-instance destination missing",
 			"set interfaces ip-0/0/0 unit 0 family inet address 10.10.10.1/30",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("tolerant compile: %v", err)
 		}
@@ -119,7 +119,7 @@ func TestTolerantBadTunnelRITargetRemovesTunnel14390(t *testing.T) {
 	// but a unit on the same interface whose own tunnel targets a valid
 	// VRF (authored explicitly, overriding the cloned bad target) survives.
 	t.Run("valid unit tunnel survives bad interface target", func(t *testing.T) {
-		cfg, err := CompileConfigLenient(treeFromSet(t, []string{
+		cfg, err := CompileConfigLenient(parseSetCommands(t,
 			"set interfaces gr-0/0/0 tunnel source 192.0.2.1",
 			"set interfaces gr-0/0/0 tunnel destination 192.0.2.2",
 			"set interfaces gr-0/0/0 tunnel routing-instance destination missing",
@@ -129,7 +129,7 @@ func TestTolerantBadTunnelRITargetRemovesTunnel14390(t *testing.T) {
 			"set interfaces gr-0/0/0 unit 1 tunnel routing-instance destination blue",
 			"set interfaces gr-0/0/0 unit 1 family inet address 10.10.20.1/30",
 			"set routing-instances blue instance-type virtual-router",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("tolerant compile: %v", err)
 		}

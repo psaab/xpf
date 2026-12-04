@@ -51,21 +51,6 @@ import (
 // Per CLAUDE.md, every flat-set case is built with ParseSetCommand +
 // tree.SetPath, never NewParser (which merges all set lines into one node).
 
-func setTree6659(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func mustCompile6659(t *testing.T, tree *ConfigTree) *Config {
 	t.Helper()
 	cfg, err := CompileConfig(tree)
@@ -122,7 +107,7 @@ event-options {
 	if got := block.EventOptions[0].AttributesMatch; !reflect.DeepEqual(got, want) {
 		t.Fatalf("block attributes-match = %q, want %q", got, want)
 	}
-	flat := mustCompile6659(t, setTree6659(t,
+	flat := mustCompile6659(t, parseSetCommands(t,
 		"set event-options policy p1 events ping_test_failed",
 		"set event-options policy p1 attributes-match ping_test_failed.test-owner matches Comcast",
 		"set event-options policy p1 attributes-match ping_test_failed.test-name matches wan",
@@ -226,28 +211,28 @@ func TestEventChangeConfigCommands6659(t *testing.T) {
 			// ["set system host-name foo delete interfaces ge-0/0/0"], a single
 			// string that classifyPlan turns into a garbage set path.
 			"flat-set bracket list",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 then change-configuration commands [ "set system host-name foo" "delete interfaces ge-0/0/0" ]`),
 			[]string{cmd1, cmd2},
 		},
 		{
 			"flat-set single quoted (GREEN CONTROL)",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 then change-configuration commands "set system host-name foo"`),
 			[]string{cmd1},
 		},
 		{
 			"flat-set single unquoted (GREEN CONTROL)",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 then change-configuration commands set system host-name foo`),
 			[]string{cmd1},
 		},
 		{
 			"flat-set repeated statements (GREEN CONTROL)",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 then change-configuration commands "set system host-name foo"`,
 				`set event-options policy p1 then change-configuration commands "delete interfaces ge-0/0/0"`),
@@ -306,7 +291,7 @@ func TestEventMultiValueLeaf6673TokenBoundaryBothParsers(t *testing.T) {
 		// --- attributes-match: the fused flat-set bracket (F2) -------------
 		{
 			"am/flat-set bracket splits per member",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 attributes-match [ "ping_test_failed.test-owner matches Comcast" "ping_test_failed.test-name matches wan" ]`),
 			amOf,
@@ -341,7 +326,7 @@ func TestEventMultiValueLeaf6673TokenBoundaryBothParsers(t *testing.T) {
 		},
 		{
 			"am/flat-set quoted VALUE stays one expression",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 attributes-match ping_test_failed.test-owner matches "Comcast Business"`),
 			amOf,
@@ -356,7 +341,7 @@ func TestEventMultiValueLeaf6673TokenBoundaryBothParsers(t *testing.T) {
 		},
 		{
 			"cmd/flat-set quoted VALUE stays one command",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 then change-configuration commands set system host-name "foo bar"`),
 			cmdsOf,
@@ -369,7 +354,7 @@ func TestEventMultiValueLeaf6673TokenBoundaryBothParsers(t *testing.T) {
 		// the prefix check on its own and rejects the whole batch.
 		{
 			"cmd/flat-set mixed bracket splits so the bare member fails alone",
-			setTree6659(t,
+			parseSetCommands(t,
 				"set event-options policy p1 events ping_test_failed",
 				`set event-options policy p1 then change-configuration commands [ "set system host-name foo" bogus ]`),
 			cmdsOf,
@@ -393,7 +378,7 @@ func TestFlowTraceFlags6659BothShapes(t *testing.T) {
 		name string
 		tree *ConfigTree
 	}{
-		{"flat-set bracket", setTree6659(t,
+		{"flat-set bracket", parseSetCommands(t,
 			"set security flow traceoptions flag [ basic-datapath session ]")},
 		{"hier block", parseHierText(t, `
 security { flow { traceoptions { flag { basic-datapath; session; } } } }`)},
@@ -426,7 +411,7 @@ func TestFlowTraceFlags6659UnknownFlagInAnySlotRejected(t *testing.T) {
 			"set security flow traceoptions flag [ totally-bogus-flag basic-datapath ]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(setTree6659(t, tc.cmd))
+			_, err := CompileConfig(parseSetCommands(t, tc.cmd))
 			if err == nil {
 				t.Fatal("unknown flow trace flag committed CLEAN (gate escape)")
 			}
@@ -456,7 +441,7 @@ func TestStaticNATMatchAddresses6659MultiRejected(t *testing.T) {
 		{"malformed prefix in SECOND slot", "[ 192.0.2.1/32 not-an-address ]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(setTree6659(t,
+			_, err := CompileConfig(parseSetCommands(t,
 				"set security zones security-zone untrust",
 				"set security nat static rule-set rs1 from zone untrust",
 				"set security nat static rule-set rs1 rule r1 match destination-address "+tc.addrs,
@@ -506,7 +491,7 @@ func TestStaticNATMatchAddresses6659MultiRejected(t *testing.T) {
 // Before #6659 that validator read the scalar rule.Match — the FIRST value — so
 // the tail escaped it entirely. It now walks MatchAddresses.
 func TestStaticNATMatchAddresses6659TolerantPathValidatesEveryPrefix(t *testing.T) {
-	cfg, err := CompileConfigLenient(setTree6659(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address [ 192.0.2.1/32 not-an-address ]",
@@ -540,7 +525,7 @@ func TestStaticNATMatchAddresses6659TolerantPathValidatesEveryPrefix(t *testing.
 	}
 	// Negative control on the same path: a well-formed list warns about the
 	// multi-value collapse but must NOT produce a prefix complaint.
-	okCfg, err := CompileConfigLenient(setTree6659(t,
+	okCfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address [ 192.0.2.1/32 192.0.2.2/32 ]",
@@ -562,7 +547,7 @@ func TestStaticNATMatchAddresses6659TolerantPathValidatesEveryPrefix(t *testing.
 func staticNAT6659Trees(t *testing.T, match, then string) map[string]*ConfigTree {
 	t.Helper()
 	return map[string]*ConfigTree{
-		"flat-set": setTree6659(t,
+		"flat-set": parseSetCommands(t,
 			"set security zones security-zone untrust",
 			"set security nat static rule-set rs1 from zone untrust",
 			"set security nat static rule-set rs1 rule r1 match destination-address "+match,
@@ -689,7 +674,7 @@ func TestStaticNATMatchAddresses6659ThenSideKeepsInstalledPair(t *testing.T) {
 // ordinary single-prefix rule must compile exactly as before, with Match still
 // carrying the prefix the dataplane snapshot lowers to.
 func TestStaticNATMatchAddresses6659SingleUnchanged(t *testing.T) {
-	cfg := mustCompile6659(t, setTree6659(t,
+	cfg := mustCompile6659(t, parseSetCommands(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address 192.0.2.1/32",
@@ -740,7 +725,7 @@ func TestForwardingTableExport6659DanglingRefInAnySlot(t *testing.T) {
 		{"p1 UNDEFINED (control — already rejected)", "p2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(setTree6659(t,
+			_, err := CompileConfig(parseSetCommands(t,
 				"set policy-options policy-statement "+tc.defined+" then accept",
 				"set routing-options forwarding-table export [ p1 p2 ]",
 			))
@@ -773,7 +758,7 @@ func TestForwardingTableExport6659DanglingRefInAnySlot(t *testing.T) {
 // slot-1 read survive on the dangling test.
 func TestForwardingTableExport6659MultiRejected(t *testing.T) {
 	const multiMsg = "forwarding-table export declares 2 policies"
-	_, err := CompileConfig(setTree6659(t,
+	_, err := CompileConfig(parseSetCommands(t,
 		"set policy-options policy-statement p1 then accept",
 		"set policy-options policy-statement p2 then accept",
 		"set routing-options forwarding-table export [ p1 p2 ]",
@@ -796,7 +781,7 @@ func TestForwardingTableExport6659SingleUnchanged(t *testing.T) {
 		name string
 		tree *ConfigTree
 	}{
-		{"flat-set", setTree6659(t,
+		{"flat-set", parseSetCommands(t,
 			"set policy-options policy-statement p1 then accept",
 			"set routing-options forwarding-table export p1")},
 		{"hier block", parseHierText(t, `
@@ -836,7 +821,7 @@ func TestProxyARPAddresses6659BothShapes(t *testing.T) {
 		name string
 		tree *ConfigTree
 	}{
-		{"flat-set bracket", setTree6659(t,
+		{"flat-set bracket", parseSetCommands(t,
 			"set security nat proxy-arp interface ge-0/0/0 address [ 192.0.2.1 192.0.2.2 ]")},
 		{"hier block", parseHierText(t, `
 security { nat { proxy-arp { interface ge-0/0/0 { address { 192.0.2.1; 192.0.2.2; } } } } }`)},
@@ -863,7 +848,7 @@ func proxyARP6659Trees(t *testing.T, addrs ...string) map[string]*ConfigTree {
 		block.WriteString("; ")
 	}
 	return map[string]*ConfigTree{
-		"flat-set bracket": setTree6659(t,
+		"flat-set bracket": parseSetCommands(t,
 			"set security nat proxy-arp interface ge-0/0/0 address "+bracket),
 		"hier block": parseHierText(t,
 			"security { nat { proxy-arp { interface ge-0/0/0 { address { "+block.String()+"} } } } }"),
@@ -1029,7 +1014,7 @@ event-options {
 	})
 
 	t.Run("two proxy-arp interfaces stay independent", func(t *testing.T) {
-		cfg := mustCompile6659(t, setTree6659(t,
+		cfg := mustCompile6659(t, parseSetCommands(t,
 			"set security nat proxy-arp interface ge-0/0/0 address [ 192.0.2.1 192.0.2.2 ]",
 			"set security nat proxy-arp interface ge-0/0/1 address [ 198.51.100.1 198.51.100.2 ]",
 		))
@@ -1052,7 +1037,7 @@ event-options {
 	})
 
 	t.Run("two static NAT rules stay independent", func(t *testing.T) {
-		cfg := mustCompile6659(t, setTree6659(t,
+		cfg := mustCompile6659(t, parseSetCommands(t,
 			"set security zones security-zone untrust",
 			"set security nat static rule-set rs1 from zone untrust",
 			"set security nat static rule-set rs1 rule r1 match destination-address 192.0.2.1/32",
@@ -1089,7 +1074,7 @@ func TestProxyARPAddresses6659RangeStillExpands(t *testing.T) {
 		name string
 		tree *ConfigTree
 	}{
-		{"flat-set range", setTree6659(t,
+		{"flat-set range", parseSetCommands(t,
 			"set security nat proxy-arp interface ge-0/0/0 address 192.0.2.1 to 192.0.2.3")},
 		{"hier range", parseHierText(t, `
 security { nat { proxy-arp { interface ge-0/0/0 { address 192.0.2.1 to 192.0.2.3; } } } }`)},

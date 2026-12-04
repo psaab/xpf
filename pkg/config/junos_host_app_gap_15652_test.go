@@ -16,7 +16,7 @@ func TestJunosHostShadowedAndSet15652(t *testing.T) {
 			"set applications application junos-ssh protocol tcp",
 			"set applications application junos-ssh destination-port 2222",
 		)
-		cfg := compileGap7374(t, lines)
+		cfg := compileSetStrict(t, lines...)
 		ws := junosHostWarnings7374(t, cfg)
 		found := false
 		for _, w := range ws {
@@ -35,7 +35,7 @@ func TestJunosHostShadowedAndSet15652(t *testing.T) {
 			"set applications application junos-ssh protocol tcp",
 			"set applications application junos-ssh destination-port 22",
 		)
-		cfg := compileGap7374(t, lines)
+		cfg := compileSetStrict(t, lines...)
 		for _, w := range junosHostWarnings7374(t, cfg) {
 			if strings.Contains(w, "application-restricted permit") {
 				t.Fatalf("user junos-ssh tcp/22 covering ssh must be silent, got %s", w)
@@ -48,7 +48,7 @@ func TestJunosHostShadowedAndSet15652(t *testing.T) {
 		lines = append(lines,
 			"set applications application-set mgmt-set application junos-ssh",
 		)
-		cfg := compileGap7374(t, lines)
+		cfg := compileSetStrict(t, lines...)
 		found := false
 		for _, w := range junosHostWarnings7374(t, cfg) {
 			if strings.Contains(w, "application-restricted permit") {
@@ -69,7 +69,7 @@ func TestJunosHostShadowedAndSet15652(t *testing.T) {
 		lines = append(lines,
 			"set applications application multiapp term t2 protocol tcp destination-port 2222",
 		)
-		cfg := compileGap7374(t, lines)
+		cfg := compileSetStrict(t, lines...)
 		found := false
 		for _, w := range junosHostWarnings7374(t, cfg) {
 			if strings.Contains(w, "application-restricted permit") {
@@ -83,7 +83,7 @@ func TestJunosHostShadowedAndSet15652(t *testing.T) {
 
 	t.Run("predefined application-set permit warns", func(t *testing.T) {
 		lines := policyBase7374([]string{"junos-sip"}, []string{"ssh"})
-		cfg := compileGap7374(t, lines)
+		cfg := compileSetStrict(t, lines...)
 		found := false
 		for _, w := range junosHostWarnings7374(t, cfg) {
 			if strings.Contains(w, "application-restricted permit") {

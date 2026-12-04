@@ -6,10 +6,10 @@ import "testing"
 // is captured and warned as accepted-but-inert. RED on revert: the token is
 // dropped (unknown-keyword ignored) → no field, no advisory.
 func TestFirewallInterfaceSpecificAdvisory(t *testing.T) {
-	cfg := compileHB167(t, []string{
+	cfg := compileSetStrict(t,
 		"set firewall family inet filter guard interface-specific",
 		"set firewall family inet filter guard term t1 then accept",
-	})
+	)
 	filter := cfg.Firewall.FiltersInet["guard"]
 	if filter == nil || !filter.InterfaceSpecific {
 		t.Fatalf("expected filter guard InterfaceSpecific=true, got %#v", filter)
@@ -27,13 +27,13 @@ func TestFirewallInterfaceSpecificAdvisory(t *testing.T) {
 // someone reinstates the retracted warning, which would tell an operator their
 // working classifier does nothing.
 func TestCoSInetPrecedenceExpAdvisory(t *testing.T) {
-	cfg := compileHB167(t, []string{
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 best-effort",
 		"set class-of-service classifiers inet-precedence prec-cl forwarding-class best-effort loss-priority low code-points 0",
 		"set class-of-service rewrite-rules inet-precedence prec-rw forwarding-class best-effort loss-priority low code-point 0",
 		"set class-of-service rewrite-rules exp exp-rw forwarding-class best-effort loss-priority low code-point 0",
 		"set system dataplane-type userspace",
-	})
+	)
 	cos := cfg.ClassOfService
 	if len(cos.INetPrecedenceClassifiers) == 0 {
 		t.Fatal("expected inet-precedence classifier name recorded")

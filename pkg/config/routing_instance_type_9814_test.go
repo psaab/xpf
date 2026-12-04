@@ -22,21 +22,6 @@ import (
 //
 // RED on base: every reject/warn assertion below fails; the controls pass.
 
-func tree9814(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 func braced9814(t *testing.T, body string) *ConfigTree {
 	t.Helper()
 	tree, perrs := NewParser("routing-instances { V9814 { " + body + " } }").Parse()
@@ -57,7 +42,7 @@ func TestRoutingInstanceTypeStrictRejectsUnknown9814(t *testing.T) {
 		{"junos-vpls", "vpls"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setTree := tree9814(t, "set routing-instances V9814 instance-type "+tc.typ)
+			setTree := parseSetCommands(t, "set routing-instances V9814 instance-type "+tc.typ)
 			if err := SchemaValidate(setTree); err == nil || !strings.Contains(err.Error(), tc.typ) {
 				t.Errorf("SchemaValidate(set) accepted instance-type %q; want rejection naming the value, got: %v", tc.typ, err)
 			}
@@ -104,7 +89,7 @@ func TestRoutingInstanceTypeSupportedAndOmittedAccepted9814(t *testing.T) {
 		})
 	}
 	for _, typ := range []string{"forwarding", "virtual-router", "vrf"} {
-		tree := tree9814(t, "set routing-instances V9814 instance-type "+typ)
+		tree := parseSetCommands(t, "set routing-instances V9814 instance-type "+typ)
 		if err := SchemaValidate(tree); err != nil {
 			t.Errorf("SchemaValidate(set) rejected instance-type %q: %v", typ, err)
 		}
@@ -119,7 +104,7 @@ func TestRoutingInstanceTypeSupportedAndOmittedAccepted9814(t *testing.T) {
 // supported values and an omitted type.
 func TestRoutingInstanceTypeLenientWarns9814(t *testing.T) {
 	for _, typ := range []string{"forwardng", "bogus", "no-forwarding", "l2vpn", "vpls"} {
-		tree := tree9814(t, "set routing-instances V9814 instance-type "+typ)
+		tree := parseSetCommands(t, "set routing-instances V9814 instance-type "+typ)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("lenient compile of instance-type %q rejected (#1960 no-brick): %v", typ, err)
@@ -145,7 +130,7 @@ func TestRoutingInstanceTypeLenientWarns9814(t *testing.T) {
 		{"vrf", []string{"set routing-instances V9814 instance-type vrf"}},
 		{"omitted", []string{"set routing-instances V9814 interface ge-0/0/0.0"}},
 	} {
-		tree := tree9814(t, tc.lines...)
+		tree := parseSetCommands(t, tc.lines...)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("lenient compile of %s instance: %v", tc.name, err)
@@ -180,7 +165,7 @@ func TestRoutingInstanceVpnStatementsWarn9814(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.kw+"/set", func(t *testing.T) {
-			tree := tree9814(t,
+			tree := parseSetCommands(t,
 				"set routing-instances V9814 instance-type vrf",
 				tc.set,
 			)
@@ -189,7 +174,7 @@ func TestRoutingInstanceVpnStatementsWarn9814(t *testing.T) {
 				t.Fatalf("strict compile rejected %s (must stay accepted per #9323): %v", tc.kw, err)
 			}
 			check(t, "strict", cfg, tc.kw)
-			lcfg, err := CompileConfigLenient(tree9814(t,
+			lcfg, err := CompileConfigLenient(parseSetCommands(t,
 				"set routing-instances V9814 instance-type vrf",
 				tc.set,
 			))
@@ -305,7 +290,7 @@ func TestRoutingInstanceTypeShapes9814(t *testing.T) {
 		}
 	})
 	t.Run("groups-inherited-bogus-rejects", func(t *testing.T) {
-		tree := tree9814(t,
+		tree := parseSetCommands(t,
 			"set groups G routing-instances V9814 instance-type bogus",
 			"set routing-instances V9814 interface ge-0/0/0.0",
 			"set routing-instances apply-groups G",

@@ -17,22 +17,6 @@ import (
 // Flat-set syntax MUST be built with ParseSetCommand/SetPath, never NewParser
 // (the parser merges newline-separated set lines into one giant node).
 
-// buildEventWithinFlat builds a config tree from flat `set ...` lines.
-func buildEventWithinFlat(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		keys, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(keys); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestEventWithinValidAcceptedAtCommit proves a well-formed within/trigger
 // clause still commits — both trigger on and trigger until, in both AST
 // shapes. This is the guard that the new strict gate is not over-rejecting.
@@ -60,7 +44,7 @@ func TestEventWithinValidAcceptedAtCommit(t *testing.T) {
 
 	// Flat set — on and until.
 	for _, trig := range []string{"trigger on 3", "trigger until 4"} {
-		flat := buildEventWithinFlat(t,
+		flat := parseSetCommands(t,
 			"set event-options policy P within 60 "+trig,
 		)
 		if _, err := CompileConfig(flat); err != nil {
@@ -137,7 +121,7 @@ func TestEventWithinRejectedAtCommit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildEventWithinFlat(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig accepted a malformed within/trigger (%v); want a strict reject", tc.cmds)
@@ -157,7 +141,7 @@ func TestEventWithinRejectedAtCommit(t *testing.T) {
 // AST shapes.
 func TestEventWithinBothOnUntilRejected(t *testing.T) {
 	// Flat set — trigger on 3 then trigger until 5 land as sibling children.
-	flat := buildEventWithinFlat(t,
+	flat := parseSetCommands(t,
 		"set event-options policy P within 60 trigger on 3",
 		"set event-options policy P within 60 trigger until 5",
 	)
@@ -195,7 +179,7 @@ func TestEventWithinBothOnUntilRejected(t *testing.T) {
 // the node still boots (#1960 fail-closed-on-load doctrine). The engine then
 // fails CLOSED on the leftover 0 threshold (TestWithin_ZeroThreshold_...).
 func TestEventWithinLenientDowngradesToWarning(t *testing.T) {
-	tree := buildEventWithinFlat(t,
+	tree := parseSetCommands(t,
 		"set event-options policy P within bogus trigger on 3",
 	)
 	cfg, err := CompileConfigLenient(tree)

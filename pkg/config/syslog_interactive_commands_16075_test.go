@@ -46,7 +46,7 @@ func interactiveWarnings16075(cfg *Config) []string {
 }
 
 func TestInteractiveCommandsWarnsOnFileDestination16075(t *testing.T) {
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system syslog file audit interactive-commands info",
 	)
 	got := interactiveWarnings16075(cfg)
@@ -61,7 +61,7 @@ func TestInteractiveCommandsWarnsOnFileDestination16075(t *testing.T) {
 }
 
 func TestInteractiveCommandsWarnsOnHostAndUser16075(t *testing.T) {
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system syslog host 10.0.0.1 interactive-commands info",
 		"set system syslog user * interactive-commands notice",
 	)
@@ -81,7 +81,7 @@ func TestInteractiveCommandsWarnsOncePerDestination16075(t *testing.T) {
 	// Two selectors naming the facility on one destination (with another
 	// facility between them) must warn once for that destination, not
 	// once per selector.
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system syslog file audit interactive-commands info",
 		"set system syslog file audit daemon info",
 		"set system syslog file audit interactive-commands warning",
@@ -120,7 +120,7 @@ func TestInteractiveCommandsWarnsOnCommaSeparatedSelector16075(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := compileSyslogSinks(t, tc.line)
+			cfg := compileSetStrict(t, tc.line)
 			got := interactiveWarnings16075(cfg)
 			if len(got) != 1 {
 				t.Fatalf("want exactly 1 #16075 warning for comma-separated selector, got %v (all warnings: %v)", got, ValidateConfig(cfg))
@@ -133,7 +133,7 @@ func TestInteractiveCommandsWarnsOnCommaSeparatedSelector16075(t *testing.T) {
 }
 
 func TestInteractiveCommandsSilentForOtherFacilities16075(t *testing.T) {
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system syslog file messages daemon info",
 		"set system syslog file messages change-log any",
 		"set system syslog file messages auth,daemon info",
@@ -146,7 +146,7 @@ func TestInteractiveCommandsSilentForOtherFacilities16075(t *testing.T) {
 }
 
 func TestInteractiveCommandsSilentWhenAbsent16075(t *testing.T) {
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system host-name fw1",
 	)
 	if got := interactiveWarnings16075(cfg); len(got) != 0 {

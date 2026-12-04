@@ -68,7 +68,7 @@ func TestVRRPGroupPriorityOutOfRangeFailsCommit(t *testing.T) {
 	// packed hierarchical one-liner and the structured flat-set must reject.
 	for _, priority := range []string{"256", "300", "0", "-1", "65536"} {
 		t.Run("structured/priority="+priority, func(t *testing.T) {
-			tree := replaySetLines(t, vrrpGroupPrioritySetLines(priority))
+			tree := parseSetCommands(t, vrrpGroupPrioritySetLines(priority)...)
 			assertPriorityRejected(t, tree, priority)
 		})
 		t.Run("packed/priority="+priority, func(t *testing.T) {
@@ -109,7 +109,7 @@ func TestVRRPGroupPriorityInRangeCommits(t *testing.T) {
 	// weights, must commit cleanly with no rejection and no warning.
 	for _, priority := range []string{"1", "100", "200", "255"} {
 		t.Run("structured/priority="+priority, func(t *testing.T) {
-			tree := replaySetLines(t, vrrpGroupPrioritySetLines(priority))
+			tree := parseSetCommands(t, vrrpGroupPrioritySetLines(priority)...)
 			assertPriorityAccepted(t, tree, priority)
 		})
 		t.Run("packed/priority="+priority, func(t *testing.T) {

@@ -5,25 +5,6 @@ import (
 	"testing"
 )
 
-// buildTree3958 compiles a flat set-command list into a ConfigTree via the
-// ParseSetCommand + SetPath loop the CLI uses (NewParser merges newline-
-// separated set lines into one node and must not be used for set syntax — see
-// CLAUDE.md "Testing flat set syntax").
-func buildTree3958(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // policyAddrBookWarnings returns the "not in address-book" warnings emitted by
 // ValidateConfig for a POLICY source/destination-address reference. It excludes
 // the distinct address-set MEMBER warning ("address-set %q: member ...") which
@@ -86,7 +67,7 @@ func TestValidateWarnAddressRefFormsNoFalsePositive(t *testing.T) {
 		"set security policies from-zone lan to-zone wan policy named match application any",
 		"set security policies from-zone lan to-zone wan policy named then deny",
 	}
-	tree := buildTree3958(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		// The strict gate accepts every one of these forms; a failure here would
@@ -114,7 +95,7 @@ func TestValidateWarnAddressRefUndefinedStillWarns(t *testing.T) {
 		"set security policies from-zone lan to-zone wan policy p match application any",
 		"set security policies from-zone lan to-zone wan policy p then permit",
 	}
-	tree := buildTree3958(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient compile must not fail on a typo'd policy address: %v", err)

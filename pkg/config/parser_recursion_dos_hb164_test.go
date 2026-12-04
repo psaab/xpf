@@ -66,9 +66,9 @@ func TestLexerBracketListStillCollapses(t *testing.T) {
 
 	// Full flat-set path still collapses the list onto one leaf (#2419 pin
 	// preserved by the iterative lexer).
-	tree := flatSetTree(t, []string{
+	tree := parseSetCommands(t,
 		"set firewall family inet filter F term T from protocol [ tcp udp icmp ]",
-	})
+	)
 	keys := fromCriterionKeys(t, tree, "protocol")
 	if strings.Join(keys, ",") != "protocol,tcp,udp,icmp" {
 		t.Fatalf("flat-set bracket list Keys=%v, want [protocol tcp udp icmp]", keys)

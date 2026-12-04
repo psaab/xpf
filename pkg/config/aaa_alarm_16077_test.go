@@ -15,7 +15,7 @@ import (
 // the alarm from that marker.
 
 func TestUnimplementedAAALeavesRetainedOnLenientCompile16077(t *testing.T) {
-	tree := aaaTree10831(t, "set system radius-server 192.0.2.10 secret s3cr3t-16077")
+	tree := parseSetCommands(t, "set system radius-server 192.0.2.10 secret s3cr3t-16077")
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
@@ -44,13 +44,13 @@ func TestUnimplementedAAALeavesRetainedOnLenientCompile16077(t *testing.T) {
 
 func TestUnimplementedAAALeavesStrictAndCleanStayEmpty16077(t *testing.T) {
 	// Strict compile refuses outright and retains nothing.
-	if _, err := CompileConfig(aaaTree10831(t, "set system tacplus-server 192.0.2.20 secret x")); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, "set system tacplus-server 192.0.2.20 secret x")); err == nil {
 		t.Fatal("strict compile accepted tacplus-server")
 	}
 	if got := UnimplementedAAAWarnings(nil); got != nil {
 		t.Fatalf("nil config alarms = %v, want nil", got)
 	}
-	clean, err := CompileConfigLenient(aaaTree10831(t, "set system host-name fw1"))
+	clean, err := CompileConfigLenient(parseSetCommands(t, "set system host-name fw1"))
 	if err != nil {
 		t.Fatalf("clean lenient compile: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestUnimplementedAAALeavesStrictAndCleanStayEmpty16077(t *testing.T) {
 }
 
 func TestUnimplementedAAALeavesMultipleAndDeduped16077(t *testing.T) {
-	tree := aaaTree10831(t,
+	tree := parseSetCommands(t,
 		"set system radius-server 192.0.2.10 secret x",
 		"set system tacplus-server 192.0.2.20 secret y",
 		"set system radius-server 192.0.2.11 secret z",

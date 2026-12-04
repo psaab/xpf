@@ -12,12 +12,12 @@ import (
 // class must compile with the Junos permission set mapped to the coarse xpf
 // model, and the compiler must emit the accept-with-advisory warning.
 func TestCustomLoginClassCommitsWithAdvisory(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system login class noc-admin permissions all",
 		"set system login class noc-admin idle-timeout 30",
 		"set system login user bob class noc-admin",
 		"set system login user bob uid 2001",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
@@ -58,10 +58,10 @@ func TestCustomLoginClassCommitsWithAdvisory(t *testing.T) {
 // control/maint from a narrow token; on the read axis this WIDENS the token
 // to whole-box non-secret read — #16638, stated by the commit advisory).
 func TestCustomLoginClassPermissionMapping(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system login class ops permissions [ view clear network interface-control ]",
 		"set system login user carol class ops",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
@@ -88,9 +88,9 @@ func TestCustomLoginClassPermissionMapping(t *testing.T) {
 // a user referencing a class that is neither built-in nor defined must still
 // be rejected at commit.
 func TestUndefinedLoginClassStillRejected(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system login user dave class ghost-class",
-	})
+	)
 	// Since #15717 the post-compile gate rejects the undefined class
 	// during CompileConfig itself; assert that first, then (via the
 	// lenient compile, which downgrades the new gate) prove the
@@ -169,11 +169,11 @@ func TestCustomLoginClassNoPrivEsc(t *testing.T) {
 // by refusal: an operator must never silently get a class weaker OR stronger
 // than they wrote.
 func TestCustomLoginClassDenyCommandsIsEnforcedNotRejected(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system login class limited permissions all",
 		`set system login class limited deny-commands "request system reboot"`,
 		"set system login user carol class limited",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("a deny-commands class must commit now that #7172 enforces it: %v", err)

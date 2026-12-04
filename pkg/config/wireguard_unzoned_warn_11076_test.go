@@ -18,7 +18,7 @@ func TestWireGuardUnzonedTunnelWarns11076(t *testing.T) {
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 	}
-	cfg, err := CompileConfig(buildTree4953(t, lines))
+	cfg, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestWireGuardUnzonedTunnelWarns11076(t *testing.T) {
 	// CONTROL: zoning the tunnel interface silences the warning.
 	zoned := append(append([]string{}, lines...),
 		"set security zones security-zone trust interfaces wg0")
-	cfg2, err := CompileConfig(buildTree4953(t, zoned))
+	cfg2, err := CompileConfig(parseSetCommands(t, zoned...))
 	if err != nil {
 		t.Fatalf("CompileConfig(zoned): %v", err)
 	}
@@ -65,7 +65,7 @@ func TestWireGuardOuterSourceControlsZoneWarnings12119(t *testing.T) {
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 	}
-	owned, err := CompileConfig(buildTree4953(t, lines))
+	owned, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfig(owned source): %v", err)
 	}
@@ -79,7 +79,7 @@ func TestWireGuardOuterSourceControlsZoneWarnings12119(t *testing.T) {
 	unownedLines[1] = "set interfaces wg0 tunnel source 203.0.113.200"
 	// The unowned value is syntactically valid, matching a source typo that
 	// previously produced no scoped-source warning.
-	unowned, err := CompileConfig(buildTree4953(t, unownedLines))
+	unowned, err := CompileConfig(parseSetCommands(t, unownedLines...))
 	if err != nil {
 		t.Fatalf("CompileConfig(unowned source): %v", err)
 	}

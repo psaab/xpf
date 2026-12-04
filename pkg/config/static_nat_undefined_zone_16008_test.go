@@ -18,21 +18,6 @@ import (
 // makes strict CompileConfig accept the typo and every test below fail
 // (strict accepts, no tolerant warning/record).
 
-func staticZoneTree16008(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func staticBadCmds16008() []string {
 	return []string{
 		"set security zones security-zone trust",
@@ -43,7 +28,7 @@ func staticBadCmds16008() []string {
 }
 
 func TestStaticNATUndefinedZoneStrictRejected16008(t *testing.T) {
-	_, err := CompileConfig(staticZoneTree16008(t, staticBadCmds16008()...))
+	_, err := CompileConfig(parseSetCommands(t, staticBadCmds16008()...))
 	if err == nil {
 		t.Fatal("strict CompileConfig accepted undefined static-NAT from-zone; want reject")
 	}
@@ -58,7 +43,7 @@ func TestStaticNATUndefinedZoneStrictRejected16008(t *testing.T) {
 }
 
 func TestStaticNATUndefinedZoneLenientWarnsAndRecords16008(t *testing.T) {
-	cfg, err := CompileConfigLenient(staticZoneTree16008(t, staticBadCmds16008()...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, staticBadCmds16008()...))
 	if err != nil {
 		t.Fatalf("lenient CompileConfig rejected undefined static zone (#1960 no-brick): %v", err)
 	}
@@ -101,7 +86,7 @@ func TestStaticNATDefinedAndUnscopedZonesCommit16008(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg, err := CompileConfig(staticZoneTree16008(t, cmds...))
+			cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 			if err != nil {
 				t.Fatalf("valid static NAT (%s) rejected: %v", name, err)
 			}

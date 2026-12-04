@@ -5,21 +5,6 @@ import (
 	"testing"
 )
 
-func buildProtocolMembershipTree11310(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 func protocolMembershipInterface11310() string {
 	return "set interfaces ge-0/0/1 unit 0 family inet address 192.0.2.1/24"
 }
@@ -64,7 +49,7 @@ func TestProtocolInterfaceMembershipRejected11310(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildProtocolMembershipTree11310(t, tc.lines...))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if err == nil {
 				t.Fatal("strict compile accepted a protocol interface reference with mismatched instance ownership")
 			}
@@ -78,7 +63,7 @@ func TestProtocolInterfaceMembershipRejected11310(t *testing.T) {
 }
 
 func TestProtocolInterfaceMembershipWarnsOnTolerantCompile11310(t *testing.T) {
-	cfg, err := CompileConfigLenient(buildProtocolMembershipTree11310(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		protocolMembershipInterface11310(),
 		"set routing-instances blue instance-type virtual-router",
 		"set routing-instances blue interface ge-0/0/1.0",
@@ -99,7 +84,7 @@ func TestProtocolInterfaceMembershipWarnsOnTolerantCompile11310(t *testing.T) {
 func TestProtocolInterfaceMembershipTunnelWarnsOnTolerantCompile11310(t *testing.T) {
 	lines := append(interfaceTunnelMembershipLines11310(),
 		"set protocols ospf area 0.0.0.0 interface gr-0/0/0")
-	cfg, err := CompileConfigLenient(buildProtocolMembershipTree11310(t, lines...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant compile rejected a legacy tunnel ownership mismatch: %v", err)
 	}
@@ -146,7 +131,7 @@ func TestProtocolInterfaceMembershipControls11310(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := CompileConfig(buildProtocolMembershipTree11310(t, tc.lines...)); err != nil {
+			if _, err := CompileConfig(parseSetCommands(t, tc.lines...)); err != nil {
 				t.Fatalf("valid protocol interface ownership was rejected: %v", err)
 			}
 		})
@@ -344,7 +329,7 @@ func TestProtocolInterfaceMembershipTunnelStanzaClaims11310(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildProtocolMembershipTree11310(t, tc.lines...))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if err == nil && tc.wantErr {
 				t.Fatal("strict compile accepted a protocol reference with a mismatched tunnel owner")
 			}
@@ -366,7 +351,7 @@ func TestProtocolMembershipGatePreservesDualClaimFirstError11310(t *testing.T) {
 		"set routing-instances red interface gr-0/0/0",
 		"set protocols ospf area 0.0.0.0 interface gr-0/0/0",
 	)
-	_, err := CompileConfig(buildProtocolMembershipTree11310(t, lines...))
+	_, err := CompileConfig(parseSetCommands(t, lines...))
 	if err == nil {
 		t.Fatal("strict compile accepted conflicting tunnel and member ownership")
 	}

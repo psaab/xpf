@@ -115,8 +115,9 @@ func TestInvalid15270(t *testing.T) {
 	// flat invalid global source via SchemaValidate
 	tree := &config.ConfigTree{}
 	for _, cmd := range []string{"set security log source-address not-an-ip", "set security log stream s host 192.0.2.1"} {
-		path, _ := config.ParseSetCommand(cmd)
-		_ = tree.SetPath(path)
+		if err := config.ApplySetLine(tree, cmd); err != nil {
+			t.Fatalf("ApplySetLine(%q): %v", cmd, err)
+		}
 	}
 	if err := config.SchemaValidate(tree); err == nil {
 		t.Fatalf("flat bad global source-address accepted")

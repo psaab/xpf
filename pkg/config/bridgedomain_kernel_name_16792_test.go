@@ -82,14 +82,14 @@ func TestBridgeDomainKernelNameExactLimitAccepted16792(t *testing.T) {
 }
 
 func TestBridgeDomainKernelNameASTUnion16792(t *testing.T) {
-	tree := setTree11391(t,
+	tree := parseSetCommands(t,
 		"set groups g1 bridge-domains customer-vlan-100 vlan-id-list 100",
 		"set apply-groups g1",
 	)
 	if _, err := CompileConfig(tree); err == nil || !strings.Contains(err.Error(), "customer-vlan-100") {
 		t.Fatalf("applied-group long name must reject, got %v", err)
 	}
-	tree2 := setTree11391(t,
+	tree2 := parseSetCommands(t,
 		"set groups node0 bridge-domains customer-vlan-100 vlan-id-list 100",
 		`set apply-groups "${node}"`,
 	)

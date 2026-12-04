@@ -25,21 +25,6 @@ import (
 //
 // Flat-set / bracketed syntax MUST be built with ParseSetCommand/SetPath — the
 // bracket stripping and the flat-set token collapse only happen there.
-func build3673Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestPolicyMatchSwallowedZoneTokenRejected is the primary fail-on-revert
 // anchor. Each case defines applications named "from-zone"/"to-zone" (and any
 // extra operand token) so the #3144 undefined-application gate and the
@@ -109,7 +94,7 @@ func TestPolicyMatchSwallowedZoneTokenRejected(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := build3673Tree(t, append(append([]string{}, base...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, base...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig accepted a swallowed structural match keyword; want commit rejection (#3673)")
@@ -129,7 +114,7 @@ func TestPolicyMatchSwallowedZoneTokenRejected(t *testing.T) {
 // zone token — it compiles and records a warning naming the keyword, so an
 // already-persisted config an older binary accepted still boots (#1960).
 func TestPolicyMatchSwallowedZoneTokenLenientWarns(t *testing.T) {
-	tree := build3673Tree(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set applications application from-zone protocol tcp destination-port 1",
@@ -163,7 +148,7 @@ func TestPolicyMatchSwallowedZoneTokenLenientWarns(t *testing.T) {
 // its own match context (a registered sibling, #3148) is untouched.
 func TestPolicyMatchLegitimateAppListNotOverRejectedBy3673(t *testing.T) {
 	t.Run("zone-pair bracketed application list", func(t *testing.T) {
-		tree := build3673Tree(t,
+		tree := parseSetCommands(t,
 			"set security zones security-zone trust",
 			"set security zones security-zone untrust",
 			"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -176,7 +161,7 @@ func TestPolicyMatchLegitimateAppListNotOverRejectedBy3673(t *testing.T) {
 		}
 	})
 	t.Run("global policy from-zone/to-zone match context still commits", func(t *testing.T) {
-		tree := build3673Tree(t,
+		tree := parseSetCommands(t,
 			"set security zones security-zone trust",
 			"set security zones security-zone untrust",
 			"set security policies global policy g match source-address any",

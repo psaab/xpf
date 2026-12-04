@@ -51,7 +51,7 @@ func TestDHCPPoolNoSubnetRefusedAtCommit15029(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(dupSubnetTree9785(t, tc.lines...))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("CONTROL BROKE: want the config to commit, got %v", err)
@@ -74,11 +74,11 @@ func TestDHCPPoolNoSubnetRefusedAtCommit15029(t *testing.T) {
 // persisted config still boots (#1960), while the strict path refuses.
 func TestDHCPPoolNoSubnetLenientGate15029(t *testing.T) {
 	lines := dhcpPool14601("dhcp-local-server", "g1", "p1", "", "", "", "", "10.0.61.53")
-	if _, err := CompileConfig(dupSubnetTree9785(t, lines...)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil {
 		t.Fatal("CompileConfig: want the subnet-less pool refused, got a clean compile")
 	}
 	const warn = "DHCP pool value (downgraded to warning on tolerant path)"
-	cfg, err := CompileConfigLenient(dupSubnetTree9785(t, lines...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: want a warning, not an error: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestDHCPPoolNoSubnetLenientGate15029(t *testing.T) {
 	if !strings.Contains(strings.Join(cfg.Warnings, " "), "subnet") {
 		t.Fatalf("CompileConfigLenient: warning must name the subnet: %+v", cfg.Warnings)
 	}
-	cfgN, errN := CompileConfigForNodeLenient(dupSubnetTree9785(t, lines...), 0)
+	cfgN, errN := CompileConfigForNodeLenient(parseSetCommands(t, lines...), 0)
 	if errN != nil {
 		t.Fatalf("CompileConfigForNodeLenient: want a warning, not an error: %v", errN)
 	}

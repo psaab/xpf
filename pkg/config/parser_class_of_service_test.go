@@ -2054,24 +2054,6 @@ func TestCompileClassOfServiceAcceptsBoundaryCodePoints(t *testing.T) {
 	}
 }
 
-// buildCoSTree4021 applies flat-set lines via ParseSetCommand + SetPath (the
-// only correct way to test set syntax; NewParser merges newline-separated set
-// lines into one node).
-func buildCoSTree4021(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 // #4021: an interface-level CoS binding (`class-of-service interfaces geX
 // scheduler-map M` with no `unit`) must produce a LIVE per-unit binding. On
 // revert (compiler reads only per-unit `unit` children) cos.Interfaces[geX]
@@ -2094,7 +2076,7 @@ func TestCompileClassOfServiceInterfaceLevelBinding4021(t *testing.T) {
 		"set class-of-service interfaces ge-0/0/2 rewrite-rules dscp wan-rewrite",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2146,7 +2128,7 @@ func TestCompileClassOfServiceUnitOverridesInterfaceLevel4021(t *testing.T) {
 		"set class-of-service interfaces ge-0/0/2 unit 0 scheduler-map unit-map",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2174,7 +2156,7 @@ func TestCompileClassOfServicePerUnitStillWorks4021(t *testing.T) {
 		"set class-of-service interfaces ge-0/0/2 unit 0 scheduler-map edge-map",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2213,7 +2195,7 @@ func TestCompileClassOfServiceBindingNonexistentInterfaceWarnsHB166G6(t *testing
 		"set class-of-service interfaces reth0 unit 80 shaping-rate 3g",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2238,7 +2220,7 @@ func TestCompileClassOfServiceBindingUnconfiguredUnitWarnsHB166G6(t *testing.T) 
 		"set class-of-service interfaces ge-0/0/2 unit 5 shaping-rate 3g",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2261,7 +2243,7 @@ func TestCompileClassOfServiceBindingConfiguredInterfaceNoWarnHB166G6(t *testing
 		"set class-of-service interfaces ge-0/0/2 unit 0 shaping-rate 3g",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2305,7 +2287,7 @@ func TestCompileClassOfServiceBindOnlyTunnelWarningIsNarrow11788(t *testing.T) {
 					"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 					"set security zones security-zone trust interfaces ge-0/0/0.0")
 			}
-			cfg, err := CompileConfig(buildCoSTree4021(t, lines))
+			cfg, err := CompileConfig(parseSetCommands(t, lines...))
 			if err != nil {
 				t.Fatalf("compile error: %v", err)
 			}
@@ -2347,7 +2329,7 @@ func TestCompileClassOfServiceUnitRateOverrideDropsLevelBurstHB166G10(t *testing
 		"set class-of-service interfaces ge-0/0/2 unit 0 shaping-rate 1g",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2377,7 +2359,7 @@ func TestCompileClassOfServiceUnitInheritsLevelRateAndBurstHB166G10(t *testing.T
 		"set class-of-service interfaces ge-0/0/2 unit 0 scheduler-map m",
 		"set system dataplane-type userspace",
 	}
-	tree := buildCoSTree4021(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -2493,10 +2475,10 @@ func TestCompileClassOfServiceLevelBindingWithoutUnitsWarns11785(t *testing.T) {
 	}
 
 	t.Run("zero units", func(t *testing.T) {
-		cfg, err := CompileConfig(buildCoSTree4021(t, []string{
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set interfaces ge-0/0/2 mtu 1500",
 			"set class-of-service interfaces ge-0/0/2 shaping-rate 3g",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("compile error: %v", err)
 		}
@@ -2508,10 +2490,10 @@ func TestCompileClassOfServiceLevelBindingWithoutUnitsWarns11785(t *testing.T) {
 		}
 	})
 	t.Run("Level nil", func(t *testing.T) {
-		cfg, err := CompileConfig(buildCoSTree4021(t, []string{
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set interfaces ge-0/0/2 mtu 1500",
 			"set class-of-service interfaces ge-0/0/2 unit 0 shaping-rate 3g",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("compile error: %v", err)
 		}
@@ -2528,10 +2510,10 @@ func TestCompileClassOfServiceLevelBindingWithoutUnitsWarns11785(t *testing.T) {
 	})
 
 	t.Run("configured unit", func(t *testing.T) {
-		cfg, err := CompileConfig(buildCoSTree4021(t, []string{
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set interfaces ge-0/0/2 unit 0 family inet address 10.0.0.1/24",
 			"set class-of-service interfaces ge-0/0/2 shaping-rate 3g",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("compile error: %v", err)
 		}
@@ -2540,9 +2522,9 @@ func TestCompileClassOfServiceLevelBindingWithoutUnitsWarns11785(t *testing.T) {
 		}
 	})
 	t.Run("missing interfaces stanza", func(t *testing.T) {
-		cfg, err := CompileConfig(buildCoSTree4021(t, []string{
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set class-of-service interfaces ge-0/0/2 shaping-rate 3g",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("compile error: %v", err)
 		}
@@ -2559,11 +2541,11 @@ func TestCompileClassOfServiceLevelBindingWithoutUnitsWarns11785(t *testing.T) {
 	})
 
 	t.Run("delete last unit", func(t *testing.T) {
-		tree := buildCoSTree4021(t, []string{
+		tree := parseSetCommands(t,
 			"set interfaces ge-0/0/2 unit 0 family inet address 10.0.0.1/24",
 			"set interfaces ge-0/0/2 description keep-ifcfg",
 			"set class-of-service interfaces ge-0/0/2 shaping-rate 3g",
-		})
+		)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("initial compile error: %v", err)
@@ -2597,7 +2579,7 @@ func TestCompileClassOfServiceZeroUnitLevelClassifierConflictWarningNames11785(t
 		"set class-of-service interfaces ge-0/0/2 classifiers dscp dscp-cl",
 		"set class-of-service interfaces ge-0/0/2 classifiers inet-precedence prec-cl",
 	)
-	cfg, err := CompileConfig(buildCoSTree4021(t, lines))
+	cfg, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
 	}

@@ -79,7 +79,7 @@ func TestPredefinedApplicationSetPolicyCommits(t *testing.T) {
 				"set security policies from-zone trust to-zone untrust policy p match application "+set,
 				"set security policies from-zone trust to-zone untrust policy p then permit",
 			)
-			tree := buildAppMatchTree(t, cmds...)
+			tree := parseSetCommands(t, cmds...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("CompileConfig: predefined application-set %q should commit clean, got %v", set, err)
 			}
@@ -142,7 +142,7 @@ func TestUnknownApplicationSetStillRejected(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy p match application junos-no-such-set",
 		"set security policies from-zone trust to-zone untrust policy p then permit",
 	)
-	tree := buildAppMatchTree(t, cmds...)
+	tree := parseSetCommands(t, cmds...)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatalf("CompileConfig: expected reject for unknown application-set, got nil")

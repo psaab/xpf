@@ -45,7 +45,7 @@ func relayShapeCases17205(v6 bool) []relayShapeCase17205 {
 		hierSfx = " } } }"
 	}
 	flat := func(lines ...string) func(*testing.T) *ConfigTree {
-		return func(t *testing.T) *ConfigTree { return flatTree9411(t, lines...) }
+		return func(t *testing.T) *ConfigTree { return parseSetCommands(t, lines...) }
 	}
 	hier := func(body string) func(*testing.T) *ConfigTree {
 		return func(t *testing.T) *ConfigTree { return parseHierText(t, hierPfx+body+hierSfx) }
@@ -246,7 +246,7 @@ func TestDHCPRelayPackedVersusList17205(t *testing.T) {
 		want string
 	}{
 		{"hier packed remainder", hier("group G6 { active-server-group SG6; interface ge-0/0/0.0 disable; }"), "disable"},
-		{"flat packed remainder", flatTree9411(t,
+		{"flat packed remainder", parseSetCommands(t,
 			"set forwarding-options dhcp-relay dhcpv6 server-group SG6 2001:db8:9::9",
 			"set forwarding-options dhcp-relay dhcpv6 group G6 active-server-group SG6",
 			"set forwarding-options dhcp-relay dhcpv6 group G6 interface ge-0/0/0.0 disable"), "disable"},

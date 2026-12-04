@@ -23,21 +23,6 @@ import (
 // verdict (e.g. a blanket ".0" strip or a LinuxIfName-only compare) and a
 // C0 survivor reds instead.
 
-func undeclaredIfaceTree15206(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range lines {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // declaredFixture15206 declares ge-0/0/1 (bare, unit 0, VLAN unit 80),
 // reth1 on member ge-0/0/2 (units 0 and 80 with vlan-id 180), and a
 // dotted interface name declared exactly as authored (#8994).
@@ -140,7 +125,7 @@ func TestUndeclaredDHCPServerInterfaceRefRefusedAtCommit15206(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(undeclaredIfaceTree15206(t, tc.lines...))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("SURVIVOR BROKE: want the config to commit, got %v", err)
@@ -169,11 +154,11 @@ func TestUndeclaredDHCPServerInterfaceRefRefusedAtCommit15206(t *testing.T) {
 func TestUndeclaredDHCPServerInterfaceRefLenientWarns15206(t *testing.T) {
 	lines := join15206(declaredFixture15206,
 		dhcpGroup15206("dhcp-local-server", "g1", "reth1.7", "10.0.61.0/24", "10.0.61.100", "10.0.61.199"))
-	if _, err := CompileConfig(undeclaredIfaceTree15206(t, lines...)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil {
 		t.Fatal("CompileConfig: want the undeclared ref refused, got a clean compile")
 	}
 	const warn = "DHCP server group interface (downgraded to warning on tolerant path)"
-	cfg, err := CompileConfigLenient(undeclaredIfaceTree15206(t, lines...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: want a warning, not an error: %v", err)
 	}
@@ -189,7 +174,7 @@ func TestUndeclaredDHCPServerInterfaceRefLenientWarns15206(t *testing.T) {
 	if got := cfg.System.DHCPServer.DHCPLocalServer.Groups["g1"].Interfaces; len(got) != 1 || got[0] != "reth1.7" {
 		t.Fatalf("CompileConfigLenient: authored ref must survive for the renderer, got %v", got)
 	}
-	cfgN, errN := CompileConfigForNodeLenient(undeclaredIfaceTree15206(t, lines...), 0)
+	cfgN, errN := CompileConfigForNodeLenient(parseSetCommands(t, lines...), 0)
 	if errN != nil {
 		t.Fatalf("CompileConfigForNodeLenient: want a warning, not an error: %v", errN)
 	}
@@ -197,7 +182,7 @@ func TestUndeclaredDHCPServerInterfaceRefLenientWarns15206(t *testing.T) {
 		t.Fatalf("CompileConfigForNodeLenient: want %q, got %+v", warn, cfgN.Warnings)
 	}
 	// Control: a declared ref warns about nothing ref-related.
-	cfgOK, err := CompileConfigLenient(undeclaredIfaceTree15206(t,
+	cfgOK, err := CompileConfigLenient(parseSetCommands(t,
 		join15206(declaredFixture15206, dhcpGroup15206("dhcp-local-server", "g1", "reth1.80", "10.0.61.0/24", "10.0.61.100", "10.0.61.199"))...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient(declared): %v", err)

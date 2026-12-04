@@ -80,7 +80,7 @@ func TestBGPMultihopBGPLevelModelled17833(t *testing.T) {
 		})
 	}
 
-	flat := multihopTree16679(t,
+	flat := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp multihop",
 		"set protocols bgp group G peer-as 65002",
@@ -92,7 +92,7 @@ func TestBGPMultihopBGPLevelModelled17833(t *testing.T) {
 	if got := multihopTTL16679(t, flat); got != 64 {
 		t.Errorf("flat bgp-level bare: MultihopTTL = %d, want 64", got)
 	}
-	flatTTL := multihopTree16679(t,
+	flatTTL := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp multihop ttl 4",
 		"set protocols bgp group G peer-as 65002",
@@ -105,7 +105,7 @@ func TestBGPMultihopBGPLevelModelled17833(t *testing.T) {
 		t.Errorf("flat bgp-level ttl: MultihopTTL = %d, want 4", got)
 	}
 
-	ri := multihopTree16679(t,
+	ri := parseSetCommands(t,
 		"set routing-instances VR1 instance-type virtual-router",
 		"set routing-instances VR1 protocols bgp local-as 65010",
 		"set routing-instances VR1 protocols bgp multihop",
@@ -137,7 +137,7 @@ func TestBGPMultihopBGPLevelRefused17833(t *testing.T) {
 		t.Errorf("refusal must name no-nexthop-change (#16679): %v", err)
 	}
 
-	flat := multihopTree16679(t,
+	flat := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp multihop no-nexthop-change",
 		"set protocols bgp group G peer-as 65002",
@@ -226,7 +226,7 @@ func TestBGPMultihopRefusedSiblingNotPartiallyApplied17833(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			var tree *ConfigTree
 			if strings.Contains(row.src, "\n") {
-				tree = multihopTree16679(t, strings.Split(row.src, "\n")...)
+				tree = parseSetCommands(t, strings.Split(row.src, "\n")...)
 			} else {
 				tree = multihopHier16679(t, row.src)
 			}
@@ -257,7 +257,7 @@ func TestBGPMultihopRefusedSiblingNotPartiallyApplied17833(t *testing.T) {
 	}
 
 	// Controls: a VALID sibling statement still applies.
-	separate := multihopTree16679(t,
+	separate := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp group G peer-as 65002",
 		"set protocols bgp group G multihop ttl 2",
@@ -356,7 +356,7 @@ func TestBGPMultihopMissingValueRefused17833(t *testing.T) {
 		})
 	}
 
-	flat := multihopTree16679(t,
+	flat := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp group G peer-as 65002",
 		"set protocols bgp group G multihop ttl",
@@ -376,7 +376,7 @@ func TestBGPMultihopMissingValueRefused17833(t *testing.T) {
 	// Controls: the valued spellings still commit.
 	for _, tree := range []*ConfigTree{
 		multihopHier16679(t, `protocols { bgp { local-as 65001; group G { peer-as 65002; multihop ttl 2; neighbor 10.0.0.1; } } }`),
-		multihopTree16679(t,
+		parseSetCommands(t,
 			"set protocols bgp local-as 65001",
 			"set protocols bgp group G peer-as 65002",
 			"set protocols bgp group G multihop ttl 2",

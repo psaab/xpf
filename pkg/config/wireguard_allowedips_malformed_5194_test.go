@@ -23,7 +23,7 @@ func TestWireguardMalformedAllowedIPsStrictVsLenient_5194(t *testing.T) {
 		"set interfaces wg0 tunnel wireguard peer " + wgKeyB + " allowed-ips 10.1.0.0/999",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 
 	// Strict commit: hard reject naming allowed-ips.
 	if _, err := CompileConfig(tree); err == nil {
@@ -61,7 +61,7 @@ func TestWireguardValidAllowedIPsHostBits_5194(t *testing.T) {
 		"set interfaces wg0 tunnel wireguard peer " + wgKeyB + " allowed-ips 10.1.2.3/24",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	if _, err := CompileConfig(tree); err != nil {
 		t.Fatalf("a valid CIDR with host bits set must commit, got: %v", err)
 	}

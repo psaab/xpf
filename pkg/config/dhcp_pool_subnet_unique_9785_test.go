@@ -5,23 +5,6 @@ import (
 	"testing"
 )
 
-// dupSubnetTree9785 builds a tree from flat set lines the way the CLI does
-// (ParseSetCommand + SetPath).
-func dupSubnetTree9785(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range lines {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // dhcpPool9785 returns the set lines declaring one pool of one group on
 // ge-0-0-1; dhcpPoolOnIface9785 names the interface explicitly.
 func dhcpPool9785(server, group, pool, subnet, low, high string) []string {
@@ -95,7 +78,7 @@ func TestDuplicateDHCPPoolSubnetIsRefusedAtCommit9785(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(dupSubnetTree9785(t, tc.lines...))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("CONTROL BROKE: want the config to commit, got %v", err)
@@ -122,11 +105,11 @@ func TestDuplicateDHCPPoolSubnetLenientGate9785(t *testing.T) {
 	lines := joinLines9785(
 		dhcpPool9785("dhcp-local-server", "lan-pool", "lan-range", "10.0.61.0/24", "10.0.61.100", "10.0.61.199"),
 		dhcpPoolOnIface9785("dhcp-local-server", "g9729", "p9729", "10.0.61.0/24", "10.0.61.150", "10.0.61.199", "ge-0-0-2"))
-	if _, err := CompileConfig(dupSubnetTree9785(t, lines...)); err == nil || !strings.Contains(err.Error(), "duplicates") {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil || !strings.Contains(err.Error(), "duplicates") {
 		t.Fatalf("CompileConfig: want the duplicate refused, got %v", err)
 	}
 	const warn = "DHCP pool subnet (downgraded to warning on tolerant path)"
-	cfg, err := CompileConfigLenient(dupSubnetTree9785(t, lines...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: want a warning, not an error: %v", err)
 	}
@@ -136,7 +119,7 @@ func TestDuplicateDHCPPoolSubnetLenientGate9785(t *testing.T) {
 	if got := len(cfg.System.DHCPServer.DHCPLocalServer.Groups); got != 2 {
 		t.Fatalf("CompileConfigLenient: want both groups kept for the renderer to arbitrate, got %d", got)
 	}
-	cfgN, errN := CompileConfigForNodeLenient(dupSubnetTree9785(t, lines...), 0)
+	cfgN, errN := CompileConfigForNodeLenient(parseSetCommands(t, lines...), 0)
 	if errN != nil {
 		t.Fatalf("CompileConfigForNodeLenient: want a warning, not an error: %v", errN)
 	}

@@ -23,21 +23,6 @@ import (
 // UNCONDITIONALLY ship: a fixture that always configures a stream cannot see
 // the difference.
 
-func setTree6859(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // filterLogAdvisory6859 returns the #6859 advisory from a compiled config, or
 // "" when it did not fire. It matches on the distinctive clause rather than the
 // whole sentence so a wording change does not red every cell — but the clause
@@ -76,7 +61,7 @@ func logOnlyFilterCmds6859() []string {
 }
 
 func TestThenLogAdvisoryFiresWhenAStreamIsConfigured6859(t *testing.T) {
-	tree := setTree6859(t, append(streamCmds6859(), logOnlyFilterCmds6859()...)...)
+	tree := parseSetCommands(t, append(streamCmds6859(), logOnlyFilterCmds6859()...)...)
 
 	got := filterLogAdvisory6859(t, tree)
 	if got == "" {
@@ -113,7 +98,7 @@ func TestThenLogAdvisoryFiresWhenAStreamIsConfigured6859(t *testing.T) {
 // Deleting the stream half of the predicate leaves the cell above green and
 // only this one reds.
 func TestThenLogAdvisorySilentWithNoStream6859(t *testing.T) {
-	tree := setTree6859(t, logOnlyFilterCmds6859()...)
+	tree := parseSetCommands(t, logOnlyFilterCmds6859()...)
 
 	if got := filterLogAdvisory6859(t, tree); got != "" {
 		t.Fatalf("the #6859 advisory fired on a box with NO syslog stream, where "+
@@ -130,7 +115,7 @@ func TestThenLogAdvisorySilentInEventMode6859(t *testing.T) {
 	// A stream is present too, to prove `mode event` is what silences it rather
 	// than the absence of a stream (which the previous cell already owns).
 	cmds = append(cmds, streamCmds6859()...)
-	tree := setTree6859(t, cmds...)
+	tree := parseSetCommands(t, cmds...)
 
 	if got := filterLogAdvisory6859(t, tree); got != "" {
 		t.Fatalf("the #6859 advisory fired in `security log mode event`, which "+
@@ -145,7 +130,7 @@ func TestThenLogAdvisorySilentInEventMode6859(t *testing.T) {
 // for every logging term, which would tell operators their correct configs
 // broke.
 func TestThenSyslogDoesNotWarn6859(t *testing.T) {
-	tree := setTree6859(t, append(streamCmds6859(),
+	tree := parseSetCommands(t, append(streamCmds6859(),
 		"set firewall family inet filter WATCH term t1 from protocol tcp",
 		"set firewall family inet filter WATCH term t1 then syslog",
 		"set firewall family inet filter WATCH term t1 then accept",
@@ -161,7 +146,7 @@ func TestThenSyslogDoesNotWarn6859(t *testing.T) {
 // inet6-only config loses exactly the same stream, and a collector walking only
 // FiltersInet would report a clean commit while the feed stopped.
 func TestThenLogAdvisoryCoversInet6Filters6859(t *testing.T) {
-	tree := setTree6859(t, append(streamCmds6859(),
+	tree := parseSetCommands(t, append(streamCmds6859(),
 		"set firewall family inet6 filter V6WATCH term t6 from next-header tcp",
 		"set firewall family inet6 filter V6WATCH term t6 then log",
 		"set firewall family inet6 filter V6WATCH term t6 then accept",

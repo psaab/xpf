@@ -31,7 +31,7 @@ func wgSteeredConfig9521(t *testing.T, tunnels ...[2]string) *Config {
 		)
 	}
 	lines = append(lines, "set system dataplane-type userspace")
-	cfg, err := CompileConfig(buildTree4953(t, lines))
+	cfg, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}
@@ -61,7 +61,7 @@ func wgNinePortConfig9587(t *testing.T, firstName string, firstPort uint16) *Con
 		)
 	}
 	lines = append(lines, "set system dataplane-type userspace")
-	cfg, err := CompileConfig(buildTree4953(t, lines))
+	cfg, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestSteeredWireGuardListenPortsIsEmitterOrdered9521(t *testing.T) {
 		t.Fatalf("single tunnel: SteeredWireGuardListenPorts = %v, want [51830]", got)
 	}
 	// No WireGuard tunnel: nothing is steered.
-	none, err := CompileConfig(buildTree4953(t, []string{"set system dataplane-type userspace"}))
+	none, err := CompileConfig(parseSetCommands(t, "set system dataplane-type userspace"))
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}

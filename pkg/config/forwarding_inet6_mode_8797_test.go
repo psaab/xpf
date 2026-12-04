@@ -39,14 +39,7 @@ func TestInet6ForwardingModeReachesTheCompiledConfig8797(t *testing.T) {
 	}
 	compileFlat := func(t *testing.T, lines ...string) (string, error) {
 		t.Helper()
-		tree := &ConfigTree{}
-		for _, l := range lines {
-			path, err := ParseSetCommand(l)
-			if err != nil {
-				t.Fatalf("ParseSetCommand(%q): %v", l, err)
-			}
-			tree.SetPath(path)
-		}
+		tree := parseSetCommands(t, lines...)
 		cfg, err := compileTree(tree, strictCompileOpts(), nil)
 		if err != nil {
 			return "", err

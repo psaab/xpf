@@ -22,21 +22,6 @@ func routingInstanceTree11391(t *testing.T, names ...string) *ConfigTree {
 	return tree
 }
 
-func setTree11391(t *testing.T, commands ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, command := range commands {
-		path, err := ParseSetCommand(command)
-		if err != nil {
-			t.Fatalf("parse %q: %v", command, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("setpath %q: %v", command, err)
-		}
-	}
-	return tree
-}
-
 func TestRoutingInstanceKernelNameStrictRejection_11391(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -85,11 +70,11 @@ func TestRoutingInstanceKernelNameASTUnion_11391(t *testing.T) {
 		name string
 		tree *ConfigTree
 	}{
-		{"applied group", setTree11391(t,
+		{"applied group", parseSetCommands(t,
 			"set groups g1 routing-instances abcdefghijkl instance-type virtual-router",
 			"set apply-groups g1",
 		)},
-		{"node group expansion", setTree11391(t,
+		{"node group expansion", parseSetCommands(t,
 			"set groups node0 routing-instances abcdefghijkl instance-type virtual-router",
 			"set groups node1 routing-instances blue instance-type virtual-router",
 			`set apply-groups "${node}"`,
@@ -292,7 +277,7 @@ func TestForwardingRoutingInstanceSkipsVRFNameGate_12038(t *testing.T) {
 func routingInstanceTree12038(t *testing.T, name, instanceType string, hasType, applyGroup bool) *ConfigTree {
 	t.Helper()
 	if applyGroup {
-		return setTree11391(t,
+		return parseSetCommands(t,
 			fmt.Sprintf("set groups g1 routing-instances %s instance-type %s",
 				strconv.Quote(name), strconv.Quote(instanceType)),
 			"set apply-groups g1",
@@ -360,7 +345,7 @@ func TestForwardingInvalidVRFNameStillClaimsTableID_12038(t *testing.T) {
 		t.Fatalf("collision fixture drifted: table ids for %q and %q are %d and %d",
 			validName, forwardingName, validID, forwardingID)
 	}
-	tree := setTree11391(t,
+	tree := parseSetCommands(t,
 		"set routing-instances blue instance-type virtual-router",
 		"set routing-instances badname621558 instance-type forwarding",
 	)
@@ -390,7 +375,7 @@ func TestForwardingInvalidVRFNameStillClaimsTableID_12038(t *testing.T) {
 	}
 }
 func TestNodeSpecificForwardingRoutingInstanceSkipsVRFNameGate_12038(t *testing.T) {
-	tree := setTree11391(t,
+	tree := parseSetCommands(t,
 		"set groups node0 routing-instances ISP-B-forward instance-type forwarding",
 		"set groups node1 routing-instances ISP-B-forward instance-type forwarding",
 		`set apply-groups "${node}"`,
@@ -426,7 +411,7 @@ func TestNodeDivergentInvalidNameNoSpuriousTableCollision_12038(t *testing.T) {
 	if got := StableRoutingInstanceTableID(peerOnlyName); got != 525590 {
 		t.Fatalf("fixture drifted: table id for %q = %d, want 525590", peerOnlyName, got)
 	}
-	tree := setTree11391(t,
+	tree := parseSetCommands(t,
 		"set groups node0 routing-instances badname621558 instance-type forwarding",
 		"set groups node1 routing-instances badname621558 instance-type virtual-router",
 		"set groups node1 routing-instances blue instance-type virtual-router",

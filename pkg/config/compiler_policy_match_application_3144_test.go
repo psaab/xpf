@@ -23,21 +23,6 @@ import (
 // Flat-set syntax MUST be built with ParseSetCommand/SetPath (handles the
 // bracketed-list collapse for the list form), never NewParser.
 
-func buildAppMatchTree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // zoneBoilerplate defines the trust/untrust zones so the policy-under-test
 // passes the #2401 zone-reference gate (which runs BEFORE this gate) and the
 // undefined-application error is the one surfaced.
@@ -85,7 +70,7 @@ func TestPolicyMatchApplicationUndefinedRejectedAtCommit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig: expected reject for undefined application, got nil")
@@ -139,7 +124,7 @@ func TestPolicyMatchEmptyApplicationSetRejectedAtCommit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig: expected reject for empty application-set, got nil")
@@ -211,7 +196,7 @@ func TestPolicyMatchApplicationDefinedCommits(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("CompileConfig: expected clean commit for defined application, got %v", err)
 			}
@@ -223,7 +208,7 @@ func TestPolicyMatchApplicationDefinedCommits(t *testing.T) {
 // peer-sync path downgrades the undefined-application reject to a warning so an
 // already-persisted or peer-synced config still boots (#1960).
 func TestPolicyMatchApplicationUndefinedLenientWarns(t *testing.T) {
-	tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...),
+	tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...),
 		"set security policies from-zone trust to-zone untrust policy p match source-address any",
 		"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 		"set security policies from-zone trust to-zone untrust policy p match application NO_SUCH_APP",

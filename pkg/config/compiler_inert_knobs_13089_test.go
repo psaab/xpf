@@ -87,7 +87,7 @@ func TestSNMPInertKnobAdvisoriesAcrossASTShapes(t *testing.T) {
 				c = compileText13089(t, tc.text)
 			} else {
 				var err error
-				tree := buildTree4303(t, tc.sets)
+				tree := parseSetCommands(t, tc.sets...)
 				c, err = CompileConfig(tree)
 				if err != nil {
 					t.Fatalf("compile: %v", err)
@@ -112,9 +112,9 @@ func TestSNMPInertKnobAdvisoriesAcrossASTShapes(t *testing.T) {
 // grow new advisories from the recursive search.
 func TestSNMPInertKnobAdvisoriesQuietWhenAbsent(t *testing.T) {
 	c, err := func() (*Config, error) {
-		tree := buildTree4303(t, []string{
+		tree := parseSetCommands(t,
 			"set snmp community public authorization read-only clients 10.0.0.0/8",
-		})
+		)
 		return CompileConfig(tree)
 	}()
 	if err != nil {
@@ -204,7 +204,7 @@ func TestSystemInertKnobAdvisoriesAcrossASTShapes(t *testing.T) {
 				c = compileText13089(t, tc.text)
 			} else {
 				var err error
-				tree := buildTree4303(t, tc.sets)
+				tree := parseSetCommands(t, tc.sets...)
 				c, err = CompileConfig(tree)
 				if err != nil {
 					t.Fatalf("compile: %v", err)

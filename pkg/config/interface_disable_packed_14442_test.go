@@ -114,7 +114,7 @@ func TestInterfaceDisableNonFirstPacked14442(t *testing.T) {
 		{"set interfaces ge-0/0/0 disable description uplink"},
 	} {
 		for _, lenient := range []bool{false, true} {
-			tree := setTree(t, cmds...)
+			tree := parseSetCommands(t, cmds...)
 			var cfg *Config
 			var err error
 			if lenient {
@@ -132,7 +132,7 @@ func TestInterfaceDisableNonFirstPacked14442(t *testing.T) {
 		}
 	}
 	// Flat-set oracle (separate lines) control: unchanged.
-	tree := setTree(t, "set interfaces ge-0/0/0 description uplink", "set interfaces ge-0/0/0 disable")
+	tree := parseSetCommands(t, "set interfaces ge-0/0/0 description uplink", "set interfaces ge-0/0/0 disable")
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("flat oracle: %v", err)

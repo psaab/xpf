@@ -49,7 +49,7 @@ func TestWireGuardTwoListenPortsDrawNoAdvisory9587(t *testing.T) {
 		"set interfaces wg0 tunnel wireguard peer " + wgKeyA + " allowed-ips 10.1.0.0/24",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("two distinct WG listen-ports must still COMMIT; got error: %v", err)
@@ -77,7 +77,7 @@ func TestWireGuardSingleListenPortDoesNotWarn_1434(t *testing.T) {
 		"set interfaces wg0 tunnel wireguard peer " + wgKeyA + " allowed-ips 10.1.0.0/24",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -109,7 +109,7 @@ func TestWireGuardSameListenPortDoesNotWarn_1434(t *testing.T) {
 		"set interfaces wg1 tunnel wireguard peer " + wgKeyB + " allowed-ips 10.2.0.0/24",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	// Strict commit now refuses this shape (#16531); the lenient path
 	// keeps it bootable with a warning, which is how the steering gate
 	// can still be exercised on it.

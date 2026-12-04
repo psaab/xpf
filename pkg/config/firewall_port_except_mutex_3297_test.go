@@ -20,7 +20,7 @@ import (
 // the ambiguous term instead of erroring.
 
 func TestFilterSourcePortPositiveAndExceptRejected_3297(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from source-port 80",
 		"set firewall family inet filter f term t from source-port-except 443",
 		"set firewall family inet filter f term t then discard",
@@ -47,7 +47,7 @@ func TestFilterSourcePortPositiveAndExceptRejected_3297(t *testing.T) {
 }
 
 func TestFilterDestPortPositiveAndExceptRejected_3297(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from destination-port 22",
 		"set firewall family inet filter f term t from destination-port-except 22",
 		"set firewall family inet filter f term t then discard",
@@ -68,7 +68,7 @@ func TestFilterDestPortPositiveAndExceptRejected_3297(t *testing.T) {
 
 // inet6 family must be gated identically (the validator walks both families).
 func TestFilterDestPortPositiveAndExceptRejectedV6_3297(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t from destination-port 22",
 		"set firewall family inet6 filter f6 term t from destination-port-except 22",
 		"set firewall family inet6 filter f6 term t then discard",
@@ -86,14 +86,14 @@ func TestFilterDestPortPositiveAndExceptRejectedV6_3297(t *testing.T) {
 // A term with ONLY a positive port match, or ONLY an except list, must still
 // compile cleanly — the gate fires only when both are present in one direction.
 func TestFilterPortExceptOnlyOneSideAccepted_3297(t *testing.T) {
-	posOnly := buildFilterTree(t,
+	posOnly := parseSetCommands(t,
 		"set firewall family inet filter pos term t from source-port 80",
 		"set firewall family inet filter pos term t then discard",
 	)
 	if _, err := CompileConfig(posOnly); err != nil {
 		t.Fatalf("source-port alone must compile: %v", err)
 	}
-	exceptOnly := buildFilterTree(t,
+	exceptOnly := parseSetCommands(t,
 		"set firewall family inet filter exc term t from destination-port-except 22",
 		"set firewall family inet filter exc term t then discard",
 	)
@@ -101,7 +101,7 @@ func TestFilterPortExceptOnlyOneSideAccepted_3297(t *testing.T) {
 		t.Fatalf("destination-port-except alone must compile: %v", err)
 	}
 	// Positive source + except destination (different directions) is allowed.
-	crossDir := buildFilterTree(t,
+	crossDir := parseSetCommands(t,
 		"set firewall family inet filter cross term t from source-port 80",
 		"set firewall family inet filter cross term t from destination-port-except 22",
 		"set firewall family inet filter cross term t then discard",

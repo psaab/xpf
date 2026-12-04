@@ -50,21 +50,21 @@ func TestLoginRegexBracketListRejected16635(t *testing.T) {
 			assertTrailingRejected16635(t, SchemaValidate(tree), leaf, "b")
 		})
 		t.Run(leaf+"/flat bracket quoted", func(t *testing.T) {
-			tree := buildSetTree3332(t,
+			tree := parseSetCommands(t,
 				"set system login class ops permissions view",
 				"set system login class ops "+leaf+` [ "a" "b" ]`,
 			)
 			assertTrailingRejected16635(t, SchemaValidate(tree), leaf, "b")
 		})
 		t.Run(leaf+"/flat bracket unquoted charclass", func(t *testing.T) {
-			tree := buildSetTree3332(t,
+			tree := parseSetCommands(t,
 				"set system login class ops permissions view",
 				"set system login class ops "+leaf+` [rR]equest.*`,
 			)
 			assertTrailingRejected16635(t, SchemaValidate(tree), leaf, "equest.*")
 		})
 		t.Run(leaf+"/flat multi-token", func(t *testing.T) {
-			tree := buildSetTree3332(t,
+			tree := parseSetCommands(t,
 				"set system login class ops permissions view",
 				"set system login class ops "+leaf+` a b`,
 			)

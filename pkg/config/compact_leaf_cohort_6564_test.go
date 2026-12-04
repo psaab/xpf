@@ -67,28 +67,6 @@ func compileHier6564(t *testing.T, src string) *Config {
 	return cfg
 }
 
-// compileSet6564 compiles flat `set` commands. Per CLAUDE.md this MUST go
-// through ParseSetCommand + SetPath, never NewParser — the parser treats
-// newlines as whitespace and would merge every set line into one node.
-func compileSet6564(t *testing.T, cmds ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile set commands: %v", err)
-	}
-	return cfg
-}
-
 // --- Member 1: `security alg { <proto> disable; }` leaves the ALG ENABLED ----
 
 // TestCompactLeafALGDisable6564 pins that the compact-leaf ALG disable takes
@@ -111,7 +89,7 @@ func TestCompactLeafALGDisable6564(t *testing.T) {
 		t.Run(tc.proto, func(t *testing.T) {
 			block := compileHier6564(t, "security {\n alg {\n  "+tc.proto+" {\n   disable;\n  }\n }\n}\n")
 			compact := compileHier6564(t, "security {\n alg {\n  "+tc.proto+" disable;\n }\n}\n")
-			flat := compileSet6564(t, "set security alg "+tc.proto+" disable")
+			flat := compileSetStrict(t, "set security alg "+tc.proto+" disable")
 			// #8832: d2 — the container elided too.
 			double := compileHier6564(t, "security {\n alg "+tc.proto+" disable;\n}\n")
 
@@ -146,7 +124,7 @@ func TestCompactLeafALGDisable6564(t *testing.T) {
 func TestCompactLeafPrefixList6564(t *testing.T) {
 	block := compileHier6564(t, "policy-options {\n prefix-list PL {\n  10.0.0.0/8;\n }\n}\n")
 	compact := compileHier6564(t, "policy-options {\n prefix-list PL 10.0.0.0/8;\n}\n")
-	flat := compileSet6564(t, "set policy-options prefix-list PL 10.0.0.0/8")
+	flat := compileSetStrict(t, "set policy-options prefix-list PL 10.0.0.0/8")
 	// #8832: d2 — `policy-options` elided too.
 	double := compileHier6564(t, "policy-options prefix-list PL 10.0.0.0/8;\n")
 
@@ -192,7 +170,7 @@ func TestCompactLeafPrefixList6564(t *testing.T) {
 func TestCompactLeafStaticNextHop6564(t *testing.T) {
 	inline := compileHier6564(t, "routing-options {\n static {\n  route 10.9.0.0/16 next-hop 192.168.1.1;\n }\n}\n")
 	block := compileHier6564(t, "routing-options {\n static {\n  route 10.9.0.0/16 {\n   next-hop {\n    192.168.1.1;\n   }\n  }\n }\n}\n")
-	flat := compileSet6564(t, "set routing-options static route 10.9.0.0/16 next-hop 192.168.1.1")
+	flat := compileSetStrict(t, "set routing-options static route 10.9.0.0/16 next-hop 192.168.1.1")
 	// #8832: d2 — `static` elided too.
 	double := compileHier6564(t, "routing-options {\n static route 10.9.0.0/16 next-hop 192.168.1.1;\n}\n")
 
@@ -251,7 +229,7 @@ func TestCompactLeafStaticNextHop6564(t *testing.T) {
 func TestCompactLeafTCPMSS6564(t *testing.T) {
 	block := compileHier6564(t, "security {\n flow {\n  tcp-mss {\n   all-tcp {\n    mss 1350;\n   }\n  }\n }\n}\n")
 	compact := compileHier6564(t, "security {\n flow {\n  tcp-mss all-tcp 1350;\n }\n}\n")
-	flat := compileSet6564(t, "set security flow tcp-mss all-tcp 1350")
+	flat := compileSetStrict(t, "set security flow tcp-mss all-tcp 1350")
 
 	for name, cfg := range map[string]*Config{"brace": block, "flat-set": flat} {
 		if cfg.Security.Flow.TCPMSSAllTCP != 1350 {

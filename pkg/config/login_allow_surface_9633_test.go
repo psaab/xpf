@@ -37,10 +37,10 @@ func TestAllowPatternThatPermitsNothingIsReported9633(t *testing.T) {
 // TestAllowPatternThatPermitsNothingWarnsAtCommit9633 binds the commit advisory.
 func TestAllowPatternThatPermitsNothingWarnsAtCommit9633(t *testing.T) {
 	withSurface(t, "grpc", []string{"show interfaces", "show route"})
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set system login class ops permissions all",
 		"set system login class ops allow-commands zzz-nothing",
-	})
+	)
 	found := false
 	for _, w := range cfg.Warnings {
 		if strings.Contains(w, "allow-commands") && strings.Contains(w, "#9633") {

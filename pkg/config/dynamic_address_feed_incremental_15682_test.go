@@ -26,7 +26,7 @@ func TestDynamicAddressIncrementalFeedNamePath15682(t *testing.T) {
 		"set security dynamic-address feed-server s1 feed-name f1 path /list.txt",
 	}
 	t.Run("strict commits single server", func(t *testing.T) {
-		cfg, err := CompileConfig(buildTree4913(t, cmds))
+		cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("incremental bare+path feed-name should commit, got: %v", err)
 		}
@@ -39,7 +39,7 @@ func TestDynamicAddressIncrementalFeedNamePath15682(t *testing.T) {
 		}
 	})
 	t.Run("lenient keeps configured path", func(t *testing.T) {
-		cfg, err := CompileConfigLenient(buildTree4913(t, cmds))
+		cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("lenient compile: %v", err)
 		}
@@ -54,11 +54,11 @@ func TestDynamicAddressIncrementalFeedNamePath15682(t *testing.T) {
 		}
 	})
 	t.Run("bare after path does not drop path", func(t *testing.T) {
-		cfg, err := CompileConfig(buildTree4913(t, []string{
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set security dynamic-address feed-server s1 url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server s1 feed-name f1 path /list.txt",
 			"set security dynamic-address feed-server s1 feed-name f1",
-		}))
+		))
 		if err != nil {
 			t.Fatalf("compile: %v", err)
 		}
@@ -141,7 +141,7 @@ func TestDynamicAddressBindingFeedNamesDedup15682(t *testing.T) {
 		"set security dynamic-address address-name addr1 profile feed-name f1",
 		"set security dynamic-address address-name addr1 profile feed-name f1",
 	}
-	cfg, err := CompileConfig(buildTree4913(t, cmds))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

@@ -15,21 +15,6 @@ import (
 // makes strict CompileConfig accept the typo and this test fails; removing
 // the dataplane skip makes lenient+pre-pass fail.
 
-func natZoneTree15001(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func TestNATUndefinedZoneStrictRejected15001(t *testing.T) {
 	cases := []struct {
 		name string
@@ -76,7 +61,7 @@ func TestNATUndefinedZoneStrictRejected15001(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(natZoneTree15001(t, tc.cmds...))
+			_, err := CompileConfig(parseSetCommands(t, tc.cmds...))
 			if err == nil {
 				t.Fatalf("strict CompileConfig accepted undefined NAT zone; want reject naming %v", tc.want)
 			}
@@ -122,7 +107,7 @@ func TestNATUndefinedZoneLenientWarns15001(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(natZoneTree15001(t, tc.cmds...))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.cmds...))
 			if err != nil {
 				t.Fatalf("lenient CompileConfig rejected undefined NAT zone (#1960 no-brick): %v", err)
 			}
@@ -144,7 +129,7 @@ func TestNATUndefinedZoneLenientWarns15001(t *testing.T) {
 }
 
 func TestNATDefinedZoneStillCommits15001(t *testing.T) {
-	cfg, err := CompileConfig(natZoneTree15001(t,
+	cfg, err := CompileConfig(parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security nat source pool pool1 address 192.0.2.10",

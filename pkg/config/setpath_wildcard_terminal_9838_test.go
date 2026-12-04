@@ -10,27 +10,12 @@ import (
 // not a bare leaf. Junos `set` creates the container; it never creates a
 // leaf at a container position.
 
-func setPathTree9838(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tr := &ConfigTree{}
-	for _, cmd := range cmds {
-		p, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("%s: parse: %v", cmd, err)
-		}
-		if err := tr.SetPath(p); err != nil {
-			t.Fatalf("%s: SetPath: %v", cmd, err)
-		}
-	}
-	return tr
-}
-
 func TestSetPathWildcardTerminalIsContainer9838(t *testing.T) {
 	// Container creation is scoped to the #9838 subjects: top-level
 	// `interfaces` and `routing-instances`. Every other instance slot
 	// keeps the terminal leaf it always built (see
 	// TestSetPathNonSubjectTerminalStaysLeaf9838).
-	tr := setPathTree9838(t,
+	tr := parseSetCommands(t,
 		"set interfaces ge-0/0/0",
 		"set routing-instances ri1",
 		`set interfaces "ge-0/0/5"`,
@@ -62,7 +47,7 @@ func TestSetPathWildcardTerminalIsContainer9838(t *testing.T) {
 // is scoped to the #9838 subjects, so groups keeps its terminal leaf.)
 
 func TestSetPathWildcardTerminalReusesContainer9838(t *testing.T) {
-	tr := setPathTree9838(t,
+	tr := parseSetCommands(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.5/24",
 		// The replay of a no-op `ge-0/0/0 { }` merge. Before the fix this
 		// appended a leaf twin (terminal replay deduped leaves only) and
@@ -109,7 +94,7 @@ func TestSetPathWildcardTerminalReusesContainer9838(t *testing.T) {
 // instance slot rebuilds as a container. A DECLARED child with children and
 // value args is a value carrier at terminal and stays the leaf it always was.
 func TestSetPathDeclaredTerminalStaysLeaf9838(t *testing.T) {
-	tr := setPathTree9838(t,
+	tr := parseSetCommands(t,
 		"set protocols ospf area 0.0.0.0",
 		"set routing-options static route 0/0 next-hop 10.0.0.1",
 		"set firewall family inet filter F",
@@ -146,7 +131,7 @@ func TestSetPathDeclaredTerminalStaysLeaf9838(t *testing.T) {
 // is what FormatSet renders for `ge-0/0/0 { }` / `ri1 { }`, so it compiles
 // as that container — no #9838 refusal, instance present.
 func TestSetPathBareInstanceCompilesLikeBraced9838(t *testing.T) {
-	tr := setPathTree9838(t,
+	tr := parseSetCommands(t,
 		"set interfaces ge-0/0/0",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/24",
 		"set routing-instances ri1",
@@ -177,7 +162,7 @@ func TestSetPathBareInstanceCompilesLikeBraced9838(t *testing.T) {
 // leaf it always built — including a group name and an ip-monitoring
 // address, whose bodyless leaf is a legitimate, compiling form.
 func TestSetPathNonSubjectTerminalStaysLeaf9838(t *testing.T) {
-	tr := setPathTree9838(t,
+	tr := parseSetCommands(t,
 		"set groups G",
 		"set chassis cluster redundancy-group 1 ip-monitoring family inet 10.0.1.1",
 	)

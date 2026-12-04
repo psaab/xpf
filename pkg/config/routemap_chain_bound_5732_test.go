@@ -71,7 +71,7 @@ func TestComposedChainSequenceBound_CompileReject_5732(t *testing.T) {
 	)
 
 	// Each member individually passes the per-policy #5701 gate.
-	lenient, err := CompileConfigLenient(treeFromSets(t, sets))
+	lenient, err := CompileConfigLenient(parseSetCommands(t, sets...))
 	if err != nil {
 		t.Fatalf("lenient compile must not hard-fail: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestComposedChainSequenceBound_CompileReject_5732(t *testing.T) {
 	}
 
 	// Strict commit path REJECTS the composed chain.
-	if _, err := CompileConfig(treeFromSets(t, sets)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, sets...)); err == nil {
 		t.Fatal("CompileConfig must reject a composed BGP chain that overflows the FRR route-map sequence ceiling")
 	} else if !strings.Contains(err.Error(), "composed policy chain") || !strings.Contains(err.Error(), "A B") {
 		t.Fatalf("reject error must name the composed chain, got %q", err.Error())
@@ -121,23 +121,6 @@ func TestComposedChainSequenceBound_ShortChainPasses_5732(t *testing.T) {
 	if got, want := n.Export, []string{"A", "B"}; !equalStrs5732(got, want) {
 		t.Fatalf("neighbor.Export = %v, want %v", got, want)
 	}
-}
-
-// treeFromSets builds a ConfigTree from flat `set` commands via
-// ParseSetCommand + SetPath (never NewParser, per CLAUDE.md).
-func treeFromSets(t *testing.T, sets []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, s := range sets {
-		path, err := ParseSetCommand(s)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", s, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", s, err)
-		}
-	}
-	return tree
 }
 
 func equalStrs5732(a, b []string) bool {

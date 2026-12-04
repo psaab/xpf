@@ -19,21 +19,6 @@ import (
 //	                      (Store.Commit / commit-check) -- must REJECT
 //	CompileConfigLenient  tolerant gates; backs Store.Load and HA SyncApply --
 //	                      must WARN and must NOT reject (#1960)
-func buildTree9007(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, c := range cmds {
-		p, err := ParseSetCommand(c)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", c, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", c, err)
-		}
-	}
-	return tree
-}
-
 func TestBGPDuplicateNeighborChannels9007(t *testing.T) {
 	dup := []string{
 		"set protocols bgp local-as 65001",
@@ -109,7 +94,7 @@ func TestBGPDuplicateNeighborChannels9007(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// --- CHANNEL: CompileConfig (strict; Store.Commit) ---
-			_, strictErr := CompileConfig(buildTree9007(t, tc.cmds...))
+			_, strictErr := CompileConfig(parseSetCommands(t, tc.cmds...))
 			if !tc.wantRej {
 				if strictErr != nil {
 					t.Fatalf("commit channel REJECTED a legitimate config: %v", strictErr)
@@ -131,7 +116,7 @@ func TestBGPDuplicateNeighborChannels9007(t *testing.T) {
 
 			// --- CHANNEL: CompileConfigLenient (Store.Load / HA SyncApply) ---
 			// #1960: may gain a WARNING, never a REJECTION.
-			cfg, lenErr := CompileConfigLenient(buildTree9007(t, tc.cmds...))
+			cfg, lenErr := CompileConfigLenient(parseSetCommands(t, tc.cmds...))
 			if lenErr != nil {
 				t.Fatalf("tolerant path gained a NEW REJECTION (#1960 violation): %v", lenErr)
 			}

@@ -5,21 +5,6 @@ import (
 	"testing"
 )
 
-func natZoneTreeDirect12245(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // #12245 originally: typo'd DNAT from-zone warns like source/static.
 // #15001 supersedes the source/destination half: strict commit now
 // rejects naming rule-set and zone. #16008 completes the static leg:
@@ -27,7 +12,7 @@ func natZoneTreeDirect12245(t *testing.T, cmds ...string) *ConfigTree {
 // walk, and on the tolerant path it warns and is dropped by the
 // snapshot builders instead of shipping a verbatim never-match row.
 func TestDestinationNATFromZoneUndefinedWarns12245(t *testing.T) {
-	tree := natZoneTreeDirect12245(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security nat source rule-set snat-typo from zone untrsut",
 		"set security nat static rule-set static-typo from zone untrsut",
@@ -42,7 +27,7 @@ func TestDestinationNATFromZoneUndefinedWarns12245(t *testing.T) {
 		t.Fatalf("strict compile = %v, want undefined-zone reject naming snat-typo (#15001)", err)
 	}
 	// Static-only config is strict-rejected too (#16008).
-	if _, err := CompileConfig(natZoneTreeDirect12245(t,
+	if _, err := CompileConfig(parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security nat static rule-set static-typo from zone untrsut",
 		"set security nat static rule-set static-typo rule R1 match destination-address 203.0.113.5/32",
@@ -51,7 +36,7 @@ func TestDestinationNATFromZoneUndefinedWarns12245(t *testing.T) {
 		t.Fatalf("static-only strict compile = %v, want undefined-zone reject naming static-typo/untrsut (#16008)", err)
 	}
 	// Tolerant path warns naming the rule-set and zone (#1960).
-	cfg, err := CompileConfigLenient(natZoneTreeDirect12245(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security nat static rule-set static-typo from zone untrsut",
 		"set security nat static rule-set static-typo rule R1 match destination-address 203.0.113.5/32",
@@ -73,7 +58,7 @@ func TestDestinationNATFromZoneUndefinedWarns12245(t *testing.T) {
 
 // A defined DNAT from-zone is a positive control: it must stay warning-free.
 func TestDestinationNATFromZoneDefinedNoWarn12245(t *testing.T) {
-	cfg, err := CompileConfig(natZoneTreeDirect12245(t,
+	cfg, err := CompileConfig(parseSetCommands(t,
 		"set security zones security-zone untrust",
 		"set security nat destination pool P1 address 10.0.30.100",
 		"set security nat destination rule-set dnat-valid from zone untrust",
@@ -133,7 +118,7 @@ func TestDestinationNATNonZoneFromScopesNoWarn12245(t *testing.T) {
 				"set security nat destination rule-set "+ruleSet+" rule R1 match destination-address 198.51.100.5/32",
 				"set security nat destination rule-set "+ruleSet+" rule R1 then destination-nat pool P1",
 			)
-			cfg, err := CompileConfig(natZoneTreeDirect12245(t, cmds...))
+			cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 			if err != nil {
 				t.Fatalf("CompileConfig rejected %s DNAT: %v", tc.name, err)
 			}

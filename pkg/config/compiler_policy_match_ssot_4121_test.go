@@ -82,7 +82,7 @@ func TestPolicyMatchSSOT_4121(t *testing.T) {
 	// Flat-set bracket lists collapse onto one leaf's Keys (#2419) — the
 	// either/or read already handled this via the Keys[1:] arm; this guards it.
 	t.Run("flat_bracket", func(t *testing.T) {
-		tree := buildTree3846(t, append(append([]string(nil), scaffold...),
+		tree := parseSetCommands(t, append(append([]string(nil), scaffold...),
 			"set security policies from-zone trust to-zone untrust policy p1 match source-address [ a1 a2 a3 ]",
 			"set security policies from-zone trust to-zone untrust policy p1 match destination-address [ d1 d2 ]",
 			"set security policies from-zone trust to-zone untrust policy p1 match application [ junos-http junos-https junos-ssh ]",
@@ -96,7 +96,7 @@ func TestPolicyMatchSSOT_4121(t *testing.T) {
 
 	// Repeated flat-set lines yield one sibling leaf per value.
 	t.Run("flat_repeated", func(t *testing.T) {
-		tree := buildTree3846(t, append(append([]string(nil), scaffold...),
+		tree := parseSetCommands(t, append(append([]string(nil), scaffold...),
 			"set security policies from-zone trust to-zone untrust policy p1 match source-address a1",
 			"set security policies from-zone trust to-zone untrust policy p1 match source-address a2",
 			"set security policies from-zone trust to-zone untrust policy p1 match source-address a3",

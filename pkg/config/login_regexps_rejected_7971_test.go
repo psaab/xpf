@@ -26,21 +26,6 @@ import (
 // the fail-OPEN direction — the operator writes a restriction, sees success,
 // and is not restricted.
 
-func loginRegexpsTree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, c := range cmds {
-		p, err := ParseSetCommand(c)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", c, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", c, err)
-		}
-	}
-	return tree
-}
-
 // Every leaf in the family must be refused at strict commit.
 //
 // RED on revert: drop the four entries from `setSchema` (or set their
@@ -55,7 +40,7 @@ func TestRegexpsFamilyIsRejectedAtCommit_7971(t *testing.T) {
 		"deny-configuration-regexps",
 	} {
 		t.Run(leaf, func(t *testing.T) {
-			tree := loginRegexpsTree(t,
+			tree := parseSetCommands(t,
 				"set system login class limited permissions view",
 				`set system login class limited `+leaf+` "^set system"`)
 			err := SchemaValidate(tree)
@@ -96,7 +81,7 @@ func TestPlainLoginRegexFamilyStillCommits_7971(t *testing.T) {
 		"deny-configuration",
 	} {
 		t.Run(leaf, func(t *testing.T) {
-			tree := loginRegexpsTree(t,
+			tree := parseSetCommands(t,
 				"set system login class limited permissions view",
 				`set system login class limited `+leaf+` "^set system"`)
 			if err := SchemaValidate(tree); err != nil {
@@ -110,7 +95,7 @@ func TestPlainLoginRegexFamilyStillCommits_7971(t *testing.T) {
 // schema that accepts but a compiler that drops would be the same fail-open in
 // a different layer, which is precisely the shape this issue is about.
 func TestPlainDenyCommandsStillReachesTheCompiler_7971(t *testing.T) {
-	tree := loginRegexpsTree(t,
+	tree := parseSetCommands(t,
 		"set system login class limited permissions view",
 		`set system login class limited deny-commands "^set system"`)
 	cfg, err := CompileConfig(tree)

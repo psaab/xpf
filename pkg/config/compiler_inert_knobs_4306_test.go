@@ -10,14 +10,14 @@ import (
 // must emit a loud accept-with-advisory, and the advisory must NOT echo the
 // community NAME (an SNMP community string is a secret).
 func TestSNMPInertKnobAdvisories(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set snmp view myview oid 1.3.6.1.2.1 include",
 		"set snmp community SUPERSECRETCOMMUNITY view myview",
 		"set snmp community SUPERSECRETCOMMUNITY authorization read-only",
 		"set snmp trap-options source-address 10.0.0.1",
 		"set snmp health-monitor",
 		"set snmp rmon",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
@@ -48,7 +48,7 @@ func TestSNMPInertKnobAdvisories(t *testing.T) {
 // source-address, internet-options extras, and ssh rate-limit each emit an
 // advisory, and the NTP authentication-key VALUE is never echoed.
 func TestSystemInertKnobAdvisories(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		`set system login message "authorized use only"`,
 		`set system login announcement "maintenance saturday"`,
 		"set system login retry-options tries-before-disconnect 3",
@@ -57,7 +57,7 @@ func TestSystemInertKnobAdvisories(t *testing.T) {
 		"set system ntp source-address 10.0.0.2",
 		"set system internet-options tcp-mss 1400",
 		"set system services ssh rate-limit 20",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)

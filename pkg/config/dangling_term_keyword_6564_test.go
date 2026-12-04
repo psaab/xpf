@@ -31,21 +31,6 @@ import (
 // and the EXISTING lenientApplicationSpecs (#2142) downgrade keeps the tolerant
 // Store.Load / Store.SyncApply path warning-only. Both directions are asserted.
 
-func appTree6564(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestDanglingTermKeywordRejected6564 is the fail-on-revert case: every
 // value-taking leaf, left dangling, must be refused at strict commit.
 //
@@ -63,7 +48,7 @@ func TestDanglingTermKeywordRejected6564(t *testing.T) {
 		"alg",
 	} {
 		t.Run(kw, func(t *testing.T) {
-			tree := appTree6564(t,
+			tree := parseSetCommands(t,
 				"set applications application appA term t1 protocol tcp "+kw)
 			_, err := CompileConfig(tree)
 			if err == nil {
@@ -92,7 +77,7 @@ func TestDanglingTermKeywordRejected6564(t *testing.T) {
 // FAIL-ON-REVERT: make the incomplete-keyword record unconditional (drop the
 // `i+1 >= len(keys)` condition) and this reds immediately.
 func TestCompleteTermStillCompiles6564(t *testing.T) {
-	tree := appTree6564(t,
+	tree := parseSetCommands(t,
 		"set applications application appA term t1 protocol tcp destination-port 80",
 		"set applications application appB term t1 protocol udp source-port 53 destination-port 53",
 		"set applications application appC term t1 protocol icmp icmp-type 8 icmp-code 0",
@@ -146,7 +131,7 @@ func TestCompleteTermStillCompiles6564(t *testing.T) {
 // FAIL-ON-REVERT: reject the dangling keyword from a path the lenient opts
 // cannot downgrade (e.g. a hard error inside parseApplicationTerms itself).
 func TestDanglingTermKeywordIsWarnOnlyOnTolerantPath6564(t *testing.T) {
-	tree := appTree6564(t, "set applications application appA term t1 protocol tcp destination-port")
+	tree := parseSetCommands(t, "set applications application appA term t1 protocol tcp destination-port")
 
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatal("setup: the strict path must reject the dangling keyword")

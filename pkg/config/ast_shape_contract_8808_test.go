@@ -64,14 +64,7 @@ func TestFlatSetAndHierarchicalProduceTheSameTree8808(t *testing.T) {
 		if len(perrs) > 0 {
 			t.Fatalf("%s: parse: %v", c.name, perrs)
 		}
-		flat := &ConfigTree{}
-		for _, line := range c.flat {
-			path, err := ParseSetCommand(line)
-			if err != nil {
-				t.Fatalf("%s: ParseSetCommand(%q): %v", c.name, line, err)
-			}
-			flat.SetPath(path)
-		}
+		flat := parseSetCommands(t, c.flat...)
 		h, f := astShape8808(hier.Children, 0), astShape8808(flat.Children, 0)
 		if h != f {
 			t.Errorf("%s: the flat `set` tree differs from the hierarchical one.\n"+

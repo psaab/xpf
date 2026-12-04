@@ -51,7 +51,7 @@ func TestUnitDisable14575(t *testing.T) {
 	}
 
 	// Flat-set spelling.
-	flat := setTree(t,
+	flat := parseSetCommands(t,
 		"set interfaces ge-0/0/1 vlan-tagging",
 		"set interfaces ge-0/0/1 unit 0 disable",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",

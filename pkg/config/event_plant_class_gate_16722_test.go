@@ -22,21 +22,6 @@ func gate16722Hier(t *testing.T, src string) *ConfigTree {
 	return tree
 }
 
-func gate16722Flat(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand %q: %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath %q: %v", line, err)
-		}
-	}
-	return tree
-}
-
 func TestTreeMayHaveEventCommands16722(t *testing.T) {
 	cases := []struct {
 		name string
@@ -56,7 +41,7 @@ func TestTreeMayHaveEventCommands16722(t *testing.T) {
 		{"direct commands block",
 			gate16722Hier(t, `event-options { policy p { events e; then { change-configuration { commands "set system host-name x"; } } } }`), true},
 		{"direct commands packed",
-			gate16722Flat(t,
+			parseSetCommands(t,
 				"set event-options policy p events ping_test_failed",
 				`set event-options policy p then change-configuration commands "set system host-name x"`), true},
 		{"flat child-shape commands",
@@ -75,7 +60,7 @@ func TestTreeMayHaveEventCommands16722(t *testing.T) {
 		{"grouped commands hier",
 			gate16722Hier(t, `groups { g { event-options { policy p { events e; then { change-configuration { commands "set system host-name x"; } } } } } } apply-groups g;`), true},
 		{"grouped commands flat",
-			gate16722Flat(t,
+			parseSetCommands(t,
 				"set groups g event-options policy p events ping_test_failed",
 				`set groups g event-options policy p then change-configuration commands "set system host-name x"`,
 				"set apply-groups g"), true},
@@ -88,7 +73,7 @@ func TestTreeMayHaveEventCommands16722(t *testing.T) {
 		{"unrelated then commands lookalike",
 			gate16722Hier(t, `firewall { family inet { filter f { term t { then { change-configuration { commands "x"; } } } } } }`), false},
 		{"unrelated description mentioning commands",
-			gate16722Flat(t,
+			parseSetCommands(t,
 				"set system host-name fw",
 				"set interfaces ge-0/0/0 description change-configuration commands"), false},
 		{"inactive policy still counts (compiled prunes, raw fallback does not)",

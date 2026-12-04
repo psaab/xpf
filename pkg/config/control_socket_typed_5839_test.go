@@ -71,13 +71,7 @@ func TestValidateUnixSocketPath_5839(t *testing.T) {
 func TestControlSocketTypedLeafGate_5839(t *testing.T) {
 	build := func(t *testing.T, value string) *ConfigTree {
 		t.Helper()
-		tree := &ConfigTree{}
-		path, err := ParseSetCommand("set system dataplane control-socket " + value)
-		if err != nil {
-			t.Fatalf("ParseSetCommand: %v", err)
-		}
-		tree.SetPath(path)
-		return tree
+		return parseSetCommands(t, "set system dataplane control-socket "+value)
 	}
 
 	t.Run("valid path commits and compiles", func(t *testing.T) {

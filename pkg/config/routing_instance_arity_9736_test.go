@@ -79,7 +79,7 @@ func TestRoutingInstanceSetFixedArityRejectsChildren9736(t *testing.T) {
 		`set routing-instances ri1 description tenant-a firewall x`,
 		`set routing-instances ri1 route-distinguisher 65000:1 firewall x`,
 	} {
-		tree := buildSetTree3332(t, command)
+		tree := parseSetCommands(t, command)
 		if err := SchemaValidate(tree); err == nil {
 			t.Errorf("SchemaValidate accepted fixed-arity child from %q", command)
 		}
@@ -124,7 +124,7 @@ func TestRoutingInstanceVRFTargetFormsRemainValid9736(t *testing.T) {
 }
 
 func TestRoutingInstanceVRFTargetSetPathExportRemainsValid9736(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		`set routing-instances ri1 vrf-target export target:65000:1`,
 		`set routing-instances ri1 vrf-target export target:65000:2`,
 	)

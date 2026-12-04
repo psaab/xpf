@@ -5,25 +5,6 @@ import (
 	"testing"
 )
 
-func build8939i(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tr := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tr.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	c, err := CompileConfig(tr)
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	return c
-}
-
 // #8939 at `security nat source pool <name>`: a packed run set only the first
 // option, dropping the pool's ROUTING-INSTANCE — which is what binds the
 // translated address to a VRF. A pool bound to the wrong table translates into
@@ -31,7 +12,7 @@ func build8939i(t *testing.T, lines ...string) *Config {
 // spelling.
 func TestNATSourcePoolPackedRun8939(t *testing.T) {
 	const addr = "set security nat source pool PL address 10.0.0.1/32"
-	split := build8939i(t, addr,
+	split := compileSetStrict(t, addr,
 		"set security nat source pool PL port-overloading-factor 4",
 		"set security nat source pool PL routing-instance RI")
 	get := func(c *Config) *NATPool {
@@ -44,7 +25,7 @@ func TestNATSourcePoolPackedRun8939(t *testing.T) {
 	if s == nil || s.RoutingInstance == "" {
 		t.Fatalf("the SPLIT control did not set the routing-instance: %+v", s)
 	}
-	packed := build8939i(t, addr,
+	packed := compileSetStrict(t, addr,
 		"set security nat source pool PL port-overloading-factor 4 routing-instance RI")
 	if !reflect.DeepEqual(packed, split) {
 		t.Errorf("packed %+v\nsplit  %+v", get(packed), s)
@@ -52,7 +33,7 @@ func TestNATSourcePoolPackedRun8939(t *testing.T) {
 
 	// NARROWNESS: the factor alone must not bind a routing-instance. Inventing
 	// a VRF binding is the same cross-tenant failure pointed the other way.
-	only := get(build8939i(t, addr, "set security nat source pool PL port-overloading-factor 4"))
+	only := get(compileSetStrict(t, addr, "set security nat source pool PL port-overloading-factor 4"))
 	if only.RoutingInstance != "" {
 		t.Errorf("`port-overloading-factor` alone bound routing-instance %q", only.RoutingInstance)
 	}
@@ -72,8 +53,8 @@ func TestSamplingOutputPackedRun8939(t *testing.T) {
 			if fam == "inet6" {
 				source = "2001:db8::1"
 			}
-			split := build8939i(t, base+"inline-jflow", base+"source-address "+source)
-			packed := build8939i(t, base+"inline-jflow source-address "+source)
+			split := compileSetStrict(t, base+"inline-jflow", base+"source-address "+source)
+			packed := compileSetStrict(t, base+"inline-jflow source-address "+source)
 			if !reflect.DeepEqual(packed, split) {
 				t.Errorf("packed and split differ for family %s", fam)
 			}

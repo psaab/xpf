@@ -217,7 +217,7 @@ func TestIKEGatewayRoutingInstanceRefused12089(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildTree4953(t, tc.lines))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if err == nil {
 				t.Fatalf("strict commit accepted IKE gateway %q with an instance-owned effective local address; want reject naming gateway + instance %q", tc.gw, tc.ri)
 			}
@@ -328,7 +328,7 @@ func TestIKEGatewayRoutingInstanceAccepted12089(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfig(buildTree4953(t, tc.lines))
+			cfg, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("strict commit rejected in-scope-clean gateway: %v", err)
 			}
@@ -348,7 +348,7 @@ func TestIKEGatewayRoutingInstanceLenient12089(t *testing.T) {
 		"set routing-instances VR1 instance-type virtual-router",
 		"set routing-instances VR1 interface ge-0/0/1.0",
 	)
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatalf("strict compile should reject the instance-owned IKE gateway")
 	}
@@ -474,7 +474,7 @@ func TestIKEGatewayRoutingInstanceEffectiveLocalAddressLenient12089(t *testing.T
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(buildTree4953(t, tc.lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("tolerant compile rejected unsupported local-address scope: %v", err)
 			}
@@ -530,7 +530,7 @@ func TestIKEGatewayRoutingInstanceMembershipPriority12089(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildTree4953(t, tc.lines))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if err == nil || !strings.Contains(err.Error(), tc.wantIssue) {
 				t.Fatalf("strict error = %v, want %s to retain diagnostic priority", err, tc.wantIssue)
 			}
@@ -538,7 +538,7 @@ func TestIKEGatewayRoutingInstanceMembershipPriority12089(t *testing.T) {
 				t.Fatalf("strict error %q was pre-empted by #12089", err)
 			}
 
-			cfg, err := CompileConfigLenient(buildTree4953(t, tc.lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("tolerant compile rejected membership diagnostic: %v", err)
 			}
@@ -573,13 +573,13 @@ func TestIKEGatewayRoutingInstanceChecksEachVPNSource12089(t *testing.T) {
 		"set security ipsec vpn z-vr bind-interface st0.1",
 		"set security ipsec vpn z-vr local-address 198.51.100.1",
 	}
-	_, err := CompileConfig(buildTree4953(t, lines))
+	_, err := CompileConfig(parseSetCommands(t, lines...))
 	if err == nil || !strings.Contains(err.Error(), `vpn "z-vr"`) ||
 		strings.Contains(err.Error(), `vpn "a-default"`) || !strings.Contains(err.Error(), "VR1") {
 		t.Fatalf("strict error = %v, want only the VR-sourced VPN z-vr and VR1", err)
 	}
 
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant compile rejected mixed VPN sources: %v", err)
 	}
@@ -600,12 +600,12 @@ func TestIKEGatewayRoutingInstanceInlineVPNLocalAddress12089(t *testing.T) {
 		"set security ipsec vpn tun bind-interface st0",
 		"set security ipsec vpn tun local-address 198.51.100.1",
 	}
-	_, err := CompileConfig(buildTree4953(t, lines))
+	_, err := CompileConfig(parseSetCommands(t, lines...))
 	if err == nil || !strings.Contains(err.Error(), `ipsec vpn "tun"`) ||
 		!strings.Contains(err.Error(), "VR1") || !strings.Contains(err.Error(), "#12089") {
 		t.Fatalf("strict error = %v, want inline VPN local-address rejection naming tun and VR1", err)
 	}
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant compile rejected inline VPN local-address: %v", err)
 	}

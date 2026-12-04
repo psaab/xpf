@@ -79,7 +79,7 @@ func TestPolicyExpandedRuleCountTotalLimit65536AndLenientIndependence(t *testing
 	// Strict: total over 65536 rejected at commit even though every
 	// individual set fits 256.
 	t.Run("strict total 69632 rejected", func(t *testing.T) {
-		tree := buildAppMatchTree(t, policyExpansionTotalCmds(272, 256)...)
+		tree := parseSetCommands(t, policyExpansionTotalCmds(272, 256)...)
 		_, err := CompileConfig(tree)
 		if err == nil || !strings.Contains(err.Error(), "MaxTotalPolicyRuleExpansion") {
 			t.Fatalf("CompileConfig err = %v, want MaxTotalPolicyRuleExpansion reject", err)
@@ -88,7 +88,7 @@ func TestPolicyExpandedRuleCountTotalLimit65536AndLenientIndependence(t *testing
 
 	// Boundary: exactly 65536 (256 sets x 256) commits clean.
 	t.Run("strict exact 65536 accepted", func(t *testing.T) {
-		tree := buildAppMatchTree(t, policyExpansionTotalCmds(256, 256)...)
+		tree := parseSetCommands(t, policyExpansionTotalCmds(256, 256)...)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("CompileConfig exact-65536 err = %v, want nil", err)
 		}
@@ -124,7 +124,7 @@ func TestPolicyExpandedRuleCountTotalLimit65536AndLenientIndependence(t *testing
 			return cmds
 		}
 		// Direct validator check: quarantined overflow alone passes.
-		cfg, err := CompileConfigLenient(buildAppMatchTree(t, build(256)...))
+		cfg, err := CompileConfigLenient(parseSetCommands(t, build(256)...))
 		if err != nil {
 			t.Fatalf("lenient err = %v", err)
 		}
@@ -134,7 +134,7 @@ func TestPolicyExpandedRuleCountTotalLimit65536AndLenientIndependence(t *testing
 		if err := validatePolicyExpandedRuleCountStrict(cfg); err != nil {
 			t.Fatalf("quarantined 257-rule set rejected: %v (walkPolicyRuleSlots skips it)", err)
 		}
-		cfg2, err := CompileConfigLenient(buildAppMatchTree(t, build(257)...))
+		cfg2, err := CompileConfigLenient(parseSetCommands(t, build(257)...))
 		if err != nil {
 			t.Fatalf("lenient err = %v", err)
 		}
@@ -200,7 +200,7 @@ func TestPolicyExpandedRuleCountTotalLimit65536AndLenientIndependence(t *testing
 				prefix+" then permit",
 			)
 		}
-		tree := buildAppMatchTree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("CompileConfigLenient err = %v, want nil", err)
@@ -218,7 +218,7 @@ func TestPolicyExpandedRuleCountTotalLimit65536AndLenientIndependence(t *testing
 
 	// Lenient total-limit warning: 272 sets x 256 warns (not rejects).
 	t.Run("lenient total 69632 warns not rejects", func(t *testing.T) {
-		tree := buildAppMatchTree(t, policyExpansionTotalCmds(272, 256)...)
+		tree := parseSetCommands(t, policyExpansionTotalCmds(272, 256)...)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("CompileConfigLenient err = %v, want nil", err)

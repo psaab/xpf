@@ -100,10 +100,10 @@ func TestFeedServerMalformedURLRedactsParseReason19001(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildTree5183(t, []string{
+			tree := parseSetCommands(t,
 				tc.cmd,
 				"set security dynamic-address address-name bad profile feed-name threat",
-			})
+			)
 
 			_, err := CompileConfig(tree)
 			if err == nil {
@@ -180,11 +180,11 @@ func TestFeedEntryMalformedPathRedactsParseReason19001(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildTree5183(t, []string{
+			tree := parseSetCommands(t,
 				"set security dynamic-address feed-server threat url https://feeds.example/base",
-				`set security dynamic-address feed-server threat feed-name threat path "` + tc.path + `"`,
+				`set security dynamic-address feed-server threat feed-name threat path "`+tc.path+`"`,
 				"set security dynamic-address address-name bad profile feed-name threat",
-			})
+			)
 
 			_, err := CompileConfig(tree)
 			if err == nil {
@@ -217,11 +217,11 @@ func TestFeedEntryMalformedPathRedactsParseReason19001(t *testing.T) {
 }
 
 func TestFeedServerValidURLAndPathPositiveControl19001(t *testing.T) {
-	tree := buildTree5183(t, []string{
+	tree := parseSetCommands(t,
 		`set security dynamic-address feed-server threat url "https://user:VALIDSECRET19001@feeds.example/base"`,
 		`set security dynamic-address feed-server threat feed-name threat path "/list.txt?token=VALIDPATH19001"`,
 		"set security dynamic-address address-name bad profile feed-name threat",
-	})
+	)
 	if _, err := CompileConfig(tree); err != nil {
 		t.Fatalf("valid credentialed feed-server url + feed path must compile cleanly, got: %v", err)
 	}
@@ -229,10 +229,10 @@ func TestFeedServerValidURLAndPathPositiveControl19001(t *testing.T) {
 
 func TestRedactURLParseErrorEdgeCases19001(t *testing.T) {
 	// Genuine non-HTTP scheme with "://" still names the scheme in the error.
-	ftpTree := buildTree5183(t, []string{
+	ftpTree := parseSetCommands(t,
 		`set security dynamic-address feed-server threat url "ftp://feeds.example/list.txt"`,
 		"set security dynamic-address address-name bad profile feed-name threat",
-	})
+	)
 	_, ftpErr := CompileConfig(ftpTree)
 	if ftpErr == nil {
 		t.Fatal("CompileConfig must reject ftp:// feed-server url")

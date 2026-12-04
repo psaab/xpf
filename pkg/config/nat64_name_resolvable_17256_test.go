@@ -67,7 +67,7 @@ func TestNAT64SourceAddressNameUnresolvableRejected17256(t *testing.T) {
 				t.Fatalf("%s: error must carry the shared unresolvable diagnostic, got: %v", tc.name, err)
 			}
 			// Lenient path warns, never bricks (#1960).
-			if _, lerr := CompileConfigLenient(compileNAT64ScopeTree(t, lines)); lerr != nil {
+			if _, lerr := CompileConfigLenient(parseSetCommands(t, lines...)); lerr != nil {
 				t.Fatalf("%s: lenient path must not brick: %v", tc.name, lerr)
 			}
 		})

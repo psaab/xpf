@@ -20,7 +20,7 @@ import (
 // accepts the contradictory term.
 
 func TestFilterAcceptRejectConflict_4375(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t then accept",
 		"set firewall family inet filter f term t then reject",
 	)
@@ -44,7 +44,7 @@ func TestFilterAcceptRejectConflict_4375(t *testing.T) {
 }
 
 func TestFilterAcceptDiscardConflict_4375(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t then accept",
 		"set firewall family inet filter f term t then discard",
 	)
@@ -62,7 +62,7 @@ func TestFilterAcceptDiscardConflict_4375(t *testing.T) {
 }
 
 func TestFilterRejectDiscardConflict_4375(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t then reject",
 		"set firewall family inet filter f term t then discard",
 	)
@@ -73,7 +73,7 @@ func TestFilterRejectDiscardConflict_4375(t *testing.T) {
 
 // inet6 must be gated identically (the validator walks both families).
 func TestFilterTerminalConflictV6_4375(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t then accept",
 		"set firewall family inet6 filter f6 term t then discard",
 	)
@@ -90,7 +90,7 @@ func TestFilterTerminalConflictV6_4375(t *testing.T) {
 // action is valid Junos and must compile cleanly — count/log/forwarding-class/
 // dscp/policer are NOT terminating actions and coexist with a terminal.
 func TestFilterCountPlusTerminalAllowed_4375(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter ok term t then count c1",
 		"set firewall family inet filter ok term t then log",
 		"set firewall family inet filter ok term t then accept",
@@ -103,7 +103,7 @@ func TestFilterCountPlusTerminalAllowed_4375(t *testing.T) {
 // A single terminating action is the ordinary case and must compile.
 func TestFilterSingleTerminalAllowed_4375(t *testing.T) {
 	for _, action := range []string{"accept", "reject", "discard"} {
-		tree := buildFilterTree(t,
+		tree := parseSetCommands(t,
 			"set firewall family inet filter ok term t then "+action,
 		)
 		if _, err := CompileConfig(tree); err != nil {
@@ -115,7 +115,7 @@ func TestFilterSingleTerminalAllowed_4375(t *testing.T) {
 // Repeating the SAME terminating action (e.g. two `then discard` blocks) is a
 // redundancy, not a conflict — one distinct terminal — and must compile.
 func TestFilterDuplicateSameTerminalAllowed_4375(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter ok term t then discard",
 		"set firewall family inet filter ok term t then discard",
 	)
@@ -150,7 +150,7 @@ func TestFilterTerminalConflictPoisonsLenientAction11507(t *testing.T) {
 			for _, action := range tc.actions {
 				cmds = append(cmds, "set firewall family inet filter f term t then "+action)
 			}
-			cfg, err := tc.compile(buildFilterTree(t, cmds...))
+			cfg, err := tc.compile(parseSetCommands(t, cmds...))
 			if err != nil {
 				t.Fatalf("tolerant compile must remain bootable (#1960 no-brick): %v", err)
 			}

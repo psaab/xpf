@@ -22,9 +22,9 @@ import (
 // accept the shadowing pair.
 func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 	t.Run("commit rejects bare address-name with no profile", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address address-name foo",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig should reject address-name with no profile feed-name")
@@ -37,9 +37,9 @@ func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 	t.Run("commit rejects address-name with fail-mode but no feed-name", func(t *testing.T) {
 		// A profile carrying only fail-mode still binds to no feed: the
 		// binding can never resolve, regardless of the retained/drop intent.
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address address-name foo profile fail-mode drop",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig should reject address-name whose profile has no feed-name")
@@ -50,10 +50,10 @@ func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 	})
 
 	t.Run("commit rejects bare address-name shadowing static address", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security address-book global address foo 10.0.0.0/24",
 			"set security dynamic-address address-name foo",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig should reject a feed-less address-name colliding with a static address")
@@ -69,12 +69,12 @@ func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 		// binding before the static book, so while the feed is unready the
 		// name fails closed and once ready it enforces the union — neither
 		// is the single meaning the operator wrote for the static entry.
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name blocked profile feed-name malware",
 			"set security address-book global address blocked 10.0.0.0/24",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig should reject dynamic address-name colliding with a static address")
@@ -85,13 +85,13 @@ func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 	})
 
 	t.Run("commit rejects feed-backed binding colliding with static address-set", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name blocked profile feed-name malware",
 			"set security address-book global address inner 10.0.0.1/32",
 			"set security address-book global address-set blocked address inner",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig should reject dynamic address-name colliding with a static address-set")
@@ -102,13 +102,13 @@ func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 	})
 
 	t.Run("commit rejects binding colliding with zone-local address", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security zones security-zone trust interfaces eth0",
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name blocked profile feed-name malware",
 			"set security zones security-zone trust address-book address blocked 10.0.0.0/24",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig should reject dynamic address-name colliding with a zone-local address")
@@ -119,10 +119,10 @@ func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 	})
 
 	t.Run("lenient load downgrades orphan and collision to warnings", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security address-book global address foo 10.0.0.0/24",
 			"set security dynamic-address address-name foo",
-		})
+		)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("lenient compile should not brick on a feed-less colliding binding, got: %v", err)
@@ -150,13 +150,13 @@ func TestDynamicAddressNoProfileRejected15685(t *testing.T) {
 	})
 
 	t.Run("valid distinct names still compile", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name malware",
 			"set security address-book global address good-host 10.0.0.0/24",
 			"set security address-book global address-set trusted address good-host",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("distinct dynamic/static names must compile clean, got: %v", err)
 		}

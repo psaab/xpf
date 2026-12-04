@@ -57,7 +57,7 @@ func TestPolicyZoneMatrixCompilesActionsIndependently(t *testing.T) {
 		"set security policies default-policy deny-all",
 	}
 
-	tree := buildPolicyTree(t, cmds)
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig rejected a well-formed mixed-action policy matrix: %v", err)

@@ -11,7 +11,7 @@ func TestFlexMatchRunConservation9899(t *testing.T) {
 	for _, shape := range []string{"braced-run", "flat-run", "packed-range"} {
 		var tree *ConfigTree
 		if shape == "flat-run" {
-			tree = buildFilterTree(t,
+			tree = parseSetCommands(t,
 				"set firewall family inet filter F term T from flexible-match-range range R bit-length 8 byte-offset 9",
 				"set firewall family inet filter F term T from flexible-match-range range R match-value 0x11",
 				"set firewall family inet filter F term T then discard")

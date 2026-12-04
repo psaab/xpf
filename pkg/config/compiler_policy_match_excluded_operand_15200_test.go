@@ -59,7 +59,7 @@ func TestExcludedOperandRejectedStrict15200(t *testing.T) {
 		{
 			name: "zone-pair source flat-set operand",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -67,14 +67,14 @@ func TestExcludedOperandRejectedStrict15200(t *testing.T) {
 					"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 					"set security policies from-zone trust to-zone untrust policy p match application any",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 			leaf: "source-address-excluded",
 		},
 		{
 			name: "zone-pair destination flat-set operand",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -82,7 +82,7 @@ func TestExcludedOperandRejectedStrict15200(t *testing.T) {
 					"set security policies from-zone trust to-zone untrust policy p match destination-address-excluded bad-value",
 					"set security policies from-zone trust to-zone untrust policy p match application any",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 			leaf: "destination-address-excluded",
 		},
@@ -105,13 +105,13 @@ func TestExcludedOperandRejectedStrict15200(t *testing.T) {
 		{
 			name: "global source flat-set operand",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security policies global policy g match source-address any",
 					"set security policies global policy g match source-address-excluded bad-value",
 					"set security policies global policy g match destination-address any",
 					"set security policies global policy g match application any",
 					"set security policies global policy g then permit",
-				})
+				)
 			},
 			leaf: "source-address-excluded",
 		},
@@ -153,7 +153,7 @@ func TestExcludedOperandLenientWarnsAndPoisons15200(t *testing.T) {
 		{
 			name: "zone-pair destination flat-set",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -161,7 +161,7 @@ func TestExcludedOperandLenientWarnsAndPoisons15200(t *testing.T) {
 					"set security policies from-zone trust to-zone untrust policy p match destination-address-excluded bad-value",
 					"set security policies from-zone trust to-zone untrust policy p match application any",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 			pol: "p", leaf: "destination-address-excluded",
 		},

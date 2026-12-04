@@ -18,7 +18,7 @@ import (
 // and these tests go RED — UnknownAddresses comes back empty.
 
 func TestFilterMalformedAddressRecorded_6463(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from source-address [ 10.0.0.0/8 garbage.example ]",
 		"set firewall family inet filter f term t from destination-address 192.0.2.0/24",
 		"set firewall family inet filter f term t then discard",
@@ -50,7 +50,7 @@ func TestFilterMalformedAddressRecorded_6463(t *testing.T) {
 func TestFilterAddressPlaceholdersNotRecorded_6463(t *testing.T) {
 	// `any` and bare host IPs / CIDRs are NOT malformed: `any` is a
 	// no-constraint placeholder (the matcher drops it), the rest parse.
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from source-address any",
 		"set firewall family inet filter f term t from destination-address [ 10.0.0.1 192.0.2.0/24 ]",
 		"set firewall family inet filter f term t then accept",
@@ -70,7 +70,7 @@ func TestFilterMalformedAddressRecordedInet6_6463(t *testing.T) {
 	// Family-symmetric: a malformed token in an inet6 filter records the same
 	// way (the classifier is family-agnostic; wrong-FAMILY literals are the
 	// separate #3433 gate, not this record).
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t from destination-address [ 2001:db8::/32 not-an-address ]",
 		"set firewall family inet6 filter f6 term t then discard",
 	)

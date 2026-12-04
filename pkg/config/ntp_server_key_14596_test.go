@@ -22,7 +22,7 @@ import (
 
 func compileNTPKey14596(t *testing.T, sets []string) *Config {
 	t.Helper()
-	tree := buildTree4303(t, sets)
+	tree := parseSetCommands(t, sets...)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile %v: %v", sets, err)

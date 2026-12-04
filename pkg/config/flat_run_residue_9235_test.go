@@ -21,24 +21,9 @@ import (
 // claim about this fix that does not name `CompileConfigLenient` is not a
 // measurement of it.
 
-func tree9235(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("setpath %q: %v", l, err)
-		}
-	}
-	return tree
-}
-
 func compileLenient9235(t *testing.T, lines ...string) *Config {
 	t.Helper()
-	c, err := CompileConfigLenient(tree9235(t, lines...))
+	c, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient(%v): %v", lines, err)
 	}
@@ -305,7 +290,7 @@ func TestFlatRunResidueChannelIsMeasuredPerRow9235(t *testing.T) {
 	for _, row := range flatRunResidueRows9235() {
 		t.Run(row.name, func(t *testing.T) {
 			// THE LOAD-BEARING ROW: the supported spelling must still commit.
-			ok := tree9235(t, row.split...)
+			ok := parseSetCommands(t, row.split...)
 			if err := SchemaValidateWithDefinitions(ok, ok); err != nil {
 				t.Fatalf("#9235 OVER-REJECTION: the per-leaf spelling — the one the operator "+
 					"is supposed to type — is REFUSED by the schema gate: %v\nlines: %v\n"+
@@ -313,7 +298,7 @@ func TestFlatRunResidueChannelIsMeasuredPerRow9235(t *testing.T) {
 					"everything, which is the #4191 class and worse than the loss being "+
 					"fixed.", err, row.split)
 			}
-			packed := tree9235(t, row.packed)
+			packed := parseSetCommands(t, row.packed)
 			accepted := SchemaValidateWithDefinitions(packed, packed) == nil
 			if accepted == row.operatorReachable {
 				return
@@ -453,7 +438,7 @@ func TestFlatRunResidueCompileDoesNotTouchTheAuthoredTree9235(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := tree9235(t, tc.packed)
+			tree := parseSetCommands(t, tc.packed)
 			before := tree.FormatSet()
 			// POSITIVE CONTROL: the fixture must actually be the PACKED spelling,
 			// or "unchanged" is trivially true of a tree with nothing to expand.

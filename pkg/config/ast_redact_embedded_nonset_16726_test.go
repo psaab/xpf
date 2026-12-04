@@ -73,9 +73,9 @@ func TestEmbeddedValuedKeyFallback18435(t *testing.T) {
 				t.Fatalf("RedactEmbeddedChangeConfigCommand(%q) = %q; want masked value", cmd, got)
 			}
 
-			flat := buildRedactTree(t, []string{
-				`set event-options policy p1 then change-configuration commands "` + cmd + `"`,
-			})
+			flat := parseSetCommands(t,
+				`set event-options policy p1 then change-configuration commands "`+cmd+`"`,
+			)
 			hier, errs := NewParser(`
 event-options {
     policy p1 {
@@ -262,7 +262,7 @@ func TestEmbeddedNonSetPlaceholderIngestRefused16726(t *testing.T) {
 		"whole-payload placeholder":       SecretDataPlaceholder,
 	} {
 		t.Run(name, func(t *testing.T) {
-			tree := embeddedIngest15209FlatTree(t,
+			tree := parseSetCommands(t,
 				`set event-options policy p1 events ping_test_failed`,
 				`set event-options policy p1 then change-configuration commands "`+cmd+`"`,
 			)
@@ -278,7 +278,7 @@ func TestEmbeddedNonSetPlaceholderIngestRefused16726(t *testing.T) {
 	// The redacted clone of a cleartext delete-PSK command is refused too:
 	// build it through RedactedClone so the shape is proven to be one the
 	// display path produces.
-	cleartext := embeddedIngest15209FlatTree(t,
+	cleartext := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		`set event-options policy p1 then change-configuration commands "delete security ike policy p1 pre-shared-key ascii-text `+secret16726+`"`,
 	)

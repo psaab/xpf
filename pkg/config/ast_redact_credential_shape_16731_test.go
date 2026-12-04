@@ -42,7 +42,7 @@ var credentialRows16731 = []struct {
 func TestCredentialShapedLeavesMasked16731(t *testing.T) {
 	for _, row := range credentialRows16731 {
 		t.Run(row.name, func(t *testing.T) {
-			tree := buildRedactTree(t, []string{row.line})
+			tree := parseSetCommands(t, row.line)
 			red := tree.RedactedClone()
 			renders := map[string]string{
 				"Format":     red.Format(),
@@ -89,7 +89,7 @@ func TestCredentialShapedControlsUnchanged16731(t *testing.T) {
 		"set system ntp authentication-key 1 type md5 value LEAK16731-CTRL-NTP",
 		"set snmp community LEAK16731-CTRL-COMM authorization read-only",
 	}
-	out := buildRedactTree(t, lines).RedactedClone().FormatSet()
+	out := parseSetCommands(t, lines...).RedactedClone().FormatSet()
 	for _, s := range []string{"LEAK16731-CTRL-USM", "LEAK16731-CTRL-OSPF", "LEAK16731-CTRL-NTP", "LEAK16731-CTRL-COMM"} {
 		if strings.Contains(out, s) {
 			t.Errorf("control %q leaked:\n%s", s, out)
@@ -114,7 +114,7 @@ func TestCredentialShapedNonSecretsRender16731(t *testing.T) {
 		"set system master-password pseudorandom-function hmac-sha2-256",
 		"set services foo17787 signing-key",
 	}
-	out := buildRedactTree(t, lines).RedactedClone().FormatSet()
+	out := parseSetCommands(t, lines...).RedactedClone().FormatSet()
 	for _, keep := range []string{"secname16731", "prof16731", "tls16731", "AKIA16731PUBLIC", "xpf-key-16731", "42", "4242", "CUST16731", "65000:100", "hmac-sha2-256", "signing-key"} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("non-secret %q was masked (over-redaction):\n%s", keep, out)
@@ -147,7 +147,7 @@ func TestValuedKeyFallbackCaseAndPublicControls18435(t *testing.T) {
 	}
 	hierarchical.WriteString("    }\n}\n")
 
-	flat := buildRedactTree(t, flatLines).RedactedClone()
+	flat := parseSetCommands(t, flatLines...).RedactedClone()
 	hier, errs := NewParser(hierarchical.String()).Parse()
 	if len(errs) != 0 {
 		t.Fatalf("hierarchical NewParser: %v", errs)
@@ -174,7 +174,7 @@ func TestValuedKeyFallbackCaseAndPublicControls18435(t *testing.T) {
 		"set services foo signing-key-v2 signing-v2-value18435",
 		"set services foo rsa-key-2048 rsa-value18435",
 	}
-	controlOut := buildRedactTree(t, controls).RedactedClone().FormatSet()
+	controlOut := parseSetCommands(t, controls...).RedactedClone().FormatSet()
 	for _, keep := range []string{
 		"18435", "xpf-key-18435", "AKIA18435PUBLIC", "chain18435",
 		"signing-keys-value18435", "signing-v2-value18435", "rsa-value18435",
@@ -242,7 +242,7 @@ func TestCredentialShapedSSHKnownHostKeysStayPublic17787(t *testing.T) {
 			for _, tc := range cases {
 				tc := tc
 				t.Run(tc.name, func(t *testing.T) {
-					out := buildRedactTree(t, []string{tc.line}).RedactedClone().FormatSet()
+					out := parseSetCommands(t, tc.line).RedactedClone().FormatSet()
 					if strings.Contains(out, SecretDataPlaceholder) {
 						t.Fatalf("public SSH known-host key was masked:\n%s", out)
 					}
@@ -297,9 +297,9 @@ func TestCredentialShapeRegistry16731(t *testing.T) {
 func TestCredentialPlaceholderIngestRejected16731(t *testing.T) {
 	for _, row := range credentialRows16731 {
 		t.Run(row.name, func(t *testing.T) {
-			tree := buildRedactTree(t, []string{row.line})
+			tree := parseSetCommands(t, row.line)
 			redacted := tree.RedactedClone().FormatSet()
-			reingested := buildRedactTree(t, []string{strings.TrimSpace(redacted)})
+			reingested := parseSetCommands(t, strings.TrimSpace(redacted))
 			if err := checkRedactionPlaceholder(reingested); err == nil {
 				t.Errorf("placeholder at %s not rejected on ingest; redacted:\n%s", row.name, redacted)
 			}

@@ -16,23 +16,8 @@ import (
 //
 // IMPORTANT (per CLAUDE.md): flat-set syntax is built with ParseSetCommand +
 // tree.SetPath, never NewParser (which merges all set lines into one node).
-func setTree4791(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func TestAddressSetBracketListKeepsAllAddressMembers(t *testing.T) {
-	tree := setTree4791(t,
+	tree := parseSetCommands(t,
 		"set security address-book global address a 10.0.1.0/24",
 		"set security address-book global address b 10.0.2.0/24",
 		"set security address-book global address c 10.0.3.0/24",
@@ -57,7 +42,7 @@ func TestAddressSetBracketListKeepsAllAddressMembers(t *testing.T) {
 // for the `address-set` (nested-set) member branch, which has the identical
 // Keys[1]-only bug.
 func TestAddressSetBracketListKeepsAllNestedSetMembers(t *testing.T) {
-	tree := setTree4791(t,
+	tree := parseSetCommands(t,
 		"set security address-book global address a 10.0.1.0/24",
 		"set security address-book global address b 10.0.2.0/24",
 		"set security address-book global address-set INNER1 address a",
@@ -84,7 +69,7 @@ func TestAddressSetBracketListKeepsAllNestedSetMembers(t *testing.T) {
 // list) must still compile to exactly one entry, proving the fix does not
 // over-collapse.
 func TestAddressSetSingleMember(t *testing.T) {
-	tree := setTree4791(t,
+	tree := parseSetCommands(t,
 		"set security address-book global address a 10.0.1.0/24",
 		"set security address-book global address-set FOO address a",
 	)

@@ -23,14 +23,7 @@ func ospf3AuthTreeHier15136(t *testing.T, inner string) *ConfigTree {
 
 func ospf3AuthTreeSet15136(t *testing.T, tail string) *ConfigTree {
 	t.Helper()
-	tree := &ConfigTree{}
-	line := "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 " + tail
-	path, err := ParseSetCommand(line)
-	if err != nil {
-		t.Fatalf("fixture did not parse: %v", err)
-	}
-	tree.SetPath(path)
-	return tree
+	return parseSetCommands(t, "set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 "+tail)
 }
 
 func check15136(t *testing.T, tree *ConfigTree, wantErr string) {
@@ -120,14 +113,7 @@ func vlTreeHier15136(t *testing.T, inner string) *ConfigTree {
 
 func vlTreeSet15136(t *testing.T, tail string) *ConfigTree {
 	t.Helper()
-	tree := &ConfigTree{}
-	line := "set protocols ospf area 0.0.0.1 virtual-link 10.0.0.2 " + tail
-	path, err := ParseSetCommand(line)
-	if err != nil {
-		t.Fatalf("fixture did not parse: %v", err)
-	}
-	tree.SetPath(path)
-	return tree
+	return parseSetCommands(t, "set protocols ospf area 0.0.0.1 virtual-link 10.0.0.2 "+tail)
 }
 
 func TestOSPFVirtualLinkAuthRefused15136(t *testing.T) {
@@ -154,12 +140,7 @@ func TestOSPFVirtualLinkAuthRefused15136(t *testing.T) {
 			t.Run(row.name+" [set]", func(t *testing.T) {
 				if row.set == "" {
 					// bare VL via set line without tail
-					tree := &ConfigTree{}
-					path, err := ParseSetCommand("set protocols ospf area 0.0.0.1 virtual-link 10.0.0.2")
-					if err != nil {
-						t.Fatalf("parse: %v", err)
-					}
-					tree.SetPath(path)
+					tree := parseSetCommands(t, "set protocols ospf area 0.0.0.1 virtual-link 10.0.0.2")
 					check15136(t, tree, row.wantErr)
 					return
 				}

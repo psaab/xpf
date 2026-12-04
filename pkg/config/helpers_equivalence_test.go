@@ -327,3 +327,66 @@ func TestKitChannelsNotFlattened16139(t *testing.T) {
 		t.Fatalf("set lenient keyless cluster produced no cluster warning; warnings=%v", setCfg.Warnings)
 	}
 }
+
+// TestKitParseSetCommandsRejectsBadInput17284 pins the fatal error guards of
+// parseSetCommands and parseSetCommandsNilMask through child-process execution
+// (mirroring TestKitParseHierTextRejectsGarbage16139): neither helper may ever
+// silently discard a parse error or a SetPath refusal (#17284).
+func TestKitParseSetCommandsRejectsBadInput17284(t *testing.T) {
+	switch os.Getenv(kitChildMode16139) {
+	case "set-unterminated-quote":
+		_ = parseSetCommands(t, `set system host-name "unterminated`)
+		return
+	case "set-empty":
+		_ = parseSetCommands(t, "")
+		return
+	case "set-12516-refusal":
+		_ = parseSetCommands(t, "set policy-options policy-statement P term T then accept [ from ] protocol bgp")
+		return
+	case "nilmask-unterminated-quote":
+		_ = parseSetCommandsNilMask(t, `set system host-name "unterminated`)
+		return
+	}
+	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "set-unterminated-quote", "ApplySetLine(")
+	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "set-empty", "ApplySetLine(")
+	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "set-12516-refusal", "ApplySetLine(")
+	runKitChild16139(t, "TestKitParseSetCommandsRejectsBadInput17284", "nilmask-unterminated-quote", "ParseSetCommand(")
+}
+
+// TestKitParseSetCommandsVariadicAndSliceEquivalence17284 pins that the
+// slice-unpacked invocation form (replacing the migrated []string clones in
+// #17284) and the empty invocation form agree with variadic calls and the
+// hierarchical channel.
+func TestKitParseSetCommandsVariadicAndSliceEquivalence17284(t *testing.T) {
+	empty := parseSetCommands(t)
+	if empty == nil || len(empty.Children) != 0 {
+		t.Fatalf("parseSetCommands(t) = %+v, want non-nil empty tree", empty)
+	}
+	lines := []string{
+		"set system host-name kit-fw",
+		"set system ntp server 192.0.2.10",
+		"set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24",
+	}
+	sliceTree := parseSetCommands(t, lines...)
+	varTree := parseSetCommands(t,
+		"set system host-name kit-fw",
+		"set system ntp server 192.0.2.10",
+		"set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24",
+	)
+	if got, want := sliceTree.Format(), varTree.Format(); got != want {
+		t.Fatalf("slice vs variadic Format mismatch:\n got:\n%s\nwant:\n%s", got, want)
+	}
+	if got, want := sliceTree.FormatSet(), varTree.FormatSet(); got != want {
+		t.Fatalf("slice vs variadic FormatSet mismatch:\n got:\n%s\nwant:\n%s", got, want)
+	}
+	strictSlice := compileSetStrict(t, lines...)
+	strictHier := compileHierStrict(t, kitFixtureHier)
+	if !reflect.DeepEqual(strictSlice, strictHier) {
+		t.Fatalf("compileSetStrict(slice...) differs from compileHierStrict:\n got: %+v\nwant: %+v", strictSlice, strictHier)
+	}
+	lenientSlice := compileSetLenient(t, lines...)
+	lenientHier := compileHierLenient(t, kitFixtureHier)
+	if !reflect.DeepEqual(lenientSlice, lenientHier) {
+		t.Fatalf("compileSetLenient(slice...) differs from compileHierLenient:\n got: %+v\nwant: %+v", lenientSlice, lenientHier)
+	}
+}

@@ -83,7 +83,7 @@ func TestFlexibleMatchRangeDirectAndMalformedRangeLeavesRejectedStrict(t *testin
 	}
 	for _, row := range flatRows {
 		t.Run(row.name, func(t *testing.T) {
-			tree := buildFilterTree(t, row.cmds...)
+			tree := parseSetCommands(t, row.cmds...)
 			if _, err := CompileConfig(tree); err == nil {
 				t.Fatalf("strict must reject flat %s", row.name)
 			}

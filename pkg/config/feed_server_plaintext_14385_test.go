@@ -13,11 +13,11 @@ import (
 // sub-tests RED (the http:// config compiles clean).
 func TestFeedServerPlaintextHTTPRejected14385(t *testing.T) {
 	t.Run("commit rejects http url", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server FEED1 url http://feeds.example.invalid/list.txt",
 			"set security dynamic-address feed-server FEED1 feed-name THREAT",
 			"set security dynamic-address address-name blocked profile feed-name THREAT",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatalf("CompileConfig should reject a plaintext http:// feed-server url")
@@ -35,20 +35,20 @@ func TestFeedServerPlaintextHTTPRejected14385(t *testing.T) {
 	})
 
 	t.Run("commit rejects uppercase HTTP url", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server FEED1 url HTTP://feeds.example.invalid/list.txt",
 			"set security dynamic-address address-name blocked profile feed-name FEED1",
-		})
+		)
 		if _, err := CompileConfig(tree); err == nil {
 			t.Fatalf("CompileConfig should reject an uppercase HTTP:// feed-server url")
 		}
 	})
 
 	t.Run("commit rejects credentialed http url without leaking secret", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			`set security dynamic-address feed-server FEED1 url "http://user:feedsecret@feeds.example.invalid/list.txt"`,
 			"set security dynamic-address address-name blocked profile feed-name FEED1",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatalf("CompileConfig should reject a credentialed http:// feed-server url")
@@ -62,10 +62,10 @@ func TestFeedServerPlaintextHTTPRejected14385(t *testing.T) {
 	// so an already-persisted config still boots; the runtime skip in
 	// feeds.Manager.Apply keeps the bound name fail-closed (#5645).
 	t.Run("tolerant load downgrades to warning", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server FEED1 url http://feeds.example.invalid/list.txt",
 			"set security dynamic-address address-name blocked profile feed-name FEED1",
-		})
+		)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("CompileConfigLenient should NOT reject a plaintext feed url (warn, not brick): %v", err)
@@ -84,20 +84,20 @@ func TestFeedServerPlaintextHTTPRejected14385(t *testing.T) {
 
 	// Controls: https and hostname-only (resolves to https://) still compile.
 	t.Run("commit accepts https url", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server FEED1 url https://feeds.example.invalid/list.txt",
 			"set security dynamic-address address-name blocked profile feed-name FEED1",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("valid https feed-server url must compile, got: %v", err)
 		}
 	})
 
 	t.Run("commit accepts hostname-only server", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server FEED1 hostname feeds.example.invalid",
 			"set security dynamic-address address-name blocked profile feed-name FEED1",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("hostname-only feed-server (https://) must compile, got: %v", err)
 		}

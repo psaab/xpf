@@ -5,26 +5,6 @@ import (
 	"testing"
 )
 
-// buildPolicyConfig compiles a set-syntax config into a *Config.
-func buildPolicyConfig(t *testing.T, setCommands []string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range setCommands {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("CompileConfig failed: %v", err)
-	}
-	return cfg
-}
-
 func findPolicy(t *testing.T, cfg *Config, from, to, name string) *Policy {
 	t.Helper()
 	for _, zpp := range cfg.Security.Policies {
@@ -47,7 +27,7 @@ func findPolicy(t *testing.T, cfg *Config, from, to, name string) *Policy {
 // the compiler had no switch case for these tokens, so they were
 // silently dropped and the booleans stayed false.
 func TestPolicyMatchAddressExcluded(t *testing.T) {
-	cfg := buildPolicyConfig(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security address-book global address blocked 10.0.0.0/8",
@@ -57,7 +37,7 @@ func TestPolicyMatchAddressExcluded(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy excl match destination-address-excluded",
 		"set security policies from-zone trust to-zone untrust policy excl match application any",
 		"set security policies from-zone trust to-zone untrust policy excl then permit",
-	})
+	)
 	pol := findPolicy(t, cfg, "trust", "untrust", "excl")
 	if !pol.Match.SourceAddressExcluded {
 		t.Errorf("SourceAddressExcluded = false, want true")
@@ -74,14 +54,14 @@ func TestPolicyMatchAddressExcluded(t *testing.T) {
 // always-true wiring: a normal policy without the modifier must keep
 // the excluded flags false.
 func TestPolicyMatchAddressExcludedDefaultFalse(t *testing.T) {
-	cfg := buildPolicyConfig(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security policies from-zone trust to-zone untrust policy plain match source-address any",
 		"set security policies from-zone trust to-zone untrust policy plain match destination-address any",
 		"set security policies from-zone trust to-zone untrust policy plain match application any",
 		"set security policies from-zone trust to-zone untrust policy plain then permit",
-	})
+	)
 	pol := findPolicy(t, cfg, "trust", "untrust", "plain")
 	if pol.Match.SourceAddressExcluded {
 		t.Errorf("SourceAddressExcluded = true on a plain policy, want false")
@@ -104,14 +84,14 @@ func TestPolicyMatchAddressExcludedDefaultFalse(t *testing.T) {
 // an object NAMED `0.0.0.0/0` captured every `any-ipv4`. The compiled config
 // therefore keeps the keyword.
 func TestPolicyMatchAnyIPv4IPv6KeptAsKeywords(t *testing.T) {
-	cfg := buildPolicyConfig(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security policies from-zone trust to-zone untrust policy v4only match source-address any-ipv4",
 		"set security policies from-zone trust to-zone untrust policy v4only match destination-address any-ipv6",
 		"set security policies from-zone trust to-zone untrust policy v4only match application any",
 		"set security policies from-zone trust to-zone untrust policy v4only then permit",
-	})
+	)
 	pol := findPolicy(t, cfg, "trust", "untrust", "v4only")
 	if len(pol.Match.SourceAddresses) != 1 || pol.Match.SourceAddresses[0] != "any-ipv4" {
 		t.Errorf("SourceAddresses = %v, want [any-ipv4] (the keyword is kept until the snapshot, #9574)", pol.Match.SourceAddresses)

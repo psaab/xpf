@@ -119,21 +119,6 @@ func nat7145Cmds(k nat7145Kind, leaf string, values ...string) []string {
 	return cmds
 }
 
-func nat7145Tree(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		p, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // nat7145MatchList returns the compiled match list for one (kind, leaf) cell,
 // so a test can assert what the tolerant path actually LOWERED rather than
 // asserting only that it did not error.
@@ -192,7 +177,7 @@ func TestNATMatchAddressLiteral7145StrictRejectsEverySlot(t *testing.T) {
 		for _, k := range nat7145Kinds() {
 			for _, leaf := range []string{"source-address", "destination-address"} {
 				t.Run(bad+"/"+k.name+"/"+leaf, func(t *testing.T) {
-					tree := nat7145Tree(t, nat7145Cmds(k, leaf, bad))
+					tree := parseSetCommands(t, nat7145Cmds(k, leaf, bad)...)
 					_, err := CompileConfig(tree)
 					if err == nil {
 						t.Fatalf("`security nat %s rule-set %s rule R1 match %s %s` committed CLEAN. "+
@@ -261,7 +246,7 @@ func TestNATMatchAddressLiteral7145LenientWarnsAndKeeps(t *testing.T) {
 					k = cand
 				}
 			}
-			tree := nat7145Tree(t, nat7145Cmds(k, tc.leaf, tc.good, bad))
+			tree := parseSetCommands(t, nat7145Cmds(k, tc.leaf, tc.good, bad)...)
 
 			// Precondition: the SAME corpus is refused by the strict path.
 			// Without this the tolerant assertion below could pass simply
@@ -352,7 +337,7 @@ func TestNATMatchAddressLiteral7145AcceptsValidPrefixes(t *testing.T) {
 					continue
 				}
 				t.Run(good+"/"+k.name+"/"+leaf, func(t *testing.T) {
-					tree := nat7145Tree(t, nat7145Cmds(k, leaf, good))
+					tree := parseSetCommands(t, nat7145Cmds(k, leaf, good)...)
 					if _, err := CompileConfig(tree); err != nil {
 						t.Fatalf("`match %s %s` on %s NAT was REJECTED, but the dataplane parses "+
 							"and installs it. A widened validator that refuses a working value "+

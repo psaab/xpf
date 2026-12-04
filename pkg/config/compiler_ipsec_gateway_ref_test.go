@@ -5,23 +5,6 @@ import (
 	"testing"
 )
 
-// buildTree2074 compiles a set-command list into a ConfigTree for the
-// #2074 gateway-reference tests.
-func buildTree2074(t *testing.T, setCommands []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range setCommands {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestValidateIPsecGatewayReferences covers #2074: a VPN that references
 // an IKE gateway which is neither defined+addressed nor a usable inline
 // IP/hostname must be rejected at commit (strict), while valid shapes
@@ -29,11 +12,11 @@ func buildTree2074(t *testing.T, setCommands []string) *ConfigTree {
 // such configs without error (and then rendered a dead remote_addrs).
 func TestValidateIPsecGatewayReferences(t *testing.T) {
 	t.Run("commit rejects undefined gateway", func(t *testing.T) {
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			"set security ipsec vpn tun gateway nope",
 			"set security ipsec vpn tun bind-interface st0.0",
 			"set security ipsec vpn tun pre-shared-key ascii-text fixture-secret",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatalf("CompileConfig should reject a VPN referencing undefined gateway %q", "nope")
@@ -44,14 +27,14 @@ func TestValidateIPsecGatewayReferences(t *testing.T) {
 	})
 
 	t.Run("commit rejects addressless gateway", func(t *testing.T) {
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			// Gateway object exists (it has an ike-policy) but no address
 			// and no dynamic hostname.
 			"set security ike gateway bare-gw ike-policy pol1",
 			"set security ipsec vpn tun gateway bare-gw",
 			"set security ipsec vpn tun pre-shared-key ascii-text fixture-secret",
 			"set security ipsec vpn tun bind-interface st0.0",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatalf("CompileConfig should reject an addressless gateway reference")
@@ -63,35 +46,35 @@ func TestValidateIPsecGatewayReferences(t *testing.T) {
 
 	t.Run("commit accepts inline literal IP gateway", func(t *testing.T) {
 		// Mirrors parser_security_test.go `vpn site-a gateway 10.1.0.1`.
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			"set security ipsec vpn site-a gateway 10.1.0.1",
 			"set security ipsec vpn site-a bind-interface st0.0",
 			"set security ipsec vpn site-a pre-shared-key ascii-text fixture-secret",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("inline IP gateway should compile, got: %v", err)
 		}
 	})
 
 	t.Run("commit accepts defined gateway with address", func(t *testing.T) {
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			"set security ike gateway remote-gw address 203.0.113.1",
 			"set security ipsec vpn tun gateway remote-gw",
 			"set security ipsec vpn tun bind-interface st0.0",
 			"set security ipsec vpn tun pre-shared-key ascii-text fixture-secret",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("defined+addressed gateway should compile, got: %v", err)
 		}
 	})
 
 	t.Run("commit accepts dynamic-hostname gateway", func(t *testing.T) {
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			"set security ike gateway dyn-gw dynamic hostname peer.example.com",
 			"set security ipsec vpn tun gateway dyn-gw",
 			"set security ipsec vpn tun bind-interface st0.0",
 			"set security ipsec vpn tun pre-shared-key ascii-text fixture-secret",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("dynamic-hostname gateway should compile, got: %v", err)
 		}
@@ -102,14 +85,14 @@ func TestValidateIPsecGatewayReferences(t *testing.T) {
 	// fully-compiled config, not order-dependently — so the VPN compiles
 	// regardless of whether `ipsec` set-commands appear before `ike` ones.
 	t.Run("ipsec stanza before ike stanza still compiles", func(t *testing.T) {
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			// VPN (ipsec subtree) authored first ...
 			"set security ipsec vpn tun gateway hub-gw",
 			"set security ipsec vpn tun bind-interface st0.0",
 			"set security ipsec vpn tun pre-shared-key ascii-text fixture-secret",
 			// ... ike gateway authored after.
 			"set security ike gateway hub-gw address 198.51.100.1",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("ike-defined gateway authored after the VPN should still compile, got: %v", err)
 		}
@@ -119,10 +102,10 @@ func TestValidateIPsecGatewayReferences(t *testing.T) {
 	// dangling-gateway VPN must still BOOT under the tolerant compile
 	// paths (warn, do not fail) so an upgraded / peer-synced node loads.
 	t.Run("lenient load warns but does not fail", func(t *testing.T) {
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			"set security ipsec vpn tun gateway nope",
 			"set security ipsec vpn tun pre-shared-key ascii-text fixture-secret",
-		})
+		)
 		// Strict rejects.
 		if _, err := CompileConfig(tree); err == nil {
 			t.Fatalf("strict compile should reject the dangling gateway")
@@ -145,10 +128,10 @@ func TestValidateIPsecGatewayReferences(t *testing.T) {
 	})
 
 	t.Run("lenient for-node load warns but does not fail", func(t *testing.T) {
-		tree := buildTree2074(t, []string{
+		tree := parseSetCommands(t,
 			"set security ipsec vpn tun gateway nope",
 			"set security ipsec vpn tun pre-shared-key ascii-text fixture-secret",
-		})
+		)
 		cfg, err := CompileConfigForNodeLenient(tree, 0)
 		if err != nil {
 			t.Fatalf("lenient for-node compile should boot a dangling-gateway config, got: %v", err)
@@ -176,11 +159,11 @@ func TestValidateIPsecGatewayReferences(t *testing.T) {
 			"set security ipsec vpn tun bind-interface st0.0",
 			"set security ipsec vpn tun pre-shared-key ascii-text gwless-secret",
 		}
-		if _, err := CompileConfig(buildTree2074(t, cmds)); err == nil ||
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err == nil ||
 			!strings.Contains(err.Error(), "no ike gateway") {
 			t.Fatalf("commit must refuse a gateway-less PSK VPN (#15989), got %v", err)
 		}
-		lenient, err := CompileConfigLenient(buildTree2074(t, cmds))
+		lenient, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("tolerant path must not refuse: %v", err)
 		}
@@ -202,11 +185,11 @@ func TestValidateIPsecGatewayReferences(t *testing.T) {
 		// An inline IP endpoint scopes the PSK to the peer address. Hostnames
 		// must instead use an IKE gateway with an explicit remote identity.
 		for _, endpoint := range []string{"192.0.2.1", "peer.example.com"} {
-			tree := buildTree2074(t, []string{
-				"set security ipsec vpn tun gateway " + endpoint,
+			tree := parseSetCommands(t,
+				"set security ipsec vpn tun gateway "+endpoint,
 				"set security ipsec vpn tun bind-interface st0.0",
 				"set security ipsec vpn tun pre-shared-key ascii-text inline-secret",
-			})
+			)
 			_, err := CompileConfig(tree)
 			if endpoint == "peer.example.com" {
 				if err == nil || !strings.Contains(err.Error(), "#16708") {

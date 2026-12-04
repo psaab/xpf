@@ -117,7 +117,7 @@ func TestPolicyStatementHierarchicalEqualsFlatSet_5824(t *testing.T) {
 		t.Fatalf("compile hierarchical: %v", cerr)
 	}
 
-	fTree := buildFilterTree(t,
+	fTree := parseSetCommands(t,
 		"set policy-options policy-statement P term t1 from protocol static",
 		"set policy-options policy-statement P term t1 from route-filter 10.0.0.0/8 orlonger",
 		"set policy-options policy-statement P term t1 then reject",
@@ -292,7 +292,7 @@ func TestPolicyStatementSameTermAcrossRootsMerges_5824(t *testing.T) {
 
 	// Hierarchical (two roots) must equal flat-set (which already composes under
 	// one node via SetPath) for this shape.
-	fTree := buildFilterTree(t,
+	fTree := parseSetCommands(t,
 		"set policy-options policy-statement R term x from protocol static",
 		"set policy-options policy-statement R term x then reject",
 	)

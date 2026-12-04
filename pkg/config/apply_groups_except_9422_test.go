@@ -15,21 +15,6 @@ import (
 // removed. Before the fix the two were byte-identical in their compiled output,
 // which is the whole finding — removing the statement changed nothing.
 
-func flatTree9422(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 func compile9422(t *testing.T, tree *ConfigTree) *Config {
 	t.Helper()
 	cfg, err := CompileConfig(tree)
@@ -63,12 +48,12 @@ system { domain-name example.com; }`
 		},
 		{
 			name: "flat set",
-			excepted: flatTree9422(t,
+			excepted: parseSetCommands(t,
 				"set groups G system host-name FROM-GROUP",
 				"set apply-groups G",
 				"set system apply-groups-except G",
 				"set system domain-name example.com"),
-			controlTree: flatTree9422(t,
+			controlTree: parseSetCommands(t,
 				"set groups G system host-name FROM-GROUP",
 				"set apply-groups G",
 				"set system domain-name example.com"),

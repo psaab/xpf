@@ -19,21 +19,6 @@ import (
 // Flat-set syntax MUST be built with ParseSetCommand/SetPath (never NewParser),
 // per the project's set-syntax testing rule.
 
-func buildGlobalZone4415Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestGlobalPolicyZoneListAccepted4626 is the M03 fail-on-revert anchor: a
 // zone LIST scope is accepted by SchemaValidate (the leaves carry `multi: true`,
 // not `scalar: true`) AND the compiler populates BOTH zones. Reverting the
@@ -79,7 +64,7 @@ func TestGlobalPolicyZoneListAccepted4626(t *testing.T) {
 				"set security policies global policy p match application any",
 				"set security policies global policy p then deny",
 			)
-			tree := buildGlobalZone4415Tree(t, cmds...)
+			tree := parseSetCommands(t, cmds...)
 			cfg, err := CompileConfigLenient(tree)
 			if err != nil {
 				t.Fatalf("CompileConfigLenient: %v", err)

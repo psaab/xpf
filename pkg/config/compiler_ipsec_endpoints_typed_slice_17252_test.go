@@ -14,25 +14,6 @@ import (
 	"testing"
 )
 
-func compileSetLines17252(t *testing.T, lines []string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("CompileConfig: %v", err)
-	}
-	return cfg
-}
-
 // TestIPsecGatewayAddressesTypedSliceAndProjection17252 verifies that
 // IPsecGateway.Addresses captures every peer endpoint in authored order with
 // duplicates dropped, keeps the deprecated Address projection equal to
@@ -91,7 +72,7 @@ func TestIPsecGatewayAddressesTypedSliceAndProjection17252(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := append(append([]string(nil), base...), tc.addrLines...)
-			cfg := compileSetLines17252(t, lines)
+			cfg := compileSetStrict(t, lines...)
 			gw := cfg.Security.IPsec.Gateways["gw1"]
 			if gw == nil {
 				t.Fatalf("gateway gw1 missing")
@@ -129,7 +110,7 @@ func TestIPsecGatewayAddressesTypedSliceAndProjection17252(t *testing.T) {
 func TestIPsecVPNGatewayRefVsInlineEndpoints17252(t *testing.T) {
 	t.Run("named gateway authored after vpn resolves GatewayRef", func(t *testing.T) {
 		// VPN references gw1 BEFORE security ike gateway gw1 is declared.
-		cfg := compileSetLines17252(t, []string{
+		cfg := compileSetStrict(t,
 			"set security ipsec proposal esp1 protocol esp",
 			"set security ipsec proposal esp1 encryption-algorithm aes-256-cbc",
 			"set security ipsec proposal esp1 authentication-algorithm hmac-sha-256-128",
@@ -146,7 +127,7 @@ func TestIPsecVPNGatewayRefVsInlineEndpoints17252(t *testing.T) {
 			"set security ike gateway gw1 ike-policy pol1",
 			"set security ike gateway gw1 address 198.51.100.1",
 			"set security ike gateway gw1 local-address 198.51.100.10",
-		})
+		)
 		vpn := cfg.Security.IPsec.VPNs["vpn1"]
 		if vpn == nil {
 			t.Fatal("vpn1 missing")
@@ -167,7 +148,7 @@ func TestIPsecVPNGatewayRefVsInlineEndpoints17252(t *testing.T) {
 	})
 
 	t.Run("gateway literally named like an IP or FQDN takes precedence over inline parsing", func(t *testing.T) {
-		cfg := compileSetLines17252(t, []string{
+		cfg := compileSetStrict(t,
 			"set security ike proposal p1 authentication-method pre-shared-keys",
 			"set security ike proposal p1 encryption-algorithm aes-256-cbc",
 			"set security ike proposal p1 authentication-algorithm sha-256",
@@ -179,7 +160,7 @@ func TestIPsecVPNGatewayRefVsInlineEndpoints17252(t *testing.T) {
 			"set security ike gateway peer.example.com local-address 198.51.100.10",
 			"set security ipsec vpn v1 bind-interface st0.0",
 			"set security ipsec vpn v1 ike gateway peer.example.com",
-		})
+		)
 		vpn := cfg.Security.IPsec.VPNs["v1"]
 		if vpn == nil {
 			t.Fatal("v1 missing")
@@ -197,12 +178,12 @@ func TestIPsecVPNGatewayRefVsInlineEndpoints17252(t *testing.T) {
 	})
 
 	t.Run("legacy inline endpoint list populates InlineEndpoints deduped", func(t *testing.T) {
-		cfg := compileSetLines17252(t, []string{
+		cfg := compileSetStrict(t,
 			"set security ipsec vpn inline1 bind-interface st0.0",
 			"set security ipsec vpn inline1 ike gateway 203.0.113.2,203.0.113.1,203.0.113.2",
 			"set security ipsec vpn inline1 pre-shared-key ascii-text secret",
 			"set security ipsec vpn inline1 local-address 198.51.100.10",
-		})
+		)
 		vpn := cfg.Security.IPsec.VPNs["inline1"]
 		if vpn == nil {
 			t.Fatal("inline1 missing")

@@ -8,21 +8,6 @@ import (
 // #9899 F102 local tree builder. Independent of every other _test.go helper
 // (no shared dependency between concurrent slices): ParseSetCommand + SetPath
 // is the production flat-set path.
-func buildTree9899(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 // #9899 F102: every config-side numeric protocol reader takes canonical raw
 // ASCII decimal 0..255 only. Signed ("+6"/"-1"), whitespace-padded (" 6"),
 // overflow and malformed tokens must reject; "0"/"6"/"255" and named
@@ -190,12 +175,12 @@ func TestProtocolCanonicalDirectAppCompile9899(t *testing.T) {
 		}
 	}
 	for _, proto := range []string{"0", "6", "255", "47", "tcp", "TCP", "junos-ping"} {
-		if _, err := CompileConfig(buildTree9899(t, direct(proto))); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, direct(proto)...)); err != nil {
 			t.Errorf("direct app protocol %q must commit, got: %v", proto, err)
 		}
 	}
 	for _, proto := range []string{"+6", "+0", "-1", "256", "bogus"} {
-		tree := buildTree9899(t, direct(proto))
+		tree := parseSetCommands(t, direct(proto)...)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Errorf("direct app protocol %q must be REJECTED at strict commit (non-canonical/unrepresentable)", proto)
@@ -223,12 +208,12 @@ func TestProtocolCanonicalTermAppCompile9899(t *testing.T) {
 		}
 	}
 	for _, proto := range []string{"0", "6", "255", "tcp", "junos-ping"} {
-		if _, err := CompileConfig(buildTree9899(t, term(proto))); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, term(proto)...)); err != nil {
 			t.Errorf("term app protocol %q must commit, got: %v", proto, err)
 		}
 	}
 	for _, proto := range []string{"+6", "-1", "256", "bogus"} {
-		tree := buildTree9899(t, term(proto))
+		tree := parseSetCommands(t, term(proto)...)
 		if _, err := CompileConfig(tree); err == nil {
 			t.Errorf("term app protocol %q must be REJECTED at strict commit (non-canonical/unrepresentable)", proto)
 		}
@@ -245,12 +230,12 @@ func TestProtocolCanonicalFilterCompile9899(t *testing.T) {
 		}
 	}
 	for _, proto := range []string{"0", "6", "255", "47", "tcp", "TCP", "junos-ping", "ipv6"} {
-		if _, err := CompileConfig(buildTree9899(t, filter(proto))); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, filter(proto)...)); err != nil {
 			t.Errorf("filter protocol %q must commit, got: %v", proto, err)
 		}
 	}
 	for _, proto := range []string{"+6", "+0", "-1", "256", "bogus", "junos-foobar"} {
-		tree := buildTree9899(t, filter(proto))
+		tree := parseSetCommands(t, filter(proto)...)
 		if _, err := CompileConfig(tree); err == nil {
 			t.Errorf("filter protocol %q must be REJECTED at strict commit (non-canonical/unrepresentable)", proto)
 		}
@@ -272,12 +257,12 @@ func TestProtocolCanonicalDNATCompile9899(t *testing.T) {
 		}
 	}
 	for _, proto := range []string{"0", "6", "47", "255", "tcp", "TCP"} {
-		if _, err := CompileConfig(buildTree9899(t, dnat(proto))); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, dnat(proto)...)); err != nil {
 			t.Errorf("DNAT match protocol %q must commit, got: %v", proto, err)
 		}
 	}
 	for _, proto := range []string{"+6", "-1", "256", "bogus", "junos-tcp-any", "ipv6"} {
-		tree := buildTree9899(t, dnat(proto))
+		tree := parseSetCommands(t, dnat(proto)...)
 		if _, err := CompileConfig(tree); err == nil {
 			t.Errorf("DNAT match protocol %q must be REJECTED at strict commit", proto)
 		}

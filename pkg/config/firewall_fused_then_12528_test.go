@@ -15,11 +15,6 @@ import (
 // The positive controls pin the position-aware scope (Review12678 B2):
 // keyword-shaped names and legitimate packed spellings still commit.
 
-func flat12528(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	return replaySetLines(t, lines)
-}
-
 // want12528 is the exact #12528 diagnostic for one finding kind.
 func want12528(kind, family, filter, term, token string) string {
 	where := fmt.Sprintf("firewall family %s filter %q term %q", family, filter, term)
@@ -95,7 +90,7 @@ func fusedRows12528() []fused12528Row {
 		return func(t *testing.T) *ConfigTree { return parseHierText(t, text) }
 	}
 	flat := func(lines ...string) func(*testing.T) *ConfigTree {
-		return func(t *testing.T) *ConfigTree { return flat12528(t, lines...) }
+		return func(t *testing.T) *ConfigTree { return parseSetCommands(t, lines...) }
 	}
 	return []fused12528Row{
 		{name: "F13 flat discard", kind: "then", family: "inet", filter: "F", term: "T", tree: flat(
@@ -215,7 +210,7 @@ func TestFirewallFusedThenRejected12528(t *testing.T) {
 // Flat `set ... from is-fragment protocol udp` nests the second match under
 // the flag, so the term compiled with no protocol constraint at all.
 func TestFirewallFusedThenNestedMatchWasDropped12528(t *testing.T) {
-	cfg, err := CompileConfigLenient(flat12528(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set firewall family inet filter F term T from is-fragment protocol udp",
 		"set firewall family inet filter F term T then discard"))
 	if err != nil {
@@ -341,10 +336,10 @@ func TestFirewallFusedThenDisplaySetRoundTrip12528(t *testing.T) {
 				t.Fatalf("hierarchical CompileConfig error = %v\nwant %s", err, tc.hierWant)
 			}
 			lines := strings.Split(strings.TrimSpace(tree.FormatSetForLoadMerge()), "\n")
-			if _, err := CompileConfig(replaySetLines(t, lines)); err == nil || err.Error() != tc.setWant {
+			if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil || err.Error() != tc.setWant {
 				t.Fatalf("replayed %q: CompileConfig error = %v\nwant %s", lines, err, tc.setWant)
 			}
-			cfg, err := CompileConfigLenient(replaySetLines(t, lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 			if err != nil {
 				t.Fatalf("lenient replay: %v", err)
 			}
@@ -370,7 +365,7 @@ func TestFirewallFusedThenPositiveControls12528(t *testing.T) {
 		return func(t *testing.T) *ConfigTree { return parseHierText(t, text) }
 	}
 	flat := func(lines ...string) func(*testing.T) *ConfigTree {
-		return func(t *testing.T) *ConfigTree { return flat12528(t, lines...) }
+		return func(t *testing.T) *ConfigTree { return parseSetCommands(t, lines...) }
 	}
 	controls := []struct {
 		name                 string

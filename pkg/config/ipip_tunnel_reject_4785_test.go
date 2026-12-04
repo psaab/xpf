@@ -20,21 +20,6 @@ import (
 // stanza — the #1960 no-brick class covers a load that succeeds while revoking
 // something, and it equally covers a load that refuses outright.
 
-func ipipTree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestIpipTunnelRejectedAtCommit_4785 is the fail-on-revert guard for the strict
 // path. It drives the REAL operator entry point (CompileConfig), not the gate
 // function, so removing the wiring in compiler_tailgates.go fails it just as
@@ -77,7 +62,7 @@ func TestIpipTunnelRejectedAtCommit_4785(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(ipipTree(t, tc.cmds...))
+			_, err := CompileConfig(parseSetCommands(t, tc.cmds...))
 			if err == nil {
 				t.Fatalf("CompileConfig ACCEPTED an ipip tunnel; the operator gets a "+
 					"configured, UP interface that passes no traffic in either direction "+
@@ -111,7 +96,7 @@ func TestIpipTunnelRejectedAtCommit_4785(t *testing.T) {
 // that rejected here would blackout-boot the node or alarm-loop HA config sync,
 // which is a worse failure than the dead tunnel it is complaining about.
 func TestIpipTunnelWarnsOnTolerantPath_4785(t *testing.T) {
-	tree := ipipTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 tunnel destination 10.0.0.2",
 	)
@@ -175,7 +160,7 @@ func TestIpipTunnelRejectionDoesNotOverreach_4785(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := CompileConfig(ipipTree(t, tc.cmds...)); err != nil {
+			if _, err := CompileConfig(parseSetCommands(t, tc.cmds...)); err != nil {
 				t.Fatalf("the ipip gate must key on the compiled tunnel MODE and reject "+
 					"nothing else; this commit failed: %v", err)
 			}
@@ -191,7 +176,7 @@ func TestIpipTunnelGateReportsDeterministically_4785(t *testing.T) {
 	// Endpoints need source AND destination: the emitter screens a non-WireGuard
 	// tunnel missing either, so a fixture without them emits nothing and the
 	// test would assert on an empty set.
-	tree := ipipTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces ip-0/0/9 tunnel source 10.0.9.1",
 		"set interfaces ip-0/0/9 tunnel destination 10.0.9.2",
 		"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
@@ -276,7 +261,7 @@ func TestIpipTunnelEffectiveGreStillCommits_4785(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := CompileConfig(ipipTree(t, tc.cmds...)); err != nil {
+			if _, err := CompileConfig(parseSetCommands(t, tc.cmds...)); err != nil {
 				t.Fatalf("a config whose EFFECTIVE tunnel mode is gre was rejected — the "+
 					"realized device is a working GRE tunnel and this is a new strict "+
 					"failure on valid config (#4785): %v", err)
@@ -310,7 +295,7 @@ func TestIpipTunnelInheritedByTunnellessUnitIsReported_4785(t *testing.T) {
 	// unit 2 lives on the SAME interface — it inherits the ipip parent.
 	cmds[3] = "set interfaces ip-0/0/0 unit 2 family inet address 10.5.5.1/30"
 
-	tree := ipipTree(t, cmds...)
+	tree := parseSetCommands(t, cmds...)
 
 	_, err := CompileConfig(tree)
 	if err == nil {
@@ -361,7 +346,7 @@ func TestIpipTunnelInheritedByTunnellessUnitIsReported_4785(t *testing.T) {
 // Resolution: commit (the anchor breaks nothing and the unit tunnel is the
 // likely intent) and raise a standing ADVISORY naming the orphan device.
 func TestIpipTunnelUnitOverrideCommitsButRaisesAnchorAlarm_4785(t *testing.T) {
-	tree := ipipTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 tunnel destination 10.0.0.2",
 		"set interfaces ip-0/0/0 unit 1 tunnel mode gre",
@@ -426,7 +411,7 @@ func TestIpipAnchorAlarmDoesNotOverreach_4785(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(ipipTree(t, tc.cmds...))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.cmds...))
 			if err != nil {
 				t.Fatalf("tolerant compile: %v", err)
 			}
@@ -456,7 +441,7 @@ func TestIpipTunnelWireguardStillCommits_4785(t *testing.T) {
 		privKey = "985d0b677e48cc829d765cc606e0fa9a84ab3c8469f8bc04de7b52f096a731b6"
 		peerKey = "6e2cc0919a4d6127938b531ab7cd6e69a908a780fd2b73083b31cba690abc177"
 	)
-	tree := ipipTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces wg0 tunnel mode wireguard",
 		"set interfaces wg0 tunnel wireguard listen-port 51820",
 		"set interfaces wg0 tunnel wireguard private-key "+privKey,
@@ -486,7 +471,7 @@ func TestIpipTunnelWireguardStillCommits_4785(t *testing.T) {
 // dead endpoints, not just the first. An operator with two dead tunnels who
 // fixes one should not discover the second only on the next commit.
 func TestIpipTunnelReportsEveryDeadEndpoint_4785(t *testing.T) {
-	tree := ipipTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 tunnel destination 10.0.0.2",
 		"set interfaces ip-0/0/1 tunnel source 10.0.1.1",
@@ -540,7 +525,7 @@ func TestIpipTunnelReportsEveryDeadEndpoint_4785(t *testing.T) {
 // while the box forwards nothing. Removing the ValidateConfig registration is
 // exactly that regression, and it is what this pins.
 func TestIpipTunnelSurfacesOnAlarmPath_4785(t *testing.T) {
-	cfg, err := CompileConfigLenient(ipipTree(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 tunnel destination 10.0.0.2",
 	))
@@ -561,7 +546,7 @@ func TestIpipTunnelSurfacesOnAlarmPath_4785(t *testing.T) {
 	}
 
 	// Negative control: a working GRE tunnel must not raise a standing alarm.
-	greCfg, err := CompileConfigLenient(ipipTree(t,
+	greCfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set interfaces gr-0/0/0 tunnel source 10.0.0.1",
 		"set interfaces gr-0/0/0 tunnel destination 10.0.0.2",
 	))

@@ -26,15 +26,7 @@ func policyLines9246(fz, tz string) []string {
 
 func compile9246(t *testing.T, lines []string) (*Config, error) {
 	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		tree.SetPath(path)
-	}
-	return CompileConfig(tree)
+	return CompileConfig(parseSetCommandsNilMask(t, lines...))
 }
 
 // #9246: a bracketed to-zone list committed CLEAN and produced a zone pair with
@@ -129,14 +121,7 @@ func TestSeparateStatementsPerZoneStillWork9246(t *testing.T) {
 // refuse, so a config an older binary accepted still boots and the operator is
 // told rather than locked out.
 func TestTolerantPathWarnsRatherThanRefusing9246(t *testing.T) {
-	tree := &ConfigTree{}
-	for _, l := range policyLines9246("trust", "[ untrust dmz ]") {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse: %v", err)
-		}
-		tree.SetPath(path)
-	}
+	tree := parseSetCommandsNilMask(t, policyLines9246("trust", "[ untrust dmz ]")...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("#9246: the tolerant path REFUSED a bracketed zone list. A persisted or "+
@@ -164,14 +149,7 @@ func TestTolerantPathWarnsRatherThanRefusing9246(t *testing.T) {
 // Found by a SURVIVING mutant: recording the defect without skipping the build
 // left every other cell green, because the strict gate rejects either way.
 func TestMalformedPairLeavesNoPhantomContext9246(t *testing.T) {
-	tree := &ConfigTree{}
-	for _, l := range policyLines9246("trust", "[ untrust dmz ]") {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse: %v", err)
-		}
-		tree.SetPath(path)
-	}
+	tree := parseSetCommandsNilMask(t, policyLines9246("trust", "[ untrust dmz ]")...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("#9246: tolerant compile failed: %v", err)
@@ -184,31 +162,16 @@ func TestMalformedPairLeavesNoPhantomContext9246(t *testing.T) {
 	}
 }
 
-func groupedSetTree11366(t *testing.T, commands []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, command := range commands {
-		path, quoted, grouped, err := ParseSetCommandGrouped(command)
-		if err != nil {
-			t.Fatalf("ParseSetCommandGrouped(%q): %v", command, err)
-		}
-		if err := tree.SetPathQuotedGrouped(path, quoted, grouped); err != nil {
-			t.Fatalf("SetPathQuotedGrouped(%q): %v", command, err)
-		}
-	}
-	return tree
-}
-
 func groupedPolicyZoneTree11366(t *testing.T, toZone string) *ConfigTree {
-	return groupedSetTree11366(t, []string{
+	return parseSetCommands(t,
 		"set security zones security-zone A",
 		"set security zones security-zone B",
 		"set security zones security-zone C",
-		"set security policies from-zone A to-zone " + toZone + " policy p1 match source-address any",
-		"set security policies from-zone A to-zone " + toZone + " policy p1 match destination-address any",
-		"set security policies from-zone A to-zone " + toZone + " policy p1 match application any",
-		"set security policies from-zone A to-zone " + toZone + " policy p1 then permit",
-	})
+		"set security policies from-zone A to-zone "+toZone+" policy p1 match source-address any",
+		"set security policies from-zone A to-zone "+toZone+" policy p1 match destination-address any",
+		"set security policies from-zone A to-zone "+toZone+" policy p1 match application any",
+		"set security policies from-zone A to-zone "+toZone+" policy p1 then permit",
+	)
 }
 
 func groupedZonePairTree11366(t *testing.T) *ConfigTree {
@@ -270,7 +233,7 @@ func TestGroupedSetSeparateZonePairsStillCompile11366(t *testing.T) {
 			prefix+"then permit",
 		)
 	}
-	cfg, err := CompileConfig(groupedSetTree11366(t, commands))
+	cfg, err := CompileConfig(parseSetCommands(t, commands...))
 	if err != nil {
 		t.Fatalf("separate grouped-set zone pairs must still commit: %v", err)
 	}

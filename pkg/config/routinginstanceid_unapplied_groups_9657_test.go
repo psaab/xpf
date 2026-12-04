@@ -86,15 +86,15 @@ func TestTableIDGateReachabilityInFlatSetForm_9657(t *testing.T) {
 		"set groups unused routing-instances ri116 instance-type virtual-router",
 		"set routing-instances ri7 instance-type virtual-router",
 	}
-	if _, err := CompileConfig(setTree9622(t, base...)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, base...)); err != nil {
 		t.Errorf("#9657 flat set: ri116 sits in a group nothing applies, but the strict path refused the config: %v", err)
 	}
 	applied := append(append([]string{}, base...), "set apply-groups unused")
-	if _, err := CompileConfig(setTree9622(t, applied...)); err == nil || !strings.Contains(err.Error(), "table-id collision") {
+	if _, err := CompileConfig(parseSetCommands(t, applied...)); err == nil || !strings.Contains(err.Error(), "table-id collision") {
 		t.Errorf("#9657 flat set: once the group is applied the collision must be refused, got %v", err)
 	}
 	failing := append(append([]string{}, base...), "set apply-groups unused", "set apply-groups missing9657")
-	if _, err := CompileConfig(setTree9622(t, failing...)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, failing...)); err == nil {
 		t.Errorf("#9657 flat set: a config whose expansion fails must be refused")
 	}
 }
@@ -360,9 +360,9 @@ func TestApplyStatementSpellingsStillCommit_9657(t *testing.T) {
 			var cfg *Config
 			var err error
 			if core == "CompileConfig" {
-				cfg, err = CompileConfig(setTree9622(t, tc.cmds...))
+				cfg, err = CompileConfig(parseSetCommands(t, tc.cmds...))
 			} else {
-				cfg, err = CompileConfigForNode(setTree9622(t, tc.cmds...), 0)
+				cfg, err = CompileConfigForNode(parseSetCommands(t, tc.cmds...), 0)
 			}
 			if err != nil {
 				t.Errorf("#9657 %s (%s): an apply statement must never be refused, got %v", tc.name, core, err)
@@ -468,10 +468,10 @@ func TestTableIDGateHonoursAnExcludedGroup_9657(t *testing.T) {
 	}
 	// #9685: the flat exclusion is now honoured exactly like the braced one
 	// above, so ri116 never lands and there is no collision to refuse.
-	if _, err := CompileConfig(setTree9622(t, flat...)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, flat...)); err != nil {
 		t.Errorf("#9685: the flat `apply-groups-except g1` excludes g1, so ri116 never lands; the strict path refused: %v", err)
 	}
-	fcfg, err := CompileConfigLenient(setTree9622(t, flat...))
+	fcfg, err := CompileConfigLenient(parseSetCommands(t, flat...))
 	if err != nil {
 		t.Fatalf("lenient flat compile: %v", err)
 	}

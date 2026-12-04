@@ -72,7 +72,7 @@ func TestStaticNATBlankExternalPrefix7216RejectsEverySlot(t *testing.T) {
 	for _, k := range nat7145Kinds() {
 		for _, leaf := range []string{"source-address", "destination-address"} {
 			t.Run(k.name+"/"+leaf, func(t *testing.T) {
-				tree := nat7145Tree(t, nat7145Cmds(k, leaf, blank))
+				tree := parseSetCommands(t, nat7145Cmds(k, leaf, blank)...)
 				_, err := CompileConfig(tree)
 				if err == nil {
 					t.Fatalf("`security nat %s rule-set %s rule R1 match %s \"\"` committed "+
@@ -127,7 +127,7 @@ func TestStaticNATBlankExternalPrefix7216RejectsEveryAuthoringShape(t *testing.T
 		}, "add `match destination-address <prefix>` to the rule"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := nat7145Tree(t, nat7216StaticCmds(tc.extra...))
+			tree := parseSetCommands(t, nat7216StaticCmds(tc.extra...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("committed CLEAN with an empty selected `match " +
@@ -197,8 +197,8 @@ security { zones { security-zone untrust; } nat { static { rule-set rs1 { from z
 	//     runs after it precisely so this diagnosis is not replaced by a poorer
 	//     one.
 	t.Run("two prefixes with a blank selection keeps the #6659 message", func(t *testing.T) {
-		tree := nat7145Tree(t, nat7216StaticCmds(
-			`set security nat static rule-set RT rule R1 match destination-address [ "" 203.0.113.1/32 198.51.100.1/32 ]`))
+		tree := parseSetCommands(t, nat7216StaticCmds(
+			`set security nat static rule-set RT rule R1 match destination-address [ "" 203.0.113.1/32 198.51.100.1/32 ]`)...)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("a rule declaring two external prefixes with a BLANK selection must be " +
@@ -247,7 +247,7 @@ func TestStaticNATBlankExternalPrefix7216ExemptionsKeepTheirOwnGate(t *testing.T
 			cmds := append([]string{}, nat7145Base...)
 			cmds = append(cmds, "set security nat static rule-set RT from zone trust", tc.then)
 			cmds = append(cmds, tc.extra...)
-			_, err := CompileConfig(nat7145Tree(t, cmds))
+			_, err := CompileConfig(parseSetCommands(t, cmds...))
 			if err == nil {
 				t.Fatalf("#7216 EXEMPTS this shape, so something else must refuse it — an " +
 					"exemption whose sibling gate has gone away is a hole, not a scope " +
@@ -285,7 +285,7 @@ func TestStaticNATBlankExternalPrefix7216AcceptsValidRules(t *testing.T) {
 			"set security nat static rule-set RT rule R1 match destination-address 203.0.113.1/32"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfig(nat7145Tree(t, nat7216StaticCmds(tc.extra...)))
+			cfg, err := CompileConfig(parseSetCommands(t, nat7216StaticCmds(tc.extra...)...))
 			if err != nil {
 				t.Fatalf("a static-NAT rule with a NON-EMPTY selected external prefix was "+
 					"REJECTED; the dataplane installs it, so refusing it bricks the next "+
@@ -312,8 +312,8 @@ func TestStaticNATBlankExternalPrefix7216AcceptsValidRules(t *testing.T) {
 // RED-on-revert: remove the lenientFirewallRefs downgrade at the call site and
 // this fails at "the tolerant path REJECTED".
 func TestStaticNATBlankExternalPrefix7216LenientWarnsAndKeeps(t *testing.T) {
-	tree := nat7145Tree(t, nat7216StaticCmds(
-		`set security nat static rule-set RT rule R1 match destination-address ""`))
+	tree := parseSetCommands(t, nat7216StaticCmds(
+		`set security nat static rule-set RT rule R1 match destination-address ""`)...)
 
 	// Precondition: the SAME corpus is refused by the strict path, else the
 	// tolerant assertion below is vacuous.

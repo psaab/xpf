@@ -130,7 +130,7 @@ func TestLenientDropsWhitespaceBridgeDomain_9886(t *testing.T) {
 // to the dropped member (here a zone member) must WARN via the #4515
 // downgrade, not re-fail the compile the drop just saved.
 func TestLenientDropOrphansZoneRefToWarning_9886(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		`set interfaces "ge 0" unit 0 family inet address 10.0.0.1/24`,
 		"set interfaces ge-0-0-0 unit 0 family inet address 10.0.0.2/24",
 		`set security zones security-zone trust interfaces "ge 0.0"`,
@@ -154,7 +154,7 @@ func TestLenientDropOrphansZoneRefToWarning_9886(t *testing.T) {
 // sees the group-EXPANDED tree: a poisoned member inherited via apply-groups
 // is dropped like an inline one.
 func TestLenientDropsApplyGroupsInheritedPoisonedMember_9886(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		`set groups g0 interfaces "ge 0" unit 0 family inet address 10.0.0.1/24`,
 		"set apply-groups g0",
 	)
@@ -174,7 +174,7 @@ func TestLenientDropsApplyGroupsInheritedPoisonedMember_9886(t *testing.T) {
 // post-expansion: a poisoned interface-range member materializes as an ordinary
 // member before the walk, so it is dropped while its clean sibling compiles.
 func TestLenientDropsRangeExpandedPoisonedMember_9886(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces interface-range uplinks member ge-0/0/1",
 		`set interfaces interface-range uplinks member "ge 0"`,
 		"set interfaces interface-range uplinks unit 0 family inet address 10.0.0.9/24",
@@ -323,7 +323,7 @@ func TestLenientDropsDeviceMapFanoutAndFlatShapes_9886(t *testing.T) {
 		}
 	})
 	t.Run("flat", func(t *testing.T) {
-		tree := setTree(t,
+		tree := parseSetCommands(t,
 			`set chassis device-map interface "ge 0" pci 0000:09:00.0`,
 			"set chassis device-map interface ge-0-0-1 pci 0000:09:00.1",
 		)
@@ -422,7 +422,7 @@ func TestLenientStripsUnsafeFabricMemberRefs_9886(t *testing.T) {
 // child whose Keys hold every name — the shape plainListValues' descendant
 // walk exists for).
 func TestLenientStripsUnsafeFabricMemberRefsFlat_9886(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		`set interfaces fab0 fabric-options member-interfaces "ge 0"`,
 		"set interfaces fab0 fabric-options member-interfaces ge-0/0/7",
 		`set interfaces fab1 fabric-options member-interfaces [ "ge 1" ge-0/0/8 ]`,

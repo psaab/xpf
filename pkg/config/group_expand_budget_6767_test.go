@@ -20,21 +20,6 @@ import (
 // SetPath, never NewParser, because the parser treats newlines as whitespace and
 // merges every line into one node.
 
-func buildTree6767(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range lines {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // wildcardFanout6767 builds a config with ONE wildcard group applied once, whose
 // expansion touches `containers` destination containers each receiving `depth`
 // nodes. Pre-#6767 this charges 1 unit no matter how large it is.
@@ -62,7 +47,7 @@ func wildcardFanout6767(containers, leaves int) []string {
 func TestPathologicalWildcardFanoutIsRefused6767(t *testing.T) {
 	// 400 x 400 = 160k merge units, comfortably past maxGroupExpandWork=100000,
 	// while each individual list stays small enough to build quickly.
-	tree := buildTree6767(t, wildcardFanout6767(400, 400))
+	tree := parseSetCommands(t, wildcardFanout6767(400, 400)...)
 
 	err := tree.ExpandGroups()
 	if err == nil {
@@ -85,12 +70,12 @@ func TestPathologicalWildcardFanoutIsRefused6767(t *testing.T) {
 // than the quadratic AST. This pins that a realistic apply-groups config still
 // expands, and that its expansion is CORRECT rather than merely error-free.
 func TestOrdinaryConfigStillExpands6767(t *testing.T) {
-	tree := buildTree6767(t, []string{
+	tree := parseSetCommands(t,
 		"set groups COMMON interfaces <*> unit 0 family inet mtu 9000",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
 		"set apply-groups COMMON",
-	})
+	)
 	if err := tree.ExpandGroups(); err != nil {
 		t.Fatalf("an ordinary two-interface apply-groups config was REFUSED: %v — the "+
 			"budget now bites on configs it must not", err)
@@ -218,7 +203,7 @@ func TestRealisticConfigStillExpands6767(t *testing.T) {
 	}
 	lines = append(lines, "set apply-groups CHASSIS")
 
-	tree := buildTree6767(t, lines)
+	tree := parseSetCommands(t, lines...)
 	if err := tree.ExpandGroups(); err != nil {
 		t.Fatalf("a realistic 48-port apply-groups config was REFUSED: %v — the budget now "+
 			"bites on configs an operator would really write, which is a commit-blocking "+

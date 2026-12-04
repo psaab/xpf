@@ -6,29 +6,11 @@ import (
 	"testing"
 )
 
-// buildJunosHostWarnTree parses flat set commands via the ParseSetCommand +
-// SetPath loop (NewParser must not be used for set syntax — see CLAUDE.md
-// "Testing flat set syntax").
-func buildJunosHostWarnTree(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // junosHostWarnings returns the ValidateConfig warnings that mention the #4146
 // junos-host direct-host-bound parity limitation.
 func junosHostWarnings(t *testing.T, cmds []string) []string {
 	t.Helper()
-	cfg, err := CompileConfig(buildJunosHostWarnTree(t, cmds))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}
@@ -154,7 +136,7 @@ func TestJunosHostRejectAndTCPRstPolicyDeny9504(t *testing.T) {
 			if got := junosHostWarnings(t, tc.cmds); len(got) != 0 {
 				t.Errorf("an enforced policy still carries the parity warning (%d): %v", len(got), got)
 			}
-			cfg, err := CompileConfig(buildJunosHostWarnTree(t, tc.cmds))
+			cfg, err := CompileConfig(parseSetCommands(t, tc.cmds...))
 			if err != nil {
 				t.Fatalf("CompileConfig: %v", err)
 			}

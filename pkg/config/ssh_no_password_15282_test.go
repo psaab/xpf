@@ -51,7 +51,7 @@ func TestSSHNoPasswordKnobsCompiled15282(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildTree4303(t, tc.cmds)
+			tree := parseSetCommands(t, tc.cmds...)
 			c, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("compile: %v", err)
@@ -98,7 +98,7 @@ func TestSSHNoPasswordKnobsHierarchical15282(t *testing.T) {
 }
 
 func TestSSHUnknownKnobRejected15282(t *testing.T) {
-	tree := buildTree4303(t, []string{"set system services ssh bogus-knob-xyz"})
+	tree := parseSetCommands(t, "set system services ssh bogus-knob-xyz")
 	_, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile (closed-world rejection is a SchemaValidate duty): %v", err)
@@ -111,12 +111,12 @@ func TestSSHUnknownKnobRejected15282(t *testing.T) {
 		t.Fatalf("rejection %q does not name the unknown knob", err)
 	}
 	// The recognized hardening neighbourhood still commits clean.
-	ok := buildTree4303(t, []string{
+	ok := parseSetCommands(t,
 		"set system services ssh root-login deny",
 		"set system services ssh no-passwords",
 		"set system services ssh protocol-version v2",
 		"set system services ssh rate-limit 20",
-	})
+	)
 	if _, err := CompileConfig(ok); err != nil {
 		t.Fatalf("compile valid ssh stanza: %v", err)
 	}

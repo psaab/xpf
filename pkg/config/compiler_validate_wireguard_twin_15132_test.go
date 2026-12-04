@@ -58,7 +58,7 @@ func TestWireguardBit255TwinPeerKeyRefused15132(t *testing.T) {
 		if !isDegenerateWireguardKeyHex(twin) {
 			t.Errorf("bit-255 twin %s of small-order key %s must be degenerate; X25519 masks bit 255 so it is the same point (#15132)", twin, canonical)
 		}
-		_, err := CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, twin, "")))
+		_, err := CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, twin, "")...))
 		if err == nil {
 			t.Errorf("strict commit must refuse bit-255 twin peer public key %s (twin of %s); DH against it is zero/enumerable (#15132)", twin, canonical)
 		} else if !strings.Contains(err.Error(), "degenerate") {
@@ -80,7 +80,7 @@ func TestWireguardBit255TwinPrivAndPSKRefused15132(t *testing.T) {
 	if !isDegenerateWireguardKeyHex(twinPriv) {
 		t.Errorf("bit-255 twin private key %s must be degenerate (#15132)", twinPriv)
 	}
-	_, err := CompileConfig(buildTree4953(t, wg14373Lines(twinPriv, wg14373ValidPeer, "")))
+	_, err := CompileConfig(parseSetCommands(t, wg14373Lines(twinPriv, wg14373ValidPeer, "")...))
 	if err == nil {
 		t.Fatal("strict commit must refuse a bit-255 twin private key (#15132)")
 	} else if !strings.Contains(err.Error(), "degenerate") {
@@ -94,7 +94,7 @@ func TestWireguardBit255TwinPrivAndPSKRefused15132(t *testing.T) {
 	if !isDegenerateWireguardKeyHex(twinPSK) {
 		t.Errorf("bit-255 twin preshared key %s must be degenerate (#15132)", twinPSK)
 	}
-	_, err = CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, twinPSK)))
+	_, err = CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, twinPSK)...))
 	if err == nil {
 		t.Fatal("strict commit must refuse a bit-255 twin preshared key (#15132)")
 	} else if !strings.Contains(err.Error(), "degenerate") {
@@ -120,7 +120,7 @@ func TestWireguardBit255ControlsUnchanged15132(t *testing.T) {
 		if isDegenerateWireguardKeyHex(twin) {
 			t.Errorf("bit-255 variant %s of valid key %s must NOT be degenerate; masking compares only against the denylist (#15132)", twin, valid)
 		}
-		if _, err := CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, twin, ""))); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, twin, "")...)); err != nil {
 			t.Errorf("bit-255 variant of a valid peer key must commit, got: %v", err)
 		}
 	}

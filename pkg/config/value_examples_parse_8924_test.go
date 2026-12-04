@@ -69,17 +69,10 @@ func TestValueExamplesParseAsWritten8924(t *testing.T) {
 // `"aes256-gcm@openssh.com"`, which sshd would reject at reload. Asserting that
 // the examples parse is not enough; the value has to be read back.
 func TestQuotedExamplesCompileUnquoted8924(t *testing.T) {
-	tree := &ConfigTree{}
-	for _, line := range []string{
+	tree := parseSetCommands(t,
 		`set system services ssh ciphers "aes256-gcm@openssh.com"`,
 		`set system services ssh macs "hmac-sha2-256-etm@openssh.com"`,
-	} {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(path)
-	}
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("strict commit refused the quoted spelling: %v", err)

@@ -5,24 +5,6 @@ import (
 	"testing"
 )
 
-// buildPolicyLogInertTree parses flat set commands via the ParseSetCommand +
-// SetPath loop (NewParser must not be used for set syntax — see CLAUDE.md
-// "Testing flat set syntax").
-func buildPolicyLogInertTree(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // policyLogInertBaseZones is the minimal zone/interface scaffolding the #4373
 // per-policy cases reference (a trust->untrust zone pair).
 var policyLogInertBaseZones = []string{
@@ -36,7 +18,7 @@ var policyLogInertBaseZones = []string{
 // #4373 per-policy inert-log advisory, or "" if none was emitted.
 func policyLogInertWarning(t *testing.T, cmds []string) string {
 	t.Helper()
-	cfg, err := CompileConfig(buildPolicyLogInertTree(t, cmds))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
 	}

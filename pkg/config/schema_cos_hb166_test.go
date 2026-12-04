@@ -32,25 +32,6 @@ func hb166SchemaCheck(t *testing.T, cmds ...string) error {
 	return SchemaValidate(tree)
 }
 
-func hb166Compile(t *testing.T, cmds ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	return cfg
-}
-
 func hb166HasWarning(cfg *Config, substr string) bool {
 	for _, w := range cfg.Warnings {
 		if strings.Contains(w, substr) {
@@ -133,7 +114,7 @@ func TestHB166_G3_CodelTarget_AcceptsValidAndWarnsInert(t *testing.T) {
 		"set class-of-service schedulers be codel-target 5"); err != nil {
 		t.Fatalf("expected codel-target 5 to pass schema, got %v", err)
 	}
-	cfg := hb166Compile(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service schedulers be codel-target 5")
 	if !hb166HasWarning(cfg, "codel-target is accepted for compatibility but inert") {
 		t.Fatalf("expected inert codel-target warning; got: %v", cfg.Warnings)
@@ -191,7 +172,7 @@ func TestHB166_G1_PriorityLowMinShare_AcceptsValidAndWarnsInert(t *testing.T) {
 		"set class-of-service interfaces reth0 unit 80 priority-low-min-share 100m"); err != nil {
 		t.Fatalf("expected priority-low-min-share 100m to pass schema, got %v", err)
 	}
-	cfg := hb166Compile(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service interfaces reth0 unit 80 priority-low-min-share 100m")
 	if !hb166HasWarning(cfg, "priority-low-min-share is accepted for compatibility but inert") {
 		t.Fatalf("expected inert priority-low-min-share warning; got: %v", cfg.Warnings)
@@ -295,7 +276,7 @@ func TestHB166_T4_ClassifierUnmaterializedQueue_Warns(t *testing.T) {
 		"set class-of-service interfaces reth0 unit 80 scheduler-map be-only",
 		"set class-of-service interfaces reth0 unit 80 classifiers dscp cls",
 	}
-	cfg := hb166Compile(t, cmds...) // must COMPILE (WARN, not reject)
+	cfg := compileSetStrict(t, cmds...) // must COMPILE (WARN, not reject)
 	if !hb166HasWarning(cfg, `forwarding-class "ef"`) ||
 		!hb166HasWarning(cfg, "no scheduler-map entry on this interface") {
 		t.Fatalf("expected an unmaterialized-queue classifier warning naming ef; got warnings: %v", cfg.Warnings)
@@ -326,7 +307,7 @@ func TestHB166_T4_ClassifierMaterializedQueue_NoWarn(t *testing.T) {
 		"set class-of-service interfaces reth0 unit 80 scheduler-map full",
 		"set class-of-service interfaces reth0 unit 80 classifiers dscp cls",
 	}
-	cfg := hb166Compile(t, cmds...)
+	cfg := compileSetStrict(t, cmds...)
 	if hb166HasWarning(cfg, "no scheduler-map entry on this interface") {
 		t.Fatalf("all classifier classes are materialized; must not warn; got: %v", cfg.Warnings)
 	}
@@ -377,7 +358,7 @@ func TestHB166_T5_FilterForwardingClassUnmaterialized_Warns(t *testing.T) {
 					"set class-of-service schedulers sched-voice priority strict-high",
 					"set class-of-service scheduler-maps be-only forwarding-class voice scheduler sched-voice")
 			}
-			cfg := hb166Compile(t, cmds...)
+			cfg := compileSetStrict(t, cmds...)
 			gotWarn := hb166HasWarning(cfg, `sets defined forwarding-class "voice"`)
 			if gotWarn != tc.wantWarn {
 				t.Fatalf("filter forwarding-class warning = %t, want %t; warnings: %v", gotWarn, tc.wantWarn, cfg.Warnings)
@@ -387,7 +368,7 @@ func TestHB166_T5_FilterForwardingClassUnmaterialized_Warns(t *testing.T) {
 }
 
 func TestHB166_T5_FilterForwardingClassSyntheticBestEffort_NoWarn(t *testing.T) {
-	cfg := hb166Compile(t,
+	cfg := compileSetStrict(t,
 		"set interfaces reth0 vlan-tagging",
 		"set interfaces reth0 unit 80 vlan-id 80",
 		"set class-of-service forwarding-classes queue 0 best-effort",
@@ -406,7 +387,7 @@ func TestHB166_T5_FilterForwardingClassSyntheticBestEffort_NoWarn(t *testing.T) 
 }
 
 func TestHB166_T5_FilterForwardingClassNoRuntime_NoWarn(t *testing.T) {
-	cfg := hb166Compile(t,
+	cfg := compileSetStrict(t,
 		"set interfaces reth0 vlan-tagging",
 		"set interfaces reth0 unit 80 vlan-id 80",
 		"set class-of-service forwarding-classes queue 5 voice",
@@ -422,7 +403,7 @@ func TestHB166_T5_FilterForwardingClassNoRuntime_NoWarn(t *testing.T) {
 }
 
 func TestHB166_T5_FilterForwardingClassMaterializedByName_Warns(t *testing.T) {
-	cfg := hb166Compile(t,
+	cfg := compileSetStrict(t,
 		"set interfaces reth0 vlan-tagging",
 		"set interfaces reth0 unit 80 vlan-id 80",
 		"set class-of-service forwarding-classes queue 0 best-effort",
@@ -450,7 +431,7 @@ func TestHB166_T5_FilterForwardingClassMaterializedByName_Warns(t *testing.T) {
 }
 
 func TestHB166_T5_FilterForwardingClassClassifierAdmission_Warns(t *testing.T) {
-	cfg := hb166Compile(t,
+	cfg := compileSetStrict(t,
 		"set interfaces reth0 vlan-tagging",
 		"set interfaces reth0 unit 80 vlan-id 80",
 		"set class-of-service forwarding-classes queue 0 best-effort",
@@ -468,7 +449,7 @@ func TestHB166_T5_FilterForwardingClassClassifierAdmission_Warns(t *testing.T) {
 }
 
 func TestHB166_T5_FilterForwardingClassRewriteAdmission_Warns(t *testing.T) {
-	cfg := hb166Compile(t,
+	cfg := compileSetStrict(t,
 		"set interfaces reth0 vlan-tagging",
 		"set interfaces reth0 unit 80 vlan-id 80",
 		"set class-of-service forwarding-classes queue 0 best-effort",

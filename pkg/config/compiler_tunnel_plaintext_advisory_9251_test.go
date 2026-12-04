@@ -57,7 +57,7 @@ func TestPlaintextAdvisoriesDoNotBorrowEachOthersAccount(t *testing.T) {
 		"set security ipsec vpn bare bind-interface st1.0",
 	)
 	lines = addIPsecFixtureDefaults(t, lines)
-	cfg := compileWarn5618(t, lines...)
+	cfg := compileSetStrict(t, lines...)
 
 	wgAdv := plaintextWarnings5618(cfg)
 	ipsecAdv := plaintextWarnings5619(cfg)

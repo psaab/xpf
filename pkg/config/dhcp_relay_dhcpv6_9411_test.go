@@ -15,21 +15,6 @@ import (
 // ACCEPTS the stanza: the refusal lives in the compiler's pre-walk, because the
 // stanza compiles to nothing and the schema walk is open-world under dhcp-relay.
 
-func flatTree9411(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tr := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		if err := tr.SetPath(p); err != nil {
-			t.Fatalf("setpath %q: %v", l, err)
-		}
-	}
-	return tr
-}
-
 func relayCounts9411(cfg *Config) (sg, g int) {
 	if cfg == nil || cfg.ForwardingOptions.DHCPRelay == nil {
 		return 0, 0
@@ -64,7 +49,7 @@ func TestDHCPRelayDHCPv6IsAcceptedInEveryShape9553(t *testing.T) {
 			return parseHierText(t, "forwarding-options { dhcp-relay dhcpv6 { server-group isp6 { 2001:db8::5; } group g6 { active-server-group isp6; interface ge-0/0/0.0; } } }")
 		}, 0, 0},
 		{"flat-set", func(t *testing.T) *ConfigTree {
-			return flatTree9411(t,
+			return parseSetCommands(t,
 				"set forwarding-options dhcp-relay dhcpv6 server-group isp6 2001:db8::5",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 active-server-group isp6",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 interface ge-0/0/0.0")
@@ -175,7 +160,7 @@ func TestDHCPRelayDHCPv6GateDoesNotRefuseAWorkingV4Relay9411(t *testing.T) {
 			return parseHierText(t, "forwarding-options { dhcp-relay { server-group isp { 10.0.0.5; } group g1 { active-server-group isp; interface ge-0/0/0.0; } } }")
 		}, true, 1, 1},
 		{"CONTROL flat-set v4 relay", func(t *testing.T) *ConfigTree {
-			return flatTree9411(t,
+			return parseSetCommands(t,
 				"set forwarding-options dhcp-relay server-group isp 10.0.0.5",
 				"set forwarding-options dhcp-relay group g1 active-server-group isp",
 				"set forwarding-options dhcp-relay group g1 interface ge-0/0/0.0")
@@ -184,13 +169,13 @@ func TestDHCPRelayDHCPv6GateDoesNotRefuseAWorkingV4Relay9411(t *testing.T) {
 			return parseHierText(t, "forwarding-options { dhcp-relay { server-group isp { 10.0.0.5; } group dhcpv6 { active-server-group isp; interface ge-0/0/0.0; } } }")
 		}, true, 1, 1},
 		{"v4 GROUP named dhcpv6, flat-set", func(t *testing.T) *ConfigTree {
-			return flatTree9411(t,
+			return parseSetCommands(t,
 				"set forwarding-options dhcp-relay server-group isp 10.0.0.5",
 				"set forwarding-options dhcp-relay group dhcpv6 active-server-group isp",
 				"set forwarding-options dhcp-relay group dhcpv6 interface ge-0/0/0.0")
 		}, true, 1, 1},
 		{"v4 SERVER-GROUP named dhcpv6, flat-set", func(t *testing.T) *ConfigTree {
-			return flatTree9411(t,
+			return parseSetCommands(t,
 				"set forwarding-options dhcp-relay server-group dhcpv6 10.0.0.5",
 				"set forwarding-options dhcp-relay group g1 active-server-group dhcpv6",
 				"set forwarding-options dhcp-relay group g1 interface ge-0/0/0.0")

@@ -126,7 +126,7 @@ func TestIKEGatewayRoutingInstanceUnmappableSource14393(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+"/strict", func(t *testing.T) {
-			_, err := CompileConfig(buildTree4953(t, tc.lines))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if err == nil {
 				t.Fatalf("strict commit accepted VPN %q with unmappable effective source %q while VR1 has members; want #12089 reject", tc.vpn, tc.source)
 			}
@@ -136,7 +136,7 @@ func TestIKEGatewayRoutingInstanceUnmappableSource14393(t *testing.T) {
 			}
 		})
 		t.Run(tc.name+"/lenient", func(t *testing.T) {
-			cfg, err := CompileConfigLenient(buildTree4953(t, tc.lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("lenient compile should boot, got: %v", err)
 			}
@@ -240,7 +240,7 @@ func TestIKEGatewayRoutingInstanceUnmappableControls14393(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+"/strict", func(t *testing.T) {
-			cfg, err := CompileConfig(buildTree4953(t, tc.lines))
+			cfg, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("strict commit rejected control: %v", err)
 			}
@@ -254,7 +254,7 @@ func TestIKEGatewayRoutingInstanceUnmappableControls14393(t *testing.T) {
 			}
 		})
 		t.Run(tc.name+"/lenient", func(t *testing.T) {
-			cfg, err := CompileConfigLenient(buildTree4953(t, tc.lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("lenient compile rejected control: %v", err)
 			}
@@ -283,11 +283,11 @@ func TestIKEGatewayRoutingInstanceUnmappableMixedVPNs14393(t *testing.T) {
 		"set security ipsec vpn bad pre-shared-key fixture-secret",
 		"set security ipsec vpn bad local-address vpn-gw.example.com",
 	)
-	_, err := CompileConfig(buildTree4953(t, lines))
+	_, err := CompileConfig(parseSetCommands(t, lines...))
 	if err == nil || !strings.Contains(err.Error(), `"bad"`) || strings.Contains(err.Error(), `"good"`) {
 		t.Fatalf("strict error = %v, want only VPN bad named", err)
 	}
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
 	}

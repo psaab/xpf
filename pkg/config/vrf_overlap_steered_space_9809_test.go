@@ -6,27 +6,12 @@ import (
 	"testing"
 )
 
-func vrfTree9809(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 // vrfVerdict9809 compiles lines on the strict path and the tolerant path and
 // reports whether strict refused with the #7924 message, how many overlap
 // warnings strict produced, and how many admissions the tolerant path records.
 func vrfVerdict9809(t *testing.T, lines []string) (refused bool, warnings, admissions int) {
 	t.Helper()
-	cfg, err := CompileConfig(vrfTree9809(t, lines))
+	cfg, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		if !strings.Contains(err.Error(), "#7924") {
 			t.Fatalf("strict compile failed for a reason other than #7924: %v", err)
@@ -39,7 +24,7 @@ func vrfVerdict9809(t *testing.T, lines []string) (refused bool, warnings, admis
 			}
 		}
 	}
-	lcfg, lerr := CompileConfigLenient(vrfTree9809(t, lines))
+	lcfg, lerr := CompileConfigLenient(parseSetCommands(t, lines...))
 	if lerr != nil {
 		t.Fatalf("tolerant compile: %v", lerr)
 	}
@@ -206,7 +191,7 @@ func TestBareMemberIsEveryUnitInTheOverlapGate9809(t *testing.T) {
 }
 
 func TestRoutingInstanceMemberUnits9809(t *testing.T) {
-	cfg, err := CompileConfig(vrfTree9809(t, bareMember9809("ge-0/0/1.0")))
+	cfg, err := CompileConfig(parseSetCommands(t, bareMember9809("ge-0/0/1.0")...))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

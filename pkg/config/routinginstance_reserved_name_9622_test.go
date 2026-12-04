@@ -10,21 +10,6 @@ import (
 // VRF. Before this gate, `routing-instances mgmt` committed clean and every
 // apply planned two vrf-mgmt specs with different tables.
 
-func setTree9622(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		p, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("parse %q: %v", cmd, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("setpath %q: %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 var riBase9622 = []string{
 	"set interfaces ge-0/0/1 unit 0 family inet address 10.1.1.1/24",
 }
@@ -50,7 +35,7 @@ func TestReservedRoutingInstanceNameIsRejectedStrict_9622(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := setTree9622(t, append(append([]string{}, riBase9622...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, riBase9622...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("#9622: a routing instance named %q committed clean on the strict path; the daemon "+
@@ -64,7 +49,7 @@ func TestReservedRoutingInstanceNameIsRejectedStrict_9622(t *testing.T) {
 }
 
 func TestReservedRoutingInstanceNameIsQuarantinedLenient_9622(t *testing.T) {
-	tree := setTree9622(t, append(append([]string{}, riBase9622...),
+	tree := parseSetCommands(t, append(append([]string{}, riBase9622...),
 		"set routing-instances mgmt instance-type virtual-router",
 		"set routing-instances mgmt interface ge-0/0/1.0",
 		"set routing-instances blue instance-type virtual-router",
@@ -95,7 +80,7 @@ func TestReservedRoutingInstanceNameIsQuarantinedLenient_9622(t *testing.T) {
 // neither "MGMT" nor "vrf-mgmt" (device "vrf-vrf-mgmt") collides.
 func TestNearReservedRoutingInstanceNamesStillCommit_9622(t *testing.T) {
 	for _, name := range []string{"mgmt1", "vrf-mgmt", "MGMT", "oob-mgmt"} {
-		tree := setTree9622(t, append(append([]string{}, riBase9622...),
+		tree := parseSetCommands(t, append(append([]string{}, riBase9622...),
 			"set routing-instances "+name+" instance-type virtual-router",
 			"set routing-instances "+name+" interface ge-0/0/1.0",
 		)...)
@@ -162,10 +147,10 @@ func TestReservedRoutingInstanceNameOnTheNodeCompilePaths_9622(t *testing.T) {
 		"set groups node0 routing-instances blue instance-type virtual-router",
 		`set apply-groups "${node}"`,
 	)
-	if _, err := CompileConfigForNode(setTree9622(t, cmds...), 0); err == nil || !strings.Contains(err.Error(), "reserved for") {
+	if _, err := CompileConfigForNode(parseSetCommands(t, cmds...), 0); err == nil || !strings.Contains(err.Error(), "reserved for") {
 		t.Fatalf("#9622: CompileConfigForNode must reject the reserved instance on the strict path, got %v", err)
 	}
-	cfg, err := CompileConfigForNodeLenient(setTree9622(t, cmds...), 0)
+	cfg, err := CompileConfigForNodeLenient(parseSetCommands(t, cmds...), 0)
 	if err != nil {
 		t.Fatalf("#9622: CompileConfigForNodeLenient must still boot: %v", err)
 	}
@@ -194,11 +179,11 @@ func TestReservedNameTakesNoPartInTableIDCollision_9622(t *testing.T) {
 		"set routing-instances mgmt instance-type virtual-router",
 		"set routing-instances "+sibling+" instance-type virtual-router",
 	)
-	_, err := CompileConfig(setTree9622(t, cmds...))
+	_, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err == nil || !strings.Contains(err.Error(), "reserved for") || strings.Contains(err.Error(), "collision") {
 		t.Fatalf("#9622: the strict path must reject the reserved name, not report a table-id collision against it: %v", err)
 	}
-	cfg, err := CompileConfigLenient(setTree9622(t, cmds...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
 	}

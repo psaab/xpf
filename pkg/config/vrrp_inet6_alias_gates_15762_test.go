@@ -20,11 +20,11 @@ const vrrpInet6VIP15762 = "2001:db8::1/64"
 
 // Strict: authentication under vrrp-inet6-group must reject like vrrp-group.
 func TestVRRPInet6AuthStrictReject15762(t *testing.T) {
-	flat := replaySetLines(t, []string{
-		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 virtual-inet6-address " + vrrpInet6VIP15762,
+	flat := parseSetCommands(t,
+		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 virtual-inet6-address "+vrrpInet6VIP15762,
 		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 authentication-type md5",
 		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 authentication-key secret15762",
-	})
+	)
 	if _, err := CompileConfig(flat); err == nil {
 		t.Fatal("flat-set: vrrp-inet6-group authentication must strict-reject")
 	} else if !strings.Contains(err.Error(), "authentication") || strings.Contains(err.Error(), "secret15762") {
@@ -56,10 +56,10 @@ func TestVRRPInet6AuthStrictReject15762(t *testing.T) {
 // Lenient: the auth-carrying inet6 group is dropped (fail-closed), warned,
 // and the base address survives — exactly as for vrrp-group (#5834 posture).
 func TestVRRPInet6AuthLenientDropsGroup15762(t *testing.T) {
-	tree := replaySetLines(t, []string{
-		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 virtual-inet6-address " + vrrpInet6VIP15762,
+	tree := parseSetCommands(t,
+		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 virtual-inet6-address "+vrrpInet6VIP15762,
 		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 authentication-key secret15762",
-	})
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: %v", err)
@@ -119,10 +119,10 @@ func TestVRRPInet6MisplacedAuth15762(t *testing.T) {
 // The inet6 group node itself is a group, not a misplaced carrier: auth as a
 // direct child must hit the group arm, and a clean inet6 group must commit.
 func TestVRRPInet6CleanGroupCommits15762(t *testing.T) {
-	tree := replaySetLines(t, []string{
-		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 virtual-inet6-address " + vrrpInet6VIP15762,
+	tree := parseSetCommands(t,
+		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 virtual-inet6-address "+vrrpInet6VIP15762,
 		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-inet6-group 1 priority 150",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("clean vrrp-inet6-group must commit: %v", err)

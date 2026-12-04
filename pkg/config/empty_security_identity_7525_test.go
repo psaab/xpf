@@ -25,21 +25,6 @@ import (
 // the same reference outright, so the two halves disagree about the same
 // config and the operator finds out at runtime.
 
-func buildTree7525(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 // fullPolicy7525 returns a policy complete enough to get PAST the #3044
 // required-dimension gate and the zone-reference gate. Both fire before the
 // identity question, and a fixture that trips either measures nothing about
@@ -91,7 +76,7 @@ func TestEmptySecurityIdentitiesRejectedAtCommit7525(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildTree7525(t, tc.lines...)
+			tree := parseSetCommands(t, tc.lines...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("an empty identity COMMITTED. It is stripped during " +
@@ -114,7 +99,7 @@ func TestEmptySecurityIdentitiesRejectedAtCommit7525(t *testing.T) {
 // reject-only fix: the worst case of one is a loud false rejection, so the
 // bound has to be pinned. A fully-named configuration must still commit.
 func TestNamedSecurityIdentitiesStillCommit7525(t *testing.T) {
-	tree := buildTree7525(t, append(
+	tree := parseSetCommands(t, append(
 		fullPolicy7525(`set security policies from-zone trust to-zone untrust policy p`),
 		`set security zones security-zone dmz`,
 	)...)
@@ -128,7 +113,7 @@ func TestNamedSecurityIdentitiesStillCommit7525(t *testing.T) {
 // arriving over peer-sync carrying an empty identity must not brick the node —
 // it keeps today's widening compilation, now flagged as a warning.
 func TestEmptyIdentityIsLenientOnLoad7525(t *testing.T) {
-	tree := buildTree7525(t,
+	tree := parseSetCommands(t,
 		fullPolicy7525(`set security policies from-zone "" to-zone trust policy p`)...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {

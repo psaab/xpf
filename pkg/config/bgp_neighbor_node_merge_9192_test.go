@@ -26,21 +26,6 @@ import (
 // the renderer that silently dropped the policy-bearing entry along with its
 // `activate` and `route-map … in` lines.
 
-func bgpTree9192(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("setpath %q: %v", l, err)
-		}
-	}
-	return tree
-}
-
 func bgpCompile9192(t *testing.T, tree *ConfigTree) []*BGPNeighbor {
 	t.Helper()
 	cfg, err := CompileConfigLenient(tree)
@@ -65,7 +50,7 @@ func bgpHier9192(t *testing.T, text string) []*BGPNeighbor {
 
 // TestBGPNeighborNodesMergeIntoOnePeer9192 is the issue's own fixture.
 func TestBGPNeighborNodesMergeIntoOnePeer9192(t *testing.T) {
-	ns := bgpCompile9192(t, bgpTree9192(t,
+	ns := bgpCompile9192(t, parseSetCommands(t,
 		"set protocols bgp group G type external",
 		"set protocols bgp group G peer-as 65001",
 		"set protocols bgp group G neighbor 10.0.2.2",
@@ -134,7 +119,7 @@ func TestBGPNeighborMergeUnionsEveryField9192(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// POSITIVE CONTROL: one node, the leaf must be observable.
-			one := bgpCompile9192(t, bgpTree9192(t, append(append([]string{}, base...), set(tc.leaf))...))
+			one := bgpCompile9192(t, parseSetCommands(t, append(append([]string{}, base...), set(tc.leaf))...))
 			if len(one) != 1 {
 				t.Fatalf("single-node fixture gave %d neighbors, want 1", len(one))
 			}
@@ -150,7 +135,7 @@ func TestBGPNeighborMergeUnionsEveryField9192(t *testing.T) {
 				{"bare first", append(append([]string{}, base...), bare, set(tc.leaf))},
 				{"bare last", append(append([]string{}, base...), set(tc.leaf), bare)},
 			} {
-				ns := bgpCompile9192(t, bgpTree9192(t, order.lines...))
+				ns := bgpCompile9192(t, parseSetCommands(t, order.lines...))
 				if len(ns) != 1 {
 					t.Errorf("%s: %d neighbors, want 1", order.name, len(ns))
 					continue
@@ -175,7 +160,7 @@ func TestBGPNeighborMergeUnionsEveryField9192(t *testing.T) {
 // key is the PAIR and not the address.
 func TestBGPNeighborMergeNeverFoldsDistinctPeers9192(t *testing.T) {
 	t.Run("different addresses", func(t *testing.T) {
-		ns := bgpCompile9192(t, bgpTree9192(t,
+		ns := bgpCompile9192(t, parseSetCommands(t,
 			"set protocols bgp group G peer-as 65001",
 			"set protocols bgp group G neighbor 10.0.2.2 description first",
 			"set protocols bgp group G neighbor 10.0.2.3 description second",
@@ -189,7 +174,7 @@ func TestBGPNeighborMergeNeverFoldsDistinctPeers9192(t *testing.T) {
 		}
 	})
 	t.Run("cross-group, one address (#9007)", func(t *testing.T) {
-		ns := bgpCompile9192(t, bgpTree9192(t,
+		ns := bgpCompile9192(t, parseSetCommands(t,
 			"set protocols bgp group A peer-as 65001",
 			"set protocols bgp group A neighbor 10.0.2.2",
 			"set protocols bgp group B peer-as 65002",
@@ -224,7 +209,7 @@ func TestBGPNeighborMergeNeverFoldsDistinctPeers9192(t *testing.T) {
 // silently. They are keyed on the neighbor instead.
 func TestBGPNeighborOwnPolicyChainSurvivesTheMerge9192(t *testing.T) {
 	t.Run("own export replaces the group list, across nodes", func(t *testing.T) {
-		ns := bgpCompile9192(t, bgpTree9192(t,
+		ns := bgpCompile9192(t, parseSetCommands(t,
 			"set protocols bgp group G peer-as 65001",
 			"set protocols bgp group G export GE",
 			"set protocols bgp group G neighbor 10.0.2.2",

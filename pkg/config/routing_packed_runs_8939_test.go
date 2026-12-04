@@ -5,27 +5,6 @@ import (
 	"testing"
 )
 
-func buildRouting8939(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tr := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tr.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	// Global selector fixtures use tolerant compilation because strict commit
-	// rejects that unsupported shape (#11311); per-instance cases remain valid.
-	c, err := CompileConfigLenient(tr)
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	return c
-}
-
 // #8939 at `routing-options interface-routes rib-group`: a packed run set only
 // the FIRST family.
 //
@@ -36,7 +15,7 @@ func buildRouting8939(t *testing.T, lines ...string) *Config {
 // is harder to notice than an absent one, because v4 works.
 func TestInterfaceRoutesRibGroupPackedRun8939(t *testing.T) {
 	const pre = "set routing-options rib-groups RG import-rib inet.0"
-	split := buildRouting8939(t, pre,
+	split := compileSetLenient(t, pre,
 		"set routing-options interface-routes rib-group inet RG",
 		"set routing-options interface-routes rib-group inet6 RG")
 	// REFERENCE ARM: the split spelling must set BOTH, or the comparison is
@@ -46,7 +25,7 @@ func TestInterfaceRoutesRibGroupPackedRun8939(t *testing.T) {
 		t.Fatalf("the SPLIT control set v4=%q v6=%q — the comparison would prove nothing",
 			split.RoutingOptions.InterfaceRoutesRibGroup, split.RoutingOptions.InterfaceRoutesRibGroupV6)
 	}
-	packed := buildRouting8939(t, pre,
+	packed := compileSetLenient(t, pre,
 		"set routing-options interface-routes rib-group inet RG inet6 RG")
 	if !reflect.DeepEqual(packed, split) {
 		t.Errorf("packed v4=%q v6=%q, split v4=%q v6=%q",
@@ -57,7 +36,7 @@ func TestInterfaceRoutesRibGroupPackedRun8939(t *testing.T) {
 	// NARROWNESS: one family alone must still set only that family. A fix that
 	// set both from any rib-group statement would satisfy the row above and
 	// leak a family the operator did not name.
-	only := buildRouting8939(t, pre, "set routing-options interface-routes rib-group inet RG")
+	only := compileSetLenient(t, pre, "set routing-options interface-routes rib-group inet RG")
 	if only.RoutingOptions.InterfaceRoutesRibGroupV6 != "" {
 		t.Errorf("`rib-group inet RG` alone set the v6 rib-group to %q",
 			only.RoutingOptions.InterfaceRoutesRibGroupV6)
@@ -72,10 +51,10 @@ func TestInterfaceRoutesRibGroupTwinIsFixedToo8939(t *testing.T) {
 		"set routing-options rib-groups RG import-rib inet.0",
 		"set routing-instances BLUE instance-type virtual-router",
 	}
-	split := buildRouting8939(t, append(append([]string{}, pre...),
+	split := compileSetLenient(t, append(append([]string{}, pre...),
 		"set routing-instances BLUE routing-options interface-routes rib-group inet RG",
 		"set routing-instances BLUE routing-options interface-routes rib-group inet6 RG")...)
-	packed := buildRouting8939(t, append(append([]string{}, pre...),
+	packed := compileSetLenient(t, append(append([]string{}, pre...),
 		"set routing-instances BLUE routing-options interface-routes rib-group inet RG inet6 RG")...)
 
 	find := func(c *Config) (string, string) {
@@ -106,7 +85,7 @@ func TestInterfaceRoutesRibGroupTwinIsFixedToo8939(t *testing.T) {
 // exclude.
 func TestGenerateRoutePackedRun8939(t *testing.T) {
 	const pol = "set policy-options policy-statement P then accept"
-	split := buildRouting8939(t, pol,
+	split := compileSetLenient(t, pol,
 		"set routing-options generate route 10.0.0.0/8 discard",
 		"set routing-options generate route 10.0.0.0/8 policy P")
 	if len(split.RoutingOptions.GenerateRoutes) != 1 ||
@@ -114,7 +93,7 @@ func TestGenerateRoutePackedRun8939(t *testing.T) {
 		!split.RoutingOptions.GenerateRoutes[0].Discard {
 		t.Fatalf("the SPLIT control did not set both: %+v", split.RoutingOptions.GenerateRoutes)
 	}
-	packed := buildRouting8939(t, pol,
+	packed := compileSetLenient(t, pol,
 		"set routing-options generate route 10.0.0.0/8 discard policy P")
 	if !reflect.DeepEqual(packed, split) {
 		t.Errorf("packed %+v\nsplit  %+v",
@@ -122,7 +101,7 @@ func TestGenerateRoutePackedRun8939(t *testing.T) {
 	}
 
 	// NARROWNESS: `discard` alone must not invent a policy.
-	only := buildRouting8939(t, pol, "set routing-options generate route 10.0.0.0/8 discard")
+	only := compileSetLenient(t, pol, "set routing-options generate route 10.0.0.0/8 discard")
 	if len(only.RoutingOptions.GenerateRoutes) != 1 || only.RoutingOptions.GenerateRoutes[0].Policy != "" {
 		t.Errorf("`generate route <p> discard` alone produced a policy: %+v",
 			only.RoutingOptions.GenerateRoutes)

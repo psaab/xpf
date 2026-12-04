@@ -307,7 +307,7 @@ func TestGreDuplicateOuterRejectedAtCommit10654(t *testing.T) {
 
 	// Lenient load path: the same duplicate warns (does not reject) so an
 	// upgraded / peer-synced node still boots (#1960).
-	tree := treeFromSet(t, dupKeyed)
+	tree := parseSetCommands(t, dupKeyed...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient load must not reject a duplicate GRE outer, got %v", err)

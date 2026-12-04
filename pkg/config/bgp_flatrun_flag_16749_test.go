@@ -9,21 +9,6 @@ import (
 // leaves past every strict validator. These cells drive the real
 // ParseSetCommand/SetPath shape (never NewParser for set syntax).
 
-func flatTree16749(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func TestBGPChainedUnderValuelessFlagStrict16749(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -63,7 +48,7 @@ func TestBGPChainedUnderValuelessFlagStrict16749(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := flatTree16749(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			err := SchemaValidate(tree)
 			if err == nil {
 				t.Fatalf("chained spelling committed clean; the separate-line spelling is rejected, so this bypasses the strict gate (#16749)")
@@ -77,15 +62,15 @@ func TestBGPChainedUnderValuelessFlagStrict16749(t *testing.T) {
 	}
 
 	// Separate-line controls: the oracle spellings keep their verdicts.
-	if err := SchemaValidate(flatTree16749(t, "set protocols bgp group G hold-time 1")); err == nil {
+	if err := SchemaValidate(parseSetCommands(t, "set protocols bgp group G hold-time 1")); err == nil {
 		t.Fatal("control: separate-line hold-time 1 must reject")
 	}
-	if err := SchemaValidate(flatTree16749(t, "set protocols bgp group G hold-time 9")); err != nil {
+	if err := SchemaValidate(parseSetCommands(t, "set protocols bgp group G hold-time 9")); err != nil {
 		t.Fatalf("control: separate-line hold-time 9 must commit, got %v", err)
 	}
 	// Chained valid value (hold-time 9) is validated at the parent and
 	// commits; the compiler still applies it, so strict and compiler agree.
-	tree := flatTree16749(t,
+	tree := parseSetCommands(t,
 		"set protocols bgp local-as 65000",
 		"set protocols bgp group G peer-as 65001",
 		"set protocols bgp group G passive hold-time 9",
@@ -126,7 +111,7 @@ func TestBGPChainedUnderValuelessFlagBraced16749(t *testing.T) {
 }
 
 func TestBGPChainedUnknownWarns10707_16749(t *testing.T) {
-	tree := flatTree16749(t, "set protocols bgp group G passive boguskw 5")
+	tree := parseSetCommands(t, "set protocols bgp group G passive boguskw 5")
 	if err := SchemaValidate(tree); err != nil {
 		t.Fatalf("chained unknown stays open-world at strict commit, got %v", err)
 	}
@@ -136,19 +121,19 @@ func TestBGPChainedUnknownWarns10707_16749(t *testing.T) {
 		t.Errorf("chained unknown keyword drew no #10707 advisory, got %v", warns)
 	}
 	// Known chained leaf stays silent.
-	tree2 := flatTree16749(t, "set protocols bgp group G passive hold-time 9")
+	tree2 := parseSetCommands(t, "set protocols bgp group G passive hold-time 9")
 	if warns := warnUnknownRoutingLeaves10707(tree2); len(warns) != 0 {
 		t.Errorf("known chained leaf must not warn, got %v", warns)
 	}
 	// Top-level: hold-time has no BGP-top leaf, so chaining it under
 	// log-updown warns (and strict stays open-world for the unknown-at-top).
-	tree3 := flatTree16749(t, "set protocols bgp log-updown hold-time 9")
+	tree3 := parseSetCommands(t, "set protocols bgp log-updown hold-time 9")
 	warns3 := warnUnknownRoutingLeaves10707(tree3)
 	if !strings.Contains(strings.Join(warns3, "\n"), "hold-time") {
 		t.Errorf("top-level chained hold-time drew no advisory, got %v", warns3)
 	}
 	// Collect mode surfaces the typed violation as a collected error.
-	tree4 := flatTree16749(t, "set protocols bgp group G passive hold-time 1")
+	tree4 := parseSetCommands(t, "set protocols bgp group G passive hold-time 1")
 	errs, err := SchemaValidateCollectTypedLeaves(tree4, nil)
 	if err != nil || len(errs) == 0 || !strings.Contains(errs[0].Error(), "BGP hold-time") {
 		t.Errorf("collect mode lost chained hold-time violation: errs=%v err=%v", errs, err)
@@ -172,13 +157,13 @@ func TestBGPFlagStrictColumn9156_16749(t *testing.T) {
 		{"log-updown (top, known-at-top tail)", "set protocols bgp log-updown local-as notanumber"},
 	}
 	for _, r := range rows {
-		chained := SchemaValidate(flatTree16749(t, r.cmd))
+		chained := SchemaValidate(parseSetCommands(t, r.cmd))
 		if chained == nil {
 			t.Errorf("%s: chained spelling admitted by strict gate; separate-line oracle rejects (#16749/#9156 strict column)", r.head)
 		}
 	}
 	// Mirrored oracle: separate lines reject identically.
-	if err := SchemaValidate(flatTree16749(t, "set protocols bgp group G hold-time 1")); err == nil {
+	if err := SchemaValidate(parseSetCommands(t, "set protocols bgp group G hold-time 1")); err == nil {
 		t.Error("oracle separate-line hold-time 1 admitted")
 	}
 	_ = strictAdmitsLeafRun9156 // gate helper remains the braced-axis reachability probe

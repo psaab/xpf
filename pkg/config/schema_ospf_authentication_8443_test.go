@@ -22,14 +22,7 @@ func ospfAuthTreeHier8443(t *testing.T, inner string) *ConfigTree {
 // verdict; a gate that only holds on one of them is half a gate.
 func ospfAuthTreeSet8443(t *testing.T, tail string) *ConfigTree {
 	t.Helper()
-	tree := &ConfigTree{}
-	line := "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 " + tail
-	path, err := ParseSetCommand(line)
-	if err != nil {
-		t.Fatalf("fixture did not parse: %v", err)
-	}
-	tree.SetPath(path)
-	return tree
+	return parseSetCommands(t, "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 "+tail)
 }
 
 // TestOSPFInterfaceAuthenticationIsClosedWorld8443 is the #8443 gate.

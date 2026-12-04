@@ -83,33 +83,33 @@ func TestADUserPasswordRedacted15996(t *testing.T) {
 		{
 			name: "flat services user-identification",
 			root: "services",
-			tree: buildRedactTree(t, []string{
-				"set services user-identification " + strings.Join(flat, " "),
-			}),
+			tree: parseSetCommands(t,
+				"set services user-identification "+strings.Join(flat, " "),
+			),
 			keep: user,
 		},
 		{
 			name: "flat security user-identification",
 			root: "security",
-			tree: buildRedactTree(t, []string{
-				"set security user-identification " + strings.Join(flat, " "),
-			}),
+			tree: parseSetCommands(t,
+				"set security user-identification "+strings.Join(flat, " "),
+			),
 			keep: user,
 		},
 		{
 			name: "flat security-root active-directory-access",
 			root: "security",
-			tree: buildRedactTree(t, []string{
-				"set security " + strings.Join(flat, " "),
-			}),
+			tree: parseSetCommands(t,
+				"set security "+strings.Join(flat, " "),
+			),
 			keep: user,
 		},
 		{
 			name: "flat services-root active-directory-access",
 			root: "services",
-			tree: buildRedactTree(t, []string{
-				"set services " + strings.Join(flat, " "),
-			}),
+			tree: parseSetCommands(t,
+				"set services "+strings.Join(flat, " "),
+			),
 			keep: user,
 		},
 		{
@@ -139,9 +139,9 @@ func TestADUserPasswordRedacted15996(t *testing.T) {
 		{
 			name: "flat services user-identification user-password only",
 			root: "services",
-			tree: buildRedactTree(t, []string{
-				"set services user-identification active-directory-access user-password " + secret,
-			}),
+			tree: parseSetCommands(t,
+				"set services user-identification active-directory-access user-password "+secret,
+			),
 			keep: "",
 		},
 	}
@@ -164,9 +164,9 @@ func TestADUserPasswordRedacted15996(t *testing.T) {
 	// silently stored with the placeholder as the literal credential. The
 	// guard shares secretIndices, so this goes RED with the same revert.
 	t.Run("placeholder ingest rejected", func(t *testing.T) {
-		red := buildRedactTree(t, []string{
-			"set services user-identification active-directory-access user-password " + secret,
-		}).RedactedClone()
+		red := parseSetCommands(t,
+			"set services user-identification active-directory-access user-password "+secret,
+		).RedactedClone()
 		if err := checkRedactionPlaceholder(red); err == nil {
 			t.Fatalf("checkRedactionPlaceholder accepted redacted user-password export:\n%s", red.FormatSet())
 		}
@@ -174,9 +174,9 @@ func TestADUserPasswordRedacted15996(t *testing.T) {
 
 	// Source tree keeps cleartext for HA sync / persistence (display-only).
 	t.Run("source not mutated", func(t *testing.T) {
-		tree := buildRedactTree(t, []string{
-			"set services user-identification active-directory-access user-password " + secret,
-		})
+		tree := parseSetCommands(t,
+			"set services user-identification active-directory-access user-password "+secret,
+		)
 		_ = tree.RedactedClone()
 		if !strings.Contains(tree.FormatSet(), secret) {
 			t.Fatalf("source tree lost cleartext after RedactedClone:\n%s", tree.FormatSet())
@@ -192,10 +192,10 @@ func TestADUserPasswordRedacted15996(t *testing.T) {
 // render the login stanza verbatim while the AD shapes above stay masked.
 // Goes RED if the gate is dropped (class/full-name become placeholders).
 func TestLoginUserNamedUserPasswordNotMasked15996(t *testing.T) {
-	flat := buildRedactTree(t, []string{
+	flat := parseSetCommands(t,
 		"set system login user user-password class super-user",
 		`set system login user user-password full-name "AD Bind Helper"`,
-	})
+	)
 	for name, rendered := range map[string]string{
 		"Format":    flat.RedactedClone().Format(),
 		"FormatSet": flat.RedactedClone().FormatSet(),
@@ -250,10 +250,10 @@ func TestLoginUserNamedUserPasswordNotMasked15996(t *testing.T) {
 func TestGroupNamedIdentityDoesNotMaskLoginUser15996(t *testing.T) {
 	for _, group := range []string{"active-directory-access", "user-identification"} {
 		t.Run(group, func(t *testing.T) {
-			flat := buildRedactTree(t, []string{
-				"set groups " + group + " system login user user-password class super-user",
-				`set groups ` + group + ` system login user user-password full-name "AD Bind Helper"`,
-			})
+			flat := parseSetCommands(t,
+				"set groups "+group+" system login user user-password class super-user",
+				`set groups `+group+` system login user user-password full-name "AD Bind Helper"`,
+			)
 			hier := parseHierText(t, `groups {
     `+group+` {
         system {
@@ -336,16 +336,16 @@ func TestGroupedADUserPasswordRedacted15996(t *testing.T) {
 	}{
 		{
 			name: "flat groups services user-identification",
-			tree: buildRedactTree(t, []string{
-				"set groups g1 services user-identification active-directory-access user-name " + user + " user-password " + secret,
+			tree: parseSetCommands(t,
+				"set groups g1 services user-identification active-directory-access user-name "+user+" user-password "+secret,
 				"set services apply-groups g1",
-			}),
+			),
 		},
 		{
 			name: "flat groups security-root",
-			tree: buildRedactTree(t, []string{
-				"set groups g1 security active-directory-access user-password " + secret,
-			}),
+			tree: parseSetCommands(t,
+				"set groups g1 security active-directory-access user-password "+secret,
+			),
 		},
 		{
 			name: "hierarchical groups services user-identification",
@@ -468,33 +468,33 @@ func TestADUserPasswordDomainScopeRedacted16850(t *testing.T) {
 		{
 			name: "flat services ADA domain instance",
 			root: "services",
-			tree: buildRedactTree(t, []string{
-				"set services user-identification active-directory-access domain example.com user-password " + secret,
-			}),
+			tree: parseSetCommands(t,
+				"set services user-identification active-directory-access domain example.com user-password "+secret,
+			),
 			keep: "example.com",
 		},
 		{
 			name: "flat services ADA packed domain-name",
 			root: "services",
-			tree: buildRedactTree(t, []string{
-				"set services user-identification active-directory-access domain-name example.com user-password " + secret,
-			}),
+			tree: parseSetCommands(t,
+				"set services user-identification active-directory-access domain-name example.com user-password "+secret,
+			),
 			keep: "example.com",
 		},
 		{
 			name: "flat ADA domain with user-name pair",
 			root: "services",
-			tree: buildRedactTree(t, []string{
-				"set services user-identification active-directory-access domain example.com user-name " + user + " user-password " + secret,
-			}),
+			tree: parseSetCommands(t,
+				"set services user-identification active-directory-access domain example.com user-name "+user+" user-password "+secret,
+			),
 			keep: user,
 		},
 		{
 			name: "flat security-root ADA domain instance",
 			root: "security",
-			tree: buildRedactTree(t, []string{
-				"set security active-directory-access domain example.com user-password " + secret,
-			}),
+			tree: parseSetCommands(t,
+				"set security active-directory-access domain example.com user-password "+secret,
+			),
 			keep: "example.com",
 		},
 		{
@@ -529,9 +529,9 @@ func TestADUserPasswordDomainScopeRedacted16850(t *testing.T) {
 		{
 			name: "flat grouped ADA domain instance",
 			root: "groups",
-			tree: buildRedactTree(t, []string{
-				"set groups g1 services user-identification active-directory-access domain example.com user-password " + secret,
-			}),
+			tree: parseSetCommands(t,
+				"set groups g1 services user-identification active-directory-access domain example.com user-password "+secret,
+			),
 			keep: "example.com",
 		},
 	}

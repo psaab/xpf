@@ -14,7 +14,7 @@ import (
 // terms) and the original-intact + non-member-binding assertions go RED;
 // drop the rebind and the member-binding + clone assertions go RED.
 func TestMemberFBFSharedFilterSuppressesOnlyMemberAttachment11589(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set routing-instances member-ri instance-type vrf",
 		"set routing-instances member-ri interface ge-0/0/1.0",
 		"set routing-instances steer-ri instance-type forwarding",

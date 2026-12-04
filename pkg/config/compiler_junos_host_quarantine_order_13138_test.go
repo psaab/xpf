@@ -85,7 +85,7 @@ func TestJunosHostWarningsMatchPostQuarantineProjection13138(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(treeFromSet(t, tc.lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("CompileConfigLenient: %v", err)
 			}

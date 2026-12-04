@@ -17,10 +17,10 @@ import (
 
 func advisoryFor16638(t *testing.T, class, perms string) string {
 	t.Helper()
-	tree := buildTree4303(t, []string{
-		"set system login class " + class + " permissions " + perms,
-		"set system login user u-" + class + " class " + class,
-	})
+	tree := parseSetCommands(t,
+		"set system login class "+class+" permissions "+perms,
+		"set system login user u-"+class+" class "+class,
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile class %q permissions %s: %v", class, perms, err)

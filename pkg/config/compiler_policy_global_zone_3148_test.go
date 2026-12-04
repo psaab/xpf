@@ -14,26 +14,11 @@ import (
 //
 // Flat-set syntax MUST be built with ParseSetCommand/SetPath (see #3142).
 
-func build3148Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestGlobalPolicyZoneContextCompiles is the Go-side fail-on-revert anchor:
 // reverting the from-zone/to-zone match cases in compilePolicy leaves
 // FromZone/ToZone empty, turning the non-empty assertions RED.
 func TestGlobalPolicyZoneContextCompiles(t *testing.T) {
-	tree := build3148Tree(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security policies global policy scoped match from-zone trust",
@@ -62,7 +47,7 @@ func TestGlobalPolicyZoneContextCompiles(t *testing.T) {
 // TestGlobalPolicyNoZoneContextStaysAllZones proves the no-context form keeps
 // the historical all-zones semantics (FromZone/ToZone empty) — no regression.
 func TestGlobalPolicyNoZoneContextStaysAllZones(t *testing.T) {
-	tree := build3148Tree(t,
+	tree := parseSetCommands(t,
 		"set security policies global policy g match source-address any",
 		"set security policies global policy g match destination-address any",
 		"set security policies global policy g match application any",
@@ -108,7 +93,7 @@ func TestGlobalPolicyZoneContextStrictCommit(t *testing.T) {
 			"set security policies global policy scoped match from-zone trust",
 			"set security policies global policy scoped match to-zone untrust")
 		cmds = append(cmds, matchBody("scoped")...)
-		tree := build3148Tree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("CompileConfig hard-failed on a global policy with DEFINED match zones: %v", err)
 		}
@@ -124,7 +109,7 @@ func TestGlobalPolicyZoneContextStrictCommit(t *testing.T) {
 			"set security policies global policy anyfrom match from-zone any",
 			"set security policies global policy anyfrom match to-zone untrust")
 		cmds = append(cmds, matchBody("anyfrom")...)
-		tree := build3148Tree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("CompileConfig hard-failed on a global policy with explicit `match from-zone any`: %v", err)
@@ -144,7 +129,7 @@ func TestGlobalPolicyZoneContextStrictCommit(t *testing.T) {
 		cmds = append(cmds,
 			"set security policies global policy hostctx match from-zone junos-host")
 		cmds = append(cmds, matchBody("hostctx")...)
-		tree := build3148Tree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig accepted a global policy match from-zone junos-host; want a hard reject")
@@ -165,7 +150,7 @@ func TestGlobalPolicyZoneContextStrictCommit(t *testing.T) {
 		cmds = append(cmds,
 			"set security policies global policy hostctx match to-zone junos-host")
 		cmds = append(cmds, matchBody("hostctx")...)
-		tree := build3148Tree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("CompileConfig rejected a global policy match to-zone junos-host; want a clean commit (#3639): %v", err)
@@ -184,7 +169,7 @@ func TestGlobalPolicyZoneContextStrictCommit(t *testing.T) {
 			"set security policies global policy bad match from-zone nonexistent",
 			"set security policies global policy bad match to-zone untrust")
 		cmds = append(cmds, matchBody("bad")...)
-		tree := build3148Tree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig accepted a global policy match referencing an undefined zone; want a hard reject")
@@ -201,7 +186,7 @@ func TestGlobalPolicyZoneContextStrictCommit(t *testing.T) {
 		cmds = append(cmds,
 			"set security policies global policy bad match from-zone nonexistent")
 		cmds = append(cmds, matchBody("bad")...)
-		tree := build3148Tree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("CompileConfigLenient hard-failed; want warn-and-boot: %v", err)
@@ -228,7 +213,7 @@ func TestGlobalPolicyZoneContextStrictCommit(t *testing.T) {
 			"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 			"set security policies from-zone trust to-zone untrust policy p match application any",
 			"set security policies from-zone trust to-zone untrust policy p then permit")
-		tree := build3148Tree(t, cmds...)
+		tree := parseSetCommands(t, cmds...)
 		if _, err := CompileConfig(tree); err == nil {
 			t.Fatal("CompileConfig accepted match from-zone under a zone-pair policy; want a #3113 reject")
 		}

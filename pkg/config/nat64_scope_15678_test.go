@@ -25,26 +25,9 @@ func nat64ScopeLines(extra ...string) []string {
 	return append(lines, extra...)
 }
 
-func compileNAT64ScopeTree(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	// Build the tree directly: buildTree auto-defines every referenced
-	// zone (#15001 helper), which would mask the undefined-zone reject.
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 func compileNAT64Scope(t *testing.T, lines []string) (*Config, error) {
 	t.Helper()
-	return CompileConfig(compileNAT64ScopeTree(t, lines))
+	return CompileConfig(parseSetCommands(t, lines...))
 }
 
 func TestNAT64ScopeCompiles15678(t *testing.T) {

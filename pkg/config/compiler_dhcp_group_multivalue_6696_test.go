@@ -76,21 +76,6 @@ func dhcpV4Groups6696(cfg *Config) map[string]*DHCPServerGroup {
 	return cfg.System.DHCPServer.DHCPLocalServer.Groups
 }
 
-func setTree6696(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 // TestDHCPGroup6696InterfaceSpellingsAgree asserts that every spelling of a
 // two-interface group compiles to BOTH interfaces, and that the spellings
 // agree with each other.
@@ -106,10 +91,10 @@ func TestDHCPGroup6696InterfaceSpellingsAgree(t *testing.T) {
 		build func() *ConfigTree
 	}{
 		{"set bracketed", func() *ConfigTree {
-			return setTree6696(t, `set system services dhcp-local-server group g1 interface [ ge-0/0/0.0 ge-0/0/1.0 ]`)
+			return parseSetCommands(t, `set system services dhcp-local-server group g1 interface [ ge-0/0/0.0 ge-0/0/1.0 ]`)
 		}},
 		{"set repeated", func() *ConfigTree {
-			return setTree6696(t,
+			return parseSetCommands(t,
 				`set system services dhcp-local-server group g1 interface ge-0/0/0.0`,
 				`set system services dhcp-local-server group g1 interface ge-0/0/1.0`)
 		}},
@@ -149,10 +134,10 @@ func TestDHCPPool6696DNSServerSpellingsAgree(t *testing.T) {
 		build func() *ConfigTree
 	}{
 		{"set bracketed", func() *ConfigTree {
-			return setTree6696(t, `set system services dhcp-local-server group g1 pool p1 subnet 192.0.2.0/24`, `set system services dhcp-local-server group g1 pool p1 dns-server [ 192.0.2.53 198.51.100.53 ]`)
+			return parseSetCommands(t, `set system services dhcp-local-server group g1 pool p1 subnet 192.0.2.0/24`, `set system services dhcp-local-server group g1 pool p1 dns-server [ 192.0.2.53 198.51.100.53 ]`)
 		}},
 		{"set repeated", func() *ConfigTree {
-			return setTree6696(t,
+			return parseSetCommands(t,
 				`set system services dhcp-local-server group g1 pool p1 subnet 192.0.2.0/24`,
 				`set system services dhcp-local-server group g1 pool p1 dns-server 192.0.2.53`,
 				`set system services dhcp-local-server group g1 pool p1 dns-server 198.51.100.53`)
@@ -192,7 +177,7 @@ func TestDHCPPool6696DNSServerSpellingsAgree(t *testing.T) {
 // compiler function, so this is the guard that the single-sourcing is real
 // rather than asserted.
 func TestDHCPv6Group6696SpellingsAgree(t *testing.T) {
-	tree := setTree6696(t,
+	tree := parseSetCommands(t,
 		`set system services dhcpv6-local-server group g6 interface [ ge-0/0/0.0 ge-0/0/1.0 ]`,
 		`set system services dhcpv6-local-server group g6 pool p6 subnet 2001:db8::/64`,
 		`set system services dhcpv6-local-server group g6 pool p6 dns-server [ 2001:db8::53 2001:db8::54 ]`)
@@ -235,7 +220,7 @@ func TestDHCPGroup6696PerInterfaceModifierIsNotAnInterface(t *testing.T) {
 		build func() *ConfigTree
 	}{
 		{"flat set upgrade-server", func() *ConfigTree {
-			return setTree6696(t, `set system services dhcp-local-server group g1 interface ge-0/0/0.0 upgrade-server 192.0.2.9`)
+			return parseSetCommands(t, `set system services dhcp-local-server group g1 interface ge-0/0/0.0 upgrade-server 192.0.2.9`)
 		}},
 	}
 
@@ -269,7 +254,7 @@ func TestDHCPExclude16004Honoured(t *testing.T) {
 		want  string // comma-joined v4 Interfaces; "" means none
 	}{
 		{"flat set exclude sole", func() *ConfigTree {
-			return setTree6696(t, `set system services dhcp-local-server group g1 interface ge-0/0/0.0 exclude`)
+			return parseSetCommands(t, `set system services dhcp-local-server group g1 interface ge-0/0/0.0 exclude`)
 		}, ""},
 		{"hier flat exclude sole", func() *ConfigTree {
 			return parseHierText(t, "system { services { dhcp-local-server { group g1 { interface ge-0/0/0.0 exclude; } } } }")
@@ -279,7 +264,7 @@ func TestDHCPExclude16004Honoured(t *testing.T) {
 				"    interface ge-0/0/0.0 {\n     exclude;\n    }\n   }\n  }\n }\n}\n")
 		}, ""},
 		{"exclude one of two repeated", func() *ConfigTree {
-			return setTree6696(t,
+			return parseSetCommands(t,
 				`set system services dhcp-local-server group g1 interface ge-0/0/0.0 exclude`,
 				`set system services dhcp-local-server group g1 interface ge-0/0/1.0`)
 		}, "ge-0/0/1.0"},
@@ -314,7 +299,7 @@ func TestDHCPExclude16004Honoured(t *testing.T) {
 			return parseHierText(t, "system { services { dhcp-local-server { group g1 { interface ge-0/0/0.0 access-profile prof exclude; } } } }")
 		}, ""},
 		{"flat set exclude then upgrade-server", func() *ConfigTree {
-			return setTree6696(t, `set system services dhcp-local-server group g1 interface ge-0/0/0.0 exclude upgrade-server 192.0.2.9`)
+			return parseSetCommands(t, `set system services dhcp-local-server group g1 interface ge-0/0/0.0 exclude upgrade-server 192.0.2.9`)
 		}, ""},
 		{"braced exclude and upgrade body", func() *ConfigTree {
 			return parseHierText(t, "system { services { dhcp-local-server { group g1 { interface ge-0/0/0.0 { exclude; upgrade-server 192.0.2.9; } } } } }")
@@ -326,7 +311,7 @@ func TestDHCPExclude16004Honoured(t *testing.T) {
 			return parseHierText(t, "system { services { dhcp-local-server { group g1 { interface [ ge-0/0/0.0 ge-0/0/1.0 ] exclude upgrade-server 192.0.2.9; } } } }")
 		}, ""},
 		{"v6 flat set exclude", func() *ConfigTree {
-			return setTree6696(t, `set system services dhcpv6-local-server group g1 interface ge-0/0/0.0 exclude`, `set system services dhcpv6-local-server group g1 interface ge-0/0/1.0`)
+			return parseSetCommands(t, `set system services dhcpv6-local-server group g1 interface ge-0/0/0.0 exclude`, `set system services dhcpv6-local-server group g1 interface ge-0/0/1.0`)
 		}, ""}, // v4 groups empty; v6 asserted below on strict AND tolerant
 		{"v6 hier exclude then upgrade chain", func() *ConfigTree {
 			return parseHierText(t, "system { services { dhcpv6-local-server { group g1 { interface ge-0/0/0.0 exclude upgrade-server 2001:db8::9; interface ge-0/0/1.0; } } } }")
@@ -374,7 +359,7 @@ func TestDHCPExclude16004Honoured(t *testing.T) {
 	// Control: same group without exclude keeps both interfaces, proving
 	// the rows above prove exclusion rather than a broken group.
 	groups := dhcpGroups6696(t, func() *ConfigTree {
-		return setTree6696(t,
+		return parseSetCommands(t,
 			`set system services dhcp-local-server group g1 interface ge-0/0/0.0`,
 			`set system services dhcp-local-server group g1 interface ge-0/0/1.0`)
 	})
@@ -441,7 +426,7 @@ func TestDHCPGroup6696EveryElementIsValidated(t *testing.T) {
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := setTree6696(t, tc.lines...)
+			tree := parseSetCommands(t, tc.lines...)
 			_, err := CompileConfig(tree)
 			if err != nil {
 				// #14601: the compiled pool gate refuses a malformed
@@ -478,7 +463,7 @@ func TestDHCPGroup6696EveryElementIsValidated(t *testing.T) {
 // tightened to, say, require a unit suffix or reject '/' reds here while
 // every delete-the-fix cell stays green.
 func TestDHCPGroup6696RealValuesStillCommitClean(t *testing.T) {
-	tree := setTree6696(t,
+	tree := parseSetCommands(t,
 		`set system services dhcp-local-server group g1 interface [ ge-0/0/1.0 ge-0-0-2 reth0.80 fxp0 ge-0/0/3 ]`,
 		`set system services dhcp-local-server group g1 pool p1 subnet 192.0.2.0/24`,
 		`set system services dhcp-local-server group g1 pool p1 dns-server [ 192.0.2.53 198.51.100.53 ]`,

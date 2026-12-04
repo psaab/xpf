@@ -5,39 +5,18 @@ import (
 	"testing"
 )
 
-// compileSetLines builds a ConfigTree from flat-set lines and compiles it,
-// returning the compiled config. It fails the test on parse/compile errors.
-func compileSetLines(t *testing.T, lines []string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("CompileConfig: %v", err)
-	}
-	return cfg
-}
-
 // TestStaticNATFromZoneCompiles anchors the existing behavior: the static
 // NAT rule-set `from zone` is compiled onto StaticNATRuleSet.FromZone and
 // the rule body survives. This guards against a regression that would drop
 // the zone scoping the dataplane relies on (static_nat.rs match_dnat).
 func TestStaticNATFromZoneCompiles(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone untrust",
 		"set security zones security-zone trust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address 203.0.113.5/32",
 		"set security nat static rule-set rs1 rule r1 then static-nat prefix 10.0.0.5/32",
-	})
+	)
 
 	if len(cfg.Security.NAT.Static) != 1 {
 		t.Fatalf("expected 1 static NAT rule-set, got %d", len(cfg.Security.NAT.Static))
@@ -103,12 +82,12 @@ func TestStaticNATFromZoneUndefinedWarns(t *testing.T) {
 // does NOT produce a spurious warning (the validator must only fire on
 // genuinely undefined zones).
 func TestStaticNATValidFromZoneNoWarn(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address 203.0.113.5/32",
 		"set security nat static rule-set rs1 rule r1 then static-nat prefix 10.0.0.5/32",
-	})
+	)
 	for _, w := range ValidateConfig(cfg) {
 		if strings.Contains(w, "static-nat") && strings.Contains(w, "not defined") {
 			t.Fatalf("unexpected static-nat zone warning for defined zone: %q", w)

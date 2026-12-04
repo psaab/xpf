@@ -24,21 +24,6 @@ import (
 // Flat-set syntax MUST be built with ParseSetCommand/SetPath — bracketed
 // lists (`[ a b ]`) require the lexer's bracket stripping, which
 // strings.Fields does not do.
-func build11078Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestPolicyMatchSiblingTailEscapeRejected is the fail-on-revert anchor: an
 // unsupported sibling keyword (dynamic-application-group /
 // source-end-user-profile) collapsed onto a supported leaf's tail must be
@@ -124,7 +109,7 @@ func TestPolicyMatchSiblingTailEscapeRejected(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Defining trust/untrust is harmless for the global cases.
-			tree := build11078Tree(t, append(append([]string{}, zoneDefs...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneDefs...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig accepted a sibling-keyword tail escape; want commit rejection (#11078)")
@@ -176,7 +161,7 @@ func TestPolicyMatchSiblingTailEscapeLenientWarns(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := build11078Tree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			cfg, err := CompileConfigLenient(tree)
 			if err != nil {
 				t.Fatalf("CompileConfigLenient hard-failed on a sibling tail escape; want warn-and-boot: %v", err)

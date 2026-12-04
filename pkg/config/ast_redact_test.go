@@ -7,23 +7,6 @@ import (
 	"testing"
 )
 
-// buildRedactTree replays flat `set` commands into a fresh AST the way the config
-// store does (ParseSetCommand + SetPath) — NOT NewParser, which merges lines.
-func buildRedactTree(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		toks, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(toks); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 // TestIdentityBindPasswordIsRedacted10948 covers AD/LDAP bind-password leaves
 // under both unmodeled identity contexts and both AST shapes. The compiled
 // ServicesConfig drops these stanzas, so only the raw AST can protect the
@@ -47,9 +30,9 @@ func TestIdentityBindPasswordIsRedacted10948(t *testing.T) {
 		},
 		{
 			name: "flat-set user-identification",
-			tree: buildRedactTree(t, []string{
-				"set services user-identification active-directory-access domain-name corp.example password " + leak,
-			}),
+			tree: parseSetCommands(t,
+				"set services user-identification active-directory-access domain-name corp.example password "+leak,
+			),
 		},
 		{
 			name: "hierarchical access",
@@ -63,9 +46,9 @@ func TestIdentityBindPasswordIsRedacted10948(t *testing.T) {
 		},
 		{
 			name: "flat-set access",
-			tree: buildRedactTree(t, []string{
-				"set access profile ldap-bind ldap-server ldap.example password " + leak,
-			}),
+			tree: parseSetCommands(t,
+				"set access profile ldap-bind ldap-server ldap.example password "+leak,
+			),
 		},
 	}
 
@@ -134,7 +117,7 @@ var redactionSentinels = []string{
 // RedactedClone and asserts no cleartext secret survives while the placeholder
 // does. It goes RED (cleartext secrets present) if RedactedClone is a no-op.
 func TestRedactedCloneMasksEverySecretAcrossFormats(t *testing.T) {
-	tree := buildRedactTree(t, redactionSecretSet)
+	tree := parseSetCommands(t, redactionSecretSet...)
 	red := tree.RedactedClone()
 
 	renders := map[string]string{
@@ -160,7 +143,7 @@ func TestRedactedCloneMasksEverySecretAcrossFormats(t *testing.T) {
 // TestRedactedCloneDoesNotMutateSource proves masking is display-only: the
 // live tree still carries cleartext for HA sync / the DR archive / persistence.
 func TestRedactedCloneDoesNotMutateSource(t *testing.T) {
-	tree := buildRedactTree(t, redactionSecretSet)
+	tree := parseSetCommands(t, redactionSecretSet...)
 	_ = tree.RedactedClone()
 
 	out := tree.Format() + tree.FormatSet()
@@ -182,7 +165,7 @@ func TestRedactedCloneKeepsNonSecrets(t *testing.T) {
 		"set system services dynamic-dns provider dy username joeuser",               // username is not a secret
 		"set policy-options community CUST members 65000:100",                        // routing community — not a secret
 	}
-	tree := buildRedactTree(t, lines)
+	tree := parseSetCommands(t, lines...)
 	out := tree.RedactedClone().FormatSet()
 
 	keep := []string{"fw-edge-1", "10.0.0.0/8", "4242", "AKIA-PUBLIC-ID", "joeuser", "65000:100", "CUST"}
@@ -214,7 +197,7 @@ func TestRedactionPlaceholderIngestRejected(t *testing.T) {
 	// Build the cleartext tree, redact it (as REST export does), render it to
 	// `set` lines, and replay those lines back into a fresh tree — exactly the
 	// operator foot-gun the guard closes.
-	cleartext := buildRedactTree(t, redactionSecretSet)
+	cleartext := parseSetCommands(t, redactionSecretSet...)
 	redactedSet := cleartext.RedactedClone().FormatSet()
 	if !strings.Contains(redactedSet, SecretDataPlaceholder) {
 		t.Fatalf("redacted export did not contain the placeholder; test precondition broken:\n%s", redactedSet)
@@ -263,7 +246,7 @@ func TestRedactionPlaceholderIngest_PerSecretLeaf(t *testing.T) {
 			continue
 		}
 		t.Run(line, func(t *testing.T) {
-			redacted := buildRedactTree(t, []string{line}).RedactedClone()
+			redacted := parseSetCommands(t, line).RedactedClone()
 			err := checkRedactionPlaceholder(redacted)
 			if err == nil {
 				t.Fatalf("guard missed a redacted secret leaf:\n%s", redacted.FormatSet())
@@ -279,7 +262,7 @@ func TestRedactionPlaceholderIngest_PerSecretLeaf(t *testing.T) {
 // ONLY the exact placeholder: a real cleartext secret (the un-redacted set)
 // still commits cleanly through the same gate.
 func TestRedactionPlaceholderIngest_NormalSecretPasses(t *testing.T) {
-	cleartext := buildRedactTree(t, redactionSecretSet)
+	cleartext := parseSetCommands(t, redactionSecretSet...)
 	if err := checkRedactionPlaceholder(cleartext); err != nil {
 		t.Fatalf("checkRedactionPlaceholder rejected a normal cleartext config: %v", err)
 	}
@@ -293,14 +276,14 @@ func TestRedactionPlaceholderIngest_NormalSecretPasses(t *testing.T) {
 // carry the literal "##SECRET-DATA##" string is NOT rejected — RedactedClone
 // never masks such a leaf, so ingesting it is harmless.
 func TestRedactionPlaceholderIngest_NonSecretScoped(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		// host-name is not a secret leaf; even the literal placeholder value is
 		// fine here (it would never have been produced by RedactedClone).
-		`set system host-name "` + SecretDataPlaceholder + `"`,
+		`set system host-name "`+SecretDataPlaceholder+`"`,
 		// A GRE tunnel `key` is a non-secret generic keyword (secretIndices
 		// gates `key` to the OSPF md5 context only).
-		`set interfaces gr-0-0-0 unit 0 tunnel key "` + SecretDataPlaceholder + `"`,
-	})
+		`set interfaces gr-0-0-0 unit 0 tunnel key "`+SecretDataPlaceholder+`"`,
+	)
 	if err := checkRedactionPlaceholder(tree); err != nil {
 		t.Fatalf("guard over-reached onto a non-secret leaf: %v", err)
 	}
@@ -310,9 +293,9 @@ func TestRedactionPlaceholderIngest_NonSecretScoped(t *testing.T) {
 // keeps its ascii-text/hexadecimal format qualifier (structural validity)
 // while only the key material is masked.
 func TestRedactedClonePreservesFormatQualifier(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		"set security ike policy pol1 pre-shared-key ascii-text SUPERSECRET",
-	})
+	)
 	out := tree.RedactedClone().FormatSet()
 	// The placeholder contains '#', a non-identifier char, so FormatSet quotes
 	// it: `pre-shared-key ascii-text "##SECRET-DATA##"`. The qualifier is
@@ -342,7 +325,7 @@ func TestRedactionSiteConsumersPinned17270(t *testing.T) {
 	tests := []siteCase{
 		{
 			name:    "direct secret leaf",
-			tree:    buildRedactTree(t, []string{"set security ike policy p1 pre-shared-key ascii-text SITE-17270-PSK"}),
+			tree:    parseSetCommands(t, "set security ike policy p1 pre-shared-key ascii-text SITE-17270-PSK"),
 			path:    []string{"security", "ike", "policy", "p1"},
 			canary:  "SITE-17270-PSK",
 			marker:  SecretDataPlaceholder,
@@ -350,7 +333,7 @@ func TestRedactionSiteConsumersPinned17270(t *testing.T) {
 		},
 		{
 			name:    "direct URL credential",
-			tree:    buildRedactTree(t, []string{`set system services dynamic-dns provider p1 url "https://user:SITE-17270-URL@dyn.example.com/upd"`}),
+			tree:    parseSetCommands(t, `set system services dynamic-dns provider p1 url "https://user:SITE-17270-URL@dyn.example.com/upd"`),
 			path:    []string{"system", "services", "dynamic-dns", "provider", "p1"},
 			canary:  "SITE-17270-URL",
 			marker:  "redacted",
@@ -372,7 +355,7 @@ func TestRedactionSiteConsumersPinned17270(t *testing.T) {
 			var tree *ConfigTree
 			switch shape {
 			case "quoted":
-				tree = embeddedIngest15209FlatTree(t,
+				tree = parseSetCommands(t,
 					`set event-options policy p1 events ping_test_failed`,
 					`set event-options policy p1 then change-configuration commands `+strconv.Quote(command))
 			case "joined-tail":
@@ -393,7 +376,7 @@ func TestRedactionSiteConsumersPinned17270(t *testing.T) {
 						}},
 					}}}
 				} else {
-					tree = embeddedIngest15209FlatTree(t,
+					tree = parseSetCommands(t,
 						`set event-options policy p1 events ping_test_failed`,
 						`set event-options policy p1 then change-configuration commands `+command)
 				}
@@ -469,9 +452,9 @@ func TestRedactionOverlapSecretBeatsURL17270(t *testing.T) {
 	// flattened Keys path: urlLeafIndices marks every token after the
 	// gated server, secretIndices marks the gated password value at the
 	// SAME index). Hierarchical leaves never overlap. Secret mask wins.
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		"set system services dynamic-dns provider p1 server https://upd.example.com/update password OVERLAP-PROBE-17270",
-	})
+	)
 	out := tree.RedactedClone().FormatSet()
 	if strings.Contains(out, "OVERLAP-PROBE-17270") {
 		t.Fatalf("overlapping secret leaked under URL transform:\n%s", out)
@@ -484,10 +467,10 @@ func TestRedactionOverlapSecretBeatsURL17270(t *testing.T) {
 func TestRedactionCompareFingerprintEquality17270(t *testing.T) {
 	// Kimi #17270: compare must distinguish DIFFERENT credentials and
 	// equate the SAME one — the fingerprint suffixes are load-bearing.
-	secretA := buildRedactTree(t, []string{"set system login user u1 class c password SECRET-A-17270"})
-	secretB := buildRedactTree(t, []string{"set system login user u1 class c password SECRET-B-17270"})
-	urlA := buildRedactTree(t, []string{`set system services dynamic-dns provider p1 server "https://userA:pwA-17270@upd.example.com/update"`})
-	urlB := buildRedactTree(t, []string{`set system services dynamic-dns provider p1 server "https://userB:pwB-17270@upd.example.com/update"`})
+	secretA := parseSetCommands(t, "set system login user u1 class c password SECRET-A-17270")
+	secretB := parseSetCommands(t, "set system login user u1 class c password SECRET-B-17270")
+	urlA := parseSetCommands(t, `set system services dynamic-dns provider p1 server "https://userA:pwA-17270@upd.example.com/update"`)
+	urlB := parseSetCommands(t, `set system services dynamic-dns provider p1 server "https://userB:pwB-17270@upd.example.com/update"`)
 
 	if got := FormatCompareRedacted(secretA, secretA); strings.Contains(got, "SECRET-A-17270") {
 		t.Fatalf("same-secret compare leaked: %s", got)
@@ -517,7 +500,7 @@ func TestRedactionCompareEmbeddedURLFingerprintEquality17270(t *testing.T) {
 		command := "set system services dynamic-dns provider dy url https://user:" + canary + "@dyn.example.com/upd"
 		switch shape {
 		case "quoted":
-			return embeddedIngest15209FlatTree(t,
+			return parseSetCommands(t,
 				`set event-options policy p1 events ping_test_failed`,
 				`set event-options policy p1 then change-configuration commands `+strconv.Quote(command))
 		case "block":

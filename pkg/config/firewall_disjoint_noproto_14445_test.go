@@ -111,7 +111,7 @@ func TestFilterNoProtoDisjointRejected_14445(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("no-protocol disjoint term must be rejected at commit (#14445)")
@@ -200,7 +200,7 @@ func TestFilterNoProtoSinglePredicateAccepted_14445(t *testing.T) {
 			continue
 		}
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("single/no-protocol-satisfiable term must compile cleanly: %v", err)
 			}
@@ -208,7 +208,7 @@ func TestFilterNoProtoSinglePredicateAccepted_14445(t *testing.T) {
 	}
 	// Explicit tcp + port + icmp-type: rejected by the pre-existing #3723
 	// protocol arms (icmp on tcp), not silently accepted.
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t from destination-port 80",
 		"set firewall family inet filter f term t from icmp-type 8",
@@ -289,7 +289,7 @@ func TestFilterIsFragmentDisjointRejected_15258(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("is-fragment + L4 predicate term must be rejected at commit (#15258)")
@@ -338,7 +338,7 @@ func TestFilterIsFragmentAloneAccepted_15258(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := CompileConfig(buildFilterTree(t, tc.cmds...)); err != nil {
+			if _, err := CompileConfig(parseSetCommands(t, tc.cmds...)); err != nil {
 				t.Fatalf("is-fragment control must commit (#15258): %v", err)
 			}
 		})

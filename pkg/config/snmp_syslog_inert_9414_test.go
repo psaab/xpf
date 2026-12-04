@@ -27,7 +27,7 @@ func (s spelling9414) tree(t *testing.T) *ConfigTree {
 		}
 		return tree
 	}
-	return buildTree4303(t, s.flat)
+	return parseSetCommands(t, s.flat...)
 }
 
 // warnings9414 compiles one spelling on the strict AND the tolerant path and

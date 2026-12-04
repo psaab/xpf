@@ -17,29 +17,14 @@ func hostInboundExcept12054Tree(t *testing.T) *ConfigTree {
 	return tree
 }
 
-func hostInboundExcept12054FlatTree(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 func hostInboundExcept12054FlatZoneTree(t *testing.T) *ConfigTree {
-	return hostInboundExcept12054FlatTree(t,
+	return parseSetCommands(t,
 		"set security zones security-zone trust host-inbound-traffic system-services any-service",
 		"set security zones security-zone trust host-inbound-traffic system-services ssh except")
 }
 
 func hostInboundExcept12054InterfaceTree(t *testing.T) *ConfigTree {
-	return hostInboundExcept12054FlatTree(t,
+	return parseSetCommands(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 		"set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services any-service",
@@ -59,14 +44,14 @@ func hostInboundExcept12054ProtocolsHierarchicalTree(t *testing.T, protocols str
 }
 
 func hostInboundExcept12054ProtocolsFlatZoneTree(t *testing.T) *ConfigTree {
-	return hostInboundExcept12054FlatTree(t,
+	return parseSetCommands(t,
 		"set security zones security-zone trust host-inbound-traffic system-services any-service",
 		"set security zones security-zone trust host-inbound-traffic protocols all",
 		"set security zones security-zone trust host-inbound-traffic protocols ospf except")
 }
 
 func hostInboundExcept12054ProtocolsInterfaceTree(t *testing.T) *ConfigTree {
-	return hostInboundExcept12054FlatTree(t,
+	return parseSetCommands(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 		"set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services any-service",

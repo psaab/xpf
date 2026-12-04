@@ -12,27 +12,8 @@ import (
 // (warn-not-strip otherwise), and "slowest"/"mean" carry a
 // non-work-conserving aggregate-cost warning.
 
-func compileEqualFlowPolicyLines(t *testing.T, lines []string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile error: %v", err)
-	}
-	return cfg
-}
-
 func TestEqualFlowTargetPolicyCompileSetSyntax(t *testing.T) {
-	cfg := compileEqualFlowPolicyLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set class-of-service schedulers ef-sched transmit-rate 1g",
 		"set class-of-service schedulers ef-sched transmit-rate exact",
 		"set class-of-service schedulers ef-sched equal-flow-enforcement",
@@ -41,7 +22,7 @@ func TestEqualFlowTargetPolicyCompileSetSyntax(t *testing.T) {
 		"set class-of-service schedulers plain-sched transmit-rate exact",
 		"set class-of-service schedulers plain-sched equal-flow-enforcement",
 		"set system dataplane-type userspace",
-	})
+	)
 	if got := cfg.ClassOfService.Schedulers["ef-sched"].EqualFlowTargetPolicy; got != "mean" {
 		t.Fatalf("ef-sched EqualFlowTargetPolicy = %q, want mean", got)
 	}
@@ -102,12 +83,12 @@ func TestEqualFlowTargetPolicyStrictRejectsUnknownValue(t *testing.T) {
 }
 
 func TestEqualFlowTargetPolicyWarnsWithoutEnforcement(t *testing.T) {
-	cfg := compileEqualFlowPolicyLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set class-of-service schedulers inert-sched transmit-rate 1g",
 		"set class-of-service schedulers inert-sched transmit-rate exact",
 		"set class-of-service schedulers inert-sched equal-flow-target-policy mean",
 		"set system dataplane-type userspace",
-	})
+	)
 	// Warn-not-strip: the value is preserved (harmless no-op at the
 	// dataplane, which gates on equal-flow-enforcement).
 	if got := cfg.ClassOfService.Schedulers["inert-sched"].EqualFlowTargetPolicy; got != "mean" {
@@ -128,13 +109,13 @@ func TestEqualFlowTargetPolicyCostWarning(t *testing.T) {
 	// "mean" and "slowest" with enforcement are non-work-conserving:
 	// the operator must see the aggregate-cost warning at commit.
 	for _, policy := range []string{"mean", "slowest"} {
-		cfg := compileEqualFlowPolicyLines(t, []string{
+		cfg := compileSetStrict(t,
 			"set class-of-service schedulers ef-sched transmit-rate 1g",
 			"set class-of-service schedulers ef-sched transmit-rate exact",
 			"set class-of-service schedulers ef-sched equal-flow-enforcement",
-			"set class-of-service schedulers ef-sched equal-flow-target-policy " + policy,
+			"set class-of-service schedulers ef-sched equal-flow-target-policy "+policy,
 			"set system dataplane-type userspace",
-		})
+		)
 		found := false
 		for _, w := range cfg.Warnings {
 			if strings.Contains(w, "non-work-conserving") {
@@ -163,7 +144,7 @@ func TestEqualFlowTargetPolicyCostWarning(t *testing.T) {
 			"set system dataplane-type userspace",
 		},
 	} {
-		cfg := compileEqualFlowPolicyLines(t, lines)
+		cfg := compileSetStrict(t, lines...)
 		for _, w := range cfg.Warnings {
 			if strings.Contains(w, "non-work-conserving") {
 				t.Fatalf("unexpected cost warning for default/ideal-share config: %v", cfg.Warnings)

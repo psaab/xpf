@@ -22,21 +22,6 @@ import (
 // bare form resolves to the Junos default TTL 64; group and neighbor
 // spelling at group level is inherited by neighbors as before.
 
-func multihopTree16679(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("setpath %q: %v", l, err)
-		}
-	}
-	return tree
-}
-
 func multihopHier16679(t *testing.T, src string) *ConfigTree {
 	t.Helper()
 	tree, perrs := NewParser(src).Parse()
@@ -149,14 +134,14 @@ var multihopFlatRows16679 = []struct {
 func TestBGPMultihopFlatSetSpellings16679(t *testing.T) {
 	for _, row := range multihopFlatRows16679 {
 		t.Run(row.name, func(t *testing.T) {
-			tree := multihopTree16679(t, row.lines...)
+			tree := parseSetCommands(t, row.lines...)
 			if err := SchemaValidate(tree); err != nil {
 				t.Fatalf("SchemaValidate must commit %s: %v", row.name, err)
 			}
 			if got := multihopTTL16679(t, tree); got != row.want {
 				t.Errorf("%s: MultihopTTL = %d, want %d", row.name, got, row.want)
 			}
-			cfg, err := CompileConfig(multihopTree16679(t, row.lines...))
+			cfg, err := CompileConfig(parseSetCommands(t, row.lines...))
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -176,7 +161,7 @@ func TestBGPMultihopFlatSetSpellings16679(t *testing.T) {
 // INSIDE a statement) — recorded as residual #16679, not asserted
 // here beyond the TTL.
 func TestBGPMultihopFlatFusedNeighbourLine16679(t *testing.T) {
-	tree := multihopTree16679(t,
+	tree := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp group G peer-as 65002",
 		"set protocols bgp group G neighbor 10.0.0.1 multihop ttl 3 passive",
@@ -192,7 +177,7 @@ func TestBGPMultihopFlatFusedNeighbourLine16679(t *testing.T) {
 // Routing instance: the shared BGP schema node carries the same
 // spellings (schemaRoutingInstanceProtocols shares by pointer).
 func TestBGPMultihopRoutingInstance16679(t *testing.T) {
-	tree := multihopTree16679(t,
+	tree := parseSetCommands(t,
 		"set routing-instances VR1 instance-type virtual-router",
 		"set routing-instances VR1 protocols bgp local-as 65010",
 		"set routing-instances VR1 protocols bgp group G peer-as 65011",
@@ -283,7 +268,7 @@ func TestBGPMultihopNoNexthopChangeRefused16679(t *testing.T) {
 	}
 	for _, row := range multihopRefusedFlat16679 {
 		t.Run("flat/"+row.name, func(t *testing.T) {
-			assertRefused(t, multihopTree16679(t, row.lines...))
+			assertRefused(t, parseSetCommands(t, row.lines...))
 		})
 	}
 }
@@ -295,7 +280,7 @@ func TestBGPMultihopNoNexthopChangeRefused16679(t *testing.T) {
 func TestBGPMultihopNoNexthopChangeTolerantWarning16679(t *testing.T) {
 	for _, row := range multihopRefusedFlat16679 {
 		t.Run(row.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(multihopTree16679(t, row.lines...))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, row.lines...))
 			if err != nil {
 				t.Fatalf("lenient must boot: %v", err)
 			}
@@ -325,7 +310,7 @@ func TestBGPMultihopNoNexthopChangeTolerantWarning16679(t *testing.T) {
 		})
 	}
 	// Strict compile without SchemaValidate still names the drop.
-	cfg, err := CompileConfig(multihopTree16679(t, multihopRefusedFlat16679[0].lines...))
+	cfg, err := CompileConfig(parseSetCommands(t, multihopRefusedFlat16679[0].lines...))
 	if err != nil {
 		t.Fatalf("strict compile: %v", err)
 	}
@@ -370,7 +355,7 @@ func TestBGPMultihopBadTTLRefused16679(t *testing.T) {
 		{"set protocols bgp local-as 65001", "set protocols bgp group G peer-as 65002", "set protocols bgp group G multihop ttl 256", "set protocols bgp group G neighbor 10.0.0.1"},
 		{"set protocols bgp local-as 65001", "set protocols bgp group G peer-as 65002", "set protocols bgp group G neighbor 10.0.0.1 multihop ttl 0"},
 	} {
-		if err := SchemaValidate(multihopTree16679(t, lines...)); err == nil {
+		if err := SchemaValidate(parseSetCommands(t, lines...)); err == nil {
 			t.Errorf("flat %v must be refused at commit", lines)
 		}
 	}
@@ -381,7 +366,7 @@ func TestBGPMultihopBadTTLRefused16679(t *testing.T) {
 // NAMED "multihop" still compiles as a policy, not as the statement
 // (#15137 fused-cut guard must not treat the bare name as a statement).
 func TestBGPMultihopControls16679(t *testing.T) {
-	tree := multihopTree16679(t,
+	tree := parseSetCommands(t,
 		"set protocols bgp local-as 65001",
 		"set protocols bgp group G peer-as 65002",
 		"set protocols bgp group G neighbor 10.0.0.1",

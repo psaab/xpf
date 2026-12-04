@@ -12,19 +12,6 @@ import (
 // displayed in `show` and enforced nothing. The hierarchical spelling worked,
 // which is why it stayed invisible.
 
-func firewallFlatSet9017(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tr := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		tr.SetPath(p)
-	}
-	return tr
-}
-
 // TestFlatSetFamilyAnyMintsBothFilters9017 is the defect itself.
 func TestFlatSetFamilyAnyMintsBothFilters9017(t *testing.T) {
 	for _, tc := range []struct {
@@ -44,7 +31,7 @@ func TestFlatSetFamilyAnyMintsBothFilters9017(t *testing.T) {
 		{"inett", false, 0, 0},
 	} {
 		t.Run(tc.family, func(t *testing.T) {
-			tr := firewallFlatSet9017(t,
+			tr := parseSetCommands(t,
 				"set firewall family "+tc.family+" filter BLOCK term T1 from protocol tcp",
 				"set firewall family "+tc.family+" filter BLOCK term T1 then discard")
 
@@ -103,7 +90,7 @@ func TestFlatSetFamilyAnyMintsBothFilters9017(t *testing.T) {
 // shape. The hierarchical arm is asserted non-empty first so that a comparison
 // of two empty sets cannot pass.
 func TestFlatSetAndHierarchicalFamilyAnyAgree9017(t *testing.T) {
-	flat := firewallFlatSet9017(t,
+	flat := parseSetCommands(t,
 		"set firewall family any filter BLOCK term T1 from protocol tcp",
 		"set firewall family any filter BLOCK term T1 then discard")
 

@@ -51,7 +51,7 @@ func unitIpipSuppressedUnder(t *testing.T, ifaceStanza []string, ifName string) 
 		"set interfaces "+ifName+" unit 3 tunnel source 10.0.0.5",
 		"set interfaces "+ifName+" unit 3 tunnel destination 10.0.0.6",
 	)
-	cfg, err := CompileConfig(ipipTree(t, lines...))
+	cfg, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		// Emitted, and rejected by #4785. Assert that is WHY, so a compile
 		// failing for an unrelated reason cannot masquerade as "not suppressed".

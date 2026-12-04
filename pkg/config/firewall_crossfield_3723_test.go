@@ -99,7 +99,7 @@ func TestFilterPortOnNonPortProtocolRejected_3723(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("term with a port on non-port protocol %q must be rejected at commit (#3723)", tc.proto)
@@ -131,7 +131,7 @@ func TestFilterTCPFlagsOnNonTCPProtocolRejected_3723(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t,
+			tree := parseSetCommands(t,
 				"set firewall family inet filter f term t from protocol "+tc.proto,
 				"set firewall family inet filter f term t from tcp-flags syn",
 				"set firewall family inet filter f term t then discard",
@@ -177,7 +177,7 @@ func TestFilterICMPOnNonICMPProtocolRejected_3723(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatal("icmp-type/icmp-code on a non-ICMP protocol must be rejected at commit (#3723)")
@@ -195,7 +195,7 @@ func TestFilterICMPOnNonICMPProtocolRejected_3723(t *testing.T) {
 // M03: an icmp-code with NO icmp-type is broader than a Junos config implies
 // (icmp-code 0 is common across types). Mirror the #3506 application reject.
 func TestFilterICMPCodeWithoutTypeRejected_3723(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol icmp",
 		"set firewall family inet filter f term t from icmp-code 0",
 		"set firewall family inet filter f term t then discard",
@@ -309,7 +309,7 @@ func TestFilterCrossFieldSatisfiableAccepted_3723(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("satisfiable term must compile cleanly: %v", err)
 			}
@@ -320,7 +320,7 @@ func TestFilterCrossFieldSatisfiableAccepted_3723(t *testing.T) {
 // The lenient path must record a downgrade WARNING (not just avoid failing) so
 // an operator syncing a legacy config can see the term is inert.
 func TestFilterCrossFieldLenientWarns_3723(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol gre",
 		"set firewall family inet filter f term t from destination-port 80",
 		"set firewall family inet filter f term t then discard",

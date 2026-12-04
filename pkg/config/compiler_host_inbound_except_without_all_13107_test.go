@@ -90,7 +90,7 @@ var strictRejectCases13107 = []struct {
 func TestHostInboundExceptWithoutAllStrictRejects13107(t *testing.T) {
 	for _, tc := range strictRejectCases13107 {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := flat10292(t, append([]string{
+			tree := parseSetCommands(t, append([]string{
 				"set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24",
 				"set security zones security-zone trust interfaces ge-0/0/0.0",
 			}, tc.directives...)...)
@@ -115,7 +115,7 @@ func TestHostInboundExceptWithoutAllStrictRejects13107(t *testing.T) {
 func TestHostInboundExceptWithoutAllLenientWarns13107(t *testing.T) {
 	for _, tc := range strictRejectCases13107 {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := flat10292(t, append([]string{
+			tree := parseSetCommands(t, append([]string{
 				"set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24",
 				"set security zones security-zone trust interfaces ge-0/0/0.0",
 			}, tc.directives...)...)
@@ -193,7 +193,7 @@ func TestHostInboundPhysicalExceptValidatesEveryUnit13107(t *testing.T) {
 		crossScopePhysical12317 + "system-services ssh except",
 		crossScopeUnit12317 + "system-services all",
 	}
-	if _, err := CompileConfig(flat10292(t, directives...)); err == nil || !strings.Contains(err.Error(), ".1") {
+	if _, err := CompileConfig(parseSetCommands(t, directives...)); err == nil || !strings.Contains(err.Error(), ".1") {
 		t.Fatalf("strict compile error = %v, want unit 1's empty effective admission rejected", err)
 	}
 }

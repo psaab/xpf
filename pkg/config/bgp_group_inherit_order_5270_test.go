@@ -51,7 +51,7 @@ func TestBGPGroupNeighborBeforeExportInherits_5270(t *testing.T) {
 		"set protocols bgp group G neighbor 192.0.2.1 peer-as 65002",
 		"set protocols bgp group G export OUT", // export AFTER the neighbor
 	)
-	c := compileSets3870(t, cmds)
+	c := compileSetStrict(t, cmds...)
 	n := findBGPNeighbor5270(t, c, "192.0.2.1")
 	if len(n.Export) != 1 || n.Export[0] != "OUT" {
 		t.Fatalf("neighbor authored before group export did not inherit it: Export=%v, want [OUT] "+
@@ -67,7 +67,7 @@ func TestBGPGroupExportBeforeNeighborInherits_5270(t *testing.T) {
 		"set protocols bgp group G export OUT", // export BEFORE the neighbor
 		"set protocols bgp group G neighbor 192.0.2.1 peer-as 65002",
 	)
-	c := compileSets3870(t, cmds)
+	c := compileSetStrict(t, cmds...)
 	n := findBGPNeighbor5270(t, c, "192.0.2.1")
 	if len(n.Export) != 1 || n.Export[0] != "OUT" {
 		t.Fatalf("correctly-ordered group export not inherited: Export=%v, want [OUT]", n.Export)
@@ -94,8 +94,8 @@ func TestBGPGroupInheritIdenticalBothOrders_5270(t *testing.T) {
 		"set protocols bgp group G export OUT",
 	)
 
-	a := findBGPNeighbor5270(t, compileSets3870(t, attrsFirst), "192.0.2.1")
-	b := findBGPNeighbor5270(t, compileSets3870(t, neighborFirst), "192.0.2.1")
+	a := findBGPNeighbor5270(t, compileSetStrict(t, attrsFirst...), "192.0.2.1")
+	b := findBGPNeighbor5270(t, compileSetStrict(t, neighborFirst...), "192.0.2.1")
 
 	if len(a.Export) != 1 || a.Export[0] != "OUT" || len(b.Export) != 1 || b.Export[0] != "OUT" {
 		t.Fatalf("Export differs by order: attrs-first=%v neighbor-first=%v, want both [OUT]", a.Export, b.Export)
@@ -136,7 +136,7 @@ func TestBGPNeighborOverrideBeatsGroupBothOrders_5270(t *testing.T) {
 		{"neighbor-first", neighborFirst},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n := findBGPNeighbor5270(t, compileSets3870(t, tc.cmds), "192.0.2.1")
+			n := findBGPNeighbor5270(t, compileSetStrict(t, tc.cmds...), "192.0.2.1")
 			if n.HoldTime != 30 {
 				t.Fatalf("per-neighbor hold-time override lost: HoldTime=%d, want 30 (group default was 90)", n.HoldTime)
 			}
@@ -155,7 +155,7 @@ func TestBGPGroupNeighborBeforePeerASInherits_5270(t *testing.T) {
 		"set protocols bgp group G neighbor 192.0.2.1", // neighbor FIRST, no own peer-as
 		"set protocols bgp group G peer-as 65002",      // group peer-as AFTER
 	}
-	n := findBGPNeighbor5270(t, compileSets3870(t, cmds), "192.0.2.1")
+	n := findBGPNeighbor5270(t, compileSetStrict(t, cmds...), "192.0.2.1")
 	if n.PeerAS != 65002 {
 		t.Fatalf("neighbor authored before group peer-as did not inherit it: PeerAS=%d, want 65002", n.PeerAS)
 	}

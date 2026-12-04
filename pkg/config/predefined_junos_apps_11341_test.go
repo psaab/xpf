@@ -80,7 +80,7 @@ func TestPredefinedJunosApplicationSetPoliciesCommit_11341(t *testing.T) {
 				"set security policies from-zone trust to-zone untrust policy p match application "+appSet,
 				"set security policies from-zone trust to-zone untrust policy p then permit",
 			)
-			if _, err := CompileConfig(buildAppMatchTree(t, cmds...)); err != nil {
+			if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 				t.Fatalf("CompileConfig with predefined application-set %q: %v", appSet, err)
 			}
 		})

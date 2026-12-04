@@ -88,7 +88,7 @@ var nonSecretIdentifierRows17806 = []struct {
 func TestIdentifierSubstringNotMasked17806(t *testing.T) {
 	for _, row := range nonSecretIdentifierRows17806 {
 		t.Run(row.name, func(t *testing.T) {
-			tree := buildRedactTree(t, row.lines)
+			tree := parseSetCommands(t, row.lines...)
 			red := tree.RedactedClone()
 			renders := map[string]string{
 				"Format":     red.Format(),
@@ -132,7 +132,7 @@ func TestCredentialUnderSubstringIdentifierStillMasked17806(t *testing.T) {
 		"set system login user password-admin authentication encrypted-password LEAK17806-CRYPT",
 		"set system services web-management api-auth user secret-agent password LEAK17806-API",
 	}
-	out := buildRedactTree(t, lines).RedactedClone().FormatSet()
+	out := parseSetCommands(t, lines...).RedactedClone().FormatSet()
 	for _, leak := range []string{"LEAK17806-CRYPT", "LEAK17806-API"} {
 		if strings.Contains(out, leak) {
 			t.Errorf("credential %q leaked under identifier subtree:\n%s", leak, out)

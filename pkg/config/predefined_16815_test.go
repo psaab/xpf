@@ -157,7 +157,7 @@ func TestPredefined16815_PoliciesCommit(t *testing.T) {
 				"set security policies from-zone trust to-zone untrust policy p match application "+name,
 				"set security policies from-zone trust to-zone untrust policy p then permit",
 			)
-			_, err := CompileConfig(buildAppMatchTree(t, cmds...))
+			_, err := CompileConfig(parseSetCommands(t, cmds...))
 			if name == "junos-ms-rpc-epm" || name == "junos-sun-rpc-nfs" {
 				if err == nil || !strings.Contains(err.Error(), name) {
 					t.Fatalf("omitted name must fail commit naming the token; got %v", err)

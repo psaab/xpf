@@ -5,23 +5,6 @@ import (
 	"testing"
 )
 
-// buildFilterTree compiles a flat-set firewall config the Junos way
-// (ParseSetCommand + tree.SetPath, never NewParser — see CLAUDE.md).
-func buildFilterTree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func firstInetTerm(t *testing.T, cfg *Config, filter string) *FirewallFilterTerm {
 	t.Helper()
 	f := cfg.Firewall.FiltersInet[filter]
@@ -38,7 +21,7 @@ func firstInetTerm(t *testing.T, cfg *Config, filter string) *FirewallFilterTerm
 // in compileFilterFrom and this test goes RED — ICMPTypes is empty (the
 // constraint was dropped) instead of [8].
 func TestFilterICMPTypeNameResolvesV4_3205(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter ping term allow from protocol icmp",
 		"set firewall family inet filter ping term allow from icmp-type echo-request",
 		"set firewall family inet filter ping term allow then accept",
@@ -59,7 +42,7 @@ func TestFilterICMPTypeNameResolvesV4_3205(t *testing.T) {
 
 // #3205: the ICMPv6 table is family-selected — echo-request is 128 on inet6.
 func TestFilterICMPTypeNameResolvesV6_3205(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter ping6 term allow from next-header icmp6",
 		"set firewall family inet6 filter ping6 term allow from icmp-type echo-request",
 		"set firewall family inet6 filter ping6 term allow then accept",
@@ -81,7 +64,7 @@ func TestFilterICMPTypeNameResolvesV6_3205(t *testing.T) {
 // #3205 (agy-070 #07): an unknown icmp-type name is REJECTED at commit with a
 // clear error, not silently compiled to match-all.
 func TestFilterUnknownICMPTypeRejected_3205(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter bad term t from protocol icmp",
 		"set firewall family inet filter bad term t from icmp-type frobnicate",
 		"set firewall family inet filter bad term t then accept",
@@ -107,7 +90,7 @@ func TestFilterUnknownICMPTypeRejected_3205(t *testing.T) {
 // FAIL-ON-REVERT: drop the resolveFilterPortTokens rewrite (keep the raw name)
 // and DestPortsExcept stays ["domain"] instead of ["53"].
 func TestFilterNamedPortExceptResolves_3205(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol udp",
 		"set firewall family inet filter f term t from destination-port-except domain",
 		"set firewall family inet filter f term t then accept",
@@ -128,7 +111,7 @@ func TestFilterNamedPortExceptResolves_3205(t *testing.T) {
 // #3205: a named port in a positive match resolves too, and a numeric port
 // passes through unchanged.
 func TestFilterNamedPortResolves_3205(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t from destination-port ssh",
 		"set firewall family inet filter f term t from source-port 1024-65535",
@@ -150,7 +133,7 @@ func TestFilterNamedPortResolves_3205(t *testing.T) {
 // #3205 (agy-070 #08): an unknown port name is REJECTED at commit, not silently
 // dropped (which makes a *-port-except term fail open).
 func TestFilterUnknownPortRejected_3205(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter bad term t from protocol tcp",
 		"set firewall family inet filter bad term t from destination-port-except notaport",
 		"set firewall family inet filter bad term t then accept",
@@ -180,7 +163,7 @@ func TestFilterUnknownPortRejected_3205(t *testing.T) {
 // and these names misparse as malformed low-high ranges (e.g. kerberos / sec)
 // and are rejected, leaving them on UnknownPorts.
 func TestFilterHyphenatedServiceNameResolves_3397(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t from destination-port kerberos-sec",
 		"set firewall family inet filter f term t from source-port ftp-data",
@@ -204,7 +187,7 @@ func TestFilterHyphenatedServiceNameResolves_3397(t *testing.T) {
 
 // #3397: a hyphenated name also resolves on the *-port-except path.
 func TestFilterHyphenatedServiceNameExceptResolves_3397(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t from destination-port-except tacacs-ds",
 		"set firewall family inet filter f term t then accept",
@@ -225,7 +208,7 @@ func TestFilterHyphenatedServiceNameExceptResolves_3397(t *testing.T) {
 // #3397: a two-token spec that is NOT a catalog name (http-https) still resolves
 // as a low-high range — the whole-spec lookup falls through to the range path.
 func TestFilterServiceNameRangeStillResolves_3397(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t from destination-port http-https",
 		"set firewall family inet filter f term t then accept",
@@ -246,7 +229,7 @@ func TestFilterServiceNameRangeStillResolves_3397(t *testing.T) {
 // #3397: a numeric port still passes through and an unknown name is still
 // rejected — the new whole-spec-first order does not weaken either behavior.
 func TestFilterNumericAndUnknownUnaffected_3397(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t from destination-port 8080",
 		"set firewall family inet filter f term t then accept",
@@ -260,7 +243,7 @@ func TestFilterNumericAndUnknownUnaffected_3397(t *testing.T) {
 		t.Fatalf("numeric destination-port => %v, want [8080]", term.DestinationPorts)
 	}
 
-	bad := buildFilterTree(t,
+	bad := parseSetCommands(t,
 		"set firewall family inet filter b term t from protocol tcp",
 		"set firewall family inet filter b term t from destination-port not-a-service",
 		"set firewall family inet filter b term t then accept",
@@ -273,7 +256,7 @@ func TestFilterNumericAndUnknownUnaffected_3397(t *testing.T) {
 // #3205: an out-of-range numeric icmp-type is rejected (defense against a
 // silently-truncated u8 cast).
 func TestFilterICMPTypeOutOfRangeRejected_3205(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter bad term t from protocol icmp",
 		"set firewall family inet filter bad term t from icmp-type 300",
 		"set firewall family inet filter bad term t then accept",

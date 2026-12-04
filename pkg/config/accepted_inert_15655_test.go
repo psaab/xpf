@@ -106,11 +106,11 @@ func TestUserIdentificationWarnings15655(t *testing.T) {
 func TestJIMSRedaction15655(t *testing.T) {
 	const leak1 = "LEAK-JIMS-CLIENT-SECRET-15655"
 	const leak2 = "LEAK-JIMS-SHARED-SECRET-15655"
-	tree := buildRedactTree(t, []string{
-		"set services user-identification identity-management connection primary authentication client-secret " + leak1,
-		"set services user-identification identity-management connection primary authentication shared-secret " + leak2,
-		"set security user-identification authentication-source jims client-secret " + leak1,
-	})
+	tree := parseSetCommands(t,
+		"set services user-identification identity-management connection primary authentication client-secret "+leak1,
+		"set services user-identification identity-management connection primary authentication shared-secret "+leak2,
+		"set security user-identification authentication-source jims client-secret "+leak1,
+	)
 	out := tree.RedactedClone().Format()
 	if strings.Contains(out, leak1) || strings.Contains(out, leak2) {
 		t.Fatalf("JIMS secret leaked in redacted render:\n%s", out)

@@ -10,12 +10,12 @@ import (
 // not zone name. The commit warning names the exact member and zone so an
 // operator cannot mistake a data NIC for a vrf-mgmt lifeline.
 func TestMgmtControlZoneDataMemberWarnsAtCommit10308(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
 		"set security zones security-zone mgmt interfaces ge-0/0/0.0",
 		"set security zones security-zone control interfaces ge-0/0/1.0",
-	})
+	)
 	for _, tc := range []struct{ zone, member string }{
 		{"mgmt", "ge-0/0/0.0"},
 		{"control", "ge-0/0/1.0"},
@@ -40,7 +40,7 @@ func TestMgmtControlZoneDataMemberWarnsAtCommit10308(t *testing.T) {
 // `mgmt`/`control` zones. The daemon's managementVRFIfaceSet still binds these
 // interface classes to vrf-mgmt; only the data-NIC misuse is warned.
 func TestMgmtControlZoneLifelinesStayQuiet10308(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set interfaces fxp0 unit 0 family inet address 10.0.9.1/24",
 		"set interfaces em0 unit 0 family inet address 10.0.9.2/24",
 		"set interfaces fab0 unit 0 family inet address 10.0.9.3/24",
@@ -49,7 +49,7 @@ func TestMgmtControlZoneLifelinesStayQuiet10308(t *testing.T) {
 		"set security zones security-zone mgmt interfaces fab0.0",
 		"set security zones security-zone control interfaces em0.0",
 		"set security zones security-zone mgmt interfaces lo0.0",
-	})
+	)
 	for _, w := range cfg.Warnings {
 		if strings.Contains(w, "(#10308)") {
 			t.Fatalf("lifeline-only zones must not warn: %q (warnings=%v)", w, cfg.Warnings)

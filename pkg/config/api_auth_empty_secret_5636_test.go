@@ -15,31 +15,13 @@ import (
 // so the compiler must reject it at strict commit (and warn on the lenient
 // load / peer-sync path).
 
-// build5636Tree applies flat `set` commands via ParseSetCommand (the
-// CLAUDE.md-mandated path — strings.Fields cannot tokenize a quoted-empty
-// `""` value, whereas the lexer yields an empty-string value token).
-func build5636Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%v): %v", path, err)
-		}
-	}
-	return tree
-}
-
 // RED-on-revert: an off-loopback HTTP bind whose ONLY api-auth credential is an
 // empty Basic password must be REJECTED at strict commit. On revert of the
 // #5636 fix this goes GREEN-with-nil-error — the empty-password user counts as
 // a valid auth method, the config commits, and the daemon binds the API
 // off-loopback while authenticating `admin:` with no password.
 func TestAPIAuthEmptyBasicPasswordOffLoopbackRejected(t *testing.T) {
-	tree := build5636Tree(t,
+	tree := parseSetCommands(t,
 		"set system services web-management http interface fxp0.0",
 		`set system services web-management api-auth user admin password ""`,
 	)
@@ -57,7 +39,7 @@ func TestAPIAuthEmptyBasicPasswordOffLoopbackRejected(t *testing.T) {
 // An empty Basic password is never a valid credential — reject it even on the
 // safe loopback (default) bind, so it can never become an active credential.
 func TestAPIAuthEmptyBasicPasswordLoopbackRejected(t *testing.T) {
-	tree := build5636Tree(t,
+	tree := parseSetCommands(t,
 		`set system services web-management http`,
 		`set system services web-management api-auth user admin password ""`,
 	)
@@ -72,7 +54,7 @@ func TestAPIAuthEmptyBasicPasswordLoopbackRejected(t *testing.T) {
 
 // An empty api-key is likewise rejected.
 func TestAPIAuthEmptyAPIKeyRejected(t *testing.T) {
-	tree := build5636Tree(t,
+	tree := parseSetCommands(t,
 		"set system services web-management http interface fxp0.0",
 		`set system services web-management api-auth api-key ""`,
 	)
@@ -87,7 +69,7 @@ func TestAPIAuthEmptyAPIKeyRejected(t *testing.T) {
 
 // A compliant Basic password commits when API credentials are served only over HTTPS.
 func TestAPIAuthNonEmptyBasicPasswordHTTPSCommits(t *testing.T) {
-	tree := build5636Tree(t,
+	tree := parseSetCommands(t,
 		"set system services web-management https system-generated-certificate",
 		"set system services web-management https interface fxp0.0",
 		"set system services web-management api-auth expires 2099-01-01",
@@ -102,7 +84,7 @@ func TestAPIAuthNonEmptyBasicPasswordHTTPSCommits(t *testing.T) {
 // strict commit: the empty secret must never survive, even alongside a valid
 // one.
 func TestAPIAuthMixedEmptyAndUsableRejected(t *testing.T) {
-	tree := build5636Tree(t,
+	tree := parseSetCommands(t,
 		"set system services web-management http interface fxp0.0",
 		"set system services web-management api-auth expires 2099-01-01",
 		"set system services web-management api-auth user good password correct-horse-battery",
@@ -121,7 +103,7 @@ func TestAPIAuthMixedEmptyAndUsableRejected(t *testing.T) {
 // so an already-persisted config still boots (#1960). The runtime wiring and
 // middleware independently neutralize the empty credential.
 func TestAPIAuthEmptyBasicPasswordLenientWarns(t *testing.T) {
-	tree := build5636Tree(t,
+	tree := parseSetCommands(t,
 		"set system services web-management http interface fxp0.0",
 		`set system services web-management api-auth user admin password ""`,
 	)

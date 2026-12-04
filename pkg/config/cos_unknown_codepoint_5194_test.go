@@ -50,7 +50,7 @@ func TestCoSUnknownCodePointStrictVsLenient_5194(t *testing.T) {
 				tc.line,
 				"set system dataplane-type userspace",
 			}
-			tree := buildTree4953(t, lines)
+			tree := parseSetCommands(t, lines...)
 
 			// Strict commit: hard reject naming the offending token.
 			if _, err := CompileConfig(tree); err == nil {

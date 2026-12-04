@@ -44,7 +44,7 @@ func TestWireguardCrossUnitDuplicatePubkeyRefused9997(t *testing.T) {
 		"set interfaces wg0 unit 1 tunnel wireguard peer "+wg9997PeerA+" allowed-ips 10.200.1.0/24",
 		"set interfaces wg0 unit 2 tunnel wireguard peer "+wg9997PeerA+" allowed-ips 10.200.2.0/24",
 	)
-	_, err := CompileConfig(buildTree4953(t, lines))
+	_, err := CompileConfig(parseSetCommands(t, lines...))
 	if err == nil {
 		t.Fatal("strict commit must refuse two units sharing one WireGuard peer pubkey " +
 			"(merged emission would silently drop one unit's routing intent)")
@@ -97,7 +97,7 @@ interfaces {
 		lines := append(wg9997Base(),
 			"set interfaces wg0 unit 1 tunnel wireguard peer "+wg9997PeerX+" allowed-ips 10.200.1.0/24",
 		)
-		_, err := CompileConfig(buildTree4953(t, lines))
+		_, err := CompileConfig(parseSetCommands(t, lines...))
 		if err == nil {
 			t.Fatal("a unit re-declaring an inherited peer must still be a commit error")
 		}
@@ -119,7 +119,7 @@ interfaces {
 			"set interfaces wg0 unit 1 tunnel wireguard peer "+wg9997PeerA+" allowed-ips 10.200.1.0/24",
 			"set interfaces wg0 unit 2 tunnel wireguard peer "+wg9997PeerB+" allowed-ips 10.200.2.0/24",
 		)
-		cfg, err := CompileConfig(buildTree4953(t, lines))
+		cfg, err := CompileConfig(parseSetCommands(t, lines...))
 		if err != nil {
 			t.Fatalf("distinct per-unit peers must still compile: %v", err)
 		}
@@ -149,7 +149,7 @@ interfaces {
 			"set interfaces wg1 tunnel wireguard private-key "+wg9997Priv,
 			"set interfaces wg1 tunnel wireguard peer "+wg9997PeerA+" allowed-ips 10.201.0.0/24",
 		)
-		if _, err := CompileConfig(buildTree4953(t, lines)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, lines...)); err != nil {
 			t.Fatalf("the same pubkey on two different interfaces is two separate "+
 				"endpoints with no merge; must still compile: %v", err)
 		}
@@ -166,7 +166,7 @@ func TestWireguardCrossUnitDuplicateLenientWarns9997(t *testing.T) {
 		"set interfaces wg0 unit 1 tunnel wireguard peer "+wg9997PeerA+" allowed-ips 10.200.1.0/24",
 		"set interfaces wg0 unit 2 tunnel wireguard peer "+wg9997PeerA+" allowed-ips 10.200.2.0/24",
 	)
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("CompileConfigLenient must not fail on a persisted cross-unit duplicate: %v", err)

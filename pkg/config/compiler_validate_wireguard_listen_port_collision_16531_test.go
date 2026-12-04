@@ -44,7 +44,7 @@ func TestWireguardListenPortCollision16531(t *testing.T) {
 	linesA := append(wgCollisionLines("wg0", "51820", wgKeyA, wgKeyB, "10.1.0.0/24"),
 		wgCollisionLines("wg1", "51820", wgKeyC, wgKeyD16531, "10.2.0.0/24")...)
 	linesA = append(linesA, "set system dataplane-type userspace")
-	if _, err := CompileConfig(buildTree4953(t, linesA)); !hasWGListenPortCollision(err) {
+	if _, err := CompileConfig(parseSetCommands(t, linesA...)); !hasWGListenPortCollision(err) {
 		t.Fatalf("(a) two default-instance tunnels on 51820 must be rejected (#16531), got %v", err)
 	} else {
 		for _, want := range []string{`"wg0"`, `"wg1"`, "51820"} {
@@ -58,7 +58,7 @@ func TestWireguardListenPortCollision16531(t *testing.T) {
 	linesB := append(wgCollisionLines("wg0", "51820", wgKeyA, wgKeyB, "10.1.0.0/24"),
 		wgCollisionLines("wg1", "51821", wgKeyC, wgKeyD16531, "10.2.0.0/24")...)
 	linesB = append(linesB, "set system dataplane-type userspace")
-	if _, err := CompileConfig(buildTree4953(t, linesB)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, linesB...)); err != nil {
 		t.Fatalf("(b) distinct ports must commit clean, got %v", err)
 	}
 
@@ -70,7 +70,7 @@ func TestWireguardListenPortCollision16531(t *testing.T) {
 		"set interfaces wg1 tunnel routing-instance destination blue",
 		"set routing-instances blue instance-type virtual-router",
 		"set system dataplane-type userspace")
-	if _, err := CompileConfig(buildTree4953(t, linesC)); !hasWGListenPortCollision(err) {
+	if _, err := CompileConfig(parseSetCommands(t, linesC...)); !hasWGListenPortCollision(err) {
 		t.Fatalf("(c) default+VRF on 51820 must be rejected (#16531), got %v", err)
 	} else {
 		for _, want := range []string{`"wg0"`, `"wg1"`, "51820"} {
@@ -90,7 +90,7 @@ func TestWireguardListenPortCollision16531(t *testing.T) {
 		"set routing-instances blue instance-type virtual-router",
 		"set routing-instances red instance-type virtual-router",
 		"set system dataplane-type userspace")
-	if _, err := CompileConfig(buildTree4953(t, linesD)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, linesD...)); err != nil {
 		t.Fatalf("(d) different VRFs on one port must commit clean, got %v", err)
 	}
 
@@ -102,7 +102,7 @@ func TestWireguardListenPortCollision16531(t *testing.T) {
 		"set interfaces wg1 tunnel routing-instance destination blue",
 		"set routing-instances blue instance-type virtual-router",
 		"set system dataplane-type userspace")
-	if _, err := CompileConfig(buildTree4953(t, linesE)); !hasWGListenPortCollision(err) {
+	if _, err := CompileConfig(parseSetCommands(t, linesE...)); !hasWGListenPortCollision(err) {
 		t.Fatalf("(e) same VRF on 51820 must be rejected (#16531), got %v", err)
 	}
 
@@ -116,13 +116,13 @@ func TestWireguardListenPortCollision16531(t *testing.T) {
 		"set routing-instances blue interface wg0",
 		"set routing-instances blue interface wg1",
 		"set system dataplane-type userspace")
-	if _, err := CompileConfig(buildTree4953(t, linesF)); !hasWGListenPortCollision(err) {
+	if _, err := CompileConfig(parseSetCommands(t, linesF...)); !hasWGListenPortCollision(err) {
 		t.Fatalf("(f) same VRF by interface-list membership on 51820 must be rejected (#16531), got %v", err)
 	}
 
 	// (g) Lenient path: the (a) shape WARNS instead of rejecting, so an
 	// already-committed config still boots (#1960 no-brick).
-	cfgG, err := CompileConfigLenient(buildTree4953(t, linesA))
+	cfgG, err := CompileConfigLenient(parseSetCommands(t, linesA...))
 	if err != nil {
 		t.Fatalf("(g) lenient compile must not reject a colliding pair, got %v", err)
 	}
@@ -170,7 +170,7 @@ func TestWireguardListenPortCollision16531(t *testing.T) {
 	// (j) Determinism: the reported owner is the first-sorting endpoint
 	// across repeated runs.
 	for i := range 25 {
-		_, err := CompileConfig(buildTree4953(t, linesA))
+		_, err := CompileConfig(parseSetCommands(t, linesA...))
 		if !hasWGListenPortCollision(err) || !strings.Contains(err.Error(), `"wg0"`) {
 			t.Fatalf("(j) iteration %d: owner report must be stable, got %v", i, err)
 		}

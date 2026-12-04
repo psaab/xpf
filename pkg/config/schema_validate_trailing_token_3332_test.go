@@ -23,27 +23,12 @@ import (
 // SetPath loop (never NewParser — see CLAUDE.md "Testing flat set
 // syntax").
 
-func buildSetTree3332(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestSchema3332_TrailingTokenOnScalarLeaf_Rejected is the RED-on-revert
 // guard: a scalar value leaf carrying a trailing junk token must fail the
 // commit-time schema gate. Reverting the isScalarValueLeaf gate makes the
 // token silently accepted and this test goes RED.
 func TestSchema3332_TrailingTokenOnScalarLeaf_Rejected(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set interfaces ge-0-0-0 description hello bogus",
 	)
 	err := SchemaValidate(tree)
@@ -58,7 +43,7 @@ func TestSchema3332_TrailingTokenOnScalarLeaf_Rejected(t *testing.T) {
 // TestSchema3332_ValidScalarLeaf_Accepted guards against a false-reject of
 // the legitimate single-value spelling.
 func TestSchema3332_ValidScalarLeaf_Accepted(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set interfaces ge-0-0-0 description hello",
 	)
 	if err := SchemaValidate(tree); err != nil {
@@ -70,7 +55,7 @@ func TestSchema3332_ValidScalarLeaf_Accepted(t *testing.T) {
 // multi-value leaf legitimately carries multiple trailing values and must
 // NOT be rejected by the arity gate.
 func TestSchema3332_MultiValueLeaf_Accepted(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set system name-server 8.8.8.8",
 		"set system name-server 9.9.9.9",
 	)
@@ -82,7 +67,7 @@ func TestSchema3332_MultiValueLeaf_Accepted(t *testing.T) {
 	// (ParseSetCommand strips the brackets, SetPath absorbs the tail —
 	// Keys=[name-server 8.8.8.8 9.9.9.9 2001:4860:4860::8888]). The arity
 	// gate must NOT trip on the trailing list values of a multi leaf.
-	tree2 := buildSetTree3332(t,
+	tree2 := parseSetCommands(t,
 		"set system name-server [ 8.8.8.8 9.9.9.9 2001:4860:4860::8888 ]",
 	)
 	if err := SchemaValidate(tree2); err != nil {
@@ -99,7 +84,7 @@ func TestSchema3332_MultiValueLeaf_Accepted(t *testing.T) {
 // `scalar: true`. If someone tags application-set scalar (or drops the
 // children==nil guard), this test goes RED.
 func TestSchema3332_OpaqueContainerBody_Accepted(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set applications application-set my-set application junos-http",
 		"set applications application-set my-set application junos-https",
 	)
@@ -112,7 +97,7 @@ func TestSchema3332_OpaqueContainerBody_Accepted(t *testing.T) {
 // exemption: a container leaf whose trailing tokens are real sub-structure
 // (here the `address <cidr> { ... }` identity arg) must not trip the gate.
 func TestSchema3332_NamedInstanceLeaf_Accepted(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set interfaces ge-0-0-0 unit 0 family inet address 10.0.1.1/24",
 	)
 	if err := SchemaValidate(tree); err != nil {
@@ -129,7 +114,7 @@ func TestSchema3332_NamedInstanceLeaf_Accepted(t *testing.T) {
 // run the STRICT CompileConfig path (the commit / commit-check path).
 
 func TestSchema3332_AddressBookDescriptionTrailing_Rejected(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set security address-book global address h2 description web-server bogus",
 	)
 	_, err := CompileConfig(tree)
@@ -142,7 +127,7 @@ func TestSchema3332_AddressBookDescriptionTrailing_Rejected(t *testing.T) {
 }
 
 func TestSchema3332_AddressBookPrefixTrailing_Rejected(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set security address-book global address h2 1.2.3.4/32 bogus",
 	)
 	_, err := CompileConfig(tree)
@@ -159,7 +144,7 @@ func TestSchema3332_AddressBookPrefixTrailing_Rejected(t *testing.T) {
 // Address struct, which resolveZoneLocalAddressBooks does not copy into the
 // qualified global entry — the gate must walk the zone book too.
 func TestSchema3332_AddressBookZoneLocalTrailing_Rejected(t *testing.T) {
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust address-book address h2 description web-server bogus",
 	)
 	_, err := CompileConfig(tree)
@@ -174,7 +159,7 @@ func TestSchema3332_AddressBookZoneLocalTrailing_Rejected(t *testing.T) {
 func TestSchema3332_AddressBookValidForms_Accepted(t *testing.T) {
 	// Bare prefix, and a quoted multi-word description (one token) — neither
 	// carries a trailing token.
-	tree := buildSetTree3332(t,
+	tree := parseSetCommands(t,
 		"set security address-book global address h2 1.2.3.4/32",
 		"set security address-book global address h3 description \"web server frontend\"",
 	)

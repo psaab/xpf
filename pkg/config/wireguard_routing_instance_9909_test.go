@@ -92,7 +92,7 @@ func TestWireguardTunnelRoutingInstanceBound9909(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildTree4953(t, tc.lines))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if !tc.wantReject {
 				if err != nil {
 					t.Fatalf("supported WireGuard + VRF scope rejected: %v", err)
@@ -187,7 +187,7 @@ func TestWireguardRoutingInstanceMemberBound9909(t *testing.T) {
 				"set routing-instances "+ri+" instance-type "+riType,
 				"set routing-instances "+ri+" interface "+tc.member,
 			)
-			_, err := CompileConfig(buildTree4953(t, lines))
+			_, err := CompileConfig(parseSetCommands(t, lines...))
 			if !tc.wantReject {
 				if err != nil {
 					t.Fatalf("supported WireGuard member + VRF scope rejected: %v", err)
@@ -212,7 +212,7 @@ func TestWireguardRIListMemberBound9909(t *testing.T) {
 	lines := append(wgBase9909(t, "wg0", "51820", wgKeyA, wgKeyB),
 		"set routing-instances blue instance-type virtual-router",
 	)
-	cfg, err := CompileConfig(buildTree4953(t, lines))
+	cfg, err := CompileConfig(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("unscoped control config rejected before runtime RI member injection: %v", err)
 	}
@@ -235,12 +235,12 @@ func TestWireguardConflictingVRFMembersRefused10196(t *testing.T) {
 		"set routing-instances red instance-type virtual-router",
 		"set routing-instances red interface wg0.1",
 	)
-	if _, err := CompileConfig(buildTree4953(t, lines)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil {
 		t.Fatal("strict commit accepted two VRF claims for one shared WireGuard device")
 	} else if !strings.Contains(err.Error(), "blue") || !strings.Contains(err.Error(), "red") {
 		t.Fatalf("conflict reject %q omits one of the two routing instances", err)
 	}
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant conflict load rejected instead of quarantining: %v", err)
 	}
@@ -266,7 +266,7 @@ func TestWireguardRoutingInstanceLenientSkips9909(t *testing.T) {
 		"set interfaces wg9 tunnel wireguard private-key "+wgKeyC,
 		"set interfaces wg9 tunnel wireguard peer "+wgKeyA+" allowed-ips 10.9.0.0/24",
 	)
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("tolerant load must warn+skip, not reject: %v", err)
@@ -304,7 +304,7 @@ func TestWireguardRoutingInstanceMemberLenientSkips9909(t *testing.T) {
 		"set interfaces ge0 unit 0 family inet address 192.0.2.1/24",
 		"set routing-instances blue interface ge0.0",
 	)
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("tolerant load must warn+skip, not reject: %v", err)
@@ -350,7 +350,7 @@ func TestWireguardSharedDeviceLenientQuarantine9909(t *testing.T) {
 		"set interfaces wg0 unit 0 tunnel routing-instance destination blue",
 		"set routing-instances blue instance-type forwarding",
 	)
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant shared-device load rejected: %v", err)
 	}
@@ -380,7 +380,7 @@ func TestWireguardBareMemberLenientNarrowing9909(t *testing.T) {
 		"set routing-instances blue interface gr-0/0/0",
 		"set system dataplane-type userspace",
 	}
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant bare-member load rejected: %v", err)
 	}
@@ -412,7 +412,7 @@ func TestWireguardForwardingMemberLenientQuarantine9909(t *testing.T) {
 		"set routing-instances fwd1 instance-type forwarding",
 		"set routing-instances fwd1 interface wg0",
 	)
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant forwarding-member load rejected: %v", err)
 	}
@@ -443,12 +443,12 @@ func TestWireguardUndeclaredUnitMemberUnaffected9909(t *testing.T) {
 				"set routing-instances blue instance-type virtual-router",
 				"set routing-instances blue interface "+member,
 			)
-			if cfg, err := CompileConfig(buildTree4953(t, lines)); err != nil {
+			if cfg, err := CompileConfig(parseSetCommands(t, lines...)); err != nil {
 				t.Fatalf("undeclared unit member falsely rejected on strict compile: %v", err)
 			} else if len(wgVRF9909Warnings(cfg)) != 0 {
 				t.Fatalf("undeclared unit member drew strict #9909 warnings: %v", wgVRF9909Warnings(cfg))
 			}
-			cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 			if err != nil {
 				t.Fatalf("undeclared unit member tolerant load rejected: %v", err)
 			}
@@ -497,7 +497,7 @@ func TestWireguardBareMemberNarrowingDeduplicatesExplicit9909(t *testing.T) {
 		"set routing-instances blue interface gr-0/0/0.1",
 		"set system dataplane-type userspace",
 	}
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant duplicate-member load rejected: %v", err)
 	}
@@ -531,7 +531,7 @@ func TestWireguardBareMemberVLANUnitZeroNarrowing9909(t *testing.T) {
 		"set routing-instances blue interface gr-0/0/9",
 		"set system dataplane-type userspace",
 	}
-	cfg, err := CompileConfigLenient(buildTree4953(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("tolerant VLAN-member load rejected: %v", err)
 	}
@@ -568,7 +568,7 @@ func TestWireguardBareMemberVLANUnitZeroNarrowing9909(t *testing.T) {
 // wolf on working configs.
 func TestWireguardWithoutRoutingInstanceUnaffected9909(t *testing.T) {
 	t.Run("plain WG", func(t *testing.T) {
-		tree := buildTree4953(t, wgBase9909(t, "wg0", "51820", wgKeyA, wgKeyB))
+		tree := parseSetCommands(t, wgBase9909(t, "wg0", "51820", wgKeyA, wgKeyB)...)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("plain WG tunnel rejected: %v", err)
@@ -586,7 +586,7 @@ func TestWireguardWithoutRoutingInstanceUnaffected9909(t *testing.T) {
 			"set routing-instances dmz-vr instance-type virtual-router",
 			"set system dataplane-type userspace",
 		}
-		tree := buildTree4953(t, lines)
+		tree := parseSetCommands(t, lines...)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("GRE + routing-instance stanza rejected: %v", err)

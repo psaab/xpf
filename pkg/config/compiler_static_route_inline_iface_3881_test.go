@@ -65,9 +65,9 @@ func TestStaticRouteBraceInterfaceModifier_3881(t *testing.T) {
 // modifier (#3872) — pin it alongside the two hierarchical shapes so all three
 // entry paths agree.
 func TestStaticRouteFlatSetInterfaceModifier_3881(t *testing.T) {
-	c := compileSets3870(t, []string{
+	c := compileSetStrict(t,
 		"set routing-options static route 2001:db8::/32 next-hop fe80::1 interface reth0.50",
-	})
+	)
 	r := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "2001:db8::/32")
 	if len(r.NextHops) != 1 {
 		t.Fatalf("NextHops = %d, want 1: %+v", len(r.NextHops), r.NextHops)

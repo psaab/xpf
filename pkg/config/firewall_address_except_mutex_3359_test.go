@@ -31,7 +31,7 @@ import (
 // accepts the ambiguous term instead of erroring.
 
 func TestFilterSourceAddrPositiveAndExceptRejected_3359(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set policy-options prefix-list trusted 10.1.0.0/16",
 		"set firewall family inet filter f term t from source-address 10.0.0.0/8",
 		"set firewall family inet filter f term t from source-prefix-list trusted except",
@@ -61,7 +61,7 @@ func TestFilterSourceAddrPositiveAndExceptRejected_3359(t *testing.T) {
 // A positive PREFIX-LIST (not a literal address) mixed with an except
 // prefix-list in the same direction must also be rejected.
 func TestFilterDestPrefixListPositiveAndExceptRejected_3359(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set policy-options prefix-list servers 192.168.0.0/16",
 		"set policy-options prefix-list mgmt 192.168.1.0/24",
 		"set firewall family inet filter f term t from destination-prefix-list servers",
@@ -84,7 +84,7 @@ func TestFilterDestPrefixListPositiveAndExceptRejected_3359(t *testing.T) {
 
 // inet6 family must be gated identically (the validator walks both families).
 func TestFilterSourceAddrPositiveAndExceptRejectedV6_3359(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set policy-options prefix-list trusted6 2001:db8:1::/48",
 		"set firewall family inet6 filter f6 term t from source-address 2001:db8::/32",
 		"set firewall family inet6 filter f6 term t from source-prefix-list trusted6 except",
@@ -105,7 +105,7 @@ func TestFilterSourceAddrPositiveAndExceptRejectedV6_3359(t *testing.T) {
 // one direction. A positive source + except destination (different directions)
 // is also allowed.
 func TestFilterAddressExceptOnlyOneSideAccepted_3359(t *testing.T) {
-	posOnly := buildFilterTree(t,
+	posOnly := parseSetCommands(t,
 		"set policy-options prefix-list pl 10.2.0.0/16",
 		"set firewall family inet filter pos term t from source-address 10.0.0.0/8",
 		"set firewall family inet filter pos term t from source-prefix-list pl",
@@ -114,7 +114,7 @@ func TestFilterAddressExceptOnlyOneSideAccepted_3359(t *testing.T) {
 	if _, err := CompileConfig(posOnly); err != nil {
 		t.Fatalf("positive source-address + positive prefix-list must compile: %v", err)
 	}
-	exceptOnly := buildFilterTree(t,
+	exceptOnly := parseSetCommands(t,
 		"set policy-options prefix-list trusted 10.1.0.0/16",
 		"set firewall family inet filter exc term t from source-prefix-list trusted except",
 		"set firewall family inet filter exc term t then discard",
@@ -124,7 +124,7 @@ func TestFilterAddressExceptOnlyOneSideAccepted_3359(t *testing.T) {
 	}
 	// Positive source + except destination (different directions) is allowed —
 	// the conflict is per-direction.
-	crossDir := buildFilterTree(t,
+	crossDir := parseSetCommands(t,
 		"set policy-options prefix-list trusted 10.1.0.0/16",
 		"set firewall family inet filter cross term t from source-address 10.0.0.0/8",
 		"set firewall family inet filter cross term t from destination-prefix-list trusted except",

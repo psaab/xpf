@@ -14,11 +14,11 @@ import (
 // Fail-on-revert: restore the direct `result[n.Keys[0]] = value` assignment and
 // this goes RED — name-server collapses to a single scalar (the last value).
 func TestFormatJSONRepeatedLeafArray_5194(t *testing.T) {
-	tree := buildTree4953(t, []string{
+	tree := parseSetCommands(t,
 		"set system name-server 8.8.8.8",
 		"set system name-server 8.8.4.4",
 		"set system name-server 1.1.1.1",
-	})
+	)
 
 	var m map[string]interface{}
 	if err := json.Unmarshal([]byte(tree.FormatJSON()), &m); err != nil {
@@ -44,7 +44,7 @@ func TestFormatJSONRepeatedLeafArray_5194(t *testing.T) {
 	}
 
 	// A SINGLE occurrence must stay scalar (no spurious array promotion).
-	single := buildTree4953(t, []string{"set system host-name onlyone"})
+	single := parseSetCommands(t, "set system host-name onlyone")
 	var m2 map[string]interface{}
 	if err := json.Unmarshal([]byte(single.FormatJSON()), &m2); err != nil {
 		t.Fatalf("FormatJSON produced invalid JSON: %v", err)

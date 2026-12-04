@@ -28,7 +28,7 @@ func compileScopedGlobal4626(t *testing.T, extra ...string) (*Config, error) {
 		"set security policies global policy p match application any",
 		"set security policies global policy p then deny",
 	)
-	return CompileConfig(build3148Tree(t, cmds...))
+	return CompileConfig(parseSetCommands(t, cmds...))
 }
 
 // TestScopedGlobalTwoSetLinesAccumulate proves two SEPARATE `set` lines for the
@@ -164,7 +164,7 @@ func TestScopedGlobalMultiZoneAddressBookGlobalResolution(t *testing.T) {
 			"set security policies global policy p match application any",
 			"set security policies global policy p then deny",
 		)
-		cfg, err := CompileConfigLenient(build3148Tree(t, cmds...))
+		cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("CompileConfigLenient(scope=%q): %v", scope, err)
 		}

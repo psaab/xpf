@@ -114,13 +114,13 @@ func TestZoneLogicalKeysMatchFanDown9821(t *testing.T) {
 // fan-down, one explicitly) are REJECTED naming both zones — the #3072
 // fail-closed the unswapped detector would miss.
 func TestZoneConflictDetectsDeclaredDottedOverlap9821(t *testing.T) {
-	tree := vrfTree9809(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces p description base",
 		"set interfaces p.0 unit 0 family inet address 10.0.0.1/24",
 		"set interfaces p.0 unit 1 family inet address 10.0.1.1/24",
 		"set security zones security-zone aaa interfaces p.0",
 		"set security zones security-zone zzz interfaces p.0.1",
-	})
+	)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatal("strict compile accepted zones aaa+p.0 and zzz+p.0.1 sharing unit p.0.1")

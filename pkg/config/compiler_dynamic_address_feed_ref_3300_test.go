@@ -5,24 +5,6 @@ import (
 	"testing"
 )
 
-// buildTree3300 compiles a set-command list into a ConfigTree for the
-// #3300 dynamic-address feed cross-reference tests. Uses ParseSetCommand
-// + SetPath (never NewParser, which merges newlines into one node).
-func buildTree3300(t *testing.T, setCommands []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range setCommands {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestValidateDynamicAddressFeedReferences covers #3300: a
 // `security dynamic-address address-name <addr> profile feed-name <feed>`
 // binding whose feed-name resolves to no declared feed must be rejected at
@@ -39,7 +21,7 @@ func TestValidateDynamicAddressFeedReferences(t *testing.T) {
 	}
 
 	t.Run("commit rejects typo'd feed-name", func(t *testing.T) {
-		tree := buildTree3300(t, bogusBinding)
+		tree := parseSetCommands(t, bogusBinding...)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatalf("CompileConfig should reject address-name referencing undefined feed %q", "malwrae")
@@ -53,11 +35,11 @@ func TestValidateDynamicAddressFeedReferences(t *testing.T) {
 	})
 
 	t.Run("commit accepts feed entry reference", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name malware",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("correctly-referenced feed-entry should compile, got: %v", err)
 		}
@@ -66,11 +48,11 @@ func TestValidateDynamicAddressFeedReferences(t *testing.T) {
 	t.Run("commit accepts single-feed reference by feed-name", func(t *testing.T) {
 		// Single-feed server (no per-feed entries): the feed is keyed by
 		// its FeedName. A binding may reference that name.
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server threat feed-name solo",
 			"set security dynamic-address address-name bad-actors profile feed-name solo",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("single-feed-name reference should compile, got: %v", err)
 		}
@@ -79,17 +61,17 @@ func TestValidateDynamicAddressFeedReferences(t *testing.T) {
 	t.Run("commit accepts reference to server name when no feed-name set", func(t *testing.T) {
 		// A feed-server with neither per-feed entries nor an explicit
 		// feed-name is keyed by the server name (feeds.Manager fallback).
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name threat",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("server-name fallback reference should compile, got: %v", err)
 		}
 	})
 
 	t.Run("lenient load downgrades typo to warning", func(t *testing.T) {
-		tree := buildTree3300(t, bogusBinding)
+		tree := parseSetCommands(t, bogusBinding...)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("lenient compile should not fail on undefined feed-name, got: %v", err)
@@ -118,10 +100,10 @@ func TestValidateDynamicAddressFeedServerEndpoint(t *testing.T) {
 		// A feed-server that declares a feed-name but no endpoint: it
 		// registers nothing at runtime, so the bound address-name is a
 		// silent match-none — the same #3300 fail-open at the server root.
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name malware",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatalf("CompileConfig should reject feed-server with no url/hostname")
@@ -137,11 +119,11 @@ func TestValidateDynamicAddressFeedServerEndpoint(t *testing.T) {
 		// match-none. `/` is a valid lexer identifier char and passes the
 		// schema (no url-format validation), so this is operator-reachable.
 		for _, slash := range []string{"/", "//", "///"} {
-			tree := buildTree3300(t, []string{
-				"set security dynamic-address feed-server threat url " + slash,
+			tree := parseSetCommands(t,
+				"set security dynamic-address feed-server threat url "+slash,
 				"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 				"set security dynamic-address address-name bad-actors profile feed-name malware",
-			})
+			)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig should reject slash-only url %q (resolves to empty endpoint)", slash)
@@ -157,12 +139,12 @@ func TestValidateDynamicAddressFeedServerEndpoint(t *testing.T) {
 		// url WITHOUT falling back to hostname, so the server is still
 		// skipped despite the hostname. A flat (url=="" && hostname=="")
 		// gate would wrongly accept this.
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url /",
 			"set security dynamic-address feed-server threat hostname feeds.example.com",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name malware",
-		})
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatalf("CompileConfig should reject slash-only url even when hostname is set (url branch wins in resolveBaseURL)")
@@ -173,32 +155,32 @@ func TestValidateDynamicAddressFeedServerEndpoint(t *testing.T) {
 	})
 
 	t.Run("commit accepts feed-server with url", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name malware",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("feed-server with url should compile, got: %v", err)
 		}
 	})
 
 	t.Run("commit accepts feed-server with hostname only", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat hostname feeds.example.com",
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name malware",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("feed-server with hostname should compile, got: %v", err)
 		}
 	})
 
 	t.Run("lenient load downgrades endpoint-less server to warning", func(t *testing.T) {
-		tree := buildTree3300(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat feed-name malware path /malware.txt",
 			"set security dynamic-address address-name bad-actors profile feed-name malware",
-		})
+		)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("lenient compile should not fail on endpoint-less server, got: %v", err)

@@ -45,10 +45,10 @@ func TestJunosHostBadICMPTypePermitCarvesNothing12040(t *testing.T) {
 		"set security policies from-zone untrust to-zone junos-host policy block-ssh match application sshOnly",
 		"set security policies from-zone untrust to-zone junos-host policy block-ssh then deny",
 	)
-	if _, err := CompileConfig(buildJunosHostWarnTree(t, cmds)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, cmds...)); err == nil {
 		t.Fatal("fixture is not a member of the tolerant downgrade: strict CompileConfig accepted an invalid icmp-type")
 	}
-	cfg, err := CompileConfigLenient(buildJunosHostWarnTree(t, cmds))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("the tolerant compile must still accept the fixture (#1960 no-brick): %v", err)
 	}
@@ -104,7 +104,7 @@ func TestJunosHostBadICMPTypeDenyStillProjects12040(t *testing.T) {
 		"set security policies from-zone untrust to-zone junos-host policy block-bad-icmp match application badType",
 		"set security policies from-zone untrust to-zone junos-host policy block-bad-icmp then deny",
 	)
-	cfg, err := CompileConfigLenient(buildJunosHostWarnTree(t, cmds))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("the tolerant compile must still accept the fixture (#1960 no-brick): %v", err)
 	}
@@ -154,7 +154,7 @@ func TestJunosHostGoodICMPTypePermitStillCarves12040(t *testing.T) {
 		"set security policies from-zone untrust to-zone junos-host policy block-ssh match application sshOnly",
 		"set security policies from-zone untrust to-zone junos-host policy block-ssh then deny",
 	)
-	cfg, err := CompileConfigLenient(buildJunosHostWarnTree(t, cmds))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("the tolerant compile must accept the well-formed fixture: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestJunosHostBadICMPTypeSetPermitCarvesNothing12040(t *testing.T) {
 		"set security policies from-zone untrust to-zone junos-host policy block-ssh match application sshOnly",
 		"set security policies from-zone untrust to-zone junos-host policy block-ssh then deny",
 	)
-	cfg, err := CompileConfigLenient(buildJunosHostWarnTree(t, cmds))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("the tolerant compile must still accept the fixture (#1960 no-brick): %v", err)
 	}

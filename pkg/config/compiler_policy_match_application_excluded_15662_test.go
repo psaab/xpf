@@ -59,7 +59,7 @@ func TestApplicationExcludedRejectedStrict15662(t *testing.T) {
 		{
 			name: "zone-pair flat-set standalone",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -67,44 +67,44 @@ func TestApplicationExcludedRejectedStrict15662(t *testing.T) {
 					"set security policies from-zone trust to-zone untrust policy p match application junos-http",
 					"set security policies from-zone trust to-zone untrust policy p match application-excluded",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 		},
 		{
 			name: "zone-pair flat-set collapsed after application",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address any",
 					"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 					"set security policies from-zone trust to-zone untrust policy p match application junos-http application-excluded",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 		},
 		{
 			name: "global flat-set collapsed after application",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security policies global policy g match source-address any",
 					"set security policies global policy g match destination-address any",
 					"set security policies global policy g match application junos-http application-excluded",
 					"set security policies global policy g then permit",
-				})
+				)
 			},
 		},
 		{
 			name: "zone-pair bracketed application list carrying application-excluded",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address any",
 					"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 					"set security policies from-zone trust to-zone untrust policy p match application [ junos-http application-excluded ]",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 		},
 	}
@@ -149,14 +149,14 @@ func TestApplicationExcludedLenientWarnsAndPoisons15662(t *testing.T) {
 		{
 			name: "zone-pair flat-set collapsed after application",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address any",
 					"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 					"set security policies from-zone trust to-zone untrust policy p match application junos-http application-excluded",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 			pol: "p",
 		},
@@ -202,7 +202,7 @@ func TestApplicationExcludedSchemaRecognizesSibling15662(t *testing.T) {
 			"set security policies global policy g then permit",
 		},
 	} {
-		tree := buildValuelessMatchFlatTree(t, cmds)
+		tree := parseSetCommands(t, cmds...)
 		if err := SchemaValidate(tree); err != nil {
 			t.Fatalf("SchemaValidate rejected application-excluded as unknown: %v", err)
 		}

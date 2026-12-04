@@ -43,7 +43,7 @@ var unenforcedFromLeaves = []struct {
 func TestFilterUnenforcedFromLeafRejected_3307(t *testing.T) {
 	for _, tc := range unenforcedFromLeaves {
 		t.Run(tc.leaf, func(t *testing.T) {
-			tree := buildFilterTree(t,
+			tree := parseSetCommands(t,
 				tc.cmd,
 				"set firewall family inet filter f term t then accept",
 			)
@@ -73,7 +73,7 @@ func TestFilterUnenforcedFromLeafRejected_3307(t *testing.T) {
 // hop-limit under inet6 is the IPv6 analogue — the validator walks both
 // families, so an unenforced inet6 `from` leaf is gated identically.
 func TestFilterUnenforcedFromLeafRejectedV6_3307(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t from hop-limit 1",
 		"set firewall family inet6 filter f6 term t then discard",
 	)
@@ -93,7 +93,7 @@ func TestFilterUnenforcedFromLeafRejectedV6_3307(t *testing.T) {
 // exercised in its own term: combined with destination-port it is the
 // #15258 never-match and must reject.)
 func TestFilterEnforcedFromLeavesAccepted_3307(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter ok term t from source-address 10.0.0.0/8",
 		"set firewall family inet filter ok term t from destination-address 192.168.0.0/16",
 		"set firewall family inet filter ok term t from protocol tcp",

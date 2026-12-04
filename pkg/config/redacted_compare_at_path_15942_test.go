@@ -12,11 +12,11 @@ import (
 // "[no changes]". The fix navigates on the unredacted trees and
 // fingerprint-redacts only the matched subtrees.
 func TestFormatCompareRedactedAtPathSecretIdentity15942(t *testing.T) {
-	oldTree := buildRedactTree(t, []string{
+	oldTree := parseSetCommands(t,
 		"set snmp community public authorization read-only",
 		"set snmp community private authorization read-write",
 		"set system host-name fw-a",
-	})
+	)
 	newTree := oldTree.Clone()
 	if err := newTree.SetPath([]string{"snmp", "community", "public", "authorization", "read-write"}); err != nil {
 		t.Fatalf("SetPath: %v", err)
@@ -56,11 +56,11 @@ func TestFormatCompareRedactedAtPathSecretIdentity15942(t *testing.T) {
 // subtree, so a secret-identity path renders its subtree masked where
 // redact-then-navigate rendered "".
 func TestFormatPathRedactedSecretIdentity15942(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		"set snmp community public authorization read-only",
 		`set system archival configuration archive-sites "scp://host/dir" password "ARCHIVE-PW-15942"`,
 		"set system host-name fw-a",
-	})
+	)
 
 	out := tree.FormatPathRedacted([]string{"snmp", "community", "public"})
 	if out == "" {

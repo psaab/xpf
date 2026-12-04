@@ -12,9 +12,9 @@ import (
 // The leaf parses and compiles onto the typed field, and commit emits the
 // accepted-but-unenforced warning.
 func TestAllowDataplaneSleep_ParsesFieldSetAndWarns(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		`set forwarding-options allow-dataplane-sleep`,
-	})
+	)
 
 	if !cfg.ForwardingOptions.AllowDataplaneSleep {
 		t.Fatal("allow-dataplane-sleep did not set ForwardingOptions.AllowDataplaneSleep")
@@ -32,9 +32,9 @@ func TestAllowDataplaneSleep_ParsesFieldSetAndWarns(t *testing.T) {
 
 // Absent leaf: field stays false and no spurious warning is emitted.
 func TestAllowDataplaneSleep_AbsentNoWarn(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		`set forwarding-options family inet6 mode flow-based`,
-	})
+	)
 	if cfg.ForwardingOptions.AllowDataplaneSleep {
 		t.Fatal("AllowDataplaneSleep set without the leaf configured")
 	}

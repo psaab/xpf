@@ -26,16 +26,16 @@ func TestZeroDispositionStaticWarnsAndIsExcluded_11327(t *testing.T) {
 			buildRoute func(t *testing.T, policyLine string) *Config
 		}{
 			{name: "bare route", buildRoute: func(t *testing.T, policyLine string) *Config {
-				return compileSetLinesT(t, []string{
+				return compileSetStrict(t,
 					"set routing-options static route 10.1.0.0/24",
 					policyLine,
-				})
+				)
 			}},
 			{name: "receive action", buildRoute: func(t *testing.T, policyLine string) *Config {
-				return compileSetLinesT(t, []string{
+				return compileSetStrict(t,
 					"set routing-options static route 10.1.0.0/24 receive",
 					policyLine,
-				})
+				)
 			}},
 			{
 				name: "empty qualified next-hop",
@@ -46,10 +46,10 @@ func TestZeroDispositionStaticWarnsAndIsExcluded_11327(t *testing.T) {
 					// compile, constructed directly so the zero-disposition
 					// contract (empty hop is not a forwarding target) is
 					// still pinned where that shape can exist.
-					cfg := compileSetLinesT(t, []string{
+					cfg := compileSetStrict(t,
 						"set routing-options static route 10.1.0.0/24",
 						policyLine,
-					})
+					)
 					route := cfg.RoutingOptions.StaticRoutes[0]
 					route.NextHops = []NextHopEntry{{Address: "", Interface: ""}}
 					cfg.Warnings = append(cfg.Warnings, ValidateConfig(cfg)...)

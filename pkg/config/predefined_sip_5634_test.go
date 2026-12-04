@@ -73,7 +73,7 @@ func TestPredefinedSipPolicyCommits_5634(t *testing.T) {
 		"set security policies from-zone trust to-zone untrust policy p match application junos-sip",
 		"set security policies from-zone trust to-zone untrust policy p then permit",
 	)
-	tree := buildAppMatchTree(t, cmds...)
+	tree := parseSetCommands(t, cmds...)
 	if _, err := CompileConfig(tree); err != nil {
 		t.Fatalf("CompileConfig: predefined junos-sip should commit clean, got %v", err)
 	}

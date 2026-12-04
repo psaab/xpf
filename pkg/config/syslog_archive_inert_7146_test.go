@@ -22,30 +22,13 @@ import (
 //  3. the commit still SUCCEEDS. Rejecting would fail the tolerant load /
 //     peer-sync path on a config an operator already has (#1960).
 
-// buildTree7146 compiles flat `set` lines the only correct way (ParseSetCommand
-// + SetPath); NewParser merges newlines into one node.
-func buildTree7146(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // compile7146 compiles and returns the warnings an operator sees at commit.
 // It reads cfg.Warnings — the surface runTailGates folds ValidateConfig into
 // and the CLI prints — not ValidateConfig's return value, so the test fails
 // if the advisory is emitted somewhere the commit path never shows.
 func compile7146(t *testing.T, cmds []string) (*Config, []string) {
 	t.Helper()
-	cfg, err := CompileConfig(buildTree7146(t, cmds))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("CompileConfig returned an error; the archive block must WARN, never reject (#1960 tolerant-load): %v", err)
 	}

@@ -5,41 +5,22 @@ import (
 	"testing"
 )
 
-func build8939h(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tr := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tr.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	c, err := CompileConfig(tr)
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	return c
-}
-
 // #8939 at `system archival configuration`: a packed run set only the first
 // option, so an archive uploaded on commit but never on a schedule (or the
 // reverse) — and a backup that silently stops happening is discovered when it
 // is needed.
 func TestArchivalConfigurationPackedRun8939(t *testing.T) {
-	split := build8939h(t,
+	split := compileSetStrict(t,
 		"set system archival configuration transfer-on-commit",
 		"set system archival configuration transfer-interval 30")
 	if a := split.System.Archival; a == nil || !a.TransferOnCommit || a.TransferInterval == 0 {
 		t.Fatalf("the SPLIT control did not set both: %+v", a)
 	}
-	packed := build8939h(t, "set system archival configuration transfer-on-commit transfer-interval 30")
+	packed := compileSetStrict(t, "set system archival configuration transfer-on-commit transfer-interval 30")
 	if !reflect.DeepEqual(packed, split) {
 		t.Errorf("packed %+v\nsplit  %+v", packed.System.Archival, split.System.Archival)
 	}
-	only := build8939h(t, "set system archival configuration transfer-on-commit")
+	only := compileSetStrict(t, "set system archival configuration transfer-on-commit")
 	if a := only.System.Archival; !a.TransferOnCommit || a.TransferInterval != 0 {
 		t.Errorf("`transfer-on-commit` alone gave onCommit=%v interval=%d, want true/0",
 			a.TransferOnCommit, a.TransferInterval)
@@ -66,7 +47,7 @@ func TestArchivalConfigurationPackedRun8939(t *testing.T) {
 // malformed input rather than a loss. That row is a census artifact and is
 // recorded as such rather than "fixed".
 func TestRPMProbeTestPackedRun8939(t *testing.T) {
-	split := build8939h(t,
+	split := compileSetStrict(t,
 		"set services rpm probe P test T target address 10.0.0.1",
 		"set services rpm probe P test T probe-type icmp-ping",
 		"set services rpm probe P test T probe-count 5")
@@ -86,7 +67,7 @@ func TestRPMProbeTestPackedRun8939(t *testing.T) {
 		t.Fatalf("the SPLIT control did not set all three: %+v", s)
 	}
 
-	packed := build8939h(t,
+	packed := compileSetStrict(t,
 		"set services rpm probe P test T target address 10.0.0.1 probe-type icmp-ping probe-count 5")
 	if !reflect.DeepEqual(packed, split) {
 		p := find(packed)
@@ -100,14 +81,14 @@ func TestRPMProbeTestPackedRun8939(t *testing.T) {
 		{"set services rpm probe P test T target address 10.0.0.1", "10.0.0.1"},
 		{"set services rpm probe P test T target url http://x/", "http://x/"},
 	} {
-		got := find(build8939h(t, tc.line))
+		got := find(compileSetStrict(t, tc.line))
 		if got == nil || got.Target != tc.want {
 			t.Errorf("%q gave target=%v, want %q", tc.line, got, tc.want)
 		}
 	}
 
 	// NARROWNESS: a target alone must not invent a probe type or count.
-	only := find(build8939h(t, "set services rpm probe P test T target address 10.0.0.1"))
+	only := find(compileSetStrict(t, "set services rpm probe P test T target address 10.0.0.1"))
 	if only.ProbeType != "" || only.ProbeCount != 0 {
 		t.Errorf("a bare target also set type=%q count=%d", only.ProbeType, only.ProbeCount)
 	}

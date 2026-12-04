@@ -17,21 +17,6 @@ import (
 // rejects on both paths bricks an upgrading node carrying a config an older
 // binary accepted; a gate that warns on both paths is not a gate.
 
-func cosRefTree7337(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, ln := range lines {
-		path, err := ParseSetCommand(ln)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", ln, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", ln, err)
-		}
-	}
-	return tree
-}
-
 // cosRef7337Cases is the reference population. Each entry binds ONE dangling
 // reference; the expected fragment names the leaf, so a cell cannot pass by
 // matching a sibling's message — the seven messages are otherwise near-
@@ -54,7 +39,7 @@ var cosRef7337Cases = []struct {
 func TestCoSInterfaceRefsRejectedAtStrictCommit7337(t *testing.T) {
 	for _, tc := range cosRef7337Cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := cosRefTree7337(t,
+			tree := parseSetCommands(t,
 				"set class-of-service forwarding-classes queue 0 BE",
 				"set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/24",
 				tc.set,
@@ -80,7 +65,7 @@ func TestCoSInterfaceRefsRejectedAtStrictCommit7337(t *testing.T) {
 func TestCoSInterfaceRefsOnlyWarnOnTolerantPath7337(t *testing.T) {
 	for _, tc := range cosRef7337Cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := cosRefTree7337(t,
+			tree := parseSetCommands(t,
 				"set class-of-service forwarding-classes queue 0 BE",
 				"set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/24",
 				tc.set,
@@ -104,7 +89,7 @@ func TestCoSInterfaceRefsOnlyWarnOnTolerantPath7337(t *testing.T) {
 // Over-reach control. Without this the rejection cells are satisfied by a gate
 // that refuses every CoS interface binding, dangling or not.
 func TestCoSInterfaceRefsThatResolveStillCommit7337(t *testing.T) {
-	tree := cosRefTree7337(t,
+	tree := parseSetCommands(t,
 		"set class-of-service forwarding-classes queue 0 BE",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/24",
 		"set class-of-service classifiers dscp real-cl forwarding-class BE loss-priority low code-points 000000",
@@ -127,7 +112,7 @@ func TestCoSInterfaceRefsThatResolveStillCommit7337(t *testing.T) {
 // gate checks Level explicitly. Without this cell, dropping the Level check
 // reds nothing.
 func TestCoSInterfaceLevelRefIsCheckedToo7337(t *testing.T) {
-	tree := cosRefTree7337(t,
+	tree := parseSetCommands(t,
 		"set class-of-service forwarding-classes queue 0 BE",
 		"set class-of-service interfaces ge-0/0/9 scheduler-map NOPE",
 	)

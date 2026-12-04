@@ -33,7 +33,7 @@ func TestWireGuardListenPorts_5582(t *testing.T) {
 		"set interfaces gr-0/0/0 unit 0 tunnel destination 172.16.60.9",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -59,7 +59,7 @@ func TestWireGuardListenPorts_5582_None(t *testing.T) {
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)

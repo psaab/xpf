@@ -79,13 +79,7 @@ func TestValidateStateFilePath_10769(t *testing.T) {
 func TestStateFileTypedLeafGate_10769(t *testing.T) {
 	build := func(t *testing.T, value string) *ConfigTree {
 		t.Helper()
-		tree := &ConfigTree{}
-		path, err := ParseSetCommand("set system dataplane state-file " + value)
-		if err != nil {
-			t.Fatalf("ParseSetCommand: %v", err)
-		}
-		tree.SetPath(path)
-		return tree
+		return parseSetCommands(t, "set system dataplane state-file "+value)
 	}
 
 	t.Run("valid path commits and compiles", func(t *testing.T) {
@@ -118,18 +112,10 @@ func TestStateFileTypedLeafGate_10769(t *testing.T) {
 func TestHelperStateFileSocketEqualityStrict_10769(t *testing.T) {
 	build := func(t *testing.T, socket, state string) *ConfigTree {
 		t.Helper()
-		tree := &ConfigTree{}
-		for _, line := range []string{
-			"set system dataplane control-socket " + socket,
-			"set system dataplane state-file " + state,
-		} {
-			path, err := ParseSetCommand(line)
-			if err != nil {
-				t.Fatalf("ParseSetCommand: %v", err)
-			}
-			tree.SetPath(path)
-		}
-		return tree
+		return parseSetCommands(t,
+			"set system dataplane control-socket "+socket,
+			"set system dataplane state-file "+state,
+		)
 	}
 
 	t.Run("equal paths rejected", func(t *testing.T) {

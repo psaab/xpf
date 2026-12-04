@@ -11,10 +11,10 @@ import (
 // `[edit …]` header — reprinting the secret identity the scope passed
 // through. Those components are masked at their flattened position.
 func TestRedactedDescendantScopeMasksAncestor15973(t *testing.T) {
-	oldTree := buildRedactTree(t, []string{
+	oldTree := parseSetCommands(t,
 		"set snmp community public authorization read-only",
 		"set system host-name fw-a",
-	})
+	)
 	newTree := oldTree.Clone()
 	if err := newTree.SetPath([]string{"snmp", "community", "public", "authorization", "read-write"}); err != nil {
 		t.Fatalf("SetPath: %v", err)

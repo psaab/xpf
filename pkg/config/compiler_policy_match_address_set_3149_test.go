@@ -118,7 +118,7 @@ func TestPolicyMatchDanglingAddressSetMemberRejectedAtCommit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig: expected reject for dangling address-set member, got nil")
@@ -166,7 +166,7 @@ func TestPolicyMatchEmptyAddressSetRejectedAtCommit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig: expected reject for empty address-set, got nil")
@@ -186,7 +186,7 @@ func TestPolicyMatchEmptyAddressSetRejectedAtCommit(t *testing.T) {
 // fail-CLOSED: the config can never reach the dataplane to invert. This test
 // pins that an empty excluded set is rejected, not silently accepted.
 func TestPolicyMatchEmptyExcludedAddressSetFailClosed(t *testing.T) {
-	tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...),
+	tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...),
 		"set security address-book global address-set EMPTY description x",
 		"set security policies from-zone trust to-zone untrust policy p match source-address EMPTY",
 		"set security policies from-zone trust to-zone untrust policy p match source-address-excluded",
@@ -265,7 +265,7 @@ func TestPolicyMatchResolvableAddressSetCommits(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...), tc.cmds...)...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("CompileConfig: expected clean commit for resolvable address, got %v", err)
 			}
@@ -277,7 +277,7 @@ func TestPolicyMatchResolvableAddressSetCommits(t *testing.T) {
 // peer-sync path downgrades the reject to a warning so an already-persisted or
 // peer-synced config still boots (#1960).
 func TestPolicyMatchDanglingAddressSetLenientWarns(t *testing.T) {
-	tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...),
+	tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...),
 		"set security address-book global address-set BAD address MISSING",
 		"set security policies from-zone trust to-zone untrust policy p match source-address BAD",
 		"set security policies from-zone trust to-zone untrust policy p match destination-address any",

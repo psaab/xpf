@@ -22,11 +22,11 @@ import (
 // dropping the #4288 gate makes CompileConfig return nil (the inert auth config
 // is silently accepted — the false-security posture).
 func TestVRRPAuthenticationTypeRejectedFlatSet(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 authentication-type md5",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 authentication-key secret123",
-	})
+	)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatal("CompileConfig: expected rejection of VRRP authentication, got nil")
@@ -104,11 +104,11 @@ func TestVRRPAuthenticationLenientWarns(t *testing.T) {
 // validateVRRPAuthenticationAST lenient prune (compiler_interfaces.go): reverting
 // it to warn-but-keep re-adds the group to unit.VRRPGroups and makes this RED.
 func TestVRRPAuthenticationLenientDropsGroup_FlatSet(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 authentication-type md5",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 authentication-key secret123",
-	})
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: auth vrrp-group must not brick the load, got: %v", err)
@@ -164,10 +164,10 @@ func TestVRRPAuthenticationLenientKeepsBaseAddress(t *testing.T) {
 // authentication-key WITHOUT authentication-type is also rejected — either
 // statement is the misleading dead-security config.
 func TestVRRPAuthenticationKeyOnlyRejected(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 authentication-key onlykey",
-	})
+	)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatal("CompileConfig: expected rejection of VRRP authentication-key, got nil")
@@ -180,11 +180,11 @@ func TestVRRPAuthenticationKeyOnlyRejected(t *testing.T) {
 // A normal vrrp-group WITHOUT authentication commits cleanly — the gate must
 // not over-reject legitimate VRRP configs.
 func TestVRRPNoAuthenticationCommits(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 priority 200",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 preempt",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: a vrrp-group without authentication must commit cleanly, got: %v", err)
@@ -235,10 +235,10 @@ func TestVRRPAuthenticationRejectDoesNotLeakSecret_KeysPacked(t *testing.T) {
 }
 
 func TestVRRPAuthenticationRejectDoesNotLeakSecret_FlatSet(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
-		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 authentication-key " + vrrpAuthSecret,
-	})
+		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 authentication-key "+vrrpAuthSecret,
+	)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatal("expected rejection of flat-set VRRP authentication-key, got nil")

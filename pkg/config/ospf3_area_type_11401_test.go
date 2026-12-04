@@ -74,14 +74,7 @@ func TestOSPFv3AreaTypeSetSyntax11401(t *testing.T) {
 		"set protocols ospf3 area 0.0.0.3 interface tunnel0",
 		"set protocols ospf3 area 0.0.0.3 area-type stub no-summaries",
 	}
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		tree.SetPath(path)
-	}
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)

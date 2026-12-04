@@ -33,7 +33,9 @@ func fromListTree12680(t *testing.T, grouped bool, fromZone string) *ConfigTree 
 			if err != nil {
 				t.Fatalf("ParseSetCommand(%q): %v", command, err)
 			}
-			tree.SetPath(path)
+			if err := tree.SetPath(path); err != nil {
+				t.Fatalf("SetPath(%q): %v", command, err)
+			}
 		}
 	}
 	return tree
@@ -142,7 +144,9 @@ func TestThreeSeparateFromZonePairsRemainValid12680(t *testing.T) {
 					if err != nil {
 						t.Fatalf("ParseSetCommand(%q): %v", command, err)
 					}
-					tree.SetPath(path)
+					if err := tree.SetPath(path); err != nil {
+						t.Fatalf("SetPath(%q): %v", command, err)
+					}
 				}
 			}
 			cfg, err := CompileConfig(tree)

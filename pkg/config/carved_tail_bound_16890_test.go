@@ -108,7 +108,7 @@ func carvedComposedTailBoundaryTree16890(t *testing.T, totalSequences int) *Conf
 	for i := 0; i < second; i++ {
 		sets = append(sets, fmt.Sprintf("set policy-options policy-statement B term t from prefix-list b%d", i))
 	}
-	return treeFromSets(t, sets)
+	return parseSetCommands(t, sets...)
 }
 
 func carvedTailBoundaryTree16890(t *testing.T, termSequences int, nextPolicy, explicitDefault bool) *ConfigTree {
@@ -132,5 +132,5 @@ func carvedTailBoundaryTree16890(t *testing.T, termSequences int, nextPolicy, ex
 	if explicitDefault {
 		sets = append(sets, "set policy-options policy-statement BIG then accept")
 	}
-	return treeFromSets(t, sets)
+	return parseSetCommands(t, sets...)
 }

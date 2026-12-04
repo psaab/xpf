@@ -33,7 +33,7 @@ var aaaSecretCells15019 = []struct {
 func TestAAASecretsRedactedOnDisplay15019(t *testing.T) {
 	for _, tc := range aaaSecretCells15019 {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := aaaTree10831(t, tc.command)
+			tree := parseSetCommands(t, tc.command)
 			if !strings.Contains(tree.FormatSet(), aaaSecret15019) {
 				t.Fatalf("premise broken: cleartext render lost the planted secret:\n%s", tree.FormatSet())
 			}
@@ -67,7 +67,7 @@ func TestAAASecretsRedactedOnDisplay15019(t *testing.T) {
 func TestAAASecretPlaceholderIngestRejected15019(t *testing.T) {
 	for _, tc := range aaaSecretCells15019 {
 		t.Run(tc.name, func(t *testing.T) {
-			redacted := aaaTree10831(t, tc.command).RedactedClone()
+			redacted := parseSetCommands(t, tc.command).RedactedClone()
 			if !strings.Contains(redacted.FormatSet(), SecretDataPlaceholder) {
 				t.Fatalf("premise broken: redacted export carries no placeholder:\n%s", redacted.FormatSet())
 			}
@@ -110,7 +110,7 @@ func TestAAASecretsRedactedHierarchical15019(t *testing.T) {
 // the AAA / api-auth contexts is not a known credential and stays visible,
 // mirroring the context gates for `password` and `key`.
 func TestSecretRedactionStaysScoped15019(t *testing.T) {
-	tree := aaaTree10831(t, "set system login user bob secret visible-token-15019")
+	tree := parseSetCommands(t, "set system login user bob secret visible-token-15019")
 	out := tree.RedactedClone().FormatSet()
 	if !strings.Contains(out, "visible-token-15019") {
 		t.Errorf("non-AAA `secret` was over-masked:\n%s", out)
@@ -126,7 +126,7 @@ func TestSystemAccountingRejectedAtStrictCompile15019(t *testing.T) {
 		"set system accounting order radius",
 	}
 	for _, command := range cases {
-		tree := aaaTree10831(t, command)
+		tree := parseSetCommands(t, command)
 		for _, check := range []struct {
 			name string
 			run  func() error
@@ -142,7 +142,7 @@ func TestSystemAccountingRejectedAtStrictCompile15019(t *testing.T) {
 }
 
 func TestSystemAccountingWarnsOnLenientCompile15019(t *testing.T) {
-	tree := aaaTree10831(t,
+	tree := parseSetCommands(t,
 		"set system accounting destination radius server 192.0.2.10 secret "+aaaSecret15019)
 	for _, compile := range []struct {
 		name string
@@ -172,7 +172,7 @@ func TestSystemAccountingWarnsOnLenientCompile15019(t *testing.T) {
 }
 
 func TestSystemAccountingInAppliedGroupRejected15019(t *testing.T) {
-	tree := aaaTree10831(t,
+	tree := parseSetCommands(t,
 		"set groups aaa system accounting destination radius server 192.0.2.30 secret "+aaaSecret15019,
 		"set apply-groups aaa")
 	assertAAARefused10831(t, func() error { _, err := CompileConfig(tree); return err }(), "accounting")

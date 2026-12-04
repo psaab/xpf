@@ -258,7 +258,7 @@ func TestTolerantPathDropsQuotedEmptyNodeIdentity_10002(t *testing.T) {
 		{
 			"flat set",
 			func(t *testing.T) *ConfigTree {
-				return build5636Tree(t,
+				return parseSetCommands(t,
 					"set chassis cluster no-private-rg-election",
 					"set chassis cluster redundancy-group 1 node 0 priority 200",
 					`set chassis cluster redundancy-group 1 node "" priority 7`,
@@ -304,7 +304,7 @@ func TestStrictPathRejectsQuotedEmptyNodeIdentity_10002(t *testing.T) {
 		{
 			"flat set",
 			func(t *testing.T) *ConfigTree {
-				return build5636Tree(t,
+				return parseSetCommands(t,
 					"set chassis cluster authentication-key test-cluster-psk-6611",
 					"set chassis cluster no-private-rg-election",
 					"set chassis cluster redundancy-group 1 node 0 priority 200",

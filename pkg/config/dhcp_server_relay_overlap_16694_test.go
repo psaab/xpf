@@ -21,21 +21,6 @@ import (
 // cells go green too; skip the wildcard expansion and the ge-*
 // cells go green.
 
-func overlapTree16694(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range lines {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 var overlapIfaces16694 = []string{
 	"set interfaces ge-0/0/1 vlan-tagging",
 	"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
@@ -179,7 +164,7 @@ func TestDHCPServerRelayOverlapRefusedAtCommit16694(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(overlapTree16694(t, tc.lines...))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("SURVIVOR BROKE: want commit, got %v", err)
@@ -203,22 +188,22 @@ func TestDHCPServerRelayOverlapNoInterfacesStanza16694(t *testing.T) {
 	// identically, so the exact both-row is refused; the gate must
 	// not invent devices for distinct refs.
 	lines := join16694(overlapServer16694("dhcp-local-server", "g1", "ge-0-0-1"), overlapRelay16694("r1", "ge-0-0-1"))
-	if _, err := CompileConfig(overlapTree16694(t, lines...)); err == nil || !strings.Contains(err.Error(), "ge-0-0-1") {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil || !strings.Contains(err.Error(), "ge-0-0-1") {
 		t.Fatalf("both-row without interfaces stanza: want refusal naming ge-0-0-1, got %v", err)
 	}
 	disjoint := join16694(overlapServer16694("dhcp-local-server", "g1", "ge-0-0-1"), overlapRelay16694("r1", "ge-0-0-9"))
-	if _, err := CompileConfig(overlapTree16694(t, disjoint...)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, disjoint...)); err != nil {
 		t.Fatalf("disjoint refs without interfaces stanza must commit, got %v", err)
 	}
 }
 
 func TestDHCPServerRelayOverlapLenientWarns16694(t *testing.T) {
 	lines := join16694(overlapIfaces16694, overlapServer16694("dhcp-local-server", "g1", "reth1.0"), overlapRelay16694("r1", "ge-0/0/2.0"))
-	if _, err := CompileConfig(overlapTree16694(t, lines...)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil {
 		t.Fatal("CompileConfig: want overlap refused, got clean compile")
 	}
 	const warn = "DHCP server/relay interface overlap (downgraded to warning on tolerant path)"
-	cfg, err := CompileConfigLenient(overlapTree16694(t, lines...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: want warning not error: %v", err)
 	}
@@ -228,7 +213,7 @@ func TestDHCPServerRelayOverlapLenientWarns16694(t *testing.T) {
 	if len(cfg.System.DHCPServer.DHCPLocalServer.Groups) != 1 || len(cfg.ForwardingOptions.DHCPRelay.Groups) != 1 {
 		t.Fatalf("lenient must keep both groups, got server=%v relay=%v", cfg.System.DHCPServer.DHCPLocalServer.Groups, cfg.ForwardingOptions.DHCPRelay.Groups)
 	}
-	cfgN, err := CompileConfigForNodeLenient(overlapTree16694(t, lines...), 0)
+	cfgN, err := CompileConfigForNodeLenient(parseSetCommands(t, lines...), 0)
 	if err != nil {
 		t.Fatalf("CompileConfigForNodeLenient: %v", err)
 	}
@@ -241,7 +226,7 @@ func TestDHCPServerRelayOverlapLenientWarns16694(t *testing.T) {
 	}
 	// Control: disjoint config warns about nothing overlap-related.
 	okLines := join16694(overlapIfaces16694, overlapServer16694("dhcp-local-server", "g1", "ge-0/0/1.0"), overlapRelay16694("r1", "ge-0/0/3.0"))
-	cfgOK, err := CompileConfigLenient(overlapTree16694(t, okLines...))
+	cfgOK, err := CompileConfigLenient(parseSetCommands(t, okLines...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient(disjoint): %v", err)
 	}

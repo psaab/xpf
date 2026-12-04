@@ -19,26 +19,11 @@ import (
 
 // buildTree assembles a ConfigTree from flat `set ...` commands using the
 // dual-AST flat-set path (ParseSetCommand + SetPath).
-func buildLogProfileTree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestLogProfile_FlatSet_Compiles verifies the profile object compiles to
 // typed state from flat-set syntax, including the default-profile flag.
 // Pre-fix this FAILS: the stanza is dropped, Profiles is nil.
 func TestLogProfile_FlatSet_Compiles(t *testing.T) {
-	tree := buildLogProfileTree(t,
+	tree := parseSetCommands(t,
 		"set security log stream syslog-container host 192.168.99.3",
 		"set security log stream syslog-container category all",
 		"set security log profile default-syslog stream-name syslog-container",
@@ -112,7 +97,7 @@ func TestLogProfile_Hierarchical_Compiles(t *testing.T) {
 // stream that is not configured is rejected at commit. Pre-fix this
 // FAILS: the profile is dropped so no error is raised.
 func TestLogProfile_DanglingStream_Rejected(t *testing.T) {
-	tree := buildLogProfileTree(t,
+	tree := parseSetCommands(t,
 		"set security log stream real-stream host 192.168.99.3",
 		"set security log profile p1 stream-name does-not-exist",
 	)
@@ -128,7 +113,7 @@ func TestLogProfile_DanglingStream_Rejected(t *testing.T) {
 // TestLogProfile_ValidStream_Accepted verifies a profile naming a defined
 // stream compiles without error.
 func TestLogProfile_ValidStream_Accepted(t *testing.T) {
-	tree := buildLogProfileTree(t,
+	tree := parseSetCommands(t,
 		"set security log stream real-stream host 192.168.99.3",
 		"set security log profile p1 stream-name real-stream",
 	)
@@ -145,7 +130,7 @@ func TestLogProfile_ValidStream_Accepted(t *testing.T) {
 // default-profile flag (no stream-name) is accepted — there is nothing to
 // dangle, and Junos permits a profile relying on global routing.
 func TestLogProfile_NoStreamName_Accepted(t *testing.T) {
-	tree := buildLogProfileTree(t,
+	tree := parseSetCommands(t,
 		"set security log profile p1 default-profile",
 	)
 	cfg, err := CompileConfig(tree)
@@ -162,7 +147,7 @@ func TestLogProfile_NoStreamName_Accepted(t *testing.T) {
 // peer-sync path downgrades the dangling reference to a warning rather
 // than failing the compile (the #1960 fail-closed-on-load doctrine).
 func TestLogProfile_DanglingStream_LenientWarns(t *testing.T) {
-	tree := buildLogProfileTree(t,
+	tree := parseSetCommands(t,
 		"set security log stream real-stream host 192.168.99.3",
 		"set security log profile p1 stream-name does-not-exist",
 	)

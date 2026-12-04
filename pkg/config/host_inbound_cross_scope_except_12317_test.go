@@ -20,7 +20,7 @@ func compileCrossScopeExcept12317(t *testing.T, lenient bool, directives ...stri
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 	}
 	lines = append(lines, directives...)
-	tree := flat10292(t, lines...)
+	tree := parseSetCommands(t, lines...)
 	var cfg *Config
 	var err error
 	if lenient {

@@ -87,11 +87,11 @@ func TestVRRPJunosTrackHier15046(t *testing.T) {
 }
 
 func TestVRRPJunosTrackFlatSet15046(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 virtual-address 10.0.61.3/24",
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 priority 200",
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 track interface reth1 priority-cost 150",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -162,10 +162,10 @@ func TestVRRPNoPreempt15046(t *testing.T) {
 		}
 	})
 	t.Run("flat-set", func(t *testing.T) {
-		tree := replaySetLines(t, []string{
+		tree := parseSetCommands(t,
 			"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 virtual-address 10.0.61.3/24",
 			"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 no-preempt",
-		})
+		)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("CompileConfig: %v", err)
@@ -243,10 +243,10 @@ func TestVRRPUnknownChild15046(t *testing.T) {
 		})
 	}
 	t.Run("flat-set", func(t *testing.T) {
-		tree := replaySetLines(t, []string{
+		tree := parseSetCommands(t,
 			"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 virtual-address 10.0.61.3/24",
 			"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 zzbogus 1",
-		})
+		)
 		if _, err := CompileConfig(tree); err == nil {
 			t.Fatal("strict flat-set must reject zzbogus")
 		} else if !strings.Contains(err.Error(), "zzbogus") ||
@@ -371,7 +371,7 @@ func TestVRRPJunosTrackFormatSetRoundTrip15046(t *testing.T) {
 			lines = append(lines, line)
 		}
 	}
-	flatTree := replaySetLines(t, lines)
+	flatTree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(flatTree)
 	if err != nil {
 		t.Fatalf("CompileConfig(replayed): %v\nset text:\n%s", err, setText)

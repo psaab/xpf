@@ -20,25 +20,6 @@ import (
 // pin that an INTENTIONAL wildcard (explicit `any`) is NOT flagged (the
 // empty-vs-dropped distinction).
 
-func lenientCompilePolicy5575(t *testing.T, cmds []string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	cfg, err := CompileConfigLenient(tree)
-	if err != nil {
-		t.Fatalf("CompileConfigLenient must not fail on a tolerated policy: %v", err)
-	}
-	return cfg
-}
-
 // firstPolicy5575 returns the single compiled policy (zone-pair or global) so a
 // subtest can assert its LenientContentDropped flag without threading scope.
 func firstPolicy5575(t *testing.T, cfg *Config) *Policy {
@@ -142,7 +123,7 @@ func TestLenientContentDroppedFlagsWidenedPolicies5575(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := lenientCompilePolicy5575(t, tc.cmds)
+			cfg := compileSetLenient(t, tc.cmds...)
 			pol := firstPolicy5575(t, cfg)
 			if pol.LenientContentDropped != tc.want {
 				t.Fatalf("policy %q LenientContentDropped = %v, want %v", pol.Name, pol.LenientContentDropped, tc.want)
@@ -156,18 +137,18 @@ func TestLenientContentDroppedFlagsWidenedPolicies5575(t *testing.T) {
 // mistaken for an unsupported match leaf (it is legitimate under global).
 func TestLenientContentDroppedGlobalPolicy5575(t *testing.T) {
 	t.Run("global missing application flagged", func(t *testing.T) {
-		cfg := lenientCompilePolicy5575(t, []string{
+		cfg := compileSetLenient(t,
 			"set security policies global policy g match source-address any",
 			"set security policies global policy g match destination-address any",
 			"set security policies global policy g then permit",
-		})
+		)
 		pol := firstPolicy5575(t, cfg)
 		if !pol.LenientContentDropped {
 			t.Fatalf("global policy missing application must be flagged; LenientContentDropped=false")
 		}
 	})
 	t.Run("global with from-zone/to-zone scope not flagged", func(t *testing.T) {
-		cfg := lenientCompilePolicy5575(t, []string{
+		cfg := compileSetLenient(t,
 			"set security zones security-zone trust",
 			"set security zones security-zone untrust",
 			"set security policies global policy g match source-address any",
@@ -176,7 +157,7 @@ func TestLenientContentDroppedGlobalPolicy5575(t *testing.T) {
 			"set security policies global policy g match from-zone trust",
 			"set security policies global policy g match to-zone untrust",
 			"set security policies global policy g then permit",
-		})
+		)
 		pol := firstPolicy5575(t, cfg)
 		if pol.LenientContentDropped {
 			t.Fatalf("a global policy with a legitimate from-zone/to-zone scope must NOT be flagged as content-dropped")

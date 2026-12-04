@@ -24,25 +24,6 @@ func hasFamilyMismatch(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "different address families")
 }
 
-// treeFromSet builds a ConfigTree from flat-set commands via the
-// ParseSetCommand + SetPath loop (the dual-AST gotcha: NEVER NewParser
-// for newline-separated set lines). Used by the lenient-path case, which
-// needs CompileConfigLenient rather than compileSet's strict CompileConfig.
-func treeFromSet(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%v): %v", path, err)
-		}
-	}
-	return tree
-}
-
 // TestTunnelOuterFamilyGate exercises the #5162 cross-field outer-family
 // gate directly: a mixed-family GRE outer pair (both orders, interface-
 // and unit-level) is rejected on the strict path and downgraded to a
@@ -171,10 +152,10 @@ func TestGRETunnelMixedOuterFamilyRejectedAtCommit(t *testing.T) {
 
 	// Lenient load path: the same mixed config warns (does not reject) so
 	// an upgraded / peer-synced node still boots (#1960).
-	tree := treeFromSet(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces gr-0/0/0 tunnel source 192.0.2.1",
 		"set interfaces gr-0/0/0 tunnel destination 2001:db8::1",
-	})
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient load must not reject a mixed GRE tunnel, got %v", err)

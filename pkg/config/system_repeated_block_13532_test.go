@@ -42,7 +42,7 @@ func compileSystem13532Roots(t *testing.T, blocks ...string) *Config {
 
 func compileSystem13532Set(t *testing.T, lines ...string) *Config {
 	t.Helper()
-	return compileSetLines(t, lines)
+	return compileSetStrict(t, lines...)
 }
 
 // carrying a `syslog` block must keep BOTH blocks' destinations.

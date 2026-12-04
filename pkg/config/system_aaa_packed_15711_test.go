@@ -58,7 +58,7 @@ func TestSystemAAARefusalCoversCompactAndPackedSpellings_V42_01(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var tree *ConfigTree
 			if tc.flat {
-				tree = aaaTree10831(t, tc.cfg)
+				tree = parseSetCommands(t, tc.cfg)
 			} else {
 				var errs []ParseError
 				tree, errs = NewParser(tc.cfg).Parse()
@@ -121,7 +121,7 @@ func TestSystemAAANonStatementValuesNotRefused15711(t *testing.T) {
 		}
 	}
 	// Flat-set value control: hostname literally spelled radius-server.
-	tree := aaaTree10831(t, "set system host-name radius-server")
+	tree := parseSetCommands(t, "set system host-name radius-server")
 	if _, err := CompileConfig(tree); err != nil {
 		t.Fatalf("flat host-name value refused: %v", err)
 	}

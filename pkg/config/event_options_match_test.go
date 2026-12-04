@@ -36,10 +36,10 @@ func TestEventAttributesMatch_ParseLine(t *testing.T) {
 
 // A valid regex pattern compiles cleanly at commit.
 func TestEventAttributesMatch_ValidPatternCompiles(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		`set event-options policy p1 events ping_test_failed`,
 		`set event-options policy p1 attributes-match "ping_test_failed.test-owner matches ^Comcast.*$"`,
-	})
+	)
 	if len(cfg.EventOptions) != 1 {
 		t.Fatalf("want 1 event policy, got %d", len(cfg.EventOptions))
 	}
@@ -83,7 +83,7 @@ func TestEventAttributesMatch_InvalidPatternRejectedAtCommit(t *testing.T) {
 // previously silently dropped at runtime — a fail-open that broadens the
 // policy). The lenient-load path downgrades it to a warning.
 func TestEventAttributesMatch_MalformedLineRejectedAtCommit(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		// No " matches " separator: not a match expression.
 		`set event-options policy p1 attributes-match "garbage with no separator"`,
@@ -112,7 +112,7 @@ func TestEventAttributesMatch_MalformedLineRejectedAtCommit(t *testing.T) {
 // satisfied against an rpm.Event, so the matcher dropped it and broadened the
 // policy). The lenient-load path downgrades to a warning.
 func TestEventAttributesMatch_UnknownFieldRejectedAtCommit(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		// "test-ower" is a typo for "test-owner".
 		`set event-options policy p1 attributes-match "ping_test_failed.test-ower matches ^x$"`,
@@ -205,21 +205,6 @@ func TestValidateEventAttributesMatchStrict_EventNameScope(t *testing.T) {
 	if !strings.Contains(err.Error(), "ping_probe_failed") {
 		t.Fatalf("commit error %q does not name the out-of-scope event", err)
 	}
-}
-
-func setTree(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
 }
 
 func hasAttributesMatchWarning(warnings []string) bool {

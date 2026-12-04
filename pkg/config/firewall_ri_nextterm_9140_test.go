@@ -41,7 +41,7 @@ func buildRIFilterTree(t *testing.T, cmds ...string) *ConfigTree {
 	all := append([]string{
 		"set routing-instances mgmt-vrf instance-type virtual-router",
 	}, cmds...)
-	return buildFilterTree(t, all...)
+	return parseSetCommands(t, all...)
 }
 
 func TestFilterRoutingInstancePlusNextTerm_9140(t *testing.T) {

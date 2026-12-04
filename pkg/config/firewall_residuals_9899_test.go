@@ -6,21 +6,6 @@ import (
 	"testing"
 )
 
-func firewallSetTree9899(t *testing.T, commands ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, command := range commands {
-		path, quoted, grouped, err := ParseSetCommandGrouped(command)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := tree.SetPathQuotedGrouped(path, quoted, grouped); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return tree
-}
-
 func TestQuotedSelfMatchValues9899(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -42,7 +27,7 @@ func TestQuotedSelfMatchValues9899(t *testing.T) {
 	for _, flat := range []bool{false, true} {
 		var tree *ConfigTree
 		if flat {
-			tree = firewallSetTree9899(t,
+			tree = parseSetCommands(t,
 				`set firewall family inet filter F term T from protocol [ tcp "protocol" ]`,
 				`set firewall family inet filter F term T then discard`)
 		} else {
@@ -85,7 +70,7 @@ func TestImplicitInetFilter9899(t *testing.T) {
 			return parseHierText(t, `firewall { filter { F { term { T { from { protocol tcp; } then { discard; } } } } } }`)
 		}},
 		{"flat set", func(t *testing.T) *ConfigTree {
-			return firewallSetTree9899(t,
+			return parseSetCommands(t,
 				`set firewall filter F term T from protocol tcp`,
 				`set firewall filter F term T then discard`)
 		}},
@@ -93,7 +78,7 @@ func TestImplicitInetFilter9899(t *testing.T) {
 			return parseHierText(t, `groups { G { firewall { filter F { term T { from { protocol tcp; } then { discard; } } } } } } apply-groups G;`)
 		}},
 		{"flat group inheritance", func(t *testing.T) *ConfigTree {
-			return firewallSetTree9899(t,
+			return parseSetCommands(t,
 				`set groups G firewall filter F term T from protocol tcp`,
 				`set groups G firewall filter F term T then discard`,
 				`set apply-groups G`)

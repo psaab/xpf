@@ -44,9 +44,9 @@ system {
 // Case B (report §V44-04): a directly compiled undefined class must be
 // rejected by CompileConfig. RED on pre-fix code (err was nil).
 func TestLoginUserUndefinedClassRejectedStrict15717(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system login user bob class totally-undefined-class",
-	})
+	)
 	_, err := CompileConfig(tree)
 	if err == nil {
 		t.Fatalf("CompileConfig accepted user bob with undefined class (fail-open regression)")
@@ -75,9 +75,9 @@ func TestLoginUserUnappliedGroupClassRejectedStrict15717(t *testing.T) {
 // shapes compile with a warning naming the class, and the user stanza is
 // retained (runtime already denies the unknown class).
 func TestLoginUserUndefinedClassLenientWarns15717(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system login user bob class totally-undefined-class",
-	})
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: %v", err)
@@ -129,7 +129,7 @@ func TestLoginUserValidClassesAccepted15717(t *testing.T) {
 	}
 	for name, cmds := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := CompileConfig(buildTree4303(t, cmds)); err != nil {
+			if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 				t.Fatalf("CompileConfig rejected valid class: %v", err)
 			}
 		})
@@ -161,9 +161,9 @@ system {
 	})
 	// A user with no class leaf is untouched by the gate.
 	t.Run("no class", func(t *testing.T) {
-		tree := buildTree4303(t, []string{
+		tree := parseSetCommands(t,
 			"set system login user bob uid 2001",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("CompileConfig rejected classless user: %v", err)
 		}

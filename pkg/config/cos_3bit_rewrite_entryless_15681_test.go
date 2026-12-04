@@ -11,25 +11,6 @@ import (
 // commit, and INetPrecedenceClassifierDefs was populated only for classifiers
 // with entries, so an entryless-but-defined binding was absent from Defs.
 
-func mustCompile15681(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, ln := range lines {
-		path, err := ParseSetCommand(ln)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", ln, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", ln, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("strict CompileConfig: %v", err)
-	}
-	return cfg
-}
-
 func compileStrictErr15681(t *testing.T, lines ...string) error {
 	t.Helper()
 	tree := &ConfigTree{}
@@ -50,7 +31,7 @@ func compileStrictErr15681(t *testing.T, lines ...string) error {
 // the inet-precedence/exp `110` rows fail with "out of range (must be 0..7)";
 // dropping alias resolution makes net-control/internet-control fail.
 func TestCoS3BitRewriteBinaryAndAliases15681(t *testing.T) {
-	cfg := mustCompile15681(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 BE",
 		"set class-of-service rewrite-rules inet-precedence IP forwarding-class BE loss-priority low code-point 110",
 		"set class-of-service rewrite-rules exp EXP forwarding-class BE loss-priority low code-point 110",
@@ -103,7 +84,7 @@ func TestCoS3BitRewriteRejectsNonsense15681(t *testing.T) {
 // FAIL-ON-REVERT: restoring `if len(classifier.Entries) > 0` around the Defs
 // assignment makes EMPTY absent from Defs again.
 func TestCoSEntrylessINetPrecedenceInDefs15681(t *testing.T) {
-	cfg := mustCompile15681(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service classifiers inet-precedence EMPTY",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set class-of-service interfaces ge-0/0/0 unit 0 classifiers inet-precedence EMPTY",
@@ -126,7 +107,7 @@ func TestCoSEntrylessINetPrecedenceInDefs15681(t *testing.T) {
 // whose entries map to an unmaterialized queue (regression guard for the
 // Defs-population change — entries are still consulted, not just presence).
 func TestCoSINetPrecedenceQueueWarningStillFires15681(t *testing.T) {
-	cfg := mustCompile15681(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 BE",
 		"set class-of-service forwarding-classes queue 5 VOICE",
 		"set class-of-service schedulers S transmit-rate percent 10",

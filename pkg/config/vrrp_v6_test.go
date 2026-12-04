@@ -77,11 +77,11 @@ func TestVRRP6_HierarchicalCompiles(t *testing.T) {
 }
 
 func TestVRRP6_FlatSetCompiles(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-group 1 virtual-address 2001:db8::1/64",
 		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-group 1 priority 150",
 		"set interfaces reth0 unit 0 family inet6 address 2001:db8::10/64 vrrp-group 1 preempt",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -148,10 +148,10 @@ func TestVRRP6_DualStackNoCollision(t *testing.T) {
 
 // Regression: the IPv4 vrrp-group path is unchanged by the refactor.
 func TestVRRP6_IPv4StillCompiles(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.1/24 vrrp-group 5 virtual-address 10.0.61.254/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.1/24 vrrp-group 5 priority 110",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)

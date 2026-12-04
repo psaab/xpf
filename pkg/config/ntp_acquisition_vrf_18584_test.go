@@ -44,7 +44,7 @@ func TestNTPAcquisitionInstance18584(t *testing.T) {
 		}, "", false, "forwarding"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := compileSetLinesT(t, append([]string{"set system host-name fw0"}, tc.lines...))
+			cfg := compileSetStrict(t, append([]string{"set system host-name fw0"}, tc.lines...)...)
 			ri, ok, why := NTPAcquisitionInstance(cfg)
 			if ri != tc.wantRI || ok != tc.wantOK || !strings.Contains(why, tc.wantWhy) {
 				t.Fatalf("NTPAcquisitionInstance = (%q, %v, %q), want (%q, %v, *%s*)",

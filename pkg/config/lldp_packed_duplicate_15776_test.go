@@ -26,14 +26,7 @@ func compiledLLDP15776(t *testing.T, text string) *LLDPConfig {
 
 func flatLLDP15776(t *testing.T, cmds ...string) *LLDPConfig {
 	t.Helper()
-	tree := &ConfigTree{}
-	for _, c := range cmds {
-		p, err := ParseSetCommand(c)
-		if err != nil {
-			t.Fatalf("ParseSetCommand %q: %v", c, err)
-		}
-		tree.SetPath(p)
-	}
+	tree := parseSetCommands(t, cmds...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile sets %v: %v", cmds, err)

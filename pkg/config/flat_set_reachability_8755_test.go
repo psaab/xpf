@@ -67,7 +67,9 @@ func flatSetTree8755(path, leaf, value string) *ConfigTree {
 		return nil
 	}
 	tree := &ConfigTree{}
-	tree.SetPath(tokens)
+	if err := tree.SetPath(tokens); err != nil {
+		return nil
+	}
 	return tree
 }
 

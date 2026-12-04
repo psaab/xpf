@@ -36,21 +36,6 @@ const (
 	lenientTail9323 = "— the subtree under it compiles to NOTHING: it commits clean, renders in `show configuration`, and takes effect nowhere."
 )
 
-func tree9323(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 // validate9323 drives the STRICT commit path, which is where the gate lives.
 //
 // Deliberately CompileConfig rather than SchemaValidate: the gate is a prewalk
@@ -60,7 +45,7 @@ func tree9323(t *testing.T, lines ...string) *ConfigTree {
 // reported ACCEPT for a config the operator's commit now refuses.
 func validate9323(t *testing.T, lines ...string) error {
 	t.Helper()
-	_, err := CompileConfig(tree9323(t, lines...))
+	_, err := CompileConfig(parseSetCommands(t, lines...))
 	return err
 }
 
@@ -321,11 +306,11 @@ func TestTheNewlyAbsorbingInterfaceLeafStillReachesTheCompiler9323(t *testing.T)
 func TestTheRoutingInstanceGateIsStrictOnCommitAndLenientOnLoad9323(t *testing.T) {
 	const line = "set routing-instances VRF-A security nat nat64 rule-set rs1 prefix 64:ff9b::/96"
 
-	if _, err := CompileConfig(tree9323(t, line)); err == nil {
+	if _, err := CompileConfig(parseSetCommands(t, line)); err == nil {
 		t.Fatalf("strict CompileConfig ACCEPTED %q", line)
 	}
 
-	cfg, err := CompileConfigLenient(tree9323(t, line))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, line))
 	if err != nil {
 		t.Fatalf("lenient CompileConfigLenient REJECTED %q: %v.\nA config an older "+
 			"binary persisted must still BOOT (#1960 no-brick); rejecting here "+
@@ -382,7 +367,7 @@ func TestInstancePolicyLeakKeywordsHaveSpecificDiagnostics9323(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := func() *ConfigTree {
 				if tc.flatSet {
-					return tree9323(t, strings.Split(tc.config, "\n")...)
+					return parseSetCommands(t, strings.Split(tc.config, "\n")...)
 				}
 				return parseHierText(t, tc.config)
 			}

@@ -62,7 +62,7 @@ func TestEventWithinCorrelationChildren16654StrictRejects(t *testing.T) {
 		},
 		{
 			name: "flat events",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p within 60 events ping_test_completed`,
 				`set event-options policy p within 60 trigger on 1`,
@@ -71,7 +71,7 @@ func TestEventWithinCorrelationChildren16654StrictRejects(t *testing.T) {
 		},
 		{
 			name: "flat not events",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p within 60 not events ping_test_completed`,
 				`set event-options policy p within 60 trigger on 1`,
@@ -80,7 +80,7 @@ func TestEventWithinCorrelationChildren16654StrictRejects(t *testing.T) {
 		},
 		{
 			name: "flat bogus token",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p within 60 bogus-token foo`,
 				`set event-options policy p within 60 trigger on 1`),
@@ -129,7 +129,7 @@ func TestEventWithinCorrelationChildren16654LenientWarns(t *testing.T) {
 		},
 		{
 			name: "flat not events",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p within 60 not events ping_test_completed`,
 				`set event-options policy p within 60 trigger on 1`),
@@ -137,7 +137,7 @@ func TestEventWithinCorrelationChildren16654LenientWarns(t *testing.T) {
 		},
 		{
 			name: "flat events",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p within 60 events ping_test_completed`,
 				`set event-options policy p within 60 trigger on 1`),
@@ -168,7 +168,7 @@ func TestEventWithinCorrelationControl16654(t *testing.T) {
 	trees := map[string]*ConfigTree{
 		"hier trigger on":    parseHierText(t, `event-options { policy p { events ping_test_failed; within 60 { trigger on 3; } then { change-configuration { commands "set system host-name x"; } } } }`),
 		"hier trigger until": parseHierText(t, `event-options { policy p { events ping_test_failed; within 60 { trigger until 3; } } }`),
-		"flat trigger on": setTree6659(t,
+		"flat trigger on": parseSetCommands(t,
 			`set event-options policy p events ping_test_failed`,
 			`set event-options policy p within 60 trigger on 3`),
 	}

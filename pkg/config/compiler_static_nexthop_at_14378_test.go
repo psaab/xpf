@@ -73,11 +73,11 @@ func TestStaticNextHopAtInterfaceSplit_14378(t *testing.T) {
 
 	// Controls: bare IP, bare interface, and the structured
 	// `next-hop <ip> interface <iface>` form compile exactly as before.
-	ctrl := compileSets3870(t, []string{
+	ctrl := compileSetStrict(t,
 		"set routing-options static route 192.0.2.0/24 next-hop 10.0.0.1",
 		"set routing-options static route 198.51.100.0/24 next-hop eth0",
 		"set routing-options static route 203.0.113.0/24 next-hop 10.0.0.1 interface ge-0/0/1.0",
-	})
+	)
 	controls := []struct {
 		dest string
 		want []NextHopEntry

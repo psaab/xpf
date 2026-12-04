@@ -39,7 +39,7 @@ func TestVRRPGroupIDOutOfRangeFailsCommit(t *testing.T) {
 	// RFC 5798 valid range (1..255).
 	for _, id := range []string{"256", "0", "-1", "300", "65536"} {
 		t.Run("id="+id, func(t *testing.T) {
-			tree := replaySetLines(t, vrrpGroupSetLines(id))
+			tree := parseSetCommands(t, vrrpGroupSetLines(id)...)
 			if _, err := CompileConfig(tree); err == nil {
 				t.Fatalf("expected commit to reject vrrp-group %s (VRID is a "+
 					"single wire byte, RFC 5798 range 1..255), got nil error", id)
@@ -69,7 +69,7 @@ func TestVRRPGroupIDInRangeCommits(t *testing.T) {
 	// with no rejection and no warning.
 	for _, id := range []string{"1", "100", "255"} {
 		t.Run("id="+id, func(t *testing.T) {
-			tree := replaySetLines(t, vrrpGroupSetLines(id))
+			tree := parseSetCommands(t, vrrpGroupSetLines(id)...)
 			cfg, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("in-range vrrp-group %s must commit cleanly, got %v", id, err)
@@ -91,10 +91,10 @@ func TestVRRPGroupIDInRangeCommits(t *testing.T) {
 // resignation). The constructor default (100) survives the bad Atoi.
 func TestVRRPPriorityNonNumericKeepsDefault(t *testing.T) {
 	// Flat-set shape: `priority abc` packs "abc" onto the group's Keys run.
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 virtual-address 10.0.61.1/24",
 		"set interfaces reth0 unit 0 family inet address 10.0.61.10/24 vrrp-group 1 priority abc",
-	})
+	)
 	// Use the lenient path: strict commit would reject via the schema
 	// ValidateInteger(1,255) leaf, but the lenient / HA-sync load reaches
 	// parseVRRPGroups with the bad token.

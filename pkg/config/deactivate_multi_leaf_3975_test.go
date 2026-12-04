@@ -25,6 +25,10 @@ import (
 // whole-list / round-trip / activate assertions RED (deactivate errors and the
 // leaf reloads active, so the compiler sees the protocols instead of an empty
 // match).
+//
+// Uses parseSetCommandsNilMask because these cells pin the legacy nil-mask
+// SetPath multi-value-leaf deactivate path (before #9799 grouped-bracket
+// refusal).
 
 // deactivateProtocols reads the compiled `from protocol` match values for a
 // firewall-filter term (the read side). An inactive leaf is pruned by the
@@ -80,7 +84,7 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 	// (1) Whole expanded list — the exact line display-set emits. Before #3975
 	// this ERRORED; now it marks the whole leaf inactive so the compiler prunes it.
 	t.Run("deactivate-whole-expanded-list", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDeactivate(t, tree, "deactivate firewall family inet filter F term T from protocol tcp udp icmp")
 		if got := deactivateProtocols(t, tree, "F", "T"); len(got) != 0 {
 			t.Fatalf("after deactivate expanded list: protocols = %v, want empty (leaf inactive)", got)
@@ -89,7 +93,7 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 
 	// (2) Bare `deactivate ... from protocol` (no member) toggles the whole leaf.
 	t.Run("deactivate-no-member", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDeactivate(t, tree, "deactivate firewall family inet filter F term T from protocol")
 		if got := deactivateProtocols(t, tree, "F", "T"); len(got) != 0 {
 			t.Fatalf("after deactivate no-member: protocols = %v, want empty", got)
@@ -99,7 +103,7 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 	// (3) Naming a single member toggles the whole bracket-list statement
 	// (Inactive is node-level — a bracket list cannot be half-deactivated).
 	t.Run("deactivate-single-member-toggles-whole-leaf", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDeactivate(t, tree, "deactivate firewall family inet filter F term T from protocol udp")
 		if got := deactivateProtocols(t, tree, "F", "T"); len(got) != 0 {
 			t.Fatalf("after deactivate one member: protocols = %v, want empty", got)
@@ -108,7 +112,7 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 
 	// (4) Deactivating an absent member is a not-found error (delete's contract).
 	t.Run("deactivate-absent-member-errors", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		path, _ := ParseSetCommand("deactivate firewall family inet filter F term T from protocol gre")
 		if err := tree.DeactivatePath(path); err == nil {
 			t.Fatal("deactivating an absent member should return an error")
@@ -120,7 +124,7 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 
 	// (5) activate reverses the deactivate — the leaf compiles again.
 	t.Run("activate-reverses", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDeactivate(t, tree, "deactivate firewall family inet filter F term T from protocol tcp udp icmp")
 		if got := deactivateProtocols(t, tree, "F", "T"); len(got) != 0 {
 			t.Fatalf("precondition: leaf should be inactive, protocols = %v", got)
@@ -137,7 +141,7 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 	// icmp` line errors, the leaf reloads ACTIVE, and the compiler sees the
 	// protocols again.
 	t.Run("round-trip-through-display-set", func(t *testing.T) {
-		tree := buildTree3846(t, base, accept)
+		tree := parseSetCommandsNilMask(t, base, accept)
 		mustDeactivate(t, tree, "deactivate firewall family inet filter F term T from protocol")
 
 		flat := tree.FormatSet()
@@ -188,7 +192,7 @@ func TestDeactivateMultiLeaf_FirewallProtocol(t *testing.T) {
 // and prove the policy compiles again once re-activated.
 func TestDeactivateMultiLeaf_PolicyMatchSourceAddress(t *testing.T) {
 	build := func() *ConfigTree {
-		return buildTree3846(t,
+		return parseSetCommandsNilMask(t,
 			"set security zones security-zone trust",
 			"set security zones security-zone untrust",
 			"set security address-book global address a1 10.0.1.0/24",
@@ -337,7 +341,7 @@ func TestDeactivateMultiLeaf_BlockShapeMember(t *testing.T) {
 // (single-value) leaf keeps the pre-#3975 whole-node toggle: the new
 // multi-leaf branch must not fire for it.
 func TestDeactivateMultiLeaf_SingleValueLeafUnchanged(t *testing.T) {
-	tree := buildTree3846(t,
+	tree := parseSetCommandsNilMask(t,
 		"set system host-name parked",
 	)
 	mustDeactivate(t, tree, "deactivate system host-name parked")
@@ -355,7 +359,7 @@ func TestDeactivateMultiLeaf_SingleValueLeafUnchanged(t *testing.T) {
 // entry (address <name> <prefix>) keeps whole-node toggle semantics — the new
 // args==1 member branch must NOT fire for it.
 func TestDeactivateMultiLeaf_KeyedEntryUnchanged(t *testing.T) {
-	tree := buildTree3846(t,
+	tree := parseSetCommandsNilMask(t,
 		"set security address-book global address a1 10.0.1.0/24",
 		"set security address-book global address a2 10.0.2.0/24",
 	)

@@ -22,21 +22,6 @@ import (
 // removing validateFirewallPolicerLimitsStrict (or its uniform-gate wiring)
 // makes the omitted/single-limit cases commit clean with a 0 limit.
 
-func flat15125(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // strictCommit15125 mirrors the operator commit path: SchemaValidate then
 // strict CompileConfig. Either may be the rejecting gate; both must agree
 // the config does not commit.
@@ -59,13 +44,13 @@ func TestPolicer15125_MissingLimitsRejectedStrict(t *testing.T) {
 			return parseHierText(t, `firewall { policer p1 { then { discard; } } }`)
 		}, []string{"p1", "bandwidth-limit"}},
 		{"no if-exceeding flat", func(t *testing.T) *ConfigTree {
-			return flat15125(t, "set firewall policer p1 then discard")
+			return parseSetCommands(t, "set firewall policer p1 then discard")
 		}, []string{"p1", "bandwidth-limit"}},
 		{"only bandwidth-limit hier", func(t *testing.T) *ConfigTree {
 			return parseHierText(t, `firewall { policer p1 { if-exceeding { bandwidth-limit 1m; } then { discard; } } }`)
 		}, []string{"p1", "burst-size-limit"}},
 		{"only bandwidth-limit flat", func(t *testing.T) *ConfigTree {
-			return flat15125(t,
+			return parseSetCommands(t,
 				"set firewall policer p1 if-exceeding bandwidth-limit 1m",
 				"set firewall policer p1 then discard")
 		}, []string{"p1", "burst-size-limit"}},
@@ -73,7 +58,7 @@ func TestPolicer15125_MissingLimitsRejectedStrict(t *testing.T) {
 			return parseHierText(t, `firewall { policer p1 { if-exceeding { burst-size-limit 15k; } then { discard; } } }`)
 		}, []string{"p1", "bandwidth-limit"}},
 		{"only burst-size-limit flat", func(t *testing.T) *ConfigTree {
-			return flat15125(t,
+			return parseSetCommands(t,
 				"set firewall policer p1 if-exceeding burst-size-limit 15k",
 				"set firewall policer p1 then discard")
 		}, []string{"p1", "bandwidth-limit"}},
@@ -84,7 +69,7 @@ func TestPolicer15125_MissingLimitsRejectedStrict(t *testing.T) {
 			return parseHierText(t, `firewall { policer p1 { if-exceding { bandwidth-limit 1m; burst-size-limit 15k; } then { discard; } } }`)
 		}, []string{"if-exceding"}},
 		{"typo if-exceding flat", func(t *testing.T) *ConfigTree {
-			return flat15125(t,
+			return parseSetCommands(t,
 				"set firewall policer p1 if-exceding bandwidth-limit 1m",
 				"set firewall policer p1 if-exceding burst-size-limit 15k",
 				"set firewall policer p1 then discard")
@@ -93,7 +78,7 @@ func TestPolicer15125_MissingLimitsRejectedStrict(t *testing.T) {
 			return parseHierText(t, `firewall { policer p1 { if-exceeding { bandwith-limit 1m; burst-size-limit 15k; } then { discard; } } }`)
 		}, []string{"bandwith-limit"}},
 		{"typo bandwith-limit flat", func(t *testing.T) *ConfigTree {
-			return flat15125(t,
+			return parseSetCommands(t,
 				"set firewall policer p1 if-exceeding bandwith-limit 1m",
 				"set firewall policer p1 if-exceeding burst-size-limit 15k",
 				"set firewall policer p1 then discard")
@@ -145,7 +130,7 @@ func TestPolicer15125_FullPositiveControlUnchanged(t *testing.T) {
 			return parseHierText(t, `firewall { policer p1 { if-exceeding { bandwidth-limit 1m; burst-size-limit 15k; } then { discard; } } }`)
 		}},
 		{"flat", func(t *testing.T) *ConfigTree {
-			return flat15125(t,
+			return parseSetCommands(t,
 				"set firewall policer p1 if-exceeding bandwidth-limit 1m",
 				"set firewall policer p1 if-exceeding burst-size-limit 15k",
 				"set firewall policer p1 then discard")

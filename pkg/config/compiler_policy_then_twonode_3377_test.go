@@ -47,7 +47,7 @@ func buildTwoNodePolicyTree(t *testing.T, extra ...string) *ConfigTree {
 		"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 		"set security policies from-zone trust to-zone untrust policy p match application any",
 	}
-	return buildPolicyTree(t, append(cmds, extra...))
+	return parseSetCommands(t, append(cmds, extra...)...)
 }
 
 // thenActionNodeCount returns how many `then <action>` nodes the policy `p`

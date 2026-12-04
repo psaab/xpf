@@ -58,7 +58,7 @@ func TestCompileStaticRouteNoInstall11328(t *testing.T) {
 			if tc.hier != "" {
 				c = compileHier3881(t, tc.hier)
 			} else {
-				c = compileSets3870(t, tc.sets)
+				c = compileSetStrict(t, tc.sets...)
 			}
 			if len(c.Warnings) != 0 {
 				t.Fatalf("warnings = %v, want none", c.Warnings)
@@ -79,10 +79,10 @@ func TestCompileStaticRouteNoInstall11328(t *testing.T) {
 }
 
 func TestStaticRouteNoInstallIsStickyAcrossMergedBlocks11328(t *testing.T) {
-	c := compileSets3870(t, []string{
+	c := compileSetStrict(t,
 		"set routing-options static route 10.99.0.0/16 no-install",
 		"set routing-options static route 10.99.0.0/16 next-hop 10.0.0.1",
-	})
+	)
 	r := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.99.0.0/16")
 	if !r.NoInstall || len(r.NextHops) != 1 || r.NextHops[0].Address != "10.0.0.1" {
 		t.Fatalf("merged route = %+v, want no-install plus only the configured gateway", r)

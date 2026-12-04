@@ -2924,14 +2924,7 @@ func TestGlobalInterfaceRoutesRibGroupSetSyntax(t *testing.T) {
 		"set routing-instances Atherton instance-type virtual-router",
 		"set routing-instances sfmix instance-type virtual-router",
 		"set routing-options interface-routes rib-group inet Other-ISPS", "set routing-options interface-routes rib-group inet6 Other-ISP6", "set routing-options rib-groups Other-ISPS import-rib Comcast-BCI.inet.0", "set routing-options rib-groups Other-ISPS import-rib inet.0", "set routing-options rib-groups Other-ISPS import-rib Other-GP.inet.0", "set routing-options rib-groups Other-ISPS import-rib firehouse.inet.0", "set routing-options rib-groups Other-ISPS import-rib Comcast-GP.inet.0", "set routing-options rib-groups Other-ISPS import-rib ATT.inet.0", "set routing-options rib-groups Other-ISPS import-rib Atherton.inet.0", "set routing-options rib-groups Other-ISPS import-rib sfmix.inet.0", "set routing-options rib-groups Other-ISP6 import-rib Comcast-BCI.inet6.0", "set routing-options rib-groups Other-ISP6 import-rib inet6.0", "set routing-options rib-groups Other-ISP6 import-rib Comcast-GP.inet6.0", "set routing-options rib-groups Other-ISP6 import-rib ATT.inet6.0", "set routing-options rib-groups Other-ISP6 import-rib Atherton.inet6.0"}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("parse %q: %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatal(err)
@@ -2974,14 +2967,7 @@ func TestIPv6NextTableStaticRoutes(t *testing.T) {
 		"set routing-options rib inet6.0 static route 2001:db8::/32 next-table ATT.inet6.0",
 		"set routing-options static route 0.0.0.0/0 next-table Comcast-GP.inet.0",
 	}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("parse %q: %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatal(err)

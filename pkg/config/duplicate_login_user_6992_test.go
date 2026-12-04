@@ -71,21 +71,6 @@ var dupUserFlat6992 = []string{
 	`set system login user alice authentication ssh-rsa "ssh-rsa AAAAB3SECOND alice@b"`,
 }
 
-func flatTree6992(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, quoted, err := ParseSetCommandQuoted(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommandQuoted(%q): %v", line, err)
-		}
-		if err := tree.SetPathQuoted(path, quoted); err != nil {
-			t.Fatalf("SetPathQuoted(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 func renderUsers6992(users []*LoginUser) string {
 	parts := make([]string, 0, len(users))
 	for _, u := range users {
@@ -164,7 +149,7 @@ func TestDuplicateUserFoldMatchesTheFlatSpelling_6992(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hierarchical compile: %v", err)
 	}
-	flatCfg, err := CompileConfigLenient(flatTree6992(t, dupUserFlat6992))
+	flatCfg, err := CompileConfigLenient(parseSetCommands(t, dupUserFlat6992...))
 	if err != nil {
 		t.Fatalf("flat compile: %v", err)
 	}

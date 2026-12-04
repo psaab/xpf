@@ -173,9 +173,7 @@ func TestPolicyStatsSystemWide12825(t *testing.T) {
 		}
 	}
 	// flat invalid
-	tree := &ConfigTree{}
-	path, _ := ParseSetCommand("set security policy-stats system-wide enabledd")
-	_ = tree.SetPath(path)
+	tree := parseSetCommands(t, "set security policy-stats system-wide enabledd")
 	if err := SchemaValidate(tree); err == nil {
 		t.Errorf("flat enabledd SchemaValidate accepted")
 	}

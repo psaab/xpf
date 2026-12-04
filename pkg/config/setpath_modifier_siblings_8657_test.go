@@ -21,21 +21,6 @@ import (
 // THE ASSERTION IS AGREEMENT BETWEEN THE SHAPES, not a literal. Pinning the
 // expected struct would go vacuous the day a modifier's default changes; the
 // property is that the two spellings cannot disagree, whatever the value is.
-func setTree8657(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func ntpOptions8657(t *testing.T, tree *ConfigTree) NTPServerOption {
 	t.Helper()
 	cfg, err := CompileConfig(tree)
@@ -51,7 +36,7 @@ func ntpOptions8657(t *testing.T, tree *ConfigTree) NTPServerOption {
 }
 
 func TestFlatSetModifiersAreSiblingsNotNested8657(t *testing.T) {
-	flat := ntpOptions8657(t, setTree8657(t,
+	flat := ntpOptions8657(t, parseSetCommands(t,
 		"set system ntp server 1.2.3.4 prefer version 4"))
 
 	hier, err := NewParser(`
@@ -90,9 +75,9 @@ system {
 // a cell testing one order only would pass on a fix that still drops the
 // second. Both orders must yield the same struct.
 func TestFlatSetModifierOrderDoesNotChangeTheResult8657(t *testing.T) {
-	a := ntpOptions8657(t, setTree8657(t,
+	a := ntpOptions8657(t, parseSetCommands(t,
 		"set system ntp server 1.2.3.4 prefer version 4"))
-	b := ntpOptions8657(t, setTree8657(t,
+	b := ntpOptions8657(t, parseSetCommands(t,
 		"set system ntp server 1.2.3.4 version 4 prefer"))
 
 	if !reflect.DeepEqual(a, b) {

@@ -9,21 +9,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-func parseAPIAuthSecretsTree10825(t *testing.T, commands ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, command := range commands {
-		path, err := ParseSetCommand(command)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", command, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", command, err)
-		}
-	}
-	return tree
-}
-
 func TestHashAPIAuthSecretsScopesActualWebManagementPath10825(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -46,7 +31,7 @@ func TestHashAPIAuthSecretsScopesActualWebManagementPath10825(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := parseAPIAuthSecretsTree10825(t, tc.commands...)
+			tree := parseSetCommands(t, tc.commands...)
 			before := tree.Format()
 			changed, err := HashAPIAuthSecrets(tree)
 			if err != nil {
@@ -162,7 +147,7 @@ func TestHashAPIAuthSecretsHashesCredentialSlots10825(t *testing.T) {
 
 func TestHashAPIAuthSecretsHandlesActualSchemaPathInsideGroup10825(t *testing.T) {
 	const cleartext = "group-basic-credential"
-	tree := parseAPIAuthSecretsTree10825(t,
+	tree := parseSetCommands(t,
 		"set groups g-auth system services web-management api-auth user admin password "+cleartext,
 		"set apply-groups g-auth",
 	)
@@ -231,7 +216,7 @@ func TestHashAPIAuthSecretsKeepsDeniedShortLegacyVerifierStable10825(t *testing.
 }
 
 func TestHashAPIAuthSecretsReportsDeniedLeafPaths11820(t *testing.T) {
-	tree := parseAPIAuthSecretsTree10825(t,
+	tree := parseSetCommands(t,
 		"set system services web-management api-auth user admin password tiny-basic",
 		"set system services web-management api-auth api-key tiny-key-a",
 		"set system services web-management api-auth api-key tiny-key-b",
@@ -365,7 +350,7 @@ func TestAPIAuthStrictSchemaValidationRunsCredentialValidators10825(t *testing.T
 	}
 }
 func TestHasMalformedAPIAuthSecretTagUsesExactGroupScope10825(t *testing.T) {
-	malformed := parseAPIAuthSecretsTree10825(t,
+	malformed := parseSetCommands(t,
 		"set groups g-auth system services web-management api-auth user admin password "+
 			strconv.Quote(apiAuthInvalidBcryptPrefix+"bad"))
 	before := malformed.Format()
@@ -384,14 +369,14 @@ func TestHasMalformedAPIAuthSecretTagUsesExactGroupScope10825(t *testing.T) {
 		t.Fatal("HashAPIAuthSecrets changed a tree containing a malformed group verifier")
 	}
 
-	unrelated := parseAPIAuthSecretsTree10825(t,
+	unrelated := parseSetCommands(t,
 		"set groups api-auth system services dynamic-dns provider p password "+
 			strconv.Quote(apiAuthBcryptPrefix+"not-a-verifier"))
 	if HasMalformedAPIAuthSecretTag(unrelated) {
 		t.Fatal("malformed-looking DDNS password under a group named api-auth was treated as an API-auth verifier")
 	}
 
-	rootUnrelated := parseAPIAuthSecretsTree10825(t,
+	rootUnrelated := parseSetCommands(t,
 		"set system services dynamic-dns provider api-auth password "+
 			strconv.Quote(apiAuthBcryptPrefix+"not-a-verifier"))
 	if HasMalformedAPIAuthSecretTag(rootUnrelated) {
@@ -407,8 +392,8 @@ func TestConfigTreesEquivalentForSyncAPIAuthMigration10825(t *testing.T) {
 		"set system services web-management api-auth api-key machine-generated-key-bravo",
 		"set system services web-management api-auth key automation secret automation-key-secret-alpha",
 	}
-	active := parseAPIAuthSecretsTree10825(t, base...)
-	incoming := parseAPIAuthSecretsTree10825(t, base...)
+	active := parseSetCommands(t, base...)
+	incoming := parseSetCommands(t, base...)
 	changed, err := HashAPIAuthSecrets(active)
 	if err != nil || !changed {
 		t.Fatalf("hash active source tree: changed=%v err=%v", changed, err)
@@ -423,13 +408,13 @@ func TestConfigTreesEquivalentForSyncAPIAuthMigration10825(t *testing.T) {
 
 	changedCredential := append([]string(nil), base...)
 	changedCredential[3] = "set system services web-management api-auth api-key machine-generated-key-changed"
-	if ConfigTreesEquivalentForSync(active, parseAPIAuthSecretsTree10825(t, changedCredential...)) {
+	if ConfigTreesEquivalentForSync(active, parseSetCommands(t, changedCredential...)) {
 		t.Fatal("changed API-auth credential was considered sync-equivalent")
 	}
 
 	changedNoncredential := append([]string(nil), base...)
 	changedNoncredential[0] = "set system host-name different-node"
-	if ConfigTreesEquivalentForSync(active, parseAPIAuthSecretsTree10825(t, changedNoncredential...)) {
+	if ConfigTreesEquivalentForSync(active, parseSetCommands(t, changedNoncredential...)) {
 		t.Fatal("noncredential difference was considered sync-equivalent")
 	}
 }
@@ -463,8 +448,8 @@ func TestConfigTreesEquivalentForSyncUsesExactGroupScope10825(t *testing.T) {
 		"set groups g-auth system services web-management api-auth user admin password grouped-api-password",
 		"set apply-groups g-auth",
 	}
-	active := parseAPIAuthSecretsTree10825(t, groupCommands...)
-	incoming := parseAPIAuthSecretsTree10825(t, groupCommands...)
+	active := parseSetCommands(t, groupCommands...)
+	incoming := parseSetCommands(t, groupCommands...)
 	changed, err := HashAPIAuthSecrets(active)
 	if err != nil || !changed {
 		t.Fatalf("hash group-scoped active credentials: changed=%v err=%v", changed, err)
@@ -473,9 +458,9 @@ func TestConfigTreesEquivalentForSyncUsesExactGroupScope10825(t *testing.T) {
 		t.Fatal("group-scoped API-auth cleartext did not match its stored active verifier")
 	}
 
-	unrelatedActive := parseAPIAuthSecretsTree10825(t,
+	unrelatedActive := parseSetCommands(t,
 		"set groups api-auth system services dynamic-dns provider p password ddns-password-active")
-	unrelatedIncoming := parseAPIAuthSecretsTree10825(t,
+	unrelatedIncoming := parseSetCommands(t,
 		"set groups api-auth system services dynamic-dns provider p password ddns-password-changed")
 	if _, err := HashAPIAuthSecrets(unrelatedActive); err != nil {
 		t.Fatalf("HashAPIAuthSecrets for unrelated group content: %v", err)

@@ -359,33 +359,18 @@ firewall {
 
 // setPathTree builds a ConfigTree from flat `set` lines (the #2419 testing
 // discipline: ParseSetCommand + SetPath, never NewParser for set syntax).
-func setPathTree3850(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		toks, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(toks); err != nil {
-			t.Fatalf("SetPath(%v): %v", toks, err)
-		}
-	}
-	return tree
-}
-
 // TestNATSourceFlatSetSplitMatchMerges_3850 proves the flat-set shape is safe:
 // two `set ... match ...` lines with different conditions MERGE onto one match
 // node (SetPath container-descent), and the compiler reads BOTH. Green before
 // and after the fix (documents that the fail-open is hierarchical-only).
 func TestNATSourceFlatSetSplitMatchMerges_3850(t *testing.T) {
-	tree := setPathTree3850(t, []string{
+	tree := parseSetCommands(t,
 		"set security nat source rule-set RS1 from zone trust",
 		"set security nat source rule-set RS1 to zone untrust",
 		"set security nat source rule-set RS1 rule R1 match source-address 10.0.0.0/24",
 		"set security nat source rule-set RS1 rule R1 match destination-address 20.0.0.0/24",
 		"set security nat source rule-set RS1 rule R1 then source-nat interface",
-	})
+	)
 	nat := tree.FindChild("security").FindChild("nat")
 	rule := nat.FindChild("source").FindChild("rule-set").FindChild("rule")
 	if n := len(rule.FindChildren("match")); n != 1 {
@@ -405,11 +390,11 @@ func TestNATSourceFlatSetSplitMatchMerges_3850(t *testing.T) {
 
 // TestFilterTermFlatSetSplitFromMerges_3850 is the firewall analogue.
 func TestFilterTermFlatSetSplitFromMerges_3850(t *testing.T) {
-	tree := setPathTree3850(t, []string{
+	tree := parseSetCommands(t,
 		"set firewall family inet filter F1 term T1 from source-address 10.0.0.0/24",
 		"set firewall family inet filter F1 term T1 from destination-address 20.0.0.0/24",
 		"set firewall family inet filter F1 term T1 then accept",
-	})
+	)
 	fwNode := tree.FindChild("firewall")
 	term := fwNode.FindChild("family").FindChild("filter").FindChild("term")
 	if n := len(term.FindChildren("from")); n != 1 {

@@ -179,7 +179,7 @@ routing-options { forwarding-table { export p1; export ""; } }`), "p1"},
 		{"single policy, no empty value", parseHierText(t, ftPolicies6673+`
 routing-options { forwarding-table { export p1; } }`), "p1"},
 		// Flat set: two `set` lines, the first blanking the export.
-		{"flat set, empty then a policy", setTree6659(t,
+		{"flat set, empty then a policy", parseSetCommands(t,
 			`set policy-options policy-statement p1 term t then load-balance per-packet`,
 			`set policy-options policy-statement p1 term t then accept`,
 			`set routing-options forwarding-table export ""`,
@@ -272,13 +272,13 @@ func TestStaticNATMatch6673EmptyValueStaysInTheList(t *testing.T) {
 		wantMatch string
 	}{
 		// The reported repro: a valid prefix, then a statement that blanks it.
-		{"flat set: valid prefix then an empty bracket", setTree6659(t,
+		{"flat set: valid prefix then an empty bracket", parseSetCommands(t,
 			`set security zones security-zone untrust`,
 			`set security nat static rule-set rs1 from zone untrust`,
 			`set security nat static rule-set rs1 rule r1 match destination-address 192.0.2.1/32`,
 			`set security nat static rule-set rs1 rule r1 match destination-address [ ]`,
 			`set security nat static rule-set rs1 rule r1 then static-nat prefix 10.0.0.1/32`), ""},
-		{"flat set: valid prefix then a bare empty value", setTree6659(t,
+		{"flat set: valid prefix then a bare empty value", parseSetCommands(t,
 			`set security zones security-zone untrust`,
 			`set security nat static rule-set rs1 from zone untrust`,
 			`set security nat static rule-set rs1 rule r1 match destination-address 192.0.2.1/32`,
@@ -301,7 +301,7 @@ security { zones { security-zone untrust; } nat { static { rule-set rs1 { from z
     rule r1 { match { destination-address ""; }
               then { static-nat prefix 10.0.0.1/32; } } } } } }`), ""},
 		// GREEN CONTROL.
-		{"single valid prefix", setTree6659(t,
+		{"single valid prefix", parseSetCommands(t,
 			`set security zones security-zone untrust`,
 			`set security nat static rule-set rs1 from zone untrust`,
 			`set security nat static rule-set rs1 rule r1 match destination-address 192.0.2.1/32`,
@@ -403,7 +403,7 @@ security { zones { security-zone untrust; } nat { static { rule-set rs1 { from z
 // (#1960 no-brick), which is asserted here too so the shape keeps a live
 // compile on some path.
 func TestStaticNATMatch6673EmptySlotIsNotASecondPrefix(t *testing.T) {
-	blanked := setTree6659(t,
+	blanked := parseSetCommands(t,
 		`set security zones security-zone untrust`,
 		`set security nat static rule-set rs1 from zone untrust`,
 		`set security nat static rule-set rs1 rule r1 match destination-address 192.0.2.1/32`,
@@ -430,7 +430,7 @@ func TestStaticNATMatch6673EmptySlotIsNotASecondPrefix(t *testing.T) {
 			"config an older binary committed has to keep booting (#1960): %v", err)
 	}
 
-	twoReal := setTree6659(t,
+	twoReal := parseSetCommands(t,
 		`set security zones security-zone untrust`,
 		`set security nat static rule-set rs1 from zone untrust`,
 		`set security nat static rule-set rs1 rule r1 match destination-address 192.0.2.1/32`,

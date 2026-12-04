@@ -41,10 +41,10 @@ func TestCommunityPipeStrictAndLenient16776(t *testing.T) {
 		"set policy-options policy-statement P term t-reject from community BOTH",
 		"set policy-options policy-statement P term t-reject then reject",
 	}
-	if _, err := CompileConfig(buildTree9007(t, atom...)); err == nil || (!strings.Contains(err.Error(), "16776") && !strings.Contains(err.Error(), "16788")) {
+	if _, err := CompileConfig(parseSetCommands(t, atom...)); err == nil || (!strings.Contains(err.Error(), "16776") && !strings.Contains(err.Error(), "16788")) {
 		t.Errorf("strict compile of atom-space member = %v, want pipe refusal (#16776/#16788)", err)
 	}
-	cfg, err := CompileConfigLenient(buildTree9007(t, atom...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, atom...))
 	if err != nil {
 		t.Fatalf("lenient compile must boot (#1960): %v", err)
 	}
@@ -61,7 +61,7 @@ func TestCommunityPipeStrictAndLenient16776(t *testing.T) {
 	op := []string{
 		`set policy-options community OP members "^((56) | (78)):(.*)$"`,
 	}
-	if _, err := CompileConfig(buildTree9007(t, op...)); err == nil || !strings.Contains(err.Error(), "16788") && !strings.Contains(err.Error(), "16776") {
+	if _, err := CompileConfig(parseSetCommands(t, op...)); err == nil || !strings.Contains(err.Error(), "16788") && !strings.Contains(err.Error(), "16776") {
 		t.Errorf("strict compile of grouped operator regex = %v, want refusal (#16788 translator rejects \"| \"; operator rewrites it without the space)", err)
 	}
 }
@@ -72,11 +72,11 @@ func TestNeighborDescriptionPipeStrictAndLenient16776(t *testing.T) {
 		"set protocols bgp group G peer-as 65002",
 		`set protocols bgp group G neighbor 192.0.2.1 description "uplink | primary"`,
 	}
-	_, err := CompileConfig(buildTree9007(t, cmds...))
+	_, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err == nil || !strings.Contains(err.Error(), "16776") {
 		t.Errorf("strict compile of pipe description = %v, want #16776 refusal", err)
 	}
-	cfg, err := CompileConfigLenient(buildTree9007(t, cmds...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("lenient compile must boot (#1960): %v", err)
 	}
@@ -95,7 +95,7 @@ func TestNeighborDescriptionPipeStrictAndLenient16776(t *testing.T) {
 		"set protocols bgp group G peer-as 65002",
 		"set protocols bgp group G neighbor 192.0.2.1 description plain-peer",
 	}
-	if _, err := CompileConfig(buildTree9007(t, plain...)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, plain...)); err != nil {
 		t.Errorf("strict compile of plain description = %v, want nil", err)
 	}
 }

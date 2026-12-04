@@ -313,7 +313,7 @@ func TestEmbeddedPlaceholderNeverEchoesInnerSecret16066(t *testing.T) {
 	// both are secret-indexed after `pre-shared-key` (no qualifier),
 	// so the guard fires on the placeholder and quotes the outer
 	// path embedding the real secret.
-	clear := embeddedIngest15209FlatTree(t,
+	clear := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		`set event-options policy p1 then change-configuration commands "set security ike policy p1 pre-shared-key `+psk+` tailtoken"`,
 	)
@@ -364,7 +364,7 @@ func TestEmbeddedTwiceEscapedSecretNeverEchoed16090(t *testing.T) {
 	const secret = `pa"ssCANARY16090`
 	inner := `set security ike policy p1 pre-shared-key ` + strconv.Quote(secret) + ` ` + strconv.Quote(SecretDataPlaceholder)
 	outer := `set event-options policy p1 then change-configuration commands ` + strconv.Quote(inner)
-	tree := embeddedIngest15209FlatTree(t,
+	tree := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`, outer)
 	if guard := checkRedactionPlaceholder(tree); guard == nil || !IsRedactionPlaceholderIngestError(guard) {
 		t.Fatalf("premise: placeholder guard must reject the embedded command: %v", guard)

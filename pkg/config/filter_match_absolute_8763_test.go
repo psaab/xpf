@@ -230,15 +230,7 @@ func absFlat8763(t *testing.T, prereq, stmtSuffix string) *ConfigTree {
 	if prereq != "" {
 		lines = append(lines, "set firewall family inet filter f1 term t1 "+prereq)
 	}
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		tree.SetPath(path)
-	}
-	return tree
+	return parseSetCommands(t, lines...)
 }
 
 func compileTree8763(tree *ConfigTree, skipNormalize bool) (*Config, error) {

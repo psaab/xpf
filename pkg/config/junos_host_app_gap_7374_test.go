@@ -19,25 +19,6 @@ import (
 // The tests below are built around that: the SECOND cell is the one that a
 // naive fix passes and a correct fix must also pass.
 
-func compileGap7374(t *testing.T, lines []string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	return cfg
-}
-
 func junosHostWarnings7374(t *testing.T, cfg *Config) []string {
 	t.Helper()
 	var out []string
@@ -69,9 +50,9 @@ func policyBase7374(apps []string, zoneServices []string) []string {
 
 // THE DEFECT: the zone admits MORE than the permit covers.
 func TestAppScopedPermitWithAGapWarns7374(t *testing.T) {
-	cfg := compileGap7374(t, policyBase7374(
+	cfg := compileSetStrict(t, policyBase7374(
 		[]string{"junos-ssh"},
-		[]string{"ssh", "https", "ping"}))
+		[]string{"ssh", "https", "ping"})...)
 	ws := junosHostWarnings7374(t, cfg)
 	found := false
 	for _, w := range ws {
@@ -94,9 +75,9 @@ func TestAppScopedPermitWithAGapWarns7374(t *testing.T) {
 // cell in this file and fails this one, which is why the fix compares the
 // permitted set against the zone's effective admit set instead.
 func TestAppScopedPermitWithNoGapIsSilent7374(t *testing.T) {
-	cfg := compileGap7374(t, policyBase7374(
+	cfg := compileSetStrict(t, policyBase7374(
 		[]string{"junos-ssh", "junos-ping"},
-		[]string{"ssh", "ping"}))
+		[]string{"ssh", "ping"})...)
 	for _, w := range junosHostWarnings7374(t, cfg) {
 		if strings.Contains(w, "application-restricted permit") {
 			t.Errorf("a permit covering ssh and ping, against a zone admitting exactly ssh "+
@@ -109,9 +90,9 @@ func TestAppScopedPermitWithNoGapIsSilent7374(t *testing.T) {
 
 // `application any` is not narrowed at all.
 func TestApplicationAnyIsSilent7374(t *testing.T) {
-	cfg := compileGap7374(t, policyBase7374(
+	cfg := compileSetStrict(t, policyBase7374(
 		[]string{"any"},
-		[]string{"ssh", "https", "ping"}))
+		[]string{"ssh", "https", "ping"})...)
 	for _, w := range junosHostWarnings7374(t, cfg) {
 		if strings.Contains(w, "application-restricted permit") {
 			t.Errorf("`application any` is not application-scoped and must not warn: %s", w)
@@ -123,9 +104,9 @@ func TestApplicationAnyIsSilent7374(t *testing.T) {
 // manufacture a gap — a false negative costs an advisory, a false positive
 // costs the advisory's credibility.
 func TestUnresolvableApplicationIsSilent7374(t *testing.T) {
-	cfg := compileGap7374(t, append(policyBase7374(nil, []string{"ssh", "https"}),
+	cfg := compileSetStrict(t, append(policyBase7374(nil, []string{"ssh", "https"}),
 		"set applications application zzcustom protocol tcp",
-		"set security policies from-zone untrust to-zone junos-host policy app-only match application zzcustom"))
+		"set security policies from-zone untrust to-zone junos-host policy app-only match application zzcustom")...)
 	for _, w := range junosHostWarnings7374(t, cfg) {
 		if strings.Contains(w, "application-restricted permit") {
 			t.Errorf("an application with no destination-port cannot be reduced to an L4 "+
@@ -138,7 +119,7 @@ func TestUnresolvableApplicationIsSilent7374(t *testing.T) {
 // the union across the zone's local addresses, so a gap introduced by an
 // interface stanza is a real gap.
 func TestPerInterfaceOverrideIsIncludedInTheAdmitSet7374(t *testing.T) {
-	cfg := compileGap7374(t, []string{
+	cfg := compileSetStrict(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.2.1/24",
 		"set security zones security-zone untrust",
 		"set security zones security-zone untrust interfaces ge-0/0/0.0 host-inbound-traffic system-services https",
@@ -147,7 +128,7 @@ func TestPerInterfaceOverrideIsIncludedInTheAdmitSet7374(t *testing.T) {
 		"set security policies from-zone untrust to-zone junos-host policy app-only match destination-address any",
 		"set security policies from-zone untrust to-zone junos-host policy app-only match application junos-ssh",
 		"set security policies from-zone untrust to-zone junos-host policy app-only then permit",
-	})
+	)
 	found := false
 	for _, w := range junosHostWarnings7374(t, cfg) {
 		if strings.Contains(w, "application-restricted permit") {
@@ -165,14 +146,14 @@ func TestPerInterfaceOverrideIsIncludedInTheAdmitSet7374(t *testing.T) {
 // The existing source/destination warnings must be unchanged — this adds a
 // dimension, it does not replace the two that already worked.
 func TestSourceScopedPermitStillWarns7374(t *testing.T) {
-	cfg := compileGap7374(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone untrust",
 		"set security zones security-zone untrust host-inbound-traffic system-services ssh",
 		"set security policies from-zone untrust to-zone junos-host policy src-only match source-address 10.0.0.0/8",
 		"set security policies from-zone untrust to-zone junos-host policy src-only match destination-address any",
 		"set security policies from-zone untrust to-zone junos-host policy src-only match application any",
 		"set security policies from-zone untrust to-zone junos-host policy src-only then permit",
-	})
+	)
 	found := false
 	for _, w := range junosHostWarnings7374(t, cfg) {
 		if strings.Contains(w, "source-restricted permit") {
@@ -196,9 +177,9 @@ func TestSourceScopedPermitStillWarns7374(t *testing.T) {
 // have closed — a fabricated finding, which is worse than the silence this
 // advisory replaced.
 func TestMixedResolvableAndUnresolvableApplicationsAreSilent7374(t *testing.T) {
-	cfg := compileGap7374(t, append(policyBase7374([]string{"junos-ssh"}, []string{"ssh", "https"}),
+	cfg := compileSetStrict(t, append(policyBase7374([]string{"junos-ssh"}, []string{"ssh", "https"}),
 		"set applications application zzcustom protocol tcp",
-		"set security policies from-zone untrust to-zone junos-host policy app-only match application zzcustom"))
+		"set security policies from-zone untrust to-zone junos-host policy app-only match application zzcustom")...)
 	for _, w := range junosHostWarnings7374(t, cfg) {
 		if strings.Contains(w, "application-restricted permit") {
 			t.Errorf("the permit names junos-ssh AND an application that cannot be reduced "+

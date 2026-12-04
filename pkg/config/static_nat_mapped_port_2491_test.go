@@ -13,13 +13,13 @@ import (
 // compileNATStatic (or the staticNATMappedPortForNode helper) leaves both
 // fields at 0 and this test goes RED.
 func TestStaticNATMappedPortCompiles(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address 203.0.113.1/32",
 		"set security nat static rule-set rs1 rule r1 match destination-port 8080",
 		"set security nat static rule-set rs1 rule r1 then static-nat prefix 10.0.0.5/32 mapped-port 80",
-	})
+	)
 
 	if len(cfg.Security.NAT.Static) != 1 {
 		t.Fatalf("expected 1 static NAT rule-set, got %d", len(cfg.Security.NAT.Static))
@@ -46,12 +46,12 @@ func TestStaticNATMappedPortCompiles(t *testing.T) {
 // TestStaticNATWholeAddressNoPort confirms the legacy whole-address 1:1 rule
 // still compiles with zero ports (no port match, no port translation).
 func TestStaticNATWholeAddressNoPort(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address 203.0.113.1/32",
 		"set security nat static rule-set rs1 rule r1 then static-nat prefix 10.0.0.5/32",
-	})
+	)
 	rule := cfg.Security.NAT.Static[0].Rules[0]
 	if rule.MatchDestinationPort != 0 || rule.MappedPort != 0 {
 		t.Fatalf("whole-address rule must carry 0 ports, got match=%d mapped=%d",

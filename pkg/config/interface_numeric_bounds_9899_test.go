@@ -34,21 +34,6 @@ import (
 // flips every RED row below back to green-accept (wrap or fallback to the
 // zero sentinel) with no warning and the quarantine/emission assertions fail.
 
-func ifaceNumFlatTree9899(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func ifaceNumWarnHas9899(warnings []string, subs ...string) bool {
 	for _, w := range warnings {
 		ok := true
@@ -103,7 +88,7 @@ func ifaceNumLenientMustWarn9899(t *testing.T, tree *ConfigTree, what string, su
 
 func ifaceNumSchemaFlat9899(t *testing.T, cmds ...string) error {
 	t.Helper()
-	return SchemaValidate(ifaceNumFlatTree9899(t, cmds...))
+	return SchemaValidate(parseSetCommands(t, cmds...))
 }
 
 func ifaceNumSchemaHier9899(t *testing.T, text string) error {
@@ -295,7 +280,7 @@ func TestInterfaceTunnelBounds9899(t *testing.T) {
 			if tc.hier != "" {
 				tree = parseHierText(t, tc.hier)
 			} else {
-				tree = ifaceNumFlatTree9899(t, tc.flat...)
+				tree = parseSetCommands(t, tc.flat...)
 			}
 			want := []string{tc.iface, tc.leaf}
 			if tc.checkRaw {
@@ -308,7 +293,7 @@ func TestInterfaceTunnelBounds9899(t *testing.T) {
 			if tc.hier != "" {
 				ltree = parseHierText(t, tc.hier)
 			} else {
-				ltree = ifaceNumFlatTree9899(t, tc.flat...)
+				ltree = parseSetCommands(t, tc.flat...)
 			}
 			cfg := ifaceNumLenientMustWarn9899(t, ltree, what, want...)
 			eps := ifaceNumEmitted9899(cfg)
@@ -365,7 +350,7 @@ func TestInterfaceTunnelBounds9899(t *testing.T) {
 			"set interfaces gr-0/0/0 tunnel destination 10.0.0.2",
 			"set interfaces gr-0/0/0 tunnel key 0",
 		}
-		cfg, err := CompileConfig(ifaceNumFlatTree9899(t, cmds...))
+		cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("valid key 0 + omitted TTL must compile: %v", err)
 		}
@@ -376,7 +361,7 @@ func TestInterfaceTunnelBounds9899(t *testing.T) {
 		if _, ok := ifaceNumEmitted9899(cfg)["gr-0/0/0"]; !ok {
 			t.Fatalf("valid tunnel with omitted TTL must still emit")
 		}
-		lcfg, err := CompileConfigLenient(ifaceNumFlatTree9899(t, cmds...))
+		lcfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("lenient valid control: %v", err)
 		}
@@ -424,7 +409,7 @@ func TestInterfaceTunnelBounds9899(t *testing.T) {
 	})
 
 	t.Run("valid ttl one flat", func(t *testing.T) {
-		cfg, err := CompileConfig(ifaceNumFlatTree9899(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set interfaces gr-0/0/1 tunnel source 10.0.1.1",
 			"set interfaces gr-0/0/1 tunnel destination 10.0.1.2",
 			"set interfaces gr-0/0/1 tunnel key 1",
@@ -538,7 +523,7 @@ func TestInterfaceVLANBounds9899(t *testing.T) {
 				if tc.hier != "" {
 					return parseHierText(t, tc.hier)
 				}
-				return ifaceNumFlatTree9899(t, tc.flat...)
+				return parseSetCommands(t, tc.flat...)
 			}
 			what := "malformed " + tc.leaf + " " + tc.raw
 			if tc.isInner {
@@ -572,7 +557,7 @@ func TestInterfaceVLANBounds9899(t *testing.T) {
 	}
 
 	t.Run("valid vlan zero untagged flat", func(t *testing.T) {
-		cfg, err := CompileConfig(ifaceNumFlatTree9899(t, "set interfaces ge-0/0/2 unit 0 vlan-id 0"))
+		cfg, err := CompileConfig(parseSetCommands(t, "set interfaces ge-0/0/2 unit 0 vlan-id 0"))
 		if err != nil {
 			t.Fatalf("VLAN 0 must compile: %v", err)
 		}
@@ -606,7 +591,7 @@ func TestInterfaceVLANBounds9899(t *testing.T) {
 	})
 
 	t.Run("valid omitted vlan flat", func(t *testing.T) {
-		cfg, err := CompileConfig(ifaceNumFlatTree9899(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set interfaces ge-0/0/2 unit 0 family inet address 10.0.50.1/24",
 		))
 		if err != nil {
@@ -623,8 +608,8 @@ func TestInterfaceVLANBounds9899(t *testing.T) {
 			"set interfaces ge-0/0/2 unit 50 vlan-id 10",
 			"set interfaces ge-0/0/2 unit 50 inner-vlan-id 0",
 		}
-		ifaceNumStrictMustContain9899(t, ifaceNumFlatTree9899(t, cmds...), "inner presence", "inner")
-		cfg := ifaceNumLenientMustWarn9899(t, ifaceNumFlatTree9899(t, cmds...), "inner presence", "inner")
+		ifaceNumStrictMustContain9899(t, parseSetCommands(t, cmds...), "inner presence", "inner")
+		cfg := ifaceNumLenientMustWarn9899(t, parseSetCommands(t, cmds...), "inner presence", "inner")
 		u := cfg.Interfaces.Interfaces["ge-0/0/2"].Units[50]
 		if u == nil {
 			t.Fatalf("lenient must KEEP range-valid inner 0")
@@ -757,8 +742,8 @@ func TestInterfaceNumericEmpty9899(t *testing.T) {
 			"set interfaces gr-0/0/0 unit 6 family inet address 10.0.6.1/24",
 		}
 		what := "explicit empty unit key"
-		ifaceNumStrictMustContain9899(t, ifaceNumFlatTree9899(t, cmds...), what, "gr-0/0/0", "key")
-		cfg := ifaceNumLenientMustWarn9899(t, ifaceNumFlatTree9899(t, cmds...), what, "gr-0/0/0", "key")
+		ifaceNumStrictMustContain9899(t, parseSetCommands(t, cmds...), what, "gr-0/0/0", "key")
+		cfg := ifaceNumLenientMustWarn9899(t, parseSetCommands(t, cmds...), what, "gr-0/0/0", "key")
 		ifc := cfg.Interfaces.Interfaces["gr-0/0/0"]
 		if ifc == nil {
 			t.Fatalf("parent must survive a unit quarantine; got nil")
@@ -783,8 +768,8 @@ func TestInterfaceNumericEmpty9899(t *testing.T) {
 			"set interfaces ge-0/0/2 unit 51 vlan-id 10",
 		}
 		what := "valueless vlan-id"
-		ifaceNumStrictMustContain9899(t, ifaceNumFlatTree9899(t, cmds...), what, "ge-0/0/2", "vlan-id")
-		cfg := ifaceNumLenientMustWarn9899(t, ifaceNumFlatTree9899(t, cmds...), what, "ge-0/0/2", "vlan-id")
+		ifaceNumStrictMustContain9899(t, parseSetCommands(t, cmds...), what, "ge-0/0/2", "vlan-id")
+		cfg := ifaceNumLenientMustWarn9899(t, parseSetCommands(t, cmds...), what, "ge-0/0/2", "vlan-id")
 		ifc := cfg.Interfaces.Interfaces["ge-0/0/2"]
 		if ifc == nil {
 			t.Fatalf("parent must survive a unit quarantine; got nil")
@@ -807,8 +792,8 @@ func TestInterfaceNumericEmpty9899(t *testing.T) {
 			"set interfaces gr-0/0/1 tunnel ttl 64",
 		}
 		what := "valueless iface ttl"
-		ifaceNumStrictMustContain9899(t, ifaceNumFlatTree9899(t, cmds...), what, "gr-0/0/0", "ttl")
-		cfg := ifaceNumLenientMustWarn9899(t, ifaceNumFlatTree9899(t, cmds...), what, "gr-0/0/0", "ttl")
+		ifaceNumStrictMustContain9899(t, parseSetCommands(t, cmds...), what, "gr-0/0/0", "ttl")
+		cfg := ifaceNumLenientMustWarn9899(t, parseSetCommands(t, cmds...), what, "gr-0/0/0", "ttl")
 		if got := cfg.Interfaces.Interfaces["gr-0/0/0"]; got != nil && got.Tunnel != nil {
 			t.Errorf("lenient must QUARANTINE gr-0/0/0 (%s); got %+v", what, got.Tunnel)
 		}
@@ -839,8 +824,8 @@ func TestInterfaceFinalUnitQuarantineSuppressesFallback9899(t *testing.T) {
 		"set interfaces gr-0/0/0 unit 5 tunnel ttl 256",
 	}
 	what := "final unit ttl 256"
-	ifaceNumStrictMustContain9899(t, ifaceNumFlatTree9899(t, cmds...), what, "gr-0/0/0", "ttl")
-	cfg := ifaceNumLenientMustWarn9899(t, ifaceNumFlatTree9899(t, cmds...), what, "gr-0/0/0", "ttl")
+	ifaceNumStrictMustContain9899(t, parseSetCommands(t, cmds...), what, "gr-0/0/0", "ttl")
+	cfg := ifaceNumLenientMustWarn9899(t, parseSetCommands(t, cmds...), what, "gr-0/0/0", "ttl")
 	ifc := cfg.Interfaces.Interfaces["gr-0/0/0"]
 	if ifc == nil {
 		t.Fatalf("parent must survive a unit quarantine; got nil")
@@ -860,7 +845,7 @@ func TestInterfaceFinalUnitQuarantineSuppressesFallback9899(t *testing.T) {
 		"set interfaces gr-0/0/1 tunnel destination 10.0.1.2",
 		"set interfaces gr-0/0/1 tunnel ttl 64",
 	}
-	cfg2, err := CompileConfigLenient(ifaceNumFlatTree9899(t, unitless...))
+	cfg2, err := CompileConfigLenient(parseSetCommands(t, unitless...))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -65,26 +65,6 @@ func compileBraceStrict7126(t *testing.T, body string) *Config {
 	return cfg
 }
 
-// compileSetStrict7126 goes through ApplySetLine (ParseSetVerbGroupedClosed +
-// SetPathQuotedGrouped), the path `set`, `load set` and display-set replay
-// take (#17288). NewParser must NOT be used for set syntax: it treats newlines
-// as whitespace and merges every line into one node, which would hide exactly
-// the shape this test exists for.
-func compileSetStrict7126(t *testing.T, cmds ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, c := range cmds {
-		if err := ApplySetLine(tree, c); err != nil {
-			t.Fatalf("ApplySetLine(%q): %v", c, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	return cfg
-}
-
 func wantValues(t *testing.T, what string, got []string, want ...string) {
 	t.Helper()
 	if len(got) != len(want) {
@@ -116,7 +96,7 @@ func ribBrace(t *testing.T, body string) *Config {
 
 func ribSet(t *testing.T, cmds ...string) *Config {
 	t.Helper()
-	return compileSetStrict7126(t, append(append([]string{}, ribPreambleSet...), cmds...)...)
+	return compileSetStrict(t, append(append([]string{}, ribPreambleSet...), cmds...)...)
 }
 
 // Site 1. The flat-set bracket (D) is the spelling that dropped; the other four
@@ -292,23 +272,23 @@ func Test_7126_EventPolicyEventsEverySpelling(t *testing.T) {
 		wantValues(t, "Events", policyEvents(t, cfg, "p1"), "ping_test_failed", "ping_test_completed")
 	})
 	t.Run("D-set-bracket", func(t *testing.T) {
-		cfg := compileSetStrict7126(t, `set event-options policy p1 events [ ping_test_failed ping_test_completed ]`)
+		cfg := compileSetStrict(t, `set event-options policy p1 events [ ping_test_failed ping_test_completed ]`)
 		wantValues(t, "Events", policyEvents(t, cfg, "p1"), "ping_test_failed", "ping_test_completed")
 	})
 	t.Run("E-set-repeat", func(t *testing.T) {
-		cfg := compileSetStrict7126(t,
+		cfg := compileSetStrict(t,
 			`set event-options policy p1 events ping_test_failed`,
 			`set event-options policy p1 events ping_test_completed`)
 		wantValues(t, "Events", policyEvents(t, cfg, "p1"), "ping_test_failed", "ping_test_completed")
 	})
 	t.Run("D-set-bracket-three-events", func(t *testing.T) {
-		cfg := compileSetStrict7126(t, `set event-options policy p1 events [ ping_test_failed ping_test_completed ping_probe_failed ]`)
+		cfg := compileSetStrict(t, `set event-options policy p1 events [ ping_test_failed ping_test_completed ping_probe_failed ]`)
 		wantValues(t, "Events", policyEvents(t, cfg, "p1"), "ping_test_failed", "ping_test_completed", "ping_probe_failed")
 	})
 	t.Run("D-set-bracket-with-a-then-clause", func(t *testing.T) {
 		// The whole point of the trigger set is the remediation it gates, so
 		// pin the drop on a policy that actually has one.
-		cfg := compileSetStrict7126(t,
+		cfg := compileSetStrict(t,
 			`set event-options policy p1 events [ ping_test_failed ping_test_completed ]`,
 			`set event-options policy p1 then change-configuration commands "set system host-name recovered"`)
 		wantValues(t, "Events", policyEvents(t, cfg, "p1"), "ping_test_failed", "ping_test_completed")
@@ -329,7 +309,7 @@ func Test_7126_SharedReaderKeepsFabricMembersIntact(t *testing.T) {
 		wantValues(t, "FabricMembers", cfg.Interfaces.Interfaces["fab0"].FabricMembers, "ge-0/0/0", "ge-0/0/1")
 	})
 	t.Run("set-bracket", func(t *testing.T) {
-		cfg := compileSetStrict7126(t, `set interfaces fab0 fabric-options member-interfaces [ ge-0/0/0 ge-0/0/1 ]`)
+		cfg := compileSetStrict(t, `set interfaces fab0 fabric-options member-interfaces [ ge-0/0/0 ge-0/0/1 ]`)
 		wantValues(t, "FabricMembers", cfg.Interfaces.Interfaces["fab0"].FabricMembers, "ge-0/0/0", "ge-0/0/1")
 	})
 }

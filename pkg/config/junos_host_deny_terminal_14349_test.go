@@ -98,10 +98,10 @@ func TestJunosHostPermitOnlySkippedOrCrossFamilyEmptyRetainsTerminalDeny(t *test
 			"set security policies from-zone untrust to-zone junos-host policy only-bad match application badType",
 			"set security policies from-zone untrust to-zone junos-host policy only-bad then permit",
 		)
-		if _, err := CompileConfig(buildJunosHostWarnTree(t, cmds)); err == nil {
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err == nil {
 			t.Fatal("fixture is not a member of the tolerant downgrade: strict CompileConfig accepted an invalid icmp-type")
 		}
-		cfg, err := CompileConfigLenient(buildJunosHostWarnTree(t, cmds))
+		cfg, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("CompileConfigLenient: %v", err)
 		}

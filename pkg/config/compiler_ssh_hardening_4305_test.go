@@ -10,7 +10,7 @@ import (
 // only root-login + key-exchange, so these were silently inert), and the
 // config must commit clean.
 func TestSSHHardeningKnobsCompiled(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		// Bracketed list (must not be truncated to the first element) plus a
 		// quoted OpenSSH `@`-suffixed name (the lexer accepts `@` when quoted).
 		"set system services ssh ciphers [ aes256-ctr aes192-ctr ]",
@@ -19,7 +19,7 @@ func TestSSHHardeningKnobsCompiled(t *testing.T) {
 		"set system services ssh client-alive-interval 120",
 		"set system services ssh client-alive-count-max 3",
 		"set system services ssh protocol-version v2",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
@@ -52,9 +52,9 @@ func TestSSHHardeningKnobsCompiled(t *testing.T) {
 // non-v2 protocol-version commits (sshd is SSH-2 only) but emits an advisory;
 // v2 is a silent no-op.
 func TestSSHProtocolVersionAdvisory(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system services ssh protocol-version v1",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)

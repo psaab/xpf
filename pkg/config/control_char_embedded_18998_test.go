@@ -552,9 +552,9 @@ func TestControlCharEmbeddedPositiveControls18998(t *testing.T) {
 	const plain = "PLAIN-EMBED-18998"
 
 	t.Run("non-secret quoted command stays rejected and legible", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
-			`set event-options policy p1 then change-configuration commands "set system host-name ` + plain + `\n"`,
-		})
+		tree := parseSetCommands(t,
+			`set event-options policy p1 then change-configuration commands "set system host-name `+plain+`\n"`,
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig must reject non-secret embedded command containing newline")
@@ -569,9 +569,9 @@ func TestControlCharEmbeddedPositiveControls18998(t *testing.T) {
 	})
 
 	t.Run("non-secret joined command stays rejected and legible", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
-			`set event-options policy p1 then change-configuration commands set system host-name "` + plain + `\n"`,
-		})
+		tree := parseSetCommands(t,
+			`set event-options policy p1 then change-configuration commands set system host-name "`+plain+`\n"`,
+		)
 		_, err := CompileConfig(tree)
 		if err == nil {
 			t.Fatal("CompileConfig must reject joined non-secret embedded command containing newline")
@@ -616,10 +616,10 @@ event-options {
 	})
 
 	t.Run("clean credentialed embedded command still compiles cleanly", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			`set event-options policy p1 events ping_test_failed`,
 			`set event-options policy p1 then change-configuration commands "set security ike policy pol1 pre-shared-key ascii-text CLEAN-18998-OK"`,
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("clean embedded credential command must compile, got: %v", err)
 		}

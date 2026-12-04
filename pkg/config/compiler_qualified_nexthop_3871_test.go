@@ -19,11 +19,11 @@ func findStaticRoute3871(t *testing.T, routes []*StaticRoute, dest string) *Stat
 // Preference. RED-on-revert: the qualified preference/metric are dropped
 // (both next-hops equal-cost) (#3871).
 func TestQualifiedNextHopCarriesPerNHPreference_3871(t *testing.T) {
-	c := compileSets3870(t, []string{
+	c := compileSetStrict(t,
 		"set routing-options static route 10.5.0.0/16 next-hop 10.0.0.1",
 		"set routing-options static route 10.5.0.0/16 qualified-next-hop 10.0.0.2 preference 250",
 		"set routing-options static route 10.5.0.0/16 qualified-next-hop 10.0.0.2 metric 7",
-	})
+	)
 	r := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.5.0.0/16")
 	if len(r.NextHops) != 2 {
 		t.Fatalf("NextHops = %d, want 2 (primary + qualified backup): %+v", len(r.NextHops), r.NextHops)
@@ -54,10 +54,10 @@ func TestQualifiedNextHopCarriesPerNHPreference_3871(t *testing.T) {
 // A plain multi next-hop list must NOT acquire any per-next-hop preference —
 // it is equal-cost ECMP, kept distinct from the floating qualified backup.
 func TestPlainNextHopHasNoPerNHPreference_3871(t *testing.T) {
-	c := compileSets3870(t, []string{
+	c := compileSetStrict(t,
 		"set routing-options static route 10.6.0.0/16 next-hop 10.0.0.1",
 		"set routing-options static route 10.6.0.0/16 next-hop 10.0.0.2",
-	})
+	)
 	r := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.6.0.0/16")
 	for _, nh := range r.NextHops {
 		if nh.HasPreference || nh.HasMetric {

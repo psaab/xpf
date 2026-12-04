@@ -72,10 +72,10 @@ func TestCommunityBracketPipeStrictLenient17977(t *testing.T) {
 		"set policy-options policy-statement P term t-reject from community C17977",
 		"set policy-options policy-statement P term t-reject then reject",
 	}
-	if _, err := CompileConfig(buildTree9007(t, lines...)); err == nil || !strings.Contains(err.Error(), "17977") {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil || !strings.Contains(err.Error(), "17977") {
 		t.Fatalf("strict compile of negated-bracket pipe member = %v, want #17977 refusal", err)
 	}
-	cfg, err := CompileConfigLenient(buildTree9007(t, lines...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
 	}

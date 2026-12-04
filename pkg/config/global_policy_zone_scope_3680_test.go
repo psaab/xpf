@@ -36,7 +36,7 @@ func TestIsWildcardZone(t *testing.T) {
 // guard. It compiles globals written with the EXPLICIT `any` token (not omitted
 // scope) and asserts GlobalPolicyAppliesToZone selects the right zones.
 func TestGlobalPolicyAppliesToZoneExplicitAny(t *testing.T) {
-	tree := build3148Tree(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security zones security-zone dmz",
@@ -100,7 +100,7 @@ func TestGlobalPolicyAppliesToZoneExplicitAny(t *testing.T) {
 // over-include: a fully scoped global (concrete from AND to zone, no wildcard)
 // applies ONLY to its two named zones, never to an unrelated third zone.
 func TestGlobalPolicyAppliesToZoneScopedNoOverInclusion(t *testing.T) {
-	tree := build3148Tree(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security zones security-zone dmz",

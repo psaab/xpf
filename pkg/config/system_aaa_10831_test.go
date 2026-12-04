@@ -5,21 +5,6 @@ import (
 	"testing"
 )
 
-func aaaTree10831(t *testing.T, commands ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, command := range commands {
-		path, err := ParseSetCommand(command)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", command, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", command, err)
-		}
-	}
-	return tree
-}
-
 func assertAAARefused10831(t *testing.T, err error, leaf string) {
 	t.Helper()
 	if err == nil {
@@ -43,7 +28,7 @@ func TestJunosAAAStanzasRejectedAtStrictCompile10831(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.leaf, func(t *testing.T) {
-			tree := aaaTree10831(t, tc.command)
+			tree := parseSetCommands(t, tc.command)
 			checks := []struct {
 				name string
 				run  func() error
@@ -71,7 +56,7 @@ func TestJunosAAAStanzasWarnOnLenientCompile10831(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.leaf, func(t *testing.T) {
-			tree := aaaTree10831(t, tc.command)
+			tree := parseSetCommands(t, tc.command)
 			for _, compile := range []struct {
 				name string
 				run  func(*ConfigTree) (*Config, error)
@@ -99,7 +84,7 @@ func TestJunosAAAStanzasWarnOnLenientCompile10831(t *testing.T) {
 }
 
 func TestJunosAAAStanzaInAppliedGroupRejected10831(t *testing.T) {
-	tree := aaaTree10831(t,
+	tree := parseSetCommands(t,
 		"set groups aaa system tacplus-server 192.0.2.30 secret example",
 		"set apply-groups aaa")
 	assertAAARefused10831(t, func() error { _, err := CompileConfig(tree); return err }(), "tacplus-server")
@@ -107,7 +92,7 @@ func TestJunosAAAStanzaInAppliedGroupRejected10831(t *testing.T) {
 }
 
 func TestLocalSystemConfigStillCompiles10831(t *testing.T) {
-	tree := aaaTree10831(t, "set system host-name fw1")
+	tree := parseSetCommands(t, "set system host-name fw1")
 	if err := SchemaValidate(tree); err != nil {
 		t.Fatalf("SchemaValidate local system config: %v", err)
 	}

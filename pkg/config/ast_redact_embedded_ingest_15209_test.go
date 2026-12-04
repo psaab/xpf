@@ -20,21 +20,6 @@ import (
 // original must ingest cleanly and the compiled ThenCommands must stay raw,
 // so the fix cannot be satisfied by refusing event policies wholesale.
 
-func embeddedIngest15209FlatTree(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		toks, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(toks); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 // TestEmbeddedRedactedPlaceholderIngestRefused15209 is the decisive
 // regression: every RedactedClone shape of an embedded credential command,
 // re-ingested, must be refused by checkRedactionPlaceholder with the secret
@@ -48,7 +33,7 @@ func TestEmbeddedRedactedPlaceholderIngestRefused15209(t *testing.T) {
 		`set event-options policy p1 then change-configuration commands "set system host-name foo"`,
 		`set event-options policy p1 then change-configuration commands "set system login user bob class operator"`,
 	}
-	cleartext := embeddedIngest15209FlatTree(t, clearLines...)
+	cleartext := parseSetCommands(t, clearLines...)
 
 	// Premise: RedactedClone masks the embedded PSK (the #14413 display fix),
 	// so the export an operator re-applies really carries the placeholder
@@ -139,7 +124,7 @@ event-options {
 }
 `)
 
-	unquoted := embeddedIngest15209FlatTree(t,
+	unquoted := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		`set event-options policy p1 then change-configuration commands set security ike policy p1 pre-shared-key ascii-text `+psk,
 	)
@@ -178,7 +163,7 @@ event-options {
 // ingests cleanly.
 func TestEmbeddedRedactedURLIngestRefused15209(t *testing.T) {
 	const urlSecret = "URLTOKEN15209"
-	cleartext := embeddedIngest15209FlatTree(t,
+	cleartext := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		`set event-options policy p1 then change-configuration commands "set system services dynamic-dns provider dy url https://user:`+urlSecret+`@dyn.example.com/upd"`,
 	)
@@ -212,16 +197,16 @@ func TestEmbeddedRedactedURLIngestRefused15209(t *testing.T) {
 // TestEmbeddedNonSetPlaceholderIngestRefused16726.)
 func TestEmbeddedNonSecretPlaceholderIngestAllowed15209(t *testing.T) {
 	cases := map[string]*ConfigTree{
-		"non-secret host-name command": embeddedIngest15209FlatTree(t,
+		"non-secret host-name command": parseSetCommands(t,
 			`set event-options policy p1 events ping_test_failed`,
 			`set event-options policy p1 then change-configuration commands "set system host-name `+SecretDataPlaceholder+`"`),
-		"GRE key command": embeddedIngest15209FlatTree(t,
+		"GRE key command": parseSetCommands(t,
 			`set event-options policy p1 events ping_test_failed`,
 			`set event-options policy p1 then change-configuration commands "set interfaces gr-0-0-0 unit 0 tunnel key `+SecretDataPlaceholder+`"`),
-		"delete PSK command (no value minted)": embeddedIngest15209FlatTree(t,
+		"delete PSK command (no value minted)": parseSetCommands(t,
 			`set event-options policy p1 events ping_test_failed`,
 			`set event-options policy p1 then change-configuration commands "delete security ike policy p1 pre-shared-key"`),
-		"clean commands only": embeddedIngest15209FlatTree(t,
+		"clean commands only": parseSetCommands(t,
 			`set event-options policy p1 events ping_test_failed`,
 			`set event-options policy p1 then change-configuration commands "set system host-name foo"`,
 			`set event-options policy p1 then change-configuration commands "set system login user bob class operator"`),
@@ -244,7 +229,7 @@ func TestEmbeddedNonSecretPlaceholderIngestAllowed15209(t *testing.T) {
 // see the lexer check below.) A placeholder glued inside a larger token
 // must NOT be refused (RedactedClone replaces whole tokens).
 func TestEmbeddedPlaceholderDirectToken15209(t *testing.T) {
-	direct := embeddedIngest15209FlatTree(t,
+	direct := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		`set event-options policy p1 then change-configuration commands set security ike policy p1 pre-shared-key ascii-text "`+SecretDataPlaceholder+`"`,
 	)
@@ -254,7 +239,7 @@ func TestEmbeddedPlaceholderDirectToken15209(t *testing.T) {
 		t.Fatalf("err = %v, want errRedactionPlaceholderIngest", err)
 	}
 
-	glued := embeddedIngest15209FlatTree(t,
+	glued := parseSetCommands(t,
 		`set event-options policy p1 events ping_test_failed`,
 		`set event-options policy p1 then change-configuration commands set security ike policy p1 pre-shared-key ascii-text x`+SecretDataPlaceholder+`y`,
 	)

@@ -25,25 +25,6 @@ func wgTunnel5618(iface string, unit int, port int, priv, peer string) []string 
 	}
 }
 
-func compileWarn5618(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("CompileConfig: %v (a #5618 plaintext advisory must NEVER reject)", err)
-	}
-	return cfg
-}
-
 func plaintextWarnings5618(cfg *Config) []string {
 	var out []string
 	for _, w := range cfg.Warnings {
@@ -69,7 +50,7 @@ func plaintextWarnings5618(cfg *Config) []string {
 func TestWGPlaintextWarningScopesTheZoneToTheDataplanePath(t *testing.T) {
 	lines := wgTunnel5618("wg0", 0, 51820, wgKeyA, wgKeyB)
 	lines = append(lines, "set security zones security-zone vpn interfaces wg0.0")
-	cfg := compileWarn5618(t, lines...)
+	cfg := compileSetStrict(t, lines...)
 
 	got := plaintextWarnings5618(cfg)
 	if len(got) != 1 {
@@ -151,7 +132,7 @@ func TestWGPlaintextWarningScopesTheZoneToTheDataplanePath(t *testing.T) {
 // guard" claim was wrong — #3110 fenced every tier against zone 0, and #6682
 // made an unzoned ingress an explicit deny.)
 func TestWGPlaintextWarningFiresForUnzonedTunnel(t *testing.T) {
-	cfg := compileWarn5618(t, wgTunnel5618("wg0", 0, 51820, wgKeyA, wgKeyB)...)
+	cfg := compileSetStrict(t, wgTunnel5618("wg0", 0, 51820, wgKeyA, wgKeyB)...)
 
 	got := plaintextWarnings5618(cfg)
 	if len(got) != 1 {
@@ -200,7 +181,7 @@ func TestWGPlaintextWarningReadsBracketedZoneList(t *testing.T) {
 	lines = append(lines, wgTunnel5618("wg0", 0, 51820, wgKeyA, wgKeyB)...)
 	lines = append(lines, wgTunnel5618("wg1", 0, 51821, wgKeyB, wgKeyC)...)
 	lines = append(lines, "set security zones security-zone vpn interfaces [ wg0.0 wg1.0 ]")
-	cfg := compileWarn5618(t, lines...)
+	cfg := compileSetStrict(t, lines...)
 
 	got := plaintextWarnings5618(cfg)
 	if len(got) != 1 {
@@ -234,7 +215,7 @@ func TestWGPlaintextWarningReadsBracketedZoneList(t *testing.T) {
 // binding exactly like a WireGuard one, so a predicate keyed on the exclusion
 // flag alone would fire here and be wrong.
 func TestWGPlaintextWarningIsQuietWithoutWireGuard(t *testing.T) {
-	cfg := compileWarn5618(t,
+	cfg := compileSetStrict(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 		"set interfaces gr-0/0/0 unit 0 tunnel source 10.0.1.1",
@@ -270,7 +251,7 @@ func TestWGPlaintextWarningNeverRejects(t *testing.T) {
 			wgTunnel5618("wg1", 0, 51821, wgKeyB, wgKeyC)...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := compileWarn5618(t, tc.lines...)
+			cfg := compileSetStrict(t, tc.lines...)
 			if len(plaintextWarnings5618(cfg)) == 0 {
 				t.Error("expected at least one #5618 advisory")
 			}
@@ -291,7 +272,7 @@ func TestWGPlaintextWarningIsAggregatedToOne(t *testing.T) {
 				lines = append(lines, wgTunnel5618(
 					fmt.Sprintf("wg%d", i), 0, 51820+i, keys[i], keys[(i+1)%len(keys)])...)
 			}
-			cfg := compileWarn5618(t, lines...)
+			cfg := compileSetStrict(t, lines...)
 			got := plaintextWarnings5618(cfg)
 			if len(got) != 1 {
 				t.Fatalf("want exactly 1 aggregated advisory for %d tunnels, got %d: %v",
@@ -316,7 +297,7 @@ func TestWGPlaintextWarningSeparatesZonedFromUnzoned(t *testing.T) {
 	lines = append(lines, wgTunnel5618("wg0", 0, 51820, wgKeyA, wgKeyB)...)
 	lines = append(lines, wgTunnel5618("wg1", 0, 51821, wgKeyB, wgKeyC)...)
 	lines = append(lines, "set security zones security-zone vpn interfaces wg0.0")
-	cfg := compileWarn5618(t, lines...)
+	cfg := compileSetStrict(t, lines...)
 
 	got := plaintextWarnings5618(cfg)
 	if len(got) != 1 {
@@ -369,7 +350,7 @@ func TestWGPlaintextWarningMatchesZoneAcrossSpellings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := wgTunnel5618("wg0", tc.unit, 51820, wgKeyA, wgKeyB)
 			lines = append(lines, "set security zones security-zone vpn interfaces "+tc.zoneRef)
-			cfg := compileWarn5618(t, lines...)
+			cfg := compileSetStrict(t, lines...)
 			got := plaintextWarnings5618(cfg)
 			if len(got) != 1 {
 				t.Fatalf("want exactly 1 advisory, got %d: %v", len(got), got)
@@ -402,7 +383,7 @@ func TestWGPlaintextWarningDoesNotFanAZoneSideways(t *testing.T) {
 	lines = append(lines, wgTunnel5618("wg0", 0, 51820, wgKeyA, wgKeyB)...)
 	lines = append(lines, wgTunnel5618("wg0", 1, 51821, wgKeyB, wgKeyC)...)
 	lines = append(lines, "set security zones security-zone vpn interfaces wg0.0")
-	cfg := compileWarn5618(t, lines...)
+	cfg := compileSetStrict(t, lines...)
 
 	got := plaintextWarnings5618(cfg)
 	if len(got) != 1 {
@@ -472,7 +453,7 @@ interfaces {
 // be called `wg5`. Both directions are pinned here.
 func TestWGPlaintextWarningIsNotNameShaped(t *testing.T) {
 	t.Run("wg_named_nic_with_no_tunnel_is_quiet", func(t *testing.T) {
-		cfg := compileWarn5618(t,
+		cfg := compileSetStrict(t,
 			"set interfaces wg5 unit 0 family inet address 192.0.2.1/24",
 			"set security zones security-zone trust interfaces wg5.0",
 		)
@@ -484,7 +465,7 @@ func TestWGPlaintextWarningIsNotNameShaped(t *testing.T) {
 	t.Run("non_wg_named_tunnel_still_fires", func(t *testing.T) {
 		lines := wgTunnel5618("vpn-a", 0, 51820, wgKeyA, wgKeyB)
 		lines = append(lines, "set security zones security-zone vpn interfaces vpn-a.0")
-		cfg := compileWarn5618(t, lines...)
+		cfg := compileSetStrict(t, lines...)
 		got := plaintextWarnings5618(cfg)
 		if len(got) != 1 {
 			t.Fatalf("want exactly 1 advisory for a WireGuard tunnel on a non-`wg` "+

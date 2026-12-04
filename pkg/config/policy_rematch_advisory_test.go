@@ -42,9 +42,9 @@ func findPolicyRematchExtensiveAdvisory(cfg *Config) string {
 // The bare knob must compile (recorded on SecurityConfig, not dropped) AND —
 // now that the modified-policy re-eval core ships — emit NO advisory.
 func TestPolicyRematchAdvisory_BareEnforcedNoWarn(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security policies policy-rematch",
-	})
+	)
 	if !cfg.Security.PolicyRematch {
 		t.Fatal("policy-rematch did not compile onto Security.PolicyRematch (silent drop)")
 	}
@@ -66,9 +66,9 @@ func TestPolicyRematchAdvisory_BareEnforcedNoWarn(t *testing.T) {
 // advisory" is also what an unparsed stanza produces, so the absence of a
 // warning proves nothing on its own.
 func TestPolicyRematchAdvisory_Extensive(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security policies policy-rematch extensive",
-	})
+	)
 	if !cfg.Security.PolicyRematch {
 		t.Fatal("policy-rematch extensive did not set Security.PolicyRematch")
 	}
@@ -85,9 +85,9 @@ func TestPolicyRematchAdvisory_Extensive(t *testing.T) {
 
 // No policy-rematch stanza: no advisory, no false positive, no nil-deref.
 func TestPolicyRematchAdvisory_AbsentNoWarn(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone trust",
-	})
+	)
 	if cfg.Security.PolicyRematch {
 		t.Fatal("PolicyRematch set with no policy-rematch stanza")
 	}

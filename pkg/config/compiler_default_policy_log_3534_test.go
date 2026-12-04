@@ -5,25 +5,6 @@ import (
 	"testing"
 )
 
-// buildDefaultPolicyLogTree parses flat set commands via the ParseSetCommand +
-// SetPath loop the CLI uses (NewParser merges newline-separated set lines into
-// one node and must not be used for set syntax — see CLAUDE.md "Testing flat
-// set syntax").
-func buildDefaultPolicyLogTree(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestDefaultPolicyLogCompiles is the #3534 fail-on-revert guard for the config
 // compile path: `set security policies default-policy-log session-init/
 // session-close` must set SecurityConfig.DefaultPolicyLogSessionInit/Close.
@@ -75,7 +56,7 @@ func TestDefaultPolicyLogCompiles(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildDefaultPolicyLogTree(t, tc.cmds)
+			tree := parseSetCommands(t, tc.cmds...)
 			cfg, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("CompileConfig: %v", err)
@@ -97,12 +78,12 @@ func TestDefaultPolicyLogCompiles(t *testing.T) {
 // and still rejects bogus values).
 func TestDefaultPolicyLogSchemaValidates(t *testing.T) {
 	for _, flag := range []string{"session-init", "session-close"} {
-		tree := buildDefaultPolicyLogTree(t, []string{
+		tree := parseSetCommands(t,
 			"set interfaces eth0 unit 0 family inet address 10.0.0.1/24",
 			"set security zones security-zone trust interfaces eth0",
 			"set security policies default-policy permit-all",
-			"set security policies default-policy-log " + flag,
-		})
+			"set security policies default-policy-log "+flag,
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("CompileConfig(%q): %v", flag, err)
 		}
@@ -112,9 +93,9 @@ func TestDefaultPolicyLogSchemaValidates(t *testing.T) {
 	}
 	// The action enum leaf is unchanged: a bogus default-policy value is still
 	// rejected (sibling-leaf shape preserves the #3065 enum guard).
-	bogus := buildDefaultPolicyLogTree(t, []string{
+	bogus := parseSetCommands(t,
 		"set security policies default-policy allow-everything",
-	})
+	)
 	if err := SchemaValidate(bogus); err == nil {
 		t.Errorf("SchemaValidate accepted bogus default-policy value (enum guard regressed)")
 	}
@@ -134,11 +115,11 @@ func TestDefaultPolicyLogInertUnderDenyWarns(t *testing.T) {
 		{"reject", "reject-all"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildDefaultPolicyLogTree(t, []string{
-				"set security policies default-policy " + tc.action,
+			tree := parseSetCommands(t,
+				"set security policies default-policy "+tc.action,
 				"set security policies default-policy-log session-init",
 				"set security policies default-policy-log session-close",
-			})
+			)
 			cfg, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("CompileConfig: %v", err)
@@ -167,11 +148,11 @@ func TestDefaultPolicyLogInertUnderDenyWarns(t *testing.T) {
 // under default-policy permit-all the session-init/close records DO fire, so no
 // inert warning is emitted.
 func TestDefaultPolicyLogPermitNoWarn(t *testing.T) {
-	tree := buildDefaultPolicyLogTree(t, []string{
+	tree := parseSetCommands(t,
 		"set security policies default-policy permit-all",
 		"set security policies default-policy-log session-init",
 		"set security policies default-policy-log session-close",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)

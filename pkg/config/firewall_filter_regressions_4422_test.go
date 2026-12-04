@@ -83,7 +83,7 @@ func TestFilterBarePortKeywordRejected_4422(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatal("bare `from port` (not modeled by xpf) must be rejected at " +
@@ -172,7 +172,7 @@ func TestFilterTCPEstablishedInitialRejected_4422(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("`from %s` (not modeled) must be rejected at commit — "+
@@ -249,7 +249,7 @@ func TestFilterSourcePortOnICMPRejected_4422(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("source-port on non-port protocol %q must be rejected at "+

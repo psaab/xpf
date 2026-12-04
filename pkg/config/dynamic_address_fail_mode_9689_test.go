@@ -5,12 +5,12 @@ import "testing"
 // TestDynamicAddressFailModeCompiles9689: `profile fail-mode` reaches the
 // compiled binding, and an omitted leaf leaves the default (retain).
 func TestDynamicAddressFailModeCompiles9689(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security dynamic-address feed-server partners url https://example.test/partners",
 		"set security dynamic-address address-name allow-partners profile feed-name partners",
 		"set security dynamic-address address-name allow-partners profile fail-mode drop",
 		"set security dynamic-address address-name deny-threats profile feed-name partners",
-	})
+	)
 	if b := cfg.Security.DynamicAddress.AddressBindings["allow-partners"]; b == nil || b.FailMode != "drop" {
 		t.Fatalf("allow-partners compiled as %+v, want FailMode drop", b)
 	}

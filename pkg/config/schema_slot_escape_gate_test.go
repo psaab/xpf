@@ -568,7 +568,9 @@ func unsupportedLeafRefusal12553(site string) string {
 		if err != nil {
 			return ""
 		}
-		tr.SetPath(pth)
+		if err := tr.SetPath(pth); err != nil {
+			return ""
+		}
 	}
 	_, err := CompileConfig(tr)
 	if err == nil {
@@ -604,7 +606,9 @@ func familyAnyRefusal9017(site string) string {
 		if err != nil {
 			return ""
 		}
-		tr.SetPath(pth)
+		if err := tr.SetPath(pth); err != nil {
+			return ""
+		}
 	}
 	_, err := CompileConfig(tr)
 	if err == nil {
@@ -634,7 +638,9 @@ func portMirroringEgressRefusal15256(site string) string {
 		if err != nil {
 			return ""
 		}
-		tr.SetPath(pth)
+		if err := tr.SetPath(pth); err != nil {
+			return ""
+		}
 	}
 	_, err := CompileConfig(tr)
 	if err == nil {

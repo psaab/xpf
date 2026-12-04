@@ -78,7 +78,7 @@ func TestWireguardDegeneratePrivateKeyRefused14373(t *testing.T) {
 		{"order-8 encoding as private key", "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildTree4953(t, wg14373Lines(tc.priv, wg14373ValidPeer, "")))
+			_, err := CompileConfig(parseSetCommands(t, wg14373Lines(tc.priv, wg14373ValidPeer, "")...))
 			if err == nil {
 				t.Fatalf("strict commit must refuse a degenerate WireGuard private key (%s); it clamps to a publicly known scalar", tc.name)
 			}
@@ -96,7 +96,7 @@ func TestWireguardDegeneratePrivateKeyRefused14373(t *testing.T) {
 func TestWireguardDegeneratePeerKeyRefused14373(t *testing.T) {
 	for _, tc := range wg14373SmallOrderPeerKeys {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, tc.hex, "")))
+			_, err := CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, tc.hex, "")...))
 			if err == nil {
 				t.Fatalf("strict commit must refuse small-order peer public key %s; DH against it is zero/enumerable", tc.name)
 			}
@@ -107,7 +107,7 @@ func TestWireguardDegeneratePeerKeyRefused14373(t *testing.T) {
 	}
 	// An all-same-byte peer key that is not itself small-order (0xFF…FF
 	// masks to u=p-1) is still a publicly known constant.
-	_, err := CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, strings.Repeat("f", 64), "")))
+	_, err := CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, strings.Repeat("f", 64), "")...))
 	if err == nil {
 		t.Fatal("strict commit must refuse an all-0xFF peer public key (publicly known constant)")
 	}
@@ -120,7 +120,7 @@ func TestWireguardDegeneratePresharedKeyRefused14373(t *testing.T) {
 		{"small-order explicit PSK", "01" + strings.Repeat("0", 62)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, tc.psk)))
+			_, err := CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, tc.psk)...))
 			if err == nil {
 				t.Fatalf("strict commit must refuse a degenerate explicit preshared key (%s); it is a publicly known constant, not a secret", tc.name)
 			}
@@ -169,24 +169,24 @@ func TestWireguardDegenerateValidatorDirect14373(t *testing.T) {
 
 func TestWireguardValidKeysStillCommit14373(t *testing.T) {
 	// Valid keys + a real PSK commit clean.
-	if _, err := CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, wg14373ValidPSK))); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, wg14373ValidPSK)...)); err != nil {
 		t.Fatalf("valid keys with a preshared key must commit, got: %v", err)
 	}
 	// Absent PSK still means "no PSK" — the degenerate gate must not
 	// change that semantics (the all-zero Noise PSK is the protocol's
 	// own no-PSK value; only an EXPLICIT degenerate string is refused).
-	if _, err := CompileConfig(buildTree4953(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, ""))); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, wg14373Lines(wg14373ValidPriv, wg14373ValidPeer, "")...)); err != nil {
 		t.Fatalf("valid keys without a preshared key must commit, got: %v", err)
 	}
 	// Case is not degeneracy: the same key spelled in upper-case hex is
 	// the same valid key.
 	upper := wg14373Lines(strings.ToUpper(wg14373ValidPriv), strings.ToUpper(wg14373ValidPeer), "")
-	if _, err := CompileConfig(buildTree4953(t, upper)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, upper...)); err != nil {
 		t.Fatalf("upper-case spelling of valid keys must commit, got: %v", err)
 	}
 	// A key that merely STARTS with a zero byte is not degenerate.
 	almostZero := "00" + strings.Repeat("b7", 31)
-	if _, err := CompileConfig(buildTree4953(t, wg14373Lines(almostZero, wg14373ValidPeer, ""))); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, wg14373Lines(almostZero, wg14373ValidPeer, "")...)); err != nil {
 		t.Fatalf("a key with one leading zero byte must commit, got: %v", err)
 	}
 }
@@ -196,7 +196,7 @@ func TestWireguardValidKeysStillCommit14373(t *testing.T) {
 // the operator sees why the tunnel will not come up (the Rust hydrate
 // drops the row fail-closed).
 func TestWireguardDegenerateLenientWarns14373(t *testing.T) {
-	tree := buildTree4953(t, wg14373Lines(strings.Repeat("0", 64), wg14373ValidPeer, ""))
+	tree := parseSetCommands(t, wg14373Lines(strings.Repeat("0", 64), wg14373ValidPeer, "")...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient load must not brick on a degenerate key, got: %v", err)

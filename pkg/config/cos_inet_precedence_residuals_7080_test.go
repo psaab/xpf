@@ -11,52 +11,6 @@ import (
 // the DS field. Four review follow-ups were filed because the surfaces around
 // it were not extended with it. These are the two compiler-side ones.
 
-func cosINetTree7080(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, ln := range lines {
-		path, err := ParseSetCommand(ln)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", ln, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", ln, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("CompileConfig: %v", err)
-	}
-	return cfg
-}
-
-// cosINetTree7080Lenient is the tolerant-path twin, for fixtures that
-// DELIBERATELY carry a dangling class-of-service interface reference.
-//
-// #7337 made those references a hard commit error, so a fixture built to
-// exercise the WARNING must compile on the path where a warning is still what
-// happens. Loosening the shared strict helper instead would silently remove
-// the strict check from every other test in this file — those tests would keep
-// passing while no longer proving anything about commit behaviour.
-func cosINetTree7080Lenient(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, ln := range lines {
-		path, err := ParseSetCommand(ln)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", ln, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", ln, err)
-		}
-	}
-	cfg, err := CompileConfigLenient(tree)
-	if err != nil {
-		t.Fatalf("CompileConfigLenient: %v", err)
-	}
-	return cfg
-}
-
 // #7084: the collector accepted DECIMAL 0..7 only, so the two spellings Junos
 // actually uses were rejected at commit.
 //
@@ -78,7 +32,7 @@ func TestINetPrecedenceCodePointSpellings_7084(t *testing.T) {
 		{"net-control", 7},
 	} {
 		t.Run(tc.token, func(t *testing.T) {
-			cfg := cosINetTree7080(t,
+			cfg := compileSetStrict(t,
 				"set class-of-service forwarding-classes queue 0 BE",
 				"set class-of-service classifiers inet-precedence C forwarding-class BE loss-priority low code-points "+tc.token,
 			)
@@ -133,7 +87,7 @@ func TestUndefinedINetPrecedenceClassifierWarns_7081(t *testing.T) {
 	// #7337 made a dangling class-of-service interface reference a hard commit
 	// error, so this fixture compiles on the TOLERANT path — the one where the
 	// warning under test is still the outcome. The warning itself is unchanged.
-	cfg := cosINetTree7080Lenient(t,
+	cfg := compileSetLenient(t,
 		"set class-of-service forwarding-classes queue 0 BE",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set class-of-service interfaces ge-0/0/0 unit 0 classifiers inet-precedence NOPE",
@@ -152,7 +106,7 @@ func TestUndefinedINetPrecedenceClassifierWarns_7081(t *testing.T) {
 // see in their own config — a confident wrong name.
 func TestDefinedINetPrecedenceClassifierDoesNotWarn_7081(t *testing.T) {
 	t.Run("with entries", func(t *testing.T) {
-		cfg := cosINetTree7080(t,
+		cfg := compileSetStrict(t,
 			"set class-of-service forwarding-classes queue 0 BE",
 			"set class-of-service classifiers inet-precedence REAL forwarding-class BE loss-priority low code-points 5",
 			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
@@ -163,7 +117,7 @@ func TestDefinedINetPrecedenceClassifierDoesNotWarn_7081(t *testing.T) {
 		}
 	})
 	t.Run("defined but no entries", func(t *testing.T) {
-		cfg := cosINetTree7080(t,
+		cfg := compileSetStrict(t,
 			"set class-of-service classifiers inet-precedence EMPTY",
 			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 			"set class-of-service interfaces ge-0/0/0 unit 0 classifiers inet-precedence EMPTY",
@@ -191,7 +145,7 @@ func TestDefinedINetPrecedenceClassifierDoesNotWarn_7081(t *testing.T) {
 // not materialize, which is the #hb166 T-4 shape. The scheduler-map resolves
 // (so the interface IS admitted to CoS) but covers a different class.
 func TestINetPrecedenceBlackholeWarns_7082(t *testing.T) {
-	cfg := cosINetTree7080(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 0 BE",
 		"set class-of-service forwarding-classes queue 5 VOICE",
 		"set class-of-service schedulers S transmit-rate percent 10",
@@ -211,7 +165,7 @@ func TestINetPrecedenceBlackholeWarns_7082(t *testing.T) {
 // The control: the same shape with the class MATERIALIZED must stay silent, or
 // the arm would be "correct" by warning unconditionally.
 func TestINetPrecedenceMaterializedDoesNotWarn_7082(t *testing.T) {
-	cfg := cosINetTree7080(t,
+	cfg := compileSetStrict(t,
 		"set class-of-service forwarding-classes queue 5 VOICE",
 		"set class-of-service schedulers S transmit-rate percent 10",
 		"set class-of-service scheduler-maps M forwarding-class VOICE scheduler S",

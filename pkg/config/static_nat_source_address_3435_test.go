@@ -6,13 +6,13 @@ import "testing"
 // source-address` is compiled onto both the singular SourceAddress (back-compat,
 // e.g. the NAT64 "::/0" readers) and the full SourceAddresses list.
 func TestStaticNATSourceAddressSingle(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address 203.0.113.5/32",
 		"set security nat static rule-set rs1 rule r1 match source-address 198.51.100.0/24",
 		"set security nat static rule-set rs1 rule r1 then static-nat prefix 10.0.0.5/32",
-	})
+	)
 	if len(cfg.Security.NAT.Static) != 1 || len(cfg.Security.NAT.Static[0].Rules) != 1 {
 		t.Fatalf("expected 1 static NAT rule-set with 1 rule, got %+v", cfg.Security.NAT.Static)
 	}
@@ -31,13 +31,13 @@ func TestStaticNATSourceAddressSingle(t *testing.T) {
 // multi-prefix source scope silently lost its tail. Reverting compileNATStatic
 // to the scalar read makes this fail (len != 3).
 func TestStaticNATSourceAddressBracketList(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone untrust",
 		"set security nat static rule-set rs1 from zone untrust",
 		"set security nat static rule-set rs1 rule r1 match destination-address 203.0.113.5/32",
 		"set security nat static rule-set rs1 rule r1 match source-address [ 198.51.100.0/24 203.0.113.200/32 192.0.2.0/24 ]",
 		"set security nat static rule-set rs1 rule r1 then static-nat prefix 10.0.0.5/32",
-	})
+	)
 	rule := cfg.Security.NAT.Static[0].Rules[0]
 	want := []string{"198.51.100.0/24", "203.0.113.200/32", "192.0.2.0/24"}
 	if len(rule.SourceAddresses) != len(want) {

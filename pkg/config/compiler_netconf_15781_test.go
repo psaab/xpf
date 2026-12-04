@@ -52,7 +52,7 @@ func TestNetconfSSHInertWarning15781(t *testing.T) {
 				c = compileText13089(t, tc.text)
 			} else {
 				var err error
-				c, err = CompileConfig(buildTree4303(t, tc.sets))
+				c, err = CompileConfig(parseSetCommands(t, tc.sets...))
 				if err != nil {
 					t.Fatalf("compile: %v", err)
 				}

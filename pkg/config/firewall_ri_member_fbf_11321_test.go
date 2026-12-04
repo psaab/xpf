@@ -25,7 +25,7 @@ func memberFBFTree11321(t *testing.T, family, ownerType string) *ConfigTree {
 		"set firewall family " + filterFamily + " filter " + filterName + " term steer then routing-instance steer-ri",
 		"set interfaces ge-0/0/1 unit 0 family " + filterFamily + " filter input " + filterName,
 	}
-	return buildFilterTree(t, commands...)
+	return parseSetCommands(t, commands...)
 }
 
 // #11321: a VRF member's kernel lookup is intercepted by the earlier l3mdev
@@ -84,7 +84,7 @@ func TestFBFOnRoutingInstanceMemberWarnsOnTolerantLoad11321(t *testing.T) {
 // Bare RI membership fans down to every configured unit. The FBF gate must
 // catch an attachment on unit 1 even when the membership names only the base.
 func TestFBFOnBareRoutingInstanceMemberFansOutForGate11321(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set routing-instances member-ri instance-type virtual-router",
 		"set routing-instances member-ri interface ge-0/0/1",
 		"set routing-instances steer-ri instance-type forwarding",
@@ -103,7 +103,7 @@ func TestFBFOnBareRoutingInstanceMemberFansOutForGate11321(t *testing.T) {
 // The Linux spelling of a unit reference must resolve to the declared
 // interface key used by filter attachments and the daemon's VRF binder.
 func TestFBFOnLinuxAliasRoutingInstanceMemberIsGated11321(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set routing-instances member-ri instance-type vrf",
 		"set routing-instances member-ri interface ge-0-0-1.0",
 		"set routing-instances steer-ri instance-type forwarding",
@@ -131,7 +131,7 @@ func TestFBFMemberGateExcludesForwardingAndUnattachedInterfaces11321(t *testing.
 		t.Fatalf("forwarding-instance members must remain outside the VRF-member FBF gate: %v", warnings)
 	}
 
-	tree = buildFilterTree(t,
+	tree = parseSetCommands(t,
 		"set routing-instances member-ri instance-type vrf",
 		"set routing-instances member-ri interface ge-0/0/1.0",
 		"set routing-instances steer-ri instance-type forwarding",

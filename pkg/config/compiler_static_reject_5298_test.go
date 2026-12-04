@@ -11,10 +11,10 @@ import "testing"
 // through to a less-specific route (a fail-wide). RED-on-revert: Reject stays
 // false (the reject intent is erased end to end).
 func TestStaticRouteRejectCompiles_5298(t *testing.T) {
-	c := compileSets3870(t, []string{
+	c := compileSetStrict(t,
 		"set routing-options static route 10.9.0.0/16 reject",
 		"set routing-options static route 2001:db8:dead::/48 reject",
-	})
+	)
 
 	v4 := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.9.0.0/16")
 	if !v4.Reject {
@@ -63,9 +63,9 @@ routing-options {
 // `discard` must still compile to Discard (and never Reject), guarding the
 // symmetric #5298 disposition split.
 func TestStaticRouteDiscardStillDiscard_5298(t *testing.T) {
-	c := compileSets3870(t, []string{
+	c := compileSetStrict(t,
 		"set routing-options static route 10.8.0.0/16 discard",
-	})
+	)
 	r := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.8.0.0/16")
 	if !r.Discard {
 		t.Errorf("discard route: Discard=false, want true")

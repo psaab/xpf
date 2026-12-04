@@ -126,7 +126,7 @@ func TestFilterCrossFamilyICMPRejected_15045(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := buildFilterTree(t, tc.cmds...)
+			tree := parseSetCommands(t, tc.cmds...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("cross-family ICMP term (proto %q) must be rejected at strict commit (#15045)", tc.proto)
@@ -156,7 +156,7 @@ func TestFilterCrossFamilyICMPRejected_15045(t *testing.T) {
 // Controls: the family-correct ICMP spellings stay accepted on both
 // families, with the family-appropriate echo-request numeric (8 / 128).
 func TestFilterFamilyCorrectICMPAccepted_15045(t *testing.T) {
-	v6 := buildFilterTree(t,
+	v6 := parseSetCommands(t,
 		"set firewall family inet6 filter ok6 term t from next-header icmpv6",
 		"set firewall family inet6 filter ok6 term t from icmp-type echo-request",
 		"set firewall family inet6 filter ok6 term t then discard",
@@ -170,7 +170,7 @@ func TestFilterFamilyCorrectICMPAccepted_15045(t *testing.T) {
 		t.Fatalf("inet6 control term = %+v, want ICMPTypes [128]", f6)
 	}
 	for _, proto := range []string{"58", "icmp6", "icmp-v6", "junos-icmp6-all", "junos-pingv6"} {
-		tree := buildFilterTree(t,
+		tree := parseSetCommands(t,
 			"set firewall family inet6 filter ok6 term t from next-header "+proto,
 			"set firewall family inet6 filter ok6 term t from icmp-type echo-request",
 			"set firewall family inet6 filter ok6 term t then discard",
@@ -180,7 +180,7 @@ func TestFilterFamilyCorrectICMPAccepted_15045(t *testing.T) {
 		}
 	}
 
-	v4 := buildFilterTree(t,
+	v4 := parseSetCommands(t,
 		"set firewall family inet filter ok4 term t from protocol icmp",
 		"set firewall family inet filter ok4 term t from icmp-type echo-request",
 		"set firewall family inet filter ok4 term t then discard",
@@ -194,7 +194,7 @@ func TestFilterFamilyCorrectICMPAccepted_15045(t *testing.T) {
 		t.Fatalf("inet control term = %+v, want ICMPTypes [8]", f4)
 	}
 	for _, proto := range []string{"1", "junos-icmp-all", "junos-ping"} {
-		tree := buildFilterTree(t,
+		tree := parseSetCommands(t,
 			"set firewall family inet filter ok4 term t from protocol "+proto,
 			"set firewall family inet filter ok4 term t from icmp-type echo-request",
 			"set firewall family inet filter ok4 term t then discard",
@@ -206,7 +206,7 @@ func TestFilterFamilyCorrectICMPAccepted_15045(t *testing.T) {
 
 	// A wrong-family protocol WITHOUT an icmp predicate is not this gate's
 	// concern (protocol alone stays enforceable as authored).
-	noICMP := buildFilterTree(t,
+	noICMP := parseSetCommands(t,
 		"set firewall family inet6 filter plain term t from next-header icmp",
 		"set firewall family inet6 filter plain term t then discard",
 	)

@@ -24,12 +24,7 @@ import (
 
 func gate9012(t *testing.T, line string) bool {
 	t.Helper()
-	tr := &ConfigTree{}
-	p, err := ParseSetCommand(line)
-	if err != nil {
-		t.Fatalf("ParseSetCommand(%q): %v", line, err)
-	}
-	tr.SetPath(p)
+	tr := parseSetCommands(t, line)
 	return SchemaValidateWithDefinitions(tr, tr) == nil
 }
 

@@ -35,23 +35,6 @@ import (
 // bare DeepEqual against an expected-empty value would pass and would be
 // indistinguishable from the defect. Nothing here expects empty, and the
 // non-empty check says so out loud.
-func compileFlat8863(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		tree.SetPath(path)
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("strict compile: %v", err)
-	}
-	return cfg
-}
-
 func rootSSHKeys8863(t *testing.T, cfg *Config) []string {
 	t.Helper()
 	if cfg == nil || cfg.System.RootAuthentication == nil {
@@ -97,14 +80,14 @@ func assertKeys8863(t *testing.T, label string, got, want []string) {
 
 func TestRepeatedSSHKeySetLinesAccumulate8863(t *testing.T) {
 	t.Run("root, same key type twice", func(t *testing.T) {
-		cfg := compileFlat8863(t,
+		cfg := compileSetStrict(t,
 			`set system root-authentication ssh-ed25519 "K1"`,
 			`set system root-authentication ssh-ed25519 "K2"`)
 		assertKeys8863(t, "root ssh-ed25519 x2", rootSSHKeys8863(t, cfg), []string{"K1", "K2"})
 	})
 
 	t.Run("root, three keys", func(t *testing.T) {
-		cfg := compileFlat8863(t,
+		cfg := compileSetStrict(t,
 			`set system root-authentication ssh-ed25519 "K1"`,
 			`set system root-authentication ssh-ed25519 "K2"`,
 			`set system root-authentication ssh-ed25519 "K3"`)
@@ -112,7 +95,7 @@ func TestRepeatedSSHKeySetLinesAccumulate8863(t *testing.T) {
 	})
 
 	t.Run("per-user, same key type twice", func(t *testing.T) {
-		cfg := compileFlat8863(t,
+		cfg := compileSetStrict(t,
 			`set system login user u1 class super-user`,
 			`set system login user u1 authentication ssh-rsa "R1"`,
 			`set system login user u1 authentication ssh-rsa "R2"`)
@@ -120,7 +103,7 @@ func TestRepeatedSSHKeySetLinesAccumulate8863(t *testing.T) {
 	})
 
 	t.Run("bracketed list, one statement", func(t *testing.T) {
-		cfg := compileFlat8863(t, `set system root-authentication ssh-ed25519 [ "K1" "K2" ]`)
+		cfg := compileSetStrict(t, `set system root-authentication ssh-ed25519 [ "K1" "K2" ]`)
 		assertKeys8863(t, "root ssh-ed25519 [ K1 K2 ]", rootSSHKeys8863(t, cfg), []string{"K1", "K2"})
 	})
 
@@ -128,7 +111,7 @@ func TestRepeatedSSHKeySetLinesAccumulate8863(t *testing.T) {
 	// leaf is now multi:true, and a reader that split on whitespace would turn
 	// one key into three garbage entries.
 	t.Run("a quoted key containing spaces stays one key", func(t *testing.T) {
-		cfg := compileFlat8863(t,
+		cfg := compileSetStrict(t,
 			`set system root-authentication ssh-ed25519 "ssh-ed25519 AAAAC3NzaC1 admin@host"`)
 		assertKeys8863(t, "quoted key with spaces", rootSSHKeys8863(t, cfg),
 			[]string{"ssh-ed25519 AAAAC3NzaC1 admin@host"})
@@ -136,14 +119,14 @@ func TestRepeatedSSHKeySetLinesAccumulate8863(t *testing.T) {
 
 	// Controls: things that were already correct and must stay correct.
 	t.Run("CONTROL different key types were never affected", func(t *testing.T) {
-		cfg := compileFlat8863(t,
+		cfg := compileSetStrict(t,
 			`set system root-authentication ssh-ed25519 "K1"`,
 			`set system root-authentication ssh-rsa "R1"`)
 		assertKeys8863(t, "root ed25519 + rsa", rootSSHKeys8863(t, cfg), []string{"K1", "R1"})
 	})
 
 	t.Run("CONTROL a single key is unchanged", func(t *testing.T) {
-		cfg := compileFlat8863(t, `set system root-authentication ssh-ed25519 "K1"`)
+		cfg := compileSetStrict(t, `set system root-authentication ssh-ed25519 "K1"`)
 		assertKeys8863(t, "root one key", rootSSHKeys8863(t, cfg), []string{"K1"})
 	})
 }
@@ -165,7 +148,7 @@ func TestBothSpellingsAgreeOnTheKeySet8863(t *testing.T) {
 	hierKeys := rootSSHKeys8863(t, hier)
 	assertKeys8863(t, "hierarchical", hierKeys, []string{"K1", "K2"})
 
-	flat := compileFlat8863(t,
+	flat := compileSetStrict(t,
 		`set system root-authentication ssh-ed25519 "K1"`,
 		`set system root-authentication ssh-ed25519 "K2"`)
 	assertKeys8863(t, "flat set", rootSSHKeys8863(t, flat), hierKeys)
@@ -174,17 +157,10 @@ func TestBothSpellingsAgreeOnTheKeySet8863(t *testing.T) {
 // #1319 / #1960: the tolerant path must keep accepting what it accepts today.
 // A schema change is exactly the kind that can tighten it by accident.
 func TestTolerantPathStillAcceptsRepeatedKeys8863(t *testing.T) {
-	tree := &ConfigTree{}
-	for _, l := range []string{
+	tree := parseSetCommands(t,
 		`set system root-authentication ssh-ed25519 "K1"`,
 		`set system root-authentication ssh-ed25519 "K2"`,
-	} {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand: %v", err)
-		}
-		tree.SetPath(path)
-	}
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("CompileConfigLenient REJECTED a config it must accept: %v (#1960)", err)

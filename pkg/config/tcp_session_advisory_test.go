@@ -38,7 +38,7 @@ func TestTCPSessionAdvisory_PerKnob(t *testing.T) {
 		"set security flow tcp-session no-sequence-check",
 	}
 	for _, line := range cases {
-		cfg := compileSetLines(t, []string{line})
+		cfg := compileSetStrict(t, line)
 		if adv := findTCPSessionAdvisory(cfg); adv != "" {
 			t.Fatalf("%q still emits accepted-only advisory after #15753: %q", line, adv)
 		}
@@ -46,11 +46,11 @@ func TestTCPSessionAdvisory_PerKnob(t *testing.T) {
 }
 
 func TestTCPSessionAdvisory_FoldsRemainingFlags(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security flow tcp-session no-syn-check-in-tunnel",
 		"set security flow tcp-session rst-invalidate-session",
 		"set security flow tcp-session no-sequence-check",
-	})
+	)
 	if adv := findTCPSessionAdvisory(cfg); adv != "" {
 		t.Fatalf("enforced knobs still advised as inert: %q", adv)
 	}
@@ -59,9 +59,9 @@ func TestTCPSessionAdvisory_FoldsRemainingFlags(t *testing.T) {
 // #10703: no-syn-check is enforced by the dataplane, so its explicit opt-out
 // must not receive the accepted-only warning reserved for inert flags.
 func TestTCPNoSynCheckIsNotAdvisedAsInert10703(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security flow tcp-session no-syn-check",
-	})
+	)
 	if cfg.Security.Flow.TCPSession == nil || !cfg.Security.Flow.TCPSession.NoSynCheck {
 		t.Fatal("no-syn-check did not compile into typed config")
 	}
@@ -80,9 +80,9 @@ func TestTCPNoSynCheckIsNotAdvisedAsInert10703(t *testing.T) {
 // #2078; findTCPSessionAdvisory below requires "#2078", so the two families
 // cannot satisfy each other's assertions.
 func TestTCPSessionAdvisory_TimeoutsOnlyNoWarn(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security flow tcp-session established-timeout 600",
-	})
+	)
 	if cfg.Security.Flow.TCPSession == nil {
 		t.Fatal("TCPSession is nil; established-timeout did not compile")
 	}
@@ -93,9 +93,9 @@ func TestTCPSessionAdvisory_TimeoutsOnlyNoWarn(t *testing.T) {
 
 // No tcp-session stanza at all: no advisory, no nil-deref.
 func TestTCPSessionAdvisory_AbsentNoWarn(t *testing.T) {
-	cfg := compileSetLines(t, []string{
+	cfg := compileSetStrict(t,
 		"set security zones security-zone trust",
-	})
+	)
 	if adv := findTCPSessionAdvisory(cfg); adv != "" {
 		t.Fatalf("unexpected tcp-session advisory with no tcp-session stanza: %q", adv)
 	}

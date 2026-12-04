@@ -53,7 +53,7 @@ func TestDHCPRelayDHCPv6BareInterfaceIDDefaults9553(t *testing.T) {
 		},
 		{
 			name: "family-flat",
-			tree: flatTree9411(t,
+			tree: parseSetCommands(t,
 				"set forwarding-options dhcp-relay dhcpv6 relay-agent-interface-id",
 				"set forwarding-options dhcp-relay dhcpv6 server-group isp6 2001:db8::5",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 active-server-group isp6",
@@ -69,7 +69,7 @@ func TestDHCPRelayDHCPv6BareInterfaceIDDefaults9553(t *testing.T) {
 		},
 		{
 			name: "group-flat",
-			tree: flatTree9411(t,
+			tree: parseSetCommands(t,
 				"set forwarding-options dhcp-relay dhcpv6 server-group isp6 2001:db8::5",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 active-server-group isp6",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 interface ge-0/0/0.0",
@@ -314,21 +314,21 @@ func TestDHCPRelayDHCPv6RejectsNestedLeafChildren9553(t *testing.T) {
 		},
 		{
 			"flat interface packed tail",
-			flatTree9411(t,
+			parseSetCommands(t,
 				"set forwarding-options dhcp-relay dhcpv6 server-group isp6 2001:db8::5",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 active-server-group isp6",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 interface ge-0/0/0.0 disable"),
 		},
 		{
 			"flat active-server-group packed tail",
-			flatTree9411(t,
+			parseSetCommands(t,
 				"set forwarding-options dhcp-relay dhcpv6 server-group isp6 2001:db8::5",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 active-server-group isp6 unsupported",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 interface ge-0/0/0.0"),
 		},
 		{
 			"flat Interface-ID use-option-82",
-			flatTree9411(t,
+			parseSetCommands(t,
 				"set forwarding-options dhcp-relay dhcpv6 server-group isp6 2001:db8::5",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 active-server-group isp6",
 				"set forwarding-options dhcp-relay dhcpv6 group g6 interface ge-0/0/0.0",
@@ -420,7 +420,7 @@ func TestDHCPRelayDHCPv6RejectsDocumentedInterfaceIDSuboptions9553(t *testing.T)
 						} else {
 							lines = append(lines, "set forwarding-options dhcp-relay dhcpv6 group g6 relay-agent-interface-id "+suboption)
 						}
-						tree = flatTree9411(t, lines...)
+						tree = parseSetCommands(t, lines...)
 					} else if scope == "family" {
 						tree = parseHierText(t, "forwarding-options { dhcp-relay { dhcpv6 { "+
 							"relay-agent-interface-id { "+suboption+"; } "+

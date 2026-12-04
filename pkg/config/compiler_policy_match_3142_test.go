@@ -24,21 +24,6 @@ import (
 // Flat-set syntax MUST be built with ParseSetCommand/SetPath — bracketed
 // lists (`[ a b ]`) require the lexer's bracket stripping, which
 // strings.Fields does not do.
-func build3142Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestPolicyMatchMultiValueTailEscapeRejected is the fail-on-revert anchor:
 // an unsupported match-leaf keyword collapsed onto the application leaf's
 // tail must be hard-rejected at commit. Reverting the multi-value tail check
@@ -114,7 +99,7 @@ func TestPolicyMatchMultiValueTailEscapeRejected(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Defining trust/untrust is harmless for the global cases.
-			tree := build3142Tree(t, append(append([]string{}, zoneDefs...), tc.cmds...)...)
+			tree := parseSetCommands(t, append(append([]string{}, zoneDefs...), tc.cmds...)...)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig accepted a multi-value-leaf match escape; want commit rejection (#3142)")
@@ -135,7 +120,7 @@ func TestPolicyMatchMultiValueTailEscapeRejected(t *testing.T) {
 // real values, not unsupported match-leaf keywords, and must still commit.
 func TestPolicyMatchApplicationValuesNotOverRejected(t *testing.T) {
 	t.Run("zone-pair bracketed application list", func(t *testing.T) {
-		tree := build3142Tree(t,
+		tree := parseSetCommands(t,
 			"set security zones security-zone trust",
 			"set security zones security-zone untrust",
 			"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -148,7 +133,7 @@ func TestPolicyMatchApplicationValuesNotOverRejected(t *testing.T) {
 		}
 	})
 	t.Run("global bracketed application list", func(t *testing.T) {
-		tree := build3142Tree(t,
+		tree := parseSetCommands(t,
 			"set security policies global policy g match source-address any",
 			"set security policies global policy g match destination-address any",
 			"set security policies global policy g match application [ junos-http junos-https junos-dns-udp ]",
@@ -159,7 +144,7 @@ func TestPolicyMatchApplicationValuesNotOverRejected(t *testing.T) {
 		}
 	})
 	t.Run("application any alone", func(t *testing.T) {
-		tree := build3142Tree(t,
+		tree := parseSetCommands(t,
 			"set security zones security-zone trust",
 			"set security zones security-zone untrust",
 			"set security policies from-zone trust to-zone untrust policy p match source-address any",
@@ -178,7 +163,7 @@ func TestPolicyMatchApplicationValuesNotOverRejected(t *testing.T) {
 // escape — it compiles and records a warning naming the keyword, so an
 // already-persisted config still boots (#1960 fail-closed-on-load).
 func TestPolicyMatchMultiValueTailEscapeLenientWarns(t *testing.T) {
-	tree := build3142Tree(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set security policies from-zone trust to-zone untrust policy p match source-address any",

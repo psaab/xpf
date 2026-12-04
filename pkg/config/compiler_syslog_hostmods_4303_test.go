@@ -2,24 +2,6 @@ package config
 
 import "testing"
 
-// buildTree4303 assembles a candidate tree the way the CLI does — via
-// ParseSetCommand + SetPath — so flat-set token grouping matches production
-// (NewParser would merge newline-separated set lines into one node).
-func buildTree4303(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestSyslogHostSubstatementsNotMisparsed is the RED-on-revert guard for
 // #4303 S-1. A syslog host's `source-address`/`port` sub-statements must NOT
 // be captured as facility/severity pairs, and the real `any warning` pair
@@ -27,12 +9,12 @@ func buildTree4303(t *testing.T, cmds []string) *ConfigTree {
 // ({source-address 10.0.1.1}, {any warning}, {port 5514}) and the strict
 // commit-check rejected `source-address` because an IP is not a severity.
 func TestSyslogHostSubstatementsNotMisparsed(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system syslog host 10.0.0.5 source-address 10.0.1.1",
 		"set system syslog host 10.0.0.5 any warning",
 		"set system syslog host 10.0.0.5 port 5514",
 		"set system syslog host 10.0.0.5 explicit-priority",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
@@ -65,12 +47,12 @@ func TestSyslogHostSubstatementsNotMisparsed(t *testing.T) {
 // `archive`/`match`/`structured-data` modifier must not overwrite the real
 // facility/severity pair, and the config must commit clean.
 func TestSyslogFileArchiveNotMisparsed(t *testing.T) {
-	tree := buildTree4303(t, []string{
+	tree := parseSetCommands(t,
 		"set system syslog file messages any info",
 		"set system syslog file messages match SOMEPATTERN",
 		"set system syslog file messages archive size 1m",
 		"set system syslog file messages structured-data",
-	})
+	)
 	c, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile: %v", err)

@@ -81,7 +81,7 @@ firewall { family inet { filter f { term t {
 }
 
 func TestFilterSingleRoutingInstanceActionUnchanged11814(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set routing-instances blue instance-type forwarding",
 		"set firewall family inet filter f term t then routing-instance blue",
 	)

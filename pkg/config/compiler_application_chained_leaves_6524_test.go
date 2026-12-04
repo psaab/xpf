@@ -34,21 +34,6 @@ import (
 // pkg/policymatch/app_chained_leaves_6524_test.go (pkg/config cannot import
 // pkg/policymatch — policymatch imports config).
 
-func setTree6524(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestChainedAppDirectLeavesCompile is the core structural fail-on-revert: each
 // chained leaf must land in its own typed field.
 func TestChainedAppDirectLeavesCompile(t *testing.T) {
@@ -166,7 +151,7 @@ func TestChainedAppDirectLeavesCompile(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			cfg, err := CompileConfig(setTree6524(t, c.set))
+			cfg, err := CompileConfig(parseSetCommands(t, c.set))
 			if err != nil {
 				t.Fatalf("CompileConfig: %v", err)
 			}
@@ -187,7 +172,7 @@ func TestChainedAppDirectLeavesCompile(t *testing.T) {
 // protocol-only — still permitting all TCP, and precisely where an operator
 // would never see the warning.
 func TestChainedAppLenientPathAlsoHonorsChain(t *testing.T) {
-	cfg, err := CompileConfigLenient(setTree6524(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set applications application myapp protocol tcp destination-port 8080"))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: %v", err)
@@ -225,7 +210,7 @@ func TestChainedAppUnrepresentableTailRejected(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := CompileConfig(setTree6524(t, c.set))
+			_, err := CompileConfig(parseSetCommands(t, c.set))
 			if err == nil {
 				t.Fatalf("expected commit to REJECT %q — the unrepresentable tail "+
 					"was silently dropped, widening the application (#6524)", c.set)
@@ -245,7 +230,7 @@ func TestChainedAppUnrepresentableTailRejected(t *testing.T) {
 // strict-reject / lenient-warn contract (#1960 no-brick): the same config must
 // still BOOT on the tolerant path, downgraded to a warning.
 func TestChainedAppUnrepresentableTailLenientWarns(t *testing.T) {
-	cfg, err := CompileConfigLenient(setTree6524(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set applications application myapp protocol [ tcp udp ]"))
 	if err != nil {
 		t.Fatalf("lenient path must not hard-fail on an unrepresentable tail: %v", err)
@@ -267,7 +252,7 @@ func TestChainedAppUnrepresentableTailLenientWarns(t *testing.T) {
 // generated per-term applications are stored), so an UnknownDirectLeaves record
 // left on the parent would vanish and escape the strict gate.
 func TestTermBearingAppStrayTokenStillRejected(t *testing.T) {
-	_, err := CompileConfig(setTree6524(t,
+	_, err := CompileConfig(parseSetCommands(t,
 		"set applications application myapp term t1 protocol tcp destination-port 80",
 		"set applications application myapp bogus-leaf 1",
 	))
@@ -285,7 +270,7 @@ func TestTermBearingAppStrayTokenStillRejected(t *testing.T) {
 // duplicate gate still engages once the chain is flattened — the chained
 // spelling must not become a way to smuggle two conflicting values past it.
 func TestChainedAppDuplicateDetectionStillFires(t *testing.T) {
-	_, err := CompileConfig(setTree6524(t,
+	_, err := CompileConfig(parseSetCommands(t,
 		"set applications application myapp protocol tcp destination-port 22",
 		"set applications application myapp destination-port 53",
 	))
@@ -346,7 +331,7 @@ applications {
 // one-leaf-per-set-line spelling (the shape that always worked) is untouched,
 // and records no unknown leaves. Also stays GREEN under revert.
 func TestSiblingFlatSetAppBodyUnchanged(t *testing.T) {
-	cfg, err := CompileConfig(setTree6524(t,
+	cfg, err := CompileConfig(parseSetCommands(t,
 		"set applications application myapp protocol tcp",
 		"set applications application myapp destination-port 8080",
 		"set applications application myapp description sample",
@@ -411,7 +396,7 @@ func TestApplicationDirectLeafKeywordsMatchSchema(t *testing.T) {
 func TestApplicationTermEnumerationSharedWithCollisionGate(t *testing.T) {
 	// A term reachable ONLY through a flat-set chain (nested under the
 	// `description` value node).
-	tree := setTree6524(t,
+	tree := parseSetCommands(t,
 		"set applications application myapp description doc term t1 protocol udp")
 	appsNode := tree.FindChild("applications")
 	if appsNode == nil {
@@ -455,7 +440,7 @@ func TestApplicationTermEnumerationSharedWithCollisionGate(t *testing.T) {
 // `inst.node.Children` and the commit succeeds with myapp-t1 silently redefined
 // as protocol udp / no port.
 func TestChainedTermCannotClobberAuthoredApp(t *testing.T) {
-	tree := setTree6524(t,
+	tree := parseSetCommands(t,
 		"set applications application myapp-t1 protocol tcp",
 		"set applications application myapp-t1 destination-port 22",
 		"set applications application myapp description doc term t1 protocol udp",
@@ -479,7 +464,7 @@ func TestChainedTermCannotClobberAuthoredApp(t *testing.T) {
 // direct+term one, which never mentions that an authored application was
 // redefined.
 func TestChainedTermClobberIsSurfacedOnLenientPath(t *testing.T) {
-	cfg, err := CompileConfigLenient(setTree6524(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set applications application myapp-t1 protocol tcp",
 		"set applications application myapp-t1 destination-port 22",
 		"set applications application myapp protocol udp term t1 protocol udp",
@@ -505,7 +490,7 @@ func TestChainedTermClobberIsSurfacedOnLenientPath(t *testing.T) {
 // branch, proving the chained cases above fail for the chain-specific reason
 // rather than because the gate is broken generally.
 func TestSiblingTermClobberStillRejected(t *testing.T) {
-	_, err := CompileConfig(setTree6524(t,
+	_, err := CompileConfig(parseSetCommands(t,
 		"set applications application myapp-t1 protocol tcp",
 		"set applications application myapp-t1 destination-port 22",
 		"set applications application myapp term t1 protocol udp",
@@ -530,7 +515,7 @@ func TestSiblingTermClobberStillRejected(t *testing.T) {
 // falsely tripped the #3366 mixed direct+term gate on a term-only application.
 func TestLeafValueSlotReservedAgainstKeywordText(t *testing.T) {
 	t.Run("description text spelling a match keyword", func(t *testing.T) {
-		cfg, err := CompileConfig(setTree6524(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set applications application myapp protocol tcp destination-port 8080",
 			"set applications application myapp description destination-port",
 		))
@@ -553,7 +538,7 @@ func TestLeafValueSlotReservedAgainstKeywordText(t *testing.T) {
 	})
 
 	t.Run("description text spelling protocol", func(t *testing.T) {
-		cfg, err := CompileConfig(setTree6524(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set applications application myapp protocol tcp destination-port 8080",
 			"set applications application myapp description protocol",
 		))
@@ -568,7 +553,7 @@ func TestLeafValueSlotReservedAgainstKeywordText(t *testing.T) {
 	})
 
 	t.Run("term-only app with keyword-text description", func(t *testing.T) {
-		cfg, err := CompileConfig(setTree6524(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set applications application myapp term t1 protocol tcp destination-port 80",
 			"set applications application myapp description timeout",
 		))
@@ -585,7 +570,7 @@ func TestLeafValueSlotReservedAgainstKeywordText(t *testing.T) {
 	t.Run("bracket tail still caught after the reservation", func(t *testing.T) {
 		// The reservation must not blind the bracket-list gate: the SECOND
 		// value token is still an unrepresentable tail.
-		_, err := CompileConfig(setTree6524(t,
+		_, err := CompileConfig(parseSetCommands(t,
 			"set applications application myapp protocol tcp destination-port [ 22 23 ]"))
 		if err == nil || !strings.Contains(err.Error(), "23") {
 			t.Fatalf("bracket tail must still reject naming 23, got: %v", err)
@@ -633,7 +618,7 @@ func TestUnknownTokenDoesNotRecoverLaterKeywords(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(setTree6524(t, c.set))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, c.set))
 			if err != nil {
 				t.Fatalf("lenient compile: %v", err)
 			}
@@ -660,7 +645,7 @@ func TestUnknownTokenDoesNotRecoverLaterKeywords(t *testing.T) {
 // statement on its own `set` line must NOT suppress a neighbouring leaf, which
 // master compiled normally.
 func TestUnknownTokenDoesNotPoisonSiblingLeaves(t *testing.T) {
-	cfg, err := CompileConfigLenient(setTree6524(t,
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set applications application myapp protocol tcp",
 		"set applications application myapp destination-port 8080",
 		"set applications application myapp bogus value",
@@ -682,7 +667,7 @@ func TestUnknownTokenDoesNotPoisonSiblingLeaves(t *testing.T) {
 // leaf that cannot affect what the application matches.
 func TestDescriptionIsATailLeaf(t *testing.T) {
 	t.Run("chained multi-word description commits", func(t *testing.T) {
-		cfg, err := CompileConfig(setTree6524(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set applications application myapp protocol tcp description my web app"))
 		if err != nil {
 			t.Fatalf("CompileConfig: %v — an unquoted multi-word description is "+
@@ -695,7 +680,7 @@ func TestDescriptionIsATailLeaf(t *testing.T) {
 	})
 
 	t.Run("description text spelling a keyword is kept whole", func(t *testing.T) {
-		cfg, err := CompileConfig(setTree6524(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set applications application myapp protocol tcp description destination-port"))
 		if err != nil {
 			t.Fatalf("CompileConfig: %v", err)
@@ -711,7 +696,7 @@ func TestDescriptionIsATailLeaf(t *testing.T) {
 		// The run stops at the next recognized keyword, so a chained `term`
 		// after a description is still parsed (this is the shape the #6524
 		// collision reproducer uses).
-		cfg, err := CompileConfig(setTree6524(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			"set applications application myapp description doc term t1 protocol udp"))
 		if err != nil {
 			t.Fatalf("CompileConfig: %v", err)
@@ -745,7 +730,7 @@ func TestDescriptionIsATailLeaf(t *testing.T) {
 	// durable proof of that, where asserting only "commit fails" would not
 	// distinguish a pre-existing gate from one this PR introduced.
 	t.Run("head-of-chain multi-word description stays a commit error", func(t *testing.T) {
-		tree := setTree6524(t,
+		tree := parseSetCommands(t,
 			"set applications application myapp description my web app protocol tcp")
 
 		lenient, err := CompileConfigLenient(tree)

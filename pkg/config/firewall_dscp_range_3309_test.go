@@ -18,7 +18,7 @@ import (
 // the bad token.
 
 func TestFilterFromDSCPInvalidNameRejected_3309(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from dscp not-a-code",
 		"set firewall family inet filter f term t then accept",
 	)
@@ -41,7 +41,7 @@ func TestFilterFromDSCPInvalidNameRejected_3309(t *testing.T) {
 }
 
 func TestFilterFromDSCPOutOfRangeRejected_3309(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from dscp 64",
 		"set firewall family inet filter f term t then discard",
 	)
@@ -58,7 +58,7 @@ func TestFilterFromDSCPOutOfRangeRejected_3309(t *testing.T) {
 }
 
 func TestFilterThenDSCPRewriteInvalidRejected_3309(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t then dscp typo",
 	)
@@ -79,7 +79,7 @@ func TestFilterThenDSCPRewriteInvalidRejected_3309(t *testing.T) {
 // IPv6 `from traffic-class` shares the typed field and the 0..63 range; an
 // out-of-range traffic-class must be rejected too.
 func TestFilterFromTrafficClassOutOfRangeRejectedV6_3309(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t from traffic-class 99",
 		"set firewall family inet6 filter f6 term t then accept",
 	)
@@ -96,7 +96,7 @@ func TestFilterFromTrafficClassOutOfRangeRejectedV6_3309(t *testing.T) {
 // Valid DSCP code-point names and in-range numbers must compile cleanly — the
 // gate must not over-reject the supported set (ef / af43 / be / 0 / 63).
 func TestFilterDSCPValidAccepted_3309(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter ok term ef from dscp ef",
 		"set firewall family inet filter ok term ef then accept",
 		"set firewall family inet filter ok term af from dscp af43",

@@ -27,21 +27,6 @@ import (
 // run — without it a cell cannot tell "the per-instance path works" from "my
 // fixture never reached a compiler at all".
 
-func setTree9351(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 func compile9351(t *testing.T, tree *ConfigTree) *Config {
 	t.Helper()
 	// These fixtures exercise protocol-tree parsing, not missing router-AS
@@ -98,7 +83,7 @@ func TestPerInstanceBGPNeighbourSubKeywordSurvivesFlatSet9351(t *testing.T) {
 	// POSITIVE CONTROL: the identical statement at global scope, same run.
 	// If this arm ever stops producing 10.0.0.2 the per-instance arm below
 	// proves nothing, because the reader itself would be broken.
-	gcfg := compile9351(t, setTree9351(t,
+	gcfg := compile9351(t, parseSetCommands(t,
 		"set protocols bgp group g1 neighbor 10.0.0.1 peer-as 65001",
 		"set protocols bgp group g1 neighbor 10.0.0.1 local-address 10.0.0.2",
 	))
@@ -111,7 +96,7 @@ func TestPerInstanceBGPNeighbourSubKeywordSurvivesFlatSet9351(t *testing.T) {
 			"so the per-instance arm below cannot be read", gn.LocalAddress)
 	}
 
-	cfg := compile9351(t, setTree9351(t,
+	cfg := compile9351(t, parseSetCommands(t,
 		"set routing-instances VRF-A instance-type vrf",
 		"set routing-instances VRF-A protocols bgp group g1 peer-as 65001",
 		"set routing-instances VRF-A protocols bgp group g1 neighbor 10.0.0.1 local-address 10.0.0.2",
@@ -162,7 +147,7 @@ routing-instances {
 // single leaf under `protocols`. ri.RIP came back non-nil and empty, which is
 // the worst shape — "configured, and every value is the zero value".
 func TestPerInstanceRIPBlockSurvivesFlatSet9351(t *testing.T) {
-	cfg := compile9351(t, setTree9351(t,
+	cfg := compile9351(t, parseSetCommands(t,
 		"set routing-instances VRF-A instance-type vrf",
 		"set routing-instances VRF-A protocols rip group r1 neighbor ge-0/0/0.0",
 	))
@@ -322,14 +307,14 @@ func TestPerInstanceProtocolsSpellingsAgree9351(t *testing.T) {
 
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			gv := row.readGlobal(t, compile9351(t, setTree9351(t, row.globalSet...)))
+			gv := row.readGlobal(t, compile9351(t, parseSetCommands(t, row.globalSet...)))
 			if gv != row.want {
 				t.Fatalf("CONTROL: global flat-set gives %q, want %q — the control is broken, "+
 					"so neither per-instance arm below can be read", gv, row.want)
 			}
 
 			var flat, braced string
-			for _, ri := range compile9351(t, setTree9351(t, row.instSet...)).RoutingInstances {
+			for _, ri := range compile9351(t, parseSetCommands(t, row.instSet...)).RoutingInstances {
 				if ri.Name == "V" {
 					flat = row.read(t, ri)
 				}

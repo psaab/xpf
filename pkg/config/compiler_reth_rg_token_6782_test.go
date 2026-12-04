@@ -43,21 +43,6 @@ func rethRGSet(tok string, extra ...string) []string {
 	return lines
 }
 
-func rethRGTree(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		p, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(p); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 // TestRethRedundancyGroupTokenRejectedAtCommit6782 is the primary
 // RED-on-revert: every token class that makes the interface read as
 // NON-redundant must hard-reject on the strict commit path.
@@ -80,7 +65,7 @@ func TestRethRedundancyGroupTokenRejectedAtCommit6782(t *testing.T) {
 		{"above-octet-ceiling", "256", "maximum supported one-byte"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := rethRGTree(t, rethRGSet(tc.tok))
+			tree := parseSetCommands(t, rethRGSet(tc.tok)...)
 			cfg, err := CompileConfig(tree)
 			if err == nil {
 				got := -777
@@ -138,7 +123,7 @@ func TestRethRedundancyGroupValidTokensStillCommit6782(t *testing.T) {
 					"set chassis cluster redundancy-group "+tc.tok+" node 0 priority 200",
 					"set chassis cluster redundancy-group "+tc.tok+" node 1 priority 100")
 			}
-			tree := rethRGTree(t, lines)
+			tree := parseSetCommands(t, lines...)
 			cfg, err := compile(tree)
 			if err != nil {
 				t.Fatalf("redundancy-group %q is a usable data-plane group and must "+
@@ -176,7 +161,7 @@ func TestRethRedundancyGroupValidTokensStillCommit6782(t *testing.T) {
 // sets an ADDRESS that way), so requiring presence would reject them. It is a
 // separate policy question from the one #6782 reports.
 func TestRethMissingRedundancyGroupStanzaStillCommits6782(t *testing.T) {
-	tree := rethRGTree(t, rethRGSet(""))
+	tree := parseSetCommands(t, rethRGSet("")...)
 	if _, err := CompileConfig(tree); err != nil {
 		t.Fatalf("a reth with NO redundant-ether-options stanza must still commit — "+
 			"#6782 is about tokens that are PRESENT and unusable, and in-tree overlay "+
@@ -190,7 +175,7 @@ func TestRethMissingRedundancyGroupStanzaStillCommits6782(t *testing.T) {
 // election on either node, so strict commit now rejects it and the tolerant
 // path warns while still compiling the group verbatim.
 func TestRethUndeclaredButPositiveGroupStillCommits6782(t *testing.T) {
-	tree := rethRGTree(t, rethRGSet("7"))
+	tree := parseSetCommands(t, rethRGSet("7")...)
 	if _, err := CompileConfig(tree); err == nil {
 		t.Fatal("#15199: an undeclared redundancy-group 7 must reject at strict commit")
 	}
@@ -220,7 +205,7 @@ func TestRethUndeclaredButPositiveGroupStillCommits6782(t *testing.T) {
 func TestRethInvalidRedundancyGroupSuppressesAddressesOnLenientLoad6782(t *testing.T) {
 	for _, tok := range []string{"0", "-1", "abc", "256"} {
 		t.Run(tok, func(t *testing.T) {
-			tree := rethRGTree(t, rethRGSet(tok))
+			tree := parseSetCommands(t, rethRGSet(tok)...)
 			cfg, err := CompileConfigLenient(tree)
 			if err != nil {
 				t.Fatalf("the tolerant path must still BOOT an already-persisted config "+
@@ -259,7 +244,7 @@ func TestRethInvalidRedundancyGroupSuppressesAddressesOnLenientLoad6782(t *testi
 // that ran unconditionally would strip every cluster's addresses on load — a
 // far worse outage than the bug.
 func TestRethValidGroupKeepsAddressesOnLenientLoad6782(t *testing.T) {
-	tree := rethRGTree(t, rethRGSet("1"))
+	tree := parseSetCommands(t, rethRGSet("1")...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
@@ -287,7 +272,7 @@ func TestRethInvalidGroupSuppressesInheritingMemberAddresses6782(t *testing.T) {
 		"set interfaces ge-0/0/0 gigether-options redundant-parent reth0",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.61.1/24",
 	)
-	cfg, err := CompileConfigLenient(rethRGTree(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
 	}
@@ -316,7 +301,7 @@ func TestRethInvalidGroupSuppressesInheritingMemberAddresses6782(t *testing.T) {
 		"set interfaces ge-0/0/0 gigether-options redundant-parent reth0",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.61.1/24",
 	)
-	okCfg, err := CompileConfigLenient(rethRGTree(t, okLines))
+	okCfg, err := CompileConfigLenient(parseSetCommands(t, okLines...))
 	if err != nil {
 		t.Fatalf("control compile: %v", err)
 	}
@@ -396,7 +381,7 @@ func TestSuppressionIsScopedToTheOffendingReth6782(t *testing.T) {
 		"set interfaces ge-0/0/1 gigether-options redundant-parent reth1",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.62.1/24",
 	}
-	cfg, err := CompileConfigLenient(rethRGTree(t, lines))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
 	}
@@ -458,7 +443,7 @@ func TestElidedRedundantEtherOptionsCompilesGroup14441(t *testing.T) {
 	}{
 		{"elided-hierarchical", parse(elided), elided},
 		{"braced-hierarchical", parse(braced), braced},
-		{"flat-set", rethRGTree(t, rethRGSet("1")), "flat-set redundancy-group 1"},
+		{"flat-set", parseSetCommands(t, rethRGSet("1")...), "flat-set redundancy-group 1"},
 	} {
 		t.Run(tc.name+"/strict", func(t *testing.T) {
 			cfg, err := CompileConfig(tc.tree)

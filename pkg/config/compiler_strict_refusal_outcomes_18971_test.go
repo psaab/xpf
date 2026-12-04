@@ -67,7 +67,7 @@ func requireBuilderOutcomes18971(t *testing.T, head, lenientOutcome string, buil
 }
 
 func TestPolicyMatchApplicationOutcome18971(t *testing.T) {
-	tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...),
+	tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...),
 		"set security policies from-zone trust to-zone untrust policy p match source-address any",
 		"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 		"set security policies from-zone trust to-zone untrust policy p match application NO_SUCH_APP",
@@ -79,7 +79,7 @@ func TestPolicyMatchApplicationOutcome18971(t *testing.T) {
 }
 
 func TestPolicyMatchEmptyAppSetOutcome18971(t *testing.T) {
-	tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...),
+	tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...),
 		"set applications application-set EMPTYSET description foo",
 		"set security policies from-zone trust to-zone untrust policy p match source-address any",
 		"set security policies from-zone trust to-zone untrust policy p match destination-address any",
@@ -92,7 +92,7 @@ func TestPolicyMatchEmptyAppSetOutcome18971(t *testing.T) {
 }
 
 func TestPolicyMatchAddressSetOutcome18971(t *testing.T) {
-	tree := buildAppMatchTree(t, append(append([]string{}, zoneBoilerplate...),
+	tree := parseSetCommands(t, append(append([]string{}, zoneBoilerplate...),
 		"set security address-book global address-set BAD address MISSING",
 		"set security policies from-zone trust to-zone untrust policy p match source-address BAD",
 		"set security policies from-zone trust to-zone untrust policy p match destination-address any",

@@ -9,21 +9,6 @@ import (
 	"testing"
 )
 
-func flat10292(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 func hostInbound10292(t *testing.T, tree *ConfigTree) *HostInboundTraffic {
 	t.Helper()
 	cfg, err := CompileConfig(tree)
@@ -62,7 +47,7 @@ func TestHostInboundExcept10292ShapesAgree(t *testing.T) {
 		},
 		{
 			name: "flat-set-tail",
-			tree: flat10292(t,
+			tree: parseSetCommands(t,
 				"set security zones security-zone trust host-inbound-traffic system-services all",
 				"set security zones security-zone trust host-inbound-traffic system-services ssh except"),
 			want: without10292(HostInboundAllExpansionServices(), "ssh", "ssh-netconf", "netconf-ssh"),
@@ -327,7 +312,7 @@ func TestHostInboundProtocolsExceptIgmpDvmrpAndControls12318(t *testing.T) {
 		},
 		{
 			name: "igmp-except-flat",
-			tree: flat10292(t,
+			tree: parseSetCommands(t,
 				"set security zones security-zone trust host-inbound-traffic protocols all",
 				"set security zones security-zone trust host-inbound-traffic protocols igmp except"),
 			want: wantWithoutProto2,
@@ -421,7 +406,7 @@ func TestHostInboundExcept10292Protocols(t *testing.T) {
 		},
 		{
 			name: "flat-set-tail",
-			tree: flat10292(t,
+			tree: parseSetCommands(t,
 				"set security zones security-zone trust host-inbound-traffic protocols all",
 				"set security zones security-zone trust host-inbound-traffic protocols ospf except"),
 		},
@@ -499,9 +484,9 @@ func TestHostInboundExcept10292StandaloneShapesCompileEmpty(t *testing.T) {
 		tree *ConfigTree
 	}{
 		{name: "services-hierarchical", tree: parseHierText(t, prefix+`system-services { ssh { except; } }`+suffix)},
-		{name: "services-flat", tree: flat10292(t, "set security zones security-zone trust host-inbound-traffic system-services ssh except")},
+		{name: "services-flat", tree: parseSetCommands(t, "set security zones security-zone trust host-inbound-traffic system-services ssh except")},
 		{name: "protocols-hierarchical", tree: parseHierText(t, prefix+`protocols { ospf { except; } }`+suffix)},
-		{name: "protocols-flat", tree: flat10292(t, "set security zones security-zone trust host-inbound-traffic protocols ospf except")},
+		{name: "protocols-flat", tree: parseSetCommands(t, "set security zones security-zone trust host-inbound-traffic protocols ospf except")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -554,7 +539,7 @@ func TestHostInboundExcept10292PerInterfaceShapes(t *testing.T) {
 		tree *ConfigTree
 	}{
 		{name: "hierarchical", tree: parseHierText(t, hierarchical)},
-		{name: "flat", tree: flat10292(t,
+		{name: "flat", tree: parseSetCommands(t,
 			"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 			"set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ssh except",
 			"set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic protocols ospf except")},

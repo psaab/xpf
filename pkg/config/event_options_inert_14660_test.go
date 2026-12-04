@@ -68,7 +68,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "unknown event flat",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events snmp_trap_link_down`,
 				`set event-options policy p then change-configuration commands "set system host-name x"`),
 			want: []string{"p", "snmp_trap_link_down"},
@@ -80,7 +80,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "uppercase event flat",
-			tree: setTree6659(t, `set event-options policy p events PING_TEST_FAILED`),
+			tree: parseSetCommands(t, `set event-options policy p events PING_TEST_FAILED`),
 			want: []string{"p", "PING_TEST_FAILED"},
 		},
 		{
@@ -90,7 +90,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "mixed valid and unknown events flat bracket",
-			tree: setTree6659(t, `set event-options policy p events [ ping_test_failed snmp_trap_link_down ]`),
+			tree: parseSetCommands(t, `set event-options policy p events [ ping_test_failed snmp_trap_link_down ]`),
 			want: []string{"snmp_trap_link_down"},
 		},
 		{
@@ -100,7 +100,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "then execute-commands flat",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p then execute-commands commands "show version"`),
 			want: []string{"p", "execute-commands"},
@@ -112,7 +112,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "then event-script flat",
-			tree: setTree6659(t, `set event-options policy p then event-script foo.slax`),
+			tree: parseSetCommands(t, `set event-options policy p then event-script foo.slax`),
 			want: []string{"event-script"},
 		},
 		{
@@ -122,7 +122,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "then generate-event flat",
-			tree: setTree6659(t, `set event-options policy p then generate-event FOO time-of-day "2020-01-01"`),
+			tree: parseSetCommands(t, `set event-options policy p then generate-event FOO time-of-day "2020-01-01"`),
 			want: []string{"generate-event"},
 		},
 		{
@@ -132,7 +132,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "event-options bogus child flat",
-			tree: setTree6659(t, `set event-options bogus-child foo`),
+			tree: parseSetCommands(t, `set event-options bogus-child foo`),
 			want: []string{"bogus-child", "is not an event-options statement", strictTail14660},
 		},
 		{
@@ -142,7 +142,7 @@ func TestEventOptionsInert14660StrictRejects(t *testing.T) {
 		},
 		{
 			name: "policy bogus child flat",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p destination foo`),
 			want: []string{"p", "destination"},
@@ -193,7 +193,7 @@ func TestEventOptionsInert15134ChangeConfigChildren(t *testing.T) {
 		},
 		{
 			name: "commit-options flat",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p then change-configuration commit-options check`,
 				`set event-options policy p then change-configuration commands "set system host-name x"`),
@@ -206,7 +206,7 @@ func TestEventOptionsInert15134ChangeConfigChildren(t *testing.T) {
 		},
 		{
 			name: "user-name flat",
-			tree: setTree6659(t,
+			tree: parseSetCommands(t,
 				`set event-options policy p events ping_test_failed`,
 				`set event-options policy p then change-configuration user-name bob`,
 				`set event-options policy p then change-configuration commands "set system host-name x"`),
@@ -300,7 +300,7 @@ func TestEventOptionsInert15134ChangeConfigControls(t *testing.T) {
 		"hier packed then cc block":   {parseHierText(t, `event-options { policy p { events ping_test_failed; then change-configuration { commands "set system host-name x"; } } }`), false},
 		"hier packed then packed cmd": {parseHierText(t, `event-options { policy p { events ping_test_failed; then change-configuration commands "set system host-name x"; } }`), false},
 		"hier cc block-list commands": {parseHierText(t, `event-options { policy p { events ping_test_failed; then { change-configuration { commands { "set system host-name a"; "set system host-name b"; } } } } }`), true},
-		"flat commands": {setTree6659(t,
+		"flat commands": {parseSetCommands(t,
 			`set event-options policy p events ping_test_failed`,
 			`set event-options policy p then change-configuration commands "set system host-name x"`), true},
 	}
@@ -343,7 +343,7 @@ func TestEventOptionsInert14660ValidControls(t *testing.T) {
 				then { change-configuration { commands "set system host-name recovered"; } }
 			}
 		}`),
-		"flat all three events": setTree6659(t,
+		"flat all three events": parseSetCommands(t,
 			`set event-options policy p events ping_probe_failed`,
 			`set event-options policy p events ping_test_failed`,
 			`set event-options policy p events ping_test_completed`,
@@ -383,7 +383,7 @@ func TestEventOptionsInert14660LenientWarns(t *testing.T) {
 	}{
 		{
 			name: "unknown event",
-			tree: setTree6659(t, `set event-options policy p events snmp_trap_link_down`),
+			tree: parseSetCommands(t, `set event-options policy p events snmp_trap_link_down`),
 			want: []string{"p", "snmp_trap_link_down", "#14660"},
 		},
 		{
@@ -393,12 +393,12 @@ func TestEventOptionsInert14660LenientWarns(t *testing.T) {
 		},
 		{
 			name: "event-options bogus child",
-			tree: setTree6659(t, `set event-options bogus-child foo`),
+			tree: parseSetCommands(t, `set event-options bogus-child foo`),
 			want: []string{"bogus-child", "is not an event-options statement", lenientTail14660},
 		},
 		{
 			name: "policy bogus child",
-			tree: setTree6659(t, `set event-options policy p destination foo`),
+			tree: parseSetCommands(t, `set event-options policy p destination foo`),
 			want: []string{"destination", "#14660"},
 		},
 	}

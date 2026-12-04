@@ -13,7 +13,7 @@ import (
 // compiled as a real interface (phantom, later brought admin-down) and the
 // shared config + members were dropped — this test goes RED on that behavior.
 func TestInterfaceRangeExpandsMembers(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces interface-range uplinks member ge-0/0/1",
 		"set interfaces interface-range uplinks member ge-0/0/2",
 		"set interfaces interface-range uplinks mtu 9014",
@@ -62,7 +62,7 @@ func TestInterfaceRangeExpandsMembers(t *testing.T) {
 // own per-interface statements win over the shared value on a scalar conflict
 // while additive statements (addresses) accumulate.
 func TestInterfaceRangeSharedUnitAndPrecedence(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces interface-range R member ge-0/0/1",
 		"set interfaces interface-range R member ge-0/0/2",
 		"set interfaces interface-range R mtu 9014",
@@ -162,7 +162,7 @@ interfaces {
 // TestInterfaceRangeMemberRange expands the `member-range <start> to <end>`
 // selector into each interface in the numeric range.
 func TestInterfaceRangeMemberRange(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces interface-range R member-range ge-0/0/1 to ge-0/0/3",
 		"set interfaces interface-range R mtu 9014",
 	)
@@ -183,7 +183,7 @@ func TestInterfaceRangeMemberRange(t *testing.T) {
 // TestInterfaceRangeMultipleRangesFlatSet checks that two distinct range names
 // under the single flat-set interface-range node are kept separate.
 func TestInterfaceRangeMultipleRangesFlatSet(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces interface-range r1 member ge-0/0/1",
 		"set interfaces interface-range r1 mtu 9014",
 		"set interfaces interface-range r2 member ge-0/0/2",
@@ -211,7 +211,7 @@ func TestInterfaceRangeMultipleRangesFlatSet(t *testing.T) {
 // TestInterfaceRangeNoStanzaUnchanged asserts the pass is a no-op for a config
 // with no interface-range: a plain interface compiles bit-identically.
 func TestInterfaceRangeNoStanzaUnchanged(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces ge-0/0/0 mtu 1514",
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 	)
@@ -240,7 +240,7 @@ func TestInterfaceRangeNoStanzaUnchanged(t *testing.T) {
 // config (boot-time load included — no strict/lenient gate covers this
 // prewalk pass). This test goes RED on that overflow behavior.
 func TestInterfaceRangeMemberRangeHugeEndOverflow(t *testing.T) {
-	tree := setTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces interface-range R member-range ge-0/0/0 to ge-0/0/9223372036854775807",
 		"set interfaces interface-range R mtu 9014",
 	)

@@ -42,21 +42,6 @@ func policer5299SchemaCheck(t *testing.T, cmds ...string) error {
 	return SchemaValidate(tree)
 }
 
-func policer5299Tree(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // --- valid values: strict commit succeeds + compiles to the expected units ---
 
 func TestPolicer5299_Valid_CommitsAndCompiles(t *testing.T) {
@@ -68,7 +53,7 @@ func TestPolicer5299_Valid_CommitsAndCompiles(t *testing.T) {
 	if err := policer5299SchemaCheck(t, cmds...); err != nil {
 		t.Fatalf("valid policer should pass strict commit gate, got: %v", err)
 	}
-	cfg, err := CompileConfig(policer5299Tree(t, cmds...))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -95,7 +80,7 @@ func TestPolicer5299_BareIntegerBurst_Valid(t *testing.T) {
 	if err := policer5299SchemaCheck(t, cmds...); err != nil {
 		t.Fatalf("bare-integer policer values should pass strict commit gate, got: %v", err)
 	}
-	cfg, err := CompileConfig(policer5299Tree(t, cmds...))
+	cfg, err := CompileConfig(parseSetCommands(t, cmds...))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -210,7 +195,7 @@ func TestPolicer10310_RejectsSubPacketBurst(t *testing.T) {
 // lenient compiler does NOT hard-fail (it coerces the bad value to 0, so a
 // peer-synced / older-binary config cannot blackout-boot the node).
 func TestPolicer5299_TolerantLoad_WarnsNotHardFail(t *testing.T) {
-	tree := policer5299Tree(t,
+	tree := parseSetCommands(t,
 		"set firewall policer p-legacy if-exceeding bandwidth-limit 10mm",
 		"set firewall policer p-legacy if-exceeding burst-size-limit 15kk",
 	)

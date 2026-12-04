@@ -29,21 +29,6 @@ func addrTreeHier9424(t *testing.T, family, body string) *ConfigTree {
 	return tree
 }
 
-func addrTreeFlat9424(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", l, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", l, err)
-		}
-	}
-	return tree
-}
-
 func addrUnit9424(t *testing.T, tree *ConfigTree) *InterfaceUnit {
 	t.Helper()
 	cfg, err := CompileConfig(tree)
@@ -111,7 +96,7 @@ func TestBracketedInterfaceAddressListBothShapes9424(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			hier := addrUnit9424(t, addrTreeHier9424(t, tc.family, tc.hier))
-			flat := addrUnit9424(t, addrTreeFlat9424(t, tc.flat...))
+			flat := addrUnit9424(t, parseSetCommands(t, tc.flat...))
 			for shape, unit := range map[string]*InterfaceUnit{"hierarchical": hier, "flat set": flat} {
 				if len(unit.Addresses) != len(tc.want) {
 					t.Fatalf("%s: Addresses=%v, want %v — the bracketed list lost "+
@@ -172,7 +157,7 @@ func TestBracketedInterfaceAddressListRefusesGarbage9424(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for shape, tree := range map[string]*ConfigTree{
 				"hierarchical": addrTreeHier9424(t, tc.family, tc.hier),
-				"flat set":     addrTreeFlat9424(t, tc.flat...),
+				"flat set":     parseSetCommands(t, tc.flat...),
 			} {
 				_, err := CompileConfig(tree)
 				if err == nil {
@@ -284,7 +269,7 @@ func TestBracketedInterfaceAddressVRRPStillBinds9424(t *testing.T) {
 // divergence measured and pinned is visible, while one merely known is not.
 func TestElidedAddressSubStatementDivergenceStillOpen9424(t *testing.T) {
 	hier := addrUnit9424(t, addrTreeHier9424(t, "inet", `address 10.0.0.1/24 primary;`))
-	flat := addrUnit9424(t, addrTreeFlat9424(t,
+	flat := addrUnit9424(t, parseSetCommands(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 primary"))
 	if len(hier.Addresses) != 1 || hier.Addresses[0] != "10.0.0.1/24" {
 		t.Fatalf("the elided sub-statement must NOT be read as an address: %v", hier.Addresses)
@@ -362,7 +347,7 @@ func TestElidedAddressSubStatementBodyIsNotAnAddressList9424(t *testing.T) {
 	// The flat spelling of the same statement compiles the VRRP group and must
 	// keep doing so — it is the POSITIVE CONTROL that the stop rule did not
 	// simply make the walk blind.
-	flat := addrUnit9424(t, addrTreeFlat9424(t,
+	flat := addrUnit9424(t, parseSetCommands(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24 vrrp-group 1 virtual-address 10.0.0.100/24"))
 	if len(flat.Addresses) != 1 || flat.Addresses[0] != "10.0.0.1/24" {
 		t.Fatalf("flat: Addresses=%v", flat.Addresses)

@@ -98,7 +98,7 @@ func TestFlexMatchMultiRangeFlatSetAndGroupCounted_5823(t *testing.T) {
 	// ExpandGroups (run inside CompileConfig*), the term carries BOTH.
 	// One well-formed leaf per range keeps the flat-set path unambiguous (a
 	// single set command carries ONE leaf; #2419 dual-shape gotcha).
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set groups G firewall family inet filter f term t from flexible-match-range range rg byte-offset 0",
 		"set apply-groups G",
 		"set firewall family inet filter f term t from flexible-match-range range r1 byte-offset 9",
@@ -128,7 +128,7 @@ func TestFlexMatchMultiRangeFlatSetAndGroupCounted_5823(t *testing.T) {
 // Acceptance 3 (discard term): the over-drop direction. Both ranges are valid,
 // so a discard term that would OVER-DROP is rejected on cardinality alone.
 func TestFlexMatchMultiRangeDiscardRejected_5823(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter d term t from flexible-match-range range a byte-offset 0",
 		"set firewall family inet filter d term t from flexible-match-range range b byte-offset 9",
 		"set firewall family inet filter d term t then discard",
@@ -222,7 +222,7 @@ func TestFlexMatchSingleRangeUnchanged_5823(t *testing.T) {
 	}
 
 	// Flat-set single range also compiles and counts exactly one.
-	ftree := buildFilterTree(t,
+	ftree := parseSetCommands(t,
 		"set firewall family inet filter okflat term t from flexible-match-range range only byte-offset 9",
 		"set firewall family inet filter okflat term t from flexible-match-range range only match-value 0x11",
 		"set firewall family inet filter okflat term t then accept",

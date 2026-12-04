@@ -48,24 +48,6 @@ const (
 	gate6526Tag    = "(#6526)"
 )
 
-// buildValuelessMatchFlatTree builds a config tree through the CLI's OWN flat
-// `set` path — ParseSetCommand + ConfigTree.SetPath — never NewParser, which
-// treats newlines as whitespace and would merge every set line into one node.
-func buildValuelessMatchFlatTree(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // Hierarchical trees are built via parseHierText (#16139 kit) through the
 // HIERARCHICAL parser (a `load override` / on-disk config), the other AST
 // shape the compiler must handle.
@@ -221,7 +203,7 @@ func TestPolicyValuelessMatchDimensionRejectedFlatSet(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildValuelessMatchFlatTree(t, tc.cmds))
+			_, err := CompileConfig(parseSetCommands(t, tc.cmds...))
 			assertRejectedBy6526(t, err, tc.wantDims)
 		})
 	}
@@ -294,20 +276,20 @@ func TestPolicyMatchDimensionThreeOutcomesAreDistinct(t *testing.T) {
 
 	t.Run("flat-set", func(t *testing.T) {
 		t.Run("normal value accepted", func(t *testing.T) {
-			cfg, err := CompileConfig(buildValuelessMatchFlatTree(t, zonePairCmds(
-				"set security policies from-zone trust to-zone untrust policy p match source-address 10.0.0.0/8")))
+			cfg, err := CompileConfig(parseSetCommands(t, zonePairCmds(
+				"set security policies from-zone trust to-zone untrust policy p match source-address 10.0.0.0/8")...))
 			if err != nil {
 				t.Fatalf("strict commit rejected a policy with a real source-address value: %v", err)
 			}
 			assertOnlyPolicySources(t, cfg, []string{"10.0.0.0/8"})
 		})
 		t.Run("no operand rejected by 6526", func(t *testing.T) {
-			_, err := CompileConfig(buildValuelessMatchFlatTree(t, zonePairCmds(
-				"set security policies from-zone trust to-zone untrust policy p match source-address")))
+			_, err := CompileConfig(parseSetCommands(t, zonePairCmds(
+				"set security policies from-zone trust to-zone untrust policy p match source-address")...))
 			assertRejectedBy6526(t, err, `"source-address"`)
 		})
 		t.Run("omitted rejected by 3044", func(t *testing.T) {
-			_, err := CompileConfig(buildValuelessMatchFlatTree(t, zonePairCmds("")))
+			_, err := CompileConfig(parseSetCommands(t, zonePairCmds("")...))
 			assertRejectedBy3044(t, err, `"source-address"`)
 		})
 	})
@@ -383,14 +365,14 @@ func TestPolicyValuelessMatchLenientWarnsAndPoisons(t *testing.T) {
 		{
 			name: "flat-set source-address",
 			tree: func(t *testing.T) *ConfigTree {
-				return buildValuelessMatchFlatTree(t, []string{
+				return parseSetCommands(t,
 					"set security zones security-zone trust",
 					"set security zones security-zone untrust",
 					"set security policies from-zone trust to-zone untrust policy p match source-address",
 					"set security policies from-zone trust to-zone untrust policy p match destination-address any",
 					"set security policies from-zone trust to-zone untrust policy p match application any",
 					"set security policies from-zone trust to-zone untrust policy p then permit",
-				})
+				)
 			},
 			wantDims: `"source-address"`,
 		},

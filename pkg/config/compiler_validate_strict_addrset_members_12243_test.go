@@ -19,7 +19,7 @@ func TestUnreferencedAddressSetWildcardRejectedAtCommit12243(t *testing.T) {
 	for _, leaf := range []string{"address", "address-set"} {
 		for _, keyword := range []string{"any", "any-ipv4", "any-ipv6", "any4", "any6"} {
 			t.Run(leaf+"/"+keyword, func(t *testing.T) {
-				tree := buildAppMatchTree(t,
+				tree := parseSetCommands(t,
 					"set security address-book global address web 10.0.0.1/32",
 					"set security address-book global address-set S "+leaf+" "+keyword,
 					"set security address-book global address-set S address web",
@@ -43,7 +43,7 @@ func TestUnreferencedAddressSetWildcardRejectedAtCommit12243(t *testing.T) {
 func TestZoneLocalAddressSetWildcardNamesAuthoredSet12243(t *testing.T) {
 	for _, leaf := range []string{"address", "address-set"} {
 		t.Run(leaf, func(t *testing.T) {
-			tree := buildAppMatchTree(t,
+			tree := parseSetCommands(t,
 				"set security zones security-zone trust",
 				"set security zones security-zone trust address-book address web 10.0.0.1/32",
 				"set security zones security-zone trust address-book address-set S "+leaf+" any",
@@ -77,7 +77,7 @@ func wildcardMemberRejection12243(set, leaf, keyword string) string {
 }
 
 func TestUnreferencedAddressSetWithNamedMembersStillCommits12243(t *testing.T) {
-	tree := buildAppMatchTree(t,
+	tree := parseSetCommands(t,
 		"set security address-book global address web 10.0.0.1/32",
 		"set security address-book global address-set S address web",
 	)

@@ -20,7 +20,7 @@ import (
 // go RED — CompileConfig accepts the discard+next-term contradiction.
 
 func TestFilterDiscardPlusNextTerm_5142(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t then discard",
 		"set firewall family inet filter f term t then next term",
 	)
@@ -46,7 +46,7 @@ func TestFilterDiscardPlusNextTerm_5142(t *testing.T) {
 }
 
 func TestFilterRejectPlusNextTerm_5142(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t then reject",
 		"set firewall family inet filter f term t then next term",
 	)
@@ -63,7 +63,7 @@ func TestFilterRejectPlusNextTerm_5142(t *testing.T) {
 // An `accept` terminal + next-term is equally contradictory (a terminal always
 // terminates); reject it too so the invariant is symmetric.
 func TestFilterAcceptPlusNextTerm_5142(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t then accept",
 		"set firewall family inet filter f term t then next term",
 	)
@@ -74,7 +74,7 @@ func TestFilterAcceptPlusNextTerm_5142(t *testing.T) {
 
 // inet6 must be gated identically (the validator walks both families).
 func TestFilterDiscardPlusNextTermV6_5142(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t then discard",
 		"set firewall family inet6 filter f6 term t then next term",
 	)
@@ -91,7 +91,7 @@ func TestFilterDiscardPlusNextTermV6_5142(t *testing.T) {
 // action) is a VALID fall-through (#2544/#3427) and must compile cleanly — the
 // #5142 gate must NOT reject a legitimate fall-through.
 func TestFilterModifierOnlyNextTermAllowed_5142(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter ok term t1 then count c1",
 		"set firewall family inet filter ok term t1 then log",
 		"set firewall family inet filter ok term t1 then next term",
@@ -104,7 +104,7 @@ func TestFilterModifierOnlyNextTermAllowed_5142(t *testing.T) {
 
 // A bare `then next term` with no other action is a valid fall-through.
 func TestFilterBareNextTermAllowed_5142(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter ok term t1 then next term",
 		"set firewall family inet filter ok term t2 then accept",
 	)
@@ -117,7 +117,7 @@ func TestFilterBareNextTermAllowed_5142(t *testing.T) {
 // must compile (no regression on the common path).
 func TestFilterSingleTerminalNoNextTermAllowed_5142(t *testing.T) {
 	for _, action := range []string{"accept", "reject", "discard"} {
-		tree := buildFilterTree(t,
+		tree := parseSetCommands(t,
 			"set firewall family inet filter ok term t then "+action,
 		)
 		if _, err := CompileConfig(tree); err != nil {

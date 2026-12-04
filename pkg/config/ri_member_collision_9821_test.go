@@ -10,15 +10,7 @@ import (
 // verdict is under test).
 func compile9821(t *testing.T, lines ...string) (*Config, error) {
 	t.Helper()
-	tree := &ConfigTree{}
-	for _, l := range lines {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		tree.SetPath(path)
-	}
-	return CompileConfig(tree)
+	return CompileConfig(parseSetCommands(t, lines...))
 }
 
 // tunnelCollisionCorpus9821 is the #8994 corpus: `gr-0/0/0` unit 0 carries a
@@ -162,15 +154,8 @@ func TestRIMemberDeclaredCollisionStableFirstError9821(t *testing.T) {
 // On the tolerant path the collision downgrades to a warning and the config
 // still boots (#1960 no-brick).
 func TestRIMemberDeclaredCollisionLenientWarns9821(t *testing.T) {
-	tree := &ConfigTree{}
-	for _, l := range append(append([]string{}, tunnelCollisionCorpus9821...),
-		"set routing-instances RA interface gr-0/0/0.0") {
-		path, err := ParseSetCommand(l)
-		if err != nil {
-			t.Fatalf("parse %q: %v", l, err)
-		}
-		tree.SetPath(path)
-	}
+	tree := parseSetCommands(t, append(append([]string{}, tunnelCollisionCorpus9821...),
+		"set routing-instances RA interface gr-0/0/0.0")...)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient load of colliding member rejected: %v", err)

@@ -21,7 +21,7 @@ func tunnelRITargetTree12520(t *testing.T, target, level string, instanceType st
 	if instanceType != "" {
 		lines = append(lines, "set routing-instances "+target+" instance-type "+instanceType)
 	}
-	return treeFromSet(t, lines)
+	return parseSetCommands(t, lines...)
 }
 
 func tunnelConfigAtLevel12520(cfg *Config, level string) *TunnelConfig {
@@ -82,7 +82,7 @@ func TestTunnelRoutingInstanceTargetsStrictAndTolerant12520(t *testing.T) {
 }
 
 func TestTunnelRoutingInstanceTolerantQuarantinesEveryClaim12520(t *testing.T) {
-	cfg, err := CompileConfigLenient(treeFromSet(t, []string{
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set interfaces gr-0/0/0 tunnel source 192.0.2.1",
 		"set interfaces gr-0/0/0 tunnel destination 192.0.2.2",
 		"set interfaces gr-0/0/0 tunnel routing-instance destination missing",
@@ -91,7 +91,7 @@ func TestTunnelRoutingInstanceTolerantQuarantinesEveryClaim12520(t *testing.T) {
 		"set interfaces gr-0/0/1 tunnel destination 192.0.2.4",
 		"set interfaces gr-0/0/1 tunnel routing-instance destination mgmt",
 		"set interfaces gr-0/0/1 unit 0 family inet address 10.0.1.1/30",
-	}))
+	))
 	if err != nil {
 		t.Fatalf("tolerant compile rejected legacy targets: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestTolerantQuarantineSkipsCollidingGRETunnel12520(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := CompileConfigLenient(treeFromSet(t, tc.lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, tc.lines...))
 			if err != nil {
 				t.Fatalf("tolerant compile: %v", err)
 			}
@@ -331,7 +331,7 @@ func TestTunnelRITargetPreservesEstablishedTailGatePriority12520(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(treeFromSet(t, tc.cmds))
+			_, err := CompileConfig(parseSetCommands(t, tc.cmds...))
 			if err == nil {
 				t.Fatal("strict compile accepted a config with an established tail-gate error")
 			}
@@ -354,7 +354,7 @@ func TestTunnelRITargetPreservesEstablishedTailGatePriority12520(t *testing.T) {
 // does not carry the bad target survives (see the valid-VRF control in
 // TestTolerantBadTunnelRITargetRemovesTunnel14390).
 func TestSkippedInterfaceGREDeletesInheritingUnits13139(t *testing.T) {
-	cfg, err := CompileConfigLenient(treeFromSet(t, []string{
+	cfg, err := CompileConfigLenient(parseSetCommands(t,
 		"set interfaces gr-0/0/0 tunnel source 192.0.2.1",
 		"set interfaces gr-0/0/0 tunnel destination 192.0.2.2",
 		"set interfaces gr-0/0/0 tunnel routing-instance destination missing",
@@ -365,7 +365,7 @@ func TestSkippedInterfaceGREDeletesInheritingUnits13139(t *testing.T) {
 		"set interfaces gr-0/0/1 unit 0 tunnel source 192.0.2.1",
 		"set interfaces gr-0/0/1 unit 0 tunnel destination 192.0.2.2",
 		"set interfaces gr-0/0/1 unit 0 family inet address 10.10.30.1/30",
-	}))
+	))
 	if err != nil {
 		t.Fatalf("tolerant compile: %v", err)
 	}
@@ -399,10 +399,10 @@ func TestUnitTunnelRIShadowsInterfaceLevelClaim13139(t *testing.T) {
 		"set routing-instances vrfA instance-type virtual-router",
 		"set routing-instances vrfB instance-type virtual-router",
 	}
-	if _, err := CompileConfig(treeFromSet(t, base)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, base...)); err != nil {
 		t.Fatalf("strict compile rejected unit-0 override: %v", err)
 	}
-	claims := routingInstanceTunnelDeviceClaims(mustCompile13139(t, base))
+	claims := routingInstanceTunnelDeviceClaims(compileSetStrict(t, base...))
 	if len(claims) != 1 || claims[0].Instance != "vrfB" {
 		t.Fatalf("claims = %+v, want single vrfB claim", claims)
 	}
@@ -410,10 +410,10 @@ func TestUnitTunnelRIShadowsInterfaceLevelClaim13139(t *testing.T) {
 	// tolerant removal of the effective unit tunnel.
 	shadowed := append([]string(nil), base...)
 	shadowed[2] = "set interfaces gr-0/0/0 tunnel routing-instance destination missing"
-	if _, err := CompileConfig(treeFromSet(t, shadowed)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, shadowed...)); err != nil {
 		t.Fatalf("strict compile rejected shadowed undefined target: %v", err)
 	}
-	cfg, err := CompileConfigLenient(treeFromSet(t, shadowed))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, shadowed...))
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
 	}
@@ -426,7 +426,7 @@ func TestUnitTunnelRIShadowsInterfaceLevelClaim13139(t *testing.T) {
 		"set interfaces gr-0/0/0 unit 1 tunnel destination 192.0.2.6",
 		"set interfaces gr-0/0/0 unit 1 tunnel routing-instance destination vrfB",
 		"set interfaces gr-0/0/0 unit 1 family inet address 10.10.20.1/30")
-	claims = routingInstanceTunnelDeviceClaims(mustCompile13139(t, multi))
+	claims = routingInstanceTunnelDeviceClaims(compileSetStrict(t, multi...))
 	if len(claims) != 2 || claims[0].Instance != "vrfB" || claims[1].Instance != "vrfB" {
 		t.Fatalf("multi-device claims = %+v, want only the unit 0 and unit 1 overrides", claims)
 	}
@@ -444,13 +444,4 @@ func TestUnitTunnelRIShadowsInterfaceLevelClaim13139(t *testing.T) {
 	if len(claims) != 2 || claims[0].Instance != "vrfA" || claims[1].Instance != "vrfB" {
 		t.Fatalf("inherited-row claims = %+v, want interface vrfA plus unit-0 vrfB", claims)
 	}
-}
-
-func mustCompile13139(t *testing.T, lines []string) *Config {
-	t.Helper()
-	cfg, err := CompileConfig(treeFromSet(t, lines))
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	return cfg
 }

@@ -43,26 +43,26 @@ func policyExpansionCmds(scope string, nPolicies int, appsPerPolicy int) []strin
 func TestPolicyExpandedRuleCountPerSetCapRemoved16560(t *testing.T) {
 	for _, scope := range []string{"zonepair", "global"} {
 		t.Run(scope+" 257 plain rules accepted", func(t *testing.T) {
-			tree := buildAppMatchTree(t, policyExpansionCmds(scope, 257, 0)...)
+			tree := parseSetCommands(t, policyExpansionCmds(scope, 257, 0)...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("CompileConfig 257 err = %v, want nil (#16560)", err)
 			}
 		})
 		t.Run(scope+" 1000 plain rules accepted", func(t *testing.T) {
-			tree := buildAppMatchTree(t, policyExpansionCmds(scope, 1000, 0)...)
+			tree := parseSetCommands(t, policyExpansionCmds(scope, 1000, 0)...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("CompileConfig 1000 err = %v, want nil (#16560)", err)
 			}
 		})
 		t.Run(scope+" app-set multiplication accepted", func(t *testing.T) {
 			// 13 policies x 20-app set = 260 expanded > legacy 256.
-			tree := buildAppMatchTree(t, policyExpansionCmds(scope, 13, 20)...)
+			tree := parseSetCommands(t, policyExpansionCmds(scope, 13, 20)...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("CompileConfig app-set err = %v, want nil (#16560)", err)
 			}
 		})
 		t.Run(scope+" exact 256 accepted", func(t *testing.T) {
-			tree := buildAppMatchTree(t, policyExpansionCmds(scope, 256, 0)...)
+			tree := parseSetCommands(t, policyExpansionCmds(scope, 256, 0)...)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("CompileConfig exact-256 err = %v, want nil", err)
 			}
@@ -70,7 +70,7 @@ func TestPolicyExpandedRuleCountPerSetCapRemoved16560(t *testing.T) {
 	}
 	// Tolerant path: 257 in one set is no longer even a warning.
 	t.Run("lenient 257 no expansion warning", func(t *testing.T) {
-		tree := buildAppMatchTree(t, policyExpansionCmds("zonepair", 257, 0)...)
+		tree := parseSetCommands(t, policyExpansionCmds("zonepair", 257, 0)...)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("CompileConfigLenient err = %v, want nil", err)

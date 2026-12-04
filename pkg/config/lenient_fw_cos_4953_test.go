@@ -5,24 +5,6 @@ import (
 	"testing"
 )
 
-// buildTree4953 assembles a ConfigTree from flat `set` commands using the
-// ParseSetCommand + SetPath loop (the parser merges newline-separated lines,
-// so the flat-set path is the only correct way to build a multi-line tree).
-func buildTree4953(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 // TestFirewallTCPFlagsStrictVsLenient_4953 proves the #4953 fix for the
 // firewall `from tcp-flags` reject: an unrepresentable expression (a
 // disjunction) is REJECTED on the strict commit path (CompileConfig) but
@@ -40,7 +22,7 @@ func TestFirewallTCPFlagsStrictVsLenient_4953(t *testing.T) {
 		"set firewall family inet filter f term t then discard",
 		"set system dataplane-type userspace",
 	}
-	tree := buildTree4953(t, lines)
+	tree := parseSetCommands(t, lines...)
 
 	// Strict commit: hard reject.
 	if _, err := CompileConfig(tree); err == nil {
@@ -112,7 +94,7 @@ func TestCoSNumericCodePointStrictVsLenient_4953(t *testing.T) {
 				tc.line,
 				"set system dataplane-type userspace",
 			}
-			tree := buildTree4953(t, lines)
+			tree := parseSetCommands(t, lines...)
 
 			// Strict commit: hard reject naming the value + range.
 			if _, err := CompileConfig(tree); err == nil {

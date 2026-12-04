@@ -36,23 +36,6 @@ func trackTestVRRPGroup(t *testing.T, cfg *Config) *VRRPGroup {
 
 // Hierarchical config text is parsed via parseHierText (#16139 kit).
 
-// replaySetLines builds a tree by replaying flat-set lines through
-// ParseSetCommand + SetPath (the only valid way to test set syntax).
-func replaySetLines(t *testing.T, lines []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	return tree
-}
-
 func hasWarningContaining(warnings []string, substr string) bool {
 	for _, w := range warnings {
 		if strings.Contains(w, substr) {
@@ -119,14 +102,14 @@ func TestVRRPTrackInterface_NestedHierarchical(t *testing.T) {
 }
 
 func TestVRRPTrackInterface_NestedFlatSet(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 virtual-address 10.0.61.3/24",
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 priority 200",
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 track-interface ge-0/0/1 priority-cost 20",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
 		"set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/24",
 		"set interfaces ge-0/0/3 unit 0 family inet address 10.0.3.1/24",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -191,14 +174,14 @@ func TestVRRPTrackInterface_LegacySiblingHierarchical(t *testing.T) {
 }
 
 func TestVRRPTrackInterface_LegacySiblingFlatSet(t *testing.T) {
-	tree := replaySetLines(t, []string{
+	tree := parseSetCommands(t,
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 virtual-address 10.0.61.3/24",
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 track-interface ge-0/0/1",
 		"set interfaces reth1 unit 0 family inet address 10.0.61.1/24 vrrp-group 1 track-priority-cost 30",
 		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
 		"set interfaces ge-0/0/2 unit 0 family inet address 10.0.2.1/24",
 		"set interfaces ge-0/0/3 unit 0 family inet address 10.0.3.1/24",
-	})
+	)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("CompileConfig: %v", err)
@@ -541,7 +524,7 @@ func TestVRRPTrackInterface_FormatSetRoundTrip(t *testing.T) {
 			lines = append(lines, line)
 		}
 	}
-	flatTree := replaySetLines(t, lines)
+	flatTree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(flatTree)
 	if err != nil {
 		t.Fatalf("CompileConfig(replayed): %v", err)

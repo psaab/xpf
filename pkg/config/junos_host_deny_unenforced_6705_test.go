@@ -22,25 +22,6 @@ import (
 // The assertions read the projected rule CONTENT and the warning text, never
 // "a program exists" — an existence assertion is what let this hide, since the
 // zone kept emitting a Program struct with empty rule lists throughout.
-func buildJunosHost6705(t *testing.T, cmds ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("STRICT CompileConfig: %v", err)
-	}
-	return cfg
-}
-
 func junosHost6705Base() []string {
 	return []string{
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.1.1/24",
@@ -86,7 +67,7 @@ func junosHost6705Warned(cfg *Config, policy string) bool {
 func TestJunosHostShadowedDenyKeepsItsAdvisory6705(t *testing.T) {
 	cmds := append(junosHost6705Base(), junosHost6705Permit("any")...)
 	cmds = append(cmds, junosHost6705Deny()...)
-	cfg := buildJunosHost6705(t, cmds...)
+	cfg := compileSetStrict(t, cmds...)
 
 	proj := BuildJunosHostDenyProjection(cfg)
 	key := JunosHostZonePairPolicyKey("trust", "p2")
@@ -122,7 +103,7 @@ func TestJunosHostShadowedDenyKeepsItsAdvisory6705(t *testing.T) {
 func TestJunosHostRenderedDenyStaysSuppressed6705(t *testing.T) {
 	cmds := append(junosHost6705Base(), junosHost6705Permit("HOST50")...)
 	cmds = append(cmds, junosHost6705Deny()...)
-	cfg := buildJunosHost6705(t, cmds...)
+	cfg := compileSetStrict(t, cmds...)
 
 	proj := BuildJunosHostDenyProjection(cfg)
 	key := JunosHostZonePairPolicyKey("trust", "p2")
@@ -223,7 +204,7 @@ func TestJunosHostEmptyMatchSpellingsAreRejectedStrict6705(t *testing.T) {
 // that can tell them apart, and without this test the v6 arm could be deleted
 // silently, spuriously warning that a correctly-enforced v6 deny is unenforced.
 func TestJunosHostV6OnlyDenyIsRendered6705(t *testing.T) {
-	cfg := buildJunosHost6705(t,
+	cfg := compileSetStrict(t,
 		"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64",
 		"set security zones security-zone trust interfaces ge-0/0/0.0",
 		"set security zones security-zone trust host-inbound-traffic system-services ssh",

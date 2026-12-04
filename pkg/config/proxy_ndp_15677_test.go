@@ -26,10 +26,10 @@ security { nat { proxy-ndp { interface ge-0/0/0.0 { address 2001:db8::1 to 2001:
 		{"hier v6 range under proxy-arp", parseHierText(t, `
 security { nat { proxy-arp { interface ge-0/0/0.0 { address 2001:db8::1 to 2001:db8::3; } } } }`),
 			[]string{"2001:db8::1/128", "2001:db8::2/128", "2001:db8::3/128"}},
-		{"flat v6 range", setTree6659(t,
+		{"flat v6 range", parseSetCommands(t,
 			"set security nat proxy-ndp interface ge-0/0/0.0 address 2001:db8::1 to 2001:db8::3"),
 			[]string{"2001:db8::1/128", "2001:db8::2/128", "2001:db8::3/128"}},
-		{"flat v6 single", setTree6659(t,
+		{"flat v6 single", parseSetCommands(t,
 			"set security nat proxy-ndp interface ge-0/0/0.0 address 2001:db8::5"),
 			[]string{"2001:db8::5/128"}},
 		{"both stanzas merge", parseHierText(t, `

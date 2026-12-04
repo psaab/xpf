@@ -20,7 +20,7 @@ import (
 // literal instead of erroring.
 
 func TestFilterMalformedSourceAddressRejected_3433(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from source-address 10.0.0.0/99",
 		"set firewall family inet filter f term t then accept",
 	)
@@ -45,7 +45,7 @@ func TestFilterMalformedSourceAddressRejected_3433(t *testing.T) {
 
 func TestFilterWrongFamilySourceAddressRejected_3433(t *testing.T) {
 	// A v4 CIDR under `family inet6`.
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t from source-address 10.0.1.0/24",
 		"set firewall family inet6 filter f6 term t then accept",
 	)
@@ -61,7 +61,7 @@ func TestFilterWrongFamilySourceAddressRejected_3433(t *testing.T) {
 	}
 
 	// Symmetric: a v6 CIDR under `family inet`.
-	tree4 := buildFilterTree(t,
+	tree4 := parseSetCommands(t,
 		"set firewall family inet filter f term t from destination-address 2001:db8::/32",
 		"set firewall family inet filter f term t then accept",
 	)
@@ -74,7 +74,7 @@ func TestFilterWrongFamilySourceAddressRejected_3433(t *testing.T) {
 // cleanly (the dataplane treats it as match-all, #3433 H01). Valid same-family
 // literals and bare host IPs must also compile.
 func TestFilterAddressLiteralsAcceptValid_3433(t *testing.T) {
-	ok := buildFilterTree(t,
+	ok := parseSetCommands(t,
 		"set firewall family inet filter f term any from source-address any",
 		"set firewall family inet filter f term any then accept",
 		"set firewall family inet filter f term cidr from source-address 10.0.0.0/8",

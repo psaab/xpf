@@ -18,21 +18,6 @@ import (
 // SAME PSK across gateways (an identical duplicate secret, not a
 // collision between different credentials).
 
-func buildTree17772(t *testing.T, commands []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, command := range commands {
-		path, err := ParseSetCommand(command)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", command, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", command, err)
-		}
-	}
-	return tree
-}
-
 func base17772() []string {
 	return []string{
 		"set security ike proposal p1 authentication-method pre-shared-keys",
@@ -100,7 +85,7 @@ func localIdentityPair17772(peerType, peerValue, localType, localValue string, l
 
 func requireCollision17772(t *testing.T, commands []string) {
 	t.Helper()
-	_, err := CompileConfig(buildTree17772(t, commands))
+	_, err := CompileConfig(parseSetCommands(t, commands...))
 	if err == nil || !strings.Contains(err.Error(), "#17772") {
 		t.Fatalf("expected #17772 identity collision, got %v", err)
 	}
@@ -111,7 +96,7 @@ func requireCollision17772(t *testing.T, commands []string) {
 
 func requireNoCollision17772(t *testing.T, commands []string) {
 	t.Helper()
-	if _, err := CompileConfig(buildTree17772(t, commands)); err != nil {
+	if _, err := CompileConfig(parseSetCommands(t, commands...)); err != nil {
 		t.Fatalf("distinct identity namespaces/values must commit: %v", err)
 	}
 }
@@ -127,7 +112,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ike gateway gw-b address 203.0.113.2",
 			"set security ike gateway gw-b remote-identity hostname shared.example.com",
 		}, "secret-a", "secret-b")
-		_, err := CompileConfig(buildTree17772(t, cmds))
+		_, err := CompileConfig(parseSetCommands(t, cmds...))
 		if err == nil || !strings.Contains(err.Error(), "#17772") ||
 			!strings.Contains(err.Error(), "gw-a") || !strings.Contains(err.Error(), "gw-b") ||
 			!strings.Contains(err.Error(), "shared.example.com") {
@@ -136,7 +121,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 		if strings.Contains(err.Error(), "secret-a") || strings.Contains(err.Error(), "secret-b") {
 			t.Fatalf("error must never leak PSK material: %v", err)
 		}
-		lenient, err := CompileConfigLenient(buildTree17772(t, cmds))
+		lenient, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("tolerant path must not refuse: %v", err)
 		}
@@ -162,7 +147,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ike gateway gw-b ike-policy ike-pol",
 			"set security ike gateway gw-b address 203.0.113.1",
 		}, "secret-a", "secret-b")
-		if _, err := CompileConfig(buildTree17772(t, cmds)); err == nil ||
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err == nil ||
 			!strings.Contains(err.Error(), "#17772") {
 			t.Fatalf("commit must refuse the same peer address scoping distinct PSKs (#17772), got %v", err)
 		}
@@ -178,7 +163,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ike gateway gw-b address 203.0.113.2",
 			"set security ike gateway gw-b local-identity hostname shared.example.com",
 		}, "secret-a", "secret-b")
-		_, err := CompileConfig(buildTree17772(t, cmds))
+		_, err := CompileConfig(parseSetCommands(t, cmds...))
 		if err == nil || !strings.Contains(err.Error(), "#17772") ||
 			!strings.Contains(err.Error(), "gw-a") || !strings.Contains(err.Error(), "gw-b") {
 			t.Fatalf("commit must refuse A-remote == B-local across connections naming both gateways and #17772, got %v", err)
@@ -209,12 +194,12 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ipsec vpn site ike gateway mix-gw",
 			"set security ipsec vpn site bind-interface st0.0",
 			"set security ipsec vpn site pre-shared-key ascii-text site-secret")
-		_, err := CompileConfig(buildTree17772(t, cmds))
+		_, err := CompileConfig(parseSetCommands(t, cmds...))
 		if err == nil || !strings.Contains(err.Error(), "#17772") ||
 			!strings.Contains(err.Error(), "peer.example.test") {
 			t.Fatalf("commit must refuse a mixed hostname/IP gateway with no discriminating remote identity naming the hostname and #17772, got %v", err)
 		}
-		lenient, err := CompileConfigLenient(buildTree17772(t, cmds))
+		lenient, err := CompileConfigLenient(parseSetCommands(t, cmds...))
 		if err != nil {
 			t.Fatalf("tolerant path must not refuse: %v", err)
 		}
@@ -239,7 +224,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ike gateway gw-b address 203.0.113.2",
 			"set security ike gateway gw-b remote-identity hostname b.example.com",
 		}, "secret-a", "secret-b")
-		if _, err := CompileConfig(buildTree17772(t, cmds)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 			t.Fatalf("distinct identities must commit: %v", err)
 		}
 	})
@@ -253,7 +238,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ipsec vpn site ike gateway mix-gw",
 			"set security ipsec vpn site bind-interface st0.0",
 			"set security ipsec vpn site pre-shared-key ascii-text site-secret")
-		if _, err := CompileConfig(buildTree17772(t, cmds)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 			t.Fatalf("mixed gateway with an explicit remote identity must commit: %v", err)
 		}
 	})
@@ -268,7 +253,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ike gateway gw-b address 203.0.113.2",
 			"set security ike gateway gw-b remote-identity hostname shared.example.com",
 		}, "same-secret", "same-secret")
-		if _, err := CompileConfig(buildTree17772(t, cmds)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 			t.Fatalf("identical PSK under an identical identity is a duplicate, not a collision: %v", err)
 		}
 	})
@@ -283,7 +268,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ike gateway gw-b address 203.0.113.2",
 			"set security ike gateway gw-b remote-identity email \"peer@corp.example\"",
 		}, "same-secret", "same-secret")
-		if _, err := CompileConfig(buildTree17772(t, cmds)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 			t.Fatalf("same PSK and identical rendered owners must remain allowed across types: %v", err)
 		}
 	})
@@ -297,7 +282,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ipsec vpn vpn-a bind-interface st0.0",
 			"set security ipsec vpn vpn-b ike gateway gw-shared",
 			"set security ipsec vpn vpn-b bind-interface st0.1")
-		if _, err := CompileConfig(buildTree17772(t, cmds)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 			t.Fatalf("VPNs sharing one gateway connection must commit: %v", err)
 		}
 	})
@@ -659,7 +644,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			"set security ipsec vpn site ike gateway gw",
 			"set security ipsec vpn site bind-interface st0.0",
 			"set security ipsec vpn site pre-shared-key ascii-text site-secret")
-		if _, err := CompileConfig(buildTree17772(t, cmds)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, cmds...)); err != nil {
 			t.Fatalf("a single connection whose remote identity equals its own local identity must commit: %v", err)
 		}
 	})

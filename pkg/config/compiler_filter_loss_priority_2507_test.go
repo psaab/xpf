@@ -5,28 +5,6 @@ import (
 	"testing"
 )
 
-// compileSetLinesT compiles a list of `set ...` lines into a *Config using the
-// flat-set path (ParseSetCommand + SetPath), per the project rule never to feed
-// multiple set lines through NewParser (it merges newlines as whitespace).
-func compileSetLinesT(t *testing.T, lines []string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("compile error: %v", err)
-	}
-	return cfg
-}
-
 // TestFilterLossPriorityWarnsInert proves #2507: a firewall-filter term with
 // `then loss-priority <level>` commits successfully (loss-priority is valid
 // Junos), but emits a commit WARNING that the action is accepted-but-inert in
@@ -35,11 +13,11 @@ func compileSetLinesT(t *testing.T, lines []string) *Config {
 // Fail-on-revert: deleting the validateFilterLossPriorityWarnings call (or the
 // per-term append) removes the warning and this test fails.
 func TestFilterLossPriorityWarnsInert(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall family inet filter mark term mark-high then loss-priority high",
 		"set firewall family inet filter mark term mark-high then accept",
-	})
+	)
 
 	warnings := ValidateConfig(cfg)
 
@@ -97,10 +75,10 @@ func TestFilterLossPriorityCommitSucceeds(t *testing.T) {
 // TestFilterLossPriorityNoFalsePositive confirms a filter WITHOUT loss-priority
 // emits no such warning (the warn loop is gated on the action being present).
 func TestFilterLossPriorityNoFalsePositive(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall family inet filter plain term t1 then accept",
-	})
+	)
 	for _, w := range ValidateConfig(cfg) {
 		if strings.Contains(w, "loss-priority") && strings.Contains(w, "filter") {
 			t.Fatalf("unexpected loss-priority warning for a filter with no loss-priority action: %q", w)

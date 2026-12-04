@@ -378,12 +378,8 @@ func TestSetCommand(t *testing.T) {
 }
 
 func TestFormatCanonicalOrder(t *testing.T) {
-	tree := &ConfigTree{}
 	setCommands := []string{"set security policies from-zone trust to-zone untrust policy p1 then reject", "set security policies from-zone trust to-zone untrust policy p1 then log session-init", "set security policies from-zone trust to-zone untrust policy p1 match source-address any", "set security policies from-zone trust to-zone untrust policy p1 match destination-address any", "set security policies from-zone trust to-zone untrust policy p1 match application any"}
-	for _, cmd := range setCommands {
-		parts, _ := ParseSetCommand(cmd)
-		tree.SetPath(parts)
-	}
+	tree := parseSetCommands(t, setCommands...)
 	output := tree.Format()
 	matchPos := strings.Index(output, "match {")
 	thenPos := strings.Index(output, "then {")
@@ -1991,15 +1987,8 @@ func TestMultiProtocolTerm(t *testing.T) {
 }
 
 func TestMultiProtocolTermSetSyntax(t *testing.T) {
-	tree := &ConfigTree{}
 	setCommands := []string{"set applications application myicmp term 26619 timeout 1800", "set applications application myicmp term 26619 protocol junos-icmp-all", "set applications application myicmp term 26619 protocol icmp", "set applications application myicmp term 26619 protocol icmp6", "set applications application myicmp term 26619 inactivity-timeout 1800"}
-	for _, cmd := range setCommands {
-		parts, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("parse set %q: %v", cmd, err)
-		}
-		tree.SetPath(parts)
-	}
+	tree := parseSetCommands(t, setCommands...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)
@@ -4318,12 +4307,8 @@ func TestApplyGroupsWildcard(t *testing.T) {
 }
 
 func TestCompilePreservesGroups(t *testing.T) {
-	tree := &ConfigTree{}
 	setCommands := []string{"set groups my-group system host-name test", "set apply-groups my-group"}
-	for _, cmd := range setCommands {
-		parts, _ := ParseSetCommand(cmd)
-		tree.SetPath(parts)
-	}
+	tree := parseSetCommands(t, setCommands...)
 	if tree.FindChild("groups") == nil {
 		t.Fatal("groups node missing before compile")
 	}
@@ -4469,12 +4454,8 @@ func TestExpandGroupsWithVarsNilPreservesBackwardCompat(t *testing.T) {
 }
 
 func TestFormatInheritance(t *testing.T) {
-	tree := &ConfigTree{}
 	setCommands := []string{"set security policies from-zone trust to-zone untrust policy allow-all match source-address any", "set security policies from-zone trust to-zone untrust policy allow-all match destination-address any", "set security policies from-zone trust to-zone untrust policy allow-all match application any", "set security policies from-zone trust to-zone untrust policy allow-all then permit", "set groups default-deny-template security policies from-zone <*> to-zone <*> policy default-deny match source-address any", "set groups default-deny-template security policies from-zone <*> to-zone <*> policy default-deny match destination-address any", "set groups default-deny-template security policies from-zone <*> to-zone <*> policy default-deny match application any", "set groups default-deny-template security policies from-zone <*> to-zone <*> policy default-deny then reject", "set groups default-deny-template security policies from-zone <*> to-zone <*> policy default-deny then log session-init", "set groups default-deny-template security policies from-zone <*> to-zone <*> policy default-deny then log session-close", "set apply-groups default-deny-template"}
-	for _, cmd := range setCommands {
-		parts, _ := ParseSetCommand(cmd)
-		tree.SetPath(parts)
-	}
+	tree := parseSetCommands(t, setCommands...)
 	output := tree.FormatInheritance()
 	if !strings.Contains(output, "## 'default-deny' was inherited from group 'default-deny-template'") {
 		t.Errorf("expected inheritance annotation in output:\n%s", output)
@@ -5191,14 +5172,7 @@ func TestLo0FilterExtractionSet(t *testing.T) {
 		"set interfaces lo0 unit 0 family inet filter input mgmt-v4",
 		"set interfaces lo0 unit 0 family inet6 filter input mgmt-v6",
 	}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatal(err)
@@ -5213,14 +5187,7 @@ func TestLo0FilterExtractionSet(t *testing.T) {
 
 func TestHostInboundRouterDiscovery(t *testing.T) {
 	lines := []string{"set interfaces trust0 unit 0 family inet address 10.0.0.1/24", "set security zones security-zone trust host-inbound-traffic system-services ping", "set security zones security-zone trust host-inbound-traffic protocols bgp", "set security zones security-zone trust host-inbound-traffic protocols router-discovery", "set security zones security-zone trust interfaces trust0"}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatal(err)
@@ -5397,14 +5364,7 @@ func TestThreeColorPolicer(t *testing.T) {
 
 func TestThreeColorPolicerSetSyntax(t *testing.T) {
 	lines := []string{"set firewall three-color-policer my-3c two-rate color-blind", "set firewall three-color-policer my-3c two-rate committed-information-rate 10m", "set firewall three-color-policer my-3c two-rate committed-burst-size 100k", "set firewall three-color-policer my-3c two-rate peak-information-rate 50m", "set firewall three-color-policer my-3c two-rate peak-burst-size 500k"}
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		cmd, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		tree.SetPath(cmd)
-	}
+	tree := parseSetCommands(t, lines...)
 	cfg, err := CompileConfig(tree)
 	if err != nil {
 		t.Fatalf("compile error: %v", err)

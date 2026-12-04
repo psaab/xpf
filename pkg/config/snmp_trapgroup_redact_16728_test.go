@@ -20,10 +20,10 @@ const trapGroupCanary16728 = "TRAPSECRET16728"
 
 func TestTrapGroupNameRedactedAST16728(t *testing.T) {
 	trees := map[string]*ConfigTree{
-		"flat-set": buildRedactTree(t, []string{
-			"set snmp community " + trapGroupCanary16728 + " authorization read-only",
-			"set snmp trap-group " + trapGroupCanary16728 + " targets 192.0.2.10",
-		}),
+		"flat-set": parseSetCommands(t,
+			"set snmp community "+trapGroupCanary16728+" authorization read-only",
+			"set snmp trap-group "+trapGroupCanary16728+" targets 192.0.2.10",
+		),
 		"hierarchical": parseHierText(t, `snmp {
     community `+trapGroupCanary16728+` {
         authorization read-only;
@@ -32,12 +32,12 @@ func TestTrapGroupNameRedactedAST16728(t *testing.T) {
         targets 192.0.2.10;
     }
 }`),
-		"groups": buildRedactTree(t, []string{
-			"set groups g1 snmp trap-group " + trapGroupCanary16728 + " targets 192.0.2.10",
-		}),
-		"set-groups": buildRedactTree(t, []string{
-			"set groups g1 snmp trap-group " + trapGroupCanary16728 + " targets 192.0.2.10",
-		}),
+		"groups": parseSetCommands(t,
+			"set groups g1 snmp trap-group "+trapGroupCanary16728+" targets 192.0.2.10",
+		),
+		"set-groups": parseSetCommands(t,
+			"set groups g1 snmp trap-group "+trapGroupCanary16728+" targets 192.0.2.10",
+		),
 	}
 	for name, tree := range trees {
 		t.Run(name, func(t *testing.T) {
@@ -99,15 +99,15 @@ func TestTrapGroupSchemaPinnedRegistry16728(t *testing.T) {
 // A redacted export naming a trap-group must be refused at ingest, exactly
 // like a redacted community.
 func TestTrapGroupPlaceholderIngestRejected16728(t *testing.T) {
-	redacted := buildRedactTree(t, []string{
-		"set snmp trap-group " + trapGroupCanary16728 + " targets 192.0.2.10",
-	}).RedactedClone()
+	redacted := parseSetCommands(t,
+		"set snmp trap-group "+trapGroupCanary16728+" targets 192.0.2.10",
+	).RedactedClone()
 	if err := checkRedactionPlaceholder(redacted); !errors.Is(err, errRedactionPlaceholderIngest) {
 		t.Fatalf("checkRedactionPlaceholder = %v, want errRedactionPlaceholderIngest", err)
 	}
-	clear := buildRedactTree(t, []string{
-		"set snmp trap-group " + trapGroupCanary16728 + " targets 192.0.2.10",
-	})
+	clear := parseSetCommands(t,
+		"set snmp trap-group "+trapGroupCanary16728+" targets 192.0.2.10",
+	)
 	if err := checkRedactionPlaceholder(clear); err != nil {
 		t.Fatalf("cleartext trap-group rejected: %v", err)
 	}

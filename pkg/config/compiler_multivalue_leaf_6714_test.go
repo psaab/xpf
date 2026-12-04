@@ -228,7 +228,7 @@ event-options { policy P { events ping_test_failed; then { change-configuration 
 	}
 
 	t.Run("flat-set repeated (control: already worked)", func(t *testing.T) {
-		cfg, err := CompileConfig(setTree6659(t,
+		cfg, err := CompileConfig(parseSetCommands(t,
 			`set event-options policy P events ping_test_failed`,
 			`set event-options policy P then change-configuration commands "set system host-name a"`,
 			`set event-options policy P then change-configuration commands "set system host-name b"`))

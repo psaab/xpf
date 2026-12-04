@@ -80,7 +80,7 @@ func TestDNATMatchDestinationMask7215RejectsEverySlot(t *testing.T) {
 		for _, k := range nat7145Kinds() {
 			for _, leaf := range []string{"source-address", "destination-address"} {
 				t.Run(bad+"/"+k.name+"/"+leaf, func(t *testing.T) {
-					tree := nat7145Tree(t, nat7145Cmds(k, leaf, bad))
+					tree := parseSetCommands(t, nat7145Cmds(k, leaf, bad)...)
 					_, err := CompileConfig(tree)
 					if err == nil {
 						t.Fatalf("`security nat %s rule-set %s rule R1 match %s %s` committed CLEAN. "+
@@ -134,7 +134,7 @@ func TestDNATMatchDestinationMask7215LenientWarnsAndKeeps(t *testing.T) {
 					k = cand
 				}
 			}
-			tree := nat7145Tree(t, nat7145Cmds(k, "destination-address", good, bad))
+			tree := parseSetCommands(t, nat7145Cmds(k, "destination-address", good, bad)...)
 
 			// Precondition: the SAME corpus is refused by the strict path.
 			// Without it the tolerant assertion below could pass simply
@@ -221,7 +221,7 @@ func TestDNATMatchDestinationMask7215AcceptsValidPrefixes(t *testing.T) {
 					continue
 				}
 				t.Run(good+"/"+k.name+"/"+leaf, func(t *testing.T) {
-					tree := nat7145Tree(t, nat7145Cmds(k, leaf, good))
+					tree := parseSetCommands(t, nat7145Cmds(k, leaf, good)...)
 					if _, err := CompileConfig(tree); err != nil {
 						t.Fatalf("`match %s %s` on %s NAT was REJECTED, but the dataplane parses "+
 							"and installs it (#1960 no-brick): %v", leaf, good, k.name, err)

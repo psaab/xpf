@@ -147,9 +147,9 @@ func TestRedactedCloneMD5KeyControls14389(t *testing.T) {
 	})
 
 	t.Run("set-form dormant md5 1 2 key also masked", func(t *testing.T) {
-		tree := buildRedactTree(t, []string{
-			"set protocols ospf area 0.0.0.0 interface ge-0/0/0 authentication md5 1 2 key " + md5NonAdjacentSecret14389,
-		})
+		tree := parseSetCommands(t,
+			"set protocols ospf area 0.0.0.0 interface ge-0/0/0 authentication md5 1 2 key "+md5NonAdjacentSecret14389,
+		)
 		out := tree.RedactedClone().FormatSet() + tree.RedactedClone().Format()
 		if strings.Contains(out, md5NonAdjacentSecret14389) {
 			t.Errorf("set-form md5 1 2 key leaked:\n%s", out)
@@ -160,11 +160,11 @@ func TestRedactedCloneMD5KeyControls14389(t *testing.T) {
 	})
 
 	t.Run("non-secret key values stay visible", func(t *testing.T) {
-		tree := buildRedactTree(t, []string{
+		tree := parseSetCommands(t,
 			"set interfaces gr-0/0/0 unit 0 tunnel key 100",
 			"set system ntp server 192.0.2.1 key 42",
 			"set system services web-management api-auth key automation secret LEAK-API-NAMED-KEY-SECRET-14389",
-		})
+		)
 		out := tree.RedactedClone().FormatSet()
 		for _, want := range []string{"100", "42", "automation"} {
 			if !strings.Contains(out, want) {

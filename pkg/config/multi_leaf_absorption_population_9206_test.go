@@ -125,7 +125,9 @@ func TestMultiLeafAbsorptionPopulation9206(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			tree.SetPath(p)
+			if err := tree.SetPath(p); err != nil {
+				return err
+			}
 		}
 		return SchemaValidateWithDefinitions(tree, tree)
 	}

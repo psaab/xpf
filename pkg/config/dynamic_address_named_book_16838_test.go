@@ -39,7 +39,7 @@ func TestDynamicAddressNamedBookCollision16838(t *testing.T) {
 			"set security address-book eng-book address blocked 10.0.0.0/24",
 			"set security address-book eng-book attach zone trust",
 		)
-		_, err := CompileConfig(buildTree3300(t, lines))
+		_, err := CompileConfig(parseSetCommands(t, lines...))
 		if err == nil {
 			t.Fatal("CompileConfig should reject dynamic address-name colliding with an attached named-book address")
 		}
@@ -56,7 +56,7 @@ func TestDynamicAddressNamedBookCollision16838(t *testing.T) {
 			"set security address-book eng-book address-set blocked address inner",
 			"set security address-book eng-book attach zone trust",
 		)
-		_, err := CompileConfig(buildTree3300(t, lines))
+		_, err := CompileConfig(parseSetCommands(t, lines...))
 		if err == nil {
 			t.Fatal("CompileConfig should reject dynamic address-name colliding with an attached named-book address-set")
 		}
@@ -74,7 +74,7 @@ func TestDynamicAddressNamedBookCollision16838(t *testing.T) {
 		lines := append(feedBindingLines16838(),
 			"set security address-book eng-book address blocked 10.0.0.0/24",
 		)
-		_, err := CompileConfig(buildTree3300(t, lines))
+		_, err := CompileConfig(parseSetCommands(t, lines...))
 		if err == nil {
 			t.Fatal("CompileConfig should reject dynamic address-name colliding with an unattached named-book address")
 		}
@@ -89,7 +89,7 @@ func TestDynamicAddressNamedBookCollision16838(t *testing.T) {
 			"set security address-book eng-book address blocked 10.0.0.0/24",
 			"set security address-book eng-book attach zone trust",
 		)
-		cfg, err := CompileConfigLenient(buildTree3300(t, lines))
+		cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 		if err != nil {
 			t.Fatalf("lenient compile should not brick on a named-book collision, got: %v", err)
 		}
@@ -111,7 +111,7 @@ func TestDynamicAddressNamedBookCollision16838(t *testing.T) {
 		lines := append(feedBindingLines16838(),
 			"set security address-book global address blocked 10.0.0.0/24",
 		)
-		_, err := CompileConfig(buildTree3300(t, lines))
+		_, err := CompileConfig(parseSetCommands(t, lines...))
 		if err == nil || !strings.Contains(err.Error(), `"blocked"`) ||
 			!strings.Contains(err.Error(), "global") {
 			t.Fatalf("global control must still reject, got: %v", err)
@@ -123,7 +123,7 @@ func TestDynamicAddressNamedBookCollision16838(t *testing.T) {
 			"set security zones security-zone trust interfaces eth0",
 			"set security zones security-zone trust address-book address blocked 10.0.0.0/24",
 		)
-		_, err := CompileConfig(buildTree3300(t, lines))
+		_, err := CompileConfig(parseSetCommands(t, lines...))
 		if err == nil || !strings.Contains(err.Error(), `"blocked"`) ||
 			!strings.Contains(err.Error(), `"trust"`) {
 			t.Fatalf("zone-local control must still reject, got: %v", err)
@@ -136,7 +136,7 @@ func TestDynamicAddressNamedBookCollision16838(t *testing.T) {
 			"set security address-book eng-book address good-host 10.0.0.0/24",
 			"set security address-book eng-book attach zone trust",
 		)
-		if _, err := CompileConfig(buildTree3300(t, lines)); err != nil {
+		if _, err := CompileConfig(parseSetCommands(t, lines...)); err != nil {
 			t.Fatalf("distinct dynamic/static names must compile clean, got: %v", err)
 		}
 	})
@@ -275,12 +275,12 @@ func TestPristineAddressBookGatesWalkAllBookKinds16838(t *testing.T) {
 		for _, kind := range []string{"global", "named-attached", "named-unattached", "zone-local"} {
 			lines := append(append([]string{}, row.extra...), plantFor(kind, row.defect)...)
 			t.Run(row.gate+"/"+kind+"/strict", func(t *testing.T) {
-				if _, err := CompileConfig(buildTree3300(t, lines)); err == nil {
+				if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil {
 					t.Fatalf("gate %s must reject the defect in the %s book", row.gate, kind)
 				}
 			})
 			t.Run(row.gate+"/"+kind+"/lenient-warns", func(t *testing.T) {
-				cfg, err := CompileConfigLenient(buildTree3300(t, lines))
+				cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 				if err != nil {
 					t.Fatalf("gate %s lenient load must boot for the %s book: %v", row.gate, kind, err)
 				}
@@ -329,11 +329,11 @@ func TestReservedZoneLocalRefCensus16838(t *testing.T) {
 	for _, kind := range []string{"global", "named", "zone-local"} {
 		lines := relocate(kind, defectGlobal)
 		t.Run(kind, func(t *testing.T) {
-			if _, err := CompileConfig(buildTree3300(t, lines)); err == nil ||
+			if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil ||
 				!strings.Contains(err.Error(), "zone-local/") {
 				t.Fatalf("reserved-member gate must reject in the %s book, got: %v", kind, err)
 			}
-			cfg, err := CompileConfigLenient(buildTree3300(t, lines))
+			cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 			if err != nil {
 				t.Fatalf("lenient load must boot for %s book: %v", kind, err)
 			}

@@ -19,26 +19,11 @@ import (
 //
 // IMPORTANT (per CLAUDE.md): flat-set syntax is built with ParseSetCommand +
 // tree.SetPath, never NewParser (which merges all set lines into one node).
-func setTree5181(t *testing.T, cmds ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestApplicationSetBracketListFlatSetKeepsAllMembers exercises the flat-set
 // (dual-AST) shape: a bracketed `application [ app1 app2 app3 ]` member list
 // must record all three members, not just app1.
 func TestApplicationSetBracketListFlatSetKeepsAllMembers(t *testing.T) {
-	tree := setTree5181(t,
+	tree := parseSetCommands(t,
 		"set applications application app1 protocol tcp destination-port 80",
 		"set applications application app2 protocol tcp destination-port 443",
 		"set applications application app3 protocol tcp destination-port 22",
@@ -106,7 +91,7 @@ applications {
 // case for the nested `application-set` member branch, which has the identical
 // Keys[1]-only truncation bug.
 func TestApplicationSetNestedSetBracketListKeepsAllMembers(t *testing.T) {
-	tree := setTree5181(t,
+	tree := parseSetCommands(t,
 		"set applications application a protocol tcp destination-port 1",
 		"set applications application b protocol tcp destination-port 2",
 		"set applications application c protocol tcp destination-port 3",
@@ -149,7 +134,7 @@ func TestApplicationSetNestedSetBracketListKeepsAllMembers(t *testing.T) {
 // referenced set via ExpandApplicationSet; pre-fix the set truncated to app1,
 // so deny traffic for app2/app3 was let through (fail-open under-match).
 func TestApplicationSetBracketPolicyDenyCoversAllMembers(t *testing.T) {
-	tree := setTree5181(t,
+	tree := parseSetCommands(t,
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
 		"set applications application app1 protocol tcp destination-port 80",
@@ -180,7 +165,7 @@ func TestApplicationSetBracketPolicyDenyCoversAllMembers(t *testing.T) {
 // (non-bracketed) member must still compile to exactly one entry, proving the
 // full-value extractor does not over-collapse or duplicate.
 func TestApplicationSetSingleMember(t *testing.T) {
-	tree := setTree5181(t,
+	tree := parseSetCommands(t,
 		"set applications application app1 protocol tcp destination-port 80",
 		"set applications application-set X application app1",
 	)

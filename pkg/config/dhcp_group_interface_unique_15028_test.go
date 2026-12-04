@@ -5,22 +5,6 @@ import (
 	"testing"
 )
 
-// dupIfaceTree15028 builds a tree from flat set lines the way the CLI does.
-func dupIfaceTree15028(t *testing.T, lines ...string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range lines {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 func joinLines15028(sets ...[]string) []string {
 	var out []string
 	for _, s := range sets {
@@ -128,7 +112,7 @@ func TestDuplicateDHCPGroupInterfaceIsRefusedAtCommit15028(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(dupIfaceTree15028(t, tc.lines...))
+			_, err := CompileConfig(parseSetCommands(t, tc.lines...))
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("CONTROL BROKE: want the config to commit, got %v", err)
@@ -171,11 +155,11 @@ func TestDuplicateDHCPGroupInterfaceLenientGate15028(t *testing.T) {
 			"set system services dhcp-local-server group g2 pool p1 subnet 10.0.62.0/24",
 			"set system services dhcp-local-server group g2 pool p1 address-range low 10.0.62.100 high 10.0.62.199",
 		})
-	if _, err := CompileConfig(dupIfaceTree15028(t, lines...)); err == nil || !strings.Contains(err.Error(), "duplicates") {
+	if _, err := CompileConfig(parseSetCommands(t, lines...)); err == nil || !strings.Contains(err.Error(), "duplicates") {
 		t.Fatalf("CompileConfig: want the duplicate refused, got %v", err)
 	}
 	const warn = "DHCP group interface (downgraded to warning on tolerant path)"
-	cfg, err := CompileConfigLenient(dupIfaceTree15028(t, lines...))
+	cfg, err := CompileConfigLenient(parseSetCommands(t, lines...))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: want a warning, not an error: %v", err)
 	}
@@ -185,7 +169,7 @@ func TestDuplicateDHCPGroupInterfaceLenientGate15028(t *testing.T) {
 	if got := len(cfg.System.DHCPServer.DHCPLocalServer.Groups); got != 2 {
 		t.Fatalf("CompileConfigLenient: want both groups kept for the renderer to arbitrate, got %d", got)
 	}
-	cfgN, errN := CompileConfigForNodeLenient(dupIfaceTree15028(t, lines...), 0)
+	cfgN, errN := CompileConfigForNodeLenient(parseSetCommands(t, lines...), 0)
 	if errN != nil {
 		t.Fatalf("CompileConfigForNodeLenient: want a warning, not an error: %v", errN)
 	}

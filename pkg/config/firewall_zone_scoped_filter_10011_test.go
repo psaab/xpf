@@ -103,7 +103,7 @@ func TestFilterZoneScopedAddressRejectedStrict_10011(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CompileConfig(buildFilterTree(t, tc.cmds...))
+			_, err := CompileConfig(parseSetCommands(t, tc.cmds...))
 			if err == nil {
 				t.Fatalf("expected strict commit to reject zone-scoped filter address %q", tc.addr)
 			}
@@ -129,7 +129,7 @@ func TestFilterZoneScopedAddressRejectedStrict_10011(t *testing.T) {
 // builder sets the AddressUnrepresentable wire marker. RED-on-revert: with the
 // bare classifier, no warning is recorded and UnknownAddresses stays empty.
 func TestFilterZoneScopedAddressLenientWarnsAndRecords_10011(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t from source-address [ 2001:db8::/32 fe80::1%eth0 ]",
 		"set firewall family inet6 filter f6 term t then discard",
 	)
@@ -207,7 +207,7 @@ func TestClassifyFilterAddrFamilyZoneScope_10011(t *testing.T) {
 // Regression guard against a false-reject — the fix targets ONLY the `%zone`
 // suffix, not any legitimate v6 literal.
 func TestFilterUnscopedLinkLocalCompiles_10011(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet6 filter f6 term t from source-address [ fe80::1 2001:db8::/32 ]",
 		"set firewall family inet6 filter f6 term t from destination-address 2001:db8::1",
 		"set firewall family inet6 filter f6 term t then accept",

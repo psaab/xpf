@@ -43,7 +43,7 @@ func peerOnlyIpipTree(t *testing.T, ipipNode int) *ConfigTree {
 	if ipipNode == 1 {
 		clean, dead = 0, 1
 	}
-	return ipipTree(t,
+	return parseSetCommands(t,
 		fmt.Sprintf("set groups node%d interfaces ge-0/0/9 unit 0 family inet address 10.7.7.1/24", clean),
 		fmt.Sprintf("set groups node%d interfaces ip-0/0/0 tunnel source 10.9.9.1", dead),
 		fmt.Sprintf("set groups node%d interfaces ip-0/0/0 tunnel destination 10.9.9.2", dead),
@@ -116,7 +116,7 @@ func TestPeerEffectiveStrictRejectsPeerOnlyIpip_4785(t *testing.T) {
 //
 // Stays GREEN under the revert.
 func TestPeerEffectiveStrictAcceptsPeerOnlyGre_4785(t *testing.T) {
-	tree := ipipTree(t,
+	tree := parseSetCommands(t,
 		"set groups node0 interfaces ge-0/0/9 unit 0 family inet address 10.7.7.1/24",
 		"set groups node1 interfaces gr-0/0/0 tunnel source 10.9.9.1",
 		"set groups node1 interfaces gr-0/0/0 tunnel destination 10.9.9.2",
@@ -143,7 +143,7 @@ func TestPeerEffectiveStrictAcceptsPeerOnlyGre_4785(t *testing.T) {
 //
 // Stays GREEN under the revert.
 func TestPeerEffectiveStrictStandaloneNoOp_4785(t *testing.T) {
-	tree := ipipTree(t,
+	tree := parseSetCommands(t,
 		"set interfaces ip-0/0/0 tunnel source 10.0.0.1",
 		"set interfaces ip-0/0/0 tunnel destination 10.0.0.2",
 	)

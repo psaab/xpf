@@ -28,7 +28,7 @@ import (
 // these accept-path tests go RED — CompileConfig rejects the lockdown idiom.
 
 func TestFilterMatchAnyPlusExceptSourceAccepted_4338(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set policy-options prefix-list management-hosts 10.1.0.0/24",
 		"set firewall family inet filter mgmt term lockdown from source-address 0.0.0.0/0",
 		"set firewall family inet filter mgmt term lockdown from source-prefix-list management-hosts except",
@@ -41,7 +41,7 @@ func TestFilterMatchAnyPlusExceptSourceAccepted_4338(t *testing.T) {
 }
 
 func TestFilterMatchAnyPlusExceptSourceAcceptedV6_4338(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set policy-options prefix-list mgmt6 2001:db8:1::/48",
 		"set firewall family inet6 filter mgmt6f term lockdown from source-address ::/0",
 		"set firewall family inet6 filter mgmt6f term lockdown from source-prefix-list mgmt6 except",
@@ -54,7 +54,7 @@ func TestFilterMatchAnyPlusExceptSourceAcceptedV6_4338(t *testing.T) {
 
 // The destination direction composes identically.
 func TestFilterMatchAnyPlusExceptDestAccepted_4338(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set policy-options prefix-list servers 10.9.0.0/24",
 		"set firewall family inet filter d term lockdown from destination-address 0.0.0.0/0",
 		"set firewall family inet filter d term lockdown from destination-prefix-list servers except",
@@ -71,7 +71,7 @@ func TestFilterMatchAnyPlusExceptDestAccepted_4338(t *testing.T) {
 // message must no longer claim "Junos rejects this" (the #4338 wording fix) and
 // must explain the xpf representability limit.
 func TestFilterSpecificPlusExceptStillRejected_4338(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set policy-options prefix-list trusted 10.1.0.0/16",
 		"set firewall family inet filter f term t from source-address 10.0.0.0/8",
 		"set firewall family inet filter f term t from source-prefix-list trusted except",

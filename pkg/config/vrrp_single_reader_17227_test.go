@@ -286,7 +286,7 @@ func TestVRRPSingleReaderParity17227(t *testing.T) {
 			if row.inet6 {
 				bracedTree := func() *ConfigTree { return parseHierText(t, vrrp17227Inet6Braced(row.braced)) }
 				packedTree := func() *ConfigTree { return parseHierText(t, vrrp17227Inet6Packed(row.packed)) }
-				flatTree := func() *ConfigTree { return replaySetLines(t, row.flat) }
+				flatTree := func() *ConfigTree { return parseSetCommands(t, row.flat...) }
 				if row.lenient6 {
 					// virtual-link-local-address is name-refused strict
 					// in every spelling; lenient records it on the
@@ -341,7 +341,7 @@ func TestVRRPSingleReaderParity17227(t *testing.T) {
 			if err != nil {
 				t.Fatalf("packed compile: %v", err)
 			}
-			fcfg, err := CompileConfig(replaySetLines(t, row.flat))
+			fcfg, err := CompileConfig(parseSetCommands(t, row.flat...))
 			if err != nil {
 				t.Fatalf("flat compile: %v", err)
 			}
@@ -499,7 +499,7 @@ func TestVRRPSingleReaderPackedAuth17227(t *testing.T) {
 			trees := map[string]*ConfigTree{
 				"braced": parseHierText(t, vrrp17227Braced(row.braced)),
 				"packed": parseHierText(t, vrrp17227Packed(row.packed)),
-				"flat":   replaySetLines(t, row.flat),
+				"flat":   parseSetCommands(t, row.flat...),
 			}
 			for spelling, tree := range trees {
 				_, err := CompileConfig(tree)
@@ -603,8 +603,8 @@ func TestVRRPSingleReaderInet6Packed17227(t *testing.T) {
 		if err != nil {
 			t.Fatalf("packed compile: %v", err)
 		}
-		fcfg, err := CompileConfig(replaySetLines(t, vrrp17227Inet6Flat(
-			vrrp17227Inet6Base+"virtual-inet6-address 2001:db8::2/64")))
+		fcfg, err := CompileConfig(parseSetCommands(t, vrrp17227Inet6Flat(
+			vrrp17227Inet6Base+"virtual-inet6-address 2001:db8::2/64")...))
 		if err != nil {
 			t.Fatalf("flat compile: %v", err)
 		}
@@ -627,8 +627,8 @@ func TestVRRPSingleReaderInet6Packed17227(t *testing.T) {
 		if err != nil {
 			t.Fatalf("packed compile: %v", err)
 		}
-		fcfg, err := CompileConfig(replaySetLines(t, vrrp17227Inet6Flat(
-			vrrp17227Inet6Base+"inet6-advertise-interval 500")))
+		fcfg, err := CompileConfig(parseSetCommands(t, vrrp17227Inet6Flat(
+			vrrp17227Inet6Base+"inet6-advertise-interval 500")...))
 		if err != nil {
 			t.Fatalf("flat compile: %v", err)
 		}
@@ -642,8 +642,8 @@ func TestVRRPSingleReaderInet6Packed17227(t *testing.T) {
 		trees := map[string]*ConfigTree{
 			"braced": parseHierText(t, vrrp17227Inet6Braced("virtual-link-local-address fe80::1;")),
 			"packed": parseHierText(t, vrrp17227Inet6Packed("virtual-link-local-address fe80::1")),
-			"flat": replaySetLines(t, vrrp17227Inet6Flat(
-				vrrp17227Inet6Base+"virtual-link-local-address fe80::1")),
+			"flat": parseSetCommands(t, vrrp17227Inet6Flat(
+				vrrp17227Inet6Base+"virtual-link-local-address fe80::1")...),
 		}
 		for spelling, tree := range trees {
 			_, err := CompileConfig(tree)

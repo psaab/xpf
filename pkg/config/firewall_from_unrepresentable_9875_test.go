@@ -61,7 +61,7 @@ func TestFilterValuelessFromRecordedLenient9875(t *testing.T) {
 			return fwTree9875(t, `term T { from protocol; then discard; }`)
 		}, "protocol"},
 		{"flat-set", func(t *testing.T) *ConfigTree {
-			return buildFilterTree(t,
+			return parseSetCommands(t,
 				"set firewall family inet filter F term T from protocol",
 				"set firewall family inet filter F term T then discard")
 		}, "protocol"},
@@ -212,7 +212,7 @@ func TestFilterFromMarkerGateEquivalence9875(t *testing.T) {
 		markerField  string // "UnknownFrom" or "ValuelessFrom" ("" when marker == "")
 	}{
 		{"flat valueless", func(t *testing.T) *ConfigTree {
-			return buildFilterTree(t, "set firewall family inet filter F term T from protocol",
+			return parseSetCommands(t, "set firewall family inet filter F term T from protocol",
 				"set firewall family inet filter F term T then discard")
 		}, true, "protocol", "ValuelessFrom"},
 		{"braced valueless", func(t *testing.T) *ConfigTree {
@@ -225,7 +225,7 @@ func TestFilterFromMarkerGateEquivalence9875(t *testing.T) {
 			return fwTree9875(t, `term T from protocol;`)
 		}, true, "protocol", "ValuelessFrom"},
 		{"flat unknown leaf", func(t *testing.T) *ConfigTree {
-			return buildFilterTree(t, "set firewall family inet filter F term T from protocol tcp",
+			return parseSetCommands(t, "set firewall family inet filter F term T from protocol tcp",
 				"set firewall family inet filter F term T from ttl 64",
 				"set firewall family inet filter F term T then accept")
 		}, true, "ttl", "UnknownFrom"},
@@ -239,7 +239,7 @@ func TestFilterFromMarkerGateEquivalence9875(t *testing.T) {
 			return fwTree9875(t, `term T from ttl 64;`)
 		}, true, "ttl", "UnknownFrom"},
 		{"flat valued control", func(t *testing.T) *ConfigTree {
-			return buildFilterTree(t, "set firewall family inet filter F term T from protocol tcp",
+			return parseSetCommands(t, "set firewall family inet filter F term T from protocol tcp",
 				"set firewall family inet filter F term T then accept")
 		}, false, "", ""},
 		{"braced valued control", func(t *testing.T) *ConfigTree {
@@ -341,7 +341,7 @@ func TestFilterFromMarkerGateEquivalence9875(t *testing.T) {
 // firewall_from_unenforced_3307_test.go and firewall_filter_regressions_4422_test.go,
 // not duplicated here).
 func TestFilterUnknownFromLenientRecord9875(t *testing.T) {
-	tree := buildFilterTree(t,
+	tree := parseSetCommands(t,
 		"set firewall family inet filter f term t from protocol tcp",
 		"set firewall family inet filter f term t from ttl 64",
 		"set firewall family inet filter f term t then accept",

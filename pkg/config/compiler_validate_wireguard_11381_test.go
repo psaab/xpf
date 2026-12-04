@@ -57,7 +57,7 @@ func TestWireguardMergedDuplicateAllowedIPs11381(t *testing.T) {
 				"set interfaces wg0 unit 1 tunnel wireguard peer " + unitPeerA + " allowed-ips " + tc.allowedA,
 				"set interfaces wg0 unit 2 tunnel wireguard peer " + unitPeerB + " allowed-ips " + tc.allowedB,
 			}
-			_, err := CompileConfig(buildTree4953(t, lines))
+			_, err := CompileConfig(parseSetCommands(t, lines...))
 			if tc.wantPrefix != "" {
 				if err == nil {
 					t.Fatalf("strict compile accepted merged peers %s and %s sharing %s", unitPeerA, unitPeerB, tc.wantPrefix)

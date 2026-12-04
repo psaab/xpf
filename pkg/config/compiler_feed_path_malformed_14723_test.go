@@ -22,11 +22,11 @@ func TestFeedServerMalformedFeedPathRejected14723(t *testing.T) {
 	}
 	for label, p := range bad {
 		t.Run("commit rejects "+label, func(t *testing.T) {
-			tree := buildTree5183(t, []string{
+			tree := parseSetCommands(t,
 				"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
-				`set security dynamic-address feed-server threat feed-name threat path "` + p + `"`,
+				`set security dynamic-address feed-server threat feed-name threat path "`+p+`"`,
 				"set security dynamic-address address-name bad profile feed-name threat",
-			})
+			)
 			_, err := CompileConfig(tree)
 			if err == nil {
 				t.Fatalf("CompileConfig should reject malformed feed path %q", p)
@@ -38,11 +38,11 @@ func TestFeedServerMalformedFeedPathRejected14723(t *testing.T) {
 	}
 
 	t.Run("tolerant load downgrades to warning", func(t *testing.T) {
-		tree := buildTree5183(t, []string{
+		tree := parseSetCommands(t,
 			"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
 			`set security dynamic-address feed-server threat feed-name threat path "/denylist%ZZ.txt"`,
 			"set security dynamic-address address-name bad profile feed-name threat",
-		})
+		)
 		cfg, err := CompileConfigLenient(tree)
 		if err != nil {
 			t.Fatalf("CompileConfigLenient should NOT reject a malformed feed path (warn, not brick): %v", err)
@@ -61,11 +61,11 @@ func TestFeedServerMalformedFeedPathRejected14723(t *testing.T) {
 	// Controls: correct escapes / ordinary paths still compile clean.
 	for _, p := range []string{"/list.txt", "/a%2Fb.txt", "lists/v1:prod/list.txt", "/list.txt?token=abc"} {
 		t.Run("commit accepts "+p, func(t *testing.T) {
-			tree := buildTree5183(t, []string{
+			tree := parseSetCommands(t,
 				"set security dynamic-address feed-server threat url https://feeds.example/list.txt",
-				`set security dynamic-address feed-server threat feed-name threat path "` + p + `"`,
+				`set security dynamic-address feed-server threat feed-name threat path "`+p+`"`,
 				"set security dynamic-address address-name bad profile feed-name threat",
-			})
+			)
 			if _, err := CompileConfig(tree); err != nil {
 				t.Fatalf("valid feed path %q must compile, got: %v", p, err)
 			}

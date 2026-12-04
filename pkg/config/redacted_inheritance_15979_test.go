@@ -49,10 +49,10 @@ func assertMasked15979(t *testing.T, out, leak, keep string) {
 // `snmp` (width=1), the matched nodes' Keys begin `community,<value>`, and
 // the community gate needs the discarded `snmp` ancestor.
 func TestInheritanceRedactedSNMPCommunity15979(t *testing.T) {
-	tree := buildRedactTree(t, []string{
-		"set snmp community " + leakSNMP15979 + " authorization read-only",
+	tree := parseSetCommands(t,
+		"set snmp community "+leakSNMP15979+" authorization read-only",
 		"set system host-name fw-h6",
-	})
+	)
 	out := inheritanceRedacted15979(t, tree, []string{"snmp", "community"})
 	assertMasked15979(t, out, leakSNMP15979, "read-only")
 	if strings.Contains(tree.Format(), SecretDataPlaceholder) {
@@ -67,18 +67,18 @@ func TestInheritanceRedactedSNMPCommunity15979(t *testing.T) {
 // over-masking. The discriminating ancestor-loss cases are the SNMP and
 // DDNS fixtures below, whose gating tokens are consumed by navigation.
 func TestInheritanceRedactedOSPFMD5_15979(t *testing.T) {
-	tree := buildRedactTree(t, []string{
-		"set protocols ospf area 0.0.0.0 interface ge-0-0-1 authentication md5 1 key " + leakOSPF15979,
-	})
+	tree := parseSetCommands(t,
+		"set protocols ospf area 0.0.0.0 interface ge-0-0-1 authentication md5 1 key "+leakOSPF15979,
+	)
 	out := inheritanceRedacted15979(t, tree, []string{"protocols", "ospf", "area", "0.0.0.0", "interface", "ge-0-0-1"})
 	assertMasked15979(t, out, leakOSPF15979, "md5")
 }
 
 func TestInheritanceRedactedArchive15979(t *testing.T) {
-	tree := buildRedactTree(t, []string{
-		`set system archival configuration archive-sites "scp://user:` + leakURLPW15979 + `@host/dir" password "` + leakArchive15979 + `"`,
+	tree := parseSetCommands(t,
+		`set system archival configuration archive-sites "scp://user:`+leakURLPW15979+`@host/dir" password "`+leakArchive15979+`"`,
 		"set system archival configuration transfer-on-commit",
-	})
+	)
 	out := inheritanceRedacted15979(t, tree, []string{"system", "archival", "configuration"})
 	assertMasked15979(t, out, leakArchive15979, "transfer-on-commit")
 	if strings.Contains(out, leakURLPW15979) {
@@ -96,11 +96,11 @@ func TestInheritanceRedactedArchive15979(t *testing.T) {
 // password is placeholder-masked and the URL is RedactURL'd while its
 // scheme/host/path payload survives.
 func TestInheritanceRedactedDDNSProvider15979(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		"set system services dynamic-dns provider dy backend dyndns2",
-		`set system services dynamic-dns provider dy server "https://user:` + leakURLPW15979 + `@ddns.example/nic/update"`,
-		"set system services dynamic-dns provider dy password " + leakArchive15979,
-	})
+		`set system services dynamic-dns provider dy server "https://user:`+leakURLPW15979+`@ddns.example/nic/update"`,
+		"set system services dynamic-dns provider dy password "+leakArchive15979,
+	)
 	out := inheritanceRedacted15979(t, tree, []string{"system", "services", "dynamic-dns", "provider", "dy"})
 	assertMasked15979(t, out, leakArchive15979, "dyndns2")
 	if strings.Contains(out, leakURLPW15979) {
@@ -139,10 +139,10 @@ system { host-name fw-h6; }
 // a GRE tunnel `key` has no OSPF MD5 ancestor; both must render verbatim
 // under a scoped inheritance render.
 func TestInheritanceRedactedKeepsNonSecrets15979(t *testing.T) {
-	tree := buildRedactTree(t, []string{
+	tree := parseSetCommands(t,
 		"set policy-options community CUST members 65000:100",
 		"set interfaces gr-0-0-0 unit 0 tunnel key 4242",
-	})
+	)
 	out := inheritanceRedacted15979(t, tree, []string{"policy-options", "community"})
 	if !strings.Contains(out, "CUST") || !strings.Contains(out, "65000:100") {
 		t.Errorf("policy community was masked (over-redaction):\n%s", out)

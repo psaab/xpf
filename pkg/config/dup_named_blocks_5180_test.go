@@ -9,23 +9,6 @@ import (
 // the correct tool for hierarchical blocks (flat `set` lines must use
 // ParseSetCommand/SetPath instead; see docs/config-schema.md).
 
-// setTree5180 builds a ConfigTree from flat `set` commands via
-// ParseSetCommand + SetPath (never NewParser).
-func setTree5180(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestDuplicateNamedBlockRejected is the #5180 RED-on-revert proof.
 //
 // A repeated hierarchical named block under groups / interfaces / screen
@@ -69,12 +52,12 @@ func TestDuplicateNamedBlockRejected(t *testing.T) {
 	})
 
 	t.Run("flat-set repeated interface merges (dual-AST equivalence)", func(t *testing.T) {
-		tree := setTree5180(t, []string{
+		tree := parseSetCommands(t,
 			"set interfaces eth0 vlan-tagging",
 			"set interfaces eth0 unit 0 family inet address 10.0.1.1/24",
 			"set interfaces eth0 unit 1 vlan-id 1",
 			"set interfaces eth0 unit 1 family inet address 10.0.2.1/24",
-		})
+		)
 		cfg, err := CompileConfig(tree)
 		if err != nil {
 			t.Fatalf("flat-set repeated interface statements must MERGE and compile, got: %v", err)
@@ -164,10 +147,10 @@ func TestDuplicateNamedBlockRejected(t *testing.T) {
 	})
 
 	t.Run("flat-set repeated ids-option merges", func(t *testing.T) {
-		tree := setTree5180(t, []string{
+		tree := parseSetCommands(t,
 			"set security screen ids-option myscreen tcp land",
 			"set security screen ids-option myscreen icmp ping-death",
-		})
+		)
 		if _, err := CompileConfig(tree); err != nil {
 			t.Fatalf("flat-set repeated ids-option statements must MERGE and compile, got: %v", err)
 		}

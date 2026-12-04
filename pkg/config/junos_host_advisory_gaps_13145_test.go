@@ -38,7 +38,7 @@ func TestJunosHostFromZoneAnyAppGapWarns13145(t *testing.T) {
 	for i, l := range lines {
 		lines[i] = strings.ReplaceAll(l, "from-zone untrust to-zone junos-host", "from-zone any to-zone junos-host")
 	}
-	cfg := compileGap7374(t, lines)
+	cfg := compileSetStrict(t, lines...)
 	ws := validateJunosHostDirectDeliveryWarnings(cfg)
 	if !junosHostWarnContains(ws, "app-only", "application-restricted permit") {
 		t.Fatalf("from-zone any app-narrowed permit with a zone gap must warn (#7374); got %v", ws)
@@ -51,7 +51,7 @@ func TestJunosHostFromZoneAnyNoGapSilent13145(t *testing.T) {
 	for i, l := range lines {
 		lines[i] = strings.ReplaceAll(l, "from-zone untrust to-zone junos-host", "from-zone any to-zone junos-host")
 	}
-	cfg := compileGap7374(t, lines)
+	cfg := compileSetStrict(t, lines...)
 	for _, w := range validateJunosHostDirectDeliveryWarnings(cfg) {
 		if strings.Contains(w, "application-restricted permit") {
 			t.Fatalf("from-zone any permit covering the admit set must not warn; got %v", w)
@@ -88,19 +88,19 @@ func TestJunosHostGlobalFromZonesScoping13145(t *testing.T) {
 	}
 
 	// Scoped to trust (ssh only, no gap): must NOT warn even though untrust has a gap.
-	cfg := compileGap7374(t, global("trust"))
+	cfg := compileSetStrict(t, global("trust")...)
 	for _, w := range validateJunosHostDirectDeliveryWarnings(cfg) {
 		if strings.Contains(w, "g-only") && strings.Contains(w, "application-restricted permit") {
 			t.Fatalf("global permit scoped to gap-free trust must not warn; got %v", w)
 		}
 	}
 	// Scoped to untrust (ssh+https gap): must warn.
-	cfg = compileGap7374(t, global("untrust"))
+	cfg = compileSetStrict(t, global("untrust")...)
 	if !junosHostWarnContains(validateJunosHostDirectDeliveryWarnings(cfg), "g-only", "application-restricted permit") {
 		t.Fatalf("global permit scoped to untrust with gap must warn")
 	}
 	// Unscoped global: warns (any zone gap).
-	cfg = compileGap7374(t, global(""))
+	cfg = compileSetStrict(t, global("")...)
 	if !junosHostWarnContains(validateJunosHostDirectDeliveryWarnings(cfg), "g-only", "application-restricted permit") {
 		t.Fatalf("unscoped global permit with a zone gap must warn")
 	}
@@ -109,7 +109,7 @@ func TestJunosHostGlobalFromZonesScoping13145(t *testing.T) {
 // Case 2b: a global permit scoped only to a lifeline-only zone (fxp0) must
 // not emit the #7374 gap warning for that zone.
 func TestJunosHostGlobalLifelineOnlySilent13145(t *testing.T) {
-	cfg := compileGap7374(t, []string{
+	cfg := compileSetStrict(t,
 		"set interfaces fxp0 unit 0 family inet address 10.0.2.1/24",
 		"set security zones security-zone mgmt interfaces fxp0.0",
 		"set security zones security-zone mgmt host-inbound-traffic system-services ssh",
@@ -120,7 +120,7 @@ func TestJunosHostGlobalLifelineOnlySilent13145(t *testing.T) {
 		"set security policies global policy g-life match from-zone mgmt",
 		"set security policies global policy g-life match to-zone junos-host",
 		"set security policies global policy g-life then permit",
-	})
+	)
 	for _, w := range validateJunosHostDirectDeliveryWarnings(cfg) {
 		if strings.Contains(w, "g-life") && strings.Contains(w, "application-restricted permit") {
 			t.Fatalf("global permit applying only to lifeline-only mgmt zone must not warn (#7374); got %v", w)
@@ -130,7 +130,7 @@ func TestJunosHostGlobalLifelineOnlySilent13145(t *testing.T) {
 
 // Case 3: #7490-withheld dhcp must not be reported as lost to an override.
 func TestHostInboundOverrideWithheldDHCPNotLost13145(t *testing.T) {
-	cfg := compileGap7374(t, []string{
+	cfg := compileSetStrict(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set system services dhcp-local-server group g1 interface ge-0/0/0.0",
 		"set security zones security-zone trust host-inbound-traffic system-services ssh",
@@ -138,7 +138,7 @@ func TestHostInboundOverrideWithheldDHCPNotLost13145(t *testing.T) {
 		"set security zones security-zone trust host-inbound-traffic system-services dhcp",
 		"set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ssh",
 		"set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ping",
-	})
+	)
 	ws := validateHostInboundOverrideReplaceWarnings(cfg)
 	for _, w := range ws {
 		if strings.Contains(w, "dhcp") {
@@ -152,12 +152,12 @@ func TestHostInboundOverrideWithheldDHCPNotLost13145(t *testing.T) {
 
 // Control for case 3: a genuinely lost non-withheld token still warns.
 func TestHostInboundOverrideRealLossStillWarns13145(t *testing.T) {
-	cfg := compileGap7374(t, []string{
+	cfg := compileSetStrict(t,
 		"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
 		"set security zones security-zone trust host-inbound-traffic system-services ssh",
 		"set security zones security-zone trust host-inbound-traffic system-services https",
 		"set security zones security-zone trust interfaces ge-0/0/0.0 host-inbound-traffic system-services ssh",
-	})
+	)
 	ws := validateHostInboundOverrideReplaceWarnings(cfg)
 	if len(ws) != 1 || !strings.Contains(ws[0], "https") {
 		t.Fatalf("override dropping https must still warn (#6515); got %v", ws)

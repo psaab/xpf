@@ -14,7 +14,7 @@ import (
 // Fail-on-revert: removing the validateLo0FilterKernelMirrorWarnings call (or any
 // of its per-modifier appends) removes the warning(s) and this test fails.
 func TestLo0FilterKernelMirrorWarns(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall policer p1 if-exceeding bandwidth-limit 1m",
 		"set firewall policer p1 if-exceeding burst-size-limit 15k",
@@ -28,7 +28,7 @@ func TestLo0FilterKernelMirrorWarns(t *testing.T) {
 		"set firewall family inet filter lo0in term fc then forwarding-class my-fc",
 		"set firewall family inet filter lo0in term fc then accept",
 		"set interfaces lo0 unit 0 family inet filter input lo0in",
-	})
+	)
 
 	warnings := ValidateConfig(cfg)
 
@@ -64,13 +64,13 @@ func TestLo0FilterKernelMirrorWarns(t *testing.T) {
 // Fail-on-revert: removing the M04 routing-instance append in
 // validateLo0FilterKernelMirrorWarnings removes the warning and this test fails.
 func TestLo0FilterKernelMirrorRoutingInstanceWarns(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set routing-instances mgmt-ri instance-type forwarding",
 		"set firewall family inet filter lo0in term pbr from protocol tcp",
 		"set firewall family inet filter lo0in term pbr then routing-instance mgmt-ri",
 		"set interfaces lo0 unit 0 family inet filter input lo0in",
-	})
+	)
 
 	found := false
 	for _, w := range ValidateConfig(cfg) {
@@ -122,14 +122,14 @@ func TestLo0FilterKernelMirrorCommitSucceeds(t *testing.T) {
 // lo0 input filter: the same modifiers on a library filter NOT bound to lo0 input
 // (userspace remains the enforcement path there) emit no kernel-mirror warning.
 func TestLo0FilterKernelMirrorNoFalsePositive(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall policer p1 if-exceeding bandwidth-limit 1m",
 		"set firewall policer p1 if-exceeding burst-size-limit 15k",
 		"set firewall policer p1 then discard",
 		"set firewall family inet filter notlo0 term rate from protocol tcp",
 		"set firewall family inet filter notlo0 term rate then policer p1",
-	})
+	)
 	for _, w := range ValidateConfig(cfg) {
 		if strings.Contains(w, "kernel lo0 input mirror") {
 			t.Fatalf("unexpected lo0 kernel-mirror warning for a filter not bound to lo0 input: %q", w)
@@ -141,14 +141,14 @@ func TestLo0FilterKernelMirrorNoFalsePositive(t *testing.T) {
 // kernel mirror DOES honor (then count / then log) do not produce a
 // cannot-honor warning when present on an lo0 input filter.
 func TestLo0FilterKernelMirrorHonoredModifiersNoWarn(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall family inet filter lo0in term t from protocol tcp",
 		"set firewall family inet filter lo0in term t then count c1",
 		"set firewall family inet filter lo0in term t then log",
 		"set firewall family inet filter lo0in term t then accept",
 		"set interfaces lo0 unit 0 family inet filter input lo0in",
-	})
+	)
 	for _, w := range ValidateConfig(cfg) {
 		if strings.Contains(w, "kernel lo0 input mirror") {
 			t.Fatalf("count/log are honored on the kernel mirror and must not warn: %q", w)

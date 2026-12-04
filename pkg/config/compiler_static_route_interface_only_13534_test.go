@@ -24,9 +24,9 @@ func TestStaticRouteInterfaceOnlyNextHop_13534(t *testing.T) {
 	})
 
 	t.Run("flat set", func(t *testing.T) {
-		c := compileSets3870(t, []string{
+		c := compileSetStrict(t,
 			"set routing-options static route 10.40.0.0/16 next-hop interface pp0.0",
-		})
+		)
 		r := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.40.0.0/16")
 		if !reflect.DeepEqual(r.NextHops, want) {
 			t.Fatalf("NextHops = %+v, want %+v", r.NextHops, want)

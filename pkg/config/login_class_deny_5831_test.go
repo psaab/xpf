@@ -19,25 +19,6 @@ import (
 // allow-* half is recorded as allowlists, and a deny-* class commits
 // unfolded on both paths.
 
-// buildLoginTree5831 builds a ConfigTree from flat `set` lines. It uses
-// ParseSetCommand + SetPath and NEVER NewParser: the parser treats newlines as
-// whitespace and would merge every line into one node, silently invalidating
-// the test.
-func buildLoginTree5831(t *testing.T, cmds []string) *ConfigTree {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, cmd := range cmds {
-		path, err := ParseSetCommand(cmd)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", cmd, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", cmd, err)
-		}
-	}
-	return tree
-}
-
 // TestLoginClassValidStillCommits is the POSITIVE CONTROL. Without it the
 // rejection tests above cannot distinguish "rejects the bad config" from
 // "rejects everything".
@@ -76,7 +57,7 @@ func TestLoginClassValidStillCommits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := append([]string{}, tc.lines...)
 			lines = append(lines, "set system login user carol class limited")
-			cfg, err := CompileConfig(buildLoginTree5831(t, lines))
+			cfg, err := CompileConfig(parseSetCommands(t, lines...))
 			if err != nil {
 				t.Fatalf("a class with no restrictive regex must still commit; got %v", err)
 			}
@@ -93,11 +74,11 @@ func TestLoginClassValidStillCommits(t *testing.T) {
 // any of the four regexes would be scoped WIDER than its claim and would
 // silently strip access the operator legitimately granted.
 func TestLoginClassDenyGateIsScopedToRestrictiveLeaves(t *testing.T) {
-	tree := buildLoginTree5831(t, []string{
+	tree := parseSetCommands(t,
 		"set system login class helper permissions all",
 		`set system login class helper allow-commands "show interfaces"`,
 		`set system login class helper allow-configuration "interfaces"`,
-	})
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
@@ -121,10 +102,10 @@ func TestLoginClassDenyGateIsScopedToRestrictiveLeaves(t *testing.T) {
 // the quoted-empty edge: presence must be recorded even when the value is
 // empty, because that is precisely the case a value test cannot see.
 func TestLoginClassDenyPresenceSurvivesEmptyValue(t *testing.T) {
-	tree := buildLoginTree5831(t, []string{
+	tree := parseSetCommands(t,
 		"set system login class limited permissions view",
 		`set system login class limited deny-commands ""`,
-	})
+	)
 	cfg, err := CompileConfigLenient(tree)
 	if err != nil {
 		t.Fatalf("lenient compile: %v", err)
@@ -214,10 +195,10 @@ func TestLoginClassRestrictiveClassificationIsEnforced_5831(t *testing.T) {
 			continue // the identity leaf, not a sub-statement with a regex value
 		}
 		t.Run(leaf, func(t *testing.T) {
-			tree := buildLoginTree5831(t, []string{
+			tree := parseSetCommands(t,
 				"set system login class limited permissions view",
-				"set system login class limited " + leaf + " 1",
-			})
+				"set system login class limited "+leaf+" 1",
+			)
 			cfg, strictErr := CompileConfig(tree)
 			if strictErr != nil {
 				t.Fatalf("%q must COMMIT on the strict path now that #7172 cut 6 retired the "+
@@ -248,10 +229,10 @@ func TestLoginClassAllowClassificationIsRecorded_7172(t *testing.T) {
 			continue
 		}
 		t.Run(leaf, func(t *testing.T) {
-			tree := buildLoginTree5831(t, []string{
+			tree := parseSetCommands(t,
 				"set system login class limited permissions view",
-				"set system login class limited " + leaf + " 1",
-			})
+				"set system login class limited "+leaf+" 1",
+			)
 			cfg, err := CompileConfig(tree)
 			if err != nil {
 				t.Fatalf("compile: %v", err)
@@ -289,7 +270,7 @@ func TestDenyClassCommitsAndIsNotFolded_7172(t *testing.T) {
 		{"lenient", CompileConfigLenient},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := tc.compile(buildLoginTree5831(t, lines))
+			cfg, err := tc.compile(parseSetCommands(t, lines...))
 			if err != nil {
 				t.Fatalf("a deny-commands class must commit after the retirement: %v", err)
 			}
@@ -304,7 +285,7 @@ func TestDenyClassCommitsAndIsNotFolded_7172(t *testing.T) {
 			// SAME class gets without the deny leaf. Pinning a literal here
 			// would encode today's mapping of `permissions all` and would go
 			// red for a reason that has nothing to do with folding.
-			base, err := tc.compile(buildLoginTree5831(t, lines[:1]))
+			base, err := tc.compile(parseSetCommands(t, lines[:1]...))
 			if err != nil {
 				t.Fatalf("control compile: %v", err)
 			}
@@ -352,11 +333,11 @@ func TestDenyClassCommitsAndIsNotFolded_7172(t *testing.T) {
 // test rather than an argument: a reviewer hardening the value reading would be
 // choosing "safer" over correct, and nothing would have contradicted them.
 func TestEmptyAllowBesideEmptyDenyIsTier1_7172(t *testing.T) {
-	cfg, err := CompileConfig(buildLoginTree5831(t, []string{
+	cfg, err := CompileConfig(parseSetCommands(t,
 		"set system login class edge permissions all",
 		`set system login class edge allow-commands ""`,
 		`set system login class edge deny-commands ""`,
-	}))
+	))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -386,10 +367,10 @@ func TestEmptyAllowBesideEmptyDenyIsTier1_7172(t *testing.T) {
 	// THE CONTROL that makes the cell mean something: the SAME empty deny with
 	// NO allow leaf denies everything. Without this arm, a gate that allowed
 	// everything unconditionally would also pass.
-	cfgDenyOnly, err := CompileConfig(buildLoginTree5831(t, []string{
+	cfgDenyOnly, err := CompileConfig(parseSetCommands(t,
 		"set system login class edge permissions all",
 		`set system login class edge deny-commands ""`,
-	}))
+	))
 	if err != nil {
 		t.Fatalf("compile deny-only: %v", err)
 	}

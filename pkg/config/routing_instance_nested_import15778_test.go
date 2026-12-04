@@ -87,12 +87,12 @@ func TestNestedRoutingOptionsInstanceImportExportRejected15778(t *testing.T) {
 		})
 		if len(tc.flat) > 0 {
 			t.Run(tc.name+"/flat", func(t *testing.T) {
-				if _, err := CompileConfig(tree9323(t, tc.flat...)); err == nil {
+				if _, err := CompileConfig(parseSetCommands(t, tc.flat...)); err == nil {
 					t.Fatalf("strict CompileConfig ACCEPTED flat nested %s", tc.keyword)
 				} else {
 					check11314Diagnostic(t, "strict flat", err.Error(), tc.keyword)
 				}
-				cfg, err := CompileConfigLenient(tree9323(t, tc.flat...))
+				cfg, err := CompileConfigLenient(parseSetCommands(t, tc.flat...))
 				if err != nil {
 					t.Fatalf("lenient REJECTED flat nested %s: %v", tc.keyword, err)
 				}
@@ -235,7 +235,7 @@ func TestCompactUnknownRoutingLeavesWarn10707_15778(t *testing.T) {
 		})
 	}
 	// Flat valid static route control.
-	cfg, err := CompileConfig(tree9323(t, "set routing-options static route 10.0.0.0/24 next-hop 10.0.0.1"))
+	cfg, err := CompileConfig(parseSetCommands(t, "set routing-options static route 10.0.0.0/24 next-hop 10.0.0.1"))
 	if err != nil {
 		t.Fatalf("flat valid static route rejected: %v", err)
 	}

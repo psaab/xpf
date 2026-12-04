@@ -25,25 +25,6 @@ import (
 // all are distinguished, but an implementation that keeps the first TWO is not.
 // Three separates every "keeps a prefix" and "keeps a suffix" variant from
 // "keeps them all", and the ORDER assertion below then has something to say.
-func compileSyslogSinks(t *testing.T, lines ...string) *Config {
-	t.Helper()
-	tree := &ConfigTree{}
-	for _, line := range lines {
-		path, err := ParseSetCommand(line)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", line, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", line, err)
-		}
-	}
-	cfg, err := CompileConfig(tree)
-	if err != nil {
-		t.Fatalf("CompileConfig: %v", err)
-	}
-	return cfg
-}
-
 func selectorPairs(sels []SyslogFacility) string {
 	parts := make([]string, 0, len(sels))
 	for _, s := range sels {
@@ -53,7 +34,7 @@ func selectorPairs(sels []SyslogFacility) string {
 }
 
 func TestSyslogFileKeepsEverySelector7187(t *testing.T) {
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system syslog file messages daemon info",
 		"set system syslog file messages authorization warning",
 		"set system syslog file messages change-log any",
@@ -74,7 +55,7 @@ func TestSyslogFileKeepsEverySelector7187(t *testing.T) {
 }
 
 func TestSyslogUserKeepsEverySelector7187(t *testing.T) {
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system syslog user * daemon info",
 		"set system syslog user * authorization warning",
 		"set system syslog user * change-log any",
@@ -97,7 +78,7 @@ func TestSyslogUserKeepsEverySelector7187(t *testing.T) {
 // a two-line fixture cannot see — a modifier sitting BETWEEN two selectors must
 // not truncate the list either.
 func TestSyslogSinkModifiersAreNotSelectors7187(t *testing.T) {
-	cfg := compileSyslogSinks(t,
+	cfg := compileSetStrict(t,
 		"set system syslog file messages daemon info",
 		"set system syslog file messages structured-data",
 		"set system syslog file messages explicit-priority",
@@ -117,11 +98,11 @@ func TestSyslogSinkModifiersAreNotSelectors7187(t *testing.T) {
 // This is the control that keeps the two cells above from passing on an
 // implementation that, say, prepends a synthetic entry.
 func TestSyslogSinkSingleSelectorUnchanged7187(t *testing.T) {
-	cfg := compileSyslogSinks(t, "set system syslog file messages any info")
+	cfg := compileSetStrict(t, "set system syslog file messages any info")
 	if got := selectorPairs(cfg.System.Syslog.Files[0].Selectors); got != "any.info" {
 		t.Errorf("single-selector file = %q, want %q", got, "any.info")
 	}
-	cfg = compileSyslogSinks(t, "set system syslog user root any emergency")
+	cfg = compileSetStrict(t, "set system syslog user root any emergency")
 	if got := selectorPairs(cfg.System.Syslog.Users[0].Selectors); got != "any.emergency" {
 		t.Errorf("single-selector user = %q, want %q", got, "any.emergency")
 	}

@@ -61,7 +61,7 @@ func TestFirewallFilterHasCatchAllRefined18728(t *testing.T) {
 // The commit warning follows the refined predicate: silent for a
 // modifier-only or routing-instance catch-all, and it says what now happens.
 func TestFilterNoCatchAllWarningRefinedAndWorded18728(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall family inet filter allow term ssh from protocol tcp",
 		"set firewall family inet filter allow term ssh from destination-port 22",
@@ -72,7 +72,7 @@ func TestFilterNoCatchAllWarningRefinedAndWorded18728(t *testing.T) {
 		"set interfaces ge-0-0-0 unit 0 family inet filter input allow",
 		"set interfaces ge-0-0-1 unit 0 family inet filter input count-all",
 		"set interfaces ge-0-0-2 unit 0 family inet filter input mark-next",
-	})
+	)
 	warnings := ValidateConfig(cfg)
 	got := hasNoCatchAllWarn(warnings, "allow")
 	if got == "" {
@@ -130,7 +130,7 @@ func TestLo0ImplicitDiscardExemptNetdevs18728(t *testing.T) {
 // is warned about (on any filter, attached or not), once per filter, and an
 // ordinary name is not.
 func TestImplicitDiscardTermNameReserved18728(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall family inet filter clash term implicit-discard from destination-port 23",
 		"set firewall family inet filter clash term implicit-discard then accept",
@@ -138,7 +138,7 @@ func TestImplicitDiscardTermNameReserved18728(t *testing.T) {
 		"set firewall family inet6 filter clash6 term implicit-discard then discard",
 		"set firewall family inet filter fine term web from destination-port 443",
 		"set firewall family inet filter fine term web then accept",
-	})
+	)
 	var got []string
 	for _, w := range ValidateConfig(cfg) {
 		if strings.Contains(w, "reserved for the synthetic Junos implicit final discard") {
@@ -204,7 +204,7 @@ func TestLo0ImplicitDiscardRequiredAndValidate18728(t *testing.T) {
 // caveat warning that lo0 input-v6 drops VRF-local IPv6 self-traffic is retired
 // while the standard no-catch-all warning remains active on all hooks.
 func TestLo0InputV6WarningOmitsResolvedVRFLocalCaveat18786(t *testing.T) {
-	cfg := compileSetLinesT(t, []string{
+	cfg := compileSetStrict(t,
 		"set system dataplane-type userspace",
 		"set firewall family inet filter lo4 term ssh from destination-port 22",
 		"set firewall family inet filter lo4 term ssh then accept",
@@ -215,7 +215,7 @@ func TestLo0InputV6WarningOmitsResolvedVRFLocalCaveat18786(t *testing.T) {
 		"set interfaces lo0 unit 0 family inet filter input lo4",
 		"set interfaces lo0 unit 0 family inet6 filter input lo6",
 		"set interfaces ge-0-0-0 unit 0 family inet6 filter input in6",
-	})
+	)
 	warnings := ValidateConfig(cfg)
 	const retiredCaveat = "also discards IPv6 the firewall sends to its own address inside a VRF"
 	for _, name := range []string{"lo4", "lo6", "in6"} {

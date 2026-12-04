@@ -20,14 +20,7 @@ func ospfAuthKeyTreeHier14402(t *testing.T, inner string) *ConfigTree {
 
 func ospfAuthKeyTreeSet14402(t *testing.T, tail string) *ConfigTree {
 	t.Helper()
-	tree := &ConfigTree{}
-	line := "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 " + tail
-	path, err := ParseSetCommand(line)
-	if err != nil {
-		t.Fatalf("fixture did not parse: %v", err)
-	}
-	tree.SetPath(path)
-	return tree
+	return parseSetCommands(t, "set protocols ospf area 0.0.0.0 interface ge-0/0/0.0 "+tail)
 }
 
 func TestOSPFAuthKeyCarryoverRefused14402(t *testing.T) {

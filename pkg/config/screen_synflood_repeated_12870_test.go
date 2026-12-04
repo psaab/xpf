@@ -65,13 +65,13 @@ func TestSynFloodRepeated12870(t *testing.T) {
 					t.Errorf("profile isolation: got %+v", got)
 				}
 				if tc.want == wantAll {
-					flat := setTree5180(t, []string{
+					flat := parseSetCommands(t,
 						"set security screen ids-option repeated tcp syn-flood alarm-threshold 90",
 						"set security screen ids-option repeated tcp syn-flood attack-threshold 75",
 						"set security screen ids-option repeated tcp syn-flood source-threshold 30",
 						"set security screen ids-option repeated tcp syn-flood destination-threshold 60",
 						"set security screen ids-option repeated tcp syn-flood timeout 15",
-					})
+					)
 					flatCfg, err := compile(flat)
 					if err != nil {
 						t.Fatalf("flat compile: %v", err)

@@ -170,7 +170,7 @@ func TestPSKIdentityAnySelectors18428(t *testing.T) {
 		return twoVPN17772(gwA, gwB, "secret-a", "secret-b")
 	}
 	t.Run("wildcard remote identities on hostname-addressed gateways are refused by #16845", func(t *testing.T) {
-		_, err := CompileConfig(buildTree17772(t, wildcardPair("peer-a.example.com", "peer-b.example.com")))
+		_, err := CompileConfig(parseSetCommands(t, wildcardPair("peer-a.example.com", "peer-b.example.com")...))
 		if err == nil || !strings.Contains(err.Error(), "#16845") {
 			t.Fatalf("ID_ANY remote-identity under a non-inet type must be refused like inet 0.0.0.0, got %v", err)
 		}
@@ -203,7 +203,7 @@ func TestPSKIdentityCollisionDiagnostics18428(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := CompileConfig(buildTree17772(t, identityPair17772(c.aType, c.a, c.bType, c.b)))
+			_, err := CompileConfig(parseSetCommands(t, identityPair17772(c.aType, c.a, c.bType, c.b)...))
 			if err == nil {
 				t.Fatal("expected a #17772 collision")
 			}
@@ -217,7 +217,7 @@ func TestPSKIdentityCollisionDiagnostics18428(t *testing.T) {
 	t.Run("local identity refusal names the local selector and the rule", func(t *testing.T) {
 		cmds := identityPair17772("hostname", "shared.example.com", "hostname", "gw-b-peer.example.com",
 			"set security ike gateway gw-b local-identity hostname SHARED.example.com")
-		_, err := CompileConfig(buildTree17772(t, cmds))
+		_, err := CompileConfig(parseSetCommands(t, cmds...))
 		if err == nil {
 			t.Fatal("expected a #17772 collision")
 		}
