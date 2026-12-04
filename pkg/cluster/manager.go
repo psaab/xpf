@@ -90,6 +90,17 @@ type RedundancyGroupState struct {
 	// establishes a new ownership decision.
 	transferCommitRolePinned bool
 	transferCommitRole       NodeState
+	// #19029: bounded, token-bound primaryship pin installed during a
+	// peer-coordinated untargeted dual-active handoff. While active, electRG
+	// suppresses dual-active lower-priority/tie/preempt yields so the peer's
+	// still-PRIMARY heartbeats cannot demote this node between Phase 1 (pin),
+	// Phase 2 (confirm), and arrival of the peer's SecondaryHold heartbeat.
+	// Cleared on leaving StatePrimary, ResetFailover, explicit release,
+	// confirmed peer SecondaryHold arrival, or expiry (no dual-active deadlock).
+	dualActiveHoldToken         uint64
+	dualActiveHoldMastershipGen uint64
+	dualActiveHoldUntil         time.Time
+	dualActiveHoldConfirmed     bool
 	// armDebtYielded pins a preempt-enabled owner secondary across the
 	// ownership handoff. The peer heartbeat sequence watermarks distinguish
 	// in-flight pre-handoff SECONDARY frames from a later relinquish.
@@ -132,6 +143,17 @@ type RedundancyGroupState struct {
 // the specified hold time duration. Used by election to gate promotion.
 func (rg *RedundancyGroupState) IsReadyForTakeover(holdTime time.Duration) bool {
 	return rg.Ready && !rg.ReadySince.IsZero() && time.Since(rg.ReadySince) >= holdTime
+}
+
+func (rg *RedundancyGroupState) clearDualActiveHold() {
+	rg.dualActiveHoldToken = 0
+	rg.dualActiveHoldMastershipGen = 0
+	rg.dualActiveHoldUntil = time.Time{}
+	rg.dualActiveHoldConfirmed = false
+}
+
+func (rg *RedundancyGroupState) hasActiveDualActiveHold(now time.Time) bool {
+	return rg.dualActiveHoldToken != 0 && now.Before(rg.dualActiveHoldUntil)
 }
 
 // TakeoverHoldRemaining returns how much of holdTime is still to run before
@@ -877,6 +899,13 @@ type Manager struct {
 	// under m.mu. The sequence is separate from failoverGen because config
 	// removal purges the generation and allocates a fresh RG incarnation.
 	failoverOwnerSeq uint64
+
+	// dualActiveHoldSeq monotonically allocates non-zero #19029 dual-active
+	// primaryship hold tokens under m.mu. dualActiveHoldDuration, when > 0,
+	// overrides the default hold lifetime (transferCommitGracePeriodLocked)
+	// for deterministic expiry tests.
+	dualActiveHoldSeq      uint64
+	dualActiveHoldDuration time.Duration
 
 	// failoverGen is a per-RG monotonic generation bumped by ResetFailover
 	// (#5246). ManualFailover / ManualFailoverBatch snapshot it under m.mu

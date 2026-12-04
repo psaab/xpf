@@ -301,9 +301,10 @@ func twoNode18559(t *testing.T, node1Primary bool, node0Sees cluster.NodeState) 
 }
 
 // Both nodes really primary. Whether node0's cached view already shows it or
-// not, the transfer is attempted, node1's REAL handler answers "already
-// primary", and node0 resigns (fenced to its unchanged epoch): the
-// dual-active state ends from the CLI.
+// not, the transfer is attempted, node1's REAL handler pins dual-active
+// primaryship (Phase 1), confirms it under lock after node0's pre-hook
+// (Phase 2, #19029), and node0 resigns (fenced to its unchanged epoch): the
+// dual-active state ends cleanly from the CLI with zero ownerless window.
 func TestUntargetedFailoverDualActiveResignsLocally18559(t *testing.T) {
 	for _, sees := range []cluster.NodeState{cluster.StatePrimary, cluster.StateSecondary} {
 		s, n0, n1, calls := twoNode18559(t, true, sees)
@@ -311,8 +312,8 @@ func TestUntargetedFailoverDualActiveResignsLocally18559(t *testing.T) {
 		if err != nil {
 			t.Fatalf("view %v: dual-active untargeted failover: %v", sees, err)
 		}
-		if calls.Load() != 1 {
-			t.Fatalf("view %v: transfer attempts = %d, want 1 (the decision rests on the peer's answer)", sees, calls.Load())
+		if calls.Load() != 2 {
+			t.Fatalf("view %v: peer calls = %d, want 2 (Phase 1 pin + Phase 2 confirm, #19029)", sees, calls.Load())
 		}
 		if n0.IsLocalPrimary(1) || !n1.IsLocalPrimary(1) {
 			t.Fatalf("view %v: dual-active not ended: node0 primary=%v node1 primary=%v", sees, n0.IsLocalPrimary(1), n1.IsLocalPrimary(1))
@@ -438,51 +439,59 @@ func TestUntargetedFailoverReconciledDeadlineDoesNotResign18559(t *testing.T) {
 	}
 }
 
-// Known residual (review N2, #19029), documented, not fixed in #18559. Both nodes
-// claim RG1; node1's REAL handler answers "already primary", and BEFORE node0
-// consumes that answer node1 receives node0's heartbeat and loses the real
-// dual-active election (priority 90 < 100). Only node1's generation moves, so
-// node0's epoch fence passes and node0 resigns: for a moment neither node
-// owns RG1. Master's untargeted command resigns locally in the same race.
-//
-// What this cell holds the product to: the group gets an owner again within
-// one heartbeat. node0's secondary-hold blocks only node0; node1, now a plain
-// secondary, promotes on node0's next frame ("Peer transfer out"), and node0
-// stays parked. If the hold ever stranded the group, this cell fails.
+// #19029 (flipped from the #18559 residual): both nodes claim RG1 (node0 prio
+// 100, node1 prio 90). node1's REAL handler pins dual-active primaryship on
+// Phase 1, and BEFORE node0 consumes that answer node1 receives node0's
+// still-PRIMARY heartbeat. Because node1 pinned its primaryship under lock,
+// node1 does NOT yield on lower priority; Phase 2 confirms node1 still holds
+// primaryship before node0 demotes. At EVERY step there is at least one owner
+// — and immediately upon node0's demotion, EXACTLY ONE owner (ZERO ownerless
+// window).
 func TestUntargetedFailoverPeerYieldsBeforeAlreadyPrimaryReply18559(t *testing.T) {
 	isolateClusterState18559(t)
 	s, n0, n1, _ := twoNode18559(t, true, cluster.StatePrimary)
 	peerServer := &Server{cluster: n1}
 	_, before := n0.LocalMastershipSnapshot(1)
+	var calls atomic.Int32
 	s.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+		n := calls.Add(1)
 		resp, err := peerServer.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
 		if err != nil {
-			t.Fatalf("setup: the peer should have answered already primary: %v", err)
+			t.Fatalf("setup call %d (%s/%s): unexpected error: %v", n, req.Action, req.Target, err)
 		}
+		// Inject node0's still-PRIMARY heartbeat right after Phase 1 (and again
+		// after Phase 2, before node0 demotes): node1 MUST hold primaryship
+		// instead of yielding on lower priority (90 < 100).
 		n1.HandlePeerHeartbeatForTesting(n0.BuildHeartbeatForTesting())
-		if n1.IsLocalPrimary(1) {
-			t.Fatal("setup: the peer did not lose the real dual-active election")
+		if !n1.IsLocalPrimary(1) {
+			t.Fatalf("call %d: peer yielded on dual-active lower priority despite #19029 pin", n)
 		}
 		if primary, gen := n0.LocalMastershipSnapshot(1); !primary || gen != before {
-			t.Fatal("setup: node0's epoch must be unchanged (only the peer's moved)")
+			t.Fatal("setup: node0's epoch must be unchanged before demotion")
 		}
 		return resp, nil
 	}
 	resp, err := s.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
-	// Today's outcome: the dual-active resign ran and nobody owns RG1.
 	if err != nil || resp.GetMessage() != clusterfailover.LocalResignMessage(1, clusterfailover.ResignNoteDualActive) {
-		t.Fatalf("documented residual changed: err=%v reply=%q", err, resp.GetMessage())
+		t.Fatalf("coordinated dual-active failover failed: err=%v reply=%q", err, resp.GetMessage())
 	}
-	if n0.IsLocalPrimary(1) || n1.IsLocalPrimary(1) {
-		t.Fatalf("documented residual changed: n0 primary=%v n1 primary=%v", n0.IsLocalPrimary(1), n1.IsLocalPrimary(1))
+	if calls.Load() != 2 {
+		t.Fatalf("peer calls = %d, want 2 (Phase 1 pin + Phase 2 confirm)", calls.Load())
 	}
-	// One heartbeat from node0 re-elects node1.
+	// Immediately upon return (BEFORE any post-demotion heartbeat!): ZERO
+	// ownerless window — node0 demoted and node1 is STILL primary.
+	if n0.IsLocalPrimary(1) || !n1.IsLocalPrimary(1) {
+		t.Fatalf("ownerless or dual-active immediately after resign: n0 primary=%v n1 primary=%v",
+			n0.IsLocalPrimary(1), n1.IsLocalPrimary(1))
+	}
+	// One heartbeat from node0 delivers SecondaryHold to node1; node1 clears
+	// its confirmed hold and remains the sole primary.
 	n1.HandlePeerHeartbeatForTesting(n0.BuildHeartbeatForTesting())
 	if !n1.IsLocalPrimary(1) {
-		t.Fatalf("node0's secondary-hold stranded RG1: node1 did not re-claim it on node0's next heartbeat (node1 state %v)",
+		t.Fatalf("node1 lost primary after node0's SecondaryHold heartbeat (state %v)",
 			n1.GroupState(1).State)
 	}
-	// node0 sees node1 primary and stays parked: exactly one owner.
+	// node0 sees node1 primary and stays parked: exactly one owner throughout.
 	n0.HandlePeerHeartbeatForTesting(n1.BuildHeartbeatForTesting())
 	if n0.IsLocalPrimary(1) || !n1.IsLocalPrimary(1) {
 		t.Fatalf("after one exchange RG1 must have exactly one owner: n0 primary=%v n1 primary=%v",

@@ -590,6 +590,9 @@ func (m *Manager) setLocalRGStateLocked(rg *RedundancyGroupState, state NodeStat
 		m.mastershipGen++
 		rg.mastershipGen = m.mastershipGen
 	}
+	if state != StatePrimary {
+		rg.clearDualActiveHold()
+	}
 }
 
 // LocalMastershipSnapshot returns a coherent local-primary answer and its

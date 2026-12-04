@@ -172,16 +172,24 @@ func TestCLIUntargetedFailoverClockRefusalFallsBackToLocalResign18559(t *testing
 	}
 }
 
-// The peer answers "already primary" (both nodes claim RG1): whatever this
-// node's cached view of the peer, the transfer is attempted, and the reply
-// while this node is still primary at the same epoch ends the dual-active
-// state with the fenced local resign.
+// The peer pins and confirms dual-active primaryship (#19029): whatever this
+// node's cached view of the peer, the transfer is attempted, Phase 1 pins the
+// peer primary, Phase 2 confirms it under lock before demotion, and this node
+// resigns locally with zero ownerless window.
 func TestCLIUntargetedFailoverDualActiveResignsLocally18559(t *testing.T) {
 	for _, known := range []bool{false, true} {
 		calls := 0
 		c, mgr := untargetedCLI18559(t, true, func(ctx context.Context, req *pb.SystemActionRequest) (string, error) {
 			calls++
-			return "Redundancy group 1 is already primary on node 1", nil
+			switch req.Target {
+			case clusterfailover.DualActivePinTarget:
+				return clusterfailover.DualActivePinnedReply(1, 1, 17), nil
+			case clusterfailover.DualActiveConfirmTarget(17):
+				return clusterfailover.DualActiveConfirmedReply(1, 1, 17), nil
+			default:
+				t.Fatalf("unexpected peer target %q on call %d", req.Target, calls)
+				return "", nil
+			}
 		})
 		if known {
 			mgr.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
@@ -197,8 +205,8 @@ func TestCLIUntargetedFailoverDualActiveResignsLocally18559(t *testing.T) {
 		if want := clusterfailover.LocalResignMessage(1, clusterfailover.ResignNoteDualActive); strings.TrimSpace(out) != want {
 			t.Fatalf("known=%v: stdout = %q, want %q", known, out, want)
 		}
-		if calls != 1 {
-			t.Fatalf("known=%v: transfer attempts = %d, want 1", known, calls)
+		if calls != 2 {
+			t.Fatalf("known=%v: peer calls = %d, want 2 (Phase 1 pin + Phase 2 confirm, #19029)", known, calls)
 		}
 	}
 }

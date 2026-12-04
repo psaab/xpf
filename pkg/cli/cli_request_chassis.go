@@ -200,7 +200,8 @@ func (c *CLI) untargetedPeerTransfer(op clusterfailover.Op) (message string, err
 		"rg", op.RG, "target_node", target.Node, "epoch", epoch)
 	sent, reconciled := false, false
 	if err = c.cluster.CrossNodeFabricClockError(target.Node); err == nil { // #18585
-		message, err, sent, reconciled = c.requestPeerSystemActionSent(context.Background(), target.Action(), "", 0)
+		message, err, sent, reconciled = c.requestPeerSystemActionWithTargetSent(
+			context.Background(), target.Action(), clusterfailover.DualActivePinTarget, "", 0, true)
 		if reconciled {
 			// A proxy deadline reconciled from this node's CACHED view of
 			// the peer (#15081/#16432/#19033) is returned as the targeted
@@ -213,20 +214,29 @@ func (c *CLI) untargetedPeerTransfer(op clusterfailover.Op) (message string, err
 		}
 		if err == nil {
 			primaryNow, epochNow := c.cluster.LocalMastershipSnapshot(op.RG)
+			token, pinned := clusterfailover.ParseDualActivePinnedReply(message, op.RG, target.Node)
 			switch {
 			case !primaryNow:
 				return message, nil, true // the committed transfer demoted this node
 			case epochNow != epoch:
+				if pinned {
+					c.releaseDualActivePeerHold(target, token)
+				}
 				slog.Warn("cluster failover: ownership changed during the untargeted transfer (primary again at a newer epoch); not resigning",
 					"rg", op.RG, "target_node", target.Node, "epoch", epoch, "epoch_now", epochNow, "reply", message)
 				return "", status.Error(codes.Aborted, clusterfailover.UntargetedSupersededMessage(op.RG, target.Node, message)), true
 			default:
-				// An ACTUAL peer reply while still primary at the same epoch:
-				// dual-active. Residual #19029: the peer may have yielded
-				// since it answered (see the gRPC twin).
-				slog.Info("cluster failover: the peer answered the transfer while this node is still primary at the same epoch (dual-active); resigning locally",
-					"rg", op.RG, "target_node", target.Node, "reply", message)
-				message, err = c.untargetedFencedResign(op, target.Node, epoch, clusterfailover.ResignNoteDualActive)
+				if !pinned {
+					// #19029: never resign locally on a bare "already primary"
+					// reply (e.g. a legacy peer during rolling upgrade).
+					slog.Warn("cluster failover: peer answered success while this node is still primary without confirming a dual-active hold; not resigning (#19029)",
+						"rg", op.RG, "target_node", target.Node, "reply", message)
+					return "", status.Error(codes.FailedPrecondition,
+						clusterfailover.UntargetedDualActiveUnconfirmedMessage(op.RG, target.Node, message)), true
+				}
+				slog.Info("cluster failover: peer pinned dual-active primaryship; confirming before fenced resign (#19029)",
+					"rg", op.RG, "target_node", target.Node, "token", token)
+				message, err = c.untargetedCoordinatedDualActiveResign(op, target, epoch, token)
 				return message, err, true
 			}
 		}
@@ -281,6 +291,95 @@ func (c *CLI) untargetedFencedResign(op clusterfailover.Op, targetNode int, epoc
 		return fmt.Sprintf("Manual failover for redundancy group %d was superseded by a concurrent reset; no failover performed", op.RG), nil
 	}
 	return clusterfailover.LocalResignMessage(op.RG, note), nil
+}
+
+// untargetedCoordinatedDualActiveResign is the in-process CLI twin of the gRPC
+// handler's Phase 2 dual-active handoff (#19029): confirms under the peer's
+// cluster lock that the peer still holds primaryship under token AFTER the
+// local pre-hook barrier and BEFORE demoting. Any confirmation failure or
+// local-hold conflict aborts without demoting and best-effort releases token.
+func (c *CLI) untargetedCoordinatedDualActiveResign(op, target clusterfailover.Op, epoch, token uint64) (string, error) {
+	var confirmErr error
+	confirm := func() error {
+		if err := c.cluster.CrossNodeFabricClockError(target.Node); err != nil {
+			confirmErr = status.Error(codes.FailedPrecondition,
+				clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, err.Error()))
+			return confirmErr
+		}
+		confirmMsg, err, _, _ := c.requestPeerSystemActionWithTargetSent(
+			context.Background(), target.Action(), clusterfailover.DualActiveConfirmTarget(token), "", 0, false)
+		if err != nil {
+			st := status.Convert(err)
+			code := st.Code()
+			if code == codes.OK || code == codes.Unknown {
+				code = codes.Unavailable
+			}
+			confirmErr = status.Error(code,
+				clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, st.Message()))
+			return confirmErr
+		}
+		if !clusterfailover.ParseDualActiveConfirmedReply(confirmMsg, op.RG, target.Node, token) {
+			confirmErr = status.Error(codes.FailedPrecondition,
+				clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node,
+					fmt.Sprintf("unexpected confirmation reply %q", confirmMsg)))
+			return confirmErr
+		}
+		return nil
+	}
+	outcome, err := c.cluster.ManualFailoverIfMastershipWithConfirm(op.RG, epoch, confirm)
+	if confirmErr != nil {
+		c.releaseDualActivePeerHold(target, token)
+		return "", confirmErr
+	}
+	if errors.Is(err, cluster.ErrNoLongerPrimary) {
+		slog.Info("cluster failover: the group already left this node during the untargeted request; nothing to resign",
+			"rg", op.RG, "target_node", target.Node, "err", err)
+		state := "not primary"
+		if st, known := c.cluster.LocalGroupState(op.RG); known {
+			state = st.String()
+		}
+		owner := -1
+		if c.cluster.IsPeerPrimary(op.RG) {
+			owner = target.Node
+		}
+		msg := clusterfailover.UntargetedNoLongerPrimaryMessage(op.RG, state, owner)
+		if owner < 0 {
+			return "", status.Error(codes.Unknown, msg)
+		}
+		return msg, nil
+	}
+	if errors.Is(err, cluster.ErrMastershipChanged) {
+		c.releaseDualActivePeerHold(target, token)
+		return "", status.Error(codes.Aborted, clusterfailover.UntargetedSupersededMessage(op.RG, target.Node, ""))
+	}
+	if errors.Is(err, cluster.ErrDualActiveHoldActive) {
+		c.releaseDualActivePeerHold(target, token)
+		return "", status.Error(codes.FailedPrecondition,
+			clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, err.Error()))
+	}
+	if err != nil {
+		c.releaseDualActivePeerHold(target, token)
+		return "", err
+	}
+	if outcome == cluster.FailoverSuperseded {
+		c.releaseDualActivePeerHold(target, token)
+		return fmt.Sprintf("Manual failover for redundancy group %d was superseded by a concurrent reset; no failover performed", op.RG), nil
+	}
+	return clusterfailover.LocalResignMessage(op.RG, clusterfailover.ResignNoteDualActive), nil
+}
+
+func (c *CLI) releaseDualActivePeerHold(target clusterfailover.Op, token uint64) {
+	if token == 0 {
+		return
+	}
+	releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err, _, _ := c.requestPeerSystemActionWithTargetSent(
+		releaseCtx, target.Action(), clusterfailover.DualActiveReleaseTarget(token), "", 0, false)
+	if err != nil {
+		slog.Debug("cluster failover: best-effort release of peer dual-active hold failed; bounded grace remains as fallback",
+			"rg", target.RG, "target_node", target.Node, "token", token, "err", err)
+	}
 }
 
 // untargetedTransferError18559 names the transfer in a failure the peer

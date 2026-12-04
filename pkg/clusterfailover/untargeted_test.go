@@ -212,3 +212,75 @@ func TestSoakReplyNotesMatchGo18559(t *testing.T) {
 		t.Error("test-failover.sh's ha_planned_reply_note does not count the no-longer-primary reply as a fallback")
 	}
 }
+
+func TestDualActiveCoordTargetAndReply19029(t *testing.T) {
+	if kind, tok, err := clusterfailover.ParseDualActiveTarget(""); err != nil || kind != clusterfailover.DualActiveCoordNone || tok != 0 {
+		t.Fatalf("empty target = (%v, %d, %v), want (None, 0, nil)", kind, tok, err)
+	}
+	if kind, tok, err := clusterfailover.ParseDualActiveTarget(clusterfailover.DualActivePinTarget); err != nil || kind != clusterfailover.DualActiveCoordPin || tok != 0 {
+		t.Fatalf("pin target = (%v, %d, %v), want (Pin, 0, nil)", kind, tok, err)
+	}
+	if kind, tok, err := clusterfailover.ParseDualActiveTarget(clusterfailover.DualActiveConfirmTarget(42)); err != nil || kind != clusterfailover.DualActiveCoordConfirm || tok != 42 {
+		t.Fatalf("confirm target = (%v, %d, %v), want (Confirm, 42, nil)", kind, tok, err)
+	}
+	if kind, tok, err := clusterfailover.ParseDualActiveTarget(clusterfailover.DualActiveReleaseTarget(99)); err != nil || kind != clusterfailover.DualActiveCoordRelease || tok != 99 {
+		t.Fatalf("release target = (%v, %d, %v), want (Release, 99, nil)", kind, tok, err)
+	}
+	for _, bad := range []string{
+		"bogus",
+		"dual-active-pin:1",
+		"dual-active-confirm:",
+		"dual-active-confirm:0",
+		"dual-active-confirm:-1",
+		"dual-active-confirm:+1",
+		"dual-active-confirm:abc",
+		"dual-active-release:0",
+		"dual-active-release: 5",
+	} {
+		if _, _, err := clusterfailover.ParseDualActiveTarget(bad); err == nil {
+			t.Errorf("ParseDualActiveTarget(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	pinned := clusterfailover.DualActivePinnedReply(1, 1, 77)
+	if tok, ok := clusterfailover.ParseDualActivePinnedReply(pinned, 1, 1); !ok || tok != 77 {
+		t.Fatalf("ParseDualActivePinnedReply(%q) = (%d, %v), want (77, true)", pinned, tok, ok)
+	}
+	// Bare legacy reply, wrong RG, wrong node, or zero token must NEVER parse as pinned.
+	for _, msg := range []string{
+		"Redundancy group 1 is already primary on node 1",
+		"Redundancy group 1 is already primary on node 1 (dual-active hold pinned: 0)",
+		clusterfailover.DualActivePinnedReply(2, 1, 77),
+		clusterfailover.DualActivePinnedReply(1, 0, 77),
+		"",
+	} {
+		if tok, ok := clusterfailover.ParseDualActivePinnedReply(msg, 1, 1); ok || tok != 0 {
+			t.Errorf("ParseDualActivePinnedReply(%q, 1, 1) = (%d, %v), want (0, false)", msg, tok, ok)
+		}
+	}
+
+	confirmed := clusterfailover.DualActiveConfirmedReply(1, 1, 77)
+	if !clusterfailover.ParseDualActiveConfirmedReply(confirmed, 1, 1, 77) {
+		t.Fatalf("ParseDualActiveConfirmedReply(%q) = false, want true", confirmed)
+	}
+	if clusterfailover.ParseDualActiveConfirmedReply(confirmed, 1, 1, 78) ||
+		clusterfailover.ParseDualActiveConfirmedReply(confirmed, 2, 1, 77) ||
+		clusterfailover.ParseDualActiveConfirmedReply(confirmed, 1, 0, 77) ||
+		clusterfailover.ParseDualActiveConfirmedReply("Redundancy group 1 is already primary on node 1", 1, 1, 77) ||
+		clusterfailover.ParseDualActiveConfirmedReply(confirmed, 1, 1, 0) {
+		t.Fatal("ParseDualActiveConfirmedReply accepted a mismatched or bare reply")
+	}
+
+	unconf := clusterfailover.UntargetedDualActiveUnconfirmedMessage(1, 1, "Redundancy group 1 is already primary on node 1")
+	for _, want := range []string{"redundancy group 1", "node 1", "no local resign", "already primary on node 1", "#19029"} {
+		if !strings.Contains(unconf, want) {
+			t.Errorf("unconfirmed message %q lacks %q", unconf, want)
+		}
+	}
+	confFail := clusterfailover.UntargetedDualActiveConfirmFailedMessage(1, 1, "peer lost primaryship")
+	for _, want := range []string{"redundancy group 1", "node 1", "peer lost primaryship", "no local resign", "#19029"} {
+		if !strings.Contains(confFail, want) {
+			t.Errorf("confirm-failed message %q lacks %q", confFail, want)
+		}
+	}
+}

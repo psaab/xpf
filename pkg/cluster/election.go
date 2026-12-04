@@ -418,12 +418,21 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 		return electNoChange, ""
 	}
 
+	if rg.dualActiveHoldToken != 0 && !time.Now().Before(rg.dualActiveHoldUntil) {
+		rg.clearDualActiveHold()
+	}
+
 	// An explicit peer transfer-out should hand ownership to us without
 	// mutating the peer's monitor-derived weight. If both sides had been in
 	// manual transfer-out and we just cleared our own guard, fall through to
 	// normal priority/tie-break election instead of unconditionally claiming
 	// primary on both nodes.
 	if peerGroup.State == StateSecondaryHold && !clearedManualFailover {
+		if rg.dualActiveHoldConfirmed {
+			// #19029: the peer's demotion heartbeat has arrived; the
+			// coordinated dual-active handoff has converged to single ownership.
+			rg.clearDualActiveHold()
+		}
 		if rg.State != StatePrimary {
 			return electLocalPrimary, "Peer transfer out"
 		}
@@ -630,6 +639,10 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 				return electNoChange, "Dual-active: winner stays"
 			}
 		} else if localPreemptEff < peerPreemptEff {
+			if rg.State == StatePrimary && peerGroup.State == StatePrimary &&
+				(!m.peerEverSeen || m.nodeID != m.peerNodeID) && rg.hasActiveDualActiveHold(time.Now()) {
+				return electNoChange, "Dual-active: holding primary for coordinated handoff"
+			}
 			if rg.State == StatePrimary && peerCannotTakeOver {
 				return electNoChange, ""
 			}
@@ -646,6 +659,10 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 					return electNoChange, "Dual-active: winner stays"
 				}
 			} else if m.nodeID > m.peerNodeID {
+				if rg.State == StatePrimary && peerGroup.State == StatePrimary &&
+					rg.hasActiveDualActiveHold(time.Now()) {
+					return electNoChange, "Dual-active: holding primary for coordinated handoff"
+				}
 				if rg.State == StatePrimary && peerCannotTakeOver {
 					return electNoChange, ""
 				}
@@ -703,9 +720,15 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 		if peerGroup.State == StatePrimary {
 			// DUAL-ACTIVE: resolve by effective priority, then node ID.
 			if localEff < peerEff {
+				if (!m.peerEverSeen || m.nodeID != m.peerNodeID) && rg.hasActiveDualActiveHold(time.Now()) {
+					return electNoChange, "Dual-active: holding primary for coordinated handoff"
+				}
 				return electLocalSecondary, "Dual-active: lower priority yields"
 			}
 			if localEff == peerEff && m.nodeID > m.peerNodeID {
+				if rg.hasActiveDualActiveHold(time.Now()) {
+					return electNoChange, "Dual-active: holding primary for coordinated handoff"
+				}
 				return electLocalSecondary, "Dual-active: higher node ID yields"
 			}
 			// Same effective priority AND same node ID is an INVALID cluster

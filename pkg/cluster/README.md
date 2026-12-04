@@ -4773,7 +4773,7 @@ Operator-visible consequences:
 | Peer's answer | This node afterwards | Result |
 |---|---|---|
 | success | not primary | The committed transfer; the peer's reply is returned. |
-| success (an ACTUAL peer reply) | primary at the **same** epoch | The peer answered "already primary": both nodes claim the RG. A local resign fenced to that epoch (`Manager.ManualFailoverIfMastership`) ends the dual-active state. Reply: `... (the peer is also primary; resigned locally)`. Residual: see below (#19029). |
+| success (pinned dual-active reply, #19029) | primary at the **same** epoch | Both nodes claim the RG. The peer pinned its primaryship under lock (`PinDualActiveTakeoverPrimary`) and returned a pin token. This node runs `Manager.ManualFailoverIfMastershipWithConfirm` (local pre-hook, then a non-reconciled Phase 2 `dual-active-confirm:<token>` RPC under the peer's lock before demoting). Only when Phase 2 confirms does this node resign (`... (the peer is also primary; resigned locally)`). If confirmation fails or the peer answered bare `"already primary"` without pinning (legacy rolling-upgrade peer), this node does **not** resign (fail-closed, zero ownerless window). |
 | success | primary at a **newer** epoch | Ownership changed during the request, by a newer move or an automatic election (the code cannot tell which). Nothing resigns, and the command returns `codes.Aborted`: `ownership of redundancy group N changed during the request (a newer move or an automatic election): ... the group did not move and no local resign ran`. |
 | proxy deadline, **reconciled** (#15081/#16432/#19033) from this node's cached heartbeat view | any | Returned exactly as the targeted form returns it (`... transfer committed on node M; proxy response timed out ...` only when the peer reports primary and `!IsLocalPrimary`; otherwise the `codes.Unknown` verify text, including when this node is still primary against a stale cached peer view, #19033), and **nothing resigns**. A cached "peer is primary" bit is not the peer's answer; resigning on a stale view would leave the group ownerless. |
 | never reached: the #18585 clock refusal, or no fabric address accepted a TCP connection | still primary at the epoch | A local resign fenced to the epoch. The peer claims the RG on its next heartbeat. The fallback is logged at Info with the reason. Reply: `... (peer unreachable; resigned locally, break-before-make)`. |
@@ -4790,20 +4790,54 @@ resign of the newer ownership incarnation: the resign returns
 reported as OK when the peer owns the group or `codes.Unknown` when no node
 reports primary yet, #19033).
 
-**Known residual: the peer yields after answering "already primary"
-(#19029).** The epoch fence sees only THIS node's ownership edges. In a
-dual-active RG the peer can build its genuine "already primary" answer and
-then, before this node acts on it, lose the dual-active election to this
-node's heartbeat ("Dual-active: lower priority yields"). Only the peer's
-generation moves, so this node, now the sole owner at exactly its recorded
-epoch, passes the fence and resigns: for up to one heartbeat interval
-(100 ms default, 200 ms in the lab) neither node owns the group. It does not
-strand: this node's secondary-hold blocks only this node, and the peer, now a
-plain secondary, promotes on this node's next heartbeat ("Peer transfer
-out"). `TestUntargetedFailoverPeerYieldsBeforeAlreadyPrimaryReply18559` pins
-both the window and that re-election. Master's untargeted command resigns
-locally in the same race, so this is not a regression. Closing it needs
-cross-node ownership coordination through the handoff, tracked in #19029.
+**Coordinated dual-active resolution (#19029).** The local epoch fence alone
+sees only THIS node's ownership edges; without cross-node coordination, a
+dual-active peer could answer bare `"already primary"` and then yield to this
+node's heartbeat ("Dual-active: lower priority yields") before this node
+resigned, leaving both nodes non-primary for up to one heartbeat interval.
+That window is closed by a two-phase peer-coordinated handoff over the signed
+`SystemActionRequest.Target` field (covered by `#4107` fabric HMAC + nonce
+replay protection; no `.proto` change):
+
+1. **Phase 1 (`dual-active-pin`).** `untargetedPeerTransfer` sends
+   `cluster-failover:<rg>:node<peer>` with `Target: "dual-active-pin"`. On the
+   peer, `Manager.PinDualActiveTakeoverPrimary` atomically checks under `m.mu`
+   whether the peer is still `StatePrimary` and healthy:
+   - If the peer **already yielded** before locking, it returns `(0, false, nil)`
+     and the handler falls straight through to normal planned
+     `RequestPeerFailover` instead of returning bare `"already primary"`.
+   - If the peer **is still primary**, it installs a bounded, token-bound
+     dual-active primaryship hold (`dualActiveHoldToken` / `dualActiveHoldUntil`
+     on `RedundancyGroupState`, sized from `transferCommitGracePeriodLocked`)
+     that suppresses dual-active lower-priority/tie/preempt yields in `electRG`
+     while keeping genuine local faults (`weight=0`, arm-debt yield, echo
+     expiry, `kernelUpgradeHold`, `ResetFailover`, duplicate node-id) active.
+2. **Phase 2 (`dual-active-confirm:<token>`).** A bare `"already primary"`
+   reply without a pin token (e.g. a legacy peer during rolling upgrade) NEVER
+   authorizes an uncoordinated resign (`codes.FailedPrecondition`, fail-closed).
+   Only a pinned reply enters `Manager.ManualFailoverIfMastershipWithConfirm`,
+   which reserves `failoverInProgress[rg]`, runs the local pre-hook barrier,
+   and sends a non-reconciled `dual-active-confirm:<token>` RPC BEFORE demoting.
+   The peer's `ConfirmDualActiveTakeoverPrimary` re-verifies under `m.mu` that
+   it is still `StatePrimary` in the same `mastershipGen` with the matching
+   unexpired token, still healthy, and with `failoverInProgress[rg] == 0`
+   (which also establishes strict mutual exclusion against simultaneous
+   untargeted failovers on both nodes), marks the hold confirmed, and extends
+   the hold grace across this node's demotion and `StateSecondaryHold`
+   heartbeat.
+3. **Cleanup and rolling upgrade.** If confirmation fails, times out, or is
+   cancelled/superseded, this node does NOT demote and sends a best-effort
+   token-matched `dual-active-release:<token>`. Holds also auto-clear on
+   leaving `StatePrimary`, `ResetFailover`, arrival of peer `StateSecondaryHold`
+   after confirmation, or bounded expiry (preventing dual-active deadlock).
+   Legacy peers sending empty `Target` receive the unchanged legacy reply with
+   no hold; normal non-dual-active rolling-upgrade failovers remain seamless in
+   both directions.
+
+Cells:
+- `pkg/cluster/dual_active_coord_19029_test.go`,
+- `pkg/grpcapi/untargeted_failover_18559_test.go` (`TestUntargetedFailoverPeerYieldsBeforeAlreadyPrimaryReply18559`, flipped to assert zero ownerless window) and `pkg/grpcapi/untargeted_failover_19029_test.go`,
+- `pkg/cli/untargeted_failover_19029_test.go`.
 
 **Where the plain local resign (`ManualFailover`, unchanged) still runs.**
 These forms never attempt the transfer:

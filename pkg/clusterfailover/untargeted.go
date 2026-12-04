@@ -2,6 +2,7 @@ package clusterfailover
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -35,17 +36,25 @@ import (
 //     stale cached "peer is primary" bit neither claims the group moved nor
 //     authorizes a resign.
 //   - The peer ACTUALLY replied success but this node is STILL primary at
-//     the SAME epoch: the peer answered "already primary", i.e. both nodes
-//     claim the RG. The frontend runs the local resign fenced to that epoch
-//     (Manager.ManualFailoverIfMastership) and replies
-//     LocalResignMessage(rg, ResignNoteDualActive), so a dual-active RG can
-//     still be ended from the CLI. The decision rests on the peer's own
-//     answer, never on the cached heartbeat view of the peer's role.
-//     Residual (#19029): the peer can lose the dual-active election after
-//     building that answer; only the PEER's epoch moves, so this resign then
-//     leaves the group ownerless until the peer re-claims it on this node's
-//     next heartbeat ("Peer transfer out"). Master's untargeted resign has
-//     the same window.
+//     the SAME epoch: dual-active (#19029). A bare "already primary" answer
+//     (e.g. from a legacy peer during a rolling upgrade) NEVER authorizes an
+//     uncoordinated local resign: the peer could have yielded to this node's
+//     heartbeat right after building that answer, leaving both nodes
+//     non-primary. Instead, the untargeted transfer carries DualActivePinTarget
+//     inside the signed SystemActionRequest.Target; a peer that is still
+//     primary under its own cluster lock pins its primaryship against
+//     dual-active yield and replies with DualActivePinnedReply(rg, node, token)
+//     (and if it already yielded before locking, it executes normal
+//     RequestPeerFailover instead). Only with that pin token does this node
+//     run Manager.ManualFailoverIfMastershipWithConfirm, which runs the local
+//     pre-hook and then sends DualActiveConfirmTarget(token) BEFORE demoting.
+//     If the peer confirms under its lock that it is still primary at the same
+//     mastership generation with the matching unexpired token and no local
+//     failover in progress, this node demotes cleanly and replies
+//     LocalResignMessage(rg, ResignNoteDualActive). If confirmation fails (or
+//     the peer returned an unconfirmed legacy reply), this node does NOT
+//     demote (fail-closed, zero ownerless window) and best-effort releases any
+//     pin token.
 //   - The peer replied success and this node is primary at a DIFFERENT
 //     epoch: ownership changed during the request (a newer move or an
 //     automatic election). No resign; codes.Aborted
@@ -258,4 +267,155 @@ func inProgressHolderLabel(targetNode int, peerMessage string) string {
 		return "this node"
 	}
 	return fmt.Sprintf("node %d", targetNode)
+}
+
+// DualActiveCoordKind identifies the peer-coordination directive carried in
+// SystemActionRequest.Target for #19029 coordinated dual-active resolution.
+type DualActiveCoordKind int
+
+const (
+	// DualActiveCoordNone: no coordination directive (empty Target — ordinary
+	// targeted failover or a legacy peer).
+	DualActiveCoordNone DualActiveCoordKind = iota
+	// DualActiveCoordPin: Phase 1 — if the peer is already primary under its
+	// cluster lock, pin primaryship against dual-active yield and return a
+	// pin token; if it already yielded, fall through to normal RequestPeerFailover.
+	DualActiveCoordPin
+	// DualActiveCoordConfirm: Phase 2 — re-verify under the peer's cluster lock
+	// that the peer is still primary at the same mastership generation with the
+	// matching unexpired token and no local failover in progress, mark the hold
+	// confirmed, and extend its grace across the caller's immediate demotion.
+	DualActiveCoordConfirm
+	// DualActiveCoordRelease: best-effort cleanup when the caller does not
+	// demote after Phase 1 (cancel, epoch change, pre-hook failure, supersede).
+	DualActiveCoordRelease
+)
+
+const (
+	// DualActivePinTarget is the signed SystemActionRequest.Target directive
+	// sent by untargetedPeerTransfer on Phase 1 (#19029).
+	DualActivePinTarget     = "dual-active-pin"
+	dualActiveConfirmPrefix = "dual-active-confirm:"
+	dualActiveReleasePrefix = "dual-active-release:"
+)
+
+// DualActiveConfirmTarget builds the signed SystemActionRequest.Target value
+// for Phase 2 confirmation of token.
+func DualActiveConfirmTarget(token uint64) string {
+	return dualActiveConfirmPrefix + strconv.FormatUint(token, 10)
+}
+
+// DualActiveReleaseTarget builds the signed SystemActionRequest.Target value
+// for best-effort release of token.
+func DualActiveReleaseTarget(token uint64) string {
+	return dualActiveReleasePrefix + strconv.FormatUint(token, 10)
+}
+
+// ParseDualActiveTarget parses a SystemActionRequest.Target value on a
+// peer-forwarded KindRGFailoverNode request. An empty string yields
+// DualActiveCoordNone (legacy / uncoordinated targeted call). Any non-empty
+// unrecognized or malformed directive fails closed with an error.
+func ParseDualActiveTarget(target string) (DualActiveCoordKind, uint64, error) {
+	if target == "" {
+		return DualActiveCoordNone, 0, nil
+	}
+	if target == DualActivePinTarget {
+		return DualActiveCoordPin, 0, nil
+	}
+	if raw, ok := strings.CutPrefix(target, dualActiveConfirmPrefix); ok {
+		tok, err := parsePositiveToken(raw)
+		if err != nil {
+			return DualActiveCoordNone, 0, fmt.Errorf("invalid dual-active confirm target %q: %w", target, err)
+		}
+		return DualActiveCoordConfirm, tok, nil
+	}
+	if raw, ok := strings.CutPrefix(target, dualActiveReleasePrefix); ok {
+		tok, err := parsePositiveToken(raw)
+		if err != nil {
+			return DualActiveCoordNone, 0, fmt.Errorf("invalid dual-active release target %q: %w", target, err)
+		}
+		return DualActiveCoordRelease, tok, nil
+	}
+	return DualActiveCoordNone, 0, fmt.Errorf("unrecognized dual-active coordination target %q", target)
+}
+
+func parsePositiveToken(s string) (uint64, error) {
+	if !isDigits(s) {
+		return 0, fmt.Errorf("non-numeric token %q", s)
+	}
+	tok, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || tok == 0 {
+		return 0, fmt.Errorf("token must be a positive uint64: %q", s)
+	}
+	return tok, nil
+}
+
+// DualActivePinnedReply formats the peer's Phase 1 reply when it is already
+// primary and has pinned its primaryship under token (#19029).
+func DualActivePinnedReply(rg, node int, token uint64) string {
+	return fmt.Sprintf("Redundancy group %d is already primary on node %d (dual-active hold pinned: %d)", rg, node, token)
+}
+
+// ParseDualActivePinnedReply extracts the pin token from a peer's Phase 1
+// reply for the exact (rg, node). A bare legacy "already primary" reply
+// (or a reply for another RG/node) returns (0, false).
+func ParseDualActivePinnedReply(msg string, rg, node int) (uint64, bool) {
+	prefix := fmt.Sprintf("Redundancy group %d is already primary on node %d (dual-active hold pinned: ", rg, node)
+	rest, ok := strings.CutPrefix(msg, prefix)
+	if !ok {
+		return 0, false
+	}
+	raw, ok := strings.CutSuffix(rest, ")")
+	if !ok {
+		return 0, false
+	}
+	tok, err := parsePositiveToken(raw)
+	if err != nil {
+		return 0, false
+	}
+	return tok, true
+}
+
+// DualActiveConfirmedReply formats the peer's Phase 2 confirmation reply.
+func DualActiveConfirmedReply(rg, node int, token uint64) string {
+	return fmt.Sprintf("Dual-active primaryship confirmed for redundancy group %d on node %d (token: %d)", rg, node, token)
+}
+
+// ParseDualActiveConfirmedReply verifies that msg is an explicit Phase 2
+// confirmation for the exact (rg, node, token).
+func ParseDualActiveConfirmedReply(msg string, rg, node int, token uint64) bool {
+	if token == 0 {
+		return false
+	}
+	return msg == DualActiveConfirmedReply(rg, node, token)
+}
+
+// DualActiveReleasedReply formats the peer's release reply.
+func DualActiveReleasedReply(rg, node int, token uint64) string {
+	return fmt.Sprintf("Dual-active primaryship hold released for redundancy group %d on node %d (token: %d)", rg, node, token)
+}
+
+// UntargetedDualActiveUnconfirmedMessage is returned (codes.FailedPrecondition)
+// when the peer answered success while this node is still primary at the same
+// epoch, WITHOUT confirming a coordinated dual-active primaryship hold (for
+// example, a legacy peer answering bare "already primary" during a rolling
+// upgrade, #19029). This node does NOT demote to avoid an ownerless window.
+func UntargetedDualActiveUnconfirmedMessage(rg, targetNode int, peerReply string) string {
+	msg := fmt.Sprintf("untargeted failover of redundancy group %d saw node %d reply without confirming a coordinated "+
+		"dual-active primaryship hold", rg, targetNode)
+	if peerReply != "" {
+		msg += fmt.Sprintf(" (node %d replied: %s)", targetNode, peerReply)
+	}
+	return msg + "; this command ran no local resign to avoid leaving the group ownerless (#19029). " +
+		"Next: verify peer software version and `show chassis cluster status`, then retry once dual-active resolves"
+}
+
+// UntargetedDualActiveConfirmFailedMessage is returned when Phase 2 peer
+// confirmation of a dual-active handoff fails (peer lost primaryship, hold
+// expired/superseded, or peer became unreachable/timed out). This node does
+// NOT demote (#19029).
+func UntargetedDualActiveConfirmFailedMessage(rg, targetNode int, cause string) string {
+	return fmt.Sprintf("untargeted failover of redundancy group %d could not confirm that node %d still holds "+
+		"primaryship before resigning (%s); this command ran no local resign to avoid leaving the group ownerless "+
+		"(#19029). Next: check `show chassis cluster status` on both nodes and retry", rg, targetNode, cause)
 }

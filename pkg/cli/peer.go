@@ -181,15 +181,32 @@ func (c *CLI) requestPeerSystemActionWithPersistentNatGeneration(ctx context.Con
 // reconciled "committed" is this node's view, not the peer's answer, and
 // #18559 never resigns on it (review N1).
 func (c *CLI) requestPeerSystemActionSent(ctx context.Context, action string, origin string, generation uint64) (msg string, err error, sent, reconciled bool) {
+	return c.requestPeerSystemActionWithTargetSent(ctx, action, "", origin, generation, true)
+}
+
+// requestPeerSystemActionWithTargetSent is requestPeerSystemActionSent with an
+// explicit signed SystemActionRequest.Target (used by #19029 coordinated
+// dual-active failover pin/confirm/release) and control over whether a proxy
+// deadline is reconciled against the cached heartbeat view. Phase 2 confirm
+// and release pass reconcileDeadline=false so a deadline never turns into a
+// synthetic OK.
+func (c *CLI) requestPeerSystemActionWithTargetSent(ctx context.Context, action, target, origin string, generation uint64, reconcileDeadline bool) (msg string, err error, sent, reconciled bool) {
 	ctx = metadata.AppendToOutgoingContext(ctx, "x-peer-forwarded", "1")
-	req := &pb.SystemActionRequest{Action: action, PersistentNatOrigin: origin, PersistentNatGeneration: generation}
+	req := &pb.SystemActionRequest{
+		Action:                  action,
+		Target:                  target,
+		PersistentNatOrigin:     origin,
+		PersistentNatGeneration: generation,
+	}
 	if c.peerSystemActionFn != nil {
 		msg, err := c.peerSystemActionFn(ctx, req)
 		if err != nil {
-			if message, outcome := c.failoverProxyTimeoutMessage(action, err); outcome == peerclient.OutcomeCommitted {
-				return message, nil, true, true
-			} else if outcome == peerclient.OutcomeUnknown {
-				return "", status.Error(codes.Unknown, message), true, true
+			if reconcileDeadline {
+				if message, outcome := c.failoverProxyTimeoutMessage(action, err); outcome == peerclient.OutcomeCommitted {
+					return message, nil, true, true
+				} else if outcome == peerclient.OutcomeUnknown {
+					return "", status.Error(codes.Unknown, message), true, true
+				}
 			}
 			return "", err, true, false
 		}
@@ -213,10 +230,12 @@ func (c *CLI) requestPeerSystemActionSent(ctx context.Context, action string, or
 			// to a success message.
 			return "", err, true, false
 		}
-		if message, outcome := c.failoverProxyTimeoutMessage(action, err); outcome == peerclient.OutcomeCommitted {
-			return message, nil, true, true
-		} else if outcome == peerclient.OutcomeUnknown {
-			return "", status.Error(codes.Unknown, message), true, true
+		if reconcileDeadline {
+			if message, outcome := c.failoverProxyTimeoutMessage(action, err); outcome == peerclient.OutcomeCommitted {
+				return message, nil, true, true
+			} else if outcome == peerclient.OutcomeUnknown {
+				return "", status.Error(codes.Unknown, message), true, true
+			}
 		}
 		return "", err, true, false
 	}

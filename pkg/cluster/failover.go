@@ -326,6 +326,12 @@ var ErrMastershipChanged = errors.New("redundancy group ownership changed on thi
 // incarnation that a stale request must not demote.
 var ErrNoLongerPrimary = fmt.Errorf("%w: this node is no longer primary for the group", ErrMastershipChanged)
 
+// ErrDualActiveHoldActive is returned by ManualFailoverIfMastershipWithConfirm
+// when this node is currently pinned primary for an inbound peer-coordinated
+// dual-active handoff (#19029). Refusing to resign prevents simultaneous
+// untargeted failovers on both dual-active owners from demoting both nodes.
+var ErrDualActiveHoldActive = errors.New("redundancy group is holding primaryship for a peer-coordinated dual-active handoff")
+
 // ManualFailoverIfMastership is ManualFailover fenced to an observed ownership
 // epoch (#18559). It resigns rgID only while this node is still its primary at
 // the mastership generation the caller captured with LocalMastershipSnapshot
@@ -342,7 +348,7 @@ func (m *Manager) ManualFailoverIfMastership(rgID int, gen uint64) (FailoverOutc
 	if m.UnkeyedAuthorityExpired() {
 		return FailoverApplied, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
 	}
-	return m.manualFailoverWith(rgID, func(rg *RedundancyGroupState, _ time.Time) error {
+	return m.manualFailoverWithConfirm(rgID, func(rg *RedundancyGroupState, _ time.Time) error {
 		if rg.State != StatePrimary {
 			return fmt.Errorf("%w (redundancy group %d, now %s)", ErrNoLongerPrimary, rgID, rg.State)
 		}
@@ -350,7 +356,185 @@ func (m *Manager) ManualFailoverIfMastership(rgID int, gen uint64) (FailoverOutc
 			return fmt.Errorf("%w (redundancy group %d)", ErrMastershipChanged, rgID)
 		}
 		return nil
-	}, nil)
+	}, nil, nil)
+}
+
+// ManualFailoverIfMastershipWithConfirm is ManualFailoverIfMastership extended
+// for coordinated dual-active handoffs (#19029): after the local pre-hook
+// barrier succeeds and while this node holds failoverInProgress[rgID], confirm
+// runs unlocked to verify with the peer that the peer still holds primaryship
+// under its dual-active pin. A non-nil error from confirm aborts without
+// demoting this node. It also refuses to demote while this node holds an
+// active inbound dual-active pin for the peer (ErrDualActiveHoldActive).
+func (m *Manager) ManualFailoverIfMastershipWithConfirm(rgID int, gen uint64, confirm func() error) (FailoverOutcome, error) {
+	if m.UnkeyedAuthorityExpired() {
+		return FailoverApplied, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
+	}
+	return m.manualFailoverWithConfirm(rgID, func(rg *RedundancyGroupState, now time.Time) error {
+		if rg.State != StatePrimary {
+			return fmt.Errorf("%w (redundancy group %d, now %s)", ErrNoLongerPrimary, rgID, rg.State)
+		}
+		if rg.mastershipGen != gen {
+			return fmt.Errorf("%w (redundancy group %d)", ErrMastershipChanged, rgID)
+		}
+		if rg.hasActiveDualActiveHold(now) {
+			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+		}
+		return nil
+	}, nil, confirm)
+}
+
+func (m *Manager) dualActiveHoldDurationLocked() time.Duration {
+	if m.dualActiveHoldDuration > 0 {
+		return m.dualActiveHoldDuration
+	}
+	return m.transferCommitGracePeriodLocked()
+}
+
+// SetDualActiveHoldDurationForTesting overrides the bounded lifetime of a
+// #19029 dual-active primaryship pin so expiry tests run deterministically
+// without sleeping for the production grace window.
+func (m *Manager) SetDualActiveHoldDurationForTesting(d time.Duration) {
+	m.mu.Lock()
+	m.dualActiveHoldDuration = d
+	m.mu.Unlock()
+}
+
+func (m *Manager) dualActivePrimaryEligibleLocked(rgID int, rg *RedundancyGroupState, now time.Time) error {
+	if m.kernelUpgradeHold {
+		return fmt.Errorf("local node is held by kernel-upgrade promotion hold")
+	}
+	if m.peerEverSeen && m.nodeID == m.peerNodeID {
+		return fmt.Errorf("duplicate cluster node-id %d configured", m.nodeID)
+	}
+	if rg.ManualFailover {
+		return fmt.Errorf("redundancy group %d is held by manual failover", rgID)
+	}
+	if rg.Weight <= 0 {
+		return fmt.Errorf("redundancy group %d weight is %d", rgID, rg.Weight)
+	}
+	if rg.transferCommitRolePinned && rg.transferCommitRole == StateSecondary {
+		return fmt.Errorf("redundancy group %d is pinned secondary by a committed transfer", rgID)
+	}
+	if _, aborted := m.abortedPeerTransferReqID[rgID]; aborted {
+		return fmt.Errorf("redundancy group %d has an aborted peer transfer fence", rgID)
+	}
+	if m.failoverInProgress[rgID] != 0 {
+		return fmt.Errorf("failover already in progress for redundancy group %d, please wait", rgID)
+	}
+	if rgID != 0 && m.dataplaneArmDebtLocked(rgID) > 0 {
+		return fmt.Errorf("redundancy group %d has active dataplane arm debt", rgID)
+	}
+	if pg, ok := m.peerGroups[rgID]; ok && pg.State == StatePrimary &&
+		!pg.heartbeatEchoLeaseUntil.IsZero() && !now.Before(pg.heartbeatEchoLeaseUntil) {
+		return fmt.Errorf("peer heartbeat echo lease expired for redundancy group %d", rgID)
+	}
+	return nil
+}
+
+// PinDualActiveTakeoverPrimary is Phase 1 of #19029 coordinated dual-active
+// resolution on the peer receiving a forwarded untargeted transfer. Under m.mu:
+//   - If this node is NO LONGER StatePrimary (it already yielded before locking),
+//     it returns (0, false, nil) so the handler executes normal planned
+//     RequestPeerFailover instead of returning bare "already primary".
+//   - If this node IS StatePrimary and healthy, it installs a bounded,
+//     token-bound dual-active primaryship hold (suppressing dual-active
+//     lower-priority/tie/preempt yields in electRG) and returns (token, true, nil).
+func (m *Manager) PinDualActiveTakeoverPrimary(rgID int) (uint64, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rg, ok := m.groups[rgID]
+	if !ok {
+		return 0, false, fmt.Errorf("redundancy group %d not found", rgID)
+	}
+	if rg.State != StatePrimary {
+		return 0, false, nil
+	}
+	now := time.Now()
+	if rg.dualActiveHoldToken != 0 && !now.Before(rg.dualActiveHoldUntil) {
+		rg.clearDualActiveHold()
+	}
+	if rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(now) {
+		return 0, false, fmt.Errorf("failover already in progress for redundancy group %d, please wait", rgID)
+	}
+	if err := m.dualActivePrimaryEligibleLocked(rgID, rg, now); err != nil {
+		return 0, false, err
+	}
+	m.dualActiveHoldSeq++
+	if m.dualActiveHoldSeq == 0 {
+		m.dualActiveHoldSeq++
+	}
+	token := m.dualActiveHoldSeq
+	rg.dualActiveHoldToken = token
+	rg.dualActiveHoldMastershipGen = rg.mastershipGen
+	rg.dualActiveHoldUntil = now.Add(m.dualActiveHoldDurationLocked())
+	rg.dualActiveHoldConfirmed = false
+	slog.Info("cluster: pinned dual-active primaryship for coordinated handoff (#19029)",
+		"rg", rgID, "token", token, "mastership_gen", rg.mastershipGen)
+	return token, true, nil
+}
+
+// ConfirmDualActiveTakeoverPrimary is Phase 2 of #19029 coordinated
+// dual-active resolution. Called by the peer right before it demotes, it
+// re-verifies under m.mu that this node is STILL StatePrimary in the exact
+// same primary incarnation with the matching unexpired token, still healthy,
+// and has no local failoverInProgress. On success it marks the hold confirmed
+// and extends its grace window across the peer's demotion and next heartbeat.
+func (m *Manager) ConfirmDualActiveTakeoverPrimary(rgID int, token uint64) error {
+	if token == 0 {
+		return fmt.Errorf("invalid dual-active hold token for redundancy group %d", rgID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rg, ok := m.groups[rgID]
+	if !ok {
+		return fmt.Errorf("redundancy group %d not found", rgID)
+	}
+	now := time.Now()
+	if rg.State != StatePrimary {
+		return fmt.Errorf("redundancy group %d is no longer primary locally (now %s)", rgID, rg.State)
+	}
+	if rg.dualActiveHoldToken == 0 || rg.dualActiveHoldToken != token {
+		return fmt.Errorf("dual-active hold token mismatch for redundancy group %d", rgID)
+	}
+	if !now.Before(rg.dualActiveHoldUntil) {
+		rg.clearDualActiveHold()
+		return fmt.Errorf("dual-active hold expired for redundancy group %d", rgID)
+	}
+	if rg.dualActiveHoldConfirmed {
+		return fmt.Errorf("dual-active hold for redundancy group %d was already confirmed", rgID)
+	}
+	if rg.mastershipGen != rg.dualActiveHoldMastershipGen {
+		rg.clearDualActiveHold()
+		return fmt.Errorf("redundancy group %d primary incarnation changed during dual-active handoff", rgID)
+	}
+	if err := m.dualActivePrimaryEligibleLocked(rgID, rg, now); err != nil {
+		rg.clearDualActiveHold()
+		return err
+	}
+	rg.dualActiveHoldConfirmed = true
+	rg.dualActiveHoldUntil = now.Add(m.dualActiveHoldDurationLocked())
+	slog.Info("cluster: confirmed dual-active primaryship for coordinated handoff (#19029)",
+		"rg", rgID, "token", token, "mastership_gen", rg.mastershipGen)
+	return nil
+}
+
+// ReleaseDualActiveTakeoverPrimary clears a #19029 dual-active primaryship
+// hold iff its token matches. Called best-effort when the peer abandons the
+// handoff without demoting (cancel, epoch change, pre-hook failure, supersede).
+func (m *Manager) ReleaseDualActiveTakeoverPrimary(rgID int, token uint64) bool {
+	if token == 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rg, ok := m.groups[rgID]
+	if !ok || rg.dualActiveHoldToken != token {
+		return false
+	}
+	rg.clearDualActiveHold()
+	slog.Info("cluster: released dual-active primaryship hold (#19029)", "rg", rgID, "token", token)
+	return true
 }
 
 // manualFailoverWith is ManualFailover with an optional admission predicate
@@ -361,6 +545,10 @@ func (m *Manager) ManualFailoverIfMastership(rgID int, gen uint64) (FailoverOutc
 // beforeHold, when set, runs in that same critical section after the lease is
 // cleared and before the hold is written, so it sees the RG as it was.
 func (m *Manager) manualFailoverWith(rgID int, admit func(rg *RedundancyGroupState, now time.Time) error, beforeHold func(rg *RedundancyGroupState)) (FailoverOutcome, error) {
+	return m.manualFailoverWithConfirm(rgID, admit, beforeHold, nil)
+}
+
+func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyGroupState, now time.Time) error, beforeHold func(rg *RedundancyGroupState), confirm func() error) (FailoverOutcome, error) {
 	m.mu.Lock()
 	if m.UnkeyedAuthorityExpired() {
 		m.mu.Unlock()
@@ -396,12 +584,45 @@ func (m *Manager) manualFailoverWith(rgID int, admit func(rg *RedundancyGroupSta
 
 	preHookErr := m.runPreHook([]int{rgID}, "manual failover")
 
+	var confirmErr error
+	if preHookErr == nil && confirm != nil {
+		m.mu.Lock()
+		missing, superseded, _, changedSet := m.revalidateLocked(resv)
+		var earlyErr error
+		var earlySuperseded bool
+		switch {
+		case len(missing) > 0 || changedSet:
+			earlyErr = fmt.Errorf("redundancy group %d not found", rgID)
+		case len(superseded) > 0:
+			earlySuperseded = true
+		case admit != nil:
+			earlyErr = admit(m.groups[rgID], time.Now())
+		}
+		if earlyErr == nil && !earlySuperseded && m.UnkeyedAuthorityExpired() {
+			earlyErr = fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
+		}
+		if earlyErr != nil || earlySuperseded {
+			m.releaseReservationLocked(resv)
+			m.mu.Unlock()
+			if earlySuperseded {
+				slog.Info("cluster: manual failover superseded by reset before confirmation, abandoning", "rg", rgID)
+				return FailoverSuperseded, nil
+			}
+			return FailoverApplied, earlyErr
+		}
+		m.mu.Unlock()
+		confirmErr = confirm()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer m.releaseReservationLocked(resv)
 
 	if preHookErr != nil {
 		return FailoverApplied, preHookErr
+	}
+	if confirmErr != nil {
+		return FailoverApplied, confirmErr
 	}
 
 	missing, superseded, _, changedSet := m.revalidateLocked(resv)
@@ -649,6 +870,7 @@ func (m *Manager) ResetFailover(rgID int) error {
 	rg.manualFailoverDemotedFromPrimary = false
 	rg.forcedPrimary = false
 	rg.transferCommitRolePinned = false
+	rg.clearDualActiveHold()
 	rg.ManualFailoverAt = time.Time{}
 	// Drop every piece of transfer-commit state for this RG (#14979, D34-04).
 	// ResetFailover is the operator's explicit declaration that the
