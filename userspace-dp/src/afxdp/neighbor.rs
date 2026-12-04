@@ -612,16 +612,12 @@ pub(super) fn neighbor_warmer_loop(
     }
 }
 
-// RTM_NEWNEIGH = 28, NLM_F_REQUEST=1, NLM_F_CREATE=0x400, NLM_F_REPLACE=0x100.
-pub(super) const RTM_NEWNEIGH: u16 = 28;
-pub(super) const NLM_F_REQUEST: u16 = 1;
-pub(super) const NLM_F_CREATE: u16 = 0x400;
-pub(super) const NLM_F_REPLACE: u16 = 0x100;
-const NDA_DST: u16 = 1;
-const NDA_LLADDR: u16 = 2;
-/// NUD states (`include/uapi/linux/neighbour.h`).
-pub(super) const NUD_REACHABLE: u16 = 0x02;
-pub(super) const NUD_STALE: u16 = 0x04;
+use super::neigh_wire::{
+    NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, NudClass, classify_nud_bits, decode_ndmsg,
+};
+
+const NLM_F_CREATE: u16 = libc::NLM_F_CREATE as u16;
+const NLM_F_REPLACE: u16 = libc::NLM_F_REPLACE as u16;
 
 /// NUD state installed when userspace programs an accepted ARP reply or NDP
 /// Neighbor Advertisement into the kernel's neighbor table.
@@ -635,7 +631,7 @@ pub(super) const NUD_STALE: u16 = 0x04;
 ///
 /// Keeping the installed state stale preserves #3048 failover propagation
 /// while avoiding a forced reachable-time trust window.
-pub(super) const DATA_PATH_NEIGH_STATE: u16 = NUD_STALE;
+pub(super) const DATA_PATH_NEIGH_STATE: u16 = libc::NUD_STALE;
 
 /// Serialize an `RTM_NEWNEIGH` netlink request installing
 /// `(ifindex, ip) -> mac` with the given NUD `state`. Split out of
@@ -670,7 +666,7 @@ fn build_newneigh_request_into(
     }
     buf[..total_len].fill(0);
     buf[0..4].copy_from_slice(&(total_len as u32).to_ne_bytes());
-    buf[4..6].copy_from_slice(&RTM_NEWNEIGH.to_ne_bytes());
+    buf[4..6].copy_from_slice(&libc::RTM_NEWNEIGH.to_ne_bytes());
     buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE).to_ne_bytes());
     buf[8..12].copy_from_slice(&1u32.to_ne_bytes());
     buf[16] = family;
@@ -678,14 +674,14 @@ fn build_newneigh_request_into(
     buf[24..26].copy_from_slice(&state.to_ne_bytes());
     let off = 28;
     buf[off..off + 2].copy_from_slice(&(ip_attr_len as u16).to_ne_bytes());
-    buf[off + 2..off + 4].copy_from_slice(&NDA_DST.to_ne_bytes());
+    buf[off + 2..off + 4].copy_from_slice(&libc::NDA_DST.to_ne_bytes());
     match ip {
         IpAddr::V4(v4) => buf[off + 4..off + 8].copy_from_slice(&v4.octets()),
         IpAddr::V6(v6) => buf[off + 4..off + 20].copy_from_slice(&v6.octets()),
     }
     let off2 = off + ip_attr_padded;
     buf[off2..off2 + 2].copy_from_slice(&(mac_attr_len as u16).to_ne_bytes());
-    buf[off2 + 2..off2 + 4].copy_from_slice(&NDA_LLADDR.to_ne_bytes());
+    buf[off2 + 2..off2 + 4].copy_from_slice(&libc::NDA_LLADDR.to_ne_bytes());
     buf[off2 + 4..off2 + 10].copy_from_slice(&mac);
     Some(total_len)
 }
@@ -736,10 +732,10 @@ pub(super) fn add_kernel_neighbor(ifindex: i32, ip: IpAddr, mac: [u8; 6]) {
 #[cfg(test)]
 mod newneigh_request_tests {
     use super::{
-        build_newneigh_request, build_newneigh_request_into, DATA_PATH_NEIGH_STATE,
-        NEWNEIGH_MAX_LEN, NLM_F_CREATE, NLM_F_REPLACE, NLM_F_REQUEST, NUD_REACHABLE, NUD_STALE,
-        RTM_NEWNEIGH,
+        DATA_PATH_NEIGH_STATE, NEWNEIGH_MAX_LEN, NLM_F_CREATE, NLM_F_REPLACE, NLM_F_REQUEST,
+        build_newneigh_request, build_newneigh_request_into,
     };
+    use libc::{NUD_REACHABLE, NUD_STALE, RTM_NEWNEIGH};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     // ndmsg NUD state is at byte offset 24..26 of the RTM_NEWNEIGH buffer
@@ -935,70 +931,31 @@ pub(super) fn parse_neighbor_msg_with_verify(
             NeighborMsgEffect::None
         }
     }
-    if body.len() < 12 {
-        return NeighborMsgEffect::None;
-    }
-    let family = body[0];
-    let ifindex = i32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
-    if !monitored_ifindexes.contains(&ifindex) {
-        return NeighborMsgEffect::None;
-    }
-    let state = u16::from_ne_bytes([body[8], body[9]]);
-    let mut attr_off = 12usize;
-    let mut ip: Option<IpAddr> = None;
-    let mut mac: Option<[u8; 6]> = None;
-    while attr_off + 4 <= body.len() {
-        let attr_len = u16::from_ne_bytes([body[attr_off], body[attr_off + 1]]) as usize;
-        let attr_type = u16::from_ne_bytes([body[attr_off + 2], body[attr_off + 3]]);
-        if attr_len < 4 || attr_off + attr_len > body.len() {
-            break;
-        }
-        let payload = &body[attr_off + 4..attr_off + attr_len];
-        match attr_type {
-            1 => {
-                if family == libc::AF_INET as u8 && payload.len() >= 4 {
-                    ip = Some(IpAddr::V4(Ipv4Addr::new(
-                        payload[0], payload[1], payload[2], payload[3],
-                    )));
-                } else if family == libc::AF_INET6 as u8 && payload.len() >= 16 {
-                    let mut bytes = [0u8; 16];
-                    bytes.copy_from_slice(&payload[..16]);
-                    ip = Some(IpAddr::V6(Ipv6Addr::from(bytes)));
-                }
-            }
-            2 => {
-                if payload.len() >= 6 {
-                    mac = Some([
-                        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
-                    ]);
-                }
-            }
-            _ => {}
-        }
-        attr_off += (attr_len + 3) & !3;
-    }
-    let Some(ip) = ip else {
+    let Some(msg) = decode_ndmsg(body) else {
         return NeighborMsgEffect::None;
     };
+    if !monitored_ifindexes.contains(&msg.ifindex) {
+        return NeighborMsgEffect::None;
+    }
+    let family = msg.family;
+    let ifindex = msg.ifindex;
+    let state = msg.state;
+    let ip = msg.ip;
+    let mac = msg.lladdr;
     match nlmsg_type {
-        28 => {
+        libc::RTM_NEWNEIGH => {
             // INCOMPLETE, FAILED, and NOARP are unusable resolved neighbors.
             // Remove a prior row too: keeping its old MAC would preserve a
             // stale forwarding path after the kernel changes the NUD state.
-            const NUD_INCOMPLETE: u16 = 0x01;
-            const NUD_DELAY: u16 = 0x08;
-            const NUD_PROBE: u16 = 0x10;
-            const NUD_FAILED: u16 = 0x20;
-            const NUD_NOARP: u16 = 0x40;
-            const NUD_PERMANENT: u16 = 0x80;
-            const USABLE_NUD: u16 =
-                NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT;
-            if (state & (NUD_INCOMPLETE | NUD_FAILED | NUD_NOARP)) != 0 {
-                clear_refused_probe_verification(&(ifindex, ip));
-                return removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip));
-            }
-            if state & USABLE_NUD == 0 {
-                return NeighborMsgEffect::None;
+            match classify_nud_bits(state) {
+                NudClass::Unusable => {
+                    clear_refused_probe_verification(&(ifindex, ip));
+                    return removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip));
+                }
+                NudClass::Unknown => {
+                    return NeighborMsgEffect::None;
+                }
+                NudClass::Confirmed | NudClass::Unconfirmed => {}
             }
             let Some(mac) = mac else {
                 return NeighborMsgEffect::None;
@@ -1010,7 +967,7 @@ pub(super) fn parse_neighbor_msg_with_verify(
             // back, so a STALE echo of an unsolicited XSK learn must not
             // clear its RX lease. REACHABLE / DELAY / PROBE / PERMANENT
             // prove the kernel validated or owns the binding.
-            let kernel_confirmed = (state & !NUD_STALE) != 0;
+            let kernel_confirmed = (state & !libc::NUD_STALE) != 0;
             let key = (ifindex, ip);
             let changed = if family == libc::AF_INET as u8 {
                 // ARP itself reaches the kernel via the XDP shim's
@@ -1027,7 +984,7 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 // does not authorize a differing update to `A != G`.
                 let solicited =
                     dynamic_neighbors.peek_arp_reply_solicited_for_mac(&key, Some(mac), now_ns)
-                        || (state & NUD_PERMANENT) != 0;
+                        || (state & libc::NUD_PERMANENT) != 0;
                 let result = dynamic_neighbors.insert_arp_reply_if_solicited_allows(
                     key,
                     NeighborEntry { mac },
@@ -1050,7 +1007,7 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 // `G`: if it answers, it is kept; if it stays silent
                 // through the verification window, the held binding is
                 // dropped and fresh resolution adopts `G2`.
-                if (state & NUD_PROBE) != 0 {
+                if (state & libc::NUD_PROBE) != 0 {
                     let held = dynamic_neighbors.get(&key).map(|e| e.mac);
                     match held {
                         Some(held_mac) if held_mac == mac => {
@@ -1111,7 +1068,7 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 // held MAC into the kernel instead.
                 let solicited =
                     dynamic_neighbors.peek_arp_reply_solicited_for_mac(&key, Some(mac), now_ns)
-                        || (state & NUD_PERMANENT) != 0;
+                        || (state & libc::NUD_PERMANENT) != 0;
                 let result = dynamic_neighbors.insert_arp_reply_if_solicited_allows(
                     key,
                     NeighborEntry { mac },
@@ -1120,7 +1077,7 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 if matches!(result, Some(true)) {
                     dynamic_neighbors.take_arp_reply_solicited(&key, now_ns);
                 }
-                if (state & NUD_PROBE) != 0 {
+                if (state & libc::NUD_PROBE) != 0 {
                     let held = dynamic_neighbors.get(&key).map(|e| e.mac);
                     match held {
                         Some(held_mac) if held_mac == mac => {
@@ -1168,7 +1125,7 @@ pub(super) fn parse_neighbor_msg_with_verify(
                 NeighborMsgEffect::None
             }
         }
-        29 => {
+        libc::RTM_DELNEIGH => {
             clear_refused_probe_verification(&(ifindex, ip));
             removal(remove_dynamic_neighbor(dynamic_neighbors, ifindex, ip))
         }
@@ -1177,13 +1134,11 @@ pub(super) fn parse_neighbor_msg_with_verify(
 }
 
 pub(super) fn request_neighbor_dump(fd: c_int, family: u8, seq: u32) -> io::Result<()> {
-    const RTM_GETNEIGH: u16 = 30;
-    const NLM_F_REQUEST: u16 = 0x1;
-    const NLM_F_ROOT: u16 = 0x100;
-    const NLM_F_MATCH: u16 = 0x200;
+    const NLM_F_ROOT: u16 = libc::NLM_F_ROOT as u16;
+    const NLM_F_MATCH: u16 = libc::NLM_F_MATCH as u16;
     let mut buf = [0u8; 28];
     buf[0..4].copy_from_slice(&(28u32).to_ne_bytes());
-    buf[4..6].copy_from_slice(&RTM_GETNEIGH.to_ne_bytes());
+    buf[4..6].copy_from_slice(&libc::RTM_GETNEIGH.to_ne_bytes());
     buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ROOT | NLM_F_MATCH).to_ne_bytes());
     buf[8..12].copy_from_slice(&seq.to_ne_bytes());
     buf[12..16].copy_from_slice(&0u32.to_ne_bytes());
@@ -1205,11 +1160,6 @@ pub(super) fn request_neighbor_dump(fd: c_int, family: u8, seq: u32) -> io::Resu
     }
     Ok(())
 }
-
-/// Netlink control message types shared by the initial dump and the
-/// steady-state monitor loop (re-dump completion detection, #1771 §2.6).
-const NLMSG_DONE: u16 = 3;
-const NLMSG_ERROR: u16 = 2;
 
 /// Outcome of parsing one `recv()` batch during the initial dump.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1928,12 +1878,8 @@ pub(super) fn format_mac(mac: [u8; 6]) -> String {
 #[cfg(test)]
 mod dump_batch_tests {
     use super::*;
+    use libc::{NDA_DST, NDA_LLADDR, NUD_REACHABLE, RTM_NEWNEIGH};
     use std::net::{IpAddr, Ipv4Addr};
-
-    const RTM_NEWNEIGH: u16 = 28;
-    const NDA_DST: u16 = 1;
-    const NDA_LLADDR: u16 = 2;
-    const NUD_REACHABLE: u16 = 0x02;
 
     /// Serialize one RTM_NEWNEIGH netlink message (header + ndmsg + NDA_DST
     /// + NDA_LLADDR) into `out`, mirroring the kernel wire layout that
@@ -2703,7 +2649,7 @@ mod monitor_lifecycle_tests_5165 {
     /// permanently-red test that said nothing about the dataplane.
     /// Do NOT switch this back to `send`.
     fn write_newneigh(fd: i32, ifindex: i32, ip: IpAddr, mac: [u8; 6]) {
-        let buf = build_newneigh_request(ifindex, ip, mac, NUD_REACHABLE);
+        let buf = build_newneigh_request(ifindex, ip, mac, libc::NUD_REACHABLE);
         let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
         assert_eq!(
             n,
@@ -3474,7 +3420,7 @@ mod monitored_neighbor_import_tests_11457 {
         let existing_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 1];
         neighbors.insert_if_changed(existing_key, NeighborEntry { mac: existing_mac });
         let rejected_ip = Ipv4Addr::new(192, 0, 2, 99);
-        parse_state(&neighbors, 99, rejected_ip, NUD_REACHABLE);
+        parse_state(&neighbors, 99, rejected_ip, libc::NUD_REACHABLE);
         assert_eq!(
             neighbors.get(&existing_key).map(|entry| entry.mac),
             Some(existing_mac),
@@ -3510,7 +3456,7 @@ mod monitored_neighbor_import_tests_11457 {
     fn monitored_ifindex_reachable_imports_11457() {
         let neighbors = Arc::new(ShardedNeighborMap::new());
         let ip = Ipv4Addr::new(192, 0, 2, 2);
-        parse_state(&neighbors, 2, ip, NUD_REACHABLE);
+        parse_state(&neighbors, 2, ip, libc::NUD_REACHABLE);
         assert_eq!(
             neighbors.get(&(2, IpAddr::V4(ip))).map(|entry| entry.mac),
             Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
@@ -3521,7 +3467,7 @@ mod monitored_neighbor_import_tests_11457 {
     fn monitored_ifindex_stale_imports_11457() {
         let neighbors = Arc::new(ShardedNeighborMap::new());
         let ip = Ipv4Addr::new(192, 0, 2, 2);
-        parse_state(&neighbors, 2, ip, NUD_STALE);
+        parse_state(&neighbors, 2, ip, libc::NUD_STALE);
         assert_eq!(
             neighbors.get(&(2, IpAddr::V4(ip))).map(|entry| entry.mac),
             Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
@@ -3532,8 +3478,8 @@ mod monitored_neighbor_import_tests_11457 {
 #[cfg(test)]
 mod neighbor_lease_promotion_15769_tests {
     use super::*;
+    use libc::{NUD_PERMANENT, NUD_REACHABLE, NUD_STALE};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    const NUD_PERMANENT: u16 = 0x80;
 
     fn newneigh_body(ifindex: i32, ip: Ipv4Addr, mac: [u8; 6], state: u16) -> Vec<u8> {
         let mut body = vec![0u8; 12];

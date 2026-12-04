@@ -48,6 +48,9 @@
 //! fast-fail (not per-packet) plus a depth bump; all netlink I/O is off
 //! the worker thread on a persistent, reused socket.
 
+use super::neigh_wire::{
+    NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, NudClass, classify_nud_bits, decode_ndmsg,
+};
 use super::*;
 
 /// One on-demand resolve request. `epoch` is the global
@@ -338,9 +341,6 @@ fn open_resolver_socket() -> c_int {
 /// (`NLM_F_ROOT|NLM_F_MATCH`), so it does not take the RTNL dump mutex
 /// and cannot starve the Go coordinator's netlink ops (AGY F2).
 fn send_get_neigh(fd: c_int, ifindex: i32, target: IpAddr, seq: u32) -> io::Result<()> {
-    const RTM_GETNEIGH: u16 = 30;
-    const NLM_F_REQUEST: u16 = 0x1;
-    const NDA_DST: u16 = 1;
     let (family, ip_bytes): (u8, Vec<u8>) = match target {
         IpAddr::V4(v4) => (libc::AF_INET as u8, v4.octets().to_vec()),
         IpAddr::V6(v6) => (libc::AF_INET6 as u8, v6.octets().to_vec()),
@@ -352,7 +352,7 @@ fn send_get_neigh(fd: c_int, ifindex: i32, target: IpAddr, seq: u32) -> io::Resu
     let total_len = 16 + ndmsg_len + ip_attr_padded;
     let mut buf = vec![0u8; total_len];
     buf[0..4].copy_from_slice(&(total_len as u32).to_ne_bytes());
-    buf[4..6].copy_from_slice(&RTM_GETNEIGH.to_ne_bytes());
+    buf[4..6].copy_from_slice(&libc::RTM_GETNEIGH.to_ne_bytes());
     buf[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
     buf[8..12].copy_from_slice(&seq.to_ne_bytes());
     buf[12..16].copy_from_slice(&0u32.to_ne_bytes());
@@ -362,7 +362,7 @@ fn send_get_neigh(fd: c_int, ifindex: i32, target: IpAddr, seq: u32) -> io::Resu
     // NDA_DST attribute
     let off = 16 + ndmsg_len;
     buf[off..off + 2].copy_from_slice(&(ip_attr_len as u16).to_ne_bytes());
-    buf[off + 2..off + 4].copy_from_slice(&NDA_DST.to_ne_bytes());
+    buf[off + 2..off + 4].copy_from_slice(&libc::NDA_DST.to_ne_bytes());
     buf[off + 4..off + 4 + ip_bytes.len()].copy_from_slice(&ip_bytes);
     let mut sa: libc::sockaddr_nl = unsafe { core::mem::zeroed() };
     sa.nl_family = libc::AF_NETLINK as u16;
@@ -403,27 +403,24 @@ pub(in crate::afxdp) enum GetOutcome {
 }
 
 /// Classify a single NUD state + optional lladdr into a [`GetOutcome`].
-/// Pure helper — unit-tested in isolation. REACHABLE/PERMANENT with a
-/// MAC is the only confirmed-cache outcome; FAILED/INCOMPLETE is the only
-/// authoritative-revoke outcome; everything else is NoReply (probe, no
-/// revoke).
+/// Pure helper — unit-tested in isolation. Delegates bitmask classification
+/// to [`super::neigh_wire::classify_nud_bits`] so the resolver and monitor
+/// share one definition: any unusable bit (`FAILED | INCOMPLETE | NOARP`,
+/// #10690) always maps to `Failed` (revoke) even if OR'd with `REACHABLE`;
+/// `REACHABLE`/`PERMANENT` with a MAC is the only confirmed-cache outcome;
+/// `STALE`/`DELAY`/`PROBE` with a MAC is `Unconfirmed`; everything else is
+/// `NoReply` (probe, no revoke).
 pub(in crate::afxdp) fn classify_nud(state: u16, mac: Option<[u8; 6]>) -> GetOutcome {
-    const NUD_INCOMPLETE: u16 = 0x01;
-    const NUD_REACHABLE: u16 = 0x02;
-    const NUD_STALE: u16 = 0x04;
-    const NUD_DELAY: u16 = 0x08;
-    const NUD_PROBE: u16 = 0x10;
-    const NUD_FAILED: u16 = 0x20;
-    const NUD_PERMANENT: u16 = 0x80;
-    match mac {
-        Some(mac) if (state & (NUD_REACHABLE | NUD_PERMANENT)) != 0 => GetOutcome::Confirmed(mac),
-        Some(_) if (state & (NUD_STALE | NUD_DELAY | NUD_PROBE)) != 0 => GetOutcome::Unconfirmed,
-        // Kernel authoritatively says the neighbor is dead → revoke.
-        _ if (state & (NUD_FAILED | NUD_INCOMPLETE)) != 0 => GetOutcome::Failed,
-        // A reply with no usable lladdr and not an explicit FAILED state
-        // (e.g. REACHABLE-without-lladdr, which should not happen) — treat
-        // as no authoritative answer rather than revoking a good entry.
-        _ => GetOutcome::NoReply,
+    match (classify_nud_bits(state), mac) {
+        (NudClass::Unusable, _) => GetOutcome::Failed,
+        (NudClass::Confirmed, Some(mac)) => GetOutcome::Confirmed(mac),
+        (NudClass::Unconfirmed, Some(_)) => GetOutcome::Unconfirmed,
+        // A reply with no usable lladdr and not an explicit Unusable state
+        // (e.g. REACHABLE-without-lladdr, which should not happen) or an
+        // unknown state — treat as no authoritative answer rather than
+        // revoking a good entry.
+        (NudClass::Confirmed | NudClass::Unconfirmed | NudClass::Unknown, None)
+        | (NudClass::Unknown, Some(_)) => GetOutcome::NoReply,
     }
 }
 
@@ -432,10 +429,8 @@ pub(in crate::afxdp) fn classify_nud(state: u16, mac: Option<[u8; 6]>) -> GetOut
 /// key, and returns the classified outcome. NLMSG_ERROR / NLMSG_DONE /
 /// no-match / recv error all map to `NoReply` (probe, do NOT revoke — a
 /// transient GET loss must not evict a still-good entry); only an
-/// explicit kernel FAILED/INCOMPLETE in the parsed body returns `Failed`.
+/// explicit kernel FAILED/INCOMPLETE/NOARP in the parsed body returns `Failed`.
 fn read_get_reply(fd: c_int, want_ifindex: i32, want_ip: IpAddr, seq: u32) -> GetOutcome {
-    const NLMSG_ERROR: u16 = 2;
-    const NLMSG_DONE: u16 = 3;
     let mut buf = vec![0u8; 8192];
     // The kernel answers a unicast GET with a single message in
     // practice; loop a bounded number of recvs to skip any interleaved
@@ -469,7 +464,7 @@ fn read_get_reply(fd: c_int, want_ifindex: i32, want_ip: IpAddr, seq: u32) -> Ge
                     // good entry — probe only.
                     NLMSG_ERROR => return GetOutcome::NoReply,
                     NLMSG_DONE => return GetOutcome::NoReply,
-                    28 => {
+                    libc::RTM_NEWNEIGH => {
                         if let Some(outcome) = parse_get_reply_body(
                             &buf[offset + 16..offset + nlmsg_len],
                             want_ifindex,
@@ -497,50 +492,12 @@ pub(in crate::afxdp) fn parse_get_reply_body(
     want_ifindex: i32,
     want_ip: IpAddr,
 ) -> Option<GetOutcome> {
-    if body.len() < 12 {
-        return None;
-    }
-    let family = body[0];
-    let ifindex = i32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
-    let state = u16::from_ne_bytes([body[8], body[9]]);
-    let mut attr_off = 12usize;
-    let mut ip: Option<IpAddr> = None;
-    let mut mac: Option<[u8; 6]> = None;
-    while attr_off + 4 <= body.len() {
-        let attr_len = u16::from_ne_bytes([body[attr_off], body[attr_off + 1]]) as usize;
-        let attr_type = u16::from_ne_bytes([body[attr_off + 2], body[attr_off + 3]]);
-        if attr_len < 4 || attr_off + attr_len > body.len() {
-            break;
-        }
-        let payload = &body[attr_off + 4..attr_off + attr_len];
-        match attr_type {
-            1 => {
-                if family == libc::AF_INET as u8 && payload.len() >= 4 {
-                    ip = Some(IpAddr::V4(Ipv4Addr::new(
-                        payload[0], payload[1], payload[2], payload[3],
-                    )));
-                } else if family == libc::AF_INET6 as u8 && payload.len() >= 16 {
-                    let mut bytes = [0u8; 16];
-                    bytes.copy_from_slice(&payload[..16]);
-                    ip = Some(IpAddr::V6(Ipv6Addr::from(bytes)));
-                }
-            }
-            2 => {
-                if payload.len() >= 6 {
-                    mac = Some([
-                        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
-                    ]);
-                }
-            }
-            _ => {}
-        }
-        attr_off += (attr_len + 3) & !3;
-    }
+    let msg = decode_ndmsg(body)?;
     // Only accept a reply for the exact key we asked about.
-    if ifindex != want_ifindex || ip != Some(want_ip) {
+    if msg.ifindex != want_ifindex || msg.ip != want_ip {
         return None;
     }
-    Some(classify_nud(state, mac))
+    Some(classify_nud(msg.state, msg.lladdr))
 }
 
 /// What the resolver should do with a GET outcome, given the epoch

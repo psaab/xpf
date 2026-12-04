@@ -121,6 +121,7 @@ mod icmp_ratelimit;
 mod mirror;
 #[path = "mpsc_inbox.rs"]
 mod mpsc_inbox;
+mod neigh_wire;
 #[path = "neighbor.rs"]
 mod neighbor;
 #[path = "parser.rs"]

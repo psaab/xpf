@@ -1,13 +1,9 @@
 use super::*;
+use libc::{
+    NUD_DELAY, NUD_FAILED, NUD_INCOMPLETE, NUD_NOARP, NUD_PERMANENT, NUD_PROBE, NUD_REACHABLE,
+    NUD_STALE,
+};
 use std::sync::atomic::Ordering;
-
-const NUD_INCOMPLETE: u16 = 0x01;
-const NUD_REACHABLE: u16 = 0x02;
-const NUD_STALE: u16 = 0x04;
-const NUD_DELAY: u16 = 0x08;
-const NUD_PROBE: u16 = 0x10;
-const NUD_FAILED: u16 = 0x20;
-const NUD_PERMANENT: u16 = 0x80;
 
 fn mac() -> [u8; 6] {
     [0xea, 0xde, 0x15, 0xf5, 0x66, 0x70]
@@ -51,6 +47,49 @@ fn classify_failed_incomplete_are_failed_others_no_reply() {
     // NoReply (probe, do NOT revoke a possibly-good entry — Copilot).
     assert_eq!(classify_nud(NUD_REACHABLE, None), GetOutcome::NoReply);
     assert_eq!(classify_nud(NUD_STALE, None), GetOutcome::NoReply);
+}
+
+/// #17278 / #10690 fail-on-revert: `NUD_NOARP` (including compound masks like
+/// `NUD_REACHABLE | NUD_NOARP`) must NEVER return `Confirmed` or cache in the
+/// on-demand resolver; it must classify as `Failed` (unusable -> revoke +
+/// probe), matching the monitor (`noarp_neighbor_event_never_becomes_a_resolved_neighbor_10690`).
+#[test]
+fn classify_noarp_and_compound_unusable_never_cache_17278() {
+    let m = mac();
+    for state in [
+        NUD_NOARP,
+        NUD_REACHABLE | NUD_NOARP,
+        NUD_PERMANENT | NUD_NOARP,
+        NUD_STALE | NUD_NOARP,
+        NUD_REACHABLE | NUD_FAILED,
+        NUD_REACHABLE | NUD_INCOMPLETE,
+    ] {
+        let outcome = classify_nud(state, Some(m));
+        assert_ne!(
+            outcome,
+            GetOutcome::Confirmed(m),
+            "state {state:#04x} must never return Confirmed"
+        );
+        assert_eq!(
+            outcome,
+            GetOutcome::Failed,
+            "state {state:#04x} with MAC must return Failed (unusable)"
+        );
+        assert_eq!(
+            classify_nud(state, None),
+            GetOutcome::Failed,
+            "state {state:#04x} without MAC must return Failed (unusable)"
+        );
+        assert_eq!(
+            decide_action(outcome, 5, 5),
+            ResolveAction::RevokeAndProbe,
+            "state {state:#04x} must never cache"
+        );
+    }
+
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 255));
+    let body = neigh_body(7, ip, NUD_REACHABLE | NUD_NOARP, Some([0xff; 6]));
+    assert_eq!(parse_get_reply_body(&body, 7, ip), Some(GetOutcome::Failed));
 }
 
 /// Build a synthetic RTM_NEWNEIGH body (the bytes after the 16-byte
