@@ -123,10 +123,9 @@ package dataplane
 //     go list -deps ./pkg/daemon | grep -c psaab/xpf/pkg/dataplane
 //
 //     which must be NON-ZERO, because pkg/daemon genuinely does depend on the
-//     dataplane. The exact count is deliberately not written here; this file
-//     already carries one lesson about a number stated in a comment going stale
-//     (see the "ONE such error" note in validationPhases below). Non-zero is
-//     the property that makes the query trustworthy; the value is not.
+//     dataplane. The exact count is deliberately not written here because
+//     hardcoded counts in prose rot. Non-zero is the property that makes the
+//     query trustworthy; the value is not.
 //
 // RESIDUAL, named rather than papered over: the helper ALSO rejects overlapping
 // NPTv6 prefixes (#2241), partitioned by zone scope (#5176). That partitioning

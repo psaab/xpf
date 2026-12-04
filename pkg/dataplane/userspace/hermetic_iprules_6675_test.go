@@ -52,6 +52,11 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	restorePins := dataplane.SetLinkPinPathForTest(pinDir)
+	mapPinDir, err := os.MkdirTemp("", "userspace-legacy-map-pins")
+	if err != nil {
+		panic(err)
+	}
+	restoreMapPins := dataplane.SetLegacyMapPinPathForTest(mapPinDir)
 	dataplane.GuardProductionPinDirForTest()
 	dir, err := os.MkdirTemp("", "userspace-nat-generation")
 	if err != nil {
@@ -64,6 +69,8 @@ func TestMain(m *testing.M) {
 	// package's network namespace (testguard.Run).
 	code := testguard.Run(m)
 	_ = os.RemoveAll(dir)
+	restoreMapPins()
+	_ = os.RemoveAll(mapPinDir)
 	restorePins()
 	_ = os.RemoveAll(pinDir)
 	os.Exit(code)

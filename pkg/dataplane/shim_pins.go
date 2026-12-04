@@ -63,6 +63,10 @@ func GuardProductionPinDirForTest() {
 			panic("test reached the PRODUCTION XDP link pin directory " + path +
 				": redirect it first with dataplane.SetLinkPinPathForTest (#19110)")
 		}
+		if path == bpfPinPath || strings.HasPrefix(path, bpfPinPath+"/") {
+			panic("test reached the PRODUCTION BPF map pin directory " + path +
+				": redirect it first with dataplane.SetLegacyMapPinPathForTest (#17316)")
+		}
 	}
 }
 
@@ -443,9 +447,11 @@ func cleanupUserspaceShimLegacyOnlyMapPins() error {
 }
 
 func cleanupUserspaceShimLegacyOnlyMapPinsIn(pinDir string, names []string) error {
+	guardPinDir(pinDir)
 	var cleanupErrs []error
 	for _, name := range names {
 		pinFile := filepath.Join(pinDir, name)
+		guardPinDir(pinFile)
 		if err := os.Remove(pinFile); err != nil {
 			if os.IsNotExist(err) {
 				continue

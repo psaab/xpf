@@ -36,6 +36,30 @@ func TestProductionPinDirGuardFires19110(t *testing.T) {
 	removeUserspaceShimXDPLinkPinsExcept(linkPinPath, nil) // redirected: no panic
 }
 
+func TestLegacyMapPinDirGuardFires17316(t *testing.T) {
+	if legacyMapPinPath != bpfPinPath {
+		t.Fatalf("fixture: legacyMapPinPath = %q at test start, want %q", legacyMapPinPath, bpfPinPath)
+	}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil || !strings.Contains(r.(string), "PRODUCTION BPF map pin directory") {
+				t.Fatalf("cleanupUserspaceShimLegacyOnlyMapPins against production bpfPinPath did not panic (recovered %v)", r)
+			}
+		}()
+		_ = cleanupUserspaceShimLegacyOnlyMapPins()
+	}()
+	restore := SetLegacyMapPinPathForTest(t.TempDir())
+	if err := cleanupUserspaceShimLegacyOnlyMapPins(); err != nil {
+		restore()
+		t.Fatalf("redirected cleanupUserspaceShimLegacyOnlyMapPins failed: %v", err)
+	}
+	restore()
+	if legacyMapPinPath != bpfPinPath {
+		t.Fatalf("restore left legacyMapPinPath = %q, want %q", legacyMapPinPath, bpfPinPath)
+	}
+}
+
 // The first line of defence: installing the #18740 transition seam moves the pin
 // directory off the production default for as long as the seam is installed,
 // and puts it back afterwards.

@@ -1011,11 +1011,24 @@ func TestZoneScreenCompilationSkipsQuarantinedCollisionLoser_14338(t *testing.T)
 	if _, err := programZoneMaps(dp2, cfg2, result2); err != nil {
 		t.Fatalf("programZoneMaps with missing screen on survivor (#17316): %v", err)
 	}
+	if len(dp2.zoneCfgs) != 1 {
+		t.Fatalf("expected 1 programmed zone (survivor only) in control, got %d: %+v", len(dp2.zoneCfgs), dp2.zoneCfgs)
+	}
 	zc2, ok := dp2.zoneCfgs[result2.ZoneIDs["zzq17760"]]
 	if !ok {
 		t.Fatalf("survivor zzq17760 was not programmed in control")
 	}
 	if zc2.ScreenProfileID != 0 {
 		t.Fatalf("survivor with missing screen ScreenProfileID = %d, want 0", zc2.ScreenProfileID)
+	}
+	foundExcluded2 := false
+	for _, u := range result2.unarmedSurfaces {
+		if u.Name == "zone:zzq8100" {
+			foundExcluded2 = true
+			break
+		}
+	}
+	if !foundExcluded2 {
+		t.Fatalf("expected quarantined loser zone:zzq8100 in result2.unarmedSurfaces, got %+v", result2.unarmedSurfaces)
 	}
 }

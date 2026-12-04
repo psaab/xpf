@@ -96,6 +96,7 @@ pkg/dataplane.(Manager).SetDetachDebtForTest	cross-package seam: called by tests
 pkg/dataplane.(Manager).SetLinkForTest	cross-package seam: called by tests in pkg/dataplane/userspace
 pkg/dataplane.GuardProductionPinDirForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
 pkg/dataplane.SetDetachXDPFlagClearFnForTest	cross-package seam: called by tests in pkg/dataplane/userspace
+pkg/dataplane.SetLegacyMapPinPathForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#17316)
 pkg/dataplane.SetLinkPinPathForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
 pkg/dataplane.SetXDPOccupancyBudgetForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
 pkg/dataplane.SetXDPTransitionSeamForTest	cross-package seam: called by tests in pkg/dataplane/userspace

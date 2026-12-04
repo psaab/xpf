@@ -2,10 +2,12 @@ package dataplane
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/vishvananda/netlink"
 )
 
 // #17316 (superseding the #4960 / #6894 r5 pre-pass rejection of dangling
@@ -265,5 +267,108 @@ func TestCompileZonesToleratesStaleScreenRefWithZeroID_17316(t *testing.T) {
 	}
 	if badZC.ScreenProfileID != 0 {
 		t.Errorf("dangling-screen zone ScreenProfileID = %d, want 0", badZC.ScreenProfileID)
+	}
+}
+
+type mapZoneScreenTestDP17316 struct {
+	DataPlane
+	setZoneCalls []struct {
+		ifindex     int
+		vlanID      uint16
+		zoneID      uint32
+		screenFlags uint32
+	}
+}
+
+func (d *mapZoneScreenTestDP17316) SetZoneConfig(uint32, ZoneConfig) error { return nil }
+func (d *mapZoneScreenTestDP17316) AddTxPort(int) error                    { return nil }
+func (d *mapZoneScreenTestDP17316) SetZone(ifindex int, vlanID uint16, zoneID uint32, _ uint32, _ uint8, _ uint8, screenFlags uint32) error {
+	d.setZoneCalls = append(d.setZoneCalls, struct {
+		ifindex     int
+		vlanID      uint16
+		zoneID      uint32
+		screenFlags uint32
+	}{ifindex: ifindex, vlanID: vlanID, zoneID: zoneID, screenFlags: screenFlags})
+	return nil
+}
+
+// TestMapZoneInterfaceToleratesDanglingScreenProfile_17316 is the direct
+// fail-on-revert regression test for mapZoneInterface's screen-profile lookup
+// (compiler_iface.go): attaching a resolvable interface to a zone whose screen
+// profile is missing must succeed with screenFlags == 0 (never aborting with
+// "screen profile ... not found"), while a defined screen profile still
+// populates its compiled screenFlags bitmask.
+func TestMapZoneInterfaceToleratesDanglingScreenProfile_17316(t *testing.T) {
+	const phys = "ge-0-0-17"
+	const idx = 17316
+
+	for _, tc := range []struct {
+		name      string
+		profile   string
+		screens   map[string]*config.ScreenProfile
+		wantFlags uint32
+	}{
+		{
+			name:      "dangling_screen_resolves_to_zero_flags",
+			profile:   "no-such-screen-17316",
+			screens:   map[string]*config.ScreenProfile{},
+			wantFlags: 0,
+		},
+		{
+			name:    "defined_screen_control_sets_flags",
+			profile: "land-screen-17316",
+			screens: map[string]*config.ScreenProfile{
+				"land-screen-17316": {
+					Name: "land-screen-17316",
+					TCP:  config.TCPScreen{Land: true},
+				},
+			},
+			wantFlags: ScreenLandAttack,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Security.Screen = tc.screens
+			cfg.Security.Zones = map[string]*config.ZoneConfig{
+				"trust": {
+					Name:          "trust",
+					ScreenProfile: tc.profile,
+					Interfaces:    []string{phys + ".0"},
+				},
+			}
+			cfg.Interfaces.Interfaces = map[string]*config.InterfaceConfig{
+				phys: {
+					Name: phys,
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0},
+					},
+				},
+			}
+			result := newValidationResult()
+			assignZoneIDs(result, cfg)
+			assignScreenIDs(result, cfg)
+			result.rxTagStripOffCache[phys] = true
+			link := &netlink.Device{LinkAttrs: netlink.LinkAttrs{
+				Name: phys, Index: idx, EncapType: "ether",
+			}}
+			result.ifCache[phys] = &net.Interface{Index: idx, Name: phys}
+			result.linkCache[phys] = link
+			result.linkIdxMap[idx] = link
+
+			dp := &mapZoneScreenTestDP17316{}
+			st := newZoneMapState()
+			st.physDesired = planPhysDesired(cfg)
+			if err := st.mapZoneInterface(dp, cfg, result, "trust", cfg.Security.Zones["trust"], result.ZoneIDs["trust"], phys+".0", map[string]uint32{}); err != nil {
+				t.Fatalf("mapZoneInterface(%q): %v", tc.profile, err)
+			}
+			if len(dp.setZoneCalls) != 1 {
+				t.Fatalf("SetZone calls = %d, want 1", len(dp.setZoneCalls))
+			}
+			got := dp.setZoneCalls[0]
+			if got.ifindex != idx || got.zoneID != result.ZoneIDs["trust"] || got.screenFlags != tc.wantFlags {
+				t.Fatalf("SetZone = %+v, want {ifindex:%d vlanID:0 zoneID:%d screenFlags:%#x}",
+					got, idx, result.ZoneIDs["trust"], tc.wantFlags)
+			}
+		})
 	}
 }

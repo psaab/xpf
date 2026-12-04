@@ -22,6 +22,9 @@ func markShimLoaded17316(t *testing.T, bpfShim *dataplane.Manager) {
 	if !rv.IsValid() || !rv.CanAddr() {
 		t.Fatal("markShimLoaded17316: dataplane.Manager.loaded field unavailable")
 	}
+	if rv.Type() != reflect.TypeOf(atomic.Bool{}) {
+		t.Fatalf("markShimLoaded17316: dataplane.Manager.loaded has type %s, want atomic.Bool", rv.Type())
+	}
 	(*atomic.Bool)(unsafe.Pointer(rv.UnsafeAddr())).Store(true)
 }
 
