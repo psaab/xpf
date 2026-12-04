@@ -91,8 +91,10 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=/dev/null
-[[ -f "${SCRIPT_DIR}/cluster-env.sh" ]] && source "${SCRIPT_DIR}/cluster-env.sh" 2>/dev/null || true
+if [[ -f "${SCRIPT_DIR}/cluster-env.sh" ]]; then
+    # shellcheck source=cluster-env.sh
+    source "${SCRIPT_DIR}/cluster-env.sh" || exit 2
+fi
 # shellcheck source=ha-assurance-lib.sh
 source "${SCRIPT_DIR}/ha-assurance-lib.sh"   # ha_target_claim_probe (#18576)
 
@@ -148,13 +150,14 @@ Environment: MOUSE_TARGET_NAME MOUSE_TARGET_V4 MOUSE_TARGET_V6
              use only when no control address can answer, and say why;
              recorded in mouse-addr.service and shown by \`status\`)
 
-\`up\` and \`destroy\` take the cluster lock (cluster-cell.sh); \`status\` does not.
-The lock is the one XPF_CLUSTER_LOCK/OWNER/EPOCH name, else the LOSS lock.
-For the tcp or udp target, export that cluster's tuple (CLAUDE.md lock
-table) along with BPFRX_CLUSTER_ENV, e.g. for tcp (udp: tcp -> udp):
-  XPF_CLUSTER_LOCK=/var/worktrees/.cache/tmpdir/xpf-cluster-tcp.lock
-  XPF_CLUSTER_OWNER=/var/worktrees/.cache/tmpdir/xpf-cluster-tcp.owner
-  XPF_CLUSTER_EPOCH=/var/worktrees/.cache/tmpdir/xpf-cluster-state/epoch-tcp
+\`up\` and \`destroy\` take the selected cluster's lock (cluster-cell.sh); \`status\` does not.
+When XPF_CLUSTER_LOCK/OWNER/EPOCH are all unset, \`up\` and \`destroy\` derive the
+canonical tuple for the selected cluster (loss, tcp, or udp) instead of falling
+back to the loss lock (#19036). If exported, all three must match the selected
+cluster's tuple; partial tuples and cross-cluster mismatches are refused.
+\`up\` and \`destroy\` also refuse unless MOUSE_TARGET_NAME is the selected env's
+declared target for MOUSE_TARGET_VLAN and (when present) has Incus instance
+type \`container\`, before any mutation (#19036).
 USAGE
 }
 
@@ -210,6 +213,220 @@ claim_probe_new_v4() {
         fi
         echo "claim probe: new ${addr} has no other holder (control ${control} answered)"
     done
+}
+
+# #19036: test-mode mock check matching with-cluster.sh (#19165) so a fake
+# XPF_WITH_CLUSTER_TEST_MODE=1 / XPF_WITH_CLUSTER_TEST_ROOT cannot redirect
+# production locks when `incus` resolves to a real binary.
+_mouse_test_mode_ok() {
+    local mock sys
+    [[ "${XPF_WITH_CLUSTER_TEST_MODE:-}" == 1 ]] || return 1
+    mock="$(command -v incus 2>/dev/null)" || mock=
+    [[ -n "$mock" && -f "$mock" ]] || return 1
+    mock="$(realpath -- "$mock")"
+    sys="$(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin && hash -r && command -v incus 2>/dev/null)" || sys=
+    if [[ -n "$sys" && "$mock" == "$(realpath -- "$sys")" ]] || [[ "$(head -c 4 -- "$mock" 2>/dev/null)" == $'\x7fELF' ]]; then
+        return 1
+    fi
+    return 0
+}
+
+# #19036: map a lock tuple to its canonical cluster (loss/tcp/udp) under a
+# given root directory, matching with-cluster.sh (#19165).
+_mouse_tuple_cluster_under() {
+    local root_dir="$1" lock_p="$2" owner_p="$3" epoch_p="$4"
+    local root lock owner epoch cl suffix
+    root="$(realpath -m -- "$root_dir")"
+    lock="$(realpath -m -- "$lock_p")"
+    owner="$(realpath -m -- "$owner_p")"
+    epoch="$(realpath -m -- "$epoch_p")"
+    for cl in loss tcp udp; do
+        suffix="-${cl}"
+        [[ "$cl" == loss ]] && suffix=
+        if [[ "$lock" == "${root}/xpf-cluster${suffix}.lock" &&
+              "$owner" == "${root}/xpf-cluster${suffix}.owner" &&
+              "$epoch" == "${root}/xpf-cluster-state/epoch${suffix}" ]]; then
+            printf '%s\n' "$cl"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# #19036: true (0) iff XPF_CLUSTER_LOCK_HELD names a live ancestor pid
+# (same ancestry check as cluster-lock.sh, without sourcing cluster-lock.sh
+# and polluting unset XPF_CLUSTER_* defaults).
+_mouse_lock_held_live_ancestor() {
+    local marker="${XPF_CLUSTER_LOCK_HELD:-}" mpid cur ppid
+    [[ -n "$marker" ]] || return 1
+    mpid="${marker##*:}"
+    [[ "$mpid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$mpid" 2>/dev/null || return 1
+    cur=$$
+    while [[ "$cur" -gt 1 ]]; do
+        [[ "$cur" -eq "$mpid" ]] && return 0
+        ppid="$(awk '/^PPid:/ {print $2}' "/proc/${cur}/status" 2>/dev/null || true)"
+        [[ "$ppid" =~ ^[0-9]+$ ]] || return 1
+        cur="$ppid"
+    done
+    return 1
+}
+
+# #19036: resolve the selected env's DECLARED target container identities in a
+# clean environment (`env -i`) so caller overrides of MOUSE_TARGET_NAME /
+# DMZ_TARGET_NAME / INCUS_REMOTE cannot steer `up` or `destroy` onto a firewall
+# VM or undeclared instance before lock acquisition or any mutation.
+assert_declared_target_identity() {
+    local env_spec="${BPFRX_CLUSTER_ENV:-}"
+    local resolved env_remote env_mouse_name env_dmz_name env_dmz_vlan want_name
+    if ! resolved="$(env -i HOME="${HOME:-}" PATH="${PATH:-}" BPFRX_CLUSTER_ENV="$env_spec" \
+        bash -c 'source "$1/cluster-env.sh" >/dev/null 2>&1 || exit 3
+                 printf "%s\t%s\t%s\t%s\n" "${INCUS_REMOTE:--}" "$MOUSE_TARGET_NAME" "$DMZ_TARGET_NAME" "$DMZ_TARGET_VLAN"' \
+        _ "$SCRIPT_DIR")" || [[ -z "$resolved" ]]; then
+        echo "REFUSE: cannot resolve declared targets from BPFRX_CLUSTER_ENV='${env_spec:-<empty>}'; nothing was changed (#19036)" >&2
+        return 2
+    fi
+    IFS=$'\t' read -r env_remote env_mouse_name env_dmz_name env_dmz_vlan <<<"$resolved"
+    if [[ "$env_remote" == "-" ]]; then
+        if [[ "$INCUS_REMOTE" != "loss" ]]; then
+            echo "REFUSE: BPFRX_CLUSTER_ENV is empty (legacy local cluster) but INCUS_REMOTE='${INCUS_REMOTE}' is not 'loss'; nothing was changed (#19036)" >&2
+            return 2
+        fi
+    elif [[ "$INCUS_REMOTE" != "$env_remote" ]]; then
+        echo "REFUSE: INCUS_REMOTE='${INCUS_REMOTE}' does not match selected env's remote '${env_remote}' (BPFRX_CLUSTER_ENV='${env_spec:-<empty>}'); nothing was changed (#19036)" >&2
+        return 2
+    fi
+    if [[ "$MOUSE_TARGET_VLAN" == "$env_dmz_vlan" ]]; then
+        want_name="$env_dmz_name"
+    elif [[ "$MOUSE_TARGET_VLAN" == "80" ]]; then
+        want_name="$env_mouse_name"
+    else
+        echo "REFUSE: MOUSE_TARGET_VLAN='${MOUSE_TARGET_VLAN}' is not a declared target VLAN (expected 80 for '${env_mouse_name}' or ${env_dmz_vlan} for '${env_dmz_name}'); nothing was changed (#19036)" >&2
+        return 2
+    fi
+    if [[ -z "$want_name" || "$MOUSE_TARGET_NAME" != "$want_name" ]]; then
+        echo "REFUSE: MOUSE_TARGET_NAME='${MOUSE_TARGET_NAME}' is not the selected env's declared VLAN ${MOUSE_TARGET_VLAN} target ('${want_name}'); nothing was changed (#19036)" >&2
+        return 2
+    fi
+    return 0
+}
+
+# #19036: ensure `up` and `destroy` serialize on the SELECTED cluster's
+# canonical lock tuple (never silently taking the LOSS lock for tcp/udp).
+# Derives and exports the selected cluster's tuple when all three XPF_CLUSTER_*
+# paths are unset, and refuses fail-closed on partial tuples, symlinks,
+# cross-cluster mismatches, or cross-cluster nested lock cells.
+resolve_and_verify_cluster_lock() {
+    local target_cluster="$INCUS_REMOTE"
+    local prod_root="/var/worktrees/.cache/tmpdir"
+    local canon_root="$prod_root"
+    local suffix want_lock want_owner want_epoch
+    local has_lock=0 has_owner=0 has_epoch=0
+    local tuple_cl prod_cl held_path held_canon want_canon
+
+    case "$target_cluster" in
+        loss|tcp|udp) ;;
+        *)
+            echo "REFUSE: unknown cluster remote '${target_cluster}' — cannot derive canonical cluster lock tuple; nothing was changed (#19036)" >&2
+            return 2 ;;
+    esac
+
+    if [[ "${XPF_WITH_CLUSTER_TEST_MODE:-}" == 1 && -n "${XPF_WITH_CLUSTER_TEST_ROOT:-}" ]]; then
+        if ! _mouse_test_mode_ok; then
+            echo "REFUSE: XPF_WITH_CLUSTER_TEST_MODE=1 with XPF_WITH_CLUSTER_TEST_ROOT requires a mocked incus on PATH; nothing was changed (#19036)" >&2
+            return 2
+        fi
+        canon_root="$XPF_WITH_CLUSTER_TEST_ROOT"
+    fi
+
+    suffix="-${target_cluster}"
+    [[ "$target_cluster" == loss ]] && suffix=
+    want_lock="${canon_root}/xpf-cluster${suffix}.lock"
+    want_owner="${canon_root}/xpf-cluster${suffix}.owner"
+    want_epoch="${canon_root}/xpf-cluster-state/epoch${suffix}"
+
+    [[ -n "${XPF_CLUSTER_LOCK:-}" ]] && has_lock=1
+    [[ -n "${XPF_CLUSTER_OWNER:-}" ]] && has_owner=1
+    [[ -n "${XPF_CLUSTER_EPOCH:-}" ]] && has_epoch=1
+
+    if (( has_lock == 0 && has_owner == 0 && has_epoch == 0 )); then
+        export XPF_CLUSTER_LOCK="$want_lock"
+        export XPF_CLUSTER_OWNER="$want_owner"
+        export XPF_CLUSTER_EPOCH="$want_epoch"
+    elif (( has_lock + has_owner + has_epoch != 3 )); then
+        echo "REFUSE: partial XPF_CLUSTER_* lock tuple (XPF_CLUSTER_LOCK='${XPF_CLUSTER_LOCK:-}' XPF_CLUSTER_OWNER='${XPF_CLUSTER_OWNER:-}' XPF_CLUSTER_EPOCH='${XPF_CLUSTER_EPOCH:-}'); export all three paths for cluster '${target_cluster}' or leave all three unset to derive them; nothing was changed (#19036)" >&2
+        return 2
+    elif [[ -L "${XPF_CLUSTER_LOCK%/}" || -L "${XPF_CLUSTER_OWNER%/}" || -L "${XPF_CLUSTER_EPOCH%/}" ]]; then
+        echo "REFUSE: lock tuple path must not be a symlink (XPF_CLUSTER_LOCK=${XPF_CLUSTER_LOCK} XPF_CLUSTER_OWNER=${XPF_CLUSTER_OWNER} XPF_CLUSTER_EPOCH=${XPF_CLUSTER_EPOCH}); nothing was changed (#19036)" >&2
+        return 2
+    else
+        tuple_cl="$(_mouse_tuple_cluster_under "$canon_root" "$XPF_CLUSTER_LOCK" "$XPF_CLUSTER_OWNER" "$XPF_CLUSTER_EPOCH")"
+        if [[ -n "$tuple_cl" ]]; then
+            if [[ "$tuple_cl" != "$target_cluster" ]]; then
+                echo "REFUSE: lock tuple belongs to cluster '${tuple_cl}' (${XPF_CLUSTER_LOCK}), not target cluster '${target_cluster}' (${want_lock}); nothing was changed (#19036)" >&2
+                return 2
+            fi
+            export XPF_CLUSTER_LOCK XPF_CLUSTER_OWNER XPF_CLUSTER_EPOCH
+        else
+            if [[ "$canon_root" != "$prod_root" ]]; then
+                prod_cl="$(_mouse_tuple_cluster_under "$prod_root" "$XPF_CLUSTER_LOCK" "$XPF_CLUSTER_OWNER" "$XPF_CLUSTER_EPOCH")"
+                if [[ -n "$prod_cl" ]]; then
+                    echo "REFUSE: lock tuple belongs to production cluster '${prod_cl}' (${XPF_CLUSTER_LOCK}), not test root '${canon_root}' for '${target_cluster}'; nothing was changed (#19036)" >&2
+                    return 2
+                fi
+            fi
+            if [[ "$canon_root" == "$prod_root" ]] && _mouse_test_mode_ok; then
+                export XPF_CLUSTER_LOCK XPF_CLUSTER_OWNER XPF_CLUSTER_EPOCH
+            else
+                echo "REFUSE: lock tuple (XPF_CLUSTER_LOCK=${XPF_CLUSTER_LOCK} XPF_CLUSTER_OWNER=${XPF_CLUSTER_OWNER} XPF_CLUSTER_EPOCH=${XPF_CLUSTER_EPOCH}) does not match cluster '${target_cluster}' canonical tuple (${want_lock}) under ${canon_root}; nothing was changed (#19036)" >&2
+                return 2
+            fi
+        fi
+    fi
+
+    if _mouse_lock_held_live_ancestor; then
+        held_path="${XPF_CLUSTER_LOCK_HELD%:*}"
+        held_canon="$(realpath -m -- "$held_path")"
+        want_canon="$(realpath -m -- "$XPF_CLUSTER_LOCK")"
+        if [[ "$held_canon" != "$want_canon" ]]; then
+            echo "REFUSE: active cluster lock cell holds '${held_path}' which does not match target cluster '${target_cluster}' lock '${XPF_CLUSTER_LOCK}'; nothing was changed (#19036)" >&2
+            return 2
+        fi
+    fi
+    return 0
+}
+
+# #19036: verify an existing target instance has Incus type `container`
+# (never `virtual-machine`, e.g. a firewall VM) strictly before any exec or
+# mutation (`socket_unit_precheck`, `config device add`, `start`, `apt-get`,
+# `file push`, `systemctl`, or `delete`).
+assert_target_container_type() {
+    local list type
+    if ! list="$(inc list "${INCUS_REMOTE}:" "$MOUSE_TARGET_NAME" --format json 2>/dev/null)"; then
+        echo "REFUSE: cannot inspect Incus instance type for ${ref}; nothing was changed (#19036)" >&2
+        return 1
+    fi
+    if ! type="$(printf '%s' "$list" | python3 -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+    if not isinstance(data, list):
+        raise ValueError("expected an array")
+    matches = [
+        entry.get("type", "")
+        for entry in data
+        if isinstance(entry, dict) and entry.get("name") == sys.argv[1]
+    ]
+    print(matches[0] if len(matches) == 1 else "")
+except Exception:
+    sys.exit(1)' "$MOUSE_TARGET_NAME")"; then
+        echo "REFUSE: cannot decode Incus instance type for ${ref}; nothing was changed (#19036)" >&2
+        return 1
+    fi
+    if [[ "$type" != "container" ]]; then
+        echo "REFUSE: ${ref} has Incus instance type '${type:-unknown}', expected 'container'; nothing was changed (#19036)" >&2
+        return 1
+    fi
+    return 0
 }
 
 instance_exists() { inc info "$ref" >/dev/null 2>&1; }
@@ -413,6 +630,12 @@ do_up() {
         *) echo "REFUSE: could not tell whether ${ref} exists (incus info: ${presence#unknown: }); nothing was changed (#19022)" >&2
            return 1 ;;
     esac
+    if [[ "$presence" == present ]]; then
+        # #19036: verify the existing target is a container (never a VM)
+        # before any exec (`socket_unit_precheck`), SR-IOV device add, start,
+        # or apt-get.
+        assert_target_container_type || return 1
+    fi
     if [[ "$MOUSE_TARGET_IPERF_PROVIDER" == socket && "$presence" == present ]]; then
         socket_unit_precheck || return 1
     fi
@@ -708,7 +931,15 @@ do_status() {
 }
 
 do_destroy() {
-    instance_exists || { echo "${ref}: already absent"; return 0; }
+    local presence
+    presence="$(target_presence)"
+    case "$presence" in
+        absent) echo "${ref}: already absent"; return 0 ;;
+        present) ;;
+        *) echo "REFUSE: could not tell whether ${ref} exists (incus info: ${presence#unknown: }); nothing was changed (#19036)" >&2
+           return 1 ;;
+    esac
+    assert_target_container_type || return 1
     inc delete --force "$ref"
     echo "${ref}: deleted"
 }
@@ -721,6 +952,10 @@ esac
 
 case "${1:-status}" in
     up|destroy)
+        # #19036: verify declared target identity and resolve/validate the
+        # cluster lock tuple BEFORE acquiring any lock or touching Incus.
+        assert_declared_target_identity || exit 2
+        resolve_and_verify_cluster_lock || exit 2
         # #18576: `up` rewrites and restarts the address unit on a target
         # that every gate measures, and `destroy` deletes it. Both serialize
         # under the cluster lock, the way deploys do (re-entrant inside a

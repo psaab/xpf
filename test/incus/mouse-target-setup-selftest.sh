@@ -38,7 +38,18 @@ echo "$*" >> "${STUB_INCUS_LOG:?}"
 case "$*" in
   *"--format json"*)
     if [[ "${2:-}" == *: ]]; then name="${3:-}"; else name="${2:-}"; fi
-    printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
+    case "$name" in
+      *fw[01]*)
+        printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name" ;;
+      *)
+        if [[ "${STUB_TARGET_JSON_FAIL:-0}" == 1 ]]; then
+          exit 1
+        elif [[ -n "${STUB_TARGET_JSON_RAW:-}" ]]; then
+          printf '%s\n' "$STUB_TARGET_JSON_RAW"
+        else
+          printf '[{"name":"%s","type":"%s"}]\n' "$name" "${STUB_TARGET_TYPE:-container}"
+        fi ;;
+    esac
     exit 0 ;;
   *"/proc/sys/kernel/random/boot_id"*) printf '00000000-0000-0000-0000-000000000001\n'; exit 0 ;;
 esac
@@ -916,6 +927,204 @@ st="$(run_status BPFRX_CLUSTER_ENV=test/incus/loss-userspace-cluster.env)"
     && pass "status prints no return-route line where v6 is SNATed" \
     || fail "#19016: status reports a return route on loss:
 ${st}"
+
+# --- 10. cluster lock-tuple derivation & mismatch refusal (#19036) --------
+# Previously, `mouse-target-setup.sh up` against tcp/udp without an exported
+# XPF_CLUSTER_* tuple fell back to cluster-lock.sh's LOSS defaults, failing
+# to serialize against tcp/udp gate cells. Now, when XPF_CLUSTER_LOCK/OWNER/
+# EPOCH are unset, it derives the selected cluster's canonical tuple; when
+# exported, cross-cluster mismatches, partial tuples, and cross-cluster
+# nested cells are refused fail-closed before any lock or Incus call.
+run_lockroot() { # run_lockroot <rootdir> <verb> [ENV=VAL ...]
+    local lroot="$1" verb="$2"; shift 2
+    local ilog="${TMP}/incus.log" elog="${TMP}/exec.log" rc
+    : > "$ilog"; : > "$elog"; : > "${elog}.ref"
+    env -u XPF_CLUSTER_LOCK -u XPF_CLUSTER_OWNER -u XPF_CLUSTER_EPOCH \
+        -u XPF_CLUSTER_EPOCH_STATE_DIR -u XPF_CLUSTER_LOCK_HELD \
+        PATH="${TMP}/bin:${PATH}" STUB_INCUS_LOG="$ilog" STUB_EXEC_LOG="$elog" \
+        XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
+        XPF_WITH_CLUSTER_TEST_ROOT="$lroot" \
+        "$@" bash "$SUBJECT" "$verb" > "${TMP}/up.out" 2>&1
+    rc=$?
+    echo "$rc" > "${TMP}/rc"
+}
+# 10a/10b. tcp and udp runs with NO XPF_CLUSTER_* exported derive and acquire
+# their own canonical lock + epoch sidecar and NEVER touch the loss lock.
+for cl in tcp udp; do
+    lroot="${TMP}/lockroot-${cl}"
+    mkdir -p "$lroot"
+    run_lockroot "$lroot" up \
+        BPFRX_CLUSTER_ENV="test/incus/${cl}-userspace-cluster.env" \
+        MOUSE_TARGET_IPERF_PROVIDER=units \
+        STUB_HELD="$([[ "$cl" == tcp ]] && echo 172.16.80.210 || echo 172.16.80.211)"
+    if [[ "$(<"${TMP}/rc")" == 0 ]] \
+        && [[ -f "${lroot}/xpf-cluster-${cl}.lock" && -f "${lroot}/xpf-cluster-state/epoch-${cl}" ]] \
+        && [[ ! -e "${lroot}/xpf-cluster.lock" && ! -e "${lroot}/xpf-cluster-state/epoch" ]] \
+        && ! grep -q 'loss:' "${TMP}/incus.log"; then
+        pass "#19036: ${cl} env with unset lock tuple derives ${cl} lock/epoch (never loss lock)"
+    else
+        fail "#19036: ${cl} env did not derive its own lock tuple (rc=$(<"${TMP}/rc")); files: $(find "$lroot" -maxdepth 3 | tr '\n' ' '); output:
+$(<"${TMP}/up.out")"
+    fi
+done
+
+# 10c. Serialization proof: holding the tcp canonical lock blocks an unexported
+# tcp `mouse-target-setup.sh up` until XPF_CLUSTER_LOCK_TIMEOUT=1 (rc 75).
+lroot="${TMP}/lockroot-tcp-serialize"
+mkdir -p "${lroot}/xpf-cluster-state"
+env -u XPF_CLUSTER_LOCK_HELD PATH="${TMP}/bin:${PATH}" \
+    STUB_INCUS_LOG="${TMP}/holder.incus.log" STUB_EXEC_LOG="${TMP}/holder.exec.log" \
+    XPF_CLUSTER_BUILD_PROBE=0 XPF_WITH_CLUSTER_TEST_MODE=1 \
+    XPF_WITH_CLUSTER_TEST_ROOT="$lroot" \
+    XPF_CLUSTER_LOCK="${lroot}/xpf-cluster-tcp.lock" \
+    XPF_CLUSTER_OWNER="${lroot}/xpf-cluster-tcp.owner" \
+    XPF_CLUSTER_EPOCH="${lroot}/xpf-cluster-state/epoch-tcp" \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+    "${SCRIPT_DIR}/with-cluster.sh" "tcp gate holder" -- \
+    bash -c 'touch "'"${lroot}"'/held"; sleep 6' >"${lroot}/holder.out" 2>&1 &
+holder_pid=$!
+for _ in $(seq 50); do [[ -e "${lroot}/held" ]] && break; sleep 0.1; done
+if [[ ! -e "${lroot}/held" ]]; then
+    kill "$holder_pid" 2>/dev/null || true
+    fail "#19036: tcp gate holder never acquired test lock: $(cat "${lroot}/holder.out")"
+else
+    run_lockroot "$lroot" up \
+        BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+        MOUSE_TARGET_IPERF_PROVIDER=units \
+        XPF_CLUSTER_LOCK_TIMEOUT=1
+    if [[ "$(<"${TMP}/rc")" == 75 ]] && grep -q 'tcp gate holder' "${TMP}/up.out" \
+        && [[ ! -e "${lroot}/xpf-cluster.lock" ]] && ! changes_made; then
+        pass "#19036: unexported tcp up serializes on tcp lock (blocks on tcp gate holder, rc 75)"
+    else
+        fail "#19036: unexported tcp up did not block on tcp lock holder (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+    fi
+    kill "$holder_pid" 2>/dev/null || true
+    wait "$holder_pid" 2>/dev/null || true
+fi
+
+# 10d. Cross-cluster mismatched lock tuples refuse (rc 2) with zero lock or
+# incus side effects.
+for pair in "loss tcp" "loss udp" "udp tcp" "tcp loss"; do
+    read -r lock_cl env_cl <<<"$pair"
+    lroot="${TMP}/lockroot-mismatch-${lock_cl}-${env_cl}"
+    mkdir -p "$lroot"
+    lsfx="-${lock_cl}"; [[ "$lock_cl" == loss ]] && lsfx=""
+    run_lockroot "$lroot" up \
+        BPFRX_CLUSTER_ENV="test/incus/${env_cl}-userspace-cluster.env" \
+        XPF_CLUSTER_LOCK="${lroot}/xpf-cluster${lsfx}.lock" \
+        XPF_CLUSTER_OWNER="${lroot}/xpf-cluster${lsfx}.owner" \
+        XPF_CLUSTER_EPOCH="${lroot}/xpf-cluster-state/epoch${lsfx}"
+    if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" \
+        && ! -e "${lroot}/xpf-cluster${lsfx}.lock" && ! -e "${lroot}/xpf-cluster-${env_cl}.lock" ]] \
+        && grep -q "REFUSE: lock tuple belongs to cluster '${lock_cl}'.*not target cluster '${env_cl}'" "${TMP}/up.out"; then
+        pass "#19036: mismatched ${lock_cl} lock tuple with ${env_cl} env refuses (rc 2, zero incus/lock side effects)"
+    else
+        fail "#19036: mismatched ${lock_cl} lock + ${env_cl} env was not refused cleanly (rc=$(<"${TMP}/rc")); incus.log: $(cat "${TMP}/incus.log"); output:
+$(<"${TMP}/up.out")"
+    fi
+done
+
+# 10e. Partial lock tuple refuses (rc 2) with zero incus/lock side effects.
+lroot="${TMP}/lockroot-partial"
+mkdir -p "$lroot"
+run_lockroot "$lroot" up \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+    XPF_CLUSTER_LOCK="${lroot}/xpf-cluster-tcp.lock"
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -e "${lroot}/xpf-cluster-tcp.lock" ]] \
+    && grep -q 'REFUSE: partial XPF_CLUSTER_\* lock tuple' "${TMP}/up.out"; then
+    pass "#19036: partial XPF_CLUSTER_* lock tuple refuses (rc 2, zero side effects)"
+else
+    fail "#19036: partial lock tuple was not refused cleanly (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+
+# 10f. Cross-cluster nested cell: a live ancestor holding the loss lock
+# calling tcp up (without XPF_CLUSTER_LOCK exported) refuses fail-closed.
+lroot="${TMP}/lockroot-cross-nested"
+mkdir -p "$lroot"
+run_lockroot "$lroot" up \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+    XPF_CLUSTER_LOCK_HELD="${lroot}/xpf-cluster.lock:$$"
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -e "${lroot}/xpf-cluster-tcp.lock" ]] \
+    && grep -q 'REFUSE: active cluster lock cell holds .* does not match target cluster' "${TMP}/up.out"; then
+    pass "#19036: live ancestor holding loss lock calling tcp up refuses (rc 2, zero side effects)"
+else
+    fail "#19036: cross-cluster nested lock cell was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+
+# --- 11. target-instance guard BEFORE any mutation (#19036) ---------------
+# 11a. Wrong MOUSE_TARGET_NAME / VLAN refuses BEFORE lock acquisition and
+# BEFORE any incus call (both `up` and `destroy`).
+for case_spec in \
+    "up|tcp|80|xpf-tcp-fw0|firewall VM name under tcp env" \
+    "up|tcp|80|xpf-mouse-target|loss target name under tcp env" \
+    "up|tcp|80|xpf-zone-matrix-dmz|DMZ target name on VLAN 80" \
+    "up|tcp|50|xpf-tcp-target|VLAN-80 target name on VLAN 50" \
+    "up|loss|80|xpf-userspace-fw0|firewall VM name under loss env" \
+    "up|tcp|99|xpf-tcp-target|undeclared VLAN 99" \
+    "destroy|tcp|80|xpf-tcp-fw0|destroy against firewall VM name under tcp env"; do
+    IFS='|' read -r verb cl vlan tname label <<<"$case_spec"
+    lroot="${TMP}/lockroot-guard-${verb}-${cl}-${vlan}-${tname}"
+    mkdir -p "$lroot"
+    run_lockroot "$lroot" "$verb" \
+        BPFRX_CLUSTER_ENV="test/incus/${cl}-userspace-cluster.env" \
+        MOUSE_TARGET_VLAN="$vlan" \
+        MOUSE_TARGET_NAME="$tname"
+    if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" \
+        && ! -e "${lroot}/xpf-cluster-${cl}.lock" && ! -e "${lroot}/xpf-cluster.lock" ]] \
+        && grep -q '^REFUSE: ' "${TMP}/up.out"; then
+        pass "#19036 target guard (name/VLAN): ${label} refused with zero incus/lock mutations"
+    else
+        fail "#19036 target guard (${label}): expected rc 2 with zero incus/lock calls (got rc=$(<"${TMP}/rc")); incus.log:
+$(<"${TMP}/incus.log")
+output:
+$(<"${TMP}/up.out")"
+    fi
+done
+
+# 11b. Wrong instance type (`virtual-machine`) on a declared target name
+# refuses STRICTLY BEFORE any exec (`socket_unit_precheck`), SR-IOV
+# `config device add`, `start`, `apt-get`, `file push`, `systemctl`, or `delete`.
+for case_spec in \
+    "up|tcp|xpf-tcp-target" \
+    "up|loss|xpf-mouse-target" \
+    "destroy|tcp|xpf-tcp-target"; do
+    IFS='|' read -r verb cl tname <<<"$case_spec"
+    : > "${TMP}/incus.log"; : > "${TMP}/exec.log"; : > "${TMP}/exec.log.ref"
+    env PATH="${TMP}/bin:${PATH}" STUB_INCUS_LOG="${TMP}/incus.log" STUB_EXEC_LOG="${TMP}/exec.log" \
+        "${LOCK_ENV[@]}" BPFRX_CLUSTER_ENV="test/incus/${cl}-userspace-cluster.env" \
+        STUB_TARGET_TYPE=virtual-machine \
+        bash "$SUBJECT" "$verb" > "${TMP}/up.out" 2>&1
+    rc=$?
+    if [[ "$rc" != 0 ]] \
+        && ! grep -q "^${cl}:${tname} :: " "${TMP}/exec.log.ref" \
+        && ! grep -E '^(init|launch|start|stop|restart|delete|rename|config (device )?(add|set|unset|remove|edit)|file (push|delete|create)) ' "${TMP}/incus.log" | grep -q "${cl}:${tname}" \
+        && grep -q "REFUSE: ${cl}:${tname} has Incus instance type 'virtual-machine', expected 'container'; nothing was changed" "${TMP}/up.out"; then
+        pass "#19036 target guard (type): ${cl} ${verb} refuses virtual-machine with zero target execs/mutations"
+    else
+        fail "#19036 target guard (type ${cl} ${verb}): expected refusal with zero mutations (rc=${rc}); incus.log:
+$(<"${TMP}/incus.log")
+exec.log.ref:
+$(<"${TMP}/exec.log.ref")
+output:
+$(<"${TMP}/up.out")"
+    fi
+done
+
+# 11c. Unreadable or empty instance-type JSON fails closed with zero mutations.
+for fail_mode in "STUB_TARGET_JSON_FAIL=1" "STUB_TARGET_JSON_RAW=[]"; do
+    run_up "${TCP_ENV[@]}" "$fail_mode" > /dev/null
+    if [[ "$(<"${TMP}/rc")" != 0 ]] && ! changes_made \
+        && ! grep -q '^tcp:xpf-tcp-target :: ' "${TMP}/exec.log.ref" \
+        && grep -q 'REFUSE: .*Incus instance type' "${TMP}/up.out"; then
+        pass "#19036 target guard (${fail_mode}): fails closed with zero target execs/mutations"
+    else
+        fail "#19036 target guard (${fail_mode}): did not fail closed (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+    fi
+done
 
 if [[ $fails -eq 0 ]]; then
     echo "mouse-target-setup selftest: all checks passed"

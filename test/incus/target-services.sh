@@ -88,6 +88,10 @@ TARGET_V4="${TARGET_V4:-${IPERF_TARGET4:-172.16.80.202}}"
 # holding MOUSE_TARGET_V4 (the mouse host), and `up`/`status` say so.
 TARGET_ALIAS_V4="${TARGET_ALIAS_V4-172.16.80.202}"
 MOUSE_TARGET_V4="${MOUSE_TARGET_V4:-172.16.80.201}"
+# #19022/#19036: who serves iperf3 5200-5211 on the target, declared per
+# cluster env (`units` on loss, `socket` on tcp/udp). Under `socket`, `down`
+# touches only mouse-echo and never signals socket-activated iperf3 or PID 1.
+MOUSE_TARGET_IPERF_PROVIDER="${MOUSE_TARGET_IPERF_PROVIDER:-units}"
 # The probe runs from the container the harnesses actually SEND from, not
 # from the workstation and not from a firewall node.
 #
@@ -320,10 +324,19 @@ cmd_up() {
 }
 
 cmd_down() {
-    # #16213: stop the systemd-pinned services after removing any detached
-    # orphan that may still hold one of their sockets. Discover holders by
-    # socket ownership rather than argv: besides missing default-port and
-    # long-option iperf3 forms, pkill -f can match its own bash -c caller.
+    # #16213/#19036: stop only the systemd-pinned services we own after
+    # removing any detached orphan that may still hold one of their sockets.
+    # Discover holders by socket ownership rather than argv: besides missing
+    # default-port and long-option iperf3 forms, pkill -f can match its own
+    # bash -c caller. Never signal PID 1 or any process belonging to a systemd
+    # service/socket unit or /init.scope; under MOUSE_TARGET_IPERF_PROVIDER=socket
+    # (tcp/udp), leave iperf3 ports and units completely untouched.
+    case "$MOUSE_TARGET_IPERF_PROVIDER" in
+        units|socket) ;;
+        *)
+            echo "REFUSE: MOUSE_TARGET_IPERF_PROVIDER must be units or socket, got '${MOUSE_TARGET_IPERF_PROVIDER}' (#19036)" >&2
+            return 2 ;;
+    esac
     local inst; inst="$(target_instance)"
     if [[ -z "$inst" && -n "$(alias_owner)" ]]; then
         inst="$(alias_owner)"
@@ -332,9 +345,12 @@ cmd_down() {
         echo "no incus handle for ${TARGET_V4}; nothing to stop from here" >&2
         return 2
     fi
-    local managed_units=0
+    local managed_units=0 sweep_iperf=1
     if [[ "$TARGET_V4" == "$TARGET_ALIAS_V4" || "$TARGET_V4" == "$MOUSE_TARGET_V4" ]]; then
         managed_units=1
+    fi
+    if [[ "$MOUSE_TARGET_IPERF_PROVIDER" == "socket" ]]; then
+        sweep_iperf=0
     fi
 
     local remote_script
@@ -349,9 +365,28 @@ pid_in_unit_cgroup() {
     return 1
 }
 
+# #19036: return 0 if <pid> lives in /init.scope or any systemd .service/.socket
+# unit cgroup, 1 if confirmed outside them, 2 if /proc/<pid>/cgroup cannot be
+# read (fail closed: never kill a process whose unit ownership is unknown).
+pid_in_systemd_unit_cgroup() {
+    local pid="$1" line path seen=0
+    [[ -r "/proc/${pid}/cgroup" ]] || return 2
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        seen=1
+        path="${line##*:}"
+        case "$path" in
+            /init.scope|/init.scope/*) return 0 ;;
+            *.service|*.service/*|*.socket|*.socket/*) return 0 ;;
+        esac
+    done < "/proc/${pid}/cgroup"
+    (( seen == 1 )) || return 2
+    return 1
+}
+
 sweep_socket_orphans() {
     local port="$1" unit="$2" unit_managed="$3"
-    local socket_pids main_pid="" unit_cgroup="" metadata_ok=1 pid in_unit
+    local socket_pids main_pid="" unit_cgroup="" metadata_ok=1 pid in_unit in_systemd
     socket_pids="$(
         ss -tlnpH "sport = :${port}" 2>/dev/null |
             awk '{
@@ -407,6 +442,9 @@ sweep_socket_orphans() {
     fi
     while IFS= read -r pid; do
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+        # #19036: NEVER signal systemd / PID 1 (e.g. socket-activated
+        # iperf3@<port>.socket listeners owned by PID 1).
+        [[ "$pid" -le 1 ]] && continue
         [[ "$pid" == "$main_pid" ]] && continue
         if [[ -n "$unit_cgroup" ]]; then
             if pid_in_unit_cgroup "$pid" "$unit_cgroup"; then
@@ -418,26 +456,45 @@ sweep_socket_orphans() {
                 [[ "$in_unit" -eq 1 ]] || continue
             fi
         fi
+        # #19036: defense-in-depth — never signal a process owned by any
+        # systemd service/socket unit or /init.scope (such as socket-activated
+        # iperf3@<port>.service), and fail closed if /proc/<pid>/cgroup cannot
+        # be read.
+        if pid_in_systemd_unit_cgroup "$pid"; then
+            continue
+        else
+            in_systemd=$?
+            [[ "$in_systemd" -eq 1 ]] || continue
+        fi
         kill -TERM "$pid" 2>/dev/null || true
     done <<< "$socket_pids"
 }
 
-for p in __IPERF_PORTS__; do
-    sweep_socket_orphans "$p" "mouse-iperf3@${p}.service" __UNIT_MANAGED__
-done
+if [[ __SWEEP_IPERF__ == 1 ]]; then
+    for p in __IPERF_PORTS__; do
+        sweep_socket_orphans "$p" "mouse-iperf3@${p}.service" __UNIT_MANAGED__
+    done
+fi
 for p in __ECHO_PORTS__; do
     sweep_socket_orphans "$p" mouse-echo.service __UNIT_MANAGED__
 done
 
 REMOTE
 )"
+    remote_script="${remote_script/__SWEEP_IPERF__/${sweep_iperf}}"
     remote_script="${remote_script/__IPERF_PORTS__/${IPERF_PORTS[*]}}"
     remote_script="${remote_script/__ECHO_PORTS__/${ECHO_PORTS[*]}}"
     remote_script="${remote_script//__UNIT_MANAGED__/${managed_units}}"
     if [[ "$managed_units" == 1 ]]; then
-        remote_script+=$'\nsystemctl stop \'mouse-iperf3@*\' mouse-echo 2>/dev/null || true'
-        incus_run exec "${INCUS_REMOTE}:${inst}" -- bash -c "$remote_script"
-        echo "stopped target services (systemd units + orphans) on ${INCUS_REMOTE}:${inst}"
+        if [[ "$MOUSE_TARGET_IPERF_PROVIDER" == "socket" ]]; then
+            remote_script+=$'\nsystemctl stop mouse-echo 2>/dev/null || true'
+            incus_run exec "${INCUS_REMOTE}:${inst}" -- bash -c "$remote_script"
+            echo "stopped target services (mouse-echo + echo orphans; iperf3 provider=socket untouched) on ${INCUS_REMOTE}:${inst}"
+        else
+            remote_script+=$'\nsystemctl stop \'mouse-iperf3@*\' mouse-echo 2>/dev/null || true'
+            incus_run exec "${INCUS_REMOTE}:${inst}" -- bash -c "$remote_script"
+            echo "stopped target services (systemd units + orphans) on ${INCUS_REMOTE}:${inst}"
+        fi
         return 0
     fi
     incus_run exec "${INCUS_REMOTE}:${inst}" -- bash -c "$remote_script"
