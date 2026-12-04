@@ -1447,7 +1447,7 @@ pub(in crate::afxdp) fn empty_worker_commands_by_id() -> &'static WorkerCommandQ
 
 #[cfg(any(test, feature = "debug-log"))]
 #[derive(Default)]
-pub(crate) struct DebugPollCounters {
+pub(in crate::afxdp) struct DebugPollCounters {
     pub(in crate::afxdp) rx: u64,
     pub(in crate::afxdp) tx: u64,
     pub(in crate::afxdp) forward: u64,
@@ -1551,10 +1551,6 @@ pub(crate) struct DebugPollCounters {
     pub(in crate::afxdp) tx_max_frame: u32,
     pub(in crate::afxdp) seg_needed_but_none: u64,
     #[cfg(feature = "debug-log")]
-    pub(in crate::afxdp) wan_return_hits: u64,
-    #[expect(dead_code, reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)")]
-    pub(in crate::afxdp) wan_return_misses: u64,
-    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) rx_tcp_fin: u64,
     #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) rx_tcp_synack: u64,
@@ -1575,7 +1571,7 @@ pub(crate) struct DebugPollCounters {
 /// which expands to `{}` here (zero stack traffic, zero stores).
 #[cfg(not(any(test, feature = "debug-log")))]
 #[derive(Default, Clone, Copy, Debug)]
-pub(crate) struct DebugPollCounters;
+pub(in crate::afxdp) struct DebugPollCounters;
 
 #[cfg(not(any(test, feature = "debug-log")))]
 const _: () = assert!(std::mem::size_of::<DebugPollCounters>() == 0);

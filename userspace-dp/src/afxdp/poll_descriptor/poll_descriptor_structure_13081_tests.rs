@@ -687,15 +687,30 @@ fn debug_poll_counters_release_zst_and_no_hardcoded_ifindex_17303() {
             "hardcoded lab ifindex comparison `{needle}` must not return to poll_descriptor/mod.rs"
         );
     }
+    for n in 1..=9 {
+        let needle = format!("ingress_ifindex == {n}");
+        assert!(
+            !poll.contains(&needle),
+            "hardcoded lab ifindex comparison `{needle}` must not return to poll_descriptor/mod.rs"
+        );
+    }
     for banned in [
         "rx_from_trust",
         "rx_from_wan",
         "fwd_trust_to_wan",
         "fwd_wan_to_trust",
+        "wan_return_hits",
+        "wan_return_misses",
     ] {
         assert!(
             !poll.contains(banned),
             "hardcoded lab ifindex counter `{banned}` must not return to poll_descriptor/mod.rs"
+        );
+    }
+    for banned in ["wan_return_hits", "wan_return_misses"] {
+        assert!(
+            !runtime.contains(banned),
+            "hardcoded lab ifindex field `{banned}` must not return to types/runtime.rs"
         );
     }
     let report = include_str!("../worker/loop_body/debug_report.rs");

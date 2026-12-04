@@ -496,9 +496,10 @@ pub(in crate::afxdp) fn record_queued_embedded_icmp_refusal(
         ForwardingDisposition::HAInactive => dbg_count!(telemetry.dbg.ha_inactive += 1),
         ForwardingDisposition::NoRoute => dbg_count!(telemetry.dbg.no_route += 1),
         ForwardingDisposition::MissingNeighbor => dbg_count!(telemetry.dbg.missing_neigh += 1),
-        // #17303: ForwardCandidate is not a PolicyDenied disposition; an actual
-        // zone-policy refusal on a queued embedded-ICMP candidate is counted
-        // explicitly by the caller on `QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied`.
+        // #17303: ForwardCandidate is not a PolicyDenied disposition; real
+        // zone-policy denials on queued embedded-ICMP candidates rewrite
+        // `resolution.disposition` to `PolicyDenied` before calling here so
+        // both `dbg.policy_deny` and `counters.policy_denied_packets` bump.
         ForwardingDisposition::ForwardCandidate => {}
         _ => dbg_count!(telemetry.dbg.disposition_other += 1),
     }
@@ -3556,24 +3557,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 resolved.source_nat_static,
                             );
                         }
-                        // Log first N session hits from WAN (return path)
-                        #[cfg(feature = "debug-log")]
-                        if meta.ingress_ifindex == 6 && telemetry.dbg.wan_return_hits < 5 {
-                            telemetry.dbg.wan_return_hits += 1;
-                            debug_log!(
-                                "DBG WAN_RETURN_HIT[{}]: {}:{} -> {}:{} proto={} tcp_flags=0x{:02x} nat=({:?},{:?}) rev={}",
-                                telemetry.dbg.wan_return_hits,
-                                flow.src_ip,
-                                flow.forward_key.src_port,
-                                flow.dst_ip,
-                                flow.forward_key.dst_port,
-                                meta.protocol,
-                                meta.tcp_flags,
-                                resolved.decision.nat.rewrite_src,
-                                resolved.decision.nat.rewrite_dst,
-                                resolved.metadata.is_reverse,
-                            );
-                        }
                         if let Some(debug) = debug.as_mut() {
                             debug.from_zone = Some(resolved.metadata.ingress_zone);
                             debug.to_zone = Some(resolved.metadata.egress_zone);
@@ -6486,43 +6469,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     from_zone,
                                     to_zone,
                                 );
-                                // If from WAN (if6), dump what session key was tried
-                                if meta.ingress_ifindex == 6 {
-                                    eprintln!(
-                                        "DBG SESS_MISS_KEY: af={} proto={} key={}:{}->{}:{} bpf_entries={} local_sessions={}",
-                                        flow.forward_key.addr_family,
-                                        flow.forward_key.protocol,
-                                        flow.forward_key.src_ip,
-                                        flow.forward_key.src_port,
-                                        flow.forward_key.dst_ip,
-                                        flow.forward_key.dst_port,
-                                            count_bpf_session_entries(
-                                                binding.bpf_maps.session_map.fd
-                                            ),
-                                        sessions.len(),
-                                    );
-                                    // Dump all local sessions to compare
-                                    if telemetry.dbg.session_miss <= 3 {
-                                        let mut sess_dump = String::new();
-                                        let mut count = 0;
-                                        sessions.iter_with_origin(|key, decision, metadata, origin| {
-                                            if count < 30 {
-                                                use std::fmt::Write;
-                                                let _ = write!(sess_dump,
-                                                    "\n  LOCAL_SESS: af={} proto={} {}:{}->{}:{} nat=({:?},{:?}) rev={} synced={} origin={}",
-                                                    key.addr_family, key.protocol,
-                                                    key.src_ip, key.src_port, key.dst_ip, key.dst_port,
-                                                    decision.nat.rewrite_src, decision.nat.rewrite_dst,
-                                                    metadata.is_reverse, origin.is_peer_synced(), origin.as_str(),
-                                                );
-                                                count += 1;
-                                            }
-                                        });
-                                        if !sess_dump.is_empty() {
-                                            eprintln!("DBG SESS_MISS_DUMP:{sess_dump}");
-                                        }
-                                    }
-                                }
                             }
                         }
                         if let Some(debug) = debug.as_mut() {
@@ -9766,11 +9712,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     })
                                     .unwrap_or(QueuedEmbeddedIcmpPolicyVerdict::RefusedNonPolicy);
                                 if policy_verdict != QueuedEmbeddedIcmpPolicyVerdict::Allowed {
-                                    let refused_resolution = binding
+                                    let mut refused_resolution = binding
                                         .scratch
                                         .scratch_forwards
                                         .last()
                                         .map(|forward| forward.decision.resolution);
+                                    if policy_verdict
+                                        == QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied
+                                        && let Some(resolution) = refused_resolution.as_mut()
+                                    {
+                                        resolution.disposition =
+                                            ForwardingDisposition::PolicyDenied;
+                                    }
                                     // The queue helper transferred ownership to
                                     // this prebuilt; remove it before recycling
                                     // the original descriptor.
@@ -9778,11 +9731,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // for every post-match non-delivery.
                                     sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                                     binding.scratch.scratch_forwards.pop();
-                                    if policy_verdict
-                                        == QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied
-                                    {
-                                        dbg_count!(telemetry.dbg.policy_deny += 1);
-                                    }
                                     record_queued_embedded_icmp_refusal(
                                         refused_resolution,
                                         desc.len as u32,
@@ -9938,11 +9886,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     })
                                     .unwrap_or(QueuedEmbeddedIcmpPolicyVerdict::RefusedNonPolicy);
                                 if policy_verdict != QueuedEmbeddedIcmpPolicyVerdict::Allowed {
-                                    let refused_resolution = binding
+                                    let mut refused_resolution = binding
                                         .scratch
                                         .scratch_forwards
                                         .last()
                                         .map(|forward| forward.decision.resolution);
+                                    if policy_verdict
+                                        == QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied
+                                        && let Some(resolution) = refused_resolution.as_mut()
+                                    {
+                                        resolution.disposition =
+                                            ForwardingDisposition::PolicyDenied;
+                                    }
                                     // The queue helper transferred ownership to
                                     // this prebuilt; remove it before recycling
                                     // the original descriptor.
@@ -9950,11 +9905,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // for every post-match non-delivery.
                                     sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                                     binding.scratch.scratch_forwards.pop();
-                                    if policy_verdict
-                                        == QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied
-                                    {
-                                        dbg_count!(telemetry.dbg.policy_deny += 1);
-                                    }
                                     record_queued_embedded_icmp_refusal(
                                         refused_resolution,
                                         desc.len as u32,

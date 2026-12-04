@@ -717,7 +717,8 @@ struct CopyFallbackInputs<'a> {
 }
 
 /// Build the forwarded frame into a `Vec` and enqueue it, returning
-/// `(build_failed, fallback_to_slow_path)` for the caller's finalizer flags.
+/// `(build_failed, fallback_to_slow_path, enqueued_any)` for the caller's
+/// finalizer flags and staged mirror-clone commit decision.
 ///
 /// #6922: this was written TWICE, verbatim -- 102 lines agreeing on 100, the
 /// only differences being an enclosing `None => match` versus a bare `match`

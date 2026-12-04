@@ -19,20 +19,22 @@ use super::*;
 //      the first 64 bytes of frame data into L1 (#909);
 //   2. bump the unconditional per-binding counters that drive
 //      `show interfaces` and the live status RPCs:
-//      `telemetry.counters.{touched, rx_packets, rx_bytes}` and
-//      `telemetry.dbg.{rx, rx_bytes_total, rx_max_frame}`;
-//   3. for desc.len > 1514, bump `telemetry.dbg.rx_over_1514` and
-//      (only under `cfg!(feature = "debug-log")`) eprint up to 20
-//      oversized-frame breadcrumbs;
-//   4. under `cfg!(feature = "debug-log")` only: RX-side TCP flag
+//      `telemetry.counters.{touched, rx_packets, rx_bytes}`, plus
+//      `telemetry.dbg.{rx, rx_bytes_total, rx_max_frame}` via `dbg_count!`
+//      (compiled only under `test` or `feature = "debug-log"`);
+//   3. under `#[cfg(any(test, feature = "debug-log"))]`, for desc.len > 1514,
+//      bump `telemetry.dbg.rx_over_1514` and (only under
+//      `#[cfg(feature = "debug-log")]`) eprint up to 20 oversized-frame
+//      breadcrumbs;
+//   4. under `#[cfg(feature = "debug-log")]` only: RX-side TCP flag
 //      census (FIN / SYN+ACK / zero-window / RST), poison-
 //      descriptor detection, and a per-binding first-10 frame dump.
 //
-// In release builds without `--features debug-log` every
-// `cfg!(...)` branch in steps 3 and 4 collapses to false and LLVM
-// eliminates the debug-only body, leaving just the prefetches plus
-// the unconditional counter increments in step 2. That residue is
-// small enough that LLVM will inline a single call site regardless
+// In release builds without `--features debug-log` every `dbg_count!`
+// expands to `{}` and every `#[cfg(feature = "debug-log")]` block in
+// steps 3 and 4 is stripped at compile time, leaving just the prefetches
+// plus the unconditional `telemetry.counters` increments in step 2. That
+// residue is small enough that LLVM will inline a single call site regardless
 // of any annotation. `#[inline]` (not `#[inline(always)]`) is
 // deliberate: with `--features debug-log` the body is ~200 LOC, and
 // forcing inline of that into the hot loop would bloat L1-i in
@@ -102,6 +104,8 @@ pub(super) fn record_rx_descriptor_telemetry(
     telemetry.counters.touched = true;
     telemetry.counters.rx_packets += 1;
     telemetry.counters.rx_bytes += desc.len as u64;
+    #[cfg(not(any(target_arch = "x86_64", feature = "debug-log")))]
+    let _ = area;
     #[cfg(not(feature = "debug-log"))]
     let _ = worker_ctx;
     dbg_count! {
@@ -119,7 +123,7 @@ pub(super) fn record_rx_descriptor_telemetry(
     // not read as an anomaly signal; see `DebugPollCounters::rx_over_1514`.
     #[cfg(any(test, feature = "debug-log"))]
     if desc.len > 1514 {
-        dbg_count!(telemetry.dbg.rx_over_1514 += 1);
+        telemetry.dbg.rx_over_1514 += 1;
         #[cfg(feature = "debug-log")]
         {
             thread_local! {

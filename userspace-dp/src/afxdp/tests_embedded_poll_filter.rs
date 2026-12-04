@@ -1869,6 +1869,10 @@ fn poll_descriptor_embedded_icmp_reversal_reachable_on_flowless_path_5690_impl_w
         match refused_disposition {
             ForwardingDisposition::ForwardCandidate => {
                 assert_eq!(telemetry.dbg.policy_deny, 1);
+                assert_eq!(
+                    telemetry.counters.policy_denied_packets, 1,
+                    "#17303: real queued embedded-ICMP zone-policy denial must bump production policy_denied_packets"
+                );
                 let event = event_rx
                     .try_recv()
                     .expect("evaluated queued policy-deny event")
@@ -4335,6 +4339,10 @@ fn poll_descriptor_nat64_icmp_error_v4_to_v6_translated_on_flowless_path_6472_im
             );
         } else {
             assert_eq!(dbg.policy_deny, 1);
+            assert_eq!(
+                batch.policy_denied_packets, 1,
+                "#17303: real NAT64 queued embedded-ICMP zone-policy denial must bump production policy_denied_packets"
+            );
             let event = event_rx
                 .try_recv()
                 .expect("NAT64 queued policy-deny event")
