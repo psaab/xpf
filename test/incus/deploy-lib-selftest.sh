@@ -917,6 +917,7 @@ test_deb_package_identity_refused_before_invalidation() {
 		out=$(
 			exec 2>&1
 			PROJECT_ROOT="$fixture/root"
+			# shellcheck disable=SC2034
 			XPF_CLUSTER_SKIP_BUILD=1
 			xpf_cluster_lock_held() { return 0; }
 			deploy_select_deb() { printf '%s\n' "$deb"; }
@@ -1100,6 +1101,7 @@ _ck_deploy_vm_deb_with_failure() {
 	local floor_dir="$1" failure="$2" mutate="${3:-0}" vmdeb
 	vmdeb=$(awk '/^deploy_vm_deb\(\) \{/{f=1} f{print} f&&/^}/{exit}' "$SCRIPT_DIR/cluster-setup.sh")
 	(
+		# shellcheck disable=SC2034
 		PROJECT_ROOT="$SCRIPT_DIR/../.."
 		eval "$vmdeb"
 		if [[ "$mutate" == 1 ]]; then deploy_binary_floor_guard_arm() { :; }; fi
@@ -2472,7 +2474,7 @@ test_reassert_failure_names_the_missing_precondition_7962() {
 	# No LAN host reachable, so liveness CANNOT be primed: the fallback is the
 	# only mechanism and the diagnosis must say the precondition was absent.
 	local out rc=0
-	out=$( CLUSTER_LAN_HOST= IPERF_TARGET4= \
+	out=$( CLUSTER_LAN_HOST='' IPERF_TARGET4='' \
 		deploy_reassert_primary_node0 "fake:vm0" 2>&1 ) || rc=$?
 	if (( rc != 0 )) && printf '%s' "$out" | grep -q "precondition was absent"; then
 		ok "reassert: unprimed failure names the ABSENT PRECONDITION, not an HA regression"
@@ -2519,7 +2521,7 @@ test_lan_host_bridge_derives_cluster_lan_host_12659() {
 		bad "lan-host(12659): repeated resolution changed the qualified ref to '$derived'"
 		return
 	fi
-	derived=$( LAN_HOST="cluster-lan-host" INCUS_REMOTE= \
+	derived=$( LAN_HOST="cluster-lan-host" INCUS_REMOTE='' \
 		deploy_lan_host_ref ) || { bad "lan-host(12659): deploy_lan_host_ref failed with no remote"; return; }
 	if [[ "$derived" != "cluster-lan-host" ]]; then
 		bad "lan-host(12659): want cluster-lan-host (no remote), got '$derived'"
@@ -2571,7 +2573,7 @@ test_reassert_primes_from_lan_host_without_cluster_lan_host_12659() {
 test_lan_host_bridge_empty_stays_unprimed_12659() {
 	reset_cli_mock
 	local derived
-	derived=$( LAN_HOST= CLUSTER_LAN_HOST= INCUS_REMOTE="loss" deploy_lan_host_ref )
+	derived=$( LAN_HOST='' CLUSTER_LAN_HOST='' INCUS_REMOTE="loss" deploy_lan_host_ref )
 	if [[ -n "$derived" ]]; then
 		bad "lan-host(12659): empty LAN_HOST/CLUSTER_LAN_HOST yielded a phantom ref '$derived'"
 		return
@@ -3184,7 +3186,7 @@ PY
 }
 
 test_manifest_deb_hashes_package_payload() {
-	local fixture root pkg deb manifest packaged_sha local_sha got
+	local fixture root pkg deb manifest packaged_sha local_sha got head12 deb_ver
 	if ! command -v dpkg-deb >/dev/null 2>&1; then
 		echo "  (skipped deploy manifest .deb extraction: dpkg-deb unavailable)"
 		return
@@ -3192,7 +3194,6 @@ test_manifest_deb_hashes_package_payload() {
 	fixture=$(mktemp -d)
 	root="$fixture/root"
 	pkg="$fixture/pkg"
-	deb="$fixture/xpf_0.0.29580+gaaaaaaaaaaaa_amd64.deb"
 	manifest="$fixture/deb-manifest.json"
 	mkdir -p "$root" "$pkg/DEBIAN" "$pkg/usr/local/share/xpf/staged"
 	chmod 0755 "$pkg/DEBIAN"
@@ -3201,13 +3202,16 @@ test_manifest_deb_hashes_package_payload() {
 	git -C "$root" config user.name t
 	printf 'tracked build source\n' >"$root/source"
 	git -C "$root" add source && git -C "$root" commit -qm init
+	head12=$(git -C "$root" rev-parse --short=12 HEAD)
+	deb_ver="0.0.29580+g${head12}"
+	deb="$fixture/xpf_${deb_ver}_amd64.deb"
 	printf 'local rebuild, not the package\n' >"$root/xpfd"
 	printf 'packaged xpfd artifact\n' >"$pkg/usr/local/share/xpf/staged/xpfd"
 	printf 'packaged cli artifact\n' >"$pkg/usr/local/share/xpf/staged/cli"
 	printf 'packaged helper artifact\n' >"$pkg/usr/local/share/xpf/staged/xpf-userspace-dp"
-	cat >"$pkg/DEBIAN/control" <<'CONTROL'
+	cat >"$pkg/DEBIAN/control" <<CONTROL
 Package: xpf
-Version: 0.0.29580+gaaaaaaaaaaaa
+Version: ${deb_ver}
 Architecture: amd64
 Maintainer: test <test@example.com>
 Description: deploy manifest fixture
@@ -3228,13 +3232,13 @@ CONTROL
 		bad "deb deploy manifest: writer refused package payload"
 	elif ! got=$(XPF_DEPLOY_MANIFEST="$manifest" deploy_manifest_sha xpfd "$root" "" 0) || [[ "$got" != "$packaged_sha" ]]; then
 		bad "deb deploy manifest: recorded $got, expected package payload $packaged_sha"
-	elif ! python3 - "$manifest" "$(basename "$deb")" <<'PY'
+	elif ! python3 - "$manifest" "$(basename "$deb")" "$deb_ver" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["schema"] == 2 and set(doc["nodes"]) == {"0"}
 record = doc["nodes"]["0"]
 assert record["mode"] == "deb" and record["deb"] == sys.argv[2]
-assert record["deb_version"] == "0.0.29580+gaaaaaaaaaaaa", record.get("deb_version")
+assert record["deb_version"] == sys.argv[3], record.get("deb_version")
 PY
 	then
 		bad "deb deploy manifest: mode, package basename or deb_version (#18772) missing"
@@ -3260,7 +3264,7 @@ test_manifest_write_wired_after_cluster_deploy() {
 	# The EXIT trap covers every `set -e` abort / die between invalidation
 	# and the manifest write (#16290); it must be armed after invalidate,
 	# reference the refusal recorder, and be disarmed only after the write.
-	record=(${record// / })
+	read -r -a record <<<"${record//$'\n'/ }"
 	if [[ -z "$invalidate" || -z "$first_deploy" || -z "$raw_call" ||
 		-z "$deb_call" || -z "$rebaseline" || ${#record[@]} -lt 2 ||
 		-z "$trap_arm" || -z "$disarm" ]] ||
@@ -4343,7 +4347,8 @@ test_prepare_deb_older_only_rebuilds() {
 	# stock is 0.0.0, the prebuilt is newer, and the cell failed on a false
 	# premise rather than on the reuse rule.
 	out=$(_make_n prepare-deb DEB_GIT_COUNT=19000); rc=$?
-	if [[ $rc -eq 0 && "$out" == *"is older than stock"* && "$out" == *"dpkg-buildpackage"* ]]; then
+	if [[ $rc -eq 0 && "$out" == *"deploy_select_deb_for_checkout: rule=rebuild"* && "$out" == *"dpkg-buildpackage"* ]] &&
+		! grep -q '^==> Reusing prebuilt deb:' <<<"$out"; then
 		ok "prepare-deb: older-only prebuilt rebuilds stock (not reused)"
 	else
 		bad "prepare-deb older-only: rc=$rc out=$out"
@@ -4572,6 +4577,187 @@ test_rolling_upgrade_requires_pin_env() {
 		bad "rolling-upgrade pin gate: ${missing[*]}"
 	fi
 }
+# ── #17305 (R4-Q58-03): single build-identity deb selector + manifest HEAD check ──
+# Acceptance cell (i): same-count other-sha stock-shaped deb with stock absent -> rebuild.
+test_select_deb_17305_same_count_other_sha_rebuilds() {
+	setup_make_fixture
+	local stock="0.0.23485+g0ce804221fda"
+	: > "$MAKE_FIXTURE_OUT/xpf_0.0.23485+gffffffffffff_amd64.deb"
+	local got err rc=0 out
+	err=$(mktemp)
+	got=$(deploy_select_deb_for_checkout "$MAKE_FIXTURE_OUT" "$stock" 2>"$err") || rc=$?
+	if [[ $rc -eq 1 && -z "$got" && "$(<"$err")" == *"rule=rebuild"* ]]; then
+		ok "#17305(i): same-count other-sha stock deb triggers rebuild in deploy_select_deb_for_checkout"
+	else
+		bad "#17305(i): selector rc=$rc got='$got' err='$(<"$err")'"
+	fi
+	out=$(_make_n prepare-deb DEB_GIT_COUNT=23485 DEB_GIT_SHA=0ce804221fda DEB_GIT_DIRTY=); rc=$?
+	if [[ $rc -eq 0 && "$out" == *"deploy_select_deb_for_checkout: rule=rebuild"* && "$out" == *"dpkg-buildpackage"* ]] &&
+		! grep -q '^==> Reusing prebuilt deb:' <<<"$out"; then
+		ok "#17305(i): prepare-deb rebuilds when only same-count other-sha stock deb exists"
+	else
+		bad "#17305(i): prepare-deb rc=$rc out='$out'"
+	fi
+	# Control: once the exact stock deb exists, rule=reuse-exact selects it.
+	: > "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb"
+	rc=0
+	got=$(deploy_select_deb_for_checkout "$MAKE_FIXTURE_OUT" "$stock" 2>"$err") || rc=$?
+	if [[ $rc -eq 0 && "$got" == "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb" && "$(<"$err")" == *"rule=reuse-exact"* ]]; then
+		ok "#17305(i): exact stock deb wins via rule=reuse-exact over same-count higher-sha deb"
+	else
+		bad "#17305(i): exact match control rc=$rc got='$got' err='$(<"$err")'"
+	fi
+	rm -f "$err"
+	teardown_make_fixture
+}
+
+# Acceptance cell (ii): {0.0.9990+g..., 0.0.(N+50)+g...} -> pick announced by
+# prepare-deb equals deployed pick, and Makefile has zero $(sort $(XPF_DEB_CANDIDATES)).
+test_select_deb_17305_prepare_and_deploy_agree() {
+	setup_make_fixture
+	local n=23485 n50=23535 sha="0ce804221fda"
+	local stock="0.0.${n}+g${sha}"
+	: > "$MAKE_FIXTURE_OUT/xpf_0.0.9990+gaaaaaaaaaaaa_amd64.deb"
+	: > "$MAKE_FIXTURE_OUT/xpf_0.0.${n50}+gbbbbbbbbbbbb_amd64.deb"
+	local out rc=0 got sort_count
+	out=$(_make_n prepare-deb DEB_GIT_COUNT="$n" DEB_GIT_SHA="$sha" DEB_GIT_DIRTY=); rc=$?
+	if [[ $rc -eq 0 && "$out" == *"deploy_select_deb_for_checkout: rule=rebuild"* && "$out" == *"dpkg-buildpackage"* ]] &&
+		! grep -q '^==> Reusing prebuilt deb:' <<<"$out"; then
+		ok "#17305(ii): prepare-deb on {0.0.9990, 0.0.N+50} announces rebuild (does not reuse stale 0.0.N+50)"
+	else
+		bad "#17305(ii): prepare-deb before rebuild rc=$rc out='$out'"
+	fi
+	# Before the rebuild produces stock, deploy_select_deb also refuses stale stock debs.
+	rc=0
+	got=$(XPF_STOCK_DEB_VERSION="$stock" deploy_select_deb "$MAKE_FIXTURE_OUT" 2>/dev/null) || rc=$?
+	if [[ $rc -eq 1 && -z "$got" ]]; then
+		ok "#17305(ii): deploy_select_deb refuses stale {0.0.9990, 0.0.N+50} before stock exists"
+	else
+		bad "#17305(ii): deploy_select_deb before rebuild rc=$rc got='$got'"
+	fi
+	# Once rebuild lands the stock deb, prepare-deb and deploy_select_deb pick the EXACT same file.
+	: > "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb"
+	out=$(_make_n prepare-deb DEB_GIT_COUNT="$n" DEB_GIT_SHA="$sha" DEB_GIT_DIRTY=); rc=$?
+	got=$(XPF_STOCK_DEB_VERSION="$stock" deploy_select_deb "$MAKE_FIXTURE_OUT" 2>/dev/null) || got=""
+	local announced
+	announced=$(printf '%s\n' "$out" | sed -nE 's/^==> Reusing prebuilt deb: ([^ ]+) .*/\1/p' | head -1)
+	if [[ $rc -eq 0 && -n "$announced" && "$announced" == "$got" && "$got" == "$MAKE_FIXTURE_OUT/xpf_${stock}_amd64.deb" ]]; then
+		ok "#17305(ii): prepare-deb pick equals deployed pick ($got), never stale 0.0.N+50"
+	else
+		bad "#17305(ii): prepare-deb announced='$announced' vs deploy_select_deb='$got' (rc=$rc out='$out')"
+	fi
+	sort_count=$(grep -c '$(sort $(XPF_DEB_CANDIDATES))' "$SCRIPT_DIR/../../Makefile" || true)
+	if [[ "$sort_count" == "0" ]]; then
+		ok "#17305(ii): Makefile has zero \$(sort \$(XPF_DEB_CANDIDATES)) references"
+	else
+		bad "#17305(ii): Makefile still has $sort_count \$(sort \$(XPF_DEB_CANDIDATES)) reference(s)"
+	fi
+	teardown_make_fixture
+}
+
+# Acceptance cell (iii): deploy_write_manifest refuses a stock-shaped deb with a
+# non-HEAD +g<sha> when no pin is set, and allows it when XPF_DEPLOY_DEB_VERSION
+# or XPF_DEPLOY_DEB_PATH is explicitly set.
+test_manifest_17305_refuses_non_head_stock_deb_without_pin() {
+	if ! command -v dpkg-deb >/dev/null 2>&1; then
+		echo "  (skipped #17305(iii): dpkg-deb unavailable)"
+		return
+	fi
+	local fixture root pkg deb manifest err rc=0 other_sha="deadbeef0000" head12
+	fixture=$(mktemp -d)
+	root="$fixture/root"
+	pkg="$fixture/pkg"
+	manifest="$fixture/manifest.json"
+	err="$fixture/err"
+	mkdir -p "$root" "$pkg/DEBIAN" "$pkg/usr/local/share/xpf/staged"
+	chmod 0755 "$pkg/DEBIAN"
+	git -C "$root" init -q
+	git -C "$root" config user.email t@t
+	git -C "$root" config user.name t
+	printf 'tracked\n' >"$root/source"
+	git -C "$root" add source && git -C "$root" commit -qm init
+	head12=$(git -C "$root" rev-parse --short=12 HEAD)
+	[[ "$head12" != "$other_sha" ]] || other_sha="cafebabe1111"
+	local deb_ver="0.0.29580+g${other_sha}"
+	deb="$fixture/xpf_${deb_ver}_amd64.deb"
+	printf 'xpfd\n' >"$pkg/usr/local/share/xpf/staged/xpfd"
+	printf 'cli\n' >"$pkg/usr/local/share/xpf/staged/cli"
+	printf 'helper\n' >"$pkg/usr/local/share/xpf/staged/xpf-userspace-dp"
+	cat >"$pkg/DEBIAN/control" <<CONTROL
+Package: xpf
+Version: ${deb_ver}
+Architecture: amd64
+Maintainer: test <test@example.com>
+Description: non-HEAD stock deb fixture
+CONTROL
+	if ! dpkg-deb --build "$pkg" "$deb" >/dev/null 2>&1; then
+		bad "#17305(iii): failed to build fixture deb"
+		rm -rf "$fixture"
+		return
+	fi
+	printf 'prior-manifest\n' >"$manifest"
+	(
+		unset XPF_DEPLOY_DEB_VERSION XPF_DEPLOY_DEB_PATH
+		XPF_DEPLOY_MANIFEST="$manifest" deploy_write_manifest "$root" "$deb" "" 0
+	) >/dev/null 2>"$err" || rc=$?
+	if (( rc != 0 )) && [[ "$(<"$err")" == *"+g${other_sha}"* && "$(<"$err")" == *"does not match HEAD"* && "$(<"$manifest")" == "prior-manifest" ]]; then
+		ok "#17305(iii): deploy_write_manifest refuses non-HEAD stock deb without pin and leaves prior manifest intact"
+	else
+		bad "#17305(iii): unpinned non-HEAD stock deb rc=$rc err='$(<"$err")' manifest='$(<"$manifest")'"
+	fi
+	rc=0
+	(
+		unset XPF_DEPLOY_DEB_PATH
+		XPF_DEPLOY_DEB_VERSION="$deb_ver" XPF_DEPLOY_MANIFEST="$manifest" \
+			deploy_write_manifest "$root" "$deb" "" 0
+	) >/dev/null 2>"$err" || rc=$?
+	if (( rc == 0 )); then
+		ok "#17305(iii): deploy_write_manifest allows non-HEAD stock deb when XPF_DEPLOY_DEB_VERSION is set"
+	else
+		bad "#17305(iii): pinned XPF_DEPLOY_DEB_VERSION rc=$rc err='$(<"$err")'"
+	fi
+	rm -f "$manifest"
+	rc=0
+	(
+		unset XPF_DEPLOY_DEB_VERSION
+		XPF_DEPLOY_DEB_PATH="$deb" XPF_DEPLOY_MANIFEST="$manifest" \
+			deploy_write_manifest "$root" "$deb" "" 0
+	) >/dev/null 2>"$err" || rc=$?
+	if (( rc == 0 )); then
+		ok "#17305(iii): deploy_write_manifest allows non-HEAD stock deb when XPF_DEPLOY_DEB_PATH is set"
+	else
+		bad "#17305(iii): pinned XPF_DEPLOY_DEB_PATH rc=$rc err='$(<"$err")'"
+	fi
+	rm -rf "$fixture"
+}
+
+# Acceptance cell (iv): operator bump 99.0.x deb is still reused (even beside a
+# stale higher-count stock deb) by both prepare-deb and deploy_select_deb.
+test_select_deb_17305_operator_bump_reused() {
+	setup_make_fixture
+	local stock="0.0.23485+g0ce804221fda"
+	local op_deb="$MAKE_FIXTURE_OUT/xpf_99.0.16308+601c5462a991_amd64.deb"
+	: > "$op_deb"
+	: > "$MAKE_FIXTURE_OUT/xpf_0.0.99999+gffffffffffff_amd64.deb"
+	local err got out rc=0
+	err=$(mktemp)
+	got=$(deploy_select_deb_for_checkout "$MAKE_FIXTURE_OUT" "$stock" 2>"$err") || rc=$?
+	if [[ $rc -eq 0 && "$got" == "$op_deb" && "$(<"$err")" == *"rule=reuse-operator-bump"* ]]; then
+		ok "#17305(iv): operator bump 99.0.x reused via rule=reuse-operator-bump"
+	else
+		bad "#17305(iv): selector rc=$rc got='$got' err='$(<"$err")'"
+	fi
+	out=$(_make_n prepare-deb DEB_GIT_COUNT=23485 DEB_GIT_SHA=0ce804221fda DEB_GIT_DIRTY=); rc=$?
+	got=$(XPF_STOCK_DEB_VERSION="$stock" deploy_select_deb "$MAKE_FIXTURE_OUT" 2>/dev/null) || got=""
+	if [[ $rc -eq 0 && "$out" == *'Reusing prebuilt deb'*99.0.16308* && "$out" != *"dpkg-buildpackage"* && "$got" == "$op_deb" ]]; then
+		ok "#17305(iv): prepare-deb and deploy_select_deb both reuse 99.0.x operator bump"
+	else
+		bad "#17305(iv): prepare-deb/deploy_select_deb rc=$rc got='$got' out='$out'"
+	fi
+	rm -f "$err"
+	teardown_make_fixture
+}
+
 # ── Run ───────────────────────────────────────────────────────────────
 test_deb_version_parses_filename
 test_deb_newest_picks_highest_version_not_newest_mtime
@@ -4582,6 +4768,10 @@ test_prepare_deb_reuses_prebuilt_99
 test_prepare_deb_fresh_tree_builds_stock
 test_prepare_deb_explicit_version_builds
 test_prepare_deb_older_only_rebuilds
+test_select_deb_17305_same_count_other_sha_rebuilds
+test_select_deb_17305_prepare_and_deploy_agree
+test_manifest_17305_refuses_non_head_stock_deb_without_pin
+test_select_deb_17305_operator_bump_reused
 test_make_deb_host_shim_guard_19017
 test_rolling_upgrade_candidate_is_pinned_to_built_deb
 test_rolling_upgrade_requires_pin_env

@@ -851,6 +851,23 @@ deploy_write_manifest() {
 			return 1
 		}
 	fi
+	# #17305: refuse to attest a stock-shaped deb (`0.0.<n>+g<sha>[.dirty]`)
+	# whose +g<sha> does not match HEAD unless an explicit pin
+	# (XPF_DEPLOY_DEB_VERSION or XPF_DEPLOY_DEB_PATH) is set. Without this
+	# guard, a stale stock deb reused from another commit gets attested under
+	# build_git_sha=HEAD.
+	if [[ -n "$deb" && -z "${XPF_DEPLOY_DEB_VERSION:-}" && -z "${XPF_DEPLOY_DEB_PATH:-}" ]] &&
+		deploy_deb_is_stock_shaped "$deb_version"; then
+		local deb_sha head_sha
+		deb_sha=$(deploy_deb_stock_sha "$deb_version" || true)
+		deb_sha="${deb_sha,,}"
+		head_sha="${build_git_sha%-dirty}"
+		head_sha="${head_sha,,}"
+		if [[ ! "$deb_sha" =~ ^[0-9a-f]{7,}$ || "$head_sha" != "${deb_sha}"* ]]; then
+			warn "deploy manifest: refusing stock-shaped deb $deb_name (version $deb_version): +g${deb_sha:-?} does not match HEAD ($head_sha) and neither XPF_DEPLOY_DEB_VERSION nor XPF_DEPLOY_DEB_PATH is set (#17305)"
+			return 1
+		fi
+	fi
 	version=$(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo "dev")
 	build_time=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 	command -v python3 >/dev/null 2>&1 || {
@@ -2230,7 +2247,139 @@ deploy_deb_newest() {
 	printf '%s\n' "$best"
 }
 
-# deploy_select_deb <dir> -> echo the deb to deploy in <dir>:
+# deploy_deb_is_stock_shaped <version>: rc 0 iff <version> has the stock
+# `make deb` shape `0.0.<n>+g<hex>[.dirty]` (or `0.0.<n>+gunknown[.dirty]`
+# when built without .git metadata). Operator bumps (e.g. `99.0.x+...` or
+# `1.2.3`) return 1 (#17305).
+deploy_deb_is_stock_shaped() {
+	local ver="${1:-}"
+	[[ "$ver" =~ ^0\.0\.[0-9]+\+g([0-9a-fA-F]+|unknown)(\.dirty)?$ ]]
+}
+
+# deploy_deb_stock_sha <version>: echo the `<hex>` (or `unknown`) git sha
+# token from a stock-shaped version `0.0.<n>+g<sha>[.dirty]`, or rc 1 if
+# <version> is not stock-shaped (#17305).
+deploy_deb_stock_sha() {
+	local ver="${1:-}"
+	if [[ "$ver" =~ ^0\.0\.[0-9]+\+g([0-9a-fA-F]+|unknown)(\.dirty)?$ ]]; then
+		printf '%s\n' "${BASH_REMATCH[1]}"
+		return 0
+	fi
+	return 1
+}
+
+# deploy_stock_deb_version [project_root]: compute the stock `make deb`
+# version `0.0.<count>+g<sha12>[.dirty]` for [project_root] (default: repo
+# root), matching Makefile's DEB_VERSION formula. XPF_STOCK_DEB_VERSION
+# overrides for callers (such as Makefile cluster-deploy) that already
+# resolved DEB_VERSION (#17305).
+deploy_stock_deb_version() {
+	if [[ -n "${XPF_STOCK_DEB_VERSION:-}" ]]; then
+		printf '%s\n' "$XPF_STOCK_DEB_VERSION"
+		return 0
+	fi
+	local root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+	local count sha dirty=""
+	count=$(git -C "$root" rev-list --count HEAD 2>/dev/null || echo 0)
+	sha=$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+	if [[ -f "$root/scripts/image/build_provenance.py" ]]; then
+		dirty=$(python3 "$root/scripts/image/build_provenance.py" --dirty-suffix --root "$root" 2>/dev/null || true)
+	fi
+	printf '0.0.%s+g%s%s\n' "$count" "$sha" "$dirty"
+}
+
+# deploy_select_deb_for_checkout <dir> <stock_version> -> single canonical
+# checkout-identity deb selector shared by Makefile `prepare-deb` and
+# `deploy_select_deb` (#17305):
+#   1. `reuse-exact`: an exact stock-version deb (`xpf_<stock_version>_*.deb`,
+#      preferring `_amd64.deb`) wins. Echoes its path on stdout, logs rule to
+#      stderr, returns 0.
+#   2. `reuse-operator-bump`: a higher version (`dpkg --compare-versions <cand>
+#      gt <stock>`) whose version is NOT stock-shaped (`0.0.<n>+g<hex>[.dirty]`,
+#      i.e. an operator bump such as `99.0.x`) wins (highest by dpkg ordering,
+#      ties broken by newest mtime). Echoes its path on stdout, logs rule to
+#      stderr, returns 0.
+#   3. `rebuild`: otherwise (dir missing/empty, only stale stock-shaped debs
+#      from other commits — same count or higher/lower count — or only older
+#      non-stock debs). Logs rule to stderr, echoes nothing on stdout, returns 1.
+# Returns 2 on invalid arguments or unresolved host dpkg (#19014).
+deploy_select_deb_for_checkout() {
+	local dir="${1:-}" stock="${2:-}"
+	if [[ -z "$dir" || -z "$stock" ]]; then
+		printf 'deploy_select_deb_for_checkout: dir and stock_version are required\n' >&2
+		return 2
+	fi
+	if [[ ! -d "$dir" ]]; then
+		printf 'deploy_select_deb_for_checkout: rule=rebuild stock=%s dir=%s (directory absent)\n' "$stock" "$dir" >&2
+		return 1
+	fi
+	local deb ver exact="" best_bump="" best_bump_ver=""
+	local stale_stock=0 older_non_stock=0 cmp_rc=0
+
+	# Pass 1: exact stock-version match (no dpkg invocation required).
+	for deb in "$dir"/xpf_*.deb; do
+		[[ -f "$deb" ]] || continue
+		ver=$(deploy_deb_filename_version "$deb") || continue
+		if [[ "$ver" == "$stock" ]]; then
+			if [[ -z "$exact" ]] ||
+				[[ "$deb" == *_amd64.deb && "$exact" != *_amd64.deb ]] ||
+				[[ "$exact" != *_amd64.deb && "$deb" -nt "$exact" ]]; then
+				exact="$deb"
+			fi
+		fi
+	done
+	if [[ -n "$exact" ]]; then
+		printf 'deploy_select_deb_for_checkout: rule=reuse-exact deb=%s stock=%s\n' "$exact" "$stock" >&2
+		printf '%s\n' "$exact"
+		return 0
+	fi
+
+	# Pass 2: higher non-stock-shaped operator bump (e.g. 99.0.x).
+	for deb in "$dir"/xpf_*.deb; do
+		[[ -f "$deb" ]] || continue
+		ver=$(deploy_deb_filename_version "$deb") || continue
+		if deploy_deb_is_stock_shaped "$ver"; then
+			stale_stock=$((stale_stock + 1))
+			continue
+		fi
+		cmp_rc=0
+		deploy_dpkg_compare "$ver" gt "$stock" || cmp_rc=$?
+		if (( cmp_rc == 2 )); then
+			printf 'deploy_select_deb_for_checkout: could not compare %s with stock %s: the host dpkg comparison could not be performed (#19014)\n' "$ver" "$stock" >&2
+			return 2
+		fi
+		if (( cmp_rc != 0 )); then
+			older_non_stock=$((older_non_stock + 1))
+			continue
+		fi
+		if [[ -z "$best_bump" ]]; then
+			best_bump="$deb"
+			best_bump_ver="$ver"
+		else
+			cmp_rc=0
+			deploy_dpkg_compare "$ver" gt "$best_bump_ver" || cmp_rc=$?
+			if (( cmp_rc == 2 )); then
+				printf 'deploy_select_deb_for_checkout: could not compare %s with %s: the host dpkg comparison could not be performed (#19014)\n' "$ver" "$best_bump_ver" >&2
+				return 2
+			elif (( cmp_rc == 0 )); then
+				best_bump="$deb"
+				best_bump_ver="$ver"
+			elif [[ "$ver" == "$best_bump_ver" && "$deb" -nt "$best_bump" ]]; then
+				best_bump="$deb"
+			fi
+		fi
+	done
+	if [[ -n "$best_bump" ]]; then
+		printf 'deploy_select_deb_for_checkout: rule=reuse-operator-bump deb=%s version=%s stock=%s\n' "$best_bump" "$best_bump_ver" "$stock" >&2
+		printf '%s\n' "$best_bump"
+		return 0
+	fi
+	printf 'deploy_select_deb_for_checkout: rule=rebuild stock=%s dir=%s (stale_stock=%d older_non_stock=%d)\n' \
+		"$stock" "$dir" "$stale_stock" "$older_non_stock" >&2
+	return 1
+}
+
+# deploy_select_deb <dir> [stock_version] -> echo the deb to deploy in <dir>:
 #   1. XPF_DEPLOY_DEB_PATH: that exact file (absolute, or relative to
 #      <dir>), die if missing/unparseable. An explicit PATH is the most
 #      specific pin and WINS over XPF_DEPLOY_DEB_VERSION when both are
@@ -2240,11 +2389,14 @@ deploy_deb_newest() {
 #      when DEB_VERSION was explicit): the xpf_<version>_*.deb in <dir>,
 #      die if absent — an explicitly built deb must deploy even if a
 #      higher stale deb sits beside it.
-#   3. Otherwise the highest Debian version present (deploy_deb_newest).
+#   3. Otherwise delegate to the single canonical checkout selector
+#      deploy_select_deb_for_checkout <dir> <stock_version> (#17305), using
+#      the same rule as Makefile `prepare-deb`: exact stock version wins,
+#      else a higher non-stock operator bump, else fail closed (rebuild).
 # Used by every deploy/attestation site so they can never disagree about
-# which artifact shipped (#16308).
+# which artifact shipped (#16308, #17305).
 deploy_select_deb() {
-	local dir="$1" pin="${XPF_DEPLOY_DEB_PATH:-}" want="${XPF_DEPLOY_DEB_VERSION:-}" cand
+	local dir="$1" stock="${2:-}" pin="${XPF_DEPLOY_DEB_PATH:-}" want="${XPF_DEPLOY_DEB_VERSION:-}" cand
 	if [[ -n "$pin" ]]; then
 		cand="$pin"
 		[[ "$cand" = /* ]] || cand="$dir/$cand"
@@ -2264,7 +2416,10 @@ deploy_select_deb() {
 		done
 		die "XPF_DEPLOY_DEB_VERSION=$want: no xpf_${want}_*.deb in $dir (was 'make deb DEB_VERSION=$want' run?)"
 	fi
-	deploy_deb_newest "$dir"
+	if [[ -z "$stock" ]]; then
+		stock=$(deploy_stock_deb_version "${PROJECT_ROOT:-}")
+	fi
+	deploy_select_deb_for_checkout "$dir" "$stock"
 }
 
 # ── Lab cluster control-channel key (#18724) ─────────────────────────────

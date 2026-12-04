@@ -2331,7 +2331,7 @@ CLUSTER_GATE ?= test-connectivity
 XPF_RSS_PIN ?= 1
 cluster-deploy-and-gate: $(CLUSTER_DEPLOY_PREREQS) $(CLUSTER_DEPLOY_ORDER_ONLY)
 	./test/incus/with-cluster.sh "cluster deploy + $(CLUSTER_GATE)" -- \
-		env XPF_RSS_PIN="$(XPF_RSS_PIN)" bash -c 'source ./test/incus/deploy-lib.sh; deploy_gate_wave "$$PWD" "$$1" "$(MAKE)" env BPFRX_CLUSTER_ENV="$(CLUSTER_ENV)" $(if $(filter 1,$(XPF_DEPLOY_FAST)),,XPF_CLUSTER_SKIP_BUILD=1) $(if $(DEB_VERSION_EXPLICIT),XPF_DEPLOY_DEB_VERSION="$(DEB_VERSION)",) ./test/incus/cluster-setup.sh deploy "$(NODE)"' -- "$(CLUSTER_GATE)"
+		env XPF_RSS_PIN="$(XPF_RSS_PIN)" bash -c 'source ./test/incus/deploy-lib.sh; deploy_gate_wave "$$PWD" "$$1" "$(MAKE)" env BPFRX_CLUSTER_ENV="$(CLUSTER_ENV)" $(if $(filter 1,$(XPF_DEPLOY_FAST)),,XPF_CLUSTER_SKIP_BUILD=1 $(if $(DEB_VERSION_EXPLICIT),XPF_DEPLOY_DEB_VERSION="$(DEB_VERSION)",XPF_STOCK_DEB_VERSION="$(DEB_VERSION)")) ./test/incus/cluster-setup.sh deploy "$(NODE)"' -- "$(CLUSTER_GATE)"
 
 cluster-deploy: $(CLUSTER_DEPLOY_PREREQS) $(CLUSTER_DEPLOY_ORDER_ONLY)
 # prepare-deb already built (or reused) the deb, so the deb branch skips
@@ -2339,11 +2339,13 @@ cluster-deploy: $(CLUSTER_DEPLOY_PREREQS) $(CLUSTER_DEPLOY_ORDER_ONLY)
 # it also builds the userspace-dp helper, which the prereq deliberately
 # omits (cargo may be absent; the script degrades gracefully, make would not).
 # An explicit DEB_VERSION is threaded as XPF_DEPLOY_DEB_VERSION so the
-# script deploys exactly the just-built deb, not a higher stale one.
+# script deploys exactly the just-built deb, not a higher stale one; stock
+# deploys thread XPF_STOCK_DEB_VERSION so deploy_select_deb evaluates the
+# exact same stock version prepare-deb evaluated (#17305).
 ifeq ($(XPF_DEPLOY_FAST),1)
 	$(CLUSTER_SETUP) deploy $(NODE)
 else
-	XPF_CLUSTER_SKIP_BUILD=1 $(if $(DEB_VERSION_EXPLICIT),XPF_DEPLOY_DEB_VERSION="$(DEB_VERSION)" ,)$(CLUSTER_SETUP) deploy $(NODE)
+	XPF_CLUSTER_SKIP_BUILD=1 $(if $(DEB_VERSION_EXPLICIT),XPF_DEPLOY_DEB_VERSION="$(DEB_VERSION)",XPF_STOCK_DEB_VERSION="$(DEB_VERSION)") $(CLUSTER_SETUP) deploy $(NODE)
 endif
 cluster-destroy:
 	$(CLUSTER_SETUP) destroy
@@ -2392,7 +2394,7 @@ loss-cluster-deploy: $(CLUSTER_DEPLOY_PREREQS) $(CLUSTER_DEPLOY_ORDER_ONLY)
 ifeq ($(XPF_DEPLOY_FAST),1)
 	$(LOSS_CLUSTER_SETUP) deploy $(NODE)
 else
-	XPF_CLUSTER_SKIP_BUILD=1 $(if $(DEB_VERSION_EXPLICIT),XPF_DEPLOY_DEB_VERSION="$(DEB_VERSION)" ,)$(LOSS_CLUSTER_SETUP) deploy $(NODE)
+	XPF_CLUSTER_SKIP_BUILD=1 $(if $(DEB_VERSION_EXPLICIT),XPF_DEPLOY_DEB_VERSION="$(DEB_VERSION)",XPF_STOCK_DEB_VERSION="$(DEB_VERSION)") $(LOSS_CLUSTER_SETUP) deploy $(NODE)
 endif
 loss-cluster-destroy:
 	$(LOSS_CLUSTER_SETUP) destroy
@@ -2460,32 +2462,27 @@ DEB_VERSION ?= 0.0.$(DEB_GIT_COUNT)+g$(DEB_GIT_SHA)$(DEB_GIT_DIRTY)
 # stray file under `dist/`, so debs stage in the `dist-deb/` sibling instead.
 DEB_OUT ?= $(CURDIR)/dist-deb
 
-# #16308: cluster-deploy must respect a prebuilt deb instead of silently
-# rebuilding a stock one. prepare-deb RESOLVES the deb to deploy:
+# #16308/#17305: cluster-deploy must respect a prebuilt operator bump without
+# silently reusing a stale stock deb from another commit. prepare-deb
+# delegates to the single canonical checkout selector in deploy-lib.sh
+# (`deploy_select_deb_for_checkout <dir> <stock_version>`), used identically
+# by `deploy_select_deb` in cluster-setup.sh:
 #   1. An explicit DEB_VERSION (command line or environment, detected via
 #      $(origin) at parse time into DEB_VERSION_EXPLICIT) always builds
 #      that deb via the `deb` recipe (dirty-suffix hygiene lives there) —
 #      the explicit-bump path is unchanged.
-#   2. Else, if dist-deb/ already holds an xpf_*.deb whose filename version
-#      is >= the stock version `make deb` would produce, it is REUSED
-#      (no rebuild) and its path is announced.
-#   3. Else (fresh tree, or only older debs present) build stock via `deb`.
-# cluster-setup.sh then selects the SAME artifact by version via
-# deploy_select_deb / deploy_deb_newest (deploy-lib.sh), never mtime, so
-# a surviving prebuilt 99.0.x still wins over a just-built stock deb.
-# Parse-time only: the candidate is expanded directly against the
-# filesystem (no $(shell), no recipe eval); $(sort) order is filename
-# version order for the xpf_<ver>_<arch>.deb shape in our version space.
+#   2. Else `deploy_select_deb_for_checkout` runs against $(DEB_OUT) and
+#      stock $(DEB_VERSION):
+#        - `reuse-exact`: exact stock-version deb present -> reuse (no rebuild).
+#        - `reuse-operator-bump`: higher non-stock-shaped deb (e.g. 99.0.x)
+#          present -> reuse (no rebuild).
+#        - `rebuild`: fresh tree, older debs, or stale stock-shaped debs from
+#          another commit (same count or different count) -> rebuild via `deb`.
+#        - rc != 0,1: host dpkg comparison failed (#19014) -> FATAL.
 ifeq ($(origin DEB_VERSION),file)
 DEB_VERSION_EXPLICIT :=
 else
 DEB_VERSION_EXPLICIT := 1
-endif
-XPF_DEB_CANDIDATES := $(wildcard $(DEB_OUT)/xpf_*.deb)
-ifeq ($(XPF_DEB_CANDIDATES),)
-XPF_DEB_REUSE :=
-else
-XPF_DEB_REUSE := $(lastword $(sort $(XPF_DEB_CANDIDATES)))
 endif
 .PHONY: prepare-deb
 prepare-deb:
@@ -2493,20 +2490,19 @@ ifeq ($(XPF_DEPLOY_FAST),1)
 	@true
 else ifneq ($(DEB_VERSION_EXPLICIT),)
 	$(MAKE) --no-print-directory deb
-else ifneq ($(XPF_DEB_REUSE),)
-	@reuse="$(XPF_DEB_REUSE)"; stock="$(DEB_VERSION)"; \
-	  pver=$$(basename "$$reuse" | sed -E 's/^xpf_([^_]+)_.*/\1/'); \
-	  deploy_dpkg_compare() { bash -c 'source ./test/incus/deploy-lib.sh; deploy_dpkg_compare "$$1" "$$2" "$$3"' _ "$$@"; }; \
-	  if deploy_dpkg_compare "$$pver" ge "$$stock"; then \
-	    echo "==> Reusing prebuilt deb: $$reuse (version $$pver >= stock $$stock) — no rebuild (#16308)"; \
-	  elif [ "$$?" -eq 2 ]; then \
-	    echo "FATAL: cannot compare prebuilt deb version $$pver with stock $$stock (host dpkg unresolved, #19014)" >&2; exit 1; \
-	  else \
-	    echo "==> Prebuilt deb $$reuse (version $$pver) is older than stock $$stock; rebuilding" >&2; \
-	    $(MAKE) --no-print-directory deb; \
-	  fi
 else
-	$(MAKE) --no-print-directory deb
+	@stock="$(DEB_VERSION)"; out_dir="$(DEB_OUT)"; \
+	  rc=0; \
+	  selected=$$(bash -c 'source ./test/incus/deploy-lib.sh; deploy_select_deb_for_checkout "$$1" "$$2"' _ "$$out_dir" "$$stock") || rc=$$?; \
+	  if [ "$$rc" -eq 0 ] && [ -n "$$selected" ]; then \
+	    echo "==> Reusing prebuilt deb: $$selected (stock $$stock) — no rebuild (#16308/#17305)"; \
+	  elif [ "$$rc" -eq 1 ]; then \
+	    echo "==> No reusable deb for stock $$stock in $$out_dir (rule=rebuild); rebuilding" >&2; \
+	    $(MAKE) --no-print-directory deb; \
+	  else \
+	    echo "FATAL: deb selection failed for stock $$stock in $$out_dir (rc=$$rc, #19014/#17305)" >&2; \
+	    exit 1; \
+	  fi
 endif
 
 .PHONY: deb-changelog-check
