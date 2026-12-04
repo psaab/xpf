@@ -172,7 +172,7 @@ func typedLeafErrorf(path []string, format string, args ...interface{}) error {
 	// string arg is an operand of this leaf and is replaced. The
 	// belt exit scrub cannot see short/vocabulary tokens (`abc`,
 	// `password`) — construction is the only sound layer for them.
-	if len(path) > 0 && isSecretLeaf(strings.Join(redactSecretPath(path), " "), path[len(path)-1:]) {
+	if len(path) > 0 && isSecretLeafTokens(path[:len(path)-1], path[len(path)-1:]) {
 		// Copy before mutating (GLM residual): never corrupt a
 		// caller's spread slice. redactedPathArg args pass through.
 		cp := make([]interface{}, len(args))
@@ -201,17 +201,17 @@ func typedLeafErrorf(path []string, format string, args ...interface{}) error {
 // `system root-authentication`) straight back into a commit error an operator
 // sees, logs, and pastes into a bug report.
 //
-// The project had already decided this leaf is a secret — it is in
-// `secretLeafKeywords` (secret.go) — and the redaction machinery is live: the
+// The project had already decided this leaf is a secret — it is classified by
+// `secretIndices` (secret_classify.go) — and the redaction machinery is live: the
 // same value under `security ike policy pre-shared-key` renders `<redacted>`.
 // This was one path not consulting a registry the project maintains and other
-// paths honour, which is why keying on the REGISTRY rather than on a list of
-// leaves is the fix: the next typed secret leaf is covered by construction.
+// paths honour, which is why keying on the single classifier rather than on a
+// list of leaves is the fix: the next typed secret leaf is covered by construction.
 //
-// `isSecretLeaf` rather than `IsSecretLeafKeyword` because dual-use keywords
-// are resolved by their root — `community` is a credential under `snmp` and a
-// BGP route-target name under `policy-options`, and #4097 exists to show the
-// operator WHICH community member was bad. Blanket keyword-keying broke that
+// `isSecretLeafTokens` rather than `IsSecretLeafKeyword` because context-gated
+// keywords are resolved by their path — `community` is a credential under `snmp`
+// and a BGP route-target name under `policy-options`, and #4097 exists to show
+// the operator WHICH community member was bad. Blanket keyword-keying broke that
 // diagnostic once already.
 //
 // The validator's own message is redacted too when it contains the token:
@@ -504,7 +504,7 @@ func scrubSecretValuesText(values []string, text string) string {
 func typedLeafInvalidErrorf(path []string, tok string, err error) error {
 	joined := strings.Join(redactSecretPath(path), " ")
 	fullPath := append(append([]string(nil), path...), tok)
-	if len(path) > 0 && isSecretLeaf(joined, path[len(path)-1:]) {
+	if len(path) > 0 && isSecretLeafTokens(path[:len(path)-1], path[len(path)-1:]) {
 		// Fold 6: keep only the validator reason's FIXED PREFIX —
 		// the text before its first operand-bearing word — rather
 		// than substring-masking with the raw token. Masking rewrote

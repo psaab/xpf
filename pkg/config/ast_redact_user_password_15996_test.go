@@ -425,16 +425,16 @@ func TestGroupedADUserPasswordRedacted15996(t *testing.T) {
 }
 
 // TestADUserPasswordNotInSchemaPinnedSet15996 pins the filing constraint:
-// user-password is unmodelled, so it MUST NOT enter the schema-pinned
-// secretLeafKeywords set (TestSecretLeafKeywordsExistInSchema would fail);
-// AST-side secretIndices is its only home. Control-char diagnostics still
-// resolve it via secretIndices (secretValueIndicesFlat union).
+// user-password is structurally gated (also a legal login username), so it
+// MUST NOT enter the distinctive keyword table; secretIndices' structural gate
+// is its only home. Control-char and schema diagnostics resolve through
+// secretIndices and pick it up there.
 func TestADUserPasswordNotInSchemaPinnedSet15996(t *testing.T) {
-	if secretLeafKeywords["user-password"] {
-		t.Fatal("user-password must not be added to schema-pinned secretLeafKeywords (#15996)")
+	if distinctiveSecretKeywords["user-password"] {
+		t.Fatal("user-password must not be added to distinctiveSecretKeywords (#15996)")
 	}
 	if IsSecretLeafKeyword("user-password") {
-		t.Fatal("IsSecretLeafKeyword must stay false for unmodelled user-password")
+		t.Fatal("IsSecretLeafKeyword must stay false for context-gated user-password")
 	}
 	fp := []string{"services", "user-identification", "active-directory-access", "user-password", "LEAK-AD-USER-PASSWORD-15996"}
 	if !isSecretValueIndex(fp, 4) {

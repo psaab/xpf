@@ -87,9 +87,9 @@ func TestTrapGroupSchemaPinnedRegistry16728(t *testing.T) {
 	if isSecretValueIndex([]string{"policy-options", "trap-group", "g1"}, 2) {
 		t.Error("isSecretValueIndex(policy-options trap-group g1) = true, want false")
 	}
-	// Both secret resolutions agree on the new entry (union coverage).
-	for kw := range secretLeafKeywordsByRoot {
-		_ = kw
+	// Canonical context-gated table includes trap-group (#16728/#17274).
+	if !contextGatedSecretKeywords["trap-group"] {
+		t.Error("trap-group missing from contextGatedSecretKeywords")
 	}
 	if !isSecretLeaf("snmp", []string{"community", "x"}) {
 		t.Error("community control regressed: isSecretLeaf(snmp, community) = false")

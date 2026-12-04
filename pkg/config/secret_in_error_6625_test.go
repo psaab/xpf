@@ -113,21 +113,26 @@ func TestNonSecretValueStillRenderedInControlCharError6625(t *testing.T) {
 	}
 }
 
-// TestSecretLeafKeywordsExistInSchema pins the set against the grammar: every
-// keyword must be a real schema leaf, so the set cannot accumulate entries for
-// statements that no longer exist and quietly look bigger than it is.
+// TestSecretLeafKeywordsExistInSchema pins the modeled subset of the canonical
+// distinctive secret keyword table against setSchema: every modeled entry must
+// be a real schema leaf (no dead entries), and every entry flagged unmodelled
+// must still be absent from setSchema (so newly modeled leaves clear the flag).
 //
-// FAIL-ON-REVERT: add a keyword to secretLeafKeywords that appears nowhere in
-// the schema.
+// FAIL-ON-REVERT: add a modeled keyword to distinctiveSecretKeywordTable that
+// appears nowhere in the schema.
 func TestSecretLeafKeywordsExistInSchema(t *testing.T) {
-	if len(secretLeafKeywords) == 0 {
-		t.Fatal("secretLeafKeywords is EMPTY — every credential value would be rendered, and " +
+	if len(distinctiveSecretKeywordTable) == 0 {
+		t.Fatal("distinctiveSecretKeywordTable is EMPTY — every credential value would be rendered, and " +
 			"the redaction tests would pass vacuously against an empty set")
 	}
-	for kw := range secretLeafKeywords {
-		if !schemaHasLeafKeyword(t, kw) {
-			t.Errorf("#6625: secretLeafKeywords contains %q, which is not a leaf keyword anywhere "+
-				"in setSchema — a dead entry makes the set look broader than it is", kw)
+	for _, entry := range distinctiveSecretKeywordTable {
+		inSchema := schemaHasLeafKeyword(t, entry.keyword)
+		if !entry.unmodelled && !inSchema {
+			t.Errorf("#6625/#17274: distinctiveSecretKeywordTable contains modeled %q, which is not a leaf keyword anywhere "+
+				"in setSchema — a dead entry makes the set look broader than it is", entry.keyword)
+		}
+		if entry.unmodelled && inSchema {
+			t.Errorf("#17274: distinctiveSecretKeywordTable marks %q unmodelled, but it now exists in setSchema — clear the unmodelled flag", entry.keyword)
 		}
 	}
 }
@@ -157,9 +162,9 @@ func TestSecretLeafKeywordsCoverKnownCredentials(t *testing.T) {
 		"tsig-secret",
 		"api-key",
 	} {
-		if !secretLeafKeywords[kw] {
-			t.Errorf("#6625: %q is a credential leaf (the compiler wraps it in Secret) but is "+
-				"NOT in secretLeafKeywords, so a control character in it publishes the "+
+		if !IsSecretLeafKeyword(kw) {
+			t.Errorf("#6625: %q is a credential leaf (the compiler wraps it in Secret) but "+
+				"IsSecretLeafKeyword returns false, so a control character in it could publish the "+
 				"credential to commit output, the daemon log and the audit journal", kw)
 		}
 	}

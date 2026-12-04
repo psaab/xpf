@@ -5,9 +5,9 @@ import "strings"
 // #14412 (DR13-H5): credential tokens carried in a packed tail that no
 // reader consumes.
 //
-// A credential keyword is drawn from the existing secret resolutions —
-// secretLeafKeywords (secret.go) plus the distinctive keywords
-// secretIndices (ast_redact.go) knows — never a new list. Generic dual-use
+// A credential keyword is drawn from the canonical secret classifier in
+// secret_classify.go (distinctiveSecretKeywordTable / secretIndices) —
+// never a new list. Generic dual-use
 // keywords (`key`, `password`, `secret`, `community`) are deliberately
 // excluded: they need ancestor context to mean "credential" (see
 // secretIndices), and gating on them here would false-reject ordinary

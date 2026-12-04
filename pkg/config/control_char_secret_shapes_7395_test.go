@@ -176,40 +176,139 @@ func TestPolicyOptionsCommunityStaysLegible_7395(t *testing.T) {
 	}
 }
 
-// TestBothSecretResolutionsAgree_7395 binds the tree's TWO secret-leaf lists
-// together.
+// TestAllSecretConsumersAgree_7395 verifies that every consumer of the single
+// canonical secret classifier in secret_classify.go agrees on every distinctive
+// keyword and context-gated secret path (#7395, #17274):
+//   - isSecretLeaf / isSecretLeafTokens + fold-6 (typedLeafErrorf, typedLeafInvalidErrorf)
+//   - scrubSecretTokens
+//   - RedactedClone
+//   - validateNodesControlChars / SanitizeTreeControlChars / secretValueIndicesFlat
 //
-// #6625 added secretLeafKeywords (secret.go) beside the secretIndices
-// resolution the raw-AST display paths already used (ast_redact.go). Two lists
-// answering one question is how the next credential keyword gets added to one
-// and not the other — and the drift is silent in the direction that matters: a
-// leaf redacted in `show configuration` but echoed by a commit error.
-//
-// The validators now take their UNION, so neither list alone can under-redact.
-// This asserts the union actually covers each list, which is what makes that
-// claim true rather than aspirational.
-func TestBothSecretResolutionsAgree_7395(t *testing.T) {
-	for kw := range secretLeafKeywords {
-		fp := []string{"chassis", "cluster", kw, sentinel7395}
-		if !isSecretValueIndex(fp, 3) {
-			t.Errorf("secretLeafKeywords lists %q but the validators' resolution does not "+
-				"mark its value secret — a credential the commit error would publish", kw)
-		}
+// Each consumer is also verified against a non-secret control so blanket
+// masking cannot pass this test vacuously.
+func TestAllSecretConsumersAgree_7395(t *testing.T) {
+	if len(distinctiveSecretKeywordTable) == 0 {
+		t.Fatal("distinctiveSecretKeywordTable is empty")
 	}
-	// And the reverse: everything secretIndices knows must be covered too.
-	for _, tc := range []struct {
-		fp  []string
-		idx int
-	}{
-		{[]string{"system", "snmp", "community", sentinel7395}, 3},
-		{[]string{"protocols", "ospf", "area", "0", "interface", "ge-0/0/0",
-			"authentication", "md5", "1", "key", sentinel7395}, 10},
-		{[]string{"system", "services", "dynamic-dns", "provider", "p1",
-			"aws-secret-key", sentinel7395}, 6},
-	} {
-		if !isSecretValueIndex(tc.fp, tc.idx) {
-			t.Errorf("secretIndices marks %v[%d] secret but the validators' resolution does not",
-				tc.fp, tc.idx)
-		}
+	type secretCase struct {
+		name   string
+		prefix []string
+		kw     string
 	}
+	var cases []secretCase
+	for _, entry := range distinctiveSecretKeywordTable {
+		cases = append(cases, secretCase{
+			name:   "distinctive/" + entry.keyword,
+			prefix: []string{"chassis", "cluster"},
+			kw:     entry.keyword,
+		})
+	}
+	cases = append(cases,
+		secretCase{
+			name:   "gated/snmp-community",
+			prefix: []string{"snmp"},
+			kw:     "community",
+		},
+		secretCase{
+			name:   "gated/snmp-trap-group",
+			prefix: []string{"snmp"},
+			kw:     "trap-group",
+		},
+		secretCase{
+			name:   "gated/ospf-md5-key",
+			prefix: []string{"protocols", "ospf", "area", "0", "interface", "ge-0/0/0", "authentication", "md5", "1"},
+			kw:     "key",
+		},
+		secretCase{
+			name:   "gated/api-auth-secret",
+			prefix: []string{"system", "services", "web-management", "api-auth", "key", "automation"},
+			kw:     "secret",
+		},
+		secretCase{
+			name:   "gated/ad-user-password",
+			prefix: []string{"services", "user-identification", "active-directory-access"},
+			kw:     "user-password",
+		},
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			leafPath := append(append([]string(nil), tc.prefix...), tc.kw)
+			fullPath := append(append([]string(nil), leafPath...), sentinel7395)
+
+			// 1. isSecretLeaf + isSecretLeafTokens + fold-6 typed-leaf error construction.
+			if !isSecretLeaf(strings.Join(tc.prefix, " "), []string{tc.kw}) {
+				t.Errorf("isSecretLeaf(%q, [%q]) = false, want true", strings.Join(tc.prefix, " "), tc.kw)
+			}
+			if !isSecretLeafTokens(tc.prefix, []string{tc.kw}) {
+				t.Errorf("isSecretLeafTokens(%v, [%q]) = false, want true", tc.prefix, tc.kw)
+			}
+			if err := typedLeafErrorf(leafPath, "unknown modifier %q", "abc"); strings.Contains(err.Error(), `"abc"`) || !strings.Contains(err.Error(), SecretRedacted) {
+				t.Errorf("fold-6 typedLeafErrorf did not redact short operand for %v: %v", leafPath, err)
+			}
+			if err := typedLeafInvalidErrorf(leafPath, sentinel7395, nil); strings.Contains(err.Error(), sentinel7395) || !strings.Contains(err.Error(), SecretRedacted) {
+				t.Errorf("fold-6 typedLeafInvalidErrorf leaked value for %v: %v", leafPath, err)
+			}
+
+			// 2. scrubSecretTokens.
+			scrubbed := scrubSecretTokens(fullPath, "bad value "+sentinel7395)
+			if strings.Contains(scrubbed, sentinel7395) || !strings.Contains(scrubbed, SecretRedacted) {
+				t.Errorf("scrubSecretTokens leaked value for %v: %q", fullPath, scrubbed)
+			}
+
+			// 3. RedactedClone.
+			tree := &ConfigTree{Children: flatLeaf7395(tc.prefix, tc.kw, sentinel7395)}
+			red := tree.RedactedClone()
+			for name, rendered := range map[string]string{
+				"Format":    red.Format(),
+				"FormatSet": red.FormatSet(),
+			} {
+				if strings.Contains(rendered, sentinel7395) {
+					t.Errorf("RedactedClone().%s leaked value for %v:\n%s", name, fullPath, rendered)
+				}
+				if !strings.Contains(rendered, SecretDataPlaceholder) {
+					t.Errorf("RedactedClone().%s missing placeholder for %v:\n%s", name, fullPath, rendered)
+				}
+			}
+
+			// 4. validateNodesControlChars / secretValueIndicesFlat.
+			if !isSecretValueIndex(fullPath, len(fullPath)-1) {
+				t.Errorf("secretValueIndicesFlat did not mark %v[%d] secret", fullPath, len(fullPath)-1)
+			}
+			if err := validateNodesControlChars(flatLeaf7395(tc.prefix, tc.kw, "\t"+sentinel7395), ""); err == nil || strings.Contains(err.Error(), sentinel7395) {
+				t.Errorf("validateNodesControlChars failed to reject+mask %v: %v", fullPath, err)
+			}
+		})
+	}
+
+	// Non-secret control across all four consumers (proves no blanket redaction).
+	t.Run("non-secret-control", func(t *testing.T) {
+		const plain = "PLAIN-CONTROL-7395"
+		prefix := []string{"system"}
+		kw := "host-name"
+		leafPath := []string{"system", "host-name"}
+		fullPath := []string{"system", "host-name", plain}
+
+		if isSecretLeaf("system", []string{kw}) {
+			t.Errorf("isSecretLeaf wrongly marked system host-name secret")
+		}
+		if err := typedLeafErrorf(leafPath, "unknown modifier %q", "abc"); !strings.Contains(err.Error(), `"abc"`) {
+			t.Errorf("typedLeafErrorf over-redacted non-secret leaf: %v", err)
+		}
+		if err := typedLeafInvalidErrorf(leafPath, plain, nil); !strings.Contains(err.Error(), plain) {
+			t.Errorf("typedLeafInvalidErrorf over-redacted non-secret leaf: %v", err)
+		}
+		if got := scrubSecretTokens(fullPath, "bad value "+plain); !strings.Contains(got, plain) {
+			t.Errorf("scrubSecretTokens over-redacted non-secret leaf: %q", got)
+		}
+		if out := (&ConfigTree{Children: flatLeaf7395(prefix, kw, plain)}).RedactedClone().FormatSet(); !strings.Contains(out, plain) {
+			t.Errorf("RedactedClone over-redacted non-secret leaf: %s", out)
+		}
+		if isSecretValueIndex(fullPath, 2) {
+			t.Errorf("secretValueIndicesFlat wrongly marked non-secret leaf")
+		}
+		if err := validateNodesControlChars(flatLeaf7395(prefix, kw, "\t"+plain), ""); err == nil || !strings.Contains(err.Error(), strconv.Quote("\t"+plain)) {
+			t.Errorf("validateNodesControlChars over-redacted non-secret leaf: %v", err)
+		}
+	})
 }

@@ -507,10 +507,7 @@ func beltSecretValues(values []string) []string {
 // typedLeafInvalidErrorf's reason, is fully masked on its secret
 // branch before the belt ever sees it.
 func isPublicVocabulary(s string) bool {
-	if secretLeafKeywords[s] {
-		return true
-	}
-	if _, ok := secretLeafKeywordsByRoot[s]; ok {
+	if isClassifiedSecretKeyword(s) {
 		return true
 	}
 	return schemaGrammarKeywords[s]

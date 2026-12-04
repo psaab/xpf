@@ -213,8 +213,8 @@ func renderNodePathFlat(fp []string) string {
 // displayBase carries the already-redacted ancestor tokens (len == len(base))
 // so descendants can never re-render an unredacted ancestor embedded command.
 //
-// It reuses the existing #17270/#18997 classifiers directly —
-// secretValueIndicesFlat (secretIndices ∪ secretLeafKeywords),
+// It reuses the existing #17270/#18997/#17274 classifiers directly —
+// secretValueIndicesFlat (backed by secretIndices in secret_classify.go),
 // urlLeafIndices + RedactURL, and the embedded change-configuration commands
 // sites discovered by forEachEmbeddedPayload + redactEmbeddedCommand /
 // embeddedJudgedTokens16726 — rather than maintaining a parallel classifier.
@@ -369,21 +369,8 @@ func redactEmbeddedTokenForControlChar(tok string) (display string, sensitive bo
 }
 
 // secretValueIndicesFlat returns the positions of the flattened key path that
-// hold a secret VALUE, as the UNION of the tree's two secret-leaf resolutions.
-//
-// There are two because #6625 added one (secretLeafKeywords / isSecretLeaf, in
-// secret.go) beside the one the raw-AST display paths already used
-// (secretIndices, in ast_redact.go), and they do not agree: `password` is
-// unconditional in the first and gated to `api-auth`/`dynamic-dns` in the
-// second, while the second additionally knows authentication-password,
-// privacy-password, simple-password, api-token, aws-secret-key,
-// `community` under snmp and `key` under `authentication md5`.
-//
-// Taking the union rather than picking one is deliberate. Each list is a claim
-// that something IS a credential; disagreement means one of them has a leaf the
-// other has not learned about yet, and in a redactor the safe resolution of
-// "one says secret" is secret. The cost of over-redacting is a lost diagnostic;
-// the cost of under-redacting is a published credential.
+// hold a secret VALUE, resolved directly from secretIndices (secret_classify.go),
+// the single canonical secret-leaf classifier (#17274).
 //
 // It is evaluated over the FLATTENED path, which is what makes it independent
 // of AST shape: `authentication-key <PSK>` arrives either as ONE node whose Keys
@@ -392,63 +379,46 @@ func redactEmbeddedTokenForControlChar(tok string) (display string, sensitive bo
 // first and the VALUE in the second — which is why #6625's fix covered only the
 // flat shape (#7395).
 //
-// Both root-gated cases survive the union intact: a policy-options `community`
-// is a BGP route-target name and stays legible in BOTH resolutions, so #4097's
-// diagnostic is not broken.
+// Context-gated cases remain exact: a policy-options `community` is a BGP
+// route-target name and stays legible, so #4097's diagnostic is not broken.
 func secretValueIndicesFlat(fp []string) map[int]bool {
 	out := map[int]bool{}
 	for _, i := range secretIndices(fp) {
 		out[i] = true
 	}
-	for i, k := range fp {
-		if !IsSecretLeafKeyword(k) {
-			continue
-		}
-		// Every token after the keyword is its value (covers a multi-token or
-		// bracketed-list value), matching redactSecretKeys' keys[1:] rule.
-		for j := i + 1; j < len(fp); j++ {
-			out[j] = true
-		}
-	}
 	return out
 }
 
 // IsSecretValueInPath16794 reports whether the flattened config path fp
-// carries a secret value at any position, resolved by the union of the
-// tree's two secret resolutions (secretIndices and secretLeafKeywords —
-// secretValueIndicesFlat). It is the exported form of that union for
-// callers outside package config that judge a flat token path rather
+// carries a secret value at any position, resolved by secretIndices
+// (secret_classify.go, via secretValueIndicesFlat). It is the exported form
+// for callers outside package config that judge a flat token path rather
 // than an AST node — pkg/cliterm's history filter (#16794) resolves an
 // operator's resolved set/edit path (edit cursor + line tokens) through
 // this predicate so the history denylist cannot drift from the SSOT:
-// a keyword either resolution claims as a credential suppresses the
-// line, exactly as it would be masked on every display surface.
+// any credential secretIndices claims suppresses the line, exactly as it
+// would be masked on every display surface.
 func IsSecretValueInPath16794(fp []string) bool {
 	return len(secretValueIndicesFlat(fp)) > 0
 }
 
-// SecretLeafKeywordSet16794 returns a copy of the schema-pinned
-// secretLeafKeywords set (#6625) so out-of-package pins (pkg/cliterm's
-// history drift test, #16794) can iterate it without the map being
-// mutable through the return value.
+// SecretLeafKeywordSet16794 returns a copy of the distinctive secret keyword
+// set derived from secret_classify.go so out-of-package pins (pkg/cliterm's
+// history drift test, #16794) can iterate it without the map being mutable
+// through the return value.
 func SecretLeafKeywordSet16794() map[string]bool {
-	out := make(map[string]bool, len(secretLeafKeywords))
-	for k, v := range secretLeafKeywords {
+	out := make(map[string]bool, len(distinctiveSecretKeywords))
+	for k, v := range distinctiveSecretKeywords {
 		out[k] = v
 	}
 	return out
 }
 
-// SecretContextKeywords16794 returns the gated and distinctive keyword
-// spellings secretIndices resolves beyond secretLeafKeywords: dual-use
-// keywords secret only under an ancestor/root context, the gated
-// generic keywords, and the credential-shaped/distinctive spellings
-// the AST resolution knows. It exists solely so pkg/cliterm's drift
-// pin (#16794) can enumerate the full keyword population both
-// resolutions know; the behavioural resolution stays secretIndices /
-// secretValueIndicesFlat, and callers must judge paths through
-// IsSecretValueInPath16794 rather than re-implementing gates from
-// this list.
+// SecretContextKeywords16794 returns every secret keyword spelling
+// secretIndices resolves (context-gated keywords, exact credential-shaped
+// keywords, and distinctive keywords) from secret_classify.go's single
+// canonical tables. Callers must judge paths through IsSecretValueInPath16794
+// rather than re-implementing gates from this list.
 func SecretContextKeywords16794() []string {
 	seen := map[string]bool{}
 	var out []string
@@ -458,19 +428,14 @@ func SecretContextKeywords16794() []string {
 			out = append(out, k)
 		}
 	}
-	for kw := range secretLeafKeywordsByRoot {
-		add(kw)
-	}
-	for _, k := range []string{"password", "secret", "key", "community", "trap-group", "user-password"} {
+	for _, k := range contextGatedSecretKeywordList {
 		add(k)
 	}
-	for _, k := range []string{
-		"additional-authentication-key", "authentication-password",
-		"privacy-password", "simple-password", "api-token",
-		"aws-secret-key", "client-secret", "shared-secret",
-		"radius-shared-secret", "auth-token", "community-name",
-	} {
+	for _, k := range credentialShapeExactKeywords {
 		add(k)
+	}
+	for _, entry := range distinctiveSecretKeywordTable {
+		add(entry.keyword)
 	}
 	return out
 }
