@@ -378,11 +378,12 @@ test-memlock-guards:
 # silently — new shim test files landed outside both while the leg stayed green.
 # Derive the shim test file set dynamically from `$(SHIM_TEST_DIR)/*_test.go`
 # files that call the BPF_PROG_TEST_RUN helpers (loadUserspaceXDPTestCollection,
-# runUserspaceXDPTestPacket) or ebpf.NewCollection directly
-# (fragment_disposition_7494_test.go), build the exact anchored `-run` regex
-# from their `func Test...` definitions, fail closed if zero files or tests
-# match, and verify every discovered test appears as a plain-text `=== RUN`
-# line (#12599 pins -json=false against GOFLAGS=-json).
+# runUserspaceXDPTestPacket) or ebpf.NewCollection / ebpf.NewCollectionWithOptions
+# directly (fragment_disposition_7494_test.go), build the exact anchored `-run`
+# regex from their `func Test...(*testing.T)` definitions (excluding TestMain),
+# fail closed if zero files or tests match, and verify every discovered test
+# appears as a plain-text `=== RUN` line (#12599 pins -json=false against
+# GOFLAGS=-json).
 SHIM_TEST_DIR ?= ./pkg/dataplane/userspace
 .PHONY: test-shim-run
 test-shim-run:
@@ -390,12 +391,14 @@ test-shim-run:
 		echo "test-shim-run: runs only in the disposable VM lane (make vm-test-root); sudo cannot substitute."; \
 		exit 1; \
 	fi
-	@files=$$(awk '{ line = $$0; sub(/\/\/.*/, "", line); if (!seen[FILENAME] && line ~ /(loadUserspaceXDPTestCollection|runUserspaceXDPTestPacket|ebpf\.NewCollection)\(/) { seen[FILENAME]=1; print FILENAME } }' "$(SHIM_TEST_DIR)"/*_test.go 2>/dev/null | sort); \
+	@files=$$(awk '{ line = $$0; sub(/\/\/.*/, "", line); if (!seen[FILENAME] && line ~ /(loadUserspaceXDPTestCollection|runUserspaceXDPTestPacket|ebpf\.NewCollection(WithOptions)?)\(/) { seen[FILENAME]=1; print FILENAME } }' "$(SHIM_TEST_DIR)"/*_test.go 2>/dev/null | sort); \
 	if [ -z "$$files" ]; then \
 		echo "test-shim-run: derived NO shim test files from $(SHIM_TEST_DIR)/*_test.go."; \
 		exit 1; \
 	fi; \
-	names=$$(grep -hoE '^func Test[A-Za-z0-9_]+' $$files | sed 's/^func //' | sort -u); \
+	names=$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
+		grep -oE '^func Test[A-Za-z0-9_]+\([^)]*\*testing\.T\)' "$$f" | sed -e 's/^func //' -e 's/(.*//'; \
+	done | sort -u); \
 	if [ -z "$$names" ]; then \
 		echo "test-shim-run: derived NO Test functions from shim test files."; \
 		exit 1; \

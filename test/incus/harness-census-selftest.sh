@@ -723,7 +723,7 @@ if [[ $rc -eq 0 && "$out" != *"test/incus/active-fw.sh"* && "$out" != *"test/inc
 else
 	bad "#17306 active-fw.sh or v6-na-recovery-lib-12495.sh still classified as a runnable harness"
 fi
-lib_rows="$(grep -v '^[[:space:]]*#' "$REPO_ROOT/test/incus/HARNESSES.unreached" | grep -c 'LIBRARY' || true)"
+lib_rows="$(awk '!/^[[:space:]]*(#|$)/ && $2 ~ /^LIBRARY:?$/ { c++ } END { print c+0 }' "$REPO_ROOT/test/incus/HARNESSES.unreached")"
 if [[ "$lib_rows" -eq 0 ]]; then
 	ok "#17306 HARNESSES.unreached has zero non-comment LIBRARY rows"
 else
@@ -857,6 +857,29 @@ if [[ $rc -eq 0 ]]; then
 	ok "#17306 cell V2 mutation: disabling the unknown-token guard flips the cell to PASS"
 else
 	bad "#17306 cell V2 mutation ESCAPED: census still failed (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+# Cell V2c: valid colon-terminated token with empty or whitespace-only explanation -> FAIL, not counted in histogram.
+printf 'test/incus/mystery.sh  GATE:   \n' >"$FX_V2/test/incus/HARNESSES.unreached"
+out="$(run_census "$FX_V2")" && rc=0 || rc=$?
+if [[ $rc -ne 0 && "$out" == *"with NO explanation"* && "$out" == *"GATE=0 DIAGNOSTIC=0 COMPOSED=0 LAB-ONLY=0"* ]]; then
+	ok "#17306 cell V2c: colon-terminated token with no explanation FAILS and is excluded from histogram"
+else
+	bad "#17306 cell V2c: token-only row did not fail cleanly (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+# Cell V2d: duplicate declaration of the same harness path -> FAIL.
+cat >"$FX_V2/test/incus/HARNESSES.unreached" <<'UNR'
+test/incus/mystery.sh  GATE: first declaration
+test/incus/mystery.sh  GATE: duplicate declaration
+UNR
+out="$(run_census "$FX_V2")" && rc=0 || rc=$?
+if [[ $rc -ne 0 && "$out" == *"declared more than once"* ]]; then
+	ok "#17306 cell V2d: duplicate declaration of the same harness path FAILS"
+else
+	bad "#17306 cell V2d: duplicate declaration was accepted (rc=$rc)"
 	printf '%s\n' "$out" | sed 's/^/         /' >&2
 fi
 

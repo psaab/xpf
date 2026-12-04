@@ -10,10 +10,12 @@
 #
 # These fixtures prove that behaviourally, never by grepping the Makefile
 # for the flag text (#12587 F1: a text grep is wrong in both directions —
-# a comment satisfies it, a constructed flag defeats it). A fake `go` on
-# PATH exits 23 unless -json=false is in its actual argv, then prints
-# canned RUN lines for every name the invoked leg censuses. GO is unset so
-# an inherited absolute path cannot bypass the fake (#12081/#12519 idiom).
+# a comment satisfies it, a constructed flag defeats it). A fake `go`
+# (passed as `GO="$FIX/go"` so neither an inherited GO env var nor
+# Makefile's HOST_BIN_SHIMS PATH prefix under #18038/#19084 diverts the
+# stub through testguard-run.sh) exits 23 unless -json=false is in its
+# actual argv, then prints canned RUN lines for every name the invoked
+# leg censuses.
 #
 # Hermetic: no Go build, no BPF, no root. A fake `id` answers 0 to `-u`
 # so the legs' root gate passes without privilege; the fake `go` never
@@ -43,12 +45,13 @@ FIX=$(mktemp -d); trap 'rm -rf "$FIX"' EXIT
 # pipelines the Makefile recipes use, so a renamed guard or new shim test
 # file moves the fixture with the gate instead of silently uncoupling from it.
 CANNED="$FIX/canned.txt"
-SHIM_FILES=$(awk '{ line = $0; sub(/\/\/.*/, "", line); if (!seen[FILENAME] && line ~ /(loadUserspaceXDPTestCollection|runUserspaceXDPTestPacket|ebpf\.NewCollection)\(/) { seen[FILENAME]=1; print FILENAME } }' "$ROOT"/pkg/dataplane/userspace/*_test.go | sort)
+SHIM_FILES=$(awk '{ line = $0; sub(/\/\/.*/, "", line); if (!seen[FILENAME] && line ~ /(loadUserspaceXDPTestCollection|runUserspaceXDPTestPacket|ebpf\.NewCollection(WithOptions)?)\(/) { seen[FILENAME]=1; print FILENAME } }' "$ROOT"/pkg/dataplane/userspace/*_test.go | sort)
 [ -n "$SHIM_FILES" ] || { echo "FAIL: derived NO shim test files — fixture would prove nothing"; exit 1; }
 {
 	sed -n 's/.*Test: "\(Test[A-Za-z0-9_]*\)".*/\1/p' "$ROOT/pkg/memlockcensus/registry.go"
-	# shellcheck disable=SC2086
-	grep -hoE '^func Test[A-Za-z0-9_]+' $SHIM_FILES | sed 's/^func //'
+	printf '%s\n' "$SHIM_FILES" | while IFS= read -r f; do
+		grep -oE '^func Test[A-Za-z0-9_]+\([^)]*\*testing\.T\)' "$f" | sed -e 's/^func //' -e 's/(.*//'
+	done
 } | sort -u | while IFS= read -r n; do
 	printf '=== RUN   %s\n--- PASS: %s (0.00s)\n' "$n" "$n"
 done > "$CANNED"
@@ -122,12 +125,12 @@ SHIM_FX="$FIX/shim-pkg"
 mkdir -p "$SHIM_FX"
 cat > "$SHIM_FX/a_test.go" <<'EOF'
 package userspace
-func TestSyntheticShimAlpha() { _ = loadUserspaceXDPTestCollection(nil) }
+func TestSyntheticShimAlpha(t *testing.T) { _ = loadUserspaceXDPTestCollection(nil) }
 EOF
 cat > "$SHIM_FX/comment_only_test.go" <<'EOF'
 package userspace
 // loadUserspaceXDPTestCollection(nil) — comment mention only, must not be selected
-func TestSyntheticCommentOnly() {}
+func TestSyntheticCommentOnly(t *testing.T) {}
 EOF
 CANNED_FX="$FIX/canned-fx.txt"
 printf '=== RUN   TestSyntheticShimAlpha\n--- PASS: TestSyntheticShimAlpha (0.00s)\nPASS\n' > "$CANNED_FX"
@@ -142,7 +145,7 @@ fi
 
 cat > "$SHIM_FX/b_test.go" <<'EOF'
 package userspace
-func TestSyntheticShimBeta() { _ = runUserspaceXDPTestPacket(nil, nil, nil) }
+func TestSyntheticShimBeta(t *testing.T) { _ = runUserspaceXDPTestPacket(nil, nil, nil) }
 EOF
 printf '=== RUN   TestSyntheticShimBeta\n--- PASS: TestSyntheticShimBeta (0.00s)\n' >> "$CANNED_FX"
 ARGV_FX2="$FIX/shim-fx2.txt"
@@ -163,6 +166,22 @@ if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'derived NO shim test files
 	ok "test-shim-run: fails closed when zero shim test files match"
 else
 	bad "test-shim-run: expected fail-closed on empty shim dir, got rc=$rc: $out"
+fi
+
+# ── 1e. #17308: helper-calling file with zero func Test*(*testing.T) (incl. TestMain) fails closed ──
+NOTEST_FX="$FIX/no-tests-pkg"
+mkdir -p "$NOTEST_FX"
+cat > "$NOTEST_FX/helper_only_test.go" <<'EOF'
+package userspace
+func TestMain(m *testing.M) {}
+func helperOnly() { _ = runUserspaceXDPTestPacket(nil, nil, nil) }
+EOF
+out=$(cd "$ROOT" && CANNED_GO_OUTPUT="$CANNED_FX" GOFLAGS=-json MAKEFLAGS='' \
+	PATH="$FIX:$PATH" make test-shim-run GO="$FIX/go" SHIM_TEST_DIR="$NOTEST_FX" 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'derived NO Test functions'; then
+	ok "test-shim-run: fails closed when shim helper files define zero Test(*testing.T) functions (excluding TestMain)"
+else
+	bad "test-shim-run: expected fail-closed on 0-test shim dir, got rc=$rc: $out"
 fi
 
 # ── 2. test-memlock-guards passes -json=false under GOFLAGS=-json ──

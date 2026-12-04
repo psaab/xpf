@@ -69,66 +69,77 @@ is right and this table needs an edit in the same change.
 
 | Layer | Files |
 |---|---|
-| Shell, total | 121 `*.sh` = 61 runnable + 23 libraries + 37 self-tests (next rows; the harness census's own arithmetic over this directory is 63 + 21 + 37 — it counts the two semantic libraries named below as runnable — and its runnable set also sweeps in `test/nftables/*.sh` and `scripts/userspace-*.sh`: 69 runnable = 44 reached + 25 declared; see the note under the reached/declared lists) |
-| Runnable shell | 61 = 60 harnesses + `harness-result.sh` (the envelope) |
+| Shell, total | 129 `*.sh` = 65 runnable + 23 libraries + 41 self-tests (next rows; the harness census also sweeps in `test/{daemon,fabricsegment,mutation,nftables,routing}/*.sh` and `scripts/userspace-*.sh`: 81 runnable = 56 reached + 25 declared; see the note under the reached/declared lists) |
+| Runnable shell | 65 = 64 harnesses + `harness-result.sh` (the envelope) |
 | Sourced shell libraries | 23 — all named in `LIBRARIES` in `scripts/harness-census.sh` (`active-fw.sh`, `cluster-cell.sh`, `cluster-env.sh`, `cluster-lock.sh`, `cos-apply-lib.sh`, `deploy-lib.sh`, `fbf-steering-lib.sh`, `failover-client-lib.sh`, `failover-clock-lib.sh`, `failover-journal-lib.sh`, `ha-assurance-lib.sh`, `ha-smoke-iperf-lib.sh`, `host-inbound-lib.sh`, `iperf-throughput-lib.sh`, `mouse-elephant-lib.sh`, `newflow-ceiling-lib.sh`, `private-rg-lib.sh`, `screen-probe-lib.sh`, `stress-failover-lib.sh`, `target-services.sh`, `v6-na-recovery-lib-12495.sh`, `wire-config-snapshot-lib.sh`, `wire-gate-lib.sh`) |
-| Hermetic shell self-tests | 37 `*-selftest.sh`, listed below |
+| Hermetic shell self-tests | 41 `*-selftest.sh`, listed below |
 | Python | 59 = 27 tests (`*_test.py`, `test_*.py`) + 32 modules/helpers (incl. `unittest_shim.py`, `wire-routing-separation-temporal-selftest.py`) |
 | Cluster defs & fixtures | 26 tracked files that are neither `*.sh` nor `*.py` outside the Rust crates (listed under Non-code files) |
 | Rust crates | `cold-path-flooder/` (`Cargo.toml`, `Cargo.lock`, `src/main.rs`, `.gitignore`), `newflow-gen/` (same four) |
 | Declarations | `GO_BUILDTAG_REVIEWED`, `HARNESSES.unreached`, `LEDGER_COVERAGE.unreached`, `ledger-expected-red.txt` (counted in Non-code files above) |
 
-### Runnable shell census (69)
+### Runnable shell census (81)
 
-Reached by a Makefile recipe today (44, per `harness-census.sh`; the
-census's total also includes five `scripts/userspace-*.sh` paths declared
-unreached below):
-`active-fw.sh`, `apply-cos-config.sh`, `cc-rollback-functional.sh`,
+Reached by a Makefile recipe today (56, per `sh scripts/harness-census.sh`:
+45 under `test/incus/` plus 11 under `test/{daemon,fabricsegment,mutation,nftables,routing}/`):
+`apply-cos-config.sh`, `cc-rollback-functional.sh`,
 `cluster-build-identity.sh`, `cluster-setup.sh`,
 `cos-be-contention-harness.sh`, `cos-gate1-small-four-alone.sh`,
 `cos-simul-load-smoke.sh`, `dhcp-lease-failover.sh`,
 `fairness-cos-class-sweep.sh`, `fairness-cos-throughput-headroom.sh`,
 `fairness-harness.sh`, `harness-result.sh`, `iperf-matrix.sh`,
 `ipsec-9506-fixture.sh`, `ipsec-content-change-10878.sh`,
-`mouse-target-setup.sh`, `persistent-nat-failover.sh`, `rg-move-soak.sh`,
+`member-shim-loss-failover.sh`, `mouse-target-setup.sh`,
+`persistent-nat-failover.sh`, `rg-move-soak.sh`, `rss-pin.sh`,
 `setup.sh`, `t12-g2-9506.sh`, `test-active-active.sh`,
 `test-chained-crash.sh`, `test-connectivity.sh`, `test-double-failover.sh`,
 `test-failover.sh`, `test-fbf-steering.sh`, `test-ha-crash.sh`,
 `test-host-inbound.sh`, `test-private-rg.sh`, `test-restart-connectivity.sh`,
 `test-rolling-upgrade.sh`, `test-stress-failover.sh`,
-`test-wire-properties.sh`, `wg-interop.sh`, `wire-appmatch-twins.sh`,
-`wire-conntrack-lifecycle.sh`, `wire-hostinbound-deny.sh`,
-`wire-nat-frag-needed.sh`, `wire-policy-deny.sh`,
+`test-wire-properties.sh`, `vm-target-guard.sh`, `wg-interop.sh`,
+`wire-appmatch-twins.sh`, `wire-conntrack-lifecycle.sh`,
+`wire-hostinbound-deny.sh`, `wire-nat-frag-needed.sh`, `wire-policy-deny.sh`,
 `wire-routing-separation.sh`, `wire-zone-matrix.sh`, `with-cluster.sh`,
-`test/nftables/selftest-nftables-kernel_18745.sh`.
+`test/daemon/selftest-daemon-kernel_15241.sh`,
+`test/daemon/selftest-daemon-probes_15241.sh`,
+`test/fabricsegment/selftest-fabricsegment-kernel_18719.sh`,
+`test/mutation/selftest-bpf-exist-cannot-create_6923.sh`,
+`test/mutation/selftest-shim-ext-parity-acceptance.sh`,
+`test/mutation/shim-ext-parity-acceptance.sh`,
+`test/nftables/selftest-nftables-kernel_18745.sh`,
+`test/routing/selftest-routing-kernel_9812.sh`,
+`test/routing/selftest-routing-probes_9812.sh`,
+`test/routing/selftest-rule-dscp-probes_7796.sh`,
+`test/routing/selftest-rule-dscp_7796.sh`.
 
-Declared unreached in `HARNESSES.unreached` (20 under `test/incus/`, plus
-five under `scripts/`):
-GATE — `newflow-ceiling-harness.sh`, `reverse-key-collision-probe.sh`,
-`test-mouse-latency-matrix.sh`, `test-mouse-latency-same-class.sh`,
-`test-mouse-latency.sh`;
-COMPOSED — `step1-capture.sh`;
-DIAGNOSTIC — `analyze-userspace-traces.sh`, `capture-cold-stall.sh`,
+Declared unreached in `HARNESSES.unreached` (25 = 20 under `test/incus/` plus
+five under `scripts/`; histogram `GATE=6 DIAGNOSTIC=17 COMPOSED=1 LAB-ONLY=1`):
+GATE (6) — `compare-gate.sh`, `newflow-ceiling-harness.sh`,
+`reverse-key-collision-probe.sh`, `test-mouse-latency-matrix.sh`,
+`test-mouse-latency-same-class.sh`, `test-mouse-latency.sh`;
+COMPOSED (1) — `step1-capture.sh`;
+DIAGNOSTIC (17: 12 under `test/incus/` + 5 under `scripts/`) —
+`analyze-userspace-traces.sh`, `capture-cold-stall.sh`,
 `pnat-catchall-outage-check-8341.sh`, `pnat-counter-read-8447.sh`,
 `pnat-mint-observability-8341.sh`, `pnat-rule-shape-8447.sh`,
 `pnat-upstream-stage-8447.sh`, `pnat-wedge-recovery-8447.sh`,
 `screen-probe.sh`, `step1-baseline-and-matrix.sh`, `step1-classify.sh`,
-`step2-sched-switch-capture.sh`, `test-v6-na-recovery-12495.sh`;
-LIBRARY — `v6-na-recovery-lib-12495.sh`;
-SCRIPTS — `userspace-ha-validation.sh`,
-`userspace-ha-failover-validation.sh`, `userspace-native-gre-validation.sh`,
-`userspace-perf-compare.sh`, `userspace-phase-cycle.sh`.
+`step2-sched-switch-capture.sh`, plus `scripts/userspace-ha-validation.sh`,
+`scripts/userspace-ha-failover-validation.sh`,
+`scripts/userspace-native-gre-validation.sh`,
+`scripts/userspace-perf-compare.sh`, `scripts/userspace-phase-cycle.sh`;
+LAB-ONLY (1) — `test-v6-na-recovery-12495.sh`.
 
-That is every `*.sh` here, counted the census way: 44 reached + 25 declared + 21 named census libraries + 37 self-tests = 127 — six more than the 121 on disk here, because the census runnable set also sweeps in `test/nftables/*.sh` (1 reached) and `scripts/userspace-*.sh` (5 declared) from outside this directory.
-The two semantic libraries `active-fw.sh` and `v6-na-recovery-lib-12495.sh` remain in the census runnable set because they are not in its named `LIBRARIES` list; the semantic split is 61 runnable / 23 libraries / 37 self-tests, also totaling 121.
+That accounts for every `*.sh` here and in the census: 45 reached + 20 declared + 23 named `LIBRARIES` + 41 self-tests = 129 `*.sh` under `test/incus/`, and adding the 11 reached harnesses under `test/{daemon,fabricsegment,mutation,nftables,routing}/` plus the 5 declared `scripts/userspace-*.sh` yields the live census total of 81 runnable harnesses (56 reached, 25 declared).
 
-### Hermetic shell self-tests (37)
+### Hermetic shell self-tests (41)
 
 `cluster-build-identity-selftest.sh`, `cluster-cell-selftest.sh`,
-`cluster-env-selftest.sh`, `connectivity-mtr-selftest.sh`,
-`cos-apply-lib-selftest.sh`,
+`cluster-env-selftest.sh`, `compare-gate-selftest.sh`,
+`connectivity-mtr-selftest.sh`, `cos-apply-lib-selftest.sh`,
 `deploy-lib-selftest.sh`, `failover-client-selftest.sh`,
-`failover-clock-selftest.sh`, `failover-journal-selftest.sh`,
+`failover-clock-selftest.sh`, `failover-evidence-selftest.sh`,
+`failover-journal-selftest.sh`,
 `fbf-steering-harness-selftest.sh`, `fbf-steering-selftest.sh`,
 `go-buildtag-census-selftest.sh`, `go-skip-census-selftest.sh`,
 `ha-assurance-selftest.sh`, `harness-census-selftest.sh`,
@@ -139,9 +150,11 @@ The two semantic libraries `active-fw.sh` and `v6-na-recovery-lib-12495.sh` rema
 `miri-census-selftest.sh`, `mirror-census-selftest.sh`,
 `mouse-elephant-selftest.sh`, `mouse-target-setup-selftest.sh`,
 `newflow-ceiling-selftest.sh`, `private-rg-fullcycle-selftest.sh`,
-`private-rg-selftest.sh`, `screen-probe-selftest.sh`,
+`private-rg-selftest.sh`, `rss-pin-selftest.sh`,
+`screen-probe-selftest.sh`,
 `selftest-census-selftest.sh`, `stress-failover-selftest.sh`,
 `target-services-selftest.sh`, `v6-na-recovery-12495-selftest.sh`,
+`vm-target-guard-selftest.sh`,
 `wire-config-snapshot-selftest.sh`, `wire-gate-hermetic-selftest.sh`,
 `with-cluster-selftest.sh`. Registered in `scripts/run-selftests.sh`;
 a new one with no registration fails `scripts/selftest-census.sh` by name.

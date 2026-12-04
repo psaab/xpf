@@ -385,7 +385,7 @@ n_tok_diagnostic=0
 n_tok_composed=0
 n_tok_lab_only=0
 if [ -f "$UNREACHED_FILE" ]; then
-	while IFS= read -r line; do
+	while IFS= read -r line || [ -n "$line" ]; do
 		case "$line" in
 		'#'* | '') continue ;;
 		esac
@@ -402,9 +402,10 @@ if [ -f "$UNREACHED_FILE" ]; then
 			rest=$(printf '%s' "$rest" | sed 's/^[ 	]*//')
 			case "$raw_token" in
 			GATE: | DIAGNOSTIC: | COMPOSED: | LAB-ONLY:) # census-guard: reason-token-allow
-				token=${raw_token%:}
 				if [ -z "$rest" ]; then
 					note_fail "$UNREACHED_FILE: $path has reason token '$raw_token' with NO explanation"
+				else
+					token=${raw_token%:}
 				fi
 				;;
 			LIBRARY | LIBRARY:) # census-guard: reason-token-library
@@ -524,7 +525,7 @@ if [ -n "$undeclared" ]; then
 		{
 			echo "        Remedy, pick one:"
 			echo "          - add a Makefile recipe that runs it (then it is a gate someone can run), or"
-			echo "          - add a line to $UNREACHED_FILE: '<path>  <one-line reason>'"
+			echo "          - add a line to $UNREACHED_FILE: '<path>  {GATE:|DIAGNOSTIC:|COMPOSED:|LAB-ONLY:} <one-line reason>'"
 			echo "        A mention in a comment, a similarly-named target, a 'bash -n' lint,"
 			echo "        or a bare relative path in a lint list does NOT count as an invocation."
 		} >&2
