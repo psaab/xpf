@@ -2525,31 +2525,50 @@ func (r *writeCountRecorder19099) Write(p []byte) (int, error) {
 	return r.buf.Write(p)
 }
 
-// TestWriteFrameSingleWrite19099 pins that test frame writers emit header and
-// payload in one Write call (#19099). A split header/payload write races
-// readLoop's header-only gap disconnect and causes spurious EPIPE under load.
+// TestWriteFrameSingleWrite19099 pins that test frame writers emit the exact
+// wire header and payload in one Write call (#19099). A split header/payload
+// write races readLoop's header-only gap disconnect and causes spurious EPIPE
+// under load.
 func TestWriteFrameSingleWrite19099(t *testing.T) {
-	payload := []byte{1, 2, 3, 4, 5, 6}
+	payload := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}
+
+	wantWire := func(length uint32, typ uint8, seq uint64, body []byte) []byte {
+		out := make([]byte, EventFrameHeaderSize+len(body))
+		binary.LittleEndian.PutUint32(out[0:4], length)
+		out[4] = typ
+		// out[5:8] are reserved and must stay zero.
+		binary.LittleEndian.PutUint64(out[8:16], seq)
+		copy(out[EventFrameHeaderSize:], body)
+		return out
+	}
+
 	var rec writeCountRecorder19099
-	if err := writeFrame(&rec, EventTypeSessionOpen, 5, payload); err != nil {
+	const frameSeq uint64 = 0x0102030405060708
+	if err := writeFrame(&rec, EventTypeSessionOpen, frameSeq, payload); err != nil {
 		t.Fatalf("writeFrame: %v", err)
 	}
 	if rec.writes != 1 {
 		t.Fatalf("writeFrame Write calls = %d, want 1", rec.writes)
 	}
-	if got, want := rec.buf.Len(), EventFrameHeaderSize+len(payload); got != want {
-		t.Fatalf("writeFrame bytes = %d, want %d", got, want)
+	wantFrame := wantWire(uint32(len(payload)), EventTypeSessionOpen, frameSeq, payload)
+	if !bytes.Equal(rec.buf.Bytes(), wantFrame) {
+		t.Fatalf("writeFrame wire = %x, want %x", rec.buf.Bytes(), wantFrame)
 	}
 
 	var over writeCountRecorder19099
-	if err := writeOversizedFrameHeader(&over, EventTypeSessionOpen, 10, 2000, payload); err != nil {
+	const (
+		overSeq uint64 = 0x1112131415161718
+		overLen uint32 = 2000
+	)
+	if err := writeOversizedFrameHeader(&over, EventTypeSessionClose, overSeq, overLen, payload); err != nil {
 		t.Fatalf("writeOversizedFrameHeader: %v", err)
 	}
 	if over.writes != 1 {
 		t.Fatalf("writeOversizedFrameHeader Write calls = %d, want 1", over.writes)
 	}
-	if got, want := over.buf.Len(), EventFrameHeaderSize+len(payload); got != want {
-		t.Fatalf("writeOversizedFrameHeader bytes = %d, want %d", got, want)
+	wantOver := wantWire(overLen, EventTypeSessionClose, overSeq, payload)
+	if !bytes.Equal(over.buf.Bytes(), wantOver) {
+		t.Fatalf("writeOversizedFrameHeader wire = %x, want %x", over.buf.Bytes(), wantOver)
 	}
 }
 
