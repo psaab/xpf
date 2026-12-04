@@ -1,5 +1,7 @@
 # Plan: Split `afxdp.rs` into Defined Modules
 
+> Status: HISTORICAL (2026-03-28) — superseded by userspace-dp/src/afxdp/README.md; afxdp.rs became afxdp/mod.rs in #1084
+
 ## Problem
 
 `userspace-dp/src/afxdp.rs` started at 20,138 lines and mixed together:
@@ -19,7 +21,7 @@ That made review, navigation, and refactoring unnecessarily expensive.
 
 Split the monolith into focused modules with clear responsibility boundaries, no public API churn, and test-equivalent behavior.
 
-## Current Layout
+## Historical Pre-Split Layout (2026-03-28)
 
 ```text
 userspace-dp/src/
@@ -52,7 +54,7 @@ The original split plan correctly identified the helper clusters, but it underst
 
 Those are now addressed.
 
-## What Is Done
+## What Was Done (2026-03-28 Split)
 
 ### Production/helper code extracted
 
@@ -102,7 +104,7 @@ The frame/rewrite-heavy test cluster now lives in `frame.rs`, including:
 - forwarded-frame build/rewrite coverage
 - TCP segmentation and authoritative port checks
 
-## What Still Lives In `afxdp.rs`
+## What Remained In `afxdp.rs` After That Split
 
 What remains in `afxdp.rs` is there for structural reasons, not because the split stalled:
 
@@ -165,11 +167,11 @@ cargo test --manifest-path userspace-dp/Cargo.toml --no-run
 cargo test --manifest-path userspace-dp/Cargo.toml
 ```
 
-Current Rust test result:
+Rust test result at the time of that split (2026-03-28):
 
 - `388 passed, 0 failed`
 
-## Remaining Optional Work
+## Remaining Optional Work (At Time of Split)
 
 The core split plan is complete.
 
