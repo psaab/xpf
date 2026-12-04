@@ -770,46 +770,11 @@ func isFlatAnnotateLine16522(line string) bool {
 	return ok
 }
 
+// applyEditLine parses a single flat command line and applies the correct
+// edit to tree via config.ApplySetLine — the single canonical grouped-set
+// channel shared with pkg/config tests (#17288).
 func applyEditLine(tree *config.ConfigTree, line string) error {
-	// #15718: annotate lines carry a quoted comment ParseSetVerb would
-	// fold into the path; split them with the canonical annotate parser.
-	// #16522: a ';' inside a quoted path element or the quoted comment
-	// is annotation text (ValidateAnnotationText permits it, and the
-	// hierarchical /* ... */ form accepts it), so the raw byte test
-	// that refused every ';' rejected the box's own `show | display
-	// set` output. Instead strip at most one trailing structural ';'
-	// (the hierarchical transcript spelling) and require the rest to
-	// lex cleanly end to end via the strict lexer: any structural
-	// ';' (an extra statement, #15167 class) makes it not-ok and the
-	// line is refused, while a quoted ';' lexes as part of its string
-	// token. Use the strict tokens/quoted directly so the path acted
-	// on is the path the strict lexer reported.
-	annLine := strings.TrimSpace(line)
-	if strings.HasPrefix(annLine, "annotate ") || annLine == "annotate" {
-		annTrim := strings.TrimSuffix(annLine, ";")
-		path, comment, ok := config.ParseAnnotateCommandStrict16522(annTrim)
-		if !ok {
-			return fmt.Errorf("invalid annotate command")
-		}
-		if err := config.ValidateAnnotationText(comment); err != nil {
-			return err
-		}
-		return tree.AnnotatePath(path, comment)
-	}
-	verb, path, quoted, grouped, closed, err := config.ParseSetVerbGroupedClosed(line)
-	if err != nil {
-		return err
-	}
-	switch verb {
-	case "delete":
-		return tree.DeletePathGrouped(path, grouped)
-	case "deactivate":
-		return tree.DeactivatePathGrouped(path, grouped)
-	case "activate":
-		return tree.ActivatePathGrouped(path, grouped)
-	default: // "set" (or a bare, unprefixed path)
-		return tree.SetPathQuotedGrouped(path, quoted, grouped, closed)
-	}
+	return config.ApplySetLine(tree, line)
 }
 
 // replayFlatLines15999 applies flat lines to working with the shared node

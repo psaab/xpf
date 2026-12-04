@@ -13,7 +13,8 @@ package config
 // Channels provided, and what each one is:
 //
 //	parseHierText           hierarchical text -> *ConfigTree (NewParser.Parse, fatal on []ParseError)
-//	parseSetCommands        flat `set` commands -> *ConfigTree (ParseSetCommand + SetPath, never NewParser)
+//	parseSetCommands        flat config commands -> *ConfigTree (ApplySetLine: ParseSetVerbGroupedClosed + SetPathQuotedGrouped, never NewParser)
+//	parseSetCommandsNilMask legacy nil-mask flat `set` commands -> *ConfigTree (ParseSetCommand + SetPath; only for tests pinning the legacy nil-mask API)
 //	compileHierStrict       hierarchical text -> *Config via CompileConfig (strict operator compile)
 //	compileHierLenient      hierarchical text -> *Config via CompileConfigLenient (tolerant load only)
 //	compileTreeStrictKit    *ConfigTree -> *Config via CompileConfig
@@ -38,7 +39,10 @@ package config
 // against independent expected fixtures (a comparison against the
 // deleted functions cannot compile, so none is attempted).
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // parseHierText parses hierarchical Junos text and fails the test on
 // any parse error. This is the parse-only channel: it does not compile.
@@ -51,10 +55,26 @@ func parseHierText(t *testing.T, src string) *ConfigTree {
 	return tree
 }
 
-// parseSetCommands builds a tree from flat `set` commands via
-// ParseSetCommand + SetPath. It never goes through NewParser, so it
-// exercises the flat-run channel, not the hierarchical one.
+// parseSetCommands builds a tree from flat config commands via ApplySetLine
+// (ParseSetVerbGroupedClosed + SetPathQuotedGrouped, the exact operator `set` /
+// `load set` / display-set replay channel, #17288). It never goes through
+// NewParser, so it exercises the flat-set channel, not the hierarchical one.
 func parseSetCommands(t *testing.T, cmds ...string) *ConfigTree {
+	t.Helper()
+	tree := &ConfigTree{}
+	for _, cmd := range cmds {
+		if err := ApplySetLine(tree, cmd); err != nil {
+			t.Fatalf("ApplySetLine(%q): %v", cmd, err)
+		}
+	}
+	return tree
+}
+
+// parseSetCommandsNilMask builds a tree via the legacy nil-mask API
+// (ParseSetCommand + SetPath, i.e. SetPathQuotedGrouped with nil quote and
+// bracket masks). Keep ONLY for tests that explicitly pin the legacy nil-mask
+// API; all operator-channel flat-set tests must use parseSetCommands (#17288).
+func parseSetCommandsNilMask(t *testing.T, cmds ...string) *ConfigTree {
 	t.Helper()
 	tree := &ConfigTree{}
 	for _, cmd := range cmds {
@@ -129,4 +149,43 @@ func compileSetStrict(t *testing.T, cmds ...string) *Config {
 func compileSetLenient(t *testing.T, cmds ...string) *Config {
 	t.Helper()
 	return compileTreeLenientKit(t, parseSetCommands(t, cmds...))
+}
+
+// TestParseSetCommandsOperatorChannelAndNilMask17288 pins the #17288 split in
+// the in-package test kit: parseSetCommands routes through ApplySetLine (so
+// bracket-widened containers and quote provenance match operator `set` /
+// `load set` and #12516 refusals fire), while parseSetCommandsNilMask preserves
+// the legacy nil-mask SetPath API for tests that explicitly pin it.
+func TestParseSetCommandsOperatorChannelAndNilMask17288(t *testing.T) {
+	const bracketContainer = `set interfaces [ ge-0/0/0 ge-0/0/1 ] description x`
+	opTree := parseSetCommands(t, bracketContainer)
+	nilTree := parseSetCommandsNilMask(t, bracketContainer)
+	if got := opTree.FormatSet(); !strings.Contains(got, "[ ge-0/0/0 ge-0/0/1 ]") {
+		t.Fatalf("parseSetCommands lost bracket container grouping:\n%s", got)
+	}
+	if got := nilTree.FormatSet(); strings.Contains(got, "[ ge-0/0/0 ge-0/0/1 ]") {
+		t.Fatalf("parseSetCommandsNilMask unexpectedly widened bracket container:\n%s", got)
+	}
+
+	const quotedKeyword = `set system host-name "from"`
+	opQ := parseSetCommands(t, quotedKeyword)
+	nilQ := parseSetCommandsNilMask(t, quotedKeyword)
+	opHost := opQ.FindChild("system").FindChild("host-name")
+	nilHost := nilQ.FindChild("system").FindChild("host-name")
+	if opHost == nil || !opHost.KeyQuoted(1) {
+		t.Fatalf("parseSetCommands dropped quote provenance on %q", quotedKeyword)
+	}
+	if nilHost == nil || nilHost.KeysHaveQuoteProvenance() {
+		t.Fatalf("parseSetCommandsNilMask unexpectedly recorded quote provenance on %q", quotedKeyword)
+	}
+
+	const refused12516 = `set policy-options policy-statement P term T then accept [ from ] protocol bgp`
+	if err := ApplySetLine(&ConfigTree{}, refused12516); err == nil || !strings.Contains(err.Error(), "#12516") {
+		t.Fatalf("ApplySetLine(%q) = %v, want #12516 refusal", refused12516, err)
+	}
+	_ = parseSetCommandsNilMask(t, refused12516) // legacy nil-mask accepts it
+
+	if err := ApplySetLine(nil, `set system host-name fw`); err == nil {
+		t.Fatal("ApplySetLine(nil, ...) = nil, want error")
+	}
 }

@@ -5045,7 +5045,7 @@ operator wrote:
 | | `commands [ "set a b" "delete c" ]` becomes |
 |---|---|
 | `NewParser` (hierarchical / `load merge`) | `Keys=["commands","set a b","delete c"]`, no children |
-| `ParseSetCommand` + `SetPath` (flat set / `load set` / CLI) | `Keys=["commands"]` with ONE child `Keys=["set a b","delete c"]` |
+| `ApplySetLine` (`ParseSetVerbGroupedClosed` + `SetPathQuotedGrouped` — flat set / `load set` / CLI) | `Keys=["commands"]` with ONE child `Keys=["set a b","delete c"]` (carrying `KeysQuoted`/`KeysBracketed`) |
 
 A rule applied to the tail alone therefore fixes one operator's spelling and
 leaves the other's fusing. That was the #6673 defect: the branch split the tail
@@ -5098,7 +5098,7 @@ carried STRUCTURALLY instead:
 | `Node.KeysQuoted []bool` (`ast.go`) | per-key provenance; `nil` when nothing is quoted, so the persisted JSON is byte-identical for the majority of nodes |
 | `Node.KeysBracketed []bool` / `BracketedClosed` (`ast.go`) | per-key list membership plus whether the source key span closed; nil when no key is bracketed, retaining legacy JSON shape |
 | `Parser.parseKeys` → `parseStatement` (`parser.go`) | hierarchical spelling; `parseKeys` already returned the token KINDS for the `inactive:` marker (#4348) |
-| `ParseSetVerbGrouped` → `ConfigTree.SetPathQuotedGrouped` (`parser.go`, `ast_edit.go`) | flat-set spelling; `Store.SetFromInputAs` / `applyEditLine` call these (unified on the grouped pair on #9881; the quote half rides along unchanged), so CLI, gRPC and REST all carry it |
+| `ApplySetLine` (`ParseSetVerbGroupedClosed` → `ConfigTree.SetPathQuotedGrouped`, `apply_set_line.go`, `parser.go`, `ast_edit.go`) | flat-set spelling; `Store.SetFromInputAs`, `applyEditLine`, and `pkg/config` `parseSetCommands` all share this grouped pair (unified on #9881, single-sourced in `ApplySetLine` on #17288; the quote half rides along unchanged), so CLI, gRPC, REST, and flat-set tests all carry it |
 | `keyNeedsAuthoredQuote` (`ast.go`) | re-emits the authored quote on a NON-TERMINAL key so a serialize/re-parse cycle (HA config sync, `display set` replay, load merge, archive) does not launder it away |
 
 Read it with `Node.KeyQuoted(i)`; ask `Node.KeysHaveQuoteProvenance()` before

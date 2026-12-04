@@ -65,20 +65,17 @@ func compileBraceStrict7126(t *testing.T, body string) *Config {
 	return cfg
 }
 
-// compileSetStrict7126 goes through ParseSetCommand + SetPath, the path `set`,
-// `load set` and display-set replay take. NewParser must NOT be used for set
-// syntax: it treats newlines as whitespace and merges every line into one node,
-// which would hide exactly the shape this test exists for.
+// compileSetStrict7126 goes through ApplySetLine (ParseSetVerbGroupedClosed +
+// SetPathQuotedGrouped), the path `set`, `load set` and display-set replay
+// take (#17288). NewParser must NOT be used for set syntax: it treats newlines
+// as whitespace and merges every line into one node, which would hide exactly
+// the shape this test exists for.
 func compileSetStrict7126(t *testing.T, cmds ...string) *Config {
 	t.Helper()
 	tree := &ConfigTree{}
 	for _, c := range cmds {
-		path, err := ParseSetCommand(c)
-		if err != nil {
-			t.Fatalf("ParseSetCommand(%q): %v", c, err)
-		}
-		if err := tree.SetPath(path); err != nil {
-			t.Fatalf("SetPath(%q): %v", c, err)
+		if err := ApplySetLine(tree, c); err != nil {
+			t.Fatalf("ApplySetLine(%q): %v", c, err)
 		}
 	}
 	cfg, err := CompileConfig(tree)
@@ -252,12 +249,8 @@ func Test_7126_RibGroupImportRibTailReachesTheRefValidator(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := &ConfigTree{}
 			for _, c := range append(append([]string{}, ribPreambleSet...), tc.cmd) {
-				path, err := ParseSetCommand(c)
-				if err != nil {
-					t.Fatalf("ParseSetCommand(%q): %v", c, err)
-				}
-				if err := tree.SetPath(path); err != nil {
-					t.Fatalf("SetPath(%q): %v", c, err)
+				if err := ApplySetLine(tree, c); err != nil {
+					t.Fatalf("ApplySetLine(%q): %v", c, err)
 				}
 			}
 			_, cerr := CompileConfig(tree)
