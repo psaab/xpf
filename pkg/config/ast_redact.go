@@ -131,6 +131,41 @@ func maskSecretPathComponents15942(path []string) []string {
 	return out
 }
 
+// maskDisplayPrefix masks secret and credential-URL tokens in the caller's
+// selector parentPrefix for redacted output context (set-line prefixes, JSON
+// parentPath, compare [edit …] headers). In addition to masking parentPrefix
+// directly, it checks each matched node's unshifted AST ancestor prefix so
+// single-key selector descent omitting an `args: 1` container's instance token
+// cannot shift schema positions and skip masking a secret ancestor token.
+func maskDisplayPrefix(parentPrefix []string, rendered []renderedMatch) []string {
+	if len(parentPrefix) == 0 {
+		return parentPrefix
+	}
+	out := maskSecretPathComponents15942(parentPrefix)
+	for _, m := range rendered {
+		ancestorLen := len(m.path) - len(m.node.Keys)
+		if ancestorLen <= 0 {
+			continue
+		}
+		ancestorPrefix := m.path[:ancestorLen:ancestorLen]
+		maskedAncestor := maskSecretPathComponents15942(ancestorPrefix)
+		ai := 0
+		for pi, tok := range parentPrefix {
+			for ai < len(ancestorPrefix) && ancestorPrefix[ai] != tok {
+				ai++
+			}
+			if ai >= len(ancestorPrefix) {
+				break
+			}
+			if maskedAncestor[ai] != ancestorPrefix[ai] && out[pi] != SecretDataPlaceholder {
+				out[pi] = maskedAncestor[ai]
+			}
+			ai++
+		}
+	}
+	return out
+}
+
 func fingerprintCompareNodes(nodes []*Node, base []string) {
 	walkSecretSites(nodes, base, func(sites redactionSiteList) bool {
 		fingerprintSecretSites(sites)

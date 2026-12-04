@@ -27,7 +27,7 @@ import (
 //   3. Edge cases: nil tree, empty tree, missing/partial paths, and one-sided
 //      compare (added/deleted secret subtrees).
 //   4. Static SSOT guard: exactly one parent-prefix calculation and one
-//      navigatePathWidth call across ast_format.go / ast_redact.go, inside
+//      navigateWalk call across ast_format.go / ast_redact.go, inside
 //      selectScoped, with every redacted entry point delegating to the shared
 //      pipeline.
 
@@ -634,16 +634,322 @@ func TestScopedRenderEdgeCases17277(t *testing.T) {
 	})
 }
 
+// TestScopedRenderSingleKeyDescentNoLeak17277 pins the P0 security invariant
+// from Round-1 review: when a caller's selector omits an `args: 1` container's
+// instance token (e.g. `api-auth user password`, `api-auth key secret`,
+// `dynamic-dns provider password`), navigateWalk still descends by single-key
+// matching. selectScoped must redact/fingerprint each cloned match under its
+// own full unshifted AST ancestor prefix from navigateWalk(..., true) rather
+// than the shortened selector prefix, so credentialShapePositionWalker17806
+// never shifts left and leaks cleartext on ANY of the 6 redacted surfaces.
+func TestScopedRenderSingleKeyDescentNoLeak17277(t *testing.T) {
+	const (
+		leakUserAlice    = "LEAK-APIAUTH-ALICE-17277"
+		leakUserAliceNew = "LEAK-APIAUTH-ALICE-NEW-17277"
+		leakUserBob      = "LEAK-APIAUTH-BOB-17277"
+		leakAPIKey       = "LEAK-APIAUTH-KEY-17277"
+		leakAPIKeyNew    = "LEAK-APIAUTH-KEY-NEW-17277"
+		leakDDNSPW       = "LEAK-DDNS-SINGLEKEY-PW-17277"
+		leakDDNSPWNew    = "LEAK-DDNS-SINGLEKEY-PW-NEW-17277"
+		leakArchiveURL   = "LEAK-ARCHIVE-DEEP-URLPW-17277"
+		leakArchivePW    = "LEAK-ARCHIVE-DEEP-PW-17277"
+		leakArchivePWNew = "LEAK-ARCHIVE-DEEP-PW-NEW-17277"
+	)
+
+	apiUserOld := buildRedactTree(t, []string{
+		"set system services web-management api-auth user alice password " + leakUserAlice,
+		"set system services web-management api-auth user bob password " + leakUserBob,
+	})
+	apiUserNew := buildRedactTree(t, []string{
+		"set system services web-management api-auth user alice password " + leakUserAliceNew,
+		"set system services web-management api-auth user bob password " + leakUserBob,
+	})
+
+	apiKeyOld := buildRedactTree(t, []string{
+		"set system services web-management api-auth key k1 secret " + leakAPIKey,
+	})
+	apiKeyNew := buildRedactTree(t, []string{
+		"set system services web-management api-auth key k1 secret " + leakAPIKeyNew,
+	})
+
+	ddnsOld := buildRedactTree(t, []string{
+		"set system services dynamic-dns provider dy password " + leakDDNSPW,
+	})
+	ddnsNew := buildRedactTree(t, []string{
+		"set system services dynamic-dns provider dy password " + leakDDNSPWNew,
+	})
+
+	archiveSiteURL := "scp://user:" + leakArchiveURL + "@host/dir"
+	archiveFlatOld := buildRedactTree(t, []string{
+		`set system archival configuration archive-sites "` + archiveSiteURL + `" password "` + leakArchivePW + `"`,
+	})
+	archiveFlatNew := buildRedactTree(t, []string{
+		`set system archival configuration archive-sites "` + archiveSiteURL + `" password "` + leakArchivePWNew + `"`,
+	})
+	archiveHierOld := parseHierText(t, `system {
+    archival {
+        configuration {
+            archive-sites {
+                "`+archiveSiteURL+`" {
+                    password "`+leakArchivePW+`";
+                }
+            }
+        }
+    }
+}
+`)
+	archiveHierNew := parseHierText(t, `system {
+    archival {
+        configuration {
+            archive-sites {
+                "`+archiveSiteURL+`" {
+                    password "`+leakArchivePWNew+`";
+                }
+            }
+        }
+    }
+}
+`)
+
+	cases := []struct {
+		name         string
+		oldTree      *ConfigTree
+		newTree      *ConfigTree
+		path         []string
+		oldCanaries  []string
+		allCanaries  []string
+		wantNoPrefix []string // tokens that must never leak in set/json/compare displayPrefix
+	}{
+		{
+			name:        "api_auth_user_password_omitted_instance",
+			oldTree:     apiUserOld,
+			newTree:     apiUserNew,
+			path:        []string{"system", "services", "web-management", "api-auth", "user", "password"},
+			oldCanaries: []string{leakUserAlice, leakUserBob},
+			allCanaries: []string{leakUserAlice, leakUserAliceNew, leakUserBob},
+		},
+		{
+			name:        "api_auth_key_secret_omitted_instance",
+			oldTree:     apiKeyOld,
+			newTree:     apiKeyNew,
+			path:        []string{"system", "services", "web-management", "api-auth", "key", "secret"},
+			oldCanaries: []string{leakAPIKey},
+			allCanaries: []string{leakAPIKey, leakAPIKeyNew},
+		},
+		{
+			name:        "ddns_provider_password_omitted_instance",
+			oldTree:     ddnsOld,
+			newTree:     ddnsNew,
+			path:        []string{"system", "services", "dynamic-dns", "provider", "password"},
+			oldCanaries: []string{leakDDNSPW},
+			allCanaries: []string{leakDDNSPW, leakDDNSPWNew},
+		},
+		{
+			name:         "archive_sites_url_leaf_scope",
+			oldTree:      archiveFlatOld,
+			newTree:      archiveFlatNew,
+			path:         []string{"system", "archival", "configuration", "archive-sites", archiveSiteURL},
+			oldCanaries:  []string{leakArchivePW, leakArchiveURL},
+			allCanaries:  []string{leakArchivePW, leakArchivePWNew, leakArchiveURL},
+			wantNoPrefix: []string{leakArchiveURL},
+		},
+		{
+			name:         "archive_sites_deep_url_password_scope",
+			oldTree:      archiveHierOld,
+			newTree:      archiveHierNew,
+			path:         []string{"system", "archival", "configuration", "archive-sites", archiveSiteURL, "password"},
+			oldCanaries:  []string{leakArchivePW},
+			allCanaries:  []string{leakArchivePW, leakArchivePWNew, leakArchiveURL},
+			wantNoPrefix: []string{leakArchiveURL},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearInh, err := tc.oldTree.FormatPathInheritanceForNode(tc.path, -1)
+			if err != nil {
+				t.Fatalf("cleartext FormatPathInheritanceForNode: %v", err)
+			}
+			redInh, err := tc.oldTree.FormatPathInheritanceRedactedForNode(tc.path, -1)
+			if err != nil {
+				t.Fatalf("redacted FormatPathInheritanceRedactedForNode: %v", err)
+			}
+
+			surfaces := []struct {
+				name      string
+				cleartext string
+				redacted  string
+				isCompare bool
+			}{
+				{"hierarchical", tc.oldTree.FormatPath(tc.path), tc.oldTree.FormatPathRedacted(tc.path), false},
+				{"set", tc.oldTree.FormatPathSet(tc.path), tc.oldTree.FormatPathSetRedacted(tc.path), false},
+				{"json", tc.oldTree.FormatPathJSON(tc.path), tc.oldTree.FormatPathJSONRedacted(tc.path), false},
+				{"xml", tc.oldTree.FormatPathXML(tc.path), tc.oldTree.FormatPathXMLRedacted(tc.path), false},
+				{"inheritance", clearInh, redInh, false},
+				{"compare", FormatCompareAtPath(tc.oldTree, tc.newTree, tc.path), FormatCompareRedactedAtPath(tc.oldTree, tc.newTree, tc.path), true},
+			}
+
+			for _, sf := range surfaces {
+				t.Run(sf.name, func(t *testing.T) {
+					if sf.cleartext == "" {
+						t.Fatalf("cleartext %s returned empty", sf.name)
+					}
+					if !sf.isCompare {
+						for _, c := range tc.oldCanaries {
+							if !strings.Contains(sf.cleartext, c) {
+								t.Errorf("cleartext %s positive control lost %q:\n%s", sf.name, c, sf.cleartext)
+							}
+						}
+					} else if !strings.Contains(sf.cleartext, tc.oldCanaries[0]) {
+						t.Errorf("cleartext compare positive control lost %q:\n%s", tc.oldCanaries[0], sf.cleartext)
+					}
+
+					if sf.redacted == "" {
+						t.Fatalf("redacted %s returned empty", sf.name)
+					}
+					for _, c := range tc.allCanaries {
+						if strings.Contains(sf.redacted, c) {
+							t.Errorf("redacted %s LEAKED %q:\n%s", sf.name, c, sf.redacted)
+						}
+					}
+					for _, c := range tc.wantNoPrefix {
+						if strings.Contains(sf.redacted, c) {
+							t.Errorf("redacted %s LEAKED display-prefix token %q:\n%s", sf.name, c, sf.redacted)
+						}
+					}
+					if !strings.Contains(sf.redacted, SecretDataPlaceholder) {
+						t.Errorf("redacted %s omitted %s:\n%s", sf.name, SecretDataPlaceholder, sf.redacted)
+					}
+					if sf.isCompare {
+						if !strings.Contains(sf.redacted, "[secret fingerprint removed:") {
+							t.Errorf("redacted compare missing removed fingerprint metadata:\n%s", sf.redacted)
+						}
+						if !strings.Contains(sf.redacted, "[secret fingerprint added:") {
+							t.Errorf("redacted compare missing added fingerprint metadata:\n%s", sf.redacted)
+						}
+					}
+				})
+			}
+
+			// Equal-secret compare must yield "" (no false diff, no leak).
+			if same := FormatCompareRedactedAtPath(tc.oldTree, tc.oldTree.Clone(), tc.path); same != "" {
+				t.Errorf("equal-secret FormatCompareRedactedAtPath = %q, want empty", same)
+			}
+		})
+	}
+}
+
+// TestScopedRenderClusterNodeInheritance17277 verifies explicit cluster nodeID
+// (>= 0) inheritance expansion with `${node}` and `apply-groups-except` through
+// the shared formatPathInheritance -> selectScoped pipeline.
+func TestScopedRenderClusterNodeInheritance17277(t *testing.T) {
+	const (
+		leakNode0 = "LEAK-NODE0-SNMP-17277"
+		leakNode1 = "LEAK-NODE1-SNMP-17277"
+		leakBase  = "LEAK-BASE-SNMP-17277"
+	)
+	tree := parseHierText(t, `groups {
+    node0 {
+        system { host-name fw-node0; }
+        snmp {
+            community `+leakNode0+` {
+                authorization read-only;
+            }
+        }
+    }
+    node1 {
+        system { host-name fw-node1; }
+        snmp {
+            community `+leakNode1+` {
+                authorization read-only;
+            }
+        }
+    }
+    g-base {
+        snmp {
+            community `+leakBase+` {
+                authorization read-only;
+            }
+        }
+    }
+}
+apply-groups [ "${node}" g-base ];
+snmp {
+    apply-groups-except g-base;
+}
+`)
+
+	for _, tc := range []struct {
+		nodeID       int
+		wantHost     string
+		wantGroup    string
+		wantClearSec string
+		forbidClear  []string
+	}{
+		{
+			nodeID:       0,
+			wantHost:     "fw-node0",
+			wantGroup:    "was inherited from group 'node0'",
+			wantClearSec: leakNode0,
+			forbidClear:  []string{leakNode1, leakBase},
+		},
+		{
+			nodeID:       1,
+			wantHost:     "fw-node1",
+			wantGroup:    "was inherited from group 'node1'",
+			wantClearSec: leakNode1,
+			forbidClear:  []string{leakNode0, leakBase},
+		},
+	} {
+		t.Run(fmt.Sprintf("node%d", tc.nodeID), func(t *testing.T) {
+			sysRed, err := tree.FormatPathInheritanceRedactedForNode([]string{"system"}, tc.nodeID)
+			if err != nil {
+				t.Fatalf("system inheritance node%d: %v", tc.nodeID, err)
+			}
+			if !strings.Contains(sysRed, tc.wantHost) || !strings.Contains(sysRed, tc.wantGroup) {
+				t.Errorf("node%d system inheritance missing %q / %q:\n%s", tc.nodeID, tc.wantHost, tc.wantGroup, sysRed)
+			}
+
+			snmpClear, err := tree.FormatPathInheritanceForNode([]string{"snmp", "community"}, tc.nodeID)
+			if err != nil {
+				t.Fatalf("cleartext snmp inheritance node%d: %v", tc.nodeID, err)
+			}
+			if !strings.Contains(snmpClear, tc.wantClearSec) {
+				t.Fatalf("cleartext node%d snmp lost %q:\n%s", tc.nodeID, tc.wantClearSec, snmpClear)
+			}
+			for _, f := range tc.forbidClear {
+				if strings.Contains(snmpClear, f) {
+					t.Errorf("cleartext node%d snmp unexpectedly included %q (apply-groups-except or wrong node):\n%s", tc.nodeID, f, snmpClear)
+				}
+			}
+
+			snmpRed, err := tree.FormatPathInheritanceRedactedForNode([]string{"snmp", "community"}, tc.nodeID)
+			if err != nil {
+				t.Fatalf("redacted snmp inheritance node%d: %v", tc.nodeID, err)
+			}
+			if !strings.Contains(snmpRed, SecretDataPlaceholder) || !strings.Contains(snmpRed, tc.wantGroup) {
+				t.Errorf("redacted node%d snmp missing placeholder or inheritance annotation:\n%s", tc.nodeID, snmpRed)
+			}
+			for _, sec := range []string{leakNode0, leakNode1, leakBase} {
+				if strings.Contains(snmpRed, sec) {
+					t.Errorf("redacted node%d snmp LEAKED %q:\n%s", tc.nodeID, sec, snmpRed)
+				}
+			}
+		})
+	}
+}
+
 // TestScopedRenderSingleSourceOfTruth17277 enforces the #17277 structural
 // acceptance criteria so duplicated scoped pipelines cannot creep back in:
 //   - Exactly 1 `len(path)-width` / `len(path)-consumed` parent-prefix slice
 //     across all pkg/config/ast_*.go files, inside selectScoped.
-//   - Exactly 1 navigatePathWidth call (and 0 navigatePath calls) across
-//     ast_format.go and ast_redact.go, inside selectScoped.
+//   - Exactly 1 navigateWalk call (and 0 navigatePathWidth / navigatePath calls)
+//     across ast_format.go and ast_redact.go, inside selectScoped.
 //   - Every redacted scoped entry point in ast_redact.go delegates directly to
 //     the shared renderScoped* / formatPathInheritance / formatCompareAtPath
-//     helpers without calling navigatePath*, redactNodes,
-//     fingerprintCompareNodes, or maskSecretPathComponents15942 directly.
+//     helpers without calling navigateWalk / navigatePath*, redactNodes,
+//     fingerprintCompareNodes, maskDisplayPrefix, or
+//     maskSecretPathComponents15942 directly.
 func TestScopedRenderSingleSourceOfTruth17277(t *testing.T) {
 	prefixRe := regexp.MustCompile(`len\(path\)\s*-\s*(?:width|consumed)`)
 
@@ -676,7 +982,7 @@ func TestScopedRenderSingleSourceOfTruth17277(t *testing.T) {
 	}
 
 	fset := token.NewFileSet()
-	var navWidthCallers, navCallers []string
+	var navWalkCallers, navWidthCallers, navCallers []string
 	redactedEntrypoints := map[string]bool{
 		"FormatPathRedacted":                   true,
 		"FormatPathSetRedacted":                true,
@@ -687,10 +993,12 @@ func TestScopedRenderSingleSourceOfTruth17277(t *testing.T) {
 		"FormatCompareRedactedAtPath":          true,
 	}
 	forbiddenDirectCalls := map[string]bool{
+		"navigateWalk":                  true,
 		"navigatePath":                  true,
 		"navigatePathWidth":             true,
 		"redactNodes":                   true,
 		"fingerprintCompareNodes":       true,
+		"maskDisplayPrefix":             true,
 		"maskSecretPathComponents15942": true,
 	}
 	seenEntrypoints := make(map[string]bool)
@@ -719,6 +1027,8 @@ func TestScopedRenderSingleSourceOfTruth17277(t *testing.T) {
 					return true
 				}
 				switch ident.Name {
+				case "navigateWalk":
+					navWalkCallers = append(navWalkCallers, file+":"+fnName)
 				case "navigatePathWidth":
 					navWidthCallers = append(navWidthCallers, file+":"+fnName)
 				case "navigatePath":
@@ -733,8 +1043,11 @@ func TestScopedRenderSingleSourceOfTruth17277(t *testing.T) {
 		}
 	}
 
-	if len(navWidthCallers) != 1 || navWidthCallers[0] != "ast_format.go:selectScoped" {
-		t.Errorf("navigatePathWidth callers in ast_format.go/ast_redact.go = %v, want [ast_format.go:selectScoped]", navWidthCallers)
+	if len(navWalkCallers) != 1 || navWalkCallers[0] != "ast_format.go:selectScoped" {
+		t.Errorf("navigateWalk callers in ast_format.go/ast_redact.go = %v, want [ast_format.go:selectScoped]", navWalkCallers)
+	}
+	if len(navWidthCallers) != 0 {
+		t.Errorf("navigatePathWidth callers in ast_format.go/ast_redact.go = %v, want none (use selectScoped)", navWidthCallers)
 	}
 	if len(navCallers) != 0 {
 		t.Errorf("navigatePath callers in ast_format.go/ast_redact.go = %v, want none (use selectScoped)", navCallers)

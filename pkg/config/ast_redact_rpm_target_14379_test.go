@@ -93,7 +93,7 @@ func TestRPMTargetBareAndAddressSpellingsRedacted14379(t *testing.T) {
 				}
 			}
 			// FormatCompare routes through FormatCompareRedacted, which
-			// shares urlLeafIndices via fingerprintRedactedClone.
+			// shares urlLeafIndices via selectScoped(..., scopedCompareRedacted).
 			diff := FormatCompareRedacted(&ConfigTree{}, tree)
 			if strings.Contains(diff, rpmTargetSecret14379) || strings.Contains(diff, "user:") {
 				t.Errorf("%s: FormatCompareRedacted leaked the planted credential:\n%s", tc.name, diff)

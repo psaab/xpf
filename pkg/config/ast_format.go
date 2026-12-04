@@ -71,30 +71,32 @@ const (
 )
 
 // scopedSelection is the shared result of the scoped show pipeline (#17277):
-// navigate unredacted -> compute true parentPrefix -> (clone & redact) -> format.
-// parentPrefix is always the true unmasked ancestor prefix passed to redaction
-// so context-gated predicates see ancestors consumed by navigation (#15979).
-// displayPrefix is the prefix emitted into output context (set lines, JSON
-// parentPath, compare [edit …] headers): equal to parentPrefix in cleartext
-// mode, and masked through maskSecretPathComponents15942 in redacted modes
-// (#15942 / #15973).
+// navigate unredacted -> (clone & redact per-match under true AST ancestry) ->
+// format. displayPrefix is the ONLY prefix exposed to renderers (set lines,
+// JSON parentPath, compare [edit …] headers): equal to the caller's selector
+// prefix in cleartext mode, and masked through maskDisplayPrefix in redacted
+// modes (#15942 / #15973), so no renderer can accidentally read an unmasked
+// ancestor slice.
 type scopedSelection struct {
 	matches       []*Node
-	parentPrefix  []string
 	displayPrefix []string
 	wholeTree     bool
 }
 
-// selectScoped resolves path on t (unredacted), derives parentPrefix once from
-// navigatePathWidth's true consumed width, and applies mode.
+// selectScoped resolves path on t (unredacted), derives the selector parent
+// prefix once from navigateWalk's true consumed width, and applies mode.
 //
 // Navigating BEFORE redacting preserves paths that name a masked identity token
 // (`snmp community <name>`, credential-bearing `archive-sites <url>`, #15942).
-// Deriving parentPrefix from the true consumed width — rather than a heuristic
-// suffix match against node keys — stays exact when an ancestor repeats the
-// terminal key (#5717), and passing that true prefix as the redaction base
-// ensures every context-gated predicate fires identically across every scoped
-// render surface (#15979).
+// Deriving the selector prefix from the true consumed width — rather than a
+// heuristic suffix match against node keys — stays exact when an ancestor
+// repeats the terminal key (#5717). In redacted modes, navigateWalk captures
+// each match's full AST ancestry so single-key selector descent that omits an
+// `args: 1` container's instance token (e.g. `api-auth user password`,
+// `api-auth key secret`, `dynamic-dns provider password`) still passes the
+// unshifted AST ancestor prefix to redactNodes / fingerprintCompareNodes
+// (#15979, #17277), and maskDisplayPrefix checks both the selector prefix and
+// each match's true ancestry so displayPrefix never leaks a secret token.
 func selectScoped(t *ConfigTree, path []string, mode scopedRenderMode) scopedSelection {
 	if t == nil {
 		return scopedSelection{}
@@ -115,29 +117,33 @@ func selectScoped(t *ConfigTree, path []string, mode scopedRenderMode) scopedSel
 		}
 		return sel
 	}
-	matches, width := navigatePathWidth(t.Children, path)
-	if len(matches) == 0 {
+	matches, rendered, width := navigateWalk(t.Children, path, mode != scopedCleartext)
+	if (mode == scopedCleartext && len(matches) == 0) || (mode != scopedCleartext && len(rendered) == 0) {
 		return scopedSelection{}
 	}
 	parentPrefix := append([]string(nil), path[:len(path)-width]...)
-	sel := scopedSelection{
-		matches:       matches,
-		parentPrefix:  parentPrefix,
-		displayPrefix: parentPrefix,
+	if mode == scopedCleartext {
+		return scopedSelection{
+			matches:       matches,
+			displayPrefix: parentPrefix,
+		}
 	}
-	switch mode {
-	case scopedRedacted:
-		clones := cloneNodes(matches)
-		redactNodes(clones, parentPrefix)
-		sel.matches = clones
-		sel.displayPrefix = maskSecretPathComponents15942(parentPrefix)
-	case scopedCompareRedacted:
-		clones := cloneNodes(matches)
-		fingerprintCompareNodes(clones, parentPrefix)
-		sel.matches = clones
-		sel.displayPrefix = maskSecretPathComponents15942(parentPrefix)
+	clones := make([]*Node, len(rendered))
+	for i, m := range rendered {
+		clone := cloneNodes([]*Node{m.node})[0]
+		ancestorLen := len(m.path) - len(m.node.Keys)
+		ancestorPrefix := m.path[:ancestorLen:ancestorLen]
+		if mode == scopedRedacted {
+			redactNodes([]*Node{clone}, ancestorPrefix)
+		} else {
+			fingerprintCompareNodes([]*Node{clone}, ancestorPrefix)
+		}
+		clones[i] = clone
 	}
-	return sel
+	return scopedSelection{
+		matches:       clones,
+		displayPrefix: maskDisplayPrefix(parentPrefix, rendered),
+	}
 }
 
 // renderMatchedNode renders one matched root node for hierarchical and
@@ -1725,7 +1731,7 @@ func orderedSecurityPolicySiblings(parentPath string) bool {
 // order just like the repeated-leaf projection above. Ordered policy arrays
 // merge same-named policy blocks in place and append new siblings in source
 // order. Container objects take precedence over leaf values on malformed mixed
-// shapes, matching nodesToJSON's existing leaf/container collision behavior.
+// shapes, matching nodesToJSONAt's existing leaf/container collision behavior.
 func mergeJSONObjects(dst, src map[string]interface{}) {
 	for key, incoming := range src {
 		existing, ok := dst[key]
