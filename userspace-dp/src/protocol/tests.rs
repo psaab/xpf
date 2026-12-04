@@ -3745,6 +3745,7 @@ fn wire_invariant_default_specimens() {
             linked_zstd_version: "16132-zstd".into(),
             last_snapshot_at: Some(stamp),
             neighbor_replace_applied: Some(true),
+            worker_rx_poll_epochs: vec![19032, 19033],
             unzoned_ingress_denied_total: 107,
             unzoned_egress_denied_total: 211,
             // #18529: distinct sentinels pin all four helper status keys.
@@ -3941,6 +3942,7 @@ fn wire_invariant_default_specimens() {
     s.insert(
         "worker_runtime_status_populated".into(),
         dump(&WorkerRuntimeStatus {
+            rx_poll_epoch: 19032,
             session_volume_high_water: 1,
             cold_path_layout_version: 2,
             cold_path_active_slot_ids: vec![3],

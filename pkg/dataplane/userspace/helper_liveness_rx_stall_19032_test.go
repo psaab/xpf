@@ -1,9 +1,11 @@
 package userspace
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -282,6 +284,261 @@ func TestRXStallRespectsDisarmedGapAndWorkerCountChange19032(t *testing.T) {
 			t.Fatal("worker count resize inherited stale stall timestamps")
 		}
 	})
+
+	t.Run("armed_disarmed_rearmed_after_20m", func(t *testing.T) {
+		t0 := time.Now()
+		tr := newTracker18685(t0)
+		// Armed at t0 with epochs [100, 200].
+		tr.noteAnswered(1, t0)
+		tr.noteStatusWithRXEpochs(1, t0, heartbeats18685(2, t0), []uint64{100, 200}, true)
+
+		// Disarm (e.g., standby / failover) for 20 minutes.
+		tDisarm := t0.Add(time.Second)
+		tr.noteAnswered(1, tDisarm)
+		tr.noteStatusWithRXEpochs(1, tDisarm, heartbeats18685(2, tDisarm), []uint64{100, 200}, false)
+
+		// Re-arm after 20 minutes with the same epoch values: must start a fresh
+		// baseline rather than carrying 20 minutes of stale stall age.
+		tRearm := t0.Add(20 * time.Minute)
+		tr.noteAnswered(1, tRearm)
+		tr.noteStatusWithRXEpochs(1, tRearm, heartbeats18685(2, tRearm), []uint64{100, 200}, true)
+		tr.noteAnswered(1, tRearm.Add(time.Second))
+		tr.noteStatusWithRXEpochs(1, tRearm.Add(time.Second), heartbeats18685(2, tRearm.Add(time.Second)), []uint64{100, 200}, true)
+		if tr.wedgeSuspected(tRearm.Add(time.Second)) {
+			t.Fatalf("re-arm after 20m disarmed window falsely triggered RX stall: %q", tr.currentReason(tRearm.Add(time.Second)))
+		}
+	})
+
+	t.Run("worker_count_shrink_and_regrow_6_to_4_to_6", func(t *testing.T) {
+		t0 := time.Now()
+		tr := newTracker18685(t0)
+		tr.noteAnswered(1, t0)
+		tr.noteStatusWithRXEpochs(1, t0, heartbeats18685(6, t0), []uint64{1, 2, 3, 4, 5, 6}, true)
+
+		t1 := t0.Add(15 * time.Second)
+		tr.noteAnswered(1, t1)
+		tr.noteStatusWithRXEpochs(1, t1, heartbeats18685(4, t1), []uint64{1, 2, 3, 4}, true)
+
+		t2 := t1.Add(15 * time.Second)
+		tr.noteAnswered(1, t2)
+		tr.noteStatusWithRXEpochs(1, t2, heartbeats18685(6, t2), []uint64{1, 2, 3, 4, 5, 6}, true)
+		tr.noteAnswered(1, t2.Add(time.Second))
+		tr.noteStatusWithRXEpochs(1, t2.Add(time.Second), heartbeats18685(6, t2.Add(time.Second)), []uint64{1, 2, 3, 4, 5, 6}, true)
+		if tr.wedgeSuspected(t2.Add(time.Second)) {
+			t.Fatalf("6 -> 4 -> 6 worker resize falsely triggered RX stall: %q", tr.currentReason(t2.Add(time.Second)))
+		}
+	})
+
+	t.Run("zero_heartbeat_resets_worker_rx_baseline", func(t *testing.T) {
+		t0 := time.Now()
+		tr := newTracker18685(t0)
+		tr.noteAnswered(1, t0)
+		tr.noteStatusWithRXEpochs(1, t0, heartbeats18685(2, t0), []uint64{50, 60}, true)
+
+		// Worker 1 reports zero heartbeat (not yet published / restarted slot)
+		// for 15s, then resumes with a fresh heartbeat and epoch 60. Its stall
+		// baseline must have been reset by the zero heartbeat.
+		t1 := t0.Add(15 * time.Second)
+		hbsZero := []time.Time{t1, {}}
+		tr.noteAnswered(1, t1)
+		tr.noteStatusWithRXEpochs(1, t1, hbsZero, []uint64{51, 60}, true)
+
+		t2 := t1.Add(time.Second)
+		tr.noteAnswered(1, t2)
+		tr.noteStatusWithRXEpochs(1, t2, heartbeats18685(2, t2), []uint64{52, 60}, true)
+		tr.noteAnswered(1, t2.Add(time.Second))
+		tr.noteStatusWithRXEpochs(1, t2.Add(time.Second), heartbeats18685(2, t2.Add(time.Second)), []uint64{53, 60}, true)
+		if tr.wedgeSuspected(t2.Add(time.Second)) {
+			t.Fatalf("zero heartbeat did not reset worker 1 RX baseline: %q", tr.currentReason(t2.Add(time.Second)))
+		}
+	})
+}
+
+// TestKillReasonRespectsLongBoundAndLargerDuration19032 (review Seat 2 #1):
+// killReason must gate BOTH heartbeat-freeze and RX-stall branches on
+// >= helperWorkerFrozenKillAfter matching killDue, and when both exceed the
+// kill bound must attribute to whichever has the larger duration.
+func TestKillReasonRespectsLongBoundAndLargerDuration19032(t *testing.T) {
+	t.Run("rx_stall_at_kill_bound_beats_sub_kill_heartbeat_freeze", func(t *testing.T) {
+		t0 := time.Now()
+		tr := newTracker18685(t0)
+		epochs := []uint64{77, 100}
+		tr.noteAnswered(1, t0)
+		tr.noteStatusWithRXEpochs(1, t0, heartbeats18685(2, t0), epochs, true)
+
+		// Worker 0's RX poll stalls for > helperWorkerFrozenKillAfter (2m),
+		// while worker 1's heartbeat freezes only in the last 15s (between
+		// helperWorkerFrozenAfter=10s and helperWorkerFrozenKillAfter=2m).
+		totalSecs := int((helperWorkerFrozenKillAfter + 5*time.Second) / time.Second)
+		hbFreezeStart := t0.Add(time.Duration(totalSecs-15) * time.Second)
+		for sec := 1; sec <= totalSecs; sec++ {
+			now := t0.Add(time.Duration(sec) * time.Second)
+			epochs[1] += 1000
+			hbs := []time.Time{now, now}
+			if !now.Before(hbFreezeStart) {
+				hbs[1] = hbFreezeStart
+			}
+			tr.noteAnswered(1, now)
+			tr.noteStatusWithRXEpochs(1, now, hbs, epochs, true)
+		}
+		end := t0.Add(time.Duration(totalSecs) * time.Second)
+		due, _ := tr.killDue(end)
+		if !due {
+			t.Fatal("expected killDue when rxStallOldest >= helperWorkerFrozenKillAfter")
+		}
+		reason := tr.killReason(end)
+		if !strings.Contains(reason, "worker 0 rx poll epoch stalled at 77") {
+			t.Fatalf("killReason = %q, want worker 0 rx poll epoch stalled (not sub-kill 15s heartbeat)", reason)
+		}
+	})
+
+	t.Run("both_past_kill_bound_attributes_longer_duration", func(t *testing.T) {
+		t0 := time.Now()
+		tr := newTracker18685(t0)
+		epochs := []uint64{88, 100}
+		tr.noteAnswered(1, t0)
+		tr.noteStatusWithRXEpochs(1, t0, heartbeats18685(2, t0), epochs, true)
+
+		// Worker 0 RX-stalls from t0; worker 1 heartbeat freezes at t0+10s.
+		// At t0 + 2m20s, rxStallOldest (2m20s) > hbOldest (2m10s) >= 2m.
+		totalSecs := int((helperWorkerFrozenKillAfter + 20*time.Second) / time.Second)
+		hbFreezeStart := t0.Add(10 * time.Second)
+		for sec := 1; sec <= totalSecs; sec++ {
+			now := t0.Add(time.Duration(sec) * time.Second)
+			epochs[1] += 1000
+			hbs := []time.Time{now, now}
+			if !now.Before(hbFreezeStart) {
+				hbs[1] = hbFreezeStart
+			}
+			tr.noteAnswered(1, now)
+			tr.noteStatusWithRXEpochs(1, now, hbs, epochs, true)
+		}
+		end := t0.Add(time.Duration(totalSecs) * time.Second)
+		if reason := tr.killReason(end); !strings.Contains(reason, "worker 0 rx poll epoch stalled at 88") {
+			t.Fatalf("killReason = %q, want longer-duration worker 0 rx poll stall", reason)
+		}
+	})
+}
+
+// TestNonStatusAnsweredRPCsCannotPreArmClearHysteresisDuringRXStall19032
+// (review Seat 2 #2): answering unrelated control RPCs while a worker is still
+// RX-stalled must NOT accumulate healthySince/healthyTrips and allow the very
+// first recovering status to clear the wedge verdict immediately.
+func TestNonStatusAnsweredRPCsCannotPreArmClearHysteresisDuringRXStall19032(t *testing.T) {
+	t0 := time.Now()
+	tr := newTracker18685(t0)
+	epochs := []uint64{10, 20}
+	tr.noteAnswered(1, t0)
+	tr.noteStatusWithRXEpochs(1, t0, heartbeats18685(2, t0), epochs, true)
+
+	// Stall worker 1 past helperWorkerFrozenAfter + confirmation streak.
+	for sec := 1; sec <= 12; sec++ {
+		now := t0.Add(time.Duration(sec) * time.Second)
+		epochs[0] += 100
+		tr.noteAnswered(1, now)
+		tr.noteStatusWithRXEpochs(1, now, heartbeats18685(2, now), epochs, true)
+	}
+	tStalled := t0.Add(12 * time.Second)
+	if !tr.wedgeSuspected(tStalled) {
+		t.Fatal("expected wedgeSuspected after RX stall")
+	}
+
+	// Simulate 10s of non-status control RPC answers (e.g. update_neighbors)
+	// with NO status poll in between while worker 1 is still stalled.
+	for sec := 13; sec <= 22; sec++ {
+		tr.noteAnswered(1, t0.Add(time.Duration(sec)*time.Second))
+	}
+
+	// First recovering status poll: MUST NOT clear immediately!
+	tRecover := t0.Add(23 * time.Second)
+	epochs[0] += 100
+	epochs[1] += 100
+	tr.noteAnswered(1, tRecover)
+	tr.noteStatusWithRXEpochs(1, tRecover, heartbeats18685(2, tRecover), epochs, true)
+	if !tr.wedgeSuspected(tRecover) {
+		t.Fatal("non-status RPC answers during RX stall pre-armed clear hysteresis and cleared verdict on first recovering status")
+	}
+
+	// Sustained healthy answers for the full clear window clear the verdict.
+	for sec := 24; sec <= 30; sec++ {
+		now := t0.Add(time.Duration(sec) * time.Second)
+		epochs[0] += 100
+		epochs[1] += 100
+		tr.noteAnswered(1, now)
+		tr.noteStatusWithRXEpochs(1, now, heartbeats18685(2, now), epochs, true)
+	}
+	if tr.wedgeSuspected(t0.Add(30 * time.Second)) {
+		t.Fatal("verdict did not clear after full healthy hysteresis following recovery")
+	}
+}
+
+// TestResetWorkerRXPollTrackingClearsInPlaceRebindBaseline19032 (review Seat 2 #3):
+// in-place worker teardown/rebind (stop_workers / rebind) keeps the same worker
+// count; resetWorkerRXPollTracking must drop pre-rebind baselines cleanly.
+func TestResetWorkerRXPollTrackingClearsInPlaceRebindBaseline19032(t *testing.T) {
+	t0 := time.Now()
+	tr := newTracker18685(t0)
+	tr.noteAnswered(1, t0)
+	tr.noteStatusWithRXEpochs(1, t0, heartbeats18685(4, t0), []uint64{10, 20, 30, 40}, true)
+
+	// In-place stop_workers / rebind 30s later with same worker count and an
+	// overlapping epoch value on worker 0.
+	tr.resetWorkerRXPollTracking()
+	t1 := t0.Add(30 * time.Second)
+	tr.noteAnswered(1, t1)
+	tr.noteStatusWithRXEpochs(1, t1, heartbeats18685(4, t1), []uint64{10, 1, 1, 1}, true)
+	tr.noteAnswered(1, t1.Add(time.Second))
+	tr.noteStatusWithRXEpochs(1, t1.Add(time.Second), heartbeats18685(4, t1.Add(time.Second)), []uint64{10, 2, 2, 2}, true)
+	if tr.wedgeSuspected(t1.Add(time.Second)) {
+		t.Fatalf("in-place rebind inherited pre-rebind RX-poll baseline: %q", tr.currentReason(t1.Add(time.Second)))
+	}
+}
+
+// TestStatusLoopDetectsRXStallWithFreshHeartbeat19032 (review Seat 3 #1):
+// drives the real Manager.statusLoop wiring (process_status.go) with armed
+// statuses carrying fresh WorkerHeartbeats and stalled WorkerRXPollEpochs[1],
+// proving reverting process_status.go's RX-epoch forwarding turns this cell RED.
+func TestStatusLoopDetectsRXStallWithFreshHeartbeat19032(t *testing.T) {
+	oldInterval, oldFrozen := statusLoopInterval, helperWorkerFrozenAfter
+	statusLoopInterval, helperWorkerFrozenAfter = 10*time.Millisecond, 120*time.Millisecond
+	t.Cleanup(func() { statusLoopInterval, helperWorkerFrozenAfter = oldInterval, oldFrozen })
+
+	m, _ := stalePollManager16653(t)
+	var tick atomic.Uint64
+	m.controlRequestHook = func(req ControlRequest, status *ProcessStatus) error {
+		st := armedStatus16653()
+		if req.Type == "status" {
+			now := time.Now()
+			n := tick.Add(1)
+			st.WorkerHeartbeats = []time.Time{now, now, now}
+			// Worker 0 and 2 advance every poll; worker 1 stays stuck at 500
+			// while its heartbeat remains fresh.
+			st.WorkerRXPollEpochs = []uint64{100 + n, 500, 200 + n}
+		}
+		if status != nil {
+			*status = *st
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.statusLoop(ctx, false) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if m.HelperWedgeSuspected() && m.HelperElectionNotReady() {
+			reason := m.HelperElectionReason()
+			if !strings.Contains(reason, "worker 1") || !strings.Contains(reason, "rx poll epoch stalled at 500") {
+				t.Fatalf("statusLoop raised unexpected reason: %q", reason)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("statusLoop never raised RX-stall wedge verdict after %d polls (suspected=%v notReady=%v reason=%q)",
+		tick.Load(), m.HelperWedgeSuspected(), m.HelperElectionNotReady(), m.HelperElectionReason())
 }
 
 // TestRXStallConcurrentRaceSafety19032 exercises concurrent status updates and

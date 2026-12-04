@@ -405,3 +405,58 @@ fn status_projection_and_wire_carry_worker_rx_poll_epochs_backcompat_19032() {
         serde_json::from_str(r#"{"pid":123,"forwarding_armed":true}"#).expect("decode legacy");
     assert!(legacy.worker_rx_poll_epochs.is_empty());
 }
+
+/// #19032 (review Seat 3): drive the real `server::helpers::status::project_status`
+/// call site against a `ServerState` with registered worker handles so deleting
+/// `state.status.worker_rx_poll_epochs = state.afxdp.worker_rx_poll_epochs()`
+/// in `server/helpers/status.rs` turns this cell RED.
+#[test]
+fn project_status_publishes_worker_rx_poll_epochs_19032() {
+    let mk_handle = |epoch: u64| {
+        let atomics = Arc::new(WorkerRuntimeAtomics::new());
+        atomics.store_rx_poll_epoch(epoch);
+        WorkerHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            heartbeat: Arc::new(AtomicU64::new(monotonic_nanos())),
+            commands: Arc::new(Mutex::new(VecDeque::new())),
+            session_export_ack: Arc::new(AtomicU64::new(0)),
+            cos_status: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            runtime_atomics: atomics,
+            cold_path_atomics: Arc::new(crate::afxdp::cold_path_hist::WorkerColdPathAtomics::new()),
+        }
+    };
+
+    let mut afxdp = Coordinator::new();
+    afxdp
+        .workers
+        .register(0, WorkerRuntimeRecord::for_test(mk_handle(41)), None);
+    afxdp
+        .workers
+        .register(1, WorkerRuntimeRecord::for_test(mk_handle(73)), None);
+
+    let mut state = crate::server::ServerState {
+        status: crate::protocol::ProcessStatus::default(),
+        snapshot: None,
+        afxdp,
+        state_writer: Arc::new(crate::state_writer::StateWriter::new()),
+        quarantined_after_panic: false,
+        snapshot_policy_mismatch_total: 0,
+    };
+
+    crate::server::helpers::status::project_status(&mut state);
+    assert_eq!(
+        state.status.worker_rx_poll_epochs,
+        vec![41, 73],
+        "project_status must project worker_rx_poll_epochs from Coordinator"
+    );
+    assert_eq!(state.status.worker_heartbeats.len(), 2);
+    assert_eq!(state.status.worker_runtime.len(), 2);
+    assert_eq!(state.status.worker_runtime[0].rx_poll_epoch, 41);
+    assert_eq!(state.status.worker_runtime[1].rx_poll_epoch, 73);
+
+    let wire = serde_json::to_string(&state.status).expect("serialize projected status");
+    assert!(
+        wire.contains("\"worker_rx_poll_epochs\":[41,73]"),
+        "projected ProcessStatus JSON must carry worker_rx_poll_epochs: {wire}"
+    );
+}

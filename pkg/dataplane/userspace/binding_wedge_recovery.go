@@ -274,6 +274,9 @@ func (m *Manager) maybeAutoRebindBusyBindingsLocked(now time.Time, repaired bool
 		slog.Warn("userspace: auto-rebind for stuck XSK bindings failed", "err", err)
 		return
 	}
+	// #19032: fresh worker threads were spawned in place; reset RX-poll epoch
+	// baselines before subsequent status polls compare against them.
+	m.liveTrack.resetWorkerRXPollTracking()
 	if err := m.applyHelperStatusLocked(&status); err != nil {
 		slog.Warn("userspace: auto-rebind status sync failed", "err", err)
 	}

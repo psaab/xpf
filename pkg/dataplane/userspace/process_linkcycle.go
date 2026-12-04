@@ -714,6 +714,9 @@ func (m *Manager) PrepareLinkCycle() error {
 			"err", err)
 		return fmt.Errorf("userspace: stop_workers before link cycle: %w", err)
 	}
+	// #19032: workers were torn down in place; clear per-worker RX-poll epoch
+	// baselines so post-rebind workers start fresh even when count is unchanged.
+	m.liveTrack.resetWorkerRXPollTracking()
 	// #9770: stop_workers landed (full stop: workers joined, authority cleared),
 	// orphaning pre-stop rows the spawn clear predates. Reclaim them under the
 	// session fence before the link cycles and rebind republishes. Never runs on
@@ -883,6 +886,10 @@ func (m *Manager) notifyLinkCycle(release bool) error {
 			"err", err)
 		return fmt.Errorf("userspace: rebind after link cycle: %w", err)
 	}
+	// #19032: fresh worker threads were spawned in place; reset RX-poll epoch
+	// baselines so new workers starting from epoch 0/1 are not compared against
+	// pre-rebind epochs.
+	m.liveTrack.resetWorkerRXPollTracking()
 	// SCOPE of the error contract, deliberately narrow and mirroring
 	// PrepareLinkCycle's: this function reports whether the REBIND landed, and
 	// nothing else. The status apply is logged but NOT folded in.
