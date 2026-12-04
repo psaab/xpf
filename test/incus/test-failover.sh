@@ -2669,6 +2669,30 @@ ha_crash_resume_at() {
 		printf '%s\n' "$failover_at_seconds"
 	fi
 }
+# ha_crash_event_sec <resume_spec> -- #19206: derive the integer --event-sec
+# from floor(T) of ha_crash_resume_at's T[,U] anchor (clamped >= 0), falling
+# back to $failover_at_seconds if unparseable. Keeps the 3 s excused window
+# unwidened while aligning its left edge with iperf3's 1 s reporting buckets so
+# a crash-straddling bucket like [55.001, 56.001] at T=55.036 is not left
+# outside [failover_at_seconds=56, 59].
+ha_crash_event_sec() {
+	local spec="${1:-}" floored
+	if floored=$(python3 -c '
+import math, sys
+parts = sys.argv[1].strip().split(",")
+if len(parts) > 2 or any(part == "" for part in parts):
+    raise SystemExit(1)
+t_lo = float(parts[0])
+unc = float(parts[1]) if len(parts) == 2 else 0.0
+if not math.isfinite(t_lo) or not math.isfinite(unc) or unc < 0.0:
+    raise SystemExit(1)
+print(max(0, math.floor(t_lo)))
+' "$spec" 2>/dev/null) && [[ "$floored" =~ ^[0-9]+$ ]]; then
+		printf '%s\n' "$floored"
+	else
+		printf '%s\n' "$failover_at_seconds"
+	fi
+}
 LOCAL_IPERF_LOG="${TMPDIR:-/var/worktrees/.cache/tmpdir}/iperf3-failover.$$.json-stream.log"
 LOCAL_IPERF_METRICS="${TMPDIR:-/var/worktrees/.cache/tmpdir}/iperf3-failover.$$.metrics.json"
 LOCAL_IPERF_GATE_ERR="${LOCAL_IPERF_METRICS}.gate.err"
@@ -2679,12 +2703,16 @@ iperf_gate_reason=""
 if ! incus exec "$CLUSTER_LAN_HOST" -- cat /tmp/iperf3-failover.log \
 	>"$LOCAL_IPERF_LOG" 2>/dev/null; then
 	printf '{"ok":false,"error":"metrics_capture_failed"}\n' >"$LOCAL_IPERF_METRICS"
-elif ! python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
-	"$LOCAL_IPERF_LOG" --event-sec "$failover_at_seconds" \
-	"${planned_move_args[@]}" --event-window-sec 3 \
-	--resume-event-sec "$(ha_crash_resume_at "$LOCAL_IPERF_LOG")" \
-	>"$LOCAL_IPERF_METRICS" 2>"$LOCAL_IPERF_PRODUCER_ERR"; then
-	printf '{"ok":false,"error":"metrics_parse_failed"}\n' >"$LOCAL_IPERF_METRICS"
+else
+	crash_resume_spec=$(ha_crash_resume_at "$LOCAL_IPERF_LOG")
+	crash_event_sec=$(ha_crash_event_sec "$crash_resume_spec")
+	if ! python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+		"$LOCAL_IPERF_LOG" --event-sec "$crash_event_sec" \
+		"${planned_move_args[@]}" --event-window-sec 3 \
+		--resume-event-sec "$crash_resume_spec" \
+		>"$LOCAL_IPERF_METRICS" 2>"$LOCAL_IPERF_PRODUCER_ERR"; then
+		printf '{"ok":false,"error":"metrics_parse_failed"}\n' >"$LOCAL_IPERF_METRICS"
+	fi
 fi
 
 if gate_output=$(ha_metrics_gate "$LOCAL_IPERF_METRICS" 2>"$LOCAL_IPERF_GATE_ERR"); then

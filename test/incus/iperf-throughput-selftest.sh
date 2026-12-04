@@ -158,8 +158,10 @@ grep -qF -- 'oracle_anchor_args=(--straggler-cost)' "$FAILOVER" \
 	|| bad "test-failover.sh must run the stream cells under the #18692 COST policy"
 grep -qF 'COST\ *) cost "${oracle#COST }" ;;' "$FAILOVER" \
 	|| bad "test-failover.sh must score the oracle's COST lines as cost cells (#18692)"
-grep -qF -- '--resume-event-sec "$(ha_crash_resume_at "$LOCAL_IPERF_LOG")" \' "$FAILOVER" \
-	|| bad "test-failover.sh must hand the producer the crash cell's anchor as a resume window (#18692)"
+grep -qF 'crash_resume_spec=$(ha_crash_resume_at "$LOCAL_IPERF_LOG")' "$FAILOVER" \
+	|| bad "test-failover.sh must resolve the crash cell's anchor once into crash_resume_spec (#18692/#19206)"
+grep -qF -- '--resume-event-sec "$crash_resume_spec" \' "$FAILOVER" \
+	|| bad "test-failover.sh must hand the producer the crash cell's anchor as a resume window (#18692/#19206)"
 grep -qF -- 'oracle_anchor_args+=(--failback-epoch "$failback_epoch")' "$FAILOVER" \
 	|| bad "test-failover.sh does not pass the sub-second failback anchor to the stream oracle (#18692)"
 grep -qF 'failback_epoch=$(date +%s.%N) # #18692: sub-second twin of the next line' "$FAILOVER" \
@@ -167,14 +169,21 @@ grep -qF 'failback_epoch=$(date +%s.%N) # #18692: sub-second twin of the next li
 grep -qF 'METRIC\ *) echo "HARNESS_METRIC: ${oracle#METRIC }" ;;' "$FAILOVER" \
 	|| bad "test-failover.sh must record the oracle's METRIC lines as HARNESS_METRIC (#18692)"
 ok "test-failover reads and passes the #18692 sub-second crash/failback anchors"
-# #12618: test-failover applies the same [T, T+3] outside-window budget.
-grep -q -- '--event-sec "$failover_at_seconds"' "$FAILOVER" \
-	|| bad "test-failover.sh does not pass its crash instant to the window-excluded producer"
+# #12618/#19206: test-failover applies the same unwidened [T, T+3] outside-window
+# budget anchored at floor(crash_t_lo) via ha_crash_event_sec (falling back to
+# failover_at_seconds only inside ha_crash_event_sec when unparseable).
+grep -qF 'crash_event_sec=$(ha_crash_event_sec "$crash_resume_spec")' "$FAILOVER" \
+	|| bad "test-failover.sh must derive crash_event_sec via ha_crash_event_sec (#19206)"
+grep -qF -- '--event-sec "$crash_event_sec" \' "$FAILOVER" \
+	|| bad "test-failover.sh does not pass crash_event_sec to the window-excluded producer (#19206)"
+if grep -qF -- '--event-sec "$failover_at_seconds"' "$FAILOVER"; then
+	bad "test-failover.sh must not pass crude integer failover_at_seconds directly as --event-sec (#19206)"
+fi
 # #18617: the harness's own moves are PLANNED (scored, not excused); the
 # behavioural cells near the end of this file drive the recording itself.
 grep -qF -- '"${planned_move_args[@]}" --event-window-sec 3' "$FAILOVER" \
 	|| bad "test-failover.sh does not pass its planned moves to the producer"
-producer_line="$(grep -nF 'elif ! python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \' "$FAILOVER" | head -1 | cut -d: -f1)"
+producer_line="$(grep -nF '"$LOCAL_IPERF_LOG" --event-sec "$crash_event_sec" \' "$FAILOVER" | head -1 | cut -d: -f1)"
 builder_line="$(grep -n '^ha_build_planned_move_args$' "$FAILOVER" | head -1 | cut -d: -f1)"
 [[ -n "$producer_line" && -n "$builder_line" ]] && (( builder_line < producer_line )) \
 	|| bad "test-failover.sh must build the planned-move arguments before the producer call"
@@ -1970,6 +1979,240 @@ if python3 -m unittest discover -s "${SCRIPT_DIR}" -p 'iperf3_sum_parse_test.py'
 else
 	bad "#19123 v4: iperf3_sum_parse_test.py failed"
 fi
+
+# ── #19206: H1 --event-sec derives floor(crash_t_lo) from crash anchor ───────
+event_sec_src="$(awk '$0 == "ha_crash_event_sec() {" {f = 1} f {print} f && $0 == "}" {exit}' "$FAILOVER")"
+[[ -n "$event_sec_src" ]] \
+	|| bad "#19206: could not extract ha_crash_event_sec from test-failover.sh"
+run_crash_event_sec() { # <resume_spec> <fallback failover_at_seconds>
+	(
+		set -euo pipefail
+		# shellcheck disable=SC2034 # read by ha_crash_event_sec fallback
+		failover_at_seconds="$2"
+		eval "$event_sec_src"
+		ha_crash_event_sec "$1"
+	)
+}
+[[ "$(run_crash_event_sec '55.036,0.020' 56)" == "55" ]] \
+	|| bad "#19206: ha_crash_event_sec('55.036,0.020') must floor to 55"
+[[ "$(run_crash_event_sec '55.000' 56)" == "55" ]] \
+	|| bad "#19206: ha_crash_event_sec('55.000') must floor to 55"
+[[ "$(run_crash_event_sec '55.999,0.010' 56)" == "55" ]] \
+	|| bad "#19206: ha_crash_event_sec('55.999,0.010') must floor to 55"
+[[ "$(run_crash_event_sec '64,1' 64)" == "64" ]] \
+	|| bad "#19206: ha_crash_event_sec('64,1') must yield 64"
+[[ "$(run_crash_event_sec '0' 56)" == "0" ]] \
+	|| bad "#19206: ha_crash_event_sec('0') must yield 0"
+[[ "$(run_crash_event_sec '-0.1' 56)" == "0" ]] \
+	|| bad "#19206: ha_crash_event_sec('-0.1') must clamp to 0"
+[[ "$(run_crash_event_sec '-0.1,0.020' 56)" == "0" ]] \
+	|| bad "#19206: ha_crash_event_sec('-0.1,0.020') must clamp to 0"
+for bad_spec in "" "not-a-number" "nan" "inf" "-inf" "55.036,-0.1" "55.036,0.020,1" ",0.020" "55.036,"; do
+	got="$(run_crash_event_sec "$bad_spec" 56)"
+	[[ "$got" == "56" ]] \
+		|| bad "#19206: ha_crash_event_sec('$bad_spec') must fall back to failover_at_seconds=56 (got '$got')"
+done
+ok "#19206: ha_crash_event_sec floors valid T[,U] anchors (clamped >= 0) and falls back on invalid input"
+
+# Reproduce the exact live tcp failure (#19206): failover_at_seconds=56,
+# resolved crash anchor 55.036,0.020, crash-straddling interval [55.001, 56.001]
+# with 5 of 8 streams <= 0.05 Gbit/s, plus late-in-second crash and fail-closed
+# negative controls (outside-window zero before crash and after recovery).
+reg19206_dir="${fixture_dir}/reg19206"
+mkdir -p "$reg19206_dir"
+python3 - "$reg19206_dir" <<'PY'
+import json
+import pathlib
+import sys
+
+out_dir = pathlib.Path(sys.argv[1])
+STREAMS = [5, 7, 9, 11, 13, 15, 17, 19]
+
+def write_stream_log(name, overrides):
+    lines = [
+        {
+            "event": "start",
+            "data": {
+                "connected": [{"socket": s} for s in STREAMS],
+                "test_start": {"protocol": "TCP", "num_streams": len(STREAMS), "duration": 66},
+            },
+        }
+    ]
+    for sec in range(48, 66):
+        start_s = sec + 0.001
+        end_s = sec + 1.001
+        streams = []
+        total = 0.0
+        for s in STREAMS:
+            gbps = overrides.get((s, sec), 1.0)
+            bps = gbps * 1e9
+            total += bps
+            streams.append(
+                {
+                    "socket": s,
+                    "start": start_s,
+                    "end": end_s,
+                    "seconds": 1.0,
+                    "bytes": int(bps / 8),
+                    "bits_per_second": bps,
+                    "retransmits": 0,
+                }
+            )
+        lines.append(
+            {
+                "event": "interval",
+                "data": {
+                    "streams": streams,
+                    "sum": {
+                        "start": start_s,
+                        "end": end_s,
+                        "seconds": 1.0,
+                        "bytes": int(total / 8),
+                        "bits_per_second": total,
+                        "retransmits": 0,
+                    },
+                },
+            }
+        )
+    summ = {
+        "start": 0.0,
+        "end": 66.0,
+        "seconds": 66.0,
+        "bytes": 1,
+        "bits_per_second": 8e9,
+        "retransmits": 0,
+    }
+    lines.append({"event": "end", "data": {"sum_sent": summ, "sum_received": summ, "streams": []}})
+    (out_dir / name).write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+# Exact live tcp #19206 profile: 5 streams <= 0.05 Gbit/s in [55.001, 56.001],
+# stream 7 & 11 low/zero in [56.001, 57.001], stream 11 crawl in [57.001, 58.001]
+# recovering at [58.001, 59.001].
+live_overrides = {
+    (5, 55): 0.0472,
+    (7, 55): 0.0587,
+    (9, 55): 0.0231,
+    (11, 55): 0.0252,
+    (13, 55): 0.0661,
+    (15, 55): 0.0650,
+    (17, 55): 0.0252,
+    (19, 55): 0.0493,
+    (7, 56): 0.0461,
+    (11, 56): 0.0,
+    (11, 57): 0.0294,
+    (11, 58): 0.0860,
+}
+write_stream_log("live-19206.jsonl", live_overrides)
+
+# Pre-crash outside-window failure: zero in [54.001, 55.001] immediately before [55, 58].
+pre_crash_overrides = dict(live_overrides)
+pre_crash_overrides[(5, 54)] = 0.0
+write_stream_log("pre-crash-outside.jsonl", pre_crash_overrides)
+
+# Post-recovery outside-window failure: zero in [62.001, 63.001] after recovery.
+post_recovery_overrides = dict(live_overrides)
+post_recovery_overrides[(11, 62)] = 0.0
+write_stream_log("post-recovery-outside.jsonl", post_recovery_overrides)
+
+# Late-in-second crash at 55.980,0.020 (floor=55): [55.001, 56.001] carries
+# normal pre-crash traffic, [56.001, 57.001] zero (inside [55, 58]),
+# [57.001, 58.001] zero (end 58.001 > 58, excused by --resume-event-sec 55.980,0.020),
+# recovers at [58.001, 59.001].
+write_stream_log(
+    "late-in-second.jsonl",
+    {
+        (11, 56): 0.0,
+        (11, 57): 0.0,
+        (11, 58): 0.5,
+    },
+)
+PY
+
+old_19206_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$reg19206_dir/live-19206.jsonl" --event-sec 56 --event-window-sec 3 --resume-event-sec 55.036,0.020)
+new_19206_sec="$(run_crash_event_sec '55.036,0.020' 56)"
+new_19206_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$reg19206_dir/live-19206.jsonl" --event-sec "$new_19206_sec" --event-window-sec 3 --resume-event-sec 55.036,0.020)
+pre_19206_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$reg19206_dir/pre-crash-outside.jsonl" --event-sec "$new_19206_sec" --event-window-sec 3 --resume-event-sec 55.036,0.020)
+post_19206_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$reg19206_dir/post-recovery-outside.jsonl" --event-sec "$new_19206_sec" --event-window-sec 3 --resume-event-sec 55.036,0.020)
+late_19206_sec="$(run_crash_event_sec '55.980,0.020' 56)"
+late_19206_out=$(python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
+	"$reg19206_dir/late-in-second.jsonl" --event-sec "$late_19206_sec" --event-window-sec 3 --resume-event-sec 55.980,0.020)
+python3 - "$old_19206_out" "$new_19206_out" "$pre_19206_out" "$post_19206_out" "$late_19206_out" <<'PY' \
+	|| bad "#19206: regression assertions on crash-straddling bucket and fail-closed controls failed"
+import json
+import sys
+
+old_m, new_m, pre_m, post_m, late_m = (json.loads(arg) for arg in sys.argv[1:])
+
+# Old --event-sec 56 falsely charges all 5 crash-straddling streams in [55.001, 56.001].
+assert old_m["stream_zero_intervals_outside_events_total"] == 5, old_m
+assert sorted(ev["stream"] for ev in old_m["stream_zero_intervals_outside_events"]) == ["11", "17", "19", "5", "9"], old_m
+assert all(ev["start"] == 55.001 and ev["end"] == 56.001 for ev in old_m["stream_zero_intervals_outside_events"]), old_m
+
+# New --event-sec 55 (floor(55.036)) keeps the exact 3 s window [55, 58]:
+# [55.001, 56.001] and [56.001, 57.001] are inside [55, 58], and stream 11 in
+# [57.001, 58.001] is excused via --resume-event-sec 55.036,0.020.
+assert new_m["stream_zero_intervals_outside_events_total"] == 0, new_m
+assert new_m["stream_zero_intervals_outside_events"] == [], new_m
+assert new_m["stream_zero_intervals_resume_excused_total"] == 1, new_m
+
+# Fail-closed control: pre-crash zero in [54.001, 55.001] STILL fails.
+assert pre_m["stream_zero_intervals_outside_events_total"] == 1, pre_m
+assert pre_m["stream_zero_intervals_outside_events"][0]["stream"] == "5", pre_m
+assert pre_m["stream_zero_intervals_outside_events"][0]["start"] == 54.001, pre_m
+
+# Fail-closed control: post-recovery zero in [62.001, 63.001] STILL fails.
+assert post_m["stream_zero_intervals_outside_events_total"] == 1, post_m
+assert post_m["stream_zero_intervals_outside_events"][0]["stream"] == "11", post_m
+assert post_m["stream_zero_intervals_outside_events"][0]["start"] == 62.001, post_m
+
+# Late-in-second crash at 55.980,0.020 (floor=55): [56.001, 57.001] inside [55, 58],
+# [57.001, 58.001] excused via --resume-event-sec 55.980,0.020.
+assert late_m["stream_zero_intervals_outside_events_total"] == 0, late_m
+assert late_m["stream_zero_intervals_resume_excused_total"] == 1, late_m
+PY
+ok "#19206: floor(crash_t_lo) fixes [55.001, 56.001] straddle without widening the 3 s window or excusing outside zeros"
+
+# End-to-end M1 capture/gate fixture check: ha_crash_resume_at invokes
+# iperf3_sum_parse.py ONCE and wires floor(T_lo)=55 into the real producer.
+m1_19206_root="${reg19206_dir}/m1-root"
+mkdir -p "${m1_19206_root}/test/incus"
+ln -s "${SCRIPT_DIR}/../../scripts" "${m1_19206_root}/scripts"
+parse_count_file="${reg19206_dir}/parse.count"
+cat >"${m1_19206_root}/test/incus/iperf3_sum_parse.py" <<'PY'
+import os
+with open(os.environ["PARSE_COUNT_FILE"], "a", encoding="utf-8") as fh:
+    fh.write("1\n")
+print("55.036 0.020 bounded")
+PY
+m1_19206_summary="$(
+	(
+		set -euo pipefail
+		# shellcheck source=test/incus/ha-assurance-lib.sh
+		source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+		SCRIPT_DIR="${m1_19206_root}/test/incus"
+		CLUSTER_LAN_HOST=fixture
+		# shellcheck disable=SC2034 # used by extracted production fixture
+		failover_at_seconds=56
+		# shellcheck disable=SC2034 # used by extracted production fixture
+		planned_move_args=()
+		PARSE_COUNT_FILE="$parse_count_file"
+		export PARSE_COUNT_FILE
+		incus() { cat "${reg19206_dir}/live-19206.jsonl"; }
+		eval "$gate_fixture"
+		# shellcheck disable=SC2154 # assigned by eval "$gate_output" / fixture
+		printf '%s %s %s %s\n' "$iperf_gate_ok" "$crash_event_sec" "$crash_resume_spec" "$stream_zero_intervals_outside_events_total"
+	)
+)"
+parse_calls="$(wc -l <"$parse_count_file" | tr -d ' ')"
+[[ "$parse_calls" == "1" ]] \
+	|| bad "#19206: M1 capture fixture must invoke iperf3_sum_parse.py once, got ${parse_calls}"
+[[ "$m1_19206_summary" == "true 55 55.036,0.020 0" ]] \
+	|| bad "#19206: M1 capture fixture must derive crash_event_sec=55 and yield 0 outside zeros (got '${m1_19206_summary}')"
+ok "#19206: M1 capture fixture resolves crash anchor once and clears the live tcp straddle end-to-end"
 
 echo
 echo "iperf-throughput-lib self-test: $PASS passed"
