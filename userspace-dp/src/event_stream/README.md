@@ -41,7 +41,8 @@ periodic ACK from the daemon.
 - `budget.rs` — the I/O-thread queue-budget RETIREMENT side
   (`release_dataplane_event_queue_budget`), paired with `producer.rs`
   admission.
-- `codec.rs` — frame layout: 16-byte header
+- `codec/` (`codec/mod.rs`, `codec/wire.rs`, `codec/rt_flow.rs`,
+  `codec/session_sync.rs`, `codec/decode.rs`, `codec/goldens.rs`) — frame layout: 16-byte header
   `[length:u32 LE][type:u8][reserved:3][seq:u64 LE]` followed by the
   payload. Message types: `MSG_SESSION_OPEN`, `MSG_SESSION_CLOSE`,
   `MSG_SESSION_UPDATE`, `MSG_ACK`, `MSG_PAUSE`, `MSG_RESUME`,
@@ -330,7 +331,7 @@ periodic ACK from the daemon.
   likely to shed at the queue budget — size and alert on
   `event_stream_session_create_{sent,dropped}`, not on the close
   counters, when flowexport opens appear missing.
-- `codec_tests.rs`, `producer_tests.rs`, `tests.rs` — co-located.
+- `codec/codec_tests.rs`, `producer_tests.rs`, `tests/mod.rs` (and `tests/*.rs`) — co-located.
 
 ## Why push
 
@@ -371,7 +372,7 @@ cluster-scoped.
   **silently drops** when the channel is full. The internal counter
   is `EventStreamShared.frames_dropped` (`mod.rs`); the surface
   exported through the daemon status JSON is `event_stream_dropped`
-  (see `protocol.rs`). Use `push_delta_lossless()` only when
+  (see `protocol/status.rs`). Use `push_delta_lossless()` only when
   correctness requires every frame and the producer can tolerate
   back-pressure.
 - **Seq allocation is atomic with the channel enqueue (#3878).** Every

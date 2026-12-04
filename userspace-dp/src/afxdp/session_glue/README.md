@@ -185,7 +185,7 @@ worker's behalf, which is the worker-side twin of the repair
 things about it are load-bearing:
 
 - **The worker id is resolved by `Arc` identity, not by position.**
-  `peer_worker_commands` is built in `reconcile/bringup.rs` as
+  `peer_worker_commands` is built in `coordinator/reconcile/bringup.rs` as
   `.filter(|(id, _)| **id != worker_id).map(|(_, queue)| queue.clone())`,
   so the ids are gone by the time the fan-out sees the slice, and its
   order relative to the id-keyed map depends on which worker is excluded.

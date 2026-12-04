@@ -15,8 +15,8 @@ writer to synchronize against.
 |------|---------|
 | `mod.rs` | Re-export hub. |
 | `cos_classify.rs` | Maps a packet's policy / filter / classifier signals to a CoS queue id and an optional DSCP rewrite, then enqueues onto the chosen queue. |
-| `dispatch.rs` | Batch dispatch from descriptor loop into the CoS queue runtime; handles fast-path interface lookup and falls back to the CoS engine. |
-| `drain.rs` | Per-tick drain dispatch + queue-bound / pending-queue helpers. The CoS scheduler constants (`COS_GUARANTEE_QUANTUM_*`, `COS_GUARANTEE_VISIT_NS`, `COS_SURPLUS_ROUND_QUANTUM_BYTES`) live in `cos/queue_service/settle.rs` next to their quantum helpers (#17173). |
+| `dispatch/` | Batch dispatch from descriptor loop into the CoS queue runtime (`dispatch/mod.rs`, `dispatch/cos.rs`, `dispatch/shared_recycle.rs`, `dispatch/slow_path.rs`); handles fast-path interface lookup and falls back to the CoS engine. |
+| `drain/` | Per-tick drain dispatch + queue-bound / pending-queue helpers (`drain/mod.rs`, `drain/phase_backup.rs`, `drain/phase_shaped.rs`, `drain/phase_trivial.rs`). The CoS scheduler constants (`COS_GUARANTEE_QUANTUM_*`, `COS_GUARANTEE_VISIT_NS`, `COS_SURPLUS_ROUND_QUANTUM_BYTES`) live in `cos/queue_service/settle.rs` next to their quantum helpers (#17173). |
 | `rings.rs` | XSK kernel-ring discipline: completion drain, fill submit, RX/TX kernel wake. |
 | `stats.rs` | Per-frame counters and submit-latency histogram bucketing. The sidecar `&mut [u64]` is non-atomic since it's owner-only. |
 | `tcp_segmentation.rs` | TCP segmentation for forwarded frames (extracted in PR #1199). `#[cold]` — segmentation is the slow path; line-rate flows don't enter it. **#5141:** the local-owner fast-path twin of `frame/tcp_segmentation.rs` — it clamps the segmentable payload to the IP-declared datagram end (`declared_l3_end`, IPv4 `total_len` / IPv6 `40 + payload_len`) instead of the raw `&frame[l3..]` backing, so trailing Ethernet slack / appended bytes are never chunked into fresh checksummed segments. Kept byte-identical to the copy-path twin; the admission gate `forwarded_tcp_may_need_segmentation` in `dispatch/mod.rs` clamps the same way. **#5148:** neither the admission gate NOR the builder segments ANY IP fragment — first or non-first. A fragment (IPv4 MF=1 or offset≠0, or an IPv6 Fragment extension header) still carries the fragment-bearing IP header (Identification / MF / offset), so segmenting it would clone that header into every output while rewriting seq/checksum — overlapping offset-0 pseudo-fragments that break reassembly. The gate uses `is_any_fragment` (was the non-first-only `is_non_first_fragment` before #5148) and the builder repeats the guard (defense in depth); any fragment is routed to the normal forwarding path unchanged, matching the sibling #1852 non-first handling. Segmentation is only for WHOLE (unfragmented) over-MTU TCP datagrams. **#5159:** the egress-MTU lookup now uses the ACTUAL interface MTU — the prior `.unwrap_or_default().max(1280)` floored every plain-interface MTU to 1280, the IPv6 *minimum link* MTU, which is NOT an IPv4 floor (IPv4 min is 68). A valid egress MTU of 68–1279 was raised to 1280, so a non-DF TCP datagram whose L3 length fell in `(real_mtu, 1280]` was never flagged/chunked and was submitted OVERSIZE to AF_XDP TX. All three plain-forward sites drop the floor and treat `0` (no egress entry / unknown MTU) as "don't segment" via the now-live `mtu == 0` guard: the admission gate (`forwarded_tcp_may_need_segmentation`, `dispatch/mod.rs`), this TX builder, and the `frame/tcp_segmentation.rs` copy-path twin — kept byte-identical. Any IPv6-minimum floor belongs at interface config, not the per-packet segmenter. **#6125 (DF contract):** the admission gate deliberately does NOT check the IPv4 Don't-Fragment bit — an oversize *whole* transit TCP datagram is re-segmented into within-MTU segments REGARDLESS of DF, a delivery-over-strict-PMTUD choice. Each output is an independent whole IP datagram ≤ MTU (no IP fragmentation → DF-compliant on the wire), and it delivers even where ICMP Frag-Needed is filtered (a common PMTUD black-hole); the cost is that re-segmentation does NOT drive the sender's PMTUD the way a Frag-Needed reply would. Only the non-segmentable oversize classes (UDP/ICMP/ESP/GRE, any IP fragment, unknown egress MTU) route to the `compute_forwarded_egress_ptb` Frag-Needed/PTB path. Adjudicated non-blocking in #6125 (the PR #6123/#5159 hostile review): delivery posture retained; strict PMTUD (DF → PTB) would be an explicit config knob, not the default. |
@@ -37,7 +37,7 @@ and the status snapshot has a deliberate precedence between them:
   fault — renders a message into the `last_error` **mutex** via
   `set_error`.
 
-`BindingLiveState::snapshot()` (`umem/snapshot.rs`, ~1s read side)
+`BindingLiveState::snapshot()` (`binding_state/snapshot.rs`, ~1s read side)
 surfaces the retry hint **only as the `last_error` fallback** — i.e. when
 the `last_error` string is empty. A non-empty `last_error` therefore
 **outranks** the live retry hint.
@@ -54,7 +54,7 @@ routine retry hints. `clear_error()` (rebind / successful reconcile) is
 the single reset point; a fresh retry recorded after the clear renders
 normally. Pinned by
 `tx_status_drop_error_outranks_retry_hint_until_rebind_6145`
-(`umem/tests/snapshot_propagation.rs`).
+(`binding_state/tests/snapshot_propagation.rs`).
 
 ## Reading the TX batch-depth histograms (#16242)
 

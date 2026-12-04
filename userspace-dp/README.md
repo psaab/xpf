@@ -34,7 +34,8 @@ the DPDK backend is retired under #1525.
 | `src/filter/` | Junos-style firewall filter compiler + engine + policer. |
 | `src/event_stream/` | Push-based binary session-delta stream to the daemon. |
 | `src/bin/` | Helper binaries (`fairness-eval`). |
-| `src/nat.rs`, `src/nat64.rs`, `src/nptv6.rs`, `src/policy.rs`, `src/screen.rs`, `src/slowpath.rs`, `src/fairness.rs` | Single-file feature modules consumed by the worker hot path. |
+| `src/nat/`, `src/nat64/`, `src/screen/` | Submodule feature directories (NAT rules/allocator, NAT64, screen/SYN-cookie) consumed by the worker hot path. |
+| `src/nptv6.rs`, `src/policy.rs`, `src/slowpath.rs`, `src/fairness.rs` | Single-file feature modules consumed by the worker hot path. |
 
 ## Architecture
 
@@ -185,32 +186,15 @@ logging rules, not these specific hot-path constants.
   time-based admission behavior that replaced the fixed 1-second window
   (#2912); `allow_at(now, len)` keeps its boundary behavior unit-tested
   without sleeping, and `allow(len)` is the production wrapper.
-- **dnat_table reverse-NAT lifecycle (#2979)**: when an SNAT'd session
-  installs, the worker poll path calls `publish_dnat_table_entry`
-  (`src/afxdp/checksum.rs`) to write a DYNAMIC (flags=0) reverse-NAT
-  record into `dnat_table` / `dnat_table_v6` so the embedded-ICMP handler
-  can reverse-NAT inbound ICMP errors (PMTUD / traceroute) back to the
-  original source. Those maps are `BPF_MAP_TYPE_HASH`,
-  `max_entries = MAX_SESSIONS`, `BPF_F_NO_PREALLOC` — **NOT LRU**, so
-  nothing self-evicts. The session Close/expiry handler
-  (`flush_session_deltas` in `src/afxdp/session_delta.rs`) therefore MUST
-  delete the matching entry via `delete_dnat_table_entry`, alongside the
-  `session_map` / conntrack cleanup, or every closed SNAT session leaks
-  one entry until the map fills and new reverse-NAT publishes fail (the
-  #2244 capacity error). The delete key is derived from the SAME
-  `dnat_v4_key_bytes` / `dnat_v6_key_bytes` helpers the publish path uses,
-  so it byte-matches the insert key exactly (a mismatched key would leave
-  the leak). The delete keys ONLY on the forward key + nat decision (the
-  Close delta is gated on `!is_reverse`), is a no-op for non-SNAT flows
-  (no `rewrite_src` → no key), and ENOENT on an absent key is benign.
-  Compiler-managed STATIC DNAT-config entries (flags=1) are never
-  published or deleted by this path. Fail-on-revert: the wiring test
-  `close_delta_deletes_dnat_table_entry_for_snat_flow` plus the key-SSOT
-  tests in `src/afxdp/tests.rs`.
+- **dnat_table reverse-NAT lifecycle (#2979, retired in #17229)**: previously,
+  dynamic SNAT reverse-NAT records were published into `dnat_table` /
+  `dnat_table_v6` BPF hash maps and deleted on session Close/expiry. #17229
+  removed the dead `dnat_table` BPF steering subsystem altogether (and #17250
+  consolidated checksum helpers into `src/afxdp/frame/checksum.rs`).
 - **Interface-mode SNAT fails closed with no egress address (#5688)**:
   interface source-NAT translates the source to the egress interface's
   OWN address of the PACKET's family (`match_source_nat_result_for_tuple`
-  in `src/nat/source.rs`). When the egress interface has NO same-family
+  in `src/nat/source/match_rules.rs`). When the egress interface has NO same-family
   address (a v4 packet on an egress with only v6 addresses, or vice
   versa) there is nothing to translate to. The pre-#5688 code returned
   `Matched` with a `None` rewrite, so the packet was forwarded with its
@@ -232,7 +216,7 @@ logging rules, not these specific hot-path constants.
   address entry may be a bare IP, a host CIDR (`/32`, `/128`), or a
   subnet CIDR (e.g. `203.0.113.0/28`). Junos uses the FULL prefix range
   for a source-NAT pool, so `parse_source_nat_rules_with_previous`
-  (`src/nat/source.rs`) enumerates every address in the prefix
+  (`src/nat/source/mod.rs`) enumerates every address in the prefix
   (network..=broadcast inclusive) via `expand_pool_address`, populating
   `pool_addresses_v4` / `pool_addresses_v6` so the port allocator
   round-robins / hashes across the whole range. The pre-#3049 code
@@ -245,7 +229,7 @@ logging rules, not these specific hot-path constants.
   the operator gets a clear signal rather than a clamped or OOM pool.
   Fail-on-revert: `pool_snat_subnet_expands_full_cidr_range`,
   `pool_snat_host_cidr_yields_single_address`, and
-  `pool_snat_overbroad_prefix_marks_invalid` in `src/nat/tests.rs`.
+  `pool_snat_overbroad_prefix_marks_invalid` in `src/nat/tests_pool.rs`.
 - **Source-NAT port allocation is lock-free (#2852 Phase 1) with a
   sharded live-flow map (#15956 Phase 2, landed)**: port ownership is a
   per-pool-address atomic occupancy bitmap (`AddressOccupancy` in
@@ -280,7 +264,7 @@ logging rules, not these specific hot-path constants.
   `persistent_mint_counts_live_write_lock_17036` in `src/nat/tests_newflow_lock.rs`.
 - **Source-NAT port recycling is FIFO (#3011)**: freed SNAT source
   ports go into a per-address `VecDeque` (`AddressOccupancy::recycle` in
-  `src/nat/allocator.rs`, behind a per-ADDRESS mutex — NOT the global
+  `src/nat/allocator/occupancy.rs`, behind a per-ADDRESS mutex — NOT the global
   allocator mutex, #2852) — `push_back` on release, `pop_front` on
   allocation. FIFO recycles the OLDEST-freed port first, maximizing the
   wall-clock gap before any port is reassigned so reuse spreads across
@@ -299,7 +283,7 @@ logging rules, not these specific hot-path constants.
   deterministic NAT) sets a port's occupancy bit without removing the
   port's queued FIFO token, so after HA role churn the ring holds tokens
   that cannot be claimed. Two bounds, both in `AddressOccupancy`
-  (`src/nat/allocator.rs`), neither of which changes WHICH port is handed
+  (`src/nat/allocator/occupancy.rs`), neither of which changes WHICH port is handed
   out:
   - **Cost.** `claim`'s recycled phase returns `None` immediately when
     `occupied == range`. The retain-at-BACK policy already amortizes the
@@ -710,7 +694,6 @@ no `test` substring (raw text, comments and strings included):
 | 5 | `afxdp/tx/dispatch/mod.rs` |
 | 4 | `afxdp/bpf_map/ha.rs` |
 | 4 | `afxdp/bpf_map/pin.rs` |
-| 4 | `afxdp/checksum.rs` |
 | 4 | `afxdp/cold_path_hist.rs` |
 | 4 | `afxdp/binding_state/tx_inbox.rs` |
 | 4 | `afxdp/cos/queue_service/drain.rs` |

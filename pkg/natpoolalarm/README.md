@@ -83,7 +83,7 @@ unmeasurable) DO fire once a coherent applied config is available.
   first): a poisoned rule (#9874) keeps its pool_mode but builds no allocator,
   and its `MaxTrackedFlows==0` row must not shadow the live one (#9902 F-026).
 - Deterministic pools evaluate the flow leg alone: their arms enforce the same
-  tracked-flow cap (`allocator.rs:2930,3088,3731` — a deterministic pool at the
+  tracked-flow cap (`userspace-dp/src/nat/allocator/mod.rs` — a deterministic pool at the
   cap refuses while port utilization reads healthy), so the flow leg is
   evaluated independently of deterministic classification. The ports leg stays
   excluded (aggregate utilization cannot predict per-block exhaustion); with no
@@ -130,7 +130,7 @@ the last tick and a rebuild, which are unobservable at the 1 Hz poll cadence.
 
 ## Commit-time validation
 
-`compileNAT` (`pkg/config/compiler_nat.go`) hard-rejects thresholds outside
+`compileNAT` (`pkg/config/compiler_nat_source.go`) hard-rejects thresholds outside
 `0 < clear < raise <= 100` at commit (a bare `pool-utilization-alarm;` →
 raise=0/clear=0 is an always-firing alarm). See `docs/config-schema.md` #2079.
 

@@ -286,6 +286,9 @@ no signal. Do not read a `[REFACTOR]` LOC as current; run
 - A change pushes a `[WATCH]`-tier file past 2000 LOC: same.
 - The file's responsibilities can be cleanly separated into multiple
   cohesive modules: refactor opportunistically.
+- Every file split or rename MUST include `git grep -n '<file>' -- '*.md'`
+  and update every hit (especially the module's own `README.md` `## Files`
+  table) in the same change (`pkg/docsref/source_path_citations_test.go`).
 
 ## When NOT to refactor
 

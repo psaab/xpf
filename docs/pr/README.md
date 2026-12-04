@@ -28,7 +28,11 @@ specs (those live at the repo root `docs/` level).
 
 ## Conventions
 
-- Plans live as `plan.md`.
+- Plans live as `plan.md`. For file-split or file-move plans, include a
+  mandatory closeout step: `git grep -n '<file>' -- '*.md'` and update
+  every hit in the same change (`pkg/docsref/source_path_citations_test.go`
+  enforces that live READMEs and top-level docs do not keep dangling source
+  citations).
 - Reviewer docs: `codex-review.md`, `rust-review.md`, `go-review.md`,
   `systems-plan-review.md` — one per reviewer angle. Append
   `## Round N verification` sections in place; don't fork new files.

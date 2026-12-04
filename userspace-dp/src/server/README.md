@@ -625,7 +625,7 @@ the sites are the predicate's callers per plane, four in Go and two in Rust".
 That is false: the FABRIC loops contribute to the same sets without consulting
 the predicate or the index — `replan_queues`' fabric pass here, and
 `add(fab.ParentLinuxName)` / `key := uint32(fab.ParentIfindex)` in the Go
-`interfaces.go` / `maps_sync.go`. Measured with a Tunnel-class member
+`pkg/dataplane/userspace/interfaces.go` / `maps_sync.go`. Measured with a Tunnel-class member
 (`set interfaces fab0 fabric-options member-interfaces gr-0/0/3`, interface-level
 tunnel on the member), the refused netdev is in the ingress set and in the
 allowlist. It is PRE-EXISTING (master's fabric loops are identical), and it was
@@ -640,7 +640,7 @@ of band as an `xfrm` device is both refused and a legal fabric member, so EVERY
 Go loop that plans a binding from a snapshot row or a fabric row asks the refused
 index. That predicate is the claim; a count is not, and this paragraph carried a
 wrong one for several rounds — it said "four" while the tree held three (round 8)
-and then five. As of this writing the sites are `interfaces.go` (bind target —
+and then five. As of this writing the sites are `pkg/dataplane/userspace/interfaces.go` (bind target —
 `refusesName`; fabric parent — `refusesNetdev`) and `maps_sync.go` (ingress row,
 fabric parent, binding alias — all `refusesNetdev`). Regenerate that list rather
 than trusting it:
@@ -649,7 +649,7 @@ enumerate every CONTRIBUTOR to the set, not every caller of the predicate.
 
 **Ask with BOTH identities, because the two keys are sampled apart (#6691 round
 16).** Until this round the Go readers split on which key they asked — the
-`interfaces.go` pair by NAME, the `maps_sync.go` trio by IFINDEX — and an
+`pkg/dataplane/userspace/interfaces.go` pair by NAME, the `maps_sync.go` trio by IFINDEX — and an
 earlier revision of the sentence above recorded that split as a neutral fact.
 It was a defect. `buildUserspaceRefusedNetdevs` gives a netdev a NAME bucket
 from any counted vote that carries a name, but an IFINDEX bucket only from a

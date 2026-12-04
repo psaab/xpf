@@ -28,9 +28,9 @@ sync.
     poison any wall-clock age and falsely mark a healthy worker unready,
     which the control plane can read as a hung worker and turn into a
     spurious VRRP failover / route withdrawal.
-- `worker/` — the per-worker poll loop. `loop_body/mod.rs::worker_loop` runs
-  each iteration, `lifecycle.rs::poll_binding` polls one binding, and
-  `mod.rs` holds the `BindingWorker` struct (see `worker/README.md`).
+- `worker/` — the per-worker poll loop. `worker/loop_body/mod.rs::worker_loop` runs
+  each iteration, `worker/lifecycle.rs::poll_binding` polls one binding, and
+  `worker/mod.rs` holds the `BindingWorker` struct (see `worker/README.md`).
 - `parser.rs` — pure control-plane parsers (#947) for the two L2/L3
   learning shapes that drive the dynamic-neighbor cache: ARP replies
   (`classify_arp`) and IPv6 Neighbor Advertisements
@@ -927,7 +927,7 @@ sync.
     Zone mismatches and unresolved zones also receive ordinary arrival-to-egress
     policy judgment.
   - **#6472 — NAT64 (cross-family) ICMP error translation on the flowless
-    arm:** the RFC 7915 §4.2/§5.2 translators in `nat64.rs` were previously
+    arm:** the RFC 7915 §4.2/§5.2 translators in `nat64/translate.rs` were previously
     reachable only via `build_nat64_forwarded_frame` on the FLOW-BACKED path,
     which an ICMP error never enters — and the #5690 same-family builders
     decline a cross-family `original_src`, so PTB / Time-Exceeded /
@@ -1157,7 +1157,8 @@ sync.
   claims drain as ambiguous (`None`), never as unique. (The sibling
   wire-roster latch was separately made live by #16561.)
 - `frame/` — packet parsing (L2 / L3 / L4), checksum helpers, TCP MSS
-  clamp. `tests.rs` was relocated out of `mod.rs` in #1046 Phase 1.
+  clamp. Unit tests were relocated out of `frame/mod.rs` in #1046 Phase 1 and
+  split into per-concern `frame/tests_*.rs` modules.
   `headers.rs` holds the consolidated outer-header serializers (#1440).
   The Ethernet writers emit an 802.1Q/802.1ad tag on tag *presence*
   via `TxVlanTag` (#2149), not `vlan_id > 0`: a tag is serialized when
@@ -1595,7 +1596,8 @@ sync.
 - `types/` — shared structs: `BindingPlan`, `BindingStatus`,
   `WorkerRuntimeAtomics`, `SharedCoSQueueLease`, `BatchCounters`, …
 - `poll_descriptor/` — the per-packet RX descriptor pipeline. `mod.rs` holds
-  the poll-loop body extracted from the monolithic `afxdp.rs` (#1054), and its
+  the poll-loop body extracted from the former top-level afxdp monolith (#1054,
+  renamed to `afxdp/mod.rs` in #1084), and its
   stages live in siblings such as `flow_cache_hit.rs`, `session_admission.rs`,
   `prerouting_dnat.rs`, `transit_policy.rs`, `host_inbound_policy.rs`,
   `nat_exception.rs` (the source-NAT decision) and `frag_assoc.rs` (fragment
@@ -1634,12 +1636,12 @@ sync.
   alias retirement (`retire.rs`), lookup, restamp, owner-RG indexes, reverse
   synthesis, and their counters.
 - `ha/` — HA session state on the helper side: export to and import from the
-  peer (`export.rs`, `session_import.rs`), HA group state, session domains,
+  peer (`ha/export.rs`, `ha/session_import.rs`), HA group state, session domains,
   counter queries and tunnel purge.
 - `bpf_map/` — the BPF maps shared with the XDP shim: pinning (`pin.rs`),
   conntrack-map I/O and value builders (`conntrack_io.rs`,
   `publish_conntrack.rs`), the control row, steering owners, the tuple gate,
-  metrics, and the HA map (`ha.rs`, including the monotonic
+  metrics, and the HA map (`bpf_map/ha.rs`, including the monotonic
   `heartbeat_fresh_mono` check the worker-liveness clock above relies on).
 - `wg/` — clean-room WireGuard tunnel termination: engine, framing,
   allowed-IPs LPM, cookies, encap and decap (design:
@@ -1880,8 +1882,8 @@ The old access patterns SWALLOWED that poison and lost the data:
   work (a missed demotion, a dropped publish/remove, a spurious lookup
   miss) on poison.
 
-`shared_ops::lock_shared_recover` replaces those `shared_ops.rs` helpers
-with poison
+`shared_ops::lock_shared_recover` (`shared_ops/store.rs`) replaces those
+`shared_ops/` helpers with poison
 RECOVERY — `into_inner()` to keep the committed map, `clear_poison()` to
 restore the fast path, and a bump of `SHARED_SESSION_POISON_RECOVERIES`
 plus a sparse journald line so operators see the underlying worker panic.
@@ -1894,7 +1896,7 @@ default-mode status read is harmless and not on the session path).
 
 ### The policy binds READS that gate a refusal, not just writes (#5154)
 
-The #2402 sweep covered `shared_ops.rs`, but the coordinator's HA
+The #2402 sweep covered `shared_ops/`, but the coordinator's HA
 session-import path (`ha/session_import.rs`) kept three swallowing reads —
 `upsert_synced_session` read the stored entry with `.lock().ok()` and the
 map length with `.lock().map(..).unwrap_or(0)`, and

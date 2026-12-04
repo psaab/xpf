@@ -31,7 +31,7 @@ mod.rs for further file-level breakdown.
 ## Where it sits
 
 - Reads decisions from `policy.rs` (forwarding-class + DSCP rewrite).
-- Driven from `tx/dispatch.rs` and `worker/lifecycle.rs::poll_binding`.
+- Driven from `tx/dispatch/mod.rs` and `worker/lifecycle.rs::poll_binding`.
 - Writes per-queue / per-binding state held in `types/cos.rs`.
 - Owner-only writes; cross-binding `cross_binding.rs` is the only
   legitimate path that crosses worker boundaries.

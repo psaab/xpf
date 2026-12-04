@@ -750,7 +750,7 @@ forward-direction collision.
 - Reads the live snapshot Arcs (FIB, NAT, neighbor table) supplied
   by `worker_loop`.
 - Output (`ForwardingResolution`) is consumed by the TX path
-  (`tx/dispatch.rs`, `tx/transmit.rs`) to pick the egress binding
+  (`tx/dispatch/mod.rs`, `tx/transmit/mod.rs`) to pick the egress binding
   and encode the L2 header.
 - Has no cross-binding back-edges — the per-worker hot path stays
   on its own UMEM.

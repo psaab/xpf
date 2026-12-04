@@ -171,7 +171,7 @@ to set them from. The dataplane→Go SESSION_CLOSE RT_FLOW frame is a fixed
 144-byte wire shape (`pkg/logging/ringbuf.go`) that carries no DSCP/TOS,
 no observed TCP flags, no per-flow direction and no egress ifindex, and
 the Rust encoder hardcodes the ingress-ifindex slot to 0 on close frames
-(`userspace-dp/.../codec.rs::encode_session_close_rt_flow`). So every one
+(`userspace-dp/src/event_stream/codec/rt_flow.rs::encode_session_close_rt_flow`). So every one
 of those IEs reached collectors as an authoritative zero. The five fields
 were removed from both NetFlow v9 templates and the IPFIX v4/v6 templates
 (and their record encoders / size constants).

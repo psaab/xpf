@@ -1399,7 +1399,8 @@ Reference tests (already in the tree, cite from new field PRs):
 - rotation purge positional-ID immunity:
   `filter/tests.rs:1806`
   (`input_dscp_filter_ifindexes_changed_ignores_positional_filter_id_change`)
-- session-hit re-eval: `afxdp/tests.rs:3184`
+- session-hit re-eval: `afxdp/tests_embedded_poll_filter.rs`
+  (`poll_descriptor_session_hit_rechecks_dscp_input_filter`)
 
 ### Path (a) — extend `SessionKey`
 
@@ -1422,7 +1423,7 @@ issue against `session/key.rs` before attempting it.
 Host-bound traffic resolves to
 `ForwardingDisposition::LocalDelivery`, which
 `is_cacheable()` returns `false` for at
-`userspace-dp/src/afxdp/types/forwarding.rs:196`. Per-packet lo0
+`userspace-dp/src/afxdp/types/forwarding/disposition.rs`. Per-packet lo0
 filter evaluation runs at
 `userspace-dp/src/afxdp/poll_descriptor/mod.rs:700` (session-hit
 path) and `:1153` (miss path). lo0 filters therefore do NOT need
@@ -1496,7 +1497,7 @@ never flow-cached. A red verdict folds to a silent `Discard`
 `local_delivery_input_policer_meters_inline_without_double_charge_14120`
 (`poll_descriptor/filter.rs`), `local_delivery_hit_replays_input_policer_14120`
 and `transit_hit_defers_input_policer_to_tx_selection_14120`
-(`filter_revalidation_7212_tests.rs`).
+(`poll_descriptor/filter_revalidation_7212_tests.rs`).
 
 **#14317 residual arms.** #14120 left four host-bound populations unmetered,
 all closed by metering at the point the packet is known to be host-bound:
@@ -1515,7 +1516,7 @@ icmp-type / flex-scoped policer terms match on revalidation (the static
 *verdict* walk keeps `default()` — a port-gated term must not deny a flow
 on a fragment's absent L4). Tests: `stale_local_delivery_policer_captures_with_packet_extra_14317`,
 `no_local_entry_local_delivery_meters_input_policer_inline_14317`
-(`filter_revalidation_7212_tests.rs`), `flowless_input_policer_meters_and_drops_14317`
+(`poll_descriptor/filter_revalidation_7212_tests.rs`), `flowless_input_policer_meters_and_drops_14317`
 (`flowless_verdict_tests.rs`), `local_delivery_non_syn_ack_input_policer_drops_second_packet_14317`
 (`tests_gre_local_delivery.rs`).
 

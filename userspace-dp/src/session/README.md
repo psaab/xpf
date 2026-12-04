@@ -176,7 +176,9 @@ hops, the monotone sender memo, companion/promote propagation, and the
 remaining replica bounds — is "TCP close class on the session-sync wire
 (#9412)" below; acceptance lives in
 `close_state_sync_9412_acceptance_tests.rs` and the Go
-`close_state_sync_9412_acceptance_test.go` files.
+`pkg/cluster/close_state_sync_9412_acceptance_test.go`,
+`pkg/daemon/close_state_sync_9412_acceptance_test.go`, and
+`pkg/dataplane/userspace/close_state_sync_9412_acceptance_test.go` files.
 
 Two traps recorded because both look like an alternative carrier and are not:
 
@@ -852,7 +854,7 @@ binding were held until admission or the pool refused new flows. Cells:
 **Reverse companion honors the app idle window (#5153).** Because the probe
 compares the companion against `companion.expires_after_ns`, the reverse
 companion built by `build_reverse_session_from_forward_match`
-(`afxdp/shared_ops.rs`, the synthesized/failover and live reverse-install
+(`afxdp/shared_ops/reverse_synth.rs`, the synthesized/failover and live reverse-install
 path) inherits the forward session's per-application `inactivity_timeout_ns`
 alongside the other metadata (log/policy/NAT64). Both halves of one flow share
 the admitting application, so `session_timeout_ns` derives the SAME
@@ -2020,7 +2022,7 @@ would take a box down:
   #7212's stamp is per-DIRECTION and correctly so — a filter is a per-interface
   object and each direction is judged against the interface its packet actually
   arrived on. Copying that here is catastrophic. The reverse companion is built
-  with SWAPPED zones (`afxdp/shared_ops.rs`, `afxdp/poll_descriptor/mod.rs`),
+  with SWAPPED zones (`afxdp/shared_ops/reverse_synth.rs`, `afxdp/poll_descriptor/mod.rs`),
   and this is a STATEFUL firewall: a reply is permitted because the session
   exists, not because a policy admits (to_zone -> from_zone). Re-derived
   per-direction it evaluates the reversed pair, matches nothing on any ordinary
@@ -2534,7 +2536,7 @@ The other four are **synced-derived and never create-counted**:
   `maybe_promote_synced_session` (`session_glue/promote.rs`), whose
   `promote_synced_with_origin` install does NOT touch `session_creates`.
   Note `is_peer_synced()` returns **false** for `SharedPromote`, so it must
-  be excluded by name, not via `is_peer_synced()`. `shared_ops.rs` already
+  be excluded by name, not via `is_peer_synced()`. `afxdp/shared_ops/owner_rg.rs` already
   groups `SharedPromote` with the peer-synced set for the wire-alias
   contract — this counter is consistent with that.
 
@@ -3134,7 +3136,9 @@ A TCP session that closed on the node that owns it used to stay OPEN on the peer
 Every hop is length-gated or `serde(default)`, so an old peer sends and reads `0`,
 which is today's behaviour. The #9412 acceptance lives in
 `close_state_sync_9412_acceptance_tests.rs` and the Go
-`close_state_sync_9412_acceptance_test.go` files. The #18537 two-table cell (three in-process tables, production import leg) lives
+`pkg/cluster/close_state_sync_9412_acceptance_test.go`,
+`pkg/daemon/close_state_sync_9412_acceptance_test.go`, and
+`pkg/dataplane/userspace/close_state_sync_9412_acceptance_test.go` files. The #18537 two-table cell (three in-process tables, production import leg) lives
 in `replica_rst_announce_18537_tests.rs`. A golden UPDATE frame, shared by the
 Rust encoder and the Go decoder, pins the byte in both languages.
 
