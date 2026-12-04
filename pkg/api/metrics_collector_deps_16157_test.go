@@ -81,6 +81,7 @@ func TestNewCollectorBridgesServerDeps16157(t *testing.T) {
 		clusterRGMonitorFailuresFn: func() []cluster.GroupMonitorFailures {
 			return []cluster.GroupMonitorFailures{{GroupID: 1, MonitorFails: []string{cluster.RethMemberShimMonitorIface}}}
 		},
+		clusterGARPBurstSendErrorsFn: func() uint64 { return 7 },
 	}
 	_ = sentinel
 	c := newCollector(srv)
@@ -98,6 +99,9 @@ func TestNewCollectorBridgesServerDeps16157(t *testing.T) {
 	}
 	if c.deps.clusterRGMonitorFailuresFn == nil || len(c.deps.clusterRGMonitorFailuresFn()) != 1 {
 		t.Fatal("newCollector did not bridge Server.clusterRGMonitorFailuresFn into collectorDeps")
+	}
+	if c.deps.clusterGARPBurstSendErrorsFn == nil || c.deps.clusterGARPBurstSendErrorsFn() != 7 {
+		t.Fatal("newCollector did not bridge Server.clusterGARPBurstSendErrorsFn into collectorDeps")
 	}
 	if c.deps.restConnRefusals == nil || c.deps.restConnActive == nil {
 		t.Fatal("newCollector did not bridge the REST conn-gate accessors into collectorDeps")

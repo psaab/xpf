@@ -107,6 +107,7 @@ type collectorDeps struct {
 	eventActionStatsFn                   func() eventengine.Stats
 	rpmPinFailedFn                       func() float64
 	clusterRGMonitorFailuresFn           func() []cluster.GroupMonitorFailures
+	clusterGARPBurstSendErrorsFn         func() uint64
 }
 
 // activeConfig returns the store's active config, or nil when no store is
@@ -192,5 +193,6 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 		eventActionStatsFn:                   srv.eventActionStatsFn,
 		rpmPinFailedFn:                       srv.rpmPinFailedFn,
 		clusterRGMonitorFailuresFn:           srv.clusterRGMonitorFailuresFn,
+		clusterGARPBurstSendErrorsFn:         srv.clusterGARPBurstSendErrorsFn,
 	}
 }

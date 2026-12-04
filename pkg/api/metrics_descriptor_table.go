@@ -115,6 +115,7 @@ var collectorDescFamilies = []collectorDescFamily{
 	{name: "fwdstatus", init: (*xpfCollector).initFwdStatusDescriptors, fields: collectorDescFwdStatus},
 	{name: "hatakeover", init: (*xpfCollector).initHATakeoverDescriptors13301, fields: collectorDescHATakeover},
 	{name: "clusterrgmembershimdebt", init: (*xpfCollector).initClusterRGMemberShimDebtDescriptors, fields: collectorDescClusterRGMemberShimDebt},
+	{name: "clustergarpbursterrors", init: (*xpfCollector).initClusterGARPBurstErrorsDescriptors, fields: collectorDescClusterGARPBurstErrors},
 	{name: "snmpservebudget", init: (*xpfCollector).initSNMPServeBudgetDescriptors, fields: collectorDescSNMPServeBudget},
 	{name: "flowexportlivefeed", init: (*xpfCollector).initFlowExportLiveFeedDescriptors, fields: collectorDescFlowExportLiveFeed},
 	{name: "restconn", init: (*xpfCollector).initRESTConnDescriptors, fields: collectorDescRESTConn},
@@ -922,6 +923,11 @@ var collectorDescHATakeover = []int{
 // initClusterRGMemberShimDebtDescriptors (metrics_cluster_rg_member_shim_debt_19170.go).
 var collectorDescClusterRGMemberShimDebt = []int{
 	xpfCollectorDescFieldIndex("clusterRGMemberShimDebt"),
+}
+
+// initClusterGARPBurstErrorsDescriptors (metrics_cluster_garp_burst_errors_17327.go).
+var collectorDescClusterGARPBurstErrors = []int{
+	xpfCollectorDescFieldIndex("clusterGARPBurstSendErrorsTotal"),
 }
 
 // initFlowExportLiveFeedDescriptors (metrics_flowexport_livefeed_16760.go).

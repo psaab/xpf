@@ -500,6 +500,10 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 				{GroupID: 1, MonitorFails: []string{cluster.RethMemberShimMonitorIface}},
 			}
 		},
+		// #17327 (#2623): wire a non-nil GARP/NA burst-error counter source so
+		// xpf_cluster_garp_burst_send_errors_total emits and the canary covers
+		// its descriptor declaration.
+		clusterGARPBurstSendErrorsFn: func() uint64 { return 2 },
 		// #1387 inc-2: wire a non-nil DDNS stats source so the
 		// xpf_dhcp_ddns_* family emits and the canary covers its
 		// descriptor declarations.
@@ -754,6 +758,7 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		"xpf_feed_shrink_refused",                    // active feed refusal alarm
 		"xpf_event_stream_subscriber_refusals_total", // shared REST SSE + gRPC admission refusals
 		"xpf_cluster_rg_member_shim_debt",            // #19170 per-RG RETH member-shim election debt
+		"xpf_cluster_garp_burst_send_errors_total",   // #17327/#2623 failover GARP/NA burst follow-up send errors
 	}
 	if ifaceResolvable {
 		want = append(want, "xpf_interface_packets_total") // collectInterfaceCounters (lo)

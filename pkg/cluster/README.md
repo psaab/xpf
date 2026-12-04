@@ -259,10 +259,15 @@ running heartbeat onto the defaults just as a changed value does.
   follow-up sends are the failover-convergence reliability mechanism, so
   their send errors are NOT dropped: each failed follow-up frame bumps the
   package-level `burstSendErrors` counter (exported via `BurstSendErrors()`
-  for observability) and is logged at Debug; a single Warn fires after the
-  burst if any frame failed. The loop never aborts on a transient SEND error
-  (#2623). The burst remains non-blocking and the #2081/#2082 epoch +
-  dampener storm-control gates live in `pkg/vrrp`, untouched by this.
+  and surfaced on Prometheus as `xpf_cluster_garp_burst_send_errors_total`
+  via `api.Config.ClusterGARPBurstSendErrorsFn` and on `show chassis cluster
+  statistics` via `Manager.FormatStatistics`, #17327) and is logged at Debug;
+  a single Warn fires after the burst if any frame failed. The loop never
+  aborts on a transient SEND error (#2623). The burst remains non-blocking
+  and the #2081/#2082 epoch + dampener storm-control gates live in `pkg/vrrp`,
+  untouched by this. Both VRRP (`pkg/vrrp`) and direct-mode re-announce
+  (`pkg/daemon/daemon_ha_vip.go`) invoke the gated senders; the pre-#17158
+  ungated wrappers have been removed.
   The follow-up loop DOES abort cleanly — before any further frame — on
   abdication: `SendGratuitousARPBurstGated` / `SendGratuitousIPv6BurstGated`
   take a REQUIRED `BurstStillValid func() bool` predicate (#17158: a nil

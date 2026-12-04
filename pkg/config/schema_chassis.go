@@ -252,7 +252,7 @@ var schemaChassis = &schemaNode{desc: "Chassis configuration", children: map[str
 			}},
 			// Runtime truth: a configured count > 0 drives the GARP/NA
 			// burst length (pkg/vrrp/instance.go GARP loop, pkg/daemon
-			// directSendGARPs, pkg/cluster/garp.go SendGratuitousARPBurst
+			// directSendGARPs, pkg/cluster/garp.go SendGratuitousARPBurstGated
 			// — all only special-case <= 0 to the default). Min-only per
 			// the no-schema-only-caps doctrine (Codex, PR #1845) — Junos
 			// caps at 16, but enforcing that here would reject configs

@@ -1128,5 +1128,8 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 			}
 			return d.cluster.MonitorFailuresByGroup()
 		},
+		// #17327 (#2623): lock-free atomic read of cumulative failover GARP/NA
+		// follow-up burst send failures for xpf_cluster_garp_burst_send_errors_total.
+		ClusterGARPBurstSendErrorsFn: cluster.BurstSendErrors,
 	}
 }

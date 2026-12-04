@@ -849,6 +849,13 @@ func (m *Manager) FormatStatistics() string {
 		fmt.Fprintln(&b, "Session sync not configured")
 	}
 
+	// #17327 (#2623): surface cumulative failover GARP/NA follow-up burst
+	// send errors (lock-free atomic load) on `show chassis cluster statistics`
+	// (shared by both local CLI and gRPC remote CLI).
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, "Failover advertisement statistics:")
+	fmt.Fprintf(&b, "    GARP/NA burst send errors:  %d\n", BurstSendErrors())
+
 	return b.String()
 }
 

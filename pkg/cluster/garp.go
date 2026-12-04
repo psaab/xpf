@@ -17,14 +17,18 @@ import (
 // during failover) that failed to send. The first frame of every burst is
 // sent synchronously and its error is returned to the caller; this counter
 // only accumulates the follow-up failures that the background goroutine
-// would otherwise drop on the floor. Exported via BurstSendErrors for
-// observability (#2623).
+// would otherwise drop on the floor. Exported via BurstSendErrors (#2623) and
+// surfaced in Prometheus (`xpf_cluster_garp_burst_send_errors_total`) and
+// `show chassis cluster statistics` (`Manager.FormatStatistics`, #17327).
 var burstSendErrors atomic.Uint64
 
 // BurstSendErrors returns the cumulative number of failover GARP/NA burst
-// follow-up frames that failed to transmit. A non-zero, climbing value means
-// the failover-convergence adverts are being dropped after the first frame —
-// the logs that report the full burst count are not proof of delivery.
+// follow-up frames that failed to transmit (lock-free atomic load). A
+// non-zero, climbing value means the failover-convergence adverts are being
+// dropped after the first frame — the logs that report the full burst count
+// are not proof of delivery. Exposed via `xpf_cluster_garp_burst_send_errors_total`
+// (`api.Config.ClusterGARPBurstSendErrorsFn`) and `show chassis cluster statistics`
+// (`Manager.FormatStatistics`, #17327).
 func BurstSendErrors() uint64 { return burstSendErrors.Load() }
 
 // burstSend transmits one burst follow-up frame. It is a package var so tests

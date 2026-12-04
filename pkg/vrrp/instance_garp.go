@@ -95,7 +95,7 @@ var (
 // is the most common gateway address. The second return value reports whether
 // a sensible target exists; when it is false the caller MUST skip the
 // supplementary targeted probe (the broadcast GARP burst in
-// SendGratuitousARPBurst always fires regardless and remains the primary
+// SendGratuitousARPBurstGated always fires regardless and remains the primary
 // mechanism).
 //
 // It returns ok=false when no usable network+1 host exists inside the subnet:

@@ -672,6 +672,11 @@ type Config struct {
 	// xpf_cluster_rg_member_shim_debt{rg} gauge (#19170). Optional; nil (or an
 	// empty slice on standalone nodes) omits the family.
 	ClusterRGMonitorFailuresFn func() []cluster.GroupMonitorFailures
+	// ClusterGARPBurstSendErrorsFn returns the cumulative count of failover
+	// GARP/NA follow-up burst frames that failed to send (cluster.BurstSendErrors,
+	// #2623/#17327). Lock-free atomic read backing
+	// xpf_cluster_garp_burst_send_errors_total. Optional; nil omits the family.
+	ClusterGARPBurstSendErrorsFn func() uint64
 }
 
 // Server is the HTTP API server.
@@ -880,6 +885,7 @@ type Server struct {
 	nodeIDFn                             func() int
 	clusterSessionFn                     func() ClusterSessionService
 	clusterRGMonitorFailuresFn           func() []cluster.GroupMonitorFailures
+	clusterGARPBurstSendErrorsFn         func() uint64
 	startTime                            time.Time
 }
 
@@ -1021,6 +1027,7 @@ func NewServer(cfg Config) *Server {
 		nodeIDFn:                             cfg.NodeIDFn,
 		clusterSessionFn:                     cfg.ClusterSessionFn,
 		clusterRGMonitorFailuresFn:           cfg.ClusterRGMonitorFailuresFn,
+		clusterGARPBurstSendErrorsFn:         cfg.ClusterGARPBurstSendErrorsFn,
 		startTime:                            time.Now(),
 	}
 	// #5866: seed the live auth snapshot; the middleware reads it atomically per
