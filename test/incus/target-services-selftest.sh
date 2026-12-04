@@ -304,7 +304,7 @@ $(cat "$SETUP_LOG")"
 # completing both the iperf and echo sweeps.
 DOWN_TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP" "$ALIAS_TMP" "$DOWN_TMP"' EXIT
-mkdir -p "${DOWN_TMP}/bin" "${DOWN_TMP}/proc/"{146115,2002,2003,3000,3001,3101,3201}
+mkdir -p "${DOWN_TMP}/bin" "${DOWN_TMP}/proc/"{1,146115,2002,2003,3000,3001,3101,3201,4567}
 FAKE_LOG="${DOWN_TMP}/fake.log"
 cat > "${DOWN_TMP}/bin/ss" <<'FAKE'
 #!/usr/bin/env bash
@@ -324,12 +324,21 @@ if [[ "$has_pid_info" != 1 ]]; then
 fi
 case "$port" in
   5201)
-    if [[ "${FAKE_FAILED_IPERF:-0}" == 1 ]]; then
+    if [[ "${FAKE_SOCKET_UNIT_IPERF:-0}" == 1 ]]; then
+      echo 'LISTEN 0 4096 *:5201 *:* users:(("systemd",pid=1,fd=47),("iperf3",pid=4567,fd=3))'
+    elif [[ "${FAKE_SOCKET_UNIT_MIXED:-0}" == 1 ]]; then
+      echo 'LISTEN 0 4096 *:5201 *:* users:(("systemd",pid=1,fd=47),("iperf3",pid=4567,fd=3),("iperf3",pid=146115,fd=3),("iperf3",pid=5555,fd=4))'
+    elif [[ "${FAKE_FAILED_IPERF:-0}" == 1 ]]; then
       echo 'LISTEN 0 4096 0.0.0.0:5201 0.0.0.0:* users:(("iperf3",pid=146115,fd=3))'
     else
       echo 'LISTEN 0 4096 0.0.0.0:5201 0.0.0.0:* users:(("iperf3",pid=146115,fd=3),("iperf3",pid=2002,fd=3),("iperf3",pid=2003,fd=4))'
     fi ;;
-  6201) echo 'LISTEN 0 4096 0.0.0.0:6201 0.0.0.0:* users:(("python3",pid=3000,fd=3),("python3",pid=3001,fd=4),("evil pid=3999",pid=3101,fd=5),("x",pid=3999",pid=3201,fd=6))' ;;
+  6201)
+    if [[ "${FAKE_PID1_ON_ECHO:-0}" == 1 ]]; then
+      echo 'LISTEN 0 4096 0.0.0.0:6201 0.0.0.0:* users:(("systemd",pid=1,fd=48),("python3",pid=3000,fd=3),("python3",pid=3001,fd=4),("evil pid=3999",pid=3101,fd=5))'
+    else
+      echo 'LISTEN 0 4096 0.0.0.0:6201 0.0.0.0:* users:(("python3",pid=3000,fd=3),("python3",pid=3001,fd=4),("evil pid=3999",pid=3101,fd=5),("x",pid=3999",pid=3201,fd=6))'
+    fi ;;
 esac
 FAKE
 cat > "${DOWN_TMP}/bin/systemctl" <<'FAKE'
@@ -377,6 +386,7 @@ echo "pkill $*" >> "${FAKE_LOG:?}"
 /bin/kill -TERM "$PPID"
 FAKE
 chmod +x "${DOWN_TMP}/bin/"*
+echo '0::/init.scope' > "${DOWN_TMP}/proc/1/cgroup"
 echo '0::/.lxc' > "${DOWN_TMP}/proc/146115/cgroup"
 echo '0::/system.slice/mouse-iperf3@5201.service' > "${DOWN_TMP}/proc/2002/cgroup"
 echo '0::/system.slice/mouse-iperf3@5201.service/child' > "${DOWN_TMP}/proc/2003/cgroup"
@@ -384,6 +394,7 @@ echo '0::/system.slice/mouse-echo.service' > "${DOWN_TMP}/proc/3000/cgroup"
 echo '0::/system.slice/mouse-echo.service/child' > "${DOWN_TMP}/proc/3001/cgroup"
 echo '0::/.lxc' > "${DOWN_TMP}/proc/3101/cgroup"
 echo '0::/.lxc' > "${DOWN_TMP}/proc/3201/cgroup"
+echo '0::/system.slice/system-iperf3.slice/iperf3@5201.service' > "${DOWN_TMP}/proc/4567/cgroup"
 cat > "${DOWN_TMP}/incus" <<'STUB3'
 #!/usr/bin/env bash
 case "$1" in
@@ -399,6 +410,9 @@ case "$1" in
         FAKE_CGROUP_MISSING="${FAKE_CGROUP_MISSING:-0}" \
         FAKE_FAILED_IPERF="${FAKE_FAILED_IPERF:-0}" \
         FAKE_METADATA_FAIL="${FAKE_METADATA_FAIL:-0}" \
+        FAKE_SOCKET_UNIT_IPERF="${FAKE_SOCKET_UNIT_IPERF:-0}" \
+        FAKE_SOCKET_UNIT_MIXED="${FAKE_SOCKET_UNIT_MIXED:-0}" \
+        FAKE_PID1_ON_ECHO="${FAKE_PID1_ON_ECHO:-0}" \
         BASH_ENV="${FAKE_KILL_ENV}" PATH="${FAKE_BIN}:${PATH}" bash -c "$script"
       exit $?
     fi
@@ -517,6 +531,77 @@ if grep -Eq '^[[:space:]]*pkill([[:space:]]|$)' "${DOWN_TMP}/target-services.sh"
     fail "#18626: down still invokes pkill -f and retains the self-match hazard"
 fi
 [[ $fails -eq 0 ]] && pass "#18626 down kills socket orphans, spares unit pids, completes"
+
+# --- 7. #19036 down protects socket-activated iperf3 and systemd PID 1 ---
+# On tcp/udp (MOUSE_TARGET_IPERF_PROVIDER=socket), iperf3 5200-5211 are served
+# by systemd socket units (PID 1 holding the listening socket + socket-activated
+# iperf3@52xx.service). Before #19036, `down` treated both PID 1 and the
+# socket-activated iperf3 process as "orphans" and SIGTERMed them, and also ran
+# `systemctl stop 'mouse-iperf3@*'`. Now:
+#   - Under real tcp/udp cluster envs (`provider=socket`), `down` leaves iperf3
+#     ports and units completely untouched (never sweeps 5200-5211, never stops
+#     mouse-iperf3@* or iperf3@*), while still sweeping echo orphans (sparing
+#     PID 1 and mouse-echo) and stopping mouse-echo.
+#   - Defense-in-depth under `provider=units` and unmanaged targets: PID 1,
+#     any process in /init.scope or a systemd *.service/*.socket cgroup, and
+#     any PID with an unreadable /proc/<pid>/cgroup are NEVER signalled, while
+#     true detached orphans (/.lxc) are still cleaned up.
+for cl_spec in "tcp 172.16.80.210" "udp 172.16.80.211"; do
+    read -r cl_name cl_ip <<<"$cl_spec"
+    : > "$FAKE_LOG"
+    down_out="$(
+        env PATH="${DOWN_TMP}:${PATH}" FAKE_BIN="${DOWN_TMP}/bin" \
+            FAKE_KILL_ENV="${DOWN_TMP}/bin/kill" FAKE_PROC_ROOT="${DOWN_TMP}/proc" \
+            FAKE_LOG="$FAKE_LOG" FAKE_TARGET_IP="$cl_ip" \
+            FAKE_SYSTEMD=1 FAKE_FAILED_IPERF=1 \
+            FAKE_SOCKET_UNIT_IPERF=1 FAKE_PID1_ON_ECHO=1 \
+            BPFRX_CLUSTER_ENV="test/incus/${cl_name}-userspace-cluster.env" \
+            bash "$SUBJECT" down 2>&1
+    )"; down_rc=$?
+    if [[ $down_rc -ne 0 ]]; then
+        fail "#19036: ${cl_name} (provider=socket) down rc=$down_rc: $down_out"
+    elif grep -Eq '^kill .* (1|4567|3000|3001)$' "$FAKE_LOG"; then
+        fail "#19036: ${cl_name} down signalled PID 1, socket-activated iperf3, or mouse-echo: $(cat "$FAKE_LOG")"
+    elif grep -q '^ss 5201$' "$FAKE_LOG"; then
+        fail "#19036: ${cl_name} (provider=socket) down swept iperf3 port 5201: $(cat "$FAKE_LOG")"
+    elif grep -q 'mouse-iperf3@' "$FAKE_LOG" || grep -q 'iperf3@' "$FAKE_LOG"; then
+        fail "#19036: ${cl_name} (provider=socket) down touched iperf3 systemd units: $(cat "$FAKE_LOG")"
+    elif ! grep -q '^kill .*3101$' "$FAKE_LOG"; then
+        fail "#19036: ${cl_name} down did not clean echo orphan 3101: $(cat "$FAKE_LOG")"
+    elif ! grep -qxF 'systemctl stop mouse-echo' "$FAKE_LOG"; then
+        fail "#19036: ${cl_name} down did not stop mouse-echo cleanly: $(cat "$FAKE_LOG")"
+    else
+        pass "#19036: ${cl_name} (provider=socket) down spares PID 1 and socket-activated iperf3, stops only mouse-echo + echo orphans"
+    fi
+done
+
+# Defense-in-depth: even when `down` runs under `units` (e.g. caller omitted
+# BPFRX_CLUSTER_ENV against a socket-activated host) or unmanaged mode, PID 1,
+# socket-activated iperf3@5201.service (4567), and unreadable-cgroup PID 5555
+# are NEVER signalled, while true detached orphan 146115 (/.lxc) IS killed.
+for mode_spec in "units|172.16.80.202|172.16.80.202|1" "unmanaged|172.16.80.203|172.16.80.202|0"; do
+    IFS='|' read -r mlabel mtgt malias msys <<<"$mode_spec"
+    : > "$FAKE_LOG"
+    down_out="$(
+        env PATH="${DOWN_TMP}:${PATH}" FAKE_BIN="${DOWN_TMP}/bin" \
+            FAKE_KILL_ENV="${DOWN_TMP}/bin/kill" FAKE_PROC_ROOT="${DOWN_TMP}/proc" \
+            FAKE_LOG="$FAKE_LOG" FAKE_TARGET_IP="$mtgt" FAKE_SYSTEMD="$msys" \
+            FAKE_FAILED_IPERF=1 FAKE_SOCKET_UNIT_MIXED=1 FAKE_PID1_ON_ECHO=1 \
+            TARGET_V4="$mtgt" TARGET_ALIAS_V4="$malias" \
+            MOUSE_TARGET_V4=172.16.80.201 INCUS_REMOTE=loss \
+            MOUSE_TARGET_IPERF_PROVIDER=units \
+            bash "${DOWN_TMP}/target-services.sh" down 2>&1
+    )"; down_rc=$?
+    if [[ $down_rc -ne 0 ]]; then
+        fail "#19036: ${mlabel} defense-in-depth down rc=$down_rc: $down_out"
+    elif grep -Eq '^kill .* (1|4567|5555|3000|3001)$' "$FAKE_LOG"; then
+        fail "#19036: ${mlabel} down signalled PID 1, socket-activated iperf3 (4567), or unreadable-cgroup PID (5555): $(cat "$FAKE_LOG")"
+    elif ! grep -q '^kill .*146115$' "$FAKE_LOG" || ! grep -q '^kill .*3101$' "$FAKE_LOG"; then
+        fail "#19036: ${mlabel} down missed true detached orphans 146115/3101: $(cat "$FAKE_LOG")"
+    else
+        pass "#19036: ${mlabel} defense-in-depth spares PID 1, socket-activated iperf3 (4567), and unreadable-cgroup PID (5555), while killing detached orphans"
+    fi
+done
 
 # --- summary ------------------------------------------------------------
 if [[ $fails -eq 0 ]]; then
