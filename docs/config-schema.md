@@ -1,5 +1,13 @@
 # Config schema: the two-SSOT split (#1319)
 
+> **Adding a config-mode leaf? Start with the concise contract in
+> [`docs/config-schema/README.md`](config-schema/README.md)** (the
+> `CLAUDE.md` required reading: typed-leaf authoring rules, multi-value
+> leaves, bracketed-list dual-AST contract, and packed-body handling).
+> This file is the full historical reference and per-subtree design
+> archive. Record new per-issue rollout notes in `docs/log/<issue>.md`,
+> not here.
+
 xpf has **two** command-tree sources of truth. Knowing which one to edit
 is the single most common mistake when adding CLI completion or config
 validation.

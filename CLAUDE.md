@@ -70,7 +70,7 @@ whether the code is correct.
 | `docs/architecture.md` | before changing packages, APIs, command trees, or adding/removing a `pkg/*` or `cmd/*` directory | canonical architecture, design patterns, gRPC/REST/fabric auth & redaction contracts, and the single canonical Code Layout table |
 | `docs/feature-coverage.md` | before changing or documenting firewall, NAT, screen, filter, routing, HA, observability, or management behaviour | canonical feature matrix and userspace dataplane capability contracts |
 | `docs/network-topology.md` | before running standalone VM or HA cluster tests / benchmarks | canonical standalone `xpf-fw` and `loss:xpf-userspace-fw0/fw1` interface maps and smoke iperf3 targets |
-| `docs/config-schema.md` | before adding a config-mode leaf | `setSchema` typed leaves, multi-value leaves, bracketed-list collapse (#2419 class) |
+| `docs/config-schema/README.md` | before adding a config-mode leaf | `setSchema` typed leaves, multi-value leaves, bracketed-list collapse (#2419 class); full reference in `docs/config-schema.md` |
 | the module's own `README.md` / `docs/*.md` | in the SAME change as the code | updating them is part of the contract, not follow-up work. If none is needed, say why in the review notes. |
 
 Sub-agents inherit this file automatically, but NOT the reasoning behind
@@ -398,7 +398,7 @@ still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
   | `family inet dhcp;` | `[family inet dhcp]` (PACKED, the #2419 class) |
 
   The compiler must handle **all three**. The SPLIT form is where a bare `Node{Keys:["family"]}` with an `inet` child actually comes from — an operator bracing the family separately, never a `set` command. Pinned by `TestFlatSetAndHierarchicalProduceTheSameTree8808` and `TestBracingProducesThreeDistinctShapes8808` in `pkg/config/ast_shape_contract_8808_test.go`.
-- **Bracketed lists (`[ a b c ]`) collapse onto ONE leaf's Keys in BOTH shapes (#2419).** The lexer strips `[`/`]`, so `from protocol [ tcp udp icmp ]` becomes a single leaf `Keys=["protocol","tcp","udp","icmp"]` whether parsed hierarchically or via flat-set `SetPath`. A `multi: true` leaf in `setSchema` absorbs every trailing non-sibling token onto its node key. A compiler reading a multi-value leaf MUST read `child.Keys[1:]` AND `child.Children` and accumulate (use `firewallMatchValues`); reading only `Keys[1]` drops all but the first list value (the #2419 bug). See `docs/config-schema.md` "Multi-value leaves and bracketed lists".
+- **Bracketed lists (`[ a b c ]`) collapse onto ONE leaf's Keys in BOTH shapes (#2419).** The lexer strips `[`/`]`, so `from protocol [ tcp udp icmp ]` becomes a single leaf `Keys=["protocol","tcp","udp","icmp"]` whether parsed hierarchically or via flat-set `SetPath`. A `multi: true` leaf in `setSchema` absorbs every trailing non-sibling token onto its node key. A compiler reading a multi-value leaf MUST read `child.Keys[1:]` AND `child.Children` and accumulate (use `firewallMatchValues`); reading only `Keys[1]` drops all but the first list value (the #2419 bug). See `docs/config-schema/README.md` "Multi-value leaves and bracketed lists".
 - **Testing flat set syntax:** ALWAYS use `ParseSetCommand()` + `tree.SetPath()` loop, NEVER `NewParser()` — the parser treats newlines as whitespace and will merge all set lines into one giant node
 
 ### BPF Verifier (retained AF_XDP shim)
