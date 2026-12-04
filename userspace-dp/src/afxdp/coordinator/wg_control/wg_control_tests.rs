@@ -2965,3 +2965,181 @@ fn failed_initiation_send_retains_pending_13665() {
     assert_eq!(init.pending_count(), 1, "sent msg1 must keep its pending reservation");
 }
 
+/// #17291: `dispatch_inbound` maps `Refused::Busy` (lock contention) and
+/// `Refused::Closed` to `WG_UNCOVERED_QUEUE_SHED_TOTAL` (never `FULL`), while
+/// genuine capacity exhaustion (`Refused::Full`) increments
+/// `WG_UNCOVERED_QUEUE_FULL_TOTAL` only.
+#[test]
+fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
+    use crate::afxdp::wg_uncovered_forward::{
+        WG_UNCOVERED_QUEUE_DEPTH, WG_UNCOVERED_QUEUE_FULL_TOTAL, WG_UNCOVERED_QUEUE_SHED_TOTAL,
+        WgUncoveredDescriptor, WgUncoveredIngressQueue,
+    };
+    use std::sync::atomic::Ordering;
+
+    let allowed: Vec<ipnet::IpNet> = vec!["10.95.21.0/24".parse().unwrap()];
+    let (init, resp, init_pub, resp_pub) =
+        crate::afxdp::wg::tests::established_pair(allowed.clone(), allowed);
+
+    // Valid minimal 20-byte IPv4 inner packet addressed to firewall-local dst.
+    let mut inner = vec![0u8; 20];
+    inner[0] = 0x45;
+    inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+    inner[8] = 64;
+    inner[9] = 1;
+    inner[12..16].copy_from_slice(&[10, 95, 21, 2]);
+    inner[16..20].copy_from_slice(&[10, 95, 21, 1]);
+
+    let mut local = std::collections::HashSet::new();
+    local.insert(super::kernel_path::inner_destination(&inner).expect("parseable inner"));
+    let view = FixedKernelPathView9594 {
+        ingress: super::kernel_path::WgKernelPathIngress::Uncovered,
+        local,
+        asked: Mutex::new(Vec::new()),
+    };
+
+    let worker_queue = Arc::new(WgUncoveredIngressQueue::new());
+    let mut queue_map = std::collections::BTreeMap::new();
+    queue_map.insert(0u32, worker_queue.clone());
+    let forward_queues = Arc::new(arc_swap::ArcSwap::from_pointee(queue_map));
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+    let (mut tun, _tun_test) = super::tun_standin_pair_9521();
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let mut wire = vec![0u8; 2048];
+    let mut decap_buf = vec![0u8; 4096];
+    let mut response_buf = vec![0u8; 4096];
+
+    // 1. Busy (contended queue lock) -> SHED, never FULL.
+    let enc1 = init.try_encap(&resp_pub, &inner, &mut wire).expect("encap1");
+    let shed_before = WG_UNCOVERED_QUEUE_SHED_TOTAL.load(Ordering::Relaxed);
+    let full_before = WG_UNCOVERED_QUEUE_FULL_TOTAL.load(Ordering::Relaxed);
+    let held = worker_queue.lock_for_test();
+    let out1 = dispatch_inbound(
+        &resp,
+        &socket,
+        false,
+        &mut tun,
+        &wire[..enc1.len],
+        from,
+        None,
+        &mut decap_buf,
+        &mut response_buf,
+        "wg0",
+        &exceptions,
+        crate::afxdp::types::WgKernelTransport::Deliver,
+        None,
+        &view,
+        Some(&forward_queues),
+        1,
+        400,
+        true,
+        7,
+        9,
+    );
+    drop(held);
+    assert_eq!(out1.peer(), Some(init_pub));
+    assert_eq!(
+        WG_UNCOVERED_QUEUE_SHED_TOTAL.load(Ordering::Relaxed) - shed_before,
+        1,
+        "Refused::Busy must count WG_UNCOVERED_QUEUE_SHED_TOTAL"
+    );
+    assert_eq!(
+        WG_UNCOVERED_QUEUE_FULL_TOTAL.load(Ordering::Relaxed) - full_before,
+        0,
+        "Refused::Busy must NOT masquerade as WG_UNCOVERED_QUEUE_FULL_TOTAL"
+    );
+    assert_eq!(worker_queue.len(), 0);
+
+    // 2. Full (genuine capacity exhaustion) -> FULL, never SHED.
+    for id in 0..WG_UNCOVERED_QUEUE_DEPTH as u16 {
+        worker_queue
+            .try_enqueue(WgUncoveredDescriptor {
+                tunnel_endpoint_id: id,
+                logical_ifindex: 400,
+                tunnel_name: "wg0".to_string(),
+                inner: inner.clone(),
+                outer_ecn: None,
+                config_generation: 7,
+                fib_generation: 9,
+            })
+            .expect("fill queue");
+    }
+    let enc2 = init.try_encap(&resp_pub, &inner, &mut wire).expect("encap2");
+    let shed_before = WG_UNCOVERED_QUEUE_SHED_TOTAL.load(Ordering::Relaxed);
+    let full_before = WG_UNCOVERED_QUEUE_FULL_TOTAL.load(Ordering::Relaxed);
+    let out2 = dispatch_inbound(
+        &resp,
+        &socket,
+        false,
+        &mut tun,
+        &wire[..enc2.len],
+        from,
+        None,
+        &mut decap_buf,
+        &mut response_buf,
+        "wg0",
+        &exceptions,
+        crate::afxdp::types::WgKernelTransport::Deliver,
+        None,
+        &view,
+        Some(&forward_queues),
+        1,
+        400,
+        true,
+        7,
+        9,
+    );
+    assert_eq!(out2.peer(), Some(init_pub));
+    assert_eq!(
+        WG_UNCOVERED_QUEUE_FULL_TOTAL.load(Ordering::Relaxed) - full_before,
+        1,
+        "Refused::Full must count WG_UNCOVERED_QUEUE_FULL_TOTAL"
+    );
+    assert_eq!(
+        WG_UNCOVERED_QUEUE_SHED_TOTAL.load(Ordering::Relaxed) - shed_before,
+        0,
+        "Refused::Full must NOT count WG_UNCOVERED_QUEUE_SHED_TOTAL"
+    );
+
+    // 3. Closed -> SHED, never FULL.
+    let _ = worker_queue.close_and_drain();
+    let enc3 = init.try_encap(&resp_pub, &inner, &mut wire).expect("encap3");
+    let shed_before = WG_UNCOVERED_QUEUE_SHED_TOTAL.load(Ordering::Relaxed);
+    let full_before = WG_UNCOVERED_QUEUE_FULL_TOTAL.load(Ordering::Relaxed);
+    let out3 = dispatch_inbound(
+        &resp,
+        &socket,
+        false,
+        &mut tun,
+        &wire[..enc3.len],
+        from,
+        None,
+        &mut decap_buf,
+        &mut response_buf,
+        "wg0",
+        &exceptions,
+        crate::afxdp::types::WgKernelTransport::Deliver,
+        None,
+        &view,
+        Some(&forward_queues),
+        1,
+        400,
+        true,
+        7,
+        9,
+    );
+    assert_eq!(out3.peer(), Some(init_pub));
+    assert_eq!(
+        WG_UNCOVERED_QUEUE_SHED_TOTAL.load(Ordering::Relaxed) - shed_before,
+        1,
+        "Refused::Closed must count WG_UNCOVERED_QUEUE_SHED_TOTAL"
+    );
+    assert_eq!(
+        WG_UNCOVERED_QUEUE_FULL_TOTAL.load(Ordering::Relaxed) - full_before,
+        0,
+        "Refused::Closed must NOT count WG_UNCOVERED_QUEUE_FULL_TOTAL"
+    );
+}
+

@@ -21,9 +21,11 @@
 //!   once the readiness barrier proves every worker bound: the previous
 //!   generation is closed + drained first and its backlog orphan-counted,
 //!   so a respawn never inherits records fenced against a dead view.
-//! - The producer (WG control thread) NEVER blocks: `try_enqueue` fails
-//!   on full/closed and the caller drops + counts. No retry, no rehash
-//!   loop — a rehash would reorder the flow across workers.
+//! - The producer (WG control thread) NEVER blocks: `try_enqueue` returns
+//!   `Refused::{Busy, Full, Closed}` and the caller drops + counts (`Full` ->
+//!   `WG_UNCOVERED_QUEUE_FULL_TOTAL`; `Closed` / `Busy` ->
+//!   `WG_UNCOVERED_QUEUE_SHED_TOTAL`). No retry, no rehash loop — a rehash
+//!   would reorder the flow across workers.
 //! - Steering is a deterministic inner-5-tuple hash modulo the sorted
 //!   live worker set, so a flow sticks to one worker while the set is
 //!   stable (per-flow order preserved; cross-flow interleave matches GRE).
@@ -86,8 +88,10 @@ pub(in crate::afxdp) static WG_UNCOVERED_NONLOCAL_TOTAL: AtomicU64 = AtomicU64::
 /// bypass.
 pub(in crate::afxdp) static WG_UNCOVERED_QUEUE_FULL_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// #10597: descriptors refused because the steered queue was closed (its
-/// worker_id left the live set between the table load and the enqueue).
+/// #10597 / #17291: descriptors refused because the steered queue was closed
+/// (its worker_id left the live set between the table load and the enqueue),
+/// contended (`Refused::Busy`, kept apart from `FULL` for `#15151` parity),
+/// or could not be staged on the worker TX ring.
 pub(in crate::afxdp) static WG_UNCOVERED_QUEUE_SHED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// #10597: backlog orphaned when a worker_id left the live set (drained at

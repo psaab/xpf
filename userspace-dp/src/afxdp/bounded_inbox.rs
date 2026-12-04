@@ -150,6 +150,9 @@ impl<T, const CAP: usize> BoundedInbox<T, CAP> {
     /// Blocking push: waits out lock contention (`#15150`) and refuses only on
     /// `Closed` or genuine depth exhaustion (`Full`).
     pub(in crate::afxdp) fn push(&self, item: T) -> Result<(), Refused<T>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::Closed(item));
+        }
         let mut pending = self.lock_recover();
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::Closed(item));
@@ -242,8 +245,12 @@ mod tests {
         static POISON_COUNT: AtomicU64 = AtomicU64::new(0);
         let inbox: BoundedInbox<u32, 3> = BoundedInbox::new(&POISON_COUNT);
 
-        // Contended lock -> Busy, leaving depth unchanged.
+        // Contended lock -> Busy, leaving depth unchanged. Also pin presizing.
         let guard = inbox.lock_for_test();
+        assert!(
+            guard.capacity() >= 3,
+            "BoundedInbox must presize VecDeque to at least CAP"
+        );
         assert_eq!(inbox.try_push(10), Err(Refused::Busy(10)));
         drop(guard);
         assert_eq!(inbox.pending_len(), 0);
@@ -397,5 +404,34 @@ mod tests {
         assert_eq!(POISON_COUNT.load(Ordering::Relaxed), 2);
         assert_eq!(inbox.try_push(11).unwrap_err().into_inner(), 11);
         assert_eq!(POISON_COUNT.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn poisoned_drain_into_recovers_committed_prefix_and_counts_once_17291() {
+        static POISON_COUNT: AtomicU64 = AtomicU64::new(0);
+        let inbox: BoundedInbox<u32, 8> = BoundedInbox::new(&POISON_COUNT);
+        inbox.try_push(7).unwrap();
+        inbox.try_push(8).unwrap();
+
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = inbox.lock_for_test();
+                panic!("simulated panic before drain_into");
+            })
+            .join()
+        });
+        assert!(panicked.is_err());
+        assert!(inbox.is_poisoned());
+
+        let mut out = Vec::with_capacity(4);
+        assert!(inbox.drain_into(&mut out, 1), "one item remains");
+        assert_eq!(out, vec![7]);
+        assert!(!inbox.is_poisoned(), "drain_into must clear_poison()");
+        assert_eq!(POISON_COUNT.load(Ordering::Relaxed), 1);
+
+        // Second drain takes clean fast path and does not recount.
+        assert!(!inbox.drain_into(&mut out, 4));
+        assert_eq!(out, vec![8]);
+        assert_eq!(POISON_COUNT.load(Ordering::Relaxed), 1);
     }
 }

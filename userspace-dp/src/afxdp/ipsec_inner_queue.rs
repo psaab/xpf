@@ -32,8 +32,9 @@
 //!   drained, and every orphan descriptor terminalized exactly once (E34).
 
 use super::bounded_inbox::{BoundedInbox, Refused};
+use crate::sync_util::lock_tolerant;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Initial S7 sizing: 512 pooled descriptors. Final value S7/T22-owned.
@@ -336,10 +337,7 @@ impl IpsecInnerSlabPool {
     /// (`WouldBlock`) is treated as a slab refusal so no producer path waits on
     /// a worker-held buffer lock; mutex poison is recovered uniformly with
     /// [`Self::buffer`] and the release paths (#17286).
-    pub(crate) fn try_buffer(
-        &self,
-        slab_id: u32,
-    ) -> Option<std::sync::MutexGuard<'_, Vec<u8>>> {
+    pub(crate) fn try_buffer(&self, slab_id: u32) -> Option<std::sync::MutexGuard<'_, Vec<u8>>> {
         slab_try_lock_recover(&self.slots.get(slab_id as usize)?.buf)
     }
 
@@ -658,8 +656,15 @@ impl IpsecInnerIngressQueue {
     }
 
     #[cfg(test)]
-    pub(crate) fn lock_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<IpsecInnerDescriptor>> {
+    pub(crate) fn lock_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, VecDeque<IpsecInnerDescriptor>> {
         self.inbox.lock_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inbox.is_poisoned()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -758,10 +763,7 @@ impl IpsecInnerVerdictQueue {
     /// verdict is returned unposted so the caller can retain it.
     /// #15151: the Busy/Full error split is kept, with Busy counting
     /// the #15150 contended counter.
-    pub(crate) fn try_post(
-        &self,
-        verdict: IpsecInnerVerdict,
-    ) -> Result<(), IpsecInnerPostError> {
+    pub(crate) fn try_post(&self, verdict: IpsecInnerVerdict) -> Result<(), IpsecInnerPostError> {
         match self.inbox.try_push(verdict) {
             Ok(()) => Ok(()),
             Err(Refused::Busy(verdict)) => {
@@ -785,6 +787,11 @@ impl IpsecInnerVerdictQueue {
     #[cfg(test)]
     pub(crate) fn lock_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<IpsecInnerVerdict>> {
         self.inbox.lock_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inbox.is_poisoned()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1290,7 +1297,7 @@ impl ProvisionalJournal {
     }
 
     pub(crate) fn register(&self, record: ProvisionalRecord) -> Option<u64> {
-        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut records = lock_tolerant(&self.records);
         if records.len() >= IPSEC_INNER_SLAB_CAP {
             return None;
         }
@@ -1345,7 +1352,7 @@ impl ProvisionalJournal {
         owner_generation: u64,
         update: impl FnOnce(&mut ProvisionalRecord) -> bool,
     ) -> bool {
-        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut records = lock_tolerant(&self.records);
         match records.get_mut(&token) {
             Some(rec)
                 if rec.owner_worker == owner_worker && rec.owner_generation == owner_generation =>
@@ -1503,7 +1510,7 @@ impl ProvisionalJournal {
     /// Close only after terminal effects and D11 slab ownership are accounted.
     /// Nonterminal recovery tracks remain available to their owner/reaper.
     pub(crate) fn close(&self, token: u64) -> Option<ProvisionalRecord> {
-        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut records = lock_tolerant(&self.records);
         if !records
             .get(&token)
             .is_some_and(ProvisionalProgress::record_can_close)
@@ -1514,14 +1521,14 @@ impl ProvisionalJournal {
     }
 
     pub(crate) fn get(&self, token: u64, owner_worker: u32, owner_generation: u64) -> Option<ProvisionalRecord> {
-        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let records = lock_tolerant(&self.records);
         records.get(&token).filter(|rec| {
             rec.owner_worker == owner_worker && rec.owner_generation == owner_generation
         }).cloned()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.records.lock().unwrap_or_else(|e| e.into_inner()).len()
+        lock_tolerant(&self.records).len()
     }
 }
 
@@ -1552,7 +1559,7 @@ impl WorkerSetAuthority {
     /// CONTROL-plane publication: new generation + live set. Only CONTROL
     /// variants publish (D12: no packet-bearing WorkerCommand).
     pub(crate) fn publish(&self, live: BTreeSet<u32>) {
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = live;
+        *lock_tolerant(&self.live) = live;
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.published.store(1, Ordering::Release);
     }
@@ -1561,7 +1568,7 @@ impl WorkerSetAuthority {
     /// Idempotent for retries; packet producers only observe the resulting
     /// generation through `authoritative_route`.
     pub(crate) fn add_worker(&self, worker: u32) {
-        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = lock_tolerant(&self.live);
         if live.insert(worker) {
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
@@ -1581,7 +1588,7 @@ impl WorkerSetAuthority {
         if self.published.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let live = lock_tolerant(&self.live);
         if live.is_empty() {
             return None;
         }
@@ -1590,12 +1597,11 @@ impl WorkerSetAuthority {
     }
 
     pub(crate) fn is_authoritative(&self) -> bool {
-        self.published.load(Ordering::Acquire) != 0
-            && !self.live.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.published.load(Ordering::Acquire) != 0 && !lock_tolerant(&self.live).is_empty()
     }
 
     pub(crate) fn route(&self, flow_tag: u64) -> Option<u32> {
-        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let live = lock_tolerant(&self.live);
         if live.is_empty() {
             return None;
         }
@@ -1603,15 +1609,14 @@ impl WorkerSetAuthority {
         live.iter().nth(idx).copied()
     }
     pub(crate) fn is_live(&self, worker: u32, generation: u64) -> bool {
-        generation == self.generation()
-            && self.live.lock().unwrap_or_else(|e| e.into_inner()).contains(&worker)
+        generation == self.generation() && lock_tolerant(&self.live).contains(&worker)
     }
 
     /// Retire one worker: remove from the live set and bump the generation so
     /// in-flight descriptors for the old set read stale. Returns the retired
     /// generation the reaper must drain.
     pub(crate) fn retire_worker(&self, worker: u32) -> Option<u64> {
-        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = lock_tolerant(&self.live);
         if !live.remove(&worker) {
             return None;
         }
@@ -1623,7 +1628,7 @@ impl WorkerSetAuthority {
 
     #[cfg(test)]
     pub(crate) fn live_count(&self) -> usize {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).len()
+        lock_tolerant(&self.live).len()
     }
 }
 
@@ -1661,10 +1666,7 @@ impl IpsecInnerRouter {
         let Some(worker) = authority.authoritative_route(flow_tag) else {
             return Err(reason::EVALUATOR_UNAVAILABLE);
         };
-        let mut inflight = self
-            .inflight_by_flow
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut inflight = lock_tolerant(&self.inflight_by_flow);
         let count = inflight.entry(flow_tag).or_insert(0);
         if *count >= IPSEC_INNER_MAX_INFLIGHT_PER_FLOW {
             IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -1675,7 +1677,7 @@ impl IpsecInnerRouter {
     }
 
     pub(crate) fn release(&self, flow_tag: u64) {
-        let mut inflight = self.inflight_by_flow.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inflight = lock_tolerant(&self.inflight_by_flow);
         self.release_locked(&mut inflight, flow_tag);
     }
 
@@ -1750,7 +1752,7 @@ impl IpsecInnerTombstones {
     }
 
     fn insert(&self, request_id: u64, generation: u64) -> bool {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = lock_tolerant(&self.entries);
         if request_id == 0
             || entries.iter().any(|(existing, _)| *existing == request_id)
             || entries.len() == IPSEC_INNER_SLAB_CAP
@@ -1762,14 +1764,14 @@ impl IpsecInnerTombstones {
     }
 
     fn remove(&self, request_id: u64) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = lock_tolerant(&self.entries);
         if let Some(index) = entries.iter().position(|(id, _)| *id == request_id) {
             entries.swap_remove(index);
         }
     }
 
     fn claim_stale(&self, request_id: u64) -> bool {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = lock_tolerant(&self.entries);
         let Some(index) = entries.iter().position(|(id, _)| *id == request_id) else {
             return false;
         };
@@ -1781,7 +1783,7 @@ impl IpsecInnerTombstones {
     }
 
     fn complete(&self, request_id: u64) -> bool {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = lock_tolerant(&self.entries);
         let Some(index) = entries.iter().position(|(id, _)| *id == request_id) else {
             return false;
         };
@@ -1885,9 +1887,7 @@ impl IpsecInnerWorkerTransport {
     }
 
     fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock_tolerant(&self.lifecycle_lock)
     }
 
     fn queue_for(&self, worker_id: u32) -> Option<Arc<IpsecInnerIngressQueue>> {
@@ -1917,10 +1917,7 @@ impl IpsecInnerWorkerTransport {
     }
 
     fn push_reaped_verdict(&self, verdict: IpsecInnerVerdict) {
-        self.reaped_verdicts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(verdict);
+        lock_tolerant(&self.reaped_verdicts).push(verdict);
         self.reaped_count.fetch_add(1, Ordering::Release);
     }
 
@@ -2320,10 +2317,7 @@ impl IpsecInnerWorkerTransport {
             .map(|queue| self.reap_closed_queue(queue))
             .unwrap_or(0);
         let _guard = self.lock_lifecycle();
-        self.retired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(worker_id, queue);
+        lock_tolerant(&self.retired).insert(worker_id, queue);
         Some(reaped)
     }
 
@@ -2334,10 +2328,7 @@ impl IpsecInnerWorkerTransport {
     pub(crate) fn join_worker_after_termination(&self, worker_id: u32) -> usize {
         let retired_queue = {
             let _guard = self.lock_lifecycle();
-            self.retired
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&worker_id)
+            lock_tolerant(&self.retired).remove(&worker_id)
         };
         let Some(retired_queue) = retired_queue else {
             return 0;
@@ -2395,10 +2386,7 @@ impl IpsecInnerWorkerTransport {
         &self,
         out: &mut Vec<IpsecInnerVerdict>,
     ) -> usize {
-        let mut reaped = self
-            .reaped_verdicts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut reaped = lock_tolerant(&self.reaped_verdicts);
         let taken = reaped.len();
         out.extend(reaped.drain(..));
         drop(reaped);
@@ -3738,6 +3726,86 @@ mod tests {
         assert_eq!(
             IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
             3
+        );
+    }
+
+    #[test]
+    fn ingress_queue_poison_recovery_counts_once_and_recovers_17291() {
+        let _serial = SLAB_POISON_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let queue = IpsecInnerIngressQueue::new(0);
+        let before = IPSEC_INNER_WORKER_QUEUE_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed);
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = queue.lock_for_test();
+                panic!("simulated panic holding IpsecInnerIngressQueue mutex");
+            })
+            .join()
+        });
+        assert!(panicked.is_err());
+        assert!(queue.is_poisoned());
+
+        assert!(
+            queue.try_enqueue(test_desc(172_910, 0)).is_ok(),
+            "poisoned ingress queue must recover instead of returning permanent Busy"
+        );
+        assert!(!queue.is_poisoned());
+        assert_eq!(
+            IPSEC_INNER_WORKER_QUEUE_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            1
+        );
+        assert!(queue.try_enqueue(test_desc(172_911, 1)).is_ok());
+        assert_eq!(
+            IPSEC_INNER_WORKER_QUEUE_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            1,
+            "subsequent ingress enqueue must not recount cleared poison"
+        );
+    }
+
+    #[test]
+    fn verdict_queue_poison_recovery_counts_once_and_recovers_17291() {
+        let _serial = SLAB_POISON_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let queue = IpsecInnerVerdictQueue::new();
+        let before = IPSEC_INNER_VERDICT_QUEUE_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed);
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = queue.lock_for_test();
+                panic!("simulated panic holding IpsecInnerVerdictQueue mutex");
+            })
+            .join()
+        });
+        assert!(panicked.is_err());
+        assert!(queue.is_poisoned());
+
+        assert!(
+            queue
+                .try_post(IpsecInnerVerdict::WouldPermit {
+                    request_id: 172_912,
+                    connection_id: 0,
+                })
+                .is_ok(),
+            "poisoned verdict queue must recover instead of returning permanent Busy"
+        );
+        assert!(!queue.is_poisoned());
+        assert_eq!(
+            IPSEC_INNER_VERDICT_QUEUE_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            1
+        );
+        assert!(
+            queue
+                .post(IpsecInnerVerdict::WouldPermit {
+                    request_id: 172_913,
+                    connection_id: 0,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            IPSEC_INNER_VERDICT_QUEUE_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            1,
+            "subsequent verdict post must not recount cleared poison"
         );
     }
 }

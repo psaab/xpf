@@ -41,7 +41,6 @@
 //!   `afxdp/neighbor.rs` (one `.expect`, one GC `if let Ok`): the module
 //!   doc states panicking/skipping there is the designed operator-visible
 //!   failure, not a silent skip;
-//! - the 3 `afxdp/ipsec_inner_queue.rs` sites owned by R4-Q10-01;
 //! - `test_ports.rs`, a test utility compiled into the test binary only
 //!   in effect (declared `#[cfg(test)]` in `main.rs`).
 //! Any other occurrence of the PROVEN spellings above — in any
@@ -547,7 +546,6 @@ fn no_banned_lock_poison_shapes_in_production_17201() {
     let allowances: &[(&str, usize, usize)] = &[
         ("server/lifecycle.rs", 0, 3),
         ("afxdp/neighbor.rs", 1, 1),
-        ("afxdp/ipsec_inner_queue.rs", 3, 0),
     ];
 
     let mut failures: Vec<String> = Vec::new();
