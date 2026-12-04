@@ -90,7 +90,6 @@ func TestFirstCommitRollbackLateRevocationReconcilesLiveCommit12169(t *testing.T
 	failLock := filepath.Join(root, "fail-lock")
 	gate := filepath.Join(root, "release-lock")
 	gateFD := openNonBlockingFifo19102(t, gate)
-	t.Cleanup(s.CancelConfirmTimerForTesting)
 	fakeBin := filepath.Join(root, "bin")
 	if err := os.MkdirAll(fakeBin, 0o700); err != nil {
 		t.Fatal(err)
@@ -109,10 +108,24 @@ func TestFirstCommitRollbackLateRevocationReconcilesLiveCommit12169(t *testing.T
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
-	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
-	t.Cleanup(func() { _, _ = gateFD.Write([]byte("continue\n")) })
 
 	rollbackDone := make(chan struct{})
+	rollbackStarted := false
+	rollbackDoneRead := false
+	t.Cleanup(func() {
+		s.CancelConfirmTimerForTesting()
+		_, _ = gateFD.Write([]byte("continue\n"))
+		if rollbackStarted && !rollbackDoneRead {
+			select {
+			case <-rollbackDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("rollback timer goroutine did not exit before test cleanup (#19102)")
+			}
+		}
+		drainHostAuthCloseoutOwners19102(t)
+	})
+
+	rollbackStarted = true
 	go func() {
 		s.InvokeRollbackTimerForTesting(gen)
 		close(rollbackDone)
@@ -120,6 +133,7 @@ func TestFirstCommitRollbackLateRevocationReconcilesLiveCommit12169(t *testing.T
 	waitFile12169(t, started)
 	select {
 	case <-rollbackDone:
+		rollbackDoneRead = true
 	case <-time.After(2 * time.Second):
 		t.Fatal("bounded rollback did not return with old owner blocked")
 	}
@@ -384,17 +398,47 @@ func TestFirstCommitRollbackPreLockRepairCannotOrphanRemovedUserE2E12169(t *test
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
-	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
-	t.Cleanup(func() {
-		_ = os.WriteFile(gateLock, nil, 0o600)
-		_ = os.WriteFile(gateRepair, nil, 0o600)
-	})
 
 	rollbackDone := make(chan struct{})
+	rollbackStarted := false
+	rollbackDoneRead := false
+	nHeld := make(chan struct{})
+	releaseN := make(chan struct{}, 1)
+	nDone := make(chan error, 1)
+	nStarted := false
+	nDoneRead := false
+	t.Cleanup(func() {
+		s.CancelConfirmTimerForTesting()
+		_ = os.Remove(blockRepair)
+		_ = os.WriteFile(gateLock, nil, 0o600)
+		_ = os.WriteFile(gateRepair, nil, 0o600)
+		select {
+		case releaseN <- struct{}{}:
+		default:
+		}
+		if nStarted && !nDoneRead {
+			select {
+			case <-nDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("commit N goroutine did not exit before test cleanup (#19102)")
+			}
+		}
+		if rollbackStarted && !rollbackDoneRead {
+			select {
+			case <-rollbackDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("rollback timer goroutine did not exit before test cleanup (#19102)")
+			}
+		}
+		drainHostAuthCloseoutOwners19102(t)
+	})
+
+	rollbackStarted = true
 	go func() { s.InvokeRollbackTimerForTesting(gen); close(rollbackDone) }()
 	waitFile12169(t, firstLock)
 	select {
 	case <-rollbackDone:
+		rollbackDoneRead = true
 	case <-time.After(2 * time.Second):
 		t.Fatal("bounded rollback did not return while the first lock was held")
 	}
@@ -421,20 +465,12 @@ func TestFirstCommitRollbackPreLockRepairCannotOrphanRemovedUserE2E12169(t *test
 	if err := os.WriteFile(blockRepair, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	nHeld := make(chan struct{})
-	releaseN := make(chan struct{}, 1)
-	nDone := make(chan error, 1)
-	t.Cleanup(func() {
-		select {
-		case releaseN <- struct{}{}:
-		default:
-		}
-	})
 	d.applyBodyForTest = func(cfg *config.Config) {
 		close(nHeld)
 		<-releaseN
 		d.applyErrForTest = d.applySystemLogin(cfg)
 	}
+	nStarted = true
 	go func() {
 		_, err := d.commitConfirmedAndApply(context.Background(), configstore.InternalCommitter(), 10, peerSyncNever)
 		nDone <- err
@@ -452,7 +488,9 @@ func TestFirstCommitRollbackPreLockRepairCannotOrphanRemovedUserE2E12169(t *test
 		t.Fatal(err)
 	}
 	releaseN <- struct{}{}
-	if err := <-nDone; err != nil {
+	err = <-nDone
+	nDoneRead = true
+	if err != nil {
 		t.Fatalf("commit N: %v", err)
 	}
 	if err := s.ConfirmCommit(); err != nil {
@@ -545,6 +583,9 @@ func TestFirstCommitRollbackPreLockRepairCannotOrphanRemovedUserE2E12169(t *test
 	}
 	if _, err := d.commitConfirmedAndApply(context.Background(), configstore.InternalCommitter(), 10, peerSyncNever); err != nil {
 		t.Fatalf("ordinary N+2 apply: %v", err)
+	}
+	if err := s.ConfirmCommit(); err != nil {
+		t.Fatalf("confirm N+2 commit: %v", err)
 	}
 	if hash, ok := currentShadowHash(target); !ok || hash != "!" {
 		t.Fatalf("ordinary N+2 apply changed removed user's locked password: hash=%q present=%v", hash, ok)

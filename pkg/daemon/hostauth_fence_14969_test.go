@@ -3,6 +3,7 @@ package daemon
 import (
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,6 +56,12 @@ func wedgedOwner14969(release <-chan struct{}, landed *atomic.Bool, seamErr *ato
 // mutation must land (control).
 func TestAbandonedOwnerFencedAfterNewerAuthority14969(t *testing.T) {
 	release := make(chan struct{})
+	var closeReleaseOnce sync.Once
+	closeRelease := func() { closeReleaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		closeRelease()
+		drainHostAuthCloseoutOwners19102(t)
+	})
 	var landed atomic.Bool
 	var seamErr atomic.Value
 	owners := []hostAuthOwner{{"wedged", wedgedOwner14969(release, &landed, &seamErr)}}
@@ -67,7 +74,7 @@ func TestAbandonedOwnerFencedAfterNewerAuthority14969(t *testing.T) {
 	// Control leg: no newer authority yet — releasing now, the owner's
 	// seam must still pass and its mutation land. (This leg runs the
 	// owner to completion, so the stale leg below uses a fresh owner.)
-	close(release)
+	closeRelease()
 	deadline := time.Now().Add(5 * time.Second)
 	for !landed.Load() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -81,6 +88,12 @@ func TestAbandonedOwnerFencedAfterNewerAuthority14969(t *testing.T) {
 
 	// Stale leg: abandon a second owner, then begin a newer authority.
 	release2 := make(chan struct{})
+	var closeRelease2Once sync.Once
+	closeRelease2 := func() { closeRelease2Once.Do(func() { close(release2) }) }
+	t.Cleanup(func() {
+		closeRelease2()
+		drainHostAuthCloseoutOwners19102(t)
+	})
 	var landed2 atomic.Bool
 	var seamErr2 atomic.Value
 	owners2 := []hostAuthOwner{{"wedged-2", wedgedOwner14969(release2, &landed2, &seamErr2)}}
@@ -89,7 +102,7 @@ func TestAbandonedOwnerFencedAfterNewerAuthority14969(t *testing.T) {
 		t.Fatalf("premise: outcomes = %+v, want the second owner timed out", outcomes)
 	}
 	beginHostAuthAuthority14969() // a newer apply tail / closeout begins
-	close(release2)
+	closeRelease2()
 	deadline = time.Now().Add(5 * time.Second)
 	for seamErr2.Load() == nil && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)

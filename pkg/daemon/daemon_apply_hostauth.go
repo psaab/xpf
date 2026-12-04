@@ -105,11 +105,62 @@ func (d *Daemon) hostAuthCloseoutOwners() []hostAuthOwner {
 // stand-alone behavior exactly.
 var hostAuthGeneration14969 atomic.Uint64
 
-// hostAuthCloseoutOwnerWG tracks in-flight goroutines spawned by
+// hostAuthCloseoutOwnersTracker tracks in-flight goroutines spawned by
 // runHostAuthCloseoutOwners so tests that intentionally abandon an owner past
-// hostAuthCloseoutBudget can deterministically drain it before restoring
-// package-global seams and PATH (#19102).
-var hostAuthCloseoutOwnerWG sync.WaitGroup
+// hostAuthCloseoutBudget can deterministically drain them before restoring
+// package-global seams and PATH (#19102). Uses a mutex + counter + broadcast
+// channel rather than a package-global sync.WaitGroup so bounded-deadline waits
+// neither risk WaitGroup Add/Wait reuse panics nor leak a waiter goroutine on
+// timeout.
+var hostAuthCloseoutOwnersTracker = struct {
+	mu       sync.Mutex
+	inFlight int
+	doneCh   chan struct{}
+}{}
+
+func trackHostAuthCloseoutOwnerStart() {
+	tr := &hostAuthCloseoutOwnersTracker
+	tr.mu.Lock()
+	if tr.inFlight == 0 {
+		tr.doneCh = make(chan struct{})
+	}
+	tr.inFlight++
+	tr.mu.Unlock()
+}
+
+func trackHostAuthCloseoutOwnerDone() {
+	tr := &hostAuthCloseoutOwnersTracker
+	tr.mu.Lock()
+	tr.inFlight--
+	if tr.inFlight == 0 && tr.doneCh != nil {
+		close(tr.doneCh)
+		tr.doneCh = nil
+	}
+	tr.mu.Unlock()
+}
+
+func waitHostAuthCloseoutOwners(timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tr := &hostAuthCloseoutOwnersTracker
+	for {
+		tr.mu.Lock()
+		if tr.inFlight == 0 {
+			tr.mu.Unlock()
+			return nil
+		}
+		ch := tr.doneCh
+		tr.mu.Unlock()
+		select {
+		case <-ch:
+		case <-deadline.C:
+			tr.mu.Lock()
+			rem := tr.inFlight
+			tr.mu.Unlock()
+			return fmt.Errorf("%d abandoned host-auth closeout owner goroutine(s) still in flight after %v", rem, timeout)
+		}
+	}
+}
 
 // beginHostAuthAuthority14969 advances the host-auth generation. Called
 // at every host-auth authority entry: each closeout invocation and each
@@ -163,9 +214,9 @@ func runHostAuthCloseoutOwners(cfg *config.Config, budget time.Duration, owners 
 			continue
 		}
 		done := make(chan error, 1)
-		hostAuthCloseoutOwnerWG.Add(1)
+		trackHostAuthCloseoutOwnerStart()
 		go func(name string, fn func(*config.Config) error) {
-			defer hostAuthCloseoutOwnerWG.Done()
+			defer trackHostAuthCloseoutOwnerDone()
 			// #6184: recover a panic in this owner's reconcile so it fails
 			// VISIBLE (recorded as this owner's error and joined by
 			// summarizeHostAuthCloseout) instead of crashing the daemon-stop

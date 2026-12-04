@@ -32,7 +32,16 @@ var shadowUtilsCommands19102 = map[string]bool{
 	"chgpasswd": true,
 	"newusers":  true,
 	"pwck":      true,
+	"grpck":     true,
 	"vipw":      true,
+	"vigr":      true,
+	"chage":     true,
+	"chfn":      true,
+	"chsh":      true,
+	"pwconv":    true,
+	"pwunconv":  true,
+	"grpconv":   true,
+	"grpunconv": true,
 }
 
 var (
@@ -85,8 +94,14 @@ func checkShadowUtilsExec19102(name string) error {
 	var resolved string
 	if strings.Contains(name, string(os.PathSeparator)) {
 		resolved = filepath.Clean(name)
+		if pathWithinTempDir19102(resolved) {
+			return nil
+		}
 	} else {
 		p, err := exec.LookPath(name)
+		if err == nil && pathWithinTempDir19102(p) {
+			return nil
+		}
 		if err != nil {
 			// Even when /usr/sbin is absent from a non-root PATH, an unstubbed
 			// shadow-utils call would hit the real system binary on a root run;
@@ -95,9 +110,6 @@ func checkShadowUtilsExec19102(name string) error {
 		} else {
 			resolved = p
 		}
-	}
-	if pathWithinTempDir19102(resolved) {
-		return nil
 	}
 	// Never read or log stdin (may carry password hashes).
 	err := fmt.Errorf("shadow-utils guard (#19102): refused real system %q (%s) in ordinary pkg/daemon test; "+
@@ -179,6 +191,14 @@ func TestShadowUtilsBlockedInOrdinaryTests19102(t *testing.T) {
 		{
 			name: "absolute /usr/bin/passwd",
 			call: func() ([]byte, error) { return runCommandTimeout("/usr/bin/passwd", "--status", "root") },
+		},
+		{
+			name: "chage via runCommandTimeout",
+			call: func() ([]byte, error) { return runCommandTimeout("chage", "-l", "root") },
+		},
+		{
+			name: "pwconv via runCommandTimeout",
+			call: func() ([]byte, error) { return runCommandTimeout("pwconv") },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

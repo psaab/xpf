@@ -24,15 +24,8 @@ import (
 // /usr/sbin/chpasswd against /etc/passwd and /etc/shadow.
 func drainHostAuthCloseoutOwners19102(t *testing.T) {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		hostAuthCloseoutOwnerWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Errorf("abandoned host-auth closeout owner goroutine did not exit before test cleanup (#19102)")
+	if err := waitHostAuthCloseoutOwners(5 * time.Second); err != nil {
+		t.Errorf("abandoned host-auth closeout owner did not exit before test cleanup (#19102): %v", err)
 	}
 }
 
@@ -98,7 +91,6 @@ func TestFirstCommitRollbackRepairCannotOrphanRemovedUserPassword12169(t *testin
 	counter := filepath.Join(root, "lock-count")
 	gateLockFD := openNonBlockingFifo19102(t, gateLock)
 	gateRepairFD := openNonBlockingFifo19102(t, gateRepair)
-	t.Cleanup(s.CancelConfirmTimerForTesting)
 	bin, err := filepath.Abs(filepath.Join(root, "bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -122,18 +114,50 @@ func TestFirstCommitRollbackRepairCannotOrphanRemovedUserPassword12169(t *testin
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
-	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
+
+	rollbackDone := make(chan struct{})
+	rollbackStarted := false
+	rollbackDoneRead := false
+	commitHeld := make(chan struct{})
+	releaseCommit := make(chan struct{}, 1)
+	commitDone := make(chan error, 1)
+	commitStarted := false
+	commitDoneRead := false
 	t.Cleanup(func() {
+		// Disarm any pending 10-minute confirm timer and unblock gates BEFORE
+		// joining background goroutines and draining abandoned closeout owners,
+		// all while PATH and fixture identity DBs are still isolated (#19102).
+		s.CancelConfirmTimerForTesting()
 		_ = os.Remove(blockRepair)
 		_, _ = gateLockFD.Write([]byte("continue\n"))
 		_, _ = gateRepairFD.Write([]byte("continue\n"))
+		select {
+		case releaseCommit <- struct{}{}:
+		default:
+		}
+		if commitStarted && !commitDoneRead {
+			select {
+			case <-commitDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("later commit goroutine did not exit before test cleanup (#19102)")
+			}
+		}
+		if rollbackStarted && !rollbackDoneRead {
+			select {
+			case <-rollbackDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("rollback timer goroutine did not exit before test cleanup (#19102)")
+			}
+		}
+		drainHostAuthCloseoutOwners19102(t)
 	})
 
-	rollbackDone := make(chan struct{})
+	rollbackStarted = true
 	go func() { s.InvokeRollbackTimerForTesting(gen); close(rollbackDone) }()
 	waitFile12169(t, lockStarted)
 	select {
 	case <-rollbackDone:
+		rollbackDoneRead = true
 	case <-time.After(2 * time.Second):
 		t.Fatal("bounded rollback did not return while stale lock was blocked")
 	}
@@ -181,20 +205,12 @@ func TestFirstCommitRollbackRepairCannotOrphanRemovedUserPassword12169(t *testin
 	if err := s.LoadOverride(liveAgain); err != nil {
 		t.Fatal(err)
 	}
-	commitHeld := make(chan struct{})
-	releaseCommit := make(chan struct{}, 1)
-	commitDone := make(chan error, 1)
-	t.Cleanup(func() {
-		select {
-		case releaseCommit <- struct{}{}:
-		default:
-		}
-	})
 	d.applyBodyForTest = func(cfg *config.Config) {
 		close(commitHeld)
 		<-releaseCommit
 		d.applyErrForTest = d.applySystemLogin(cfg)
 	}
+	commitStarted = true
 	go func() {
 		_, err := d.commitConfirmedAndApply(context.Background(), configstore.InternalCommitter(), 10, peerSyncNever)
 		commitDone <- err
@@ -224,7 +240,9 @@ func TestFirstCommitRollbackRepairCannotOrphanRemovedUserPassword12169(t *testin
 	}
 
 	releaseCommit <- struct{}{}
-	if err := <-commitDone; err != nil {
+	err = <-commitDone
+	commitDoneRead = true
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ConfirmCommit(); err != nil {
@@ -289,7 +307,6 @@ func TestFirstCommitRollbackRepairRemovalWins12169(t *testing.T) {
 	counter := filepath.Join(root, "lock-count")
 	gateLockFD := openNonBlockingFifo19102(t, gateLock)
 	gateRepairFD := openNonBlockingFifo19102(t, gateRepair)
-	t.Cleanup(s.CancelConfirmTimerForTesting)
 	bin, err := filepath.Abs(filepath.Join(root, "bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -312,18 +329,31 @@ func TestFirstCommitRollbackRepairRemovalWins12169(t *testing.T) {
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
-	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
+
+	rollbackDone := make(chan struct{})
+	rollbackStarted := false
+	rollbackDoneRead := false
 	t.Cleanup(func() {
+		s.CancelConfirmTimerForTesting()
 		_ = os.Remove(blockRepair)
 		_, _ = gateLockFD.Write([]byte("continue\n"))
 		_, _ = gateRepairFD.Write([]byte("continue\n"))
+		if rollbackStarted && !rollbackDoneRead {
+			select {
+			case <-rollbackDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("rollback timer goroutine did not exit before test cleanup (#19102)")
+			}
+		}
+		drainHostAuthCloseoutOwners19102(t)
 	})
 
-	rollbackDone := make(chan struct{})
+	rollbackStarted = true
 	go func() { s.InvokeRollbackTimerForTesting(gen); close(rollbackDone) }()
 	waitFile12169(t, lockStarted)
 	select {
 	case <-rollbackDone:
+		rollbackDoneRead = true
 	case <-time.After(2 * time.Second):
 		t.Fatal("bounded rollback did not return while stale lock was blocked")
 	}
@@ -444,7 +474,6 @@ func TestFirstCommitRollbackRootPasswordRepairCannotOutrunRemoval12169(t *testin
 	counter := filepath.Join(root, "lock-count")
 	gateLockFD := openNonBlockingFifo19102(t, gateLock)
 	gateRepairFD := openNonBlockingFifo19102(t, gateRepair)
-	t.Cleanup(s.CancelConfirmTimerForTesting)
 	bin, err := filepath.Abs(filepath.Join(root, "bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -468,18 +497,31 @@ func TestFirstCommitRollbackRootPasswordRepairCannotOutrunRemoval12169(t *testin
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
-	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
+
+	rollbackDone := make(chan struct{})
+	rollbackStarted := false
+	rollbackDoneRead := false
 	t.Cleanup(func() {
+		s.CancelConfirmTimerForTesting()
 		_ = os.Remove(blockRepair)
 		_, _ = gateLockFD.Write([]byte("continue\n"))
 		_, _ = gateRepairFD.Write([]byte("continue\n"))
+		if rollbackStarted && !rollbackDoneRead {
+			select {
+			case <-rollbackDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("rollback timer goroutine did not exit before test cleanup (#19102)")
+			}
+		}
+		drainHostAuthCloseoutOwners19102(t)
 	})
 
-	rollbackDone := make(chan struct{})
+	rollbackStarted = true
 	go func() { s.InvokeRollbackTimerForTesting(gen); close(rollbackDone) }()
 	waitFile12169(t, lockStarted)
 	select {
 	case <-rollbackDone:
+		rollbackDoneRead = true
 	case <-time.After(2 * time.Second):
 		t.Fatal("bounded rollback did not return while root lock was blocked")
 	}
@@ -637,8 +679,10 @@ func TestFirstCommitRollbackRootPasswordRepairHeldCommit12169(t *testing.T) {
 		_, _ = gate.Write([]byte("continue\n"))
 	}
 	t.Cleanup(func() {
-		// Release both named-pipe gates before draining any goroutine so a
-		// failed assertion cannot strand a chpasswd child or stale closeout.
+		// Disarm any pending 10-minute confirm timer and release both
+		// named-pipe gates before draining goroutines so a failed assertion
+		// cannot strand a timer, chpasswd child, or stale closeout (#19102).
+		s.CancelConfirmTimerForTesting()
 		_ = os.Remove(blockRepair)
 		releaseGate(gateLockFD)
 		releaseGate(gateRepairFD)
