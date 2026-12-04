@@ -1034,33 +1034,10 @@ func resolveExactPath(children []*Node, path []string) *Node {
 	return nil
 }
 
-// matchNodeKeys checks if a node's Keys match path elements starting at pos.
-// Returns the number of path elements consumed (len(node.Keys)) on match, 0 otherwise.
-func matchNodeKeys(n *Node, path []string, pos int) int {
-	if len(n.Keys) == 0 || pos >= len(path) {
-		return 0
-	}
-	if n.Keys[0] != path[pos] {
-		return 0
-	}
-	// First key matches; check remaining keys fit within path
-	nk := len(n.Keys)
-	if pos+nk > len(path) {
-		// Partial match: node has more keys than remaining path.
-		// Accept if we're at the last path segment (allows matching by first key only).
-		return 1
-	}
-	for j := 1; j < nk; j++ {
-		if n.Keys[j] != path[pos+j] {
-			return 1 // first key matched but subsequent didn't; still a 1-key match
-		}
-	}
-	return nk
-}
-
-// matchNodeKeysFull is matchNodeKeys for MUTATING resolution (#15195 A01-06):
-// it returns the number of path elements consumed only on a FULL-identity
-// match, and 0 otherwise. Two shapes are full identity:
+// matchNodeKeysFull checks whether a node's Keys match path elements starting
+// at pos under full-identity resolution (#15195 A01-06). It returns the number
+// of path elements consumed on a full-identity match, and 0 otherwise. Two
+// shapes are full identity:
 //   - the node's ENTIRE key list equals the path segment at pos (consume
 //     len(n.Keys)); or
 //   - the remaining path is a PREFIX of the node's keys (consume the
@@ -1073,10 +1050,13 @@ func matchNodeKeys(n *Node, path []string, pos int) int {
 //     spell the node's full identity to mutate it), while descent to a
 //     destination parent legitimately passes through it.
 //
-// What it must NEVER do is what lenient matchNodeKeys does: return 1 on a
-// first-key-only hit where a LATER key differs (`[filter F1]` for segment
-// `filter term ...`). That descended into a different object and mutated it.
-// The display walkers keep the lenient match; mutating callers use this.
+// What it must NEVER do (historical pre-#15195 bug in the deleted lenient
+// matchNodeKeys helper): return 1 on a first-key-only hit where a LATER key
+// differs (`[filter F1]` for segment `filter term ...`). That descended into
+// a different object and mutated it. Display/read walks use navigatePath /
+// navigateWalk (prefix addressing and bare-keyword fanout), while exact and
+// mutating callers (findNodeWithParent, childrenAtPath, resolveExactPath,
+// parser) use matchNodeKeysFull.
 func matchNodeKeysFull(n *Node, path []string, pos int) int {
 	nk := len(n.Keys)
 	if nk == 0 || pos >= len(path) {
@@ -1099,36 +1079,6 @@ func matchNodeKeysFull(n *Node, path []string, pos int) int {
 	return rem
 }
 
-// navigateToNode walks the tree following path, returning the target node.
-// Multi-key nodes consume multiple path elements at once.
-func navigateToNode(children []*Node, path []string) (*Node, error) {
-	var current *Node
-	pos := 0
-	for pos < len(path) {
-		found := false
-		for _, child := range children {
-			consumed := matchNodeKeys(child, path, pos)
-			if consumed > 0 {
-				current = child
-				children = child.Children
-				pos += consumed
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("path element %q not found", path[pos])
-		}
-	}
-	return current, nil
-}
-
-// findNode navigates the tree to find a node at the given path.
-// Handles multi-key nodes by consuming multiple path elements per node.
-func (t *ConfigTree) findNode(path []string) (*Node, error) {
-	return navigateToNode(t.Children, path)
-}
-
 // findNodeWithParent navigates the tree and returns the target node
 // plus the parent's children slice (for insertion/removal at the correct level).
 func (t *ConfigTree) findNodeWithParent(path []string) (*Node, *[]*Node, error) {
@@ -1141,9 +1091,10 @@ func (t *ConfigTree) findNodeWithParent(path []string) (*Node, *[]*Node, error) 
 		// DESCENT, never as the terminal node: a rename/copy source must
 		// spell the node's full identity, so a truncated path
 		// (`... ge-0/0/0 unit` for [unit 0]) is "not found", not the node.
-		// The lenient matchNodeKeys returns 1 for a first-key-only hit
-		// where a later key differs, which descended into the wrong
-		// sibling and mutated it — that shape matches nothing here.
+		// Historical note (pre-#15195): the deleted lenient matchNodeKeys
+		// returned 1 for a first-key-only hit where a later key differed,
+		// descending into the wrong sibling and mutating it — that shape
+		// matches nothing here.
 		var bestChild *Node
 		bestConsumed := 0
 		bestExact := false

@@ -703,17 +703,13 @@ func equalFormatSetLine(line []byte, previous string) bool {
 	return true
 }
 
-// joinQuotedKeys joins keys with spaces, quoting any that contain special characters.
-func joinQuotedKeys(keys []string) string {
-	return joinQuotedKeysProv(keys, nil)
-}
-
-// joinQuotedKeysProv is joinQuotedKeys with per-key AUTHORED-quote provenance
-// (#6673): where forceQuote[i] reports an AUTHORED quote, the key is emitted
-// quoted even though its bare text would read back as the same key, because
-// dropping the quotes would lose the value GROUPING. forceQuote may be nil or
-// short — a missing entry means "quote only if quoteKey says so", which is
-// exactly the pre-#6673 rendering.
+// joinQuotedKeysProv joins keys with spaces, quoting any that contain special
+// characters, with per-key AUTHORED-quote provenance (#6673): where
+// forceQuote[i] reports an AUTHORED quote, the key is emitted quoted even
+// though its bare text would read back as the same key, because dropping the
+// quotes would lose the value GROUPING. forceQuote may be nil or short — a
+// missing entry means "quote only if quoteKey says so", which is exactly the
+// pre-#6673 rendering.
 //
 // THE TERMINAL TEST IS AGAINST THIS LINE, not against the node a key came from,
 // and that distinction is the #6673 r11 fail-open (B1). The hierarchical
@@ -748,8 +744,15 @@ func joinQuotedKeysProv(keys []string, forceQuote []bool) string {
 	return strings.Join(parts, " ")
 }
 
-// appendNodeKeys extends a flat display-set path (and its parallel
-// authored-quote mask) with one node's keys.
+// appendNodeKeysGrouped extends a flat display-set path (and its parallel
+// authored-quote and bracket-group masks, #6668) with one node's keys,
+// delegating to appendNodeKeysGroupedMode with preserveLeafBrackets=false.
+func appendNodeKeysGrouped(path []string, forceQuote, group []bool, n *Node) ([]string, []bool, []bool) {
+	return appendNodeKeysGroupedMode(path, forceQuote, group, n, false)
+}
+
+// appendNodeKeysGroupedMode extends a flat display-set path (and its parallel
+// authored-quote and bracket-group masks, #6668) with one node's keys.
 //
 // It records the RAW authored bit — Node.KeyQuoted — and deliberately does NOT
 // apply keyNeedsAuthoredQuote's per-node terminal rule (#6673 r11 B1). At this
@@ -759,19 +762,10 @@ func joinQuotedKeysProv(keys []string, forceQuote []bool) string {
 // re-parse, which is how a rejected remediation batch became an applied one.
 // joinQuotedKeysProv owns the terminal test, against the finished line.
 //
-// forceQuote is normalized to len(path) first so a caller may pass nil (or a
-// stale short mask) without silently shifting every subsequent key's flag.
-func appendNodeKeys(path []string, forceQuote []bool, n *Node) ([]string, []bool) {
-	p, q, _ := appendNodeKeysGrouped(path, forceQuote, nil, n)
-	return p, q
-}
-
-// appendNodeKeysGrouped is appendNodeKeys plus the parallel BRACKET-GROUP mask
-// (#6668), taken from the node's authored bracket provenance.
-func appendNodeKeysGrouped(path []string, forceQuote, group []bool, n *Node) ([]string, []bool, []bool) {
-	return appendNodeKeysGroupedMode(path, forceQuote, group, n, false)
-}
-
+// forceQuote and group are normalized to len(path) first so a caller may pass
+// nil (or a stale short mask) without silently shifting every subsequent key's
+// flag. When preserveLeafBrackets is true, an authored leaf bracket mask is
+// retained verbatim instead of falling back to nodeKeyBracketMask.
 func appendNodeKeysGroupedMode(path []string, forceQuote, group []bool, n *Node, preserveLeafBrackets bool) ([]string, []bool, []bool) {
 	outPath := append(append([]string(nil), path...), n.Keys...)
 	outQuote := make([]bool, len(path), len(outPath))

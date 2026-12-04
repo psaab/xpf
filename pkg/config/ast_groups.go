@@ -100,11 +100,6 @@ func (b *groupExpandBudget) noteAdopted15033(n *Node, level int) {
 	b.applyLevelByNode15033[n] = level
 }
 
-// noteAdoptedSubtree15033 tags every node in the subtree rooted at n.
-func (b *groupExpandBudget) noteAdoptedSubtree15033(n *Node, level int) {
-	b.tagNewSubtree15033(n, level)
-}
-
 // noteAdoptedDst15033 tags nodes currently in dst that this merge adopted
 // (identity diff against the pre-merge snapshot), covering every arm.
 func (b *groupExpandBudget) noteAdoptedDst15033(dst []*Node, level int, before map[*Node]bool) {

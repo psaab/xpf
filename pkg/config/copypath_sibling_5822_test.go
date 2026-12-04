@@ -20,9 +20,9 @@ import (
 func ks(keys ...string) []string { return keys }
 
 // descend walks children matching each key group by FULL identity (keysEqual),
-// returning the reached node or nil. Unlike findNode/navigateToNode
-// (first-keyword-match), it disambiguates same-keyword siblings so a test can
-// inspect a specific sibling's subtree.
+// returning the reached node or nil. Unlike the historical pre-#17279
+// findNode/navigateToNode (first-keyword-match), it disambiguates same-keyword
+// siblings so a test can inspect a specific sibling's subtree.
 func descend(children []*Node, groups ...[]string) *Node {
 	var node *Node
 	cur := children

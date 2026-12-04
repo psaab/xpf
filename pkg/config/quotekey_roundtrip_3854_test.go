@@ -4,7 +4,7 @@ package config
 // fable-review-161 F-005).
 //
 // quoteKey (ast.go) is the sole quoting function for every Format output
-// path (QuotedKeyPath, joinQuotedKeys). The lexer's readString (lexer.go)
+// path (QuotedKeyPath, joinQuotedKeysProv). The lexer's readString (lexer.go)
 // un-escapes exactly three sequences on parse: `\"` -> `"`, `\\` -> `\`,
 // and `\n` -> newline. Before #3854 quoteKey escaped only `"`, so any value
 // containing a backslash immediately before `n`, `"`, or another backslash

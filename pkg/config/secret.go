@@ -448,22 +448,6 @@ func describeControlChar(s string) string {
 	return "a control character"
 }
 
-// redactSecretKeys returns keys with every VALUE token replaced by the
-// redaction sentinel when the leaf keyword is a credential (#6625). Keys[0] is
-// the leaf name and is kept — the operator needs to know WHICH statement was
-// rejected.
-func redactSecretKeys(prefix string, keys []string) []string {
-	if !isSecretLeaf(prefix, keys) {
-		return keys
-	}
-	out := make([]string, len(keys))
-	out[0] = keys[0]
-	for i := 1; i < len(keys); i++ {
-		out[i] = SecretRedacted
-	}
-	return out
-}
-
 // redactSecretPath masks secret operands and transforms URL-classified
 // values in a schema-walker path before it is included in a diagnostic. It
 // shares the path classifiers used by AST rendering so identity-bearing

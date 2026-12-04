@@ -187,8 +187,15 @@ func TestQuoteKeyNoOverReach6523(t *testing.T) {
 	}
 }
 
+// joinQuotedKeys is a test-only convenience wrapper over joinQuotedKeysProv
+// (ast_format.go) that joins keys with spaces using bare quoteKey rules (no
+// authored-quote provenance). Moved out of production ast_format.go in #17279.
+func joinQuotedKeys(keys []string) string {
+	return joinQuotedKeysProv(keys, nil)
+}
+
 // TestQuoteKeySetFormHazards6523 covers the second serializer. `show
-// configuration | display set` renders through joinQuotedKeys (ast_format.go)
+// configuration | display set` renders through joinQuotedKeysProv (ast_format.go)
 // and is replayed through ParseSetVerb, which drives the same Lexer — so the
 // COMMENT forms are re-read as comments there too. configstore LoadSet /
 // LoadMerge replay this form.

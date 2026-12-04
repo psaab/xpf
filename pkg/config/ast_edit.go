@@ -48,8 +48,9 @@ func rekeyBracketProvenance(n *Node, changed bool) {
 // via the longest-consumed-match navigator (findNodeWithParent / childrenAtPath) —
 // the SAME resolver RenamePath uses — NOT the first-keyword-match insertNode the
 // pre-#5822 implementation used. insertNode stopped at the FIRST child whose
-// first keyword matched (matchNodeKeys returns a 1-key partial match when the
-// keyword matches but later keys differ), so a copy whose destination parent was
+// first keyword matched (historical pre-#15195 matchNodeKeys returned a 1-key
+// partial match when the keyword matched but later keys differed), so a copy
+// whose destination parent was
 // a NON-FIRST same-keyword sibling — e.g. `copy ... to policy Z` with siblings
 // [policy A, policy B, policy Z] — descended into `policy A` and inserted the
 // clone under the WRONG subtree (insertion-order dependent). This is the copy-side

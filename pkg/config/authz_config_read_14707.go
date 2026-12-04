@@ -75,7 +75,8 @@ import (
 // containers. Ancestor spellings `groups` / `groups <name>` carry
 // only the definition spelling here; the descendant walk admits
 // those only when the class's rules admit every effective path the
-// render actually contains (see authorizeConfigRenderedDescendants).
+// render actually contains (see authorizeConfigRenderedDescendantsWithRules /
+// authorizeRenderedDescendantsGroups).
 func readSpellings15994(path []string) [][]string {
 	out := [][]string{append([]string(nil), path...)}
 	if len(path) >= 2 && path[0] == "groups" {
@@ -313,25 +314,10 @@ func AuthorizeExpandedConfigShowRollbackAtPathRendered(cfg *Config, class string
 	return AuthorizeExpandedConfigShowPathRendered(cfg, class, path, displaySuffix, nodeID, trees)
 }
 
-// authorizeConfigRenderedDescendants adjudicates every descendant path
-// of path present in any of trees against the *-configuration pair.
-// The requested path itself was already adjudicated by the caller;
-// only strict descendants are priced here. A class with no
-// configuration regexes returns before any tree is touched, so the
-// common unrestricted read pays nothing.
-func authorizeConfigRenderedDescendants(cfg *Config, class string, path []string, trees []*ConfigTree) error {
-	rules, ok, err := ConfigurationLoginRegexesFor(cfg, class)
-	if err != nil {
-		return fmt.Errorf("permission denied: login class %q has an invalid configuration regex: %w", class, err)
-	}
-	if !ok {
-		return nil
-	}
-	return authorizeConfigRenderedDescendantsWithRules(class, rules, path, trees)
-}
-
-// authorizeConfigRenderedDescendantsWithRules is the walk behind
-// authorizeConfigRenderedDescendants with the rules already compiled.
+// authorizeConfigRenderedDescendantsWithRules adjudicates every rendered
+// descendant path of path present in any of trees against the precompiled
+// *-configuration rules. The requested path itself was already adjudicated by
+// the caller.
 //
 // The requested path need not spell the matched node in full:
 // navigatePath also matches a terminal PREFIX of a multi-key node
@@ -840,8 +826,9 @@ func AuthorizeExpandedConfigPathOnlyRenderedWithOp15994(cfg *Config, class strin
 
 // --- #15994 helpers (groups pricing onto the #15995 Rendered gate) ---
 
-// authorizeRenderedDescendantsGroups is authorizeConfigRenderedDescendants
-// with the groups rewrite: every rendered complete path (trail,
+// authorizeRenderedDescendantsGroups is authorizeConfigRenderedDescendantsWithRules
+// (compiling the class's configuration regexes itself and returning early if
+// the class has none) with the groups rewrite: every rendered complete path (trail,
 // terminal, descendants — built by navigateRenderedMatches and the
 // recursive authorizeRenderedNodeGroups walk) is also priced under
 // its group-unwrapped spelling(s). Root scope (empty path) prices

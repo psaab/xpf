@@ -12,8 +12,8 @@ import (
 //
 // #15195 A01-06: rename/copy with a MISSING source must not descend through a
 // partial (first-key-only) match into a different object. findNodeWithParent /
-// childrenAtPath preferred the longest consumed match, but matchNodeKeys
-// returns 1 on a first-key-only hit, so a path naming a non-existent sibling
+// childrenAtPath preferred the longest consumed match, but the historical
+// pre-#15195 matchNodeKeys returned 1 on a first-key-only hit, so a path naming a non-existent sibling
 // (e.g. policy ZZ where only policy A/B exist) resolved to policy A and the
 // rename/copy mutated it, and Store.Rename recorded phantom lineage.
 
@@ -110,7 +110,8 @@ interfaces {
 
 // TestRenameMissingSourceNoPartialMatch_15195: `rename firewall filter term T2`
 // names NO node — the filter node is [filter F1], so the path is missing its
-// name key. On base, matchNodeKeys returns a 1-key partial match for
+// name key. On the historical pre-#15195 base, the now-deleted matchNodeKeys
+// returned a 1-key partial match for
 // [filter F1], the walk descends into F1, finds term T2, and RenamePath renames
 // T2 (a different object than the one named). After the fix it must return
 // "source not found" and leave the tree byte-for-byte unchanged.
