@@ -59,38 +59,106 @@ func TestParseListConnsRawRealFixture9641(t *testing.T) {
 	}
 }
 
+// parseListConnsTextEndpoints9641 parses the comma-separated endpoint list after
+// a connection-level `  local:` or `  remote:` line in `swanctl --list-conns`
+// text output, stripping each entry's trailing `[port]` suffix.
+func parseListConnsTextEndpoints9641(rest string) []string {
+	var out []string
+	for _, field := range strings.Split(rest, ",") {
+		tok := strings.TrimSpace(field)
+		if tok == "" {
+			continue
+		}
+		if idx := strings.LastIndexByte(tok, '['); idx >= 0 && strings.HasSuffix(tok, "]") {
+			tok = tok[:idx]
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func sortedList9641(in []string) string {
+	cp := append([]string(nil), in...)
+	sort.Strings(cp)
+	return strings.Join(cp, ",")
+}
+
 // An independent second instrument over the SAME load: the text format, read line by line
-// (a connection header at column 0 with an IKE version, a child header at two spaces with
-// a mode). The raw parser and this reading must agree, so neither can drift alone.
+// (a connection header at column 0 with an IKE version, connection-level local:/remote:
+// endpoint lines at two spaces with [port] stripped, and a child header at two spaces with
+// a mode). The raw parser and this reading must agree on every captured pair, so neither
+// can drift alone (#9641, #17322).
 func TestParseListConnsRawAgreesWithTextFixture9641(t *testing.T) {
-	raw, err := parseListConnsRaw(readFixture9641(t, "swanctl_list_conns_raw_9641.txt"))
-	if err != nil {
-		t.Fatalf("parse raw: %v", err)
+	pairs := []struct {
+		name string
+		raw  string
+		text string
+	}{
+		{
+			name: "default",
+			raw:  "swanctl_list_conns_raw_9641.txt",
+			text: "swanctl_list_conns_text_9641.txt",
+		},
+		{
+			name: "localaddr",
+			raw:  "swanctl_list_conns_localaddr_raw_9641.txt",
+			text: "swanctl_list_conns_localaddr_text_9641.txt",
+		},
 	}
-	text := LoadedConns{}
-	cur := ""
-	for _, line := range strings.Split(readFixture9641(t, "swanctl_list_conns_text_9641.txt"), "\n") {
-		switch {
-		case line != "" && line[0] != ' ' && strings.Contains(line, ": IKE"):
-			cur = line[:strings.Index(line, ":")]
-			text[cur] = &LoadedConn{}
-		case strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") &&
-			(strings.Contains(line, ": TUNNEL") || strings.Contains(line, ": TRANSPORT")):
-			name := strings.TrimSpace(line[:strings.Index(line, ":")])
-			text[cur].Children = append(text[cur].Children, name)
-		}
-	}
-	if len(text) == 0 {
-		t.Fatal("FIXTURE: the text reading found no connections; the cross-check would pass vacuously")
-	}
-	r, x := sortedChildren9641(raw), sortedChildren9641(text)
-	if len(r) != len(x) {
-		t.Fatalf("raw %v and text %v disagree on the connection set", r, x)
-	}
-	for conn, ch := range x {
-		if r[conn] != ch {
-			t.Errorf("connection %q: raw children [%s], text children [%s]", conn, r[conn], ch)
-		}
+
+	for _, tc := range pairs {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := parseListConnsRaw(readFixture9641(t, tc.raw))
+			if err != nil {
+				t.Fatalf("parse raw %s: %v", tc.raw, err)
+			}
+			text := LoadedConns{}
+			cur := ""
+			for _, line := range strings.Split(readFixture9641(t, tc.text), "\n") {
+				switch {
+				case line != "" && line[0] != ' ' && strings.Contains(line, ": IKE"):
+					cur = line[:strings.Index(line, ":")]
+					text[cur] = &LoadedConn{}
+				case cur != "" && strings.HasPrefix(line, "  local:"):
+					text[cur].LocalAddrs = append(text[cur].LocalAddrs,
+						parseListConnsTextEndpoints9641(strings.TrimPrefix(line, "  local:"))...)
+				case cur != "" && strings.HasPrefix(line, "  remote:"):
+					text[cur].RemoteAddrs = append(text[cur].RemoteAddrs,
+						parseListConnsTextEndpoints9641(strings.TrimPrefix(line, "  remote:"))...)
+				case cur != "" && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") &&
+					(strings.Contains(line, ": TUNNEL") || strings.Contains(line, ": TRANSPORT")):
+					name := strings.TrimSpace(line[:strings.Index(line, ":")])
+					text[cur].Children = append(text[cur].Children, name)
+				}
+			}
+			if len(text) == 0 {
+				t.Fatalf("FIXTURE: the text reading of %s found no connections; the cross-check would pass vacuously", tc.text)
+			}
+			r, x := sortedChildren9641(raw), sortedChildren9641(text)
+			if len(r) != len(x) {
+				t.Fatalf("raw %v and text %v disagree on the connection set", r, x)
+			}
+			for conn, ch := range x {
+				rc := raw[conn]
+				xc := text[conn]
+				if rc == nil {
+					t.Fatalf("connection %q present in text fixture %s but missing from raw %s", conn, tc.text, tc.raw)
+				}
+				if len(xc.LocalAddrs) == 0 || len(xc.RemoteAddrs) == 0 {
+					t.Fatalf("FIXTURE: text reading of %s connection %q parsed empty endpoints (local=%v, remote=%v)",
+						tc.text, conn, xc.LocalAddrs, xc.RemoteAddrs)
+				}
+				if r[conn] != ch {
+					t.Errorf("connection %q: raw children [%s], text children [%s]", conn, r[conn], ch)
+				}
+				if rl, xl := sortedList9641(rc.LocalAddrs), sortedList9641(xc.LocalAddrs); rl != xl {
+					t.Errorf("connection %q: raw LocalAddrs [%s], text LocalAddrs [%s]", conn, rl, xl)
+				}
+				if rr, xr := sortedList9641(rc.RemoteAddrs), sortedList9641(xc.RemoteAddrs); rr != xr {
+					t.Errorf("connection %q: raw RemoteAddrs [%s], text RemoteAddrs [%s]", conn, rr, xr)
+				}
+			}
+		})
 	}
 }
 
