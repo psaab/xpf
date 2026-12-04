@@ -1283,13 +1283,6 @@ test-target-services-lib:
 	bash ./test/incus/target-services-selftest.sh
 	bash ./test/incus/mouse-target-setup-selftest.sh
 
-# Self-test the #6440 CoS-apply CLI-transcript gate. `apply-cos-config.sh`
-# drives the Junos CLI by piping a heredoc into it; that form is a REPL that
-# prints "error: ..." for a failed command, continues, and still exits 0 — so
-# the phase gates verify the CLI's own success markers instead of the session
-# exit status. Hermetic: mocked incus, canned transcripts; no cluster, no VM.
-# Run this after touching apply-cos-config.sh or cos-apply-lib.sh. The Go half
-# of the marker contract lives in cmd/cli/cos_apply_markers_6440_test.go.
 # #9551: refuse a NEGATED GitHub close keyword. GitHub's parser does not read
 # negation, so a sentence saying an issue stays open closes it at merge when a
 # close verb stands in front of the number. scripts/close_keyword_lint_ci.sh
@@ -1336,6 +1329,13 @@ cluster-rss-record:
 test-rss-pin-lib:
 	bash ./test/incus/rss-pin-selftest.sh </dev/null
 
+# Self-test the #6440 CoS-apply CLI-transcript gate. `apply-cos-config.sh`
+# drives the Junos CLI by piping a heredoc into it; that form is a REPL that
+# prints "error: ..." for a failed command, continues, and still exits 0 — so
+# the phase gates verify the CLI's own success markers instead of the session
+# exit status. Hermetic: mocked incus, canned transcripts; no cluster, no VM.
+# Run this after touching apply-cos-config.sh or cos-apply-lib.sh. The Go half
+# of the marker contract lives in cmd/cli/cos_apply_markers_6440_test.go.
 test-cos-apply-lib:
 	bash ./test/incus/cos-apply-lib-selftest.sh </dev/null
 	python3 -m unittest discover -s test/incus -p 'test_cos_apply_lib.py'
@@ -1762,20 +1762,6 @@ test-cc-rollback-functional:
 test-cluster-env-lib:
 	bash ./test/incus/cluster-env-selftest.sh
 
-# Self-test the #6897 iperf3 throughput parse + verdict used by
-# test-failover.sh. The defect it guards is a MISSING CELL, not a wrong
-# number: the old inline parse matched only "Gbits", so a sub-Gbit run
-# matched neither the pass nor the fail branch and the gate emitted nothing
-# while still summarising "0 failed". Hermetic — sources the lib and feeds it
-# literal [SUM] lines; no incus, cluster, network or iperf3.
-# Run this after touching test-failover.sh's throughput cell.
-# Self-test the #8302 harness result ledger: the adapter table that maps each
-# tool's verdict vocabulary onto PASS/FAIL/VOID, the emitter's refusals, the
-# band comparator, and the MUTATION cells over the comparator itself.
-#
-# The mutation leg is the one that matters. A comparator with a broken band is
-# indistinguishable from a healthy one on every green run, and a loop is green
-# almost always -- only a mutation can see it. Hermetic; no cluster, no lock.
 # Census over `#[ignore]`d Rust cells (#8352). Every #[ignore] must carry a
 # reason that DECLARES its kind -- `MEASUREMENT: ...` (stays ignored) or
 # `#<issue>: ...` (comes back when that issue closes). With `gh` available it
@@ -1824,6 +1810,13 @@ test-go-fortest-seam-rule-lib:
 test-ignored-cell-census-lib:
 	bash ./test/incus/ignored-cell-census-selftest.sh
 
+# Self-test the #8302 harness result ledger: the adapter table that maps each
+# tool's verdict vocabulary onto PASS/FAIL/VOID, the emitter's refusals, the
+# band comparator, and the MUTATION cells over the comparator itself.
+#
+# The mutation leg is the one that matters. A comparator with a broken band is
+# indistinguishable from a healthy one on every green run, and a loop is green
+# almost always -- only a mutation can see it. Hermetic; no cluster, no lock.
 test-harness-ledger-lib:
 	@bash ./test/incus/harness-result-selftest.sh
 	@bash ./test/incus/harness-ledger-mutation-selftest.sh
@@ -1861,6 +1854,13 @@ harness-coverage:
 harness-ledger-lint:
 	@python3 ./test/incus/ledger_compare.py --lint
 
+# Self-test the #6897 iperf3 throughput parse + verdict used by
+# test-failover.sh. The defect it guards is a MISSING CELL, not a wrong
+# number: the old inline parse matched only "Gbits", so a sub-Gbit run
+# matched neither the pass nor the fail branch and the gate emitted nothing
+# while still summarising "0 failed". Hermetic — sources the lib and feeds it
+# literal [SUM] lines; no incus, cluster, network or iperf3.
+# Run this after touching test-failover.sh's throughput cell.
 test-iperf-throughput-lib:
 	bash ./test/incus/iperf-throughput-selftest.sh
 
@@ -1935,14 +1935,6 @@ mouse-target-status:
 mouse-target-destroy:
 	bash ./test/incus/mouse-target-setup.sh destroy
 
-# Self-test the #4800 new-flow-ceiling analysis layer: the function that
-# turns two helper counter snapshots into "N new flows/sec, and here is
-# which synchronization site saturated". Hermetic — synthetic snapshot
-# pairs only; no incus, cluster, network or helper. Also builds and unit-
-# tests the connection-rate generator, which lives outside the dataplane
-# workspaces so `cargo test` at the root does not reach it.
-# Run this after touching newflow_ceiling_analyze.py, newflow-gen, or the
-# harness's node selection (#6962 — newflow-ceiling-lib.sh + its selftest).
 # #9052 item 2: the cold-path-flooder crate was reached by NOTHING — no
 # Makefile recipe, no run-selftests.sh line, and not declared in
 # test/incus/HARNESSES.unreached either. It sits outside both cargo workspaces
@@ -1957,6 +1949,14 @@ mouse-target-destroy:
 test-cold-path-flooder:
 	cargo test --manifest-path test/incus/cold-path-flooder/Cargo.toml
 
+# Self-test the #4800 new-flow-ceiling analysis layer: the function that
+# turns two helper counter snapshots into "N new flows/sec, and here is
+# which synchronization site saturated". Hermetic — synthetic snapshot
+# pairs only; no incus, cluster, network or helper. Also builds and unit-
+# tests the connection-rate generator, which lives outside the dataplane
+# workspaces so `cargo test` at the root does not reach it.
+# Run this after touching newflow_ceiling_analyze.py, newflow-gen, or the
+# harness's node selection (#6962 — newflow-ceiling-lib.sh + its selftest).
 test-newflow-ceiling-lib:
 	cd test/incus && python3 -m unittest newflow_ceiling_analyze_test
 	cargo test --release --manifest-path test/incus/newflow-gen/Cargo.toml
