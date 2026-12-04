@@ -150,6 +150,11 @@ type ProcessStatus struct {
 	NeighborReplaceApplied *bool       `json:"neighbor_replace_applied,omitempty"`
 	RouteEntries           int         `json:"route_entries,omitempty"`
 	WorkerHeartbeats       []time.Time `json:"worker_heartbeats,omitempty"`
+	// #19032: per-worker monotonic RX-poll progress epoch, incremented once per
+	// worker loop iteration that reaches the binding sweep (poll_binding), even
+	// when zero packets arrive. Indexed identically to WorkerHeartbeats. Empty
+	// or omitted on older helpers.
+	WorkerRXPollEpochs []uint64 `json:"worker_rx_poll_epochs,omitempty"`
 	// #869: per-worker busy/idle runtime telemetry.
 	WorkerRuntime []WorkerRuntimeStatus `json:"worker_runtime,omitempty"`
 	HAGroups      []HAGroupStatus       `json:"ha_groups,omitempty"`
@@ -1218,6 +1223,7 @@ func (s *ProcessStatus) UnmarshalJSON(data []byte) error {
 type WorkerRuntimeStatus struct {
 	WorkerID    uint32 `json:"worker_id,omitempty"`
 	TID         uint64 `json:"tid,omitempty"`
+	RXPollEpoch uint64 `json:"rx_poll_epoch,omitempty"`
 	WallNS      uint64 `json:"wall_ns,omitempty"`
 	ActiveNS    uint64 `json:"active_ns,omitempty"`
 	IdleSpinNS  uint64 `json:"idle_spin_ns,omitempty"`

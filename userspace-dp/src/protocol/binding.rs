@@ -23,6 +23,16 @@ pub struct WorkerRuntimeStatus {
     pub worker_id: u32,
     #[serde(default)]
     pub tid: u64,
+    /// #19032: per-worker monotonic RX-poll progress epoch, bumped on every
+    /// worker tick that executes the binding sweep (`poll_binding`), even when
+    /// zero packets arrive. Omitted when 0 so `protocol_wire_v1.json` stays
+    /// byte-identical.
+    #[serde(
+        rename = "rx_poll_epoch",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub rx_poll_epoch: u64,
     #[serde(rename = "wall_ns", default)]
     pub wall_ns: u64,
     #[serde(rename = "active_ns", default)]

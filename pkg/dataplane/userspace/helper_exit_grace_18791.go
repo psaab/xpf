@@ -24,7 +24,11 @@ func (m *Manager) noteHelperControlAnswered(gen uint64) {
 }
 
 func (m *Manager) noteHelperStatus(gen uint64, now time.Time, heartbeats []time.Time, forwardingArmed bool) {
-	m.liveTrack.noteStatus(gen, now, heartbeats, forwardingArmed)
+	m.noteHelperStatusWithRXEpochs(gen, now, heartbeats, nil, forwardingArmed)
+}
+
+func (m *Manager) noteHelperStatusWithRXEpochs(gen uint64, now time.Time, heartbeats []time.Time, rxPollEpochs []uint64, forwardingArmed bool) {
+	m.liveTrack.noteStatusWithRXEpochs(gen, now, heartbeats, rxPollEpochs, forwardingArmed)
 	m.noteHelperControlAnswered(gen)
 }
 

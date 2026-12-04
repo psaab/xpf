@@ -114,6 +114,7 @@ macro_rules! for_each_shared_scalar {
             thread_cpu_ns_60s,
             window_ns,
             tid,
+            rx_poll_epoch,
         )
     };
 }

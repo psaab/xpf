@@ -313,6 +313,18 @@ pub(crate) struct ProcessStatus {
     pub route_entries: usize,
     #[serde(rename = "worker_heartbeats", default)]
     pub worker_heartbeats: Vec<DateTime<Utc>>,
+    /// #19032: per-worker monotonic RX-poll progress epoch, incremented once
+    /// per worker tick that reaches the binding sweep (`poll_binding`),
+    /// regardless of whether packets arrived. Indexed identically to
+    /// `worker_heartbeats`. Additive and omitted when empty so
+    /// `protocol_wire_v1.json` stays byte-identical and older daemons/helpers
+    /// degrade cleanly.
+    #[serde(
+        rename = "worker_rx_poll_epochs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub worker_rx_poll_epochs: Vec<u64>,
     /// #869: per-worker busy/idle runtime telemetry.  Empty on
     /// dataplanes that don't publish.  Additive / defaulted for
     /// backward compatibility with older daemon builds.

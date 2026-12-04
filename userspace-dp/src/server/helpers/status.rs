@@ -547,6 +547,7 @@ pub(crate) fn project_status(state: &mut ServerState) {
         .map(|s| s.fabrics.clone())
         .unwrap_or_default();
     state.status.worker_heartbeats = state.afxdp.worker_heartbeats();
+    state.status.worker_rx_poll_epochs = state.afxdp.worker_rx_poll_epochs();
     // #6979: reclaim any NAT holder bits stranded by a worker that panicked and
     // exited. Driven from this 1 Hz status path because it is the only place
     // that already observes `dead`, and it is one-shot per worker
