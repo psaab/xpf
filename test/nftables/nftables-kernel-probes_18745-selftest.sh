@@ -48,8 +48,8 @@ MODULE
 kernel_names=$(sed -n "/^expected_kernel_cells='/,/^'$/p" \
 	"$SCRIPT_DIR/selftest-nftables-kernel_18745.sh" | sed '1d;$d')
 kernel_count=$(printf '%s\n' "$kernel_names" | grep -cE '^Test[^[:space:]]+$' || true)
-if [ "$kernel_count" -ne 36 ]; then
-	echo "FAIL: runner declares $kernel_count kernel cells, want 36"
+if [ "$kernel_count" -ne 37 ]; then
+	echo "FAIL: runner declares $kernel_count kernel cells, want 37"
 	exit 1
 fi
 fillers=190
@@ -116,7 +116,7 @@ check_full_leg() {
 	go_flags=$2
 	if out=$(cd "$FIXTURE_ROOT" && PATH="$WORK/bin:$PATH" GO="$WORK/bin/go" GO_REAL="$GO_REAL" GOFLAGS="$go_flags" sh "$LEG" 2>&1); then
 		case "$out" in
-		*"PASS: all $fixture_total pkg/nftables tests ran; all 36 pinned kernel cells passed"*)
+		*"PASS: all $fixture_total pkg/nftables tests ran; all 37 pinned kernel cells passed"*)
 			echo "PASS: $label — inherited GOFLAGS did not narrow the leg" ;;
 		*)
 			echo "FAIL: $label — the leg returned success without proving the complete pinned run"

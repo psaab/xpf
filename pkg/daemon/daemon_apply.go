@@ -426,6 +426,7 @@ func (d *Daemon) applyCancelCtx() context.Context {
 // DHCP / feed and confirmed-rollback callers pass a non-cancellable context so
 // their applies always complete (see applyConfig / executeConfirmedRollback).
 func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *config.Config) (retErr error) {
+	d.applyConfigSeq++
 	defer d.consumeDNSResolved(cfg)
 	// #9175: a FAILED apply must un-record the #4957 applied marker.
 	//

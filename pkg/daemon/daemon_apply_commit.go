@@ -433,6 +433,12 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	}
 	applied, applyErr := d.applyAndSyncCommittedWithPeerSnapshotAuthorization(oldActive, compiled, syncPeer, peerSnapshotAuth)
 	otherLocalErrs := d.commitLocalHadOtherErrs18758
+	redriveCfg := d.commitAppliedCfg18758
+	if redriveCfg == nil {
+		redriveCfg = compiled
+	}
+	publishLanded := d.policyInvalidationPublishLanded
+	applySeq := d.applyConfigSeq
 	// The event engine promotes configuration autonomously and has no caller
 	// to present its warnings. Also preserve reminders after any promoted
 	// apply error: response handlers may return before presenting warnings,
@@ -443,10 +449,13 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	}
 	// #18758: release the commit's applySem hold BEFORE any one-shot
 	// host-inbound generation-race re-drive so a queued HA transfer
-	// pre-activation acquires applySem FIFO in between.
+	// pre-activation acquires applySem FIFO in between. applied already
+	// carries any #9841/#10752 response warning projection from hold #1.
 	releaseSem()
-	if compiled != nil && applyErr != nil && !applyErrSkipsPeerSync(applyErr) && hasHostInboundTailGenRaceErr(applyErr) {
-		applyErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, appliedDigest, otherLocalErrs, applyErr, false)
+	if redriveCfg != nil && publishLanded && applyErr != nil &&
+		!errors.Is(applyErr, configstore.ErrCommittedNotApplied) &&
+		hasHostInboundTailGenRaceErr(applyErr) {
+		applyErr = d.redriveHostInboundAfterGenRace(redriveCfg, promotedGen, applySeq, appliedDigest, publishLanded, otherLocalErrs, applyErr, false)
 	}
 	return applied, applyErr
 }
@@ -520,6 +529,7 @@ func (d *Daemon) applyAndSyncCommittedWithPeerSnapshotAuthorization(
 		pushPeer:         true,
 	})
 	compiled = out.newCfg
+	d.commitAppliedCfg18758 = compiled
 	respCfg := out.respCfg
 	applyErr := out.applyErr
 	if out.fatal {
@@ -1041,11 +1051,13 @@ func (d *Daemon) syncAndApplyWithAncestry(
 	runDischarge()
 	otherLocal, _ := replaceHostInboundTailGenRaceErr(retErr, nil)
 	otherLocalErrs := otherLocal != nil
+	publishLanded := d.policyInvalidationPublishLanded
+	applySeq := d.applyConfigSeq
 	// #18758: release hold #1 before any one-shot host-inbound generation-race
 	// re-drive so queued HA transfer pre-activation acquires applySem FIFO.
 	releaseSem()
-	if compiled != nil && retErr != nil && hasHostInboundTailGenRaceErr(retErr) {
-		retErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, appliedDigest, otherLocalErrs, retErr, false)
+	if compiled != nil && publishLanded && retErr != nil && hasHostInboundTailGenRaceErr(retErr) {
+		retErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, applySeq, appliedDigest, publishLanded, otherLocalErrs, retErr, false)
 	}
 	return compiled, retErr
 }
@@ -1268,6 +1280,12 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	}
 	applied, applyErr := d.applyAndSyncCommittedWithPeerSnapshotAuthorization(oldActive, compiled, syncPeer, peerSnapshotAuth)
 	otherLocalErrs := d.commitLocalHadOtherErrs18758
+	redriveCfg := d.commitAppliedCfg18758
+	if redriveCfg == nil {
+		redriveCfg = compiled
+	}
+	publishLanded := d.policyInvalidationPublishLanded
+	applySeq := d.applyConfigSeq
 	if compiled != nil && applyErr != nil {
 		// A promoted commit-confirmed apply error is returned to callers
 		// before warning presentation. Re-open scoped reminders before
@@ -1276,10 +1294,13 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	}
 	// #18758: release the commit-confirmed applySem hold BEFORE any one-shot
 	// host-inbound generation-race re-drive so a queued HA transfer
-	// pre-activation acquires applySem FIFO in between.
+	// pre-activation acquires applySem FIFO in between. applied already
+	// carries any #9841/#10752 response warning projection from hold #1.
 	releaseSem()
-	if compiled != nil && applyErr != nil && !applyErrSkipsPeerSync(applyErr) && hasHostInboundTailGenRaceErr(applyErr) {
-		applyErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, appliedDigest, otherLocalErrs, applyErr, false)
+	if redriveCfg != nil && publishLanded && applyErr != nil &&
+		!errors.Is(applyErr, configstore.ErrCommittedNotApplied) &&
+		hasHostInboundTailGenRaceErr(applyErr) {
+		applyErr = d.redriveHostInboundAfterGenRace(redriveCfg, promotedGen, applySeq, appliedDigest, publishLanded, otherLocalErrs, applyErr, false)
 	}
 	return applied, applyErr
 }
@@ -1593,11 +1614,17 @@ func (d *Daemon) executeConfirmedRollback(gen uint64) {
 	slog.Warn("commit confirmed timed out, configuration rolled back")
 	otherLocal, _ := replaceHostInboundTailGenRaceErr(out.localErr, nil)
 	otherLocalErrs := otherLocal != nil
+	publishLanded := d.policyInvalidationPublishLanded
+	applySeq := d.applyConfigSeq
+	redriveCfg := out.newCfg
+	if redriveCfg == nil {
+		redriveCfg = applyTarget
+	}
 	// #18758: release the rollback's applySem hold BEFORE any one-shot
 	// host-inbound generation-race re-drive.
 	releaseSem()
-	if !out.fatal && applyTarget != nil && hasHostInboundTailGenRaceErr(out.localErr) {
-		_ = d.redriveHostInboundAfterGenRace(applyTarget, promotedGen, appliedDigest, otherLocalErrs, out.localErr, true)
+	if !out.fatal && publishLanded && redriveCfg != nil && hasHostInboundTailGenRaceErr(out.localErr) {
+		_ = d.redriveHostInboundAfterGenRace(redriveCfg, promotedGen, applySeq, appliedDigest, publishLanded, otherLocalErrs, out.localErr, true)
 	}
 }
 

@@ -22,7 +22,7 @@ type hostInboundOverlayGenRaceError struct {
 
 func (e *hostInboundOverlayGenRaceError) Error() string {
 	msg := e.err.Error()
-	if strings.Contains(msg, "raced the readback") {
+	if strings.Contains(msg, hostInboundOverlayGenRaceHint18758) {
 		return fmt.Sprintf("verify host-input fence overlay: %s", msg)
 	}
 	return fmt.Sprintf("verify host-input fence overlay: %s (%s)", msg, hostInboundOverlayGenRaceHint18758)
@@ -101,26 +101,37 @@ func replaceHostInboundTailGenRaceErr(err error, replacement error) (error, bool
 // preserving the #18721/#18723 bound against transferPreActivateLockWait.
 //
 // Invariants:
-//   - Fires ONLY when the caller observed *hostInboundTailGenRaceError (which
-//     is produced solely for xnft.ErrGenerationChanged, never content mismatch).
+//   - Fires ONLY when snapshot publication landed on hold #1 (publishLanded)
+//     AND origErr carries a replaceable *hostInboundTailGenRaceError (produced
+//     solely for xnft.ErrGenerationChanged, never content mismatch). Deferred
+//     snapshot publications (!publishLanded) MUST NOT re-drive: applyConfigLocked
+//     already failed/wiped the deferred publication on hold #1, so clearing
+//     origErr to nil would falsely ACK config-sync without a landed snapshot.
 //   - Strictly ONE-SHOT (no loop): if the second attempt also fails with
 //     xnft.ErrGenerationChanged, it fails closed with the sentinel and operator
 //     hint intact.
 //   - Re-runs the full applyHostInboundFilter(compiled) — install, readback,
 //     conntrack flush, obsolete gap/pre-activation fence deletion, and early-
 //     barrier handoff — against the current live overlay.
-//   - Fences against shutdown, factory reset, and newer config promotions
-//     (store.ActiveSnapshot() != promotedGen): a superseded commit aborts
-//     cleanly without overwriting newer state.
+//   - Fences against shutdown, factory reset, bootstrap entry, newer config
+//     promotions (store.ActiveSnapshot() != promotedGen), AND any interleaved
+//     same-generation applyConfigLocked (applyConfigSeq != capturedApplySeq):
+//     a superseded apply aborts cleanly without overwriting newer state or
+//     wiping a newer apply's debt/applied marker.
 func (d *Daemon) redriveHostInboundAfterGenRace(
 	compiled *config.Config,
 	promotedGen uint64,
+	capturedApplySeq uint64,
 	appliedDigest string,
+	publishLanded bool,
 	otherLocalErrs bool,
 	origErr error,
 	dischargeRollbackDebt bool,
 ) error {
-	if d == nil || compiled == nil || !hasHostInboundTailGenRaceErr(origErr) {
+	if d == nil || compiled == nil || !publishLanded {
+		return origErr
+	}
+	if _, ok := replaceHostInboundTailGenRaceErr(origErr, nil); !ok {
 		return origErr
 	}
 	if d.testBeforeHostInboundGenRaceRedrive != nil {
@@ -132,7 +143,12 @@ func (d *Daemon) redriveHostInboundAfterGenRace(
 		}
 		defer d.applySem.Release(1)
 	}
-	if d.isResetting() || d.applyFencedForBackground() || d.applyCancelCtx().Err() != nil {
+	if d.isResetting() || d.applyFencedForBackground() || d.inBootstrap() || d.applyCancelCtx().Err() != nil {
+		return origErr
+	}
+	if d.applyConfigSeq != capturedApplySeq {
+		slog.Info("host-inbound generation-race re-drive skipped: interleaved config apply ran",
+			"promoted_gen", promotedGen, "captured_seq", capturedApplySeq, "current_seq", d.applyConfigSeq, "issue", "#18758")
 		return origErr
 	}
 	if d.store != nil {
@@ -146,16 +162,21 @@ func (d *Daemon) redriveHostInboundAfterGenRace(
 		"promoted_gen", promotedGen, "issue", "#18758")
 	beginHostAuthAuthority14969()
 	redriveErr := d.applyHostInboundFilter(compiled)
-	if redriveErr == nil && !otherLocalErrs {
-		if dischargeRollbackDebt {
-			d.noteConfigApplyResult(nil)
-		} else {
-			d.stampDigestIfConvergedUnderSem(nil, appliedDigest)
-		}
-	}
 	updated, replaced := replaceHostInboundTailGenRaceErr(origErr, redriveErr)
 	if !replaced {
 		return origErr
+	}
+	if redriveErr == nil && !otherLocalErrs {
+		if dischargeRollbackDebt {
+			d.noteConfigApplyResult(nil)
+			d.stampDigestIfConvergedUnderSem(nil, appliedDigest)
+		} else {
+			d.stampDigestIfConvergedUnderSem(nil, appliedDigest)
+		}
+	} else if dischargeRollbackDebt && redriveErr != nil {
+		slog.Error("commit confirmed auto-rollback host-inbound generation-race re-drive failed",
+			"err", redriveErr, "issue", "#18758")
+		d.noteConfigApplyResult(updated)
 	}
 	return updated
 }

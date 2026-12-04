@@ -1180,6 +1180,15 @@ type Daemon struct {
 	// the most recent applyAndSyncCommittedWithPeerSnapshotAuthorization had
 	// local errors other than a tail host-inbound overlay generation race.
 	commitLocalHadOtherErrs18758 bool
+	// commitAppliedCfg18758 records, strictly under applySem, the DNS-resolved
+	// config pointer applied by applyAndSyncCommittedWithPeerSnapshotAuthorization
+	// so the post-release #18758 re-drive uses the exact resolved pointer.
+	commitAppliedCfg18758 *config.Config
+	// applyConfigSeq is incremented at every applyConfigLocked entry under
+	// applySem (#18758). A post-release re-drive captures it under hold #1 and
+	// aborts under hold #2 if any same-generation or newer applyConfigLocked
+	// interleaved in between.
+	applyConfigSeq uint64
 	// dnsRefreshMu guards the published-answer baseline.
 	// lastDNSRefreshAnswers holds the DNS state (prefixes and resolver failure
 	// flag) last actually APPLIED for lastDNSRefreshBase (store generation +

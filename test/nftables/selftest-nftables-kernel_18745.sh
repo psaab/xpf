@@ -40,7 +40,7 @@
 #     raw string, which would also fail as "did not PASS";
 #   - it covers top-level tests only. A subtest's SKIP or FAIL line still fails
 #     the leg, but a subtest that is never created is not noticed.
-# The 36 kernel-cell names below stay a manual pin: deleting or renaming a
+# The 37 kernel-cell names below stay a manual pin: deleting or renaming a
 # kernel cell must fail here until the list is deliberately updated. The
 # shell censuses prove runner discovery and reachability, not coverage of Go
 # test source names.
@@ -74,7 +74,7 @@ if ! unshare -rn true 2>/dev/null; then
 	exit 77
 fi
 
-expected_kernel_count=36
+expected_kernel_count=37
 expected_kernel_cells='
 TestArmedBridgeFenceLoadsInKernel10641
 TestCounterReadbackThroughExistingReaders
@@ -106,6 +106,7 @@ TestTableDropsInputRequiresDropVerdict10751
 TestTableEnforcingDistinguishesShellTables10751
 TestTablePredicatesAreGenerationBracketed18746
 TestTablePredicatesIgnoreOnlyTheZeroHopRule18746
+TestTransitFenceSpecChangeSelfCollisionAndLatency18758
 TestUnleasedBackstopAtomicReplace10751
 TestUnleasedBackstopFamilyGuard10751
 TestUnleasedDHCPAcquisitionThroughBackstop10751
