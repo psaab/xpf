@@ -4915,16 +4915,18 @@ class Residuals19085(unittest.TestCase):
     def test_p0_real_unix_epoch_2000_lines_no_false_void(self):
         # Seat 2 P0: at current Unix epoch (~1.8e9), float64 ULP (~2.4e-7 s)
         # plus %.6f rounding previously false-VOIDed healthy runs at 1e-6.
+        # Compute one constant shift BEFORE sampling line 0 so line 0 and lines
+        # 1..2400 share the exact same time.time() + w_shift coordinate.
+        w_shift = max(0.0, 1_790_000_000.0 - time.time())
         lines = []
         base_m1 = time.monotonic()
-        base_w = max(time.time(), 1_790_000_000.0)
+        base_w = time.time() + w_shift
         base_m2 = time.monotonic()
         lines.append(f"{base_w:.6f}@{base_m1:.6f}:{base_m2:.6f} " + json.dumps(
             {"event": "start", "data": {"timestamp": {"timesecs": int(base_w),
                                                        "timemillisecs": int(round(base_w * 1000))}}}))
         # Generate 2400 real time.monotonic()/time.time() stamped lines at real
         # Unix-epoch magnitude (shifted to >= 1.79e9 if host clock differs).
-        w_shift = base_w - time.time()
         for i in range(2400):
             dt = (i + 1) * 0.1
             m1 = time.monotonic() + dt
