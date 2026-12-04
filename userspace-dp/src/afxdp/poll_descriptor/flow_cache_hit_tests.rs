@@ -9273,7 +9273,6 @@ fn conntrack_mirror_timeout_tracks_handshake_completion_18530() {
             &forward,
             entry.decision.clone(),
             &entry.metadata,
-            &fixture.forwarding.zone_name_to_id,
             0,
             0,
             18656,

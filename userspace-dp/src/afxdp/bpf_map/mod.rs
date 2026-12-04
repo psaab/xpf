@@ -468,43 +468,6 @@ fn live_session_rows(
     rows
 }
 
-// ── BPF conntrack context ──
-
-/// Optional context for mirroring sessions into the BPF conntrack maps.
-/// When present, `publish_session_map_entry_for_session` and
-/// `delete_session_map_entry_for_removed_session` also write/delete from
-/// the kernel-visible `sessions`/`sessions_v6` maps so `show security
-/// flow session` displays correct zone and interface information.
-#[derive(Clone, Copy)]
-pub(super) struct ConntrackCtx<'a> {
-    pub(super) v4_fd: c_int,
-    pub(super) v6_fd: c_int,
-    pub(super) zone_name_to_id: &'a FastMap<String, u32>,
-    /// `security alg <proto> disable` bitfield (#2008 H3/H4), carried from
-    /// ForwardingState so the mirrored conntrack entry's alg_type honours
-    /// the operator's disable knobs.
-    pub(super) alg_disable_flags: u8,
-    /// Resolved application-identification id (#2008 M5) for the session, 0 =
-    /// unknown. Carried so a mirrored conntrack entry stamps app_id. NOTE: in
-    /// the current code base every production conntrack mirror is the live
-    /// session-create path in poll_descriptor, which calls
-    /// `publish_bpf_conntrack_entry` directly (not via this ctx); this field
-    /// keeps the ctx contract complete for any future `Some(ctx)` caller.
-    pub(super) app_id: u16,
-    /// #5213: the stable dataplane session id for the mirrored session (see
-    /// `publish_bpf_conntrack_entry`). Like `app_id`, carried for contract
-    /// completeness — the production conntrack mirror is the direct
-    /// poll_descriptor call, which resolves the id from the session table.
-    pub(super) session_id: u64,
-    /// #8125: the session's own inactivity window in whole seconds, so the
-    /// mirrored row's `Timeout:` column reports the window actually in force
-    /// rather than the 1800 constant it used to carry. Like `app_id` and
-    /// `session_id`, carried for contract completeness — the production
-    /// conntrack mirror is the direct poll_descriptor call, which resolves the
-    /// window from the session table. 0 = no live entry.
-    pub(super) timeout_secs: u32,
-}
-
 // ── BPF conntrack map structs (mirrors C struct session_key / session_value) ──
 
 /// Mirrors C `struct session_key` — 16 bytes, packed.
@@ -970,13 +933,25 @@ pub(crate) fn override_conntrack_publish_results_for_test(
     ConntrackPublishOverrideGuard
 }
 
+/// Mirror a session into the kernel-visible BPF conntrack maps
+/// (`sessions`/`sessions_v6`) so `show security flow session` displays live
+/// zone, interface, NAT, app, and timeout state.
+///
+/// Production conntrack mirroring runs directly at the five live session-create
+/// and HA-sync sites rather than through steering-map publication:
+/// - `afxdp/poll_descriptor/mod.rs`: synced-session resolution
+///   (`publish_bpf_conntrack_entry_with_source_nat`), host-bound `LocalMiss`
+///   install (`publish_bpf_conntrack_entry`), and `ForwardFlow` /
+///   `MissingNeighborSeed` installs
+///   (`publish_bpf_conntrack_entry_under_gate_with_source_nat`),
+/// - `afxdp/ha/session_import.rs`: `SessionDomain::publish_mirror_only_with_maps`
+///   (`publish_bpf_conntrack_entry_under_gate_with_source_nat`).
 pub(crate) fn publish_bpf_conntrack_entry(
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
     key: &SessionKey,
     decision: SessionDecision,
     metadata: &SessionMetadata,
-    zone_name_to_id: &FastMap<String, u32>,
     alg_disable_flags: u8,
     app_id: u16,
     session_id: u64,
@@ -989,7 +964,6 @@ pub(crate) fn publish_bpf_conntrack_entry(
         key,
         decision,
         metadata,
-        zone_name_to_id,
         alg_disable_flags,
         app_id,
         session_id,
@@ -1006,7 +980,6 @@ pub(crate) fn publish_bpf_conntrack_entry_with_source_nat(
     key: &SessionKey,
     decision: SessionDecision,
     metadata: &SessionMetadata,
-    zone_name_to_id: &FastMap<String, u32>,
     alg_disable_flags: u8,
     app_id: u16,
     session_id: u64,
@@ -1021,7 +994,6 @@ pub(crate) fn publish_bpf_conntrack_entry_with_source_nat(
             key,
             decision,
             metadata,
-            zone_name_to_id,
             alg_disable_flags,
             app_id,
             session_id,
@@ -1041,7 +1013,6 @@ fn publish_bpf_conntrack_entry_raw(
     key: &SessionKey,
     decision: SessionDecision,
     metadata: &SessionMetadata,
-    _zone_name_to_id: &FastMap<String, u32>,
     // `security alg <proto> disable` bitfield (#2008 H3/H4). Carried from
     // ForwardingState so the session's alg_type honours the operator's
     // disable knobs instead of being hardcoded to 0.
@@ -1147,7 +1118,6 @@ pub(crate) fn publish_bpf_conntrack_entry_under_gate_with_source_nat(
     key: &SessionKey,
     decision: SessionDecision,
     metadata: &SessionMetadata,
-    zone_name_to_id: &FastMap<String, u32>,
     alg_disable_flags: u8,
     app_id: u16,
     session_id: u64,
@@ -1161,7 +1131,6 @@ pub(crate) fn publish_bpf_conntrack_entry_under_gate_with_source_nat(
         key,
         decision,
         metadata,
-        zone_name_to_id,
         alg_disable_flags,
         app_id,
         session_id,
@@ -2029,19 +1998,37 @@ pub(super) fn publish_session_map_entry_for_session_with_origin(
     decision: SessionDecision,
     metadata: &SessionMetadata,
     origin: SessionOrigin,
+    // #9517: the SECOND publish site, which does not go through the `lo0`
+    // downgrade in `session_glue`. A fix at that site alone is partial.
     has_routing_domains: bool,
     has_multiple_zones: bool,
 ) -> io::Result<()> {
-    publish_session_map_entry_for_session_with_conntrack(
-        map,
+    if uses_kernel_local_session_map_entry(
         key,
         decision,
         metadata,
         origin,
         has_routing_domains,
         has_multiple_zones,
-        None,
-    )
+    ) {
+        let mut rows: smallvec::SmallVec<[(SessionKey, u8); 2]> = smallvec::SmallVec::new();
+        rows.push((key.clone(), USERSPACE_SESSION_ACTION_PASS_TO_KERNEL));
+        // For SNATed local-delivery sessions (e.g., ICMP to an interface-NAT
+        // address), the reply packet arrives with the SNAT address as
+        // destination. Publish the reverse session key so the XDP shim
+        // redirects reply packets to the helper for reverse-NAT processing
+        // instead of passing them to the kernel where no NAT reversal exists.
+        if decision.nat.rewrite_src.is_some() {
+            let reverse_wire = reverse_session_key(key, decision.nat);
+            if reverse_wire != *key {
+                rows.push((reverse_wire, USERSPACE_SESSION_ACTION_REDIRECT));
+            }
+        }
+        // #9560: ONE entry publish, so a worker's claims move from a live row set it held
+        // for this key (refresh, demote, promote) to exactly these rows.
+        return publish_session_rows(map, key, &rows);
+    }
+    publish_live_session_entry(map, key, decision.nat, metadata.is_reverse)
 }
 
 /// Update only the receiver-origin bit in an existing conntrack-map row.
@@ -2133,73 +2120,6 @@ fn update_session_cluster_synced_origin_raw(
         }
         ConntrackTarget::NoMap { .. } | ConntrackTarget::CrossFamily => {}
     }
-}
-
-pub(super) fn publish_session_map_entry_for_session_with_conntrack(
-    map: SteeringMap<'_>,
-    key: &SessionKey,
-    decision: SessionDecision,
-    metadata: &SessionMetadata,
-    origin: SessionOrigin,
-    // #9517: the SECOND publish site, which does not go through the `lo0`
-    // downgrade in `session_glue`. A fix at that site alone is partial.
-    has_routing_domains: bool,
-    has_multiple_zones: bool,
-    ct: Option<ConntrackCtx<'_>>,
-) -> io::Result<()> {
-    if uses_kernel_local_session_map_entry(key, decision, metadata, origin, has_routing_domains, has_multiple_zones) {
-        let mut rows: smallvec::SmallVec<[(SessionKey, u8); 2]> = smallvec::SmallVec::new();
-        rows.push((key.clone(), USERSPACE_SESSION_ACTION_PASS_TO_KERNEL));
-        // For SNATed local-delivery sessions (e.g., ICMP to an interface-NAT
-        // address), the reply packet arrives with the SNAT address as
-        // destination. Publish the reverse session key so the XDP shim
-        // redirects reply packets to the helper for reverse-NAT processing
-        // instead of passing them to the kernel where no NAT reversal exists.
-        if decision.nat.rewrite_src.is_some() {
-            let reverse_wire = reverse_session_key(key, decision.nat);
-            if reverse_wire != *key {
-                rows.push((reverse_wire, USERSPACE_SESSION_ACTION_REDIRECT));
-            }
-        }
-        // #9560: ONE entry publish, so a worker's claims move from a live row set it held
-        // for this key (refresh, demote, promote) to exactly these rows.
-        publish_session_rows(map, key, &rows)?;
-        // Also mirror to conntrack for session display.
-        if let Some(ctx) = ct {
-            publish_bpf_conntrack_entry(
-                ctx.v4_fd,
-                ctx.v6_fd,
-                key,
-                decision,
-                metadata,
-                ctx.zone_name_to_id,
-                ctx.alg_disable_flags,
-                ctx.app_id,
-                ctx.session_id,
-                ctx.timeout_secs,
-                origin,
-            );
-        }
-        return Ok(());
-    }
-    let result = publish_live_session_entry(map, key, decision.nat, metadata.is_reverse);
-    // Mirror to conntrack for session display.
-    if let Some(ctx) = ct {
-        publish_bpf_conntrack_entry(
-            ctx.v4_fd,
-            ctx.v6_fd,
-            key,
-            decision,
-            metadata,
-            ctx.zone_name_to_id,
-            ctx.alg_disable_flags,
-            ctx.app_id,
-            ctx.session_id,
-            ctx.timeout_secs,
-            origin,
-        );
-    }
-    result
 }
 
 /// Verify a session key exists in the BPF map (read-back after publish).

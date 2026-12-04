@@ -995,19 +995,10 @@ impl SessionDomain {
                     probed = self.probe_policy_bares(&bares, &found).is_ok();
                 }
                 if probed {
-                    let view = self.runtime_view();
-                    let forwarding = view.forwarding();
                     let maps = self.bpf_maps.load();
                     let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
                     let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
-                    let _ = self.repair_policy_bares(
-                        &lease,
-                        forwarding,
-                        v4_fd,
-                        v6_fd,
-                        &bares,
-                        &found,
-                    );
+                    let _ = self.repair_policy_bares(&lease, v4_fd, v6_fd, &bares, &found);
                 }
             }
             self.record_policy_hold(lease_since);
@@ -1078,19 +1069,10 @@ impl SessionDomain {
         }
         let mut mirror_ok = false;
         if probed {
-            let view = self.runtime_view();
-            let forwarding = view.forwarding();
             let maps = self.bpf_maps.load();
             let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
             let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
-            mirror_ok = self.repair_policy_bares(
-                &lease,
-                forwarding,
-                v4_fd,
-                v6_fd,
-                &probe_bares,
-                &probe_found,
-            );
+            mirror_ok = self.repair_policy_bares(&lease, v4_fd, v6_fd, &probe_bares, &probe_found);
         }
         self.record_policy_hold(lease_since);
         drop(lease);
@@ -1305,7 +1287,6 @@ impl SessionDomain {
     fn repair_policy_bares(
         &self,
         lease: &crate::afxdp::bpf_map::GateLease,
-        forwarding: &super::ForwardingState,
         conntrack_v4_fd: std::os::unix::io::RawFd,
         conntrack_v6_fd: std::os::unix::io::RawFd,
         bares: &[SessionKey],
@@ -1338,7 +1319,7 @@ impl SessionDomain {
             match survivor {
                 Some(entry) => {
                     if !matches!(
-                        self.publish_mirror_only(forwarding, &entry),
+                        self.publish_mirror_only(&entry),
                         crate::afxdp::bpf_map::ConntrackPublishResult::Written
                             | crate::afxdp::bpf_map::ConntrackPublishResult::IntentionallySkipped
                     ) {
@@ -1896,10 +1877,7 @@ impl SessionDomainView<'_> {
         let _lease = crate::afxdp::bpf_map::global_tuple_gate()
             .acquire_lease([entry.key.clone()])
             .map_err(|_| "gate-busy")?;
-        match self
-            .domain
-            .publish_mirror_only(self.view.forwarding(), entry)
-        {
+        match self.domain.publish_mirror_only(entry) {
             crate::afxdp::bpf_map::ConntrackPublishResult::Written
             | crate::afxdp::bpf_map::ConntrackPublishResult::IntentionallySkipped => Ok(()),
             crate::afxdp::bpf_map::ConntrackPublishResult::GateBusy => Err("gate-busy"),

@@ -2658,7 +2658,6 @@ fn descriptor_path_stale_dnat_hit_restamps_conntrack_app_id_12191() {
             &key,
             decision,
             &metadata,
-            &FastMap::default(),
             0,
             catalog1.lookup_admitted(
                 key.protocol,

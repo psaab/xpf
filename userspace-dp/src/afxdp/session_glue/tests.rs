@@ -15932,7 +15932,6 @@ fn purge_translated_synced_hit_full_teardown_13674() {
             &wire_key,
             decision,
             &metadata,
-            &FastMap::default(),
             0,
             0,
             1,

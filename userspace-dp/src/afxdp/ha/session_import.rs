@@ -999,16 +999,14 @@ impl crate::afxdp::ha::SessionDomain {
     /// apply), and it makes those benign occurrences visible rather than
     pub(crate) fn publish_mirror_only(
         &self,
-        forwarding: &ForwardingState,
         entry: &SyncedSessionEntry,
     ) -> crate::afxdp::bpf_map::ConntrackPublishResult {
         let maps = self.bpf_maps.load();
-        self.publish_mirror_only_with_maps(forwarding, entry, &maps)
+        self.publish_mirror_only_with_maps(entry, &maps)
     }
 
     fn publish_mirror_only_with_snapshot(
         &self,
-        forwarding: &ForwardingState,
         entry: &SyncedSessionEntry,
     ) -> Result<
         (
@@ -1024,13 +1022,12 @@ impl crate::afxdp::ha::SessionDomain {
         let snapshot = crate::afxdp::bpf_map::snapshot_bpf_conntrack_entry_under_gate(
             v4_fd, v6_fd, &entry.key,
         )?;
-        let result = self.publish_mirror_only_with_maps(forwarding, entry, &maps);
+        let result = self.publish_mirror_only_with_maps(entry, &maps);
         Ok((result, snapshot, Arc::clone(&*maps)))
     }
 
     fn publish_mirror_only_with_maps(
         &self,
-        forwarding: &ForwardingState,
         entry: &SyncedSessionEntry,
         maps: &crate::afxdp::coordinator::BpfMaps,
     ) -> crate::afxdp::bpf_map::ConntrackPublishResult {
@@ -1042,7 +1039,6 @@ impl crate::afxdp::ha::SessionDomain {
             &entry.key,
             entry.decision,
             &entry.metadata,
-            &forwarding.zone_name_to_id,
             0,
             0,
             entry.session_id,
@@ -1700,7 +1696,7 @@ impl crate::afxdp::ha::SessionDomain {
         // that was reported as rejected visible to workers or lookups.
         if strict_mirror {
             let (forward_mirror, forward_snapshot, forward_maps) =
-                match self.publish_mirror_only_with_snapshot(forwarding, &entry) {
+                match self.publish_mirror_only_with_snapshot(&entry) {
                     Ok(published) => published,
                     Err(()) => {
                         self.rollback_rejected_mirror_import(
@@ -1725,7 +1721,7 @@ impl crate::afxdp::ha::SessionDomain {
             }
             if let Some(reverse) = reverse_entry.as_ref() {
                 let reverse_mirror =
-                    self.publish_mirror_only_with_maps(forwarding, reverse, &forward_maps);
+                    self.publish_mirror_only_with_maps(reverse, &forward_maps);
                 if strict_mirror_publish_failed(reverse_mirror) {
                     if forward_mirror == crate::afxdp::bpf_map::ConntrackPublishResult::Written {
                         self.restore_rejected_forward_mirror(
@@ -1816,7 +1812,7 @@ impl crate::afxdp::ha::SessionDomain {
             );
         }
         if !strict_mirror {
-            self.publish_mirror_only(forwarding, &entry);
+            self.publish_mirror_only(&entry);
         }
         refresh_reverse_prewarm_owner_rg_indexes(
             &self.sessions.owner_rg_indexes.reverse_prewarm_sessions,
@@ -1847,7 +1843,7 @@ impl crate::afxdp::ha::SessionDomain {
                 );
             }
             if !strict_mirror {
-                self.publish_mirror_only(forwarding, reverse);
+                self.publish_mirror_only(reverse);
             }
         }
         // #6242: fan out to each worker's command queue via its runtime record.
@@ -2668,7 +2664,7 @@ impl crate::afxdp::ha::SessionDomain {
                     .cloned();
                 if let Some(survivor) = survivor {
                     !matches!(
-                        self.publish_mirror_only(forwarding, &survivor),
+                        self.publish_mirror_only(&survivor),
                         crate::afxdp::bpf_map::ConntrackPublishResult::KernelError
                             | crate::afxdp::bpf_map::ConntrackPublishResult::GateBusy
                             | crate::afxdp::bpf_map::ConntrackPublishResult::NoMap
@@ -4637,7 +4633,7 @@ mod rejected_mirror_reservation_10790_tests {
         assert_eq!(
             coordinator
                 .session_domain
-                .publish_mirror_only(&coordinator.forwarding, &previous),
+                .publish_mirror_only(&previous),
             ConntrackPublishResult::Written
         );
         let current = synced_entry(key, translated_nat64(51_003), 6, 606);
@@ -4701,13 +4697,13 @@ mod rejected_mirror_reservation_10790_tests {
         assert_eq!(
             coordinator
                 .session_domain
-                .publish_mirror_only(&coordinator.forwarding, &entry_a),
+                .publish_mirror_only(&entry_a),
             ConntrackPublishResult::Written
         );
         assert_eq!(
             coordinator
                 .session_domain
-                .publish_mirror_only(&coordinator.forwarding, &entry_b),
+                .publish_mirror_only(&entry_b),
             ConntrackPublishResult::Written
         );
         let current = synced_entry(key_c.clone(), translated_nat64(51_009), 1, 909);
@@ -4842,7 +4838,7 @@ mod rejected_mirror_reservation_10790_tests {
         assert_eq!(
             coordinator
                 .session_domain
-                .publish_mirror_only(&coordinator.forwarding, &unrelated),
+                .publish_mirror_only(&unrelated),
             ConntrackPublishResult::Written
         );
         let entry = synced_entry(key.clone(), translated_nat64(51_006), 1, 106);
@@ -4887,7 +4883,7 @@ mod rejected_mirror_reservation_10790_tests {
         assert_eq!(
             coordinator
                 .session_domain
-                .publish_mirror_only(&coordinator.forwarding, &previous),
+                .publish_mirror_only(&previous),
             ConntrackPublishResult::Written
         );
         let current = synced_entry(key.clone(), translated_nat64(51_003), 6, 606);

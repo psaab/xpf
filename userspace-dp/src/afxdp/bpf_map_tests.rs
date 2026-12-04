@@ -314,7 +314,7 @@ fn fragment_sentinel_never_publishes_a_steering_row_14648() {
             "#14648: proto-255 LocalDelivery must never select PASS_TO_KERNEL (family {family})"
         );
         clear_session_map_writes();
-        publish_session_map_entry_for_session_with_conntrack(
+        publish_session_map_entry_for_session_with_origin(
             SteeringMap::unshared_for_test(RECORDER_ONLY_MAP_FD),
             &key,
             local_delivery_decision(0),
@@ -322,7 +322,6 @@ fn fragment_sentinel_never_publishes_a_steering_row_14648() {
             SessionOrigin::SyncImport,
             false,
             false,
-            None,
         )
         .expect("refused steering publish must not error");
         let writes = session_map_writes();
@@ -332,7 +331,7 @@ fn fragment_sentinel_never_publishes_a_steering_row_14648() {
         );
     }
     clear_session_map_writes();
-    publish_session_map_entry_for_session_with_conntrack(
+    publish_session_map_entry_for_session_with_origin(
         SteeringMap::unshared_for_test(RECORDER_ONLY_MAP_FD),
         &plain_key(),
         local_delivery_decision(0),
@@ -340,7 +339,6 @@ fn fragment_sentinel_never_publishes_a_steering_row_14648() {
         SessionOrigin::SyncImport,
         false,
         false,
-        None,
     )
     .expect("control publish");
     let writes = session_map_writes();
@@ -873,7 +871,6 @@ fn publish_conntrack_records_origin_bit_10227() {
     let key = plain_key();
     let decision = local_delivery_decision(0);
     let metadata = synced_forward_metadata();
-    let zone_ids = FastMap::default();
     for (origin, want_cluster_synced) in [
         (SessionOrigin::SyncImport, true),
         (SessionOrigin::SharedMaterialize, true),
@@ -882,9 +879,7 @@ fn publish_conntrack_records_origin_bit_10227() {
         (SessionOrigin::SharedPromote, false),
     ] {
         let _guard = take_conntrack_publish_guard();
-        publish_bpf_conntrack_entry(
-            -1, -1, &key, decision, &metadata, &zone_ids, 0, 0, 0, 0, origin,
-        );
+        publish_bpf_conntrack_entry(-1, -1, &key, decision, &metadata, 0, 0, 0, 0, origin);
         let records = conntrack_publishes();
         assert_eq!(records.len(), 1, "origin={origin:?}");
         assert_eq!(
@@ -2067,7 +2062,6 @@ fn conntrack_rmw_app_id_declines_under_gate_lease_13668() {
             &key,
             decision,
             &metadata,
-            &FastMap::default(),
             0,
             11,
             42,
@@ -2105,7 +2099,6 @@ fn conntrack_rmw_app_id_declines_under_clear_fence_13668() {
             &key,
             decision,
             &metadata,
-            &FastMap::default(),
             0,
             11,
             42,
@@ -2137,7 +2130,6 @@ fn conntrack_rmw_policy_declines_under_gate_lease_13668() {
             &key,
             local_delivery_decision(0),
             &synced_forward_metadata(),
-            &FastMap::default(),
             0,
             11,
             42,
@@ -2173,7 +2165,6 @@ fn conntrack_rmw_origin_declines_under_gate_lease_13668() {
             &key,
             local_delivery_decision(0),
             &synced_forward_metadata(),
-            &FastMap::default(),
             0,
             11,
             42,
@@ -2216,7 +2207,6 @@ fn conntrack_rmw_refresh_declines_under_gate_lease_13668() {
             &key,
             local_delivery_decision(0),
             &synced_forward_metadata(),
-            &FastMap::default(),
             0,
             11,
             42,
@@ -2283,7 +2273,6 @@ fn conntrack_rmw_app_id_succeeds_without_lease_13668() {
             &key,
             local_delivery_decision(0),
             &synced_forward_metadata(),
-            &FastMap::default(),
             0,
             11,
             42,
@@ -2336,7 +2325,6 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
                 key,
                 decision,
                 &metadata,
-                &FastMap::default(),
                 0,
                 11,
                 42,

@@ -623,9 +623,6 @@ fn ct_slice_idle_worker_replica_does_not_clobber_established_timeout_18530() {
         policy_counter: None,
         nat_scope_ifindex: None,
     };
-    let mut zone_map = FastMap::default();
-    zone_map.insert("lan".to_string(), TEST_LAN_ZONE_ID);
-    zone_map.insert("wan".to_string(), TEST_WAN_ZONE_ID);
 
     for (label, key, v4_fd, v6_fd) in [
         ("v4", &v4_key, test_fd, -1),
@@ -675,7 +672,6 @@ fn ct_slice_idle_worker_replica_does_not_clobber_established_timeout_18530() {
                 key,
                 decision,
                 &metadata,
-                &zone_map,
                 0,
                 1,
                 owner.session_id_for(key),
@@ -1804,9 +1800,6 @@ fn ct_slice_served_non_closing_worker_replica_never_regresses_conntrack_timeout_
         policy_counter: None,
         nat_scope_ifindex: None,
     };
-    let mut zone_map = FastMap::default();
-    zone_map.insert("lan".to_string(), TEST_LAN_ZONE_ID);
-    zone_map.insert("wan".to_string(), TEST_WAN_ZONE_ID);
 
     for (label, key, v4_fd, v6_fd) in [
         ("v4", &v4_key, test_fd, -1),
@@ -1820,7 +1813,6 @@ fn ct_slice_served_non_closing_worker_replica_never_regresses_conntrack_timeout_
                 key,
                 decision,
                 &metadata,
-                &zone_map,
                 0,
                 1,
                 185309,
