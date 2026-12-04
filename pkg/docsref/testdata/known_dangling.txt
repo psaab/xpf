@@ -120,8 +120,6 @@ docs/research/2114-nat-pool-alarm-dp-race/plan.md
 docs/research/2128-2134-screen-session-limit/plan.md
 # cited by: docs/reviews/archive/ps-review-043.md
 docs/research/2852-portalloc/results.md
-# cited by: docs/feature-coverage.md, pkg/config/compiler_validate_warn.go, pkg/config/compiler_validate_warn_firewall.go, userspace-dp/src/filter/README.md
-docs/research/3295-filter-failopen/plan.md
 # cited by: pkg/config/junos_host_deny.go
 docs/research/4146-junos-host-direct-deny/plan.md
 # cited by: docs/userspace-dnat-plan.md, pkg/config/compiler_interface_addr_nat_warning_5837_test.go, pkg/config/compiler_validate_warn.go, pkg/config/compiler_validate_warn_nat_iface_addr.go

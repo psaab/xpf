@@ -444,6 +444,7 @@ func TestFailedRestartRetainsDebtAndStaysFailClosed5838(t *testing.T) {
 // RED on revert: delete `m.startHelperSupervisorLocked(cmd)` from
 // ensureProcessLocked.
 func TestBringUpDetectsAChildThatDiesBeforeReady5838(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	dir, err := os.MkdirTemp(os.TempDir(), "u5838b")
 	if err != nil {
 		t.Fatal(err)
@@ -565,6 +566,7 @@ func TestCrashClearsHelperDerivedState5838(t *testing.T) {
 // RED on revert: make restartHelperAfterCrash re-exec the dead generation's
 // cmd.Args / captured config instead of calling ensureProcessLocked(m.cfg).
 func TestRestartUsesTheCurrentConfigNotTheDeadGeneration5838(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	m, cmd, rec := spawnSupervisedChild(t)
 	loopAttempt := 1
 	for helperRestartDelay(loopAttempt) < helperRestartBackoffMax {

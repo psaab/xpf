@@ -219,11 +219,15 @@ func TestRemoveStaleUnixSocketSurfacesRemoveFailure_5839(t *testing.T) {
 // before spawning a helper, and the live socket must still be there and still
 // serving afterwards.
 func TestEnsureProcessLockedRefusesLiveControlSocket_5839(t *testing.T) {
-	testBinary, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
+	trustUserNSOverflowAncestors(t)
 	dir := shortSocketDir(t)
+	testBinary := filepath.Join(dir, "helper")
+	if err := os.WriteFile(testBinary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write dummy helper: %v", err)
+	}
+	if err := os.Chmod(testBinary, 0o755); err != nil {
+		t.Fatalf("chmod dummy helper: %v", err)
+	}
 	sock := filepath.Join(dir, "control.sock")
 	listenUnix(t, sock)
 
@@ -234,7 +238,7 @@ func TestEnsureProcessLockedRefusesLiveControlSocket_5839(t *testing.T) {
 		StateFile:     filepath.Join(dir, "state.json"),
 	}
 	m.mu.Lock()
-	err = m.ensureProcessLocked(cfg)
+	err := m.ensureProcessLocked(cfg)
 	m.mu.Unlock()
 
 	if err == nil {
@@ -260,11 +264,15 @@ func TestEnsureProcessLockedRefusesLiveControlSocket_5839(t *testing.T) {
 // case through the production path: a regular file at the control-socket path
 // must be preserved and bring-up must fail closed.
 func TestEnsureProcessLockedRefusesNonSocketControlPath_5839(t *testing.T) {
-	testBinary, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
+	trustUserNSOverflowAncestors(t)
 	dir := t.TempDir()
+	testBinary := filepath.Join(dir, "helper")
+	if err := os.WriteFile(testBinary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write dummy helper: %v", err)
+	}
+	if err := os.Chmod(testBinary, 0o755); err != nil {
+		t.Fatalf("chmod dummy helper: %v", err)
+	}
 	sock := filepath.Join(dir, "control.sock")
 	const payload = "operator data that must survive bring-up"
 	if err := os.WriteFile(sock, []byte(payload), 0600); err != nil {
@@ -278,7 +286,7 @@ func TestEnsureProcessLockedRefusesNonSocketControlPath_5839(t *testing.T) {
 		StateFile:     filepath.Join(dir, "state.json"),
 	}
 	m.mu.Lock()
-	err = m.ensureProcessLocked(cfg)
+	err := m.ensureProcessLocked(cfg)
 	m.mu.Unlock()
 
 	if err == nil {

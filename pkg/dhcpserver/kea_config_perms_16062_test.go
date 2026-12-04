@@ -115,6 +115,26 @@ func assertKeaConfigLockedDown(t *testing.T, path string, wantGID int) {
 	}
 }
 
+// probeForeignChown18983 reports whether the current namespace allows chowning
+// a file to (uid, gid). Under testguard-run.sh (`unshare -Ur`), euid is 0 but
+// only uid/gid 0 is mapped, so chown to any foreign uid/gid returns EINVAL
+// (#19058/#18983). On real root (`make vm-test-root`), it succeeds.
+func probeForeignChown18983(t *testing.T, dir string, uid, gid int) (bool, error) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		return false, nil
+	}
+	probe := filepath.Join(dir, ".chown-probe-18983")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatalf("create chown probe: %v", err)
+	}
+	defer func() { _ = os.Remove(probe) }()
+	if err := os.Chown(probe, uid, gid); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // TestWriteKeaConfig_RequestsKeaGroup asserts the REQUESTED owner on the
 // production write path: with a resolved Kea user (fake uid/gid), a fresh
 // render must request WithOwner(0, kea-gid) at 0640 — root:_kea. The
@@ -135,6 +155,16 @@ func TestWriteKeaConfig_RequestsKeaGroup(t *testing.T) {
 		return fsatomic.WriteFileAtomic(path, data, perm)
 	}
 	defer func() { writeKeaConfigFile = prev }()
+
+	prevOwnerOpt := keaConfigOwnerOption
+	var ownerOptCalled bool
+	var ownerOptUID, ownerOptGID int
+	keaConfigOwnerOption = func(uid, gid int) fsatomic.Option {
+		ownerOptCalled = true
+		ownerOptUID, ownerOptGID = uid, gid
+		return prevOwnerOpt(uid, gid)
+	}
+	defer func() { keaConfigOwnerOption = prevOwnerOpt }()
 
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "kea-dhcp4.conf")
@@ -160,14 +190,26 @@ func TestWriteKeaConfig_RequestsKeaGroup(t *testing.T) {
 	}
 
 	if os.Geteuid() != 0 {
-		if len(gotOpts) != 0 {
-			t.Fatalf("non-root with foreign Kea gid requested %d owner options, want 0 (un-installable pin would EPERM)", len(gotOpts))
+		if len(gotOpts) != 0 || ownerOptCalled {
+			t.Fatalf("non-root with foreign Kea gid requested %d owner options (called=%v), want 0 (un-installable pin would EPERM)", len(gotOpts), ownerOptCalled)
 		}
 		return
 	}
-	// Root: exactly one option, and probing it installs (0, wantGID).
-	if len(gotOpts) != 1 {
-		t.Fatalf("root render requested %d options, want exactly 1 (WithOwner)", len(gotOpts))
+	// Root (both real root and 1-UID userns): exactly one WithOwner(0, wantGID) option.
+	if len(gotOpts) != 1 || !ownerOptCalled {
+		t.Fatalf("root render requested %d options (WithOwner called=%v), want exactly 1 WithOwner", len(gotOpts), ownerOptCalled)
+	}
+	if ownerOptUID != 0 || ownerOptGID != wantGID {
+		t.Fatalf("requested WithOwner = %d:%d, want 0:%d (root:_kea)", ownerOptUID, ownerOptGID, wantGID)
+	}
+	// When the namespace can perform real foreign-gid chown (real root /
+	// vm-test-root), also probe end-to-end through fsatomic.WriteFileAtomic.
+	canChown, chownErr := probeForeignChown18983(t, dir, 0, wantGID)
+	if !canChown {
+		if os.Getenv("XPF_SACRIFICIAL_HOST") != "" {
+			t.Fatalf("real-root VM leg cannot chown 0:%d: %v", wantGID, chownErr)
+		}
+		return
 	}
 	uid, gid := probeOptions(t, dir, gotOpts)
 	if uid != 0 || gid != wantGID {
@@ -343,17 +385,20 @@ func TestWriteKeaConfig_KeaUIDWider_KeepsUID(t *testing.T) {
 // The decisive root cell is
 // TestWriteKeaConfig_KeaUIDWiderForeignGID_RootDistinguishes below.
 func TestWriteKeaConfig_KeaUIDWider_RootKeepsUID(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("root-only: needs a file owned by a uid other than the process")
-	}
+	const keaUID = 14242
+	egid := os.Getegid()
 	dir := t.TempDir()
+	if ok, err := probeForeignChown18983(t, dir, keaUID, egid); !ok {
+		if os.Getenv("XPF_SACRIFICIAL_HOST") != "" {
+			t.Fatalf("real-root VM leg cannot chown %d:%d: %v", keaUID, egid, err)
+		}
+		t.Skip("root-only: needs a file owned by a uid other than the process (1-UID userns maps only uid 0)")
+	}
 	conf := filepath.Join(dir, "kea-dhcp4.conf")
 	if err := os.WriteFile(conf, []byte("{}"), 0o644); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	// "Kea user" = uid 14242, group = process egid (installable as root).
-	const keaUID = 14242
-	egid := os.Getegid()
 	if err := os.Chown(conf, keaUID, egid); err != nil {
 		t.Fatalf("chown seed to Kea uid: %v", err)
 	}
@@ -395,19 +440,22 @@ func TestWriteKeaConfig_KeaUIDWider_RootKeepsUID(t *testing.T) {
 // assertion. Head: Kea-uid-owned ⇒ pure preserve ⇒ uid stays 14242,
 // gid stays 14243 (Kea-uid files never group-migrate), mode 0640.
 func TestWriteKeaConfig_KeaUIDWiderForeignGID_RootDistinguishes(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("root-only: needs chown to a foreign uid/gid")
-	}
-	dir := t.TempDir()
-	conf := filepath.Join(dir, "kea-dhcp4.conf")
-	if err := os.WriteFile(conf, []byte("{}"), 0o644); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
 	const (
 		keaUID  = 14242
 		seedGID = 14243 // file gid: foreign to the resolved Kea gid
 		keaGID  = 14244 // resolved Kea gid (lookup result)
 	)
+	dir := t.TempDir()
+	if ok, err := probeForeignChown18983(t, dir, keaUID, seedGID); !ok {
+		if os.Getenv("XPF_SACRIFICIAL_HOST") != "" {
+			t.Fatalf("real-root VM leg cannot chown %d:%d: %v", keaUID, seedGID, err)
+		}
+		t.Skip("root-only: needs chown to a foreign uid/gid (1-UID userns maps only uid 0)")
+	}
+	conf := filepath.Join(dir, "kea-dhcp4.conf")
+	if err := os.WriteFile(conf, []byte("{}"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
 	if err := os.Chown(conf, keaUID, seedGID); err != nil {
 		t.Fatalf("chown seed: %v", err)
 	}
@@ -490,5 +538,56 @@ func TestWriteKeaConfig_KeaUIDWiderForeignGID_Preserves(t *testing.T) {
 	}
 	if fi.Mode().Perm()&0o400 == 0 {
 		t.Fatalf("capped mode %04o lost owner-read; Kea reader would be stranded", fi.Mode().Perm())
+	}
+}
+
+// TestWriteKeaConfig_KeaUIDWiderForeignGID_Decision18983 proves the same
+// fold-2 arm-(2) decision (uid == keaUID, gid != keaGID, mode 0644 -> pure
+// WithPreserveExisting, NEVER WithOwner(0, keaGID)) unconditionally, even
+// inside a 1-UID userns where kernel chown to foreign uid/gid returns EINVAL.
+func TestWriteKeaConfig_KeaUIDWiderForeignGID_Decision18983(t *testing.T) {
+	const (
+		keaUID  = 14242
+		seedGID = 14243
+		keaGID  = 14244
+	)
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "kea-dhcp4.conf")
+	if err := os.WriteFile(conf, []byte("{}"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	prevStat := keaConfigStatOwner
+	prevPreserve := keaConfigPreserveOption
+	prevOwner := keaConfigOwnerOption
+	t.Cleanup(func() {
+		keaConfigStatOwner = prevStat
+		keaConfigPreserveOption = prevPreserve
+		keaConfigOwnerOption = prevOwner
+	})
+
+	keaConfigStatOwner = func(os.FileInfo) (keaConfigOwnerID, bool) {
+		return keaConfigOwnerID{uid: keaUID, gid: seedGID}, true
+	}
+	var preserveCalled, ownerCalled bool
+	keaConfigPreserveOption = func() fsatomic.Option {
+		preserveCalled = true
+		return prevPreserve()
+	}
+	keaConfigOwnerOption = func(uid, gid int) fsatomic.Option {
+		ownerCalled = true
+		return prevOwner(uid, gid)
+	}
+
+	m := New()
+	m.SetKeaOwnerLookupForTesting(func() (int, int, bool) { return keaUID, keaGID, true })
+
+	opts, err := m.keaConfigWriteOpts(conf)
+	if err != nil {
+		t.Fatalf("keaConfigWriteOpts: %v", err)
+	}
+	if len(opts) != 1 || !preserveCalled || ownerCalled {
+		t.Fatalf("keaConfigWriteOpts returned %d opts (preserve=%v owner=%v), want exactly 1 WithPreserveExisting",
+			len(opts), preserveCalled, ownerCalled)
 	}
 }

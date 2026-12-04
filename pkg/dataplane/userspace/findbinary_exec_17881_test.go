@@ -74,6 +74,7 @@ func startHelper17881(t *testing.T, binary, dir string) (*Manager, error) {
 }
 
 func TestEnsureProcessDoesNotExecuteReplacedHelper17881(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	// Unswapped control: a trusted helper still starts and becomes ready.
 	controlDir := tempDir17881(t)
 	controlMarker := filepath.Join(controlDir, "started")
@@ -153,6 +154,7 @@ func TestEnsureProcessDoesNotExecuteReplacedHelper17881(t *testing.T) {
 }
 
 func TestHelperExecUsesValidatedOpenInode17881(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	dir := tempDir17881(t)
 	validatedPath := filepath.Join(dir, "helper")
 	replacementPath := filepath.Join(dir, "replacement")

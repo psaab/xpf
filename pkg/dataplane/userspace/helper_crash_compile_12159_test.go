@@ -22,6 +22,7 @@ func TestCompileFailureRearmsCrashRetry12159(t *testing.T) {
 		{"before-cap", func(int) int { return 1 }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			trustUserNSOverflowAncestors(t)
 			m, cmd, _ := spawnSupervisedChild(t)
 			var mu sync.Mutex
 			var retries []func()
@@ -142,6 +143,7 @@ while True:
 // MAJOR-3b: a generation-advancing successful Compile ends the previous
 // episode, so one later real child crash starts at the base delay.
 func TestCompileRecoveryStartsFreshCrashEpisode12159(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	m, cmd, rec := spawnSupervisedChild(t)
 	m.mu.Lock()
 	m.helperCrash.Restarts = helperCrashLoopAttempt() - 1
@@ -172,11 +174,17 @@ func TestCompileRecoveryStartsFreshCrashEpisode12159(t *testing.T) {
 	}
 	m.mu.Lock()
 	err := m.ensureProcessLocked(cfg)
-	newProc := m.proc
-	exited2 := m.procSup.exited
+	var newProc = m.proc
+	var exited2 <-chan struct{}
+	if m.procSup != nil {
+		exited2 = m.procSup.exited
+	}
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatalf("generation-advancing Compile bring-up: %v", err)
+	}
+	if exited2 == nil {
+		t.Fatal("generation-advancing Compile bring-up left procSup nil")
 	}
 	if got := m.HelperCrashState(); got.LastExitWasCrash || got.Restarts != 0 {
 		t.Fatalf("healthy Compile did not end the prior episode: %+v", got)

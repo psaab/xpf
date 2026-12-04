@@ -124,6 +124,7 @@ func TestHelperCrashRestartCancelledByIntentionalStop_5838(t *testing.T) {
 // A crash with NO intervening stop still arms, and firing the timer still
 // attempts the restart (it spawns the stand-in helper).
 func TestHelperCrashRestartStillRunsWithoutAStop_5838(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	dir, err := os.MkdirTemp(os.TempDir(), "u5838run")
 	if err != nil {
 		t.Fatal(err)

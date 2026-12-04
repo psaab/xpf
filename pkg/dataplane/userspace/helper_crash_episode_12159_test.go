@@ -45,6 +45,7 @@ while True:
 
 func startNMHelper12159(t *testing.T, script string, timer func(time.Duration, func())) *Manager {
 	t.Helper()
+	trustUserNSOverflowAncestors(t)
 	dir, err := os.MkdirTemp(os.TempDir(), "nm-")
 	if err != nil {
 		t.Fatal(err)

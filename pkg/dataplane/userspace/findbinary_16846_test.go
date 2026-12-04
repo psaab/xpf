@@ -120,6 +120,7 @@ func TestFindBinaryExplicitInUntrustedDirRefusedAsRoot16846(t *testing.T) {
 // the resolved target, not the link. Pre-fix this returned the link
 // itself, so this cell is also RED pre-fix (on the returned spelling).
 func TestFindBinaryNonRootResolvesSymlink16846(t *testing.T) {
+	asNonRoot16054(t)
 	target := writeHelper16054(t, t.TempDir(), "")
 	dir := t.TempDir()
 	planted := plantSymlink16846(t, dir, target)
@@ -149,6 +150,7 @@ func TestFindBinaryExplicitTrustedAcceptedAsRoot16846(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("packaged root control requires a root test binary")
 	}
+	trustUserNSOverflowHostRoot(t)
 	target := trustedTarget16846(t)
 	explicit := target
 	// /bin is a symlink to /usr/bin on merged-usr hosts; the accepted

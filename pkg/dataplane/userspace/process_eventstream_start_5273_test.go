@@ -13,12 +13,16 @@ import (
 // production adapter around EventStream.Start. A bind failure must abort before
 // cmd.Start and must not retain a dead stream or cancellation handle.
 func TestEnsureProcessLockedFailsBeforeHelperOnEventStreamBindError_5273(t *testing.T) {
-	testBinary, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
+	trustUserNSOverflowAncestors(t)
+	dir := t.TempDir()
+	testBinary := filepath.Join(dir, "helper")
+	if err := os.WriteFile(testBinary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write dummy helper: %v", err)
+	}
+	if err := os.Chmod(testBinary, 0o755); err != nil {
+		t.Fatalf("chmod dummy helper: %v", err)
 	}
 
-	dir := t.TempDir()
 	m := New()
 	cfg := config.UserspaceConfig{
 		Binary:        testBinary,
@@ -28,7 +32,7 @@ func TestEnsureProcessLockedFailsBeforeHelperOnEventStreamBindError_5273(t *test
 	}
 
 	m.mu.Lock()
-	err = m.ensureProcessLocked(cfg)
+	err := m.ensureProcessLocked(cfg)
 	m.mu.Unlock()
 	if err == nil {
 		t.Fatal("ensureProcessLocked() = nil, want event-stream bind error")

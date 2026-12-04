@@ -41,6 +41,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/cluster-env.sh"
 # shellcheck source=test/incus/ha-assurance-lib.sh
 source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+# shellcheck source=test/incus/cos-apply-lib.sh
+source "${SCRIPT_DIR}/cos-apply-lib.sh"
 
 VARIANT=main
 case "${1:-}" in
@@ -311,7 +313,8 @@ commit
 exit
 quit
 EOF
-	count=$(grep -c "commit complete" "$out" 2>/dev/null || true)
+	cos_require_markers "reattach commit on $commit_ref (node$n $member)" "$out" "$COS_MARKER_COMMIT" || return 1
+	count=$(grep -c "^${COS_MARKER_COMMIT}" "$out" 2>/dev/null || true)
 	((${count:-0} >= 2))
 }
 

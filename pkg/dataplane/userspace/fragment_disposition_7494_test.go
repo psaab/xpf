@@ -2,8 +2,10 @@ package userspace
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -73,9 +75,39 @@ type fragSessionKey struct {
 	DstAddr    [16]byte
 }
 
+// fragCanLoadBPF reports whether the current process has real init-userns BPF
+// map-create capability. Inside testguard-run.sh (`unshare -Ur`), euid is 0
+// without CAP_BPF so ebpf.NewMap returns EPERM. Under real-root VM legs
+// (`XPF_REQUIRE_MEMLOCK_GUARDS` or `XPF_SACRIFICIAL_HOST`), this returns true
+// so any load failure fails closed instead of skipping.
+func fragCanLoadBPF() bool {
+	if os.Geteuid() != 0 {
+		return false
+	}
+	if os.Getenv("XPF_REQUIRE_MEMLOCK_GUARDS") != "" || os.Getenv("XPF_SACRIFICIAL_HOST") != "" {
+		return true
+	}
+	m, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type:       ebpf.Array,
+		KeySize:    4,
+		ValueSize:  4,
+		MaxEntries: 1,
+	})
+	if err == nil {
+		_ = m.Close()
+		return true
+	}
+	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) ||
+		strings.Contains(err.Error(), "operation not permitted") ||
+		strings.Contains(err.Error(), "permission denied") {
+		return false
+	}
+	return true
+}
+
 func fragLoad(t *testing.T) *ebpf.Collection {
 	t.Helper()
-	if os.Geteuid() != 0 {
+	if !fragCanLoadBPF() {
 		t.Skip("SKIPPED, NOT PASSED: loading a BPF program needs root. " +
 			"`make test-go` never runs this file; use `make test-shim-run`. " +
 			"A green `make test-go` is NOT evidence that fragment handling is covered.")

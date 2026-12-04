@@ -43,6 +43,7 @@ func setupFindBinaryShadow12196(t *testing.T) (wantPATH string) {
 }
 
 func TestFindBinarySkipsNonExecutableCwdArtifact12196(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	want := setupFindBinaryShadow12196(t)
 	got, err := findBinary("")
 	if err != nil {
@@ -54,6 +55,7 @@ func TestFindBinarySkipsNonExecutableCwdArtifact12196(t *testing.T) {
 }
 
 func TestFindBinarySkipsDirectoryCwdCandidate12196(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	cwd := t.TempDir()
 	if err := os.Mkdir(filepath.Join(cwd, findBinaryName12196), 0o755); err != nil {
 		t.Fatalf("mkdir directory candidate: %v", err)
@@ -97,6 +99,7 @@ func TestFindBinaryExplicitMissingKeepsNotFoundError12196(t *testing.T) {
 	}
 }
 func TestFindBinaryPrefersExecutableCwdOverPath12196(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	cwd := t.TempDir()
 	cwdHelper := filepath.Join(cwd, findBinaryName12196)
 	if err := os.WriteFile(cwdHelper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {

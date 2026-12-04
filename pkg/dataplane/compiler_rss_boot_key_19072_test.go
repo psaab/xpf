@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // #19072: the RSS key is one random key per BOOT. Two xpfd starts in one boot
@@ -180,25 +182,100 @@ func TestRSSBootKeyRefusesUntrustedOrMalformedFile19072(t *testing.T) {
 //
 // Each FIFO case is bounded at 5 s, so a regression fails instead of hanging
 // the package run.
-func TestRSSBootKeyRefusesAForeignOwner19072(t *testing.T) {
+// rssProbeForeignChown19072 reports whether the current namespace supports real
+// kernel chown to uid/gid 65534. Real root (make vm-test-root) succeeds; a
+// 1-UID user namespace (testguard-run.sh's unshare -Ur) returns EINVAL because
+// only uid 0 is mapped.
+func rssProbeForeignChown19072(t *testing.T) (bool, error) {
+	t.Helper()
 	if os.Geteuid() != 0 {
-		t.Fatalf("FIXTURE: needs real root to chown (euid %d); run this package in the runner's root leg", os.Geteuid())
+		return false, nil
+	}
+	probe := filepath.Join(t.TempDir(), "chown-probe")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatalf("FIXTURE: write chown probe: %v", err)
+	}
+	if err := os.Chown(probe, 65534, 65534); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// rssMakeForeignFile19072 either chowns path to 65534:65534 via the kernel
+// (when real multi-UID chown works) or presents that exact inode as uid 65534
+// through rssBootKeyFstatFile (in a 1-UID userns / unprivileged run).
+func rssMakeForeignFile19072(t *testing.T, path string, canRealChown bool) {
+	t.Helper()
+	if canRealChown {
+		if err := os.Chown(path, 65534, 65534); err != nil {
+			t.Fatalf("FIXTURE: chown: %v", err)
+		}
+		return
+	}
+	var target unix.Stat_t
+	if err := unix.Stat(path, &target); err != nil {
+		t.Fatalf("FIXTURE: stat %s: %v", path, err)
+	}
+	orig := rssBootKeyFstatFile
+	t.Cleanup(func() { rssBootKeyFstatFile = orig })
+	rssBootKeyFstatFile = func(fd int, st *unix.Stat_t) error {
+		if err := orig(fd, st); err != nil {
+			return err
+		}
+		if st.Dev == target.Dev && st.Ino == target.Ino {
+			st.Uid = 65534
+			st.Gid = 65534
+		}
+		return nil
+	}
+}
+
+// rssMakeForeignDir19072 either chowns dir to 65534:65534 via the kernel or
+// presents that exact directory inode as uid 65534 through rssBootKeyFstatDir.
+func rssMakeForeignDir19072(t *testing.T, dir string, canRealChown bool) {
+	t.Helper()
+	if canRealChown {
+		if err := os.Chown(dir, 65534, 65534); err != nil {
+			t.Fatalf("FIXTURE: chown dir %s: %v", dir, err)
+		}
+		return
+	}
+	var target unix.Stat_t
+	if err := unix.Stat(dir, &target); err != nil {
+		t.Fatalf("FIXTURE: stat %s: %v", dir, err)
+	}
+	orig := rssBootKeyFstatDir
+	t.Cleanup(func() { rssBootKeyFstatDir = orig })
+	rssBootKeyFstatDir = func(fd int, st *unix.Stat_t) error {
+		if err := orig(fd, st); err != nil {
+			return err
+		}
+		if st.Dev == target.Dev && st.Ino == target.Ino {
+			st.Uid = 65534
+			st.Gid = 65534
+		}
+		return nil
+	}
+}
+
+func TestRSSBootKeyRefusesAForeignOwner19072(t *testing.T) {
+	canRealChown, chownErr := rssProbeForeignChown19072(t)
+	if !canRealChown && os.Getenv("XPF_SACRIFICIAL_HOST") != "" {
+		t.Fatalf("FIXTURE: real-root VM leg cannot chown to 65534:65534 (euid %d): %v", os.Geteuid(), chownErr)
 	}
 	keyPath, bootPath := rssTestFiles(t, rssTestBootA)
 	if _, err := loadOrCreateBootRSSKey(keyPath, bootPath, rssTestRandom(0x11)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chown(keyPath, 65534, 65534); err != nil {
-		t.Fatalf("FIXTURE: chown: %v", err)
-	}
+	rssMakeForeignFile19072(t, keyPath, canRealChown)
 	got, err := loadOrCreateBootRSSKey(keyPath, bootPath, rssTestRandom(0x56))
 	if err != nil || got != rssTestKey(0x56) {
 		t.Fatalf("key %x err %v: a key file owned by uid 65534 was used, want a fresh draw", got, err)
 	}
 
-	// #19095: a real kernel chown of the parent directory to a foreign uid must
-	// refuse both read and write and fall back to an ephemeral process key
-	// without overwriting the file in the foreign-owned directory.
+	// #19095: a foreign-owned parent directory must refuse both read and write
+	// and fall back to an ephemeral process key without overwriting the file
+	// in the foreign-owned directory.
 	keyPath2, bootPath2 := rssTestFiles(t, rssTestBootA)
 	if _, err := loadOrCreateBootRSSKey(keyPath2, bootPath2, rssTestRandom(0x12)); err != nil {
 		t.Fatal(err)
@@ -207,9 +284,7 @@ func TestRSSBootKeyRefusesAForeignOwner19072(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chown(filepath.Dir(keyPath2), 65534, 65534); err != nil {
-		t.Fatalf("FIXTURE: chown parent dir: %v", err)
-	}
+	rssMakeForeignDir19072(t, filepath.Dir(keyPath2), canRealChown)
 	if _, err := readRSSBootKeyFile(keyPath2, rssTestBootA); !errors.Is(err, errUntrustedRSSBootKeyDir) {
 		t.Fatalf("readRSSBootKeyFile in real foreign-owned parent = %v, want errUntrustedRSSBootKeyDir", err)
 	}
@@ -229,9 +304,9 @@ func TestRSSBootKeyRefusesAForeignOwner19072(t *testing.T) {
 	}
 	rssAssertNoTempFiles(t, filepath.Dir(keyPath2))
 
-	// #19095: real kernel chown of an ANCESTOR directory (both 0755 and sticky
-	// 1777) must refuse read and write because on POSIX/Linux the directory
-	// owner can rename/unlink children even under 0755 or sticky 1777.
+	// #19095: a foreign-owned ANCESTOR directory (both 0755 and sticky 1777)
+	// must refuse read and write because on POSIX/Linux the directory owner
+	// can rename/unlink children even under 0755 or sticky 1777.
 	for _, tc := range []struct {
 		name string
 		mode os.FileMode
@@ -252,9 +327,7 @@ func TestRSSBootKeyRefusesAForeignOwner19072(t *testing.T) {
 			if err := os.Chmod(ancestor, tc.mode); err != nil {
 				t.Fatalf("FIXTURE: chmod ancestor: %v", err)
 			}
-			if err := os.Chown(ancestor, 65534, 65534); err != nil {
-				t.Fatalf("FIXTURE: chown ancestor: %v", err)
-			}
+			rssMakeForeignDir19072(t, ancestor, canRealChown)
 			if _, err := readRSSBootKeyFile(keyPath3, rssTestBootA); !errors.Is(err, errUntrustedRSSBootKeyDir) || !strings.Contains(err.Error(), ancestor) {
 				t.Fatalf("readRSSBootKeyFile under %s = %v, want errUntrustedRSSBootKeyDir naming %s", tc.name, err, ancestor)
 			}
@@ -276,12 +349,40 @@ func TestRSSBootKeyRefusesAForeignOwner19072(t *testing.T) {
 		})
 	}
 
-	// #19095: verify the unmodified production "/" top-down walk end-to-end on
-	// the root leg (under /tmp, which is root-owned in the testguard overlay).
+	// #19095: verify the unmodified production "/" top-down walk end-to-end
+	// under /tmp. Inside testguard's 1-UID userns, host-root "/" and "/tmp"
+	// present as overflowuid 65534; map only those two host-root inodes back
+	// to uid 0 so the walk exercises every component from "/" without
+	// weakening ownership checks on any test directory.
 	t.Run("production root walk from /", func(t *testing.T) {
 		origRoot := rssBootKeyRootDir
 		rssBootKeyRootDir = "/"
 		t.Cleanup(func() { rssBootKeyRootDir = origRoot })
+
+		if !canRealChown && os.Geteuid() == 0 {
+			var rootSt, tmpSt unix.Stat_t
+			if err := unix.Stat("/", &rootSt); err != nil {
+				t.Fatalf("FIXTURE: stat /: %v", err)
+			}
+			if err := unix.Stat("/tmp", &tmpSt); err != nil {
+				t.Fatalf("FIXTURE: stat /tmp: %v", err)
+			}
+			if rootSt.Uid == 65534 {
+				origFstat := rssBootKeyFstatDir
+				t.Cleanup(func() { rssBootKeyFstatDir = origFstat })
+				rssBootKeyFstatDir = func(fd int, st *unix.Stat_t) error {
+					if err := origFstat(fd, st); err != nil {
+						return err
+					}
+					if st.Uid == 65534 &&
+						((st.Dev == rootSt.Dev && st.Ino == rootSt.Ino) ||
+							(st.Dev == tmpSt.Dev && st.Ino == tmpSt.Ino)) {
+						st.Uid = 0
+					}
+					return nil
+				}
+			}
+		}
 
 		tmpDir, err := os.MkdirTemp("/tmp", "xpf-rss-root-19095-")
 		if err != nil {

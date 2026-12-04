@@ -1865,7 +1865,7 @@ func (m *Manager) keaConfigWriteOpts(path string) ([]fsatomic.Option, error) {
 		return nil, nil
 	}
 	if fi, err := os.Stat(path); err == nil {
-		st, isStat := fi.Sys().(*syscall.Stat_t)
+		st, isStat := keaConfigStatOwner(fi)
 		if !isStat {
 			// Cannot prove ownership: fail closed rather than risk
 			// publishing 0640 root:root (Kea-unreadable) or reverting
@@ -1873,14 +1873,14 @@ func (m *Manager) keaConfigWriteOpts(path string) ([]fsatomic.Option, error) {
 			// has Stat_t.
 			return nil, fmt.Errorf("kea config %s: cannot determine existing ownership (no Stat_t); refusing to choose a write owner (#16062)", path)
 		}
-		if int(st.Uid) == uid {
+		if st.uid == uid {
 			// Kea-uid-owned in every sub-arm: pure preserve. Mode
 			// caps at 0640 (owner-read survives the cap, so the
 			// reader is never stranded); ownership — including a
 			// foreign group this process cannot migrate — is left
 			// untouched rather than reverting the uid to root or
 			// failing the apply (#16101 fold-2).
-			return []fsatomic.Option{fsatomic.WithPreserveExisting()}, nil
+			return []fsatomic.Option{keaConfigPreserveOption()}, nil
 		}
 	}
 	if !keaGIDInstallable(gid) {
@@ -1889,8 +1889,29 @@ func (m *Manager) keaConfigWriteOpts(path string) ([]fsatomic.Option, error) {
 	// Root pins uid 0 (root:_kea); a non-root pin carries the process
 	// uid so fsatomic skips the fchown or installs a pure group change
 	// instead of attempting a uid change it must refuse (EPERM).
-	return []fsatomic.Option{fsatomic.WithOwner(os.Geteuid(), gid)}, nil
+	return []fsatomic.Option{keaConfigOwnerOption(os.Geteuid(), gid)}, nil
 }
+
+// keaConfigOwnerID holds a file's owner uid/gid extracted from os.FileInfo.
+type keaConfigOwnerID struct {
+	uid int
+	gid int
+}
+
+// Unexported seams so tests in a 1-UID user namespace (where foreign chown
+// returns EINVAL) can observe the exact fsatomic option choice without
+// weakening production ownership enforcement. Production never mutates these.
+var (
+	keaConfigOwnerOption    = fsatomic.WithOwner
+	keaConfigPreserveOption = fsatomic.WithPreserveExisting
+	keaConfigStatOwner      = func(fi os.FileInfo) (keaConfigOwnerID, bool) {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return keaConfigOwnerID{}, false
+		}
+		return keaConfigOwnerID{uid: int(st.Uid), gid: int(st.Gid)}, true
+	}
+)
 
 // keaGIDInstallable reports whether this process may chgrp a file to
 // gid: root, own egid, or a supplementary group.

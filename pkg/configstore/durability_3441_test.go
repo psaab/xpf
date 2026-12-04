@@ -47,16 +47,12 @@ func TestAutoArchiveCapturesCommittedTreeNoOverwrite(t *testing.T) {
 		}
 	}
 
-	// Let the async archive goroutines finish.
-	deadline := time.Now().Add(2 * time.Second)
-	var ents []os.DirEntry
-	for time.Now().Before(deadline) {
-		e, err := os.ReadDir(archiveDir)
-		if err == nil && len(e) >= 2 {
-			ents = e
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Wait for the async archive goroutines to finish before reading archiveDir;
+	// polling ReadDir raced with fsatomic's in-flight .tmp-* file before rename (#18983).
+	s.archiveWG.Wait()
+	ents, err := os.ReadDir(archiveDir)
+	if err != nil {
+		t.Fatalf("read archive dir: %v", err)
 	}
 
 	if len(ents) != 2 {

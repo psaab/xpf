@@ -24,7 +24,12 @@ func TestStatusLoopDoesNotHoldManagerLockAcrossStatusRPC13093(t *testing.T) {
 	statusLoopInterval = 10 * time.Millisecond
 	t.Cleanup(func() { statusLoopInterval = old })
 
-	sock := filepath.Join("/var/worktrees/.cache", fmt.Sprintf("c13093-%d.sock", os.Getpid()))
+	dir, err := os.MkdirTemp(os.TempDir(), "c13093-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, fmt.Sprintf("c13093-%d.sock", os.Getpid()))
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

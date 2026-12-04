@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -30,6 +31,67 @@ func asRoot16054(t *testing.T) {
 	old := helperProcessEuid
 	helperProcessEuid = func() int { return 0 }
 	t.Cleanup(func() { helperProcessEuid = old })
+}
+
+func asNonRoot16054(t *testing.T) {
+	t.Helper()
+	old := helperProcessEuid
+	helperProcessEuid = func() int { return 1000 }
+	t.Cleanup(func() { helperProcessEuid = old })
+}
+
+// userNSRootIsOverflowUID reports whether the process sees euid 0 while "/" is
+// owned by overflowuid 65534 — the signature of an unprivileged 1-UID user
+// namespace such as testguard-run.sh's `unshare -Ur`. On real root, "/" is
+// owned by uid 0 so this returns false and no test seam is installed.
+func userNSRootIsOverflowUID() bool {
+	if os.Geteuid() != 0 {
+		return false
+	}
+	info, err := os.Lstat("/")
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 65534
+}
+
+// trustUserNSOverflowAncestors maps host-root overflowuid (65534) back to 0 on
+// helperDirTrustUID only inside a 1-UID user namespace, matching
+// helper_crash_window_12159_test.go and helper_exit_grace_18791_test.go.
+func trustUserNSOverflowAncestors(t *testing.T) {
+	t.Helper()
+	if !userNSRootIsOverflowUID() {
+		return
+	}
+	old := helperDirTrustUID
+	helperDirTrustUID = func(uid uint32) uint32 {
+		if uid == 65534 {
+			return 0
+		}
+		return uid
+	}
+	t.Cleanup(func() { helperDirTrustUID = old })
+}
+
+// trustUserNSOverflowHostRoot additionally maps host-root overflowuid (65534)
+// back to 0 on helperFileOwnerUID for packaged host binaries (e.g. /bin/true)
+// when running inside a 1-UID user namespace.
+func trustUserNSOverflowHostRoot(t *testing.T) {
+	t.Helper()
+	if !userNSRootIsOverflowUID() {
+		return
+	}
+	trustUserNSOverflowAncestors(t)
+	old := helperFileOwnerUID
+	helperFileOwnerUID = func(info os.FileInfo) (uint32, bool) {
+		uid, ok := old(info)
+		if ok && uid == 65534 {
+			return 0, true
+		}
+		return uid, ok
+	}
+	t.Cleanup(func() { helperFileOwnerUID = old })
 }
 
 // asRootOwned16054 presents every fixture file as root-owned via the
@@ -168,6 +230,7 @@ func TestFindBinaryExplicitUntrustedAsRoot16054(t *testing.T) {
 // euid; when the runner itself is root, ownership is genuinely root
 // and the candidate is trusted for that reason instead.
 func TestFindBinaryNonRootKeepsCwdPreference16054(t *testing.T) {
+	asNonRoot16054(t)
 	cwd := t.TempDir()
 	writeHelper16054(t, cwd, "")
 	bin := t.TempDir()
@@ -192,6 +255,7 @@ func TestFindBinaryNonRootKeepsCwdPreference16054(t *testing.T) {
 // file that was actually checked (non-root arm, where the plant is
 // admissible at all).
 func TestFindBinaryBareNameReturnsValidatedAbsolute16054(t *testing.T) {
+	asNonRoot16054(t)
 	cwd := t.TempDir()
 	cwdHelper := writeHelper16054(t, cwd, "")
 	bin := t.TempDir()
@@ -236,6 +300,7 @@ func TestFindBinaryBareNamePlantRefusedAsRoot16054(t *testing.T) {
 // Control: trust check must admit a genuinely trusted helper — root-
 // owned when the runner is root, the runner's own when it is not.
 func TestFindBinaryExplicitTrustedAccepted16054(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	explicit := writeHelper16054(t, t.TempDir(), "")
 	got, err := findBinary(explicit)
 	if err != nil {

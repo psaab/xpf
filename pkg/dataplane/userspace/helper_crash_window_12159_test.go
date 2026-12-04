@@ -35,12 +35,10 @@ os._exit(3)
 
 func runCrashWindowCadence12159(t *testing.T, readyEverySixth bool) (bool, int, int) {
 	t.Helper()
-	// The helper binary must live under a trusted short root: production's
-	// path-chain check rejects writable non-sticky ancestors. `/var/worktrees`
-	// is root-owned and sticky, so its world-writable bit is safe; the short
-	// path also keeps control/event sockets below sun_path. `t.TempDir()` under
-	// a long GOTMPDIR pushes those socket paths past the limit.
-	dir, err := os.MkdirTemp("/var/worktrees", "x12159")
+	// Use a short directory under os.TempDir() (which vm-test-run sets to
+	// /work/<lane>/tmp) so control/event sockets stay below sun_path's 108-byte
+	// limit without assuming /var/worktrees is writable on remote runners.
+	dir, err := os.MkdirTemp(os.TempDir(), "x12159")
 	if err != nil {
 		t.Fatal(err)
 	}

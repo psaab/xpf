@@ -31,6 +31,7 @@ func failingHelper18394(t *testing.T, dir string) string {
 }
 
 func TestFailedSupervisorRetryCountsPreReadyExit18394(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	m, cmd, _ := spawnSupervisedChild(t)
 
 	var retries []func()
@@ -83,6 +84,7 @@ func TestFailedSupervisorRetryCountsPreReadyExit18394(t *testing.T) {
 }
 
 func TestEnsureSpawnedReadyHelperReapedBeforeStopCounts18394(t *testing.T) {
+	trustUserNSOverflowAncestors(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "helper-ready")
 	script := "#!/usr/bin/python3\n" +

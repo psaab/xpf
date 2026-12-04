@@ -71,6 +71,12 @@ var errUntrustedRSSBootKeyDir = errors.New("RSS boot-key directory is not truste
 // never mutates it.
 var rssBootKeyFstatDir = fstatNoEINTR
 
+// rssBootKeyFstatFile inspects an opened key-file fd. A package var
+// (defaulting to fstatNoEINTR) so unit tests in a 1-UID user namespace (where
+// kernel chown to a foreign uid returns EINVAL) can exercise the foreign-owner
+// file refusal without skipping; production never mutates it.
+var rssBootKeyFstatFile = fstatNoEINTR
+
 func openNoEINTR(path string, flags int, mode uint32) (int, error) {
 	for {
 		fd, err := unix.Open(path, flags, mode)
@@ -385,7 +391,7 @@ func readRSSBootKeyFile(path, bootID string) ([rssHashKeySize]byte, error) {
 		return key, fmt.Errorf("open %s: %w", path, err)
 	}
 	var st unix.Stat_t
-	if err := fstatNoEINTR(fd, &st); err != nil {
+	if err := rssBootKeyFstatFile(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return key, err
 	}
