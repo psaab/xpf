@@ -205,20 +205,24 @@ func renderNodePathFlat(fp []string) string {
 	return strings.Join(clean, " ")
 }
 
-// classifyControlCharNode renders the diagnostic path for node n at flattened
-// path fp (base + n.Keys) and reports which local n.Keys indices carry a
-// credential whose raw value must be withheld from strict control-char errors
-// (#6625, #7395, #18998).
+// classifyControlCharNode renders the diagnostic path tokens for node n at
+// flattened path fp (base + n.Keys) and reports which local n.Keys indices
+// carry a credential whose raw value must be withheld from strict control-char
+// errors (#6625, #7395, #18998).
+//
+// displayBase carries the already-redacted ancestor tokens (len == len(base))
+// so descendants can never re-render an unredacted ancestor embedded command.
 //
 // It reuses the existing #17270/#18997 classifiers directly —
 // secretValueIndicesFlat (secretIndices ∪ secretLeafKeywords),
 // urlLeafIndices + RedactURL, and the embedded change-configuration commands
 // sites discovered by forEachEmbeddedPayload + redactEmbeddedCommand /
 // embeddedJudgedTokens16726 — rather than maintaining a parallel classifier.
-func classifyControlCharNode(n *Node, fp, base []string, sites []embeddedPayloadSite) (string, map[int]bool) {
+func classifyControlCharNode(n *Node, fp, base, displayBase []string, sites []embeddedPayloadSite) ([]string, map[int]bool) {
 	clean := make([]string, len(fp))
-	for i, k := range fp {
-		clean[i] = sanitizeControlChars(k)
+	copy(clean, displayBase)
+	for i, k := range n.Keys {
+		clean[len(base)+i] = sanitizeControlChars(k)
 	}
 	withhold := map[int]bool{}
 
@@ -234,6 +238,9 @@ func classifyControlCharNode(n *Node, fp, base []string, sites []embeddedPayload
 
 	for _, idx := range urlLeafIndices(fp) {
 		if idx < 0 || idx >= len(clean) || secIdxs[idx] {
+			continue
+		}
+		if idx < len(displayBase) && displayBase[idx] != sanitizeControlChars(base[idx]) {
 			continue
 		}
 		if red := RedactURL(fp[idx]); red != fp[idx] {
@@ -259,65 +266,64 @@ func classifyControlCharNode(n *Node, fp, base []string, sites []embeddedPayload
 			continue
 		}
 
-		// Joined (unquoted) embedded command tail: classify its tokens with the
-		// same verb-normalized secret/URL classifiers used by
-		// redactEmbeddedTokens (#16726/#17270).
+		// Joined (unquoted) embedded command tail: evaluate BOTH the canonical
+		// #17270 site.command() contract (catching split/quoted keywords,
+		// unterminated comment prefixes, and provenance-less control-byte
+		// payloads) AND per-token verb-normalized secret/URL classifiers. If
+		// either flags the tail as sensitive, fail closed across the entire
+		// joined span so no credential fragment can survive into errors or
+		// logs (#18998).
 		tail := n.Keys[site.start:]
-		judged := embeddedJudgedTokens16726(tail)
-		embSec := secretValueIndicesFlat(judged)
-		for j := range embSec {
-			local := site.start + j
-			fpIdx := len(base) + local
-			if fpIdx >= 0 && fpIdx < len(clean) {
-				clean[fpIdx] = SecretRedacted
-				withhold[local] = true
+		_, joinedSensitive := redactEmbeddedCommandForControlChar(site.command())
+		if !joinedSensitive {
+			judged := embeddedJudgedTokens16726(tail)
+			if len(secretValueIndicesFlat(judged)) > 0 {
+				joinedSensitive = true
+			}
+			if !joinedSensitive {
+				for _, j := range urlLeafIndices(judged) {
+					local := site.start + j
+					if local >= 0 && local < len(n.Keys) && RedactURL(n.Keys[local]) != n.Keys[local] {
+						joinedSensitive = true
+						break
+					}
+				}
+			}
+			if !joinedSensitive {
+				for j, tok := range tail {
+					local := site.start + j
+					if !n.KeyQuoted(local) && !strings.ContainsAny(tok, " \t\r\n") {
+						continue
+					}
+					if _, sens := redactEmbeddedTokenForControlChar(tok); sens {
+						joinedSensitive = true
+						break
+					}
+				}
 			}
 		}
-		for _, j := range urlLeafIndices(judged) {
-			if embSec[j] {
-				continue
-			}
-			local := site.start + j
-			fpIdx := len(base) + local
-			if local < 0 || local >= len(n.Keys) || fpIdx < 0 || fpIdx >= len(clean) {
-				continue
-			}
-			if red := RedactURL(n.Keys[local]); red != n.Keys[local] {
-				clean[fpIdx] = sanitizeControlChars(red)
-				withhold[local] = true
-			}
-		}
-		// Any individual token inside a joined tail that is itself quoted or
-		// contains whitespace may carry a nested embedded command (matching
-		// ast_redact.go:478-484).
-		for j, tok := range tail {
-			local := site.start + j
-			if withhold[local] {
-				continue
-			}
-			if !n.KeyQuoted(local) && !strings.ContainsAny(tok, " \t\r\n") {
-				continue
-			}
-			if disp, sensitive := redactEmbeddedTokenForControlChar(tok); sensitive {
+		if joinedSensitive {
+			for j := range tail {
+				local := site.start + j
 				fpIdx := len(base) + local
 				if fpIdx >= 0 && fpIdx < len(clean) {
-					clean[fpIdx] = disp
+					clean[fpIdx] = SecretRedacted
 					withhold[local] = true
 				}
 			}
 		}
 	}
 
-	return strings.Join(clean, " "), withhold
+	return clean, withhold
 }
 
 // redactEmbeddedCommandForControlChar runs the canonical #16726/#17270
-// embedded-command redactor on a quoted change-configuration command payload
-// before it is rendered into a control-char error or sanitizer log (#18998).
-// When the command fails to lex cleanly end-to-end (for example, a bare '@' in
-// an unquoted credential URL or a non-whitespace control byte splitting a
-// credential), it fails closed to SecretRedacted so no credential fragment can
-// survive into diagnostics.
+// embedded-command redactor on a change-configuration command payload before
+// it is rendered into a control-char error or sanitizer log (#18998).
+// Whenever the payload carries control characters and triggers any secret/URL
+// or fail-closed redaction (or fails to lex cleanly end-to-end), it fails
+// closed to SecretRedacted instead of trusting control-char-corrupted token
+// boundaries (for example, a bare missing-'@' URL split across '\n' or '\x07').
 func redactEmbeddedCommandForControlChar(raw string) (display string, sensitive bool) {
 	redacted, changed := redactEmbeddedCommand(raw, false)
 	sanitized := sanitizeControlChars(raw)
@@ -328,6 +334,9 @@ func redactEmbeddedCommandForControlChar(raw string) (display string, sensitive 
 	}
 	if !changed {
 		return sanitized, false
+	}
+	if hasControlChars(raw) {
+		return SecretRedacted, true
 	}
 	if _, _, lexOK, _ := lexConfigMutationLineStrict15167WithComments(sanitized); !lexOK {
 		return SecretRedacted, true
@@ -349,6 +358,9 @@ func redactEmbeddedTokenForControlChar(tok string) (display string, sensitive bo
 	}
 	if !changed {
 		return sanitized, false
+	}
+	if hasControlChars(tok) {
+		return SecretRedacted, true
 	}
 	if _, _, lexOK, _ := lexConfigMutationLineStrict15167WithComments(sanitized); !lexOK {
 		return SecretRedacted, true
@@ -494,11 +506,22 @@ func validateNodesControlChars(nodes []*Node, prefix string) error {
 // components. Re-splitting the joined form per level would also split a string
 // built from SANITIZED components, and a sanitized token can contain the space
 // being split on — silently shifting every index after it.
-func validateNodesControlCharsAt(nodes []*Node, base []string) error {
-	return validateNodesControlCharsWithSites(nodes, base, nil)
+func initialDisplayBase(base []string) []string {
+	if len(base) == 0 {
+		return nil
+	}
+	out := make([]string, len(base))
+	for i, k := range base {
+		out[i] = sanitizeControlChars(k)
+	}
+	return out
 }
 
-func validateNodesControlCharsWithSites(nodes []*Node, base []string, inherited map[*Node][]embeddedPayloadSite) error {
+func validateNodesControlCharsAt(nodes []*Node, base []string) error {
+	return validateNodesControlCharsWithSites(nodes, base, initialDisplayBase(base), nil)
+}
+
+func validateNodesControlCharsWithSites(nodes []*Node, base, displayBase []string, inherited map[*Node][]embeddedPayloadSite) error {
 	for _, n := range nodes {
 		// #6625/#7395/#18998: a credential leaf, credentialed URL, or embedded
 		// change-configuration command carrying a credential must never have
@@ -521,7 +544,8 @@ func validateNodesControlCharsWithSites(nodes []*Node, base []string, inherited 
 		})
 		for i, k := range n.Keys {
 			if hasControlChars(k) {
-				nodePath, withhold := classifyControlCharNode(n, fp, base, selfSites)
+				dispTokens, withhold := classifyControlCharNode(n, fp, base, displayBase, selfSites)
+				nodePath := strings.Join(dispTokens, " ")
 				if withhold[i] {
 					// Report WHERE and WHAT, never the value. The offset plus
 					// the byte is enough to fix the input — a leading tab from
@@ -536,15 +560,27 @@ func validateNodesControlCharsWithSites(nodes []*Node, base []string, inherited 
 			}
 		}
 		if hasControlChars(n.Annotation) {
-			nodePath, _ := classifyControlCharNode(n, fp, base, selfSites)
-			return fmt.Errorf("%s: annotation %q contains control characters (newlines and other control characters are not allowed in annotations)", nodePath, n.Annotation)
+			dispTokens, _ := classifyControlCharNode(n, fp, base, displayBase, selfSites)
+			return fmt.Errorf("%s: annotation %q contains control characters (newlines and other control characters are not allowed in annotations)", strings.Join(dispTokens, " "), n.Annotation)
 		}
 		if hasCommentDelim(n.Annotation) {
-			nodePath, _ := classifyControlCharNode(n, fp, base, selfSites)
-			return fmt.Errorf("%s: annotation %q contains a comment delimiter (the sequences '*/' and '/*' are not allowed in annotations — they would close the comment and inject the remaining text as configuration on reload)", nodePath, n.Annotation)
+			dispTokens, _ := classifyControlCharNode(n, fp, base, displayBase, selfSites)
+			return fmt.Errorf("%s: annotation %q contains a comment delimiter (the sequences '*/' and '/*' are not allowed in annotations — they would close the comment and inject the remaining text as configuration on reload)", strings.Join(dispTokens, " "), n.Annotation)
 		}
-		if err := validateNodesControlCharsWithSites(n.Children, fp, childSites); err != nil {
-			return err
+		if len(n.Children) > 0 {
+			var childDisplayBase []string
+			if len(selfSites) > 0 {
+				childDisplayBase, _ = classifyControlCharNode(n, fp, base, displayBase, selfSites)
+			} else {
+				childDisplayBase = make([]string, len(fp))
+				copy(childDisplayBase, displayBase)
+				for i, k := range n.Keys {
+					childDisplayBase[len(base)+i] = sanitizeControlChars(k)
+				}
+			}
+			if err := validateNodesControlCharsWithSites(n.Children, fp, childDisplayBase, childSites); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -562,40 +598,25 @@ func sanitizeNodesControlChars(nodes []*Node, prefix string) []string {
 // sanitizeNodesControlCharsAt is the lenient recursion, carrying the path as a
 // slice for the same reason its strict twin does.
 func sanitizeNodesControlCharsAt(nodes []*Node, base []string) []string {
-	return sanitizeNodesControlCharsWithSites(nodes, base, nil)
+	return sanitizeNodesControlCharsWithSites(nodes, base, initialDisplayBase(base), nil)
 }
 
-func sanitizeNodesControlCharsWithSites(nodes []*Node, base []string, inherited map[*Node][]embeddedPayloadSite) []string {
+func sanitizeNodesControlCharsWithSites(nodes []*Node, base, displayBase []string, inherited map[*Node][]embeddedPayloadSite) []string {
 	var warnings []string
 	for _, n := range nodes {
-		changed := false
-		for i, k := range n.Keys {
-			if hasControlChars(k) {
-				n.Keys[i] = sanitizeControlChars(k)
-				changed = true
-			}
-		}
-		if hasControlChars(n.Annotation) {
-			n.Annotation = sanitizeControlChars(n.Annotation)
-			changed = true
-		}
-		if hasCommentDelim(n.Annotation) {
-			n.Annotation = sanitizeCommentDelim(n.Annotation)
-			changed = true
-		}
-		// #7395/#18998: the same masking, through the same resolution. The
-		// caller LOGS each path this returns, and this walker runs on
-		// Store.Load at BOOT and on Store.SyncApply for every HA peer-sync —
-		// so an already-persisted key or embedded command credential with a
-		// stray control char would otherwise be re-published to the daemon log
-		// on every boot and sync.
-		fp := append(append([]string(nil), base...), n.Keys...)
+		// #7395/#18998: discover embedded payload sites and classify against
+		// the PRE-sanitized keys BEFORE mutating n.Keys in place, so
+		// non-whitespace control bytes (\x07, \x00) cannot be rewritten into
+		// spaces before !lexOK / embeddedKeyIsQuoted / hasControlChars see
+		// them. The caller LOGS each path this returns on Store.Load (boot)
+		// and Store.SyncApply (HA peer-sync).
+		origFP := append(append([]string(nil), base...), n.Keys...)
 		var selfSites []embeddedPayloadSite
 		if inherited != nil {
 			selfSites = append(selfSites, inherited[n]...)
 		}
 		var childSites map[*Node][]embeddedPayloadSite
-		forEachEmbeddedPayload(n, fp, base, func(payload embeddedPayloadSite) {
+		forEachEmbeddedPayload(n, origFP, base, func(payload embeddedPayloadSite) {
 			if payload.node == n {
 				selfSites = append(selfSites, payload)
 				return
@@ -605,11 +626,48 @@ func sanitizeNodesControlCharsWithSites(nodes []*Node, base []string, inherited 
 			}
 			childSites[payload.node] = append(childSites[payload.node], payload)
 		})
-		if changed {
-			nodePath, _ := classifyControlCharNode(n, fp, base, selfSites)
-			warnings = append(warnings, nodePath)
+
+		changed := false
+		for _, k := range n.Keys {
+			if hasControlChars(k) {
+				changed = true
+				break
+			}
 		}
-		warnings = append(warnings, sanitizeNodesControlCharsWithSites(n.Children, fp, childSites)...)
+		if !changed && (hasControlChars(n.Annotation) || hasCommentDelim(n.Annotation)) {
+			changed = true
+		}
+
+		var childDisplayBase []string
+		if changed || (len(n.Children) > 0 && len(selfSites) > 0) {
+			dispTokens, _ := classifyControlCharNode(n, origFP, base, displayBase, selfSites)
+			if changed {
+				warnings = append(warnings, strings.Join(dispTokens, " "))
+			}
+			if len(n.Children) > 0 {
+				childDisplayBase = dispTokens
+			}
+		}
+
+		for i, k := range n.Keys {
+			if hasControlChars(k) {
+				n.Keys[i] = sanitizeControlChars(k)
+			}
+		}
+		if hasControlChars(n.Annotation) {
+			n.Annotation = sanitizeControlChars(n.Annotation)
+		}
+		if hasCommentDelim(n.Annotation) {
+			n.Annotation = sanitizeCommentDelim(n.Annotation)
+		}
+
+		if len(n.Children) > 0 {
+			sanFP := append(append([]string(nil), base...), n.Keys...)
+			if childDisplayBase == nil {
+				childDisplayBase = append(append([]string(nil), displayBase...), n.Keys...)
+			}
+			warnings = append(warnings, sanitizeNodesControlCharsWithSites(n.Children, sanFP, childDisplayBase, childSites)...)
+		}
 	}
 	return warnings
 }
