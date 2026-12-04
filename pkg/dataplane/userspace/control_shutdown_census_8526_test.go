@@ -31,12 +31,13 @@ import (
 
 // controlCallFacts is what the analyzer extracts per function.
 type controlCallFacts struct {
-	name          string
-	file          string
-	acquiresMu    bool // takes m.mu with no preceding release
-	callsReq      bool // calls a control request (either apply sender or direct request)
-	setsDeadline  bool
-	deadlineCalls int
+	name                  string
+	file                  string
+	acquiresMu            bool // takes m.mu with no preceding release
+	callsReq              bool // calls a control request (either apply sender or direct request)
+	setsDeadline          bool
+	deadlineCalls         int
+	callsFixedDeadlineArm bool
 }
 
 func analyzeControlCalls8526(t *testing.T, dir string) []controlCallFacts {
@@ -61,7 +62,31 @@ func analyzeControlCalls8526(t *testing.T, dir string) []controlCallFacts {
 		}
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
+			if !ok {
+				// Also inspect package-level var/const initializers so a
+				// SetDeadline or fixedDeadlineArm call cannot hide outside a
+				// FuncDecl.
+				cf := controlCallFacts{name: "<package-init>", file: filepath.Base(path)}
+				ast.Inspect(decl, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "fixedDeadlineArm" {
+						cf.callsFixedDeadlineArm = true
+					}
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "SetDeadline" {
+						cf.setsDeadline = true
+						cf.deadlineCalls++
+					}
+					return true
+				})
+				if cf.setsDeadline || cf.callsFixedDeadlineArm {
+					out = append(out, cf)
+				}
+				continue
+			}
+			if fn.Body == nil {
 				continue
 			}
 			cf := controlCallFacts{name: fn.Name.Name, file: filepath.Base(path)}
@@ -75,6 +100,10 @@ func analyzeControlCalls8526(t *testing.T, dir string) []controlCallFacts {
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
+					return true
+				}
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "fixedDeadlineArm" {
+					cf.callsFixedDeadlineArm = true
 					return true
 				}
 				sel, ok := call.Fun.(*ast.SelectorExpr)
@@ -185,8 +214,9 @@ func TestEveryControlCallerHoldsTheManagerMutex8526(t *testing.T) {
 // because they all drive requestDetailedLocked.
 //
 // The set is EXACT, not a lower bound: a new bypass appears as an extra
-// element rather than being absorbed. Each member is here for a stated reason;
-// adding a sixth is a decision someone has to make deliberately.
+// element rather than being absorbed. Each of the 3 SetDeadline sites is here
+// for a stated reason; adding a fourth — or adding a new caller to
+// fixedDeadlineArm — is a decision someone has to make deliberately.
 //
 // MUTATION: put `_ = conn.SetDeadline(...)` back in requestDetailedLocked
 // (the pre-#8526 shape) and this reds with requestDetailedLocked as an
@@ -255,5 +285,44 @@ func TestControlDeadlineHasExactlyOneSite8526(t *testing.T) {
 		t.Errorf("expected deadline site(s) gone: %s — if one was renamed or removed, "+
 			"this allowlist is now describing a tree that does not exist",
 			strings.Join(missing, ", "))
+	}
+
+	// #8526 / #17312: fixedDeadlineArm is a flat-deadline helper that bypasses
+	// armControlIO. Pin its EXACT non-test caller set so no m.mu-holding
+	// control path can silently opt out of the #8526 shutdown bound by calling
+	// fixedDeadlineArm instead of armControlIO.
+	wantFixedArmCallers := map[string]bool{
+		"requestSessionSyncResponseLocked":     true,
+		"requestHAWatchdogSessionLockedAtPath": true,
+		"ProbeStatus":                          true,
+	}
+	gotFixedArmCallers := map[string]string{}
+	for _, f := range facts {
+		if f.callsFixedDeadlineArm {
+			gotFixedArmCallers[f.name] = f.file
+		}
+	}
+	var extraArm, missingArm []string
+	for name, file := range gotFixedArmCallers {
+		if !wantFixedArmCallers[name] {
+			extraArm = append(extraArm, name+" ("+file+")")
+		}
+	}
+	for name := range wantFixedArmCallers {
+		if _, ok := gotFixedArmCallers[name]; !ok {
+			missingArm = append(missingArm, name)
+		}
+	}
+	sort.Strings(extraArm)
+	sort.Strings(missingArm)
+	if len(extraArm) > 0 {
+		t.Errorf("fixedDeadlineArm called outside the known non-control-lock sites:\n  %s\n"+
+			"Any control-socket caller holding m.mu MUST arm via Manager.armControlIO so the "+
+			"#8526 stop bound covers it.", strings.Join(extraArm, "\n  "))
+	}
+	if len(missingArm) > 0 {
+		t.Errorf("expected fixedDeadlineArm caller(s) gone: %s — if one was renamed or removed, "+
+			"this allowlist is now describing a tree that does not exist",
+			strings.Join(missingArm, ", "))
 	}
 }

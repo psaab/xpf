@@ -14,6 +14,11 @@ import (
 // a session-socket round trip is invoked without a configured socket path.
 var errSessionSocketNotConfigured = errors.New("session socket not configured")
 
+// errHelperDeadlineNotArmed marks a fail-closed refusal when roundTrip is
+// called without a deadline-arming policy: every helper-socket round trip must
+// carry an explicit bounded deadline (#8526/#17312).
+var errHelperDeadlineNotArmed = errors.New("userspace helper round trip requires a deadline arm")
+
 // marshalControlRequest serializes a ControlRequest to JSON before dialing a
 // helper socket. It is a package var (never mutated in production) so unit
 // tests can deterministically exercise the unsent-encode path across all four
@@ -126,6 +131,15 @@ func roundTrip(
 			err:  &knownUnsentError{msg: msg, cause: cause},
 		}
 	}
+	if arm == nil {
+		return ControlResponse{}, rpcFailure{
+			kind: rpcFailUnsent,
+			err: &knownUnsentError{
+				msg:   errHelperDeadlineNotArmed.Error(),
+				cause: errHelperDeadlineNotArmed,
+			},
+		}
+	}
 
 	// Pre-flight serialize + size check (#2744) BEFORE dial so an encode
 	// failure or over-cap body never touches the socket and is classified
@@ -160,13 +174,12 @@ func roundTrip(
 	}
 	defer conn.Close()
 
-	// Arm the caller's deadline policy. Deferring release AFTER conn.Close
-	// guarantees release runs BEFORE conn.Close (#8526: cutInFlightControlIO
-	// never calls SetDeadline on a closed conn).
-	if arm != nil {
-		if release := arm(conn, len(body)); release != nil {
-			defer release()
-		}
+	// Arm the caller's deadline policy (guaranteed non-nil by the pre-dial
+	// guard above). Deferring release AFTER conn.Close guarantees release runs
+	// BEFORE conn.Close (#8526: cutInFlightControlIO never calls SetDeadline
+	// on a closed conn).
+	if release := arm(conn, len(body)); release != nil {
+		defer release()
 	}
 
 	// Reuse the pre-flight-serialized body; the Rust receiver frames on a

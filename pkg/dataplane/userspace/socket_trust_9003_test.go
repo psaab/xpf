@@ -403,13 +403,15 @@ func (e endlessReader) Read(p []byte) (int, error) {
 }
 
 // TestEveryHelperResponseDecodeIsBounded9003 is the census the issue asks for:
-// a decode-cap cell at EACH of the five sites, not one site plus an assumption
-// about the rest.
+// a decode-cap check at EACH of the two remaining helper/Kea decode sites
+// (helper_rpc.go:roundTrip, which serves all four userspace helper transports
+// since #17312, plus dhcpserver/lease_sync.go:keaControl), not one site plus an
+// assumption about the rest.
 //
-// It scans source rather than behaviour because four of the five sites need a
-// live helper to reach, and a guard that can only see the one reachable site
-// would report a clean board while the other four stayed unbounded — which is
-// how the originating report counted three of them and missed the fourth.
+// It scans source rather than behaviour because the Kea control socket needs a
+// live daemon to reach, and a guard that only saw one site would report a clean
+// board while the other stayed unbounded — which is how the originating #9003
+// report missed a site.
 func TestEveryHelperResponseDecodeIsBounded9003(t *testing.T) {
 	// #17312 consolidated all four helper-socket transports (control,
 	// session-sync, session-HA, ProbeStatus) onto helper_rpc.go:roundTrip.

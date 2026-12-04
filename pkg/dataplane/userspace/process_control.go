@@ -599,7 +599,6 @@ func (m *Manager) requestHAWatchdogSessionAtPathForGeneration(
 // requestHAWatchdogSessionLockedAtPath performs ONE session-socket HA round
 // trip. The caller MUST already hold m.sessionMu; it is not reentrant.
 func (m *Manager) requestHAWatchdogSessionLockedAtPath(groups []HAGroupStatus, sockPath string) error {
-	m.sessionSocketRequests.Add(1)
 	req := ControlRequest{
 		Type:           "update_ha_state",
 		SuppressStatus: true,
@@ -608,6 +607,7 @@ func (m *Manager) requestHAWatchdogSessionLockedAtPath(groups []HAGroupStatus, s
 	if m.sessionRequestHook != nil {
 		return m.sessionRequestHook(req, nil)
 	}
+	m.sessionSocketRequests.Add(1)
 	_, fail := roundTrip(
 		sockPath,
 		"session socket",
