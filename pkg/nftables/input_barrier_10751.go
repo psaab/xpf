@@ -162,7 +162,7 @@ func (in *netlinkInstaller) installEarlyInputBarrier(lifelines []string) error {
 	if p.err != nil {
 		return p.err
 	}
-	if err := in.commit(c, nil); err != nil {
+	if err := in.commit(c, EarlyInputBarrierTableName, nil); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", EarlyInputBarrierTableName, err)
 	}
 	return nil

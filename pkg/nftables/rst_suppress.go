@@ -60,7 +60,7 @@ func (in *netlinkInstaller) installRSTSuppression(v4Addrs []netip.Addr, v6Addrs 
 		return nil
 	}
 
-	if err := in.commit(c, nil); err != nil {
+	if err := in.commit(c, rstTableName, nil); err != nil {
 		return fmt.Errorf("nftables flush: %w", err)
 	}
 

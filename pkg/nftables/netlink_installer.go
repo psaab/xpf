@@ -675,7 +675,7 @@ func (in *netlinkInstaller) replaceTable(name string, priority nftables.ChainPri
 	if p.err != nil {
 		return 0, p.err
 	}
-	if err := in.commit(c, func() (bool, error) {
+	if err := in.commit(c, name, func() (bool, error) {
 		return in.tableMatchesPlan(name, p)
 	}); err != nil {
 		return 0, fmt.Errorf("nftables flush %s: %w", name, err)
@@ -696,7 +696,7 @@ func (in *netlinkInstaller) DeleteTable(name string) error {
 		return nil
 	}
 	c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: name})
-	if err := in.commit(c, nil); err != nil {
+	if err := in.commit(c, name, nil); err != nil {
 		return fmt.Errorf("nftables delete table %s: %w", name, err)
 	}
 	return nil

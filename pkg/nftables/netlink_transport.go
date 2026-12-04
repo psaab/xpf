@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
+	"syscall"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
@@ -24,11 +26,38 @@ import (
 const netlinkSocketBufferRequest = 2 << 20
 const netlinkSocketBufferEffective = 4 << 20
 
+func newNetlinkConn(sockOpt func(*netlink.Conn) error) (*nftables.Conn, error) {
+	return nftables.New(nftables.WithSockOptions(sockOpt))
+}
+
 func newBoundedNetlinkConn() (*nftables.Conn, error) {
-	return nftables.New(nftables.WithSockOptions(configureNetlinkSocket))
+	return newNetlinkConn(configureNetlinkSocket)
+}
+
+// newProbeNetlinkConn opens a netlink connection for small read-only probes
+// (such as ProbeNFTablesAvailable). It requests the 2 MiB socket buffers on a
+// best-effort basis without enforcing the 4 MiB batch-writer floor, so an
+// unprivileged namespace with stock net.core.rmem_max still reaches nf_tables.
+func newProbeNetlinkConn() (*nftables.Conn, error) {
+	return newNetlinkConn(configureProbeNetlinkSocket)
+}
+
+func configureProbeNetlinkSocket(conn *netlink.Conn) error {
+	_ = conn.SetReadBuffer(netlinkSocketBufferRequest)
+	_ = conn.SetWriteBuffer(netlinkSocketBufferRequest)
+	return nil
 }
 
 func configureNetlinkSocket(conn *netlink.Conn) error {
+	// google/nftables v0.3.0 does not close conn when a WithSockOptions
+	// callback returns an error, so close it on every error path to prevent
+	// leaking open AF_NETLINK file descriptors.
+	ok := false
+	defer func() {
+		if !ok {
+			_ = conn.Close()
+		}
+	}()
 	if err := conn.SetReadBuffer(netlinkSocketBufferRequest); err != nil {
 		return fmt.Errorf("set nftables netlink receive buffer: %w", err)
 	}
@@ -43,6 +72,7 @@ func configureNetlinkSocket(conn *netlink.Conn) error {
 		return fmt.Errorf("nftables netlink buffers are too small: receive=%d send=%d, require at least %d bytes",
 			readBuffer, writeBuffer, netlinkSocketBufferEffective)
 	}
+	ok = true
 	return nil
 }
 
@@ -67,27 +97,64 @@ func netlinkSocketBuffers(conn *netlink.Conn) (readBuffer, writeBuffer int, err 
 	return readBuffer, writeBuffer, nil
 }
 
+// hasDefiniteNetlinkRejection reports whether err (or any wrapped/joined
+// child) is a send-side failure or a kernel NLMSG_ERROR rejection.
+// mdlayher/netlink stores a raw syscall.Errno in OpError{Op:"receive"}.Err
+// for kernel NLMSG_ERROR replies, whereas socket-level recvmsg failures wrap
+// the errno in *os.SyscallError. ENOBUFS is excluded because a receive-buffer
+// overflow leaves commit outcome uncertain (#12128).
+func hasDefiniteNetlinkRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if opErr, ok := err.(*netlink.OpError); ok {
+		if opErr.Op == "send" || opErr.Op == "send-messages" {
+			return true
+		}
+		if opErr.Op == "receive" && opErr.Err != nil {
+			var sysErr *os.SyscallError
+			if !errors.As(opErr.Err, &sysErr) {
+				var errno syscall.Errno
+				if errors.As(opErr.Err, &errno) && errno != syscall.ENOBUFS {
+					return true
+				}
+			}
+		}
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if hasDefiniteNetlinkRejection(child) {
+				return true
+			}
+		}
+		return false
+	}
+	if unwrapped := errors.Unwrap(err); unwrapped != nil {
+		return hasDefiniteNetlinkRejection(unwrapped)
+	}
+	return false
+}
+
 // isUncertainAckError reports whether a netlink Flush error leaves commit
 // outcome uncertain: the kernel may have committed the atomic batch even
 // though its ACK could not be read cleanly (#12128). Definite kernel
-// rejections (NLMSG_ERROR errnos such as EINVAL/EPERM/EOPNOTSUPP), send-side
-// errors, and ErrGenerationChanged return false so callers do not run a
-// readback or mask a real rejection when a prior table happens to match.
+// rejections (NLMSG_ERROR errnos such as EINVAL/EPERM/EOPNOTSUPP/EAGAIN/
+// ETIMEDOUT), send-side errors, and ErrGenerationChanged return false so
+// callers do not run a readback or mask a real rejection when a prior table
+// happens to match.
 func isUncertainAckError(err error) bool {
 	if err == nil ||
 		errors.Is(err, ErrGenerationChanged) ||
 		errors.Is(err, unix.EPERM) ||
-		errors.Is(err, unix.EACCES) {
-		return false
-	}
-	var opErr *netlink.OpError
-	if errors.As(err, &opErr) && (opErr.Op == "send" || opErr.Op == "send-messages") {
+		errors.Is(err, unix.EACCES) ||
+		hasDefiniteNetlinkRejection(err) {
 		return false
 	}
 	if errors.Is(err, unix.ENOBUFS) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, unix.ETIMEDOUT) {
+		errors.Is(err, unix.ETIMEDOUT) ||
+		errors.Is(err, os.ErrDeadlineExceeded) {
 		return true
 	}
 	var netErr net.Error
@@ -96,8 +163,9 @@ func isUncertainAckError(err error) bool {
 	}
 	// A socket-level receive syscall error (e.g. recvmsg returning an errno)
 	// arrives wrapped in *os.SyscallError inside *netlink.OpError{Op:"receive"},
-	// whereas a kernel NLMSG_ERROR rejection places a raw unix.Errno there.
-	if opErr != nil && opErr.Op == "receive" {
+	// whereas a kernel NLMSG_ERROR rejection places a raw syscall.Errno there.
+	var opErr *netlink.OpError
+	if errors.As(err, &opErr) && opErr.Op == "receive" {
 		var sysErr *os.SyscallError
 		if errors.As(opErr.Err, &sysErr) {
 			return true
@@ -113,7 +181,7 @@ func isUncertainAckError(err error) bool {
 // the intended transaction; otherwise it preserves the Flush error (joining
 // any readback error). Non-uncertain Flush errors return immediately without
 // invoking verify.
-func (in *netlinkInstaller) commit(c *nftables.Conn, verify func() (bool, error)) error {
+func (in *netlinkInstaller) commit(c *nftables.Conn, table string, verify func() (bool, error)) error {
 	err := c.Flush()
 	if err == nil {
 		return nil
@@ -123,13 +191,13 @@ func (in *netlinkInstaller) commit(c *nftables.Conn, verify func() (bool, error)
 	}
 	installed, readbackErr := verify()
 	if readbackErr != nil {
-		return errors.Join(err, fmt.Errorf("nftables readback: %w", readbackErr))
+		return errors.Join(err, fmt.Errorf("nftables readback %s: %w", table, readbackErr))
 	}
 	if installed {
 		// #18746: recovery used to be silent, so a lost ACK left no trace.
 		// It is rare (a large replace with an overflowed ACK socket), and
 		// it fires once per affected install.
-		slog.Info("nftables flush ACK lost; kernel readback matches the plan", "flush_err", err)
+		slog.Info("nftables flush ACK lost; kernel readback matches the plan", "table", table, "flush_err", err)
 		return nil
 	}
 	return err
@@ -157,13 +225,9 @@ func findTable(c *nftables.Conn, family nftables.TableFamily, name string) (*nft
 	return nil, nil
 }
 
-// readNamedCounters opens a bounded netlink connection, finds tableName in
-// family, and reads its named counter objects. present=false means the table
-// is absent (including ENOENT between lookup and GetObjects).
-func readNamedCounters(family nftables.TableFamily, tableName string) ([]*nftables.CounterObj, bool, error) {
-	return readNamedCountersWith(newBoundedNetlinkConn, family, tableName)
-}
-
+// readNamedCountersWith opens a netlink connection via newConn, finds
+// tableName in family, and reads its named counter objects. present=false
+// means the table is absent (including ENOENT between lookup and GetObjects).
 func readNamedCountersWith(newConn func() (*nftables.Conn, error), family nftables.TableFamily, tableName string) ([]*nftables.CounterObj, bool, error) {
 	c, err := newConn()
 	if err != nil {
@@ -176,13 +240,25 @@ func readNamedCountersWith(newConn func() (*nftables.Conn, error), family nftabl
 	return readNamedCountersForTable(c, table)
 }
 
+// isNftObjectsNotExist reports whether an error from google/nftables's
+// GetObjects/GetNamedObjects/ResetObjects indicates ENOENT (table vanished
+// mid-read). google/nftables v0.3.0 formats receiveAckAware errors with %v
+// rather than %w, breaking errors.Is(err, unix.ENOENT), so match both the
+// wrapped errno and the formatted receive error string.
+func isNftObjectsNotExist(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, unix.ENOENT) || strings.Contains(err.Error(), unix.ENOENT.Error())
+}
+
 // readNamedCountersForTable reads the named CounterObj entries from an already
 // resolved table on c. present=false means the table vanished (ENOENT) before
 // the object dump ran.
 func readNamedCountersForTable(c *nftables.Conn, table *nftables.Table) ([]*nftables.CounterObj, bool, error) {
 	objs, err := c.GetObjects(table)
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
+		if isNftObjectsNotExist(err) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("nftables list objects %s: %w", table.Name, err)
@@ -201,6 +277,9 @@ func (in *netlinkInstaller) tableMatchesPlan(name string, plan *nlPlan) (bool, e
 }
 
 func (in *netlinkInstaller) tablesMatchPlans(name string, plans []*nlPlan) (bool, error) {
+	if len(plans) == 0 {
+		return false, errors.New("incomplete planned tables: empty plan set")
+	}
 	for _, plan := range plans {
 		if plan == nil || plan.table == nil {
 			return false, errors.New("incomplete planned table")
@@ -214,6 +293,9 @@ func (in *netlinkInstaller) tablesMatchPlans(name string, plans []*nlPlan) (bool
 }
 
 func (in *netlinkInstaller) tableMatchesPlanInFamily(family nftables.TableFamily, name string, plan *nlPlan) (bool, error) {
+	if plan == nil {
+		return false, errors.New("incomplete planned table")
+	}
 	c, err := in.newConn()
 	if err != nil {
 		return false, fmt.Errorf("nftables readback conn: %w", err)
@@ -575,7 +657,7 @@ func setElementLess(a, b nftables.SetElement) bool {
 
 func countersMatchPlan(c *nftables.Conn, table *nftables.Table, plan *nlPlan) (bool, error) {
 	objects, err := c.GetNamedObjects(table)
-	if errors.Is(err, unix.ENOENT) && len(plan.counters) == 0 {
+	if isNftObjectsNotExist(err) && len(plan.counters) == 0 {
 		return true, nil
 	}
 	if err != nil {

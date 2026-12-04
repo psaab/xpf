@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -21,64 +22,110 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TestSingleFlushSiteAndHelpersGuard_17321 pins the #17321 structural
-// invariants over every non-test Go file in pkg/nftables:
-//   - .Flush() appears in non-test code ONLY inside (*netlinkInstaller).commit
-//     in netlink_transport.go (exactly 1 site);
-//   - rstTableExists, tableExists, and tableExistsInFamily remain deleted in
-//     favor of findTable;
-//   - nftables.New / gnft.New appears in non-test code ONLY inside
-//     newBoundedNetlinkConn in netlink_transport.go (no raw unbounded conns).
-func TestSingleFlushSiteAndHelpersGuard_17321(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("glob pkg/nftables/*.go: %v", err)
-	}
+const googleNftablesImportPath17321 = "github.com/google/nftables"
+
+// checkNftablesSourceGuards17321 statically enforces the #17321 invariants
+// across every non-test Go source file in files (filename -> Go source):
+//   - dot-imports of github.com/google/nftables are forbidden;
+//   - any Flush selector (call, method expression, or method value) across ALL
+//     declarations (including package-level var initializers) appears ONLY
+//     inside netlink_transport.go:(*netlinkInstaller).commit;
+//   - any reference to <nftAlias>.New (call or function value) appears ONLY
+//     inside netlink_transport.go:newNetlinkConn;
+//   - raw <nftAlias>.Conn construction (&Conn{}, Conn{}, new(Conn)) is
+//     forbidden outside netlink_transport.go:newNetlinkConn;
+//   - banned duplicate helpers (rstTableExists, tableExists,
+//     tableExistsInFamily) must not exist as func or var declarations.
+func checkNftablesSourceGuards17321(files map[string]string) ([]string, error) {
 	fset := token.NewFileSet()
-	var flushSites []string
-	var newConnSites []string
-	bannedFuncs := map[string]bool{
+	bannedNames := map[string]bool{
 		"rstTableExists":      true,
 		"tableExists":         true,
 		"tableExistsInFamily": true,
 	}
+	var (
+		violations   []string
+		flushSites   []string
+		newConnSites []string
+		rawConnSites []string
+	)
 
-	for _, file := range files {
+	for file, src := range files {
 		if strings.HasSuffix(file, "_test.go") {
 			continue
 		}
-		parsed, err := parser.ParseFile(fset, file, nil, 0)
+		parsed, err := parser.ParseFile(fset, file, src, 0)
 		if err != nil {
-			t.Fatalf("parse %s: %v", file, err)
+			return nil, fmt.Errorf("parse %s: %w", file, err)
 		}
-		for _, decl := range parsed.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok {
+
+		// Resolve local aliases for github.com/google/nftables dynamically.
+		nftAliases := make(map[string]bool)
+		for _, imp := range parsed.Imports {
+			pathVal, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || pathVal != googleNftablesImportPath17321 {
 				continue
 			}
-			if bannedFuncs[fn.Name.Name] {
-				t.Errorf("%s: banned duplicate helper %s must not exist (use findTable)", file, fn.Name.Name)
+			if imp.Name == nil {
+				nftAliases["nftables"] = true
+				continue
 			}
-			recvName := ""
-			if fn.Recv != nil && len(fn.Recv.List) > 0 {
-				recvName = fmt.Sprintf("(%s).", exprTypeName17321(fn.Recv.List[0].Type))
+			switch imp.Name.Name {
+			case ".":
+				violations = append(violations, fmt.Sprintf("%s: dot-import of %q is forbidden", file, googleNftablesImportPath17321))
+			case "_":
+				// side-effect import has no identifier binding
+			default:
+				nftAliases[imp.Name.Name] = true
 			}
-			fnQual := file + ":" + recvName + fn.Name.Name
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
+		}
+
+		for _, decl := range parsed.Decls {
+			scope := file + ":<package-init>"
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if bannedNames[d.Name.Name] {
+					violations = append(violations, fmt.Sprintf("%s: banned duplicate helper func %s (use findTable)", file, d.Name.Name))
 				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok {
-					return true
+				recvName := ""
+				if d.Recv != nil && len(d.Recv.List) > 0 {
+					recvName = fmt.Sprintf("(%s).", exprTypeName17321(d.Recv.List[0].Type))
 				}
-				if sel.Sel.Name == "Flush" && len(call.Args) == 0 {
-					flushSites = append(flushSites, fnQual)
+				scope = file + ":" + recvName + d.Name.Name
+			case *ast.GenDecl:
+				if d.Tok == token.VAR {
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						for _, ident := range vs.Names {
+							if bannedNames[ident.Name] {
+								violations = append(violations, fmt.Sprintf("%s: banned duplicate helper var %s (use findTable)", file, ident.Name))
+							}
+						}
+					}
 				}
-				if sel.Sel.Name == "New" {
-					if ident, ok := sel.X.(*ast.Ident); ok && (ident.Name == "nftables" || ident.Name == "gnft") {
-						newConnSites = append(newConnSites, fnQual)
+			}
+
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.SelectorExpr:
+					if node.Sel.Name == "Flush" {
+						flushSites = append(flushSites, scope)
+					}
+					if ident, ok := node.X.(*ast.Ident); ok && nftAliases[ident.Name] && node.Sel.Name == "New" {
+						newConnSites = append(newConnSites, scope)
+					}
+				case *ast.CompositeLit:
+					if isNftConnTypeExpr17321(node.Type, nftAliases) {
+						rawConnSites = append(rawConnSites, scope)
+					}
+				case *ast.CallExpr:
+					if ident, ok := node.Fun.(*ast.Ident); ok && ident.Name == "new" && len(node.Args) == 1 {
+						if isNftConnTypeExpr17321(node.Args[0], nftAliases) {
+							rawConnSites = append(rawConnSites, scope)
+						}
 					}
 				}
 				return true
@@ -86,14 +133,29 @@ func TestSingleFlushSiteAndHelpersGuard_17321(t *testing.T) {
 		}
 	}
 
-	wantFlush := []string{"netlink_transport.go:(*netlinkInstaller).commit"}
-	if len(flushSites) != 1 || flushSites[0] != wantFlush[0] {
-		t.Fatalf("non-test .Flush() sites = %v, want %v", flushSites, wantFlush)
+	const wantFlush = "netlink_transport.go:(*netlinkInstaller).commit"
+	if len(flushSites) != 1 || flushSites[0] != wantFlush {
+		violations = append(violations, fmt.Sprintf("non-test .Flush references = %v, want [%s]", flushSites, wantFlush))
 	}
-	wantNew := []string{"netlink_transport.go:newBoundedNetlinkConn"}
-	if len(newConnSites) != 1 || newConnSites[0] != wantNew[0] {
-		t.Fatalf("non-test nftables.New() sites = %v, want %v", newConnSites, wantNew)
+	const wantNew = "netlink_transport.go:newNetlinkConn"
+	if len(newConnSites) != 1 || newConnSites[0] != wantNew {
+		violations = append(violations, fmt.Sprintf("non-test nftables.New references = %v, want [%s]", newConnSites, wantNew))
 	}
+	for _, site := range rawConnSites {
+		if site != wantNew {
+			violations = append(violations, fmt.Sprintf("raw nftables.Conn construction at %s", site))
+		}
+	}
+	return violations, nil
+}
+
+func isNftConnTypeExpr17321(e ast.Expr, nftAliases map[string]bool) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Conn" {
+		return false
+	}
+	ident, ok := sel.X.(*ast.Ident)
+	return ok && nftAliases[ident.Name]
 }
 
 func exprTypeName17321(e ast.Expr) string {
@@ -104,6 +166,103 @@ func exprTypeName17321(e ast.Expr) string {
 		return x.Name
 	default:
 		return fmt.Sprintf("%T", e)
+	}
+}
+
+func TestSingleFlushSiteAndHelpersGuard_17321(t *testing.T) {
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob pkg/nftables/*.go: %v", err)
+	}
+	files := make(map[string]string, len(paths))
+	for _, p := range paths {
+		if strings.HasSuffix(p, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		files[p] = string(raw)
+	}
+	violations, err := checkNftablesSourceGuards17321(files)
+	if err != nil {
+		t.Fatalf("guard parse error: %v", err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("pkg/nftables source guard violations:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
+// TestSingleFlushSiteGuardKillsMutants_17321 proves every bypass vector is
+// caught by checkNftablesSourceGuards17321 (aliased import, dot-import,
+// var-bound closure/function value, method expression, method value, raw
+// Conn construction, and banned func/var names).
+func TestSingleFlushSiteGuardKillsMutants_17321(t *testing.T) {
+	baseTransport := `package nftables
+import "github.com/google/nftables"
+type netlinkInstaller struct{}
+func newNetlinkConn() (*nftables.Conn, error) { return nftables.New() }
+func (in *netlinkInstaller) commit(c *nftables.Conn) error { return c.Flush() }
+`
+	if v, err := checkNftablesSourceGuards17321(map[string]string{"netlink_transport.go": baseTransport}); err != nil || len(v) != 0 {
+		t.Fatalf("baseline fixture unexpectedly failed guard: v=%v err=%v", v, err)
+	}
+
+	mutants := map[string]string{
+		"aliased_import_raw_new": `package nftables
+import mynft "github.com/google/nftables"
+func bad() { _, _ = mynft.New() }
+`,
+		"dot_import_forbidden": `package nftables
+import . "github.com/google/nftables"
+var _ *Conn
+`,
+		"var_bound_flush_closure": `package nftables
+import "github.com/google/nftables"
+var sneak = func(c *nftables.Conn) error { return c.Flush() }
+`,
+		"var_bound_new_func_value": `package nftables
+import mynft "github.com/google/nftables"
+var openFn = mynft.New
+`,
+		"method_expression_flush": `package nftables
+import "github.com/google/nftables"
+func bad(c *nftables.Conn) error { return (*nftables.Conn).Flush(c) }
+`,
+		"method_value_flush": `package nftables
+import "github.com/google/nftables"
+func bad(c *nftables.Conn) func() error { fn := c.Flush; return fn }
+`,
+		"raw_conn_composite_literal": `package nftables
+import mynft "github.com/google/nftables"
+func bad() *mynft.Conn { return &mynft.Conn{} }
+`,
+		"raw_conn_new_builtin": `package nftables
+import mynft "github.com/google/nftables"
+func bad() *mynft.Conn { return new(mynft.Conn) }
+`,
+		"banned_func_rstTableExists": `package nftables
+func rstTableExists() bool { return false }
+`,
+		"banned_var_tableExists": `package nftables
+var tableExists = func() bool { return false }
+`,
+	}
+
+	for name, mutantSrc := range mutants {
+		t.Run(name, func(t *testing.T) {
+			violations, err := checkNftablesSourceGuards17321(map[string]string{
+				"netlink_transport.go": baseTransport,
+				"mutant.go":            mutantSrc,
+			})
+			if err != nil {
+				t.Fatalf("mutant %s failed to parse: %v", name, err)
+			}
+			if len(violations) == 0 {
+				t.Fatalf("mutant %s escaped checkNftablesSourceGuards17321", name)
+			}
+		})
 	}
 }
 
@@ -135,7 +294,7 @@ func TestCommitBehavior_17321(t *testing.T) {
 			return nil, nil
 		})
 		verifyCalls := 0
-		if err := in.commit(c, func() (bool, error) {
+		if err := in.commit(c, HostInboundTableName, func() (bool, error) {
 			verifyCalls++
 			return true, nil
 		}); err != nil {
@@ -151,7 +310,7 @@ func TestCommitBehavior_17321(t *testing.T) {
 			return nil, unix.ENOBUFS
 		})
 		verifyCalls := 0
-		if err := in.commit(c, func() (bool, error) {
+		if err := in.commit(c, HostInboundTableName, func() (bool, error) {
 			verifyCalls++
 			return true, nil
 		}); err != nil {
@@ -167,7 +326,7 @@ func TestCommitBehavior_17321(t *testing.T) {
 			return nil, unix.ENOBUFS
 		})
 		verifyCalls := 0
-		err := in.commit(c, func() (bool, error) {
+		err := in.commit(c, HostInboundTableName, func() (bool, error) {
 			verifyCalls++
 			return false, nil
 		})
@@ -179,12 +338,24 @@ func TestCommitBehavior_17321(t *testing.T) {
 		}
 	})
 
+	t.Run("uncertain_ack_verify_true_with_non_nil_err_fails_closed", func(t *testing.T) {
+		c := newTestConnForFlush17321(t, func(req []netlink.Message) ([]netlink.Message, error) {
+			return nil, unix.ENOBUFS
+		})
+		err := in.commit(c, HostInboundTableName, func() (bool, error) {
+			return true, unix.EIO
+		})
+		if !errors.Is(err, unix.ENOBUFS) || !errors.Is(err, unix.EIO) {
+			t.Fatalf("commit error = %v, want joined ENOBUFS + EIO", err)
+		}
+	})
+
 	t.Run("uncertain_ack_enobufs_readback_err_preserves_gen_changed", func(t *testing.T) {
 		c := newTestConnForFlush17321(t, func(req []netlink.Message) ([]netlink.Message, error) {
 			return nil, unix.ENOBUFS
 		})
 		genErr := &GenerationChangedError{CommitsObserved: 2, Before: 5, After: 7}
-		err := in.commit(c, func() (bool, error) {
+		err := in.commit(c, HostInboundTableName, func() (bool, error) {
 			return false, genErr
 		})
 		if !errors.Is(err, unix.ENOBUFS) {
@@ -203,19 +374,22 @@ func TestCommitBehavior_17321(t *testing.T) {
 		c := newTestConnForFlush17321(t, func(req []netlink.Message) ([]netlink.Message, error) {
 			return nil, unix.ENOBUFS
 		})
-		err := in.commit(c, nil)
+		err := in.commit(c, HostInboundTableName, nil)
 		if !errors.Is(err, unix.ENOBUFS) {
 			t.Fatalf("commit error = %v, want errors.Is ENOBUFS", err)
 		}
 	})
 
 	t.Run("non_uncertain_kernel_rejections_skip_verify", func(t *testing.T) {
-		for _, errno := range []unix.Errno{unix.EINVAL, unix.EPERM, unix.EOPNOTSUPP, unix.EAFNOSUPPORT} {
+		for _, errno := range []unix.Errno{
+			unix.EINVAL, unix.EPERM, unix.EACCES, unix.EOPNOTSUPP, unix.EAFNOSUPPORT,
+			unix.EAGAIN, unix.ETIMEDOUT,
+		} {
 			c := newTestConnForFlush17321(t, func(req []netlink.Message) ([]netlink.Message, error) {
 				return nlErrReply17321(errno, req)
 			})
 			verifyCalls := 0
-			err := in.commit(c, func() (bool, error) {
+			err := in.commit(c, HostInboundTableName, func() (bool, error) {
 				verifyCalls++
 				return true, nil
 			})
@@ -234,7 +408,7 @@ func TestCommitBehavior_17321(t *testing.T) {
 			return nil, genErr
 		})
 		verifyCalls := 0
-		err := in.commit(c, func() (bool, error) {
+		err := in.commit(c, HostInboundTableName, func() (bool, error) {
 			verifyCalls++
 			return true, nil
 		})
@@ -255,21 +429,47 @@ func TestCommitBehavior_17321(t *testing.T) {
 			{"nil", nil, false},
 			{"recvmsg_enobufs", &netlink.OpError{Op: "receive", Err: os.NewSyscallError("recvmsg", unix.ENOBUFS)}, true},
 			{"raw_enobufs", unix.ENOBUFS, true},
+			{"nlmsg_enobufs", &netlink.OpError{Op: "receive", Err: unix.ENOBUFS}, true},
 			{"io_eof", io.EOF, true},
 			{"unexpected_eof", io.ErrUnexpectedEOF, true},
-			{"etimedout", unix.ETIMEDOUT, true},
+			{"etimedout_syscall", &netlink.OpError{Op: "receive", Err: os.NewSyscallError("recvmsg", unix.ETIMEDOUT)}, true},
+			{"deadline_exceeded", os.ErrDeadlineExceeded, true},
 			{"recvmsg_syscall_err", &netlink.OpError{Op: "receive", Err: os.NewSyscallError("recvmsg", unix.ECONNRESET)}, true},
 			{"send_emsgsize", &netlink.OpError{Op: "send-messages", Err: os.NewSyscallError("sendmsg", unix.EMSGSIZE)}, false},
 			{"send_enobufs", &netlink.OpError{Op: "send", Err: os.NewSyscallError("sendmsg", unix.ENOBUFS)}, false},
 			{"nlmsg_einval", &netlink.OpError{Op: "receive", Err: unix.EINVAL}, false},
 			{"nlmsg_eperm", &netlink.OpError{Op: "receive", Err: unix.EPERM}, false},
+			{"nlmsg_eacces", &netlink.OpError{Op: "receive", Err: unix.EACCES}, false},
 			{"nlmsg_eopnotsupp", &netlink.OpError{Op: "receive", Err: unix.EOPNOTSUPP}, false},
+			{"nlmsg_eagain_not_timeout", &netlink.OpError{Op: "receive", Err: unix.EAGAIN}, false},
+			{"nlmsg_etimedout_not_uncertain", &netlink.OpError{Op: "receive", Err: unix.ETIMEDOUT}, false},
+			{"joined_nlmsg_einval_and_eof", errors.Join(&netlink.OpError{Op: "receive", Err: unix.EINVAL}, io.EOF), false},
 			{"gen_changed", &GenerationChangedError{CommitsObserved: 1, Before: 1, After: 2}, false},
 		}
 		for _, tc := range cases {
 			if got := isUncertainAckError(tc.err); got != tc.want {
 				t.Errorf("isUncertainAckError(%s) = %v, want %v", tc.name, got, tc.want)
 			}
+		}
+	})
+
+	t.Run("tablesMatchPlans_and_tableMatchesPlanInFamily_nil_empty_fail_closed", func(t *testing.T) {
+		if ok, err := in.tablesMatchPlans(IpsecDivertTableName, nil); err == nil || ok {
+			t.Fatalf("tablesMatchPlans(nil) = (%v, %v), want (false, err)", ok, err)
+		}
+		if ok, err := in.tablesMatchPlans(IpsecDivertTableName, []*nlPlan{nil}); err == nil || ok {
+			t.Fatalf("tablesMatchPlans([nil]) = (%v, %v), want (false, err)", ok, err)
+		}
+		if ok, err := in.tableMatchesPlanInFamily(gnft.TableFamilyINet, HostInboundTableName, nil); err == nil || ok {
+			t.Fatalf("tableMatchesPlanInFamily(nil) = (%v, %v), want (false, err)", ok, err)
+		}
+	})
+
+	t.Run("probe_conn_socket_options_best_effort", func(t *testing.T) {
+		nlc := nltest.Dial(func(req []netlink.Message) ([]netlink.Message, error) { return nil, nil })
+		defer nlc.Close()
+		if err := configureProbeNetlinkSocket(nlc); err != nil {
+			t.Fatalf("configureProbeNetlinkSocket failed on test conn without strict buffer floor: %v", err)
 		}
 	})
 }
@@ -376,16 +576,20 @@ type fakeNftTableState17321 struct {
 // fakeNftBackend17321 is an in-memory nf_tables netlink simulator for hermetic
 // uncertain-ACK readback and counter-reader unit tests. It stores batches as
 // wire netlink messages and replays them for GETTABLE/GETCHAIN/GETRULE/GETSET/
-// GETSETELEM/GETOBJ queries (including raw rule expression dumps).
+// GETSETELEM/GETOBJ/GETOBJ_RESET queries (including raw rule expression dumps).
 type fakeNftBackend17321 struct {
-	tables               map[fakeNftTableKey17321]*fakeNftTableState17321
-	nextHandle           uint64
-	nextFlushErr         error
-	commitBeforeFlushErr bool
-	flushCount           int
-	getTableCount        int
-	getRuleCount         int
-	bridgeErr            error
+	tables                 map[fakeNftTableKey17321]*fakeNftTableState17321
+	nextHandle             uint64
+	nextFlushErr           error
+	commitBeforeFlushErr   bool
+	skipBridgeOnCommit     bool
+	nextPostFlushReadErr   error
+	activePostFlushReadErr error
+	postFlushActive        bool
+	postFlushGetRuleCount  int
+	flushCount             int
+	resetObjCount          int
+	nextResetObjErr        error
 }
 
 func newFakeNftBackend17321() *fakeNftBackend17321 {
@@ -400,12 +604,18 @@ func (b *fakeNftBackend17321) dial(req []netlink.Message) ([]netlink.Message, er
 	}
 	if req[0].Header.Type == netlink.HeaderType(unix.NFNL_MSG_BATCH_BEGIN) {
 		b.flushCount++
+		b.postFlushGetRuleCount = 0
+		b.postFlushActive = true
+		b.activePostFlushReadErr = b.nextPostFlushReadErr
+		b.nextPostFlushReadErr = nil
 		err := b.nextFlushErr
 		commit := err == nil || b.commitBeforeFlushErr
+		skipBridge := b.skipBridgeOnCommit
 		b.nextFlushErr = nil
 		b.commitBeforeFlushErr = false
+		b.skipBridgeOnCommit = false
 		if commit {
-			if applyErr := b.applyBatch(req); applyErr != nil {
+			if applyErr := b.applyBatch(req, skipBridge); applyErr != nil {
 				return nil, applyErr
 			}
 		}
@@ -425,17 +635,18 @@ func (b *fakeNftBackend17321) dial(req []netlink.Message) ([]netlink.Message, er
 	if len(m.Data) >= 1 {
 		fam = m.Data[0]
 	}
-	if fam == byte(gnft.TableFamilyBridge) && b.bridgeErr != nil {
-		var errno unix.Errno
-		if errors.As(b.bridgeErr, &errno) {
-			return nlErrReply17321(errno, req)
-		}
-		return nil, b.bridgeErr
-	}
 
 	switch msgType {
 	case unix.NFT_MSG_GETTABLE:
-		b.getTableCount++
+		if b.postFlushActive && b.activePostFlushReadErr != nil {
+			err := b.activePostFlushReadErr
+			b.activePostFlushReadErr = nil
+			var errno unix.Errno
+			if errors.As(err, &errno) {
+				return nlErrReply17321(errno, req)
+			}
+			return nil, err
+		}
 		var out []netlink.Message
 		for key, tbl := range b.tables {
 			if fam == 0 || key.family == fam {
@@ -465,7 +676,18 @@ func (b *fakeNftBackend17321) dial(req []netlink.Message) ([]netlink.Message, er
 		}
 		return out, nil
 	case unix.NFT_MSG_GETRULE:
-		b.getRuleCount++
+		if b.postFlushActive {
+			b.postFlushGetRuleCount++
+			if b.activePostFlushReadErr != nil {
+				err := b.activePostFlushReadErr
+				b.activePostFlushReadErr = nil
+				var errno unix.Errno
+				if errors.As(err, &errno) {
+					return nlErrReply17321(errno, req)
+				}
+				return nil, err
+			}
+		}
 		tblName := decodeStringAttr17321(m.Data, unix.NFTA_RULE_TABLE)
 		chainName := decodeStringAttr17321(m.Data, unix.NFTA_RULE_CHAIN)
 		tbl, ok := b.tables[fakeNftTableKey17321{family: fam, name: tblName}]
@@ -511,12 +733,33 @@ func (b *fakeNftBackend17321) dial(req []netlink.Message) ([]netlink.Message, er
 			out = append(out, stampSeqPID17321(obj, m))
 		}
 		return out, nil
+	case unix.NFT_MSG_GETOBJ_RESET:
+		b.resetObjCount++
+		if b.nextResetObjErr != nil {
+			err := b.nextResetObjErr
+			b.nextResetObjErr = nil
+			var errno unix.Errno
+			if errors.As(err, &errno) {
+				return nlErrReply17321(errno, req)
+			}
+			return nil, err
+		}
+		tblName := decodeStringAttr17321(m.Data, unix.NFTA_OBJ_TABLE)
+		tbl, ok := b.tables[fakeNftTableKey17321{family: fam, name: tblName}]
+		if !ok {
+			return nlErrReply17321(unix.ENOENT, req)
+		}
+		var out []netlink.Message
+		for _, obj := range tbl.objects {
+			out = append(out, stampSeqPID17321(obj, m))
+		}
+		return out, nil
 	default:
 		return nil, nil
 	}
 }
 
-func (b *fakeNftBackend17321) applyBatch(req []netlink.Message) error {
+func (b *fakeNftBackend17321) applyBatch(req []netlink.Message, skipBridge bool) error {
 	for _, m := range req {
 		if m.Header.Type == netlink.HeaderType(unix.NFNL_MSG_BATCH_BEGIN) ||
 			m.Header.Type == netlink.HeaderType(unix.NFNL_MSG_BATCH_END) {
@@ -526,6 +769,9 @@ func (b *fakeNftBackend17321) applyBatch(req []netlink.Message) error {
 			continue
 		}
 		fam := m.Data[0]
+		if skipBridge && fam == byte(gnft.TableFamilyBridge) {
+			continue
+		}
 		msgType := uint16(m.Header.Type) & 0xff
 		switch msgType {
 		case unix.NFT_MSG_DELTABLE:
@@ -624,6 +870,8 @@ func decodeStringAttr17321(data []byte, attrType uint16) string {
 	return ""
 }
 
+const nlaTypeMask17321 uint16 = 0x3fff
+
 func normalizeFakeSetMsg17321(m netlink.Message, tbl *fakeNftTableState17321) (netlink.Message, string, uint32, error) {
 	attrs, err := netlink.UnmarshalAttributes(m.Data[4:])
 	if err != nil {
@@ -632,7 +880,7 @@ func normalizeFakeSetMsg17321(m netlink.Message, tbl *fakeNftTableState17321) (n
 	var setID uint32
 	var setName string
 	for _, a := range attrs {
-		switch a.Type {
+		switch a.Type & nlaTypeMask17321 {
 		case unix.NFTA_SET_ID:
 			if len(a.Data) == 4 {
 				setID = binary.BigEndian.Uint32(a.Data)
@@ -645,13 +893,13 @@ func normalizeFakeSetMsg17321(m netlink.Message, tbl *fakeNftTableState17321) (n
 		tbl.nextSetID++
 		setName = fmt.Sprintf("__set%d", tbl.nextSetID)
 		for i := range attrs {
-			if attrs[i].Type == unix.NFTA_SET_NAME {
+			if attrs[i].Type&nlaTypeMask17321 == unix.NFTA_SET_NAME {
 				attrs[i].Data = []byte(setName + "\x00")
 			}
 		}
 	}
 	for i := range attrs {
-		if attrs[i].Type == unix.NFTA_SET_DESC {
+		if attrs[i].Type&nlaTypeMask17321 == unix.NFTA_SET_DESC {
 			attrs[i].Type |= unix.NLA_F_NESTED
 		}
 	}
@@ -664,8 +912,6 @@ func normalizeFakeSetMsg17321(m netlink.Message, tbl *fakeNftTableState17321) (n
 	return out, setName, setID, nil
 }
 
-const nlaTypeMask17321 uint16 = 0x3fff
-
 func normalizeFakeSetElemMsg17321(m netlink.Message, tbl *fakeNftTableState17321) (netlink.Message, string, error) {
 	attrs, err := netlink.UnmarshalAttributes(m.Data[4:])
 	if err != nil {
@@ -674,7 +920,7 @@ func normalizeFakeSetElemMsg17321(m netlink.Message, tbl *fakeNftTableState17321
 	var setName string
 	var setID uint32
 	for _, a := range attrs {
-		switch a.Type {
+		switch a.Type & nlaTypeMask17321 {
 		case unix.NFTA_SET_ELEM_LIST_SET:
 			setName = strings.TrimRight(string(a.Data), "\x00")
 		case unix.NFTA_SET_ELEM_LIST_SET_ID:
@@ -687,7 +933,7 @@ func normalizeFakeSetElemMsg17321(m netlink.Message, tbl *fakeNftTableState17321
 		setName = resolved
 		replaced := false
 		for i := range attrs {
-			if attrs[i].Type == unix.NFTA_SET_ELEM_LIST_SET {
+			if attrs[i].Type&nlaTypeMask17321 == unix.NFTA_SET_ELEM_LIST_SET {
 				attrs[i].Data = []byte(setName + "\x00")
 				replaced = true
 			}
@@ -844,8 +1090,8 @@ func TestUncertainAckHostInbound_17321(t *testing.T) {
 	if err := in.InstallHostInbound(specOld); err != nil {
 		t.Fatalf("install initial host-inbound: %v", err)
 	}
-	if backend.getRuleCount != 0 {
-		t.Fatalf("success path issued %d GetRule readbacks, want 0", backend.getRuleCount)
+	if backend.postFlushGetRuleCount != 0 {
+		t.Fatalf("success path issued %d post-flush GetRule readbacks, want 0", backend.postFlushGetRuleCount)
 	}
 
 	// Uncertain ACK after kernel committed the new plan -> recovers cleanly.
@@ -857,8 +1103,17 @@ func TestUncertainAckHostInbound_17321(t *testing.T) {
 	if err := in.InstallHostInbound(specNew); err != nil {
 		t.Fatalf("host-inbound uncertain-ACK recovery failed: %v", err)
 	}
-	if backend.getRuleCount == 0 {
-		t.Fatal("host-inbound uncertain-ACK recovery did not invoke readback")
+	if backend.postFlushGetRuleCount == 0 {
+		t.Fatal("host-inbound uncertain-ACK recovery did not invoke post-flush readback")
+	}
+
+	// Uncertain ACK + committed + readback error -> fails closed preserving BOTH ENOBUFS and readback errno.
+	backend.nextFlushErr = unix.ENOBUFS
+	backend.commitBeforeFlushErr = true
+	backend.nextPostFlushReadErr = unix.EIO
+	err := in.InstallHostInbound(specNew)
+	if !errors.Is(err, unix.ENOBUFS) || !errors.Is(err, unix.EIO) {
+		t.Fatalf("host-inbound verify-error err = %v, want joined ENOBUFS + EIO", err)
 	}
 
 	// Uncertain ACK when kernel did NOT commit -> fails closed preserving ENOBUFS.
@@ -871,15 +1126,14 @@ func TestUncertainAckHostInbound_17321(t *testing.T) {
 		t.Fatalf("uncommitted host-inbound uncertain-ACK err = %v, want ENOBUFS", err)
 	}
 
-	// Definite kernel rejection -> skips readback and preserves EINVAL.
-	rulesBefore := backend.getRuleCount
+	// Definite kernel rejection on already-installed specNew -> skips readback and preserves EINVAL.
 	backend.nextFlushErr = unix.EINVAL
 	backend.commitBeforeFlushErr = false
 	if err := in.InstallHostInbound(specNew); !errors.Is(err, unix.EINVAL) {
 		t.Fatalf("host-inbound EINVAL err = %v, want EINVAL", err)
 	}
-	if backend.getRuleCount != rulesBefore {
-		t.Fatalf("definite rejection triggered readback (%d -> %d)", rulesBefore, backend.getRuleCount)
+	if backend.postFlushGetRuleCount != 0 {
+		t.Fatalf("definite rejection triggered %d post-flush readbacks, want 0", backend.postFlushGetRuleCount)
 	}
 }
 
@@ -900,6 +1154,9 @@ func TestUncertainAckIpsecDivert_17321(t *testing.T) {
 		if err := in.InstallIpsecDivert(spec1); err != nil {
 			t.Fatalf("initial ipsec divert install: %v", err)
 		}
+		if backend.postFlushGetRuleCount != 0 {
+			t.Fatalf("success path issued %d post-flush GetRule readbacks, want 0", backend.postFlushGetRuleCount)
+		}
 
 		// Uncertain ACK with commit landed -> verifies BOTH inet & bridge plans (including metadata UserData).
 		spec2 := spec1
@@ -907,28 +1164,53 @@ func TestUncertainAckIpsecDivert_17321(t *testing.T) {
 		spec2.InstallSequence = 2
 		backend.nextFlushErr = unix.ENOBUFS
 		backend.commitBeforeFlushErr = true
-		rulesBefore := backend.getRuleCount
 		if err := in.InstallIpsecDivert(spec2); err != nil {
 			t.Fatalf("ipsec divert two-family uncertain-ACK recovery failed: %v", err)
 		}
-		if backend.getRuleCount <= rulesBefore {
-			t.Fatal("ipsec divert uncertain-ACK recovery did not invoke readback")
+		if backend.postFlushGetRuleCount == 0 {
+			t.Fatal("ipsec divert uncertain-ACK recovery did not invoke post-flush readback")
 		}
 
-		// Uncertain ACK with batch NOT committed (stale spec2 still installed) -> fails closed.
-		spec3 := spec2
-		spec3.InstallSequence = 3
+		// Uncertain ACK + committed + readback error -> fails closed preserving BOTH ENOBUFS and EIO.
+		spec2Retry := spec2
+		spec2Retry.InstallSequence = 3
+		backend.nextFlushErr = unix.ENOBUFS
+		backend.commitBeforeFlushErr = true
+		backend.nextPostFlushReadErr = unix.EIO
+		if err := in.InstallIpsecDivert(spec2Retry); !errors.Is(err, unix.ENOBUFS) || !errors.Is(err, unix.EIO) {
+			t.Fatalf("two-family divert verify-error err = %v, want joined ENOBUFS + EIO", err)
+		}
+
+		// UserData-only mismatch: SAME InstallSequence (so metadata chain name matches!)
+		// and SAME rules/exprs, ONLY RunID in rule.UserData differs -> fails closed
+		// directly exercising the ruleUserData comparison in tableMatchesPlanInFamily.
+		spec3WrongRun := spec2Retry
+		spec3WrongRun.RunID = "run-17321-other"
 		backend.nextFlushErr = unix.ENOBUFS
 		backend.commitBeforeFlushErr = false
-		if err := in.InstallIpsecDivert(spec3); !errors.Is(err, unix.ENOBUFS) {
-			t.Fatalf("uncommitted ipsec divert err = %v, want ENOBUFS", err)
+		if err := in.InstallIpsecDivert(spec3WrongRun); !errors.Is(err, unix.ENOBUFS) || !strings.Contains(err.Error(), "userdata differs from plan") {
+			t.Fatalf("UserData-only mismatch err = %v, want ENOBUFS + userdata differs from plan", err)
 		}
 
-		// Definite rejection -> skips readback and preserves EINVAL.
+		// Definite rejection on already-installed spec2Retry -> skips post-flush readback and preserves EINVAL.
 		backend.nextFlushErr = unix.EINVAL
 		backend.commitBeforeFlushErr = false
-		if err := in.InstallIpsecDivert(spec3); !errors.Is(err, unix.EINVAL) {
+		if err := in.InstallIpsecDivert(spec2Retry); !errors.Is(err, unix.EINVAL) {
 			t.Fatalf("rejected ipsec divert err = %v, want EINVAL", err)
+		}
+		if backend.postFlushGetRuleCount != 0 {
+			t.Fatalf("definite rejection triggered %d post-flush readbacks, want 0", backend.postFlushGetRuleCount)
+		}
+
+		// Two-family bridge-mismatch cell: inet receives spec4 while bridge stays stale -> fails closed
+		// (kills mutating tablesMatchPlans to check only plans[0]).
+		spec4 := spec2Retry
+		spec4.InstallSequence = 4
+		backend.nextFlushErr = unix.ENOBUFS
+		backend.commitBeforeFlushErr = true
+		backend.skipBridgeOnCommit = true
+		if err := in.InstallIpsecDivert(spec4); !errors.Is(err, unix.ENOBUFS) {
+			t.Fatalf("two-family bridge-mismatch err = %v, want ENOBUFS", err)
 		}
 	})
 
@@ -942,17 +1224,53 @@ func TestUncertainAckIpsecDivert_17321(t *testing.T) {
 			InstallSequence: 1,
 			LabelSchema:     IpsecDivertLabelSchema9506,
 		}
+		// Success path -> zero post-flush readbacks.
+		if err := in.installIpsecDivertFamily(gnft.TableFamilyINet, spec.InetForward, spec.InetInput, spec); err != nil {
+			t.Fatalf("initial single-family ipsec divert install: %v", err)
+		}
+		if backend.postFlushGetRuleCount != 0 {
+			t.Fatalf("success path issued %d post-flush readbacks, want 0", backend.postFlushGetRuleCount)
+		}
+
+		// Uncertain ACK + committed -> recovers cleanly.
+		spec2 := spec
+		spec2.InstallSequence = 2
 		backend.nextFlushErr = unix.ENOBUFS
 		backend.commitBeforeFlushErr = true
-		if err := in.installIpsecDivertFamily(gnft.TableFamilyINet, spec.InetForward, spec.InetInput, spec); err != nil {
+		if err := in.installIpsecDivertFamily(gnft.TableFamilyINet, spec2.InetForward, spec2.InetInput, spec2); err != nil {
 			t.Fatalf("single-family ipsec divert uncertain-ACK recovery failed: %v", err)
 		}
-		specNext := spec
-		specNext.InstallSequence = 2
+		if backend.postFlushGetRuleCount == 0 {
+			t.Fatal("single-family uncertain-ACK recovery did not invoke post-flush readback")
+		}
+
+		// Uncertain ACK + committed + readback error -> fails closed preserving BOTH ENOBUFS and EIO.
+		spec3 := spec2
+		spec3.InstallSequence = 3
+		backend.nextFlushErr = unix.ENOBUFS
+		backend.commitBeforeFlushErr = true
+		backend.nextPostFlushReadErr = unix.EIO
+		if err := in.installIpsecDivertFamily(gnft.TableFamilyINet, spec3.InetForward, spec3.InetInput, spec3); !errors.Is(err, unix.ENOBUFS) || !errors.Is(err, unix.EIO) {
+			t.Fatalf("single-family verify-error err = %v, want joined ENOBUFS + EIO", err)
+		}
+
+		// Uncommitted uncertain ACK -> fails closed preserving ENOBUFS.
+		spec4 := spec3
+		spec4.InstallSequence = 4
 		backend.nextFlushErr = unix.ENOBUFS
 		backend.commitBeforeFlushErr = false
-		if err := in.installIpsecDivertFamily(gnft.TableFamilyINet, specNext.InetForward, specNext.InetInput, specNext); !errors.Is(err, unix.ENOBUFS) {
+		if err := in.installIpsecDivertFamily(gnft.TableFamilyINet, spec4.InetForward, spec4.InetInput, spec4); !errors.Is(err, unix.ENOBUFS) {
 			t.Fatalf("uncommitted single-family ipsec divert err = %v, want ENOBUFS", err)
+		}
+
+		// Definite rejection on already-installed spec3 -> 0 post-flush readbacks.
+		backend.nextFlushErr = unix.EINVAL
+		backend.commitBeforeFlushErr = false
+		if err := in.installIpsecDivertFamily(gnft.TableFamilyINet, spec3.InetForward, spec3.InetInput, spec3); !errors.Is(err, unix.EINVAL) {
+			t.Fatalf("rejected single-family ipsec divert err = %v, want EINVAL", err)
+		}
+		if backend.postFlushGetRuleCount != 0 {
+			t.Fatalf("definite rejection triggered %d post-flush readbacks, want 0", backend.postFlushGetRuleCount)
 		}
 	})
 
@@ -968,20 +1286,56 @@ func TestUncertainAckIpsecDivert_17321(t *testing.T) {
 			CandidateIfindices:   []uint32{11, 22},
 			LifelineNetdevs:      []string{"fxp0", "fab0"},
 		})
+		// Success path -> 0 post-flush readbacks.
+		if err := in.installIpsecQuarantineTableAtomic(spec, IpsecQuarantineTableName, IpsecQuarantinePriority); err != nil {
+			t.Fatalf("initial quarantine install: %v", err)
+		}
+		if backend.postFlushGetRuleCount != 0 {
+			t.Fatalf("success path issued %d post-flush readbacks, want 0", backend.postFlushGetRuleCount)
+		}
+
+		// Uncertain ACK + committed -> recovers cleanly.
+		spec2 := spec
+		spec2.QuarantineGeneration = 5
+		spec2.InstallSequence = 2
 		backend.nextFlushErr = unix.ENOBUFS
 		backend.commitBeforeFlushErr = true
-		if err := in.installIpsecQuarantineTableAtomic(spec, IpsecQuarantineTableName, IpsecQuarantinePriority); err != nil {
+		if err := in.installIpsecQuarantineTableAtomic(spec2, IpsecQuarantineTableName, IpsecQuarantinePriority); err != nil {
 			t.Fatalf("ipsec quarantine uncertain-ACK recovery failed: %v", err)
+		}
+		if backend.postFlushGetRuleCount == 0 {
+			t.Fatal("quarantine uncertain-ACK recovery did not invoke post-flush readback")
+		}
+
+		// Uncertain ACK + committed + readback error -> fails closed preserving BOTH ENOBUFS and EIO.
+		spec3 := spec2
+		spec3.QuarantineGeneration = 6
+		spec3.InstallSequence = 3
+		backend.nextFlushErr = unix.ENOBUFS
+		backend.commitBeforeFlushErr = true
+		backend.nextPostFlushReadErr = unix.EIO
+		if err := in.installIpsecQuarantineTableAtomic(spec3, IpsecQuarantineTableName, IpsecQuarantinePriority); !errors.Is(err, unix.ENOBUFS) || !errors.Is(err, unix.EIO) {
+			t.Fatalf("quarantine verify-error err = %v, want joined ENOBUFS + EIO", err)
 		}
 
 		// Stale generation must not falsely match a newer uncommitted quarantine spec.
-		specNext := spec
-		specNext.QuarantineGeneration = 5
-		specNext.InstallSequence = 2
+		specNext := spec3
+		specNext.QuarantineGeneration = 7
+		specNext.InstallSequence = 4
 		backend.nextFlushErr = unix.ENOBUFS
 		backend.commitBeforeFlushErr = false
 		if err := in.installIpsecQuarantineTableAtomic(specNext, IpsecQuarantineTableName, IpsecQuarantinePriority); !errors.Is(err, unix.ENOBUFS) {
 			t.Fatalf("uncommitted ipsec quarantine err = %v, want ENOBUFS", err)
+		}
+
+		// Definite rejection on already-installed spec3 -> 0 post-flush readbacks.
+		backend.nextFlushErr = unix.EINVAL
+		backend.commitBeforeFlushErr = false
+		if err := in.installIpsecQuarantineTableAtomic(spec3, IpsecQuarantineTableName, IpsecQuarantinePriority); !errors.Is(err, unix.EINVAL) {
+			t.Fatalf("rejected ipsec quarantine err = %v, want EINVAL", err)
+		}
+		if backend.postFlushGetRuleCount != 0 {
+			t.Fatalf("definite rejection triggered %d post-flush readbacks, want 0", backend.postFlushGetRuleCount)
 		}
 	})
 }
@@ -1066,6 +1420,65 @@ func TestReadNamedCountersAndReaders_17321(t *testing.T) {
 		}
 		if _, _, err := readTransitFenceCounterWith(errDial); !errors.Is(err, unix.EPERM) {
 			t.Fatalf("readTransitFenceCounterWith(EPERM) err = %v, want EPERM", err)
+		}
+	})
+
+	t.Run("getobj_mid_read_enoent_and_eperm", func(t *testing.T) {
+		tbl := &gnft.Table{Family: gnft.TableFamilyINet, Name: HostInboundTableName}
+		cENOENT, err := gnft.New(gnft.WithTestDial(func(req []netlink.Message) ([]netlink.Message, error) {
+			return nlErrReply17321(unix.ENOENT, req)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, present, err := readNamedCountersForTable(cENOENT, tbl); err != nil || present || len(got) != 0 {
+			t.Fatalf("readNamedCountersForTable(ENOENT) = (%v, %v, %v), want (nil, false, nil)", got, present, err)
+		}
+
+		cEPERM, err := gnft.New(gnft.WithTestDial(func(req []netlink.Message) ([]netlink.Message, error) {
+			return nlErrReply17321(unix.EPERM, req)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, present, err := readNamedCountersForTable(cEPERM, tbl); err == nil || !strings.Contains(err.Error(), unix.EPERM.Error()) || present || len(got) != 0 {
+			t.Fatalf("readNamedCountersForTable(EPERM) = (%v, %v, %v), want (nil, false, EPERM error)", got, present, err)
+		}
+	})
+
+	t.Run("reset_lo0_counters_with", func(t *testing.T) {
+		backend := newFakeNftBackend17321()
+		in := backend.installer()
+
+		// Absent table -> clean no-op without calling ResetObjects.
+		if err := resetLo0CountersWith(in.newConn); err != nil {
+			t.Fatalf("resetLo0CountersWith(absent) = %v, want nil", err)
+		}
+		if backend.resetObjCount != 0 {
+			t.Fatalf("resetObjCount = %d on absent table, want 0", backend.resetObjCount)
+		}
+
+		// Present table -> invokes ResetObjects.
+		if _, err := in.InstallLo0(Lo0FilterSpec{}); err != nil {
+			t.Fatalf("install lo0 table: %v", err)
+		}
+		if err := resetLo0CountersWith(in.newConn); err != nil {
+			t.Fatalf("resetLo0CountersWith(present) = %v, want nil", err)
+		}
+		if backend.resetObjCount != 1 {
+			t.Fatalf("resetObjCount = %d on present table, want 1", backend.resetObjCount)
+		}
+
+		// Table vanished mid-reset (ENOENT) -> nil.
+		backend.nextResetObjErr = unix.ENOENT
+		if err := resetLo0CountersWith(in.newConn); err != nil {
+			t.Fatalf("resetLo0CountersWith(ENOENT) = %v, want nil", err)
+		}
+
+		// Real netlink error (EPERM) -> wrapped error.
+		backend.nextResetObjErr = unix.EPERM
+		if err := resetLo0CountersWith(in.newConn); err == nil || !strings.Contains(err.Error(), unix.EPERM.Error()) {
+			t.Fatalf("resetLo0CountersWith(EPERM) = %v, want EPERM error", err)
 		}
 	})
 

@@ -1,12 +1,10 @@
 package nftables
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/google/nftables"
-	"golang.org/x/sys/unix"
 )
 
 // Lo0TableName is the kernel nftables table that enforces the lo0 loopback
@@ -154,7 +152,11 @@ func readLo0CountersWith(newConn func() (*nftables.Conn, error)) ([]Lo0Count, er
 // netlink failure is returned so the clear surfaces it rather than printing
 // an unqualified success.
 func ResetLo0Counters() error {
-	c, err := newBoundedNetlinkConn()
+	return resetLo0CountersWith(newBoundedNetlinkConn)
+}
+
+func resetLo0CountersWith(newConn func() (*nftables.Conn, error)) error {
+	c, err := newConn()
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}
@@ -163,7 +165,7 @@ func ResetLo0Counters() error {
 		return err
 	}
 	if _, err := c.ResetObjects(table); err != nil {
-		if errors.Is(err, unix.ENOENT) {
+		if isNftObjectsNotExist(err) {
 			return nil
 		}
 		return fmt.Errorf("nftables reset objects %s: %w", Lo0TableName, err)

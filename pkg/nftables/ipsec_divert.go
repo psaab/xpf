@@ -610,7 +610,7 @@ func (in *netlinkInstaller) RemoveIpsecDivert() error {
 			}
 		}
 	}
-	if err := in.commit(c, nil); err != nil {
+	if err := in.commit(c, IpsecDivertTableName, nil); err != nil {
 		return fmt.Errorf("nftables remove %s: %w", IpsecDivertTableName, err)
 	}
 	return nil
@@ -791,7 +791,7 @@ func (in *netlinkInstaller) installIpsecQuarantineTableAtomic(spec IpsecDivertSp
 		}
 		plans = append(plans, p)
 	}
-	if err := in.commit(c, func() (bool, error) {
+	if err := in.commit(c, tableName, func() (bool, error) {
 		return in.tablesMatchPlans(tableName, plans)
 	}); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", tableName, err)
@@ -858,7 +858,7 @@ func (in *netlinkInstaller) removeIpsecQuarantineTable() error {
 			c.DelTable(&gnft.Table{Family: family, Name: IpsecQuarantineTableName})
 		}
 	}
-	if err := in.commit(c, nil); err != nil {
+	if err := in.commit(c, IpsecQuarantineTableName, nil); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", IpsecQuarantineTableName, err)
 	}
 	if err := in.verifyIpsecQuarantineTable(IpsecQuarantineTableName, false); err != nil {
@@ -948,7 +948,7 @@ func (in *netlinkInstaller) installIpsecDivertAtomic(spec IpsecDivertSpec) error
 		}
 		plans = append(plans, p)
 	}
-	if err := in.commit(c, func() (bool, error) {
+	if err := in.commit(c, IpsecDivertTableName, func() (bool, error) {
 		return in.tablesMatchPlans(IpsecDivertTableName, plans)
 	}); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", IpsecDivertTableName, err)
@@ -986,7 +986,7 @@ func (in *netlinkInstaller) installIpsecDivertFamily(family gnft.TableFamily, fo
 	if p.err != nil {
 		return p.err
 	}
-	if err := in.commit(c, func() (bool, error) {
+	if err := in.commit(c, IpsecDivertTableName, func() (bool, error) {
 		return in.tableMatchesPlanInFamily(family, IpsecDivertTableName, p)
 	}); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", IpsecDivertTableName, err)

@@ -330,7 +330,7 @@ func (in *netlinkInstaller) installBarrierFamily(family nftables.TableFamily, sp
 	if p.err != nil {
 		return p.err
 	}
-	if err := in.commit(c, nil); err != nil {
+	if err := in.commit(c, TransitBarrierTableName, nil); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", TransitBarrierTableName, err)
 	}
 	return nil
@@ -367,7 +367,7 @@ func (in *netlinkInstaller) removeBarrierFamily(family nftables.TableFamily) err
 		return nil
 	}
 	c.DelTable(&nftables.Table{Family: family, Name: TransitBarrierTableName})
-	if err := in.commit(c, nil); err != nil {
+	if err := in.commit(c, TransitBarrierTableName, nil); err != nil {
 		return fmt.Errorf("nftables delete %s: %w", TransitBarrierTableName, err)
 	}
 	return nil

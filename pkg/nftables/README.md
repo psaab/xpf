@@ -52,20 +52,26 @@ needs the kernel `nf_tables` MODULE but no `nft` BINARY:
 **Kernel cells.** The real-kernel tests in this package enter a private network namespace and SKIP when they cannot create one, so a plain `go test` reads them as passes. `make test-nftables-kernel-lib` (run by `make test` as `test-nftables-kernel`) runs the whole package under `unshare -rn` with `XPF_REQUIRE_NETNS=1`, overrides inherited `GOFLAGS=-run`/`-skip`, and requires every Test function declared in `pkg/nftables/*_test.go` plus all 37 pinned kernel cells to PASS with no SKIP (#18745, #18758). The declared set is read from source and compared name for name with the run (#19141); it replaced a hand-set total of 216, which went stale two commits after it landed when #18728's tests arrived. A test the run did not PASS, or a PASS the source scan did not find, fails the leg. The 37 kernel-cell names remain a manual pin.
 
 `NewNetlinkInstaller()` returns the production netlink implementation.
-Every non-test netlink connection in this package uses `newBoundedNetlinkConn`
-(`netlink_transport.go`), every table lookup uses `findTable`, and every
-atomic transaction routes its single `Flush()` through `netlinkInstaller.commit`
-(#17321). On `Flush()` success `commit` returns immediately with zero extra
-readback round-trips. A `Flush()` error does not prove rollback when the ACK
-itself is lost (`isUncertainAckError`, e.g. `ENOBUFS`, #12128): large-batch
-installers (`replaceTable` for host-inbound/lo0/fence tables and the IPsec
-divert/quarantine installers) supply a readback verifier (`tableMatchesPlan` /
-`tablesMatchPlans` / `tableMatchesPlanInFamily`) that treats an exact match of
-the complete plan (tables, chains, sets, rules, expression names, rule
-`UserData`, and counters) as success and otherwise preserves the `Flush()`
-error (joining any readback error). Definite kernel rejections and
-`ErrGenerationChanged` return immediately without readback. Callers must not
-assume that an error means the previous table remains untouched.
+Every non-test `*nftables.Conn` (`nftables.New`) in this package is opened in
+`netlink_transport.go` (`newBoundedNetlinkConn` with the 4 MiB floor for
+installers, resets, and counter readers; `newProbeNetlinkConn` with best-effort
+buffer sizing for `ProbeNFTablesAvailable`), every installer/counter/reset
+table lookup uses `findTable` (excluding the raw `netlink.Dial`
+expression-name/generation helper in `netlink_rule_exprnames.go` and the
+live-shape bridge-unsupported check in `transit_barrier_idempotency.go`), and
+every atomic transaction routes its single `Flush()` through
+`netlinkInstaller.commit` (#17321). On `Flush()` success `commit` returns
+immediately with zero extra readback round-trips. A `Flush()` error does not
+prove rollback when the ACK itself is lost (`isUncertainAckError`, e.g.
+`ENOBUFS`, #12128): large-batch installers (`replaceTable` for
+host-inbound/lo0/fence tables and the IPsec divert/quarantine installers)
+supply a readback verifier (`tableMatchesPlan` / `tablesMatchPlans` /
+`tableMatchesPlanInFamily`) that treats an exact match of the complete plan
+(tables, chains, sets, rules, expression names, rule `UserData`, and counters)
+as success and otherwise preserves the `Flush()` error (joining any readback
+error). Definite kernel rejections and `ErrGenerationChanged` return
+immediately without readback. Callers must not assume that an error means the
+previous table remains untouched.
 
 google/nftables v0.3.0 drops the expressions it cannot type on readback,
 including the `byteorder` in the #16841 zero-hop rule. So since #16841 that
@@ -129,8 +135,8 @@ host path. Three test layers pin this:
 `ReadLo0Counters` / `ReadHostInboundDenyCounters` /
 `ReadHostInboundAcceptCounters` / `ReadHostInboundJunosHostDenyCounters` /
 `ReadTransitFenceCounter` — scrape the named counter objects back via netlink
-through the shared `readNamedCounters` / `readNamedCountersForTable` helpers
-on bounded sockets (`newBoundedNetlinkConn`, #17321) for the Prometheus
+through the shared `readNamedCountersWith` / `readNamedCountersForTable`
+helpers on bounded sockets (`newBoundedNetlinkConn`, #17321) for the Prometheus
 surface and transit-fence witness. The installer's `CounterObj`s are read by
 these unchanged.
 
