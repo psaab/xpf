@@ -1124,11 +1124,14 @@ pub(super) fn flush_session_deltas(
                     && !ha_superseded
                     && delta.origin != crate::session::SessionOrigin::MissingNeighborSeed
                 {
-                    // #18780 (review cycle 3): an OWED LossResync retry first
-                    // PROBES the stream with this one push at a ZERO wait. A
-                    // consumer that is still stalled then costs the worker
-                    // nothing, instead of one full budget per retry; only a
-                    // fresh export, or one whose probe got through, waits.
+                    // #18780 (review cycle 3) / #19048: a LossResync retry
+                    // within the stream refusal horizon (whether resuming an
+                    // owed episode or restarting from slot 0 after a fresh
+                    // loss or RG flip) first PROBES the stream with this one
+                    // push at a ZERO wait. A consumer that is still stalled
+                    // then costs the worker nothing, instead of one full
+                    // budget per retry; only an unprobed export (no recent
+                    // refusal), or one whose probe got through, waits.
                     let probe = delta.bulk_resync
                         && current_sessions
                             .as_deref_mut()

@@ -2440,14 +2440,22 @@ pub(crate) struct SessionTable {
     /// #18780: a LossResync export is running; a refusal inside it records a
     /// resume point (`loss_resync_resume_slot`).
     loss_resync_exporting: bool,
-    /// #18780: durable LossResync progress. The slab slot of the first row a
-    /// refused export did NOT deliver; the owed retry resumes there instead of
-    /// at slot 0, so recurring consumer stalls cannot starve the suffix. Every
-    /// FRESH loss episode clears it (a full re-export), see
-    /// `note_fresh_delta_loss`.
+    /// #18780/#19048: durable LossResync progress (episode-scoped). The slab
+    /// slot of the first row a refused export did NOT deliver; the owed retry
+    /// resumes there instead of at slot 0, so recurring consumer stalls cannot
+    /// starve the suffix. Cleared by every FRESH loss episode
+    /// (`note_fresh_delta_loss`) and by RG ownership flips
+    /// (`activate_owner_rgs`, `demote_owner_rg`).
     loss_resync_resume_slot: Option<usize>,
-    /// #18780: the next bulk push is an owed retry's zero-wait probe.
+    /// #18780/#19048: the next bulk push is a zero-wait probe.
     loss_resync_probe: bool,
+    /// #19048: stream-scoped probe-first horizon. While `now_ns <= until`, any
+    /// LossResync export — including a fresh loss episode or a post-RG-flip
+    /// restart from slot 0 — probes the stream with one zero-wait push before
+    /// spending `WORKER_LOSSLESS_QUEUE_BUDGET`. Armed/refreshed on each
+    /// connected-stream bulk refusal; cleared on clean export completion or
+    /// once `now_ns` passes the horizon.
+    loss_resync_probe_until_ns: Option<u64>,
     /// #18780: a refused export defers its retry until this instant.
     loss_resync_not_before_ns: u64,
     delta_drained: u64,
@@ -2730,10 +2738,19 @@ impl SessionTable {
     }
     /// Clear demotion markers when the requested owner RGs become active again.
     pub(crate) fn activate_owner_rgs(&mut self, owner_rgs: &[i32]) {
+        let mut any_valid = false;
         for owner_rg_id in owner_rgs {
             if *owner_rg_id > 0 {
                 self.demoted_owner_rgs.remove(owner_rg_id);
+                any_valid = true;
             }
+        }
+        if any_valid {
+            // #19048: RG activation can make previously demoted or
+            // standby-re-resolved rows below the resume slot eligible for
+            // export without emitting a delta, so any owed LossResync must
+            // restart from slot 0 (stream-scoped probe-first stays intact).
+            self.loss_resync_resume_slot = None;
         }
     }
 
@@ -2817,6 +2834,7 @@ impl SessionTable {
             loss_resync_exporting: false,
             loss_resync_resume_slot: None,
             loss_resync_probe: false,
+            loss_resync_probe_until_ns: None,
             loss_resync_not_before_ns: 0,
             delta_drained: 0,
             nat_reverse_key_collisions: 0,
@@ -8228,8 +8246,8 @@ impl SessionTable {
     /// path: a handled-prefix Open that fails its stream enqueue goes through
     /// `flush_session_deltas_loop` -> `set_delta_loss`, and a requeue overflow
     /// through `note_fresh_delta_loss`. This method never restores a cleared
-    /// slot, so only the latch is re-armed. The #18780 resume slot, and with it the owed
-    /// retry's zero-wait probe (`probing = resume.is_some()`), survives.
+    /// slot, so only the latch is re-armed. Both the episode-scoped #18780
+    /// resume slot and the stream-scoped #19048 probe-first horizon survive.
     /// Before, `set_delta_loss` treated the blocked drain as a fresh episode
     /// and dropped the slot, so the next owed retry re-exported from slot 0
     /// and waited a full budget against a consumer that was still stalled.
@@ -8238,10 +8256,14 @@ impl SessionTable {
         self.delta_loss_pending = true;
     }
 
-    /// #18780: a FRESH loss episode — a delta the peer never saw, from any
-    /// source but this resync's own refusal. The peer's view may now be wrong
-    /// anywhere, including rows an interrupted export already delivered, so
-    /// the resume point is dropped and the next resync is a full export.
+    /// #18780/#19048: a FRESH loss episode — a delta the peer never saw, from
+    /// any source but this resync's own refusal. The peer's view may now be
+    /// wrong anywhere, including rows an interrupted export already delivered,
+    /// so the episode-scoped resume point is dropped and the next resync is a
+    /// full export from slot 0. The stream-scoped probe-first horizon
+    /// (`loss_resync_probe_until_ns`) is deliberately NOT cleared here: the
+    /// stream's stall state, not the episode, decides whether a zero-wait
+    /// probe should run first.
     #[inline]
     fn note_fresh_delta_loss(&mut self) {
         self.delta_loss_pending = true;
@@ -8270,12 +8292,12 @@ impl SessionTable {
     /// Rows before the slot were delivered after the episode began. A later
     /// change to one of them that EMITS A DELTA is covered: the delta is
     /// either streamed, or its failure is a fresh loss episode that resets
-    /// the resume point (`note_fresh_delta_loss`). A change that emits no
-    /// delta does not reset it: an ownership flip (`activate_owner_rgs`,
-    /// `demote_owner_rg`, a RefreshOwnerRGS re-resolve) can make a row below
-    /// the slot an export candidate during the owed window, and that row then
-    /// waits for the next full export (a fresh loss, a reconnect FullResync or
-    /// an owner-RG CommandExport window). Residual, #19048.
+    /// the resume point (`note_fresh_delta_loss`). RG ownership flips
+    /// (`activate_owner_rgs`, `demote_owner_rg`) also clear the resume point
+    /// (#19048) so rows below the slot that become export candidates during
+    /// the owed window are exported on the next retry. Other in-place rewrites
+    /// that emit no delta (forwarding revalidation, policy rebinding) do not
+    /// reset it and wait for the next full export.
     pub fn owe_resync_after_refused_export(&mut self, refused: &SessionKey) {
         self.delta_loss_pending = true;
         self.resync_export_refused = true;
@@ -8295,14 +8317,29 @@ impl SessionTable {
             .then_some(slot)
     }
 
-    /// #18780: start a LossResync export. Returns where it starts: the resume
-    /// slot an earlier refused export of this episode recorded, or `None` for
-    /// a full export from slot 0.
-    pub fn begin_loss_resync_export(&mut self) -> Option<usize> {
+    /// #18780/#19048: start a LossResync export at `now_ns`. Returns
+    /// `(resume_slot, probe_first)`:
+    /// - `resume_slot` is episode-scoped: the slot recorded by an earlier
+    ///   refused export of this episode, or `None` for a full export from
+    ///   slot 0 (fresh loss episode or RG activate/demote).
+    /// - `probe_first` is stream-scoped within the retry horizon: `true`
+    ///   whenever a connected stream refused an export within
+    ///   `loss_resync_probe_until_ns`, regardless of episode. Once `now_ns`
+    ///   passes the horizon, the expired deadline is cleared and `probe_first`
+    ///   returns `false`.
+    pub fn begin_loss_resync_export(&mut self, now_ns: u64) -> (Option<usize>, bool) {
         self.loss_resync_exporting = true;
         self.resync_export_refused = false;
         self.loss_resync_probe = false;
-        self.loss_resync_resume_slot.take()
+        let probe_first = match self.loss_resync_probe_until_ns {
+            Some(until_ns) if now_ns <= until_ns => true,
+            Some(_) => {
+                self.loss_resync_probe_until_ns = None;
+                false
+            }
+            None => false,
+        };
+        (self.loss_resync_resume_slot.take(), probe_first)
     }
 
     /// #18780: the LossResync export ended (completed, refused or interrupted).
@@ -8311,9 +8348,9 @@ impl SessionTable {
         self.loss_resync_probe = false;
     }
 
-    /// #18780: the next bulk push is an owed retry's PROBE: `flush_session_deltas`
+    /// #18780/#19048: the next bulk push is a PROBE: `flush_session_deltas`
     /// sends it with a zero wait, so a still-stalled consumer costs the worker
-    /// no budget (R8 H1 / R7 R1, review cycle 3).
+    /// no budget (R8 H1 / R7 R1, review cycle 3; #19048 across fresh episodes).
     pub fn arm_loss_resync_probe(&mut self) {
         self.loss_resync_probe = true;
     }
@@ -8321,6 +8358,21 @@ impl SessionTable {
     /// #18780: read-and-clear the probe flag (one push).
     pub fn take_loss_resync_probe(&mut self) -> bool {
         std::mem::take(&mut self.loss_resync_probe)
+    }
+
+    /// #19048: arm or refresh the stream-scoped probe-first horizon after a
+    /// connected LossResync refusal. Any export starting at or before
+    /// `until_ns` — even a fresh loss episode — probes with one zero-wait push
+    /// before spending a full `WORKER_LOSSLESS_QUEUE_BUDGET`.
+    pub fn arm_loss_resync_probe_horizon(&mut self, until_ns: u64) {
+        self.loss_resync_probe_until_ns = Some(until_ns);
+    }
+
+    /// #19048: clear the stream-scoped probe-first horizon and retry deferral
+    /// after a LossResync export completes cleanly without refusal.
+    pub fn clear_loss_resync_probe_horizon(&mut self) {
+        self.loss_resync_probe_until_ns = None;
+        self.loss_resync_not_before_ns = 0;
     }
 
     /// #18780: defer the owed retry of a refused export until `not_before_ns`,

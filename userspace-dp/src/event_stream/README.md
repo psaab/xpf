@@ -557,7 +557,8 @@ cluster-scoped.
       re-arms (#14646). Pinned by
       `transient_consumer_stall_keeps_the_resync_owed_and_delivers_it_18780`
       and `bulk_refusal_on_a_disconnected_stream_does_not_owe_the_resync_18780`.
-    - **#18780 (review cycle 3): owed retries are durable and do not wait.**
+    - **#18780 (review cycle 3) / #19048: owed retries are durable and probe
+      first across episodes within the retry horizon.**
       - *Durable progress.* A refusal inside an export records the refused
         row's slab slot (`owe_resync_after_refused_export(key)`); the owed
         retry resumes there through the paged walk
@@ -566,33 +567,47 @@ cluster-scoped.
         starve the suffix (Codex F1). Rows are read live per page, so a row
         removed or replaced meanwhile is exported as the table holds it. A
         FRESH loss episode (any `set_delta_loss`, a ring overflow, a requeue
-        drop) clears the resume point: the peer's view may then be wrong
-        anywhere, so the next resync is a full export. A change that emits
-        no delta does not: an RG demote or re-activate during the owed window
-        can make a row below the resume slot a candidate that waits for the
-        next full export (#19048). Neither does an owed retry whose
-        drain-first stops at a Close blocked on its tuple permit: blocking
-        itself loses no delta, so the retry re-arms with its resume slot, and
-        its probe, intact. A separate loss in the same drain (a failed prefix
-        enqueue, a requeue overflow) clears the slot on its own path (`rearm_loss_resync_after_blocked_drain`; #19063, R21 F1;
-        `blocked_drain_first_keeps_the_owed_resume_slot_19063`). Before, it
-        was treated as a fresh episode, so the next retry re-exported from
-        slot 0 at a full budget.
-      - *No per-retry budget.* The owed retry's first push is a ZERO-wait
-        probe (`arm_loss_resync_probe`); against a still-full channel it
-        times out at once, the resync stays owed, the probe is neither
-        mirrored into the fallback nor counted as a drop, and the next retry
-        waits `LOSS_RESYNC_RETRY_INTERVAL_NS` (10 ms). Only a fresh export,
-        or one whose probe got through, waits a full budget. Before this, a
-        worker with no churn of its own blocked one full budget every
-        iteration for the whole stall (R8 H1, R7 R1).
+        drop) clears the episode-scoped resume point: the peer's view may then
+        be wrong anywhere, so the next resync is a full export from slot 0.
+        RG ownership flips (`activate_owner_rgs`, `demote_owner_rg`) also clear
+        the resume point (#19048) so rows below the slot whose export
+        eligibility flipped during the owed window are exported on the next
+        retry. Other in-place rewrites that emit no delta (forwarding
+        revalidation, policy rebinding) do not reset it and wait for the next
+        full export. An owed retry whose drain-first stops at a Close blocked
+        on its tuple permit loses no delta, so it re-arms with both its resume
+        slot and its probe-first horizon intact. A separate loss in the same
+        drain (a failed prefix enqueue, a requeue overflow) clears the slot on
+        its own path (`rearm_loss_resync_after_blocked_drain`; #19063, R21 F1;
+        `blocked_drain_first_keeps_the_owed_resume_slot_19063`).
+      - *Stream-scoped probe-first (no per-retry bulk budget).* Probe-first is
+        tracked separately from the episode-scoped resume slot via
+        `loss_resync_probe_until_ns` (`LOSS_RESYNC_PROBE_HORIZON_NS` =
+        `HEARTBEAT_STALE_AFTER` = 5 s, #19048). Whenever a connected stream
+        refused an export within the horizon — whether resuming an owed episode
+        or restarting from slot 0 after a fresh loss or RG flip — the export's
+        first push is a ZERO-wait probe (`arm_loss_resync_probe`); against a
+        still-full channel it times out at once, the resync stays owed, the
+        probe is neither mirrored into the fallback nor counted as a drop, the
+        probe horizon is refreshed, and the next retry waits
+        `LOSS_RESYNC_RETRY_INTERVAL_NS` (10 ms). Clean export completion
+        (or expiry past `LOSS_RESYNC_PROBE_HORIZON_NS`) clears probe-first so
+        normal recovery never probes forever. Only an export with no recent
+        refusal, or one whose probe got through, waits a full bulk budget.
+        Before #18780 cycle 3, a quiet worker blocked one full budget every
+        iteration for the whole stall (R8 H1, R7 R1); before #19048, a
+        churning worker with a fresh loss per iteration still paid one bulk
+        budget per retry.
       - The failure kind is now typed (`LosslessSendError`), so "a connected
         stream stayed full" is `TimedOut` for both a full-budget wait and a
         zero-wait probe, and a not-connected stream or dead producer is never
         mistaken for it.
       - Pinned by `recurring_stalls_cannot_starve_the_resync_suffix_18780`,
-        `owed_retry_probes_a_stalled_consumer_without_waiting_18780` and the
-        decoded-identity `transient_consumer_stall_keeps_the_resync_owed_and_delivers_it_18780`.
+        `owed_retry_probes_a_stalled_consumer_without_waiting_18780`, the
+        decoded-identity `transient_consumer_stall_keeps_the_resync_owed_and_delivers_it_18780`,
+        `fresh_loss_within_probe_horizon_probes_first_and_restarts_from_slot_0_19048`,
+        `rg_activate_clears_owed_resume_slot_and_exports_rows_below_it_19048`,
+        and `rg_demote_clears_owed_resume_slot_and_restarts_from_slot_0_19048`.
       - Residuals, filed together: a refused page's remainder is still
         mirrored into the fallback as seq-0 copies, which a later fallback
         drain can apply after a newer streamed Close (#16627 class); and a

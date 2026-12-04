@@ -3120,6 +3120,10 @@ mod expiry_resync_lossless_wait_18780_tests {
     }
 
     fn metadata(is_reverse: bool) -> SessionMetadata {
+        metadata_in_rg(is_reverse, 1)
+    }
+
+    fn metadata_in_rg(is_reverse: bool, owner_rg_id: i32) -> SessionMetadata {
         SessionMetadata {
             forward_wire_alias_origin: false,
             ingress_zone: 1,
@@ -3129,7 +3133,7 @@ mod expiry_resync_lossless_wait_18780_tests {
             ingress_ifindex: 0,
             ingress_vlan_id: 0,
             forward_ingress_vlan_id: None,
-            owner_rg_id: 1,
+            owner_rg_id,
             fabric_ingress: false,
             is_reverse,
             nat64_reverse: None,
@@ -3168,11 +3172,29 @@ mod expiry_resync_lossless_wait_18780_tests {
 
     /// A locally authored UDP pair (ForwardFlow), forward hint first.
     fn install_pair(table: &mut SessionTable, i: u32, now_ns: u64) {
+        install_pair_in_rg(table, i, 1, now_ns);
+    }
+
+    fn install_pair_in_rg(table: &mut SessionTable, i: u32, owner_rg_id: i32, now_ns: u64) {
         let forward = key(i);
         let reverse = crate::session::reverse_session_key(&forward, NatDecision::default());
         let udp = crate::ip_proto::PROTO_UDP;
-        assert!(table.install_with_protocol(forward, decision(), metadata(false), now_ns, udp, 0));
-        assert!(table.install_with_protocol(reverse, decision(), metadata(true), now_ns, udp, 0));
+        assert!(table.install_with_protocol(
+            forward,
+            decision(),
+            metadata_in_rg(false, owner_rg_id),
+            now_ns,
+            udp,
+            0
+        ));
+        assert!(table.install_with_protocol(
+            reverse,
+            decision(),
+            metadata_in_rg(true, owner_rg_id),
+            now_ns,
+            udp,
+            0
+        ));
     }
 
     /// A connected event stream whose reader never reads, already full.
@@ -3212,6 +3234,8 @@ mod expiry_resync_lossless_wait_18780_tests {
     struct Iteration {
         incremental_waits: u64,
         bulk_waits: u64,
+        probe_attempts: u64,
+        probe_refused: u64,
         reaped: usize,
         elapsed: std::time::Duration,
     }
@@ -3264,6 +3288,7 @@ mod expiry_resync_lossless_wait_18780_tests {
             );
         };
         let before = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_before = crate::afxdp::session_delta::LOSS_RESYNC_PROBES_18780.with(|c| c.get());
         let rows_before = sessions.len();
         let start = std::time::Instant::now();
         let skipped = run_session_housekeeping(
@@ -3325,9 +3350,12 @@ mod expiry_resync_lossless_wait_18780_tests {
         assert!(!skipped, "premise: the resync ran to completion");
         let elapsed = start.elapsed();
         let after = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_after = crate::afxdp::session_delta::LOSS_RESYNC_PROBES_18780.with(|c| c.get());
         Iteration {
             incremental_waits: after.0 - before.0,
             bulk_waits: after.1 - before.1,
+            probe_attempts: probes_after.0 - probes_before.0,
+            probe_refused: probes_after.1 - probes_before.1,
             reaped,
             elapsed,
         }
@@ -3339,7 +3367,9 @@ mod expiry_resync_lossless_wait_18780_tests {
     /// loss-of-sync, and the same iteration's resync re-exports the overdue
     /// forward tail (1,152 rows after the first slice, 5 batches). The
     /// iteration must wait at most ONE budget per kind; two iterations show
-    /// the bulk latch is per cycle (the second still attempts once, #14646).
+    /// the bulk latch is per cycle (iteration 1 still attempts once, via a
+    /// zero-wait probe since #19048 keeps probe-first armed across fresh
+    /// episodes within `LOSS_RESYNC_PROBE_HORIZON_NS`).
     /// RED at 956417850a: 5 then 4 bulk waits (~6 s, then ~5 s, of worker loop
     /// in one iteration; `HEARTBEAT_STALE_AFTER` is 5 s).
     #[test]
@@ -3358,7 +3388,8 @@ mod expiry_resync_lossless_wait_18780_tests {
         for iteration in 0..2u64 {
             // Two seconds apart: a stalled iteration takes at least its one
             // incremental budget, and a refused export defers its owed retry
-            // by `LOSS_RESYNC_RETRY_INTERVAL_NS` (#18780 review cycle 3).
+            // by `LOSS_RESYNC_RETRY_INTERVAL_NS` (#18780 review cycle 3) while
+            // staying inside `LOSS_RESYNC_PROBE_HORIZON_NS` (#19048).
             let it = run_iteration(&mut sessions, now + iteration * 2 * SEC, &event_stream);
             assert_eq!(
                 it.reaped,
@@ -3367,24 +3398,36 @@ mod expiry_resync_lossless_wait_18780_tests {
             );
             assert!(sessions.expiry_backlog(), "premise: an expiry continuation is pending");
             reports.push(format!(
-                "iteration {iteration}: {} incremental + {} bulk lossless waits, {:?}",
-                it.incremental_waits, it.bulk_waits, it.elapsed
+                "iteration {iteration}: {} incremental + {} bulk lossless waits, probes=({}, {}), {:?}",
+                it.incremental_waits, it.bulk_waits, it.probe_attempts, it.probe_refused, it.elapsed
             ));
             assert_eq!(
                 it.incremental_waits, 1,
                 "premise: the Close flush hit the unread stream once ({reports:?})"
             );
-            assert_eq!(
-                it.bulk_waits, 1,
-                "#18780 (R9 P1): one iteration's resync must wait at most ONE lossless budget for \
-                 the bulk kind, and still attempt once per cycle (#14646): {reports:?}"
-            );
+            if iteration == 0 {
+                assert_eq!(
+                    (it.bulk_waits, it.probe_attempts),
+                    (1, 0),
+                    "#18780 (R9 P1): iteration 0's fresh resync must wait at most ONE lossless \
+                     budget for the bulk kind: {reports:?}"
+                );
+            } else {
+                assert_eq!(
+                    (it.bulk_waits, it.probe_attempts, it.probe_refused),
+                    (0, 1, 1),
+                    "#18780/#19048: iteration {iteration} still attempts the bulk export once per \
+                     cycle, via a zero-wait probe within LOSS_RESYNC_PROBE_HORIZON_NS: {reports:?}"
+                );
+            }
         }
     }
 
     struct Resync {
         incremental_waits: u64,
         bulk_waits: u64,
+        probe_attempts: u64,
+        probe_refused: u64,
     }
 
     /// One iteration's `run_delta_recovery` alone (the resync), flushing
@@ -3449,6 +3492,7 @@ mod expiry_resync_lossless_wait_18780_tests {
             );
         };
         let before = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_before = crate::afxdp::session_delta::LOSS_RESYNC_PROBES_18780.with(|c| c.get());
         let skipped = run_delta_recovery(
             sessions,
             bindings,
@@ -3475,11 +3519,14 @@ mod expiry_resync_lossless_wait_18780_tests {
             &mut flush_deltas,
         );
         let after = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_after = crate::afxdp::session_delta::LOSS_RESYNC_PROBES_18780.with(|c| c.get());
         (
             skipped,
             Resync {
                 incremental_waits: after.0 - before.0,
                 bulk_waits: after.1 - before.1,
+                probe_attempts: probes_after.0 - probes_before.0,
+                probe_refused: probes_after.1 - probes_before.1,
             },
         )
     }
@@ -3864,10 +3911,14 @@ mod expiry_resync_lossless_wait_18780_tests {
         let first_row = {
             let owner_rgs = sessions.all_owner_rg_ids();
             let (key, decision, metadata, origin) =
-                crate::afxdp::forward_export_candidates_for_owner_rgs(&sessions, &owner_rgs, u64::MAX)
-                    .into_iter()
-                    .next()
-                    .expect("an owned row");
+                crate::afxdp::forward_export_candidates_for_owner_rgs(
+                    &sessions,
+                    &owner_rgs,
+                    u64::MAX,
+                )
+                .into_iter()
+                .next()
+                .expect("an owned row");
             sessions.emit_open_delta_with_origin(key, decision, metadata, origin, true);
             open_payload(&sessions.drain_deltas(1)[0])
         };
@@ -3926,10 +3977,14 @@ mod expiry_resync_lossless_wait_18780_tests {
         let first_row = {
             let owner_rgs = sessions.all_owner_rg_ids();
             let (key, decision, metadata, origin) =
-                crate::afxdp::forward_export_candidates_for_owner_rgs(&sessions, &owner_rgs, u64::MAX)
-                    .into_iter()
-                    .next()
-                    .expect("an owned row");
+                crate::afxdp::forward_export_candidates_for_owner_rgs(
+                    &sessions,
+                    &owner_rgs,
+                    u64::MAX,
+                )
+                .into_iter()
+                .next()
+                .expect("an owned row");
             sessions.emit_open_delta_with_origin(key, decision, metadata, origin, true);
             open_payload(&sessions.drain_deltas(1)[0])
         };
@@ -4188,6 +4243,393 @@ mod expiry_resync_lossless_wait_18780_tests {
             "#18780: a resync of 1,280 live rows waited {} bulk lossless budgets in one \
              iteration ({:?}); the bulk gate must be per cycle",
             it.bulk_waits, it.elapsed
+        );
+    }
+
+    /// #19048 (Residual 1): a fresh delta loss (`set_delta_loss` / ring
+    /// overflow / requeue drop) resets the episode-scoped resume slot to 0,
+    /// while KEEPING stream-scoped probe-first armed across the retry horizon
+    /// (`LOSS_RESYNC_PROBE_HORIZON_NS`).
+    ///
+    /// Covers four properties in one scenario:
+    /// 1. Churn under a sustained stall (3 consecutive retries spaced 2 s apart
+    ///    — past the initial 5 s horizon, proving each refused probe refreshes
+    ///    the horizon — each preceded by a fresh `set_delta_loss`): every retry
+    ///    pays 0 bulk waits, 0 send-boundary retry sleeps, 1 refused zero-wait
+    ///    probe, and 0 new fallback copies.
+    /// 2. Recovery after a fresh loss restarts from slot 0 (re-emitting
+    ///    `first_row` even though round 0 already delivered it) and delivers
+    ///    all 300 owned payloads.
+    /// 3. Clean export completion clears probe-first immediately: a subsequent
+    ///    fresh loss against a newly full stream (even 20 ms later) runs
+    ///    unprobed (0 probes, 1 bulk wait).
+    /// 4. Expiry past `LOSS_RESYNC_PROBE_HORIZON_NS` clears probe-first cleanly
+    ///    so a stale refusal never causes indefinite probing.
+    #[test]
+    fn fresh_loss_within_probe_horizon_probes_first_and_restarts_from_slot_0_19048() {
+        let sleeps = || crate::event_stream::LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.get());
+        let t0 = 1_000 * SEC;
+        let owned = 300u32;
+        let capacity = 64usize;
+        let mut sessions = SessionTable::new();
+        for i in 0..owned {
+            install_pair(&mut sessions, i, t0);
+        }
+        let _ = sessions.drain_deltas(usize::MAX);
+        let first_row = {
+            let owner_rgs = sessions.all_owner_rg_ids();
+            let (key, decision, metadata, origin) =
+                crate::afxdp::forward_export_candidates_for_owner_rgs(
+                    &sessions,
+                    &owner_rgs,
+                    u64::MAX,
+                )
+                .into_iter()
+                .next()
+                .expect("an owned row");
+            sessions.emit_open_delta_with_origin(key, decision, metadata, origin, true);
+            open_payload(&sessions.drain_deltas(1)[0])
+        };
+
+        let (handle, rx) = crate::event_stream::test_worker_handle_connected(
+            capacity,
+            crate::event_stream::DataplaneEventRateLimitConfig::default(),
+        );
+        let event_stream = Some(handle);
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        let mut now = t0 + 10 * SEC;
+
+        // Round 0: fresh export fills the 64-slot channel and stalls on row 64.
+        sessions.set_delta_loss();
+        let sleeps_before = sleeps();
+        let first = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+        assert_eq!(
+            (first.bulk_waits, first.probe_attempts),
+            (1, 0),
+            "premise: first export against an unrefused stream waits one bulk budget"
+        );
+        assert!(
+            sleeps() > sleeps_before,
+            "premise (positive control): fresh export slept"
+        );
+        assert!(
+            sessions.delta_loss_pending(),
+            "premise: refused export stays owed"
+        );
+        assert!(
+            sessions.loss_resync_resume_slot_for_test().is_some(),
+            "premise: refused export recorded a resume slot"
+        );
+        let after_first = bindings[0].live.snapshot();
+
+        // 1. Sustained stall with ongoing churn: 3 fresh-loss retries spaced
+        // 2 s apart (total 6 s > 5 s horizon -> also pins horizon refresh).
+        for retry in 1..=3u32 {
+            sessions.set_delta_loss();
+            assert!(
+                sessions.loss_resync_resume_slot_for_test().is_none(),
+                "premise: fresh delta loss clears episode resume slot before retry {retry}"
+            );
+            now += 2 * SEC;
+            let sleeps_before = sleeps();
+            let it = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+            let retry_sleeps = sleeps() - sleeps_before;
+            assert_eq!(
+                retry_sleeps, 0,
+                "#19048: fresh-episode retry {retry} within probe horizon waited at send boundary \
+                 ({retry_sleeps} sleeps)"
+            );
+            assert_eq!(
+                (it.bulk_waits, it.probe_attempts, it.probe_refused),
+                (0, 1, 1),
+                "#19048: fresh-episode retry {retry} within probe horizon must probe first with \
+                 0 bulk waits"
+            );
+            assert!(
+                sessions.delta_loss_pending(),
+                "retry {retry}: resync stays owed"
+            );
+        }
+        let after_churn = bindings[0].live.snapshot();
+        assert_eq!(
+            (
+                after_churn.session_delta_pending,
+                after_churn.session_delta_dropped
+            ),
+            (
+                after_first.session_delta_pending,
+                after_first.session_delta_dropped
+            ),
+            "#19048: refused fresh-episode probes must not mirror into the fallback"
+        );
+
+        // 2. Drain round 0's prefix, trigger one more fresh loss, then let the
+        // consumer read continuously: the retry must restart from slot 0
+        // (re-sending `first_row`) and deliver every owned row.
+        let mut round0_frames = Vec::new();
+        take_frames(&rx, &mut round0_frames);
+        assert!(
+            received_open_payloads(&round0_frames).contains_key(&first_row),
+            "premise: round 0 delivered first_row before stalling"
+        );
+        sessions.set_delta_loss();
+        assert!(
+            sessions.loss_resync_resume_slot_for_test().is_none(),
+            "premise: fresh loss cleared resume slot before recovery"
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = spawn_reader(rx, stop.clone());
+        run_until_delivered(&mut sessions, &mut bindings, now, &event_stream);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let recovered_frames = reader.join().expect("reader thread");
+        let recovered = received_open_payloads(&recovered_frames);
+        assert!(
+            recovered.contains_key(&first_row),
+            "#19048: fresh loss before recovery must restart from slot 0 and re-export first_row"
+        );
+        let expected = expected_open_payloads(&mut sessions);
+        let missing = expected
+            .iter()
+            .filter(|p| !recovered.contains_key(*p))
+            .count();
+        assert_eq!(
+            missing, 0,
+            "#19048: {missing} of {owned} owned rows missing after fresh-loss recovery"
+        );
+
+        // 3. Clean export completion cleared probe-first: refill a connected
+        // unread stream and trigger a fresh loss only 20 ms later — it must NOT
+        // probe, proving normal recovery never probes forever.
+        let (full_stream, _unread) = unread_full_stream_with(capacity);
+        now += 20 * 1_000_000;
+        sessions.set_delta_loss();
+        let post_recovery = run_resync(&mut sessions, &mut bindings, now, &full_stream);
+        assert_eq!(
+            (post_recovery.bulk_waits, post_recovery.probe_attempts),
+            (1, 0),
+            "#19048: a clean export completion must clear probe-first so subsequent exports run \
+             unprobed"
+        );
+        assert!(
+            sessions.delta_loss_pending(),
+            "premise: post-recovery refusal re-armed horizon"
+        );
+
+        // 4. Expiry past LOSS_RESYNC_PROBE_HORIZON_NS clears probe-first cleanly.
+        sessions.set_delta_loss();
+        let after_horizon = now + super::delta_recovery::LOSS_RESYNC_PROBE_HORIZON_NS + 1_000_000;
+        let expired = run_resync(&mut sessions, &mut bindings, after_horizon, &full_stream);
+        assert_eq!(
+            (expired.bulk_waits, expired.probe_attempts),
+            (1, 0),
+            "#19048: past LOSS_RESYNC_PROBE_HORIZON_NS, probe-first must expire so stale refusals \
+             do not probe forever"
+        );
+    }
+
+    /// #19048 (Residual 2, activate leg): activating a demoted RG during an
+    /// owed LossResync window clears `loss_resync_resume_slot` so newly
+    /// eligible rows residing below the previous resume slot S are exported on
+    /// the owed retry (while stream-scoped probe-first stays armed).
+    /// Kills reverting `self.loss_resync_resume_slot = None` in
+    /// `SessionTable::activate_owner_rgs`.
+    #[test]
+    fn rg_activate_clears_owed_resume_slot_and_exports_rows_below_it_19048() {
+        let t0 = 1_000 * SEC;
+        let rg1_rows = 32u32;
+        let rg2_rows = 300u32;
+        let capacity = 64usize;
+        let mut sessions = SessionTable::new();
+        // Install RG1 rows FIRST so they occupy the lowest slab slots (0..64),
+        // strictly below where RG2's export will stall.
+        for i in 0..rg1_rows {
+            install_pair_in_rg(&mut sessions, i, 1, t0);
+        }
+        for i in rg1_rows..(rg1_rows + rg2_rows) {
+            install_pair_in_rg(&mut sessions, i, 2, t0);
+        }
+        let _ = sessions.demote_owner_rg(1);
+        let _ = sessions.drain_deltas(usize::MAX);
+        assert_eq!(
+            owned_forward_tuples(&sessions).len(),
+            rg2_rows as usize,
+            "premise: only RG2 rows are export candidates while RG1 is demoted"
+        );
+
+        let (handle, rx) = crate::event_stream::test_worker_handle_connected(
+            capacity,
+            crate::event_stream::DataplaneEventRateLimitConfig::default(),
+        );
+        let event_stream = Some(handle);
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        let mut now = t0 + 10 * SEC;
+
+        // Round 0 stalls inside RG2, at a slab slot S strictly above all RG1 rows.
+        sessions.set_delta_loss();
+        let first = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+        assert_eq!(
+            first.bulk_waits, 1,
+            "premise: round 0 stalls after filling the 64-slot channel"
+        );
+        assert!(sessions.delta_loss_pending(), "premise: resync stays owed");
+        let resume = sessions
+            .loss_resync_resume_slot_for_test()
+            .expect("premise: refused export recorded resume slot S");
+        assert!(
+            resume >= (rg1_rows as usize) * 2,
+            "premise: resume slot S ({resume}) must lie strictly above all RG1 rows"
+        );
+
+        // Activate RG1 before the owed retry: resume slot must clear, while
+        // stream-scoped probe-first stays armed while the stream is still full.
+        sessions.activate_owner_rgs(&[1]);
+        assert!(
+            sessions.loss_resync_resume_slot_for_test().is_none(),
+            "#19048: activate_owner_rgs must clear loss_resync_resume_slot"
+        );
+        now += 20 * 1_000_000;
+        let still_stalled = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+        assert_eq!(
+            (
+                still_stalled.bulk_waits,
+                still_stalled.probe_attempts,
+                still_stalled.probe_refused
+            ),
+            (0, 1, 1),
+            "#19048: RG activate resets the resume slot without disarming stream-scoped probe-first"
+        );
+
+        // Discard round 0's RG2-only prefix, then let the consumer read the
+        // post-activation owed retry to completion.
+        let mut round0_frames = Vec::new();
+        take_frames(&rx, &mut round0_frames);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = spawn_reader(rx, stop.clone());
+        run_until_delivered(&mut sessions, &mut bindings, now, &event_stream);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let post_activate = received_open_payloads(&reader.join().expect("reader thread"));
+
+        // Every RG1 row (all below S) and every RG2 row must be delivered.
+        let expected_all = expected_open_payloads(&mut sessions);
+        assert_eq!(
+            expected_all.len(),
+            (rg1_rows + rg2_rows) as usize,
+            "premise: both RG1 and RG2 are now export candidates"
+        );
+        let missing = expected_all
+            .iter()
+            .filter(|p| !post_activate.contains_key(*p))
+            .count();
+        assert_eq!(
+            missing, 0,
+            "#19048: {missing} rows (including newly activated RG1 rows below previous resume \
+             slot {resume}) were omitted by the owed retry"
+        );
+    }
+
+    /// #19048 (Residual 2, demote leg): demoting an RG during an owed
+    /// LossResync window clears `loss_resync_resume_slot` so the owed retry
+    /// restarts from slot 0 (re-exporting surviving active-RG rows below the
+    /// previous resume slot S, omitting demoted-RG rows, and keeping
+    /// stream-scoped probe-first armed).
+    /// Kills reverting `self.loss_resync_resume_slot = None` in
+    /// `SessionTable::demote_owner_rg`.
+    #[test]
+    fn rg_demote_clears_owed_resume_slot_and_restarts_from_slot_0_19048() {
+        let t0 = 1_000 * SEC;
+        let rg2_rows = 32u32;
+        let rg1_rows = 300u32;
+        let capacity = 64usize;
+        let mut sessions = SessionTable::new();
+        // Install RG2 rows FIRST (slab slots 0..64), then RG1 rows (slab slots
+        // >= 64). Round 0 exports all 32 RG2 rows plus 32 RG1 rows, then stalls
+        // at a slab slot S strictly above every RG2 row.
+        for i in 0..rg2_rows {
+            install_pair_in_rg(&mut sessions, i, 2, t0);
+        }
+        for i in rg2_rows..(rg2_rows + rg1_rows) {
+            install_pair_in_rg(&mut sessions, i, 1, t0);
+        }
+        let _ = sessions.drain_deltas(usize::MAX);
+
+        let (handle, rx) = crate::event_stream::test_worker_handle_connected(
+            capacity,
+            crate::event_stream::DataplaneEventRateLimitConfig::default(),
+        );
+        let event_stream = Some(handle);
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        let mut now = t0 + 10 * SEC;
+
+        sessions.set_delta_loss();
+        let first = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+        assert_eq!(
+            first.bulk_waits, 1,
+            "premise: round 0 stalls after filling the 64-slot channel"
+        );
+        assert!(sessions.delta_loss_pending(), "premise: resync stays owed");
+        let resume = sessions
+            .loss_resync_resume_slot_for_test()
+            .expect("premise: refused export recorded resume slot S");
+        assert!(
+            resume >= (rg2_rows as usize) * 2,
+            "premise: resume slot S ({resume}) must lie strictly above all RG2 rows"
+        );
+
+        // Demote RG1 before the owed retry: resume slot must clear, while
+        // stream-scoped probe-first stays armed while the stream is still full.
+        let demoted = sessions.demote_owner_rg(1);
+        assert!(!demoted.is_empty(), "premise: RG1 had live rows to demote");
+        assert!(
+            sessions.loss_resync_resume_slot_for_test().is_none(),
+            "#19048: demote_owner_rg must clear loss_resync_resume_slot"
+        );
+        now += 20 * 1_000_000;
+        let still_stalled = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+        assert_eq!(
+            (
+                still_stalled.bulk_waits,
+                still_stalled.probe_attempts,
+                still_stalled.probe_refused
+            ),
+            (0, 1, 1),
+            "#19048: RG demote resets the resume slot without disarming stream-scoped probe-first"
+        );
+
+        // Discard round 0's frames, then let the consumer read the post-demote
+        // owed retry to completion.
+        let mut round0_frames = Vec::new();
+        take_frames(&rx, &mut round0_frames);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = spawn_reader(rx, stop.clone());
+        run_until_delivered(&mut sessions, &mut bindings, now, &event_stream);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let post_demote = received_open_payloads(&reader.join().expect("reader thread"));
+
+        // Only RG2 rows (all residing strictly below the previous resume slot S)
+        // remain export candidates; restarting from slot 0 must emit all of
+        // them and zero demoted RG1 rows.
+        let expected_rg2 = expected_open_payloads(&mut sessions);
+        assert_eq!(
+            expected_rg2.len(),
+            rg2_rows as usize,
+            "premise: only RG2 rows remain export candidates after RG1 demote"
+        );
+        assert_eq!(
+            post_demote.len(),
+            expected_rg2.len(),
+            "#19048: post-demote owed retry must export exactly the {} surviving RG2 rows below \
+             previous resume slot {resume} (got {})",
+            expected_rg2.len(),
+            post_demote.len()
+        );
+        let missing = expected_rg2
+            .iter()
+            .filter(|p| !post_demote.contains_key(*p))
+            .count();
+        assert_eq!(
+            missing, 0,
+            "#19048: {missing} surviving RG2 rows below previous resume slot {resume} were skipped \
+             after demote_owner_rg"
         );
     }
 }

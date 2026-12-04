@@ -19,6 +19,28 @@
 
 use super::*;
 
+// #18780 (review cycle 3): how long an export the stream refused waits before
+// its owed retry probes again. The probe is a zero-wait push, so this only
+// bounds how often a stalled consumer is asked, not how long a worker blocks;
+// 10 ms keeps a busy-polling worker from probing the shared producer lock every
+// iteration, and delays delivery after recovery by at most that much.
+pub(super) const LOSS_RESYNC_RETRY_INTERVAL_NS: u64 = 10_000_000;
+
+// #19048 (Residual 1): stream-scoped probe-first horizon after a connected
+// LossResync refusal. A churning worker's first stalled iteration spends one
+// incremental budget + one bulk budget (2 * WORKER_LOSSLESS_QUEUE_BUDGET = 2 s)
+// before the next iteration samples `loop_now_ns`, so the horizon must exceed
+// two budgets. Tying it to `HEARTBEAT_STALE_AFTER` (5 s) keeps every
+// consecutive stalled iteration — including fresh loss episodes and post-RG-flip
+// restarts from slot 0 — probing at zero wait (each refused probe refreshes
+// the horizon), while expiring cleanly after a quiet pause.
+pub(super) const LOSS_RESYNC_PROBE_HORIZON_NS: u64 = HEARTBEAT_STALE_AFTER.as_nanos() as u64;
+const _: () = assert!(
+    LOSS_RESYNC_PROBE_HORIZON_NS > LOSS_RESYNC_RETRY_INTERVAL_NS
+        && LOSS_RESYNC_PROBE_HORIZON_NS >= (WORKER_LOSSLESS_QUEUE_BUDGET.as_nanos() as u64) * 2,
+    "LOSS_RESYNC_PROBE_HORIZON_NS must exceed retry interval and one 2-budget stalled iteration (#19048)"
+);
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 #[inline(never)]
 pub(super) fn run_delta_recovery(
@@ -76,13 +98,6 @@ pub(super) fn run_delta_recovery(
     // overflows mid-chunk. Shared by the #2442 loss-of-sync resync and the
     // #2653 single-shot `ExportOwnerRGSessions` command path.
     const RESYNC_EXPORT_CHUNK: usize = 2048;
-    // #18780 (review cycle 3): how long an export the stream refused waits
-    // before its owed retry probes again. The probe is a zero-wait push, so
-    // this only bounds how often a stalled consumer is asked, not how long a
-    // worker blocks; 10 ms keeps a busy-polling worker from probing the shared
-    // producer lock every iteration, and delays delivery after recovery by at
-    // most that much.
-    const LOSS_RESYNC_RETRY_INTERVAL_NS: u64 = 10_000_000;
     // Chunked drain-as-you-export: collect the owned forward candidates
     // for `$owner_rgs` once, then emit them in ring-sized chunks, draining
     // and flushing each chunk to the peer before emitting the next. The
@@ -97,6 +112,7 @@ pub(super) fn run_delta_recovery(
         ($owner_rgs:expr, $flag:ident) => {{
             let owner_rgs = $owner_rgs;
             let mut refused = false;
+            let mut pushed_any = false;
             if !owner_rgs.is_empty() {
                 // #9856 M2c: LossResync keeps this unfiltered full-rescan
                 // (`u64::MAX` preserves today's re-announce-everything
@@ -104,20 +120,22 @@ pub(super) fn run_delta_recovery(
                 // kick_epoch + multi-pass cursor in the branch below. M4
                 // forks the two legs (provenance) properly.
                 //
-                // #18780 (review cycle 3): DURABLE progress. The walk is
-                // paged (`forward_export_candidates_page`) and starts where a
+                // #18780 (review cycle 3) / #19048: DURABLE progress with
+                // stream-scoped probe-first. The walk is paged
+                // (`forward_export_candidates_page`) and starts where a
                 // refused export of this episode stopped
                 // (`begin_loss_resync_export`), at the refused row's own slab
-                // slot; a fresh loss episode restarts it at slot 0. Rows are
-                // read live per page, so a removed or replaced row is never
-                // re-exported from a stale copy. An owed retry first PROBES
-                // the stream with a single zero-wait push
+                // slot; a fresh loss episode or RG activate/demote restarts it
+                // at slot 0. Rows are read live per page, so a removed or
+                // replaced row is never re-exported from a stale copy.
+                // Whenever a connected stream refused an export within
+                // `LOSS_RESYNC_PROBE_HORIZON_NS` — regardless of episode — the
+                // export first PROBES the stream with a single zero-wait push
                 // (`arm_loss_resync_probe`); a still-stalled consumer then
-                // costs no budget, and the export only proceeds once the
-                // probe gets through.
-                let resume = sessions.begin_loss_resync_export();
+                // costs no bulk budget, and full-chunk export only proceeds
+                // once the probe gets through.
+                let (resume, mut probing) = sessions.begin_loss_resync_export(loop_now_ns);
                 let mut cursor = resume.unwrap_or(0);
-                let mut probing = resume.is_some();
                 let mut chunk = Vec::with_capacity(RESYNC_EXPORT_CHUNK);
                 loop {
                     chunk.clear();
@@ -131,26 +149,26 @@ pub(super) fn run_delta_recovery(
                         &mut chunk,
                     );
                     if !chunk.is_empty() {
+                        pushed_any = true;
                         if probing {
                             sessions.arm_loss_resync_probe();
                         }
                         for (key, decision, metadata, origin) in chunk.drain(..) {
                             sessions.emit_open_delta_with_origin(key, decision, metadata, origin, true);
                         }
-                        if !crate::afxdp::worker::loop_body::housekeeping::drain_and_flush_all_impl(
-                            sessions,
-                            bindings,
-                            binding_lookup,
-                            shared_recycles,
-                            shared_runtime,
-                            shared_sessions,
-                            shared_owner_rg_indexes,
-                            &mut $flag,
-                            worker_lossless_wedged,
-                            flush_deltas,
-                        ) {
-                            break;
-                        }
+                        let drained =
+                            crate::afxdp::worker::loop_body::housekeeping::drain_and_flush_all_impl(
+                                sessions,
+                                bindings,
+                                binding_lookup,
+                                shared_recycles,
+                                shared_runtime,
+                                shared_sessions,
+                                shared_owner_rg_indexes,
+                                &mut $flag,
+                                worker_lossless_wedged,
+                                flush_deltas,
+                            );
                         // #18780: the CONNECTED stream refused a push of this
                         // page (`owe_resync_after_refused_export` re-armed the
                         // resync and recorded the refused row's slot). Stop:
@@ -158,6 +176,9 @@ pub(super) fn run_delta_recovery(
                         // whose bulk overflow drops without arming (#8593).
                         if sessions.take_resync_export_refused() {
                             refused = true;
+                            break;
+                        }
+                        if !drained {
                             break;
                         }
                         probing = false;
@@ -169,7 +190,7 @@ pub(super) fn run_delta_recovery(
                 }
                 sessions.end_loss_resync_export();
             }
-            refused
+            (refused, pushed_any)
         }};
     }
     // #5290: fold the per-binding RPC-fallback loss-of-sync latch into the
@@ -324,9 +345,16 @@ pub(super) fn run_delta_recovery(
         }
         // (#18780: `begin_loss_resync_export` inside starts the refusal flag
         // clean for this export.)
-        let refused = chunked_drain_as_you_export!(sessions.all_owner_rg_ids(), deferred_delta_cleanup);
+        let (refused, pushed_any) =
+            chunked_drain_as_you_export!(sessions.all_owner_rg_ids(), deferred_delta_cleanup);
         if refused {
-            sessions.defer_loss_resync_until(loop_now_ns.saturating_add(LOSS_RESYNC_RETRY_INTERVAL_NS));
+            sessions
+                .defer_loss_resync_until(loop_now_ns.saturating_add(LOSS_RESYNC_RETRY_INTERVAL_NS));
+            sessions.arm_loss_resync_probe_horizon(
+                loop_now_ns.saturating_add(LOSS_RESYNC_PROBE_HORIZON_NS),
+            );
+        } else if pushed_any && !deferred_delta_cleanup {
+            sessions.clear_loss_resync_probe_horizon();
         }
         if deferred_delta_cleanup {
             sessions.set_delta_loss();

@@ -1807,6 +1807,10 @@ impl SessionTable {
             return Vec::new();
         }
         self.demoted_owner_rgs.insert(owner_rg_id);
+        // #19048: RG demotion changes ownership/export eligibility in place
+        // without emitting a delta, so any owed LossResync must restart from
+        // slot 0 (stream-scoped probe-first stays intact).
+        self.loss_resync_resume_slot = None;
         let mut demoted_keys = Vec::new();
         for key in self.owner_rg_session_keys(&[owner_rg_id]) {
             let Some(entry) = self.entry_by_key_mut(&key) else {

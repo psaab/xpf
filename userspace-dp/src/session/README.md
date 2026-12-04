@@ -1007,18 +1007,25 @@ The rest of the contract:
     page (`transient_consumer_stall_keeps_the_resync_owed_and_delivers_it_18780`).
     A disconnected stream does not re-arm (#14646;
     `bulk_refusal_on_a_disconnected_stream_does_not_owe_the_resync_18780`).
-  - Review cycle 3: the owed retry RESUMES at the refused row's slot (a fresh
-    loss episode restarts it at slot 0; an RG demote or re-activate, which
-    emits no delta, does not, see #19048) and first PROBES the stream with
-    one zero-wait push, deferring 10 ms between refused probes. Under churn
-    every export is a fresh, unprobed one, so a churning worker still pays
-    one bulk budget per iteration within the `* 2` envelope (#19048). So recurring
-    stalls cannot starve the suffix
-    (`recurring_stalls_cannot_starve_the_resync_suffix_18780`), and a worker
-    with no churn of its own no longer blocks one full budget per iteration
-    while its resync is owed
-    (`owed_retry_probes_a_stalled_consumer_without_waiting_18780`). Details in
-    `event_stream/README.md`.
+  - Review cycle 3 / #19048: the owed retry RESUMES at the refused row's slot
+    (a fresh loss episode or an RG demote/re-activate restarts it at slot 0;
+    other no-delta in-place rewrites such as forwarding revalidation or policy
+    rebinding do not) and first PROBES the stream with one zero-wait push,
+    deferring 10 ms between refused probes. Stream-scoped probe-first stays
+    armed across fresh loss episodes and RG flips within
+    `LOSS_RESYNC_PROBE_HORIZON_NS` (`HEARTBEAT_STALE_AFTER`, 5 s; refreshed on
+    each refused probe and cleared on clean export completion or expiry), so a
+    churning worker also pays 0 bulk waits per retry after the first refusal
+    (#19048). Recurring stalls cannot starve the suffix
+    (`recurring_stalls_cannot_starve_the_resync_suffix_18780`), a quiet worker
+    no longer blocks one full budget per iteration while its resync is owed
+    (`owed_retry_probes_a_stalled_consumer_without_waiting_18780`), fresh-loss
+    churn probes first and restarts from slot 0
+    (`fresh_loss_within_probe_horizon_probes_first_and_restarts_from_slot_0_19048`),
+    and RG activate/demote flips clear the resume slot
+    (`rg_activate_clears_owed_resume_slot_and_exports_rows_below_it_19048`,
+    `rg_demote_clears_owed_resume_slot_and_restarts_from_slot_0_19048`).
+    Details in `event_stream/README.md`.
   - The residual: while the stream stays unread, a cohort drains at 256 reaps
     per iteration of up to ~2 s (two budgets), and its rows keep their NAT
     ports and session-limit slots until reaped. Pressure-shed admission
