@@ -66,7 +66,7 @@ func (m *Manager) unintendedGenericXDP() map[int]string {
 // m.mu, uses resolveGenericDataMembers plus setGenericDataMembersLocked.
 //
 // The readiness reason itself is NOT cached here (Codex note: cached
-// readiness). genericDataMemberReasonsLocked checks the resolved members
+// readiness). genericDataMemberReasonsForRGLocked checks the resolved members
 // against the shim's LIVE generic-fallback record each time, so a post-
 // acceptance DetachXDP clears the blocker at once. This keeps only the member
 // map, which needs syscalls, and the last-logged reasons for the
@@ -153,18 +153,12 @@ func logGenericDataMembers(reasons []string) {
 	slog.Info("no RETH data member is in generic XDP mode any more", "issue", "#19110")
 }
 
-// genericDataMemberReasonsLocked returns the unscoped (node-wide) readiness
-// reasons, computed from the shim's LIVE record. Caller holds m.mu (lock order:
-// userspace m.mu, then the shim manager's own mutex, as for XDPLinks in the
-// refresh reconcile).
-func (m *Manager) genericDataMemberReasonsLocked(peerAlive bool) []string {
-	return m.genericDataMemberReasonsForRGLocked(peerAlive, 0)
-}
-
 // genericDataMemberReasonsForRGLocked returns the unintended-generic-XDP
-// readiness reasons scoped to rgID (#19176). When rgID <= 0 (node-wide query)
-// or when a member's owning RG cannot be determined from genericDataMemberCfg,
-// that member applies fail-closed. Caller holds m.mu.
+// readiness reasons scoped to rgID (#19176), computed from the shim's LIVE
+// record. When rgID <= 0 (node-wide query) or when a member's owning RG cannot
+// be determined from genericDataMemberCfg, that member applies fail-closed.
+// Caller holds m.mu (lock order: userspace m.mu, then the shim manager's own
+// mutex, as for XDPLinks in the refresh reconcile).
 func (m *Manager) genericDataMemberReasonsForRGLocked(peerAlive bool, rgID int) []string {
 	if !peerAlive || len(m.genericDataMemberNames) == 0 {
 		return nil

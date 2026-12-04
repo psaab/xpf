@@ -1008,18 +1008,12 @@ var (
 	ensureRethLinkLocalFn = ensureRethLinkLocalExcluding
 )
 
-// configuredRethLinkLocalIPsForVlan resolves a kernel VLAN sub-interface name
-// to every configured link-local on any unit mapped to its vlan-id
-// (duplicate vlan-ids scan all mapped units, mirroring
+// configuredRethLinkLocalIPsForVlanWithConfig resolves a kernel VLAN
+// sub-interface name (with exact-declared-first interface resolution against
+// cfg, #19010) to every configured link-local on any unit mapped to its
+// vlan-id (duplicate vlan-ids scan all mapped units, mirroring
 // rethSubIfaceNeedsLinkLocal). A name with no numeric vlan-id, or a vlan-id
 // no unit carries, yields nil.
-func configuredRethLinkLocalIPsForVlan(rethCfg *config.InterfaceConfig, subName string) []net.IP {
-	return configuredRethLinkLocalIPsForVlanWithConfig(nil, rethCfg, subName)
-}
-
-// configuredRethLinkLocalIPsForVlanWithConfig is
-// configuredRethLinkLocalIPsForVlan with exact-declared-first interface
-// resolution against cfg (#19010).
 func configuredRethLinkLocalIPsForVlanWithConfig(cfg *config.Config, rethCfg *config.InterfaceConfig, subName string) []net.IP {
 	if rethCfg == nil {
 		return nil

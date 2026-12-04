@@ -173,38 +173,6 @@ func joinNodePath(prefix string, keys []string) string {
 	return prefix + " " + joined
 }
 
-// renderNodePathFlat builds the human-readable path from a FLATTENED key path,
-// masking every secret VALUE token (#7395).
-//
-// It resolves secrecy through secretIndices (secret_classify.go) — the SAME
-// resolution the raw-AST display paths use, and the only one in the tree that is
-// AST-SHAPE INDEPENDENT. That is the whole point: `authentication-key <PSK>`
-// arrives either as ONE node whose Keys are ["authentication-key", "<PSK>"]
-// (flat-set) or as TWO chained nodes (hierarchical parse), and a predicate that
-// reads keys[0] matches the keyword in the first shape and the VALUE in the
-// second. secretIndices sees the flattened path, so both shapes resolve
-// identically.
-func renderNodePathFlat(fp []string) string {
-	clean := make([]string, len(fp))
-	for i, k := range fp {
-		clean[i] = sanitizeControlChars(k)
-	}
-	secIdxs := secretValueIndicesFlat(fp)
-	for idx := range secIdxs {
-		if idx >= 0 && idx < len(clean) {
-			clean[idx] = SecretRedacted
-		}
-	}
-	for _, idx := range urlLeafIndices(fp) {
-		if idx >= 0 && idx < len(clean) && !secIdxs[idx] {
-			if red := RedactURL(fp[idx]); red != fp[idx] {
-				clean[idx] = sanitizeControlChars(red)
-			}
-		}
-	}
-	return strings.Join(clean, " ")
-}
-
 // classifyControlCharNode renders the diagnostic path tokens for node n at
 // flattened path fp (base + n.Keys) and reports which local n.Keys indices
 // carry a credential whose raw value must be withheld from strict control-char

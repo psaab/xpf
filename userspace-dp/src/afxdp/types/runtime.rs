@@ -282,6 +282,7 @@ impl WgControlEntry {
 
     /// #17089: `Arc::ptr_eq` identity of the stored spawn capture's
     /// engine against `engine` (false with no capture).
+    #[cfg(test)]
     pub(in crate::afxdp) fn spawned_engine_is(
         &self,
         engine: &std::sync::Arc<crate::afxdp::wg::WgEngine>,
@@ -849,6 +850,7 @@ impl PassView<'_> {
 
     /// Whether a packet the classifier rejected belongs to a retained view
     /// other than this pass's own, i.e. must be parked for a held pass.
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn parks(&self, meta: &UserspaceDpMeta, disposition: PacketDisposition, now_ns: u64) -> bool {
         self.parks_with(self.prev_views, meta, disposition, now_ns)

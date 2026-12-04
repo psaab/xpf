@@ -1032,6 +1032,7 @@ fn judged_line_is_non_owner_gateway_fallback(
 /// drops this packet without claiming ownership of the peer's session.
 /// A transient translated alias may use the resolver's identity-checked
 /// original tuple; without that proof it remains checked against the wire key.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn source_nat_revocation_on_session_hit(
     forwarding: &ForwardingState,
@@ -1241,6 +1242,7 @@ fn reverse_companion_in_demotion_window_skew(
     )
 }
 
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn source_nat_revocation_on_session_hit_with_ingress(
     forwarding: &ForwardingState,
@@ -2011,6 +2013,7 @@ fn policy_kind_for_resolution(resolution: ForwardingResolution) -> PolicyRevalid
     }
 }
 
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn revalidate_zone_policy_on_session_hit(
     forwarding: &ForwardingState,

@@ -14,6 +14,7 @@
 
 use super::*;
 
+#[cfg(feature = "debug-log")]
 pub(in crate::afxdp) fn diagnose_raw_ring_state(
     sock_fd: c_int,
 ) -> Option<(u32, u32, u32, u32, u32, u32, u32, u32)> {
@@ -90,6 +91,7 @@ pub(in crate::afxdp) fn diagnose_raw_ring_state(
 }
 
 /// Count total entries in the BPF USERSPACE_SESSIONS map.
+#[cfg(feature = "debug-log")]
 pub(in crate::afxdp) fn count_bpf_session_entries(map_fd: c_int) -> u32 {
     let mut count = 0u32;
     let key_size = core::mem::size_of::<UserspaceSessionMapKey>();

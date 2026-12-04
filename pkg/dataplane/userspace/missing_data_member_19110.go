@@ -542,12 +542,6 @@ func sortedObsNames(obs map[string]memberObservation) []string {
 	return out
 }
 
-// missingDataMemberReasonsLocked is the unscoped (node-wide) readiness half.
-// Caller holds m.mu.
-func (m *Manager) missingDataMemberReasonsLocked(peerAlive bool) []string {
-	return m.missingDataMemberReasonsForRGLocked(peerAlive, 0)
-}
-
 // missingDataMemberReasonsForRGLocked is the readiness half scoped to rgID
 // (#19176). It serves the last observation pass's verdict under the leaf
 // memberObsMu lock and makes no syscall: every member applicable to rgID

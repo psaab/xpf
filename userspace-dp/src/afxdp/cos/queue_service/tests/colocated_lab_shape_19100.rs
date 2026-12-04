@@ -223,12 +223,6 @@ fn with_the_exact_class_idle_the_class_meets_gate_2_19100() {
     )]);
 }
 
-/// The claim the colocated instance may spend ahead of its local exact
-/// class: an equal part of the residual among the backlogged instances.
-fn lab_claim_gbit(instances: usize) -> f64 {
-    lab_residual_gbit() / instances as f64
-}
-
 /// #19100 v6-local: the colocated surplus's local fraction of a worker,
 /// `f = R / shaping` (R = shaping less the locally demanding exact rates).
 fn v6_local_fraction() -> f64 {

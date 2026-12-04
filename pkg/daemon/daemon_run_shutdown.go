@@ -285,14 +285,11 @@ func (d *Daemon) acquireApplySemForShutdownContext(ctx context.Context) (bool, e
 // healthy collector before the remaining backlog is dropped and counted.
 const slogShutdownDrainTimeout = 2 * time.Second
 
-// shutdownSlogHandler drains the async system-syslog writer and closes
-// its clients (#16083 fold). Without it, process exit silently discarded
-// records Handle had already accepted — neither delivered nor counted.
-// Nil-safe (handler never installed on early-abort paths before PHASE 1).
-func (d *Daemon) shutdownSlogHandler() {
-	d.shutdownSlogHandlerWithBudget(slogShutdownDrainTimeout)
-}
-
+// shutdownSlogHandlerWithBudget drains the async system-syslog writer within
+// budget and closes its clients (#16083 fold, #19108). Without it, process
+// exit silently discarded records Handle had already accepted — neither
+// delivered nor counted. Nil-safe (handler never installed on early-abort
+// paths before PHASE 1).
 func (d *Daemon) shutdownSlogHandlerWithBudget(budget time.Duration) {
 	if d.slogHandler == nil {
 		return

@@ -16,6 +16,7 @@ use super::{EVENT_FRAME_CAPACITY, EventFrame};
 
 impl EventFrame {
     /// Encode a SessionOpen (type 1) or SessionUpdate (type 3) frame.
+    #[cfg(test)]
     pub(crate) fn encode_session_open(
         seq: u64,
         key: &SessionKey,
@@ -82,6 +83,7 @@ impl EventFrame {
 
     /// #9412/#10888: an Update carries the same current close and handshake state
     /// as an Open while remaining distinct from an RT_FLOW SESSION_CREATE.
+    #[cfg(test)]
     pub(crate) fn encode_session_update(
         seq: u64,
         key: &SessionKey,
@@ -513,6 +515,7 @@ impl EventFrame {
     /// #19045 appends the 8-byte LE `session_id` after the ingress pair so
     /// streamed closes carry exact incarnation identity for fallback fencing
     /// and scoped deletes (older Go decoders length-skip the trailing 8 bytes).
+    #[cfg(test)]
     pub(crate) fn encode_session_close(
         seq: u64,
         key: &SessionKey,
@@ -535,6 +538,7 @@ impl EventFrame {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn encode_session_close_with_ingress(
         seq: u64,
         key: &SessionKey,
