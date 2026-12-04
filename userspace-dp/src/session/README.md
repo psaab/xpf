@@ -815,16 +815,29 @@ failover (#131), and #18722 does not change it.
   completed replica, reaps at the first crossed check after its applicable
   evidence becomes stale; a completed local row with no sibling activity
   reaps one window after its last local packet and emits its Close.
-- For rows using shared count evidence, windows longer than the worker's
-  computed cycle can observe the initial count change and keep once; the next
-  crossed check reaps. For shorter configured windows, an unchanged present
-  shared count receives only the bounded cadence grace and then reaps at the
-  next crossing. Completed local rows instead follow the sibling packet time:
-  a live sibling advances it even if max-only counts do not, and a frozen
-  timestamp expires after its packet-age bound. A node-level KEEP aligns both
-  halves' timestamp and evidence baselines but does not replace their
-  configured idle windows; different per-zone windows may reap in different
-  passes (cell: `mixed_zone_windows_may_reap_pair_halves_in_different_passes_18722`).
+- **One-window dead-flow reap (#18739).** `upsert_synced_import` seeds a fresh
+  imported row's `node_served_seen_local`, `node_served_seen_shared`,
+  `node_served_seen_shared_session_id`, and `node_served_seen_shared_generation`
+  baselines at install from the carried wire packet total (`fwd_packets +
+  rev_packets`), visible local evidence, and incarnation (`(session_id,
+  generation)`); a local install starts at 0, which is already exact. An
+  anchor-preserved same-incarnation re-import keeps its existing baselines
+  alongside `last_seen_ns` (tracking a bumped HA `generation` for the same
+  incarnation so periodic snapshot resends do not read as replacements). A dead
+  imported OPENING or established replica whose serving evidence never advances
+  after install therefore sees no change at its first crossed check and reaps in
+  ONE window instead of two. While serving continues (counts advancing at the
+  restamp cadence), live replicas keep surviving; once a live flow stops after
+  advancing inside a window, the next crossed check observes that final advance
+  and keeps once, then the following crossed check (one window later) reaps. For
+  shorter configured windows, an unchanged present shared count receives only
+  the bounded cadence grace and then reaps at the next crossing. Completed local
+  rows instead follow the sibling packet time: a live sibling advances it even
+  if max-only counts do not, and a frozen timestamp expires after its packet-age
+  bound. A node-level KEEP aligns both halves' timestamp and evidence baselines
+  but does not replace their configured idle windows; different per-zone windows
+  may reap in different passes (cell:
+  `mixed_zone_windows_may_reap_pair_halves_in_different_passes_18722`).
 
 Before #18722
 the arm re-stamped every row with cumulative proof to `now_ns` on every pass. An

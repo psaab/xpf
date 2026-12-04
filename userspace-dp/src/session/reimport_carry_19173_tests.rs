@@ -29,6 +29,7 @@ pub(super) fn base(now: u64) -> SessionInstall {
         now_ns: now,
         protocol: PROTO_TCP,
         tcp_flags: TCP_ACK,
+        generation: 0,
         session_id: WIRE_ID,
         tcp_close_class: 0,
         tcp_handshake_state: TcpHandshakeState::Established.to_wire(),

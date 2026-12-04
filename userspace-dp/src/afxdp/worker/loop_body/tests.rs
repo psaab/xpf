@@ -275,6 +275,7 @@ mod flow_cache_invalidation_tests {
                     now_ns: t0,
                     protocol: PROTO_TCP,
                     tcp_flags: 0,
+                    generation: 0,
                     session_id: id,
                     tcp_close_class: 0,
                     tcp_handshake_state: crate::session::TcpHandshakeState::Established.to_wire(),
@@ -482,6 +483,7 @@ mod flow_cache_invalidation_tests {
                     now_ns: t0,
                     protocol: PROTO_TCP,
                     tcp_flags: crate::tcp_flags::TCP_ACK,
+                    generation: 0,
                     session_id: id,
                     tcp_close_class: 0,
                     tcp_handshake_state: crate::session::TcpHandshakeState::Established

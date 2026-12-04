@@ -39,6 +39,7 @@ fn install(key: &SessionKey, origin: SessionOrigin, is_reverse: bool) -> Session
         now_ns: NOW,
         protocol: PROTO_UDP,
         tcp_flags: 0,
+        generation: 0,
         session_id: 0,
         tcp_close_class: 0,
         tcp_handshake_state: 0,

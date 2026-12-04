@@ -131,6 +131,7 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
                 now_ns: 1_000_000,
                 protocol: PROTO_TCP,
                 tcp_flags: 0x10,
+                generation: 0,
                 session_id: 185301,
                 tcp_close_class: 0,
                 tcp_handshake_state: TcpHandshakeState::HandshakePending.to_wire(),

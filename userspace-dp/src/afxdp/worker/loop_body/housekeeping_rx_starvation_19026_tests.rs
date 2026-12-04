@@ -786,6 +786,7 @@ fn close_drain_preserves_a_queued_replacement_19026() {
         now_ns: at,
         protocol: PROTO_TCP,
         tcp_flags: crate::tcp_flags::TCP_ACK,
+        generation: 0,
         session_id: id,
         tcp_close_class: 0,
         tcp_handshake_state: 0,

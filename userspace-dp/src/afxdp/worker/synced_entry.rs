@@ -188,7 +188,8 @@ impl SyncedSessionEntry {
     ///
     /// Consumes `self` and moves every field, exactly like the literals it
     /// replaces: no clone, and no policy-counter `Arc` bump on the import path.
-    /// `generation` is not part of an install and is dropped, as before.
+    /// #18739: `generation` is carried to seed `node_served_seen_shared_generation`
+    /// so the install baseline matches `shared_node_served_evidence::shared_incarnation`.
     pub(crate) fn into_session_install(self, now_ns: u64) -> crate::session::SessionInstall {
         crate::session::SessionInstall {
             key: self.key,
@@ -199,6 +200,7 @@ impl SyncedSessionEntry {
             now_ns,
             protocol: self.protocol,
             tcp_flags: self.tcp_flags,
+            generation: self.generation,
             session_id: self.session_id,
             tcp_close_class: self.tcp_close_class,
             tcp_handshake_state: self.tcp_handshake_state,

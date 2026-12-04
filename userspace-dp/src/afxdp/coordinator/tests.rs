@@ -12532,6 +12532,7 @@ fn late_reconciler_maps_shared_promote_for_worker_reserve_9718() {
             now_ns: 1_000_000,
             protocol: imported.protocol,
             tcp_flags: imported.tcp_flags,
+            generation: 0,
             session_id: LIVE_SESSION_ID,
             tcp_close_class: LIVE_CLOSE_CLASS,
             tcp_handshake_state: 0,

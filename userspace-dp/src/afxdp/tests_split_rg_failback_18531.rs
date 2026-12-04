@@ -226,6 +226,7 @@ fn imported_pair(forwarding: &ForwardingState, now_ns: u64, rewrite_src: Ipv4Add
                     now_ns,
                     protocol: PROTO_TCP,
                     tcp_flags: TCP_ACK,
+                    generation: 0,
                     session_id: e.session_id,
                     tcp_close_class: 0,
                     tcp_handshake_state: e.tcp_handshake_state,

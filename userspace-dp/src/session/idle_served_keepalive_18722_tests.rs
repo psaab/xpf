@@ -301,6 +301,7 @@ fn import_replica_pair(
                     now_ns,
                     protocol: crate::ip_proto::PROTO_TCP,
                     tcp_flags: 0,
+                    generation: 0,
                     session_id,
                     tcp_close_class: 0,
                     tcp_handshake_state: wire,
@@ -319,12 +320,11 @@ fn import_replica_pair(
 /// LIVE SHAPE 1 (udp, node1): an ESTABLISHED replica on a node that
 /// forwards its RG (the HA `Age` path), its tuple's shared row Established
 /// with FROZEN counts (the flow is dead). Both replica origins are
-/// covered. A replica is not the serving pair, so it takes the node-level
-/// arm: the window-1 check still reads the frozen counts as a change from
-/// the zero baseline and KEEPS it, the window-2 check REAPS it. RED on
-/// master: the cumulative node-level arm keeps it for ever.
+/// covered. #18739 seeds the local and shared baselines at install from the
+/// carried wire counters, so the window-1 crossed check sees no advance and
+/// REAPS both halves in ONE window.
 #[test]
-fn idle_established_replica_reaps_within_two_windows_18722() {
+fn idle_established_replica_reaps_in_one_window_18722() {
     for origin in [SessionOrigin::SyncImport, SessionOrigin::WorkerLocalImport] {
         let t0 = 1_000 * SEC;
         let mut table = SessionTable::new();
@@ -355,7 +355,7 @@ fn idle_established_replica_reaps_within_two_windows_18722() {
         let epoch = |_: i32| 0u32;
         let ha = ha_with(&node_served, &forwards, &epoch);
         let events = run_gc_events(&mut table, &ha, &forward, &reverse, t0, t0 + 10 * window);
-        assert_keep_then_reap(&events, t0, window, &format!("established {origin:?}"));
+        assert_reap_in_one_window(&events, t0, window, &format!("established {origin:?}"));
     }
 }
 
@@ -514,8 +514,8 @@ fn standby_holds_idle_replicas_regardless_of_activity_18722() {
 /// #18742 (seat U, NIT): promotion. A replica imported while this node is
 /// standby is held; then the RG moves here (forwarding flips with an epoch
 /// bump). SelfHeal re-stamps it at the promotion, so it gets a FULL window
-/// from the promotion before any check, then the replica contract (frozen
-/// counts: kept at window 1, reaped at window 2) applies from there.
+/// from the promotion before any check, then the #18739 one-window replica
+/// contract (frozen counts: reaped at window 1) applies from there.
 #[test]
 fn promotion_selfheals_then_ages_on_the_replica_contract_18722() {
     let t0 = 1_000 * SEC;
@@ -576,7 +576,7 @@ fn promotion_selfheals_then_ages_on_the_replica_contract_18722() {
         }
     }
     let healed = heal_at.expect("anti-vacuity: the promotion edge must self-heal the replica");
-    assert_keep_then_reap(&events, healed, window, "promoted replica");
+    assert_reap_in_one_window(&events, healed, window, "promoted replica");
 }
 
 /// #18671 interaction (merged in this branch): a moved session's packets
@@ -655,12 +655,11 @@ fn wire_keyed_hits_on_a_moved_session_advance_the_served_total_18722() {
 
 /// LIVE SHAPE 2 (udp, node0): an OPENING replica (20 s window) of the same
 /// dead flow, its shared row Established with frozen counts. THE BOUND IS
-/// EXACT: the window-1 crossed check still sees the counts as an advance
-/// over the zero baseline (the last activity before the flow went quiet), so
-/// it KEEPS both halves; the window-2 check sees no advance and reaps them.
-/// RED on master: every check keeps them, for ever.
+/// EXACT (#18739): install seeds both baselines from the carried wire counts,
+/// so the window-1 crossed check sees no advance and REAPS both halves in
+/// ONE window (about 20 s instead of 40 s).
 #[test]
-fn idle_opening_replica_reaps_within_two_windows_18722() {
+fn idle_opening_replica_reaps_in_one_window_18722() {
     for origin in [SessionOrigin::SyncImport, SessionOrigin::WorkerLocalImport] {
         let t0 = 1_000 * SEC;
         let mut table = SessionTable::new();
@@ -680,7 +679,7 @@ fn idle_opening_replica_reaps_within_two_windows_18722() {
         let epoch = |_: i32| 0u32;
         let ha = ha_with(&node_served, &forwards, &epoch);
         let events = run_gc_events(&mut table, &ha, &forward, &reverse, t0, t0 + 10 * window);
-        assert_keep_then_reap(&events, t0, window, &format!("{origin:?}"));
+        assert_reap_in_one_window(&events, t0, window, &format!("{origin:?}"));
     }
 }
 
@@ -708,6 +707,36 @@ fn run_gc_events(
         }
     }
     events
+}
+
+/// The exact one-window contract (#18739) for an imported dead flow whose
+/// evidence never advanced after install (or after SelfHeal): the first
+/// crossed check sees no advance over the install-seeded baseline and REAPS
+/// both halves immediately with zero keeps.
+fn assert_reap_in_one_window(
+    events: &[(&'static str, u64)],
+    anchor: u64,
+    window: u64,
+    label: &str,
+) {
+    let rel: Vec<_> = events
+        .iter()
+        .map(|(e, t)| (*e, (t - anchor) / SEC))
+        .collect();
+    assert_eq!(
+        events.len(),
+        1,
+        "#18739 {label}: expected exactly [reaped at the window-1 check] with zero keeps, got {rel:?} (seconds after anchor)"
+    );
+    let (reap_ev, reaped_at) = events[0];
+    assert_eq!(
+        reap_ev, "reaped",
+        "#18739 {label}: the window-1 check must REAP the row, got {rel:?}"
+    );
+    assert!(
+        reaped_at > anchor + window && reaped_at <= anchor + window + 2 * SEC,
+        "#18739 {label}: the reap must be the first crossed check, one window after anchor, got {rel:?}"
+    );
 }
 
 /// The exact two-window contract after `quiet` (the last advance the
@@ -746,8 +775,9 @@ fn assert_keep_then_reap(events: &[(&'static str, u64)], quiet: u64, window: u64
 }
 
 /// #18742 case 2 (coordinator): a DEAD flow whose companion is removed
-/// FIRST. Both halves are kept once at the window-1 check (+21 s; the arm
-/// keeps the pair together). Then the forward half is removed before the
+/// FIRST. The shared row advances once (80 -> 100) before the window-1 check
+/// (+21 s), so both halves are kept once (the arm keeps the pair together),
+/// and then freezes at 100. Then the forward half is removed before the
 /// next check (+30 s), the way its own owner's Close or reap removes it.
 /// Its counters were the reverse half's local contributor, so that
 /// contributor VANISHES. Absent is not a change, so the reverse half still
@@ -764,7 +794,8 @@ fn a_removed_companion_is_not_activity_18722() {
         TcpHandshakeState::Opening.to_wire(),
         t0,
     );
-    let frozen = shared_established(80);
+    // Advance once above the install-seeded 80 baseline, then freeze at 100.
+    let frozen = shared_established(100);
     let node_served = move |_: &SessionKey| frozen;
     let forwards = |_: i32| true;
     let epoch = |_: i32| 0u32;
@@ -882,6 +913,7 @@ fn import_row(
                 now_ns,
                 protocol: key.protocol,
                 tcp_flags: 0,
+                generation: 0,
                 session_id: if is_reverse { 0x9_8722 } else { 0x8_8722 },
                 tcp_close_class: close_class,
                 tcp_handshake_state: wire,
@@ -933,8 +965,10 @@ fn pair_exception_closing_companion_is_not_aligned_18722() {
         table.entry_by_key(&reverse).expect("reverse").closing,
         "premise: the companion is closing"
     );
-    let frozen = shared_established(80);
-    let node_served = move |_: &SessionKey| frozen;
+    // Advance shared above the install-seeded 80 baseline so forward is
+    // genuinely kept at +21 s and updates its own shared baseline to 100.
+    let advanced = shared_established(100);
+    let node_served = move |_: &SessionKey| advanced;
     let forwards = |_: i32| true;
     let epoch = |_: i32| 0u32;
     let ha = ha_with(&node_served, &forwards, &epoch);
@@ -947,6 +981,14 @@ fn pair_exception_closing_companion_is_not_aligned_18722() {
         table.last_pop_stats().kept_alive_by_companion > 0,
         "premise: the forward half was kept at +21 s"
     );
+    assert_eq!(
+        table
+            .entry_by_key(&forward)
+            .expect("forward")
+            .node_served_seen_shared,
+        100,
+        "premise: forward updated its shared baseline to 100"
+    );
     let rev = table
         .entry_by_key(&reverse)
         .expect("the closing companion is still present");
@@ -957,8 +999,8 @@ fn pair_exception_closing_companion_is_not_aligned_18722() {
     );
     assert_eq!(
         (rev.node_served_seen_local, rev.node_served_seen_shared),
-        (0, 0),
-        "#18722: a closing companion does not take the pair baselines"
+        (80, 80),
+        "#18722/#18739: a closing companion retains its install-seeded baselines and does not take forward's (80, 100)"
     );
 }
 /// A GC-only keep advances `last_seen_ns` to schedule the next expiry pass,
@@ -1394,6 +1436,7 @@ fn import_replica_pair_with_id(
                     now_ns,
                     protocol: crate::ip_proto::PROTO_TCP,
                     tcp_flags: 0,
+                    generation: 0,
                     session_id,
                     tcp_close_class: 0,
                     tcp_handshake_state: wire,
@@ -1621,4 +1664,226 @@ fn completed_local_waits_for_dynamic_sibling_evidence_cycle_18742() {
         table.last_pop_stats().kept_alive_by_companion > 0,
         "anti-vacuity: the post-pass keep must come from shared sibling evidence"
     );
+}
+
+/// #18739 edge cases at session-table level:
+/// 1. Reverse-before-forward pair import still seeds both halves to the exact
+///    evidence total so a dead pair reaps in one window.
+/// 2. A pre-existing `node_served_stamps` entry on the forward key is included
+///    in `node_served_seen_local` when the reverse split replica installs, so a
+///    frozen stamp reaps in one window while a post-install +1 stamp keeps once.
+/// 3. An anchor-preserved same-incarnation re-import carrying higher counts
+///    keeps the prior baseline alongside `last_seen_ns` so window 1 still sees
+///    the live advance; a dead snapshot resend bumping `generation` only still
+///    reaps in one window.
+#[test]
+fn preexisting_stamp_and_reverse_first_import_seed_baseline_18739() {
+    let t0 = 1_000 * SEC;
+    let forwards = |_: i32| true;
+    let epoch = |_: i32| 0u32;
+
+    // 1. Reverse imported BEFORE forward: both halves still reap in one window.
+    {
+        let mut table = SessionTable::new();
+        let forward = key_v4();
+        let reverse = reverse_session_key(&forward, crate::nat::NatDecision::default());
+        for (key, is_reverse) in [(&reverse, true), (&forward, false)] {
+            let mut metadata = super::tests::metadata();
+            metadata.is_reverse = is_reverse;
+            assert!(table.upsert_synced_with_origin(
+                SessionInstall {
+                    key: key.clone(),
+                    decision: super::tests::decision(),
+                    metadata,
+                    source_nat_static: None,
+                    origin: SessionOrigin::SyncImport,
+                    now_ns: t0,
+                    protocol: crate::ip_proto::PROTO_TCP,
+                    tcp_flags: 0,
+                    generation: 5,
+                    session_id: 0x18739,
+                    tcp_close_class: 0,
+                    tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                    persistent_lease_hold: None,
+                    fwd_packets: 30,
+                    rev_packets: 20,
+                },
+                false,
+            ));
+        }
+        assert_eq!(
+            table.node_served_evidence(&reverse).local_served,
+            Some(50),
+            "premise: reverse reads forward's 50 local packets"
+        );
+        assert_eq!(
+            table.node_served_baselines_for_test(&reverse),
+            Some((50, 50, 0x18739, 5)),
+            "#18739: reverse-first install must match local/shared/incarnation evidence"
+        );
+        let frozen = NodeServedEvidence {
+            handshake_wire: TcpHandshakeState::Established.to_wire(),
+            shared_established: true,
+            shared_served: Some(50),
+            shared_incarnation: Some((0x18739, 5)),
+            ..NodeServedEvidence::default()
+        };
+        let node_served = move |_: &SessionKey| frozen;
+        let ha = ha_with(&node_served, &forwards, &epoch);
+        let window = table
+            .entry_by_key(&forward)
+            .expect("forward")
+            .expires_after_ns;
+        let events = run_gc_events(&mut table, &ha, &forward, &reverse, t0, t0 + 5 * window);
+        assert_reap_in_one_window(&events, t0, window, "reverse-first opening import");
+    }
+
+    // 2. Pre-existing stamp on forward key before lone reverse replica import:
+    //    frozen stamp reaps in one window; post-install +1 stamp keeps once.
+    for post_install_stamp_bump in [false, true] {
+        let mut table = SessionTable::new();
+        let forward = key_v4();
+        let reverse = reverse_session_key(&forward, crate::nat::NatDecision::default());
+        table.note_node_served_handshake(&forward, TcpHandshakeState::Established.to_wire(), 7);
+        let mut metadata = super::tests::metadata();
+        metadata.is_reverse = true;
+        assert!(table.upsert_synced_with_origin(
+            SessionInstall {
+                key: reverse.clone(),
+                decision: super::tests::decision(),
+                metadata,
+                source_nat_static: None,
+                origin: SessionOrigin::SyncImport,
+                now_ns: t0,
+                protocol: crate::ip_proto::PROTO_TCP,
+                tcp_flags: 0,
+                generation: 0,
+                session_id: 0x28739,
+                tcp_close_class: 0,
+                tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: 40,
+                rev_packets: 40,
+            },
+            false,
+        ));
+        assert_eq!(
+            table.node_served_evidence(&reverse).local_served,
+            Some(7),
+            "premise: lone reverse with pre-existing stamp sees local_served = Some(7)"
+        );
+        assert_eq!(
+            table.node_served_baselines_for_test(&reverse).map(|b| b.0),
+            Some(7),
+            "#18739: lone reverse install must seed node_served_seen_local to the visible stamp (7)"
+        );
+        if post_install_stamp_bump {
+            table.note_node_served_handshake(&forward, TcpHandshakeState::Established.to_wire(), 8);
+        }
+        let node_served = |_: &SessionKey| NodeServedEvidence::default();
+        let ha = ha_with(&node_served, &forwards, &epoch);
+        let window = table
+            .entry_by_key(&reverse)
+            .expect("reverse")
+            .expires_after_ns;
+        let mut events = Vec::new();
+        let mut now = t0;
+        while now < t0 + 5 * window {
+            now += SEC;
+            let _ = table.expire_stale_entries_ha(now, Some(&ha));
+            if table.last_pop_stats().kept_alive_by_companion > 0 {
+                events.push(("kept", now));
+            }
+            if table.entry_by_key(&reverse).is_none() {
+                events.push(("reaped", now));
+                break;
+            }
+        }
+        if post_install_stamp_bump {
+            assert_keep_then_reap(&events, t0, window, "stamp-bumped lone reverse");
+        } else {
+            assert_reap_in_one_window(&events, t0, window, "frozen-stamp lone reverse");
+        }
+    }
+
+    // 3. Anchor-preserved same-incarnation re-import:
+    //    (a) live re-import raising counts (50 -> 70) at +10 s preserves the
+    //        t0 baseline (50) alongside last_seen_ns=t0 so window 1 keeps;
+    //    (b) dead snapshot resend bumping generation (5 -> 6) with unchanged
+    //        counts (50) updates seen_shared_generation to 6 so window 1 reaps.
+    for live_count_advance in [false, true] {
+        let mut table = SessionTable::new();
+        let forward = key_v4();
+        let reverse = reverse_session_key(&forward, crate::nat::NatDecision::default());
+        let install_pair =
+            |table: &mut SessionTable, at: u64, generation: u64, fwd: u64, rev: u64| {
+                for (key, is_reverse) in [(&forward, false), (&reverse, true)] {
+                    let mut metadata = super::tests::metadata();
+                    metadata.is_reverse = is_reverse;
+                    assert!(table.upsert_synced_with_origin(
+                        SessionInstall {
+                            key: key.clone(),
+                            decision: super::tests::decision(),
+                            metadata,
+                            source_nat_static: None,
+                            origin: SessionOrigin::SyncImport,
+                            now_ns: at,
+                            protocol: crate::ip_proto::PROTO_TCP,
+                            tcp_flags: 0,
+                            generation,
+                            session_id: 0x38739,
+                            tcp_close_class: 0,
+                            tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                            persistent_lease_hold: None,
+                            fwd_packets: fwd,
+                            rev_packets: rev,
+                        },
+                        false,
+                    ));
+                }
+            };
+        install_pair(&mut table, t0, 5, 30, 20);
+        let shared_total = Cell::new(50u64);
+        let shared_gen = Cell::new(5u64);
+        let node_served = |_: &SessionKey| NodeServedEvidence {
+            handshake_wire: TcpHandshakeState::Established.to_wire(),
+            shared_established: true,
+            shared_served: Some(shared_total.get()),
+            shared_incarnation: Some((0x38739, shared_gen.get())),
+            ..NodeServedEvidence::default()
+        };
+        let ha = ha_with(&node_served, &forwards, &epoch);
+        let window = table
+            .entry_by_key(&forward)
+            .expect("forward")
+            .expires_after_ns;
+        let mut events = Vec::new();
+        let mut now = t0;
+        while now < t0 + 5 * window {
+            now += SEC;
+            if now == t0 + 10 * SEC {
+                if live_count_advance {
+                    shared_total.set(70);
+                    shared_gen.set(6);
+                    install_pair(&mut table, now, 6, 40, 30);
+                } else {
+                    shared_gen.set(6);
+                    install_pair(&mut table, now, 6, 30, 20);
+                }
+            }
+            let _ = table.expire_stale_entries_ha(now, Some(&ha));
+            if table.last_pop_stats().kept_alive_by_companion > 0 {
+                events.push(("kept", now));
+            }
+            if table.entry_by_key(&forward).is_none() && table.entry_by_key(&reverse).is_none() {
+                events.push(("reaped", now));
+                break;
+            }
+        }
+        if live_count_advance {
+            assert_keep_then_reap(&events, t0, window, "live count-advancing re-import");
+        } else {
+            assert_reap_in_one_window(&events, t0, window, "dead generation-bumping re-import");
+        }
+    }
 }

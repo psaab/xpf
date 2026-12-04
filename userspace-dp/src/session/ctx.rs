@@ -40,6 +40,12 @@ pub(crate) struct SessionInstall {
     pub(crate) now_ns: u64,
     pub(crate) protocol: u8,
     pub(crate) tcp_flags: u8,
+    /// #18739: HA install generation carried from `SyncedSessionEntry` so
+    /// `node_served_seen_shared_generation` seeds to match
+    /// `shared_node_served_evidence::shared_incarnation` at install. 0 for
+    /// local / `WorkerLocalImport` / legacy rows. Only
+    /// `upsert_synced_with_origin` consults it.
+    pub(crate) generation: u64,
     /// #5212: the ORIGINATING node's stable RT_FLOW session id, carried across
     /// the HA session-sync wire so a peer-synced session ADOPTS the peer's id
     /// rather than minting a fresh node-local one — making the SESSION_CREATE

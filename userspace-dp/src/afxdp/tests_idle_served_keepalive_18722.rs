@@ -1073,3 +1073,196 @@ fn shared_node_served_singleton_lookup_stays_bounded_after_collision_growth_1866
     assert!(evidence.shared_established);
     assert_eq!(evidence.shared_served, Some(1));
 }
+
+/// #18739: pin the install-seeded node-served baselines directly against the
+/// production `shared_node_served_evidence` builder (and `SessionTable::node_served_evidence`),
+/// across both `SyncImport` (nonzero HA generation) and `WorkerLocalImport`
+/// (zero generation), for both plain and SNAT-translated pairs.
+///
+/// 1. Parity pin: right after `SyncedSessionEntry::into_session_install` ->
+///    `upsert_synced_with_origin`, both halves' seeded baselines equal the exact
+///    `(local_served, shared_served, shared_incarnation)` read from the real
+///    evidence builders.
+/// 2. Dead flow: with the shared row frozen at its install counts, both halves
+///    reap at the window-1 crossed check with ZERO keeps (one-window contract).
+/// 3. +1 packet sensitivity: a single packet restamp via
+///    `restamp_shared_packet_counts_batch` before window 1 keeps the pair at
+///    window 1 (catches a too-high seed), and once frozen again it reaps at
+///    window 2.
+#[test]
+fn imported_opening_replica_seed_matches_shared_evidence_and_reaps_in_one_window_18739() {
+    let t0 = 1_000 * SEC;
+    let window = 20 * SEC;
+    let snat = crate::nat::NatDecision {
+        rewrite_src: Some("203.0.113.9".parse().expect("snat ip")),
+        rewrite_src_port: Some(41_873),
+        ..crate::nat::NatDecision::default()
+    };
+
+    for (label, origin, generation, nat) in [
+        (
+            "sync-plain",
+            crate::session::SessionOrigin::SyncImport,
+            7u64,
+            crate::nat::NatDecision::default(),
+        ),
+        (
+            "sync-snat",
+            crate::session::SessionOrigin::SyncImport,
+            11u64,
+            snat,
+        ),
+        (
+            "worker-local-plain",
+            crate::session::SessionOrigin::WorkerLocalImport,
+            0u64,
+            crate::nat::NatDecision::default(),
+        ),
+        (
+            "worker-local-snat",
+            crate::session::SessionOrigin::WorkerLocalImport,
+            0u64,
+            snat,
+        ),
+    ] {
+        for advance_by_one in [false, true] {
+            let forward = test_key();
+            let reverse = crate::session::reverse_session_key(&forward, nat);
+            let mut fwd_decision = decision();
+            fwd_decision.nat = nat;
+            let mut rev_decision = decision();
+            rev_decision.nat = nat.reverse(
+                forward.src_ip,
+                forward.dst_ip,
+                forward.src_port,
+                forward.dst_port,
+            );
+            let mut rev_meta = test_metadata();
+            rev_meta.is_reverse = true;
+
+            let mut shared_forward = serving_row(&forward);
+            shared_forward.decision = fwd_decision;
+            shared_forward.origin = origin;
+            shared_forward.session_id = 0x18739;
+            shared_forward.generation = generation;
+            shared_forward.fwd_packets = 40;
+            shared_forward.rev_packets = 35;
+
+            let mut shared_reverse = shared_forward.clone();
+            shared_reverse.key = reverse.clone();
+            shared_reverse.decision = rev_decision;
+            shared_reverse.metadata = rev_meta;
+
+            let store = SharedServedStore::new();
+            store.publish(&shared_forward);
+            store.publish(&shared_reverse);
+
+            // Install Opening replicas through the production `into_session_install`
+            // path (matching the #16223 split-posture shape where the shared row
+            // is Established with 40+35=75 packets and the local replica is Opening).
+            let mut table = SessionTable::new();
+            let mut install_fwd = shared_forward.clone();
+            install_fwd.tcp_handshake_state = TcpHandshakeState::Opening.to_wire();
+            let mut install_rev = shared_reverse.clone();
+            install_rev.tcp_handshake_state = TcpHandshakeState::Opening.to_wire();
+            assert!(table.upsert_synced_with_origin(install_fwd.into_session_install(t0), false));
+            assert!(table.upsert_synced_with_origin(install_rev.into_session_install(t0), false));
+            assert_eq!(
+                table.timeout_secs_for(&forward),
+                20,
+                "{label}: premise opening window"
+            );
+            assert_eq!(
+                table.timeout_secs_for(&reverse),
+                20,
+                "{label}: premise opening window"
+            );
+
+            // 1. Direct evidence-builder parity pin on BOTH halves.
+            for (half, key) in [("forward", &forward), ("reverse", &reverse)] {
+                let local_ev = table.node_served_evidence(key);
+                let shared_ev = store.evidence(key);
+                assert_eq!(
+                    local_ev.local_served,
+                    Some(75),
+                    "{label} {half}: local evidence must sum fwd+rev (40+35=75)"
+                );
+                assert!(
+                    shared_ev.shared_established,
+                    "{label} {half}: production shared evidence must see Established"
+                );
+                assert_eq!(
+                    shared_ev.shared_served,
+                    Some(75),
+                    "{label} {half}: production shared evidence must report 75"
+                );
+                assert_eq!(
+                    shared_ev.shared_incarnation,
+                    Some((0x18739, generation)),
+                    "{label} {half}: production shared evidence must report (session_id, generation)"
+                );
+                assert_eq!(
+                    table.node_served_baselines_for_test(key),
+                    Some((
+                        local_ev.local_served.expect("local_served"),
+                        shared_ev.shared_served.expect("shared_served"),
+                        shared_ev.shared_incarnation.expect("incarnation").0,
+                        shared_ev.shared_incarnation.expect("incarnation").1,
+                    )),
+                    "#18739 {label} {half}: install-seeded baselines must match evidence builders exactly"
+                );
+            }
+
+            let node_served = |key: &SessionKey| store.evidence(key);
+            let forwards = |_: i32| true;
+            let epoch = |_: i32| 0u32;
+            let ha = ExpireHaContext {
+                node_active: true,
+                forwards_rg: &forwards,
+                epoch_of: &epoch,
+                ceiling_mult: STALE_SYNCED_CEILING_MULT,
+                ceiling_abs_ns: STALE_SYNCED_CEILING_ABS_NS,
+                node_served: &node_served,
+                shared_row: &|_| None,
+                fence_evidence_cadence_ns: 0,
+            };
+
+            let mut events: Vec<(&'static str, u64)> = Vec::new();
+            let mut now = t0;
+            while now < t0 + 5 * window {
+                now += SEC;
+                if advance_by_one && now == t0 + 10 * SEC {
+                    crate::afxdp::shared_ops::restamp_shared_packet_counts_batch(
+                        &store.sessions,
+                        &store.forward_wire_aliases,
+                        table.session_id_namespace(),
+                        &[(forward.clone(), nat, 41, 35, now, 0x18739)],
+                    );
+                }
+                let _ = table.expire_stale_entries_ha(now, Some(&ha));
+                if table.last_pop_stats().kept_alive_by_companion > 0 {
+                    events.push(("kept", (now - t0) / SEC));
+                }
+                if table.entry_with_origin(&forward).is_none()
+                    && table.entry_with_origin(&reverse).is_none()
+                {
+                    events.push(("reaped", (now - t0) / SEC));
+                    break;
+                }
+            }
+            if advance_by_one {
+                assert_eq!(
+                    events,
+                    vec![("kept", 21), ("reaped", 42)],
+                    "#18739 {label}: a +1 packet restamp before window 1 must keep once then reap"
+                );
+            } else {
+                assert_eq!(
+                    events,
+                    vec![("reaped", 21)],
+                    "#18739 {label}: a dead imported replica must reap at window 1 with zero keeps"
+                );
+            }
+        }
+    }
+}

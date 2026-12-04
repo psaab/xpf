@@ -511,6 +511,7 @@ fn ha_import_unknown_evidence_fails_open_16042() {
                 now_ns: now,
                 protocol: PROTO_TCP,
                 tcp_flags: 0,
+                generation: 0,
                 session_id: 42,
                 tcp_close_class: 0,
                 tcp_handshake_state: TcpHandshakeState::HandshakePending.to_wire(),

@@ -1158,6 +1158,7 @@ mod persistent_pressure_shed_17683_tests {
                 now_ns: 2_000_000_000,
                 protocol: crate::ip_proto::PROTO_TCP,
                 tcp_flags: crate::tcp_flags::TCP_ACK,
+                generation: 0,
                 session_id: 0,
                 tcp_close_class: 0,
                 tcp_handshake_state: 0,

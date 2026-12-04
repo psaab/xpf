@@ -1231,6 +1231,7 @@ fn run_stage_seeded(
                 now_ns: install_ns,
                 protocol,
                 tcp_flags,
+                generation: 0,
                 session_id: 18656,
                 tcp_close_class: 0,
                 tcp_handshake_state: crate::session::TcpHandshakeState::HandshakePending.to_wire(),
@@ -1293,6 +1294,7 @@ fn run_stage_seeded(
                 now_ns: install_ns,
                 protocol,
                 tcp_flags,
+                generation: 0,
                 session_id: 18656,
                 tcp_close_class: 0,
                 tcp_handshake_state: crate::session::TcpHandshakeState::HandshakePending

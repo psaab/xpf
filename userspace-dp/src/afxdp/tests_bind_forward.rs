@@ -3129,6 +3129,7 @@ fn a_sibling_workers_replica_carries_zero_counters_for_a_live_session_7919() {
                 now_ns: t0,
                 protocol: replicated.protocol,
                 tcp_flags: replicated.tcp_flags,
+                generation: 0,
                 session_id: replicated.session_id,
                 tcp_close_class: 0,
                 tcp_handshake_state: 0,

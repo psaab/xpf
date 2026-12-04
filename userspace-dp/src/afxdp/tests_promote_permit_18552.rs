@@ -1417,6 +1417,7 @@ impl PollFixture {
                         now_ns,
                         protocol: PROTO_TCP,
                         tcp_flags: rg::TCP_ACK,
+                        generation: 0,
                         session_id: entry.session_id,
                         tcp_close_class: 0,
                         tcp_handshake_state: entry.tcp_handshake_state,

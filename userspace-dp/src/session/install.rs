@@ -782,7 +782,9 @@ impl SessionTable {
                 // expiry check. Pairs that become CLOSING later are
                 // seeded at that transition instead.
                 closing_counters_seen: 0,
-                // #18722/#18742: no node-level evidence baseline has run yet.
+                // #18722/#18742/#18739: a local install starts with zero
+                // counters and no carried shared evidence; 0 is already the
+                // exact baseline visible at install.
                 node_served_seen_local: 0,
                 node_served_seen_shared: 0,
                 node_served_seen_shared_session_id: 0,
@@ -911,6 +913,7 @@ impl SessionTable {
                 now_ns,
                 protocol,
                 tcp_flags,
+                generation: 0,
                 // #5212: this legacy convenience wrapper carries no wire id, so
                 // the receiver allocs a fresh node-local one (the real HA path
                 // threads the peer's id via `handle_upsert_synced`).
@@ -1013,6 +1016,7 @@ impl SessionTable {
             now_ns,
             protocol,
             tcp_flags,
+            generation: wire_generation,
             session_id: wire_session_id,
             tcp_close_class: wire_close_class,
             tcp_handshake_state: wire_handshake_state,
@@ -1133,6 +1137,7 @@ impl SessionTable {
             preserved_held_wheel_last_seen_ns,
             preserved_held_wheel_expires_after_ns,
             preserved_held_wheel_first_held_ns,
+            preserved_node_served,
         ) = if wire_session_id != 0 {
             match self.entry_by_key(&key) {
                 Some(existing) => {
@@ -1171,6 +1176,24 @@ impl SessionTable {
                         // the hint only if its idle deadline, timeout, and
                         // HOLD anchor still match; otherwise it invalidates
                         // the old tick and schedules a current check.
+                        //
+                        // #18739: preserve the existing node-served baselines
+                        // alongside `last_seen_ns`. A re-import that keeps the
+                        // old idle anchor must not raise the baseline to a
+                        // newer count (hiding a live advance that occurred
+                        // inside the window) nor reset it to a stale lower
+                        // snapshot count. When the same incarnation's HA
+                        // snapshot resend bumps `wire_generation`, track the
+                        // higher generation so the resend does not read as a
+                        // replacement on the next expiry check.
+                        let preserved_shared_generation =
+                            if existing.node_served_seen_shared_session_id == wire_session_id {
+                                existing
+                                    .node_served_seen_shared_generation
+                                    .max(wire_generation)
+                            } else {
+                                existing.node_served_seen_shared_generation
+                            };
                         (
                             Some(existing.last_seen_ns),
                             Some(existing.last_packet_seen_ns),
@@ -1180,15 +1203,22 @@ impl SessionTable {
                             Some(existing.held_wheel_last_seen_ns),
                             Some(existing.held_wheel_expires_after_ns),
                             Some(existing.held_wheel_first_held_ns),
+                            Some((
+                                existing.node_served_seen_local,
+                                existing.node_served_seen_shared,
+                                existing.node_served_seen_shared_session_id,
+                                preserved_shared_generation,
+                                existing.node_served_last_change_ns,
+                            )),
                         )
                     } else {
-                        (None, None, 0, None, None, None, None, None)
+                        (None, None, 0, None, None, None, None, None, None)
                     }
                 }
-                None => (None, None, 0, None, None, None, None, None),
+                None => (None, None, 0, None, None, None, None, None, None),
             }
         } else {
-            (None, None, 0, None, None, None, None, None)
+            (None, None, 0, None, None, None, None, None, None)
         };
         // A primary-liveness frame renews the HOLD ceiling without changing
         // the preserved inactivity anchor above.
@@ -1227,6 +1257,34 @@ impl SessionTable {
         // clears it, for the epoch-carry compare below.
         let previous_leak_incarnation = self.leak_incarnation(&key).unwrap_or(0);
         let previous = self.remove_entry(&key, RemovalKind::Replace);
+        let wire_packet_total = wire_fwd_packets.saturating_add(wire_rev_packets);
+        // #18739: seed the node-served baselines at install so the first
+        // crossed expiry check compares against the evidence already visible
+        // at install rather than 0, letting an idle imported replica reap in
+        // one window instead of two. Computed after `remove_entry` so any
+        // cleared stamp on `key` is already retired. An anchor-preserved
+        // same-incarnation re-import keeps its existing baselines above.
+        let (
+            node_served_seen_local,
+            node_served_seen_shared,
+            node_served_seen_shared_session_id,
+            node_served_seen_shared_generation,
+            node_served_last_change_ns,
+        ) = preserved_node_served.unwrap_or_else(|| {
+            let seeded_local = self.seed_local_served_for_install(
+                &key,
+                decision.nat,
+                metadata.is_reverse,
+                wire_packet_total,
+            );
+            (
+                seeded_local,
+                wire_packet_total,
+                wire_session_id,
+                wire_generation,
+                0,
+            )
+        });
         // #5212 (completes the #4915 follow-up): ADOPT the originating node's
         // session id when it rides the HA session-sync wire, so a session that
         // opens on the primary and closes on the standby after a failover
@@ -1406,12 +1464,14 @@ impl SessionTable {
                 } else {
                     0
                 },
-                // #18722/#18742: no node-level evidence baseline has run yet.
-                node_served_seen_local: 0,
-                node_served_seen_shared: 0,
-                node_served_seen_shared_session_id: 0,
-                node_served_seen_shared_generation: 0,
-                node_served_last_change_ns: 0,
+                // #18722/#18742/#18739: seeded at install from the carried
+                // packet total, incarnation, and visible local evidence (or
+                // preserved across an anchor-preserved re-import).
+                node_served_seen_local,
+                node_served_seen_shared,
+                node_served_seen_shared_session_id,
+                node_served_seen_shared_generation,
+                node_served_last_change_ns,
                 // #2749: a re-imported synced entry observes its own ToS / TCP
                 // flags once local traffic forwards through it (the peer's
                 // observed values are not carried on the HA session-sync delta).
@@ -1506,6 +1566,76 @@ impl SessionTable {
             self.session_limit_inc(session_limit_zone, index_key.src_ip, index_key.dst_ip);
         }
         true
+    }
+
+    /// #18739: compute the `node_served_seen_local` baseline matching what
+    /// `SessionTable::node_served_evidence` will read for this imported row.
+    ///
+    /// `node_served_evidence` sums two local contributors:
+    /// - `local_packets`: the pair's canonical forward row's `fwd + rev`
+    ///   counters (for a forward row being installed now, `wire_packet_total`;
+    ///   for a reverse row, its existing forward companion's live counters if
+    ///   present, else `wire_packet_total` when no stamp exists so a
+    ///   reverse-before-forward pair import matches the forward row about to
+    ///   install right after — and if no forward row arrives, `local_served`
+    ///   is `None` so this baseline is never compared).
+    /// - `stamp_packets`: any pre-existing `node_served_stamps` entry on
+    ///   `key` or its plain-reverse companion (O(1) skipped when the map is
+    ///   empty).
+    fn seed_local_served_for_install(
+        &self,
+        key: &SessionKey,
+        nat: crate::nat::NatDecision,
+        is_reverse: bool,
+        wire_packet_total: u64,
+    ) -> u64 {
+        let mut stamp_packets = 0u64;
+        let mut stamp_found = false;
+        if !self.node_served_stamps.is_empty() {
+            if let Some(&(_, rev)) = self.node_served_stamps.get(key) {
+                stamp_packets = stamp_packets.max(rev);
+                stamp_found = true;
+            }
+            let companion_key = reverse_session_key(key, crate::nat::NatDecision::default());
+            if companion_key != *key
+                && let Some(&(_, rev)) = self.node_served_stamps.get(&companion_key)
+            {
+                stamp_packets = stamp_packets.max(rev);
+                stamp_found = true;
+            }
+        }
+        let local_packets = if !is_reverse {
+            wire_packet_total
+        } else {
+            let fwd_key = reverse_session_key(key, nat);
+            if let Some(fwd) = self.entry_by_key_quiet(&fwd_key) {
+                fwd.counters
+                    .fwd_packets
+                    .saturating_add(fwd.counters.rev_packets)
+            } else if stamp_found {
+                0
+            } else {
+                wire_packet_total
+            }
+        };
+        local_packets.saturating_add(stamp_packets)
+    }
+
+    /// #18739: read the node-served baselines seeded on `key`:
+    /// `(seen_local, seen_shared, seen_shared_session_id, seen_shared_generation)`.
+    #[cfg(test)]
+    pub(crate) fn node_served_baselines_for_test(
+        &self,
+        key: &SessionKey,
+    ) -> Option<(u64, u64, u64, u64)> {
+        self.entry_by_key(key).map(|e| {
+            (
+                e.node_served_seen_local,
+                e.node_served_seen_shared,
+                e.node_served_seen_shared_session_id,
+                e.node_served_seen_shared_generation,
+            )
+        })
     }
 
     /// #9856: build (but do not push) the Open delta the owner-RG export
