@@ -475,9 +475,9 @@ pub(crate) struct CoSQueueStatus {
     // JSON tags MUST match the Go mirror
     // (pkg/dataplane/userspace/protocol.go) byte-for-byte.
     //
-    // AGGREGATION contract: all three fields are MAX-merged — across
+    // AGGREGATION contract: all four fields are MAX-merged — across
     // worker instances (worker/cos/queue_row.rs) and across workers
-    // (coordinator/mod.rs). Each worker instance measures its OWN
+    // (coordinator/cos_leases.rs). Each worker instance measures its OWN
     // queue runtime's delay; the row therefore reports the
     // worst-instance value, which is the right gate semantics (a
     // Phase-2 per-worker CoDel would act on exactly that instance).
@@ -491,12 +491,21 @@ pub(crate) struct CoSQueueStatus {
     // has not popped for >= 2 windows at snapshot time, so a stale
     // reading cannot outlive the backlog that produced it.
     // `sojourn_peak_ns` is the lifetime maximum (same contract as
-    // `active_flow_buckets_peak`); `sojourn_ewma_ns` is a shift-add
-    // EWMA (alpha = 1/8) over pops.
+    // `active_flow_buckets_peak`); `sojourn_window_peak_ns` (#19024)
+    // is the maximum since the previous status publish, reset at
+    // publish so a historical high-water mark cannot mask later
+    // smaller spikes on a long-lived helper; `sojourn_ewma_ns` is a
+    // shift-add EWMA (alpha = 1/8) over pops.
     #[serde(rename = "sojourn_ewma_ns", default)]
     pub sojourn_ewma_ns: u64,
     #[serde(rename = "sojourn_peak_ns", default)]
     pub sojourn_peak_ns: u64,
+    #[serde(
+        rename = "sojourn_window_peak_ns",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub sojourn_window_peak_ns: u64,
     #[serde(rename = "sojourn_windowed_min_ns", default)]
     pub sojourn_windowed_min_ns: u64,
     // #1830 (g): bucket-vs-flow occupancy telemetry, distinguishing SFQ

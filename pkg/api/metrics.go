@@ -566,10 +566,12 @@ type xpfCollector struct {
 	cosEqualFlowSuppressedGrantBytes     *prometheus.Desc
 	cosEqualFlowStaleOrTagMismatchEvents *prometheus.Desc
 	cosEqualFlowFailOpen                 *prometheus.Desc
-	// #1829 Phase 1: dequeue-time sojourn gauges. The windowed-min
-	// gauge is the Phase-2 gate metric (standing-queue estimator).
+	// #1829 Phase 1 / #19024: dequeue-time sojourn gauges. The windowed-min
+	// gauge is the Phase-2 gate metric (standing-queue estimator); the
+	// windowed peak captures the peak since the previous status publish.
 	cosSojournEwmaNS        *prometheus.Desc
 	cosSojournPeakNS        *prometheus.Desc
+	cosSojournWindowPeakNS  *prometheus.Desc
 	cosSojournWindowedMinNS *prometheus.Desc
 	// #1830 (g): bucket-vs-flow occupancy gauges for flow-fair CoS
 	// queues (collision-vs-demand unfairness diagnosis).

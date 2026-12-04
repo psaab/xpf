@@ -190,6 +190,11 @@ func (c *xpfCollector) initCoSDescriptors() {
 		"Lifetime maximum per-packet queue sojourn measured at dequeue on this CoS queue, ns, MAX-merged across workers (#1829).",
 		[]string{"ifindex", "queue_id"}, nil,
 	)
+	c.cosSojournWindowPeakNS = prometheus.NewDesc(
+		"xpf_userspace_cos_sojourn_window_peak_ns",
+		"Maximum per-packet queue sojourn observed since the previous status publish on this CoS queue (reset at each worker status publish), ns, MAX-merged across workers (#19024).",
+		[]string{"ifindex", "queue_id"}, nil,
+	)
 	c.cosSojournWindowedMinNS = prometheus.NewDesc(
 		"xpf_userspace_cos_sojourn_windowed_min_ns",
 		"Minimum per-packet queue sojourn over the last 1-2 100 ms windows on this CoS queue, ns, MAX-merged across workers (worst instance). CoDel's standing-queue estimator and the #1829 Phase-2 gate metric: a value persistently above codel-target is standing-queue evidence; 0 means no pops in the last ~2 windows (no standing queue).",

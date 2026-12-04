@@ -443,6 +443,7 @@ var collectorDescCoS = []int{
 	xpfCollectorDescFieldIndex("cosEqualFlowFailOpen"),
 	xpfCollectorDescFieldIndex("cosSojournEwmaNS"),
 	xpfCollectorDescFieldIndex("cosSojournPeakNS"),
+	xpfCollectorDescFieldIndex("cosSojournWindowPeakNS"),
 	xpfCollectorDescFieldIndex("cosSojournWindowedMinNS"),
 	xpfCollectorDescFieldIndex("cosFlowFairBucketsOccupied"),
 	xpfCollectorDescFieldIndex("cosFlowFairFlowsActive"),

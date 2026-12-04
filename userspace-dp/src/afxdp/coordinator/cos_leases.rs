@@ -337,6 +337,8 @@ where
                 // sustain a standing queue".
                 q.sojourn_ewma_ns = q.sojourn_ewma_ns.max(queue.sojourn_ewma_ns);
                 q.sojourn_peak_ns = q.sojourn_peak_ns.max(queue.sojourn_peak_ns);
+                q.sojourn_window_peak_ns =
+                    q.sojourn_window_peak_ns.max(queue.sojourn_window_peak_ns);
                 q.sojourn_windowed_min_ns = q
                     .sojourn_windowed_min_ns
                     .max(queue.sojourn_windowed_min_ns);

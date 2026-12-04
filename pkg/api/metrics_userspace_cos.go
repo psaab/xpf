@@ -282,6 +282,8 @@ func (c *xpfCollector) emitCoSQueueTelemetry(
 			prometheus.GaugeValue, float64(queue.SojournEwmaNS), ifindexLabel, queueLabel)
 		c.emitConstMetric(ch, c.cosSojournPeakNS,
 			prometheus.GaugeValue, float64(queue.SojournPeakNS), ifindexLabel, queueLabel)
+		c.emitConstMetric(ch, c.cosSojournWindowPeakNS,
+			prometheus.GaugeValue, float64(queue.SojournWindowPeakNS), ifindexLabel, queueLabel)
 		c.emitConstMetric(ch, c.cosSojournWindowedMinNS,
 			prometheus.GaugeValue, float64(queue.SojournWindowedMinNS), ifindexLabel, queueLabel)
 	}

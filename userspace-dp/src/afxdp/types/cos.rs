@@ -1541,6 +1541,11 @@ pub(in crate::afxdp) struct CoSQueueSojourn {
     /// Lifetime maximum per-pop sojourn, ns. Same lifetime contract
     /// as `active_flow_buckets_peak`.
     pub(in crate::afxdp) peak_ns: u64,
+    /// #19024: maximum per-pop sojourn since the previous status
+    /// publish, ns. Reset to 0 on status publish (`take_window_peak`)
+    /// so a historical high-water mark in `peak_ns` cannot mask later
+    /// smaller spikes on a long-lived helper.
+    pub(in crate::afxdp) window_peak_ns: u64,
     /// Running minimum of the CURRENT window. `u64::MAX` = no pops
     /// recorded in this window yet.
     pub(in crate::afxdp) win_cur_min_ns: u64,
@@ -1556,6 +1561,7 @@ impl Default for CoSQueueSojourn {
         Self {
             ewma_ns: 0,
             peak_ns: 0,
+            window_peak_ns: 0,
             win_cur_min_ns: u64::MAX,
             win_prev_min_ns: u64::MAX,
             win_flip_ns: 0,
@@ -1578,7 +1584,7 @@ impl CoSQueueSojourn {
     /// constructions, pre-upgrade items) and is skipped entirely —
     /// plan invariant 10: a zero timestamp must never turn into a
     /// huge bogus sojourn. Cost on the common path: one compare, one
-    /// subtract, two shifts/adds, two compares.
+    /// subtract, two shifts/adds, three compares.
     #[inline]
     pub(in crate::afxdp) fn record(&mut self, enqueue_ns: u64, now_ns: u64) {
         if enqueue_ns == 0 {
@@ -1588,6 +1594,9 @@ impl CoSQueueSojourn {
         self.ewma_ns = self.ewma_ns - (self.ewma_ns >> 3) + (sojourn >> 3);
         if sojourn > self.peak_ns {
             self.peak_ns = sojourn;
+        }
+        if sojourn > self.window_peak_ns {
+            self.window_peak_ns = sojourn;
         }
         let since_flip = now_ns.saturating_sub(self.win_flip_ns);
         if since_flip >= COS_SOJOURN_WINDOW_NS {
@@ -1606,6 +1615,17 @@ impl CoSQueueSojourn {
         if sojourn < self.win_cur_min_ns {
             self.win_cur_min_ns = sojourn;
         }
+    }
+
+    /// Snapshot-and-reset the publish-window peak (#19024). Returns the
+    /// maximum sojourn recorded since the previous status publish and
+    /// zeroes `window_peak_ns` so the next publish window starts fresh
+    /// while lifetime `peak_ns` remains monotonic. Runs on the owner
+    /// worker thread inside `build_worker_cos_statuses` (single-writer,
+    /// zero atomics).
+    #[inline]
+    pub(in crate::afxdp) fn take_window_peak(&mut self) -> u64 {
+        std::mem::take(&mut self.window_peak_ns)
     }
 
     /// Snapshot-side export of the windowed minimum: the smallest

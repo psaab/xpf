@@ -3526,6 +3526,7 @@ fn wire_invariant_default_specimens() {
             equal_flow_target_policy: "16132-policy".into(),
             lease_v8_worker_requested_bytes: vec![4],
             lease_v8_worker_granted_bytes: vec![5],
+            sojourn_window_peak_ns: 6,
             ..Default::default()
         }),
     );
@@ -4166,21 +4167,34 @@ fn cos_queue_status_sojourn_roundtrip_1829() {
     let status = CoSQueueStatus {
         sojourn_ewma_ns: 2_500_000,
         sojourn_peak_ns: 9_000_000,
+        sojourn_window_peak_ns: 4_200_000,
         sojourn_windowed_min_ns: 1_750_000,
         ..Default::default()
     };
     let value: serde_json::Value = serde_json::to_value(&status).expect("serialize CoSQueueStatus");
     assert_eq!(value["sojourn_ewma_ns"], 2_500_000u64);
     assert_eq!(value["sojourn_peak_ns"], 9_000_000u64);
+    assert_eq!(value["sojourn_window_peak_ns"], 4_200_000u64);
     assert_eq!(value["sojourn_windowed_min_ns"], 1_750_000u64);
     let back: CoSQueueStatus = serde_json::from_value(value).expect("deserialize CoSQueueStatus");
     assert_eq!(back.sojourn_ewma_ns, 2_500_000);
     assert_eq!(back.sojourn_peak_ns, 9_000_000);
+    assert_eq!(back.sojourn_window_peak_ns, 4_200_000);
     assert_eq!(back.sojourn_windowed_min_ns, 1_750_000);
 
-    // Pre-#1829 payload (keys absent) must decode with zero defaults.
+    // Pre-#1829 / pre-#19024 payload (keys absent) must decode with zero defaults,
+    // and default CoSQueueStatus must omit sojourn_window_peak_ns when 0
+    // (skip_serializing_if = "crate::protocol::u64_is_zero" keeps default
+    // wire specimens byte-identical).
     let mut legacy_value =
         serde_json::to_value(CoSQueueStatus::default()).expect("serialize default CoSQueueStatus");
+    assert!(
+        !legacy_value
+            .as_object()
+            .expect("CoSQueueStatus serializes to an object")
+            .contains_key("sojourn_window_peak_ns"),
+        "default CoSQueueStatus must omit zero sojourn_window_peak_ns",
+    );
     for key in [
         "sojourn_ewma_ns",
         "sojourn_peak_ns",
@@ -4196,6 +4210,7 @@ fn cos_queue_status_sojourn_roundtrip_1829() {
         serde_json::from_value(legacy_value).expect("pre-#1829 payload decodes");
     assert_eq!(legacy.sojourn_ewma_ns, 0);
     assert_eq!(legacy.sojourn_peak_ns, 0);
+    assert_eq!(legacy.sojourn_window_peak_ns, 0);
     assert_eq!(legacy.sojourn_windowed_min_ns, 0);
 }
 

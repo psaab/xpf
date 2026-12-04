@@ -1734,6 +1734,7 @@
     "runnable_instances": 0,
     "sojourn_ewma_ns": 0,
     "sojourn_peak_ns": 0,
+    "sojourn_window_peak_ns": 6,
     "sojourn_windowed_min_ns": 0,
     "surplus_deficit_bytes": 0,
     "transmit_rate_bytes": 0,

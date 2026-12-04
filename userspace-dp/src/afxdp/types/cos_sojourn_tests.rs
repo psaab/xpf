@@ -117,5 +117,52 @@ fn clock_skew_enqueue_after_now_saturates_to_zero() {
     let base = 10 * COS_SOJOURN_WINDOW_NS;
     s.record(base + 1_000_000, base);
     assert_eq!(s.peak_ns, 0);
+    assert_eq!(s.window_peak_ns, 0);
     assert_eq!(s.windowed_min_export(base), 0);
+}
+
+#[test]
+fn window_peak_tracks_and_resets_on_take_preserving_lifetime_peak_19024() {
+    // Structural invariant: CoSQueueSojourn fits inside a single 64-byte
+    // cache line (6 plain u64 fields, zero locks/atomics).
+    assert_eq!(
+        std::mem::size_of::<CoSQueueSojourn>(),
+        48,
+        "CoSQueueSojourn must remain 6x u64 (fits in one 64-byte cache line)",
+    );
+
+    let mut s = CoSQueueSojourn::default();
+    let base = 500 * COS_SOJOURN_WINDOW_NS; // 50 s
+
+    // Window 1: big spike (38.5 s, matching #18683 run 4) followed by smaller sample (2 ms).
+    let spike1 = 38_500_000_000u64;
+    s.record(base - spike1, base);
+    s.record(base - 2_000_000, base);
+    assert_eq!(s.peak_ns, spike1);
+    assert_eq!(s.window_peak_ns, spike1);
+
+    // Status publish snapshots window_peak_ns and resets it to 0,
+    // while lifetime peak_ns stays at the high-water mark.
+    assert_eq!(s.take_window_peak(), spike1);
+    assert_eq!(s.window_peak_ns, 0);
+    assert_eq!(s.peak_ns, spike1);
+
+    // Window 2: no pops -> window peak stays 0, lifetime peak unchanged.
+    assert_eq!(s.take_window_peak(), 0);
+    assert_eq!(s.peak_ns, spike1);
+
+    // Window 3: smaller spike (5ms) is visible in window_peak_ns even
+    // though it is far below lifetime peak_ns.
+    let t3 = base + COS_SOJOURN_WINDOW_NS;
+    s.record(t3 - 5_000_000, t3);
+    s.record(t3 - 1_000_000, t3);
+    assert_eq!(s.window_peak_ns, 5_000_000);
+    assert_eq!(s.peak_ns, spike1);
+    assert_eq!(s.take_window_peak(), 5_000_000);
+    assert_eq!(s.window_peak_ns, 0);
+    assert_eq!(s.peak_ns, spike1);
+
+    // enqueue_ns == 0 must not pollute window_peak_ns either.
+    s.record(0, t3 + 1_000_000);
+    assert_eq!(s.window_peak_ns, 0);
 }

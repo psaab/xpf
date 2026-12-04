@@ -19,7 +19,7 @@ Interface: reth0.80
            Drops: flow_share=0  buffer=0  ecn_marked=0
     4      7      bandwidth-10mb  1         yes    yes        10.00 Mb/s     32.00 KiB  3            4.00 KiB      1         1       77         2.00 KiB
            Drops: flow_share=3  buffer=2  ecn_marked=7
-           Sojourn: win_min=800ns  ewma=1.5us  peak=2.0ms
+           Sojourn: win_min=800ns  ewma=1.5us  peak=2.0ms  win_peak=500.0us
            Surplus sharing: no
            Equal-flow:     enforced=yes  policy=strict  target=8.00 Mb/s  max_worker_cap=2.00 KiB  cap_hits=5  suppressed_bytes=900  fail_open=-
            OwnerProfile: drain_p50=1us  drain_p99=16us  drain_invocations=100

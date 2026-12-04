@@ -103,6 +103,7 @@ func goldenCoSSummaryStatus() *userspace.ProcessStatus {
 
 						SojournEwmaNS:        1500,
 						SojournPeakNS:        2_000_000,
+						SojournWindowPeakNS:  500_000,
 						SojournWindowedMinNS: 800,
 
 						WaterfillPhase1Admissions:         40,

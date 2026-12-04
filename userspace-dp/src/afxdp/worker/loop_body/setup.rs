@@ -293,7 +293,7 @@ pub(super) fn worker_loop_setup(
         .unwrap_or(-1);
     let last_cos_status_ns = monotonic_nanos();
     cos_status.store(Arc::new(build_worker_cos_statuses(
-        &bindings,
+        &mut bindings,
         forwarding.as_ref(),
         last_cos_status_ns,
     )));
