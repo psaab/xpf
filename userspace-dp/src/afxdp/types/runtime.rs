@@ -1445,8 +1445,9 @@ pub(in crate::afxdp) fn empty_worker_commands_by_id() -> &'static WorkerCommandQ
     &EMPTY
 }
 
+#[cfg(any(test, feature = "debug-log"))]
 #[derive(Default)]
-pub(in crate::afxdp) struct DebugPollCounters {
+pub(crate) struct DebugPollCounters {
     pub(in crate::afxdp) rx: u64,
     pub(in crate::afxdp) tx: u64,
     pub(in crate::afxdp) forward: u64,
@@ -1518,7 +1519,6 @@ pub(in crate::afxdp) struct DebugPollCounters {
     pub(in crate::afxdp) ha_inactive: u64,
     pub(in crate::afxdp) no_egress_binding: u64,
     pub(in crate::afxdp) build_fail: u64,
-    #[cfg_attr(not(feature = "debug-log"), expect(dead_code, reason = "#17195: read only by DbgCounters::accumulate in the debug-log gated module; dead without debug-log, so expect fires if that module is removed or a non-gated reader appears"))]
     pub(in crate::afxdp) tx_err: u64,
     pub(in crate::afxdp) metadata_err: u64,
     pub(in crate::afxdp) disposition_other: u64,
@@ -1526,15 +1526,11 @@ pub(in crate::afxdp) struct DebugPollCounters {
     pub(in crate::afxdp) enqueue_inplace: u64,
     pub(in crate::afxdp) enqueue_direct: u64,
     pub(in crate::afxdp) enqueue_copy: u64,
-    pub(in crate::afxdp) rx_from_trust: u64,
-    pub(in crate::afxdp) rx_from_wan: u64,
-    pub(in crate::afxdp) fwd_trust_to_wan: u64,
-    pub(in crate::afxdp) fwd_wan_to_trust: u64,
     pub(in crate::afxdp) nat_applied_snat: u64,
     pub(in crate::afxdp) nat_applied_dnat: u64,
     pub(in crate::afxdp) nat_applied_none: u64,
-    #[cfg_attr(not(feature = "debug-log"), expect(dead_code, reason = "#17195: read only by DbgCounters::accumulate in the debug-log gated module; dead without debug-log, so expect fires if that module is removed or a non-gated reader appears"))]
     pub(in crate::afxdp) frame_build_none: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) rx_tcp_rst: u64,
     #[expect(dead_code, reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)")]
     pub(in crate::afxdp) tx_tcp_rst: u64,
@@ -1554,16 +1550,35 @@ pub(in crate::afxdp) struct DebugPollCounters {
     pub(in crate::afxdp) rx_max_frame: u32,
     pub(in crate::afxdp) tx_max_frame: u32,
     pub(in crate::afxdp) seg_needed_but_none: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) wan_return_hits: u64,
     #[expect(dead_code, reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)")]
     pub(in crate::afxdp) wan_return_misses: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) rx_tcp_fin: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) rx_tcp_synack: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) rx_tcp_zero_window: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) fwd_tcp_fin: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) fwd_tcp_rst: u64,
+    #[cfg(feature = "debug-log")]
     pub(in crate::afxdp) fwd_tcp_zero_window: u64,
 }
+
+/// #17303 (R4-Q10-05): zero-sized placeholder in release builds without
+/// `debug-log`. Production readers (`debug_report::DbgCounters::accumulate`)
+/// exist only under `feature = "debug-log"`, while unit tests observe the real
+/// struct under `cfg(test)`. Every per-packet write goes through `dbg_count!`,
+/// which expands to `{}` here (zero stack traffic, zero stores).
+#[cfg(not(any(test, feature = "debug-log")))]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct DebugPollCounters;
+
+#[cfg(not(any(test, feature = "debug-log")))]
+const _: () = assert!(std::mem::size_of::<DebugPollCounters>() == 0);
 
 /// #945: shared/passed-through context for `poll_binding_process_descriptor`.
 ///
@@ -1666,6 +1681,13 @@ pub(in crate::afxdp) struct WorkerContext<'a> {
 
 /// #945: mutable telemetry context for `poll_binding_process_descriptor`.
 pub(in crate::afxdp) struct TelemetryContext<'a> {
+    #[cfg_attr(
+        not(any(test, feature = "debug-log")),
+        expect(
+            dead_code,
+            reason = "#17303: DebugPollCounters is zero-sized with no readers in release builds without debug-log"
+        )
+    )]
     pub(in crate::afxdp) dbg: &'a mut DebugPollCounters,
     pub(in crate::afxdp) counters: &'a mut BatchCounters,
 }

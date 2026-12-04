@@ -35,6 +35,7 @@
 // guarantee-guard invariants.
 
 mod cookie_reply;
+#[cfg(any(test, feature = "debug-log"))]
 mod debug_log_throttle;
 mod embedded_icmp;
 pub(in crate::afxdp) mod filter;
@@ -78,10 +79,13 @@ mod rx_telemetry;
 pub(in crate::afxdp) mod session_admission;
 mod session_hit_authority;
 
+#[cfg(feature = "debug-log")]
 use debug_log_throttle::{policy_deny_debug_log_allowed, session_miss_debug_log_allowed};
+#[cfg(test)]
+pub(in crate::afxdp) use embedded_icmp::enforce_queued_embedded_icmp_policy;
 pub(in crate::afxdp) use embedded_icmp::{
-    EmbeddedIcmpArrival, EmbeddedIcmpReversal, enforce_queued_embedded_icmp_policy,
-    queued_embedded_icmp_identity,
+    EmbeddedIcmpArrival, EmbeddedIcmpReversal, QueuedEmbeddedIcmpPolicyVerdict,
+    enforce_queued_embedded_icmp_policy_verdict, queued_embedded_icmp_identity,
     related_forward_zones, try_reverse_embedded_icmp_error,
 };
 use flow_cache_hit::{FlowCacheOutcome, InlineTxBindings, InlineTxTarget, stage_flow_cache_hit};
@@ -487,14 +491,16 @@ pub(in crate::afxdp) fn record_queued_embedded_icmp_refusal(
         return;
     };
     match resolution.disposition {
-        ForwardingDisposition::LocalDelivery => telemetry.dbg.local += 1,
-        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::PolicyDenied => {
-            telemetry.dbg.policy_deny += 1;
-        }
-        ForwardingDisposition::HAInactive => telemetry.dbg.ha_inactive += 1,
-        ForwardingDisposition::NoRoute => telemetry.dbg.no_route += 1,
-        ForwardingDisposition::MissingNeighbor => telemetry.dbg.missing_neigh += 1,
-        _ => telemetry.dbg.disposition_other += 1,
+        ForwardingDisposition::LocalDelivery => dbg_count!(telemetry.dbg.local += 1),
+        ForwardingDisposition::PolicyDenied => dbg_count!(telemetry.dbg.policy_deny += 1),
+        ForwardingDisposition::HAInactive => dbg_count!(telemetry.dbg.ha_inactive += 1),
+        ForwardingDisposition::NoRoute => dbg_count!(telemetry.dbg.no_route += 1),
+        ForwardingDisposition::MissingNeighbor => dbg_count!(telemetry.dbg.missing_neigh += 1),
+        // #17303: ForwardCandidate is not a PolicyDenied disposition; an actual
+        // zone-policy refusal on a queued embedded-ICMP candidate is counted
+        // explicitly by the caller on `QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied`.
+        ForwardingDisposition::ForwardCandidate => {}
+        _ => dbg_count!(telemetry.dbg.disposition_other += 1),
     }
     if resolution.disposition != ForwardingDisposition::ForwardCandidate {
         record_forwarding_disposition(
@@ -2043,8 +2049,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 log,
                                 now_ns,
                             ) {
-                                telemetry.dbg.local += 1;
-                                telemetry.dbg.policy_deny += 1;
+                                dbg_count!(telemetry.dbg.local += 1);
+                                dbg_count!(telemetry.dbg.policy_deny += 1);
                                 telemetry.counters.touched = true;
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
@@ -2393,8 +2399,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 lo0_log,
                                 now_ns,
                             ) {
-                                telemetry.dbg.local += 1;
-                                telemetry.dbg.policy_deny += 1;
+                                dbg_count!(telemetry.dbg.local += 1);
+                                dbg_count!(telemetry.dbg.policy_deny += 1);
                                 telemetry.counters.touched = true;
                                 if let Some(admission) = admission_to_commit.take() {
                                     worker_ctx
@@ -2427,8 +2433,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 ),
                                 JunosHostLocalPolicy::Dropped
                             ) {
-                                telemetry.dbg.local += 1;
-                                telemetry.dbg.policy_deny += 1;
+                                dbg_count!(telemetry.dbg.local += 1);
+                                dbg_count!(telemetry.dbg.policy_deny += 1);
                                 telemetry.counters.touched = true;
                                 if let Some(admission) = admission_to_commit.take() {
                                     worker_ctx
@@ -3124,7 +3130,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             })
                         {
                             binding.scratch.scratch_recycle.push(desc.addr);
-                            telemetry.dbg.policy_deny += 1;
+                            dbg_count!(telemetry.dbg.policy_deny += 1);
                             telemetry.counters.record_transit_ipsec_fence_drop();
                             continue;
                         }
@@ -3162,7 +3168,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             continue;
                         }
                         telemetry.counters.session_hits += 1;
-                        telemetry.dbg.session_hit += 1;
+                        dbg_count!(telemetry.dbg.session_hit += 1);
                         // #9519/#10670: may THIS packet act for the session it
                         // hit? A session belongs to the zone that admitted it.
                         // Direct arrivals resolve their live zone; a stamped
@@ -3502,7 +3508,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             || foreign_arrival_zone.is_some();
                         if resolved.created {
                             telemetry.counters.session_creates += 1;
-                            telemetry.dbg.session_create += 1;
+                            dbg_count!(telemetry.dbg.session_create += 1);
                             // Mirror new session to BPF conntrack map for
                             // `show security flow session` zone/interface display.
                             // #2008 M5: resolve the application id from the
@@ -3551,10 +3557,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             );
                         }
                         // Log first N session hits from WAN (return path)
-                        if cfg!(feature = "debug-log")
-                            && meta.ingress_ifindex == 6
-                            && telemetry.dbg.wan_return_hits < 5
-                        {
+                        #[cfg(feature = "debug-log")]
+                        if meta.ingress_ifindex == 6 && telemetry.dbg.wan_return_hits < 5 {
                             telemetry.dbg.wan_return_hits += 1;
                             debug_log!(
                                 "DBG WAN_RETURN_HIT[{}]: {}:{} -> {}:{} proto={} tcp_flags=0x{:02x} nat=({:?},{:?}) rev={}",
@@ -3849,7 +3853,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         resolved.decision.nat,
                                         &mut binding.scratch.scratch_filter_revoked_keys,
                                     );
-                                    telemetry.dbg.filter_revoked_sessions += 1;
+                                    dbg_count!(telemetry.dbg.filter_revoked_sessions += 1);
                                 }
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
@@ -4078,7 +4082,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // POLICY_DENY event: no policy denied
                                     // it. Count and recycle only.
                                     ForeignHitVerdict::DropForeign => {
-                                        telemetry.dbg.foreign_authority_drops += 1;
+                                        dbg_count!(telemetry.dbg.foreign_authority_drops += 1);
                                         binding.scratch.scratch_recycle.push(desc.addr);
                                         continue;
                                     }
@@ -4098,7 +4102,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             deny,
                                             now_ns,
                                         );
-                                        telemetry.dbg.foreign_authority_drops += 1;
+                                        dbg_count!(telemetry.dbg.foreign_authority_drops += 1);
                                         binding.scratch.scratch_recycle.push(desc.addr);
                                         continue;
                                     }
@@ -4171,7 +4175,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             if revocation.reason
                                 == policy_revalidation::PolicyRevocationReason::ZonePolicy
                             {
-                                telemetry.dbg.policy_revoked_sessions += 1;
+                                dbg_count!(telemetry.dbg.policy_revoked_sessions += 1);
                                 binding
                                     .live
                                     .policy_revoked_sessions
@@ -4187,7 +4191,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             if revocation.reason
                                 == policy_revalidation::PolicyRevocationReason::StaleSourceNat
                             {
-                                telemetry.dbg.snat_revoked_sessions += 1;
+                                dbg_count!(telemetry.dbg.snat_revoked_sessions += 1);
                                 binding
                                     .live
                                     .snat_revoked_sessions
@@ -4221,7 +4225,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 deny,
                                 now_ns,
                             );
-                            telemetry.dbg.policy_deny += 1;
+                            dbg_count!(telemetry.dbg.policy_deny += 1);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -4248,7 +4252,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     now_ns,
                                 );
                             }
-                            telemetry.dbg.policy_deny += 1;
+                            dbg_count!(telemetry.dbg.policy_deny += 1);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -4299,7 +4303,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             == ForwardingDisposition::LocalDelivery
                         {
                             if solicited_exempt {
-                                telemetry.dbg.solicited_tun_origin_exempt += 1;
+                                dbg_count!(telemetry.dbg.solicited_tun_origin_exempt += 1);
                             }
                             // #3609: the per-interface host-inbound override is
                             // keyed by the LOGICAL unit ifindex; resolve the
@@ -4443,13 +4447,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             worker_id,
                                         );
                                     }
-                                    telemetry.dbg.local += 1;
+                                    dbg_count!(telemetry.dbg.local += 1);
                                     // #3610/M07: account the host-inbound deny on
                                     // its OWN debug counter, NOT `policy_deny` —
                                     // conflating host-inbound drops with security-
                                     // policy denies sent dataplane investigations
                                     // down the wrong path.
-                                    telemetry.dbg.host_inbound_deny += 1;
+                                    dbg_count!(telemetry.dbg.host_inbound_deny += 1);
                                     // #3326: account the host-inbound deny so
                                     // `GlobalCtrHostInboundDeny` (REST/Prometheus/
                                     // `show security flow statistics`) reflects the
@@ -4536,8 +4540,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 worker_id,
                                             );
                                         }
-                                        telemetry.dbg.local += 1;
-                                        telemetry.dbg.policy_deny += 1;
+                                        dbg_count!(telemetry.dbg.local += 1);
+                                        dbg_count!(telemetry.dbg.policy_deny += 1);
                                         binding.scratch.scratch_recycle.push(desc.addr);
                                         continue;
                                     }
@@ -4620,8 +4624,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     worker_id,
                                 );
                             }
-                            telemetry.dbg.local += 1;
-                            telemetry.dbg.policy_deny += 1;
+                            dbg_count!(telemetry.dbg.local += 1);
+                            dbg_count!(telemetry.dbg.policy_deny += 1);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -4913,7 +4917,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         };
                         if let Some(resolved) = adopted {
                             telemetry.counters.session_misses += 1;
-                            telemetry.dbg.session_miss += 1;
+                            dbg_count!(telemetry.dbg.session_miss += 1);
                             // #16217: mark the session fabric-established at
                             // adoption so every subsequent packet (flow-cache
                             // hit revalidation and session-hit re-resolve)
@@ -4948,7 +4952,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             resolved.decision
                         } else {
                         telemetry.counters.session_misses += 1;
-                        telemetry.dbg.session_miss += 1;
+                        dbg_count!(telemetry.dbg.session_miss += 1);
                         if !input_filter_denied_before_screens {
                             match stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
                                 Some(flow),
@@ -5663,7 +5667,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         if nat64_match.is_some()
                             && resolution.disposition == ForwardingDisposition::LocalDelivery
                         {
-                            telemetry.dbg.policy_deny += 1;
+                            dbg_count!(telemetry.dbg.policy_deny += 1);
                             telemetry.counters.touched = true;
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
@@ -6097,8 +6101,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             now_ns,
                                         );
                                     }
-                                    telemetry.dbg.local += 1;
-                                    telemetry.dbg.policy_deny += 1;
+                                    dbg_count!(telemetry.dbg.local += 1);
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.touched = true;
                                     if let Some(hold_key) = persistent_lease_hold_outer.take() {
                                         rollback_persistent_inbound_hold(
@@ -6460,7 +6464,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             continue;
                         }
                         // Debug: log session miss with flow details (throttled)
-                        if cfg!(feature = "debug-log") {
+                        #[cfg(feature = "debug-log")]
+                        {
                             if session_miss_debug_log_allowed(telemetry.dbg.session_miss) {
                                 eprintln!(
                                     "DBG SESS_MISS[{}]: {}:{} -> {}:{} proto={} tcp_flags=0x{:02x} ingress_if={} disp={:?} egress_if={} neigh={:?} zone={}->{}",
@@ -6597,9 +6602,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 None => {
                                     // Host-inbound denied: silent drop, never
                                     // cached.
-                                    telemetry.dbg.local += 1;
+                                    dbg_count!(telemetry.dbg.local += 1);
                                     // #3610/M07: own debug counter, not policy_deny.
-                                    telemetry.dbg.host_inbound_deny += 1;
+                                    dbg_count!(telemetry.dbg.host_inbound_deny += 1);
                                     telemetry.counters.touched = true;
                                     // #3326: account the host-inbound deny so
                                     // `GlobalCtrHostInboundDeny` reflects the drop
@@ -6647,8 +6652,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         lo0_log,
                                         now_ns,
                                     ) {
-                                        telemetry.dbg.local += 1;
-                                        telemetry.dbg.policy_deny += 1;
+                                        dbg_count!(telemetry.dbg.local += 1);
+                                        dbg_count!(telemetry.dbg.policy_deny += 1);
                                         binding.scratch.scratch_recycle.push(desc.addr);
                                         continue;
                                     }
@@ -6695,8 +6700,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 JunosHostLocalPolicy::NoMatch
                             };
                         if matches!(junos_host_outcome, JunosHostLocalPolicy::Dropped) {
-                            telemetry.dbg.local += 1;
-                            telemetry.dbg.policy_deny += 1;
+                            dbg_count!(telemetry.dbg.local += 1);
+                            dbg_count!(telemetry.dbg.policy_deny += 1);
                             telemetry.counters.touched = true;
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
@@ -7014,7 +7019,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     persistent_lease_hold_outer = None;
                                 }
                                 telemetry.counters.session_creates += 1;
-                                telemetry.dbg.session_create += 1;
+                                dbg_count!(telemetry.dbg.session_create += 1);
                                 // #14120: replay state for LocalDelivery
                                 // hits (see capture above).
                                 if !local_input_policers.is_empty() {
@@ -7283,7 +7288,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             .matches_with_nat(source, destination, decision.nat)
                                     })
                                 {
-                                    telemetry.dbg.policy_deny += 1;
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.record_transit_ipsec_fence_drop();
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
@@ -7542,7 +7547,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         );
                                         persistent_inbound_acquired = None;
                                     }
-                                    telemetry.dbg.policy_deny += 1;
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.record_transit_ipsec_fence_drop();
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
@@ -8639,7 +8644,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     }
                                     if created > 0 {
                                         telemetry.counters.session_creates += created;
-                                        telemetry.dbg.session_create += created;
+                                        dbg_count!(telemetry.dbg.session_create += created);
                                     }
                                 }
                             } else {
@@ -8685,10 +8690,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     policy_app_id,
                                     now_ns,
                                 );
-                                telemetry.dbg.policy_deny += 1;
-                                if cfg!(feature = "debug-log")
-                                    && policy_deny_debug_log_allowed(telemetry.dbg.policy_deny)
-                                {
+                                dbg_count!(telemetry.dbg.policy_deny += 1);
+                                #[cfg(feature = "debug-log")]
+                                if policy_deny_debug_log_allowed(telemetry.dbg.policy_deny) {
                                     debug_log!(
                                         "DBG POLICY_DENY[{}]: {}:{} -> {}:{} proto={} zone={}->{}  ingress_if={} egress_if={}",
                                         telemetry.dbg.policy_deny,
@@ -9737,13 +9741,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 }
-                                let policy_allowed = binding
+                                let policy_verdict = binding
                                     .scratch
                                     .scratch_forwards
                                     .last()
                                     .and_then(|forward| match &forward.frame {
-                                        PendingForwardFrame::Prebuilt(frame) => {
-                                            Some(enforce_queued_embedded_icmp_policy(
+                                        PendingForwardFrame::Prebuilt(frame)
+                                        | PendingForwardFrame::PrebuiltTransit { frame, .. } => {
+                                            Some(enforce_queued_embedded_icmp_policy_verdict(
                                                 frame,
                                                 meta,
                                                 ingress_zone_override,
@@ -9757,25 +9762,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 policy_icmp,
                                             ))
                                         }
-                                        PendingForwardFrame::PrebuiltTransit { frame, .. } => {
-                                            Some(enforce_queued_embedded_icmp_policy(
-                                            frame,
-                                            meta,
-                                            ingress_zone_override,
-                                            ambiguous_zone,
-                                            forward.decision.resolution,
-                                            worker_ctx,
-                                            now_ns,
-                                            now_secs,
-                                            related_admit,
-                                            policy_src_ip,
-                                            policy_icmp,
-                                            ))
-                                        }
                                         _ => None,
                                     })
-                                    .unwrap_or(false);
-                                if !policy_allowed {
+                                    .unwrap_or(QueuedEmbeddedIcmpPolicyVerdict::RefusedNonPolicy);
+                                if policy_verdict != QueuedEmbeddedIcmpPolicyVerdict::Allowed {
                                     let refused_resolution = binding
                                         .scratch
                                         .scratch_forwards
@@ -9788,6 +9778,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // for every post-match non-delivery.
                                     sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                                     binding.scratch.scratch_forwards.pop();
+                                    if policy_verdict
+                                        == QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied
+                                    {
+                                        dbg_count!(telemetry.dbg.policy_deny += 1);
+                                    }
                                     record_queued_embedded_icmp_refusal(
                                         refused_resolution,
                                         desc.len as u32,
@@ -9918,13 +9913,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // Reversed error queued as a prebuilt forward;
                                 // authorize the actual rewritten wire identity
                                 // before allowing the request to own the desc.
-                                let policy_allowed = binding
+                                let policy_verdict = binding
                                     .scratch
                                     .scratch_forwards
                                     .last()
                                     .and_then(|forward| match &forward.frame {
-                                        PendingForwardFrame::Prebuilt(frame) => {
-                                            Some(enforce_queued_embedded_icmp_policy(
+                                        PendingForwardFrame::Prebuilt(frame)
+                                        | PendingForwardFrame::PrebuiltTransit { frame, .. } => {
+                                            Some(enforce_queued_embedded_icmp_policy_verdict(
                                                 frame,
                                                 meta,
                                                 ingress_zone_override,
@@ -9938,25 +9934,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 policy_icmp,
                                             ))
                                         }
-                                        PendingForwardFrame::PrebuiltTransit { frame, .. } => {
-                                            Some(enforce_queued_embedded_icmp_policy(
-                                            frame,
-                                            meta,
-                                            ingress_zone_override,
-                                            ambiguous_zone,
-                                            forward.decision.resolution,
-                                            worker_ctx,
-                                            now_ns,
-                                            now_secs,
-                                            related_admit,
-                                            policy_src_ip,
-                                            policy_icmp,
-                                            ))
-                                        }
                                         _ => None,
                                     })
-                                    .unwrap_or(false);
-                                if !policy_allowed {
+                                    .unwrap_or(QueuedEmbeddedIcmpPolicyVerdict::RefusedNonPolicy);
+                                if policy_verdict != QueuedEmbeddedIcmpPolicyVerdict::Allowed {
                                     let refused_resolution = binding
                                         .scratch
                                         .scratch_forwards
@@ -9969,6 +9950,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // for every post-match non-delivery.
                                     sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                                     binding.scratch.scratch_forwards.pop();
+                                    if policy_verdict
+                                        == QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied
+                                    {
+                                        dbg_count!(telemetry.dbg.policy_deny += 1);
+                                    }
                                     record_queued_embedded_icmp_refusal(
                                         refused_resolution,
                                         desc.len as u32,
@@ -10383,7 +10369,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 false,
                                 now_ns,
                             );
-                            telemetry.dbg.policy_deny += 1;
+                            dbg_count!(telemetry.dbg.policy_deny += 1);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -10621,13 +10607,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 host_inbound_gate_proof = true;
                             }
                             FlowlessLocalVerdict::HostInboundDeny => {
-                                telemetry.dbg.local += 1;
+                                dbg_count!(telemetry.dbg.local += 1);
                                 // #3610/M07: own debug counter, not policy_deny.
                                 // The tuple-rich host-inbound deny event is emitted
                                 // inside `flowless_local_delivery_verdict` (co-
                                 // located with the decision, like the junos-host /
                                 // lo0 emits there).
-                                telemetry.dbg.host_inbound_deny += 1;
+                                dbg_count!(telemetry.dbg.host_inbound_deny += 1);
                                 telemetry.counters.touched = true;
                                 // #3326: account the host-inbound deny so
                                 // `GlobalCtrHostInboundDeny` reflects the drop.
@@ -10636,8 +10622,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 continue;
                             }
                             FlowlessLocalVerdict::Filtered => {
-                                telemetry.dbg.local += 1;
-                                telemetry.dbg.policy_deny += 1;
+                                dbg_count!(telemetry.dbg.local += 1);
+                                dbg_count!(telemetry.dbg.policy_deny += 1);
                                 telemetry.counters.touched = true;
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
@@ -10919,7 +10905,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             .matches_with_nat(source, destination, decision.nat)
                     });
                 if bindless_selector_match {
-                    telemetry.dbg.policy_deny += 1;
+                    dbg_count!(telemetry.dbg.policy_deny += 1);
                     telemetry.counters.record_transit_ipsec_fence_drop();
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
@@ -11054,7 +11040,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     decision.resolution.disposition,
                     ForwardingDisposition::ForwardCandidate | ForwardingDisposition::FabricRedirect
                 ) {
-                    telemetry.dbg.forward += 1;
+                    dbg_count!(telemetry.dbg.forward += 1);
                     // #2501: account this slow-path forwarded packet against
                     // its session. The flow-cache fast path accounts every
                     // packet of an established flow; this chokepoint covers
@@ -11077,29 +11063,23 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             now_ns,
                         );
                     }
-                    // Direction-specific tracking
-                    let ingress_if = meta.ingress_ifindex as i32;
-                    let egress_if = decision.resolution.egress_ifindex;
-                    if ingress_if == 5 {
-                        telemetry.dbg.rx_from_trust += 1;
-                        telemetry.dbg.fwd_trust_to_wan += 1;
-                    } else if ingress_if == 6 {
-                        telemetry.dbg.rx_from_wan += 1;
-                        telemetry.dbg.fwd_wan_to_trust += 1;
-                    }
                     // NAT decision tracking
-                    if decision.nat.rewrite_src.is_some() && decision.nat.rewrite_dst.is_some() {
-                        telemetry.dbg.nat_applied_snat += 1;
-                        telemetry.dbg.nat_applied_dnat += 1;
-                    } else if decision.nat.rewrite_src.is_some() {
-                        telemetry.dbg.nat_applied_snat += 1;
-                    } else if decision.nat.rewrite_dst.is_some() {
-                        telemetry.dbg.nat_applied_dnat += 1;
-                    } else {
-                        telemetry.dbg.nat_applied_none += 1;
+                    dbg_count! {
+                        if decision.nat.rewrite_src.is_some() && decision.nat.rewrite_dst.is_some()
+                        {
+                            telemetry.dbg.nat_applied_snat += 1;
+                            telemetry.dbg.nat_applied_dnat += 1;
+                        } else if decision.nat.rewrite_src.is_some() {
+                            telemetry.dbg.nat_applied_snat += 1;
+                        } else if decision.nat.rewrite_dst.is_some() {
+                            telemetry.dbg.nat_applied_dnat += 1;
+                        } else {
+                            telemetry.dbg.nat_applied_none += 1;
+                        }
                     }
                     // Log NAT details for first few forward-candidate packets
-                    if cfg!(feature = "debug-log") {
+                    #[cfg(feature = "debug-log")]
+                    {
                         if telemetry.dbg.forward <= 10 {
                             let flow_str = flow
                                 .as_ref()
@@ -11120,8 +11100,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             eprintln!(
                                 "DBG FWD_DECISION[{}]: ingress_if={} egress_if={} {} {} proto={}",
                                 telemetry.dbg.forward,
-                                ingress_if,
-                                egress_if,
+                                meta.ingress_ifindex as i32,
+                                decision.resolution.egress_ifindex,
                                 flow_str,
                                 nat_str,
                                 meta.protocol,
@@ -11129,7 +11109,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         }
                     }
                     // TCP flag tracking on forwarded frames
-                    if cfg!(feature = "debug-log") {
+                    #[cfg(feature = "debug-log")]
+                    {
                         if meta.protocol == 6 {
                             // Compare meta.tcp_flags from BPF shim with raw frame TCP flags.
                             // #1145: reuse line-50 raw_frame bind instead of re-slicing.
@@ -11499,8 +11480,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             .take()
                             .map(PendingForwardFrame::Owned)
                             .unwrap_or(PendingForwardFrame::Live);
-                        telemetry.dbg.tx += 1; // track forward requests queued
-                        if cfg!(feature = "debug-log") {
+                        dbg_count!(telemetry.dbg.tx += 1); // track forward requests queued
+                        #[cfg(feature = "debug-log")]
+                        {
                             if telemetry.dbg.tx <= 5 {
                                 let dst_mac_str = decision
                                     .resolution
@@ -11597,7 +11579,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // ── End flow cache population ────────────────
                     } else {
                         drop(overlap_admission_9950.take());
-                        telemetry.dbg.build_fail += 1;
+                        dbg_count!(telemetry.dbg.build_fail += 1);
                         // #15941: the builder's sole None return is the
                         // cos.drop verdict, already counted in
                         // apply_cos_drop_side_effects via the reject-reply
@@ -11614,7 +11596,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             None,
                             worker_ctx.forwarding,
                         );
-                        if cfg!(feature = "debug-log") {
+                        #[cfg(feature = "debug-log")]
+                        {
                             if telemetry.dbg.build_fail <= 3 {
                                 eprintln!(
                                     "DBG FWD_BUILD_NONE: egress_if={} tx_if={} neigh={:?} src_mac={:?} len={} proto={}",
@@ -11640,7 +11623,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     let mut missing_neighbor_slow_path_decision: Option<SessionDecision> = None;
                     match decision.resolution.disposition {
                         ForwardingDisposition::LocalDelivery => {
-                            telemetry.dbg.local += 1;
+                            dbg_count!(telemetry.dbg.local += 1);
                             // Host-bound traffic (NDP, ICMP echo, BGP,
                             // GRE-to-self inner packets, etc.) is
                             // delivered by the SINGLE decap-aware
@@ -11669,7 +11652,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             recycle_now = true;
                         }
                         ForwardingDisposition::RejectRoute => {
-                            telemetry.dbg.disposition_other += 1;
+                            dbg_count!(telemetry.dbg.disposition_other += 1);
                             // #14237: seam in reject_reply so the physical
                             // binding-ifindex wiring is unit-testable.
                             let _ = reject_reply::handle_route_reject_disposition(
@@ -11685,7 +11668,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             );
                         }
                         ForwardingDisposition::DiscardRoute => {
-                            telemetry.dbg.disposition_other += 1;
+                            dbg_count!(telemetry.dbg.disposition_other += 1);
                             if !demotion_window_non_forwarding_drop
                                 && let Some(flow) = flow.as_ref()
                             {
@@ -11727,8 +11710,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             }
                         }
                         ForwardingDisposition::NoRoute => {
-                            telemetry.dbg.no_route += 1;
-                            if cfg!(feature = "debug-log") {
+                            dbg_count!(telemetry.dbg.no_route += 1);
+                            #[cfg(feature = "debug-log")]
+                            {
                                 if telemetry.dbg.no_route <= 3 {
                                     if let Some(flow) = flow.as_ref() {
                                         eprintln!(
@@ -11961,7 +11945,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         false,
                                         now_ns,
                                     );
-                                    telemetry.dbg.policy_deny += 1;
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
                                     decision.resolution.disposition =
                                         ForwardingDisposition::PolicyDenied;
                                     if let Some(flow) = flow.as_ref() {
@@ -12022,7 +12006,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             decision.nat,
                                         )
                                 {
-                                    telemetry.dbg.policy_deny += 1;
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.record_transit_ipsec_fence_drop();
                                     decision.resolution.disposition =
                                         ForwardingDisposition::PolicyDenied;
@@ -12133,11 +12117,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             .matches_with_nat(source, destination, decision.nat)
                                     })
                                 {
-                                    telemetry.dbg.policy_deny += 1;
+                                    dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.record_transit_ipsec_fence_drop();
                                     break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                 }
-                                telemetry.dbg.missing_neigh += 1;
+                                dbg_count!(telemetry.dbg.missing_neigh += 1);
                                 // #919/#922: zero-allocation ID-native zone
                                 // resolution. Computed at the TOP of the arm so
                                 // the #1913 policy gate below can run BEFORE the
@@ -12397,7 +12381,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             policy_app_id,
                                             now_ns,
                                         );
-                                        telemetry.dbg.policy_deny += 1;
+                                        dbg_count!(telemetry.dbg.policy_deny += 1);
                                         decision.resolution.disposition =
                                             ForwardingDisposition::PolicyDenied;
                                         stage_flow_cache_deny_seed(
@@ -12567,7 +12551,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 false,
                                                 now_ns,
                                             );
-                                            telemetry.dbg.policy_deny += 1;
+                                            dbg_count!(telemetry.dbg.policy_deny += 1);
                                             decision.resolution.disposition =
                                                 ForwardingDisposition::PolicyDenied;
                                             record_forwarding_disposition(
@@ -12764,7 +12748,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         },
                                     );
                                     if fast_fail {
-                                        telemetry.dbg.neg_neigh_fast_fail += 1;
+                                        dbg_count!(telemetry.dbg.neg_neigh_fast_fail += 1);
                                         // #1782: promote the debug counter to a
                                         // real per-binding atomic so the
                                         // cold-start capture can read it from
@@ -13062,7 +13046,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             );
                                         }
                                     }
-                                    telemetry.dbg.nat64_missing_neigh_drop += 1;
+                                    dbg_count!(telemetry.dbg.nat64_missing_neigh_drop += 1);
                                     break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                 }
                                 // Create the session NOW so the SYN-ACK (reverse
@@ -13217,7 +13201,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 now_ns,
                                             );
                                         }
-                                        telemetry.dbg.policy_deny += 1;
+                                        dbg_count!(telemetry.dbg.policy_deny += 1);
                                         telemetry.counters.record_transit_ipsec_fence_drop();
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                     }
@@ -13884,7 +13868,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         }
                                     }
                                 }
-                                if cfg!(feature = "debug-log") {
+                                #[cfg(feature = "debug-log")]
+                                {
                                     if telemetry.dbg.missing_neigh <= 3 {
                                         if let Some(flow) = flow.as_ref() {
                                             eprintln!(
@@ -13912,9 +13897,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 continue;
                             }
                         }
-                        ForwardingDisposition::PolicyDenied => telemetry.dbg.policy_deny += 1,
-                        ForwardingDisposition::HAInactive => telemetry.dbg.ha_inactive += 1,
-                        _ => telemetry.dbg.disposition_other += 1,
+                        ForwardingDisposition::PolicyDenied => dbg_count!(telemetry.dbg.policy_deny += 1),
+                        ForwardingDisposition::HAInactive => dbg_count!(telemetry.dbg.ha_inactive += 1),
+                        _ => dbg_count!(telemetry.dbg.disposition_other += 1),
                     }
                     record_forwarding_disposition(
                         &worker_ctx.ident,
@@ -14031,7 +14016,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 );
             }
         } else {
-            telemetry.dbg.metadata_err += 1;
+            dbg_count!(telemetry.dbg.metadata_err += 1);
             binding.live.metadata_errors.fetch_add(1, Ordering::Relaxed);
             record_exception(
                 worker_ctx.recent_exceptions,

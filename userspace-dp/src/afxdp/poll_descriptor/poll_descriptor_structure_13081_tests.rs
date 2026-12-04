@@ -519,3 +519,195 @@ fn zero_hop_gate_fib_walk_stays_in_the_lazy_closure_18533() {
         "no eager locality binding may precede the gate"
     );
 }
+
+/// #17303 (R4-Q10-05): `record_queued_embedded_icmp_refusal` must count
+/// `PolicyDenied` as `policy_deny`, never `ForwardCandidate`. A malformed
+/// `ForwardCandidate` prebuilt refused by `enforce_queued_embedded_icmp_policy_verdict`
+/// must also yield `RefusedNonPolicy`, not `PolicyDenied`.
+#[test]
+fn record_queued_embedded_icmp_refusal_forward_candidate_not_policy_deny_17303() {
+    use super::super::{
+        BatchCounters, BindingIdentity, DebugPollCounters, EMPTY_FWD_ACTIVE_RGS_16217,
+        ExceptionEventRing, FastMap, ForwardingDisposition, ForwardingResolution, ForwardingState,
+        HAGroupRuntime, LocalTunnelDelivery, MAX_RG_EPOCHS, MirrorTargetMap, ResolutionEvent,
+        ShardedNeighborMap, SharedSessionOwnerRgIndexes, TelemetryContext, UserspaceDpMeta,
+        WorkerBindingLookup, WorkerCommand, WorkerContext, empty_worker_commands_by_id,
+    };
+    use super::{
+        QueuedEmbeddedIcmpPolicyVerdict, enforce_queued_embedded_icmp_policy_verdict,
+        record_queued_embedded_icmp_refusal,
+    };
+    use arc_swap::ArcSwap;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
+
+    let ident = BindingIdentity {
+        slot: 0,
+        queue_id: 0,
+        worker_id: 0,
+        interface: Arc::from("ge-0-0-0"),
+        ifindex: 24,
+    };
+    let binding_lookup = WorkerBindingLookup::default();
+    let mirror_targets = MirrorTargetMap::default();
+    let forwarding = ForwardingState::default();
+    let ha_state: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let ike_exchanges = Arc::new(crate::afxdp::IkeExchangeTable::new());
+    let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(
+        BTreeMap::<i32, LocalTunnelDelivery>::new(),
+    ));
+    let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::default()));
+    let last_resolution = Arc::new(Mutex::new(Option::<ResolutionEvent>::None));
+    let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+    let rg_epochs: [AtomicU32; MAX_RG_EPOCHS] = std::array::from_fn(|_| AtomicU32::new(0));
+    let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+    let worker_ctx = WorkerContext {
+        pptp_control: &pptp_control,
+        ident: &ident,
+        binding_lookup: &binding_lookup,
+        mirror_targets: &mirror_targets,
+        forwarding: &forwarding,
+        ha_state: &ha_state,
+        forwarding_active_rgs: &*EMPTY_FWD_ACTIVE_RGS_16217,
+        dynamic_neighbors: &dynamic_neighbors,
+        neighbor_resolver: None,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat_sessions,
+        shared_forward_wire_sessions: &shared_forward_wire_sessions,
+        shared_owner_rg_indexes: &shared_owner_rg_indexes,
+        ike_exchanges: &ike_exchanges,
+        slow_path: None,
+        event_stream: None,
+        local_tunnel_deliveries: &local_tunnel_deliveries,
+        recent_exceptions: &recent_exceptions,
+        last_resolution: &last_resolution,
+        peer_worker_commands: &peer_worker_commands,
+        worker_commands_by_id: empty_worker_commands_by_id(),
+        rg_epochs: &rg_epochs,
+        cold_path_sample_mask: 0xff,
+    };
+    let meta = UserspaceDpMeta::default();
+    let base_res = |disposition| ForwardingResolution {
+        disposition,
+        local_ifindex: 0,
+        egress_ifindex: 25,
+        tx_ifindex: 25,
+        tunnel_endpoint_id: 0,
+        next_hop: None,
+        neighbor_mac: None,
+        src_mac: None,
+        tx_vlan_id: 0,
+        source_ifindex: 0,
+        route_mtu: 0,
+        transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
+    };
+
+    // ForwardCandidate MUST NOT increment policy_deny.
+    let mut fc_batch = BatchCounters::default();
+    let mut fc_dbg = DebugPollCounters::default();
+    let mut fc_telemetry = TelemetryContext {
+        dbg: &mut fc_dbg,
+        counters: &mut fc_batch,
+    };
+    record_queued_embedded_icmp_refusal(
+        Some(base_res(ForwardingDisposition::ForwardCandidate)),
+        64,
+        meta,
+        &worker_ctx,
+        &mut fc_telemetry,
+    );
+    assert_eq!(
+        fc_dbg.policy_deny, 0,
+        "#17303: ForwardCandidate must NOT increment dbg.policy_deny"
+    );
+    assert_eq!(fc_batch.policy_denied_packets, 0);
+
+    // Malformed prebuilt ForwardCandidate is RefusedNonPolicy, not PolicyDenied.
+    assert_eq!(
+        enforce_queued_embedded_icmp_policy_verdict(
+            &[],
+            meta,
+            None,
+            None,
+            base_res(ForwardingDisposition::ForwardCandidate),
+            &worker_ctx,
+            1_000,
+            1,
+            false,
+            None,
+            None,
+        ),
+        QueuedEmbeddedIcmpPolicyVerdict::RefusedNonPolicy,
+        "#17303: malformed ForwardCandidate frame must not report PolicyDenied"
+    );
+
+    // PolicyDenied MUST increment policy_deny and policy_denied_packets.
+    let mut pd_batch = BatchCounters::default();
+    let mut pd_dbg = DebugPollCounters::default();
+    let mut pd_telemetry = TelemetryContext {
+        dbg: &mut pd_dbg,
+        counters: &mut pd_batch,
+    };
+    record_queued_embedded_icmp_refusal(
+        Some(base_res(ForwardingDisposition::PolicyDenied)),
+        64,
+        meta,
+        &worker_ctx,
+        &mut pd_telemetry,
+    );
+    assert_eq!(
+        pd_dbg.policy_deny, 1,
+        "#17303: PolicyDenied must increment dbg.policy_deny"
+    );
+    assert_eq!(pd_batch.policy_denied_packets, 1);
+}
+
+/// #17303 (R4-Q10-05): pin that `DebugPollCounters` carries the zero-size
+/// release assertion and that hardcoded lab ifindex-5/6 direction counters
+/// stay deleted from `poll_descriptor/mod.rs` and `debug_report.rs`.
+#[test]
+fn debug_poll_counters_release_zst_and_no_hardcoded_ifindex_17303() {
+    let runtime = include_str!("../types/runtime.rs");
+    assert!(
+        runtime.contains("assert!(std::mem::size_of::<DebugPollCounters>() == 0)"),
+        "release builds without debug-log must pin DebugPollCounters to 0 bytes"
+    );
+    let poll = include_str!("mod.rs");
+    for n in 0..=9 {
+        let needle = format!("ingress_if == {n}");
+        assert!(
+            !poll.contains(&needle),
+            "hardcoded lab ifindex comparison `{needle}` must not return to poll_descriptor/mod.rs"
+        );
+    }
+    for banned in [
+        "rx_from_trust",
+        "rx_from_wan",
+        "fwd_trust_to_wan",
+        "fwd_wan_to_trust",
+    ] {
+        assert!(
+            !poll.contains(banned),
+            "hardcoded lab ifindex counter `{banned}` must not return to poll_descriptor/mod.rs"
+        );
+    }
+    let report = include_str!("../worker/loop_body/debug_report.rs");
+    for banned in [
+        "rx_from_trust",
+        "rx_from_wan",
+        "fwd_trust_to_wan",
+        "fwd_wan_to_trust",
+    ] {
+        assert!(
+            !report.contains(banned),
+            "hardcoded lab ifindex counter `{banned}` must not return to debug_report.rs"
+        );
+    }
+}

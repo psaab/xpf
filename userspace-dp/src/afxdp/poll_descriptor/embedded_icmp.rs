@@ -638,6 +638,18 @@ pub(super) fn queue_prebuilt_embedded_icmp_error(
 /// Parameter Problem) arriving from the quoted session's far side rides the
 /// RELATED bypass (#10666/#18174) and an explicitly permitted error still
 /// passes (#7169).
+/// #17303: explicit verdict for queued embedded-ICMP policy enforcement so
+/// callers distinguish a real zone-policy denial from a non-policy refusal
+/// (upstream disposition or malformed prebuilt frame) without conflating
+/// `ForwardCandidate` with `PolicyDenied` in `record_queued_embedded_icmp_refusal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) enum QueuedEmbeddedIcmpPolicyVerdict {
+    Allowed,
+    PolicyDenied,
+    RefusedNonPolicy,
+}
+
+#[cfg(test)]
 pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy(
     queued_frame: &[u8],
     ingress_meta: UserspaceDpMeta,
@@ -651,13 +663,44 @@ pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy(
     policy_src_ip: Option<IpAddr>,
     policy_icmp: Option<(u8, u8)>,
 ) -> bool {
+    matches!(
+        enforce_queued_embedded_icmp_policy_verdict(
+            queued_frame,
+            ingress_meta,
+            ingress_zone_override,
+            ambiguous_zone,
+            resolution,
+            worker_ctx,
+            now_ns,
+            now_secs,
+            related_admit,
+            policy_src_ip,
+            policy_icmp,
+        ),
+        QueuedEmbeddedIcmpPolicyVerdict::Allowed
+    )
+}
+
+pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy_verdict(
+    queued_frame: &[u8],
+    ingress_meta: UserspaceDpMeta,
+    ingress_zone_override: Option<u32>,
+    ambiguous_zone: Option<u32>,
+    resolution: ForwardingResolution,
+    worker_ctx: &WorkerContext,
+    now_ns: u64,
+    now_secs: u64,
+    related_admit: bool,
+    policy_src_ip: Option<IpAddr>,
+    policy_icmp: Option<(u8, u8)>,
+) -> QueuedEmbeddedIcmpPolicyVerdict {
     // A queued prebuilt never reaches the later flowless disposition arms:
     // both callers continue after this adjudicator and TX dispatch sends a
     // `Prebuilt` unconditionally. FabricRedirect is the one peer-owned
     // exception: #3291 adjudicates it on the owning peer, and TX #1946
     // explicitly transmits its prebuilt frame across the fabric.
     if resolution.disposition == ForwardingDisposition::FabricRedirect {
-        return true;
+        return QueuedEmbeddedIcmpPolicyVerdict::Allowed;
     }
     // A supported same-family path error quoting a live session, translated
     // or not, is admitted by the type- and zone-scoped RELATED contract
@@ -668,21 +711,21 @@ pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy(
     // Keep the reverse flowless zone pair scoped to ForwardCandidate; a
     // non-forward disposition is not a policy verdict.
     if related_admit && resolution.disposition == ForwardingDisposition::ForwardCandidate {
-        return true;
+        return QueuedEmbeddedIcmpPolicyVerdict::Allowed;
     }
     // Only a ForwardCandidate is adjudicated by this gate. Other local
     // dispositions have an authoritative non-policy cause (for example,
     // HAInactive or an upstream PolicyDenied); do not invent a default-policy
     // verdict or duplicate its event here.
     if resolution.disposition != ForwardingDisposition::ForwardCandidate {
-        return false;
+        return QueuedEmbeddedIcmpPolicyVerdict::RefusedNonPolicy;
     }
     let Some((mut policy_flow, mut policy_meta)) = queued_embedded_icmp_identity(queued_frame)
     else {
         // A prebuilt frame that cannot expose an L3 policy identity is not
         // safe to deliver. Builders normally make this unreachable; keeping
         // the gate fail-closed protects the queue if a new builder regresses.
-        return false;
+        return QueuedEmbeddedIcmpPolicyVerdict::RefusedNonPolicy;
     };
     // #14316: the deny event below keeps the queued (wire) identity; only
     // the policy EVALUATION judges the original sender when carried.
@@ -747,7 +790,7 @@ pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy(
         now_ns,
     );
     if matches!(policy_result.action, PolicyAction::Permit) {
-        return true;
+        return QueuedEmbeddedIcmpPolicyVerdict::Allowed;
     }
     let owner_rg_id = super::owner_rg_for_resolution(worker_ctx.forwarding, resolution);
     super::emit_policy_deny_event(
@@ -764,7 +807,7 @@ pub(in crate::afxdp) fn enforce_queued_embedded_icmp_policy(
         false,
         now_ns,
     );
-    false
+    QueuedEmbeddedIcmpPolicyVerdict::PolicyDenied
 }
 
 /// #18174: an embedded-ICMP error handed to the fabric peer must carry the

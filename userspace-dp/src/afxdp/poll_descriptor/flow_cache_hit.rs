@@ -593,8 +593,10 @@ pub(super) fn stage_flow_cache_hit(
                 worker_ctx.forwarding,
             );
             match cached_decision.resolution.disposition {
-                ForwardingDisposition::PolicyDenied => telemetry.dbg.policy_deny += 1,
-                ForwardingDisposition::DiscardRoute => telemetry.dbg.disposition_other += 1,
+                ForwardingDisposition::PolicyDenied => dbg_count!(telemetry.dbg.policy_deny += 1),
+                ForwardingDisposition::DiscardRoute => {
+                    dbg_count!(telemetry.dbg.disposition_other += 1)
+                }
                 _ => unreachable!("only cached terminal denies reach this branch"),
             }
             scratch.scratch_recycle.push(desc.addr);
@@ -637,7 +639,7 @@ pub(super) fn stage_flow_cache_hit(
             })
         {
             scratch.scratch_recycle.push(desc.addr);
-            telemetry.dbg.policy_deny += 1;
+            dbg_count!(telemetry.dbg.policy_deny += 1);
             telemetry.counters.record_transit_ipsec_fence_drop();
             return FlowCacheOutcome::Consumed;
         }
@@ -941,7 +943,7 @@ pub(super) fn stage_flow_cache_hit(
                 // selection is never a drop.) Policer-only drops keep
                 // their existing attribution and are not build failures.
                 telemetry.counters.record_forward_build_failure();
-                telemetry.dbg.build_fail += 1;
+                dbg_count!(telemetry.dbg.build_fail += 1);
                 record_exception(
                     worker_ctx.recent_exceptions,
                     &worker_ctx.ident,
@@ -1383,8 +1385,10 @@ pub(super) fn stage_flow_cache_hit(
                             tx.bound_target(target_bi, binding_index);
                         }
                     }
-                    telemetry.dbg.forward += 1;
-                    telemetry.dbg.tx += 1;
+                    dbg_count! {
+                        telemetry.dbg.forward += 1;
+                        telemetry.dbg.tx += 1;
+                    }
                     recycle_now = false;
                 }
             }
@@ -1436,8 +1440,10 @@ pub(super) fn stage_flow_cache_hit(
                         .take()
                         .map(PendingForwardFrame::Owned)
                         .unwrap_or(PendingForwardFrame::Live);
-                    telemetry.dbg.forward += 1;
-                    telemetry.dbg.tx += 1;
+                    dbg_count! {
+                        telemetry.dbg.forward += 1;
+                        telemetry.dbg.tx += 1;
+                    }
                     scratch.scratch_forwards.push(request);
                     recycle_now = false;
                 }

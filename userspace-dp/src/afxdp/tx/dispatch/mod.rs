@@ -662,7 +662,10 @@ pub(in crate::afxdp) fn enqueue_forwarded_ptb_reply(
         );
     }
 
+    #[cfg(any(test, feature = "debug-log"))]
     let ptb_len = ptb_bytes.len();
+    #[cfg(not(any(test, feature = "debug-log")))]
+    let _ = dbg;
     // `cos_queue_id` belongs to the classified logical unit. Keep that CoS key
     // while the request stays on the physical ingress binding for XSK TX.
     ingress_binding
@@ -682,12 +685,14 @@ pub(in crate::afxdp) fn enqueue_forwarded_ptb_reply(
             enqueue_ns: 0,
         });
     bound_pending_tx_local(ingress_binding);
-    dbg.enqueue_ok += 1;
-    dbg.enqueue_copy += 1;
     ingress_binding.tx_counters.pending_copy_tx_packets += 1;
-    dbg.tx_bytes_total += ptb_len as u64;
-    if (ptb_len as u32) > dbg.tx_max_frame {
-        dbg.tx_max_frame = ptb_len as u32;
+    dbg_count! {
+        dbg.enqueue_ok += 1;
+        dbg.enqueue_copy += 1;
+        dbg.tx_bytes_total += ptb_len as u64;
+        if (ptb_len as u32) > dbg.tx_max_frame {
+            dbg.tx_max_frame = ptb_len as u32;
+        }
     }
 }
 /// The immutable per-request inputs the copy fallback reads.
@@ -750,7 +755,9 @@ fn enqueue_copy_fallback_frame(
     flow_key: &mut Option<SessionKey>,
     dbg: &mut DebugPollCounters,
     counters: &mut BatchCounters,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
+    #[cfg(not(any(test, feature = "debug-log")))]
+    let _ = dbg;
     let source_frame = inputs.source_frame;
     let request = inputs.request;
     let overlap_admissions = &mut inputs.overlap_admissions;
@@ -761,6 +768,7 @@ fn enqueue_copy_fallback_frame(
     let recent_exceptions = inputs.recent_exceptions;
     let mut build_failed = false;
     let mut fallback_to_slow_path = false;
+    let mut enqueued_any = false;
     let built_frames = if is_nat64 {
         let (v4_egress_mtu, v6_egress_mtu) = if request.meta.addr_family as i32 == libc::AF_INET6 {
             (
@@ -848,7 +856,7 @@ fn enqueue_copy_fallback_frame(
                 }
                 // Oversized is undeliverable by construction: recycle
                 // and drop WITHOUT slow-path reinject (base contract).
-                return (true, false);
+                return (true, false, false);
             }
             let mut enqueued = 0usize;
             // WireGuard commits are held until every fragment is accepted
@@ -948,14 +956,17 @@ fn enqueue_copy_fallback_frame(
                 if let Some(commit) = wg_commit {
                     pending_wg_commits.push(commit);
                 }
-                dbg.enqueue_ok += 1;
-                dbg.enqueue_copy += 1;
                 target_binding.tx_counters.pending_copy_tx_packets += 1;
-                dbg.tx_bytes_total += copy_len as u64;
-                if (copy_len as u32) > dbg.tx_max_frame {
-                    dbg.tx_max_frame = copy_len as u32;
+                dbg_count! {
+                    dbg.enqueue_ok += 1;
+                    dbg.enqueue_copy += 1;
+                    dbg.tx_bytes_total += copy_len as u64;
+                    if (copy_len as u32) > dbg.tx_max_frame {
+                        dbg.tx_max_frame = copy_len as u32;
+                    }
                 }
                 enqueued += 1;
+                enqueued_any = true;
             }
             // #15947 (H26-04): fire WireGuard commits once, only after
             // every fragment of the datagram has enqueued.
@@ -1027,7 +1038,7 @@ fn enqueue_copy_fallback_frame(
             }
         }
     }
-    (build_failed, fallback_to_slow_path)
+    (build_failed, fallback_to_slow_path, enqueued_any)
 }
 
 pub(in crate::afxdp) fn enqueue_pending_forwards(
@@ -1133,7 +1144,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     )
                 })
         {
-            dbg.policy_deny += 1;
+            dbg_count!(dbg.policy_deny += 1);
             counters.record_transit_ipsec_fence_drop();
             record_exception(
                 recent_exceptions,
@@ -1170,7 +1181,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     )
                 })
         {
-            dbg.policy_deny += 1;
+            dbg_count!(dbg.policy_deny += 1);
             counters.record_transit_source_martian_drop();
             record_exception(
                 recent_exceptions,
@@ -1351,6 +1362,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 } => prebuilt,
                 _ => unreachable!("prebuilt dispatch arm"),
             };
+            #[cfg(any(test, feature = "debug-log"))]
             let frame_len = prebuilt.len();
             let req = TxRequest {
                 bytes: core::mem::take(prebuilt),
@@ -1408,12 +1420,14 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 recycle_ingress_frame(ingress_binding, source_offset, now_ns);
                 continue;
             }
-            dbg.enqueue_ok += 1;
-            dbg.enqueue_copy += 1;
             target_binding.tx_counters.pending_copy_tx_packets += 1;
-            dbg.tx_bytes_total += frame_len as u64;
-            if (frame_len as u32) > dbg.tx_max_frame {
-                dbg.tx_max_frame = frame_len as u32;
+            dbg_count! {
+                dbg.enqueue_ok += 1;
+                dbg.enqueue_copy += 1;
+                dbg.tx_bytes_total += frame_len as u64;
+                if (frame_len as u32) > dbg.tx_max_frame {
+                    dbg.tx_max_frame = frame_len as u32;
+                }
             }
             if let Some(staged) = staged_mirror {
                 // A selected in-capacity snapshot owns the only copied
@@ -1472,7 +1486,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 unreachable!()
             }
         };
-        let enqueue_count_before = dbg.enqueue_ok;
+        let mut enqueued_any = false;
         let mirror_sample_counter = ingress_binding.mirror_sample_counter;
         let expected_ports = request.expected_ports;
         let ingress_umem_ptr = ingress_binding.umem.allocation_ptr();
@@ -1518,9 +1532,10 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 recycle_ingress_frame(ingress_binding, source_offset, now_ns);
                 continue;
             }
-            dbg.no_egress_binding += 1;
+            dbg_count!(dbg.no_egress_binding += 1);
             counters.record_no_egress_binding_drop();
-            if cfg!(feature = "debug-log") && dbg.no_egress_binding <= 3 {
+            #[cfg(feature = "debug-log")]
+            if dbg.no_egress_binding <= 3 {
                 debug_log!(
                     "DBG NO_EGRESS_BINDING: target_ifindex={} ingress_if={} ingress_q={}",
                     request.target_ifindex,
@@ -1590,12 +1605,19 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         worker_commands_by_id,
                     )
                 {
-                    dbg.enqueue_ok += segments as u64;
-                    dbg.enqueue_direct += segments as u64;
+                    #[cfg(not(any(test, feature = "debug-log")))]
+                    let _ = (bytes, max_frame);
                     target_binding.tx_counters.pending_direct_tx_packets += segments as u64;
-                    dbg.tx_bytes_total += bytes;
-                    if max_frame > dbg.tx_max_frame {
-                        dbg.tx_max_frame = max_frame;
+                    if segments > 0 {
+                        enqueued_any = true;
+                    }
+                    dbg_count! {
+                        dbg.enqueue_ok += segments as u64;
+                        dbg.enqueue_direct += segments as u64;
+                        dbg.tx_bytes_total += bytes;
+                        if max_frame > dbg.tx_max_frame {
+                            dbg.tx_max_frame = max_frame;
+                        }
                     }
                     copied_source_frame = true;
                     if target_binding.tx_pipeline.pending_tx_prepared.len() >= TX_BATCH_SIZE {
@@ -1662,6 +1684,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 break;
                             }
                         }
+                        #[cfg(any(test, feature = "debug-log"))]
                         let seg_frame_len = frame.len();
                         target_binding
                             .tx_pipeline
@@ -1688,12 +1711,15 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             }
                         }
                         bound_pending_tx_local(target_binding);
-                        dbg.enqueue_ok += 1;
-                        dbg.enqueue_copy += 1;
                         target_binding.tx_counters.pending_copy_tx_packets += 1;
-                        dbg.tx_bytes_total += seg_frame_len as u64;
-                        if (seg_frame_len as u32) > dbg.tx_max_frame {
-                            dbg.tx_max_frame = seg_frame_len as u32;
+                        enqueued_any = true;
+                        dbg_count! {
+                            dbg.enqueue_ok += 1;
+                            dbg.enqueue_copy += 1;
+                            dbg.tx_bytes_total += seg_frame_len as u64;
+                            if (seg_frame_len as u32) > dbg.tx_max_frame {
+                                dbg.tx_max_frame = seg_frame_len as u32;
+                            }
                         }
                     }
                     copied_source_frame = true;
@@ -1830,11 +1856,14 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 target_binding
                                     .tx_counters
                                     .record_in_place_l2_rewrite(rewrite_result.l2_rewrite);
-                                dbg.enqueue_ok += 1;
-                                dbg.enqueue_inplace += 1;
-                                dbg.tx_bytes_total += rewrite_result.len as u64;
-                                if rewrite_result.len > dbg.tx_max_frame {
-                                    dbg.tx_max_frame = rewrite_result.len;
+                                enqueued_any = true;
+                                dbg_count! {
+                                    dbg.enqueue_ok += 1;
+                                    dbg.enqueue_inplace += 1;
+                                    dbg.tx_bytes_total += rewrite_result.len as u64;
+                                    if rewrite_result.len > dbg.tx_max_frame {
+                                        dbg.tx_max_frame = rewrite_result.len;
+                                    }
                                 }
                                 retained_source_frame = true;
                             }
@@ -1850,7 +1879,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     ingress_ident,
                                     recent_exceptions,
                                 };
-                                let (bf, fs) = enqueue_copy_fallback_frame(
+                                let (bf, fs, eq) = enqueue_copy_fallback_frame(
                                     &mut fallback_inputs,
                                     target_binding,
                                     &mut flow_key,
@@ -1859,6 +1888,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 );
                                 build_failed |= bf;
                                 fallback_to_slow_path |= fs;
+                                enqueued_any |= eq;
                             }
                         }
                     } else {
@@ -2037,12 +2067,15 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                         },
                                     );
                                     bound_pending_tx_prepared(target_binding, Some(post_recycles));
-                                    dbg.enqueue_ok += 1;
-                                    dbg.enqueue_direct += 1;
                                     target_binding.tx_counters.pending_direct_tx_packets += 1;
-                                    dbg.tx_bytes_total += written as u64;
-                                    if (written as u32) > dbg.tx_max_frame {
-                                        dbg.tx_max_frame = written as u32;
+                                    enqueued_any = true;
+                                    dbg_count! {
+                                        dbg.enqueue_ok += 1;
+                                        dbg.enqueue_direct += 1;
+                                        dbg.tx_bytes_total += written as u64;
+                                        if (written as u32) > dbg.tx_max_frame {
+                                            dbg.tx_max_frame = written as u32;
+                                        }
                                     }
                                     true
                                 }
@@ -2090,7 +2123,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 ingress_ident,
                                 recent_exceptions,
                             };
-                            let (bf, fs) = enqueue_copy_fallback_frame(
+                            let (bf, fs, eq) = enqueue_copy_fallback_frame(
                                 &mut fallback_inputs,
                                 target_binding,
                                 &mut flow_key,
@@ -2099,6 +2132,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             );
                             build_failed |= bf;
                             fallback_to_slow_path |= fs;
+                            enqueued_any |= eq;
                         }
                     }
                 } // close `if !mtu_signalled` (#2301 egress-MTU PTB)
@@ -2157,6 +2191,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 request.target_ifindex,
             ) {
                 for frag in fragments {
+                    #[cfg(any(test, feature = "debug-log"))]
                     let frag_len = frag.len();
                     let req = TxRequest {
                         bytes: frag.into(),
@@ -2172,12 +2207,15 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         enqueue_ns: 0,
                     };
                     if enqueue_local_request_to_target_or_owner(target_binding, req).is_ok() {
-                        dbg.enqueue_ok += 1;
-                        dbg.enqueue_copy += 1;
                         target_binding.tx_counters.pending_copy_tx_packets += 1;
-                        dbg.tx_bytes_total += frag_len as u64;
-                        if (frag_len as u32) > dbg.tx_max_frame {
-                            dbg.tx_max_frame = frag_len as u32;
+                        enqueued_any = true;
+                        dbg_count! {
+                            dbg.enqueue_ok += 1;
+                            dbg.enqueue_copy += 1;
+                            dbg.tx_bytes_total += frag_len as u64;
+                            if (frag_len as u32) > dbg.tx_max_frame {
+                                dbg.tx_max_frame = frag_len as u32;
+                            }
                         }
                     } else {
                         build_failed = true;
@@ -2219,7 +2257,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
         // different packet into it and the analyzer would receive the wrong
         // bytes (cross-flow disclosure). This matches the commit-before-
         // recycle ordering already used in `neighbor_dispatch.rs`.
-        if !mtu_signalled && dbg.enqueue_ok > enqueue_count_before {
+        if !mtu_signalled && enqueued_any {
             if let Some(staged) = staged_mirror {
                 commit_staged_mirror_clone(
                     left,
@@ -2281,10 +2319,12 @@ fn count_forwarded_tcp_segmentation_miss_if_needed(
     copied_source_frame: bool,
     tcp_segmentation_needed: bool,
 ) -> bool {
+    #[cfg(not(any(test, feature = "debug-log")))]
+    let _ = dbg;
     if copied_source_frame || !tcp_segmentation_needed {
         return false;
     }
-    dbg.seg_needed_but_none += 1;
+    dbg_count!(dbg.seg_needed_but_none += 1);
     true
 }
 

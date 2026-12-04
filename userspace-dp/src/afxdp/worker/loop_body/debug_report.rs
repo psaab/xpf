@@ -83,10 +83,6 @@ pub(super) struct DbgCounters {
     pub(super) enqueue_inplace: u64,
     pub(super) enqueue_direct: u64,
     pub(super) enqueue_copy: u64,
-    pub(super) rx_from_trust: u64,
-    pub(super) rx_from_wan: u64,
-    pub(super) fwd_trust_to_wan: u64,
-    pub(super) fwd_wan_to_trust: u64,
     pub(super) nat_snat: u64,
     pub(super) nat_dnat: u64,
     pub(super) nat_none: u64,
@@ -141,10 +137,6 @@ impl DbgCounters {
         self.enqueue_inplace += dbg_poll.enqueue_inplace;
         self.enqueue_direct += dbg_poll.enqueue_direct;
         self.enqueue_copy += dbg_poll.enqueue_copy;
-        self.rx_from_trust += dbg_poll.rx_from_trust;
-        self.rx_from_wan += dbg_poll.rx_from_wan;
-        self.fwd_trust_to_wan += dbg_poll.fwd_trust_to_wan;
-        self.fwd_wan_to_trust += dbg_poll.fwd_wan_to_trust;
         self.nat_snat += dbg_poll.nat_applied_snat;
         self.nat_dnat += dbg_poll.nat_applied_dnat;
         self.nat_none += dbg_poll.nat_applied_none;
@@ -188,7 +180,7 @@ pub(super) fn emit_periodic_report(
         "DBG w{}: {:.1}s rx={} tx={} fwd={} local={} sess_hit={} sess_miss={} sess_create={} \
          no_route={} miss_neigh={} neg_ff={} pol_deny={} hib_deny={} filt_revoked={} pol_revoked={} snat_revoked={} ha_inact={} no_egress={} build_fail={} \
          tx_err={} meta_err={} other={} enq_ok={} enq_ip={} enq_dir={} enq_cp={} sessions={} \
-         DIR:trust_rx={}/wan_rx={}/t2w={}/w2t={} NAT:snat={}/dnat={}/none={}/bld_none={} RST:rx={}/tx={} \
+         NAT:snat={}/dnat={}/none={}/bld_none={} RST:rx={}/tx={} \
          SIZE:rx_avg={}/rx_max={}/tx_avg={}/tx_max={}/rx_over_1514={}/seg_miss={} \
          TCP_RX:fin={}/synack={}/zwin={} TCP_FWD:fin={}/rst={}/zwin={} \
          CSUM:verified={}/bad_ip={}/bad_l4={} \
@@ -221,10 +213,6 @@ pub(super) fn emit_periodic_report(
         dbg.enqueue_direct,
         dbg.enqueue_copy,
         session_count,
-        dbg.rx_from_trust,
-        dbg.rx_from_wan,
-        dbg.fwd_trust_to_wan,
-        dbg.fwd_wan_to_trust,
         dbg.nat_snat,
         dbg.nat_dnat,
         dbg.nat_none,

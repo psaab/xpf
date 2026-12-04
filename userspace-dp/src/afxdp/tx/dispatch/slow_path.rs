@@ -38,7 +38,9 @@ pub(in crate::afxdp) fn handle_forward_build_failure(
     forwarding: &ForwardingState,
 ) {
     let meta = meta.into();
-    dbg.build_fail += 1;
+    #[cfg(not(any(test, feature = "debug-log")))]
+    let _ = dbg;
+    dbg_count!(dbg.build_fail += 1);
     // #15941: release-visible mirror of dbg.build_fail (direct atomic —
     // this handler already receives the live state).
     live.forward_build_failures.fetch_add(1, Ordering::Relaxed);

@@ -1003,6 +1003,7 @@ pub(super) fn retry_pending_neigh(
                     .expect("target index resolved from current binding set");
                 let mut first_segment = true;
                 for (bytes, wg_commit) in segments {
+                    #[cfg(any(test, feature = "debug-log"))]
                     let len = bytes.len();
                     // #14661: the retry overlap admission was recorded for
                     // the whole parked datagram; ride it on the FIRST
@@ -1039,10 +1040,12 @@ pub(super) fn retry_pending_neigh(
                     }
                     bound_pending_tx_local(target);
                     target.tx_counters.pending_copy_tx_packets += 1;
-                    dbg.enqueue_ok += 1;
-                    dbg.enqueue_copy += 1;
-                    dbg.tx_bytes_total += len as u64;
-                    dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                    dbg_count! {
+                        dbg.enqueue_ok += 1;
+                        dbg.enqueue_copy += 1;
+                        dbg.tx_bytes_total += len as u64;
+                        dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                    }
                 }
                 if let Some(staged) = staged_mirror {
                     commit_staged_mirror_clone(
@@ -1103,7 +1106,6 @@ pub(super) fn retry_pending_neigh(
             let mut delivered = false;
             if target_idx == binding_index {
                 for frag in &outer_fragments {
-                    let len = frag.len();
                     binding.tx_pipeline.pending_tx_local.push_back(TxRequest {
                         bytes: frag.clone().into(),
                         expected_ports: None,
@@ -1119,17 +1121,19 @@ pub(super) fn retry_pending_neigh(
                     });
                     bound_pending_tx_local(binding);
                     binding.tx_counters.pending_copy_tx_packets += 1;
-                    dbg.enqueue_ok += 1;
-                    dbg.enqueue_copy += 1;
-                    dbg.tx_bytes_total += len as u64;
-                    dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                    dbg_count! {
+                        let len = frag.len();
+                        dbg.enqueue_ok += 1;
+                        dbg.enqueue_copy += 1;
+                        dbg.tx_bytes_total += len as u64;
+                        dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                    }
                 }
                 delivered = true;
             } else if let Some(target) =
                 binding_by_index_mut(left, binding_index, binding, right, target_idx)
             {
                 for frag in &outer_fragments {
-                    let len = frag.len();
                     target.tx_pipeline.pending_tx_local.push_back(TxRequest {
                         bytes: frag.clone().into(),
                         expected_ports: None,
@@ -1145,10 +1149,13 @@ pub(super) fn retry_pending_neigh(
                     });
                     bound_pending_tx_local(target);
                     target.tx_counters.pending_copy_tx_packets += 1;
-                    dbg.enqueue_ok += 1;
-                    dbg.enqueue_copy += 1;
-                    dbg.tx_bytes_total += len as u64;
-                    dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                    dbg_count! {
+                        let len = frag.len();
+                        dbg.enqueue_ok += 1;
+                        dbg.enqueue_copy += 1;
+                        dbg.tx_bytes_total += len as u64;
+                        dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                    }
                 }
                 delivered = true;
             }

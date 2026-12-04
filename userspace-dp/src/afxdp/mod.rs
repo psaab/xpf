@@ -64,6 +64,20 @@ macro_rules! debug_log {
     };
 }
 
+/// #17303 (R4-Q10-05): per-packet `DebugPollCounters` update — compiled ONLY
+/// when `test` or `debug-log` is enabled. In default release builds
+/// `DebugPollCounters` is zero-sized and `dbg_count!` expands to `{}` (zero
+/// instructions, zero stack traffic). Callers must not place side-effecting
+/// expressions inside `dbg_count!`.
+macro_rules! dbg_count {
+    ($($body:tt)*) => {{
+        #[cfg(any(test, feature = "debug-log"))]
+        {
+            $($body)*
+        }
+    }};
+}
+
 #[path = "bind.rs"]
 mod bind;
 #[path = "binding_state/mod.rs"]

@@ -102,10 +102,14 @@ pub(super) fn record_rx_descriptor_telemetry(
     telemetry.counters.touched = true;
     telemetry.counters.rx_packets += 1;
     telemetry.counters.rx_bytes += desc.len as u64;
-    telemetry.dbg.rx += 1;
-    telemetry.dbg.rx_bytes_total += desc.len as u64;
-    if desc.len > telemetry.dbg.rx_max_frame {
-        telemetry.dbg.rx_max_frame = desc.len;
+    #[cfg(not(feature = "debug-log"))]
+    let _ = worker_ctx;
+    dbg_count! {
+        telemetry.dbg.rx += 1;
+        telemetry.dbg.rx_bytes_total += desc.len as u64;
+        if desc.len > telemetry.dbg.rx_max_frame {
+            telemetry.dbg.rx_max_frame = desc.len;
+        }
     }
     // #5190 (A1-b1-F7): a FIXED 1514-byte comparison, not an MTU test. The
     // per-interface MTU / jumbo configuration is not available here (this runs
@@ -113,9 +117,11 @@ pub(super) fn record_rx_descriptor_telemetry(
     // unknown), so a valid in-band VLAN-tagged full-MTU frame (1518) and every
     // jumbo frame trip it. The counter is named for what it measures so it is
     // not read as an anomaly signal; see `DebugPollCounters::rx_over_1514`.
+    #[cfg(any(test, feature = "debug-log"))]
     if desc.len > 1514 {
-        telemetry.dbg.rx_over_1514 += 1;
-        if cfg!(feature = "debug-log") {
+        dbg_count!(telemetry.dbg.rx_over_1514 += 1);
+        #[cfg(feature = "debug-log")]
+        {
             thread_local! {
                 static RX_OVER_1514_LOG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
             }
@@ -134,7 +140,8 @@ pub(super) fn record_rx_descriptor_telemetry(
         }
     }
     // TCP flag detection on RX
-    if cfg!(feature = "debug-log") {
+    #[cfg(feature = "debug-log")]
+    {
         if desc.len >= 54 {
             if let Some(rx_frame) = area.area().slice(desc.addr as usize, desc.len as usize)
             {
@@ -193,7 +200,8 @@ pub(super) fn record_rx_descriptor_telemetry(
         }
     }
     // Poison check: detect if kernel recycled descriptor without writing data
-    if cfg!(feature = "debug-log") {
+    #[cfg(feature = "debug-log")]
+    {
         if desc.len >= 8 {
             if let Some(first8) = area.area().slice(desc.addr as usize, 8) {
                 if first8 == &0xDEAD_BEEF_DEAD_BEEFu64.to_ne_bytes() {
@@ -205,7 +213,8 @@ pub(super) fn record_rx_descriptor_telemetry(
             }
         }
     }
-    if cfg!(feature = "debug-log") {
+    #[cfg(feature = "debug-log")]
+    {
         if telemetry.dbg.rx <= 10 {
             if let Some(rx_frame) = area.area().slice(desc.addr as usize, desc.len as usize)
             {
