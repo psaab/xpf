@@ -3954,15 +3954,16 @@ class GeneratorsStopAt(FakeCluster):
     move's CLI on."""
 
     def __init__(self, clock, owner, at, kinds, watchdog=None, delay=0.3, blackhole_at=None,
-                 stall_at=None, **kw):
+                 blackhole_delay=0.0, stall_at=None, **kw):
         super().__init__(clock, owner, **kw)
         self.stop_at, self.stop_kinds, self.by_watchdog = at, kinds, watchdog
-        self.delay, self.blackhole_at, self.stall_at = delay, blackhole_at, stall_at
+        self.delay, self.blackhole_at, self.blackhole_delay, self.stall_at = (
+            delay, blackhole_at, blackhole_delay, stall_at)
 
     def cli(self, node, cmd):
         out = super().cli(node, cmd)
         if self.moves_seen == self.blackhole_at:
-            self.events.append((self.clock_.t + self.lan_off, float("inf"), "gap"))
+            self.events.append((self.clock_.t + self.blackhole_delay + self.lan_off, float("inf"), "gap"))
         if self.stall_at and self.moves_seen == self.stall_at[0]:
             self.events.append((self.clock_.t + self.stall_at[1] + self.lan_off, float("inf"), "stall"))
         if self.moves_seen == self.stop_at and self.gen_start is not None:
@@ -3980,6 +3981,7 @@ class GeneratorsStopAt(FakeCluster):
                     "timeout": (124, "error: incus exec fake:lan timed out"),
                     "stale": (0, f"0 301{tail}"),
                     "foreign": (0, f"{at:.6f} 301 0123456789ab{names}"),
+                    "absent": (0, ""),
                 }[self.by_watchdog]
                 self.sigint(self.stop_kinds, t)
             else:
@@ -4343,13 +4345,16 @@ class HarnessInstants19054(unittest.TestCase):
         self.assertEqual(v, soak.VOID, why)
 
     def test_a_later_window_names_the_charged_moves_actual_verdict(self):
-        # Codex round 3: "which FAILed for it" was written before the
-        # verdicts. Here move 1 is a precondition VOID, so it did not FAIL
-        # for the death it is charged with, and move 2 says so.
+        # #19085 (Codex R5): a generator death charged to a precondition-VOID
+        # move still FAILs that move (recording the precondition as VOID
+        # evidence) rather than consuming the death into [VOID, VOID] exit 2;
+        # move 2 accurately names move 1's actual FAIL verdict.
         got = self.score([(0.0, 10.0), (10.0, 20.0)], ping_text(20.5), iperf_text(9.9, error_at=9.91),
                          stop=(20.5, ["pingv4"]), pres={1: 1})
-        self.assertEqual([g[0] for g in got], [soak.VOID, soak.VOID], [g[1] for g in got])
-        self.assertTrue(any("stopped by itself in move 1, which scored VOID" in w for w in got[1][1]), got[1][1])
+        self.assertEqual([g[0] for g in got], [soak.FAIL, soak.VOID], [g[1] for g in got])
+        self.assertTrue(any("Connection reset by peer" in w for w in got[0][1]), got[0][1])
+        self.assertTrue(any("VOID evidence: precondition:" in w for w in got[0][1]), got[0][1])
+        self.assertTrue(any("stopped by itself in move 1, which scored FAIL" in w for w in got[1][1]), got[1][1])
 
     def test_a_death_after_the_last_window_fails_the_last_move(self):
         # R16 round 3, F1 (unit): healthy through 12.0, reset at 12.01, in the
@@ -4515,6 +4520,13 @@ class TrafficWatchdog19054(unittest.TestCase):
                 f.write("1700000000 301\n")
             self.assertEqual(c.traffic_watchdog_fired(rid), (0, "1700000000 301\n"))
             self.assertFalse(os.path.exists(f"{base}.watchdog"))
+            # #19085 (Codex R6): a present-but-empty watchdog marker must fail
+            # nonzero instead of silently reading as "never fired" (0, "").
+            open(f"{base}.watchdog", "w").close()
+            rc_empty, out_empty = c.traffic_watchdog_fired(rid)
+            self.assertNotEqual(rc_empty, 0, (rc_empty, out_empty))
+            self.assertIn("empty watchdog marker", out_empty)
+            self.assertFalse(os.path.exists(f"{base}.watchdog"))
             # A watchdog that dies at once is not reported running.
             with mock.patch.object(soak, "traffic_watchdog_script",
                                    lambda r, limit_s, token: f"echo $$ > /tmp/r-soak-{r}.wdpid; exit 0"):
@@ -4678,6 +4690,209 @@ class TrafficWatchdog19054(unittest.TestCase):
                         if proc.poll() is None:
                             proc.kill()
                         proc.wait()
+
+
+def ping_with_gap(total_to, gap_start, gap_end, start=0.0):
+    """`ping -D -O` output with replies every 10 ms except [gap_start, gap_end)
+    where `-O` emits unanswered lines."""
+    lines, seq = [], 0
+    while round(start + seq * 0.01, 6) <= total_to:
+        t = start + seq * 0.01
+        if gap_start <= t < gap_end:
+            lines.append(f"[{t:.6f}] no answer yet for icmp_seq={seq}")
+        else:
+            lines.append(f"[{t:.6f}] 64 bytes from x: icmp_seq={seq} ttl=63 time=0.1 ms")
+        seq += 1
+    return "\n".join(lines) + "\n"
+
+
+def iperf_multi_stall(until, stalled_streams, from_s, to_s, start=0.0, connect=None, reader_delay=0.002):
+    """`iperf3 --json-stream` where `stalled_streams` (set of socket ids in
+    {5, 7, 9}) carry 0 bit/s during relative [from_s, to_s), ended by SIGINT."""
+    connect = start if connect is None else connect
+    lines = [f"{reader_stamp(connect + reader_delay)} " + json.dumps({"event": "start", "data": {"timestamp": {
+        "timesecs": int(connect), "timemillisecs": int(round(connect * 1000))}}})]
+    i = 0
+    while round(start + (i + 1) * 0.1, 6) <= until:
+        st = [{"socket": s, "start": i * 0.1, "end": (i + 1) * 0.1,
+               "bits_per_second": 0.0 if s in stalled_streams and from_s <= round(i * 0.1, 6) < to_s else 2e9}
+              for s in (5, 7, 9)]
+        ev = {"event": "interval", "data": {"streams": st, "sum": {
+            "start": i * 0.1, "end": (i + 1) * 0.1, "bits_per_second": sum(x["bits_per_second"] for x in st),
+            "omitted": False}}}
+        lines.append(f"{reader_stamp(start + (i + 1) * 0.1 + reader_delay)} {json.dumps(ev)}")
+        i += 1
+    lines.append(f"{reader_stamp(until + reader_delay)} " + json.dumps({"event": "error", "data": SIGINT}))
+    lines.append(f"{reader_stamp(until + reader_delay)} " + json.dumps({"event": "end", "data": {}}))
+    return "\n".join(lines) + "\n"
+
+
+class Residuals19085(unittest.TestCase):
+    """#19085: H11 batch residuals (R16 R1 final-tail outage, R16 R3 missing
+    stop record, Codex R1 lower-bound coverage precision, R3 128-bit run token,
+    R5 precondition-VOID + generator death, R6 absent watchdog marker)."""
+
+    def _score(self, windows, ping, iperf, **kw):
+        return HarnessInstants19054("score").score(windows, ping, iperf, **kw)
+
+    # -- R16 R1: final-tail outages -------------------------------------
+
+    def test_r16_r1_blackhole_8s_after_last_cli_fails_last_move(self):
+        # Exact R16 probe: 3 moves (5 s windows), blackhole starts 8 s after
+        # move 3's CLI (3 s after move 3's window closes, inside the 12 s final
+        # tail). Must FAIL move 3 (exit 1), never [PASS, PASS, PASS].
+        clock = FakeClock()
+        c = GeneratorsStopAt(clock, {2: 0}, at=0, kinds=[], blackhole_at=3, blackhole_delay=8.0)
+        rc, res, _ = run_fake(c, clock, moves=3, restore=False)
+        self.assertEqual(verdicts(res), ["PASS", "PASS", "FAIL"], [m["reasons"] for m in res["moves"]])
+        why = " | ".join(res["moves"][2]["reasons"])
+        self.assertIn("final-tail ping gap", why)
+        self.assertIn("final-tail aggregate outage", why)
+        self.assertEqual(rc, 1)
+        # Healthy twin: no blackhole -> [PASS, PASS, PASS], exit 0.
+        clock2 = FakeClock()
+        c2 = GeneratorsStopAt(clock2, {2: 0}, at=0, kinds=[])
+        rc2, res2, _ = run_fake(c2, clock2, moves=3, restore=False)
+        self.assertEqual(verdicts(res2), ["PASS", "PASS", "PASS"], [m["reasons"] for m in res2["moves"]])
+        self.assertEqual(rc2, 0)
+
+    def test_r16_r1_final_tail_ping_outages_open_closed_and_straddling(self):
+        # Open blackhole starting in the final tail (ping only; iperf3 healthy).
+        v, why, f = self._score([(0.0, 10.0)], ping_text(13.0, silent_to=22.0), stopped_iperf(22.0),
+                                stop=(22.0, BOTH))[0]
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("final-tail ping gap" in w for w in why), why)
+        self.assertGreater(f["tail_ping_gap_ms"], 1000.0)
+        # Closed 2.5 s ping gap starting in the final tail (recovers before stop).
+        v, why, _ = self._score([(0.0, 10.0)], ping_with_gap(22.0, 13.0, 15.5), stopped_iperf(22.0),
+                                stop=(22.0, BOTH))[0]
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("final-tail ping gap" in w for w in why), why)
+        # Blackhole straddling last_t1: only 0.5 s inside [0, 10), then 2.0 s
+        # more in the final tail -> 2.5 s open gap FAILs.
+        v, why, _ = self._score([(0.0, 10.0)], ping_text(9.5, silent_to=12.0), stopped_iperf(12.0),
+                                stop=(12.0, BOTH))[0]
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("final-tail ping gap" in w for w in why), why)
+        # Sub-budget 0.5 s gap in the final tail stays PASS.
+        v, why, _ = self._score([(0.0, 10.0)], ping_with_gap(22.0, 13.0, 13.5), stopped_iperf(22.0),
+                                stop=(22.0, BOTH))[0]
+        self.assertEqual(v, soak.PASS, why)
+
+    def test_r16_r1_final_tail_iperf_outage_multi_stream_and_over_cap(self):
+        # Aggregate outage (all 3 streams zero for 2.0 s) in the final tail, ping healthy.
+        ip_agg = iperf_multi_stall(22.0, {5, 7, 9}, 13.0, 15.0)
+        v, why, _ = self._score([(0.0, 10.0)], ping_text(22.0), ip_agg, stop=(22.0, BOTH))[0]
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("final-tail aggregate outage" in w for w in why), why)
+        # Two streams stalling > 2.0 s in the final tail (aggregate still > 1 Mbit/s).
+        ip_two = iperf_multi_stall(22.0, {5, 7}, 13.0, 15.5)
+        v, why, _ = self._score([(0.0, 10.0)], ping_text(22.0), ip_two, stop=(22.0, BOTH))[0]
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("final-tail: 2 streams" in w for w in why), why)
+        # Single stream stalling past the 10 s COST cap in the final tail.
+        ip_cap = iperf_multi_stall(25.0, {7}, 11.0, 21.5)
+        v, why, _ = self._score([(0.0, 10.0)], ping_text(25.0), ip_cap, stop=(25.0, BOTH))[0]
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("final-tail: stream 7 stalled" in w for w in why), why)
+
+    # -- Codex R5: precondition-VOID + generator self-death -------------
+
+    def test_codex_r5_precondition_void_does_not_swallow_generator_death(self):
+        # Precondition-VOID on the last move + final-tail iperf3 reset -> FAIL (not VOID).
+        got = self._score([(0.0, 10.0)], ping_text(15.0), iperf_text(12.0, error_at=12.01),
+                          stop=(15.0, ["pingv4"]), pres={1: 1})
+        self.assertEqual(got[0][0], soak.FAIL, got[0][1])
+        self.assertTrue(any("final tail" in w for w in got[0][1]), got[0][1])
+        self.assertTrue(any("VOID evidence: precondition:" in w for w in got[0][1]), got[0][1])
+        # Control: precondition-VOID with healthy traffic stays VOID (not FAIL).
+        got_ok = self._score([(0.0, 10.0)], ping_text(15.0), stopped_iperf(15.0),
+                             stop=(15.0, BOTH), pres={1: 1})
+        self.assertEqual(got_ok[0][0], soak.VOID, got_ok[0][1])
+        # Control: precondition-VOID with harness-ended traffic stays VOID.
+        got_h = self._score([(0.0, 10.0)], ping_text(5.0), stopped_iperf(5.0),
+                            watchdog=(5.0, BOTH), pres={1: 1})
+        self.assertEqual(got_h[0][0], soak.VOID, got_h[0][1])
+
+    # -- Codex R6: absent watchdog marker warning + fail-closed ---------
+
+    def test_codex_r6_absent_watchdog_marker_warns_and_fails_closed(self):
+        # Watchdog SIGINTs both generators, but the marker file is completely
+        # absent (rc=0, ""). Must fail closed (FAIL on ping, exit 1) AND emit
+        # a WARNING so the cause is never silent.
+        clock = FakeClock()
+        c = GeneratorsStopAt(clock, {2: 0}, at=2, kinds=[("iperf", "v4"), ("ping", "v4")],
+                             watchdog="absent")
+        rc, res, logs = run_fake(c, clock, moves=3)
+        self.assertEqual(verdicts(res), ["PASS", "FAIL", "VOID"], [m["reasons"] for m in res["moves"]])
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("iperf3 reported SIGINT without a matching recorded stop" in l for l in logs), logs)
+
+    def test_codex_r6_watchdog_gone_at_stop_warns_when_marker_absent(self):
+        # If the watchdog PID was already gone when stop_traffic ran, and no
+        # marker was found, the soak logs a clear WARNING.
+        class WatchdogGoneCluster(FakeCluster):
+            def lan_sh(self, script):
+                rc, out = super().lan_sh(script)
+                return rc, "WATCHDOG_GONE\n" + out
+
+        clock = FakeClock()
+        c = WatchdogGoneCluster(clock, {2: 0})
+        rc, res, logs = run_fake(c, clock, moves=2, restore=False)
+        self.assertEqual(rc, 0, logs)
+        self.assertTrue(any("watchdog exited before the soak's stop, but left no marker" in l for l in logs), logs)
+
+    # -- Codex R1: lower-bound timestamp coverage precision -------------
+
+    def test_codex_r1_lower_bound_uncovered_fails_closed_never_pass(self):
+        # Connect stamp 100.0, true epoch 100.6 (0.6 s connect lead). Window
+        # [105, 110); harness stops at true 110.2 (lower-bound last interval
+        # 109.6 < 110.0). Conservative lower-bound coverage makes it VOID,
+        # NEVER PASS.
+        ip_early = stopped_iperf(110.2, start=100.6, connect=100.0)
+        v, why, f = self._score([(105.0, 110.0)], ping_text(110.2, start=100.0), ip_early,
+                                stop=(110.2, BOTH))[0]
+        self.assertFalse(f["iperf_covered"], f)
+        self.assertEqual(v, soak.VOID, why)
+        # Independently observed failure (1.5 s ping gap) in that same window
+        # STILL scores FAIL (FAIL beats VOID).
+        v2, why2, _ = self._score([(105.0, 110.0)], ping_with_gap(110.2, 106.0, 107.5, start=100.0),
+                                  ip_early, stop=(110.2, BOTH))[0]
+        self.assertEqual(v2, soak.FAIL, why2)
+        # With the normal 12 s final tail (stop at 122.0), the same 0.6 s lead
+        # keeps lower-bound last interval at 121.4 >> 110.0 -> PASS.
+        ip_tail = stopped_iperf(122.0, start=100.6, connect=100.0)
+        v3, why3, f3 = self._score([(105.0, 110.0)], ping_text(122.0, start=100.0), ip_tail,
+                                   stop=(122.0, BOTH))[0]
+        self.assertTrue(f3["iperf_covered"], f3)
+        self.assertEqual(v3, soak.PASS, why3)
+
+    # -- Codex R3: 128-bit random correlation token ---------------------
+
+    def test_codex_r3_run_token_is_128_bit_random(self):
+        cfg = soak.Config(outdir="/tmp")
+        a = soak.Soak(cfg, None, log=lambda *_: None)
+        b = soak.Soak(cfg, None, log=lambda *_: None)
+        self.assertGreaterEqual(len(a.run_token), 32)
+        self.assertTrue(all(ch in "0123456789abcdef" for ch in a.run_token))
+        self.assertNotEqual(a.run_token, b.run_token)
+
+    # -- R16 R3: missing soak stop record fails closed with warning -----
+
+    def test_r16_r3_missing_stop_record_warns_and_fails_closed(self):
+        class SilentStopCluster(FakeCluster):
+            def lan_sh(self, script):
+                super().lan_sh(script)
+                return 1, "ssh connection lost"
+
+        clock = FakeClock()
+        c = SilentStopCluster(clock, {2: 0})
+        rc, res, logs = run_fake(c, clock, moves=2, restore=False)
+        self.assertTrue(any("soak's own traffic stop left no record" in l for l in logs), logs)
+        # Fails closed: ping stopped normally by the soak reads as self-ended
+        # (FAIL, exit 1), never PASS or VOID.
+        self.assertEqual(rc, 1)
+        self.assertEqual(verdicts(res), ["PASS", "FAIL"], [m["reasons"] for m in res["moves"]])
 
 
 if __name__ == "__main__":

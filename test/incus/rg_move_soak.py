@@ -94,6 +94,7 @@ import json
 import os
 import re
 import inspect
+import secrets
 import shlex
 import signal
 import statistics
@@ -1148,6 +1149,42 @@ def family_traffic(windows: List[Tuple[int, float, float]], ping_text: str, iper
             # It covered every window and died after the last one closed,
             # before the soak's stop: the final tail belongs to the last move.
             out[-1][f"{kind}_tail_death"] = ends[kind][1]
+    if out:
+        # #19085 (R16 R1): judge outages that begin in the final tail (after the
+        # last move's window closes and before the soak stops the generators)
+        # and charge them to the last move, so a blackhole 8 s after the last
+        # CLI cannot score PASS.
+        _, last_t0, last_t1 = windows[-1]
+        if last["ping"] is not None and last["ping"] > last_t1:
+            tail_gaps = [g for g in gaps if g.start >= last_t1]
+            tail_closed = max((g.end - g.start for g in tail_gaps), default=None)
+            last_reply = max((ts for ts, _ in replies if ts <= last["ping"]), default=None)
+            if last_reply is None or last_reply < last_t0:
+                tail_open = last["ping"] - last_t1
+            elif last["ping"] > last_reply:
+                tail_open = last["ping"] - last_reply
+            else:
+                tail_open = None
+            tail_ping = max((g for g in (tail_closed, tail_open) if g is not None), default=None)
+            if tail_ping is not None:
+                out[-1]["tail_ping_gap_ms"] = round(tail_ping * 1000.0, 1)
+        if last["iperf"] is not None and last["iperf"] > last_t1:
+            tail_agg = [s for s in agg if s.start >= last_t1]
+            tail_agg_worst = max((s.seconds for s in tail_agg), default=0.0)
+            out[-1]["tail_agg_worst_ms"] = round(tail_agg_worst * 1000.0, 1)
+            tail_stalls = [s for s in stalls if s.start >= last_t1]
+            tail_over = sorted({s.stream for s in tail_stalls if s.seconds * 1000.0 > budget.max_stall_ms})
+            if tail_over:
+                out[-1]["tail_stalled_streams"] = tail_over
+            tail_worst = max(tail_stalls, key=lambda s: s.seconds, default=None)
+            if tail_worst is not None and tail_worst.seconds * 1000.0 > budget.max_cost_stall_ms:
+                out[-1]["tail_worst_stall_ms"] = round(tail_worst.seconds * 1000.0, 1)
+                out[-1]["tail_worst_stall_stream"] = tail_worst.stream
+        if ends["iperf"] == ("harness", "the soak's SIGINT"):
+            # #19085 (Codex R6): iperf3 reported SIGINT, yet neither the
+            # watchdog marker nor the soak's own stop recorded it as running
+            # (e.g. watchdog fired and its marker was absent/unusable).
+            out[-1]["iperf_unmatched_sigint"] = True
     return out
 
 
@@ -1191,14 +1228,33 @@ def move_verdict(rec: MoveRecord, budget: Budget, traffic_enabled: bool) -> Tupl
     window (or the preflight), so it costs no extra reads and is the same
     evidence the previous verdict was built from.
     """
-    reasons: List[str] = []
+    pre_void: List[str] = []
     udp_void_reason: Optional[str] = None
     for r in rec.rgs:
         if r.pre_owner != 1 - r.target:
             where = "unowned/unreadable" if r.pre_owner is None else f"on node{r.pre_owner}"
-            reasons.append(f"precondition: RG{r.rg} was {where} before a move to node{r.target} ({r.pre_detail})")
-    if reasons:
-        return VOID, reasons
+            pre_void.append(f"precondition: RG{r.rg} was {where} before a move to node{r.target} ({r.pre_detail})")
+    if pre_void:
+        # #19085 (Codex R5): a generator self-death is charged to exactly one
+        # move. Returning VOID early here would consume and lose that death
+        # (yielding [VOID, VOID] exit 2 instead of FAIL). Surface generator
+        # self-deaths as FAIL alongside the precondition VOID evidence, while
+        # still skipping control-plane/follow checks that need a valid owner.
+        death_reasons: List[str] = []
+        if traffic_enabled:
+            for fam, t in sorted((rec.traffic or {}).items()):
+                for kind, label in (("ping", "ping"), ("iperf", "iperf3")):
+                    if not t.get(f"{kind}_covered", False) and t.get(f"{kind}_uncovered_by") not in ("harness", "after"):
+                        cause = t.get(f"{kind}_uncovered_cause", "cause not recorded")
+                        death_reasons.append(f"{fam} {label} did not cover the move window: {cause}; a generator that "
+                                             "stopped by itself fails the move it stopped in (#19054)")
+                    if t.get(f"{kind}_tail_death"):
+                        death_reasons.append(f"{fam} {label} stopped by itself in the final tail, after this last move's "
+                                             f"window and before the soak's stop: {t[f'{kind}_tail_death']} (#19054)")
+        if death_reasons:
+            return FAIL, death_reasons + [f"VOID evidence: {p}" for p in pre_void]
+        return VOID, pre_void
+    reasons: List[str] = []
     if rec.udp_probe is not None:
         probe_status = rec.udp_probe.get("status")
         probe_detail = rec.udp_probe.get("detail", "UDP probe verdict has no detail")
@@ -1306,6 +1362,24 @@ def move_verdict(rec: MoveRecord, budget: Budget, traffic_enabled: bool) -> Tupl
                 reasons.append(f"{fam} stream {t.get('worst_stall_stream')} stalled {stall:g} ms > {budget.max_cost_stall_ms:g} ms (past the COST cap)")
             elif stall > budget.max_stall_ms and not t.get("died_streams"):
                 costs.append(f"{fam} stream {t.get('worst_stall_stream')} stalled {stall:g} ms > {budget.max_stall_ms:g} ms (recovered; ping and aggregate within budget)")
+            # #19085 (R16 R1): outages beginning in the final tail (after the
+            # last move's window closed) FAIL the last move.
+            tail_gap = t.get("tail_ping_gap_ms")
+            if tail_gap is not None and tail_gap > budget.max_gap_ms:
+                reasons.append(f"{fam} final-tail ping gap {tail_gap:g} ms > {budget.max_gap_ms:g} ms "
+                               "(outage began after the last move's window closed, #19085)")
+            tail_agg = t.get("tail_agg_worst_ms") or 0.0
+            if tail_agg > budget.max_gap_ms:
+                reasons.append(f"{fam} final-tail aggregate outage: every stream under {budget.low_bps / 1e6:g} Mbit/s "
+                               f"for {tail_agg:g} ms > {budget.max_gap_ms:g} ms (after the last window closed, #19085)")
+            tail_over = t.get("tail_stalled_streams") or []
+            tail_stall = t.get("tail_worst_stall_ms") or 0.0
+            if len(tail_over) > 1:
+                reasons.append(f"{fam} final-tail: {len(tail_over)} streams {tail_over} stalled over "
+                               f"{budget.max_stall_ms:g} ms after the last window closed (#19085)")
+            elif tail_stall > budget.max_cost_stall_ms:
+                reasons.append(f"{fam} final-tail: stream {t.get('tail_worst_stall_stream')} stalled {tail_stall:g} ms > "
+                               f"{budget.max_cost_stall_ms:g} ms after the last window closed (#19085)")
         r_reasons, r_costs = routed_reasons(rec.routed, budget)
         reasons.extend(r_reasons)
         costs.extend(r_costs)
@@ -1761,10 +1835,18 @@ class IncusCluster:
 
     def traffic_watchdog_fired(self, run_id: str) -> Tuple[int, str]:
         """Read and consume the watchdog's marker: (rc, text), empty text if
-        it never fired. parse_watchdog_marker checks both."""
+        it never fired. A present-but-empty or unreadable marker returns
+        nonzero so parse_watchdog_marker warns instead of treating it as
+        'never fired' (#19085, Codex R6)."""
         base = f"/tmp/r-soak-{run_id}"
-        return self._exec(self.lan, ["sh", "-c", f"cat {base}.watchdog 2>/dev/null; rm -f {base}.watchdog"],
-                          timeout=10)
+        return self._exec(
+            self.lan,
+            ["sh", "-c",
+             f'if [ -e {base}.watchdog ]; then '
+             f'if [ ! -s {base}.watchdog ]; then echo "empty watchdog marker" >&2; rm -f {base}.watchdog; exit 1; fi; '
+             f'cat {base}.watchdog; rc=$?; rm -f {base}.watchdog; exit $rc; fi'],
+            timeout=10,
+        )
 
     def _udp_probe_paths(self, run_id: str) -> Tuple[str, str, str]:
         root = f"/tmp/r-soak-{run_id}.udp"
@@ -1915,8 +1997,11 @@ class Soak:
         self.watchdog_fired_at: Optional[float] = None  # LAN instant the watchdog recorded before its SIGINT
         self.watchdog_started_lan: Optional[float] = None
         self.watchdog_alive: Optional[frozenset] = None
+        self.watchdog_gone_at_stop = False
+        self.watchdog_marker_warned = False
         self.soak_stop: Tuple[Optional[float], Optional[frozenset]] = (None, None)
-        self.run_token = os.urandom(6).hex()  # the watchdog's marker must carry it
+        # #19085 (Codex R3): 128-bit random run correlation token.
+        self.run_token = secrets.token_hex(16)  # the watchdog's marker must carry it
         # #19055: the RGs this run moves, and dual-active samples seen for an
         # RG of this move that has no result yet (its own move comes later).
         self._scope_rgs: List[int] = []
@@ -2111,13 +2196,16 @@ class Soak:
         self.traffic_started = False
         rid = self.cfg.run_id
         # Every move window ends before this (the final tail runs first).
-        # The LAN host records the instant and which generators were still
-        # running then. One that was not, and gave no other harness end,
-        # stopped by itself in the final tail, which FAILs the last move
-        # (#19054 review, round 3).
-        rc, out = self.c.lan_sh(generator_stop_script(rid) + 'echo "STOPPED $t$up"; sleep 2;'
+        # The LAN host records the instant and which generators were observed
+        # alive at the stop (#19054 review, round 3; #19085 R2). Also note if
+        # the watchdog had already exited before we removed `.alive` (#19085 R6).
+        wd_check = (f'if [ -f /tmp/r-soak-{rid}.wdpid ]; then '
+                    f'read wdpid < /tmp/r-soak-{rid}.wdpid 2>/dev/null; '
+                    f'[ -n "$wdpid" ] && ! kill -0 "$wdpid" 2>/dev/null && echo "WATCHDOG_GONE"; fi; ')
+        rc, out = self.c.lan_sh(generator_stop_script(rid) + wd_check + 'echo "STOPPED $t$up"; sleep 2;'
                                 f" rm -f /tmp/r-soak-{rid}.*.pid /tmp/r-soak-{rid}.alive /tmp/r-soak-{rid}.wdpid")
         self.soak_stop = parse_stop_record(out)
+        self.watchdog_gone_at_stop = "WATCHDOG_GONE" in (out or "")
         if self.soak_stop[0] is None:
             self.log(f"WARNING: the soak's own traffic stop left no record (rc={rc}): {(out or '').strip()[:120]}; "
                      "a ping it stopped can read as stopped by itself")
@@ -2843,6 +2931,7 @@ class Soak:
                     at, up, problem = parse_watchdog_marker(rc_m, out_m, self.watchdog_started_lan,
                                                             self.lan_time(self.now()), self.run_token)
                     if problem:
+                        self.watchdog_marker_warned = True
                         self.log(f"WARNING: the LAN-host traffic watchdog's marker is unusable, so no window "
                                  f"counts as ended by it: {problem}")
                     elif at is not None:
@@ -2850,6 +2939,10 @@ class Soak:
                         info["traffic_watchdog_fired_lan"] = round(at, 3)
                         self.log(f"WARNING: the LAN-host traffic watchdog stopped the generators "
                                  f"(LAN instant, heartbeat age s): {out_m.strip()}")
+                    elif self.watchdog_gone_at_stop:
+                        self.watchdog_marker_warned = True
+                        self.log("WARNING: the LAN-host traffic watchdog exited before the soak's stop, "
+                                 "but left no marker; any ping it stopped fails closed as self-ended (#19085)")
             if not self.terminated:
                 owner_changed = False
                 if cfg.restore:
@@ -2913,6 +3006,14 @@ class Soak:
                 facts = family_traffic(windows, self._read(self._path("ping", fam)),
                                        self._read(self._path("iperf", fam)), cfg.budget, fam,
                                        self.traffic_end_lan, stops, causes)
+                if (facts and facts[-1].get("iperf_unmatched_sigint")
+                        and self.watchdog_started_lan is not None
+                        and self.watchdog_fired_at is None
+                        and not self.watchdog_marker_warned):
+                    self.watchdog_marker_warned = True
+                    self.log(f"WARNING: {fam} iperf3 reported SIGINT without a matching recorded stop "
+                             "(absent or unusable watchdog marker); any ping stopped with it fails closed "
+                             "as self-ended (#19085)")
                 for m, t in zip(moves, facts):
                     m.traffic = m.traffic or {}
                     m.traffic[fam] = t

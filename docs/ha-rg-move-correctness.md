@@ -439,7 +439,10 @@ to the moment the next one is issued, on the LAN host's clock.
   (`timemillisecs`, iperf3 3.17+; else whole-second `timesecs`), taken when
   it connected, plus each interval's offset. That is at or before the
   true time, never after, so a slow reader on the LAN host cannot stretch
-  a stream's life. The reader's arrival stamps are not used for time
+  a stream's life. Note that whole-second `timesecs` truncation accounts only
+  for up to 1 s of early shift; the connect-before-interval-epoch lead is
+  unbounded and exists even with millisecond `timemillisecs` stamps (#19085,
+  Codex R4). The reader's arrival stamps are not used for time
   (#19054 review, round 3: a reader 150 ms late once made a stream reset
   at 9.910 look alive at 10.05). An iperf3 with no start timestamp voids
   the run at the traffic preflight.
@@ -447,8 +450,16 @@ to the moment the next one is issued, on the LAN host's clock.
   its start could fall in. The true interval epoch is at most the
   smallest (arrival - interval end) over the run, and the stall's start is
   somewhere between the two. Moving it early can never leave a stall in no
-  window. Coverage stays on the early time (final commit, D1: a 10.1 s
-  stall moved 0.6 s before its move once PASSed).
+  window. Coverage stays on the early lower-bound time (final commit, D1:
+  a 10.1 s stall moved 0.6 s before its move once PASSed). Because coverage
+  stays on the lower bound, a live stream stopped right after a window's end
+  can look uncovered when its connect-before-interval lead (plus any
+  whole-second truncation) pulls its last interval before `t1`; that fails
+  closed to **VOID** (never PASS), skipping coverage-dependent checks
+  (`tail_gbps` and RETH follow counters) while preserving all independently
+  observed FAIL evidence (ping gaps, aggregate outages, stalls, deaths, and
+  status/helper/UDP checks; #19085, Codex R1). In normal runs the 12 s final
+  tail keeps the last interval well past the final window's end.
   - That upper bound holds only while the reader's wall clock runs
     forward with no step. A backward step makes one arrival look earlier
     than it was, the minimum too small, and a stall can fall out of its
@@ -784,12 +795,20 @@ One verdict per move:
     stalls to the end or the generator exits. Its death is always charged,
     to exactly one move: the first window it did not cover, or, if it
     covered them all, the LAST move ("stopped by itself in the final
-    tail", round 3). The later windows had none of its traffic, so they
-    are VOID ("stopped by itself in move k, which scored <verdict>")
-    unless other evidence FAILs them. A blackhole is different: a live
-    generator observes its silence in every window it lasts, and each of
-    those FAILs. A stall still open when iperf3 stopped by itself never
-    recovered, so it FAILs too;
+    tail", round 3). Even if that charged move also failed its RG
+    precondition, a generator self-death still FAILs that move (recording
+    the precondition as `VOID evidence`), so a death is never silently
+    consumed by precondition-VOID (#19085, Codex R5). The later windows had
+    none of its traffic, so they are VOID ("stopped by itself in move k,
+    which scored <verdict>") unless other evidence FAILs them. A blackhole
+    is different: a live generator observes its silence in every window it
+    lasts, and each of those FAILs. An outage that BEGINS in the final tail
+    (after the last move's window closes and before the soak stops the
+    generators — a ping gap or open silence over `SOAK_MAX_GAP_MS`, an
+    aggregate outage over `SOAK_MAX_GAP_MS`, multiple streams stalling over
+    `SOAK_MAX_STALL_MS`, or a stream stalling past `SOAK_MAX_COST_STALL_MS`)
+    is also judged and FAILs the last move (#19085, R16 R1). A stall still
+    open when iperf3 stopped by itself never recovered, so it FAILs too;
 - **VOID**: the precondition failed. Before a move to node *t*, the RG was not
   cleanly owned by the other node at the end of the previous window. A failed
   move therefore costs one FAIL, and the next move, back to where the RG
@@ -835,28 +854,37 @@ One verdict per move:
       Interrupt(2)`), is the harness: only the soak's stop and its
       watchdog send SIGINT. Any other error, including another
       "interrupt", is a death. Output that stops with neither is a death.
-    - ping does not, so it ended with the harness only if a recorded stop
-      found its pid running, or it printed at or past the run's planned
-      end. That end is recorded before ping starts, and ping's `-w` runs
-      60 s past iperf3's `-t`, so a running ping prints past it.
+    - ping does not, so it counts as harness-ended only if a recorded stop
+      observed its generator identity alive at the stop, or it printed at or
+      past the run's planned end. That end is recorded before ping starts,
+      and ping's `-w` runs 60 s past iperf3's `-t`, so a running ping prints
+      past it.
     - The soak's own stop and the watchdog both run the same LAN-host
-      stop: record the time, record which generators are still running,
-      then SIGINT. That proves who was running at the stop, instead of
-      inferring it from output cadence. Running means the generator's
-      identity: each launch records its PID and the kernel start time
-      (`/proc/<pid>/stat` field 22), and at the stop that PID must be a
+      stop: record the time, record which generators are observed alive at
+      the stop, then SIGINT. Checking `/proc/<pid>/stat` before `kill -INT`
+      establishes that each recorded generator was **observed alive at the
+      stop** (after all scored windows closed), rather than proving
+      causally that SIGINT rather than an independent exit in the brief
+      check-to-SIGINT race terminated it (#19085, Codex R2). Alive means the
+      generator's identity: each launch records its PID and the kernel start
+      time (`/proc/<pid>/stat` field 22), and at the stop that PID must be a
       live, non-zombie process with the same start time. A reused PID or
-      an exited, unreaped one is not the generator (final commit, D2). The soak's stop prints `STOPPED
-      <time> <running>...`; `result.json` keeps it as
-      `traffic_stopped_lan` and `traffic_running_at_stop`.
+      an exited, unreaped one is not the generator (final commit, D2). The
+      soak's stop prints `STOPPED <time> <running>...`; `result.json` keeps
+      it as `traffic_stopped_lan` and `traffic_running_at_stop`. If the
+      soak's own `STOPPED` record is lost (e.g. `lan_sh` failed or timed
+      out), the soak logs a `WARNING` and fails closed: without a stop
+      record (unless ping printed past `planned_end`), a ping stopped
+      normally by the soak reads as stopped by itself and turns into a
+      false FAIL, never a false PASS or VOID (#19085, R16 R3).
     A harness-ended window is VOID, with the cause. Anything else stopped
     by itself, and FAILs the move it is charged to (see the FAIL list).
   - Before round 2, the soak extended each generator's last output by
     0.2 s and called anything within 2 s of the planned end harness-ended.
     That passed a reset 90 ms before the window end, and called a reset
     within about 2 s of the planned end the harness's end. Round 2's
-    0.2 s watchdog guard relied on output cadence, and round 3 replaced
-    it with the `kill -0` record.
+    0.2 s watchdog guard relied on output cadence, and round 3 + D2 replaced
+    it with the `/proc/<pid>/stat` observed-alive-at-stop record.
   - In a harness-ended window, the checks that need traffic through the
     window's END are skipped for that family: no ping replies in the tail
     and a low tail rate. So are the traffic-follow counters. A ping gap is
@@ -906,14 +934,21 @@ detached watchdog on the LAN host:
   stopped the generators`. Windows the generators did not cover because of
   it are VOID ("the soak's LAN-host watchdog stopped the traffic"): the
   harness ended them.
-- The soak checks the marker before it believes it: the read must exit 0,
-  the marker must parse, it must carry THIS run's random token (the soak
-  hands it to the watchdog at start, so another run's or a replayed marker
-  is refused), and its time must fall between the watchdog's start and
-  the read. A read that timed out, a malformed or foreign marker, or one
-  from outside this run is logged (`WARNING: the LAN-host traffic
-  watchdog's marker is unusable ...`) and ends no window, so a ping that
-  stopped then still FAILs (#19054 review, rounds 2-3). iperf3 reports
+- The soak checks the marker before it believes it: the read must exit 0
+  (a present-but-empty or unreadable marker file returns nonzero),
+  the marker must parse, it must carry THIS run's 128-bit random
+  correlation token (the soak hands it to the watchdog at start and deletes
+  any stale marker first; token equality is probabilistic run correlation
+  with negligible collision across unrelated runs, not cryptographic replay
+  protection against a same-token in-range replay, #19085 Codex R3), and
+  its time must fall between the watchdog's start and the read. A read that
+  timed out, an empty/malformed or foreign marker, or one from outside this
+  run is logged (`WARNING: the LAN-host traffic watchdog's marker is
+  unusable ...`) and ends no window, so a ping that stopped then fails
+  closed as FAIL (#19054 review, rounds 2-3). If the marker is completely
+  absent even though the watchdog exited before the soak's stop or iperf3
+  reported SIGINT with no matching stop record, the soak also logs a
+  `WARNING` and fails closed on ping (#19085, Codex R6). iperf3 reports
   the SIGINT itself, so its end does not depend on the marker.
 - The cells run the real watchdog script and the real starter on the test
   runner, with stand-in generators.
@@ -1106,6 +1141,9 @@ production; its clock and shared state are locked for the parallel reads.
 | `v4/v6 ping/iperf3 did not cover the move window: iperf3 ended with an error (<error>), N s before this window closed; ...` or `... <generator> was last seen at LAN T, before any instant at which the soak ended the traffic ...; a generator that stopped by itself fails the move it stopped in (#19054)` (FAIL) | The generator exited by itself in this window: a reset or refused connection, or output that stopped before the planned end or the watchdog | Treat as a dying stream. Read `iperf.jsonl`'s error event and `ping.log` |
 | `v4/v6 ping/iperf3 did not cover the move window: <generator> stopped by itself in move k, which scored <verdict>; ...` (VOID) | A later window: the generator was already gone | Read move k |
 | `v4/v6 iperf3/ping stopped by itself in the final tail, after this last move's window and before the soak's stop: ... (#19054)` (FAIL, last move) | The generator died after the last window closed, while the soak waited for stalls to recover | Treat as a dying stream on the last move |
+| `v4/v6 final-tail ping gap N ms > 1000 ms` / `v4/v6 final-tail aggregate outage ...` / `v4/v6 final-tail: ... stalled ...` (#19085) (FAIL, last move) | An outage (blackhole, aggregate collapse, multi-stream stall, or past-COST-cap stall) began after the last move's window closed, before the soak stopped traffic | Treat as a dataplane outage on the last move; pull the journals past the final window |
+| `WARNING: the soak's own traffic stop left no record ...; a ping it stopped can read as stopped by itself` (#19085 R16 R3) | The `lan_sh` stop command failed or timed out without printing `STOPPED` | Fails closed: without a stop record (unless ping printed past `planned_end`), a normally stopped ping becomes a false FAIL, never PASS or VOID |
+| `WARNING: the LAN-host traffic watchdog exited before the soak's stop, but left no marker ...` / `WARNING: <fam> iperf3 reported SIGINT without a matching recorded stop ...` (#19085 Codex R6) | The watchdog appears to have fired (or SIGINT reached iperf3 before `stop_traffic`), yet no watchdog marker file was present | Fails closed: any ping stopped with it FAILs as self-ended, never PASS or VOID; check LAN host `/tmp/r-soak-<run>.*` |
 | `FATAL: traffic preflight: v4 iperf3 to ... reports no start timestamp, so its intervals have no generator time` | The LAN host's iperf3 prints no `start.timestamp` | Install an iperf3 that does (any 3.x does; 3.17+ gives milliseconds) |
 | `WARNING: the LAN-host traffic watchdog stopped the generators (LAN instant, heartbeat age s): ...` | The watchdog fired | As above |
 | `WARNING: the LAN-host traffic watchdog's marker is unusable, so no window counts as ended by it: ...` | The marker read failed, or the marker is malformed or not from this run | A generator that stopped is then scored as stopping by itself. Check the LAN host's `/tmp/r-soak-<run>.*` files |
