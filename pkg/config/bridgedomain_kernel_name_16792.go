@@ -65,19 +65,36 @@ func collectBridgeDomainNamesAST(bdNode *Node, names map[string]struct{}) {
 	if bdNode == nil {
 		return
 	}
-	for _, child := range bdNode.Children {
-		if len(child.Keys) == 0 || isApplyStatementNode(child) {
-			continue
+	bdSchema := bridgeDomainSchema9792()
+	collectChild := func(child *Node) {
+		if child == nil || len(child.Keys) == 0 || isApplyStatementNode(child) {
+			return
 		}
-		// Mirror compileBridgeDomains: a bare leaf with no content compiles
-		// to nothing and is skipped, except the compact interface leaf
-		// (Keys=[domain, interface, member...]) which does compile.
-		if child.IsLeaf && !(len(child.Keys) > 1 && child.Keys[1] == "interface") {
-			continue
+		// Mirror compileBridgeDomains: expand packed bodies through packedBody
+		// so valid packed leaves (`domain-type`, `routing-interface`,
+		// `interface`, `vlan-id-list`, ...) are gated identically to braced
+		// domains while bare or declined-tail leaves (`bd0;`, `bd0 bogus;`)
+		// are skipped (#16792, #18771).
+		bdBody := packedBody(child, bdSchema)
+		if child.IsLeaf && len(bdBody.Children) == 0 {
+			return
 		}
 		if child.Keys[0] != "" {
 			names[child.Keys[0]] = struct{}{}
 		}
+	}
+	if len(bdNode.Keys) > 1 && !isApplyStatementKeyword(bdNode.Keys[1]) {
+		collectChild(&Node{
+			Keys:          bdNode.Keys[1:],
+			KeysQuoted:    maskSlice(keyMask(bdNode.KeysQuoted, len(bdNode.Keys)), 1, len(bdNode.Keys)),
+			KeysBracketed: maskSlice(keyMask(bdNode.KeysBracketed, len(bdNode.Keys)), 1, len(bdNode.Keys)),
+			IsLeaf:        bdNode.IsLeaf && len(bdNode.Children) == 0,
+			Children:      bdNode.Children,
+		})
+		return
+	}
+	for _, child := range bdNode.Children {
+		collectChild(child)
 	}
 }
 

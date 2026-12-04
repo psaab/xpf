@@ -744,6 +744,10 @@ var filedFixed = map[string]string{
 	"security flow tcp-session maximum-window":     "#18762",
 	"security flow tcp-session rst-sequence-check": "#18762",
 	"security flow tcp-session strict-syn-check":   "#18762",
+	// #18771 Slice C fixed the former LACP and bridge-domains anchors below;
+	// keep them in filedFixed so a regression cannot silently re-break them.
+	"interfaces xpfname aggregated-ether-options lacp active": "#18771",
+	"bridge-domains xpfname routing-interface":                "#18771",
 }
 
 // filedByDesign is the category the inventory did not previously distinguish:
@@ -838,7 +842,12 @@ var filedStillOpen = map[string]string{
 	// #14441), so no `lacp` child is ever synthesized and LACPActive
 	// stays false. The census measures the site divergent ("empty":
 	// the compact form compiles exactly as the empty stanza does).
-	"interfaces xpfname aggregated-ether-options lacp active": "compiler_interfaces.go:221",
+	// #18771 Slice C retired the LACP anchor (now in filedFixed) and replaced
+	// it with `interfaces xpfname unit xpfarg family inet6 mtu`: verified in
+	// compiler_interfaces.go:1113 (`afNode.FindChild("mtu")`), where the
+	// compact `family inet6 mtu <n>;` spelling packs the tail onto `family`
+	// and is not in compactNormalizeInScope (`("inet6","mtu")` unadmitted).
+	"interfaces xpfname unit xpfarg family inet6 mtu": "compiler_interfaces.go:1113",
 	// #8690 family 4 replaced the ospf anchor family 3 put here, which family 4
 	// then normalized -- the SECOND anchor in this map to be invalidated by the
 	// next family to land. That churn was the anchor's fault, not the sweep's:
@@ -912,7 +921,14 @@ var filedStillOpen = map[string]string{
 	// It also keeps the property the swap must preserve: a THIRD compiler file
 	// (compiler_services.go), distinct from the compiler_interfaces.go anchor
 	// above and from the compiler_routing.go anchor it replaces.
-	"bridge-domains xpfname routing-interface": "compiler_services.go:2404",
+	// #18771 Slice C retired the bridge-domains anchor (now in filedFixed) and
+	// replaced it with `protocols bgp graceful-restart`: verified in
+	// compiler_protocols.go:576 (`case "graceful-restart":` iterating
+	// `bgpNode.Children`), where the compact `bgp graceful-restart;` spelling
+	// packs the flag onto `bgp`'s Keys and `("bgp","graceful-restart")` is not
+	// admitted. Keeps the two-file spread (compiler_interfaces.go +
+	// compiler_protocols.go).
+	"protocols bgp graceful-restart": "compiler_protocols.go:576",
 }
 
 type censusResult struct {

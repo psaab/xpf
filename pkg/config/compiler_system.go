@@ -1475,7 +1475,9 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 			// values at strict commit (warning on tolerant load). Credential
 			// overrides remain explicit-only so inherited defaults resolve
 			// from the final merged api-auth values.
+			apiAuthSchema := refWebMgmtAPIAuth.resolve()
 			for _, authNode := range wmNode.FindChildren("api-auth") {
+				authNode = packedBody(authNode, apiAuthSchema)
 				auth := sys.Services.WebManagement.APIAuth
 				if auth == nil {
 					auth = &APIAuthConfig{DefaultClass: "read-only"}

@@ -1925,9 +1925,14 @@ func compileFlowMonitoring(node *Node, svc *ServicesConfig) error {
 	}
 
 	for _, v9Node := range node.FindChildren("version9") {
-		v9cfg := &NetFlowV9Config{
-			Templates: make(map[string]*NetFlowV9Template),
+		if fm.Version9 == nil {
+			fm.Version9 = &NetFlowV9Config{
+				Templates: make(map[string]*NetFlowV9Template),
+			}
+		} else if fm.Version9.Templates == nil {
+			fm.Version9.Templates = make(map[string]*NetFlowV9Template)
 		}
+		v9cfg := fm.Version9
 		for _, tmplInst := range namedInstances(v9Node.FindChildren("template")) {
 			// #8436: FIND-OR-CREATE, not construct-and-overwrite. Two hierarchical
 			// blocks with one name are ONE object in Junos, and the flat-set
@@ -1984,22 +1989,17 @@ func compileFlowMonitoring(node *Node, svc *ServicesConfig) error {
 			}
 			v9cfg.Templates[tmpl.Name] = tmpl
 		}
-		if fm.Version9 == nil {
-			fm.Version9 = v9cfg
-		} else {
-			if fm.Version9.Templates == nil {
-				fm.Version9.Templates = make(map[string]*NetFlowV9Template)
-			}
-			for name, tmpl := range v9cfg.Templates {
-				fm.Version9.Templates[name] = tmpl
-			}
-		}
 	}
 
 	for _, ipfixNode := range node.FindChildren("version-ipfix") {
-		ipfixCfg := &NetFlowIPFIXConfig{
-			Templates: make(map[string]*NetFlowIPFIXTemplate),
+		if fm.VersionIPFIX == nil {
+			fm.VersionIPFIX = &NetFlowIPFIXConfig{
+				Templates: make(map[string]*NetFlowIPFIXTemplate),
+			}
+		} else if fm.VersionIPFIX.Templates == nil {
+			fm.VersionIPFIX.Templates = make(map[string]*NetFlowIPFIXTemplate)
 		}
+		ipfixCfg := fm.VersionIPFIX
 		for _, tmplInst := range namedInstances(ipfixNode.FindChildren("template")) {
 			// #8436: FIND-OR-CREATE, not construct-and-overwrite. Two hierarchical
 			// blocks with one name are ONE object in Junos, and the flat-set
@@ -2051,16 +2051,6 @@ func compileFlowMonitoring(node *Node, svc *ServicesConfig) error {
 				}
 			}
 			ipfixCfg.Templates[tmpl.Name] = tmpl
-		}
-		if fm.VersionIPFIX == nil {
-			fm.VersionIPFIX = ipfixCfg
-		} else {
-			if fm.VersionIPFIX.Templates == nil {
-				fm.VersionIPFIX.Templates = make(map[string]*NetFlowIPFIXTemplate)
-			}
-			for name, tmpl := range ipfixCfg.Templates {
-				fm.VersionIPFIX.Templates[name] = tmpl
-			}
 		}
 	}
 
@@ -3706,17 +3696,35 @@ func compileEventOptions(node *Node, policies *[]*EventPolicy) error {
 // See the value-reading comment below for why both halves had to change
 // together.
 func compileBridgeDomains(node *Node, bds *[]*BridgeDomainConfig, lenient bool, warnings *[]string) error {
+	bdSchema := bridgeDomainSchema9792()
+	byName := make(map[string]*BridgeDomainConfig, len(*bds))
+	for _, existing := range *bds {
+		if existing != nil && existing.Name != "" {
+			byName[existing.Name] = existing
+		}
+	}
 	for _, child := range node.Children {
-		// A compact bridge-domain interface statement is represented by the
-		// parser as a leaf whose Keys are [domain, interface, member...].
-		// Unlike an empty named domain, it carries configuration we compile.
-		if child.IsLeaf && !(len(child.Keys) > 1 && child.Keys[1] == "interface") {
+		if child == nil || len(child.Keys) == 0 || isApplyStatementNode(child) {
 			continue
 		}
+		// A bare leaf `bridge-domains { bd0; }` or a leaf whose packed tail
+		// was declined by packedBody (`bd0 bogus;`) carries no compiled
+		// properties; skip it so declined tails never mint a phantom empty BD.
+		// Valid packed leaves (`bd0 domain-type bridge;`, `bd0 routing-interface
+		// irb.0;`, `bd0 interface ge-0/0/0.0;`, `bd0 vlan-id-list 100;`) expand
+		// through packedBody into non-empty bdBody.Children (#18771).
 		bdName := child.Name()
-		bdLeaves := expandResolvingRun9792(child, bridgeDomainSchema9792()) // #9792: expand a lenient-path packed run (#9235).
-		bd := &BridgeDomainConfig{
-			Name: bdName,
+		bdBody := packedBody(child, bdSchema)
+		if child.IsLeaf && len(bdBody.Children) == 0 {
+			continue
+		}
+		bdLeaves := expandResolvingRun9792(bdBody, bdSchema) // #9792: expand a lenient-path packed run (#9235).
+		bd := byName[bdName]
+		isNew := bd == nil
+		if isNew {
+			bd = &BridgeDomainConfig{
+				Name: bdName,
+			}
 		}
 
 		// Collect VLAN IDs — `vlan-id-list` is a `multi: true` value leaf, so
@@ -3742,7 +3750,7 @@ func compileBridgeDomains(node *Node, bds *[]*BridgeDomainConfig, lenient bool, 
 		// upgrade, so the severity is now split the same way every other
 		// AST-level gate in this compiler splits it (see compiler_opts.go):
 		// strict rejects, lenient warns and skips the offending value.
-		for _, vlanNode := range child.FindChildren("vlan-id-list") {
+		for _, vlanNode := range bdLeaves.FindChildren("vlan-id-list") {
 			for _, valStr := range multiLeafAuthoredValues(vlanNode) {
 				if valStr == "" {
 					continue
@@ -3776,24 +3784,21 @@ func compileBridgeDomains(node *Node, bds *[]*BridgeDomainConfig, lenient bool, 
 		for _, memberNode := range bdLeaves.FindChildren("interface") {
 			bd.Members = append(bd.Members, plainListValues(memberNode)...)
 		}
-		// A compact bridge-domain leaf (`bridge-domains { bd0 interface
-		// ge-0/0/0.0; }`) is packed onto the domain node's Keys instead of
-		// represented as a child. Read that spelling too (#2419/#11387).
-		if len(bdLeaves.Keys) > 2 && bdLeaves.Keys[1] == "interface" {
-			bd.Members = append(bd.Members, bdLeaves.Keys[2:]...)
-		}
 
 		// Routing interface (e.g. "irb.0")
-		if riNode := bdLeaves.FindChild("routing-interface"); riNode != nil {
+		for _, riNode := range bdLeaves.FindChildren("routing-interface") {
 			bd.RoutingInterface = nodeVal(riNode)
 		}
 
 		// Domain type
-		if dtNode := bdLeaves.FindChild("domain-type"); dtNode != nil {
+		for _, dtNode := range bdLeaves.FindChildren("domain-type") {
 			bd.DomainType = nodeVal(dtNode)
 		}
 
-		*bds = append(*bds, bd)
+		if isNew {
+			byName[bdName] = bd
+			*bds = append(*bds, bd)
+		}
 	}
 	return nil
 }

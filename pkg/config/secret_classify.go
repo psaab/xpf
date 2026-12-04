@@ -187,10 +187,17 @@ func isSecretLeaf(prefix string, keys []string) bool {
 }
 
 // isAPIAuthNamedKeySecretPath qualifies the generic `secret` keyword only for
-// the named API-key leaf (`api-auth key <name> secret`).
+// the named API-key leaf (`api-auth ... key <name> ... secret`). Matching a
+// non-adjacent `key` after `api-auth` covers packed multi-statement `api-auth`
+// tails such as `api-auth class read-only key k1 secret <val>;` (#18771).
 func isAPIAuthNamedKeySecretPath(path []string) bool {
-	for i := 0; i+1 < len(path); i++ {
-		if path[i] == "api-auth" && path[i+1] == "key" {
+	seenAPIAuth := false
+	for _, tok := range path {
+		if tok == "api-auth" {
+			seenAPIAuth = true
+			continue
+		}
+		if seenAPIAuth && tok == "key" {
 			return true
 		}
 	}

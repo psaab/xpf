@@ -4,13 +4,7 @@ firewall policer xpfarg logical-interface-policer
 firewall policer xpfarg then discard
 firewall policer xpfarg then forwarding-class
 firewall policer xpfarg then loss-priority
-interfaces xpfname aggregated-ether-options lacp periodic
 interfaces xpfname tunnel routing-instance destination
-interfaces xpfname tunnel wireguard listen-port
-interfaces xpfname tunnel wireguard peer
-interfaces xpfname tunnel wireguard private-key
-interfaces xpfname unit xpfarg family inet address xpfarg preferred
-interfaces xpfname unit xpfarg family inet address xpfarg primary
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg accept-data
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg advertise-interval
@@ -19,11 +13,6 @@ interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg prio
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg track-interface
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg track-priority-cost
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg virtual-address
-interfaces xpfname unit xpfarg family inet mtu
-interfaces xpfname unit xpfarg family inet targeted-broadcast
-interfaces xpfname unit xpfarg family inet unnumbered-address
-interfaces xpfname unit xpfarg family inet6 address xpfarg preferred
-interfaces xpfname unit xpfarg family inet6 address xpfarg primary
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group xpfarg accept-data
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group xpfarg advertise-interval
@@ -46,13 +35,8 @@ interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfa
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfarg virtual-address
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfarg virtual-inet6-address
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfarg virtual-link-local-address
-interfaces xpfname unit xpfarg family inet6 dad-disable
-interfaces xpfname unit xpfarg family inet6 dhcpv6
 interfaces xpfname unit xpfarg family inet6 mtu
 interfaces xpfname unit xpfarg tunnel routing-instance destination
-interfaces xpfname unit xpfarg tunnel wireguard listen-port
-interfaces xpfname unit xpfarg tunnel wireguard peer
-interfaces xpfname unit xpfarg tunnel wireguard private-key
 protocols bgp disable
 protocols bgp graceful-restart
 protocols bgp log-updown
@@ -99,18 +83,9 @@ security dynamic-address address-name xpfarg profile fail-mode
 security dynamic-address address-name xpfarg profile feed-name
 security ike gateway xpfarg dynamic hostname
 security ipsec gateway xpfarg dynamic hostname
-security log source-address
 security nat destination pool xpfarg port
 security nat nat64 rule-set xpfarg match source-address
 security nat nat64 rule-set xpfarg match source-address-name
-security nat source pool xpfarg persistent-nat inactivity-timeout
-security nat source pool xpfarg persistent-nat permit
-security nat source pool xpfarg port
-security nat source pool xpfarg port no-random-allocation
-security nat source pool xpfarg port no-translation
-security nat source pool xpfarg port random-allocation
-security pki ca-profile
-security pki ca-profile xpfarg ca-identity
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match application
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address-excluded
@@ -133,18 +108,7 @@ security policies global policy xpfarg then deny count
 security policies global policy xpfarg then deny log
 security policies global policy xpfarg then permit
 security policies global policy xpfarg then reject
-security zones functional-zone management description
 security zones functional-zone management interfaces
 security zones functional-zone management screen
-services flow-monitoring version-ipfix template xpfarg ipv4-template export-extension
-services flow-monitoring version-ipfix template xpfarg ipv6-template export-extension
-services flow-monitoring version-ipfix template xpfarg template-refresh-rate seconds
-services flow-monitoring version9 template xpfarg template-refresh-rate seconds
 services rpm probe xpfarg test xpfarg thresholds successive-loss
-system services web-management api-auth class
-system services web-management api-auth expires
 system services web-management http interface
-system services web-management https certificate
-system services web-management https interface
-system services web-management https private-key
-system services web-management https system-generated-certificate

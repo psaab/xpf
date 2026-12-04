@@ -1393,7 +1393,7 @@ func validateSourceNATPoolStrict(cfg *Config) error {
 					"must be 1-65535 and the range non-decreasing — the rule would "+
 					"commit but the dataplane marks the pool unusable and drops it at "+
 					"runtime, silently stopping translation",
-				name, pool.PortRangeInvalidSpec)
+				name, scrubSourcePoolPortInvalidSpec18771(strings.Fields(pool.PortRangeInvalidSpec)))
 		}
 		// Only validate an EXPLICITLY configured range. No `port` leaf leaves
 		// PortLow/PortHigh at 0 (defaulted to 1024/65535 downstream) — the

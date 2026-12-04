@@ -94,7 +94,12 @@ func compileLog(node *Node, sec *SecurityConfig) error {
 	// each lookup, for the same reason compileFlow does it once: a per-lookup fix
 	// is one chance to miss each lookup, and the next leaf added is the next miss.
 	// Lenient path only (the schema gate refuses this spelling at commit).
-	node = expandRun9235(node, securityLogSchema9235())
+	// #18771 Slice C: expand packed tails (`log source-address <ip>;`) via
+	// packedBody before flat-run expansion so SchemaValidate (`packedTail: true`)
+	// and compileLog agree identically and bailed tails are never compiled.
+	logSchema := securityLogSchema9235()
+	node = packedBody(node, logSchema)
+	node = expandRun9235(node, logSchema)
 
 	// Top-level log settings. #15701: iterate children in order (last-wins,
 	// Junos repeated-scalar semantics) instead of first-wins FindChild, which
@@ -306,7 +311,9 @@ func validateSecurityLogStreamPortsAST(nodes []*Node, prefix string, lenient boo
 			continue
 		}
 		secPath := joinNodePath(prefix, n.Keys)
+		logSchema := securityLogSchema9235()
 		for _, logNode := range n.FindChildren("log") {
+			logNode = expandRun9235(packedBody(logNode, logSchema), logSchema)
 			logPath := joinNodePath(secPath, []string{"log"})
 			for _, inst := range namedInstances(logNode.FindChildren("stream")) {
 				streamPath := joinNodePath(logPath, []string{"stream", inst.name})
@@ -392,7 +399,9 @@ func validateSecurityLogStreamTLSProfileAST(nodes []*Node, prefix string, lenien
 	// transport / tls-profile checks are unchanged.
 	walkErr := forEachChild(nodes, "security", func(n *Node) error {
 		secPath := joinNodePath(prefix, n.Keys)
+		logSchema := securityLogSchema9235()
 		return forEachChild(n.Children, "log", func(logNode *Node) error {
+			logNode = expandRun9235(packedBody(logNode, logSchema), logSchema)
 			logPath := joinNodePath(secPath, []string{"log"})
 			for _, inst := range namedInstances(logNode.FindChildren("stream")) {
 				streamPath := joinNodePath(logPath, []string{"stream", inst.name})

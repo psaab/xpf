@@ -16,6 +16,30 @@ func compactNormalizeInScopeTwoLevel(containerKeyword, head string) bool {
 		"dhcpv6-local-server expired-leases-processing",
 		"dynamic-dns provider":
 		return true
+	// #18771 Slice C (per-pair rationale and #8690/#8880/#8768 measurements in docs/log/18771.md).
+	case
+		"address preferred",
+		"address primary",
+		"aggregated-ether-options lacp",
+		"ca-profile ca-identity",
+		"inet mtu",
+		"inet targeted-broadcast",
+		"inet unnumbered-address",
+		"inet6 dad-disable",
+		"inet6 dhcpv6",
+		"iso address",
+		"lacp active",
+		"lacp passive",
+		"management description",
+		"pki auto-re-enrollment",
+		"pki ca-profile",
+		"security pki",
+		"template ipv4-template",
+		"template ipv6-template",
+		"template template-refresh-rate",
+		"tunnel wireguard",
+		"web-management https":
+		return true
 	}
 	return false
 }

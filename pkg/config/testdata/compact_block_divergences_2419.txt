@@ -305,24 +305,11 @@
 # skipped (no two distinct synthesizable values): 55
 # skipped (under groups (schema re-host, duplicate coverage)): 1396
 #
-bridge-domains xpfname domain-type	partial
-bridge-domains xpfname routing-interface	partial
 firewall policer xpfarg logical-interface-policer	empty
 forwarding-options allow-dataplane-sleep	empty
-interfaces xpfname aggregated-ether-options lacp active	empty
-interfaces xpfname aggregated-ether-options lacp passive	empty
-interfaces xpfname unit xpfarg family inet address xpfarg preferred	empty
-interfaces xpfname unit xpfarg family inet address xpfarg primary	empty
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group	empty
-interfaces xpfname unit xpfarg family inet mtu	empty
-interfaces xpfname unit xpfarg family inet targeted-broadcast	empty
-interfaces xpfname unit xpfarg family inet unnumbered-address	empty
-interfaces xpfname unit xpfarg family inet6 address xpfarg preferred	empty
-interfaces xpfname unit xpfarg family inet6 address xpfarg primary	empty
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group	empty
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group	empty
-interfaces xpfname unit xpfarg family inet6 dad-disable	empty
-interfaces xpfname unit xpfarg family inet6 dhcpv6	empty
 interfaces xpfname unit xpfarg family inet6 mtu	empty
 protocols bgp disable	empty
 protocols bgp graceful-restart	empty
@@ -334,18 +321,13 @@ routing-instances xpfname protocols bgp graceful-restart	empty
 routing-instances xpfname protocols bgp log-updown	empty
 routing-instances xpfname protocols bgp multipath ibgp	empty
 routing-instances xpfname protocols bgp multipath multiple-as	empty
-security log source-address	empty
 security nat destination pool xpfarg port	empty
-security nat source pool xpfarg port	empty
-security pki ca-profile	empty
-security pki ca-profile xpfarg ca-identity	empty
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg scheduler-name	empty
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg then permit	empty
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg then reject	empty
 security policies global policy xpfarg scheduler-name	empty
 security policies global policy xpfarg then permit	empty
 security policies global policy xpfarg then reject	empty
-security zones functional-zone management description	empty
 security zones functional-zone management interfaces	empty
 security zones functional-zone management screen	empty
 security zones security-zone xpfarg advance-policy-based-routing-profile	empty
@@ -384,5 +366,3 @@ system services dhcp-local-server group xpfarg pool xpfarg address-range xpfarg 
 system services dhcp-local-server group xpfarg pool xpfarg address-range xpfarg xpfarg xpfarg xpfarg low	empty
 system services dhcpv6-local-server group xpfarg pool xpfarg address-range xpfarg xpfarg xpfarg xpfarg high	empty
 system services dhcpv6-local-server group xpfarg pool xpfarg address-range xpfarg xpfarg xpfarg xpfarg low	empty
-system services web-management api-auth class	empty
-system services web-management api-auth expires	empty

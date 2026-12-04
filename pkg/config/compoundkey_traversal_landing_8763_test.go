@@ -311,6 +311,23 @@ func famOnlyCases8763() []famOnlyCase8763 {
 		// `family { inet6 { … } }` that the census synthesizes. Same defect as
 		// this issue's traversal bug, in a compiler.
 		{"inet6 mode", "", "forwarding-options {\n family inet6 {\n  mode packet-based;\n }\n}\n", "forwarding-options {\n family inet6 mode packet-based;\n}\n", "forwarding-options {\n family inet6 {\n }\n}\n", recover8763},
+		// #18771 Slice C: eight interface-unit family pairs admitted for two-level
+		// brace-elision parity (`address preferred/primary`, `inet mtu/targeted-broadcast/unnumbered-address`,
+		// `inet6 dad-disable/dhcpv6`, and `iso address`).
+		{"address preferred", "", ifUnit("   family inet {\n    address 10.9.9.1/24 { preferred; }\n   }"), ifUnit("   family inet {\n    address 10.9.9.1/24 preferred;\n   }"), ifUnit("   family inet {\n    address 10.9.9.1/24;\n   }"), recover8763},
+		{"address primary", "", ifUnit("   family inet {\n    address 10.9.9.1/24 { primary; }\n   }"), ifUnit("   family inet {\n    address 10.9.9.1/24 primary;\n   }"), ifUnit("   family inet {\n    address 10.9.9.1/24;\n   }"), recover8763},
+		{"inet mtu", "", ifUnit("   family inet {\n    mtu 1400;\n   }"), ifUnit("   family inet mtu 1400;"), ifUnit("   family inet {\n   }"), recover8763},
+		{"inet targeted-broadcast", "", ifUnit("   family inet {\n    targeted-broadcast;\n   }"), ifUnit("   family inet targeted-broadcast;"), ifUnit("   family inet {\n   }"), recover8763},
+		{"inet unnumbered-address", "interfaces {\n lo0 {\n  unit 0 {\n   family inet {\n    address 192.0.2.1/32;\n   }\n  }\n }\n}\n", ifUnit("   family inet {\n    unnumbered-address lo0.0;\n   }"), ifUnit("   family inet unnumbered-address lo0.0;"), ifUnit("   family inet {\n   }"), recover8763},
+		{"inet6 dad-disable", "", ifUnit("   family inet6 {\n    dad-disable;\n   }"), ifUnit("   family inet6 dad-disable;"), ifUnit("   family inet6 {\n   }"), recover8763},
+		{"inet6 dhcpv6", "", ifUnit("   family inet6 {\n    dhcpv6;\n   }"), ifUnit("   family inet6 dhcpv6;"), ifUnit("   family inet6 {\n   }"), recover8763},
+		// `ISOAddresses` is `json:"-"`, so `protocols { isis { } }` makes the
+		// derived `ISIS.NET` visible to json.Marshal here. `compileInterfaces`
+		// already reads packed `afNode.Keys` (so the JSON-visible NET is
+		// `reads-but-inert`), while admitting `iso address` fixes the duplicate
+		// `ISOAddresses` entry that made `unit 0 family iso address` diverge in
+		// #18771 (`reflect.DeepEqual`).
+		{"iso address", "protocols {\n isis {\n }\n}\n", "interfaces {\n lo0 {\n  unit 0 {\n   family iso {\n    address 49.0001.0100.0000.0001.00;\n   }\n  }\n }\n}\n", "interfaces {\n lo0 {\n  unit 0 {\n   family iso address 49.0001.0100.0000.0001.00;\n  }\n }\n}\n", "interfaces {\n lo0 {\n  unit 0 {\n   family iso {\n   }\n  }\n }\n}\n", inert8763},
 	}
 }
 

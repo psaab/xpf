@@ -706,7 +706,7 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 			}},
 			// #11544: keep ValueEnumOf on these class leaves; treeValidators on
 			// ValueAny leaves are skipped by the schema walk.
-			"api-auth": {desc: "API authentication", children: map[string]*schemaNode{
+			"api-auth": {desc: "API authentication", closedWorld: true, packedTail: true, children: map[string]*schemaNode{
 				"class": {desc: "Default API credential login class", args: 1, placeholder: "<class-name>",
 					valueType:     ValueEnumOf,
 					valueDesc:     "System-defined class (super-user | operator | read-only | config-viewer | unauthorized) or a custom `login class <name>`",

@@ -57,26 +57,57 @@ func validateAPIAuthDuplicateScalarAST(tree *ConfigTree, lenient bool) ([]string
 		valuesByScope[key] = append(valuesByScope[key], values...)
 	}
 
+	sysSchema := systemSchema9792()
+	svcSchema := refSystemServices.resolve()
+	wmSchema := svcSchema.children["web-management"]
+	apiAuthSchema := refWebMgmtAPIAuth.resolve()
+	visitAPIAuth := func(authNode *Node) {
+		authNode = packedBody(authNode, apiAuthSchema)
+		add("default", "class", apiAuthLeafValues(authNode, "class"))
+		add("default", "expires", apiAuthLeafValues(authNode, "expires"))
+		for _, inst := range namedInstances(authNode.FindChildren("user")) {
+			scope := fmt.Sprintf("user %q", inst.name)
+			add(scope, "class", apiAuthLeafValues(inst.node, "class"))
+			add(scope, "expires", apiAuthLeafValues(inst.node, "expires"))
+		}
+		for _, inst := range namedInstances(authNode.FindChildren("key")) {
+			scope := fmt.Sprintf("key %q", inst.name)
+			add(scope, "class", apiAuthLeafValues(inst.node, "class"))
+			add(scope, "expires", apiAuthLeafValues(inst.node, "expires"))
+		}
+	}
+	visitWebMgmt := func(wmNode *Node) {
+		if wmNode == nil || wmNode.Name() != "web-management" {
+			return
+		}
+		children := wmNode.Children
+		if len(wmNode.Keys) > 1 && wmSchema != nil {
+			children = packedBodyChildren(wmNode, wmSchema)
+		}
+		for _, c := range children {
+			if c != nil && c.Name() == "api-auth" {
+				visitAPIAuth(c)
+			}
+		}
+	}
+	visitServices := func(svcNode *Node) {
+		if svcNode == nil || svcNode.Name() != "services" {
+			return
+		}
+		for _, c := range packedBodyChildren(svcNode, svcSchema) {
+			visitWebMgmt(c)
+		}
+	}
 	_ = forEachChild(tree.Children, "system", func(systemNode *Node) error {
-		return forEachChild(systemNode.Children, "services", func(svcNode *Node) error {
-			return forEachChild(svcNode.Children, "web-management", func(wmNode *Node) error {
-				return forEachChild(wmNode.Children, "api-auth", func(authNode *Node) error {
-					add("default", "class", apiAuthLeafValues(authNode, "class"))
-					add("default", "expires", apiAuthLeafValues(authNode, "expires"))
-					for _, inst := range namedInstances(authNode.FindChildren("user")) {
-						scope := fmt.Sprintf("user %q", inst.name)
-						add(scope, "class", apiAuthLeafValues(inst.node, "class"))
-						add(scope, "expires", apiAuthLeafValues(inst.node, "expires"))
-					}
-					for _, inst := range namedInstances(authNode.FindChildren("key")) {
-						scope := fmt.Sprintf("key %q", inst.name)
-						add(scope, "class", apiAuthLeafValues(inst.node, "class"))
-						add(scope, "expires", apiAuthLeafValues(inst.node, "expires"))
-					}
-					return nil
-				})
-			})
-		})
+		for _, c := range expandResolvingRuns9792(systemNode.Children, sysSchema) {
+			visitServices(c)
+		}
+		if len(systemNode.Keys) > 1 && systemNode.Keys[1] == "services" {
+			for _, c := range packedBodyChildren(systemNode, sysSchema) {
+				visitServices(c)
+			}
+		}
+		return nil
 	})
 
 	var conflicts []string

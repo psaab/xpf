@@ -277,6 +277,29 @@ func packedBodyChildrenWithDecline(node *Node, schema *schemaNode) ([]*Node, pac
 				n++
 			}
 		}
+		// #18771 Slice C: mirror ast_edit.go's absorbBeforeWildcard on packed
+		// multi leaves (source-pool `port range <lo> to <hi>` / `range low <lo>
+		// high <hi>`), absorbing tokens up to any explicitly declared sibling
+		// keyword at an open level (ignoring wildcards, which would otherwise
+		// steal each range operand as a separate single-port sibling).
+		if childSchema.multi && childSchema.absorbBeforeWildcard && childSchema.children == nil && n >= 1 {
+			for n < len(tail) {
+				if isApplyStatementKeyword(tail[n]) {
+					break
+				}
+				sibling := false
+				for _, lv := range levels[:at+1] {
+					if lv.schema != nil && lv.schema.children[tail[n]] != nil {
+						sibling = true
+						break
+					}
+				}
+				if sibling {
+					break
+				}
+				n++
+			}
+		}
 		if n <= 0 {
 			return node.Children, packedBodyDecline{
 				declined:       true,

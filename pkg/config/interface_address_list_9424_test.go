@@ -256,17 +256,11 @@ func TestBracketedInterfaceAddressVRRPStillBinds9424(t *testing.T) {
 	}
 }
 
-// PINNED, NOT FIXED. The brace-elided sub-statement spelling
-// `address 10.0.0.1/24 primary;` parses to the SAME shape as a bracketed pair —
-// Keys=["address","10.0.0.1/24","primary"] — and still loses `primary` in the
-// hierarchical shape while the flat spelling applies it. That is the
-// brace-elision class #9056 owns (its remedy is an admission into
-// compactNormalizeInScope), a different mechanism from this one.
-//
-// It is pinned rather than left unmentioned for two reasons: it is the exact
-// false-positive a "the node carries extra Keys" detector would have refused,
-// so the cell records why the discriminator is schema-driven instead; and a
-// divergence measured and pinned is visible, while one merely known is not.
+// #18771 Slice C admitted ("address", "primary") and ("address", "preferred")
+// into compactNormalizeInScope, closing the brace-elision divergence that #9424
+// originally pinned here while preserving the schema-driven discriminator:
+// `primary` must still NOT be parsed as a second IP address, and hierarchical
+// `address 10.0.0.1/24 primary;` now matches flat `set ... primary`.
 func TestElidedAddressSubStatementDivergenceStillOpen9424(t *testing.T) {
 	hier := addrUnit9424(t, addrTreeHier9424(t, "inet", `address 10.0.0.1/24 primary;`))
 	flat := addrUnit9424(t, parseSetCommands(t,
@@ -277,11 +271,8 @@ func TestElidedAddressSubStatementDivergenceStillOpen9424(t *testing.T) {
 	if len(flat.Addresses) != 1 {
 		t.Fatalf("flat: %v", flat.Addresses)
 	}
-	if hier.PrimaryAddress != "" {
-		t.Fatalf("the hierarchical elided `primary` now compiles (%q). That is a FIX, "+
-			"not a regression — but it belongs to #9056 and this cell pins the "+
-			"boundary, so update it deliberately rather than deleting it",
-			hier.PrimaryAddress)
+	if hier.PrimaryAddress != "10.0.0.1/24" {
+		t.Fatalf("hierarchical elided `primary` must compile to 10.0.0.1/24 after #18771 Slice C, got %q", hier.PrimaryAddress)
 	}
 	if flat.PrimaryAddress != "10.0.0.1/24" {
 		t.Fatalf("flat lost `primary` too: %q", flat.PrimaryAddress)

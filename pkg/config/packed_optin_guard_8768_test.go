@@ -104,25 +104,30 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			stmts: map[string]string{
 				"address":  "address 10.0.0.1/24",
 				"filter":   "filter input f1",
+				"mtu":      "mtu 1500",
 				"sampling": "sampling input",
 				// #9932: a CONTAINER head, so its fixture statement is the bare
 				// keyword. Its sub-options are a separate chain, measured and
 				// filed rather than admitted here.
-				"dhcp": "dhcp",
+				"dhcp":               "dhcp",
+				"targeted-broadcast": "targeted-broadcast",
+				"unnumbered-address": "unnumbered-address lo0.0",
 			},
 			second: map[string]string{
-				"address":  "address 10.0.0.2/24",
-				"filter":   "filter output f2",
-				"sampling": "sampling output",
+				"address":            "address 10.0.0.2/24",
+				"filter":             "filter output f2",
+				"mtu":                "mtu 1400",
+				"sampling":           "sampling output",
+				"unnumbered-address": "unnumbered-address lo0.1",
 			},
 			read: func(c *Config) string {
 				out := ""
 				for _, i := range c.Interfaces.Interfaces {
 					for _, u := range i.Units {
-						out += fmt.Sprintf("addrs=%v fin4=%q fout4=%q fin6=%q fout6=%q sample=%v/%v dhcp=%v dhcpv6=%v",
+						out += fmt.Sprintf("addrs=%v fin4=%q fout4=%q fin6=%q fout6=%q sample=%v/%v dhcp=%v dhcpv6=%v mtu=%d tb=%v un=%q",
 							u.Addresses, u.FilterInputV4, u.FilterOutputV4,
 							u.FilterInputV6, u.FilterOutputV6, u.SamplingV4Input, u.SamplingV4Output,
-							u.DHCP, u.DHCPv6)
+							u.DHCP, u.DHCPv6, u.MTU, u.TargetedBroadcast, u.UnnumberedInet)
 					}
 				}
 				if out == "" {
@@ -136,9 +141,11 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			open:   "family inet6",
 			closer: " } } }",
 			stmts: map[string]string{
-				"address":  "address 2001:db8::1/64",
-				"filter":   "filter input f6",
-				"sampling": "sampling input",
+				"address":     "address 2001:db8::1/64",
+				"dad-disable": "dad-disable",
+				"dhcpv6":      "dhcpv6",
+				"filter":      "filter input f6",
+				"sampling":    "sampling input",
 				// #9932: a CONTAINER head. `dhcpv6-client` alone compiles
 				// DHCPv6=true, which is the value the elided spelling used to
 				// lose; its own sub-options are a separate chain.
@@ -153,10 +160,10 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				out := ""
 				for _, i := range c.Interfaces.Interfaces {
 					for _, u := range i.Units {
-						out += fmt.Sprintf("addrs=%v fin4=%q fout4=%q fin6=%q fout6=%q sample=%v/%v dhcp=%v dhcpv6=%v",
+						out += fmt.Sprintf("addrs=%v fin4=%q fout4=%q fin6=%q fout6=%q sample=%v/%v dhcp=%v dhcpv6=%v dad=%v",
 							u.Addresses, u.FilterInputV4, u.FilterOutputV4,
 							u.FilterInputV6, u.FilterOutputV6, u.SamplingV6Input, u.SamplingV6Output,
-							u.DHCP, u.DHCPv6)
+							u.DHCP, u.DHCPv6, u.DADDisable)
 					}
 				}
 				if out == "" {
@@ -487,6 +494,7 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				"ttl":                     "ttl 64",
 				"keepalive-retry":         "keepalive-retry 3",
 				"clear-dont-fragment-bit": "clear-dont-fragment-bit",
+				"wireguard":               "wireguard",
 			},
 			second: map[string]string{
 				"source":          "source 10.0.0.9",
@@ -510,6 +518,7 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				"ttl":                     "ttl 64",
 				"keepalive-retry":         "keepalive-retry 3",
 				"clear-dont-fragment-bit": "clear-dont-fragment-bit",
+				"wireguard":               "wireguard",
 			},
 			second: map[string]string{
 				"source":          "source 10.0.0.9",
@@ -1137,13 +1146,18 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			},
 		},
 		// #16865 (5f0ed4347c): `family iso` opted into packedStatements; no
-		// `("iso", ...)` leaf is admitted to compactNormalizeInScope today, so
-		// `stmts` is empty and the reverse check keeps it honest if one is added.
+		// #18771 Slice C: ("iso", "address") admitted; cover both single and
+		// two-instance packed runs on family iso.
 		"interfaces/*/unit/family/iso": {
 			prefix: "interfaces { lo0 { unit 0 { family { ",
 			open:   "iso",
 			closer: " } } } }",
-			stmts:  map[string]string{},
+			stmts: map[string]string{
+				"address": "address 49.0001.0100.0000.0001.00",
+			},
+			second: map[string]string{
+				"address": "address 49.0001.0100.0000.0002.00",
+			},
 			read: func(c *Config) string {
 				ifc := c.Interfaces.Interfaces["lo0"]
 				if ifc == nil || ifc.Units[0] == nil {
@@ -1353,6 +1367,73 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 					return "<no ddns6>"
 				}
 				return fmt.Sprintf("provider=%q", d.Provider)
+			},
+		},
+		// #18771 Slice C: management, security/pki, and security/pki/ca-profile
+		// opted into packedStatements with zero #8880 growth.
+		"security/zones/functional-zone/management": {
+			prefix: "security { zones { functional-zone { ",
+			open:   "management",
+			closer: " } } }",
+			stmts: map[string]string{
+				"description": "description mgmt-one",
+			},
+			second: map[string]string{
+				"description": "description mgmt-two",
+			},
+			read: func(c *Config) string {
+				z := c.Security.Zones["management"]
+				if z == nil {
+					return "<no mgmt zone>"
+				}
+				return fmt.Sprintf("desc=%q func=%v", z.Description, z.Functional)
+			},
+		},
+		"security/pki": {
+			prefix: "security { ",
+			open:   "pki",
+			closer: " }",
+			stmts: map[string]string{
+				"ca-profile":         "ca-profile ca1 ca-identity id1",
+				"auto-re-enrollment": "auto-re-enrollment",
+			},
+			second: map[string]string{
+				"ca-profile": "ca-profile ca2 ca-identity id2",
+			},
+			read: func(c *Config) string {
+				if c.Security.PKI == nil || len(c.Security.PKI.CAProfiles) == 0 {
+					return "<no pki>"
+				}
+				names := make([]string, 0, len(c.Security.PKI.CAProfiles))
+				for k := range c.Security.PKI.CAProfiles {
+					names = append(names, k)
+				}
+				sort.Strings(names)
+				var parts []string
+				for _, k := range names {
+					parts = append(parts, fmt.Sprintf("%s=%s", k, c.Security.PKI.CAProfiles[k].CAIDentity))
+				}
+				return strings.Join(parts, ",")
+			},
+		},
+		"security/pki/ca-profile": {
+			prefix: "security { pki { ",
+			open:   "ca-profile ca1",
+			closer: " } }",
+			stmts: map[string]string{
+				"ca-identity":      "ca-identity id1",
+				"enrollment":       "enrollment url https://ca.example.com/scep",
+				"revocation-check": "revocation-check disable",
+			},
+			second: map[string]string{
+				"ca-identity": "ca-identity id2",
+			},
+			read: func(c *Config) string {
+				if c.Security.PKI == nil || c.Security.PKI.CAProfiles["ca1"] == nil {
+					return "<no ca1>"
+				}
+				p := c.Security.PKI.CAProfiles["ca1"]
+				return fmt.Sprintf("id=%q url=%q rev=%q", p.CAIDentity, p.EnrollmentURL, p.RevocationCheck)
 			},
 		},
 	}

@@ -565,32 +565,39 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 			}
 		}
 
-		// Check for aggregated-ether-options (LAG/ae interface)
-		if aeoNode := ifBody.FindChild("aggregated-ether-options"); aeoNode != nil {
+		// Check for aggregated-ether-options (LAG/ae interface).
+		// #18771 Slice C: iterate every sibling block (and every nested lacp
+		// block) so folded two-level `aggregated-ether-options lacp ...;`
+		// lines compose with sibling blocks instead of FindChild dropping all
+		// blocks after the first.
+		for _, aeoNode := range ifBody.FindChildren("aggregated-ether-options") {
 			aeoNode = expandResolvingRun9792(aeoNode, aggregatedEtherOptionsSchema9792()) // #9792: expand a lenient-path packed run (#9235).
-			opts := &AggregatedEtherOptions{}
-			if lacpNode := aeoNode.FindChild("lacp"); lacpNode != nil {
+			opts := ifc.AggregatedEtherOpts
+			if opts == nil {
+				opts = &AggregatedEtherOptions{}
+				ifc.AggregatedEtherOpts = opts
+			}
+			for _, lacpNode := range aeoNode.FindChildren("lacp") {
 				if lacpNode.FindChild("active") != nil {
 					opts.LACPActive = true
 				}
 				if lacpNode.FindChild("passive") != nil {
 					opts.LACPPassive = true
 				}
-				if periodicNode := lacpNode.FindChild("periodic"); periodicNode != nil {
+				for _, periodicNode := range lacpNode.FindChildren("periodic") {
 					opts.LACPPeriodic = nodeVal(periodicNode)
 				}
 			}
-			if lsNode := aeoNode.FindChild("link-speed"); lsNode != nil {
+			for _, lsNode := range aeoNode.FindChildren("link-speed") {
 				opts.LinkSpeed = nodeVal(lsNode)
 			}
-			if mlNode := aeoNode.FindChild("minimum-links"); mlNode != nil {
+			for _, mlNode := range aeoNode.FindChildren("minimum-links") {
 				if v := nodeVal(mlNode); v != "" {
 					if n, ok := parseIntLeaf(warnings, "interfaces "+ifName+" aggregated-ether-options minimum-links", v); ok {
 						opts.MinimumLinks = n
 					}
 				}
 			}
-			ifc.AggregatedEtherOpts = opts
 		}
 
 		// Check for redundant-ether-options redundancy-group
@@ -1014,7 +1021,7 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 								}
 							}
 						}
-						if mtuNode := afNode.FindChild("mtu"); mtuNode != nil {
+						for _, mtuNode := range afNode.FindChildren("mtu") {
 							if v := nodeVal(mtuNode); v != "" {
 								if n, err := strconv.Atoi(v); err == nil {
 									// A unit's effective MTU is the minimum of
@@ -1056,7 +1063,7 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 						// silently vanishing, with a commit-time advisory
 						// (validateInterfaceParityWarnings) noting they are not
 						// enforced yet.
-						if unNode := afNode.FindChild("unnumbered-address"); unNode != nil {
+						for _, unNode := range afNode.FindChildren("unnumbered-address") {
 							unit.UnnumberedInet = nodeVal(unNode)
 						}
 						if afNode.FindChild("targeted-broadcast") != nil {

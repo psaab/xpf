@@ -282,6 +282,7 @@ var (
 	refSystemServicesSSH     = regRef("refSystemServicesSSH", ref("system", "services", "ssh"))
 	refSystemServicesNetconf = regRef("refSystemServicesNetconf", ref("system", "services", "netconf"))
 	refWebMgmtHTTPS          = regRef("refWebMgmtHTTPS", ref("system", "services", "web-management", "https"))
+	refWebMgmtAPIAuth        = regRef("refWebMgmtAPIAuth", ref("system", "services", "web-management", "api-auth"))
 	refDHCPStaticBinding     = regRef("refDHCPStaticBinding", ref("system", "services", "dhcp-local-server", "group", "pool", "static-binding"))
 	refLoginUserInstance     = regRef("refLoginUserInstance", refInstance("system", "login", "user"))
 	refLoginClassInstance    = regRef("refLoginClassInstance", refInstance("system", "login", "class"))

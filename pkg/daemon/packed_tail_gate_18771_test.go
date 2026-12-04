@@ -8,7 +8,7 @@ import (
 )
 
 func TestPackedTailGate18771BootstrapWarnsThenOperatorCommitRefuses(t *testing.T) {
-	const packedDrop = `interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } }`
+	const packedDrop = `interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } }`
 	var logs bytes.Buffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))

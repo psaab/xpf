@@ -418,7 +418,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 	// unzoned junos-host catch-all.
 	"zones": {desc: "Security zones", closedWorld: true, children: map[string]*schemaNode{
 		"functional-zone": {desc: "Functional zones", closedWorld: true, children: map[string]*schemaNode{
-			"management": {desc: "Management functional zone", closedWorld: true, children: map[string]*schemaNode{
+			"management": {desc: "Management functional zone", closedWorld: true, packedStatements: true, children: map[string]*schemaNode{
 				"description":          {desc: "Zone description", args: 1, scalar: true, placeholder: "<text>", children: nil},
 				"screen":               {desc: "Screen profile name", args: 1, scalar: true, placeholder: "<screen-name>", children: nil},
 				"host-inbound-traffic": {desc: "Host inbound traffic", children: hostInboundSchemaChildren()},
@@ -715,7 +715,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 			// separate `set` lines). The compiler (compiler_nat.go) still
 			// accepts the un-modeled flat-leaf shape and ACCUMULATES across
 			// both shapes, so an old on-disk config keeps compiling.
-			"pool": {desc: "Source NAT pool name", args: 1, valueHint: ValueHintPoolName, placeholder: "<pool-name>", children: map[string]*schemaNode{
+			"pool": {desc: "Source NAT pool name", args: 1, packedTail: true, valueHint: ValueHintPoolName, placeholder: "<pool-name>", children: map[string]*schemaNode{
 				// #8800: the compiler has read `address` under a source NAT pool
 				// since #4521 (multi-value: Keys[1:] plus block children), but the
 				// schema never declared it. Undeclared meant (a) completion never
@@ -1133,7 +1133,7 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 			"zone": {desc: "Zone to attach this book to", args: 1, multi: true, valueHint: ValueHintZoneName, placeholder: "<zone-name>", children: nil},
 		}},
 	}}},
-	"log": {desc: "Security logging configuration", children: map[string]*schemaNode{
+	"log": {desc: "Security logging configuration", packedTail: true, children: map[string]*schemaNode{
 		// #3349: typed enum/value leaves so a typo (`mode steam`,
 		// `format sdsyslog`, `severity wraning`, `facility locl0`,
 		// `category sesion`, a non-numeric source-interface unit) fails the
@@ -1846,8 +1846,8 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 	// with an accepted-only ValidateConfig advisory — xpf has no SCEP/
 	// CMPv2/CRL lifecycle runtime, so the stanza must not dangle silently
 	// beside the rendered gateway certs = reference.
-	"pki": {desc: "PKI / certificate management (accepted-only; no enrollment/CRL runtime, #15752)", children: map[string]*schemaNode{
-		"ca-profile": {desc: "CA profile name", args: 1, placeholder: "<profile-name>", children: map[string]*schemaNode{
+	"pki": {desc: "PKI / certificate management (accepted-only; no enrollment/CRL runtime, #15752)", packedStatements: true, children: map[string]*schemaNode{
+		"ca-profile": {desc: "CA profile name", args: 1, packedStatements: true, placeholder: "<profile-name>", children: map[string]*schemaNode{
 			"ca-identity": {desc: "CA identity", args: 1, placeholder: "<ca-identity>", children: nil},
 			"enrollment": {desc: "CA enrollment", children: map[string]*schemaNode{
 				"url":            {desc: "Enrollment URL", args: 1, placeholder: "<url>", children: nil},

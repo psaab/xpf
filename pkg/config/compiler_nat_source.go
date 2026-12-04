@@ -608,6 +608,29 @@ func parseSourcePoolPortRange(toks []string) (low, high int, ok bool) {
 	return 0, 0, false
 }
 
+// scrubSourcePoolPortInvalidSpec18771 redacts any credential value or embedded
+// URL userinfo from an invalid source-pool port spec before storing it in
+// NATPool.PortRangeInvalidSpec or surfacing it in commit/schema errors
+// (#14412, #18771). Ordinary numeric/range specs (`"5000 to 100"`, `"1000 2000"`)
+// pass through unchanged.
+func scrubSourcePoolPortInvalidSpec18771(toks []string) string {
+	if len(toks) == 0 {
+		return ""
+	}
+	scrubbed := append([]string(nil), toks...)
+	for _, idx := range secretIndices(scrubbed) {
+		if idx >= 0 && idx < len(scrubbed) {
+			scrubbed[idx] = "<redacted>"
+		}
+	}
+	for i, tok := range scrubbed {
+		if tok != "<redacted>" {
+			scrubbed[i] = RedactURL(tok)
+		}
+	}
+	return strings.TrimSpace(strings.Join(scrubbed, " "))
+}
+
 // finalizeSourceNATPools applies source-pool defaults after every `security nat
 // source` block has been merged. Deterministic validation belongs to the
 // uniform gates so strict commits reject while tolerant loads warn and boot.
@@ -666,7 +689,25 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 	}
 
 	// Parse source NAT pools
-	for _, inst := range namedInstances(node.FindChildren("pool")) {
+	poolSchema := natSourcePoolSchema8939()
+	peeledPoolSchema := *poolSchema
+	peeledPoolSchema.args = 0
+	type poolInst18771 struct {
+		name     string
+		node     *Node
+		isPeeled bool
+	}
+	var poolInsts []poolInst18771
+	for _, poolChild := range node.FindChildren("pool") {
+		if poolChild == nil {
+			continue
+		}
+		isPeeled := len(poolChild.Keys) < 2
+		for _, inst := range namedInstances([]*Node{poolChild}) {
+			poolInsts = append(poolInsts, poolInst18771{name: inst.name, node: inst.node, isPeeled: isPeeled})
+		}
+	}
+	for _, inst := range poolInsts {
 		// #8436: FIND-OR-CREATE, not construct-and-overwrite.
 		//
 		// Two hierarchical `pool P { ... }` blocks are one pool in Junos, and
@@ -694,13 +735,32 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 			pool = &NATPool{Name: inst.name}
 		}
 
+		// #18771 Slice C: expand packed tails (`pool P persistent-nat ...;`
+		// and `pool P port ...;`) via packedBodyChildren (matching
+		// security/nat/source/pool's `packedTail: true` without colliding
+		// with rule-level #14626 or destination/pool gate-collateral), then
 		// #8939: split a packed run. `pool PL port-overloading-factor 4
 		// routing-instance RI` is ONE child node carrying both on its Keys, so
 		// this switch read the first and dropped the rest — including the
 		// pool's routing-instance, which is what binds the translated address
 		// to a VRF. A pool bound to the wrong table translates into the wrong
 		// tenant's routing domain.
-		for _, prop := range hoistAndSplitRun8939(inst.node.Children, natSourcePoolSchema8939()) {
+		instSchema := poolSchema
+		if inst.isPeeled {
+			instSchema = &peeledPoolSchema
+		}
+		// Expand every non-`address` packed tail (and every peeled `pool { p ... }`
+		// tail) via packedBodyChildren so SchemaValidate (`packedTail: true`) and
+		// compileNATSource agree on `persistent-nat`, `port`, `routing-instance`,
+		// `port-overloading-factor`, etc., while preserving #8800's `(pool, address)`
+		// scope-mask baseline and multi-statement rejection.
+		rawChildren := inst.node.Children
+		if identity := 1 + instSchema.args; len(inst.node.Keys) > identity {
+			if inst.isPeeled || inst.node.Keys[identity] != "address" {
+				rawChildren = packedBodyChildren(inst.node, instSchema)
+			}
+		}
+		for _, prop := range hoistAndSplitRun8939(rawChildren, poolSchema) {
 			switch prop.Name() {
 			case "address":
 				// A source pool `address` value carries EVERY IP the
@@ -797,11 +857,25 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 						// 1024-65535 PAT. Record a non-empty sentinel so
 						// the strict gate rejects and the snapshot marks
 						// the pool unusable.
-						if spec := strings.TrimSpace(strings.Join(toks, " ")); spec != "" {
+						if spec := scrubSourcePoolPortInvalidSpec18771(toks); spec != "" {
 							pool.PortRangeInvalidSpec = spec
 						} else {
 							pool.PortRangeInvalidSpec = "<empty>"
 						}
+					}
+				}
+
+				// Track any unrecognized/malformed bare token encountered
+				// within THIS `port` node so a later valid port or
+				// `no-translation` on the same node cannot clear the error
+				// (`pool p1 port bogus-unknown 8080;`, `port bogus-unknown
+				// no-translation;`, `port 5000 to 6000;`), while preserving
+				// #13212 later-wins across explicit `range` statements.
+				stickyInvalidToken := ""
+				setBarePortToken := func(tok string) {
+					setPortRange([]string{tok})
+					if pool.PortRangeInvalidSpec != "" && stickyInvalidToken == "" {
+						stickyInvalidToken = pool.PortRangeInvalidSpec
 					}
 				}
 
@@ -819,10 +893,13 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 					prop.Keys[1] != "no-random-allocation" {
 					// "port N" single value — validated as a 1..65535 port via the
 					// shared parser (a single token is the [N,N] range shape).
-					setPortRange(prop.Keys[1:])
+					setBarePortToken(prop.Keys[1])
 				}
 				// no-translation may ride along on the flat-leaf keys
-				// (Keys=["port","no-translation"]).
+				// (Keys=["port","no-translation"]). Any unrecognized trailing
+				// token outside `range`/`deterministic` routes through
+				// setBarePortToken so unknown tokens fail closed just like
+				// braced `port { <tok>; }` (#18771).
 				for _, k := range prop.Keys[1:] {
 					switch k {
 					case "no-translation":
@@ -836,6 +913,10 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 					case "no-random-allocation":
 						pool.PortRandomAllocation = false
 						pool.PortNoRandomAllocationAuthored = true
+					default:
+						if len(prop.Keys) >= 2 && prop.Keys[1] != "range" && prop.Keys[1] != "deterministic" {
+							setBarePortToken(k)
+						}
 					}
 				}
 
@@ -919,10 +1000,16 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 						// a bare-number child with a `to <high>` grandchild;
 						// they are collected by the deferred pass below,
 						// so a lone token here must not stamp [N,N] first.)
-						if pc.IsLeaf && len(pc.Keys) == 1 && len(pc.Children) == 0 {
-							setPortRange(pc.Keys)
+						if len(pc.Keys) == 1 && len(pc.Children) == 0 {
+							setBarePortToken(pc.Keys[0])
 						}
 					}
+				}
+				if stickyInvalidToken != "" {
+					pool.PortLow = 0
+					pool.PortHigh = 0
+					pool.PortNoTranslation = false
+					pool.PortRangeInvalidSpec = stickyInvalidToken
 				}
 				// #15675 deferred grouped-range pass for legacy split trees.
 				// Before #16670, SetPath grouped flat `port range ...` as
@@ -1017,9 +1104,15 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 				// false-flag (dst_ip, dst_port) keying) so a config that
 				// configures persistent-nat with no explicit permit keeps
 				// the #2819 behavior byte-identical.
-				pnat := &PersistentNATConfig{
-					InactivityTimeout: 300,
-					Permit:            PersistentNATPermitTargetHostPort,
+				// #18771 Slice C: find-or-create so multiple sibling/packed
+				// persistent-nat blocks on the same pool merge field-by-field
+				// rather than resetting earlier permit/timeout fields.
+				pnat := pool.PersistentNAT
+				if pnat == nil {
+					pnat = &PersistentNATConfig{
+						InactivityTimeout: 300,
+						Permit:            PersistentNATPermitTargetHostPort,
+					}
 				}
 				parsePermit := func(v string) {
 					switch v {

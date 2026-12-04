@@ -535,7 +535,7 @@ func TestDeepPackedFilterPositionsRemainRejected12090(t *testing.T) {
 	}{
 		{
 			name: "B04-family-mtu-deep-filter",
-			text: "interfaces { ge-0/0/0 { unit 0 { family inet mtu 1400 filter input f; } } }",
+			text: "interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400 filter input f; } } }",
 		},
 		{
 			name: "Y01-sampling-unknown-child-filter",

@@ -25,23 +25,12 @@
 # security-flow-skip: security flow tcp-mss gre-in	leaf value not observable in the typed config
 # security-flow-skip: security flow tcp-mss gre-out	leaf value not observable in the typed config
 # security-flow-skip: security flow tcp-mss ipsec-vpn	leaf value not observable in the typed config
-bridge-domains xpfname domain-type	COMMITS-DIFFERENT
-bridge-domains xpfname interface	UNCLASSIFIED
-bridge-domains xpfname routing-interface	COMMITS-DIFFERENT
 firewall policer xpfarg if-exceeding bandwidth-limit	UNCLASSIFIED
 firewall policer xpfarg if-exceeding burst-size-limit	UNCLASSIFIED
 firewall policer xpfarg logical-interface-policer	UNCLASSIFIED
 firewall policer xpfarg then discard	UNCLASSIFIED
 firewall policer xpfarg then forwarding-class	UNCLASSIFIED
 firewall policer xpfarg then loss-priority	UNCLASSIFIED
-interfaces xpfname aggregated-ether-options lacp active	COMMITS-DIFFERENT
-interfaces xpfname aggregated-ether-options lacp passive	COMMITS-DIFFERENT
-interfaces xpfname aggregated-ether-options lacp periodic	COMMITS-DIFFERENT
-interfaces xpfname tunnel wireguard listen-port	COMMITS-DIFFERENT
-interfaces xpfname tunnel wireguard peer	COMMITS-DIFFERENT
-interfaces xpfname tunnel wireguard private-key	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg family inet6 address xpfarg preferred	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg family inet6 address xpfarg primary	COMMITS-DIFFERENT
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group xpfarg accept-data	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-group xpfarg advertise-interval	UNCLASSIFIED
@@ -64,11 +53,7 @@ interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfa
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfarg virtual-address	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfarg virtual-inet6-address	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet6 address xpfarg vrrp-inet6-group xpfarg virtual-link-local-address	UNCLASSIFIED
-interfaces xpfname unit xpfarg family inet6 dad-disable	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg family inet6 dhcpv6	COMMITS-DIFFERENT
 interfaces xpfname unit xpfarg family inet6 mtu	UNCLASSIFIED
-interfaces xpfname unit xpfarg family inet address xpfarg preferred	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg family inet address xpfarg primary	COMMITS-DIFFERENT
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg accept-data	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg advertise-interval	UNCLASSIFIED
@@ -77,21 +62,11 @@ interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg prio
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg track-interface	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg track-priority-cost	UNCLASSIFIED
 interfaces xpfname unit xpfarg family inet address xpfarg vrrp-group xpfarg virtual-address	UNCLASSIFIED
-interfaces xpfname unit xpfarg family inet mtu	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg family inet targeted-broadcast	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg family inet unnumbered-address	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg family iso address	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg tunnel wireguard listen-port	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg tunnel wireguard peer	COMMITS-DIFFERENT
-interfaces xpfname unit xpfarg tunnel wireguard private-key	COMMITS-DIFFERENT
 protocols bgp disable	REFUSED
 protocols bgp graceful-restart	UNCLASSIFIED
 protocols bgp log-updown	UNCLASSIFIED
 protocols bgp multipath ibgp	UNCLASSIFIED
 protocols bgp multipath multiple-as	UNCLASSIFIED
-routing-instances xpfname description	COMMITS-DIFFERENT
-routing-instances xpfname instance-type	COMMITS-DIFFERENT
-routing-instances xpfname interface	COMMITS-DIFFERENT
 routing-instances xpfname protocols bgp disable	REFUSED
 routing-instances xpfname protocols bgp graceful-restart	UNCLASSIFIED
 routing-instances xpfname protocols bgp log-updown	UNCLASSIFIED
@@ -129,24 +104,13 @@ schedulers scheduler xpfarg wednesday all-day	COMMITS-DIFFERENT
 schedulers scheduler xpfarg wednesday exclude	COMMITS-DIFFERENT
 schedulers scheduler xpfarg wednesday start-time	COMMITS-DIFFERENT
 schedulers scheduler xpfarg wednesday stop-time	COMMITS-DIFFERENT
-security address-book xpfname address-set	COMMITS-DIFFERENT
-security address-book xpfname description	COMMITS-DIFFERENT
 security dynamic-address address-name xpfarg profile fail-mode	UNCLASSIFIED
 security dynamic-address address-name xpfarg profile feed-name	UNCLASSIFIED
 security ike gateway xpfarg dynamic hostname	UNCLASSIFIED
 security ipsec gateway xpfarg dynamic hostname	UNCLASSIFIED
-security log source-address	COMMITS-DIFFERENT
 security nat destination pool xpfarg port	UNCLASSIFIED
 security nat nat64 rule-set xpfarg match source-address-name	UNCLASSIFIED
 security nat nat64 rule-set xpfarg match source-address	UNCLASSIFIED
-security nat source pool xpfarg persistent-nat inactivity-timeout	COMMITS-DIFFERENT
-security nat source pool xpfarg persistent-nat permit	COMMITS-DIFFERENT
-security nat source pool xpfarg port no-random-allocation	COMMITS-DIFFERENT
-security nat source pool xpfarg port no-translation	COMMITS-DIFFERENT
-security nat source pool xpfarg port random-allocation	COMMITS-DIFFERENT
-security nat source pool xpfarg port	UNCLASSIFIED
-security pki ca-profile	COMMITS-DIFFERENT
-security pki ca-profile xpfarg ca-identity	COMMITS-DIFFERENT
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match application	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address-excluded	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address	UNCLASSIFIED
@@ -169,7 +133,6 @@ security policies global policy xpfarg then deny count	UNCLASSIFIED
 security policies global policy xpfarg then deny log	UNCLASSIFIED
 security policies global policy xpfarg then permit	UNCLASSIFIED
 security policies global policy xpfarg then reject	UNCLASSIFIED
-security zones functional-zone management description	COMMITS-DIFFERENT
 security zones functional-zone management interfaces	UNCLASSIFIED
 security zones functional-zone management interfaces xpfname host-inbound-traffic protocols	UNCLASSIFIED
 security zones functional-zone management interfaces xpfname host-inbound-traffic system-services	UNCLASSIFIED
@@ -185,10 +148,6 @@ security zones security-zone xpfarg interfaces xpfname host-inbound-traffic syst
 security zones security-zone xpfarg source-identity-log	REFUSED
 security zones security-zone xpfarg unidirectional-session-refreshing	REFUSED
 security zones security-zone xpfarg white-list	UNCLASSIFIED
-services flow-monitoring version9 template xpfarg template-refresh-rate seconds	COMMITS-DIFFERENT
-services flow-monitoring version-ipfix template xpfarg ipv4-template export-extension	COMMITS-DIFFERENT
-services flow-monitoring version-ipfix template xpfarg ipv6-template export-extension	COMMITS-DIFFERENT
-services flow-monitoring version-ipfix template xpfarg template-refresh-rate seconds	COMMITS-DIFFERENT
 system login class	REFUSED
 system login class xpfarg allow-commands	REFUSED
 system login class xpfarg allow-configuration	REFUSED
@@ -203,10 +162,4 @@ system login user xpfarg authentication ssh-ed25519	REFUSED
 system login user xpfarg authentication ssh-rsa	REFUSED
 system login user xpfarg class	REFUSED
 system login user xpfarg uid	REFUSED
-system services web-management api-auth class	COMMITS-DIFFERENT
-system services web-management api-auth expires	COMMITS-DIFFERENT
 system services web-management http interface	UNCLASSIFIED
-system services web-management https certificate	UNCLASSIFIED
-system services web-management https interface	UNCLASSIFIED
-system services web-management https private-key	UNCLASSIFIED
-system services web-management https system-generated-certificate	COMMITS-DIFFERENT

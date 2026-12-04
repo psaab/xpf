@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	packedTailDrop18771   = `interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } }`
-	packedTailBraced18771 = `interfaces { ge-0/0/0 { unit 0 { family inet6 { dad-disable; } } } }`
+	packedTailDrop18771   = `interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } }`
+	packedTailBraced18771 = `interfaces { ge-0/0/0 { unit 0 { family inet6 { mtu 1400; } } } }`
 )
 
 // The same-pair control was independently measured on the base before the
@@ -52,7 +52,7 @@ interfaces {
  ge-0/0/2 { gigether-options { redundant-parent reth1; } }
  ge-7/0/2 { gigether-options { redundant-parent reth1; } }
  reth1 { redundant-ether-options { redundancy-group 2; } unit 0 { family inet { address 203.0.113.1/24; } } }
- ge-0/0/9 { unit 0 { family inet6 dad-disable; } }
+ ge-0/0/9 { unit 0 { family inet6 mtu 1400; } }
 }
 protocols { ospf { area 0.0.0.0 { interface reth0.0; interface reth1.0; } } }
 `
@@ -169,7 +169,7 @@ func packedTailCaptureLogs18771(t *testing.T) *bytes.Buffer {
 }
 
 func TestPackedTailGate18771Cell01HookProvenanceGroups(t *testing.T) {
-	const applied = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } } } apply-groups g;`
+	const applied = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } } } apply-groups g;`
 	cfg := packedTailMustCompile18771(t, applied, strictCompileOpts(), nil)
 	packedTailAssertVerdicts18771(t, cfg, "DROP")
 	_, appliedRun := packedTailPrepare18771(t, applied, strictCompileOpts(), nil)
@@ -179,10 +179,10 @@ func TestPackedTailGate18771Cell01HookProvenanceGroups(t *testing.T) {
 		}
 	}
 
-	const unused = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } } } system { host-name unused; }`
+	const unused = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } } } system { host-name unused; }`
 	packedTailAssertVerdicts18771(t, packedTailMustCompile18771(t, unused, strictCompileOpts(), nil))
 
-	const fanout = `groups { g { interfaces { <*> { unit 0 { family inet6 dad-disable; } } } } }
+	const fanout = `groups { g { interfaces { <*> { unit 0 { family inet6 mtu 1400; } } } } }
 apply-groups g;
 interfaces { ge-0/0/0 { unit 0; } ge-0/0/1 { unit 0; } }
 `
@@ -193,8 +193,8 @@ interfaces { ge-0/0/0 { unit 0; } ge-0/0/1 { unit 0; } }
 	}
 
 	const nodes = `groups {
- node0 { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } }
- node1 { interfaces { ge-0/0/1 { unit 0 { family inet6 dad-disable; } } } }
+ node0 { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } }
+ node1 { interfaces { ge-0/0/1 { unit 0 { family inet6 mtu 1400; } } } }
 }
 apply-groups "${node}";
 `
@@ -213,9 +213,9 @@ apply-groups "${node}";
 		t.Fatal("generic and node-aware views did not retain distinct source locators")
 	}
 
-	const inlineMerge = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } } }
+	const inlineMerge = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } } }
 apply-groups g;
-interfaces { ge-0/0/0 { unit 0 { family inet6 { mtu 1500; } } } }
+interfaces { ge-0/0/0 { unit 0 { family inet6 { dad-disable; } } } }
 `
 	packedTailAssertVerdicts18771(t, packedTailMustCompile18771(t, inlineMerge, strictCompileOpts(), nil), "CLEAN")
 }
@@ -293,7 +293,7 @@ func TestPackedTailGate18771Cell02TwinFidelityDerivedContext(t *testing.T) {
 	}
 
 	const groupSource = `groups {
- node0 { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } }
+ node0 { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } }
  node1 { system { host-name peer; } }
 }
 apply-groups "${node}";
@@ -346,7 +346,7 @@ system { apply-groups-except UNDEFINED18771; }
 }
 
 func TestPackedTailGate18771Cell03SnapshotPlacement(t *testing.T) {
-	const source = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } } }
+	const source = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } } }
 apply-groups g;
 security { flow { tcp-session no-syn-check; } }
 `
@@ -408,7 +408,7 @@ func TestPackedTailGate18771Cell04PerSiteCausality(t *testing.T) {
 	const ha = `chassis { cluster { cluster-id 1; authentication-key test-cluster-psk-18771-long; node 0; reth-count 2; no-private-rg-election;
  redundancy-group 0 { node 0 priority 200; node 1 priority 100; }
  redundancy-group 1 { node 0 priority 200; node 1 priority 100; } } }
-interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } }
+interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } }
 `
 	cfg := packedTailMustCompile18771(t, ha, lenientCompileOpts(), nil)
 	packedTailAssertVerdicts18771(t, cfg, "CLEAN", "CLEAN", "CLEAN", "CLEAN", "DROP")
@@ -431,7 +431,7 @@ interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } }
 		t.Fatal("no HA node/priority removal twin was measured")
 	}
 
-	const two = `interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } ge-0/0/1 { unit 0 { family inet6 dad-disable; } } }`
+	const two = `interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } ge-0/0/1 { unit 0 { family inet6 mtu 1400; } } }`
 	packedTailAssertVerdicts18771(t, packedTailMustCompile18771(t, two, strictCompileOpts(), nil), "DROP", "DROP")
 
 	mixed := packedTailMixedDrop18771 + "\n" + packedTailMixedPartial18771 + "\n" + packedTailMixedClean18771
@@ -644,8 +644,8 @@ func TestPackedTailGate18771Cell06FixedCensusManifest(t *testing.T) {
 	fixtures := packedTailAllCensusSources18771(t)
 	fixtures["inline-drop"] = packedTailDrop18771
 	fixtures["same-pair-mixed"] = packedTailMixedDrop18771 + "\n" + packedTailMixedPartial18771 + "\n" + packedTailMixedClean18771
-	fixtures["applied-group"] = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } } } apply-groups g;`
-	fixtures["fanout"] = `groups { g { interfaces { <*> { unit 0 { family inet6 dad-disable; } } } } } apply-groups g; interfaces { ge-0/0/0 { unit 0; } ge-0/0/1 { unit 0; } }`
+	fixtures["applied-group"] = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } } } apply-groups g;`
+	fixtures["fanout"] = `groups { g { interfaces { <*> { unit 0 { family inet6 mtu 1400; } } } } } apply-groups g; interfaces { ge-0/0/0 { unit 0; } ge-0/0/1 { unit 0; } }`
 	fixtures["already-admitted"] = `security { flow { tcp-session no-syn-check; } }`
 	fixtures["strict-refused"] = `security { flow { tcp-session strict-syn-check; tcp-session no-syn-check; } }`
 	fixtures["unclassified"] = packedTailMixedDrop18771
@@ -653,7 +653,7 @@ func TestPackedTailGate18771Cell06FixedCensusManifest(t *testing.T) {
 	fixtures["scope-true-declines"] = `security { zones { security-zone trust { address-book address a1 10.0.0.1/32 address a2 10.0.0.2/32 { address-set s1 address a1; } } } }`
 	fixtures["scope-true-stranding"] = `security { zones { security-zone a { } security-zone b { } security-zone c { } security-zone d { } } policies from-zone a to-zone b { policy p { match { source-address any; destination-address any; application any; } then { permit; } } } from-zone c to-zone d { policy p { match { source-address any; destination-address any; application any; } then { permit; } } } }`
 	fixtures["scope-true-leaf-decline"] = `security { zones { security-zone trust description hello { interfaces { ge-0/0/0.0; } } } } interfaces { ge-0/0/0 { unit 0 { family inet { address 192.0.2.1/24; } } } }`
-	fixtures["unused-group"] = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } } } system { host-name unused; }`
+	fixtures["unused-group"] = `groups { g { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } } } system { host-name unused; }`
 	seen := map[string]bool{}
 	for lineNo, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
@@ -869,7 +869,7 @@ func TestPackedTailGate18771Cell10BoundsAndMutants(t *testing.T) {
 	makeSites := func(n int) string {
 		var b strings.Builder
 		for i := range n {
-			fmt.Fprintf(&b, "interfaces { ge-0/0/%d { unit 0 { family inet6 dad-disable; } } }\n", i)
+			fmt.Fprintf(&b, "interfaces { ge-0/0/%d { unit 0 { family inet6 mtu 1400; } } }\n", i)
 		}
 		return b.String()
 	}
@@ -880,7 +880,7 @@ func TestPackedTailGate18771Cell10BoundsAndMutants(t *testing.T) {
 	cfg = packedTailMustCompile18771(t, makeSites(33), strictCompileOpts(), nil)
 	packedTailAssertVerdicts18771(t, cfg, "SKIPPED-CAP")
 
-	const fanout = `groups { g { interfaces { <*> { unit 0 { family inet6 mtu 1500; } } } } } apply-groups g; `
+	const fanout = `groups { g { interfaces { <*> { vlan-tagging; unit 1 { vlan-id 100; family inet6 mtu 1500; } } } } } apply-groups g; `
 	mixed := packedTailMustCompile18771(t, makeSites(33)+fanout, strictCompileOpts(), nil)
 	counts := map[string]int{}
 	for _, verdict := range packedTailVerdicts18771(mixed) {

@@ -107,6 +107,24 @@ func normalizeCompactNodesWithPackedTailGate18771(nodes []*Node, schema *schemaN
 		if !readOnly && kw == "interfaces" && child == schemaInterfaces {
 			n += normalizeElidedInterface15062(node)
 		}
+		// #18771 Slice C: peel top-level/container wildcard elisions
+		// (`routing-instances <ri> <stmt...>`, `bridge-domains <bd> ...`, and
+		// `security address-book <book> ...`) into their braced container
+		// shape before recursion, mirroring normalizeElidedInterface15062.
+		// For `routing-instances`, require a packed statement tail past the
+		// instance name (`len(node.Keys) > 2`) so a named root carrying a
+		// braced body like `routing-instances extra { apply-groups-except G; ... }`
+		// (#9657) is never rewritten into an instance named `extra`.
+		if !readOnly && kw == "routing-instances" && child == schemaRoutingInstances && len(node.Keys) > 2 {
+			n += normalizeElidedWildcardContainer18771(node, "")
+		}
+		if !readOnly && kw == "bridge-domains" && child == schemaBridgeDomains {
+			n += normalizeElidedWildcardContainer18771(node, "")
+		}
+		if !readOnly && kw == "address-book" && child == schemaSecurity.children["address-book"] &&
+			!declineStrandingFold8880(nodes, i, child) {
+			n += normalizeElidedWildcardContainer18771(node, "global")
+		}
 		// #19201: fold elided `bgp multihop { ttl N; }` / `bgp multihop ttl N;`
 		// before packed-tail recording, validation, duplicate-block merge, and
 		// compilation so the elided body's `ttl` is never dropped to default 64.

@@ -12,9 +12,9 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
-const packedTailStoreDrop18771 = `interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } }`
-const packedTailStoreBraced18771 = `interfaces { ge-0/0/0 { unit 0 { family inet6 { dad-disable; } } } }`
-const packedTailStorePeerDrop18771 = `groups { node0 { } node1 { interfaces { ge-0/0/0 { unit 0 { family inet6 dad-disable; } } } } } apply-groups "${node}";`
+const packedTailStoreDrop18771 = `interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } }`
+const packedTailStoreBraced18771 = `interfaces { ge-0/0/0 { unit 0 { family inet6 { mtu 1400; } } } }`
+const packedTailStorePeerDrop18771 = `groups { node0 { } node1 { interfaces { ge-0/0/0 { unit 0 { family inet6 mtu 1400; } } } } } apply-groups "${node}";`
 
 func packedTailStoreDiagnostics18771(cfg *config.Config) (out []config.Diagnostic) {
 	if cfg == nil {
@@ -246,7 +246,7 @@ func TestPackedTailEnforce18771StrictRefusalMatrix(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "packed-tail statement(s) would be silently dropped") {
 			t.Fatalf("CommitWithDescriptionGen = %v, want packed-tail refusal", err)
 		}
-		for _, part := range []string{"site ", "inet6/dad-disable at 1:", "standalone"} {
+		for _, part := range []string{"site ", "inet6/mtu at 1:", "standalone"} {
 			if !strings.Contains(err.Error(), part) {
 				t.Errorf("refusal omits %q: %v", part, err)
 			}
@@ -322,7 +322,7 @@ func TestPackedTailEnforce18771NeverRefusesSkippedOrPartial(t *testing.T) {
 	t.Run("33-site-cap", func(t *testing.T) {
 		var text strings.Builder
 		for i := range 33 {
-			fmt.Fprintf(&text, "interfaces { ge-0/0/%d { unit 0 { family inet6 dad-disable; } } }\n", i)
+			fmt.Fprintf(&text, "interfaces { ge-0/0/%d { unit 0 { family inet6 mtu 1400; } } }\n", i)
 		}
 		s := packedTailStageText18771(t, -1, text.String())
 		_, gen, err := s.CompileCandidateGen()
@@ -340,7 +340,7 @@ func TestPackedTailEnforce18771NeverRefusesSkippedOrPartial(t *testing.T) {
 	})
 
 	t.Run("group-fanout-provenance-skip", func(t *testing.T) {
-		const fanout = `groups { g { interfaces { <*> { unit 0 { family inet6 dad-disable; } } } } }
+		const fanout = `groups { g { interfaces { <*> { unit 0 { family inet6 mtu 1400; } } } } }
 apply-groups g;
 interfaces { ge-0/0/0 { description first; } ge-0/0/1 { description second; } }
 `
@@ -400,11 +400,9 @@ func TestPackedTailEnforce18771SecretAndRollbackSurfaces(t *testing.T) {
 				t.Errorf("%s leaked the distinctive secret: %s", surface, content)
 			}
 			// The refusal/findings may name the schema pair
-			// (inet6/dad-disable) but must never echo the raw packed
-			// statement or its value tokens beyond that pair. A flag-only
-			// head carries no post-head value token; a fixture with a
-			// `priority 100` tail token rides the same refusal below.
-			if strings.Contains(content, "family inet6 dad-disable") || strings.Contains(content, "dad-disable;") {
+			// (inet6/mtu) but must never echo the raw packed
+			// statement or its value tokens beyond that pair.
+			if strings.Contains(content, "family inet6 mtu 1400") || strings.Contains(content, "mtu 1400") || strings.Contains(content, "1400") {
 				t.Errorf("%s leaked the raw packed tail: %s", surface, content)
 			}
 		}
@@ -427,19 +425,19 @@ func TestPackedTailEnforce18771SecretAndRollbackSurfaces(t *testing.T) {
 			t.Fatalf("tail fixture commit = %v, want packed-tail refusal", err)
 		}
 		for surface, content := range map[string]string{"error": err.Error(), "logs": tailLogs.String()} {
-			for _, leaked := range []string{"10.0.1.1", "virtual-address 10.0.1.1", "vrrp-group 1 virtual-address", "dad-disable;"} {
+			for _, leaked := range []string{"10.0.1.1", "virtual-address 10.0.1.1", "vrrp-group 1 virtual-address", "mtu 1400"} {
 				if strings.Contains(content, leaked) {
 					t.Errorf("%s leaked the post-head tail value %q: %s", surface, leaked, content)
 				}
 			}
 		}
 		// Mixed shape, for the record: the vrrp `priority 100` site
-		// degrades to INDETERMINATE beside a `dad-disable` DROP (probed
+		// degrades to INDETERMINATE beside an `mtu 1400` DROP (probed
 		// verdicts [INDETERMINATE, DROP]); the bare token `100` appears
 		// nowhere in the error or logs.
 		mixedLogs := packedTailStoreLogs18771(t)
 		mixed := packedTailStageText18771(t, -1, `interfaces { ge-0/0/0 { unit 0 { family inet { address 192.0.2.1/24 vrrp-group 1 priority 100; } } } }
-interfaces { ge-0/0/1 { unit 0 { family inet6 dad-disable; } } }`)
+interfaces { ge-0/0/1 { unit 0 { family inet6 mtu 1400; } } }`)
 		_, mgen, err := mixed.CompileCandidateGen()
 		if err != nil {
 			t.Fatal(err)
@@ -487,7 +485,7 @@ interfaces { ge-0/0/1 { unit 0 { family inet6 dad-disable; } } }`)
 		if err := s.Rollback(1); err != nil {
 			t.Fatalf("rollback 1: %v", err)
 		}
-		if !strings.Contains(s.ShowCandidateSet(), "dad-disable") {
+		if !strings.Contains(s.ShowCandidateSet(), "mtu 1400") {
 			t.Fatal("rollback 1 did not stage the pre-upgrade packed configuration")
 		}
 		gen := s.CandidateGeneration()
@@ -495,7 +493,7 @@ interfaces { ge-0/0/1 { unit 0 { family inet6 dad-disable; } } }`)
 			!strings.Contains(err.Error(), "packed-tail statement(s) would be silently dropped") {
 			t.Fatalf("commit after rollback 1 = %v, want packed-tail refusal", err)
 		}
-		if s.CandidateGeneration() != gen || !strings.Contains(s.ShowCandidateSet(), "dad-disable") {
+		if s.CandidateGeneration() != gen || !strings.Contains(s.ShowCandidateSet(), "mtu 1400") {
 			t.Fatal("refused rollback commit did not retain the staged packed candidate")
 		}
 	})
@@ -547,8 +545,9 @@ func TestPackedTailEnforce18771PartialCommitSucceeds(t *testing.T) {
 	// refused outright (VRRP authentication-type is not enforced on
 	// the RFC 5798 dataplane), so on the strict Store path it degrades
 	// to INDETERMINATE. The strict-compilable PARTIAL witness is the
-	// derived-census `family iso address` site below: it classifies
-	// PARTIAL under strict compiles, and this cell pins that exact
+	// derived-census `services ssh rate-limit` site below (re-anchored from
+	// `family iso address` after #18771 Slice C admitted `iso address`): it
+	// classifies PARTIAL under strict compiles, and this cell pins that exact
 	// label through a real Store promotion.
 	partialText := packedTailStorePartialText18771()
 	s := packedTailStageText18771(t, -1, partialText)
@@ -566,12 +565,12 @@ func TestPackedTailEnforce18771PartialCommitSucceeds(t *testing.T) {
 	}
 
 	// Strict-compilable PARTIAL through a real Store promotion: the
-	// derived-census iso/address witness classifies PARTIAL under
+	// derived-census `services ssh rate-limit` witness classifies PARTIAL under
 	// strict compiles, so the Store verdict is exactly PARTIAL and the
 	// commit succeeds. PARTIAL never yields a drop record
 	// (TestPackedTailGateDropsFilter18771 pins the filter).
 	witness := packedTailStageText18771(t, -1,
-		`interfaces { xpfname { unit 0 { family iso address xpfaaa; } } }`)
+		`system { services ssh rate-limit 1; }`)
 	_, wgen, err := witness.CompileCandidateGen()
 	if err != nil {
 		t.Fatal(err)
@@ -587,4 +586,257 @@ func TestPackedTailEnforce18771PartialCommitSucceeds(t *testing.T) {
 
 func packedTailStorePartialText18771() string {
 	return `interfaces { ge-0/0/1 { unit 0 { family inet { address 192.0.2.2/24 vrrp-group 1 authentication-type simple; } } } }`
+}
+
+// TestPackedTailSliceC18771APIAuthStoreHashesSecrets verifies through a real
+// Store commit promotion that packed multi-statement `web-management api-auth`
+// tails (#18771 Slice C) hash every password/secret/api-key before persistence
+// (#10825/#10826) without corrupting trailing `class` tokens.
+func TestPackedTailSliceC18771APIAuthStoreHashesSecrets(t *testing.T) {
+	const (
+		pw       = "SuperSecretPassword12345"
+		secKey   = "SuperSecretAPIKey1234567890"
+		apiKey   = "MY-LIVE-API-KEY-123456"
+		keyOne   = "key-one-1234567890"
+		keyTwo   = "key-two-1234567890"
+		alphaKey = "machine-generated-key-alpha-1"
+		betaKey  = "machine-generated-key-beta-2"
+		horsePw  = "correct-horse-battery"
+	)
+	for _, tc := range []struct {
+		name      string
+		text      string
+		secrets   []string
+		wantClass string
+		wantHTTPS bool
+		wantUser  string
+	}{
+		{
+			name:      "class_user_password",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth class operator user alice password ` + pw + `; } } }`,
+			secrets:   []string{pw},
+			wantClass: "operator",
+		},
+		{
+			name:      "class_key_secret",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth class operator key k1 secret ` + secKey + `; } } }`,
+			secrets:   []string{secKey},
+			wantClass: "operator",
+		},
+		{
+			name:      "class_api_key",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth class operator api-key ` + secKey + `; } } }`,
+			secrets:   []string{secKey},
+			wantClass: "operator",
+		},
+		{
+			name:      "user_class_password",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth user alice class operator password ` + pw + `; } } }`,
+			secrets:   []string{pw},
+			wantClass: "",
+		},
+		{
+			name:      "bracketed_api_key",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key [ ` + apiKey + ` ]; } } }`,
+			secrets:   []string{apiKey},
+			wantClass: "",
+		},
+		{
+			name:      "monolithic_bracket_then_key",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key [ ` + keyOne + ` ] ` + keyTwo + `; } } }`,
+			secrets:   []string{keyOne, keyTwo},
+			wantClass: "",
+		},
+		{
+			name:      "monolithic_two_level_bracket_then_key",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } } web-management api-auth api-key [ ` + keyOne + ` ] ` + keyTwo + `; } }`,
+			secrets:   []string{keyOne, keyTwo},
+			wantClass: "",
+		},
+		{
+			name:      "monolithic_apply_groups_except_then_key",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key ` + keyOne + ` apply-groups-except ` + keyTwo + `; } } }`,
+			secrets:   []string{keyOne, keyTwo},
+			wantClass: "",
+		},
+		{
+			name:      "monolithic_quoted_keyword_then_key",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key ` + keyOne + ` "metrics-require-auth" ` + keyTwo + `; } } }`,
+			secrets:   []string{keyOne, keyTwo},
+			wantClass: "",
+		},
+		{
+			name:      "monolithic_groups_bracket_then_key",
+			text:      `groups { g1 { system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key [ ` + keyOne + ` ] ` + keyTwo + `; } } } } } apply-groups g1;`,
+			secrets:   []string{keyOne, keyTwo},
+			wantClass: "",
+		},
+		{
+			name:      "non_api_key_headed_bracketed_keys_then_expires",
+			text:      `system { services { web-management { api-auth class operator api-key [ ` + keyOne + ` ` + keyTwo + ` ] expires 2099-01-01; } } }`,
+			secrets:   []string{keyOne, keyTwo},
+			wantClass: "operator",
+		},
+		{
+			name:      "1A_braced_body_class_expires",
+			text:      `system { services { web-management { https { system-generated-certificate; } api-auth api-key "` + alphaKey + `" { class read-only; expires 2099-01-01; } } } }`,
+			secrets:   []string{alphaKey},
+			wantClass: "read-only",
+		},
+		{
+			name:      "1B_packed_class_with_braced_expires",
+			text:      `system { services { web-management { api-auth api-key "` + alphaKey + `" class read-only { expires 2099-01-01; } } } }`,
+			secrets:   []string{alphaKey},
+			wantClass: "read-only",
+		},
+		{
+			name:      "1B_packed_user_with_braced_password",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key "` + alphaKey + `" user admin { password "` + horsePw + `"; } } } }`,
+			secrets:   []string{alphaKey, horsePw},
+			wantClass: "",
+		},
+		{
+			name:      "1B_two_level_web_mgmt_packed_class_with_braced_expires",
+			text:      `system { services { web-management api-auth api-key "` + alphaKey + `" class read-only { expires 2099-01-01; } } }`,
+			secrets:   []string{alphaKey},
+			wantClass: "read-only",
+		},
+		{
+			name:      "2_packed_class_braced_child_api_key_unbracketed",
+			text:      `system { services { web-management { api-auth class read-only { expires 2099-01-01; api-key "` + alphaKey + `" "` + betaKey + `"; } } } }`,
+			secrets:   []string{alphaKey, betaKey},
+			wantClass: "read-only",
+		},
+		{
+			name:      "2_packed_class_braced_child_api_key_bracket_then_key",
+			text:      `system { services { web-management { api-auth class read-only { expires 2099-01-01; api-key [ "` + alphaKey + `" ] "` + betaKey + `"; } } } }`,
+			secrets:   []string{alphaKey, betaKey},
+			wantClass: "read-only",
+		},
+		{
+			name:      "F1_stranding_declined_class_operator",
+			text:      `system { services { web-management { api-auth api-key ` + alphaKey + ` class operator expires 2099-01-01; expires 2099-01-01; } } }`,
+			secrets:   []string{alphaKey},
+			wantClass: "operator",
+		},
+		{
+			name:      "F1_stranding_declined_user_password",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key ` + alphaKey + ` user admin password "` + horsePw + `"; expires 2099-01-01; } } }`,
+			secrets:   []string{alphaKey, horsePw},
+			wantClass: "",
+		},
+		{
+			name:      "F2_root_packed_stops_at_https",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } } } } system services web-management api-auth api-key ` + alphaKey + ` https system-generated-certificate;`,
+			secrets:   []string{alphaKey},
+			wantClass: "",
+		},
+		{
+			name:      "F2_root_packed_bracketed_stops_before_https",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } } } } system services web-management api-auth api-key [ ` + alphaKey + ` ` + betaKey + ` ] https system-generated-certificate;`,
+			secrets:   []string{alphaKey, betaKey},
+			wantClass: "",
+		},
+		{
+			name:      "F2_root_packed_stops_at_ssh",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } } } } system services web-management api-auth api-key ` + alphaKey + ` ssh root-login allow;`,
+			secrets:   []string{alphaKey},
+			wantClass: "",
+		},
+		{
+			name:      "R6_1A_inactive_before_monolithic_api_key",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key ` + alphaKey + ` ` + betaKey + `; inactive: expires 2099-01-01; } } }`,
+			secrets:   []string{alphaKey, betaKey},
+			wantClass: "",
+		},
+		{
+			name:      "R6_1B_inactive_before_active_stranding_sibling",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key ` + alphaKey + ` class operator; inactive: http; expires 2099-01-01; } } }`,
+			secrets:   []string{alphaKey},
+			wantClass: "operator",
+		},
+		{
+			name:      "R6_2A_root_packed_api_auth_https_api_auth_user",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } } } } system services web-management api-auth api-key ` + alphaKey + ` https system-generated-certificate api-auth user admin password "` + horsePw + `";`,
+			secrets:   []string{alphaKey, horsePw},
+			wantClass: "",
+			wantHTTPS: true,
+			wantUser:  "admin",
+		},
+		{
+			name:      "R6_2B_root_packed_https_then_api_auth_user",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } } } } system services web-management https system-generated-certificate api-auth user admin password "` + horsePw + `";`,
+			secrets:   []string{horsePw},
+			wantClass: "",
+			wantHTTPS: true,
+			wantUser:  "admin",
+		},
+		{
+			name:      "R6_2B_services_packed_https_then_api_auth_user",
+			text:      `system { services { web-management { api-auth { expires 2099-01-01; } } } services web-management https system-generated-certificate api-auth user admin password "` + horsePw + `"; }`,
+			secrets:   []string{horsePw},
+			wantClass: "",
+			wantHTTPS: true,
+			wantUser:  "admin",
+		},
+		{
+			name:      "R6_group_named_web_management",
+			text:      `groups { web-management { system { services { web-management { api-auth { expires 2099-01-01; } api-auth api-key ` + alphaKey + ` class operator; expires 2099-01-01; } } } } } apply-groups web-management;`,
+			secrets:   []string{alphaKey},
+			wantClass: "operator",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := packedTailStageText18771(t, -1, tc.text)
+			_, gen, err := s.CompileCandidateGen()
+			if err != nil {
+				t.Fatalf("CompileCandidateGen: %v", err)
+			}
+			cfg, err := s.CommitWithDescriptionGen("slice-c-api-auth", gen)
+			if err != nil {
+				t.Fatalf("CommitWithDescriptionGen: %v", err)
+			}
+			if tc.wantClass != "" && cfg.System.Services.WebManagement.APIAuth.DefaultClass != tc.wantClass {
+				t.Fatalf("DefaultClass = %q, want %q", cfg.System.Services.WebManagement.APIAuth.DefaultClass, tc.wantClass)
+			}
+			if tc.wantHTTPS && !cfg.System.Services.WebManagement.SystemGeneratedCert {
+				t.Fatalf("expected SystemGeneratedCert=true")
+			}
+			if tc.wantUser != "" {
+				found := false
+				for _, u := range cfg.System.Services.WebManagement.APIAuth.Users {
+					if u.Username == tc.wantUser {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected compiled APIAuth user %q", tc.wantUser)
+				}
+			}
+			active := s.ShowActive()
+			for _, secret := range tc.secrets {
+				if strings.Contains(active, secret) {
+					t.Fatalf("cleartext secret %q persisted in active config:\n%s", secret, active)
+				}
+			}
+			if strings.Contains(active, "$xpf-invalid$") {
+				t.Fatalf("unexpected $xpf-invalid$ marker in active config:\n%s", active)
+			}
+			if !strings.Contains(active, "$xpf-bcrypt$") {
+				t.Fatalf("expected $xpf-bcrypt$ verifier in active config:\n%s", active)
+			}
+		})
+	}
+	for _, bad := range []string{
+		`system { services { web-management { api-auth api-key [ ` + apiKey + ` ] class operator; } } }`,
+		`system { services { web-management { api-auth api-key ` + apiKey + ` class super-user; } } }`,
+		`system { services { web-management { api-auth class read-only api-key ` + keyOne + ` bogus-typo; } } }`,
+		`system { services { web-management { api-auth class read-only api-key ` + keyOne + ` metric-require-auth; } } }`,
+	} {
+		s := packedTailStageText18771(t, -1, bad)
+		if _, _, err := s.CompileCandidateGen(); err == nil {
+			t.Fatalf("CompileCandidateGen accepted invalid packed api-key tail: %s", bad)
+		}
+	}
 }
