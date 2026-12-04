@@ -32,17 +32,19 @@ import (
 
 const spellingGateMembersPath7484 = "testdata/spelling_gate_members_7484.txt"
 
-// measuredGateMembers7484 classifies every enumerated leaf exactly as
-// TestSchemaSpellingGateCoverageIsGated_7484 does, so the two cannot disagree
-// about what is in which bucket.
+// measuredGateMembers7484 reads the same memoised gateSweep snapshot as
+// TestSchemaSpellingGateCoverageIsGated_7484 (#17285), making the "cannot
+// disagree about what is in which bucket" property structural while avoiding
+// recomputing spellingVerdicts and classifyGateBlindLeaf.
 func measuredGateMembers7484() map[string]string {
-	out := map[string]string{}
-	for _, g := range enumerateGateLeaves() {
-		if gateLeafCompared(g) {
-			out[g.siteKey()] = "COMPARED"
+	sweep := gateSweep()
+	out := make(map[string]string, len(sweep.leaves))
+	for _, entry := range sweep.leaves {
+		if entry.compared {
+			out[entry.leaf.siteKey()] = "COMPARED"
 			continue
 		}
-		out[g.siteKey()] = string(classifyGateBlindLeaf(g))
+		out[entry.leaf.siteKey()] = string(entry.blind)
 	}
 	return out
 }

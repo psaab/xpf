@@ -215,9 +215,11 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -1432,6 +1434,45 @@ type spellingVerdictKey struct {
 var spellingVerdictCacheMu sync.Mutex
 var spellingVerdictCache = map[spellingVerdictKey]map[string]string{}
 var spellingVerdictComputations int
+var spellingVerdictCacheResets int
+
+// spellingZeroKey identifies one (leaf, spelling-form) zero-value compile.
+// A form's zero-value probe (f[0]) depends only on the leaf and spelling shape,
+// never on (v1, v2); memoising it avoids repeating the identical zero-value
+// parse+compile+marshal across every value pair for the same leaf (#17285).
+type spellingZeroKey struct {
+	site, form string
+}
+
+type spellingZeroResult struct {
+	out string
+	err bool
+}
+
+var spellingZeroCacheMu sync.Mutex
+var spellingZeroCache = map[spellingZeroKey]spellingZeroResult{}
+
+func spellingZeroVerdict(g gateLeaf, formName string, zeroFn func() (string, error)) (string, bool) {
+	key := spellingZeroKey{site: g.siteKey(), form: formName}
+	spellingZeroCacheMu.Lock()
+	if cached, ok := spellingZeroCache[key]; ok {
+		spellingZeroCacheMu.Unlock()
+		return cached.out, cached.err
+	}
+	spellingZeroCacheMu.Unlock()
+
+	out, err := zeroFn()
+	res := spellingZeroResult{out: out, err: err != nil}
+
+	spellingZeroCacheMu.Lock()
+	if cached, ok := spellingZeroCache[key]; ok {
+		spellingZeroCacheMu.Unlock()
+		return cached.out, cached.err
+	}
+	spellingZeroCache[key] = res
+	spellingZeroCacheMu.Unlock()
+	return res.out, res.err
+}
 
 // spellingVerdicts is memoised (#17191): TestSchemaSpellingDifferentialGate,
 // gateLeafCompared (coverage + members census) and the classifier all ask
@@ -1469,17 +1510,34 @@ func spellingVerdictComputationCount() int {
 	return spellingVerdictComputations
 }
 
+// spellingVerdictCacheResetCount reports how many times
+// resetSpellingVerdictCacheForTest has cleared the verdict cache in this
+// process.
+func spellingVerdictCacheResetCount() int {
+	spellingVerdictCacheMu.Lock()
+	defer spellingVerdictCacheMu.Unlock()
+	return spellingVerdictCacheResets
+}
+
 // resetSpellingVerdictCacheForTest drops the memoised verdicts and the
 // computation counter. Used by the #17191 self-test so it can measure a
 // clean window regardless of what ran before it in the package.
 func resetSpellingVerdictCacheForTest() {
 	spellingVerdictCacheMu.Lock()
-	defer spellingVerdictCacheMu.Unlock()
 	spellingVerdictCache = map[spellingVerdictKey]map[string]string{}
 	spellingVerdictComputations = 0
+	spellingVerdictCacheResets++
+	spellingVerdictCacheMu.Unlock()
+
+	spellingZeroCacheMu.Lock()
+	spellingZeroCache = map[spellingZeroKey]spellingZeroResult{}
+	spellingZeroCacheMu.Unlock()
 }
 
 func computeSpellingVerdicts(g gateLeaf, v1, v2 string) map[string]string {
+	// Resolve the effective path once before fanning out across the 6 spelling
+	// goroutines so they do not serialise on gateEffectivePathMu.
+	_ = gateEffectivePath(g)
 	vals := []string{v1, v2}
 	var forms []gateSpellingForm
 	for _, f := range gateSpellingForms() {
@@ -1502,10 +1560,10 @@ func computeSpellingVerdicts(g gateLeaf, v1, v2 string) map[string]string {
 		go func() {
 			defer wg.Done()
 			f := form.verdict(g, vals)
-			zero, e0 := f[0]()
+			zero, zeroErr := spellingZeroVerdict(g, form.name, f[0])
 			one, e1 := f[1]()
 			two, e2 := f[2]()
-			result := verdict{name: form.name, zero: zero, one: one, two: two, err: e0 != nil || e1 != nil || e2 != nil}
+			result := verdict{name: form.name, zero: zero, one: one, two: two, err: zeroErr || e1 != nil || e2 != nil}
 			if !result.err {
 				// Determinism self-check: a compiler that builds a slice by ranging a
 				// Go map can emit a different order for identical input, which would
@@ -1536,9 +1594,116 @@ func computeSpellingVerdicts(g gateLeaf, v1, v2 string) map[string]string {
 	return state
 }
 
+// gateSweepPair holds one (value-pair, verdicts) entry for a leaf inside
+// gateSweepResult (#17285).
+type gateSweepPair struct {
+	name  string
+	v1    string
+	v2    string
+	state map[string]string
+}
+
+// gateSweepLeaf holds the memoised differential verdicts and #7484 coverage
+// classification for one enumerated gate leaf (#17285).
+type gateSweepLeaf struct {
+	leaf     gateLeaf
+	pairs    []gateSweepPair
+	compared bool
+	blind    gateBlindClass
+}
+
+// gateSweepResult is the single-run snapshot produced by gateSweep (#17285).
+type gateSweepResult struct {
+	leaves []gateSweepLeaf
+}
+
+func (r gateSweepResult) clone() gateSweepResult {
+	leaves := make([]gateSweepLeaf, len(r.leaves))
+	for i, entry := range r.leaves {
+		leafCopy := entry.leaf
+		if entry.leaf.path != nil {
+			leafCopy.path = append([]string(nil), entry.leaf.path...)
+		}
+		pairs := make([]gateSweepPair, len(entry.pairs))
+		for j, p := range entry.pairs {
+			pairs[j] = gateSweepPair{
+				name:  p.name,
+				v1:    p.v1,
+				v2:    p.v2,
+				state: maps.Clone(p.state),
+			}
+		}
+		leaves[i] = gateSweepLeaf{
+			leaf:     leafCopy,
+			pairs:    pairs,
+			compared: entry.compared,
+			blind:    entry.blind,
+		}
+	}
+	return gateSweepResult{leaves: leaves}
+}
+
+var gateSweepComputations atomic.Int64
+
+// gateSweepOnce runs the exhaustive spelling-gate sweep and #7484 blind
+// classification ONCE per test binary (#17285).
+var gateSweepOnce = sync.OnceValue(func() gateSweepResult {
+	gateSweepComputations.Add(1)
+	leaves := enumerateGateLeaves()
+	out := make([]gateSweepLeaf, len(leaves))
+	for i, g := range leaves {
+		cmpSet := gateComparisonSpellings(g)
+		vps := gateValuePairsForLeaf(g)
+		pairs := make([]gateSweepPair, len(vps))
+		compared := false
+		for j, vp := range vps {
+			state := spellingVerdicts(g, vp.v1, vp.v2)
+			pairs[j] = gateSweepPair{
+				name:  vp.name,
+				v1:    vp.v1,
+				v2:    vp.v2,
+				state: maps.Clone(state),
+			}
+			if !compared {
+				usable := 0
+				for _, name := range cmpSet {
+					switch state[name] {
+					case "keep", "drop":
+						usable++
+					}
+				}
+				if usable >= 2 {
+					compared = true
+				}
+			}
+		}
+		var blind gateBlindClass
+		if !compared {
+			blind = classifyGateBlindLeaf(g)
+		}
+		out[i] = gateSweepLeaf{
+			leaf:     g,
+			pairs:    pairs,
+			compared: compared,
+			blind:    blind,
+		}
+	}
+	return gateSweepResult{leaves: out}
+})
+
+// gateSweep returns a defensive copy of the single memoised spelling-gate
+// sweep (#17285). TestSchemaSpellingDifferentialGate,
+// TestSchemaSpellingGateCoverageIsGated_7484, measuredGateMembers7484, and
+// TestZeroArgLeavesCanStillBeValueBearing_7484 all read it so spellingVerdicts
+// and classifyGateBlindLeaf each execute once per test binary and no caller
+// can mutate cached state.
+var gateSweep = func() gateSweepResult {
+	return gateSweepOnce().clone()
+}
+
 // TestSchemaSpellingDifferentialGate is the gate itself.
 func TestSchemaSpellingDifferentialGate(t *testing.T) {
-	leaves := enumerateGateLeaves()
+	sweep := gateSweep()
 
 	type hit struct {
 		site, key, class, pair string
@@ -1549,14 +1714,15 @@ func TestSchemaSpellingDifferentialGate(t *testing.T) {
 	firedKeys := map[string]bool{}
 	var comparedBySubtree = map[string]int{}
 	compared := 0
-	for _, g := range leaves {
+	for _, entry := range sweep.leaves {
+		g := entry.leaf
+		// #6693's modifier-block exclusion and the scalar repeated
+		// exclusion are parameters of the shared table (#17191):
+		// gateComparisonSpellings applies both.
+		cmpSet := gateComparisonSpellings(g)
 		leafCompared := false
-		for _, vp := range gateValuePairsForLeaf(g) {
-			state := spellingVerdicts(g, vp.v1, vp.v2)
-			// #6693's modifier-block exclusion and the scalar repeated
-			// exclusion are parameters of the shared table (#17191):
-			// gateComparisonSpellings applies both.
-			cmpSet := gateComparisonSpellings(g)
+		for _, vp := range entry.pairs {
+			state := vp.state
 			var flags []bool
 			inert := 0
 			for _, name := range cmpSet {
@@ -1637,7 +1803,7 @@ func TestSchemaSpellingDifferentialGate(t *testing.T) {
 	t.Logf("COVERAGE: %d value-bearing leaves enumerated, %d actually compared "+
 		"(%d carry NO verdict — inert/unstable under synthetic parent paths). "+
 		"A green run is NOT a swept schema.",
-		len(leaves), compared, len(leaves)-compared)
+		len(sweep.leaves), compared, len(sweep.leaves)-compared)
 
 	sort.Slice(hits, func(i, j int) bool { return hits[i].site < hits[j].site })
 
@@ -1691,6 +1857,137 @@ func TestSchemaSpellingDifferentialGate(t *testing.T) {
 			"  (If the site merely stopped being COMPARED — see the coverage line —\n"+
 			"  say so explicitly rather than dropping the row.)", s)
 	}
+}
+
+// TestGateSweepComputedOnce asserts the #17285 memoisation and immutability
+// invariants:
+//   - gateSweepOnce executes once per test binary across the differential,
+//     coverage and member-registry consumers;
+//   - spellingVerdicts runs once per (leaf, pair) and classifyGateBlindLeaf
+//     runs once per blind leaf (zero additional computations on repeat calls);
+//   - mutating a returned snapshot cannot corrupt cached slices or verdict maps
+//     (and concurrent callers are race-free).
+func TestGateSweepComputedOnce(t *testing.T) {
+	first := gateSweep()
+	if len(first.leaves) < 500 {
+		t.Fatalf("VOID: gateSweep returned only %d leaves", len(first.leaves))
+	}
+	if got := gateSweepComputations.Load(); got != 1 {
+		t.Fatalf("gateSweepOnce executed %d times, want 1", got)
+	}
+
+	var totalPairs, blindCount int
+	comparedIdx, blindIdx := -1, -1
+	for i, entry := range first.leaves {
+		totalPairs += len(entry.pairs)
+		if entry.compared {
+			if comparedIdx < 0 && len(entry.pairs) > 0 && len(entry.leaf.path) > 0 {
+				comparedIdx = i
+			}
+		} else {
+			blindCount++
+			if blindIdx < 0 {
+				blindIdx = i
+			}
+		}
+	}
+	if comparedIdx < 0 || blindIdx < 0 {
+		t.Fatalf("need both compared (%d) and blind (%d) leaves to verify memoisation", comparedIdx, blindIdx)
+	}
+
+	verdictsBefore := spellingVerdictComputationCount()
+	blindBefore := classifyGateBlindLeafComputationCount()
+	if blindBefore != blindCount {
+		t.Errorf("classifyGateBlindLeaf computed %d times, want %d (once per blind leaf)", blindBefore, blindCount)
+	}
+	if spellingVerdictCacheResetCount() == 0 && verdictsBefore != totalPairs {
+		t.Errorf("spellingVerdicts computed %d times, want %d (once per (leaf, pair))", verdictsBefore, totalPairs)
+	}
+
+	// Re-query through every consumer: gateSweep, measuredGateMembers7484, and
+	// classifyGateBlindLeaf directly. None may trigger new computations.
+	second := gateSweep()
+	members := measuredGateMembers7484()
+	gotBlind := classifyGateBlindLeaf(first.leaves[blindIdx].leaf)
+
+	if got := gateSweepComputations.Load(); got != 1 {
+		t.Errorf("gateSweepOnce re-ran: got %d executions, want 1", got)
+	}
+	if after := spellingVerdictComputationCount(); after != verdictsBefore {
+		t.Errorf("spellingVerdicts recomputed across consumers: before=%d after=%d", verdictsBefore, after)
+	}
+	if after := classifyGateBlindLeafComputationCount(); after != blindBefore {
+		t.Errorf("classifyGateBlindLeaf recomputed across consumers: before=%d after=%d", blindBefore, after)
+	}
+	if gotBlind != first.leaves[blindIdx].blind {
+		t.Errorf("classifyGateBlindLeaf(%q) = %q, sweep recorded %q",
+			first.leaves[blindIdx].leaf.siteKey(), gotBlind, first.leaves[blindIdx].blind)
+	}
+
+	// Structural agreement between gateSweep and measuredGateMembers7484.
+	if len(members) != len(first.leaves) {
+		t.Fatalf("measuredGateMembers7484 returned %d entries, sweep has %d", len(members), len(first.leaves))
+	}
+	if len(second.leaves) != len(first.leaves) {
+		t.Fatalf("second gateSweep returned %d leaves, first had %d", len(second.leaves), len(first.leaves))
+	}
+	for i, a := range first.leaves {
+		b := second.leaves[i]
+		if a.leaf.siteKey() != b.leaf.siteKey() || a.compared != b.compared || a.blind != b.blind {
+			t.Fatalf("gateSweep leaf %d diverged across calls: (%q,%v,%q) vs (%q,%v,%q)",
+				i, a.leaf.siteKey(), a.compared, a.blind, b.leaf.siteKey(), b.compared, b.blind)
+		}
+		wantBucket := string(a.blind)
+		if a.compared {
+			wantBucket = "COMPARED"
+		}
+		if members[a.leaf.siteKey()] != wantBucket {
+			t.Fatalf("measuredGateMembers7484[%q] = %q, sweep wants %q",
+				a.leaf.siteKey(), members[a.leaf.siteKey()], wantBucket)
+		}
+		if len(a.pairs) != len(b.pairs) {
+			t.Fatalf("leaf %q pair count diverged: %d vs %d", a.leaf.siteKey(), len(a.pairs), len(b.pairs))
+		}
+		for j := range a.pairs {
+			if !maps.Equal(a.pairs[j].state, b.pairs[j].state) {
+				t.Fatalf("leaf %q pair %s verdicts diverged: %v vs %v",
+					a.leaf.siteKey(), a.pairs[j].name, a.pairs[j].state, b.pairs[j].state)
+			}
+		}
+	}
+
+	// Immutability & -race check: mutating a returned snapshot (including
+	// nested path slices and verdict maps) must not affect subsequent or
+	// concurrent readers.
+	origPath0 := second.leaves[comparedIdx].leaf.path[0]
+	origState := maps.Clone(second.leaves[comparedIdx].pairs[0].state)
+	first.leaves[comparedIdx].compared = false
+	first.leaves[comparedIdx].blind = gateBlindErr
+	first.leaves[comparedIdx].leaf.path[0] = "MUTATED"
+	first.leaves[comparedIdx].pairs[0].state["A-hier-bracket"] = "MUTATED"
+	first.leaves[0] = gateSweepLeaf{}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			snap := gateSweep()
+			if len(snap.leaves) != len(second.leaves) {
+				t.Errorf("concurrent snapshot len=%d, want %d", len(snap.leaves), len(second.leaves))
+				return
+			}
+			e := snap.leaves[comparedIdx]
+			if !e.compared || e.blind != "" || e.leaf.path[0] != origPath0 || !maps.Equal(e.pairs[0].state, origState) {
+				t.Errorf("cached gateSweep mutated: compared=%v blind=%q path0=%q state=%v",
+					e.compared, e.blind, e.leaf.path[0], e.pairs[0].state)
+			}
+			// Mutate our own copy concurrently to verify no shared backing storage.
+			snap.leaves[comparedIdx].pairs[0].state["A-hier-bracket"] = "CONCURRENT_MUTATION"
+			snap.leaves[comparedIdx].leaf.path[0] = "CONCURRENT_MUTATION"
+		}()
+	}
+	wg.Wait()
 }
 
 // TestSchemaSpellingGateIsDeterministic runs the enumeration repeatedly and

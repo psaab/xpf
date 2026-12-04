@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -108,11 +109,47 @@ func gateLeafCompared(g gateLeaf) bool {
 	return false
 }
 
-// classifyGateBlindLeaf diagnoses an UNCOMPARED leaf. Order matters: `err`
-// first because the later probes are meaningless if nothing compiles, then
-// valueMoves (a value demonstrably reaching the compiler outranks any
-// explanation that says it did not), then the flag/unreachable split.
+var classifyGateBlindLeafMu sync.Mutex
+var classifyGateBlindLeafCache = map[string]gateBlindClass{}
+var classifyGateBlindLeafComputations int
+
+// classifyGateBlindLeaf diagnoses an UNCOMPARED leaf and memoises the result
+// per leaf siteKey (#17285). Order matters: `err` first because the later
+// probes are meaningless if nothing compiles, then valueMoves (a value
+// demonstrably reaching the compiler outranks any explanation that says it did
+// not), then the flag/unreachable split.
 func classifyGateBlindLeaf(g gateLeaf) gateBlindClass {
+	key := g.siteKey()
+	classifyGateBlindLeafMu.Lock()
+	if cached, ok := classifyGateBlindLeafCache[key]; ok {
+		classifyGateBlindLeafMu.Unlock()
+		return cached
+	}
+	classifyGateBlindLeafMu.Unlock()
+
+	class := computeClassifyGateBlindLeaf(g)
+
+	classifyGateBlindLeafMu.Lock()
+	if cached, ok := classifyGateBlindLeafCache[key]; ok {
+		classifyGateBlindLeafMu.Unlock()
+		return cached
+	}
+	classifyGateBlindLeafCache[key] = class
+	classifyGateBlindLeafComputations++
+	classifyGateBlindLeafMu.Unlock()
+	return class
+}
+
+// classifyGateBlindLeafComputationCount reports how many distinct blind leaves
+// were actually classified in this process — asserted by TestGateSweepComputedOnce
+// (#17285).
+func classifyGateBlindLeafComputationCount() int {
+	classifyGateBlindLeafMu.Lock()
+	defer classifyGateBlindLeafMu.Unlock()
+	return classifyGateBlindLeafComputations
+}
+
+func computeClassifyGateBlindLeaf(g gateLeaf) gateBlindClass {
 	// #7492: apply the same parent prerequisite the differential uses, or the
 	// classifier reasons about a different config than the gate it explains —
 	// a leaf the prerequisite rescued would still be reported as unreachable.
@@ -797,20 +834,20 @@ var gateBlindCeiling = map[gateBlindClass]int{
 }
 
 func TestSchemaSpellingGateCoverageIsGated_7484(t *testing.T) {
-	leaves := enumerateGateLeaves()
+	sweep := gateSweep()
 	compared := 0
 	blind := map[gateBlindClass]int{}
 	sample := map[gateBlindClass][]string{}
 
-	for _, g := range leaves {
-		if gateLeafCompared(g) {
+	for _, entry := range sweep.leaves {
+		if entry.compared {
 			compared++
 			continue
 		}
-		c := classifyGateBlindLeaf(g)
+		c := entry.blind
 		blind[c]++
 		if len(sample[c]) < 4 {
-			sample[c] = append(sample[c], g.siteKey())
+			sample[c] = append(sample[c], entry.leaf.siteKey())
 		}
 	}
 
@@ -824,7 +861,7 @@ func TestSchemaSpellingGateCoverageIsGated_7484(t *testing.T) {
 	for _, c := range classes {
 		total += blind[c]
 	}
-	t.Logf("COVERAGE: %d enumerated, %d compared, %d blind", len(leaves), compared, total)
+	t.Logf("COVERAGE: %d enumerated, %d compared, %d blind", len(sweep.leaves), compared, total)
 	for _, c := range classes {
 		t.Logf("    %-52s %4d  (ceiling %d)", c, blind[c], gateBlindCeiling[c])
 		for _, s := range sample[c] {
@@ -929,13 +966,13 @@ func TestGateSpellingSetsAreConsistent_7484(t *testing.T) {
 func TestZeroArgLeavesCanStillBeValueBearing_7484(t *testing.T) {
 	var zeroArgs int
 	var witnesses []string
-	for _, g := range enumerateGateLeaves() {
-		if g.args != 0 {
+	for _, entry := range gateSweep().leaves {
+		if entry.leaf.args != 0 {
 			continue
 		}
 		zeroArgs++
-		if gateLeafCompared(g) && len(witnesses) < 6 {
-			witnesses = append(witnesses, g.siteKey())
+		if entry.compared && len(witnesses) < 6 {
+			witnesses = append(witnesses, entry.leaf.siteKey())
 		}
 	}
 	t.Logf("args==0 leaves enumerated: %d; witnesses that ARE compared: %v", zeroArgs, witnesses)
