@@ -74,10 +74,10 @@ func init() {
 // reachable via dataplane.NewRuntimeDataPlane(TypeUserspace) but is
 // no longer the canonical daemon boot path.
 //
-// The explicit "dataplane-type ebpf" rollback does NOT use the
-// userspace registry entry at all; it goes through the
-// dataplane.NewRuntimeDataPlane → TypeEBPF switch which constructs
-// a bare *dataplane.Manager (legacy) via the legacy program loader.
+// The legacy "dataplane-type ebpf" backend is retired (#1373/#1476):
+// dataplane.NewRuntimeDataPlane(TypeEBPF) and dataplane.NewDataPlane(TypeEBPF)
+// hard-reject it with dataplane.ErrEBPFBackendRetired rather than
+// constructing a legacy eBPF backend.
 //
 // The returned value still implements dataplane.DataPlane via the
 // adapter, so daemon.legacyDP() can keep handing a compatibility handle

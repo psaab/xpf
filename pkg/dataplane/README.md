@@ -1,27 +1,31 @@
 # pkg/dataplane
 
-> Deprecation notice (#1373): the legacy eBPF backend in this package is being
-> retired in favor of the Rust AF_XDP userspace dataplane. Phase 1 updates
-> active docs and migration targeting only; no BPF source, loader code, or
-> bindings are removed in this phase.
+> Dataplane retirement status (#1373, #1476, #1525, #17297): the legacy eBPF
+> forwarding backend and DPDK backend have been retired and removed. Legacy
+> eBPF forwarding sources (`bpf/xdp/`, `bpf/tc/`) were deleted in #1476,
+> `NewDataPlane(TypeEBPF)` / `NewRuntimeDataPlane(TypeEBPF)` /
+> `(*Manager).Load` / `(*Manager).Compile` / `(*Manager).ApplyConfig`
+> hard-reject with `ErrEBPFBackendRetired`, and DPDK was removed in
+> #1527/#1528 (`ErrDPDKBackendRetired`).
 
-Abstract dataplane interface plus the legacy eBPF backend. Compiles the typed
-config from `pkg/config` into BPF-map entries (zones, policies, NAT,
-filters, applications), attaches the 14 BPF programs (9 XDP + 5 TC), and
-exposes session iteration to GC, the CLI, and the metrics surface.
+Go control-plane compiler + retained AF_XDP shim loader; no eBPF forwarding
+backend (#1476). This package defines the `RuntimeDataPlane` / `DataPlane`
+interfaces, validates and converges Linux interface state via `CompileConfig`,
+loads and attaches the retained `userspace-xdp` AF_XDP shim plus shared maps
+via `Manager.LoadUserspaceShim` / `Manager.CompileUserspaceShim`, and exposes
+session/counter/status compatibility types to the daemon, CLI, and metrics
+surfaces.
 
-Pluggable: the legacy eBPF backend registers through `RegisterBackend` for
-the old `DataPlane` surface (DPDK retired #1525; removed in #1527/#1528).
-Runtime backends register through `RegisterRuntimeBackend`; daemon startup now
+Runtime backends register through `RegisterRuntimeBackend`; daemon startup
 selects `userspace.Boot()` directly for the default and explicit userspace
 paths and falls through to `NewRuntimeDataPlane` for every other effective
-type. Today the operator-facing cases on that branch are the explicit legacy
-eBPF rollback and retired-DPDK sentinel; unknown/custom types still surface the
-legacy factory's error path verbatim. During the #1381 migration, the userspace
-runtime constructor returns `LegacyDataPlaneAdapter`: the userspace `Manager`
-itself still does not implement the BPF-shaped `DataPlane`, but daemon status,
-CLI, and cluster-sync callers that have not moved to domain interfaces still
-receive a temporary compatibility handle.
+type, where both `TypeEBPF` and `TypeDPDK` return their retirement sentinels
+(`ErrEBPFBackendRetired` / `ErrDPDKBackendRetired`) and unknown/custom types
+surface the factory error verbatim. During the #1381 migration, `userspace.Boot()`
+returns `LegacyDataPlaneAdapter`: the userspace `Manager` itself does not
+implement the BPF-shaped `DataPlane`, while daemon status, CLI, and
+cluster-sync callers that have not moved to domain interfaces still receive a
+temporary compatibility handle.
 
 DPDK retirement (#1525): the historical #1475 policy that retained DPDK as
 a separately supported DPDK-build backend is no longer in force. The
@@ -1655,13 +1659,12 @@ of every DISCARDED `Update` in non-test `pkg/dataplane` found 32, split
   lets the shim redirect to a worker that is not there; the
   `userspace_ctrl` write in the same function already aborted bring-up on
   the same class of failure.
-- **Two are DELIBERATE and stay discarded**, allowlisted with their
-  reasons in `discarded_map_update_6959_test.go`: `Compile`'s
-  `redirect_capable` write (an optimisation hint whose unset default
-  fails safe to `XDP_PASS`, on the config-commit path rather than an
-  operator clear) and `UpdatePolicyScheduleState` (the #3780 contract is
-  that it ALWAYS reports success so the scheduler self-heal never spins
-  on this retired, runtime-shadowed path).
+- **One is DELIBERATE and stays discarded**, allowlisted with its reason in
+  `discarded_map_update_6959_test.go`: `UpdatePolicyScheduleState` (the #3780
+  contract is that it ALWAYS reports success so the scheduler self-heal never
+  spins on this retired, runtime-shadowed path). (`(*Manager).Compile`'s
+  `redirect_capable` write was retired along with `(*Manager).Compile` in
+  #17297.)
 
 `TestNoUndocumentedDiscardedMapUpdate` gates the class. It parses the
 package WITHOUT `parser.ParseComments`, so a doc comment quoting the
@@ -1716,7 +1719,7 @@ link. One heartbeat frame that arrived at the instant of an `em0` attach was
 lost on a lab cluster.
 
 `compileZones` now leaves them, and VLAN children of them, out of
-`pendingXDP` and `pendingTC`. It records them as SKIPPED unarmed surfaces,
+`pendingXDP`. It records them as SKIPPED unarmed surfaces,
 so the arm-coverage proof still lists them and does not count them toward
 WouldGate. The name classes are single-sourced:
 `dataplane.ControlPlaneNetdevNameClass` backs both this exclusion and the
@@ -1932,14 +1935,20 @@ snap`, and there are two of them — one per acceptance path).
   userspace constructor still returns a compatibility adapter around
   `*userspace.Manager` until the remaining status/session-sync callers stop
   requiring `DataPlane`.
-- `Manager` — `loader.go`. eBPF implementation.
+- `Manager` — `loader.go`. Retained AF_XDP userspace shim loader and
+  shared-map manager (`LoadUserspaceShim` / `CompileUserspaceShim`); legacy
+  eBPF forwarding methods `Load`, `Compile`, and `ApplyConfig` are retired
+  stubs returning `ErrEBPFBackendRetired` (#1373, #17297).
 - `New() *Manager` — `loader.go`.
-- `Compile(cfg *config.Config) (*CompileResult, error)` — multi-phase
-  lowering to BPF map entries. Phases live in `compiler.go`: zone IDs,
-  screen profile IDs, **validate-before-mutate pre-pass**, zones, address
-  book, applications, policies, NAT, static NAT, NAT64 prefixes, NPTv6,
-  screen profiles, default policy, flow timeouts, firewall filters, flow
-  config, port mirroring.
+- `CompileUserspaceShim(cfg *config.Config, beforeMutation ...func(*CompileResult) error) (*CompileResult, error)`
+  / `CompileConfig(...)` — production control-plane compiler and AF_XDP shim
+  attachment path (`loader.go`, `compiler.go`). `CompileConfig` runs against
+  `userspaceShimCompileDataplane` (no-op legacy map setters) to validate the
+  config, converge Linux interface state, and build `CompileResult` metadata;
+  phases in `compiler.go`: zone IDs, screen profile IDs,
+  **validate-before-mutate pre-pass**, zones, address book, applications,
+  policies, NAT, static NAT, NAT64 prefixes, NPTv6, screen profiles, default
+  policy, flow timeouts, firewall filters, flow config, port mirroring.
   - **The NAT phases no longer build eBPF NAT map records (#6420).**
     `compileNATWithStaging` / `compileStaticNAT` / `compileNAT64WithStaging` (`compiler_nat.go`,
     sharing one `natPersistentStaging` committed once after both NAT and NAT64
@@ -2559,14 +2568,14 @@ compares verdicts, so the resolvable length is measured on both sides.
 ## SR-IOV / driver constraints
 
 - iavf (VF) has no native XDP — generic mode only, ~16% CPU loss.
-  i40e/ice on the PF have native XDP.
-- `bpf_redirect_map` requires `ndo_xdp_xmit` on the target. Mixing native
-  + generic interfaces in a redirect set silently drops.
-- Workaround: per-interface `redirect_capable` flag in `bpf/xdp/xdp_forward.c`.
-  Non-native interfaces fall back to `XDP_PASS` (kernel forwarding).
-- The lab uses PF passthrough (i40e) on the WAN interface; all other
-  interfaces are virtio with native XDP. Per-VF passthrough would need
-  generic XDP and hit the iavf cliff.
+  i40e/ice on the PF and mlx5_core VFs have native XDP.
+- `userspace-xdp` redirects into AF_XDP `xsks_map` / `cpumap` (not the retired
+  eBPF `DEVMAP` redirect). When native XDP attach fails as unsupported on an
+  interface, `attachUserspaceShimXDP` falls back to generic (skb-mode) XDP and
+  records the fallback for the #19110 unintended-generic guard.
+- The standalone lab VM uses PF passthrough (i40e) on the WAN interface; all
+  other interfaces are virtio with native XDP. Intel VF passthrough (`iavf`)
+  falls back to generic XDP and hits the skb-mode cliff.
 
 ## RSS hash key: one random key per boot (#11057, #19072)
 

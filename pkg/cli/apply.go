@@ -298,7 +298,7 @@ func (c *CLI) applyToDataplane(cfg *config.Config) error {
 		}
 	}
 
-	// 2. Compile eBPF dataplane
+	// 2. Compile dataplane configuration
 	if c.dp != nil && c.dp.IsLoaded() {
 		if _, err := c.dp.Compile(cfg); err != nil {
 			return err

@@ -431,18 +431,6 @@ func (r *CompileResult) peekLinkByIndex(idx int) (netlink.Link, error) {
 	return netlink.LinkByIndex(idx)
 }
 
-// recordUnarmedSurface notes an attach point the compiler declined to arm while
-// still returning success (#5275). See UnarmedSurface.
-//
-// One record per surface. mapZoneInterface runs once per ZONE REFERENCE, and
-// the per-phys dedup (st.attached) sits far below the soft skips, so an
-// interface named by two zones reaches the skip twice — and the count is the
-// deliverable of this phase, so a double count is a wrong number rather than a
-// cosmetic wart. A repeat sighting never downgrades the forwarding
-// classification: if either one could not prove the netdev down, the surface
-// keeps the conservative reading. The Unshimmable disposition is stricter:
-// duplicate sightings are ANDed, so any non-unshimmable sighting remains
-// uncovered.
 // recordUnappliedFilterBinding records a filter binding the compiler could not
 // assign (#6893). Deduped on (Interface, Reason) so one unresolvable interface
 // with several units does not fan out into near-identical rows.
@@ -470,6 +458,18 @@ func (r *CompileResult) UnappliedFilterBindings() []UnappliedFilterBinding {
 	return r.unappliedFilterBindings
 }
 
+// recordUnarmedSurface notes an attach point the compiler declined to arm while
+// still returning success (#5275). See UnarmedSurface.
+//
+// One record per surface. mapZoneInterface runs once per ZONE REFERENCE, and
+// the per-phys dedup (st.attached) sits far below the soft skips, so an
+// interface named by two zones reaches the skip twice — and the count is the
+// deliverable of this phase, so a double count is a wrong number rather than a
+// cosmetic wart. A repeat sighting never downgrades the forwarding
+// classification: if either one could not prove the netdev down, the surface
+// keeps the conservative reading. The Unshimmable disposition is stricter:
+// duplicate sightings are ANDed, so any non-unshimmable sighting remains
+// uncovered.
 func (r *CompileResult) recordUnarmedSurface(u UnarmedSurface) {
 	if r == nil {
 		return
@@ -543,22 +543,6 @@ func assignScreenIDs(result *CompileResult, cfg *config.Config) {
 	}
 }
 
-// CompileConfig translates a typed Config into dataplane table entries.
-// It works with any DataPlane backend (eBPF or DPDK) via the interface.
-// The isRecompile flag triggers FIB generation bump for hitless restarts.
-// Optional beforeMutation callbacks run after the host-pure validation pass
-// with its result and before Phase 2 touches the host.
-//
-// #15943 (H11-01): failures at or after Phase 2 return the partial
-// *CompileResult alongside the error, never nil. Phase 2 is the first host
-// mutation and later phases have no undo, so the caller needs the result --
-// its hostMutations and pending attach state -- to run divergence accounting
-// (inherit/recordHostDivergence, abortAfterHostMutation, arm-coverage proof)
-// instead of silently dropping the split state. Pre-Phase-2 failures
-// (nil config, dataplane not loaded, the #4960 validation pre-pass, the
-// pre-mutation callback) still return nil: nothing has mutated, so there is
-// nothing to account for. Callers must check err first and only consume the
-// result for accounting on the post-mutation path.
 type rethRecoveryExclusionProvider interface {
 	rethRecoveryExclusionsSnapshot() map[string]struct{}
 }
@@ -570,6 +554,23 @@ func rethRecoveryExclusionsFor(dp DataPlane) map[string]struct{} {
 	return nil
 }
 
+// CompileConfig validates a typed Config, converges host Linux interface
+// state, and builds CompileResult metadata through the DataPlane interface
+// (in production, via userspaceShimCompileDataplane for the AF_XDP userspace
+// dataplane). The isRecompile flag triggers FIB generation bump for hitless
+// restarts. Optional beforeMutation callbacks run after the host-pure
+// validation pass with its result and before Phase 2 touches the host.
+//
+// #15943 (H11-01): failures at or after Phase 2 return the partial
+// *CompileResult alongside the error, never nil. Phase 2 is the first host
+// mutation and later phases have no undo, so the caller needs the result --
+// its hostMutations and pending attach state -- to run divergence accounting
+// (inherit/recordHostDivergence, abortAfterHostMutation, arm-coverage proof)
+// instead of silently dropping the split state. Pre-Phase-2 failures
+// (nil config, dataplane not loaded, the #4960 validation pre-pass, the
+// pre-mutation callback) still return nil: nothing has mutated, so there is
+// nothing to account for. Callers must check err first and only consume the
+// result for accounting on the post-mutation path.
 func CompileConfig(dp DataPlane, cfg *config.Config, isRecompile bool, beforeMutation ...func(*CompileResult) error) (*CompileResult, error) {
 	if len(beforeMutation) > 1 {
 		return nil, fmt.Errorf("CompileConfig accepts at most one pre-mutation callback")
