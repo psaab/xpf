@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -12,6 +13,11 @@ import (
 // fired the wake eventfd. Callers map it (via their own context or
 // stopped state) to a clean exit; it never indicates a socket error.
 var ErrWakeStopped = errors.New("linuxsock: recv stopped by wake eventfd")
+
+// ErrRecvTimeout is returned by PpollRecv.Recv when a positive timeout
+// configured via NewPpollRecvWithTimeout expires before either fd or the
+// wake eventfd becomes ready.
+var ErrRecvTimeout = errors.New("linuxsock: recv timed out")
 
 // PpollRecv is the shared cancellable raw-receive primitive (#17231).
 //
@@ -30,9 +36,10 @@ var ErrWakeStopped = errors.New("linuxsock: recv stopped by wake eventfd")
 // or reused fd. fd stays blocking: ppoll guarantees readability
 // before Recvfrom, so the read itself does not park.
 type PpollRecv struct {
-	fd     int
-	wakeFD int
-	pollFn func(fds []unix.PollFd, timeout *unix.Timespec, sigmask *unix.Sigset_t) (int, error)
+	fd      int
+	wakeFD  int
+	timeout time.Duration
+	pollFn  func(fds []unix.PollFd, timeout *unix.Timespec, sigmask *unix.Sigset_t) (int, error)
 
 	wakeOnce  sync.Once
 	closeOnce sync.Once
@@ -55,6 +62,23 @@ func NewPpollRecv(fd int) (*PpollRecv, error) {
 	return &PpollRecv{fd: fd, wakeFD: wakeFD}, nil
 }
 
+// NewPpollRecvWithTimeout wraps fd like NewPpollRecv and bounds each Recv
+// wait to timeout. When timeout elapses with neither fd nor the wake
+// eventfd ready, Recv returns ErrRecvTimeout so callers can run periodic
+// liveness or expiry ticks without a bare blocking Recvfrom. timeout must
+// be positive; on error fd is NOT closed and the caller retains ownership.
+func NewPpollRecvWithTimeout(fd int, timeout time.Duration) (*PpollRecv, error) {
+	if timeout <= 0 {
+		return nil, errors.New("linuxsock: ppoll recv timeout must be positive")
+	}
+	p, err := NewPpollRecv(fd)
+	if err != nil {
+		return nil, err
+	}
+	p.timeout = timeout
+	return p, nil
+}
+
 // NewPpollRecvForTest builds a PpollRecv over caller-owned fds for
 // tests that drive the real ppoll path against e.g. a socketpair.
 // Close closes both fds (deduplicated), SignalStop writes wakeFD.
@@ -69,23 +93,38 @@ func (p *PpollRecv) FD() int { return p.fd }
 // WakeFD returns the wake eventfd (tests / diagnostics).
 func (p *PpollRecv) WakeFD() int { return p.wakeFD }
 
-// Recv blocks in ppoll on {fd, wakeFD} until a frame is readable or
-// SignalStop fires, then reads exactly one frame with Recvfrom. If
-// both are ready the frame wins — the wake is level-triggered on the
-// eventfd counter, so no wakeup is lost; owners must re-check their
-// context/stopped state after every successful Recv before acting on
-// the frame. Returns ErrWakeStopped when the wake fires first.
+// Recv blocks in ppoll on {fd, wakeFD} until a frame is readable,
+// SignalStop fires, or the optional timeout from NewPpollRecvWithTimeout
+// expires, then reads exactly one frame with Recvfrom. If both are ready
+// the frame wins — the wake is level-triggered on the eventfd counter, so
+// no wakeup is lost; owners must re-check their context/stopped state
+// after every successful Recv before acting on the frame. Returns
+// ErrWakeStopped when the wake fires first, or ErrRecvTimeout when a
+// configured timeout expires with neither fd ready.
 func (p *PpollRecv) Recv(buf []byte) (int, unix.Sockaddr, error) {
+	var deadline time.Time
+	if p.timeout > 0 {
+		deadline = time.Now().Add(p.timeout)
+	}
 	for {
 		fds := []unix.PollFd{
 			{Fd: int32(p.fd), Events: unix.POLLIN},
 			{Fd: int32(p.wakeFD), Events: unix.POLLIN},
 		}
+		var ts *unix.Timespec
+		if p.timeout > 0 {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return 0, nil, ErrRecvTimeout
+			}
+			t := unix.NsecToTimespec(rem.Nanoseconds())
+			ts = &t
+		}
 		poll := unix.Ppoll
 		if p.pollFn != nil {
 			poll = p.pollFn
 		}
-		_, err := poll(fds, nil, nil)
+		n, err := poll(fds, ts, nil)
 		if err != nil {
 			if err == unix.EINTR {
 				continue
@@ -103,6 +142,9 @@ func (p *PpollRecv) Recv(buf []byte) (int, unix.Sockaddr, error) {
 		}
 		if fds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
 			return 0, nil, ErrWakeStopped
+		}
+		if n == 0 && p.timeout > 0 {
+			return 0, nil, ErrRecvTimeout
 		}
 		// Spurious wakeup with neither fd readable: poll again.
 	}

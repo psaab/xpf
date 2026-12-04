@@ -91,3 +91,91 @@ func TestPpollRecvConsumesRXErrorReadiness17692(t *testing.T) {
 		t.Fatalf("ppoll called %d times, want exactly 1 (no busy-spin)", calls)
 	}
 }
+
+// TestPpollRecvTimeoutReturnsErrRecvTimeout18845: NewPpollRecvWithTimeout
+// rejects non-positive durations without closing fd, returns ErrRecvTimeout
+// when a silent socket times out, still wakes promptly on SignalStop before
+// a long timeout, and bounds EINTR retries against the original deadline.
+func TestPpollRecvTimeoutReturnsErrRecvTimeout18845(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	defer unix.Close(fds[1])
+
+	if _, err := NewPpollRecvWithTimeout(fds[0], 0); err == nil {
+		t.Fatal("NewPpollRecvWithTimeout(0) succeeded, want error")
+	}
+	if _, err := NewPpollRecvWithTimeout(fds[0], -time.Millisecond); err == nil {
+		t.Fatal("NewPpollRecvWithTimeout(-1ms) succeeded, want error")
+	}
+
+	p, err := NewPpollRecvWithTimeout(fds[0], 50*time.Millisecond)
+	if err != nil {
+		unix.Close(fds[0])
+		t.Fatalf("NewPpollRecvWithTimeout(50ms): %v", err)
+	}
+	defer p.Close()
+
+	buf := make([]byte, 64)
+	start := time.Now()
+	_, _, err = p.Recv(buf)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrRecvTimeout) {
+		t.Fatalf("Recv on silent socket = %v, want ErrRecvTimeout", err)
+	}
+	if elapsed < 25*time.Millisecond || elapsed > 500*time.Millisecond {
+		t.Fatalf("timeout elapsed = %v, want bounded around 50ms", elapsed)
+	}
+
+	// SignalStop must wake promptly even when timeout is much longer.
+	fds2, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+	if err != nil {
+		t.Fatalf("socketpair 2: %v", err)
+	}
+	defer unix.Close(fds2[1])
+	pLong, err := NewPpollRecvWithTimeout(fds2[0], 5*time.Second)
+	if err != nil {
+		unix.Close(fds2[0])
+		t.Fatalf("NewPpollRecvWithTimeout(5s): %v", err)
+	}
+	defer pLong.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, rerr := pLong.Recv(make([]byte, 64))
+		done <- rerr
+	}()
+	runtime.Gosched()
+	wakeStart := time.Now()
+	pLong.SignalStop()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrWakeStopped) {
+			t.Fatalf("Recv after SignalStop = %v, want ErrWakeStopped", err)
+		}
+		if d := time.Since(wakeStart); d > 200*time.Millisecond {
+			t.Fatalf("SignalStop wake took %v, want <200ms (must beat 5s timeout)", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Recv did not wake on SignalStop before timeout")
+	}
+
+	// EINTR retries must honor the remaining deadline and stop once elapsed.
+	eintrCalls := 0
+	p.AttachPollFnForTest(func(pfds []unix.PollFd, ts *unix.Timespec, _ *unix.Sigset_t) (int, error) {
+		if ts == nil {
+			t.Error("expected non-nil Timespec for timed PpollRecv")
+		}
+		eintrCalls++
+		time.Sleep(30 * time.Millisecond)
+		return 0, unix.EINTR
+	})
+	_, _, err = p.Recv(buf)
+	if !errors.Is(err, ErrRecvTimeout) {
+		t.Fatalf("Recv across EINTR past deadline = %v, want ErrRecvTimeout", err)
+	}
+	if eintrCalls < 1 || eintrCalls > 4 {
+		t.Fatalf("EINTR poll calls = %d, want bounded retry count", eintrCalls)
+	}
+}

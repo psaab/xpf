@@ -19,29 +19,34 @@ import (
 // turn the watcher into a CPU sink.
 const maxFramesPerSecond = 1000
 
+// tapPollTimeout bounds each PpollRecv wait so the reader wakes once a
+// second on a quiet segment to check tapUnbound and expire held alarms.
+const tapPollTimeout = time.Second
+
 // runTapSampler opens an AF_PACKET tap on the fabric parent and feeds every
 // frame the knownSourceFilter accepts into tracker until ctx is done. It
 // only sees kernel-path frames (what the XDP shim passes); AF_XDP fast-path
 // frames never reach an AF_PACKET tap. It returns nil when ctx ended it and
 // the error otherwise; the Monitor restarts it with backoff.
 func runTapSampler(ctx context.Context, link Link, tracker *Tracker) error {
-	fd, err := openTap(link)
+	rx, err := openTap(link)
 	if err != nil {
 		return fmt.Errorf("open the fabric tap on %s: %w", link.Parent, err)
 	}
-	defer unix.Close(fd)
-	if err := readTap(ctx, fd, tracker); err != nil {
+	defer rx.Close()
+	if err := readTap(ctx, rx, tracker); err != nil {
 		return fmt.Errorf("read the fabric tap on %s: %w", link.Parent, err)
 	}
 	return nil
 }
 
-// readTap feeds every frame the bound tap fd receives into tracker until ctx
-// is done (nil) or a read fails for good (the error). It starts no goroutine
-// and never touches fd after it returns: a cancel is noticed within the 1 s
-// SO_RCVTIMEO. (#18751 review: a goroutine that shut the fd down on cancel
-// could hit an unrelated socket that had reused the fd number after the
-// reader closed it, and AF_PACKET does not implement shutdown anyway.)
+// readTap feeds every frame the bound tap receiver reads into tracker until
+// ctx is done (nil) or a read fails for good (the error). It uses
+// linuxsock.PpollRecv so ctx cancellation wakes ppoll promptly via the
+// wake eventfd while a bounded ppoll timeout drives the 1 s liveness/tick
+// check. Its cancel watcher goroutine is always joined before readTap
+// returns (signal -> join -> close), so neither rx nor its fd can be
+// touched after readTap exits (#18751, #18845).
 //
 // ENETDOWN is transient. The kernel reports it once on a socket bound to a
 // parent that went down (or was down at bind) and re-hooks the socket when
@@ -52,16 +57,37 @@ func runTapSampler(ctx context.Context, link Link, tracker *Tracker) error {
 // ENETDOWN and every receive timeout the reader checks the binding and
 // returns errParentGone; the Monitor then shows the link as not running and
 // retries until the fabric refresh re-keys it (#18751 review).
-func readTap(ctx context.Context, fd int, tracker *Tracker) error {
+func readTap(ctx context.Context, rx *linuxsock.PpollRecv, tracker *Tracker) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			rx.SignalStop()
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
+
 	buf := make([]byte, snapLen)
 	windowStart := time.Now()
 	inWindow := 0
 	for ctx.Err() == nil {
-		n, _, err := unix.Recvfrom(fd, buf, 0)
+		n, _, err := rx.Recv(buf)
 		now := time.Now()
 		if err != nil {
-			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) || errors.Is(err, unix.ENETDOWN) {
-				if tapUnbound(fd) {
+			if errors.Is(err, linuxsock.ErrWakeStopped) {
+				return nil
+			}
+			if errors.Is(err, linuxsock.ErrRecvTimeout) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) || errors.Is(err, unix.ENETDOWN) {
+				if tapUnbound(rx.FD()) {
 					return errParentGone
 				}
 				tracker.Tick(now)
@@ -71,6 +97,9 @@ func readTap(ctx context.Context, fd int, tracker *Tracker) error {
 				return nil
 			}
 			return err
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		tracker.ObserveFrame(buf[:n], now)
 		if now.Sub(windowStart) >= time.Second {
@@ -105,16 +134,21 @@ func tapUnbound(fd int) bool {
 	return ok && ll.Ifindex == -1
 }
 
-func openTap(link Link) (int, error) {
+func openTap(link Link) (*linuxsock.PpollRecv, error) {
 	fd, err := newFilteredTap(link)
 	if err != nil {
-		return -1, err
+		return nil, err
 	}
 	if err := bindTap(fd, link); err != nil {
 		unix.Close(fd)
-		return -1, err
+		return nil, err
 	}
-	return fd, nil
+	rx, err := linuxsock.NewPpollRecvWithTimeout(fd, tapPollTimeout)
+	if err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	return rx, nil
 }
 
 // newFilteredTap creates the tap socket with protocol 0 and attaches the

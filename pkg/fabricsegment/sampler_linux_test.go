@@ -19,6 +19,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"github.com/psaab/xpf/pkg/linuxsock"
 )
 
 // TapSamplerKernelCells18719 names the kernel-path cells the
@@ -77,7 +79,6 @@ func TestTapSamplerOnARealSegment18719(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newFilteredTap: %v", err)
 	}
-	defer unix.Close(fd)
 
 	sendFrame(t, fabWire.Attrs().Index, bcastMAC, preBindFab)
 	sendFrame(t, otherWire.Attrs().Index, bcastMAC, preBindOther)
@@ -85,10 +86,17 @@ func TestTapSamplerOnARealSegment18719(t *testing.T) {
 	awaitSource(t, otherWitness, preBindOther)
 
 	if err := bindTap(fd, link); err != nil {
+		unix.Close(fd)
 		t.Fatalf("bindTap: %v", err)
 	}
+	rx, err := linuxsock.NewPpollRecvWithTimeout(fd, tapPollTimeout)
+	if err != nil {
+		unix.Close(fd)
+		t.Fatalf("NewPpollRecvWithTimeout: %v", err)
+	}
+	defer rx.Close()
 	tracker := NewTracker(link, nil)
-	stop := startReader(t, fd, tracker)
+	stop := startReader(t, rx, tracker)
 	defer stop()
 
 	sendFrame(t, otherWire.Attrs().Index, bcastMAC, otherHost)
@@ -122,13 +130,13 @@ func TestTapSamplerSurvivesParentDownUp18719(t *testing.T) {
 	requireEmptyNetns(t)
 	fab, fabWire := vethPair(t, "xfs0", "xfs1")
 	link := linkFor(fab, fabWire)
-	fd := openTapT(t, link)
-	defer unix.Close(fd)
+	rx := openTapT(t, link)
+	defer rx.Close()
 	tracker := NewTracker(link, nil)
 	var readErr error
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { defer close(done); readErr = readTap(ctx, fd, tracker) }()
+	go func() { defer close(done); readErr = readTap(ctx, rx, tracker) }()
 	defer func() { cancel(); <-done }()
 
 	before := mac(t, "18:e8:29:00:01:a1")
@@ -161,10 +169,10 @@ func TestTapSamplerBoundWhileParentDown18719(t *testing.T) {
 	if err := netlink.LinkSetDown(fab); err != nil {
 		t.Fatalf("link down: %v", err)
 	}
-	fd := openTapT(t, link)
-	defer unix.Close(fd)
+	rx := openTapT(t, link)
+	defer rx.Close()
 	tracker := NewTracker(link, nil)
-	stop := startReader(t, fd, tracker)
+	stop := startReader(t, rx, tracker)
 	defer stop()
 	time.Sleep(300 * time.Millisecond)
 	if err := netlink.LinkSetUp(fab); err != nil {
@@ -268,20 +276,20 @@ func linkFor(fab, wire netlink.Link) Link {
 	}
 }
 
-func openTapT(t *testing.T, link Link) int {
+func openTapT(t *testing.T, link Link) *linuxsock.PpollRecv {
 	t.Helper()
-	fd, err := openTap(link)
+	rx, err := openTap(link)
 	if err != nil {
 		t.Fatalf("openTap: %v", err)
 	}
-	return fd
+	return rx
 }
 
-func startReader(t *testing.T, fd int, tracker *Tracker) func() {
+func startReader(t *testing.T, rx *linuxsock.PpollRecv, tracker *Tracker) func() {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = readTap(ctx, fd, tracker) }()
+	go func() { defer close(done); _ = readTap(ctx, rx, tracker) }()
 	return func() { cancel(); <-done }
 }
 
@@ -445,12 +453,18 @@ func TestReadTapExitDoesNotTouchAReusedFD18719(t *testing.T) {
 	if err != nil {
 		t.Fatalf("socket: %v", err)
 	}
+	rx, err := linuxsock.NewPpollRecvWithTimeout(fd, tapPollTimeout)
+	if err != nil {
+		unix.Close(fd)
+		t.Fatalf("NewPpollRecvWithTimeout: %v", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := readTap(ctx, fd, NewTracker(testLink(t), nil)); err == nil {
+	if err := readTap(ctx, rx, NewTracker(testLink(t), nil)); err == nil {
+		rx.Close()
 		t.Fatal("readTap on an unconnected stream socket must fail")
 	}
-	unix.Close(fd)
+	rx.Close()
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("socketpair: %v", err)
@@ -522,5 +536,91 @@ func TestKernelCellRegistryMatchesTheLeg18719(t *testing.T) {
 	sort.Strings(forced)
 	if !equalStrings(forced, registry) {
 		t.Fatalf("the make leg forces %v, the registry lists %v", forced, registry)
+	}
+}
+
+// TestReadTapCancelsPromptlyViaPpollRecv18845 (#18845 R1): readTap must wake
+// on ctx cancellation via PpollRecv.SignalStop well before its poll timeout
+// (kills any mutant that drops SignalStop or reverts to SO_RCVTIMEO waits).
+func TestReadTapCancelsPromptlyViaPpollRecv18845(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	defer unix.Close(fds[1])
+	rx, err := linuxsock.NewPpollRecvWithTimeout(fds[0], 5*time.Second)
+	if err != nil {
+		unix.Close(fds[0])
+		t.Fatalf("NewPpollRecvWithTimeout: %v", err)
+	}
+	defer rx.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- readTap(ctx, rx, NewTracker(testLink(t), nil))
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("readTap on cancel = %v, want nil", err)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("readTap cancel took %v, want <200ms (must wake via SignalStop, not wait for 5s timeout)", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readTap did not return within 2s after ctx cancel")
+	}
+}
+
+// TestReadTapTicksOnRecvTimeout18845 (#18845 R1): on a silent socket, readTap
+// wakes on PpollRecv's ErrRecvTimeout and calls tracker.Tick(now), clearing
+// expired foreign sources (kills any mutant that drops timeout handling).
+func TestReadTapTicksOnRecvTimeout18845(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	defer unix.Close(fds[1])
+	rx, err := linuxsock.NewPpollRecvWithTimeout(fds[0], 40*time.Millisecond)
+	if err != nil {
+		unix.Close(fds[0])
+		t.Fatalf("NewPpollRecvWithTimeout: %v", err)
+	}
+	defer rx.Close()
+
+	cleared := make(chan struct{}, 1)
+	tracker := NewTracker(testLink(t), func(_ Link, raised bool, _ string) {
+		if !raised {
+			select {
+			case cleared <- struct{}{}:
+			default:
+			}
+		}
+	})
+	// Seed a foreign source already older than AlarmHold so the very first
+	// tracker.Tick(now) fired by readTap's timeout path clears it.
+	tracker.Observe(mac(t, "18:e8:29:00:09:a1"), time.Now().Add(-AlarmHold-time.Minute))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- readTap(ctx, rx, tracker)
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("readTap returned unexpected error: %v", err)
+		}
+	}()
+
+	select {
+	case <-cleared:
+	case <-time.After(1 * time.Second):
+		t.Fatal("readTap did not fire tracker.Tick on silent socket timeout within 1s")
 	}
 }

@@ -37,6 +37,8 @@ syscalls, and an inherited fd in that window is exactly the leak being closed.
 - Cancellable receive (#17231): `PpollRecv` wraps a bound raw socket fd
   plus a wake eventfd; `Recv` ppolls on both so `SignalStop` wakes a parked
   receive, and owners close only after joining the receiving goroutine
-  (signal → join → close). `canary_test.go::TestNoDirectBlockingRecvfrom`
-  fails on any direct `unix.Recvfrom` outside the primitive and nfqueue's
-  poll-guarded reads.
+  (signal → join → close). `NewPpollRecvWithTimeout` bounds each `Recv`
+  wait to a positive duration and returns `ErrRecvTimeout` on expiry so
+  callers with periodic liveness or expiry ticks stay on `PpollRecv`.
+  `canary_test.go::TestNoDirectBlockingRecvfrom` fails on any direct
+  `unix.Recvfrom` outside the primitive and nfqueue's poll-guarded reads.
