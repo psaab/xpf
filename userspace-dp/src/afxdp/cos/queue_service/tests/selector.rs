@@ -1481,12 +1481,33 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
     };
 
     // (a) Immediate post-build refund of unused reservation (`surplus_weight = 4`
-    //     -> quantum = 6000, but only one 1500B packet queued -> 4500B refunded
-    //     immediately before submit!).
+    //     -> quantum = 6000, queued_bytes = 3000 [1500B Local + 1500B Prepared]
+    //     -> reserve takes 3000, builder stops at Prepared boundary after 1500B,
+    //     commit_built immediately refunds 1500B AND clamps batch reservation
+    //     to 1500B so full submit does NOT double-refund!).
     {
         let (backlog, now) = seed_pool(10_000);
         let mut root = residual_and_exact_test_root(false);
         root.queues[0].config.surplus_weight = 4;
+        root.queues[0]
+            .hot
+            .items
+            .push_back(CoSPendingTxItem::Prepared(PreparedTxRequest {
+                offset: 0,
+                len: 1500,
+                recycle: PreparedTxRecycle::FreeTxFrame,
+                expected_ports: None,
+                expected_addr_family: libc::AF_INET as u8,
+                expected_protocol: crate::afxdp::PROTO_TCP,
+                flow_key: None,
+                egress_ifindex: 42,
+                cos_queue_id: Some(0),
+                dscp_rewrite: None,
+                mirror_clone: false,
+                overlap_admissions: None,
+                enqueue_ns: now,
+            }));
+        root.queues[0].hot.queued_bytes = 3000;
         root.queues[1].hot.items.clear();
         root.queues[1].hot.queued_bytes = 0;
         root.queues[1].hot.runnable = false;
@@ -1499,10 +1520,32 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
         let mut binding = BindingWorker::new_for_cos_drain_test(0, 0, 42, root, fast);
         let batch = build_nonexact_cos_batch(&mut binding, 42, now).expect("batch");
         assert_eq!(batch.batch_bytes(), 1500);
+        match &batch {
+            CoSBatch::Local {
+                residual_reservation,
+                ..
+            } => {
+                assert_eq!(
+                    residual_reservation.reserved_bytes, 1500,
+                    "commit_built must clamp batch residual_reservation down to built_bytes (1500)"
+                );
+            }
+            _ => panic!("expected Local batch"),
+        }
         assert_eq!(
             backlog.residual_tokens_for_test(),
             8_500,
-            "unbuilt excess (6000 - 1500 = 4500) must be refunded immediately after build"
+            "unbuilt excess (3000 - 1500 = 1500) must be refunded immediately after build"
+        );
+        let mut recycles = Vec::new();
+        assert!(
+            submit_cos_batch(&mut binding, 42, batch, now, &mut recycles),
+            "premise: full 1500B batch commits"
+        );
+        assert_eq!(
+            backlog.residual_tokens_for_test(),
+            8_500,
+            "full commit after commit_built must not double-refund the already-refunded excess"
         );
     }
 
@@ -1566,7 +1609,21 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
             "submit_local Retry must refund 100% of reserved residual bytes"
         );
 
-        // Now test Err(TxError::Drop) via an oversized payload > tx_frame_capacity().
+        // Use a fresh BindingWorker WITH free TX frames so the oversized frame
+        // actually reaches Err(TxError::Drop(LocalFrameExceedsCapacity)) rather
+        // than short-circuiting on Retry(NoFreeTxFrame)!
+        let mut drop_root = residual_and_exact_test_root(false);
+        drop_root.queues[1].hot.items.clear();
+        drop_root.queues[1].hot.queued_bytes = 0;
+        drop_root.queues[1].hot.runnable = false;
+        drop_root.nonempty_queues = 1;
+        drop_root.runnable_queues = 1;
+        let drop_fast = residual_and_exact_fast_interfaces(Some(backlog.clone()))
+            .get(&42)
+            .expect("drop_fast")
+            .clone();
+        let mut drop_binding =
+            BindingWorker::new_for_cos_drain_test(0, 0, 42, drop_root, drop_fast);
         let oversized = tx_frame_capacity() + 64;
         let res = backlog.reserve_residual_surplus_budget(
             now,
@@ -1575,7 +1632,7 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
             oversized as u64,
             oversized as u64,
         );
-        assert_eq!(res.reserved_bytes, oversized as u64);
+        assert_eq!(res.reserved_bytes, oversized as u32);
         assert_eq!(backlog.residual_tokens_for_test(), 10_000 - oversized as u64);
         let mut drop_items = VecDeque::new();
         drop_items.push_back(TxRequest {
@@ -1593,7 +1650,7 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
         });
         assert!(
             !submit_local(
-                &mut binding,
+                &mut drop_binding,
                 42,
                 0,
                 CoSServicePhase::Surplus,
@@ -1604,6 +1661,14 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
                 &mut recycles,
             ),
             "premise: oversized frame triggers Drop"
+        );
+        assert_eq!(
+            drop_binding
+                .live
+                .tx_submit_error_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "premise: oversized Local submit must take the Err(TxError::Drop) arm, not Retry"
         );
         assert_eq!(
             backlog.residual_tokens_for_test(),
@@ -1700,6 +1765,14 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
                 &mut recycles,
             ),
             "premise: invalid prepared length triggers Drop"
+        );
+        assert_eq!(
+            binding
+                .live
+                .tx_submit_error_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "premise: invalid Prepared submit must take the Err(TxError::Drop) arm"
         );
         assert_eq!(
             backlog.residual_tokens_for_test(),

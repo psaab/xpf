@@ -107,22 +107,36 @@ struct PaddedBacklogSlot {
 
 const _: () = assert!(std::mem::size_of::<PaddedBacklogSlot>() == 64);
 
+#[inline]
+const fn pack_residual_state(generation: u32, tokens: u32) -> u64 {
+    ((generation as u64) << 32) | (tokens as u64)
+}
+
+#[inline]
+const fn unpack_residual_state(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
+
+#[inline]
+const fn clamp_residual_u32(bytes: u64) -> u32 {
+    if bytes > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        bytes as u32
+    }
+}
+
 #[repr(align(64))]
 struct PaddedResidualBudget {
-    tokens: AtomicU64,
+    /// #19144 + #7206 A1-b5-F4: single packed 64-bit word encoding
+    /// `(generation: u32, tokens: u32)` (upper 32 bits = reset generation,
+    /// lower 32 bits = available residual tokens, burst clamped to `u32::MAX`
+    /// = 4 GiB). Packing both into one atomic word makes reset, refill,
+    /// reserve, and refund strictly linearizable: no CAS can ever pair
+    /// pre-reset tokens with a post-reset generation, transiently publish
+    /// stale tokens across a reset, or clobber a newer epoch's tokens.
+    state: AtomicU64,
     last_refill_ns: AtomicU64,
-    /// #7206 A1-b5-F4: bumped by every `reset_residual_surplus_budget`, so a
-    /// refill or refund that belongs to a PRE-reset epoch can detect that a
-    /// reset landed underneath it and decline to resurrect the burst.
-    ///
-    /// `tokens` and `last_refill_ns` are two independent atomics, so a reset
-    /// cannot be made atomic with respect to a refill by ordering alone: the
-    /// refill claims its window with a CAS on `last_refill_ns` and then adds
-    /// to `tokens` in a SEPARATE loop, and a reset interleaving between those
-    /// two steps leaves non-zero tokens after a completed reset. The
-    /// generation is the third value that lets the refill (and #19144 refunds)
-    /// notice.
-    generation: AtomicU64,
 }
 
 const _: () = assert!(std::mem::size_of::<PaddedResidualBudget>() == 64);
@@ -131,14 +145,16 @@ const _: () = assert!(std::mem::size_of::<PaddedResidualBudget>() == 64);
 /// interface-wide residual token bucket before batch build / transmit, to be
 /// settled after transmit by refunding `reserved_bytes - sent_bytes`.
 ///
-/// Carried by value on `CoSBatch` (24 bytes, `Copy`, zero heap allocation,
+/// Carried by value on `CoSBatch` (12 bytes, `Copy`, zero heap allocation,
 /// zero `Arc::clone` on the hot path — #4972).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::afxdp) struct ResidualSurplusReservation {
-    pub(in crate::afxdp) reserved_bytes: u64,
-    pub(in crate::afxdp) burst_bytes: u64,
-    pub(in crate::afxdp) generation: u64,
+    pub(in crate::afxdp) reserved_bytes: u32,
+    pub(in crate::afxdp) burst_bytes: u32,
+    pub(in crate::afxdp) generation: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<ResidualSurplusReservation>() == 12);
 
 /// Interface-global exact-backlog visibility for diagnostics and
 /// cross-binding surplus suppression. Each binding owns one slot and publishes:
@@ -167,9 +183,8 @@ impl SharedCoSExactBacklog {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             residual_budget: PaddedResidualBudget {
-                tokens: AtomicU64::new(0),
+                state: AtomicU64::new(0),
                 last_refill_ns: AtomicU64::new(0),
-                generation: AtomicU64::new(0),
             },
         }
     }
@@ -271,37 +286,49 @@ impl SharedCoSExactBacklog {
     /// Zero the residual-surplus budget and restart its refill epoch at
     /// `now_ns`.
     ///
-    /// #7206 A1-b5-F4: the generation is bumped FIRST, before either store. A
-    /// concurrent `refill_residual_surplus_budget` that has already claimed its
-    /// window re-reads the generation around its token CAS, so bumping first
-    /// guarantees the refill observes the change and restores the zero rather
-    /// than adding tokens derived from the epoch this reset just ended.
+    /// #19144 + #7206 A1-b5-F4: stores `last_refill_ns` with `Release` BEFORE
+    /// atomically transitioning the packed `state` word `(gen, _) -> (gen + 1, 0)`
+    /// via `AcqRel` CAS. Any reader observing `gen + 1` via `state.load(Acquire)`
+    /// is guaranteed by Release-Acquire happens-before to observe `last_refill_ns`
+    /// from this reset (or later), while any in-flight refill or refund carrying
+    /// an older `gen` fails its single-word `state` CAS and exits without writing.
     pub(in crate::afxdp) fn reset_residual_surplus_budget(&self, now_ns: u64) {
-        self.residual_budget
-            .generation
-            .fetch_add(1, Ordering::AcqRel);
-        self.residual_budget.tokens.store(0, Ordering::Release);
         self.residual_budget
             .last_refill_ns
             .store(now_ns, Ordering::Release);
+        loop {
+            let packed = self.residual_budget.state.load(Ordering::Acquire);
+            let (generation, _) = unpack_residual_state(packed);
+            let next = pack_residual_state(generation.wrapping_add(1), 0);
+            if self
+                .residual_budget
+                .state
+                .compare_exchange_weak(packed, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 
     /// #19144: refill the shared residual token bucket and atomically reserve
     /// between `min_bytes` and `max_bytes` (inclusive) BEFORE building or
     /// transmitting a non-exact surplus batch.
     ///
-    /// Lock-free CAS, zero mutexes, zero allocations:
+    /// Lock-free single-word CAS, zero mutexes, zero allocations:
     /// - If `residual_rate_bytes == 0 || residual_burst_bytes == 0`, resets
     ///   the bucket and returns an empty reservation.
-    /// - Always refills first (opening the refill epoch if `last_refill_ns == 0`).
-    /// - If available tokens (clamped to `residual_burst_bytes`) are strictly
-    ///   less than `min_bytes`, leaves `tokens` untouched and returns empty
-    ///   so a large-frame worker never transiently withholds small tokens from
-    ///   a concurrent small-frame worker or bounces the cache line on a miss.
+    /// - If `max_bytes == 0 || min_bytes > max_bytes`, returns empty without
+    ///   touching the refill path or state word.
+    /// - Refills first (opening the refill epoch if `last_refill_ns == 0`).
+    /// - If available tokens (clamped to `burst`) are strictly less than
+    ///   `min_bytes`, leaves `state` untouched and returns empty so a
+    ///   large-frame worker never transiently withholds small tokens from a
+    ///   concurrent small-frame worker or bounces the cache line on a miss.
     /// - Otherwise atomically takes `take = available.min(max_bytes)` out of
-    ///   `tokens` (clamping any burst-shrink excess) and returns a
-    ///   `ResidualSurplusReservation` carrying the pre-CAS `generation` so
-    ///   any later refund obeys #7206 A1-b5-F4 reset linearizability.
+    ///   the packed `(generation, tokens)` word (clamping any burst-shrink
+    ///   excess) and returns a `ResidualSurplusReservation` carrying the exact
+    ///   paired `generation`.
     pub(in crate::afxdp) fn reserve_residual_surplus_budget(
         &self,
         now_ns: u64,
@@ -314,32 +341,31 @@ impl SharedCoSExactBacklog {
             self.reset_residual_surplus_budget(now_ns);
             return ResidualSurplusReservation::default();
         }
-        self.refill_residual_surplus_budget(now_ns, residual_rate_bytes, residual_burst_bytes);
         if max_bytes == 0 || min_bytes > max_bytes {
             return ResidualSurplusReservation::default();
         }
+        let burst = clamp_residual_u32(residual_burst_bytes);
+        self.refill_residual_surplus_budget(now_ns, residual_rate_bytes, u64::from(burst));
+        let max_u32 = clamp_residual_u32(max_bytes);
         loop {
-            // Sample generation BEFORE reading tokens: if a reset lands before
-            // or after our CAS, any subsequent refund carrying this generation
-            // sees the mismatch and drops instead of resurrecting tokens into
-            // the post-reset epoch (#7206 A1-b5-F4).
-            let generation = self.residual_budget.generation.load(Ordering::Acquire);
-            let tokens = self.residual_budget.tokens.load(Ordering::Acquire);
-            let available = tokens.min(residual_burst_bytes);
-            if available == 0 || available < min_bytes {
+            let packed = self.residual_budget.state.load(Ordering::Acquire);
+            let (generation, tokens) = unpack_residual_state(packed);
+            let available = tokens.min(burst);
+            if available == 0 || u64::from(available) < min_bytes {
                 return ResidualSurplusReservation::default();
             }
-            let take = available.min(max_bytes);
+            let take = available.min(max_u32);
             let new_tokens = available - take;
+            let next = pack_residual_state(generation, new_tokens);
             if self
                 .residual_budget
-                .tokens
-                .compare_exchange_weak(tokens, new_tokens, Ordering::AcqRel, Ordering::Acquire)
+                .state
+                .compare_exchange_weak(packed, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return ResidualSurplusReservation {
                     reserved_bytes: take,
-                    burst_bytes: residual_burst_bytes,
+                    burst_bytes: burst,
                     generation,
                 };
             }
@@ -350,21 +376,15 @@ impl SharedCoSExactBacklog {
     /// back into the shared residual token bucket, clamped to
     /// `residual_burst_bytes`.
     ///
-    /// If a reset has since advanced `generation`, the refund is dropped so it
-    /// cannot resurrect tokens across a reset or overwrite tokens accrued in
-    /// the newer epoch (#7206 A1-b5-F4).
+    /// Single-word CAS on packed `(generation, tokens)`: if a reset has since
+    /// advanced `generation`, exits immediately without writing — zero
+    /// transient stale publication and zero clobbering of newer-epoch tokens.
     pub(in crate::afxdp) fn refund_residual_surplus_budget(
         &self,
         bytes: u64,
-        generation: u64,
+        generation: u32,
         residual_burst_bytes: u64,
     ) {
-        if bytes == 0 || residual_burst_bytes == 0 {
-            return;
-        }
-        if self.residual_budget.generation.load(Ordering::Acquire) != generation {
-            return;
-        }
         self.commit_refill_tokens(generation, bytes, residual_burst_bytes);
     }
 
@@ -382,11 +402,11 @@ impl SharedCoSExactBacklog {
             self.reset_residual_surplus_budget(now_ns);
             return 0;
         }
-        self.refill_residual_surplus_budget(now_ns, residual_rate_bytes, residual_burst_bytes);
-        self.residual_budget
-            .tokens
-            .load(Ordering::Acquire)
-            .min(residual_burst_bytes)
+        let burst = clamp_residual_u32(residual_burst_bytes);
+        self.refill_residual_surplus_budget(now_ns, residual_rate_bytes, u64::from(burst));
+        let (_, tokens) =
+            unpack_residual_state(self.residual_budget.state.load(Ordering::Acquire));
+        u64::from(tokens.min(burst))
     }
 
     fn refill_residual_surplus_budget(
@@ -395,11 +415,18 @@ impl SharedCoSExactBacklog {
         residual_rate_bytes: u64,
         residual_burst_bytes: u64,
     ) {
+        let burst = u64::from(clamp_residual_u32(residual_burst_bytes));
+        if burst == 0 {
+            return;
+        }
         loop {
-            // #7206 A1-b5-F4: sample the generation BEFORE reading the epoch,
-            // so any reset from here on is observable. `added` below is derived
-            // from `last_refill_ns`, and a reset invalidates that derivation.
-            let generation = self.residual_budget.generation.load(Ordering::Acquire);
+            // #19144 + #7206 A1-b5-F4: sample the packed generation BEFORE
+            // reading `last_refill_ns`. Paired with `reset`'s
+            // `last_refill_ns.store(Release)` -> `state` CAS `(gen + 1, 0)`,
+            // any refill observing `gen + 1` is guaranteed to read the
+            // post-reset `last_refill_ns`, never a pre-reset timestamp.
+            let (generation, _) =
+                unpack_residual_state(self.residual_budget.state.load(Ordering::Acquire));
             let last_refill_ns = self.residual_budget.last_refill_ns.load(Ordering::Acquire);
             if last_refill_ns == 0 {
                 if self
@@ -416,8 +443,9 @@ impl SharedCoSExactBacklog {
                 return;
             }
             let elapsed_ns = now_ns - last_refill_ns;
-            let added =
-                ((elapsed_ns as u128) * (residual_rate_bytes as u128) / 1_000_000_000u128) as u64;
+            let added = ((elapsed_ns as u128).saturating_mul(residual_rate_bytes as u128)
+                / 1_000_000_000u128)
+                .min(burst as u128) as u64;
             if added == 0 {
                 return;
             }
@@ -429,57 +457,44 @@ impl SharedCoSExactBacklog {
             {
                 continue;
             }
-            self.commit_refill_tokens(generation, added, residual_burst_bytes);
+            self.commit_refill_tokens(generation, added, burst);
             return;
         }
     }
 
-    /// Add `added` tokens on behalf of a refill that sampled `generation`
-    /// before deriving `added` from its epoch, declining if a reset has
-    /// intervened (#7206 A1-b5-F4).
+    /// Add `added` tokens on behalf of a refill or refund belonging to
+    /// `generation`, declining without writing if a reset has intervened
+    /// (#7206 A1-b5-F4, #19144).
     ///
-    /// Extracted from `refill_residual_surplus_budget` so the guard is
-    /// reachable from a test without having to win a race: the defect is a
-    /// specific interleaving, and a threaded probe that merely fails to hit it
-    /// reports the same green as a correct implementation.
-    fn commit_refill_tokens(&self, generation: u64, added: u64, residual_burst_bytes: u64) {
+    /// Single-word CAS on packed `(generation, tokens)`:
+    /// - If `cur_gen != generation`, returns immediately without touching
+    ///   `state` (never transiently publishes stale tokens and never clobbers
+    ///   newer-epoch tokens).
+    /// - If `new_tokens == tokens` (already at the burst ceiling), returns
+    ///   without issuing a no-op `lock cmpxchg`.
+    fn commit_refill_tokens(&self, generation: u32, added: u64, residual_burst_bytes: u64) {
+        let burst = clamp_residual_u32(residual_burst_bytes);
+        let added = clamp_residual_u32(added);
+        if added == 0 || burst == 0 {
+            return;
+        }
         loop {
-            let tokens = self.residual_budget.tokens.load(Ordering::Acquire);
-            let new_tokens = tokens.saturating_add(added).min(residual_burst_bytes);
+            let packed = self.residual_budget.state.load(Ordering::Acquire);
+            let (cur_gen, tokens) = unpack_residual_state(packed);
+            if cur_gen != generation {
+                return;
+            }
+            let new_tokens = tokens.saturating_add(added).min(burst);
+            if new_tokens == tokens {
+                return;
+            }
+            let next = pack_residual_state(cur_gen, new_tokens);
             if self
                 .residual_budget
-                .tokens
-                .compare_exchange_weak(tokens, new_tokens, Ordering::AcqRel, Ordering::Acquire)
+                .state
+                .compare_exchange_weak(packed, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                // The generation is checked AFTER the CAS, and ONLY after.
-                //
-                // A pre-CAS check is the intuitive place for it and is what I
-                // wrote first, but it cannot be the guarantee: a reset can land
-                // between that check and the CAS, and the CAS cannot detect it.
-                // A reset stores 0, so if our expected `tokens` was also 0 the
-                // compare SUCCEEDS and writes the stale `added` on top of a
-                // completed reset — the exact resurrected burst this row
-                // reports. Only a check that runs after the write can see it.
-                //
-                // Both checks were implemented at first, and mutation testing
-                // showed each was REDUNDANT GIVEN THE OTHER: deleting either
-                // one alone left the suite green, because the survivor caught
-                // the case. Two guards where one is load-bearing reads as
-                // defence in depth and is really an untested branch plus a
-                // guard nobody can tell is doing the work, so the pre-CAS check
-                // was removed. Deleting the check below now reds
-                // a_refill_whose_epoch_a_reset_ended_adds_nothing_7206_f4.
-                //
-                // Restoring 0 rather than retrying is deliberate: the reset is
-                // the newer intent and it said the budget is empty as of its
-                // own `now_ns`. The cost is that a legitimate post-reset refill
-                // running concurrently can have its tokens dropped here; that
-                // is transient — the next refill re-adds them — and it errs
-                // toward granting LESS surplus, which is the safe direction.
-                if self.residual_budget.generation.load(Ordering::Acquire) != generation {
-                    self.residual_budget.tokens.store(0, Ordering::Release);
-                }
                 return;
             }
         }
@@ -487,12 +502,12 @@ impl SharedCoSExactBacklog {
 
     #[cfg(test)]
     pub(in crate::afxdp) fn residual_generation_for_test(&self) -> u64 {
-        self.residual_budget.generation.load(Ordering::Acquire)
+        u64::from(unpack_residual_state(self.residual_budget.state.load(Ordering::Acquire)).0)
     }
 
     #[cfg(test)]
     pub(in crate::afxdp) fn residual_tokens_for_test(&self) -> u64 {
-        self.residual_budget.tokens.load(Ordering::Acquire)
+        u64::from(unpack_residual_state(self.residual_budget.state.load(Ordering::Acquire)).1)
     }
 
     #[cfg(test)]
@@ -502,6 +517,6 @@ impl SharedCoSExactBacklog {
         added: u64,
         residual_burst_bytes: u64,
     ) {
-        self.commit_refill_tokens(generation, added, residual_burst_bytes);
+        self.commit_refill_tokens(generation as u32, added, residual_burst_bytes);
     }
 }
