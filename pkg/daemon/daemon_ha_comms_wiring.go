@@ -321,6 +321,12 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	// flows has no session to be derived from.
 	d.wirePersistentNatLeaseCallbacks(ss)
 
+	// #18648: bind this SessionSync's initial CurrentConfigGen() to the
+	// currently published store activeGen before ss.Start() can stamp any
+	// outbound session. Any subsequent store publication change before the
+	// first reconcile therefore fails closed via ReserveConfigGen().
+	d.bindInitialConfigSyncWireGen(ss)
+
 	ss.OnConfigReceived = func(configText string) error {
 		d.cluster.RecordEvent(cluster.EventConfigSync, -1, fmt.Sprintf("Config received (%d bytes)", len(configText)))
 		return d.handleConfigSync(configText)
@@ -337,8 +343,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 		d.cluster.RecordEvent(cluster.EventConfigSync, -1, fmt.Sprintf("Config received (%d bytes)", len(configText)))
 		return d.handleConfigSyncWithProvenance(configText, ancestry, authenticated)
 	}
+	ss.LocalConfigDivergedFromPeerApply = d.localConfigDivergedFromPeerApply
 	ss.OnPeerCapabilitiesChanged = func() {
-		d.invalidateConfigSyncPushed()
+		d.invalidateConfigSyncPushedKeepWireGen()
 		d.reconcileConfigSyncToPeer("peer capabilities learned")
 	}
 

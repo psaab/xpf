@@ -62,6 +62,7 @@ func (d *Daemon) onSessionSyncPeerConnected() {
 	d.configSyncHasPushed = false
 	d.configSyncPushedEpoch = 0
 	d.configSyncPushedGen = 0
+	d.configSyncPushedStoreGen = 0
 	d.configSyncPushedMarkerGen = 0
 	d.configSyncPushedClaimToken = 0
 	d.configSyncMu.Unlock()
@@ -424,43 +425,107 @@ func (d *Daemon) syncConfigToPeerWithAuthorization(
 // activeConfigSnapshotForPeer samples the active tree and its rename lineage
 // under pendingRenameMu, without consuming a wire generation.
 func (d *Daemon) activeConfigSnapshotForPeer() (*config.Config, string, []configstore.RenameDescriptor) {
+	cfg, configText, ancestry, _ := d.activeConfigSnapshotWithGenForPeer()
+	return cfg, configText, ancestry
+}
+
+func (d *Daemon) activeConfigSnapshotWithGenForPeer() (*config.Config, string, []configstore.RenameDescriptor, uint64) {
 	if d == nil || d.store == nil {
-		return nil, "", nil
+		return nil, "", nil, 0
 	}
 	d.pendingRenameMu.Lock()
 	defer d.pendingRenameMu.Unlock()
 	cfg, configText, activeGen := d.store.ActiveConfigAndText()
 	if cfg == nil {
-		return nil, "", nil
+		return nil, "", nil, 0
 	}
 	pending := d.pendingRenameApplies[activeGen]
 	ancestry := append([]configstore.RenameDescriptor(nil), pending.descriptors...)
-	return cfg, configText, ancestry
+	return cfg, configText, ancestry, activeGen
 }
 
-// activeConfigSnapshotAndReserveForPeer samples the active tree and reserves
-// its wire generation while pendingRenameMu is held. A later commit therefore
-// reserves a strictly newer generation even if this caller pauses before the
-// socket write; the eventual receiver high-water rejects any stale payload
-// that arrives after the newer one. expectedHash, when nonzero, must match
-// the sampled text before the reservation is consumed.
+// bindInitialConfigSyncWireGen records the initial active store publication
+// against ss.CurrentConfigGen() at wiring time — before ss.Start() can stamp
+// any outbound session (#18648). Preserves configSyncForceFreshWireGen if
+// already armed (for example, by a prior RG0 demotion).
+func (d *Daemon) bindInitialConfigSyncWireGen(ss *cluster.SessionSync) {
+	if d == nil || d.store == nil || ss == nil {
+		return
+	}
+	d.pendingRenameMu.Lock()
+	defer d.pendingRenameMu.Unlock()
+	cur := ss.CurrentConfigGen()
+	if cur == 0 {
+		return
+	}
+	cfg, configText, activeGen := d.store.ActiveConfigAndText()
+	if cfg == nil || configText == "" || activeGen == 0 {
+		return
+	}
+	d.configSyncActiveWireSS = ss
+	d.configSyncActiveStoreGen = activeGen
+	d.configSyncActiveTextHash = configGenerationHash(configText)
+	d.configSyncActiveWireGen = cur
+}
+
+// activeConfigSnapshotAndReserveForPeer samples the active tree and selects
+// its wire generation while pendingRenameMu is held.
+//
+// When forceFresh is true (operator commit/rollback push) — or when the active
+// store publication generation or text changed, or ss was not bound at wiring
+// time, or a prior failure/authority refusal/RG0 demotion armed
+// configSyncForceFreshWireGen — it allocates a strictly newer generation via
+// ss.ReserveConfigGen(). That guarantees every policy change (including
+// startup-window promotions before the first reconcile, and A -> B -> A
+// rollbacks where activeGen advances) raises the non-authority's strictly
+// fail-closed stale-config barrier.
+//
+// When forceFresh is false (reconcile on peer-connect, peer-capabilities
+// discovery, or periodic tick) and the active store publication still matches
+// the exact (ss, activeGen, textHash) bound by bindInitialConfigSyncWireGen or
+// a prior push on this SessionSync, it reuses that generation instead of
+// minting spurious higher generations that would cause the non-authority to
+// refuse concurrent cold-prime bulk session installs stamped at the current
+// counter (#18648). expectedHash, when nonzero, must match the sampled text
+// before a generation is consumed.
 func (d *Daemon) activeConfigSnapshotAndReserveForPeer(
 	ss *cluster.SessionSync,
 	expectedHash uint64,
-) (*config.Config, string, []configstore.RenameDescriptor, uint64) {
+	forceFresh bool,
+) (*config.Config, string, []configstore.RenameDescriptor, uint64, uint64) {
 	if d == nil || d.store == nil || ss == nil {
-		return nil, "", nil, 0
+		return nil, "", nil, 0, 0
 	}
 	d.pendingRenameMu.Lock()
 	defer d.pendingRenameMu.Unlock()
 	cfg, configText, activeGen := d.store.ActiveConfigAndText()
 	if cfg == nil || cfg.Chassis.Cluster == nil || !cfg.Chassis.Cluster.ConfigSync ||
-		configText == "" || (expectedHash != 0 && configGenerationHash(configText) != expectedHash) {
-		return nil, "", nil, 0
+		configText == "" {
+		return nil, "", nil, 0, 0
+	}
+	textHash := configGenerationHash(configText)
+	if expectedHash != 0 && textHash != expectedHash {
+		return nil, "", nil, 0, 0
 	}
 	pending := d.pendingRenameApplies[activeGen]
 	ancestry := append([]configstore.RenameDescriptor(nil), pending.descriptors...)
-	return cfg, configText, ancestry, ss.ReserveConfigGen()
+
+	if !forceFresh && !d.configSyncForceFreshWireGen && activeGen != 0 &&
+		d.configSyncActiveWireSS == ss &&
+		d.configSyncActiveStoreGen == activeGen &&
+		d.configSyncActiveTextHash == textHash &&
+		d.configSyncActiveWireGen != 0 &&
+		ss.CurrentConfigGen() == d.configSyncActiveWireGen {
+		return cfg, configText, ancestry, d.configSyncActiveWireGen, activeGen
+	}
+
+	wireGen := ss.ReserveConfigGen()
+	d.configSyncActiveWireSS = ss
+	d.configSyncActiveStoreGen = activeGen
+	d.configSyncActiveTextHash = textHash
+	d.configSyncActiveWireGen = wireGen
+	d.configSyncForceFreshWireGen = false
+	return cfg, configText, ancestry, wireGen, activeGen
 }
 
 // pushConfigToPeerWithAuthorization applies the commit's captured peer token,
@@ -477,11 +542,12 @@ func (d *Daemon) pushConfigToPeerWithAuthorization(
 	var configText string
 	var ancestry []configstore.RenameDescriptor
 	var reservedGen uint64
+	var activeStoreGen uint64
 	if d.configSyncPushForTest != nil {
-		cfg, configText, ancestry = d.activeConfigSnapshotForPeer()
+		cfg, configText, ancestry, activeStoreGen = d.activeConfigSnapshotWithGenForPeer()
 	} else {
-		cfg, configText, ancestry, reservedGen =
-			d.activeConfigSnapshotAndReserveForPeer(ss, 0)
+		cfg, configText, ancestry, reservedGen, activeStoreGen =
+			d.activeConfigSnapshotAndReserveForPeer(ss, 0, true)
 	}
 	if cfg == nil || configText == "" {
 		return nil
@@ -529,7 +595,7 @@ func (d *Daemon) pushConfigToPeerWithAuthorization(
 			d.configSyncPushMu.Unlock()
 			return nil
 		}
-		if d.syncPeerConnected.Load() && !d.markConfigSyncPushedAtEpochGen(configText, epoch, 0) {
+		if d.syncPeerConnected.Load() && !d.markConfigSyncPushedAtEpochGenStore(configText, epoch, 0, activeStoreGen) {
 			d.configSyncPushMu.Unlock()
 			d.reportPeerSnapshotConfigSyncDeferred(configText, epoch, attemptState,
 				"peer connection changed while recording a config push; reconciliation will retry")
@@ -599,7 +665,7 @@ func (d *Daemon) pushConfigToPeerWithAuthorization(
 		}
 		return nil
 	}
-	if d.syncPeerConnected.Load() && !d.markConfigSyncPushedAtEpochGen(configText, epoch, reservedGen) {
+	if d.syncPeerConnected.Load() && !d.markConfigSyncPushedAtEpochGenStore(configText, epoch, reservedGen, activeStoreGen) {
 		d.configSyncPushMu.Unlock()
 		if auth != nil {
 			d.reportPeerSnapshotConfigSyncDeferred(configText, epoch, attemptState,
@@ -656,6 +722,10 @@ func (d *Daemon) nextConfigSyncClaimTokenLocked() uint64 {
 }
 
 func (d *Daemon) markConfigSyncPushedAtEpochGen(configText string, epoch, wireGen uint64) bool {
+	return d.markConfigSyncPushedAtEpochGenStore(configText, epoch, wireGen, 0)
+}
+
+func (d *Daemon) markConfigSyncPushedAtEpochGenStore(configText string, epoch, wireGen, storeGen uint64) bool {
 	gen := configGenerationHash(configText)
 	d.configSyncMu.Lock()
 	defer d.configSyncMu.Unlock()
@@ -670,6 +740,7 @@ func (d *Daemon) markConfigSyncPushedAtEpochGen(configText string, epoch, wireGe
 	d.configSyncHasPushed = true
 	d.configSyncPushedEpoch = epoch
 	d.configSyncPushedGen = gen
+	d.configSyncPushedStoreGen = storeGen
 	d.configSyncPushedClaimToken = claimToken
 	d.configSyncPushedMarkerGen = wireGen
 	return true
@@ -683,6 +754,7 @@ func (d *Daemon) clearConfigSyncPushedAtEpoch(epoch, gen, markerGen, claimToken 
 		d.configSyncHasPushed = false
 		d.configSyncPushedEpoch = 0
 		d.configSyncPushedGen = 0
+		d.configSyncPushedStoreGen = 0
 		d.configSyncPushedClaimToken = 0
 		d.configSyncPushedMarkerGen = 0
 	}
@@ -707,13 +779,40 @@ func (d *Daemon) clearConfigSyncPushedAtEpoch(epoch, gen, markerGen, claimToken 
 // re-arms it again, so a persistent failure retries at that cadence
 // indefinitely rather than converging silently or storming.
 func (d *Daemon) invalidateConfigSyncPushed() {
+	d.invalidateConfigSyncPushedWithFreshGen(true)
+}
+
+// invalidateConfigSyncPushedKeepWireGen clears the #5863 push marker so a
+// peer-capability change or boot-id switch re-pushes the active config, while
+// preserving the #18648 bound wire generation when the active store
+// publication is unchanged.
+func (d *Daemon) invalidateConfigSyncPushedKeepWireGen() {
+	d.invalidateConfigSyncPushedWithFreshGen(false)
+}
+
+func (d *Daemon) invalidateConfigSyncPushedWithFreshGen(forceFreshWireGen bool) {
+	if forceFreshWireGen {
+		d.invalidateConfigSyncWireGen()
+	}
 	d.configSyncMu.Lock()
 	d.configSyncHasPushed = false
 	d.configSyncPushedEpoch = 0
 	d.configSyncPushedGen = 0
+	d.configSyncPushedStoreGen = 0
 	d.configSyncPushedMarkerGen = 0
 	d.configSyncPushedClaimToken = 0
 	d.configSyncMu.Unlock()
+}
+
+// invalidateConfigSyncWireGen forces the next authority config push to
+// allocate a strictly newer wire generation via ReserveConfigGen (#18648).
+// Called on peer NACK (#7328), dual-active authority refusal (#18610), and
+// RG0 demotion so a subsequent re-push or re-promotion always advances past
+// any generation the peer previously applied or NACKed.
+func (d *Daemon) invalidateConfigSyncWireGen() {
+	d.pendingRenameMu.Lock()
+	d.configSyncForceFreshWireGen = true
+	d.pendingRenameMu.Unlock()
 }
 
 // reconcileConfigSyncToPeer is the level-triggered config-sync reconciler
@@ -752,7 +851,7 @@ func (d *Daemon) reconcileConfigSyncToPeer(reason string) {
 		slog.Debug("cluster: config-sync reconcile skip (not RG0 primary)", "reason", reason)
 		return
 	}
-	cfg, configText, ancestry := d.activeConfigSnapshotForPeer()
+	cfg, configText, ancestry, activeStoreGen := d.activeConfigSnapshotWithGenForPeer()
 	if cfg == nil || cfg.Chassis.Cluster == nil || !cfg.Chassis.Cluster.ConfigSync {
 		slog.Debug("cluster: config-sync reconcile skip (config sync disabled)", "reason", reason)
 		return
@@ -798,7 +897,8 @@ func (d *Daemon) reconcileConfigSyncToPeer(reason string) {
 		}
 		return
 	}
-	if d.configSyncHasPushed && d.configSyncPushedEpoch == epoch && d.configSyncPushedGen == gen {
+	if d.configSyncHasPushed && d.configSyncPushedEpoch == epoch && d.configSyncPushedGen == gen &&
+		(d.configSyncPushedStoreGen == 0 || activeStoreGen == 0 || d.configSyncPushedStoreGen == activeStoreGen) {
 		d.configSyncMu.Unlock()
 		slog.Debug("cluster: config-sync reconcile no-op (already pushed for epoch/generation)",
 			"reason", reason, "epoch", epoch, "generation", gen)
@@ -813,6 +913,7 @@ func (d *Daemon) reconcileConfigSyncToPeer(reason string) {
 	d.configSyncHasPushed = true
 	d.configSyncPushedEpoch = epoch
 	d.configSyncPushedGen = gen
+	d.configSyncPushedStoreGen = activeStoreGen
 	d.configSyncPushedClaimToken = claimedToken
 	d.configSyncPushedMarkerGen = 0
 	d.configSyncMu.Unlock()
@@ -821,14 +922,14 @@ func (d *Daemon) reconcileConfigSyncToPeer(reason string) {
 
 	var reservedGen uint64
 	if d.configSyncPushForTest == nil {
-		latestCfg, latestText, latestAncestry, latestReservedGen :=
-			d.activeConfigSnapshotAndReserveForPeer(ss, gen)
+		latestCfg, latestText, latestAncestry, latestReservedGen, latestStoreGen :=
+			d.activeConfigSnapshotAndReserveForPeer(ss, gen, false)
 		if latestCfg == nil {
 			d.clearConfigSyncPushedAtEpoch(epoch, claimedGen, claimedWireGen, claimedToken)
 			return
 		}
-		cfg, configText, ancestry, reservedGen =
-			latestCfg, latestText, latestAncestry, latestReservedGen
+		cfg, configText, ancestry, reservedGen, activeStoreGen =
+			latestCfg, latestText, latestAncestry, latestReservedGen, latestStoreGen
 		if d.configSyncAfterReserveForTest != nil && reservedGen != 0 {
 			d.configSyncAfterReserveForTest(reservedGen)
 		}
@@ -869,6 +970,7 @@ func (d *Daemon) reconcileConfigSyncToPeer(reason string) {
 		d.configSyncPushedMarkerGen == claimedWireGen
 	if stillClaimed && reservedGen != 0 {
 		d.configSyncPushedMarkerGen = reservedGen
+		d.configSyncPushedStoreGen = activeStoreGen
 		claimedWireGen = reservedGen
 	}
 	d.configSyncMu.Unlock()
@@ -1043,14 +1145,15 @@ func (d *Daemon) resendPushedConfig(ss *cluster.SessionSync, debtGen uint64) boo
 	defer d.configSyncPushMu.Unlock()
 
 	d.configSyncMu.Lock()
-	text, wireGen, epoch := d.configSyncPushedDigest, d.configSyncPushedWireGen, d.configSyncPushedEpoch
+	text, wireGen, epoch, pushedStoreGen := d.configSyncPushedDigest, d.configSyncPushedWireGen, d.configSyncPushedEpoch, d.configSyncPushedStoreGen
 	d.configSyncMu.Unlock()
 	if text == "" || wireGen == 0 || wireGen != debtGen ||
 		epoch != d.syncPeerConnEpoch.Load() || !d.syncPeerConnected.Load() {
 		return false
 	}
-	cfg, activeText, ancestry := d.activeConfigSnapshotForPeer()
-	if cfg == nil || activeText != text {
+	cfg, activeText, ancestry, activeStoreGen := d.activeConfigSnapshotWithGenForPeer()
+	if cfg == nil || activeText != text ||
+		(pushedStoreGen != 0 && activeStoreGen != 0 && pushedStoreGen != activeStoreGen) {
 		return false
 	}
 	if d.configResendForTest != nil {
@@ -1141,6 +1244,27 @@ func (d *Daemon) repushAfterAuthorityRefusal() bool {
 	return true
 }
 
+// localConfigDivergedFromPeerApply reports whether the daemon's active store
+// publication has moved away from the store generation converged by the last
+// successful peer config-sync apply (or is not marked applied). Used by
+// SessionSync.configApplyLoop to gate the #18521 duplicate re-ACK fast path so
+// a standby that promoted and committed locally during a partition never skips
+// convergence when the authority reuses the same wire generation (#18648).
+func (d *Daemon) localConfigDivergedFromPeerApply() bool {
+	if d == nil || d.store == nil {
+		return false
+	}
+	if !d.store.ActiveApplied() {
+		return true
+	}
+	lastPeerGen := d.configSyncLastPeerAppliedStoreGen.Load()
+	if lastPeerGen == 0 {
+		return true
+	}
+	curGen, _ := d.store.ActiveSnapshot()
+	return curGen == 0 || curGen != lastPeerGen
+}
+
 // handleConfigSync keeps the legacy callback shape for tests and old peers.
 func (d *Daemon) handleConfigSync(configText string) error {
 	return d.handleConfigSyncWithAncestry(configText, nil)
@@ -1186,7 +1310,12 @@ func (d *Daemon) handleConfigSyncWithAncestry(
 		return err
 	}
 	if d.store != nil {
-		activeText := strings.TrimSpace(d.store.ShowActive())
+		_, activeTextRaw, activeGen := d.store.ActiveConfigAndText()
+		if activeTextRaw == "" {
+			activeTextRaw = d.store.ShowActive()
+			activeGen = 0
+		}
+		activeText := strings.TrimSpace(activeTextRaw)
 		incomingText := strings.TrimSpace(configText)
 		// #4957: the shortcut requires BOTH that the incoming config is the active
 		// tree AND that the active tree actually completed its apply. SyncApply
@@ -1202,6 +1331,9 @@ func (d *Daemon) handleConfigSyncWithAncestry(
 		if activeText == incomingText && d.store.ActiveApplied() {
 			slog.Info("cluster: skipping config sync apply (config already matches active and is applied)",
 				"size", len(configText))
+			if activeGen != 0 {
+				d.configSyncLastPeerAppliedStoreGen.Store(activeGen)
+			}
 			// A daemon restart can have applied this config before sessionSync
 			// existed; restore its ownership snapshot even though policy apply
 			// itself is already converged.
@@ -1223,11 +1355,15 @@ func (d *Daemon) handleConfigSyncWithAncestry(
 		// nothing and mutates neither tree.
 		// Avoid speculative parsing when SyncApply's size gate will reject it.
 		if d.store.ActiveApplied() && len(configText) <= configstore.MaxConfigSize {
+			preGen, _ := d.store.ActiveSnapshot()
 			if activeTree := d.store.ActiveTree(); activeTree != nil {
 				if incomingTree, errs := config.NewParser(configText).Parse(); len(errs) == 0 && incomingTree != nil {
 					if config.ConfigTreesEquivalentForSync(activeTree, incomingTree) {
 						slog.Info("cluster: skipping config sync apply (config equivalent to applied active; credential verifiers match)",
 							"size", len(configText))
+						if afterGen, _ := d.store.ActiveSnapshot(); preGen != 0 && afterGen == preGen {
+							d.configSyncLastPeerAppliedStoreGen.Store(preGen)
+						}
 						// The credential-equivalent fast path also skips apply,
 						// so it must repair the same session ownership snapshot.
 						d.installActiveSessionSyncZoneOwnership(d.getSessionSync())
@@ -1253,8 +1389,9 @@ func (d *Daemon) handleConfigSyncWithAncestry(
 	// preserveNodeLocalChassis for the contract.
 	// The context above carries default-deny provenance for both convergence
 	// shortcuts and the eventual promotion recheck.
-	if _, err := d.syncAndApplyWithAncestry(applyCtx, configText,
-		preserveNodeLocalChassis(d.activeTreeForNodeLocal()), ancestry); err != nil {
+	appliedCfg, err := d.syncAndApplyWithAncestry(applyCtx, configText,
+		preserveNodeLocalChassis(d.activeTreeForNodeLocal()), ancestry)
+	if err != nil {
 		var pending *cluster.ConfigApplyPendingError
 		if errors.As(err, &pending) {
 			slog.Info("cluster: config sync apply pending publication", "err", err)
@@ -1263,6 +1400,11 @@ func (d *Daemon) handleConfigSyncWithAncestry(
 		}
 		slog.Error("cluster: config sync apply failed", "err", err)
 		return err
+	}
+	if d.store != nil && appliedCfg != nil {
+		if curGen, curCfg := d.store.ActiveSnapshot(); curGen != 0 && curCfg == appliedCfg {
+			d.configSyncLastPeerAppliedStoreGen.Store(curGen)
+		}
 	}
 	// #4957/#6296: on full success syncAndApply itself stamps the applied marker
 	// — from a digest captured for the config it applied, while still holding

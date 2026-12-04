@@ -272,6 +272,18 @@ func (s *SessionSync) ReserveConfigGen() uint64 {
 	return s.nextConfigGen()
 }
 
+// CurrentConfigGen returns the sender's current config generation counter
+// without advancing it (#18648). The RG0 authority stamps outbound sessions
+// with this value (stampConfigEpoch); reusing it for unchanged reconnect and
+// capability-discovery pushes keeps config-push generations aligned with
+// concurrent cold-prime bulk session stamps.
+func (s *SessionSync) CurrentConfigGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.configGenCounter.Load()
+}
+
 // nextConfigGen draws the next strictly-monotonic config generation stamped
 // on an outgoing config-sync message (#3931). The counter is seeded from
 // CLOCK_MONOTONIC nanos at construction so it never regresses below a value
@@ -518,7 +530,24 @@ func (s *SessionSync) recordLastSentConfigGen(gen uint64) {
 	s.configApplyDebtMu.Lock()
 	// A superseded debt (supersedeSentConfigDebtByPeer) is older than any
 	// send that follows it, whatever its generation.
-	if gen <= s.lastSentConfigDebt16756.generation && !s.lastSentConfigDebt16756.supersededByPeer {
+	if gen < s.lastSentConfigDebt16756.generation && !s.lastSentConfigDebt16756.supersededByPeer {
+		s.configApplyDebtMu.Unlock()
+		return
+	}
+	if gen == s.lastSentConfigDebt16756.generation && !s.lastSentConfigDebt16756.supersededByPeer {
+		// #18648: an unchanged-config push after peer capability discovery
+		// reuses the same generation. Refresh previously unknown (or
+		// legacy->ACK-capable) capability metadata on that debt without
+		// resetting a non-zero sentMono, so overdue-ACK detection (#18521) is
+		// not postponed by same-incarnation re-sends. If sentMono was zero
+		// (unset), arm it now.
+		if capabilityKnown && (!s.lastSentConfigDebt16756.capabilityKnown || (ackCapable && !s.lastSentConfigDebt16756.ackCapable)) {
+			s.lastSentConfigDebt16756.capabilityKnown = true
+			s.lastSentConfigDebt16756.ackCapable = ackCapable
+		}
+		if s.lastSentConfigDebt16756.sentMono == 0 {
+			s.lastSentConfigDebt16756.sentMono = s.nowMono()
+		}
 		s.configApplyDebtMu.Unlock()
 		return
 	}
@@ -839,25 +868,38 @@ func (s *SessionSync) configApplyLoop(ctx context.Context) {
 				continue
 			}
 			if !s.shouldApplyConfigGen(item.gen) {
-				s.stats.ConfigsStaleIgnored.Add(1)
 				if item.gen != 0 && item.gen == s.lastAppliedConfigGen.Load() {
-					// #18521: an exact duplicate of the applied generation is
-					// the authority re-sending a config whose ACK it never
-					// credited. Re-ACK it; nothing is applied again and no
-					// config epoch moves.
-					slog.Info("cluster sync: re-acknowledging an already-applied config generation",
-						"gen", item.gen, "size", len(item.text))
-					// #18521 review round 3: NOT superseding this node's own
-					// send debt here. Only the apply branch is reached through
-					// the daemon's RG0-authority refusal, and a duplicate says
-					// nothing about this node's CURRENT config, which its own
-					// commit may have replaced since it applied this one.
-					go s.sendConfigApplyAck(item.conn, item.gen)
+					// #18648: only take the #18521 duplicate re-ACK fast path
+					// when this node is NOT the RG0 config authority AND its
+					// local active config has not diverged outside peer config
+					// sync since lastAppliedConfigGen was applied. Otherwise
+					// fall through to the normal apply path so a dual-active
+					// RG0 authority rejects with ErrConfigSyncRejectedAuthority
+					// (#18610) and a split-brain local commit converges back to
+					// the authority's config (#9530) before ACKing.
+					diverged := s.LocalConfigDivergedFromPeerApply != nil && s.LocalConfigDivergedFromPeerApply()
+					if !s.localConfigAuthority() && !diverged {
+						s.stats.ConfigsStaleIgnored.Add(1)
+						// #18521: an exact duplicate of the applied generation is
+						// the authority re-sending a config whose ACK it never
+						// credited. Re-ACK it; nothing is applied again and no
+						// config epoch moves.
+						slog.Info("cluster sync: re-acknowledging an already-applied config generation",
+							"gen", item.gen, "size", len(item.text))
+						// #18521 review round 3: NOT superseding this node's own
+						// send debt here. Only the apply branch is reached through
+						// the daemon's RG0-authority refusal, and a duplicate says
+						// nothing about this node's CURRENT config, which its own
+						// commit may have replaced since it applied this one.
+						go s.sendConfigApplyAck(item.conn, item.gen)
+						continue
+					}
+				} else {
+					s.stats.ConfigsStaleIgnored.Add(1)
+					slog.Warn("cluster sync: dropping out-of-order config sync (stale generation) — standby retains newer config",
+						"incoming_gen", item.gen, "last_applied_gen", s.lastAppliedConfigGen.Load(), "size", len(item.text))
 					continue
 				}
-				slog.Warn("cluster sync: dropping out-of-order config sync (stale generation) — standby retains newer config",
-					"incoming_gen", item.gen, "last_applied_gen", s.lastAppliedConfigGen.Load(), "size", len(item.text))
-				continue
 			}
 			if s.OnConfigReceivedWithProvenance == nil &&
 				s.OnConfigReceivedWithAncestry == nil && s.OnConfigReceived == nil {

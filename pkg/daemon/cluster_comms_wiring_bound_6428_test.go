@@ -62,6 +62,9 @@ func TestWireSessionSyncConfigCallbacksInstallsHandles_6428(t *testing.T) {
 	if ss.OnConfigApplyHealth == nil {
 		t.Error("wireSessionSyncConfigCallbacks did not install ss.OnConfigApplyHealth")
 	}
+	if ss.LocalConfigDivergedFromPeerApply == nil {
+		t.Error("wireSessionSyncConfigCallbacks did not install ss.LocalConfigDivergedFromPeerApply")
+	}
 }
 
 func TestWireSessionSyncPeerCallbacksInstallsHandles_6428(t *testing.T) {

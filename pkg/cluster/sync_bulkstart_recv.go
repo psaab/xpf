@@ -113,6 +113,7 @@ func (s *SessionSync) handleBulkStart(conn net.Conn, payload []byte) bool {
 	s.bulkRecvV6 = make(map[dataplane.SessionKeyV6]struct{})
 	s.bulkInstallFailedV4 = make(map[dataplane.SessionKey]struct{})
 	s.bulkInstallFailedV6 = make(map[dataplane.SessionKeyV6]struct{})
+	s.bulkStaleConfigRefused = 0
 	s.bulkZoneSnapshot = zoneSnap
 	inventoryStarted := s.inventoryActive
 	inventoryGeneration := s.inventoryActiveGeneration

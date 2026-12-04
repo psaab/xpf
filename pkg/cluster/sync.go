@@ -977,6 +977,10 @@ func (s TransferReadinessSnapshot) Reason() string {
 //	[applyMu -> recvGenMu] every install/delete apply holds applyMu from
 //	  the guard through the dataplane write; nothing takes applyMu while
 //	  holding recvGenMu, bulkMu or configGenMu.
+//	[applyMu -> bulkMu] install paths record bulk install failures
+//	  (noteBulkInstallOutcome*) and stale-config refusals
+//	  (noteBulkStaleConfigRefusal) under bulkMu while holding applyMu;
+//	  bulkMu never acquires applyMu.
 //	[dhcpApplyMu -> recvSeqMu] each DHCP arm advances its full-set guard
 //	  and stores the held set (peerSnaps.peerDHCPLeasesMu, taken inside
 //	  the commit) under dhcpApplyMu; recvSeqMu is never held across the
@@ -1217,6 +1221,15 @@ type SessionSync struct {
 	// the standby eligible for the primary's re-push instead of silently
 	// stranded on the prior config (M-2/#4151).
 	OnConfigReceived func(configText string) error
+	// LocalConfigDivergedFromPeerApply optionally reports whether this node's
+	// active configuration has moved away from the last peer-applied store
+	// publication (for example, a split-brain local commit after promotion and
+	// subsequent demotion) or is not yet marked applied (#18648). When true,
+	// configApplyLoop bypasses the #18521 duplicate re-ACK fast path on
+	// item.gen == lastAppliedConfigGen so the reused authoritative generation
+	// runs OnConfigReceived and converges before ACKing. Nil defaults to false
+	// (standalone unit tests).
+	LocalConfigDivergedFromPeerApply func() bool
 	// OnConfigApplyHealth reports the config-sync APPLY health edge (#6387).
 	// failing=true fires (once per streak) when a received config generation
 	// has stayed un-applied — apply hard-failing, high-water pinned per
@@ -1837,19 +1850,26 @@ type SessionSync struct {
 	// the active authoritative bulk. They are separate from the received-key
 	// set because a failed transport write must not make that snapshot complete;
 	// semantic helper refusals deliberately do not enter these sets.
-	bulkInstallFailedV4   map[dataplane.SessionKey]struct{}
-	bulkInstallFailedV6   map[dataplane.SessionKeyV6]struct{}
-	bulkZoneSnapshot      *zoneOwnershipSnapshot
-	barrierSeq            atomic.Uint64
-	barrierAckSeq         atomic.Uint64
-	barrierWaitMu         sync.Mutex
-	barrierWaiters        map[uint64]*barrierWaiter
-	fence                 barrierFence // #9508 (sync_barrier_fence_9508.go)
-	failoverWaitMu        sync.Mutex
-	failoverWaiters       failoverWaiterRegistry
-	failoverSeq           atomic.Uint64
-	sessionMirrorWarnedV4 atomic.Bool
-	sessionMirrorWarnedV6 atomic.Bool
+	bulkInstallFailedV4 map[dataplane.SessionKey]struct{}
+	bulkInstallFailedV6 map[dataplane.SessionKeyV6]struct{}
+	// bulkStaleConfigRefused counts sessions refused (or rolled back) by the
+	// config-epoch guard during the active authoritative receive bulk (#18648).
+	// Guarded by bulkMu. A nonzero count causes handleBulkEnd to close the
+	// ended window as bulkIncomplete, withhold BulkAck/failover release, and
+	// schedule a bounded BulkRequest so sessions valid under a newly applied
+	// config are not permanently omitted.
+	bulkStaleConfigRefused uint64
+	bulkZoneSnapshot       *zoneOwnershipSnapshot
+	barrierSeq             atomic.Uint64
+	barrierAckSeq          atomic.Uint64
+	barrierWaitMu          sync.Mutex
+	barrierWaiters         map[uint64]*barrierWaiter
+	fence                  barrierFence // #9508 (sync_barrier_fence_9508.go)
+	failoverWaitMu         sync.Mutex
+	failoverWaiters        failoverWaiterRegistry
+	failoverSeq            atomic.Uint64
+	sessionMirrorWarnedV4  atomic.Bool
+	sessionMirrorWarnedV6  atomic.Bool
 
 	// coldPrimeOwedSince (#18752) is when the current cold-prime debt was
 	// first armed (UnixNano; 0 = none owed), and lastBulkFailure the most

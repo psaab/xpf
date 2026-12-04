@@ -123,6 +123,7 @@ func (s *SessionSync) handleBulkEnd(conn net.Conn, payload []byte) bool {
 		bulkDuration = s.bulkRecvNow().Sub(s.bulkRecvStartedAt)
 	}
 	failedV4, failedV6 := len(s.bulkInstallFailedV4), len(s.bulkInstallFailedV6)
+	staleConfigRefused := s.bulkStaleConfigRefused
 	// #16039: an invalid window (accumulator overflow) or a window held
 	// open past its deadline is aborted here, never reconciled. The
 	// window closes, but bulkIncomplete keeps the readiness debt until
@@ -135,10 +136,19 @@ func (s *SessionSync) handleBulkEnd(conn net.Conn, payload []byte) bool {
 		invalid = true
 		s.stats.BulkRecvAborted.Add(1)
 	}
-	abortedInventory := (invalid || late) && s.inventoryActive
+	// #18648: when a bulk suffered genuine stale-config-epoch refusals (and is
+	// neither invalid/late nor holding transient helper failures), close the
+	// ended window with bulkIncomplete=true using the #16039 pattern so
+	// post-BulkEnd incrementals cannot pollute bulkRecvV4/V6 or
+	// BulkSyncSessions, inventory callers are notified, and readiness remains
+	// blocked until a clean replacement bulk reconciles. Keep bulkRecvEpoch
+	// and bulkRecvSerial intact for stale BulkStart and scheduleBulkRerequest.
+	staleRefusedWithhold := !(invalid || late) && failedV4+failedV6 == 0 && staleConfigRefused > 0
+	closeIncomplete := invalid || late || staleRefusedWithhold
+	abortedInventory := closeIncomplete && s.inventoryActive
 	abortedInventoryGeneration := s.inventoryActiveGeneration
 	abortedInventoryToken := s.inventoryActiveRequestToken
-	if invalid || late {
+	if closeIncomplete {
 		s.bulkInProgress = false
 		s.bulkIncomplete = true
 		s.inventoryActive = false
@@ -148,6 +158,7 @@ func (s *SessionSync) handleBulkEnd(conn net.Conn, payload []byte) bool {
 		s.bulkRecvV6 = nil
 		s.bulkInstallFailedV4 = nil
 		s.bulkInstallFailedV6 = nil
+		s.bulkStaleConfigRefused = 0
 		s.bulkZoneSnapshot = nil
 		s.bulkRecvStartedAt = time.Time{}
 		s.bulkRecvInvalid = false
@@ -176,6 +187,12 @@ func (s *SessionSync) handleBulkEnd(conn net.Conn, payload []byte) bool {
 		slog.Warn("cluster sync: bulk contains transient helper install failures; withholding BulkAck and failover release",
 			"epoch", epoch, "failed_v4", failedV4, "failed_v6", failedV6)
 		s.scheduleBulkRerequest("transient helper install failures", bulkSerial, bulkRerequestTransientFloor, bulkDuration)
+		return false
+	}
+	if staleConfigRefused > 0 {
+		slog.Warn("cluster sync: bulk had stale-config-epoch session refusals; withholding BulkAck and failover release (#18648)",
+			"epoch", epoch, "stale_config_refused", staleConfigRefused)
+		s.scheduleBulkRerequest("stale-config-epoch session refusals", bulkSerial, bulkRerequestBackoff, bulkDuration)
 		return false
 	}
 	reconciled, inventoryGen, inventoryRequestToken, inventoryRequested := s.reconcileStaleSessions(bulkSerial)

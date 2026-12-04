@@ -5915,6 +5915,43 @@ it.
   older-epoch install racing the window is refused against the applying
   generation instead of admitted. The reverse active/active path uses the
   authority's local generation and source tag as described above.
+  **Authority-side generation reuse on unchanged pushes and bulk stale-config
+  heal (#18648):** the non-authority refusal barrier remains strictly
+  fail-closed at `max(applyingConfigGen, lastAppliedConfigGen)` — receiver-side
+  text equality cannot prove policy continuity across an authority
+  `A -> B (missed on standby) -> A` rollback. Instead, the root cause is fixed
+  on the RG0 authority: `Daemon.bindInitialConfigSyncWireGen` binds the initial
+  `(SessionSync, store activeGen, configText hash)` to
+  `SessionSync.CurrentConfigGen()` at wiring time (before `SessionSync.Start()`
+  can stamp any outbound session), and `activeConfigSnapshotAndReserveForPeer`
+  reuses that exact generation across unchanged `OnPeerConnected` and
+  `OnPeerCapabilitiesChanged` pushes (`invalidateConfigSyncPushedKeepWireGen`),
+  with no blind first-use fallback if `activeGen` advances before the first
+  reconcile (e.g. startup-window commit or DNS refresh). `resendPushedConfig`
+  likewise requires `configSyncPushedStoreGen == activeStoreGen` so an overdue
+  ACK across an `A -> B (unpushed) -> A` rollback falls through to allocate a
+  strictly newer generation. `recordLastSentConfigGen` refreshes
+  previously-unknown capability metadata on same-generation re-sends without
+  postponing a live `sentMono`, while `notePeerBootIncarnation` re-arms
+  `sentMono = nowMono()` alongside clearing `peerAppliedConfigGen` on peer
+  reboot so the rebooted peer starts a fresh `#18521` overdue-ACK timer even
+  when no further `recordLastSentConfigGen` follows `BulkStart`. On the receiver, `#18521`'s
+  duplicate re-ACK fast path (`item.gen == lastAppliedConfigGen`) is gated on
+  `!localConfigAuthority() && !LocalConfigDivergedFromPeerApply()` so a
+  dual-active RG0 primary rejects/NACKs and a split-brain local commit
+  converges back before ACKing. Any store publication change (commit, rollback
+  including `A -> B -> A`, `SyncApply`, DNS refresh), explicit operator push,
+  peer NACK (`#7328`), dual-active authority refusal (`#18610`), or RG0
+  demotion still allocates a strictly newer `ReserveConfigGen()`. When
+  `configEpochStale` legitimately refuses or rolls back (`#6368`) a session
+  during an active authoritative receive bulk (`bulkStaleConfigRefused` under
+  `bulkMu`), `handleBulkEnd` closes the ended bulk window as `bulkIncomplete`
+  (clearing `bulkInProgress`, freeing `bulkRecvV4/V6`, notifying
+  `OnSessionInventoryBulkAborted`, and leaving `bulkRecvEpoch`/`bulkRecvSerial`
+  intact), withholds `BulkAck`/failover release without reconciling, and
+  schedules a bounded `BulkRequest` (`scheduleBulkRerequest`) so the peer
+  re-sends a clean snapshot stamped at its current config epoch. Zero wire
+  changes; rolling-upgrade safe.
 - **Receiver-side per-hit policy re-judgment (#8356, closes the #7323 residual):**
   distinct from both guards above, a synced session import lands UNVALIDATED
   (`policy_revalidated_gen: 0`, `userspace-dp/src/session/install.rs:551`).

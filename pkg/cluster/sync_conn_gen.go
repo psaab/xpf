@@ -1778,12 +1778,24 @@ func (s *SessionSync) rollBackStaleConfigInstallV6(key dataplane.SessionKeyV6, e
 		func() error { return s.sessions.DeleteWithCompanionsV6(key, dataplane.DeleteReasonClusterStale, false) })
 }
 
+// noteBulkStaleConfigRefusal records that an install was refused (or rolled
+// back) by the config-epoch guard during the active authoritative receive bulk
+// (#18648). Caller holds applyMu (lock order: applyMu -> bulkMu).
+func (s *SessionSync) noteBulkStaleConfigRefusal() {
+	s.bulkMu.Lock()
+	if s.bulkInProgress {
+		s.bulkStaleConfigRefused++
+	}
+	s.bulkMu.Unlock()
+}
+
 // rollBackStaleConfigInstall is the shared rollback behind the V4/V6
 // wrappers (#16173): the store delete itself stays a family call passed
 // by the wrapper (SessionKey vs SessionKeyV6 stores are genuinely
 // different); only the counting and warning decision are shared.
 func rollBackStaleConfigInstall(s *SessionSync, epoch uint64, af string, threshold uint64, thresholdKind, branch string, rg0Authority bool, del func() error) (staleConfigRefusalWarnRecord, bool, error) {
 	refusals := s.stats.SessionsStaleConfigIgnored.Add(1)
+	s.noteBulkStaleConfigRefusal()
 	warning, emit := s.prepareStaleConfigRefusalWarning(epoch, threshold, thresholdKind, branch, rg0Authority, refusals)
 	if err := del(); err != nil {
 		return warning, emit, err
@@ -1831,6 +1843,7 @@ func (s *SessionSync) installClusterSyncedV4(key dataplane.SessionKey, val datap
 	}
 	if stale, threshold, thresholdKind, branch, authority := s.configEpochStaleDetails(val.ConfigEpoch); stale {
 		refusals := s.stats.SessionsStaleConfigIgnored.Add(1)
+		s.noteBulkStaleConfigRefusal()
 		pendingWarning, emitWarning = s.prepareStaleConfigRefusalWarning(val.ConfigEpoch, threshold, thresholdKind, branch, authority, refusals)
 		slog.Debug("cluster sync: ignored stale-config-epoch v4 install (peer moved to a newer config that may deny this session)",
 			"session_config_epoch", val.ConfigEpoch, "applied_config_gen", s.lastAppliedConfigGen.Load())
@@ -1923,6 +1936,7 @@ func (s *SessionSync) installClusterSyncedV6(key dataplane.SessionKeyV6, val dat
 	}
 	if stale, threshold, thresholdKind, branch, authority := s.configEpochStaleDetails(val.ConfigEpoch); stale {
 		refusals := s.stats.SessionsStaleConfigIgnored.Add(1)
+		s.noteBulkStaleConfigRefusal()
 		pendingWarning, emitWarning = s.prepareStaleConfigRefusalWarning(val.ConfigEpoch, threshold, thresholdKind, branch, authority, refusals)
 		slog.Debug("cluster sync: ignored stale-config-epoch v6 install (peer moved to a newer config that may deny this session)",
 			"session_config_epoch", val.ConfigEpoch, "applied_config_gen", s.lastAppliedConfigGen.Load())

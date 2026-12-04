@@ -1687,6 +1687,7 @@ func (s *SessionSync) handleDisconnect(conn net.Conn) {
 		s.bulkIncomplete = false
 		s.bulkInstallFailedV4 = nil
 		s.bulkInstallFailedV6 = nil
+		s.bulkStaleConfigRefused = 0
 		s.bulkZoneSnapshot = nil
 		s.inventoryPending = false
 		s.inventoryPendingGeneration = 0

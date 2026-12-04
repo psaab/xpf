@@ -967,6 +967,10 @@ type Daemon struct {
 	configSyncHasPushed     bool
 	configSyncPushedEpoch   uint64
 	configSyncPushedGen     uint64
+	// configSyncPushedStoreGen records the configstore activeGen corresponding
+	// to configSyncPushedGen so an A -> B (unpushed) -> A rollback does not
+	// falsely match the pre-B text-hash marker (#18648). Guarded by configSyncMu.
+	configSyncPushedStoreGen uint64
 	// configSyncPushedClaimToken uniquely identifies the current marker owner
 	// even when an invalidated claim's epoch/hash/wire generation repeat.
 	configSyncPushedClaimToken uint64
@@ -988,6 +992,25 @@ type Daemon struct {
 	configSyncPushedDigest  string
 	configSyncPushedWireGen uint64
 	configSyncAppliedGen    uint64
+	// #18648: authority wire-generation binding for the currently published
+	// active config on the current SessionSync instance. Guarded by
+	// pendingRenameMu (acquired before store reads / configSyncMu). Reusing
+	// this generation for unchanged reconnect/capability pushes keeps
+	// configGenCounter aligned with concurrent cold-prime bulk session stamps
+	// while keeping the non-authority stale-config barrier strictly fail-closed.
+	// Any store publication change (commit, rollback including A->B->A,
+	// SyncApply, DNS refresh), explicit operator push, peer NACK, dual-active
+	// authority refusal, or RG0 demotion forces a fresh ReserveConfigGen().
+	configSyncActiveWireSS      *cluster.SessionSync
+	configSyncActiveStoreGen    uint64
+	configSyncActiveTextHash    uint64
+	configSyncActiveWireGen     uint64
+	configSyncForceFreshWireGen bool
+	// configSyncLastPeerAppliedStoreGen records the configstore activeGen
+	// converged by the last successful peer config-sync apply (#18648). Used by
+	// LocalConfigDivergedFromPeerApply to detect local split-brain commits
+	// between reused-generation pushes without taking a lock.
+	configSyncLastPeerAppliedStoreGen atomic.Uint64
 	// A peer snapshot-protocol deferral remains an alarm until a compatible
 	// generation is successfully shared. These fields share configSyncMu with
 	// the reconciliation marker.

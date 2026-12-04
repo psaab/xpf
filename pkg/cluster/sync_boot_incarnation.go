@@ -245,6 +245,17 @@ func (s *SessionSync) notePeerBootIncarnation(inc bootIncarnation) (switched boo
 			}
 			s.peerAppliedConfigGen.Store(0)
 			s.peerAppliedConfigBoot = bootIncarnation{}
+			// #18648: re-arm the standing send debt's overdue-ACK timestamp at
+			// the reboot edge so Boot 2 does not inherit Boot 1's old age
+			// (avoiding an immediate spurious overdue warn) AND still trips
+			// PeerConfigAckOverdue after the bound even if no further
+			// recordLastSentConfigGen runs after BulkStart(newBoot).
+			// Lock order: mu -> configApplyDebtMu.
+			s.configApplyDebtMu.Lock()
+			if s.lastSentConfigDebt16756.generation != 0 && !s.lastSentConfigDebt16756.supersededByPeer {
+				s.lastSentConfigDebt16756.sentMono = s.nowMono()
+			}
+			s.configApplyDebtMu.Unlock()
 		}
 	}
 	s.peerBootIncarnation = inc

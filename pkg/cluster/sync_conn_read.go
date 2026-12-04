@@ -693,6 +693,7 @@ func (s *SessionSync) expireBulkWindowIfStale() {
 	s.bulkRecvV6 = nil
 	s.bulkInstallFailedV4 = nil
 	s.bulkInstallFailedV6 = nil
+	s.bulkStaleConfigRefused = 0
 	s.bulkZoneSnapshot = nil
 	s.bulkRecvStartedAt = time.Time{}
 	s.bulkRecvInvalid = false

@@ -1319,6 +1319,10 @@ func (d *Daemon) applyRG0OwnershipTransition(newState cluster.NodeState, demotio
 		}
 
 	case cluster.StateSecondary, cluster.StateSecondaryHold:
+		// #18648: leaving RG0 primary forces any future re-promotion on this
+		// SessionSync to allocate a strictly newer wire generation so a
+		// newly-demoted peer cannot treat the push as a duplicate re-ACK.
+		d.invalidateConfigSyncWireGen()
 		rg0Epoch := d.bumpIPsecRGOwnershipEpoch(0)
 		primaryInThisIncarnation := d.rg0WasPrimary.Swap(false)
 		genuineDemotion := demotionProven || primaryInThisIncarnation
