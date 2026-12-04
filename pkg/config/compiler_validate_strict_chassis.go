@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -821,24 +820,23 @@ func validateChassisClusterStrict(cfg *Config, lenient bool) error {
 	return nil
 }
 
-// ipMonitorTargetUnitAddresses resolves a Junos unit ref ("reth0.0",
-// "ge-0/0/0.1") to the configured addresses of that unit, mirroring the
-// cluster monitor's resolveProbeInterface split (last dot, numeric
-// suffix; a non-numeric suffix means unit 0). The second result is
-// false when the interface or unit is not declared, in which case the
-// #16425 family gate abstains — existence of the binding target is
-// other gates' concern, and a unit declared with no `family inet`
-// address (ok with an empty/IPv6-only list) is exactly the inert-sensor
-// shape this gate rejects.
+// ipMonitorTargetUnitAddresses resolves a Junos or Linux-spelled interface/unit
+// ref ("reth0.0", "ge-0/0/0.1", or a declared dotted name like "ge-0/0/0.10")
+// to the configured addresses of that unit, sharing ResolveUnitRefByLinuxName
+// with the cluster monitor's resolveProbeInterface (#19010) so commit-time
+// family validation and runtime probing cannot diverge. The second result is
+// false when the ref is malformed or the interface/unit is not declared, in
+// which case the #16425 family gate abstains — existence of the binding target
+// is other gates' concern, and a unit declared with no `family inet` address
+// (ok with an empty/IPv6-only list) is exactly the inert-sensor shape this
+// gate rejects.
 func ipMonitorTargetUnitAddresses(cfg *Config, ref string) ([]string, bool) {
 	if cfg == nil {
 		return nil, false
 	}
-	base, unit := ref, 0
-	if i := strings.LastIndex(ref, "."); i >= 0 {
-		if n, err := strconv.Atoi(ref[i+1:]); err == nil {
-			base, unit = ref[:i], n
-		}
+	base, unit, validUnit := cfg.ResolveUnitRefByLinuxName(ref)
+	if !validUnit {
+		return nil, false
 	}
 	ifc := cfg.Interfaces.Interfaces[base]
 	if ifc == nil {

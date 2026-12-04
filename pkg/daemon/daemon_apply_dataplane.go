@@ -1000,11 +1000,17 @@ func (d *Daemon) finishRethMemberLinkTailWithConfig(cfg *config.Config, linuxNam
 				continue
 			}
 			subName := l.Attrs().Name
+			// #19010: a child link that matches a separately declared dotted
+			// interface in cfg is NOT a RETH VLAN sub-interface — skip it
+			// before mutating addr_gen_mode, DAD state, MAC, or link-locals.
+			if rethSubIfaceIsDeclared(cfg, subName) {
+				continue
+			}
 			// Suppress auto link-local on VLAN sub-interfaces too.
 			setVLANSubAddrGenMode(subName)
 			clearDadFailed(subName)
 			if !bytes.Equal(l.Attrs().HardwareAddr, mac) {
-				if err := netlink.LinkSetHardwareAddr(l, mac); err != nil {
+				if err := rethChildSetHardwareAddrFn(l, mac); err != nil {
 					slog.Warn("failed to propagate MAC to VLAN sub-interface",
 						"iface", subName, "err", err)
 				} else {
@@ -1588,6 +1594,7 @@ func (d *Daemon) recordDataplaneWorkerArmDebt() {
 // existing test in this area names an absent interface, which is exactly why
 // this path stayed unbound long enough for the discarded error to survive.
 var (
-	rethParentLinkByName = netlink.LinkByName
-	rethLinkLister       = netlink.LinkList
+	rethParentLinkByName       = netlink.LinkByName
+	rethLinkLister             = netlink.LinkList
+	rethChildSetHardwareAddrFn = netlink.LinkSetHardwareAddr
 )

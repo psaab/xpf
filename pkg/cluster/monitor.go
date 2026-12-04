@@ -1016,23 +1016,17 @@ func resolveProbeInterface(cfg *config.Config, iface string) (device string, add
 	return dev, unitAddrs
 }
 
-// splitUnitRef resolves a Junos interface/unit ref with exact-declared-first
-// precedence via config.SplitInterfaceUnitRef (#8994, #9821, #19010). An exact
-// declared interface (including a dotted name) stays bare with unit 0 instead
-// of being last-dot split into an unrelated base.unit; a unit ref on a
-// declared dotted base splits at the longest declared dot-prefix; a malformed
-// non-numeric or negative unit suffix returns validUnit=false so it cannot
-// silently collapse onto unit 0 of the base interface.
+// splitUnitRef resolves a Junos or Linux-spelled interface/unit ref with
+// exact-declared-first precedence via config.Config.ResolveUnitRefByLinuxName
+// (#8994, #9821, #19010), shared with pkg/config's ipMonitorTargetUnitAddresses.
+// An exact declared interface (including a dotted name or slash/dash alias)
+// stays bare with unit 0 instead of being last-dot split into an unrelated
+// base.unit; a unit ref on a declared dotted base splits at the longest
+// declared dot-prefix; leading-dot, trailing-dot, non-numeric, or negative
+// unit suffixes return validUnit=false so they cannot collapse onto base
+// unit 0 or an empty device name.
 func splitUnitRef(cfg *config.Config, ref string) (base string, unit int, validUnit bool) {
-	split := cfg.SplitInterfaceUnitRef(ref)
-	if !split.HasUnit {
-		return split.Base, 0, true
-	}
-	n, err := strconv.Atoi(split.UnitTok)
-	if err != nil || n < 0 {
-		return ref, 0, false
-	}
-	return split.Base, n, true
+	return cfg.ResolveUnitRefByLinuxName(ref)
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

@@ -11,13 +11,14 @@ import (
 // every probe interface ref. A declared dotted interface name (e.g.
 // "ge-0/0/0.10", "eth0.100", or "reth0.10") was misread as base.unit, losing
 // its configured unit-0 addresses or binding the wrong base interface's unit
-// and VLAN device. Routing through config.SplitInterfaceUnitRef aligns probe
-// resolution with ResolveKernelIfName's exact-declared-first precedence
-// (#8994/#9821/#18623).
+// and VLAN device. Routing through config.Config.ResolveUnitRefByLinuxName
+// aligns probe resolution with ResolveKernelIfName's exact-declared-first
+// precedence (#8994/#9821/#18623), including slash/dash cross-spellings
+// (#8829) and empty-base/negative-suffix rejection.
 //
 // Fail-on-revert: restoring the raw strings.LastIndex(ref, ".") splitter in
-// splitUnitRef fails the declared-dotted cases below (device and/or source
-// addresses resolve to base.unit instead of the declared dotted interface).
+// splitUnitRef (or dropping LookupInterfaceByLinuxName / empty-base rejection)
+// fails the declared-dotted, cross-spelling, and leading-dot cases below.
 func TestResolveProbeInterfaceDeclaredDottedPrecedence19010(t *testing.T) {
 	cfg := &config.Config{
 		Interfaces: config.InterfacesConfig{
@@ -41,9 +42,18 @@ func TestResolveProbeInterfaceDeclaredDottedPrecedence19010(t *testing.T) {
 					},
 				},
 				"ge-0/0/0.10": {
-					Name: "ge-0/0/0.10",
+					Name:        "ge-0/0/0.10",
+					VlanTagging: true,
 					Units: map[int]*config.InterfaceUnit{
-						0: {Number: 0, Addresses: []string{"10.10.0.2/24"}},
+						0:  {Number: 0, Addresses: []string{"10.10.0.2/24"}},
+						20: {Number: 20, VlanID: 220, Addresses: []string{"10.10.20.2/24"}},
+					},
+				},
+				// Dash-spelled declared dotted interface for slash-vs-dash symmetry.
+				"ge-0-0-2.10": {
+					Name: "ge-0-0-2.10",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0, Addresses: []string{"10.12.0.2/24"}},
 					},
 				},
 				// Declared dotted base with both unit 0 and a tagged logical unit 20.
@@ -108,6 +118,34 @@ func TestResolveProbeInterfaceDeclaredDottedPrecedence19010(t *testing.T) {
 			wantAddrs: []string{"10.10.0.2/24"},
 		},
 		{
+			name:      "slash/dash cross-spelling: ge-0-0-0.10 matches declared ge-0/0/0.10",
+			cfg:       cfg,
+			ref:       "ge-0-0-0.10",
+			wantDev:   "ge-0-0-0.10",
+			wantAddrs: []string{"10.10.0.2/24"},
+		},
+		{
+			name:      "slash/dash cross-spelling: ge-0/0/2.10 matches declared ge-0-0-2.10",
+			cfg:       cfg,
+			ref:       "ge-0/0/2.10",
+			wantDev:   "ge-0-0-2.10",
+			wantAddrs: []string{"10.12.0.2/24"},
+		},
+		{
+			name:      "slash/dash cross-spelling: ge-0-0-0.0 matches declared ge-0/0/0 unit 0",
+			cfg:       cfg,
+			ref:       "ge-0-0-0.0",
+			wantDev:   "ge-0-0-0",
+			wantAddrs: []string{"10.0.0.2/24"},
+		},
+		{
+			name:      "slash/dash cross-spelling: ge-0-0-0.10.20 matches declared ge-0/0/0.10 unit 20 vlan-id 220",
+			cfg:       cfg,
+			ref:       "ge-0-0-0.10.20",
+			wantDev:   "ge-0-0-0.10.220",
+			wantAddrs: []string{"10.10.20.2/24"},
+		},
+		{
 			name:      "declared dotted eth0.100 wins over eth0 unit 100",
 			cfg:       cfg,
 			ref:       "eth0.100",
@@ -164,6 +202,41 @@ func TestResolveProbeInterfaceDeclaredDottedPrecedence19010(t *testing.T) {
 			wantAddrs: nil,
 		},
 		{
+			name:      "negative suffix ge-0/0/0.-1 does not collapse onto base unit 0",
+			cfg:       cfg,
+			ref:       "ge-0/0/0.-1",
+			wantDev:   "ge-0-0-0.-1",
+			wantAddrs: nil,
+		},
+		{
+			name:      "trailing-dot eth0. does not collapse onto base unit 0",
+			cfg:       cfg,
+			ref:       "eth0.",
+			wantDev:   "eth0.",
+			wantAddrs: nil,
+		},
+		{
+			name:      "leading-dot .0 does not collapse onto empty device name",
+			cfg:       cfg,
+			ref:       ".0",
+			wantDev:   ".0",
+			wantAddrs: nil,
+		},
+		{
+			name:      "leading-dot .10 does not resolve as unit 10 of empty base",
+			cfg:       cfg,
+			ref:       ".10",
+			wantDev:   ".10",
+			wantAddrs: nil,
+		},
+		{
+			name:      "nil config leading-dot .0 does not collapse onto empty device name",
+			cfg:       nil,
+			ref:       ".0",
+			wantDev:   ".0",
+			wantAddrs: nil,
+		},
+		{
 			name:      "nil config positive control: non-zero unit",
 			cfg:       nil,
 			ref:       "ge-0/0/0.1",
@@ -194,7 +267,8 @@ func TestResolveProbeInterfaceDeclaredDottedPrecedence19010(t *testing.T) {
 
 // TestProbeSourceForDeclaredDottedInterface19010 exercises Monitor.probeSourceFor
 // end-to-end when an IP-monitor target binds to a declared dotted interface name
-// ("ge-0/0/0.10") coexisting with a tagged "ge-0/0/0" unit 10.
+// ("ge-0/0/0.10" or its Linux alias "ge-0-0-0.10") coexisting with a tagged
+// "ge-0/0/0" unit 10.
 func TestProbeSourceForDeclaredDottedInterface19010(t *testing.T) {
 	cfg := &config.Config{
 		Interfaces: config.InterfacesConfig{
@@ -216,30 +290,34 @@ func TestProbeSourceForDeclaredDottedInterface19010(t *testing.T) {
 		},
 	}
 
-	target := &config.IPMonitorTarget{Address: "10.10.0.1", Weight: 255, Interface: "ge-0/0/0.10"}
-	rg := &config.RedundancyGroup{
-		ID:             1,
-		Preempt:        true,
-		NodePriorities: map[int]int{0: 200, 1: 100},
-		IPMonitoring:   &config.IPMonitoring{GlobalWeight: 255, Targets: []*config.IPMonitorTarget{target}},
-	}
-	ccfg := &config.ClusterConfig{RedundancyGroups: []*config.RedundancyGroup{rg}}
-	m := NewManager(0, 1)
-	m.UpdateConfig(ccfg)
-	drainEvents(m, 1)
-	m.SetGroupStateForTesting(1, StatePrimary)
+	for _, ref := range []string{"ge-0/0/0.10", "ge-0-0-0.10"} {
+		t.Run(ref, func(t *testing.T) {
+			target := &config.IPMonitorTarget{Address: "10.10.0.1", Weight: 255, Interface: ref}
+			rg := &config.RedundancyGroup{
+				ID:             1,
+				Preempt:        true,
+				NodePriorities: map[int]int{0: 200, 1: 100},
+				IPMonitoring:   &config.IPMonitoring{GlobalWeight: 255, Targets: []*config.IPMonitorTarget{target}},
+			}
+			ccfg := &config.ClusterConfig{RedundancyGroups: []*config.RedundancyGroup{rg}}
+			m := NewManager(0, 1)
+			m.UpdateConfig(ccfg)
+			drainEvents(m, 1)
+			m.SetGroupStateForTesting(1, StatePrimary)
 
-	mon := NewMonitor(m, ccfg.RedundancyGroups)
-	mon.SetConfig(cfg)
+			mon := NewMonitor(m, ccfg.RedundancyGroups)
+			mon.SetConfig(cfg)
 
-	src, device, canMeasure := mon.probeSourceFor(rg, target)
-	if !canMeasure {
-		t.Fatalf("probeSourceFor canMeasure = false, want true")
-	}
-	if device != "ge-0-0-0.10" {
-		t.Fatalf("probeSourceFor device = %q, want ge-0-0-0.10 (declared dotted interface must win over ge-0/0/0 unit 10)", device)
-	}
-	if src != "10.10.0.2" {
-		t.Fatalf("probeSourceFor src = %q, want 10.10.0.2 (declared dotted interface unit-0 address)", src)
+			src, device, canMeasure := mon.probeSourceFor(rg, target)
+			if !canMeasure {
+				t.Fatalf("probeSourceFor(%q) canMeasure = false, want true", ref)
+			}
+			if device != "ge-0-0-0.10" {
+				t.Fatalf("probeSourceFor(%q) device = %q, want ge-0-0-0.10 (declared dotted interface must win over ge-0/0/0 unit 10)", ref, device)
+			}
+			if src != "10.10.0.2" {
+				t.Fatalf("probeSourceFor(%q) src = %q, want 10.10.0.2 (declared dotted interface unit-0 address)", ref, src)
+			}
+		})
 	}
 }
