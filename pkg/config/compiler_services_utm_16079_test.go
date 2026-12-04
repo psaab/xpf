@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -251,5 +252,101 @@ func TestServicesUTMFamilyNotSwapped16079(t *testing.T) {
 	}
 	if countWarningsContaining(cfg.Warnings, `security-intelligence profile "onlysec"`, "#16079") != 1 {
 		t.Fatalf("expected one named security-intelligence warning; warnings=%v", cfg.Warnings)
+	}
+}
+
+// #18849/#16079 parity: packed `services application-identification { ... }`
+// keeps "application-identification" on the `services` node's Keys because the
+// compact normalizer declines attaching an elided body to a zero-argument flag
+// leaf (#15139). servicesAcceptedOnlyWarnings must emit the exact same #16079
+// child-named accepted-only advisories as the braced spelling on both strict
+// and lenient compile paths, while bare packed forms stay silent on #16079.
+func TestServicesUTMPackedAppIDParity16079(t *testing.T) {
+	parse := func(t *testing.T, src string) *ConfigTree {
+		t.Helper()
+		tree, perrs := NewParser(src).Parse()
+		if len(perrs) != 0 {
+			t.Fatalf("fixture must parse (%q): %v", src, perrs)
+		}
+		return tree
+	}
+
+	bracedBlock := parse(t, `services {
+    application-identification {
+        no-application-system-cache;
+        download { url https://example.com/pkg; }
+    }
+}`)
+	packedBlock := parse(t, `services application-identification {
+    no-application-system-cache;
+    download { url https://example.com/pkg; }
+}`)
+
+	for _, tc := range utm16079Compilers() {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			bracedCfg, err := tc.compile(bracedBlock)
+			if err != nil {
+				t.Fatalf("braced compile: %v", err)
+			}
+			packedCfg, err := tc.compile(packedBlock)
+			if err != nil {
+				t.Fatalf("packed compile: %v", err)
+			}
+			if !bracedCfg.Services.ApplicationIdentification || !packedCfg.Services.ApplicationIdentification {
+				t.Fatalf("ApplicationIdentification must be true on both spellings: braced=%v packed=%v",
+					bracedCfg.Services.ApplicationIdentification, packedCfg.Services.ApplicationIdentification)
+			}
+			if !reflect.DeepEqual(packedCfg.Warnings, bracedCfg.Warnings) {
+				t.Errorf("packed vs braced warnings diverged:\npacked: %v\nbraced: %v",
+					packedCfg.Warnings, bracedCfg.Warnings)
+			}
+			for _, want := range []string{
+				"services application-identification no-application-system-cache",
+				"services application-identification download",
+			} {
+				if n := countWarningsContaining(packedCfg.Warnings, want, "accepted-only", "#16079"); n != 1 {
+					t.Errorf("packed missing child-named #16079 warning %q (got %d); warnings=%v",
+						want, n, packedCfg.Warnings)
+				}
+			}
+			if n := countWarningsContaining(packedCfg.Warnings, "services application-identification is enabled"); n != 1 {
+				t.Errorf("packed generic AppID warning count=%d want 1; warnings=%v", n, packedCfg.Warnings)
+			}
+		})
+	}
+
+	// Bare packed forms must enable AppID and emit zero #16079 child warnings,
+	// matching bare braced `services { application-identification; }`.
+	bareBraced := parse(t, `services { application-identification; }`)
+	for _, bareCase := range []struct {
+		name string
+		src  string
+	}{
+		{name: "bare_semicolon", src: `services application-identification;`},
+		{name: "bare_empty_braces", src: `services application-identification { }`},
+	} {
+		barePacked := parse(t, bareCase.src)
+		for _, tc := range utm16079Compilers() {
+			t.Run(bareCase.name+"/"+tc.name, func(t *testing.T) {
+				bracedCfg, err := tc.compile(bareBraced)
+				if err != nil {
+					t.Fatalf("bare braced compile: %v", err)
+				}
+				packedCfg, err := tc.compile(barePacked)
+				if err != nil {
+					t.Fatalf("bare packed compile: %v", err)
+				}
+				if !packedCfg.Services.ApplicationIdentification {
+					t.Fatalf("bare packed must enable ApplicationIdentification")
+				}
+				if n := countWarningsContaining(packedCfg.Warnings, "#16079"); n != 0 {
+					t.Errorf("bare packed must emit 0 #16079 warnings, got %d: %v", n, packedCfg.Warnings)
+				}
+				if !reflect.DeepEqual(packedCfg.Warnings, bracedCfg.Warnings) {
+					t.Errorf("bare packed vs braced warnings diverged:\npacked: %v\nbraced: %v",
+						packedCfg.Warnings, bracedCfg.Warnings)
+				}
+			})
+		}
 	}
 }

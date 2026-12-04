@@ -1198,6 +1198,21 @@ func userIdentificationWarnings(root string, node *Node) []string {
 // without implying that xpf applies them. The raw config tree remains the
 // source for display and persistence; these stanzas have no runtime effect.
 func servicesAcceptedOnlyWarnings(node *Node) []string {
+	if node == nil {
+		return nil
+	}
+	if len(node.Keys) > 1 && node.Keys[1] == "application-identification" {
+		// #18849/#16079: packed `services application-identification { … }`
+		// keeps "application-identification" on the services node's own Keys
+		// because the compact normalizer declines attaching an elided body to
+		// this zero-argument flag leaf (#15139). Forward the shifted view so
+		// child-named #16079 advisories match the braced spelling, and do not
+		// scan its body children as direct `services` stanzas.
+		return servicesNamedAcceptedOnlyWarnings(&Node{
+			Keys:     node.Keys[1:],
+			Children: node.Children,
+		})
+	}
 	var warnings []string
 	warnings = append(warnings, userIdentificationWarnings("services", node)...)
 	seenSSLProxyProfiles := make(map[string]struct{})

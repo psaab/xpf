@@ -308,12 +308,15 @@ var admittedElisionCases8879 = []struct {
 		func(c *Config) string {
 			return fmt.Sprintf("asp=%d", len(c.PolicyOptions.ASPaths))
 		}},
-	// The elided spelling turned DPI application detection OFF. Same shape as
-	// `security policy-stats`: a feature disabled by the choice of spelling,
-	// with no diagnostic.
+	// The elided spelling turned application identification OFF. Same shape as
+	// `security policy-stats`: a live runtime-consumed feature disabled by the
+	// choice of spelling, with no diagnostic. Uses the bare presence flag so
+	// TestAdmittedDropsAreReadSomewhere8879 measures the live knob itself
+	// rather than an inert #16079 child knob (packed child-knob warning parity
+	// is pinned separately in TestServicesUTMPackedAppIDParity16079).
 	{"services application-identification",
-		`services { application-identification { no-application-system-cache; } }`,
-		`services application-identification { no-application-system-cache; }`,
+		`services { application-identification; }`,
+		`services application-identification;`,
 		func(c *Config) string {
 			return fmt.Sprintf("appid=%v", c.Services.ApplicationIdentification)
 		}},
@@ -816,13 +819,9 @@ func TestAdmittedDropsAreReadSomewhere8879(t *testing.T) {
 		// #15782/#15840 (fd06005c8b): `system license autoupdate` now emits an
 		// explicit accepted-but-inert commit warning (previously inert without
 		// warning, so counted in the READ upper bound). Re-derived (#18847):
-		// 58 of 68 READ upper bound, 10 advisory-only.
+		// 59 of 68 READ upper bound, 9 advisory-only.
 		"system license":     "license autoupdate URL is accepted-only; no license fetcher is implemented (#15782)",
 		"license autoupdate": "license autoupdate URL is accepted-only; no license fetcher is implemented (#15782)",
-		// #16079 (b3186f72d4): `services application-identification` child
-		// knobs (`no-application-system-cache`) now emit explicit accepted-only
-		// advisories on strict and tolerant paths (#18847).
-		"services application-identification": "application-identification child knobs are accepted-only advisories (#16079)",
 	}
 	inertMarkers := []string{
 		"inert", "no runtime effect", "no effect", "accepted-only",
