@@ -4874,20 +4874,26 @@ fn aggregate_cos_statuses_max_merges_sojourn_across_worker_snapshots() {
         ..Default::default()
     }];
     let owner_by_queue = BTreeMap::new();
-    let aggregated = aggregate_cos_statuses_across_workers(&[worker_a, worker_b], &owner_by_queue);
-
-    assert_eq!(aggregated.len(), 1);
-    let q = &aggregated[0].queues[0];
-    assert_eq!(q.sojourn_ewma_ns, 4_000_000, "EWMA must MAX-merge");
-    assert_eq!(q.sojourn_peak_ns, 9_000_000, "peak must MAX-merge");
-    assert_eq!(
-        q.sojourn_window_peak_ns, 5_750_000,
-        "window peak (#19024) must MAX-merge across workers",
-    );
-    assert_eq!(
-        q.sojourn_windowed_min_ns, 5_500_000,
-        "windowed min (the gate metric) must MAX-merge across workers",
-    );
+    // Assert both worker orderings so neither a first-worker-wins nor a
+    // last-worker-overwrite mutant can survive on any sojourn field.
+    for (order, snapshots) in [
+        ("a_then_b", [worker_a.clone(), worker_b.clone()]),
+        ("b_then_a", [worker_b, worker_a]),
+    ] {
+        let aggregated = aggregate_cos_statuses_across_workers(&snapshots, &owner_by_queue);
+        assert_eq!(aggregated.len(), 1, "{order}");
+        let q = &aggregated[0].queues[0];
+        assert_eq!(q.sojourn_ewma_ns, 4_000_000, "{order}: EWMA must MAX-merge");
+        assert_eq!(q.sojourn_peak_ns, 9_000_000, "{order}: peak must MAX-merge");
+        assert_eq!(
+            q.sojourn_window_peak_ns, 5_750_000,
+            "{order}: window peak (#19024) must MAX-merge across workers",
+        );
+        assert_eq!(
+            q.sojourn_windowed_min_ns, 5_500_000,
+            "{order}: windowed min (the gate metric) must MAX-merge across workers",
+        );
+    }
 }
 
 // ---------------------------------------------------------------------

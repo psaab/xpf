@@ -1837,7 +1837,7 @@ func TestProcessStatusPendingNeighCapacityDropsRoundTrip(t *testing.T) {
 	}
 }
 
-// #1829 Phase 1: wire pin for the sojourn telemetry trio on
+// #1829 Phase 1 / #19024: wire pin for the four sojourn telemetry fields on
 // CoSQueueStatus. Mirrors the Rust cos_queue_status_sojourn_roundtrip_1829
 // test — a rename on either side fails a test instead of silently
 // decoding zero. SojournWindowedMinNS is the #1829 Phase-2 gate metric.
