@@ -2300,10 +2300,10 @@ endif
 ifneq ($(XPF_DEPLOY_DEB),)
 export XPF_DEPLOY_DEB
 endif
-# #16308: prepare-deb (order-only) reuses a prebuilt deb whose version is
-# >= the stock version `make deb` would produce, instead of the .PHONY
-# deb prerequisite unconditionally rebuilding (and then deploying) a
-# stock deb over the operator's DEB_VERSION bump. See prepare-deb below.
+# #16308/#17305: prepare-deb (order-only) delegates to
+# deploy_select_deb_for_checkout (deploy-lib.sh) to reuse an exact stock deb
+# or a higher non-stock operator bump (e.g. 99.0.x), and rebuilds when only
+# stale stock-shaped debs from other commits exist. See prepare-deb below.
 ifeq ($(XPF_DEPLOY_FAST),1)
 CLUSTER_DEPLOY_PREREQS = build build-ctl
 else

@@ -4758,6 +4758,66 @@ test_select_deb_17305_operator_bump_reused() {
 	teardown_make_fixture
 }
 
+# Round-1 review P2 (#17305): dirty-vs-clean mutual exclusion (a dirty checkout
+# never reuses a clean same-SHA deb and vice versa) and fail-closed provenance
+# error propagation in deploy_stock_deb_version / deploy_select_deb.
+test_select_deb_17305_dirty_clean_and_provenance_fail_closed() {
+	setup_make_fixture
+	local clean_stock="0.0.23485+g0ce804221fda"
+	local dirty_stock="0.0.23485+g0ce804221fda.dirty"
+	local err got rc=0
+	err=$(mktemp)
+
+	# Dirty checkout with only a clean same-SHA deb present -> rebuild.
+	: > "$MAKE_FIXTURE_OUT/xpf_${clean_stock}_amd64.deb"
+	got=$(deploy_select_deb_for_checkout "$MAKE_FIXTURE_OUT" "$dirty_stock" 2>"$err") || rc=$?
+	if [[ $rc -eq 1 && -z "$got" && "$(<"$err")" == *"rule=rebuild"* ]]; then
+		ok "#17305(R1): dirty checkout refuses clean same-SHA deb (rule=rebuild)"
+	else
+		bad "#17305(R1): dirty vs clean rc=$rc got='$got' err='$(<"$err")'"
+	fi
+
+	# Clean checkout with only a dirty same-SHA deb present -> rebuild.
+	rm -f "$MAKE_FIXTURE_OUT/xpf_${clean_stock}_amd64.deb"
+	: > "$MAKE_FIXTURE_OUT/xpf_${dirty_stock}_amd64.deb"
+	rc=0
+	got=$(deploy_select_deb_for_checkout "$MAKE_FIXTURE_OUT" "$clean_stock" 2>"$err") || rc=$?
+	if [[ $rc -eq 1 && -z "$got" && "$(<"$err")" == *"rule=rebuild"* ]]; then
+		ok "#17305(R1): clean checkout refuses dirty same-SHA deb (rule=rebuild)"
+	else
+		bad "#17305(R1): clean vs dirty rc=$rc got='$got' err='$(<"$err")'"
+	fi
+
+	# Provenance probe error (untestable GOFLAGS=-overlay=...) fails closed in
+	# both deploy_stock_deb_version and unpinned deploy_select_deb.
+	: > "$MAKE_FIXTURE_OUT/xpf_99.0.16308+601c5462a991_amd64.deb"
+	rc=0
+	got=$(
+		unset XPF_STOCK_DEB_VERSION XPF_DEPLOY_DEB_VERSION XPF_DEPLOY_DEB_PATH
+		GOFLAGS="-overlay=/nonexistent-17305" deploy_stock_deb_version "$SCRIPT_DIR/../.." 2>"$err"
+	) || rc=$?
+	if (( rc != 0 )) && [[ -z "$got" && "$(<"$err")" == *"build_provenance.py failed"* ]]; then
+		ok "#17305(R1): deploy_stock_deb_version fails closed on build_provenance.py error"
+	else
+		bad "#17305(R1): deploy_stock_deb_version provenance error rc=$rc got='$got' err='$(<"$err")'"
+	fi
+
+	rc=0
+	got=$(
+		unset XPF_STOCK_DEB_VERSION XPF_DEPLOY_DEB_VERSION XPF_DEPLOY_DEB_PATH
+		PROJECT_ROOT="$SCRIPT_DIR/../.." GOFLAGS="-overlay=/nonexistent-17305" \
+			deploy_select_deb "$MAKE_FIXTURE_OUT" 2>"$err"
+	) || rc=$?
+	if (( rc != 0 )) && [[ -z "$got" && "$(<"$err")" == *"build_provenance.py failed"* ]]; then
+		ok "#17305(R1): deploy_select_deb propagates provenance error instead of guessing clean"
+	else
+		bad "#17305(R1): deploy_select_deb provenance error rc=$rc got='$got' err='$(<"$err")'"
+	fi
+
+	rm -f "$err"
+	teardown_make_fixture
+}
+
 # ── Run ───────────────────────────────────────────────────────────────
 test_deb_version_parses_filename
 test_deb_newest_picks_highest_version_not_newest_mtime
@@ -4772,6 +4832,7 @@ test_select_deb_17305_same_count_other_sha_rebuilds
 test_select_deb_17305_prepare_and_deploy_agree
 test_manifest_17305_refuses_non_head_stock_deb_without_pin
 test_select_deb_17305_operator_bump_reused
+test_select_deb_17305_dirty_clean_and_provenance_fail_closed
 test_make_deb_host_shim_guard_19017
 test_rolling_upgrade_candidate_is_pinned_to_built_deb
 test_rolling_upgrade_requires_pin_env

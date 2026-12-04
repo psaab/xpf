@@ -619,10 +619,12 @@ class HelperPinTests(unittest.TestCase):
 
     @classmethod
     def _has_direct_cargo_invocation(cls, cmd: str) -> bool:
-        """True iff `cmd` invokes cargo / $(CARGO) directly (not via dp-cargo.sh).
+        """True iff `cmd` invokes cargo / $(CARGO) / $CARGO directly (not via dp-cargo.sh).
 
         CARGO="$(CARGO)" / CARGO=$(CARGO) env assignments and CARGO_TARGET_DIR
-        references are NOT direct cargo invocations.
+        references are NOT direct cargo invocations. Catches path-qualified
+        `/path/to/cargo`, leading flags (`cargo --locked build`, `cargo -q test`),
+        and shell-variable `"$CARGO"` / `$$CARGO` invocations inside `sh -c`.
         """
         scrubbed = cls._strip_echo_literals(cmd)
         # Strip valid env assignments of the form `CARGO="$(CARGO)"` or `CARGO=$(CARGO)`
@@ -634,13 +636,41 @@ class HelperPinTests(unittest.TestCase):
         # Any remaining $(CARGO) or ${CARGO} is a direct invocation (e.g. `$(CARGO) build`).
         if re.search(r"""\$\(CARGO\)|\$\{CARGO\}""", scrubbed):
             return True
-        # Word-bounded `cargo <subcmd>` or `cargo +<toolchain>`.
+        # Shell-variable $CARGO / $$CARGO / ${CARGO} / $${CARGO} (e.g. inside `sh -c`),
+        # excluding CARGO_* variables such as CARGO_TARGET_DIR.
+        if re.search(r"""\$\$?(?:CARGO(?![A-Za-z0-9_])|\{CARGO\})""", scrubbed):
+            return True
+        # Word-bounded or path-qualified `cargo` (e.g. `cargo`, `/usr/bin/cargo`,
+        # `$(HOME)/.cargo/bin/cargo`) with optional leading flags (`--locked`, `-q`,
+        # `--offline`, etc.) before `+<toolchain>` or a cargo subcommand.
+        # Drop `/` from the negative lookbehind so `/path/to/cargo` matches while
+        # `dp-cargo.sh` / `clean-shared-cargo-selftest.sh` stay ignored.
         if re.search(
-            r"""(?<![A-Za-z0-9_/-])\bcargo\s+(?:\+\S+|build|test|check|clippy|rustc|bench|run|metadata|doc|fetch|update|clean|install|nextest)\b""",
+            r"""(?<![A-Za-z0-9_-])cargo\b["']?\s+(?:(?:-[A-Za-z0-9_-]+(?:=\S+)?|\+\S+)\s+)*(?:\+\S+|build|test|check|clippy|rustc|bench|run|metadata|doc|fetch|update|clean|install|nextest)\b""",
             scrubbed,
         ):
             return True
         return False
+
+    @classmethod
+    def _unwrapped_helper_runners(cls, cmd: str) -> list[str]:
+        """Return helper runner names in `cmd` not directly wrapped by `dp-cargo.sh --exec`."""
+        scrubbed = cls._strip_echo_literals(cmd)
+        unwrapped: list[str] = []
+        for runner in ("scripts/debug-leg-census.py", "scripts/rust-lint-baseline.py"):
+            total = len(re.findall(re.escape(runner), scrubbed))
+            if not total:
+                continue
+            wrapped = len(
+                re.findall(
+                    r"""userspace-dp/build_support/dp-cargo\.sh\s+--exec\s+(?:\S+/)?python3\s+"""
+                    + re.escape(runner),
+                    scrubbed,
+                )
+            )
+            if wrapped != total:
+                unwrapped.append(runner)
+        return unwrapped
 
     @classmethod
     def _audit_cargo_pin_contract(
@@ -665,6 +695,7 @@ class HelperPinTests(unittest.TestCase):
                 re.search(r"--manifest-path\s+test/incus/[^\s]+/Cargo\.toml", cmd)
             )
             direct_cargo = cls._has_direct_cargo_invocation(cmd)
+            unwrapped_runners = cls._unwrapped_helper_runners(cmd)
 
             needs_wrapper = (
                 mentions_dp_manifest
@@ -681,7 +712,11 @@ class HelperPinTests(unittest.TestCase):
                 violations.append(
                     f"{target}:{lineno}: direct unpinned cargo invocation present: {cmd}"
                 )
-            if dp_wrapper in cmd and not direct_cargo:
+            if unwrapped_runners:
+                violations.append(
+                    f"{target}:{lineno}: helper runner(s) {unwrapped_runners} not wrapped with `{dp_wrapper} --exec`: {cmd}"
+                )
+            if dp_wrapper in cmd and not direct_cargo and not unwrapped_runners:
                 wrapped_targets.add(target)
 
         required_targets = {
@@ -792,6 +827,50 @@ class HelperPinTests(unittest.TestCase):
         self.assertNotEqual(m4, wrapper_text)
         self.assertTrue(self._audit_cargo_pin_contract(makefile_text, m4))
 
+        # Round-1 review P1 bypass shapes (all must red the guard):
+        # (a) path-qualified cargo invocations.
+        for label, line in (
+            ("abs-path-cargo", "\t/usr/bin/cargo build --manifest-path userspace-dp/Cargo.toml\n"),
+            ("home-path-cargo", "\t$(HOME)/.cargo/bin/cargo test --manifest-path userspace-dp/Cargo.toml\n"),
+            ("abs-path-no-manifest", "\t/usr/bin/cargo test\n"),
+        ):
+            mut = makefile_text + f"\n{label}:\n{line}"
+            self.assertTrue(
+                self._audit_cargo_pin_contract(mut, wrapper_text),
+                f"path-qualified bypass {label} was not caught",
+            )
+
+        # (b) leading flags before subcommand + shell-var $CARGO / $$CARGO inside sh -c.
+        for label, line in (
+            ("leading-locked", "\tcargo --locked build --release\n"),
+            ("leading-short-flag", "\tcargo -q test\n"),
+            ("leading-offline", "\tcargo --offline check\n"),
+            ("shell-var-double-dollar", '\tCARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh check --manifest-path userspace-dp/Cargo.toml && sh -c \'"$$CARGO" test --manifest-path userspace-dp/Cargo.toml\'\n'),
+            ("shell-var-single-dollar", "\tsh -c '\"$CARGO\" build'\n"),
+        ):
+            mut = makefile_text + f"\n{label}:\n{line}"
+            self.assertTrue(
+                self._audit_cargo_pin_contract(mut, wrapper_text),
+                f"flag/shell-var bypass {label} was not caught",
+            )
+
+        # (c) multi-command helper runner left unwrapped after an unrelated dp-cargo.sh call.
+        for label, line in (
+            (
+                "unwrapped-lint-runner",
+                '\tCARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh check --manifest-path userspace-dp/Cargo.toml && python3 scripts/rust-lint-baseline.py\n',
+            ),
+            (
+                "unwrapped-census-runner",
+                '\tCARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh check --manifest-path userspace-dp/Cargo.toml && python3 scripts/debug-leg-census.py --manifest userspace-dp/Cargo.toml\n',
+            ),
+        ):
+            mut = makefile_text + f"\n{label}:\n{line}"
+            self.assertTrue(
+                self._audit_cargo_pin_contract(mut, wrapper_text),
+                f"multi-command runner bypass {label} was not caught",
+            )
+
     def test_dp_cargo_wrapper_behavior_17300(self):
         # Behavioral check: real dp-cargo.sh resolves the pinned toolchain,
         # exports a 32-hex XPF_LINKED_LIBS_STAMP, forwards args to `+<pin>`,
@@ -867,6 +946,15 @@ class HelperPinTests(unittest.TestCase):
         )
         self.assertNotEqual(r_bad.returncode, 0)
         self.assertNotIn("ARGS=", r_bad.stdout)
+
+        # `--exec` with no command must fail fast on usage before running toolchain/stamp probes.
+        r_no_cmd = subprocess.run(
+            [str(wrapper), "--exec"],
+            capture_output=True, text=True,
+            env=dict(os.environ, CARGO="/nonexistent/cargo", PKG_CONFIG=bad_pc),
+        )
+        self.assertNotEqual(r_no_cmd.returncode, 0)
+        self.assertIn("--exec requires a command", r_no_cmd.stderr)
 
     def test_debian_rules_names_pin_file(self):
         # Tripwire only (comment text, weakest cell by design): the claim must

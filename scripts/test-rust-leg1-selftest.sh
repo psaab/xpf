@@ -21,8 +21,10 @@
 #   - both: leg 1 reports both failures, and records itself as failed;
 #   - mutation: leg 1 without --no-fail-fast hides the tests/ failure.
 # Part B, control flow, the whole recipe with CARGO pointed at a stub cargo,
-# the census and the linked-libs stamp replaced by stubs. Every invocation is
-# witnessed, and any one leg can be told to fail:
+# the census replaced by a stub, and PKG_CONFIG pointed at a stub so Part B
+# exercises the real dp-cargo.sh / dp-toolchain.sh / linked-libs-stamp.sh
+# wrapper chain hermetically. Every invocation is witnessed, and any one leg
+# can be told to fail:
 #   - all green: every leg runs, in order, and the recipe passes;
 #   - each leg failing alone (leg 0, leg 1, the leg-2 census, the leg-2 debug
 #     argv, leg 3): every leg still runs, the summary names exactly that leg,

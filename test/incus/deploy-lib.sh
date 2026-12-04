@@ -2279,11 +2279,15 @@ deploy_stock_deb_version() {
 		return 0
 	fi
 	local root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-	local count sha dirty=""
+	local count sha dirty="" prov_rc=0
 	count=$(git -C "$root" rev-list --count HEAD 2>/dev/null || echo 0)
 	sha=$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 	if [[ -f "$root/scripts/image/build_provenance.py" ]]; then
-		dirty=$(python3 "$root/scripts/image/build_provenance.py" --dirty-suffix --root "$root" 2>/dev/null || true)
+		dirty=$(python3 "$root/scripts/image/build_provenance.py" --dirty-suffix --root "$root") || prov_rc=$?
+		if (( prov_rc != 0 )); then
+			printf 'deploy_stock_deb_version: build_provenance.py failed (rc=%d) for %s; refusing to guess clean vs dirty (#17305)\n' "$prov_rc" "$root" >&2
+			return "$prov_rc"
+		fi
 	fi
 	printf '0.0.%s+g%s%s\n' "$count" "$sha" "$dirty"
 }
@@ -2417,7 +2421,7 @@ deploy_select_deb() {
 		die "XPF_DEPLOY_DEB_VERSION=$want: no xpf_${want}_*.deb in $dir (was 'make deb DEB_VERSION=$want' run?)"
 	fi
 	if [[ -z "$stock" ]]; then
-		stock=$(deploy_stock_deb_version "${PROJECT_ROOT:-}")
+		stock=$(deploy_stock_deb_version "${PROJECT_ROOT:-}") || return $?
 	fi
 	deploy_select_deb_for_checkout "$dir" "$stock"
 }

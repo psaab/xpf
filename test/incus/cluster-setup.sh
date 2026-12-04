@@ -892,11 +892,12 @@ deploy_vm_deb() {
 		die "Instance $vm does not exist. Run '$0 create' first."
 	fi
 	# Select the deb to deploy via deploy_select_deb: an explicit
-	# XPF_DEPLOY_DEB_VERSION / XPF_DEPLOY_DEB_PATH pin if set, else the
-	# highest Debian version in dist-deb/ (Makefile deb: target output
-	# dir; install the runtime xpf_*.deb, NOT the xpf-appliance meta).
-	# Version, not mtime (#16308): a prebuilt 99.0.x deb must win over a
-	# just-rebuilt stock deb regardless of which is newer on disk.
+	# XPF_DEPLOY_DEB_PATH / XPF_DEPLOY_DEB_VERSION pin if set, else
+	# deploy_select_deb_for_checkout in dist-deb/ (Makefile deb: output dir;
+	# install the runtime xpf_*.deb, NOT the xpf-appliance meta).
+	# Exact stock match wins, else a higher non-stock operator bump (e.g.
+	# 99.0.x); stale stock-shaped debs from other commits are never reused
+	# (#16308, #17305).
 	deb=$(deploy_select_deb "$PROJECT_ROOT/dist-deb" || true)
 	[[ -n "$deb" ]] || die "no xpf_*.deb found in dist-deb/ — run 'make deb' first (the default deploy build)"
 	info "Deploying deb: $deb (version $(deploy_deb_version "$deb"))"

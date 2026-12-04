@@ -26,6 +26,9 @@ fail() {
 }
 
 [ "$#" -ge 1 ] || fail "usage: dp-cargo.sh [--exec CMD [ARGS...] | CARGO_ARGS...]"
+if [ "$1" = "--exec" ] && [ "$#" -lt 2 ]; then
+    fail "--exec requires a command"
+fi
 
 pin=$(sh "$SCRIPT_DIR/dp-toolchain.sh" "$TOML" "$CARGO_BIN")
 stamp=$(sh "$SCRIPT_DIR/linked-libs-stamp.sh")
@@ -34,7 +37,6 @@ export XPF_LINKED_LIBS_STAMP="$stamp"
 
 if [ "$1" = "--exec" ]; then
     shift
-    [ "$#" -ge 1 ] || fail "--exec requires a command"
     export CARGO="$CARGO_BIN"
     export RUSTUP_TOOLCHAIN="$pin"
     export XPF_RUST_TOOLCHAIN="$pin"
