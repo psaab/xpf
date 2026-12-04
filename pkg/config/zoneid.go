@@ -306,6 +306,41 @@ func ZoneQuarantineExclusionsForConfig(cfg *Config) map[string]struct{} {
 	return zoneQuarantineExclusionsForNames(ZoneQuarantineNamesForConfig(cfg), poisonedZoneNamesForConfig(cfg))
 }
 
+// UserspaceSynCookieProtectionActive reports whether cfg activates userspace-dp
+// SYN-cookie protection on at least one installed zone (#17311).
+//
+// Single source of truth shared by the snapshot key builder
+// (pkg/dataplane/userspace/screens.go), the overlay secret digest
+// (pkg/dataplane/userspace/manager_overlay.go), and the #9173 unkeyed-cluster
+// commit/load advisory (pkg/config/compiler_validate_warn.go) so the advisory
+// computes the exact same active predicate as the dataplane builder.
+//
+// Excludes zones and profiles the snapshot builder does not install:
+//   - zones poisoned by DroppedEnforcementChild (#11575),
+//   - zones excluded by ZoneQuarantineExclusionsForConfig (StableZoneID
+//     collision losers, reserved context names, and poisoned zones, #13148),
+//   - screen profiles marked BadNumericUnresolved (#16006).
+func UserspaceSynCookieProtectionActive(cfg *Config) bool {
+	if cfg == nil || cfg.Security.Flow.SynFloodProtectionMode != "syn-cookie" {
+		return false
+	}
+	zoneExclusions := ZoneQuarantineExclusionsForConfig(cfg)
+	for name, zone := range cfg.Security.Zones {
+		if zone == nil || zone.DroppedEnforcementChild || zone.ScreenProfile == "" {
+			continue
+		}
+		if _, excluded := zoneExclusions[name]; excluded {
+			continue
+		}
+		profile := cfg.Security.Screen[zone.ScreenProfile]
+		if profile != nil && !profile.BadNumericUnresolved && profile.TCP.SynFlood != nil &&
+			profile.TCP.SynFlood.AttackThreshold > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // CollisionSurvivorForConfig returns the healthy installed zone that owns
 // quarantined's StableZoneID under cfg ("" for a reserved name, a poisoned
 // zone with no healthy collider, or a non-quarantined name). Poisoned zones

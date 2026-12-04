@@ -2,6 +2,8 @@ package userspace
 
 import (
 	"testing"
+
+	"github.com/psaab/xpf/pkg/config"
 )
 
 // #13148 (D3-02): quarantined (StableZoneID collision loser) and reserved
@@ -27,8 +29,8 @@ func TestQuarantinedAndReservedZonesExcludedFromScreens13148(t *testing.T) {
 	if got := buildScreenInertProfileRefs(cfg); len(got) != 0 {
 		t.Fatalf("buildScreenInertProfileRefs: expected no rows, got %+v", got)
 	}
-	if userspaceSynCookieProtectionActive(cfg) {
-		t.Fatalf("userspaceSynCookieProtectionActive: quarantined zzq8100 syn-flood must not activate global SYN-cookie")
+	if config.UserspaceSynCookieProtectionActive(cfg) {
+		t.Fatalf("config.UserspaceSynCookieProtectionActive: quarantined zzq8100 syn-flood must not activate global SYN-cookie")
 	}
 	if key, ring := buildSYNCookieKeys(cfg, synCookieNow()); key != "" || ring != nil {
 		t.Fatalf("buildSYNCookieKeys: expected no keys for quarantined-only syn-flood, got key=%q ring=%v", key, ring)

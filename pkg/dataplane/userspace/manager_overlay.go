@@ -699,7 +699,7 @@ func helperVisibleSecretDigest9161(cfg *config.Config) [sha256.Size]byte {
 	// Hash the exact primary and optional accept-only bases installed by the
 	// full builder. Fixed-length bases follow distinct domain markers, avoiding
 	// ambiguity with each other or with the tunnel rows above.
-	if userspaceSynCookieProtectionActive(cfg) {
+	if config.UserspaceSynCookieProtectionActive(cfg) {
 		primary, additional, identity := synCookieKeyMaterial(cfg)
 		h.Write([]byte("syncookie-primary\x00"))
 		h.Write(deriveSYNCookieBase(primary, identity))

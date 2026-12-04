@@ -153,7 +153,7 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 	// cookie minted by one node does not validate on its peer after a failover.
 	// The strict commit gate already refuses an unkeyed cluster; this is the
 	// lenient load path.
-	if userspaceSynCookieProtectionActive(cfg) && cfg.Chassis.Cluster != nil &&
+	if UserspaceSynCookieProtectionActive(cfg) && cfg.Chassis.Cluster != nil &&
 		cfg.Chassis.Cluster.ControlLinkAuthKey.Reveal() == "" {
 		warnings = append(warnings,
 			"active userspace-dp SYN-cookie screen profiles on a chassis cluster "+

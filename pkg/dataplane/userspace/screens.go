@@ -595,7 +595,7 @@ func buildSYNCookieKeys(cfg *config.Config, now time.Time) (string, *SYNCookieKe
 	// Protection is active only while some zone's screen profile has a SYN-flood
 	// attack threshold. Without one no zone can challenge, so no key is built.
 	// Which zones they are does not enter the key (#9740).
-	if !userspaceSynCookieProtectionActive(cfg) {
+	if !config.UserspaceSynCookieProtectionActive(cfg) {
 		return "", nil
 	}
 	primary, additional, identity := synCookieKeyMaterial(cfg)
@@ -680,27 +680,6 @@ func deriveSYNCookieEpochKey(base []byte, epoch uint64) string {
 	binary.BigEndian.PutUint64(epochBytes[:], epoch)
 	mac.Write(epochBytes[:])
 	return hex.EncodeToString(mac.Sum(nil)[:16])
-}
-
-func userspaceSynCookieProtectionActive(cfg *config.Config) bool {
-	if cfg == nil || cfg.Security.Flow.SynFloodProtectionMode != "syn-cookie" {
-		return false
-	}
-	zoneExclusions := config.ZoneQuarantineExclusionsForConfig(cfg)
-	for name, zone := range cfg.Security.Zones {
-		if zone == nil || zone.DroppedEnforcementChild || zone.ScreenProfile == "" {
-			continue
-		}
-		if _, excluded := zoneExclusions[name]; excluded {
-			continue
-		}
-		profile := cfg.Security.Screen[zone.ScreenProfile]
-		if profile != nil && !profile.BadNumericUnresolved && profile.TCP.SynFlood != nil &&
-			profile.TCP.SynFlood.AttackThreshold > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // ScreenInertDisposition describes what the dataplane does with a zone whose

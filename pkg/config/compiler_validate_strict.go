@@ -274,24 +274,6 @@ func validDataplaneType(dpType string) bool {
 	}
 }
 
-func userspaceSynCookieProtectionActive(cfg *Config) bool {
-	if cfg == nil || effectiveDataplaneType(cfg.System.DataplaneType) != dataplaneTypeUserspace ||
-		cfg.Security.Flow.SynFloodProtectionMode != "syn-cookie" {
-		return false
-	}
-	for _, zone := range cfg.Security.Zones {
-		if zone == nil || zone.ScreenProfile == "" {
-			continue
-		}
-		profile := cfg.Security.Screen[zone.ScreenProfile]
-		if profile != nil && profile.TCP.SynFlood != nil &&
-			profile.TCP.SynFlood.AttackThreshold > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // knownManagedProcessNames is the set of Junos process names that bpfrx
 // actually honours when `system processes X disable` is configured.
 // The runtime sites hard-code their process name (not a table lookup):
