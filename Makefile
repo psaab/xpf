@@ -110,29 +110,26 @@ build:
 build-ctl:
 	CGO_ENABLED=0 $(GO) build -ldflags "" -o cli ./cmd/cli
 
-# #9726: build.rs re-records the linked libxdp/libbpf versions, and so relinks,
-# when libxdp.a, libxdp.pc or libbpf.pc changes. Cargo compares only mtimes, so
-# a replacement carrying an older mtime is missed. So every cargo run in
-# build-userspace-dp, build-userspace-dp-debug-log and test-rust passes
-# XPF_LINKED_LIBS_STAMP, those files' content hash from
-# userspace-dp/build_support/linked-libs-stamp.sh, and build.rs re-runs when it
-# changes. The script fails when it cannot resolve or read a file, and `&&`
-# then fails the recipe line. A raw `cargo build` relies on mtimes alone.
-
-# #9920 F-148: every cargo run in the same three recipes also resolves the
-# helper toolchain pin (userspace-dp/rust-toolchain.toml) via
-# userspace-dp/build_support/dp-toolchain.sh and invokes `$(CARGO) +<pin>`
-# explicitly — cargo is run from the repo root with --manifest-path, so it
-# never discovers the pin file by CWD. The script fails loudly on a garbled
-# pin, a missing toolchain, or a non-rustup cargo, and `&&` then fails the
-# recipe line. There is intentionally no unpinned override (unlike the BPF
-# shim's RUST_BPF_TOOLCHAIN): a bisect needing another toolchain invokes
-# cargo directly; the Makefile stays pinned. test-rust is pinned too — the
-# suite must run under the toolchain the shipped helper builds with.
+# #9726 + #9920 F-148 + #17300: every userspace-dp cargo run from this Makefile
+# goes through the single wrapper `userspace-dp/build_support/dp-cargo.sh`:
+#   - #9920 F-148: resolves the exact helper toolchain pin from
+#     `userspace-dp/rust-toolchain.toml` (cargo runs from the repo root with
+#     --manifest-path, so it never discovers the pin by CWD) and invokes
+#     `"$(CARGO)" +<pin>` explicitly, failing loudly on a garbled pin, missing
+#     toolchain, or non-rustup cargo. There is intentionally no unpinned
+#     override (unlike the BPF shim's RUST_BPF_TOOLCHAIN): a bisect needing
+#     another toolchain invokes cargo directly; the Makefile stays pinned.
+#   - #9726: computes and exports `XPF_LINKED_LIBS_STAMP` (the content hash of
+#     libxdp.a, libxdp.pc, and libbpf.pc) so `build.rs` re-runs and relinks
+#     even when a replaced library carries an older mtime. Fails loudly before
+#     invoking cargo if any library file cannot be resolved or read.
+#   - `--exec <cmd>` exports `CARGO`, `RUSTUP_TOOLCHAIN`, `XPF_RUST_TOOLCHAIN`,
+#     and `XPF_LINKED_LIBS_STAMP` for helper runners (`debug-leg-census.py`,
+#     `rust-lint-baseline.py`) that invoke cargo themselves.
 
 # Build the userspace dataplane helper
 build-userspace-dp:
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned build --manifest-path userspace-dp/Cargo.toml --release
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh build --manifest-path userspace-dp/Cargo.toml --release
 	install -m 0755 $(CARGO_TARGET_DIR)/release/xpf-userspace-dp ./xpf-userspace-dp
 
 # Manual build check for the diagnostic `debug-log` feature (#1678).
@@ -144,7 +141,7 @@ build-userspace-dp:
 # Leg 3 of `test-rust` (#16439), which does not make this build
 # target part of `all`/`build`.
 build-userspace-dp-debug-log:
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned build --manifest-path userspace-dp/Cargo.toml --release --features debug-log
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh build --manifest-path userspace-dp/Cargo.toml --release --features debug-log
 
 # Generate protobuf/gRPC code
 proto:
@@ -243,7 +240,7 @@ rust-source-census-13961:
 # returning PASS after SKIP.
 .PHONY: test-xfrm-lifecycle
 test-xfrm-lifecycle:
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp XPF_REQUIRE_XFRM_LIFECYCLE=1 $(CARGO) +$$pinned test --manifest-path userspace-dp/Cargo.toml --release \
+	XPF_REQUIRE_XFRM_LIFECYCLE=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
 		--bins --tests -- --test-threads=1
 
 # #19084: a root run under testguard-run.sh executes in a throwaway
@@ -279,7 +276,7 @@ vm-test-root:
 # privilege fails it instead.
 .PHONY: test-ctrl-row-root
 test-ctrl-row-root:
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp XPF_REQUIRE_CTRL_ROW_ROOT=1 $(CARGO) +$$pinned test --manifest-path userspace-dp/Cargo.toml --release \
+	XPF_REQUIRE_CTRL_ROW_ROOT=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
 		--bin xpf-userspace-dp -- --exact afxdp::bpf_map::ctrl_row::ctrl_row_root_tests::ctrl_row_root_18560
 
 # #19077: 4484 Case 1 (`frr.conf` group migration from root:root 0644 to
@@ -680,22 +677,22 @@ test-rust: lint-rust-baseline check-userspace-dt-needed
 	# scripts/test-rust-leg1-selftest.sh pins this (make test-rust-leg1-lib).
 	@rm -f $(TEST_RUST_LEGS_FAILED)
 	# Leg 0: compile bench invariants only; benches are never executed.
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned check --manifest-path userspace-dp/Cargo.toml --benches \
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh check --manifest-path userspace-dp/Cargo.toml --benches \
 		|| echo "Leg 0: cargo check --benches" >>$(TEST_RUST_LEGS_FAILED)
 	# Leg 1: full release suite; overflow checks remain off by design.
 	# --no-fail-fast (#19133): without it cargo stops at the first red test
 	# binary, so a red unit cell hid every userspace-dp/tests/* target.
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned test --manifest-path userspace-dp/Cargo.toml --release \
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
 		--bins --tests --no-fail-fast -- --test-threads=1 \
 		|| echo "Leg 1: release suite (--bins --tests)" >>$(TEST_RUST_LEGS_FAILED)
 	# Leg 2: validate the exact target-qualified oracle, then run one debug argv.
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp python3 scripts/debug-leg-census.py --manifest userspace-dp/Cargo.toml --cargo "$(CARGO)" --toolchain "$$pinned" \
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh --exec python3 scripts/debug-leg-census.py --manifest userspace-dp/Cargo.toml \
 		|| echo "Leg 2: debug-leg census" >>$(TEST_RUST_LEGS_FAILED)
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned test --manifest-path userspace-dp/Cargo.toml \
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml \
 		--bins --tests -- --test-threads=1 --exact $$(cut -f2 userspace-dp/debug-leg.tests | tr '\n' ' ') \
 		|| echo "Leg 2: debug argv" >>$(TEST_RUST_LEGS_FAILED)
 	# Leg 3 (#16439): debug-log-only cells, exact-named and listed first.
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp sh -c 'set -eu; listed="$$("$$0" +"$$1" test --manifest-path userspace-dp/Cargo.toml --features debug-log --bin xpf-userspace-dp -- --list)"; for cell in $(DEBUG_LOG_CELLS_16439); do count=$$(printf "%s\n" "$$listed" | grep -c -F -x "$$cell: test" || true); if [ "$$count" != "1" ]; then echo "test-rust Leg 3 (#16439): expected exactly one listed debug-log cell $$cell, found $$count" >&2; exit 1; fi; done; "$$0" +"$$1" test --manifest-path userspace-dp/Cargo.toml --features debug-log --bin xpf-userspace-dp -- --test-threads=1 --exact $(DEBUG_LOG_CELLS_16439)' "$(CARGO)" "$$pinned" \
+	CARGO="$(CARGO)" sh -c 'set -eu; listed="$$(userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --features debug-log --bin xpf-userspace-dp -- --list)"; for cell in $(DEBUG_LOG_CELLS_16439); do count=$$(printf "%s\n" "$$listed" | grep -c -F -x "$$cell: test" || true); if [ "$$count" != "1" ]; then echo "test-rust Leg 3 (#16439): expected exactly one listed debug-log cell $$cell, found $$count" >&2; exit 1; fi; done; userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --features debug-log --bin xpf-userspace-dp -- --test-threads=1 --exact $(DEBUG_LOG_CELLS_16439)' \
 		|| echo "Leg 3: debug-log cells" >>$(TEST_RUST_LEGS_FAILED)
 	@if [ -s $(TEST_RUST_LEGS_FAILED) ]; then echo "test-rust: FAILED legs:" >&2; sed 's/^/  /' $(TEST_RUST_LEGS_FAILED) >&2; rm -f $(TEST_RUST_LEGS_FAILED); exit 1; fi; rm -f $(TEST_RUST_LEGS_FAILED); echo "test-rust: every leg passed"
 
@@ -721,8 +718,8 @@ test-rust: lint-rust-baseline check-userspace-dt-needed
 # beside the all-targets compile check.
 .PHONY: clippy-rust
 clippy-rust:
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned clippy --manifest-path userspace-dp/Cargo.toml --workspace --all-targets -- -D unfulfilled_lint_expectations
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned clippy --manifest-path userspace-dp/Cargo.toml --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious -A clippy::duplicate_mod
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh clippy --manifest-path userspace-dp/Cargo.toml --workspace --all-targets -- -D unfulfilled_lint_expectations
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh clippy --manifest-path userspace-dp/Cargo.toml --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious -A clippy::duplicate_mod
 # #17190: rustc warning ratchet — fail on any new/increased (profile,lint,file) warning
 # vs userspace-dp/lint-baseline.tsv. Mechanical lints are also #![deny] in
 # src/main.rs and src/bin/fairness-eval.rs. Runs the pinned toolchain via
@@ -730,7 +727,7 @@ clippy-rust:
 # `cargo +<pinned>` string would not survive as an executable name).
 .PHONY: lint-rust-baseline
 lint-rust-baseline:
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)") && stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh) && XPF_LINKED_LIBS_STAMP=$$stamp CARGO=$(CARGO) RUSTUP_TOOLCHAIN=$$pinned python3 scripts/rust-lint-baseline.py
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh --exec python3 scripts/rust-lint-baseline.py
 
 
 # #10204: prove the release helper's static snapshot provenance and dynamic
@@ -739,14 +736,12 @@ lint-rust-baseline:
 # false pass.
 check-userspace-dt-needed:
 	@set -eu; \
-	pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)"); \
-	stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh); \
 	target_dir=$${CARGO_TARGET_DIR:-userspace-dp/target}; \
 	map="$$target_dir/xpf-userspace-dp-10204.map"; \
 	bin="$$target_dir/release/xpf-userspace-dp"; \
 	rm -f "$$map"; \
 	touch userspace-dp/src/main.rs; \
-	XPF_LINKED_LIBS_STAMP="$$stamp" "$(CARGO)" +$$pinned rustc --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp -- -C link-arg=-Wl,-Map,"$$map"; \
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh rustc --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp -- -C link-arg=-Wl,-Map,"$$map"; \
 	test -s "$$map" || { echo "#10204: cargo rustc produced no non-empty linker map: $$map" >&2; exit 1; }; \
 	test -x "$$bin" || { echo "#10204: cargo rustc produced no executable: $$bin" >&2; exit 1; }; \
 	python3 scripts/check-userspace-dt-needed-10204.py "$$bin" "$$map"
@@ -2230,10 +2225,8 @@ cos-fairness-eval:
 		if [ "$(FAIRNESS_EVAL)" != "$(COS_FAIRNESS_CARGO_TARGET)/release/fairness-eval" ]; then \
 			echo "FAIRNESS_EVAL is not executable: $(FAIRNESS_EVAL)" >&2; exit 2; \
 		fi; \
-		pinned=$$(sh userspace-dp/build_support/dp-toolchain.sh userspace-dp/rust-toolchain.toml "$(CARGO)"); \
-		stamp=$$(sh userspace-dp/build_support/linked-libs-stamp.sh); \
 		CARGO_TARGET_DIR=$(COS_FAIRNESS_CARGO_TARGET) TMPDIR="$$TMPDIR" \
-			XPF_LINKED_LIBS_STAMP=$$stamp $(CARGO) +$$pinned build \
+			CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh build \
 			--manifest-path userspace-dp/Cargo.toml --release --bin fairness-eval; \
 	fi
 

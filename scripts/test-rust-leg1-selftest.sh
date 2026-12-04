@@ -142,7 +142,20 @@ if [[ " ${STUB_FAIL:-} " == *" census "* ]]; then
 fi
 exit 0
 STUB
-chmod +x "$stub/cargo" "$stub/census"
+printf 'stub-libxdp-archive\n' >"$stub/libxdp.a"
+printf 'Name: libxdp\nVersion: 1.5.5\n' >"$stub/libxdp.pc"
+printf 'Name: libbpf\nVersion: 1.5.0\n' >"$stub/libbpf.pc"
+cat >"$stub/pkg-config" <<STUB
+#!/bin/sh
+case "\$*" in
+	"--modversion libxdp") echo "1.5.5" ;;
+	"--variable=libdir libxdp") echo "$stub" ;;
+	"--variable=pcfiledir libxdp") echo "$stub" ;;
+	"--variable=pcfiledir libbpf") echo "$stub" ;;
+	*) exit 1 ;;
+esac
+STUB
+chmod +x "$stub/cargo" "$stub/census" "$stub/pkg-config"
 
 recipe_for "$tmp/recipe-real" CARGO="$stub/cargo"
 if grep -q 'userspace-dp/Cargo.toml' "$tmp/recipe-real"; then
@@ -151,14 +164,14 @@ else
 	ok "manifest: no recipe line names the real crate once --manifest-path and --manifest are swapped"
 fi
 census_re='python3 scripts/debug-leg-census\.py'
-stamp_re='sh userspace-dp/build_support/linked-libs-stamp\.sh'
+wrapper_re='userspace-dp/build_support/dp-cargo\.sh'
 n_census=$(grep -cE "$census_re" "$tmp/recipe-real" || true)
-n_stamp=$(grep -cE "$stamp_re" "$tmp/recipe-real" || true)
-sed -E -e "s|$census_re|$stub/census|g" -e "s|$stamp_re|echo stub-stamp|g" "$tmp/recipe-real" >"$tmp/recipe"
+n_wrapper=$(grep -cE "$wrapper_re" "$tmp/recipe-real" || true)
+sed -E -e "s|$census_re|$stub/census|g" "$tmp/recipe-real" >"$tmp/recipe"
 cells=$(sed -n 's/.*for cell in \([^;]*\); do.*/\1/p' "$tmp/recipe")
-if [[ "$n_census" -ne 1 || "$n_stamp" -lt 5 || -z "$cells" ]] ||
-	grep -qE "$census_re|$stamp_re" "$tmp/recipe"; then
-	bad "stubs: expected 1 census call (found $n_census), a stamp per leg command (found $n_stamp) and the leg-3 cell list; Part B would not be hermetic"
+if [[ "$n_census" -ne 1 || "$n_wrapper" -lt 5 || -z "$cells" ]] ||
+	grep -qE "$census_re" "$tmp/recipe"; then
+	bad "stubs: expected 1 census call (found $n_census), dp-cargo.sh per leg command (found $n_wrapper) and the leg-3 cell list; Part B would not be hermetic"
 	echo "test-rust selftest: ${pass} passed, ${fail} failed"
 	exit 1
 fi
@@ -181,7 +194,7 @@ stub_run() {
 	: >"$tmp/$2.witness"
 	rc=0
 	run_recipe "$1" "$tmp/$2.out" "$tmp/state.$n" STUB_WITNESS="$tmp/$2.witness" \
-		STUB_FAIL="$3" STUB_LIST_CELLS="$cells" || rc=$?
+		STUB_FAIL="$3" STUB_LIST_CELLS="$cells" PKG_CONFIG="$stub/pkg-config" || rc=$?
 }
 witness() { tr '\n' ' ' <"$tmp/$1.witness" | sed 's/ $//'; }
 named() { sed -n 's/^  \(Leg [0-9]: .*\)$/\1/p' "$tmp/$1.out"; }

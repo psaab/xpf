@@ -17,10 +17,11 @@ unhandled traceback. The recipe now accumulates failures and names each
 (covered behaviorally by selftest.sh section 8l); _main maps OSError to
 `ERROR:` + exit 1 (covered here).
 
-F-148: userspace-dp built with whatever cargo resolved to while debian/rules
-claimed "pinned cargo". The pin is userspace-dp/rust-toolchain.toml,
-enforced explicitly by the Makefile (`$(CARGO) +<pin>` via
-build_support/dp-toolchain.sh).
+F-148 / #17300: userspace-dp built with whatever cargo resolved to while
+debian/rules claimed "pinned cargo". The pin is userspace-dp/rust-toolchain.toml,
+enforced explicitly by the Makefile via the single wrapper
+userspace-dp/build_support/dp-cargo.sh (which resolves the pin via
+dp-toolchain.sh and exports XPF_LINKED_LIBS_STAMP via linked-libs-stamp.sh).
 
 Red-green: every cell below FAILS on base a17a9c67f (same APIs — strictness
 absent, traceback escaping, pin files missing) and PASSES post-fix. minisign
@@ -180,7 +181,10 @@ class StrictSignManifestTests(unittest.TestCase):
                              "--seckey", "/nonexistent.sec"] + files)
         self.assertEqual(rc, 1)
         self.assertTrue(err.startswith("ERROR:"), err)
-        self.assertIn("minisign sign failed", err)
+        self.assertIn(
+            "minisign sign failed" if _HAVE_MINISIGN else "minisign not found",
+            err,
+        )
         self.assertNotIn("Traceback", err)
         self.assertEqual(Path(sums).read_bytes(), old_sums)
         self.assertEqual(os.stat(sums).st_mtime, sums_mtime)
@@ -579,30 +583,290 @@ class HelperPinTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("not usable", r.stderr)
 
-    def test_all_cargo_recipes_use_pinned_toolchain(self):
-        # kill: drop +$$pinned from a direct cargo run, add an unpinned cargo
-        # run, or stop passing the resolved pin to the census wrapper (which
-        # invokes cargo +<pin> internally and refuses live mode without it).
-        text = (_ROOT / "Makefile").read_text()
-        in_recipe = False
-        cargo_lines = []
-        for line in text.splitlines():
-            if re.match(r"^(build-userspace-dp|build-userspace-dp-debug-log"
-                        r"|test-rust):", line):
-                in_recipe = True
+    @staticmethod
+    def _logical_recipe_lines(makefile_text: str):
+        """Yield (target, start_lineno, joined_cmd) for every recipe command."""
+        target = "<none>"
+        lines = makefile_text.splitlines()
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(?!=)", line)
+            if m and not line.startswith("."):
+                target = m.group(1)
+                i += 1
                 continue
-            if in_recipe and line and not line[0].isspace() \
-                    and not line.startswith("#"):
-                in_recipe = False
-            if in_recipe and line.startswith("\t") and "cargo" in line.lower():
-                cargo_lines.append(line)
-        self.assertTrue(cargo_lines, "no cargo commands found in pinned recipes")
-        for line in cargo_lines:
-            self.assertIn("dp-toolchain.sh", line)
-            if "debug-leg-census.py" in line:
-                self.assertIn('--toolchain "$$pinned"', line)
-            else:
-                self.assertIn("+$$pinned", line)
+            if line.startswith("\t"):
+                start = i + 1
+                parts = [line]
+                while parts[-1].endswith("\\") and i + 1 < len(lines):
+                    parts[-1] = parts[-1][:-1]
+                    i += 1
+                    parts.append(lines[i])
+                joined = " ".join(p.strip() for p in parts)
+                if not joined.startswith("#"):
+                    yield target, start, joined
+            i += 1
+
+    @staticmethod
+    def _strip_echo_literals(cmd: str) -> str:
+        """Drop quoted arguments to echo so prose diagnostics do not look like cargo calls."""
+        return re.sub(
+            r"""\becho\s+(?:"[^"]*"|'[^']*')""",
+            "echo ",
+            cmd,
+        )
+
+    @classmethod
+    def _has_direct_cargo_invocation(cls, cmd: str) -> bool:
+        """True iff `cmd` invokes cargo / $(CARGO) directly (not via dp-cargo.sh).
+
+        CARGO="$(CARGO)" / CARGO=$(CARGO) env assignments and CARGO_TARGET_DIR
+        references are NOT direct cargo invocations.
+        """
+        scrubbed = cls._strip_echo_literals(cmd)
+        # Strip valid env assignments of the form `CARGO="$(CARGO)"` or `CARGO=$(CARGO)`
+        scrubbed = re.sub(
+            r"""\bCARGO=(?:"\$\(CARGO\)"|'\$\(CARGO\)'|\$\(CARGO\)|"\$\{CARGO\}"|\$\{CARGO\})""",
+            "",
+            scrubbed,
+        )
+        # Any remaining $(CARGO) or ${CARGO} is a direct invocation (e.g. `$(CARGO) build`).
+        if re.search(r"""\$\(CARGO\)|\$\{CARGO\}""", scrubbed):
+            return True
+        # Word-bounded `cargo <subcmd>` or `cargo +<toolchain>`.
+        if re.search(
+            r"""(?<![A-Za-z0-9_/-])\bcargo\s+(?:\+\S+|build|test|check|clippy|rustc|bench|run|metadata|doc|fetch|update|clean|install|nextest)\b""",
+            scrubbed,
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _audit_cargo_pin_contract(
+        cls, makefile_text: str, wrapper_text: str
+    ) -> list[str]:
+        """Audit Makefile + dp-cargo.sh against #9920 F-148 + #9726 + #17300."""
+        violations: list[str] = []
+        wrapped_targets: set[str] = set()
+        dp_wrapper = "userspace-dp/build_support/dp-cargo.sh"
+
+        for target, lineno, cmd in cls._logical_recipe_lines(makefile_text):
+            if "dp-toolchain.sh" in cmd:
+                violations.append(
+                    f"{target}:{lineno}: direct dp-toolchain.sh prelude remains; use {dp_wrapper}"
+                )
+            mentions_dp_manifest = "userspace-dp/Cargo.toml" in cmd
+            mentions_dp_runner = (
+                "scripts/rust-lint-baseline.py" in cmd
+                or "scripts/debug-leg-census.py" in cmd
+            )
+            mentions_other_manifest = bool(
+                re.search(r"--manifest-path\s+test/incus/[^\s]+/Cargo\.toml", cmd)
+            )
+            direct_cargo = cls._has_direct_cargo_invocation(cmd)
+
+            needs_wrapper = (
+                mentions_dp_manifest
+                or mentions_dp_runner
+                or (direct_cargo and not mentions_other_manifest)
+            )
+            if not needs_wrapper:
+                continue
+            if dp_wrapper not in cmd:
+                violations.append(
+                    f"{target}:{lineno}: missing {dp_wrapper} wrapper on cargo recipe: {cmd}"
+                )
+            if direct_cargo:
+                violations.append(
+                    f"{target}:{lineno}: direct unpinned cargo invocation present: {cmd}"
+                )
+            if dp_wrapper in cmd and not direct_cargo:
+                wrapped_targets.add(target)
+
+        required_targets = {
+            "build-userspace-dp",
+            "build-userspace-dp-debug-log",
+            "test-rust",
+            "test-xfrm-lifecycle",
+            "check-userspace-dt-needed",
+        }
+        missing_targets = sorted(required_targets - wrapped_targets)
+        if missing_targets:
+            violations.append(
+                f"expected wrapped cargo recipes missing from Makefile: {missing_targets}"
+            )
+
+        wrapper_code = "\n".join(
+            line for line in wrapper_text.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        if "dp-toolchain.sh" not in wrapper_code or "rust-toolchain.toml" not in wrapper_code:
+            violations.append(
+                "dp-cargo.sh must resolve userspace-dp/rust-toolchain.toml via dp-toolchain.sh (#9920)"
+            )
+        if "linked-libs-stamp.sh" not in wrapper_code or "export XPF_LINKED_LIBS_STAMP=" not in wrapper_code:
+            violations.append(
+                "dp-cargo.sh must compute and export XPF_LINKED_LIBS_STAMP via linked-libs-stamp.sh (#9726)"
+            )
+        if not re.search(r'exec\s+"\$\{?CARGO_BIN\}?"\s+"\+\$\{?pin\}?"\s+"\$@"', wrapper_code):
+            violations.append(
+                'dp-cargo.sh must exec "$CARGO_BIN" "+$pin" "$@" (#9920)'
+            )
+        return violations
+
+    def test_all_cargo_recipes_use_pinned_toolchain(self):
+        # kill: drop dp-cargo.sh from any userspace-dp cargo recipe, add an
+        # unpinned cargo run anywhere in Makefile, or drop the #9726 stamp
+        # from dp-cargo.sh (#17300).
+        makefile_text = (_ROOT / "Makefile").read_text()
+        wrapper_path = _ROOT / "userspace-dp" / "build_support" / "dp-cargo.sh"
+        self.assertTrue(wrapper_path.is_file(), "dp-cargo.sh is missing")
+        self.assertTrue(os.access(wrapper_path, os.X_OK), "dp-cargo.sh must be executable")
+        wrapper_text = wrapper_path.read_text()
+        violations = self._audit_cargo_pin_contract(makefile_text, wrapper_text)
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_pin_guard_mutation_matrix_17300(self):
+        # Verify the 3 original positive controls AND all 4 #17300 mutations
+        # (M1 test-xfrm-lifecycle, M2 check-userspace-dt-needed, M3 new recipe,
+        # M4 dropped #9726 stamp in dp-cargo.sh) all red the guard.
+        makefile_text = (_ROOT / "Makefile").read_text()
+        wrapper_text = (
+            _ROOT / "userspace-dp" / "build_support" / "dp-cargo.sh"
+        ).read_text()
+
+        # Positive control 1: unpinned cargo in build-userspace-dp.
+        m_pc1 = makefile_text.replace(
+            'CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh build --manifest-path userspace-dp/Cargo.toml --release',
+            '$(CARGO) build --manifest-path userspace-dp/Cargo.toml --release',
+            1,
+        )
+        self.assertNotEqual(m_pc1, makefile_text)
+        self.assertTrue(self._audit_cargo_pin_contract(m_pc1, wrapper_text))
+
+        # Positive control 2: unpinned cargo in build-userspace-dp-debug-log.
+        m_pc2 = makefile_text.replace(
+            'CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh build --manifest-path userspace-dp/Cargo.toml --release --features debug-log',
+            '$(CARGO) build --manifest-path userspace-dp/Cargo.toml --release --features debug-log',
+            1,
+        )
+        self.assertNotEqual(m_pc2, makefile_text)
+        self.assertTrue(self._audit_cargo_pin_contract(m_pc2, wrapper_text))
+
+        # Positive control 3: unpinned cargo in test-rust (Leg 0).
+        m_pc3 = makefile_text.replace(
+            'CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh check --manifest-path userspace-dp/Cargo.toml --benches',
+            '$(CARGO) check --manifest-path userspace-dp/Cargo.toml --benches',
+            1,
+        )
+        self.assertNotEqual(m_pc3, makefile_text)
+        self.assertTrue(self._audit_cargo_pin_contract(m_pc3, wrapper_text))
+
+        # M1: unpinned cargo in test-xfrm-lifecycle.
+        m1 = makefile_text.replace(
+            'XPF_REQUIRE_XFRM_LIFECYCLE=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release',
+            'XPF_REQUIRE_XFRM_LIFECYCLE=1 $(CARGO) test --manifest-path userspace-dp/Cargo.toml --release',
+            1,
+        )
+        self.assertNotEqual(m1, makefile_text)
+        self.assertTrue(self._audit_cargo_pin_contract(m1, wrapper_text))
+
+        # M2: unpinned cargo in check-userspace-dt-needed.
+        m2 = makefile_text.replace(
+            'CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh rustc --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp',
+            '"$(CARGO)" rustc --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp',
+            1,
+        )
+        self.assertNotEqual(m2, makefile_text)
+        self.assertTrue(self._audit_cargo_pin_contract(m2, wrapper_text))
+
+        # M3: new recipe invoking cargo without dp-cargo.sh (both manifest and bare forms).
+        m3a = makefile_text + "\nnew-unpinned-recipe:\n\t$(CARGO) test --manifest-path userspace-dp/Cargo.toml\n"
+        self.assertTrue(self._audit_cargo_pin_contract(m3a, wrapper_text))
+        m3b = makefile_text + "\nnew-bare-cargo:\n\tcargo test\n"
+        self.assertTrue(self._audit_cargo_pin_contract(m3b, wrapper_text))
+
+        # M4: dropped #9726 stamp in dp-cargo.sh.
+        m4 = wrapper_text.replace('export XPF_LINKED_LIBS_STAMP="$stamp"', "")
+        self.assertNotEqual(m4, wrapper_text)
+        self.assertTrue(self._audit_cargo_pin_contract(makefile_text, m4))
+
+    def test_dp_cargo_wrapper_behavior_17300(self):
+        # Behavioral check: real dp-cargo.sh resolves the pinned toolchain,
+        # exports a 32-hex XPF_LINKED_LIBS_STAMP, forwards args to `+<pin>`,
+        # supports `--exec`, and fails closed when stamp resolution fails.
+        wrapper = _ROOT / "userspace-dp" / "build_support" / "dp-cargo.sh"
+        with open(_ROOT / "userspace-dp" / "rust-toolchain.toml", "rb") as f:
+            expected_pin = tomllib.load(f)["toolchain"]["channel"]
+        d = tempfile.mkdtemp(prefix="xpf-17300-wrapper-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        for name, body in (
+            ("libxdp.a", "stub-libxdp-archive\n"),
+            ("libxdp.pc", "Name: libxdp\nVersion: 1.5.5\n"),
+            ("libbpf.pc", "Name: libbpf\nVersion: 1.5.0\n"),
+        ):
+            Path(os.path.join(d, name)).write_text(body)
+        stub_pc = os.path.join(d, "pkg-config")
+        Path(stub_pc).write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  "--modversion libxdp") echo "1.5.5" ;;\n'
+            f'  "--variable=libdir libxdp") echo "{d}" ;;\n'
+            f'  "--variable=pcfiledir libxdp") echo "{d}" ;;\n'
+            f'  "--variable=pcfiledir libbpf") echo "{d}" ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n'
+        )
+        os.chmod(stub_pc, 0o755)
+        stub_cargo = os.path.join(d, "cargo-stub")
+        Path(stub_cargo).write_text(
+            "#!/bin/sh\n"
+            'if [ "$2" = "--version" ]; then echo "cargo 0.0.0 (stub)"; exit 0; fi\n'
+            'printf "STAMP=%s\\nARGS=%s\\n" "${XPF_LINKED_LIBS_STAMP:-}" "$*"\n'
+        )
+        os.chmod(stub_cargo, 0o755)
+        env = dict(os.environ, CARGO=stub_cargo, PKG_CONFIG=stub_pc)
+
+        # Default mode: execs "$CARGO" "+$pin" "$@" with XPF_LINKED_LIBS_STAMP set.
+        r = subprocess.run(
+            [str(wrapper), "build", "--manifest-path", "userspace-dp/Cargo.toml", "--release"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out_lines = dict(line.split("=", 1) for line in r.stdout.strip().splitlines())
+        self.assertRegex(out_lines["STAMP"], r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(
+            out_lines["ARGS"],
+            f"+{expected_pin} build --manifest-path userspace-dp/Cargo.toml --release",
+        )
+
+        # --exec mode: exports CARGO, RUSTUP_TOOLCHAIN, XPF_RUST_TOOLCHAIN, XPF_LINKED_LIBS_STAMP.
+        r_exec = subprocess.run(
+            [
+                str(wrapper), "--exec", "sh", "-c",
+                'printf "CARGO=%s\\nRT=%s\\nXRT=%s\\nSTAMP=%s\\n" "$CARGO" "$RUSTUP_TOOLCHAIN" "$XPF_RUST_TOOLCHAIN" "$XPF_LINKED_LIBS_STAMP"',
+            ],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+        exec_lines = dict(line.split("=", 1) for line in r_exec.stdout.strip().splitlines())
+        self.assertEqual(exec_lines["CARGO"], stub_cargo)
+        self.assertEqual(exec_lines["RT"], expected_pin)
+        self.assertEqual(exec_lines["XRT"], expected_pin)
+        self.assertEqual(exec_lines["STAMP"], out_lines["STAMP"])
+
+        # Failing PKG_CONFIG must fail closed before execing cargo.
+        bad_pc = os.path.join(d, "pkg-config-fail")
+        Path(bad_pc).write_text("#!/bin/sh\nexit 1\n")
+        os.chmod(bad_pc, 0o755)
+        r_bad = subprocess.run(
+            [str(wrapper), "build"],
+            capture_output=True, text=True,
+            env=dict(os.environ, CARGO=stub_cargo, PKG_CONFIG=bad_pc),
+        )
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertNotIn("ARGS=", r_bad.stdout)
 
     def test_debian_rules_names_pin_file(self):
         # Tripwire only (comment text, weakest cell by design): the claim must

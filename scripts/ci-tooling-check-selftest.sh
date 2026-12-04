@@ -49,6 +49,7 @@ mkdir -p "$SCRATCH/fixture"
 	done
 	mkdir -p "$SCRATCH/fixture/userspace-dp/build_support"
 	cp userspace-dp/build_support/dp-toolchain.sh \
+		userspace-dp/build_support/dp-cargo.sh \
 		"$SCRATCH/fixture/userspace-dp/build_support/"
 	cp docs/install-images.md "$SCRATCH/fixture/docs/"
 	cp Makefile "$SCRATCH/fixture/"

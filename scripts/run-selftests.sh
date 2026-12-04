@@ -201,6 +201,7 @@ scripts/dist/selftest.sh
 scripts/dist/install.sh
 scripts/dist/build-apt-repo.sh
 userspace-dp/build_support/dp-toolchain.sh
+userspace-dp/build_support/dp-cargo.sh
 scripts/run-selftests.sh
 scripts/mutate-lib.sh
 scripts/mutate.sh
