@@ -190,6 +190,8 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				// does need a statement here, or its packed spelling is never
 				// compared against its braced one at all.
 				"no-nat-traversal": "no-nat-traversal",
+				// #18771 Slice A: plain-container DPD head (args==0, no `second` loop).
+				"dead-peer-detection": "dead-peer-detection",
 			},
 			second: map[string]string{
 				"address":            "address 192.0.2.9",
@@ -205,9 +207,10 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			read: func(c *Config) string {
 				out := ""
 				for _, g := range c.Security.IPsec.Gateways {
-					out += fmt.Sprintf("addr=%q la=%q pol=%q ext=%q cert=%q ver=%q nat=%q nonat=%v local=%q/%q remote=%q/%q",
+					out += fmt.Sprintf("addr=%q la=%q pol=%q ext=%q cert=%q ver=%q nat=%q nonat=%v dpd=%v/%q local=%q/%q remote=%q/%q",
 						g.Address, g.LocalAddress, g.IKEPolicy, g.ExternalIface,
 						g.LocalCertificate, g.Version, g.NATTraversal, g.NoNATTraversal,
+						g.DPDEnable, g.DeadPeerDetect,
 						g.LocalIDType, g.LocalIDValue, g.RemoteIDType, g.RemoteIDValue)
 				}
 				if out == "" {
@@ -236,6 +239,8 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				// does need a statement here, or its packed spelling is never
 				// compared against its braced one at all.
 				"no-nat-traversal": "no-nat-traversal",
+				// #18771 Slice A: plain-container DPD head (args==0, no `second` loop).
+				"dead-peer-detection": "dead-peer-detection",
 			},
 			second: map[string]string{
 				"address":            "address 192.0.2.9",
@@ -251,9 +256,10 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			read: func(c *Config) string {
 				out := ""
 				for _, g := range c.Security.IPsec.Gateways {
-					out += fmt.Sprintf("addr=%q la=%q pol=%q ext=%q cert=%q ver=%q nat=%q nonat=%v local=%q/%q remote=%q/%q",
+					out += fmt.Sprintf("addr=%q la=%q pol=%q ext=%q cert=%q ver=%q nat=%q nonat=%v dpd=%v/%q local=%q/%q remote=%q/%q",
 						g.Address, g.LocalAddress, g.IKEPolicy, g.ExternalIface,
 						g.LocalCertificate, g.Version, g.NATTraversal, g.NoNATTraversal,
+						g.DPDEnable, g.DeadPeerDetect,
 						g.LocalIDType, g.LocalIDValue, g.RemoteIDType, g.RemoteIDValue)
 				}
 				if out == "" {
@@ -911,10 +917,12 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				// reach the splitter at all; the braced one lands in the #8850
 				// decline branch.
 				"address-set": "address-set s1 address a1",
+				"description": "description zone-book-1",
 			},
 			second: map[string]string{
 				"address":     "address a2 10.0.0.2/32",
 				"address-set": "address-set s2 address a1",
+				"description": "description zone-book-2",
 			},
 			read: func(c *Config) string {
 				for _, z := range c.Security.Zones {
@@ -922,6 +930,9 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 						return "<no book>"
 					}
 					var names []string
+					if z.AddressBook.Description != "" {
+						names = append(names, "desc:"+z.AddressBook.Description)
+					}
 					for k := range z.AddressBook.Addresses {
 						names = append(names, k)
 					}
@@ -947,16 +958,21 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				// reach the splitter at all; the braced one lands in the #8850
 				// decline branch.
 				"address-set": "address-set s1 address a1",
+				"description": "description global-book-1",
 			},
 			second: map[string]string{
 				"address":     "address a2 10.0.0.2/32",
 				"address-set": "address-set s2 address a1",
+				"description": "description global-book-2",
 			},
 			read: func(c *Config) string {
 				if c.Security.AddressBook == nil {
 					return "<no book>"
 				}
 				var names []string
+				if c.Security.AddressBook.Description != "" {
+					names = append(names, "desc:"+c.Security.AddressBook.Description)
+				}
 				for k := range c.Security.AddressBook.Addresses {
 					names = append(names, k)
 				}
@@ -980,6 +996,7 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				"address":     "address a1 10.0.0.1/32",
 				"address-set": "address-set s1 address a1",
 				"attach":      "attach zone trust",
+				"description": "description named-book-1",
 			},
 			// Note: Loop 2 skips `!ln.multi && ln.args < 1`, so `attach+attach`
 			// is not driven by `second`; two-instance `attach` is directly
@@ -987,6 +1004,7 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			second: map[string]string{
 				"address":     "address a2 10.0.0.2/32",
 				"address-set": "address-set s2 address a1",
+				"description": "description named-book-2",
 			},
 			read: func(c *Config) string {
 				nb := c.Security.NamedAddressBooks["b1"]
@@ -994,6 +1012,9 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 					return "<no book>"
 				}
 				var names []string
+				if nb.Description != "" {
+					names = append(names, "desc:"+nb.Description)
+				}
 				for k := range nb.Addresses {
 					names = append(names, k)
 				}
@@ -1038,16 +1059,18 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			open:   "policy p1",
 			closer: " } }",
 			stmts: map[string]string{
-				"mode":           "mode main",
-				"pre-shared-key": "pre-shared-key ascii-text SEKRIT",
-				"proposals":      "proposals pr1",
-				"proposal-set":   "proposal-set standard",
+				"local-certificate": "local-certificate cert1",
+				"mode":              "mode main",
+				"pre-shared-key":    "pre-shared-key ascii-text SEKRIT",
+				"proposals":         "proposals pr1",
+				"proposal-set":      "proposal-set standard",
 			},
 			second: map[string]string{
-				"mode":           "mode aggressive",
-				"pre-shared-key": "pre-shared-key ascii-text SEKRIT2",
-				"proposal-set":   "proposal-set basic",
-				"proposals":      "proposals pr2",
+				"local-certificate": "local-certificate cert2",
+				"mode":              "mode aggressive",
+				"pre-shared-key":    "pre-shared-key ascii-text SEKRIT2",
+				"proposal-set":      "proposal-set basic",
+				"proposals":         "proposals pr2",
 			},
 			read: func(c *Config) string {
 				out := ""
@@ -1062,8 +1085,8 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 					// unobservable in every comparison in this cell, not just
 					// the two-instance one. Length distinguishes the fixtures
 					// without printing the secret into a failure message.
-					out += fmt.Sprintf("mode=%q psklen=%d props=%v pset=%q",
-						p.Mode, len(p.PSK.Reveal()), p.Proposals, p.ProposalSet)
+					out += fmt.Sprintf("mode=%q cert=%q psklen=%d props=%v pset=%q",
+						p.Mode, p.LocalCertificate, len(p.PSK.Reveal()), p.Proposals, p.ProposalSet)
 				}
 				return out
 			},
@@ -1189,9 +1212,12 @@ func TestPackedOptInHoldsForEveryLeafPair8768(t *testing.T) {
 	// registered still fails. Nested elision is owned by the #8850 d2 work, not
 	// by the opt-in; when that lands, these entries must be deleted, not updated.
 	divergesByNestedElision := map[string]bool{
-		"security/zones/security-zone/address-book address-set+address": true,
-		"security/address-book/global address-set+address":              true,
-		"security/address-book/* address-set+address":                   true,
+		"security/zones/security-zone/address-book address-set+address":     true,
+		"security/address-book/global address-set+address":                  true,
+		"security/address-book/* address-set+address":                       true,
+		"security/zones/security-zone/address-book address-set+description": true,
+		"security/address-book/global address-set+description":              true,
+		"security/address-book/* address-set+description":                   true,
 		// The reverse order, which surfaced only once the fixture was written
 		// FLAT and the parse guard above stopped the arm failing silently.
 		// Re-derived against origin/master rather than carried over:

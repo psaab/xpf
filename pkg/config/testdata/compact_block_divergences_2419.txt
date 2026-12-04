@@ -307,10 +307,6 @@
 #
 bridge-domains xpfname domain-type	partial
 bridge-domains xpfname routing-interface	partial
-firewall family any filter xpfarg interface-specific	empty
-firewall family inet filter xpfarg interface-specific	empty
-firewall family inet6 filter xpfarg interface-specific	empty
-firewall filter xpfarg interface-specific	empty
 firewall policer xpfarg logical-interface-policer	empty
 forwarding-options allow-dataplane-sleep	empty
 interfaces xpfname aggregated-ether-options lacp active	empty
@@ -338,18 +334,11 @@ routing-instances xpfname protocols bgp graceful-restart	empty
 routing-instances xpfname protocols bgp log-updown	empty
 routing-instances xpfname protocols bgp multipath ibgp	empty
 routing-instances xpfname protocols bgp multipath multiple-as	empty
-security address-book global description	empty
-security address-book xpfname description	empty
-security ike policy xpfarg local-certificate	empty
-security log report	empty
 security log source-address	empty
 security nat destination pool xpfarg port	empty
 security nat source pool xpfarg port	empty
 security pki ca-profile	empty
 security pki ca-profile xpfarg ca-identity	empty
-security pki ca-profile xpfarg enrollment retry	empty
-security pki ca-profile xpfarg enrollment retry-interval	empty
-security pki ca-profile xpfarg revocation-check crl url	empty
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg scheduler-name	empty
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg then permit	empty
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg then reject	empty
@@ -359,7 +348,6 @@ security policies global policy xpfarg then reject	empty
 security zones functional-zone management description	empty
 security zones functional-zone management interfaces	empty
 security zones functional-zone management screen	empty
-security zones security-zone xpfarg address-book description	empty
 security zones security-zone xpfarg advance-policy-based-routing-profile	empty
 security zones security-zone xpfarg advanced-connection-tracking mode	partial
 security zones security-zone xpfarg advanced-connection-tracking timeout	partial

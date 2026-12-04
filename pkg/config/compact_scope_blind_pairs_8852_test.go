@@ -159,6 +159,15 @@ var knownBlindScopePairs8852 = map[string]string{
 	// pinned by TestNamedAddressBookPackedRun19203 and
 	// TestPackedOptInHoldsForEveryLeafPair8768 (`security/address-book/*`).
 	"address-book attach": "plain-container",
+	// #18771 Slice A: two-level security plain-container admissions; each head
+	// is a plain container with no single-arg leaf site in arm 2, so equivalence
+	// is pinned by TestTwoLevelSecuritySliceA18771 (braced vs two-level packed
+	// with positive controls).
+	"gateway dead-peer-detection":   "plain-container",
+	"source pool-utilization-alarm": "plain-container",
+	"ca-profile enrollment":         "plain-container",
+	"ca-profile revocation-check":   "plain-container",
+	"revocation-check crl":          "plain-container",
 	// #10078: tcp-mss is now a declared kind container so the arm can reject
 	// misspelled kinds while its value tail stays opaque. The compact census
 	// therefore sees a plain container again and emits no site for this pair.

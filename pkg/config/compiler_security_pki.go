@@ -25,7 +25,13 @@ func compilePKI(node *Node, sec *SecurityConfig) {
 				prof.CAIDentity = nodeVal(c)
 			case "enrollment":
 				// #19200: expand lenient-path packed/nested leaf runs (`retry -> retry-interval`).
-				for _, e := range expandResolvingRuns9792(c.Children, pkiCAProfileEnrollmentSchema9792()) {
+				// #18771: also expand a one-level packed tail (`enrollment url|retry|retry-interval <v>;`)
+				// produced when `ca-profile <p> enrollment ...;` folds.
+				enrollChildren := c.Children
+				if len(c.Keys) >= 2 {
+					enrollChildren = append([]*Node{{Keys: c.Keys[1:]}}, enrollChildren...)
+				}
+				for _, e := range expandResolvingRuns9792(enrollChildren, pkiCAProfileEnrollmentSchema9792()) {
 					switch e.Name() {
 					case "url":
 						prof.EnrollmentURL = nodeVal(e)
@@ -35,23 +41,22 @@ func compilePKI(node *Node, sec *SecurityConfig) {
 						prof.EnrollmentRetryInterval = nodeVal(e)
 					}
 				}
-				// Flat form: enrollment url <u> packs onto Keys.
-				if len(c.Keys) >= 3 && c.Keys[1] == "url" {
-					prof.EnrollmentURL = c.Keys[2]
-				}
 			case "revocation-check":
 				for _, r := range c.Children {
 					switch r.Name() {
 					case "crl":
 						prof.RevocationCheck = "crl"
 						// #19200: expand lenient-path packed/nested leaf runs (`refresh-interval -> url`).
-						for _, cr := range expandResolvingRuns9792(r.Children, pkiCAProfileRevocationCRLSchema9792()) {
+						// #18771: also expand a one-level packed tail (`crl url <u>;`)
+						// produced when `revocation-check crl url <u>;` folds.
+						crlChildren := r.Children
+						if len(r.Keys) >= 2 {
+							crlChildren = append([]*Node{{Keys: r.Keys[1:]}}, crlChildren...)
+						}
+						for _, cr := range expandResolvingRuns9792(crlChildren, pkiCAProfileRevocationCRLSchema9792()) {
 							if cr.Name() == "url" {
 								prof.CRLURL = nodeVal(cr)
 							}
-						}
-						if len(r.Keys) >= 2 {
-							// crl url <u> packed (handled below generically)
 						}
 					case "use-ocsp":
 						prof.RevocationCheck = "use-ocsp"
@@ -60,17 +65,13 @@ func compilePKI(node *Node, sec *SecurityConfig) {
 					}
 				}
 				// Flat leaf form: revocation-check crl (leaf with child crl,
-				// or Keys carrying the mode token).
-				if len(c.Keys) >= 2 && prof.RevocationCheck == "" {
+				// or Keys carrying the mode token). Always last-wins so folded
+				// sibling overrides (`revocation-check crl; revocation-check
+				// disable;`) match braced semantics.
+				if len(c.Keys) >= 2 {
 					switch c.Keys[1] {
 					case "crl", "use-ocsp", "disable":
 						prof.RevocationCheck = c.Keys[1]
-					}
-				}
-				if v := nodeVal(c); prof.RevocationCheck == "" {
-					switch v {
-					case "crl", "use-ocsp", "disable":
-						prof.RevocationCheck = v
 					}
 				}
 			}

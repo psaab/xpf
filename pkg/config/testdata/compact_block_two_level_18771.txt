@@ -28,10 +28,6 @@
 bridge-domains xpfname domain-type	COMMITS-DIFFERENT
 bridge-domains xpfname interface	UNCLASSIFIED
 bridge-domains xpfname routing-interface	COMMITS-DIFFERENT
-firewall family any filter xpfarg interface-specific	COMMITS-DIFFERENT
-firewall family inet6 filter xpfarg interface-specific	COMMITS-DIFFERENT
-firewall family inet filter xpfarg interface-specific	COMMITS-DIFFERENT
-firewall filter xpfarg interface-specific	COMMITS-DIFFERENT
 firewall policer xpfarg if-exceeding bandwidth-limit	UNCLASSIFIED
 firewall policer xpfarg if-exceeding burst-size-limit	UNCLASSIFIED
 firewall policer xpfarg logical-interface-policer	UNCLASSIFIED
@@ -133,31 +129,16 @@ schedulers scheduler xpfarg wednesday all-day	COMMITS-DIFFERENT
 schedulers scheduler xpfarg wednesday exclude	COMMITS-DIFFERENT
 schedulers scheduler xpfarg wednesday start-time	COMMITS-DIFFERENT
 schedulers scheduler xpfarg wednesday stop-time	COMMITS-DIFFERENT
-security address-book global description	COMMITS-DIFFERENT
 security address-book xpfname address-set	COMMITS-DIFFERENT
 security address-book xpfname description	COMMITS-DIFFERENT
 security dynamic-address address-name xpfarg profile fail-mode	UNCLASSIFIED
 security dynamic-address address-name xpfarg profile feed-name	UNCLASSIFIED
-security ike gateway xpfarg dead-peer-detection always-send	COMMITS-DIFFERENT
-security ike gateway xpfarg dead-peer-detection interval	COMMITS-DIFFERENT
-security ike gateway xpfarg dead-peer-detection optimized	COMMITS-DIFFERENT
-security ike gateway xpfarg dead-peer-detection probe-idle-tunnel	COMMITS-DIFFERENT
-security ike gateway xpfarg dead-peer-detection threshold	COMMITS-DIFFERENT
 security ike gateway xpfarg dynamic hostname	UNCLASSIFIED
-security ike policy xpfarg local-certificate	COMMITS-DIFFERENT
-security ipsec gateway xpfarg dead-peer-detection always-send	COMMITS-DIFFERENT
-security ipsec gateway xpfarg dead-peer-detection interval	COMMITS-DIFFERENT
-security ipsec gateway xpfarg dead-peer-detection optimized	COMMITS-DIFFERENT
-security ipsec gateway xpfarg dead-peer-detection probe-idle-tunnel	COMMITS-DIFFERENT
-security ipsec gateway xpfarg dead-peer-detection threshold	COMMITS-DIFFERENT
 security ipsec gateway xpfarg dynamic hostname	UNCLASSIFIED
-security log report	COMMITS-DIFFERENT
 security log source-address	COMMITS-DIFFERENT
 security nat destination pool xpfarg port	UNCLASSIFIED
 security nat nat64 rule-set xpfarg match source-address-name	UNCLASSIFIED
 security nat nat64 rule-set xpfarg match source-address	UNCLASSIFIED
-security nat source pool-utilization-alarm clear-threshold	UNCLASSIFIED
-security nat source pool-utilization-alarm raise-threshold	COMMITS-DIFFERENT
 security nat source pool xpfarg persistent-nat inactivity-timeout	COMMITS-DIFFERENT
 security nat source pool xpfarg persistent-nat permit	COMMITS-DIFFERENT
 security nat source pool xpfarg port no-random-allocation	COMMITS-DIFFERENT
@@ -166,12 +147,6 @@ security nat source pool xpfarg port random-allocation	COMMITS-DIFFERENT
 security nat source pool xpfarg port	UNCLASSIFIED
 security pki ca-profile	COMMITS-DIFFERENT
 security pki ca-profile xpfarg ca-identity	COMMITS-DIFFERENT
-security pki ca-profile xpfarg enrollment retry	COMMITS-DIFFERENT
-security pki ca-profile xpfarg enrollment retry-interval	COMMITS-DIFFERENT
-security pki ca-profile xpfarg enrollment url	COMMITS-DIFFERENT
-security pki ca-profile xpfarg revocation-check crl url	COMMITS-DIFFERENT
-security pki ca-profile xpfarg revocation-check disable	COMMITS-DIFFERENT
-security pki ca-profile xpfarg revocation-check use-ocsp	COMMITS-DIFFERENT
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match application	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address-excluded	UNCLASSIFIED
 security policies from-zone xpfarg xpfarg xpfarg policy xpfarg match destination-address	UNCLASSIFIED
@@ -199,7 +174,6 @@ security zones functional-zone management interfaces	UNCLASSIFIED
 security zones functional-zone management interfaces xpfname host-inbound-traffic protocols	UNCLASSIFIED
 security zones functional-zone management interfaces xpfname host-inbound-traffic system-services	UNCLASSIFIED
 security zones functional-zone management screen	UNCLASSIFIED
-security zones security-zone xpfarg address-book description	COMMITS-DIFFERENT
 security zones security-zone xpfarg advanced-connection-tracking mode	REFUSED
 security zones security-zone xpfarg advanced-connection-tracking timeout	REFUSED
 security zones security-zone xpfarg advanced-connection-tracking track-all-policies-to-this-zone	REFUSED

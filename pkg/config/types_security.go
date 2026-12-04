@@ -1034,6 +1034,11 @@ type NATConfig struct {
 	NATv6v4              *NATv6v4Config // natv6v4 options
 	PoolUtilizationAlarm *PoolUtilizationAlarmConfig
 	ProxyARP             []*ProxyARPEntry
+	// poolAlarmClearExplicit tracks whether any `source` / `nat` block
+	// explicitly authored `clear-threshold` (#18771), so a later sibling
+	// `nat {}` block never overwrites an explicit (or invalid #2079) clear
+	// threshold with the #4077 raise-only hysteresis default.
+	poolAlarmClearExplicit bool
 	// SourceInterfacePortOverloadingOff records `security nat source interface
 	// port-overloading off` (#4291). Junos `off` disables source-port reuse
 	// across destinations (a src-port-uniqueness hardening posture). xpf accepts

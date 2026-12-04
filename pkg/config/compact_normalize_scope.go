@@ -1982,6 +1982,10 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"tcp-session time-wait-state",
 		"tcp-session rst-invalidate-session",
 		"tcp-session fin-invalidate-session",
+		// #18771 Slice A (per-pair rationale and #8690/#8880 measurements in docs/log/18771.md).
+		"filter interface-specific", "gateway dead-peer-detection", "policy local-certificate",
+		"source pool-utilization-alarm", "ca-profile enrollment", "ca-profile revocation-check",
+		"revocation-check crl", "global description", "address-book description", "log report",
 		"vpn-monitor optimized":
 		return true
 	}

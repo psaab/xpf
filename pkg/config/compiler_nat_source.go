@@ -62,6 +62,13 @@ func compileNAT(node *Node, sec *SecurityConfig) error {
 	}); err != nil {
 		return err
 	}
+	// #4077/#18771: synthesize the raise-only clear-threshold default only when
+	// no sibling `source` or `nat` block has explicitly authored
+	// `clear-threshold`, so a later `nat {}` block never clobbers an explicit
+	// (or invalid #2079) clear threshold.
+	if alarm := sec.NAT.PoolUtilizationAlarm; alarm != nil && alarm.RaiseThreshold > 0 && !sec.NAT.poolAlarmClearExplicit {
+		alarm.ClearThreshold = defaultPoolAlarmClearThreshold(alarm.RaiseThreshold)
+	}
 	finalizeSourceNATPools(sec)
 
 	if err := forEachChild(node.Children, "destination", func(dstNode *Node) error {
@@ -1075,62 +1082,78 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 		sec.NAT.SourcePools[pool.Name] = pool
 	}
 
-	// Parse pool-utilization-alarm
-	if alarmNode := node.FindChild("pool-utilization-alarm"); alarmNode != nil {
-		// #10327: the alarm body is now modeled so the security closed-world
-		// walker can admit its leaves. Mirror the schema walk's packed-run
-		// expansion before reading children; otherwise SetPath's
-		// `raise-threshold 80 clear-threshold 55` chain leaves clear nested under
-		// raise and the compiler silently falls back to its raise-only default.
-		alarmChildren := alarmNode.Children
-		if alarmSchema := refNATSourcePoolUtilAlarm.resolve(); alarmSchema != nil {
-			alarmChildren = expandFlatRun(alarmChildren, alarmSchema)
+	// Parse pool-utilization-alarm (iterate every sibling so folded
+	// `source pool-utilization-alarm raise-threshold ...; source
+	// pool-utilization-alarm clear-threshold ...;` lines merge cleanly, #18771).
+	// Default-clear synthesis runs once in compileNAT after all `source` blocks.
+	if alarmNodes := node.FindChildren("pool-utilization-alarm"); len(alarmNodes) > 0 {
+		alarm := sec.NAT.PoolUtilizationAlarm
+		if alarm == nil {
+			alarm = &PoolUtilizationAlarmConfig{}
 		}
-		alarm := &PoolUtilizationAlarmConfig{}
-		// clearSet records whether the operator explicitly provided a
-		// clear-threshold token. Junos makes clear-threshold OPTIONAL: a
-		// raise-only alarm is legal (#4077). When it is omitted we default it
-		// to a hysteresis margin below raise (defaultPoolAlarmClearThreshold),
-		// so the raise-only config compiles AND the runtime monitor enables the
-		// alarm (it treats clear<=0 as disabled). An EXPLICIT clear-threshold —
-		// even an invalid one like 0 or >= raise — is preserved verbatim so the
-		// commit gate still rejects it.
-		clearSet := false
-		for _, ap := range alarmChildren {
-			switch ap.Name() {
-			case "raise-threshold":
-				if v := nodeVal(ap); v != "" {
-					if n, err := strconv.Atoi(v); err == nil {
-						alarm.RaiseThreshold = n
+		alarmSchema := refNATSourcePoolUtilAlarm.resolve()
+		for _, alarmNode := range alarmNodes {
+			// #10327: the alarm body is now modeled so the security closed-world
+			// walker can admit its leaves. Mirror the schema walk's packed-run
+			// expansion before reading children; otherwise SetPath's
+			// `raise-threshold 80 clear-threshold 55` chain leaves clear nested under
+			// raise and the compiler silently falls back to its raise-only default.
+			alarmChildren := alarmNode.Children
+			if alarmSchema != nil {
+				alarmChildren = expandFlatRun(alarmChildren, alarmSchema)
+			}
+			for _, ap := range alarmChildren {
+				switch ap.Name() {
+				case "raise-threshold":
+					if v := nodeVal(ap); v != "" {
+						if n, err := strconv.Atoi(v); err == nil {
+							alarm.RaiseThreshold = n
+						} else {
+							alarm.RaiseThreshold = 0
+						}
+					} else {
+						alarm.RaiseThreshold = 0
+					}
+				case "clear-threshold":
+					sec.NAT.poolAlarmClearExplicit = true
+					if v := nodeVal(ap); v != "" {
+						if n, err := strconv.Atoi(v); err == nil {
+							alarm.ClearThreshold = n
+						} else {
+							alarm.ClearThreshold = 0
+						}
+					} else {
+						alarm.ClearThreshold = 0
 					}
 				}
-			case "clear-threshold":
-				clearSet = true
-				if v := nodeVal(ap); v != "" {
-					if n, err := strconv.Atoi(v); err == nil {
-						alarm.ClearThreshold = n
+			}
+			// Also handle flat keys: pool-utilization-alarm raise-threshold 80 clear-threshold 70
+			for i := 1; i < len(alarmNode.Keys); i++ {
+				if alarmNode.Keys[i] == "raise-threshold" {
+					if i+1 < len(alarmNode.Keys) {
+						if n, err := strconv.Atoi(alarmNode.Keys[i+1]); err == nil {
+							alarm.RaiseThreshold = n
+						} else {
+							alarm.RaiseThreshold = 0
+						}
+						i++
+					} else {
+						alarm.RaiseThreshold = 0
+					}
+				} else if alarmNode.Keys[i] == "clear-threshold" {
+					sec.NAT.poolAlarmClearExplicit = true
+					if i+1 < len(alarmNode.Keys) {
+						if n, err := strconv.Atoi(alarmNode.Keys[i+1]); err == nil {
+							alarm.ClearThreshold = n
+						} else {
+							alarm.ClearThreshold = 0
+						}
+						i++
+					} else {
+						alarm.ClearThreshold = 0
 					}
 				}
 			}
-		}
-		// Also handle flat keys: pool-utilization-alarm raise-threshold 80 clear-threshold 70
-		for i := 1; i < len(alarmNode.Keys); i++ {
-			if alarmNode.Keys[i] == "raise-threshold" && i+1 < len(alarmNode.Keys) {
-				if n, err := strconv.Atoi(alarmNode.Keys[i+1]); err == nil {
-					alarm.RaiseThreshold = n
-				}
-			}
-			if alarmNode.Keys[i] == "clear-threshold" && i+1 < len(alarmNode.Keys) {
-				clearSet = true
-				if n, err := strconv.Atoi(alarmNode.Keys[i+1]); err == nil {
-					alarm.ClearThreshold = n
-				}
-			}
-		}
-		// Raise-only config: default the clear-threshold to a hysteresis margin
-		// below raise so the alarm is usable without an explicit clear.
-		if alarm.RaiseThreshold > 0 && !clearSet {
-			alarm.ClearThreshold = defaultPoolAlarmClearThreshold(alarm.RaiseThreshold)
 		}
 		sec.NAT.PoolUtilizationAlarm = alarm
 	}
