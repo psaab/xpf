@@ -27,11 +27,13 @@ import (
 //
 //   - The transfer committed: this node has been demoted by the transfer's
 //     own #5640 fence; the peer's reply is returned.
-//   - The proxy deadline was RECONCILED (#15081/#16432) from this node's
-//     cached heartbeat view of the peer: that outcome is returned exactly as
-//     the node-targeted form returns it, and nothing resigns. A reconciled
-//     "committed" is this node's view, not the peer's answer; resigning on a
-//     stale "peer is primary" bit would leave the group ownerless.
+//   - The proxy deadline was RECONCILED (#15081/#16432/#19033) from this
+//     node's cached heartbeat view of the peer: that outcome is returned
+//     exactly as the node-targeted form returns it, and nothing resigns.
+//     When this node is still primary, peerclient.Reconcile returns
+//     codes.Unknown (verify ownership before retrying) rather than OK: a
+//     stale cached "peer is primary" bit neither claims the group moved nor
+//     authorizes a resign.
 //   - The peer ACTUALLY replied success but this node is STILL primary at
 //     the SAME epoch: the peer answered "already primary", i.e. both nodes
 //     claim the RG. The frontend runs the local resign fenced to that epoch
@@ -48,9 +50,12 @@ import (
 //     epoch: ownership changed during the request (a newer move or an
 //     automatic election). No resign; codes.Aborted
 //     (UntargetedSupersededMessage).
-//   - A derived local resign finds this node NO LONGER primary (the peer
-//     claimed the group while the request ran): OK, with
-//     UntargetedNoLongerPrimaryMessage naming the owner; nothing resigns.
+//   - A derived local resign finds this node NO LONGER primary (the group
+//     already left while the request ran): nothing resigns. When the peer
+//     reports primary, OK with UntargetedNoLongerPrimaryMessage naming the
+//     owner; when no node reports primary yet (ownerless / mid-election),
+//     codes.Unknown (#19033) with the verify-before-retry text so a
+//     status-checking client does not read OK as "moved".
 //   - The request never reached the peer: the #18585 cross-node clock refusal
 //     stopped it before any fabric RPC, or NO fabric address accepted a TCP
 //     connection (peerclient.ProbeFabricTCP, the one transport-absence test
@@ -141,19 +146,23 @@ func UntargetedSupersededMessage(rg, targetNode int, peerReply string) string {
 	return m + ". Check `show chassis cluster status` before retrying"
 }
 
-// UntargetedNoLongerPrimaryMessage is the reply (OK) when a local resign the
+// UntargetedNoLongerPrimaryMessage is the reply when a local resign the
 // untargeted transfer path derived finds this node no longer primary for rg:
-// the group already left this node while the request ran (the peer claimed
-// it), which is what the operator asked for, so nothing is resigned.
+// the group already left this node while the request ran, so nothing is
+// resigned. When ownerNode >= 0 the peer reports primary and frontends return
+// OK; when ownerNode < 0 no node reports primary yet (group is ownerless /
+// mid-election) and frontends return codes.Unknown (#19033) so a
+// status-checking client is not misled into reading OK as "moved".
 // localState is this node's state now; ownerNode is the node the heartbeat
 // view reports primary, or -1 when none does yet.
 func UntargetedNoLongerPrimaryMessage(rg int, localState string, ownerNode int) string {
-	owner := "no node reports it primary yet (an election is in progress)"
 	if ownerNode >= 0 {
-		owner = fmt.Sprintf("node %d reports it primary", ownerNode)
+		return fmt.Sprintf("Redundancy group %d is no longer primary on this node (now %s); node %d reports it primary. "+
+			"Nothing to resign: the group already left this node during the request", rg, localState, ownerNode)
 	}
-	return fmt.Sprintf("Redundancy group %d is no longer primary on this node (now %s); %s. "+
-		"Nothing to resign: the group already left this node during the request", rg, localState, owner)
+	return fmt.Sprintf("Redundancy group %d is no longer primary on this node (now %s); no node reports it primary yet "+
+		"(an election is in progress). Nothing to resign: the group already left this node during the request. "+
+		"Check `show chassis cluster status` before retrying", rg, localState)
 }
 
 // RefusalClass selects the next step UntargetedTransferRefusal offers.
@@ -171,7 +180,8 @@ const (
 	// takeover readiness before the commit.
 	RefusalReadiness
 	// RefusalInProgress: another failover of the group is already running on
-	// the peer; wait for it, then decide.
+	// the peer or on this node (relayed back by the peer); wait for it, then
+	// decide.
 	RefusalInProgress
 )
 
@@ -196,9 +206,9 @@ func UntargetedTransferRefusal(rg, targetNode int, class RefusalClass, peerMessa
 			"included, and is safe only once node %d shows Takeover ready: yes; with a peer that is not ready "+
 			"it leaves the groups owned by neither node", targetNode, rg, targetNode)
 	case RefusalInProgress:
-		return head + fmt.Sprintf("another failover of redundancy group %d is already running on node %d. "+
+		return head + fmt.Sprintf("another failover of redundancy group %d is already running on %s. "+
 			"Wait for it to finish, check `show chassis cluster status`, and retry only if the group is not "+
-			"where you want it", rg, targetNode)
+			"where you want it", rg, inProgressHolderLabel(targetNode, peerMessage))
 	default:
 		return head + fmt.Sprintf("check the fabric path to node %d (`show chassis cluster status` monitor "+
 			"failures, fab0 reachability) and retry", targetNode)
@@ -223,4 +233,28 @@ func ClassifyRefusal(codeName, msg string) RefusalClass {
 	default:
 		return RefusalTransport
 	}
+}
+
+// inProgressRelayedFromLocal reports whether peerMessage is a SessionSync
+// failoverAckError relay (pkg/cluster/sync_failover.go) carrying THIS node's
+// own reservation refusal back from the peer (#19033). From the peer's
+// perspective "peer" is this node (1 - targetNode).
+func inProgressRelayedFromLocal(peerMessage string) bool {
+	return strings.Contains(peerMessage, "peer rejected failover ") ||
+		strings.Contains(peerMessage, "peer failed failover ") ||
+		(strings.Contains(peerMessage, "failover request for ") && strings.Contains(peerMessage, " aborted: "))
+}
+
+// inProgressHolderLabel names the node holding the in-progress failover
+// reservation (#19033): this node (1 - targetNode) when the peer relayed back
+// a remote-failover refusal from this node, or targetNode when the peer itself
+// holds the reservation.
+func inProgressHolderLabel(targetNode int, peerMessage string) string {
+	if inProgressRelayedFromLocal(peerMessage) {
+		if SupportedNode(targetNode) {
+			return fmt.Sprintf("node %d (this node)", 1-targetNode)
+		}
+		return "this node"
+	}
+	return fmt.Sprintf("node %d", targetNode)
 }

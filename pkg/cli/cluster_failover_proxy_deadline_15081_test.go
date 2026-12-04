@@ -52,6 +52,7 @@ func failoverCLI15081(t *testing.T) *CLI {
 
 func TestCLIFailoverTimeoutAfterPeerCommitReportsSuccess15081(t *testing.T) {
 	c := failoverCLI15081(t)
+	c.cluster.SetGroupStateForTesting(1, cluster.StateSecondary)
 	c.cluster.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 	c.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (string, error) {
 		return "", status.Error(codes.DeadlineExceeded, "context deadline exceeded")

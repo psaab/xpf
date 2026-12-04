@@ -263,10 +263,11 @@ func TestCLIUntargetedFailoverFallbackFencedToEpoch18559(t *testing.T) {
 }
 
 // A proxy DEADLINE reconciled from the cached heartbeat view is not the
-// peer's answer (review N1). The view says node1 is primary (stale: it just
-// lost a dual-active election), the RPC times out, and the reconciliation
-// reports "committed": that is returned as the targeted form returns it, and
-// the dual-active resign must NOT run. RED at c2630a05d6: node0 resigned.
+// peer's answer (review N1, #19033). The view says node1 is primary (stale: it
+// just lost a dual-active election), the RPC times out, and node0 is still
+// primary: peerclient.Reconcile returns codes.Unknown with verify-before-retry
+// text (#19033), never OK "transfer committed", and the dual-active resign
+// must NOT run. RED at c2630a05d6: node0 resigned.
 func TestCLIUntargetedFailoverReconciledDeadlineDoesNotResign18559(t *testing.T) {
 	c, mgr := untargetedCLI18559(t, true, func(ctx context.Context, req *pb.SystemActionRequest) (string, error) {
 		return "", status.Error(codes.DeadlineExceeded, "peer action response timed out")
@@ -280,8 +281,9 @@ func TestCLIUntargetedFailoverReconciledDeadlineDoesNotResign18559(t *testing.T)
 		t.Fatalf("a reconciled deadline authorized the resign: primary=%v failovers=%d err=%v out=%q",
 			mgr.IsLocalPrimary(1), g.FailoverCount, callErr, out)
 	}
-	if callErr != nil || !strings.Contains(out, "proxy response timed out after the peer committed") {
-		t.Fatalf("want the reconciled outcome printed as the targeted form prints it: err=%v out=%q", callErr, out)
+	if status.Code(callErr) != codes.Unknown || !strings.Contains(callErr.Error(), "outcome unknown") ||
+		!strings.Contains(callErr.Error(), "verify ownership before retrying") || out != "" {
+		t.Fatalf("want codes.Unknown verify-before-retry with no stdout (#19033): err=%v out=%q", callErr, out)
 	}
 }
 
@@ -389,14 +391,14 @@ func TestCLIUntargetedFailoverRealPathNoListenerFallsBack18559(t *testing.T) {
 	}
 }
 
-// The reconciled-deadline branch on the REAL transport (review N1, R2 final
-// A). The console CLI dials the peer for real, so the reconciled flag that
-// matters is the one set after the real SystemAction RPC, not the test seam's.
-// A real peer answers DeadlineExceeded while node0's cached heartbeat view
-// says the peer is primary (stale: it just lost a dual-active election) and
-// node0 still owns the group. The #15081 reconciliation reports "committed"
-// from that cached bit; it is printed as the targeted form prints it, and the
-// dual-active resign must NOT run.
+// The reconciled-deadline branch on the REAL transport (review N1, R2 final A,
+// #19033). The console CLI dials the peer for real, so the reconciled flag
+// that matters is the one set after the real SystemAction RPC, not the test
+// seam's. A real peer answers DeadlineExceeded while node0's cached heartbeat
+// view says the peer is primary (stale: it just lost a dual-active election)
+// and node0 still owns the group. peerclient.Reconcile reports codes.Unknown
+// with verify-before-retry text (#19033), never OK, and the dual-active resign
+// must NOT run.
 func TestCLIUntargetedFailoverRealPathReconciledDeadlineDoesNotResign18559(t *testing.T) {
 	peer := &realCLIPeer18559{err: status.Error(codes.DeadlineExceeded, "peer action response timed out")}
 	c, mgr := realPathCLI18559(t, peer)
@@ -415,7 +417,8 @@ func TestCLIUntargetedFailoverRealPathReconciledDeadlineDoesNotResign18559(t *te
 	if strings.Contains(out, clusterfailover.ResignNoteDualActive) {
 		t.Fatalf("stdout %q carries the dual-active resign reply", out)
 	}
-	if callErr != nil || !strings.Contains(out, "proxy response timed out after the peer committed") {
-		t.Fatalf("want the reconciled outcome printed as the targeted form prints it: err=%v out=%q", callErr, out)
+	if status.Code(callErr) != codes.Unknown || !strings.Contains(callErr.Error(), "outcome unknown") ||
+		!strings.Contains(callErr.Error(), "verify ownership before retrying") || out != "" {
+		t.Fatalf("want codes.Unknown verify-before-retry with no stdout (#19033): err=%v out=%q", callErr, out)
 	}
 }

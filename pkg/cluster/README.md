@@ -4847,9 +4847,12 @@ group"); the text says "the peer's" instead. It ends with a `Next:` chosen by
   `show chassis cluster status` (Takeover ready / Transfer ready) and retry
   once ready.
 - **In progress** (`failover already in progress for redundancy group N,
-  please wait`): another failover of the group is running on node M. Wait
-  for it, check `show chassis cluster status`, and retry only if the group is
-  not where you want it.
+  please wait`): another failover of the group is running on the node that
+  holds the reservation — node M when the peer itself holds it, or this node
+  (`node <local> (this node)`) when the peer relayed back a `SessionSync`
+  refusal from this node (#19033). Wait for it, check
+  `show chassis cluster status`, and retry only if the group is not where you
+  want it.
 - **Credentials** (`Unauthenticated` / `PermissionDenied`): almost always
   clock skew (#18585) or a control-link key mismatch. Check `chronyc tracking`
   and the NTP `server ... routing-instance mgmt` stanza on both nodes.

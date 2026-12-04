@@ -123,6 +123,7 @@ func TestProxyNonFailoverKeepsShortDeadline15081(t *testing.T) {
 // DeadlineExceeded.
 func TestProxyFailoverTimeoutAfterPeerCommitReportsSuccess15081(t *testing.T) {
 	s := failoverProxyServer15081(t)
+	s.cluster.SetGroupStateForTesting(1, cluster.StateSecondary)
 	s.cluster.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 	s.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
 		return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
@@ -140,6 +141,7 @@ func TestProxyFailoverTimeoutAfterPeerCommitReportsSuccess15081(t *testing.T) {
 // same way as a gRPC DeadlineExceeded status.
 func TestProxyFailoverContextDeadlineAfterPeerCommit15081(t *testing.T) {
 	s := failoverProxyServer15081(t)
+	s.cluster.SetGroupStateForTesting(1, cluster.StateSecondary)
 	s.cluster.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 	s.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
 		return nil, context.DeadlineExceeded
@@ -181,6 +183,8 @@ func TestProxyFailoverTimeoutNotCommittedReportsUnknown15081(t *testing.T) {
 // reports committed; a partial set reports unknown with the peer's set.
 func TestProxyDataFailoverTimeoutReconciliation15081(t *testing.T) {
 	s := failoverProxyServer15081(t)
+	s.cluster.SetGroupStateForTesting(1, cluster.StateSecondary)
+	s.cluster.SetGroupStateForTesting(2, cluster.StateSecondary)
 	s.cluster.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 	s.cluster.SetPeerGroupStateForTesting(2, cluster.StatePrimary)
 	s.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {

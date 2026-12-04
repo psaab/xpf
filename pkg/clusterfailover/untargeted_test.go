@@ -88,9 +88,27 @@ func TestUntargetedTransferRefusal18559(t *testing.T) {
 	}
 	busy := "failover already in progress for redundancy group 1, please wait"
 	ip := clusterfailover.UntargetedTransferRefusal(1, 1, clusterfailover.ClassifyRefusal("Unavailable", busy), busy)
-	if !strings.Contains(ip, "already running on node 1") || !strings.Contains(ip, "Wait for it to finish") ||
-		strings.Contains(ip, "fabric path") || strings.Contains(ip, "in-service-upgrade") {
-		t.Errorf("in-progress refusal %q must say wait, not check the fabric or drain", ip)
+	if !strings.Contains(ip, "already running on node 1.") || !strings.Contains(ip, "Wait for it to finish") ||
+		strings.Contains(ip, "this node") || strings.Contains(ip, "fabric path") || strings.Contains(ip, "in-service-upgrade") {
+		t.Errorf("in-progress refusal %q must name node 1 and say wait, not check the fabric or drain", ip)
+	}
+	// #19033: when the peer relayed back THIS node's own reservation refusal
+	// (SessionSync failoverAckError), name this node (1 - targetNode), not the peer.
+	for _, relayed := range []string{
+		"peer failed failover request for redundancy group 1: failover already in progress for redundancy group 1, please wait",
+		"peer rejected failover request for redundancy group 1: failover already in progress for redundancy group 1, please wait",
+		"peer failed failover commit for redundancy group 1: failover already in progress for redundancy group 1, please wait",
+		"failover request for redundancy group 1 aborted: failover already in progress for redundancy group 1, please wait",
+	} {
+		ipLocal := clusterfailover.UntargetedTransferRefusal(1, 1, clusterfailover.ClassifyRefusal("FailedPrecondition", relayed), relayed)
+		if !strings.Contains(ipLocal, "already running on node 0 (this node).") || strings.Contains(ipLocal, "already running on node 1") {
+			t.Errorf("relayed in-progress refusal %q must name node 0 (this node), not node 1", ipLocal)
+		}
+		// Reverse node IDs: local=node 1, target=node 0.
+		ipLocalNode1 := clusterfailover.UntargetedTransferRefusal(1, 0, clusterfailover.ClassifyRefusal("FailedPrecondition", relayed), relayed)
+		if !strings.Contains(ipLocalNode1, "already running on node 1 (this node).") || strings.Contains(ipLocalNode1, "already running on node 0") {
+			t.Errorf("relayed in-progress refusal %q must name node 1 (this node), not node 0", ipLocalNode1)
+		}
 	}
 	lost := "redundancy group 1 lost takeover readiness before transfer commit ready=false ready_since=<zero> reasons=[x]"
 	lr := clusterfailover.UntargetedTransferRefusal(1, 1, clusterfailover.ClassifyRefusal("FailedPrecondition", lost), lost)
@@ -149,8 +167,9 @@ func TestUntargetedNoLongerPrimaryMessage18559(t *testing.T) {
 			t.Errorf("no-longer-primary text %q lacks %q", got, want)
 		}
 	}
-	if got := clusterfailover.UntargetedNoLongerPrimaryMessage(2, "secondary", -1); !strings.Contains(got, "no node reports it primary yet") {
-		t.Errorf("no-owner text %q", got)
+	if got := clusterfailover.UntargetedNoLongerPrimaryMessage(2, "secondary", -1); !strings.Contains(got, "no node reports it primary yet") ||
+		!strings.Contains(got, "Check `show chassis cluster status` before retrying") {
+		t.Errorf("no-owner text %q must say no owner yet and advise checking status", got)
 	}
 }
 

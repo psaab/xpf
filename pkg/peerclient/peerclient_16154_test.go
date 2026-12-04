@@ -37,10 +37,23 @@ func goldenManager16154(peerPrimary ...int) *cluster.Manager {
 	}
 	for _, rg := range []int{1, 2} {
 		if primary[rg] {
+			// A committed transfer demoted this node before the peer promoted (#19033).
+			mgr.SetGroupStateForTesting(rg, cluster.StateSecondary)
 			mgr.SetPeerGroupStateForTesting(rg, cluster.StatePrimary)
 		} else {
 			mgr.SetPeerGroupStateForTesting(rg, cluster.StateSecondary)
 		}
+	}
+	return mgr
+}
+
+// staleDualPrimaryManager16154 leaves local RG(s) primary while the cached
+// peer view also reports primary (#19033): a stale heartbeat view or dual-active
+// must reconcile to OutcomeUnknown, never OutcomeCommitted.
+func staleDualPrimaryManager16154(localPrimary ...int) *cluster.Manager {
+	mgr := goldenManager16154(1, 2)
+	for _, rg := range localPrimary {
+		mgr.SetGroupStateForTesting(rg, cluster.StatePrimary)
 	}
 	return mgr
 }
@@ -85,6 +98,14 @@ func TestReconcileGolden16154(t *testing.T) {
 			outcome: peerclient.OutcomeCommitted,
 		},
 		{
+			name:    "rg cached peer primary while local still primary (#19033)",
+			view:    staleDualPrimaryManager16154(1),
+			op:      rgOp,
+			err:     deadlineErrs16154["grpc-deadline"],
+			want:    "Cluster failover outcome unknown for redundancy group 1: forwarded request to node 1 timed out; this node is still primary for redundancy group 1 (cached peer view also reports primary on node 1) — verify ownership before retrying",
+			outcome: peerclient.OutcomeUnknown,
+		},
+		{
 			name:    "rg peer reachable but not committed",
 			view:    goldenManager16154(),
 			op:      rgOp,
@@ -107,6 +128,14 @@ func TestReconcileGolden16154(t *testing.T) {
 			err:     deadlineErrs16154["grpc-deadline"],
 			want:    "Manual failover completed for data redundancy groups [1 2] (transfer committed on node 1; proxy response timed out after the peer committed)",
 			outcome: peerclient.OutcomeCommitted,
+		},
+		{
+			name:    "data cached peer primary while local still primary (#19033)",
+			view:    staleDualPrimaryManager16154(2),
+			op:      dataOp,
+			err:     deadlineErrs16154["grpc-deadline"],
+			want:    "Data failover outcome unknown: forwarded request to node 1 timed out; this node is still primary for data redundancy groups [2] (cached peer view also reports primary on node 1: [1 2]) — verify ownership before retrying",
+			outcome: peerclient.OutcomeUnknown,
 		},
 		{
 			name:    "data partially completed",
