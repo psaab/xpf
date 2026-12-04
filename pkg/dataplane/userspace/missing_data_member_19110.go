@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,16 +31,18 @@ import (
 // to remove both. Recovery is the next compile (an operator commit) or a later
 // link-refresh event for the member. This file only makes the state visible.
 //
-// The observation runs on the STATUS TICK, OFF m.mu. Readiness
+// The observation runs on its own dedicated memberObsLoop goroutine (#19207),
+// OFF m.mu, guarded only by the leaf lock memberObsMu. Readiness
 // (takeoverReadyLocked) runs under m.mu, which UpdateRGActive (the HA cutover)
 // also needs. Its callers are the daemon's RG reconcile loop (reconcileRGState:
 // every 2 s and on every triggered pass, once per RG; the result reaches the
 // election through SetRGReady) and the metrics scrape. So:
-//   - Once per tick, after the tick releases m.mu, observeDataMembers reads
-//     the shim's entry program ID (a syscall, cached per loaded program and
-//     made only on the tick) and looks up each configured local RETH data
-//     member by NAME on a netlink handle with a 250 ms socket timeout. Every
-//     observation carries its OWN timestamp, taken before its lookup.
+//   - Once per tick on memberObsLoop, completely off m.mu, observeDataMembers
+//     reads the shim's entry program ID (a syscall, cached per loaded program
+//     and made only on the observation pass) and looks up each configured local
+//     RETH data member by NAME on a netlink handle with a 250 ms socket
+//     timeout. Every observation carries its OWN timestamp, taken before its
+//     lookup.
 //   - It publishes ONE verdict per pass. The verdict records the config
 //     authority and the program it was made against, and it is aged from its
 //     EARLIEST observation. Old evidence is never re-stamped at publish time.
@@ -66,7 +69,7 @@ import (
 //         device is the one observed. Device identity is the member's LINK
 //         GENERATION (memberLinkState, user decision after codex-h): the
 //         link-refresh path bumps it on any device change for the member
-//         (noteDataMemberLinksLocked), and every observation is stamped with
+//         (noteDataMemberLinksObsLocked), and every observation is stamped with
 //         the generation read at pass start, BEFORE its lookup. Readiness
 //         keeps the exclusion only while the stamp equals the current
 //         generation, a plain comparison with no I/O. A replaced member
@@ -91,9 +94,13 @@ const missingDataMemberReasonMarker = "has no XDP shim attached"
 const (
 	memberXDPQueryTimeout = 250 * time.Millisecond
 	// memberVerdictMaxAge bounds the age of a verdict's EARLIEST observation:
-	// one 1 s status tick plus the pass's own lookups and scheduling slack.
+	// one 1 s observation tick plus the pass's own lookups and scheduling slack.
 	memberVerdictMaxAge = 3 * time.Second
 )
+
+// memberObsInterval is the dedicated RETH data-member observation cadence
+// (#19207). It is a package var purely as a test seam; production leaves it 1s.
+var memberObsInterval = time.Second
 
 // errMemberAbsent: the member's netdev does not exist (yet) in this netns.
 var errMemberAbsent = errors.New("data member netdev absent")
@@ -135,7 +142,7 @@ var memberXDPStateFn = func(name string) (memberXDPState, error) {
 }
 
 // programIDFn reads a loaded program's kernel ID: BPF_OBJ_GET_INFO_BY_FD plus
-// /proc/self/fdinfo. Only the status tick calls it, off m.mu. A seam.
+// /proc/self/fdinfo. Only the observation loop calls it, off m.mu. A seam.
 var programIDFn = func(p *ebpf.Program) (uint32, error) {
 	info, err := p.Info()
 	if err != nil {
@@ -231,11 +238,11 @@ func localDataMemberNames(cfg *config.Config) []string {
 	return names
 }
 
-// entryProgramLocked is the shim's loaded entry program, nil when none is
-// loaded. It goes through EntryProgramIdentity, which has no side effect: no
-// syscall, no obsolete-registry log or count. Caller holds m.mu (lock order:
-// the userspace m.mu, then the shim's).
-func (m *Manager) entryProgramLocked() *ebpf.Program {
+// entryProgram is the shim's loaded entry program, nil when none is loaded.
+// It goes through EntryProgramIdentity, which has no side effect: no syscall,
+// no obsolete-registry log or count. Safe to call with or without m.mu /
+// m.memberObsMu (lock order: m.mu -> m.memberObsMu -> bpfShim.mu; #19207).
+func (m *Manager) entryProgram() *ebpf.Program {
 	if m.entryProgramHook != nil {
 		return m.entryProgramHook()
 	}
@@ -243,6 +250,15 @@ func (m *Manager) entryProgramLocked() *ebpf.Program {
 		return nil
 	}
 	return m.bpfShim.EntryProgramIdentity()
+}
+
+// dataMemberCfg returns the current RETH data-member membership authority
+// under the leaf memberObsMu lock (#19207).
+func (m *Manager) dataMemberCfg() *config.Config {
+	m.memberObsMu.Lock()
+	cfg := m.genericDataMemberCfg
+	m.memberObsMu.Unlock()
+	return cfg
 }
 
 // shimProgIDCache is the tick's identification of one loaded program.
@@ -262,15 +278,15 @@ type memberObservation struct {
 
 // memberLinkState is one data member's device lifecycle as the attach paths
 // last resolved it (#19110). gen counts device changes; ifindex is the last
-// resolved index (0: absent or unresolved). Guarded by m.mu.
+// resolved index (0: absent or unresolved). Guarded by m.memberObsMu (#19207).
 type memberLinkState struct {
 	gen     uint64
 	ifindex int
 }
 
-// noteDataMemberLinksLocked bumps the link generation of every configured data
-// member whose device changed. resolved maps each member's Linux name to its
-// ifindex as just resolved by name (absent: 0). A member's generation moves
+// noteDataMemberLinksObsLocked bumps the link generation of every configured
+// data member whose device changed. resolved maps each member's Linux name to
+// its ifindex as just resolved by name (absent: 0). A member's generation moves
 // when the link event names it (a re-create that kept its ifindex, or any
 // other change to that device), and when its ifindex differs from the last
 // one recorded (add, remove, re-create). The daemon coalesces RTNL events to
@@ -278,8 +294,8 @@ type memberLinkState struct {
 // own event was coalesced away. eventName is "" for the compile, which records
 // the baseline from the ifindexes it already resolved. Generations only grow,
 // and names that leave the configuration keep theirs: a verdict made against
-// another config is never served anyway. Caller holds m.mu.
-func (m *Manager) noteDataMemberLinksLocked(resolved map[string]int, eventName string) {
+// another config is never served anyway. Caller holds m.memberObsMu (#19207).
+func (m *Manager) noteDataMemberLinksObsLocked(resolved map[string]int, eventName string) {
 	if len(resolved) == 0 {
 		return
 	}
@@ -314,7 +330,7 @@ func resolveDataMemberIfindexes(cfg *config.Config) map[string]int {
 	return out
 }
 
-// memberXDPVerdict is one pass's verdict. Guarded by m.mu.
+// memberXDPVerdict is one pass's verdict. Guarded by m.memberObsMu (#19207).
 type memberXDPVerdict struct {
 	cfg     *config.Config // the config authority it was made against
 	prog    *ebpf.Program  // the loaded program it was made against
@@ -349,13 +365,65 @@ func classifyMember(st memberXDPState, err error, progID uint32, progErr string)
 	return kind, fmt.Sprintf("%s, ifindex %d", kind, st.Ifindex)
 }
 
-// observeDataMembers is the status tick's observation pass. The status loop
-// calls it after the tick releases m.mu. It takes m.mu only to read its inputs
-// and to publish; every syscall runs off it.
+// memberObsLoop runs observeDataMembersCtx on its own lightweight cadence,
+// decoupled from statusLoop and m.mu (#19207) so helper round-trip stalls
+// (apply_snapshot / SetRGActive / status poll) never delay XDP shim verdicts
+// past memberVerdictMaxAge. interval is sampled synchronously by
+// startStatusLoopLocked before spawning this goroutine.
+func (m *Manager) memberObsLoop(ctx context.Context, firstPassNow bool, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	if firstPassNow {
+		if ctx.Err() != nil {
+			return
+		}
+		m.observeDataMembersCtx(ctx)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+			m.observeDataMembersCtx(ctx)
+		}
+	}
+}
+
+// observeDataMembers is one live RETH data-member XDP observation pass.
+// It delegates to observeDataMembersCtx(context.Background()) and remains
+// directly callable from unit tests.
 func (m *Manager) observeDataMembers() {
-	m.mu.Lock()
+	m.observeDataMembersCtx(context.Background())
+}
+
+// observeDataMembersCtx is the context-aware RETH data-member XDP observation
+// pass. It NEVER acquires m.mu (#19207): it takes only the leaf memberObsMu
+// briefly before and after its netlink/BPF info syscalls, with memberObsPassMu
+// serializing concurrent passes so verdicts never publish out of order. If ctx
+// is canceled before or between syscalls, it returns early without publishing
+// a partial verdict.
+func (m *Manager) observeDataMembersCtx(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	m.memberObsPassMu.Lock()
+	defer m.memberObsPassMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+
+	m.memberObsMu.Lock()
 	cfg := m.genericDataMemberCfg
-	prog := m.entryProgramLocked()
+	var prog *ebpf.Program
+	if cfg != nil {
+		prog = m.entryProgram()
+	}
 	cache := m.shimProgID
 	// Each member's link generation, read BEFORE any lookup: an observation
 	// that races a device replacement carries the old generation, so it can
@@ -364,13 +432,16 @@ func (m *Manager) observeDataMembers() {
 	for name, st := range m.memberLink {
 		gens[name] = st.gen
 	}
-	m.mu.Unlock()
+	m.memberObsMu.Unlock()
 	members := localDataMembers(cfg)
 	v := memberXDPVerdict{cfg: cfg, prog: prog, obs: map[string]memberObservation{}}
 	if len(members) > 0 && prog != nil {
 		// One info query per loaded program; a FAILED query is retried on the
 		// next tick, never cached as the program's identity.
 		if cache.prog != prog || cache.err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			id, err := programIDFn(prog)
 			cache = shimProgIDCache{prog: prog, id: id, err: err}
 		}
@@ -378,6 +449,9 @@ func (m *Manager) observeDataMembers() {
 			v.progErr = cache.err.Error()
 		}
 		for _, mem := range members {
+			if ctx.Err() != nil {
+				return
+			}
 			at := memberNow() // before the lookup: the evidence is at least this old
 			o := memberObservation{at: at, linkGen: gens[mem.linuxName]}
 			if mem.disabled {
@@ -392,23 +466,26 @@ func (m *Manager) observeDataMembers() {
 			}
 		}
 	}
-	m.mu.Lock()
+	if ctx.Err() != nil {
+		return
+	}
+	m.memberObsMu.Lock()
 	if prog != nil && cache.prog == prog {
 		m.shimProgID = cache
 	}
 	m.memberVerdict = v
-	m.publishMemberShimVerdictLocked() // #19140
-	logs := m.memberLogChangesLocked(v)
-	m.mu.Unlock()
+	m.publishMemberShimVerdictObsLocked() // #19140
+	logs := m.memberLogChangesObsLocked(v)
+	m.memberObsMu.Unlock()
 	for _, l := range logs {
 		l()
 	}
 }
 
-// memberLogChangesLocked returns the log lines owed by v, on change only, keyed
-// on each member's stable kind. Caller holds m.mu; the caller logs after
-// releasing it.
-func (m *Manager) memberLogChangesLocked(v memberXDPVerdict) []func() {
+// memberLogChangesObsLocked returns the log lines owed by v, on change only,
+// keyed on each member's stable kind. Caller holds m.memberObsMu; the caller
+// logs after releasing it.
+func (m *Manager) memberLogChangesObsLocked(v memberXDPVerdict) []func() {
 	if m.memberLogged == nil {
 		m.memberLogged = map[string]string{}
 	}
@@ -472,16 +549,19 @@ func (m *Manager) missingDataMemberReasonsLocked(peerAlive bool) []string {
 }
 
 // missingDataMemberReasonsForRGLocked is the readiness half scoped to rgID
-// (#19176). It serves the last tick's verdict and makes no syscall: every
-// member applicable to rgID classified missing or unverified by
-// classifyDataMembersLocked is a reason. When rgID <= 0 (node-wide query) or a
-// member's owning RG cannot be determined, that member applies fail-closed.
-// Caller holds m.mu.
+// (#19176). It serves the last observation pass's verdict under the leaf
+// memberObsMu lock and makes no syscall: every member applicable to rgID
+// classified missing or unverified by classifyDataMembersObsLocked is a reason.
+// When rgID <= 0 (node-wide query) or a member's owning RG cannot be
+// determined, that member applies fail-closed. Caller holds m.mu (lock order:
+// m.mu -> m.memberObsMu -> bpfShim.mu; #19207).
 func (m *Manager) missingDataMemberReasonsForRGLocked(peerAlive bool, rgID int) []string {
 	if !peerAlive {
 		return nil
 	}
-	members, checked := m.classifyDataMembersLocked()
+	m.memberObsMu.Lock()
+	members, checked := m.classifyDataMembersObsLocked()
+	m.memberObsMu.Unlock()
 	if !checked {
 		return nil
 	}

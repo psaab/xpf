@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 )
 
@@ -420,11 +421,27 @@ func (m *Manager) startStatusLoopLocked(firstPassNow bool) {
 	m.syncDone = done
 	// Close-on-exit (not a signature change on statusLoop): a joiner holding
 	// neither the context nor the mutex can still observe the true worker
-	// exit. The closure escapes, so the #7930 lock analyzer exempts its body
+	// exit for BOTH statusLoop and the dedicated #19207 memberObsLoop. The
+	// closures escape, so the #7930 lock analyzer exempts their bodies
 	// (goroutine context, like the pre-existing bare go statement).
+	// Sample memberObsInterval synchronously before spawning memberObsLoop so
+	// test cleanups that restore the seam after canceling syncCancel without
+	// joining syncDone cannot race the goroutine's startup read (#19207).
+	obsInterval := memberObsInterval
+	var remaining atomic.Int32
+	remaining.Store(2)
+	finish := func() {
+		if remaining.Add(-1) == 0 {
+			close(done)
+		}
+	}
 	go func() {
-		defer close(done)
+		defer finish()
 		m.statusLoop(ctx, firstPassNow)
+	}()
+	go func() {
+		defer finish()
+		m.memberObsLoop(ctx, firstPassNow, obsInterval)
 	}()
 }
 
@@ -835,10 +852,10 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 				ticker.Reset(interval)
 			}
 			m.mu.Unlock()
-			// #19110: after the tick releases m.mu. The live RETH data member
-			// observation does its netlink lookups and program-ID query off
-			// the lock; takeover readiness serves the verdict it publishes.
-			m.observeDataMembers()
+			// #19207: observeDataMembers runs on its own dedicated
+			// memberObsLoop goroutine (started by startStatusLoopLocked) off
+			// m.mu so helper round-trip stalls and statusLoop early-continues
+			// never delay XDP shim observations past memberVerdictMaxAge.
 		}
 	}
 }

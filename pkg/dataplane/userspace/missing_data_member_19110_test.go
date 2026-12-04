@@ -263,9 +263,9 @@ func TestMissingDataMemberSlowPassReadsNotReady19110(t *testing.T) {
 		f.k.mu.Unlock()
 	}
 	f.m.observeDataMembers()
-	f.m.mu.Lock()
+	f.m.memberObsMu.Lock()
 	a, b := f.m.memberVerdict.obs["ge-0-0-1"].at, f.m.memberVerdict.obs["ge-0-0-2"].at
-	f.m.mu.Unlock()
+	f.m.memberObsMu.Unlock()
 	if !b.After(a) || f.k.clock().Sub(b) > memberVerdictMaxAge || f.k.clock().Sub(a) <= memberVerdictMaxAge {
 		t.Fatalf("fixture: want A expired and B fresh (A at %v, B at %v, now %v)", a, b, f.k.clock())
 	}
@@ -494,61 +494,95 @@ func reasonsOnly19110(m *Manager) []string {
 	return r
 }
 
-// The status loop observes right AFTER a tick releases m.mu, so the lookups and
-// the program info query never run under the lock.
+// #19110/#19207: observeDataMembers runs on its own dedicated memberObsLoop
+// goroutine (launched via a GoStmt in startStatusLoopLocked alongside
+// statusLoop) and NEVER acquires m.mu (directly or transitively), so helper
+// RPC stalls under m.mu never starve XDP shim observations past
+// memberVerdictMaxAge.
 func TestStatusLoopObservesAfterUnlock19110(t *testing.T) {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "process_status.go", nil, 0)
+	statusFile, err := parser.ParseFile(fset, "process_status.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	isCall := func(s ast.Stmt, recv, sel string) bool {
-		es, ok := s.(*ast.ExprStmt)
-		if !ok {
-			return false
-		}
-		ce, ok := es.X.(*ast.CallExpr)
-		if !ok {
-			return false
-		}
-		se, ok := ce.Fun.(*ast.SelectorExpr)
-		if !ok || se.Sel.Name != sel {
-			return false
-		}
-		if recv == "" {
-			return true
-		}
-		inner, ok := se.X.(*ast.SelectorExpr)
-		return ok && inner.Sel.Name == recv
+	obsFile, err := parser.ParseFile(fset, "missing_data_member_19110.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	found := false
-	for _, d := range f.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Name.Name != "statusLoop" || fd.Body == nil {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			var list []ast.Stmt
-			switch x := n.(type) {
-			case *ast.BlockStmt:
-				list = x.List
-			case *ast.CommClause:
-				list = x.Body
-			case *ast.CaseClause:
-				list = x.Body
-			default:
+	hasCall := func(root ast.Node, recv, sel string) bool {
+		found := false
+		ast.Inspect(root, func(n ast.Node) bool {
+			ce, ok := n.(*ast.CallExpr)
+			if !ok {
 				return true
 			}
-			for i := 1; i < len(list); i++ {
-				if isCall(list[i], "", "observeDataMembers") && isCall(list[i-1], "mu", "Unlock") {
-					found = true
-				}
+			se, ok := ce.Fun.(*ast.SelectorExpr)
+			if !ok || se.Sel.Name != sel {
+				return true
+			}
+			if recv == "" {
+				found = true
+				return false
+			}
+			inner, ok := se.X.(*ast.SelectorExpr)
+			if ok && inner.Sel.Name == recv {
+				found = true
+				return false
 			}
 			return true
 		})
+		return found
 	}
-	if !found {
-		t.Error("statusLoop does not call observeDataMembers immediately after m.mu.Unlock()")
+	startedMemberObsLoopInGo := false
+	for _, d := range statusFile.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		if fd.Name.Name == "startStatusLoopLocked" {
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				gs, ok := n.(*ast.GoStmt)
+				if !ok {
+					return true
+				}
+				if hasCall(gs, "", "memberObsLoop") {
+					startedMemberObsLoopInGo = true
+					return false
+				}
+				return true
+			})
+		}
+		if fd.Name.Name == "statusLoop" && (hasCall(fd.Body, "", "observeDataMembers") || hasCall(fd.Body, "", "observeDataMembersCtx")) {
+			t.Error("statusLoop must not call observeDataMembers directly; it runs on memberObsLoop off m.mu (#19207)")
+		}
+	}
+	if !startedMemberObsLoopInGo {
+		t.Error("startStatusLoopLocked does not spawn memberObsLoop inside a go statement (#19207)")
+	}
+	memberObsCallsObserve := false
+	for _, d := range obsFile.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		if fd.Name.Name == "memberObsLoop" &&
+			(hasCall(fd.Body, "", "observeDataMembersCtx") || hasCall(fd.Body, "", "observeDataMembers")) {
+			memberObsCallsObserve = true
+		}
+	}
+	if !memberObsCallsObserve {
+		t.Error("memberObsLoop does not call observeDataMembers/observeDataMembersCtx (#19207)")
+	}
+	// Transitive lock-graph proof (#7930): neither memberObsLoop nor
+	// observeDataMembers / observeDataMembersCtx may reach any m.mu acquirer.
+	facts := analyzeLockGraph7930(t, ".")
+	for _, root := range []string{"memberObsLoop", "observeDataMembers", "observeDataMembersCtx"} {
+		if _, ok := facts[root]; !ok {
+			t.Fatalf("%s not found by #7930 lock-graph analyzer", root)
+		}
+		if bad := reachableAcquirers7930(facts, root); len(bad) > 0 {
+			t.Errorf("%s transitively acquires m.mu (#19207 violation): %v", root, bad)
+		}
 	}
 }
 

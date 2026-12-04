@@ -108,25 +108,26 @@ type Manager struct {
 	genericDataMembersLogged []string
 	// genericDataMemberCfg is the membership authority: the most recent
 	// compile's config. Refresh and revalidation re-resolve ITS members
-	// (Codex delta P2-2). Guarded by mu.
+	// (Codex delta P2-2). Guarded by memberObsMu (#19207); writers also hold mu.
 	genericDataMemberCfg *config.Config
-	// #19110 missing-data-member readiness (missing_data_member_19110.go):
-	// memberVerdict is the last status tick's live verdict, shimProgID the
-	// tick's identification of the loaded entry program, and memberLogged
-	// the last-logged kind per member. All guarded by mu. entryProgramHook
-	// is a seam for the cells.
+	// #19110/#19207 missing-data-member readiness (missing_data_member_19110.go):
+	// memberVerdict is the last observation pass's live verdict, shimProgID the
+	// pass's identification of the loaded entry program, and memberLogged the
+	// last-logged kind per member. All guarded by memberObsMu (never mu, so
+	// helper RPC stalls under mu never stall XDP shim observations).
+	// entryProgramHook is a seam for the cells.
 	memberVerdict    memberXDPVerdict
 	shimProgID       shimProgIDCache
 	memberLogged     map[string]string
 	entryProgramHook func() *ebpf.Program
 	// memberLink is each RETH data member's link generation and last resolved
 	// ifindex (#19110), bumped by the link-refresh path on a device change.
-	// Guarded by mu.
+	// Guarded by memberObsMu (#19207).
 	memberLink map[string]memberLinkState
 	// memberShimVerdict (#19140) is the readiness classification of every
-	// configured RETH data member, republished under m.mu whenever an input
-	// changes (an observation pass, a link-generation bump, a compile) and
-	// read lock-free by the daemon's member-shim debt producer
+	// configured RETH data member, republished under memberObsMu whenever an
+	// input changes (an observation pass, a link-generation bump, a compile)
+	// and read lock-free by the daemon's member-shim debt producer
 	// (DataMemberShimVerdict).
 	memberShimVerdict atomic.Pointer[DataMemberShimVerdict]
 	// attachInterfaceXDPHook, when non-nil, replaces bpfShim.AttachXDP in the
@@ -151,6 +152,18 @@ type Manager struct {
 	// while another goroutine holds m.mu across that very round trip. See
 	// control_shutdown_8526.go for the hazard and the ordering rule.
 	ctrlIOMu sync.Mutex
+	// memberObsMu (#19207) is a LEAF lock guarding the #19110/#19140 RETH data
+	// member observation inputs and verdict (genericDataMemberCfg, memberLink,
+	// memberVerdict, shimProgID, memberLogged). Strict lock hierarchy:
+	//   m.mu -> memberObsMu -> bpfShim.mu
+	//   memberObsPassMu -> memberObsMu -> bpfShim.mu
+	// Nothing holding memberObsMu ever acquires m.mu or performs syscalls, so
+	// helper round trips holding m.mu never delay observeDataMembers().
+	memberObsMu sync.Mutex
+	// memberObsPassMu (#19207) serializes observeDataMembers() passes so two
+	// overlapping calls cannot publish verdicts out of order. Never acquired
+	// while holding m.mu or memberObsMu.
+	memberObsPassMu sync.Mutex
 	// ctrlIOConns is the set of control-socket connections whose round trip
 	// is in flight right now. requestDetailedLocked serializes on m.mu, so in
 	// production this holds at most one entry; it is a set rather than a
@@ -338,12 +351,13 @@ type Manager struct {
 	// senders hold it across the send).
 	neighborReplaceGen uint64
 	syncCancel         context.CancelFunc
-	// syncDone (#9642, parent review) is closed when the statusLoop worker
-	// started by ensureStatusLoopLocked exits, so a joiner can acknowledge a
-	// genuine worker exit instead of inferring it from a canceled context.
-	// Guarded by m.mu like syncCancel; production stop paths deliberately do
-	// NOT wait on it (joining under m.mu would deadlock against the tick body
-	// that needs the same lock) — only test harnesses join.
+	// syncDone (#9642, parent review; #19207) is closed when BOTH statusLoop
+	// and memberObsLoop started by startStatusLoopLocked exit, so a joiner can
+	// acknowledge genuine exit of all status-loop workers instead of inferring
+	// it from a canceled context. Guarded by m.mu like syncCancel; production
+	// stop paths deliberately do NOT wait on it (joining under m.mu would
+	// deadlock against the tick body that needs the same lock) — only test
+	// harnesses join.
 	syncDone   chan struct{}
 	lastStatus ProcessStatus
 	// helperStatusView is the immutable, atomically published read-only view

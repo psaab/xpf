@@ -19,14 +19,14 @@ import (
 // protocol. It needs the same per-member verdict that readiness uses, without
 // waiting on m.mu (which the HA cutover holds across helper round trips, #18711).
 //
-// So the classification lives in ONE function, classifyDataMembersLocked,
+// So the classification lives in ONE function, classifyDataMembersObsLocked,
 // which readiness formats into its reasons and the publisher snapshots. The
-// snapshot is republished under m.mu whenever an input changes: an observation
-// pass (observeDataMembers), a link-generation bump (a link event for a
-// member), and a compile (a new membership authority). A reader therefore sees
-// what readiness would say at the last such point. It still judges the
-// snapshot's age itself (At, the verdict's earliest observation), because a
-// stalled tick loop publishes nothing new.
+// snapshot is republished under leaf memberObsMu (#19207) whenever an input
+// changes: an observation pass (observeDataMembersCtx), a link-generation bump
+// (a link event for a member), and a compile (a new membership authority). A
+// reader therefore sees what readiness would say at the last such point. It
+// still judges the snapshot's age itself (At, the verdict's earliest
+// observation), because a stalled observation loop publishes nothing new.
 
 // DataMemberShimStatus is one member's classification.
 type DataMemberShimStatus int
@@ -101,17 +101,17 @@ type DataMemberShimVerdict struct {
 	Members []DataMemberShimState
 }
 
-// classifyDataMembersLocked classifies every configured local RETH data member
-// against the last tick's verdict and the CURRENT config, program and link
-// generations. It makes no syscall. checked is false when no check applies.
-// Caller holds m.mu.
-func (m *Manager) classifyDataMembersLocked() (members []DataMemberShimState, checked bool) {
+// classifyDataMembersObsLocked classifies every configured local RETH data
+// member against the last observation pass's verdict and the CURRENT config,
+// program and link generations. It makes no syscall. checked is false when no
+// check applies. Caller holds m.memberObsMu (never acquires m.mu; #19207).
+func (m *Manager) classifyDataMembersObsLocked() (members []DataMemberShimState, checked bool) {
 	cfg := m.genericDataMemberCfg
 	configured := localDataMembers(cfg)
 	if len(configured) == 0 {
 		return nil, false
 	}
-	prog := m.entryProgramLocked()
+	prog := m.entryProgram()
 	if prog == nil {
 		return nil, false // no shim program loaded: a distinct state, already blocked elsewhere
 	}
@@ -167,10 +167,10 @@ func (m *Manager) classifyDataMembersLocked() (members []DataMemberShimState, ch
 	return out, true
 }
 
-// publishMemberShimVerdictLocked republishes the classification. Caller holds
-// m.mu, so it is ordered against every input change.
-func (m *Manager) publishMemberShimVerdictLocked() {
-	members, checked := m.classifyDataMembersLocked()
+// publishMemberShimVerdictObsLocked republishes the classification. Caller
+// holds m.memberObsMu, so it is ordered against every input change (#19207).
+func (m *Manager) publishMemberShimVerdictObsLocked() {
+	members, checked := m.classifyDataMembersObsLocked()
 	m.memberShimVerdict.Store(&DataMemberShimVerdict{
 		Config:  m.genericDataMemberCfg,
 		At:      m.memberVerdict.oldest,

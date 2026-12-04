@@ -85,8 +85,11 @@ func (m *Manager) RefreshInterfaceRowsForLink(cfg *config.Config, linuxName stri
 	// valid only for the generation it was observed under. Resolved from the
 	// membership authority, like the reconcile below, and by name, the same
 	// lookups that reconcile makes under m.mu.
-	m.noteDataMemberLinksLocked(resolveDataMemberIfindexes(m.genericDataMemberCfg), linuxName)
-	m.publishMemberShimVerdictLocked() // #19140: a device change downgrades a framing exclusion
+	resolvedMembers := resolveDataMemberIfindexes(m.dataMemberCfg())
+	m.memberObsMu.Lock()
+	m.noteDataMemberLinksObsLocked(resolvedMembers, linuxName)
+	m.publishMemberShimVerdictObsLocked() // #19140: a device change downgrades a framing exclusion
+	m.memberObsMu.Unlock()
 
 	current := m.lastSnapshot
 	if current == nil || current.Config == nil || !configuredInterfaceLinkName(current.Config, linuxName) {
@@ -370,7 +373,7 @@ func (m *Manager) reconcileInterfaceAttachmentsForRefreshLocked(next *ConfigSnap
 	// republish an OLDER retained config, and its membership must not replace
 	// a newer compile's. Only the ifindexes are re-resolved here, because a
 	// recreated VF gets a new one.
-	if cfg := m.genericDataMemberCfg; m.bpfShim != nil && cfg != nil {
+	if cfg := m.dataMemberCfg(); m.bpfShim != nil && cfg != nil {
 		if reasons, changed := m.setGenericDataMembersLocked(m.resolveGenericDataMembers(cfg)); changed {
 			logGenericDataMembers(reasons)
 		}

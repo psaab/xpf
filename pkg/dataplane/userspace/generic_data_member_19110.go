@@ -84,13 +84,15 @@ func (m *Manager) refreshGenericDataMembers(cfg *config.Config) {
 	for ifindex, name := range members {
 		links[name] = ifindex
 	}
-	m.noteDataMemberLinksLocked(links, "")
+	m.memberObsMu.Lock()
+	m.noteDataMemberLinksObsLocked(links, "")
 	// This compile's config becomes the membership AUTHORITY. A later
 	// refresh or revalidation re-resolves THIS config's members, never its
 	// own snapshot's, so a stale retained publication cannot replace them
 	// (Codex delta P2-2).
 	m.genericDataMemberCfg = cfg
-	m.publishMemberShimVerdictLocked() // #19140: a new membership authority
+	m.publishMemberShimVerdictObsLocked() // #19140: a new membership authority
+	m.memberObsMu.Unlock()
 	reasons, changed := m.setGenericDataMembersLocked(members)
 	m.mu.Unlock()
 	if changed {
@@ -170,7 +172,7 @@ func (m *Manager) genericDataMemberReasonsForRGLocked(peerAlive bool, rgID int) 
 	if rgID <= 0 {
 		return genericDataMemberReasonsFor(m.genericDataMemberNames, m.unintendedGenericXDP())
 	}
-	configured := localDataMembers(m.genericDataMemberCfg)
+	configured := localDataMembers(m.dataMemberCfg())
 	byName := make(map[string]dataMember, len(configured))
 	for _, mem := range configured {
 		byName[mem.linuxName] = mem
