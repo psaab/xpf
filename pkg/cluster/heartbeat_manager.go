@@ -1556,6 +1556,10 @@ func (m *Manager) clearPeerIncarnationAuthorityLocked(reason string) {
 	m.cancelAllMemberShimTakeoversLocked(reason) // #19140: same incarnation rule
 	clear(m.ownerlessPriorHolds)
 	for _, rg := range m.groups {
+		if rg.dualActiveHoldToken != 0 {
+			slog.Info("cluster: clearing dual-active primaryship hold ("+reason+")", "rg", rg.GroupID)
+			rg.clearDualActiveHold()
+		}
 		if rg.ManualFailover {
 			slog.Info("cluster: clearing manual failover ("+reason+")", "rg", rg.GroupID)
 			rg.ManualFailover = false

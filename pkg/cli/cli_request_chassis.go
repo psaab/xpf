@@ -217,6 +217,14 @@ func (c *CLI) untargetedPeerTransfer(op clusterfailover.Op) (message string, err
 			token, pinned := clusterfailover.ParseDualActivePinnedReply(message, op.RG, target.Node)
 			switch {
 			case !primaryNow:
+				if pinned {
+					// #19029: this node left primary while Phase 1 pinned the
+					// peer. Release the unconfirmed pin and never leak the
+					// internal "(dual-active hold pinned: N)" wire token.
+					c.releaseDualActivePeerHold(target, token)
+					msg, err := c.untargetedNoLongerPrimaryReply(op.RG, target.Node)
+					return msg, err, true
+				}
 				return message, nil, true // the committed transfer demoted this node
 			case epochNow != epoch:
 				if pinned {
@@ -262,27 +270,13 @@ func (c *CLI) untargetedFencedResign(op clusterfailover.Op, targetNode int, epoc
 	if errors.Is(err, cluster.ErrNoLongerPrimary) {
 		slog.Info("cluster failover: the group already left this node during the untargeted request; nothing to resign",
 			"rg", op.RG, "target_node", targetNode, "err", err)
-		// #19169: the reply needs only the state, so no transfer-readiness
-		// callback (routing discovery, then FRR) runs before it.
-		state := "not primary"
-		if st, known := c.cluster.LocalGroupState(op.RG); known {
-			state = st.String()
-		}
-		owner := -1
-		if c.cluster.IsPeerPrimary(op.RG) {
-			owner = targetNode
-		}
-		msg := clusterfailover.UntargetedNoLongerPrimaryMessage(op.RG, state, owner)
-		if owner < 0 {
-			// #19033: no node reports primary yet (ownerless / mid-election).
-			// Return codes.Unknown so a status-checking client does not read
-			// OK as "moved".
-			return "", status.Error(codes.Unknown, msg)
-		}
-		return msg, nil
+		return c.untargetedNoLongerPrimaryReply(op.RG, targetNode)
 	}
 	if errors.Is(err, cluster.ErrMastershipChanged) {
 		return "", status.Error(codes.Aborted, clusterfailover.UntargetedSupersededMessage(op.RG, targetNode, ""))
+	}
+	if errors.Is(err, cluster.ErrDualActiveHoldActive) {
+		return "", status.Errorf(codes.FailedPrecondition, "%v", err)
 	}
 	if err != nil {
 		return "", err
@@ -293,6 +287,27 @@ func (c *CLI) untargetedFencedResign(op clusterfailover.Op, targetNode int, epoc
 	return clusterfailover.LocalResignMessage(op.RG, note), nil
 }
 
+func (c *CLI) untargetedNoLongerPrimaryReply(rg, targetNode int) (string, error) {
+	// #19169: the reply needs only the state, so no transfer-readiness
+	// callback (routing discovery, then FRR) runs before it.
+	state := "not primary"
+	if st, known := c.cluster.LocalGroupState(rg); known {
+		state = st.String()
+	}
+	owner := -1
+	if c.cluster.IsPeerPrimary(rg) {
+		owner = targetNode
+	}
+	msg := clusterfailover.UntargetedNoLongerPrimaryMessage(rg, state, owner)
+	if owner < 0 {
+		// #19033: no node reports primary yet (ownerless / mid-election).
+		// Return codes.Unknown so a status-checking client does not read
+		// OK as "moved".
+		return "", status.Error(codes.Unknown, msg)
+	}
+	return msg, nil
+}
+
 // untargetedCoordinatedDualActiveResign is the in-process CLI twin of the gRPC
 // handler's Phase 2 dual-active handoff (#19029): confirms under the peer's
 // cluster lock that the peer still holds primaryship under token AFTER the
@@ -300,15 +315,26 @@ func (c *CLI) untargetedFencedResign(op clusterfailover.Op, targetNode int, epoc
 // local-hold conflict aborts without demoting and best-effort releases token.
 func (c *CLI) untargetedCoordinatedDualActiveResign(op, target clusterfailover.Op, epoch, token uint64) (string, error) {
 	var confirmErr error
+	confirmed := false
 	confirm := func() error {
 		if err := c.cluster.CrossNodeFabricClockError(target.Node); err != nil {
 			confirmErr = status.Error(codes.FailedPrecondition,
 				clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, err.Error()))
 			return confirmErr
 		}
+		// #19029: cap the Phase 2 confirm RPC strictly below half of the
+		// peer's hold grace (DualActiveConfirmBudget, <= 3s) instead of
+		// inheriting the 46s proxy failover budget.
+		confirmCtx, cancelConfirm := context.WithTimeout(context.Background(), c.cluster.DualActiveConfirmBudget())
+		defer cancelConfirm()
 		confirmMsg, err, _, _ := c.requestPeerSystemActionWithTargetSent(
-			context.Background(), target.Action(), clusterfailover.DualActiveConfirmTarget(token), "", 0, false)
+			confirmCtx, target.Action(), clusterfailover.DualActiveConfirmTarget(token), "", 0, false)
 		if err != nil {
+			if errors.Is(confirmCtx.Err(), context.DeadlineExceeded) {
+				confirmErr = status.Error(codes.DeadlineExceeded,
+					clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, "dual-active confirmation RPC timed out"))
+				return confirmErr
+			}
 			st := status.Convert(err)
 			code := st.Code()
 			if code == codes.OK || code == codes.Unknown {
@@ -324,6 +350,7 @@ func (c *CLI) untargetedCoordinatedDualActiveResign(op, target clusterfailover.O
 					fmt.Sprintf("unexpected confirmation reply %q", confirmMsg)))
 			return confirmErr
 		}
+		confirmed = true
 		return nil
 	}
 	outcome, err := c.cluster.ManualFailoverIfMastershipWithConfirm(op.RG, epoch, confirm)
@@ -331,22 +358,19 @@ func (c *CLI) untargetedCoordinatedDualActiveResign(op, target clusterfailover.O
 		c.releaseDualActivePeerHold(target, token)
 		return "", confirmErr
 	}
+	if errors.Is(err, cluster.ErrDualActiveConfirmBudgetExceeded) {
+		c.releaseDualActivePeerHold(target, token)
+		return "", status.Error(codes.DeadlineExceeded,
+			clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, err.Error()))
+	}
 	if errors.Is(err, cluster.ErrNoLongerPrimary) {
+		st, known := c.cluster.LocalGroupState(op.RG)
+		if !confirmed || !known || st != cluster.StateSecondaryHold {
+			c.releaseDualActivePeerHold(target, token)
+		}
 		slog.Info("cluster failover: the group already left this node during the untargeted request; nothing to resign",
 			"rg", op.RG, "target_node", target.Node, "err", err)
-		state := "not primary"
-		if st, known := c.cluster.LocalGroupState(op.RG); known {
-			state = st.String()
-		}
-		owner := -1
-		if c.cluster.IsPeerPrimary(op.RG) {
-			owner = target.Node
-		}
-		msg := clusterfailover.UntargetedNoLongerPrimaryMessage(op.RG, state, owner)
-		if owner < 0 {
-			return "", status.Error(codes.Unknown, msg)
-		}
-		return msg, nil
+		return c.untargetedNoLongerPrimaryReply(op.RG, target.Node)
 	}
 	if errors.Is(err, cluster.ErrMastershipChanged) {
 		c.releaseDualActivePeerHold(target, token)

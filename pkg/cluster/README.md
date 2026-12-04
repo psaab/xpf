@@ -4806,30 +4806,45 @@ replay protection; no `.proto` change):
    - If the peer **already yielded** before locking, it returns `(0, false, nil)`
      and the handler falls straight through to normal planned
      `RequestPeerFailover` instead of returning bare `"already primary"`.
-   - If the peer **is still primary**, it installs a bounded, token-bound
-     dual-active primaryship hold (`dualActiveHoldToken` / `dualActiveHoldUntil`
-     on `RedundancyGroupState`, sized from `transferCommitGracePeriodLocked`)
-     that suppresses dual-active lower-priority/tie/preempt yields in `electRG`
-     while keeping genuine local faults (`weight=0`, arm-debt yield, echo
-     expiry, `kernelUpgradeHold`, `ResetFailover`, duplicate node-id) active.
+   - If the peer **is still primary**, it rejects any concurrent active hold
+     (`failover already in progress`), mints a random non-zero 64-bit token via
+     `crypto/rand` (preventing cross-restart token collisions), and installs a
+     bounded dual-active primaryship hold (`dualActiveHoldToken` /
+     `dualActiveHoldUntil` on `RedundancyGroupState`, sized from
+     `transferCommitGracePeriodLocked`) that suppresses dual-active
+     lower-priority/tie/preempt yields in `electRG` while keeping genuine local
+     faults (`weight=0`, arm-debt yield, echo expiry, `kernelUpgradeHold`,
+     `ResetFailover`, duplicate node-id) active.
 2. **Phase 2 (`dual-active-confirm:<token>`).** A bare `"already primary"`
    reply without a pin token (e.g. a legacy peer during rolling upgrade) NEVER
    authorizes an uncoordinated resign (`codes.FailedPrecondition`, fail-closed).
    Only a pinned reply enters `Manager.ManualFailoverIfMastershipWithConfirm`,
    which reserves `failoverInProgress[rg]`, runs the local pre-hook barrier,
-   and sends a non-reconciled `dual-active-confirm:<token>` RPC BEFORE demoting.
-   The peer's `ConfirmDualActiveTakeoverPrimary` re-verifies under `m.mu` that
-   it is still `StatePrimary` in the same `mastershipGen` with the matching
-   unexpired token, still healthy, and with `failoverInProgress[rg] == 0`
-   (which also establishes strict mutual exclusion against simultaneous
-   untargeted failovers on both nodes), marks the hold confirmed, and extends
-   the hold grace across this node's demotion and `StateSecondaryHold`
-   heartbeat.
-3. **Cleanup and rolling upgrade.** If confirmation fails, times out, or is
-   cancelled/superseded, this node does NOT demote and sends a best-effort
-   token-matched `dual-active-release:<token>`. Holds also auto-clear on
-   leaving `StatePrimary`, `ResetFailover`, arrival of peer `StateSecondaryHold`
-   after confirmation, or bounded expiry (preventing dual-active deadlock).
+   and sends a non-reconciled `dual-active-confirm:<token>` RPC bounded to
+   `Manager.DualActiveConfirmBudget()` (`min(3s, holdDuration/2)` — strictly
+   below half of the peer's hold grace, never the 46 s failover proxy timeout).
+   Before demoting under `m.mu`, `manualFailoverWithConfirm` also enforces that
+   the monotonic elapsed time of the confirm call stayed strictly below
+   `DualActiveConfirmBudget()`, aborting without demotion if a stall could have
+   outlived the peer's hold. On the peer, `ConfirmDualActiveTakeoverPrimary`
+   re-verifies under `m.mu` that it is still `StatePrimary` in the same
+   `mastershipGen` with the matching unexpired token, still healthy, and with
+   `failoverInProgress[rg] == 0` (establishing strict mutual exclusion against
+   simultaneous untargeted failovers on both nodes), marks the hold confirmed,
+   and extends the hold grace across this node's demotion and
+   `StateSecondaryHold` heartbeat. Once confirmed, `ManualFailover`,
+   `ManualFailoverBatch`, `ManualFailoverIfMastership`, and `ForceSecondary`
+   all refuse to demote the pinned RG (`ErrDualActiveHoldActive`).
+3. **Cleanup and rolling upgrade.** If confirmation fails, exceeds the
+   monotonic lease budget, times out, or is cancelled/superseded — or if this
+   node left primary during Phase 1 (`!primaryNow && pinned`) or moved to
+   ordinary `StateSecondary` — this node does NOT demote (nor leak the internal
+   pin token) and sends a best-effort token-matched
+   `dual-active-release:<token>`. Holds also auto-clear on leaving
+   `StatePrimary`, `ResetFailover`, peer timeout / silent peer restart
+   (`clearPeerIncarnationAuthorityLocked`), arrival of a genuine wire
+   `StateSecondaryHold` heartbeat (`!peerGroup.StateOverriddenLocally`) after
+   confirmation, or bounded expiry (preventing dual-active deadlock).
    Legacy peers sending empty `Target` receive the unchanged legacy reply with
    no hold; normal non-dual-active rolling-upgrade failovers remain seamless in
    both directions.

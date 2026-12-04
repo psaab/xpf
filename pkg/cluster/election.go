@@ -428,9 +428,10 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 	// normal priority/tie-break election instead of unconditionally claiming
 	// primary on both nodes.
 	if peerGroup.State == StateSecondaryHold && !clearedManualFailover {
-		if rg.dualActiveHoldConfirmed {
-			// #19029: the peer's demotion heartbeat has arrived; the
-			// coordinated dual-active handoff has converged to single ownership.
+		if rg.dualActiveHoldConfirmed && !peerGroup.StateOverriddenLocally {
+			// #19029: a genuine peer SecondaryHold heartbeat (not a local
+			// transfer-out/grace override) has arrived; the coordinated
+			// dual-active handoff has converged to single ownership.
 			rg.clearDualActiveHold()
 		}
 		if rg.State != StatePrimary {

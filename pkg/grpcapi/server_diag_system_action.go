@@ -203,6 +203,18 @@ func (s *Server) untargetedPeerTransfer(ctx context.Context, op clusterfailover.
 		token, pinned := clusterfailover.ParseDualActivePinnedReply(resp.GetMessage(), op.RG, target.Node)
 		switch {
 		case !primaryNow:
+			if pinned {
+				// #19029: this node left primary while Phase 1 pinned the
+				// peer. Release the unconfirmed pin so it does not wedge
+				// subsequent failovers, and do NOT leak the internal
+				// "(dual-active hold pinned: N)" wire token to the operator.
+				s.releaseDualActivePeerHold(target, token)
+				msg, hasOwner := untargetedNoLongerPrimaryReply(s.cluster, op.RG, target.Node)
+				if !hasOwner {
+					return nil, status.Error(codes.Unknown, msg), true
+				}
+				return &pb.SystemActionResponse{Message: msg}, nil, true
+			}
 			// The committed transfer demoted this node (the #5640 fence
 			// runs before the peer's ACK).
 			return resp, nil, true
@@ -282,6 +294,9 @@ func (s *Server) untargetedFencedResign(ctx context.Context, op clusterfailover.
 	if errors.Is(err, cluster.ErrMastershipChanged) {
 		return nil, status.Error(codes.Aborted, clusterfailover.UntargetedSupersededMessage(op.RG, targetNode, ""))
 	}
+	if errors.Is(err, cluster.ErrDualActiveHoldActive) {
+		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "%v", err)
 	}
@@ -305,6 +320,7 @@ func (s *Server) untargetedCoordinatedDualActiveResign(ctx context.Context, op, 
 		return nil, status.FromContextError(ctxErr).Err()
 	}
 	var confirmErr error
+	confirmed := false
 	confirm := func() error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			confirmErr = status.FromContextError(ctxErr).Err()
@@ -321,10 +337,22 @@ func (s *Server) untargetedCoordinatedDualActiveResign(ctx context.Context, op, 
 			Action: target.Action(),
 			Target: clusterfailover.DualActiveConfirmTarget(token),
 		}
-		confirmResp, err, _ := s.proxyPeerSystemActionSent(ctx, confirmReq, "", 0)
+		// #19029: cap the Phase 2 confirm RPC strictly below half of the
+		// peer's hold grace (DualActiveConfirmBudget, <= 3s) instead of
+		// inheriting the 46s proxy failover budget. A stalled confirm RPC
+		// must never outlive the peer's hold and authorize a demotion after
+		// the peer has already expired and yielded.
+		confirmCtx, cancelConfirm := context.WithTimeout(ctx, s.cluster.DualActiveConfirmBudget())
+		defer cancelConfirm()
+		confirmResp, err, _ := s.proxyPeerSystemActionSent(confirmCtx, confirmReq, "", 0)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				confirmErr = status.FromContextError(ctxErr).Err()
+				return confirmErr
+			}
+			if errors.Is(confirmCtx.Err(), context.DeadlineExceeded) {
+				confirmErr = status.Error(codes.DeadlineExceeded,
+					clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, "dual-active confirmation RPC timed out"))
 				return confirmErr
 			}
 			st := status.Convert(err)
@@ -342,6 +370,7 @@ func (s *Server) untargetedCoordinatedDualActiveResign(ctx context.Context, op, 
 					fmt.Sprintf("unexpected confirmation reply %q", confirmResp.GetMessage())))
 			return confirmErr
 		}
+		confirmed = true
 		return nil
 	}
 	outcome, err := s.cluster.ManualFailoverIfMastershipWithConfirm(op.RG, epoch, confirm)
@@ -349,7 +378,20 @@ func (s *Server) untargetedCoordinatedDualActiveResign(ctx context.Context, op, 
 		s.releaseDualActivePeerHold(target, token)
 		return nil, confirmErr
 	}
+	if errors.Is(err, cluster.ErrDualActiveConfirmBudgetExceeded) {
+		s.releaseDualActivePeerHold(target, token)
+		return nil, status.Error(codes.DeadlineExceeded,
+			clusterfailover.UntargetedDualActiveConfirmFailedMessage(op.RG, target.Node, err.Error()))
+	}
 	if errors.Is(err, cluster.ErrNoLongerPrimary) {
+		st, known := s.cluster.LocalGroupState(op.RG)
+		if !confirmed || !known || st != cluster.StateSecondaryHold {
+			// #19029: if the hold was never confirmed, or this node moved to
+			// ordinary Secondary (so it will not emit a SecondaryHold
+			// heartbeat to clear a confirmed hold on the peer), release the
+			// token promptly so the peer is not wedged for the full grace.
+			s.releaseDualActivePeerHold(target, token)
+		}
 		slog.Info("cluster failover: the group already left this node during the untargeted request; nothing to resign",
 			"rg", op.RG, "target_node", target.Node, "err", err)
 		msg, hasOwner := untargetedNoLongerPrimaryReply(s.cluster, op.RG, target.Node)

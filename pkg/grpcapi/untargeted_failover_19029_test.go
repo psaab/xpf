@@ -2,6 +2,9 @@ package grpcapi
 
 import (
 	"context"
+	"errors"
+	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,9 +14,12 @@ import (
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/clusterfailover"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func twoNode19029(t *testing.T, preempt bool, prio0, prio1 int, node1Primary bool) (*Server, *Server, *cluster.Manager, *cluster.Manager, *atomic.Int32) {
@@ -421,7 +427,11 @@ func TestUntargetedFailoverRealPathCoordinatedDualActive19029(t *testing.T) {
 	n1.SetGroupStateForTesting(0, cluster.StateSecondary)
 	n1.SetGroupStateForTesting(1, cluster.StatePrimary)
 	n1.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
-	peerSrv := &Server{cluster: n1}
+	store, err := configstore.New(filepath.Join(t.TempDir(), "xpf.conf"))
+	if err != nil {
+		t.Fatalf("configstore.New: %v", err)
+	}
+	peerSrv := &Server{cluster: n1, store: store}
 
 	var n0 *cluster.Manager
 	peer := &realPeer18559{action: func(req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
@@ -447,5 +457,409 @@ func TestUntargetedFailoverRealPathCoordinatedDualActive19029(t *testing.T) {
 	}
 	if n0.IsLocalPrimary(1) || !n1.IsLocalPrimary(1) {
 		t.Fatalf("real-path post-resign ownership wrong: n0=%v n1=%v", n0.IsLocalPrimary(1), n1.IsLocalPrimary(1))
+	}
+}
+
+// #19029 (P0 All 3 Seats): Phase 2 confirm RPC enforces a bounded deadline
+// (<= DualActiveConfirmBudget, strictly below half of the 10s hold grace, NOT
+// the 46s proxy failover timeout) AND a monotonic elapsed-time check under
+// m.mu refuses to demote if confirm outlived the hold budget.
+func TestUntargetedFailoverConfirmDeadlineAndLeaseBudget19029(t *testing.T) {
+	t.Run("confirm RPC context deadline is strictly capped below half hold grace", func(t *testing.T) {
+		s0, s1, n0, n1, _ := twoNode19029(t, false, 100, 90, true)
+		var confirmRemaining time.Duration
+		s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+			if strings.HasPrefix(req.Target, "dual-active-confirm:") {
+				dl, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("Phase 2 confirm context has no deadline")
+				}
+				confirmRemaining = time.Until(dl)
+			}
+			return s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+		}
+		if _, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"}); err != nil {
+			t.Fatalf("coordinated failover failed: %v", err)
+		}
+		if confirmRemaining <= 0 || confirmRemaining > 3*time.Second+50*time.Millisecond {
+			t.Fatalf("confirm RPC deadline remaining = %v, want (0, 3s] (must NOT inherit 46s failover timeout)", confirmRemaining)
+		}
+		if n0.IsLocalPrimary(1) || !n1.IsLocalPrimary(1) {
+			t.Fatalf("unexpected ownership: n0=%v n1=%v", n0.IsLocalPrimary(1), n1.IsLocalPrimary(1))
+		}
+	})
+
+	t.Run("stalled confirm exceeding hold budget aborts without demoting and releases pin", func(t *testing.T) {
+		s0, s1, n0, n1, _ := twoNode19029(t, false, 100, 90, true)
+		// 80ms hold -> 40ms confirm budget.
+		n0.SetDualActiveHoldDurationForTesting(80 * time.Millisecond)
+		n1.SetDualActiveHoldDurationForTesting(80 * time.Millisecond)
+		var released atomic.Bool
+		s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+			if strings.HasPrefix(req.Target, "dual-active-confirm:") {
+				resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+				// Simulate TCP stall after peer confirmed, past the 40ms budget
+				// (and past the 80ms peer hold expiry!).
+				time.Sleep(90 * time.Millisecond)
+				// Peer hold expired and peer yielded to node0's heartbeat.
+				n1.HandlePeerHeartbeatForTesting(n0.BuildHeartbeatForTesting())
+				return resp, err
+			}
+			if strings.HasPrefix(req.Target, "dual-active-release:") {
+				released.Store(true)
+			}
+			return s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+		}
+		_, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+		if status.Code(err) != codes.DeadlineExceeded || !strings.Contains(err.Error(), "no local resign") {
+			t.Fatalf("err = %v, want DeadlineExceeded naming no local resign", err)
+		}
+		if !n0.IsLocalPrimary(1) || failoverCount18559(n0, 1) != 0 {
+			t.Fatalf("node0 demoted after stalled confirm outlived peer hold: n0=%v n1=%v failovers=%d",
+				n0.IsLocalPrimary(1), n1.IsLocalPrimary(1), failoverCount18559(n0, 1))
+		}
+		if !released.Load() {
+			t.Fatal("stalled confirm abort did not send dual-active-release")
+		}
+	})
+}
+
+// #19029 (P2 All 3 Seats): if node0 leaves primary while Phase 1 pins the peer,
+// the handler must NOT leak "(dual-active hold pinned: N)" to the operator,
+// must release the unconfirmed peer pin, and must report the standard
+// untargetedNoLongerPrimaryReply (OK when peer owns, codes.Unknown when ownerless).
+func TestUntargetedFailoverLeftPrimaryDuringPhase1PinNoTokenLeak19029(t *testing.T) {
+	for _, peerOwns := range []bool{true, false} {
+		name := "peer owns"
+		if !peerOwns {
+			name = "ownerless returns Unknown"
+		}
+		t.Run(name, func(t *testing.T) {
+			s0, s1, n0, n1, _ := twoNode19029(t, false, 100, 90, true)
+			var pinTok uint64
+			var releasedTok atomic.Uint64
+			s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+				resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+				if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+					tok, ok := clusterfailover.ParseDualActivePinnedReply(resp.GetMessage(), 1, 1)
+					if !ok {
+						t.Fatalf("expected pinned reply, got %q", resp.GetMessage())
+					}
+					pinTok = tok
+					n0.SetGroupStateForTesting(1, cluster.StateSecondary)
+					if peerOwns {
+						n0.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
+					} else {
+						n0.SetPeerGroupStateForTesting(1, cluster.StateSecondary)
+					}
+				}
+				if kind, tok, perr := clusterfailover.ParseDualActiveTarget(req.Target); perr == nil && kind == clusterfailover.DualActiveCoordRelease {
+					releasedTok.Store(tok)
+				}
+				return resp, err
+			}
+			resp, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+			if strings.Contains(resp.GetMessage(), "dual-active hold pinned") {
+				t.Fatalf("leaked internal pin token in reply: %q", resp.GetMessage())
+			}
+			if peerOwns {
+				if err != nil {
+					t.Fatalf("peerOwns=true err = %v, want nil", err)
+				}
+				if want := clusterfailover.UntargetedNoLongerPrimaryMessage(1, "secondary", 1); resp.GetMessage() != want {
+					t.Fatalf("reply = %q, want %q", resp.GetMessage(), want)
+				}
+			} else {
+				if status.Code(err) != codes.Unknown {
+					t.Fatalf("peerOwns=false err = %v, want codes.Unknown", err)
+				}
+			}
+			if releasedTok.Load() != pinTok || pinTok == 0 {
+				t.Fatalf("released token = %d, want pin token %d", releasedTok.Load(), pinTok)
+			}
+			// Peer hold was released -> next heartbeat resolves cleanly.
+			n0.SetGroupStateForTesting(1, cluster.StatePrimary)
+			n1.HandlePeerHeartbeatForTesting(n0.BuildHeartbeatForTesting())
+			if n1.IsLocalPrimary(1) {
+				t.Fatal("peer remained pinned after !primaryNow release")
+			}
+		})
+	}
+}
+
+// #19029 (P1 Seat 3 mutation-resistance): verify dual-active-release:<token>
+// IS actually sent on every non-demoting exit after Phase 1 Pin:
+// confirm failure, pre-hook failure, epoch change, post-confirm ResetFailover
+// supersede, and ErrNoLongerPrimary when node0 became ordinary Secondary.
+func TestUntargetedFailoverReleaseSentOnAllAbortPaths19029(t *testing.T) {
+	t.Run("confirm failure sends release", func(t *testing.T) {
+		s0, s1, _, _, _ := twoNode19029(t, false, 100, 90, true)
+		var pinTok uint64
+		var releasedTok atomic.Uint64
+		s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+			if strings.HasPrefix(req.Target, "dual-active-confirm:") {
+				return nil, status.Error(codes.Unavailable, "transient confirm error")
+			}
+			if kind, tok, err := clusterfailover.ParseDualActiveTarget(req.Target); err == nil && kind == clusterfailover.DualActiveCoordRelease {
+				releasedTok.Store(tok)
+			}
+			resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+			if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+				pinTok, _ = clusterfailover.ParseDualActivePinnedReply(resp.GetMessage(), 1, 1)
+			}
+			return resp, err
+		}
+		if _, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"}); err == nil {
+			t.Fatal("expected confirm failure")
+		}
+		if releasedTok.Load() != pinTok || pinTok == 0 {
+			t.Fatalf("releasedTok = %d, want %d", releasedTok.Load(), pinTok)
+		}
+	})
+
+	t.Run("pre-hook failure sends release", func(t *testing.T) {
+		s0, s1, n0, _, _ := twoNode19029(t, false, 100, 90, true)
+		n0.SetPreManualFailoverHook(func(int) error { return errors.New("sync barrier failed") })
+		var pinTok uint64
+		var releasedTok atomic.Uint64
+		s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+			if kind, tok, err := clusterfailover.ParseDualActiveTarget(req.Target); err == nil && kind == clusterfailover.DualActiveCoordRelease {
+				releasedTok.Store(tok)
+			}
+			resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+			if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+				pinTok, _ = clusterfailover.ParseDualActivePinnedReply(resp.GetMessage(), 1, 1)
+			}
+			return resp, err
+		}
+		if _, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"}); err == nil {
+			t.Fatal("expected pre-hook failure")
+		}
+		if !n0.IsLocalPrimary(1) {
+			t.Fatal("node0 demoted despite pre-hook failure")
+		}
+		if releasedTok.Load() != pinTok || pinTok == 0 {
+			t.Fatalf("releasedTok = %d, want %d", releasedTok.Load(), pinTok)
+		}
+	})
+
+	t.Run("epoch change after Phase 1 sends release", func(t *testing.T) {
+		s0, s1, n0, _, _ := twoNode19029(t, false, 100, 90, true)
+		var pinTok uint64
+		var releasedTok atomic.Uint64
+		s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+			if kind, tok, err := clusterfailover.ParseDualActiveTarget(req.Target); err == nil && kind == clusterfailover.DualActiveCoordRelease {
+				releasedTok.Store(tok)
+			}
+			resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+			if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+				pinTok, _ = clusterfailover.ParseDualActivePinnedReply(resp.GetMessage(), 1, 1)
+				n0.SetGroupStateForTesting(1, cluster.StateSecondary)
+				n0.SetGroupStateForTesting(1, cluster.StatePrimary)
+			}
+			return resp, err
+		}
+		_, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+		if status.Code(err) != codes.Aborted {
+			t.Fatalf("err = %v, want Aborted", err)
+		}
+		if releasedTok.Load() != pinTok || pinTok == 0 {
+			t.Fatalf("releasedTok = %d, want %d", releasedTok.Load(), pinTok)
+		}
+	})
+
+	t.Run("post-confirm ResetFailover supersede sends release", func(t *testing.T) {
+		s0, s1, n0, n1, _ := twoNode19029(t, false, 100, 90, true)
+		var pinTok uint64
+		var releasedTok atomic.Uint64
+		s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+			if kind, tok, err := clusterfailover.ParseDualActiveTarget(req.Target); err == nil && kind == clusterfailover.DualActiveCoordRelease {
+				releasedTok.Store(tok)
+			}
+			resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+			if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+				pinTok, _ = clusterfailover.ParseDualActivePinnedReply(resp.GetMessage(), 1, 1)
+			}
+			if err == nil && strings.HasPrefix(req.Target, "dual-active-confirm:") {
+				// Concurrent ResetFailover on node0 lands after peer confirmed.
+				if rerr := n0.ResetFailover(1); rerr != nil {
+					t.Fatalf("ResetFailover: %v", rerr)
+				}
+			}
+			return resp, err
+		}
+		resp, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+		if err != nil || !strings.Contains(resp.GetMessage(), "superseded by a concurrent reset") {
+			t.Fatalf("resp=%q err=%v, want superseded reply", resp.GetMessage(), err)
+		}
+		if !n0.IsLocalPrimary(1) {
+			t.Fatal("node0 demoted despite post-confirm ResetFailover")
+		}
+		if releasedTok.Load() != pinTok || pinTok == 0 {
+			t.Fatalf("releasedTok = %d, want %d", releasedTok.Load(), pinTok)
+		}
+		// Peer hold was released immediately so dual-active resolves on next heartbeat.
+		n1.HandlePeerHeartbeatForTesting(n0.BuildHeartbeatForTesting())
+		if n1.IsLocalPrimary(1) {
+			t.Fatal("peer remained pinned after post-confirm supersede release")
+		}
+	})
+
+	t.Run("ErrNoLongerPrimary in ordinary Secondary after confirm sends release", func(t *testing.T) {
+		s0, s1, n0, _, _ := twoNode19029(t, false, 100, 90, true)
+		var pinTok uint64
+		var releasedTok atomic.Uint64
+		s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+			if kind, tok, err := clusterfailover.ParseDualActiveTarget(req.Target); err == nil && kind == clusterfailover.DualActiveCoordRelease {
+				releasedTok.Store(tok)
+			}
+			resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+			if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+				pinTok, _ = clusterfailover.ParseDualActivePinnedReply(resp.GetMessage(), 1, 1)
+			}
+			if err == nil && strings.HasPrefix(req.Target, "dual-active-confirm:") {
+				n0.SetGroupStateForTesting(1, cluster.StateSecondary)
+			}
+			return resp, err
+		}
+		resp, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+		if err != nil || !strings.Contains(resp.GetMessage(), "is no longer primary") {
+			t.Fatalf("resp=%q err=%v, want no-longer-primary OK reply", resp.GetMessage(), err)
+		}
+		if releasedTok.Load() != pinTok || pinTok == 0 {
+			t.Fatalf("releasedTok = %d, want %d", releasedTok.Load(), pinTok)
+		}
+	})
+}
+
+// #19029 (P1 Seat 3): Deterministic simultaneous dual-active race using a
+// Phase-1 barrier so BOTH node0 and node1 complete dual-active-pin BEFORE
+// either proceeds to Phase 2 confirm. Neither may demote into an ownerless
+// state (strict mutual exclusion on inbound dual-active hold + failoverInProgress).
+func TestUntargetedFailoverSimultaneousDualActiveBarrier19029(t *testing.T) {
+	s0, s1, n0, n1, _ := twoNode19029(t, false, 100, 90, true)
+	var pinnedCount atomic.Int32
+	bothPinned := make(chan struct{})
+	barrier := func() {
+		if pinnedCount.Add(1) == 2 {
+			close(bothPinned)
+		}
+		<-bothPinned
+	}
+	s0.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+		resp, err := s1.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+		if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+			barrier()
+		}
+		return resp, err
+	}
+	s1.peerSystemActionFn = func(ctx context.Context, req *pb.SystemActionRequest) (*pb.SystemActionResponse, error) {
+		resp, err := s0.SystemAction(withPeerMarkers(ctx, peerMarkers{forwarded: true}), req)
+		if err == nil && req.Target == clusterfailover.DualActivePinTarget {
+			barrier()
+		}
+		return resp, err
+	}
+	var err0, err1 error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err0 = s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+	}()
+	go func() {
+		defer wg.Done()
+		_, err1 = s1.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+	}()
+	wg.Wait()
+	if !n0.IsLocalPrimary(1) && !n1.IsLocalPrimary(1) {
+		t.Fatalf("BOTH nodes demoted under deterministic Phase-1 barrier! err0=%v err1=%v", err0, err1)
+	}
+	if err0 == nil && err1 == nil {
+		t.Fatal("both simultaneous dual-active failovers unexpectedly reported success")
+	}
+}
+
+// #19029 (P2 Seat 2): Real-path #4107 fabric HMAC + replay-nonce test through
+// buildFabricServer() with a configured control-link PSK:
+//   - Coordinated Phase 1 pin + Phase 2 confirm succeed over loopback with
+//     distinct HMAC-signed nonces and end cleanly with zero ownerless window.
+//   - Tampering Target on a signed request fails codes.Unauthenticated before
+//     reaching the handler.
+func TestUntargetedFailoverRealPathFabricAuthHMACAndNonce19029(t *testing.T) {
+	isolateClusterState18559(t)
+	psk := config.NewSecret("test-fabric-psk-19029-key")
+	cfg := &config.ClusterConfig{
+		ControlLinkAuthKey: psk,
+		RedundancyGroups: []*config.RedundancyGroup{
+			{ID: 0, NodePriorities: map[int]int{0: 100, 1: 90}},
+			{ID: 1, NodePriorities: map[int]int{0: 100, 1: 90}},
+		},
+	}
+	n1 := cluster.NewManager(1, 22)
+	n1.UpdateConfig(cfg)
+	n1.SetGroupStateForTesting(0, cluster.StateSecondary)
+	n1.SetGroupStateForTesting(1, cluster.StatePrimary)
+	n1.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
+	store, err := configstore.New(filepath.Join(t.TempDir(), "xpf.conf"))
+	if err != nil {
+		t.Fatalf("configstore.New: %v", err)
+	}
+	peerSrv := &Server{cluster: n1, store: store}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	fabricSrv := peerSrv.buildFabricServer()
+	pb.RegisterBpfrxServiceServer(fabricSrv, peerSrv)
+	go func() { _ = fabricSrv.Serve(lis) }()
+	t.Cleanup(fabricSrv.Stop)
+
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	oldPort := peerFabricGRPCPort
+	peerFabricGRPCPort = port
+	t.Cleanup(func() { peerFabricGRPCPort = oldPort })
+
+	n0 := cluster.NewManager(0, 22)
+	n0.UpdateConfig(cfg)
+	n0.SetGroupStateForTesting(0, cluster.StatePrimary)
+	n0.SetGroupStateForTesting(1, cluster.StatePrimary)
+	n0.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
+	s0 := &Server{
+		cluster:          n0,
+		fabricPeerAddrFn: func() []string { return []string{"127.0.0.1"} },
+	}
+
+	resp, err := s0.SystemAction(context.Background(), &pb.SystemActionRequest{Action: "cluster-failover:1"})
+	if err != nil {
+		t.Fatalf("authenticated fabric coordinated dual-active failover failed: %v", err)
+	}
+	if want := clusterfailover.LocalResignMessage(1, clusterfailover.ResignNoteDualActive); resp.GetMessage() != want {
+		t.Fatalf("reply = %q, want %q", resp.GetMessage(), want)
+	}
+	if n0.IsLocalPrimary(1) || !n1.IsLocalPrimary(1) {
+		t.Fatalf("post-handoff ownership wrong: n0=%v n1=%v", n0.IsLocalPrimary(1), n1.IsLocalPrimary(1))
+	}
+
+	// Tampering Target after signing must fail #4107 HMAC authentication.
+	orig := &pb.SystemActionRequest{
+		Action:      "cluster-failover:1:node1",
+		Target:      clusterfailover.DualActivePinTarget,
+		FabricNonce: []byte("12345678901234567890123456789012"),
+	}
+	digest, err := fabricRequestDigest(orig)
+	if err != nil {
+		t.Fatalf("fabricRequestDigest: %v", err)
+	}
+	token := fabricAuthTokenHexForDigest([]byte(psk.Reveal()), time.Now(), pb.BpfrxService_SystemAction_FullMethodName, digest)
+	tampered := proto.Clone(orig).(*pb.SystemActionRequest)
+	tampered.Target = clusterfailover.DualActiveConfirmTarget(999)
+	ctx := ctxWithToken(token)
+	probe := &unaryCallProbe{}
+	_, err = peerSrv.fabricAuthUnaryInterceptor(ctx, tampered,
+		&grpc.UnaryServerInfo{FullMethod: pb.BpfrxService_SystemAction_FullMethodName}, probe.handler)
+	if status.Code(err) != codes.Unauthenticated || probe.called {
+		t.Fatalf("tampered Target err = %v (called=%v), want Unauthenticated before handler", err, probe.called)
 	}
 }

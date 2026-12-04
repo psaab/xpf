@@ -21,6 +21,8 @@
 package cluster
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -311,7 +313,12 @@ func (m *Manager) ManualFailover(rgID int) (FailoverOutcome, error) {
 	if m.UnkeyedAuthorityExpired() {
 		return FailoverApplied, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
 	}
-	return m.manualFailoverWith(rgID, nil, nil)
+	return m.manualFailoverWithConfirm(rgID, func(rg *RedundancyGroupState, now time.Time) error {
+		if rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(now) {
+			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+		}
+		return nil
+	}, nil, nil)
 }
 
 // ErrMastershipChanged is returned by ManualFailoverIfMastership when the
@@ -326,11 +333,47 @@ var ErrMastershipChanged = errors.New("redundancy group ownership changed on thi
 // incarnation that a stale request must not demote.
 var ErrNoLongerPrimary = fmt.Errorf("%w: this node is no longer primary for the group", ErrMastershipChanged)
 
-// ErrDualActiveHoldActive is returned by ManualFailoverIfMastershipWithConfirm
-// when this node is currently pinned primary for an inbound peer-coordinated
-// dual-active handoff (#19029). Refusing to resign prevents simultaneous
-// untargeted failovers on both dual-active owners from demoting both nodes.
+// ErrDualActiveHoldActive is returned when a local demotion would break an
+// active peer-coordinated dual-active primaryship hold (#19029):
+//   - ManualFailoverIfMastershipWithConfirm refuses while ANY active hold
+//     (unconfirmed or confirmed) is present, preventing simultaneous untargeted
+//     failovers on both dual-active owners from demoting both nodes.
+//   - ManualFailover, ManualFailoverBatch, ManualFailoverIfMastership, and
+//     ForceSecondary refuse while a CONFIRMED hold is active, because the peer
+//     has already been authorized to demote relying on this node staying primary.
 var ErrDualActiveHoldActive = errors.New("redundancy group is holding primaryship for a peer-coordinated dual-active handoff")
+
+// ErrDualActiveConfirmBudgetExceeded is returned by
+// ManualFailoverIfMastershipWithConfirm when the unlocked Phase 2 confirm
+// round-trip took longer than the monotonic lease-validity budget
+// (DualActiveConfirmBudget), meaning the peer's hold may have expired before
+// demotion (#19029).
+var ErrDualActiveConfirmBudgetExceeded = errors.New("dual-active confirmation exceeded hold lease budget")
+
+const maxDualActiveConfirmBudget = 3 * time.Second
+
+func dualActiveConfirmBudget(holdDuration time.Duration) time.Duration {
+	half := holdDuration / 2
+	if half <= 0 {
+		return time.Millisecond
+	}
+	if half > maxDualActiveConfirmBudget {
+		return maxDualActiveConfirmBudget
+	}
+	return half
+}
+
+// DualActiveConfirmBudget returns the strict monotonic elapsed-time budget for
+// Phase 2 dual-active confirmation (#19029): min(3s, holdDuration/2). Both the
+// Phase 2 RPC context deadline and the post-confirm monotonic elapsed check
+// enforce this bound so a stalled confirm RPC can never outlive the peer's
+// hold and authorize a demotion after the peer has expired and yielded.
+func (m *Manager) DualActiveConfirmBudget() time.Duration {
+	m.mu.RLock()
+	d := m.dualActiveHoldDurationLocked()
+	m.mu.RUnlock()
+	return dualActiveConfirmBudget(d)
+}
 
 // ManualFailoverIfMastership is ManualFailover fenced to an observed ownership
 // epoch (#18559). It resigns rgID only while this node is still its primary at
@@ -348,12 +391,15 @@ func (m *Manager) ManualFailoverIfMastership(rgID int, gen uint64) (FailoverOutc
 	if m.UnkeyedAuthorityExpired() {
 		return FailoverApplied, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
 	}
-	return m.manualFailoverWithConfirm(rgID, func(rg *RedundancyGroupState, _ time.Time) error {
+	return m.manualFailoverWithConfirm(rgID, func(rg *RedundancyGroupState, now time.Time) error {
 		if rg.State != StatePrimary {
 			return fmt.Errorf("%w (redundancy group %d, now %s)", ErrNoLongerPrimary, rgID, rg.State)
 		}
 		if rg.mastershipGen != gen {
 			return fmt.Errorf("%w (redundancy group %d)", ErrMastershipChanged, rgID)
+		}
+		if rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(now) {
+			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
 		}
 		return nil
 	}, nil, nil)
@@ -432,15 +478,35 @@ func (m *Manager) dualActivePrimaryEligibleLocked(rgID int, rg *RedundancyGroupS
 	return nil
 }
 
+func (m *Manager) nextDualActiveHoldTokenLocked(prev uint64) uint64 {
+	var buf [8]byte
+	for i := 0; i < 8; i++ {
+		if _, err := rand.Read(buf[:]); err == nil {
+			tok := binary.LittleEndian.Uint64(buf[:])
+			if tok != 0 && tok != prev {
+				return tok
+			}
+		}
+	}
+	m.dualActiveHoldSeq++
+	if m.dualActiveHoldSeq == 0 || m.dualActiveHoldSeq == prev {
+		m.dualActiveHoldSeq++
+	}
+	return m.dualActiveHoldSeq
+}
+
 // PinDualActiveTakeoverPrimary is Phase 1 of #19029 coordinated dual-active
 // resolution on the peer receiving a forwarded untargeted transfer. Under m.mu:
 //   - If this node is NO LONGER StatePrimary (it already yielded before locking),
 //     it returns (0, false, nil) so the handler executes normal planned
 //     RequestPeerFailover instead of returning bare "already primary".
 //   - If this node IS StatePrimary and healthy, it installs a bounded,
-//     token-bound dual-active primaryship hold (suppressing dual-active
+//     random token-bound dual-active primaryship hold (suppressing dual-active
 //     lower-priority/tie/preempt yields in electRG) and returns (token, true, nil).
 func (m *Manager) PinDualActiveTakeoverPrimary(rgID int) (uint64, bool, error) {
+	if rgID <= 0 {
+		return 0, false, fmt.Errorf("dual-active coordination is only valid for data redundancy groups (got %d)", rgID)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rg, ok := m.groups[rgID]
@@ -454,17 +520,13 @@ func (m *Manager) PinDualActiveTakeoverPrimary(rgID int) (uint64, bool, error) {
 	if rg.dualActiveHoldToken != 0 && !now.Before(rg.dualActiveHoldUntil) {
 		rg.clearDualActiveHold()
 	}
-	if rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(now) {
+	if rg.hasActiveDualActiveHold(now) {
 		return 0, false, fmt.Errorf("failover already in progress for redundancy group %d, please wait", rgID)
 	}
 	if err := m.dualActivePrimaryEligibleLocked(rgID, rg, now); err != nil {
 		return 0, false, err
 	}
-	m.dualActiveHoldSeq++
-	if m.dualActiveHoldSeq == 0 {
-		m.dualActiveHoldSeq++
-	}
-	token := m.dualActiveHoldSeq
+	token := m.nextDualActiveHoldTokenLocked(rg.dualActiveHoldToken)
 	rg.dualActiveHoldToken = token
 	rg.dualActiveHoldMastershipGen = rg.mastershipGen
 	rg.dualActiveHoldUntil = now.Add(m.dualActiveHoldDurationLocked())
@@ -481,6 +543,9 @@ func (m *Manager) PinDualActiveTakeoverPrimary(rgID int) (uint64, bool, error) {
 // and has no local failoverInProgress. On success it marks the hold confirmed
 // and extends its grace window across the peer's demotion and next heartbeat.
 func (m *Manager) ConfirmDualActiveTakeoverPrimary(rgID int, token uint64) error {
+	if rgID <= 0 {
+		return fmt.Errorf("dual-active coordination is only valid for data redundancy groups (got %d)", rgID)
+	}
 	if token == 0 {
 		return fmt.Errorf("invalid dual-active hold token for redundancy group %d", rgID)
 	}
@@ -585,6 +650,7 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 	preHookErr := m.runPreHook([]int{rgID}, "manual failover")
 
 	var confirmErr error
+	var confirmElapsed time.Duration
 	if preHookErr == nil && confirm != nil {
 		m.mu.Lock()
 		missing, superseded, _, changedSet := m.revalidateLocked(resv)
@@ -611,7 +677,9 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 			return FailoverApplied, earlyErr
 		}
 		m.mu.Unlock()
+		confirmStart := time.Now()
 		confirmErr = confirm()
+		confirmElapsed = time.Since(confirmStart)
 	}
 
 	m.mu.Lock()
@@ -623,6 +691,13 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 	}
 	if confirmErr != nil {
 		return FailoverApplied, confirmErr
+	}
+	if confirm != nil {
+		budget := dualActiveConfirmBudget(m.dualActiveHoldDurationLocked())
+		if confirmElapsed >= budget {
+			return FailoverApplied, fmt.Errorf("%w: elapsed %s >= budget %s",
+				ErrDualActiveConfirmBudgetExceeded, confirmElapsed.Round(time.Millisecond), budget)
+		}
 	}
 
 	missing, superseded, _, changedSet := m.revalidateLocked(resv)
@@ -705,8 +780,14 @@ func (m *Manager) ForceSecondary() error {
 	}
 	sort.Ints(allIDs)
 	var activeIDs, disabledIDs []int
+	nowForce := time.Now()
 	for _, rgID := range allIDs {
-		if m.groups[rgID].State != StateDisabled {
+		rg := m.groups[rgID]
+		if rg.State != StateDisabled {
+			if rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(nowForce) {
+				m.mu.Unlock()
+				return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+			}
 			activeIDs = append(activeIDs, rgID)
 		} else {
 			disabledIDs = append(disabledIDs, rgID)
@@ -745,6 +826,12 @@ func (m *Manager) ForceSecondary() error {
 	}
 	if len(superseded) > 0 {
 		return fmt.Errorf("redundancy-group %d changed while preparing force-secondary; aborting without demotion", superseded[0])
+	}
+	nowCommit := time.Now()
+	for _, rgID := range ids {
+		if rg := m.groups[rgID]; rg != nil && rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(nowCommit) {
+			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+		}
 	}
 	for _, rgID := range ids {
 		rg := m.groups[rgID]
@@ -1831,6 +1918,13 @@ func (m *Manager) ManualFailoverBatch(rgIDs []int) (BatchFailoverResult, error) 
 		m.mu.Unlock()
 		return res, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
 	}
+	nowBatch := time.Now()
+	for _, rgID := range ids {
+		if rg, ok := m.groups[rgID]; ok && rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(nowBatch) {
+			m.mu.Unlock()
+			return res, fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+		}
+	}
 	resv, rerr := m.reserveLocked(ids, nil, false, false)
 	if rerr != nil {
 		m.mu.Unlock()
@@ -1877,6 +1971,14 @@ func (m *Manager) ManualFailoverBatch(rgIDs []int) (BatchFailoverResult, error) 
 	// member is mutated or reported applied.
 	if m.UnkeyedAuthorityExpired() {
 		return res, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
+	}
+	for _, rgID := range ids {
+		if supersededSet[rgID] {
+			continue
+		}
+		if rg := m.groups[rgID]; rg != nil && rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(now) {
+			return res, fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+		}
 	}
 	for _, rgID := range ids {
 		rg := m.groups[rgID]

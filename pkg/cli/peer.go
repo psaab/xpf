@@ -69,6 +69,16 @@ func (c *CLI) dialPeer() *grpc.ClientConn {
 // both frontends agree on #18559's "never reached the peer" (no address
 // accepted a connection) and fall back to the local resign only then.
 func (c *CLI) dialPeerReached() (*grpc.ClientConn, bool) {
+	return c.dialPeerReachedContext(context.Background())
+}
+
+func (c *CLI) dialPeerReachedContext(ctx context.Context) (*grpc.ClientConn, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	if c.fabricPeerAddrFn == nil {
 		return nil, false
 	}
@@ -110,10 +120,14 @@ func (c *CLI) dialPeerReached() (*grpc.ClientConn, bool) {
 	port := c.peerPort()
 	reached := false
 	for _, ip := range peerIPs {
+		if ctx.Err() != nil {
+			break
+		}
 		peerAddr := peerEndpoint(ip, port)
 		// Quick TCP probe to verify the address is reachable (the shared
-		// #18559 reachability test).
-		if err := peerclient.ProbeFabricTCP(context.Background(), peerAddr, vrfDevice, peerclient.ProbeFabricTCPTimeout); err != nil {
+		// #18559 reachability test), bounded by ctx so short confirm/release
+		// budgets (#19029) are not stretched by unbounded probes.
+		if err := peerclient.ProbeFabricTCP(ctx, peerAddr, vrfDevice, peerclient.ProbeFabricTCPTimeout); err != nil {
 			slog.Debug("peer dial failed, trying next fabric address", "addr", peerAddr, "err", err)
 			continue
 		}
@@ -212,8 +226,11 @@ func (c *CLI) requestPeerSystemActionWithTargetSent(ctx context.Context, action,
 		}
 		return msg, nil, true, false
 	}
-	conn, reached := c.dialPeerReached()
+	conn, reached := c.dialPeerReachedContext(ctx)
 	if conn == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", status.FromContextError(ctxErr).Err(), reached, false
+		}
 		return "", fmt.Errorf("cluster peer not reachable"), reached, false
 	}
 	defer conn.Close()
