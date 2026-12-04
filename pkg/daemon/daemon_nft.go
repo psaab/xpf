@@ -507,26 +507,24 @@ func lo0RenderedRuleCount(cfg *config.Config, filterV4, filterV6 string) int {
 	// family's implicit final discard, so an empty or match-nothing filter now
 	// enforces (drop all but the exempt netdevs, the Junos empty-filter
 	// semantic) instead of rendering an empty policy-accept shell.
-	implicit := func(f *config.FirewallFilter, v4 bool) int {
+	// Built-in exemptions (#18729 internal-traffic accepts, #18728/#18786
+	// VRF-local self-traffic accepts, and the #18786 output-hook mark rule)
+	// are excluded here just like nlPlan.operatorRules() so an accept-only
+	// shell never masks a zero-rule operator render (#6529/#18746).
+	implicit := func(f *config.FirewallFilter) int {
 		if f == nil || config.FirewallFilterHasCatchAll(f) {
 			return 0
-		}
-		if len(config.Lo0ImplicitDiscardVRFMasters(cfg)) > 0 {
-			if v4 {
-				return 2 // the IPv4 VRF-local accept + the drop
-			}
-			return 3 // the IPv6 VRF-local mark accept + the drop + the output-hook mark rule (#18786)
 		}
 		return 1
 	}
 	count := 0
 	if filterV4 != "" {
 		f := cfg.Firewall.FiltersInet[filterV4]
-		count += countFilter(f, "ip") + implicit(f, true)
+		count += countFilter(f, "ip") + implicit(f)
 	}
 	if filterV6 != "" {
 		f := cfg.Firewall.FiltersInet6[filterV6]
-		count += countFilter(f, "ip6") + implicit(f, false)
+		count += countFilter(f, "ip6") + implicit(f)
 	}
 	return count
 }
@@ -695,14 +693,6 @@ func buildLo0FilterPayload(cfg *config.Config, filterV4, filterV6 string) string
 			return
 		}
 		implicitCounters = append(implicitCounters, xnft.Lo0ImplicitDiscardCounterName(cfgFamily))
-		if masters := config.Lo0ImplicitDiscardVRFMasters(cfg); len(masters) > 0 {
-			if family == "ip" {
-				ruleLines = append(ruleLines, "    "+lo0VRFLocalAcceptRule(masters))
-			} else {
-				ruleLines = append(ruleLines, "    "+lo0VRFLocalAcceptV6Rule(masters))
-				outputRuleLines = append(outputRuleLines, "    "+lo0VRFLocalMarkOutputV6Rule(masters))
-			}
-		}
 		ruleLines = append(ruleLines, "    "+lo0ImplicitDiscardRule(family, cfgFamily, exempt))
 	}
 	hasV4, hasV6 := false, false
@@ -720,16 +710,27 @@ func buildLo0FilterPayload(cfg *config.Config, filterV4, filterV6 string) string
 			emitImplicit(f, "ip6", "inet6")
 		}
 	}
-	// #18729: ordered internal-traffic exemption ahead of all operator lo0
-	// filter terms (right after the #16841 zero-hop-limit drop), matching
-	// buildLo0InternalExemptNetlink.
+	// #18729/#18786: ordered internal-traffic and VRF-local self-traffic
+	// exemptions ahead of all operator lo0 filter terms (right after the
+	// #16841 zero-hop-limit drop), matching buildLo0InternalExemptNetlink and
+	// buildLo0VRFLocalMarkOutputV6.
 	var internalExemptLines []string
+	masters := config.Lo0ImplicitDiscardVRFMasters(cfg)
 	if hasV4 || hasV6 {
 		if exemptErr != nil {
 			internalExemptLines = append(internalExemptLines, "    "+nftRefuseLo0ImplicitExempt)
 		} else {
-			for _, r := range lo0InternalExemptRules(exempt, config.Lo0ImplicitDiscardVRFMasters(cfg)) {
+			for _, r := range lo0InternalExemptRules(exempt, masters) {
 				internalExemptLines = append(internalExemptLines, "    "+r)
+			}
+			if len(masters) > 0 {
+				if hasV4 {
+					internalExemptLines = append(internalExemptLines, "    "+lo0VRFLocalAcceptRule(masters))
+				}
+				if hasV6 {
+					internalExemptLines = append(internalExemptLines, "    "+lo0VRFLocalAcceptV6Rule(masters))
+					outputRuleLines = append(outputRuleLines, "    "+lo0VRFLocalMarkOutputV6Rule(masters))
+				}
 			}
 		}
 	}
@@ -787,17 +788,18 @@ func buildLo0FilterPayload(cfg *config.Config, filterV4, filterV6 string) string
 // fails and the prior table stays.
 const nftRefuseLo0ImplicitExempt = `comment "lo0 implicit-discard exemption invalid" __xpf_refuse_lo0_implicit_exempt__`
 
-// lo0VRFLocalAcceptRule renders the accept that precedes the IPv4 implicit
-// discard for IPv4 traffic the box generates inside a VRF: the input hook
-// reports the VRF MASTER as both iifname and sdifname for it (measured; sdif
-// is not 0). A packet received on a VRF slave carries the slave as sdifname,
-// so fxp0 traffic is not exempted. The VRF analogue of the `lo` exemption;
-// netlink mirror buildLo0VRFLocalAccept. IPv4 only: see
-// config.Lo0ImplicitDiscardVRFMasters for why IPv6 has no such exemption,
-// and for the invariant the rule rests on: only a frame transmitted INTO the
-// VRF device (local transmit, a raw AF_PACKET send on the master, a tc/XDP
-// redirect to it, a VRF as a bridge port) shows iif = sdif = the master, and
-// xpf builds none but the first.
+// lo0VRFLocalAcceptRule renders the input-hook accept placed ahead of all
+// operator lo0 terms (#18728, #18729) for IPv4 traffic the box generates
+// inside a VRF: the input hook reports the VRF MASTER as both iifname and
+// sdifname for it (measured; sdif is not 0). A packet received on a VRF slave
+// carries the slave as sdifname, so fxp0 traffic is not exempted. The VRF
+// analogue of the `lo` exemption; netlink mirror buildLo0VRFLocalAccept. IPv6
+// uses the sibling output-hook mark discriminator (lo0VRFLocalAcceptV6Rule /
+// lo0VRFLocalMarkOutputV6Rule, #18786) because IPv6 VRF-local traffic carries
+// the address-owning slave as sdifname. Invariant: only a frame transmitted
+// INTO the VRF device (local transmit, a raw AF_PACKET send on the master, a
+// tc/XDP redirect to it, a VRF as a bridge port) shows iif = sdif = the
+// master, and xpf builds none but the first.
 func lo0VRFLocalAcceptRule(masters []string) string {
 	return "meta nfproto ipv4 iifname " + nftIifnameSet(masters) +
 		" meta sdifname " + nftIifnameSet(masters) + " accept"
@@ -833,8 +835,8 @@ func lo0InternalExemptRules(exempt, vrfMasters []string) []string {
 	return out
 }
 
-// lo0VRFLocalAcceptV6Rule renders the input-hook accept ahead of the IPv6
-// implicit discard for locally generated IPv6 traffic inside a VRF (#18786).
+// lo0VRFLocalAcceptV6Rule renders the input-hook accept ahead of all operator
+// lo0 terms for locally generated IPv6 traffic inside a VRF (#18786, #18729).
 // Netlink mirror: buildLo0VRFLocalAcceptV6.
 func lo0VRFLocalAcceptV6Rule(masters []string) string {
 	return fmt.Sprintf("meta nfproto ipv6 iifname %s meta mark & %#x == %#x accept",
@@ -842,11 +844,13 @@ func lo0VRFLocalAcceptV6Rule(masters []string) string {
 }
 
 // lo0VRFLocalMarkOutputV6Rule renders the output-hook rule in `inet xpf_lo0`
-// that ORs the reserved bit (Lo0VRFLocalMarkBit) onto locally generated IPv6
-// packets exiting any VRF master (#18786). Netlink mirror:
-// buildLo0VRFLocalMarkOutputV6.
+// that sets the reserved bit (Lo0VRFLocalMarkBit) on unmarked locally
+// generated IPv6 packets exiting any VRF master (#18786, #18729). Requiring
+// `meta mark 0x00000000` keeps pre-marked sockets (such as exact-match RPM
+// fwmark pins 0x1000..0x1031) untouched on `vrf_process_v6_outbound`. Netlink
+// mirror: buildLo0VRFLocalMarkOutputV6.
 func lo0VRFLocalMarkOutputV6Rule(masters []string) string {
-	return fmt.Sprintf("meta nfproto ipv6 oifname %s meta mark set meta mark | %#x",
+	return fmt.Sprintf("meta nfproto ipv6 oifname %s meta mark 0x00000000 meta mark set %#x",
 		nftIifnameSet(masters), xnft.Lo0VRFLocalMarkBit)
 }
 

@@ -50,16 +50,19 @@ func TestLo0OracleInternalExemptBeforeFirstOperatorRuleStandalone18729(t *testin
 
 	zeroHop := lineIndex18728(t, lines, "ip6 hoplimit 0 fib daddr type { local, anycast } drop")
 	exemptLo := lineIndex18728(t, lines, `    iifname "lo" accept`)
+	vrf4 := lineIndex18728(t, lines, `    meta nfproto ipv4 iifname "vrf-mgmt" meta sdifname "vrf-mgmt" accept`)
+	vrf6 := lineIndex18728(t, lines, `    meta nfproto ipv6 iifname "vrf-mgmt" meta mark & 0x80000000 == 0x80000000 accept`)
 	firstOp := lineIndex18728(t, lines, "    meta nfproto ipv4 meta l4proto 6 th dport 22 accept")
 	deny4 := lineIndex18728(t, lines, "    meta nfproto ipv4 drop")
 	deny6 := lineIndex18728(t, lines, "    meta nfproto ipv6 drop")
 
-	if !(zeroHop < exemptLo && exemptLo < firstOp && firstOp < deny4 && deny4 < deny6) {
-		t.Fatalf("unexpected rule order zeroHop=%d exemptLo=%d firstOp=%d deny4=%d deny6=%d:\n%s",
-			zeroHop, exemptLo, firstOp, deny4, deny6, payload)
+	if !(zeroHop < exemptLo && exemptLo < vrf4 && vrf4 < vrf6 && vrf6 < firstOp && firstOp < deny4 && deny4 < deny6) {
+		t.Fatalf("unexpected rule order zeroHop=%d exemptLo=%d vrf4=%d vrf6=%d firstOp=%d deny4=%d deny6=%d:\n%s",
+			zeroHop, exemptLo, vrf4, vrf6, firstOp, deny4, deny6, payload)
 	}
-	if strings.Contains(payload, "meta sdifname") {
-		t.Fatalf("standalone config has no cluster links; must not emit VRF-slave sdifname accept:\n%s", payload)
+	wantOut := `    meta nfproto ipv6 oifname "vrf-mgmt" meta mark 0x00000000 meta mark set 0x80000000`
+	if !strings.Contains(payload, wantOut+"\n") {
+		t.Fatalf("explicit deny-all IPv6 filter must still emit output mark rule %q:\n%s", wantOut, payload)
 	}
 
 	// Netlink spec carries InternalExemptNetdevs even when both families have
@@ -81,13 +84,15 @@ func TestLo0OracleInternalExemptBeforeFirstOperatorRuleClusterVRF18729(t *testin
 	zeroHop := lineIndex18728(t, lines, "ip6 hoplimit 0 fib daddr type { local, anycast } drop")
 	exemptIif := lineIndex18728(t, lines, `    iifname { "lo", "em0", "fab0", "ge-0-0-0" } accept`)
 	exemptSdif := lineIndex18728(t, lines, `    iifname "vrf-mgmt" meta sdifname { "em0", "fab0", "ge-0-0-0" } accept`)
+	vrf4 := lineIndex18728(t, lines, `    meta nfproto ipv4 iifname "vrf-mgmt" meta sdifname "vrf-mgmt" accept`)
+	vrf6 := lineIndex18728(t, lines, `    meta nfproto ipv6 iifname "vrf-mgmt" meta mark & 0x80000000 == 0x80000000 accept`)
 	firstOp := lineIndex18728(t, lines, "    meta nfproto ipv4 meta l4proto 6 th dport 22 accept")
 	deny4 := lineIndex18728(t, lines, "    meta nfproto ipv4 drop")
 	deny6 := lineIndex18728(t, lines, "    meta nfproto ipv6 drop")
 
-	if !(zeroHop < exemptIif && exemptIif < exemptSdif && exemptSdif < firstOp && firstOp < deny4 && deny4 < deny6) {
-		t.Fatalf("unexpected cluster rule order zeroHop=%d iif=%d sdif=%d firstOp=%d deny4=%d deny6=%d:\n%s",
-			zeroHop, exemptIif, exemptSdif, firstOp, deny4, deny6, payload)
+	if !(zeroHop < exemptIif && exemptIif < exemptSdif && exemptSdif < vrf4 && vrf4 < vrf6 && vrf6 < firstOp && firstOp < deny4 && deny4 < deny6) {
+		t.Fatalf("unexpected cluster rule order zeroHop=%d iif=%d sdif=%d vrf4=%d vrf6=%d firstOp=%d deny4=%d deny6=%d:\n%s",
+			zeroHop, exemptIif, exemptSdif, vrf4, vrf6, firstOp, deny4, deny6, payload)
 	}
 	// Management port fxp0 and data port ge-0-0-1 must NEVER be exempted.
 	for _, forbidden := range []string{`"fxp0"`, `"ge-0-0-1"`} {

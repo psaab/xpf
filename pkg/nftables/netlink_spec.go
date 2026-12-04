@@ -248,11 +248,12 @@ type Lo0FilterSpec struct {
 	// plan if one is missing or any exemption name is empty.
 	ImplicitDiscardRequiredNetdevs []string
 	// ImplicitDiscardVRFMasters are the VRF master devices whose LOCALLY
-	// GENERATED traffic the implicit discard exempts
-	// (config.Lo0ImplicitDiscardVRFMasters): for IPv4 via `iifname = sdifname =
-	// master` ahead of the IPv4 drop (#18728), and for IPv6 via an output-hook
-	// reserved mark bit (Lo0VRFLocalMarkBit) matched ahead of the IPv6 drop
-	// (#18786).
+	// GENERATED traffic is exempted (config.Lo0ImplicitDiscardVRFMasters) when
+	// InternalVRFMasters is unset: for IPv4 via `iifname = sdifname = master`
+	// (#18728/#18729), and for IPv6 via an output-hook reserved mark bit
+	// (Lo0VRFLocalMarkBit, guarded by `meta mark 0x00000000` so pre-marked
+	// sockets such as RPM probes are never mutated) matched ahead of operator
+	// terms (#18786/#18729).
 	ImplicitDiscardVRFMasters []string
 	// InternalExemptNetdevs (#18729) are the kernel netdevs whose host-bound
 	// traffic is accepted immediately after the #16841 zero-hop-limit drop and
@@ -266,11 +267,12 @@ type Lo0FilterSpec struct {
 	// InternalExemptNetdevs must contain; a missing role or empty name fails
 	// the plan closed.
 	InternalRequiredNetdevs []string
-	// InternalVRFMasters (#18729) are the VRF master devices
-	// (config.Lo0ImplicitDiscardVRFMasters) paired with non-"lo"
-	// InternalExemptNetdevs (`iifname {masters} meta sdifname {cluster links}
-	// accept`) so VRF-enslaved control and fabric links match ahead of
-	// operator terms while co-slaved fxp0 stays subject to them.
+	// InternalVRFMasters (#18729/#18786) are the VRF master devices
+	// (config.Lo0ImplicitDiscardVRFMasters) used ahead of operator terms both
+	// for VRF-enslaved control/fabric links (`iifname {masters} meta sdifname
+	// {cluster links} accept`) and for VRF-local self-traffic (IPv4 `iifname =
+	// sdifname = master`; IPv6 output-hook mark + input mark-match accept),
+	// while leaving co-slaved fxp0 wire traffic subject to all operator terms.
 	InternalVRFMasters []string
 }
 

@@ -279,10 +279,9 @@ func TestLo0NetlinkVRFLocalIPv6Mark18786(t *testing.T) {
 					sawV6, sawMarkLoad, sawMarkAnd, sawMarkEq, sawAccept, canonRule(p, inAccept))
 			}
 
-			// Rule 2 (output): meta nfproto ipv6 oifname {masters} meta mark set meta mark | bit
+			// Rule 2 (output): meta nfproto ipv6 oifname {masters} meta mark 0x00000000 meta mark set 0x80000000
 			outMark := p.rules[2]
-			wantNotMask := binaryutil.NativeEndian.PutUint32(^Lo0VRFLocalMarkBit)
-			var outV6, outOif, outLoad, outOr, outStore bool
+			var outV6, outOif, outLoad, outZeroCmp, outImm, outStore bool
 			for i, e := range outMark {
 				switch x := e.(type) {
 				case *expr.Meta:
@@ -300,15 +299,22 @@ func TestLo0NetlinkVRFLocalIPv6Mark18786(t *testing.T) {
 					if x.Key == expr.MetaKeyMARK && x.SourceRegister {
 						outStore = true
 					}
-				case *expr.Bitwise:
-					if string(x.Mask) == string(wantNotMask) && string(x.Xor) == string(wantMask) {
-						outOr = true
+				case *expr.Cmp:
+					if x.Op == expr.CmpOpEq && string(x.Data) == "\x00\x00\x00\x00" {
+						outZeroCmp = true
+					}
+				case *expr.Immediate:
+					if string(x.Data) == string(wantMask) {
+						outImm = true
 					}
 				}
 			}
-			if !outV6 || !outOif || !outLoad || !outOr || !outStore {
-				t.Fatalf("output mark-OR missing expected exprs (v6=%v oif=%v load=%v or=%v store=%v): %s",
-					outV6, outOif, outLoad, outOr, outStore, canonRule(p, outMark))
+			if !outV6 || !outOif || !outLoad || !outZeroCmp || !outImm || !outStore {
+				t.Fatalf("output mark-if-zero missing expected exprs (v6=%v oif=%v load=%v zero_cmp=%v imm=%v store=%v): %s",
+					outV6, outOif, outLoad, outZeroCmp, outImm, outStore, canonRule(p, outMark))
+			}
+			if got := p.operatorRules(); got != 1 {
+				t.Fatalf("operatorRules = %d, want 1 (only the implicit drop; built-in VRF-local input/output rules excluded)", got)
 			}
 			canonOut := canonRule(p, outMark)
 			for _, m := range tc.masters {

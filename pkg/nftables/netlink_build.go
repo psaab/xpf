@@ -472,19 +472,22 @@ func (a *ruleAsm) mark(value, mask uint32) *ruleAsm {
 	)
 }
 
-// markOr appends `meta mark set meta mark | <bit>` (non-terminating), setting
-// bit while preserving every other skb-mark bit. nft encodes `x | bit` as a
-// single NFT_BITWISE_BOOL expression `(x & ~bit) ^ bit`; bytes are host-order
-// (NativeEndian), matching ruleAsm.mark (#18786).
-func (a *ruleAsm) markOr(bit uint32) *ruleAsm {
+// markSetIfZero appends `meta mark 0x00000000 meta mark set <value>`
+// (non-terminating), setting the skb mark ONLY when the packet is currently
+// unmarked (skb->mark == 0) so pre-marked sockets (such as RPM next-hop probe
+// pins carrying SO_MARK 0x1000..0x1031) are never mutated (#18786). Bytes are
+// host-order (NativeEndian), matching ruleAsm.mark.
+func (a *ruleAsm) markSetIfZero(value uint32) *ruleAsm {
 	return a.add(
 		&expr.Meta{Key: expr.MetaKeyMARK, Register: 1},
-		&expr.Bitwise{
-			SourceRegister: 1,
-			DestRegister:   1,
-			Len:            4,
-			Mask:           binaryutil.NativeEndian.PutUint32(^bit),
-			Xor:            binaryutil.NativeEndian.PutUint32(bit),
+		&expr.Cmp{
+			Op:       expr.CmpOpEq,
+			Register: 1,
+			Data:     make([]byte, 4),
+		},
+		&expr.Immediate{
+			Register: 1,
+			Data:     binaryutil.NativeEndian.PutUint32(value),
 		},
 		&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 1},
 	)

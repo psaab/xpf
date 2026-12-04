@@ -29,12 +29,13 @@ func TestLo0NetlinkInternalExemptOrderStandalone18729(t *testing.T) {
 	}
 	// Rule 0: #16841 zero-hop-limit DROP
 	// Rule 1: #18729 `iifname "lo" accept`
-	// Rule 2: operator `meta nfproto ipv4 drop`
-	if len(p.rules) != 3 {
-		t.Fatalf("rules = %d, want 3 (zero-hop, iif lo accept, deny-all):\n%s", len(p.rules), canonRules(p))
+	// Rule 2: #18728/#18729 IPv4 VRF-local self-traffic accept (`iifname "vrf-mgmt" meta sdifname "vrf-mgmt" accept`)
+	// Rule 3: operator `meta nfproto ipv4 drop`
+	if len(p.rules) != 4 {
+		t.Fatalf("rules = %d, want 4 (zero-hop, iif lo accept, v4 VRF-local accept, deny-all):\n%s", len(p.rules), canonRules(p))
 	}
 	if p.operatorRules() != 1 {
-		t.Fatalf("operatorRules = %d, want 1 (zero-hop and internal exemption excluded)", p.operatorRules())
+		t.Fatalf("operatorRules = %d, want 1 (zero-hop and internal/VRF-local exemptions excluded)", p.operatorRules())
 	}
 	rExempt := p.rules[1]
 	var sawIifLo, sawAccept bool
@@ -53,9 +54,13 @@ func TestLo0NetlinkInternalExemptOrderStandalone18729(t *testing.T) {
 	if !sawIifLo || !sawAccept {
 		t.Fatalf("rule 1 must be `iifname \"lo\" accept`, got: %s", canonRule(p, rExempt))
 	}
-	// Rule 2 must be the operator drop (strictly AFTER the exemption).
-	if !strings.Contains(canonRule(p, p.rules[2]), "verdict(0)") {
-		t.Fatalf("rule 2 must be operator drop, got: %s", canonRule(p, p.rules[2]))
+	// Rule 2 must be IPv4 VRF-local accept (ahead of explicit deny-all).
+	if !strings.Contains(canonRule(p, p.rules[2]), "verdict(1)") {
+		t.Fatalf("rule 2 must be IPv4 VRF-local accept, got: %s", canonRule(p, p.rules[2]))
+	}
+	// Rule 3 must be the operator drop (strictly AFTER all exemptions).
+	if !strings.Contains(canonRule(p, p.rules[3]), "verdict(0)") {
+		t.Fatalf("rule 3 must be operator drop, got: %s", canonRule(p, p.rules[3]))
 	}
 }
 
@@ -86,10 +91,13 @@ func TestLo0NetlinkInternalExemptOrderClusterVRF18729(t *testing.T) {
 			// Rule 0: zero-hop DROP
 			// Rule 1: iifname { lo, em0, fab0, ge-0-0-0 } accept (non-VRF + #16861 NDISC)
 			// Rule 2: iifname { vrf masters } meta sdifname { em0, fab0, ge-0-0-0 } accept (VRF slaves)
-			// Rule 3: operator v4 deny-all
-			// Rule 4: operator v6 deny-all6
-			if len(p.rules) != 5 {
-				t.Fatalf("rules = %d, want 5:\n%s", len(p.rules), canonRules(p))
+			// Rule 3: meta nfproto ipv4 iifname { vrf masters } meta sdifname { vrf masters } accept (V4 VRF-local)
+			// Rule 4: meta nfproto ipv6 iifname { vrf masters } meta mark & bit == bit accept (V6 VRF-local)
+			// Rule 5: operator v4 deny-all
+			// Rule 6: operator v6 deny-all6
+			// Rule 7 (output chain): meta nfproto ipv6 oifname { vrf masters } meta mark 0x00000000 meta mark set 0x80000000
+			if len(p.rules) != 8 {
+				t.Fatalf("rules = %d, want 8:\n%s", len(p.rules), canonRules(p))
 			}
 			if p.operatorRules() != 2 {
 				t.Fatalf("operatorRules = %d, want 2", p.operatorRules())
@@ -123,9 +131,17 @@ func TestLo0NetlinkInternalExemptOrderClusterVRF18729(t *testing.T) {
 			if !strings.Contains(r2, "verdict(1)") {
 				t.Errorf("rule 2 must accept: %s", r2)
 			}
-			// Rules 3 and 4 must be the operator drops, strictly AFTER rules 1..2.
-			if !strings.Contains(canonRule(p, p.rules[3]), "verdict(0)") || !strings.Contains(canonRule(p, p.rules[4]), "verdict(0)") {
-				t.Fatalf("rules 3..4 must be operator drops:\n%s", canonRules(p))
+			// Rules 3..4 must be V4 and V6 VRF-local accepts ahead of operator drops.
+			if !strings.Contains(canonRule(p, p.rules[3]), "verdict(1)") || !strings.Contains(canonRule(p, p.rules[4]), "verdict(1)") {
+				t.Fatalf("rules 3..4 must be V4/V6 VRF-local accepts:\n%s", canonRules(p))
+			}
+			// Rules 5 and 6 must be the operator drops, strictly AFTER rules 1..4.
+			if !strings.Contains(canonRule(p, p.rules[5]), "verdict(0)") || !strings.Contains(canonRule(p, p.rules[6]), "verdict(0)") {
+				t.Fatalf("rules 5..6 must be operator drops:\n%s", canonRules(p))
+			}
+			// Rule 7 must be in the output chain.
+			if p.ruleChains[7] != "output" {
+				t.Fatalf("rule 7 chain = %q, want output", p.ruleChains[7])
 			}
 		})
 	}
@@ -156,18 +172,22 @@ func TestLo0NetlinkInternalExemptRefusesInvalidAndExcludesOperatorCount18729(t *
 		})
 	}
 
-	// #6529/#18746 guard: a match-nothing spec with InternalExemptNetdevs must
-	// still report 0 operator rules so the empty-shell guard cannot be fooled.
+	// #6529/#18746 guard: a match-nothing spec with InternalExemptNetdevs and
+	// InternalVRFMasters (emitting iif/sdif/V4-local/V6-local + output mark)
+	// must still report 0 operator rules so the empty-shell guard cannot be
+	// fooled.
 	p := newBuildPlan(t, Lo0TableName, lo0FilterPriority)
 	buildLo0FilterNetlink(p, Lo0FilterSpec{
-		V4Terms:                 []Lo0FilterTerm{{Name: "match-nothing", Action: "discard", SrcConstrained: true}},
-		InternalExemptNetdevs:   []string{"lo"},
-		InternalRequiredNetdevs: []string{"lo"},
+		V4Terms:                 []Lo0FilterTerm{{Name: "match-nothing-v4", Action: "discard", SrcConstrained: true}},
+		V6Terms:                 []Lo0FilterTerm{{Name: "match-nothing-v6", Action: "discard", SrcConstrained: true}},
+		InternalExemptNetdevs:   []string{"lo", "em0"},
+		InternalRequiredNetdevs: []string{"lo", "em0"},
+		InternalVRFMasters:      []string{"vrf-mgmt"},
 	})
 	if p.err != nil {
 		t.Fatalf("build: %v", p.err)
 	}
 	if got := p.operatorRules(); got != 0 {
-		t.Fatalf("match-nothing spec with internal exemption reported %d operator rules, want 0", got)
+		t.Fatalf("match-nothing spec with internal/VRF-local exemptions reported %d operator rules, want 0", got)
 	}
 }

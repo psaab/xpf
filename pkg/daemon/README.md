@@ -4107,26 +4107,27 @@ never lock an operator out of a remote box it manages.
   `TestNftLocalDeliveryPriorityConstantsOrdered`) pins
   `nftLo0FilterPriority < nftHostInboundPriority` and goes RED if the two are
   equalized.
-  **Ordered internal-traffic exemption (#18729) and VRF-local exemptions (#18728/#18786):**
+  **Ordered internal-traffic and VRF-local exemptions (#18728/#18729/#18786):**
   Immediately after the `#16841` zero-hop-limit DROP and strictly BEFORE the
   first operator lo0 filter term, `buildLo0FilterPayload` and
-  `buildLo0FilterNetlink` emit an ordered internal-traffic exemption covering
-  loopback (`iifname "lo"` — gRPC 127.0.0.1:50051, REST 127.0.0.1:8080, FRR
+  `buildLo0FilterNetlink` emit an ordered exemption covering:
+  (1) loopback (`iifname "lo"` — gRPC 127.0.0.1:50051, REST 127.0.0.1:8080, FRR
   IPC), cluster control-link interface(s) (`em0`, etc.), and fabric
   interface(s) (`config.Lo0ImplicitDiscardExemptNetdevs`, validated fail-closed
-  against `config.Lo0ImplicitDiscardRequiredNetdevs`). When cluster links are
-  present, both `iifname { lo, <control>, <fabric> } accept` (loopback,
-  non-VRF links, and `#16861` IPv6 NDISC on VRF slaves) and
-  `iifname {VRF masters} meta sdifname { <control>, <fabric> } accept`
-  (VRF-enslaved control/fabric links) are emitted; `fxp0` and zone data ports
-  are never exempt and remain governed by all operator lo0 terms. `show
+  against `config.Lo0ImplicitDiscardRequiredNetdevs`), emitting both
+  `iifname { lo, <control>, <fabric> } accept` (loopback, non-VRF links, and
+  `#16861` IPv6 NDISC on VRF slaves) and `iifname {VRF masters} meta sdifname {
+  <control>, <fabric> } accept` (VRF-enslaved control/fabric links);
+  (2) locally generated VRF self-traffic ahead of both explicit `deny-all`
+  terms and the `#18728` implicit final discard: IPv4 via `meta nfproto ipv4
+  iifname {VRF masters} meta sdifname {VRF masters} accept`, and IPv6 via the
+  `#18786` `chain output` reserved mark bit (`Lo0VRFLocalMarkBit = 0x80000000`,
+  guarded by `meta mark 0x00000000` so pre-marked sockets such as exact-match
+  RPM fwmark pins stay untouched) matched by `meta nfproto ipv6 iifname {VRF masters} meta mark & 0x80000000 == 0x80000000
+  accept` so wire-spoofed own-source IPv6 stays dropped. `fxp0` and zone data
+  ports are never exempt and remain governed by all operator lo0 terms. `show
   firewall` (`pkg/firewallshow.WriteLo0InternalExemption`) renders the
-  exemption ahead of the terms on all surfaces (CLI, gRPC, REST). Ahead of the
-  `#18728` implicit final discard, locally generated VRF self-traffic is also
-  exempted: IPv4 via `iifname {VRF masters} meta sdifname {VRF masters} accept`,
-  and IPv6 via the `#18786` `chain output` reserved mark bit
-  (`Lo0VRFLocalMarkBit = 0x80000000`) matched by `meta mark & 0x80000000 ==
-  0x80000000 accept` so wire-spoofed own-source IPv6 stays dropped.
+  exemption ahead of the terms on all surfaces (CLI, gRPC, REST).
   **Fail-closed (#3392, mirroring host-inbound #3333):** `applyLo0Filter`
   RETURNS the apply/teardown error instead of swallowing it at WARN, and
   `applyConfigLocked` joins it (`lo0Err`) into the commit result alongside

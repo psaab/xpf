@@ -170,48 +170,54 @@ the userspace dataplane admission boundary is in
       else with the master as iifname and the slave as sdifname. The VRF
       master itself is not exempt, so
       fxp0 (a slave of the same VRF) stays subject to the drop.
-      **Locally generated traffic.** Traffic the box sends to its own
-      address in the default table arrives on `lo` and is exempt. IPv4 it
-      sends to its own address INSIDE a VRF (vrf-mgmt or a routing
-      instance) arrives with the VRF master as both iifname and sdifname,
-      which wire traffic never does, so the IPv4 drop is preceded by
-      `meta nfproto ipv4 iifname { <VRF masters> } meta sdifname { <VRF
-      masters> } accept` (`config.Lo0ImplicitDiscardVRFMasters`). IPv6
-      has no such exemption: IPv6 VRF-local traffic carries the slave that
-      owns the address (fxp0) as sdifname, exactly like fxp0 ingress, and
-      a packet spoofed onto fxp0 with the box's own IPv6 address as source
-      matched every candidate selector the local packet matched
-      (iifname, sdifname, `fib saddr type local`, pkttype, ct status;
-      measured in a netns, and the kernel does not drop own-source IPv6
-      from the wire as it drops an IPv4 martian). Exempting it would let
-      anyone on the fxp0 segment bypass the implicit discard, so a lo0
-      inet6 filter without a catch-all also drops IPv6 the box sends to its
-      own in-VRF addresses unless a term accepts it (`commit check` says so
-      in the lo0 input-v6 warning). **Such a term reopens the spoof:** a term
-      that accepts the box's OWN source address also accepts a packet
-      spoofed with that source from the fxp0 segment, exactly the traffic
-      the missing exemption keeps out; scope it as narrowly as the service
-      needs (protocol, port, destination) and treat it as accepting
-      anything from that segment. #18786 tracks a safe IPv6 discriminator
-      (an output-hook skb mark, which survives local transmit and cannot
-      arrive from the wire). The IPv4 exemption rests on a kernel
-      invariant: a received packet always carries the slave as sdif, and
-      only a frame transmitted INTO the VRF device (local transmit, a raw
-      AF_PACKET send on the master, a tc/XDP redirect to it, a VRF as a
-      bridge port) shows the master; xpf builds none but the first. The
-      real-kernel cell asserts the spoofed packet is dropped and the IPv4
-      VRF-local and default-table local traffic is not, with the fabric as
-      an IPVLAN child (the lab shape) on node1. The
-      renderer and installer FAIL CLOSED (the prior table, or the cold-boot
-      fence, stays) when an exemption name is empty or the set lacks a
-      control-link/fabric netdev resolved independently from the cluster
-      roles (`config.Lo0ImplicitDiscardRequiredNetdevs`). The exemption
-      covers the IMPLICIT drop only — an authored lo0 term that discards
-      still applies to those netdevs (#18729). The helper's own lo0 evaluation (the AF_XDP host-bound
-      subset: interface-NAT addresses, solicited replies, Stage-11 IPsec
-      passthrough) applies the synthetic term without the exemption;
-      control-link and fabric host traffic reaches the kernel, not that
-      path.
+      **Locally generated traffic and internal-traffic exemptions (#18728,
+      #18786, #18729).** Immediately after the `#16841` zero-hop-limit DROP and
+      strictly BEFORE the first operator lo0 term, `inet xpf_lo0` renders an
+      ordered exemption covering:
+      - `iifname { lo, <control>, <fabric> } accept` (loopback IPC for gRPC
+        127.0.0.1:50051, REST 127.0.0.1:8080, FRR IPC, non-VRF cluster links,
+        and `#16861` IPv6 NDISC on VRF-enslaved control/fabric links);
+      - when cluster links exist, `iifname { <VRF masters> } meta sdifname {
+        <control>, <fabric> } accept` (VRF-enslaved control/fabric links;
+        co-slaved `fxp0` and external zone ports stay subject to all operator
+        lo0 terms);
+      - for IPv4 when a `family inet` lo0 filter is bound:
+        `meta nfproto ipv4 iifname { <VRF masters> } meta sdifname { <VRF
+        masters> } accept` (`config.Lo0ImplicitDiscardVRFMasters`), exempting
+        IPv4 traffic the box sends to its own address inside a VRF (which
+        arrives with the VRF master as both `iifname` and `sdifname`, resting
+        on the kernel invariant that wire traffic always carries the slave as
+        `sdif`);
+      - for IPv6 when a `family inet6` lo0 filter is bound (#18786):
+        an `output`-hook chain (`type filter hook output priority 0; policy
+        accept`) marks unmarked locally generated VRF IPv6 packets with the
+        reserved bit `Lo0VRFLocalMarkBit` (`0x80000000`) via
+        `meta nfproto ipv6 oifname { <VRF masters> } meta mark 0x00000000 meta
+        mark set 0x80000000`, and `chain input` accepts `meta nfproto ipv6
+        iifname { <VRF masters> } meta mark & 0x80000000 == 0x80000000 accept`
+        ahead of all operator terms. Because wire packets cannot carry an skb
+        mark, spoofed own-source IPv6 arriving on `fxp0` stays dropped; because
+        `meta mark 0x00000000` guards the output rule, pre-marked sockets
+        (including exact-match RPM `ip -6 rule fwmark 0x1000..0x1031/0xffffffff`
+        pins) are never mutated on `vrf_process_v6_outbound`.
+      Because all of these exemptions run strictly ahead of operator terms
+      (#18729), BOTH explicit `term deny-all { then discard; }` filters and
+      implicit-discard filters preserve loopback IPC, cluster control/fabric
+      links, and VRF-local self-traffic while still dropping external and
+      unmatched `fxp0` traffic. `show firewall` (CLI, gRPC, and REST) renders
+      the internal exemption line ahead of the filter's terms. The real-kernel
+      netns cells assert both implicit-discard and explicit `deny-all` behavior
+      (including IPv4/IPv6 VRF-local ping/TCP/UDP across `vrf-mgmt` and a
+      routing-instance VRF, untouched remote-bound RPM fwmark routing, the
+      fabric as an IPVLAN child on node1, and rejection of spoofed own-source
+      IPv6 on `fxp0`). The renderer and installer FAIL CLOSED (the prior table,
+      or the cold-boot fence, stays) when an exemption name is empty or the set
+      lacks a control-link/fabric netdev resolved independently from the cluster
+      roles (`config.Lo0ImplicitDiscardRequiredNetdevs`). The helper's own lo0
+      evaluation (the AF_XDP host-bound subset: interface-NAT addresses,
+      solicited replies, Stage-11 IPsec passthrough) applies the synthetic term
+      without the exemption; control-link and fabric host traffic reaches the
+      kernel, not that path.
     - **What a lo0 filter without a catch-all drops.** Everything
       host-bound it does not explicitly accept, on every interface but
       the exempt ones — **fxp0 included** (as on Junos, the lo0 filter

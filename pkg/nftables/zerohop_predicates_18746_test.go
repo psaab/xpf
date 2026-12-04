@@ -166,6 +166,45 @@ func TestInstallLo0ReportsZeroForAnEmptyRender18746(t *testing.T) {
 	}
 }
 
+// #18729 + #18746 symmetry: an lo0 table carrying ONLY the #16841 zero-hop
+// DROP plus the #18729/#18786 built-in internal/VRF-local ACCEPT rules (zero
+// rendered operator rules) must report BOTH InstallLo0 == 0 AND
+// TableEnforcing(Lo0TableName) == false, while adding one real operator accept
+// term flips both to 1 / true.
+func TestTableEnforcingIgnoresLo0BuiltInInternalAccepts18729(t *testing.T) {
+	requirePrivateNetns18721(t)
+	in := NewNetlinkInstaller()
+	t.Cleanup(func() { _ = in.DeleteTable(Lo0TableName) })
+
+	// Built-in exemptions only (match-nothing V4/V6 terms, no implicit discard).
+	exemptOnly := Lo0FilterSpec{
+		V4Terms:                 []Lo0FilterTerm{{Name: "nothing-v4", Action: "discard", SrcConstrained: true}},
+		V6Terms:                 []Lo0FilterTerm{{Name: "nothing-v6", Action: "discard", SrcConstrained: true}},
+		InternalExemptNetdevs:   []string{"lo", "em0", "fab0"},
+		InternalRequiredNetdevs: []string{"lo", "em0", "fab0"},
+		InternalVRFMasters:      []string{"vrf-mgmt"},
+	}
+	if rules, err := in.InstallLo0(exemptOnly); err != nil || rules != 0 {
+		t.Fatalf("InstallLo0(exemptOnly) = %d, %v; want 0 operator rules", rules, err)
+	}
+	if got, err := in.TableEnforcing(Lo0TableName); err != nil || got {
+		t.Errorf("TableEnforcing(exemptOnly) = %v, %v; want false (built-in accepts are not operator policy)", got, err)
+	}
+	if got, err := in.TableDropsInput(Lo0TableName); err != nil || got {
+		t.Errorf("TableDropsInput(exemptOnly) = %v, %v; want false", got, err)
+	}
+
+	// Positive control: adding one real operator accept term flips both to 1 / true.
+	withRealAccept := exemptOnly
+	withRealAccept.V4Terms = append(withRealAccept.V4Terms, Lo0FilterTerm{Name: "allow-all", Action: "accept"})
+	if rules, err := in.InstallLo0(withRealAccept); err != nil || rules != 1 {
+		t.Fatalf("InstallLo0(withRealAccept) = %d, %v; want 1 operator rule", rules, err)
+	}
+	if got, err := in.TableEnforcing(Lo0TableName); err != nil || !got {
+		t.Errorf("TableEnforcing(withRealAccept) = %v, %v; want true", got, err)
+	}
+}
+
 // AD on #18759: the predicates read the chain twice (the typed GetRules decode
 // and the kernel expression-name dump), so the pair is generation-bracketed.
 // A commit between the two reads is an error ("unreadable"), not a verdict

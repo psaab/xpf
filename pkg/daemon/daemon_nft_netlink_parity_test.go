@@ -447,7 +447,7 @@ func runNftNetlinkParityInner(t *testing.T) {
 			{Name: "blue", InstanceType: "vrf"},
 		}
 		oracle := buildLo0FilterPayload(cfg, "protect-re", "protect-re6")
-		if !strings.Contains(oracle, `meta nfproto ipv6 oifname { "vrf-blue", "vrf-mgmt" } meta mark set meta mark | 0x80000000`) {
+		if !strings.Contains(oracle, `meta nfproto ipv6 oifname { "vrf-blue", "vrf-mgmt" } meta mark 0x00000000 meta mark set 0x80000000`) {
 			t.Fatalf("oracle lacks multi-VRF output mark rule:\n%s", oracle)
 		}
 		if !strings.Contains(oracle, `meta nfproto ipv6 iifname { "vrf-blue", "vrf-mgmt" } meta mark & 0x80000000 == 0x80000000 accept`) {

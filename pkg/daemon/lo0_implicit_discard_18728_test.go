@@ -69,7 +69,7 @@ func TestLo0OracleImplicitDiscardPerFamily18728(t *testing.T) {
 			}
 		}
 	}
-	if !(ssh4 >= 0 && ssh4 < v4-1 && v4 < ssh6 && ssh6 < v6-1) {
+	if !(ssh4 >= 0 && ssh4 < v4 && v4 < ssh6 && ssh6 < v6) {
 		t.Fatalf("rule order ssh4=%d drop4=%d ssh6=%d drop6=%d; want the drop after its own family's rules\n%s", ssh4, v4, ssh6, v6, payload)
 	}
 	for _, decl := range []string{"  counter xpflo0implicit_inet {", "  counter xpflo0implicit_inet6 {"} {
@@ -77,23 +77,21 @@ func TestLo0OracleImplicitDiscardPerFamily18728(t *testing.T) {
 			t.Errorf("payload lacks counter declaration %q:\n%s", decl, payload)
 		}
 	}
-	// The IPv4 VRF-local accept (iifname = sdifname = VRF master: traffic the
-	// box generates inside a VRF) sits right before the IPv4 drop.
-	if want := `    meta nfproto ipv4 iifname "vrf-mgmt" meta sdifname "vrf-mgmt" accept`; lines[v4-1] != want {
-		t.Errorf("line before the IPv4 implicit drop = %q, want %q", lines[v4-1], want)
+	// #18729/#18786: BOTH IPv4 and IPv6 VRF-local self-traffic accepts sit
+	// ahead of all operator terms (before ssh4) alongside `iifname "lo" accept`,
+	// paired with the `meta mark 0x00000000`-guarded output chain mark rule so
+	// pre-marked sockets (e.g. RPM probes) are never mutated.
+	vrf4 := lineIndex18728(t, lines, `    meta nfproto ipv4 iifname "vrf-mgmt" meta sdifname "vrf-mgmt" accept`)
+	vrf6 := lineIndex18728(t, lines, `    meta nfproto ipv6 iifname "vrf-mgmt" meta mark & 0x80000000 == 0x80000000 accept`)
+	if !(vrf4 < vrf6 && vrf6 < ssh4) {
+		t.Fatalf("VRF-local accepts must precede all operator rules (vrf4=%d vrf6=%d ssh4=%d):\n%s", vrf4, vrf6, ssh4, payload)
 	}
-	// #18786: the IPv6 VRF-local mark-match accept sits right before the IPv6
-	// implicit drop, paired with an output-hook chain that ORs the reserved
-	// bit onto locally generated IPv6 exiting any VRF master.
-	if want := `    meta nfproto ipv6 iifname "vrf-mgmt" meta mark & 0x80000000 == 0x80000000 accept`; lines[v6-1] != want {
-		t.Errorf("line before the IPv6 implicit drop = %q, want %q", lines[v6-1], want)
-	}
-	wantOutput := "  chain output {\n    type filter hook output priority 0; policy accept;\n    meta nfproto ipv6 oifname \"vrf-mgmt\" meta mark set meta mark | 0x80000000\n  }"
+	wantOutput := "  chain output {\n    type filter hook output priority 0; policy accept;\n    meta nfproto ipv6 oifname \"vrf-mgmt\" meta mark 0x00000000 meta mark set 0x80000000\n  }"
 	if !strings.Contains(payload, wantOutput) {
 		t.Errorf("payload lacks the #18786 IPv6 VRF-local output mark chain %q:\n%s", wantOutput, payload)
 	}
-	if got := lo0RenderedRuleCount(lo0AllowlistCfg18728(), "protect-re", "protect-re6"); got != 7 {
-		t.Errorf("rendered rule count = %d, want 7 (two ssh accepts + IPv4 VRF-local accept + IPv6 VRF-local mark accept + two implicit drops + output mark rule)", got)
+	if got := lo0RenderedRuleCount(lo0AllowlistCfg18728(), "protect-re", "protect-re6"); got != 4 {
+		t.Errorf("rendered rule count = %d, want 4 (two ssh accepts + two implicit drops; built-in internal/VRF-local exemptions and output mark excluded)", got)
 	}
 }
 
@@ -181,7 +179,7 @@ func TestLo0ExplicitDiscardTermUnchanged18728(t *testing.T) {
 // fakeLo0Rules mirrors the installer count, implicit rules included.
 func TestFakeLo0RulesCountsImplicitDiscard18728(t *testing.T) {
 	spec := toNftLo0Spec(lo0AllowlistCfg18728(), "protect-re", "protect-re6")
-	if got := fakeLo0Rules(spec); got != 7 {
-		t.Fatalf("fakeLo0Rules = %d, want 7", got)
+	if got := fakeLo0Rules(spec); got != 4 {
+		t.Fatalf("fakeLo0Rules = %d, want 4", got)
 	}
 }

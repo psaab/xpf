@@ -363,9 +363,23 @@ func Lo0ImplicitDiscardExemptNetdevs(cfg *Config) []string {
 	}
 	seen := map[string]bool{"lo": true}
 	var rest []string
-	for key, isLifeline := range HostInboundLifelineSet(cfg) {
+	lifelines := HostInboundLifelineSet(cfg)
+	for key, isLifeline := range lifelines {
 		if !isLifeline || LifelineBaseName(key) == "fxp0" {
 			continue
+		}
+		// HostInboundLifelineSet appends a synthetic "<ref>.0" alias for every
+		// role ref (even unit refs like "ge-0/0/10.1000" -> "ge-0/0/10.1000.0")
+		// so HostInboundLifelineInterface matches logical unit-0 queries.
+		// Feeding that unit-on-unit alias to LogicalUnitDeviceKeyForRef yields
+		// a phantom "<dev>.0" netdev name (which can exceed IFNAMSIZ-1 and
+		// cause InstallLo0 to fail closed). Skip any synthetic ".0" alias whose
+		// prefix is already a positive unit reference (#18729).
+		if strings.HasSuffix(key, ".0") {
+			prefix := strings.TrimSuffix(key, ".0")
+			if lifelines[prefix] && cfg.SplitInterfaceUnitRef(prefix).HasUnit {
+				continue
+			}
 		}
 		netdev := LogicalUnitDeviceKeyForRef(cfg, key)
 		if netdev == "" || seen[netdev] {

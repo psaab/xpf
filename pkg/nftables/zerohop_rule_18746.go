@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 )
@@ -103,8 +104,121 @@ func setElementKeysEqual(got, want []nftables.SetElement) bool {
 // expression-name dump, the window the generation bracket guards.
 var predicateReadbackBetweenReadsFn18746 func()
 
+// isLo0BuiltInInternalAcceptRule reports whether rule in `inet xpf_lo0` is
+// EXACTLY one of the #18729/#18786 built-in internal/VRF-local accept rules
+// emitted ahead of operator terms by buildLo0InternalExemptNetlink:
+//
+//  1. `iifname <X> accept`
+//  2. `[iifname <M>] meta sdifname <S> accept`
+//  3. `meta nfproto ipv4 iifname <M> meta sdifname <M> accept`
+//  4. `meta nfproto ipv6 iifname <M> meta mark & 0x80000000 == 0x80000000 accept`
+//
+// Operator-authored lo0 filter terms can never reference iifname, sdifname, or
+// meta mark, so no real operator term can ever match this predicate. Stripping
+// these rules in TableEnforcing(Lo0TableName) keeps TableEnforcing symmetric
+// with nlPlan.operatorRules() (#18746/#18729): an accept-only shell with zero
+// operator terms reads not enforcing (false). Any hidden (decoder-dropped)
+// expression causes len(kernelNames) != len(rule.Exprs) and returns false.
+func isLo0BuiltInInternalAcceptRule(rule *nftables.Rule, kernelNames []string) bool {
+	if rule == nil || len(rule.Exprs) == 0 || len(kernelNames) != len(rule.Exprs) {
+		return false
+	}
+	exprs := rule.Exprs
+	// Terminal expression must be bare `accept`.
+	verdict, ok := exprs[len(exprs)-1].(*expr.Verdict)
+	if !ok || verdict.Kind != expr.VerdictAccept || verdict.Chain != "" || kernelNames[len(kernelNames)-1] != "immediate" {
+		return false
+	}
+	pos := 0
+	matchMetaIfname := func(key expr.MetaKey) bool {
+		if pos+2 > len(exprs)-1 {
+			return false
+		}
+		m, ok := exprs[pos].(*expr.Meta)
+		if !ok || m.Key != key || m.SourceRegister || m.Register != 1 || kernelNames[pos] != "meta" {
+			return false
+		}
+		switch next := exprs[pos+1].(type) {
+		case *expr.Cmp:
+			if next.Op != expr.CmpOpEq || next.Register != 1 || kernelNames[pos+1] != "cmp" {
+				return false
+			}
+		case *expr.Lookup:
+			if next.SourceRegister != 1 || next.IsDestRegSet || next.DestRegister != 0 || next.Invert || kernelNames[pos+1] != "lookup" {
+				return false
+			}
+		default:
+			return false
+		}
+		pos += 2
+		return true
+	}
+	matchNfproto := func() (byte, bool) {
+		if pos+2 > len(exprs)-1 {
+			return 0, false
+		}
+		m, ok := exprs[pos].(*expr.Meta)
+		if !ok || m.Key != expr.MetaKeyNFPROTO || m.SourceRegister || m.Register != 1 || kernelNames[pos] != "meta" {
+			return 0, false
+		}
+		c, ok := exprs[pos+1].(*expr.Cmp)
+		if !ok || c.Op != expr.CmpOpEq || c.Register != 1 || len(c.Data) != 1 || kernelNames[pos+1] != "cmp" {
+			return 0, false
+		}
+		pos += 2
+		return c.Data[0], true
+	}
+
+	if nf, hasNF := matchNfproto(); hasNF {
+		switch nf {
+		case unix.NFPROTO_IPV4:
+			// Shape 3: meta nfproto ipv4 iifname <M> meta sdifname <M> accept
+			if !matchMetaIfname(expr.MetaKeyIIFNAME) || !matchMetaIfname(expr.MetaKey(metaKeySDIFNAME)) {
+				return false
+			}
+			return pos == len(exprs)-1
+		case unix.NFPROTO_IPV6:
+			// Shape 4: meta nfproto ipv6 iifname <M> meta mark & bit == bit accept
+			if !matchMetaIfname(expr.MetaKeyIIFNAME) || pos+3 != len(exprs)-1 {
+				return false
+			}
+			m, ok := exprs[pos].(*expr.Meta)
+			if !ok || m.Key != expr.MetaKeyMARK || m.SourceRegister || m.Register != 1 || kernelNames[pos] != "meta" {
+				return false
+			}
+			bw, ok := exprs[pos+1].(*expr.Bitwise)
+			wantMask := binaryutil.NativeEndian.PutUint32(Lo0VRFLocalMarkBit)
+			if !ok || bw.SourceRegister != 1 || bw.DestRegister != 1 || bw.Len != 4 ||
+				!bytes.Equal(bw.Mask, wantMask) || !bytes.Equal(bw.Xor, make([]byte, 4)) || kernelNames[pos+1] != "bitwise" {
+				return false
+			}
+			c, ok := exprs[pos+2].(*expr.Cmp)
+			if !ok || c.Op != expr.CmpOpEq || c.Register != 1 || !bytes.Equal(c.Data, wantMask) || kernelNames[pos+2] != "cmp" {
+				return false
+			}
+			return true
+		default:
+			return false
+		}
+	}
+
+	// Shapes 1 & 2 (no nfproto guard):
+	//   `iifname <X> accept`
+	//   `iifname <M> meta sdifname <S> accept`
+	//   `meta sdifname <S> accept`
+	if matchMetaIfname(expr.MetaKeyIIFNAME) {
+		if pos == len(exprs)-1 {
+			return true
+		}
+		return matchMetaIfname(expr.MetaKey(metaKeySDIFNAME)) && pos == len(exprs)-1
+	}
+	return matchMetaIfname(expr.MetaKey(metaKeySDIFNAME)) && pos == len(exprs)-1
+}
+
 // inputRulesBeyondZeroHop reads tbl's input chain and returns its rules other
-// than the exact #16841 zero-hop rule. An absent chain reads as no rules.
+// than the exact #16841 zero-hop rule (and, for Lo0TableName, the #18729/#18786
+// built-in internal/VRF-local accept rules so TableEnforcing stays symmetric
+// with nlPlan.operatorRules()). An absent chain reads as no rules.
 //
 // The typed GetRules decode and the kernel expression-name dump are two
 // separate reads, so the pair is bracketed by the nf_tables generation
@@ -150,6 +264,9 @@ func inputRulesBeyondZeroHop(c *nftables.Conn, tbl *nftables.Table, chain *nftab
 					return err
 				}
 				if !zeroHop {
+					if tbl.Name == Lo0TableName && isLo0BuiltInInternalAcceptRule(rule, names) {
+						continue
+					}
 					out = append(out, rule)
 				}
 			}

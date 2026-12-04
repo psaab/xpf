@@ -23,11 +23,20 @@ import (
 )
 
 // Lo0VRFLocalMarkBit is the reserved skb-mark bit set by the `inet xpf_lo0`
-// output chain on locally generated IPv6 packets exiting a VRF master
-// (`meta nfproto ipv6 oifname {VRF masters} meta mark set meta mark | 0x80000000`)
-// and matched ahead of the IPv6 implicit discard in the `input` chain
-// (`meta nfproto ipv6 iifname {VRF masters} meta mark & 0x80000000 == 0x80000000 accept`)
-// (#18786).
+// output chain on unmarked locally generated IPv6 packets exiting a VRF master
+// (`meta nfproto ipv6 oifname {VRF masters} meta mark 0x00000000 meta mark set
+// 0x80000000`) and matched ahead of all operator lo0 terms in the `input`
+// chain (`meta nfproto ipv6 iifname {VRF masters} meta mark & 0x80000000 ==
+// 0x80000000 accept`) (#18786, #18729).
+//
+// Guarding with `meta mark 0x00000000` ensures any socket that already carries
+// a non-zero SO_MARK (specifically RPM next-hop probe pins 0x1000..0x1031 with
+// exact-match `0xffffffff` `ip -6 rule fwmark` lookups) is NEVER mutated on
+// `vrf_process_v6_outbound`. Note: `fib daddr [. oif] type { local, anycast }`
+// cannot be used on VRF OUTPUT in Linux — measured on a real kernel,
+// `fib daddr type` queries the default VRF (misses table 999) and
+// `fib daddr . oif type` resolves `oif=vrf-mgmt` to the VRF stub route
+// (`unicast`, not `local`), missing slave-owned local addresses like `fxp0`.
 //
 // Repo-wide skb-mark / fwmark / ct-mark census (docs/log/18786.md):
 //   - RPM next-hop probe pins (pkg/config/types_system.go ProbeFwmarkBase,
@@ -111,17 +120,28 @@ func buildLo0FilterNetlink(p *nlPlan, spec Lo0FilterSpec) {
 		}
 	}
 	if spec.ImplicitDiscardV4 {
-		buildLo0VRFLocalAccept(p, famV4, spec.ImplicitDiscardVRFMasters)
 		buildLo0ImplicitDiscardNetlink(p, famV4, "inet", spec.ImplicitDiscardExemptNetdevs)
 	}
 	for _, t := range spec.V6Terms {
 		buildLo0TermNetlink(p, t, famV6)
 	}
 	if spec.ImplicitDiscardV6 {
-		buildLo0VRFLocalAcceptV6(p, spec.ImplicitDiscardVRFMasters)
 		buildLo0ImplicitDiscardNetlink(p, famV6, "inet6", spec.ImplicitDiscardExemptNetdevs)
-		buildLo0VRFLocalMarkOutputV6(p, spec.ImplicitDiscardVRFMasters)
 	}
+	// #18786 + #18729: emit the IPv6 VRF-local output-hook mark rule whenever
+	// an IPv6 lo0 filter (explicit or implicit-discard) is installed with VRF
+	// masters, so locally generated IPv6 self-traffic inside a VRF carries
+	// Lo0VRFLocalMarkBit ahead of both explicit deny-all and implicit discard.
+	if (len(spec.V6Terms) > 0 || spec.ImplicitDiscardV6) && len(lo0VRFMasters(spec)) > 0 {
+		buildLo0VRFLocalMarkOutputV6(p, lo0VRFMasters(spec))
+	}
+}
+
+func lo0VRFMasters(spec Lo0FilterSpec) []string {
+	if len(spec.InternalVRFMasters) > 0 {
+		return spec.InternalVRFMasters
+	}
+	return spec.ImplicitDiscardVRFMasters
 }
 
 // lo0ClusterExemptNetdevs returns the non-loopback (cluster control/fabric)
@@ -137,9 +157,9 @@ func lo0ClusterExemptNetdevs(exempt []string) []string {
 	return out
 }
 
-// buildLo0InternalExemptNetlink queues the #18729 ordered internal-traffic
-// exemption ahead of all operator lo0 terms (mirroring lo0InternalExemptRules
-// in pkg/daemon/daemon_nft.go):
+// buildLo0InternalExemptNetlink queues the #18729/#18786 ordered internal- and
+// VRF-local self-traffic exemptions ahead of all operator lo0 terms (mirroring
+// buildLo0FilterPayload in pkg/daemon/daemon_nft.go):
 //
 //  1. `iifname { lo, <control>, <fabric> } accept` — admits local loopback
 //     IPC (gRPC/REST/FRR), non-VRF cluster links, and #16861 IPv6 NDISC on
@@ -150,63 +170,84 @@ func lo0ClusterExemptNetdevs(exempt []string) []string {
 //     VRF masters are specified) — admits IPv4/IPv6 traffic arriving on
 //     VRF-enslaved control/fabric links while leaving co-slaved fxp0 subject
 //     to all operator lo0 terms.
+//  3. When a V4 lo0 filter is active and VRF masters exist: `meta nfproto ipv4
+//     iifname {VRF masters} meta sdifname {VRF masters} accept` (IPv4 VRF-local
+//     self-traffic, ahead of explicit deny-all and implicit discard).
+//  4. When a V6 lo0 filter is active and VRF masters exist: `meta nfproto ipv6
+//     iifname {VRF masters} meta mark & 0x80000000 == 0x80000000 accept` (IPv6
+//     VRF-local self-traffic marked in `chain output`, ahead of explicit
+//     deny-all and implicit discard).
 //
 // Fails the plan closed if the exemption fails
-// config.ValidateLo0ImplicitDiscardExempt. Excluded from p.operatorRules() so
-// an accept-only exemption never masks a match-nothing zero-rule render (#6529).
+// config.ValidateLo0ImplicitDiscardExempt. All built-in exemption rules are
+// excluded from p.operatorRules() so an accept-only shell never masks a
+// match-nothing zero-rule operator render (#6529/#18746).
 func buildLo0InternalExemptNetlink(p *nlPlan, spec Lo0FilterSpec) {
-	if len(spec.InternalExemptNetdevs) == 0 && len(spec.InternalRequiredNetdevs) == 0 {
-		return
+	vrfMasters := lo0VRFMasters(spec)
+	if len(spec.InternalExemptNetdevs) > 0 || len(spec.InternalRequiredNetdevs) > 0 {
+		if err := config.ValidateLo0ImplicitDiscardExempt(spec.InternalExemptNetdevs, spec.InternalRequiredNetdevs); err != nil {
+			p.fail(err)
+			return
+		}
+		if len(spec.InternalExemptNetdevs) == 0 {
+			p.fail(fmt.Errorf("lo0 internal exemption: empty iifname exemption list"))
+			return
+		}
+		before := len(p.rules)
+		a := p.rule()
+		a.iifname(spec.InternalExemptNetdevs)
+		a.emit(verdictAccept()...)
+		if len(p.rules) > before {
+			p.internalExemptRules++
+		}
+		if clusterDevs := lo0ClusterExemptNetdevs(spec.InternalExemptNetdevs); len(clusterDevs) > 0 {
+			before = len(p.rules)
+			b := p.rule()
+			if len(spec.InternalVRFMasters) > 0 {
+				b.iifname(spec.InternalVRFMasters)
+			}
+			b.sdifname(clusterDevs)
+			b.emit(verdictAccept()...)
+			if len(p.rules) > before {
+				p.internalExemptRules++
+			}
+		}
 	}
-	if err := config.ValidateLo0ImplicitDiscardExempt(spec.InternalExemptNetdevs, spec.InternalRequiredNetdevs); err != nil {
-		p.fail(err)
-		return
-	}
-	if len(spec.InternalExemptNetdevs) == 0 {
-		p.fail(fmt.Errorf("lo0 internal exemption: empty iifname exemption list"))
-		return
-	}
-	before := len(p.rules)
-	a := p.rule()
-	a.iifname(spec.InternalExemptNetdevs)
-	a.emit(verdictAccept()...)
-	if len(p.rules) > before {
-		p.internalExemptRules++
-	}
-	clusterDevs := lo0ClusterExemptNetdevs(spec.InternalExemptNetdevs)
-	if len(clusterDevs) == 0 {
-		return
-	}
-	before = len(p.rules)
-	b := p.rule()
-	if len(spec.InternalVRFMasters) > 0 {
-		b.iifname(spec.InternalVRFMasters)
-	}
-	b.sdifname(clusterDevs)
-	b.emit(verdictAccept()...)
-	if len(p.rules) > before {
-		p.internalExemptRules++
+	if len(vrfMasters) > 0 {
+		if len(spec.V4Terms) > 0 || spec.ImplicitDiscardV4 {
+			before := len(p.rules)
+			buildLo0VRFLocalAccept(p, famV4, vrfMasters)
+			if len(p.rules) > before {
+				p.internalExemptRules++
+			}
+		}
+		if len(spec.V6Terms) > 0 || spec.ImplicitDiscardV6 {
+			before := len(p.rules)
+			buildLo0VRFLocalAcceptV6(p, vrfMasters)
+			if len(p.rules) > before {
+				p.internalExemptRules++
+			}
+		}
 	}
 }
 
 // buildLo0VRFLocalAccept queues `meta nfproto ipv4 iifname {VRF masters} meta
-// sdifname {VRF masters} accept` ahead of the IPv4 implicit discard,
-// mirroring the oracle's lo0VRFLocalAcceptRule: IPv4 traffic the box
+// sdifname {VRF masters} accept` ahead of all operator lo0 terms (#18728,
+// #18729), mirroring the oracle's lo0VRFLocalAcceptRule: IPv4 traffic the box
 // generates inside a VRF loops through the VRF master, and the input hook
 // then reports the MASTER as both iifname and sdifname (measured in a netns:
 // `ping -I vrf-mgmt <own fxp0 address>` matches iifname "vrf-mgmt" and
 // sdifname "vrf-mgmt"; sdif is not 0). It is the VRF analogue of `lo`. The
 // sdifname guard is load-bearing: a packet RECEIVED on a VRF slave (fxp0 in
 // vrf-mgmt) shows the same master as iifname but carries the SLAVE as
-// sdifname, and must stay subject to the drop. It runs after every authored
-// rule, so it only changes the implicit discard's verdict. The caller emits
-// it for IPv4 only: IPv6 VRF-local traffic carries the address-owning slave
-// as sdifname and cannot be told apart from fxp0 ingress (see
-// config.Lo0ImplicitDiscardVRFMasters). Invariant: only a frame transmitted
-// INTO the VRF device (local transmit, a raw AF_PACKET send on the master, a
-// tc/XDP redirect to it, a VRF as a bridge port) shows iif = sdif = the
-// master; xpf builds none but the first, and the helper reinjects through a
-// TUN.
+// sdifname, and stays subject to all operator terms and the implicit discard.
+// IPv6 uses the sibling output-hook mark discriminator
+// (buildLo0VRFLocalAcceptV6 / buildLo0VRFLocalMarkOutputV6, #18786) because
+// IPv6 VRF-local traffic carries the address-owning slave as sdifname.
+// Invariant: only a frame transmitted INTO the VRF device (local transmit, a
+// raw AF_PACKET send on the master, a tc/XDP redirect to it, a VRF as a bridge
+// port) shows iif = sdif = the master; xpf builds none but the first, and the
+// helper reinjects through a TUN.
 func buildLo0VRFLocalAccept(p *nlPlan, f nlFamily, masters []string) {
 	if len(masters) == 0 {
 		return
@@ -219,11 +260,11 @@ func buildLo0VRFLocalAccept(p *nlPlan, f nlFamily, masters []string) {
 }
 
 // buildLo0VRFLocalAcceptV6 queues `meta nfproto ipv6 iifname {VRF masters} meta
-// mark & 0x80000000 == 0x80000000 accept` ahead of the IPv6 implicit discard,
-// mirroring lo0VRFLocalAcceptV6Rule (#18786). Unlike IPv4, IPv6 VRF-local
-// traffic reaches the input hook with the address-owning slave as sdifname,
-// indistinguishable by interface selectors from an own-source spoofed packet
-// arriving on that slave. The reserved mark bit set by
+// mark & 0x80000000 == 0x80000000 accept` ahead of all operator lo0 terms,
+// mirroring lo0VRFLocalAcceptV6Rule (#18786, #18729). Unlike IPv4, IPv6
+// VRF-local traffic reaches the input hook with the address-owning slave as
+// sdifname, indistinguishable by interface selectors from an own-source spoofed
+// packet arriving on that slave. The reserved mark bit set by
 // buildLo0VRFLocalMarkOutputV6 in the output hook survives vrf_local_xmit and
 // cannot arrive from the wire, so only locally generated traffic matches here.
 func buildLo0VRFLocalAcceptV6(p *nlPlan, masters []string) {
@@ -238,23 +279,30 @@ func buildLo0VRFLocalAcceptV6(p *nlPlan, masters []string) {
 }
 
 // buildLo0VRFLocalMarkOutputV6 declares the `output` chain in `inet xpf_lo0`
-// and marks locally generated IPv6 packets exiting any configured VRF master
-// with Lo0VRFLocalMarkBit (`meta nfproto ipv6 oifname {VRF masters} meta mark
-// set meta mark | 0x80000000`), mirroring lo0VRFLocalMarkOutputV6Rule (#18786).
-// Uses type filter (never type route) so setting the mark does not trigger a
-// reroute lookup, and ORs the bit so any lower mark bits (e.g. RPM SO_MARK)
-// remain intact.
+// and marks unmarked locally generated IPv6 packets exiting any configured VRF
+// master with Lo0VRFLocalMarkBit (`meta nfproto ipv6 oifname {VRF masters}
+// meta mark 0x00000000 meta mark set 0x80000000`), mirroring
+// lo0VRFLocalMarkOutputV6Rule (#18786). Uses type filter (never type route) so
+// setting the mark does not trigger a reroute lookup, and requires `meta mark
+// 0x00000000` so pre-marked sockets (e.g. RPM next-hop probe pins with
+// SO_MARK 0x1000..0x1031 and exact-match `0xffffffff` ip rules) are never
+// mutated on `vrf_process_v6_outbound`. Excluded from p.operatorRules() as a
+// built-in exemption rule.
 func buildLo0VRFLocalMarkOutputV6(p *nlPlan, masters []string) {
 	if len(masters) == 0 {
 		return
 	}
 	outChain := p.outputChain("output", lo0FilterPriority)
 	p.inChain(outChain, func() {
+		before := len(p.rules)
 		a := p.rule()
 		a.needNfproto(famV6)
 		a.oifname(masters)
-		a.markOr(Lo0VRFLocalMarkBit)
+		a.markSetIfZero(Lo0VRFLocalMarkBit)
 		a.emit()
+		if len(p.rules) > before {
+			p.internalExemptRules++
+		}
 	})
 }
 

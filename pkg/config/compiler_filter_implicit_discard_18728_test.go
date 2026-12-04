@@ -228,3 +228,76 @@ func TestLo0InputV6WarningOmitsResolvedVRFLocalCaveat18786(t *testing.T) {
 		}
 	}
 }
+
+// #18729: HostInboundLifelineSet adds synthetic "<ref>.0" logical aliases even
+// for unit refs (e.g. "ge-0/0/10.1000" -> "ge-0/0/10.1000.0" = 16 bytes >
+// IFNAMSIZ-1). Lo0ImplicitDiscardExemptNetdevs must strip synthetic
+// unit-on-unit ".0" aliases so only real Linux netdevs (<= 15 bytes) reach
+// InstallLo0 and `show firewall`.
+func TestLo0ImplicitDiscardExemptNetdevsNoPhantomUnit018729(t *testing.T) {
+	t.Run("fabric-and-fabric1-and-slash-control", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Chassis.Cluster = &ClusterConfig{
+			ControlInterface: "ge-0/0/0",
+			FabricInterface:  "fab0",
+			Fabric1Interface: "fab1",
+		}
+		cfg.Interfaces.Interfaces = map[string]*InterfaceConfig{
+			"ge-0/0/0": {Name: "ge-0/0/0", Units: map[int]*InterfaceUnit{0: {Number: 0}}},
+			"fab0":     {Name: "fab0"},
+			"fab1":     {Name: "fab1"},
+		}
+		got := Lo0ImplicitDiscardExemptNetdevs(cfg)
+		want := []string{"lo", "fab0", "fab1", "ge-0-0-0"}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("exempt = %v, want %v", got, want)
+		}
+		if err := ValidateLo0ImplicitDiscardExempt(got, Lo0ImplicitDiscardRequiredNetdevs(cfg)); err != nil {
+			t.Fatalf("ValidateLo0ImplicitDiscardExempt: %v", err)
+		}
+	})
+
+	t.Run("14-byte-vlan-unit-control-no-phantom-dot0", func(t *testing.T) {
+		for _, declared := range []bool{true, false} {
+			cfg := &Config{}
+			cfg.Chassis.Cluster = &ClusterConfig{
+				ControlInterface: "ge-0/0/10.1000",
+				FabricInterface:  "fab0",
+			}
+			if declared {
+				cfg.Interfaces.Interfaces = map[string]*InterfaceConfig{
+					"ge-0/0/10": {Name: "ge-0/0/10", Units: map[int]*InterfaceUnit{
+						1000: {Number: 1000, VlanID: 1000},
+					}},
+					"fab0": {Name: "fab0"},
+				}
+			}
+			got := Lo0ImplicitDiscardExemptNetdevs(cfg)
+			want := []string{"lo", "fab0", "ge-0-0-10.1000"}
+			if strings.Join(got, ",") != strings.Join(want, ",") {
+				t.Fatalf("declared=%v exempt = %v, want %v (no phantom .0 alias)", declared, got, want)
+			}
+			for _, dev := range got {
+				if len(dev) > 15 {
+					t.Errorf("declared=%v netdev %q exceeds IFNAMSIZ-1 (len=%d)", declared, dev, len(dev))
+				}
+			}
+			if err := ValidateLo0ImplicitDiscardExempt(got, Lo0ImplicitDiscardRequiredNetdevs(cfg)); err != nil {
+				t.Fatalf("declared=%v ValidateLo0ImplicitDiscardExempt: %v", declared, err)
+			}
+		}
+	})
+
+	t.Run("unit0-spelled-control-no-phantom-dot0", func(t *testing.T) {
+		cfg := &Config{}
+		cfg.Chassis.Cluster = &ClusterConfig{ControlInterface: "em0.0"}
+		cfg.Interfaces.Interfaces = map[string]*InterfaceConfig{
+			"em0": {Name: "em0", Units: map[int]*InterfaceUnit{0: {Number: 0}}},
+		}
+		got := Lo0ImplicitDiscardExemptNetdevs(cfg)
+		want := []string{"lo", "em0"}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("exempt = %v, want %v", got, want)
+		}
+	})
+}
