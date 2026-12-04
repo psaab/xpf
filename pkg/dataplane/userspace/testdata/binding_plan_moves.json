@@ -1,0 +1,2159 @@
+{
+  "rows": [
+    {
+      "name": "9009_d1_orphan_vlan_child_tracks_parent_sysfs_queues",
+      "rx_queue_count_override": {
+        "ge-0-0-0": 4
+      },
+      "next_rx_queue_count_override": {
+        "ge-0-0-0": 6
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 7
+          },
+          {
+            "name": "ge-0/0/0.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0.100",
+            "parent_linux_name": "ge-0-0-0",
+            "ifindex": 8,
+            "parent_ifindex": 7,
+            "vlan_id": 100,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 7
+          },
+          {
+            "name": "ge-0/0/0.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0.100",
+            "parent_linux_name": "ge-0-0-0",
+            "ifindex": 8,
+            "parent_ifindex": 7,
+            "vlan_id": 100,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "9009_d1_orphan_vlan_child_ignores_child_rx_queues",
+      "rx_queue_count_override": {
+        "ge-0-0-0": 4
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 7
+          },
+          {
+            "name": "ge-0/0/0.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0.100",
+            "parent_linux_name": "ge-0-0-0",
+            "ifindex": 8,
+            "parent_ifindex": 7,
+            "vlan_id": 100,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 7
+          },
+          {
+            "name": "ge-0/0/0.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0.100",
+            "parent_linux_name": "ge-0-0-0",
+            "ifindex": 8,
+            "parent_ifindex": 7,
+            "vlan_id": 100,
+            "rx_queues": 4
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "9009_d1_adopted_vlan_child_ignores_parent_sysfs",
+      "rx_queue_count_override": {
+        "ge-0-0-2": 6
+      },
+      "next_rx_queue_count_override": {
+        "ge-0-0-2": 999
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-2",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 80,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-2",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 80,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "9009_d1_adopted_vlan_child_own_rx_queues_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-2",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 80,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-2",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 80,
+            "rx_queues": 4
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "9009_d2_refused_fabric_parent_ownerless_flips_unbindable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": false,
+            "rx_queues": 4,
+            "up": true
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": true,
+            "rx_queues": 4,
+            "up": true
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "9009_d2_refused_fabric_parent_ownerless_omitted_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/3",
+            "zone": "trust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 21,
+            "rx_queues": 6
+          }
+        ],
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 20,
+            "parent_unbindable": true,
+            "rx_queues": 1,
+            "up": true
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/3",
+            "zone": "trust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 21,
+            "rx_queues": 6
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "9009_d2_refused_fabric_parent_owned_by_secure_tunnel_omitted_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 20,
+            "secure_tunnel": true,
+            "rx_queues": 1
+          },
+          {
+            "name": "ge-0/0/3",
+            "zone": "trust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 21,
+            "rx_queues": 6
+          }
+        ],
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 20,
+            "parent_unbindable": true,
+            "rx_queues": 1,
+            "up": true
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 20,
+            "secure_tunnel": true,
+            "rx_queues": 1
+          },
+          {
+            "name": "ge-0/0/3",
+            "zone": "trust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 21,
+            "rx_queues": 6
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "9009_d3_refused_bind_target_unzoned_parent_flips_tunnel",
+      "rx_queue_count_override": {
+        "ge-0-0-0": 4
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 7,
+            "tunnel": false
+          },
+          {
+            "name": "ge-0/0/0.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0.100",
+            "parent_linux_name": "ge-0-0-0",
+            "ifindex": 8,
+            "parent_ifindex": 7,
+            "vlan_id": 100,
+            "rx_queues": 4
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 7,
+            "tunnel": true
+          },
+          {
+            "name": "ge-0/0/0.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0.100",
+            "parent_linux_name": "ge-0-0-0",
+            "ifindex": 8,
+            "parent_ifindex": 7,
+            "vlan_id": 100,
+            "rx_queues": 4
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "9009_d3_refused_bind_target_sibling_omitted_stable",
+      "rx_queue_count_override": {
+        "ge-0-0-0": 4,
+        "st10": 1
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 3,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 10,
+            "rx_queues": 4
+          },
+          {
+            "name": "st10",
+            "zone": "trust",
+            "linux_name": "st10",
+            "ifindex": 11,
+            "secure_tunnel": true,
+            "rx_queues": 1
+          },
+          {
+            "name": "st10.5",
+            "zone": "trust",
+            "linux_name": "st10.100",
+            "parent_linux_name": "st10",
+            "ifindex": 0,
+            "parent_ifindex": 11,
+            "vlan_id": 100,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 10,
+            "rx_queues": 4
+          },
+          {
+            "name": "st10",
+            "zone": "trust",
+            "linux_name": "st10",
+            "ifindex": 11,
+            "secure_tunnel": true,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "9009_d3_non_unanimous_parent_not_refused_child_moves",
+      "rx_queue_count_override": {
+        "ge-0-0-5": 6
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 3,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/5",
+            "zone": "",
+            "linux_name": "ge-0-0-5",
+            "ifindex": 15,
+            "tunnel": false
+          },
+          {
+            "name": "ge-0/0/5.0",
+            "zone": "",
+            "linux_name": "ge-0-0-5",
+            "parent_linux_name": "ge-0-0-5",
+            "ifindex": 15,
+            "parent_ifindex": 15,
+            "tunnel": true
+          },
+          {
+            "name": "ge-0/0/5.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-5.100",
+            "parent_linux_name": "ge-0-0-5",
+            "ifindex": 16,
+            "parent_ifindex": 15,
+            "vlan_id": 100,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 3,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/5",
+            "zone": "",
+            "linux_name": "ge-0-0-5",
+            "ifindex": 15,
+            "tunnel": false
+          },
+          {
+            "name": "ge-0/0/5.0",
+            "zone": "",
+            "linux_name": "ge-0-0-5",
+            "parent_linux_name": "ge-0-0-5",
+            "ifindex": 15,
+            "parent_ifindex": 15,
+            "tunnel": true
+          },
+          {
+            "name": "ge-0/0/5.100",
+            "zone": "trust",
+            "linux_name": "ge-0-0-5.100",
+            "parent_linux_name": "ge-0-0-5",
+            "ifindex": 16,
+            "parent_ifindex": 15,
+            "vlan_id": 101,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "9009_d4_shared_umem_interface_reorder_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "per-nic",
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-2",
+              "ge-0-0-3"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "per-nic",
+            "interfaces": [
+              "ge-0-0-3",
+              "ge-0-0-1",
+              "ge-0-0-2"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "moved": false
+    },
+    {
+      "name": "9009_d4_shared_umem_membership_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "per-nic",
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-2",
+              "ge-0-0-3"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "per-nic",
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-9"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "moved": true
+    },
+    {
+      "name": "17134_shared_umem_modeless_equals_cross_nic",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-2"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "cross-nic",
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-2"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "moved": false
+    },
+    {
+      "name": "17134_shared_umem_mode_change_cross_nic_to_off",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "cross-nic",
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-2"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "off",
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-2"
+            ],
+            "phase0_artifact_file": "/x.o"
+          }
+        }
+      },
+      "moved": true
+    },
+    {
+      "name": "8901_shared_umem_added",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "cross-nic",
+            "interfaces": [
+              "ge-0-0-1",
+              "ge-0-0-2"
+            ],
+            "phase0_artifact_file": "/run/xpf/shared-umem-phase0.json"
+          }
+        }
+      },
+      "moved": true
+    },
+    {
+      "name": "8901_shared_umem_phase0_artifact_file_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "cross-nic",
+            "interfaces": [
+              "ge-0-0-1"
+            ],
+            "phase0_artifact_file": "/run/xpf/a.json"
+          }
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "shared_umem": {
+            "mode": "cross-nic",
+            "interfaces": [
+              "ge-0-0-1"
+            ],
+            "phase0_artifact_file": "/run/xpf/b.json"
+          }
+        }
+      },
+      "moved": true
+    },
+    {
+      "name": "8901_vlan_id_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-2",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 80,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-2",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 81,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "8901_parent_linux_name_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 3,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/3",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 13,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-2",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 80,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 3,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/2",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 12,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/3",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 13,
+            "rx_queues": 6
+          },
+          {
+            "name": "ge-0/0/2.80",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-2.80",
+            "parent_linux_name": "ge-0-0-3",
+            "ifindex": 80,
+            "parent_ifindex": 12,
+            "vlan_id": 80,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "top_level_workers_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 4,
+          "ring_entries": 2048
+        }
+      },
+      "moved": true
+    },
+    {
+      "name": "top_level_ring_entries_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        }
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 4096
+        }
+      },
+      "moved": true
+    },
+    {
+      "name": "iface_linux_name_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 2
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-2",
+            "ifindex": 11,
+            "rx_queues": 2
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "iface_ifindex_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 2
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 99,
+            "rx_queues": 2
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "iface_rx_queues_change",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 2
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 4
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "iface_mgmt_zone_data_nic_included_and_moves",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 2,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/9",
+            "zone": "mgmt",
+            "linux_name": "ge-0-0-9",
+            "ifindex": 99,
+            "rx_queues": 1
+          },
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 2,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/9",
+            "zone": "mgmt",
+            "linux_name": "ge-0-0-9",
+            "ifindex": 123,
+            "rx_queues": 1
+          },
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "3007_zero_rx_queues_tracks_sysfs_change",
+      "rx_queue_count_override": {
+        "ge-0-0-1": 4
+      },
+      "next_rx_queue_count_override": {
+        "ge-0-0-1": 6
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 0
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 0
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "3007_nonzero_rx_queues_ignores_sysfs_change",
+      "rx_queue_count_override": {},
+      "next_rx_queue_count_override": {
+        "ge-0-0-1": 999
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 6
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 6
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "fabric_zero_rx_queues_tracks_sysfs_change",
+      "rx_queue_count_override": {
+        "ge-0-0-0": 1
+      },
+      "next_rx_queue_count_override": {
+        "ge-0-0-0": 4
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": false,
+            "rx_queues": 0,
+            "up": true
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": false,
+            "rx_queues": 0,
+            "up": true
+          }
+        ]
+      },
+      "moved": true
+    },
+    {
+      "name": "fabric_zero_rx_queues_clamps_zero_to_one_stable",
+      "rx_queue_count_override": {
+        "ge-0-0-0": 0
+      },
+      "next_rx_queue_count_override": {
+        "ge-0-0-0": 1
+      },
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": false,
+            "rx_queues": 0,
+            "up": true
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 0,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": false,
+            "rx_queues": 0,
+            "up": true
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "excluded_lifeline_fxp_change_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "fxp0",
+            "zone": "mgmt",
+            "linux_name": "fxp0",
+            "ifindex": 2,
+            "rx_queues": 1
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "fxp0",
+            "zone": "mgmt",
+            "linux_name": "fxp0",
+            "ifindex": 22,
+            "rx_queues": 4
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "excluded_local_fabric_member_change_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0",
+            "local_fabric_member": "fab0",
+            "ifindex": 10,
+            "rx_queues": 2
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "trust",
+            "linux_name": "ge-0-0-0",
+            "local_fabric_member": "fab0",
+            "ifindex": 10,
+            "rx_queues": 4
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "excluded_unzoned_iface_change_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/5",
+            "zone": "",
+            "linux_name": "ge-0-0-5",
+            "ifindex": 50,
+            "rx_queues": 2
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 0,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": false
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/5",
+            "zone": "",
+            "linux_name": "ge-0-0-5",
+            "ifindex": 51,
+            "rx_queues": 8
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
+      "name": "non_plan_fields_only_change_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "fib_generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "default_policy": "deny",
+        "defer_workers": false,
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "poll_mode": "busy-poll"
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "trust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 4,
+            "admin_disabled": false,
+            "mtu": 1500,
+            "hardware_addr": "02:00:00:00:00:01"
+          }
+        ],
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": false,
+            "rx_queues": 4,
+            "peer_address": "10.0.0.2",
+            "up": true
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 2,
+        "fib_generation": 9,
+        "generated_at": "2026-01-01T00:00:05Z",
+        "summary": {
+          "host_name": "fw0-renamed",
+          "dataplane_type": "userspace",
+          "interface_count": 1,
+          "zone_count": 1,
+          "policy_count": 3,
+          "scheduler_count": 1,
+          "ha_enabled": true
+        },
+        "default_policy": "permit",
+        "defer_workers": true,
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048,
+          "poll_mode": "interrupt"
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/1",
+            "zone": "untrust",
+            "linux_name": "ge-0-0-1",
+            "ifindex": 11,
+            "rx_queues": 4,
+            "admin_disabled": true,
+            "mtu": 9000,
+            "hardware_addr": "02:00:00:00:00:02"
+          }
+        ],
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 7,
+            "parent_unbindable": false,
+            "rx_queues": 4,
+            "peer_address": "10.0.0.3",
+            "up": false
+          }
+        ]
+      },
+      "moved": false
+    }
+  ]
+}

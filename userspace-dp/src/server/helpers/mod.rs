@@ -23,6 +23,8 @@
 mod guards;
 mod persistence;
 mod planning;
+#[cfg(test)]
+mod binding_plan_key_parity_17313_tests;
 mod session_sync;
 // #6979: see server/mod.rs — the retirement call site lives here and is bound
 // by a test that enters through project_status.
