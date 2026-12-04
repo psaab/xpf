@@ -342,108 +342,123 @@ pub(in crate::afxdp) fn node_forwards_session_rg(
     }
 }
 
-/// #19030: RAII claim on an unowned local-authority key, taken atomically
-/// under the `shared_sessions` lock inside `promote_synced_session_with_conntrack`.
-///
-/// Removing the key at verification time guarantees at most one worker can
-/// win authority even under concurrent races; dropping without `commit()`
-/// (e.g. `FlipDeclined` or `ForwardPartner::Skip`) restores the unowned mark
-/// if `shared_sessions` still holds a re-earnable locally-owned row.
-struct UnownedAuthorityClaim<'a> {
-    shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
-    key: SessionKey,
-    committed: bool,
-}
-
-impl UnownedAuthorityClaim<'_> {
-    fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for UnownedAuthorityClaim<'_> {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let shared = lock_shared_recover(self.shared_sessions);
-        if shared
-            .get(&self.key)
-            .is_some_and(|entry| entry.origin.is_reearnable_local_authority())
-        {
-            self.owner_rg_indexes
-                .unowned_local_authority
-                .mark_key_under_shared_lock(&self.key);
-        }
-    }
-}
-
 /// #19030: authority re-earn counterpart of [`synced_row_incarnation`] for a
 /// `WorkerLocalImport` replica hit after a worker respawn/bring-up.
 ///
-/// Called under the promotion's install permit. Under ONE `shared_sessions`
+/// Called under the promotion's install permit (`global_tuple_gate` on
+/// `[key, companion_key]`, which already excludes every concurrent re-earn,
+/// HA import, delete, and close for the pair). Under ONE `shared_sessions`
 /// lock hold it verifies that:
 /// - the shared row still exists and matches this worker row's incarnation
 ///   (`same_synced_incarnation`) with a non-zero `session_id`;
 /// - the shared row's origin is locally owned (`is_reearnable_local_authority`,
 ///   not peer-synced `SyncImport`, TUN, or transient seed); and
-/// - NO live local worker currently holds authority — atomically claiming the
-///   unowned mark into an [`UnownedAuthorityClaim`] so at most one racing
-///   worker can ever proceed.
-fn claim_reearn_row_incarnation<'a>(
+/// - NO live local worker currently holds authority (`unowned_local_authority`
+///   still contains `key`).
+///
+/// Deliberately read-only (does NOT remove `key` here): `key` stays marked
+/// unowned until `publish_shared_session` removes it under `shared_sessions`
+/// while `install_permits` is still held. Thus any pre-publish abort
+/// (`ForwardPartner::Skip`, `FlipDeclined`, etc.) drops `install_permits` with
+/// zero rollback mutation (preventing split-brain re-insertion against a
+/// concurrent `prewarm` or local publish), and any racing sibling sees
+/// `contains_fast(key) == true`, hits `TupleGate`, returns `Deferred`, and
+/// suppresses flow-cache seeding until this worker finishes.
+fn verify_reearn_row_incarnation(
     sessions: &SessionTable,
-    shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
-) -> (SyncedRowIncarnation, Option<UnownedAuthorityClaim<'a>>) {
+) -> SyncedRowIncarnation {
     let Some((session_id, nat)) = sessions.ct_slice_emit_identity_for(key) else {
-        return (SyncedRowIncarnation::WorkerAbsent, None);
+        return SyncedRowIncarnation::WorkerAbsent;
     };
     let shared = lock_shared_recover(shared_sessions);
     match shared.get(key) {
-        None => (SyncedRowIncarnation::SharedAbsent, None),
+        None => SyncedRowIncarnation::SharedAbsent,
         Some(entry) if !same_synced_incarnation(nat, session_id, entry) => {
-            (SyncedRowIncarnation::Superseded, None)
+            SyncedRowIncarnation::Superseded
         }
-        Some(entry) if entry.session_id == 0 => (SyncedRowIncarnation::Unproven, None),
+        Some(entry) if entry.session_id == 0 => SyncedRowIncarnation::Unproven,
         Some(entry) if !entry.origin.is_reearnable_local_authority() => {
-            (SyncedRowIncarnation::SharedLocal, None)
+            SyncedRowIncarnation::SharedLocal
         }
         Some(_)
             if !owner_rg_indexes
                 .unowned_local_authority
-                .take_under_shared_lock(key) =>
+                .contains_under_shared_lock(key) =>
         {
-            (SyncedRowIncarnation::SharedLocal, None)
+            SyncedRowIncarnation::SharedLocal
         }
-        Some(_) => (
-            SyncedRowIncarnation::Current,
-            Some(UnownedAuthorityClaim {
-                shared_sessions,
-                owner_rg_indexes,
-                key: key.clone(),
-                committed: false,
-            }),
-        ),
+        Some(_) => SyncedRowIncarnation::Current,
     }
 }
 
+/// #19030 (Seat 2 P1-2): ensure this worker holds its SNAT/NAT64 allocator
+/// holder bit when re-earning local authority for a forward row.
+///
+/// After `stop_inner(false)` retires old worker holder bits, a packet that
+/// pre-drain materializes from `shared_sessions` and immediately re-earns
+/// `SharedPromote` causes the later queued `UpsertSynced(WorkerLocalImport)`
+/// to be declined (`upsert_synced_import` refuses to overwrite a local row),
+/// which would otherwise leave this worker without its SNAT/NAT64 holder bit.
+/// Reserving here with `NatHolder::Worker(worker_id)` (preserving any
+/// persistent lease hold) is idempotent when `handle_upsert_synced` already
+/// ran and guarantees the authority worker holds the port until expiry Close.
+fn reserve_reearned_forward_nat_for_worker(
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    source_nat_static: Option<bool>,
+    now_ns: u64,
+    worker_id: u32,
+) {
+    if metadata.is_reverse
+        || (decision.nat.rewrite_src.is_none() && !decision.nat.nat64)
+        || crate::session::is_forward_wire_alias(key, decision.nat)
+    {
+        return;
+    }
+    let synced_static_externals = forwarding.static_nat.external_identities();
+    let synced_nptv6_externals = forwarding.nptv6.externals();
+    let synced_domains = crate::nat::SyncedSourceNatDomains {
+        source_nat_static,
+        static_externals: Some(&synced_static_externals),
+        nptv6_externals: Some(&synced_nptv6_externals),
+    };
+    crate::nat::reserve_synced_source_nat_allocation_for_worker_preserving_persistent_hold(
+        &forwarding.iface_nat_allocators,
+        &forwarding.source_nat_rules,
+        key,
+        decision.nat,
+        metadata.is_reverse,
+        super::synced_source_nat_zone_pair(forwarding, metadata),
+        now_ns,
+        worker_id,
+        synced_domains,
+    );
+    crate::nat64::reserve_synced_nat64_allocation_for_worker(
+        &forwarding.nat64,
+        key,
+        decision.nat,
+        metadata.is_reverse,
+        now_ns,
+        worker_id,
+    );
+}
+
 /// #18552: what a reverse hit does with its forward row F.
-enum ForwardPartner<'a> {
+enum ForwardPartner {
     /// R is promoted alone: a forward hit; F is not this worker's to promote
     /// (not a promotable peer row, or not R's partner); shared F is already
     /// locally owned, absent, or superseded; or a split RG (F's owner RG is
     /// not active here).
     Alone,
-    /// F's decision, metadata, the shared entry to publish, and any #19030
-    /// unowned-authority claim, read before any flip: promote the pair.
-    Pair(
-        SessionDecision,
-        SessionMetadata,
-        SyncedSessionEntry,
-        Option<UnownedAuthorityClaim<'a>>,
-    ),
+    /// F's decision, metadata, the shared entry to publish, and whether F is
+    /// re-earning post-respawn local authority (`forward_is_reearn`), read
+    /// before any flip: promote the pair.
+    Pair(SessionDecision, SessionMetadata, SyncedSessionEntry, bool),
     /// Promote NOTHING this packet, R included, and report this outcome. F is
     /// this worker's to promote with R but cannot be promoted now, and R alone
     /// would leave F peer-synced with nothing to retry it (Codex cycle-1 P1):
@@ -503,10 +518,10 @@ enum ForwardPartner<'a> {
 /// late different-translation import of F passed #9678 and freed T1, and a
 /// peer delete of F passed #9714 and took R with it.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn reverse_hit_forward_partner<'a>(
+fn reverse_hit_forward_partner(
     sessions: &mut SessionTable,
-    shared_sessions: &'a Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
-    owner_rg_indexes: &'a SharedSessionOwnerRgIndexes,
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     tick: Tick,
@@ -514,11 +529,11 @@ fn reverse_hit_forward_partner<'a>(
     metadata: &SessionMetadata,
     forward_key: &SessionKey,
     permits: &[crate::afxdp::bpf_map::InstallPermit],
-) -> ForwardPartner<'a> {
+) -> ForwardPartner {
     if !metadata.is_reverse {
         return ForwardPartner::Alone;
     }
-    let (forward_is_reearn, forward_claim) = match sessions.entry_with_origin(forward_key) {
+    let forward_is_reearn = match sessions.entry_with_origin(forward_key) {
         Some((forward_decision, forward_metadata, forward_origin)) => {
             let reearn = forward_origin == SessionOrigin::WorkerLocalImport;
             if (!forward_origin.is_promotable_synced() && !reearn)
@@ -527,7 +542,7 @@ fn reverse_hit_forward_partner<'a>(
             {
                 return ForwardPartner::Alone;
             }
-            let claim = if reearn {
+            if reearn {
                 if !owner_rg_indexes
                     .unowned_local_authority
                     .contains_fast(forward_key)
@@ -542,14 +557,14 @@ fn reverse_hit_forward_partner<'a>(
                 if !node_forwards_session_rg(ha_state, eff_rg, tick.secs) {
                     return ForwardPartner::Alone;
                 }
-                match claim_reearn_row_incarnation(
+                match verify_reearn_row_incarnation(
                     sessions,
                     shared_sessions,
                     owner_rg_indexes,
                     forward_key,
                 ) {
-                    (SyncedRowIncarnation::Current, claim) => claim,
-                    (SyncedRowIncarnation::Unproven, _) => {
+                    SyncedRowIncarnation::Current => {}
+                    SyncedRowIncarnation::Unproven => {
                         return ForwardPartner::Skip(SyncedPromotion::NotCurrent(
                             SyncedRowIncarnation::Unproven,
                         ));
@@ -561,7 +576,7 @@ fn reverse_hit_forward_partner<'a>(
                     return ForwardPartner::Alone;
                 }
                 match synced_row_incarnation(sessions, shared_sessions, forward_key) {
-                    SyncedRowIncarnation::Current => None,
+                    SyncedRowIncarnation::Current => {}
                     // Fold 3: a zero-id F is never promoted, and R is not
                     // promoted without it.
                     SyncedRowIncarnation::Unproven => {
@@ -571,8 +586,8 @@ fn reverse_hit_forward_partner<'a>(
                     }
                     _ => return ForwardPartner::Alone,
                 }
-            };
-            (reearn, claim)
+            }
+            reearn
         }
         None => {
             // Codex P1: F absent here. Only a current, peer-synced (or #19030
@@ -641,17 +656,17 @@ fn reverse_hit_forward_partner<'a>(
                 install_inputs,
                 permits,
             );
-            let claim = match outcome {
-                MaterializeOutcome::Installed(_) if !shared_reearn => None,
+            match outcome {
+                MaterializeOutcome::Installed(_) if !shared_reearn => {}
                 MaterializeOutcome::SharedLocal(_) if shared_reearn => {
-                    match claim_reearn_row_incarnation(
+                    if verify_reearn_row_incarnation(
                         sessions,
                         shared_sessions,
                         owner_rg_indexes,
                         forward_key,
-                    ) {
-                        (SyncedRowIncarnation::Current, claim) => claim,
-                        _ => return ForwardPartner::Alone,
+                    ) != SyncedRowIncarnation::Current
+                    {
+                        return ForwardPartner::Alone;
                     }
                 }
                 // F already locally owned, deleted or replaced in shared:
@@ -670,8 +685,8 @@ fn reverse_hit_forward_partner<'a>(
                 MaterializeOutcome::InstallRefused => {
                     return ForwardPartner::Skip(SyncedPromotion::PartnerRefused);
                 }
-            };
-            (shared_reearn, claim)
+            }
+            shared_reearn
         }
     };
     // Judge the row that will flip, which a materialize above may have just
@@ -700,7 +715,12 @@ fn reverse_hit_forward_partner<'a>(
         return ForwardPartner::Alone;
     };
     forward_entry.origin = SessionOrigin::SharedPromote;
-    ForwardPartner::Pair(forward_decision, forward_metadata, forward_entry, forward_claim)
+    ForwardPartner::Pair(
+        forward_decision,
+        forward_metadata,
+        forward_entry,
+        forward_is_reearn,
+    )
 }
 
 /// #18552: what one synced-promotion attempt did. Every outcome other than
@@ -899,6 +919,7 @@ pub(in crate::afxdp) enum SessionHitVerdict {
 ///
 /// The compatibility wrapper keeps the pre-#1346 13-argument shape for tests;
 /// the production variant adds the two conntrack fds to invalidate only origin.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn promote_synced_session_with_conntrack(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
@@ -913,6 +934,7 @@ fn promote_synced_session_with_conntrack(
     protocol: u8,
     tcp_flags: u8,
     ack: Option<u32>,
+    worker_id: u32,
 ) -> (SessionMetadata, SyncedPromotion) {
     let is_worker_local_reearn = origin == SessionOrigin::WorkerLocalImport;
     if (!origin.is_promotable_synced() && !is_worker_local_reearn)
@@ -997,10 +1019,10 @@ fn promote_synced_session_with_conntrack(
     // stays peer-synced and keeps forwarding on the synced path. A row shared
     // proves current (non-zero id, same NAT) is promoted and keeps its
     // worker-local last-seen, TCP state and counters.
-    let (incarnation, reearn_claim) = if is_worker_local_reearn {
-        claim_reearn_row_incarnation(sessions, shared.sessions, shared.owner_rg_indexes, key)
+    let incarnation = if is_worker_local_reearn {
+        verify_reearn_row_incarnation(sessions, shared.sessions, shared.owner_rg_indexes, key)
     } else {
-        (synced_row_incarnation(sessions, shared.sessions, key), None)
+        synced_row_incarnation(sessions, shared.sessions, key)
     };
     if incarnation != SyncedRowIncarnation::Current {
         return (promoted, SyncedPromotion::NotCurrent(incarnation));
@@ -1024,9 +1046,17 @@ fn promote_synced_session_with_conntrack(
         &install_permits,
     ) {
         ForwardPartner::Alone => None,
-        ForwardPartner::Pair(forward_decision, forward_metadata, forward_entry, forward_claim) => {
-            Some((forward_decision, forward_metadata, forward_entry, forward_claim))
-        }
+        ForwardPartner::Pair(
+            forward_decision,
+            forward_metadata,
+            forward_entry,
+            forward_is_reearn,
+        ) => Some((
+            forward_decision,
+            forward_metadata,
+            forward_entry,
+            forward_is_reearn,
+        )),
         ForwardPartner::Skip(outcome) => return (promoted, outcome),
     };
     let established_wire = crate::session::TcpHandshakeState::Established.to_wire();
@@ -1175,6 +1205,30 @@ fn promote_synced_session_with_conntrack(
             &install_permits,
         );
     }
+    if is_worker_local_reearn {
+        reserve_reearned_forward_nat_for_worker(
+            forwarding,
+            key,
+            decision,
+            &promoted,
+            promoted_entry.source_nat_static,
+            shared.tick.ns,
+            worker_id,
+        );
+    }
+    if let Some((forward_decision, forward_metadata, forward_entry, true)) =
+        forward_partner.as_ref()
+    {
+        reserve_reearned_forward_nat_for_worker(
+            forwarding,
+            &companion_key,
+            *forward_decision,
+            forward_metadata,
+            forward_entry.source_nat_static,
+            shared.tick.ns,
+            worker_id,
+        );
+    }
     publish_shared_session(
         shared.sessions,
         shared.nat_sessions,
@@ -1182,11 +1236,7 @@ fn promote_synced_session_with_conntrack(
         shared.owner_rg_indexes,
         &promoted_entry,
     );
-    if let Some(claim) = reearn_claim {
-        claim.commit();
-    }
-    let mut forward_partner = forward_partner;
-    if let Some((_, _, forward_entry, forward_claim)) = forward_partner.as_mut() {
+    if let Some((_, _, forward_entry, _)) = forward_partner.as_ref() {
         publish_shared_session(
             shared.sessions,
             shared.nat_sessions,
@@ -1194,9 +1244,6 @@ fn promote_synced_session_with_conntrack(
             shared.owner_rg_indexes,
             forward_entry,
         );
-        if let Some(claim) = forward_claim.take() {
-            claim.commit();
-        }
     }
     #[cfg(test)]
     run_promote_before_fanout_hook();
@@ -1251,6 +1298,7 @@ pub(in crate::afxdp) fn maybe_promote_synced_session(
         protocol,
         tcp_flags,
         None,
+        0,
     )
     .0
 }
@@ -1318,6 +1366,7 @@ pub(in crate::afxdp) fn maybe_promote_synced_session_with_conntrack(
         promotion.protocol,
         promotion.tcp_flags,
         promotion.ack,
+        worker_id,
     );
     resolved.metadata = metadata;
     // #18552 (review F1): the poll site keeps this packet out of the flow

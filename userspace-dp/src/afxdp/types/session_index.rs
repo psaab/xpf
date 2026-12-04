@@ -729,23 +729,13 @@ impl UnownedLocalAuthorityIndex {
 
     #[inline]
     pub(in crate::afxdp) fn remove_under_shared_lock(&self, key: &SessionKey) {
-        let _ = self.take_under_shared_lock(key);
-    }
-
-    /// #19030: atomically remove `key` under the `shared_sessions` lock,
-    /// returning `true` iff this caller claimed the unowned mark.
-    #[inline]
-    pub(in crate::afxdp) fn take_under_shared_lock(&self, key: &SessionKey) -> bool {
         if self.count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            return false;
+            return;
         }
         let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
         if keys.remove(key) {
             self.count
                 .store(keys.len(), std::sync::atomic::Ordering::Release);
-            true
-        } else {
-            false
         }
     }
 
