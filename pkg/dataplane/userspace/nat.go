@@ -43,7 +43,7 @@ const natUnresolvedAddressNamePrefix = "unresolved-address-name:"
 // intent and takes precedence over the same-named static closure (#12965),
 // keeping NAT in book-row parity with the #12961 policy resolver.
 //
-// Before #4925 this helper called the STATIC resolveUserspaceAddressBookEntry
+// Before #4925 this helper called a static, feed-unaware address-book
 // expander, which never consulted feedOverlay for nested members and POISONED
 // the whole set on an unresolvable feed member (feedOverlay is keyed by the
 // direct feed name, e.g. "bad-feed", NOT by the containing set "bad-set"). A NAT

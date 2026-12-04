@@ -1748,9 +1748,10 @@ type compileOpts struct {
 	// a cfg.Warnings entry. A security-policy source/destination address naming
 	// a DEFINED address-book entry whose (recursive) members dangle, or that is
 	// a defined-but-EMPTY address-set / prefix-less address, was previously only
-	// WARNED at commit — yet the runtime address resolver
-	// (resolveUserspaceAddressBookEntry) returns false for the same name and the
-	// userspace gate then REFUSES to arm security policies, silently disarming
+	// WARNED at commit — yet the runtime address representability check
+	// (nameRepresentable in pkg/dataplane/userspace/policies_representable.go)
+	// returns false for the same name and the userspace snapshot poisons the
+	// policy, silently disarming
 	// the firewall's allow/deny path (a commit/apply split, fail-open; the
 	// address-book sibling of #3144/#3146). The strict commit / commit-check
 	// path hard-rejects so the gap is operator-visible; the tolerant load /

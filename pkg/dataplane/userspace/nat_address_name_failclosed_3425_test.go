@@ -19,7 +19,7 @@ import (
 // reference into a no-op = wildcard) would be caught here.
 
 // emptySetCfgSNAT builds a config whose SNAT rule references a DEFINED but
-// member-less address-set — resolveUserspaceAddressBookEntry returns ok=false,
+// member-less address-set — expandBookNameRecursive returns poisoned=true,
 // so the builder takes the raw-token fail-closed branch.
 func emptySetCfgSNAT() *config.Config {
 	cfg := &config.Config{}

@@ -717,11 +717,12 @@ or an address-set) whose recursive members DANGLE (point at an undefined
 address/address-set), or that is a defined-but-EMPTY address-set, or a defined
 address with no configured prefix, was previously only WARNED at commit
 (`compiler_validate_warn.go`). At runtime the userspace address resolver
-(`resolveUserspaceAddressBookEntry` + `expandUserspacePolicyAddresses` in
-`pkg/dataplane/userspace/capabilities.go`) returns false for the same name — a
-dangling member fails the WHOLE set, an empty set never sets `resolvedAny`, a
-prefix-less address has an empty Value — so `expandUserspacePolicyAddresses`
-fails → the built rule carries the `__unsupported_address__` sentinel → the
+(`nameRepresentable` / `nameRepresentability` in
+`pkg/dataplane/userspace/policies_representable.go`, paired with
+`addressBookExpansionResolver` in `pkg/dataplane/userspace/policies_addrbook.go`)
+returns false for the same name — a dangling member fails the WHOLE set, an
+empty set has `hasMember=false`, a prefix-less address has no usable prefix —
+so `buildOneRuleSnapshot` emits the `__unsupported_address__` sentinel → the
 dataplane refuses to arm that policy. The operator got a green commit and a
 silently DISARMED allow/deny path — a commit/apply split, fail-open.
 `validatePolicyMatchAddressSetMembersStrict` (`compiler_validate_strict.go`)
@@ -729,9 +730,8 @@ hard-rejects such a reference (zone-pair OR global, source AND destination,
 including the recursive address-set-of-address-sets case) at commit, naming the
 policy scope, policy, field, and the inner failure. Resolution mirrors the
 runtime resolver EXACTLY (`policyMatchAddressBookResolves` replicates
-`resolveUserspaceAddressBookEntry`'s fail-closed semantics and the outer
-`len(values) == 0` reject), so the commit gate and the runtime gate cannot
-diverge. Every match-all keyword (#9523), the empty token and literal CIDR/IP
+`nameRepresentable`'s structural + concrete-contribution semantics), so the
+commit gate and the runtime gate cannot diverge. Every match-all keyword (#9523), the empty token and literal CIDR/IP
 tokens are passed through; a wholly-undefined token stays the domain of
 `validatePolicyMatchAddressesStrict` (#2008), which runs first. **#3147
 excluded-inversion safety:** the resolver runs on the same address lists the
@@ -886,7 +886,7 @@ and in xpf) captured every `any-ipv4` in every policy, with a clean strict
 commit. #9523's keyword check could not reach it, because by then there was no
 keyword left to test. The compiled config now keeps the keyword. Every resolver
 classifies it as a keyword first, and only the userspace snapshot builder
-(`classifyPolicyAddresses`, and the legacy `expandUserspacePolicyAddresses`)
+(`classifyPolicyAddresses`)
 writes the CIDR the dataplane parses, via `PolicyAddressKeywordLiteral`. The wire
 is byte-identical to before for any config without such an object. The #2008 H11
 reason for the rewrite (the dataplane must receive a parseable CIDR) still holds;
@@ -1002,8 +1002,8 @@ entry at commit on the pristine books before the zone-local fold, naming
 the entry, book, and prefixes; tolerant load / peer-sync warns
 (`lenientAddressBookDuplicatePrefix`) and `Address.UsableValue()` returns
 `""` for duplicate- and trailing-token-tainted entries, so every
-resolver (userspace `resolveUserspaceAddressBookEntry`, the #3149 strict
-mirror `policyMatchAddressBookResolves`, `nameRepresentability`, the
+resolver (userspace `addressBookExpansionResolver` / `expandBookNameRecursive`,
+the #3149 strict mirror `policyMatchAddressBookResolves`, `nameRepresentability`, the
 junos-host projection, static-NAT) fails closed instead of enforcing a
 chosen winner. The zone-local fold carries both taints into the
 qualified global entry. `Value` stays available to show surfaces.
@@ -1035,7 +1035,8 @@ policy references rather than clobbering it (#12232). The naming violation
 warns rather than rejects on tolerant loads (#1960). After this pass
 the entire downstream path (wire snapshot, `nameToID`,
 `classifyPolicyAddresses`, the strict/warn validators, the
-`resolveUserspaceAddressBookEntry` runtime resolver) keeps operating on a
+`addressBookExpansionResolver` / `nameRepresentability` runtime resolvers) keeps
+operating on a
 single flat global book — no zone needs to be plumbed through resolution. A
 name present only in zone A's book is therefore invisible to a policy in zone
 B: if B's policy references it and the global book has no such entry,

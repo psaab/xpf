@@ -1,10 +1,7 @@
 package userspace
 
 import (
-	"net"
 	"path/filepath"
-	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -249,130 +246,6 @@ func userspaceSupportsThreeColorPolicers(cfg *config.Config) bool {
 func threeColorThenActionSupported(action string) bool {
 	return action == "" || action == "discard" || strings.HasPrefix(action, "loss-priority ") ||
 		strings.HasPrefix(action, "forwarding-class ")
-}
-
-func expandUserspacePolicyAddresses(cfg *config.Config, addrs []string) ([]string, bool) {
-	if len(addrs) == 0 {
-		return nil, true
-	}
-	expanded := make([]string, 0, len(addrs))
-	seen := make(map[string]struct{}, len(addrs))
-	addUnique := func(value string) {
-		if _, ok := seen[value]; ok {
-			return
-		}
-		seen[value] = struct{}{}
-		expanded = append(expanded, value)
-	}
-	for _, addr := range addrs {
-		switch {
-		case addr == "" || addr == "any":
-			addUnique("any")
-		case config.IsPolicyAddressWildcardKeyword(addr):
-			// #9574: a family keyword, which the compiled config now keeps, goes
-			// on the legacy wire as its CIDR exactly as it did before the rewrite
-			// moved out of compilePolicy.
-			addUnique(config.PolicyAddressKeywordLiteral(addr))
-		case isUserspaceLiteralAddress(addr):
-			addUnique(normalizeUserspaceLiteralAddress(addr))
-		default:
-			values, ok := resolveUserspaceAddressBookEntry(cfg, addr)
-			if !ok || len(values) == 0 {
-				return nil, false
-			}
-			for _, value := range values {
-				if value == "" {
-					return nil, false
-				}
-				if !isUserspaceLiteralAddress(value) {
-					return nil, false
-				}
-				addUnique(normalizeUserspaceLiteralAddress(value))
-			}
-		}
-	}
-	sort.Strings(expanded)
-	return expanded, true
-}
-
-func isUserspaceLiteralAddress(value string) bool {
-	if value == "" || value == "any" {
-		return true
-	}
-	if _, _, err := net.ParseCIDR(value); err == nil {
-		return true
-	}
-	return net.ParseIP(value) != nil
-}
-
-func normalizeUserspaceLiteralAddress(value string) string {
-	if value == "" || value == "any" {
-		return value
-	}
-	if _, ipNet, err := net.ParseCIDR(value); err == nil && ipNet != nil {
-		return ipNet.String()
-	}
-	if ip := net.ParseIP(value); ip != nil {
-		return ip.String()
-	}
-	return value
-}
-
-func resolveUserspaceAddressBookEntry(cfg *config.Config, name string) ([]string, bool) {
-	if cfg == nil || cfg.Security.AddressBook == nil || name == "" {
-		return nil, false
-	}
-	addressBook := cfg.Security.AddressBook
-	seenSets := make(map[string]bool)
-	expanded := make([]string, 0, 4)
-	var resolve func(string) bool
-	resolve = func(ref string) bool {
-		if ref == "" {
-			return false
-		}
-		if _, collision := addressBook.CollidingNames[ref]; collision {
-			return false
-		}
-		if addr := addressBook.Addresses[ref]; addr != nil {
-			values := addr.UsableValues()
-			if len(values) == 0 {
-				return false
-			}
-			expanded = append(expanded, values...)
-			return true
-		}
-		set := addressBook.AddressSets[ref]
-		if set == nil {
-			return false
-		}
-		if len(set.UnknownMembers) > 0 {
-			return false
-		}
-		if seenSets[ref] {
-			return true
-		}
-		seenSets[ref] = true
-		resolvedAny := false
-		for _, member := range set.Addresses {
-			if !resolve(member) {
-				return false
-			}
-			resolvedAny = true
-		}
-		for _, member := range set.AddressSets {
-			if !resolve(member) {
-				return false
-			}
-			resolvedAny = true
-		}
-		return resolvedAny
-	}
-	if !resolve(name) {
-		return nil, false
-	}
-	sort.Strings(expanded)
-	expanded = slices.Compact(expanded)
-	return expanded, true
 }
 
 func expandUserspacePolicyApplications(cfg *config.Config, apps []string) ([]PolicyApplicationSnapshot, bool) {

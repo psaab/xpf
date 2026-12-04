@@ -300,13 +300,15 @@ func policyMatchEmptyAppSetError(scope, policyName, name string, lenient bool) e
 		where, name, outcome, name)
 }
 
-// policyMatchAddressBookResolves mirrors the runtime address resolver
-// resolveUserspaceAddressBookEntry + expandUserspacePolicyAddresses
-// (pkg/dataplane/userspace/capabilities.go) for a single address-book NAME
-// token. It returns nil when the name fully resolves to >= 1 literal address
-// (i.e. the runtime capability gate accepts it), or an error describing the
-// FIRST member that does not resolve / the empty expansion that makes the
-// gate refuse to arm.
+// policyMatchAddressBookResolves mirrors the live runtime address-book
+// resolvers — nameRepresentable / nameRepresentability
+// (pkg/dataplane/userspace/policies_representable.go) and
+// addressBookExpansionResolver / expandBookNameRecursive
+// (pkg/dataplane/userspace/policies_addrbook.go) — for a single address-book
+// NAME token. It returns nil when the name fully resolves to >= 1 literal
+// address (i.e. the runtime representability check accepts it), or an error
+// describing the FIRST member that does not resolve / the empty expansion that
+// makes the snapshot builder poison the rule.
 //
 // `dnsUnavailableOnly` from policyMatchAddressBookResolution distinguishes a
 // closure blocked solely by a cold/failed dns-name from a closure that also
@@ -356,7 +358,8 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 		if addr := ab.Addresses[ref]; addr != nil {
 			// #14967: UsableValue (not raw Value) so a duplicate-prefix or
 			// trailing-token tainted entry fails closed here exactly as the
-			// runtime resolver (resolveUserspaceAddressBookEntry) refuses it.
+			// runtime resolvers (nameRepresentability / expandBookNameRecursive)
+			// refuse it.
 			// #15673: count every usable prefix (range/wildcard/DNS entries
 			// expand to many); an empty expansion still fails closed.
 			values := addr.UsableValues()
@@ -457,7 +460,8 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 	}
 	if count == 0 {
 		// Resolved true but accumulated no literal (e.g. a pure cycle):
-		// mirrors expandUserspacePolicyAddresses' len(values) == 0 reject.
+		// mirrors nameRepresentable's concrete-contribution reject in
+		// pkg/dataplane/userspace/policies_representable.go.
 		return fmt.Errorf("address-set %q expands to no addresses", show(name)), false
 	}
 	return nil, false
@@ -475,11 +479,10 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 // WHOLLY UNDEFINED token (a typo that is neither a defined name, `any`, nor a
 // literal CIDR/IP). This gate handles the token that IS a defined book name but
 // whose (recursive) members dangle, or that is a defined-but-EMPTY set, or a
-// defined address with no prefix. In all of these the runtime
-// resolveUserspaceAddressBookEntry returns false / an empty expansion →
-// expandUserspacePolicyAddresses fails → the built rule carries the
-// __unsupported_address__ sentinel → the dataplane refuses to arm that policy.
-// The operator got a
+// defined address with no prefix. In all of these the runtime representability
+// check (nameRepresentable in policies_representable.go) returns false →
+// buildOneRuleSnapshot emits the __unsupported_address__ sentinel → the
+// dataplane refuses to arm that policy. The operator got a
 // green commit (only a compiler_validate_warn.go warning) and a silently
 // DISARMED allow/deny path — the same commit/apply fail-open class #3144/#3146
 // close for applications.
@@ -498,9 +501,10 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 // per-rule deny/excluded fail-closed) until a resolution succeeds. A
 // dns-name that resolved successfully to zero addresses stays rejected.
 //
-// Resolution mirrors resolveUserspaceAddressBookEntry +
-// expandUserspacePolicyAddresses EXACTLY (see policyMatchAddressBookResolves),
-// so the commit gate and the runtime gate cannot diverge. `any` / `any-ipv4` /
+// Resolution mirrors the live runtime resolvers (nameRepresentable in
+// policies_representable.go and addressBookExpansionResolver in
+// policies_addrbook.go — see policyMatchAddressBookResolves), so the commit
+// gate and the runtime gate cannot diverge. `any` / `any-ipv4` /
 // `any4` / `any-ipv6` / `any6` / the empty token and literal CIDR/IP tokens are
 // not book names and are passed through (the #2008 gate already covers literals).
 // Covers zone-pair + global policies and both source and destination, including
@@ -1241,8 +1245,9 @@ func policyMatchAddressError(scope, polName, field, addr string) error {
 // net4_sfmix_72.52.96.201/32, net_2001:559:8585:200::/64. The `/` in such a
 // name is only a display identifier, never a structural token; the whole
 // downstream resolution path (policyMatchNamedAddressRefs,
-// resolveUserspaceAddressBookEntry, the wire snapshot) keys address objects by
-// the FULL name string via direct map lookups, so a `/` in the name resolves
+// nameRepresentability / addressBookExpansionResolver, the wire snapshot) keys
+// address objects by the FULL name string via direct map lookups, so a `/` in
+// the name resolves
 // correctly end to end.
 //
 // The fold mints synthetic global names of the form zone-local/<zone>/<name>.

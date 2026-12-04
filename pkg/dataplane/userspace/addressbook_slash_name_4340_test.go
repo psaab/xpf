@@ -12,8 +12,8 @@ import (
 // (net_10.0.0.0/8) must resolve to that object's PREFIX through the userspace
 // snapshot builder, exactly as a non-slash name does. The resolution path keys
 // the object by its FULL name via direct map lookups
-// (resolveUserspaceAddressBookEntry / classifyPolicyAddresses), so the `/` in
-// the name is inert.
+// (addressBookExpansionResolver / nameRepresentability / classifyPolicyAddresses),
+// so the `/` in the name is inert.
 func TestPolicySlashNameResolvesToPrefix(t *testing.T) {
 	cfg := &config.Config{
 		Security: config.SecurityConfig{

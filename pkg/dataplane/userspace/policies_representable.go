@@ -329,6 +329,20 @@ func addressValueRepresentable(value string) bool {
 	return net.ParseIP(value) != nil
 }
 
+// isUserspaceLiteralAddress reports whether value is an explicit match-all
+// keyword ("any") or a parseable literal CIDR / IP address. Empty strings are
+// rejected so a malformed empty policy address token fails closed instead of
+// widening to match-any (#17314).
+func isUserspaceLiteralAddress(value string) bool {
+	if value == "any" {
+		return true
+	}
+	if _, _, err := net.ParseCIDR(value); err == nil {
+		return true
+	}
+	return net.ParseIP(value) != nil
+}
+
 // emptyDroppedFeedReferences reports declared fail-mode drop bindings that are
 // present-but-empty anywhere in the address-book expansion of addrs. The
 // snapshot builder publishes those rows as match-none, but an excluded side

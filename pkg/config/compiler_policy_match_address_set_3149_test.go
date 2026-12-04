@@ -9,9 +9,9 @@ import (
 // address that names a DEFINED address-book entry whose members DANGLE (point at
 // an undefined address/address-set), or that is a defined-but-EMPTY address-set,
 // was only WARNED at commit (compiler_validate_warn.go). At runtime the userspace
-// address resolver (resolveUserspaceAddressBookEntry) returns false for the same
-// name — a dangling member fails the whole set, an empty set never sets
-// resolvedAny — so the built rule carries the __unsupported_address__ sentinel
+// address representability check (nameRepresentable) returns false for the same
+// name — a dangling member fails the whole set, an empty set has hasMember=false
+// — so the built rule carries the __unsupported_address__ sentinel
 // and the dataplane refuses to arm that policy. The operator got a green commit and
 // a silently DISARMED allow/deny path: a commit/apply split, fail-open, and the
 // address-book sibling of #3144/#3146 (the application gate). The fix
@@ -133,7 +133,7 @@ func TestPolicyMatchDanglingAddressSetMemberRejectedAtCommit(t *testing.T) {
 // TestPolicyMatchEmptyAddressSetRejectedAtCommit proves the folded #3147: a
 // policy referencing a DEFINED but EMPTY address-set is hard-rejected at commit.
 // The set resolves by name but expands to zero addresses, so the runtime
-// resolveUserspaceAddressBookEntry never sets resolvedAny → returns false → the
+// nameRepresentable sees an empty set (hasMember=false) → returns false → the
 // dataplane refuses to arm — the same fail-open class as #3149.
 func TestPolicyMatchEmptyAddressSetRejectedAtCommit(t *testing.T) {
 	cases := []struct {

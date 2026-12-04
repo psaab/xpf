@@ -65,9 +65,10 @@ func buildPolicySnapshotsWithAddressBookAndFailClosed(cfg *config.Config, active
 	// under-denying it.
 	representabilityCache := make(map[string]bool)
 	resolveRepresentability := func(tok string) bool {
-		switch tok {
-		case "":
-			return true
+		// #17314: an explicit empty-string token fails closed; an empty slice
+		// (len(addrs) == 0) never enters addrRepresentable and stays match-any.
+		if tok == "" {
+			return false
 		}
 		if config.IsPolicyAddressWildcardKeyword(tok) {
 			return true
@@ -180,13 +181,9 @@ func buildOneRuleSnapshot(
 	var sourceAddresses, destinationAddresses []string
 	if srcUnrepresentable {
 		sourceAddresses = []string{unsupportedAddressSentinel}
-	} else if len(srcBookIDs) == 0 && len(srcLiterals) == 0 {
-		sourceAddresses, _ = expandUserspacePolicyAddresses(cfg, pol.Match.SourceAddresses)
 	}
 	if dstUnrepresentable {
 		destinationAddresses = []string{unsupportedAddressSentinel}
-	} else if len(dstBookIDs) == 0 && len(dstLiterals) == 0 {
-		destinationAddresses, _ = expandUserspacePolicyAddresses(cfg, pol.Match.DestinationAddresses)
 	}
 	// #3376: capture the exact offending tokens BEFORE the side collapses to
 	// the sentinel so collectPolicyContentRejections can name them per side.

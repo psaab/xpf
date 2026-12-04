@@ -16,8 +16,8 @@ import (
 // wildcard permit.
 //
 // Pre-fix the compiler dropped the offending match/permit constraint and left
-// the dimension EMPTY, which expandUserspacePolicyApplications /
-// expandUserspacePolicyAddresses lower to match-ANY: the leniently-loaded
+// the dimension EMPTY, which expandUserspacePolicyApplications and
+// buildOneRuleSnapshot lower to match-ANY: the leniently-loaded
 // permit widened to permit-more-than-configured (a security fail-open). The
 // sentinel subtests here flip RED if either the compilePolicy
 // LenientContentDropped flag OR the buildOneRuleSnapshot poison is reverted (the

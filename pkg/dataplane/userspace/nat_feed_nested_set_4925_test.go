@@ -11,14 +11,14 @@ import (
 // member's live feed overlay prefixes — closing the fail-closed parity gap with
 // the security-policy path, which has been feed-aware for nested set members
 // since #3294 (expandBookNameRecursive). Before #4925 the NAT resolver called
-// the STATIC resolveUserspaceAddressBookEntry expander, which never consulted
+// a static feed-unaware expander, which never consulted
 // feedOverlay for nested members and (crucially) keyed the overlay by the direct
 // feed name, not by the containing set — so a `match source-address-name
 // bad-set` where bad-set contains feed member bad-feed resolved to NO feed
 // prefixes and the rule silently matched nothing.
 //
 // These are the fail-on-revert pins. Reverting resolveNATAddressNamePrefixes to
-// the static resolveUserspaceAddressBookEntry + direct feedOverlay[name] lookup
+// a static feed-unaware expander + direct feedOverlay[name] lookup
 // makes every "must resolve feed prefixes" assertion below RED:
 //   - the static expander poisons bad-set on the unresolvable feed member,
 //   - feedOverlay["bad-set"] is empty (the overlay is keyed by "bad-feed"),

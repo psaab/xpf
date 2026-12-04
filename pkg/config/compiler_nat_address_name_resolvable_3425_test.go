@@ -9,7 +9,7 @@ import (
 // previously checked only that the name was DEFINED in the address book, not
 // whether it RESOLVES to any concrete address. A defined-but-empty address-set
 // (or a prefix-less address) passed commit, but the snapshot builder
-// (resolveUserspaceAddressBookEntry → empty) then appends the raw unparseable
+// (expandBookNameRecursive / resolveNATAddressNamePrefixes → empty) then appends the raw unparseable
 // token to keep the constraint non-empty, so the rule translates NO traffic.
 // This is the NAT analog of the #3149 policy-address representability gate and
 // the #3434 NAT match-application gate.
@@ -91,7 +91,7 @@ func TestNATDestinationAddressNameEmptySetRejected(t *testing.T) {
 func TestNATSourceAddressNamePrefixlessAddressRejected(t *testing.T) {
 	// `address foo description ...` creates the address object with an empty
 	// Value (no prefix leaf), exercising the addr.Value == "" branch of
-	// resolveUserspaceAddressBookEntry / policyMatchAddressBookResolves.
+	// nameRepresentability / expandBookNameRecursive / policyMatchAddressBookResolves.
 	lines := []string{
 		"set security zones security-zone trust",
 		"set security zones security-zone untrust",
