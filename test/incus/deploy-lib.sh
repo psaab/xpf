@@ -3725,3 +3725,496 @@ deploy_provision_cluster_hugepages() {
 	fi
 	return 0
 }
+
+# ── SR-IOV WAN trunk VF host port VLAN preflight (#18582) ────────────
+# On Incus 7.0.1 (the tcp and udp hosts; fixed upstream in 7.6.0 commit
+# 473c98eb2cc9), an SR-IOV `wan-vf` device without `vlan=` leaves whatever
+# host-side port VLAN a reassigned VF previously carried and restores
+# `volatile.wan-vf.last_state.vf.vlan` on stop. Observed 2026-10-31 UTC: udp
+# fw0's WAN VF came back on `mlx0 vf 0` with port VLAN 80, dropping tagged
+# `reth0.50`/`.80` frames across every restart.
+#
+# cluster-setup.sh now attaches `wan-vf` with explicit `vlan=0` (accepted by
+# Incus 7.0.1 via IsNetworkVLAN), and these helpers verify on the host PF
+# (`ip link show dev <parent>`) that every SR-IOV WAN VF actually carries
+# host port VLAN 0 (clean trunk). Non-SR-IOV / bridge-only setups no-op
+# cleanly; any SR-IOV WAN VF with a non-zero host port VLAN or unreadable
+# host PF state fails closed with `ABORT_CAUSE=sriov-vf-vlan: ... (#18582)`.
+
+_deploy_sriov_info() {
+	if declare -F info >/dev/null 2>&1; then
+		info "$*"
+	else
+		printf '==> %s\n' "$*"
+	fi
+}
+
+_deploy_sriov_warn() {
+	if declare -F warn >/dev/null 2>&1; then
+		warn "$*"
+	else
+		printf 'WARNING: %s\n' "$*" >&2
+	fi
+}
+
+_deploy_sriov_err() {
+	printf 'ERROR: %s\n' "$*" >&2
+}
+
+# _deploy_sriov_resolve_host <node> -> "<local|ssh> <remote_or_dash> <fallback_host_or_dash>"
+# Resolve where the Incus host for <node> runs:
+#   - `local:<name>` -> local
+#   - bare `<name>` -> consult `incus remote get-default`; if non-empty and not
+#     `local`, resolve that remote, otherwise local
+#   - non-local `<remote>` -> consult `incus remote list -f csv` when available:
+#     `unix://` remotes run locally; `https://<host>[:port]` provides a hostname
+#     fallback if `~/.ssh/config` has no alias for `<remote>`.
+_deploy_sriov_resolve_host() {
+	local node="$1" remote="" fallback_host="" def_remote="" rlist="" rname="" rurl=""
+	if [[ "$node" == *:* ]]; then
+		remote="${node%%:*}"
+	else
+		def_remote=$(incus remote get-default 2>/dev/null | tr -d '[:space:]' || true)
+		if [[ -n "$def_remote" && "$def_remote" != "local" ]]; then
+			remote="$def_remote"
+		fi
+	fi
+	if [[ -z "$remote" || "$remote" == "local" ]]; then
+		printf 'local - -\n'
+		return 0
+	fi
+	rlist=$(incus remote list -f csv 2>/dev/null || true)
+	if [[ -n "$rlist" ]]; then
+		while IFS=',' read -r rname rurl _; do
+			rname="${rname% (current)}"
+			[[ "$rname" == "$remote" ]] || continue
+			if [[ "$rurl" == unix://* ]]; then
+				printf 'local - -\n'
+				return 0
+			fi
+			if [[ "$rurl" =~ ^https?://\[([^]]+)\](:[0-9]+)?(/.*)?$ ]]; then
+				fallback_host="${BASH_REMATCH[1]}"
+			elif [[ "$rurl" =~ ^https?://([^/:]+)(:[0-9]+)?(/.*)?$ ]]; then
+				fallback_host="${BASH_REMATCH[1]}"
+			fi
+			break
+		done <<<"$rlist"
+	fi
+	printf 'ssh %s %s\n' "$remote" "${fallback_host:--}"
+}
+
+# _deploy_sriov_read_host_link <local|ssh> <remote_or_dash> <parent> [fallback_host_or_dash]
+# Read `ip link show dev <parent>` on the instance's Incus host (locally for
+# local / unix:// remotes; over SSH with BatchMode, ConnectTimeout, and `--`
+# otherwise, falling back to the remote URL hostname when alias lookup fails).
+_deploy_sriov_read_host_link() {
+	local host_mode="$1" remote="$2" parent="$3" fallback_host="${4:--}" out=""
+	if [[ "$host_mode" == "local" || -z "$remote" || "$remote" == "-" ]]; then
+		ip link show dev "$parent" 2>/dev/null
+		return $?
+	fi
+	if out=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 -- "$remote" ip link show dev "$parent" 2>/dev/null) && [[ -n "$out" ]]; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	if [[ -n "$fallback_host" && "$fallback_host" != "-" && "$fallback_host" != "$remote" ]]; then
+		if out=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 -- "$fallback_host" ip link show dev "$parent" 2>/dev/null) && [[ -n "$out" ]]; then
+			printf '%s\n' "$out"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+# deploy_parse_incus_wan_vf_config [device_name] (stdin -> "<present> <is_sriov> <parent> <vf_id> <mac> <cfg_vlan>")
+# Parse `incus config show --expanded <rinst>` YAML without third-party deps.
+# Empty fields are printed as `-`. Fails closed (rc 1) on empty or non-Incus
+# YAML so a broken `incus config show` cannot masquerade as a non-SR-IOV VM.
+deploy_parse_incus_wan_vf_config() {
+	local dev_name="${1:-wan-vf}"
+	python3 -I -c '
+import re, sys
+
+dev_name = sys.argv[1]
+raw = sys.stdin.read()
+if not raw.strip():
+    sys.stderr.write("empty incus config output\n")
+    sys.exit(1)
+
+def is_block_scalar(v):
+    return bool(re.match(r"^[|>](?:[+-]?[1-9]|[1-9]?[+-]?)(?:\s+#.*)?$", v.strip()))
+
+def unquote(v):
+    v = v.strip()
+    if not v:
+        return ""
+    if v[0] in ("\x27", "\""):
+        q = v[0]
+        end = v.find(q, 1)
+        if end != -1:
+            return v[1:end]
+        return v[1:]
+    v = re.sub(r"\s+#.*$", "", v).strip()
+    if v in ("null", "~", "{}"):
+        return ""
+    return v
+
+seen_top = set()
+config = {}
+devices = {}
+section = None
+block_indent = None
+config_indent = None
+dev_name_indent = None
+cur_dev = None
+dev_prop_indent = None
+
+for line in raw.splitlines():
+    stripped = line.strip()
+    if block_indent is not None:
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > block_indent:
+            continue
+        block_indent = None
+
+    if not stripped or stripped.startswith("#"):
+        continue
+    if line.startswith("\t"):
+        sys.stderr.write("unexpected tab indentation in incus config YAML\n")
+        sys.exit(1)
+
+    indent = len(line) - len(line.lstrip(" "))
+    if ":" not in stripped:
+        continue
+    k_raw, v_raw = stripped.split(":", 1)
+    key = unquote(k_raw)
+
+    if indent == 0:
+        seen_top.add(key)
+        section = key
+        config_indent = None
+        dev_name_indent = None
+        cur_dev = None
+        dev_prop_indent = None
+        if is_block_scalar(v_raw):
+            block_indent = 0
+        continue
+
+    if section == "config":
+        if config_indent is None:
+            config_indent = indent
+        if indent != config_indent:
+            continue
+        if is_block_scalar(v_raw):
+            block_indent = indent
+            continue
+        config[key] = unquote(v_raw)
+    elif section == "devices":
+        if dev_name_indent is None:
+            dev_name_indent = indent
+        if indent == dev_name_indent:
+            cur_dev = key
+            devices.setdefault(cur_dev, {})
+            dev_prop_indent = None
+            if is_block_scalar(v_raw):
+                block_indent = indent
+        elif cur_dev is not None and indent > dev_name_indent:
+            if dev_prop_indent is None:
+                dev_prop_indent = indent
+            if indent != dev_prop_indent:
+                continue
+            if is_block_scalar(v_raw):
+                block_indent = indent
+                continue
+            devices[cur_dev][key] = unquote(v_raw)
+
+if "devices" not in seen_top:
+    sys.stderr.write("incus config YAML missing top-level devices section\n")
+    sys.exit(1)
+
+dev = devices.get(dev_name)
+present = 1 if dev is not None else 0
+nictype = (dev or {}).get("nictype", "").lower()
+dev_type = (dev or {}).get("type", "").lower()
+is_sriov = 1 if (dev is not None and nictype == "sriov" and dev_type in ("nic", "")) else 0
+
+parent = (dev or {}).get("parent", "")
+vf_id_raw = config.get(f"volatile.{dev_name}.last_state.vf.id", "")
+vf_id = str(int(vf_id_raw)) if re.fullmatch(r"[0-9]+", vf_id_raw) else ""
+
+mac = ""
+for mac_cand in ((dev or {}).get("hwaddr", ""), config.get(f"volatile.{dev_name}.hwaddr", "")):
+    if re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", mac_cand) and mac_cand.lower() != "00:00:00:00:00:00":
+        mac = mac_cand.lower()
+        break
+
+cfg_vlan = (dev or {}).get("vlan", "")
+
+def tok(val):
+    if not val or any(c.isspace() for c in val):
+        return "-"
+    return val
+
+print(f"{present} {is_sriov} {tok(parent)} {tok(vf_id)} {tok(mac)} {tok(cfg_vlan)}")
+' "$dev_name"
+}
+
+# deploy_parse_sriov_vf_vlan <vf_id_or_dash> <mac_or_dash> (stdin -> "<vf_id> <mac> <vlan>")
+# Parse `ip link show dev <parent>` output, locate the VF matching <vf_id>
+# and/or <mac>, and report its host-side port VLAN (`0` when absent or
+# explicitly `vlan 0`; comma-separated non-zero IDs when tagged). Fails closed
+# (rc 1) on empty output, missing/ambiguous VF, vf-id/MAC disagreement, or
+# unparseable `vlan` token.
+deploy_parse_sriov_vf_vlan() {
+	local vf_id="${1:--}" mac="${2:--}"
+	python3 -I -c '
+import re, sys
+
+want_id_raw = sys.argv[1]
+want_mac_raw = sys.argv[2]
+
+want_id = None
+if want_id_raw != "-":
+    if not re.fullmatch(r"[0-9]+", want_id_raw):
+        sys.stderr.write(f"invalid VF id selector: {want_id_raw}\n")
+        sys.exit(1)
+    want_id = int(want_id_raw)
+
+want_mac = None
+if want_mac_raw != "-":
+    if not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", want_mac_raw) or want_mac_raw.lower() == "00:00:00:00:00:00":
+        sys.stderr.write(f"invalid MAC selector: {want_mac_raw}\n")
+        sys.exit(1)
+    want_mac = want_mac_raw.lower()
+
+if want_id is None and want_mac is None:
+    sys.stderr.write("at least one of VF id or MAC must be specified\n")
+    sys.exit(1)
+
+raw = sys.stdin.read()
+if not raw.strip():
+    sys.stderr.write("empty ip link show output\n")
+    sys.exit(1)
+
+vfs = []
+for line in raw.splitlines():
+    m = re.match(r"^\s*vf\s+(\d+)\b(.*)$", line)
+    if not m:
+        continue
+    vid = int(m.group(1))
+    rest = m.group(2)
+    mac_m = re.search(
+        r"\b(?:MAC|link/ether)\s+([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\b",
+        rest,
+        re.IGNORECASE,
+    )
+    vmac = mac_m.group(1).lower() if mac_m else ""
+    vfs.append({"id": vid, "mac": vmac, "rest": rest})
+
+if not vfs:
+    sys.stderr.write("no SR-IOV VF entries found in ip link show output\n")
+    sys.exit(1)
+
+if want_id is not None:
+    by_id = [v for v in vfs if v["id"] == want_id]
+    if len(by_id) != 1:
+        sys.stderr.write(f"vf {want_id} not uniquely found (matches={len(by_id)})\n")
+        sys.exit(1)
+    if want_mac is not None and by_id[0]["mac"] != want_mac:
+        id_mac = by_id[0]["mac"] or "-"
+        by_mac = [v for v in vfs if v["mac"] == want_mac]
+        if by_mac:
+            other_ids = ",".join(str(v["id"]) for v in by_mac)
+            sys.stderr.write(
+                f"selector conflict: vf {want_id} (mac={id_mac}) "
+                f"disagrees with mac {want_mac} on vf {other_ids}\n"
+            )
+        else:
+            sys.stderr.write(
+                f"selector conflict: vf {want_id} (mac={id_mac}) "
+                f"does not match expected mac {want_mac}\n"
+            )
+        sys.exit(1)
+    matched = by_id[0]
+else:
+    by_mac = [v for v in vfs if v["mac"] == want_mac]
+    if len(by_mac) != 1:
+        sys.stderr.write(f"mac {want_mac} not uniquely found (matches={len(by_mac)})\n")
+        sys.exit(1)
+    matched = by_mac[0]
+
+# Match standalone vlan <N> attributes on the matched VF only (e.g. vlan 80,
+# vlan 80 qos 0, vlan 0), skipping vlan protocol 802.1Q/802.1ad while failing
+# closed on any malformed, missing-value, or non-integer vlan token on this VF.
+vlans = []
+m_id = matched["id"]
+for vm in re.finditer(r"(?:^|[,\s])vlan(?=$|[,\s])(?:[ \t]+([^\s,]+))?", matched["rest"], re.IGNORECASE):
+    tok = vm.group(1)
+    if tok is None:
+        sys.stderr.write(f"unparseable trailing or empty vlan token on vf {m_id}\n")
+        sys.exit(1)
+    if tok.lower() == "protocol":
+        continue
+    if not re.fullmatch(r"[0-9]+", tok):
+        sys.stderr.write(f"unparseable vlan value ({tok}) on vf {m_id}\n")
+        sys.exit(1)
+    vlans.append(int(tok))
+
+nonzero = [v for v in vlans if v != 0]
+vlan_out = ",".join(str(v) for v in nonzero) if nonzero else "0"
+m_mac = matched["mac"] or "-"
+print(f"{m_id} {m_mac} {vlan_out}")
+' "$vf_id" "$mac"
+}
+
+# deploy_check_wan_vf_vlan_zero [--device <name>] [--parent <pf>] <node> [<node>...]
+# Read-only host-side SR-IOV WAN VF vlan 0 preflight assertion (#18582).
+# For each <node>:
+#   - Inspects `incus config show --expanded <node>` for <device> (default `wan-vf`).
+#   - Clean no-op (rc 0) when <device> is absent or not `nictype=sriov`
+#     (non-SR-IOV / bridge-only setups).
+#   - When <device> IS `nictype=sriov`, reads `ip link show dev <parent>` on
+#     the node's Incus host and fails closed (rc 1 + VOID diagnostic +
+#     `ABORT_CAUSE=sriov-vf-vlan: ... (#18582)` on stderr) if:
+#       * `incus config show --expanded` or `ip link show` fails / is unreadable;
+#       * the VF cannot be uniquely identified by VF index or MAC; or
+#       * the VF carries a non-zero host port VLAN (`vlan <N>`, N != 0).
+deploy_check_wan_vf_vlan_zero() {
+	local dev="wan-vf" override_parent=""
+	while (( $# > 0 )); do
+		case "$1" in
+		--device)
+			dev="${2:-}"
+			shift 2 || { _deploy_sriov_err "deploy_check_wan_vf_vlan_zero: --device requires a value"; return 1; }
+			;;
+		--parent)
+			override_parent="${2:-}"
+			shift 2 || { _deploy_sriov_err "deploy_check_wan_vf_vlan_zero: --parent requires a value"; return 1; }
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			_deploy_sriov_err "deploy_check_wan_vf_vlan_zero: unknown option '$1'"
+			return 1
+			;;
+		*)
+			break
+			;;
+		esac
+	done
+	if [[ -z "$dev" || ! "$dev" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ ]]; then
+		_deploy_sriov_err "deploy_check_wan_vf_vlan_zero: invalid device name '${dev}'"
+		return 1
+	fi
+	if (( $# == 0 )); then
+		_deploy_sriov_err "deploy_check_wan_vf_vlan_zero: at least one node instance is required"
+		return 1
+	fi
+
+	local node cfg parsed present is_sriov dev_parent vf_id mac cfg_vlan
+	local parent host_mode remote fallback_host host_label link_out vf_parsed vf_err matched_vf matched_mac observed_vlan
+	local abort_nodes=() failed=0
+	for node in "$@"; do
+		if ! cfg=$(incus config show --expanded "$node" 2>/dev/null); then
+			failed=1
+			abort_nodes+=("${node}(config=unreadable)")
+			printf 'VOID: SR-IOV WAN VF preflight failed on %s: could not read `incus config show --expanded %s` (#18582)\n' \
+				"$node" "$node" >&2
+			continue
+		fi
+		if ! parsed=$(printf '%s\n' "$cfg" | deploy_parse_incus_wan_vf_config "$dev" 2>/dev/null); then
+			failed=1
+			abort_nodes+=("${node}(config=unparseable)")
+			printf 'VOID: SR-IOV WAN VF preflight failed on %s: could not parse `incus config show --expanded %s` YAML (#18582)\n' \
+				"$node" "$node" >&2
+			continue
+		fi
+		read -r present is_sriov dev_parent vf_id mac cfg_vlan <<<"$parsed"
+		if [[ "$is_sriov" != "1" ]]; then
+			_deploy_sriov_info "Skipping SR-IOV WAN VF vlan check on ${node}: device '${dev}' is not nictype=sriov (present=${present})."
+			continue
+		fi
+
+		parent="$override_parent"
+		if [[ -z "$parent" && "$dev_parent" != "-" ]]; then
+			parent="$dev_parent"
+		fi
+		if [[ -z "$parent" ]]; then
+			parent="${SRIOV_WAN_PARENT:-${SRIOV_PARENT:-}}"
+		fi
+		if [[ -z "$parent" || ! "$parent" =~ ^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$ ]]; then
+			failed=1
+			abort_nodes+=("${node}(parent=${parent:-missing})")
+			printf 'VOID: SR-IOV WAN VF preflight failed on %s: device %s is nictype=sriov but host parent PF is missing or invalid (%s) (#18582)\n' \
+				"$node" "$dev" "${parent:-unset}" >&2
+			continue
+		fi
+
+		if [[ "$vf_id" == "-" && "$mac" == "-" ]]; then
+			failed=1
+			abort_nodes+=("${node}(parent=${parent},vf=unidentified)")
+			printf 'VOID: SR-IOV WAN VF preflight failed on %s: device %s (parent=%s) has neither volatile.%s.last_state.vf.id nor hwaddr in expanded config — cannot identify host VF (#18582)\n' \
+				"$node" "$dev" "$parent" "$dev" >&2
+			continue
+		fi
+
+		read -r host_mode remote fallback_host <<<"$(_deploy_sriov_resolve_host "$node")"
+		if [[ "$host_mode" == "local" ]]; then
+			host_label="local"
+		else
+			if [[ ! "$remote" =~ ^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$ ]]; then
+				failed=1
+				abort_nodes+=("${node}(remote=invalid)")
+				printf 'VOID: SR-IOV WAN VF preflight failed on %s: invalid Incus remote host (%s) (#18582)\n' \
+					"$node" "$remote" >&2
+				continue
+			fi
+			if [[ "$fallback_host" != "-" && ! "$fallback_host" =~ ^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$ ]]; then
+				fallback_host="-"
+			fi
+			host_label="$remote"
+		fi
+
+		if ! link_out=$(_deploy_sriov_read_host_link "$host_mode" "$remote" "$parent" "$fallback_host") || [[ -z "$link_out" ]]; then
+			failed=1
+			abort_nodes+=("${node}(parent=${parent},ip_link=unreadable)")
+			printf 'VOID: SR-IOV WAN VF preflight failed on %s: could not read `ip link show dev %s` on host %s (#18582)\n' \
+				"$node" "$parent" "$host_label" >&2
+			continue
+		fi
+
+		if ! vf_parsed=$(printf '%s\n' "$link_out" | deploy_parse_sriov_vf_vlan "$vf_id" "$mac" 2>&1); then
+			vf_err="${vf_parsed//$'\n'/; }"
+			failed=1
+			abort_nodes+=("${node}(parent=${parent},vf=${vf_id},mac=${mac},parse=failed)")
+			printf 'VOID: SR-IOV WAN VF preflight failed on %s (%s on host %s, vf_id=%s, mac=%s): %s (#18582)\n' \
+				"$node" "$parent" "$host_label" "$vf_id" "$mac" "$vf_err" >&2
+			continue
+		fi
+		read -r matched_vf matched_mac observed_vlan <<<"$vf_parsed"
+
+		if [[ "$observed_vlan" != "0" ]]; then
+			failed=1
+			abort_nodes+=("${node}(parent=${parent},vf=${matched_vf},vlan=${observed_vlan})")
+			printf 'VOID: SR-IOV WAN VF on %s (%s vf %s, mac=%s, host=%s) carries stale non-zero host port VLAN %s (config vlan=%s; want 0/clean trunk) — fix durably with `incus config device set %s %s vlan=0` + VM restart (emergency clear: `sudo ip link set %s vf %s vlan 0` + `incus config set %s volatile.%s.last_state.vf.vlan=0`) (#18582)\n' \
+				"$node" "$parent" "$matched_vf" "$matched_mac" "$host_label" "$observed_vlan" "$cfg_vlan" \
+				"$node" "$dev" "$parent" "$matched_vf" "$node" "$dev" >&2
+			continue
+		fi
+
+		if [[ "$cfg_vlan" != "0" ]]; then
+			_deploy_sriov_warn "SR-IOV WAN VF on ${node} (${parent} vf ${matched_vf}) is currently vlan 0, but device '${dev}' omits vlan=0 (config vlan=${cfg_vlan}); on Incus 7.0.1 a future restart can reintroduce a stale port VLAN — run \`incus config device set ${node} ${dev} vlan=0\` (#18582)."
+		fi
+		_deploy_sriov_info "SR-IOV WAN VF verified on ${node}: ${parent} vf ${matched_vf} (mac=${matched_mac}, host=${host_label}) has host port vlan 0 (clean trunk; config vlan=${cfg_vlan})."
+	done
+
+	if (( failed != 0 )); then
+		printf 'ABORT_CAUSE=sriov-vf-vlan: %s (#18582)\n' "${abort_nodes[*]}" >&2
+		return 1
+	fi
+	return 0
+}

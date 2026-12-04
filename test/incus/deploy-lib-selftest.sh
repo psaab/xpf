@@ -6422,6 +6422,592 @@ test_hugepages_wiring_cluster_setup_and_gates_18789() {
 	fi
 }
 
+# ── #18582: SR-IOV WAN trunk VF host port VLAN 0 preflight ───────────
+
+test_sriov_wan_vf_parser_cases_18582() {
+	local fails="" out rc
+	local ip_link_sample
+	ip_link_sample='4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DEFAULT group default qlen 1000
+    link/ether b8:ce:f6:aa:bb:cc brd ff:ff:ff:ff:ff:ff
+    vf 0     link/ether 10:66:6a:11:22:33 brd ff:ff:ff:ff:ff:ff, spoof checking off, link-state auto, trust on, query_rss off
+    vf 1     link/ether 10:66:6a:44:55:66 brd ff:ff:ff:ff:ff:ff, vlan 0, spoof checking off, link-state auto, trust on, query_rss off
+    vf 2     link/ether 10:66:6a:77:88:99 brd ff:ff:ff:ff:ff:ff, vlan 80, spoof checking off, link-state auto, trust on, query_rss off
+    vf 3     MAC 10:66:6a:aa:bb:cc, vlan 80 qos 0, spoof checking off, link-state auto, trust on
+    vf 4     link/ether 10:66:6a:dd:ee:ff brd ff:ff:ff:ff:ff:ff, vlan 0, vlan protocol 802.1Q, spoof checking off, link-state auto, trust on
+    vf 5     MAC 10:66:6a:12:34:56, vlan badval, spoof checking off, link-state auto
+    vf 6     link/ether 10:66:6a:66:66:66 brd ff:ff:ff:ff:ff:ff, vlan 80, qos 0, vlan protocol 802.1ad, spoof checking off, trust on
+    vf 7     link/ether 10:66:6a:77:77:77 brd ff:ff:ff:ff:ff:ff, vlan, spoof checking off, trust on
+    vf 8     link/ether 10:66:6a:88:88:88 brd ff:ff:ff:ff:ff:ff, vlan   
+    vf 9     link/ether 00:00:00:00:00:00 brd ff:ff:ff:ff:ff:ff, spoof checking off, trust on
+    vf 10    link/ether 10:66:6a:10:10:10 brd ff:ff:ff:ff:ff:ff, vlan 90, spoof checking off, trust on'
+
+	# (a) VF with no vlan tag -> vlan 0
+	out=$(printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 0 "10:66:6a:11:22:33" 2>&1) || fails+=" vf0-rc"
+	[[ "$out" == "0 10:66:6a:11:22:33 0" ]] || fails+=" vf0-out($out)"
+
+	# (b) VF with explicit vlan 0 -> vlan 0
+	out=$(printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 1 "-" 2>&1) || fails+=" vf1-rc"
+	[[ "$out" == "1 10:66:6a:44:55:66 0" ]] || fails+=" vf1-out($out)"
+
+	# Multi-digit VF index (vf 10 alongside vf 1) matches exact VF without prefix confusion
+	out=$(printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 10 "10:66:6A:10:10:10" 2>&1) || fails+=" vf10-rc"
+	[[ "$out" == "10 10:66:6a:10:10:10 90" ]] || fails+=" vf10-out($out)"
+
+	# (b2) VF with vlan 0 + vlan protocol 802.1Q -> vlan 0 (protocol token is not a port VLAN error)
+	out=$(printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 4 "-" 2>&1) || fails+=" vf4-rc"
+	[[ "$out" == "4 10:66:6a:dd:ee:ff 0" ]] || fails+=" vf4-out($out)"
+
+	# (c) VF with stale vlan 80 -> 80
+	out=$(printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 2 "-" 2>&1) || fails+=" vf2-rc"
+	[[ "$out" == "2 10:66:6a:77:88:99 80" ]] || fails+=" vf2-out($out)"
+
+	# (d) VF with vlan 80 qos 0 (older MAC format) + uppercase MAC selector -> 80
+	out=$(printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan "-" "10:66:6A:AA:BB:CC" 2>&1) || fails+=" vf3-mac-rc"
+	[[ "$out" == "3 10:66:6a:aa:bb:cc 80" ]] || fails+=" vf3-mac-out($out)"
+
+	# Comma-separated vlan 80, qos 0, vlan protocol 802.1ad -> 80
+	out=$(printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 6 "-" 2>&1) || fails+=" vf6-rc"
+	[[ "$out" == "6 10:66:6a:66:66:66 80" ]] || fails+=" vf6-out($out)"
+
+	# Fail-closed: unparseable / empty / trailing vlan tokens
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 5 "-" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" bad-vlan-accepted"
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 7 "-" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" empty-comma-vlan-accepted"
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 8 "-" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" trailing-ws-vlan-accepted"
+
+	# Fail-closed: all-zero MAC rejected as direct selector
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan "-" "00:00:00:00:00:00" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" zero-mac-selector-accepted"
+
+	# Fail-closed: selector conflicts (vf_id disagrees with MAC on another VF, absent MAC, or all-zero VF MAC)
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 0 "10:66:6a:77:88:99" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" conflict-other-vf-accepted"
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 0 "de:ad:be:ef:00:01" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" conflict-absent-mac-accepted"
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 9 "10:66:6a:11:22:33" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" conflict-zero-vf-mac-accepted"
+
+	# Fail-closed: missing VF id / empty output
+	rc=0; printf '%s\n' "$ip_link_sample" | deploy_parse_sriov_vf_vlan 99 "-" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" missing-vf-accepted"
+	rc=0; printf '' | deploy_parse_sriov_vf_vlan 0 "-" >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" empty-accepted"
+
+	# YAML parser: block scalar with explicit indent indicator (|2-), zero hwaddr fallback to volatile.wan-vf.hwaddr,
+	# and fail-closed on truncated YAML lacking top-level devices:.
+	local cfg_yaml trunc_yaml
+	cfg_yaml='architecture: x86_64
+config:
+  user.user-data: |2-
+    #cloud-config
+    devices:
+      wan-vf:
+        nictype: bridged
+  volatile.wan-vf.hwaddr: 10:66:6A:11:22:33
+  volatile.wan-vf.last_state.vf.id: "0"
+devices:
+  eth0:
+    network: incusbr0
+    type: nic
+  wan-vf:
+    hwaddr: 00:00:00:00:00:00
+    nictype: sriov
+    parent: mlx0
+    security.mac_filtering: "false"
+    type: nic
+    vlan: "0"'
+	out=$(printf '%s\n' "$cfg_yaml" | deploy_parse_incus_wan_vf_config wan-vf 2>&1) || fails+=" yaml-rc"
+	[[ "$out" == "1 1 mlx0 0 10:66:6a:11:22:33 0" ]] || fails+=" yaml-out($out)"
+
+	trunc_yaml='architecture: x86_64
+config:
+  limits.cpu: "6"'
+	rc=0; printf '%s\n' "$trunc_yaml" | deploy_parse_incus_wan_vf_config wan-vf >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" truncated-yaml-accepted"
+
+	rc=0; printf 'Error: not found\n' | deploy_parse_incus_wan_vf_config wan-vf >/dev/null 2>&1 || rc=$?
+	(( rc != 0 )) || fails+=" bad-yaml-accepted"
+
+	if [[ -z "$fails" ]]; then
+		ok "sriov-vf-vlan (#18582): ip link show & incus config YAML parsers cover untagged, vlan 0, vlan 80, vlan 80 qos 0, 802.1ad, vf 10, uppercase MAC, block indent |2-, zero-MAC fallback, truncated YAML, and all fail-closed conflicts"
+	else
+		bad "sriov-vf-vlan (#18582): parser cases failed:$fails"
+	fi
+}
+
+test_check_wan_vf_vlan_zero_end_to_end_18582() {
+	local d fails="" rc out err
+	d=$(mktemp -d)
+
+	_run_vf_case() {
+		local _vf_case="$1"; shift
+		(
+			set -euo pipefail
+			local log="$d/${_vf_case}.calls"
+			incus() {
+				printf 'incus %s\n' "$*" >>"$log"
+				if [[ "$1" == "remote" && "$2" == "get-default" ]]; then
+					case "$_vf_case" in
+					bare-default-udp) printf 'udp\n' ;;
+					*) printf 'local\n' ;;
+					esac
+					return 0
+				fi
+				if [[ "$1" == "remote" && "$2" == "list" ]]; then
+					cat <<'CSV'
+local (current),unix://,incus,file access,NO,YES,NO
+myunix,unix://,incus,file access,NO,NO,NO
+udp,https://172.16.100.103:8443,incus,tls,NO,NO,NO
+aliasfail,https://172.16.100.109:8443,incus,tls,NO,NO,NO
+CSV
+					return 0
+				fi
+				[[ "$1" == "config" && "$2" == "show" && "$3" == "--expanded" ]] || return 1
+				local inst="$4"
+				case "$_vf_case:$inst" in
+				clean-untagged:udp:fw0|clean-vlan0:udp:fw0|stale-vlan80:udp:fw0|stale-vlan80-qos0:udp:fw0|iplink-fail:udp:fw0|iplink-empty:udp:fw0|local-clean:xpf-fw0|local-explicit:local:xpf-fw0|bare-default-udp:xpf-udp-fw0|unix-remote:myunix:xpf-fw0|fallback-url-host:aliasfail:xpf-fw0|vf-mac-mismatch:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  volatile.wan-vf.hwaddr: 10:66:6a:11:22:33
+  volatile.wan-vf.last_state.vf.id: "0"
+devices:
+  wan-vf:
+    nictype: sriov
+    parent: mlx0
+    security.mac_filtering: "false"
+    type: nic
+    vlan: "0"
+YAML
+					;;
+				clean-no-cfg-vlan:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  volatile.wan-vf.hwaddr: 10:66:6a:11:22:33
+  volatile.wan-vf.last_state.vf.id: "0"
+devices:
+  wan-vf:
+    nictype: sriov
+    parent: mlx0
+    security.mac_filtering: "false"
+    type: nic
+YAML
+					;;
+				mac-only-stale:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  volatile.wan-vf.hwaddr: 10:66:6a:aa:bb:cc
+devices:
+  wan-vf:
+    nictype: sriov
+    parent: mlx0
+    type: nic
+    vlan: "0"
+YAML
+					;;
+				bridge-only:local-fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  limits.cpu: "4"
+devices:
+  eth0:
+    network: incusbr0
+    type: nic
+  wan-vf:
+    network: xpf-wan-br
+    type: nic
+YAML
+					;;
+				no-wan-vf:local-fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  limits.cpu: "4"
+devices:
+  eth0:
+    network: incusbr0
+    type: nic
+YAML
+					;;
+				config-fail:udp:fw0)
+					return 1
+					;;
+				config-truncated:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  limits.cpu: "6"
+YAML
+					;;
+				parent-missing:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  volatile.wan-vf.hwaddr: 10:66:6a:11:22:33
+  volatile.wan-vf.last_state.vf.id: "0"
+devices:
+  wan-vf:
+    nictype: sriov
+    type: nic
+    vlan: "0"
+YAML
+					;;
+				parent-leading-dash:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  volatile.wan-vf.hwaddr: 10:66:6a:11:22:33
+  volatile.wan-vf.last_state.vf.id: "0"
+devices:
+  wan-vf:
+    nictype: sriov
+    parent: -mlx0
+    type: nic
+    vlan: "0"
+YAML
+					;;
+				vf-unidentified:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  limits.cpu: "6"
+devices:
+  wan-vf:
+    nictype: sriov
+    parent: mlx0
+    type: nic
+    vlan: "0"
+YAML
+					;;
+				multi-asymmetric:udp:fw0)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  volatile.wan-vf.hwaddr: 10:66:6a:11:22:33
+  volatile.wan-vf.last_state.vf.id: "0"
+devices:
+  wan-vf:
+    nictype: sriov
+    parent: mlx0
+    type: nic
+    vlan: "0"
+YAML
+					;;
+				multi-asymmetric:udp:fw1)
+					cat <<'YAML'
+architecture: x86_64
+config:
+  volatile.wan-vf.hwaddr: 10:66:6a:77:88:99
+  volatile.wan-vf.last_state.vf.id: "1"
+devices:
+  wan-vf:
+    nictype: sriov
+    parent: mlx0
+    type: nic
+    vlan: "0"
+YAML
+					;;
+				*) return 1 ;;
+				esac
+			}
+			ssh() {
+				printf 'ssh %s\n' "$*" >>"$log"
+				case "$_vf_case" in
+				clean-untagged|clean-no-cfg-vlan|bare-default-udp)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     link/ether 10:66:6a:11:22:33 brd ff:ff:ff:ff:ff:ff, spoof checking off, link-state auto, trust on\n'
+					;;
+				fallback-url-host)
+					if [[ "$*" == *"-- aliasfail "* ]]; then
+						return 255
+					fi
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     link/ether 10:66:6a:11:22:33 brd ff:ff:ff:ff:ff:ff, spoof checking off, trust on\n'
+					;;
+				clean-vlan0)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     link/ether 10:66:6a:11:22:33 brd ff:ff:ff:ff:ff:ff, vlan 0, spoof checking off, link-state auto, trust on\n'
+					;;
+				stale-vlan80)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     link/ether 10:66:6a:11:22:33 brd ff:ff:ff:ff:ff:ff, vlan 80, spoof checking off, link-state auto, trust on\n'
+					;;
+				stale-vlan80-qos0)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     MAC 10:66:6a:11:22:33, vlan 80 qos 0, spoof checking off, link-state auto, trust on\n'
+					;;
+				vf-mac-mismatch)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     link/ether de:ad:be:ef:00:99 brd ff:ff:ff:ff:ff:ff, spoof checking off, trust on\n'
+					;;
+				mac-only-stale)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 2     link/ether 10:66:6a:aa:bb:cc brd ff:ff:ff:ff:ff:ff, vlan 80 qos 0, spoof checking off, link-state auto, trust on\n'
+					;;
+				multi-asymmetric)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     link/ether 10:66:6a:11:22:33 brd ff:ff:ff:ff:ff:ff, spoof checking off, trust on\n    vf 1     link/ether 10:66:6a:77:88:99 brd ff:ff:ff:ff:ff:ff, vlan 80, spoof checking off, trust on\n'
+					;;
+				iplink-fail)
+					return 1
+					;;
+				iplink-empty)
+					return 0
+					;;
+				*) return 99 ;;
+				esac
+			}
+			ip() {
+				printf 'ip %s\n' "$*" >>"$log"
+				case "$_vf_case" in
+				local-clean|local-explicit|unix-remote)
+					printf '4: mlx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    vf 0     link/ether 10:66:6a:11:22:33 brd ff:ff:ff:ff:ff:ff, spoof checking off, trust on\n'
+					;;
+				*) return 99 ;;
+				esac
+			}
+			unset SRIOV_WAN_PARENT SRIOV_PARENT
+			deploy_check_wan_vf_vlan_zero "$@"
+		) >"$d/${_vf_case}.out" 2>"$d/${_vf_case}.err"
+	}
+
+	# (a) VF with no vlan tag (clean vlan 0) -> PASS, ssh carries ConnectTimeout + --
+	rc=0; _run_vf_case clean-untagged udp:fw0 || rc=$?
+	if (( rc != 0 )) || ! grep -q '^ssh -n -o BatchMode=yes -o ConnectTimeout=10 -- udp ip link show dev mlx0$' "$d/clean-untagged.calls"; then
+		fails+=" a-untagged(rc=$rc)"
+	fi
+
+	# (b) VF with explicit vlan 0 -> PASS
+	rc=0; _run_vf_case clean-vlan0 udp:fw0 || rc=$?
+	(( rc == 0 )) || fails+=" b-vlan0(rc=$rc)"
+
+	# Clean VF whose device config omits vlan=0 -> PASS + warning
+	rc=0; _run_vf_case clean-no-cfg-vlan udp:fw0 || rc=$?
+	if (( rc != 0 )) || ! grep -q 'omits vlan=0' "$d/clean-no-cfg-vlan.err"; then
+		fails+=" clean-warn(rc=$rc)"
+	fi
+
+	# (c) VF with stale vlan 80 -> FAIL closed with ABORT_CAUSE=sriov-vf-vlan:
+	rc=0; _run_vf_case stale-vlan80 udp:fw0 || rc=$?
+	err=$(cat "$d/stale-vlan80.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"vlan=80"* || "$err" != *"(#18582)"* ]]; then
+		fails+=" c-vlan80(rc=$rc)"
+	fi
+
+	# (d) VF with vlan 80 qos 0 -> FAIL closed with ABORT_CAUSE=sriov-vf-vlan:
+	rc=0; _run_vf_case stale-vlan80-qos0 udp:fw0 || rc=$?
+	err=$(cat "$d/stale-vlan80-qos0.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"vlan=80"* || "$err" != *"(#18582)"* ]]; then
+		fails+=" d-vlan80-qos0(rc=$rc)"
+	fi
+
+	# VF-ID + mismatched/absent MAC -> FAIL closed (never silently passes on vf_id alone)
+	rc=0; _run_vf_case vf-mac-mismatch udp:fw0 || rc=$?
+	err=$(cat "$d/vf-mac-mismatch.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"parse=failed"* ]]; then
+		fails+=" vf-mac-mismatch(rc=$rc)"
+	fi
+
+	# MAC-only match (no volatile.wan-vf.last_state.vf.id) with stale vlan 80 -> FAIL closed
+	rc=0; _run_vf_case mac-only-stale udp:fw0 || rc=$?
+	err=$(cat "$d/mac-only-stale.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"vf=2,vlan=80"* ]]; then
+		fails+=" mac-only-stale(rc=$rc)"
+	fi
+
+	# (e) Non-SR-IOV / bridge-only VM and VM without wan-vf -> clean no-op PASS, no ssh/ip invoked
+	rc=0; _run_vf_case bridge-only local-fw0 || rc=$?
+	if (( rc != 0 )) || grep -qE '^(ssh|ip) ' "$d/bridge-only.calls"; then
+		fails+=" e-bridge-only(rc=$rc)"
+	fi
+	rc=0; _run_vf_case no-wan-vf local-fw0 || rc=$?
+	if (( rc != 0 )) || grep -qE '^(ssh|ip) ' "$d/no-wan-vf.calls"; then
+		fails+=" e-no-wan-vf(rc=$rc)"
+	fi
+
+	# Local host resolution: bare local default, explicit local:<vm>, and unix:// remote all use local `ip`, never `ssh`
+	rc=0; _run_vf_case local-clean xpf-fw0 || rc=$?
+	if (( rc != 0 )) || ! grep -q '^ip link show dev mlx0$' "$d/local-clean.calls" || grep -q '^ssh ' "$d/local-clean.calls"; then
+		fails+=" local-clean(rc=$rc)"
+	fi
+	rc=0; _run_vf_case local-explicit local:xpf-fw0 || rc=$?
+	if (( rc != 0 )) || ! grep -q '^ip link show dev mlx0$' "$d/local-explicit.calls" || grep -q '^ssh ' "$d/local-explicit.calls"; then
+		fails+=" local-explicit(rc=$rc)"
+	fi
+	rc=0; _run_vf_case unix-remote myunix:xpf-fw0 || rc=$?
+	if (( rc != 0 )) || ! grep -q '^ip link show dev mlx0$' "$d/unix-remote.calls" || grep -q '^ssh ' "$d/unix-remote.calls"; then
+		fails+=" unix-remote(rc=$rc)"
+	fi
+
+	# Bare <vm> when `incus remote get-default` is non-local (`udp`) uses SSH to `udp`
+	rc=0; _run_vf_case bare-default-udp xpf-udp-fw0 || rc=$?
+	if (( rc != 0 )) || ! grep -q '^ssh -n -o BatchMode=yes -o ConnectTimeout=10 -- udp ip link show dev mlx0$' "$d/bare-default-udp.calls" || grep -q '^ip ' "$d/bare-default-udp.calls"; then
+		fails+=" bare-default-udp(rc=$rc)"
+	fi
+
+	# Remote whose name is not an SSH alias falls back to hostname from `incus remote list` URL
+	rc=0; _run_vf_case fallback-url-host aliasfail:xpf-fw0 || rc=$?
+	if (( rc != 0 )) || ! grep -q '^ssh -n -o BatchMode=yes -o ConnectTimeout=10 -- 172\.16\.100\.109 ip link show dev mlx0$' "$d/fallback-url-host.calls"; then
+		fails+=" fallback-url-host(rc=$rc)"
+	fi
+
+	# (f) Fail-closed branches: ip link unreadable/empty, incus config unreadable/truncated, parent missing/dash, vf unidentified
+	rc=0; _run_vf_case iplink-fail udp:fw0 || rc=$?
+	err=$(cat "$d/iplink-fail.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"ip_link=unreadable"* ]]; then
+		fails+=" f-iplink-fail(rc=$rc)"
+	fi
+	rc=0; _run_vf_case iplink-empty udp:fw0 || rc=$?
+	err=$(cat "$d/iplink-empty.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"ip_link=unreadable"* ]]; then
+		fails+=" f-iplink-empty(rc=$rc)"
+	fi
+	rc=0; _run_vf_case config-fail udp:fw0 || rc=$?
+	err=$(cat "$d/config-fail.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"config=unreadable"* ]]; then
+		fails+=" f-config-fail(rc=$rc)"
+	fi
+	rc=0; _run_vf_case config-truncated udp:fw0 || rc=$?
+	err=$(cat "$d/config-truncated.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"config=unparseable"* ]]; then
+		fails+=" f-config-truncated(rc=$rc)"
+	fi
+	rc=0; _run_vf_case parent-missing udp:fw0 || rc=$?
+	err=$(cat "$d/parent-missing.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"parent=missing"* ]]; then
+		fails+=" f-parent-missing(rc=$rc)"
+	fi
+	rc=0; _run_vf_case parent-leading-dash udp:fw0 || rc=$?
+	err=$(cat "$d/parent-leading-dash.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"parent=-mlx0"* ]]; then
+		fails+=" f-parent-dash(rc=$rc)"
+	fi
+	rc=0; _run_vf_case vf-unidentified udp:fw0 || rc=$?
+	err=$(cat "$d/vf-unidentified.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$err" != *"vf=unidentified"* ]]; then
+		fails+=" f-vf-unidentified(rc=$rc)"
+	fi
+
+	# Multi-node asymmetric: fw0 clean, fw1 stale vlan 80 -> FAIL closed naming only fw1
+	rc=0; _run_vf_case multi-asymmetric udp:fw0 udp:fw1 || rc=$?
+	err=$(cat "$d/multi-asymmetric.err")
+	if (( rc == 0 )) || [[ "$err" != *"ABORT_CAUSE=sriov-vf-vlan: udp:fw1(parent=mlx0,vf=1,vlan=80) (#18582)"* ]]; then
+		fails+=" multi-asymmetric(rc=$rc)"
+	fi
+
+	unset -f _run_vf_case
+	if [[ -z "$fails" ]]; then
+		ok "sriov-vf-vlan (#18582): deploy_check_wan_vf_vlan_zero handles clean, vlan 0, vlan 80, vlan 80 qos 0, MAC mismatch, bridge-only, local:/default-remote/unix://, URL fallback, and all fail-closed branches"
+	else
+		bad "sriov-vf-vlan (#18582): end-to-end check failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
+test_sriov_wan_vf_wiring_and_gate_cell_18582() {
+	local d fails="" cs="$SCRIPT_DIR/cluster-setup.sh" tc="$SCRIPT_DIR/test-connectivity.sh"
+	local create_body cmd_deploy_body tc_body cell_src preflight_src out row rc
+	local wan_add_block preflight_line inv_line start_line cell_line end_line
+	d=$(mktemp -d)
+
+	# (g) cluster-setup.sh attaches vlan=0 on wan-vf in create_vm
+	create_body=$(awk '/^create_vm\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	wan_add_block=$(awk '/incus config device add.*wan-vf/{f=1} f{print; if ($0 !~ /\\$/) exit}' <<<"$create_body")
+	if [[ "$wan_add_block" != *"nictype=sriov"* || "$wan_add_block" != *"vlan=0"* || "$wan_add_block" != *"security.mac_filtering=false"* ]]; then
+		fails+=" create_vm-wan-vf-vlan0(${wan_add_block})"
+	fi
+	grep -Fq 'deploy_check_wan_vf_vlan_zero "$(r "$vm")"' <<<"$create_body" || fails+=" create_vm-post-check"
+
+	# cmd_deploy wires deploy_sriov_wan_vf_preflight before deploy_manifest_invalidate
+	cmd_deploy_body=$(awk '/^cmd_deploy\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	preflight_line=$(grep -n 'deploy_sriov_wan_vf_preflight "\$target"' <<<"$cmd_deploy_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	inv_line=$(grep -n 'deploy_manifest_invalidate' <<<"$cmd_deploy_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	[[ -n "$preflight_line" && -n "$inv_line" && preflight_line -lt inv_line ]] || fails+=" cmd_deploy-preflight-order"
+	grep -Fq 'check-sriov-vf)  cmd_check_sriov_vf "${2:-all}" ;;' "$cs" || fails+=" check-sriov-vf-cmd"
+
+	# test-connectivity.sh wires wan_vf_vlan_cell between F-158 START and END probes
+	tc_body=$(awk '/^test_cluster\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$tc")
+	start_line=$(grep -n 'xpf_assert_cluster_lock_idle "start"' <<<"$tc_body" | head -1 | cut -d: -f1)
+	cell_line=$(grep -n 'wan_vf_vlan_cell' <<<"$tc_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	end_line=$(grep -n 'xpf_assert_cluster_lock_idle "end"' <<<"$tc_body" | head -1 | cut -d: -f1)
+	[[ -n "$start_line" && -n "$cell_line" && -n "$end_line" && start_line -lt cell_line && cell_line -lt end_line ]] || fails+=" tc-cell-order"
+
+	# Behavioral test of real deploy_sriov_wan_vf_preflight from cluster-setup.sh
+	preflight_src=$(awk '/^deploy_sriov_wan_vf_preflight\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	rc=0
+	(
+		vm_name() { printf 'fw%s\n' "$1"; }; r() { printf 'udp:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_check_wan_vf_vlan_zero() { echo "CALLED $*" >"$d/pf.called"; return 1; }
+		eval "$preflight_src"
+		XPF_CHECK_SRIOV_WAN_VF=0 deploy_sriov_wan_vf_preflight all
+	) >/dev/null 2>&1 || rc=$?
+	(( rc == 0 )) && [[ ! -e "$d/pf.called" ]] || fails+=" preflight-disabled(rc=$rc)"
+
+	rc=0
+	(
+		vm_name() { printf 'fw%s\n' "$1"; }; r() { printf 'udp:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_check_wan_vf_vlan_zero() { printf '%s\n' "$*" >"$d/pf.ok"; return 0; }
+		eval "$preflight_src"
+		deploy_sriov_wan_vf_preflight all
+	) >/dev/null 2>&1 || rc=$?
+	(( rc == 0 )) && [[ "$(cat "$d/pf.ok" 2>/dev/null)" == "udp:fw0 udp:fw1" ]] || fails+=" preflight-pass(rc=$rc)"
+
+	rc=0
+	(
+		vm_name() { printf 'fw%s\n' "$1"; }; r() { printf 'udp:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_check_wan_vf_vlan_zero() { return 1; }
+		eval "$preflight_src"
+		deploy_sriov_wan_vf_preflight 0
+	) >"$d/pf-fail.out" 2>"$d/pf-fail.err" || rc=$?
+	(( rc != 0 )) && grep -q 'SR-IOV WAN VF host port VLAN preflight failed (#18582)' "$d/pf-fail.err" || fails+=" preflight-fail(rc=$rc)"
+
+	# Behavioral test of real wan_vf_vlan_cell + harness_adapt_smoke_cells VOID & FAIL precedence
+	cell_src=$(awk '/^wan_vf_vlan_cell\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$tc")
+	out=$(
+		FW0=udp:fw0 FW1=udp:fw1 PASS=0 FAIL=0 SKIP=0 VOID=0
+		pass() { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+		skip() { echo "  SKIP  $*"; SKIP=$((SKIP + 1)); }
+		void() { echo "  VOID  $*"; VOID=$((VOID + 1)); }
+		deploy_check_wan_vf_vlan_zero() { echo "ok"; return 0; }
+		eval "$cell_src"
+		XPF_CHECK_SRIOV_WAN_VF=1 wan_vf_vlan_cell
+		XPF_CHECK_SRIOV_WAN_VF=0 wan_vf_vlan_cell
+		printf 'COUNTS %s %s %s\n' "$PASS" "$SKIP" "$VOID"
+	)
+	[[ "$out" == *"COUNTS 1 1 0"* ]] || fails+=" cell-pass-skip($out)"
+
+	(
+		FW0=udp:fw0 FW1=udp:fw1 PASS=0 FAIL=0 SKIP=0 VOID=0
+		pass() { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+		void() { echo "  VOID  $*"; VOID=$((VOID + 1)); }
+		deploy_check_wan_vf_vlan_zero() {
+			printf 'VOID: SR-IOV WAN VF on udp:fw0 (mlx0 vf 0) carries stale non-zero host port VLAN 80 (#18582)\n' >&2
+			printf 'ABORT_CAUSE=sriov-vf-vlan: udp:fw0(parent=mlx0,vf=0,vlan=80) (#18582)\n' >&2
+			return 1
+		}
+		eval "$cell_src"
+		wan_vf_vlan_cell
+		printf '  Results: 3 passed, 0 failed, 0 skipped\n'
+	) >"$d/vf-void.log" 2>&1
+	row=$(bash -c 'source "$1"; harness_adapt_smoke_cells 2 "$2"' _ "$SCRIPT_DIR/harness-result.sh" "$d/vf-void.log" 2>/dev/null | tail -1)
+	if [[ "$row" != VOID$'\t'* || "$row" != *"ABORT_CAUSE=sriov-vf-vlan:"* || "$row" != *"(#18582)"* ]]; then
+		fails+=" smoke-cells-void($row)"
+	fi
+
+	sed 's/3 passed, 0 failed/2 passed, 1 failed/' "$d/vf-void.log" >"$d/vf-fail-and-void.log"
+	row=$(bash -c 'source "$1"; harness_adapt_smoke_cells 1 "$2"' _ "$SCRIPT_DIR/harness-result.sh" "$d/vf-fail-and-void.log" 2>/dev/null | tail -1)
+	if [[ "$row" != FAIL$'\t'* ]]; then
+		fails+=" smoke-cells-fail-precedence($row)"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "sriov-vf-vlan (#18582): cluster-setup.sh (vlan=0, preflight, check-sriov-vf), test-connectivity.sh cell, and smoke-cells VOID/FAIL-precedence wire cleanly"
+	else
+		bad "sriov-vf-vlan (#18582): wiring/gate cell check failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
 test_verify_pushed_sha_match
 test_verify_pushed_sha_mismatch_hardfails
 test_verify_pushed_sha_absent_hardfails
@@ -6578,6 +7164,9 @@ test_check_hugepage_backing_pass_and_fail_modes_18789
 test_provision_cluster_hugepages_rolling_18789
 test_hugepages_gate_cells_and_ledger_adapters_18789
 test_hugepages_wiring_cluster_setup_and_gates_18789
+test_sriov_wan_vf_parser_cases_18582
+test_check_wan_vf_vlan_zero_end_to_end_18582
+test_sriov_wan_vf_wiring_and_gate_cell_18582
 echo "----------------------------------------"
 echo "deploy-lib selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

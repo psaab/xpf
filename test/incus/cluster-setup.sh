@@ -21,6 +21,7 @@
 #   ./test/incus/cluster-setup.sh reset-config       # Canonical config reset on both nodes (stop both, push conf + clear DB, staggered start, verify parity)
 #   ./test/incus/cluster-setup.sh hugepages [0|1|all] # Persist + apply 2 MiB hugepages (/etc/sysctl.d/99-xpf-hugepages.conf) on VM(s)
 #   ./test/incus/cluster-setup.sh check-hugepages [0|1|all] # Verify 2 MiB hugepage backing, /proc/meminfo, and sysctl persistence on VM(s)
+#   ./test/incus/cluster-setup.sh check-sriov-vf [0|1|all]  # Verify SR-IOV WAN VF has host port vlan 0 (clean trunk, #18582)
 #   ./test/incus/cluster-setup.sh ssh 0|1            # Shell into VM
 #   ./test/incus/cluster-setup.sh status             # Show all VM status
 #   ./test/incus/cluster-setup.sh logs 0|1           # Show xpfd logs
@@ -461,15 +462,20 @@ create_vm() {
 	# trunk survives a VM reboot AND a host reboot / PF reset. (The 2026-07-01
 	# outage was a raw type:pci VF whose host-side VLAN/trust was set
 	# out-of-band once at create and lost on the next host boot; nictype:sriov
-	# makes incus own it — no systemd unit, no `ip link set vf` bolt-on.) No
-	# access vlan = trunk, so the guest tags its own VLAN subinterfaces
-	# (reth0.50/reth0.80); security.mac_filtering=false lets the guest set the
-	# RETH virtual MAC — the incus-native equivalent of `ip link set vf trust
-	# on`. incus allocates a free VF on the parent (VF_WAN_PCI is no longer
-	# needed for the VM path).
-	info "Adding WAN SR-IOV nic (parent=$SRIOV_PARENT) to $vm..."
+	# makes incus own it — no systemd unit, no `ip link set vf` bolt-on.)
+	# vlan=0 explicitly clears any stale host-side port VLAN on every VM start
+	# so the VF acts as a clean trunk and the guest tags its own VLAN
+	# subinterfaces (reth0.50/reth0.80): on Incus 7.0.1, omitting vlan= leaves
+	# whatever port VLAN a reassigned VF previously held and restores
+	# volatile.wan-vf.last_state.vf.vlan on stop (#18582; Incus 7.0.1 accepts
+	# vlan=0 via IsNetworkVLAN, and upstream Incus 7.6.0+ clears unset VLANs on
+	# start). security.mac_filtering=false lets the guest set the RETH virtual
+	# MAC — the incus-native equivalent of `ip link set vf trust on`. incus
+	# allocates a free VF on the parent (VF_WAN_PCI is no longer needed for the
+	# VM path).
+	info "Adding WAN SR-IOV nic (parent=$SRIOV_PARENT, vlan=0) to $vm..."
 	incus config device add "$(r "$vm")" wan-vf nic \
-		nictype=sriov parent="$SRIOV_PARENT" security.mac_filtering=false
+		nictype=sriov parent="$SRIOV_PARENT" vlan=0 security.mac_filtering=false
 
 	# LAN VF: incus-managed SR-IOV nic with the access VLAN set via incus
 	# (nictype:sriov vlan=), NOT raw type:pci + out-of-band `ip link set vf
@@ -498,6 +504,10 @@ create_vm() {
 	wait_for_agent "$vm"
 
 	provision_vm "$vm" "$idx"
+	if [[ "${XPF_CHECK_SRIOV_WAN_VF:-1}" != "0" ]]; then
+		deploy_check_wan_vf_vlan_zero "$(r "$vm")" \
+			|| die "SR-IOV WAN VF host port VLAN preflight failed after create/reboot on $vm (#18582)"
+	fi
 	info "VM $vm ready."
 }
 
@@ -793,6 +803,10 @@ cmd_deploy() {
 		deploy_deb_preflight "$preflight_deb" "${preflight_nodes[@]}" ||
 			die "deb deploy refused before any change (see above); the previous attestation manifest is untouched"
 	fi
+	# #18582: fail closed before manifest invalidation if any target node's
+	# SR-IOV WAN trunk VF carries a stale non-zero host port VLAN. Clean no-op
+	# on non-SR-IOV / bridge-only setups; bypass only via XPF_CHECK_SRIOV_WAN_VF=0.
+	deploy_sriov_wan_vf_preflight "$target"
 	deploy_manifest_invalidate "$PROJECT_ROOT" "$target" ||
 		die "cannot invalidate prior executable attestation manifest"
 	# #16290: from here the prior attestation is gone, so ANY abort before
@@ -898,6 +912,20 @@ cmd_deploy() {
 
 	deploy_rss_after "$target"
 	deploy_hugepages_after "$target"
+}
+
+# deploy_sriov_wan_vf_preflight <0|1|all> (#18582): fail closed if any target
+# node's SR-IOV WAN trunk VF carries a non-zero host port VLAN. Clean no-op on
+# non-SR-IOV / bridge-only setups. Set XPF_CHECK_SRIOV_WAN_VF=0 only to bypass.
+deploy_sriov_wan_vf_preflight() {
+	local target="$1" idx insts=()
+	[[ "${XPF_CHECK_SRIOV_WAN_VF:-1}" == "0" ]] && return 0
+	case "$target" in
+	all) for idx in 0 1; do insts+=("$(r "$(vm_name "$idx")")"); done ;;
+	*) insts+=("$(r "$(vm_name "$target")")") ;;
+	esac
+	deploy_check_wan_vf_vlan_zero "${insts[@]}" ||
+		die "SR-IOV WAN VF host port VLAN preflight failed (#18582); fix with 'incus config device set <vm> wan-vf vlan=0' + VM restart (or clear host VF VLAN) before deploying"
 }
 
 # deploy_hugepages_after <0|1|all> (#18789): when XPF_REQUIRE_HUGEPAGES=1,
@@ -1467,10 +1495,33 @@ cmd_check_hugepages() {
 		|| die "hugepage backing preflight failed (#18789)"
 }
 
+cmd_check_sriov_vf() {
+	local target="${1:-all}" idx vm rinst insts=()
+	case "$target" in
+		0|1|all) ;;
+		*) die "Usage: $0 check-sriov-vf [0|1|all]" ;;
+	esac
+	local idxs=()
+	case "$target" in
+		all) idxs=(0 1) ;;
+		*)   idxs=("$target") ;;
+	esac
+	for idx in "${idxs[@]}"; do
+		vm=$(vm_name "$idx")
+		rinst=$(r "$vm")
+		if ! incus info "$rinst" &>/dev/null 2>&1; then
+			die "Instance $vm does not exist. Run '$0 create' first."
+		fi
+		insts+=("$rinst")
+	done
+	deploy_check_wan_vf_vlan_zero "${insts[@]}" \
+		|| die "SR-IOV WAN VF host port VLAN preflight failed (#18582)"
+}
+
 # ── Main ─────────────────────────────────────────────────────────────
 
 usage() {
-	echo "Usage: $0 {init|create|destroy|deploy|reset-config|hugepages|check-hugepages|ssh|status|logs|journal|start|stop|restart} [args]"
+	echo "Usage: $0 {init|create|destroy|deploy|reset-config|hugepages|check-hugepages|check-sriov-vf|ssh|status|logs|journal|start|stop|restart} [args]"
 	echo ""
 	echo "Commands:"
 	echo "  init                 Create networks and profile"
@@ -1480,6 +1531,7 @@ usage() {
 	echo "  reset-config         Canonical config reset on both VMs (stop both, push conf + clear DB, staggered start, verify parity)"
 	echo "  hugepages [0|1|all]  Persist + apply 2 MiB hugepage pool (/etc/sysctl.d/99-xpf-hugepages.conf) on VM(s) (default: all)"
 	echo "  check-hugepages [0|1|all] Verify 2 MiB hugepage backing, /proc/meminfo, and sysctl persistence on VM(s) (default: all)"
+	echo "  check-sriov-vf [0|1|all]  Verify SR-IOV WAN VF has host port vlan 0 (clean trunk) on VM(s) (default: all)"
 	echo "  ssh 0|1              Shell into VM"
 	echo "  status               Show all VM/container/network status"
 	echo "  logs 0|1             Show recent xpfd logs for VM"
@@ -1494,8 +1546,8 @@ usage() {
 # creates/deletes networks+profiles; create/destroy launch/remove
 # instances; start/stop/restart flip the daemon and VRRP mastership).
 # deploy locks itself inside cmd_deploy (the build stays outside the
-# lock). Read-only verbs (ssh/status/logs/journal/check-hugepages) stay
-# lock-free — ssh is interactive and must never hold the cluster lock.
+# lock). Read-only verbs (ssh/status/logs/journal/check-hugepages/check-sriov-vf)
+# stay lock-free — ssh is interactive and must never hold the cluster lock.
 case "${1:-}" in
 	init)       require_cluster_cell init; cmd_init ;;
 	create)     require_cluster_cell create; cmd_create ;;
@@ -1504,6 +1556,7 @@ case "${1:-}" in
 	reset-config) require_cluster_cell reset-config; cmd_reset_config ;;
 	hugepages)    require_cluster_cell hugepages "${2:-all}"; cmd_hugepages "${2:-all}" ;;
 	check-hugepages) cmd_check_hugepages "${2:-all}" ;;
+	check-sriov-vf)  cmd_check_sriov_vf "${2:-all}" ;;
 	ssh)          cmd_ssh "${2:-}" ;;
 	status)     cmd_status ;;
 	logs)       cmd_logs "${2:-}" ;;

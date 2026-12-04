@@ -114,6 +114,31 @@ hugepage_backing_cell() {
 		void "${desc} (#18789): ${out//$'\n'/'; '}"
 	fi
 }
+
+# wan_vf_vlan_cell: #18582 read-only host-side SR-IOV WAN VF vlan 0 preflight
+# on both firewall nodes. Clean no-op on non-SR-IOV / bridge-only setups. Emits
+# VOID + ABORT_CAUSE=sriov-vf-vlan: when an SR-IOV WAN VF carries a stale
+# non-zero host port VLAN or its host PF state is unreadable. Guarded by
+# XPF_CHECK_SRIOV_WAN_VF (default 1; set 0 only to bypass deliberately).
+wan_vf_vlan_cell() {
+	local desc="cluster: SR-IOV WAN VF host port vlan 0 (clean trunk) on ${FW0} and ${FW1}"
+	local out abort_line
+	if [[ "${XPF_CHECK_SRIOV_WAN_VF:-1}" == "0" ]]; then
+		skip "${desc} (XPF_CHECK_SRIOV_WAN_VF=0)"
+		return 0
+	fi
+	if out=$(deploy_check_wan_vf_vlan_zero "$FW0" "$FW1" 2>&1); then
+		pass "${desc}"
+	else
+		abort_line=$(printf '%s\n' "$out" | grep -E '^ABORT_CAUSE=sriov-vf-vlan:' | tail -1 || true)
+		if [[ -n "$abort_line" ]]; then
+			printf '%s\n' "$abort_line"
+		else
+			printf 'ABORT_CAUSE=sriov-vf-vlan: SR-IOV WAN VF vlan 0 preflight failed on %s/%s (#18582)\n' "$FW0" "$FW1"
+		fi
+		void "${desc} (#18582): ${out//$'\n'/'; '}"
+	fi
+}
 # #11581 M3.1/M3.2 precedence contract (documentation only; no probe behavior change).
 #
 # Ordinary capture VOID means a specific cell's evidence is blind: missing,
@@ -554,6 +579,9 @@ test_cluster() {
 
 	# #18789: read-only 2 MiB hugepage backing + sysctl persistence preflight.
 	hugepage_backing_cell
+
+	# #18582: read-only host-side SR-IOV WAN VF vlan 0 preflight (no-op on bridge-only VMs).
+	wan_vf_vlan_cell
 
 	# Heartbeat/fabric peer addresses come from the cluster conf:
 	# each `groups { nodeN { ... } }` block's peer-address is the

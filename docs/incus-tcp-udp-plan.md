@@ -193,7 +193,7 @@ root: 20GB, pool default (dir, /var/lib/incus/storage-pools/default)
 eth0: nic network=incusbr0  name=enp5s0     → guest fxp0 (DHCP, 10.136.126.113 fw0 / .134 fw1 observed)
 eth1: nic network=bpu-hb0   name=enp6s0     → guest em0  (10.99.12.1/30 fw0, .2 fw1)
 eth2: nic network=bpu-fab0  name=enp7s0     → guest fab0/fab1 (10.99.13.1/30, .2)
-wan-vf: nic nictype=sriov parent=mlx0 security.mac_filtering=false   → guest ge-0/0/2 (fw0) / ge-7/0/2 (fw1); trunk, guest tags VLAN 50/80
+wan-vf: nic nictype=sriov parent=mlx0 vlan="0" security.mac_filtering=false   → guest ge-0/0/2 (fw0) / ge-7/0/2 (fw1); trunk, guest tags VLAN 50/80 (vlan="0" added in #18582 so Incus 7.0.1 clears stale host port VLAN on every start; pre-#18582 loss snapshot omitted vlan)
 lan-vf: nic nictype=sriov parent=mlx1 vlan="3667"                     → guest ge-0/0/1 / ge-7/0/1; access VLAN
 image: Debian trixie amd64 20260318_05:24 (disk-kvm.img)               # see §1.6 drift note
 ```
@@ -795,8 +795,8 @@ disagree, this section wins and §3 is the bug.
 
 | # | Consumer | Incus device | PF (PCI) | VLAN mode | Guest device | Driver / queues | AF_XDP? |
 |---|---|---|---|---|---|---|---|
-| W0 | `xpf-<stack>-fw0` WAN | `wan-vf` | `mlx0` (`0000:02:00.0`) | trunk, guest tags 50/80; `security.mac_filtering=false` | `ge-0/0/2` → reth0.50/.80 | `mlx5_core` / 11 | yes — dataplane |
-| W1 | `xpf-<stack>-fw1` WAN | `wan-vf` | `mlx0` | trunk, as above | `ge-7/0/2` → reth0.50/.80 | `mlx5_core` / 11 | yes |
+| W0 | `xpf-<stack>-fw0` WAN | `wan-vf` | `mlx0` (`0000:02:00.0`) | trunk (`vlan=0` clears stale host port VLAN, #18582), guest tags 50/80; `security.mac_filtering=false` | `ge-0/0/2` → reth0.50/.80 | `mlx5_core` / 11 | yes — dataplane |
+| W1 | `xpf-<stack>-fw1` WAN | `wan-vf` | `mlx0` | trunk (`vlan=0`), as above | `ge-7/0/2` → reth0.50/.80 | `mlx5_core` / 11 | yes |
 | L0 | `xpf-<stack>-fw0` LAN | `lan-vf` | `mlx1` (`0000:02:00.1`) | access `vlan=T-LAN` (Q4), enforced by Incus | `ge-0/0/1` → reth1 | `mlx5_core` / 11 | yes — dataplane |
 | L1 | `xpf-<stack>-fw1` LAN | `lan-vf` | `mlx1` | access `vlan=T-LAN` | `ge-7/0/1` → reth1 | `mlx5_core` / 11 | yes |
 | G | `cluster-<stack>-host` (generator) | `eth0` | `mlx1` | access `vlan=T-LAN` (same as L0/L1) | `eth0` | `mlx5_core` / 11 | no — kernel iperf3 |
@@ -873,7 +873,8 @@ heartbeat traffic.
 #### 2.8.4 VF configuration rules (apply at create; verified at V0)
 
 - **Trunk vs access is per-VF and Incus-enforced.** WAN VFs (W0/W1):
-  no `vlan=` (trunk), guest tags reth0.50/.80,
+  explicit `vlan=0` (trunk — clears any stale host-side port VLAN on every
+  VM start while letting the guest tag `reth0.50`/`.80`, `#18582`),
   `security.mac_filtering=false` so the guest can source the RETH
   virtual MAC. LAN/generator VFs (L0/L1/G): `vlan=T-LAN` access,
   enforced by Incus on every VM/container start. Target VF (T):
@@ -882,13 +883,20 @@ heartbeat traffic.
   `ip link set … vf …` on the host PF: that host-PF state is cleared
   on host reboot/PF reset and caused the 2026-07-01 LAN de-isolation
   outage; `nictype=sriov` re-applies it durably (machinery comment in
-  `cluster-setup.sh`, WAN/LAN device creation). **Exception, WAN trunk
-  VFs:** a `wan-vf` device sets no `vlan`, so incus re-applies nothing and
-  restores the VF's previous VLAN on stop. A reassigned VF can keep a
-  stale port VLAN on incus 7.0.1 (udp fw0, 2026-10-31 UTC, VLAN 80;
-  incus 7.6.0 and later clear it on start). Until #18582 makes this
-  durable, the out-of-band clear in `docs/regression-test-matrix.md`'s
-  SR-IOV row is the sanctioned emergency repair.
+  `cluster-setup.sh`, WAN/LAN device creation). **Why `vlan=0` is explicit
+  on WAN trunk VFs (#18582):** pre-#18582 `wan-vf` devices omitted `vlan=`,
+  so on Incus 7.0.1 (the tcp and udp hosts; fixed upstream in Incus 7.6.0
+  commit `473c98eb2cc9`) Incus re-applied nothing on start and restored
+  `volatile.wan-vf.last_state.vf.vlan` on stop — causing a reassigned VF to
+  keep a stale port VLAN across restarts (udp fw0, 2026-10-31 UTC, VLAN 80).
+  Incus 7.0.1 accepts `vlan=0` via `IsNetworkVLAN`, so `cluster-setup.sh`
+  attaches `wan-vf` with `vlan=0`, and `deploy_check_wan_vf_vlan_zero`
+  (`cluster-setup.sh check-sriov-vf`, deploy preflight, and
+  `test-connectivity.sh`) fails closed with `ABORT_CAUSE=sriov-vf-vlan:` if
+  any SR-IOV WAN VF carries a non-zero host port VLAN. Existing pre-#18582
+  instances can be migrated durably with
+  `incus config device set <rinst> wan-vf vlan=0` + VM restart (or cleared
+  temporarily per `docs/regression-test-matrix.md`'s SR-IOV row).
 - **Fabric VLAN is PF-private — terminology and the real condition.**
   FAB-VLAN is a VF access VLAN local to the `ix0` VEB (`hwmode VEB`,
   `local_forwarding: enabled`, §1.4.1): F0↔F1 frames are switched
@@ -1354,8 +1362,8 @@ make CLUSTER_ENV=test/incus/tcp-userspace-cluster.env cluster-create   # fw0/fw1
 incus list tcp:                                          # expect fw0, fw1, cluster-tcp-host
 make CLUSTER_ENV=test/incus/tcp-userspace-cluster.env cluster-status
 # VF allocation audit (§2.8.2/§2.8.4 — record in the run record; VF PCI addrs are allocated, not pinned):
-incus config show tcp:xpf-tcp-fw0 --expanded | grep -A4 -E 'wan-vf|lan-vf|eth2'   # wan parent=mlx0 trunk / lan parent=mlx1 vlan=<T-LAN> / eth2 sriov parent=ix0 vlan=3990 mtu=9000 name=enp7s0
-incus config show tcp:xpf-tcp-fw1 --expanded | grep -A4 -E 'wan-vf|lan-vf|eth2'   # fw1 likewise (fabric VF on the SAME ix0 PF + VLAN as fw0)
+incus config show tcp:xpf-tcp-fw0 --expanded | grep -A5 -E 'wan-vf|lan-vf|eth2'   # wan parent=mlx0 vlan=0 (trunk) / lan parent=mlx1 vlan=<T-LAN> / eth2 sriov parent=ix0 vlan=3990 mtu=9000 name=enp7s0
+incus config show tcp:xpf-tcp-fw1 --expanded | grep -A5 -E 'wan-vf|lan-vf|eth2'   # fw1 likewise (fabric VF on the SAME ix0 PF + VLAN as fw0)
 incus network list tcp: | grep -E 'bpu-tcp'              # expect bpu-tcp-hb0 ONLY — a bpu-tcp-fab0 bridge means §4 item 6 did not engage; abort
 ssh tcp 'ip link show mlx0 | grep -E "vf [0-9]" | grep -v "00:00:00:00:00:00" ; ip link show mlx1 | grep -E "vf [0-9]" ; ip link show ix0 | grep -E "vf [0-9]"'
 #   expect: exactly the allocated VFs detached from host networking (netdev gone host-side);
