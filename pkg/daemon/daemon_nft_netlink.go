@@ -205,8 +205,10 @@ func toNftLo0Spec(cfg *config.Config, filterV4, filterV6 string) xnft.Lo0FilterS
 	var spec xnft.Lo0FilterSpec
 	spec.NoIPv6RejectZeroHopLimit = cfg.System.InternetOptions != nil && cfg.System.InternetOptions.NoIPv6RejectZeroHopLimit
 	pl := cfg.PolicyOptions.PrefixLists
+	hasV4, hasV6 := false, false
 	if filterV4 != "" {
 		if f, ok := cfg.Firewall.FiltersInet[filterV4]; ok {
+			hasV4 = true
 			for _, term := range f.Terms {
 				spec.V4Terms = append(spec.V4Terms, toNftLo0Term(term, pl))
 			}
@@ -216,11 +218,20 @@ func toNftLo0Spec(cfg *config.Config, filterV4, filterV6 string) xnft.Lo0FilterS
 	}
 	if filterV6 != "" {
 		if f, ok := cfg.Firewall.FiltersInet6[filterV6]; ok {
+			hasV6 = true
 			for _, term := range f.Terms {
 				spec.V6Terms = append(spec.V6Terms, toNftLo0Term(term, pl))
 			}
 			spec.ImplicitDiscardV6 = !config.FirewallFilterHasCatchAll(f)
 		}
+	}
+	if hasV4 || hasV6 {
+		// #18729: ordered internal-traffic exemption ahead of operator terms
+		// so explicit `then discard` terms never drop loopback IPC or cluster
+		// control/fabric links (VRF-aware).
+		spec.InternalExemptNetdevs = config.Lo0ImplicitDiscardExemptNetdevs(cfg)
+		spec.InternalRequiredNetdevs = config.Lo0ImplicitDiscardRequiredNetdevs(cfg)
+		spec.InternalVRFMasters = config.Lo0ImplicitDiscardVRFMasters(cfg)
 	}
 	if spec.ImplicitDiscardV4 || spec.ImplicitDiscardV6 {
 		spec.ImplicitDiscardExemptNetdevs = config.Lo0ImplicitDiscardExemptNetdevs(cfg)

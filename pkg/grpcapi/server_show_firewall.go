@@ -137,6 +137,7 @@ func (s *Server) showFirewall(cfg *config.Config, buf *strings.Builder) {
 		for _, name := range firewallshow.SortedFilterNames(filters) {
 			filter := filters[name]
 			fmt.Fprintf(buf, "Filter: %s (family %s)\n", name, family)
+			firewallshow.WriteLo0InternalExemption(buf, cfg, family, name)
 
 			// Get filter config for counter lookup
 			var ruleStart uint32
@@ -659,6 +660,7 @@ func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config,
 				}
 			}
 			fmt.Fprintf(buf, "Filter: %s (family %s)\n", filterName, family)
+			firewallshow.WriteLo0InternalExemption(buf, cfg, family, filterName)
 			ruleOffset := ruleStart
 			// #16460: per-instance ordinal among non-nil instances.
 			termOrdinal := uint32(0)

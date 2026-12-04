@@ -87,6 +87,11 @@ type nlPlan struct {
 	// input chain and enforce no operator policy, so operatorRules excludes them
 	// (#18746).
 	zeroHopRules int
+	// internalExemptRules counts the #18729 built-in lo0 internal-traffic
+	// exemption accepts (iif lo, control link, fabric) ahead of operator terms.
+	// They admit internal traffic and enforce no operator policy, so
+	// operatorRules excludes them alongside zeroHopRules (#6529/#18746).
+	internalExemptRules int
 	// counters records every declared counter-object name (in order) for the
 	// counter-declaration parity check.
 	counters []string
@@ -429,11 +434,11 @@ func EmitZeroHopLimitLocalDrop(p *nlPlan, admit bool) {
 }
 
 // operatorRules is the number of planned rules that carry operator policy:
-// every rule except the #16841 zero-hop rules (#18746). InstallLo0 reports it,
-// so a match-nothing render reads 0 and the daemon's empty-shell guard can
-// fire.
+// every rule except the #16841 zero-hop rules (#18746) and the #18729 built-in
+// lo0 internal-traffic exemption accepts. InstallLo0 reports it, so a
+// match-nothing render reads 0 and the daemon's empty-shell guard can fire.
 func (p *nlPlan) operatorRules() int {
-	return len(p.rules) - p.zeroHopRules
+	return len(p.rules) - p.zeroHopRules - p.internalExemptRules
 }
 
 // iifnameExcept appends `iifname != "<n>"` / `iifname != { .. }` — the

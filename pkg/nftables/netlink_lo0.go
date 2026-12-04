@@ -92,6 +92,14 @@ func buildLo0FilterNetlink(p *nlPlan, spec Lo0FilterSpec) {
 		p.counterObj(Lo0ImplicitDiscardCounterName("inet6"))
 	}
 
+	// #18729: ordered internal-traffic exemption (iif lo, cluster control link,
+	// fabric — VRF-aware for slaves and #16861 NDISC) right after the #16841
+	// zero-hop-limit drop and strictly BEFORE the first operator term.
+	buildLo0InternalExemptNetlink(p, spec)
+	if p.err != nil {
+		return
+	}
+
 	for _, t := range spec.V4Terms {
 		buildLo0TermNetlink(p, t, famV4)
 	}
@@ -113,6 +121,71 @@ func buildLo0FilterNetlink(p *nlPlan, spec Lo0FilterSpec) {
 		buildLo0VRFLocalAcceptV6(p, spec.ImplicitDiscardVRFMasters)
 		buildLo0ImplicitDiscardNetlink(p, famV6, "inet6", spec.ImplicitDiscardExemptNetdevs)
 		buildLo0VRFLocalMarkOutputV6(p, spec.ImplicitDiscardVRFMasters)
+	}
+}
+
+// lo0ClusterExemptNetdevs returns the non-loopback (cluster control/fabric)
+// entries of exempt in deterministic order. Loopback ("lo") is never enslaved
+// to a VRF, so only non-"lo" entries need the VRF-slave `meta sdifname` leg.
+func lo0ClusterExemptNetdevs(exempt []string) []string {
+	var out []string
+	for _, n := range exempt {
+		if n != "lo" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// buildLo0InternalExemptNetlink queues the #18729 ordered internal-traffic
+// exemption ahead of all operator lo0 terms (mirroring lo0InternalExemptRules
+// in pkg/daemon/daemon_nft.go):
+//
+//  1. `iifname { lo, <control>, <fabric> } accept` — admits local loopback
+//     IPC (gRPC/REST/FRR), non-VRF cluster links, and #16861 IPv6 NDISC on
+//     VRF-enslaved cluster links (which arrive with the slave as iifname and
+//     sdif 0).
+//  2. When cluster links exist: `iifname {VRF masters} meta sdifname {
+//     <control>, <fabric> } accept` (or `meta sdifname { ... } accept` if no
+//     VRF masters are specified) — admits IPv4/IPv6 traffic arriving on
+//     VRF-enslaved control/fabric links while leaving co-slaved fxp0 subject
+//     to all operator lo0 terms.
+//
+// Fails the plan closed if the exemption fails
+// config.ValidateLo0ImplicitDiscardExempt. Excluded from p.operatorRules() so
+// an accept-only exemption never masks a match-nothing zero-rule render (#6529).
+func buildLo0InternalExemptNetlink(p *nlPlan, spec Lo0FilterSpec) {
+	if len(spec.InternalExemptNetdevs) == 0 && len(spec.InternalRequiredNetdevs) == 0 {
+		return
+	}
+	if err := config.ValidateLo0ImplicitDiscardExempt(spec.InternalExemptNetdevs, spec.InternalRequiredNetdevs); err != nil {
+		p.fail(err)
+		return
+	}
+	if len(spec.InternalExemptNetdevs) == 0 {
+		p.fail(fmt.Errorf("lo0 internal exemption: empty iifname exemption list"))
+		return
+	}
+	before := len(p.rules)
+	a := p.rule()
+	a.iifname(spec.InternalExemptNetdevs)
+	a.emit(verdictAccept()...)
+	if len(p.rules) > before {
+		p.internalExemptRules++
+	}
+	clusterDevs := lo0ClusterExemptNetdevs(spec.InternalExemptNetdevs)
+	if len(clusterDevs) == 0 {
+		return
+	}
+	before = len(p.rules)
+	b := p.rule()
+	if len(spec.InternalVRFMasters) > 0 {
+		b.iifname(spec.InternalVRFMasters)
+	}
+	b.sdifname(clusterDevs)
+	b.emit(verdictAccept()...)
+	if len(p.rules) > before {
+		p.internalExemptRules++
 	}
 }
 

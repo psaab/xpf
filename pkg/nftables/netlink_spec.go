@@ -254,6 +254,24 @@ type Lo0FilterSpec struct {
 	// reserved mark bit (Lo0VRFLocalMarkBit) matched ahead of the IPv6 drop
 	// (#18786).
 	ImplicitDiscardVRFMasters []string
+	// InternalExemptNetdevs (#18729) are the kernel netdevs whose host-bound
+	// traffic is accepted immediately after the #16841 zero-hop-limit drop and
+	// strictly BEFORE the first authored lo0 filter term so explicit `then
+	// discard` terms cannot drop loopback IPC (gRPC/REST/FRR), cluster
+	// control-link traffic, or fabric traffic (config.Lo0ImplicitDiscardExemptNetdevs;
+	// never fxp0 or data ports).
+	InternalExemptNetdevs []string
+	// InternalRequiredNetdevs (#18729) are the independent role-resolved
+	// netdevs (config.Lo0ImplicitDiscardRequiredNetdevs) that
+	// InternalExemptNetdevs must contain; a missing role or empty name fails
+	// the plan closed.
+	InternalRequiredNetdevs []string
+	// InternalVRFMasters (#18729) are the VRF master devices
+	// (config.Lo0ImplicitDiscardVRFMasters) paired with non-"lo"
+	// InternalExemptNetdevs (`iifname {masters} meta sdifname {cluster links}
+	// accept`) so VRF-enslaved control and fabric links match ahead of
+	// operator terms while co-slaved fxp0 stays subject to them.
+	InternalVRFMasters []string
 }
 
 // HostInputFencePair binds one VRF master to one enslaved tunnel slave.

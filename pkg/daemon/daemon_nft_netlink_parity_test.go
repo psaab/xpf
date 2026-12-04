@@ -457,6 +457,35 @@ func runNftNetlinkParityInner(t *testing.T) {
 		parityCheck(t, xnft.Lo0TableName, oracle, func() error { _, err := inst.InstallLo0(spec); return err })
 	})
 
+	// #18729: explicit lo0 `term deny-all { then discard; }` internal-traffic
+	// exemption parity ahead of operator terms — standalone (`iifname "lo"`),
+	// cluster (`iifname { lo, em0, fab0, ge-0-0-0 }` + VRF-slave
+	// `iifname "vrf-mgmt" meta sdifname { em0, fab0, ge-0-0-0 }`), and
+	// multi-VRF cluster (`iifname { vrf-blue, vrf-mgmt } meta sdifname ...`).
+	t.Run("lo0_internal_exempt_explicit_deny_18729", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			cluster  bool
+			extraVRF bool
+		}{
+			{"standalone", false, false},
+			{"cluster-vrf-mgmt", true, false},
+			{"cluster-multi-vrf", true, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := lo0ExplicitDenyCfg18729(tc.cluster)
+				if tc.extraVRF {
+					cfg.RoutingInstances = []*config.RoutingInstanceConfig{
+						{Name: "blue", InstanceType: "vrf"},
+					}
+				}
+				oracle := buildLo0FilterPayload(cfg, "protect-re", "protect-re6")
+				spec := toNftLo0Spec(cfg, "protect-re", "protect-re6")
+				parityCheck(t, xnft.Lo0TableName, oracle, func() error { _, err := inst.InstallLo0(spec); return err })
+			})
+		}
+	})
+
 	// #18747: cross-family nfproto guard parity. Covers bare discard,
 	// protocol+port accept with no L3 address, flex-match, and explicit
 	// ip/ip6 predicates (proving zero duplicate meta nfproto on either side)

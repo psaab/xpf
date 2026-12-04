@@ -39,7 +39,7 @@ needs the kernel `nf_tables` MODULE but no `nft` BINARY:
   addresses.
 - `InstallGapFence(GapFenceSpec)` — the #5789 additive coverage-gap fence,
   with per-zone WG accepts limited to uncovered addresses.
-- `InstallLo0(Lo0FilterSpec)` — the lo0 loopback input filter (#3445/#3392). It returns the number of operator rules it installed, not counting the #16841 zero-hop rule (#18746). A match-nothing filter therefore reads 0, and the daemon's empty-shell guard refuses it.
+- `InstallLo0(Lo0FilterSpec)` — the lo0 loopback input filter (#3445/#3392). Ahead of the first operator term (immediately after the #16841 zero-hop DROP), it renders the #18729 ordered internal-traffic exemption (`iifname { lo, <control>, <fabric> } accept` and, for VRF-enslaved cluster links, `iifname {VRF masters} meta sdifname { <control>, <fabric> } accept`), never exempting `fxp0` or data ports. When an IPv6 implicit final discard is installed with VRF masters, it also installs the #18786 `output` chain (`meta mark set meta mark | Lo0VRFLocalMarkBit`) paired with the input mark-match accept ahead of the IPv6 implicit drop. It returns the number of operator rules it installed, excluding the #16841 zero-hop rule (#18746) and the #18729 built-in internal-traffic exemption accepts; a match-nothing filter therefore reads 0, and the daemon's empty-shell guard refuses it.
 - `DeleteTable(name)` — idempotent teardown (fail-closed on a real error).
 
 **Other `Installer` operations:**

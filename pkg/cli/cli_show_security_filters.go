@@ -65,6 +65,11 @@ func (c *CLI) showFirewallFilters() error {
 		for _, name := range names {
 			f := filters[name]
 			fmt.Printf("Filter: %s (family %s)\n", name, family)
+			var exemptBuf strings.Builder
+			firewallshow.WriteLo0InternalExemption(&exemptBuf, cfg, family, name)
+			if exemptBuf.Len() > 0 {
+				fmt.Print(exemptBuf.String())
+			}
 
 			// Get filter config for counter lookup
 			var ruleStart uint32
@@ -313,6 +318,11 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 	// #16451: same stale-counter warning as the all-filters raw view.
 	c.printFirewallRawCounterWarning()
 	fmt.Printf("Filter: %s (family %s)\n", name, family)
+	var exemptBuf strings.Builder
+	firewallshow.WriteLo0InternalExemption(&exemptBuf, cfg, family, name)
+	if exemptBuf.Len() > 0 {
+		fmt.Print(exemptBuf.String())
+	}
 	ruleOffset := ruleStart
 	// #16460: per-instance ordinal among non-nil instances (see the
 	// all-filters view).

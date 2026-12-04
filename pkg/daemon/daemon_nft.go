@@ -705,16 +705,32 @@ func buildLo0FilterPayload(cfg *config.Config, filterV4, filterV6 string) string
 		}
 		ruleLines = append(ruleLines, "    "+lo0ImplicitDiscardRule(family, cfgFamily, exempt))
 	}
+	hasV4, hasV6 := false, false
 	if filterV4 != "" {
 		if f, ok := cfg.Firewall.FiltersInet[filterV4]; ok {
+			hasV4 = true
 			emit(f, "ip")
 			emitImplicit(f, "ip", "inet")
 		}
 	}
 	if filterV6 != "" {
 		if f, ok := cfg.Firewall.FiltersInet6[filterV6]; ok {
+			hasV6 = true
 			emit(f, "ip6")
 			emitImplicit(f, "ip6", "inet6")
+		}
+	}
+	// #18729: ordered internal-traffic exemption ahead of all operator lo0
+	// filter terms (right after the #16841 zero-hop-limit drop), matching
+	// buildLo0InternalExemptNetlink.
+	var internalExemptLines []string
+	if hasV4 || hasV6 {
+		if exemptErr != nil {
+			internalExemptLines = append(internalExemptLines, "    "+nftRefuseLo0ImplicitExempt)
+		} else {
+			for _, r := range lo0InternalExemptRules(exempt, config.Lo0ImplicitDiscardVRFMasters(cfg)) {
+				internalExemptLines = append(internalExemptLines, "    "+r)
+			}
 		}
 	}
 	counters = append(counters, implicitCounters...)
@@ -739,6 +755,7 @@ func buildLo0FilterPayload(cfg *config.Config, filterV4, filterV6 string) string
 			rules = append(rules, drop)
 		}
 	}
+	rules = append(rules, internalExemptLines...)
 	rules = append(rules, ruleLines...)
 	rules = append(rules, "  }")
 	if len(outputRuleLines) > 0 {
@@ -784,6 +801,36 @@ const nftRefuseLo0ImplicitExempt = `comment "lo0 implicit-discard exemption inva
 func lo0VRFLocalAcceptRule(masters []string) string {
 	return "meta nfproto ipv4 iifname " + nftIifnameSet(masters) +
 		" meta sdifname " + nftIifnameSet(masters) + " accept"
+}
+
+// lo0InternalExemptRules renders the #18729 ordered internal-traffic exemption
+// placed strictly ahead of all operator lo0 filter terms (right after the
+// #16841 zero-hop-limit drop), mirroring buildLo0InternalExemptNetlink:
+//
+//  1. `iifname { lo, <control>, <fabric> } accept` (loopback IPC, non-VRF
+//     cluster links, and #16861 IPv6 NDISC on VRF-enslaved cluster links).
+//  2. When cluster control/fabric links exist: `iifname {VRF masters} meta
+//     sdifname { <control>, <fabric> } accept` (VRF-enslaved cluster links;
+//     fxp0 is excluded and stays subject to all operator lo0 terms).
+func lo0InternalExemptRules(exempt, vrfMasters []string) []string {
+	if len(exempt) == 0 {
+		return nil
+	}
+	out := []string{"iifname " + nftIifnameSet(exempt) + " accept"}
+	var clusterDevs []string
+	for _, n := range exempt {
+		if n != "lo" {
+			clusterDevs = append(clusterDevs, n)
+		}
+	}
+	if len(clusterDevs) > 0 {
+		if len(vrfMasters) > 0 {
+			out = append(out, "iifname "+nftIifnameSet(vrfMasters)+" meta sdifname "+nftIifnameSet(clusterDevs)+" accept")
+		} else {
+			out = append(out, "meta sdifname "+nftIifnameSet(clusterDevs)+" accept")
+		}
+	}
+	return out
 }
 
 // lo0VRFLocalAcceptV6Rule renders the input-hook accept ahead of the IPv6

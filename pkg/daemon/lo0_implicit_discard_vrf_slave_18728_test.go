@@ -703,3 +703,255 @@ func TestLo0CrossFamilyIsolationDialHelper18747(t *testing.T) {
 	}
 	_ = c.Close()
 }
+
+// #18729: real-kernel proof that an EXPLICIT `term deny-all { then discard; }`
+// on both family inet and family inet6 still passes internal RE/cluster
+// traffic (iif lo gRPC 127.0.0.1:50051 & [::1]:50051, VRF-enslaved control
+// link em0 including dynamic IPv6 ND + TCP heartbeat/sync, and VRF-enslaved
+// IPVLAN fabric fab1 including dynamic IPv6 ND), while positive controls
+// (external zone port ge-0-0-1 TCP/22 AND co-slaved fxp0 inside the same
+// vrf-mgmt) ARE DROPPED.
+const lo0ExplicitDenyInternalChild18729 = "XPF_LO0_EXPLICIT_DENY_INTERNAL_CHILD_18729"
+
+func TestLo0ExplicitDenyAllExemptsInternalTrafficOnRealKernel18729(t *testing.T) {
+	runLo0RealKernelNetnsTest(t, lo0ExplicitDenyInternalChild18729,
+		"TestLo0ExplicitDenyAllExemptsInternalTrafficOnRealKernel18729",
+		"NETNS-CHILD-STARTED-18729", "NETNS-CHILD-PASSED-18729",
+		lo0ExplicitDenyInternalChild18729Body)
+}
+
+func lo0ExplicitDenyInternalChild18729Body(t *testing.T) {
+	fmt.Println("NETNS-CHILD-STARTED-18729")
+	run := func(name string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s %s: %v: %s", name, strings.Join(args, " "), err, out)
+		}
+	}
+	selfNS, err := os.Readlink("/proc/thread-self/ns/net")
+	if err != nil {
+		t.Fatalf("read own netns: %v", err)
+	}
+	peer := func() string {
+		t.Helper()
+		c := exec.Command("unshare", "-n", "sleep", "300")
+		if err := c.Start(); err != nil {
+			t.Fatalf("start peer namespace: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Process.Kill(); _ = c.Wait() })
+		pid := strconv.Itoa(c.Process.Pid)
+		for range 300 {
+			if ns, err := os.Readlink("/proc/" + pid + "/ns/net"); err == nil && ns != selfNS {
+				return pid
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("peer %s never entered its own network namespace", pid)
+		return ""
+	}
+	run("ip", "link", "set", "lo", "up")
+	run("ip", "link", "add", "vrf-mgmt", "type", "vrf", "table", "999")
+	run("ip", "link", "set", "vrf-mgmt", "up")
+
+	type link struct {
+		dev, peerDev, v4, peerV4, v6, peerV6 string
+		vrf                                  bool
+		pid                                  string
+		ipvlanParent                         string
+	}
+	links := map[string]*link{
+		"em0":      {dev: "em0", peerDev: "pem0", v4: "10.99.12.2/30", peerV4: "10.99.12.1/30", v6: "fd00:99:12::2/64", peerV6: "fd00:99:12::1/64", vrf: true},
+		"fab1":     {dev: "fab1", peerDev: "pfab1", v4: "10.99.13.2/30", peerV4: "10.99.13.1/30", v6: "fd00:99:13:1::2/64", peerV6: "fd00:99:13:1::1/64", vrf: true, ipvlanParent: "ge-7-0-0"},
+		"fxp0":     {dev: "fxp0", peerDev: "pfxp", v4: "10.136.126.134/24", peerV4: "10.136.126.113/24", v6: "fd00:136::134/64", peerV6: "fd00:136::113/64", vrf: true},
+		"ge-0-0-1": {dev: "ge-0-0-1", peerDev: "pdata", v4: "10.0.61.1/24", peerV4: "10.0.61.100/24", v6: "fd00:61::1/64", peerV6: "fd00:61::100/64", vrf: false},
+	}
+	for _, l := range links {
+		l.pid = peer()
+		if l.ipvlanParent != "" {
+			run("ip", "link", "add", l.ipvlanParent, "type", "veth", "peer", "name", l.peerDev, "netns", l.pid)
+			run("ip", "link", "set", l.ipvlanParent, "up")
+			run("ip", "link", "add", "link", l.ipvlanParent, "name", l.dev, "type", "ipvlan", "mode", "l2")
+		} else {
+			run("ip", "link", "add", l.dev, "type", "veth", "peer", "name", l.peerDev, "netns", l.pid)
+		}
+		if l.vrf {
+			run("ip", "link", "set", l.dev, "master", "vrf-mgmt")
+		}
+		run("ip", "addr", "add", l.v4, "dev", l.dev)
+		run("ip", "-6", "addr", "add", l.v6, "dev", l.dev, "nodad")
+		run("ip", "link", "set", l.dev, "up")
+		for _, args := range [][]string{
+			{"link", "set", "lo", "up"},
+			{"addr", "add", l.peerV4, "dev", l.peerDev},
+			{"-6", "addr", "add", l.peerV6, "dev", l.peerDev, "nodad"},
+			{"link", "set", l.peerDev, "up"},
+		} {
+			run("nsenter", append([]string{"-t", l.pid, "-n", "ip"}, args...)...)
+		}
+	}
+	addrOf := func(cidr string) string { return strings.Split(cidr, "/")[0] }
+	peerMAC := func(l *link) string {
+		t.Helper()
+		out, err := exec.Command("nsenter", "-t", l.pid, "-n", "ip", "-o", "link", "show", l.peerDev).CombinedOutput()
+		f := strings.Fields(string(out))
+		for i := range f {
+			if f[i] == "link/ether" && i+1 < len(f) {
+				return f[i+1]
+			}
+		}
+		t.Fatalf("peer MAC of %s: %v: %s", l.peerDev, err, out)
+		return ""
+	}
+	// Pin IPv6 neighbors on the non-exempt ports (fxp0, ge-0-0-1) so we
+	// measure the deny-all verdict on echo/TCP rather than ND failure. Keep
+	// dynamic ND on em0 and fab1 to prove #16861 NDISC passes there too.
+	for _, name := range []string{"fxp0", "ge-0-0-1"} {
+		l := links[name]
+		ifc, err := net.InterfaceByName(l.dev)
+		if err != nil {
+			t.Fatalf("%s: %v", l.dev, err)
+		}
+		run("ip", "-6", "neigh", "replace", addrOf(l.peerV6), "lladdr", peerMAC(l), "dev", l.dev, "nud", "permanent")
+		run("nsenter", "-t", l.pid, "-n", "ip", "-6", "neigh", "replace", addrOf(l.v6),
+			"lladdr", ifc.HardwareAddr.String(), "dev", l.peerDev, "nud", "permanent")
+	}
+
+	// Listeners:
+	//  - loopback 127.0.0.1:50051 and [::1]:50051 (gRPC IPC)
+	//  - control link em0 in vrf-mgmt TCP/4785 (cluster sync/control)
+	//  - external zone port ge-0-0-1 TCP/22 (positive control: MUST be dropped)
+	bindVRF := func(dev string) func(network, address string, c syscall.RawConn) error {
+		return func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				sockErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, dev)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		}
+	}
+	acceptLoop := func(ln net.Listener) {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}
+	startListener := func(network, addr, vrf string) net.Listener {
+		t.Helper()
+		var lc net.ListenConfig
+		if vrf != "" {
+			lc.Control = bindVRF(vrf)
+		}
+		ln, err := lc.Listen(context.Background(), network, addr)
+		if err != nil {
+			t.Fatalf("listen %s %s (vrf=%q): %v", network, addr, vrf, err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go acceptLoop(ln)
+		return ln
+	}
+	startListener("tcp4", "127.0.0.1:50051", "")
+	startListener("tcp6", "[::1]:50051", "")
+	startListener("tcp4", "10.99.12.2:4785", "vrf-mgmt")
+	startListener("tcp6", "[fd00:99:12::2]:4785", "vrf-mgmt")
+	startListener("tcp4", "10.0.61.1:22", "")
+	startListener("tcp6", "[fd00:61::1]:22", "")
+
+	// Install EXPLICIT deny-all lo0 filters on BOTH families (catch-all terms,
+	// so ImplicitDiscardV4 == false and ImplicitDiscardV6 == false!).
+	cfg := &config.Config{}
+	cfg.System.Lo0FilterInputV4 = "deny-all"
+	cfg.System.Lo0FilterInputV6 = "deny-all6"
+	cfg.Firewall.FiltersInet = map[string]*config.FirewallFilter{
+		"deny-all": {Name: "deny-all", Terms: []*config.FirewallFilterTerm{
+			{Name: "deny-all", Action: config.FilterActionDiscard},
+		}},
+	}
+	cfg.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+		"deny-all6": {Name: "deny-all6", Terms: []*config.FirewallFilterTerm{
+			{Name: "deny-all6", Action: config.FilterActionDiscard},
+		}},
+	}
+	cfg.Chassis.Cluster = &config.ClusterConfig{ControlInterface: "em0"}
+	cfg.Interfaces.Interfaces = map[string]*config.InterfaceConfig{
+		"em0":      {Name: "em0", Units: map[int]*config.InterfaceUnit{0: {Number: 0, Addresses: []string{"10.99.12.2/30"}}}},
+		"fab1":     {Name: "fab1", FabricMembers: []string{"ge-7/0/0"}},
+		"fxp0":     {Name: "fxp0", Units: map[int]*config.InterfaceUnit{0: {Number: 0, DHCP: true}}},
+		"ge-0/0/1": {Name: "ge-0/0/1", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+	}
+	spec := toNftLo0Spec(cfg, "deny-all", "deny-all6")
+	if spec.ImplicitDiscardV4 || spec.ImplicitDiscardV6 {
+		t.Fatalf("fixture: explicit deny-all must not rely on implicit discard: %+v", spec)
+	}
+	if _, err := xnft.NewNetlinkInstaller().InstallLo0(spec); err != nil {
+		t.Fatalf("InstallLo0: %v", err)
+	}
+
+	dialFromPeer := func(pid, target string) bool {
+		c := exec.Command("nsenter", "-t", pid, "-n", os.Args[0], "-test.run", "^TestLo0CrossFamilyIsolationDialHelper18747$", "-test.count=1")
+		c.Env = append(os.Environ(), "XPF_LO0_18747_DIAL="+target)
+		return c.Run() == nil
+	}
+	pingFromPeer := func(l *link, v6 bool) bool {
+		args := []string{"-t", l.pid, "-n", "ping", "-c", "2", "-W", "1", "-I", addrOf(l.peerV4)}
+		addr := addrOf(l.v4)
+		if v6 {
+			args = []string{"-t", l.pid, "-n", "ping", "-6", "-c", "2", "-W", "1", "-I", addrOf(l.peerV6)}
+			addr = addrOf(l.v6)
+		}
+		return exec.Command("nsenter", append(args, addr)...).Run() == nil
+	}
+
+	// 1. iif lo (local gRPC on 127.0.0.1:50051 and [::1]:50051) MUST PASS.
+	for _, target := range []string{"127.0.0.1:50051", "[::1]:50051"} {
+		c, err := net.DialTimeout("tcp", target, 500*time.Millisecond)
+		if err != nil {
+			t.Errorf("iif lo TCP to %s dropped by explicit deny-all: %v", target, err)
+			continue
+		}
+		_ = c.Close()
+	}
+
+	// 2. VRF-enslaved control link (em0) and IPVLAN fabric (fab1) MUST PASS
+	//    on both IPv4 and IPv6 (with dynamic ND), plus TCP sync on em0.
+	for _, dev := range []string{"em0", "fab1"} {
+		for _, v6 := range []bool{false, true} {
+			if !pingFromPeer(links[dev], v6) {
+				t.Errorf("VRF-enslaved internal link %s v6=%v dropped by explicit deny-all", dev, v6)
+			}
+		}
+	}
+	if !dialFromPeer(links["em0"].pid, "10.99.12.2:4785") {
+		t.Errorf("VRF-enslaved control link em0 IPv4 TCP/4785 dropped by explicit deny-all")
+	}
+	if !dialFromPeer(links["em0"].pid, "[fd00:99:12::2]:4785") {
+		t.Errorf("VRF-enslaved control link em0 IPv6 TCP/4785 dropped by explicit deny-all")
+	}
+
+	// 3. Positive control: external zone port ge-0-0-1 TCP/22 MUST BE DROPPED.
+	if dialFromPeer(links["ge-0-0-1"].pid, "10.0.61.1:22") {
+		t.Errorf("positive control failed: external ge-0-0-1 IPv4 TCP/22 was NOT dropped by explicit deny-all")
+	}
+	if dialFromPeer(links["ge-0-0-1"].pid, "[fd00:61::1]:22") {
+		t.Errorf("positive control failed: external ge-0-0-1 IPv6 TCP/22 was NOT dropped by explicit deny-all")
+	}
+
+	// 4. Positive control: fxp0 (slave of the SAME vrf-mgmt as em0/fab1) MUST
+	//    BE DROPPED, proving VRF-slave exemption matches only control/fabric.
+	for _, v6 := range []bool{false, true} {
+		if pingFromPeer(links["fxp0"], v6) {
+			t.Errorf("positive control failed: co-slaved fxp0 v6=%v was NOT dropped by explicit deny-all", v6)
+		}
+	}
+
+	if t.Failed() {
+		out, _ := exec.Command(findNft(), "list", "table", "inet", xnft.Lo0TableName).CombinedOutput()
+		t.Logf("table:\n%s", out)
+		return
+	}
+	fmt.Println("NETNS-CHILD-PASSED-18729")
+}

@@ -227,6 +227,7 @@ func WriteAllFilters(buf *strings.Builder, cfg *config.Config) {
 	writeFamily := func(family string, filters map[string]*config.FirewallFilter) {
 		for _, name := range SortedFilterNames(filters) {
 			WriteFilterHeader(buf, name, family)
+			WriteLo0InternalExemption(buf, cfg, family, name)
 			for _, term := range filters[name].Terms {
 				WriteTerm(buf, term, false)
 			}

@@ -157,9 +157,10 @@ func TestLo0ImplicitDiscardExemptsClusterLinks18728(t *testing.T) {
 	}
 }
 
-// The exemption is the implicit drop's only: an authored discard term still
-// renders without any iifname scope (#18729 tracks exempting internal
-// traffic from authored terms too).
+// An authored discard term still renders with its family nfproto guard and no
+// per-term iifname scope (the #18729 internal-traffic exemption sits ahead of
+// all operator terms, and an authored catch-all leaves no implicit drop after
+// it).
 func TestLo0ExplicitDiscardTermUnchanged18728(t *testing.T) {
 	cfg := lo0AllowlistCfg18728()
 	cfg.Firewall.FiltersInet["protect-re"].Terms = append(cfg.Firewall.FiltersInet["protect-re"].Terms,
