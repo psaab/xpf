@@ -145,7 +145,7 @@ Tests:
 - immediate target reachability after each phase
 - proof that the old owner actually transmitted on the fabric path
 - proof that standby WAN egress stayed flat while the stale-owner redirect was active
-- bounded session/neighbor/route/policy deltas during each move
+- bounded screen-drop/neighbor/route/policy deltas during each move
 - standby helper readiness on the old owner after each move
 - zero-interval and retransmit collapse detection
 - session pickup on both nodes
@@ -239,7 +239,7 @@ After any HA code change, verify:
 - [ ] `scripts/userspace-ha-validation.sh` passes with current thresholds
 - [ ] `scripts/userspace-ha-failover-validation.sh` shows positive fabric TX delta on the old owner for each RG move
 - [ ] Standby WAN TX stays flat during the stale-owner phase when fabric redirect is expected
-- [ ] `scripts/userspace-ha-failover-validation.sh` keeps session/neighbor/route/policy deltas within threshold during each RG move
+- [ ] `scripts/userspace-ha-failover-validation.sh` keeps screen-drop/neighbor/route/policy deltas within threshold during each RG move
 - [ ] `iperf3 -P 8` does not collapse to zero on any stream
 - [ ] mtr shows intermediate hops (embedded ICMP NAT reversal)
 - [ ] After `systemctl restart xpfd` on primary: connectivity recovers within 40s

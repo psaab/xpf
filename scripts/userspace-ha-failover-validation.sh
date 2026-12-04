@@ -33,7 +33,13 @@ REQUIRE_FABRIC_ACTIVITY="${REQUIRE_FABRIC_ACTIVITY:-1}"
 REQUIRE_STANDBY_READY="${REQUIRE_STANDBY_READY:-1}"
 MIN_FABRIC_TX_DELTA="${MIN_FABRIC_TX_DELTA:-1}"
 FABRIC_ACTIVITY_TRIGGER_DELTA="${FABRIC_ACTIVITY_TRIGGER_DELTA:-8}"
-MAX_FAILOVER_SESSION_MISS_DELTA="${MAX_FAILOVER_SESSION_MISS_DELTA:-64}"
+# #18680: match test-failover.sh Group 1a (#18670). Judge per-cycle failover on
+# paired `Screen drops` (SYN-first drops of non-SYN TCP session misses) instead
+# of raw `Session misses`, which count every new-flow SYN and background probe.
+# Live master 0.0.30577 (e82b0353d5) measured 8/8 manual-cycle phases at 0/0
+# Screen drops across loss (4 phases at 11.047 Gbps) and tcp (4 phases at
+# 20.276 Gbps), all PID-stable.
+MAX_FAILOVER_SCREEN_DROPS_DELTA="${MAX_FAILOVER_SCREEN_DROPS_DELTA:-4}"
 MAX_FAILOVER_NEIGHBOR_MISS_DELTA="${MAX_FAILOVER_NEIGHBOR_MISS_DELTA:-60}"
 MAX_FAILOVER_ROUTE_MISS_DELTA="${MAX_FAILOVER_ROUTE_MISS_DELTA:-32}"
 MAX_FAILOVER_POLICY_DENIED_DELTA="${MAX_FAILOVER_POLICY_DENIED_DELTA:-0}"
@@ -129,6 +135,11 @@ legacy_verdict_status() {
 	return 0
 }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+# #18680: the old raw session-miss budget (64) is gone; an override of it
+# would be silently ignored, so refuse it (matching test-failover.sh #18670).
+if [[ -n "${MAX_FAILOVER_SESSION_MISS_DELTA+x}" ]]; then
+	die "MAX_FAILOVER_SESSION_MISS_DELTA no longer applies (#18680): per-cycle validation judges Screen drops against MAX_FAILOVER_SCREEN_DROPS_DELTA (default 4) and reports raw Session misses and Session creates as report-only"
+fi
 
 required_iperf_duration() {
 	local cycles="$1"
@@ -377,12 +388,47 @@ transition_interfaces_path() {
 }
 
 
+# Pure helper-PID identity check over a pre/post dp-stats capture pair.
+# Returns 0 if both captures belong to the same helper process (or neither
+# carries a PID: line, matching ha_snapshot_same_helper_verdict). Returns 2
+# with a VOID reason on stderr if the helper restarted, PID changed, or PID
+# was unreadable/one-sided.
+status_summary_same_helper() {
+	local pre_path="$1"
+	local post_path="$2"
+	local context="$3"
+	local pid_err
+
+	if pid_err="$(ha_snapshot_same_helper_verdict "$pre_path" "$post_path" "$context" 2>&1)"; then
+		return 0
+	fi
+	if [[ "$pid_err" == *"$context"* ]]; then
+		printf '%s\n' "$pid_err" >&2
+	else
+		printf '%s: helper PID evidence blind: %s\n' "$context" "$pid_err" >&2
+	fi
+	return 2
+}
+
+phase_helper_identity_check() {
+	local pre_path="$1"
+	local post_path="$2"
+	local context="$3"
+	local reason
+
+	if reason="$(status_summary_same_helper "$pre_path" "$post_path" "$context" 2>&1)"; then
+		return 0
+	fi
+	void "$reason"
+	return 1
+}
+
 # Pure delta of a status-summary counter. Prints the delta on stdout and
 # returns 0, or prints a VOID reason on stderr and returns 2. Never touches
 # FAILED/VOIDS: every caller runs this inside $(...) where flag updates would
 # be lost in the subshell, so callers must map status 2 to void() themselves.
-# Counter rewind is VOID per plan §2/§4, not FAIL, so both helper failures
-# (unreadable label, rewind, malformed) share status 2.
+# Counter rewind and helper-PID mismatch are VOID per plan §2/§4 and
+# #18670/#18680, not FAIL, so all blind/invalid-evidence failures share status 2.
 status_summary_delta() {
 	local post_path="$1"
 	local pre_path="$2"
@@ -390,6 +436,9 @@ status_summary_delta() {
 	local context="$4"
 	local pre post delta
 
+	if ! status_summary_same_helper "$pre_path" "$post_path" "$context"; then
+		return 2
+	fi
 	if ! pre="$(ha_status_summary_value "$pre_path" "$label")"; then
 		printf '%s: unable to read pre %s\n' "$context" "$label" >&2
 		return 2
@@ -637,7 +686,9 @@ validate_phase_fabric_path() {
 	local from_if_baseline from_if_post
 	local from_fabric_pre from_fabric_post from_fabric_delta
 	local from_wan_tx_base from_wan_tx_post from_wan_tx_delta
-	local from_session_delta to_session_delta session_delta
+	local from_screen_delta to_screen_delta screen_delta
+	local report_line report_misses report_creates
+	local from_session_delta
 	local from_neighbor_delta to_neighbor_delta neighbor_delta
 	local from_route_delta to_route_delta route_delta
 	local from_policy_delta to_policy_delta policy_delta
@@ -649,6 +700,11 @@ validate_phase_fabric_path() {
 	to_post="$(cycle_stats_path "$cycle" "${phase}-post" "$to_vm")"
 	from_if_baseline="$(cycle_interfaces_path "$cycle" "$phase" "$from_vm")"
 	from_if_post="$(cycle_interfaces_path "$cycle" "${phase}-post" "$from_vm")"
+
+	# #18680: verify helper process identity on both nodes before computing any
+	# phase deltas (same PID guard as test-failover.sh #18670).
+	if ! phase_helper_identity_check "$from_pre" "$from_post" "cycle ${cycle} ${phase}: ${from_name}"; then return 0; fi
+	if ! phase_helper_identity_check "$to_pre" "$to_post" "cycle ${cycle} ${phase}: ${to_name}"; then return 0; fi
 
 	if ! from_fabric_pre="$(ha_status_fabric_tx_packets "$from_if_baseline" 2>&1)"; then
 		void "cycle ${cycle} ${phase}: ${from_name} fabric TX evidence blind: ${from_fabric_pre}"
@@ -674,13 +730,35 @@ validate_phase_fabric_path() {
 		void "cycle ${cycle} ${phase}: standby ${from_name} WAN TX counter evidence blind: ${from_wan_tx_delta}"
 		return 0
 	fi
-	if ! phase_status_delta from_session_delta "$from_post" "$from_pre" "Session misses" "cycle ${cycle} ${phase}: ${from_name}"; then return 0; fi
-	if ! phase_status_delta to_session_delta "$to_post" "$to_pre" "Session misses" "cycle ${cycle} ${phase}: ${to_name}"; then return 0; fi
-	session_delta=$(( from_session_delta + to_session_delta ))
-	if (( session_delta <= MAX_FAILOVER_SESSION_MISS_DELTA )); then
-		pass "cycle ${cycle} ${phase}: session miss delta ${session_delta} (source=${from_session_delta} target=${to_session_delta})"
+
+	# #18680: raw Session misses and Session creates are strictly report-only
+	# (matching test-failover.sh #18670); do not judge/fail on raw miss deltas.
+	report_line=""
+	if report_misses="$(status_summary_delta "$from_post" "$from_pre" "Session misses" "cycle ${cycle} ${phase}: ${from_name}" 2>/dev/null)" \
+		&& report_creates="$(status_summary_delta "$from_post" "$from_pre" "Session creates" "cycle ${cycle} ${phase}: ${from_name}" 2>/dev/null)"; then
+		report_line="${from_name} misses=${report_misses} creates=${report_creates}"
 	else
-		fail "cycle ${cycle} ${phase}: session miss delta ${session_delta} (source=${from_session_delta} target=${to_session_delta}) exceeds ${MAX_FAILOVER_SESSION_MISS_DELTA}"
+		report_line="${from_name} unavailable"
+	fi
+	if report_misses="$(status_summary_delta "$to_post" "$to_pre" "Session misses" "cycle ${cycle} ${phase}: ${to_name}" 2>/dev/null)" \
+		&& report_creates="$(status_summary_delta "$to_post" "$to_pre" "Session creates" "cycle ${cycle} ${phase}: ${to_name}" 2>/dev/null)"; then
+		report_line+=" ${to_name} misses=${report_misses} creates=${report_creates}"
+	else
+		report_line+=" ${to_name} unavailable"
+	fi
+	info "cycle ${cycle} ${phase}: report-only session counters (phase-pre->phase-post): ${report_line}"
+
+	if [[ ! "$MAX_FAILOVER_SCREEN_DROPS_DELTA" =~ ^[0-9]+$ ]]; then
+		void "cycle ${cycle} ${phase}: MAX_FAILOVER_SCREEN_DROPS_DELTA is malformed (${MAX_FAILOVER_SCREEN_DROPS_DELTA})"
+		return 0
+	fi
+	if ! phase_status_delta from_screen_delta "$from_post" "$from_pre" "Screen drops" "cycle ${cycle} ${phase}: ${from_name}"; then return 0; fi
+	if ! phase_status_delta to_screen_delta "$to_post" "$to_pre" "Screen drops" "cycle ${cycle} ${phase}: ${to_name}"; then return 0; fi
+	screen_delta=$(( from_screen_delta + to_screen_delta ))
+	if (( screen_delta <= 10#$MAX_FAILOVER_SCREEN_DROPS_DELTA )); then
+		pass "cycle ${cycle} ${phase}: screen drops delta ${screen_delta} (source=${from_screen_delta} target=${to_screen_delta}, limit ${MAX_FAILOVER_SCREEN_DROPS_DELTA})"
+	else
+		fail "cycle ${cycle} ${phase}: screen drops delta ${screen_delta} (source=${from_screen_delta} target=${to_screen_delta}) exceeds ${MAX_FAILOVER_SCREEN_DROPS_DELTA}"
 	fi
 
 	if ! phase_status_delta from_neighbor_delta "$from_post" "$from_pre" "Neighbor misses" "cycle ${cycle} ${phase}: ${from_name}"; then return 0; fi
@@ -710,8 +788,9 @@ validate_phase_fabric_path() {
 		fail "cycle ${cycle} ${phase}: policy denied delta ${policy_delta} (source=${from_policy_delta} target=${to_policy_delta}) exceeds ${MAX_FAILOVER_POLICY_DENIED_DELTA}"
 	fi
 
-	from_churn=$(( from_session_delta + from_neighbor_delta + from_route_delta + from_policy_delta ))
 	if [[ "${REQUIRE_FABRIC_ACTIVITY}" == "1" ]]; then
+		if ! phase_status_delta from_session_delta "$from_post" "$from_pre" "Session misses" "cycle ${cycle} ${phase}: ${from_name}"; then return 0; fi
+		from_churn=$(( from_session_delta + from_neighbor_delta + from_route_delta + from_policy_delta ))
 		if (( from_fabric_delta >= MIN_FABRIC_TX_DELTA )); then
 			pass "cycle ${cycle} ${phase}: ${from_name} fabric TX delta ${from_fabric_delta}"
 		elif (( from_churn >= FABRIC_ACTIVITY_TRIGGER_DELTA )); then

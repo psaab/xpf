@@ -528,11 +528,14 @@ the group fails if either check fails.
   A mutant of the lib's own function text must flip each defence, and a
   pin keeps `test-failover.sh` emitting both judged checks with their own
   budgets.
-- **Not changed.** `scripts/userspace-ha-failover-validation.sh` has its
-  own per-cycle raw `MAX_FAILOVER_SESSION_MISS_DELTA` check. That script
-  is manual-only (`test/incus/HARNESSES.unreached`). It carries the same
-  new-flow bias and is left for its own follow-up (#18680) rather than
-  changed here unmeasured.
+- **Manual validator (#18680).** `scripts/userspace-ha-failover-validation.sh`
+  (manual-only, `test/incus/HARNESSES.unreached`) now uses the same Group 1a
+  property: per-cycle validation judges paired `Screen drops` (`phase-pre ->
+  phase-post`, both nodes) against `MAX_FAILOVER_SCREEN_DROPS_DELTA` (default
+  4, backed by 8/8 `0/0` live master `0.0.30577` phases across `loss` and
+  `tcp`), keeps raw `Session misses` and `Session creates` strictly
+  report-only, refuses the retired `MAX_FAILOVER_SESSION_MISS_DELTA`, and
+  applies `ha_snapshot_same_helper_verdict` before computing deltas.
 
 ### `make test-failover` per-stream crash and failback cells (#18692)
 

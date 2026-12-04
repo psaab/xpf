@@ -1954,10 +1954,11 @@ write_ha_status_snapshot() {
 	local path="$1" phase="$2" node="$3" rg="$4"
 	local session="$5" neighbor="$6" route="$7" denied="$8"
 	local kernel="${9:-0}" noframe="${10:-0}" pending="${11:-0}" outstanding="${12:-0}"
+	local screen="${13:-0}" creates="${14:-0}"
 	{
 		printf 'HA capture identity: slice=manual-rg1-failback phase=%s node=%s rg=%s\n' "$phase" "$node" "$rg"
-		printf 'Session misses: %s\nNeighbor misses: %s\nRoute misses: %s\nPolicy denied packets: %s\n' \
-			"$session" "$neighbor" "$route" "$denied"
+		printf 'Session misses: %s\nSession creates: %s\nScreen drops: %s\nNeighbor misses: %s\nRoute misses: %s\nPolicy denied packets: %s\n' \
+			"$session" "$creates" "$screen" "$neighbor" "$route" "$denied"
 		printf 'Kernel RX dropped: %s\nDirect TX no-frame fb: %s\nPending TX local: %s\nOutstanding TX: %s\n' \
 			"$kernel" "$noframe" "$pending" "$outstanding"
 	} >"$path"
@@ -3756,6 +3757,215 @@ assert_eq "$FAILED" 0 'blind fabric-path counters are not FAIL'
 assert_eq "$VOIDS" 1 'blind fabric-path counters increment VOID'
 assert_contains "$(<"${ERR}")" 'VOID status summary' 'fabric-path VOID diagnostic'
 assert_contains "$(<"${ERR}")" 'cycle 1 failover: node0: unable to read post Session misses' 'fabric-path VOID context'
+
+printf 'Manual validator per-cycle Screen drops, report-only misses/creates, PID guard (#18680)\n'
+MANUAL_PHASE_DIR="${TMP_DIR}/manual-phase-18680"
+mkdir -p "$MANUAL_PHASE_DIR"
+ARTIFACT_DIR="$MANUAL_PHASE_DIR"
+write_manual_stats_snapshot() { # <path> <pid> <misses> <creates> <screen> <neighbor> <route> <denied>; '-' omits line
+	local path="$1" pid="$2" misses="$3" creates="$4" screen="$5" neighbor="$6" route="$7" denied="$8"
+	{
+		[[ "$pid" == '-' ]] || printf '  PID:                       %s\n' "$pid"
+		[[ "$misses" == '-' ]] || printf '  Session misses:            %s\n' "$misses"
+		[[ "$creates" == '-' ]] || printf '  Session creates:           %s\n' "$creates"
+		[[ "$screen" == '-' ]] || printf '  Screen drops:              %s\n' "$screen"
+		printf '  Neighbor misses:           %s\n' "$neighbor"
+		printf '  Route misses:              %s\n' "$route"
+		printf '  Policy denied packets:     %s\n' "$denied"
+	} >"$path"
+}
+setup_manual_phase_fixtures() {
+	# Args: <n0_post_pid> <n1_post_pid> <n0_post_misses> <n0_post_creates> <n0_post_screen>
+	#       <n1_post_misses> <n1_post_creates> <n1_post_screen> [n0_pre_screen=3] [n1_pre_screen=4] [n0_pre_pid=111] [n1_pre_pid=222]
+	local n0_pid="$1" n1_pid="$2" n0_m="$3" n0_c="$4" n0_s="$5"
+	local n1_m="$6" n1_c="$7" n1_s="$8"
+	local n0_s_pre="${9:-3}" n1_s_pre="${10:-4}" n0_pid_pre="${11:-111}" n1_pid_pre="${12:-222}"
+	write_manual_stats_snapshot "$(cycle_stats_path 1 failover-pre "$FW0")" "$n0_pid_pre" 100 50 "$n0_s_pre" 10 20 0
+	write_manual_stats_snapshot "$(cycle_stats_path 1 failover-post "$FW0")" "$n0_pid" "$n0_m" "$n0_c" "$n0_s" 10 20 0
+	write_manual_stats_snapshot "$(cycle_stats_path 1 failover-pre "$FW1")" "$n1_pid_pre" 200 80 "$n1_s_pre" 10 20 0
+	write_manual_stats_snapshot "$(cycle_stats_path 1 failover-post "$FW1")" "$n1_pid" "$n1_m" "$n1_c" "$n1_s" 10 20 0
+	write_ha_interface_snapshot "$(cycle_interfaces_path 1 failover "$FW0")" failover node0 1 ge-0-0-2 10 10
+	write_ha_interface_snapshot "$(cycle_interfaces_path 1 failover-post "$FW0")" failover-post node0 1 ge-0-0-2 10 10
+	# Give fabric TX positive delta (+5 on ge-0-0-0) while WAN TX (ge-0-0-2) stays flat (+0).
+	python3 - "$(cycle_interfaces_path 1 failover-post "$FW0")" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = p.read_text(encoding="utf-8").splitlines()
+out = []
+for line in lines:
+    parts = line.split()
+    if len(parts) >= 20 and parts[19] == "ge-0-0-0":
+        parts[11] = "15"
+        out.append(" ".join(parts))
+    else:
+        out.append(line)
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+}
+run_manual_fabric_path() {
+	reset_verdict
+	REQUIRE_STANDBY_READY=0 validate_phase_fabric_path 1 failover "$FW0" node0 "$FW1" node1 >"${OUT}" 2>"${ERR}"
+}
+
+# Row 1: high raw Session misses (total 100 > old 64), Screen drops 0/0, stable PIDs -> PASS, report-only line printed.
+setup_manual_phase_fixtures 111 222 140 80 3 260 130 4
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 1: high raw session misses with 0/0 screen drops must PASS'
+assert_eq "$VOIDS" 0 '#18680 row 1: no VOID'
+assert_contains "$(<"${OUT}")" 'report-only session counters (phase-pre->phase-post): node0 misses=40 creates=30 node1 misses=60 creates=50' '#18680 row 1: report-only counters'
+assert_contains "$(<"${OUT}")" 'PASS  cycle 1 failover: screen drops delta 0 (source=0 target=0, limit 4)' '#18680 row 1: screen drops PASS'
+
+# Row 2: Screen drops boundary = 4 (2 + 2) -> PASS.
+setup_manual_phase_fixtures 111 222 110 55 5 210 85 6
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 2: screen drops delta 4 <= 4 PASS'
+assert_eq "$VOIDS" 0 '#18680 row 2: no VOID'
+assert_contains "$(<"${OUT}")" 'PASS  cycle 1 failover: screen drops delta 4 (source=2 target=2, limit 4)' '#18680 row 2: boundary PASS'
+
+# Row 3: Screen drops = 5 (3 + 2) -> FAIL.
+setup_manual_phase_fixtures 111 222 110 55 6 210 85 6
+run_manual_fabric_path
+assert_eq "$FAILED" 1 '#18680 row 3: screen drops delta 5 > 4 FAIL'
+assert_eq "$VOIDS" 0 '#18680 row 3: no VOID'
+assert_contains "$(<"${ERR}")" 'FAIL  cycle 1 failover: screen drops delta 5 (source=3 target=2) exceeds 4' '#18680 row 3: FAIL message'
+
+# Row 4: Screen drops single-node FAIL (source=0 target=5 and source=5 target=0 both count).
+setup_manual_phase_fixtures 111 222 110 55 3 210 85 9
+run_manual_fabric_path
+assert_eq "$FAILED" 1 '#18680 row 4a: target-only screen drops 5 FAIL'
+assert_eq "$VOIDS" 0 '#18680 row 4a: no VOID'
+setup_manual_phase_fixtures 111 222 110 55 8 210 85 4
+run_manual_fabric_path
+assert_eq "$FAILED" 1 '#18680 row 4b: source-only screen drops 5 FAIL'
+assert_eq "$VOIDS" 0 '#18680 row 4b: no VOID'
+
+# Row 5: Missing, malformed, or rewound Screen drops -> VOID (never PASS/FAIL).
+setup_manual_phase_fixtures 111 222 110 55 0 210 85 - 0 0
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 5a: missing Screen drops is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 5a: missing Screen drops is VOID'
+assert_contains "$(<"${ERR}")" 'cycle 1 failover: node1: unable to read post Screen drops' '#18680 row 5a: VOID detail'
+
+setup_manual_phase_fixtures 111 222 110 55 n/a 210 85 0 0 0
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 5b: malformed Screen drops is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 5b: malformed Screen drops is VOID'
+assert_contains "$(<"${ERR}")" 'cycle 1 failover: node0: unable to read post Screen drops' '#18680 row 5b: VOID detail'
+
+setup_manual_phase_fixtures 111 222 110 55 1 210 85 4 3 4
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 5c: rewound Screen drops is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 5c: rewound Screen drops is VOID'
+assert_contains "$(<"${ERR}")" 'Screen drops counter evidence blind (rewind or malformed pre=3 post=1)' '#18680 row 5c: VOID detail'
+
+# Row 6: Helper-PID guard -> VOID on restart (source or target), one-sided PID, or malformed PID, with no PASS emitted.
+setup_manual_phase_fixtures 999 222 100 50 3 200 80 4
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 6a: source helper restart is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 6a: source helper restart is VOID'
+assert_eq "$(<"${OUT}")" "" '#18680 row 6a: no PASS emitted after source helper restart'
+assert_contains "$(<"${ERR}")" 'VOID cycle 1 failover: node0: helper restarted inside the window (PID 111 -> 999)' '#18680 row 6a: VOID detail'
+
+setup_manual_phase_fixtures 111 888 100 50 3 200 80 4
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 6b: target helper restart is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 6b: target helper restart is VOID'
+assert_eq "$(<"${OUT}")" "" '#18680 row 6b: no PASS emitted after target helper restart'
+assert_contains "$(<"${ERR}")" 'VOID cycle 1 failover: node1: helper restarted inside the window (PID 222 -> 888)' '#18680 row 6b: VOID detail'
+
+setup_manual_phase_fixtures - 222 100 50 3 200 80 4
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 6c: one-sided PID line is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 6c: one-sided PID line is VOID'
+assert_contains "$(<"${ERR}")" 'VOID cycle 1 failover: node0: helper PID evidence blind:' '#18680 row 6c: VOID context'
+assert_contains "$(<"${ERR}")" "'PID' missing" '#18680 row 6c: VOID detail'
+
+setup_manual_phase_fixtures n/a 222 100 50 3 200 80 4
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 6d: malformed PID line is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 6d: malformed PID line is VOID'
+assert_contains "$(<"${ERR}")" 'VOID cycle 1 failover: node0: helper PID evidence blind:' '#18680 row 6d: VOID context'
+assert_contains "$(<"${ERR}")" "'PID' malformed" '#18680 row 6d: VOID detail'
+
+# Direct status_summary_delta / phase_status_delta PID guard coverage (standalone).
+setup_manual_phase_fixtures 999 222 100 50 3 200 80 4
+assert_helper_status 2 status_summary_delta \
+	"$(cycle_stats_path 1 failover-post "$FW0")" "$(cycle_stats_path 1 failover-pre "$FW0")" \
+	"Screen drops" "cycle 1 failover: node0"
+assert_contains "$(<"${ERR}")" 'helper restarted inside the window (PID 111 -> 999)' '#18680 row 6e: standalone status_summary_delta PID guard'
+
+# Row 7: Missing Session creates is report-only 'unavailable', never FAIL or VOID.
+setup_manual_phase_fixtures 111 222 120 60 3 230 - 4
+run_manual_fabric_path
+assert_eq "$FAILED" 0 '#18680 row 7: missing Session creates is report-only PASS'
+assert_eq "$VOIDS" 0 '#18680 row 7: missing Session creates is not VOID'
+assert_contains "$(<"${OUT}")" 'report-only session counters (phase-pre->phase-post): node0 misses=20 creates=10 node1 unavailable' '#18680 row 7: report-only unavailable'
+assert_contains "$(<"${OUT}")" 'PASS  cycle 1 failover: screen drops delta 0 (source=0 target=0, limit 4)' '#18680 row 7: screen drops PASS'
+
+# Row 8: Malformed MAX_FAILOVER_SCREEN_DROPS_DELTA -> VOID; leading-zero base-10 (08) -> PASS.
+setup_manual_phase_fixtures 111 222 110 55 3 210 85 4
+reset_verdict
+MAX_FAILOVER_SCREEN_DROPS_DELTA=bogus REQUIRE_STANDBY_READY=0 \
+	validate_phase_fabric_path 1 failover "$FW0" node0 "$FW1" node1 >"${OUT}" 2>"${ERR}"
+assert_eq "$FAILED" 0 '#18680 row 8: malformed Screen drops limit is not FAIL'
+assert_eq "$VOIDS" 1 '#18680 row 8: malformed Screen drops limit is VOID'
+assert_contains "$(<"${ERR}")" 'VOID cycle 1 failover: MAX_FAILOVER_SCREEN_DROPS_DELTA is malformed (bogus)' '#18680 row 8: malformed limit detail'
+
+setup_manual_phase_fixtures 111 222 110 55 6 210 85 6
+reset_verdict
+MAX_FAILOVER_SCREEN_DROPS_DELTA=08 REQUIRE_STANDBY_READY=0 \
+	validate_phase_fabric_path 1 failover "$FW0" node0 "$FW1" node1 >"${OUT}" 2>"${ERR}"
+assert_eq "$FAILED" 0 '#18680 row 8b: leading-zero MAX_FAILOVER_SCREEN_DROPS_DELTA=08 parsed base-10 PASS'
+assert_eq "$VOIDS" 0 '#18680 row 8b: leading-zero MAX_FAILOVER_SCREEN_DROPS_DELTA=08 no VOID'
+assert_contains "$(<"${OUT}")" 'PASS  cycle 1 failover: screen drops delta 5 (source=3 target=2, limit 08)' '#18680 row 8b: base-10 PASS detail'
+
+# Row 9: Retired MAX_FAILOVER_SESSION_MISS_DELTA env var (non-empty or empty) is refused at start.
+if MAX_FAILOVER_SESSION_MISS_DELTA=64 BPFRX_CLUSTER_ENV="${ROOT}/test/incus/loss-userspace-cluster.env" \
+	HA_ASSURANCE_SOURCE_ONLY=1 bash -c 'p="$1"; shift; source "$p"' _ "${ROOT}/scripts/userspace-ha-failover-validation.sh" >"${OUT}" 2>"${ERR}"; then
+	retired_rc=0
+else
+	retired_rc=$?
+fi
+assert_eq "$retired_rc" 1 '#18680 row 9a: retired MAX_FAILOVER_SESSION_MISS_DELTA=64 must be refused'
+assert_contains "$(<"${ERR}")" 'MAX_FAILOVER_SESSION_MISS_DELTA no longer applies (#18680)' '#18680 row 9a: refusal message'
+
+if MAX_FAILOVER_SESSION_MISS_DELTA="" BPFRX_CLUSTER_ENV="${ROOT}/test/incus/loss-userspace-cluster.env" \
+	HA_ASSURANCE_SOURCE_ONLY=1 bash -c 'p="$1"; shift; source "$p"' _ "${ROOT}/scripts/userspace-ha-failover-validation.sh" >"${OUT}" 2>"${ERR}"; then
+	retired_rc=0
+else
+	retired_rc=$?
+fi
+assert_eq "$retired_rc" 1 '#18680 row 9b: retired MAX_FAILOVER_SESSION_MISS_DELTA="" must be refused'
+assert_contains "$(<"${ERR}")" 'MAX_FAILOVER_SESSION_MISS_DELTA no longer applies (#18680)' '#18680 row 9b: empty refusal message'
+
+# Row 10: Source-level wiring pin on scripts/userspace-ha-failover-validation.sh.
+python3 - "${ROOT}/scripts/userspace-ha-failover-validation.sh" <<'PY' || fail_test 'userspace-ha-failover-validation.sh #18680 wiring pin failed'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+if not re.search(r'^MAX_FAILOVER_SCREEN_DROPS_DELTA="\$\{MAX_FAILOVER_SCREEN_DROPS_DELTA:-4\}"$', text, re.M):
+    raise SystemExit("missing default MAX_FAILOVER_SCREEN_DROPS_DELTA=4")
+if 'MAX_FAILOVER_SESSION_MISS_DELTA+x' not in text:
+    raise SystemExit("missing MAX_FAILOVER_SESSION_MISS_DELTA refusal")
+if re.search(r'^MAX_FAILOVER_SESSION_MISS_DELTA=', text, re.M):
+    raise SystemExit("retired MAX_FAILOVER_SESSION_MISS_DELTA assignment still present")
+body_m = re.search(r'^validate_phase_fabric_path\(\) \{\n.*?^\}\n', text, re.M | re.S)
+if not body_m:
+    raise SystemExit("missing validate_phase_fabric_path")
+body = body_m.group(0)
+if body.count('phase_helper_identity_check ') < 2:
+    raise SystemExit("validate_phase_fabric_path must guard both nodes with phase_helper_identity_check")
+if 'phase_status_delta from_screen_delta "$from_post" "$from_pre" "Screen drops"' not in body:
+    raise SystemExit("validate_phase_fabric_path missing from_screen_delta check")
+if 'phase_status_delta to_screen_delta "$to_post" "$to_pre" "Screen drops"' not in body:
+    raise SystemExit("validate_phase_fabric_path missing to_screen_delta check")
+if 'MAX_FAILOVER_SCREEN_DROPS_DELTA' not in body:
+    raise SystemExit("validate_phase_fabric_path does not judge MAX_FAILOVER_SCREEN_DROPS_DELTA")
+if 'MAX_FAILOVER_SESSION_MISS_DELTA' in body:
+    raise SystemExit("validate_phase_fabric_path must not reference MAX_FAILOVER_SESSION_MISS_DELTA")
+delta_m = re.search(r'^status_summary_delta\(\) \{\n.*?^\}\n', text, re.M | re.S)
+if not delta_m or 'status_summary_same_helper ' not in delta_m.group(0):
+    raise SystemExit("status_summary_delta must guard with status_summary_same_helper")
+PY
 
 # ── #19114: measured-cell apt-quiet preflight (ha_assert_no_apt_activity) ──
 printf 'Measured-cell apt-quiet preflight (#19114)\n'

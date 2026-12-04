@@ -17,7 +17,7 @@ Pre-commit validation checklist. Check the boxes that apply to your change.
 - [ ] `scripts/userspace-ha-failover-validation.sh --duration 60 --parallel 4` — no zero-throughput collapse and external IPv4/IPv6 stay reachable during failover/failback
 - [ ] The failover artifacts show positive fabric TX delta on the old owner for each RG move
 - [ ] Fresh standby WAN deltas stay flat during stale-owner fabric redirect checks
-- [ ] The failover artifacts keep session/neighbor/route/policy deltas within threshold for each RG move
+- [ ] The failover artifacts keep screen-drop/neighbor/route/policy deltas within threshold for each RG move
 - [ ] The old owner stays `Enabled=true`, `Forwarding armed=true`, and `Ready bindings > 0` through failover/failback
 - [ ] Manual IPv4 + IPv6 `iperf3 -P 8` from `cluster-userspace-host` stay stable (no stream stuck at 0)
 - [ ] If the change affects split-RG failover or fabric forwarding, run at least one manual stale-owner fabric case:

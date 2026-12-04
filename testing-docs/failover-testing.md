@@ -303,7 +303,7 @@ Pass:
 - retransmits stay bounded
 - old-owner fabric TX proves stale-owner redirect actually happened
 - standby WAN TX stays flat while redirect is expected
-- session/neighbor/route/policy deltas stay within threshold
+- screen-drop/neighbor/route/policy deltas stay within threshold
 
 Fail examples:
 

@@ -62,7 +62,7 @@ What it now checks:
 5. evidence that the old owner actually transmitted on the fabric path during
    the phase
 6. bounded failover deltas for:
-   - session misses
+   - screen drops (SYN-first drops of non-SYN TCP session misses)
    - neighbor misses
    - route misses
    - policy denied packets
@@ -359,26 +359,33 @@ Current rule:
 This avoids false failures on clean RG moves where traffic never needed to
 traverse the stale owner during the measurement window.
 
-### 4. Phase miss and deny deltas
+### 4. Phase drop, miss, and deny deltas
 
-The script compares pre-phase and post-phase cumulative counters across both
-nodes for:
+The script verifies helper process identity (`ha_snapshot_same_helper_verdict`)
+on both nodes before computing any pre-phase to post-phase counter deltas,
+VOIDing cleanly if either node's helper restarted, PID changed, or PID was
+unreadable.
 
-- `Session misses`
+It prints raw `Session misses` and `Session creates` deltas as report-only
+context (refusing the retired `MAX_FAILOVER_SESSION_MISS_DELTA` knob), and
+judges cumulative paired deltas across both nodes for:
+
+- `Screen drops` (SYN-first drops of non-SYN TCP session misses)
 - `Neighbor misses`
 - `Route misses`
 - `Policy denied packets`
 
 Default thresholds:
 
-- `MAX_FAILOVER_SESSION_MISS_DELTA=64`
+- `MAX_FAILOVER_SCREEN_DROPS_DELTA=4`
 - `MAX_FAILOVER_NEIGHBOR_MISS_DELTA=60`
 - `MAX_FAILOVER_ROUTE_MISS_DELTA=32`
 - `MAX_FAILOVER_POLICY_DENIED_DELTA=0`
 
-These values were tuned from live `loss` userspace-cluster artifacts:
+These values were tuned from live userspace-cluster artifacts:
 
-- clean failover phases stayed around session-miss deltas of `10-28`
+- clean failover phases measured `0/0` `Screen drops` across 8/8 live master
+  `0.0.30577` manual-cycle phases (4 on `loss`, 4 on `tcp`), all PID-stable
 - clean failover phases stayed around neighbor-miss deltas of `0-52`
 - route-miss and policy-deny deltas stayed at `0`
 
@@ -418,7 +425,7 @@ Typical root causes:
 - bad reverse-session semantics
 - wrong owner return-path resolution
 
-### `session miss delta` or `neighbor miss delta` too high
+### `screen drops delta` or `neighbor miss delta` too high
 
 Meaning:
 
@@ -500,7 +507,7 @@ specific reason to override it. The hardened validator now reserves time for:
    - external reachability failures
    - standby not armed
    - fabric TX delta not positive when old-owner churn exceeds the trigger
-   - miss/deny deltas over threshold
+   - drop/miss/deny deltas over threshold
 
 ## Manual stale-owner workflow
 
