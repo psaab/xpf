@@ -57,7 +57,23 @@ func collectAppliedTunnels(cfg *config.Config) []*config.TunnelConfig {
 		// created, brought up and addressed, and every packet routed into it
 		// disappeared. Refusing to create it turns a silent blackhole into an
 		// absent interface plus this warning.
-		if ifc.Tunnel != nil && !config.TunnelHasUsableEndpoints(ifc.Tunnel) {
+		// #19007: unit tunnel precedence on the same Linux device (#13139,
+		// mirrored from pkg/dataplane/compiler_iface.go fillRoutingInstanceVRFNames).
+		// When a unit carries its own tunnel stanza for the interface's Linux
+		// device (e.g. unit 0 overriding routing-instance A -> B), the unit
+		// tunnel is the device's sole effective intent: emitting both parent
+		// and unit makes ApplyTunnels bind A then B (a B->A->B master flap)
+		// and reconcile the device's addresses twice on every apply.
+		parentOverridden := false
+		if ifc.Tunnel != nil && ifc.Tunnel.Name != "" {
+			for _, unit := range ifc.Units {
+				if unit != nil && unit.Tunnel != nil && unit.Tunnel.Name == ifc.Tunnel.Name {
+					parentOverridden = true
+					break
+				}
+			}
+		}
+		if ifc.Tunnel != nil && !parentOverridden && !config.TunnelHasUsableEndpoints(ifc.Tunnel) {
 			slog.Warn("tunnel not applied: missing endpoint",
 				"interface", ifc.Tunnel.Name,
 				"mode", ifc.Tunnel.Mode,
@@ -65,7 +81,7 @@ func collectAppliedTunnels(cfg *config.Config) []*config.TunnelConfig {
 				"destination", ifc.Tunnel.Destination,
 				"issue", "#9156")
 		}
-		if ifc.Tunnel != nil && config.TunnelHasUsableEndpoints(ifc.Tunnel) {
+		if ifc.Tunnel != nil && !parentOverridden && config.TunnelHasUsableEndpoints(ifc.Tunnel) {
 			tc := *ifc.Tunnel
 			tc.AnchorOnly = anchorOnly
 			tc.MTU = ifc.MTU
@@ -76,7 +92,13 @@ func collectAppliedTunnels(cfg *config.Config) []*config.TunnelConfig {
 			}
 			tunnels = append(tunnels, &tc)
 		}
-		for _, unit := range ifc.Units {
+		unitNums := make([]int, 0, len(ifc.Units))
+		for unitNum := range ifc.Units {
+			unitNums = append(unitNums, unitNum)
+		}
+		sort.Ints(unitNums)
+		for _, unitNum := range unitNums {
+			unit := ifc.Units[unitNum]
 			if unit == nil || unit.Tunnel == nil {
 				continue
 			}
