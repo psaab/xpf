@@ -677,13 +677,18 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
     /// When other zones interleave densely the walk is capped at
     /// `EVICT_SCAN_LIMIT + MAX_OTHER_ZONE_SKIP` ring slots so adversarial
     /// interleave cannot turn eviction into an O(ring) scan; if the cap is
-    /// hit before `EVICT_SCAN_LIMIT` same-zone candidates are seen, the
-    /// best victim found so far is still returned when one exists (the
-    /// caller only reaches here at `zone_count >= MAX_SOURCES_PER_ZONE`,
-    /// so same-zone entries are dense in the ring in the saturating case).
+    /// hit with no expired victim and fewer than `EVICT_SCAN_LIMIT` same-zone
+    /// candidates seen (while the zone holds more entries — e.g. straddling a
+    /// zone boundary or crowded multi-zone interleave), the remaining budget
+    /// (`EVICT_SCAN_LIMIT - examined_same_zone`) is topped up from a rotating
+    /// seeded sample of `per_zone_srcs[zone_id]` (#4890/#19057) so a 1-entry
+    /// ring hit cannot bypass #4418 least-suspicious victim selection.
     ///
     /// Cost bound: at most `EVICT_SCAN_LIMIT + MAX_OTHER_ZONE_SKIP` ring
-    /// slots per eviction, independent of the table size. Since this branch
+    /// slots plus (only on the cold truncated-ring fallback) at most
+    /// `EVICT_SCAN_LIMIT - examined_same_zone` entries from `per_zone_srcs`
+    /// (bounded by `MAX_SOURCES_PER_ZONE`, never O(total ring)); total
+    /// same-zone examinations stay <= `EVICT_SCAN_LIMIT`. Since this branch
     /// only runs when the TARGET zone holds `>= MAX_SOURCES_PER_ZONE` keys
     /// (>> `EVICT_SCAN_LIMIT`), a victim is found under saturation and the
     /// fresh scanner is admitted. The pre-#4890 search sampled a fixed
@@ -781,34 +786,36 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
             (start + walk_cap) % ring_len
         };
         self.evict_cursor = (next_start + ring_len - seed_offset) % ring_len;
-        // Fallback (#4890 guard): if the bounded rotating window found no
-        // same-zone candidate at all (the target zone is sparse in a huge
-        // ring — e.g. 3 target entries among 100k other-zone entries, the
-        // #4890 test shape, which calls this directly below the cap), take
-        // a ROTATING sample of the zone's own index instead of rescanning
-        // the ring: start at `(evict_cursor + seed_offset) % zone_len` in
-        // `per_zone_srcs[zone]` iteration order and wrap, examining at most
-        // `EVICT_SCAN_LIMIT` same-zone entries. The skip is bounded by the
-        // per-zone cap (`MAX_SOURCES_PER_ZONE`), never by the total table
-        // size, and at real saturation (`zone_count >= MAX_SOURCES_PER_ZONE`)
-        // the dense ring window above finds a victim first, so this path
-        // is cold. Victim choice is identical: expired-first, then
-        // least-suspicious.
-        let mut victim = expired_victim.or(victim_src);
-        if victim.is_none() {
+        // Fallback / sample top-up (#4890 / #19057 guard): if the bounded
+        // rotating ring window found no expired victim and examined fewer
+        // than `EVICT_SCAN_LIMIT` same-zone candidates while the target zone
+        // holds more entries (e.g. a sparse zone in a huge ring — the #4890
+        // shape where the ring walk hits 0, 1, or 2 of 3 target entries — or
+        // a multi-zone ring walk that hits `WALK_CAP` right after crossing a
+        // zone boundary with only 1 same-zone entry), top up the remaining
+        // budget (`EVICT_SCAN_LIMIT - examined_same_zone`) from a ROTATING
+        // seeded sample of `per_zone_srcs[zone_id]`.
+        //
+        // Without topping up partial hits (`1..EVICT_SCAN_LIMIT`), a ring walk
+        // that catches a single high-count entry (e.g. a near-threshold slow
+        // scanner at a zone boundary, or count-5/8 in #4890) skips the
+        // fallback and evicts it blindly, defeating #4418 least-suspicious
+        // selection. The skip is bounded by the per-zone cap
+        // (`MAX_SOURCES_PER_ZONE`), never by total table size; total same-zone
+        // examinations stay <= `EVICT_SCAN_LIMIT`; and at normal saturation
+        // where the ring walk sees `EVICT_SCAN_LIMIT` (or all `zone_len`)
+        // same-zone entries, this path is not entered at all.
+        if expired_victim.is_none() && examined_same_zone < EVICT_SCAN_LIMIT {
             if let Some(srcs) = self.per_zone_srcs.get(&zone_id) {
                 let zone_len = srcs.len();
-                if zone_len > 0 {
+                if zone_len > examined_same_zone {
+                    let remaining = EVICT_SCAN_LIMIT - examined_same_zone;
                     let off = (self.evict_cursor + seed_offset) % zone_len;
-                    let mut v2_src: Option<IpAddr> = None;
-                    let mut v2_count = usize::MAX;
-                    let mut v2_start = u64::MAX;
-                    let mut exp2: Option<IpAddr> = None;
                     for src in srcs
                         .iter()
                         .skip(off)
                         .chain(srcs.iter().take(off))
-                        .take(EVICT_SCAN_LIMIT)
+                        .take(remaining)
                     {
                         #[cfg(test)]
                         self.evict_examined_log.push((zone_id, *src));
@@ -818,20 +825,22 @@ impl<T: Copy + Eq + std::hash::Hash> ScanCore<T> {
                         if now_micros.saturating_sub(e.window_start) >= window_micros
                             || e.is_empty()
                         {
-                            exp2 = Some(*src);
+                            expired_victim = Some(*src);
                             break;
                         }
                         let count = e.distinct_count();
-                        if count < v2_count || (count == v2_count && e.window_start < v2_start) {
-                            v2_count = count;
-                            v2_start = e.window_start;
-                            v2_src = Some(*src);
+                        if count < victim_count
+                            || (count == victim_count && e.window_start < victim_start)
+                        {
+                            victim_count = count;
+                            victim_start = e.window_start;
+                            victim_src = Some(*src);
                         }
                     }
-                    victim = exp2.or(v2_src);
                 }
             }
         }
+        let victim = expired_victim.or(victim_src);
         if let Some(src) = victim {
             // Route through the single removal primitive so `per_src`,
             // `per_zone_srcs`, and the cleanup `key_ring` stay in lock-step.
@@ -1632,6 +1641,150 @@ mod scan_tests {
             "an admitted scanner in the saturated zone must accrue distinct \
              destinations and fire detection (#4890)"
         );
+    }
+
+    /// #19057 fail-on-revert (partial ring-walk sample top-up):
+    ///
+    /// 1. In the #4890 sparse-ring shape (100k other-zone + 3 target-zone
+    ///    entries at counts 2, 5, 8), ~1.15% of random seeds land `start` so
+    ///    the `WALK_CAP` (576) ring window catches ONLY `keep_mid` (count 5)
+    ///    or `keep_high` (count 8) without catching `victim` (count 2). Pre-fix
+    ///    the fallback only ran when `victim.is_none()` (0 same-zone hits), so
+    ///    those seeds evicted count 5 or count 8 from a 1-entry sample.
+    /// 2. At real saturation with 2 contiguous zones (4096 entries each in
+    ///    `key_ring`), a walk starting 575 slots before Zone 2 catches only
+    ///    `key_ring[4096]`. If that entry is a count-9 slow scanner and the
+    ///    other 4095 Zone-2 entries are count-1 decoys, pre-fix evicts the
+    ///    count-9 scanner unconditionally from a 1-entry sample; post-fix tops
+    ///    up the remaining `EVICT_SCAN_LIMIT - 1` candidates from
+    ///    `per_zone_srcs` so a count-1 decoy is evicted and the scanner
+    ///    survives.
+    #[test]
+    fn eviction_partial_ring_window_tops_up_sample_19057() {
+        let other_zone = 1u32;
+        let target_zone = 9u32;
+        let window = 1_000_000u64;
+        let start = 1_000u64;
+        let now = 1_500u64;
+
+        // Part 1: #4890 sparse-ring shape across every seed in 0..1024 whose
+        // ring walk catches a non-empty partial subset of the 3 target entries
+        // (including seeds that catch only count-5 or count-8, which failed
+        // pre-#19057).
+        let mut base: ScanCore<u16> = ScanCore::with_seed(0);
+        let pad = 100_000u32;
+        for i in 0..pad {
+            let s = IpAddr::V4(Ipv4Addr::from(0x0b00_0000u32 + i));
+            let mut set = FxHashSet::default();
+            set.insert((i & 0xffff) as u16);
+            base.per_src.insert((other_zone, s), seed_entry(start, set));
+        }
+        let mut seed_target = |a: u8, count: u16| {
+            let src = IpAddr::V4(Ipv4Addr::new(203, 0, 113, a));
+            let mut set = FxHashSet::default();
+            for p in 0..count {
+                set.insert(9000 + p);
+            }
+            base.per_src
+                .insert((target_zone, src), seed_entry(start, set));
+            src
+        };
+        let victim = seed_target(1, 2);
+        let keep_mid = seed_target(2, 5);
+        let keep_high = seed_target(3, 8);
+        base.rebuild_zone_index_for_test();
+
+        let ring_len = base.key_ring.len();
+        let walk_cap = EVICT_SCAN_LIMIT * 9;
+        let pos_victim = base
+            .key_ring
+            .iter()
+            .position(|k| *k == (target_zone, victim))
+            .unwrap();
+        let pos_mid = base
+            .key_ring
+            .iter()
+            .position(|k| *k == (target_zone, keep_mid))
+            .unwrap();
+        let pos_high = base
+            .key_ring
+            .iter()
+            .position(|k| *k == (target_zone, keep_high))
+            .unwrap();
+
+        let mut tested_partial_non_victim = 0usize;
+        for seed in 0u64..1024 {
+            let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32) as usize;
+            let seed_offset = seed_mix % ring_len;
+            let in_win = |pos: usize| ((pos + ring_len - seed_offset) % ring_len) < walk_cap;
+            let hits_non_victim_only = (in_win(pos_mid) || in_win(pos_high)) && !in_win(pos_victim);
+            if hits_non_victim_only || seed < 16 {
+                if hits_non_victim_only {
+                    tested_partial_non_victim += 1;
+                }
+                let mut core = base.clone();
+                core.seed = seed;
+                core.evict_examined_log.clear();
+                assert!(core.evict_stalest_in_zone(target_zone, now, window));
+                assert!(
+                    !core.per_src.contains_key(&(target_zone, victim)),
+                    "seed={seed} (offset={seed_offset}) must still evict count-2 victim \
+                     after topping up a partial ring hit (#19057)"
+                );
+                assert!(
+                    core.per_src.contains_key(&(target_zone, keep_mid))
+                        && core.per_src.contains_key(&(target_zone, keep_high)),
+                    "seed={seed} must preserve higher-count target sources (#19057)"
+                );
+                assert!(
+                    core.evict_examined_log.len() <= EVICT_SCAN_LIMIT,
+                    "total same-zone examinations ({}) must stay <= EVICT_SCAN_LIMIT",
+                    core.evict_examined_log.len()
+                );
+                core.assert_consistent();
+            }
+        }
+        assert!(
+            tested_partial_non_victim > 0,
+            "seed sweep 0..1024 must exercise at least one partial-ring-hit seed"
+        );
+
+        // Part 2: real 2-zone saturation boundary (4096 entries per zone,
+        // contiguous in `key_ring`). Position `evict_cursor` at
+        // `MAX_SOURCES_PER_ZONE - (walk_cap - 1)` with `seed = 0` so the ring
+        // walk skips `walk_cap - 1` other-zone entries and hits ONLY
+        // `key_ring[MAX_SOURCES_PER_ZONE]` — a count-9 slow scanner.
+        let mut sat: ScanCore<u16> = ScanCore::with_seed(0);
+        for i in 0..MAX_SOURCES_PER_ZONE {
+            let s = IpAddr::V4(Ipv4Addr::from(0x0a01_0000u32 + i as u32));
+            assert!(!sat.check(other_zone, s, 80, start, window));
+        }
+        let scanner = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+        for p in 0..(SCAN_DETECT_COUNT as u16 - 1) {
+            assert!(!sat.check(target_zone, scanner, 4000 + p, start, window));
+        }
+        for i in 1..MAX_SOURCES_PER_ZONE {
+            let decoy = IpAddr::V4(Ipv4Addr::from(0x0a09_0000u32 + i as u32));
+            assert!(!sat.check(target_zone, decoy, 80, start, window));
+        }
+        assert_eq!(sat.key_ring[MAX_SOURCES_PER_ZONE], (target_zone, scanner));
+        assert_eq!(sat.zone_count(target_zone), MAX_SOURCES_PER_ZONE);
+
+        // Aim the walk so step = walk_cap - 1 lands on the scanner alone.
+        sat.evict_cursor = MAX_SOURCES_PER_ZONE - (walk_cap - 1);
+        sat.evict_examined_log.clear();
+        assert!(sat.evict_stalest_in_zone(target_zone, now, window));
+        assert!(
+            sat.per_src.contains_key(&(target_zone, scanner)),
+            "count-9 slow scanner at a 2-zone ring boundary must NOT be evicted \
+             from a 1-entry truncated ring sample when 4095 count-1 decoys exist (#19057)"
+        );
+        assert!(
+            sat.evict_examined_log.len() <= EVICT_SCAN_LIMIT,
+            "total same-zone examinations ({}) must stay <= EVICT_SCAN_LIMIT",
+            sat.evict_examined_log.len()
+        );
+        sat.assert_consistent();
     }
 
     /// #2234 bounded-cost guard: the eviction sample is FIXED
