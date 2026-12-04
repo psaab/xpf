@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -24,14 +25,25 @@ import (
 // `show` at the top renders the whole candidate. A trailing
 // `| display …` pipe is format, not path. Fail closed on an invalid
 // regex via the shared decision; an unrestricted class pays nothing.
+// requireConfigReadStore17158 fails closed for any login-class-gated CLI
+// config read when no config store is wired: without a store neither the
+// class's *-configuration rules nor the rendered snapshot can be read
+// (#17158, #19053).
+func (c *CLI) requireConfigReadStore17158() error {
+	if c.store != nil {
+		return nil
+	}
+	return fmt.Errorf("permission denied: login class %q cannot adjudicate configuration read without a config store; refusing the unpriced read (#17158)", c.UserClass())
+}
+
 func (c *CLI) checkConfigShowRegex(args []string) error {
 	if c.UserClass() == "" {
 		return nil
 	}
-	var cfg *config.Config
-	if c.store != nil {
-		cfg = c.store.ActiveConfig()
+	if err := c.requireConfigReadStore17158(); err != nil {
+		return err
 	}
+	cfg := c.store.ActiveConfig()
 	// #14987: `show | compare [rollback <N>]` renders a candidate diff
 	// (against active, or against rollback slot N). #15272 B24-03: a
 	// compare with an explicit/edit path renders only that subtree, so
@@ -139,7 +151,7 @@ func (c *CLI) checkConfigShowRegex(args []string) error {
 		nodeID = nid
 		// #19053: preserve captured absence as [nil] so requireRenderedTreeSlice17158
 		// distinguishes an absent snapshot from an uncaptured read (c.store == nil
-		// keeps trees empty and fails closed per #17158).
+		// fails closed via requireConfigReadStore17158 per #17158).
 		trees = []*config.ConfigTree{tree}
 		c.setCandidateSnapshot15995(tree)
 	}
@@ -186,6 +198,9 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 			if err != nil || n < 0 {
 				return nil
 			}
+			if err := c.requireConfigReadStore17158(); err != nil {
+				return err
+			}
 			// #15657 V45-03: operational compare diffs against
 			// ACTIVE — a whole committed-tree diff, adjudicated
 			// like ShowRollback, not the candidate compare.
@@ -211,6 +226,9 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 		rbPath, format, pipe, piped, pipeErr := splitDisplayPipe(rest)
 		if pipeErr != nil {
 			return nil // handler prints the syntax error; renders nothing
+		}
+		if err := c.requireConfigReadStore17158(); err != nil {
+			return err
 		}
 		if piped && format != displayPipeNone {
 			// #15657 V48-02: display formats carry an optional
@@ -326,6 +344,9 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 		}
 		return c.priceRollbackWholeCaptured15994(priceCfg, cfg, "")
 	case "login":
+		if err := c.requireConfigReadStore17158(); err != nil {
+			return err
+		}
 		// #15995 fold: `show system login` prints the whole
 		// system login subtree — price its rendered descendants
 		// in the active tree, not just the `system login` root.
@@ -342,9 +363,15 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 		return config.AuthorizeConfigShowSystemPathRendered(priceCfg, c.UserClass(),
 			[]string{"system", "login"}, "show system login", trees)
 	case "internet-options":
+		if err := c.requireConfigReadStore17158(); err != nil {
+			return err
+		}
 		return config.AuthorizeConfigShowSystemPath(cfg, c.UserClass(),
 			[]string{"system", "internet-options"}, "show system internet-options")
 	case "root-authentication":
+		if err := c.requireConfigReadStore17158(); err != nil {
+			return err
+		}
 		// #15995 fold: same whole-subtree render at
 		// system root-authentication.
 		var trees []*config.ConfigTree
@@ -361,6 +388,9 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 			[]string{"system", "root-authentication"}, "show system root-authentication", trees)
 	case "configuration":
 		if len(args) >= 3 && args[2] == "rescue" {
+			if err := c.requireConfigReadStore17158(); err != nil {
+				return err
+			}
 			return config.AuthorizeConfigShowRescue(cfg, c.UserClass())
 		}
 		return nil
@@ -393,10 +423,10 @@ func (c *CLI) checkShowConfigurationRead(args []string) error {
 	if c.UserClass() == "" {
 		return nil
 	}
-	var cfg *config.Config
-	if c.store != nil {
-		cfg = c.store.ActiveConfig()
+	if err := c.requireConfigReadStore17158(); err != nil {
+		return err
 	}
+	cfg := c.store.ActiveConfig()
 	path := args
 	display := ""
 	var compareArgs []string

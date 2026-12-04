@@ -601,9 +601,11 @@ mod.rs for further file-level breakdown.
     G1a/G2). An exact class whose v8 lease under-grants one of its workers
     still runs below its rate (#19031). `exact_starvation_18748.rs` pins the
     oversubscribed and the under-grant shapes.
-  - Small root caps. A root whose outstanding cap is under one frame (an
-    explicit burst-size of a frame or so) cannot send a frame at all
-    (#19051). A root with no exact class primes and holds, and with a cap of
+  - Small root caps. A root with an explicit burst below four frames previously
+    left its outstanding cap (`burst / 4`) below one frame and sent nothing;
+    #19051 floors `max_total_leased` at `min(tx_frame_capacity, burst)` so a
+    one-frame burst still makes forward progress (bounded by the 50 us wheel
+    tick). A root with no exact class still primes and holds, and with a cap of
     a frame or more split across workers into sub-frame holdings it sends
     nothing either: 0.00 Gb/s for four best-effort workers at a 16 KB root,
     on master and here (#19075). A root with an exact class takes root per

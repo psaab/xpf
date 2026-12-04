@@ -335,7 +335,9 @@ never imports this package.
   passes `[]*config.ConfigTree{tree}` (including `[nil]` when the candidate,
   active, or rollback slot tree is absent) to the `*Rendered` / `WholeAtTree`
   authorizers so `requireRenderedTreeSlice17158` distinguishes a captured
-  absence from an uncaptured read (`c.store == nil` keeps `trees` empty).
+  absence from an uncaptured read; when `c.store == nil` and a login class is
+  set, `requireConfigReadStore17158` fails closed with `"refusing the unpriced
+  read (#17158)"`.
 - `fwdSampler` (forwarding CPU stats) can be `nil` — every show handler
   null-checks it.
 - Device- or remote-originated strings printed to the operator's terminal MUST

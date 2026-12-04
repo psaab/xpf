@@ -401,12 +401,15 @@ func TestRESTShowAbsentCandidateRendersAbsent19053(t *testing.T) {
 	}
 
 	// 4. Positive control (#17158): s.store == nil leaves trees empty and MUST
-	// still fail closed with the #17158 unpriced-read refusal.
+	// still fail closed with the #17158 unpriced-read refusal (both config/show
+	// and config/show-rollback, text and inheritance).
 	noStore := &Server{}
 	p := authz.Principal{Class: "ancestor-view"}
 	for _, route := range []string{
 		"/api/v1/config/show?target=candidate&path=security%20zones",
 		"/api/v1/config/show?target=candidate&path=security%20zones&format=inheritance",
+		"/api/v1/config/show-rollback?n=0&path=security%20zones",
+		"/api/v1/config/show-rollback?n=0&path=security%20zones&format=inheritance",
 	} {
 		r := httptest.NewRequest(http.MethodGet, route, nil)
 		_, err := noStore.authorizeRESTConfigRead(r, cfg, p)
@@ -416,5 +419,30 @@ func TestRESTShowAbsentCandidateRendersAbsent19053(t *testing.T) {
 		if !strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
 			t.Errorf("s.store==nil %s err = %q, want #17158 unpriced-read refusal", route, err)
 		}
+	}
+
+	// 5. GET /api/v1/config/show-rollback path arm (#19053): a store with nil
+	// active (slot 0 absent, compiled cfg installed) must pass [nil] and admit
+	// allowed paths (text + inheritance) while still denying forbidden paths.
+	absentActive := &configstore.Store{}
+	absentActive.SetCompiledForTesting(cfg)
+	rbSrv := &Server{store: absentActive}
+	for _, route := range []string{
+		"/api/v1/config/show-rollback?n=0&path=security%20zones",
+		"/api/v1/config/show-rollback?n=0&path=security%20zones&format=inheritance",
+	} {
+		r := httptest.NewRequest(http.MethodGet, route, nil)
+		snaps, err := rbSrv.authorizeRESTConfigRead(r, cfg, p)
+		if err != nil {
+			t.Fatalf("REST show-rollback absent slot 0 (%s): %v", route, err)
+		}
+		if !snaps.Present || snaps.Primary != nil {
+			t.Fatalf("REST show-rollback absent slot 0 (%s) snaps = %+v, want Present=true Primary=nil", route, snaps)
+		}
+	}
+	if _, err := rbSrv.authorizeRESTConfigRead(
+		httptest.NewRequest(http.MethodGet, "/api/v1/config/show-rollback?n=0&path=security%20ipsec", nil),
+		cfg, p); err == nil {
+		t.Error("REST show-rollback absent slot 0 [security ipsec] was ALLOWED; want denial")
 	}
 }

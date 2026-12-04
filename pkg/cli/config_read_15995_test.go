@@ -430,8 +430,101 @@ func TestCLIShowAbsentCandidateRendersAbsent19053(t *testing.T) {
 		t.Error("checkConfigShowRegex absent candidate [security ipsec] was ALLOWED; want denial")
 	}
 
-	// 3. Positive control (#17158): an uncaptured empty tree slice still fails
-	// closed at the shared gate for both raw and inheritance paths.
+	// 3. Whole-tree config-mode show with absent candidate (#19053): must pass
+	// [nil] and return the #14707 whole-tree refusal, NOT #17158 unpriced read.
+	c.renderSnapshots15995 = nil
+	if err := c.checkConfigShowRegex(nil); err == nil {
+		t.Fatal("checkConfigShowRegex(nil) absent candidate was ALLOWED; want #14707 whole-tree refusal")
+	} else if !strings.Contains(err.Error(), "#14707") || strings.Contains(err.Error(), "#17158") {
+		t.Errorf("checkConfigShowRegex(nil) absent candidate err = %q, want #14707 whole-tree refusal (not #17158)", err)
+	}
+
+	// 4. All operational absent-active arms (#19053): store with active == nil
+	// and compiled restricted cfg installed.
+	absentActive := &configstore.Store{}
+	absentActive.SetCompiledForTesting(cfg)
+	if scfg, tree, _, _ := absentActive.ShowConfigSnapshot("active"); scfg != cfg || tree != nil {
+		t.Fatalf("fixture sanity: ShowConfigSnapshot(active) = (%v, %v), want (cfg, nil)", scfg != nil, tree)
+	}
+	cAbsent := &CLI{store: absentActive, userClass: "ancestor-view"}
+
+	// 4a. show system rollback 0 <path> | display set|inheritance
+	for _, args := range [][]string{
+		{"system", "rollback", "0", "security", "zones", "|", "display", "set"},
+		{"system", "rollback", "0", "security", "zones", "|", "display", "inheritance"},
+		{"system", "rollback", "0", "security", "zones"},
+	} {
+		cAbsent.renderSnapshots15995 = nil
+		if err := cAbsent.checkShowSystemConfigRead(args); err != nil {
+			t.Errorf("checkShowSystemConfigRead(%v) on absent active: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"system", "rollback", "0", "security", "ipsec", "|", "display", "set"},
+		{"system", "rollback", "0", "security", "ipsec"},
+	} {
+		if err := cAbsent.checkShowSystemConfigRead(args); err == nil {
+			t.Errorf("checkShowSystemConfigRead(%v) denied path was ALLOWED on absent active", args)
+		}
+	}
+
+	// 4b. show system login / root-authentication on absent active
+	for _, args := range [][]string{
+		{"system", "login"},
+		{"system", "root-authentication"},
+	} {
+		cAbsent.renderSnapshots15995 = nil
+		if err := cAbsent.checkShowSystemConfigRead(args); err != nil {
+			t.Errorf("checkShowSystemConfigRead(%v) on absent active: %v", args, err)
+		}
+	}
+
+	// 4c. show configuration whole-tree on absent active: #14707, NOT #17158
+	cAbsent.renderSnapshots15995 = nil
+	if err := cAbsent.checkShowConfigurationRead(nil); err == nil {
+		t.Fatal("checkShowConfigurationRead(nil) absent active was ALLOWED; want #14707 whole-tree refusal")
+	} else if !strings.Contains(err.Error(), "#14707") || strings.Contains(err.Error(), "#17158") {
+		t.Errorf("checkShowConfigurationRead(nil) absent active err = %q, want #14707 whole-tree refusal (not #17158)", err)
+	}
+
+	// 4d. show configuration <path> (raw + display inheritance) on absent active
+	for _, args := range [][]string{
+		{"security", "zones"},
+		{"security", "zones", "|", "display", "inheritance"},
+	} {
+		cAbsent.renderSnapshots15995 = nil
+		if err := cAbsent.checkShowConfigurationRead(args); err != nil {
+			t.Errorf("checkShowConfigurationRead(%v) on absent active: %v", args, err)
+		}
+	}
+	if err := cAbsent.checkShowConfigurationRead([]string{"security", "ipsec"}); err == nil {
+		t.Error("checkShowConfigurationRead([security ipsec]) denied path was ALLOWED on absent active")
+	}
+
+	// 5. Positive control (#17158): c.store == nil fails closed across every
+	// CLI config-read gate, and an uncaptured empty tree slice fails closed at
+	// the shared pkg/config gate.
+	noStore := &CLI{store: nil, userClass: "ancestor-view"}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"config-show path", noStore.checkConfigShowRegex([]string{"security", "zones"})},
+		{"config-show inheritance", noStore.checkConfigShowRegex([]string{"security", "zones", "|", "display", "inheritance"})},
+		{"show configuration path", noStore.checkShowConfigurationRead([]string{"security", "zones"})},
+		{"show configuration inheritance", noStore.checkShowConfigurationRead([]string{"security", "zones", "|", "display", "inheritance"})},
+		{"show system rollback path", noStore.checkShowSystemConfigRead([]string{"system", "rollback", "0", "security", "zones"})},
+		{"show system rollback display", noStore.checkShowSystemConfigRead([]string{"system", "rollback", "0", "security", "zones", "|", "display", "set"})},
+		{"show system login", noStore.checkShowSystemConfigRead([]string{"system", "login"})},
+		{"show system root-authentication", noStore.checkShowSystemConfigRead([]string{"system", "root-authentication"})},
+	} {
+		if tc.err == nil {
+			t.Fatalf("c.store==nil %s was ALLOWED; want #17158 unpriced-read refusal", tc.name)
+		}
+		if !strings.Contains(tc.err.Error(), "refusing the unpriced read (#17158)") {
+			t.Errorf("c.store==nil %s err = %q, want #17158 unpriced-read refusal", tc.name, tc.err)
+		}
+	}
 	if err := config.AuthorizeConfigShowPathRendered(cfg, "ancestor-view", []string{"security", "zones"}, "", nil); err == nil ||
 		!strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
 		t.Errorf("empty slice raw err = %v, want #17158 unpriced-read refusal", err)

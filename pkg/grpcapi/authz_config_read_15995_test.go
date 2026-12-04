@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/authz"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -478,6 +479,48 @@ func TestShowConfigAbsentCandidateAndFailClosed19053(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
 			t.Errorf("s.store==nil ShowConfig (%s) err = %q, want #17158 unpriced-read refusal", tc.name, err)
+		}
+	}
+
+	// 4. ShowRollback path arm (#19053): a store whose active tree is nil
+	// (slot 0 absent, compiled cfg installed) must pass [nil] and admit
+	// allowed paths (both hierarchical and inheritance) while still denying
+	// forbidden paths and still failing closed with #17158 when s.store == nil.
+	absentActive := &configstore.Store{}
+	absentActive.SetCompiledForTesting(cfg)
+	rbSrv := &Server{store: absentActive}
+	for _, tc := range []struct {
+		name string
+		req  *pb.ShowRollbackRequest
+	}{
+		{"hierarchical", &pb.ShowRollbackRequest{N: 0, Path: []string{"security", "zones"}}},
+		{"inheritance", &pb.ShowRollbackRequest{N: 0, Path: []string{"security", "zones"}, Format: pb.ConfigFormat_INHERITANCE}},
+	} {
+		snaps, err := rbSrv.authorizeRPCConfigRead(cfg, "ancestor-view", show14707Method("ShowRollback"), tc.req)
+		if err != nil {
+			t.Fatalf("ShowRollback absent slot 0 (%s): %v", tc.name, err)
+		}
+		if !snaps.Present || snaps.Primary != nil {
+			t.Fatalf("ShowRollback absent slot 0 (%s) snaps = %+v, want Present=true Primary=nil", tc.name, snaps)
+		}
+	}
+	if _, err := rbSrv.authorizeRPCConfigRead(cfg, "ancestor-view", show14707Method("ShowRollback"),
+		&pb.ShowRollbackRequest{N: 0, Path: []string{"security", "ipsec"}}); err == nil {
+		t.Error("ShowRollback absent slot 0 [security ipsec] was ALLOWED; want denial")
+	}
+	for _, tc := range []struct {
+		name string
+		req  *pb.ShowRollbackRequest
+	}{
+		{"hierarchical", &pb.ShowRollbackRequest{N: 0, Path: []string{"security", "zones"}}},
+		{"inheritance", &pb.ShowRollbackRequest{N: 0, Path: []string{"security", "zones"}, Format: pb.ConfigFormat_INHERITANCE}},
+	} {
+		_, err := noStore.authorizeRPCConfigRead(cfg, "ancestor-view", show14707Method("ShowRollback"), tc.req)
+		if err == nil {
+			t.Fatalf("s.store==nil ShowRollback (%s) was ALLOWED; want #17158 unpriced-read refusal", tc.name)
+		}
+		if !strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
+			t.Errorf("s.store==nil ShowRollback (%s) err = %q, want #17158 unpriced-read refusal", tc.name, err)
 		}
 	}
 }
