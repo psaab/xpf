@@ -43,7 +43,11 @@ var (
 	// `set class-of-service scheduler-maps MAP forwarding-class FC scheduler SCHED`
 	schedMapRe = regexp.MustCompile(`(?m)^set class-of-service scheduler-maps \S+ forwarding-class (\S+) scheduler (\S+)\s*$`)
 	// `IPERF_TARGET4="A.B.C.D"` in the loss cluster env (#18741).
-	envIperfTarget4Re = regexp.MustCompile(`(?m)^IPERF_TARGET4="?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)"?\s*$`)
+	envIperfTarget4Re = regexp.MustCompile(`(?m)^IPERF_TARGET4="?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)"?[ \t]*$`)
+	// Any shell assignment to IPERF_TARGET4 — bare, indented, append (+=),
+	// or preceded by export/readonly/declare/local/typeset — counted toward
+	// "exactly one" so a later override cannot go unseen (#18750).
+	envIperfTarget4AnyAssignRe = regexp.MustCompile(`(^|[^A-Za-z0-9_])IPERF_TARGET4\+?=`)
 )
 
 // step8EnvFile is where loss's v4 iperf target is defined; step 8's row must
@@ -125,14 +129,56 @@ func TestStep8IperfPortGateDetectsAShapedPort(t *testing.T) {
 	}
 }
 
-// lossIperfTarget4 returns the single IPERF_TARGET4 address the loss env
-// assigns. It errors when the env does not assign exactly one.
-func lossIperfTarget4(env string) (string, error) {
-	m := envIperfTarget4Re.FindAllStringSubmatch(env, -1)
-	if len(m) != 1 {
-		return "", fmt.Errorf("want exactly one IPERF_TARGET4=\"<ipv4>\" assignment, found %d", len(m))
+// stripShellComment removes an unquoted `# ...` shell comment from a single
+// line, treating `#` as starting a comment at column 0 or after unquoted shell
+// whitespace/separators.
+func stripShellComment(line string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if !inSingle && c == '\\' {
+			escaped = true
+			continue
+		}
+		if !inDouble && c == '\'' {
+			inSingle = !inSingle
+			continue
+		}
+		if !inSingle && c == '"' {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && c == '#' {
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' || line[i-1] == ';' || line[i-1] == '(' || line[i-1] == '&' || line[i-1] == '|' {
+				return line[:i]
+			}
+		}
 	}
-	return m[0][1], nil
+	return line
+}
+
+// lossIperfTarget4 returns the single IPERF_TARGET4 address the loss env
+// assigns. It counts EVERY assignment form (bare, indented, export, readonly,
+// declare, local, typeset, +=) toward "exactly one", and extracts the address
+// only from the strict bare `^IPERF_TARGET4="<ipv4>"$` form so any second
+// assignment or non-strict override fails closed (#18750).
+func lossIperfTarget4(env string) (string, error) {
+	total := 0
+	for _, line := range strings.Split(env, "\n") {
+		code := stripShellComment(line)
+		total += len(envIperfTarget4AnyAssignRe.FindAllStringIndex(code, -1))
+	}
+	strict := envIperfTarget4Re.FindAllStringSubmatch(env, -1)
+	if total != 1 || len(strict) != 1 {
+		return "", fmt.Errorf("want exactly one strict IPERF_TARGET4=\"<ipv4>\" assignment, found %d assignment(s) (%d strict)", total, len(strict))
+	}
+	return strict[0][1], nil
 }
 
 // step8ThroughputRow returns the step-8 table row that carries the iperf3
@@ -140,18 +186,23 @@ func lossIperfTarget4(env string) (string, error) {
 // edit above it does not silently make the gate inspect the wrong row.
 //
 // The content is the documented target: the `$IPERF_TARGET4` token plus the
-// address the loss env actually assigns (#18741). It is no longer a literal.
-// The literal .200 broke when #18576 renumbered to .202, and a literal .202
-// would break on the next renumber. It also could not see an env-only move:
-// the doc would still say .202 while the harness iperfs elsewhere. Requiring
-// both the token and the env's address keeps the row unique, follows a
-// renumber of both files, and turns a doc/env mismatch red.
+// address the loss env actually assigns (#18741), matched with digit/dot
+// boundaries so a prefix address such as .20 cannot match .202 (#18750).
+// It is no longer a literal. The literal .200 broke when #18576 renumbered to
+// .202, and a literal .202 would break on the next renumber. It also could not
+// see an env-only move: the doc would still say .202 while the harness iperfs
+// elsewhere. Requiring both the token and the env's bounded address keeps the
+// row unique, follows a renumber of both files, and turns a doc/env mismatch red.
 func step8ThroughputRow(doc, target string) (string, error) {
+	if target == "" {
+		return "", fmt.Errorf("empty IPERF_TARGET4 address")
+	}
+	targetRe := regexp.MustCompile(`(^|[^0-9.])` + regexp.QuoteMeta(target) + `([^0-9.]|$)`)
 	var hits []string
 	for _, line := range strings.Split(doc, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "|") &&
 			strings.Contains(line, "iperf3") && strings.Contains(line, "$IPERF_TARGET4") &&
-			strings.Contains(line, target) {
+			targetRe.MatchString(line) {
 			hits = append(hits, line)
 		}
 	}
@@ -198,6 +249,68 @@ func TestStep8ThroughputRowLocator18741(t *testing.T) {
 	} {
 		if _, err := lossIperfTarget4(env); err == nil {
 			t.Errorf("lossIperfTarget4 accepted an env with the target %s", name)
+		}
+	}
+}
+
+// TestStep8ThroughputRowBoundaryAndExportOverride18750 pins the two #18750
+// fail-closed regressions:
+//  1. A prefix/substring address in the env (e.g. .20) must not match a longer
+//     address in the doc row (e.g. .202, 1172.16.80.20, 172.16.80.20.1).
+//  2. Any second assignment form (export, readonly, declare, local, typeset,
+//     indented, +=) or a lone non-strict assignment must fail closed instead of
+//     letting bash override the target unseen.
+//  3. A synchronized renumber of both env and doc still passes.
+func TestStep8ThroughputRowBoundaryAndExportOverride18750(t *testing.T) {
+	row202 := "| Any change | deploy | `iperf3 -P 16 -t 30 -p 5211` → `$IPERF_TARGET4` (loss 172.16.80.202, #18576) | band |"
+
+	// 1. Address boundary cases: env .20 must not match doc .202 or any
+	// adjacent-digit/dot extension.
+	for name, tc := range map[string]struct {
+		doc    string
+		target string
+	}{
+		"prefix env .20 vs doc .202":        {row202, "172.16.80.20"},
+		"leading digit 1172.16.80.20":       {strings.ReplaceAll(row202, "172.16.80.202", "1172.16.80.20"), "172.16.80.20"},
+		"trailing dot octet 172.16.80.20.1": {strings.ReplaceAll(row202, "172.16.80.202", "172.16.80.20.1"), "172.16.80.20"},
+		"leading dot octet 1.172.16.80.20":  {strings.ReplaceAll(row202, "172.16.80.202", "1.172.16.80.20"), "172.16.80.20"},
+		"empty target":                      {row202, ""},
+	} {
+		if got, err := step8ThroughputRow(tc.doc, tc.target); err == nil {
+			t.Errorf("%s: step8ThroughputRow(%q) unexpectedly accepted %q", name, tc.target, got)
+		}
+	}
+
+	// Positive control: a valid renumber of both env and doc passes end to end.
+	renumEnv := "A=1\nWG_IPERF_TARGET4=\"172.16.80.202\"\n# export IPERF_TARGET4=\"172.16.80.204\"\nIPERF_TARGET4=\"172.16.80.205\"\n"
+	renumTarget, err := lossIperfTarget4(renumEnv)
+	if err != nil || renumTarget != "172.16.80.205" {
+		t.Fatalf("valid renumber: lossIperfTarget4 = %q, %v; want 172.16.80.205", renumTarget, err)
+	}
+	renumRow := strings.ReplaceAll(row202, "172.16.80.202", "172.16.80.205")
+	if got, err := step8ThroughputRow("header\n"+renumRow+"\n", renumTarget); err != nil || got != renumRow {
+		t.Fatalf("valid renumber: step8ThroughputRow = %q, %v; want %q", got, err, renumRow)
+	}
+
+	// 2. Shell override forms after a valid bare assignment (and lone
+	// non-strict forms) must all fail closed.
+	const base = "IPERF_TARGET4=\"172.16.80.202\"\n"
+	for name, env := range map[string]string{
+		"export override":          base + "export IPERF_TARGET4=\"172.16.80.203\"\n",
+		"readonly override":        base + "readonly IPERF_TARGET4=\"172.16.80.203\"\n",
+		"declare -x override":      base + "declare -x IPERF_TARGET4=\"172.16.80.203\"\n",
+		"declare -x -r override":   base + "declare -x -r IPERF_TARGET4=\"172.16.80.203\"\n",
+		"local override":           base + "local IPERF_TARGET4=\"172.16.80.203\"\n",
+		"typeset -x override":      base + "typeset -x IPERF_TARGET4=\"172.16.80.203\"\n",
+		"indented bare override":   base + "  IPERF_TARGET4=\"172.16.80.203\"\n",
+		"append override":          base + "IPERF_TARGET4+=\"3\"\n",
+		"same-line chained":        base + "FOO=1; IPERF_TARGET4=\"172.16.80.203\"\n",
+		"lone export assignment":   "export IPERF_TARGET4=\"172.16.80.202\"\n",
+		"lone declare assignment":  "declare -x IPERF_TARGET4=\"172.16.80.202\"\n",
+		"lone readonly assignment": "readonly IPERF_TARGET4=\"172.16.80.202\"\n",
+	} {
+		if got, err := lossIperfTarget4(env); err == nil {
+			t.Errorf("%s: lossIperfTarget4 unexpectedly accepted %q", name, got)
 		}
 	}
 }
