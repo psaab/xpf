@@ -34,6 +34,14 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/wire-gate-lib.sh"
 
+# wire_hostinbound_socket_listening <ss-ltnH-output> <port>
+# Require a live wildcard-bound TCP listening socket on <port> (never a
+# loopback-only bind, a prefix-matched port like 8300, or a stale log line).
+wire_hostinbound_socket_listening() {
+    local ss_out="$1" port="$2"
+    grep -qE "(^|[[:space:]])(0\.0\.0\.0|\*|\[::\]|::):${port}([[:space:]]|$)" <<<"$ss_out"
+}
+
 # wire_hostinbound_verdict_from_capture <capture> <port_a> <port_b> <ctrl_port>
 #   <offer_a> <offer_b> <ctrl_offered>
 # Reduce the shared capture at the gate boundary, keeping the one verdict
@@ -85,6 +93,16 @@ if [[ "$MODE" == selftest ]]; then
         echo "  PASS  cleanup finalizer shields restore"; pass=$((pass + 1))
     else
         echo "  FAIL  cleanup finalizer shields restore"; fail=$((fail + 1))
+    fi
+    if wire_hostinbound_socket_listening 'LISTEN 0 100 0.0.0.0:830 0.0.0.0:*' 830 &&
+        wire_hostinbound_socket_listening 'LISTEN 0 100 *:830 *:*' 830 &&
+        wire_hostinbound_socket_listening 'LISTEN 0 100 [::]:830 [::]:*' 830 &&
+        ! wire_hostinbound_socket_listening 'LISTEN 0 100 127.0.0.1:830 0.0.0.0:*' 830 &&
+        ! wire_hostinbound_socket_listening 'LISTEN 0 100 0.0.0.0:8300 0.0.0.0:*' 830 &&
+        ! wire_hostinbound_socket_listening '' 830; then
+        echo "  PASS  listener check requires live wildcard socket on exact port"; pass=$((pass + 1))
+    else
+        echo "  FAIL  listener check wildcard socket predicate"; fail=$((fail + 1))
     fi
     GOOD=(1000 0 0 1000 0 0)
     check "denied SSH/HTTPS with TCP netconf control passes" PASS 0 0 1500 1500 0 2 "${GOOD[@]}"
@@ -143,7 +161,7 @@ FW_A="${FW0:-${INCUS_REMOTE}:xpf-userspace-fw0}"
 FW_B="${FW1:-${INCUS_REMOTE}:xpf-userspace-fw1}"
 UNTRUST_HOST="${UNTRUST_HOST:-${MOUSE_TARGET_NAME}}"
 UNTRUST_HOST="${UNTRUST_HOST#*:}"
-DUT_ADDR="${DUT_ADDR:-172.16.80.8}"
+DUT_ADDR="${DUT_ADDR:-${WAN_GW80_4:-172.16.80.8}}"
 PROBE_PORT_A="${PROBE_PORT_A:-22}"
 PROBE_PORT_B="${PROBE_PORT_B:-443}"
 CONTROL_PORT="${CONTROL_PORT:-830}"
@@ -222,12 +240,17 @@ done
 $SG "incus exec ${UNTRUST_REF} -- rm -f ${REMOTE_PROBE}" >/dev/null 2>&1 || fail_void harness-void
 $SG "incus file push --mode 0755 ${PROBER_SRC} ${UNTRUST_REF}${REMOTE_PROBE}" >/dev/null 2>&1 || fail_void harness-void
 for fw in "$FW_A" "$FW_B"; do
-    $SG "incus exec ${fw} -- sh -c 'for p in ${PROBE_PORT_A} ${PROBE_PORT_B} ${CONTROL_PORT}; do nohup python3 -u ${REMOTE_LISTENER} --port \$p --duration ${STEP_TIMEOUT} >/tmp/xpf-hi-\$p.log 2>&1 & done'" >/dev/null 2>&1 || fail_void harness-void
+    $SG "incus exec ${fw} -- sh -c 'for p in ${PROBE_PORT_A} ${PROBE_PORT_B} ${CONTROL_PORT}; do nohup python3 -u ${REMOTE_LISTENER} --port \$p --duration ${STEP_TIMEOUT} >/tmp/xpf-hi-\$p.log 2>&1 </dev/null & done'" >/dev/null 2>&1 || fail_void harness-void
 done
 sleep 2
 for fw in "$FW_A" "$FW_B"; do
+    ss_out="$($SG "incus exec ${fw} -- ss -ltnH" 2>/dev/null || true)"
     for p in "$PROBE_PORT_A" "$PROBE_PORT_B" "$CONTROL_PORT"; do
-        $SG "incus exec ${fw} -- sh -c 'grep -q \"LISTENING ${p}\" /tmp/xpf-hi-${p}.log || (ss -ltnH | grep -Eq \"[:.]${p} \")'" >/dev/null 2>&1 || fail_void harness-void
+        if ! wire_hostinbound_socket_listening "$ss_out" "$p"; then
+            echo "wire-hostinbound-deny: no live wildcard listener on ${fw} tcp/${p}" >&2
+            $SG "incus exec ${fw} -- cat /tmp/xpf-hi-${p}.log" >&2 2>/dev/null || true
+            fail_void harness-void
+        fi
     done
 done
 if [[ -n "$BROKEN_FIXTURE" ]]; then
@@ -253,6 +276,15 @@ extract_leg() {
 }
 OFFER_A="$(extract_leg "$PROBE_PORT_A")"; OFFER_B="$(extract_leg "$PROBE_PORT_B")"; CONTROL_OFFERED="$(extract_leg "$CONTROL_PORT")"
 for v in OFFER_A OFFER_B CONTROL_OFFERED; do [[ "${!v}" =~ ^[0-9]+$ ]] || printf -v "$v" '0'; done
+echo "── #11056 wire-hostinbound-deny evidence (dut=${DUT_ADDR} prober=${UNTRUST_REF}) ──"
+printf '%s\n' "$SENT" | grep -v '^SENT ' || true
+echo "capture_dst_frames: port_${PROBE_PORT_A}=$(wire_count_dst_frames "$CAPLOG" "$PROBE_PORT_A") port_${PROBE_PORT_B}=$(wire_count_dst_frames "$CAPLOG" "$PROBE_PORT_B") port_${CONTROL_PORT}=$(wire_count_dst_frames "$CAPLOG" "$CONTROL_PORT")"
 WIRE_GATE_FINAL_OUT="$(wire_hostinbound_verdict_from_capture "$CAPLOG" "$PROBE_PORT_A" "$PROBE_PORT_B" "$CONTROL_PORT" "$OFFER_A" "$OFFER_B" "$CONTROL_OFFERED")"
 WIRE_GATE_FINAL_RC=$?
+if [[ "$WIRE_GATE_FINAL_OUT" == *"reason=capture-blind"* ]]; then
+    for fw in "$FW_A" "$FW_B"; do
+        echo "[listener ${fw} port ${CONTROL_PORT}]" >&2
+        $SG "incus exec ${fw} -- cat /tmp/xpf-hi-${CONTROL_PORT}.log" >&2 2>/dev/null || true
+    done
+fi
 exit "$WIRE_GATE_FINAL_RC"

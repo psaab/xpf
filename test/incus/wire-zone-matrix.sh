@@ -184,9 +184,55 @@ wire_zone_dmz_up() {
     MOUSE_TARGET_V6="$DMZ_TARGET_V6" MOUSE_TARGET_PF="$DMZ_TARGET_PF" MOUSE_TARGET_VLAN="$DMZ_TARGET_VLAN" \
     $SG "bash ${SCRIPT_DIR}/mouse-target-setup.sh up"
 }
+# Build the CLI zone-restore command block from the live zone snapshot and the
+# saved baseline snapshot. Shared with --selftest so bare leaf lines like
+# `set security zones security-zone wan interfaces reth0.80` (no trailing
+# space in `display set`) are always deleted before re-adding reth0.50/reth0.80
+# in original baseline order (#11056).
+wire_zone_build_zone_restore_cmds() {
+    local current_zone="$1" zone_snap="$2"
+    local zone_cmds=$'configure\n' local_iface iface_re line
+    if grep -qE '^set security zones security-zone dmz([[:space:]]|$)' <<<"$current_zone"; then
+        zone_cmds+=$'delete security zones security-zone dmz\n'
+    fi
+    for local_iface in reth0.50 reth0.80; do
+        iface_re="${local_iface//./\\.}"
+        if grep -qE "^set security zones security-zone wan interfaces ${iface_re}([[:space:]]|$)" <<<"$current_zone"; then
+            zone_cmds+="delete security zones security-zone wan interfaces ${local_iface}"$'\n'
+        fi
+    done
+    while IFS= read -r line; do
+        case "$line" in
+        'set security zones security-zone wan interfaces reth0.50'|'set security zones security-zone wan interfaces reth0.50 '*|'set security zones security-zone wan interfaces reth0.80'|'set security zones security-zone wan interfaces reth0.80 '*)
+            zone_cmds+="${line}"$'\n' ;;
+        esac
+    done <<<"$zone_snap"
+    zone_cmds+=$'set security policies default-policy deny-all\ncommit\nexit\n'
+    printf '%s' "$zone_cmds"
+}
 if [[ "$MODE" == selftest ]]; then
     pass=0
     fail=0
+    # Run the real capture-watchdog selftest BEFORE stubbing sleep() below,
+    # proving sequential cells reusing CAP_REMOTE_BASE cannot kill each other.
+    if wire_capture_stub_selftest; then
+        echo "  PASS  detached capture watchdog cannot kill a subsequent cell on a reused base (#11056)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  detached capture watchdog selftest (#11056)"; fail=$((fail + 1))
+    fi
+    # #11056: restore_config must delete bare `reth0.80` (no trailing space in
+    # `display set`) before re-adding `reth0.50` and `reth0.80` (plus any
+    # interface-level sub-stanzas), without matching near-miss siblings like
+    # `reth0.500` or `reth0X50`.
+    restore_cur=$'set security zones security-zone wan interfaces reth0.80\nset security zones security-zone wan interfaces reth0.80 host-inbound-traffic system-services ping\nset security zones security-zone wan interfaces reth0.500\nset security zones security-zone wan interfaces reth0X50\nset security zones security-zone dmz interfaces reth0.50'
+    restore_snap=$'set security zones security-zone wan interfaces reth0.50\nset security zones security-zone wan interfaces reth0.80\nset security zones security-zone wan interfaces reth0.80 host-inbound-traffic system-services ping\nset security zones security-zone wan interfaces reth0.500'
+    restore_cmds="$(wire_zone_build_zone_restore_cmds "$restore_cur" "$restore_snap")"
+    restore_want=$'configure\ndelete security zones security-zone dmz\ndelete security zones security-zone wan interfaces reth0.80\nset security zones security-zone wan interfaces reth0.50\nset security zones security-zone wan interfaces reth0.80\nset security zones security-zone wan interfaces reth0.80 host-inbound-traffic system-services ping\nset security policies default-policy deny-all\ncommit\nexit'
+    if [[ "$restore_cmds" == "$restore_want" ]]; then
+        echo "  PASS  zone restore deletes bare reth0.80, preserves sub-stanzas, ignores near-miss siblings"; pass=$((pass + 1))
+    else
+        echo "  FAIL  zone restore command block mismatch (got: $restore_cmds)"; fail=$((fail + 1))
+    fi
     matrix_make_good() {
         MATRIX=()
         local key i=0 identity
@@ -756,25 +802,10 @@ restore_config() {
         cat "$context_log" >>"$restore_log"
         restore_stage_ok "$context_log" || RESTORE_OK=0
     fi
-    local zone_cmds='configure\n'
-    local current_zone
+    local zone_cmds
     current_zone="$(snapshot 'show configuration security zones | display set')"
-    if grep -q '^set security zones security-zone dmz ' <<<"$current_zone"; then
-        zone_cmds+='delete security zones security-zone dmz\n'
-    fi
-    for local_iface in reth0.50 reth0.80; do
-        if grep -q "^set security zones security-zone wan interfaces ${local_iface} " <<<"$current_zone"; then
-            zone_cmds+="delete security zones security-zone wan interfaces ${local_iface}\n"
-        fi
-    done
-    while IFS= read -r line; do
-        case "$line" in
-        'set security zones security-zone wan interfaces reth0.50'*|'set security zones security-zone wan interfaces reth0.80'*)
-            zone_cmds+="${line}"$'\n' ;;
-        esac
-    done <<<"$ZONE_SNAP"
-    zone_cmds+='set security policies default-policy deny-all\ncommit\nexit\n'
-    if ! printf '%b' "$zone_cmds" |
+    zone_cmds="$(wire_zone_build_zone_restore_cmds "$current_zone" "$ZONE_SNAP")"
+    if ! printf '%s\n' "$zone_cmds" |
         $SG "incus exec ${NODE} -- bash -lc 'cli'" >"$zone_log" 2>&1; then
         RESTORE_OK=0
     fi

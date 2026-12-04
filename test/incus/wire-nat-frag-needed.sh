@@ -82,6 +82,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test/incus/wire-gate-lib.sh
 source "${SCRIPT_DIR}/wire-gate-lib.sh"
 
+# wire_nat_frag_needed_preflight_hosts <remote> <host>... — verify every
+# required instance exists on <remote>. Shared between live preflight and
+# --selftest so an invalid incus flag (e.g. `-f name`, where `-f` is Incus's
+# short flag for `--format`) fails hermetically.
+wire_nat_frag_needed_preflight_hosts() {
+    local remote="$1"; shift
+    local hosts_csv host
+    hosts_csv="$($SG "incus list ${remote}: --format csv -c n" 2>/dev/null)" || return 1
+    [[ -n "$hosts_csv" ]] || return 1
+    for host in "$@"; do
+        grep -qxF -- "${host##*:}" <<<"$hosts_csv" || return 1
+    done
+}
+
 if [[ "$MODE" == selftest ]]; then
     pass=0
     fail=0
@@ -101,6 +115,57 @@ if [[ "$MODE" == selftest ]]; then
         echo "  PASS  cleanup finalizer shields restore"; pass=$((pass + 1))
     else
         echo "  FAIL  cleanup finalizer shields restore"; fail=$((fail + 1))
+    fi
+    # #12809: hermetic preflight check against a stub incus that enforces
+    # Incus CLI's --format / -f grammar (rejecting `-f name` and duplicate
+    # format flags) and verifies missing-host rejection.
+    tmp_base="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+    mkdir -p "$tmp_base" 2>/dev/null || true
+    if ! preflight_dir="$(mktemp -d "${tmp_base}/xpf-wire-nfn-preflight.XXXXXX")" || [[ -z "$preflight_dir" || ! -d "$preflight_dir" ]]; then
+        echo "  FAIL  preflight selftest tempdir creation"; fail=$((fail + 1))
+    else
+        mkdir -p "${preflight_dir}/bin"
+        cat >"${preflight_dir}/bin/incus" <<'INCUSSTUB'
+#!/usr/bin/env bash
+set -u
+[[ "${1:-}" == "list" ]] || { echo "unexpected verb: ${1:-}" >&2; exit 2; }
+shift
+fmt_seen=0
+while (($#)); do
+    case "$1" in
+    --format|-f)
+        (($# >= 2)) || { echo "Error: missing value for $1" >&2; exit 1; }
+        val="$2"
+        if ((fmt_seen)); then
+            echo "Error: duplicate format flag (${1} ${val})" >&2
+            exit 1
+        fi
+        case "$val" in
+        csv|json|table|yaml|compact|markdown) fmt_seen=1 ;;
+        *) echo "Error: Invalid value \"${val}\" for flag \"--format\"" >&2; exit 1 ;;
+        esac
+        shift 2 ;;
+    -c|--columns)
+        (($# >= 2)) || { echo "Error: missing value for $1" >&2; exit 1; }
+        shift 2 ;;
+    *: ) shift ;;
+    *) shift ;;
+    esac
+done
+printf 'xpf-userspace-fw0\ncluster-userspace-host\nxpf-mouse-target\n'
+INCUSSTUB
+        chmod +x "${preflight_dir}/bin/incus"
+        save_PATH="$PATH"
+        PATH="${preflight_dir}/bin:${save_PATH}"
+        SG="sh -c"
+        if wire_nat_frag_needed_preflight_hosts loss loss:xpf-userspace-fw0 loss:cluster-userspace-host loss:xpf-mouse-target &&
+            ! wire_nat_frag_needed_preflight_hosts loss loss:xpf-userspace-fw0 loss:missing-host; then
+            echo "  PASS  preflight incus list uses valid --format csv -c n and rejects missing hosts"; pass=$((pass + 1))
+        else
+            echo "  FAIL  preflight incus list host check"; fail=$((fail + 1))
+        fi
+        PATH="$save_PATH"
+        rm -rf "$preflight_dir"
     fi
     interface_config='set security nat source rule-set lan-to-wan rule snat then source-nat interface'
     pool_config=$'set security nat source rule-set lan-to-wan rule pool-snat then source-nat pool pool-snat-pool\nset security nat source pool pool-snat-pool address 172.16.80.8/32'
@@ -150,6 +215,7 @@ INCUS_REMOTE="${INCUS_REMOTE:-loss}"
 NODE="${NODE:-${FW0:-xpf-userspace-fw0}}"
 CLIENT_REF="${CLUSTER_LAN_HOST:-${INCUS_REMOTE}:cluster-userspace-host}"
 UNTRUST_HOST="${UNTRUST_HOST:-${MOUSE_TARGET_NAME}}"
+UNTRUST_HOST="${UNTRUST_HOST#*:}"
 UNTRUST_REF="${INCUS_REMOTE}:${UNTRUST_HOST}"
 CLIENT_IFACE="${CLIENT_IFACE:-eth0}"
 TARGET_IFACE="${TARGET_IFACE:-eth0}"
@@ -157,7 +223,7 @@ TARGET_IFACE="${TARGET_IFACE:-eth0}"
 # Lab fixture constants. E is reth0.80's address — preflight-asserted
 # against the live config below, not trusted. The probe is sized between
 # the fixture leg (1200) and the transit MTU (1500): 28 + 1372 = 1400.
-EGRESS_ADDR="${EGRESS_ADDR:-172.16.80.8}"
+EGRESS_ADDR="${EGRESS_ADDR:-${WAN_GW80_4:-172.16.80.8}}"
 TARGET_IP="${TARGET_IP:-${MOUSE_TARGET_V4}}"
 LAB_DST_NET="${LAB_DST_NET:-198.18.128.0/24}"
 LAB_DST="${LAB_DST:-198.18.128.1}"
@@ -183,6 +249,8 @@ sort_lines() { LC_ALL=C sort; }
 
 RESTORE_NEEDED=0
 TARGET_SETUP=0
+TARGET_CAP_STARTED=0
+CLIENT_CAP_STARTED=0
 PREV_FWD=""
 BASE_NAT=""
 BASE_RT=""
@@ -247,9 +315,15 @@ teardown_target() {
 
 cleanup() {
     trap '' EXIT INT TERM
-    # #16329: verified teardown of BOTH captures; survivor => failed.
-    wire_nfn_use_target; wire_capture_stop "$TARGET_CAP" || RESTORE_OK=0
-    wire_nfn_use_client; wire_capture_stop "$CLIENT_CAP" || RESTORE_OK=0
+    # #16329: verified teardown of any started capture; survivor => failed.
+    if ((TARGET_CAP_STARTED)); then
+        wire_nfn_use_target; wire_capture_stop "$TARGET_CAP" || RESTORE_OK=0
+        TARGET_CAP_STARTED=0
+    fi
+    if ((CLIENT_CAP_STARTED)); then
+        wire_nfn_use_client; wire_capture_stop "$CLIENT_CAP" || RESTORE_OK=0
+        CLIENT_CAP_STARTED=0
+    fi
     teardown_target
     restore_config
 }
@@ -261,9 +335,7 @@ trap wire_gate_finalize EXIT
 trap wire_gate_signal_abort INT TERM
 
 # ── preflight ────────────────────────────────────────────────────────
-for host in "$NODE" "$CLIENT_REF" "$UNTRUST_REF"; do
-    $SG "incus list ${INCUS_REMOTE}: --format csv -c n -f name" 2>/dev/null | grep -qx "${host##*:}" || fail_void env-void
-done
+wire_nat_frag_needed_preflight_hosts "$INCUS_REMOTE" "$NODE" "$CLIENT_REF" "$UNTRUST_REF" || fail_void env-void
 
 BASE_NAT="$(snapshot 'security nat source')"
 BASE_RT="$(snapshot 'routing-options static')"
@@ -317,10 +389,12 @@ sleep 3
 rm -f "$CLIENT_CAP" "$TARGET_CAP"
 wire_nfn_use_target
 wire_capture_preclean "$TARGET_CAP" || fail_void harness-void
-wire_capture_start "$TARGET_CAP" "$STEP_TIMEOUT" ${TARGET_IFACE} "icmp and host ${EGRESS_ADDR}" || fail_void harness-void
+TARGET_CAP_STARTED=1
+wire_capture_start "$TARGET_CAP" "$STEP_TIMEOUT" "${TARGET_IFACE}" "icmp and host ${EGRESS_ADDR}" || fail_void harness-void
 wire_nfn_use_client
 wire_capture_preclean "$CLIENT_CAP" || fail_void harness-void
-wire_capture_start "$CLIENT_CAP" "$STEP_TIMEOUT" ${CLIENT_IFACE} "icmp and src host ${TARGET_IP}" || fail_void harness-void
+CLIENT_CAP_STARTED=1
+wire_capture_start "$CLIENT_CAP" "$STEP_TIMEOUT" "${CLIENT_IFACE}" "icmp and src host ${TARGET_IP}" || fail_void harness-void
 sleep 2
 
 # Control: normal-size echo through the SAME non-zone rule-set; its reply
@@ -332,8 +406,10 @@ sleep 2
 
 # Verified stops BEFORE counting (#16329): unverified window = VOID.
 wire_nfn_use_target; wire_capture_stop "$TARGET_CAP" || fail_void harness-void
+TARGET_CAP_STARTED=0
 wire_capture_fetch "$TARGET_CAP" || fail_void harness-void
 wire_nfn_use_client; wire_capture_stop "$CLIENT_CAP" || fail_void harness-void
+CLIENT_CAP_STARTED=0
 wire_capture_fetch "$CLIENT_CAP" || fail_void harness-void
 
 # ── metrics ──────────────────────────────────────────────────────────

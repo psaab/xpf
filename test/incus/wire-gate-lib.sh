@@ -410,14 +410,21 @@ wire_capture_remote_base() {
 }
 wire_capture_start() {
 	local local_log="$1" lifetime="$2" iface="$3" filter="$4"
-	local base remote pidfile logfile
+	local base remote pidfile wdpidfile logfile
 	base="$(wire_capture_remote_base "$local_log")"
-	remote="${base}.remote.pcap"; pidfile="${base}.remote.pid"; logfile="${base}.remote.log"
+	remote="${base}.remote.pcap"; pidfile="${base}.remote.pid"; wdpidfile="${base}.remote.wdpid"; logfile="${base}.remote.log"
 	[[ "$lifetime" =~ ^[0-9]+$ ]] && ((10#$lifetime > 0)) || {
 		echo "wire-capture: invalid capture lifetime '$lifetime'" >&2; return 1; }
-	[[ "$filter" != *"'"* ]] || {
-		echo "wire-capture: filter must not contain a single quote" >&2; return 1; }
-	if ! "$WIRE_CAPTURE_EXEC" sh -c "rm -f '$remote' '$pidfile' '$logfile'; nohup tcpdump -i '$iface' -n -w '$remote' '$filter' >'$logfile' 2>&1 </dev/null & echo \$! >'$pidfile'; ( sleep $lifetime; kill -TERM \$(cat '$pidfile' 2>/dev/null) 2>/dev/null ) </dev/null >/dev/null 2>&1 & sleep 1; pid=\$(cat '$pidfile' 2>/dev/null || true); [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null" >/dev/null 2>&1; then
+	[[ "$base" != *"'"* && "$iface" != *"'"* && "$filter" != *"'"* ]] || {
+		echo "wire-capture: base, iface, and filter must not contain a single quote" >&2; return 1; }
+	# Verify tcpdump survives its initial 1s startup BEFORE spawning the
+	# detached watchdog (cleaning up `$pidfile` on start failure so no orphan
+	# watchdog or stale pidfile is left behind). Bind the watchdog to THIS
+	# capture's pid (`cap_pid`), chain `sleep` with `&&` so killing the sleep
+	# child aborts cleanly without signaling `cap_pid`, and carry `$pidfile`
+	# + `$wdpidfile` in the watchdog argv so reaping is safe against PID
+	# recycling (#11056).
+	if ! "$WIRE_CAPTURE_EXEC" sh -c "rm -f '$remote' '$pidfile' '$wdpidfile' '$logfile'; nohup tcpdump -i '$iface' -n -w '$remote' '$filter' >'$logfile' 2>&1 </dev/null & cap_pid=\$!; echo \"\$cap_pid\" >'$pidfile'; sleep 1; if [ -z \"\$cap_pid\" ] || ! kill -0 \"\$cap_pid\" 2>/dev/null; then rm -f '$pidfile'; exit 1; fi; nohup sh -c 'sleep \"\$1\" && [ \"\$(cat \"\$3\" 2>/dev/null)\" = \"\$2\" ] && kill -TERM \"\$2\" 2>/dev/null' wire-cap-wd '$lifetime' \"\$cap_pid\" '$pidfile' '$wdpidfile' </dev/null >/dev/null 2>&1 & echo \$! >'$wdpidfile'" >/dev/null 2>&1; then
 		echo "wire-capture: failed to start detached tcpdump (filter: $filter)" >&2
 		return 1
 	fi
@@ -426,16 +433,41 @@ wire_capture_start() {
 	return 0
 }
 
+# wire_capture_reap_watchdog <remote-base> — safely reap a recorded capture
+# watchdog without risking PID-recycling collisions, wait briefly for it to
+# exit, and remove its wdpidfile immediately.
+wire_capture_reap_watchdog() {
+	local base="$1" pidfile wdpidfile wdpid
+	pidfile="${base}.remote.pid"
+	wdpidfile="${base}.remote.wdpid"
+	wdpid="$(wire_capture_remote_pid "$wdpidfile")"
+	if [[ -n "$wdpid" ]]; then
+		"$WIRE_CAPTURE_EXEC" sh -c "wdpid='$wdpid'; pidfile='$pidfile'; wdpidfile='$wdpidfile'; if [ -r \"/proc/\$wdpid/cmdline\" ]; then args=\"\$(tr '\\0' ' ' <\"/proc/\$wdpid/cmdline\" 2>/dev/null || true)\"; else args=\"\$(ps -o args= -p \"\$wdpid\" 2>/dev/null || true)\"; fi; case \"\$args\" in *wire-cap-wd*\"\$pidfile\"*\"\$wdpidfile\"*) pkill -TERM -P \"\$wdpid\" -x sleep 2>/dev/null || true; kill -TERM \"\$wdpid\" 2>/dev/null || true; i=0; while [ \"\$i\" -lt 20 ] && kill -0 \"\$wdpid\" 2>/dev/null; do sleep 0.05 2>/dev/null || sleep 1; i=\$((i + 1)); done ;; esac; rm -f \"\$wdpidfile\"" >/dev/null 2>&1 || true
+	else
+		"$WIRE_CAPTURE_EXEC" rm -f "$wdpidfile" >/dev/null 2>&1 || true
+	fi
+}
+
 # wire_capture_preclean <local-text-log> — pre-flight sweep: if a prior
-# killed run left this gate's capture behind (pidfile present), stop
-# and verify it before starting a new one. rc 1 loud when a leftover
-# survives: the caller must VOID, never capture over a stale BPF filter.
+# killed run left this gate's capture or watchdog behind (pidfile or
+# wdpidfile present), stop/reap and verify before starting a new one.
+# rc 1 loud when a leftover tcpdump survives: the caller must VOID,
+# never capture over a stale BPF filter.
 wire_capture_preclean() {
-	local base pidfile
+	local base pidfile wdpidfile pid wdpid
 	base="$(wire_capture_remote_base "$1")"
 	pidfile="${base}.remote.pid"
-	[[ -n "$(wire_capture_remote_pid "$pidfile")" ]] || return 0
-	wire_capture_stop "$1"
+	wdpidfile="${base}.remote.wdpid"
+	pid="$(wire_capture_remote_pid "$pidfile")"
+	wdpid="$(wire_capture_remote_pid "$wdpidfile")"
+	if [[ -n "$pid" ]]; then
+		wire_capture_stop "$1"
+		return $?
+	fi
+	if [[ -n "$wdpid" ]]; then
+		wire_capture_reap_watchdog "$base"
+	fi
+	return 0
 }
 
 # wire_capture_ready <local-text-log> — rc 0 iff banner in remote log.
@@ -470,6 +502,7 @@ wire_capture_stop() {
 	local local_log="$1" base remote pidfile pid survivors i
 	base="$(wire_capture_remote_base "$local_log")"
 	remote="${base}.remote.pcap"; pidfile="${base}.remote.pid"
+	wire_capture_reap_watchdog "$base"
 	pid="$(wire_capture_remote_pid "$pidfile")"
 	if [[ -n "$pid" ]]; then
 		"$WIRE_CAPTURE_EXEC" sh -c "kill -TERM $pid" >/dev/null 2>&1 || true
@@ -504,8 +537,10 @@ wire_capture_stop() {
 # rc 1 (never silent success), and with NO stop at all the detached
 # watchdog lifetime must end it (harness-SIGKILL case).
 wire_capture_stub_selftest() {
-	local dir ok=0
-	dir="$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-wire-capstub.XXXXXX")" || return 1
+	local dir ok=0 tmp_base
+	tmp_base="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+	mkdir -p "$tmp_base" 2>/dev/null || true
+	dir="$(mktemp -d "${tmp_base}/xpf-wire-capstub.XXXXXX")" || return 1
 	mkdir -p "$dir/bin" "$dir/remote"
 	cat >"$dir/bin/incus" <<'STUB'
 #!/usr/bin/env bash
@@ -556,7 +591,7 @@ STUB
 	WIRE_CAPTURE_EXEC=stub_gate_exec
 	WIRE_CAPTURE_PULL=stub_gate_pull
 	wire_capture_set_remote_base "$dir/remote/cap"
-	local log="$dir/cap.txt" spid=""
+	local log="$dir/cap.txt" spid="" wdpid="" wd_sleep_pid="" waited=0
 	# 1) start + ready; stop via the recorded pid ends it.
 	STUB_IGNORE_TERM=0 PATH="$dir/bin:$save_PATH" wire_capture_start "$log" 30 any "udp and dst port 54901" || ok=1
 	wire_capture_ready "$log" || ok=1
@@ -573,11 +608,67 @@ STUB
 	# 3) No stop at all (harness SIGKILLed): watchdog lifetime ends it.
 	STUB_IGNORE_TERM=0 PATH="$dir/bin:$save_PATH" wire_capture_start "$log" 2 any "udp and dst port 54901" || ok=1
 	spid="$(wire_capture_remote_pid "$dir/remote/cap.remote.pid")"
-	local waited=0
+	waited=0
 	while [[ -n "$spid" ]] && kill -0 "$spid" 2>/dev/null && ((waited < 20)); do
 		sleep 0.5; waited=$((waited + 1))
 	done
 	if [[ -n "$spid" ]] && kill -0 "$spid" 2>/dev/null; then ok=1; fi
+	# 4a) Watchdog reaping proof (#11056): wire_capture_stop must immediately
+	#     reap the watchdog, its sleep child, and cap.remote.wdpid.
+	STUB_IGNORE_TERM=0 PATH="$dir/bin:$save_PATH" wire_capture_start "$log" 30 any "udp and dst port 54901" || ok=1
+	wdpid="$(wire_capture_remote_pid "$dir/remote/cap.remote.wdpid")"
+	[[ "$wdpid" =~ ^[0-9]+$ ]] && kill -0 "$wdpid" 2>/dev/null || ok=1
+	wd_sleep_pid=""
+	waited=0
+	while [[ -z "$wd_sleep_pid" && -n "$wdpid" ]] && ((waited < 20)); do
+		wd_sleep_pid="$(pgrep -P "$wdpid" -x sleep 2>/dev/null | head -n1 || true)"
+		[[ -n "$wd_sleep_pid" ]] && break
+		sleep 0.05; waited=$((waited + 1))
+	done
+	[[ "$wd_sleep_pid" =~ ^[0-9]+$ ]] && kill -0 "$wd_sleep_pid" 2>/dev/null || ok=1
+	wire_capture_stop "$log" || ok=1
+	if [[ -n "$wdpid" ]] && kill -0 "$wdpid" 2>/dev/null; then ok=1; fi
+	if [[ -n "$wd_sleep_pid" ]] && kill -0 "$wd_sleep_pid" 2>/dev/null; then ok=1; fi
+	if [[ -n "$wdpid" && -n "$(pgrep -P "$wdpid" 2>/dev/null || true)" ]]; then ok=1; fi
+	if [[ -e "$dir/remote/cap.remote.wdpid" ]]; then ok=1; fi
+	# 4b) Unreaped-watchdog cap_pid binding proof (#11056): remove wdpidfile
+	#     before stopping Capture 1 so its 4s watchdog stays alive across
+	#     Capture 2 startup and expires DURING Capture 2; Capture 2 must
+	#     survive (independently catches reverting to `kill -TERM $(cat pidfile)`).
+	STUB_IGNORE_TERM=0 PATH="$dir/bin:$save_PATH" wire_capture_start "$log" 4 any "udp and dst port 54901" || ok=1
+	wdpid="$(wire_capture_remote_pid "$dir/remote/cap.remote.wdpid")"
+	[[ "$wdpid" =~ ^[0-9]+$ ]] && kill -0 "$wdpid" 2>/dev/null || ok=1
+	rm -f "$dir/remote/cap.remote.wdpid"
+	wire_capture_stop "$log" || ok=1
+	[[ -n "$wdpid" ]] && kill -0 "$wdpid" 2>/dev/null || ok=1
+	STUB_IGNORE_TERM=0 PATH="$dir/bin:$save_PATH" wire_capture_start "$log" 30 any "udp and dst port 54902" || ok=1
+	spid="$(wire_capture_remote_pid "$dir/remote/cap.remote.pid")"
+	[[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null || ok=1
+	[[ -n "$wdpid" ]] && kill -0 "$wdpid" 2>/dev/null || ok=1
+	waited=0
+	while [[ -n "$wdpid" ]] && kill -0 "$wdpid" 2>/dev/null && ((waited < 20)); do
+		sleep 0.5; waited=$((waited + 1))
+	done
+	if [[ -n "$wdpid" ]] && kill -0 "$wdpid" 2>/dev/null; then ok=1; fi
+	if [[ -z "$spid" ]] || ! kill -0 "$spid" 2>/dev/null; then ok=1; fi
+	wire_capture_stop "$log" || ok=1
+	# 4c) wire_capture_preclean must reap an orphan watchdog even when
+	#     cap.remote.pid is absent.
+	STUB_IGNORE_TERM=0 PATH="$dir/bin:$save_PATH" wire_capture_start "$log" 30 any "udp and dst port 54903" || ok=1
+	spid="$(wire_capture_remote_pid "$dir/remote/cap.remote.pid")"
+	wdpid="$(wire_capture_remote_pid "$dir/remote/cap.remote.wdpid")"
+	if [[ -n "$spid" ]]; then
+		kill -TERM "$spid" 2>/dev/null || true
+		waited=0
+		while kill -0 "$spid" 2>/dev/null && ((waited < 20)); do
+			sleep 0.1; waited=$((waited + 1))
+		done
+	fi
+	rm -f "$dir/remote/cap.remote.pid"
+	[[ "$wdpid" =~ ^[0-9]+$ ]] && kill -0 "$wdpid" 2>/dev/null || ok=1
+	wire_capture_preclean "$log" || ok=1
+	if [[ -n "$wdpid" ]] && kill -0 "$wdpid" 2>/dev/null; then ok=1; fi
+	if [[ -e "$dir/remote/cap.remote.wdpid" ]]; then ok=1; fi
 	WIRE_CAPTURE_EXEC="$save_EXEC"; WIRE_CAPTURE_PULL="$save_PULL"
 	wire_capture_set_remote_base "$save_BASE"
 	unset STUB_REMOTE
