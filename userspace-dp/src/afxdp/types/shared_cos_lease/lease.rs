@@ -145,10 +145,22 @@ fn compute_shared_cos_lease_config_with_bank(
     // credit pool (`burst_bytes`) — outstanding credit can never exceed
     // available tokens, so flooring at the bank only relaxes the safety
     // margin, it does not raise the steady-state rate.
+    //
+    // #19051: a shaped root lease (`bank_floor == false`) accepts explicit
+    // small bursts down to one frame (`tx_frame_capacity`, via
+    // `cos_effective_burst_bytes`). Without a one-frame floor on
+    // `max_total_leased`, any root burst below 4 × `tx_frame_capacity`
+    // leaves `burst/4` below one max frame (at 4,096 B, cap = 1,024 < 1,500),
+    // preventing any worker from leasing enough credit to send a packet.
+    // Flooring at `min(max(bank_bytes, tx_frame_capacity), burst_bytes)`
+    // admits at least one max frame while keeping `max_total_leased <=
+    // burst_bytes`, leaving queue leases (`COS_EXACT_QUEUE_LEASE_BANK_BYTES
+    // >= tx_frame_capacity`) and large-burst `burst/4` caps unchanged.
+    let min_outstanding = bank_bytes.max(tx_frame_capacity() as u64).min(burst_bytes);
     let max_total_leased = burst_bytes
         .saturating_div(4)
         .min(max_frame_lease_bytes.saturating_mul(active_shards as u64))
-        .max(bank_bytes.min(burst_bytes));
+        .max(min_outstanding);
     debug_assert!(max_total_leased <= u32::MAX as u64);
     SharedCoSLeaseConfig {
         rate_bytes,

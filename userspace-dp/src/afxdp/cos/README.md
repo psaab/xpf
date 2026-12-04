@@ -405,8 +405,10 @@ mod.rs for further file-level breakdown.
     settle to publish the change.
   - Root credit on a root with an exact class (#18748). The shared root
     lease grants whoever asks first, up to its outstanding cap `C`
-    (`max_total_leased`, `burst / 4` at most), and credit a worker keeps in
-    `root.tokens` between drains is out of every other worker's reach. Two
+    (`max_total_leased`: `burst / 4` at most on bursts `>= 4 × tx_frame_capacity`,
+    floored at `min(tx_frame_capacity, burst)` since #19051 so a small explicit
+    root burst down to one frame still admits a full frame), and credit a worker
+    keeps in `root.tokens` between drains is out of every other worker's reach. Two
     mechanisms make "a worker holds root it cannot spend" impossible rather
     than detected after the fact:
     - Rule 2, no root credit held between drains

@@ -87,6 +87,55 @@ fn shared_cos_lease_config_clamps_burst_to_packed_range() {
     assert_eq!(lease.config.burst_bytes, u32::MAX as u64);
 }
 
+#[test]
+fn shared_cos_root_lease_small_burst_floors_outstanding_cap_at_frame_19051() {
+    let frame_cap = tx_frame_capacity() as u64;
+    let shaping = 25 * 1_000_000_000 / 8; // 25 Gb/s
+
+    // Explicit one-frame root burst: cap must admit a full max frame (4,096 B),
+    // not burst / 4 (1,024 B).
+    let one_frame = SharedCoSRootLease::new(shaping, frame_cap, 2);
+    assert_eq!(one_frame.max_total_leased(), frame_cap);
+    let granted = one_frame.acquire(1_000_000_000, frame_cap);
+    assert_eq!(
+        granted, frame_cap,
+        "one-frame root burst must grant a full frame"
+    );
+    let (avail, out, _) = shared_cos_lease_snapshot(&one_frame);
+    assert_eq!(avail + out, one_frame.config.burst_bytes);
+
+    // Sub-frame explicit burst (below tx_frame_capacity, above COS_ROOT_LEASE_MIN_BYTES):
+    // cap must clamp at burst_bytes so max_total_leased never exceeds the pool.
+    let sub_frame_burst = 2_000u64;
+    assert!(sub_frame_burst < frame_cap);
+    let sub_frame = SharedCoSRootLease::new(shaping, sub_frame_burst, 2);
+    assert_eq!(sub_frame.max_total_leased(), sub_frame_burst);
+    assert_eq!(sub_frame.acquire(1_000_000_000, 1_500), 1_500);
+    let (avail, out, _) = shared_cos_lease_snapshot(&sub_frame);
+    assert!(avail + out <= sub_frame.config.burst_bytes);
+
+    // Intermediate burst (between 1 and 4 frames): floored at one frame.
+    let mid = SharedCoSRootLease::new(shaping, 12_000, 2);
+    assert_eq!(mid.max_total_leased(), frame_cap);
+
+    // Large burst (>= 4 frames): burst / 4 cap is preserved unchanged.
+    for burst in [96_000u64, 256_000, 1_000_000] {
+        let large = SharedCoSRootLease::new(shaping, burst, 6);
+        assert_eq!(
+            large.max_total_leased(),
+            burst / 4,
+            "large burst {burst} must keep burst / 4 outstanding cap"
+        );
+    }
+
+    // Queue lease (bank_floor = true) keeps its N-frame bank floor unchanged.
+    let queue_lease = SharedCoSQueueLease::new(shaping, 96_000, 1);
+    assert_eq!(
+        queue_lease.acquire(1_000_000_000, u64::MAX),
+        COS_EXACT_QUEUE_LEASE_BANK_BYTES
+    );
+}
+
 // === #1229 Phase 6 v8 tests ===
 // Plan: docs/pr/1229-cross-worker-vtime/phase6-fair-lease.md (PLAN-READY).
 // Spine: PackedEpochGrant, seqlock rotation, two-CAS-rollback, tag-checked
