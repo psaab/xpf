@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // R-1: interior symlinks under wiped trees survive silently (#10100).
@@ -522,7 +523,7 @@ func TestZeroizeRenderedSweepRefusesTempSymlink10100(t *testing.T) {
 	target := filepath.Join(real, "temp-real")
 	tempBody := "render-temp " + renderedSecret10100
 	mustWrite(t, target, []byte(tempBody))
-	linkPath := filepath.Join(frrDir, ".frr.conf.tmp-abc123")
+	linkPath := filepath.Join(frrDir, fsatomic.TempPrefix("frr.conf")+"abc123")
 	mustSymlink(t, target, linkPath)
 	err := wipeRenderedConfigs(frrConf, swan, kea4, kea6)
 	var symErr *configstore.FactoryResetSymlinkError

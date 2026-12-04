@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // DefaultArchiveDir is the xpf-owned DEFAULT local config-archive directory —
@@ -972,7 +974,7 @@ func FactoryResetConfigDirWithSync(configDir, configBase string, syncDir func(st
 			strings.HasPrefix(name, "dhcpv6-duid-") ||
 			isTextRollbackSlot(name, configBase) ||
 			isOwnedFactoryResetBackup(name, configBase) ||
-			isFsatomicTemp(name) || isDay0StagedTemp(name) {
+			fsatomic.IsTempName(name) || isDay0StagedTemp(name) {
 			found, herr := CollectHardlinkedFiles(full, "")
 			hardlinks = append(hardlinks, found...)
 			fail(herr)
@@ -1155,23 +1157,6 @@ func isTextRollbackSlot(name, configBase string) bool {
 	return true
 }
 
-// isFsatomicTemp reports whether name is a crash-leaked fsatomic write temp —
-// the ".<base>.tmp-<random>" shape pkg/fsatomic gives every temp it creates
-// before the atomic rename (fsatomic.go createTemp: `"."+base+".tmp-"`). A
-// daemon killed between CreateTemp and the rename leaves one behind still
-// holding the FULL cleartext config text it was mid-writing (xpf.conf /
-// rescue.conf / a numbered rollback slot with IKE PSKs, WireGuard keys, SNMP
-// communities), and after a factory reset + reboot there is no next write to
-// that base to self-heal it (#5475). The glob is the exact one the configstore
-// NewDB sweep uses inside .configdb (db.go) — KEEP IN SYNC with fsatomic's temp
-// naming. It is intentionally narrow: only a dotfile that contains ".tmp-"
-// matches, so legitimate dotfiles (.config.journal, .config.journal.N) are left
-// for their own rules. The pattern is a constant, so Match never errors.
-func isFsatomicTemp(name string) bool {
-	ok, _ := filepath.Match(".*.tmp-*", name)
-	return ok
-}
-
 // isDay0StagedTemp reports whether name is a crash-leaked xpf-day0-config
 // staging file — the ".<base>.XXXXXX" shape scripts/image/xpf-day0-config
 // creates with mktemp (".xpf.conf.XXXXXX" for the durable install, and
@@ -1179,12 +1164,11 @@ func isFsatomicTemp(name string) bool {
 // rename. mktemp replaces the six X's with a random [A-Za-z0-9_] suffix,
 // so a loader killed between mktemp and the rename leaves one behind
 // holding the FULL cleartext config it was installing — the #15729
-// sibling of the fsatomic temp shape above. It is intentionally narrow:
+// sibling of the fsatomic temp shape (fsatomic.IsTempName). It is intentionally narrow:
 // the name must start with ".", contain a second "." before the suffix,
 // and carry exactly six alnum/underscore characters after the final dot,
-// so ".day0-config-applied", ".config.journal" and fsatomic
-// ".<base>.tmp-<rand>" names never match (fsatomic suffixes follow "-",
-// not ".").
+// so ".day0-config-applied", ".config.journal" and fsatomic temp names
+// never match (fsatomic suffixes follow "-", not ".").
 func isDay0StagedTemp(name string) bool {
 	if !strings.HasPrefix(name, ".") {
 		return false

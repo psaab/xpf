@@ -1,10 +1,14 @@
 package factoryreset
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // renderedTempSecret5509 stands in for the cleartext secret a crash-leaked
@@ -56,10 +60,10 @@ func TestZeroizeRenderedConfigsRemovesFsatomicTemps(t *testing.T) {
 	// Crash-leaked fsatomic temps — one per rendered base — each holding the
 	// full cleartext render. These are what the exact-path removal MISSES.
 	temps := []string{
-		filepath.Join(dir, "frr", ".frr.conf.tmp-abc123"),
-		filepath.Join(dir, "swanctl", ".xpf.conf.tmp-DEADBEEF"),
-		filepath.Join(dir, "kea", ".kea-dhcp4.conf.tmp-0f0f"),
-		filepath.Join(dir, "kea", ".kea-dhcp6.conf.tmp-1e1e"),
+		filepath.Join(dir, "frr", fsatomic.TempPrefix("frr.conf")+"abc123"),
+		filepath.Join(dir, "swanctl", fsatomic.TempPrefix("xpf.conf")+"DEADBEEF"),
+		filepath.Join(dir, "kea", fsatomic.TempPrefix("kea-dhcp4.conf")+"0f0f"),
+		filepath.Join(dir, "kea", fsatomic.TempPrefix("kea-dhcp6.conf")+"1e1e"),
 	}
 	for _, p := range temps {
 		mustWriteFile(t, p, marker)
@@ -98,6 +102,28 @@ func TestZeroizeRenderedConfigsRemovesFsatomicTemps(t *testing.T) {
 	if strings.Contains(string(got), renderedTempSecret5509) {
 		t.Errorf("frr.conf still carries the routing-auth secret after zeroize:\n%s", got)
 	}
+	// Real leaked temp via failed rename is also swept regardless of prefix shape (#17293).
+	var leaked string
+	stash := filepath.Join(t.TempDir(), "stashed-temp")
+	restore := fsatomic.SetRenameFileForTesting(func(oldpath, newpath string) error {
+		leaked = oldpath
+		if err := os.Rename(oldpath, stash); err != nil {
+			return fmt.Errorf("stash temp: %w", err)
+		}
+		return errors.New("simulated crash before rename")
+	})
+	werr := fsatomic.WriteFileAtomic(swanctlSnippet, marker, 0o600)
+	restore()
+	if werr == nil || leaked == "" {
+		t.Fatalf("expected failed rename to produce a leaked temp, err=%v leaked=%q", werr, leaked)
+	}
+	if err := os.Rename(stash, leaked); err != nil {
+		t.Fatalf("restore leaked temp: %v", err)
+	}
+	if err := wipeRenderedConfigs(frrConf, swanctlSnippet, kea4, kea6); err != nil {
+		t.Fatalf("wipeRenderedConfigs(leaked): %v", err)
+	}
+	assertAbsent(t, leaked)
 	// Bystanders untouched.
 	for _, p := range survivors {
 		if _, err := os.Stat(p); err != nil {

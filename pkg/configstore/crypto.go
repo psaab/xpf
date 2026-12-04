@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 const encryptedTreeFormat = "xpf-master-password-v1"
@@ -838,7 +839,7 @@ var syncMasterKeyFile = func(f *os.File) error { return f.Sync() }
 
 // masterKeyPublishAttempts bounds recreate retries when a concurrent NewDB
 // temp sweep deletes a live key temp between CreateTemp and Link (the sweep
-// matches `.*.tmp-*` unconditionally). The sweep is one-shot per NewDB, so
+// matches fsatomic.IsTempName unconditionally). The sweep is one-shot per NewDB, so
 // recreating converges; the bound keeps a vanishing directory fail-closed
 // and loud instead of looping.
 const masterKeyPublishAttempts = 3
@@ -879,7 +880,7 @@ func (db *DB) readOrCreateMasterKey() ([]byte, error) {
 	// winner's complete file. Durability matches WriteFileDurable (temp
 	// sync + close check + dir sync, key before any tree encrypted with
 	// it — this runs inside the encrypt step of writeTree, so the ordering
-	// is structural), and a crash-leaked temp matches the NewDB `.*.tmp-*`
+	// is structural), and a crash-leaked temp matches the NewDB fsatomic.IsTempName
 	// sweep. Owner-only 0600 is enforced explicitly like the old
 	// WriteFileDurable call (CreateTemp starts 0600 but umask could
 	// tighten it into unreadability).
@@ -900,7 +901,7 @@ func (db *DB) readOrCreateMasterKey() ([]byte, error) {
 	// writers — the upgrade window only.
 	dir := filepath.Dir(path)
 	for attempt := 0; ; attempt++ {
-		tmp, err := os.CreateTemp(dir, ".master.key.tmp-")
+		tmp, err := fsatomic.CreateTemp(dir, filepath.Base(path))
 		if err != nil {
 			return nil, fmt.Errorf("create master key temp in %s: %w", dir, err)
 		}

@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // TestFactoryResetConfigDirScopedToOwnedArtifacts5768 pins #5768 for the CLI /
@@ -40,15 +42,15 @@ func TestFactoryResetConfigDirScopedToOwnedArtifacts5768(t *testing.T) {
 	}
 	// xpf-owned config-state artifacts (must be erased — no secret retention).
 	owned := []string{
-		filepath.Join(dir, configBase),                 // the live config file
-		filepath.Join(dir, RescueConfigBase),           // rescue.conf
-		filepath.Join(dir, ".day0-config-applied"),     // literal loader stamp (#10740)
-		filepath.Join(dir, configBase+".1"),            // <base>.<N> text rollback slot
-		filepath.Join(dir, ".config.journal"),          // audit journal
-		filepath.Join(dir, ".config.journal.1"),        // rotated journal segment
-		filepath.Join(dir, ".xpf.conf.tmp-abc123"),     // fsatomic crash temp
-		filepath.Join(dir, ".configdb", "master.key"),  // AES-GCM key
-		filepath.Join(dir, ".configdb", "active.json"), // SSOT
+		filepath.Join(dir, configBase),                               // the live config file
+		filepath.Join(dir, RescueConfigBase),                         // rescue.conf
+		filepath.Join(dir, ".day0-config-applied"),                   // literal loader stamp (#10740)
+		filepath.Join(dir, configBase+".1"),                          // <base>.<N> text rollback slot
+		filepath.Join(dir, ".config.journal"),                        // audit journal
+		filepath.Join(dir, ".config.journal.1"),                      // rotated journal segment
+		filepath.Join(dir, fsatomic.TempPrefix("xpf.conf")+"abc123"), // fsatomic crash temp
+		filepath.Join(dir, ".configdb", "master.key"),                // AES-GCM key
+		filepath.Join(dir, ".configdb", "active.json"),               // SSOT
 	}
 	for _, p := range owned {
 		if err := os.WriteFile(p, secret, 0o600); err != nil {

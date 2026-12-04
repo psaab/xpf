@@ -31,6 +31,26 @@ The project's single source of truth for replace-a-file-on-disk writes
   cut could otherwise drop the whole just-created directory (PR #1900
   code-r1). Zero fsyncs when the path already exists.
 
+## Temp-file naming contract (#17293)
+
+Every crash-temp producer and sweeper in the repository derives its temp
+names and match rules from `pkg/fsatomic` rather than hardcoding a temp
+pattern literal:
+
+- `TempPrefix(target)` — returns the canonical temp filename prefix for
+  `target` (`"." + filepath.Base(target) + ".tmp-"`). Single-target
+  sweepers match directory entries with `strings.HasPrefix(name,
+  fsatomic.TempPrefix(target))`.
+- `IsTempName(name)` — reports whether a directory entry name matches any
+  `fsatomic` temp filename (rejecting `""`, `.`, `..`, path separators,
+  empty-base names, and non-temp files). Directory-wide sweeps (`NewDB`,
+  factory-reset sweeps) filter entries with `fsatomic.IsTempName`.
+- `CreateTemp(dir, base)` — creates a temp file in `dir` via
+  `os.CreateTemp(dir, TempPrefix(base))` for callers that need a custom
+  publish step (for example `link(2)` publish of `master.key` in
+  `pkg/configstore/crypto.go`) while staying inside the shared sweep
+  contract.
+
 ## Persistence classes
 
 Defined in `docs/engineering-style.md` ("Persistence classes"); the class
@@ -80,10 +100,11 @@ FRR now delegates here.
 - **Hardlinks**: rename breaks `nlink>1` write-through (other links keep
   the old inode). No call site hardlinks these files; documented, not
   guarded.
-- **Crash-leaked temps**: temp files (`.<base>.tmp-*`) are removed on
-  every in-process failure path, but a crash can leak them. Owners of
-  frequently-rewritten directories sweep on startup (configstore `NewDB`
-  does for `.configdb`).
+- **Crash-leaked temps**: temp files (named by `TempPrefix` and matched
+  by `IsTempName`) are removed on every in-process failure path, but a
+  crash can leak them. Owners of frequently-rewritten directories sweep
+  on startup (configstore `NewDB` does for `.configdb`) and factory reset
+  sweeps them using `IsTempName` / `TempPrefix`.
 - **Post-rename file fsync**: redundant — the temp-fd fsync already
   flushed data+metadata; the dir fsync makes the rename durable.
 - **EINTR loops**: Go's `os.File.Sync` retries EINTR internally

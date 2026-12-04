@@ -68,6 +68,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -179,6 +180,50 @@ var (
 	// production code must never mutate it.
 	afterRemoveSyncDir = SyncDir
 )
+
+// Temp file naming contract (#17293): single source of truth shared by
+// fsatomic's own writers and every crash-temp producer/sweeper in the repo.
+const (
+	tempLeading = "."
+	tempMarker  = ".tmp-"
+)
+
+// TempPrefix returns the filename prefix fsatomic uses for temporary staging
+// files targeting target (a path or base filename):
+// "." + filepath.Base(target) + ".tmp-".
+//
+// Sweepers scoped to one target file should match directory entry names with
+// strings.HasPrefix(name, fsatomic.TempPrefix(target)).
+func TempPrefix(target string) string {
+	return tempLeading + filepath.Base(target) + tempMarker
+}
+
+// IsTempName reports whether name is a bare directory-entry filename produced
+// by fsatomic's TempPrefix + random suffix naming. It rejects empty names,
+// ".", "..", path separators, non-temp names, and names with an empty base
+// before the temp marker.
+func IsTempName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsRune(name, '/') || strings.ContainsRune(name, filepath.Separator) {
+		return false
+	}
+	rest, ok := strings.CutPrefix(name, tempLeading)
+	if !ok {
+		return false
+	}
+	return strings.LastIndex(rest, tempMarker) > 0
+}
+
+// CreateTemp creates a new temporary file in dir using fsatomic's canonical
+// temp naming for base (TempPrefix(base) + random suffix). Callers that stage
+// a file before a custom publish step (such as link(2) publish of master.key)
+// should use CreateTemp rather than hardcoding os.CreateTemp with a duplicated
+// pattern, so every fsatomic temp sweep recognizes the file automatically.
+func CreateTemp(dir, base string) (*os.File, error) {
+	return createTemp(dir, TempPrefix(base))
+}
 
 // WriteFileAtomic replaces path with data via create-temp-in-same-dir,
 // write, fchmod, close-with-error-check, rename. Namespace atomicity
@@ -361,7 +406,7 @@ func writeFile(path string, data []byte, perm os.FileMode, durable bool, opts ..
 	}
 
 	dir := filepath.Dir(target)
-	tmp, err := createTemp(dir, "."+filepath.Base(target)+".tmp-")
+	tmp, err := CreateTemp(dir, target)
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}

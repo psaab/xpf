@@ -15,12 +15,12 @@ import (
 // staged for the shrink-guard high-water history at path but never renamed
 // over it by a crashed save, without removing anything. Backs both the
 // zeroize erase sweep and post-sweep verification so the match rule has one
-// definition. Every durable save stages the full history JSON in a
-// ".<base>.tmp-*" file first, so a temp orphaned by a crash holds prior-tenant
+// definition. Every durable save stages the full history JSON in an fsatomic
+// temp file first, so a temp orphaned by a crash holds prior-tenant
 // feed epochs a canonical-only erase would hand to the next tenant.
 func ListShrinkHistoryCrashTemps(path string) ([]string, error) {
 	dir := filepath.Dir(path)
-	prefix := "." + filepath.Base(path) + ".tmp-"
+	prefix := fsatomic.TempPrefix(path)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

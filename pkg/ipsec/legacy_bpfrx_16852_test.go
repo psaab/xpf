@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // #16852 (R3-B02-02): the bpfrx->xpf rename (b67f80edf9) changed the managed
@@ -174,8 +176,8 @@ func TestLegacyBpfrxRemovedBeforeApply16852(t *testing.T) {
 func TestLegacyBpfrxRemovedByClear16852(t *testing.T) {
 	dir := t.TempDir()
 	legacy := mustWriteLegacy(t, dir, LegacyBPFRXConfFile, legacySnippet16852)
-	temp := mustWriteLegacy(t, dir, "."+LegacyBPFRXConfFile+".tmp-16852", legacySnippet16852)
-	otherTemp := mustWriteLegacy(t, dir, ".xpf.conf.tmp-999", "x")
+	temp := mustWriteLegacy(t, dir, fsatomic.TempPrefix(LegacyBPFRXConfFile)+"16852", legacySnippet16852)
+	otherTemp := mustWriteLegacy(t, dir, fsatomic.TempPrefix("xpf.conf")+"999", "x")
 	rec := &legacyRecorder16852{dir: dir}
 	m := NewWithConfigDir(dir)
 	m.swanctl = rec.run

@@ -266,7 +266,7 @@ func (m *Manager) removeLegacySwanctlSnippet() error {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasPrefix(name, "."+LegacyBPFRXConfFile+".tmp-") {
+		if !strings.HasPrefix(name, fsatomic.TempPrefix(LegacyBPFRXConfFile)) {
 			continue
 		}
 		p := filepath.Join(m.configDir, name)

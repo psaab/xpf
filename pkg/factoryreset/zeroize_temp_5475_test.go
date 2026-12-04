@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // wipeTempMarker5475 stands in for the IKE PSK / WireGuard key / SNMP
@@ -28,10 +30,10 @@ func TestZeroizeConfigDirRemovesFsatomicTemps(t *testing.T) {
 	marker := []byte(wipeTempMarker5475)
 
 	temps := []string{
-		filepath.Join(dir, ".xpf.conf.tmp-abc123"),
-		filepath.Join(dir, ".rescue.conf.tmp-DEADBEEF"),
-		filepath.Join(dir, ".xpf.conf.1.tmp-0f0f"),
-		filepath.Join(dir, "..config.journal.tmp-99"),
+		filepath.Join(dir, fsatomic.TempPrefix("xpf.conf")+"abc123"),
+		filepath.Join(dir, fsatomic.TempPrefix("rescue.conf")+"DEADBEEF"),
+		filepath.Join(dir, fsatomic.TempPrefix("xpf.conf.1")+"0f0f"),
+		filepath.Join(dir, fsatomic.TempPrefix(".config.journal")+"99"),
 	}
 	for _, p := range temps {
 		mustWriteFile(t, p, marker)
@@ -58,18 +60,18 @@ func TestZeroizeConfigDirRemovesFsatomicTemps(t *testing.T) {
 	}
 }
 
-// TestIsFsatomicTempGRPC pins the gRPC-side recognizer (kept in sync with the
-// configstore sibling) so the two factory-reset paths sweep the identical
-// ".<base>.tmp-<rand>" shape without eating legitimate dotfiles.
+// TestIsFsatomicTempGRPC pins the gRPC-side recognizer (fsatomic.IsTempName)
+// so the factory-reset paths sweep the identical fsatomic temp shape without
+// eating legitimate dotfiles.
 func TestIsFsatomicTempGRPC(t *testing.T) {
 	cases := []struct {
 		name string
 		want bool
 	}{
-		{".xpf.conf.tmp-abc123", true},
-		{".rescue.conf.tmp-DEADBEEF", true},
-		{".xpf.conf.1.tmp-0f0f", true},
-		{"..config.journal.tmp-99", true},
+		{fsatomic.TempPrefix("xpf.conf") + "abc123", true},
+		{fsatomic.TempPrefix("rescue.conf") + "DEADBEEF", true},
+		{fsatomic.TempPrefix("xpf.conf.1") + "0f0f", true},
+		{fsatomic.TempPrefix(".config.journal") + "99", true},
 		{"xpf.conf", false},
 		{"xpf.conf.1", false},
 		{".config.journal", false},
@@ -80,8 +82,8 @@ func TestIsFsatomicTempGRPC(t *testing.T) {
 		{".tmp-abc", false},
 	}
 	for _, tc := range cases {
-		if got := isFsatomicTemp(tc.name); got != tc.want {
-			t.Errorf("isFsatomicTemp(%q) = %v, want %v", tc.name, got, tc.want)
+		if got := fsatomic.IsTempName(tc.name); got != tc.want {
+			t.Errorf("fsatomic.IsTempName(%q) = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

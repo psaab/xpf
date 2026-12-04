@@ -564,9 +564,15 @@ func TestMasterKeyPublishRetriesSweptTemp_9898(t *testing.T) {
 	if err != nil || string(stored) != string(key) {
 		t.Fatalf("stored key mismatch: %v", err)
 	}
-	stale, err := filepath.Glob(filepath.Join(dbDir, ".*.tmp-*"))
+	entries, err := os.ReadDir(dbDir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var stale []string
+	for _, e := range entries {
+		if fsatomic.IsTempName(e.Name()) {
+			stale = append(stale, e.Name())
+		}
 	}
 	if len(stale) != 0 {
 		t.Fatalf("leaked key temps: %v", stale)

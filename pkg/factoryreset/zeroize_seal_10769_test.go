@@ -16,6 +16,7 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/dhcpserver"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // isolateZeroizeSealPaths redirects every F6 system-path leg, including the
@@ -861,13 +862,13 @@ func TestPerformZeroizeErasesStateCrashTemps10769(t *testing.T) {
 	// Crash-orphaned fsatomic temps beside trusted-empty canonicals: full
 	// state JSON from a save that never renamed.
 	mustWriteFile(t, wipeDDNSLeaseStatePath, []byte(`{"version":1,"records":[]}`))
-	ddnsTemp := filepath.Join(filepath.Dir(wipeDDNSLeaseStatePath), ".dhcp-ddns-state.json.tmp-999")
+	ddnsTemp := filepath.Join(filepath.Dir(wipeDDNSLeaseStatePath), fsatomic.TempPrefix(wipeDDNSLeaseStatePath)+"999")
 	mustWriteFile(t, ddnsTemp, []byte(`{"version":1,"records":[{"fqdn":"tenant.example"}]}`))
 	mustWriteFile(t, wipeIPsecStatePath, []byte(`{"loaded":[],"pending_terminate":[]}`))
-	ipsecTemp := filepath.Join(filepath.Dir(wipeIPsecStatePath), ".ipsec-conn-state.json.tmp-999")
+	ipsecTemp := filepath.Join(filepath.Dir(wipeIPsecStatePath), fsatomic.TempPrefix(wipeIPsecStatePath)+"999")
 	mustWriteFile(t, ipsecTemp, []byte(`{"loaded":["site-a"]}`))
 	mustWriteFile(t, wipeEthtoolForcedRegistryPath, []byte(`["ge-0-0-3"]`))
-	ethtoolTemp := filepath.Join(filepath.Dir(wipeEthtoolForcedRegistryPath), "."+filepath.Base(wipeEthtoolForcedRegistryPath)+".tmp-999")
+	ethtoolTemp := filepath.Join(filepath.Dir(wipeEthtoolForcedRegistryPath), fsatomic.TempPrefix(wipeEthtoolForcedRegistryPath)+"999")
 	mustWriteFile(t, ethtoolTemp, []byte(`["ge-0-0-4"]`))
 
 	if err := PerformZeroizeWipe(configDir, "xpf.conf", ""); err != nil {

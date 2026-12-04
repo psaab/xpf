@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/fsatomic"
 	"golang.org/x/sys/unix"
 )
 
@@ -460,7 +461,7 @@ func writeRSSBootKeyFile(path, bootID string, key [rssHashKeySize]byte) error {
 		if _, err := io.ReadFull(cryptorand.Reader, suffix[:]); err != nil {
 			return fmt.Errorf("generate temp suffix: %w", err)
 		}
-		candidate := fmt.Sprintf(".%s.tmp-%s", base, hex.EncodeToString(suffix[:]))
+		candidate := fsatomic.TempPrefix(base) + hex.EncodeToString(suffix[:])
 		fd, oerr := openatNoEINTR(
 			dirfd,
 			candidate,

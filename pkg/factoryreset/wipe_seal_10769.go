@@ -167,7 +167,7 @@ var wipeSealMapping = map[string]wipeSealDisposition{
 // as the canonical state and must not survive factory reset.
 func listNoRedirectsCaptureCrashTemps(path string) ([]string, error) {
 	dir := filepath.Dir(path)
-	prefix := "." + filepath.Base(path) + ".tmp-"
+	prefix := fsatomic.TempPrefix(path)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -454,7 +454,7 @@ func wipeImageSealResidue() error {
 
 func listEthtoolForcedRegistryCrashTemps(path string) ([]string, error) {
 	dir := filepath.Dir(path)
-	prefix := "." + filepath.Base(path) + ".tmp-"
+	prefix := fsatomic.TempPrefix(path)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // TestEraseConnStateIfEmptyParity17171: the ipsec erase entry point must
@@ -22,7 +23,7 @@ func TestEraseConnStateIfEmptyParity17171(t *testing.T) {
 			t.Fatal(err)
 		}
 		target := filepath.Join(dir, "outside.txt")
-		link := filepath.Join(dir, ".ipsec-conn-state.json.tmp-1")
+		link := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		if err := os.WriteFile(target, []byte("tenant"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -45,7 +46,7 @@ func TestEraseConnStateIfEmptyParity17171(t *testing.T) {
 		if err := os.WriteFile(path, []byte(`{"loaded":[],"pending_terminate":[]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		temp := filepath.Join(dir, ".ipsec-conn-state.json.tmp-1")
+		temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		if err := os.WriteFile(temp, []byte("temp"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +77,7 @@ func TestEraseConnStateIfEmptyHistoricWording17171(t *testing.T) {
 		if err := os.WriteFile(path, []byte(`{"loaded":[],"pending_terminate":[]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		temp := filepath.Join(dir, ".ipsec-conn-state.json.tmp-1")
+		temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		sibling := filepath.Join(dir, "sibling.json")
 		if err := os.WriteFile(temp, []byte("temp"), 0o600); err != nil {
 			t.Fatal(err)

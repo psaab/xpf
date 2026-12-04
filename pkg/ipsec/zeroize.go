@@ -40,7 +40,7 @@ func CheckConnStateEmpty(path string) error {
 // manager has successfully cleared loaded connections and termination or
 // deferred-initiation debt.
 // Crash-leaked fsatomic write temps for the store are removed with it: every
-// durable save stages full state JSON in a .<base>.tmp-* file first, so a
+// durable save stages full state JSON in an fsatomic temp file first, so a
 // temp orphaned by a crash holds tenant connection names a canonical-only
 // erase would hand to the next tenant. Hardlinked canonicals and temps are
 // refused before unlinking (FactoryResetHardlinkError with the inode
@@ -88,7 +88,7 @@ func EraseConnStateIfEmpty(path string) error {
 // match rule has one definition.
 func ListCrashTemps(path string) ([]string, error) {
 	dir := filepath.Dir(path)
-	prefix := "." + filepath.Base(path) + ".tmp-"
+	prefix := fsatomic.TempPrefix(path)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -105,7 +105,7 @@ func ListCrashTemps(path string) ([]string, error) {
 	return out, nil
 }
 
-// sweepCrashTemps removes crash-leaked fsatomic write temps (".<base>.tmp-*")
+// sweepCrashTemps removes crash-leaked fsatomic write temps (fsatomic.TempPrefix)
 // staged for path but never renamed over it by a crashed save. Scoped to
 // this store's base name so another writer's temps in the shared directory
 // are untouched. A symlinked temp fails closed for operator inspection.

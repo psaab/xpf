@@ -2,18 +2,20 @@ package feeds
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 func TestEraseShrinkHistoryCrashTempsRefusesSymlink(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "feed-shrink-history.json")
-	temp := filepath.Join(dir, ".feed-shrink-history.json.tmp-1")
+	temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 	target := filepath.Join(dir, "outside.json")
 	if err := os.WriteFile(target, []byte("prior tenant"), 0o600); err != nil {
 		t.Fatal(err)
@@ -36,7 +38,7 @@ func TestEraseShrinkHistoryCrashTempsRefusesSymlink(t *testing.T) {
 func TestEraseShrinkHistoryCrashTempsRefusesHardlink(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "feed-shrink-history.json")
-	temp := filepath.Join(dir, ".feed-shrink-history.json.tmp-1")
+	temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 	sibling := filepath.Join(dir, "sibling.json")
 	if err := os.WriteFile(temp, []byte("prior tenant"), 0o600); err != nil {
 		t.Fatal(err)
@@ -68,7 +70,7 @@ func TestEraseShrinkHistoryCrashTempsHistoricWording17171(t *testing.T) {
 	t.Run("symlinked temp keeps historic wording", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "feed-shrink-history.json")
-		temp := filepath.Join(dir, ".feed-shrink-history.json.tmp-1")
+		temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		target := filepath.Join(dir, "outside.json")
 		if err := os.WriteFile(target, []byte("prior tenant"), 0o600); err != nil {
 			t.Fatal(err)
@@ -85,7 +87,7 @@ func TestEraseShrinkHistoryCrashTempsHistoricWording17171(t *testing.T) {
 	t.Run("hardlinked temp keeps historic wording", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "feed-shrink-history.json")
-		temp := filepath.Join(dir, ".feed-shrink-history.json.tmp-1")
+		temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		sibling := filepath.Join(dir, "sibling.json")
 		if err := os.WriteFile(temp, []byte("prior tenant"), 0o600); err != nil {
 			t.Fatal(err)
@@ -115,4 +117,32 @@ func TestEraseShrinkHistoryCrashTempsHistoricWording17171(t *testing.T) {
 			t.Fatalf("list failure = %q, want a single 'feeds: inspect shrink-history directory' prefix", err)
 		}
 	})
+}
+
+func TestEraseShrinkHistoryCrashTempsRemovesRealLeakedTemp17293(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "feed-shrink-history.json")
+	var leaked string
+	stash := filepath.Join(t.TempDir(), "stashed-temp")
+	restore := fsatomic.SetRenameFileForTesting(func(oldpath, newpath string) error {
+		leaked = oldpath
+		if err := os.Rename(oldpath, stash); err != nil {
+			return fmt.Errorf("stash temp: %w", err)
+		}
+		return errors.New("simulated crash before rename")
+	})
+	werr := fsatomic.WriteFileDurable(path, []byte(`[{"name":"tenant-feed","count":1}]`), 0o600)
+	restore()
+	if werr == nil || leaked == "" {
+		t.Fatalf("expected failed rename to produce a leaked temp, err=%v leaked=%q", werr, leaked)
+	}
+	if err := os.Rename(stash, leaked); err != nil {
+		t.Fatalf("restore leaked temp: %v", err)
+	}
+	if err := EraseShrinkHistoryCrashTemps(path); err != nil {
+		t.Fatalf("EraseShrinkHistoryCrashTemps: %v", err)
+	}
+	if _, err := os.Lstat(leaked); !os.IsNotExist(err) {
+		t.Fatalf("real leaked fsatomic temp %s survived: %v", leaked, err)
+	}
 }

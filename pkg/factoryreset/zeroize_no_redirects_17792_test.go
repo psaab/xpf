@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 func TestZeroizeErasesNoRedirectsCapture17792(t *testing.T) {
@@ -18,7 +20,7 @@ func TestZeroizeErasesNoRedirectsCapture17792(t *testing.T) {
 	capturePath := filepath.Join(root, "var", "lib", "xpf", "no-redirects-capture.json")
 	captureBytes := []byte(`{"version":1,"values":{"ipv4/conf/r0/send_redirects":"0"}}`)
 	mustWriteFile(t, capturePath, captureBytes)
-	captureTemp := filepath.Join(filepath.Dir(capturePath), "."+filepath.Base(capturePath)+".tmp-999")
+	captureTemp := filepath.Join(filepath.Dir(capturePath), fsatomic.TempPrefix(capturePath)+"999")
 	mustWriteFile(t, captureTemp, captureBytes)
 	helperPath := filepath.Join(root, "custom", "userspace-dp.json")
 	if err := PerformZeroizeWipeUngated(configDir, "xpf.conf", "", ZeroizeLogInventory{}, helperPath); err != nil {
@@ -51,7 +53,7 @@ func TestFinalEraseVerificationCatchesNoRedirectCaptureCrashTemp17792(t *testing
 	root := t.TempDir()
 	restore := RedirectWipePathsForTesting(root)
 	t.Cleanup(restore)
-	tempPath := filepath.Join(filepath.Dir(wipeNoRedirectsCapturePath), "."+filepath.Base(wipeNoRedirectsCapturePath)+".tmp-999")
+	tempPath := filepath.Join(filepath.Dir(wipeNoRedirectsCapturePath), fsatomic.TempPrefix(wipeNoRedirectsCapturePath)+"999")
 	mustWriteFile(t, tempPath, []byte(`{"version":1,"values":{"ipv4/conf/r0/send_redirects":"0"}}`))
 
 	err := wipeFinalEraseVerification(wipeComplete)

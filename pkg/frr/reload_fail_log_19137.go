@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // DefaultReloadFailLogInterval19137 is the steady-state WARN cadence during a
@@ -231,11 +233,11 @@ func fsErrorClass19137(err error) (string, bool) {
 }
 
 // normalizeTempSuffix19137 replaces per-attempt temp-file random suffixes
-// (such as fsatomic's ".frr.conf.tmp-384729104") with ".tmp-*" so fallback
-// string classification stays stable across retries (#19137).
+// (such as fsatomic's per-attempt suffix after TempPrefix) with a wildcard so
+// fallback string classification stays stable across retries (#19137).
 func normalizeTempSuffix19137(s string) string {
-	const marker = ".tmp-"
-	if !strings.Contains(s, marker) {
+	_, marker, ok := strings.Cut(fsatomic.TempPrefix("x"), "x")
+	if !ok || marker == "" || !strings.Contains(s, marker) {
 		return s
 	}
 	var b strings.Builder

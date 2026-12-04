@@ -4,7 +4,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // #15729 legs 2+3: FactoryResetArchiveDir must erase the xpf-owned DEFAULT
@@ -98,13 +102,52 @@ func TestIsDay0StagedTemp(t *testing.T) {
 		{"xpf.conf.Ab12Cd", false},
 		{".xpf.conf.Ab12CdEf", false},
 		{".xpf.conf.Ab1", false},
-		{".xpf.conf.tmp-abc123", false},
+		{fsatomic.TempPrefix("xpf.conf") + "abc123", false},
 		{".xpf.conf.Ab12!d", false},
 		{".Ab12Cd", false},
 	}
 	for _, tc := range cases {
 		if got := isDay0StagedTemp(tc.name); got != tc.want {
 			t.Errorf("isDay0StagedTemp(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestIsDay0StagedTempMatchesScriptContract17293 reads the real
+// scripts/image/xpf-day0-config shell loader and verifies that every mktemp
+// staging template it creates inside $XPF_DIR / $dir matches isDay0StagedTemp,
+// pinning the shell-producer / Go-sweeper contract against drift (#17293).
+func TestIsDay0StagedTempMatchesScriptContract17293(t *testing.T) {
+	scriptPath := filepath.Join("..", "..", "scripts", "image", "xpf-day0-config")
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", scriptPath, err)
+	}
+	// Match mktemp templates targeting $XPF_DIR/... or $dir/...
+	re := regexp.MustCompile(`mktemp\s+"(?:\$XPF_DIR|\$dir)/([^"]+)"`)
+	matches := re.FindAllStringSubmatch(string(raw), -1)
+	if len(matches) < 2 {
+		t.Fatalf("expected at least 2 config-dir mktemp templates in %s, found %d", scriptPath, len(matches))
+	}
+	for _, m := range matches {
+		tmpl := m[1]
+		samples := []string{tmpl}
+		if strings.Contains(tmpl, "$base") {
+			samples = []string{
+				strings.ReplaceAll(tmpl, "$base", "xpf.conf"),
+				strings.ReplaceAll(tmpl, "$base", "node-id"),
+				strings.ReplaceAll(tmpl, "$base", ".day0-config-applied"),
+			}
+		}
+		for _, sample := range samples {
+			if !isDay0StagedTemp(sample) {
+				t.Errorf("isDay0StagedTemp(%q) = false for mktemp template %q in %s", sample, tmpl, scriptPath)
+			}
+			// Simulate mktemp replacing XXXXXX with realistic random chars.
+			concrete := strings.ReplaceAll(sample, "XXXXXX", "a9B_2z")
+			if !isDay0StagedTemp(concrete) {
+				t.Errorf("isDay0StagedTemp(%q) = false for concrete mktemp name from %q in %s", concrete, tmpl, scriptPath)
+			}
 		}
 	}
 }

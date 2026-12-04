@@ -17,6 +17,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/feeds"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // Zeroize must not leave the feed shrink-guard high-water history behind
@@ -155,7 +156,7 @@ func assertHistoryErased12170(t *testing.T, historyPath string) {
 }
 func seedFeedHistoryCrashTemp12170(t *testing.T, historyPath string) string {
 	t.Helper()
-	tempPath := filepath.Join(filepath.Dir(historyPath), "."+filepath.Base(historyPath)+".tmp-seeded")
+	tempPath := filepath.Join(filepath.Dir(historyPath), fsatomic.TempPrefix(historyPath)+"seeded")
 	if err := os.MkdirAll(filepath.Dir(historyPath), 0o700); err != nil {
 		t.Fatal(err)
 	}

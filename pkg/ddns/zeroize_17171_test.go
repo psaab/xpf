@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // TestEraseStateIfEmptyParity17171: the ddns erase entry point must behave
@@ -21,7 +22,7 @@ func TestEraseStateIfEmptyParity17171(t *testing.T) {
 			t.Fatal(err)
 		}
 		target := filepath.Join(dir, "outside.txt")
-		link := filepath.Join(dir, ".dhcp-ddns-state.json.tmp-1")
+		link := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		if err := os.WriteFile(target, []byte("tenant"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -44,7 +45,7 @@ func TestEraseStateIfEmptyParity17171(t *testing.T) {
 		if err := os.WriteFile(path, []byte(`{"version":1,"records":[]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		temp := filepath.Join(dir, ".dhcp-ddns-state.json.tmp-1")
+		temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		if err := os.WriteFile(temp, []byte("temp"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +77,7 @@ func TestEraseStateIfEmptyHistoricWording17171(t *testing.T) {
 		if err := os.WriteFile(path, []byte(`{"version":1,"records":[]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		temp := filepath.Join(dir, ".dhcp-ddns-state.json.tmp-1")
+		temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		sibling := filepath.Join(dir, "sibling.json")
 		if err := os.WriteFile(temp, []byte("temp"), 0o600); err != nil {
 			t.Fatal(err)

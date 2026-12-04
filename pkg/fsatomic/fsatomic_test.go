@@ -41,12 +41,18 @@ func mustRead(t *testing.T, path string) string {
 // assertNoTemps fails when a writer leaked its temp file.
 func assertNoTemps(t *testing.T, dir string) {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dir, ".*.tmp-*"))
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("glob: %v", err)
+		t.Fatalf("readdir %s: %v", dir, err)
 	}
-	if len(matches) != 0 {
-		t.Fatalf("leaked temp files: %v", matches)
+	var leaked []string
+	for _, e := range entries {
+		if IsTempName(e.Name()) {
+			leaked = append(leaked, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(leaked) != 0 {
+		t.Fatalf("leaked temp files: %v", leaked)
 	}
 }
 
@@ -772,6 +778,96 @@ func TestRemoveDurable_17283(t *testing.T) {
 		restoreRm()
 		if _, err := RemoveDurable(filepath.Join(t.TempDir(), "x")); err != nil {
 			t.Fatalf("SetRemoveFileForTesting restore failed: %v", err)
+		}
+	})
+}
+
+// TestTempNaming_17293 pins the exported TempPrefix / IsTempName / CreateTemp
+// contract (#17293) without hardcoding the prefix shape, so mutating the temp
+// prefix in one place keeps producer and recognizer invariants in lockstep.
+func TestTempNaming_17293(t *testing.T) {
+	t.Run("TempPrefix strips directory and agrees with IsTempName", func(t *testing.T) {
+		for _, target := range []string{
+			"/etc/xpf/xpf.conf",
+			"xpf.conf",
+			"rescue.conf",
+			"xpf.conf.1",
+			".config.journal",
+			"master.key",
+		} {
+			prefix := TempPrefix(target)
+			if prefix != TempPrefix(filepath.Base(target)) {
+				t.Errorf("TempPrefix(%q) = %q, want same as base %q",
+					target, prefix, TempPrefix(filepath.Base(target)))
+			}
+			for _, suffix := range []string{"abc123", "DEADBEEF", "0f0f", ""} {
+				name := prefix + suffix
+				if !IsTempName(name) {
+					t.Errorf("IsTempName(%q) = false, want true", name)
+				}
+			}
+		}
+	})
+
+	t.Run("IsTempName rejects non-temps and invalid entries", func(t *testing.T) {
+		for _, name := range []string{
+			"",
+			".",
+			"..",
+			"xpf.conf",
+			"xpf.conf.1",
+			".config.journal",
+			".config.journal.1",
+			".keepme",
+			"node-id",
+			tempLeading + tempMarker + "abc",
+			"xpf.conf" + tempMarker + "abc",
+			"sub/" + TempPrefix("xpf.conf") + "abc",
+			TempPrefix("xpf.conf") + "a/b",
+		} {
+			if IsTempName(name) {
+				t.Errorf("IsTempName(%q) = true, want false", name)
+			}
+		}
+	})
+
+	t.Run("CreateTemp and WriteFileDurable produce matching temp names", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := CreateTemp(dir, "master.key")
+		if err != nil {
+			t.Fatalf("CreateTemp: %v", err)
+		}
+		createdBase := filepath.Base(f.Name())
+		_ = f.Close()
+		defer os.Remove(f.Name())
+
+		if !strings.HasPrefix(createdBase, TempPrefix("master.key")) {
+			t.Fatalf("CreateTemp name %q does not have prefix %q", createdBase, TempPrefix("master.key"))
+		}
+		if !IsTempName(createdBase) {
+			t.Fatalf("IsTempName(%q) = false, want true", createdBase)
+		}
+
+		target := filepath.Join(dir, "state.json")
+		var seenTemp string
+		restore := SetRenameFileForTesting(func(oldpath, newpath string) error {
+			seenTemp = oldpath
+			return errors.New("simulated rename failure")
+		})
+		defer restore()
+
+		if err := WriteFileDurable(target, []byte("secret"), 0o600); err == nil {
+			t.Fatal("expected WriteFileDurable to fail on injected rename error")
+		}
+		if seenTemp == "" {
+			t.Fatal("rename seam was not invoked")
+		}
+		tempBase := filepath.Base(seenTemp)
+		if !strings.HasPrefix(tempBase, TempPrefix(target)) {
+			t.Fatalf("writer temp %q missing TempPrefix(%q) = %q", tempBase, target, TempPrefix(target))
+		}
+		if !IsTempName(tempBase) {
+			t.Fatalf("IsTempName(%q) = false for real WriteFileDurable temp", tempBase)
 		}
 	})
 }

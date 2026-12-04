@@ -4,13 +4,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 func TestEraseShrinkHistoryCrashTempsParity17171(t *testing.T) {
 	t.Run("regular removed", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "feed-shrink-history.json")
-		temp := filepath.Join(dir, ".feed-shrink-history.json.tmp-1")
+		temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 		if err := os.WriteFile(temp, []byte("temp"), 0o600); err != nil {
 			t.Fatal(err)
 		}

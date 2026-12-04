@@ -124,24 +124,6 @@ func wipeConfigDir(configDir, configBase string) error {
 	return configstore.FactoryResetConfigDirWithSync(configDir, configBase, wipeSyncDir)
 }
 
-// isFsatomicTemp reports whether name is a crash-leaked fsatomic write temp —
-// the ".<base>.tmp-<random>" shape pkg/fsatomic gives every temp it creates
-// before the atomic rename (fsatomic.go createTemp: `"."+base+".tmp-"`). A
-// daemon killed between CreateTemp and the rename leaves one behind still
-// holding the FULL cleartext config text it was mid-writing (xpf.conf /
-// rescue.conf / a numbered rollback slot with IKE PSKs, WireGuard keys, SNMP
-// communities), and after a factory reset + reboot there is no next write to
-// that base to self-heal it (#5475). The glob is the exact one the configstore
-// NewDB sweep uses inside .configdb (configstore/db.go) — KEEP IN SYNC with
-// fsatomic's temp naming and the sibling configstore.FactoryResetConfigDirWithSync
-// sweep. It is intentionally narrow: only a dotfile that contains ".tmp-"
-// matches, so legitimate dotfiles (.config.journal, .config.journal.N) are left
-// for their own rules. The pattern is a constant, so Match never errors.
-func isFsatomicTemp(name string) bool {
-	ok, _ := filepath.Match(".*.tmp-*", name)
-	return ok
-}
-
 // wipeRenderedConfigs erases the RENDERED service configs xpfd writes
 // OUTSIDE configDir — the artifacts that hold the prior tenant's secrets in
 // cleartext but are not part of the .configdb SSOT wiped by wipeConfigDir
@@ -162,11 +144,11 @@ func isFsatomicTemp(name string) bool {
 //     they are removed outright.
 //
 // In ADDITION to the exact-path removals above, each rendered-config DIRECTORY
-// is swept for crash-leaked fsatomic write temps (".<base>.tmp-<rand>",
-// isFsatomicTemp), the rendered-config sibling of the #5475 configDir sweep
-// (#5509). frr.conf (frr.WriteFileDurable), the swanctl PSK snippet
+// is swept for crash-leaked fsatomic write temps (fsatomic.IsTempName),
+// the rendered-config sibling of the #5475 configDir sweep (#5509, #17293).
+// frr.conf (frr.WriteFileDurable), the swanctl PSK snippet
 // (ipsec.WriteFileAtomic), and the Kea configs (dhcpserver.WriteFileAtomic) are
-// ALL written via pkg/fsatomic, which drops a ".<base>.tmp-<rand>" temp holding
+// ALL written via pkg/fsatomic, which drops a temp holding
 // the FULL cleartext render (BGP-MD5/OSPF/IS-IS routing-auth keys, IKE PSKs,
 // Kea credentials) before its atomic rename. A daemon hard-killed mid-write
 // leaves that temp behind; fsatomic self-heals a leaked temp on the NEXT write
@@ -252,8 +234,8 @@ func wipeRenderedConfigs(frrConf, swanctlSnippet, kea4, kea6 string) error {
 		}
 		fail(os.Remove(leg.path))
 	}
-	// Sweep crash-leaked fsatomic write temps (#5509). The exact-path removals
-	// above miss a ".<base>.tmp-<rand>" temp a hard-killed daemon left mid-write
+	// Sweep crash-leaked fsatomic write temps (#5509, #17293). The exact-path
+	// removals above miss a temp a hard-killed daemon left mid-write
 	// — each temp still holds the full cleartext render. Sweep every directory
 	// xpf writes these renders into (deduplicated: kea4/kea6 share /etc/kea).
 	swept := make(map[string]bool)
@@ -298,7 +280,7 @@ func wipeRenderedConfigs(frrConf, swanctlSnippet, kea4, kea6 string) error {
 }
 
 // sweepFsatomicTemps removes crash-leaked fsatomic write temps
-// (".<base>.tmp-<rand>", isFsatomicTemp) from a single rendered-config directory
+// (fsatomic.IsTempName) from a single rendered-config directory
 // (#5509). It ReadDirs dir and os.Remove's only entries whose name matches the
 // narrow fsatomic temp shape, so a legitimate config file or unrelated dotfile
 // in the same directory is left untouched. An absent/unmanaged directory is a
@@ -323,7 +305,7 @@ func sweepFsatomicTemps(dir string, fail func(error)) ([]configstore.SymlinkedTa
 	var skipped []configstore.SymlinkedTarget
 	var hardlinks []configstore.HardlinkedPath
 	for _, e := range entries {
-		if name := e.Name(); isFsatomicTemp(name) {
+		if name := e.Name(); fsatomic.IsTempName(name) {
 			full := filepath.Join(dir, name)
 			found, herr := configstore.CollectHardlinkedFiles(full, "")
 			hardlinks = append(hardlinks, found...)

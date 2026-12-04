@@ -2,11 +2,13 @@ package ipsec
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 func TestEraseConnStateIfEmpty(t *testing.T) {
@@ -58,11 +60,11 @@ func TestEraseConnStateIfEmptyRemovesCrashTemps(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"loaded":[],"pending_terminate":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	temp := filepath.Join(dir, ".ipsec-conn-state.json.tmp-12345")
+	temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"12345")
 	if err := os.WriteFile(temp, []byte(`{"loaded":["site-a"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	other := filepath.Join(dir, ".unrelated.json.tmp-1")
+	other := filepath.Join(dir, fsatomic.TempPrefix("unrelated.json")+"1")
 	if err := os.WriteFile(other, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +110,7 @@ func TestEraseConnStateIfEmptyRefusesHardlinkedTemp10769(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"loaded":[],"pending_terminate":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	temp := filepath.Join(dir, ".ipsec-conn-state.json.tmp-1")
+	temp := filepath.Join(dir, fsatomic.TempPrefix(path)+"1")
 	if err := os.WriteFile(temp, []byte(`{"orphan":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -124,5 +126,36 @@ func TestEraseConnStateIfEmptyRefusesHardlinkedTemp10769(t *testing.T) {
 		if _, serr := os.Lstat(p); serr != nil {
 			t.Fatalf("refusal must remove nothing, %s stat err=%v", p, serr)
 		}
+	}
+}
+
+func TestEraseConnStateIfEmptyRemovesRealLeakedTemp17293(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ipsec-conn-state.json")
+	if err := os.WriteFile(path, []byte(`{"loaded":[],"pending_terminate":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var leaked string
+	stash := filepath.Join(t.TempDir(), "stashed-temp")
+	restore := fsatomic.SetRenameFileForTesting(func(oldpath, newpath string) error {
+		leaked = oldpath
+		if err := os.Rename(oldpath, stash); err != nil {
+			return fmt.Errorf("stash temp: %w", err)
+		}
+		return errors.New("simulated crash before rename")
+	})
+	werr := fsatomic.WriteFileDurable(path, []byte(`{"loaded":["site-a"]}`), 0o600)
+	restore()
+	if werr == nil || leaked == "" {
+		t.Fatalf("expected failed rename to produce a leaked temp, err=%v leaked=%q", werr, leaked)
+	}
+	if err := os.Rename(stash, leaked); err != nil {
+		t.Fatalf("restore leaked temp: %v", err)
+	}
+	if err := EraseConnStateIfEmpty(path); err != nil {
+		t.Fatalf("EraseConnStateIfEmpty: %v", err)
+	}
+	if _, err := os.Lstat(leaked); !os.IsNotExist(err) {
+		t.Fatalf("real leaked fsatomic temp %s survived: %v", leaked, err)
 	}
 }

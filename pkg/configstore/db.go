@@ -150,13 +150,14 @@ func NewDB(dir string) (*DB, error) {
 		return nil, fmt.Errorf("restrict db dir perms: %w", cerr)
 	}
 	f.Close()
-	// Sweep temp files leaked by a crash mid-write (#1894). fsatomic
-	// names its temps ".<base>.tmp-<random>", so a daemon killed between
-	// CreateTemp and rename leaves one behind; they are dead weight and
-	// would accumulate forever in a long-lived .configdb.
-	if stale, err := filepath.Glob(filepath.Join(dir, ".*.tmp-*")); err == nil {
-		for _, p := range stale {
-			_ = os.Remove(p)
+	// Sweep temp files leaked by a crash mid-write (#1894, #17293). A daemon
+	// killed between fsatomic temp creation and rename leaves one behind; they
+	// are dead weight and would accumulate forever in a long-lived .configdb.
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if fsatomic.IsTempName(e.Name()) {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
 		}
 	}
 	return &DB{dir: dir}, nil
@@ -168,10 +169,10 @@ func NewDB(dir string) (*DB, error) {
 // file-only fallback, #1893), and the operator fixes it by symlinking the
 // PARENT directory instead of .configdb itself.
 //
-// Accepted residual: the temp sweep above still Globs+Removes through the
+// Accepted residual: the temp sweep above still ReadDirs+Removes through the
 // path, so a namespace mutation AFTER this function's checks — the db dir (or
 // an ancestor) renamed/swapped to a link mid-call — could direct the removal
-// of ".*.tmp-*" names at another directory. The window is this call's
+// of fsatomic temp names (fsatomic.IsTempName) at another directory. The window is this call's
 // syscalls including the durable-creation fsyncs, not an instant; what it
 // takes is write permission on the db dir's PARENT (or higher) DURING the
 // call, and the blast radius is temp-shaped names only (never chmod or read).
