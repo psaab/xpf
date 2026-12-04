@@ -191,32 +191,85 @@ func TestShowConfigRendersPricedSnapshot15995(t *testing.T) {
 	}
 }
 
-// Fold 3 (2): a candidate absent at pricing must render absent even if
-// a candidate appears before the handler runs — never the live tree.
+// Fold 3 (2) + #17158 (`266d417d6d`) / #18862:
+//  1. For a configuration-restricted login class (`ancestor-view`), an absent
+//     candidate leaves no rendered tree to adjudicate descendants against, so
+//     #17158 (`266d417d6d`, requireRenderedTreeSlice17158) requires the gate
+//     to FAIL CLOSED with PermissionDenied instead of admitting an unpriced
+//     path read.
+//  2. For an unrestricted class (`open-view`), pricing still captures an
+//     explicit absent snapshot (`Present: true, Primary: nil`); even if
+//     another session enters configure mode and stages a candidate AFTER
+//     pricing, the handler must render that priced absence — never fall
+//     through to the live store.
 func TestShowConfigAbsentCandidateRendersAbsent15995(t *testing.T) {
-	s := ancestor15995Server(t)
-	// Exit config mode so no candidate exists at pricing time.
-	s.store.ExitConfigure()
 	req := &pb.ShowConfigRequest{Target: pb.ConfigTarget_CANDIDATE, Path: []string{"security", "zones"}}
-	ctx, err := s.authorizeRPCContext(ctxWithPeerUID(uidAncestor15995), show14707Method("ShowConfig"), req)
-	if err != nil {
-		t.Fatalf("authorize absent candidate: %v", err)
-	}
-	// Another session stages a candidate AFTER pricing.
-	if err := s.store.EnterConfigure(); err != nil {
-		t.Fatalf("enter configure: %v", err)
-	}
-	defer s.store.ExitConfigure()
-	if err := s.store.SetFromInput("security zones security-zone trust description LATE-CANDIDATE-15995"); err != nil {
-		t.Fatalf("stage late candidate: %v", err)
-	}
-	resp, herr := s.ShowConfig(ctx, req)
-	if herr != nil {
-		t.Fatalf("ShowConfig: %v", herr)
-	}
-	if strings.Contains(resp.Output, "LATE-CANDIDATE-15995") || strings.Contains(resp.Output, "ZONE-DESC-15995") {
-		t.Errorf("handler rendered live candidate created after pricing (priced absence violated):\n%s", resp.Output)
-	}
+
+	t.Run("restricted class fails closed without candidate (#17158)", func(t *testing.T) {
+		s := ancestor15995Server(t)
+		// Exit config mode so no candidate exists at pricing time.
+		s.store.ExitConfigure()
+
+		_, err := s.authorizeRPCContext(ctxWithPeerUID(uidAncestor15995), show14707Method("ShowConfig"), req)
+		wantDenied14707(t, "ShowConfig CANDIDATE [security zones] absent candidate (restricted class, #17158)", err)
+		if err != nil {
+			msg := err.Error()
+			if !strings.Contains(msg, "ancestor-view") ||
+				!strings.Contains(msg, "cannot be adjudicated without the rendered tree") ||
+				!strings.Contains(msg, "#17158") {
+				t.Errorf("restricted absent-candidate denial lost #17158 reason: %v", err)
+			}
+		}
+	})
+
+	t.Run("unrestricted class preserves priced absence against late candidate (#15995)", func(t *testing.T) {
+		s := ancestor15995Server(t)
+		// Exit config mode so no candidate exists at pricing time.
+		s.store.ExitConfigure()
+
+		ctx, err := s.authorizeRPCContext(ctxWithPeerUID(uidOpen15995), show14707Method("ShowConfig"), req)
+		if err != nil {
+			t.Fatalf("authorize absent candidate for open-view: %v", err)
+		}
+		snaps, ok := configReadSnapshotsFrom(ctx)
+		if !ok || !snaps.Present || snaps.Primary != nil {
+			t.Fatalf("expected priced absent snapshot (Present=true, Primary=nil), got ok=%v snaps=%+v", ok, snaps)
+		}
+
+		// Another session stages a candidate AFTER pricing.
+		if err := s.store.EnterConfigure(); err != nil {
+			t.Fatalf("enter configure: %v", err)
+		}
+		defer s.store.ExitConfigure()
+		if err := s.store.SetFromInput("security zones security-zone trust description LATE-CANDIDATE-15995"); err != nil {
+			t.Fatalf("stage late candidate: %v", err)
+		}
+
+		resp, herr := s.ShowConfig(ctx, req)
+		if herr != nil {
+			t.Fatalf("ShowConfig: %v", herr)
+		}
+		if strings.TrimSpace(resp.Output) != "" ||
+			strings.Contains(resp.Output, "LATE-CANDIDATE-15995") ||
+			strings.Contains(resp.Output, "ZONE-DESC-15995") {
+			t.Errorf("handler rendered live candidate created after pricing (priced absence violated):\n%s", resp.Output)
+		}
+
+		// Positive control: a fresh authorization AFTER the candidate is
+		// staged renders the live candidate content, proving the absence check
+		// above is non-vacuous.
+		freshCtx, err := s.authorizeRPCContext(ctxWithPeerUID(uidOpen15995), show14707Method("ShowConfig"), req)
+		if err != nil {
+			t.Fatalf("fresh authorize staged candidate: %v", err)
+		}
+		freshResp, herr := s.ShowConfig(freshCtx, req)
+		if herr != nil {
+			t.Fatalf("fresh ShowConfig: %v", herr)
+		}
+		if !strings.Contains(freshResp.Output, "LATE-CANDIDATE-15995") {
+			t.Errorf("control: freshly authorized ShowConfig lost staged candidate:\n%s", freshResp.Output)
+		}
+	})
 }
 
 // Fold 3 (4): candidate-baseline rollback compare with NO candidate

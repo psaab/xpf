@@ -621,6 +621,29 @@ spelling and silently miss the **anchored** one — the spelling Juniper's
 guidance tells operators to use. A guard that covers one spelling of the same
 intent reads as coverage and is not.
 
+### Config-read snapshot pricing and absent candidates (#14707, #15995, #17158, #18862)
+
+`authorizeRPCConfigRead` (`authz_config_read_14707.go`) captures the config
+policy and target tree(s) atomically (`ShowConfigSnapshot` / `CompareSnapshot`
+/ `CaptureRollback*`) and attaches them to the request context as
+`configReadSnapshots{Present: true, ...}` so `ShowConfig` / `ShowCompare` /
+`ShowRollback` render the exact generation the gate priced (#15995):
+
+- **Restricted classes fail closed on an absent candidate (#17158, `266d417d6d`).**
+  When `ShowConfig` targets `CANDIDATE` on a non-empty path while no candidate
+  session is open, `ShowConfigSnapshot("candidate")` returns a `nil` tree and
+  `trees` is empty. `config.requireRenderedTreeSlice17158` refuses any
+  configuration-restricted login class (`PermissionDenied`, `"cannot be
+  adjudicated without the rendered tree; refusing the unpriced read (#17158)"`)
+  rather than admitting an unpriced ancestor read.
+- **Unrestricted classes preserve priced absence (#15995, #18862).** An
+  unrestricted login class pays no configuration-regex restriction, so
+  `authorizeRPCContext` admits it with `configReadSnapshots{Present: true,
+  Primary: nil}`. `ShowConfig` checks `snaps.Present` before falling through to
+  `s.store` (`server_config.go`), so a candidate staged by another session
+  after pricing is never rendered through the earlier context. Both arms are
+  pinned in `TestShowConfigAbsentCandidateRendersAbsent15995`.
+
 ## Commit advisories: a four-hop chain, and the hop that had no cell (#8484)
 
 A commit-time advisory is only worth having if the operator SEES it. It
