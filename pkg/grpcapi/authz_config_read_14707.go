@@ -140,9 +140,13 @@ func (s *Server) authorizeRPCConfigRead(cfg *config.Config, class, fullMethod st
 				priceCfg = scfg
 			}
 			nodeID = nid
-			if tree != nil {
-				trees = []*config.ConfigTree{tree}
-			}
+			// #19053: a captured absent snapshot (tree == nil) must arrive as a
+			// non-empty slice holding nil — matching the whole-tree arm and the
+			// requireRenderedTreeSlice17158 contract ("Nil entries inside a
+			// non-empty slice still mean 'that arm renders nothing'"). When
+			// s.store == nil, trees stays empty so uncaptured reads still fail
+			// closed (#17158).
+			trees = []*config.ConfigTree{tree}
 		}
 		snaps := configReadSnapshots{NodeID: nodeID, Present: true}
 		if len(trees) > 0 {
@@ -241,9 +245,7 @@ func (s *Server) authorizeRPCConfigRead(cfg *config.Config, class, fullMethod st
 				priceCfg = cap.Cfg
 			}
 			nodeID = cap.NodeID
-			if cap.Slot != nil {
-				trees = []*config.ConfigTree{cap.Slot}
-			}
+			trees = []*config.ConfigTree{cap.Slot}
 		}
 		snaps := configReadSnapshots{NodeID: nodeID, Present: true, SlotErr: slotErr}
 		if len(trees) > 0 {

@@ -116,9 +116,7 @@ func (c *CLI) checkConfigShowRegex(args []string) error {
 			if scfg != nil {
 				priceCfg = scfg
 			}
-			if tree != nil {
-				trees = []*config.ConfigTree{tree}
-			}
+			trees = []*config.ConfigTree{tree}
 			c.setCandidateSnapshot15995(tree)
 		}
 		return config.AuthorizeConfigShowWholeAtTree(priceCfg, c.UserClass(), displaySuffix14707(suffix), trees)
@@ -139,9 +137,10 @@ func (c *CLI) checkConfigShowRegex(args []string) error {
 			priceCfg = scfg
 		}
 		nodeID = nid
-		if tree != nil {
-			trees = []*config.ConfigTree{tree}
-		}
+		// #19053: preserve captured absence as [nil] so requireRenderedTreeSlice17158
+		// distinguishes an absent snapshot from an uncaptured read (c.store == nil
+		// keeps trees empty and fails closed per #17158).
+		trees = []*config.ConfigTree{tree}
 		c.setCandidateSnapshot15995(tree)
 	}
 	c.renderPath15995 = append([]string(nil), full...)
@@ -230,9 +229,7 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 						priceCfg = cap.Cfg
 					}
 					nodeID = cap.NodeID
-					if cap.Slot != nil {
-						trees = []*config.ConfigTree{cap.Slot}
-					}
+					trees = []*config.ConfigTree{cap.Slot}
 					c.setRenderSnapshots16613(cap)
 					if cap.Err != nil {
 						return cap.Err
@@ -308,9 +305,7 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 				if cap.Cfg != nil {
 					priceCfg = cap.Cfg
 				}
-				if cap.Slot != nil {
-					trees = []*config.ConfigTree{cap.Slot}
-				}
+				trees = []*config.ConfigTree{cap.Slot}
 				c.setRenderSnapshots16613(cap)
 				if cap.Err != nil {
 					return cap.Err
@@ -341,9 +336,7 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 			if scfg != nil {
 				priceCfg = scfg
 			}
-			if tree != nil {
-				trees = []*config.ConfigTree{tree}
-			}
+			trees = []*config.ConfigTree{tree}
 			c.setRenderSnapshots15995(tree, nil)
 		}
 		return config.AuthorizeConfigShowSystemPathRendered(priceCfg, c.UserClass(),
@@ -361,9 +354,7 @@ func (c *CLI) checkShowSystemConfigRead(args []string) error {
 			if scfg != nil {
 				priceCfg = scfg
 			}
-			if tree != nil {
-				trees = []*config.ConfigTree{tree}
-			}
+			trees = []*config.ConfigTree{tree}
 			c.setRenderSnapshots15995(tree, nil)
 		}
 		return config.AuthorizeConfigShowSystemPathRendered(priceCfg, c.UserClass(),
@@ -462,9 +453,7 @@ func (c *CLI) checkShowConfigurationRead(args []string) error {
 			if scfg != nil {
 				priceCfg = scfg
 			}
-			if tree != nil {
-				trees = []*config.ConfigTree{tree}
-			}
+			trees = []*config.ConfigTree{tree}
 			c.setRenderSnapshots15995(tree, nil)
 		}
 		return config.AuthorizeConfigShowWholeAtTree(priceCfg, c.UserClass(), displaySuffix14707(display), trees)
@@ -484,9 +473,7 @@ func (c *CLI) checkShowConfigurationRead(args []string) error {
 			priceCfg = scfg
 		}
 		nodeID = nid
-		if tree != nil {
-			trees = []*config.ConfigTree{tree}
-		}
+		trees = []*config.ConfigTree{tree}
 		c.setRenderSnapshots15995(tree, nil)
 	}
 	if displaySuffix14707(display) == "inheritance" {

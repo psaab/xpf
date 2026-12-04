@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 )
 
@@ -373,4 +374,70 @@ func TestCLIConfigModePricedPathAndSnapshot15995(t *testing.T) {
 		t.Errorf("handler rendered re-read cursor / live candidate instead of priced path+snapshot:\n%s", out)
 	}
 	store.SetEditPath(nil)
+}
+
+// #19053 (local CLI twin): restricted-class config-mode scoped show when no
+// candidate exists must be priced as captured absence ([nil]) and render empty
+// (both hierarchical and display inheritance), while denied paths stay refused
+// and an uncaptured empty slice still fails closed per #17158.
+func TestCLIShowAbsentCandidateRendersAbsent19053(t *testing.T) {
+	store := cli15995Store(t)
+	cfg := store.ActiveConfig()
+	// Ensure no candidate is staged.
+	store.ExitConfigure()
+	c := &CLI{store: store, userClass: "ancestor-view"}
+
+	// 1. Allowed path (hierarchical + display inheritance) on absent candidate
+	// is admitted and stashes the priced absence.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"hierarchical", []string{"security", "zones"}},
+		{"inheritance", []string{"security", "zones", "|", "display", "inheritance"}},
+	} {
+		c.renderSnapshots15995 = nil
+		c.renderPath15995 = nil
+		if err := c.checkConfigShowRegex(tc.args); err != nil {
+			t.Fatalf("checkConfigShowRegex absent candidate (%s): %v", tc.name, err)
+		}
+		if !c.snapshotsCaptured15995() || c.renderSnapshot15995("candidate") != nil {
+			t.Fatalf("absent candidate (%s) captured=%v snap=%v, want captured=true snap=nil",
+				tc.name, c.snapshotsCaptured15995(), c.renderSnapshot15995("candidate"))
+		}
+		// Stage a late candidate AFTER pricing; handleConfigShow must render the
+		// priced absence (empty), never the live candidate.
+		if err := store.EnterConfigure(); err != nil {
+			t.Fatalf("enter configure: %v", err)
+		}
+		if err := store.SetFromInput("security zones security-zone trust description LATE-CLI-19053"); err != nil {
+			store.ExitConfigure()
+			t.Fatalf("stage late candidate: %v", err)
+		}
+		out := captureStdout(t, func() {
+			if err := c.handleConfigShow(tc.args); err != nil {
+				t.Errorf("handleConfigShow absent snapshot (%s): %v", tc.name, err)
+			}
+		})
+		store.ExitConfigure()
+		if strings.Contains(out, "LATE-CLI-19053") || strings.Contains(out, "ZONE-DESC-15995") {
+			t.Errorf("handleConfigShow (%s) rendered live candidate after absent pricing:\n%s", tc.name, out)
+		}
+	}
+
+	// 2. Denied path on absent candidate is STILL refused.
+	if err := c.checkConfigShowRegex([]string{"security", "ipsec"}); err == nil {
+		t.Error("checkConfigShowRegex absent candidate [security ipsec] was ALLOWED; want denial")
+	}
+
+	// 3. Positive control (#17158): an uncaptured empty tree slice still fails
+	// closed at the shared gate for both raw and inheritance paths.
+	if err := config.AuthorizeConfigShowPathRendered(cfg, "ancestor-view", []string{"security", "zones"}, "", nil); err == nil ||
+		!strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
+		t.Errorf("empty slice raw err = %v, want #17158 unpriced-read refusal", err)
+	}
+	if err := config.AuthorizeExpandedConfigShowPathRendered(cfg, "ancestor-view", []string{"security", "zones"}, "display inheritance", -1, nil); err == nil ||
+		!strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
+		t.Errorf("empty slice inheritance err = %v, want #17158 unpriced-read refusal", err)
+	}
 }

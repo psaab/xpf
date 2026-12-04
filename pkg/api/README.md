@@ -94,8 +94,10 @@ liveness/readiness. Prometheus metrics endpoint. SSE event streams.
 **Authorization on this surface enforces all four `system login class` regex
 statements as of #9952.** The coarse permission bits come first
 (`pkg/authz`), then the `*-configuration` pair on the config-mutating routes
-(#9154/#9890/#9892), then the `*-commands` pair on every route
-(`authz_command_regex_9952.go`).
+(#9154/#9890/#9892) and config-read routes (`authz_config_read_14707.go`;
+captured absent target/slot snapshots pass `[]*config.ConfigTree{nil}` while
+`s.store == nil` keeps `trees` empty to fail closed per `#17158` / `#19053`),
+then the `*-commands` pair on every route (`authz_command_regex_9952.go`).
 
 The command pair needs a route -> canonical-command TABLE, because a REST route
 is not a CLI command and the mapping has to be defined rather than derived; the

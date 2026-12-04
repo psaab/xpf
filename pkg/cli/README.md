@@ -330,6 +330,12 @@ never imports this package.
   the dataplane apply. This serializes CLI commits with HTTP/gRPC
   commits (#846). Falls back to `store.Commit()` + `applyConfigFn` only
   when the daemon hookups are absent (test/standalone).
+- **Config-read absent-snapshot encoding (#19053).** In
+  `permissions_config_read_14707.go`, every snapshot capture (`c.store != nil`)
+  passes `[]*config.ConfigTree{tree}` (including `[nil]` when the candidate,
+  active, or rollback slot tree is absent) to the `*Rendered` / `WholeAtTree`
+  authorizers so `requireRenderedTreeSlice17158` distinguishes a captured
+  absence from an uncaptured read (`c.store == nil` keeps `trees` empty).
 - `fwdSampler` (forwarding CPU stats) can be `nil` — every show handler
   null-checks it.
 - Device- or remote-originated strings printed to the operator's terminal MUST

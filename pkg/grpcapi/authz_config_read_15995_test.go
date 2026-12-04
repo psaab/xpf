@@ -420,3 +420,64 @@ func TestShowWholeStaleGateThenHandler15995(t *testing.T) {
 		t.Errorf("open handler render = herr=%v hasIpsec=%v", herr, herr == nil && strings.Contains(resp.Output, "ipsec"))
 	}
 }
+
+// #19053: restricted-class scoped reads of an absent candidate must be priced
+// as captured absence ([nil]) — including display inheritance — while still
+// denying forbidden paths and still failing closed when s.store == nil (the
+// #17158 uncaptured-empty-slice guard).
+func TestShowConfigAbsentCandidateAndFailClosed19053(t *testing.T) {
+	s := ancestor15995Server(t)
+	cfg := s.store.ActiveConfig()
+	s.store.ExitConfigure() // no candidate
+
+	// 1. display inheritance on an absent candidate is admitted and renders
+	// absent even if a late candidate is staged after pricing.
+	inhReq := &pb.ShowConfigRequest{
+		Target: pb.ConfigTarget_CANDIDATE,
+		Path:   []string{"security", "zones"},
+		Format: pb.ConfigFormat_INHERITANCE,
+	}
+	ctx, err := s.authorizeRPCContext(ctxWithPeerUID(uidAncestor15995), show14707Method("ShowConfig"), inhReq)
+	if err != nil {
+		t.Fatalf("authorize absent candidate (inheritance): %v", err)
+	}
+	if err := s.store.EnterConfigure(); err != nil {
+		t.Fatalf("enter configure: %v", err)
+	}
+	if err := s.store.SetFromInput("security zones security-zone trust description LATE-INH-19053"); err != nil {
+		t.Fatalf("stage late candidate: %v", err)
+	}
+	resp, herr := s.ShowConfig(ctx, inhReq)
+	s.store.ExitConfigure()
+	if herr != nil {
+		t.Fatalf("ShowConfig (inheritance): %v", herr)
+	}
+	if strings.Contains(resp.Output, "LATE-INH-19053") || strings.Contains(resp.Output, "ZONE-DESC-15995") {
+		t.Errorf("inheritance handler rendered live candidate after absent pricing:\n%s", resp.Output)
+	}
+
+	// 2. Denied path on an absent candidate is STILL refused.
+	wantDenied14707(t, "ShowConfig absent candidate [security ipsec] must still deny",
+		s.authorizeRPC(ctxWithPeerUID(uidAncestor15995), show14707Method("ShowConfig"),
+			&pb.ShowConfigRequest{Target: pb.ConfigTarget_CANDIDATE, Path: []string{"security", "ipsec"}}))
+
+	// 3. Positive control (#17158): when s.store == nil, no snapshot was
+	// captured, so trees stays empty and the read MUST still fail closed with
+	// the #17158 unpriced-read refusal (both raw and inheritance).
+	noStore := &Server{}
+	for _, tc := range []struct {
+		name string
+		req  *pb.ShowConfigRequest
+	}{
+		{"hierarchical", &pb.ShowConfigRequest{Target: pb.ConfigTarget_CANDIDATE, Path: []string{"security", "zones"}}},
+		{"inheritance", &pb.ShowConfigRequest{Target: pb.ConfigTarget_CANDIDATE, Path: []string{"security", "zones"}, Format: pb.ConfigFormat_INHERITANCE}},
+	} {
+		_, err := noStore.authorizeRPCConfigRead(cfg, "ancestor-view", show14707Method("ShowConfig"), tc.req)
+		if err == nil {
+			t.Fatalf("s.store==nil ShowConfig (%s) was ALLOWED; want #17158 unpriced-read refusal", tc.name)
+		}
+		if !strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
+			t.Errorf("s.store==nil ShowConfig (%s) err = %q, want #17158 unpriced-read refusal", tc.name, err)
+		}
+	}
+}

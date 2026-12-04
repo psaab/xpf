@@ -707,6 +707,13 @@ contract.
 - `CommitFn` (passed in by the daemon) holds the apply semaphore across
   `Commit()` and the dataplane apply. This is the same primitive `pkg/cli`
   uses; concurrent operator commits serialize via that semaphore (#846).
+- **Config-read absent-snapshot encoding (#19053).** `authorizeRPCConfigRead`
+  passes a captured absent target/slot snapshot (`s.store != nil`, `tree == nil`)
+  as a non-empty slice `[]*config.ConfigTree{nil}` to the `*Rendered` authorizers,
+  matching the whole-tree arm and `requireRenderedTreeSlice17158`'s contract
+  ("nil entries inside a non-empty slice mean that arm renders nothing"). When
+  `s.store == nil`, `trees` stays empty (`nil`) so uncaptured reads still fail
+  closed per `#17158`.
 - **Config-lock error-code contract (#19071).** A config-lock refusal is a
   session-precondition failure, never an authorization denial:
   `EnterConfigure` (`ErrConfigLocked`), `ConfirmCommit`, and every

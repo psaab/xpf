@@ -98,9 +98,10 @@ func (s *Server) authorizeRESTConfigRead(r *http.Request, cfg *config.Config, p 
 					priceCfg = scfg
 				}
 				nodeID = nid
-				if tree != nil {
-					trees = []*config.ConfigTree{tree}
-				}
+				// #19053: preserve captured absence as [nil] so requireRenderedTreeSlice17158
+				// distinguishes an absent snapshot from an uncaptured read (s.store == nil
+				// keeps trees empty and fails closed per #17158).
+				trees = []*config.ConfigTree{tree}
 			}
 			snaps := restConfigReadSnapshots{NodeID: nodeID, Present: true}
 			if len(trees) > 0 {
@@ -221,9 +222,7 @@ func (s *Server) authorizeRESTConfigRead(r *http.Request, cfg *config.Config, p 
 				priceCfg = cap.Cfg
 			}
 			nodeID = cap.NodeID
-			if cap.Slot != nil {
-				trees = []*config.ConfigTree{cap.Slot}
-			}
+			trees = []*config.ConfigTree{cap.Slot}
 		}
 		snaps := restConfigReadSnapshots{NodeID: nodeID, Present: true, SlotErr: slotErr}
 		if len(trees) > 0 {

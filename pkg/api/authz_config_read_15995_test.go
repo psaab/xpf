@@ -332,3 +332,89 @@ func TestRESTWholeStaleGateThenMiddleware15995(t *testing.T) {
 		t.Errorf("middleware whole show (open) = %d want 200+ipsec: %s", code, body)
 	}
 }
+
+// #19053 (REST twin): restricted-class scoped reads of an absent candidate
+// (?target=candidate&path=...) must be priced as captured absence ([nil]) and
+// render empty (both text and inheritance), while denied paths stay 403 and
+// s.store == nil still fails closed with #17158's unpriced-read refusal.
+func TestRESTShowAbsentCandidateRendersAbsent19053(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "passwd")
+	if err := os.WriteFile(path, []byte(passwd15995REST), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(authz.SetPasswdPathForTest(path))
+
+	store := authzStore(t, config15995REST)
+	cfg := store.ActiveConfig()
+	// Ensure no candidate exists.
+	store.ExitConfigure()
+
+	srv, base := authzServer(t, Config{
+		Addr:         "127.0.0.1:8080",
+		Store:        store,
+		PeerLookupFn: fixedPeerUID(uid15995REST),
+	})
+
+	// 1. Allowed path on absent candidate (text + inheritance) returns 200 and
+	// does not disclose active config content.
+	for _, route := range []string{
+		"/api/v1/config/show?target=candidate&path=security%20zones",
+		"/api/v1/config/show?target=candidate&path=security%20zones&format=inheritance",
+	} {
+		code, body := get14707(t, base, route)
+		if code != http.StatusOK {
+			t.Errorf("GET %s returned %d, want 200 (captured absent candidate, #19053): %s", route, code, body)
+		}
+		if strings.Contains(body, "ZONE-DESC-15995") || strings.Contains(body, "ipsec") {
+			t.Errorf("GET %s disclosed config content on absent candidate: %s", route, body)
+		}
+	}
+
+	// 2. Denied path on absent candidate still returns 403.
+	if code, body := get14707(t, base, "/api/v1/config/show?target=candidate&path=security%20ipsec"); code != http.StatusForbidden {
+		t.Errorf("GET absent candidate denied path returned %d, want 403: %s", code, body)
+	}
+
+	// 3. Priced absence survives a late candidate staged between gate and handler.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/config/show?target=candidate&path=security%20zones", nil)
+	snaps, err := srv.authorizeRESTConfigRead(req, cfg, authz.Principal{Class: "ancestor-view"})
+	if err != nil {
+		t.Fatalf("authorizeRESTConfigRead absent candidate: %v", err)
+	}
+	if !snaps.Present || snaps.Primary != nil {
+		t.Fatalf("absent candidate snaps = %+v, want Present=true Primary=nil", snaps)
+	}
+	if err := store.EnterConfigure(); err != nil {
+		t.Fatalf("enter configure: %v", err)
+	}
+	defer store.ExitConfigure()
+	if err := store.SetFromInput("security zones security-zone trust description LATE-REST-19053"); err != nil {
+		t.Fatalf("stage late candidate: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	srv.configShowHandler(rec, withRESTConfigReadSnapshots(req, snaps))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("configShowHandler absent snapshot status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "LATE-REST-19053") || strings.Contains(rec.Body.String(), "ZONE-DESC-15995") {
+		t.Errorf("handler rendered live candidate after absent pricing: %s", rec.Body.String())
+	}
+
+	// 4. Positive control (#17158): s.store == nil leaves trees empty and MUST
+	// still fail closed with the #17158 unpriced-read refusal.
+	noStore := &Server{}
+	p := authz.Principal{Class: "ancestor-view"}
+	for _, route := range []string{
+		"/api/v1/config/show?target=candidate&path=security%20zones",
+		"/api/v1/config/show?target=candidate&path=security%20zones&format=inheritance",
+	} {
+		r := httptest.NewRequest(http.MethodGet, route, nil)
+		_, err := noStore.authorizeRESTConfigRead(r, cfg, p)
+		if err == nil {
+			t.Fatalf("s.store==nil %s was ALLOWED; want #17158 unpriced-read refusal", route)
+		}
+		if !strings.Contains(err.Error(), "refusing the unpriced read (#17158)") {
+			t.Errorf("s.store==nil %s err = %q, want #17158 unpriced-read refusal", route, err)
+		}
+	}
+}
