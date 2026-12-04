@@ -55,6 +55,7 @@ _xpf_cluster_env_names=(
 	WAN_GW80_4 WAN_GW80_6 LAN_ROUTED_PREFIX6 TARGET_ALIAS_V4 MOUSE_TARGET_IPERF_PROVIDER
 	IPERF_TARGET_V4_V6_SAME_HOST IPERF_TARGET6_SPLIT_HOLDER ROUTED_TARGET4
 	POOL_SRC POOL_NAT_ADDR SRIOV_PARENT SRIOV_FABRIC_PARENT VF_FABRIC_VLAN VF_WAN_PCI VF_LAN_PCI
+	XPF_CLUSTER_HUGEPAGES
 )
 # _xpf_cluster_env_val <name>: the recorded form of a name's value. A scalar
 # is printed as is; an array's elements are joined with commas.
@@ -207,6 +208,10 @@ export MOUSE_TARGET_IPERF_PROVIDER
 # loss SNATs it and leaves LAN_ROUTED_PREFIX6 empty). No default: unset or
 # empty means no route. Guarded above, so a tcp/udp value never reaches loss.
 export WAN_GW80_6 LAN_ROUTED_PREFIX6
+# #18789: per-cluster 2 MiB hugepage target (1440 for 18-binding loss/udp,
+# 2400 for 30-binding tcp at ring-entries 16384). Guarded above so switching
+# envs resets the previous env's default while preserving caller overrides.
+export XPF_CLUSTER_HUGEPAGES
 # #18576 cross-env leak guard: record this load (see the guard above).
 _XPF_CLUSTER_ENV_FILE="$_xpf_cluster_env"
 _XPF_CLUSTER_ENV_STATE=""

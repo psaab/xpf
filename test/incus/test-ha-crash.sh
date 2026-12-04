@@ -298,6 +298,12 @@ done
 if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
 	die "background apt activity detected on firewall node(s) — measured cell is VOID (#19114)"
 fi
+# #18789: VOID before measurement if either node lacks 2 MiB hugepage backing.
+if [[ "${XPF_REQUIRE_HUGEPAGES:-1}" != "0" ]]; then
+	if ! deploy_check_hugepage_backing "$FW0" "$FW1"; then
+		die "hugepage backing preflight failed on firewall node(s) — measured cell is VOID (#18789)"
+	fi
+fi
 
 # Reset any stale manual failover flags
 for rg in 0 1 2; do

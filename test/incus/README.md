@@ -364,6 +364,48 @@ cannot see) are in `docs/regression-test-matrix.md`, "RSS key and flow
 placement". The inventory counts in this README are not updated here: they
 had already drifted on master, and the census is the live count.
 
+## 2 MiB hugepage provisioning and gate preflight (#18789)
+
+The `.deb` deliberately ships no hugepage sysctl (`#16455`), and the repo's
+`etc/sysctl.d/99-xpf-hugepages.conf` remains pinned at the default-ring 90 pages
+for baked appliances. Lab clusters commit `ring-entries 16384` (80 pages per
+binding: `1440` for 18-binding `loss`/`udp`, `2400` for 30-binding `tcp`), so
+runtime-only settings were lost across `test-failover` crash reboots.
+
+- **Sizing**: `XPF_CLUSTER_HUGEPAGES` is set per cluster env (`1440` in
+  `loss-userspace-cluster.env` / `udp-userspace-cluster.env`, `2400` in
+  `tcp-userspace-cluster.env`, leak-guarded in `cluster-env.sh` and
+  `cluster-setup.sh`), or derived from `CLUSTER_CONF` via
+  `deploy_hugepages_from_conf` / `deploy_hugepages_target` in `deploy-lib.sh`
+  (legacy `BPFRX_CLUSTER_ENV=""` resolves `docs/ha-cluster.conf` -> `90`).
+- **Provisioning**: `deploy_provision_hugepages` (in `deploy-lib.sh`) checks
+  `MemTotal` leaves at least 2 GiB of non-hugepage RAM before mutating
+  `/etc/sysctl.d`, removes stale `/etc/sysctl.d/90-xpf-hugepages.conf`, refuses
+  unknown conflicting files across `/etc/sysctl.conf` and all `sysctl.d` search
+  paths, writes `/etc/sysctl.d/99-xpf-hugepages.conf` atomically, applies
+  `sysctl -w vm.nr_hugepages=<N>` (retrying once after `drop_caches` +
+  `compact_memory` if short), and fails closed if `HugePages_Total` remains
+  short. Fresh-VM `provision_vm` uses `--persist-only` after `apt-get install`
+  so 4 GiB VMs never OOM during `create`. Live provisioning runs in raw
+  `deploy_vm`, `deploy_canonical_reset` (in `deploy-lib.sh`, invoked by
+  `cluster-setup.sh reset-config` and `XPF_DEPLOY_CANONICAL_RESET=1`), and
+  `make cluster-hugepages` (`cluster-setup.sh hugepages`, which performs a
+  rolling secondary-first stop -> provision -> start -> verify on unbacked
+  active nodes via `deploy_provision_cluster_hugepages`).
+- **Gate & deploy preflight**: `deploy_check_hugepage_backing` (read-only;
+  `make cluster-check-hugepages`) asserts `Hugepage-backed bindings: N/N`
+  (`N > 0`), `HugePages_Total >= target`, persisted
+  `/etc/sysctl.d/99-xpf-hugepages.conf >= target`, and no conflicting sysctl
+  files on every node, emitting `ABORT_CAUSE=hugepages: ... (#18789)` for
+  `harness-result.sh` ledger attribution. Wired into `iperf-matrix.sh`,
+  `rg-move-soak.sh`, `test-failover.sh`, `test-ha-crash.sh`, and
+  `test-connectivity.sh` (guarded by `XPF_REQUIRE_HUGEPAGES`, default `1`; set
+  `XPF_REQUIRE_HUGEPAGES=0` only for deliberate 4 KiB-page diagnostics).
+  `cluster-setup.sh deploy` also runs `deploy_hugepages_after` when opt-in
+  `XPF_REQUIRE_HUGEPAGES=1` is set.
+- **Self-tests**: `make test-deploy-lib` (`#18789` cells) and
+  `make test-cluster-env-lib` (`cluster-env-selftest.sh`).
+
 ## Deb deploys in A/B gate cells (#18772, #18764)
 
 The default `make cluster-deploy` (deb path) installs the selected `.deb` on

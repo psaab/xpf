@@ -2272,8 +2272,8 @@ HARNESS_ENV := $(if $(CLUSTER_ENV),$(notdir $(basename $(CLUSTER_ENV))),local-cl
 LOSS_CLUSTER_ENV ?= test/incus/loss-cluster.env
 CLUSTER_SETUP = BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/cluster-setup.sh
 LOSS_CLUSTER_SETUP = BPFRX_CLUSTER_ENV=$(LOSS_CLUSTER_ENV) ./test/incus/cluster-setup.sh
-.PHONY: cluster-init cluster-create cluster-deploy cluster-destroy cluster-status cluster-ssh cluster-logs cluster-start cluster-stop cluster-restart
-.PHONY: userspace-cluster-init userspace-cluster-create userspace-cluster-deploy userspace-cluster-destroy userspace-cluster-status userspace-cluster-ssh userspace-cluster-logs userspace-cluster-start userspace-cluster-stop userspace-cluster-restart
+.PHONY: cluster-init cluster-create cluster-deploy cluster-destroy cluster-status cluster-ssh cluster-logs cluster-start cluster-stop cluster-restart cluster-hugepages cluster-check-hugepages
+.PHONY: userspace-cluster-init userspace-cluster-create userspace-cluster-deploy userspace-cluster-destroy userspace-cluster-status userspace-cluster-ssh userspace-cluster-logs userspace-cluster-start userspace-cluster-stop userspace-cluster-restart userspace-cluster-hugepages userspace-cluster-check-hugepages
 
 cluster-init:
 	$(CLUSTER_SETUP) init
@@ -2294,6 +2294,12 @@ export XPF_DEPLOY_FAST
 endif
 ifneq ($(XPF_DEPLOY_DEB),)
 export XPF_DEPLOY_DEB
+endif
+ifneq ($(XPF_CLUSTER_HUGEPAGES),)
+export XPF_CLUSTER_HUGEPAGES
+endif
+ifneq ($(XPF_REQUIRE_HUGEPAGES),)
+export XPF_REQUIRE_HUGEPAGES
 endif
 # #16308/#17305: prepare-deb (order-only) delegates to
 # deploy_select_deb_for_checkout (deploy-lib.sh) to reuse an exact stock deb
@@ -2356,6 +2362,16 @@ cluster-stop:
 cluster-restart:
 	$(CLUSTER_SETUP) restart $(NODE)
 
+# #18789: idempotently persist /etc/sysctl.d/99-xpf-hugepages.conf, remove
+# stale 90-xpf-hugepages.conf, and apply live vm.nr_hugepages on cluster VM(s).
+cluster-hugepages:
+	$(CLUSTER_SETUP) hugepages $(NODE)
+
+# #18789: read-only preflight asserting Hugepage-backed bindings: N/N,
+# HugePages_Total, and persisted /etc/sysctl.d/99-xpf-hugepages.conf.
+cluster-check-hugepages:
+	$(CLUSTER_SETUP) check-hugepages $(NODE)
+
 userspace-cluster-init: cluster-init
 userspace-cluster-create: cluster-create
 userspace-cluster-deploy: cluster-deploy
@@ -2366,6 +2382,8 @@ userspace-cluster-logs: cluster-logs
 userspace-cluster-start: cluster-start
 userspace-cluster-stop: cluster-stop
 userspace-cluster-restart: cluster-restart
+userspace-cluster-hugepages: cluster-hugepages
+userspace-cluster-check-hugepages: cluster-check-hugepages
 
 # Legacy remote "loss" cluster using the older xpf-fw0/xpf-fw1 instance names.
 .PHONY: loss-cluster-init loss-cluster-create loss-cluster-deploy loss-cluster-destroy loss-cluster-status loss-cluster-ssh loss-cluster-logs loss-cluster-start loss-cluster-stop loss-cluster-restart

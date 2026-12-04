@@ -19,6 +19,8 @@
 #   ./test/incus/cluster-setup.sh destroy            # Tear down VMs + container
 #   ./test/incus/cluster-setup.sh deploy [0|1|all]   # Build .deb (default) or raw binaries (XPF_DEPLOY_FAST=1), install/cut over on VM(s)
 #   ./test/incus/cluster-setup.sh reset-config       # Canonical config reset on both nodes (stop both, push conf + clear DB, staggered start, verify parity)
+#   ./test/incus/cluster-setup.sh hugepages [0|1|all] # Persist + apply 2 MiB hugepages (/etc/sysctl.d/99-xpf-hugepages.conf) on VM(s)
+#   ./test/incus/cluster-setup.sh check-hugepages [0|1|all] # Verify 2 MiB hugepage backing, /proc/meminfo, and sysctl persistence on VM(s)
 #   ./test/incus/cluster-setup.sh ssh 0|1            # Shell into VM
 #   ./test/incus/cluster-setup.sh status             # Show all VM status
 #   ./test/incus/cluster-setup.sh logs 0|1           # Show xpfd logs
@@ -41,6 +43,35 @@ source "${SCRIPT_DIR}/vm-target-guard.sh"
 source "${SCRIPT_DIR}/cluster-lock.sh"
 # shellcheck source=cluster-build-identity.sh
 source "${SCRIPT_DIR}/cluster-build-identity.sh"
+
+# #18576/#18789: cluster-setup.sh sources $BPFRX_CLUSTER_ENV directly rather
+# than cluster-env.sh. If the caller previously sourced cluster-env.sh for a
+# DIFFERENT cluster env (which exports XPF_CLUSTER_HUGEPAGES), reset
+# XPF_CLUSTER_HUGEPAGES whenever it still equals the previous env's recorded
+# value so switching envs (e.g. loss -> tcp, tcp -> loss-cluster.env, or
+# tcp -> legacy empty BPFRX_CLUSTER_ENV) cannot leak the old pool size, while
+# genuine caller overrides (value != recorded) are preserved.
+_xpf_setup_env="${BPFRX_CLUSTER_ENV:-}"
+if [[ -n "$_xpf_setup_env" ]]; then
+	_xpf_setup_env="${_xpf_setup_env#./}"
+	case "$_xpf_setup_env" in
+		/*) ;;
+		*) _xpf_setup_env="${PROJECT_ROOT}/${_xpf_setup_env}" ;;
+	esac
+fi
+if [[ -v _XPF_CLUSTER_ENV_FILE && "$_XPF_CLUSTER_ENV_FILE" != "$_xpf_setup_env" ]]; then
+	read -r -a _xpf_prev_state <<<"${_XPF_CLUSTER_ENV_STATE:-}"
+	for _xpf_kv in "${_xpf_prev_state[@]}"; do
+		if [[ "$_xpf_kv" == XPF_CLUSTER_HUGEPAGES=* ]]; then
+			if [[ -v XPF_CLUSTER_HUGEPAGES && "$XPF_CLUSTER_HUGEPAGES" == "${_xpf_kv#*=}" ]]; then
+				unset XPF_CLUSTER_HUGEPAGES
+			fi
+			break
+		fi
+	done
+	unset _xpf_prev_state _xpf_kv
+fi
+unset _xpf_setup_env
 
 # Source env file for custom deployments (remote, SR-IOV config, etc.)
 if [[ -n "${BPFRX_CLUSTER_ENV:-}" && -f "$BPFRX_CLUSTER_ENV" ]]; then
@@ -74,11 +105,22 @@ fi
 # "$0", to dodge PATH/symlink oddities — Codex r2).
 ORIG_ARGS=("$@")
 require_cluster_cell() { # require_cluster_cell <purpose words...>
-	if xpf_cluster_lock_held; then
-		return 0
+	local with_cluster="${SCRIPT_DIR}/with-cluster.sh"
+	if [[ ! -x "$with_cluster" ]]; then
+		die "$with_cluster is missing or not executable — refusing unlocked cluster mutation"
 	fi
-	exec "${SCRIPT_DIR}/with-cluster.sh" "cluster-setup $*" \
-		-- "${SCRIPT_DIR}/cluster-setup.sh" "${ORIG_ARGS[@]}"
+	if ! xpf_cluster_lock_held; then
+		XPF_CLUSTER_SETUP_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
+			exec "$with_cluster" "cluster-setup $*" \
+			-- "${SCRIPT_DIR}/cluster-setup.sh" "${ORIG_ARGS[@]}"
+	elif [[ -n "${XPF_CLUSTER_LOCK_HELD:-}" && "${XPF_CLUSTER_SETUP_LOCK_CHECKED:-}" == "${XPF_CLUSTER_LOCK_HELD}" ]]; then
+		unset XPF_CLUSTER_SETUP_LOCK_CHECKED
+	else
+		# #17302/#19165: external held cells still run with-cluster.sh's
+		# lock-free re-entrant preflight so cross-cluster lock-vs-env mismatch
+		# and XPF_CLUSTER_APT_QUIET=1 cannot be bypassed.
+		"$with_cluster" "cluster-setup $*" -- true || exit $?
+	fi
 }
 
 # ── Defaults (local cluster values if no env file) ───────────────────
@@ -319,7 +361,7 @@ create_profile() {
 	local yaml
 	yaml="config:
   limits.cpu: \"4\"
-  limits.memory: 4GB
+  limits.memory: ${VM_MEMORY:-4GB}
 devices:
   root:
     path: /
@@ -555,6 +597,16 @@ EOF'
 	info "Writing node-id file ($vm, node $idx)..."
 	incus exec "$rinst" -- mkdir -p /etc/xpf
 	incus exec "$rinst" -- bash -c "echo $idx > /etc/xpf/node-id"
+
+	# #18789: persist /etc/sysctl.d/99-xpf-hugepages.conf (and remove any stale
+	# 90-xpf-hugepages.conf) AFTER apt-get install and the init_on_alloc reboot,
+	# using --persist-only so fresh 4 GB VMs never OOM during create; live pool
+	# sizing and MemTotal enforcement run once VM RAM is sized for deploy/gates.
+	local hp_pages
+	hp_pages=$(deploy_hugepages_target "${CLUSTER_CONF:-}") \
+		|| die "failed to resolve 2 MiB hugepage target for $vm"
+	deploy_provision_hugepages --persist-only "$rinst" "$hp_pages" \
+		|| die "failed to persist 2 MiB hugepages (${hp_pages}) on $vm (#18789)"
 }
 
 create_lan_host() {
@@ -674,6 +726,8 @@ cmd_deploy() {
 		[[ -f "$CLUSTER_CONF" ]] || die "XPF_DEPLOY_CANONICAL_RESET=1: config file not found: $CLUSTER_CONF"
 		deploy_validate_cluster_conf "$CLUSTER_CONF" "${CLUSTER_AUTH_KEY_FILE:-}" \
 			|| die "XPF_DEPLOY_CANONICAL_RESET=1: refusing before deploy — $CLUSTER_CONF failed config/key render validation"
+		deploy_hugepages_target "$CLUSTER_CONF" >/dev/null \
+			|| die "XPF_DEPLOY_CANONICAL_RESET=1: refusing before deploy — invalid hugepage target for $CLUSTER_CONF"
 	fi
 
 	# Dogfood deploy mode (#1917 increment B, C1; default since #9486, validated
@@ -843,6 +897,21 @@ cmd_deploy() {
 	xpf_cluster_rebaseline_build
 
 	deploy_rss_after "$target"
+	deploy_hugepages_after "$target"
+}
+
+# deploy_hugepages_after <0|1|all> (#18789): when XPF_REQUIRE_HUGEPAGES=1,
+# assert Hugepage-backed bindings: N/N, HugePages_Total, and persisted
+# /etc/sysctl.d/99-xpf-hugepages.conf on the deployed node(s).
+deploy_hugepages_after() {
+	local target="$1" idx insts=()
+	[[ "${XPF_REQUIRE_HUGEPAGES:-0}" == "1" ]] || return 0
+	case "$target" in
+	all) for idx in 0 1; do insts+=("$(r "$(vm_name "$idx")")"); done ;;
+	*) insts+=("$(r "$(vm_name "$target")")") ;;
+	esac
+	deploy_check_hugepage_backing "${insts[@]}" ||
+		die "XPF_REQUIRE_HUGEPAGES=1: hugepage backing preflight failed after deploy (#18789); run 'make cluster-hugepages' (or '$0 hugepages ${target}') inside a cluster lock cell"
 }
 
 # deploy_rss_after <0|1|all> (#19072): the restarted xpfd has just programmed
@@ -1213,6 +1282,14 @@ deploy_vm() {
 	# Disable radvd — embedded RA sender in xpfd replaces it
 	incus exec "$rinst" -- systemctl disable --now radvd 2>/dev/null || true
 
+	# #18789: persist + apply the 2 MiB hugepage pool while xpfd is stopped
+	# (UMEM is released, so pool reservation succeeds cleanly before start).
+	local hp_pages
+	hp_pages=$(deploy_hugepages_target "${CLUSTER_CONF:-}") \
+		|| die "failed to resolve 2 MiB hugepage target for $vm"
+	deploy_provision_hugepages "$rinst" "$hp_pages" \
+		|| die "failed to provision 2 MiB hugepages (${hp_pages}) on $vm (#18789)"
+
 	# Install systemd units
 	info "Installing systemd services on $vm..."
 	incus file push "${SCRIPT_DIR}/xpfd.service" "${rinst}/etc/systemd/system/xpfd.service"
@@ -1343,10 +1420,57 @@ cmd_restart() {
 	esac
 }
 
+cmd_hugepages() {
+	local target="${1:-all}" pages idx vm rinst
+	case "$target" in
+		0|1|all) ;;
+		*) die "Usage: $0 hugepages [0|1|all]" ;;
+	esac
+	pages=$(deploy_hugepages_target "${CLUSTER_CONF:-}") \
+		|| die "failed to resolve 2 MiB hugepage target"
+	local idxs=()
+	case "$target" in
+		all) idxs=(0 1) ;;
+		*)   idxs=("$target") ;;
+	esac
+	for idx in "${idxs[@]}"; do
+		vm=$(vm_name "$idx")
+		rinst=$(r "$vm")
+		if ! incus info "$rinst" &>/dev/null 2>&1; then
+			die "Instance $vm does not exist. Run '$0 create' first."
+		fi
+	done
+	deploy_provision_cluster_hugepages "$target" "$pages" "$(r "$VM0")" "$(r "$VM1")" \
+		|| die "failed to provision 2 MiB hugepages (${pages}) on target '${target}' (#18789)"
+}
+
+cmd_check_hugepages() {
+	local target="${1:-all}" idx vm rinst insts=()
+	case "$target" in
+		0|1|all) ;;
+		*) die "Usage: $0 check-hugepages [0|1|all]" ;;
+	esac
+	local idxs=()
+	case "$target" in
+		all) idxs=(0 1) ;;
+		*)   idxs=("$target") ;;
+	esac
+	for idx in "${idxs[@]}"; do
+		vm=$(vm_name "$idx")
+		rinst=$(r "$vm")
+		if ! incus info "$rinst" &>/dev/null 2>&1; then
+			die "Instance $vm does not exist. Run '$0 create' first."
+		fi
+		insts+=("$rinst")
+	done
+	deploy_check_hugepage_backing "${insts[@]}" \
+		|| die "hugepage backing preflight failed (#18789)"
+}
+
 # ── Main ─────────────────────────────────────────────────────────────
 
 usage() {
-	echo "Usage: $0 {init|create|destroy|deploy|reset-config|ssh|status|logs|journal|start|stop|restart} [args]"
+	echo "Usage: $0 {init|create|destroy|deploy|reset-config|hugepages|check-hugepages|ssh|status|logs|journal|start|stop|restart} [args]"
 	echo ""
 	echo "Commands:"
 	echo "  init                 Create networks and profile"
@@ -1354,6 +1478,8 @@ usage() {
 	echo "  destroy              Tear down VMs + container, optionally networks/profile"
 	echo "  deploy [0|1|all]     Build .deb (default; XPF_DEPLOY_FAST=1 = raw push) and cut over on VM(s) (default: all)"
 	echo "  reset-config         Canonical config reset on both VMs (stop both, push conf + clear DB, staggered start, verify parity)"
+	echo "  hugepages [0|1|all]  Persist + apply 2 MiB hugepage pool (/etc/sysctl.d/99-xpf-hugepages.conf) on VM(s) (default: all)"
+	echo "  check-hugepages [0|1|all] Verify 2 MiB hugepage backing, /proc/meminfo, and sysctl persistence on VM(s) (default: all)"
 	echo "  ssh 0|1              Shell into VM"
 	echo "  status               Show all VM/container/network status"
 	echo "  logs 0|1             Show recent xpfd logs for VM"
@@ -1368,14 +1494,16 @@ usage() {
 # creates/deletes networks+profiles; create/destroy launch/remove
 # instances; start/stop/restart flip the daemon and VRRP mastership).
 # deploy locks itself inside cmd_deploy (the build stays outside the
-# lock). Read-only verbs (ssh/status/logs/journal) stay lock-free —
-# ssh is interactive and must never hold the cluster lock.
+# lock). Read-only verbs (ssh/status/logs/journal/check-hugepages) stay
+# lock-free — ssh is interactive and must never hold the cluster lock.
 case "${1:-}" in
 	init)       require_cluster_cell init; cmd_init ;;
 	create)     require_cluster_cell create; cmd_create ;;
 	destroy)    require_cluster_cell destroy; cmd_destroy ;;
 	deploy)       cmd_deploy "${2:-all}" ;;
 	reset-config) require_cluster_cell reset-config; cmd_reset_config ;;
+	hugepages)    require_cluster_cell hugepages "${2:-all}"; cmd_hugepages "${2:-all}" ;;
+	check-hugepages) cmd_check_hugepages "${2:-all}" ;;
 	ssh)          cmd_ssh "${2:-}" ;;
 	status)     cmd_status ;;
 	logs)       cmd_logs "${2:-}" ;;

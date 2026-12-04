@@ -151,6 +151,17 @@ if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
 	echo "iperf-matrix: VOID: background apt activity on firewall node(s) (#19114)" >&2
 	exit 2
 fi
+# #18789: VOID (exit 2) before measurement if either node lacks 2 MiB hugepage
+# backing for its UMEM bindings (set XPF_REQUIRE_HUGEPAGES=0 only for deliberate
+# 4 KiB-page diagnostics).
+if [[ "${XPF_REQUIRE_HUGEPAGES:-1}" != "0" ]]; then
+	# shellcheck source=test/incus/deploy-lib.sh
+	source test/incus/deploy-lib.sh
+	if ! deploy_check_hugepage_backing "$FW0" "$FW1"; then
+		echo "iperf-matrix: VOID: hugepage backing preflight failed on firewall node(s) (#18789)" >&2
+		exit 2
+	fi
+fi
 # Every run gets its own directory, so a rerun or another cluster's run can
 # never leave an older PASS or JSON file where this run's verdict is read.
 OUT="$BASE/$(date -u +%Y%m%dT%H%M%SZ)-$$"

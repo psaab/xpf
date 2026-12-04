@@ -5378,6 +5378,13 @@ EOF
 					[[ "$mode" == "stop0_fail" && "$inst" == "loss:fw0" ]] && return 1
 					return 0
 					;;
+				"cat /proc/meminfo")
+					printf 'MemTotal:       8192000 kB\nHugePages_Total:      90\nHugePages_Free:       90\n'
+					return 0
+					;;
+				*"/etc/sysctl.d/90-xpf-hugepages.conf"*)
+					return 1
+					;;
 				"cli -c show chassis cluster status")
 					local m1="no" local_node="node0"
 					[[ "$inst" == "loss:fw1" ]] && local_node="node1"
@@ -5457,6 +5464,8 @@ test_canonical_reset_stop_both_before_mutate_and_start_node1_first_19112() {
 		grep -q '^EXEC loss:fw0 rm -f /etc/xpf/rescue\.conf$' "$d/events.log" &&
 		grep -q '^EXEC loss:fw1 bash -c set -e; find /etc/xpf ' "$d/events.log" &&
 		grep -q '^EXEC loss:fw0 bash -c set -e; find /etc/xpf ' "$d/events.log" &&
+		grep -q '^EXEC loss:fw1 sysctl -w vm\.nr_hugepages=90$' "$d/events.log" &&
+		grep -q '^EXEC loss:fw0 sysctl -w vm\.nr_hugepages=90$' "$d/events.log" &&
 		grep -q 'Canonical reset config parity verified:' "$d/out.log"; then
 		ok "canonical reset (#19112): stops node1 then node0 before mutating either, pushes/clears DB+rescue+rollbacks on both while stopped, starts node1 then sleeps 5s then starts node0, verifies parity"
 	else
@@ -5684,6 +5693,735 @@ test_canonical_reset_wiring_and_rolling_preserved_19112() {
 	fi
 }
 
+# ── #18789: Lab 2 MiB hugepage sizing, provisioning, and gate preflight ──
+
+test_hugepages_sizing_formula_18789() {
+	local d fails="" got
+	d=$(mktemp -d)
+	# Pure ring-entries x bindings x driver formula (matches bind.rs).
+	got=$(deploy_hugepages_for_ring 16384 18) || fails+=" ring16384-18-rc"
+	[[ "$got" == "1440" ]] || fails+=" ring16384-18(${got})"
+	got=$(deploy_hugepages_for_ring 16384 18 virtio_net) || fails+=" ring16384-18-virtio-rc"
+	[[ "$got" == "1440" ]] || fails+=" ring16384-18-virtio(${got})"
+	got=$(deploy_hugepages_for_ring 16384 30) || fails+=" ring16384-30-rc"
+	[[ "$got" == "2400" ]] || fails+=" ring16384-30(${got})"
+	got=$(deploy_hugepages_for_ring 1024 18) || fails+=" ring1024-18-rc"
+	[[ "$got" == "90" ]] || fails+=" ring1024-18(${got})"
+	got=$(deploy_hugepages_for_ring 1024 18 virtio_net) || fails+=" ring1024-18-virtio-rc"
+	[[ "$got" == "108" ]] || fails+=" ring1024-18-virtio(${got})"
+	got=$(deploy_hugepages_for_ring 4096 18) || fails+=" ring4096-18-rc"
+	[[ "$got" == "360" ]] || fails+=" ring4096-18(${got})"
+	got=$(deploy_hugepages_for_ring 8192 18) || fails+=" ring8192-18-rc"
+	[[ "$got" == "720" ]] || fails+=" ring8192-18(${got})"
+	got=$(deploy_hugepages_for_ring 8192 18 virtio_net) || fails+=" ring8192-18-virtio-rc"
+	[[ "$got" == "864" ]] || fails+=" ring8192-18-virtio(${got})"
+	# Small ring exercises .min(2*ring - 1) clamp from bind.rs: ring=64 -> reserved=127, frames=255 -> 1 page/binding.
+	got=$(deploy_hugepages_for_ring 64 18) || fails+=" ring64-18-rc"
+	[[ "$got" == "18" ]] || fails+=" ring64-18(${got})"
+
+	# Real repo HA cluster configs.
+	local repo_root="$SCRIPT_DIR/../.."
+	got=$(deploy_hugepages_from_conf "$repo_root/docs/ha-cluster-userspace.conf") || fails+=" loss-conf-rc"
+	[[ "$got" == "1440" ]] || fails+=" loss-conf(${got})"
+	got=$(deploy_hugepages_from_conf "$repo_root/docs/ha-cluster-udp.conf") || fails+=" udp-conf-rc"
+	[[ "$got" == "1440" ]] || fails+=" udp-conf(${got})"
+	got=$(deploy_hugepages_from_conf "$repo_root/docs/ha-cluster-tcp.conf") || fails+=" tcp-conf-rc"
+	[[ "$got" == "2400" ]] || fails+=" tcp-conf(${got})"
+	got=$(deploy_hugepages_from_conf "$repo_root/docs/ha-cluster-loss.conf") || fails+=" loss-legacy-conf-rc"
+	[[ "$got" == "1440" ]] || fails+=" loss-legacy-conf(${got})"
+	got=$(deploy_hugepages_from_conf "$repo_root/docs/ha-cluster.conf") || fails+=" local-legacy-conf-rc"
+	[[ "$got" == "90" ]] || fails+=" local-legacy-conf(${got})"
+
+	# Env files must agree with their CLUSTER_CONF.
+	local env_spec cname envf conff env_hp conf_hp
+	for env_spec in "loss:loss-userspace-cluster.env:docs/ha-cluster-userspace.conf" \
+		"udp:udp-userspace-cluster.env:docs/ha-cluster-udp.conf" \
+		"tcp:tcp-userspace-cluster.env:docs/ha-cluster-tcp.conf"; do
+		IFS=: read -r cname envf conff <<<"$env_spec"
+		env_hp=$(env -i PATH="$PATH" bash -c 'source "$1"; printf "%s" "${XPF_CLUSTER_HUGEPAGES:-}"' _ "$SCRIPT_DIR/$envf")
+		conf_hp=$(deploy_hugepages_from_conf "$repo_root/$conff")
+		[[ "$env_hp" == "$conf_hp" ]] || fails+=" env-conf-drift-${cname}(env=${env_hp},conf=${conf_hp})"
+	done
+
+	# Comment stripping, default-ring 1024, and queue clamp at 16.
+	printf '/*\nring-entries 16384;\nworkers 10;\n*/\n# ring-entries 16384;\nsystem { dataplane { workers 6; ring-entries 1024; } }\n' >"$d/small.conf"
+	got=$(deploy_hugepages_from_conf "$d/small.conf") || fails+=" small-conf-rc"
+	[[ "$got" == "90" ]] || fails+=" small-conf(${got})"
+	printf 'system { dataplane { workers 24; ring-entries 16384; } }\n' >"$d/wide.conf"
+	got=$(deploy_hugepages_from_conf "$d/wide.conf") || fails+=" wide-conf-rc"
+	[[ "$got" == "3840" ]] || fails+=" wide-conf(${got})"
+
+	# Explicit override wins; explicit empty BPFRX_CLUSTER_ENV resolves legacy docs/ha-cluster.conf (90); bare default is 1440.
+	got=$(XPF_CLUSTER_HUGEPAGES=2048 deploy_hugepages_target "$d/small.conf") || fails+=" override-rc"
+	[[ "$got" == "2048" ]] || fails+=" override(${got})"
+	got=$(unset XPF_CLUSTER_HUGEPAGES CLUSTER_CONF; BPFRX_CLUSTER_ENV="" deploy_hugepages_target) || fails+=" legacy-empty-env-rc"
+	[[ "$got" == "90" ]] || fails+=" legacy-empty-env(${got})"
+	got=$(unset XPF_CLUSTER_HUGEPAGES CLUSTER_CONF BPFRX_CLUSTER_ENV; deploy_hugepages_target) || fails+=" default-rc"
+	[[ "$got" == "1440" ]] || fails+=" default(${got})"
+
+	# UTF-8 inside comment lines is allowed in deploy_parse_sysctl_hugepages_conf; non-ASCII on active lines is still rejected.
+	got=$(printf '# 18 × 80 — lab pool\n; semicolon — comment\nvm.nr_hugepages = 1440\n' | deploy_parse_sysctl_hugepages_conf) || fails+=" utf8-comment-rejected"
+	[[ "$got" == "1440" ]] || fails+=" utf8-comment(${got})"
+	if printf 'vm.nr_hugepages = \xc2\xa01440\n' | deploy_parse_sysctl_hugepages_conf >/dev/null 2>&1; then
+		fails+=" accepted-nbsp-active"
+	fi
+
+	# Invalid/zero inputs must fail closed.
+	local bad_val
+	for bad_val in 0 -1 abc 01440 "1440 " "+1440"; do
+		if XPF_CLUSTER_HUGEPAGES="$bad_val" deploy_hugepages_target >/dev/null 2>&1; then
+			fails+=" accepted-env(${bad_val})"
+		fi
+	done
+	for bad_val in 0 1000 32768 -1024 abc ""; do
+		if deploy_hugepages_for_ring "$bad_val" 18 >/dev/null 2>&1; then
+			fails+=" accepted-ring(${bad_val})"
+		fi
+	done
+	if deploy_hugepages_for_ring 16384 0 >/dev/null 2>&1 || deploy_hugepages_for_ring 16384 abc >/dev/null 2>&1 ||
+		deploy_hugepages_for_ring 16384 18 bogus_drv >/dev/null 2>&1; then
+		fails+=" accepted-bad-bindings-or-driver"
+	fi
+	printf 'system { dataplane { ring-entries 0; } }\n' >"$d/bad.conf"
+	if deploy_hugepages_from_conf "$d/bad.conf" >/dev/null 2>&1 || deploy_hugepages_from_conf "$d/missing.conf" >/dev/null 2>&1; then
+		fails+=" accepted-bad-conf"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "hugepages (#18789): sizing formula (16384/1024/virtio_net/clamp/repo confs/legacy/env parity/override), UTF-8 comments, and fail-closed invalid/zero rejection pass"
+	else
+		bad "hugepages (#18789): sizing formula failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
+_hp_run_provision() {
+	local d="$1" mode="$2" pages="$3" extra_flag="${4:-}"
+	mkdir -p "$d/vm/etc/sysctl.d" "$d/vm/proc/sys/vm"
+	: >"$d/events.log"
+	: >"$d/meminfo_reads"
+	case "$mode" in
+	stale90|persist_only_4g)
+		printf 'vm.nr_hugepages = 1500\n' >"$d/vm/etc/sysctl.d/90-xpf-hugepages.conf"
+		printf 'vm.nr_hugepages = 600\n' >"$d/vm/etc/sysctl.d/99-xpf-hugepages.conf"
+		;;
+	unknown_conflict)
+		printf 'vm.nr_hugepages = 600\n' >"$d/vm/etc/sysctl.d/99-zz-local.conf"
+		;;
+	esac
+	(
+		export DEPLOY_HUGEPAGES_SYSCTL_ROOT="$d/vm"
+		incus() {
+			local verb="$1"; shift
+			[[ "$verb" == exec ]] || return 2
+			while [[ "${1:-}" == -* && "$1" != "--" ]]; do shift; done
+			local inst="$1"; shift
+			[[ "${1:-}" == "--" ]] && shift
+			printf 'EXEC %s %s\n' "$inst" "$*" >>"$d/events.log"
+			case "$*" in
+			"sysctl -w vm.nr_hugepages="*)
+				return 0
+				;;
+			"cat /proc/meminfo")
+				local n mem_kb=8192000
+				[[ "$mode" == "mem_small" || "$mode" == "persist_only_4g" ]] && mem_kb=4096000
+				n=$(($(wc -l <"$d/meminfo_reads") + 1))
+				printf '%s\n' "$n" >>"$d/meminfo_reads"
+				case "$mode" in
+				compact_recovers)
+					# Call 1 = pre-check MemTotal; Call 2 = post-sysctl #1 (short); Call 3 = post-compact (full).
+					if (( n <= 2 )); then
+						printf 'MemTotal: %s kB\nHugePages_Total: 600\n' "$mem_kb"
+					else
+						printf 'MemTotal: %s kB\nHugePages_Total: %s\n' "$mem_kb" "$pages"
+					fi
+					;;
+				still_short)
+					printf 'MemTotal: %s kB\nHugePages_Total: 600\n' "$mem_kb"
+					;;
+				*)
+					printf 'MemTotal: %s kB\nHugePages_Total: %s\n' "$mem_kb" "$pages"
+					;;
+				esac
+				return 0
+				;;
+			"rm -f /etc/sysctl.d/90-xpf-hugepages.conf")
+				rm -f "$d/vm/etc/sysctl.d/90-xpf-hugepages.conf"
+				return 0
+				;;
+			"bash -c "*)
+				shift # bash
+				shift # -c
+				local body="$1"; shift
+				if [[ "$body" == *"/proc/sys/vm/drop_caches"* ]]; then
+					if [[ "$body" == *"/proc/sys/vm/compact_memory"* && "$body" == *"sysctl -w 'vm.nr_hugepages=${pages}'"* ]]; then
+						printf 'COMPACT_RETRY_FULL %s\n' "$inst" >>"$d/events.log"
+					else
+						printf 'COMPACT_RETRY_INCOMPLETE %s\n' "$inst" >>"$d/events.log"
+					fi
+					return 0
+				fi
+				if [[ "$body" == *'root="${1:-}"'* ]]; then
+					bash -c "$body" "$@"
+					return $?
+				fi
+				body="${body//\/etc\/sysctl\.d/$d/vm/etc/sysctl.d}"
+				bash -c "$body" "$@"
+				return $?
+				;;
+			*)
+				return 2
+				;;
+			esac
+		}
+		if [[ -n "$extra_flag" ]]; then
+			deploy_provision_hugepages "$extra_flag" loss:fw0 "$pages"
+		else
+			deploy_provision_hugepages loss:fw0 "$pages"
+		fi
+	) >"$d/out.log" 2>"$d/err.log"
+	printf '%s' "$?"
+}
+
+test_provision_hugepages_writes_conf_removes_stale_90_18789() {
+	local d rc eff
+	d=$(mktemp -d)
+	rc=$(_hp_run_provision "$d" stale90 1440)
+	eff=$(deploy_parse_sysctl_hugepages_conf <"$d/vm/etc/sysctl.d/99-xpf-hugepages.conf" 2>/dev/null || true)
+	if [[ "$rc" == 0 && ! -e "$d/vm/etc/sysctl.d/90-xpf-hugepages.conf" && "$eff" == "1440" ]] &&
+		grep -q '^EXEC loss:fw0 sysctl -w vm\.nr_hugepages=1440$' "$d/events.log" &&
+		! grep -q '^COMPACT_RETRY' "$d/events.log"; then
+		ok "hugepages (#18789): deploy_provision_hugepages removes stale 90-xpf-hugepages.conf, writes 99-xpf-hugepages.conf=1440, and verifies HugePages_Total"
+	else
+		bad "hugepages (#18789): provision stale90 failed (rc=$rc eff=$eff err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_provision_hugepages_memtotal_guard_and_persist_only_18789() {
+	local d1 d2 rc1 rc2 eff2
+	d1=$(mktemp -d)
+	rc1=$(_hp_run_provision "$d1" mem_small 1440)
+	d2=$(mktemp -d)
+	rc2=$(_hp_run_provision "$d2" persist_only_4g 1440 --persist-only)
+	eff2=$(deploy_parse_sysctl_hugepages_conf <"$d2/vm/etc/sysctl.d/99-xpf-hugepages.conf" 2>/dev/null || true)
+	if [[ "$rc1" != 0 && ! -e "$d1/vm/etc/sysctl.d/99-xpf-hugepages.conf" ]] &&
+		grep -q 'MemTotal=' "$d1/err.log" &&
+		grep -q 'minimum non-hugepage RAM floor' "$d1/err.log" &&
+		[[ "$rc2" == 0 && ! -e "$d2/vm/etc/sysctl.d/90-xpf-hugepages.conf" && "$eff2" == "1440" ]] &&
+		! grep -q 'sysctl -w' "$d2/events.log" &&
+		! grep -q 'cat /proc/meminfo' "$d2/events.log"; then
+		ok "hugepages (#18789): MemTotal guard refuses 4 GiB VM before writing conf, while --persist-only stages conf without live sysctl -w"
+	else
+		bad "hugepages (#18789): MemTotal/--persist-only guard failed (rc1=$rc1 conf1=$(test -e "$d1/vm/etc/sysctl.d/99-xpf-hugepages.conf" && echo exists || echo absent) err1=$(cat "$d1/err.log"); rc2=$rc2 eff2=$eff2 err2=$(cat "$d2/err.log"))"
+	fi
+	rm -rf "$d1" "$d2"
+}
+
+test_conflicting_files_real_scanner_18789() {
+	local d out fails=""
+	d=$(mktemp -d)
+	mkdir -p "$d/etc/sysctl.d" "$d/run/sysctl.d" "$d/usr/local/lib/sysctl.d" "$d/usr/lib/sysctl.d"
+	# Legitimate / non-conflicting files (must NOT be flagged).
+	printf 'vm.nr_hugepages = 1440\n' >"$d/etc/sysctl.d/99-xpf-hugepages.conf"
+	printf '# vm.nr_hugepages = 0\nnet.ipv4.ip_forward = 1\n' >"$d/etc/sysctl.d/50-clean.conf"
+	# Real conflict shapes across all systemd-sysctl search paths.
+	printf 'vm.nr_hugepages = 600\n' >"$d/etc/sysctl.conf"
+	printf '# even commented stale 90 file must be flagged\n' >"$d/etc/sysctl.d/90-xpf-hugepages.conf"
+	printf 'vm//nr_hugepages = 0\n' >"$d/run/sysctl.d/50-slashes.conf"
+	printf '%s\n' '-vm.nr_hugepages # bare suppressor with comment' >"$d/usr/local/lib/sysctl.d/10-suppress.conf"
+	printf 'vm.nr_hugepages_mempolicy = 0\n' >"$d/usr/lib/sysctl.d/99-mempolicy.conf"
+
+	out=$(
+		export DEPLOY_HUGEPAGES_SYSCTL_ROOT="$d"
+		incus() {
+			local verb="$1"; shift
+			[[ "$verb" == exec ]] || return 2
+			while [[ "${1:-}" == -* && "$1" != "--" ]]; do shift; done
+			shift # inst
+			[[ "${1:-}" == "--" ]] && shift
+			"$@"
+		}
+		_deploy_hugepages_conflicting_files loss:fw0
+	) || fails+=" scanner-rc"
+	local want
+	for want in "$d/etc/sysctl.conf" "$d/etc/sysctl.d/90-xpf-hugepages.conf" \
+		"$d/run/sysctl.d/50-slashes.conf" "$d/usr/local/lib/sysctl.d/10-suppress.conf" \
+		"$d/usr/lib/sysctl.d/99-mempolicy.conf"; do
+		grep -qxF "$want" <<<"$out" || fails+=" missed(${want#"$d"})"
+	done
+	grep -qxF "$d/etc/sysctl.d/99-xpf-hugepages.conf" <<<"$out" && fails+=" flagged-99"
+	grep -qxF "$d/etc/sysctl.d/50-clean.conf" <<<"$out" && fails+=" flagged-clean"
+	if [[ -z "$fails" ]]; then
+		ok "hugepages (#18789): real _deploy_hugepages_conflicting_files catches all systemd-sysctl dirs, repeated slashes, bare suppressors, and mempolicy"
+	else
+		bad "hugepages (#18789): conflict scanner failed:$fails (out=$out)"
+	fi
+	rm -rf "$d"
+}
+
+test_provision_hugepages_refuses_unknown_conflict_18789() {
+	local d rc
+	d=$(mktemp -d)
+	rc=$(_hp_run_provision "$d" unknown_conflict 1440)
+	if [[ "$rc" != 0 && -f "$d/vm/etc/sysctl.d/99-zz-local.conf" ]] &&
+		grep -q '99-zz-local\.conf' "$d/err.log"; then
+		ok "hugepages (#18789): deploy_provision_hugepages fails closed on unknown conflicting sysctl.d file without deleting it"
+	else
+		bad "hugepages (#18789): unknown conflict was not refused cleanly (rc=$rc err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_provision_hugepages_compacts_and_retries_18789() {
+	local d rc
+	d=$(mktemp -d)
+	rc=$(_hp_run_provision "$d" compact_recovers 1440)
+	if [[ "$rc" == 0 ]] &&
+		grep -q '^COMPACT_RETRY_FULL loss:fw0$' "$d/events.log" &&
+		grep -q 'drop_caches + compact_memory' "$d/err.log"; then
+		ok "hugepages (#18789): deploy_provision_hugepages runs drop_caches + compact_memory + sysctl retry when initial HugePages_Total is short"
+	else
+		bad "hugepages (#18789): compact+retry recovery failed (rc=$rc events=$(cat "$d/events.log") err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_provision_hugepages_fails_closed_when_still_short_18789() {
+	local d rc
+	d=$(mktemp -d)
+	rc=$(_hp_run_provision "$d" still_short 1440)
+	if [[ "$rc" != 0 ]] &&
+		grep -q '^COMPACT_RETRY_FULL loss:fw0$' "$d/events.log" &&
+		grep -q 'loss:fw0' "$d/err.log" &&
+		grep -q 'HugePages_Total=600, required=1440' "$d/err.log" &&
+		grep -q 'systemctl stop xpfd' "$d/err.log"; then
+		ok "hugepages (#18789): deploy_provision_hugepages fails closed when HugePages_Total stays short after compaction, advising xpfd stop/compact/start"
+	else
+		bad "hugepages (#18789): persistent shortfall did not fail closed with actionable diagnostic (rc=$rc err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_check_hugepage_backing_pass_and_fail_modes_18789() {
+	local d fails=""
+	d=$(mktemp -d)
+	_hp_check_case() {
+		local mode="$1" expected="$2"
+		(
+			incus() {
+				local verb="$1"; shift
+				[[ "$verb" == exec ]] || return 2
+				while [[ "${1:-}" == -* && "$1" != "--" ]]; do shift; done
+				local inst="$1"; shift
+				[[ "${1:-}" == "--" ]] && shift
+				case "$*" in
+				"cli -c show chassis cluster data-plane statistics")
+					case "$mode" in
+					asym_fw1_fail)
+						if [[ "$inst" == "loss:fw0" ]]; then
+							printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  18/18\n'
+						else
+							printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  0/18\n'
+						fi
+						;;
+					pass18|mem_short|conf_missing|conf_short|conf_override_zero|conf_mempolicy|conflict90)
+						printf 'Userspace dataplane helper:\n  Bound bindings:            18/18\n  Hugepage-backed bindings:  18/18\n' ;;
+					pass30)
+						printf 'Userspace dataplane helper:\n  Bound bindings:            30/30\n  Hugepage-backed bindings:  30/30\n' ;;
+					pass_multi)
+						printf 'Node 0:\n  Hugepage-backed bindings:  18/18\nNode 1:\n  Hugepage-backed bindings:  18/18\n' ;;
+					zero18)
+						printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  0/18\n' ;;
+					partial12)
+						printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  12/18\n' ;;
+					zero0)
+						printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  0/0\n' ;;
+					multi_zero0)
+						printf 'Node 0:\n  Hugepage-backed bindings:  18/18\nNode 1:\n  Hugepage-backed bindings:  0/0\n' ;;
+					multi_partial)
+						printf 'Node 0:\n  Hugepage-backed bindings:  18/18\nNode 1:\n  Hugepage-backed bindings:  12/18\n' ;;
+					corrupt_gt)
+						printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  19/18\n' ;;
+					missing_line)
+						printf 'Userspace dataplane helper:\n  Bound bindings:            18/18\n' ;;
+					unparseable)
+						printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  N/A\n' ;;
+					esac
+					return 0
+					;;
+				"cat /proc/meminfo")
+					case "$mode" in
+					asym_fw1_fail)
+						if [[ "$inst" == "loss:fw0" ]]; then
+							printf 'HugePages_Total:      1440\n'
+						else
+							printf 'HugePages_Total:         0\n'
+						fi
+						;;
+					mem_short) printf 'HugePages_Total:       600\n' ;;
+					pass30)    printf 'HugePages_Total:      2400\n' ;;
+					*)         printf 'HugePages_Total:      1440\n' ;;
+					esac
+					return 0
+					;;
+				"cat /etc/sysctl.d/99-xpf-hugepages.conf")
+					case "$mode" in
+					asym_fw1_fail)
+						if [[ "$inst" == "loss:fw0" ]]; then
+							printf 'vm.nr_hugepages = 1440\n'
+						else
+							return 1
+						fi
+						;;
+					conf_missing) return 1 ;;
+					conf_short) printf 'vm.nr_hugepages = 600\n' ;;
+					conf_override_zero) printf 'vm.nr_hugepages = 1440\nvm.nr_hugepages = 0\n' ;;
+					conf_mempolicy) printf 'vm.nr_hugepages = 1440\nvm.nr_hugepages_mempolicy = 0\n' ;;
+					pass30) printf 'vm.nr_hugepages = 2400\n' ;;
+					*) printf '# persisted\nvm.nr_hugepages = 1440\n' ;;
+					esac
+					return 0
+					;;
+				"bash -c "*)
+					[[ "$mode" == "conflict90" ]] && printf '/etc/sysctl.d/90-xpf-hugepages.conf\n'
+					return 0
+					;;
+				*) return 2 ;;
+				esac
+			}
+			deploy_check_hugepage_backing --expected "$expected" loss:fw0 loss:fw1
+		) >"$d/$mode.out" 2>"$d/$mode.err"
+		return $?
+	}
+
+	_hp_check_case pass18 1440 || fails+=" pass18-failed"
+	_hp_check_case pass30 2400 || fails+=" pass30-failed"
+	_hp_check_case pass_multi 1440 || fails+=" pass_multi-failed"
+
+	local bad_case rc err
+	for bad_case in zero18 partial12 zero0 multi_zero0 multi_partial corrupt_gt \
+		missing_line unparseable mem_short conf_missing conf_short \
+		conf_override_zero conf_mempolicy conflict90; do
+		rc=0
+		_hp_check_case "$bad_case" 1440 || rc=$?
+		err=$(cat "$d/$bad_case.err")
+		if (( rc == 0 )); then
+			fails+=" ${bad_case}-passed"
+		elif [[ "$err" != *"VOID:"* || "$err" != *"loss:fw0"* || "$err" != *"HugePages_Total="* || "$err" != *"/etc/sysctl.d/99-xpf-hugepages.conf="* || "$err" != *"ABORT_CAUSE=hugepages:"* || "$err" != *"(#18789)"* ]]; then
+			fails+=" ${bad_case}-missing-diag-fields"
+		fi
+	done
+	# Asymmetric case: fw0 passes, fw1 fails -> ABORT_CAUSE must name ONLY loss:fw1.
+	rc=0
+	_hp_check_case asym_fw1_fail 1440 || rc=$?
+	err=$(cat "$d/asym_fw1_fail.err")
+	local abort_line
+	abort_line=$(grep -E '^ABORT_CAUSE=hugepages:' "$d/asym_fw1_fail.err" || true)
+	if (( rc == 0 )) || [[ "$abort_line" != *"loss:fw1(bindings=0/18,total=0/1440,conf=missing)"* || "$abort_line" == *"loss:fw0"* ]] ||
+		! grep -q 'Hugepage backing verified on loss:fw0' "$d/asym_fw1_fail.out"; then
+		fails+=" asym-fw1-fail(rc=$rc abort=$abort_line)"
+	fi
+	[[ "$(cat "$d/zero18.err")" == *"0/18"* ]] || fails+=" zero18-no-ratio"
+	[[ "$(cat "$d/partial12.err")" == *"12/18"* ]] || fails+=" partial12-no-ratio"
+	[[ "$(cat "$d/zero0.err")" == *"0/0"* ]] || fails+=" zero0-no-ratio"
+	[[ "$(cat "$d/multi_zero0.err")" == *"18/18,0/0"* ]] || fails+=" multi_zero0-no-ratio"
+	[[ "$(cat "$d/conflict90.err")" == *"90-xpf-hugepages.conf"* ]] || fails+=" conflict90-no-file"
+
+	if [[ -z "$fails" ]]; then
+		ok "hugepages (#18789): deploy_check_hugepage_backing passes 18/18, 30/30, multi-node and VOIDs every bad mode (incl. asymmetric fw1) with ABORT_CAUSE=hugepages:"
+	else
+		bad "hugepages (#18789): deploy_check_hugepage_backing failed:$fails"
+	fi
+	unset -f _hp_check_case
+	rm -rf "$d"
+}
+
+test_provision_cluster_hugepages_rolling_18789() {
+	local d fails="" rc
+	d=$(mktemp -d)
+	_run_cluster_hp() {
+		local case_dir="$1" mode="$2" target="$3" pages="$4"
+		mkdir -p "$case_dir/state"
+		: >"$case_dir/events.log"
+		(
+			export DEPLOY_HUGEPAGES_READY_TRIES=2 DEPLOY_HUGEPAGES_READY_DELAY=0
+			deploy_reassert_primary_node0() {
+				printf 'REASSERT_PRIMARY %s %s\n' "$1" "$2" >>"$case_dir/events.log"
+			}
+			incus() {
+				local verb="$1"; shift
+				[[ "$verb" == exec ]] || return 2
+				while [[ "${1:-}" == -* && "$1" != "--" ]]; do shift; done
+				local inst="$1"; shift
+				[[ "${1:-}" == "--" ]] && shift
+				printf 'EXEC %s %s\n' "$inst" "$*" >>"$case_dir/events.log"
+				local key="${inst//:/_}"
+				case "$*" in
+				"systemctl is-active --quiet xpfd")
+					[[ "$mode" == "stopped_vm" ]] && return 1
+					return 0
+					;;
+				"systemctl stop xpfd")
+					printf 'stopped\n' >"$case_dir/state/${key}.svc"
+					return 0
+					;;
+				"systemctl start xpfd")
+					printf 'started\n' >"$case_dir/state/${key}.svc"
+					[[ -f "$case_dir/state/${key}.prov" ]] && printf 'backed\n' >"$case_dir/state/${key}.backed"
+					return 0
+					;;
+				"cli -c show chassis cluster status")
+					cat <<'ST'
+Node name: node0
+Redundancy group: 0 , Failover count: 0
+node0   200       primary        no       no       None
+node1   100       secondary      no       no       None
+ST
+					return 0
+					;;
+				"cli -c show chassis cluster data-plane statistics")
+					if [[ "$mode" == "already_healthy" || -f "$case_dir/state/${key}.backed" ]]; then
+						printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  18/18\n'
+					else
+						printf 'Userspace dataplane helper:\n  Hugepage-backed bindings:  0/18\n'
+					fi
+					return 0
+					;;
+				"cat /proc/meminfo")
+					local mem_kb=8192000
+					[[ "$mode" == "mem_small" ]] && mem_kb=4096000
+					if [[ "$mode" == "already_healthy" || -f "$case_dir/state/${key}.prov" ]]; then
+						printf 'MemTotal: %s kB\nHugePages_Total: %s\n' "$mem_kb" "$pages"
+					else
+						printf 'MemTotal: %s kB\nHugePages_Total: 0\n' "$mem_kb"
+					fi
+					return 0
+					;;
+				"cat /etc/sysctl.d/99-xpf-hugepages.conf")
+					if [[ "$mode" == "already_healthy" || -f "$case_dir/state/${key}.prov" ]]; then
+						printf 'vm.nr_hugepages = %s\n' "$pages"
+						return 0
+					fi
+					return 1
+					;;
+				"sysctl -w vm.nr_hugepages="*)
+					printf 'prov\n' >"$case_dir/state/${key}.prov"
+					return 0
+					;;
+				"bash -c "*)
+					shift; shift
+					local body="$1"
+					[[ "$body" == *"90-xpf-hugepages.conf"* && "$body" == *"[ -e"* ]] && return 1
+					return 0
+					;;
+				*) return 0 ;;
+				esac
+			}
+			deploy_provision_cluster_hugepages "$target" "$pages" loss:fw0 loss:fw1
+		) >"$case_dir/out.log" 2>"$case_dir/err.log"
+		return $?
+	}
+
+	# 1. Rolling stop/provision/start on active unbacked cluster: secondary (fw1) before primary (fw0), then reassert.
+	rc=0; _run_cluster_hp "$d/rolling" unbacked all 1440 || rc=$?
+	local s1 st1 s0 st0 reas
+	s1=$(grep -n '^EXEC loss:fw1 systemctl stop xpfd$' "$d/rolling/events.log" | head -1 | cut -d: -f1)
+	st1=$(grep -n '^EXEC loss:fw1 systemctl start xpfd$' "$d/rolling/events.log" | head -1 | cut -d: -f1)
+	s0=$(grep -n '^EXEC loss:fw0 systemctl stop xpfd$' "$d/rolling/events.log" | head -1 | cut -d: -f1)
+	st0=$(grep -n '^EXEC loss:fw0 systemctl start xpfd$' "$d/rolling/events.log" | head -1 | cut -d: -f1)
+	reas=$(grep -n '^REASSERT_PRIMARY loss:fw0 loss:fw1$' "$d/rolling/events.log" | head -1 | cut -d: -f1)
+	if (( rc != 0 )) || [[ -z "$s1" || -z "$st1" || -z "$s0" || -z "$st0" || -z "$reas" ]] ||
+		! (( s1 < st1 && st1 < s0 && s0 < st0 && st0 < reas )); then
+		fails+=" rolling-order(rc=$rc s1=$s1 st1=$st1 s0=$s0 st0=$st0 reas=$reas)"
+	fi
+
+	# 2. Already-healthy active cluster: 0 restarts, 0 reasserts.
+	rc=0; _run_cluster_hp "$d/healthy" already_healthy all 1440 || rc=$?
+	if (( rc != 0 )) || grep -q 'systemctl stop xpfd\|systemctl start xpfd\|REASSERT_PRIMARY' "$d/healthy/events.log"; then
+		fails+=" already-healthy-restarted(rc=$rc)"
+	fi
+
+	# 3. Undersized active VM: refuses MemTotal BEFORE stopping xpfd.
+	rc=0; _run_cluster_hp "$d/small" mem_small 0 1440 || rc=$?
+	if (( rc == 0 )) || grep -q 'systemctl stop xpfd' "$d/small/events.log"; then
+		fails+=" mem-small-stopped-xpfd(rc=$rc)"
+	fi
+
+	# 4. Stopped VM: provisions without starting xpfd.
+	rc=0; _run_cluster_hp "$d/stopped" stopped_vm 0 1440 || rc=$?
+	if (( rc != 0 )) || grep -q 'systemctl start xpfd' "$d/stopped/events.log" ||
+		! grep -q '^EXEC loss:fw0 sysctl -w vm\.nr_hugepages=1440$' "$d/stopped/events.log"; then
+		fails+=" stopped-vm(rc=$rc)"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "hugepages (#18789): deploy_provision_cluster_hugepages rolls secondary-first stop/provision/start, skips healthy nodes, pre-checks MemTotal, and leaves stopped VMs stopped"
+	else
+		bad "hugepages (#18789): deploy_provision_cluster_hugepages failed:$fails"
+	fi
+	unset -f _run_cluster_hp
+	rm -rf "$d"
+}
+
+test_hugepages_gate_cells_and_ledger_adapters_18789() {
+	local d fails="" cell_src after_src out row rc
+	d=$(mktemp -d)
+	cell_src=$(awk '/^hugepage_backing_cell\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$SCRIPT_DIR/test-connectivity.sh")
+	after_src=$(awk '/^deploy_hugepages_after\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$SCRIPT_DIR/cluster-setup.sh")
+
+	# 1. Behavioral test of real hugepage_backing_cell (PASS, SKIP, VOID + ABORT_CAUSE) + harness_adapt_smoke_cells.
+	out=$(
+		FW0=loss:fw0 FW1=loss:fw1 PASS=0 FAIL=0 SKIP=0 VOID=0
+		pass() { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+		skip() { echo "  SKIP  $*"; SKIP=$((SKIP + 1)); }
+		void() { echo "  VOID  $*"; VOID=$((VOID + 1)); }
+		deploy_check_hugepage_backing() { echo "ok"; return 0; }
+		eval "$cell_src"
+		XPF_REQUIRE_HUGEPAGES=1 hugepage_backing_cell
+		XPF_REQUIRE_HUGEPAGES=0 hugepage_backing_cell
+		printf 'COUNTS %s %s %s\n' "$PASS" "$SKIP" "$VOID"
+	)
+	[[ "$out" == *"COUNTS 1 1 0"* ]] || fails+=" cell-pass-skip(${out})"
+
+	# VOID log from real hugepage_backing_cell -> harness_adapt_smoke_cells must record VOID naming ABORT_CAUSE=hugepages + #18789.
+	(
+		FW0=loss:fw0 FW1=loss:fw1 PASS=0 FAIL=0 SKIP=0 VOID=0
+		pass() { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+		void() { echo "  VOID  $*"; VOID=$((VOID + 1)); }
+		deploy_check_hugepage_backing() {
+			printf 'VOID: hugepage backing preflight failed on loss:fw0 (Hugepage-backed bindings: 0/18, HugePages_Total=0, /etc/sysctl.d/99-xpf-hugepages.conf=missing, required>=1440) (#18789)\n' >&2
+			printf 'ABORT_CAUSE=hugepages: loss:fw0(bindings=0/18,total=0/1440,conf=missing) (#18789)\n' >&2
+			return 1
+		}
+		eval "$cell_src"
+		hugepage_backing_cell
+		printf '  Results: 3 passed, 0 failed, 0 skipped\n'
+	) >"$d/conn-void.log" 2>&1
+	row=$(bash -c 'source "$1"; harness_adapt_smoke_cells 2 "$2"' _ "$SCRIPT_DIR/harness-result.sh" "$d/conn-void.log" 2>/dev/null | tail -1)
+	if [[ "$row" != VOID$'\t'* || "$row" != *"ABORT_CAUSE=hugepages:"* || "$row" != *"(#18789)"* ]]; then
+		fails+=" smoke-cells-void(${row})"
+	fi
+
+	# #11581 Precedence Rule 1: measured FAIL + hugepage VOID must still adapt to FAIL.
+	sed 's/3 passed, 0 failed/2 passed, 1 failed/' "$d/conn-void.log" >"$d/conn-fail-and-void.log"
+	row=$(bash -c 'source "$1"; harness_adapt_smoke_cells 1 "$2"' _ "$SCRIPT_DIR/harness-result.sh" "$d/conn-fail-and-void.log" 2>/dev/null | tail -1)
+	if [[ "$row" != FAIL$'\t'* ]]; then
+		fails+=" smoke-cells-fail-precedence(${row})"
+	fi
+
+	# ha-smoke (test-failover.sh preflight abort: no summary, ABORT_CAUSE=hugepages: + FATAL:, rc=2) -> VOID carrying #18789.
+	cat >"$d/failover-void.log" <<'LOG'
+VOID: hugepage backing preflight failed on tcp:xpf-tcp-fw0 (Hugepage-backed bindings: 0/30, HugePages_Total=0, /etc/sysctl.d/99-xpf-hugepages.conf=missing, required>=2400) (#18789)
+ABORT_CAUSE=hugepages: tcp:xpf-tcp-fw0(bindings=0/30,total=0/2400,conf=missing) (#18789)
+FATAL: hugepage backing preflight failed on firewall node(s) — measured cell is VOID (#18789)
+LOG
+	row=$(bash -c 'source "$1"; harness_adapt_ha_smoke 2 "$2"' _ "$SCRIPT_DIR/harness-result.sh" "$d/failover-void.log" 2>/dev/null | tail -1)
+	if [[ "$row" != VOID$'\t'* || "$row" != *"ABORT_CAUSE=hugepages:"* || "$row" != *"(#18789)"* ]]; then
+		fails+=" ha-smoke-void(${row})"
+	fi
+
+	# 2. Behavioral test of real deploy_hugepages_after from cluster-setup.sh.
+	rc=0
+	(
+		vm_name() { printf 'fw%s\n' "$1"; }; r() { printf 'loss:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_check_hugepage_backing() { echo "CALLED $*" >"$d/after.called"; return 1; }
+		eval "$after_src"
+		XPF_REQUIRE_HUGEPAGES=0 deploy_hugepages_after all
+	) >/dev/null 2>&1 || rc=$?
+	if (( rc != 0 )) || [[ -e "$d/after.called" ]]; then
+		fails+=" after-disabled(rc=$rc)"
+	fi
+	rc=0
+	(
+		vm_name() { printf 'fw%s\n' "$1"; }; r() { printf 'loss:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_check_hugepage_backing() { printf '%s\n' "$*" >"$d/after.ok"; return 0; }
+		eval "$after_src"
+		XPF_REQUIRE_HUGEPAGES=1 deploy_hugepages_after all
+	) >/dev/null 2>&1 || rc=$?
+	if (( rc != 0 )) || [[ "$(cat "$d/after.ok" 2>/dev/null)" != "loss:fw0 loss:fw1" ]]; then
+		fails+=" after-pass(rc=$rc)"
+	fi
+	rc=0
+	(
+		vm_name() { printf 'fw%s\n' "$1"; }; r() { printf 'loss:%s\n' "$1"; }
+		die() { echo "DIE: $*" >&2; exit 1; }
+		deploy_check_hugepage_backing() { return 1; }
+		eval "$after_src"
+		XPF_REQUIRE_HUGEPAGES=1 deploy_hugepages_after 0
+	) >"$d/after-fail.out" 2>"$d/after-fail.err" || rc=$?
+	if (( rc == 0 )) || ! grep -q 'XPF_REQUIRE_HUGEPAGES=1: hugepage backing preflight failed' "$d/after-fail.err"; then
+		fails+=" after-fail(rc=$rc)"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "hugepages (#18789): hugepage_backing_cell, deploy_hugepages_after, and harness_adapt_{smoke_cells,ha_smoke} VOID+#18789/FAIL-precedence pass"
+	else
+		bad "hugepages (#18789): gate cell/adapter behavioral tests failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
+test_hugepages_wiring_cluster_setup_and_gates_18789() {
+	local cs="$SCRIPT_DIR/cluster-setup.sh" mk="$SCRIPT_DIR/../../Makefile"
+	local tc="$SCRIPT_DIR/test-connectivity.sh"
+	local repo_conf="$SCRIPT_DIR/../../etc/sysctl.d/99-xpf-hugepages.conf"
+	local prov_body deploy_vm_body cmd_deploy_body req_body tc_body fails=""
+	local hp_line apt_line stop_line start_line val_hp_line inv_line conf_line cell_line
+	prov_body=$(awk '/^provision_vm\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	deploy_vm_body=$(awk '/^deploy_vm\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	cmd_deploy_body=$(awk '/^cmd_deploy\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	req_body=$(awk '/^require_cluster_cell\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$cs")
+	tc_body=$(awk '/^test_cluster\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$tc")
+
+	apt_line=$(grep -n 'apt-get install' <<<"$prov_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	hp_line=$(grep -n 'deploy_provision_hugepages --persist-only' <<<"$prov_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	[[ -n "$apt_line" && -n "$hp_line" && apt_line -lt hp_line ]] || fails+=" provision_vm-persist-only-after-apt"
+
+	stop_line=$(grep -n 'systemctl stop xpfd' <<<"$deploy_vm_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	hp_line=$(grep -n 'deploy_provision_hugepages' <<<"$deploy_vm_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	start_line=$(grep -n 'systemctl enable --now xpfd' <<<"$deploy_vm_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	[[ -n "$stop_line" && -n "$hp_line" && -n "$start_line" && stop_line -lt hp_line && hp_line -lt start_line ]] || fails+=" deploy_vm-ordering"
+
+	val_hp_line=$(grep -n 'deploy_hugepages_target "\$CLUSTER_CONF"' <<<"$cmd_deploy_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	inv_line=$(grep -n 'deploy_manifest_invalidate' <<<"$cmd_deploy_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	[[ -n "$val_hp_line" && -n "$inv_line" && val_hp_line -lt inv_line ]] || fails+=" cmd_deploy-preval"
+
+	conf_line=$(grep -n 'CLUSTER_CONF=' <<<"$tc_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	cell_line=$(grep -n 'hugepage_backing_cell' <<<"$tc_body" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1)
+	[[ -n "$conf_line" && -n "$cell_line" && conf_line -lt cell_line ]] || fails+=" tc-cluster-conf-before-cell"
+
+	grep -Fq 'XPF_CLUSTER_SETUP_LOCK_CHECKED' <<<"$req_body" &&
+		grep -Fq '"$with_cluster" "cluster-setup $*" -- true' <<<"$req_body" || fails+=" require_cluster_cell-reentrant"
+
+	grep -Fq 'deploy_hugepages_after "$target"' <<<"$cmd_deploy_body" || fails+=" cmd_deploy-after"
+	grep -Fq 'hugepages)    require_cluster_cell hugepages "${2:-all}"; cmd_hugepages "${2:-all}" ;;' "$cs" || fails+=" hugepages-cmd"
+	grep -Fq 'check-hugepages) cmd_check_hugepages "${2:-all}" ;;' "$cs" || fails+=" check-hugepages-cmd"
+	grep -q '^cluster-hugepages:' "$mk" || fails+=" makefile-hugepages"
+	grep -q '^cluster-check-hugepages:' "$mk" || fails+=" makefile-check-hugepages"
+
+	local g
+	for g in iperf-matrix.sh rg-move-soak.sh test-failover.sh test-ha-crash.sh test-connectivity.sh; do
+		if ! grep -Fq 'deploy_check_hugepage_backing' "$SCRIPT_DIR/$g" ||
+			! grep -Fq 'XPF_REQUIRE_HUGEPAGES' "$SCRIPT_DIR/$g"; then
+			fails+=" gate-${g}"
+		fi
+	done
+
+	# #16455 invariant: repo default conf must remain at 90 pages.
+	if [[ "$(deploy_parse_sysctl_hugepages_conf <"$repo_conf" 2>/dev/null || true)" != "90" ]]; then
+		fails+=" repo-default-not-90"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "hugepages (#18789): cluster-setup.sh (--persist-only/re-entrant lock/pre-val), test-connectivity.sh ordering, Makefile, and all 5 gates wire cleanly while preserving #16455 default 90"
+	else
+		bad "hugepages (#18789): wiring check failed:$fails"
+	fi
+}
+
 test_verify_pushed_sha_match
 test_verify_pushed_sha_mismatch_hardfails
 test_verify_pushed_sha_absent_hardfails
@@ -5829,6 +6567,17 @@ test_canonical_reset_cos_comment_and_expected_sha_guards_19112
 test_canonical_reset_manual_flag_stuck_hardfails_19112
 test_canonical_reset_manual_clear_hardened_grammar_19112
 test_canonical_reset_wiring_and_rolling_preserved_19112
+test_hugepages_sizing_formula_18789
+test_provision_hugepages_writes_conf_removes_stale_90_18789
+test_provision_hugepages_memtotal_guard_and_persist_only_18789
+test_conflicting_files_real_scanner_18789
+test_provision_hugepages_refuses_unknown_conflict_18789
+test_provision_hugepages_compacts_and_retries_18789
+test_provision_hugepages_fails_closed_when_still_short_18789
+test_check_hugepage_backing_pass_and_fail_modes_18789
+test_provision_cluster_hugepages_rolling_18789
+test_hugepages_gate_cells_and_ledger_adapters_18789
+test_hugepages_wiring_cluster_setup_and_gates_18789
 echo "----------------------------------------"
 echo "deploy-lib selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

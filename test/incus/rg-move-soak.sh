@@ -104,6 +104,15 @@ if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
 	echo "rg-move-soak: VOID: background apt activity on firewall node(s) (#19114)" >&2
 	exit 2
 fi
+# #18789: VOID before measurement if either node lacks 2 MiB hugepage backing.
+if [[ "${XPF_REQUIRE_HUGEPAGES:-1}" != "0" ]]; then
+	# shellcheck source=test/incus/deploy-lib.sh
+	source "${SCRIPT_DIR}/deploy-lib.sh"
+	if ! deploy_check_hugepage_backing "$FW0" "$FW1"; then
+		echo "rg-move-soak: VOID: hugepage backing preflight failed on firewall node(s) (#18789)" >&2
+		exit 2
+	fi
+fi
 # The pipeline's status is tee's under `|| true`; take python's from
 # PIPESTATUS with errexit off instead.
 set +e

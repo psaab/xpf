@@ -143,6 +143,12 @@ eq "loss MOUSE_TARGET_IPERF_PROVIDER" "$(resolve MOUSE_TARGET_IPERF_PROVIDER)" "
 eq "tcp MOUSE_TARGET_IPERF_PROVIDER"  "$(resolve MOUSE_TARGET_IPERF_PROVIDER BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env)" "socket"
 eq "udp MOUSE_TARGET_IPERF_PROVIDER"  "$(resolve MOUSE_TARGET_IPERF_PROVIDER BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env)" "socket"
 eq "legacy env MOUSE_TARGET_IPERF_PROVIDER" "$(resolve MOUSE_TARGET_IPERF_PROVIDER BPFRX_CLUSTER_ENV=)" "units"
+# #18789: per-cluster 2 MiB hugepage target (18 bindings=1440 on loss/udp, 30 bindings=2400 on tcp).
+eq "loss XPF_CLUSTER_HUGEPAGES" "$(resolve XPF_CLUSTER_HUGEPAGES)" "1440"
+eq "tcp XPF_CLUSTER_HUGEPAGES"  "$(resolve XPF_CLUSTER_HUGEPAGES BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env)" "2400"
+eq "udp XPF_CLUSTER_HUGEPAGES"  "$(resolve XPF_CLUSTER_HUGEPAGES BPFRX_CLUSTER_ENV=test/incus/udp-userspace-cluster.env)" "1440"
+eq "legacy XPF_CLUSTER_HUGEPAGES" "$(resolve XPF_CLUSTER_HUGEPAGES BPFRX_CLUSTER_ENV=)" ""
+eq "loss + XPF_CLUSTER_HUGEPAGES override" "$(resolve XPF_CLUSTER_HUGEPAGES XPF_CLUSTER_HUGEPAGES=1600)" "1600"
 # Legacy (no remote): names stay bare, refs unqualified (#16328).
 eq "legacy MOUSE_TARGET_REF" "$(resolve MOUSE_TARGET_REF BPFRX_CLUSTER_ENV=)" "xpf-mouse-target"
 eq "legacy DMZ_TARGET_REF"   "$(resolve DMZ_TARGET_REF BPFRX_CLUSTER_ENV=)"   "xpf-zone-matrix-dmz"
@@ -284,6 +290,46 @@ eq "udp, MOUSE_TARGET_NAME override, udp (child): override wins (#19042)" \
 	"$(seq_resolve child MOUSE_TARGET_NAME "$UDP_ENV" "$UDP_ENV" "export MOUSE_TARGET_NAME=xpf-zone-matrix-dmz")" "xpf-zone-matrix-dmz"
 eq "tcp, MOUSE_TARGET_NAME override, udp: override wins (#19042)" \
 	"$(seq_resolve shell MOUSE_TARGET_NAME "$TCP_ENV" "$UDP_ENV" "export MOUSE_TARGET_NAME=xpf-zone-matrix-dmz")" "xpf-zone-matrix-dmz"
+# #18789: XPF_CLUSTER_HUGEPAGES resets across env switches (loss 1440 <-> tcp 2400), while caller overrides persist.
+eq "loss -> tcp: XPF_CLUSTER_HUGEPAGES switches 1440 -> 2400 (#18789)" \
+	"$(seq_resolve shell XPF_CLUSTER_HUGEPAGES "$LOSS_ENV" "$TCP_ENV")" "2400"
+eq "tcp -> loss: XPF_CLUSTER_HUGEPAGES switches 2400 -> 1440 (#18789)" \
+	"$(seq_resolve shell XPF_CLUSTER_HUGEPAGES "$TCP_ENV" "$LOSS_ENV")" "1440"
+eq "loss, XPF_CLUSTER_HUGEPAGES override, tcp: override kept (#18789)" \
+	"$(seq_resolve shell XPF_CLUSTER_HUGEPAGES "$LOSS_ENV" "$TCP_ENV" "export XPF_CLUSTER_HUGEPAGES=1600")" "1600"
+
+# #18789 (Seat 3 P1): cluster-setup.sh sources $BPFRX_CLUSTER_ENV directly, so
+# its own leak-guard preamble must reset an exported XPF_CLUSTER_HUGEPAGES from
+# an earlier cluster-env.sh load while preserving genuine caller overrides.
+setup_hp_resolve() { # <first_env> <second_env> [middle_cmd]
+	local first="$1" second="$2" mid="${3:-}" preamble
+	preamble=$(awk '/^_xpf_setup_env=/{f=1} /^# Re-exec under incus-admin/{exit} f{print}' "${SCRIPT_DIR}/cluster-setup.sh")
+	[[ "$preamble" == *'source "$BPFRX_CLUSTER_ENV"'* ]] || fail "could not extract cluster-setup.sh env preamble"
+	env -i PATH="$PATH" PROJECT_ROOT="$PROJECT_ROOT" SCRIPT_DIR="$SCRIPT_DIR" \
+		FIRST="$first" SECOND="$second" MID="$mid" PREAMBLE="$preamble" \
+		bash -c '
+			BPFRX_CLUSTER_ENV="$FIRST" source "$PROJECT_ROOT/test/incus/cluster-env.sh" >/dev/null 2>&1
+			[[ -n "$MID" ]] && eval "$MID"
+			export BPFRX_CLUSTER_ENV="$SECOND"
+			unset CLUSTER_CONF
+			eval "$PREAMBLE"
+			source "$PROJECT_ROOT/test/incus/deploy-lib.sh"
+			CLUSTER_CONF="${CLUSTER_CONF:-${PROJECT_ROOT}/docs/ha-cluster.conf}"
+			[[ "$CLUSTER_CONF" != /* ]] && CLUSTER_CONF="${PROJECT_ROOT}/${CLUSTER_CONF}"
+			deploy_hugepages_target "$CLUSTER_CONF"
+		'
+}
+LOSS_LEGACY_ENV="${PROJECT_ROOT}/test/incus/loss-cluster.env"
+eq "cluster-env(loss) -> cluster-setup(tcp): resolves 2400 (#18789)" \
+	"$(setup_hp_resolve "$LOSS_ENV" "$TCP_ENV")" "2400"
+eq "cluster-env(tcp) -> cluster-setup(loss): resolves 1440 (#18789)" \
+	"$(setup_hp_resolve "$TCP_ENV" "$LOSS_ENV")" "1440"
+eq "cluster-env(tcp) -> cluster-setup(loss-cluster.env): derives 1440 (#18789)" \
+	"$(setup_hp_resolve "$TCP_ENV" "$LOSS_LEGACY_ENV")" "1440"
+eq "cluster-env(tcp) -> cluster-setup(empty legacy): derives 90 (#18789)" \
+	"$(setup_hp_resolve "$TCP_ENV" "")" "90"
+eq "cluster-env(loss) + override -> cluster-setup(tcp): keeps 1600 (#18789)" \
+	"$(setup_hp_resolve "$LOSS_ENV" "$TCP_ENV" "export XPF_CLUSTER_HUGEPAGES=1600")" "1600"
 # An array is compared WHOLE: changing only a later element is an override.
 eq "loss, VF_WAN_PCI[1] override, tcp: array kept" \
 	"$(seq_resolve shell 'VF_WAN_PCI[*]' "$LOSS_ENV" "$TCP_ENV" "VF_WAN_PCI=(0000:65:00.4 0000:65:00.9)")" "0000:65:00.4 0000:65:00.9"

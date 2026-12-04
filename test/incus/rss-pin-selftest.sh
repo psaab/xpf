@@ -544,6 +544,7 @@ soak_stub_tree() { # <soak script>
 	printf '%s\n' 'xpf_enter_destructive_cluster_cell() { :; }' >"$d/cluster-cell.sh"
 	printf '%s\n' 'FW0=fw0 FW1=fw1 CLUSTER_LAN_HOST=lan IPERF_TARGET4=192.0.2.1 IPERF_TARGET6=' >"$d/cluster-env.sh"
 	printf '%s\n' 'ha_assert_no_apt_activity() { return 0; }' >"$d/ha-assurance-lib.sh"
+	printf '%s\n' 'deploy_check_hugepage_backing() { return 0; }' >"$d/deploy-lib.sh"
 	cat >"$d/rg_move_soak.py" <<'PY'
 import json, os, sys
 args = sys.argv[1:]

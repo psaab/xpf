@@ -2881,17 +2881,20 @@ deploy_verify_canonical_config_parity() {
 #      <cluster_conf> has no class-of-service stanza) on BOTH nodes.
 deploy_canonical_reset() {
 	local r0="${1:-}" r1="${2:-}" cluster_conf="${3:-}" key_file="${4:-}"
-	local rinst push_rc
+	local rinst push_rc hp_pages
 	[[ -n "$r0" && -n "$r1" ]] || die "canonical reset: both node instances are required"
 	[[ -f "$cluster_conf" ]] || die "canonical reset: config file not found: $cluster_conf"
 	if [[ ! "$DEPLOY_CANONICAL_RESET_STAGGER_S" =~ ^[0-9]+$ ]]; then
 		die "canonical reset: DEPLOY_CANONICAL_RESET_STAGGER_S must be a non-negative integer, got '$DEPLOY_CANONICAL_RESET_STAGGER_S'"
 	fi
-	# Validate full config render + key byte-range BEFORE stopping either daemon
-	# so a missing, open-mode, or bad-byte (NUL/control/non-ASCII) key never
-	# leaves the cluster stopped (#18756).
+	# Validate full config render + key byte-range AND hugepage sizing BEFORE
+	# stopping either daemon so a missing, open-mode, or bad-byte (NUL/control/
+	# non-ASCII) key or invalid hugepage target never leaves the cluster stopped
+	# (#18756, #18789).
 	deploy_validate_cluster_conf "$cluster_conf" "$key_file" \
 		|| die "canonical reset: refusing to stop cluster — $cluster_conf failed pre-stop config/key render validation"
+	hp_pages=$(deploy_hugepages_target "$cluster_conf") \
+		|| die "canonical reset: refusing to stop cluster — invalid hugepage target for $cluster_conf"
 
 	# Step 1: stop xpfd on BOTH nodes (node1, then node0) BEFORE any config/DB
 	# mutation so neither peer can sync stale in-memory config back.
@@ -2901,8 +2904,10 @@ deploy_canonical_reset() {
 	incus exec -n "$r0" -- systemctl stop xpfd \
 		|| die "canonical reset: failed to stop xpfd on $r0 — aborting before config/DB mutation"
 
-	# Step 2: push rendered canonical config and clear DB/rescue/rollback state
-	# on BOTH nodes while both daemons are stopped.
+	# Step 2: push rendered canonical config, clear DB/rescue/rollback state,
+	# and provision persistent+live 2 MiB hugepages (#18789) on BOTH nodes while
+	# both daemons are stopped (UMEM is released, so pool reservation succeeds
+	# cleanly before xpfd restarts).
 	for rinst in "$r1" "$r0"; do
 		info "Canonical reset: pushing canonical config and clearing DB/rollback state on $rinst..."
 		incus exec -n "$rinst" -- mkdir -p /etc/xpf \
@@ -2915,6 +2920,8 @@ deploy_canonical_reset() {
 		*) die "canonical reset: pushing $cluster_conf to $rinst failed (exit $push_rc)" ;;
 		esac
 		deploy_clear_config_state "$rinst"
+		deploy_provision_hugepages "$rinst" "$hp_pages" \
+			|| die "canonical reset: failed to provision 2 MiB hugepages (${hp_pages}) on $rinst (#18789)"
 	done
 
 	# Step 3: start node1 alone, stagger, then start node0.
@@ -2936,4 +2943,785 @@ deploy_canonical_reset() {
 	# surviving stale CoS config).
 	deploy_verify_canonical_config_parity "$r0" "$r1" "$cluster_conf"
 	info "Canonical reset complete."
+}
+
+# ── Lab 2 MiB hugepage provisioning & preflight (#18789) ─────────────────
+#
+# The .deb deliberately ships NO hugepage sysctl (#16455), and the repo's
+# etc/sysctl.d/99-xpf-hugepages.conf stays at the default-ring 90 pages
+# (5 x 18 bindings at ring-entries 1024) for baked appliances. Lab clusters
+# commit ring-entries 16384 (80 x 2 MiB pages per binding: 1440 for 18-binding
+# 6-worker clusters like loss/udp, 2400 for 30-binding 10-worker clusters like
+# tcp), and a runtime-only sysctl is lost on crash reboots (test-failover).
+#
+# These helpers provide:
+#   1. Sizing formula matching userspace-dp/src/afxdp/bind.rs
+#      (binding_frame_count_for_driver) and etc/sysctl.d/99-xpf-hugepages.conf.
+#   2. Idempotent persistent provisioning (deploy_provision_hugepages): removes
+#      stale /etc/sysctl.d/90-xpf-hugepages.conf, refuses unknown conflicting
+#      sysctl files, writes /etc/sysctl.d/99-xpf-hugepages.conf, applies live
+#      via sysctl -w with drop_caches + compact_memory retry, and fails closed
+#      if HugePages_Total remains short.
+#   3. Read-only gate/deploy preflight assertion (deploy_check_hugepage_backing):
+#      asserts Hugepage-backed bindings: N/N (M > 0), HugePages_Total >= target,
+#      persisted /etc/sysctl.d/99-xpf-hugepages.conf >= target, and no
+#      conflicting 90-xpf-hugepages.conf or sibling override on every node.
+DEPLOY_HUGEPAGES_CONF="/etc/sysctl.d/99-xpf-hugepages.conf"
+DEPLOY_HUGEPAGES_STALE_CONF="/etc/sysctl.d/90-xpf-hugepages.conf"
+DEPLOY_HUGEPAGES_DEFAULT_BINDINGS=18
+DEPLOY_HUGEPAGES_DEFAULT_IFACES=3
+DEPLOY_HUGEPAGES_DEFAULT_RING=16384
+# Require at least 2 GiB (2097152 KiB) of non-hugepage RAM left on the VM so
+# live provisioning cannot OOM a 4 GiB fresh VM or accept an oversized pool
+# (#18789). Passes all live lab clusters (8 GiB loss/udp -> 5.19 GiB left;
+# 16 GiB tcp -> 11.31 GiB left).
+DEPLOY_HUGEPAGES_MIN_REMAINING_KB=2097152
+DEPLOY_HUGEPAGES_READY_TRIES="${DEPLOY_HUGEPAGES_READY_TRIES:-30}"
+DEPLOY_HUGEPAGES_READY_DELAY="${DEPLOY_HUGEPAGES_READY_DELAY:-2}"
+
+_deploy_hp_info() {
+	if declare -F info >/dev/null 2>&1; then
+		info "$*"
+	else
+		printf '==> %s\n' "$*"
+	fi
+}
+
+_deploy_hp_warn() {
+	if declare -F warn >/dev/null 2>&1; then
+		warn "$*"
+	else
+		printf 'WARNING: %s\n' "$*" >&2
+	fi
+}
+
+_deploy_hp_err() {
+	printf 'ERROR: %s\n' "$*" >&2
+}
+
+# deploy_hugepages_for_ring <ring_entries> [bindings] [driver]
+# Pure sizing helper matching reserved_tx_frames_for_driver /
+# binding_frame_count_for_driver in userspace-dp/src/afxdp/bind.rs and
+# etc/sysctl.d/99-xpf-hugepages.conf:
+#   preferred   = ring_entries (virtio_net) or ring_entries / 2 (generic/mlx5_core)
+#   reserved_tx = max(1, min(clamp(preferred, 256, 8192), 2 * ring_entries - 1))
+#   frames      = reserved_tx + 2 * ring_entries
+#   pages_each  = ceil(frames / 512)   (512 x 4 KiB frames per 2 MiB hugepage)
+#   total       = pages_each * bindings
+# At ring-entries 16384: 80 pages/binding for EVERY driver (1440 for 18
+# bindings, 2400 for 30). At ring-entries 1024: 5 pages/binding generic (90
+# for 18 bindings), 6 pages/binding virtio_net (108 for 18 bindings).
+# Rejects non-integer, zero, negative, out-of-range, non-power-of-two, or
+# unknown driver inputs.
+deploy_hugepages_for_ring() {
+	local ring="${1:-}" bindings="${2:-$DEPLOY_HUGEPAGES_DEFAULT_BINDINGS}" driver="${3:-generic}"
+	local reserved max_reserved frames per_binding
+	if [[ ! "$ring" =~ ^[1-9][0-9]*$ ]]; then
+		_deploy_hp_err "hugepages sizing: invalid ring-entries '${ring}' (must be a power of two in 1..16384)"
+		return 1
+	fi
+	if (( ring < 1 || ring > 16384 || (ring & (ring - 1)) != 0 )); then
+		_deploy_hp_err "hugepages sizing: ring-entries '${ring}' must be a power of two in 1..16384"
+		return 1
+	fi
+	if [[ ! "$bindings" =~ ^[1-9][0-9]*$ ]]; then
+		_deploy_hp_err "hugepages sizing: invalid binding count '${bindings}' (must be a positive base-10 integer)"
+		return 1
+	fi
+	case "$driver" in
+	generic|mlx5_core)
+		reserved=$(( ring / 2 ))
+		;;
+	virtio_net)
+		reserved=$ring
+		;;
+	*)
+		_deploy_hp_err "hugepages sizing: unsupported driver '${driver}' (expected generic, mlx5_core, or virtio_net)"
+		return 1
+		;;
+	esac
+	(( reserved < 256 )) && reserved=256
+	(( reserved > 8192 )) && reserved=8192
+	max_reserved=$(( 2 * ring - 1 ))
+	(( reserved > max_reserved )) && reserved=$max_reserved
+	(( reserved < 1 )) && reserved=1
+	frames=$(( reserved + 2 * ring ))
+	per_binding=$(( (frames + 511) / 512 ))
+	printf '%d\n' $(( per_binding * bindings ))
+}
+
+# deploy_hugepages_from_conf <conf_path> [iface_count] [driver]
+# Derive the required 2 MiB hugepage count from a cluster config's dataplane
+# stanza (ring-entries, default 1024; workers, default 6; queues capped at 16
+# per binding candidate per etc/sysctl.d/99-xpf-hugepages.conf). Strips # and
+# /* ... */ comments before parsing. Fails closed on missing files or invalid
+# numeric values.
+deploy_hugepages_from_conf() {
+	local conf="${1:-}" ifaces="${2:-$DEPLOY_HUGEPAGES_DEFAULT_IFACES}" driver="${3:-generic}"
+	local parsed ring workers queues bindings
+	if [[ -z "$conf" || ! -f "$conf" || ! -r "$conf" ]]; then
+		_deploy_hp_err "hugepages sizing: config file not found or unreadable: '${conf}'"
+		return 1
+	fi
+	if [[ ! "$ifaces" =~ ^[1-9][0-9]*$ ]]; then
+		_deploy_hp_err "hugepages sizing: invalid interface count '${ifaces}' (must be a positive base-10 integer)"
+		return 1
+	fi
+	if ! parsed=$(python3 -I - "$conf" <<'PY'
+import re, sys
+
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+out = []
+i = 0
+n = len(text)
+in_quote = False
+while i < n:
+    ch = text[i]
+    if in_quote:
+        out.append(ch)
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            in_quote = False
+        i += 1
+        continue
+    if ch == '"':
+        in_quote = True
+        out.append(ch)
+        i += 1
+    elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+        end = text.find("*/", i + 2)
+        if end == -1:
+            break
+        out.append("\n" * text[i:end + 2].count("\n"))
+        i = end + 2
+    elif ch == "#":
+        nl = text.find("\n", i)
+        if nl == -1:
+            break
+        out.append("\n")
+        i = nl + 1
+    else:
+        out.append(ch)
+        i += 1
+
+cleaned = "".join(out)
+ring = None
+workers = None
+for m in re.finditer(r"(?:^|[;{\n])\s*(?:set\s+system\s+dataplane\s+)?(ring-entries|workers)\s+([^;}\s]+)", cleaned):
+    key, val = m.group(1), m.group(2)
+    if key == "ring-entries":
+        ring = val
+    elif key == "workers":
+        workers = val
+
+if ring is None:
+    ring = "1024"
+if workers is None:
+    workers = "6"
+if not re.fullmatch(r"[1-9][0-9]*", ring):
+    print(f"invalid ring-entries value in {sys.argv[1]}: {ring!r}", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[1-9][0-9]*", workers):
+    print(f"invalid workers value in {sys.argv[1]}: {workers!r}", file=sys.stderr)
+    sys.exit(1)
+print(f"{ring} {workers}")
+PY
+	); then
+		return 1
+	fi
+	read -r ring workers <<<"$parsed"
+	queues=$workers
+	(( queues > 16 )) && queues=16
+	bindings=$(( ifaces * queues ))
+	deploy_hugepages_for_ring "$ring" "$bindings" "$driver"
+}
+
+# deploy_hugepages_target [conf_path]
+# Resolve the target 2 MiB hugepage count for a lab cluster:
+#   1. Explicit XPF_CLUSTER_HUGEPAGES env override (validated strictly positive
+#      base-10 integer; zero/invalid fails closed).
+#   2. Derived from [conf_path] (or $CLUSTER_CONF if readable).
+#   3. Explicit legacy local cluster (BPFRX_CLUSTER_ENV set and empty): derive
+#      from docs/ha-cluster.conf (default ring-entries 1024 -> 90 pages).
+#   4. Fallback reference ring-entries 16384 x 18 bindings = 1440 pages.
+deploy_hugepages_target() {
+	local conf="${1:-}"
+	if [[ -n "${XPF_CLUSTER_HUGEPAGES:-}" ]]; then
+		if [[ ! "$XPF_CLUSTER_HUGEPAGES" =~ ^[1-9][0-9]*$ ]]; then
+			_deploy_hp_err "XPF_CLUSTER_HUGEPAGES must be a strictly positive base-10 integer, got '${XPF_CLUSTER_HUGEPAGES}'"
+			return 1
+		fi
+		printf '%s\n' "$XPF_CLUSTER_HUGEPAGES"
+		return 0
+	fi
+	if [[ -n "$conf" ]]; then
+		deploy_hugepages_from_conf "$conf"
+		return $?
+	fi
+	if [[ -n "${CLUSTER_CONF:-}" && -f "$CLUSTER_CONF" ]]; then
+		deploy_hugepages_from_conf "$CLUSTER_CONF"
+		return $?
+	fi
+	if [[ -v BPFRX_CLUSTER_ENV && -z "$BPFRX_CLUSTER_ENV" ]]; then
+		local root legacy_conf
+		root="${PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+		legacy_conf="${root}/docs/ha-cluster.conf"
+		if [[ -f "$legacy_conf" ]]; then
+			deploy_hugepages_from_conf "$legacy_conf"
+			return $?
+		fi
+	fi
+	deploy_hugepages_for_ring "$DEPLOY_HUGEPAGES_DEFAULT_RING" "$DEPLOY_HUGEPAGES_DEFAULT_BINDINGS"
+}
+
+# deploy_parse_hugepage_bindings (stdin -> "<sum_backed> <sum_total> <all_ok> <detail_csv>")
+# Parse every `Hugepage-backed bindings: N/M` line from `show chassis cluster
+# data-plane statistics` (single-node or multi-node output). Fails closed (rc 1)
+# if no line matches, if any line is malformed, or if N > M. Sets all_ok=1 ONLY
+# when EVERY matched line has M > 0 and N == M (so a multi-node 18/18 + 0/0 or
+# 18/18 + 12/18 output never masks a failing section).
+deploy_parse_hugepage_bindings() {
+	python3 -I -c '
+import re, sys
+
+text = sys.stdin.read()
+found = []
+for raw in text.splitlines():
+    if "Hugepage-backed bindings:" not in raw:
+        continue
+    m = re.match(r"^\s*Hugepage-backed bindings:\s*(\d+)/(\d+)\s*$", raw)
+    if not m:
+        sys.exit(1)
+    backed = int(m.group(1))
+    total = int(m.group(2))
+    if backed > total:
+        sys.exit(1)
+    found.append((backed, total))
+
+if not found:
+    sys.exit(1)
+
+sum_backed = sum(b for b, _ in found)
+sum_total = sum(t for _, t in found)
+all_ok = 1 if all(t > 0 and b == t for b, t in found) else 0
+detail = ",".join(f"{b}/{t}" for b, t in found)
+print(f"{sum_backed} {sum_total} {all_ok} {detail}")
+'
+}
+
+# deploy_parse_meminfo_hugepages_total (stdin -> "<N>")
+# Parse `HugePages_Total:` from /proc/meminfo. Fails closed (rc 1) if missing
+# or non-numeric.
+deploy_parse_meminfo_hugepages_total() {
+	python3 -I -c '
+import re, sys
+
+val = None
+for raw in sys.stdin.read().splitlines():
+    if raw.startswith("HugePages_Total:"):
+        m = re.match(r"^HugePages_Total:\s*(\d+)\s*$", raw)
+        if not m:
+            sys.exit(1)
+        val = int(m.group(1))
+if val is None:
+    sys.exit(1)
+print(val)
+'
+}
+
+# deploy_parse_meminfo_mem_total_kb (stdin -> "<KiB>")
+# Parse `MemTotal: <N> kB` from /proc/meminfo. Fails closed (rc 1) if missing
+# or non-numeric.
+deploy_parse_meminfo_mem_total_kb() {
+	python3 -I -c '
+import re, sys
+
+val = None
+for raw in sys.stdin.read().splitlines():
+    if raw.startswith("MemTotal:"):
+        m = re.match(r"^MemTotal:\s*(\d+)\s*kB\s*$", raw)
+        if not m:
+            sys.exit(1)
+        val = int(m.group(1))
+if val is None:
+    sys.exit(1)
+print(val)
+'
+}
+
+# deploy_parse_sysctl_hugepages_conf (stdin -> "<N>")
+# Parse /etc/sysctl.d/99-xpf-hugepages.conf using systemd-sysctl key/order
+# semantics: last assignment wins, bare `-vm.nr_hugepages` suppresses earlier
+# lines, `vm.nr_hugepages_mempolicy` is refused, and the effective value must be
+# a strictly positive base-10 integer. UTF-8 inside `#`/`;` comment lines is
+# permitted; active non-comment lines must remain ASCII. Fails closed (rc 1).
+deploy_parse_sysctl_hugepages_conf() {
+	python3 -I -c '
+import re, sys
+
+raw = sys.stdin.read()
+
+def normalize_key(key):
+    if key.startswith("-"):
+        key = key[1:]
+    sep_ch = ""
+    for ch in key:
+        if ch in "./":
+            sep_ch = ch
+            break
+    if sep_ch == ".":
+        key = key.translate(str.maketrans("./", "/."))
+    parts = []
+    for comp in key.split("/"):
+        if comp in ("", "."):
+            continue
+        parts.append(comp)
+    return "/".join(parts)
+
+effective = None
+for line in re.split(r"\r\n|\r|\n", raw):
+    s = line.strip(" \t")
+    if not s or s[0] in "#;":
+        continue
+    if any((ord(c) < 0x20 and c != "\t") or ord(c) >= 0x7F for c in s):
+        sys.exit(1)
+    if "=" in s:
+        k_raw, v_raw = s.split("=", 1)
+        k = normalize_key(k_raw.strip(" \t"))
+        v = v_raw.strip(" \t")
+        if k == "vm/nr_hugepages_mempolicy":
+            sys.exit(1)
+        if k == "vm/nr_hugepages":
+            effective = v
+    else:
+        if s.startswith("-"):
+            tok = re.split(r"[ \t#;]", s, 1)[0]
+            k = normalize_key(tok)
+            if k == "vm/nr_hugepages":
+                effective = None
+            elif k == "vm/nr_hugepages_mempolicy":
+                sys.exit(1)
+
+if effective is None or not re.fullmatch(r"[1-9][0-9]*", effective):
+    sys.exit(1)
+print(effective)
+'
+}
+
+# _deploy_hugepages_conflicting_files <rinst>
+# Echo any systemd-sysctl file OTHER than /etc/sysctl.d/99-xpf-hugepages.conf
+# across /etc/sysctl.conf, /etc/sysctl.d/*.conf, /run/sysctl.d/*.conf,
+# /usr/local/lib/sysctl.d/*.conf, and /usr/lib/sysctl.d/*.conf that exists as
+# 90-xpf-hugepages.conf or touches vm.nr_hugepages / vm.nr_hugepages_mempolicy
+# (under systemd-sysctl normalization, incl. repeated slashes and bare
+# `-vm.nr_hugepages [# comment]` suppressors). Returns 0 on successful scan
+# (empty stdout = no conflicts), 1 if the remote scan failed.
+_deploy_hugepages_conflicting_files() {
+	local rinst="$1" root="${DEPLOY_HUGEPAGES_SYSCTL_ROOT:-}"
+	incus exec -n "$rinst" -- bash -c '
+		set -u
+		root="${1:-}"
+		shopt -s nullglob
+		check_file() {
+			local f="$1"
+			[ -r "$f" ] || return 0
+			awk '"'"'
+			function norm(k,    i, ch, sep, out, n, parts, j) {
+				if (substr(k, 1, 1) == "-") k = substr(k, 2)
+				sep = ""
+				for (i = 1; i <= length(k); i++) {
+					ch = substr(k, i, 1)
+					if (ch == "." || ch == "/") { sep = ch; break }
+				}
+				if (sep == ".") {
+					out = ""
+					for (i = 1; i <= length(k); i++) {
+						ch = substr(k, i, 1)
+						if (ch == ".") out = out "/"
+						else if (ch == "/") out = out "."
+						else out = out ch
+					}
+					k = out
+				}
+				n = split(k, parts, "/")
+				out = ""
+				for (j = 1; j <= n; j++) {
+					if (parts[j] == "" || parts[j] == ".") continue
+					out = (out == "" ? parts[j] : out "/" parts[j])
+				}
+				return out
+			}
+			{
+				gsub(/\r/, "")
+				line = $0
+				sub(/^[ \t]+/, "", line)
+				if (line == "" || line ~ /^[#;]/) next
+				if (index(line, "=") > 0) {
+					key = substr(line, 1, index(line, "=") - 1)
+					sub(/[ \t]+$/, "", key)
+				} else if (substr(line, 1, 1) == "-") {
+					key = line
+					sub(/[ \t#;].*$/, "", key)
+				} else {
+					next
+				}
+				nk = norm(key)
+				if (nk == "vm/nr_hugepages" || nk == "vm/nr_hugepages_mempolicy") {
+					found = 1
+					exit 0
+				}
+			}
+			END { exit(found ? 0 : 1) }
+			'"'"' "$f"
+		}
+		if [ -f "${root}/etc/sysctl.conf" ] && check_file "${root}/etc/sysctl.conf"; then
+			printf "%s\n" "${root}/etc/sysctl.conf"
+		fi
+		for d in "${root}/etc/sysctl.d" "${root}/run/sysctl.d" "${root}/usr/local/lib/sysctl.d" "${root}/usr/lib/sysctl.d"; do
+			[ -d "$d" ] || continue
+			for f in "$d"/*.conf; do
+				base=$(basename "$f")
+				if [ "$d" = "${root}/etc/sysctl.d" ] && [ "$base" = "99-xpf-hugepages.conf" ]; then
+					continue
+				fi
+				if [ "$d" = "${root}/etc/sysctl.d" ] && [ "$base" = "90-xpf-hugepages.conf" ]; then
+					printf "%s\n" "$f"
+					continue
+				fi
+				if check_file "$f"; then
+					printf "%s\n" "$f"
+				fi
+			done
+		done
+	' _ "$root"
+}
+
+# deploy_check_hugepage_memtotal <rinst> <pages>
+# Guard against reserving hugepages that would leave < 2 GiB (2097152 KiB) of
+# non-hugepage RAM on <rinst> (#18789). Fails closed (rc 1) before mutating
+# /etc/sysctl.d or stopping xpfd if /proc/meminfo MemTotal is unreadable or
+# insufficient.
+deploy_check_hugepage_memtotal() {
+	local rinst="${1:-}" pages="${2:-}" meminfo mem_total_kb pool_kb remaining_kb
+	if [[ -z "$rinst" || ! "$pages" =~ ^[1-9][0-9]*$ ]]; then
+		_deploy_hp_err "deploy_check_hugepage_memtotal: valid instance and positive page count required"
+		return 1
+	fi
+	meminfo=$(incus exec -n "$rinst" -- cat /proc/meminfo 2>/dev/null) \
+		|| { _deploy_hp_err "failed to read /proc/meminfo on $rinst before hugepage provisioning"; return 1; }
+	mem_total_kb=$(printf '%s\n' "$meminfo" | deploy_parse_meminfo_mem_total_kb) \
+		|| { _deploy_hp_err "could not parse MemTotal from /proc/meminfo on $rinst before hugepage provisioning"; return 1; }
+	pool_kb=$(( pages * 2048 ))
+	remaining_kb=$(( mem_total_kb - pool_kb ))
+	if (( remaining_kb < DEPLOY_HUGEPAGES_MIN_REMAINING_KB )); then
+		_deploy_hp_err "refusing to reserve ${pages} x 2 MiB hugepages ($(( pool_kb / 1024 )) MiB) on $rinst: MemTotal=$(( mem_total_kb / 1024 )) MiB would leave $(( remaining_kb / 1024 )) MiB (< $(( DEPLOY_HUGEPAGES_MIN_REMAINING_KB / 1024 )) MiB minimum non-hugepage RAM floor, #18789); raise VM memory first or pass --persist-only for pre-boot staging"
+		return 1
+	fi
+	return 0
+}
+
+# deploy_provision_hugepages [--persist-only] <rinst> [pages]
+# Idempotently provision the persistent + live 2 MiB hugepage pool on <rinst>
+# (#18789):
+#   0. Unless --persist-only: verify MemTotal leaves >= 2 GiB non-hugepage RAM
+#      BEFORE mutating /etc/sysctl.d/99-xpf-hugepages.conf.
+#   1. Remove stale conflicting /etc/sysctl.d/90-xpf-hugepages.conf if present.
+#   2. Fail closed if any OTHER systemd-sysctl file touches vm.nr_hugepages.
+#   3. Atomically write /etc/sysctl.d/99-xpf-hugepages.conf (vm.nr_hugepages = N)
+#      with EXIT tmp-file cleanup.
+#   4. If --persist-only, stop here (used during fresh-VM creation before VM RAM
+#      is sized up and before xpfd is installed).
+#   5. Apply live via `sysctl -w vm.nr_hugepages=N` and check /proc/meminfo
+#      HugePages_Total.
+#   6. If HugePages_Total < N, run sync + drop_caches + compact_memory and retry
+#      `sysctl -w vm.nr_hugepages=N`.
+#   7. Fail closed with an actionable diagnostic if HugePages_Total is still < N
+#      (e.g. xpfd/xpf-userspace-dp already holds UMEM in fragmented 4 KiB pages).
+deploy_provision_hugepages() {
+	local persist_only=0
+	if [[ "${1:-}" == "--persist-only" ]]; then
+		persist_only=1
+		shift
+	fi
+	local rinst="${1:-}" pages="${2:-}"
+	local conflicts meminfo total
+	if [[ -z "$rinst" ]]; then
+		_deploy_hp_err "deploy_provision_hugepages: instance name required"
+		return 1
+	fi
+	if [[ -z "$pages" ]]; then
+		pages=$(deploy_hugepages_target "${CLUSTER_CONF:-}") || return 1
+	elif [[ ! "$pages" =~ ^[1-9][0-9]*$ ]]; then
+		_deploy_hp_err "deploy_provision_hugepages: pages must be a strictly positive base-10 integer, got '${pages}'"
+		return 1
+	fi
+
+	# 0. Guard MemTotal BEFORE mutating /etc/sysctl.d on live provisioning.
+	if (( ! persist_only )); then
+		deploy_check_hugepage_memtotal "$rinst" "$pages" || return 1
+	fi
+
+	# 1. Remove known stale conflicting file (e.g. loss fw0's 90-xpf-hugepages.conf, #18789).
+	if incus exec -n "$rinst" -- bash -c "[ -e '$DEPLOY_HUGEPAGES_STALE_CONF' ] || [ -L '$DEPLOY_HUGEPAGES_STALE_CONF' ]" 2>/dev/null; then
+		_deploy_hp_warn "Removing stale conflicting $DEPLOY_HUGEPAGES_STALE_CONF on $rinst (#18789)."
+		incus exec -n "$rinst" -- rm -f "$DEPLOY_HUGEPAGES_STALE_CONF" \
+			|| { _deploy_hp_err "failed to remove stale $DEPLOY_HUGEPAGES_STALE_CONF on $rinst"; return 1; }
+	fi
+
+	# 2. Refuse unknown conflicting sysctl files across all systemd-sysctl search paths.
+	if ! conflicts=$(_deploy_hugepages_conflicting_files "$rinst"); then
+		_deploy_hp_err "failed to scan sysctl.d search paths for conflicting hugepage files on $rinst"
+		return 1
+	fi
+	if [[ -n "$conflicts" ]]; then
+		_deploy_hp_err "conflicting hugepage sysctl file(s) on $rinst (remove or reconcile before provisioning $DEPLOY_HUGEPAGES_CONF): ${conflicts//$'\n'/, }"
+		return 1
+	fi
+
+	# 3. Persist /etc/sysctl.d/99-xpf-hugepages.conf atomically with EXIT tmp cleanup.
+	_deploy_hp_info "Persisting $DEPLOY_HUGEPAGES_CONF (vm.nr_hugepages = ${pages}) on $rinst..."
+	incus exec -n "$rinst" -- bash -c "set -euo pipefail
+		mkdir -p /etc/sysctl.d
+		tmp=\"${DEPLOY_HUGEPAGES_CONF}.tmp.\$\$\"
+		trap 'rm -f \"\$tmp\"' EXIT
+		cat >\"\$tmp\" <<'EOF'
+# Managed by test/incus/deploy-lib.sh (#18789): lab 2 MiB hugepage pool.
+vm.nr_hugepages = ${pages}
+EOF
+		chmod 0644 \"\$tmp\"
+		mv -f \"\$tmp\" '${DEPLOY_HUGEPAGES_CONF}'" \
+		|| { _deploy_hp_err "failed to write $DEPLOY_HUGEPAGES_CONF on $rinst"; return 1; }
+
+	# 4. Pre-boot / fresh-VM persist-only mode skips live kernel reservation.
+	if (( persist_only )); then
+		_deploy_hp_info "Persisted $DEPLOY_HUGEPAGES_CONF (vm.nr_hugepages = ${pages}) on $rinst (--persist-only; live sysctl -w deferred)."
+		return 0
+	fi
+
+	# 5. Apply live and verify /proc/meminfo HugePages_Total.
+	incus exec -n "$rinst" -- sysctl -w "vm.nr_hugepages=${pages}" >/dev/null \
+		|| { _deploy_hp_err "sysctl -w vm.nr_hugepages=${pages} failed on $rinst"; return 1; }
+	meminfo=$(incus exec -n "$rinst" -- cat /proc/meminfo 2>/dev/null) \
+		|| { _deploy_hp_err "failed to read /proc/meminfo on $rinst after sysctl -w"; return 1; }
+	total=$(printf '%s\n' "$meminfo" | deploy_parse_meminfo_hugepages_total) \
+		|| { _deploy_hp_err "could not parse HugePages_Total from /proc/meminfo on $rinst"; return 1; }
+
+	# 6. If short, drop caches + compact memory and retry once.
+	if (( total < pages )); then
+		_deploy_hp_warn "HugePages_Total on $rinst is ${total}/${pages} after initial sysctl -w; running sync + drop_caches + compact_memory and retrying (#18789)..."
+		incus exec -n "$rinst" -- bash -c "set -euo pipefail
+			sync
+			echo 3 > /proc/sys/vm/drop_caches
+			echo 1 > /proc/sys/vm/compact_memory
+			sysctl -w 'vm.nr_hugepages=${pages}' >/dev/null" \
+			|| { _deploy_hp_err "compaction + sysctl retry failed on $rinst"; return 1; }
+		meminfo=$(incus exec -n "$rinst" -- cat /proc/meminfo 2>/dev/null) \
+			|| { _deploy_hp_err "failed to re-read /proc/meminfo on $rinst after compaction retry"; return 1; }
+		total=$(printf '%s\n' "$meminfo" | deploy_parse_meminfo_hugepages_total) \
+			|| { _deploy_hp_err "could not parse HugePages_Total from /proc/meminfo on $rinst after compaction retry"; return 1; }
+	fi
+
+	# 7. Fail closed if still short.
+	if (( total < pages )); then
+		_deploy_hp_err "hugepage pool short on $rinst after drop_caches + compact_memory retry: HugePages_Total=${total}, required=${pages} ($DEPLOY_HUGEPAGES_CONF persisted). If xpfd/xpf-userspace-dp already holds UMEM in 4 KiB pages, stop xpfd (systemctl stop xpfd), compact + retry sysctl -w vm.nr_hugepages=${pages}, then start xpfd (or run 'make cluster-hugepages' / reboot so systemd-sysctl reserves at boot)."
+		return 1
+	fi
+
+	_deploy_hp_info "Provisioned 2 MiB hugepages on $rinst: HugePages_Total=${total} (required ${pages}, persisted in $DEPLOY_HUGEPAGES_CONF)."
+	return 0
+}
+
+# deploy_check_hugepage_backing [--expected <N>] <node> [<node>...]
+# Read-only gate/deploy preflight assertion (#18789). Fails closed (rc 1, VOID
+# diagnostics + a structured `ABORT_CAUSE=hugepages: ... (#18789)` line to
+# stderr for harness-result.sh ledger attribution) unless EVERY node satisfies:
+#   - `cli -c "show chassis cluster data-plane statistics"` reports
+#     `Hugepage-backed bindings: N/M` with M > 0 and N == M (on every section);
+#   - `/proc/meminfo` reports `HugePages_Total >= expected`;
+#   - `/etc/sysctl.d/99-xpf-hugepages.conf` exists and parses to >= expected;
+#   - no stale `/etc/sysctl.d/90-xpf-hugepages.conf` or other conflicting
+#     systemd-sysctl hugepage file exists.
+deploy_check_hugepage_backing() {
+	local expected=""
+	if [[ "${1:-}" == "--expected" ]]; then
+		expected="${2:-}"
+		shift 2 || { _deploy_hp_err "deploy_check_hugepage_backing: --expected requires a value"; return 1; }
+		if [[ ! "$expected" =~ ^[1-9][0-9]*$ ]]; then
+			_deploy_hp_err "deploy_check_hugepage_backing: --expected must be a strictly positive base-10 integer, got '${expected}'"
+			return 1
+		fi
+	fi
+	if (( $# == 0 )); then
+		_deploy_hp_err "deploy_check_hugepage_backing: at least one node instance is required"
+		return 1
+	fi
+	if [[ -z "$expected" ]]; then
+		expected=$(deploy_hugepages_target "${CLUSTER_CONF:-}") || return 1
+	fi
+
+	local node stats_out parsed backed total all_ok detail
+	local meminfo mem_total conf_text conf_val conflicts
+	local node_reasons abort_nodes=() failed=0
+	for node in "$@"; do
+		node_reasons=()
+		detail="unreadable"
+		mem_total="unreadable"
+		conf_val="missing"
+
+		if stats_out=$(incus exec -n "$node" -- cli -c "show chassis cluster data-plane statistics" 2>/dev/null); then
+			if parsed=$(printf '%s\n' "$stats_out" | deploy_parse_hugepage_bindings); then
+				read -r backed total all_ok detail <<<"$parsed"
+				if (( all_ok != 1 || total == 0 || backed < total )); then
+					node_reasons+=("Hugepage-backed bindings=${detail} (require N/N with N>0)")
+				fi
+			else
+				detail="unparseable"
+				node_reasons+=("Hugepage-backed bindings line missing or unparseable")
+			fi
+		else
+			node_reasons+=("could not read 'show chassis cluster data-plane statistics'")
+		fi
+
+		if meminfo=$(incus exec -n "$node" -- cat /proc/meminfo 2>/dev/null); then
+			if mem_total=$(printf '%s\n' "$meminfo" | deploy_parse_meminfo_hugepages_total); then
+				if (( mem_total < expected )); then
+					node_reasons+=("HugePages_Total=${mem_total} < required ${expected}")
+				fi
+			else
+				mem_total="unparseable"
+				node_reasons+=("HugePages_Total unparseable in /proc/meminfo")
+			fi
+		else
+			node_reasons+=("could not read /proc/meminfo")
+		fi
+
+		if conf_text=$(incus exec -n "$node" -- cat "$DEPLOY_HUGEPAGES_CONF" 2>/dev/null); then
+			if conf_val=$(printf '%s\n' "$conf_text" | deploy_parse_sysctl_hugepages_conf); then
+				if (( conf_val < expected )); then
+					node_reasons+=("${DEPLOY_HUGEPAGES_CONF}=${conf_val} < required ${expected}")
+				fi
+			else
+				conf_val="invalid"
+				node_reasons+=("${DEPLOY_HUGEPAGES_CONF} has no valid effective vm.nr_hugepages")
+			fi
+		else
+			node_reasons+=("${DEPLOY_HUGEPAGES_CONF} missing or unreadable")
+		fi
+
+		if conflicts=$(_deploy_hugepages_conflicting_files "$node" 2>/dev/null); then
+			if [[ -n "$conflicts" ]]; then
+				node_reasons+=("conflicting sysctl file(s): ${conflicts//$'\n'/, }")
+			fi
+		else
+			node_reasons+=("could not scan sysctl.d search paths for conflicting hugepage files")
+		fi
+
+		if (( ${#node_reasons[@]} > 0 )); then
+			failed=1
+			local joined="" r conflict_tag=""
+			for r in "${node_reasons[@]}"; do
+				joined+="${joined:+; }${r}"
+			done
+			[[ -n "$conflicts" ]] && conflict_tag=",conflicts=${conflicts//$'\n'/,}"
+			abort_nodes+=("${node}(bindings=${detail},total=${mem_total}/${expected},conf=${conf_val}${conflict_tag})")
+			printf 'VOID: hugepage backing preflight failed on %s (Hugepage-backed bindings: %s, HugePages_Total=%s, %s=%s, required>=%s): %s — provision with `make cluster-hugepages` (or `./test/incus/cluster-setup.sh hugepages all`) inside a cluster lock cell (#18789)\n' \
+				"$node" "$detail" "$mem_total" "$DEPLOY_HUGEPAGES_CONF" "$conf_val" "$expected" "$joined" >&2
+		else
+			_deploy_hp_info "Hugepage backing verified on ${node}: Hugepage-backed bindings=${detail}, HugePages_Total=${mem_total}, ${DEPLOY_HUGEPAGES_CONF}=${conf_val} (required>=${expected})."
+		fi
+	done
+
+	if (( failed != 0 )); then
+		printf 'ABORT_CAUSE=hugepages: %s (#18789)\n' "${abort_nodes[*]}" >&2
+		return 1
+	fi
+	return 0
+}
+
+# deploy_provision_cluster_hugepages <0|1|all> <pages> <r0> [r1]
+# Idempotent rolling hugepage provisioning for live/stopped cluster VMs (#18789).
+# Because xpf-userspace-dp allocates MAP_HUGETLB UMEM only at bind/startup time
+# and holds 4 KiB anon UMEM while active, an active node whose backing/pool/conf
+# does not already satisfy deploy_check_hugepage_backing is pre-checked for
+# MemTotal, stopped (secondary first on `all`), provisioned while UMEM is freed,
+# restarted, and polled until Hugepage-backed bindings reports N/N. Already-
+# healthy active nodes are untouched (0 restarts); stopped VMs are provisioned
+# without starting xpfd. Restores node0 primary if `all` restarted any node.
+deploy_provision_cluster_hugepages() {
+	local target="${1:-}" pages="${2:-}" r0="${3:-}" r1="${4:-}"
+	local secondary nodes=() active_nodes=() rinst restarted=0 try ready
+	case "$target" in
+	0)   [[ -n "$r0" ]] || { _deploy_hp_err "deploy_provision_cluster_hugepages: node0 instance required"; return 1; }; nodes=("$r0") ;;
+	1)   [[ -n "$r1" ]] || { _deploy_hp_err "deploy_provision_cluster_hugepages: node1 instance required"; return 1; }; nodes=("$r1") ;;
+	all)
+		[[ -n "$r0" && -n "$r1" ]] || { _deploy_hp_err "deploy_provision_cluster_hugepages: both node instances required"; return 1; }
+		secondary=$(incus exec -n "$r0" -- cli -c "show chassis cluster status" 2>/dev/null \
+			| deploy_rolling_secondary_node || true)
+		if [[ "$secondary" == "0" ]]; then
+			nodes=("$r0" "$r1")
+		else
+			nodes=("$r1" "$r0")
+		fi
+		;;
+	*)
+		_deploy_hp_err "deploy_provision_cluster_hugepages: invalid target '${target}' (expected 0|1|all)"
+		return 1
+		;;
+	esac
+	if [[ ! "$pages" =~ ^[1-9][0-9]*$ ]]; then
+		_deploy_hp_err "deploy_provision_cluster_hugepages: pages must be a strictly positive base-10 integer, got '${pages}'"
+		return 1
+	fi
+
+	for rinst in "${nodes[@]}"; do
+		if incus exec -n "$rinst" -- systemctl is-active --quiet xpfd 2>/dev/null; then
+			active_nodes+=("$rinst")
+			if deploy_check_hugepage_backing --expected "$pages" "$rinst" >/dev/null 2>&1; then
+				_deploy_hp_info "Hugepage backing already satisfied on active node $rinst (target>=${pages}); skipping xpfd restart."
+				continue
+			fi
+			# Verify MemTotal BEFORE stopping xpfd so an undersized VM never ends up stopped.
+			deploy_check_hugepage_memtotal "$rinst" "$pages" || return 1
+			_deploy_hp_info "Rolling hugepage reconcile on $rinst: stopping xpfd to release 4 KiB UMEM before provisioning ${pages} x 2 MiB hugepages (#18789)..."
+			incus exec -n "$rinst" -- systemctl stop xpfd \
+				|| { _deploy_hp_err "failed to stop xpfd on $rinst during hugepage provisioning"; return 1; }
+			if ! deploy_provision_hugepages "$rinst" "$pages"; then
+				_deploy_hp_warn "hugepage provisioning failed on $rinst while xpfd was stopped; attempting to restart xpfd..."
+				incus exec -n "$rinst" -- systemctl start xpfd >/dev/null 2>&1 || true
+				return 1
+			fi
+			_deploy_hp_info "Starting xpfd on $rinst to re-bind UMEM onto the 2 MiB hugepage pool..."
+			incus exec -n "$rinst" -- systemctl start xpfd \
+				|| { _deploy_hp_err "failed to start xpfd on $rinst after hugepage provisioning"; return 1; }
+			ready=0
+			for (( try = 0; try < DEPLOY_HUGEPAGES_READY_TRIES; try++ )); do
+				if deploy_check_hugepage_backing --expected "$pages" "$rinst" >/dev/null 2>&1; then
+					ready=1
+					break
+				fi
+				if (( try + 1 < DEPLOY_HUGEPAGES_READY_TRIES && DEPLOY_HUGEPAGES_READY_DELAY > 0 )); then
+					sleep "$DEPLOY_HUGEPAGES_READY_DELAY"
+				fi
+			done
+			if (( ! ready )); then
+				deploy_check_hugepage_backing --expected "$pages" "$rinst" || true
+				_deploy_hp_err "hugepage backing did not converge on $rinst after xpfd restart (${DEPLOY_HUGEPAGES_READY_TRIES} attempts)"
+				return 1
+			fi
+			restarted=1
+		else
+			deploy_provision_hugepages "$rinst" "$pages" || return 1
+		fi
+	done
+
+	if [[ "$target" == "all" && "$restarted" -eq 1 && "${#active_nodes[@]}" -eq 2 ]]; then
+		deploy_reassert_primary_node0 "$r0" "$r1"
+	fi
+	if (( ${#active_nodes[@]} > 0 )); then
+		deploy_check_hugepage_backing --expected "$pages" "${active_nodes[@]}" || return 1
+	fi
+	return 0
 }

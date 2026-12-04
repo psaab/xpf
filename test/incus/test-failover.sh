@@ -1663,6 +1663,12 @@ done
 if ! ha_assert_no_apt_activity "$FW0" "$FW1"; then
 	die_precondition "background apt activity detected on firewall node(s) — measured cell is VOID (#19114)"
 fi
+# #18789: VOID before measurement if either node lacks 2 MiB hugepage backing.
+if [[ "${XPF_REQUIRE_HUGEPAGES:-1}" != "0" ]]; then
+	if ! deploy_check_hugepage_backing "$FW0" "$FW1"; then
+		die_precondition "hugepage backing preflight failed on firewall node(s) — measured cell is VOID (#18789)"
+	fi
+fi
 
 # Reset any stale manual failover flags from previous test runs.
 # Peer loss clears ManualFailover (f3184e8621), so a crash takeover still

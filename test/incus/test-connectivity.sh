@@ -36,6 +36,8 @@ source "${SCRIPT_DIR}/cluster-lock.sh"
 source "${SCRIPT_DIR}/ha-assurance-lib.sh"
 # shellcheck source=test/incus/failover-clock-lib.sh
 source "${SCRIPT_DIR}/failover-clock-lib.sh"
+# shellcheck source=test/incus/deploy-lib.sh
+source "${SCRIPT_DIR}/deploy-lib.sh"
 
 PASS=0
 FAIL=0
@@ -86,6 +88,31 @@ iperf_target_claim_cell() {
 	fi
 	[[ "$status" == 3 ]] && status=1
 	assurance_verdict "$status" "${desc}: ${HA_TARGET_CLAIM_REASON}"
+}
+
+# hugepage_backing_cell: #18789 read-only 2 MiB hugepage backing preflight on
+# both firewall nodes. Emits VOID when either node falls back to 4 KiB pages,
+# has a short /proc/meminfo pool, lacks /etc/sysctl.d/99-xpf-hugepages.conf, or
+# carries a conflicting 90-xpf-hugepages.conf. Guarded by XPF_REQUIRE_HUGEPAGES
+# (default 1; set 0 only for deliberate 4 KiB-page diagnostics).
+hugepage_backing_cell() {
+	local desc="cluster: 2 MiB hugepage backing and sysctl persistence on ${FW0} and ${FW1}"
+	local out abort_line
+	if [[ "${XPF_REQUIRE_HUGEPAGES:-1}" == "0" ]]; then
+		skip "${desc} (XPF_REQUIRE_HUGEPAGES=0)"
+		return 0
+	fi
+	if out=$(deploy_check_hugepage_backing "$FW0" "$FW1" 2>&1); then
+		pass "${desc}"
+	else
+		abort_line=$(printf '%s\n' "$out" | grep -E '^ABORT_CAUSE=hugepages:' | tail -1 || true)
+		if [[ -n "$abort_line" ]]; then
+			printf '%s\n' "$abort_line"
+		else
+			printf 'ABORT_CAUSE=hugepages: hugepage backing preflight failed on %s/%s (#18789)\n' "$FW0" "$FW1"
+		fi
+		void "${desc} (#18789): ${out//$'\n'/'; '}"
+	fi
 }
 # #11581 M3.1/M3.2 precedence contract (documentation only; no probe behavior change).
 #
@@ -520,13 +547,20 @@ test_cluster() {
 	# changes either clock.
 	failover_clock_ntp_cell "cluster: NTP health" "$FW0" "$FW1" || true
 
+	# Resolve CLUSTER_CONF before both hugepage_backing_cell and peer_of so
+	# legacy local clusters (BPFRX_CLUSTER_ENV="") consistently size against
+	# docs/ha-cluster.conf (90 pages) instead of falling through to 1440 (#18789).
+	CLUSTER_CONF="${CLUSTER_CONF:-${PROJECT_ROOT}/docs/ha-cluster.conf}"
+
+	# #18789: read-only 2 MiB hugepage backing + sysctl persistence preflight.
+	hugepage_backing_cell
+
 	# Heartbeat/fabric peer addresses come from the cluster conf:
 	# each `groups { nodeN { ... } }` block's peer-address is the
 	# OTHER node's heartbeat IP. Selecting by group name (not by
 	# occurrence order) keeps this right if blocks are reordered.
 	# Hardcoding them breaks whenever a cluster renumbers (loss
 	# userspace uses 10.99.12/13, legacy used 10.99.0/1).
-	CLUSTER_CONF="${CLUSTER_CONF:-${PROJECT_ROOT}/docs/ha-cluster.conf}"
 	peer_of() { # $1=group $2=key
 		awk -v g="$1" -v k="$2" '
 			$1=="groups" {ing=1; next}
