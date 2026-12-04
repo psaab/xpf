@@ -71,7 +71,8 @@ trap 'rm -rf "$WORK"' EXIT
 # staging, not the code.
 cp "$SCRIPT_DIR/ledger_compare.py" "$SCRIPT_DIR/ledger_compare_test.py" \
 	"$SCRIPT_DIR/harness-result.sh" "$SCRIPT_DIR/deploy-lib.sh" \
-	"$SCRIPT_DIR/cluster-env.sh" "$WORK/" || {
+	"$SCRIPT_DIR/cluster-env.sh" "$SCRIPT_DIR/cluster-lock.sh" \
+	"$SCRIPT_DIR/with-cluster.sh" "$WORK/" || {
 	echo "FATAL: cannot stage the files under mutation" >&2
 	exit 1
 }
@@ -410,6 +411,13 @@ MUTATIONS = {
         '\tdirt=$(git -C "$root" status --porcelain 2>/dev/null |',
         "the -uall that makes the ledger exclusion match: git collapses an "
         "untracked dir, so every row is marked -dirty forever",
+    ),
+    "cluster-run-skips-lock-cell": (
+        SH_FILE, "sh",
+        "\t\tif ! xpf_cluster_lock_held; then",
+        "\t\tif false; then",
+        "the #17302 cluster lock-cell re-exec: unwrapped --cluster gates "
+        "attest outside a #1875 lock cell",
     ),
     "identical-repeat-counted-twice": (
         PY_FILE, "py",

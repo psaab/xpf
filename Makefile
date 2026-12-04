@@ -1713,8 +1713,7 @@ test-wire-nat-frag-needed-lib:
 	./test/incus/wire-nat-frag-needed.sh --selftest
 
 test-wire-conntrack-lifecycle:
-	./test/incus/with-cluster.sh "wire-conntrack-lifecycle #10030" -- \
-		env BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
+	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
 		--gate wire_conntrack_lifecycle --adapter wire-gate --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		-- ./test/incus/wire-conntrack-lifecycle.sh
@@ -1722,12 +1721,11 @@ test-wire-conntrack-lifecycle:
 test-wire-conntrack-lifecycle-lib:
 	./test/incus/wire-conntrack-lifecycle.sh --selftest
 
-# #10136: Routing-Instance Separation deny gate. The entire wrapper invocation
-# stays inside the #1875 lock cell: target prechecks, the live script, and
-# post-run exe_check all read the same locked cluster state.
+# #10136 / #17302: Routing-Instance Separation deny gate. harness-result.sh
+# --cluster keeps prechecks, the live script, and post-run exe_check in ONE
+# #1875 lock cell.
 test-wire-routing-separation:
-	./test/incus/with-cluster.sh "wire-routing-separation #10136" -- \
-		env BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
+	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
 		--gate wire_routing_separation --adapter wire-gate --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		-- ./test/incus/wire-routing-separation.sh
@@ -2046,11 +2044,10 @@ test-failover:
 		--require-helper-attestation \
 		-- ./test/incus/test-failover.sh
 
-# #12200: a tracked 100-ms multi-stream client and two per-stream rolling-cut
-# verdicts; the candidate .deb is built before the gate acquires the cluster lock.
+# #12200 / #17302: a tracked 100-ms multi-stream client and two per-stream rolling-cut
+# verdicts; the candidate .deb is built before harness-result.sh acquires the cluster lock.
 test-rolling-upgrade: deb
-	./test/incus/with-cluster.sh "test-rolling-upgrade #12200" -- \
-		env BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) XPF_DEPLOY_DEB_PATH="$(CURDIR)/dist-deb/xpf_$(DEB_VERSION)_amd64.deb" ./test/incus/harness-result.sh run \
+	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) XPF_DEPLOY_DEB_PATH="$(CURDIR)/dist-deb/xpf_$(DEB_VERSION)_amd64.deb" ./test/incus/harness-result.sh run \
 		--gate test-rolling-upgrade --adapter ha-smoke --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		-- ./test/incus/test-rolling-upgrade.sh
@@ -2113,14 +2110,14 @@ test-member-shim-loss:
 		--require-helper-attestation \
 		-- ./test/incus/member-shim-loss-failover.sh $(MEMBER_SHIM_ARGS)
 
-# #11378: IPv4 FBF fallback after a simulated ISP-B neighbor failure. Keep
-# gate execution, executable attestation, and the destructive smoke in one
-# #1875 lock cell. The script independently re-enters the lock and restores
-# its config and exact neighbor state; this gate does not claim IPv6 failover.
+# #11378 / #17302: IPv4 FBF fallback after a simulated ISP-B neighbor failure.
+# harness-result.sh --cluster keeps gate execution, executable attestation, and
+# the destructive smoke in one #1875 lock cell. The script independently re-enters
+# the lock and restores its config and exact neighbor state; this gate does not
+# claim IPv6 failover.
 .PHONY: test-fbf-steering
 test-fbf-steering:
-	./test/incus/with-cluster.sh "test-fbf-steering #11378" -- \
-		env BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
+	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
 		--gate test-fbf-steering --adapter smoke-cells --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		-- ./test/incus/test-fbf-steering.sh
@@ -2134,16 +2131,14 @@ test-persistent-nat-failover:
 		--require-helper-attestation \
 		-- ./test/incus/persistent-nat-failover.sh
 
-# #9729: a Kea lease survives a hard failover (#2261). DESTRUCTIVE.
+# #9729 / #10122 / #17302: a Kea lease survives a hard failover (#2261). DESTRUCTIVE.
 #
-# Keep the gate and its executable attestation in ONE #1875 lock cell. The
-# DHCP script's cluster-cell is re-entrant under this wrapper; without the
-# outer cell it releases the lock before harness-result.sh reads the running
-# binaries, so another lane can deploy between the measurement and
-# exe_check (the two MISMATCH VOID rows in #10122).
+# harness-result.sh --cluster keeps the gate and its post-run executable
+# attestation in ONE #1875 lock cell (the DHCP script's cluster-cell is
+# re-entrant under it), preventing another lane from deploying between the
+# measurement and exe_check (the two MISMATCH VOID rows in #10122).
 test-dhcp-lease-failover:
-	./test/incus/with-cluster.sh "test-dhcp-lease-failover #10122" -- \
-		env BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
+	BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \
 		--gate test-dhcp-lease-failover --adapter smoke-cells --env $(HARNESS_ENV) --cluster \
 		--require-helper-attestation \
 		-- ./test/incus/dhcp-lease-failover.sh

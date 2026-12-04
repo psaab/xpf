@@ -1301,6 +1301,7 @@ PY
 # aggregates green' is exactly the failure the assurance layer exists to catch.
 # The ledger-coverage census reads the absence either way.
 harness_result_run() {
+	local -a orig_args=("$@")
 	local gate="" adapter="" env="" mode="cluster" node="" build_exe="" build_helper_exe="" artifacts="" ledger=""
 	local require_helper=0 build_exe_explicit=0 build_helper_exe_explicit=0
 	local peer_node_arg=""
@@ -1356,6 +1357,34 @@ harness_result_run() {
 	if [[ "$adapter" == "cos-gate" && "$mode" == "cluster" && "${COS_GATE_SELFTEST:-0}" == "1" ]]; then
 		_hr_warn "run: refusing cluster cos-gate with COS_GATE_SELFTEST=1 (test-only mode cannot produce measurements)"
 		return 2
+	fi
+
+	# #17302 / #10122: keep measurement and post-run executable attestation in
+	# ONE #1875 lock cell whenever --cluster is active. Previously this rule
+	# lived as ad-hoc outer with-cluster.sh wrappers on a subset of Makefile
+	# recipes; unwrapped gates released the script's inner cell before
+	# harness-result.sh read back the running binaries, letting a sibling lane
+	# deploy in between and turn a valid run into exe_check=MISMATCH (VOID).
+	# Re-exec through with-cluster.sh when XPF_CLUSTER_LOCK_HELD does not name
+	# a live ancestor cell; already-locked cells (e.g. cluster-deploy-and-gate
+	# or an outer with-cluster.sh) pass through lock-free.
+	if [[ "$mode" == "cluster" ]]; then
+		if ! declare -F xpf_cluster_lock_held >/dev/null; then
+			# shellcheck disable=SC1091
+			source "$HARNESS_RESULT_DIR/cluster-lock.sh" || {
+				_hr_warn "run: cannot source $HARNESS_RESULT_DIR/cluster-lock.sh — refusing unlocked cluster run (#17302)"
+				return 2
+			}
+		fi
+		if ! xpf_cluster_lock_held; then
+			local with_cluster="${HARNESS_RESULT_DIR}/with-cluster.sh"
+			if [[ ! -x "$with_cluster" ]]; then
+				_hr_warn "run: $with_cluster is missing or not executable — refusing unlocked cluster run (#17302)"
+				return 2
+			fi
+			local self_script="${HARNESS_RESULT_DIR}/${BASH_SOURCE[0]##*/}"
+			exec "$with_cluster" "harness-result ${gate}" -- bash "$self_script" run "${orig_args[@]}"
+		fi
 	fi
 
 	local root log t0 t1 rc

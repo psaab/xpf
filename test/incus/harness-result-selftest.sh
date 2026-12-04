@@ -610,15 +610,114 @@ else
 fi
 
 
-# #10122: the destructive DHCP gate and its post-run executable attestation
-# must share one outer lock cell. The gate script's cluster-cell is reentrant,
-# so this is the only way to keep the readback from racing a sibling deploy
-# after the script releases its inner cell.
-dhcp_recipe=$(sed -n '/^test-dhcp-lease-failover:/,/^[^[:space:]]/p' "$SCRIPT_DIR/../../Makefile")
-if [[ "$dhcp_recipe" == *"with-cluster.sh"* ]]; then
-	ok "#10122: DHCP gate wraps measurement and exe_check in one lock cell"
+# #10122 / #17302: EVERY `harness-result.sh run ... --cluster` gate in the
+# Makefile attests inside ONE #1875 lock cell because harness-result.sh itself
+# re-execs through with-cluster.sh when XPF_CLUSTER_LOCK_HELD does not name a
+# live ancestor cell. The old #10122 check only grepped test-dhcp-lease-failover
+# for a recipe-level outer wrapper while 19 other --cluster gates ran unlocked;
+# this census verifies all 31 targets (32 invocations) uniformly, checks none
+# injects XPF_CLUSTER_LOCK_HELD to bypass the lock, and confirms the five
+# previously-duplicated non-CoS outer wrappers were deleted.
+cluster_lock_census=$(python3 - "$SCRIPT_DIR/../../Makefile" <<'PY'
+import re
+import sys
+
+def audit(text):
+    target = None
+    recipes = {}
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z0-9_.-]+):(?![=:])", line)
+        if m:
+            target = m.group(1)
+            recipes.setdefault(target, [])
+        elif line.startswith("\t") and target is not None:
+            recipes[target].append(line)
+
+    run_re = re.compile(r"(\S*harness-result\.sh)\s+run(?P<args>.*?)(?:\s)--\s", re.S)
+    targets = []
+    invocations = 0
+    bad_paths = []
+    bypass_targets = []
+    redundant_outer = []
+    deduped = {
+        "test-wire-conntrack-lifecycle",
+        "test-wire-routing-separation",
+        "test-rolling-upgrade",
+        "test-fbf-steering",
+        "test-dhcp-lease-failover",
+    }
+    for t, lines in recipes.items():
+        body = "\n".join(lines)
+        t_inv = 0
+        for m in run_re.finditer(body):
+            args = m.group("args")
+            if not re.search(r"(?:^|\s)--cluster(?:\s|$)", args):
+                continue
+            t_inv += 1
+            if m.group(1) != "./test/incus/harness-result.sh":
+                bad_paths.append(f"{t}:{m.group(1)}")
+        if t_inv:
+            targets.append(t)
+            invocations += t_inv
+            if "XPF_CLUSTER_LOCK_HELD" in body:
+                bypass_targets.append(t)
+            if t in deduped and "with-cluster.sh" in body:
+                redundant_outer.append(t)
+    return targets, invocations, bad_paths, bypass_targets, redundant_outer
+
+text = open(sys.argv[1], encoding="utf-8").read()
+targets, inv, bad_paths, bypass, redundant = audit(text)
+required = {
+    "test-failover",
+    "test-connectivity",
+    "test-dhcp-lease-failover",
+    "test-cc-rollback-functional",
+    "test-rolling-upgrade",
+    "test-fbf-steering",
+    "test-wire-conntrack-lifecycle",
+    "test-wire-routing-separation",
+}
+missing_req = sorted(required - set(targets))
+print(f"TARGETS={len(targets)}")
+print(f"INVOCATIONS={inv}")
+print(f"BAD_PATHS={','.join(bad_paths)}")
+print(f"BYPASS={','.join(bypass)}")
+print(f"REDUNDANT={','.join(redundant)}")
+print(f"MISSING_REQ={','.join(missing_req)}")
+
+# Control mutation: a recipe that injects XPF_CLUSTER_LOCK_HELD or keeps an
+# outer with-cluster.sh on one of the five deduped targets must be caught.
+mut_bypass = text.replace(
+    "\tBPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \\\n\t\t--gate test-failover ",
+    "\tXPF_CLUSTER_LOCK_HELD=fake:1 BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \\\n\t\t--gate test-failover ",
+    1,
+)
+_, _, _, mut_b, _ = audit(mut_bypass)
+mut_outer = text.replace(
+    "\tBPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \\\n\t\t--gate test-dhcp-lease-failover ",
+    "\t./test/incus/with-cluster.sh \"dup\" -- env BPFRX_CLUSTER_ENV=$(CLUSTER_ENV) ./test/incus/harness-result.sh run \\\n\t\t--gate test-dhcp-lease-failover ",
+    1,
+)
+_, _, _, _, mut_r = audit(mut_outer)
+print(f"CTRL_BYPASS={','.join(mut_b)}")
+print(f"CTRL_REDUNDANT={','.join(mut_r)}")
+PY
+)
+c17302_targets=$(sed -n 's/^TARGETS=//p' <<<"$cluster_lock_census")
+c17302_inv=$(sed -n 's/^INVOCATIONS=//p' <<<"$cluster_lock_census")
+c17302_bad=$(sed -n 's/^BAD_PATHS=//p' <<<"$cluster_lock_census")
+c17302_bypass=$(sed -n 's/^BYPASS=//p' <<<"$cluster_lock_census")
+c17302_redundant=$(sed -n 's/^REDUNDANT=//p' <<<"$cluster_lock_census")
+c17302_missing=$(sed -n 's/^MISSING_REQ=//p' <<<"$cluster_lock_census")
+c17302_ctrl_bypass=$(sed -n 's/^CTRL_BYPASS=//p' <<<"$cluster_lock_census")
+c17302_ctrl_redundant=$(sed -n 's/^CTRL_REDUNDANT=//p' <<<"$cluster_lock_census")
+if [[ "$c17302_targets" == "31" && "$c17302_inv" == "32" &&
+	-z "$c17302_bad" && -z "$c17302_bypass" && -z "$c17302_redundant" &&
+	-z "$c17302_missing" && "$c17302_ctrl_bypass" == "test-failover" &&
+	"$c17302_ctrl_redundant" == "test-dhcp-lease-failover" ]]; then
+	ok "#17302: all $c17302_inv/--cluster Makefile invocations across $c17302_targets targets route through harness-result.sh's #1875 lock cell (controls verified)"
 else
-	bad "#10122: DHCP gate lets exe_check run outside the cluster lock"
+	bad "#17302: Makefile --cluster lock census failed: targets=$c17302_targets inv=$c17302_inv bad='${c17302_bad:-none}' bypass='${c17302_bypass:-none}' redundant='${c17302_redundant:-none}' missing='${c17302_missing:-none}' ctrl_bypass='$c17302_ctrl_bypass' ctrl_redundant='$c17302_ctrl_redundant'"
 fi
 
 # 1d. The label prefix must NOT be part of the match. Same numeric tail, every
@@ -1279,6 +1378,13 @@ rc=$?
 # hermetic: deploy_running_xpfd_sha256 calls `incus` and a function shadows the
 # binary at call time (the same mechanism deploy-lib-selftest.sh uses). Without
 # the mock these cells would reach the real shared cluster from a self-test.
+# Section 10a-10f exercises harness_result_run in-process (sourced) so the
+# bash function `incus` mock stays in scope; simulate an enclosing live #1875
+# lock cell here, and test the unwrapped re-exec path end-to-end below (#17302).
+_saved_xpf_lock="${XPF_CLUSTER_LOCK-__UNSET__}"
+_saved_xpf_lock_held="${XPF_CLUSTER_LOCK_HELD-__UNSET__}"
+export XPF_CLUSTER_LOCK="$WORK/selftest-10.lock"
+export XPF_CLUSTER_LOCK_HELD="${XPF_CLUSTER_LOCK}:$$"
 export XPF_EXE_READBACK_TRIES=1
 mkfake <<'FAKE'
 #!/usr/bin/env bash
@@ -1974,6 +2080,281 @@ else
 fi
 rm -f "$WORK/xpf-userspace-dp"
 unset -f incus _peer_incus_mock
+if [[ "$_saved_xpf_lock" == "__UNSET__" ]]; then
+	unset XPF_CLUSTER_LOCK
+else
+	export XPF_CLUSTER_LOCK="$_saved_xpf_lock"
+fi
+if [[ "$_saved_xpf_lock_held" == "__UNSET__" ]]; then
+	unset XPF_CLUSTER_LOCK_HELD
+else
+	export XPF_CLUSTER_LOCK_HELD="$_saved_xpf_lock_held"
+fi
+
+# ── 10h. #17302: harness-result.sh --cluster owns its #1875 lock cell ──
+#
+# Stage $HARNESS_RESULT_LIB (so harness-ledger-mutation-selftest.sh drives the
+# MUTATED copy here too) next to a stub with-cluster.sh and a mocked `incus`
+# binary on PATH that records XPF_CLUSTER_LOCK_HELD at exe_check time. A
+# recipe-shaped invocation WITHOUT an outer with-cluster.sh wrapper must
+# re-exec through with-cluster.sh ONCE so measurement AND exe_check share one
+# live cell; removing the re-exec reds this cell.
+LOCK_WORK="$WORK/lock-cell-17302"
+mkdir -p "$LOCK_WORK/bin" "$LOCK_WORK/ledger"
+cp "$HARNESS_RESULT_LIB" "$LOCK_WORK/harness-result.sh"
+cp "$SCRIPT_DIR/deploy-lib.sh" "$SCRIPT_DIR/cluster-env.sh" \
+	"$SCRIPT_DIR/cluster-lock.sh" "$LOCK_WORK/"
+chmod +x "$LOCK_WORK/harness-result.sh"
+printf 'pretend xpfd for 17302\n' >"$LOCK_WORK/xpfd"
+printf 'pretend helper for 17302\n' >"$LOCK_WORK/xpf-userspace-dp"
+lock_xpfd_sha=$(sha256sum "$LOCK_WORK/xpfd" | awk '{print $1}')
+lock_helper_sha=$(sha256sum "$LOCK_WORK/xpf-userspace-dp" | awk '{print $1}')
+lock_file="$LOCK_WORK/test.lock"
+
+cat >"$LOCK_WORK/with-cluster.sh" <<'STUB_WC'
+#!/usr/bin/env bash
+set -euo pipefail
+purpose="$1"; shift
+[[ "$1" == "--" ]] || exit 2
+shift
+printf '%s\n' "$purpose" >>"$STUB_WC_LOG"
+# Mirror real with-cluster.sh: export "<lock>:<holderpid>" and run the child
+# without exec so $$ stays alive as an ancestor for both measurement and
+# post-run exe_check.
+export XPF_CLUSTER_LOCK_HELD="${XPF_CLUSTER_LOCK}:$$"
+rc=0
+"$@" || rc=$?
+exit "$rc"
+STUB_WC
+chmod +x "$LOCK_WORK/with-cluster.sh"
+
+cat >"$LOCK_WORK/bin/incus" <<'STUB_INCUS'
+#!/usr/bin/env bash
+set -euo pipefail
+held="${XPF_CLUSTER_LOCK_HELD:-<unset>}"
+alive=0
+if [[ "$held" == *:* ]]; then
+	mpid="${held##*:}"
+	if [[ "$mpid" =~ ^[0-9]+$ ]] && kill -0 "$mpid" 2>/dev/null; then
+		alive=1
+	fi
+fi
+printf '%s alive=%s\n' "$held" "$alive" >>"$STUB_INCUS_LOG"
+case "$*" in
+*'pidof xpf-userspace-dp'*) printf '%s  /proc/9876/exe\n' "$STUB_HELPER_SHA" ;;
+*) printf '%s  /proc/1234/exe\n' "$STUB_XPFD_SHA" ;;
+esac
+STUB_INCUS
+chmod +x "$LOCK_WORK/bin/incus"
+
+cat >"$LOCK_WORK/fake-gate.sh" <<'STUB_GATE'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "${XPF_CLUSTER_LOCK_HELD:-<unset>}" >>"$STUB_GATE_LOG"
+echo "  Failover test: 21 passed, 0 failed"
+STUB_GATE
+chmod +x "$LOCK_WORK/fake-gate.sh"
+
+_17302_row_field() {
+	python3 - "$LOCK_WORK/ledger" "$1" "$SCRIPT_DIR" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[3])
+import ledger_compare as lc
+rows = lc._sorted_rows([json.loads(l) for l in lc.load_ledger_text(sys.argv[1]).splitlines() if l.strip()])
+print(rows[-1].get(sys.argv[2], "<missing>") if rows else "<no rows>")
+PY
+}
+
+# 10h-1: Unwrapped recipe-shaped invocation (XPF_CLUSTER_LOCK_HELD unset) ->
+# re-execs through with-cluster.sh ONCE; gate AND every exe_check readback
+# observe the exact same live cell marker.
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+(
+	env -u XPF_CLUSTER_LOCK_HELD \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		XPF_EXE_READBACK_TRIES=1 \
+		BPFRX_CLUSTER_ENV='' \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		STUB_XPFD_SHA="$lock_xpfd_sha" \
+		STUB_HELPER_SHA="$lock_helper_sha" \
+		bash "$LOCK_WORK/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env testenv --cluster \
+			--require-helper-attestation \
+			--node fake:fw0 --node-peer fake:fw1 \
+			--build-exe "$LOCK_WORK/xpfd" --build-helper-exe "$LOCK_WORK/xpf-userspace-dp" \
+			--ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >/dev/null 2>&1
+)
+rc_17302=$?
+wc_lines=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+wc_purpose=$([[ -f "$LOCK_WORK/wc.log" ]] && head -1 "$LOCK_WORK/wc.log" || echo "")
+gate_held=$([[ -f "$LOCK_WORK/gate.log" ]] && head -1 "$LOCK_WORK/gate.log" || echo "")
+incus_lines=$([[ -f "$LOCK_WORK/incus.log" ]] && wc -l <"$LOCK_WORK/incus.log" || echo 0)
+if [[ -f "$LOCK_WORK/incus.log" ]]; then
+	incus_mismatch=$(grep -cvF "${gate_held} alive=1" "$LOCK_WORK/incus.log" || true)
+else
+	incus_mismatch=99
+fi
+if [[ "$rc_17302" == "0" &&
+	"$wc_lines" == "1" &&
+	"$wc_purpose" == "harness-result test-failover" &&
+	"$gate_held" == "${lock_file}:"* &&
+	"$incus_lines" -ge 2 &&
+	"$incus_mismatch" == "0" &&
+	"$(_17302_row_field verdict)" == "PASS" &&
+	"$(_17302_row_field exe_check)" == "MATCH" &&
+	"$(_17302_row_field helper_exe_check)" == "MATCH" ]]; then
+	ok "#17302: unwrapped --cluster run re-execs through with-cluster.sh once; measurement and exe_check share one live cell"
+else
+	bad "#17302: unwrapped --cluster run failed: rc=$rc_17302 wc_lines=$wc_lines purpose='$wc_purpose' gate_held='$gate_held' incus_lines=$incus_lines incus_mismatch=$incus_mismatch verdict=$(_17302_row_field verdict) exe=$(_17302_row_field exe_check) helper=$(_17302_row_field helper_exe_check)"
+fi
+
+# 10h-2: Re-entrant invocation (already inside a live ancestor cell) -> runs
+# lock-free with ZERO with-cluster.sh calls and attests under the outer marker.
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+(
+	PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		XPF_CLUSTER_LOCK_HELD="${lock_file}:$$" \
+		XPF_EXE_READBACK_TRIES=1 \
+		BPFRX_CLUSTER_ENV='' \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		STUB_XPFD_SHA="$lock_xpfd_sha" \
+		STUB_HELPER_SHA="$lock_helper_sha" \
+		bash "$LOCK_WORK/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env testenv --cluster \
+			--node fake:fw0 --node-peer fake:fw1 \
+			--build-exe "$LOCK_WORK/xpfd" \
+			--ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >/dev/null 2>&1
+)
+rc_reent=$?
+wc_reent=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+if [[ -f "$LOCK_WORK/incus.log" ]]; then
+	incus_reent_mismatch=$(grep -cvF "${lock_file}:$$ alive=1" "$LOCK_WORK/incus.log" || true)
+else
+	incus_reent_mismatch=99
+fi
+if [[ "$rc_reent" == "0" && "$wc_reent" == "0" && "$incus_reent_mismatch" == "0" &&
+	"$(_17302_row_field verdict)" == "PASS" && "$(_17302_row_field exe_check)" == "MATCH" ]]; then
+	ok "#17302: already-held live ancestor cell is re-entrant (no nested with-cluster.sh exec)"
+else
+	bad "#17302: re-entrant run failed: rc=$rc_reent wc=$wc_reent incus_mismatch=$incus_reent_mismatch verdict=$(_17302_row_field verdict)"
+fi
+
+# 10h-3: Stale/dead XPF_CLUSTER_LOCK_HELD marker is NOT trusted -> re-execs
+# through with-cluster.sh and attests under the fresh live cell.
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+true &
+dead_pid=$!
+wait "$dead_pid"
+(
+	PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		XPF_CLUSTER_LOCK_HELD="${lock_file}:${dead_pid}" \
+		XPF_EXE_READBACK_TRIES=1 \
+		BPFRX_CLUSTER_ENV='' \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		STUB_XPFD_SHA="$lock_xpfd_sha" \
+		STUB_HELPER_SHA="$lock_helper_sha" \
+		bash "$LOCK_WORK/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env testenv --cluster \
+			--node fake:fw0 --node-peer fake:fw1 \
+			--build-exe "$LOCK_WORK/xpfd" \
+			--ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >/dev/null 2>&1
+)
+rc_stale=$?
+wc_stale=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+gate_stale_held=$([[ -f "$LOCK_WORK/gate.log" ]] && head -1 "$LOCK_WORK/gate.log" || echo "")
+if [[ -f "$LOCK_WORK/incus.log" ]]; then
+	incus_stale_mismatch=$(grep -cvF "${gate_stale_held} alive=1" "$LOCK_WORK/incus.log" || true)
+else
+	incus_stale_mismatch=99
+fi
+if [[ "$rc_stale" == "0" && "$wc_stale" == "1" &&
+	"$gate_stale_held" == "${lock_file}:"* &&
+	"$gate_stale_held" != "${lock_file}:${dead_pid}" &&
+	"$incus_stale_mismatch" == "0" ]]; then
+	ok "#17302: stale/dead XPF_CLUSTER_LOCK_HELD re-execs into a live lock cell (fail-closed)"
+else
+	bad "#17302: stale marker failed: rc=$rc_stale wc=$wc_stale gate_held='$gate_stale_held' dead_pid=$dead_pid incus_mismatch=$incus_stale_mismatch"
+fi
+
+# 10h-4: Negative controls — --hermetic and child --fixture do NOT acquire the
+# cluster lock even when XPF_CLUSTER_LOCK_HELD is unset.
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+(
+	env -u XPF_CLUSTER_LOCK_HELD \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		bash "$LOCK_WORK/harness-result.sh" run \
+			--gate test-wire-properties --adapter smoke-cells --env testenv --hermetic \
+			--ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >/dev/null 2>&1
+)
+rc_herm=$?
+(
+	env -u XPF_CLUSTER_LOCK_HELD \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		bash "$LOCK_WORK/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env testenv --cluster \
+			--ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" --fixture >/dev/null 2>&1
+)
+rc_fix=$?
+wc_neg=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+if [[ "$rc_herm" == "0" && "$rc_fix" == "0" && "$wc_neg" == "0" &&
+	"$(_17302_row_field measurement_scope)" == "hermetic" ]]; then
+	ok "#17302: --hermetic and child --fixture runs do not enter with-cluster.sh"
+else
+	bad "#17302: hermetic/fixture negative control failed: rc_herm=$rc_herm rc_fix=$rc_fix wc=$wc_neg scope=$(_17302_row_field measurement_scope)"
+fi
+
+# 10h-5: Missing/non-executable with-cluster.sh fails closed (rc 2, no child,
+# no incus, no ledger row).
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+chmod -x "$LOCK_WORK/with-cluster.sh"
+(
+	env -u XPF_CLUSTER_LOCK_HELD \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		bash "$LOCK_WORK/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env testenv --cluster \
+			--ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >/dev/null 2>&1
+)
+rc_missing_wc=$?
+chmod +x "$LOCK_WORK/with-cluster.sh"
+missing_wc_rows=$(find "$LOCK_WORK/ledger" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+if [[ "$rc_missing_wc" == "2" && ! -e "$LOCK_WORK/gate.log" &&
+	! -e "$LOCK_WORK/incus.log" && "$missing_wc_rows" == "0" ]]; then
+	ok "#17302: non-executable with-cluster.sh fails closed (rc=2, no child, no incus, no row)"
+else
+	bad "#17302: missing/non-executable with-cluster.sh did not fail closed: rc=$rc_missing_wc gate=$([[ -e "$LOCK_WORK/gate.log" ]] && echo ran || echo untouched) incus=$([[ -e "$LOCK_WORK/incus.log" ]] && echo ran || echo untouched) rows=$missing_wc_rows"
+fi
 
 # 10g. harness_exe_scope as a table. The three cells above drive it through the
 #      wrapper; this pins the function so a wrapper change cannot quietly make
