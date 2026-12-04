@@ -61,10 +61,7 @@ func validateIPsecCertAuthStrict(cfg *Config) error {
 		if vpn == nil {
 			continue
 		}
-		var gw *IPsecGateway
-		if g, ok := ipsec.Gateways[vpn.Gateway]; ok {
-			gw = g
-		}
+		gwName, gw, _ := ipsec.ResolveVPNGateway(vpn)
 		if ipsecVPNAuthNeedsPSK(ipsec, gw) {
 			continue // psk (or undecided chain): PSK gates own it
 		}
@@ -81,7 +78,7 @@ func validateIPsecCertAuthStrict(cfg *Config) error {
 				"`security ike policy <pol> local-certificate` via its "+
 				"gateway); the tunnel would render auth = pubkey with no "+
 				"certs and strongSwan could select any loaded certificate "+
-				"— configure a local-certificate (#15752)", name, vpn.Gateway)
+				"— configure a local-certificate (#15752)", name, gwName)
 		}
 	}
 	return nil

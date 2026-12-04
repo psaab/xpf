@@ -255,10 +255,10 @@ func appendRedundancyGroup(rgs []int, rg int) []int {
 // A physical reth member stores the parent name in RedundantParent; its own
 // RedundancyGroup is zero, and a stray group on a non-RETH owns nothing.
 func ipsecVPNRedundancyGroup(cfg *config.Config, vpn *config.IPsecVPN) int {
-	if cfg == nil || vpn == nil || vpn.Gateway == "" {
+	if cfg == nil || vpn == nil {
 		return 0
 	}
-	gw := cfg.Security.IPsec.Gateways[vpn.Gateway]
+	_, gw, _ := cfg.Security.IPsec.ResolveVPNGateway(vpn)
 	if gw == nil || gw.ExternalIface == "" {
 		return 0
 	}

@@ -167,15 +167,16 @@ func expectedLoadedConns(ipsecCfg *config.IPsecConfig, runtime map[string]bool) 
 			continue
 		}
 		conn := connectionKeys[name]
-		if vpn.LocalAddr == "" && runtime[vpn.Gateway] {
-			return nil, fmt.Errorf("%w: vpn %q, gateway %q", ErrGenerationUnvalidatable, name, vpn.Gateway)
+		gwName, gw, _ := ipsecCfg.ResolveVPNGateway(vpn)
+		if vpn.LocalAddr == "" && gw != nil && runtime[gwName] {
+			return nil, fmt.Errorf("%w: vpn %q, gateway %q", ErrGenerationUnvalidatable, name, gwName)
 		}
 		lc := conns[conn]
 		if lc == nil {
-			remote, local, _, _ := resolveRemoteAddr(ipsecCfg, vpn)
+			remoteAddrs, local, _, _ := resolveRemoteAddr(ipsecCfg, vpn)
 			lc = &LoadedConn{
 				LocalAddrs:  swanctlAddrList(local),
-				RemoteAddrs: swanctlAddrList(remote),
+				RemoteAddrs: swanctlAddrSlice(remoteAddrs),
 			}
 			conns[conn] = lc
 		}
@@ -192,6 +193,21 @@ func swanctlAddrList(v string) []string {
 	var out []string
 	for _, a := range strings.Split(sanitizeSwanctlValue(v), ",") {
 		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"%any"}
+	}
+	return out
+}
+
+// swanctlAddrSlice is the slice-native counterpart to swanctlAddrList for
+// typed remote endpoint lists (#17252).
+func swanctlAddrSlice(addrs []string) []string {
+	var out []string
+	for _, a := range addrs {
+		if a = strings.TrimSpace(sanitizeSwanctlValue(a)); a != "" {
 			out = append(out, a)
 		}
 	}

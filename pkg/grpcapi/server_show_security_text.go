@@ -1329,8 +1329,8 @@ func (s *Server) showIKE(cfg *config.Config, buf *strings.Builder) {
 				continue
 			}
 			fmt.Fprintf(buf, "IKE gateway: %s\n", name)
-			if gw.Address != "" {
-				fmt.Fprintf(buf, "  Remote address:     %s\n", gw.Address)
+			if addr := gw.AddressDisplay(); addr != "" {
+				fmt.Fprintf(buf, "  Remote address:     %s\n", addr)
 			}
 			if gw.DynamicHostname != "" {
 				fmt.Fprintf(buf, "  Dynamic hostname:   %s\n", gw.DynamicHostname)

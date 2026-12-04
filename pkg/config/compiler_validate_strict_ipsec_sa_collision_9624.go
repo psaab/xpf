@@ -103,11 +103,11 @@ func validateIPsecGatewayNameCollisionStrict(cfg *Config) error {
 	// object by at least one VPN.
 	referenced := make(map[string]string) // sanitized gateway name -> gateway name
 	for _, vpn := range ipsec.VPNs {
-		if vpn == nil || vpn.Gateway == "" {
+		if vpn == nil {
 			continue
 		}
-		if _, ok := ipsec.Gateways[vpn.Gateway]; ok {
-			referenced[ipsecname.SwanctlValue(vpn.Gateway)] = vpn.Gateway
+		if gwName, gw, _ := ipsec.ResolveVPNGateway(vpn); gw != nil {
+			referenced[ipsecname.SwanctlValue(gwName)] = gwName
 		}
 	}
 	if len(referenced) == 0 {
@@ -126,10 +126,8 @@ func validateIPsecGatewayNameCollisionStrict(cfg *Config) error {
 		// Named-gateway VPNs intentionally share their gateway's
 		// connection; only inline/empty (non-gateway-object) VPNs
 		// key by their own name and can fold into it.
-		if vpn.Gateway != "" {
-			if _, ok := ipsec.Gateways[vpn.Gateway]; ok {
-				continue
-			}
+		if _, gw, _ := ipsec.ResolveVPNGateway(vpn); gw != nil {
+			continue
 		}
 		key := ipsecname.SwanctlValue(name)
 		if gwName, clash := referenced[key]; clash {

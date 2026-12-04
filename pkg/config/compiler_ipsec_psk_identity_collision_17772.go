@@ -76,7 +76,7 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 		if vpn == nil {
 			continue
 		}
-		gw := ipsec.Gateways[vpn.Gateway]
+		gwName, gw, inlineEndpoints := ipsec.ResolveVPNGateway(vpn)
 		if !ipsecVPNAuthNeedsPSK(ipsec, gw) {
 			continue
 		}
@@ -94,14 +94,16 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 		fingerprint := psk
 
 		key := "vpn:" + name
+		gatewayLabel := vpn.RawGatewaySpec()
 		if gw != nil {
-			key = "gateway:" + vpn.Gateway
+			key = "gateway:" + gwName
+			gatewayLabel = gwName
 		}
 		group := groupsByKey[key]
 		if group == nil {
 			group = &ipsecPSKIdentityGroup{
 				key:     key,
-				gateway: vpn.Gateway,
+				gateway: gatewayLabel,
 				psks:    make(map[string]struct{}),
 			}
 			groupsByKey[key] = group
@@ -109,9 +111,9 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 		group.members = append(group.members, name)
 		group.psks[fingerprint] = struct{}{}
 
-		endpointList := vpn.Gateway
+		endpoints := inlineEndpoints
 		if gw != nil {
-			endpointList = gw.Address
+			endpoints = gw.EffectiveAddresses()
 		}
 		if gw != nil && gw.LocalIDValue != "" {
 			identity, rendered := ipsecIKEIdentityKey(gw.LocalIDType, gw.LocalIDValue)
@@ -121,22 +123,18 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 			if localAddress == "" && gw != nil {
 				localAddress = gw.LocalAddress
 			}
-			for _, endpoint := range SplitIPsecEndpointList(localAddress) {
-				addr, err := netip.ParseAddr(strings.TrimSpace(endpoint))
-				if err != nil {
-					continue
-				}
+			if addr, err := netip.ParseAddr(strings.TrimSpace(localAddress)); err == nil {
 				identity, rendered := ipsecIKEIdentityKey("inet", addr.String())
 				group.localIdentities = append(group.localIdentities, ipsecPSKPeerSelector{identity: identity, rendered: rendered})
 			}
 		}
-		if mixedHostname, mixed := ipsecMixedHostnameAndIP(endpointList); mixed &&
+		if mixedHostname, mixed := ipsecMixedHostnameAndIP(endpoints); mixed &&
 			(gw == nil || (!hasDiscriminatingRemoteIdentity(gw) && gw.DynamicHostname == "")) {
 			if group.mixedHostname == "" {
 				group.mixedHostname = mixedHostname
 			}
 		}
-		ipsecForEachPSKPeerIdentity(endpointList, gw, func(identity ipsecIKEIdentity, rendered string) {
+		ipsecForEachPSKPeerIdentity(endpoints, gw, func(identity ipsecIKEIdentity, rendered string) {
 			group.peerSelectors = append(group.peerSelectors, ipsecPSKPeerSelector{
 				identity: identity,
 				rendered: rendered,
@@ -274,18 +272,19 @@ func ipsecVPNPSKIsHex(ipsec *IPsecConfig, vpn *IPsecVPN, gw *IPsecGateway) bool 
 	return false
 }
 
-// IPsecPSKPeerSelectors returns the ordered peer-only id selectors emitted
-// for one secret. The collision validator and renderer use the same identity
-// classification so selectors cannot drift between validation and output.
-func IPsecPSKPeerSelectors(endpointList string, gw *IPsecGateway) []string {
+// IPsecPSKPeerSelectorsForEndpoints returns the ordered peer-only id selectors
+// emitted for one secret from its typed endpoint slice (#17772, #17252). The
+// collision validator and renderer use the same identity classification so
+// selectors cannot drift between validation and output.
+func IPsecPSKPeerSelectorsForEndpoints(endpoints []string, gw *IPsecGateway) []string {
 	var selectors []string
-	ipsecForEachPSKPeerIdentity(endpointList, gw, func(_ ipsecIKEIdentity, selector string) {
+	ipsecForEachPSKPeerIdentity(endpoints, gw, func(_ ipsecIKEIdentity, selector string) {
 		selectors = append(selectors, selector)
 	})
 	return selectors
 }
 
-func ipsecForEachPSKPeerIdentity(endpointList string, gw *IPsecGateway, visit func(ipsecIKEIdentity, string)) {
+func ipsecForEachPSKPeerIdentity(endpoints []string, gw *IPsecGateway, visit func(ipsecIKEIdentity, string)) {
 	var seen map[string]struct{}
 	add := func(identity ipsecIKEIdentity, selector string) {
 		if seen != nil {
@@ -314,7 +313,7 @@ func ipsecForEachPSKPeerIdentity(endpointList string, gw *IPsecGateway, visit fu
 		addIdentity("hostname", gw.DynamicHostname)
 		return
 	}
-	for _, endpoint := range SplitIPsecEndpointList(endpointList) {
+	for _, endpoint := range endpoints {
 		if IsAnyIPsecSelector(endpoint) {
 			continue
 		}
@@ -2028,10 +2027,10 @@ func ipsecIsPrintableString(value string) bool {
 	return true
 }
 
-func ipsecMixedHostnameAndIP(endpointList string) (string, bool) {
+func ipsecMixedHostnameAndIP(endpoints []string) (string, bool) {
 	hasIP := false
 	hostname := ""
-	for _, endpoint := range SplitIPsecEndpointList(endpointList) {
+	for _, endpoint := range endpoints {
 		if IsAnyIPsecSelector(endpoint) {
 			continue
 		}

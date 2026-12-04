@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 
@@ -38,7 +39,7 @@ type gatewayConn struct {
 	member         string // representative (first sorted) member VPN
 	vpn            *config.IPsecVPN
 	gw             *config.IPsecGateway
-	remoteAddr     string
+	remoteAddrs    []string
 	localAddr      string
 	authMethod     string
 	ikeProposals   string
@@ -95,13 +96,11 @@ func gatewayKeysFor(ipsecCfg *config.IPsecConfig) map[string]string {
 		if vpn == nil {
 			continue
 		}
-		if vpn.Gateway != "" {
-			if gw, ok := ipsecCfg.Gateways[vpn.Gateway]; ok && gw != nil {
-				key := sanitizeSwanctlValue(vpn.Gateway)
-				keys[name] = key
-				used[key] = true // members of one gateway intentionally share it
-				continue
-			}
+		if gwName, gw, _ := ipsecCfg.ResolveVPNGateway(vpn); gw != nil {
+			key := sanitizeSwanctlValue(gwName)
+			keys[name] = key
+			used[key] = true // members of one gateway intentionally share it
+			continue
 		}
 		inlineNames = append(inlineNames, name)
 		base := sanitizeSwanctlValue(name)
@@ -279,12 +278,12 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		// by-construction backstop for any path that reaches render
 		// without passing local commit (HA peer-sync, direct
 		// IPsecConfig construction, a config persisted before the fix).
-		remoteAddr, localAddr, gw, ok := resolveRemoteAddr(ipsecCfg, vpn)
+		remoteAddrs, localAddr, gw, ok := resolveRemoteAddr(ipsecCfg, vpn)
 		if !ok {
 			skipped[name] = true
 			slog.Warn("skipping IPsec VPN: ike gateway not renderable "+
 				"(undefined or addressless) — fix the gateway reference",
-				"vpn", name, "gateway", vpn.Gateway)
+				"vpn", name, "gateway", vpn.RawGatewaySpec())
 			continue
 		}
 		if failClosedExternalInterface && gw != nil && gw.ExternalIface != "" && localAddr == "" {
@@ -384,7 +383,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		// different-peer fold on tolerant loads: never attach this VPN's
 		// children to a connection owned by a different IKE endpoint.
 		if existing, ok := groups[connKey]; ok {
-			if existing.gw != gw || existing.remoteAddr != remoteAddr || existing.localAddr != localAddr || existing.authMethod != authMethod {
+			if existing.gw != gw || !slices.Equal(existing.remoteAddrs, remoteAddrs) || existing.localAddr != localAddr || existing.authMethod != authMethod {
 				skipped[name] = true
 				slog.Warn("skipping IPsec VPN: its swanctl connection name is already claimed by a VPN with a different gateway endpoint — rename the VPN or the gateway so each peer gets its own connection (#16676)",
 					"vpn", name, "connection", connKey)
@@ -570,7 +569,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		// responder-only gate. Use responderOnlyGateway so a
 		// dynamic-hostname gateway whose ResponderOnly flag was not
 		// carried is gated identically.
-		if authMethod == "psk" && gw == nil && remoteAddr == "" {
+		if authMethod == "psk" && gw == nil && len(remoteAddrs) == 0 {
 			skipped[name] = true
 			slog.Warn("skipping IPsec VPN: no ike gateway configured, "+
 				"so its pre-shared key cannot be scoped to a peer — "+
@@ -590,7 +589,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 				"(rendering the connection would let a holder of "+
 				"another VPN's key authenticate into it by "+
 				"claiming that peer's identity)",
-				"vpn", name, "gateway", vpn.Gateway)
+				"vpn", name, "gateway", vpn.RawGatewaySpec())
 			continue
 		}
 		// #16708: a hostname-addressed PSK gateway (or inline hostname
@@ -613,7 +612,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		// ID_ANY remote-identity likewise yields no selector here
 		// (pskPeerSelectors drops unspecified entries and ID_ANY
 		// remote-ids), so this belt skips those shapes too.
-		if authMethod == "psk" && !responderOnlyGateway(gw) && len(pskPeerSelectors(remoteAddr, gw)) == 0 {
+		if authMethod == "psk" && !responderOnlyGateway(gw) && len(pskPeerSelectors(remoteAddrs, gw)) == 0 {
 			skipped[name] = true
 			slog.Warn("skipping IPsec VPN: gateway has no "+
 				"discriminating peer selector (hostname-only or "+
@@ -623,7 +622,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 				"it by a peer IP literal (rendering the connection "+
 				"would let a holder of another VPN's key authenticate "+
 				"into it)",
-				"vpn", name, "gateway", vpn.Gateway)
+				"vpn", name, "gateway", vpn.RawGatewaySpec())
 			continue
 		}
 
@@ -656,7 +655,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		if !exists {
 			gc = &gatewayConn{
 				name: connKey, member: name, vpn: vpn, gw: gw,
-				remoteAddr: remoteAddr, localAddr: localAddr,
+				remoteAddrs: remoteAddrs, localAddr: localAddr,
 				authMethod: authMethod, ikeProposals: ikeProposals,
 				ikeLifetime: ikeLifetime, aggressive: aggressive,
 				dpdDelay: dpd.Delay, dpdTimeout: dpd.Timeout,
@@ -706,8 +705,8 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		if gc.localAddr != "" {
 			fmt.Fprintf(&b, "    local_addrs = %s\n", sanitizeSwanctlValue(gc.localAddr))
 		}
-		if gc.remoteAddr != "" {
-			fmt.Fprintf(&b, "    remote_addrs = %s\n", sanitizeSwanctlValue(gc.remoteAddr))
+		if len(gc.remoteAddrs) > 0 {
+			fmt.Fprintf(&b, "    remote_addrs = %s\n", sanitizeSwanctlValue(strings.Join(gc.remoteAddrs, ",")))
 		}
 		if gw != nil {
 			switch gw.NATTraversal {
@@ -777,14 +776,14 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 				if id := defaultRemoteID(gw); id != "" {
 					fmt.Fprintf(&b, "      id = \"%s\"\n", escapeSwanctlQuoted(sanitizeSwanctlValue(id)))
 				}
-			} else if addrs := config.SplitIPsecEndpointList(gc.remoteAddr); len(addrs) == 1 && addrs[0] != "%any" {
+			} else if len(gc.remoteAddrs) == 1 && gc.remoteAddrs[0] != "%any" {
 				// Inline endpoint (no gateway object): the dialed
 				// address is likewise the default peer identity — for
 				// a single-address endpoint only (#15766), and only
 				// when it is an IP literal (#16680): a hostname dial
 				// target is never the identity the peer presents.
-				if _, err := netip.ParseAddr(addrs[0]); err == nil && !config.IsAnyIPsecSelector(addrs[0]) {
-					fmt.Fprintf(&b, "      id = \"%s\"\n", escapeSwanctlQuoted(sanitizeSwanctlValue(addrs[0])))
+				if _, err := netip.ParseAddr(gc.remoteAddrs[0]); err == nil && !config.IsAnyIPsecSelector(gc.remoteAddrs[0]) {
+					fmt.Fprintf(&b, "      id = \"%s\"\n", escapeSwanctlQuoted(sanitizeSwanctlValue(gc.remoteAddrs[0])))
 				}
 			}
 		}
@@ -842,7 +841,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		if len(gc.pskValues) == 0 {
 			continue
 		}
-		remoteAddr, localAddr, gw, _ := resolveRemoteAddr(ipsecCfg, gc.vpn)
+		remoteAddrs, localAddr, gw, _ := resolveRemoteAddr(ipsecCfg, gc.vpn)
 		fmt.Fprintf(&b, "  ike-%s {\n", gc.name)
 		if len(gc.pskValues) == 1 && gc.pskValues[0].hex {
 			// #15027 (A16-04): a lone hexadecimal PSK renders as
@@ -867,7 +866,7 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		// peer whose IKE identity matches — the configured remote-id,
 		// else the remote gateway address (#16708: no box-shared local
 		// owner; see pskIDSelectorsLocal).
-		for i, sel := range pskIDSelectorsLocal(remoteAddr, localAddr, gw) {
+		for i, sel := range pskIDSelectorsLocal(remoteAddrs, localAddr, gw) {
 			fmt.Fprintf(&b, "    id-%d = \"%s\"\n", i+1,
 				escapeSwanctlQuoted(sanitizeSwanctlValue(sel)))
 		}
@@ -922,44 +921,44 @@ func responderOnlyGateway(gw *config.IPsecGateway) bool {
 }
 
 func resolveRemoteAddr(ipsecCfg *config.IPsecConfig, vpn *config.IPsecVPN) (
-	remoteAddr, localAddr string, gw *config.IPsecGateway, ok bool) {
+	remoteAddrs []string, localAddr string, gw *config.IPsecGateway, ok bool) {
 
 	localAddr = vpn.LocalAddr
-	if g, found := ipsecCfg.Gateways[vpn.Gateway]; found {
-		gw = g
+	_, gw, inlineEndpoints := ipsecCfg.ResolveVPNGateway(vpn)
+	if gw != nil {
+		addrs := gw.EffectiveAddresses()
 		switch {
-		case gw.Address != "":
-			remoteAddr = gw.Address
+		case len(addrs) > 0:
+			remoteAddrs = addrs
 		case gw.ResponderOnly || gw.DynamicHostname != "":
 			// Responder-only / dynamic-IP peer (#2404, #14590): the peer
 			// initiates from an unknown source address, so strongSwan
 			// listens with remote_addrs = %any and never initiates.
-			remoteAddr = "%any"
+			remoteAddrs = []string{"%any"}
 		default:
 			// Gateway exists but has nothing routable and is not flagged
 			// responder-only. Do NOT fall back to the object name.
-			return "", localAddr, gw, false
+			return nil, localAddr, gw, false
 		}
 		if gw.LocalAddress != "" && localAddr == "" {
 			localAddr = gw.LocalAddress
 		}
-		return remoteAddr, localAddr, gw, true
+		return remoteAddrs, localAddr, gw, true
 	}
-	if vpn.Gateway == "" {
+	if vpn.RawGatewaySpec() == "" {
 		// Legitimately omitted remote endpoint — emit the connection with
 		// no remote_addrs line (unchanged behavior).
-		return "", localAddr, nil, true
+		return nil, localAddr, nil, true
 	}
-	if config.IsUsableIPsecEndpointList(vpn.Gateway) {
-		// Legacy inline shape: the VPN names the peer endpoint directly
-		// as a literal IP or dotted hostname, with no Gateways entry —
-		// possibly a comma-separated multi-address list (#15766), which
-		// remote_addrs renders verbatim.
-		return vpn.Gateway, localAddr, nil, true
+	if len(inlineEndpoints) > 0 && config.AreUsableIPsecEndpoints(inlineEndpoints) {
+		// Legacy inline shape: the VPN names the peer endpoint(s) directly
+		// as literal IPs or dotted hostnames, with no Gateways entry
+		// (#15766, #17252).
+		return inlineEndpoints, localAddr, nil, true
 	}
 	// Dangling / dotless single-label name — not a known gateway and not
 	// a usable IP/hostname. Rendering it would leak the name.
-	return "", localAddr, nil, false
+	return nil, localAddr, nil, false
 }
 
 // ConnectionNamesForVPN maps each VPN in ipsecCfg to the swanctl connection
@@ -1422,23 +1421,23 @@ func escapeSwanctlQuoted(s string) string {
 // and rejected at commit (validateIPsecResponderIdentityStrict), an
 // unscoped secret never loads; the empty-list arm remains only for
 // shapes the render belt has already skipped.
-func pskIDSelectors(remoteAddr string, gw *config.IPsecGateway) []string {
-	return pskIDSelectorsLocal(remoteAddr, "", gw)
+func pskIDSelectors(remoteAddrs []string, gw *config.IPsecGateway) []string {
+	return pskIDSelectorsLocal(remoteAddrs, "", gw)
 }
 
 // pskIDSelectorsLocal returns the peer-only selectors for a connection.
 // The localAddr parameter is retained only so existing call sites keep
 // passing the connection's effective local address; #16708 renders no
 // local owner, so the value is deliberately unused.
-func pskIDSelectorsLocal(remoteAddr, _ string, gw *config.IPsecGateway) []string {
-	return pskPeerSelectors(remoteAddr, gw)
+func pskIDSelectorsLocal(remoteAddrs []string, _ string, gw *config.IPsecGateway) []string {
+	return pskPeerSelectors(remoteAddrs, gw)
 }
 
 // pskPeerSelectors delegates the shared peer-identity selector calculation
 // to config. That same calculation drives #17772 cross-connection collision
 // validation, so rendered owners and validated identities cannot drift.
-func pskPeerSelectors(remoteAddr string, gw *config.IPsecGateway) []string {
-	return config.IPsecPSKPeerSelectors(remoteAddr, gw)
+func pskPeerSelectors(remoteAddrs []string, gw *config.IPsecGateway) []string {
+	return config.IPsecPSKPeerSelectorsForEndpoints(remoteAddrs, gw)
 }
 
 // defaultRemoteID returns the implicit remote identity for a PSK gateway
@@ -1470,7 +1469,7 @@ func defaultRemoteID(gw *config.IPsecGateway) string {
 	if gw == nil || hasDiscriminatingRemoteIdentityRender(gw) || gw.DynamicHostname != "" {
 		return ""
 	}
-	addrs := config.SplitIPsecEndpointList(gw.Address)
+	addrs := gw.EffectiveAddresses()
 	if len(addrs) != 1 {
 		return ""
 	}

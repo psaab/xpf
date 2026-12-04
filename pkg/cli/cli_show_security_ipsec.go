@@ -88,7 +88,7 @@ func (c *CLI) showIPsec(args []string) error {
 
 	for name, vpn := range cfg.Security.IPsec.VPNs {
 		fmt.Printf("VPN: %s\n", name)
-		fmt.Printf("  Gateway: %s\n", vpn.Gateway)
+		fmt.Printf("  Gateway: %s\n", vpn.EffectiveGatewayDisplay())
 		if vpn.LocalAddr != "" {
 			fmt.Printf("  Local address: %s\n", vpn.LocalAddr)
 		}
@@ -231,8 +231,8 @@ func (c *CLI) showIKE(args []string) error {
 	for _, name := range names {
 		gw := gateways[name]
 		fmt.Printf("IKE gateway: %s\n", name)
-		if gw.Address != "" {
-			fmt.Printf("  Remote address:     %s\n", gw.Address)
+		if addr := gw.AddressDisplay(); addr != "" {
+			fmt.Printf("  Remote address:     %s\n", addr)
 		}
 		if gw.DynamicHostname != "" {
 			fmt.Printf("  Dynamic hostname:   %s\n", gw.DynamicHostname)

@@ -43,10 +43,7 @@ func validateIPsecPSKPresenceStrict(cfg *Config) error {
 		if vpn == nil {
 			continue
 		}
-		var gw *IPsecGateway
-		if g, ok := ipsec.Gateways[vpn.Gateway]; ok {
-			gw = g
-		}
+		_, gw, _ := ipsec.ResolveVPNGateway(vpn)
 		if ipsecVPNAuthNeedsPSK(ipsec, gw) && ipsecVPNEffPSK(ipsec, vpn, gw) == "" {
 			return fmt.Errorf("security ipsec vpn %q: authentication-method is "+
 				"pre-shared-keys but no pre-shared key is configured (neither "+

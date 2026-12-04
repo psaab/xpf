@@ -52,8 +52,10 @@ func validateIPsecGatewayRoutingInstance12089(cfg *Config, lenient bool) ([]stri
 	gatewayVPNs := make(map[string][]string)
 	for _, vpnName := range vpnNames {
 		vpn := cfg.Security.IPsec.VPNs[vpnName]
-		if vpn != nil && vpn.Gateway != "" {
-			gatewayVPNs[vpn.Gateway] = append(gatewayVPNs[vpn.Gateway], vpnName)
+		if vpn != nil {
+			if gwName, gw, _ := cfg.Security.IPsec.ResolveVPNGateway(vpn); gw != nil {
+				gatewayVPNs[gwName] = append(gatewayVPNs[gwName], vpnName)
+			}
 		}
 	}
 
@@ -132,7 +134,7 @@ func validateIPsecGatewayRoutingInstance12089(cfg *Config, lenient bool) ([]stri
 		if vpn == nil {
 			continue
 		}
-		if gateway := cfg.Security.IPsec.Gateways[vpn.Gateway]; vpn.Gateway != "" && gateway != nil {
+		if _, gateway, _ := cfg.Security.IPsec.ResolveVPNGateway(vpn); gateway != nil {
 			continue
 		}
 		if vpn.LocalAddr == "" {
@@ -496,13 +498,12 @@ func ipsecGatewayExternalDevices12089(cfg *Config, tunnelNames map[string]string
 }
 
 func ipsecGatewayRemoteFamilies12089(gateway *IPsecGateway) []int {
-	// #15766: gateway.Address may be a comma-joined multi-address
-	// list; each element contributes its own family (a mixed-family
-	// peer must not collapse to the family-agnostic hint from parsing
-	// the joined string).
+	// #15766/#17252: a multi-address gateway carries a typed slice of
+	// endpoints; each element contributes its own family (a mixed-family
+	// peer must not collapse to the family-agnostic hint).
 	var families []int
 	seenFamily := make(map[int]bool)
-	for _, addr := range SplitIPsecEndpointList(gateway.Address) {
+	for _, addr := range gateway.EffectiveAddresses() {
 		family := ipsecAddressFamily12089(addr)
 		if !seenFamily[family] {
 			seenFamily[family] = true

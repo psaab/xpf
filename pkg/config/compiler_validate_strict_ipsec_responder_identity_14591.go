@@ -64,12 +64,13 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 		if vpn == nil {
 			continue
 		}
-		gw, ok := ipsec.Gateways[vpn.Gateway]
-		// #15989: a VPN with no gateway (vpn.Gateway == "" ⇒ the
+		gwName, gw, inlineEndpoints := ipsec.ResolveVPNGateway(vpn)
+		rawGw := vpn.RawGatewaySpec()
+		// #15989: a VPN with no gateway (rawGw == "" ⇒ the
 		// renderer resolves gw == nil, remote == "") has no peer
 		// selector at all, so its PSK secret would carry only the
 		// lone "%any" id. Inline endpoints are unaffected (below).
-		if vpn.Gateway == "" {
+		if rawGw == "" {
 			if ipsecVPNAuthNeedsPSK(ipsec, gw) {
 				return fmt.Errorf("security ipsec vpn %q: no ike gateway "+
 					"configured; its pre-shared key cannot be scoped to a "+
@@ -82,7 +83,7 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 			}
 			continue
 		}
-		if ok && gw != nil && gw.ResponderOnly && !hasDiscriminatingRemoteIdentity(gw) && gw.DynamicHostname == "" {
+		if gw != nil && gw.ResponderOnly && !hasDiscriminatingRemoteIdentity(gw) && gw.DynamicHostname == "" {
 			if !ipsecVPNAuthNeedsPSK(ipsec, gw) {
 				continue
 			}
@@ -92,7 +93,7 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 				"cannot be scoped to the peer, so a holder of another VPN's "+
 				"key could authenticate into this tunnel by claiming that "+
 				"peer's identity — configure `security ike gateway %s "+
-				"remote-identity <type> <value>` (#14591)", name, vpn.Gateway, vpn.Gateway)
+				"remote-identity <type> <value>` (#14591)", name, gwName, gwName)
 		}
 		// #16708: a non-responder PSK VPN whose peer offers no identity
 		// selector — a defined gateway addressed only by hostname (or an
@@ -105,15 +106,16 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 		if !ipsecVPNAuthNeedsPSK(ipsec, gw) {
 			continue
 		}
-		if ok && gw != nil {
-			if gw.ResponderOnly || hasDiscriminatingRemoteIdentity(gw) || gw.DynamicHostname != "" || HasDiscriminatingIPsecAddress(gw.Address) {
+		if gw != nil {
+			addrs := gw.EffectiveAddresses()
+			if gw.ResponderOnly || hasDiscriminatingRemoteIdentity(gw) || gw.DynamicHostname != "" || HasDiscriminatingIPsecAddresses(addrs) {
 				continue
 			}
 			// #16845: an ID_ANY gateway address (0.0.0.0/::) or an
 			// ID_ANY remote-identity (inet 0.0.0.0) discriminates no
 			// peer either; name the actual defect when the authored
 			// value is a wildcard rather than a hostname.
-			if IsAnyIPsecSelector(firstEndpoint(gw.Address)) || IsAnyIPsecRemoteIdentity(gw.RemoteIDType, gw.RemoteIDValue) {
+			if len(addrs) == 0 || IsAnyIPsecSelector(addrs[0]) || IsAnyIPsecRemoteIdentity(gw.RemoteIDType, gw.RemoteIDValue) {
 				return fmt.Errorf("security ipsec vpn %q: ike gateway %q "+
 					"peer selector is an unspecified/wildcard address "+
 					"or identity (0.0.0.0/::/%%any); its pre-shared key "+
@@ -121,7 +123,7 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 					"another VPN's key could authenticate into this "+
 					"tunnel — configure `security ike gateway %s "+
 					"address <peer-ip>` or a discriminating "+
-					"`remote-identity` (#16845)", name, vpn.Gateway, vpn.Gateway)
+					"`remote-identity` (#16845)", name, gwName, gwName)
 			}
 			return fmt.Errorf("security ipsec vpn %q: ike gateway %q is "+
 				"addressed by hostname %q with no remote-identity; its "+
@@ -130,32 +132,30 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 				"so a holder of another VPN's key could authenticate "+
 				"into this tunnel — configure `security ike gateway %s "+
 				"remote-identity <type> <value>` or address the gateway "+
-				"by IP literal (#16708)", name, vpn.Gateway, gw.Address, vpn.Gateway)
+				"by IP literal (#16708)", name, gwName, gw.AddressDisplay(), gwName)
 		}
-		if !ok {
-			// Inline endpoint (no gateway object): a usable IP literal
-			// scopes the secret; a hostname alone does not.
-			if HasDiscriminatingIPsecAddress(vpn.Gateway) {
-				continue
-			}
-			if IsAnyIPsecSelector(firstEndpoint(vpn.Gateway)) {
-				return fmt.Errorf("security ipsec vpn %q: inline gateway "+
-					"endpoint %q is an unspecified/wildcard address "+
-					"(0.0.0.0/::/%%any); its pre-shared key cannot be "+
-					"scoped to the peer, so a holder of another VPN's "+
-					"key could authenticate into this tunnel — use a "+
-					"peer IP-literal endpoint or configure `security "+
-					"ike gateway <name>` with a discriminating "+
-					"remote-identity (#16845)", name, vpn.Gateway)
-			}
+		// Inline endpoint (no gateway object): a usable IP literal
+		// scopes the secret; a hostname alone does not.
+		if HasDiscriminatingIPsecAddresses(inlineEndpoints) {
+			continue
+		}
+		if len(inlineEndpoints) > 0 && IsAnyIPsecSelector(inlineEndpoints[0]) {
 			return fmt.Errorf("security ipsec vpn %q: inline gateway "+
-				"endpoint %q is a hostname with no gateway object "+
-				"carrying a remote-identity; its pre-shared key cannot "+
-				"be scoped to the peer, so a holder of another VPN's "+
-				"key could authenticate into this tunnel — configure "+
-				"`security ike gateway <name>` with a remote-identity, "+
-				"or use an IP-literal endpoint (#16708)", name, vpn.Gateway)
+				"endpoint %q is an unspecified/wildcard address "+
+				"(0.0.0.0/::/%%any); its pre-shared key cannot be "+
+				"scoped to the peer, so a holder of another VPN's "+
+				"key could authenticate into this tunnel — use a "+
+				"peer IP-literal endpoint or configure `security "+
+				"ike gateway <name>` with a discriminating "+
+				"remote-identity (#16845)", name, rawGw)
 		}
+		return fmt.Errorf("security ipsec vpn %q: inline gateway "+
+			"endpoint %q is a hostname with no gateway object "+
+			"carrying a remote-identity; its pre-shared key cannot "+
+			"be scoped to the peer, so a holder of another VPN's "+
+			"key could authenticate into this tunnel — configure "+
+			"`security ike gateway <name>` with a remote-identity, "+
+			"or use an IP-literal endpoint (#16708)", name, rawGw)
 	}
 	// #17772: peer-only selectors must not expose a different credential to
 	// another connection. Compare complete effective peer selector sets
@@ -184,13 +184,4 @@ func hasDiscriminatingRemoteIdentity(gw *IPsecGateway) bool {
 		return false
 	}
 	return !IsAnyIPsecRemoteIdentity(gw.RemoteIDType, gw.RemoteIDValue)
-}
-
-// firstEndpoint returns the first element of a comma-separated endpoint
-// list ("" for an empty list), for defect naming in error messages.
-func firstEndpoint(list string) string {
-	if parts := SplitIPsecEndpointList(list); len(parts) > 0 {
-		return parts[0]
-	}
-	return ""
 }

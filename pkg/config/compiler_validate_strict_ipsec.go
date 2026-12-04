@@ -211,7 +211,6 @@ func validateIKEPolicyChainReferencesStrict(cfg *Config) error {
 	if len(ipsec.VPNs) == 0 {
 		return nil
 	}
-	gateways := ipsec.Gateways
 	ikePolicies := ipsec.IKEPolicies
 	ikeProposals := ipsec.IKEProposals
 	espProposals := ipsec.Proposals
@@ -257,11 +256,11 @@ func validateIKEPolicyChainReferencesStrict(cfg *Config) error {
 	sort.Strings(vpnNames)
 	for _, vpnName := range vpnNames {
 		vpn := ipsec.VPNs[vpnName]
-		if vpn == nil || vpn.Gateway == "" {
+		if vpn == nil {
 			continue
 		}
-		gw, ok := gateways[vpn.Gateway]
-		if !ok || gw == nil {
+		_, gw, _ := ipsec.ResolveVPNGateway(vpn)
+		if gw == nil {
 			// An undefined / inline gateway is the domain of
 			// validateIPsecGatewayReferencesStrict (#2074); there is no
 			// ike-policy chain to validate here.
@@ -613,12 +612,10 @@ func validateIPsecEndpointsStrict(cfg *Config) error {
 		if gw == nil {
 			continue
 		}
-		// #15766: a multi-address gateway holds a comma-joined list;
-		// every element must independently be a usable endpoint. The
-		// joined string itself is neither an IP nor a hostname, so
-		// testing it wholesale both rejected legitimate lists and
-		// could not name the malformed element.
-		for _, addr := range SplitIPsecEndpointList(gw.Address) {
+		// #15766/#17252: a multi-address gateway holds a typed Addresses slice;
+		// every element must independently be a usable endpoint so a malformed
+		// peer is caught and named individually.
+		for _, addr := range gw.EffectiveAddresses() {
 			if !IsUsableIPsecEndpoint(addr) {
 				return fmt.Errorf("security ike gateway %q address %q is not a "+
 					"valid IP address or hostname; strongSwan would reject the "+
@@ -849,11 +846,11 @@ func validateIPsecIkeDHGroupsPresentStrict(cfg *Config) error {
 	}
 	for _, vpnName := range vpnNames {
 		vpn := ipsec.VPNs[vpnName]
-		if vpn == nil || vpn.Gateway == "" {
+		if vpn == nil {
 			continue
 		}
-		gw, ok := ipsec.Gateways[vpn.Gateway]
-		if !ok || gw == nil || gw.IKEPolicy == "" {
+		_, gw, _ := ipsec.ResolveVPNGateway(vpn)
+		if gw == nil || gw.IKEPolicy == "" {
 			// No gateway / no ike-policy is the intentional-strongSwan
 			// -default case (see validateIKEPolicyChainReferencesStrict);
 			// a dangling gateway is that gate's domain.

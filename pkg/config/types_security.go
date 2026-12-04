@@ -2545,8 +2545,18 @@ type IPsecPolicyDef struct {
 
 // IPsecGateway defines a remote IKE gateway.
 type IPsecGateway struct {
-	Name             string
-	Address          string // remote gateway address(es): comma-joined peer endpoint list when multiple `address` leaves / a bracket or comma list are configured (#15766); consumers split with SplitIPsecEndpointList
+	Name string
+	// Addresses holds the peer remote gateway endpoint(s) in authored order,
+	// deduplicated (#17252). Validators, family-hint helpers, and the swanctl
+	// renderer consume this slice directly; the renderer joins it with ","
+	// only at the `remote_addrs =` output seam.
+	Addresses []string
+	// Address is the deprecated comma-joined projection of Addresses
+	// (strings.Join(Addresses, ",")), populated for one release so JSON/REST
+	// payloads, show output, and legacy direct-constructed callers remain
+	// backward-compatible (#15766, #17252). New code must read Addresses (or
+	// EffectiveAddresses).
+	Address          string
 	DynamicHostname  string // dynamic peer IKE identity hostname (expected FQDN identity, NOT a DNS dial address; #14590)
 	ResponderOnly    bool   // dynamic peer (bare `dynamic` or `dynamic hostname`): responder-only (remote_addrs = %any, never initiated)
 	LocalAddress     string // local IP
@@ -2593,8 +2603,24 @@ type IPsecTrafficSelector struct {
 
 // IPsecVPN defines an IPsec VPN tunnel.
 type IPsecVPN struct {
-	Name        string
-	Gateway     string // gateway reference
+	Name string
+	// GatewayRef names the referenced IKE gateway object in
+	// IPsecConfig.Gateways, resolved once during compilation (#17252).
+	// Empty when the VPN has no gateway, uses legacy inline peer endpoints
+	// (InlineEndpoints), or carries an unresolved/dangling gateway name.
+	GatewayRef string
+	// InlineEndpoints holds the peer endpoint(s) for a legacy inline-endpoint
+	// VPN (whose configured `gateway` leaf does not name a defined gateway
+	// object in IPsecConfig.Gateways and parses as a usable endpoint list),
+	// in authored order and deduplicated, resolved once during compilation
+	// (#17252).
+	InlineEndpoints []string
+	// Gateway is the deprecated raw `gateway` leaf value (either a named
+	// gateway reference, a legacy inline endpoint list, or an unresolved
+	// dangling name), retained for one release for backward-compatible JSON,
+	// show output, diagnostics, and direct-constructed test fixtures (#17252).
+	// New code must inspect GatewayRef / InlineEndpoints (or ResolveVPNGateway).
+	Gateway     string
 	IPsecPolicy string // IPsec policy reference
 	LocalID     string // local traffic selector (CIDR)
 	RemoteID    string // remote traffic selector (CIDR)

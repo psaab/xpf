@@ -1217,6 +1217,12 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 	// cross-root behavior while letting strict validation see literal values.
 	resolvePolicyCommunityOperands(cfg)
 
+	// #17252: resolve every IPsec VPN's authored gateway leaf once into
+	// GatewayRef (defined gateway in Gateways) or InlineEndpoints (legacy
+	// inline endpoint list), after all security roots have populated both
+	// Gateways and VPNs regardless of authoring order.
+	resolveIPsecVPNGateways(cfg)
+
 	// P6a (#4406 step 6, FINAL): early-strict validation + the two folds.
 	// Extracted into runEarlyStrictAndFolds (compiler_earlystrict.go) — the
 	// RISKY entangled phase that interleaves validation with two cfg-mutations

@@ -72,15 +72,34 @@ func gatewayAddressValues(p *Node) []string {
 	return out
 }
 
-// accumulateGatewayAddresses appends distinct endpoints to the
-// gateway's comma-joined Address list in authored order (#15766).
-// A repeated `address` leaf, a bracket list, and re-compilation over
-// an already-populated gateway (compileIKE then compileIPsec both
-// read the same gateway) must not duplicate or drop peers; the
-// pre-fix `gw.Address = v` kept only the last leaf.
+// dedupeIPsecEndpoints returns non-empty endpoints in authored order with
+// duplicates dropped (#17252).
+func dedupeIPsecEndpoints(values []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(values))
+	for _, v := range values {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// accumulateGatewayAddresses appends distinct endpoints to the gateway's
+// typed Addresses slice in authored order and projects the deprecated
+// comma-joined Address string for backward compatibility (#15766, #17252).
+// A repeated `address` leaf, a bracket list, and re-compilation over an
+// already-populated gateway (compileIKE then compileIPsec both read the same
+// gateway) must not duplicate or drop peers; the pre-fix `gw.Address = v`
+// kept only the last leaf.
 func accumulateGatewayAddresses(gw *IPsecGateway, values []string) {
-	seen := make(map[string]bool)
-	for _, a := range SplitIPsecEndpointList(gw.Address) {
+	if len(gw.Addresses) == 0 && gw.Address != "" {
+		gw.Addresses = dedupeIPsecEndpoints(SplitIPsecEndpointList(gw.Address))
+	}
+	seen := make(map[string]bool, len(gw.Addresses)+len(values))
+	for _, a := range gw.Addresses {
 		seen[a] = true
 	}
 	for _, v := range values {
@@ -88,11 +107,171 @@ func accumulateGatewayAddresses(gw *IPsecGateway, values []string) {
 			continue
 		}
 		seen[v] = true
-		if gw.Address != "" {
-			gw.Address += ","
-		}
-		gw.Address += v
+		gw.Addresses = append(gw.Addresses, v)
 	}
+	gw.Address = strings.Join(gw.Addresses, ",")
+}
+
+// EffectiveAddresses returns the gateway's peer endpoints in authored order
+// (#17252). Compiled gateways populate Addresses directly; the fallback to
+// SplitIPsecEndpointList(gw.Address) exists solely for hand-constructed
+// structs (unit tests, legacy peer-sync/JSON payloads) that set only the
+// deprecated Address field.
+func (gw *IPsecGateway) EffectiveAddresses() []string {
+	if gw == nil {
+		return nil
+	}
+	if len(gw.Addresses) > 0 {
+		return gw.Addresses
+	}
+	if gw.Address == "" {
+		return nil
+	}
+	return SplitIPsecEndpointList(gw.Address)
+}
+
+// AddressDisplay returns the comma-joined remote gateway address string for
+// operator-facing display and diagnostics (#17252).
+func (gw *IPsecGateway) AddressDisplay() string {
+	if gw == nil {
+		return ""
+	}
+	if len(gw.Addresses) > 0 {
+		return strings.Join(gw.Addresses, ",")
+	}
+	return gw.Address
+}
+
+// RawGatewaySpec returns the raw configured gateway specifier for diagnostics
+// and omitted-vs-dangling checks (#17252): GatewayRef when set, else the
+// comma-joined InlineEndpoints when set, else the deprecated raw Gateway leaf.
+func (vpn *IPsecVPN) RawGatewaySpec() string {
+	if vpn == nil {
+		return ""
+	}
+	if vpn.GatewayRef != "" {
+		return vpn.GatewayRef
+	}
+	if len(vpn.InlineEndpoints) > 0 {
+		return strings.Join(vpn.InlineEndpoints, ",")
+	}
+	return vpn.Gateway
+}
+
+// EffectiveGatewayDisplay returns the human-readable gateway value for CLI
+// show output (#17252).
+func (vpn *IPsecVPN) EffectiveGatewayDisplay() string {
+	return vpn.RawGatewaySpec()
+}
+
+// ResolveVPNGateway resolves vpn's gateway target against ipsec.Gateways
+// (#17252):
+//
+//   - Named gateway: returns (gwName, gw, nil) with gw != nil. Compiled VPNs
+//     carry vpn.GatewayRef directly; legacy hand-constructed structs that only
+//     populate deprecated vpn.Gateway fall back to ipsec.Gateways[vpn.Gateway].
+//   - Legacy inline endpoint(s): returns ("", nil, endpoints) with
+//     len(endpoints) > 0. Compiled VPNs carry vpn.InlineEndpoints directly;
+//     legacy hand-constructed structs that only populate deprecated vpn.Gateway
+//     fall back to splitting vpn.Gateway when it is a usable endpoint list.
+//   - No gateway configured OR dangling/unusable gateway name: returns
+//     ("", nil, nil). Callers distinguish omitted from dangling via
+//     vpn.RawGatewaySpec().
+func (ipsec *IPsecConfig) ResolveVPNGateway(vpn *IPsecVPN) (gwName string, gw *IPsecGateway, inlineEndpoints []string) {
+	if vpn == nil {
+		return "", nil, nil
+	}
+	if vpn.GatewayRef != "" {
+		if ipsec != nil {
+			if g, ok := ipsec.Gateways[vpn.GatewayRef]; ok && g != nil {
+				return vpn.GatewayRef, g, nil
+			}
+		}
+		return "", nil, nil
+	}
+	if len(vpn.InlineEndpoints) > 0 {
+		return "", nil, vpn.InlineEndpoints
+	}
+	if vpn.Gateway == "" {
+		return "", nil, nil
+	}
+	if ipsec != nil {
+		if g, ok := ipsec.Gateways[vpn.Gateway]; ok && g != nil {
+			return vpn.Gateway, g, nil
+		}
+	}
+	if IsUsableIPsecEndpointList(vpn.Gateway) {
+		return "", nil, dedupeIPsecEndpoints(SplitIPsecEndpointList(vpn.Gateway))
+	}
+	return "", nil, nil
+}
+
+// resolveIPsecVPNGateways resolves every compiled IPsecVPN's authored Gateway
+// leaf ONCE into either GatewayRef (when it names a gateway defined in
+// cfg.Security.IPsec.Gateways) or InlineEndpoints (authored order, deduped,
+// when it is a usable legacy inline endpoint list) (#17252). Runs after
+// compileSections so both `security ike gateway` and `security ipsec gateway`
+// across all `security` roots are already present regardless of authoring
+// order.
+//
+// When the authored Gateway leaf is neither a defined gateway nor a usable
+// endpoint list (a dangling/typo'd gateway name), both GatewayRef and
+// InlineEndpoints stay empty while deprecated Gateway retains the raw token
+// so validateIPsecGatewayReferencesStrict and the render belt can diagnose
+// and reject/skip it.
+func resolveIPsecVPNGateways(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	ipsec := &cfg.Security.IPsec
+	for _, vpn := range ipsec.VPNs {
+		if vpn == nil {
+			continue
+		}
+		vpn.GatewayRef = ""
+		vpn.InlineEndpoints = nil
+		if vpn.Gateway == "" {
+			continue
+		}
+		if g, ok := ipsec.Gateways[vpn.Gateway]; ok && g != nil {
+			vpn.GatewayRef = vpn.Gateway
+			continue
+		}
+		if IsUsableIPsecEndpointList(vpn.Gateway) {
+			vpn.InlineEndpoints = dedupeIPsecEndpoints(SplitIPsecEndpointList(vpn.Gateway))
+		}
+	}
+}
+
+// IPsecPSKPeerSelectors returns the ordered peer-only id selectors emitted
+// for one secret from a legacy comma-separated endpoint list string (#17772).
+// Production callers use IPsecPSKPeerSelectorsForEndpoints directly (#17252).
+func IPsecPSKPeerSelectors(endpointList string, gw *IPsecGateway) []string {
+	return IPsecPSKPeerSelectorsForEndpoints(SplitIPsecEndpointList(endpointList), gw)
+}
+
+// IPsecEndpointFamilyHint returns the address family (4, 6, or 0 for either)
+// of the first literal IP endpoint in addrs (#15766, #17252). Hostname
+// elements carry no family without DNS and are skipped in favour of the first
+// literal when one exists.
+func IPsecEndpointFamilyHint(addrs []string) int {
+	for _, part := range addrs {
+		ip := net.ParseIP(part)
+		if ip == nil {
+			continue
+		}
+		if ip.To4() != nil {
+			return 4
+		}
+		return 6
+	}
+	return 0
+}
+
+// IPsecEndpointListFamilyHint is the legacy comma-separated string adapter
+// for IPsecEndpointFamilyHint (#15766, #17252).
+func IPsecEndpointListFamilyHint(addr string) int {
+	return IPsecEndpointFamilyHint(SplitIPsecEndpointList(addr))
 }
 
 // classifyPSKQualifier maps one authored `pre-shared-key` qualifier +
@@ -917,30 +1096,45 @@ func validateIPsecGatewayReferencesStrict(cfg *Config) error {
 	sort.Strings(names)
 	for _, name := range names {
 		vpn := ipsec.VPNs[name]
-		if vpn == nil || vpn.Gateway == "" {
+		if vpn == nil || vpn.RawGatewaySpec() == "" {
 			// No gateway reference to resolve here. A gateway-less PSK
 			// VPN is rejected by validateIPsecResponderIdentityStrict
 			// (#15989): it renders with no remote_addrs and no peer
 			// selector to scope its secret to.
 			continue
 		}
-		if gw, ok := ipsec.Gateways[vpn.Gateway]; ok {
-			if gw.Address == "" && gw.DynamicHostname == "" && !gw.ResponderOnly {
+		gwName, gw, inlineEndpoints := ipsec.ResolveVPNGateway(vpn)
+		if gw != nil {
+			if len(gw.EffectiveAddresses()) == 0 && gw.DynamicHostname == "" && !gw.ResponderOnly {
 				return fmt.Errorf("security ipsec vpn %s: ike gateway %q "+
 					"has no address or dynamic hostname; the tunnel would "+
-					"never establish", name, vpn.Gateway)
+					"never establish", name, gwName)
 			}
 			// A responder-only gateway (dynamic block, no address/hostname)
 			// legitimately omits remote_addrs and renders %any (#2404).
 			continue // resolves to a defined, addressed (or responder-only) gateway
 		}
-		if IsUsableIPsecEndpointList(vpn.Gateway) {
+		if len(inlineEndpoints) > 0 && AreUsableIPsecEndpoints(inlineEndpoints) {
 			continue // legacy inline literal IP / dotted hostname (possibly a multi-address list, #15766)
 		}
 		return fmt.Errorf("security ipsec vpn %s: ike gateway %q is not "+
-			"defined and is not a valid address or hostname", name, vpn.Gateway)
+			"defined and is not a valid address or hostname", name, vpn.RawGatewaySpec())
 	}
 	return nil
+}
+
+// AreUsableIPsecEndpoints reports whether addrs is a non-empty slice whose
+// EVERY element is a usable swanctl `remote_addrs` endpoint (#15766, #17252).
+func AreUsableIPsecEndpoints(addrs []string) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	for _, part := range addrs {
+		if !IsUsableIPsecEndpoint(part) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsUsableIPsecEndpointList reports whether s is a usable swanctl
@@ -950,16 +1144,7 @@ func validateIPsecGatewayReferencesStrict(cfg *Config) error {
 // usable — the same fail-closed rule as the single-endpoint predicate,
 // applied per element so a comma cannot launder a bad endpoint.
 func IsUsableIPsecEndpointList(s string) bool {
-	parts := SplitIPsecEndpointList(s)
-	if len(parts) == 0 {
-		return false
-	}
-	for _, part := range parts {
-		if !IsUsableIPsecEndpoint(part) {
-			return false
-		}
-	}
-	return true
+	return AreUsableIPsecEndpoints(SplitIPsecEndpointList(s))
 }
 
 // IsUsableIPsecEndpoint reports whether s is something strongSwan can
@@ -1029,19 +1214,26 @@ func IsAnyIPsecRemoteIdentity(idType, idValue string) bool {
 	return identity.typeID == 0
 }
 
-// HasDiscriminatingIPsecAddress reports whether a comma-separated
-// endpoint list carries at least one IP-literal entry that is not an
-// ID_ANY spelling (#16845): the only entries that become PSK peer
-// selectors (#16680/#16708). A list of only unspecified addresses
-// (0.0.0.0, ::) discriminates no peer, exactly like a hostname-only
-// list.
-func HasDiscriminatingIPsecAddress(list string) bool {
-	for _, addr := range SplitIPsecEndpointList(list) {
+// HasDiscriminatingIPsecAddresses reports whether an endpoint slice carries
+// at least one IP-literal entry that is not an ID_ANY spelling (#16845,
+// #17252): the only entries that become PSK peer selectors (#16680/#16708).
+// A list of only unspecified addresses (0.0.0.0, ::) discriminates no peer,
+// exactly like a hostname-only list.
+func HasDiscriminatingIPsecAddresses(addrs []string) bool {
+	for _, addr := range addrs {
 		if a, err := netip.ParseAddr(addr); err == nil && !a.Unmap().IsUnspecified() {
 			return true
 		}
 	}
 	return false
+}
+
+// HasDiscriminatingIPsecAddress reports whether a comma-separated
+// endpoint list carries at least one IP-literal entry that is not an
+// ID_ANY spelling (#16845). New callers with typed slices should use
+// HasDiscriminatingIPsecAddresses (#17252).
+func HasDiscriminatingIPsecAddress(list string) bool {
+	return HasDiscriminatingIPsecAddresses(SplitIPsecEndpointList(list))
 }
 
 func IsUsableIPsecEndpoint(s string) bool {

@@ -50,6 +50,9 @@ func prepareConfig(cfg *config.Config, localAddr func(name string, gw *config.IP
 	}
 	for name, gw := range src.Gateways {
 		cp := *gw
+		if gw.Addresses != nil {
+			cp.Addresses = append([]string(nil), gw.Addresses...)
+		}
 		if cp.LocalAddress == "" && cp.ExternalIface != "" {
 			cp.LocalAddress = localAddr(name, gw)
 		}
@@ -65,6 +68,9 @@ func prepareConfig(cfg *config.Config, localAddr func(name string, gw *config.IP
 	}
 	for name, vpn := range src.VPNs {
 		cp := *vpn
+		if vpn.InlineEndpoints != nil {
+			cp.InlineEndpoints = append([]string(nil), vpn.InlineEndpoints...)
+		}
 		if vpn.TrafficSelectors != nil {
 			cp.TrafficSelectors = make(map[string]*config.IPsecTrafficSelector, len(vpn.TrafficSelectors))
 			for tsName, ts := range vpn.TrafficSelectors {
@@ -240,8 +246,8 @@ func gatewayRemoteFamilyHint(gw *config.IPsecGateway) int {
 	if gw == nil {
 		return 0
 	}
-	if gw.Address != "" {
-		return addressFamilyHint(gw.Address)
+	if addrs := gw.EffectiveAddresses(); len(addrs) > 0 {
+		return config.IPsecEndpointFamilyHint(addrs)
 	}
 	if gw.DynamicHostname != "" {
 		return addressFamilyHint(gw.DynamicHostname)
@@ -456,23 +462,7 @@ func zoneQualify(addr, ifaceName string) string {
 }
 
 func addressFamilyHint(addr string) int {
-	// #15766: a multi-address gateway holds a comma-joined list; the
-	// hint is the family of the first literal element (net.ParseIP on
-	// the joined string always failed, silently yielding the
-	// family-agnostic hint and resolving the wrong local address).
-	// Hostname elements carry no family without DNS, so they are
-	// skipped in favour of the first literal when one exists.
-	for _, part := range config.SplitIPsecEndpointList(addr) {
-		ip := net.ParseIP(part)
-		if ip == nil {
-			continue
-		}
-		if ip.To4() != nil {
-			return 4
-		}
-		return 6
-	}
-	return 0
+	return config.IPsecEndpointListFamilyHint(addr)
 }
 
 func matchFamily(ip net.IP, family int) string {
