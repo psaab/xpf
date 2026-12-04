@@ -3004,16 +3004,24 @@ authority to emit expiry `Close`, HA delete, or RT_FLOW `SESSION_CLOSE`.
   `prewarm_reverse_synced_sessions_for_owner_rgs` restoring `SharedPromote`.
   In steady state (`count == 0`), `WorkerLocalImport` hits and shared-map
   publishes/removals pay a single atomic load and zero mutexes.
-- **Re-earn path (`session_glue/promote.rs`, `session_glue/materialize.rs`):**
+- **Re-earn path (`session_glue/promote.rs`, `session_glue/materialize.rs`, `session_glue/commands/upsert_synced.rs`):**
   on a `WorkerLocalImport` hit (or pre-drain shared-hit materialize, or a
   reverse hit's forward partner `F`), when this node forwards the session's RG
   (`node_forwards_session_rg`, rejecting standby / expired-lease /
   non-forwarding RGs even on fabric hits), the shared row is the same non-zero
   incarnation with `SessionOrigin::is_reearnable_local_authority()`, and no
-  live worker holds authority, the worker atomically claims the key under the
-  `#18552` install permit + `shared_sessions` lock (`UnownedAuthorityClaim`),
-  promotes to `SharedPromote`, publishes, and replicates `WorkerLocalImport`
-  to siblings with no Close and no delete fan-out. Exactly one racing worker
+  live worker holds authority, the worker verifies the unowned mark read-only
+  under the `#18552` `TupleGate` install permit + `shared_sessions` lock
+  (`verify_reearn_row_incarnation`), promotes to `SharedPromote`, ensures its
+  SNAT/NAT64 worker holder bit is reserved (`reserve_reearned_forward_nat_for_worker`),
+  publishes (atomically removing the key from `unowned_local_authority` under
+  `shared_sessions` while the install permit is still held), and replicates
+  `WorkerLocalImport` to siblings with no Close and no delete fan-out. Any
+  pre-publish abort drops the permit without rollback, and any racing sibling
+  observes `Deferred` and suppresses flow-cache seeding. `handle_upsert_synced`
+  never allows a `WorkerLocalImport` replica upsert to replace a live local
+  authority row, so queued replay upserts never clobber a pre-drain re-earned
+  `SharedPromote` row (standalone mode included). Exactly one racing worker
   wins; subsequent idle expiry closes the session once (1 HA Close, 1 RT_FLOW
   `SESSION_CLOSE`, shared row removed, NAT reservation released).
 - **Scope / residual:** Design `(a')` in `#19030` covers packet-hit re-earn.

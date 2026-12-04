@@ -337,9 +337,18 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
     // row's resolution. The publish below still names `entry_decision`: the
     // session-map row it writes depends on the resolution only through
     // `LocalDelivery`, which neither a carried row nor its import holds.
+    // #19030 (Seat 2 P1-1): a `WorkerLocalImport` replica (from local
+    // sibling replication or bring-up replay) must NEVER replace a live local
+    // authority row (`SharedPromote`, `ForwardFlow`, etc.) even when
+    // `ha_state` is empty (standalone mode, `owner_rg_id == 0`, where
+    // `synced_entry_allows_local_replace` returns `true` for HA-import
+    // callers). Keep `allow_replace_local` itself unchanged for standby
+    // re-resolution and BPF steering publication.
+    let upsert_allow_replace_local =
+        allow_replace_local && entry_origin != SessionOrigin::WorkerLocalImport;
     if sessions.upsert_synced_import(
         entry.into_session_install(now_ns),
-        allow_replace_local,
+        upsert_allow_replace_local,
         leak_incarnation,
         local_ha_rederivation,
     ) {

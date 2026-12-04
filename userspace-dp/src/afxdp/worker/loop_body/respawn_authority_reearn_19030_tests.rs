@@ -775,6 +775,48 @@ fn respawn_reverse_hit_reearns_forward_partner_and_closes_once_19030() {
         "reverse-reearned session must close once (RT_FLOW)"
     );
     assert!(!fx.coord.sessions.synced.lock().unwrap().contains_key(&fwd_key));
+
+    // Split-RG reverse hit (Seat 3 Mutant 3): R belongs to active RG 2 while F
+    // belongs to standby RG 1. Reverse hit promotes R alone and must NOT
+    // promote F or clear F's unowned mark.
+    let mut fx_split =
+        ReearnFixture::new(59070, PROTO_UDP, SessionOrigin::SharedPromote, false, true);
+    let split_fwd = fx_split.fwd_entry.key.clone();
+    let split_rev = fx_split.rev_entry.as_ref().unwrap().key.clone();
+    fx_split.respawn_and_replay(fx_split.t0, true);
+    let t_split = fx_split.t0 + 2 * SEC;
+    let ha_rg2_only = ha_active_rgs(&[2], t_split);
+    let res_split = fx_split.hit_packet(1, &split_rev, &ha_rg2_only, t_split, false);
+    assert_eq!(
+        res_split.decision.resolution.disposition,
+        ForwardingDisposition::ForwardCandidate
+    );
+    assert_eq!(
+        fx_split.workers[1]
+            .table
+            .entry_with_origin(&split_rev)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote),
+        "split-RG reverse hit must re-earn R (active RG 2)"
+    );
+    assert_eq!(
+        fx_split.workers[1]
+            .table
+            .entry_with_origin(&split_fwd)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::WorkerLocalImport),
+        "split-RG reverse hit must NOT re-earn F (standby RG 1)"
+    );
+    assert_eq!(
+        fx_split
+            .coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        1,
+        "F (standby RG 1) must stay in unowned_local_authority"
+    );
 }
 
 /// #19030: raw local origins (`ForwardFlow`) and pre-queue-drain shared-hit
@@ -1064,7 +1106,10 @@ fn respawn_concurrent_two_worker_race_and_steady_state_no_steal_19030() {
 
     // Part B: Steady-state (no respawn) — Worker 0 holds ForwardFlow, Worker 1
     // holds WorkerLocalImport replica. Packet hit on Worker 1 must NOT steal
-    // authority.
+    // authority AND must exit via `contains_fast` before touching TupleGate
+    // (Seat 3 Mutant 2: hold a TupleGate install permit on `key` and assert
+    // zero deferrals and zero `SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD`
+    // bumps).
     let mut steady =
         ReearnFixture::new(59060, PROTO_UDP, SessionOrigin::ForwardFlow, false, false);
     let key = steady.fwd_entry.key.clone();
@@ -1088,8 +1133,25 @@ fn respawn_concurrent_two_worker_race_and_steady_state_no_steal_19030() {
         .table
         .upsert_synced_import(replica.into_session_install(steady.t0), false, 0, None));
 
+    let _held_permit = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_install(&key)
+        .expect("FIXTURE: hold TupleGate install permit on steady-state key");
+    let defer_before =
+        crate::afxdp::session_glue::SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD
+            .with(std::cell::Cell::get);
     let res = steady.hit_packet(1, &key, &ha, steady.t0 + SEC, false);
-    assert!(!res.promotion_deferred);
+    let defer_after =
+        crate::afxdp::session_glue::SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD
+            .with(std::cell::Cell::get);
+    assert!(
+        !res.promotion_deferred,
+        "steady-state replica hit must exit via contains_fast without deferring on held TupleGate"
+    );
+    assert_eq!(
+        defer_after - defer_before,
+        0,
+        "steady-state replica hit must never touch TupleGate or bump deferred-permit counter"
+    );
     assert_eq!(
         steady.workers[1]
             .table
@@ -1152,6 +1214,82 @@ fn respawn_non_forwarding_rg_and_standby_fabric_hit_do_not_reearn_19030() {
         fx.workers[2].table.entry_with_origin(&key).map(|(_, _, o)| o),
         Some(SessionOrigin::WorkerLocalImport),
         "wrong active RG (RG 2 active, session owner RG 1) must not re-earn authority"
+    );
+
+    // (5) Seat 3 Mutant 3: ForwardCandidate disposition reaches
+    // `promote_synced_session_with_conntrack` while `!node_forwards_session_rg`
+    // (egress resolves on active RG 2's ifindex 6, so HA enforcement keeps
+    // `ForwardCandidate` rather than `HAInactive`, while `metadata.owner_rg_id`
+    // is standby RG 1). Proves `node_forwards_session_rg` itself refuses re-earn
+    // and is not masked by `HAInactive`.
+    let mut fx_fc =
+        ReearnFixture::new(59071, PROTO_UDP, SessionOrigin::SharedPromote, false, false);
+    // Point dst_ip at LAN client (ifindex 6 = RG 2) while session metadata
+    // owner_rg_id stays 1 (standby).
+    let fc_key = SessionKey {
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102)),
+        src_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200)),
+        ..fx_fc.fwd_entry.key.clone()
+    };
+    let fc_entry = make_entry(
+        fc_key.clone(),
+        crate::nat::NatDecision::default(),
+        SessionOrigin::SharedPromote,
+        (1u64 << 48) | 59071,
+        1, // owner_rg_id = 1 (standby under ha_active_rgs(&[2]))
+        false,
+        reverse_lan_resolution(), // egress_ifindex = 6 (RG 2, active!)
+    );
+    crate::afxdp::shared_ops::remove_shared_session(
+        &fx_fc.coord.sessions.synced,
+        &fx_fc.coord.sessions.nat,
+        &fx_fc.coord.sessions.forward_wire,
+        &fx_fc.coord.sessions.owner_rg_indexes,
+        &fx_fc.fwd_entry.key,
+    );
+    crate::afxdp::shared_ops::publish_shared_session(
+        &fx_fc.coord.sessions.synced,
+        &fx_fc.coord.sessions.nat,
+        &fx_fc.coord.sessions.forward_wire,
+        &fx_fc.coord.sessions.owner_rg_indexes,
+        &fc_entry,
+    );
+    fx_fc.fwd_entry = fc_entry;
+    fx_fc.coord.stop_inner(false);
+    // Install WorkerLocalImport directly with owner_rg_id=1 + ifindex 6
+    // resolution (bypassing handle_upsert_synced's owner_rg re-derivation).
+    let fc_replica = crate::afxdp::shared_ops::synced_replica_entry(&fx_fc.fwd_entry);
+    assert!(fx_fc.workers[0].table.upsert_synced_import(
+        fc_replica.into_session_install(fx_fc.t0),
+        false,
+        0,
+        None,
+    ));
+    let t_fc = fx_fc.t0 + 2 * SEC;
+    let ha_fc = ha_active_rgs(&[2], t_fc);
+    let res_fc = fx_fc.hit_packet(0, &fc_key, &ha_fc, t_fc, false);
+    assert_eq!(
+        res_fc.decision.resolution.disposition,
+        ForwardingDisposition::ForwardCandidate,
+        "premise: hit must reach promote with ForwardCandidate (not HAInactive)"
+    );
+    assert_eq!(
+        fx_fc.workers[0]
+            .table
+            .entry_with_origin(&fc_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::WorkerLocalImport),
+        "ForwardCandidate on non-forwarded owner RG 1 must NOT re-earn authority"
+    );
+    assert_eq!(
+        fx_fc
+            .coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        1,
+        "unowned mark must remain when node_forwards_session_rg declines"
     );
 
     // Unowned mark stays intact until this node actually forwards RG 1.
@@ -1312,4 +1450,517 @@ fn respawn_sync_import_follows_existing_promotion_not_local_reearn_19030() {
         0,
         "prewarm restoring SharedPromote onto live workers must clear unowned_local_authority"
     );
+
+    // Part D (Seat 3 secondary): RG-activation prewarm fans out raw
+    // `ForwardFlow` rows as `WorkerLocalImport` replicas (NOT `SharedPromote`),
+    // so it MUST leave `unowned_local_authority` intact for packet-hit re-earn.
+    let mut fx_prewarm_raw =
+        ReearnFixture::new(59072, PROTO_UDP, SessionOrigin::ForwardFlow, false, false);
+    fx_prewarm_raw.respawn_and_replay(fx_prewarm_raw.t0, true);
+    assert_eq!(
+        fx_prewarm_raw
+            .coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        1
+    );
+    let queues_raw: Vec<_> = fx_prewarm_raw
+        .workers
+        .iter()
+        .map(|w| Arc::clone(&w.queue))
+        .collect();
+    let t_pr = fx_prewarm_raw.t0 + 2 * SEC;
+    let ha_pr = ha_active_rgs(&[1, 2], t_pr);
+    crate::afxdp::shared_ops::prewarm_reverse_synced_sessions_for_owner_rgs(
+        &fx_prewarm_raw.coord.sessions.synced,
+        &fx_prewarm_raw.coord.sessions.nat,
+        &fx_prewarm_raw.coord.sessions.forward_wire,
+        &fx_prewarm_raw.coord.sessions.owner_rg_indexes,
+        &queues_raw,
+        SteeringMap::unshared_for_test(-1),
+        &fx_prewarm_raw.forwarding,
+        &ha_pr,
+        &fx_prewarm_raw.neighbors,
+        &[1],
+        t_pr / SEC,
+    );
+    assert_eq!(
+        fx_prewarm_raw
+            .coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        1,
+        "prewarm on raw ForwardFlow (replayed as WorkerLocalImport) must keep unowned_local_authority intact"
+    );
+}
+
+/// #19030 Seat 1 P1-1 & P1-2 regression:
+/// - (a) Pre-publish abort (`ForwardPartner::Skip(NotCurrent(Unproven))`)
+///   paired with a concurrent local publish (`prewarm` / `LocalMiss`) must
+///   NEVER re-insert the key into `unowned_local_authority` (no rollback
+///   split-brain, `len() == 0`).
+/// - (b) While Worker 0 holds `install_permits` in-flight during a re-earn
+///   (between flip and `publish_shared_session`), `unowned_local_authority`
+///   still contains `key`, so a racing sibling Worker 1 on the same
+///   `TupleGate` sees `Deferred` (`promotion_deferred == true`, bumping
+///   `SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD`), NOT `NotAttempted`.
+#[test]
+fn respawn_in_flight_reearn_defers_sibling_and_abort_never_repopulates_cleared_unowned_19030() {
+    // Part (b): racing sibling while Worker 0 holds install_permits in-flight
+    // receives Deferred (suppressing flow-cache seed) instead of NotAttempted.
+    let mut fx = ReearnFixture::new(59073, PROTO_UDP, SessionOrigin::SharedPromote, false, false);
+    let fwd_key = fx.fwd_entry.key.clone();
+    fx.respawn_and_replay(fx.t0, true);
+    let t_hit = fx.t0 + 2 * SEC;
+    let ha = ha_active_rgs(&[1, 2], t_hit);
+
+    let shared_sessions = Arc::clone(&fx.coord.sessions.synced);
+    let shared_nat = Arc::clone(&fx.coord.sessions.nat);
+    let shared_wire = Arc::clone(&fx.coord.sessions.forward_wire);
+    let indexes = fx.coord.sessions.owner_rg_indexes.clone();
+    let forwarding = fx.forwarding.clone();
+    let neighbors = Arc::clone(&fx.neighbors);
+    let ha_sibling = ha.clone();
+    let q0 = Arc::clone(&fx.workers[0].queue);
+    let q1 = Arc::clone(&fx.workers[1].queue);
+    let by_id = fx.queues_by_id();
+    let sibling_key = fwd_key.clone();
+    let mut sibling_table = std::mem::replace(&mut fx.workers[1].table, SessionTable::new());
+    let observed = Arc::new(Mutex::new(None::<(bool, Option<SessionOrigin>, u64, bool)>));
+    let observed_hook = Arc::clone(&observed);
+
+    crate::afxdp::session_glue::set_promote_after_flip_hook_for_test(move || {
+        // Still holding Worker 0's TupleGate install_permits, BEFORE
+        // publish_shared_session has run: `key` MUST still be in
+        // unowned_local_authority, so Worker 1 enters re-earn, hits TupleGate,
+        // and returns Deferred (promotion_deferred == true).
+        let still_unowned = indexes.unowned_local_authority.contains_fast(&sibling_key);
+        let defer_before =
+            crate::afxdp::session_glue::SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD
+                .with(std::cell::Cell::get);
+        let command_queues = crate::afxdp::types::WorkerCommandQueues::new(by_id);
+        let peers = vec![q0];
+        let shared = crate::afxdp::session_glue::SharedSessionRefs {
+            sessions: &shared_sessions,
+            nat_sessions: &shared_nat,
+            forward_wire_sessions: &shared_wire,
+            owner_rg_indexes: &indexes,
+            peer_worker_commands: &peers,
+            worker_commands_by_id: &command_queues,
+            conntrack: crate::afxdp::session_glue::ConntrackFds { v4: -1, v6: -1 },
+            tick: crate::afxdp::session_glue::Tick::from_ns(t_hit),
+        };
+        let flow = SessionFlow {
+            src_ip: sibling_key.src_ip,
+            dst_ip: sibling_key.dst_ip,
+            forward_key: sibling_key.clone(),
+        };
+        let res = crate::afxdp::session_glue::resolve_flow_session_decision(
+            &mut sibling_table,
+            SteeringMap::unshared_for_test(-1),
+            shared,
+            &forwarding,
+            &ha_sibling,
+            &neighbors,
+            &flow,
+            sibling_key.protocol,
+            0,
+            6,
+            0,
+            false,
+            false,
+            0,
+            1,
+            crate::afxdp::session_glue::SessionHitVerdict::Owner,
+        )
+        .expect("FIXTURE: sibling hit must resolve");
+        let defer_after =
+            crate::afxdp::session_glue::SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD
+                .with(std::cell::Cell::get);
+        let sib_origin = sibling_table
+            .entry_with_origin(&sibling_key)
+            .map(|(_, _, o)| o);
+        let _ = q1;
+        *observed_hook.lock().unwrap() = Some((
+            res.promotion_deferred,
+            sib_origin,
+            defer_after - defer_before,
+            still_unowned,
+        ));
+    });
+
+    let _ = fx.hit_packet(0, &fwd_key, &ha, t_hit, false);
+    let (deferred, sib_origin, defer_delta, still_unowned) = observed
+        .lock()
+        .unwrap()
+        .take()
+        .expect("after-flip hook must have executed");
+    assert!(
+        still_unowned,
+        "key must stay in unowned_local_authority until publish_shared_session"
+    );
+    assert!(
+        deferred,
+        "racing sibling while install_permits is held must get Deferred (promotion_deferred == true)"
+    );
+    assert_eq!(
+        sib_origin,
+        Some(SessionOrigin::WorkerLocalImport),
+        "deferred sibling must stay WorkerLocalImport"
+    );
+    assert_eq!(
+        defer_delta, 1,
+        "deferred sibling must bump SYNCED_PROMOTION_DEFERRED_PERMIT_THIS_THREAD"
+    );
+    assert_eq!(
+        fx.workers[0]
+            .table
+            .entry_with_origin(&fwd_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote)
+    );
+    assert_eq!(
+        fx.coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        0
+    );
+
+    // Part (a): pre-publish abort (`ForwardPartner::Skip(Unproven)`) on a
+    // reverse hit whose forward partner has `session_id == 0` must leave
+    // `unowned_local_authority` untouched — and if a concurrent local publish
+    // or prewarm clears `unowned_local_authority`, nothing ever re-inserts it.
+    let mut fx_abort =
+        ReearnFixture::new(59074, PROTO_UDP, SessionOrigin::SharedPromote, false, true);
+    let abort_fwd = fx_abort.fwd_entry.key.clone();
+    let abort_rev = fx_abort.rev_entry.as_ref().unwrap().key.clone();
+    fx_abort.respawn_and_replay(fx_abort.t0, true);
+    // Force shared F's session_id to 0 (Unproven) so reverse_hit_forward_partner
+    // aborts via ForwardPartner::Skip(NotCurrent(Unproven)) AFTER R's
+    // verify_reearn_row_incarnation succeeded.
+    {
+        let mut shared = fx_abort.coord.sessions.synced.lock().unwrap();
+        shared.get_mut(&abort_fwd).unwrap().session_id = 0;
+    }
+    let t_ab = fx_abort.t0 + 2 * SEC;
+    let ha_ab = ha_active_rgs(&[1, 2], t_ab);
+    let res_ab = fx_abort.hit_packet(0, &abort_rev, &ha_ab, t_ab, false);
+    assert!(
+        res_ab.promotion_deferred,
+        "Unproven forward partner skip must suppress flow-cache seed"
+    );
+    assert_eq!(
+        fx_abort.workers[0]
+            .table
+            .entry_with_origin(&abort_rev)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::WorkerLocalImport),
+        "pre-publish abort must leave R as WorkerLocalImport"
+    );
+    // Simulate concurrent local publish clearing R (and F) before another
+    // pre-publish abort attempt: unowned_local_authority stays 0 (no rollback
+    // re-insertion).
+    let mut local_rev = fx_abort.rev_entry.clone().unwrap();
+    local_rev.origin = SessionOrigin::LocalMiss;
+    crate::afxdp::shared_ops::publish_shared_session(
+        &fx_abort.coord.sessions.synced,
+        &fx_abort.coord.sessions.nat,
+        &fx_abort.coord.sessions.forward_wire,
+        &fx_abort.coord.sessions.owner_rg_indexes,
+        &local_rev,
+    );
+    let mut local_fwd = fx_abort.fwd_entry.clone();
+    local_fwd.origin = SessionOrigin::LocalMiss;
+    crate::afxdp::shared_ops::publish_shared_session(
+        &fx_abort.coord.sessions.synced,
+        &fx_abort.coord.sessions.nat,
+        &fx_abort.coord.sessions.forward_wire,
+        &fx_abort.coord.sessions.owner_rg_indexes,
+        &local_fwd,
+    );
+    assert_eq!(
+        fx_abort
+            .coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        0,
+        "concurrent local publish must leave unowned_local_authority empty with no rollback re-insert"
+    );
+}
+
+/// #19030 Seat 2 P1-1 & P1-2 + Seat 3 absent-forward `shared_reearn`:
+/// - (a) Standalone (`ha_state.is_empty()`, `owner_rg_id == 0`) post-respawn
+///   pre-drain materialize + re-earn followed by `apply_commands` draining
+///   `UpsertSynced(WorkerLocalImport)`: `SharedPromote` is NOT clobbered back
+///   to `WorkerLocalImport` and closes once when idle.
+/// - (b) HA active pre-drain materialize + re-earn with SNAT (`with_snat = true`)
+///   followed by `apply_commands`: Worker 0 acquires its SNAT holder bit
+///   (`used_ports == 1`), keeps it even when siblings do not drain, and
+///   releases it (`used_ports == 0`) on idle Close.
+/// - (c) Pre-drain (`drain_queues = false`) reverse hit with SNAT exercises
+///   `reverse_hit_forward_partner`'s absent-forward `shared_reearn` path,
+///   materializes & promotes both R and F, reserves SNAT (`used_ports == 1`),
+///   and closes once releasing `used_ports == 0`.
+#[test]
+fn respawn_standalone_and_pre_drain_snat_reearn_preserve_authority_and_nat_reservation_19030() {
+    let empty_ha = BTreeMap::new();
+
+    // Part (a): Standalone pre-drain materialize + re-earn followed by queue drain.
+    let mut fx_sa =
+        ReearnFixture::new(59075, PROTO_UDP, SessionOrigin::SharedPromote, false, false);
+    for iface in fx_sa.forwarding.egress.values_mut() {
+        iface.redundancy_group = 0;
+    }
+    fx_sa.fwd_entry.metadata.owner_rg_id = 0;
+    fx_sa.coord.ha.rg_runtime.store(Arc::new(BTreeMap::new()));
+    crate::afxdp::shared_ops::publish_shared_session(
+        &fx_sa.coord.sessions.synced,
+        &fx_sa.coord.sessions.nat,
+        &fx_sa.coord.sessions.forward_wire,
+        &fx_sa.coord.sessions.owner_rg_indexes,
+        &fx_sa.fwd_entry,
+    );
+    let sa_key = fx_sa.fwd_entry.key.clone();
+    fx_sa.respawn_and_replay(fx_sa.t0, false); // queues NOT drained yet
+    assert_eq!(
+        fx_sa
+            .coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        1
+    );
+    let t_sa = fx_sa.t0 + 2 * SEC;
+    let res_sa = fx_sa.hit_packet(0, &sa_key, &empty_ha, t_sa, false);
+    assert_eq!(
+        res_sa.decision.resolution.disposition,
+        ForwardingDisposition::ForwardCandidate
+    );
+    assert_eq!(
+        fx_sa.workers[0]
+            .table
+            .entry_with_origin(&sa_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote),
+        "standalone pre-drain hit must re-earn SharedPromote"
+    );
+    // Now drain the queued replay UpsertSynced(WorkerLocalImport) on ALL workers!
+    fx_sa.apply_commands(t_sa, &empty_ha);
+    assert_eq!(
+        fx_sa.workers[0]
+            .table
+            .entry_with_origin(&sa_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote),
+        "standalone queued UpsertSynced must NOT clobber re-earned SharedPromote"
+    );
+    for w in [1, 2] {
+        assert_eq!(
+            fx_sa.workers[w]
+                .table
+                .entry_with_origin(&sa_key)
+                .map(|(_, _, o)| o),
+            Some(SessionOrigin::WorkerLocalImport)
+        );
+    }
+    let mut now = t_sa + 65 * SEC;
+    for _ in 0..8 {
+        fx_sa.round(now, &empty_ha);
+        now += 10 * SEC;
+    }
+    assert_eq!(fx_sa.ha_closes(), 1, "standalone re-earned session closes once (HA)");
+    assert_eq!(
+        fx_sa.rt_flow_closes(),
+        1,
+        "standalone re-earned session closes once (RT_FLOW)"
+    );
+    assert!(!fx_sa.coord.sessions.synced.lock().unwrap().contains_key(&sa_key));
+
+    // Part (b): HA active pre-drain forward materialize + re-earn WITH SNAT.
+    let mut fx_nat =
+        ReearnFixture::new(59076, PROTO_UDP, SessionOrigin::SharedPromote, true, false);
+    let nat_key = fx_nat.fwd_entry.key.clone();
+    fx_nat.respawn_and_replay(fx_nat.t0, false); // queues NOT drained yet
+    assert_eq!(
+        crate::nat::source_nat_pool_statuses(&fx_nat.forwarding.source_nat_rules)[0].used_ports,
+        0,
+        "precondition: before any worker drains or hits, SNAT port has 0 worker holders"
+    );
+    let t_nat = fx_nat.t0 + 2 * SEC;
+    let ha_nat = ha_active_rgs(&[1, 2], t_nat);
+    let _ = fx_nat.hit_packet(0, &nat_key, &ha_nat, t_nat, false);
+    assert_eq!(
+        fx_nat.workers[0]
+            .table
+            .entry_with_origin(&nat_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote)
+    );
+    assert_eq!(
+        crate::nat::source_nat_pool_statuses(&fx_nat.forwarding.source_nat_rules)[0].used_ports,
+        1,
+        "pre-drain forward re-earn must reserve SNAT holder bit for authority worker"
+    );
+    // Drain ONLY worker 0's queue (leaving siblings without holders, simulating
+    // a 1-worker deploy or already-expired siblings) and verify reservation holds.
+    let w0_queue = Arc::clone(&fx_nat.workers[0].queue);
+    crate::afxdp::session_glue::apply_worker_commands(
+        &w0_queue,
+        &mut fx_nat.workers[0].table,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &fx_nat.forwarding,
+        &ha_nat,
+        &fx_nat.neighbors,
+        0,
+        &mut VecDeque::new(),
+    );
+    assert_eq!(
+        fx_nat.workers[0]
+            .table
+            .entry_with_origin(&nat_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote)
+    );
+    assert_eq!(
+        crate::nat::source_nat_pool_statuses(&fx_nat.forwarding.source_nat_rules)[0].used_ports,
+        1,
+        "SNAT port must remain reserved on authority worker after draining declined UpsertSynced"
+    );
+    // Clear sibling queues so only worker 0 ever held the SNAT bit, then age out.
+    for w in [1, 2] {
+        fx_nat.workers[w].queue.lock().unwrap().clear();
+    }
+    let mut now = t_nat + 65 * SEC;
+    for _ in 0..8 {
+        let ha_now = ha_active_rgs(&[1, 2], now);
+        fx_nat.round(now, &ha_now);
+        now += 10 * SEC;
+    }
+    assert_eq!(fx_nat.ha_closes(), 1);
+    assert_eq!(fx_nat.rt_flow_closes(), 1);
+    assert_eq!(
+        crate::nat::source_nat_pool_statuses(&fx_nat.forwarding.source_nat_rules)[0].used_ports,
+        0,
+        "SNAT pool port must be released when authority worker expires"
+    );
+
+    // Part (c): Pre-drain (`drain_queues = false`) reverse hit with SNAT —
+    // exercises `reverse_hit_forward_partner`'s absent-forward `shared_reearn`
+    // materialize + promote + SNAT holder reservation path.
+    let mut fx_rev =
+        ReearnFixture::new(59077, PROTO_UDP, SessionOrigin::SharedPromote, true, true);
+    let rev_fwd_key = fx_rev.fwd_entry.key.clone();
+    let rev_rev_key = fx_rev.rev_entry.as_ref().unwrap().key.clone();
+    fx_rev.respawn_and_replay(fx_rev.t0, false); // queues NOT drained yet!
+    assert!(fx_rev.workers[2].table.entry_with_origin(&rev_fwd_key).is_none());
+    assert!(fx_rev.workers[2].table.entry_with_origin(&rev_rev_key).is_none());
+    assert_eq!(
+        crate::nat::source_nat_pool_statuses(&fx_rev.forwarding.source_nat_rules)[0].used_ports,
+        0
+    );
+    let t_rev = fx_rev.t0 + 2 * SEC;
+    let ha_rev = ha_active_rgs(&[1, 2], t_rev);
+    let res_rev = fx_rev.hit_packet(2, &rev_rev_key, &ha_rev, t_rev, false);
+    assert_eq!(
+        res_rev.decision.resolution.disposition,
+        ForwardingDisposition::ForwardCandidate
+    );
+    assert_eq!(
+        fx_rev.workers[2]
+            .table
+            .entry_with_origin(&rev_rev_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote),
+        "pre-drain reverse hit must materialize and re-earn R"
+    );
+    assert_eq!(
+        fx_rev.workers[2]
+            .table
+            .entry_with_origin(&rev_fwd_key)
+            .map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote),
+        "pre-drain reverse hit must materialize and re-earn absent forward partner F"
+    );
+    assert_eq!(
+        crate::nat::source_nat_pool_statuses(&fx_rev.forwarding.source_nat_rules)[0].used_ports,
+        1,
+        "pre-drain reverse re-earn of SNAT forward partner must reserve SNAT holder bit"
+    );
+    assert_eq!(
+        fx_rev
+            .coord
+            .sessions
+            .owner_rg_indexes
+            .unowned_local_authority
+            .len(),
+        0
+    );
+    for w in [0, 1] {
+        fx_rev.workers[w].queue.lock().unwrap().clear();
+    }
+    fx_rev.apply_commands(t_rev, &ha_rev);
+    let mut now = t_rev + 65 * SEC;
+    for _ in 0..8 {
+        let ha_now = ha_active_rgs(&[1, 2], now);
+        fx_rev.round(now, &ha_now);
+        now += 10 * SEC;
+    }
+    assert_eq!(fx_rev.ha_closes(), 1);
+    assert_eq!(fx_rev.rt_flow_closes(), 1);
+    assert_eq!(
+        crate::nat::source_nat_pool_statuses(&fx_rev.forwarding.source_nat_rules)[0].used_ports,
+        0
+    );
+}
+
+/// #19030 Seat 3: exhaustive truth table over all 11 `SessionOrigin` variants
+/// for `is_reearnable_local_authority()` (compiler enforces exhaustiveness if
+/// a new variant is ever added).
+#[test]
+fn session_origin_is_reearnable_local_authority_truth_table_19030() {
+    let all = [
+        (SessionOrigin::ForwardFlow, true),
+        (SessionOrigin::ReverseFlow, true),
+        (SessionOrigin::LocalMiss, true),
+        (SessionOrigin::SharedPromote, true),
+        (SessionOrigin::MissingNeighborSeed, false),
+        (SessionOrigin::FabricPuntSeed, false),
+        (SessionOrigin::SyncImport, false),
+        (SessionOrigin::SyncLiveness, false),
+        (SessionOrigin::SharedMaterialize, false),
+        (SessionOrigin::WorkerLocalImport, false),
+        (SessionOrigin::TunOrigin, false),
+    ];
+    for (origin, expected) in all {
+        let exhaustiveness_pin = match origin {
+            SessionOrigin::ForwardFlow
+            | SessionOrigin::ReverseFlow
+            | SessionOrigin::LocalMiss
+            | SessionOrigin::SharedPromote => true,
+            SessionOrigin::MissingNeighborSeed
+            | SessionOrigin::FabricPuntSeed
+            | SessionOrigin::SyncImport
+            | SessionOrigin::SyncLiveness
+            | SessionOrigin::SharedMaterialize
+            | SessionOrigin::WorkerLocalImport
+            | SessionOrigin::TunOrigin => false,
+        };
+        assert_eq!(exhaustiveness_pin, expected);
+        assert_eq!(
+            origin.is_reearnable_local_authority(),
+            expected,
+            "unexpected is_reearnable_local_authority for {origin:?}"
+        );
+    }
 }
