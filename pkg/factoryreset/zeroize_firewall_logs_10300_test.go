@@ -390,10 +390,11 @@ func runDay0Loader(t *testing.T, loaderDir string) string {
 		t.Fatal("resolve regression-test source path")
 	}
 	loader := filepath.Join(filepath.Dir(sourceFile), "..", "..", "scripts", "image", "xpf-day0-config")
-	// #18736: stat the sourced loader in the Go test process before bash runs
-	// it so Go's test cache tracks edits to scripts/image/xpf-day0-config.
-	if _, err := os.Stat(loader); err != nil {
-		t.Fatalf("day-0 loader not found at %s: %v", loader, err)
+	// #18736: read the sourced loader in the Go test process before bash runs
+	// it so Go's testlog emits an "open" record (content-hashed by cmd/go's
+	// test cache with the 2s modTimeCutoff guard) for scripts/image/xpf-day0-config.
+	if _, err := os.ReadFile(loader); err != nil {
+		t.Fatalf("read day-0 loader at %s: %v", loader, err)
 	}
 	script := `export XPF_DAY0_SOURCE_ONLY=1
 source "$1" || exit 99
@@ -412,4 +413,39 @@ main
 		t.Fatalf("run day-0 loader: %v: %s", err, output)
 	}
 	return string(output)
+}
+
+// TestDay0LoaderTestlogRecordsOpen18736 pins the #18736 cache-invalidation
+// guard: re-executing the day-0 loader test with -test.testlogfile must emit
+// an "open" record for scripts/image/xpf-day0-config so cmd/go content-hashes
+// it via hashOpen (including its 2s modTimeCutoff guard). Reverting
+// os.ReadFile(loader) to os.Stat(loader) or removing it turns this test RED.
+func TestDay0LoaderTestlogRecordsOpen18736(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "testlog.txt")
+	cmd := exec.Command(
+		os.Args[0],
+		"-test.run=^TestCompleteZeroizeKeepsLoaderGateUntilConfigMarkerDurable10742$",
+		"-test.testlogfile="+logPath,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("re-exec loader test with -test.testlogfile failed: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read testlog %s: %v", logPath, err)
+	}
+	const wantSuffix = "/scripts/image/xpf-day0-config"
+	for _, line := range strings.Split(string(raw), "\n") {
+		op, arg, ok := strings.Cut(line, " ")
+		if !ok || op != "open" {
+			continue
+		}
+		arg = strings.TrimSpace(arg)
+		if strings.HasSuffix(filepath.ToSlash(arg), wantSuffix) {
+			return
+		}
+	}
+	t.Fatalf("testlog %s has no 'open' entry ending in %q — Go's test cache will not content-hash edits to the sourced day-0 loader:\n%s",
+		logPath, wantSuffix, string(raw))
 }

@@ -3,10 +3,12 @@ package docsref
 import (
 	"bytes"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -183,10 +185,15 @@ func TestUncachedCensusGuardRejectsStaleShapes14649(t *testing.T) {
 // index/HEAD without any hashed input changing (#15255 A91-04). The census
 // is derived from the Go AST (#18736), not a literal string match: it
 // catches exec.Command("git", ...), exec.CommandContext(ctx, "git", ...),
-// aliased os/exec imports, exec.Cmd{Path: ...}, os.StartProcess/syscall.Exec,
-// const/var/LookPath/filepath.Join indirection, local closures, and
+// aliased/raw-string os/exec imports, exec.Cmd{Path: ...},
+// os.StartProcess/syscall.Exec, repo exec/git wrappers
+// (internal/testguard.{RequireGitCheckout,ReexecCommand},
+// pkg/diagcmd.{Run,Output,CombinedOutput}Timeout), const/var/LookPath/
+// filepath.Join/argv[0] indirection, arbitrary-depth nested closures, and
 // package-local helper wrappers (including helpers defined in non-test .go
-// files of the same package).
+// files of the same package), while skipping //go:build ignore / non-matching
+// platform files and avoiding method-name collisions with imported calls or
+// external receivers such as *testing.T / *exec.Cmd.
 func gitExecPackages15255(root string) ([]string, error) {
 	dirFiles := map[string][]string{}
 	dirHasTest := map[string]bool{}
@@ -236,56 +243,257 @@ func gitExecPackages15255(root string) ([]string, error) {
 	return out, nil
 }
 
+func evalBuildTag18736(tag string) bool {
+	if tag == "ignore" {
+		return false
+	}
+	if tag == runtime.GOOS || tag == runtime.GOARCH || tag == "unix" || tag == "cgo" {
+		return true
+	}
+	switch tag {
+	case "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos",
+		"ios", "js", "linux", "netbsd", "openbsd", "plan9", "solaris", "wasip1",
+		"windows", "zos":
+		return false
+	case "386", "amd64", "arm", "arm64", "loong64", "mips", "mips64", "mips64le",
+		"mipsle", "ppc64", "ppc64le", "riscv64", "s390x", "wasm":
+		return false
+	}
+	// Custom feature tags (e.g. integration, ebpf) evaluate to true so tagged
+	// test files stay covered by the census.
+	return true
+}
+
+// fileMatchesBuildConstraint18736 returns false when leading //go:build or
+// // +build lines exclude this file from builds on the host platform (for
+// example `//go:build ignore` code generators like gen_bins.go).
+func fileMatchesBuildConstraint18736(raw []byte) bool {
+	var goBuild []constraint.Expr
+	var plusBuild []constraint.Expr
+	inBlockComment := false
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		line := strings.TrimSpace(string(rawLine))
+		if inBlockComment {
+			if idx := strings.Index(line, "*/"); idx >= 0 {
+				inBlockComment = false
+			}
+			continue
+		}
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "/*") {
+			if !strings.Contains(line, "*/") {
+				inBlockComment = true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "//") {
+			if constraint.IsGoBuild(line) {
+				if expr, err := constraint.Parse(line); err == nil {
+					goBuild = append(goBuild, expr)
+				}
+			} else if constraint.IsPlusBuild(line) {
+				if expr, err := constraint.Parse(line); err == nil {
+					plusBuild = append(plusBuild, expr)
+				}
+			}
+			continue
+		}
+		// Reached package clause or non-comment code.
+		break
+	}
+	exprs := goBuild
+	if len(exprs) == 0 {
+		exprs = plusBuild
+	}
+	for _, expr := range exprs {
+		if !expr.Eval(evalBuildTag18736) {
+			return false
+		}
+	}
+	return true
+}
+
 type gitScanFile struct {
-	path            string
-	isTest          bool
-	file            *ast.File
-	execAliases     map[string]bool
-	osAliases       map[string]bool
-	syscallAliases  map[string]bool
-	filepathAliases map[string]bool
-	selfPkgAliases  map[string]bool
+	path             string
+	isTest           bool
+	file             *ast.File
+	execAliases      map[string]bool
+	osAliases        map[string]bool
+	syscallAliases   map[string]bool
+	filepathAliases  map[string]bool
+	testguardAliases map[string]bool
+	diagcmdAliases   map[string]bool
+	selfPkgAliases   map[string]bool
+	allImportAliases map[string]bool
 }
 
 type gitScanFunc struct {
-	name    string
-	isTest  bool
-	isMeth  bool
-	file    *gitScanFile
-	params  []string
-	body    *ast.BlockStmt
-	results int
+	name            string
+	isTest          bool
+	isMeth          bool
+	recvType        string
+	file            *gitScanFile
+	params          []string
+	variadic        bool
+	minArgs         int
+	externalParams  map[string]bool
+	localParamTypes map[string]string
+	body            *ast.BlockStmt
+	results         int
 }
 
 func isGitBinaryString(s string) bool {
 	return s == "git" || strings.HasSuffix(s, "/git")
 }
 
-func flattenParamNames(fl *ast.FieldList) []string {
-	if fl == nil {
-		return nil
+func baseTypeName(expr ast.Expr) string {
+	for {
+		switch t := expr.(type) {
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		case *ast.Ellipsis:
+			expr = t.Elt
+		case *ast.Ident:
+			return t.Name
+		default:
+			return ""
+		}
 	}
-	var names []string
-	for _, field := range fl.List {
+}
+
+func isExternalTypeExpr(expr ast.Expr, sf *gitScanFile) bool {
+	for {
+		switch t := expr.(type) {
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		case *ast.Ellipsis:
+			expr = t.Elt
+		case *ast.SelectorExpr:
+			if id, ok := t.X.(*ast.Ident); ok {
+				return sf.allImportAliases[id.Name] && !sf.selfPkgAliases[id.Name]
+			}
+			return false
+		default:
+			return false
+		}
+	}
+}
+
+func isExternalValueExpr(expr ast.Expr, sf *gitScanFile, externalVars map[string]bool) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isExternalValueExpr(e.X, sf, externalVars)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND || e.Op == token.MUL {
+			return isExternalValueExpr(e.X, sf, externalVars)
+		}
+	case *ast.Ident:
+		return externalVars[e.Name]
+	case *ast.CompositeLit:
+		return isExternalTypeExpr(e.Type, sf)
+	case *ast.CallExpr:
+		switch fun := e.Fun.(type) {
+		case *ast.SelectorExpr:
+			if id, ok := fun.X.(*ast.Ident); ok && sf.allImportAliases[id.Name] && !sf.selfPkgAliases[id.Name] {
+				return true
+			}
+		case *ast.Ident:
+			if sf.execAliases["."] && (fun.Name == "Command" || fun.Name == "CommandContext") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inferLocalCompositeType(expr ast.Expr, sf *gitScanFile) string {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return inferLocalCompositeType(e.X, sf)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			return inferLocalCompositeType(e.X, sf)
+		}
+	case *ast.CompositeLit:
+		if isExternalTypeExpr(e.Type, sf) {
+			return ""
+		}
+		return baseTypeName(e.Type)
+	}
+	return ""
+}
+
+func parseFieldListMeta(fl *ast.FieldList, sf *gitScanFile) (names []string, variadic bool, minArgs int, extParams map[string]bool, localTypes map[string]string) {
+	extParams = map[string]bool{}
+	localTypes = map[string]string{}
+	if fl == nil {
+		return nil, false, 0, extParams, localTypes
+	}
+	for i, field := range fl.List {
+		isVar := false
+		if _, ok := field.Type.(*ast.Ellipsis); ok && i == len(fl.List)-1 {
+			variadic = true
+			isVar = true
+		}
+		isExt := isExternalTypeExpr(field.Type, sf)
+		lType := ""
+		if !isExt && !isVar {
+			lType = baseTypeName(field.Type)
+		}
 		if len(field.Names) == 0 {
 			names = append(names, "")
 			continue
 		}
 		for _, id := range field.Names {
 			names = append(names, id.Name)
+			if id.Name != "" && id.Name != "_" {
+				if isExt {
+					extParams[id.Name] = true
+				} else if lType != "" {
+					localTypes[id.Name] = lType
+				}
+			}
 		}
 	}
-	return names
+	minArgs = len(names)
+	if variadic && minArgs > 0 {
+		minArgs--
+	}
+	return names, variadic, minArgs, extParams, localTypes
+}
+
+func arityCompatible(gf *gitScanFunc, nargs int) bool {
+	if gf.variadic {
+		return nargs >= gf.minArgs
+	}
+	if nargs == len(gf.params) {
+		return true
+	}
+	// Multi-return forwarding: f(g()) passes 1 CallExpr arg to a multi-param func.
+	return nargs == 1 && len(gf.params) > 1
 }
 
 func parseImportAliases(f *ast.File, nonTestPkgName string) *gitScanFile {
 	sf := &gitScanFile{
-		file:            f,
-		execAliases:     map[string]bool{},
-		osAliases:       map[string]bool{},
-		syscallAliases:  map[string]bool{},
-		filepathAliases: map[string]bool{},
-		selfPkgAliases:  map[string]bool{},
+		file:             f,
+		execAliases:      map[string]bool{},
+		osAliases:        map[string]bool{},
+		syscallAliases:   map[string]bool{},
+		filepathAliases:  map[string]bool{},
+		testguardAliases: map[string]bool{},
+		diagcmdAliases:   map[string]bool{},
+		selfPkgAliases:   map[string]bool{},
+		allImportAliases: map[string]bool{},
 	}
 	for _, imp := range f.Imports {
 		importPath, err := strconv.Unquote(imp.Path.Value)
@@ -305,19 +513,25 @@ func parseImportAliases(f *ast.File, nonTestPkgName string) *gitScanFile {
 		if local == "_" {
 			continue
 		}
-		switch importPath {
-		case "os/exec":
+		if local != "." {
+			sf.allImportAliases[local] = true
+		}
+		switch {
+		case importPath == "os/exec":
 			sf.execAliases[local] = true
-		case "os":
+		case importPath == "os":
 			sf.osAliases[local] = true
-		case "syscall":
+		case importPath == "syscall":
 			sf.syscallAliases[local] = true
-		case "path/filepath":
+		case importPath == "path/filepath":
 			sf.filepathAliases[local] = true
-		default:
-			if nonTestPkgName != "" && (importPath == nonTestPkgName || strings.HasSuffix(importPath, "/"+nonTestPkgName)) {
-				sf.selfPkgAliases[local] = true
-			}
+		case importPath == "internal/testguard" || strings.HasSuffix(importPath, "/internal/testguard"):
+			sf.testguardAliases[local] = true
+		case importPath == "pkg/diagcmd" || strings.HasSuffix(importPath, "/pkg/diagcmd"):
+			sf.diagcmdAliases[local] = true
+		}
+		if nonTestPkgName != "" && (importPath == nonTestPkgName || strings.HasSuffix(importPath, "/"+nonTestPkgName)) {
+			sf.selfPkgAliases[local] = true
 		}
 	}
 	return sf
@@ -371,8 +585,25 @@ func isGitBinaryExpr(expr ast.Expr, sf *gitScanFile, gitNames map[string]bool, s
 	case *ast.Ident:
 		return gitNames[e.Name]
 	case *ast.BinaryExpr:
+		// For non-constant prefix + suffix, only treat suffix as a git path if
+		// it starts with "/" (e.g. dir + "/git"); bare `"not-" + "git"` must
+		// NOT match.
 		if e.Op == token.ADD {
-			return isGitBinaryExpr(e.Y, sf, gitNames, strConsts, gitRetFuncs)
+			if rhs, ok := evalStringConst(e.Y, strConsts); ok {
+				return strings.HasPrefix(rhs, "/") && isGitBinaryString(rhs)
+			}
+		}
+	case *ast.CompositeLit:
+		// Slice/array literal argv passed to a helper that execs argv[0], e.g.
+		// []string{"git", "status"}.
+		if _, isArr := e.Type.(*ast.ArrayType); isArr && len(e.Elts) >= 1 {
+			if _, isKV := e.Elts[0].(*ast.KeyValueExpr); !isKV {
+				return isGitBinaryExpr(e.Elts[0], sf, gitNames, strConsts, gitRetFuncs)
+			}
+		}
+	case *ast.IndexExpr:
+		if lit, ok := e.Index.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
+			return isGitBinaryExpr(e.X, sf, gitNames, strConsts, gitRetFuncs)
 		}
 	case *ast.CallExpr:
 		if isPkgCall(e, sf.execAliases, "LookPath") && len(e.Args) >= 1 {
@@ -398,8 +629,15 @@ func isGitBinaryExpr(expr ast.Expr, sf *gitScanFile, gitNames map[string]bool, s
 	return false
 }
 
+// directGitCall reports whether call directly invokes a known repo helper that
+// unconditionally executes git (such as internal/testguard.RequireGitCheckout).
+func directGitCall(call *ast.CallExpr, sf *gitScanFile) bool {
+	return isPkgCall(call, sf.testguardAliases, "RequireGitCheckout")
+}
+
 // directExecCmdArg returns the command-name expression if call directly
-// launches an external process via os/exec, os.StartProcess, or syscall.Exec.
+// launches an external process via os/exec, os.StartProcess, syscall.Exec, or
+// a known repo exec wrapper (testguard.ReexecCommand, diagcmd.*Timeout).
 func directExecCmdArg(call *ast.CallExpr, sf *gitScanFile) (ast.Expr, bool) {
 	if isPkgCall(call, sf.execAliases, "Command") && len(call.Args) >= 1 {
 		return call.Args[0], true
@@ -412,6 +650,14 @@ func directExecCmdArg(call *ast.CallExpr, sf *gitScanFile) (ast.Expr, bool) {
 	}
 	if isPkgCall(call, sf.syscallAliases, "Exec") && len(call.Args) >= 1 {
 		return call.Args[0], true
+	}
+	if isPkgCall(call, sf.testguardAliases, "ReexecCommand") && len(call.Args) >= 2 {
+		return call.Args[1], true
+	}
+	if (isPkgCall(call, sf.diagcmdAliases, "RunTimeout") ||
+		isPkgCall(call, sf.diagcmdAliases, "OutputTimeout") ||
+		isPkgCall(call, sf.diagcmdAliases, "CombinedOutputTimeout")) && len(call.Args) >= 2 {
+		return call.Args[1], true
 	}
 	return nil, false
 }
@@ -445,68 +691,105 @@ func execCmdLitPathExpr(cl *ast.CompositeLit, sf *gitScanFile) (ast.Expr, bool) 
 	return nil, false
 }
 
-// pkgTestsExecGit18736 reports whether any *_test.go file in files executes git
-// directly, via a const/var/LookPath/closure indirection, or via a helper
-// function in the same package directory.
+type paramRef struct {
+	frame *paramScopeFrame
+	idx   int
+}
+
+type paramScopeFrame struct {
+	params   map[string]int
+	aliases  map[string]paramRef
+	shadowed map[string]bool
+	hits     map[int]bool
+}
+
+// pkgTestsExecGit18736 reports whether any build-active *_test.go file in files
+// executes git directly, via a const/var/LookPath/closure indirection, via a
+// known repo exec/git wrapper, or via a helper function in the same package
+// directory.
 func pkgTestsExecGit18736(files []string) (bool, error) {
-	// Fast sound pre-filter: a package directory cannot reach os/exec,
-	// os.StartProcess, or syscall.Exec unless at least one .go file in the
-	// directory mentions one of those tokens.
-	rawFiles := make([][]byte, len(files))
+	// Filter out build-excluded files (e.g. //go:build ignore generators) and
+	// run a sound pre-filter: a package directory cannot reach os/exec,
+	// os.StartProcess, syscall.Exec, internal/testguard, or pkg/diagcmd unless
+	// at least one build-active .go file mentions one of those tokens.
+	type activeFile struct {
+		path string
+		raw  []byte
+	}
+	active := make([]activeFile, 0, len(files))
 	hasExecToken := false
-	for i, path := range files {
+	hasActiveTest := false
+	for _, path := range files {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return false, err
 		}
-		rawFiles[i] = raw
+		if !fileMatchesBuildConstraint18736(raw) {
+			continue
+		}
+		active = append(active, activeFile{path: path, raw: raw})
+		if strings.HasSuffix(path, "_test.go") {
+			hasActiveTest = true
+		}
 		if !hasExecToken &&
-			(bytes.Contains(raw, []byte(`"os/exec"`)) ||
-				bytes.Contains(raw, []byte(`"syscall"`)) ||
-				bytes.Contains(raw, []byte("StartProcess"))) {
+			(bytes.Contains(raw, []byte("os/exec")) ||
+				bytes.Contains(raw, []byte("syscall")) ||
+				bytes.Contains(raw, []byte("StartProcess")) ||
+				bytes.Contains(raw, []byte("internal/testguard")) ||
+				bytes.Contains(raw, []byte("pkg/diagcmd"))) {
 			hasExecToken = true
 		}
 	}
-	if !hasExecToken {
+	if !hasActiveTest || !hasExecToken {
 		return false, nil
 	}
 
 	fset := token.NewFileSet()
-	parsed := make([]*ast.File, 0, len(files))
+	parsed := make([]*ast.File, 0, len(active))
 	nonTestPkgName := ""
-	for i, path := range files {
-		f, err := parser.ParseFile(fset, path, rawFiles[i], 0)
+	for _, af := range active {
+		f, err := parser.ParseFile(fset, af.path, af.raw, 0)
 		if err != nil {
 			return false, err
 		}
 		parsed = append(parsed, f)
-		if !strings.HasSuffix(path, "_test.go") && nonTestPkgName == "" {
+		if !strings.HasSuffix(af.path, "_test.go") && nonTestPkgName == "" {
 			nonTestPkgName = f.Name.Name
 		}
 	}
 
-	scanFiles := make([]*gitScanFile, 0, len(files))
+	scanFiles := make([]*gitScanFile, 0, len(active))
 	var funcs []*gitScanFunc
 	topFuncs := map[string][]*gitScanFunc{}
 	methFuncs := map[string][]*gitScanFunc{}
 
 	for i, f := range parsed {
 		sf := parseImportAliases(f, nonTestPkgName)
-		sf.path = files[i]
-		sf.isTest = strings.HasSuffix(files[i], "_test.go")
+		sf.path = active[i].path
+		sf.isTest = strings.HasSuffix(active[i].path, "_test.go")
 		scanFiles = append(scanFiles, sf)
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
 				continue
 			}
+			params, variadic, minArgs, extParams, localParamTypes := parseFieldListMeta(fd.Type.Params, sf)
+			recvType := ""
+			if fd.Recv != nil && len(fd.Recv.List) > 0 {
+				recvType = baseTypeName(fd.Recv.List[0].Type)
+			}
 			gf := &gitScanFunc{
-				name:   fd.Name.Name,
-				isTest: sf.isTest,
-				isMeth: fd.Recv != nil,
-				file:   sf,
-				params: flattenParamNames(fd.Type.Params),
-				body:   fd.Body,
+				name:            fd.Name.Name,
+				isTest:          sf.isTest,
+				isMeth:          fd.Recv != nil,
+				recvType:        recvType,
+				file:            sf,
+				params:          params,
+				variadic:        variadic,
+				minArgs:         minArgs,
+				externalParams:  extParams,
+				localParamTypes: localParamTypes,
+				body:            fd.Body,
 			}
 			if fd.Type.Results != nil {
 				gf.results = fd.Type.Results.NumFields()
@@ -521,7 +804,8 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 	}
 
 	// Phase 1: package-level string constants, git-binary vars, and functions
-	// returning a git binary path (fixed point).
+	// whose first return value (ret.Results[0]) is a git binary path, tracking
+	// local variable bindings inside those helpers (fixed point).
 	strConsts := map[string]string{}
 	pkgGitNames := map[string]bool{}
 	gitRetFuncs := map[string]bool{}
@@ -571,13 +855,72 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 			if gf.isMeth || gf.results == 0 || gitRetFuncs[gf.name] {
 				continue
 			}
+			localGit := map[string]bool{}
+			for k, v := range pkgGitNames {
+				localGit[k] = v
+			}
+			for _, p := range gf.params {
+				delete(localGit, p)
+			}
+			localConsts := map[string]string{}
+			for k, v := range strConsts {
+				localConsts[k] = v
+			}
+			for _, p := range gf.params {
+				delete(localConsts, p)
+			}
 			ast.Inspect(gf.body, func(n ast.Node) bool {
-				ret, ok := n.(*ast.ReturnStmt)
-				if !ok {
-					return true
+				if _, isLit := n.(*ast.FuncLit); isLit {
+					return false
 				}
-				for _, res := range ret.Results {
-					if isGitBinaryExpr(res, gf.file, pkgGitNames, strConsts, gitRetFuncs) {
+				switch s := n.(type) {
+				case *ast.AssignStmt:
+					for i, lhs := range s.Lhs {
+						id, ok := lhs.(*ast.Ident)
+						if !ok || id.Name == "_" {
+							continue
+						}
+						var rhs ast.Expr
+						if i < len(s.Rhs) {
+							rhs = s.Rhs[i]
+						} else if len(s.Rhs) == 1 && i == 0 {
+							rhs = s.Rhs[0]
+						}
+						if rhs == nil {
+							continue
+						}
+						if v, ok := evalStringConst(rhs, localConsts); ok {
+							localConsts[id.Name] = v
+						}
+						if isGitBinaryExpr(rhs, gf.file, localGit, localConsts, gitRetFuncs) {
+							localGit[id.Name] = true
+						}
+					}
+				case *ast.ValueSpec:
+					for i, id := range s.Names {
+						if id.Name == "_" {
+							continue
+						}
+						var rhs ast.Expr
+						if i < len(s.Values) {
+							rhs = s.Values[i]
+						} else if len(s.Values) == 1 && i == 0 {
+							rhs = s.Values[0]
+						}
+						if rhs == nil {
+							continue
+						}
+						if v, ok := evalStringConst(rhs, localConsts); ok {
+							localConsts[id.Name] = v
+						}
+						if isGitBinaryExpr(rhs, gf.file, localGit, localConsts, gitRetFuncs) {
+							localGit[id.Name] = true
+						}
+					}
+				case *ast.ReturnStmt:
+					// Check ONLY ret.Results[0]: a helper returning
+					// ("bash", "git") does not return git as its primary value.
+					if len(s.Results) > 0 && isGitBinaryExpr(s.Results[0], gf.file, localGit, localConsts, gitRetFuncs) {
 						gitRetFuncs[gf.name] = true
 						changed = true
 						return false
@@ -597,87 +940,207 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 		cmdParamIdx[gf] = map[int]bool{}
 	}
 
-	resolveCallees := func(call *ast.CallExpr, sf *gitScanFile) []*gitScanFunc {
+	filterArity := func(cands []*gitScanFunc, nargs int) []*gitScanFunc {
+		var matched []*gitScanFunc
+		for _, gf := range cands {
+			if arityCompatible(gf, nargs) {
+				matched = append(matched, gf)
+			}
+		}
+		return matched
+	}
+
+	filterMethods := func(cands []*gitScanFunc, nargs int, recvType string) []*gitScanFunc {
+		var matched []*gitScanFunc
+		for _, gf := range cands {
+			if !arityCompatible(gf, nargs) {
+				continue
+			}
+			if recvType != "" && gf.recvType != "" && gf.recvType != recvType {
+				continue
+			}
+			matched = append(matched, gf)
+		}
+		return matched
+	}
+
+	resolveCallees := func(call *ast.CallExpr, sf *gitScanFile, externalVars map[string]bool, localVarTypes map[string]string) []*gitScanFunc {
+		nargs := len(call.Args)
 		switch fun := call.Fun.(type) {
 		case *ast.Ident:
-			return topFuncs[fun.Name]
+			return filterArity(topFuncs[fun.Name], nargs)
 		case *ast.SelectorExpr:
-			if id, ok := fun.X.(*ast.Ident); ok && sf.selfPkgAliases[id.Name] {
-				return topFuncs[fun.Sel.Name]
+			if id, ok := fun.X.(*ast.Ident); ok {
+				if sf.selfPkgAliases[id.Name] {
+					return filterArity(topFuncs[fun.Sel.Name], nargs)
+				}
+				// Never match imported package calls (e.g. foo.Run) or external
+				// receivers (e.g. t.Run, cmd.Run) against local methods.
+				if sf.allImportAliases[id.Name] || externalVars[id.Name] {
+					return nil
+				}
+				return filterMethods(methFuncs[fun.Sel.Name], nargs, localVarTypes[id.Name])
 			}
-			return methFuncs[fun.Sel.Name]
+			if isExternalValueExpr(fun.X, sf, externalVars) {
+				return nil
+			}
+			return filterMethods(methFuncs[fun.Sel.Name], nargs, inferLocalCompositeType(fun.X, sf))
 		}
 		return nil
 	}
 
 	// analyzeBlock evaluates a function or closure body given its parameter
-	// names and enclosing git-name / outer-parameter-alias maps. Returns:
-	//   - hitGit: body unconditionally execs git
-	//   - ownHits: parameter indices of this block that flow to an exec sink
-	//   - outerHits: parameter indices of the immediately enclosing block that
-	//     flow to an exec sink through this nested closure
-	var analyzeBlock func(body *ast.BlockStmt, sf *gitScanFile, params []string, outerGit map[string]bool, outerParamAlias map[string]int) (bool, map[int]bool, map[int]bool)
-	analyzeBlock = func(body *ast.BlockStmt, sf *gitScanFile, params []string, outerGit map[string]bool, outerParamAlias map[string]int) (bool, map[int]bool, map[int]bool) {
+	// metadata, enclosing git-name/external/type maps, and the stack of
+	// enclosing parameter scope frames (arbitrary nesting depth).
+	var analyzeBlock func(
+		body *ast.BlockStmt,
+		sf *gitScanFile,
+		params []string,
+		paramExt map[string]bool,
+		paramLocalTypes map[string]string,
+		outerGit map[string]bool,
+		outerExt map[string]bool,
+		outerLocalTypes map[string]string,
+		enclosing []*paramScopeFrame,
+	) (bool, map[int]bool)
+
+	analyzeBlock = func(
+		body *ast.BlockStmt,
+		sf *gitScanFile,
+		params []string,
+		paramExt map[string]bool,
+		paramLocalTypes map[string]string,
+		outerGit map[string]bool,
+		outerExt map[string]bool,
+		outerLocalTypes map[string]string,
+		enclosing []*paramScopeFrame,
+	) (bool, map[int]bool) {
 		localGit := map[string]bool{}
 		for k, v := range outerGit {
 			localGit[k] = v
 		}
-		outerAliases := map[string]int{}
-		for k, v := range outerParamAlias {
-			outerAliases[k] = v
+		externalVars := map[string]bool{}
+		for k, v := range outerExt {
+			externalVars[k] = v
 		}
-		ownParams := map[string]int{}
-		ownAliases := map[string]int{}
+		localVarTypes := map[string]string{}
+		for k, v := range outerLocalTypes {
+			localVarTypes[k] = v
+		}
+		frame := &paramScopeFrame{
+			params:   map[string]int{},
+			aliases:  map[string]paramRef{},
+			shadowed: map[string]bool{},
+			hits:     map[int]bool{},
+		}
 		for i, p := range params {
 			if p != "" && p != "_" {
-				ownParams[p] = i
+				frame.params[p] = i
 				delete(localGit, p)
-				delete(outerAliases, p)
+				delete(externalVars, p)
+				delete(localVarTypes, p)
 			}
 		}
+		for k := range paramExt {
+			externalVars[k] = true
+		}
+		for k, v := range paramLocalTypes {
+			localVarTypes[k] = v
+		}
+
+		stack := append(append([]*paramScopeFrame(nil), enclosing...), frame)
+
+		lookupParamRef := func(name string) (*paramScopeFrame, int, bool) {
+			for i := len(stack) - 1; i >= 0; i-- {
+				fr := stack[i]
+				if idx, ok := fr.params[name]; ok {
+					return fr, idx, true
+				}
+				if ref, ok := fr.aliases[name]; ok {
+					return ref.frame, ref.idx, true
+				}
+				if fr.shadowed[name] {
+					return nil, 0, false
+				}
+			}
+			return nil, 0, false
+		}
+
+		var extractParamRef func(expr ast.Expr) (*paramScopeFrame, int, bool)
+		extractParamRef = func(expr ast.Expr) (*paramScopeFrame, int, bool) {
+			switch e := expr.(type) {
+			case *ast.Ident:
+				return lookupParamRef(e.Name)
+			case *ast.ParenExpr:
+				return extractParamRef(e.X)
+			case *ast.IndexExpr:
+				// argv[0] flows from argv
+				if lit, ok := e.Index.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "0" {
+					return extractParamRef(e.X)
+				}
+			case *ast.CallExpr:
+				if isPkgCall(e, sf.execAliases, "LookPath") && len(e.Args) >= 1 {
+					return extractParamRef(e.Args[0])
+				}
+				if isPkgCall(e, sf.filepathAliases, "Join") && len(e.Args) >= 1 {
+					return extractParamRef(e.Args[len(e.Args)-1])
+				}
+				if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "string" && len(e.Args) == 1 {
+					return extractParamRef(e.Args[0])
+				}
+			}
+			return nil, 0, false
+		}
+
 		type closureSummary struct {
-			execsGit  bool
-			cmdIdx    map[int]bool
-			outerHits map[int]bool
+			execsGit bool
+			cmdIdx   map[int]bool
 		}
 		closures := map[string]closureSummary{}
 
-		combinedOwnParamMap := func() map[string]int {
-			m := map[string]int{}
-			for k, v := range ownParams {
-				m[k] = v
-			}
-			for k, v := range ownAliases {
-				m[k] = v
-			}
-			return m
-		}
-
-		// Collect local variable bindings, parameter aliases, and local closures.
+		// Collect local variable bindings, external/local types, parameter
+		// aliases (including through LookPath/Join/argv[0]), and local closures.
 		ast.Inspect(body, func(n ast.Node) bool {
 			if _, isLit := n.(*ast.FuncLit); isLit {
 				return false // handled when bound or invoked
 			}
-			bind := func(name string, rhs ast.Expr) {
-				if name == "_" || rhs == nil {
+			bind := func(name string, rhs ast.Expr, declType ast.Expr) {
+				if name == "_" {
+					return
+				}
+				if declType != nil {
+					if isExternalTypeExpr(declType, sf) {
+						externalVars[name] = true
+						delete(localVarTypes, name)
+					} else if lt := baseTypeName(declType); lt != "" {
+						localVarTypes[name] = lt
+						delete(externalVars, name)
+					}
+				}
+				if rhs == nil {
 					return
 				}
 				if fl, ok := rhs.(*ast.FuncLit); ok {
-					cGit, cIdx, cOuter := analyzeBlock(fl.Body, sf, flattenParamNames(fl.Type.Params), localGit, combinedOwnParamMap())
-					closures[name] = closureSummary{execsGit: cGit, cmdIdx: cIdx, outerHits: cOuter}
+					cParams, _, _, cExt, cLoc := parseFieldListMeta(fl.Type.Params, sf)
+					cGit, cIdx := analyzeBlock(fl.Body, sf, cParams, cExt, cLoc, localGit, externalVars, localVarTypes, stack)
+					closures[name] = closureSummary{execsGit: cGit, cmdIdx: cIdx}
+					frame.shadowed[name] = true
 					return
+				}
+				if isExternalValueExpr(rhs, sf, externalVars) {
+					externalVars[name] = true
+					delete(localVarTypes, name)
+				} else if lt := inferLocalCompositeType(rhs, sf); lt != "" {
+					localVarTypes[name] = lt
+					delete(externalVars, name)
 				}
 				if isGitBinaryExpr(rhs, sf, localGit, strConsts, gitRetFuncs) {
 					localGit[name] = true
 				}
-				if rid, ok := rhs.(*ast.Ident); ok {
-					if idx, ok := ownParams[rid.Name]; ok {
-						ownAliases[name] = idx
-					} else if idx, ok := ownAliases[rid.Name]; ok {
-						ownAliases[name] = idx
-					} else if idx, ok := outerAliases[rid.Name]; ok {
-						outerAliases[name] = idx
-					}
+				if refFrame, refIdx, ok := extractParamRef(rhs); ok {
+					frame.aliases[name] = paramRef{frame: refFrame, idx: refIdx}
+				} else {
+					frame.shadowed[name] = true
 				}
 			}
 			switch s := n.(type) {
@@ -693,7 +1156,7 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 					} else if len(s.Rhs) == 1 && i == 0 {
 						rhs = s.Rhs[0]
 					}
-					bind(id.Name, rhs)
+					bind(id.Name, rhs, nil)
 				}
 			case *ast.ValueSpec:
 				for i, id := range s.Names {
@@ -703,40 +1166,31 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 					} else if len(s.Values) == 1 && i == 0 {
 						rhs = s.Values[0]
 					}
-					bind(id.Name, rhs)
+					bind(id.Name, rhs, s.Type)
 				}
 			}
 			return true
 		})
 
 		hitGit := false
-		ownHits := map[int]bool{}
-		outerHits := map[int]bool{}
 		checkCmdArg := func(arg ast.Expr) {
 			if isGitBinaryExpr(arg, sf, localGit, strConsts, gitRetFuncs) {
 				hitGit = true
 			}
-			if id, ok := arg.(*ast.Ident); ok {
-				if idx, ok := ownParams[id.Name]; ok {
-					ownHits[idx] = true
-				} else if idx, ok := ownAliases[id.Name]; ok {
-					ownHits[idx] = true
-				} else if idx, ok := outerAliases[id.Name]; ok {
-					outerHits[idx] = true
-				}
+			if refFrame, refIdx, ok := extractParamRef(arg); ok {
+				refFrame.hits[refIdx] = true
 			}
 		}
 
 		ast.Inspect(body, func(n ast.Node) bool {
 			if fl, ok := n.(*ast.FuncLit); ok {
-				// Analyze nested closures (e.g. t.Run("...", func(t *testing.T) { ... }))
-				// directly so git exec inside subtests is attributed to the enclosing func.
-				cGit, _, cOuter := analyzeBlock(fl.Body, sf, flattenParamNames(fl.Type.Params), localGit, combinedOwnParamMap())
+				// Analyze nested closures (e.g. multi-level t.Run) directly so
+				// git exec and parameter flows at any depth credit the owning
+				// scope frame.
+				cParams, _, _, cExt, cLoc := parseFieldListMeta(fl.Type.Params, sf)
+				cGit, _ := analyzeBlock(fl.Body, sf, cParams, cExt, cLoc, localGit, externalVars, localVarTypes, stack)
 				if cGit {
 					hitGit = true
-				}
-				for idx := range cOuter {
-					ownHits[idx] = true
 				}
 				return false
 			}
@@ -750,17 +1204,18 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 			if !ok {
 				return true
 			}
+			if directGitCall(call, sf) {
+				hitGit = true
+			}
 			if cmdArg, ok := directExecCmdArg(call, sf); ok {
 				checkCmdArg(cmdArg)
 			}
 			// Immediately invoked closure: func(bin string) { exec.Command(bin) }("git")
 			if fl, ok := call.Fun.(*ast.FuncLit); ok {
-				cGit, cIdx, cOuter := analyzeBlock(fl.Body, sf, flattenParamNames(fl.Type.Params), localGit, combinedOwnParamMap())
+				cParams, _, _, cExt, cLoc := parseFieldListMeta(fl.Type.Params, sf)
+				cGit, cIdx := analyzeBlock(fl.Body, sf, cParams, cExt, cLoc, localGit, externalVars, localVarTypes, stack)
 				if cGit {
 					hitGit = true
-				}
-				for idx := range cOuter {
-					ownHits[idx] = true
 				}
 				for idx := range cIdx {
 					if idx < len(call.Args) {
@@ -774,9 +1229,6 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 					if cs.execsGit {
 						hitGit = true
 					}
-					for idx := range cs.outerHits {
-						ownHits[idx] = true
-					}
 					for idx := range cs.cmdIdx {
 						if idx < len(call.Args) {
 							checkCmdArg(call.Args[idx])
@@ -785,7 +1237,7 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 				}
 			}
 			// Package-local function / method calls
-			for _, callee := range resolveCallees(call, sf) {
+			for _, callee := range resolveCallees(call, sf, externalVars, localVarTypes) {
 				if execsGit[callee] {
 					hitGit = true
 				}
@@ -798,7 +1250,7 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 			return true
 		})
 
-		return hitGit, ownHits, outerHits
+		return hitGit, frame.hits
 	}
 
 	// Build reverse call graph so fixed-point propagation only revisits
@@ -811,7 +1263,7 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 			if !ok {
 				return true
 			}
-			for _, callee := range resolveCallees(call, gf.file) {
+			for _, callee := range resolveCallees(call, gf.file, gf.externalParams, gf.localParamTypes) {
 				if !seen[callee] {
 					seen[callee] = true
 					callersOf[callee] = append(callersOf[callee], gf)
@@ -832,7 +1284,7 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 		worklist = worklist[1:]
 		delete(inQueue, gf)
 
-		hitGit, hitParams, _ := analyzeBlock(gf.body, gf.file, gf.params, pkgGitNames, nil)
+		hitGit, hitParams := analyzeBlock(gf.body, gf.file, gf.params, gf.externalParams, gf.localParamTypes, pkgGitNames, nil, nil, nil)
 		updated := false
 		if hitGit && !execsGit[gf] {
 			execsGit[gf] = true
@@ -882,11 +1334,15 @@ func pkgTestsExecGit18736(files []string) (bool, error) {
 					}
 				}
 				if call, ok := n.(*ast.CallExpr); ok {
+					if directGitCall(call, sf) {
+						initHit = true
+						return false
+					}
 					if cmdArg, ok := directExecCmdArg(call, sf); ok && isGitBinaryExpr(cmdArg, sf, pkgGitNames, strConsts, gitRetFuncs) {
 						initHit = true
 						return false
 					}
-					for _, callee := range resolveCallees(call, sf) {
+					for _, callee := range resolveCallees(call, sf, nil, nil) {
 						if execsGit[callee] {
 							initHit = true
 							return false
@@ -954,13 +1410,19 @@ func TestMakefileRunsTreeCensusesUncached15255(t *testing.T) {
 // TestGitExecPackages18736 pins the AST-based git-exec census against mutants
 // that escaped the pre-#18736 literal `exec.Command("git"` scan:
 //   - exec.CommandContext(ctx, "git", ...) (review seat K's mutant M-B)
-//   - aliased os/exec imports
-//   - const/var/exec.LookPath indirection
+//   - aliased and raw-string os/exec imports
+//   - const/var/exec.LookPath/filepath.Join/argv[0] indirection
+//   - repo wrappers (testguard.RequireGitCheckout, testguard.ReexecCommand,
+//     diagcmd.*Timeout)
 //   - package-local helper wrappers (in *_test.go and in non-test .go files)
-//   - zero-arg helpers, local closures, nested t.Run closures, and exec.Cmd{Path}
+//   - zero-arg helpers, local closures, multi-level nested t.Run closures,
+//     exec.Cmd{Path}, os.StartProcess, syscall.Exec
 //
 // Plus negative controls proving comments, string literals, non-git commands,
-// and unused non-test exec helpers do not trigger false positives.
+// unused non-test exec helpers, method-name collisions with t.Run/cmd.Run,
+// multi-return helpers whose second value is "git", `"not-" + "git"`, and
+// `//go:build ignore` generators do not trigger false positives or hijack
+// package analysis.
 func TestGitExecPackages18736(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -998,6 +1460,13 @@ func TestA(t *testing.T) { _ = osexec.CommandContext(context.Background(), "git"
 			want: true,
 		},
 		{
+			name: "raw-string os/exec import",
+			files: map[string]string{
+				"pkg/m/a_test.go": "package m\nimport (`os/exec`; \"testing\")\nfunc TestA(t *testing.T) { _ = exec.Command(\"git\", \"status\") }\n",
+			},
+			want: true,
+		},
+		{
 			name: "package const and var indirection",
 			files: map[string]string{
 				"pkg/m/a_test.go": `package m
@@ -1018,6 +1487,47 @@ func TestA(t *testing.T) {
 	bin, _ := exec.LookPath("git")
 	_ = exec.CommandContext(context.Background(), bin, "status")
 }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "helper returning git via LookPath",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("os/exec"; "testing")
+func gitBin() string {
+	p, _ := exec.LookPath("git")
+	return p
+}
+func TestA(t *testing.T) { _ = exec.Command(gitBin(), "status") }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "helper parameter through LookPath",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("os/exec"; "testing")
+func runLookedUp(name string, args ...string) {
+	bin, _ := exec.LookPath(name)
+	_ = exec.Command(bin, args...)
+}
+func TestA(t *testing.T) { runLookedUp("git", "status") }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "helper parameter through argv[0]",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("os/exec"; "testing")
+func runArgv(argv []string) {
+	_ = exec.Command(argv[0], argv[1:]...)
+}
+func TestA(t *testing.T) { runArgv([]string{"git", "ls-files"}) }
 `,
 			},
 			want: true,
@@ -1094,11 +1604,99 @@ func TestA(t *testing.T) { runSub(t, "git") }
 			want: true,
 		},
 		{
+			name: "helper with two-level nested t.Run closures",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("context"; "os/exec"; "testing")
+func runDeep(t *testing.T, bin string) {
+	t.Run("outer", func(t *testing.T) {
+		t.Run("inner", func(t *testing.T) {
+			_ = exec.CommandContext(context.Background(), bin, "ls-files")
+		})
+	})
+}
+func TestA(t *testing.T) { runDeep(t, "git") }
+`,
+			},
+			want: true,
+		},
+		{
 			name: "exec.Cmd composite literal with /usr/bin/git",
 			files: map[string]string{
 				"pkg/m/a_test.go": `package m
 import ("os/exec"; "testing")
 func TestA(t *testing.T) { _ = &exec.Cmd{Path: "/usr/bin/git", Args: []string{"git", "status"}} }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "os.StartProcess",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("os"; "testing")
+func TestA(t *testing.T) { _, _ = os.StartProcess("/usr/bin/git", []string{"git", "status"}, &os.ProcAttr{}) }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "syscall.Exec",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("syscall"; "testing")
+func TestA(t *testing.T) { _ = syscall.Exec("/usr/bin/git", []string{"git", "status"}, nil) }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "cross-package testguard.RequireGitCheckout",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("github.com/psaab/xpf/internal/testguard"; "testing")
+func TestA(t *testing.T) { testguard.RequireGitCheckout(t, ".") }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "cross-package testguard.ReexecCommand",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("github.com/psaab/xpf/internal/testguard"; "testing")
+func TestA(t *testing.T) { _ = testguard.ReexecCommand(t, "git", "status") }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "cross-package diagcmd.RunTimeout",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("context"; "github.com/psaab/xpf/pkg/diagcmd"; "testing")
+func TestA(t *testing.T) { _ = diagcmd.RunTimeout(context.Background(), "git", "status") }
+`,
+			},
+			want: true,
+		},
+		{
+			name: "go:build ignore generator does not hijack nonTestPkgName for external test",
+			files: map[string]string{
+				"pkg/m/aaa_gen.go": `//go:build ignore
+
+package main
+func main() {}
+`,
+				"pkg/m/real.go": `package m
+import ("context"; "os/exec")
+func RunCmd(ctx context.Context, name string, args ...string) {
+	_ = exec.CommandContext(ctx, name, args...)
+}
+`,
+				"pkg/m/a_test.go": `package m_test
+import ("context"; "github.com/psaab/xpf/pkg/m"; "testing")
+func TestA(t *testing.T) { m.RunCmd(context.Background(), "git", "status") }
 `,
 			},
 			want: true,
@@ -1146,6 +1744,84 @@ func TestA(t *testing.T) { runCmd(context.Background(), "bash", "-c", "true") }
 				"pkg/m/a_test.go": `package m
 import ("os/exec"; "testing")
 func TestA(t *testing.T) { _ = exec.Command("git-credential-store", "get") }
+`,
+			},
+			want: false,
+		},
+		{
+			name: "negative: t.Run(\"git\", ...) does not collide with local runner.Run method",
+			files: map[string]string{
+				"pkg/m/runner.go": `package m
+import "os/exec"
+type runner struct{}
+func (r *runner) Run(name string, args ...string) { _ = exec.Command(name, args...) }
+`,
+				"pkg/m/a_test.go": `package m
+import "testing"
+func TestA(t *testing.T) {
+	t.Run("git", func(t *testing.T) {})
+}
+`,
+			},
+			want: false,
+		},
+		{
+			name: "negative: cmd.Run() does not collide with unused gitClient.Run method",
+			files: map[string]string{
+				"pkg/m/gitclient.go": `package m
+import "os/exec"
+type gitClient struct{}
+func (g *gitClient) Run() { _ = exec.Command("git", "status") }
+`,
+				"pkg/m/a_test.go": `package m
+import ("os/exec"; "testing")
+func TestA(t *testing.T) {
+	cmd := exec.Command("bash", "-c", "true")
+	_ = cmd.Run()
+}
+`,
+			},
+			want: false,
+		},
+		{
+			name: "negative: multi-return helper with git only in second result",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("os/exec"; "testing")
+func toolAndTag() (string, string) { return "bash", "git" }
+func TestA(t *testing.T) {
+	bin, _ := toolAndTag()
+	_ = exec.Command(bin, "-c", "true")
+}
+`,
+			},
+			want: false,
+		},
+		{
+			name: "negative: non-path string concatenation ending in git",
+			files: map[string]string{
+				"pkg/m/a_test.go": `package m
+import ("os/exec"; "testing")
+func TestA(t *testing.T) {
+	prefix := "not-"
+	_ = exec.Command(prefix + "git", "status")
+}
+`,
+			},
+			want: false,
+		},
+		{
+			name: "negative: go:build ignore file with git exec is ignored",
+			files: map[string]string{
+				"pkg/m/gen_test.go": `//go:build ignore
+
+package m
+import ("os/exec"; "testing")
+func TestGen(t *testing.T) { _ = exec.Command("git", "status") }
+`,
+				"pkg/m/a_test.go": `package m
+import "testing"
+func TestA(t *testing.T) {}
 `,
 			},
 			want: false,
