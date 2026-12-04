@@ -709,8 +709,7 @@ pub(crate) struct ProcessStatus {
     pub ipsec_inner_noroute_total: u64,
     /// D11 queue/slab/verdict/orphan accounting: ingress-enqueue refusals
     /// (contended/closed/full/per-flow cap), verdict-post refusals, slab
-    /// exhaustion, worker-set retirements, post-mortem slot reclaims, and
-    /// provisional-journal reaps.
+    /// exhaustion, worker-set retirements, and post-mortem slot reclaims.
     #[serde(rename = "ipsec_inner_worker_queue_full_total", default)]
     pub ipsec_inner_worker_queue_full_total: u64,
     /// #15151: lock contention counted apart from genuine full.
@@ -729,6 +728,9 @@ pub(crate) struct ProcessStatus {
     pub ipsec_inner_worker_retired_total: u64,
     #[serde(rename = "ipsec_inner_worker_orphan_reaped_total", default)]
     pub ipsec_inner_worker_orphan_reaped_total: u64,
+    /// Retired (#17298): unwired D11 provisional journal deleted (S9.5 uses
+    /// `ReinjectCore` completion entries in `slowpath_reinject_9506.rs`); kept
+    /// as a defaulted wire-compat field (always 0) for rolling upgrades.
     #[serde(rename = "ipsec_inner_orphan_provisional_total", default)]
     pub ipsec_inner_orphan_provisional_total: u64,
     /// #9506 S9.5: leased adjudicated-TUN writes armed for worker-adjudicated

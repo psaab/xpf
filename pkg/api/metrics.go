@@ -784,7 +784,6 @@ type xpfCollector struct {
 	userspaceIpsecInnerSlabExhausted      *prometheus.Desc
 	userspaceIpsecInnerWorkerRetired      *prometheus.Desc
 	userspaceIpsecInnerWorkerOrphanReaped *prometheus.Desc
-	userspaceIpsecInnerOrphanProvisional  *prometheus.Desc
 	userspaceIpsecInnerPermitForwardArmed *prometheus.Desc
 	userspaceSyncedImportZoneUnresolved   *prometheus.Desc
 	userspaceSyncedImportUnpublished      *prometheus.Desc

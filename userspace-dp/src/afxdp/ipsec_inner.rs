@@ -13,10 +13,9 @@
 use super::logical_ingress::{build_logical_ingress_packet, LogicalIngressParams};
 use super::ipsec_inner_queue::{
     reason, IpsecInnerDescriptor, IpsecInnerSlabPool, IpsecInnerVerdict, IpsecInnerVerdictQueue,
-    IPSEC_INNER_ORPHAN_PROVISIONAL_TOTAL, IPSEC_INNER_SLAB_EXHAUSTED_TOTAL,
-    IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL, IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL,
-    IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL, IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL,
-    IPSEC_INNER_WORKER_RETIRED_TOTAL,
+    IPSEC_INNER_SLAB_EXHAUSTED_TOTAL, IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL,
+    IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL, IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL,
+    IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL, IPSEC_INNER_WORKER_RETIRED_TOTAL,
 };
 use super::{
     ForwardingDisposition, ForwardingState, IpsecTunnelRows, PMechInventory, RouteIdentity,
@@ -79,7 +78,6 @@ pub(crate) struct IpsecInnerCounterSnapshot {
     pub ipsec_inner_slab_exhausted_total: u64,
     pub ipsec_inner_worker_retired_total: u64,
     pub ipsec_inner_worker_orphan_reaped_total: u64,
-    pub ipsec_inner_orphan_provisional_total: u64,
     pub ipsec_inner_permit_forward_armed_total: u64,
 }
 
@@ -104,8 +102,6 @@ pub(crate) fn ipsec_inner_counters_snapshot() -> IpsecInnerCounterSnapshot {
         ipsec_inner_slab_exhausted_total: IPSEC_INNER_SLAB_EXHAUSTED_TOTAL.load(Ordering::Relaxed),
         ipsec_inner_worker_retired_total: IPSEC_INNER_WORKER_RETIRED_TOTAL.load(Ordering::Relaxed),
         ipsec_inner_worker_orphan_reaped_total: IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL
-            .load(Ordering::Relaxed),
-        ipsec_inner_orphan_provisional_total: IPSEC_INNER_ORPHAN_PROVISIONAL_TOTAL
             .load(Ordering::Relaxed),
         ipsec_inner_permit_forward_armed_total: ipsec_inner_permit_forward_armed_total
             .load(Ordering::Relaxed),

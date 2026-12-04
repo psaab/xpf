@@ -1633,10 +1633,6 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 			"xpf_userspace_ipsec_inner_worker_orphan_reaped_total", "IPsec inner orphan worker reaped",
 			nil, nil,
 		),
-		userspaceIpsecInnerOrphanProvisional: prometheus.NewDesc(
-			"xpf_userspace_ipsec_inner_orphan_provisional_total", "IPsec inner orphan provisional",
-			nil, nil,
-		),
 		userspaceIpsecInnerPermitForwardArmed: prometheus.NewDesc(
 			"xpf_userspace_ipsec_inner_permit_forward_armed_total", "IPsec inner permit forwards armed",
 			nil, nil,
@@ -1862,7 +1858,6 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 		IpsecInnerSlabExhaustedTotal:      109,
 		IpsecInnerWorkerRetiredTotal:      110,
 		IpsecInnerWorkerOrphanReapedTotal: 111,
-		IpsecInnerOrphanProvisionalTotal:  112,
 		IpsecInnerPermitForwardArmedTotal: 113,
 		// #2317: WG-decap RFC 6040 §4.2 illegal-combo drop counter
 		// emitted unconditionally.
@@ -2063,12 +2058,13 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 	// no-route counter and #17123 adds reinject-handler panics (+2), for 116.
 	// #18529 adds four relay counters: 120 total.
 	// #17295 retires dead ipsec_inner_verdict_queue_contended_total (-1): 119 total.
+	// #17298 retires dead ipsec_inner_orphan_provisional_total (-1): 118 total.
 	// RE-ANCHORED, not relaxed: this count is a deliberate gate — it catches a
 	// series that is emitted but never asserted, which is how a collector grows
 	// an unverified metric. All new series ARE asserted below, so the original
 	// claim still holds and the number moves with the population.
-	if len(got) != 119 {
-		t.Fatalf("emitUserspaceDynamicBufferMetrics: want 119 metrics, got %d", len(got))
+	if len(got) != 118 {
+		t.Fatalf("emitUserspaceDynamicBufferMetrics: want 118 metrics, got %d", len(got))
 	}
 
 	// #8447: DISTINCT values, so a collector that emitted one of the quartet
@@ -2224,7 +2220,6 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 	assertCounterClose(t, got, c.userspaceIpsecInnerSlabExhausted, nil, 109)
 	assertCounterClose(t, got, c.userspaceIpsecInnerWorkerRetired, nil, 110)
 	assertCounterClose(t, got, c.userspaceIpsecInnerWorkerOrphanReaped, nil, 111)
-	assertCounterClose(t, got, c.userspaceIpsecInnerOrphanProvisional, nil, 112)
 	assertCounterClose(t, got, c.userspaceIpsecInnerPermitForwardArmed, nil, 113)
 	// #2317: WG-decap RFC 6040 §4.2 illegal-combo drop counter emitted
 	// unconditionally.

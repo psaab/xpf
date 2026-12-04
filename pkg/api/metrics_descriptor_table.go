@@ -668,7 +668,6 @@ var collectorDescUserspaceDrops = []int{
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerSlabExhausted"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerWorkerRetired"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerWorkerOrphanReaped"),
-	xpfCollectorDescFieldIndex("userspaceIpsecInnerOrphanProvisional"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerPermitForwardArmed"),
 }
 

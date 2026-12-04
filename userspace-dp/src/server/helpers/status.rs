@@ -305,8 +305,9 @@ pub(crate) fn project_status(state: &mut ServerState) {
     state.status.ipsec_inner_worker_retired_total = ipsec_inner.ipsec_inner_worker_retired_total;
     state.status.ipsec_inner_worker_orphan_reaped_total =
         ipsec_inner.ipsec_inner_worker_orphan_reaped_total;
-    state.status.ipsec_inner_orphan_provisional_total =
-        ipsec_inner.ipsec_inner_orphan_provisional_total;
+    // Retired (#17298): provisional journal deleted; field kept on wire for
+    // skew compatibility and always reports 0.
+    state.status.ipsec_inner_orphan_provisional_total = 0;
     state.status.ipsec_inner_permit_forward_armed_total =
         ipsec_inner.ipsec_inner_permit_forward_armed_total;
     // #9720: the per-command split of the drops aggregate for the three

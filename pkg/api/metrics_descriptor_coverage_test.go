@@ -695,7 +695,6 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		"xpf_userspace_ipsec_inner_slab_exhausted_total",
 		"xpf_userspace_ipsec_inner_worker_retired_total",
 		"xpf_userspace_ipsec_inner_worker_orphan_reaped_total",
-		"xpf_userspace_ipsec_inner_orphan_provisional_total",
 		// #1771 §2.6 resolver backoff + §2.5 ENOBUFS/re-dump + key gauges
 		"xpf_userspace_neighbor_resolver_get_backoff_attempts_total",
 		"xpf_userspace_neighbor_netlink_enobufs_total",

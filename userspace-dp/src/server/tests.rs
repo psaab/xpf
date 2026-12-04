@@ -11373,8 +11373,6 @@ fn refresh_status_projects_ipsec_inner_counters() {
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_WORKER_RETIRED_TOTAL.store(31, Ordering::Relaxed);
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL
         .store(37, Ordering::Relaxed);
-    crate::afxdp::ipsec_inner_queue::IPSEC_INNER_ORPHAN_PROVISIONAL_TOTAL
-        .store(41, Ordering::Relaxed);
 
     project_status(&mut guard);
     // Restore process-global counters before assertions so a failed assertion
@@ -11407,10 +11405,6 @@ fn refresh_status_projects_ipsec_inner_counters() {
         .store(before.ipsec_inner_worker_retired_total, Ordering::Relaxed);
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.store(
         before.ipsec_inner_worker_orphan_reaped_total,
-        Ordering::Relaxed,
-    );
-    crate::afxdp::ipsec_inner_queue::IPSEC_INNER_ORPHAN_PROVISIONAL_TOTAL.store(
-        before.ipsec_inner_orphan_provisional_total,
         Ordering::Relaxed,
     );
 
@@ -11467,8 +11461,8 @@ fn refresh_status_projects_ipsec_inner_counters() {
         "the orphan-reaped counter must reach its own status field"
     );
     assert_eq!(
-        guard.status.ipsec_inner_orphan_provisional_total, 41,
-        "the provisional-orphan counter must reach its own status field"
+        guard.status.ipsec_inner_orphan_provisional_total, 0,
+        "retired orphan-provisional wire-compat field stays 0 (#17298)"
     );
 }
 

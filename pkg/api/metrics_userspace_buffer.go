@@ -402,9 +402,6 @@ func (c *xpfCollector) emitUserspaceDynamicBufferMetrics(ch chan<- prometheus.Me
 	c.emitConstMetric(ch, c.userspaceIpsecInnerWorkerOrphanReaped,
 		prometheus.CounterValue,
 		float64(status.IpsecInnerWorkerOrphanReapedTotal))
-	c.emitConstMetric(ch, c.userspaceIpsecInnerOrphanProvisional,
-		prometheus.CounterValue,
-		float64(status.IpsecInnerOrphanProvisionalTotal))
 	c.emitConstMetric(ch, c.userspaceIpsecInnerPermitForwardArmed,
 		prometheus.CounterValue,
 		float64(status.IpsecInnerPermitForwardArmedTotal))

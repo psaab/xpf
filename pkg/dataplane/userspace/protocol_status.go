@@ -966,13 +966,12 @@ type ProcessStatus struct {
 	// #10695 (#9506 counter slice): D11 queue/slab/verdict/orphan
 	// accounting — ingress-enqueue refusals (contended/closed/full/per-flow
 	// cap), verdict-post refusals, slab exhaustion, worker-set retirements,
-	// post-mortem slot reclaims, and provisional-journal reaps. Surfaced as
+	// and post-mortem slot reclaims. Surfaced as
 	// xpf_userspace_ipsec_inner_worker_queue_full_total,
 	// xpf_userspace_ipsec_inner_verdict_queue_full_total,
 	// xpf_userspace_ipsec_inner_slab_exhausted_total,
-	// xpf_userspace_ipsec_inner_worker_retired_total,
-	// xpf_userspace_ipsec_inner_worker_orphan_reaped_total, and
-	// xpf_userspace_ipsec_inner_orphan_provisional_total. Omitempty for
+	// xpf_userspace_ipsec_inner_worker_retired_total, and
+	// xpf_userspace_ipsec_inner_worker_orphan_reaped_total. Omitempty for
 	// wire compat with older helpers (defaults to 0).
 	IpsecInnerWorkerQueueFullTotal  uint64 `json:"ipsec_inner_worker_queue_full_total,omitempty"`
 	IpsecInnerVerdictQueueFullTotal uint64 `json:"ipsec_inner_verdict_queue_full_total,omitempty"`
@@ -983,7 +982,10 @@ type ProcessStatus struct {
 	IpsecInnerSlabExhaustedTotal         uint64 `json:"ipsec_inner_slab_exhausted_total,omitempty"`
 	IpsecInnerWorkerRetiredTotal         uint64 `json:"ipsec_inner_worker_retired_total,omitempty"`
 	IpsecInnerWorkerOrphanReapedTotal    uint64 `json:"ipsec_inner_worker_orphan_reaped_total,omitempty"`
-	IpsecInnerOrphanProvisionalTotal     uint64 `json:"ipsec_inner_orphan_provisional_total,omitempty"`
+	// Retired (#17298): unwired D11 provisional journal deleted; kept on the
+	// JSON status wire for rolling-upgrade skew compatibility (always 0, no
+	// longer exported as a Prometheus series).
+	IpsecInnerOrphanProvisionalTotal uint64 `json:"ipsec_inner_orphan_provisional_total,omitempty"`
 	// #9506 S9.5 permit join: leased adjudicated-TUN writes armed for
 	// worker-adjudicated WouldPermit frames (the Rust half of the
 	// permit-forward evidence; the Go half is the capture pipeline's
