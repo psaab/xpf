@@ -37,7 +37,7 @@ var ErrNFTablesUnavailable = errors.New("nf_tables subsystem unavailable")
 //     is NOT a definitive "subsystem absent" verdict (the caller should not
 //     latch the CF reason on it).
 func ProbeNFTablesAvailable() error {
-	c, err := nftables.New()
+	c, err := newBoundedNetlinkConn()
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}

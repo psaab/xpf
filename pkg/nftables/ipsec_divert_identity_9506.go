@@ -282,11 +282,11 @@ func (in *netlinkInstaller) readIpsecDivertIdentities9506(tableName string) ([]I
 	var identities []IpsecDivertIdentity
 	tables := 0
 	for _, family := range []gnft.TableFamily{gnft.TableFamilyINet, gnft.TableFamilyBridge} {
-		exists, err := tableExistsInFamily(c, family, tableName)
+		existing, err := findTable(c, family, tableName)
 		if err != nil {
 			return nil, tables, err
 		}
-		if !exists {
+		if existing == nil {
 			continue
 		}
 		tables++

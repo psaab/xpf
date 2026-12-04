@@ -1,13 +1,11 @@
 package nftables
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/google/nftables"
-	"golang.org/x/sys/unix"
 )
 
 // host_inbound_junos_host_counters.go owns the named nft counters attached to
@@ -86,40 +84,16 @@ type HostInboundJunosHostDenyCount struct {
 // reset to zero whenever the daemon rebuilds the table, handled by Prometheus
 // rate() reset detection.
 func ReadHostInboundJunosHostDenyCounters() ([]HostInboundJunosHostDenyCount, error) {
-	c, err := nftables.New()
-	if err != nil {
-		return nil, fmt.Errorf("nftables conn: %w", err)
-	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("nftables list tables: %w", err)
-	}
-	var table *nftables.Table
-	for _, t := range tables {
-		if t != nil && t.Name == HostInboundTableName {
-			table = t
-			break
-		}
-	}
-	if table == nil {
-		return nil, nil
-	}
-	objs, err := c.GetObjects(table)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("nftables list objects %s: %w", HostInboundTableName, err)
+	return readHostInboundJunosHostDenyCountersWith(newBoundedNetlinkConn)
+}
+
+func readHostInboundJunosHostDenyCountersWith(newConn func() (*nftables.Conn, error)) ([]HostInboundJunosHostDenyCount, error) {
+	counters, present, err := readNamedCountersWith(newConn, nftables.TableFamilyINet, HostInboundTableName)
+	if err != nil || !present {
+		return nil, err
 	}
 	var out []HostInboundJunosHostDenyCount
-	for _, o := range objs {
-		co, ok := o.(*nftables.CounterObj)
-		if !ok {
-			continue
-		}
+	for _, co := range counters {
 		scope, family, ok := ParseHostInboundJunosHostDenyCounterName(co.Name)
 		if !ok {
 			continue

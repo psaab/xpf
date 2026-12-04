@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -63,24 +67,160 @@ func netlinkSocketBuffers(conn *netlink.Conn) (readBuffer, writeBuffer int, err 
 	return readBuffer, writeBuffer, nil
 }
 
+// isUncertainAckError reports whether a netlink Flush error leaves commit
+// outcome uncertain: the kernel may have committed the atomic batch even
+// though its ACK could not be read cleanly (#12128). Definite kernel
+// rejections (NLMSG_ERROR errnos such as EINVAL/EPERM/EOPNOTSUPP), send-side
+// errors, and ErrGenerationChanged return false so callers do not run a
+// readback or mask a real rejection when a prior table happens to match.
+func isUncertainAckError(err error) bool {
+	if err == nil ||
+		errors.Is(err, ErrGenerationChanged) ||
+		errors.Is(err, unix.EPERM) ||
+		errors.Is(err, unix.EACCES) {
+		return false
+	}
+	var opErr *netlink.OpError
+	if errors.As(err, &opErr) && (opErr.Op == "send" || opErr.Op == "send-messages") {
+		return false
+	}
+	if errors.Is(err, unix.ENOBUFS) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, unix.ETIMEDOUT) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	// A socket-level receive syscall error (e.g. recvmsg returning an errno)
+	// arrives wrapped in *os.SyscallError inside *netlink.OpError{Op:"receive"},
+	// whereas a kernel NLMSG_ERROR rejection places a raw unix.Errno there.
+	if opErr != nil && opErr.Op == "receive" {
+		var sysErr *os.SyscallError
+		if errors.As(opErr.Err, &sysErr) {
+			return true
+		}
+	}
+	return false
+}
+
+// commit flushes c as a single atomic nf_tables transaction. On Flush success
+// it returns nil with zero extra netlink round-trips. On an uncertain-ACK
+// Flush error (e.g. ENOBUFS, #12128), when verify is non-nil, it reads back
+// kernel state via verify and reports success only when kernel state matches
+// the intended transaction; otherwise it preserves the Flush error (joining
+// any readback error). Non-uncertain Flush errors return immediately without
+// invoking verify.
+func (in *netlinkInstaller) commit(c *nftables.Conn, verify func() (bool, error)) error {
+	err := c.Flush()
+	if err == nil {
+		return nil
+	}
+	if verify == nil || !isUncertainAckError(err) {
+		return err
+	}
+	installed, readbackErr := verify()
+	if readbackErr != nil {
+		return errors.Join(err, fmt.Errorf("nftables readback: %w", readbackErr))
+	}
+	if installed {
+		// #18746: recovery used to be silent, so a lost ACK left no trace.
+		// It is rare (a large replace with an overflowed ACK socket), and
+		// it fires once per affected install.
+		slog.Info("nftables flush ACK lost; kernel readback matches the plan", "flush_err", err)
+		return nil
+	}
+	return err
+}
+
+// findTable looks up a single nftables table by family and name. ENOENT means
+// no tables exist in that family yet and returns (nil, nil). For
+// TableFamilyBridge, EOPNOTSUPP and EAFNOSUPPORT also read as absent so kernels
+// without bridge netfilter treat bridge lookups and removals as a clean no-op
+// (#7191).
+func findTable(c *nftables.Conn, family nftables.TableFamily, name string) (*nftables.Table, error) {
+	tables, err := c.ListTablesOfFamily(family)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) ||
+			(family == nftables.TableFamilyBridge && (errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EAFNOSUPPORT))) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("nftables list tables: %w", err)
+	}
+	for _, t := range tables {
+		if t != nil && t.Name == name {
+			return t, nil
+		}
+	}
+	return nil, nil
+}
+
+// readNamedCounters opens a bounded netlink connection, finds tableName in
+// family, and reads its named counter objects. present=false means the table
+// is absent (including ENOENT between lookup and GetObjects).
+func readNamedCounters(family nftables.TableFamily, tableName string) ([]*nftables.CounterObj, bool, error) {
+	return readNamedCountersWith(newBoundedNetlinkConn, family, tableName)
+}
+
+func readNamedCountersWith(newConn func() (*nftables.Conn, error), family nftables.TableFamily, tableName string) ([]*nftables.CounterObj, bool, error) {
+	c, err := newConn()
+	if err != nil {
+		return nil, false, fmt.Errorf("nftables conn: %w", err)
+	}
+	table, err := findTable(c, family, tableName)
+	if err != nil || table == nil {
+		return nil, false, err
+	}
+	return readNamedCountersForTable(c, table)
+}
+
+// readNamedCountersForTable reads the named CounterObj entries from an already
+// resolved table on c. present=false means the table vanished (ENOENT) before
+// the object dump ran.
+func readNamedCountersForTable(c *nftables.Conn, table *nftables.Table) ([]*nftables.CounterObj, bool, error) {
+	objs, err := c.GetObjects(table)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("nftables list objects %s: %w", table.Name, err)
+	}
+	var out []*nftables.CounterObj
+	for _, o := range objs {
+		if co, ok := o.(*nftables.CounterObj); ok {
+			out = append(out, co)
+		}
+	}
+	return out, true, nil
+}
+
 func (in *netlinkInstaller) tableMatchesPlan(name string, plan *nlPlan) (bool, error) {
+	return in.tableMatchesPlanInFamily(nftables.TableFamilyINet, name, plan)
+}
+
+func (in *netlinkInstaller) tablesMatchPlans(name string, plans []*nlPlan) (bool, error) {
+	for _, plan := range plans {
+		if plan == nil || plan.table == nil {
+			return false, errors.New("incomplete planned table")
+		}
+		matched, err := in.tableMatchesPlanInFamily(plan.table.Family, name, plan)
+		if err != nil || !matched {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (in *netlinkInstaller) tableMatchesPlanInFamily(family nftables.TableFamily, name string, plan *nlPlan) (bool, error) {
 	c, err := in.newConn()
 	if err != nil {
 		return false, fmt.Errorf("nftables readback conn: %w", err)
 	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if errors.Is(err, unix.ENOENT) {
-		return false, nil
-	}
+	table, err := findTable(c, family, name)
 	if err != nil {
-		return false, fmt.Errorf("list inet tables: %w", err)
-	}
-	var table *nftables.Table
-	for _, candidate := range tables {
-		if candidate != nil && candidate.Name == name {
-			table = candidate
-			break
-		}
+		return false, fmt.Errorf("list %s tables: %w", familyName(family), err)
 	}
 	if table == nil {
 		return false, nil
@@ -99,9 +239,9 @@ func (in *netlinkInstaller) tableMatchesPlan(name string, plan *nlPlan) (bool, e
 		}
 		plannedChains[chain.Name] = chain
 	}
-	chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet)
+	chains, err := c.ListChainsOfTableFamily(family)
 	if err != nil {
-		return false, fmt.Errorf("list inet chains: %w", err)
+		return false, fmt.Errorf("list %s chains: %w", familyName(family), err)
 	}
 	installedChains := make(map[string]*nftables.Chain)
 	for _, chain := range chains {
@@ -132,9 +272,11 @@ func (in *netlinkInstaller) tableMatchesPlan(name string, plan *nlPlan) (bool, e
 			return false, fmt.Errorf("read chain %s rules: %w", chainName, err)
 		}
 		wantRules := make([][]expr.Any, 0)
+		wantRuleIndices := make([]int, 0)
 		for i, plannedChain := range plan.ruleChains {
 			if plannedChain == chainName {
 				wantRules = append(wantRules, plan.rules[i])
+				wantRuleIndices = append(wantRuleIndices, i)
 			}
 		}
 		if len(rules) != len(wantRules) {
@@ -153,12 +295,15 @@ func (in *netlinkInstaller) tableMatchesPlan(name string, plan *nlPlan) (bool, e
 			if !ok {
 				return false, fmt.Errorf("installed chain %s rule %d (handle %d) absent from the expression dump", chainName, i, rule.Handle)
 			}
-			matches, err := ruleMatchesPlan(byte(nftables.TableFamilyINet), wantRules[i], rule.Exprs, kernelNames, setNames)
+			matches, err := ruleMatchesPlan(byte(family), wantRules[i], rule.Exprs, kernelNames, setNames)
 			if err != nil {
 				return false, fmt.Errorf("compare chain %s rule %d: %w", chainName, i, err)
 			}
 			if !matches {
 				return false, fmt.Errorf("installed chain %s rule %d differs from plan", chainName, i)
+			}
+			if !bytes.Equal(plan.ruleUserData[wantRuleIndices[i]], rule.UserData) {
+				return false, fmt.Errorf("installed chain %s rule %d userdata differs from plan", chainName, i)
 			}
 		}
 	}

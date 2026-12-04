@@ -1,12 +1,9 @@
 package nftables
 
 import (
-	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/google/nftables"
-	"golang.org/x/sys/unix"
 )
 
 // hostInboundAcceptCounterPrefix tags every named counter object attached to a
@@ -104,41 +101,16 @@ type HostInboundAcceptCount struct {
 // recreate the table); this matches the table lifecycle and is handled by
 // Prometheus rate() reset detection, exactly like ReadHostInboundDenyCounters.
 func ReadHostInboundAcceptCounters() ([]HostInboundAcceptCount, error) {
-	c, err := nftables.New()
-	if err != nil {
-		return nil, fmt.Errorf("nftables conn: %w", err)
-	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("nftables list tables: %w", err)
-	}
-	var table *nftables.Table
-	for _, t := range tables {
-		if t != nil && t.Name == HostInboundTableName {
-			table = t
-			break
-		}
-	}
-	if table == nil {
-		// No host-inbound enforcement installed -> no accepts counted.
-		return nil, nil
-	}
-	objs, err := c.GetObjects(table)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("nftables list objects %s: %w", HostInboundTableName, err)
+	return readHostInboundAcceptCountersWith(newBoundedNetlinkConn)
+}
+
+func readHostInboundAcceptCountersWith(newConn func() (*nftables.Conn, error)) ([]HostInboundAcceptCount, error) {
+	counters, present, err := readNamedCountersWith(newConn, nftables.TableFamilyINet, HostInboundTableName)
+	if err != nil || !present {
+		return nil, err
 	}
 	var out []HostInboundAcceptCount
-	for _, o := range objs {
-		co, ok := o.(*nftables.CounterObj)
-		if !ok {
-			continue
-		}
+	for _, co := range counters {
 		typ, ok := ParseHostInboundAcceptCounterName(co.Name)
 		if !ok {
 			continue

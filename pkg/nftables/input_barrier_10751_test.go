@@ -237,11 +237,11 @@ func TestEarlyInputBarrierNetlinkLifecycle10751(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open netlink after remove: %v", err)
 	}
-	exists, err := tableExists(c, EarlyInputBarrierTableName)
+	tbl, err := findTable(c, gnft.TableFamilyINet, EarlyInputBarrierTableName)
 	if err != nil {
 		t.Fatalf("check removed table: %v", err)
 	}
-	if exists {
+	if tbl != nil {
 		t.Fatal("early input barrier table remains after idempotent removal")
 	}
 }

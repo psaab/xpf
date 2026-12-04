@@ -147,12 +147,12 @@ func (in *netlinkInstaller) installEarlyInputBarrier(lifelines []string) error {
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}
-	exists, err := tableExists(c, EarlyInputBarrierTableName)
+	existing, err := findTable(c, nftables.TableFamilyINet, EarlyInputBarrierTableName)
 	if err != nil {
 		return err
 	}
 	tbl := &nftables.Table{Family: nftables.TableFamilyINet, Name: EarlyInputBarrierTableName}
-	if exists {
+	if existing != nil {
 		c.DelTable(tbl)
 	}
 	tbl = c.AddTable(tbl)
@@ -162,7 +162,7 @@ func (in *netlinkInstaller) installEarlyInputBarrier(lifelines []string) error {
 	if p.err != nil {
 		return p.err
 	}
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, nil); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", EarlyInputBarrierTableName, err)
 	}
 	return nil
@@ -183,7 +183,8 @@ func (in *netlinkInstaller) EarlyInputBarrierPresent() (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("nftables conn: %w", err)
 	}
-	return tableExists(c, EarlyInputBarrierTableName)
+	tbl, err := findTable(c, nftables.TableFamilyINet, EarlyInputBarrierTableName)
+	return tbl != nil, err
 }
 
 // earlyInputBarrierChain builds the barrier base chain: filter/input at the

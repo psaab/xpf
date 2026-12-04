@@ -3,7 +3,6 @@
 package nftables
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -44,20 +43,24 @@ type rstSuppressionPlan struct {
 // for HA failover: during the microseconds of RG demotion, the kernel may
 // generate RSTs for connections it doesn't own (#450).
 func InstallRSTSuppression(v4Addrs []netip.Addr, v6Addrs []netip.Addr) error {
-	c, err := nftables.New()
+	return (&netlinkInstaller{newConn: newBoundedNetlinkConn}).installRSTSuppression(v4Addrs, v6Addrs)
+}
+
+func (in *netlinkInstaller) installRSTSuppression(v4Addrs []netip.Addr, v6Addrs []netip.Addr) error {
+	c, err := in.newConn()
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}
-	tableExists, err := rstTableExists(c)
+	existing, err := findTable(c, nftables.TableFamilyINet, rstTableName)
 	if err != nil {
 		return err
 	}
-	plan := buildRSTSuppressionPlan(tableExists, v4Addrs, v6Addrs)
+	plan := buildRSTSuppressionPlan(existing != nil, v4Addrs, v6Addrs)
 	if !queueRSTSuppression(c, plan) {
 		return nil
 	}
 
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, nil); err != nil {
 		return fmt.Errorf("nftables flush: %w", err)
 	}
 
@@ -67,7 +70,7 @@ func InstallRSTSuppression(v4Addrs []netip.Addr, v6Addrs []netip.Addr) error {
 }
 
 // RemoveRSTSuppression was removed in #7171: it had zero production callers
-// and swallowed the outcome of its own teardown (`_ = c.Flush()`), so had a
+// and swallowed the outcome of its own teardown flush, so had a
 // caller ever appeared it would have reported success for a table that was
 // still installed. removeRSTTable below is the live teardown, used by the
 // install path's rebuild. A future explicit teardown entry point should return
@@ -78,22 +81,6 @@ func removeRSTTable(c *nftables.Conn) {
 		Family: nftables.TableFamilyINet,
 		Name:   rstTableName,
 	})
-}
-
-func rstTableExists(c *nftables.Conn) (bool, error) {
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("nftables list tables: %w", err)
-	}
-	for _, table := range tables {
-		if table != nil && table.Name == rstTableName {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func buildRSTSuppressionPlan(tableExists bool, v4Addrs []netip.Addr, v6Addrs []netip.Addr) rstSuppressionPlan {

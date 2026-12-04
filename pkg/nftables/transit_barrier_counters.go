@@ -25,26 +25,17 @@ type TransitFenceCounter struct {
 // witness; it is never an authoritative zero. A netlink failure is returned so
 // the caller can latch the witness unavailable rather than publishing 0.
 func ReadTransitFenceCounter() (TransitFenceCounter, bool, error) {
-	conn, err := gnft.New()
+	return readTransitFenceCounterWith(newBoundedNetlinkConn)
+}
+
+func readTransitFenceCounterWith(newConn func() (*gnft.Conn, error)) (TransitFenceCounter, bool, error) {
+	conn, err := newConn()
 	if err != nil {
 		return TransitFenceCounter{}, false, fmt.Errorf("nftables conn: %w", err)
 	}
-	tables, err := conn.ListTablesOfFamily(gnft.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return TransitFenceCounter{}, false, nil
-		}
-		return TransitFenceCounter{}, false, fmt.Errorf("nftables list tables: %w", err)
-	}
-	var table *gnft.Table
-	for _, candidate := range tables {
-		if candidate != nil && candidate.Name == TransitBarrierTableName {
-			table = candidate
-			break
-		}
-	}
-	if table == nil {
-		return TransitFenceCounter{}, false, nil
+	table, err := findTable(conn, gnft.TableFamilyINet, TransitBarrierTableName)
+	if err != nil || table == nil {
+		return TransitFenceCounter{}, false, err
 	}
 	chain, err := conn.ListChain(table, "forward")
 	if err != nil {
@@ -60,14 +51,11 @@ func ReadTransitFenceCounter() (TransitFenceCounter, bool, error) {
 		}
 		return TransitFenceCounter{}, false, fmt.Errorf("nftables list rules %s: %w", TransitBarrierTableName, err)
 	}
-	objects, err := conn.GetObjects(table)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return TransitFenceCounter{}, false, nil
-		}
-		return TransitFenceCounter{}, false, fmt.Errorf("nftables list objects %s: %w", TransitBarrierTableName, err)
+	counters, present, err := readNamedCountersForTable(conn, table)
+	if err != nil || !present {
+		return TransitFenceCounter{}, false, err
 	}
-	counter, ok := classifyTransitFenceCounterObjects(objects)
+	counter, ok := classifyTransitFenceCounters(counters)
 	if !ok || !transitFenceRulesContainWitnessCounter(rules) {
 		return TransitFenceCounter{}, false, nil
 	}
@@ -88,9 +76,18 @@ func transitFenceRulesContainWitnessCounter(rules []*gnft.Rule) bool {
 // classifyTransitFenceCounterObjects is split from the netlink walk so absent
 // and counterless (disarmed) fences remain unit-testable without CAP_NET_ADMIN.
 func classifyTransitFenceCounterObjects(objects []gnft.Obj) (TransitFenceCounter, bool) {
+	var counters []*gnft.CounterObj
 	for _, object := range objects {
-		counter, ok := object.(*gnft.CounterObj)
-		if !ok || counter.Name != TransitFenceDeliveredCounterName {
+		if counter, ok := object.(*gnft.CounterObj); ok {
+			counters = append(counters, counter)
+		}
+	}
+	return classifyTransitFenceCounters(counters)
+}
+
+func classifyTransitFenceCounters(counters []*gnft.CounterObj) (TransitFenceCounter, bool) {
+	for _, counter := range counters {
+		if counter.Name != TransitFenceDeliveredCounterName {
 			continue
 		}
 		return TransitFenceCounter{Packets: counter.Packets, Bytes: counter.Bytes}, true

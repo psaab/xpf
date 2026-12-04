@@ -1,13 +1,11 @@
 package nftables
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/google/nftables"
-	"golang.org/x/sys/unix"
 )
 
 // HostInboundTableName is the kernel nftables table that enforces
@@ -186,38 +184,15 @@ const (
 // recreate the table); this matches the table lifecycle and is handled by
 // Prometheus rate() reset detection.
 func ReadHostInboundDenyCounters() ([]HostInboundDenyCount, HostInboundTableState, error) {
-	c, err := nftables.New()
-	if err != nil {
-		return nil, HostInboundTableAbsent, fmt.Errorf("nftables conn: %w", err)
+	return readHostInboundDenyCountersWith(newBoundedNetlinkConn)
+}
+
+func readHostInboundDenyCountersWith(newConn func() (*nftables.Conn, error)) ([]HostInboundDenyCount, HostInboundTableState, error) {
+	counters, present, err := readNamedCountersWith(newConn, nftables.TableFamilyINet, HostInboundTableName)
+	if err != nil || !present {
+		return nil, HostInboundTableAbsent, err
 	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, HostInboundTableAbsent, nil
-		}
-		return nil, HostInboundTableAbsent, fmt.Errorf("nftables list tables: %w", err)
-	}
-	var table *nftables.Table
-	for _, t := range tables {
-		if t != nil && t.Name == HostInboundTableName {
-			table = t
-			break
-		}
-	}
-	if table == nil {
-		// No host-inbound enforcement installed -> no denies.
-		return nil, HostInboundTableAbsent, nil
-	}
-	objs, err := c.GetObjects(table)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			// The table went away between the list and the object walk: same as
-			// never having been there.
-			return nil, HostInboundTableAbsent, nil
-		}
-		return nil, HostInboundTableAbsent, fmt.Errorf("nftables list objects %s: %w", HostInboundTableName, err)
-	}
-	counts, state := classifyHostInboundDenyObjects(objs)
+	counts, state := classifyHostInboundDenyCounters(counters)
 	return counts, state, nil
 }
 
@@ -232,14 +207,21 @@ func ReadHostInboundDenyCounters() ([]HostInboundDenyCount, HostInboundTableStat
 // for why a real generation always carries the #4759 accept counters and so can
 // never be mistaken for a fence.
 func classifyHostInboundDenyObjects(objs []nftables.Obj) ([]HostInboundDenyCount, HostInboundTableState) {
-	var out []HostInboundDenyCount
-	namedCounters := 0
+	var counters []*nftables.CounterObj
 	for _, o := range objs {
-		co, ok := o.(*nftables.CounterObj)
-		if !ok {
-			continue
+		if co, ok := o.(*nftables.CounterObj); ok {
+			counters = append(counters, co)
 		}
-		namedCounters++
+	}
+	return classifyHostInboundDenyCounters(counters)
+}
+
+func classifyHostInboundDenyCounters(counters []*nftables.CounterObj) ([]HostInboundDenyCount, HostInboundTableState) {
+	if len(counters) == 0 {
+		return nil, HostInboundTableCounterless
+	}
+	var out []HostInboundDenyCount
+	for _, co := range counters {
 		zone, family, ok := ParseHostInboundDenyCounterName(co.Name)
 		if !ok {
 			continue
@@ -250,9 +232,6 @@ func classifyHostInboundDenyObjects(objs []nftables.Obj) ([]HostInboundDenyCount
 			Packets: co.Packets,
 			Bytes:   co.Bytes,
 		})
-	}
-	if namedCounters == 0 {
-		return out, HostInboundTableCounterless
 	}
 	return out, HostInboundTableCounted
 }

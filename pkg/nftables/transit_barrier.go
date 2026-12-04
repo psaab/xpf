@@ -311,12 +311,12 @@ func (in *netlinkInstaller) installBarrierFamily(family nftables.TableFamily, sp
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}
-	exists, err := tableExistsInFamily(c, family, TransitBarrierTableName)
+	existing, err := findTable(c, family, TransitBarrierTableName)
 	if err != nil {
 		return err
 	}
 	tbl := &nftables.Table{Family: family, Name: TransitBarrierTableName}
-	if exists {
+	if existing != nil {
 		c.DelTable(tbl)
 	}
 	tbl = c.AddTable(tbl)
@@ -330,7 +330,7 @@ func (in *netlinkInstaller) installBarrierFamily(family nftables.TableFamily, sp
 	if p.err != nil {
 		return p.err
 	}
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, nil); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", TransitBarrierTableName, err)
 	}
 	return nil
@@ -359,37 +359,18 @@ func (in *netlinkInstaller) removeBarrierFamily(family nftables.TableFamily) err
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}
-	exists, err := tableExistsInFamily(c, family, TransitBarrierTableName)
+	existing, err := findTable(c, family, TransitBarrierTableName)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if existing == nil {
 		return nil
 	}
 	c.DelTable(&nftables.Table{Family: family, Name: TransitBarrierTableName})
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, nil); err != nil {
 		return fmt.Errorf("nftables delete %s: %w", TransitBarrierTableName, err)
 	}
 	return nil
-}
-
-// tableExistsInFamily is the family-aware twin of tableExists, which is pinned
-// to inet. A missing family (no bridge netfilter) reads as "absent", not as an
-// error, so removal on such a kernel is a clean no-op.
-func tableExistsInFamily(c *nftables.Conn, family nftables.TableFamily, name string) (bool, error) {
-	tables, err := c.ListTablesOfFamily(family)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EAFNOSUPPORT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("nftables list tables: %w", err)
-	}
-	for _, t := range tables {
-		if t.Name == name {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func familyName(f nftables.TableFamily) string {

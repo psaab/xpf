@@ -111,41 +111,16 @@ type Lo0Count struct {
 // matches the table lifecycle and is handled by Prometheus rate() reset
 // detection, exactly like ReadHostInboundDenyCounters.
 func ReadLo0Counters() ([]Lo0Count, error) {
-	c, err := nftables.New()
-	if err != nil {
-		return nil, fmt.Errorf("nftables conn: %w", err)
-	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("nftables list tables: %w", err)
-	}
-	var table *nftables.Table
-	for _, t := range tables {
-		if t != nil && t.Name == Lo0TableName {
-			table = t
-			break
-		}
-	}
-	if table == nil {
-		// No lo0 input filter installed -> no counts.
-		return nil, nil
-	}
-	objs, err := c.GetObjects(table)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("nftables list objects %s: %w", Lo0TableName, err)
+	return readLo0CountersWith(newBoundedNetlinkConn)
+}
+
+func readLo0CountersWith(newConn func() (*nftables.Conn, error)) ([]Lo0Count, error) {
+	counters, present, err := readNamedCountersWith(newConn, nftables.TableFamilyINet, Lo0TableName)
+	if err != nil || !present {
+		return nil, err
 	}
 	var out []Lo0Count
-	for _, o := range objs {
-		co, ok := o.(*nftables.CounterObj)
-		if !ok {
-			continue
-		}
+	for _, co := range counters {
 		if family, ok := ParseLo0ImplicitDiscardCounterName(co.Name); ok {
 			out = append(out, Lo0Count{
 				ImplicitDiscardFamily: family,
@@ -179,26 +154,13 @@ func ReadLo0Counters() ([]Lo0Count, error) {
 // netlink failure is returned so the clear surfaces it rather than printing
 // an unqualified success.
 func ResetLo0Counters() error {
-	c, err := nftables.New()
+	c, err := newBoundedNetlinkConn()
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return fmt.Errorf("nftables list tables: %w", err)
-	}
-	var table *nftables.Table
-	for _, t := range tables {
-		if t != nil && t.Name == Lo0TableName {
-			table = t
-			break
-		}
-	}
-	if table == nil {
-		return nil
+	table, err := findTable(c, nftables.TableFamilyINet, Lo0TableName)
+	if err != nil || table == nil {
+		return err
 	}
 	if _, err := c.ResetObjects(table); err != nil {
 		if errors.Is(err, unix.ENOENT) {

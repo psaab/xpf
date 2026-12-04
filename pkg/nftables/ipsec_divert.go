@@ -333,11 +333,11 @@ func (in *netlinkInstaller) ipsecQuarantineState() (bool, error) {
 	found := false
 	for _, family := range []gnft.TableFamily{gnft.TableFamilyINet, gnft.TableFamilyBridge} {
 		for _, tableName := range []string{IpsecDivertTableName, IpsecQuarantineTableName} {
-			exists, err := tableExistsInFamily(c, family, tableName)
+			existing, err := findTable(c, family, tableName)
 			if err != nil {
 				return false, err
 			}
-			if !exists {
+			if existing == nil {
 				continue
 			}
 			if tableName == IpsecQuarantineTableName {
@@ -366,11 +366,11 @@ func (in *netlinkInstaller) ipsecTableBothFamiliesPresent(tableName string) (boo
 		return false, err
 	}
 	for _, family := range []gnft.TableFamily{gnft.TableFamilyINet, gnft.TableFamilyBridge} {
-		exists, err := tableExistsInFamily(c, family, tableName)
+		existing, err := findTable(c, family, tableName)
 		if err != nil {
 			return false, err
 		}
-		if !exists {
+		if existing == nil {
 			return false, nil
 		}
 	}
@@ -420,11 +420,11 @@ func (in *netlinkInstaller) verifyIpsecDivertAcceptTable() error {
 		return err
 	}
 	for _, family := range []gnft.TableFamily{gnft.TableFamilyINet, gnft.TableFamilyBridge} {
-		exists, err := tableExistsInFamily(c, family, IpsecDivertTableName)
+		existing, err := findTable(c, family, IpsecDivertTableName)
 		if err != nil {
 			return err
 		}
-		if !exists {
+		if existing == nil {
 			return fmt.Errorf("%s %s table missing after normal replacement", familyName(family), IpsecDivertTableName)
 		}
 		chains, err := c.ListChainsOfTableFamily(family)
@@ -601,16 +601,16 @@ func (in *netlinkInstaller) RemoveIpsecDivert() error {
 	}
 	for _, tableName := range []string{IpsecDivertTableName, IpsecQuarantineTableName} {
 		for _, family := range []gnft.TableFamily{gnft.TableFamilyINet, gnft.TableFamilyBridge} {
-			exists, listErr := tableExistsInFamily(c, family, tableName)
+			existing, listErr := findTable(c, family, tableName)
 			if listErr != nil {
 				return fmt.Errorf("%s: %w", familyName(family), listErr)
 			}
-			if exists {
+			if existing != nil {
 				c.DelTable(&gnft.Table{Family: family, Name: tableName})
 			}
 		}
 	}
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, nil); err != nil {
 		return fmt.Errorf("nftables remove %s: %w", IpsecDivertTableName, err)
 	}
 	return nil
@@ -735,29 +735,17 @@ func ipsecQuarantineMetadata(spec IpsecDivertSpec) []byte {
 	return formatIpsecDivertIdentity(spec)
 }
 
-func addIpsecQuarantineMetadata(c *gnft.Conn, tbl *gnft.Table, spec IpsecDivertSpec) {
-	meta := c.AddChain(&gnft.Chain{
-		Name:  fmt.Sprintf("xpf_ipsec_quarantine_meta_g%d_s%d", spec.QuarantineGeneration, spec.InstallSequence),
-		Table: tbl,
-	})
-	c.AddRule(&gnft.Rule{
-		Table:    tbl,
-		Chain:    meta,
-		UserData: ipsecQuarantineMetadata(spec),
-		Exprs:    []expr.Any{&expr.Verdict{Kind: expr.VerdictReturn}},
+func addIpsecQuarantineMetadata(p *nlPlan, spec IpsecDivertSpec) {
+	meta := p.regularChain(fmt.Sprintf("xpf_ipsec_quarantine_meta_g%d_s%d", spec.QuarantineGeneration, spec.InstallSequence))
+	p.inChain(meta, func() {
+		p.rule().emitWithUserData(ipsecQuarantineMetadata(spec), &expr.Verdict{Kind: expr.VerdictReturn})
 	})
 }
 
-func addIpsecDivertMetadata(c *gnft.Conn, tbl *gnft.Table, spec IpsecDivertSpec) {
-	meta := c.AddChain(&gnft.Chain{
-		Name:  fmt.Sprintf("%s%d", ipsecDivertMetaChainPrefix9506, spec.InstallSequence),
-		Table: tbl,
-	})
-	c.AddRule(&gnft.Rule{
-		Table:    tbl,
-		Chain:    meta,
-		UserData: ipsecQuarantineMetadata(spec),
-		Exprs:    []expr.Any{&expr.Verdict{Kind: expr.VerdictReturn}},
+func addIpsecDivertMetadata(p *nlPlan, spec IpsecDivertSpec) {
+	meta := p.regularChain(fmt.Sprintf("%s%d", ipsecDivertMetaChainPrefix9506, spec.InstallSequence))
+	p.inChain(meta, func() {
+		p.rule().emitWithUserData(ipsecQuarantineMetadata(spec), &expr.Verdict{Kind: expr.VerdictReturn})
 	})
 }
 
@@ -777,31 +765,35 @@ func (in *netlinkInstaller) installIpsecQuarantineTableAtomic(spec IpsecDivertSp
 		{gnft.TableFamilyINet, "inet", gnft.ChainHookForward, gnft.ChainHookInput},
 		{gnft.TableFamilyBridge, "bridge", gnft.ChainHookForward, gnft.ChainHookInput},
 	}
+	plans := make([]*nlPlan, 0, len(families))
 	for _, family := range families {
 		if err := ensureIpsecPriorityFree(c, family.family, priority, tableName, "quarantine"); err != nil {
 			return err
 		}
-		exists, err := tableExistsInFamily(c, family.family, tableName)
+		existing, err := findTable(c, family.family, tableName)
 		if err != nil {
 			return err
 		}
 		tbl := &gnft.Table{Family: family.family, Name: tableName}
-		if exists {
+		if existing != nil {
 			c.DelTable(tbl)
 		}
 		tbl = c.AddTable(tbl)
 		forward := c.AddChain(ipsecDenyChain(tbl, "forward", family.forward, priority))
 		input := c.AddChain(ipsecDenyChain(tbl, "input", family.input, priority))
-		p := &nlPlan{c: c, table: tbl, chain: forward}
+		p := &nlPlan{c: c, table: tbl, chain: forward, chains: []*gnft.Chain{forward, input}}
 		emitIpsecQuarantineRules(p, family.name, "forward", spec, ipsecQuarantineCountingOwner(family.name, "forward"))
 		p.chain = input
 		emitIpsecQuarantineRules(p, family.name, "input", spec, ipsecQuarantineCountingOwner(family.name, "input"))
-		addIpsecQuarantineMetadata(c, tbl, spec)
+		addIpsecQuarantineMetadata(p, spec)
 		if p.err != nil {
 			return p.err
 		}
+		plans = append(plans, p)
 	}
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, func() (bool, error) {
+		return in.tablesMatchPlans(tableName, plans)
+	}); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", tableName, err)
 	}
 	return nil
@@ -817,17 +809,17 @@ func (in *netlinkInstaller) verifyIpsecQuarantineTable(tableName string, wantPre
 		priority = IpsecQuarantinePriority
 	}
 	for _, family := range []gnft.TableFamily{gnft.TableFamilyINet, gnft.TableFamilyBridge} {
-		exists, err := tableExistsInFamily(c, family, tableName)
+		existing, err := findTable(c, family, tableName)
 		if err != nil {
 			return fmt.Errorf("%s %s table readback: %w", familyName(family), tableName, err)
 		}
 		if !wantPresent {
-			if exists {
+			if existing != nil {
 				return fmt.Errorf("%s %s table remains after removal", familyName(family), tableName)
 			}
 			continue
 		}
-		if !exists {
+		if existing == nil {
 			return fmt.Errorf("%s %s table missing after install", familyName(family), tableName)
 		}
 		chains, err := c.ListChainsOfTableFamily(family)
@@ -858,15 +850,15 @@ func (in *netlinkInstaller) removeIpsecQuarantineTable() error {
 		return fmt.Errorf("nftables quarantine remove conn: %w", err)
 	}
 	for _, family := range []gnft.TableFamily{gnft.TableFamilyINet, gnft.TableFamilyBridge} {
-		exists, err := tableExistsInFamily(c, family, IpsecQuarantineTableName)
+		existing, err := findTable(c, family, IpsecQuarantineTableName)
 		if err != nil {
 			return fmt.Errorf("%s quarantine table: %w", familyName(family), err)
 		}
-		if exists {
+		if existing != nil {
 			c.DelTable(&gnft.Table{Family: family, Name: IpsecQuarantineTableName})
 		}
 	}
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, nil); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", IpsecQuarantineTableName, err)
 	}
 	if err := in.verifyIpsecQuarantineTable(IpsecQuarantineTableName, false); err != nil {
@@ -930,31 +922,35 @@ func (in *netlinkInstaller) installIpsecDivertAtomic(spec IpsecDivertSpec) error
 		{gnft.TableFamilyINet, spec.InetForward, spec.InetInput},
 		{gnft.TableFamilyBridge, spec.BridgeForward, spec.BridgeInput},
 	}
+	plans := make([]*nlPlan, 0, len(families))
 	for _, family := range families {
 		if err := ensureIpsecDivertPriorityFree(c, family.family); err != nil {
 			return err
 		}
-		exists, err := tableExistsInFamily(c, family.family, IpsecDivertTableName)
+		existing, err := findTable(c, family.family, IpsecDivertTableName)
 		if err != nil {
 			return err
 		}
 		tbl := &gnft.Table{Family: family.family, Name: IpsecDivertTableName}
-		if exists {
+		if existing != nil {
 			c.DelTable(tbl)
 		}
 		tbl = c.AddTable(tbl)
 		forward := c.AddChain(ipsecDivertChain(tbl, "forward", gnft.ChainHookForward))
 		input := c.AddChain(ipsecDivertChain(tbl, "input", gnft.ChainHookInput))
-		p := &nlPlan{c: c, table: tbl, chain: forward}
+		p := &nlPlan{c: c, table: tbl, chain: forward, chains: []*gnft.Chain{forward, input}}
 		emitIpsecDivertRules(p, family.forward)
 		p.chain = input
 		emitIpsecDivertRules(p, family.input)
+		addIpsecDivertMetadata(p, spec)
 		if p.err != nil {
 			return p.err
 		}
-		addIpsecDivertMetadata(c, tbl, spec)
+		plans = append(plans, p)
 	}
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, func() (bool, error) {
+		return in.tablesMatchPlans(IpsecDivertTableName, plans)
+	}); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", IpsecDivertTableName, err)
 	}
 	return nil
@@ -971,26 +967,28 @@ func (in *netlinkInstaller) installIpsecDivertFamily(family gnft.TableFamily, fo
 	if err := ensureIpsecDivertPriorityFree(c, family); err != nil {
 		return err
 	}
-	exists, err := tableExistsInFamily(c, family, IpsecDivertTableName)
+	existing, err := findTable(c, family, IpsecDivertTableName)
 	if err != nil {
 		return err
 	}
 	tbl := &gnft.Table{Family: family, Name: IpsecDivertTableName}
-	if exists {
+	if existing != nil {
 		c.DelTable(tbl)
 	}
 	tbl = c.AddTable(tbl)
 	forwardChain := c.AddChain(ipsecDivertChain(tbl, "forward", gnft.ChainHookForward))
 	inputChain := c.AddChain(ipsecDivertChain(tbl, "input", gnft.ChainHookInput))
-	p := &nlPlan{c: c, table: tbl, chain: forwardChain}
+	p := &nlPlan{c: c, table: tbl, chain: forwardChain, chains: []*gnft.Chain{forwardChain, inputChain}}
 	emitIpsecDivertRules(p, forward)
 	p.chain = inputChain
 	emitIpsecDivertRules(p, input)
+	addIpsecDivertMetadata(p, spec)
 	if p.err != nil {
 		return p.err
 	}
-	addIpsecDivertMetadata(c, tbl, spec)
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, func() (bool, error) {
+		return in.tableMatchesPlanInFamily(family, IpsecDivertTableName, p)
+	}); err != nil {
 		return fmt.Errorf("nftables flush %s: %w", IpsecDivertTableName, err)
 	}
 	return nil

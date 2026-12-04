@@ -83,6 +83,9 @@ type nlPlan struct {
 	// ruleChains records the target chain for each corresponding rules entry so
 	// an uncertain Flush can verify the complete installed table by readback.
 	ruleChains []string
+	// ruleUserData records non-empty rule UserData keyed by index in rules so
+	// readback verification also pins metadata rules (e.g. IPsec divert/quarantine).
+	ruleUserData map[int][]byte
 	// zeroHopRules counts the #16841 zero-hop rules among rules. They head every
 	// input chain and enforce no operator policy, so operatorRules excludes them
 	// (#18746).
@@ -202,13 +205,26 @@ func (a *ruleAsm) needL4proto(proto uint8) {
 
 // emit finalizes the rule with its trailing verdict/reject exprs.
 func (a *ruleAsm) emit(tail ...expr.Any) {
+	a.emitWithUserData(nil, tail...)
+}
+
+// emitWithUserData finalizes the rule with optional rule UserData and trailing
+// verdict/reject exprs, recording both in the plan for readback verification.
+func (a *ruleAsm) emitWithUserData(userData []byte, tail ...expr.Any) {
 	if a.p.err != nil {
 		return
 	}
 	a.add(tail...)
+	idx := len(a.p.rules)
 	a.p.rules = append(a.p.rules, a.exprs)
 	a.p.ruleChains = append(a.p.ruleChains, a.p.chain.Name)
-	a.p.c.AddRule(&nftables.Rule{Table: a.p.table, Chain: a.p.chain, Exprs: a.exprs})
+	if len(userData) > 0 {
+		if a.p.ruleUserData == nil {
+			a.p.ruleUserData = make(map[int][]byte)
+		}
+		a.p.ruleUserData[idx] = append([]byte(nil), userData...)
+	}
+	a.p.c.AddRule(&nftables.Rule{Table: a.p.table, Chain: a.p.chain, UserData: userData, Exprs: a.exprs})
 }
 
 // --- high-level ruleAsm match composition -----------------------------------

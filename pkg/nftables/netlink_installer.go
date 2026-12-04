@@ -651,12 +651,12 @@ func (in *netlinkInstaller) replaceTable(name string, priority nftables.ChainPri
 	if err != nil {
 		return 0, fmt.Errorf("nftables conn: %w", err)
 	}
-	exists, err := tableExists(c, name)
+	existing, err := findTable(c, nftables.TableFamilyINet, name)
 	if err != nil {
 		return 0, err
 	}
 	tbl := &nftables.Table{Family: nftables.TableFamilyINet, Name: name}
-	if exists {
+	if existing != nil {
 		c.DelTable(tbl)
 	}
 	tbl = c.AddTable(tbl)
@@ -675,20 +675,10 @@ func (in *netlinkInstaller) replaceTable(name string, priority nftables.ChainPri
 	if p.err != nil {
 		return 0, p.err
 	}
-	if err := c.Flush(); err != nil {
-		flushErr := fmt.Errorf("nftables flush %s: %w", name, err)
-		installed, readbackErr := in.tableMatchesPlan(name, p)
-		if readbackErr != nil {
-			return 0, errors.Join(flushErr, fmt.Errorf("nftables readback %s: %w", name, readbackErr))
-		}
-		if installed {
-			// #18746: recovery used to be silent, so a lost ACK left no trace.
-			// It is rare (a large replace with an overflowed ACK socket), and
-			// it fires once per affected install.
-			slog.Info("nftables flush ACK lost; kernel readback matches the plan", "table", name, "flush_err", err)
-			return p.operatorRules(), nil
-		}
-		return 0, flushErr
+	if err := in.commit(c, func() (bool, error) {
+		return in.tableMatchesPlan(name, p)
+	}); err != nil {
+		return 0, fmt.Errorf("nftables flush %s: %w", name, err)
 	}
 	return p.operatorRules(), nil
 }
@@ -698,15 +688,15 @@ func (in *netlinkInstaller) DeleteTable(name string) error {
 	if err != nil {
 		return fmt.Errorf("nftables conn: %w", err)
 	}
-	exists, err := tableExists(c, name)
+	existing, err := findTable(c, nftables.TableFamilyINet, name)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if existing == nil {
 		return nil
 	}
 	c.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: name})
-	if err := c.Flush(); err != nil {
+	if err := in.commit(c, nil); err != nil {
 		return fmt.Errorf("nftables delete table %s: %w", name, err)
 	}
 	return nil
@@ -719,19 +709,9 @@ func (in *netlinkInstaller) TableEnforcing(name string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("nftables conn: %w", err)
 	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
+	tbl, err := findTable(c, nftables.TableFamilyINet, name)
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("nftables list tables: %w", err)
-	}
-	var tbl *nftables.Table
-	for _, candidate := range tables {
-		if candidate != nil && candidate.Name == name {
-			tbl = candidate
-			break
-		}
+		return false, err
 	}
 	if tbl == nil {
 		return false, nil
@@ -766,19 +746,9 @@ func (in *netlinkInstaller) TableDropsInput(name string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("nftables conn: %w", err)
 	}
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
+	tbl, err := findTable(c, nftables.TableFamilyINet, name)
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("nftables list tables: %w", err)
-	}
-	var tbl *nftables.Table
-	for _, candidate := range tables {
-		if candidate != nil && candidate.Name == name {
-			tbl = candidate
-			break
-		}
+		return false, err
 	}
 	if tbl == nil {
 		return false, nil
@@ -805,21 +775,6 @@ func (in *netlinkInstaller) TableDropsInput(name string) (bool, error) {
 			if verdict, ok := anyExpr.(*expr.Verdict); ok && verdict.Kind == expr.VerdictDrop {
 				return true, nil
 			}
-		}
-	}
-	return false, nil
-}
-func tableExists(c *nftables.Conn, name string) (bool, error) {
-	tables, err := c.ListTablesOfFamily(nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("nftables list tables: %w", err)
-	}
-	for _, t := range tables {
-		if t != nil && t.Name == name {
-			return true, nil
 		}
 	}
 	return false, nil
