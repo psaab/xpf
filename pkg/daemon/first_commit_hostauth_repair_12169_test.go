@@ -15,6 +15,40 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// drainHostAuthCloseoutOwners19102 waits for every goroutine spawned by
+// runHostAuthCloseoutOwners to exit before t.Cleanup restores PATH,
+// runCommandTimeout, and the private identity DB paths (#19102). Tests that
+// shrink hostAuthCloseoutBudget intentionally abandon a closeout owner past
+// the budget; without this drain, that goroutine can wake up after t.Cleanup
+// restores real PATH/runCommandTimeout and exec real /usr/sbin/useradd or
+// /usr/sbin/chpasswd against /etc/passwd and /etc/shadow.
+func drainHostAuthCloseoutOwners19102(t *testing.T) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		hostAuthCloseoutOwnerWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Errorf("abandoned host-auth closeout owner goroutine did not exit before test cleanup (#19102)")
+	}
+}
+
+func openNonBlockingFifo19102(t *testing.T, path string) *os.File {
+	t.Helper()
+	if err := unix.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fd.Close() })
+	return fd
+}
+
 // TestFirstCommitRollbackRepairCannotOrphanRemovedUserPassword12169 holds the
 // stale owner's password repair in chpasswd while a later commit removes the
 // account. A subsequent re-add commit holds applySem during stale settlement;
@@ -62,11 +96,9 @@ func TestFirstCommitRollbackRepairCannotOrphanRemovedUserPassword12169(t *testin
 	gateLock := filepath.Join(root, "gate-lock")
 	gateRepair := filepath.Join(root, "gate-repair")
 	counter := filepath.Join(root, "lock-count")
-	for _, gate := range []string{gateLock, gateRepair} {
-		if err := unix.Mkfifo(gate, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	gateLockFD := openNonBlockingFifo19102(t, gateLock)
+	gateRepairFD := openNonBlockingFifo19102(t, gateRepair)
+	t.Cleanup(s.CancelConfirmTimerForTesting)
 	bin, err := filepath.Abs(filepath.Join(root, "bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +122,12 @@ func TestFirstCommitRollbackRepairCannotOrphanRemovedUserPassword12169(t *testin
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
+	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
+	t.Cleanup(func() {
+		_ = os.Remove(blockRepair)
+		_, _ = gateLockFD.Write([]byte("continue\n"))
+		_, _ = gateRepairFD.Write([]byte("continue\n"))
+	})
 
 	rollbackDone := make(chan struct{})
 	go func() { s.InvokeRollbackTimerForTesting(gen); close(rollbackDone) }()
@@ -249,11 +287,9 @@ func TestFirstCommitRollbackRepairRemovalWins12169(t *testing.T) {
 	gateLock := filepath.Join(root, "gate-lock")
 	gateRepair := filepath.Join(root, "gate-repair")
 	counter := filepath.Join(root, "lock-count")
-	for _, gate := range []string{gateLock, gateRepair} {
-		if err := unix.Mkfifo(gate, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	gateLockFD := openNonBlockingFifo19102(t, gateLock)
+	gateRepairFD := openNonBlockingFifo19102(t, gateRepair)
+	t.Cleanup(s.CancelConfirmTimerForTesting)
 	bin, err := filepath.Abs(filepath.Join(root, "bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -276,6 +312,12 @@ func TestFirstCommitRollbackRepairRemovalWins12169(t *testing.T) {
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
+	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
+	t.Cleanup(func() {
+		_ = os.Remove(blockRepair)
+		_, _ = gateLockFD.Write([]byte("continue\n"))
+		_, _ = gateRepairFD.Write([]byte("continue\n"))
+	})
 
 	rollbackDone := make(chan struct{})
 	go func() { s.InvokeRollbackTimerForTesting(gen); close(rollbackDone) }()
@@ -400,11 +442,9 @@ func TestFirstCommitRollbackRootPasswordRepairCannotOutrunRemoval12169(t *testin
 	finalLock := filepath.Join(root, "final-lock")
 	finalLockDone := filepath.Join(root, "final-lock-done")
 	counter := filepath.Join(root, "lock-count")
-	for _, gate := range []string{gateLock, gateRepair} {
-		if err := unix.Mkfifo(gate, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	gateLockFD := openNonBlockingFifo19102(t, gateLock)
+	gateRepairFD := openNonBlockingFifo19102(t, gateRepair)
+	t.Cleanup(s.CancelConfirmTimerForTesting)
 	bin, err := filepath.Abs(filepath.Join(root, "bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -428,6 +468,12 @@ func TestFirstCommitRollbackRootPasswordRepairCannotOutrunRemoval12169(t *testin
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
+	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
+	t.Cleanup(func() {
+		_ = os.Remove(blockRepair)
+		_, _ = gateLockFD.Write([]byte("continue\n"))
+		_, _ = gateRepairFD.Write([]byte("continue\n"))
+	})
 
 	rollbackDone := make(chan struct{})
 	go func() { s.InvokeRollbackTimerForTesting(gen); close(rollbackDone) }()
@@ -639,17 +685,9 @@ func TestFirstCommitRollbackRootPasswordRepairHeldCommit12169(t *testing.T) {
 			case <-time.After(2 * time.Second):
 			}
 		}
-		// The stale owner enters root settlement immediately after the
-		// repair command completes. Drain its semaphore work while the
-		// isolated fixture globals are still installed.
-		if _, err := os.Stat(repairDone); err == nil {
-			time.Sleep(10 * time.Millisecond)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if d.applySem.Acquire(ctx, 1) == nil {
-				d.applySem.Release(1)
-			}
-			cancel()
-		}
+		// Wait for every abandoned closeout owner goroutine to finish before
+		// restoring PATH and the fixture identity DB paths (#19102).
+		drainHostAuthCloseoutOwners19102(t)
 	})
 
 	rollbackStarted = true

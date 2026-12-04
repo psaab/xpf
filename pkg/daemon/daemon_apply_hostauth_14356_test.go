@@ -283,6 +283,13 @@ func TestApplyConfigLockedRunsHostAuthCloseoutOnEarliestPostPromotionErrors(t *t
 		nftInstaller = inst
 		defer func() { nftInstaller = orig }()
 
+		// #19102: cfg below carries rootAuthCloseoutCfg(rootAuthCloseoutHash),
+		// so root-auth must point at a throwaway identity DB and fake chpasswd
+		// just like the early-guard subtest above; without this, the closeout
+		// invoked real /usr/sbin/chpasswd -e against /etc/shadow and leaked a
+		// root password marker into TestMain's shared provisionedUsersDir.
+		sentinel, _ := stageRootAuthEnv(t, "$6$old14356salt$oldroot")
+
 		origSample := sampleHostInboundSnapshots
 		defer func() { sampleHostInboundSnapshots = origSample }()
 		uni := int(netlink.SCOPE_UNIVERSE)
@@ -329,5 +336,6 @@ func TestApplyConfigLockedRunsHostAuthCloseoutOnEarliestPostPromotionErrors(t *t
 		if d.hostInboundPreActivationFence != nil {
 			t.Error("no preactivation fence spec may be retained: the install failed, so none was recorded")
 		}
+		assertRootAuthApplied(t, sentinel, "#14356 reopened: fence-failure closeout omitted root-auth")
 	})
 }

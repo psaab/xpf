@@ -16,6 +16,7 @@ pkg/api.(Server).HTTPHandlerForTest	cross-package seam: called by tests in pkg/d
 pkg/api.(Server).HTTPSCertForTest	cross-package seam: called by tests in pkg/daemon
 pkg/api.(Server).HTTPSHandlerForTest	cross-package seam: called by tests in pkg/daemon
 pkg/api.(Server).HTTPSLegDrainedForTest	cross-package seam: called by tests in pkg/daemon
+pkg/api.DefaultTLSSelfSignedDirForTesting	cross-package seam: called by tests in pkg/daemon (#19102)
 pkg/api.MutationBodyBudgetForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/api.MutationBodyBytesAdmittedForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/api.MutationBodyWaitersForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
@@ -74,6 +75,7 @@ pkg/cluster.SetStateDirForTesting	cross-package seam: called by tests in pkg/dae
 pkg/cluster.SetUnkeyedAuthorityClocksForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon
 pkg/cluster.SetUnkeyedAuthorityGraceStatePathForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi
 pkg/cluster.SetUnkeyedAuthorityPersistForTesting	called by in-package tests only (exported as-is; #17342 seeded without renames)
+pkg/cluster.StateDirPathsForTesting	cross-package seam: called by tests in pkg/daemon (#19102)
 pkg/cluster.UnkeyedGraceRecordLeakForTesting	cross-package seam: called by tests in pkg/daemon (#19161)
 pkg/config.FRRNameAlias16867ForTest	cross-package seam: called by tests in pkg/frr
 pkg/config.SeedDNSAnswerCacheForTest	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon

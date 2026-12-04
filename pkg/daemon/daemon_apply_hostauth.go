@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -104,6 +105,12 @@ func (d *Daemon) hostAuthCloseoutOwners() []hostAuthOwner {
 // stand-alone behavior exactly.
 var hostAuthGeneration14969 atomic.Uint64
 
+// hostAuthCloseoutOwnerWG tracks in-flight goroutines spawned by
+// runHostAuthCloseoutOwners so tests that intentionally abandon an owner past
+// hostAuthCloseoutBudget can deterministically drain it before restoring
+// package-global seams and PATH (#19102).
+var hostAuthCloseoutOwnerWG sync.WaitGroup
+
 // beginHostAuthAuthority14969 advances the host-auth generation. Called
 // at every host-auth authority entry: each closeout invocation and each
 // normal apply tail's host-auth section.
@@ -156,7 +163,9 @@ func runHostAuthCloseoutOwners(cfg *config.Config, budget time.Duration, owners 
 			continue
 		}
 		done := make(chan error, 1)
+		hostAuthCloseoutOwnerWG.Add(1)
 		go func(name string, fn func(*config.Config) error) {
+			defer hostAuthCloseoutOwnerWG.Done()
 			// #6184: recover a panic in this owner's reconcile so it fails
 			// VISIBLE (recorded as this owner's error and joined by
 			// summarizeHostAuthCloseout) instead of crashing the daemon-stop

@@ -21,6 +21,11 @@ import (
 // rather than the test-time redirect.
 var productionStateDefaults19084 map[string]string
 
+// testMainTempDir19084 records the per-run temporary directory created by
+// TestMain so TestProductionStatePathsRedirectedUnderTest19084 can prove both
+// in-package and cross-package redirects landed inside it (#19102).
+var testMainTempDir19084 string
+
 // redirectProductionStatePaths19084 points every production state path the
 // package's in-process tests were measured to write or delete, as real root,
 // at dir (#19084). Measured on a root leg of the whole package with each file
@@ -83,6 +88,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "reset handoff test seam: %v\n", err)
 		os.Exit(1)
 	}
+	testMainTempDir19084 = dir
 	sudoersDir = filepath.Join(dir, "sudoers.d")
 	if err := os.MkdirAll(sudoersDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "daemon test sudoers seam: %v\n", err)
@@ -119,6 +125,7 @@ func TestMain(m *testing.M) {
 	sethostname = func([]byte) error { return os.ErrPermission }
 	hostnamePath = filepath.Join(dir, "hostname")
 	redirectProductionStatePaths19084(dir)
+	installShadowUtilsTestGuard19102()
 	// #16046 fold-2: default frr-group resolution for daemon fixtures
 	// that write a seeded 0644 frr.conf through a NewForTest manager —
 	// the process egid as service gid (pure-preserve tightening, no
@@ -134,6 +141,12 @@ func TestMain(m *testing.M) {
 	// real-clock Manager could have written during this run.
 	if leak := cluster.UnkeyedGraceRecordLeakForTesting(runStart); leak != "" {
 		fmt.Fprintf(os.Stderr, "pkg/daemon TestMain (#19161): %s\n", leak)
+		if code == 0 {
+			code = 1
+		}
+	}
+	if violations := shadowUtilsGuardViolations19102(); violations != "" {
+		fmt.Fprintf(os.Stderr, "pkg/daemon TestMain (#19102): %s\n", violations)
 		if code == 0 {
 			code = 1
 		}

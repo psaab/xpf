@@ -12,7 +12,6 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	"golang.org/x/sync/semaphore"
-	"golang.org/x/sys/unix"
 	"testing"
 )
 
@@ -90,9 +89,8 @@ func TestFirstCommitRollbackLateRevocationReconcilesLiveCommit12169(t *testing.T
 	events := filepath.Join(root, "password-events")
 	failLock := filepath.Join(root, "fail-lock")
 	gate := filepath.Join(root, "release-lock")
-	if err := unix.Mkfifo(gate, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	gateFD := openNonBlockingFifo19102(t, gate)
+	t.Cleanup(s.CancelConfirmTimerForTesting)
 	fakeBin := filepath.Join(root, "bin")
 	if err := os.MkdirAll(fakeBin, 0o700); err != nil {
 		t.Fatal(err)
@@ -111,6 +109,8 @@ func TestFirstCommitRollbackLateRevocationReconcilesLiveCommit12169(t *testing.T
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
+	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
+	t.Cleanup(func() { _, _ = gateFD.Write([]byte("continue\n")) })
 
 	rollbackDone := make(chan struct{})
 	go func() {
@@ -384,6 +384,7 @@ func TestFirstCommitRollbackPreLockRepairCannotOrphanRemovedUserE2E12169(t *test
 	oldBudget := hostAuthCloseoutBudget
 	hostAuthCloseoutBudget = 80 * time.Millisecond
 	t.Cleanup(func() { hostAuthCloseoutBudget = oldBudget })
+	t.Cleanup(func() { drainHostAuthCloseoutOwners19102(t) })
 	t.Cleanup(func() {
 		_ = os.WriteFile(gateLock, nil, 0o600)
 		_ = os.WriteFile(gateRepair, nil, 0o600)

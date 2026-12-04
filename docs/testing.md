@@ -907,9 +907,25 @@ Its limits:
   detection of the simplest case only. On the user-namespace path the
   inherited mounts are locked, and creating a device node needs a capability
   that path does not have.
-- **Copy-up changes some filesystem semantics** relative to the host (rename
-  across separate overlays, inotify and open readers across copy-up, lock
-  identity against a host holder). Not measured; tracked in #19102.
+- **Copy-up changes some filesystem semantics** relative to a plain filesystem
+  (#19102). Measured inside the root view on `tcp:xpf-testrunner2` (kernel
+  `7.2.15+deb14-amd64`, `overlay.redirect_dir=N`, `index=N`, `metacopy=N`,
+  `xino_auto=N`, `docs/log/19102.md`):
+
+  | Case | Measured result in root view |
+  |---|---|
+  | Sibling file rename within `/` overlay (lower regular file & upper regular file) | `OK` — lower file copies up transparently and keeps its overlay `st_dev:st_ino`; host lower file stays untouched |
+  | Lower-directory rename within `/` overlay (both non-empty and empty lower dirs) | `EXDEV` (18) — `testguard-root-view.sh` does not enable `redirect_dir`; renaming an upper (newly created) directory returns `OK` |
+  | Cross-overlay rename (`/` → `/tmp`, `/` → `/run`, `/tmp` → `/run`, `/` → `/dev/shm`) | `EXDEV` (18) — `/`, `/run`, `/tmp`, and `/dev/shm` are separate mounts |
+  | `inotify` watches (`IN_ALL_EVENTS`) inside the view on a lower file or lower dir across copy-up | Follows copy-up — first copy-up write, subsequent writes, `chmod`, and new files deliver `IN_OPEN`/`IN_MODIFY`/`IN_CLOSE_WRITE`/`IN_ATTRIB`/`IN_CREATE` (watches attach to the overlay `ovl_inode`) |
+  | Retained open reader (`O_RDONLY`) FD across copy-up | Plain `read()` after `lseek(0)` sees the copied-up bytes (`ovl_read_iter` resolves the upper file) and keeps the same overlay `st_dev:st_ino`; **`mmap(MAP_SHARED, PROT_READ)` established before copy-up does NOT follow copy-up** and stays pinned to the stale lower page cache |
+  | Two-process `flock` and `fcntl` (`F_SETLK`) locks, both processes inside the view | Contends (`EAGAIN`) in all cases — lower-vs-lower (`O_RDONLY`), lower holder (`O_RDONLY`) vs contender opening `O_RDWR` (triggering copy-up), and upper-vs-upper (locks attach to the shared overlay `ovl_inode`) |
+  | Two-process `flock` and `fcntl` (`F_SETLK`) locks, host holder on lower inode vs contender inside the view | **No exclusion** (`ACQUIRED` inside the view while the host holds `LOCK_EX`/`F_WRLCK`, even when a second host process blocks with `EAGAIN`) — holds both before copy-up (`O_RDONLY`) and when opening `O_RDWR` (triggers copy-up), because the view's overlay `ovl_inode` is a distinct VFS inode from the host lower inode |
+
+  Keep any test that relies on host-equivalent semantics (renaming a pre-existing
+  directory, cross-tree rename, `mmap(MAP_SHARED)` coherence across writes, or
+  lock exclusion with a host process) on a private fixture (such as `t.TempDir()`,
+  which lives on the writable pass-through filesystem rather than an overlay).
 
 `XPF_TESTGUARD_NO_VM_PROOF=1` makes `testguard-run.sh` ignore the VM proof
 and take the user-namespace path. It can only lower privilege, so it is
@@ -919,8 +935,11 @@ cases run only on a runner that is already marked, as `make vm-test-root`
 does first.
 
 pkg/daemon's TestMain redirects stay as defence in depth (they keep non-root
-runs off production paths too), including the no-redirects capture and event
-mode's security log (Codex B1/B2). The residue snapshot above stays as the
+runs off production paths too), including the no-redirects capture, event
+mode's security log (Codex B1/B2), and the #19102 shadow-utils guard that
+refuses real system account tools (`useradd`, `usermod`, `userdel`, `chpasswd`,
+`passwd`, ...) in ordinary `pkg/daemon` runs (leaving real shadow-utils solely
+to the `-tags functional1944` functional test). The residue snapshot above stays as the
 detector; on a root run it should report nothing. Non-root runs are
 unchanged: they cannot write the host's system trees. `make vm-test-root`
 runs `make test-testguard-overlay`

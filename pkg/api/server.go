@@ -1204,7 +1204,7 @@ func NewServer(cfg Config) *Server {
 	s.tlsDesiredConfigured.Store(cfg.TLS && len(effectiveHTTPSAddrs(cfg)) > 0)
 	selfSignedDir := cfg.TLSSelfSignedDir
 	if selfSignedDir == "" {
-		selfSignedDir = defaultTLSSelfSignedDir
+		selfSignedDir = getDefaultTLSSelfSignedDir()
 	}
 	s.certGen = func(bindHosts []string) (tls.Certificate, *x509.Certificate, error) {
 		return generateSelfSignedCertAtWithStatusHosts(selfSignedDir, filepath.Join(selfSignedDir, "cert.pem"), filepath.Join(selfSignedDir, "key.pem"), bindHosts)
@@ -2044,17 +2044,54 @@ func (s *Server) serveBound(ctx context.Context, httpLn, httpsLn net.Listener) e
 // defaultTLSSelfSignedDir is the production location of the durable
 // self-signed management pair (#17213). Config.TLSSelfSignedDir overrides
 // it at construction; the pair's file names are fixed (cert.pem/key.pem).
-var defaultTLSSelfSignedDir = "/etc/xpf/tls"
+// defaultTLSSelfSignedDirMu synchronises reads and test-only mutations so
+// stray goroutines cannot data-race under -race (#19102).
+var (
+	defaultTLSSelfSignedDirMu sync.RWMutex
+	defaultTLSSelfSignedDir   = "/etc/xpf/tls"
+)
+
+func getDefaultTLSSelfSignedDir() string {
+	defaultTLSSelfSignedDirMu.RLock()
+	dir := defaultTLSSelfSignedDir
+	defaultTLSSelfSignedDirMu.RUnlock()
+	return dir
+}
+
+// DefaultTLSSelfSignedDirForTesting returns the current default self-signed
+// TLS directory used when Config.TLSSelfSignedDir is empty (#19102).
+// Test-only; not for production callers.
+func DefaultTLSSelfSignedDirForTesting() string {
+	return getDefaultTLSSelfSignedDir()
+}
 
 // SetDefaultTLSSelfSignedDirForTesting redirects the production self-signed
 // directory used when Config.TLSSelfSignedDir is empty, and returns a restore
 // function (#19084). For other packages' tests: a pkg/daemon test that starts
 // a management server without TLSSelfSignedDir minted cert.pem/key.pem into
-// the host's /etc/xpf/tls when run as real root. Not for production callers.
+// the host's /etc/xpf/tls when run as real root.
+//
+// Contract (#19102):
+//   - Test-only; MUST NOT be called from production code.
+//   - Call ONLY from TestMain or before any Server construction / concurrent
+//     readers start, and invoke the returned restore closure only after all
+//     servers have stopped. Never call concurrently from parallel tests
+//     (mutating the package global affects every NewServer with an empty
+//     Config.TLSSelfSignedDir; individual tests should inject per-instance
+//     Config.TLSSelfSignedDir instead).
+//   - Access is synchronised under defaultTLSSelfSignedDirMu so stray readers
+//     cannot data-race under -race, but callers must still honour the
+//     before-use / non-concurrent contract.
 func SetDefaultTLSSelfSignedDirForTesting(dir string) func() {
+	defaultTLSSelfSignedDirMu.Lock()
 	orig := defaultTLSSelfSignedDir
 	defaultTLSSelfSignedDir = dir
-	return func() { defaultTLSSelfSignedDir = orig }
+	defaultTLSSelfSignedDirMu.Unlock()
+	return func() {
+		defaultTLSSelfSignedDirMu.Lock()
+		defaultTLSSelfSignedDir = orig
+		defaultTLSSelfSignedDirMu.Unlock()
+	}
 }
 
 // TLS persistence test seams (#1916 injected-failure tests). Production
@@ -2108,7 +2145,8 @@ func generateSelfSignedCert(bindHost string) (tls.Certificate, error) {
 }
 
 func generateSelfSignedCertWithStatus(bindHost string) (tls.Certificate, *x509.Certificate, error) {
-	return generateSelfSignedCertAtWithStatus(defaultTLSSelfSignedDir, filepath.Join(defaultTLSSelfSignedDir, "cert.pem"), filepath.Join(defaultTLSSelfSignedDir, "key.pem"), bindHost)
+	dir := getDefaultTLSSelfSignedDir()
+	return generateSelfSignedCertAtWithStatus(dir, filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"), bindHost)
 }
 
 // generateSelfSignedCertAtWithStatusHosts is generateSelfSignedCertAtWithStatus
