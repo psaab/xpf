@@ -21,6 +21,9 @@ func isManagementOrControlZone18793(zoneName string, zone *ZoneConfig) bool {
 // isManagementOrControlDeviceMapRole18793 reports whether a device-map entry
 // named in the control-plane class (fxp*/em*) actually fills a management or
 // cluster-control role:
+//   - NOT a RETH member (`RedundantParent != ""`) or fabric member
+//     (`FabricMembers` / `LocalFabricMember`), since those require XDP on the
+//     underlying physical netdev,
 //   - canonical out-of-band management `fxp0`,
 //   - the explicitly configured cluster `control-interface`, or
 //   - an interface whose zone membership is exclusively in management/control
@@ -29,8 +32,11 @@ func isManagementOrControlZone18793(zoneName string, zone *ZoneConfig) bool {
 // Any other fxp*/em* device-map target (such as mapping a data NIC to `fxp1`
 // or `em1`) has no management/control role, yet the userspace dataplane still
 // excludes it by name via ControlPlaneNetdevNameClass (#18740/#18793).
-func isManagementOrControlDeviceMapRole18793(cfg *Config, logicalName string) bool {
+func isManagementOrControlDeviceMapRole18793(cfg *Config, logicalName string, dataplaneMembers map[string]bool) bool {
 	canon := LinuxIfName(strings.TrimSpace(logicalName))
+	if dataplaneMembers[canon] {
+		return false
+	}
 	if canon == "fxp0" {
 		return true
 	}
@@ -61,8 +67,9 @@ func isManagementOrControlDeviceMapRole18793(cfg *Config, logicalName string) bo
 
 // validateControlPlaneNameDataPortWarnings18793 warns when an fxp*/em*-named
 // interface (or a VLAN/unit child such as em0.100) is placed in a
-// non-management security zone, or when chassis device-map maps a NIC to an
-// fxp*/em* logical name without a management/control role (#18793).
+// non-management security zone, serves as a RETH member of a non-management
+// zone or as a fabric member (fab*), or is mapped in chassis device-map
+// without a management/control role (#18793).
 //
 // The userspace dataplane excludes fxp*/em* by name (ControlPlaneNetdevNameClass)
 // from both its XDP attach set (#18740) and its ingress set, so transit across
@@ -75,7 +82,12 @@ func validateControlPlaneNameDataPortWarnings18793(cfg *Config) []string {
 	}
 	var warnings []string
 
-	// Arm 1: fxp*/em* interface (or VLAN/unit child) in a non-management security zone.
+	// Track canonical base interface names referenced in any non-management
+	// security zone (used by Arm 2a to catch RETH members whose parent RETH
+	// sits in a data zone).
+	nonMgmtZoneBases := make(map[string][]string)
+
+	// Arm 1: fxp*/em* interface (or VLAN/unit child) directly in a non-management security zone.
 	if len(cfg.Security.Zones) > 0 {
 		zoneNames := make([]string, 0, len(cfg.Security.Zones))
 		for name := range cfg.Security.Zones {
@@ -95,7 +107,13 @@ func validateControlPlaneNameDataPortWarnings18793(cfg *Config) []string {
 					continue
 				}
 				prev = member
-				class, ok := ControlPlaneNetdevNameClass(member)
+				if base := LinuxIfName(LifelineBaseName(member)); base != "" {
+					existing := nonMgmtZoneBases[base]
+					if len(existing) == 0 || existing[len(existing)-1] != zoneName {
+						nonMgmtZoneBases[base] = append(existing, zoneName)
+					}
+				}
+				class, ok := ControlPlaneNetdevNameClass(strings.TrimSpace(member))
 				if !ok {
 					continue
 				}
@@ -110,7 +128,77 @@ func validateControlPlaneNameDataPortWarnings18793(cfg *Config) []string {
 		}
 	}
 
-	// Arm 2: chassis device-map maps a NIC to an fxp*/em* logical name without a
+	// Arm 2: RETH members in non-management zones and fabric member-interfaces
+	// whose physical netdev matches ControlPlaneNetdevNameClass. Also record
+	// these canonical names so Arm 3 never excuses them in device-map.
+	dataplaneMembers := make(map[string]bool)
+	if len(cfg.Interfaces.Interfaces) > 0 {
+		ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
+		for name := range cfg.Interfaces.Interfaces {
+			ifNames = append(ifNames, name)
+		}
+		sort.Strings(ifNames)
+		for _, ifName := range ifNames {
+			ifc := cfg.Interfaces.Interfaces[ifName]
+			if ifc == nil {
+				continue
+			}
+			// (a) RETH member (checked across all members regardless of NodeID).
+			if rp := strings.TrimSpace(ifc.RedundantParent); rp != "" {
+				memberName := strings.TrimSpace(ifc.Name)
+				if memberName == "" {
+					memberName = strings.TrimSpace(ifName)
+				}
+				dataplaneMembers[LinuxIfName(memberName)] = true
+				if zones := nonMgmtZoneBases[LinuxIfName(rp)]; len(zones) > 0 {
+					if class, ok := ControlPlaneNetdevNameClass(memberName); ok {
+						warnings = append(warnings, fmt.Sprintf(
+							"interface %q (RETH member of %q in security zone %q) matches the control-plane "+
+								"interface name class (%s: fxp*/em*): the userspace dataplane excludes fxp*/em* "+
+								"from both its XDP attach set and ingress set, so transit through %q is silently "+
+								"dropped by the forward fence; rename the RETH member to a data-port name "+
+								"(e.g. ge-*) (#18793)",
+							memberName, rp, strings.Join(zones, ", "), class, memberName))
+					}
+				}
+			}
+
+			// (b) Fabric member-interfaces (and resolved LocalFabricMember):
+			// fab* redirect requires XDP on the member parent netdev even when
+			// fab0 lives in the control zone.
+			if len(ifc.FabricMembers) > 0 || strings.TrimSpace(ifc.LocalFabricMember) != "" {
+				members := make([]string, 0, len(ifc.FabricMembers)+1)
+				for _, m := range ifc.FabricMembers {
+					if trimmed := strings.TrimSpace(m); trimmed != "" {
+						members = append(members, trimmed)
+					}
+				}
+				if local := strings.TrimSpace(ifc.LocalFabricMember); local != "" {
+					members = append(members, local)
+				}
+				sort.Strings(members)
+				prev := ""
+				for _, member := range members {
+					if member == prev {
+						continue
+					}
+					prev = member
+					if class, ok := ControlPlaneNetdevNameClass(member); ok {
+						dataplaneMembers[LinuxIfName(member)] = true
+						warnings = append(warnings, fmt.Sprintf(
+							"interface %q fabric member %q matches the control-plane interface name class "+
+								"(%s: fxp*/em*): the userspace dataplane excludes fxp*/em* from both its XDP "+
+								"attach set and ingress set, so fabric redirect on %q cannot bind XDP and "+
+								"transit is dropped by the forward fence; rename the fabric member to a "+
+								"data-port name (e.g. ge-*) (#18793)",
+							ifName, member, class, member))
+					}
+				}
+			}
+		}
+	}
+
+	// Arm 3: chassis device-map maps a NIC to an fxp*/em* logical name without a
 	// management or cluster-control role.
 	if cfg.Chassis.DeviceMap != nil && len(cfg.Chassis.DeviceMap.Entries) > 0 {
 		type dmCandidate struct {
@@ -127,7 +215,7 @@ func validateControlPlaneNameDataPortWarnings18793(cfg *Config) []string {
 			if !ok {
 				continue
 			}
-			if isManagementOrControlDeviceMapRole18793(cfg, name) {
+			if isManagementOrControlDeviceMapRole18793(cfg, name, dataplaneMembers) {
 				continue
 			}
 			candidates = append(candidates, dmCandidate{name: name, class: class})

@@ -183,7 +183,7 @@ var controlPlaneNetdevNameClasses = []struct {
 // the XDP attach-set exclusion, and the userspace ingress exclusion cannot
 // disagree about which names are never adjudicated.
 func ControlPlaneNetdevNameClass(name string) (class string, ok bool) {
-	base := strings.TrimSpace(name)
+	base := name
 	if idx := strings.IndexByte(base, '.'); idx >= 0 {
 		base = base[:idx]
 	}
