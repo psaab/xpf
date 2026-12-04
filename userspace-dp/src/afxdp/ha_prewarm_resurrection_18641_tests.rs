@@ -134,6 +134,7 @@ fn activate(coordinator: &Coordinator, shape: Shape) {
 /// Drain the worker queue into an existing worker table, the way the worker
 /// loop does: in queue order, under the now-current HA runtime.
 fn drain_into(a: &Activation, worker_sessions: &mut SessionTable) {
+    a.coordinator.deferred_prewarm.wait_idle_for_test();
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let ha_state = a.coordinator.ha.rg_runtime.load_full();
     let mut scratch = VecDeque::new();
@@ -306,12 +307,7 @@ fn assert_delete_at_seam_is_not_undone(
             WorkerCommand::UpsertSynced(entry) if entry.key == a.reverse => {
                 "UpsertSynced(reverse)".to_string()
             }
-            WorkerCommand::PrewarmSynced { entry, .. } if entry.key == a.forward => {
-                "PrewarmSynced(forward)".to_string()
-            }
-            WorkerCommand::PrewarmSynced { entry, .. } if entry.key == a.reverse => {
-                "PrewarmSynced(reverse)".to_string()
-            }
+            WorkerCommand::PrewarmKeys { keys, .. } => format!("PrewarmKeys({})", keys.len()),
             WorkerCommand::DeleteSynced(key) if *key == a.forward => {
                 "DeleteSynced(forward)".to_string()
             }
@@ -499,12 +495,13 @@ fn prewarm_synced_preserves_incarnation_and_split_rg_redirect_carry_19145() {
 
     // Activate RG2 (the reverse's RG) while owner RG1 stays inactive.
     activate(&a.coordinator, Shape::SplitReverseActivates);
+    a.coordinator.deferred_prewarm.wait_idle_for_test();
     assert!(
-        a.commands.lock().expect("commands").iter().any(|cmd| matches!(
-            cmd,
-            WorkerCommand::PrewarmSynced { entry, .. } if entry.key == a.forward
-        )),
-        "FIXTURE: split-RG activation must queue PrewarmSynced for the forward"
+        a.commands.lock().expect("commands").iter().any(|cmd| {
+            cmd.prewarm_keys()
+                .is_some_and(|keys| keys.iter().any(|item| item.key == a.forward))
+        }),
+        "FIXTURE: split-RG activation must queue PrewarmKeys for the forward"
     );
 
     drain_into(&a, &mut worker_sessions);
@@ -651,9 +648,10 @@ fn reverse_prewarm_skips_when_scoped_delete_removed_forward_before_companion_191
     };
 
     // Discard the import's own UpsertSynced so the worker starts empty and
-    // receives ONLY the activation's [PrewarmSynced(forward), PrewarmSynced(reverse)].
+    // receives ONLY the activation's deferred PrewarmKeys([forward, reverse]).
     a.commands.lock().expect("commands").clear();
     activate(&a.coordinator, Shape::OwnerActivates);
+    a.coordinator.deferred_prewarm.wait_idle_for_test();
     assert!(
         a.coordinator.synced_session_contains(&forward)
             && a.coordinator.synced_session_contains(&reverse),

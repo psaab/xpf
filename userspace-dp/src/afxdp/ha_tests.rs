@@ -308,8 +308,18 @@ fn test_worker_handle(commands: Arc<Mutex<VecDeque<WorkerCommand>>>) -> WorkerHa
 
 #[test]
 fn update_ha_state_prewarms_split_rg_reverse_sessions_on_activation() {
+    use crate::afxdp::bpf_map::{RECORDER_ONLY_MAP_FD, clear_session_map_writes, session_map_writes};
+
     let mut coordinator = Coordinator::new();
     coordinator.set_forwarding_for_test(test_forwarding_state_split_rgs());
+    coordinator
+        .bpf_maps
+        .store(Arc::new(crate::afxdp::coordinator::BpfMaps {
+            session_map_fd: Some(crate::afxdp::bpf_map::OwnedFd {
+                fd: RECORDER_ONLY_MAP_FD,
+            }),
+            ..Default::default()
+        }));
     let worker_commands = Arc::new(Mutex::new(VecDeque::new()));
     coordinator.workers.register(
         0,
@@ -369,8 +379,12 @@ fn update_ha_state_prewarms_split_rg_reverse_sessions_on_activation() {
             },
         ])
         .expect("seed initial HA state");
+    coordinator.deferred_prewarm.wait_idle_for_test();
     worker_commands.lock().expect("commands").clear();
+    clear_session_map_writes();
 
+    // #18641 (B1): pause the deferred executor to assert exact AT-REPLY state.
+    coordinator.deferred_prewarm.pause_for_test();
     coordinator
         .update_ha_state(&[
             HAGroupStatus {
@@ -394,18 +408,69 @@ fn update_ha_state_prewarms_split_rg_reverse_sessions_on_activation() {
         .expect("shared sessions")
         .get(&reverse_key)
         .cloned()
-        .expect("reverse entry");
+        .expect("reverse entry must be in shared map at reply");
     assert!(reverse.metadata.is_reverse);
     assert_eq!(reverse.metadata.owner_rg_id, 2);
-    let commands = worker_commands.lock().expect("commands");
-    assert_eq!(commands.len(), 3);
-    assert!(matches!(
-        commands.front(),
-        Some(WorkerCommand::RefreshOwnerRGS { owner_rgs }) if owner_rgs == &vec![1]
-    ));
-    assert!(commands.iter().any(|command| command
-        .synced_upsert()
-        .is_some_and(|session| session.metadata.is_reverse && session.metadata.owner_rg_id == 2)));
+    // #18641 (B1) + #287/#524: reverse steering row MUST be written in-request
+    // BEFORE SetRGActive returns, not deferred with worker replica installs.
+    assert!(
+        session_map_writes()
+            .iter()
+            .rev()
+            .find(|r| r.key == reverse_key)
+            .is_some_and(|r| r.value.is_some()),
+        "split-RG reverse steering row must be present at SetRGActive reply"
+    );
+    {
+        let commands = worker_commands.lock().expect("commands");
+        assert_eq!(
+            commands.len(),
+            1,
+            "at reply only RefreshOwnerRGS may be queued; worker prewarm is deferred"
+        );
+        assert!(matches!(
+            commands.front(),
+            Some(WorkerCommand::RefreshOwnerRGS { owner_rgs }) if owner_rgs == &vec![1]
+        ));
+        assert!(
+            commands.iter().all(|c| c.synced_upsert().is_none()),
+            "zero per-entry UpsertSynced may be queued at reply"
+        );
+    }
+
+    // Resume the background FIFO executor and verify deferred PrewarmKeys
+    // delivers both forward and reverse keys and installs the split-RG reverse.
+    coordinator.deferred_prewarm.resume_for_test();
+    coordinator.deferred_prewarm.wait_idle_for_test();
+    {
+        let commands = worker_commands.lock().expect("commands");
+        assert!(
+            commands.iter().any(|cmd| cmd.prewarm_keys().is_some_and(|keys| {
+                keys.iter().any(|item| item.key == reverse_key)
+            })),
+            "deferred PrewarmKeys must carry the split-RG reverse key"
+        );
+    }
+    let mut worker_sessions = SessionTable::new();
+    let ha_state = coordinator.ha.rg_runtime.load_full();
+    let mut scratch = VecDeque::new();
+    let _ = apply_worker_commands(
+        &worker_commands,
+        &mut worker_sessions,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &coordinator.forwarding,
+        &ha_state,
+        coordinator.dynamic_neighbors_ref(),
+        0,
+        &mut scratch,
+    );
+    let (_, rev_meta, _) = worker_sessions
+        .entry_with_origin(&reverse_key)
+        .expect("worker must install split-RG reverse from deferred PrewarmKeys");
+    assert!(rev_meta.is_reverse);
+    assert_eq!(rev_meta.owner_rg_id, 2);
 }
 
 #[test]
@@ -470,6 +535,7 @@ fn update_ha_state_demotion_recovers_from_poisoned_worker_command_mutex() {
             ..HAGroupStatus::default()
         }])
         .expect("seed active HA state");
+    coordinator.deferred_prewarm.wait_idle_for_test();
     for queue in &worker_queues {
         queue.lock().expect("commands").clear();
     }
@@ -653,17 +719,17 @@ fn prewarm_recovers_from_poisoned_shared_session_mutex() {
         .expect("reverse companion must survive a poisoned shared lock");
     assert!(reverse.metadata.is_reverse);
 
-    // The worker also received the reverse UpsertSynced (promotion was not
+    // The worker also received the reverse PrewarmKeys item (promotion was not
     // silently dropped).
     let commands = worker_commands
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(
-        // #19145: the prewarm restores through `PrewarmSynced`.
+        // #18641 (B1): the prewarm restores through chunked `PrewarmKeys`.
         commands.iter().any(|command| command
-            .synced_upsert()
-            .is_some_and(|session| session.metadata.is_reverse)),
-        "worker must receive the recovered reverse restore"
+            .prewarm_keys()
+            .is_some_and(|keys| keys.iter().any(|item| item.key == reverse_key))),
+        "worker must receive the recovered reverse restore key"
     );
 }
 
@@ -12735,16 +12801,17 @@ fn pbr_stamped_split_rg_reverse_prewarm_uses_native_table_12086() {
         .expect("activation must synthesize the reverse companion");
     assert!(reverse.metadata.is_reverse);
     assert_eq!(reverse.metadata.owner_rg_id, 2);
+    coordinator.deferred_prewarm.wait_idle_for_test();
     assert!(
         worker_commands
             .lock()
             .expect("commands")
             .iter()
             .any(|command| {
-                // #19145: the prewarm restores through `PrewarmSynced`.
-                command.synced_upsert().is_some_and(|session| {
-                    session.metadata.is_reverse && session.metadata.owner_rg_id == 2
-                })
+                // #18641 (B1): deferred prewarm restores through `PrewarmKeys`.
+                command
+                    .prewarm_keys()
+                    .is_some_and(|keys| keys.iter().any(|item| item.key == reverse_key))
             }),
         "activation of RG 2 must enqueue its reverse companion for prewarm",
     );
@@ -13637,3 +13704,7 @@ mod prewarm_resurrection_18641;
 // #19145: the activation cost bench (ignored; run in release).
 #[path = "ha_activation_cost_bench_19145_tests.rs"]
 mod activation_cost_bench_19145;
+// #18641 step 2 (B1): deferred key-based prewarm, epoch fence, resurrection
+// prevention, and install parity.
+#[path = "prewarm_b1_18641_tests.rs"]
+mod session_prewarm_b1_18641;

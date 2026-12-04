@@ -1179,14 +1179,120 @@ impl std::fmt::Debug for SharedSessionsHandle {
     }
 }
 
+/// #18641 (B1): shared per-RG epoch table handle carried by `PrewarmKeys` so
+/// workers re-check every activated RG's epoch (`Ordering::Acquire`) as
+/// defense in depth before applying deferred keys.
+#[derive(Clone)]
+pub(in crate::afxdp) struct RgEpochsHandle(
+    pub(in crate::afxdp) Arc<[std::sync::atomic::AtomicU32; MAX_RG_EPOCHS]>,
+);
+
+impl std::fmt::Debug for RgEpochsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RgEpochsHandle")
+    }
+}
+
+/// #18641 (B1): live HA runtime handle carried by `PrewarmKeys` so workers
+/// re-check `rg_runtime` activity (not a stale loop-top snapshot) as defense
+/// in depth before applying deferred keys.
+#[derive(Clone)]
+pub(in crate::afxdp) struct HaRuntimeHandle(
+    pub(in crate::afxdp) Arc<arc_swap::ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
+);
+
+impl std::fmt::Debug for HaRuntimeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HaRuntimeHandle")
+    }
+}
+
+/// #18641 (B1) + #19030: handle to `SharedSessionOwnerRgIndexes::unowned_local_authority`
+/// so a worker restoring a forward `SharedPromote` row clears any post-respawn
+/// unowned mark under the same `shared_sessions` lock hold.
+#[derive(Clone)]
+pub(in crate::afxdp) struct UnownedLocalAuthorityHandle(
+    pub(in crate::afxdp) Arc<super::session_index::UnownedLocalAuthorityIndex>,
+);
+
+impl std::fmt::Debug for UnownedLocalAuthorityHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnownedLocalAuthorityHandle")
+    }
+}
+
+/// #18641 (B1): one deferred activation-prewarm key item. Carries ONLY the key
+/// (never a snapshot `SyncedSessionEntry`), plus:
+/// - `forward_key`: for a synthesized reverse, its forward companion key so the
+///   worker verifies both halves + incarnation under ONE `shared_sessions` lock
+///   hold (#19145 Seat 1 split-lock delete guard);
+/// - `restore_shared_promote_incarnation`: `Some((session_id, generation))` ONLY
+///   when a forward row was already `SessionOrigin::SharedPromote` at activation
+///   collect time AND owned by an activated RG of this batch. Binding to the
+///   collect-time incarnation prevents live-traffic promotion of a `SyncImport`
+///   row OR of a replacement incarnation B promoted on Worker 0 during the
+///   deferred window from cloning `SharedPromote` onto siblings, and prevents
+///   cross-RG split-RG forwards from restoring `SharedPromote`;
+/// - `owner_rg_id` / `owner_rg_epoch`: the row's owner RG and its `rg_epochs`
+///   value at activation collect time so split-RG items owned by a non-batch RG
+///   are also fenced if that owner RG demotes while the batch's RG stays active;
+/// - `batch_rg_id`: which activated RG owns this deferred job partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) struct PrewarmKeyItem {
+    pub(in crate::afxdp) key: SessionKey,
+    pub(in crate::afxdp) forward_key: Option<SessionKey>,
+    pub(in crate::afxdp) restore_shared_promote_incarnation: Option<(u64, u64)>,
+    pub(in crate::afxdp) owner_rg_id: i32,
+    pub(in crate::afxdp) owner_rg_epoch: u32,
+    pub(in crate::afxdp) batch_rg_id: i32,
+}
+
+/// #18641 (B1): shared immutable context for one RG-activation deferred
+/// prewarm job. Allocated once per activated-RG job and shared across every
+/// chunk and every live worker via `Arc` (zero per-worker Vec cloning).
+#[derive(Debug)]
+pub(in crate::afxdp) struct PrewarmBatchContext {
+    /// All activated RG IDs covered by this job (including out-of-range RGs
+    /// `<= 0` or `>= MAX_RG_EPOCHS`, #2466).
+    pub(in crate::afxdp) activated_rgs: Vec<i32>,
+    /// Post-bump `(rg_id, expected_epoch)` pairs (indexed via
+    /// `flow_cache::rg_epoch_index`, so out-of-range RGs fence on `rg_epochs[0]`).
+    pub(in crate::afxdp) activated_epochs: Vec<(i32, u32)>,
+    pub(in crate::afxdp) rg_epochs: RgEpochsHandle,
+    pub(in crate::afxdp) rg_runtime: HaRuntimeHandle,
+    pub(in crate::afxdp) shared: SharedSessionsHandle,
+    pub(in crate::afxdp) unowned_local_authority: UnownedLocalAuthorityHandle,
+}
+
+impl WorkerCommand {
+    /// #7201 + #18641 (B1): work weight of this command against
+    /// `WORKER_COMMAND_DRAIN_BUDGET`. Every single-entry command costs `1`;
+    /// a `PrewarmKeys` batch costs its key count (at least `1`) so a burst of
+    /// back-to-back prewarm chunks stays bounded to at most 256 key installs
+    /// per worker poll pass and never stalls AF_XDP ring service.
+    #[inline]
+    pub(in crate::afxdp) fn drain_budget_cost(&self) -> usize {
+        match self {
+            Self::PrewarmKeys { keys, .. } => keys.len().max(1),
+            _ => 1,
+        }
+    }
+}
+
 #[cfg(test)]
 impl WorkerCommand {
-    /// The synced entry an `UpsertSynced` or a `PrewarmSynced` carries: the
-    /// two install the same way, and a cell about what was queued for install
-    /// must not care which one the producer used (#19145).
+    /// The synced entry carried by an `UpsertSynced`.
     pub(in crate::afxdp) fn synced_upsert(&self) -> Option<&SyncedSessionEntry> {
         match self {
-            Self::UpsertSynced(entry) | Self::PrewarmSynced { entry, .. } => Some(entry),
+            Self::UpsertSynced(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// #18641 (B1): the deferred prewarm key slice carried by `PrewarmKeys`.
+    pub(in crate::afxdp) fn prewarm_keys(&self) -> Option<&[PrewarmKeyItem]> {
+        match self {
+            Self::PrewarmKeys { keys, .. } => Some(keys.as_ref()),
             _ => None,
         }
     }
@@ -1195,21 +1301,15 @@ impl WorkerCommand {
 #[derive(Clone, Debug)]
 pub(in crate::afxdp) enum WorkerCommand {
     UpsertSynced(SyncedSessionEntry),
-    /// #19145: an RG-activation prewarm restore. It is applied exactly like
-    /// `UpsertSynced`, but only while `shared` still holds the entry's exact
-    /// [`SharedIncarnation`] (and, for a synthesized reverse, `forward_guard`'s
-    /// forward key and incarnation too — checked under the SAME shared-lock
-    /// hold so a split-lock `DeleteSyncedConditional` removal of forward then
-    /// reverse cannot strand an orphaned reverse on the worker). The prewarm
-    /// builds these from a snapshot. A delete that lands after the snapshot
-    /// pushes its `DeleteSynced`/`DeleteSyncedConditional` AHEAD of them, and
-    /// an unconditional upsert re-installed the closed session. A delete that
-    /// lands after the worker's check pushes its delete later in the same
-    /// FIFO, so it still removes the install.
-    PrewarmSynced {
-        entry: SyncedSessionEntry,
-        shared: SharedSessionsHandle,
-        forward_guard: Option<(SessionKey, SharedIncarnation)>,
+    /// #18641 (B1): chunked batch of deferred RG-activation prewarm keys,
+    /// pushed by the single FIFO background executor AFTER `update_ha_state`
+    /// returns. Carries keys (never snapshot entries) and a shared epoch/HA
+    /// fence context; the worker re-checks `rg_epochs` + `rg_runtime` and
+    /// materializes each live key from the CURRENT shared map (skipping any
+    /// absent key so a deleted session can never be resurrected).
+    PrewarmKeys {
+        keys: Arc<[PrewarmKeyItem]>,
+        context: Arc<PrewarmBatchContext>,
     },
     InstallPptpAssociation(crate::session::pptp::PptpCall),
     UpsertLocal(SyncedSessionEntry),

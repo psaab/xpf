@@ -704,7 +704,7 @@ pub(in crate::afxdp) fn replay_late_synced_sessions(
     pending.retain(|command| {
         !matches!(
             command,
-            WorkerCommand::UpsertSynced(_) | WorkerCommand::PrewarmSynced { .. }
+            WorkerCommand::UpsertSynced(_) | WorkerCommand::PrewarmKeys { .. }
         )
     });
     for entry in entries {

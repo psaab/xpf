@@ -2066,7 +2066,7 @@ poison-recovery arm is shared with the crate-wide pattern, not the
 
 ## RG-activation prewarm dedup is O(N+M) (#4069)
 
-`prewarm_reverse_synced_sessions_for_owner_rgs` runs on the failover critical
+`prewarm_reverse_synced_sessions_in_request` runs on the failover critical
 path during RG activation. It unions the forward owner-RG session keys (M)
 with the narrower reverse-prewarm keys (N) before restoring forward entries
 and synthesizing reverse companions.
@@ -2150,17 +2150,63 @@ layer is now fenced against that.
 exact forward `SharedIncarnation` it came from is present, checked under the
 insert's own lock hold.
 
-**Worker restores** (`WorkerCommand::PrewarmSynced`):
-- They delegate to `handle_upsert_synced_command` (preserving `#19173`'s
-  `install_epoch` carry and `#19191`'s split-RG `FabricRedirect` carry),
-  gated on the shared map (carried as a `SharedSessionsHandle`) still
-  holding the exact `SharedIncarnation` when the worker applies them.
-- Synthesized reverse restores also carry `forward_guard: Some((forward_key,
-  forward_incarnation))` and verify BOTH halves under ONE `shared_sessions`
-  lock hold, closing the split-lock removal window against
-  `DeleteSyncedConditional` (`peer_mirror_scoped`).
-- A delete after that check pushed its `DeleteSynced`/`DeleteSyncedConditional`
-  later in the same queue, so it still removes the install.
+**Worker restores** (`WorkerCommand::PrewarmKeys`, #18641 step 2 B1 replacing
+per-entry `PrewarmSynced`):
+- `handle_activated_rgs` keeps `rg_epochs` bumps + `rg_runtime.store`,
+  `RefreshOwnerRGS`, reverse synthesis + `publish_shared_reverse_session_if`,
+  and every steering publish (reverses, R-only forwards, and S republish)
+  synchronous in-request.
+- Per-worker forward and reverse replica installs are deferred after
+  `update_ha_state` returns via a single FIFO background executor
+  (`ha/deferred_prewarm.rs`, `xpf-prewarm-b1`). The executor defers **keys
+  only** (`PrewarmKeyItem { key, forward_key, restore_shared_promote_incarnation,
+  owner_rg_id, owner_rg_epoch, batch_rg_id }`, never snapshot entries), chunked
+  to `PREWARM_KEYS_CHUNK_SIZE = 64` inside immutable `Arc` batches. `stop_and_join`
+  sets a cancellation flag checked between chunks in
+  `enqueue_prewarm_keys_for_workers` so teardown aborts in-flight jobs without
+  pushing onto stopping workers; an RAII guard resets `in_flight` on unwind,
+  and a `spawn_supervised_aux` failure drains all queued jobs inline.
+- **Epoch fence:** `update_ha_state` captures every activated RG's post-bump
+  `rg_epochs[rg]` under `ha_mutex`. Before pushing each chunk to each worker,
+  the executor acquires that worker's queue mutex, re-reads `rg_epochs`
+  (`Ordering::Acquire`) STILL under that lock, and aborts the remainder of the
+  job if any epoch moved; otherwise it pushes via `#7201` `push_bounded`.
+- **Worker apply (`handle_prewarm_keys_command`):** re-checks `rg_epochs`
+  (via `flow_cache::rg_epoch_index`, fencing out-of-range RGs `<= 0` or
+  `>= MAX_RG_EPOCHS` on `rg_epochs[0]`, #2466) and live `rg_runtime` activity
+  (defense in depth), plus per-item cross-RG epoch/activity fencing for
+  split-RG forwards owned by a non-batch RG (blocking every non-cluster-synced,
+  non-`TunOrigin` origin — including `SharedPromote`, `WorkerLocalImport`,
+  `MissingNeighborSeed`, and `FabricPuntSeed` — when its owner RG is inactive).
+  Takes ONE short `shared_sessions` lock per chunk, skips any absent key
+  (preventing resurrection of sessions deleted after reply), verifies both
+  reverse and forward companion AND incarnation (`session_id`, plus `generation`
+  when `session_id == 0`) under the same lock hold (#19145 Seat 1 split-lock
+  `DeleteSyncedConditional` guard), preserves `SharedPromote` (#15950) ONLY
+  when collect-time `restore_shared_promote_incarnation` matches the current
+  row's `(session_id, generation)` AND is owned by this batch's fenced RG (so a
+  live-traffic promotion or replacement incarnation promoted during the deferred
+  window installs as `WorkerLocalImport` on siblings), delegates to
+  `handle_upsert_synced_command` (preserving `#10612` stale-replay fence,
+  `#10582` clobber guard, `#19063` restore fence, `#19173` install-epoch
+  carry, and `#19191` split-RG `FabricRedirect` carry), and clears `#19030`
+  `unowned_local_authority` ONLY AFTER local authority is actually installed.
+  Multi-RG activations enqueue one `DeferredPrewarmJob` per activated RG so
+  demoting one RG never aborts still-active RGs. `drain_bounded_into_with_limit`
+  accounts each `PrewarmKeys` batch's key count toward
+  `WORKER_COMMAND_DRAIN_BUDGET` (256), bounding per-poll work so workers never
+  stall AF_XDP rings.
+- **Cells:** `prewarm_b1_18641_tests.rs` (at-reply contract, epoch fence +
+  inside-lock mutant guard, resurrection prevention, install parity including
+  replica-materialized-first `#19063`, overlapping FIFO + per-poll drain
+  budget, split-RG cross-RG demotion race, inactive-RG seed/`WorkerLocalImport`
+  blocking, live-traffic promotion + incarnation-bound `SharedPromote`
+  preservation on siblings, reverse stale-incarnation parity `#19145` Seat 1,
+  multi-RG partial demote + out-of-range RG 16 `#2466` fence + non-speculative
+  `#19030` `unowned_local_authority` clear under pre-`set_ha` pause, valid-zone
+  reply-alias refusal, and post-queue RG demote, plus `stop_and_join` in-flight
+  chunk cancellation) plus `ha_prewarm_resurrection_18641_tests.rs` and
+  `ha_tests.rs::update_ha_state_prewarms_split_rg_reverse_sessions_on_activation`.
 
 **Lock order: shared-session → `coordinator_publication` (#19147) → registry
 holdings shard → registry row shard.** No code takes a shared-ops lock while
@@ -2202,7 +2248,7 @@ it is derived from `entry.decision.nat` — so a replace that changes the NAT
 decision can strand an alias. Different axis, not addressed here.)
 
 **The two directions are not symmetric, and that is the whole design.**
-`prewarm_reverse_synced_sessions_for_owner_rgs` re-derives each candidate's
+`prewarm_reverse_synced_sessions_in_request` re-derives each candidate's
 reverse companion under live tables and re-checks `owner_rg_set.contains(..)`
 before keeping anything, so an EXTRA bucket costs one discarded re-synthesis. A
 MISSING bucket is never checked at all — the key does not enter the candidate
@@ -3066,7 +3112,8 @@ authority to emit expiry `Close`, HA delete, or RT_FLOW `SESSION_CLOSE`.
   count (`types/session_index.rs`). Marked in `stop_inner(false)` and
   `replay_synced_sessions`; cleared on `publish_shared_session`,
   `remove_shared_session_if`, `demote_shared_owner_rgs`, `clear`, and
-  `prewarm_reverse_synced_sessions_for_owner_rgs` restoring `SharedPromote`.
+  `handle_prewarm_keys_command` (via `prewarm_reverse_synced_sessions_in_request`)
+  restoring `SharedPromote`.
   In steady state (`count == 0`), `WorkerLocalImport` hits and shared-map
   publishes/removals pay a single atomic load and zero mutexes.
 - **Re-earn path (`session_glue/promote.rs`, `session_glue/materialize.rs`, `session_glue/commands/upsert_synced.rs`):**

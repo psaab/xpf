@@ -80,7 +80,7 @@ pub(in crate::afxdp) use neighbor_manager::{
     WARM_SWEEP_RATE_LIMIT_NS,
 };
 pub(in crate::afxdp) use session_manager::SessionManager;
-use supervisor::spawn_supervised_aux;
+pub(in crate::afxdp) use supervisor::spawn_supervised_aux;
 #[cfg(test)]
 pub(in crate::afxdp) use wg_control::tun_origin::{
     build_wg_tun_origin_entries, parse_wg_tun_origin_flow, publish_wg_tun_origin_entries,
@@ -683,6 +683,9 @@ pub struct Coordinator {
     /// Per-RG epoch counters for O(1) flow cache invalidation on demotion.
     /// Shared with all worker threads; bumped atomically on demotion/activation.
     pub(crate) rg_epochs: Arc<[AtomicU32; MAX_RG_EPOCHS]>,
+    /// #18641 (B1): single FIFO background executor for deferred RG-activation
+    /// `WorkerCommand::PrewarmKeys` fan-out. Joined on `stop_inner` and `Drop`.
+    pub(in crate::afxdp) deferred_prewarm: crate::afxdp::ha::DeferredPrewarmExecutor,
     // #6242: the former horizontal per-worker owners `worker_panics` (#925),
     // `worker_exception_rings` and `worker_last_resolution` (#5289) — three
     // `BTreeMap<u32, Arc<...>>` keyed by `worker_id` in parallel with
@@ -804,6 +807,7 @@ impl Coordinator {
             cos_owner_worker_by_queue: BTreeMap::new(),
             last_cache_flush_at: Arc::new(AtomicU64::new(0)),
             rg_epochs: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
+            deferred_prewarm: crate::afxdp::ha::DeferredPrewarmExecutor::new(),
             // #6242: per-worker panic / exception-ring / last-resolution slots
             // now live on `WorkerManager.records` (initialised by
             // `WorkerManager::new`), not on three sibling Coordinator maps.
@@ -1329,6 +1333,10 @@ impl Coordinator {
     }
 
     pub(crate) fn stop_inner(&mut self, clear_synced_state: bool) {
+        // #18641 (B1): stop and join the deferred RG-activation prewarm
+        // executor BEFORE tearing down workers or clearing synced state so a
+        // retired activation job cannot push `PrewarmKeys` after stop.
+        self.deferred_prewarm.stop_and_join(true);
         // #15966r7: worker-set rebuild resets the PPTP epoch tracker.
         // Advance the epoch so any view published before this stop (e.g. a
         // candidate that fails bring-up) can never share an epoch with the

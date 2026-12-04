@@ -7,7 +7,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+mod deferred_prewarm;
 mod state;
+pub(in crate::afxdp) use deferred_prewarm::{DeferredPrewarmExecutor, DeferredPrewarmJob};
 mod counter_query;
 mod export;
 mod session_domain;

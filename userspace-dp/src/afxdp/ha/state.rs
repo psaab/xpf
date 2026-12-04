@@ -60,22 +60,42 @@ impl crate::afxdp::Coordinator {
         // These bumps replace the previously-after-store demote loop and
         // the handle_activated_rgs activation loop (removed below) so each
         // RG is incremented exactly once per transition.
+        let mut demoted_out_of_range = false;
         for rg_id in &demoted_rgs {
             let idx = *rg_id as usize;
-            if idx > 0 && idx < MAX_RG_EPOCHS {
+            if *rg_id > 0 && idx < MAX_RG_EPOCHS {
                 self.rg_epochs[idx].fetch_add(1, Ordering::Release);
+            } else {
+                demoted_out_of_range = true;
             }
         }
+        if demoted_out_of_range {
+            // #2466 + #18641 (B1): out-of-range RGs (`rg <= 0` or
+            // `rg >= MAX_RG_EPOCHS`) share the node-level `rg_epochs[0]` slot.
+            // Bumping it on demotion fences deferred `PrewarmKeys` jobs for
+            // those RGs under the same worker-queue lock ordering.
+            self.rg_epochs[0].fetch_add(1, Ordering::Release);
+        }
+        let mut activated_epochs: BTreeMap<i32, u32> = BTreeMap::new();
         for rg_id in &activated_rgs {
             let idx = *rg_id as usize;
-            if idx > 0 && idx < MAX_RG_EPOCHS {
-                self.rg_epochs[idx].fetch_add(1, Ordering::Release);
+            if *rg_id > 0 && idx < MAX_RG_EPOCHS {
+                let prev = self.rg_epochs[idx].fetch_add(1, Ordering::Release);
+                activated_epochs.insert(*rg_id, prev.wrapping_add(1));
             }
         }
         if !activated_rgs.is_empty() {
             // Node-level "started forwarding something" edge so the
             // standby self-heal can release HELD owner_rg_id==0 entries.
-            self.rg_epochs[0].fetch_add(1, Ordering::Release);
+            let node_epoch = self.rg_epochs[0]
+                .fetch_add(1, Ordering::Release)
+                .wrapping_add(1);
+            for rg_id in &activated_rgs {
+                let idx = *rg_id as usize;
+                if *rg_id <= 0 || idx >= MAX_RG_EPOCHS {
+                    activated_epochs.insert(*rg_id, node_epoch);
+                }
+            }
         }
         let state = Arc::new(state);
         self.ha.rg_runtime.store(Arc::clone(&state));
@@ -174,7 +194,7 @@ impl crate::afxdp::Coordinator {
                 // to get wrong during a failover post-mortem.
                 lock_shared_recover(&self.sessions.synced).len(),
             );
-            self.handle_activated_rgs(&activated_rgs, &state, now_secs);
+            self.handle_activated_rgs(&activated_rgs, activated_epochs, &state, now_secs);
         }
         Ok(())
     }
@@ -200,6 +220,7 @@ impl crate::afxdp::Coordinator {
     fn handle_activated_rgs(
         &self,
         activated_rgs: &[i32],
+        activated_epochs: BTreeMap<i32, u32>,
         current: &BTreeMap<i32, HAGroupRuntime>,
         now_secs: u64,
     ) {
@@ -232,6 +253,14 @@ impl crate::afxdp::Coordinator {
         // not prewarmed (or shed-counted but pushed).
         let records = self.workers.records();
         let live_commands = Self::collect_live_worker_commands(&records);
+        let live_prewarm_workers: Vec<crate::afxdp::shared_ops::DeferredPrewarmWorker> = records
+            .values()
+            .filter(|rec| !rec.is_dead())
+            .map(|rec| crate::afxdp::shared_ops::DeferredPrewarmWorker {
+                commands: Arc::clone(&rec.handle.commands),
+                runtime_atomics: Some(Arc::clone(&rec.handle.runtime_atomics)),
+            })
+            .collect();
         for (worker_id, rec) in records.iter() {
             // Dead workers were already shed (and counted, Refresh share
             // included) by the collect above — skip without counting again.
@@ -297,19 +326,23 @@ impl crate::afxdp::Coordinator {
         // (userspace-xdp/src/lib.rs). So these phases sit on the
         // crash-takeover path either way.
         let prewarm_started = std::time::Instant::now();
-        let prewarm = prewarm_reverse_synced_sessions_for_owner_rgs(
+        let prewarm_outcome = prewarm_reverse_synced_sessions_in_request(
             &self.sessions.synced,
             &self.sessions.nat,
             &self.sessions.forward_wire,
             &self.sessions.owner_rg_indexes,
-            &live_commands,
+            live_commands.len(),
             session_map,
             &self.forwarding,
             current,
             self.dynamic_neighbors_ref(),
+            &self.rg_epochs,
             activated_rgs,
             now_secs,
         );
+        let prewarm = prewarm_outcome.timings;
+        let deferred_keys = prewarm_outcome.deferred_keys;
+        let deferred_key_count = deferred_keys.len();
         let prewarm_elapsed = prewarm_started.elapsed();
         let mut republished = 0;
         let mut republish_elapsed = std::time::Duration::ZERO;
@@ -332,7 +365,7 @@ impl crate::afxdp::Coordinator {
         // ALWAYS, so an activation that republished nothing still reports
         // where its prewarm went. The crash-takeover A/B reads it.
         eprintln!(
-            "xpf-ha: RG activation {:?} timing: prewarm {} us (collect {} us; {} forwards: steering {} us for {} publishes, fanout {} us; {} reverses: shared {} us, steering {} us, fanout {} us; {} workers), republish {} us for {} entries",
+            "xpf-ha: RG activation {:?} timing: prewarm {} us (collect {} us; {} forwards: steering {} us for {} publishes, fanout {} us; {} reverses: shared {} us, steering {} us, fanout {} us; {} workers; {} deferred_keys), republish {} us for {} entries",
             activated_rgs,
             prewarm_elapsed.as_micros(),
             prewarm.collect.as_micros(),
@@ -345,9 +378,55 @@ impl crate::afxdp::Coordinator {
             prewarm.reverse_steering.as_micros(),
             prewarm.reverse_fanout.as_micros(),
             prewarm.workers,
+            deferred_key_count,
             republish_elapsed.as_micros(),
             republished,
         );
+        // #18641 (B1): enqueue deferred per-worker key installs onto the single
+        // FIFO background executor, partitioned ONE job per activated RG so
+        // demoting RG2 in a multi-RG `[RG1, RG2]` activation never aborts
+        // still-active RG1. `update_ha_state` returns to Go without waiting for
+        // the per-worker fan-out; the background thread checks each job's
+        // `activated_epochs` (`Ordering::Acquire`) under each worker's queue
+        // lock before pushing each bounded `PrewarmKeys` chunk.
+        if !deferred_keys.is_empty() && !live_prewarm_workers.is_empty() {
+            let mut per_rg_keys: BTreeMap<i32, Vec<crate::afxdp::types::PrewarmKeyItem>> =
+                BTreeMap::new();
+            for item in deferred_keys {
+                per_rg_keys.entry(item.batch_rg_id).or_default().push(item);
+            }
+            for &rg_id in activated_rgs {
+                let Some(rg_keys) = per_rg_keys.remove(&rg_id) else {
+                    continue;
+                };
+                if rg_keys.is_empty() {
+                    continue;
+                }
+                let expected_epoch = activated_epochs.get(&rg_id).copied().unwrap_or_else(|| {
+                    self.rg_epochs[crate::afxdp::flow_cache::rg_epoch_index(rg_id)]
+                        .load(Ordering::Acquire)
+                });
+                let context = Arc::new(crate::afxdp::types::PrewarmBatchContext {
+                    activated_rgs: vec![rg_id],
+                    activated_epochs: vec![(rg_id, expected_epoch)],
+                    rg_epochs: crate::afxdp::types::RgEpochsHandle(Arc::clone(&self.rg_epochs)),
+                    rg_runtime: crate::afxdp::types::HaRuntimeHandle(Arc::clone(
+                        &self.ha.rg_runtime,
+                    )),
+                    shared: SharedSessionsHandle(Arc::clone(&self.sessions.synced)),
+                    unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(
+                        Arc::clone(&self.sessions.owner_rg_indexes.unowned_local_authority),
+                    ),
+                });
+                self.deferred_prewarm
+                    .enqueue(crate::afxdp::ha::DeferredPrewarmJob {
+                        activated_rgs: vec![rg_id],
+                        deferred_keys: rg_keys,
+                        workers: live_prewarm_workers.clone(),
+                        context,
+                    });
+            }
+        }
         // #1636 option C: an RG just became forwarding-active on this
         // node. Repopulate the kernel neighbor cache for the now-active
         // next-hops (entries may have aged to NUD_FAILED while this node

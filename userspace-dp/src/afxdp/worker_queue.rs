@@ -907,16 +907,33 @@ pub(in crate::afxdp) fn drain_bounded_into(
 
 /// Drain a strict FIFO prefix capped by both the ordinary work budget and a
 /// caller's smaller ordering boundary.
+///
+/// #18641 (B1): each `WorkerCommand::PrewarmKeys` batch contributes its key
+/// count (`drain_budget_cost()`) toward `WORKER_COMMAND_DRAIN_BUDGET` so
+/// back-to-back prewarm batches cannot multiply per-poll work past 256 key
+/// installs and stall AF_XDP ring service. At least one command is always
+/// taken when `max_commands > 0` and `!pending.is_empty()` so an oversized
+/// command can never livelock the queue.
 #[inline]
 pub(in crate::afxdp) fn drain_bounded_into_with_limit(
     pending: &mut VecDeque<WorkerCommand>,
     scratch: &mut VecDeque<WorkerCommand>,
     max_commands: usize,
 ) -> bool {
-    let take = pending
+    let cmd_cap = pending
         .len()
         .min(WORKER_COMMAND_DRAIN_BUDGET)
         .min(max_commands);
+    let mut take = 0usize;
+    let mut work_used = 0usize;
+    while take < cmd_cap {
+        let cost = pending[take].drain_budget_cost();
+        if take > 0 && work_used.saturating_add(cost) > WORKER_COMMAND_DRAIN_BUDGET {
+            break;
+        }
+        work_used = work_used.saturating_add(cost);
+        take += 1;
+    }
     scratch.extend(pending.drain(..take));
     !pending.is_empty()
 }

@@ -73,12 +73,8 @@ pub(in crate::afxdp::session_glue) fn dispatch_worker_commands(
             WorkerCommand::UpsertSynced(entry) => {
                 super::handle_upsert_synced_command(ctx, entry);
             }
-            WorkerCommand::PrewarmSynced {
-                entry,
-                shared,
-                forward_guard,
-            } => {
-                super::handle_prewarm_synced_command(ctx, entry, &shared, forward_guard.as_ref());
+            WorkerCommand::PrewarmKeys { keys, context } => {
+                super::handle_prewarm_keys_command(ctx, &keys, &context);
             }
             WorkerCommand::UpsertLocal(entry) => {
                 super::handle_upsert_local(ctx.sessions, entry, ctx.now_ns);

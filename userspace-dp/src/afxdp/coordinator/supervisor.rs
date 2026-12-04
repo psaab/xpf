@@ -55,7 +55,7 @@ pub(super) fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> 
 /// Aux threads only touch `Arc<Mutex<…>>` via the `(b)` pattern, so a
 /// poisoned mutex degrades a single error-recording attempt and
 /// does not cascade.
-pub(super) fn spawn_supervised_aux<S, F>(name: S, body: F) -> std::io::Result<thread::JoinHandle<()>>
+pub(in crate::afxdp) fn spawn_supervised_aux<S, F>(name: S, body: F) -> std::io::Result<thread::JoinHandle<()>>
 where
     S: Into<String>,
     F: FnOnce() + Send + 'static,

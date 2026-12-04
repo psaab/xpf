@@ -1485,6 +1485,7 @@ fn respawn_sync_import_follows_existing_promotion_not_local_reearn_19030() {
         &[1],
         t_p / SEC,
     );
+    fx_prewarm.apply_commands(t_p, &ha_p);
     assert_eq!(
         fx_prewarm
             .coord
@@ -1531,6 +1532,7 @@ fn respawn_sync_import_follows_existing_promotion_not_local_reearn_19030() {
         &[1],
         t_pr / SEC,
     );
+    fx_prewarm_raw.apply_commands(t_pr, &ha_pr);
     assert_eq!(
         fx_prewarm_raw
             .coord

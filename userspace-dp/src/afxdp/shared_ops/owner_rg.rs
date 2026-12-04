@@ -295,25 +295,218 @@ pub(in crate::afxdp) struct PrewarmTimings {
 /// reverse-prewarm index keep their
 /// publish: the split-RG case (#287/#524), where the forward's own owner RG is
 /// not the activated one, so the republish does not reach it.
-pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
+/// #18641 (B1): keys per `WorkerCommand::PrewarmKeys` batch.
+///
+/// 64 keys per chunk fits 4 chunks into `WORKER_COMMAND_DRAIN_BUDGET` (256)
+/// per worker poll pass and keeps 8k sessions (16k forward+reverse keys =
+/// 250 chunks) 16x below `MAX_PENDING_WORKER_COMMANDS` (4096) while cutting
+/// cross-worker `shared_sessions` lock acquisitions by 64x.
+pub(in crate::afxdp) const PREWARM_KEYS_CHUNK_SIZE: usize = 64;
+
+const _: () = assert!(
+    PREWARM_KEYS_CHUNK_SIZE > 0
+        && PREWARM_KEYS_CHUNK_SIZE <= crate::afxdp::worker_queue::WORKER_COMMAND_DRAIN_BUDGET
+);
+
+/// #18641 (B1): output of the synchronous in-request RG-activation prewarm
+/// phase. Steering publishes and shared reverse synthesis/publish have already
+/// completed; `deferred_keys` carries ONLY the keys (never snapshot entries)
+/// for the single FIFO background executor to push to live workers after
+/// `SetRGActive` returns.
+pub(in crate::afxdp) struct PrewarmInRequestOutcome {
+    pub(in crate::afxdp) timings: PrewarmTimings,
+    pub(in crate::afxdp) deferred_keys: Vec<crate::afxdp::types::PrewarmKeyItem>,
+}
+
+/// #18641 (B1): one live worker target handed to the deferred prewarm pusher.
+#[derive(Clone)]
+pub(in crate::afxdp) struct DeferredPrewarmWorker {
+    pub(in crate::afxdp) commands: Arc<Mutex<VecDeque<WorkerCommand>>>,
+    pub(in crate::afxdp) runtime_atomics:
+        Option<Arc<crate::afxdp::worker_runtime::WorkerRuntimeAtomics>>,
+}
+
+/// #18641 (B1): summary returned by [`enqueue_prewarm_keys_for_workers`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(in crate::afxdp) struct DeferredPrewarmPushReport {
+    pub(in crate::afxdp) total_keys: usize,
+    pub(in crate::afxdp) total_chunks: usize,
+    pub(in crate::afxdp) chunks_pushed: usize,
+    pub(in crate::afxdp) chunks_refused: usize,
+    pub(in crate::afxdp) dead_workers_skipped: usize,
+    pub(in crate::afxdp) aborted_epoch_changed: bool,
+    pub(in crate::afxdp) aborted_cancelled: bool,
+}
+
+/// #18641 (B1): verify every activated RG's epoch still matches the post-bump
+/// epoch captured in `update_ha_state` using `Ordering::Acquire`.
+///
+/// Uses `flow_cache::rg_epoch_index` so out-of-range RGs (`rg_id <= 0` or
+/// `rg_id >= MAX_RG_EPOCHS`, #2466) are fenced on the node-level `rg_epochs[0]`
+/// slot rather than left unfenced.
+///
+/// MUST be called while holding the target worker's command-queue mutex so
+/// that it linearizes against `update_ha_state`'s demote path (`rg_epochs`
+/// Release bump -> lock worker queue -> push `DemoteOwnerRGS` -> unlock).
+#[inline]
+pub(in crate::afxdp) fn prewarm_epochs_match(
+    rg_epochs: &[std::sync::atomic::AtomicU32; MAX_RG_EPOCHS],
+    activated_epochs: &[(i32, u32)],
+) -> bool {
+    for &(rg_id, expected_epoch) in activated_epochs {
+        let idx = crate::afxdp::flow_cache::rg_epoch_index(rg_id);
+        if rg_epochs[idx].load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+    }
+    true
+}
+
+/// #18641 (B1): push chunked `WorkerCommand::PrewarmKeys` batches to live
+/// workers under each worker's queue lock + epoch fence.
+///
+/// Before pushing each chunk to each worker:
+/// 1. acquire that worker's queue lock (`lock_recover`),
+/// 2. re-read `rg_epochs` (`Ordering::Acquire`) STILL under that lock,
+/// 3. abort the remainder of the job immediately if ANY epoch moved,
+/// 4. otherwise push via `#7201` `push_bounded`.
+pub(in crate::afxdp) fn enqueue_prewarm_keys_for_workers(
+    deferred_keys: Vec<crate::afxdp::types::PrewarmKeyItem>,
+    workers: &[DeferredPrewarmWorker],
+    context: Arc<crate::afxdp::types::PrewarmBatchContext>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    #[cfg(test)] mut before_lock_hook: Option<&mut dyn FnMut(usize, usize)>,
+) -> DeferredPrewarmPushReport {
+    let total_keys = deferred_keys.len();
+    if total_keys == 0 || workers.is_empty() {
+        return DeferredPrewarmPushReport {
+            total_keys,
+            ..DeferredPrewarmPushReport::default()
+        };
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return DeferredPrewarmPushReport {
+            total_keys,
+            total_chunks: total_keys.div_ceil(PREWARM_KEYS_CHUNK_SIZE),
+            aborted_cancelled: true,
+            ..DeferredPrewarmPushReport::default()
+        };
+    }
+    // Build immutable `Arc<[PrewarmKeyItem]>` chunks once so fanning each
+    // chunk across N workers performs zero per-worker Vec/SessionKey cloning
+    // and zero heap allocation while holding any worker queue mutex.
+    let mut chunks: Vec<Arc<[crate::afxdp::types::PrewarmKeyItem]>> =
+        Vec::with_capacity(total_keys.div_ceil(PREWARM_KEYS_CHUNK_SIZE));
+    let mut iter = deferred_keys.into_iter();
+    loop {
+        let mut batch = Vec::with_capacity(PREWARM_KEYS_CHUNK_SIZE);
+        for _ in 0..PREWARM_KEYS_CHUNK_SIZE {
+            match iter.next() {
+                Some(item) => batch.push(item),
+                None => break,
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        chunks.push(Arc::from(batch));
+    }
+    let total_chunks = chunks.len();
+    let mut report = DeferredPrewarmPushReport {
+        total_keys,
+        total_chunks,
+        ..DeferredPrewarmPushReport::default()
+    };
+
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            report.aborted_cancelled = true;
+            return report;
+        }
+        for (worker_idx, worker) in workers.iter().enumerate() {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                report.aborted_cancelled = true;
+                return report;
+            }
+            if worker
+                .runtime_atomics
+                .as_ref()
+                .is_some_and(|atomics| atomics.dead.load(Ordering::Relaxed))
+            {
+                report.dead_workers_skipped += 1;
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(hook) = before_lock_hook.as_deref_mut() {
+                hook(chunk_idx, worker_idx);
+            }
+            let _ = (chunk_idx, worker_idx);
+            let mut pending = worker_queue::lock_recover(&worker.commands);
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                report.aborted_cancelled = true;
+                return report;
+            }
+            if !prewarm_epochs_match(&context.rg_epochs.0, &context.activated_epochs) {
+                report.aborted_epoch_changed = true;
+                return report;
+            }
+            if worker_queue::push_bounded(
+                &mut pending,
+                WorkerCommand::PrewarmKeys {
+                    keys: Arc::clone(chunk),
+                    context: Arc::clone(&context),
+                },
+            ) {
+                report.chunks_pushed += 1;
+            } else {
+                report.chunks_refused += 1;
+            }
+        }
+    }
+    report
+}
+
+/// Synchronous in-request half of RG-activation prewarm (#18641 Step 1 + B1).
+///
+/// Kept in-request:
+/// - candidate collection under `shared_sessions` + `#10612` stale-replay fence
+/// - reverse companion synthesis
+/// - R-only forward steering publishes (`#287/#524`; S-forwards stay with the
+///   caller's synchronous `republish_bpf_session_entries_for_owner_rgs`)
+/// - reverse `publish_shared_reverse_session_if` (`#19145`) + reverse steering
+///   publish (`#19145`)
+///
+/// Deferred until after `SetRGActive` reply:
+/// - per-worker forward and reverse replica installs, returned as
+///   `deferred_keys` (keys ONLY, never snapshot entries) for the single FIFO
+///   background executor.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#18641: in-request prewarm phase takes coordinator shared maps, forwarding, and HA state"
+)]
+pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_in_request(
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
     shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
-    worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_count: usize,
     session_map: SteeringMap<'_>,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    rg_epochs: &[std::sync::atomic::AtomicU32; MAX_RG_EPOCHS],
     owner_rgs: &[i32],
     now_secs: u64,
-) -> PrewarmTimings {
+) -> PrewarmInRequestOutcome {
     let mut timings = PrewarmTimings {
-        workers: worker_commands.len(),
+        workers: worker_count,
         ..PrewarmTimings::default()
     };
     if owner_rgs.is_empty() {
-        return timings;
+        return PrewarmInRequestOutcome {
+            timings,
+            deferred_keys: Vec::new(),
+        };
     }
     let collect_started = std::time::Instant::now();
     let publish_session_map = session_map.fd >= 0;
@@ -351,7 +544,7 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
     // map and compute from it instead.
     let (forward_entries, reverse_entries) = {
         let sessions = lock_shared_recover(shared_sessions);
-        let mut forward_entries = Vec::new();
+        let mut forward_entries: Vec<(SyncedSessionEntry, i32, u32)> = Vec::new();
         let mut reverse_entries = Vec::new();
         for key in candidate_keys {
             let Some(entry) = sessions.get(&key) else {
@@ -374,6 +567,9 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
             }
             let allow_reverse_prewarm = entry.origin.is_peer_synced()
                 || matches!(entry.origin, SessionOrigin::SharedPromote);
+            let fwd_owner_epoch = rg_epochs
+                [crate::afxdp::flow_cache::rg_epoch_index(entry.metadata.owner_rg_id)]
+            .load(Ordering::Acquire);
             let Some(reverse) = synthesized_synced_reverse_entry(
                 forwarding,
                 ha_state,
@@ -384,15 +580,29 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
                 // Collect forward entry even if reverse can't be synthesized,
                 // as long as the forward session belongs to an activated RG.
                 if owner_rg_set.contains(&entry.metadata.owner_rg_id) {
-                    forward_entries.push(entry.clone());
+                    let batch_rg = entry.metadata.owner_rg_id;
+                    forward_entries.push((entry.clone(), batch_rg, fwd_owner_epoch));
                 }
                 continue;
             };
-            if owner_rg_set.contains(&entry.metadata.owner_rg_id)
-                || owner_rg_set.contains(&reverse.metadata.owner_rg_id)
-            {
-                forward_entries.push(entry.clone());
+            let fwd_in_activated = owner_rg_set.contains(&entry.metadata.owner_rg_id);
+            let rev_in_activated = owner_rg_set.contains(&reverse.metadata.owner_rg_id);
+            if fwd_in_activated || rev_in_activated {
+                let fwd_batch_rg = if fwd_in_activated {
+                    entry.metadata.owner_rg_id
+                } else {
+                    reverse.metadata.owner_rg_id
+                };
+                forward_entries.push((entry.clone(), fwd_batch_rg, fwd_owner_epoch));
                 if allow_reverse_prewarm {
+                    let rev_batch_rg = if rev_in_activated {
+                        reverse.metadata.owner_rg_id
+                    } else {
+                        entry.metadata.owner_rg_id
+                    };
+                    let rev_owner_epoch = rg_epochs
+                        [crate::afxdp::flow_cache::rg_epoch_index(reverse.metadata.owner_rg_id)]
+                    .load(Ordering::Acquire);
                     // #19145: with the forward incarnation it was synthesized
                     // from, so its publish, steering write, and worker restore
                     // can require that forward to still be present.
@@ -400,6 +610,8 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
                         reverse,
                         entry.key.clone(),
                         crate::afxdp::types::SharedIncarnation::of(entry),
+                        rev_batch_rg,
+                        rev_owner_epoch,
                     ));
                 }
             }
@@ -417,21 +629,15 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
         }
     });
     if forward_entries.is_empty() && reverse_entries.is_empty() {
-        return timings;
+        return PrewarmInRequestOutcome {
+            timings,
+            deferred_keys: Vec::new(),
+        };
     }
-    // Push forward entries to workers so their local SessionTables have
-    // the promoted sessions. Without this, workers only have reverse
-    // sessions and incoming traffic on existing flows misses the forward
-    // session lookup.
-    //
-    // Also publish forward sessions to the USERSPACE_SESSIONS BPF map
-    // synchronously (#475). Without this, there is a window between RG
-    // activation and the workers processing UpsertSynced where the XDP
-    // shim has no REDIRECT entry for forward flows. Packets arrive as
-    // session misses and can resolve to HAInactive if the worker hasn't
-    // yet applied the HA state update.
+    let mut deferred_keys =
+        Vec::with_capacity(forward_entries.len().saturating_add(reverse_entries.len()));
     let mut fwd_publish_errors = 0u32;
-    for forward in &forward_entries {
+    for (forward, batch_rg_id, owner_rg_epoch) in &forward_entries {
         let steering_started = std::time::Instant::now();
         // #18641 step 1: a key in S is left to the caller's republish.
         let publish_forward =
@@ -452,65 +658,40 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
         {
             fwd_publish_errors += 1;
             // #1789: fold the activation-prewarm forward publish failures
-            // into the global publish-error total. Semantically identical
-            // to every other counted site (a USERSPACE_SESSIONS publish
-            // that returned Err); the local fwd_publish_errors count is
-            // kept only for the existing one-shot eprintln below, so this
-            // is one increment per failure, not a double count.
+            // into the global publish-error total.
             SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
         }
-        let fanout_started = std::time::Instant::now();
-        timings.forward_steering += fanout_started - steering_started;
-        let mut restored_shared_promote = false;
-        for commands in worker_commands {
-            // #1807: recover-and-push — `if let Ok` silently DROPPED the
-            // activation-prewarm UpsertSynced for a poisoned worker queue.
-            // #15950: raw ForwardFlow/LocalMiss rows need the replica
-            // transform, but a SharedPromote row is locally-owned promoted
-            // authority and must be restored as SharedPromote (its worker
-            // copy is protected by the local-replace guard in upsert).
-            let replica = if forward.origin == SessionOrigin::SharedPromote {
-                forward.clone()
-            } else {
-                synced_replica_entry(forward)
-            };
-            let mut pending = worker_queue::lock_recover(commands);
-            // #19145: applied only while the shared map still holds it.
-            if worker_queue::push_bounded(
-                &mut pending,
-                WorkerCommand::PrewarmSynced {
-                    entry: replica,
-                    shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
-                    forward_guard: None,
-                },
-            ) && forward.origin == SessionOrigin::SharedPromote
-            {
-                restored_shared_promote = true;
-            }
-        }
-        // #19030: RG-activation prewarm restored `SharedPromote` authority onto
-        // live workers (fenced by #19063), so clear any post-respawn unowned
-        // mark for this forward key. Raw `ForwardFlow`/`LocalMiss` rows were
-        // fanned out as `WorkerLocalImport` replicas and stay unowned until a
-        // packet hit re-earns them.
-        if restored_shared_promote
-            && shared_owner_rg_indexes.unowned_local_authority.has_any()
-        {
-            let _sessions = lock_shared_recover(shared_sessions);
-            shared_owner_rg_indexes
-                .unowned_local_authority
-                .remove_under_shared_lock(&forward.key);
-        }
-        timings.forward_fanout += fanout_started.elapsed();
+        timings.forward_steering += steering_started.elapsed();
+        // #18641 (B1): defer ONLY the key (never the snapshot entry) for the
+        // background executor to push to live workers after SetRGActive returns.
+        // Record collect-time `restore_shared_promote_incarnation` only when
+        // this row was ALREADY `SharedPromote` AND owned by the batch's
+        // activated RG, bound to its `(session_id, generation)` so:
+        //  - live-traffic promotion (or replacement incarnation B promoted on a
+        //    worker during the deferred window) never clones `SharedPromote`
+        //    onto sibling workers (Seat 2);
+        //  - split-RG forwards owned by another RG never restore `SharedPromote`
+        //    under this RG's fence (Seat 1).
+        let restore_shared_promote_incarnation = (forward.origin == SessionOrigin::SharedPromote
+            && forward.metadata.owner_rg_id == *batch_rg_id)
+            .then_some((forward.session_id, forward.generation));
+        deferred_keys.push(crate::afxdp::types::PrewarmKeyItem {
+            key: forward.key.clone(),
+            forward_key: None,
+            restore_shared_promote_incarnation,
+            owner_rg_id: forward.metadata.owner_rg_id,
+            owner_rg_epoch: *owner_rg_epoch,
+            batch_rg_id: *batch_rg_id,
+        });
     }
     if fwd_publish_errors > 0 {
         eprintln!(
             "xpf-ha: prewarm forward BPF publish: {} errors out of {} entries",
-            fwd_publish_errors,
-            timings.forward_steering_writes
+            fwd_publish_errors, timings.forward_steering_writes
         );
     }
-    for (reverse, forward_key, forward_incarnation) in reverse_entries {
+    for (reverse, forward_key, forward_incarnation, batch_rg_id, owner_rg_epoch) in reverse_entries
+    {
         let shared_started = std::time::Instant::now();
         // #19145: the reverse is admitted only while the forward incarnation
         // it was synthesized from is still present, checked under the insert's
@@ -537,11 +718,8 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
             }
         });
         if publish_session_map {
-            // #1789: the reverse-prewarm publish in the same activation
-            // path was still swallowed with `let _ =`; count it like the
-            // forward loop above.
-            // #19145: written only while the shared map still holds BOTH the
-            // reverse just published and its forward companion.
+            // #1789 + #19145: written only while the shared map still holds
+            // BOTH the reverse just published and its forward companion.
             if publish_steering_while_shared(
                 shared_sessions,
                 session_map,
@@ -556,26 +734,81 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
                 SESSION_PUBLISH_ERRORS_SHARED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let fanout_started = std::time::Instant::now();
-        timings.reverse_steering += fanout_started - steering_started;
-        for commands in worker_commands {
-            // #1807: recover-and-push — `if let Ok` silently DROPPED the
-            // reverse-prewarm UpsertSynced for a poisoned worker queue.
-            let mut pending = worker_queue::lock_recover(commands);
-            // #19145: applied only while the shared map still holds BOTH this
-            // reverse and the forward incarnation it was synthesized from.
-            worker_queue::push_bounded(
-                &mut pending,
-                WorkerCommand::PrewarmSynced {
-                    entry: synced_replica_entry(&reverse),
-                    shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
-                    forward_guard: Some((forward_key.clone(), forward_incarnation)),
-                },
-            );
-        }
-        timings.reverse_fanout += fanout_started.elapsed();
+        timings.reverse_steering += steering_started.elapsed();
+        // #18641 (B1): defer ONLY the reverse key + forward companion key.
+        deferred_keys.push(crate::afxdp::types::PrewarmKeyItem {
+            key: reverse.key,
+            forward_key: Some(forward_key),
+            restore_shared_promote_incarnation: None,
+            owner_rg_id: reverse.metadata.owner_rg_id,
+            owner_rg_epoch,
+            batch_rg_id,
+        });
     }
-    timings
+    PrewarmInRequestOutcome {
+        timings,
+        deferred_keys,
+    }
+}
+
+/// Test helper preserving the direct-call prewarm fixture signature: runs the
+/// production in-request phase and immediately pushes chunked `PrewarmKeys`
+/// through the production [`enqueue_prewarm_keys_for_workers`] path.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#18641: test wrapper mirroring direct prewarm fixture callers"
+)]
+pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    session_map: SteeringMap<'_>,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    owner_rgs: &[i32],
+    now_secs: u64,
+) -> PrewarmTimings {
+    let rg_epochs = Arc::new(std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)));
+    let outcome = prewarm_reverse_synced_sessions_in_request(
+        shared_sessions,
+        shared_nat_sessions,
+        shared_forward_wire_sessions,
+        shared_owner_rg_indexes,
+        worker_commands.len(),
+        session_map,
+        forwarding,
+        ha_state,
+        dynamic_neighbors,
+        &rg_epochs,
+        owner_rgs,
+        now_secs,
+    );
+    let workers: Vec<DeferredPrewarmWorker> = worker_commands
+        .iter()
+        .map(|commands| DeferredPrewarmWorker {
+            commands: Arc::clone(commands),
+            runtime_atomics: None,
+        })
+        .collect();
+    let activated_epochs: Vec<(i32, u32)> = owner_rgs.iter().copied().map(|rg| (rg, 0)).collect();
+    let context = Arc::new(crate::afxdp::types::PrewarmBatchContext {
+        activated_rgs: owner_rgs.to_vec(),
+        activated_epochs,
+        rg_epochs: crate::afxdp::types::RgEpochsHandle(rg_epochs),
+        rg_runtime: crate::afxdp::types::HaRuntimeHandle(Arc::new(arc_swap::ArcSwap::from_pointee(
+            ha_state.clone(),
+        ))),
+        shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
+        unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(Arc::clone(
+            &shared_owner_rg_indexes.unowned_local_authority,
+        )),
+    });
+    let _ = enqueue_prewarm_keys_for_workers(outcome.deferred_keys, &workers, context, None, None);
+    outcome.timings
 }
 
 /// Republish USERSPACE_SESSIONS BPF map entries for ALL shared sessions

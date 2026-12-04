@@ -72,7 +72,7 @@ pub(in crate::afxdp::session_glue) use worker_command_helpers::{
     handle_delete_policy_batch_command, handle_refresh_owner_rgs_command,
     handle_upsert_synced_command,
 };
-pub(in crate::afxdp::session_glue) use prewarm_synced::handle_prewarm_synced_command;
+pub(in crate::afxdp::session_glue) use prewarm_synced::handle_prewarm_keys_command;
 mod worker_command_dispatch;
 
 // #4805: the activation-refresh path computes the per-session

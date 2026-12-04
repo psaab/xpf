@@ -8940,29 +8940,29 @@ fn demote_reactivate_preserves_tun_origin_across_shared_aliases_10405() {
     assert!(control_reverse.metadata.is_reverse);
 
     // Worker fan-out carries provenance across the boundary intact: the
-    // TUN forward arrives as TunOrigin (node-local), the control as
-    // SyncImport (peer-synced).
-    let pending = worker_commands[0].lock().expect("worker commands");
-    let upsert_origin = |key: &SessionKey| {
-        pending
-            .iter()
-            // #19145: the reactivation prewarm restores through `PrewarmSynced`.
-            .filter_map(|cmd| {
-                cmd.synced_upsert()
-                    .filter(|entry| entry.key == *key && !entry.metadata.is_reverse)
-                    .map(|entry| entry.origin)
-            })
-            .next()
-    };
-    assert_eq!(
-        upsert_origin(&tun.key),
-        Some(SessionOrigin::TunOrigin),
-        "TUN forward UpsertSynced must preserve TunOrigin"
+    // TUN forward installs as TunOrigin (node-local), the control as SyncImport.
+    let mut worker_sessions = SessionTable::new();
+    let _ = apply_worker_commands(
+        &worker_commands[0],
+        &mut worker_sessions,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        0,
+        &mut VecDeque::new(),
     );
     assert_eq!(
-        upsert_origin(&control.key),
+        worker_sessions.entry_with_origin(&tun.key).map(|(_, _, o)| o),
+        Some(SessionOrigin::TunOrigin),
+        "TUN forward PrewarmKeys must preserve TunOrigin"
+    );
+    assert_eq!(
+        worker_sessions.entry_with_origin(&control.key).map(|(_, _, o)| o),
         Some(SessionOrigin::SyncImport),
-        "ordinary control forward UpsertSynced must be SyncImport"
+        "ordinary control forward PrewarmKeys must be SyncImport"
     );
 }
 
@@ -9089,7 +9089,15 @@ fn prewarm_reverse_synced_sessions_after_demotion_recomputes_split_owner_reverse
         .expect("reverse entry");
     assert!(reverse.metadata.is_reverse);
     assert_eq!(reverse.metadata.owner_rg_id, 2);
-    assert_eq!(worker_commands[0].lock().expect("commands").len(), 2);
+    let queued: Vec<_> = worker_commands[0]
+        .lock()
+        .expect("commands")
+        .iter()
+        .filter_map(|c| c.prewarm_keys())
+        .flatten()
+        .map(|i| i.key.clone())
+        .collect();
+    assert_eq!(queued, vec![entry.key.clone(), reverse_key]);
 }
 
 #[test]
@@ -10757,8 +10765,15 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_adds_reverse_companion() {
         .expect("reverse entry");
     assert!(reverse.metadata.is_reverse);
     assert!(reverse.origin.is_peer_synced());
-    // 2 commands: forward entry + reverse entry (both pushed to workers)
-    assert_eq!(worker_commands[0].lock().expect("commands").len(), 2);
+    let queued: Vec<_> = worker_commands[0]
+        .lock()
+        .expect("commands")
+        .iter()
+        .filter_map(|c| c.prewarm_keys())
+        .flatten()
+        .map(|i| i.key.clone())
+        .collect();
+    assert_eq!(queued, vec![entry.key.clone(), reverse_key]);
 }
 
 #[test]
@@ -10831,15 +10846,26 @@ fn prewarm_reverse_synced_sessions_for_owner_rgs_restores_shared_promote_forward
         .expect("reverse entry");
     assert!(reverse.metadata.is_reverse);
     assert_eq!(reverse.metadata.owner_rg_id, 2);
-    let commands = worker_commands[0].lock().expect("commands");
-    assert_eq!(commands.len(), 2);
-    // #19145: the prewarm restores through `PrewarmSynced`.
-    assert!(commands[0]
-        .synced_upsert()
-        .is_some_and(|session| session.origin == SessionOrigin::SharedPromote));
-    assert!(commands[1].synced_upsert().is_some_and(|session| {
-        session.metadata.is_reverse && session.metadata.owner_rg_id == 2
-    }));
+    let mut worker_sessions = SessionTable::new();
+    let _ = apply_worker_commands(
+        &worker_commands[0],
+        &mut worker_sessions,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        0,
+        &mut VecDeque::new(),
+    );
+    assert_eq!(
+        worker_sessions.entry_with_origin(&entry.key).map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote)
+    );
+    assert!(worker_sessions
+        .entry_with_origin(&reverse_key)
+        .is_some_and(|(_, m, _)| m.is_reverse && m.owner_rg_id == 2));
 }
 
 #[test]
@@ -10912,8 +10938,15 @@ fn prewarm_reverse_synced_sessions_recomputes_when_reverse_owner_rg_activates() 
         .expect("reverse entry");
     assert!(reverse.metadata.is_reverse);
     assert_eq!(reverse.metadata.owner_rg_id, 2);
-    // 2 commands: forward entry + reverse entry (both pushed to workers)
-    assert_eq!(worker_commands[0].lock().expect("commands").len(), 2);
+    let queued: Vec<_> = worker_commands[0]
+        .lock()
+        .expect("commands")
+        .iter()
+        .filter_map(|c| c.prewarm_keys())
+        .flatten()
+        .map(|i| i.key.clone())
+        .collect();
+    assert_eq!(queued, vec![entry.key.clone(), reverse_key]);
 }
 
 #[test]
@@ -22760,8 +22793,9 @@ fn prewarm_skips_stale_zone_entries_10612() {
         .lock()
         .expect("worker commands")
         .iter()
-        // #19145: the prewarm restores through `PrewarmSynced`.
-        .filter_map(|cmd| cmd.synced_upsert().map(|entry| entry.key.clone()))
+        .filter_map(|cmd| cmd.prewarm_keys())
+        .flatten()
+        .map(|item| item.key.clone())
         .collect();
     assert!(
         !fanned.contains(&stale_key),
