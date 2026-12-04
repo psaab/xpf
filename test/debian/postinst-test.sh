@@ -31,6 +31,8 @@ patched_postinst() {
       -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred#" \
       -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
       -e "s#^XPF_PROC_DIR=.*#XPF_PROC_DIR=$ROOT/proc#" \
+      -e "s#^XPF_SYSTEMD_SYSCTL=.*#XPF_SYSTEMD_SYSCTL=$ROOT/usr/lib/systemd/systemd-sysctl#" \
+      -e "s#^XPF_SYSTEMD_SYSCTL_FALLBACK=.*#XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl#" \
       -e "s#^\([[:space:]]*\)CURRENT_DIR=.*#\1CURRENT_DIR=$ROOT/var/lib/xpf/versions/current#" \
       -e "s#/run/xpf/upgrade.lock#$ROOT/run/xpf/upgrade.lock#g" \
       -e "s#/etc/xpf/node-id#$ROOT/etc/xpf/node-id#g" \
@@ -51,6 +53,12 @@ patched_postinst() {
         echo "FAIL: patched postinst missing rewritten versions path"; exit 1; }
     [ "$(grep -E '^XPF_PROC_DIR=' "$ROOT/postinst" || true)" = "XPF_PROC_DIR=$ROOT/proc" ] || {
         echo "FAIL: patched postinst missing rewritten proc path"; exit 1; }
+    [ "$(grep -E '^XPF_SYSTEMD_RUN_DIR=' "$ROOT/postinst" || true)" = "XPF_SYSTEMD_RUN_DIR=$ROOT/run/systemd/system" ] || {
+        echo "FAIL: patched postinst missing rewritten systemd run dir path"; exit 1; }
+    [ "$(grep -E '^XPF_SYSTEMD_SYSCTL=' "$ROOT/postinst" || true)" = "XPF_SYSTEMD_SYSCTL=$ROOT/usr/lib/systemd/systemd-sysctl" ] || {
+        echo "FAIL: patched postinst missing rewritten systemd-sysctl path"; exit 1; }
+    [ "$(grep -E '^XPF_SYSTEMD_SYSCTL_FALLBACK=' "$ROOT/postinst" || true)" = "XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl" ] || {
+        echo "FAIL: patched postinst missing rewritten systemd-sysctl fallback path"; exit 1; }
     current_line=$(grep -E '^[[:space:]]*CURRENT_DIR=' "$ROOT/postinst" || true)
     case "$current_line" in
         *"CURRENT_DIR=$ROOT/var/lib/xpf/versions/current") ;;
@@ -1070,6 +1078,84 @@ scenario_old_pid_temps_are_swept_after_ttl() {
     run_failure_case cut-failed 0 1 free orphan
 }
 
+# #19210: postinst configure applies per-TUN rp_filter sysctl immediately on
+# booted systemd boxes where xpf-usp0 or xpf-usp1 already exist, skips cleanly
+# when absent (foreign never-committed hosts) or when /run/systemd/system is
+# absent (chroots/bakes even if host /proc is bind-mounted), and never fails
+# configure.
+scenario_upgrade_applies_slowpath_tun_sysctl_when_present() {
+    build_hardened "1.0.0"
+    mkdir -p "$ROOT/run/systemd/system" "$ROOT/proc/sys/net/ipv4/conf/xpf-usp0" "$ROOT/usr/lib/systemd"
+    printf '2\n' > "$ROOT/proc/sys/net/ipv4/conf/xpf-usp0/rp_filter"
+    cat > "$ROOT/usr/lib/systemd/systemd-sysctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$ROOT/systemd-sysctl.args"
+exit 0
+EOF
+    chmod 0755 "$ROOT/usr/lib/systemd/systemd-sysctl"
+    "$ROOT/postinst" configure "0.9.0"
+    [ -f "$ROOT/systemd-sysctl.args" ] || {
+        echo "FAIL: postinst did not invoke systemd-sysctl when xpf-usp0 exists"; exit 1; }
+    printf '%s\n' \
+        "--prefix=/net/ipv4/conf/xpf-usp0" \
+        "--prefix=/net/ipv4/conf/xpf-usp1" > "$ROOT/systemd-sysctl.want"
+    cmp -s "$ROOT/systemd-sysctl.args" "$ROOT/systemd-sysctl.want" || {
+        echo "FAIL: systemd-sysctl args mismatch:"
+        cat "$ROOT/systemd-sysctl.args"
+        exit 1; }
+}
+
+scenario_upgrade_skips_slowpath_tun_sysctl_when_absent() {
+    build_hardened "1.0.0"
+    mkdir -p "$ROOT/run/systemd/system" "$ROOT/usr/lib/systemd"
+    cat > "$ROOT/usr/lib/systemd/systemd-sysctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$ROOT/systemd-sysctl.args"
+exit 0
+EOF
+    chmod 0755 "$ROOT/usr/lib/systemd/systemd-sysctl"
+    "$ROOT/postinst" configure "0.9.0"
+    [ ! -e "$ROOT/systemd-sysctl.args" ] || {
+        echo "FAIL: postinst invoked systemd-sysctl despite absent slow-path TUNs"; exit 1; }
+}
+
+scenario_upgrade_skips_slowpath_tun_sysctl_in_chroot_without_systemd() {
+    build_hardened "1.0.0"
+    mkdir -p "$ROOT/proc/sys/net/ipv4/conf/xpf-usp0" "$ROOT/usr/lib/systemd"
+    printf '2\n' > "$ROOT/proc/sys/net/ipv4/conf/xpf-usp0/rp_filter"
+    cat > "$ROOT/usr/lib/systemd/systemd-sysctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$ROOT/systemd-sysctl.args"
+exit 0
+EOF
+    chmod 0755 "$ROOT/usr/lib/systemd/systemd-sysctl"
+    "$ROOT/postinst" configure "0.9.0"
+    [ ! -e "$ROOT/systemd-sysctl.args" ] || {
+        echo "FAIL: postinst invoked systemd-sysctl in chroot without /run/systemd/system"; exit 1; }
+}
+
+scenario_upgrade_tolerates_slowpath_tun_sysctl_failure() {
+    build_hardened "1.0.0"
+    mkdir -p "$ROOT/run/systemd/system" "$ROOT/proc/sys/net/ipv4/conf/xpf-usp1" "$ROOT/usr/lib/systemd"
+    printf '2\n' > "$ROOT/proc/sys/net/ipv4/conf/xpf-usp1/rp_filter"
+    cat > "$ROOT/usr/lib/systemd/systemd-sysctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$ROOT/systemd-sysctl.args"
+exit 1
+EOF
+    chmod 0755 "$ROOT/usr/lib/systemd/systemd-sysctl"
+    "$ROOT/postinst" configure "0.9.0"
+    [ -f "$ROOT/systemd-sysctl.args" ] || {
+        echo "FAIL: postinst did not invoke systemd-sysctl when xpf-usp1 exists"; exit 1; }
+    printf '%s\n' \
+        "--prefix=/net/ipv4/conf/xpf-usp0" \
+        "--prefix=/net/ipv4/conf/xpf-usp1" > "$ROOT/systemd-sysctl.want"
+    cmp -s "$ROOT/systemd-sysctl.args" "$ROOT/systemd-sysctl.want" || {
+        echo "FAIL: systemd-sysctl failure-path args mismatch:"
+        cat "$ROOT/systemd-sysctl.args"
+        exit 1; }
+}
+
 run_scenario first_install_configure_empty_seeds_layout
 run_scenario first_install_seed_failure_falls_back_to_staged
 run_scenario first_install_killed_during_seed_keeps_launch_links
@@ -1109,4 +1195,8 @@ run_scenario cut_precheck_busy_records_durable_status
 run_scenario cut_inner_busy_records_durable_status
 run_scenario manual_stage_only_does_not_record_failure
 run_scenario successful_cut_clears_durable_status
+run_scenario upgrade_applies_slowpath_tun_sysctl_when_present
+run_scenario upgrade_skips_slowpath_tun_sysctl_when_absent
+run_scenario upgrade_skips_slowpath_tun_sysctl_in_chroot_without_systemd
+run_scenario upgrade_tolerates_slowpath_tun_sysctl_failure
 echo "ALL POSTINST SCENARIOS PASSED"

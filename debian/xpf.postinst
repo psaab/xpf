@@ -45,6 +45,9 @@ XPF_VERSIONS_DIR=/var/lib/xpf/versions
 XPF_UPGRADE_STATUS=/var/lib/xpf/upgrade-deferred
 XPF_UPGRADE_STATUS_UNREADABLE=/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable
 XPF_PROC_DIR=/proc
+XPF_SYSTEMD_RUN_DIR=/run/systemd/system
+XPF_SYSTEMD_SYSCTL=/usr/lib/systemd/systemd-sysctl
+XPF_SYSTEMD_SYSCTL_FALLBACK=/lib/systemd/systemd-sysctl
 
 # Record a publish/cut failure outside /run (which is tmpfs) so a successful
 # postinst that deliberately leaves the old generation running remains
@@ -565,6 +568,27 @@ case "$1" in
                         record_upgrade_failure cut-failed "$CUT_HINT"
                     fi
                 fi
+            fi
+        fi
+        # #19210: on a live booted systemd box where xpf's slow-path TUN
+        # devices already exist (including clustered stage-only upgrades that
+        # do not restart xpfd), apply /usr/lib/sysctl.d/60-xpf-slowpath-tun.conf
+        # immediately so rp_filter is cleared without waiting for a TUN
+        # recreate. Guarded on $XPF_SYSTEMD_RUN_DIR (/run/systemd/system) and
+        # the per-TUN sysctl paths under $XPF_PROC_DIR so foreign,
+        # never-committed hosts and chroots/bakes (even those bind-mounting
+        # host /proc) are a no-op (#10733/#16455).
+        if [ -d "$XPF_SYSTEMD_RUN_DIR" ] && \
+           { [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp0/rp_filter" ] || \
+             [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp1/rp_filter" ]; }; then
+            if [ -x "$XPF_SYSTEMD_SYSCTL" ]; then
+                "$XPF_SYSTEMD_SYSCTL" \
+                    --prefix=/net/ipv4/conf/xpf-usp0 \
+                    --prefix=/net/ipv4/conf/xpf-usp1 2>/dev/null || true
+            elif [ -x "$XPF_SYSTEMD_SYSCTL_FALLBACK" ]; then
+                "$XPF_SYSTEMD_SYSCTL_FALLBACK" \
+                    --prefix=/net/ipv4/conf/xpf-usp0 \
+                    --prefix=/net/ipv4/conf/xpf-usp1 2>/dev/null || true
             fi
         fi
         # State under /etc/xpf (.configdb, node-id, master.key) is runtime

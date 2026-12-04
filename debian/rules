@@ -151,6 +151,18 @@ override_dh_auto_install:
 	install -d debian/xpf/usr/lib/systemd/networkd.conf.d
 	install -m 0644 etc/systemd/networkd.conf.d/xpf.conf \
 	                debian/xpf/usr/lib/systemd/networkd.conf.d/xpf.conf
+	@# #19210: stage the slow-path TUN rp_filter drop-in under /usr/lib/sysctl.d
+	@# (package-owned, lexicographically after /usr/lib/sysctl.d/50-default.conf
+	@# and yielding cleanly to standard operator /etc/sysctl.d/90-*.conf
+	@# overrides per sysctl.d(5)). Note that systemd's /usr/lib/sysctl.d file
+	@# trigger restarts systemd-sysctl.service (re-applying existing host
+	@# sysctl.d files), while 60-xpf-slowpath-tun.conf itself carries only
+	@# leading-'-' entries scoped strictly to xpf's own TUN devices (xpf-usp0,
+	@# xpf-usp1) and is therefore a no-op on foreign, never-committed hosts
+	@# where those TUN devices do not exist (#10733/#16455 preserved).
+	install -d debian/xpf/usr/lib/sysctl.d
+	install -m 0644 etc/sysctl.d/60-xpf-slowpath-tun.conf \
+	                debian/xpf/usr/lib/sysctl.d/60-xpf-slowpath-tun.conf
 	@# #16455: the .deb installs NO hugepage sysctl. #16243 shipped
 	@# etc/sysctl.d/99-xpf-hugepages.conf under /usr/lib/sysctl.d so a
 	@# foreign-host / manual install got the same knob as the baked

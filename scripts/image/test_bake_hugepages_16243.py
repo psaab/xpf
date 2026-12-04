@@ -15,7 +15,10 @@ systemd's file trigger at package-install time on foreign hosts. The
 fix: the repo conf ships ONLY the default-ring pool (90 = 5 pages x 18
 reference bindings), the bake refuses any other shipped default, rig
 images size up explicitly with --hugepages N, and the .deb installs no
-sysctl.d file at all.
+host-global or hugepage sysctl.d file (only the #19210 per-TUN
+60-xpf-slowpath-tun.conf drop-in, which carries leading-'-' entries
+scoped solely to xpf-usp0/xpf-usp1 and is a no-op on hosts without those
+TUNs).
 
 These tests pin all three halves. The #16243 consumer-model cases from
 review 16260 are kept, re-based on the 90-page default: any spelling
@@ -25,6 +28,8 @@ required pool for the path under test must die at bake time.
 
 from __future__ import annotations
 
+import re
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -339,36 +344,151 @@ class DebShipsNoSysctlTests(unittest.TestCase):
     """#16455: `apt install` on an unmarked host must not move the pool.
 
     debian/rules is the .deb's file list in practice; a sysctl.d
-    payload there is applied by systemd's file trigger at install
-    time. This cell reads the rules as make logical lines and refuses
-    any install line that stages a sysctl.d file.
+    payload there triggers systemd-sysctl.service at install time. Only
+    the #19210 per-TUN drop-in (60-xpf-slowpath-tun.conf, which carries
+    leading-'-' entries scoped solely to xpf-usp0/xpf-usp1 and is a
+    no-op on hosts without those TUNs) may be staged; any other sysctl.d
+    payload (or any non-TUN key added to that drop-in) is refused.
     """
 
-    def test_debian_rules_installs_no_sysctl_d_payload(self):
-        rules = RULES.read_text()
+    ALLOWED_DEB_SYSCTL = "60-xpf-slowpath-tun.conf"
+    ALLOWED_INSTALL_DIR_ARGV = [
+        "install", "-d", "debian/xpf/usr/lib/sysctl.d",
+    ]
+    ALLOWED_INSTALL_FILE_ARGV = [
+        "install", "-m", "0644",
+        f"etc/sysctl.d/{ALLOWED_DEB_SYSCTL}",
+        f"debian/xpf/usr/lib/sysctl.d/{ALLOWED_DEB_SYSCTL}",
+    ]
+    ALLOWED_TUN_KEYS = {
+        "-net.ipv4.conf.xpf-usp0.rp_filter = 0",
+        "-net.ipv4.conf.xpf-usp1.rp_filter = 0",
+    }
+
+    @classmethod
+    def _find_sysctl_d_offenders(cls, rules_text: str) -> list[str]:
         # Join backslash-continued logical lines before matching.
-        logical = rules.replace("\\\n", " ")
-        offenders = [
-            line.strip() for line in logical.splitlines()
-            if "sysctl.d" in line
-            and ("install" in line or line.strip().startswith("cp "))
-            and not line.strip().startswith("#")
-            and not line.strip().startswith("@#")
-        ]
+        logical = rules_text.replace("\\\r\n", " ").replace("\\\n", " ")
+        offenders = []
+        for line in re.split(r"\r\n|\r|\n", logical):
+            stripped = line.strip(" \t")
+            if not stripped or stripped.startswith("#") or stripped.startswith("@#"):
+                continue
+            if "sysctl.d" not in stripped:
+                continue
+            try:
+                argv = shlex.split(stripped, comments=False)
+            except ValueError:
+                offenders.append(stripped)
+                continue
+            if argv not in (cls.ALLOWED_INSTALL_DIR_ARGV,
+                            cls.ALLOWED_INSTALL_FILE_ARGV):
+                offenders.append(stripped)
+        return offenders
+
+    @classmethod
+    def _parse_tun_dropin_active_lines(cls, raw: str) -> set[str]:
+        # Consumer-model lexical gate: systemd-sysctl reads ASCII bytes and
+        # treats CR, LF, and CRLF as line endings (not Unicode line/space
+        # classes). Reject non-ASCII and non-whitespace control bytes.
+        if not raw.isascii():
+            raise ValueError("sysctl.d drop-in contains non-ASCII byte(s)")
+        for ch in raw:
+            if ord(ch) < 0x20 and ch not in "\t\n\r":
+                raise ValueError(
+                    f"sysctl.d drop-in contains control byte U+{ord(ch):04X}"
+                )
+        active = set()
+        for line in re.split(r"\r\n|\r|\n", raw):
+            stripped = line.strip(" \t")
+            if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+                continue
+            active.add(stripped)
+        return active
+
+    def test_debian_rules_installs_no_host_global_sysctl_d_payload(self):
+        rules = RULES.read_text(encoding="utf-8", newline="")
+        offenders = self._find_sysctl_d_offenders(rules)
         self.assertEqual(
             offenders, [],
-            "debian/rules must not stage any sysctl.d payload (#16455): "
-            "systemd applies /usr/lib/sysctl.d at package-install time, "
-            "so the .deb would rewrite a foreign host's hugepage pool "
-            "the moment apt finishes (#10733)")
+            "debian/rules must not stage any host-global or hugepage sysctl.d "
+            "payload (#16455): systemd applies /usr/lib/sysctl.d at "
+            "package-install time, so the .deb would rewrite a foreign host's "
+            "hugepage pool or host posture the moment apt finishes (#10733)")
+
+        # Pin that the sole permitted drop-in stays strictly scoped to xpf's
+        # own TUN devices with leading '-' (zero mutation on foreign hosts).
+        tun_conf = RULES.parents[1] / "etc" / "sysctl.d" / self.ALLOWED_DEB_SYSCTL
+        raw = tun_conf.read_text(encoding="utf-8", newline="")
+        active = self._parse_tun_dropin_active_lines(raw)
+        self.assertEqual(
+            active, self.ALLOWED_TUN_KEYS,
+            f"{tun_conf} must contain ONLY the leading-minus xpf-usp0/xpf-usp1 "
+            "rp_filter=0 entries so apt install stays a no-op on foreign hosts")
+
+    def test_sysctl_d_rules_guard_rejects_bypass_shapes(self):
+        # Positive control: exact permitted directory + file staging passes.
+        allowed = (
+            "\tinstall -d debian/xpf/usr/lib/sysctl.d\n"
+            "\tinstall -m 0644 etc/sysctl.d/60-xpf-slowpath-tun.conf \\\n"
+            "\t                debian/xpf/usr/lib/sysctl.d/60-xpf-slowpath-tun.conf\n"
+        )
+        self.assertEqual(self._find_sysctl_d_offenders(allowed), [])
+
+        # Negative controls: every bypass shape must be rejected.
+        bypasses = {
+            "multi-file": (
+                "\tinstall -m 0644 etc/sysctl.d/60-xpf-slowpath-tun.conf "
+                "etc/sysctl.d/99-xpf-hugepages.conf debian/xpf/usr/lib/sysctl.d/\n"
+            ),
+            "wrong-source": (
+                "\tinstall -m 0644 etc/sysctl.d/99-xpf-hugepages.conf "
+                "debian/xpf/usr/lib/sysctl.d/60-xpf-slowpath-tun.conf\n"
+            ),
+            "wrong-dest": (
+                "\tinstall -m 0644 etc/sysctl.d/60-xpf-slowpath-tun.conf "
+                "debian/xpf/etc/sysctl.d/60-xpf-slowpath-tun.conf\n"
+            ),
+            "comment-spoofed": (
+                "\tinstall -m 0644 etc/sysctl.d/99-xpf-hugepages.conf "
+                "debian/xpf/usr/lib/sysctl.d/99-xpf-hugepages.conf "
+                "# 60-xpf-slowpath-tun.conf\n"
+            ),
+        }
+        for name, snippet in bypasses.items():
+            with self.subTest(bypass=name):
+                self.assertNotEqual(
+                    self._find_sysctl_d_offenders(snippet), [],
+                    f"bypass shape {name!r} must be rejected",
+                )
+
+    def test_tun_dropin_parser_rejects_non_ascii_and_cr_smuggling(self):
+        for name, bad in (
+            ("nbsp", "\u00a0-net.ipv4.conf.xpf-usp0.rp_filter = 0\n"),
+            ("unicode-line-sep", "# ok\u2028vm.nr_hugepages = 1440\n"),
+            ("control-byte", "-net.ipv4.conf.xpf-usp0.rp_filter = 0\x0b\n"),
+        ):
+            with self.subTest(bad=name):
+                with self.assertRaises(ValueError):
+                    self._parse_tun_dropin_active_lines(bad)
+
+        smuggled = (
+            "-net.ipv4.conf.xpf-usp0.rp_filter = 0\r"
+            "-net.ipv4.conf.xpf-usp1.rp_filter = 0\r"
+            "vm.nr_hugepages = 1440\n"
+        )
+        self.assertNotEqual(
+            self._parse_tun_dropin_active_lines(smuggled),
+            self.ALLOWED_TUN_KEYS,
+        )
 
     def test_debian_rules_never_names_the_hugepages_conf_as_payload(self):
-        rules = RULES.read_text()
+        rules = RULES.read_text(encoding="utf-8", newline="")
         payload_lines = [
-            line for line in rules.splitlines()
+            line for line in re.split(r"\r\n|\r|\n", rules)
             if "99-xpf-hugepages.conf" in line
-            and not line.lstrip().startswith("#")
-            and not line.lstrip().startswith("@#")
+            and not line.lstrip(" \t").startswith("#")
+            and not line.lstrip(" \t").startswith("@#")
         ]
         self.assertEqual(payload_lines, [])
 

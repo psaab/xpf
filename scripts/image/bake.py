@@ -128,9 +128,13 @@ SYSCTL_CONF = (
 # bindings at ring-entries 1024; see the conf header), and a rig image
 # that commits ring-entries >= 16384 sizes its pool explicitly with
 # `--hugepages N` (1440 for the reference 18-binding topology). The .deb
-# installs NO sysctl.d file at all (#16455): /usr/lib/sysctl.d is applied
-# by systemd's file trigger at package-install time, so a package payload
-# there rewrites a foreign host's pool the moment apt finishes (#10733).
+# installs NO hugepage or host-global sysctl.d file (#16455; only the
+# #19210 per-TUN 60-xpf-slowpath-tun.conf drop-in, which carries
+# leading-'-' entries scoped solely to xpf-usp0/xpf-usp1 and is a no-op
+# on hosts without those TUNs): /usr/lib/sysctl.d triggers
+# systemd-sysctl.service at package-install time, so a hugepage or
+# host-global package payload there would rewrite a foreign host's pool
+# the moment apt finishes (#10733).
 # Sizing formulas are documented in the conf itself and in
 # docs/deploy-quickstart.md / docs/userspace-dataplane-architecture.md.
 HUGEPAGES_CONF_PATH = os.path.join(ROOT, "etc", "sysctl.d", "99-xpf-hugepages.conf")
