@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -73,6 +75,7 @@ func TestBindingPlanKeyParityWithRustFixture17313(t *testing.T) {
 		"9009_d1_adopted_vlan_child_own_rx_queues_change",
 		"9009_d2_refused_fabric_parent_ownerless_flips_unbindable",
 		"9009_d2_refused_fabric_parent_ownerless_omitted_stable",
+		"6691_r11_owning_secure_tunnel_beats_fabric_fallback_vote_stable",
 		"9009_d3_refused_bind_target_unzoned_parent_flips_tunnel",
 		"9009_d3_refused_bind_target_sibling_omitted_stable",
 		"9009_d4_shared_umem_interface_reorder_stable",
@@ -123,6 +126,13 @@ func TestBindingPlanKeyParityWithRustFixture17313(t *testing.T) {
 			nextOverrides := row.NextRXQueueCountOverride
 			if nextOverrides == nil {
 				nextOverrides = baseOverrides
+			}
+
+			// Non-identity guard: every row must perturb at least one input
+			// (snapshot or sysfs override map) so a `moved: false` row cannot
+			// pass vacuously on identical inputs.
+			if reflect.DeepEqual(row.Base, row.Next) && maps.Equal(baseOverrides, nextOverrides) {
+				t.Fatalf("NON-VACUITY: row %q has identical base/next snapshots and identical rx_queue_count_override maps", row.Name)
 			}
 
 			userspaceRXQueueCountFn = func(linuxName string) int {

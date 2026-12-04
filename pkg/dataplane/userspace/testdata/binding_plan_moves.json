@@ -536,6 +536,90 @@
       "moved": false
     },
     {
+      "name": "6691_r11_owning_secure_tunnel_beats_fabric_fallback_vote_stable",
+      "base": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 20,
+            "secure_tunnel": true,
+            "rx_queues": 1
+          },
+          {
+            "name": "ge-0/0/3",
+            "zone": "trust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 21,
+            "rx_queues": 6
+          }
+        ],
+        "fabrics": [
+          {
+            "name": "fab0",
+            "parent_linux_name": "ge-0-0-0",
+            "parent_ifindex": 20,
+            "parent_unbindable": false,
+            "rx_queues": 1,
+            "up": true
+          }
+        ]
+      },
+      "next": {
+        "version": 1,
+        "generation": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "summary": {
+          "host_name": "fw0",
+          "dataplane_type": "userspace",
+          "interface_count": 2,
+          "zone_count": 1,
+          "policy_count": 0,
+          "scheduler_count": 0,
+          "ha_enabled": true
+        },
+        "userspace": {
+          "workers": 2,
+          "ring_entries": 2048
+        },
+        "interfaces": [
+          {
+            "name": "ge-0/0/0",
+            "zone": "",
+            "linux_name": "ge-0-0-0",
+            "ifindex": 20,
+            "secure_tunnel": true,
+            "rx_queues": 1
+          },
+          {
+            "name": "ge-0/0/3",
+            "zone": "trust",
+            "linux_name": "ge-0-0-3",
+            "ifindex": 21,
+            "rx_queues": 6
+          }
+        ]
+      },
+      "moved": false
+    },
+    {
       "name": "9009_d3_refused_bind_target_unzoned_parent_flips_tunnel",
       "rx_queue_count_override": {
         "ge-0-0-0": 4

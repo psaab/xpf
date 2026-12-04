@@ -19,19 +19,21 @@ const BINDING_PLAN_MOVES_JSON: &str =
     include_str!("../../../../pkg/dataplane/userspace/testdata/binding_plan_moves.json");
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BindingPlanMovesFixture {
     rows: Vec<BindingPlanMoveRow>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BindingPlanMoveRow {
     name: String,
     #[serde(default)]
     rx_queue_count_override: BTreeMap<String, usize>,
     #[serde(default)]
     next_rx_queue_count_override: Option<BTreeMap<String, usize>>,
-    base: ConfigSnapshot,
-    next: ConfigSnapshot,
+    base: serde_json::Value,
+    next: serde_json::Value,
     moved: bool,
 }
 
@@ -102,6 +104,7 @@ fn binding_plan_key_parity_with_go_fixture_17313() {
         "9009_d1_adopted_vlan_child_own_rx_queues_change",
         "9009_d2_refused_fabric_parent_ownerless_flips_unbindable",
         "9009_d2_refused_fabric_parent_ownerless_omitted_stable",
+        "6691_r11_owning_secure_tunnel_beats_fabric_fallback_vote_stable",
         "9009_d3_refused_bind_target_unzoned_parent_flips_tunnel",
         "9009_d3_refused_bind_target_sibling_omitted_stable",
         "9009_d4_shared_umem_interface_reorder_stable",
@@ -143,19 +146,40 @@ fn binding_plan_key_parity_with_go_fixture_17313() {
 
     let mut failures = Vec::new();
     for row in &fixture.rows {
-        apply_rx_queue_overrides(&row.base, &row.rx_queue_count_override);
-        let base_key = snapshot_binding_plan_key(&row.base);
-
         let next_overrides = row
             .next_rx_queue_count_override
             .as_ref()
             .unwrap_or(&row.rx_queue_count_override);
-        apply_rx_queue_overrides(&row.next, next_overrides);
-        let next_key = snapshot_binding_plan_key(&row.next);
 
+        // Non-identity guard: every row must perturb at least one wire input
+        // (raw JSON snapshot or resolved sysfs override map) so a `moved: false`
+        // row cannot pass vacuously on identical inputs. Checking raw JSON
+        // preserves pre-canonicalization wire differences (e.g. #17134 omitted
+        // vs explicit `"cross-nic"` mode).
         assert!(
-            base_key.starts_with("sha256:") && next_key.starts_with("sha256:"),
-            "row {:?} produced non-sha256 plan key: base={base_key:?} next={next_key:?}",
+            row.base != row.next || &row.rx_queue_count_override != next_overrides,
+            "NON-VACUITY: row {:?} has identical base/next snapshots and identical rx_queue_count_override maps",
+            row.name
+        );
+
+        let base_snap: ConfigSnapshot = serde_json::from_value(row.base.clone())
+            .unwrap_or_else(|err| panic!("decode base snapshot for row {:?}: {err}", row.name));
+        let next_snap: ConfigSnapshot = serde_json::from_value(row.next.clone())
+            .unwrap_or_else(|err| panic!("decode next snapshot for row {:?}: {err}", row.name));
+
+        apply_rx_queue_overrides(&base_snap, &row.rx_queue_count_override);
+        let base_key = snapshot_binding_plan_key(&base_snap);
+
+        apply_rx_queue_overrides(&next_snap, next_overrides);
+        let next_key = snapshot_binding_plan_key(&next_snap);
+
+        let is_valid_sha256_key = |k: &str| {
+            k.strip_prefix("sha256:")
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
+        assert!(
+            is_valid_sha256_key(&base_key) && is_valid_sha256_key(&next_key),
+            "row {:?} produced invalid sha256 plan key: base={base_key:?} next={next_key:?}",
             row.name
         );
         let got_moved = base_key != next_key;
