@@ -2547,6 +2547,7 @@ xpf-userspace-dp	afxdp::worker::loop_body::pending_timer_16217_tests::timer_retr
 xpf-userspace-dp	afxdp::worker::loop_body::pending_timer_16217_tests::timer_retry_keeps_unresolved_frame_parked_16217
 xpf-userspace-dp	afxdp::worker::loop_body::reconcile::policy_rebind_discriminator_tests::gre_requires_an_explicit_non_none_discriminator
 xpf-userspace-dp	afxdp::worker::loop_body::reconcile::policy_rebind_discriminator_tests::non_gre_zero_discriminator_is_the_legacy_none_class
+xpf-userspace-dp	afxdp::worker::loop_body::respawn_authority_reearn_19030_tests::respawn_forward_hit_reearns_authority_and_closes_once_with_nat_release_19030
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::a_delayed_old_incarnation_restamp_never_stamps_the_replacement_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::a_half_closed_session_served_on_another_worker_never_closes_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::an_idle_restored_session_closes_after_the_hold_and_leaves_nothing_19063

@@ -33,6 +33,8 @@ pub(crate) use idle_lease_sync_8121::{
 // (`reconcile_status_bindings`) and the control-socket handler can name
 // the fallible return type.
 pub(crate) use reconcile::ReconcileError;
+#[cfg(test)]
+pub(in crate::afxdp) use reconcile::bringup::replay_late_synced_sessions;
 pub(crate) use reconcile::{MandatoryPin, ReconcileStage, WorkerBindShortfall};
 // #1890: re-import the split-out CoS builders at coordinator scope so
 // pre-split references keep resolving unchanged — `status.rs` and
@@ -1572,6 +1574,18 @@ impl Coordinator {
                 &self.sessions.synced,
                 &self.sessions.forward_wire,
             );
+        } else {
+            // #19030: all workers have been stopped and joined above while
+            // `sessions.synced` is preserved for bring-up replay (which fans
+            // locally-owned rows out as `WorkerLocalImport` replicas). Mark
+            // every preserved locally-owned shared row as having no live
+            // worker authority holder so the first post-respawn packet hit
+            // on a forwarding node can re-earn `SharedPromote`.
+            let sessions = lock_shared_recover(&self.sessions.synced);
+            self.sessions
+                .owner_rg_indexes
+                .unowned_local_authority
+                .mark_all_local_under_shared_lock(&sessions);
         }
         crate::sync_util::lock_tolerant(&self.recent_exceptions).clear();
         // #6242: the pre-#6242 layout ALSO ran two per-worker content-clear
@@ -1736,6 +1750,28 @@ impl Coordinator {
         // function unable to observe it. A guard that cannot see the mechanism
         // it names is not a guard on it.
         let rebuilt = self.rederived_reverse_companions(entries);
+        {
+            // #19030: replay runs before fresh workers launch and fans every
+            // preserved locally-owned row out via `replicate_session_upsert`
+            // as a `WorkerLocalImport` replica, so no worker holds local
+            // authority yet. Mark each replayed locally-owned key still
+            // present in `sessions.synced` (covering both direct replay
+            // callers and any reverse companion `rederived_reverse_companions`
+            // just republished).
+            let shared = lock_shared_recover(&self.sessions.synced);
+            for entry in entries {
+                let entry = rebuilt.get(&entry.key).unwrap_or(entry);
+                if shared
+                    .get(&entry.key)
+                    .is_some_and(|cur| cur.origin.is_reearnable_local_authority())
+                {
+                    self.sessions
+                        .owner_rg_indexes
+                        .unowned_local_authority
+                        .mark_key_under_shared_lock(&entry.key);
+                }
+            }
+        }
         for entry in entries {
             // A repaired companion is what gets published and fanned out; the
             // stored one is also corrected in the shared map, which is the

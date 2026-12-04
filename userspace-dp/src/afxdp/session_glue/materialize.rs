@@ -904,6 +904,20 @@ pub(in crate::afxdp::session_glue) fn apply_deferred_shared_materialization(
         if resolved.key == captured.key {
             resolved.authority_deferred = true;
         }
+        // #19030: a shared-hit materialize of a preserved locally-owned row
+        // (e.g. a packet arriving after worker respawn before the initial
+        // `UpsertSynced` queue drains) installs `WorkerLocalImport` into this
+        // worker's table while `deferred_synced_promotion.origin` still holds
+        // the shared row's raw origin (`SharedPromote`/`ForwardFlow`/etc.).
+        // Align the deferred promotion's origin with the installed worker row
+        // so the re-earn path can reclaim authority on this very packet (and
+        // no-ops in steady state when an authority holder already exists).
+        if let Some((_, _, installed_origin)) = sessions.entry_with_origin(&resolved.key)
+            && installed_origin == SessionOrigin::WorkerLocalImport
+            && let Some(promotion) = resolved.deferred_synced_promotion.as_mut()
+        {
+            promotion.origin = SessionOrigin::WorkerLocalImport;
+        }
     }
     if resolved.session_id == 0 && !install_failed {
         resolved.session_id = sessions.session_id_for(&resolved.key);

@@ -661,6 +661,109 @@ pub(in crate::afxdp) struct SharedEntryKeySlot {
 pub(in crate::afxdp) type SharedEntryKeyIndex =
     FastMap<SessionKey, smallvec::SmallVec<[SharedEntryKeySlot; 2]>>;
 
+/// #19030: tracks keys in `shared_sessions` whose shared row is locally owned
+/// (`SessionOrigin::is_reearnable_local_authority`) and for which NO live
+/// local worker currently holds local authority (e.g., after `stop_inner(false)`
+/// / bring-up replay demotes every preserved row to `WorkerLocalImport`).
+///
+/// Lock order: ALWAYS a leaf lock — when paired with `shared_sessions`,
+/// `shared_sessions` is acquired first and `keys` second (matching
+/// `served_aliases` and `bare_tuple_sessions`). Every mutator holds
+/// `shared_sessions`.
+///
+/// Fast-path guard: `count` mirrors `keys.len()` (written under `keys` mutex
+/// with `Ordering::Release`, read lock-free with `Ordering::Acquire`). In
+/// steady state (`count == 0`), both `contains_fast` on `WorkerLocalImport`
+/// hits and `remove_under_shared_lock` on `publish_shared_session` /
+/// `remove_shared_session_if` execute a single atomic load and take ZERO locks.
+#[derive(Default)]
+pub(in crate::afxdp) struct UnownedLocalAuthorityIndex {
+    count: std::sync::atomic::AtomicUsize,
+    keys: Mutex<FastSet<SessionKey>>,
+}
+
+impl UnownedLocalAuthorityIndex {
+    #[inline]
+    pub(in crate::afxdp) fn has_any(&self) -> bool {
+        self.count.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn contains_fast(&self, key: &SessionKey) -> bool {
+        if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        crate::afxdp::shared_ops::lock_shared_recover(&self.keys).contains(key)
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn contains_under_shared_lock(&self, key: &SessionKey) -> bool {
+        if self.count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return false;
+        }
+        crate::afxdp::shared_ops::lock_shared_recover(&self.keys).contains(key)
+    }
+
+    pub(in crate::afxdp) fn mark_all_local_under_shared_lock(
+        &self,
+        shared: &FastMap<SessionKey, SyncedSessionEntry>,
+    ) {
+        let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
+        keys.clear();
+        for (key, entry) in shared {
+            if entry.origin.is_reearnable_local_authority() {
+                keys.insert(key.clone());
+            }
+        }
+        self.count
+            .store(keys.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    pub(in crate::afxdp) fn mark_key_under_shared_lock(&self, key: &SessionKey) {
+        let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
+        if keys.insert(key.clone()) {
+            self.count
+                .store(keys.len(), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn remove_under_shared_lock(&self, key: &SessionKey) {
+        let _ = self.take_under_shared_lock(key);
+    }
+
+    /// #19030: atomically remove `key` under the `shared_sessions` lock,
+    /// returning `true` iff this caller claimed the unowned mark.
+    #[inline]
+    pub(in crate::afxdp) fn take_under_shared_lock(&self, key: &SessionKey) -> bool {
+        if self.count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
+        if keys.remove(key) {
+            self.count
+                .store(keys.len(), std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::afxdp) fn clear_under_shared_lock(&self) {
+        if self.count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut keys = crate::afxdp::shared_ops::lock_shared_recover(&self.keys);
+        keys.clear();
+        self.count.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn len(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     pub(in crate::afxdp) sessions: Arc<Mutex<OwnerRgSessionIndex>>,
@@ -695,6 +798,10 @@ pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     /// cannot forget it. Attached once by `Coordinator::new`; an index set
     /// built alone (unit fixtures) has none and releases nothing.
     pub(in crate::afxdp) coordinator_steering: Arc<std::sync::OnceLock<CoordinatorSteering>>,
+    /// #19030: locally-owned shared rows that currently have no live worker
+    /// holding authority (marked on worker teardown/replay, cleared on publish,
+    /// removal, demotion, or prewarm `SharedPromote` restore).
+    pub(in crate::afxdp) unowned_local_authority: Arc<UnownedLocalAuthorityIndex>,
 }
 
 /// #19147: what the shared store needs to release coordinator steering claims.
@@ -776,6 +883,7 @@ impl Default for SharedSessionOwnerRgIndexes {
             stage_counts_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             punt_seeds: Arc::new(crate::session::PuntSeedDirectory::new()),
             coordinator_steering: Arc::new(std::sync::OnceLock::new()),
+            unowned_local_authority: Arc::new(UnownedLocalAuthorityIndex::default()),
         }
     }
 }
@@ -803,6 +911,7 @@ impl SharedSessionOwnerRgIndexes {
         drop(bare_tuple_sessions);
         served_aliases.clear();
         drop(served_aliases);
+        self.unowned_local_authority.clear_under_shared_lock();
         // #19147: every coordinator claim stood for a shared entry just
         // cleared. Retire them all (no BPF delete; the rows linger unowned, as
         // `retire_workers` leaves worker rows), still under the shared lock so
