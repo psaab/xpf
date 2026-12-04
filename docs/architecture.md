@@ -508,6 +508,7 @@ command by editing cmdtree.
 | `pkg/ipmon/` | `services ip-monitoring` probe-driven preferred-route failover engine (#1827) |
 | `pkg/ipsec/` | strongSwan `swanctl.conf` generation + SA queries |
 | `pkg/ipsecname/` | Canonical strongSwan connection and child-SA name derivation (#9624) |
+| `pkg/l2announce/` | Leaf raw-socket GARP/NA burst senders, #8621 proxy-ARP responder, and #17052 announce sender engine (#17325) |
 | `pkg/linkstate/` | Single source for kernel `IFLA_OPERSTATE` carrier-up checks (#17132) |
 | `pkg/linuxsock/` | Single source for `SOCK_CLOEXEC` raw/datagram socket creation |
 | `pkg/lldp/` | IEEE 802.1AB LLDP protocol implementation |

@@ -4,8 +4,8 @@ import (
 	"net"
 	"testing"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // #5695 (codex-182 M16): the configured GARP/NA burst count was used verbatim
@@ -27,11 +27,11 @@ import (
 func captureBurstCounts(t *testing.T, v4count, v6count *int) func() {
 	t.Helper()
 	origGARP, origNA, origProbe := garpBurstFn, naBurstFn, arpProbeFn
-	garpBurstFn = func(iface string, ip net.IP, count int, stillValid cluster.BurstStillValid) error {
+	garpBurstFn = func(iface string, ip net.IP, count int, stillValid l2announce.BurstStillValid) error {
 		*v4count = count
 		return nil
 	}
-	naBurstFn = func(iface string, ip net.IP, count int, stillValid cluster.BurstStillValid) error {
+	naBurstFn = func(iface string, ip net.IP, count int, stillValid l2announce.BurstStillValid) error {
 		*v6count = count
 		return nil
 	}

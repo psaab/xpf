@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // #2081: ReconcileVIPs (called after programRethMAC link DOWN/UP changes the
@@ -345,7 +345,7 @@ func TestBecomeMasterGARPAfterAbdicationBypassesDampener(t *testing.T) {
 		}
 		garpBurstFn, arpProbeFn = oldBurstFn, oldProbeFn
 	})
-	garpBurstFn = func(_ string, _ net.IP, _ int, _ cluster.BurstStillValid) error {
+	garpBurstFn = func(_ string, _ net.IP, _ int, _ l2announce.BurstStillValid) error {
 		burstCalls++
 		if burstCalls == 2 {
 			close(blocked)

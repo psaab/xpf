@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // #17052 M3 pin (the M2 real-leg driver lives in test_seams.go).
@@ -17,10 +17,10 @@ import (
 // for routers that ignore broadcast GARP).
 func TestProbeSuccessInfoOnGARPFailure17052(t *testing.T) {
 	origG, origN, origProbe := garpBurstFn, naBurstFn, arpProbeFn
-	garpBurstFn = func(string, net.IP, int, cluster.BurstStillValid) error {
+	garpBurstFn = func(string, net.IP, int, l2announce.BurstStillValid) error {
 		return errors.New("garp boom")
 	}
-	naBurstFn = func(string, net.IP, int, cluster.BurstStillValid) error { return nil }
+	naBurstFn = func(string, net.IP, int, l2announce.BurstStillValid) error { return nil }
 	arpProbeFn = func(string, net.IP, net.IP) error { return nil }
 	t.Cleanup(func() { garpBurstFn, naBurstFn, arpProbeFn = origG, origN, origProbe })
 

@@ -12,10 +12,11 @@ import (
 //
 // The render half is pkg/dataplane's reth_vlan_untagged_unit_9721_test.go. It
 // asserts the 169.254 advert source on exactly these device names: `ge-0-0-2`
-// for unit 0 and `ge-0-0-2.80` for unit 80. pkg/dataplane cannot import this
-// package (pkg/vrrp -> pkg/cluster -> pkg/dataplane), so the pairing is held
-// from both sides on the NAME. If the collector moves an instance to another
-// device, this cell goes red; if the render moves the source, that one does.
+// for unit 0 and `ge-0-0-2.80` for unit 80. pkg/dataplane does not import this
+// package (layering boundary: pkg/vrrp is a control-plane protocol package), so
+// the pairing is held from both sides on the NAME. If the collector moves an
+// instance to another device, this cell goes red; if the render moves the
+// source, that one does.
 func TestRethUntaggedUnitInstanceBindsToTheVLANParent_9721(t *testing.T) {
 	tree := &config.ConfigTree{}
 	for _, l := range []string{

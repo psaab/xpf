@@ -13,6 +13,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 	"github.com/psaab/xpf/pkg/vrrp"
 )
 
@@ -461,9 +462,9 @@ func (d *Daemon) scheduleDirectAnnounce(rgID int, reason string) {
 // raw-socket I/O. directProxyNABurstFn uses the same gate but selects a valid
 // interface source address distinct from the proxy target.
 var (
-	directGARPBurstFn    = cluster.SendGratuitousARPBurstGated
-	directNABurstFn      = cluster.SendGratuitousIPv6BurstGated
-	directProxyNABurstFn = cluster.SendProxyGratuitousIPv6BurstGated
+	directGARPBurstFn    = l2announce.SendGratuitousARPBurstGated
+	directNABurstFn      = l2announce.SendGratuitousIPv6BurstGated
+	directProxyNABurstFn = l2announce.SendProxyGratuitousIPv6BurstGated
 )
 
 // addStableLLToInterfaceFn / removeStableLLFromInterfaceFn are the netlink
@@ -480,9 +481,9 @@ var (
 // that directSendGARPs passes — proving the probe carries the VIP as the ARP
 // sender (#2152) and targets the in-subnet first host (network+1, #3922) —
 // without performing real AF_PACKET I/O. Mirrors vrrp.arpProbeFn.
-var directARPProbeFn = cluster.SendARPProbe
+var directARPProbeFn = l2announce.SendARPProbe
 
-// directBurstStillValid returns a cluster.BurstStillValid predicate for the
+// directBurstStillValid returns an l2announce.BurstStillValid predicate for the
 // direct-mode GARP/NA follow-up loops (#2898). seq is the directAnnounceSeq
 // captured at burst start. The predicate reports true only while this RG still
 // owns its VIPs (directVIPOwned) AND no newer announce has superseded this burst
@@ -496,7 +497,7 @@ var directARPProbeFn = cluster.SendARPProbe
 // announce (sequence bump) during the count*50ms burst window stops the
 // remaining follow-up frames, so an abdicated RG stops re-poisoning neighbor
 // caches for a VIP it no longer owns.
-func (d *Daemon) directBurstStillValid(rgID int, seq uint64) cluster.BurstStillValid {
+func (d *Daemon) directBurstStillValid(rgID int, seq uint64) l2announce.BurstStillValid {
 	return func() bool {
 		d.directAnnounceMu.Lock()
 		curSeq := d.directAnnounceSeq[rgID]
@@ -531,8 +532,8 @@ func (d *Daemon) warnGARPClampOnce(rgID int) bool {
 
 // directSender returns the shared announce sender wired to this
 // package's test seams (#17052).
-func (d *Daemon) directSender() cluster.AnnounceSender {
-	return cluster.AnnounceSender{
+func (d *Daemon) directSender() l2announce.AnnounceSender {
+	return l2announce.AnnounceSender{
 		GARP:    directGARPBurstFn,
 		NA:      directNABurstFn,
 		ProxyNA: directProxyNABurstFn,
@@ -542,16 +543,16 @@ func (d *Daemon) directSender() cluster.AnnounceSender {
 
 // announceTargetsFor builds the full ordered announce set for rgID,
 // filling gateway probes via the single derivation in pkg/vrrp (#3922).
-func announceTargetsFor(cfg *config.Config, rgID int) []cluster.AnnounceTarget {
+func announceTargetsFor(cfg *config.Config, rgID int) []l2announce.AnnounceTarget {
 	return cluster.AnnounceTargets(cfg, rgID, vrrp.GatewayProbeTarget)
 }
 
 // directSendGARPs sends the full failover announcement for rgID in
 // direct mode via the shared engine (#17052): VIP GARP/NA bursts +
 // gateway probes, per-unit router-LL NAs, and the pool announce. The
-// frame sequence, the single #5695 clamp and the #8405 64-address
-// bound live in pkg/cluster (SendAnnounceTargets); this wrapper keeps
-// the #2898 ownership fence and the per-RG clamp warn-once.
+// frame sequence and the #8405 64-address bound live in pkg/l2announce
+// (SendAnnounceTargets); this wrapper keeps the #2898 ownership fence
+// and the per-RG clamp warn-once.
 func (d *Daemon) directSendGARPs(rgID int) {
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
@@ -568,11 +569,11 @@ func (d *Daemon) directSendGARPs(rgID int) {
 			"clamped", clusterClampedCount(cfg, rgID),
 			"max", config.GratuitousARPBurstClamp)
 	}
-	res := cluster.SendAnnounceTargets(announceTargetsFor(cfg, rgID), stillValid, d.directSender())
+	res := l2announce.SendAnnounceTargets(announceTargetsFor(cfg, rgID), stillValid, d.directSender())
 	if res.PoolTruncated && d.warnPoolTruncOnce(rgID) {
 		slog.Warn("directSendGARPs: pool proxy-ARP/NDP announce truncated",
 			"rg", rgID, "attempted", res.PoolAttempted,
-			"max", cluster.PoolAnnounceMaxAddresses,
+			"max", l2announce.PoolAnnounceMaxAddresses,
 			"consequence", "the remaining pool addresses rely on upstream neighbor-discovery ageing")
 	}
 }
@@ -746,19 +747,19 @@ func (d *Daemon) nonVIPAnnounceClaimCurrent(rgID int, generation uint64) bool {
 // the RG must still be active at exactly this generation, with this
 // generation still claimed, before the first frame and (via stillValid)
 // before every follow-up/pool frame.
-func (d *Daemon) sendVRRPModeNonVIPAnnounce(rgID int, generation uint64) cluster.AnnounceResult {
+func (d *Daemon) sendVRRPModeNonVIPAnnounce(rgID int, generation uint64) l2announce.AnnounceResult {
 	if d.store == nil || d.isNoRethVRRP() { // #18769
-		return cluster.AnnounceResult{}
+		return l2announce.AnnounceResult{}
 	}
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
-		return cluster.AnnounceResult{}
+		return l2announce.AnnounceResult{}
 	}
 	stillValid := func() bool {
 		return d.nonVIPAnnounceClaimCurrent(rgID, generation)
 	}
 	if !stillValid() {
-		return cluster.AnnounceResult{}
+		return l2announce.AnnounceResult{}
 	}
 	_, configured, clamped := cluster.AnnounceBurstCount(cfg, rgID)
 	if clamped && d.warnGARPClampOnce(rgID) {
@@ -769,13 +770,13 @@ func (d *Daemon) sendVRRPModeNonVIPAnnounce(rgID int, generation uint64) cluster
 	}
 	targets := cluster.NonVIPAnnounceTargets(cfg, rgID)
 	if !stillValid() {
-		return cluster.AnnounceResult{}
+		return l2announce.AnnounceResult{}
 	}
-	res := cluster.SendAnnounceTargets(targets, stillValid, d.directSender())
+	res := l2announce.SendAnnounceTargets(targets, stillValid, d.directSender())
 	if res.PoolTruncated && d.warnPoolTruncOnce(rgID) {
 		slog.Warn("vrrp-mode announce: pool proxy-ARP/NDP announce truncated",
 			"rg", rgID, "attempted", res.PoolAttempted,
-			"max", cluster.PoolAnnounceMaxAddresses,
+			"max", l2announce.PoolAnnounceMaxAddresses,
 			"consequence", "the remaining pool addresses rely on upstream neighbor-discovery ageing")
 	}
 	return res
@@ -819,8 +820,8 @@ func (d *Daemon) clearVIPWarning(ifName string) {
 }
 
 // proxyARPAnnounceMaxAddresses is retained as the daemon spelling of
-// the shared bound (#17052: the constant now lives in pkg/cluster).
-const proxyARPAnnounceMaxAddresses = cluster.PoolAnnounceMaxAddresses
+// the shared bound (#17052/#17325: the constant lives in pkg/l2announce).
+const proxyARPAnnounceMaxAddresses = l2announce.PoolAnnounceMaxAddresses
 
 // warnPoolTruncOnce mirrors warnGARPClampOnce for the pool-truncation
 // warning: at most once per RG (never per failover).
@@ -845,7 +846,7 @@ func (d *Daemon) warnPoolTruncOnce(rgID int) bool {
 // targets in the full set. stillValid is REQUIRED (#17158): a nil
 // predicate is refused up front, once, rather than failing per address
 // inside the gated senders.
-func (d *Daemon) announceProxyARPPoolAddresses(cfg *config.Config, rgID int, stillValid cluster.BurstStillValid) {
+func (d *Daemon) announceProxyARPPoolAddresses(cfg *config.Config, rgID int, stillValid l2announce.BurstStillValid) {
 	if cfg == nil || rgID <= 0 {
 		return
 	}
@@ -857,11 +858,11 @@ func (d *Daemon) announceProxyARPPoolAddresses(cfg *config.Config, rgID int, sti
 			"rg", rgID)
 		return
 	}
-	res := cluster.SendAnnounceTargets(cluster.PoolAnnounceTargets(cfg, rgID), stillValid, d.directSender())
+	res := l2announce.SendAnnounceTargets(cluster.PoolAnnounceTargets(cfg, rgID), stillValid, d.directSender())
 	if res.PoolTruncated && d.warnPoolTruncOnce(rgID) {
 		slog.Warn("directSendGARPs: pool proxy-ARP/NDP announce truncated",
 			"rg", rgID, "attempted", res.PoolAttempted,
-			"max", cluster.PoolAnnounceMaxAddresses,
+			"max", l2announce.PoolAnnounceMaxAddresses,
 			"consequence", "the remaining pool addresses rely on upstream neighbor-discovery ageing")
 	}
 	if res.Sent > 0 {

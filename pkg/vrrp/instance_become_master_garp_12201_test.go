@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // #12201 — the routine MASTER transition's GARP/NA launch has no unit pin:
@@ -29,11 +29,11 @@ func captureBursts12201(t *testing.T) <-chan burstCapture12201 {
 	t.Helper()
 	bursts := make(chan burstCapture12201, 8)
 	origGARP, origNA, origProbe := garpBurstFn, naBurstFn, arpProbeFn
-	garpBurstFn = func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	garpBurstFn = func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		bursts <- burstCapture12201{family: "GARP", ip: ip.String()}
 		return nil
 	}
-	naBurstFn = func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	naBurstFn = func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		bursts <- burstCapture12201{family: "NA", ip: ip.String()}
 		return nil
 	}

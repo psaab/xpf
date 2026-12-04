@@ -252,22 +252,31 @@ running heartbeat onto the defaults just as a changed value does.
   "Install fence:" block above it — that one is the bulk-sync install
   barrier (`LastFenceSeq`), not the peer split-brain fence.
 - `triggerGARP` (no-op/log hook today — native VRRP owns GARP),
-  plus the gratuitous-ARP / unsolicited-NA burst senders — `garp.go`.
+  plus one-release forwarding aliases/wrappers (`garp.go`,
+  `arp_responder_8621.go`, `announce.go`) into the leaf `pkg/l2announce`
+  package (#17325). The raw-socket gratuitous-ARP / unsolicited-NA burst
+  senders (`pkg/l2announce/garp_na.go`), the #8621 proxy-ARP responder
+  (`pkg/l2announce/arp_responder.go`), and the #17052 announce sender
+  engine (`pkg/l2announce/announce_engine.go`) now live in `pkg/l2announce` so
+  `pkg/vrrp` does not pull `pkg/cluster`'s dependency closure; `pkg/cluster`
+  keeps `triggerGARP`, the `*config.Config` target builders in `announce.go`,
+  and forwarding wrappers.
   `SendGratuitousARPBurstGated` / `SendGratuitousIPv6BurstGated` send the first
   frame synchronously (error returned to the caller) and the remaining
   follow-up frames at 50ms intervals in a background goroutine. The
   follow-up sends are the failover-convergence reliability mechanism, so
   their send errors are NOT dropped: each failed follow-up frame bumps the
-  package-level `burstSendErrors` counter (exported via `BurstSendErrors()`
-  and surfaced on Prometheus as `xpf_cluster_garp_burst_send_errors_total`
+  `pkg/l2announce` `burstSendErrors` counter (exported via `BurstSendErrors()`,
+  forwarded by `cluster.BurstSendErrors()`, and surfaced on Prometheus as
+  `xpf_cluster_garp_burst_send_errors_total`
   via `api.Config.ClusterGARPBurstSendErrorsFn` and on `show chassis cluster
   statistics` via `Manager.FormatStatistics`, #17327) and is logged at Debug;
   a single Warn fires after the burst if any frame failed. The loop never
   aborts on a transient SEND error (#2623). The burst remains non-blocking
   and the #2081/#2082 epoch + dampener storm-control gates live in `pkg/vrrp`,
   untouched by this. Both VRRP (`pkg/vrrp`) and direct-mode re-announce
-  (`pkg/daemon/daemon_ha_vip.go`) invoke the gated senders; the pre-#17158
-  ungated wrappers have been removed.
+  (`pkg/daemon/daemon_ha_vip.go`) invoke `pkg/l2announce`'s gated senders; the
+  pre-#17158 ungated wrappers have been removed.
   The follow-up loop DOES abort cleanly — before any further frame — on
   abdication: `SendGratuitousARPBurstGated` / `SendGratuitousIPv6BurstGated`
   take a REQUIRED `BurstStillValid func() bool` predicate (#17158: a nil

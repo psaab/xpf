@@ -2,11 +2,11 @@ package vrrp
 
 import (
 	"net"
-
-	"github.com/psaab/xpf/pkg/cluster"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // #8597 (muse-004 K20) — the send paths read mu-guarded config fields without
@@ -101,7 +101,7 @@ func TestSendAdvertReadsAdvertiseIntervalUnderTheLock_8597(t *testing.T) {
 // on master for the wrong reason.
 func TestSendGARPReadsGARPCountUnderTheLock_8597(t *testing.T) {
 	prevBurst, prevProbe := garpBurstFn, arpProbeFn
-	garpBurstFn = func(string, net.IP, int, cluster.BurstStillValid) error { return nil }
+	garpBurstFn = func(string, net.IP, int, l2announce.BurstStillValid) error { return nil }
 	arpProbeFn = func(string, net.IP, net.IP) error { return nil }
 	t.Cleanup(func() { garpBurstFn, arpProbeFn = prevBurst, prevProbe })
 
@@ -131,7 +131,7 @@ func TestSendGARPReadsGARPCountUnderTheLock_8597(t *testing.T) {
 func TestGARPEpochBumpActuallyReachesTheCountRead_8597(t *testing.T) {
 	var calls int
 	prevBurst, prevProbe := garpBurstFn, arpProbeFn
-	garpBurstFn = func(string, net.IP, int, cluster.BurstStillValid) error { calls++; return nil }
+	garpBurstFn = func(string, net.IP, int, l2announce.BurstStillValid) error { calls++; return nil }
 	arpProbeFn = func(string, net.IP, net.IP) error { return nil }
 	t.Cleanup(func() { garpBurstFn, arpProbeFn = prevBurst, prevProbe })
 

@@ -329,7 +329,7 @@ paths rather than asserting it.
 
 ## Dependencies
 
-`pkg/config`, `pkg/cluster`.
+`pkg/config`, `pkg/l2announce`, `pkg/linkstate`.
 
 ## VRRP wire trust boundary (#10719)
 
@@ -603,14 +603,14 @@ zone denial (#16018 A7-03); the warning is WARN-only on every path.
   (private-rg-election / no-reth-vrrp) GARP path (`directSendGARPs` in
   `pkg/daemon`) reuses the identical derivation — that site had the same
   forced-.1 bug and was missed by #2377 (fixed in #3922).
-- Burst follow-up abdication gate (#2867): the cluster burst helpers send the
+- Burst follow-up abdication gate (#2867): the l2announce burst helpers send the
   first GARP/NA frame synchronously, then fan the remaining `count-1` frames
   out over a detached goroutine spanning `(count-1)*50 ms`. `sendGARP` captures
   the VIP snapshot, `garpEpoch`, and `ownerGen`; `sendGARPFor` validates that
   token under `vipMu` before sending and passes a `stillMaster` predicate
   (`getState() == StateMaster && ownerGen == captured && garpEpoch == captured`)
-  into `cluster.SendGratuitousARPBurstGated` /
-  `cluster.SendGratuitousIPv6BurstGated`. The follow-up loop re-reads that
+  into `l2announce.SendGratuitousARPBurstGated` /
+  `l2announce.SendGratuitousIPv6BurstGated`. The follow-up loop re-reads that
   predicate before EVERY frame and stops the moment it returns false. Without
   the gate, a node that abdicates (master→backup on a link flap / rapid
   preemption / split-brain resolution) or whose burst is superseded by a newer

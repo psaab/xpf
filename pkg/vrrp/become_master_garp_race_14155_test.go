@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // #14155 — becomeMaster bumps garpEpoch and unlocks vipMu WITHOUT recording
@@ -32,7 +32,7 @@ func TestBecomeMasterGARPDeferredSenderSurvivesVIPAdd_14155(t *testing.T) {
 
 	var mu sync.Mutex
 	counts := map[string]int{}
-	burst := func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	burst := func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		mu.Lock()
 		counts[ip.String()]++
 		mu.Unlock()
@@ -107,7 +107,7 @@ func TestBecomeMasterSuppressedThenUnsuppressAnnouncesAll_14155(t *testing.T) {
 
 	var mu sync.Mutex
 	counts := map[string]int{}
-	burst := func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	burst := func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		mu.Lock()
 		counts[ip.String()]++
 		mu.Unlock()

@@ -4,8 +4,8 @@ import (
 	"net"
 	"testing"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 	"github.com/vishvananda/netlink"
 )
 
@@ -87,11 +87,11 @@ func TestMappedSub96VIPAddrSetActuationGARP17150(t *testing.T) {
 	// /95 VIP (with the 10.0.0.1 host), never the IPv6 NA burst.
 	var garpIPs, naIPs []string
 	oldGARP, oldNA, oldProbe := garpBurstFn, naBurstFn, arpProbeFn
-	garpBurstFn = func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	garpBurstFn = func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		garpIPs = append(garpIPs, ip.String())
 		return nil
 	}
-	naBurstFn = func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	naBurstFn = func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		naIPs = append(naIPs, ip.String())
 		return nil
 	}

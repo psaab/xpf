@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 	"github.com/psaab/xpf/pkg/linuxsock"
 	"golang.org/x/sys/unix"
 )
@@ -23,7 +23,7 @@ import (
 // branch is gated on the route to the target egressing a different device than
 // the request arrived on. The full derivation, the measurement, and why
 // `proxy_arp_pvlan` is refused are in the header of
-// `pkg/cluster/arp_responder_8621.go`.
+// `pkg/l2announce/arp_responder.go`.
 //
 // The consequence before this change: nothing ever answered an ARP request for
 // a pool address, so an upstream could only learn it from #8405's gratuitous
@@ -167,7 +167,7 @@ func proxyARPPoolAddressesByInterface(cfg *config.Config) map[string]map[string]
 
 // answerPolicyFor builds the per-request decision for one interface. The
 // address set is read from the responder's snapshot; ownership is read live.
-func (d *Daemon) answerPolicyFor(r *proxyARPResponder) cluster.ARPAnswerPolicy {
+func (d *Daemon) answerPolicyFor(r *proxyARPResponder) l2announce.ARPAnswerPolicy {
 	return func(_ string, target net.IP) bool {
 		v4 := target.To4()
 		if v4 == nil {
@@ -223,8 +223,8 @@ func (r *proxyARPResponder) stop() {
 // openARPReceiverFn is the socket-open seam. Tests override it to
 // inject a socketpair-backed PpollRecv so the stop-wakes-recv contract
 // can be exercised without CAP_NET_RAW; production opens the real
-// AF_PACKET receiver via cluster.OpenARPReceiver.
-var openARPReceiverFn = cluster.OpenARPReceiver
+// AF_PACKET receiver via l2announce.OpenARPReceiver.
+var openARPReceiverFn = l2announce.OpenARPReceiver
 
 // runProxyARPResponder is the receive loop for one interface.
 func (d *Daemon) runProxyARPResponder(ctx context.Context, ifName string, r *proxyARPResponder) {
@@ -315,10 +315,10 @@ var arpReplySend = func(fd int, pkt []byte, addr unix.Sockaddr) error {
 // from inside the loop, and the link-layer destination is set here rather than
 // by the frame builder — a reply with correct contents sent to the wrong
 // link-layer address teaches nobody anything.
-func respondToARPFrame(fd, ifIndex int, ifName string, r *proxyARPResponder, policy cluster.ARPAnswerPolicy, frame []byte) error {
+func respondToARPFrame(fd, ifIndex int, ifName string, r *proxyARPResponder, policy l2announce.ARPAnswerPolicy, frame []byte) error {
 	mac := r.currentMAC()
-	reply, req, verdict := cluster.HandleARPFrame(frame, mac, ifName, policy)
-	if verdict != cluster.ARPReplyAnswer || reply == nil || req == nil {
+	reply, req, verdict := l2announce.HandleARPFrame(frame, mac, ifName, policy)
+	if verdict != l2announce.ARPReplyAnswer || reply == nil || req == nil {
 		return nil
 	}
 	addr := &unix.SockaddrLinklayer{Ifindex: ifIndex, Halen: 6}

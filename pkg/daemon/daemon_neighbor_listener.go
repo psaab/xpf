@@ -35,10 +35,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/envknob"
+	"github.com/psaab/xpf/pkg/l2announce"
 	"github.com/vishvananda/netlink"
 )
 
@@ -410,7 +410,7 @@ func (d *Daemon) forceProbeNeighbors(cfg *config.Config) {
 		ifName := link.Attrs().Name
 		go func(ip net.IP, iface string) {
 			if ip.To4() == nil {
-				if err := cluster.SendNDSolicitationFromInterface(iface, ip); err != nil {
+				if err := l2announce.SendNDSolicitationFromInterface(iface, ip); err != nil {
 					slog.Debug("force-probe: IPv6 NS failed",
 						"iface", iface, "ip", ip, "err", err)
 				}

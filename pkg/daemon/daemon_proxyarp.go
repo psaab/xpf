@@ -9,9 +9,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // proxyARPReassertInterval is the cadence of the always-on proxy-ARP/NDP
@@ -322,7 +322,7 @@ func (d *Daemon) reconcileProxyARP(cfg *config.Config) {
 		// announceProxyARPPoolAddresses sends a pool-target NA on RG ownership
 		// change (#12172), refreshing upstream neighbor bindings.
 		if a.Iface != "" && a.Family != unix.AF_INET6 {
-			if err := cluster.SendGratuitousARP(a.Iface, a.IP, 1); err != nil {
+			if err := l2announce.SendGratuitousARP(a.Iface, a.IP, 1); err != nil {
 				slog.Warn("proxy-arp: GARP failed", "ip", a.IP, "iface", a.Iface, "err", err)
 			}
 		}

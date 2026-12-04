@@ -5,18 +5,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 func captureReaffirmBursts10777(t *testing.T) <-chan string {
 	t.Helper()
 	bursts := make(chan string, 8)
 	origGARP, origNA, origProbe := garpBurstFn, naBurstFn, arpProbeFn
-	garpBurstFn = func(string, net.IP, int, cluster.BurstStillValid) error {
+	garpBurstFn = func(string, net.IP, int, l2announce.BurstStillValid) error {
 		bursts <- "GARP"
 		return nil
 	}
-	naBurstFn = func(string, net.IP, int, cluster.BurstStillValid) error {
+	naBurstFn = func(string, net.IP, int, l2announce.BurstStillValid) error {
 		bursts <- "NA"
 		return nil
 	}

@@ -7,8 +7,8 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // minGARPInterval is the minimum spacing between GARP bursts (dampening).
@@ -79,15 +79,15 @@ func (vi *vrrpInstance) garpSendAllowedForOwner(force bool, nowNanos int64, owne
 // package var so tests can capture the sender/target sendGARP passes,
 // proving the probe carries the VIP (not the interface primary) as the ARP
 // sender (#2152) without performing real AF_PACKET I/O.
-var arpProbeFn = cluster.SendARPProbe
+var arpProbeFn = l2announce.SendARPProbe
 
 // garpBurstFn / naBurstFn are the IPv4 gratuitous-ARP / IPv6 unsolicited-NA
 // burst senders used by sendGARP. They are package vars so tests can capture
 // the burst COUNT sendGARP passes, proving the #5695 runtime clamp bounds the
 // effective per-VIP burst budget without performing real AF_PACKET I/O.
 var (
-	garpBurstFn = cluster.SendGratuitousARPBurstGated
-	naBurstFn   = cluster.SendGratuitousIPv6BurstGated
+	garpBurstFn = l2announce.SendGratuitousARPBurstGated
+	naBurstFn   = l2announce.SendGratuitousIPv6BurstGated
 )
 
 // GatewayProbeTarget computes the supplementary gateway-probe target for an
@@ -290,10 +290,10 @@ func (vi *vrrpInstance) reserveGARPBurstGateLocked(vips []string, epoch, ownerGe
 	// #8597 (muse-004 K20): under vi.mu — updateConfigHeld writes this field on the
 	// manager goroutine while sendGARP runs on the run loop, on detached
 	// `go vi.sendGARP` goroutines, AND synchronously from ReconcileVIPs.
-	// #17052: burst count via the shared announce clamp (single
-	// ClampGratuitousARPCount on the announce path, in pkg/cluster).
+	// #17052/#17325: burst count via the shared leaf announce clamp helper
+	// (config.ClampGratuitousARPCount remains single-sourced in pkg/config).
 	// Warn at most ONCE per instance on clamp (#5695).
-	count, wasClamped := cluster.EffectiveAnnounceBurstCount(vi.garpCount())
+	count, wasClamped := l2announce.EffectiveAnnounceBurstCount(vi.garpCount(), config.ClampGratuitousARPCount)
 	if wasClamped {
 		if vi.garpClampWarned.CompareAndSwap(false, true) {
 			slog.Warn("vrrp: gratuitous-arp-count clamped to runtime safety maximum",
@@ -343,16 +343,16 @@ func (vi *vrrpInstance) sendGARPReservedMode(vips []string, epoch, ownerGen uint
 			vi.vipMu.Unlock()
 			continue
 		}
-		target := cluster.AnnounceTarget{Iface: vi.cfg.Interface, IP: ip, Kind: cluster.AnnounceVIP, Burst: count}
+		target := l2announce.AnnounceTarget{Iface: vi.cfg.Interface, IP: ip, Kind: l2announce.AnnounceVIP, Burst: count}
 		if ip.To4() != nil {
 			if gwIP, ok := GatewayProbeTarget(ipNet); ok && !gwIP.Equal(ip.To4()) {
 				target.ProbeIP = gwIP
 			}
 		}
-		// #17052: frame sequence via the shared announce engine; the
+		// #17052/#17325: frame sequence via the shared leaf announce engine; the
 		// sender still runs under vipMu so markGARPAnnouncedLocked and
 		// the per-VIP ownership fence keep their exact semantics.
-		res := cluster.SendAnnounceTargets([]cluster.AnnounceTarget{target}, stillMaster, cluster.AnnounceSender{
+		res := l2announce.SendAnnounceTargets([]l2announce.AnnounceTarget{target}, stillMaster, l2announce.AnnounceSender{
 			GARP: garpBurstFn, NA: naBurstFn, Probe: arpProbeFn,
 		})
 		announced := res.Sent > 0 // GARP/NA first-frame success only (probe never counts)

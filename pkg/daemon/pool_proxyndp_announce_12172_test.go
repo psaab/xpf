@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 func TestDirectProxyNABurstFnDefaultsToProxySender12172(t *testing.T) {
 	got := reflect.ValueOf(directProxyNABurstFn).Pointer()
-	want := reflect.ValueOf(cluster.SendProxyGratuitousIPv6BurstGated).Pointer()
+	want := reflect.ValueOf(l2announce.SendProxyGratuitousIPv6BurstGated).Pointer()
 	if got != want {
 		t.Fatalf("directProxyNABurstFn does not default to the proxy-NDP sender")
 	}
@@ -110,7 +110,7 @@ func captureNA12172(t *testing.T) *[]naCall12172 {
 	var mu sync.Mutex
 	calls := []naCall12172{}
 	prev := directProxyNABurstFn
-	directProxyNABurstFn = func(iface string, ip net.IP, count int, stillValid cluster.BurstStillValid) error {
+	directProxyNABurstFn = func(iface string, ip net.IP, count int, stillValid l2announce.BurstStillValid) error {
 		mu.Lock()
 		defer mu.Unlock()
 		calls = append(calls, naCall12172{iface: iface, ip: ip.String(), count: count})
@@ -270,11 +270,11 @@ func TestPoolAnnounceAttemptBoundCoversSendFailures12172(t *testing.T) {
 	// addresses expand the per-failover fan-out beyond the same shared bound.
 	var garpAttempts, naAttempts int
 	prevARP, prevNA := directGARPBurstFn, directProxyNABurstFn
-	directGARPBurstFn = func(iface string, ip net.IP, count int, stillValid cluster.BurstStillValid) error {
+	directGARPBurstFn = func(iface string, ip net.IP, count int, stillValid l2announce.BurstStillValid) error {
 		garpAttempts++
 		return errors.New("synthetic send failure")
 	}
-	directProxyNABurstFn = func(iface string, ip net.IP, count int, stillValid cluster.BurstStillValid) error {
+	directProxyNABurstFn = func(iface string, ip net.IP, count int, stillValid l2announce.BurstStillValid) error {
 		naAttempts++
 		return errors.New("synthetic send failure")
 	}

@@ -146,6 +146,7 @@ pkg/frr.SetFRRGroupResolverForTest	cross-package seam: called by tests in pkg/da
 pkg/fsatomic.SetAfterRenameSyncDirForTesting	cross-package seam: called by tests in pkg/cluster, pkg/configstore, pkg/upgrade
 pkg/fsatomic.SetRenameFileForTesting	cross-package seam: called by tests in pkg/cluster, pkg/configstore, pkg/upgrade
 pkg/ipsec.(Manager).SetSwanctlForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/l2announce.ExerciseBurstFollowupsForTesting	cross-package seam: called by tests in pkg/cluster (#17325/#17327)
 pkg/linuxsock.(PpollRecv).AttachPollFnForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/linuxsock.NewPpollRecvForTest	cross-package seam: called by tests in pkg/daemon, pkg/lldp
 pkg/lldp.FailIfSessionForTesting	cross-package seam: called by tests in pkg/daemon

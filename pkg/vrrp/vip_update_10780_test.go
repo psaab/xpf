@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -108,11 +108,11 @@ func TestUpdateInstances_VIPSetChangeKeepsMasterWithoutResignation(t *testing.T)
 	}
 	prevGARP, prevNA, prevProbe := garpBurstFn, naBurstFn, arpProbeFn
 	var garped []string
-	garpBurstFn = func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	garpBurstFn = func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		garped = append(garped, ip.String())
 		return nil
 	}
-	naBurstFn = func(string, net.IP, int, cluster.BurstStillValid) error { return nil }
+	naBurstFn = func(string, net.IP, int, l2announce.BurstStillValid) error { return nil }
 	arpProbeFn = func(string, net.IP, net.IP) error { return nil }
 	t.Cleanup(func() {
 		// Let the run loop finish (including any shutdown send) before
@@ -467,11 +467,11 @@ func TestUpdateInstances_PartialNetlinkFailureGatesReadinessAndRetries(t *testin
 				return nil
 			}
 			var garps []string
-			garpBurstFn = func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+			garpBurstFn = func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 				garps = append(garps, ip.String())
 				return nil
 			}
-			naBurstFn = func(_ string, _ net.IP, _ int, _ cluster.BurstStillValid) error { return nil }
+			naBurstFn = func(_ string, _ net.IP, _ int, _ l2announce.BurstStillValid) error { return nil }
 			arpProbeFn = func(string, net.IP, net.IP) error { return nil }
 
 			desired := &Instance{
@@ -730,7 +730,7 @@ func TestVIPMembershipEpochSerializesGARPAndInvalidatesRemovedCallbacks(t *testi
 			var entered, release = make(chan struct{}), make(chan struct{})
 			var callsMu sync.Mutex
 			var sent []string
-			burst := func(_ string, ip net.IP, _ int, valid cluster.BurstStillValid) error {
+			burst := func(_ string, ip net.IP, _ int, valid l2announce.BurstStillValid) error {
 				callsMu.Lock()
 				sent = append(sent, ip.String())
 				first := len(sent) == 1
@@ -792,8 +792,8 @@ func TestVIPMembershipEpochSerializesGARPAndInvalidatesRemovedCallbacks(t *testi
 			installFakeVIPNetlink(callbackVI)
 			callbackVI.addrsFn = func() ([]net.Addr, error) { return nil, nil }
 			removeAIP, _, _ := net.ParseCIDR(oldVIP)
-			var stillCurrent cluster.BurstStillValid
-			capture := func(_ string, ip net.IP, _ int, valid cluster.BurstStillValid) error {
+			var stillCurrent l2announce.BurstStillValid
+			capture := func(_ string, ip net.IP, _ int, valid l2announce.BurstStillValid) error {
 				if ip.Equal(removeAIP) {
 					stillCurrent = valid
 				}
@@ -924,7 +924,7 @@ func TestVIPSpellingAliasKeepsKernelAddressAndMasterReady(t *testing.T) {
 		return nil
 	}
 	var garped []string
-	burst := func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	burst := func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		garped = append(garped, ip.String())
 		return nil
 	}
@@ -1047,7 +1047,7 @@ func TestVIPFailedAddFiltersCanonicalAliasesAndRetries(t *testing.T) {
 		return nil
 	}
 	var garped []string
-	burst := func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	burst := func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		garped = append(garped, ip.String())
 		return nil
 	}
@@ -1140,7 +1140,7 @@ func TestVIPSpellingAliasDuringReservedBurstDoesNotStrandPending(t *testing.T) {
 	fifteenEntered, releaseFifteen := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseFifteen) }) }
-	burst := func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+	burst := func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 		call := burstCalls.Add(1)
 		sentMu.Lock()
 		sent = append(sent, ip.String())
@@ -1339,7 +1339,7 @@ func TestVIPMembershipRemovalPreservesUnsentSurvivorAnnouncement(t *testing.T) {
 					}
 				}
 			}()
-			burst := func(_ string, ip net.IP, _ int, _ cluster.BurstStillValid) error {
+			burst := func(_ string, ip net.IP, _ int, _ l2announce.BurstStillValid) error {
 				call := burstCalls.Add(1)
 				sentMu.Lock()
 				sent = append(sent, ip.String())
@@ -1491,7 +1491,7 @@ func TestGARPPerVIPLockBoundsDemotionWait(t *testing.T) {
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(releaseFrame) }) }
 			defer release()
-			burst := func(string, net.IP, int, cluster.BurstStillValid) error {
+			burst := func(string, net.IP, int, l2announce.BurstStillValid) error {
 				call := burstCalls.Add(1)
 				if call == 1 {
 					close(firstFrame)

@@ -10,8 +10,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 
-	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // SeedInstanceForTesting installs an instance with the requested state and
@@ -52,8 +52,8 @@ func (m *Manager) SeedInstanceForTesting(inst Instance, state VRRPState) {
 // SetGARPSeamsForTesting swaps the burst/probe senders and returns a
 // restore function.
 func SetGARPSeamsForTesting(
-	garp func(iface string, ip net.IP, count int, stillValid cluster.BurstStillValid) error,
-	na func(iface string, ip net.IP, count int, stillValid cluster.BurstStillValid) error,
+	garp func(iface string, ip net.IP, count int, stillValid l2announce.BurstStillValid) error,
+	na func(iface string, ip net.IP, count int, stillValid l2announce.BurstStillValid) error,
 	probe func(iface string, senderIP, targetIP net.IP) error,
 ) (restore func()) {
 	origG, origN, origP := garpBurstFn, naBurstFn, arpProbeFn
@@ -75,7 +75,7 @@ func SendGARPReservedModeForTesting(cfg *config.Config, rgID int) [][2]string {
 		vi := newInstance(*inst, &net.Interface{Name: inst.Interface}, make(chan VRRPEvent, 8), nil)
 		vi.setState(StateMaster)
 		epoch := vi.garpEpoch.Add(1)
-		count, _ := cluster.EffectiveAnnounceBurstCount(inst.GARPCount)
+		count, _ := l2announce.EffectiveAnnounceBurstCount(inst.GARPCount, config.ClampGratuitousARPCount)
 		vi.sendGARPReservedMode(append([]string(nil), inst.VirtualAddresses...), epoch, vi.ownerGen.Load(), count, false)
 		for _, vip := range inst.VirtualAddresses {
 			ip, _, err := net.ParseCIDR(vip)
