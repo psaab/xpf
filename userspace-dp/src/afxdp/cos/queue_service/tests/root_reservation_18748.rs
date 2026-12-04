@@ -468,12 +468,12 @@ fn no_root_credit_is_held_between_drains_on_an_exact_root_18748() {
 /// this harness ported):
 /// - 96 KB and default (1%-of-rate) root bursts: master carries 25.00 Gb/s
 ///   on every seed, and so must this (at least 95% of the root).
-/// - 16,000-byte root (`C = 4,000`): master carries 0.00 Gb/s on every
-///   seed. Prime-and-hold splits the 4,000-byte cap into sub-frame holdings
-///   no worker can add to. Rule 2 holds nothing between drains, so this
-///   carries 19.85-20.51 Gb/s; at least 75% of the root. The gain applies
-///   only to a root with an exact class: a root without one still primes and
-///   holds, and still sends nothing at 16 KB (#19075, R5 C1).
+/// - 16,000-byte root (`C = 4,000`): pre-#18748 master carried 0.00 Gb/s on
+///   every seed because prime-and-hold split the 4,000-byte cap into
+///   sub-frame holdings no worker could add to. Rule 2 holds nothing between
+///   drains, so this carries 19.85-20.51 Gb/s; at least 75% of the root.
+///   #19075 extended Rule 2 to shaped roots without an exact class as well
+///   (`small_cap_19075.rs`).
 /// - 12, 24 and 32 KB (R4 C3-2): master carries 11.63, 19.58-20.03 and
 ///   22.98-23.22 Gb/s. A pool floor left on with the exact class idle cost
 ///   these roots 1.68 (10x below master), 20.81-21.47 and 24.00 Gb/s; the
@@ -623,25 +623,29 @@ fn lease_cas_per_batch(with_exact_class: bool, exact_backlog: bool) -> (f64, u64
 }
 
 /// Condition 1 of the cycle-3 brief, the uncontended half: what Rule 2 adds
-/// in shared-lease compare-exchange attempts per sent batch. Prime-and-hold
-/// (a root with no exact class) acquires when its held credit falls below
-/// the lease target, and every settle consumes. Per batch, Rule 2 acquires
-/// once, consumes once, and returns once when credit is left over, so it
-/// may cost at most two attempts more per batch. The numbers are printed
-/// for docs/log/18748.md; the contended half is
-/// `per_batch_root_contention_bench_18748` (ignored, wall-clock).
+/// in shared-lease compare-exchange attempts per sent batch. Pre-#19075, the
+/// `with_exact_class = false` arm primed and held (4.00 CAS/batch uncontended,
+/// recorded in docs/log/18748.md and docs/log/19075.md); after #19075, every
+/// shaped root with a shared lease takes root credit per batch, so both
+/// best-effort arms are per-batch and must remain within `<= 6.0` CAS/batch
+/// (at most two attempts above the 4.00 pre-#19075 prime-and-hold baseline).
+/// The all-drains CAS comparison (including failed drains and small caps)
+/// lives in `small_cap_19075.rs` and `docs/log/19075.md`.
 #[test]
 fn per_batch_root_costs_at_most_two_lease_cas_per_batch_more_18748() {
-    let (hold, hold_batches) = lease_cas_per_batch(false, false);
+    let (no_exact, no_exact_batches) = lease_cas_per_batch(false, false);
     let (idle_exact, idle_batches) = lease_cas_per_batch(true, false);
     let (busy_exact, busy_batches) = lease_cas_per_batch(true, true);
     eprintln!(
-        "lease CAS attempts per batch: prime-and-hold {hold:.2} ({hold_batches} batches); \
-         per-batch root, best-effort only {idle_exact:.2} ({idle_batches}); \
+        "lease CAS attempts per batch: per-batch no-exact {no_exact:.2} ({no_exact_batches} batches); \
+         per-batch root, idle exact {idle_exact:.2} ({idle_batches}); \
          per-batch root, exact + best-effort {busy_exact:.2} ({busy_batches})"
     );
+    // Pre-#19075 prime-and-hold baseline on this exact workload: 4.00 CAS/batch.
+    const PRE_19075_PRIME_AND_HOLD_CAS_PER_BATCH: f64 = 4.0;
     for (label, per_batch, batches) in [
-        ("best-effort only", idle_exact, idle_batches),
+        ("no-exact", no_exact, no_exact_batches),
+        ("best-effort only (idle exact)", idle_exact, idle_batches),
         ("exact + best-effort", busy_exact, busy_batches),
     ] {
         assert!(
@@ -649,9 +653,9 @@ fn per_batch_root_costs_at_most_two_lease_cas_per_batch_more_18748() {
             "{label}: premise: batches were sent ({batches})"
         );
         assert!(
-            per_batch <= hold + 2.0,
-            "{label}: {per_batch:.2} lease CAS attempts per batch against {hold:.2} for \
-             prime-and-hold"
+            per_batch <= PRE_19075_PRIME_AND_HOLD_CAS_PER_BATCH + 2.0,
+            "{label}: {per_batch:.2} lease CAS attempts per batch against \
+             {PRE_19075_PRIME_AND_HOLD_CAS_PER_BATCH:.2} for pre-#19075 prime-and-hold"
         );
     }
 }

@@ -324,7 +324,8 @@ mod.rs for further file-level breakdown.
   bounded" above, and docs/cos-traffic-shaping.md). If the turn sends nothing
   (a Local batch with no free TX frame), the same drain falls through to
   exact service. On a root that takes root credit per batch (#18748 Rule 2,
-  every root with an exact class), the turn is bounded by the same
+  extended to all shaped shared-lease roots in #19075; colocated turns run
+  only on roots with an exact class), the turn is bounded by the same
   `RootGrantLimit::nonexact` as every other non-exact batch: the pool floor,
   which is on whenever the turn runs. It holds no root after the drain.
   The residual-budget and turn functions live in `queue_service/residual.rs`.
@@ -403,7 +404,7 @@ mod.rs for further file-level breakdown.
     nothing (`republish_cos_exact_demand_if_changed`): a selector top-up can
     turn a queue into demand and park it on root with no enqueue, service or
     settle to publish the change.
-  - Root credit on a root with an exact class (#18748). The shared root
+  - Root credit on a shaped root (#18748, #19075). The shared root
     lease grants whoever asks first, up to its outstanding cap `C`
     (`max_total_leased`: `burst / 4` at most on bursts `>= 4 × tx_frame_capacity`,
     floored at `min(tx_frame_capacity, burst)` since #19051 so a small explicit
@@ -412,11 +413,11 @@ mod.rs for further file-level breakdown.
     mechanisms make "a worker holds root it cannot spend" impossible rather
     than detected after the fact:
     - Rule 2, no root credit held between drains
-      (`tx_completion::cos_root_credit_per_batch`: shaped, an exact class,
-      a shared root lease). It changes EVERY batch on such a root, exact,
-      non-exact guarantee and best-effort alike, whether or not an exact
-      class is backlogged: in the lab, `reth0.80` carries exact classes, so
-      it covers all WAN traffic. The prime takes no root on such a root; each
+      (`tx_completion::cos_root_credit_per_batch`: every shaped root with a
+      shared root lease, whether or not it carries an exact class — #18748
+      for exact roots, extended to no-exact shaped roots in #19075). It
+      covers EVERY batch on such a root, exact, non-exact guarantee and
+      best-effort alike. The prime takes no root on such a root; each
       selector acquires root only for the batch it is about to build, after
       that batch's own gate passes (an exact queue's own tokens cover its
       head; a non-exact guarantee's tokens cover its head; a surplus visit's
@@ -427,10 +428,14 @@ mod.rs for further file-level breakdown.
       waits on queue-lease credit therefore never holds root (the crossed
       lease: worker B holding all root credit and unable to get exact-lease
       credit while worker E held all exact-lease credit and waited on root),
-      a worker whose surplus the residual budget cuts takes none, and a
-      worker that trickles best-effort holds none between its sends. Roots
-      without an exact class still prime and hold
-      (`maybe_top_up_cos_root_lease`), unchanged.
+      a worker whose surplus the residual budget cuts takes none, and
+      backlogged best-effort workers never split a small root lease cap into
+      sub-frame holdings across drains (#19075). Transparent roots
+      (`shaping_rate_bytes == 0`) still take the fill-to-burst path in
+      `maybe_top_up_cos_root_lease`, and roots without a shared root lease
+      are untouched. Roots without an exact class skip the exact-demand pool
+      floor queue walk in `build_nonexact_cos_batch_with_demand` and take
+      `RootGrantLimit::FULL`.
     - An exact pass that sends nothing gives its root credit back BEFORE the
       non-exact fallback (`drain_primed_cos_root`). The exact selection
       acquires for its visit against the whole pool; a V_min skip (or a short
@@ -565,12 +570,14 @@ mod.rs for further file-level breakdown.
         post-exact `republish_cos_exact_demand_if_changed` walk remains
         separate because `service_exact_guarantee_queue_direct_with_info`
         can top up or park exact queues in between (#18748 R6 P2).
-    - What it costs in lease operations: on a root with an exact class, one
-      acquire CAS per batch and one release CAS when a drain ends with
-      unspent credit (a partial grant, a short TX ring), on top of the
-      settle's consume. `root_reservation_18748.rs` measures it (uncontended
-      per batch, and a six-worker contention bench run on demand);
-      docs/log/18748.md has the numbers.
+    - What it costs in lease operations: on every shaped root with a shared
+      root lease (#18748, #19075), one acquire CAS per batch and one release
+      CAS when a drain ends with unspent credit (a partial grant, a short TX
+      ring), on top of the settle's consume. `root_reservation_18748.rs` and
+      `small_cap_19075.rs` measure it (uncontended per batch, all-drains
+      accounting including failed drains across 16 KB / 96 KB / default
+      bursts, and a six-worker contention bench run on demand);
+      `docs/log/18748.md` and `docs/log/19075.md` have the numbers.
     - No share of the root is reserved for exact demand at the lease. Review
       cycle 3 had a "Rule 1" that held non-exact grants to `C - R` of the
       outstanding cap, `R` the demanding exact classes' share. It gave a
@@ -605,11 +612,22 @@ mod.rs for further file-level breakdown.
     left its outstanding cap (`burst / 4`) below one frame and sent nothing;
     #19051 floors `max_total_leased` at `min(tx_frame_capacity, burst)` so a
     one-frame burst still makes forward progress (bounded by the 50 us wheel
-    tick). A root with no exact class still primes and holds, and with a cap of
-    a frame or more split across workers into sub-frame holdings it sends
-    nothing either: 0.00 Gb/s for four best-effort workers at a 16 KB root,
-    on master and here (#19075). A root with an exact class takes root per
-    batch (Rule 2) and carries 19.6-20.1 Gb/s in the same shape.
+    tick; `small_root_burst_19051.rs`). For caps of at least one frame
+    (`C >= frame`, including `C = 4,096 B` at a 16 KB burst after #19051),
+    #19075 extended Rule 2 (per-batch root credit, zero credit retained
+    between drains) to shaped roots without an exact class as well
+    (`small_cap_19075.rs`): 4 best-effort workers at a 16 KB root rise from
+    prime-and-hold fragmentation stall (`min_worker = 0.00 Gb/s`,
+    `max_unserved = 59.90 ms`) to `>= 75%` of the 25 Gb/s root (~20 Gb/s,
+    `max_unserved < 1 ms`), matching #18748's idle-exact arm, with zero
+    regression at 96 KB and default burst (`25.00 Gb/s`, and improved
+    per-worker fairness: worst worker `2.20 -> 6.04 Gb/s` at 4 workers and
+    `0.98 -> 3.90 Gb/s` at 6 workers). Stated limit: under real concurrency
+    at a small cap, two workers can still transiently draw sub-head slices
+    in the same instant; both return them at drain exit so nothing persists.
+    The scope of #19075 is persistent root-credit fragmentation only;
+    non-credit stalls were split to #19098 (capped-head mismatch) and #19096
+    (oversize local admission).
 - **Shared queue-lease conservation for non-exact lease-metered queues
   (#4265 / #5156).** A non-exact GUARANTEED queue whose configured rate
   trips `COS_SHARED_EXACT_MIN_RATE_BYTES` runs the sharded `shared_exact`

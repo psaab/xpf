@@ -114,6 +114,7 @@ mod capped_head_19098;
 mod oversize_local_19096;
 mod colocated_lab_shape_19100;
 mod colocated_share_19025;
+mod small_cap_19075;
 mod turn_scan_and_cleanups_19143;
 mod small_root_burst_19051;
 

@@ -461,23 +461,24 @@ pub(in crate::afxdp) fn cos_root_can_service_after_prime(
 // TX-completion cluster
 // ============================================================================
 
-/// #18748 review cycle 3 (Rule 2): whether this root takes root credit per
-/// batch instead of priming and holding it. True for a shaped root that has
-/// an exact class and a shared root lease. On such a root a worker acquires
-/// root credit only for the batch it is about to build, after that batch's
-/// own gate passed (`acquire_root_for_batch`), and returns whatever the
-/// settle did not consume before the drain returns
-/// (`return_unspent_batch_root_credit`), so it holds no root credit between
-/// drains. A worker therefore never holds root it cannot spend: not while
-/// its exact queue waits on queue-lease credit (the crossed lease), not
-/// while its surplus waits on a residual budget, and not across a stretch in
-/// which it spends a trickle of best-effort. Roots without an exact class
-/// keep priming and holding (`maybe_top_up_cos_root_lease`).
+/// #18748 review cycle 3 (Rule 2) + #19075: whether this root takes root
+/// credit per batch instead of priming and holding it. True for every shaped
+/// root that has a shared root lease, whether or not it carries an exact
+/// class. On such a root a worker acquires root credit only for the batch it
+/// is about to build, after that batch's own gate passed
+/// (`acquire_root_for_batch`), and returns whatever the settle did not
+/// consume before the drain returns (`return_unspent_batch_root_credit`), so
+/// it holds no root credit between drains. A worker therefore never holds
+/// root it cannot spend — not while its exact queue waits on queue-lease
+/// credit (the crossed lease), not while its surplus waits on a residual
+/// budget, and not across a stretch of best-effort sends that would fragment
+/// a small root lease cap into sub-frame holdings across workers (#19075).
+/// Transparent roots (`shaping_rate_bytes == 0`) still take the fill-to-burst
+/// path in `maybe_top_up_cos_root_lease`; roots without a shared root lease
+/// are unaffected.
 #[inline]
 pub(in crate::afxdp) fn cos_root_credit_per_batch(root: &CoSInterfaceRuntime) -> bool {
-    root.shaping_rate_bytes > 0
-        && root.shared_root_lease.is_some()
-        && !root.exact_queues_by_rate_ascending.is_empty()
+    root.shaping_rate_bytes > 0 && root.shared_root_lease.is_some()
 }
 
 /// #18748 (the pool floor): one frame of a root lease whose outstanding cap
@@ -591,9 +592,11 @@ pub(in crate::afxdp) fn prime_cos_root_for_service(
         };
         ticks_advanced = advance_cos_timer_wheel(root, now_ns);
         if let Some(shared_root_lease) = shared_root_lease {
-            // #18748 review cycle 3 (Rule 2): a root with an exact class takes
-            // root credit per batch, after the batch's own gate, and holds
-            // none between drains; only other roots prime and hold.
+            // #18748 review cycle 3 (Rule 2) + #19075: every shaped root with
+            // a shared root lease takes root credit per batch, after the
+            // batch's own gate, and holds none between drains; only
+            // transparent roots (`shaping_rate_bytes == 0`) take the
+            // fill-to-burst path here.
             if !cos_root_credit_per_batch(root) {
                 maybe_top_up_cos_root_lease(root, shared_root_lease, now_ns);
             }

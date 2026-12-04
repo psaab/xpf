@@ -344,9 +344,9 @@ pub(in crate::afxdp) fn drain_shaped_tx(
             continue;
         }
         let step = drain_primed_cos_root(binding, root_ifindex, now_ns, shared_recycles);
-        // #18748 review cycle 3 (Rule 2): a root with an exact class holds no
-        // root credit between drains; whatever this drain acquired and did
-        // not spend goes back now, on every exit.
+        // #18748 review cycle 3 (Rule 2) + #19075: a per-batch shaped root
+        // holds no root credit between drains; whatever this drain acquired
+        // and did not spend goes back now, on every exit.
         return_unspent_batch_root_credit(&mut binding.cos, root_ifindex);
         match step {
             PrimedRootStep::Nothing => continue,
@@ -541,20 +541,22 @@ fn build_nonexact_cos_batch_with_demand(
         // this pass (no queue state changed in between).
         let exact_demand_rate =
             exact_demand_rate_bytes_for_mask(root, local_exact_demand | peer_exact_demand_mask);
-        // #18748 (the demand-gated pool floor): non-exact service, guarantee
-        // and surplus alike, acquires root per batch (Rule 2) and, while an
-        // exact class has work and for a hold after it, leaves one frame of
-        // the root lease's available pool, so an exact frame always finds
-        // one. With every exact class idle past the hold it takes the whole
-        // pool. Nothing on a root that primes and holds.
-        let floor_on = cos_root_credit_per_batch(root) && {
-            let has_work = cos_exact_class_has_work(
-                root,
-                shared_exact_backlog.map(|backlog| &**backlog),
-                binding.slot,
-            );
-            cos_exact_floor_on(root, has_work, now_ns)
-        };
+        // #18748 (the demand-gated pool floor) + #19075: every shaped root
+        // with a shared lease acquires root per batch (Rule 2). Only a root
+        // with an exact class evaluates the exact-demand pool floor (leaving
+        // one frame of the root lease's available pool while an exact class
+        // has work and for a hold after it); roots without an exact class
+        // skip the queue walk and take `RootGrantLimit::FULL`.
+        let floor_on = cos_root_credit_per_batch(root)
+            && !root.exact_queues_by_rate_ascending.is_empty()
+            && {
+                let has_work = cos_exact_class_has_work(
+                    root,
+                    shared_exact_backlog.map(|backlog| &**backlog),
+                    binding.slot,
+                );
+                cos_exact_floor_on(root, has_work, now_ns)
+            };
         let root_limit = match root.shared_root_lease.as_ref() {
             Some(lease) if floor_on => RootGrantLimit::nonexact(lease.max_total_leased()),
             _ => RootGrantLimit::FULL,
