@@ -280,23 +280,25 @@ pub(super) fn run_session_housekeeping(
     // flush the returned suffix in fixed-size chunks before processing
     // another packet or control event. No shared entry can remain
     // honoured merely because its Close missed the 4096-slot ring.
-    // #18780: the wheel walk itself is no longer all-in-one-call — one call
-    // reaps at most `2 * EXPIRY_PASS_MAX_REAPS` (< the ring) and a cut walk
-    // resumes on the next loop iteration (`SessionTable::expiry_backlog`).
-    // Rows not yet visited are idle-crossed and fail-closed at lookup
-    // (`SessionExpiryProbe::IdleCrossed`), exactly as between two 1 s GC
-    // ticks; what must hold per call is the close of what it reaped. The
-    // cut is pair-atomic (`cut_pair_companions`, R7 F1): a reverse half it
-    // reaped has its forward CLASSIFIED in the same call, by the same
-    // classification an uncut walk runs. Classification is the guarantee, not
-    // an unconditional reap. An owed `SharedPromote` forward can hit the
-    // restore fence and return `KeepAlive` or `Defer` (`session/expire.rs`,
-    // `promote_fence_step`), exactly as in wheel order, and is then neither
-    // reaped nor Closed. A forward the classification does reap has its Close
-    // queued in the same call, so the #10419 contract above (with its #19026
-    // exceptions) holds for the reverse's shared copy too. (A pair
-    // whose halves are due in DIFFERENT ticks can still straddle two passes,
-    // as before #18780: #19037.)
+    // #18780 / #19037: the wheel walk itself is no longer all-in-one-call —
+    // one call reaps at most `2 * EXPIRY_PASS_MAX_REAPS` (< the ring) and a
+    // cut walk resumes on the next loop iteration
+    // (`SessionTable::expiry_backlog`). Rows not yet visited are idle-crossed
+    // and fail-closed at lookup (`SessionExpiryProbe::IdleCrossed`), exactly
+    // as between two 1 s GC ticks; what must hold per call is the close of
+    // what it reaped. Both budget cuts (#18780) and straddling-tick pairs
+    // (#19037) are pair-atomic (`owed_pair_companions`): a reverse half a pass
+    // reaped has its idle-crossed forward (`wheel_tick <= now_tick`)
+    // CLASSIFIED in the same call, by the same classification an uncut walk
+    // runs. Classification is the guarantee, not an unconditional reap: an
+    // owed forward kept by the #18742 retention floor or an owed
+    // `SharedPromote` forward hitting the #19063 restore fence (`KeepAlive` or
+    // `Defer`, `session/expire.rs::promote_fence_step`) is neither reaped nor
+    // Closed, and a companion already deferred/held to a future tick
+    // (`wheel_tick > now_tick`) is not re-probed. A forward the classification
+    // does reap has its Close queued in the same call, so the #10419 contract
+    // above (with its #19026 exceptions) holds for the reverse's shared copy
+    // too.
     // #19026 (cycle 2, Codex R15 P1#3 / R13 N2) + #19064 (Codex residual 3):
     // an earlier tick's deferred suffix is retired HERE, never ahead of any
     // older ring delta (`front_delta_seq <= watermark`): the ring can still

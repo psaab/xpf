@@ -489,11 +489,13 @@ pub(crate) struct WheelPopStats {
     /// `EXPIRY_PASS_MAX_POPS` with due work left (the next call is a
     /// continuation). A call cuts at most once.
     pub(crate) budget_cuts: usize,
-    /// #18780 (R7 F1): companions of rows this call reaped, visited out of
-    /// wheel order at a budget cut because their own hint was due in the same
-    /// pass. The cut is pair-atomic: without this, the reaped reverse half of a
-    /// locally authored pair could resolve through its still-published shared
-    /// copy until a later call reaped (and Closed) its forward.
+    /// #18780 (R7 F1) / #19037: idle-crossed companions of rows this call
+    /// reaped, visited out of wheel order (at a budget cut or at pass end for
+    /// straddling-tick pairs whose companion deadline already passed in
+    /// `now_tick`). Passes and cuts are pair-atomic: without this, the reaped
+    /// reverse half of a locally authored pair could resolve through its
+    /// still-published shared copy until a later call reaped (and Closed) its
+    /// forward.
     pub(crate) pair_completions: usize,
 }
 
@@ -1118,11 +1120,13 @@ pub(crate) const MAX_SESSION_DELTAS: usize = 4096;
 /// time of a 4096-slot RX ring at 25 Gb/s) and the `drain_deltas(256)` batch
 /// this loop already flushes in, so one iteration's reap is one flush batch.
 ///
-/// Pair completion (R7 F1): a call that cuts also visits, out of wheel order,
-/// the companion of each row it reaped whose own hint is due in the same pass
-/// (`WheelPopStats::pair_completions`). A cut therefore never splits a
-/// forward/reverse pair that one unbudgeted pass would have reaped together,
-/// and one call reaps at most `2 * EXPIRY_PASS_MAX_REAPS` rows.
+/// Pair completion (#18780 R7 F1 / #19037): before returning (whether cut by
+/// the budget or after draining through `now_tick`), a pass also visits, out
+/// of wheel order, the idle-crossed companion of each row it reaped whose
+/// canonical hint has `wheel_tick <= now_tick`
+/// (`WheelPopStats::pair_completions`). Neither a budget cut nor a straddling
+/// tick boundary splits a dead forward/reverse pair, and one call reaps at
+/// most `2 * EXPIRY_PASS_MAX_REAPS` rows.
 pub(crate) const EXPIRY_PASS_MAX_REAPS: usize = 256;
 
 /// #18780: the most wheel hints one `expire_stale_entries_ha` call may POP:
@@ -9505,3 +9509,8 @@ mod ha_resolution_carry_19191_tests;
 #[cfg(test)]
 #[path = "expiry_budget_18780_tests.rs"]
 mod expiry_budget_18780_tests;
+
+// #19037: pair-atomic GC completion for straddling-tick pairs.
+#[cfg(test)]
+#[path = "pair_gc_straddle_19037_tests.rs"]
+mod pair_gc_straddle_19037_tests;

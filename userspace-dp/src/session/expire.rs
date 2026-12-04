@@ -119,8 +119,7 @@ impl SessionTable {
                     entry.held_wheel_last_seen_ns = 0;
                     entry.held_wheel_expires_after_ns = 0;
                     entry.held_wheel_first_held_ns = 0;
-                    let expiration_ns =
-                        entry.last_seen_ns.saturating_add(entry.expires_after_ns);
+                    let expiration_ns = entry.last_seen_ns.saturating_add(entry.expires_after_ns);
                     let tick = target_tick_for(now_ns, expiration_ns);
                     if tick != entry.wheel_tick {
                         entry.wheel_tick = tick;
@@ -192,16 +191,19 @@ impl SessionTable {
     /// When `ha` is `None` (standalone / tests), behavior is identical to
     /// the pre-#2120 unconditional wheel: every idle-crossed entry ages.
     ///
-    /// #18780: one call is BOUNDED — it pops at most `EXPIRY_PASS_MAX_POPS`
+    /// #18780 / #19037: one call is BOUNDED — it pops at most `EXPIRY_PASS_MAX_POPS`
     /// wheel hints (future-hint rotations included) and stops once it has
-    /// reaped `EXPIRY_PASS_MAX_REAPS` rows. At that cut it first visits the
-    /// companions of the rows it reaped whose own hint is due in this pass
-    /// (`cut_pair_companions`, R7 F1), so a cut never splits a pair and one
-    /// call reaps at most `2 * EXPIRY_PASS_MAX_REAPS` rows. A cut call sets
-    /// `expiry_backlog`; the next call skips the 1 s interval gate and resumes
-    /// at the same cursor/bucket position. The worker loop calls this once per
-    /// iteration, so a cohort of C rows whose drain pops P hints (stale, gone,
-    /// rotated or reaped) finishes within
+    /// reaped `EXPIRY_PASS_MAX_REAPS` rows. Before returning (whether cut by
+    /// the budget or after draining through `now_tick`), it visits through the
+    /// same classification any idle-crossed companion of a row this call reaped
+    /// whose canonical hint has `wheel_tick <= now_tick`
+    /// (`owed_pair_companions`), so neither a budget cut (#18780) nor a pair
+    /// whose deadlines straddle a GC tick (#19037) splits a dead pair across
+    /// passes, and one call reaps at most `2 * EXPIRY_PASS_MAX_REAPS` rows. A
+    /// cut call sets `expiry_backlog`; the next call skips the 1 s interval
+    /// gate and resumes at the same cursor/bucket position. The worker loop
+    /// calls this once per iteration, so a cohort of C rows whose drain pops P
+    /// hints (stale, gone, rotated or reaped) finishes within
     /// `floor(C / EXPIRY_PASS_MAX_REAPS) + floor(P / EXPIRY_PASS_MAX_POPS) + 1`
     /// consecutive iterations: a call cut by the reap cap reaped at least
     /// `EXPIRY_PASS_MAX_REAPS` of the C rows, one cut by the pop cap popped
@@ -259,9 +261,6 @@ impl SessionTable {
         let now_tick = now_ns / WHEEL_TICK_NS;
         let mut expired_entries = Vec::new();
         let mut pops_left = EXPIRY_PASS_MAX_POPS;
-        // #18780 (R7 F1): set when a cap is reached — the companions this call
-        // still owes before the cut takes effect (`cut_pair_companions`).
-        let mut owed: Option<std::vec::IntoIter<(SessionKey, u64)>> = None;
         'ticks: while self.wheel.cursor_tick < now_tick {
             let bucket_idx = bucket_for_tick(self.wheel.cursor_tick);
             // #18780: a continuation resumes the snapshot its cut pass took
@@ -274,553 +273,558 @@ impl SessionTable {
                 .take()
                 .map_or(bucket_len, |left| left.min(bucket_len));
             while due_count > 0 {
-                let (key, scheduled_tick) = if let Some(pending) = owed.as_mut() {
-                    // #18780 (R7 F1): pair completion. Each owed companion
-                    // goes through the SAME classification below (its own HA
-                    // gate, retention arms, reap and Close) exactly as its own
-                    // hint would have later in this pass; then the cut takes
-                    // effect. The companion's hint stays queued and drops as
-                    // gone/stale when a continuation reaches it.
-                    let Some(next) = pending.next() else {
-                        self.wheel.resume_due = Some(due_count);
-                        self.expiry_backlog = true;
-                        break 'ticks;
-                    };
-                    self.last_pop_stats.pair_completions += 1;
-                    next
-                } else {
-                    // #18780: stop BEFORE popping once either cap is spent.
-                    // The cursor stays on this tick and the unvisited snapshot
-                    // hints stay at the front of its bucket, so the next call
-                    // resumes exactly here — after the owed companions above.
-                    if pops_left == 0 || expired_entries.len() >= EXPIRY_PASS_MAX_REAPS {
-                        self.last_pop_stats.budget_cuts += 1;
-                        owed = Some(
-                            self.cut_pair_companions(&expired_entries, now_tick)
-                                .into_iter(),
-                        );
-                        continue;
-                    }
-                    // #18780: every pop spends the budget, a rotation included
-                    // (R7 F2): refunding it would let one call rotate an
-                    // unbounded number of long-timeout hints.
-                    pops_left -= 1;
-                    due_count -= 1;
-                    // The modulo bucket can be visited before a future absolute
-                    // tick when this call catches up after a long GC pause. Keep
-                    // that hint queued until the cursor reaches its scheduled tick.
-                    if self.wheel.buckets[bucket_idx]
-                        .front()
-                        .is_some_and(|entry| entry.scheduled_tick > self.wheel.cursor_tick)
-                    {
-                        let future = self.wheel.buckets[bucket_idx]
-                            .pop_front()
-                            .expect("bucket length snapshot bounds the iteration");
-                        self.wheel.buckets[bucket_idx].push_back(future);
-                        self.last_pop_stats.rotated_future += 1;
-                        continue;
-                    }
-                    let WheelEntry {
-                        key,
-                        scheduled_tick,
-                    } = self.wheel.buckets[bucket_idx]
+                // #18780: stop BEFORE popping once either cap is spent.
+                // The cursor stays on this tick and the unvisited snapshot
+                // hints stay at the front of its bucket, so the next call
+                // resumes exactly here — after pair completion below.
+                if pops_left == 0 || expired_entries.len() >= EXPIRY_PASS_MAX_REAPS {
+                    self.last_pop_stats.budget_cuts += 1;
+                    self.wheel.resume_due = Some(due_count);
+                    self.expiry_backlog = true;
+                    break 'ticks;
+                }
+                // #18780: every pop spends the budget, a rotation included
+                // (R7 F2): refunding it would let one call rotate an
+                // unbounded number of long-timeout hints.
+                pops_left -= 1;
+                due_count -= 1;
+                // The modulo bucket can be visited before a future absolute
+                // tick when this call catches up after a long GC pause. Keep
+                // that hint queued until the cursor reaches its scheduled tick.
+                if self.wheel.buckets[bucket_idx]
+                    .front()
+                    .is_some_and(|entry| entry.scheduled_tick > self.wheel.cursor_tick)
+                {
+                    let future = self.wheel.buckets[bucket_idx]
                         .pop_front()
                         .expect("bucket length snapshot bounds the iteration");
-                    self.last_pop_stats.scanned += 1;
-                    (key, scheduled_tick)
-                };
-                // Case 1: entry already removed elsewhere — drop hint.
-                let Some(entry) = self.entry_by_key(&key) else {
-                    self.last_pop_stats.dropped_gone += 1;
-                    continue;
-                };
-                if entry.wheel_tick != scheduled_tick
-                    || (entry.held_wheel_tick != 0
-                        && entry.held_wheel_tick != scheduled_tick)
-                {
-                    self.last_pop_stats.dropped_stale += 1;
+                    self.wheel.buckets[bucket_idx].push_back(future);
+                    self.last_pop_stats.rotated_future += 1;
                     continue;
                 }
-                // Case 3 vs 4: canonical entry. Match today's strict `>`
-                // expiration semantics.
-                if now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns {
-                    // #2120: the standby retention gate. Decide SELF-HEAL /
-                    // HOLD / AGE before remove_entry. Snapshot the Copy
-                    // fields we need so the immutable `entry` borrow can be
-                    // dropped before any `&mut self` mutation below.
-                    let e_origin = entry.origin;
-                    let e_owner_rg = entry.metadata.owner_rg_id;
-                    let e_is_reverse = entry.metadata.is_reverse;
-                    let e_fabric_ingress = entry.metadata.fabric_ingress;
-                    let e_last_seen_ns = entry.last_seen_ns;
-                    let e_expires_after_ns = entry.expires_after_ns;
-                    let e_first_held_ns = entry.first_held_ns;
-                    let e_seen_rg_epoch = entry.seen_rg_epoch;
-                    // #4380: the entry's OWN nat decision recovers its
-                    // forward↔reverse companion key (`reverse_session_key`,
-                    // its own inverse) for the idle-companion retention check
-                    // just below. Snapshot it (Copy) before the immutable
-                    // `entry` borrow is dropped.
-                    let e_nat = entry.decision.nat;
-                    let e_session_id = if e_is_reverse {
-                        let forward = reverse_session_key(&key, e_nat);
-                        self.entry_by_key(&forward)
-                            .map(|forward_entry| forward_entry.session_id)
-                            .unwrap_or(0)
-                    } else {
-                        entry.session_id
-                    };
-                    let e_seen_shared_session_id = entry.node_served_seen_shared_session_id;
-                    let e_seen_shared_generation = entry.node_served_seen_shared_generation;
-                    let e_reset = entry.reset;
-                    let e_closing = entry.closing;
-                    let e_fin_own = entry.fin_own;
-                    let e_fin_peer = entry.fin_peer;
-                    let e_is_opening = key.protocol == PROTO_TCP
-                        && !entry.closing
-                        && (!entry.established || entry.handshake_pending);
-                    // #4380: the companion idle-retention probe applies ONLY to
-                    // the owner-side idle-expiry path — the `Age` HA decision or
-                    // the `ha == None` standalone path (both start eligible). The
-                    // two DELIBERATE-reap HA arms below (ReapStaleSynced,
-                    // AgedOwnerRgZeroActiveNode) clear this: they are bounded
-                    // reaps (the stale-synced lost-primary-delete leak ceiling,
-                    // and the known active/active owner_rg<=0 residual) whose
-                    // stats are ALSO already bumped in-arm, so letting the probe
-                    // keep the entry there would both override the ceiling and
-                    // miscount. On the standby the HOLD arm already retains BOTH
-                    // halves (it `continue`s before this point), so the probe is
-                    // redundant there regardless.
-                    let mut companion_eligible = true;
-                    let mut emit_expiry_close = true;
-                    if let Some(ha) = ha {
-                        match self.standby_gate_decision(
-                            ha,
-                            now_ns,
-                            e_origin,
-                            e_owner_rg,
-                            e_is_reverse,
-                            e_is_opening,
-                            e_fabric_ingress,
-                            e_last_seen_ns,
-                            e_expires_after_ns,
-                            e_first_held_ns,
-                            e_seen_rg_epoch,
-                        ) {
-                            StandbyGateDecision::SelfHeal { new_epoch } => {
-                                // Re-stamp last_seen so the entry ages from a
-                                // full timeout now that this node forwards it,
-                                // record the new epoch (edge consumed), and
-                                // re-bucket. first_held_ns is deliberately NOT
-                                // cleared here — only a genuine departure from
-                                // the held world (real-traffic / promotion
-                                // refresh, re-import) clears it, so a flapping
-                                // RG cannot reset the ceiling.
-                                //
-                                // The entry was just read by key immediately
-                                // above (Case 3) with no intervening mutation,
-                                // so the matching mutable lookup is a hard
-                                // invariant — `expect` (matching the Case-4 /
-                                // AGE arm) so an invariant violation surfaces
-                                // loudly instead of silently skipping the
-                                // re-stamp and leaving the entry mis-counted.
-                                let em = self
-                                    .entry_by_key_mut(&key)
-                                    .expect("SELF-HEAL: entry was just read via entry_by_key in Case 3; no concurrent mutation");
-                                em.last_seen_ns = now_ns;
-                                em.seen_rg_epoch = new_epoch;
-                                self.last_pop_stats.healed_on_promote += 1;
-                                self.rebucket_alive_entry(&key, now_ns);
-                                continue;
-                            }
-                            StandbyGateDecision::Hold => {
-                                // Same hard invariant as the SELF-HEAL /
-                                // Case-4 arms: the entry was just read by key
-                                // in Case 3 with no intervening mutation, so
-                                // `expect` (not `if let Some`) makes an
-                                // invariant break loud instead of silently
-                                // skipping the hold-clock stamp and the
-                                // re-bucket.
-                                let first_held_ns = {
-                                    let em = self
-                                        .entry_by_key_mut(&key)
-                                        .expect("HOLD: entry was just read via entry_by_key in Case 3; no concurrent mutation");
-                                    if em.first_held_ns == 0 {
-                                        em.first_held_ns = now_ns;
-                                    }
-                                    em.first_held_ns
-                                };
-                                // seen_rg_epoch here. The worker reads the
-                                // HA map (loop_body:491) and the rg_epochs
-                                // counter (epoch_of) separately, so a HOLD
-                                // can observe an OLD map (forwards_here =
-                                // false) together with a NEW (already
-                                // bumped) epoch. Stamping that new epoch
-                                // would make the NEXT pass — which sees the
-                                // new ACTIVE map — find current_epoch ==
-                                // seen_rg_epoch and SKIP the self-heal,
-                                // aging the very synced session this gate
-                                // exists to preserve. Leaving seen_rg_epoch
-                                // at its install/refresh value guarantees
-                                // the first forwarding pass after ANY
-                                // activation that bumped the epoch fires the
-                                // self-heal (current != seen); the self-heal
-                                // arm then records the epoch so it does not
-                                // re-fire perpetually.
-                                self.last_pop_stats.held_standby += 1;
-                                self.schedule_held_recheck(
-                                    &key,
-                                    now_ns,
-                                    first_held_ns,
-                                    ha.stale_ceiling_ns(e_expires_after_ns),
-                                );
-                                continue;
-                            }
-                            StandbyGateDecision::ReapStaleSynced => {
-                                self.last_pop_stats.reaped_stale_synced += 1;
-                                // #4380: a deliberate bounded reap (leak
-                                // ceiling) — the companion probe must NOT keep
-                                // this entry alive past the ceiling.
-                                companion_eligible = false;
-                                // #19065: a non-forwarding node reaping a held
-                                // standby entry at its stale ceiling (e.g. a
-                                // `SharedPromote` or pre-demote local copy
-                                // whose RG moved to the peer) has no Close
-                                // authority for the RG — reap locally without
-                                // emitting HA or RT_FLOW Close deltas.
-                                emit_expiry_close = false;
-                                // fall through to remove_entry below
-                            }
-                            StandbyGateDecision::AgedOwnerRgZeroActiveNode => {
-                                self.last_pop_stats.aged_owner_rg_zero_active_node += 1;
-                                // #4380: a deliberate reap of the known
-                                // active/active owner_rg<=0 residual — the
-                                // companion probe must NOT override it.
-                                companion_eligible = false;
-                                // fall through to remove_entry below
-                            }
-                            StandbyGateDecision::Age => {
-                                // fall through to remove_entry below
-                            }
-                        }
-                    }
-                    // #4380: Junos single-session idle semantics. Forward and
-                    // reverse are two independent entries that age
-                    // independently — the read path re-stamps `last_seen_ns`
-                    // only on the ONE entry a packet's wire tuple resolves
-                    // (touch/touch_if_stale/lookup), and `account_packet` folds
-                    // both directions' COUNTERS onto the forward entry without
-                    // touching either `last_seen_ns`. So a flow active on only
-                    // one direction (a one-way UDP feed, or a download whose
-                    // forward ACKs have gone quiet) would reap its quiet half
-                    // mid-flow — leaving a half-open session and, under NAT, a
-                    // later packet re-creating a session with a DIFFERENT
-                    // translation while the surviving half still maps the old
-                    // one. Before reaping this idle-crossed half, probe its
-                    // companion: if the companion is itself still within its
-                    // idle window (the whole flow is active), re-stamp THIS
-                    // half from the companion and keep both alive, so the HA
-                    // Close delta + RT_FLOW harvest fire only when the WHOLE
-                    // flow goes idle. Off the hot path: one extra
-                    // `key_to_handle` probe per idle-crossed entry, in the GC
-                    // pass only. Gated to the owner-side Age / no-HA path
-                    // (`companion_eligible`): the deliberate stale-synced /
-                    // aged-owner reaps do not consult it.
-                    // #14937 belt-and-braces: a CLOSING (single-FIN,
-                    // non-RST) entry whose canonical forward counters
-                    // advanced since the closing baseline (#16489) must
-                    // not be reaped as idle even if every hit path missed
-                    // payload progress (unstamped offset, shared-scope
-                    // materialize, deferred replay). See
-                    // `closing_counters_keep_alive` for the
-                    // change-detection bound; TIME_WAIT/RST keep
-                    // their fixed fuse.
-                    let e_terminal = e_reset || (e_fin_own && e_fin_peer);
-                    if companion_eligible
-                        && e_closing
-                        && !e_terminal
-                        && self.closing_counters_keep_alive(&key, e_nat, now_ns)
-                    {
-                        self.last_pop_stats.kept_alive_by_companion += 1;
-                        continue;
-                    }
-                    if companion_eligible
-                        && self.companion_keeps_alive(&key, e_nat, e_terminal, now_ns)
-                    {
-                        self.last_pop_stats.kept_alive_by_companion += 1;
-                        continue;
-                    }
-                    // #18742/#18739: a short configured timeout must not
-                    // physically erase an eligible row before its exact
-                    // Established sibling can publish the next packet-evidence
-                    // pass. Completed local rows stay strictly on
-                    // `(e_session_id, 0)`; peer-synced replicas carry their
-                    // HA `generation` in `node_served_seen_shared_generation`
-                    // (and lone reverse replicas fall back to
-                    // `node_served_seen_shared_session_id` when forward is
-                    // absent), so short-window `SyncImport` rows with
-                    // `generation > 0` keep the same cadence floor. This floor
-                    // affects wheel retention only; lookup liveness continues
-                    // to use the configured `expires_after_ns`.
-                    let mut shared_node_evidence = None;
-                    let floor_expected_id = if e_session_id != 0 {
-                        e_session_id
-                    } else if e_origin.is_peer_synced() {
-                        e_seen_shared_session_id
-                    } else {
-                        0
-                    };
-                    let floor_expected_gen = if e_origin.is_peer_synced() {
-                        e_seen_shared_generation
-                    } else {
-                        0
-                    };
-                    if companion_eligible
-                        && key.protocol == PROTO_TCP
-                        && !e_closing
-                        && floor_expected_id != 0
-                        && let Some(ha) = ha
-                    {
-                        let shared = (ha.node_served)(&key);
-                        shared_node_evidence = Some(shared);
-                        if shared.shared_established
-                            && shared.shared_incarnation
-                                == Some((floor_expected_id, floor_expected_gen))
-                        {
-                            let cadence_ns = shared
-                                .shared_evidence_max_cadence_ns
-                                .unwrap_or(NODE_SERVED_EVIDENCE_DEFAULT_CADENCE_NS);
-                            let retention_floor_ns = e_expires_after_ns
-                                .max(cadence_ns.saturating_add(SESSION_GC_INTERVAL_NS));
-                            if now_ns.saturating_sub(e_last_seen_ns) < retention_floor_ns {
-                                self.defer_expiry_until(
-                                    &key,
-                                    now_ns,
-                                    e_last_seen_ns.saturating_add(retention_floor_ns),
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    // #16223: node-level evidence is consulted BEFORE
-                    // the local refusals inside
-                    // `opening_companion_keeps_alive`: the HA context's
-                    // shared-map/serving probe for this tuple, merged
-                    // with this table's own serving stamps. A replica
-                    // whose node-level serving pair has promoted and
-                    // served reverse traffic is retained even when its
-                    // local flags are Opening / syn_ack_first.
-                    //
-                    // #18780: computed only where that arm can keep the
-                    // row — companion-eligible, TCP, not closing — which is
-                    // exactly the precondition `opening_companion_keeps_alive`
-                    // checks first (it returns false for non-TCP or closing,
-                    // and is not called when !companion_eligible). The
-                    // production `node_served` closure locks the node-global
-                    // shared-session map, so before this every crossed UDP
-                    // row (and every deliberate reap) took that lock for
-                    // evidence nothing read.
-                    if companion_eligible && key.protocol == PROTO_TCP && !e_closing {
-                        let node_evidence = {
-                            let mut ev = self.node_served_evidence(&key);
-                            if let Some(ha) = ha {
-                                let shared = shared_node_evidence
-                                    .unwrap_or_else(|| (ha.node_served)(&key));
-                                if shared.handshake_wire
-                                    == TcpHandshakeState::Established.to_wire()
-                                {
-                                    ev.handshake_wire = shared.handshake_wire;
-                                }
-                                ev.shared_established |= shared.shared_established;
-                                ev.rev_packets = ev.rev_packets.max(shared.rev_packets);
-                                // #18722/#18742: keep count, source identity,
-                                // sibling packet recency separate.
-                                ev.shared_served = shared.shared_served;
-                                ev.shared_incarnation = shared.shared_incarnation;
-                                ev.shared_sibling_last_seen_ns =
-                                    shared.shared_sibling_last_seen_ns;
-                                ev.shared_evidence_max_cadence_ns =
-                                    shared.shared_evidence_max_cadence_ns;
-                            }
-                            ev
-                        };
-                        if self.opening_companion_keeps_alive(&key, e_nat, now_ns, node_evidence) {
-                            self.last_pop_stats.kept_alive_by_companion += 1;
-                            continue;
-                        }
-                    }
-                    // #19063: the restore fence, after every keep-alive arm
-                    // above (unchanged) and before the removal. A restored
-                    // copy of a session this node still serves is kept,
-                    // re-stamped to the newest packet time; an idle-looking
-                    // copy is held for one evidence cadence. Only `Close`
-                    // falls through, to master's ordinary AGE + Close.
-                    // A copy that saw RST or both FINs observed the terminal
-                    // event itself, so its Close is the legitimate one: it
-                    // keeps the #10885/#14935 FIXED fuse and skips the fence
-                    // (fold cycle 2, R14 S2 on 695c270b4d: the hold delayed
-                    // a RST Close from 2 s to 18 s).
-                    if companion_eligible
-                        && let Some(ha) = ha
-                        && e_origin == SessionOrigin::SharedPromote
-                        && !e_is_reverse
-                        && !e_reset
-                        && !(e_fin_own && e_fin_peer)
-                        && (ha.forwards_rg)(e_owner_rg)
-                    {
-                        // This copy's own service in EITHER direction: the
-                        // same pair max its ct-slice restamp publishes.
-                        let (_, _, own_packet_seen_ns) =
-                            self.packet_counts_and_last_packet_seen_for(&key);
-                        match self.promote_fence_step(
-                            ha,
-                            &key,
-                            e_session_id,
-                            e_last_seen_ns,
-                            own_packet_seen_ns,
-                            e_expires_after_ns,
-                            now_ns,
-                        ) {
-                            PromoteFence::KeepAlive { last_seen_ns } => {
-                                let em = self.entry_by_key_mut(&key).expect(
-                                    "fence keep-alive: entry was just read via entry_by_key in Case 3",
-                                );
-                                em.last_seen_ns = em.last_seen_ns.max(last_seen_ns);
-                                self.last_pop_stats.kept_alive_by_companion += 1;
-                                self.rebucket_alive_entry(&key, now_ns);
-                                continue;
-                            }
-                            PromoteFence::Defer { until_ns } => {
-                                self.defer_expiry_until(&key, now_ns, until_ns);
-                                continue;
-                            }
-                            PromoteFence::Close => {}
-                        }
-                    }
-                    if let Some(removed) = self.remove_entry(&key, RemovalKind::Terminal) {
-                        self.last_pop_stats.expired += 1;
-                        let decision = removed.decision;
-                        let close_class = removed.tcp_close_class_wire();
-                        let metadata = removed.metadata;
-                        if key.protocol == PROTO_TCP {
-                            debug_log!(
-                                "SESS_EXPIRE: proto=TCP {}:{} -> {}:{} closing={} age_ns={} timeout_ns={} rev={} origin={} nat=({:?},{:?})",
-                                key.src_ip,
-                                key.src_port,
-                                key.dst_ip,
-                                key.dst_port,
-                                removed.closing,
-                                now_ns.saturating_sub(removed.last_seen_ns),
-                                removed.expires_after_ns,
-                                metadata.is_reverse,
-                                removed.origin.as_str(),
-                                decision.nat.rewrite_src,
-                                decision.nat.rewrite_dst,
-                            );
-                        }
-                        // #13974: a MissingNeighborSeed is local-only for HA,
-                        // but must produce the close delta consumed by RT_FLOW
-                        // and flow export. Fabric punt and TUN origins stay silent.
-                        // #19065: `ReapStaleSynced` clears `emit_expiry_close`
-                        // so a non-forwarding node never emits HA or RT_FLOW
-                        // Close deltas when reclaiming a held standby entry.
-                        let overflow_close = if emit_expiry_close
-                            && !metadata.is_reverse
-                            && !removed.origin.is_peer_synced()
-                            && !removed.origin.is_local_tun_origin()
-                            && removed.origin != crate::session::SessionOrigin::FabricPuntSeed
-                        {
-                            let close = SessionDelta { provenance: crate::session::ExportProvenance::Incremental, kind: SessionDeltaKind::Close,
-                            key: key.clone(),
-                            decision,
-                            metadata: metadata.clone(),
-                            policy_generation: removed.policy_generation,
-                            origin: removed.origin,
-                            fabric_redirect_sync: false,
-                            // #2465: carry the real creation/last-seen
-                            // instants from the expiring entry so the
-                            // RT_FLOW close frame reports a true StartTime.
-                            created_ns: removed.created_ns,
-                            last_seen_ns: removed.last_seen_ns,
-                            // #2501: harvest the per-direction byte/packet
-                            // counters off the entry BEFORE it is dropped
-                            // (remove_entry has already returned it). These
-                            // populate the reserved volume slots on the
-                            // SESSION_CLOSE RT_FLOW frame so NetFlow/IPFIX
-                            // reports real volume instead of 0.
-                            counters: removed.counters,
-                            // #2749: harvest the observed forward ToS +
-                            // cumulative TCP control bits off the expiring
-                            // entry so the SESSION_CLOSE RT_FLOW frame
-                            // carries real NetFlow/IPFIX class-of-service
-                            // and TCP-flags values.
-                            observed_tos: removed.observed_tos,
-                            observed_tcp_flags: removed.observed_tcp_flags,
-                            // #4915: harvest the stable session id off the
-                            // expiring entry so the SESSION_CLOSE RT_FLOW
-                            // frame carries the SAME id this session's
-                            // SESSION_CREATE did — the correlatable key.
-                            session_id: removed.session_id,
-                            bulk_resync: false,
-                            is_admission: false,
-                            // #13971: preserve the TCP terminal class for the
-                            // RT_FLOW close-reason projection.
-                            tcp_close_class: close_class,
-                            tcp_handshake_state: 0,
-                            pptp_call_ids: self.pptp_call_ids_wire_for(&key),
-                            purge_retirement: false, source_nat_static: None };
-                            (!self.push_expiry_close_delta(close.clone())).then_some(close)
-                        } else {
-                            None
-                        };
-                        expired_entries.push(ExpiredSession {
-                            key,
-                            decision,
-                            metadata,
-                            persistent_lease_hold: removed.persistent_lease_hold,
-                            origin: removed.origin,
-                            session_id: removed.session_id,
-                            close_class,
-                            install_epoch: removed.install_epoch,
-                            overflow_close,
-                        });
-                    }
-                } else {
-                    // Case 4: still alive — long-timeout (>= 256s) case
-                    // or a session re-scheduled to exactly this tick.
-                    // Re-bucket at the new absolute target tick. The
-                    // entry was just read by key immediately above with
-                    // no intervening mutation, so the matching mutable
-                    // lookup is a hard invariant — use
-                    // `expect` instead of `if let Some` so an invariant
-                    // violation surfaces loudly instead of silently
-                    // pushing a stale-tick wheel entry (Copilot review).
-                    let new_target_tick = target_tick_for(
-                        now_ns,
-                        entry.last_seen_ns.saturating_add(entry.expires_after_ns),
-                    );
-                    let new_bucket = bucket_for_tick(new_target_tick);
-                    let entry_mut = self
-                        .entry_by_key_mut(&key)
-                        .expect("entry was just read via entry_by_key; no concurrent mutation");
-                    entry_mut.wheel_tick = new_target_tick;
-                    entry_mut.held_wheel_tick = 0;
-                    entry_mut.held_wheel_last_seen_ns = 0;
-                    entry_mut.held_wheel_expires_after_ns = 0;
-                    entry_mut.held_wheel_first_held_ns = 0;
-                    self.wheel.buckets[new_bucket].push_back(WheelEntry {
-                        key,
-                        scheduled_tick: new_target_tick,
-                    });
-                    self.last_pop_stats.re_bucketed += 1;
-                }
+                let WheelEntry {
+                    key,
+                    scheduled_tick,
+                } = self.wheel.buckets[bucket_idx]
+                    .pop_front()
+                    .expect("bucket length snapshot bounds the iteration");
+                self.last_pop_stats.scanned += 1;
+                self.classify_expiry_hint(key, scheduled_tick, now_ns, ha, &mut expired_entries);
             }
             self.wheel.cursor_tick = self.wheel.cursor_tick.saturating_add(1);
+        }
+        // #18780 (R7 F1) / #19037: pair completion. Run after `'ticks` on BOTH
+        // uncut passes (catching straddling pairs whose companion is already
+        // idle-crossed in `now_tick`) and budget-cut passes (catching both
+        // unvisited due companions in `< now_tick` and straddling companions in
+        // `now_tick`). Each owed companion goes through the SAME classification
+        // (`classify_expiry_hint`: HA gate, retention arms, #18742 floor,
+        // #19063 restore fence, reap and Close) as in wheel order. Its wheel
+        // hint stays queued and drops lazily as gone/stale when later visited.
+        if !expired_entries.is_empty() {
+            let owed = self.owed_pair_companions(&expired_entries, now_ns, now_tick);
+            for (key, scheduled_tick) in owed {
+                self.last_pop_stats.pair_completions += 1;
+                self.classify_expiry_hint(key, scheduled_tick, now_ns, ha, &mut expired_entries);
+            }
         }
         let expired = expired_entries.len() as u64;
         self.expired = self.expired.saturating_add(expired);
         self.cumulative_pop_stats.accumulate(self.last_pop_stats);
         expired_entries
+    }
+
+    /// Classify one wheel hint (or owed pair-completion companion) at `now_ns`:
+    /// Case 1 (gone) / Case 2 (stale) / Case 3 (idle-crossed: HA standby gate,
+    /// companion retention, #18742 floor, #16223/#18722/#18742 node evidence,
+    /// #19063 restore fence, reap + Close) / Case 4 (still alive: re-bucket).
+    fn classify_expiry_hint(
+        &mut self,
+        key: SessionKey,
+        scheduled_tick: u64,
+        now_ns: u64,
+        ha: Option<&ExpireHaContext<'_>>,
+        expired_entries: &mut Vec<ExpiredSession>,
+    ) {
+        // Case 1: entry already removed elsewhere — drop hint.
+        let Some(entry) = self.entry_by_key(&key) else {
+            self.last_pop_stats.dropped_gone += 1;
+            return;
+        };
+        if entry.wheel_tick != scheduled_tick
+            || (entry.held_wheel_tick != 0 && entry.held_wheel_tick != scheduled_tick)
+        {
+            self.last_pop_stats.dropped_stale += 1;
+            return;
+        }
+        // Case 3 vs 4: canonical entry. Match today's strict `>`
+        // expiration semantics.
+        if now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns {
+            // #2120: the standby retention gate. Decide SELF-HEAL /
+            // HOLD / AGE before remove_entry. Snapshot the Copy
+            // fields we need so the immutable `entry` borrow can be
+            // dropped before any `&mut self` mutation below.
+            let e_origin = entry.origin;
+            let e_owner_rg = entry.metadata.owner_rg_id;
+            let e_is_reverse = entry.metadata.is_reverse;
+            let e_fabric_ingress = entry.metadata.fabric_ingress;
+            let e_last_seen_ns = entry.last_seen_ns;
+            let e_expires_after_ns = entry.expires_after_ns;
+            let e_first_held_ns = entry.first_held_ns;
+            let e_seen_rg_epoch = entry.seen_rg_epoch;
+            // #4380: the entry's OWN nat decision recovers its
+            // forward↔reverse companion key (`reverse_session_key`,
+            // its own inverse) for the idle-companion retention check
+            // just below. Snapshot it (Copy) before the immutable
+            // `entry` borrow is dropped.
+            let e_nat = entry.decision.nat;
+            let e_session_id = if e_is_reverse {
+                let forward = reverse_session_key(&key, e_nat);
+                self.entry_by_key(&forward)
+                    .map(|forward_entry| forward_entry.session_id)
+                    .unwrap_or(0)
+            } else {
+                entry.session_id
+            };
+            let e_seen_shared_session_id = entry.node_served_seen_shared_session_id;
+            let e_seen_shared_generation = entry.node_served_seen_shared_generation;
+            let e_reset = entry.reset;
+            let e_closing = entry.closing;
+            let e_fin_own = entry.fin_own;
+            let e_fin_peer = entry.fin_peer;
+            let e_is_opening = key.protocol == PROTO_TCP
+                && !entry.closing
+                && (!entry.established || entry.handshake_pending);
+            // #4380: the companion idle-retention probe applies ONLY to
+            // the owner-side idle-expiry path — the `Age` HA decision or
+            // the `ha == None` standalone path (both start eligible). The
+            // two DELIBERATE-reap HA arms below (ReapStaleSynced,
+            // AgedOwnerRgZeroActiveNode) clear this: they are bounded
+            // reaps (the stale-synced lost-primary-delete leak ceiling,
+            // and the known active/active owner_rg<=0 residual) whose
+            // stats are ALSO already bumped in-arm, so letting the probe
+            // keep the entry there would both override the ceiling and
+            // miscount. On the standby the HOLD arm already retains BOTH
+            // halves (it `continue`s before this point), so the probe is
+            // redundant there regardless.
+            let mut companion_eligible = true;
+            let mut emit_expiry_close = true;
+            if let Some(ha) = ha {
+                match self.standby_gate_decision(
+                    ha,
+                    now_ns,
+                    e_origin,
+                    e_owner_rg,
+                    e_is_reverse,
+                    e_is_opening,
+                    e_fabric_ingress,
+                    e_last_seen_ns,
+                    e_expires_after_ns,
+                    e_first_held_ns,
+                    e_seen_rg_epoch,
+                ) {
+                    StandbyGateDecision::SelfHeal { new_epoch } => {
+                        // Re-stamp last_seen so the entry ages from a
+                        // full timeout now that this node forwards it,
+                        // record the new epoch (edge consumed), and
+                        // re-bucket. first_held_ns is deliberately NOT
+                        // cleared here — only a genuine departure from
+                        // the held world (real-traffic / promotion
+                        // refresh, re-import) clears it, so a flapping
+                        // RG cannot reset the ceiling.
+                        //
+                        // The entry was just read by key immediately
+                        // above (Case 3) with no intervening mutation,
+                        // so the matching mutable lookup is a hard
+                        // invariant — `expect` (matching the Case-4 /
+                        // AGE arm) so an invariant violation surfaces
+                        // loudly instead of silently skipping the
+                        // re-stamp and leaving the entry mis-counted.
+                        let em = self
+                                    .entry_by_key_mut(&key)
+                                    .expect("SELF-HEAL: entry was just read via entry_by_key in Case 3; no concurrent mutation");
+                        em.last_seen_ns = now_ns;
+                        em.seen_rg_epoch = new_epoch;
+                        self.last_pop_stats.healed_on_promote += 1;
+                        self.rebucket_alive_entry(&key, now_ns);
+                        return;
+                    }
+                    StandbyGateDecision::Hold => {
+                        // Same hard invariant as the SELF-HEAL /
+                        // Case-4 arms: the entry was just read by key
+                        // in Case 3 with no intervening mutation, so
+                        // `expect` (not `if let Some`) makes an
+                        // invariant break loud instead of silently
+                        // skipping the hold-clock stamp and the
+                        // re-bucket.
+                        let first_held_ns = {
+                            let em = self
+                                        .entry_by_key_mut(&key)
+                                        .expect("HOLD: entry was just read via entry_by_key in Case 3; no concurrent mutation");
+                            if em.first_held_ns == 0 {
+                                em.first_held_ns = now_ns;
+                            }
+                            em.first_held_ns
+                        };
+                        // seen_rg_epoch here. The worker reads the
+                        // HA map (loop_body:491) and the rg_epochs
+                        // counter (epoch_of) separately, so a HOLD
+                        // can observe an OLD map (forwards_here =
+                        // false) together with a NEW (already
+                        // bumped) epoch. Stamping that new epoch
+                        // would make the NEXT pass — which sees the
+                        // new ACTIVE map — find current_epoch ==
+                        // seen_rg_epoch and SKIP the self-heal,
+                        // aging the very synced session this gate
+                        // exists to preserve. Leaving seen_rg_epoch
+                        // at its install/refresh value guarantees
+                        // the first forwarding pass after ANY
+                        // activation that bumped the epoch fires the
+                        // self-heal (current != seen); the self-heal
+                        // arm then records the epoch so it does not
+                        // re-fire perpetually.
+                        self.last_pop_stats.held_standby += 1;
+                        self.schedule_held_recheck(
+                            &key,
+                            now_ns,
+                            first_held_ns,
+                            ha.stale_ceiling_ns(e_expires_after_ns),
+                        );
+                        return;
+                    }
+                    StandbyGateDecision::ReapStaleSynced => {
+                        self.last_pop_stats.reaped_stale_synced += 1;
+                        // #4380: a deliberate bounded reap (leak
+                        // ceiling) — the companion probe must NOT keep
+                        // this entry alive past the ceiling.
+                        companion_eligible = false;
+                        // #19065: a non-forwarding node reaping a held
+                        // standby entry at its stale ceiling (e.g. a
+                        // `SharedPromote` or pre-demote local copy
+                        // whose RG moved to the peer) has no Close
+                        // authority for the RG — reap locally without
+                        // emitting HA or RT_FLOW Close deltas.
+                        emit_expiry_close = false;
+                        // fall through to remove_entry below
+                    }
+                    StandbyGateDecision::AgedOwnerRgZeroActiveNode => {
+                        self.last_pop_stats.aged_owner_rg_zero_active_node += 1;
+                        // #4380: a deliberate reap of the known
+                        // active/active owner_rg<=0 residual — the
+                        // companion probe must NOT override it.
+                        companion_eligible = false;
+                        // fall through to remove_entry below
+                    }
+                    StandbyGateDecision::Age => {
+                        // fall through to remove_entry below
+                    }
+                }
+            }
+            // #4380: Junos single-session idle semantics. Forward and
+            // reverse are two independent entries that age
+            // independently — the read path re-stamps `last_seen_ns`
+            // only on the ONE entry a packet's wire tuple resolves
+            // (touch/touch_if_stale/lookup), and `account_packet` folds
+            // both directions' COUNTERS onto the forward entry without
+            // touching either `last_seen_ns`. So a flow active on only
+            // one direction (a one-way UDP feed, or a download whose
+            // forward ACKs have gone quiet) would reap its quiet half
+            // mid-flow — leaving a half-open session and, under NAT, a
+            // later packet re-creating a session with a DIFFERENT
+            // translation while the surviving half still maps the old
+            // one. Before reaping this idle-crossed half, probe its
+            // companion: if the companion is itself still within its
+            // idle window (the whole flow is active), re-stamp THIS
+            // half from the companion and keep both alive, so the HA
+            // Close delta + RT_FLOW harvest fire only when the WHOLE
+            // flow goes idle. Off the hot path: one extra
+            // `key_to_handle` probe per idle-crossed entry, in the GC
+            // pass only. Gated to the owner-side Age / no-HA path
+            // (`companion_eligible`): the deliberate stale-synced /
+            // aged-owner reaps do not consult it.
+            // #14937 belt-and-braces: a CLOSING (single-FIN,
+            // non-RST) entry whose canonical forward counters
+            // advanced since the closing baseline (#16489) must
+            // not be reaped as idle even if every hit path missed
+            // payload progress (unstamped offset, shared-scope
+            // materialize, deferred replay). See
+            // `closing_counters_keep_alive` for the
+            // change-detection bound; TIME_WAIT/RST keep
+            // their fixed fuse.
+            let e_terminal = e_reset || (e_fin_own && e_fin_peer);
+            if companion_eligible
+                && e_closing
+                && !e_terminal
+                && self.closing_counters_keep_alive(&key, e_nat, now_ns)
+            {
+                self.last_pop_stats.kept_alive_by_companion += 1;
+                return;
+            }
+            if companion_eligible && self.companion_keeps_alive(&key, e_nat, e_terminal, now_ns) {
+                self.last_pop_stats.kept_alive_by_companion += 1;
+                return;
+            }
+            // #18742/#18739: a short configured timeout must not
+            // physically erase an eligible row before its exact
+            // Established sibling can publish the next packet-evidence
+            // pass. Completed local rows stay strictly on
+            // `(e_session_id, 0)`; peer-synced replicas carry their
+            // HA `generation` in `node_served_seen_shared_generation`
+            // (and lone reverse replicas fall back to
+            // `node_served_seen_shared_session_id` when forward is
+            // absent), so short-window `SyncImport` rows with
+            // `generation > 0` keep the same cadence floor. This floor
+            // affects wheel retention only; lookup liveness continues
+            // to use the configured `expires_after_ns`.
+            let mut shared_node_evidence = None;
+            let floor_expected_id = if e_session_id != 0 {
+                e_session_id
+            } else if e_origin.is_peer_synced() {
+                e_seen_shared_session_id
+            } else {
+                0
+            };
+            let floor_expected_gen = if e_origin.is_peer_synced() {
+                e_seen_shared_generation
+            } else {
+                0
+            };
+            if companion_eligible
+                && key.protocol == PROTO_TCP
+                && !e_closing
+                && floor_expected_id != 0
+                && let Some(ha) = ha
+            {
+                let shared = (ha.node_served)(&key);
+                shared_node_evidence = Some(shared);
+                if shared.shared_established
+                    && shared.shared_incarnation == Some((floor_expected_id, floor_expected_gen))
+                {
+                    let cadence_ns = shared
+                        .shared_evidence_max_cadence_ns
+                        .unwrap_or(NODE_SERVED_EVIDENCE_DEFAULT_CADENCE_NS);
+                    let retention_floor_ns =
+                        e_expires_after_ns.max(cadence_ns.saturating_add(SESSION_GC_INTERVAL_NS));
+                    if now_ns.saturating_sub(e_last_seen_ns) < retention_floor_ns {
+                        self.defer_expiry_until(
+                            &key,
+                            now_ns,
+                            e_last_seen_ns.saturating_add(retention_floor_ns),
+                        );
+                        return;
+                    }
+                }
+            }
+            // #16223: node-level evidence is consulted BEFORE
+            // the local refusals inside
+            // `opening_companion_keeps_alive`: the HA context's
+            // shared-map/serving probe for this tuple, merged
+            // with this table's own serving stamps. A replica
+            // whose node-level serving pair has promoted and
+            // served reverse traffic is retained even when its
+            // local flags are Opening / syn_ack_first.
+            //
+            // #18780: computed only where that arm can keep the
+            // row — companion-eligible, TCP, not closing — which is
+            // exactly the precondition `opening_companion_keeps_alive`
+            // checks first (it returns false for non-TCP or closing,
+            // and is not called when !companion_eligible). The
+            // production `node_served` closure locks the node-global
+            // shared-session map, so before this every crossed UDP
+            // row (and every deliberate reap) took that lock for
+            // evidence nothing read.
+            if companion_eligible && key.protocol == PROTO_TCP && !e_closing {
+                let node_evidence = {
+                    let mut ev = self.node_served_evidence(&key);
+                    if let Some(ha) = ha {
+                        let shared = shared_node_evidence.unwrap_or_else(|| (ha.node_served)(&key));
+                        if shared.handshake_wire == TcpHandshakeState::Established.to_wire() {
+                            ev.handshake_wire = shared.handshake_wire;
+                        }
+                        ev.shared_established |= shared.shared_established;
+                        ev.rev_packets = ev.rev_packets.max(shared.rev_packets);
+                        // #18722/#18742: keep count, source identity,
+                        // sibling packet recency separate.
+                        ev.shared_served = shared.shared_served;
+                        ev.shared_incarnation = shared.shared_incarnation;
+                        ev.shared_sibling_last_seen_ns = shared.shared_sibling_last_seen_ns;
+                        ev.shared_evidence_max_cadence_ns = shared.shared_evidence_max_cadence_ns;
+                    }
+                    ev
+                };
+                if self.opening_companion_keeps_alive(&key, e_nat, now_ns, node_evidence) {
+                    self.last_pop_stats.kept_alive_by_companion += 1;
+                    return;
+                }
+            }
+            // #19063: the restore fence, after every keep-alive arm
+            // above (unchanged) and before the removal. A restored
+            // copy of a session this node still serves is kept,
+            // re-stamped to the newest packet time; an idle-looking
+            // copy is held for one evidence cadence. Only `Close`
+            // falls through, to master's ordinary AGE + Close.
+            // A copy that saw RST or both FINs observed the terminal
+            // event itself, so its Close is the legitimate one: it
+            // keeps the #10885/#14935 FIXED fuse and skips the fence
+            // (fold cycle 2, R14 S2 on 695c270b4d: the hold delayed
+            // a RST Close from 2 s to 18 s).
+            if companion_eligible
+                && let Some(ha) = ha
+                && e_origin == SessionOrigin::SharedPromote
+                && !e_is_reverse
+                && !e_reset
+                && !(e_fin_own && e_fin_peer)
+                && (ha.forwards_rg)(e_owner_rg)
+            {
+                // This copy's own service in EITHER direction: the
+                // same pair max its ct-slice restamp publishes.
+                let (_, _, own_packet_seen_ns) = self.packet_counts_and_last_packet_seen_for(&key);
+                match self.promote_fence_step(
+                    ha,
+                    &key,
+                    e_session_id,
+                    e_last_seen_ns,
+                    own_packet_seen_ns,
+                    e_expires_after_ns,
+                    now_ns,
+                ) {
+                    PromoteFence::KeepAlive { last_seen_ns } => {
+                        let em = self.entry_by_key_mut(&key).expect(
+                            "fence keep-alive: entry was just read via entry_by_key in Case 3",
+                        );
+                        em.last_seen_ns = em.last_seen_ns.max(last_seen_ns);
+                        self.last_pop_stats.kept_alive_by_companion += 1;
+                        self.rebucket_alive_entry(&key, now_ns);
+                        return;
+                    }
+                    PromoteFence::Defer { until_ns } => {
+                        self.defer_expiry_until(&key, now_ns, until_ns);
+                        return;
+                    }
+                    PromoteFence::Close => {}
+                }
+            }
+            if let Some(removed) = self.remove_entry(&key, RemovalKind::Terminal) {
+                self.last_pop_stats.expired += 1;
+                let decision = removed.decision;
+                let close_class = removed.tcp_close_class_wire();
+                let metadata = removed.metadata;
+                if key.protocol == PROTO_TCP {
+                    debug_log!(
+                        "SESS_EXPIRE: proto=TCP {}:{} -> {}:{} closing={} age_ns={} timeout_ns={} rev={} origin={} nat=({:?},{:?})",
+                        key.src_ip,
+                        key.src_port,
+                        key.dst_ip,
+                        key.dst_port,
+                        removed.closing,
+                        now_ns.saturating_sub(removed.last_seen_ns),
+                        removed.expires_after_ns,
+                        metadata.is_reverse,
+                        removed.origin.as_str(),
+                        decision.nat.rewrite_src,
+                        decision.nat.rewrite_dst,
+                    );
+                }
+                // #13974: a MissingNeighborSeed is local-only for HA,
+                // but must produce the close delta consumed by RT_FLOW
+                // and flow export. Fabric punt and TUN origins stay silent.
+                // #19065: `ReapStaleSynced` clears `emit_expiry_close`
+                // so a non-forwarding node never emits HA or RT_FLOW
+                // Close deltas when reclaiming a held standby entry.
+                let overflow_close = if emit_expiry_close
+                    && !metadata.is_reverse
+                    && !removed.origin.is_peer_synced()
+                    && !removed.origin.is_local_tun_origin()
+                    && removed.origin != crate::session::SessionOrigin::FabricPuntSeed
+                {
+                    let close = SessionDelta {
+                        provenance: crate::session::ExportProvenance::Incremental,
+                        kind: SessionDeltaKind::Close,
+                        key: key.clone(),
+                        decision,
+                        metadata: metadata.clone(),
+                        policy_generation: removed.policy_generation,
+                        origin: removed.origin,
+                        fabric_redirect_sync: false,
+                        // #2465: carry the real creation/last-seen
+                        // instants from the expiring entry so the
+                        // RT_FLOW close frame reports a true StartTime.
+                        created_ns: removed.created_ns,
+                        last_seen_ns: removed.last_seen_ns,
+                        // #2501: harvest the per-direction byte/packet
+                        // counters off the entry BEFORE it is dropped
+                        // (remove_entry has already returned it). These
+                        // populate the reserved volume slots on the
+                        // SESSION_CLOSE RT_FLOW frame so NetFlow/IPFIX
+                        // reports real volume instead of 0.
+                        counters: removed.counters,
+                        // #2749: harvest the observed forward ToS +
+                        // cumulative TCP control bits off the expiring
+                        // entry so the SESSION_CLOSE RT_FLOW frame
+                        // carries real NetFlow/IPFIX class-of-service
+                        // and TCP-flags values.
+                        observed_tos: removed.observed_tos,
+                        observed_tcp_flags: removed.observed_tcp_flags,
+                        // #4915: harvest the stable session id off the
+                        // expiring entry so the SESSION_CLOSE RT_FLOW
+                        // frame carries the SAME id this session's
+                        // SESSION_CREATE did — the correlatable key.
+                        session_id: removed.session_id,
+                        bulk_resync: false,
+                        is_admission: false,
+                        // #13971: preserve the TCP terminal class for the
+                        // RT_FLOW close-reason projection.
+                        tcp_close_class: close_class,
+                        tcp_handshake_state: 0,
+                        pptp_call_ids: self.pptp_call_ids_wire_for(&key),
+                        purge_retirement: false,
+                        source_nat_static: None,
+                    };
+                    (!self.push_expiry_close_delta(close.clone())).then_some(close)
+                } else {
+                    None
+                };
+                expired_entries.push(ExpiredSession {
+                    key,
+                    decision,
+                    metadata,
+                    persistent_lease_hold: removed.persistent_lease_hold,
+                    origin: removed.origin,
+                    session_id: removed.session_id,
+                    close_class,
+                    install_epoch: removed.install_epoch,
+                    overflow_close,
+                });
+            }
+        } else {
+            // Case 4: still alive — long-timeout (>= 256s) case
+            // or a session re-scheduled to exactly this tick.
+            // Re-bucket at the new absolute target tick. The
+            // entry was just read by key immediately above with
+            // no intervening mutation, so the matching mutable
+            // lookup is a hard invariant — use
+            // `expect` instead of `if let Some` so an invariant
+            // violation surfaces loudly instead of silently
+            // pushing a stale-tick wheel entry (Copilot review).
+            let new_target_tick = target_tick_for(
+                now_ns,
+                entry.last_seen_ns.saturating_add(entry.expires_after_ns),
+            );
+            let new_bucket = bucket_for_tick(new_target_tick);
+            let entry_mut = self
+                .entry_by_key_mut(&key)
+                .expect("entry was just read via entry_by_key; no concurrent mutation");
+            entry_mut.wheel_tick = new_target_tick;
+            entry_mut.held_wheel_tick = 0;
+            entry_mut.held_wheel_last_seen_ns = 0;
+            entry_mut.held_wheel_expires_after_ns = 0;
+            entry_mut.held_wheel_first_held_ns = 0;
+            self.wheel.buckets[new_bucket].push_back(WheelEntry {
+                key,
+                scheduled_tick: new_target_tick,
+            });
+            self.last_pop_stats.re_bucketed += 1;
+        }
     }
 
     #[cfg(test)]
@@ -873,31 +877,40 @@ impl SessionTable {
     /// activity, a companion keepalive, or SELF-HEAL. Leaving the held world
     /// clears its horizon marker; ordinary AGE/Close deadlines use the main
     /// timer-wheel target.
-    /// #18780 (R7 F1): the companions a budget cut owes before it takes
-    /// effect, as `(key, canonical hint tick)`.
+    /// #18780 (R7 F1) / #19037: the idle-crossed companions this pass owes
+    /// before returning, as `(key, canonical hint tick)`.
     ///
     /// Forward and reverse halves are separate rows with separate wheel hints,
-    /// in an arbitrary order inside a bucket. Without the budget one pass
-    /// visited every due hint, so a pair whose halves were both due was reaped
-    /// in one call and the forward's Close (`session_delta.rs`, which also
-    /// retires the reverse half's shared copy and steering rows) flushed before
-    /// the worker polled another packet (#10419). A cut between the two hints
-    /// would leave the reverse half reaped — a later reply misses it as
-    /// `Absent`, not `IdleCrossed`, and resolves through its still-published
-    /// shared copy — while the forward waits, crossed and Close-less, for the
-    /// next call.
+    /// in an arbitrary order inside a bucket and potentially in adjacent ticks
+    /// when their last touches straddle a 1 s wheel boundary (`target_tick_for`
+    /// floors deadlines, and `'ticks` visits only ticks `< now_tick`). A
+    /// reverse row owes no Close: its shared copy and steering rows are retired
+    /// only by the FORWARD's Close (`session_delta.rs`), flushed before the
+    /// worker polls another packet (#10419). Leaving the reverse reaped while
+    /// its idle-crossed forward stays unvisited — either across a #18780 budget
+    /// cut (`tick < now_tick`) or across a #19037 tick straddle
+    /// (`tick == now_tick`) — lets a reply miss locally as `Absent` instead of
+    /// `IdleCrossed` and resolve through the still-published shared copy.
     ///
     /// Owed: the companion of every row this call reaped, if it is still in
-    /// the table and its canonical hint is due in THIS pass (tick below
-    /// `now_tick`, i.e. a bucket this pass would still have visited). A
-    /// companion due in a later tick is not owed: one unbudgeted pass would not
-    /// have visited it either. (That straddling shape splits a pair for up to
-    /// one pass on the base too, without any cut: #19037. Fixing it there would
-    /// let this tick filter go.) At most one companion per reaped row, so a
-    /// call reaps at most `2 * EXPIRY_PASS_MAX_REAPS` rows.
-    fn cut_pair_companions(
+    /// the table, carries a canonical hint, is already idle-crossed at
+    /// `now_ns`, and has `wheel_tick <= now_tick`.
+    /// - `idle_crossed` leaves still-live companions untouched (mixed per-zone
+    ///   windows or a deadline later inside `now_tick`).
+    /// - `tick <= now_tick` covers both due-this-pass budget cuts (`< now_tick`)
+    ///   and straddling-tick deadlines (`== now_tick`) — for every
+    ///   non-deferred, non-held idle-crossed entry, `target_tick_for`
+    ///   guarantees `wheel_tick <= now_tick` — while skipping companions
+    ///   already explicitly deferred or held to a future tick `> now_tick`
+    ///   (#18742 retention floor, #19063 restore fence, #2120 standby HOLD) so
+    ///   they are not spuriously re-probed or double-deferred.
+    ///
+    /// At most one companion per reaped row, so a call reaps at most
+    /// `2 * EXPIRY_PASS_MAX_REAPS` rows.
+    fn owed_pair_companions(
         &self,
         reaped: &[ExpiredSession],
+        now_ns: u64,
         now_tick: u64,
     ) -> Vec<(SessionKey, u64)> {
         let mut owed = Vec::new();
@@ -910,7 +923,8 @@ impl SessionTable {
             };
             let tick = entry.wheel_tick;
             let canonical = entry.held_wheel_tick == 0 || entry.held_wheel_tick == tick;
-            if canonical && tick < now_tick {
+            let idle_crossed = now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns;
+            if canonical && idle_crossed && tick <= now_tick {
                 owed.push((companion, tick));
             }
         }
@@ -992,12 +1006,11 @@ impl SessionTable {
         // existing strict-`>` gate crosses the ceiling at deadline + one tick.
         let horizon_index = now_ns.saturating_sub(first_held_ns) / HELD_RECHECK_HORIZON_NS;
         let horizon_index = horizon_index.saturating_add(1);
-        let next_horizon_ns = first_held_ns
-            .saturating_add(horizon_index.saturating_mul(HELD_RECHECK_HORIZON_NS));
+        let next_horizon_ns =
+            first_held_ns.saturating_add(horizon_index.saturating_mul(HELD_RECHECK_HORIZON_NS));
         let next_tick = target_tick_for(now_ns, next_horizon_ns.min(deadline_ns));
         next_tick.max(now_ns / WHEEL_TICK_NS + 1)
     }
-
 
     /// #14937: keep a CLOSING entry alive when its forward counters
     /// ADVANCED since the pair first became CLOSING (or since the
@@ -1198,7 +1211,6 @@ impl SessionTable {
         true
     }
 
-
     /// #16223: GC retention for a never-established (Opening /
     /// handshake-pending) half. `companion_keeps_alive` refuses these
     /// pairs by design (#6752/#13679: a SYN-ACK the client never ACKed
@@ -1283,8 +1295,7 @@ impl SessionTable {
                 && node_evidence
                     .shared_sibling_last_seen_ns
                     .is_some_and(|sibling_last_seen_ns| {
-                        now_ns.saturating_sub(sibling_last_seen_ns)
-                            <= shared_evidence_freshness_ns
+                        now_ns.saturating_sub(sibling_last_seen_ns) <= shared_evidence_freshness_ns
                     })
         } else {
             false
@@ -1318,15 +1329,15 @@ impl SessionTable {
                 em.node_served_seen_local = local;
             }
             if let Some(shared) = node_evidence.shared_served {
-                let incarnation_changed = node_evidence
-                    .shared_incarnation
-                    .is_some_and(|(session_id, generation)| {
-                        (session_id != 0 || generation != 0)
-                            && (session_id != em.node_served_seen_shared_session_id
-                                || generation != em.node_served_seen_shared_generation)
-                    });
-                let shared_changed =
-                    shared != em.node_served_seen_shared || incarnation_changed;
+                let incarnation_changed =
+                    node_evidence
+                        .shared_incarnation
+                        .is_some_and(|(session_id, generation)| {
+                            (session_id != 0 || generation != 0)
+                                && (session_id != em.node_served_seen_shared_session_id
+                                    || generation != em.node_served_seen_shared_generation)
+                        });
+                let shared_changed = shared != em.node_served_seen_shared || incarnation_changed;
                 advanced |= shared_changed;
                 shared_advanced |= shared_changed;
                 em.node_served_seen_shared = shared;
@@ -1348,10 +1359,12 @@ impl SessionTable {
                 && em.node_served_last_change_ns != 0
                 && now_ns.saturating_sub(em.node_served_last_change_ns)
                     <= shared_evidence_freshness_ns;
-            let sibling_evidence_recent = node_evidence.shared_sibling_last_seen_ns
-                .is_some_and(|last_seen_ns| {
-                    now_ns.saturating_sub(last_seen_ns) <= shared_evidence_freshness_ns
-                });
+            let sibling_evidence_recent =
+                node_evidence
+                    .shared_sibling_last_seen_ns
+                    .is_some_and(|last_seen_ns| {
+                        now_ns.saturating_sub(last_seen_ns) <= shared_evidence_freshness_ns
+                    });
             if advanced || shared_evidence_recent || sibling_evidence_recent {
                 em.last_seen_ns = now_ns;
                 self.rebucket_alive_entry(key, now_ns);
@@ -1415,12 +1428,7 @@ impl SessionTable {
     /// above), so its baselines are never read, and when it crosses,
     /// `companion_keeps_alive` keeps it from this half's re-stamp anyway (the
     /// whole-flow rule).
-    fn align_node_kept_companion(
-        &mut self,
-        key: &SessionKey,
-        entry_nat: NatDecision,
-        now_ns: u64,
-    ) {
+    fn align_node_kept_companion(&mut self, key: &SessionKey, entry_nat: NatDecision, now_ns: u64) {
         let companion_key = reverse_session_key(key, entry_nat);
         if companion_key == *key {
             return;
@@ -1439,7 +1447,8 @@ impl SessionTable {
                 entry.node_served_seen_shared_generation,
                 entry.node_served_last_change_ns,
             )
-        }) else {
+        })
+        else {
             return;
         };
         let Some(cm) = self.entry_by_key_mut(&companion_key) else {
@@ -1463,7 +1472,10 @@ impl SessionTable {
     /// Pure (reads only the passed snapshot + the HA context closures),
     /// so it can be unit-tested in isolation and called from the expire
     /// pass while the entry borrow is already dropped.
-    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+    )]
     fn standby_gate_decision(
         &self,
         ha: &ExpireHaContext<'_>,
@@ -1617,7 +1629,10 @@ impl SessionTable {
     /// No Silent outcome, no claim: every copy that reaches Close emits, as
     /// on master. The hold length is an ESTIMATE of node-wide publication
     /// lag, not a bound (#19046; session/README.md).
-    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+    )]
     pub(crate) fn promote_fence_step(
         &mut self,
         ha: &ExpireHaContext<'_>,

@@ -921,8 +921,11 @@ The rest of the contract:
     - If a continuation re-counted them, every call would re-rotate them. With
       more than 4096 such hints the cursor would never leave the bucket, and
       GC would stop (`pop_budget_never_livelocks_on_future_hints_18780`).
-- **The cut is pair-atomic (R7 F1).** Forward and reverse halves are separate
-  rows with separate hints, in arbitrary order inside a bucket.
+- **Passes and cuts are pair-atomic (#18780 R7 F1 / #19037).** Forward and
+  reverse halves are separate rows with separate hints, in arbitrary order
+  inside a bucket and potentially in adjacent ticks when their last touches
+  straddle a 1 s wheel boundary (`target_tick_for` floors deadlines, while the
+  wheel loop visits only ticks `< now_tick`).
   - A reverse row owes no Close. Its shared copy and steering rows are
     retired by the FORWARD's Close (`afxdp/session_delta.rs`), which
     housekeeping flushes before the worker polls another packet (#10419).
@@ -932,23 +935,32 @@ The rest of the contract:
     ring or in the deferred overflow suffix. Either way it waits across the
     RX poll. That #10419 window is a stated residual
     (`afxdp/worker/README.md`).
-  - A cut between the two hints would leave the reverse reaped while the
-    forward waits, crossed and un-Closed, for the next call. A reply would
-    then miss the reverse as `Absent` (not `IdleCrossed`) and resolve
-    through its still-published shared copy.
-  - So a call that cuts first visits, out of wheel order and through the same
-    classification, the companion of each row it reaped whose own hint is due
-    in this pass (`cut_pair_companions`, `WheelPopStats::pair_completions`;
-    `budget_cut_never_splits_a_due_pair_18780`). The companion's hint stays
-    queued and later drops as gone or stale.
-  - What the cut guarantees is CLASSIFICATION, not a reap. An owed
-    `SharedPromote` forward companion can reach the restore fence
-    (`promote_fence_step`) and come back `KeepAlive` or `Defer`, exactly as
-    in wheel order. It is then neither reaped nor Closed in this call.
-  - A companion due in a LATER tick is not completed, because one unbudgeted
-    pass would not have visited it either. A pair whose halves' deadlines
-    fall in different ticks can therefore still be split for up to one GC
-    interval, as it could before #18780 (#19037).
+  - Splitting a dead pair — either across a #18780 budget cut (`tick < now_tick`)
+    or across a #19037 tick straddle (`tick == now_tick` with the forward's
+    deadline already passed) — would leave the reverse reaped while the forward
+    waits, crossed and un-Closed, for the next call. A reply would then miss
+    the reverse as `Absent` (not `IdleCrossed`) and resolve through its
+    still-published shared copy.
+  - So before returning (on both uncut and budget-cut calls), the pass visits,
+    out of wheel order and through the same classification
+    (`classify_expiry_hint`), the companion of each row it reaped when that
+    companion is still present, carries a canonical hint, is already
+    idle-crossed at `now_ns`, and has `wheel_tick <= now_tick`
+    (`owed_pair_companions`, `WheelPopStats::pair_completions`;
+    `budget_cut_never_splits_a_due_pair_18780`,
+    `pair_gc_straddle_19037_tests`,
+    `straddling_pair_reaped_reverse_never_resolves_via_shared_19037`). The
+    companion's wheel hint stays queued and later drops lazily as gone or
+    stale.
+  - What pair completion guarantees is CLASSIFICATION, not an unconditional
+    reap. A companion still alive inside `now_tick` (e.g. mixed per-zone
+    windows) is not visited (`idle_crossed == false`). An owed forward still
+    inside its #18742 retention floor or an owed `SharedPromote` forward that
+    hits the #19063 restore fence (`promote_fence_step`) returns `KeepAlive` or
+    `Defer`, exactly as in wheel order, and is neither reaped nor Closed; a
+    companion already deferred or held to a future tick (`wheel_tick > now_tick`,
+    under #18742, #19063, or #2120 HOLD) is skipped so it is not re-probed or
+    double-deferred.
 - **Why 256 and 4096.**
   - 256 is the `WORKER_COMMAND_DRAIN_BUDGET` slice for the same class of
     work: map syscalls per item, sized against the ~2 ms fill time of a

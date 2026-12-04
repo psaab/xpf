@@ -2125,6 +2125,130 @@ mod flow_cache_invalidation_tests {
             "#18780 control: a split pair's reaped reverse resolves through its shared copy"
         );
     }
+
+    /// #19037: a locally authored pair whose expiry deadlines straddle a GC
+    /// tick (reverse due in tick `k - 1`, forward deadline inside tick `k ==
+    /// now_tick` and already passed) must reap BOTH halves and emit the
+    /// forward's Close in ONE uncut pass so Close teardown retires the
+    /// reverse's shared copy before the worker polls another packet (#10419).
+    ///
+    /// RED on pre-fix code (`da10ba348f`): one pass at `t0 + 61.3 s` gives
+    /// `reaped=1 cuts=0 closes=0 reverse=A forward=X` and
+    /// `reverse_lookup_hits_shared=true`.
+    #[test]
+    fn straddling_pair_reaped_reverse_never_resolves_via_shared_19037() {
+        use crate::session::SessionExpiryProbe as P;
+        const SEC: u64 = 1_000_000_000;
+        const MS: u64 = 1_000_000;
+        let t0 = 1_000 * SEC;
+        let udp = crate::ip_proto::PROTO_UDP;
+
+        let mut table = crate::session::SessionTable::new();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let shared_nat = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let shared_wire = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+
+        let forward = udp_replica_key(19_037);
+        let reverse = crate::session::reverse_session_key(&forward, NatDecision::default());
+        let mut reverse_md = reap_metadata();
+        reverse_md.is_reverse = true;
+
+        assert!(table.install_with_protocol(
+            reverse.clone(),
+            reap_decision(None),
+            reverse_md.clone(),
+            t0,
+            udp,
+            0,
+        ));
+        assert!(table.install_with_protocol(
+            forward.clone(),
+            reap_decision(None),
+            reap_metadata(),
+            t0 + 1_100 * MS,
+            udp,
+            0,
+        ));
+        let _ = table.drain_deltas(usize::MAX);
+        let _ = table.expire_stale_entries(t0);
+
+        // Publish both halves in shared_sessions, mirroring live session install.
+        {
+            let mut guard = shared.lock().unwrap();
+            let fwd_row = shared_row(&forward, 19_037, 0);
+            let mut rev_row = shared_row(&reverse, 19_037, 0);
+            rev_row.metadata = reverse_md;
+            guard.insert(forward.clone(), fwd_row);
+            guard.insert(reverse.clone(), rev_row);
+        }
+
+        let now = t0 + 61_300 * MS;
+        let reaped = table.expire_stale_entries(now);
+        let stats = table.last_pop_stats();
+        let closes: Vec<_> = table
+            .drain_deltas(usize::MAX)
+            .into_iter()
+            .filter(|d| d.kind == crate::session::SessionDeltaKind::Close)
+            .collect();
+
+        // Mirror `session_delta.rs` Close teardown: each emitted forward Close
+        // retires both the forward key and its derived reverse key from shared.
+        for delta in &closes {
+            let rev_key = crate::session::reverse_session_key(&delta.key, delta.decision.nat);
+            crate::afxdp::shared_ops::remove_shared_session(
+                &shared,
+                &shared_nat,
+                &shared_wire,
+                &indexes,
+                &delta.key,
+            );
+            crate::afxdp::shared_ops::remove_shared_session(
+                &shared,
+                &shared_nat,
+                &shared_wire,
+                &indexes,
+                &rev_key,
+            );
+        }
+
+        let reverse_lookup_hits_shared =
+            crate::afxdp::shared_ops::lookup_session_across_scopes_with_shared_and_payload(
+                &mut table,
+                &shared,
+                &shared_nat,
+                &shared_wire,
+                &indexes,
+                &reverse,
+                now,
+                0,
+                0,
+            )
+            .is_some();
+
+        assert_eq!(stats.budget_cuts, 0, "premise: uncut pass");
+        assert_eq!(
+            reaped.len(),
+            2,
+            "#19037: straddling pair must reap both halves in one pass (closes={}, reverse_lookup_hits_shared={reverse_lookup_hits_shared})",
+            closes.len()
+        );
+        assert_eq!(
+            closes.len(),
+            1,
+            "#19037: forward Close must fire in the same pass (reverse_lookup_hits_shared={reverse_lookup_hits_shared})"
+        );
+        assert_eq!(stats.pair_completions, 1);
+        assert!(
+            matches!(table.probe_with_origin_expiry(&reverse, now), P::Absent)
+                && matches!(table.probe_with_origin_expiry(&forward, now), P::Absent),
+            "#19037: neither half may remain behind after the pass"
+        );
+        assert!(
+            !reverse_lookup_hits_shared,
+            "#19037: reaped reverse must NOT resolve via shared after Close teardown"
+        );
+    }
 }
 
 mod expiry_count_tests {
