@@ -35,6 +35,9 @@
 # satisfy every UNREACHED cell above and this file would certify it.
 set -uo pipefail
 
+unset CENSUS_ROOT CENSUS_MAKEFILE CENSUS_UNREACHED CENSUS_POSITIVE_CONTROL \
+	CENSUS_HARNESS_GLOBS CENSUS_SCAN_GLOBS CENSUS_LIBRARIES CENSUS_VERBOSE
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CENSUS="${REPO_ROOT}/scripts/harness-census.sh"
@@ -705,18 +708,29 @@ else
 	printf '%s\n' "$out" | sed 's/^/         /' >&2
 fi
 
-# ── #18785: test/mutation/*.sh is in the default census scope ─────────────
+# ── #18785: widened default census scope + selftest-*.sh non-transitivity ──
 # Runs against the real tree with NO CENSUS_HARNESS_GLOBS override so the
-# default glob itself is exercised: all three test/mutation/*.sh scripts must
-# classify REACHED, and removing selftest-shim-ext-parity-acceptance.sh's
-# Makefile reach must RED the census naming it.
+# default glob itself is exercised: every newly-covered directory
+# (test/mutation, test/daemon, test/fabricsegment, test/routing) must appear
+# in the reached set, removing selftest-shim-ext-parity-acceptance.sh's
+# Makefile reach must RED the census naming it, and removing
+# shim-ext-parity-acceptance.sh's Makefile reach while keeping its prefix-named
+# selftest must ALSO RED the census (a mock selftest never confers transitive
+# reachability on a real gate).
 if [[ $rc -eq 0 &&
 	"$out" == *"test/mutation/shim-ext-parity-acceptance.sh"* &&
 	"$out" == *"test/mutation/selftest-shim-ext-parity-acceptance.sh"* &&
-	"$out" == *"test/mutation/selftest-bpf-exist-cannot-create_6923.sh"* ]]; then
-	ok "#18785 default census scope reaches all three test/mutation/*.sh harnesses"
+	"$out" == *"test/mutation/selftest-bpf-exist-cannot-create_6923.sh"* &&
+	"$out" == *"test/daemon/selftest-daemon-kernel_15241.sh"* &&
+	"$out" == *"test/daemon/selftest-daemon-probes_15241.sh"* &&
+	"$out" == *"test/fabricsegment/selftest-fabricsegment-kernel_18719.sh"* &&
+	"$out" == *"test/routing/selftest-routing-kernel_9812.sh"* &&
+	"$out" == *"test/routing/selftest-routing-probes_9812.sh"* &&
+	"$out" == *"test/routing/selftest-rule-dscp_7796.sh"* &&
+	"$out" == *"test/routing/selftest-rule-dscp-probes_7796.sh"* ]]; then
+	ok "#18785 default census scope reaches test/mutation, test/daemon, test/fabricsegment, and test/routing harnesses"
 else
-	bad "#18785 default census scope did not reach all test/mutation/*.sh harnesses (rc=$rc)"
+	bad "#18785 default census scope missed one or more harnesses across test/{mutation,daemon,fabricsegment,routing} (rc=$rc)"
 	printf '%s\n' "$out" | sed 's/^/         /' >&2
 fi
 
@@ -732,6 +746,23 @@ else
 		ok "#18785 removing selftest-shim-ext-parity-acceptance.sh's Makefile reach reds the default census"
 	else
 		bad "#18785 removing selftest-shim-ext-parity-acceptance.sh's Makefile reach did not red the census (rc=$rc)"
+		printf '%s\n' "$out" | sed 's/^/         /' >&2
+	fi
+fi
+
+MK_NO_ACCEPT="$WORK/Makefile.no-shim-accept"
+grep -v '/shim-ext-parity-acceptance\.sh' "$REPO_ROOT/Makefile" >"$MK_NO_ACCEPT"
+if cmp -s "$REPO_ROOT/Makefile" "$MK_NO_ACCEPT" || ! grep -q 'selftest-shim-ext-parity-acceptance\.sh' "$MK_NO_ACCEPT"; then
+	bad "#18785 fixture: removing /shim-ext-parity-acceptance.sh while keeping selftest-shim-ext-parity-acceptance.sh failed"
+else
+	out="$(CENSUS_MAKEFILE="$MK_NO_ACCEPT" sh "$CENSUS" 2>&1)" && rc=0 || rc=$?
+	if [[ $rc -ne 0 &&
+		"$out" == *"UNREACHED and undeclared"* &&
+		"$out" == *"test/mutation/shim-ext-parity-acceptance.sh"* &&
+		"$out" != *"test/mutation/selftest-shim-ext-parity-acceptance.sh"* ]]; then
+		ok "#18785 prefix-named selftest-shim-ext-parity-acceptance.sh does not confer transitive reachability on shim-ext-parity-acceptance.sh"
+	else
+		bad "#18785 removing shim-ext-parity-acceptance.sh's Makefile reach did not red (or misreported) the census (rc=$rc)"
 		printf '%s\n' "$out" | sed 's/^/         /' >&2
 	fi
 fi

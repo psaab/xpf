@@ -86,8 +86,13 @@
 #
 #   A `*-selftest.sh` never CONFERS reachability either. mouse-elephant-selftest.sh
 #   invokes test-mouse-latency.sh against a fake iperf3; that exercises the
-#   script under mocks, it does not run the gate. Selftests are covered by the
-#   #7296 census and are neither classified nor scanned here.
+#   script under mocks, it does not run the gate. Suffix-named `*-selftest.sh`
+#   files are covered by the #7296 census and are neither classified nor
+#   scanned here. Prefix-named `selftest-*.sh` files inside HARNESS_GLOBS
+#   (such as test/mutation/selftest-shim-ext-parity-acceptance.sh) ARE
+#   classified so their own Makefile recipes stay enforced, but they are
+#   likewise never expanded as transitive callers so a mock probe cannot
+#   confer reachability on a real gate.
 #
 #   Two deliberate over-approximations, both erring toward RED (a human
 #   resolves a false unreached; a false REACHED would hide the defect):
@@ -344,6 +349,9 @@ done
 while [ -n "${frontier# }" ]; do
 	next=""
 	for caller in $frontier; do
+		case "$caller" in
+		*/selftest-*.sh | selftest-*.sh) continue ;;
+		esac
 		caller_code=$(code_of "$caller")
 		[ -n "$caller_code" ] || continue
 		caller_names=$(printf '%s\n' "$caller_code" | invoked_basenames | tr '\n' ' ')

@@ -25,6 +25,7 @@
 # Exit 0 all cells pass, 1 a cell failed, 77 a tool is missing.
 if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 set -uo pipefail
+unset ROWS
 
 for tool in git python3 setsid cmp timeout; do
 	command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: $tool not found"; exit 77; }
@@ -36,7 +37,27 @@ ACCEPT="${HERE}/shim-ext-parity-acceptance.sh"
 REAL_WALK="${SRC_REPO}/userspace-xdp/src/ipv6_ext_walk.rs"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/shimsel.XXXXXX")"
-trap 'rm -rf "${WORK}"' EXIT
+active_pid=""
+active_mark=""
+cleaned_selftest=0
+cleanup_selftest() {
+	[ "${cleaned_selftest}" -eq 1 ] && return
+	cleaned_selftest=1
+	if [ -n "${active_mark}" ] && [ -s "${active_mark}" ]; then
+		local pgid
+		pgid="$(cat "${active_mark}" 2>/dev/null || true)"
+		[ -n "${pgid}" ] && kill -KILL -- "-${pgid}" 2>/dev/null || true
+	fi
+	if [ -n "${active_pid}" ]; then
+		kill -KILL -- "-${active_pid}" 2>/dev/null || true
+		kill -KILL "${active_pid}" 2>/dev/null || true
+		wait "${active_pid}" 2>/dev/null || true
+	fi
+	rm -rf "${WORK}"
+}
+trap cleanup_selftest EXIT
+trap 'cleanup_selftest; exit 130' INT
+trap 'cleanup_selftest; exit 143' TERM
 fails=0
 pass() { echo "PASS: $*"; }
 failc() { echo "FAIL: $*"; fails=$((fails + 1)); }
@@ -44,10 +65,12 @@ failc() { echo "FAIL: $*"; fails=$((fails + 1)); }
 # sandbox <name> <trap-variant: fixed|old> [accept-src] -> prints the sandbox repo path
 sandbox() {
 	local name=$1 variant=$2 src="${3:-${ACCEPT}}" repo="${WORK}/$1"
-	mkdir -p "${repo}/test/mutation" "${repo}/userspace-xdp/src" "${repo}/userspace-dp" "${WORK}/$1.tmp"
-	cp "${REAL_WALK}" "${repo}/userspace-xdp/src/ipv6_ext_walk.rs"
-	cp "${REAL_WALK}" "${WORK}/$1.pristine"
-	if ! python3 - "${src}" "${repo}/test/mutation/shim-ext-parity-acceptance.sh" "${WORK}/$1.lock" "${variant}" <<'PY' 2>"${WORK}/$1.rewrite.err"
+	local errlog="${WORK}/$1.rewrite.err"
+	: >"${errlog}"
+	mkdir -p "${repo}/test/mutation" "${repo}/userspace-xdp/src" "${repo}/userspace-dp" "${WORK}/$1.tmp" 2>>"${errlog}" || return 1
+	cp "${REAL_WALK}" "${repo}/userspace-xdp/src/ipv6_ext_walk.rs" 2>>"${errlog}" || return 1
+	cp "${REAL_WALK}" "${WORK}/$1.pristine" 2>>"${errlog}" || return 1
+	if ! python3 - "${src}" "${repo}/test/mutation/shim-ext-parity-acceptance.sh" "${WORK}/$1.lock" "${variant}" <<'PY' 2>>"${errlog}"
 import sys
 src, dst, lock, variant = sys.argv[1:]
 s = open(src).read()
@@ -65,11 +88,11 @@ PY
 	then
 		return 1
 	fi
-	git -C "${repo}" init -q || return 1
-	git -C "${repo}" add -A || return 1
-	git -C "${repo}" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture || return 1
-	mkdir -p "${WORK}/$1.bin"
-	cat >"${WORK}/$1.bin/cargo" <<'STUB'
+	git -C "${repo}" init -q 2>>"${errlog}" || return 1
+	git -C "${repo}" add -A 2>>"${errlog}" || return 1
+	git -C "${repo}" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false commit -qm fixture 2>>"${errlog}" || return 1
+	mkdir -p "${WORK}/$1.bin" 2>>"${errlog}" || return 1
+	cat >"${WORK}/$1.bin/cargo" <<'STUB' 2>>"${errlog}" || return 1
 #!/usr/bin/env bash
 # Stub cargo: `test --release --bin xpf-userspace-dp (--no-run | <filter>)`.
 walk="${STUB_REPO}/userspace-xdp/src/ipv6_ext_walk.rs"
@@ -94,7 +117,7 @@ done
 echo "[l3=0] stub divergence"
 exit 101
 STUB
-	chmod +x "${WORK}/$1.bin/cargo"
+	chmod +x "${WORK}/$1.bin/cargo" 2>>"${errlog}" || return 1
 	echo "${repo}"
 }
 
@@ -115,11 +138,14 @@ run_term() {
 	fi
 	local mark="${WORK}/${name}.hang"
 	(
+		unset ROWS
 		export PATH="${WORK}/${name}.bin:${PATH}" TMPDIR="${WORK}/${name}.tmp"
 		export STUB_REPO="${repo}" STUB_PRISTINE="${WORK}/${name}.pristine" STUB_LOG="${WORK}/${name}.cargo.log" STUB_HANG_MARK="${mark}"
 		exec setsid -w bash "${repo}/test/mutation/shim-ext-parity-acceptance.sh"
 	) >"${WORK}/${name}.out" 2>&1 &
 	local pid=$!
+	active_pid="${pid}"
+	active_mark="${mark}"
 	local i
 	for i in $(seq 1 300); do
 		[ -s "${mark}" ] && break
@@ -129,8 +155,11 @@ run_term() {
 		sleep 0.1
 	done
 	if [ ! -s "${mark}" ]; then
-		kill -KILL "${pid}" 2>/dev/null
-		wait "${pid}" 2>/dev/null
+		kill -KILL -- "-${pid}" 2>/dev/null || true
+		kill -KILL "${pid}" 2>/dev/null || true
+		wait "${pid}" 2>/dev/null || true
+		active_pid=""
+		active_mark=""
 		echo "fixture: the stub never hung inside row 1" >"${WORK}/${name}.rc"
 		return
 	fi
@@ -138,11 +167,14 @@ run_term() {
 	if timeout 30 tail --pid="${pid}" -f /dev/null; then
 		wait "${pid}"; echo $? >"${WORK}/${name}.rc"
 	else
-		kill -KILL -- "-$(cat "${mark}")" 2>/dev/null
-		kill -KILL "${pid}" 2>/dev/null
-		wait "${pid}" 2>/dev/null
+		kill -KILL -- "-$(cat "${mark}")" 2>/dev/null || true
+		kill -KILL -- "-${pid}" 2>/dev/null || true
+		kill -KILL "${pid}" 2>/dev/null || true
+		wait "${pid}" 2>/dev/null || true
 		echo "hung after TERM" >"${WORK}/${name}.rc"
 	fi
+	active_pid=""
+	active_mark=""
 }
 
 # verdict_term <name>: 0 when every cell-A property holds, else prints why.
