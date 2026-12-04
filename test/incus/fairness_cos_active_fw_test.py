@@ -522,10 +522,10 @@ class FairnessCosActiveFwTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"process {pid} (metrics scraper) survived the sweep exit")
 
-    def _run_interrupted_sweep(self, deliver: str) -> tuple[int, int]:
+    def _run_interrupted_sweep(self, deliver: str) -> int:
         """Start the sweep with the blocking wrapper, wait until the
-        scraper loop is live, deliver a signal, and return the sweep's
-        returncode plus the scraper pid (for the liveness check)."""
+        scraper loop is live, deliver a signal, assert the scraper exits
+        before process-group cleanup, and return the sweep's returncode."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             fakes = self._make_sweep_fakes(
@@ -564,7 +564,11 @@ class FairnessCosActiveFwTests(unittest.TestCase):
                     returncode = proc.wait(timeout=15)
                 else:
                     raise AssertionError(deliver)
-                return returncode, scraper_pid
+                # Assert the scraper exited BEFORE finally: SIGKILLs the
+                # process group, so a leaked scraper fails the test rather
+                # than being silently reaped by cleanup.
+                self._assert_process_gone(scraper_pid)
+                return returncode
             finally:
                 # Never leak fakes, even when the assertions above fail
                 # (pristine master does leak the scraper).
@@ -575,16 +579,14 @@ class FairnessCosActiveFwTests(unittest.TestCase):
                 proc.wait(timeout=5)
 
     def test_sweep_sigterm_to_script_stops_metrics_scraper(self):
-        returncode, scraper_pid = self._run_interrupted_sweep("term-pid")
+        returncode = self._run_interrupted_sweep("term-pid")
         self.assertEqual(returncode, 143)
-        self._assert_process_gone(scraper_pid)
 
     def test_sweep_sigint_to_group_stops_metrics_scraper(self):
         # Async commands ignore SIGINT, so on pristine master the scraper
         # survives the very Ctrl-C that stops the sweep.
-        returncode, scraper_pid = self._run_interrupted_sweep("int-group")
+        returncode = self._run_interrupted_sweep("int-group")
         self.assertEqual(returncode, 130)
-        self._assert_process_gone(scraper_pid)
 
 
 if __name__ == "__main__":
