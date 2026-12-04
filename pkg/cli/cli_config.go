@@ -308,7 +308,7 @@ func (c *CLI) handleCommit(args []string) error {
 		return err
 	}
 	if holder, locked := c.store.ConfigHolder(); locked && holder != "" && holder != localConfigSessionID && (c.configOwnedNow() || c.UserClass() != "") {
-		return fmt.Errorf("%w: configuration is locked by another session", configstore.ErrConfigLockedByOther)
+		return configstore.ErrConfigLockedByOther
 	}
 	// #14981: commit promotes group-expanded paths never adjudicated as
 	// literal lines. `commit check` only compiles and writes nothing, so

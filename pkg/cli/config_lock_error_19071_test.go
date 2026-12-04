@@ -9,13 +9,44 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 )
 
-// #19071: local CLI config-lock-held refusals must wrap
-// configstore.ErrConfigLockedByOther and must NOT carry the "permission denied"
-// authz prefix, so operators and tests can distinguish a held lock from an RBAC
-// authorization denial.
+// #19071: local CLI config-lock-held refusals must return
+// configstore.ErrConfigLockedByOther cleanly (no stuttering wrap and no
+// "permission denied" authz prefix), so operators and tests can distinguish a
+// held lock from an RBAC authorization denial across all three local CLI gates:
+// dispatch, dispatchConfig, and handleCommit.
 func TestCLIConfigLockRefusalDistinctFromAuthz_19071(t *testing.T) {
+	assertCleanLockRefusal := func(t *testing.T, what string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s under foreign lock succeeded, want ErrConfigLockedByOther", what)
+		}
+		if !errors.Is(err, configstore.ErrConfigLockedByOther) {
+			t.Errorf("%s = %v; want errors.Is(ErrConfigLockedByOther)", what, err)
+		}
+		if err.Error() != configstore.ErrConfigLockedByOther.Error() {
+			t.Errorf("%s = %q; want exact non-duplicated prose %q", what, err.Error(), configstore.ErrConfigLockedByOther.Error())
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+			t.Errorf("%s = %v; lock refusal must not read as 'permission denied' (#19071)", what, err)
+		}
+	}
+
+	assertAuthzDenial := func(t *testing.T, what string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s succeeded, want authz refusal", what)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+			t.Errorf("%s = %v; want 'permission denied'", what, err)
+		}
+		if errors.Is(err, configstore.ErrConfigLockedByOther) {
+			t.Errorf("%s = %v; authz refusal must not wrap ErrConfigLockedByOther", what, err)
+		}
+	}
+
 	// 1. Foreign session holds the lock: authorized super-user gets
-	// ErrConfigLockedByOther, NOT "permission denied".
+	// ErrConfigLockedByOther (exact clean prose, NOT "permission denied")
+	// across all three local CLI entry points.
 	store := storeInConfigMode14986(t, "exclusive")
 	defer store.ExitConfigure()
 
@@ -28,46 +59,29 @@ func TestCLIConfigLockRefusalDistinctFromAuthz_19071(t *testing.T) {
 	} {
 		var err error
 		captureStdout(t, func() { err = su.dispatch(line) })
-		if err == nil {
-			t.Fatalf("super-user dispatch(%q) under foreign lock succeeded, want ErrConfigLockedByOther", line)
-		}
-		if !errors.Is(err, configstore.ErrConfigLockedByOther) {
-			t.Errorf("super-user dispatch(%q) = %v; want errors.Is(ErrConfigLockedByOther)", line, err)
-		}
-		if strings.Contains(strings.ToLower(err.Error()), "permission denied") {
-			t.Errorf("super-user dispatch(%q) = %v; lock refusal must not read as 'permission denied' (#19071)", line, err)
-		}
+		assertCleanLockRefusal(t, "super-user dispatch("+line+")", err)
 	}
 
-	// Direct handleCommit under foreign lock must also wrap
-	// ErrConfigLockedByOther without "permission denied".
-	if err := su.handleCommit(nil); err == nil {
-		t.Fatal("super-user handleCommit under foreign lock succeeded, want ErrConfigLockedByOther")
-	} else {
-		if !errors.Is(err, configstore.ErrConfigLockedByOther) {
-			t.Errorf("super-user handleCommit = %v; want errors.Is(ErrConfigLockedByOther)", err)
-		}
-		if strings.Contains(strings.ToLower(err.Error()), "permission denied") {
-			t.Errorf("super-user handleCommit = %v; lock refusal must not read as 'permission denied' (#19071)", err)
-		}
-	}
+	// Direct dispatchConfig gate (cli_dispatch.go).
+	var dcErr error
+	captureStdout(t, func() { dcErr = su.dispatchConfig("set system host-name blocked-19071") })
+	assertCleanLockRefusal(t, "super-user dispatchConfig(set)", dcErr)
+
+	// Direct handleCommit gate (cli_config.go).
+	assertCleanLockRefusal(t, "super-user handleCommit", su.handleCommit(nil))
 
 	// 2. Unauthorized read-only caller gets "permission denied", NOT
-	// ErrConfigLockedByOther.
+	// ErrConfigLockedByOther — authz runs before the foreign-lock check at
+	// every entry point (dispatch, dispatchConfig, handleCommit).
 	ro := &CLI{store: store, userClass: "read-only"}
 	for _, line := range []string{"set system host-name nope", "commit"} {
 		var err error
 		captureStdout(t, func() { err = ro.dispatch(line) })
-		if err == nil {
-			t.Fatalf("read-only dispatch(%q) succeeded, want authz refusal", line)
-		}
-		if !strings.Contains(strings.ToLower(err.Error()), "permission denied") {
-			t.Errorf("read-only dispatch(%q) = %v; want 'permission denied'", line, err)
-		}
-		if errors.Is(err, configstore.ErrConfigLockedByOther) {
-			t.Errorf("read-only dispatch(%q) = %v; authz refusal must not wrap ErrConfigLockedByOther", line, err)
-		}
+		assertAuthzDenial(t, "read-only dispatch("+line+")", err)
 	}
+	captureStdout(t, func() { dcErr = ro.dispatchConfig("set system host-name nope") })
+	assertAuthzDenial(t, "read-only dispatchConfig(set)", dcErr)
+	assertAuthzDenial(t, "read-only handleCommit", ro.handleCommit(nil))
 
 	// 3. Control: local CLI holding its own lock succeeds on set and commit.
 	ownStore := newConfigStore(t, filepath.Join(t.TempDir(), "own-19071.conf"))

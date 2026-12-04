@@ -136,7 +136,7 @@ func (c *CLI) dispatch(line string) error {
 						return c.dispatchConfig(line)
 					}
 				}
-				return fmt.Errorf("%w: configuration is locked by another session", configstore.ErrConfigLockedByOther)
+				return configstore.ErrConfigLockedByOther
 			}
 			// Non-foreign, not owned: a PermConfig class may use config
 			// verbs; a view class may still use config-mode `show`.
@@ -518,7 +518,7 @@ func (c *CLI) dispatchConfig(line string) error {
 		switch parts[0] {
 		case "show", "?", "help":
 		default:
-			return fmt.Errorf("%w: configuration is locked by another session", configstore.ErrConfigLockedByOther)
+			return configstore.ErrConfigLockedByOther
 		}
 	}
 	sessionID := ""

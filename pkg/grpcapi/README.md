@@ -702,8 +702,8 @@ contract.
   (primary-listener `principalUnaryInterceptor` / `principalStreamInterceptor`,
   fabric allowlist, or missing admitted mutation principal). REST mirrors the
   split (`409 Conflict` for lock-holder refusals vs `403 Forbidden` for authz
-  denials), and the local CLI wraps `configstore.ErrConfigLockedByOther`
-  without the `"permission denied"` authz prefix.
+  denials), and the local CLI returns `configstore.ErrConfigLockedByOther`
+  directly without the `"permission denied"` authz prefix.
 - **Commit error-code contract (#5742).** `Commit` / `CommitConfirmed`
   classify the callback error structurally via `commitApplyStatus`,
   which maps the shared `configstore.ClassifyCommitError` class

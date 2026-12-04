@@ -178,7 +178,7 @@ func (s *Server) restConfigSessionID(w http.ResponseWriter, r *http.Request) (st
 // 409 Conflict, matching configEnterHandler's lock response; every other error
 // (parse/validation/not-in-config-mode) stays a 400 Bad Request.
 func writeConfigMutationError(w http.ResponseWriter, err error) {
-	if errors.Is(err, configstore.ErrConfigLockedByOther) {
+	if errors.Is(err, configstore.ErrConfigLockedByOther) || errors.Is(err, configstore.ErrConfigLocked) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -481,11 +481,7 @@ func (s *Server) configCommitHandler(w http.ResponseWriter, r *http.Request) {
 	// silently dropped.
 	if s.store.ConfirmOnly() {
 		if err := s.store.ConfirmCommitPrincipalAs(sessionID, journalPrincipalForRequest(r, sessionID)); err != nil {
-			if errors.Is(err, configstore.ErrConfigLockedByOther) {
-				writeError(w, http.StatusConflict, err.Error())
-				return
-			}
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeConfigMutationError(w, err)
 			return
 		}
 		writeOK(w, map[string]string{"status": "ok"})

@@ -3,9 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +17,32 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 )
+
+// #19071: writeConfigMutationError maps lock-holder refusals to 409 Conflict
+// (never 403 Forbidden), busy commit-check to 429 Too Many Requests, and other
+// mutation errors to 400 Bad Request. Shared by both configConfirmHandler and
+// configCommitHandler's ConfirmOnly branch.
+func TestWriteConfigMutationError_19071(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"ErrConfigLockedByOther", configstore.ErrConfigLockedByOther, http.StatusConflict},
+		{"wrapped ErrConfigLockedByOther", fmt.Errorf("confirm: %w", configstore.ErrConfigLockedByOther), http.StatusConflict},
+		{"ErrConfigLocked", configstore.ErrConfigLocked, http.StatusConflict},
+		{"ErrCommitCheckBusy", configstore.ErrCommitCheckBusy, http.StatusTooManyRequests},
+		{"other mutation error", errors.New("syntax error"), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			writeConfigMutationError(rr, tc.err)
+			if rr.Code != tc.want {
+				t.Fatalf("writeConfigMutationError(%v) = %d, want %d; body=%s", tc.err, rr.Code, tc.want, rr.Body.String())
+			}
+		})
+	}
+}
 
 // #19071: REST config-lock refusals must return 409 Conflict (never 403
 // Forbidden), while authorization denials return 403 Forbidden (never 409
@@ -115,8 +144,8 @@ func TestRESTConfigLockVsAuthzStatus_19071(t *testing.T) {
 		t.Fatalf("holder set: status=%d body=%s", code, body)
 	}
 
-	// Authorized non-holder gets 409 Conflict (NOT 403 Forbidden) on enter,
-	// set, delete, commit-check, commit, commit-confirmed.
+	// Authorized non-holder gets 409 Conflict (NOT 403 Forbidden) across all
+	// config mutation endpoints.
 	for _, tc := range []struct {
 		name string
 		path string
@@ -126,6 +155,10 @@ func TestRESTConfigLockVsAuthzStatus_19071(t *testing.T) {
 		{"enter", "/api/v1/config/enter", "", ""},
 		{"set", "/api/v1/config/set", otherToken, `{"input":"system host-name intruder-19071"}`},
 		{"delete", "/api/v1/config/delete", otherToken, `{"input":"system host-name"}`},
+		{"deactivate", "/api/v1/config/deactivate", otherToken, `{"input":"system host-name"}`},
+		{"activate", "/api/v1/config/activate", otherToken, `{"input":"system host-name"}`},
+		{"load", "/api/v1/config/load", otherToken, `{"mode":"set","content":"set system host-name intruder-19071"}`},
+		{"annotate", "/api/v1/config/annotate", otherToken, `{"path":"system","comment":"intruder"}`},
 		{"rollback", "/api/v1/config/rollback", otherToken, `{"n":0}`},
 		{"commit-check", "/api/v1/config/commit-check", otherToken, ""},
 		{"commit", "/api/v1/config/commit", otherToken, ""},
@@ -146,6 +179,7 @@ func TestRESTConfigLockVsAuthzStatus_19071(t *testing.T) {
 		{"enter", "/api/v1/config/enter", ""},
 		{"set", "/api/v1/config/set", `{"input":"system host-name nope"}`},
 		{"commit", "/api/v1/config/commit", ""},
+		{"confirm", "/api/v1/config/confirm", ""},
 	} {
 		code, body = doPost(authzUIDReadOnly, tc.path, "", tc.body)
 		if code != http.StatusForbidden {
@@ -159,5 +193,54 @@ func TestRESTConfigLockVsAuthzStatus_19071(t *testing.T) {
 	}
 	if got := store.ActiveConfig().System.HostName; got != "rest-held-19071" {
 		t.Fatalf("active host-name = %q, want rest-held-19071", got)
+	}
+
+	// Arm a commit-confirmed window as holder and verify /confirm + bare /commit
+	// (ConfirmOnly): non-holder gets 409, read-only gets 403, holder gets 200.
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/set", holderToken, `{"input":"system host-name rest-confirmed-19071"}`); code != http.StatusOK {
+		t.Fatalf("holder set (for commit-confirmed): status=%d body=%s", code, body)
+	}
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/commit-confirmed", holderToken, `{"minutes":10}`); code != http.StatusOK {
+		t.Fatalf("holder commit-confirmed: status=%d body=%s", code, body)
+	}
+	t.Cleanup(func() { _ = store.ConfirmCommit() })
+	if !store.ConfirmOnly() {
+		t.Fatal("premise: want ConfirmOnly=true after REST commit-confirmed")
+	}
+
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/confirm", otherToken, ""); code != http.StatusConflict {
+		t.Errorf("authorized non-holder confirm: status=%d, want 409 Conflict; body=%s", code, body)
+	}
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/commit", otherToken, ""); code != http.StatusConflict {
+		t.Errorf("authorized non-holder bare commit (ConfirmOnly): status=%d, want 409 Conflict; body=%s", code, body)
+	}
+	if code, body = doPost(authzUIDReadOnly, "/api/v1/config/confirm", "", ""); code != http.StatusForbidden {
+		t.Errorf("unauthorized read-only confirm (pending): status=%d, want 403 Forbidden; body=%s", code, body)
+	}
+	if !store.IsConfirmPending() {
+		t.Fatal("rejected non-holder/unauthorized confirms must not clear pending window")
+	}
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/confirm", holderToken, ""); code != http.StatusOK {
+		t.Fatalf("holder confirm: status=%d, want 200 OK; body=%s", code, body)
+	}
+	if store.IsConfirmPending() {
+		t.Fatal("holder confirm must clear the pending window")
+	}
+
+	// Also exercise holder bare /commit in ConfirmOnly mode.
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/set", holderToken, `{"input":"system host-name rest-bare-confirm-19071"}`); code != http.StatusOK {
+		t.Fatalf("holder set (for bare confirm): status=%d body=%s", code, body)
+	}
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/commit-confirmed", holderToken, `{"minutes":10}`); code != http.StatusOK {
+		t.Fatalf("holder commit-confirmed (for bare confirm): status=%d body=%s", code, body)
+	}
+	if code, body = doPost(authzUIDSuperuser, "/api/v1/config/commit", holderToken, ""); code != http.StatusOK {
+		t.Fatalf("holder bare commit (ConfirmOnly): status=%d, want 200 OK; body=%s", code, body)
+	}
+	if store.IsConfirmPending() {
+		t.Fatal("holder bare commit (ConfirmOnly) must clear the pending window")
+	}
+	if got := store.ActiveConfig().System.HostName; got != "rest-bare-confirm-19071" {
+		t.Fatalf("active host-name = %q, want rest-bare-confirm-19071", got)
 	}
 }

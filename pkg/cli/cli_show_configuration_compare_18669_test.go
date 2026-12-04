@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -532,8 +533,8 @@ func TestCLIShowConfigurationForeignCompareRoutingKeepsLockGuards18669(t *testin
 		"configure",
 		"run show route",
 	} {
-		if err := c.dispatch(line); err == nil || !strings.Contains(err.Error(), "configuration is locked by another session") {
-			t.Errorf("dispatch(%q) = %v; want foreign-lock refusal", line, err)
+		if err := c.dispatch(line); err == nil || !errors.Is(err, configstore.ErrConfigLockedByOther) || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+			t.Errorf("dispatch(%q) = %v; want ErrConfigLockedByOther without permission denied", line, err)
 		}
 		if got := store.ShowCandidateSet(); !strings.Contains(got, candidateCanary18669) {
 			t.Fatalf("dispatch(%q) changed the foreign candidate:\n%s", line, got)
