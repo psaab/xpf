@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"time"
 
 	"github.com/vishvananda/netlink"
 
@@ -79,13 +80,16 @@ type neighborWarmPlan struct {
 	primaryNotHeld []string
 }
 
-// neighborWarmPlanInputs are the two runtime facts the plan needs besides the
-// config. Both are seams so the plan is testable without netlink or a cluster.
+// neighborWarmPlanInputs are the runtime facts the warm-up needs besides the
+// config. Each field is an optional test seam; nil uses production state.
 type neighborWarmPlanInputs struct {
 	// rgPrimary reports whether this node is primary for a redundancy group.
 	rgPrimary func(rg int) bool
 	// localAddrs returns the addresses the kernel holds on a Linux interface.
 	localAddrs func(ifname string) []netip.Prefix
+	// now returns the wall clock for primary-not-held grace tracking and pass
+	// timestamps. Nil uses time.Now.
+	now func() time.Time
 }
 
 func netipPrefixFromCIDR(s string) (netip.Prefix, bool) {
@@ -325,4 +329,23 @@ func (d *Daemon) neighborWarmPlan(cfg *config.Config) *neighborWarmPlan {
 		in.localAddrs = kernelLocalAddrs
 	}
 	return buildNeighborWarmPlan(cfg, in)
+}
+
+func (d *Daemon) neighborWarmNow() time.Time {
+	if d.neighborWarmPlanInputs.now != nil {
+		return d.neighborWarmPlanInputs.now()
+	}
+	return time.Now()
+}
+
+// neighborWarmVRRPSyncHold reports whether legacy RETH VRRP startup sync-hold
+// is intentionally suppressing VIP installation for cfg (#19011). Only legacy
+// RETH VRRP mode (UsesRethVRRP) arms vrrp.Manager.SetSyncHold; direct-VIP modes
+// (no-reth-vrrp, private-rg-election) land VIPs directly and must never
+// suppress the primary-not-held Warn grace.
+func (d *Daemon) neighborWarmVRRPSyncHold(cfg *config.Config) bool {
+	if cfg == nil || !cfg.Chassis.Cluster.UsesRethVRRP() {
+		return false
+	}
+	return d.vrrpMgr != nil && d.vrrpMgr.InSyncHold()
 }

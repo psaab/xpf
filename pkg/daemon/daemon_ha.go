@@ -3191,9 +3191,18 @@ func (d *Daemon) warmNeighborCacheFor(cfg *config.Config) {
 		return
 	}
 
+	syncHeld := d.neighborWarmVRRPSyncHold(cfg)
 	plan := d.neighborWarmPlan(cfg)
-	now := time.Now()
-	d.neighborWarmHealth.notePrimaryNotHeld(plan.primaryNotHeld, now)
+	now := d.neighborWarmNow()
+	if syncHeld || d.neighborWarmVRRPSyncHold(cfg) {
+		// #19011: under legacy RETH VRRP startup sync-hold, VRRP intentionally
+		// suppresses VIP preemption/installation for up to 30 s even when
+		// cluster election already considers this node primary. Keep the 5 s
+		// Warn grace unarmed during the hold so it starts fresh after release.
+		d.neighborWarmHealth.resetPrimaryNotHeld()
+	} else {
+		d.neighborWarmHealth.notePrimaryNotHeld(plan.primaryNotHeld, now)
+	}
 
 	counts := neighborWarmCounts{at: now, primaryNotHeld: len(plan.primaryNotHeld)}
 	byIfV4 := make(map[string][]netip.Addr)

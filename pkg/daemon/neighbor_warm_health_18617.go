@@ -18,6 +18,9 @@ import (
 // neighborWarmNotHeldGrace is how long "primary but holding no address in the
 // prefix" must persist before it warns. A VIP lands within milliseconds of the
 // RG activating, and a pass can run in between; that is not the condition.
+// Under legacy RETH VRRP startup sync-hold, VRRP intentionally suppresses VIP
+// preemption/installation for up to 30 s, so the caller keeps this grace
+// unarmed via resetPrimaryNotHeld until the hold releases (#19011).
 const neighborWarmNotHeldGrace = 5 * time.Second
 
 // neighborWarmHealth is the edge state behind those Warns.
@@ -69,6 +72,17 @@ func (h *neighborWarmHealth) notePrimaryNotHeld(keys []string, now time.Time) []
 		delete(h.notHeldWarned, k)
 	}
 	return warned
+}
+
+// resetPrimaryNotHeld clears any armed primary-not-held grace timers without
+// logging recovery. Called while legacy RETH VRRP startup sync-hold is
+// intentionally suppressing VIP installation (#19011), so the 5 s Warn grace
+// does not run during the hold and starts fresh after the hold releases.
+func (h *neighborWarmHealth) resetPrimaryNotHeld() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	clear(h.notHeldSince)
+	clear(h.notHeldWarned)
 }
 
 // noteBind records one probe-socket open outcome. It warns on the first failure

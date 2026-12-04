@@ -2231,7 +2231,10 @@ silent no-op causes Warn once on their rising edge
 
 - a RETH prefix of an RG this node is primary for, where the kernel holds no
   address in the prefix on that interface, once it has persisted 5 s (a VIP
-  normally lands within milliseconds of activation);
+  normally lands within milliseconds of activation; under legacy RETH VRRP
+  startup sync-hold, VIP installation is intentionally suppressed for up to
+  30 s, so the 5 s grace stays unarmed while `vrrp.Manager.InSyncHold()` is
+  true and starts fresh after the hold releases, #19011);
 - a probe socket that cannot be opened and bound.
 
 Force-probe's `neighbor probe truncated` Warn is edge-triggered as well.
