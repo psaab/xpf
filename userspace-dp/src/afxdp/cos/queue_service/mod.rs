@@ -57,10 +57,15 @@ pub(in crate::afxdp) use drain::{
 // per-bucket fair-share cap as the exact drains.
 use drain::compute_drain_target_bps;
 
-// #1035 P3: service stage of the queue service pipeline (the four
-// service_exact_*_queue_direct fns) split into a sibling submodule.
+// #1035 P3 / #18803: service stage of the queue service pipeline (the four
+// service_exact_*_queue_direct fns) split into local (`service.rs`) and
+// prepared (`service_prepared.rs`) sibling submodules to stay below the
+// #13065 800-LOC production-file ceiling, mirroring `submit_local.rs` /
+// `submit_prepared.rs`.
 mod service;
-use service::{service_exact_local_queue_direct, service_exact_prepared_queue_direct};
+mod service_prepared;
+use service::service_exact_local_queue_direct;
+use service_prepared::service_exact_prepared_queue_direct;
 
 // #1331: per-variant submit handlers split into flat sibling files,
 // mirroring drain.rs / service.rs. submit_cos_batch below stays a
