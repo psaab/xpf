@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // rollbackMetadataFile stores the non-config attributes of the canonical text
@@ -749,14 +750,8 @@ func (s *Store) readAPIAuthMigrationStaging() (apiAuthMigrationStagingFile, bool
 
 func (s *Store) deleteAPIAuthMigrationStaging() {
 	path := s.apiAuthMigrationStagingPath()
-	if err := rbRemove(path); err != nil {
-		if !os.IsNotExist(err) {
-			slog.Warn("failed to remove converged api-auth migration staging; will retry on next boot", "path", path, "err", err)
-		}
-		return
-	}
-	if err := rbSyncDir(filepath.Dir(path)); err != nil {
-		slog.Warn("failed to sync dir after removing api-auth migration staging", "path", path, "err", err)
+	if _, err := fsatomic.RemoveDurable(path); err != nil {
+		slog.Warn("failed to durably remove converged api-auth migration staging; will retry on next boot", "path", path, "err", err)
 	}
 }
 

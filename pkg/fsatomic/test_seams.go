@@ -55,3 +55,38 @@ func SetRenameFileForTesting(fn func(oldpath, newpath string) error) (restore fu
 	}
 	return func() { renameFile = prev }
 }
+
+// SetRemoveFileForTesting overrides the unlink seam (removeFile) that
+// RemoveDurable uses to unlink path, and returns a func that restores the
+// previous value (#17283). It exists SOLELY so cross-package tests can
+// observe, pause, or fail the unlink stage of RemoveDurable without bypassing
+// RemoveDurable itself.
+//
+// Passing nil is a no-op that still returns a working restore func.
+// Production code must NEVER call this; it mutates a process-global seam and
+// is not safe under t.Parallel with concurrent RemoveDurable callers.
+func SetRemoveFileForTesting(fn func(path string) error) (restore func()) {
+	prev := removeFile
+	if fn != nil {
+		removeFile = fn
+	}
+	return func() { removeFile = prev }
+}
+
+// SetAfterRemoveSyncDirForTesting overrides the post-unlink directory-fsync
+// seam (afterRemoveSyncDir) that RemoveDurable calls after unlinking path
+// (including on ENOENT, #5835/#17283), and returns a func that restores the
+// previous value. It exists SOLELY so cross-package tests can inject
+// post-unlink SyncDir failures or verify that absent retries still reach
+// SyncDir through RemoveDurable.
+//
+// Passing nil is a no-op that still returns a working restore func.
+// Production code must NEVER call this; it mutates a process-global seam and
+// is not safe under t.Parallel with concurrent RemoveDurable callers.
+func SetAfterRemoveSyncDirForTesting(fn func(dir string) error) (restore func()) {
+	prev := afterRemoveSyncDir
+	if fn != nil {
+		afterRemoveSyncDir = fn
+	}
+	return func() { afterRemoveSyncDir = prev }
+}

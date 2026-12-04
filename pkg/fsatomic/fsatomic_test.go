@@ -16,6 +16,7 @@ func resetSeams(t *testing.T) {
 	t.Cleanup(func() {
 		createTemp = os.CreateTemp
 		renameFile = os.Rename
+		removeFile = os.Remove
 		statFile = os.Stat
 		openDir = os.Open
 		writeTemp = func(f *os.File, b []byte) (int, error) { return f.Write(b) }
@@ -24,6 +25,7 @@ func resetSeams(t *testing.T) {
 		syncFile = func(f *os.File) error { return f.Sync() }
 		closeTemp = func(f *os.File) error { return f.Close() }
 		afterRenameSyncDir = SyncDir
+		afterRemoveSyncDir = SyncDir
 	})
 }
 
@@ -618,4 +620,158 @@ func TestWriteFileDurable_TempFsyncIsPreRename(t *testing.T) {
 		t.Errorf("temp-fsync failure content = %q, want OLD intact", got)
 	}
 	assertNoTemps(t, dir)
+}
+
+// TestRemoveDurable_17283 pins RemoveDurable's DurableNamespace contract:
+//   - existing file: unlinks, syncs parent dir, returns (true, nil);
+//   - absent file: does NOT error on ENOENT, STILL syncs parent dir (#5835),
+//     returns (false, nil);
+//   - unlink error (non-ENOENT): returns error without syncing parent dir;
+//   - unlink ok -> SyncDir fails -> absent retry still calls SyncDir and
+//     propagates its error until SyncDir succeeds.
+func TestRemoveDurable_17283(t *testing.T) {
+	t.Run("existing file unlinks and syncs parent", func(t *testing.T) {
+		resetSeams(t)
+		dir := t.TempDir()
+		path := filepath.Join(dir, "state.json")
+		if err := os.WriteFile(path, []byte("secret"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var synced []string
+		afterRemoveSyncDir = func(d string) error {
+			synced = append(synced, d)
+			return SyncDir(d)
+		}
+		existed, err := RemoveDurable(path)
+		if err != nil {
+			t.Fatalf("RemoveDurable: %v", err)
+		}
+		if !existed {
+			t.Fatalf("existed = false, want true")
+		}
+		if _, serr := os.Stat(path); !os.IsNotExist(serr) {
+			t.Fatalf("file still exists after RemoveDurable: %v", serr)
+		}
+		if len(synced) != 1 || synced[0] != dir {
+			t.Fatalf("synced dirs = %v, want [%s]", synced, dir)
+		}
+	})
+
+	t.Run("absent file still syncs parent", func(t *testing.T) {
+		resetSeams(t)
+		dir := t.TempDir()
+		path := filepath.Join(dir, "missing.json")
+		var synced []string
+		afterRemoveSyncDir = func(d string) error {
+			synced = append(synced, d)
+			return SyncDir(d)
+		}
+		existed, err := RemoveDurable(path)
+		if err != nil {
+			t.Fatalf("RemoveDurable on absent file: %v", err)
+		}
+		if existed {
+			t.Fatalf("existed = true, want false")
+		}
+		if len(synced) != 1 || synced[0] != dir {
+			t.Fatalf("absent RemoveDurable must still sync parent dir: synced=%v want [%s]", synced, dir)
+		}
+	})
+
+	t.Run("non-ENOENT unlink error does not sync parent", func(t *testing.T) {
+		resetSeams(t)
+		dir := t.TempDir()
+		path := filepath.Join(dir, "locked.json")
+		injected := errors.New("injected unlink EACCES")
+		removeFile = func(string) error { return injected }
+		syncCalls := 0
+		afterRemoveSyncDir = func(d string) error {
+			syncCalls++
+			return SyncDir(d)
+		}
+		existed, err := RemoveDurable(path)
+		if !errors.Is(err, injected) {
+			t.Fatalf("RemoveDurable err = %v, want %v", err, injected)
+		}
+		if existed {
+			t.Fatalf("existed = true on unlink error, want false")
+		}
+		if syncCalls != 0 {
+			t.Fatalf("syncCalls = %d on unlink error, want 0", syncCalls)
+		}
+	})
+
+	t.Run("absent retry after sync failure still calls SyncDir until it succeeds", func(t *testing.T) {
+		resetSeams(t)
+		dir := t.TempDir()
+		path := filepath.Join(dir, "retry.json")
+		if err := os.WriteFile(path, []byte("secret"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		injectedSync := errors.New("injected EIO on dir fsync")
+		failSync := true
+		syncCalls := 0
+		t.Cleanup(SetAfterRemoveSyncDirForTesting(func(d string) error {
+			syncCalls++
+			if failSync {
+				return injectedSync
+			}
+			return SyncDir(d)
+		}))
+
+		// First attempt: unlink succeeds, SyncDir fails.
+		existed, err := RemoveDurable(path)
+		if !errors.Is(err, injectedSync) {
+			t.Fatalf("attempt 1 err = %v, want %v", err, injectedSync)
+		}
+		if !existed {
+			t.Fatalf("attempt 1 existed = false, want true")
+		}
+		if _, serr := os.Stat(path); !os.IsNotExist(serr) {
+			t.Fatalf("attempt 1 must have unlinked path, stat=%v", serr)
+		}
+
+		// Second attempt: file is now absent, SyncDir STILL fails -> error propagated.
+		existed, err = RemoveDurable(path)
+		if !errors.Is(err, injectedSync) {
+			t.Fatalf("attempt 2 (absent retry) err = %v, want %v", err, injectedSync)
+		}
+		if existed {
+			t.Fatalf("attempt 2 existed = true, want false")
+		}
+		if syncCalls != 2 {
+			t.Fatalf("syncCalls after absent retry = %d, want 2", syncCalls)
+		}
+
+		// Third attempt: SyncDir heals -> absent retry succeeds.
+		failSync = false
+		existed, err = RemoveDurable(path)
+		if err != nil {
+			t.Fatalf("attempt 3 (healed) err = %v, want nil", err)
+		}
+		if existed {
+			t.Fatalf("attempt 3 existed = true, want false")
+		}
+		if syncCalls != 3 {
+			t.Fatalf("syncCalls after healed retry = %d, want 3", syncCalls)
+		}
+	})
+
+	t.Run("test seam helpers restore and ignore nil", func(t *testing.T) {
+		resetSeams(t)
+		restoreNilRm := SetRemoveFileForTesting(nil)
+		restoreNilSync := SetAfterRemoveSyncDirForTesting(nil)
+		restoreNilRm()
+		restoreNilSync()
+
+		injected := errors.New("seam test unlink")
+		restoreRm := SetRemoveFileForTesting(func(string) error { return injected })
+		if _, err := RemoveDurable(filepath.Join(t.TempDir(), "x")); !errors.Is(err, injected) {
+			t.Fatalf("SetRemoveFileForTesting did not intercept: %v", err)
+		}
+		restoreRm()
+		if _, err := RemoveDurable(filepath.Join(t.TempDir(), "x")); err != nil {
+			t.Fatalf("SetRemoveFileForTesting restore failed: %v", err)
+		}
+	})
 }

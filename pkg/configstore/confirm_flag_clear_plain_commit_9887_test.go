@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // errInjectedConfirmTransientRead models a TRANSIENT confirm.json read failure:
@@ -222,7 +224,7 @@ func TestRemovalRetryNeverDeletesLiveRecordOnTransientReadError_9887(t *testing.
 	var failUnlink, failRead atomic.Bool
 	var removeAttempts atomic.Int64
 	restoreRollbackSeams(t)
-	rbRemove = func(p string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(p string) error {
 		if filepath.Base(p) == "confirm.json" {
 			removeAttempts.Add(1)
 		}
@@ -230,7 +232,7 @@ func TestRemovalRetryNeverDeletesLiveRecordOnTransientReadError_9887(t *testing.
 			return errInjectedConfirmUnlink
 		}
 		return os.Remove(p)
-	}
+	}))
 	rbReadBoundedFile = func(p string, max int64) ([]byte, error) {
 		if failRead.Load() && filepath.Base(p) == "confirm.json" {
 			return nil, errInjectedConfirmTransientRead
@@ -348,7 +350,7 @@ func TestSupersedeAndDeferSingleDrain_9887(t *testing.T) {
 	var failUnlink atomic.Bool
 	var removeAttempts atomic.Int64
 	restoreRollbackSeams(t)
-	rbRemove = func(p string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(p string) error {
 		if filepath.Base(p) == "confirm.json" {
 			removeAttempts.Add(1)
 		}
@@ -356,7 +358,7 @@ func TestSupersedeAndDeferSingleDrain_9887(t *testing.T) {
 			return errInjectedConfirmUnlink
 		}
 		return os.Remove(p)
-	}
+	}))
 
 	// Defer a lost-window removal via a failing sync write.
 	s2.SetWriteActiveForTesting(failingWriteActive)

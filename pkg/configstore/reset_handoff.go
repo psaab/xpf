@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/fsatomic"
@@ -121,12 +120,12 @@ func ReadResetHandoff() (bootID, dirty, helperPath string, present bool, err err
 }
 
 // ClearResetHandoff removes the flag (post-reboot convergence). Absence is clean.
+// Routes through fsatomic.RemoveDurable (#17283) so an absent retry still syncs
+// the parent directory (#5835); a missing parent directory (os.ErrNotExist) is
+// still tolerated because no flag exists to converge.
 func ClearResetHandoff() error {
-	if err := os.Remove(ResetHandoffPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if _, err := fsatomic.RemoveDurable(ResetHandoffPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("clear reset handoff flag: %w", err)
-	}
-	if err := fsatomic.SyncDir(filepath.Dir(ResetHandoffPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("sync reset handoff removal: %w", err)
 	}
 	return nil
 }

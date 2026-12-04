@@ -19,18 +19,16 @@ import (
 // RED on revert: dropping the fsatomic.SyncDir call after the unlink leaves
 // syncedDir empty, tripping the assertion below.
 func TestDeleteRescueConfigDirSynced(t *testing.T) {
-	restoreRollbackSeams(t)
-
 	var removedPaths []string
 	var syncedDir string
-	rbRemove = func(path string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(path string) error {
 		removedPaths = append(removedPaths, path)
 		return os.Remove(path)
-	}
-	rbSyncDir = func(dir string) error {
+	}))
+	t.Cleanup(fsatomic.SetAfterRemoveSyncDirForTesting(func(dir string) error {
 		syncedDir = dir
 		return fsatomic.SyncDir(dir)
-	}
+	}))
 
 	s := newTestStoreAt(t, filepath.Join(t.TempDir(), "config"))
 	if _, err := s.SyncApply("system { host-name rescue-delete; }", nil); err != nil {
@@ -65,18 +63,19 @@ func TestDeleteRescueConfigDirSynced(t *testing.T) {
 	}
 }
 
-// TestDeleteRescueConfigAbsentNoDirSync confirms the absent path: deleting a
-// rescue config that does not exist returns the existing "no rescue
-// configuration exists" error and does NOT fsync the directory (nothing was
-// unlinked, so there is nothing to make durable).
-func TestDeleteRescueConfigAbsentNoDirSync(t *testing.T) {
-	restoreRollbackSeams(t)
-
+// TestDeleteRescueConfigAbsentReachesDirSync pins the #5835/#17283 contract:
+// deleting an ABSENT rescue.conf STILL fsyncs the parent directory before
+// returning "no rescue configuration exists". The store cannot distinguish
+// "never existed" from "a prior delete unlinked rescue.conf and then its
+// directory fsync failed", so an absent-file retry MUST still reach SyncDir
+// (and propagate any SyncDir error) before reporting absence; otherwise a
+// power cut could resurrect the deleted cleartext rescue.conf.
+func TestDeleteRescueConfigAbsentReachesDirSync(t *testing.T) {
 	var syncedDir string
-	rbSyncDir = func(dir string) error {
+	t.Cleanup(fsatomic.SetAfterRemoveSyncDirForTesting(func(dir string) error {
 		syncedDir = dir
 		return fsatomic.SyncDir(dir)
-	}
+	}))
 
 	s := newTestStoreAt(t, filepath.Join(t.TempDir(), "config"))
 	// No rescue.conf written.
@@ -84,7 +83,9 @@ func TestDeleteRescueConfigAbsentNoDirSync(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no rescue configuration exists") {
 		t.Fatalf("DeleteRescueConfig on absent file should report absence, got %v", err)
 	}
-	if syncedDir != "" {
-		t.Errorf("absent-file delete must not fsync the directory, synced %q", syncedDir)
+	wantDir := filepath.Dir(s.rescuePath())
+	if syncedDir != wantDir {
+		t.Errorf("absent-file rescue delete must still fsync %q (#5835/#17283), synced %q",
+			wantDir, syncedDir)
 	}
 }

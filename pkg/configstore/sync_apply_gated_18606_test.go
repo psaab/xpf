@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // #18606: SyncApplyGated's gate sees the compiled peer config BEFORE anything
@@ -253,14 +254,13 @@ func TestSyncApplyClearsUnsharedAfterActivePromotion16016(t *testing.T) {
 	unblockRemove := func() {
 		releaseOnce.Do(func() { close(releaseRemove) })
 	}
-	originalRemove := rbRemove
-	rbRemove = func(path string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(path string) error {
 		if path == markPath {
 			close(removeEntered)
 			<-releaseRemove
 		}
-		return originalRemove(path)
-	}
+		return os.Remove(path)
+	}))
 
 	done := make(chan struct{})
 	var applyErr error

@@ -21,18 +21,16 @@ import (
 // RED on revert: dropping the fsatomic.SyncDir call after the unlink leaves
 // syncedDir empty, tripping the assertion below.
 func TestDeleteConfirmDirSynced(t *testing.T) {
-	restoreRollbackSeams(t)
-
 	var removedPaths []string
 	var syncedDir string
-	rbRemove = func(path string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(path string) error {
 		removedPaths = append(removedPaths, path)
 		return os.Remove(path)
-	}
-	rbSyncDir = func(dir string) error {
+	}))
+	t.Cleanup(fsatomic.SetAfterRemoveSyncDirForTesting(func(dir string) error {
 		syncedDir = dir
 		return fsatomic.SyncDir(dir)
-	}
+	}))
 
 	s := newTestStoreAt(t, filepath.Join(t.TempDir(), "config"))
 	// Arm a persisted confirm record so there is a real file to delete.
@@ -77,13 +75,11 @@ func TestDeleteConfirmDirSynced(t *testing.T) {
 // RED on revert: restoring the old `os.IsNotExist -> return nil` short-circuit
 // (before the dir fsync) leaves syncedDir empty, tripping the assertion.
 func TestDeleteConfirmAbsentReachesDirSync(t *testing.T) {
-	restoreRollbackSeams(t)
-
 	var syncedDir string
-	rbSyncDir = func(dir string) error {
+	t.Cleanup(fsatomic.SetAfterRemoveSyncDirForTesting(func(dir string) error {
 		syncedDir = dir
 		return fsatomic.SyncDir(dir)
-	}
+	}))
 
 	s := newTestStoreAt(t, filepath.Join(t.TempDir(), "config"))
 	// No confirm.json written — the absent path.

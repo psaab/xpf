@@ -2772,8 +2772,10 @@ func (s *Store) SaveRescueConfig() error {
 // cleartext secret leaves (IKE PSK, SNMP community, auth-keys, #4056), so a
 // resurrected copy re-exposes secrets the operator explicitly deleted. fsync
 // the parent directory after the unlink so the removal survives power loss.
-// The unlink and dir fsync route through the package durability seams
-// (rbRemove/rbSyncDir) so a dropped dir sync fails a test RED.
+// Routes through fsatomic.RemoveDurable (#17283), which unconditionally fsyncs
+// the parent directory even on ENOENT (#5835) so a retry after an unlink-ok /
+// dir-sync-failed call cannot launder an undurable deletion into "no rescue
+// configuration exists".
 //
 // #14722 D18-05: the delete first claims a rescue generation under
 // s.mu. That claim fences any older save still in flight, so it cannot
@@ -2823,14 +2825,12 @@ func (s *Store) DeleteRescueConfig() error {
 			"path", path, "generation", myGen, "applied_generation", s.rescueAppliedGen)
 		return fmt.Errorf("delete rescue config: %w", ErrRescueDeleteSuperseded)
 	}
-	if err := rbRemove(path); err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("no rescue configuration exists")
-		}
+	existed, err := fsatomic.RemoveDurable(path)
+	if err != nil {
 		return fmt.Errorf("delete rescue config: %w", err)
 	}
-	if err := rbSyncDir(filepath.Dir(path)); err != nil {
-		return fmt.Errorf("sync dir after delete rescue config: %w", err)
+	if !existed {
+		return fmt.Errorf("no rescue configuration exists")
 	}
 	if myGen > s.rescueAppliedGen {
 		s.rescueAppliedGen = myGen

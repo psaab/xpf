@@ -17,6 +17,11 @@ The project's single source of truth for replace-a-file-on-disk writes
   not durable until the containing directory is fsynced — do the renames, then
   call `SyncDir` once. The `TestNoUnsyncedRename` canary accepts a bare
   `os.Rename` in a function that also reaches `SyncDir`.
+- `RemoveDurable(path)` — single-file durable unlink (`DurableNamespace`,
+  #17283): unlinks `path`, treats `os.ErrNotExist` as `existed=false`, and
+  **always** calls `SyncDir` on the parent directory (even when the file is
+  already absent, #5835) so a retry after an unlink-succeeded / dir-fsync-failed
+  call still reaches durability before reporting absence.
 
 - `MkdirAllDurable(dir, perm)` — `os.MkdirAll` plus an fsync of every
   newly-created level and of the deepest pre-existing ancestor. Required
@@ -36,7 +41,7 @@ decides the writer:
 | DurableState | `WriteFileDurable` | active config, rollback slot 1, rescue config, `master.key`, DHCPv6 DUID, `frr.conf`, `/etc/hostname`, sudoers + `authorized_keys`, TLS cert + key, lifeline record, provisioned-users marker |
 | AtomicGeneratedConfig | `WriteFileAtomic` | swanctl conf, Kea configs, networkd `.link`/`.network`, rollback slots 2..N, sshd/rsyslog/chrony drop-ins, `ssh_known_hosts`, `/etc/timezone`, `/etc/resolv.conf` |
 | BestEffortKernelKnob | `WriteKernelKnob` / `KernelKnobs` (direct write inside `pkg/fsatomic` only) | procfs/sysfs knobs (rename impossible there); the `/etc/resolv.conf` bind-mount in-place fallback (EXDEV/EBUSY) |
-| DurableNamespace | renames followed by ONE `SyncDir` | audit-journal segment rotation, local-log and flow-trace rotation, CLI monitor trace rotation |
+| DurableNamespace | `RemoveDurable` (single-file unlink) or batched renames/unlinks followed by ONE `SyncDir` | single-file durable sidecar removals (`confirm.json`, `rescue.conf`, reset handoff, teardown/closeout/unshared/staging markers); audit-journal segment rotation, local-log and flow-trace rotation, CLI monitor trace rotation |
 
 The AtomicGeneratedConfig class exists precisely so hot apply paths never
 pay an fsync; fsync costs land only on operator-paced commit paths.
@@ -132,6 +137,12 @@ error is NOT `*PostRenameSyncError`, and the OLD content stays in place.
 an arm whose rename never landed is still refused (journal left at ARMING),
 while the post-rename hook proves a landed ARMED write proceeds. Same
 constraints: test-only, process-global, not safe under `t.Parallel`.
+
+`SetRemoveFileForTesting(fn)` and `SetAfterRemoveSyncDirForTesting(fn)`
+(#17283) export the unlink and post-unlink directory-fsync seams of
+`RemoveDurable` for cross-package durability tests in `pkg/configstore` (e.g.,
+driving `unlink ok -> SyncDir fails -> absent retry still reaches SyncDir`).
+Same constraints: test-only, process-global, not safe under `t.Parallel`.
 
 ## Canary (`canary_test.go`)
 

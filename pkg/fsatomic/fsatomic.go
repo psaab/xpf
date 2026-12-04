@@ -64,6 +64,7 @@
 package fsatomic
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -154,6 +155,7 @@ func WithResolveSymlinks() Option {
 var (
 	createTemp = os.CreateTemp
 	renameFile = os.Rename
+	removeFile = os.Remove
 	statFile   = os.Stat
 	openDir    = os.Open
 	writeTemp  = func(f *os.File, b []byte) (int, error) { return f.Write(b) }
@@ -169,6 +171,13 @@ var (
 	// PostRenameSyncError path — without also failing the pre-rename temp
 	// fsync. Defaults to SyncDir; production code must never mutate it.
 	afterRenameSyncDir = SyncDir
+
+	// afterRemoveSyncDir is the POST-unlink directory-fsync seam for
+	// RemoveDurable (#17283). Separate from syncFile so cross-package tests
+	// can fail or spy on RemoveDurable's parent-directory fsync without
+	// affecting unrelated WriteFileDurable calls. Defaults to SyncDir;
+	// production code must never mutate it.
+	afterRemoveSyncDir = SyncDir
 )
 
 // WriteFileAtomic replaces path with data via create-temp-in-same-dir,
@@ -203,6 +212,32 @@ func SyncDir(dir string) error {
 		return fmt.Errorf("fsync dir %s: %w", dir, err)
 	}
 	return nil
+}
+
+// RemoveDurable unlinks path and fsyncs its parent directory so the removal
+// survives power loss (DurableNamespace, #17283).
+//
+// An absent file (os.ErrNotExist) is NOT an error and STILL fsyncs the parent
+// directory (#5835): a caller cannot distinguish "never existed" from "a prior
+// call unlinked the file and then its directory fsync failed", so an
+// absent-file retry must still reach SyncDir before the removal can be treated
+// as durable.
+//
+// existed reports whether the unlink removed a directory entry (false when the
+// unlink returned os.ErrNotExist). A parent-directory fsync failure is returned
+// even when existed is false.
+func RemoveDurable(path string) (existed bool, err error) {
+	if err := removeFile(path); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("remove %s: %w", path, err)
+		}
+	} else {
+		existed = true
+	}
+	if err := afterRemoveSyncDir(filepath.Dir(path)); err != nil {
+		return existed, fmt.Errorf("sync dir after remove %s: %w", path, err)
+	}
+	return existed, nil
 }
 
 // MkdirAllDurable is os.MkdirAll plus an fsync of every directory whose

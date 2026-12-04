@@ -40,19 +40,18 @@ var (
 // restored at test end via restoreRollbackSeams' t.Cleanup.
 func installConfirmDeleteSeams(t *testing.T, failUnlink, failDirSync *atomic.Bool) {
 	t.Helper()
-	restoreRollbackSeams(t)
-	rbRemove = func(path string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(path string) error {
 		if failUnlink != nil && failUnlink.Load() && filepath.Base(path) == "confirm.json" {
 			return errInjectedConfirmUnlink
 		}
 		return os.Remove(path)
-	}
-	rbSyncDir = func(dir string) error {
+	}))
+	t.Cleanup(fsatomic.SetAfterRemoveSyncDirForTesting(func(dir string) error {
 		if failDirSync != nil && failDirSync.Load() {
 			return errInjectedConfirmDirSync
 		}
 		return fsatomic.SyncDir(dir)
-	}
+	}))
 }
 
 // stagePendingConfirmed stages a distinct interface+zone and arms a 1-minute

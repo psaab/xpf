@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // FirstCommitHostAuthCloseout records the first-commit timeout rollback whose
@@ -60,15 +62,12 @@ func (db *DB) ReadFirstCommitHostAuthCloseout() (*FirstCommitHostAuthCloseout, e
 }
 
 // DeleteFirstCommitHostAuthCloseout durably discharges the retirement
-// obligation. An absent record still reaches the directory sync so a retry
-// after an unlink-before-fsync failure cannot report false completion.
+// obligation. Routes through fsatomic.RemoveDurable (#17283) so an absent
+// record still reaches the directory sync (#5835) and a retry after an
+// unlink-before-fsync failure cannot report false completion.
 func (db *DB) DeleteFirstCommitHostAuthCloseout() error {
-	path := db.firstCommitHostAuthCloseoutPath()
-	if err := rbRemove(path); err != nil && !os.IsNotExist(err) {
+	if _, err := fsatomic.RemoveDurable(db.firstCommitHostAuthCloseoutPath()); err != nil {
 		return fmt.Errorf("delete first-commit host-auth closeout: %w", err)
-	}
-	if err := rbSyncDir(filepath.Dir(path)); err != nil {
-		return fmt.Errorf("sync dir after deleting first-commit host-auth closeout: %w", err)
 	}
 	return nil
 }

@@ -472,27 +472,13 @@ func (db *DB) ReadConfirm() (*confirmRecord, error) {
 // matching dir fsync here a *successful* unlink is not durable, so a crash in
 // the window before the dirent flushes can replay the stale confirm.json on
 // reboot — and recoverPendingConfirmLocked would then revert an
-// already-confirmed config (re-diverging a confirmed HA standby). The unlink
-// and dir fsync route through the package durability seams (rbRemove/rbSyncDir,
-// #3441) so a downgrade that drops the dir sync fails a test RED.
+// already-confirmed config (re-diverging a confirmed HA standby). Routes
+// through fsatomic.RemoveDurable (#17283), which unconditionally fsyncs the
+// parent directory even when confirm.json is already absent (#5835) so an
+// absent-file retry after a post-unlink sync failure still reaches durability.
 func (db *DB) DeleteConfirm() error {
-	if err := rbRemove(db.confirmPath()); err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("delete confirm state: %w", err)
-		}
-		// Already absent. This is EITHER "never existed" OR "a prior call
-		// unlinked it but its dir fsync failed" — the removal is then not yet
-		// durable and a crash could replay the stale dirent (#5835). The DB
-		// layer cannot tell the two apart across calls, so it does NOT short-
-		// circuit here: it falls through to the dir fsync below so an absent-
-		// file RETRY still reaches the #4864 durability sync. The caller's
-		// confirmRemoveDegraded flag carries the cross-call "sync owed" state;
-		// this method keeps returning an error until a dir fsync succeeds, so a
-		// post-unlink sync failure can never be laundered into a false success
-		// by a subsequent absent-file retry.
-	}
-	if err := rbSyncDir(filepath.Dir(db.confirmPath())); err != nil {
-		return fmt.Errorf("sync dir after delete confirm state: %w", err)
+	if _, err := fsatomic.RemoveDurable(db.confirmPath()); err != nil {
+		return fmt.Errorf("delete confirm state: %w", err)
 	}
 	return nil
 }

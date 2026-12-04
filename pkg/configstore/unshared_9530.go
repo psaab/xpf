@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // #9530: during a control-link partition both nodes self-elect RG0 primary and
@@ -122,13 +123,11 @@ func (db *DB) ReadUnshared() (*unsharedRecord, error) {
 }
 
 // DeleteUnshared removes the mark and syncs the directory, so a crash cannot
-// replay a mark that was already cleared.
+// replay a mark that was already cleared. Routes through fsatomic.RemoveDurable
+// (#17283) so an absent retry still fsyncs the parent directory (#5835).
 func (db *DB) DeleteUnshared() error {
-	if err := rbRemove(db.unsharedPath()); err != nil && !os.IsNotExist(err) {
+	if _, err := fsatomic.RemoveDurable(db.unsharedPath()); err != nil {
 		return fmt.Errorf("delete unshared-commit mark: %w", err)
-	}
-	if err := rbSyncDir(filepath.Dir(db.unsharedPath())); err != nil {
-		return fmt.Errorf("sync dir after delete unshared-commit mark: %w", err)
 	}
 	return nil
 }

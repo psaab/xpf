@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // Scenario A: a save already past rescueWriteBarrier must not recreate
@@ -202,12 +204,11 @@ func TestDeleteRescueConfigDoesNotUnlinkLaterSave_16783(t *testing.T) {
 	var removeOnce, releaseOnce sync.Once
 	releaseRemoveFn := func() { releaseOnce.Do(func() { close(releaseRemove) }) }
 	defer releaseRemoveFn()
-	origRemove := rbRemove
-	rbRemove = func(path string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(path string) error {
 		removeOnce.Do(func() { close(removeEntered) })
 		<-releaseRemove
-		return origRemove(path)
-	}
+		return os.Remove(path)
+	}))
 
 	deleteDone := make(chan error, 1)
 	go func() { deleteDone <- s.DeleteRescueConfig() }()
@@ -357,14 +358,12 @@ func TestFailedNewerRescueDeleteDoesNotSupersedeOlderDelete_18358(t *testing.T) 
 	rescuePath := s.rescuePath()
 
 	failUnlink := true
-	origRemove := rbRemove
-	rbRemove = func(path string) error {
+	t.Cleanup(fsatomic.SetRemoveFileForTesting(func(path string) error {
 		if failUnlink && path == rescuePath {
 			return errInjectedRescueUnlink
 		}
-		return origRemove(path)
-	}
-	t.Cleanup(func() { rbRemove = origRemove })
+		return os.Remove(path)
+	}))
 
 	appliedBefore := rescueAppliedGenForTest(s)
 	olderClaimed := make(chan struct{})

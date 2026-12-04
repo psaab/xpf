@@ -34,6 +34,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // maxFirstCommitTeardownMarkerSize bounds the boot-path marker read: the
@@ -118,13 +120,8 @@ func (s *Store) discardSupersededFirstCommitTeardownLocked(activeHash string) {
 	}
 	if s.db != nil && s.firstCommitTeardownMarkerDurable {
 		path := firstCommitTeardownMarkerPath(s.db.dir)
-		if err := rbRemove(path); err == nil || os.IsNotExist(err) {
-			if syncErr := rbSyncDir(filepath.Dir(path)); syncErr != nil {
-				slog.Warn("could not durably remove superseded FIRST-rollback debt marker",
-					"path", path, "err", syncErr, "issue", "#12155")
-			}
-		} else {
-			slog.Warn("could not remove superseded FIRST-rollback debt marker",
+		if _, err := fsatomic.RemoveDurable(path); err != nil {
+			slog.Warn("could not durably remove superseded FIRST-rollback debt marker",
 				"path", path, "err", err, "issue", "#12155")
 		}
 	}
@@ -215,13 +212,8 @@ func (s *Store) ClearFirstCommitTeardown() error {
 	}
 	if s.db != nil {
 		path := firstCommitTeardownMarkerPath(s.db.dir)
-		if err := rbRemove(path); err != nil {
-			if !os.IsNotExist(err) {
-				return fmt.Errorf("remove FIRST-rollback teardown debt: %w", err)
-			}
-		}
-		if err := rbSyncDir(filepath.Dir(path)); err != nil {
-			return fmt.Errorf("sync dir after remove FIRST-rollback teardown debt: %w", err)
+		if _, err := fsatomic.RemoveDurable(path); err != nil {
+			return fmt.Errorf("remove FIRST-rollback teardown debt: %w", err)
 		}
 		if !s.firstCommitTeardownMarkerDurable {
 			// The marker write failed earlier, so recovery intentionally kept
