@@ -297,7 +297,6 @@ func (lw *LocalLogWriter) ShouldSendEvent(severity int, categoryBit uint8) bool 
 	return lw.Categories == 0 || lw.Categories&categoryBit != 0
 }
 
-// Close closes the log file.
 // SendFromEventReader is the #9025 entry point for the EventStream reader
 // goroutine. It hands the formatted line to a bounded queue and returns
 // immediately; the disk write happens on a dedicated goroutine.
@@ -375,6 +374,7 @@ func (lw *LocalLogWriter) SyncForTest() {
 	}
 }
 
+// Close closes the log file.
 func (lw *LocalLogWriter) Close() error {
 	// #9025: drain BEFORE taking mu — the writer goroutine calls Send, which
 	// takes mu, so stopping under the lock would deadlock; and dropping the

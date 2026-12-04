@@ -92,6 +92,13 @@ func bumpFIBGenerationMap(zm fibGenerationMap) (uint32, error) {
 	return gen, nil
 }
 
+// StartFIBSync is a no-op for eBPF — bpf_fib_lookup handles FIB queries in-kernel.
+func (m *Manager) StartFIBSync(_ context.Context) {}
+
+func (m *Manager) NotifyLinkCycle() {} // no-op: eBPF programs survive link cycles
+
+func (m *Manager) SyncFabricState() {} // no-op: fabric peer MAC is resolved by pkg/dataplane/userspace
+
 // BumpFIBGeneration increments the global FIB generation counter, causing
 // all cached FIB entries in sessions to miss on the next packet. BPF programs
 // compare session.fib_gen against fib_gen_map[0] and re-run bpf_fib_lookup
@@ -102,13 +109,6 @@ func bumpFIBGenerationMap(zm fibGenerationMap) (uint32, error) {
 // entries — BPF programs holding pointers from bpf_map_lookup_elem would write
 // to the OLD (about-to-be-freed) entry, losing counter/last_seen updates and
 // causing sessions to expire prematurely.
-// StartFIBSync is a no-op for eBPF — bpf_fib_lookup handles FIB queries in-kernel.
-func (m *Manager) StartFIBSync(_ context.Context) {}
-
-func (m *Manager) NotifyLinkCycle() {} // no-op: eBPF programs survive link cycles
-
-func (m *Manager) SyncFabricState() {} // no-op: fabric peer MAC is resolved by pkg/dataplane/userspace
-
 func (m *Manager) BumpFIBGeneration() (uint32, error) {
 	zm, present, st := m.lookupMapLocked("fib_gen_map")
 	if st == registryFresh {

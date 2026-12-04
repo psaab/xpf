@@ -1109,18 +1109,6 @@ func (m *Manager) recordSessionMirrorFailureLocked(err error) {
 	}
 }
 
-// recordSessionMirrorSuccessLocked clears the sticky session-mirror failure
-// state after a genuinely successful mirror IPC to the helper (#5247). The
-// flag means "the helper session control socket last failed"; it is set on any
-// mirror failure and gates HA takeover-readiness (takeoverReadyLocked), but was
-// previously cleared ONLY on a helper process restart (see stopLocked). A
-// single transient control-socket failure during bulk session sync therefore
-// latched the standby "not takeover-ready" until the helper respawned. Since
-// the flag tracks socket health — not "every session is mirrored" — one proven
-// mirror is sufficient to declare the socket healthy again, so a later success
-// self-heals the state without a restart. No-op when the helper is not running:
-// syncSession{V4,V6}Locked returns nil without sending in that case, so there
-// was no real mirror to prove health (and stopLocked already cleared the flag).
 // noteSyncedMirrorFailureLocked classifies a FAILED session import for local
 // and cluster install paths. It is shared by the v4/v6 entry points rather than
 // duplicated: the two address families would otherwise carry two copies of one
@@ -1199,6 +1187,18 @@ func (m *Manager) noteSyncedMirrorFailureLocked(err error) {
 	slog.Debug("userspace: session mirror failed", "err", err)
 }
 
+// recordSessionMirrorSuccessLocked clears the sticky session-mirror failure
+// state after a genuinely successful mirror IPC to the helper (#5247). The
+// flag means "the helper session control socket last failed"; it is set on any
+// mirror failure and gates HA takeover-readiness (takeoverReadyLocked), but was
+// previously cleared ONLY on a helper process restart (see stopLocked). A
+// single transient control-socket failure during bulk session sync therefore
+// latched the standby "not takeover-ready" until the helper respawned. Since
+// the flag tracks socket health — not "every session is mirrored" — one proven
+// mirror is sufficient to declare the socket healthy again, so a later success
+// self-heals the state without a restart. No-op when the helper is not running:
+// syncSession{V4,V6}Locked returns nil without sending in that case, so there
+// was no real mirror to prove health (and stopLocked already cleared the flag).
 func (m *Manager) recordSessionMirrorSuccessLocked() {
 	if m.proc == nil {
 		return

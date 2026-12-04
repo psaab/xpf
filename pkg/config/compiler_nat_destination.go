@@ -391,6 +391,28 @@ func compileNATDestination(node *Node, sec *SecurityConfig) error {
 	return nil
 }
 
+// appendDNATPortRange expands an inclusive `low to high` destination-port range
+// into individual ports, BOUNDED to the valid 1..65535 port space (#3449). The
+// per-port `for p := low; p <= high` loops below used operator-supplied
+// endpoints with no upper bound, so a huge/garbage range (e.g.
+// `destination-port 1 to 4000000000`) allocated billions of ints at COMPILE
+// time — a control-plane OOM that triggered BEFORE the strict commit gate could
+// reject the out-of-range endpoint. When either endpoint is outside 1..65535
+// the range is NOT expanded; both endpoints are appended verbatim so
+// validateNATMatchDestinationPortStrict (#3446) still sees and rejects the
+// out-of-range value (fail-closed at commit). A valid in-range range expands to
+// at most 65535 ints, which the snapshot builder coalesces back into one
+// compact wire range (no per-port table entry blow-up).
+func appendDNATPortRange(ports []int, low, high int) []int {
+	if low < 1 || low > 65535 || high < 1 || high > 65535 {
+		return append(ports, low, high)
+	}
+	for p := low; p <= high; p++ {
+		ports = append(ports, p)
+	}
+	return ports
+}
+
 // parseDNATPortList extracts destination ports from a destination-port node.
 // Handles single port, multiple ports as children, and port ranges ("20000 to 30000").
 // AST shapes handled:
@@ -423,28 +445,6 @@ func compileNATDestination(node *Node, sec *SecurityConfig) error {
 // can reject them at commit; the two endpoints still flow through `ports` so the
 // lenient load / peer-sync path installs exactly what it did before (no
 // regression), warning instead of rejecting.
-// appendDNATPortRange expands an inclusive `low to high` destination-port range
-// into individual ports, BOUNDED to the valid 1..65535 port space (#3449). The
-// per-port `for p := low; p <= high` loops below used operator-supplied
-// endpoints with no upper bound, so a huge/garbage range (e.g.
-// `destination-port 1 to 4000000000`) allocated billions of ints at COMPILE
-// time — a control-plane OOM that triggered BEFORE the strict commit gate could
-// reject the out-of-range endpoint. When either endpoint is outside 1..65535
-// the range is NOT expanded; both endpoints are appended verbatim so
-// validateNATMatchDestinationPortStrict (#3446) still sees and rejects the
-// out-of-range value (fail-closed at commit). A valid in-range range expands to
-// at most 65535 ints, which the snapshot builder coalesces back into one
-// compact wire range (no per-port table entry blow-up).
-func appendDNATPortRange(ports []int, low, high int) []int {
-	if low < 1 || low > 65535 || high < 1 || high > 65535 {
-		return append(ports, low, high)
-	}
-	for p := low; p <= high; p++ {
-		ports = append(ports, p)
-	}
-	return ports
-}
-
 func parseDNATPortList(m *Node) (ports []int, invalid []string, reversed []string) {
 	// addReversed records a `<low> to <high>` range whose high < low. The two
 	// endpoints are still appended to ports (preserving the pre-#4422 split

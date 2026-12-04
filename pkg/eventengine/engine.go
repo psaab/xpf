@@ -1481,12 +1481,6 @@ func (e *Engine) runAction(a plannedAction) {
 	}
 }
 
-// applyOnce is the transactional batch (#2139): enter configure (the candidate
-// IS the rollback), apply every planned op, validate the WHOLE candidate with
-// CommitCheck, then commit. ANY failure discards the candidate (ExitConfigure)
-// — never a half-applied config. Returns ErrConfigLocked (and, wrapped by
-// errBatch, ErrCommitCheckBusy — #16070) for bounded retry, and
-// ErrClusterReadOnly for HA deferral until the publication gate reopens.
 // commitContext returns the engine-lifetime context threaded into the
 // remediation commit (#2868). An Engine built via New always has lifeCtx set;
 // the nil guard covers a zero-value Engine (defensive — no test constructs one)
@@ -1533,6 +1527,12 @@ func (e *Engine) validatePlantClass(a plannedAction) error {
 	return nil
 }
 
+// applyOnce is the transactional batch (#2139): enter configure (the candidate
+// IS the rollback), apply every planned op, validate the WHOLE candidate with
+// CommitCheck, then commit. ANY failure discards the candidate (ExitConfigure)
+// — never a half-applied config. Returns ErrConfigLocked (and, wrapped by
+// errBatch, ErrCommitCheckBusy — #16070) for bounded retry, and
+// ErrClusterReadOnly for HA deferral until the publication gate reopens.
 func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 	// #4423 L7: a matcher-only Engine (New(nil, nil)) has no store. A policy
 	// that both matches AND triggers would otherwise nil-panic on EnterConfigure

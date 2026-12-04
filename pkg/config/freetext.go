@@ -464,13 +464,6 @@ func validateNodesControlChars(nodes []*Node, prefix string) error {
 	return validateNodesControlCharsAt(nodes, splitNodePathPrefix(prefix))
 }
 
-// validateNodesControlCharsAt is the recursion, carrying the path as a SLICE.
-//
-// The slice is what makes shape-independent secrecy possible: secretIndices
-// resolves a keyword to the positions of its value tokens, so it needs the
-// components. Re-splitting the joined form per level would also split a string
-// built from SANITIZED components, and a sanitized token can contain the space
-// being split on — silently shifting every index after it.
 func initialDisplayBase(base []string) []string {
 	if len(base) == 0 {
 		return nil
@@ -482,6 +475,13 @@ func initialDisplayBase(base []string) []string {
 	return out
 }
 
+// validateNodesControlCharsAt is the recursion, carrying the path as a SLICE.
+//
+// The slice is what makes shape-independent secrecy possible: secretIndices
+// resolves a keyword to the positions of its value tokens, so it needs the
+// components. Re-splitting the joined form per level would also split a string
+// built from SANITIZED components, and a sanitized token can contain the space
+// being split on — silently shifting every index after it.
 func validateNodesControlCharsAt(nodes []*Node, base []string) error {
 	return validateNodesControlCharsWithSites(nodes, base, initialDisplayBase(base), nil)
 }

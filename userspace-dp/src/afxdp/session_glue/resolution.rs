@@ -567,23 +567,6 @@ pub(in crate::afxdp) fn connected_owner_rg_for_target_in_table(
     0
 }
 
-/// #15958b round-3: re-home-or-retain decision for a stored
-/// FabricRedirect companion, applied per packet (hit) and per HA
-/// transition (refresh/demote), AFTER the HAInactive composition.
-///
-/// Order (item 1): if the destination address's RG is locally
-/// forwarding-active NOW, the candidate wins — the companion
-/// re-homes to local forwarding and the retained marker must not
-/// defeat failback. This check runs before retention, per packet.
-///
-/// Otherwise (item 2): the redirect is re-resolved against the
-/// CURRENT fabric list, so a replaced peer (new parent/MAC) is the
-/// target — never the stored stale parent binding. If no redirect
-/// is resolvable (peer identity unresolved/down), return a
-/// FabricRedirect marker with zeroed egress/tx: the dispatcher
-/// finds no sendable fabric binding and counts
-/// `fabric_redirect_unsendable_drops` (fail closed) instead of
-/// transmitting to a stale parent or laundering to WAN egress.
 /// #15958b round-4: the egress ifindex of the connected interface
 /// serving `target` (the destination's own LAN interface), by
 /// longest connected prefix across the FIB connected rows and the
@@ -923,21 +906,29 @@ pub(in crate::afxdp) fn direct_arrival_rederivation(
     )
 }
 
-/// RI-scoped re-home-or-retain verdict for a stored `FabricRedirect`.
+/// RI-scoped re-home-or-retain verdict for a stored `FabricRedirect`
+/// companion (#15958b round-3), applied per packet (hit) and per HA
+/// transition (refresh/demote), AFTER the HAInactive composition.
 ///
-/// #19171 Stage B: peer-owned connected rows stay in the transit FIB, so a
-/// locally active destination owner (`DestinationOwner::Active(_)`) always
-/// resolves its own connected interface directly (no transient withheld-FIB
-/// lag) and a gateway-routed destination (`DestinationOwner::Unknown`, #16524)
-/// adopts its local routed candidate. Both return `candidate` directly without
-/// extra connected-prefix scans.
+/// Order (item 1 — #19171 Stage B): peer-owned connected rows stay in the
+/// transit FIB, so if the destination address's RG is locally
+/// forwarding-active NOW (`DestinationOwner::Active(_)`) or gateway-routed
+/// (`DestinationOwner::Unknown`, #16524), `candidate` wins — the companion
+/// re-homes to local forwarding directly (no transient withheld-FIB lag, no
+/// extra connected-prefix scans) and the retained marker must not defeat
+/// failback. This check runs before retention, per packet.
 ///
-/// For `DestinationOwner::Inactive(_)`, this function remains as compact
-/// defense-in-depth (#15958b/#18659): if a non-fabric local `ForwardCandidate`
-/// or `MissingNeighbor` without a covering more-specific route ever reaches
-/// here for a peer-owned connected destination whose zone is known, retain the
-/// redirect resolved against the current fabric peer list (or fail closed with
-/// zeroed egress if no peer is resolvable).
+/// Otherwise (item 2 — `DestinationOwner::Inactive(_)`, compact
+/// defense-in-depth #15958b/#18659): if a non-fabric local `ForwardCandidate`
+/// or `MissingNeighbor` without a covering more-specific route reaches here
+/// for a peer-owned connected destination whose zone is known, the redirect
+/// is re-resolved against the CURRENT fabric peer list, so a replaced peer
+/// (new parent/MAC) is the target — never the stored stale parent binding. If
+/// no redirect is resolvable (peer identity unresolved/down), return a
+/// `FabricRedirect` marker with zeroed egress/tx: the dispatcher finds no
+/// sendable fabric binding and counts `fabric_redirect_unsendable_drops`
+/// (fail closed) instead of transmitting to a stale parent or laundering to
+/// WAN egress.
 pub(in crate::afxdp) fn rehome_or_retain_fabric_redirect(
     forwarding: &ForwardingState,
     stored: ForwardingResolution,

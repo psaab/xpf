@@ -303,6 +303,14 @@ func (m *Manager) SetRethMap(rethMap map[string]string) {
 	m.rethMap = rethMap
 }
 
+func copyProbePinFailures(failed map[string]error) map[string]error {
+	cp := make(map[string]error, len(failed))
+	for k, v := range failed {
+		cp[k] = v
+	}
+	return cp
+}
+
 // SetPinInstallResults supplies the per-test probe-pin install
 // failures from the most recent routing.Manager.ApplyProbePins (keys
 // "probe/test", values the install error; nil/empty = all pins
@@ -312,14 +320,6 @@ func (m *Manager) SetRethMap(rethMap map[string]string) {
 // AFTER Apply (the HoldPinsForReprogram union covers the interim); the HA
 // burst apply publishes after old loops stop but before new loops start.
 // A hash-gated pin retry publishes immediately (#1895).
-func copyProbePinFailures(failed map[string]error) map[string]error {
-	cp := make(map[string]error, len(failed))
-	for k, v := range failed {
-		cp[k] = v
-	}
-	return cp
-}
-
 func (m *Manager) SetPinInstallResults(failed map[string]error) {
 	cp := copyProbePinFailures(failed)
 	m.mu.Lock()

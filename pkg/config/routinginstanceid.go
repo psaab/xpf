@@ -169,21 +169,6 @@ func collectRoutingInstancesFromView(view *ConfigTree, names map[string]struct{}
 	}
 }
 
-// validateRoutingInstanceTableIDCollisionAST checks the UNION of routing-instance
-// names across three views of the candidate config for StableRoutingInstanceTableID
-// collisions (#3855), mirroring validateZoneIDCollisionAST (#3075) and
-// validateTunnelEndpointIDCollisionAST (#1873). For ordinary names, a collision
-// in any view pair is rejected as before. An invalid VRF name is a table claimant
-// only when it is forwarding-effective in a view where the other name also exists;
-// this avoids treating node-divergent, never-coexisting instances as colliding.
-//
-// Strict (commit / commit-check) returns an error so an operator can never
-// commit a config whose two routing-instance names fold to the same kernel
-// table and share route state.
-// Lenient (load / peer-sync of an already-active config) returns a warning so an
-// upgraded node still boots (#1960 no-brick); compileRoutingInstances then
-// QUARANTINES the later-sorting colliding instance (see QuarantinedRoutingInstanceNames)
-// so the two never actually share a kernel table.
 func routingInstanceTableIDNamesCollideInView(nameA, nameB string, invalidA, invalidB bool, views []map[string]routingInstanceASTTypeFlags) bool {
 	if !invalidA && !invalidB {
 		// Preserve the union collision gate for ordinary names, including pairs
@@ -204,6 +189,21 @@ func routingInstanceTableIDNamesCollideInView(nameA, nameB string, invalidA, inv
 	return false
 }
 
+// validateRoutingInstanceTableIDCollisionAST checks the UNION of routing-instance
+// names across three views of the candidate config for StableRoutingInstanceTableID
+// collisions (#3855), mirroring validateZoneIDCollisionAST (#3075) and
+// validateTunnelEndpointIDCollisionAST (#1873). For ordinary names, a collision
+// in any view pair is rejected as before. An invalid VRF name is a table claimant
+// only when it is forwarding-effective in a view where the other name also exists;
+// this avoids treating node-divergent, never-coexisting instances as colliding.
+//
+// Strict (commit / commit-check) returns an error so an operator can never
+// commit a config whose two routing-instance names fold to the same kernel
+// table and share route state.
+// Lenient (load / peer-sync of an already-active config) returns a warning so an
+// upgraded node still boots (#1960 no-brick); compileRoutingInstances then
+// QUARANTINES the later-sorting colliding instance (see QuarantinedRoutingInstanceNames)
+// so the two never actually share a kernel table.
 func validateRoutingInstanceTableIDCollisionAST(tree *ConfigTree, compiledNode *int, lenient bool) ([]string, error) {
 	names := routingInstanceNameUnionAST(tree, compiledNode)
 	var instanceTypeViews []map[string]routingInstanceASTTypeFlags

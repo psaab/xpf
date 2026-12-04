@@ -737,10 +737,6 @@ func (m *Manager) syncDeleteV4Locked(key dataplane.SessionKey, val dataplane.Ses
 	return nil
 }
 
-// syncDeleteV4LockedMarked is syncDeleteV4Locked with the #9714 peer mark set on
-// both helper requests (the key and its reverse companion). It reports whether the
-// helper REFUSED the marked delete of the key; a refused key keeps its reverse
-// companion, so that request is not sent.
 func (m *Manager) syncDeleteV4LockedMarkedErr(key dataplane.SessionKey, val dataplane.SessionValue, haveVal, peer, forwardOnly bool) (bool, error) {
 	if m.proc == nil {
 		return false, errSessionHelperUnreachable
@@ -762,6 +758,10 @@ func (m *Manager) syncDeleteV4LockedMarkedErr(key dataplane.SessionKey, val data
 	return false, nil
 }
 
+// syncDeleteV4LockedMarked is syncDeleteV4Locked with the #9714 peer mark set on
+// both helper requests (the key and its reverse companion). It reports whether the
+// helper REFUSED the marked delete of the key; a refused key keeps its reverse
+// companion, so that request is not sent.
 func (m *Manager) syncDeleteV4LockedMarked(key dataplane.SessionKey, val dataplane.SessionValue, haveVal, peer, forwardOnly bool) bool {
 	refused, _ := m.syncDeleteV4LockedMarkedErr(key, val, haveVal, peer, forwardOnly)
 	return refused
@@ -800,7 +800,6 @@ func (m *Manager) syncDeleteV6Locked(key dataplane.SessionKeyV6, val dataplane.S
 	return nil
 }
 
-// syncDeleteV6LockedMarked is the IPv6 analogue of syncDeleteV4LockedMarked (#9714).
 func (m *Manager) syncDeleteV6LockedMarkedErr(key dataplane.SessionKeyV6, val dataplane.SessionValueV6, haveVal, peer, forwardOnly bool) (bool, error) {
 	if m.proc == nil {
 		return false, errSessionHelperUnreachable
@@ -822,6 +821,7 @@ func (m *Manager) syncDeleteV6LockedMarkedErr(key dataplane.SessionKeyV6, val da
 	return false, nil
 }
 
+// syncDeleteV6LockedMarked is the IPv6 analogue of syncDeleteV4LockedMarked (#9714).
 func (m *Manager) syncDeleteV6LockedMarked(key dataplane.SessionKeyV6, val dataplane.SessionValueV6, haveVal, peer, forwardOnly bool) bool {
 	refused, _ := m.syncDeleteV6LockedMarkedErr(key, val, haveVal, peer, forwardOnly)
 	return refused

@@ -421,17 +421,6 @@ func (d *Daemon) finalizePromotedApplyLocked(p promotedApply) promotedApplyOutco
 	}
 }
 
-// dischargeAndStampSyncLocked is the peer-sync driver's deferred
-// half: it discharges the #12073 debt and stamps the captured digest,
-// in that order, and returns the discharge error for the caller to
-// join into its return. It runs inside the caller's deferred block
-// (before applySem.Release) so the stamp keys the digest captured
-// for THIS sync (#6296) and no competing promotion can inherit it.
-//
-// retErr is the caller's return error BEFORE the discharge error is
-// joined; the stamp gates on the JOINED outcome (apply + discharge),
-// matching stampActiveAppliedIfConvergedUnderSem's localErr gate on
-// the commit driver.
 // dischargePromotedLocked is the ONE call site of
 // dischargePolicyInvalidationDebtLocked in the finalize pipeline:
 // the #12073 discharge runs iff publication landed. fatal is the
@@ -447,6 +436,17 @@ func (d *Daemon) dischargePromotedLocked(p promotedApply, newCfg *config.Config,
 	return d.dischargePolicyInvalidationDebtLocked(p.oldActive, newCfg)
 }
 
+// dischargeAndStampSyncLocked is the peer-sync driver's deferred
+// half: it discharges the #12073 debt and stamps the captured digest,
+// in that order, and returns the discharge error for the caller to
+// join into its return. It runs inside the caller's deferred block
+// (before applySem.Release) so the stamp keys the digest captured
+// for THIS sync (#6296) and no competing promotion can inherit it.
+//
+// retErr is the caller's return error BEFORE the discharge error is
+// joined; the stamp gates on the JOINED outcome (apply + discharge),
+// matching stampActiveAppliedIfConvergedUnderSem's localErr gate on
+// the commit driver.
 func (d *Daemon) dischargeAndStampSyncLocked(oldActive, newCfg *config.Config, appliedDigest string, retErr error) error {
 	clearErr := d.dischargePromotedLocked(promotedApply{oldActive: oldActive, kind: promotedApplySync}, newCfg, false)
 	// #1956 V-1 passive-node device-map admission gate (OQ-15.1 option

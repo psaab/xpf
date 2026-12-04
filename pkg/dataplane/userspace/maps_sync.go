@@ -765,12 +765,6 @@ func (m *Manager) retryDebtWarnDueLocked(now time.Time) bool {
 	return m.snapshotRetryDebtLocked() && now.Sub(m.lastRetryDebtWarn) >= retryDebtWarnInterval
 }
 
-// applyHelperStatusLocked reconciles one helper status report into the shim's
-// userspace_ctrl and userspace_bindings maps and the manager's derived state.
-// It runs under m.mu on the ~1/s status-poll path (and on the UpdateRGActive
-// path), so it must not block or allocate beyond what the steps below already
-// do. #6429 split the per-domain steps into helper_status_apply.go; the order
-// of the steps, and what each early return skips, is unchanged.
 // helperStatusMapsLocked resolves the two shim maps applyHelperStatusLocked
 // operates on, through a map-free seam (#6994).
 //
@@ -808,6 +802,12 @@ func (m *Manager) helperStatusMapsLocked() (ctrlMapUpdater, ctrlMapUpdater) {
 	return ctrlMap, bindingsMap
 }
 
+// applyHelperStatusLocked reconciles one helper status report into the shim's
+// userspace_ctrl and userspace_bindings maps and the manager's derived state.
+// It runs under m.mu on the ~1/s status-poll path (and on the UpdateRGActive
+// path), so it must not block or allocate beyond what the steps below already
+// do. #6429 split the per-domain steps into helper_status_apply.go; the order
+// of the steps, and what each early return skips, is unchanged.
 func (m *Manager) applyHelperStatusLocked(status *ProcessStatus) error {
 	ctrlMap, bindingsMap := m.helperStatusMapsLocked()
 	if ctrlMap == nil {

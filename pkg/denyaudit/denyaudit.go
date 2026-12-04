@@ -139,12 +139,6 @@ var (
 	}()
 )
 
-// Note records one denial on surface s attributed to key, and reports whether a
-// log line should be emitted now and how many were suppressed since the last
-// emission for that bucket.
-//
-// The counter is incremented on EVERY call, including suppressed ones -- that
-// is what keeps the aggregate true while the log stays bounded.
 // bucketIndexForTest exposes the bucket choice so a test can distinguish "this
 // key reached a FREE bucket" from "it collided", which is the difference
 // between the guarantee the design makes and the one it does not.
@@ -158,6 +152,12 @@ func bucketIndex(s Surface, key string) uint32 {
 	return h.Sum32() % buckets
 }
 
+// Note records one denial on surface s attributed to key, and reports whether a
+// log line should be emitted now and how many were suppressed since the last
+// emission for that bucket.
+//
+// The counter is incremented on EVERY call, including suppressed ones -- that
+// is what keeps the aggregate true while the log stays bounded.
 func Note(s Surface, key string) (emit bool, suppressed uint64) {
 	if c, ok := totals[s]; ok {
 		c.Add(1)

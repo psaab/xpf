@@ -1015,6 +1015,19 @@ func (s *SessionSync) sendInstallHeartbeat(conn net.Conn) {
 	}
 }
 
+func (s *SessionSync) localProcessIdentity() peerProcessIdentity {
+	s.localIdentityOnce.Do(func() {
+		s.localIdentity = peerProcessIdentity{boot: localBootIncarnation()}
+		if s.LocalBootEpochFn != nil {
+			s.localIdentity.epoch = s.LocalBootEpochFn()
+		}
+		if s.LocalProcessTokenFn != nil {
+			s.localIdentity.token = s.LocalProcessTokenFn()
+		}
+	})
+	return s.localIdentity
+}
+
 // sendCapabilities advertises this node's config-snapshot protocol version to
 // the peer (#6650). Called once per installed connection.
 //
@@ -1039,19 +1052,6 @@ func (s *SessionSync) sendInstallHeartbeat(conn net.Conn) {
 // clock sync this is advisory metadata, and dropping a live fabric because an
 // advisory frame did not fit would trade a narrowing risk for a sync outage.
 // The receiver's 0-means-incapable default already fails closed.
-func (s *SessionSync) localProcessIdentity() peerProcessIdentity {
-	s.localIdentityOnce.Do(func() {
-		s.localIdentity = peerProcessIdentity{boot: localBootIncarnation()}
-		if s.LocalBootEpochFn != nil {
-			s.localIdentity.epoch = s.LocalBootEpochFn()
-		}
-		if s.LocalProcessTokenFn != nil {
-			s.localIdentity.token = s.LocalProcessTokenFn()
-		}
-	})
-	return s.localIdentity
-}
-
 func (s *SessionSync) sendCapabilities(conn net.Conn) {
 	v := s.localSnapshotProtocol.Load()
 	var buf [5 + bootIncarnationLen + 8 + 8 + 1]byte

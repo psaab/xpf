@@ -45,6 +45,27 @@ var clusterInterfaceAddrsByName = func(cfg *config.Config, ifname string) ([]net
 	return interfaceAddrsByName(kernelName)
 }
 
+func resolveInterfaceAddr(cfg *config.Config, ifname, fallback string) string {
+	addr, _ := resolveInterfaceAddrDegraded(cfg, ifname, fallback)
+	return addr
+}
+
+// resolveInterfaceAddrDegraded is resolveInterfaceAddr for callers that must
+// distinguish "the interface's current address" from "no usable address yet,
+// so the loopback fallback was used" (#14582). degraded=true means fallback
+// was returned because the kernel lookup failed or found no usable address;
+// the desired bind has NOT landed on the configured interface. A leg that
+// resolves degraded must not be recorded as converged on the configured
+// interface and must not report Listening there: the socket (if any) is on
+// loopback while the operator asked for a routable interface address.
+func resolveInterfaceAddrDegraded(cfg *config.Config, ifname, fallback string) (addr string, degraded bool) {
+	addrs, degraded := resolveInterfaceAddrsDegraded(cfg, ifname, fallback)
+	if len(addrs) == 0 {
+		return fallback, true
+	}
+	return addrs[0], degraded
+}
+
 // resolveInterfaceAddrs returns one bind host per address family present on
 // the interface identified by the AUTHORED Junos ref (e.g. "ge-0/0/0.0"): the
 // first usable IPv4 address and the first usable IPv6 address, IPv4 first.
@@ -71,27 +92,6 @@ var clusterInterfaceAddrsByName = func(cfg *config.Config, ifname string) ([]net
 // ("[fe80::…]:443") fails EINVAL because the kernel cannot pick an interface,
 // while the zoned form binds. An address that already carries a zone keeps
 // that zone.
-func resolveInterfaceAddr(cfg *config.Config, ifname, fallback string) string {
-	addr, _ := resolveInterfaceAddrDegraded(cfg, ifname, fallback)
-	return addr
-}
-
-// resolveInterfaceAddrDegraded is resolveInterfaceAddr for callers that must
-// distinguish "the interface's current address" from "no usable address yet,
-// so the loopback fallback was used" (#14582). degraded=true means fallback
-// was returned because the kernel lookup failed or found no usable address;
-// the desired bind has NOT landed on the configured interface. A leg that
-// resolves degraded must not be recorded as converged on the configured
-// interface and must not report Listening there: the socket (if any) is on
-// loopback while the operator asked for a routable interface address.
-func resolveInterfaceAddrDegraded(cfg *config.Config, ifname, fallback string) (addr string, degraded bool) {
-	addrs, degraded := resolveInterfaceAddrsDegraded(cfg, ifname, fallback)
-	if len(addrs) == 0 {
-		return fallback, true
-	}
-	return addrs[0], degraded
-}
-
 func resolveInterfaceAddrs(cfg *config.Config, ifname, fallback string) []string {
 	addrs, _ := resolveInterfaceAddrsDegraded(cfg, ifname, fallback)
 	return addrs

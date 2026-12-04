@@ -1259,15 +1259,8 @@ func (d *Daemon) applySSHConfig(cfg *config.Config) (retErr error) {
 	return nil
 }
 
-// buildSSHDConfig renders the xpf-managed sshd drop-in body for a configured
-// SSH service. A missing SSH stanza produces no daemon drop-in: the image's
-// factory drop-in owns the unconditional attempt limits (#10825) and the
-// unconditional forwarding denial (#14581). Configured
-// stanzas repeat those limits before user-selected settings: root-login →
-// PermitRootLogin, key-exchange → KexAlgorithms (H5, #2008). sshd validates
-// algorithm spellings at reload. filterSSHAlgorithms drops any token that is
-// not a safe OpenSSH algorithm name (config.ValidateSSHAlgorithm), the
-// render-side belt for #4902.
+// filterSSHAlgorithms drops any token that is not a safe OpenSSH algorithm
+// name (config.ValidateSSHAlgorithm), the render-side belt for #4902.
 func filterSSHAlgorithms(in []string) []string {
 	out, _ := filterSSHAlgorithmsErr(in)
 	return out
@@ -1297,6 +1290,13 @@ func filterSSHAlgorithmsErr(in []string) ([]string, error) {
 	return out, nil
 }
 
+// buildSSHDConfig renders the xpf-managed sshd drop-in body for a configured
+// SSH service. A missing SSH stanza produces no daemon drop-in: the image's
+// factory drop-in owns the unconditional attempt limits (#10825) and the
+// unconditional forwarding denial (#14581). Configured
+// stanzas repeat those limits before user-selected settings: root-login →
+// PermitRootLogin, key-exchange → KexAlgorithms (H5, #2008). sshd validates
+// algorithm spellings at reload.
 func buildSSHDConfig(ssh *config.SSHServiceConfig) string {
 	content, _ := buildSSHDConfigErr(ssh)
 	return content

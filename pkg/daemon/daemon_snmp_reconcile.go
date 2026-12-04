@@ -846,21 +846,6 @@ func (d *Daemon) reconcileSNMP(cfg *config.Config) bool {
 	return true
 }
 
-// startSNMPLocked creates the SNMP agent for cfg and starts its UDP/161
-// listener (and the link-state trap monitor when trap groups are configured)
-// on a fresh lifetime context derived from d.daemonCtx. The caller MUST hold
-// snmpReconMu and MUST have verified snmpEnabled(cfg). Shared by the boot start
-// block and reconcileSNMP so both go through one implementation (#3967).
-//
-// It waits (bounded by snmpBindTimeout) for the listener goroutine to confirm
-// it actually bound the socket before returning, and returns a non-nil error if
-// the bind FAILED (or timed out). On that error path it has already rolled the
-// half-started agent back via teardownSNMPLocked — no goroutine or socket is
-// left behind and d.snmpAgent is nil again — so the caller must NOT publish the
-// running-config hash and a later identical apply can retry a clean start. This
-// closes #5110: the pre-fix serve closure discarded Agent.Start's bind error,
-// so a transient UDP/161 failure left SNMP absent while the desired hash still
-// recorded "applied", no-oping every subsequent identical commit.
 func snmpVRFDeviceForConfig(cfg *config.Config) string {
 	if len(managementVRFIfaceSet(cfg)) == 0 {
 		return ""
@@ -902,6 +887,21 @@ func (d *Daemon) snmpVRFNeedsIndexReconcile() bool {
 		(d.snmpVRFIndex == 0 || d.snmpVRFIndex != liveIndex)
 }
 
+// startSNMPLocked creates the SNMP agent for cfg and starts its UDP/161
+// listener (and the link-state trap monitor when trap groups are configured)
+// on a fresh lifetime context derived from d.daemonCtx. The caller MUST hold
+// snmpReconMu and MUST have verified snmpEnabled(cfg). Shared by the boot start
+// block and reconcileSNMP so both go through one implementation (#3967).
+//
+// It waits (bounded by snmpBindTimeout) for the listener goroutine to confirm
+// it actually bound the socket before returning, and returns a non-nil error if
+// the bind FAILED (or timed out). On that error path it has already rolled the
+// half-started agent back via teardownSNMPLocked — no goroutine or socket is
+// left behind and d.snmpAgent is nil again — so the caller must NOT publish the
+// running-config hash and a later identical apply can retry a clean start. This
+// closes #5110: the pre-fix serve closure discarded Agent.Start's bind error,
+// so a transient UDP/161 failure left SNMP absent while the desired hash still
+// recorded "applied", no-oping every subsequent identical commit.
 func (d *Daemon) startSNMPLocked(cfg *config.Config) error {
 	// A management VRF is created only when management interfaces are
 	// configured. Keep SNMP on the main routing context otherwise. When the

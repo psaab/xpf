@@ -86,13 +86,6 @@ func (d *Daemon) forEachRGState(fn func(rgID int, s *rgStateMachine)) {
 	}
 }
 
-// syncRGKernelUpgradeHold mirrors the cluster kernel-upgrade hold onto
-// every rgStateMachine and the VRRP manager (#14404). Callers: daemon
-// bringup (after holdSecondaryIfKernelCandidateArmed, before instances are
-// driven), reconcileKernelUpgradeHold release/self-heal paths, and every
-// reconcileRGState pass (so a hold armed after an RG state was created
-// still lands, and a cleared hold restores desired from retained inputs).
-// Nil-safe for minimal daemon constructions.
 // syncRGSyncHold mirrors vrrp.Manager.InSyncHold onto every
 // rgStateMachine (#15258, A89-02), the #14404 syncRGKernelUpgradeHold
 // pattern applied to the #14406 sync-hold. Without it the
@@ -146,6 +139,13 @@ func mergeSyncHoldTransition(tr, mirror rgTransition) rgTransition {
 	return tr
 }
 
+// syncRGKernelUpgradeHold mirrors the cluster kernel-upgrade hold onto
+// every rgStateMachine and the VRRP manager (#14404). Callers: daemon
+// bringup (after holdSecondaryIfKernelCandidateArmed, before instances are
+// driven), reconcileKernelUpgradeHold release/self-heal paths, and every
+// reconcileRGState pass (so a hold armed after an RG state was created
+// still lands, and a cleared hold restores desired from retained inputs).
+// Nil-safe for minimal daemon constructions.
 func (d *Daemon) syncRGKernelUpgradeHold() {
 	held := d.cluster != nil && d.cluster.KernelUpgradeHeld()
 	if d.vrrpMgr != nil {
@@ -3348,12 +3348,6 @@ func ipsecSANextFP(push, sendConfirmed bool, fp, lastFP string) string {
 	return lastFP
 }
 
-// advertiseIPsecSAOnce runs one IPsec SA advertise pass on the primary and
-// returns the fingerprint to carry into the next pass. force=true (a peer
-// (re)connect nudge) re-advertises the current set regardless of change. It is
-// a no-op (returns lastFP unchanged) on a non-primary node, when the feature is
-// disabled, when the active-SA read fails, or when the send does not reach an
-// active conn.
 // ipsecSAAdvertiseEligible reports whether this node should be advertising its
 // active IPsec SA set to the peer at all.
 //
@@ -3376,6 +3370,12 @@ func (d *Daemon) ipsecSAAdvertiseEligible() bool {
 	return d.cluster.IsLocalPrimaryAny()
 }
 
+// advertiseIPsecSAOnce runs one IPsec SA advertise pass on the primary and
+// returns the fingerprint to carry into the next pass. force=true (a peer
+// (re)connect nudge) re-advertises the current set regardless of change. It is
+// a no-op (returns lastFP unchanged) on a non-primary node, when the feature is
+// disabled, when the active-SA read fails, or when the send does not reach an
+// active conn.
 func (d *Daemon) advertiseIPsecSAOnce(lastFP string, force bool) string {
 	// The set advertised is this node's WHOLE active set. Attribution to a
 	// specific RG happens at INITIATE time (ownsIPsecConn, #9139), because what
@@ -4125,15 +4125,6 @@ func (d *Daemon) terminateDemotedRGIPsecSAs(rg int, epoch uint64) {
 	}
 }
 
-// ipsecInitiate is the swanctl call, behind a test seam.
-//
-// #9139 added it because BOTH halves of that fix are wiring — an advertise gate
-// and a per-RG re-initiate CALL SITE — and neither was drivable: d.ipsec is a
-// concrete *ipsec.Manager whose InitiateConnection shells out. Measured, the
-// three mutations that matter (revert the gate, delete the per-RG leg, drop the
-// scoping) all SURVIVED a suite that tested only the filter function. A seam
-// that makes the call site observable is the difference between guarding the
-// fix and guarding a helper the fix happens to call.
 // ipsecActiveNames is the swanctl active-SA read, behind a test seam.
 //
 // #9139: it is the FIRST thing advertiseIPsecSAOnce touches after the gate, so
@@ -4160,6 +4151,15 @@ func (d *Daemon) ipsecActiveNames() ([]string, error) {
 	return names, err
 }
 
+// ipsecInitiate is the swanctl call, behind a test seam.
+//
+// #9139 added it because BOTH halves of that fix are wiring — an advertise gate
+// and a per-RG re-initiate CALL SITE — and neither was drivable: d.ipsec is a
+// concrete *ipsec.Manager whose InitiateConnection shells out. Measured, the
+// three mutations that matter (revert the gate, delete the per-RG leg, drop the
+// scoping) all SURVIVED a suite that tested only the filter function. A seam
+// that makes the call site observable is the difference between guarding the
+// fix and guarding a helper the fix happens to call.
 func (d *Daemon) ipsecInitiate(name string) error {
 	if fn := d.ipsecInitiateFn; fn != nil {
 		return fn(name)

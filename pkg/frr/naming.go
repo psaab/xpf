@@ -286,11 +286,6 @@ func routeFilterACLNameCollision(po *config.PolicyOptionsConfig) error {
 	return inlinePrefixListNameCollision(po)
 }
 
-// inlinePrefixListNameCollision refuses operator prefix-lists intruding on
-// the reserved inline namespace. Generated-vs-generated identity
-// collisions need no gate: names embed a 64-bit digest over the full
-// structured identity, so distinct identities collide with probability
-// 2^-64 (Opus review, PR #12321).
 // frrNameAliasCollision fails the apply CLOSED when two distinct operator
 // names in the same FRR object class render to the SAME final FRR name,
 // or an operator name is spelled identically to another name's frrName
@@ -347,6 +342,11 @@ func sortedKeys16867[V any](m map[string]V) []string {
 	return names
 }
 
+// inlinePrefixListNameCollision refuses operator prefix-lists intruding on
+// the reserved inline namespace. Generated-vs-generated identity
+// collisions need no gate: names embed a 64-bit digest over the full
+// structured identity, so distinct identities collide with probability
+// 2^-64 (Opus review, PR #12321).
 func inlinePrefixListNameCollision(po *config.PolicyOptionsConfig) error {
 	names := make([]string, 0, len(po.PrefixLists))
 	for name := range po.PrefixLists {

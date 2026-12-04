@@ -113,11 +113,6 @@ func HasDHCPBoundGateway(cfg *config.Config) bool {
 	return false
 }
 
-// interfaceRefIsDHCP reports whether the interface reference (e.g.
-// "ge-0/0/0" or "ge-0/0/0.0") names a unit configured for DHCPv4 or
-// DHCPv6. A bare reference (no unit) matches if ANY of the interface's
-// units is DHCP-managed. Mirrors resolveConfiguredInterfaceAddress's
-// base/unit parsing so the two derivations cannot drift.
 func interfaceRefUnit(cfg *config.Config, ifaceRef string) (*config.InterfaceConfig, int, bool) {
 	if cfg == nil {
 		return nil, 0, false
@@ -137,6 +132,11 @@ func interfaceRefUnit(cfg *config.Config, ifaceRef string) (*config.InterfaceCon
 	return ifc, unitNum, true
 }
 
+// interfaceRefIsDHCP reports whether the interface reference (e.g.
+// "ge-0/0/0" or "ge-0/0/0.0") names a unit configured for DHCPv4 or
+// DHCPv6. A bare reference (no unit) matches if ANY of the interface's
+// units is DHCP-managed. Mirrors resolveConfiguredInterfaceAddress's
+// base/unit parsing so the two derivations cannot drift.
 func interfaceRefIsDHCP(cfg *config.Config, ifaceRef string) bool {
 	// RETH gateway references resolve to a physical member on bondless
 	// clusters; check both the logical RETH unit and its active member.

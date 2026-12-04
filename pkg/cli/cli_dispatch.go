@@ -259,12 +259,6 @@ func parseLastCount(arg string) int {
 	return cliterm.ParseLastCount(arg)
 }
 
-// dispatchWithPager runs a "show" command and pages its output. The command
-// writes to a pipe that a concurrent pager goroutine consumes incrementally, so
-// a huge table (a full BGP route table, millions of flow sessions) is streamed
-// to the terminal a screenful at a time rather than being buffered whole in
-// memory first (#4709). At most one screen of lines (plus one lookahead line
-// and the OS pipe buffer) is ever held at once, regardless of total output.
 // stdoutIsTerminal reports whether the process-global os.Stdout is a real
 // terminal (#4886 B). It probes with TCGETS, NOT os.ModeCharDevice — /dev/null
 // is a CharDevice too (CLAUDE.md TTY-detection rule). A pipe (the `| match`
@@ -275,6 +269,12 @@ func stdoutIsTerminal() bool {
 	return err == nil
 }
 
+// dispatchWithPager runs a "show" command and pages its output. The command
+// writes to a pipe that a concurrent pager goroutine consumes incrementally, so
+// a huge table (a full BGP route table, millions of flow sessions) is streamed
+// to the terminal a screenful at a time rather than being buffered whole in
+// memory first (#4709). At most one screen of lines (plus one lookahead line
+// and the OS pipe buffer) is ever held at once, regardless of total output.
 func (c *CLI) dispatchWithPager(line string) error {
 	// #4886 B: only page when stdout is a real terminal. A non-TTY stdout means
 	// output is redirected — most importantly into the `| match/except/…` filter

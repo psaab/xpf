@@ -130,6 +130,24 @@ func (m *Manager) lookupMapLocked(name string) (h *ebpf.Map, present bool, st re
 	return h, present, classifyRegistry(&m.loaded, len(m.maps))
 }
 
+// registryObsoleteLocked reports whether the registry is currently serving a
+// generation that Teardown has superseded (#6741 AC1). The caller must hold
+// m.mu.
+//
+// SCOPE — this is the whole safety argument for refusing. `registryObsoleteFrom`
+// is set by `Teardown` and explicitly NOT by `Close`: Close keeps its pinned
+// handles live for hitless restart, and the #2114 A3 proceed-on-retained rule
+// is argued for exactly that case. So a Close-then-reuse sequence never sees
+// this predicate true and proceeds precisely as before. What is refused is only
+// the Teardown window, where `Cleanup` has already unpinned the objects and the
+// retained handles are ORPHANS of a generation nothing forwards through.
+//
+// The rule is not weakened; a generation Teardown already superseded is
+// declined.
+func (m *Manager) registryObsoleteLocked() bool {
+	return m.registryObsoleteFrom != 0 && m.registryGeneration <= m.registryObsoleteFrom
+}
+
 // obsoleteRegistryLocked records that a lookup just served a handle from a
 // SUPERSEDED registry generation (#6741). The caller must hold m.mu.
 //
@@ -168,24 +186,6 @@ func (m *Manager) lookupMapLocked(name string) (h *ebpf.Map, present bool, st re
 //
 // A zero counter means "no lookup was refused", never "no obsolete mutation
 // occurred".
-// registryObsoleteLocked reports whether the registry is currently serving a
-// generation that Teardown has superseded (#6741 AC1). The caller must hold
-// m.mu.
-//
-// SCOPE — this is the whole safety argument for refusing. `registryObsoleteFrom`
-// is set by `Teardown` and explicitly NOT by `Close`: Close keeps its pinned
-// handles live for hitless restart, and the #2114 A3 proceed-on-retained rule
-// is argued for exactly that case. So a Close-then-reuse sequence never sees
-// this predicate true and proceeds precisely as before. What is refused is only
-// the Teardown window, where `Cleanup` has already unpinned the objects and the
-// retained handles are ORPHANS of a generation nothing forwards through.
-//
-// The rule is not weakened; a generation Teardown already superseded is
-// declined.
-func (m *Manager) registryObsoleteLocked() bool {
-	return m.registryObsoleteFrom != 0 && m.registryGeneration <= m.registryObsoleteFrom
-}
-
 func (m *Manager) obsoleteRegistryLocked(kind, name string) {
 	if !m.registryObsoleteLocked() {
 		return

@@ -2241,41 +2241,6 @@ func validatePrefixListReservedRIPGateStrict(cfg *Config) error {
 	return nil
 }
 
-// validatePolicyASPathRegexStrict hard-rejects a `policy-options as-path
-// <name>` whose Junos regular expression cannot be translated to FRR —
-// an EMPTY regex, a malformed one, or one outside the Junos AS-path
-// grammar (#6686, #15007) — or whose tokens were authored inside an
-// UNQUOTED `[ ... ]` list, which the lexer strips as list sugar so the
-// compiled pattern differs from the written one (#9881).
-//
-// xpf renders one `bgp as-path access-list <name> permit <regex>` line per
-// definition (pkg/frr/policy_render.go), carrying the TRANSLATED pattern
-// (TranslateJunosASPathRegex): Junos matches whole AS numbers under an
-// implicit ^...$ anchor, FRR matches an unanchored character regex, so a
-// verbatim render loads fine yet matches the wrong paths (#15007). An
-// untranslatable pattern must never reach that line: the renderer omits
-// it, and this gate rejects it at commit so the operator learns why
-// instead of silently losing the filter. An absent regex would also be
-// an incomplete FRR command, and any malformed rendered line is a
-// CMD_WARNING_CONFIG_FAILED that fails the ENTIRE frr-reload.
-//
-// An unquoted leading bracket was reachable silently: `set
-// policy-options as-path AP1 [0-9]+` lexes `[`/`]` as list sugar and joins
-// the surviving tokens to `0-9 +`. The signal is bracket PROVENANCE
-// (ASPathDef.RegexUnquotedBracket), checked first, never the regex text:
-// the mangled form can be byte-identical to authored text, and faithful
-// reconstruction is impossible post-lex, so this rejects with a
-// quote-the-regex diagnostic instead of guessing.
-//
-// On the tolerant load / peer-sync paths the call site downgrades this to
-// a warning (opts.lenientPolicyASPathRegex) so an already-persisted or
-// peer-synced config still boots (#1960 fail-closed-on-load class);
-// pkg/frr's translation belt then keeps the unrenderable definition
-// out of frr.conf on that path, so the reload survives. Commit /
-// commit-check stay strict. Runs on the fully-compiled *Config so the
-// as-path map is populated regardless of authoring order. Mirrors
-// validatePolicyCommunityReferencesStrict.
-//
 // validatePolicyCommunityRegexStrict hard-rejects a `policy-options community`
 // member that xpf cannot render into a loadable frr.conf line — the sibling of
 // validatePolicyASPathRegexStrict that #6686 never got (#8449).
@@ -2483,6 +2448,40 @@ func sanitizeFRRIdent16867(s string) string {
 	return b.String()
 }
 
+// validatePolicyASPathRegexStrict hard-rejects a `policy-options as-path
+// <name>` whose Junos regular expression cannot be translated to FRR —
+// an EMPTY regex, a malformed one, or one outside the Junos AS-path
+// grammar (#6686, #15007) — or whose tokens were authored inside an
+// UNQUOTED `[ ... ]` list, which the lexer strips as list sugar so the
+// compiled pattern differs from the written one (#9881).
+//
+// xpf renders one `bgp as-path access-list <name> permit <regex>` line per
+// definition (pkg/frr/policy_render.go), carrying the TRANSLATED pattern
+// (TranslateJunosASPathRegex): Junos matches whole AS numbers under an
+// implicit ^...$ anchor, FRR matches an unanchored character regex, so a
+// verbatim render loads fine yet matches the wrong paths (#15007). An
+// untranslatable pattern must never reach that line: the renderer omits
+// it, and this gate rejects it at commit so the operator learns why
+// instead of silently losing the filter. An absent regex would also be
+// an incomplete FRR command, and any malformed rendered line is a
+// CMD_WARNING_CONFIG_FAILED that fails the ENTIRE frr-reload.
+//
+// An unquoted leading bracket was reachable silently: `set
+// policy-options as-path AP1 [0-9]+` lexes `[`/`]` as list sugar and joins
+// the surviving tokens to `0-9 +`. The signal is bracket PROVENANCE
+// (ASPathDef.RegexUnquotedBracket), checked first, never the regex text:
+// the mangled form can be byte-identical to authored text, and faithful
+// reconstruction is impossible post-lex, so this rejects with a
+// quote-the-regex diagnostic instead of guessing.
+//
+// On the tolerant load / peer-sync paths the call site downgrades this to
+// a warning (opts.lenientPolicyASPathRegex) so an already-persisted or
+// peer-synced config still boots (#1960 fail-closed-on-load class);
+// pkg/frr's translation belt then keeps the unrenderable definition
+// out of frr.conf on that path, so the reload survives. Commit /
+// commit-check stay strict. Runs on the fully-compiled *Config so the
+// as-path map is populated regardless of authoring order. Mirrors
+// validatePolicyCommunityReferencesStrict.
 func validatePolicyASPathRegexStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil

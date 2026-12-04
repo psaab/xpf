@@ -187,6 +187,9 @@ func clampPreferredRemaining(pref, remaining int) int {
 // costs the client a renewal). It is also int32-safe for downstream consumers.
 const maxSyncLeaseLifetime = 5 * 365 * 24 * 60 * 60 // 5 years, in seconds
 
+// IsDeclined reports whether the lease is a Kea declined (state=1) row.
+func (l SyncLease) IsDeclined() bool { return l.State == keaStateDeclined }
+
 // SanitizeSyncLeaseForFamily enforces the semantic contract a SyncLease must
 // meet before it is trusted (#10893): the row's family matches the outer
 // message family, the address parses as a servable unicast address of that
@@ -200,9 +203,6 @@ const maxSyncLeaseLifetime = 5 * 365 * 24 * 60 * 60 // 5 years, in seconds
 // socket seed, and the memfile pre-seed — so the decode/seed boundary cannot
 // drift. Lifetimes clamp rather than drop: an expired row (Remaining<=0) still
 // reaches the #4871 guards, which own the drop-vs-revive disposition.
-// IsDeclined reports whether the lease is a Kea declined (state=1) row.
-func (l SyncLease) IsDeclined() bool { return l.State == keaStateDeclined }
-
 func SanitizeSyncLeaseForFamily(family int, l SyncLease) (SyncLease, bool) {
 	if l.Family != family {
 		return l, false

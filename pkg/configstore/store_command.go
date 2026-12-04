@@ -781,6 +781,17 @@ func replayFlatLines15999(working *config.ConfigTree, lines []string) (int, erro
 	return replayFlatLinesMode15999(working, lines, true)
 }
 
+// flatVerb15999 classifies a line's verb via the same tokenizer the replay
+// uses (strings.Fields — tabs and any whitespace split, #15999 fold), never
+// literal "delete " prefixes.
+func flatVerb15999(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
 // replayFlatLinesMode15999 is replayFlatLines15999 with scrub control:
 // scrub=true wraps line errors via scrubLoadLineError (flat operator
 // input — raw lines can carry secrets, #14718). scrub=false returns the
@@ -796,17 +807,6 @@ func replayFlatLines15999(working *config.ConfigTree, lines []string) (int, erro
 // author wrote in that path is synthesized. Restoring parent behavior
 // byte-identically (merge: %w) is the deliberate disposition; the flat
 // path keeps scrubbing because its lines are raw operator input.
-// flatVerb15999 classifies a line's verb via the same tokenizer the replay
-// uses (strings.Fields — tabs and any whitespace split, #15999 fold), never
-// literal "delete " prefixes.
-func flatVerb15999(line string) string {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return ""
-	}
-	return fields[0]
-}
-
 func replayFlatLinesMode15999(working *config.ConfigTree, lines []string, scrub bool) (int, error) {
 	// FINAL CONTRACT v3 (#15999): no mode flags, NO intermediate
 	// result adjudication. Bounds: (a) FINAL result only — refuse

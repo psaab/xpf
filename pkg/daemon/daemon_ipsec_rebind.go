@@ -106,6 +106,20 @@ func (d *Daemon) armIPsecRebind() {
 // bulk of the 20s stop budget.
 const ipsecRebindJoinTimeout = 3 * time.Second
 
+// cancelIPsecRebindLoop non-blockingly latches ipsecRebindStopped and cancels
+// the retry loop's context ahead of Tier 2 HA teardown (#19108), while leaving
+// the bounded WaitGroup join to stopIPsecRebindLoopWithBudget in Tier 3.
+func (d *Daemon) cancelIPsecRebindLoop() {
+	d.ipsecRebindMu.Lock()
+	d.ipsecRebindStopped = true
+	cancel := d.ipsecRebindCancel
+	d.ipsecRebindCancel = nil
+	d.ipsecRebindMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // stopIPsecRebindLoop cancels the ipsecRebindRetryLoop goroutine and JOINS it at
 // shutdown, so a late 30s rebind tick can never run a swanctl reapply against a
 // torn-down subsystem (#5523 C179-093). It latches ipsecRebindStopped so a late
@@ -129,20 +143,6 @@ const ipsecRebindJoinTimeout = 3 * time.Second
 // (disarmIPsecRebindOnShutdown) and ticker branches, so holding it across the
 // join would deadlock. Mirrors the #5308 stopPinRetryLoop, plus the #6395
 // aggregator's bounded-join shape.
-// cancelIPsecRebindLoop non-blockingly latches ipsecRebindStopped and cancels
-// the retry loop's context ahead of Tier 2 HA teardown (#19108), while leaving
-// the bounded WaitGroup join to stopIPsecRebindLoopWithBudget in Tier 3.
-func (d *Daemon) cancelIPsecRebindLoop() {
-	d.ipsecRebindMu.Lock()
-	d.ipsecRebindStopped = true
-	cancel := d.ipsecRebindCancel
-	d.ipsecRebindCancel = nil
-	d.ipsecRebindMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (d *Daemon) stopIPsecRebindLoop() {
 	d.stopIPsecRebindLoopWithBudget(ipsecRebindJoinTimeout)
 }

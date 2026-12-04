@@ -1670,6 +1670,21 @@ func (es *EventStream) writeFrame(typ uint8, seq uint64, payload []byte) error {
 // Binary payload decoders
 // ---------------------------------------------------------------------------
 
+// wireAFToDataplane maps the 1-byte wire encoding (4 = IPv4, 6 = IPv6
+// — chosen by the Rust codec to match the protocol number; see
+// EventFrame::encode_session_record in
+// userspace-dp/src/event_stream/codec/session_sync.rs) to the Linux dataplane
+// Returns 0 for unknown values; callers reject 0.
+func wireAFToDataplane(wire uint8) uint8 {
+	switch wire {
+	case 4:
+		return dataplane.AFInet
+	case 6:
+		return dataplane.AFInet6
+	}
+	return 0
+}
+
 // decodeSessionEvent decodes a SessionOpen or SessionUpdate binary payload
 // into a SessionDeltaInfo.
 //
@@ -1704,22 +1719,6 @@ func (es *EventStream) writeFrame(typ uint8, seq uint64, payload []byte) error {
 // i16 encoding an ifindex above 32767 wrapped negative. This is a breaking
 // wire-format change — the Rust encoder (EventFrame::encode_session_record
 // in event_stream/codec/session_sync.rs) and this decoder must be deployed together (they always are: one binary set).
-//
-// wireAFToDataplane maps the 1-byte wire encoding (4 = IPv4, 6 = IPv6
-// — chosen by the Rust codec to match the protocol number; see
-// EventFrame::encode_session_record in
-// userspace-dp/src/event_stream/codec/session_sync.rs) to the Linux dataplane
-// Returns 0 for unknown values; callers reject 0.
-func wireAFToDataplane(wire uint8) uint8 {
-	switch wire {
-	case 4:
-		return dataplane.AFInet
-	case 6:
-		return dataplane.AFInet6
-	}
-	return 0
-}
-
 func decodeSessionEvent(payload []byte) (SessionDeltaInfo, bool) {
 	// #2467: fixed header was 30 bytes after widening the three identity fields
 	// at [10:22] from int16 to int32. #3075: now 32 bytes after widening the two

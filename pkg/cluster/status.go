@@ -1472,6 +1472,22 @@ func (m *Manager) FormatInterfaces(input InterfacesInput) string {
 	return b.String()
 }
 
+// epochRaiseDeclineNote carries the operator guidance that used to travel on
+// the REJECTION reason string for this arm (#6969 F5). The frame is no longer
+// rejected — declining the raise while admitting the frame is the fix — so the
+// reason string is gone, and the counter is the only place the diagnosis can
+// live. Rendering it bare would lose the one thing an operator needs from it:
+// this is a CLOCK fault, and reading it as a replay sends them hunting an
+// on-link attacker during an NTP problem.
+func epochRaiseDeclineNote(s HeartbeatStats) string {
+	if s.EpochRaiseDeclinedAheadOfClock == 0 {
+		return ""
+	}
+	return "  (peer boot epoch is more than bootEpochMaxSkew ahead of THIS node's " +
+		"clock — check NTP on BOTH nodes; the frames are still admitted, only the " +
+		"floor is held)"
+}
+
 // epochlessExposureNote annotates the #6169 epoch-less heartbeat counter so the
 // number is actionable without the operator having to know what it means.
 //
@@ -1495,22 +1511,6 @@ func (m *Manager) FormatInterfaces(input InterfacesInput) string {
 // the counter still at 0 — and reported "replay protection is ring-only" when
 // it was not. The exposure the note describes ends when the latch arms, so the
 // latch is what it must test.
-// epochRaiseDeclineNote carries the operator guidance that used to travel on
-// the REJECTION reason string for this arm (#6969 F5). The frame is no longer
-// rejected — declining the raise while admitting the frame is the fix — so the
-// reason string is gone, and the counter is the only place the diagnosis can
-// live. Rendering it bare would lose the one thing an operator needs from it:
-// this is a CLOCK fault, and reading it as a replay sends them hunting an
-// on-link attacker during an NTP problem.
-func epochRaiseDeclineNote(s HeartbeatStats) string {
-	if s.EpochRaiseDeclinedAheadOfClock == 0 {
-		return ""
-	}
-	return "  (peer boot epoch is more than bootEpochMaxSkew ahead of THIS node's " +
-		"clock — check NTP on BOTH nodes; the frames are still admitted, only the " +
-		"floor is held)"
-}
-
 func epochlessExposureNote(s HeartbeatStats) string {
 	if s.EpochlessAdmitted == 0 {
 		return ""

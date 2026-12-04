@@ -115,26 +115,6 @@ func findElidedNodeForPath(nodes []*Node, path []string, root *schemaNode) int {
 	return -1
 }
 
-// elidedContainerDescendant15714 reports whether the elided node idx, whose
-// Keys begin with path and encode exactly one statement, starts with a
-// schema container step that consumes fewer keys than path addresses
-// (#15714). That is the shape where path is a proper descendant inside the
-// node's own keys: path [interface ge-0/0/0.0 passive] on
-// `interface ge-0/0/0.0 passive;` at the ospf area level, where the first
-// step (interface + its name) consumes 2 keys and path still has passive
-// left. Returns the first step's key count and schema, or 0/nil when the
-// node is not such a container-headed descendant target:
-//
-//   - path is longer than the node (the node cannot contain it);
-//     equality is NOT excluded: `security-zone trust
-//     host-inbound-traffic { ... }` has Keys exactly equal to the
-//     host-inbound-traffic address plus a braced body to preserve;
-//   - the first schema step already exhausts path (path ends at the
-//     container head -- again the node's own statement);
-//   - the first step is a leaf or has nothing to hold children: there is
-//     no proven enclosing container to preserve, so the normal walk must
-//     adjudicate rather than this helper inventing one.
-//
 // elidedChainHasNamedContainer15714 reports whether walking keys from root
 // passes through a schema step that carries an instance name/value
 // (args > 0) and can hold children -- a named container inside the packed
@@ -165,6 +145,25 @@ func elidedChainHasNamedContainer15714(keys []string, root *schemaNode) bool {
 	return false
 }
 
+// elidedContainerDescendant15714 reports whether the elided node idx, whose
+// Keys begin with path and encode exactly one statement, starts with a
+// schema container step that consumes fewer keys than path addresses
+// (#15714). That is the shape where path is a proper descendant inside the
+// node's own keys: path [interface ge-0/0/0.0 passive] on
+// `interface ge-0/0/0.0 passive;` at the ospf area level, where the first
+// step (interface + its name) consumes 2 keys and path still has passive
+// left. Returns the first step's key count and schema, or 0/nil when the
+// node is not such a container-headed descendant target:
+//
+//   - path is longer than the node (the node cannot contain it);
+//     equality is NOT excluded: `security-zone trust
+//     host-inbound-traffic { ... }` has Keys exactly equal to the
+//     host-inbound-traffic address plus a braced body to preserve;
+//   - the first schema step already exhausts path (path ends at the
+//     container head -- again the node's own statement);
+//   - the first step is a leaf or has nothing to hold children: there is
+//     no proven enclosing container to preserve, so the normal walk must
+//     adjudicate rather than this helper inventing one.
 func elidedContainerDescendant15714(nodes []*Node, path []string, root *schemaNode, idx int) (int, *schemaNode) {
 	if idx < 0 || idx >= len(nodes) || root == nil || len(path) == 0 {
 		return 0, nil

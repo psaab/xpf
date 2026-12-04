@@ -315,12 +315,13 @@ func checkSNMPv3BracedKeywords14411(n *Node, userBody *Node) error {
 	return checkSNMPv3BracedKeywordsDepth14411(n, userBody, nil)
 }
 
-// chain holds the statement heads from the enclosing user node down to n
-// (nil outside a user, or when n IS the user).
 func isTwoLevelUserContainer15706(n *Node) bool {
 	return n != nil && n.Name() == "user" && len(n.Keys) < 2
 }
 
+// checkSNMPv3BracedKeywordsDepth14411 walks n's subtree; chain holds the
+// statement heads from the enclosing user node down to n (nil outside a user,
+// or when n IS the user).
 func checkSNMPv3BracedKeywordsDepth14411(n *Node, userBody *Node, chain []string) error {
 	// #15706: children of a two-level `user { <name> { ... } }` container
 	// (outside any user) are instances, not statements: each starts a

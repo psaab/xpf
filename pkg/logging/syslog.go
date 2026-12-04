@@ -754,10 +754,6 @@ func NewSyslogClientTransport(host string, port int, sourceAddr, protocol string
 	return c, nil
 }
 
-// Protocol returns the transport this client was constructed with ("udp",
-// "tcp", or "tls"). Exported so callers/tests can verify the configured
-// transport was honored — e.g. that an in-process CLI commit preserves a
-// TCP/TLS stream instead of downgrading it to plaintext UDP (#5712).
 // NewSyslogClientDeferred builds a client WITHOUT dialing, for callers on a
 // latency-sensitive path (#9326: the config-commit path).
 //
@@ -842,6 +838,10 @@ func (s *SyslogClient) Connected() bool {
 // operator warning).
 func (s *SyslogClient) RemoteAddr() string { return s.remoteAddr }
 
+// Protocol returns the transport this client was constructed with ("udp",
+// "tcp", or "tls"). Exported so callers/tests can verify the configured
+// transport was honored — e.g. that an in-process CLI commit preserves a
+// TCP/TLS stream instead of downgrading it to plaintext UDP (#5712).
 func (s *SyslogClient) Protocol() string { return s.protocol }
 
 // SourceAddr returns the source IP this client was constructed to bind its

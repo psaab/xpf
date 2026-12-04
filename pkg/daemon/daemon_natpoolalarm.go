@@ -150,13 +150,6 @@ func (d *Daemon) maybeStartNATPoolAlarm() {
 	m.Start()
 }
 
-// stopAndDiscardNATPoolAlarm stops the monitor (Stop joins its goroutine)
-// and CLEARS the pointer so a later re-arm builds a fresh monitor — the
-// natpoolalarm.Monitor is not restartable after Stop() (#2114). Safe when no
-// monitor is running (Swap returns nil). Called from bootstrap rollback
-// (enterBootstrapMode) and shutdown. The atomic Swap(nil) is the single
-// read-and-clear point, so a concurrent natPoolAlarms() reader sees either
-// the old monitor or nil, never a torn pointer.
 // cancelNATPoolAlarm non-blockingly signals the active monitor to stop ahead
 // of Tier 2 HA teardown without joining its goroutine (#19108);
 // stopAndDiscardNATPoolAlarm still swaps and joins in Tier 3.
@@ -166,6 +159,13 @@ func (d *Daemon) cancelNATPoolAlarm() {
 	}
 }
 
+// stopAndDiscardNATPoolAlarm stops the monitor (Stop joins its goroutine)
+// and CLEARS the pointer so a later re-arm builds a fresh monitor — the
+// natpoolalarm.Monitor is not restartable after Stop() (#2114). Safe when no
+// monitor is running (Swap returns nil). Called from bootstrap rollback
+// (enterBootstrapMode) and shutdown. The atomic Swap(nil) is the single
+// read-and-clear point, so a concurrent natPoolAlarms() reader sees either
+// the old monitor or nil, never a torn pointer.
 func (d *Daemon) stopAndDiscardNATPoolAlarm() {
 	if m := d.natPoolAlarm.Swap(nil); m != nil {
 		m.Stop()

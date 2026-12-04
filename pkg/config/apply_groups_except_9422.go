@@ -493,6 +493,10 @@ func pruneExcluded9862(nodes []*Node, group string, excluded map[string]bool) []
 	return out
 }
 
+// dynamicExcept16003 reports whether a RAW (pre-resolution) exclusion name
+// is dynamic.
+func dynamicExcept16003(raw string) bool { return strings.Contains(raw, "${") }
+
 // unresolvedApplyGroupsExcept16003 returns the sorted, deduplicated literal
 // `apply-groups-except` names in tree that match no defined group — the
 // #16003 typo diagnostic. It MUST run on the pre-expansion tree (the groups
@@ -517,11 +521,6 @@ func pruneExcluded9862(nodes []*Node, group string, excluded map[string]bool) []
 // reason an unresolved exclusion is a warning, never an error), even when
 // this node's own resolution is undefined. Bare `apply-groups-except;`
 // with no name carries nothing to report.
-//
-// dynamicExcept16003 reports whether a RAW (pre-resolution) exclusion name
-// is dynamic.
-func dynamicExcept16003(raw string) bool { return strings.Contains(raw, "${") }
-
 func unresolvedApplyGroupsExcept16003(tree *ConfigTree, vars map[string]string) []string {
 	if tree == nil {
 		return nil

@@ -66,19 +66,6 @@ func proxyARPHostSuffix(addr string) string {
 	return "/32"
 }
 
-// expandProxyARPPrefix expands one compiled proxy-ARP address value into the
-// single-host prefixes the installer must program.
-//
-// A value that is already a single host, that does not parse, or whose host
-// count exceeds proxyARPMaxExpandedHosts is returned unchanged as a one-element
-// slice — the first two so this function never changes what an existing valid
-// or already-diagnosed config installs, the third so the commit gate can see
-// and reject the oversized block.
-//
-// v4 excludes the network and broadcast addresses, which are not ARP targets. A
-// /31 is the RFC 3021 point-to-point exception: both addresses are usable, so
-// neither is excluded. v6 has no broadcast address and no reserved host id in
-// the general case, so every address in the block is expanded.
 // proxyARPUnmap4In6 converts a v4-mapped prefix (`::ffff:a.b.c.d/N`) to its v4
 // equivalent, converting the MASK as well as the address. Every other prefix is
 // returned unchanged, so this is a no-op for genuine v6 and for plain v4.
@@ -123,6 +110,19 @@ func proxyARPUnmap4In6(p netip.Prefix) netip.Prefix {
 	return q
 }
 
+// expandProxyARPPrefix expands one compiled proxy-ARP address value into the
+// single-host prefixes the installer must program.
+//
+// A value that is already a single host, that does not parse, or whose host
+// count exceeds proxyARPMaxExpandedHosts is returned unchanged as a one-element
+// slice — the first two so this function never changes what an existing valid
+// or already-diagnosed config installs, the third so the commit gate can see
+// and reject the oversized block.
+//
+// v4 excludes the network and broadcast addresses, which are not ARP targets. A
+// /31 is the RFC 3021 point-to-point exception: both addresses are usable, so
+// neither is excluded. v6 has no broadcast address and no reserved host id in
+// the general case, so every address in the block is expanded.
 func expandProxyARPPrefix(value string) []string {
 	p, err := netip.ParsePrefix(value)
 	if err != nil {

@@ -5,9 +5,6 @@ import (
 	"strconv"
 )
 
-// nodeVal returns the value for a property node, handling both AST shapes.
-// Hierarchical: Keys: ["prop", "value"] → returns "value"
-// Flat set:     Keys: ["prop"], Children: [Node{Keys:["value"]}] → returns "value"
 // parsePrefixLimit extracts the optional maximum from a family inet/inet6
 // node. It distinguishes an absent prefix-limit (zero = unlimited) from an
 // authored but malformed value, so parse failures can never erase a cap.

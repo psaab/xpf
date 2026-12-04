@@ -53,21 +53,6 @@ func BGPNeighborIsIBGP14585(routerAS uint32, n *BGPNeighbor) bool {
 	return effective != 0 && n.PeerAS == effective
 }
 
-// validateBGPCrossFieldStrict rejects BGP/OSPF knob combinations that FRR
-// refuses at reload time (#14585, residual of #9012 which typed only the
-// per-value numerics). Verified against real bgpd via frr-reload:
-//
-//   - `neighbor X local-as <own AS>` -> "% Cannot have local-as same as BGP AS number"
-//   - `neighbor X route-reflector-client` on an eBGP peer -> "% Invalid command. Not an internal neighbor"
-//   - `neighbor X remove-private-AS` on an iBGP peer -> "% remove-private-AS cannot be configured for IBGP peers"
-//   - `bgp dampening` with suppress <= reuse -> line silently not installed
-//   - OSPF/OSPFv3 backbone (area 0) `area-type stub|nssa` -> Junos and FRR
-//     both require the backbone to remain a normal area.
-//
-// Each bad line fails (or silently drops from) every later frr-reload, so a
-// commit-check-clean config was not FRR-loadable. Strict on commit /
-// commit-check; lenient on load / peer-sync (opts.lenientBGPCrossField14585,
-// #1960) where the render path omits each refused line.
 // VirtualLinkTransitInvalid15016 reports why a virtual link's effective
 // transit area is FRR-refused (#15016 A12-04), or "" if it is valid.
 // The backbone itself cannot be a transit area, and a stub/NSSA area
@@ -94,6 +79,21 @@ func VirtualLinkTransitInvalid15016(ospf *OSPFConfig, vl *OSPFVirtualLink) strin
 	return ""
 }
 
+// validateBGPCrossFieldStrict rejects BGP/OSPF knob combinations that FRR
+// refuses at reload time (#14585, residual of #9012 which typed only the
+// per-value numerics). Verified against real bgpd via frr-reload:
+//
+//   - `neighbor X local-as <own AS>` -> "% Cannot have local-as same as BGP AS number"
+//   - `neighbor X route-reflector-client` on an eBGP peer -> "% Invalid command. Not an internal neighbor"
+//   - `neighbor X remove-private-AS` on an iBGP peer -> "% remove-private-AS cannot be configured for IBGP peers"
+//   - `bgp dampening` with suppress <= reuse -> line silently not installed
+//   - OSPF/OSPFv3 backbone (area 0) `area-type stub|nssa` -> Junos and FRR
+//     both require the backbone to remain a normal area.
+//
+// Each bad line fails (or silently drops from) every later frr-reload, so a
+// commit-check-clean config was not FRR-loadable. Strict on commit /
+// commit-check; lenient on load / peer-sync (opts.lenientBGPCrossField14585,
+// #1960) where the render path omits each refused line.
 func validateBGPCrossFieldStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil

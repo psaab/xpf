@@ -8,24 +8,6 @@ import (
 	"strings"
 )
 
-// schemaErrorf is the single construction choke point for schema-walk
-// errors (#16066 fold 2). SchemaValidate's return value is logged
-// verbatim by tolerant ingress (configstore compileTreeLenient) and
-// copied into compiled warnings, so an error built anywhere in this
-// walker can reach journal/syslog. Before this helper, each formatter
-// redacted ad hoc — typedLeafInvalidErrorf (#8434), then
-// typedLeafErrorf (fold 1) — and the class kept recurring per-helper
-// (the #8437 fused-statement formatter quoted an extra token under
-// the untyped `password`/`tsig-secret` DDNS leaves). Now EVERY schema
-// error is constructed here: callers pass the leaf's full key path
-// (path tokens plus the node's own Keys) and the already-formatted
-// message; secret-indexed tokens are scrubbed from the formatted message,
-// and paths are rendered through redactSecretPath (including URL
-// userinfo/query/fragment redaction). Paths without classified secrets or
-// URLs and their messages pass through byte-identical. Validators that
-// return their own errors (ValidateCryptHash, #16066) must still be
-// value-free at the source; this is the walker-level net for
-// formatter-built text.
 // pathHasSecretIndex reports whether fullPath carries any
 // secret-indexed token (fold 6): the CONSTRUCTION-TIME test for
 // "this error's operands sit ON a known secret leaf". Unlike the
@@ -67,6 +49,24 @@ func redactArgsOnSecretLeaf(fullPath []string, args []interface{}) []interface{}
 	return out
 }
 
+// schemaErrorf is the single construction choke point for schema-walk
+// errors (#16066 fold 2). SchemaValidate's return value is logged
+// verbatim by tolerant ingress (configstore compileTreeLenient) and
+// copied into compiled warnings, so an error built anywhere in this
+// walker can reach journal/syslog. Before this helper, each formatter
+// redacted ad hoc — typedLeafInvalidErrorf (#8434), then
+// typedLeafErrorf (fold 1) — and the class kept recurring per-helper
+// (the #8437 fused-statement formatter quoted an extra token under
+// the untyped `password`/`tsig-secret` DDNS leaves). Now EVERY schema
+// error is constructed here: callers pass the leaf's full key path
+// (path tokens plus the node's own Keys) and the already-formatted
+// message; secret-indexed tokens are scrubbed from the formatted message,
+// and paths are rendered through redactSecretPath (including URL
+// userinfo/query/fragment redaction). Paths without classified secrets or
+// URLs and their messages pass through byte-identical. Validators that
+// return their own errors (ValidateCryptHash, #16066) must still be
+// value-free at the source; this is the walker-level net for
+// formatter-built text.
 func schemaErrorf(fullPath []string, format string, args ...interface{}) error {
 	args = redactArgsOnSecretLeaf(fullPath, args)
 	msg := fmt.Sprintf(format, args...)
@@ -193,37 +193,6 @@ func typedLeafErrorf(path []string, format string, args ...interface{}) error {
 	}
 }
 
-// typedLeafInvalidErrorf builds the "invalid value" variant which quotes
-// the offending token and the validator's own message.
-//
-// #8434: EXCEPT when the leaf carries a credential. This path echoed the value
-// of `encrypted-password` (both `system login user ... authentication` and
-// `system root-authentication`) straight back into a commit error an operator
-// sees, logs, and pastes into a bug report.
-//
-// The project had already decided this leaf is a secret — it is classified by
-// `secretIndices` (secret_classify.go) — and the redaction machinery is live: the
-// same value under `security ike policy pre-shared-key` renders `<redacted>`.
-// This was one path not consulting a registry the project maintains and other
-// paths honour, which is why keying on the single classifier rather than on a
-// list of leaves is the fix: the next typed secret leaf is covered by construction.
-//
-// `isSecretLeafTokens` rather than `IsSecretLeafKeyword` because context-gated
-// keywords are resolved by their path — `community` is a credential under `snmp`
-// and a BGP route-target name under `policy-options`, and #4097 exists to show
-// the operator WHICH community member was bad. Blanket keyword-keying broke that
-// diagnostic once already.
-//
-// The validator's own message is redacted too when it contains the token:
-// schema_validators.go's "invalid value %q (expected one of: ...)" echoes it a
-// SECOND time, so redacting only the wrapper leaves the leak intact. The
-// containment test can over-redact for a very short token; that is the safe
-// direction and it is preferred to reasoning about which validators echo.
-//
-// #16066 fold 2: the final text additionally passes through
-// schemaPathErrorf, so any secret token of the leaf (not just tok)
-// appearing anywhere in the message is scrubbed at the shared choke
-// point.
 // scrubSecretTokens replaces secret-indexed tokens of fullPath
 // occurring in msg. Fold 5 restricts it to the belt remit, same as
 // the exit scrub: values shorter than 4 chars or equal to public
@@ -501,6 +470,38 @@ func scrubSecretValuesText(values []string, text string) string {
 	b.WriteString(text[end:])
 	return b.String()
 }
+
+// typedLeafInvalidErrorf builds the "invalid value" variant which quotes
+// the offending token and the validator's own message.
+//
+// #8434: EXCEPT when the leaf carries a credential. This path echoed the value
+// of `encrypted-password` (both `system login user ... authentication` and
+// `system root-authentication`) straight back into a commit error an operator
+// sees, logs, and pastes into a bug report.
+//
+// The project had already decided this leaf is a secret — it is classified by
+// `secretIndices` (secret_classify.go) — and the redaction machinery is live: the
+// same value under `security ike policy pre-shared-key` renders `<redacted>`.
+// This was one path not consulting a registry the project maintains and other
+// paths honour, which is why keying on the single classifier rather than on a
+// list of leaves is the fix: the next typed secret leaf is covered by construction.
+//
+// `isSecretLeafTokens` rather than `IsSecretLeafKeyword` because context-gated
+// keywords are resolved by their path — `community` is a credential under `snmp`
+// and a BGP route-target name under `policy-options`, and #4097 exists to show
+// the operator WHICH community member was bad. Blanket keyword-keying broke that
+// diagnostic once already.
+//
+// The validator's own message is redacted too when it contains the token:
+// schema_validators.go's "invalid value %q (expected one of: ...)" echoes it a
+// SECOND time, so redacting only the wrapper leaves the leak intact. The
+// containment test can over-redact for a very short token; that is the safe
+// direction and it is preferred to reasoning about which validators echo.
+//
+// #16066 fold 2: the final text additionally passes through
+// schemaPathErrorf, so any secret token of the leaf (not just tok)
+// appearing anywhere in the message is scrubbed at the shared choke
+// point.
 func typedLeafInvalidErrorf(path []string, tok string, err error) error {
 	joined := strings.Join(redactSecretPath(path), " ")
 	fullPath := append(append([]string(nil), path...), tok)

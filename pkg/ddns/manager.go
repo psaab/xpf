@@ -1415,16 +1415,6 @@ func (m *Manager) WireRRClaims() []WireRRClaim {
 	return nil
 }
 
-// rebuildWireRRClaimsLocked recomputes this surface's published wire-RR claim
-// snapshot from the durable store and publishes it atomically for the peer's
-// lock-free read (#5748). Caller holds m.mu. A lease record's rdata IS its
-// Address; rdata-less rows are skipped (they can never co-own a wire RR). The
-// snapshot is an immutable slice — replaced wholesale, never mutated in place.
-// Each claim carries the authority of the record's OWN family / publish
-// endpoint (authorityForRecordLocked, #14731), never one collapsed aggregate.
-// Empty when unknown, which coOwns treats as unknown rather than as a
-// different authority.
-//
 // authorityForRecordLocked returns the #6755 authority for a lease record:
 // the authority of the policy for the record's OWN family from the last
 // resolved per-family policies (#14731). The record's stored
@@ -1442,6 +1432,15 @@ func (m *Manager) authorityForRecordLocked(r ownedRecord) string {
 	return ""
 }
 
+// rebuildWireRRClaimsLocked recomputes this surface's published wire-RR claim
+// snapshot from the durable store and publishes it atomically for the peer's
+// lock-free read (#5748). Caller holds m.mu. A lease record's rdata IS its
+// Address; rdata-less rows are skipped (they can never co-own a wire RR). The
+// snapshot is an immutable slice — replaced wholesale, never mutated in place.
+// Each claim carries the authority of the record's OWN family / publish
+// endpoint (authorityForRecordLocked, #14731), never one collapsed aggregate.
+// Empty when unknown, which coOwns treats as unknown rather than as a
+// different authority.
 func (m *Manager) rebuildWireRRClaimsLocked() {
 	claims := make([]WireRRClaim, 0, len(m.state.records))
 	for _, r := range m.state.records {

@@ -138,17 +138,6 @@ func (f highWaterFloor) advance(version string) error {
 	return nil
 }
 
-// checkForward refuses a forward cut/arm of candidate against this
-// floor. The rules, in order:
-//   - unenrolled floor: allow (nothing to be below yet);
-//   - enrolled floor + empty candidate: refuse — an enrolled channel
-//     must not accept a target whose package identity is unknown (the
-//     pre-floor replay case);
-//   - candidate below floor: refuse, naming both versions;
-//   - candidate at or above floor: allow.
-//
-// what names the channel in refusal text ("binary upgrade target",
-// "kernel candidate").
 // CheckBinaryFloorAt checks candidate against the binary-channel
 // floor persisted at floorPath — the publish-time half of the
 // anti-rollback floor for the postinst auto-cut. The publish path
@@ -163,6 +152,17 @@ func CheckBinaryFloorAt(floorPath, candidate string) error {
 	return f.checkForward("binary package", candidate, "publish")
 }
 
+// checkForward refuses a forward cut/arm of candidate against this
+// floor. The rules, in order:
+//   - unenrolled floor: allow (nothing to be below yet);
+//   - enrolled floor + empty candidate: refuse — an enrolled channel
+//     must not accept a target whose package identity is unknown (the
+//     pre-floor replay case);
+//   - candidate below floor: refuse, naming both versions;
+//   - candidate at or above floor: allow.
+//
+// what names the channel in refusal text ("binary upgrade target",
+// "kernel candidate").
 func (f highWaterFloor) checkForward(what, candidate, phase string) error {
 	if !f.Enrolled {
 		return nil

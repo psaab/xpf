@@ -38,19 +38,6 @@ func (c *Config) ResolveDHCPRenewTarget(target string) (string, error) {
 	return c.ResolveDHCPLeaseTargetFor(target, "renew")
 }
 
-// ResolveDHCPLeaseTargetFor maps an operator-supplied DHCP target (renew or
-// DUID-clear) to the lease key the DHCP manager runs its client under
-// (DHCPLeaseIfName), accepting every legitimate operator spelling: the Junos
-// config key with optional unit, its Linux form, and the already-resolved
-// lease key itself (#15756 generalizes the #15227 A43-04 renew resolution to
-// client-identifier clears). verb ("renew"/"clear") only shapes diagnostics.
-// A bare interface resolves to its sole DHCP unit; several DHCP units refuse
-// with the resumable unit list. Unknown/non-DHCP targets refuse — resolution
-// never invents a lease key. Nil/empty config passes the raw target through
-// (renew legacy) except for clear, where the caller must refuse unknown
-// names fail-closed rather than silently succeeding on a non-matching key:
-// callers that need that strictness check the config themselves (see the
-// clear handlers); this helper's nil-config passthrough is renew-only.
 // IsDHCPLeaseKeyName reports whether s is shape-valid as a lease key:
 // a plausible Linux interface name (the same predicate the DUID state
 // file uses, #4857). It carries no config knowledge — it only separates
@@ -69,6 +56,19 @@ func IsDHCPLeaseKeyName(s string) bool {
 	return true
 }
 
+// ResolveDHCPLeaseTargetFor maps an operator-supplied DHCP target (renew or
+// DUID-clear) to the lease key the DHCP manager runs its client under
+// (DHCPLeaseIfName), accepting every legitimate operator spelling: the Junos
+// config key with optional unit, its Linux form, and the already-resolved
+// lease key itself (#15756 generalizes the #15227 A43-04 renew resolution to
+// client-identifier clears). verb ("renew"/"clear") only shapes diagnostics.
+// A bare interface resolves to its sole DHCP unit; several DHCP units refuse
+// with the resumable unit list. Unknown/non-DHCP targets refuse — resolution
+// never invents a lease key. Nil/empty config passes the raw target through
+// (renew legacy) except for clear, where the caller must refuse unknown
+// names fail-closed rather than silently succeeding on a non-matching key:
+// callers that need that strictness check the config themselves (see the
+// clear handlers); this helper's nil-config passthrough is renew-only.
 func (c *Config) ResolveDHCPLeaseTargetFor(target, verb string) (string, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {

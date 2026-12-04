@@ -585,21 +585,6 @@ type collectorGroupKey struct {
 	IsV6     bool
 }
 
-// groupCollectorsByTemplateAndFamily partitions the deduplicated collector list
-// into one slice per (template, address-family) pair, returning the group keys
-// sorted deterministically. The empty Template holds collectors that referenced
-// no template (the default group).
-//
-// Determinism (#2461): the group order and the per-group collector order are
-// stable across process restarts, killing the Go-map-iteration nondeterminism
-// that let a collector silently flip between templates. IsV6 is the secondary
-// sort key so the ordering stays total.
-//
-// #6811: this used to key on template alone. Both families were merged into one
-// collector slice before grouping, so a single instance configured with
-// `family inet { flow-server A }` and `family inet6 { flow-server B }` produced
-// ONE group holding A and B, and every export to that group reached both — IPv4
-// records to the IPv6-only collector and vice versa.
 // narrowToSurvivingFamilies9172 narrows an instance's family flags to the
 // families that still have a template group AFTER the undefined-template drop
 // in both resolvers (#9172, V076).
@@ -632,6 +617,21 @@ func narrowToSurvivingFamilies9172(keys []collectorGroupKey, servesInet, servesI
 	return servesInet && inet, servesInet6 && inet6
 }
 
+// groupCollectorsByTemplateAndFamily partitions the deduplicated collector list
+// into one slice per (template, address-family) pair, returning the group keys
+// sorted deterministically. The empty Template holds collectors that referenced
+// no template (the default group).
+//
+// Determinism (#2461): the group order and the per-group collector order are
+// stable across process restarts, killing the Go-map-iteration nondeterminism
+// that let a collector silently flip between templates. IsV6 is the secondary
+// sort key so the ordering stays total.
+//
+// #6811: this used to key on template alone. Both families were merged into one
+// collector slice before grouping, so a single instance configured with
+// `family inet { flow-server A }` and `family inet6 { flow-server B }` produced
+// ONE group holding A and B, and every export to that group reached both — IPv4
+// records to the IPv6-only collector and vice versa.
 func groupCollectorsByTemplateAndFamily(collectors []CollectorConfig) ([]collectorGroupKey, map[collectorGroupKey][]CollectorConfig) {
 	groups := make(map[collectorGroupKey][]CollectorConfig)
 	for _, c := range collectors {

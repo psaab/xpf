@@ -8,36 +8,6 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// untaggedUnitAddresses returns the addresses the netlink planner
-// actually owns on a non-RETH VLAN parent device itself (#16795, #17841).
-//
-// It returns nil for anything else: a RETH member (its untagged unit's
-// addresses are VIPs owned by VRRP, and the parent carries only the
-// advert source via vlanParentVRRPSource), a disabled unit, a unit
-// already holding a standalone vrrp-group (its addresses stay VIP-foreign
-// exactly as on a non-VLAN row: the row keeps them via
-// KeepAddresses/KeepForeignStatic but renders none of them), and any
-// tagged unit (whose addresses belong to its sub-interface). Iteration
-// is by ascending unit number so the rendered order is deterministic.
-//
-// #17841: the render MUST be gated by the planner, not by raw config.
-// planPhysDesired folds an untagged unit's addresses onto the parent
-// plan only when a zone references that unit (non-quarantined,
-// non-excluded), and marks the whole netdev skipAddrs when any zoned
-// untagged unit is DHCP/DHCPv6-managed or the interface is in a
-// redundancy group / fabric. Rendering every untagged unit
-// unconditionally made partially-zoned parents flap: networkd installed
-// the unzoned unit's address as static and every later compile's
-// reconcileInterfaceAddresses deleted it as stale. The caller passes
-// the same planPhysDesired(cfg) map the reconciler consumes; when the
-// plan says skipAddrs, the parent renders only static addresses in
-// families not DHCP-managed by contributing units;
-// when the device is absent from the plan, the render falls back to the
-// #16795 unzoned shape UNLESS zone refs for untagged units exist but were
-// all quarantined (then the planner deliberately owns nothing). The
-// standalone-VRRP exclusion stays as a local guard because the planner
-// includes such a unit's real address in pd.addrs while the render
-// must keep it VIP-foreign (#15061).
 // untaggedUnitAddressesFor resolves the planner view for one device:
 // a missing plan entry means the planner owns nothing on it.
 func untaggedUnitAddressesFor(cfg *config.Config, ifName, linuxName string, ifCfg *config.InterfaceConfig, isVRRPReth bool, physPlans map[string]*physDesired, zoned map[int]bool) []string {
@@ -160,6 +130,36 @@ func splitZoneRefForParent(cfg *config.Config, ref, ifName string) (base string,
 	return s.Base, n, 0, true
 }
 
+// untaggedUnitAddresses returns the addresses the netlink planner
+// actually owns on a non-RETH VLAN parent device itself (#16795, #17841).
+//
+// It returns nil for anything else: a RETH member (its untagged unit's
+// addresses are VIPs owned by VRRP, and the parent carries only the
+// advert source via vlanParentVRRPSource), a disabled unit, a unit
+// already holding a standalone vrrp-group (its addresses stay VIP-foreign
+// exactly as on a non-VLAN row: the row keeps them via
+// KeepAddresses/KeepForeignStatic but renders none of them), and any
+// tagged unit (whose addresses belong to its sub-interface). Iteration
+// is by ascending unit number so the rendered order is deterministic.
+//
+// #17841: the render MUST be gated by the planner, not by raw config.
+// planPhysDesired folds an untagged unit's addresses onto the parent
+// plan only when a zone references that unit (non-quarantined,
+// non-excluded), and marks the whole netdev skipAddrs when any zoned
+// untagged unit is DHCP/DHCPv6-managed or the interface is in a
+// redundancy group / fabric. Rendering every untagged unit
+// unconditionally made partially-zoned parents flap: networkd installed
+// the unzoned unit's address as static and every later compile's
+// reconcileInterfaceAddresses deleted it as stale. The caller passes
+// the same planPhysDesired(cfg) map the reconciler consumes; when the
+// plan says skipAddrs, the parent renders only static addresses in
+// families not DHCP-managed by contributing units;
+// when the device is absent from the plan, the render falls back to the
+// #16795 unzoned shape UNLESS zone refs for untagged units exist but were
+// all quarantined (then the planner deliberately owns nothing). The
+// standalone-VRRP exclusion stays as a local guard because the planner
+// includes such a unit's real address in pd.addrs while the render
+// must keep it VIP-foreign (#15061).
 func untaggedUnitAddresses(ifCfg *config.InterfaceConfig, isVRRPReth bool, planned []string, skipAddrs bool, zoned map[int]bool) []string {
 	if isVRRPReth || ifCfg == nil {
 		return nil

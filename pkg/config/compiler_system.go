@@ -2887,17 +2887,6 @@ func ntpSourceModifierNames(keyword string) map[string]int {
 	return out
 }
 
-// ntpServerValues returns the NTP server addresses carried by one `server` node,
-// and the per-server modifiers attached to them (#7132).
-//
-// Since #7132 a modifier is a schema-modeled CHILD, so the two are separable in
-// the AST: `server 1.1.1.1 prefer` files Keys=["server","1.1.1.1"] with a child
-// ["prefer"], while `server [ 1.1.1.1 2.2.2.2 ]` still collapses both addresses
-// onto Keys. Before that they were byte-identical — Keys=["server",<tok>,<tok>]
-// either way — which is why a keyword table was the only available remedy.
-//
-// The modifiers attach to the LAST address on the node, matching Junos: the
-// modifier follows the server it qualifies.
 // ntpServerListed reports whether addr is already in the compiled server list.
 //
 // Linear rather than a set because an NTP server list is a handful of entries
@@ -2948,6 +2937,17 @@ func mergeNTPServerOption(base, add NTPServerOption) NTPServerOption {
 	return out
 }
 
+// ntpServerValues returns the NTP server addresses carried by one `server` node,
+// and the per-server modifiers attached to them (#7132).
+//
+// Since #7132 a modifier is a schema-modeled CHILD, so the two are separable in
+// the AST: `server 1.1.1.1 prefer` files Keys=["server","1.1.1.1"] with a child
+// ["prefer"], while `server [ 1.1.1.1 2.2.2.2 ]` still collapses both addresses
+// onto Keys. Before that they were byte-identical — Keys=["server",<tok>,<tok>]
+// either way — which is why a keyword table was the only available remedy.
+//
+// The modifiers attach to the LAST address on the node, matching Junos: the
+// modifier follows the server it qualifies.
 func ntpServerValues(n *Node) ([]string, map[string]NTPServerOption) {
 	return ntpSourceValues(n, "server")
 }
@@ -3184,6 +3184,13 @@ func sshKeyValues(node *Node) []string {
 	return out
 }
 
+// loginUserSchema9391 resolves the `system login user <name>` container out of
+// setSchema, so the run expansion is driven by the same declaration SetPath
+// walked. Mirrors loginClassSchema8939 below.
+func loginUserSchema9391() *schemaNode {
+	return refLoginUserInstance.resolve()
+}
+
 // loginClassSchema8939 resolves `system login class <name>` so expandFlatRun
 // can tell one of the class's leaves from a value token.
 //
@@ -3192,13 +3199,6 @@ func sshKeyValues(node *Node) []string {
 // resolves as a schema SIBLING, and no permission name is also a login-class
 // leaf name -- asserted, not assumed, by the bracketed-list and
 // `permissions all allow-configuration ...` arms of the #8939 cell.
-// loginUserSchema9391 resolves the `system login user <name>` container out of
-// setSchema, so the run expansion is driven by the same declaration SetPath
-// walked. Mirrors loginClassSchema8939 below.
-func loginUserSchema9391() *schemaNode {
-	return refLoginUserInstance.resolve()
-}
-
 func loginClassSchema8939() *schemaNode {
 	return refLoginClassInstance.resolve()
 }

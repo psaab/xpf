@@ -372,31 +372,6 @@ func (mon *Monitor) Stop() {
 	}
 }
 
-// UpdateGroups replaces the monitored redundancy groups and drops dampening
-// state for interface monitors that are no longer in the desired set (removed,
-// or the monitored interface was changed). Leaving stale ifaceState behind
-// would (a) leak map entries for good, and (b) reuse a stale down/hold-down
-// state if the same monitor key is ever re-added — reporting an interface as
-// still-failed on the strength of a measurement from a prior config epoch.
-//
-// It applies the SAME per-RG cleanup to the IP-monitor state (#5990): the
-// dampened ipState (keyed by (rgID, address)) is dropped for any target whose
-// RG is no longer desired, and the per-RG ipDebts / ipThresholdState
-// bookkeeping is dropped for any RG no longer in config. Without this, a
-// same-id RG remove/re-add while a monitored target is down leaves stale
-// ipDebts[rg.ID] behind: the manager already cleared that RG's monitorWeights
-// on removal, but the next reconcileRGIPDebts sees desired==installed by its
-// OWN stale record and no-ops the install — the re-added RG silently carries a
-// MISSING ip-monitor debt and can stay primary with a dead monitored uplink
-// (fail-open). A clean per-RG slate forces the reconcile to re-derive the debt.
-//
-// The MANAGER-side debt for these removed/changed monitors (monitorWeights and
-// each RG's MonitorFails) is cleared separately: interface monitors in
-// reconcileMonitorDebtsLocked, and a whole removed RG's keys in UpdateConfig's
-// removal loop — both under m.mu (#5080). UpdateGroups deliberately does NOT
-// call the locking SetMonitorWeight here: it is invoked from
-// Manager.UpdateConfig with m.mu already held, so re-acquiring m.mu would
-// self-deadlock. It touches only the Monitor's own maps (guarded by mon.mu).
 // lifecycleContext returns the monitor's lifecycle context for a
 // non-loop poll cycle. A started monitor reuses the Start context (so
 // Stop cancels the cycle). A never-started monitor — the shape the
@@ -463,6 +438,31 @@ func (mon *Monitor) PollNow() {
 	mon.pollCycleMode(ctx, false)
 }
 
+// UpdateGroups replaces the monitored redundancy groups and drops dampening
+// state for interface monitors that are no longer in the desired set (removed,
+// or the monitored interface was changed). Leaving stale ifaceState behind
+// would (a) leak map entries for good, and (b) reuse a stale down/hold-down
+// state if the same monitor key is ever re-added — reporting an interface as
+// still-failed on the strength of a measurement from a prior config epoch.
+//
+// It applies the SAME per-RG cleanup to the IP-monitor state (#5990): the
+// dampened ipState (keyed by (rgID, address)) is dropped for any target whose
+// RG is no longer desired, and the per-RG ipDebts / ipThresholdState
+// bookkeeping is dropped for any RG no longer in config. Without this, a
+// same-id RG remove/re-add while a monitored target is down leaves stale
+// ipDebts[rg.ID] behind: the manager already cleared that RG's monitorWeights
+// on removal, but the next reconcileRGIPDebts sees desired==installed by its
+// OWN stale record and no-ops the install — the re-added RG silently carries a
+// MISSING ip-monitor debt and can stay primary with a dead monitored uplink
+// (fail-open). A clean per-RG slate forces the reconcile to re-derive the debt.
+//
+// The MANAGER-side debt for these removed/changed monitors (monitorWeights and
+// each RG's MonitorFails) is cleared separately: interface monitors in
+// reconcileMonitorDebtsLocked, and a whole removed RG's keys in UpdateConfig's
+// removal loop — both under m.mu (#5080). UpdateGroups deliberately does NOT
+// call the locking SetMonitorWeight here: it is invoked from
+// Manager.UpdateConfig with m.mu already held, so re-acquiring m.mu would
+// self-deadlock. It touches only the Monitor's own maps (guarded by mon.mu).
 func (mon *Monitor) UpdateGroups(groups []*config.RedundancyGroup) {
 	mon.mu.Lock()
 	defer mon.mu.Unlock()
@@ -540,10 +540,6 @@ func (mon *Monitor) poll() {
 	mon.pollCycle(context.Background())
 }
 
-func (mon *Monitor) pollCycle(ctx context.Context) {
-	mon.pollCycleMode(ctx, true)
-}
-
 // pollCycle runs one monitoring cycle. It splits the IP-monitor work into a
 // parallel probe phase and a serial apply phase (#5301):
 //
@@ -558,6 +554,10 @@ func (mon *Monitor) pollCycle(ctx context.Context) {
 // path, so the change is failover-neutral. Interface link-state checks stay
 // serial — they are fast local netlink calls, not the ~800ms-per-target ICMP
 // blocking that motivated this.
+func (mon *Monitor) pollCycle(ctx context.Context) {
+	mon.pollCycleMode(ctx, true)
+}
+
 // pollCycleMode runs one monitoring cycle; includeIP=false skips the
 // IP-probe phase entirely (no snapshot, no probe, no dampening
 // advance, no IP-debt reconcile) for the commit-time PollNow.
@@ -1113,16 +1113,6 @@ type ClampedIPWeight struct {
 	Effective  int
 }
 
-// ClampedIPMonitorWeights reports every ip-monitoring weight the runtime had to
-// clamp, so an operator-facing surface can show it (#6589).
-//
-// The interface-monitor class at least reaches journald —
-// reconcileMonitorDebtsLocked warns once per config apply. The IP class reached
-// NOTHING: ipTargetWeight and the global-threshold aggregate both discarded the
-// clamp signal, so an out-of-range ip-monitoring weight was invisible on every
-// surface including the log. That is worse than the interface-monitor case
-// #6589 was filed about, and it is the same failure shape: a monitor clamped to
-// 0 owes no election debt, so its RG never demotes when the probe fails.
 // IPGlobalThreshold reports the configured global-threshold parameters for an
 // RG, and whether that RG is in global-threshold mode at all (#7338).
 //
@@ -1158,6 +1148,16 @@ func (mon *Monitor) IPGlobalThreshold(rgID int) (threshold, weight int, ok bool)
 	return 0, 0, false
 }
 
+// ClampedIPMonitorWeights reports every ip-monitoring weight the runtime had to
+// clamp, so an operator-facing surface can show it (#6589).
+//
+// The interface-monitor class at least reaches journald —
+// reconcileMonitorDebtsLocked warns once per config apply. The IP class reached
+// NOTHING: ipTargetWeight and the global-threshold aggregate both discarded the
+// clamp signal, so an out-of-range ip-monitoring weight was invisible on every
+// surface including the log. That is worse than the interface-monitor case
+// #6589 was filed about, and it is the same failure shape: a monitor clamped to
+// 0 owes no election debt, so its RG never demotes when the probe fails.
 func (mon *Monitor) ClampedIPMonitorWeights() []ClampedIPWeight {
 	mon.mu.Lock()
 	groups := mon.groups

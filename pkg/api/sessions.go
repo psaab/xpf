@@ -678,10 +678,6 @@ func sessionSummaryFromPB(p *pb.GetSessionSummaryResponse) *SessionSummary {
 	}
 }
 
-// peerFetchStatusString renders the protobuf PeerFetchStatus enum as the REST
-// JSON string surfaced on SessionSummary / ZonePairSummaryResponse (#5320). The
-// UNSPECIFIED zero value renders "" (omitted) so an older/absent gRPC server
-// does not fabricate a status.
 // peerFetchErrorStatus classifies a FAILED peer fetch.
 //
 // Not every failure is a partition. An admission refusal means the peer is
@@ -703,6 +699,10 @@ func peerFetchErrorStatus(err error) string {
 	return "unreachable"
 }
 
+// peerFetchStatusString renders the protobuf PeerFetchStatus enum as the REST
+// JSON string surfaced on SessionSummary / ZonePairSummaryResponse (#5320). The
+// UNSPECIFIED zero value renders "" (omitted) so an older/absent gRPC server
+// does not fabricate a status.
 func peerFetchStatusString(s pb.PeerFetchStatus) string {
 	switch s {
 	case pb.PeerFetchStatus_PEER_FETCH_STATUS_NOT_APPLICABLE:

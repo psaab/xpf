@@ -873,19 +873,6 @@ func (m *Manager) generatePolicyOptionsWithRefNodes15158(po *config.PolicyOption
 	return b.String()
 }
 
-// renderPolicyTermSequences renders policy-statement ps's TERM sequences (NO
-// trailing default) under FRR route-map name routeMapName, deriving inline
-// route-filter prefix-list names from plPrefix, starting at sequence startSeq.
-// It joins the top-level definitions collected by the separated renderer with
-// the route-map body and returns the next unused sequence.
-//
-// Splitting the route-map NAME (route-map header) from the prefix-list PREFIX
-// lets renderComposedRouteMap emit several policies' term sequences into ONE
-// route-map while keeping each policy's inline prefix-lists in a distinct
-// namespace (plPrefix carries the policy name), so a term name reused across
-// chained policies cannot fuse two prefix-lists (#5277). The separated renderer
-// also lets composed callers put every generated definition before the first
-// route-map header.
 // asPathListMissingAtRender reports whether `match as-path <name>` would
 // dangle: no such definition, or one the access-list loop omits (not valid
 // POSIX, #6686; or joined from unquoted-bracketed tokens, #9881). The
@@ -1037,6 +1024,19 @@ func uniquePolicySourceProtocols(protos []string) []string {
 	return unique
 }
 
+// renderPolicyTermSequences renders policy-statement ps's TERM sequences (NO
+// trailing default) under FRR route-map name routeMapName, deriving inline
+// route-filter prefix-list names from plPrefix, starting at sequence startSeq.
+// It joins the top-level definitions collected by the separated renderer with
+// the route-map body and returns the next unused sequence.
+//
+// Splitting the route-map NAME (route-map header) from the prefix-list PREFIX
+// lets renderComposedRouteMap emit several policies' term sequences into ONE
+// route-map while keeping each policy's inline prefix-lists in a distinct
+// namespace (plPrefix carries the policy name), so a term name reused across
+// chained policies cannot fuse two prefix-lists (#5277). The separated renderer
+// also lets composed callers put every generated definition before the first
+// route-map header.
 func (m *Manager) renderPolicyTermSequences(po *config.PolicyOptionsConfig, routeMapName, plPrefix string, ps *config.PolicyStatement, startSeq int) (string, int) {
 	definitions, body, next := m.renderPolicyTermSequencesWithDefinitions(po, routeMapName, plPrefix, ps, startSeq)
 	return definitions + body, next

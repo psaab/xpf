@@ -1181,13 +1181,6 @@ func overlayTableFamily(entry config.RouteOverlayEntry) (string, string) {
 	return table, family
 }
 
-// canonicalRoutePrefix mask-normalizes a CIDR for overlay matching and
-// returns "" when the input does not parse as a CIDR (#3772 M8). The
-// caller in applyRouteOverlay treats "" as "skip this entry", so an
-// overlay destination that fails to parse is dropped rather than being
-// injected into the FIB verbatim as a garbage prefix. Previously the
-// function returned the raw string, contradicting this contract and its
-// own doc comment, and let a malformed overlay destination through.
 // routeDestinationForWire returns the destination in the form the Rust FIB can
 // parse, and whether it is usable at all (#6568).
 //
@@ -1223,6 +1216,13 @@ func routeDestinationForWire(dest string) (string, bool) {
 	return "", false
 }
 
+// canonicalRoutePrefix mask-normalizes a CIDR for overlay matching and
+// returns "" when the input does not parse as a CIDR (#3772 M8). The
+// caller in applyRouteOverlay treats "" as "skip this entry", so an
+// overlay destination that fails to parse is dropped rather than being
+// injected into the FIB verbatim as a garbage prefix. Previously the
+// function returned the raw string, contradicting this contract and its
+// own doc comment, and let a malformed overlay destination through.
 func canonicalRoutePrefix(s string) string {
 	_, n, err := net.ParseCIDR(s)
 	if err != nil || n == nil {

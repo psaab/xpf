@@ -10,6 +10,17 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 )
 
+// requireConfigReadStore17158 fails closed for any login-class-gated CLI
+// config read when no config store is wired: without a store neither the
+// class's *-configuration rules nor the rendered snapshot can be read
+// (#17158, #19053).
+func (c *CLI) requireConfigReadStore17158() error {
+	if c.store != nil {
+		return nil
+	}
+	return fmt.Errorf("permission denied: login class %q cannot adjudicate configuration read without a config store; refusing the unpriced read (#17158)", c.UserClass())
+}
+
 // #14707 (on-box CLI twin): `show` in config mode rendered the candidate
 // subtree with neither regex pair consulted — dispatchConfig's
 // checkConfigRegex declines non-mutation verbs and the operational gate
@@ -25,17 +36,6 @@ import (
 // `show` at the top renders the whole candidate. A trailing
 // `| display …` pipe is format, not path. Fail closed on an invalid
 // regex via the shared decision; an unrestricted class pays nothing.
-// requireConfigReadStore17158 fails closed for any login-class-gated CLI
-// config read when no config store is wired: without a store neither the
-// class's *-configuration rules nor the rendered snapshot can be read
-// (#17158, #19053).
-func (c *CLI) requireConfigReadStore17158() error {
-	if c.store != nil {
-		return nil
-	}
-	return fmt.Errorf("permission denied: login class %q cannot adjudicate configuration read without a config store; refusing the unpriced read (#17158)", c.UserClass())
-}
-
 func (c *CLI) checkConfigShowRegex(args []string) error {
 	if c.UserClass() == "" {
 		return nil

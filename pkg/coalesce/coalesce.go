@@ -113,9 +113,6 @@ func (l *Loop) SetTimings(debounce, throttle time.Duration) {
 	l.debounce, l.throttle = debounce, throttle
 }
 
-// SetClock injects a clock. Tests use it so a rate assertion is DETERMINISTIC
-// rather than a race against wall time — a coalescing bound asserted with
-// sleeps is the flaky-guard shape this repo keeps finding.
 // SetActuateTimeout bounds a single actuate() call; 0 disables the bound.
 //
 // #8354: exported for an adopter that owns its own timeout knob. ipmon's is
@@ -130,6 +127,9 @@ func (l *Loop) SetActuateTimeout(d time.Duration) {
 	l.actuateTimeout = d
 }
 
+// SetClock injects a clock. Tests use it so a rate assertion is DETERMINISTIC
+// rather than a race against wall time — a coalescing bound asserted with
+// sleeps is the flaky-guard shape this repo keeps finding.
 func (l *Loop) SetClock(now func() time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

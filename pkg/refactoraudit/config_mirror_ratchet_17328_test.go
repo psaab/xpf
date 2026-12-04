@@ -143,7 +143,7 @@ type configCannotImportEntry17328 struct {
 // the consumer package); only add an entry here when a genuine reverse mirror
 // is pinned by a named drift-guard test or explicit alias site.
 var configCannotImportAllowlist17328 = map[string][]configCannotImportEntry17328{
-	// Guarded SSOT / alias rows (#8317, #1319, #9810, #16656, #16845, #17049):
+	// Guarded SSOT / alias rows (#8317, #1319, #9810, #16656, #2074, #17049):
 	"pkg/config/compiler_validate_strict_chassis.go": {
 		{
 			anchor: "dataplane.MaxRedundancyGroups",
@@ -174,9 +174,9 @@ var configCannotImportAllowlist17328 = map[string][]configCannotImportEntry17328
 	},
 	"pkg/config/compiler_ipsec.go": {
 		{
-			anchor: "IsAnyIPsecSelector",
-			guard:  "shared: pkg/ipsec imports config.IsAnyIPsecSelector",
-			reason: "#16845 shared predicate lives in pkg/config, imported by pkg/ipsec",
+			anchor: "IsUsableIPsecEndpoint",
+			guard:  "shared: pkg/ipsec imports config.IsUsableIPsecEndpoint",
+			reason: "#2074 shared predicate lives in pkg/config, imported by pkg/ipsec (re-anchored from IsAnyIPsecSelector after #17273 unglued the doc comment)",
 		},
 	},
 	"pkg/config/routemap_chain_bound.go": {

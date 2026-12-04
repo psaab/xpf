@@ -27,10 +27,6 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-// applySyslogConfig constructs syslog clients or local log writers from the
-// config and applies them to the event reader. When mode is "event", events
-// are written to a local file; when "stream" (default), events are forwarded
-// to remote syslog servers. Also updates zone name resolution for structured logging.
 // syslogClientFingerprint hashes everything applySyslogConfig's client rebuild
 // reads, so an apply that changed none of it can skip the rebuild (#9326).
 //
@@ -601,6 +597,10 @@ func appliedSnapshotGenerationOf(rt dataplane.RuntimeDataPlane) uint64 {
 // or chmod the host's security log on a root run.
 var eventModeSecurityLogPath string
 
+// applySyslogConfig constructs syslog clients or local log writers from the
+// config and applies them to the event reader. When mode is "event", events
+// are written to a local file; when "stream" (default), events are forwarded
+// to remote syslog servers. Also updates zone name resolution for structured logging.
 func (d *Daemon) applySyslogConfig(er *logging.EventReader, cfg *config.Config) {
 	if er == nil {
 		return
@@ -2035,9 +2035,6 @@ func (d *Daemon) applyTimezone(cfg *config.Config) {
 	slog.Info("timezone set", "timezone", cfg.System.TimeZone)
 }
 
-// applySystemSyslog configures system-level syslog forwarding from
-// system { syslog { host ... } } config. This forwards daemon log
-// messages (Go slog) to remote syslog servers.
 // syslogHostMinSeverity computes the SyslogClient.MinSeverity threshold for
 // one syslog host from its `<facility> <severity>` selectors. It returns 0
 // (no filter / send-all) when no APPLICABLE entry names a severity, matching
@@ -2130,6 +2127,9 @@ func syslogHostMinSeverity(facilities []config.SyslogFacility, stampedFacility i
 	return 0 // no applicable selector named a severity: send-all
 }
 
+// applySystemSyslog configures system-level syslog forwarding from
+// system { syslog { host ... } } config. This forwards daemon log
+// messages (Go slog) to remote syslog servers.
 func (d *Daemon) applySystemSyslog(cfg *config.Config) {
 	if d.slogHandler == nil {
 		return

@@ -226,13 +226,6 @@ type Candidate struct {
 	Desc string
 }
 
-// routingInstanceNames returns the configured routing-instance names for the
-// `show route instance`, `test routing instance`, and `ping/traceroute
-// routing-instance` completers. It skips a nil slice element — the tolerant /
-// HA-sync config path (#3494) may leave nil *RoutingInstanceConfig entries the
-// daemon's own validators and route builder already tolerate. cmdtree is the
-// completion SSOT for the local CLI, remote CLI, and gRPC, so a read-only
-// completion request must never panic on that shape (#4866).
 // sourceNATRuleNames / destNATRuleNames return configured rule names for
 // the `show security nat {source,destination} rule <name>` completer
 // (#15773), nil-skipping tolerant-load shapes (#4866).
@@ -358,6 +351,13 @@ func bgpNeighborNode() *Node {
 	}}
 }
 
+// routingInstanceNames returns the configured routing-instance names for the
+// `show route instance`, `test routing instance`, and `ping/traceroute
+// routing-instance` completers. It skips a nil slice element — the tolerant /
+// HA-sync config path (#3494) may leave nil *RoutingInstanceConfig entries the
+// daemon's own validators and route builder already tolerate. cmdtree is the
+// completion SSOT for the local CLI, remote CLI, and gRPC, so a read-only
+// completion request must never panic on that shape (#4866).
 func routingInstanceNames(cfg *config.Config) []string {
 	if cfg == nil {
 		return nil

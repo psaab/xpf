@@ -1194,12 +1194,6 @@ func hasARPPolicer(fam *Node) bool {
 	return false
 }
 
-// packedUnitTailHasMac walks a packed unit tail (`unit <n> [stanza
-// <args> ...]`) with the unit schema and reports a `mac` keyword at a
-// stanza position. Argument values are skipped by arity, so a value
-// that merely spells "mac" (e.g. `description mac`) is not a hit;
-// unknown keywords advance one token (their arity is unknowable, the
-// same posture as filterKeywordPositions12090).
 // packedIfaceTailHasMac14436 is packedUnitTailHasMac for the interface
 // instance node (`<if> [leaf <args> ...]`): it walks Keys[1:] through
 // the interface schema levels (deepest-first, as packedBodyChildren
@@ -1240,6 +1234,12 @@ func packedIfaceTailHasMac14436(keys []string) bool {
 	return false
 }
 
+// packedUnitTailHasMac walks a packed unit tail (`unit <n> [stanza
+// <args> ...]`) with the unit schema and reports a `mac` keyword at a
+// stanza position. Argument values are skipped by arity, so a value
+// that merely spells "mac" (e.g. `description mac`) is not a hit;
+// unknown keywords advance one token (their arity is unknowable, the
+// same posture as filterKeywordPositions12090).
 func packedUnitTailHasMac(keys []string) bool {
 	if len(keys) < 4 {
 		return false

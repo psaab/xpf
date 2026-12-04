@@ -326,10 +326,32 @@ func (c *Config) ResolveFab(ref string) string {
 	return resolved
 }
 
+// resolveBareKernelIfName is the BARE-ref arm of ResolveKernelIfName, split out
+// so callers that already know structurally that they hold an interface name —
+// not a unit ref — can reach it without round-tripping through the dotted
+// parse (#6861 F1/F3).
+//
+// The distinction is load-bearing, not cosmetic. ResolveKernelIfName decides
+// which arm to take by splitting the string on ".", so an interface whose
+// AUTHORED name contains a dot (`ip-0/0/0.0` is a legal interface name in the
+// config tree even though Junos would read it as a unit ref) takes the dotted
+// arm and can consume an unrelated unit's TunnelNameMap entry. The dataplane's
+// snapshotLinuxName has no such ambiguity because it branches on `unit != nil`
+// — a structural fact. A caller holding the structure must be able to say so.
+func (c *Config) resolveBareKernelIfName(name string) string {
+	if strings.HasPrefix(name, "reth") {
+		return LinuxIfName(c.ResolveReth(name))
+	}
+	return LinuxIfName(name)
+}
+
 // ResolveKernelIfName converts a Junos-style interface reference
 // (as found in zone declarations and the keys of
 // cfg.Interfaces.Interfaces) to the Linux kernel ifname it should
 // resolve to on the LOCAL node.
+//
+// It builds the tunnel-name map itself; a caller resolving MANY refs
+// should hoist that map once and use ResolveKernelIfNameWith instead (#8862).
 //
 // This is a DISPLAY-name resolver for API readers — it is NOT the
 // same as ResolveFab (which returns the fabric overlay's parent
@@ -387,28 +409,6 @@ func (c *Config) ResolveFab(ref string) string {
 // is literally LinuxIfName(ResolveReth(x)), and a tunnel unit's name comes
 // from TunnelNameMap on both sides — so what the guard actually protects is
 // the arms below against snapshotLinuxName's VLAN/reth/unit-0 rules.
-// resolveBareKernelIfName is the BARE-ref arm of ResolveKernelIfName, split out
-// so callers that already know structurally that they hold an interface name —
-// not a unit ref — can reach it without round-tripping through the dotted
-// parse (#6861 F1/F3).
-//
-// The distinction is load-bearing, not cosmetic. ResolveKernelIfName decides
-// which arm to take by splitting the string on ".", so an interface whose
-// AUTHORED name contains a dot (`ip-0/0/0.0` is a legal interface name in the
-// config tree even though Junos would read it as a unit ref) takes the dotted
-// arm and can consume an unrelated unit's TunnelNameMap entry. The dataplane's
-// snapshotLinuxName has no such ambiguity because it branches on `unit != nil`
-// — a structural fact. A caller holding the structure must be able to say so.
-func (c *Config) resolveBareKernelIfName(name string) string {
-	if strings.HasPrefix(name, "reth") {
-		return LinuxIfName(c.ResolveReth(name))
-	}
-	return LinuxIfName(name)
-}
-
-// ResolveKernelIfName resolves a Junos interface reference to the Linux device
-// name. It builds the tunnel-name map itself; a caller resolving MANY refs
-// should hoist that map once and use ResolveKernelIfNameWith instead (#8862).
 func (c *Config) ResolveKernelIfName(ref string) string {
 	return c.ResolveKernelIfNameWith(ref, tunnelNameMapFn(c))
 }

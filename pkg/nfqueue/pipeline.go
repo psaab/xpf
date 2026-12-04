@@ -1402,11 +1402,6 @@ func (p *CapturePipeline) retirePendingFlow(pending *pendingReinject) {
 	}
 }
 
-// Cancel revokes the submission gate before collecting pending work. The
-// write-side submit gate prevents any submit call from starting after this
-// linearization point; queued and admitted originals are then terminal-DROPed
-// exactly once, while late completions are ignored. Queue number and epoch
-// are always carried together when a scoped cancellation is requested.
 // CancelForD11Drain fences D11 submissions and asks the reinjection owner to
 // cancel the matching requests without deleting their local pending entries.
 // The caller must continue polling until each Rust completion is resolved;
@@ -1487,6 +1482,11 @@ func (p *CapturePipeline) DrainD11(permitEpoch uint64, timeout time.Duration) er
 	}
 }
 
+// Cancel revokes the submission gate before collecting pending work. The
+// write-side submit gate prevents any submit call from starting after this
+// linearization point; queued and admitted originals are then terminal-DROPed
+// exactly once, while late completions are ignored. Queue number and epoch
+// are always carried together when a scoped cancellation is requested.
 func (p *CapturePipeline) Cancel(permitEpoch uint64, queueNumber uint16, queueEpoch uint64) error {
 	scoped := permitEpoch != 0 || queueNumber != 0 || queueEpoch != 0
 	p.drainMu.Lock()

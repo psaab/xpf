@@ -56,19 +56,6 @@ import (
 //     as the CLI counts the pipe as part of the command (#7172). The
 //     hierarchical form carries no suffix.
 
-// AuthorizeConfigShowPath adjudicates an explicit `show configuration
-// <path>` subtree read WITHOUT the rendered trees: only the requested
-// path is priced. Prefer AuthorizeConfigShowPathRendered wherever the
-// rendered tree is available — this form cannot see denied strict
-// descendants below path (#15995) and remains only for callers that
-// have already priced the descendants (AuthorizeConfigPathOnly's CLI
-// arm, whose operational pair was charged on the full command line).
-// displaySuffix is "display set" / "display json" / "display xml" /
-// "display inheritance", or "" for the hierarchical form.
-// #15994: group content is effective config. Group bodies are authored
-// under the literal `groups <name> ...` definition spelling, so the
-// joined-path evaluation alone never sees the `security ...` subtree
-// the body materializes — and the scoped renders disclose it.
 // readSpellings15994 returns every spelling the read gate prices:
 // the authored (definition) path followed by the effective path it
 // materializes, recursively unwrapping nested `groups <name>`
@@ -112,6 +99,19 @@ func requireRenderedTreeSlice17158(cfg *Config, class string, path []string, tre
 		"refusing the unpriced read (#17158)", class, strings.Join(path, " "))
 }
 
+// AuthorizeConfigShowPath adjudicates an explicit `show configuration
+// <path>` subtree read WITHOUT the rendered trees: only the requested
+// path is priced. Prefer AuthorizeConfigShowPathRendered wherever the
+// rendered tree is available — this form cannot see denied strict
+// descendants below path (#15995) and remains only for callers that
+// have already priced the descendants (AuthorizeConfigPathOnly's CLI
+// arm, whose operational pair was charged on the full command line).
+// displaySuffix is "display set" / "display json" / "display xml" /
+// "display inheritance", or "" for the hierarchical form.
+// #15994: group content is effective config. Group bodies are authored
+// under the literal `groups <name> ...` definition spelling, so the
+// joined-path evaluation alone never sees the `security ...` subtree
+// the body materializes — and the scoped renders disclose it.
 func AuthorizeConfigShowPath(cfg *Config, class string, path []string, displaySuffix string) error {
 	if class == "" {
 		return nil

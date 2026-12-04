@@ -1311,12 +1311,6 @@ func resolveSchemaChild(parent *schemaNode, keyword string) *schemaNode {
 	return schemaChildFor(parent, keyword)
 }
 
-// consumeNodeKeys computes how many leading tokens of keys belong to a
-// non-typed node's identity (keyword + args, plus a compoundKey
-// sub-token). It returns that count and the possibly-refined child schema
-// (compoundKey descends one level). midKeyword sits within the arg span
-// and is consumed there, so it needs no separate accounting. This is only
-// used for container/untyped nodes; typed leaves treat Keys[1:] as value.
 // effectiveArgs15752 returns the token arity of s for the concrete keys
 // in a sibling context (container may be nil when unknown): a bare
 // distinguished-name identity consumes 1 — the token after it, when it
@@ -1350,6 +1344,12 @@ func effectiveArgs15752(s *schemaNode, keys []string, container *schemaNode) int
 	return s.args
 }
 
+// consumeNodeKeys computes how many leading tokens of keys belong to a
+// non-typed node's identity (keyword + args, plus a compoundKey
+// sub-token). It returns that count and the possibly-refined child schema
+// (compoundKey descends one level). midKeyword sits within the arg span
+// and is consumed there, so it needs no separate accounting. This is only
+// used for container/untyped nodes; typed leaves treat Keys[1:] as value.
 func consumeNodeKeys(keys []string, childSchema *schemaNode) (int, *schemaNode) {
 	consumed := 1 + effectiveArgs15752(childSchema, keys, nil)
 	if consumed > len(keys) {

@@ -32,12 +32,6 @@ var (
 // affected unit and logs rather than crashing the daemon (#5557).
 const syntheticIfindexExhausted = -1
 
-// syntheticLogicalIfindex assigns a unique logical-only ifindex from the
-// private synthetic range. It returns syntheticIfindexExhausted (a
-// negative sentinel) when every slot in the range is already used — an
-// exhaustion that is unreachable in practice (it needs >1<<20 logical-only
-// VLAN units on one box) but must degrade gracefully instead of panicking
-// and crash-looping the daemon (#5557).
 // SyntheticLogicalIfindexForUnit returns the synthetic logical-only ifindex
 // for unitName/vlanID allocated from the caller's shared used-set (#17876).
 // The snapshot builder mints every unit of a build from ONE shared set
@@ -53,6 +47,12 @@ func SyntheticLogicalIfindexForUnit(unitName string, vlanID int, used map[int]st
 	return syntheticLogicalIfindex(unitName, vlanID, used)
 }
 
+// syntheticLogicalIfindex assigns a unique logical-only ifindex from the
+// private synthetic range. It returns syntheticIfindexExhausted (a
+// negative sentinel) when every slot in the range is already used — an
+// exhaustion that is unreachable in practice (it needs >1<<20 logical-only
+// VLAN units on one box) but must degrade gracefully instead of panicking
+// and crash-looping the daemon (#5557).
 func syntheticLogicalIfindex(name string, vlanID int, used map[int]struct{}) int {
 	if used == nil {
 		used = make(map[int]struct{})

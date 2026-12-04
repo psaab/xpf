@@ -1683,6 +1683,17 @@ func (r *Runner) snapshotConfigDB(j *Journal, predecessorBackups ...*predecessor
 	return nil
 }
 
+// sourceDir returns the directory the cut copies FROM for journal j: the
+// pinned staged-gen/<SourceGeneration>/ (#1981 Option B) or, on the pre-B
+// legacy path (empty SourceGeneration), live staged/. It does NOT validate
+// existence; copyStaged stats it.
+func (r *Runner) sourceDir(j *Journal) string {
+	if j.SourceGeneration != "" {
+		return r.stagedGenConfig().GenDir(j.SourceGeneration)
+	}
+	return r.cfg.StagedDir
+}
+
 // copyStaged copies the PINNED source generation
 // (staged-gen/<SourceGeneration>/, never live staged/) -> .<ver>.partial/ then
 // atomic-renames it to versions/<ver>/ and stamps the source generation into
@@ -1710,18 +1721,6 @@ func (r *Runner) snapshotConfigDB(j *Journal, predecessorBackups ...*predecessor
 //     RemoveAll + recopy via the proven guarded-delete shape (Codex r5-#1: an
 //     unstamped STALE dir must be replaced, NOT reused — a pre-fix torn
 //     versions/<ver> must not be committed under a fresh generation).
-//
-// sourceDir returns the directory the cut copies FROM for journal j: the
-// pinned staged-gen/<SourceGeneration>/ (#1981 Option B) or, on the pre-B
-// legacy path (empty SourceGeneration), live staged/. It does NOT validate
-// existence; copyStaged stats it.
-func (r *Runner) sourceDir(j *Journal) string {
-	if j.SourceGeneration != "" {
-		return r.stagedGenConfig().GenDir(j.SourceGeneration)
-	}
-	return r.cfg.StagedDir
-}
-
 func (r *Runner) copyStaged(j *Journal, predecessorBackups ...*predecessorStampBackup) error {
 	ver := j.TargetVersion
 	dst := r.versionDir(ver)

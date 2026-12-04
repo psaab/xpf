@@ -46,13 +46,6 @@ import "strings"
 // validateRethRedundancyGroupStrict rejects the over-inclusion shape at commit;
 // this predicate makes every runtime consumer agree on the answer.
 
-// RethRGOwners returns interface name -> redundancy-group id for every
-// interface that is a REDUNDANT-ETHERNET INTERFACE — either STRUCTURALLY (some
-// port names it as its `gigether-options redundant-parent`), NOMINALLY (it is
-// spelled `reth*`), or by DECLARED REDUNDANCY GROUP (#18122: a declared dotted
-// interface such as `p.0` with a set `redundancy-group` and no members owns
-// that group) — mapped to the redundancy group it carries.
-//
 // declaresDeclaredDottedRG reports whether a declared dotted interface name
 // (#9821) with a non-zero redundancy group owns that group without members
 // (#18122). The dotted declared name is the #9821 shape, where the declared
@@ -75,6 +68,13 @@ func declaresDeclaredDottedRG(name string, rg int) bool {
 	return true
 }
 
+// RethRGOwners returns interface name -> redundancy-group id for every
+// interface that is a REDUNDANT-ETHERNET INTERFACE — either STRUCTURALLY (some
+// port names it as its `gigether-options redundant-parent`), NOMINALLY (it is
+// spelled `reth*`), or by DECLARED REDUNDANCY GROUP (#18122: a declared dotted
+// interface such as `p.0` with a set `redundancy-group` and no members owns
+// that group) — mapped to the redundancy group it carries.
+//
 // It deliberately does NOT filter on `RedundancyGroup > 0`. That term belongs
 // to the CALLER, because the two ownership modes need different things from it:
 // the VRRP-backed collector synthesizes instances only for groups above 0,

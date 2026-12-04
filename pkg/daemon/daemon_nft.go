@@ -2157,10 +2157,6 @@ func buildFenceTablePayload(tableName string, priority int, views []dpuserspace.
 	return strings.Join(rules, "\n") + "\n"
 }
 
-// hostInboundFenceMandatoryAdmits returns scope-independent fence admits:
-// return traffic and core L3 control, NOT a service exposure. Shared by the
-// whole-table cold-boot and additive gap fences so their mandatory posture
-// cannot drift apart.
 // hostInboundViewNDPDefaultText reports whether this view retains the
 // ND default (#15931): no `ndp except` in its effective except set.
 // Mirrors xnft's per-view helper.
@@ -3279,6 +3275,16 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 	return strings.Join(rules, "\n") + "\n"
 }
 
+// zeroHopLimitLocalDropText is the #16841 Junos default rejection for
+// the text oracle: hop-limit-0 IPv6 to a firewall-local destination is
+// dropped before any accept. Empty when the knob admits it.
+func zeroHopLimitLocalDropText(admit bool) string {
+	if admit {
+		return ""
+	}
+	return "    ip6 hoplimit 0 fib daddr type { local, anycast } drop"
+}
+
 // emitHostInboundICMPAccepts appends the GLOBAL IPv6 ND + v4/v6 PMTUD/error
 // control-message accepts — admitted regardless of the host-inbound set and,
 // since #16862, ahead of every junos-host program jump so enforcement never
@@ -3295,16 +3301,6 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 // per-zone `ping` system-service. #4759: each accept carries a named AGGREGATE
 // counter (global rules, not per-zone). Factored out (#4146) so the payload
 // builder can place it before the fine junos-host jumps in both chain shapes.
-// zeroHopLimitLocalDropText is the #16841 Junos default rejection for
-// the text oracle: hop-limit-0 IPv6 to a firewall-local destination is
-// dropped before any accept. Empty when the knob admits it.
-func zeroHopLimitLocalDropText(admit bool) string {
-	if admit {
-		return ""
-	}
-	return "    ip6 hoplimit 0 fib daddr type { local, anycast } drop"
-}
-
 func emitHostInboundICMPAccepts(rules *[]string, views []dpuserspace.ZoneHostInboundView, programs []dpuserspace.JunosHostProgram) {
 	*rules = append(*rules, "    icmpv6 type { 1, 2, 3, 4 } counter name \""+xnft.HostInboundAcceptCounterName(xnft.HostInboundAcceptICMP6Error)+"\" accept")
 	// #15931: ND default accept, scoped to each retaining view's ingress.
@@ -4465,23 +4461,6 @@ func familyAddrsIncludeAnyText(family string, addrs []string) bool {
 	return hasAny
 }
 
-// nftRulesFromTerm converts a firewall filter term to the nftables rule lines
-// that mirror it onto the kernel lo0 input chain. It returns a slice because a
-// single term can lower to ZERO rules (a match-nothing or a pure fall-through
-// with no honored modifier), ONE rule (the common accept/discard/modifier-only
-// case), or TWO rules (a faithful `reject` — a TCP RST plus an ICMP/ICMPv6
-// admin-prohibited reply, #3445 H10). prefixLists expands source-prefix-list and
-// destination-prefix-list references.
-//
-// #3445 modifier policy: the `then` modifiers nft CAN honor on a `hook input`
-// chain are emitted (`then log`/`then syslog` -> nft `log`; `then count <name>`
-// -> a named nft `counter`). The modifiers nft CANNOT faithfully honor on the
-// host-inbound mirror (policer rate-limit, dscp-rewrite, forwarding-class,
-// loss-priority CoS marking) are NOT silently dropped here — a commit-time
-// WARNING names each such term+modifier (config.validateLo0FilterKernelMirror
-// Warnings for policer/dscp-rewrite/forwarding-class, and the pre-existing #2507
-// loss-priority warning), so the operator knows the kernel path will not enforce
-// them. See pkg/daemon/README.md "lo0 input filter".
 // joinNftFields joins the space-separated fragments of one nft rule (match
 // predicates, non-terminating modifier statements, and the trailing verdict),
 // skipping the empty fragments so a term with no match / no modifier renders as
@@ -4566,8 +4545,6 @@ func nftTCPFlagsMatch(required, forbidden uint8) string {
 	return "tcp flags & " + maskExpr + " == " + reqExpr
 }
 
-// nftDSCPValue converts a Junos DSCP name to the nftables symbolic name.
-// nftables accepts: cs0-cs7, af11-af43, ef, or numeric values.
 // nftIntSet renders an int slice as a single nft scalar (e.g. "8") or an nft
 // anonymous set (e.g. "{ 8, 13 }") for multi-value match criteria (#2545).
 func nftIntSet(vals []int) string {

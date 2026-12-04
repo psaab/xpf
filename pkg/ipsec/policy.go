@@ -877,34 +877,6 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 	return b.String(), rendered, renderedMembers, nil
 }
 
-// resolveRemoteAddr resolves the swanctl remote_addrs value for a VPN, plus
-// the effective local address and the resolved gateway. ok=false means there
-// is nothing usable to render — the caller MUST skip the connection so a bare
-// gateway config-object NAME never leaks into remote_addrs (#2074):
-//
-//   - defined gateway with an address            -> remote = that (dialed)
-//   - defined gateway flagged responder-only     -> remote = "%any"
-//     (strongSwan responds, never initiates). This covers both bare
-//     `dynamic` and `dynamic hostname <fqdn>`: the FQDN is the peer's
-//     expected IKE identity (rendered as remote id @FQDN and as the PSK
-//     selector), never a DNS dial target (#14590). A peer that should be
-//     dialed by name is expressed with gateway `address <fqdn>`.
-//   - defined gateway with a dynamic hostname but NOT flagged
-//     responder-only (directly constructed / peer-synced config) is
-//     likewise treated as responder-only: DynamicHostname only ever
-//     means the identity form (#14590)
-//   - defined gateway with neither + not responder-only     -> ok=false
-//   - no gateway object, usable inline endpoints            -> remote = endpoints
-//   - no gateway object, no gateway spec                    -> ok=true,
-//     remote=nil (connection emitted with no remote_addrs line, as before)
-//   - no gateway object, dangling/dotless name              -> ok=false
-//
-// This mirrors the commit-time validator validateIPsecGatewayReferencesStrict
-// exactly, using the same config.IsUsableIPsecEndpoint predicate.
-// responderOnlyGateway reports whether gw never initiates: the compiled
-// ResponderOnly flag, or a `dynamic hostname` gateway whose flag was not
-// carried (direct construction / peer sync) — DynamicHostname only ever
-// means the responder identity form (#14590).
 // hasDiscriminatingRemoteIdentityRender reports whether gw carries a
 // remote-identity that discriminates a peer at render (#16845): present
 // and not an ID_ANY spelling (inet 0.0.0.0 / inet6 :: / * / %any). The
@@ -934,6 +906,34 @@ func joinNonEmptyRemoteAddrs(addrs []string) string {
 	return strings.Join(parts, ",")
 }
 
+// resolveRemoteAddr resolves the swanctl remote_addrs value for a VPN, plus
+// the effective local address and the resolved gateway. ok=false means there
+// is nothing usable to render — the caller MUST skip the connection so a bare
+// gateway config-object NAME never leaks into remote_addrs (#2074):
+//
+//   - defined gateway with an address            -> remote = that (dialed)
+//   - defined gateway flagged responder-only     -> remote = "%any"
+//     (strongSwan responds, never initiates). This covers both bare
+//     `dynamic` and `dynamic hostname <fqdn>`: the FQDN is the peer's
+//     expected IKE identity (rendered as remote id @FQDN and as the PSK
+//     selector), never a DNS dial target (#14590). A peer that should be
+//     dialed by name is expressed with gateway `address <fqdn>`.
+//   - defined gateway with a dynamic hostname but NOT flagged
+//     responder-only (directly constructed / peer-synced config) is
+//     likewise treated as responder-only: DynamicHostname only ever
+//     means the identity form (#14590)
+//   - defined gateway with neither + not responder-only     -> ok=false
+//   - no gateway object, usable inline endpoints            -> remote = endpoints
+//   - no gateway object, no gateway spec                    -> ok=true,
+//     remote=nil (connection emitted with no remote_addrs line, as before)
+//   - no gateway object, dangling/dotless name              -> ok=false
+//
+// This mirrors the commit-time validator validateIPsecGatewayReferencesStrict
+// exactly, using the same config.IsUsableIPsecEndpoint predicate.
+// responderOnlyGateway reports whether gw never initiates: the compiled
+// ResponderOnly flag, or a `dynamic hostname` gateway whose flag was not
+// carried (direct construction / peer sync) — DynamicHostname only ever
+// means the responder identity form (#14590).
 func resolveRemoteAddr(ipsecCfg *config.IPsecConfig, vpn *config.IPsecVPN) (
 	remoteAddrs []string, localAddr string, gw *config.IPsecGateway, ok bool) {
 

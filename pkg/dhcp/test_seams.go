@@ -82,10 +82,6 @@ func NewManagerForTesting(runClient func(ctx context.Context, ifaceName string, 
 	return NewManagerForTestingWithHooks(runClient, nil)
 }
 
-// NewManagerForTestingWithHooks is NewManagerForTesting with the
-// gateway-change hook wired (#1844). A constructor variant — not a
-// setter — so the production immutability of onGatewayChange holds in
-// tests too.
 // SetStateDirForTesting points a test manager at a lease/DUID state
 // directory (#16566), so persistence and re-adoption can be exercised
 // without New()'s netlink handle.
@@ -97,6 +93,10 @@ func (m *Manager) SetKernelHasAddressForTesting(fn func(ifaceName string, lease 
 	m.kernelHasAddressForTest = fn
 }
 
+// NewManagerForTestingWithHooks is NewManagerForTesting with the
+// gateway-change hook wired (#1844). A constructor variant — not a
+// setter — so the production immutability of onGatewayChange holds in
+// tests too.
 func NewManagerForTestingWithHooks(runClient func(ctx context.Context, ifaceName string, af AddressFamily), onGatewayChange func()) *Manager {
 	return &Manager{
 		clients:          make(map[clientKey]*dhcpClient),

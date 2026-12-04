@@ -160,25 +160,6 @@ func (m *Manager) nextRIPGroupIndex16625() int {
 	return idx
 }
 
-// renderRIPPerGroup16625 renders prefix-list definitions (to be
-// emitted BEFORE `router rip`, at top level) plus the router-rip
-// body lines (union redistribution + distribute-list bindings).
-//
-// #16866: EVERY enrolled interface gets a binding. The empty
-// chain (no group, or a group with no export) renders deny-all —
-// Junos advertises nothing without an export policy, while
-// ripd's `network` otherwise originates connected subnets and
-// re-advertises RIP-learned routes ungated.
-//
-// Native candidates: ripd cannot `redistribute rip` (FRR
-// 10.7.1 rejects the self-source, exit 2 — verified), and
-// interface routes skip redistribute route-maps, so connected /
-// RIP-learned candidates are enforced ONLY by the per-interface
-// prefix gate. That gate is exact only for the policy shapes
-// ripGroupAcceptedPrefixes16625 admits; everything else renders
-// deny-all (fail closed, no leak of native routes). Connected
-// enrolment itself comes from the ordinary union chain above
-// (resolveRedistributeChainCluster15158 on rip.Redistribute).
 // #17688: grouped redistribution is the UNION of independently
 // evaluated group export chains, not a single ordered chain. The
 // compiler also preserves top-level exports separately so their
@@ -203,6 +184,26 @@ func (m *Manager) renderRIPGroupPool17688(rip *config.RIPConfig, po *config.Poli
 	return formatRedistEntries(pool.entries)
 }
 
+// renderRIPPerGroup16625 renders prefix-list definitions (to be
+// emitted BEFORE `router rip`, at top level) plus the router-rip
+// body lines (union redistribution + distribute-list bindings).
+//
+// #16866: EVERY enrolled interface gets a binding. The empty
+// chain (no group, or a group with no export) renders deny-all —
+// Junos advertises nothing without an export policy, while
+// ripd's `network` otherwise originates connected subnets and
+// re-advertises RIP-learned routes ungated.
+//
+// Native candidates: ripd cannot `redistribute rip` (FRR
+// 10.7.1 rejects the self-source, exit 2 — verified), and
+// interface routes skip redistribute route-maps, so connected /
+// RIP-learned candidates are enforced ONLY by the per-interface
+// prefix gate. That gate is exact only for the policy shapes
+// ripGroupAcceptedPrefixes16625 admits; everything else renders
+// deny-all (fail closed, no leak of native routes). Connected
+// enrolment itself comes from the ordinary union chain above
+// (resolveRedistributeChainCluster15158 on rip.Redistribute).
+//
 // groupLess reports that the operator configured no RIP group: rip then
 // carries #16866's synthesized implicit group, which gates interfaces
 // but must not change the redistribution semantics (#19182).

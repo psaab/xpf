@@ -434,10 +434,6 @@ func (m *Manager) ripGroupPool17688(rip *config.RIPConfig, po *config.PolicyOpti
 	return result
 }
 
-// redistComposedChains15156 collects every composed per-source map the
-// section needs: IGP export chains of >=2 policies sharing a source, and
-// the BGP origination union (sorted distinct defined policies per source).
-// Keys are the composed route-map names.
 // redistReqPut16868 inserts cand under name, comparing full
 // structural identity BEFORE any dedup decision: an identical
 // program dedupes; a structurally distinct one poisons the entry
@@ -452,6 +448,10 @@ func redistReqPut16868(out map[string]redistComposedReq15156, name string, cand 
 	out[name] = cand
 }
 
+// redistComposedChains15156 collects every composed per-source map the
+// section needs: IGP export chains of >=2 policies sharing a source, and
+// the BGP origination union (sorted distinct defined policies per source).
+// Keys are the composed route-map names.
 func redistComposedChains15156(fc *FullConfig) map[string]redistComposedReq15156 {
 	out := make(map[string]redistComposedReq15156)
 	if fc == nil || fc.PolicyOptions == nil {
@@ -1592,8 +1592,6 @@ func redistOrChains16868(bgp *config.BGPConfig, po *config.PolicyOptionsConfig, 
 	return out
 }
 
-// redistOrRouteMapName16868 names the cross-chain OR map for proto
-// from its producing chains.
 // redistOrStructuralName16868 encodes the full grouping
 // unambiguously: every policy member is length-prefixed
 // (<len>:<raw>), members join with ",", chains join with ";", so

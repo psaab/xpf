@@ -817,10 +817,6 @@ func setFilterAddr(addr, mask *[16]byte, cidr string, family uint8) {
 	}
 }
 
-// resolvePortName maps well-known port names to numbers.
-// resolvePortRange parses a port specification that may be a name, number,
-// or range ("1000-2000"). Returns low and high port numbers. If not a range,
-// hi equals lo.
 // computeFilterProtoPrefilter populates the protocol pre-filter fields on a
 // FilterConfig. If ALL rules specify FILTER_MATCH_PROTOCOL, the BPF code can
 // skip the entire evaluation loop when the packet's protocol doesn't match
@@ -892,6 +888,10 @@ func forwardingClassToDSCP(fc, lp string) (uint8, bool) {
 	}
 }
 
+// resolvePortName maps well-known port names to numbers.
+// resolvePortRange parses a port specification that may be a name, number,
+// or range ("1000-2000"). Returns low and high port numbers. If not a range,
+// hi equals lo.
 func resolvePortName(name string) uint16 {
 	switch strings.ToLower(name) {
 	case "ssh":

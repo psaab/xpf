@@ -653,6 +653,26 @@ func (s *Server) reauthorizeInputs(r *http.Request, ri *requestIdentity) (*confi
 	return cfg, s.principalFrom(r, cfg, ri)
 }
 
+func (s *Server) memoizedCredentialPrincipalUser(a AuthConfig, r *http.Request, ri *requestIdentity) (string, bool) {
+	if ri.credMemo.valid(a, r) {
+		return ri.credMemo.identity, true
+	}
+	resolve := ri.credentialResolver
+	if resolve == nil {
+		resolve = credentialPrincipalIdentityWithExpiry
+	}
+	identity, class, expiry, ok := resolve(a, r)
+	if !ok {
+		ri.credMemo = nil
+		return "", false
+	}
+	ri.credMemo = &credentialMemo{
+		headers: [2]string{r.Header.Get("Authorization"), r.Header.Get("X-API-Key")},
+		policy:  a, identity: identity, class: class, expires: expiry,
+	}
+	return identity, true
+}
+
 // principalFrom derives the caller's server-side identity for one request (#5561).
 //
 // The precedence rule is: IF THE CALLER IS ON THIS HOST, THE LOGIN MODEL IS THE
@@ -706,26 +726,6 @@ func (s *Server) reauthorizeInputs(r *http.Request, ri *requestIdentity) (*confi
 //
 // The ORDER in which its two inputs are obtained — the peer wait and the config
 // read — is argued on authorizeInputs, which is the only caller.
-func (s *Server) memoizedCredentialPrincipalUser(a AuthConfig, r *http.Request, ri *requestIdentity) (string, bool) {
-	if ri.credMemo.valid(a, r) {
-		return ri.credMemo.identity, true
-	}
-	resolve := ri.credentialResolver
-	if resolve == nil {
-		resolve = credentialPrincipalIdentityWithExpiry
-	}
-	identity, class, expiry, ok := resolve(a, r)
-	if !ok {
-		ri.credMemo = nil
-		return "", false
-	}
-	ri.credMemo = &credentialMemo{
-		headers: [2]string{r.Header.Get("Authorization"), r.Header.Get("X-API-Key")},
-		policy:  a, identity: identity, class: class, expires: expiry,
-	}
-	return identity, true
-}
-
 func (s *Server) principalFrom(r *http.Request, cfg *config.Config, ri *requestIdentity) authz.Principal {
 	// The listener's OWN authentication gate is evaluated exactly once, by
 	// dynamicAuthMiddleware, before this middleware is entered — which is
@@ -874,32 +874,6 @@ func credentialPrincipalUser(cfg AuthConfig, r *http.Request) (string, bool) {
 	return identity, ok
 }
 
-// mutationAuthzGuard rejects a state-changing request whose caller the server
-// cannot authorize (#5561). Safe methods pass through untouched.
-// readAuthz adjudicates a SAFE (read) request against restReadPermissions
-// (#6660) and either serves it or refuses it.
-//
-// It is deliberately SIMPLER than the mutation path above, and the difference is
-// the point rather than an omission. The mutation gate adjudicates TWICE and
-// drains the body between the two passes, because a caller owns its body and can
-// hold an authorization open for the whole read timeout. A GET has no body to
-// withhold: the handler is entered immediately, so there is no window between
-// the verdict and the action for a revocation to fall into. One pass is the
-// whole decision here.
-//
-// An UNGUARDED NON-API safe route is served, not refused -- the opposite of
-// the mutation gate's fail-closed default. That asymmetry is deliberate too.
-// /health is a safe route with no entry in the table and must keep
-// serving. So must /metrics on the unauthenticated loopback default;
-// on a credential-gated leg readAuthz prices /metrics at PermView
-// before this fall-through is reached (#16727). Inside the API
-// namespace the default is CLOSED (#9903
-// F-129): an /api/v1 path with no table entry is refused, because a NEW
-// read route added without a table entry would otherwise serve with no
-// authorization decision. TestEveryReadRouteHasAPermission_6660 enumerates
-// the mux and fails on any /api/v1 GET the table does not cover, moving
-// the registered-shape risk from runtime to the test suite; the runtime
-// deny covers the shapes no census sees.
 // readPermissionFor resolves the permission guarding a SAFE request, keyed on
 // (method, path), and adjudicates a non-GET safe method against the GET entry.
 //
@@ -1135,6 +1109,32 @@ func (s *Server) metricsCredentialPrincipal(r *http.Request) authz.Principal {
 	return authz.CredentialPrincipal(identity, class)
 }
 
+// mutationAuthzGuard rejects a state-changing request whose caller the server
+// cannot authorize (#5561). Safe methods pass through untouched.
+// readAuthz adjudicates a SAFE (read) request against restReadPermissions
+// (#6660) and either serves it or refuses it.
+//
+// It is deliberately SIMPLER than the mutation path above, and the difference is
+// the point rather than an omission. The mutation gate adjudicates TWICE and
+// drains the body between the two passes, because a caller owns its body and can
+// hold an authorization open for the whole read timeout. A GET has no body to
+// withhold: the handler is entered immediately, so there is no window between
+// the verdict and the action for a revocation to fall into. One pass is the
+// whole decision here.
+//
+// An UNGUARDED NON-API safe route is served, not refused -- the opposite of
+// the mutation gate's fail-closed default. That asymmetry is deliberate too.
+// /health is a safe route with no entry in the table and must keep
+// serving. So must /metrics on the unauthenticated loopback default;
+// on a credential-gated leg readAuthz prices /metrics at PermView
+// before this fall-through is reached (#16727). Inside the API
+// namespace the default is CLOSED (#9903
+// F-129): an /api/v1 path with no table entry is refused, because a NEW
+// read route added without a table entry would otherwise serve with no
+// authorization decision. TestEveryReadRouteHasAPermission_6660 enumerates
+// the mux and fails on any /api/v1 GET the table does not cover, moving
+// the registered-shape risk from runtime to the test suite; the runtime
+// deny covers the shapes no census sees.
 func (s *Server) mutationAuthzGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isSafeHTTPMethod(r.Method) {

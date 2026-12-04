@@ -441,33 +441,6 @@ func validateFlowTraceSizeFilesAST(nodes []*Node, prefix string, lenient bool) (
 // all three) via buildFlowSnapshot (Layer A coerceWireU16, #1977).
 var tcpMSSKinds = []string{"ipsec-vpn", "gre-in", "gre-out", "all-tcp"}
 
-// validateTCPMSSRanges is the #1979 Layer-B Tier-3 commit-time range gate
-// for `security flow tcp-mss {ipsec-vpn|gre-in|gre-out|all-tcp} <n>`. It is
-// the compiler AST pre-walk counterpart of validateVRRPTrackInterfaceAST:
-// tcp-mss's MSS value can live in EITHER the kind node's own flat Keys[1]
-// (`gre-in 1400`) OR a hierarchical `mss` sub-child (`gre-in { mss 1360; }`),
-// a dual value-location the declarative schema walker (SchemaValidate)
-// cannot express — so tcp-mss stays OPAQUE in setSchema and is validated
-// here instead.
-//
-// It range-checks the COMPILER-SELECTED token (selectMSSToken, shared with
-// parseMSSValue) against [64, 65535] — the Junos range (#15171 B19-01), not
-// just the Layer-A wire bound [0, 65535] (coerceWireU16 out-of-range -> 0).
-// mss 0 previously committed clean as unset (compileFlow's `v > 0` guard
-// stored nothing, so the clamp the operator configured silently did not
-// happen) and 1..63 were written into SYN MSS options (userspace
-// clamp_tcp_mss has no floor), collapsing throughput. Validating only the
-// selected value means a mixed shape like `gre-in 70000 { mss 1360; }`
-// PASSES (the compiler selects the child 1360; the flat 70000 is
-// discarded), exactly matching what compileFlow reads.
-//
-// Strict path (commit / commit-check, lenient=false): an out-of-range or
-// non-integer selected value is a hard compile error. Lenient path (load /
-// peer-sync, lenient=true): it is downgraded to a warning and Layer A coerces
-// it — a legacy persisted/peer config carrying `tcp-mss gre-in 70000` (a
-// value an older binary accepted) must still boot, exactly like the VRRP
-// lenient gate. Runs on the group-expanded tree so apply-groups-inherited
-// MSS values are covered.
 // tcpMSSOptionNodes returns the per-kind option nodes under a `tcp-mss` node,
 // in EITHER AST shape (#6564).
 //
@@ -509,6 +482,33 @@ func tcpMSSOptionNodes(mssNode *Node) []*Node {
 	return out
 }
 
+// validateTCPMSSRanges is the #1979 Layer-B Tier-3 commit-time range gate
+// for `security flow tcp-mss {ipsec-vpn|gre-in|gre-out|all-tcp} <n>`. It is
+// the compiler AST pre-walk counterpart of validateVRRPTrackInterfaceAST:
+// tcp-mss's MSS value can live in EITHER the kind node's own flat Keys[1]
+// (`gre-in 1400`) OR a hierarchical `mss` sub-child (`gre-in { mss 1360; }`),
+// a dual value-location the declarative schema walker (SchemaValidate)
+// cannot express — so tcp-mss stays OPAQUE in setSchema and is validated
+// here instead.
+//
+// It range-checks the COMPILER-SELECTED token (selectMSSToken, shared with
+// parseMSSValue) against [64, 65535] — the Junos range (#15171 B19-01), not
+// just the Layer-A wire bound [0, 65535] (coerceWireU16 out-of-range -> 0).
+// mss 0 previously committed clean as unset (compileFlow's `v > 0` guard
+// stored nothing, so the clamp the operator configured silently did not
+// happen) and 1..63 were written into SYN MSS options (userspace
+// clamp_tcp_mss has no floor), collapsing throughput. Validating only the
+// selected value means a mixed shape like `gre-in 70000 { mss 1360; }`
+// PASSES (the compiler selects the child 1360; the flat 70000 is
+// discarded), exactly matching what compileFlow reads.
+//
+// Strict path (commit / commit-check, lenient=false): an out-of-range or
+// non-integer selected value is a hard compile error. Lenient path (load /
+// peer-sync, lenient=true): it is downgraded to a warning and Layer A coerces
+// it — a legacy persisted/peer config carrying `tcp-mss gre-in 70000` (a
+// value an older binary accepted) must still boot, exactly like the VRRP
+// lenient gate. Runs on the group-expanded tree so apply-groups-inherited
+// MSS values are covered.
 func validateTCPMSSRanges(nodes []*Node, prefix string, lenient bool) ([]string, error) {
 	var warnings []string
 	for _, n := range nodes {

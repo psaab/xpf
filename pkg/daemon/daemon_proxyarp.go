@@ -360,23 +360,6 @@ func proxyARPResponderTargets(cfg *config.Config) map[string][]string {
 	return want
 }
 
-// retainUnresolvedProxyResponders carries the PRIOR responder state of every
-// interface in unresolved forward into the freshly-enabled set (#6536).
-//
-// unresolved holds the Linux netdev names of interfaces that are STILL
-// configured for proxy-arp but whose ifindex did not resolve on this pass. The
-// reconcile therefore could not enable (or even name) their responder, so they
-// are absent from enabled — the same shape a removed interface has. Feeding
-// that absence to diffProxyResponders would disable the responder sysctl on an
-// interface the operator still has configured, and drop it from the remembered
-// state so no later pass could ever tear it down. Retaining the prior families
-// keeps the interface as debt: the next reconcile that CAN resolve it either
-// re-asserts it (still configured) or, once it really leaves the config, tears
-// it down through the normal diff.
-//
-// An unresolved interface with no prior state contributes nothing: there is no
-// responder to preserve and nothing was forgotten. enabled is returned
-// unmodified in that case, and is never aliased to prior.
 // retainSuppressedProxySweepTargets keeps a SUPPRESSED interface in the
 // remembered proxy-responder set so the next reconcile still sweeps it (#9087).
 //
@@ -409,6 +392,23 @@ func retainSuppressedProxySweepTargets(enabled, prior map[string]map[int]struct{
 	return enabled
 }
 
+// retainUnresolvedProxyResponders carries the PRIOR responder state of every
+// interface in unresolved forward into the freshly-enabled set (#6536).
+//
+// unresolved holds the Linux netdev names of interfaces that are STILL
+// configured for proxy-arp but whose ifindex did not resolve on this pass. The
+// reconcile therefore could not enable (or even name) their responder, so they
+// are absent from enabled — the same shape a removed interface has. Feeding
+// that absence to diffProxyResponders would disable the responder sysctl on an
+// interface the operator still has configured, and drop it from the remembered
+// state so no later pass could ever tear it down. Retaining the prior families
+// keeps the interface as debt: the next reconcile that CAN resolve it either
+// re-asserts it (still configured) or, once it really leaves the config, tears
+// it down through the normal diff.
+//
+// An unresolved interface with no prior state contributes nothing: there is no
+// responder to preserve and nothing was forgotten. enabled is returned
+// unmodified in that case, and is never aliased to prior.
 func retainUnresolvedProxyResponders(enabled, prior map[string]map[int]struct{}, unresolved []string) map[string]map[int]struct{} {
 	for _, iface := range unresolved {
 		priorFams := prior[iface]

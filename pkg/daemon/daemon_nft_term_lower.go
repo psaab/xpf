@@ -255,6 +255,23 @@ const nftRefuseUnrepresentableFrom = `comment "unrepresentable from" __xpf_refus
 // than silently widening the rule (#13955).
 const nftRefuseIPv4Lo0Fragment = `comment "IPv4 lo0 fragment match unavailable after defragmentation" __xpf_refuse_ipv4_lo0_fragment__`
 
+// nftRulesFromTerm converts a firewall filter term to the nftables rule lines
+// that mirror it onto the kernel lo0 input chain. It returns a slice because a
+// single term can lower to ZERO rules (a match-nothing or a pure fall-through
+// with no honored modifier), ONE rule (the common accept/discard/modifier-only
+// case), or TWO rules (a faithful `reject` — a TCP RST plus an ICMP/ICMPv6
+// admin-prohibited reply, #3445 H10). prefixLists expands source-prefix-list and
+// destination-prefix-list references.
+//
+// #3445 modifier policy: the `then` modifiers nft CAN honor on a `hook input`
+// chain are emitted (`then log`/`then syslog` -> nft `log`; `then count <name>`
+// -> a named nft `counter`). The modifiers nft CANNOT faithfully honor on the
+// host-inbound mirror (policer rate-limit, dscp-rewrite, forwarding-class,
+// loss-priority CoS marking) are NOT silently dropped here — a commit-time
+// WARNING names each such term+modifier (config.validateLo0FilterKernelMirror
+// Warnings for policer/dscp-rewrite/forwarding-class, and the pre-existing #2507
+// loss-priority warning), so the operator knows the kernel path will not enforce
+// them. See pkg/daemon/README.md "lo0 input filter".
 func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixLists map[string]*config.PrefixList) []string {
 	var parts []string
 

@@ -2297,17 +2297,6 @@ func (m *SurfaceAManager) clearOrphan(owned ownedRecord) {
 	delete(m.orphans, orphanKey(owned))
 }
 
-// recordScopeError records a failure on a scope and advances its flat error
-// backoff (inadyn idea #8): nextEligible = now + backoff, doubling from
-// surfaceABaseBackoff up to the cap. Surfaced via lastErr for observability.
-//
-// Shared by the publish AND both withdraw paths (#2813): a scope is only ever a
-// publish OR a withdraw candidate at one time, so one per-scope backoff slot is
-// correct. fqdn is for the log line; maxBackoff is the per-binding cap (0 ⇒ the
-// package default, which is what the gone-from-config withdraw uses since its
-// binding — and its configured cap — is gone). fromWithdraw tags which wire op
-// armed the backoff (#4423 M03) so the window gates only that op and does not
-// delay the OTHER op when the observed intent flips.
 // scrubLastErrorText renders an error string safe for LastError/journald
 // (#16440): any verbatim rfc2136 update-server with userinfo inside it is
 // RedactURL-rendered. The server is identified from the scope's provider
@@ -2351,6 +2340,17 @@ func scrubUserinfoInText(s string) string {
 	return strings.Join(fields, " ")
 }
 
+// recordScopeError records a failure on a scope and advances its flat error
+// backoff (inadyn idea #8): nextEligible = now + backoff, doubling from
+// surfaceABaseBackoff up to the cap. Surfaced via lastErr for observability.
+//
+// Shared by the publish AND both withdraw paths (#2813): a scope is only ever a
+// publish OR a withdraw candidate at one time, so one per-scope backoff slot is
+// correct. fqdn is for the log line; maxBackoff is the per-binding cap (0 ⇒ the
+// package default, which is what the gone-from-config withdraw uses since its
+// binding — and its configured cap — is gone). fromWithdraw tags which wire op
+// armed the backoff (#4423 M03) so the window gates only that op and does not
+// delay the OTHER op when the observed intent flips.
 func (m *SurfaceAManager) recordScopeError(rt *surfaceAState, fqdn string, maxBackoff time.Duration, err error, now time.Time, fromWithdraw bool) {
 	if maxBackoff <= 0 {
 		maxBackoff = defaultErrorBackoffMax

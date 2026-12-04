@@ -1156,17 +1156,6 @@ func IsUsableIPsecEndpointList(s string) bool {
 	return AreUsableIPsecEndpoints(SplitIPsecEndpointList(s))
 }
 
-// IsUsableIPsecEndpoint reports whether s is something strongSwan can
-// place in a swanctl `remote_addrs` directly: a literal IP address, or a
-// plausible dotted DNS hostname / FQDN. It deliberately REJECTS a bare
-// config-object name with no hostname structure (e.g. a typo'd gateway
-// reference such as `gw-to-hq`), so such a name is caught at commit
-// rather than DNS-probed forever at runtime (#2074).
-//
-// It lives in pkg/config so that both the commit-time validator
-// (validateIPsecGatewayReferencesStrict, pkg/config) and the swanctl
-// render belt (pkg/ipsec, which imports pkg/config) share one predicate
-// with no import cycle.
 // IsAnyIPsecSelector reports whether s is an ID_ANY spelling: a selector
 // that discriminates no peer at all (#16845). The empty string, the
 // strongSwan wildcards "%any"/"%any6"/"*", and any unspecified IP
@@ -1245,6 +1234,17 @@ func HasDiscriminatingIPsecAddress(list string) bool {
 	return HasDiscriminatingIPsecAddresses(SplitIPsecEndpointList(list))
 }
 
+// IsUsableIPsecEndpoint reports whether s is something strongSwan can
+// place in a swanctl `remote_addrs` directly: a literal IP address, or a
+// plausible dotted DNS hostname / FQDN. It deliberately REJECTS a bare
+// config-object name with no hostname structure (e.g. a typo'd gateway
+// reference such as `gw-to-hq`), so such a name is caught at commit
+// rather than DNS-probed forever at runtime (#2074).
+//
+// It lives in pkg/config so that both the commit-time validator
+// (validateIPsecGatewayReferencesStrict, pkg/config) and the swanctl
+// render belt (pkg/ipsec, which imports pkg/config) share one predicate
+// with no import cycle.
 func IsUsableIPsecEndpoint(s string) bool {
 	if s == "" {
 		return false

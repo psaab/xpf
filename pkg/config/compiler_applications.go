@@ -1464,6 +1464,9 @@ func validateProtocol(proto string) error {
 	return nil
 }
 
+// nodeVal returns the value for a property node, handling both AST shapes.
+// Hierarchical: Keys: ["prop", "value"] → returns "value"
+// Flat set:     Keys: ["prop"], Children: [Node{Keys:["value"]}] → returns "value"
 func nodeVal(n *Node) string {
 	if len(n.Keys) >= 2 {
 		return n.Keys[1]

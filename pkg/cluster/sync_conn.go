@@ -185,60 +185,6 @@ func (s *SessionSync) connIsCurrentIncarnationLocked(conn net.Conn) bool {
 	}
 }
 
-// evictStaleIncarnationConnsLocked closes and clears every fabric slot other
-// than keepIdx whose incarnation stamp is no longer current, and reports whether
-// it evicted anything. The caller must hold s.mu and must have already advanced
-// peerIncarnation; keepIdx is the slot holding the connection that caused the
-// advance, which has not been stamped yet.
-//
-// #5718 fold r4b. preferredFabricLocked fixed which connection outbound traffic
-// SELECTS. It did not change what is installed, and three other paths read raw
-// slot occupancy — so the retired incarnation's socket, ESTABLISHED forever
-// because a hard reboot sends no FIN/RST, keeps speaking for a dead process:
-//
-//   - handleDisconnect computes `connected := s.conn0 != nil || s.conn1 != nil`.
-//     When the one LIVE connection later drops it therefore takes the "still
-//     connected" branch: stats.Connected stays true (so PeerHealthy reports a
-//     healthy peer with zero live connections, since the incarnation advance
-//     already cleared the capability latch that gates its silence check),
-//     barrier and failover waiters are never released with
-//     failoverAckDisconnected and block until their own timeouts,
-//     OnPeerDisconnected never fires, and the in-progress bulk receive is never
-//     reset.
-//   - fabricConnectLoop skips a fabric whose slot is non-nil, so the link to
-//     the new peer process is never redialled there and the cluster silently
-//     runs on one fabric.
-//   - installConn's d.wasDisconnected needs BOTH slots nil, so the
-//     full-disconnect cold-prime edge cannot be reached while the corpse sits
-//     in a slot.
-//
-// Nothing else removes it either: receiveLoop's missed-heartbeat teardown is
-// gated on peerHeartbeatAckEver, which the incarnation advance just cleared, so
-// identifying the connection as retired is precisely what disarmed its only
-// eviction path. Evicting here restores the invariant all three readers already
-// assume — installed means "belongs to the peer incarnation in force" — in one
-// place, instead of teaching each reader separately to consult a generation.
-//
-// The evicted connection's receiveLoop wakes on the closed socket and calls
-// handleDisconnect, which finds the slot already cleared and returns down its
-// stale-disconnect branch, so the eviction is not double-counted.
-//
-// Cost of a false positive: a supersession that is really the same peer process
-// re-dialling a half-open socket also drops the other fabric, which
-// fabricConnectLoop redials within a second, plus one redundant authoritative
-// bulk. That is the same "correctness over the optimization" trade #5480 already
-// took, and it CONVERGES — the pre-eviction shape did not, because the retired
-// socket stayed installed and un-evictable until TCP finally gave up
-// retransmitting, which is minutes.
-//
-// KNOWN-INCOMPLETE (#6910, blocked on #6669): this only fires when installConn
-// classifies a SUPERSESSION, and occupancy-based classification cannot see a
-// reboot whose replacement enters through an EMPTY alternate slot — the target
-// slot is empty, so supersededCurrent is false, nothing is evicted and no
-// cold-prime is armed. That shape is observationally identical to the routine
-// case (the same process bringing up its second fabric), so it is not fixable
-// here: it needs the peer-supplied boot epoch #6669 signs into the heartbeat.
-// See pkg/cluster/README.md for the full sequence and which half self-heals.
 // applyPeerIncarnationSwitchLocked retires the previous peer incarnation when
 // the peer's own BOOT ID proves it rebooted (#6910, on #5084's signal).
 //
@@ -531,6 +477,19 @@ func (s *SessionSync) classifyPrimeLocked(conn net.Conn, switched, priorKnown bo
 	return c
 }
 
+// rebaseEpochBaselineLocked records the current boot-epoch floor as the baseline
+// for the incarnation now current (#7762). A no-op when the source is unwired or
+// the floor is not yet latched — an unlatched floor is 0 and recording it would
+// poison the comparison, exactly as in peerEpochRebootLocked. Caller holds s.mu.
+func (s *SessionSync) rebaseEpochBaselineLocked() {
+	if s.PeerBootEpochFn == nil {
+		return
+	}
+	if epoch, latched := s.PeerBootEpochFn(); latched {
+		s.peerEpochAtIncarnation = epoch
+	}
+}
+
 // peerEpochRebootLocked reports whether the peer's boot epoch has RAISED since
 // the current peerIncarnation was established, and records the observation
 // (#7762). Caller must hold s.mu.
@@ -558,20 +517,6 @@ func (s *SessionSync) classifyPrimeLocked(conn net.Conn, switched, priorKnown bo
 //     baseline. The first observation records without classifying: there is
 //     nothing to compare against, and treating "first ever epoch" as a reboot
 //     would evict a healthy peer's second fabric on the first heartbeat.
-//
-// rebaseEpochBaselineLocked records the current boot-epoch floor as the baseline
-// for the incarnation now current (#7762). A no-op when the source is unwired or
-// the floor is not yet latched — an unlatched floor is 0 and recording it would
-// poison the comparison, exactly as in peerEpochRebootLocked. Caller holds s.mu.
-func (s *SessionSync) rebaseEpochBaselineLocked() {
-	if s.PeerBootEpochFn == nil {
-		return
-	}
-	if epoch, latched := s.PeerBootEpochFn(); latched {
-		s.peerEpochAtIncarnation = epoch
-	}
-}
-
 func (s *SessionSync) peerEpochRebootLocked() bool {
 	if s.PeerBootEpochFn == nil {
 		return false
@@ -699,9 +644,64 @@ func (s *SessionSync) installedPeerIdentityLocked(retired peerProcessIdentity) p
 	return peerProcessIdentity{}
 }
 
-// evictStaleIncarnationConnsLocked retires stale slots while preserving a
+// evictStaleIncarnationConnsLocked closes and clears every fabric slot other
+// than keepIdx whose incarnation stamp is no longer current, and reports whether
+// it evicted anything. The caller must hold s.mu and must have already advanced
+// peerIncarnation; keepIdx is the slot holding the connection that caused the
+// advance, which has not been stamped yet.
+//
+// #5718 fold r4b. preferredFabricLocked fixed which connection outbound traffic
+// SELECTS. It did not change what is installed, and three other paths read raw
+// slot occupancy — so the retired incarnation's socket, ESTABLISHED forever
+// because a hard reboot sends no FIN/RST, keeps speaking for a dead process:
+//
+//   - handleDisconnect computes `connected := s.conn0 != nil || s.conn1 != nil`.
+//     When the one LIVE connection later drops it therefore takes the "still
+//     connected" branch: stats.Connected stays true (so PeerHealthy reports a
+//     healthy peer with zero live connections, since the incarnation advance
+//     already cleared the capability latch that gates its silence check),
+//     barrier and failover waiters are never released with
+//     failoverAckDisconnected and block until their own timeouts,
+//     OnPeerDisconnected never fires, and the in-progress bulk receive is never
+//     reset.
+//   - fabricConnectLoop skips a fabric whose slot is non-nil, so the link to
+//     the new peer process is never redialled there and the cluster silently
+//     runs on one fabric.
+//   - installConn's d.wasDisconnected needs BOTH slots nil, so the
+//     full-disconnect cold-prime edge cannot be reached while the corpse sits
+//     in a slot.
+//
+// Nothing else removes it either: receiveLoop's missed-heartbeat teardown is
+// gated on peerHeartbeatAckEver, which the incarnation advance just cleared, so
+// identifying the connection as retired is precisely what disarmed its only
+// eviction path. Evicting here restores the invariant all three readers already
+// assume — installed means "belongs to the peer incarnation in force" — in one
+// place, instead of teaching each reader separately to consult a generation.
+//
+// The evicted connection's receiveLoop wakes on the closed socket and calls
+// handleDisconnect, which finds the slot already cleared and returns down its
+// stale-disconnect branch, so the eviction is not double-counted.
+//
+// Cost of a false positive: a supersession that is really the same peer process
+// re-dialling a half-open socket also drops the other fabric, which
+// fabricConnectLoop redials within a second, plus one redundant authoritative
+// bulk. That is the same "correctness over the optimization" trade #5480 already
+// took, and it CONVERGES — the pre-eviction shape did not, because the retired
+// socket stayed installed and un-evictable until TCP finally gave up
+// retransmitting, which is minutes.
+//
+// KNOWN-INCOMPLETE (#6910, blocked on #6669): this only fires when installConn
+// classifies a SUPERSESSION, and occupancy-based classification cannot see a
+// reboot whose replacement enters through an EMPTY alternate slot — the target
+// slot is empty, so supersededCurrent is false, nothing is evicted and no
+// cold-prime is armed. That shape is observationally identical to the routine
+// case (the same process bringing up its second fabric), so it is not fixable
+// here: it needs the peer-supplied boot epoch #6669 signs into the heartbeat.
+// See pkg/cluster/README.md for the full sequence and which half self-heals.
+//
+// Process-identity preservation (#9818): retires stale slots while preserving a
 // connection that announced a DIFFERENT process identity before the retirement
-// evidence arrived (#9818). An unattributed connection keeps the old stamp-based
+// evidence arrived. An unattributed connection keeps the old stamp-based
 // behavior and is evicted as a genuine corpse.
 func (s *SessionSync) evictStaleIncarnationConnsLocked(keepIdx int, identities ...peerProcessIdentity) bool {
 	retiredIdentity := s.peerIdentity

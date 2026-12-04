@@ -41,42 +41,6 @@ func rekeyBracketProvenance(n *Node, changed bool) {
 	n.setKeysBracketed(nil, false)
 }
 
-// CopyPath copies a subtree from src to dst, replacing the source node's keys
-// with the destination's last N keys (N = len(sourceNode.Keys)).
-//
-// Both the source node and the destination PARENT are resolved by FULL identity
-// via the longest-consumed-match navigator (findNodeWithParent / childrenAtPath) —
-// the SAME resolver RenamePath uses — NOT the first-keyword-match insertNode the
-// pre-#5822 implementation used. insertNode stopped at the FIRST child whose
-// first keyword matched (historical pre-#15195 matchNodeKeys returned a 1-key
-// partial match when the keyword matched but later keys differed), so a copy
-// whose destination parent was
-// a NON-FIRST same-keyword sibling — e.g. `copy ... to policy Z` with siblings
-// [policy A, policy B, policy Z] — descended into `policy A` and inserted the
-// clone under the WRONG subtree (insertion-order dependent). This is the copy-side
-// sibling of the #3982 rename-side fix; keeping two navigators with different
-// ambiguity semantics WAS the bug, so insertNode is removed and both edit paths
-// now share one resolver.
-//
-// Collision + atomicity: a copy whose new identity already exists under the
-// destination parent is REJECTED (not silently merged or duplicated), mirroring
-// RenamePath's collision guard. The destination parent is resolved and the
-// collision checked BEFORE any mutation, and the source is cloned only after both
-// pass, so a failed copy (missing destination parent OR collision) leaves the
-// tree byte-for-byte unchanged. A missing destination parent wraps ErrPathNotFound
-// so callers can classify it with errors.Is.
-// #15237 A53-04: a bare destination (`len(dst)==nk`, e.g. the Junos
-// form `rename … policy deny-ssh to policy deny-ssh-v2` typed from
-// the zone-pair cursor, or `copy interfaces ge-0/0/0 to ge-0/0/2`)
-// names a NEW IDENTITY UNDER THE SOURCE PARENT, not a node at the
-// tree root. Previously dstParentPath was empty in that case, so the
-// clone/renamed node landed at the root as a junk top-level stanza
-// (`policy deny-ssh-v2`, `ge-0/0/2`) that commit check refused — and
-// an operator "fixing" the error by deleting the junk deleted the
-// moved policy. BareDestinationParent resolves that case; any other
-// destination keeps its explicit parent, and the existing
-// longest-match parent resolution + collision guard still apply.
-//
 // BareDestinationParent returns the destination parent path for a
 // copy/rename: dst[:len(dst)-nk], except that a bare destination
 // (empty parent) inherits the source parent path.
@@ -196,6 +160,41 @@ func PrependEditPathForCopyDst(editPath, src, dst []string) []string {
 	return append(append([]string{}, editPath...), dst...)
 }
 
+// CopyPath copies a subtree from src to dst, replacing the source node's keys
+// with the destination's last N keys (N = len(sourceNode.Keys)).
+//
+// Both the source node and the destination PARENT are resolved by FULL identity
+// via the longest-consumed-match navigator (findNodeWithParent / childrenAtPath) —
+// the SAME resolver RenamePath uses — NOT the first-keyword-match insertNode the
+// pre-#5822 implementation used. insertNode stopped at the FIRST child whose
+// first keyword matched (historical pre-#15195 matchNodeKeys returned a 1-key
+// partial match when the keyword matched but later keys differed), so a copy
+// whose destination parent was
+// a NON-FIRST same-keyword sibling — e.g. `copy ... to policy Z` with siblings
+// [policy A, policy B, policy Z] — descended into `policy A` and inserted the
+// clone under the WRONG subtree (insertion-order dependent). This is the copy-side
+// sibling of the #3982 rename-side fix; keeping two navigators with different
+// ambiguity semantics WAS the bug, so insertNode is removed and both edit paths
+// now share one resolver.
+//
+// Collision + atomicity: a copy whose new identity already exists under the
+// destination parent is REJECTED (not silently merged or duplicated), mirroring
+// RenamePath's collision guard. The destination parent is resolved and the
+// collision checked BEFORE any mutation, and the source is cloned only after both
+// pass, so a failed copy (missing destination parent OR collision) leaves the
+// tree byte-for-byte unchanged. A missing destination parent wraps ErrPathNotFound
+// so callers can classify it with errors.Is.
+// #15237 A53-04: a bare destination (`len(dst)==nk`, e.g. the Junos
+// form `rename … policy deny-ssh to policy deny-ssh-v2` typed from
+// the zone-pair cursor, or `copy interfaces ge-0/0/0 to ge-0/0/2`)
+// names a NEW IDENTITY UNDER THE SOURCE PARENT, not a node at the
+// tree root. Previously dstParentPath was empty in that case, so the
+// clone/renamed node landed at the root as a junk top-level stanza
+// (`policy deny-ssh-v2`, `ge-0/0/2`) that commit check refused — and
+// an operator "fixing" the error by deleting the junk deleted the
+// moved policy. BareDestinationParent resolves that case; any other
+// destination keeps its explicit parent, and the existing
+// longest-match parent resolution + collision guard still apply.
 func (t *ConfigTree) CopyPath(src, dst []string) error {
 	if len(src) == 0 || len(dst) == 0 {
 		return fmt.Errorf("empty path")

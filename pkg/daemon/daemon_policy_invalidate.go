@@ -974,19 +974,6 @@ func policySchedulerBecameInactive(oldPol, newPol *config.Policy, oldSched, newS
 	return wasActive && nowInactive
 }
 
-// policyMatchOrActionChanged reports whether two same-identity policies differ
-// in a way that changes the verdict for an in-progress session: the terminal
-// ACTION (permit/deny/reject) or any MATCH predicate (source/destination
-// addresses, applications, the address-excluded senses, or a global policy's
-// from/to zone scope). Address and application lists are compared as SETS so a
-// pure reordering — which does not change what the policy matches — does not
-// trigger a needless session clear. Non-verdict attributes (description, count,
-// log) are intentionally ignored: they do not affect whether a live session
-// should still be permitted. scheduler-name is NOT ignored — it gates
-// fail-closed enforcement (policyRuleInactive), so a scheduler active->inactive
-// transition is handled separately by policySchedulerBecameInactive (#4343),
-// which needs the runtime scheduler active-state and so cannot be decided from
-// the two Policy structs alone.
 // policyReferencedObjectChanged reports whether the RESOLVED form of a policy
 // changed while its own match/action text did not -- the `extensive` case
 // (#8993). It is the third arm of the modified-policy test and fires only when
@@ -1015,6 +1002,19 @@ func policyReferencedObjectChanged(newCfg *config.Config, key string, oldResolve
 	return oldFP != newFP
 }
 
+// policyMatchOrActionChanged reports whether two same-identity policies differ
+// in a way that changes the verdict for an in-progress session: the terminal
+// ACTION (permit/deny/reject) or any MATCH predicate (source/destination
+// addresses, applications, the address-excluded senses, or a global policy's
+// from/to zone scope). Address and application lists are compared as SETS so a
+// pure reordering — which does not change what the policy matches — does not
+// trigger a needless session clear. Non-verdict attributes (description, count,
+// log) are intentionally ignored: they do not affect whether a live session
+// should still be permitted. scheduler-name is NOT ignored — it gates
+// fail-closed enforcement (policyRuleInactive), so a scheduler active->inactive
+// transition is handled separately by policySchedulerBecameInactive (#4343),
+// which needs the runtime scheduler active-state and so cannot be decided from
+// the two Policy structs alone.
 func policyMatchOrActionChanged(oldPol, newPol *config.Policy) bool {
 	if oldPol.Action != newPol.Action {
 		return true

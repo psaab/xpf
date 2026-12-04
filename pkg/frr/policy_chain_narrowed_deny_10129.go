@@ -22,11 +22,6 @@ func narrowedAliasName10129(kept []string) string {
 	return strings.Join(kept, "-") + narrowedAliasSuffix10129
 }
 
-// narrowedSurvivorShape10129 classifies the surviving member chain for
-// measurement and rollout. The shape is intentionally separate from
-// GhostsAreSuffix: member position decides whether synthesis deletes later
-// survivors, while the survivor body decides whether a trailing deny is
-// reachable.
 // policyTermHasAuthoredMatch10129 mirrors every PolicyTerm field that can
 // produce a rendered match clause. A term with any one of these fields is not
 // treated as match-all by the rollout classifier, even if a lenient render

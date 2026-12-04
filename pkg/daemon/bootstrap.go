@@ -614,12 +614,6 @@ func summarizeBootstrapTeardown(steps []bootstrapTeardownStep) (err error, degra
 	return errors.Join(errs...), true
 }
 
-// runBootstrapTeardownSteps performs the real, best-effort teardown of the
-// first-confirmed-commit bootstrap rollback (#5868) and returns the per-step
-// outcomes for the caller to aggregate. EVERY step is attempted regardless of
-// earlier failures — a bootstrap rollback tears down as much as it can — but
-// failures are captured (not discarded) so the caller can report DEGRADED.
-// Runs under the caller's d.applySem.
 // withdrawAbandonedServicesForBootstrap retires the abandoned config's
 // LAN-facing service claims on entry to the bootstrap safe state (#16678):
 // the Router Advertisement senders, the Kea DHCP server units and the DHCP
@@ -1158,14 +1152,6 @@ func (d *Daemon) loadBootstrapLifelineSnapshot() (snapshot []byte, generation st
 	return append([]byte(nil), record.Network...), record.Generation, record.Present, true, false
 }
 
-// loadBootstrapLifelineRename reads the early #17755 record first, then the
-// embedded #16675 pair written by older daemon versions. Both are bound to
-// the generation whose first-commit teardown is being recovered. An early
-// record that is present but invalid (stale generation, corrupt, oversized)
-// must not shadow the embedded pair: a PostRenameSyncError can leave a
-// durable sidecar whose generation a restart no longer accepts, while the
-// later snapshot persisted the pair under the teardown generation. An
-// UNREADABLE early record (non-ErrNotExist read failure) stays fail-closed.
 func (d *Daemon) validLifelineRenamePair(generation, kernel, logical string) (string, string) {
 	if generation == "" || generation != d.store.FirstCommitTeardownGeneration() ||
 		kernel == "" || logical == "" || kernel == logical {
@@ -1178,6 +1164,14 @@ func (d *Daemon) validLifelineRenamePair(generation, kernel, logical string) (st
 // teardown from the early #17755 record, falling back to the embedded pair
 // in the durable snapshot on any absence or validation failure of the early
 // record. Returns ("","") when neither yields an authentic pair.
+//
+// Both records are bound to the generation whose first-commit teardown is
+// being recovered. An early record that is present but invalid (stale
+// generation, corrupt, oversized) must not shadow the embedded pair: a
+// PostRenameSyncError can leave a durable sidecar whose generation a restart
+// no longer accepts, while the later snapshot persisted the pair under the
+// teardown generation. An UNREADABLE early record (non-ErrNotExist read
+// failure) stays fail-closed.
 func (d *Daemon) loadBootstrapLifelineRename() (kernel, logical string) {
 	if d.store == nil || !d.store.FirstCommitTeardownOwed() {
 		return "", ""
@@ -1516,6 +1510,12 @@ func (d *Daemon) clearBootstrapLifelineRenameGeneration(generation string) {
 	d.bootstrapLifelineMu.Unlock()
 }
 
+// runBootstrapTeardownSteps performs the real, best-effort teardown of the
+// first-confirmed-commit bootstrap rollback (#5868) and returns the per-step
+// outcomes for the caller to aggregate. EVERY step is attempted regardless of
+// earlier failures — a bootstrap rollback tears down as much as it can — but
+// failures are captured (not discarded) so the caller can report DEGRADED.
+// Runs under the caller's d.applySem.
 func (d *Daemon) runBootstrapTeardownSteps(restoreLifeline bool) []bootstrapTeardownStep {
 	steps := make([]bootstrapTeardownStep, 0, 3)
 

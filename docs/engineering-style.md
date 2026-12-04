@@ -1280,11 +1280,15 @@ that change's rationale is rewritten.
   So: **when a comment is load-bearing for your change, read the code it
   describes.** If it is stale, annotate it as historical rather than
   deleting it — the next reader needs to know it *was* true, not merely
-  that it is gone. Note the failure mode this shares with a refuted
-  finding whose refutation never reached the code: in #6807 the review
-  had *disproven* the repo's FRR permit-all model, and the repo's own
-  comments and tests still asserted it — so a reader had not a neutral
-  prior but a confidently wrong one, with every local check agreeing.
+  that it is gone. When adding a helper next to existing code, insert
+  the new declaration above an existing doc block or below the existing
+  function — never between a doc block and its declaration, which glues
+  the owner's contract onto the wrong symbol. Note the failure mode this
+  shares with a refuted finding whose refutation never reached the code:
+  in #6807 the review had *disproven* the repo's FRR permit-all model,
+  and the repo's own comments and tests still asserted it — so a reader
+  had not a neutral prior but a confidently wrong one, with every local
+  check agreeing.
 - **An agreement test cannot see a defect the two sides SHARE.** The
   #6806 lo0 parity gate compares the netlink installer against the text
   oracle. Both dropped an unresolvable token, so they agreed perfectly

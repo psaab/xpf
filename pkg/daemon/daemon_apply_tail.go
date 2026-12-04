@@ -788,11 +788,6 @@ func (d *Daemon) reconcileDHCPRelay(cfg *config.Config) error {
 	return d.dhcpRelay.Apply(ctx, cfg.ForwardingOptions.DHCPRelay)
 }
 
-// effectiveLLDPConfig translates the typed `protocols lldp` stanza into the
-// lldp.LLDPConfig the manager consumes, or returns nil when LLDP is disabled,
-// empty, or absent (the "stop the service" signal). It is the single mapping
-// used by both boot and the day-2 reconcile, so the diff-guard in reconcileLLDP
-// compares like-for-like.
 // effectiveLLDPConfigChecked is effectiveLLDPConfig plus the #14617
 // `interface all { disable; }` rejection: expanding "every interface,
 // disabled" silently to silence would invert the wildcard's meaning,
@@ -810,6 +805,11 @@ func effectiveLLDPConfigChecked(cfg *config.Config) (*lldp.LLDPConfig, bool) {
 	return effectiveLLDPConfig(cfg), true
 }
 
+// effectiveLLDPConfig translates the typed `protocols lldp` stanza into the
+// lldp.LLDPConfig the manager consumes, or returns nil when LLDP is disabled,
+// empty, or absent (the "stop the service" signal). It is the single mapping
+// used by both boot and the day-2 reconcile, so the diff-guard in reconcileLLDP
+// compares like-for-like.
 func effectiveLLDPConfig(cfg *config.Config) *lldp.LLDPConfig {
 	if cfg == nil || cfg.Protocols.LLDP == nil ||
 		cfg.Protocols.LLDP.Disable || len(cfg.Protocols.LLDP.Interfaces) == 0 {

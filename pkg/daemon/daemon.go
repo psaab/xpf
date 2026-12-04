@@ -2565,10 +2565,6 @@ func parseNodeIDFileContent(s string) (int, bool) {
 	return n, true
 }
 
-// New creates a new Daemon. It fails when the config store cannot be
-// constructed (#1893 — the store is fail-closed on an unusable
-// .configdb): a daemon that cannot persist configuration must not
-// boot pretending otherwise.
 // signalFatal reports a condition that must end the daemon. Non-blocking and
 // single-shot: a full channel means a fatal is already in flight, and the
 // shutdown it triggers is the same one this call wanted (#8233).
@@ -2582,6 +2578,10 @@ func (d *Daemon) signalFatal(err error) {
 	}
 }
 
+// New creates a new Daemon. It fails when the config store cannot be
+// constructed (#1893 — the store is fail-closed on an unusable
+// .configdb): a daemon that cannot persist configuration must not
+// boot pretending otherwise.
 func New(opts Options) (*Daemon, error) {
 	if opts.ConfigFile == "" {
 		opts.ConfigFile = defaultConfigFile

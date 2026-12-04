@@ -154,11 +154,8 @@ func routingThenPeerKeepsNext15259(peer *Node, children []*Node) bool {
 	return false
 }
 
-// dropConflictingTerminalThen14418 filters a group terminal action that
-// conflicts with the inline peer's (caller passes clones, so the group
-// source is never mutated). thenActionKeys14418 returns the action heads
-// of a `then` node in either spelling: braced children, or packed
-// `then accept` (Keys[1]).
+// thenActionKeys14418 returns the action heads of a `then` node in either
+// spelling: braced children, or packed `then accept` (Keys[1]).
 func thenActionKeys14418(c *Node) []string {
 	if c == nil || len(c.Keys) == 0 || c.Keys[0] != "then" {
 		return nil
@@ -178,6 +175,9 @@ func thenActionKeys14418(c *Node) []string {
 	return nil
 }
 
+// dropConflictingTerminalThen14418 filters a group terminal action that
+// conflicts with the inline peer's (caller passes clones, so the group
+// source is never mutated).
 func dropConflictingTerminalThen14418(peer *Node, children []*Node) []*Node {
 	if routingThenPeerKeepsNext15259(peer, children) {
 		return children

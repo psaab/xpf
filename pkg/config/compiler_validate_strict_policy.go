@@ -8,23 +8,6 @@ import (
 	"strings"
 )
 
-// validatePolicyMatchAddressesStrict hard-rejects a policy
-// source-address / destination-address token that is neither a known
-// address-book name (Address or AddressSet), a policy match-all keyword, nor a
-// parseable CIDR / bare IP (#2008). Such a token (a typo) reaches the
-// dataplane as an opaque string, fails CIDR/IP parsing in the Rust
-// literal parser, and is silently dropped to an empty set. Under
-// `*-address-excluded` inversion an empty set evaluates to MATCH-ALL —
-// a silent fail-open security bypass (a policy meant to exclude one
-// address ends up matching every address). Failing the typo at commit
-// turns the bypass into an operator-visible error.
-//
-// Legitimate forms accepted: address-book names, `any`, family-scoped keywords
-// `any-ipv4` / `any4` and `any-ipv6` / `any6`, literal CIDRs, and bare IPv4 / IPv6
-// addresses. The snapshot builder lowers the family keywords to `0.0.0.0/0` /
-// `::/0`. Junos address RANGES are an address-book construct (expanded to /32s
-// under the book) and are referenced from a policy only by book NAME, so no range
-// form reaches this token list.
 // policyMatchNamedAddressRefs collects every NAME that is a valid non-literal
 // policy source/destination-address reference: an address-book entry (an
 // Address or an AddressSet, global or already folded from a zone-local book)
@@ -88,6 +71,23 @@ func policyMatchAddressTokenRecognized(tok string, named map[string]bool) bool {
 	return net.ParseIP(tok) != nil
 }
 
+// validatePolicyMatchAddressesStrict hard-rejects a policy
+// source-address / destination-address token that is neither a known
+// address-book name (Address or AddressSet), a policy match-all keyword, nor a
+// parseable CIDR / bare IP (#2008). Such a token (a typo) reaches the
+// dataplane as an opaque string, fails CIDR/IP parsing in the Rust
+// literal parser, and is silently dropped to an empty set. Under
+// `*-address-excluded` inversion an empty set evaluates to MATCH-ALL —
+// a silent fail-open security bypass (a policy meant to exclude one
+// address ends up matching every address). Failing the typo at commit
+// turns the bypass into an operator-visible error.
+//
+// Legitimate forms accepted: address-book names, `any`, family-scoped keywords
+// `any-ipv4` / `any4` and `any-ipv6` / `any6`, literal CIDRs, and bare IPv4 / IPv6
+// addresses. The snapshot builder lowers the family keywords to `0.0.0.0/0` /
+// `::/0`. Junos address RANGES are an address-book construct (expanded to /32s
+// under the book) and are referenced from a policy only by book NAME, so no range
+// form reaches this token list.
 func validatePolicyMatchAddressesStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil
@@ -855,44 +855,6 @@ func validatePolicyZoneReferencesStrict(cfg *Config) error {
 	return nil
 }
 
-// validateDuplicatePolicyNamesStrict hard-rejects two security policies that
-// share a name within the same enforcement context: the same from-zone/to-zone
-// zone-pair, or the global rulebase (#3473). Junos/vSRX require a policy name to
-// be unique within a from/to-zone context (and within `global`); a duplicate is
-// a commit error there.
-//
-// xpf accepted duplicates silently. compilePolicies appends every named instance
-// without a uniqueness check, so two `policy allow` rules in one zone-pair both
-// survive into the compiled config — including when the offending pair is split
-// across two top-level `security {}` blocks: parseStatements APPENDS a repeated
-// block (it never merges), and compileConfig calls compileSecurity for EVERY
-// `security` root, so compilePolicies appends each instance into the shared
-// cfg.Security.Policies / cfg.Security.GlobalPolicies. This validator therefore
-// reads the already-aggregated typed slices and is duplicate-block-safe by
-// construction (the typed family's analogue of the forEachChild discipline that
-// the raw-AST pre-walk gates use, #3562/#3566).
-//
-// First-match enforcement order stays correct even with a duplicate, but the
-// userspace hit counter is NAME-keyed: RuleID = "<from>-><to>/<name>" (globals
-// key on "junos-global->junos-global/<name>", pkg/dataplane/userspace), so the
-// two rules COALESCE onto one Arc<PolicyRuleCounter>. `show security policies
-// hit-count` and the counter APIs cannot tell the duplicates apart (H04/H05),
-// removing one duplicate leaves the shared counter alive so the survivor inherits
-// the removed rule's accumulated hits (M05), and buildPolicyRuleCounterIndex is
-// last-write-wins on the RuleID so the Go side silently collapses the duplicate
-// rows the helper publishes (H07).
-//
-// Strict on the commit / commit-check path (CompileConfig — hard-reject);
-// downgraded to a cfg.Warnings entry on the tolerant load / peer-sync paths
-// (CompileConfigLenient / CompileConfigForNodeLenient, flag
-// lenientDuplicatePolicyNames) so an already-persisted or peer-synced config that
-// an older binary accepted still BOOTS (#1960 no-brick). A leniently-loaded
-// duplicate keeps the shared-counter observability bug, but the firewall still
-// enforces first-match correctly; the warning is the operator's only signal.
-//
-// Duplicate names across DIFFERENT zone-pairs stay legal (each pair is its own
-// namespace), as does a zone-pair name reused in the global rulebase. Iteration
-// is in compiled (config) order so the first-reported duplicate is deterministic.
 // validateStablePolicyRuleIdentityStrict hard-rejects a security-zone name
 // containing "->" and a security-policy name (zone-pair or global)
 // containing "->" or "/" (#15004, A07-01).
@@ -994,6 +956,44 @@ func validateStablePolicyRuleIdentityStrict(cfg *Config) error {
 	return nil
 }
 
+// validateDuplicatePolicyNamesStrict hard-rejects two security policies that
+// share a name within the same enforcement context: the same from-zone/to-zone
+// zone-pair, or the global rulebase (#3473). Junos/vSRX require a policy name to
+// be unique within a from/to-zone context (and within `global`); a duplicate is
+// a commit error there.
+//
+// xpf accepted duplicates silently. compilePolicies appends every named instance
+// without a uniqueness check, so two `policy allow` rules in one zone-pair both
+// survive into the compiled config — including when the offending pair is split
+// across two top-level `security {}` blocks: parseStatements APPENDS a repeated
+// block (it never merges), and compileConfig calls compileSecurity for EVERY
+// `security` root, so compilePolicies appends each instance into the shared
+// cfg.Security.Policies / cfg.Security.GlobalPolicies. This validator therefore
+// reads the already-aggregated typed slices and is duplicate-block-safe by
+// construction (the typed family's analogue of the forEachChild discipline that
+// the raw-AST pre-walk gates use, #3562/#3566).
+//
+// First-match enforcement order stays correct even with a duplicate, but the
+// userspace hit counter is NAME-keyed: RuleID = "<from>-><to>/<name>" (globals
+// key on "junos-global->junos-global/<name>", pkg/dataplane/userspace), so the
+// two rules COALESCE onto one Arc<PolicyRuleCounter>. `show security policies
+// hit-count` and the counter APIs cannot tell the duplicates apart (H04/H05),
+// removing one duplicate leaves the shared counter alive so the survivor inherits
+// the removed rule's accumulated hits (M05), and buildPolicyRuleCounterIndex is
+// last-write-wins on the RuleID so the Go side silently collapses the duplicate
+// rows the helper publishes (H07).
+//
+// Strict on the commit / commit-check path (CompileConfig — hard-reject);
+// downgraded to a cfg.Warnings entry on the tolerant load / peer-sync paths
+// (CompileConfigLenient / CompileConfigForNodeLenient, flag
+// lenientDuplicatePolicyNames) so an already-persisted or peer-synced config that
+// an older binary accepted still BOOTS (#1960 no-brick). A leniently-loaded
+// duplicate keeps the shared-counter observability bug, but the firewall still
+// enforces first-match correctly; the warning is the operator's only signal.
+//
+// Duplicate names across DIFFERENT zone-pairs stay legal (each pair is its own
+// namespace), as does a zone-pair name reused in the global rulebase. Iteration
+// is in compiled (config) order so the first-reported duplicate is deterministic.
 func validateDuplicatePolicyNamesStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil

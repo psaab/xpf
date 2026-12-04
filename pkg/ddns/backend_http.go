@@ -636,89 +636,6 @@ func doRequest(ctx context.Context, client *http.Client, req *http.Request) (int
 	return resp.StatusCode, body, nil
 }
 
-// scrubURLError is the SINGLE renderer in this package for an error that may
-// carry a request URL. Every DDNS site that fails while BUILDING or while
-// ISSUING a request routes through it, so "no credential reaches a log" is a
-// property of the package rather than of each call site remembering to redact
-// (#6545 review). The one deliberate exception is the dyndns2 raw-`server`
-// render in resolveDyndns2Endpoint, tracked separately as #6606 and pinned by
-// an explicit, self-expiring exemption in the source gate
-// (url_render_class_6545_test.go).
-//
-// WHAT IT RENDERS: at most SCHEME://HOST[:PORT], built by ALLOWLIST — and the
-// allowlist is over the CHARACTERS, not just over the url.URL fields. Round 7
-// found that field-level allowlisting was not enough: an allowlist is only as
-// good as the safety of what it admits, and `Host` is NOT credential-free.
-//
-// Field-level allowlisting (a fresh url.URL carrying only Scheme and Host)
-// closed the field-expansion class — User, Path, RawPath, RawQuery, Fragment,
-// RawFragment, Opaque, OmitHost and anything net/url adds later are absent by
-// construction. It did not close the credential class, because `Host` is a
-// container for substituted template text, not a name. What url.Parse will
-// legally leave in `Host` (verified against Go 1.26 net/url):
-//
-//   - AN IPv6 ZONE ID. RFC 6874 lets a zone use "basically any %-encoding it
-//     likes", and net/url honours that: "https://[fe80::1%25%p]/update" is a
-//     SUPPORTED generic template and parses to Host = "[fe80::1%<password>]".
-//     u.Hostname() does not help — it strips the brackets and keeps the zone.
-//   - A REG-NAME LABEL. "https://%p.example.com/" parses to
-//     Host = "<password>.example.com" whenever the password is host-safe.
-//   - RAW NON-ASCII BYTES. %-escapes above 0x7F are decoded in place, so
-//     "ex%FFample.com" reaches Host as a literal 0xFF — log-injection material
-//     on top of everything else.
-//   - A PORT, which is digits-only (net/url's validOptionalPort) but is still
-//     a place a numeric password can land.
-//   - ANY OF THE ABOVE FROM THE PROVIDER. A cross-host Location echoing our own
-//     credential as its hostname is refused by guardRedirect — correctly — and
-//     the refusal named the host.
-//
-// Userinfo is NOT in this list: url.Parse splits "user:pass@host" into u.User,
-// so an ordinary credentialed URL was already safe.
-//
-// So the host is rebuilt from a CLOSED GRAMMAR rather than copied (safeHostText):
-// an IP literal is re-rendered from netip with its ZONE DROPPED, and a reg-name
-// must be ASCII letters/digits/'-'/'_' in dot-separated labels or it is withheld
-// entirely. The scheme is likewise reduced to the two values this package ever
-// legitimately uses. What survives is exactly the network identity that is on
-// the wire in the DNS query, the TCP SYN and the TLS SNI regardless; path,
-// query, userinfo, fragment and zone id are all operator- or provider-supplied
-// opaque bytes and are treated as secret.
-//
-// THE RESIDUAL, stated rather than papered over. Two things survive:
-//
-//   - a password used as the DNS NAME ("https://%p.example.com/"). It is
-//     already in every resolver query, in the PTR/SNI the endpoint sees, and in
-//     the TLS ClientHello; the renderer cannot tell a legitimate label from a
-//     password without template-expansion taint, and withholding every hostname
-//     would gut diagnosis.
-//   - a NUMERIC password used as a valid port ("https://prov.example:%p/"),
-//     which is retained as up to five decimal digits.
-//
-// Both are configuration errors the logging boundary cannot repair, and hiding
-// them would make them less likely to be noticed. But note the asymmetry
-// honestly: a log is durable and often more widely readable than a packet
-// capture, so "disclosed elsewhere" is a reason to accept these two, not a
-// general licence to log secrets.
-//
-// The diagnostic cost of dropping the path is deliberate and small: the
-// caller's own prefix already names the backend and the operation ("ddns
-// cloudflare: build request", "ddns route53: build list request"), so what is
-// lost is the API sub-path, not the ability to tell which call failed.
-//
-// A URL THAT DOES NOT RE-PARSE yields NO URL at all — only the sanitized
-// urlParseCause reason. The old code fell back to ue.URL VERBATIM, which was
-// survivable only while this helper was reachable exclusively from the
-// transport path, where the URL had necessarily parsed on the way in. It is now
-// also the renderer for BUILD-request failures, whose DEFINING input is a URL
-// that does not parse, so that fallback would have been a direct leak of the
-// whole raw string.
-//
-// THE INNER ERROR is rendered too, because that is the entire diagnostic value
-// ("connection refused", "i/o timeout", "certificate signed by unknown
-// authority") — but by CLASSIFICATION, never verbatim. See scrubInnerError.
-//
-// A non-*url.Error goes through the same classifier: it is not automatically
-// URL-free just because it is not a *url.Error (round 7).
 // errTreeWithinBound reports whether err's Unwrap tree is small enough that the
 // STDLIB can walk it safely. Round 11 bounded this file's own recursion and
 // stopped there, which was not enough: errors.Is and errors.As do their own
@@ -809,6 +726,89 @@ func errTreeWithinBound(err error) bool {
 	return walk(err)
 }
 
+// scrubURLError is the SINGLE renderer in this package for an error that may
+// carry a request URL. Every DDNS site that fails while BUILDING or while
+// ISSUING a request routes through it, so "no credential reaches a log" is a
+// property of the package rather than of each call site remembering to redact
+// (#6545 review). The one deliberate exception is the dyndns2 raw-`server`
+// render in resolveDyndns2Endpoint, tracked separately as #6606 and pinned by
+// an explicit, self-expiring exemption in the source gate
+// (url_render_class_6545_test.go).
+//
+// WHAT IT RENDERS: at most SCHEME://HOST[:PORT], built by ALLOWLIST — and the
+// allowlist is over the CHARACTERS, not just over the url.URL fields. Round 7
+// found that field-level allowlisting was not enough: an allowlist is only as
+// good as the safety of what it admits, and `Host` is NOT credential-free.
+//
+// Field-level allowlisting (a fresh url.URL carrying only Scheme and Host)
+// closed the field-expansion class — User, Path, RawPath, RawQuery, Fragment,
+// RawFragment, Opaque, OmitHost and anything net/url adds later are absent by
+// construction. It did not close the credential class, because `Host` is a
+// container for substituted template text, not a name. What url.Parse will
+// legally leave in `Host` (verified against Go 1.26 net/url):
+//
+//   - AN IPv6 ZONE ID. RFC 6874 lets a zone use "basically any %-encoding it
+//     likes", and net/url honours that: "https://[fe80::1%25%p]/update" is a
+//     SUPPORTED generic template and parses to Host = "[fe80::1%<password>]".
+//     u.Hostname() does not help — it strips the brackets and keeps the zone.
+//   - A REG-NAME LABEL. "https://%p.example.com/" parses to
+//     Host = "<password>.example.com" whenever the password is host-safe.
+//   - RAW NON-ASCII BYTES. %-escapes above 0x7F are decoded in place, so
+//     "ex%FFample.com" reaches Host as a literal 0xFF — log-injection material
+//     on top of everything else.
+//   - A PORT, which is digits-only (net/url's validOptionalPort) but is still
+//     a place a numeric password can land.
+//   - ANY OF THE ABOVE FROM THE PROVIDER. A cross-host Location echoing our own
+//     credential as its hostname is refused by guardRedirect — correctly — and
+//     the refusal named the host.
+//
+// Userinfo is NOT in this list: url.Parse splits "user:pass@host" into u.User,
+// so an ordinary credentialed URL was already safe.
+//
+// So the host is rebuilt from a CLOSED GRAMMAR rather than copied (safeHostText):
+// an IP literal is re-rendered from netip with its ZONE DROPPED, and a reg-name
+// must be ASCII letters/digits/'-'/'_' in dot-separated labels or it is withheld
+// entirely. The scheme is likewise reduced to the two values this package ever
+// legitimately uses. What survives is exactly the network identity that is on
+// the wire in the DNS query, the TCP SYN and the TLS SNI regardless; path,
+// query, userinfo, fragment and zone id are all operator- or provider-supplied
+// opaque bytes and are treated as secret.
+//
+// THE RESIDUAL, stated rather than papered over. Two things survive:
+//
+//   - a password used as the DNS NAME ("https://%p.example.com/"). It is
+//     already in every resolver query, in the PTR/SNI the endpoint sees, and in
+//     the TLS ClientHello; the renderer cannot tell a legitimate label from a
+//     password without template-expansion taint, and withholding every hostname
+//     would gut diagnosis.
+//   - a NUMERIC password used as a valid port ("https://prov.example:%p/"),
+//     which is retained as up to five decimal digits.
+//
+// Both are configuration errors the logging boundary cannot repair, and hiding
+// them would make them less likely to be noticed. But note the asymmetry
+// honestly: a log is durable and often more widely readable than a packet
+// capture, so "disclosed elsewhere" is a reason to accept these two, not a
+// general licence to log secrets.
+//
+// The diagnostic cost of dropping the path is deliberate and small: the
+// caller's own prefix already names the backend and the operation ("ddns
+// cloudflare: build request", "ddns route53: build list request"), so what is
+// lost is the API sub-path, not the ability to tell which call failed.
+//
+// A URL THAT DOES NOT RE-PARSE yields NO URL at all — only the sanitized
+// urlParseCause reason. The old code fell back to ue.URL VERBATIM, which was
+// survivable only while this helper was reachable exclusively from the
+// transport path, where the URL had necessarily parsed on the way in. It is now
+// also the renderer for BUILD-request failures, whose DEFINING input is a URL
+// that does not parse, so that fallback would have been a direct leak of the
+// whole raw string.
+//
+// THE INNER ERROR is rendered too, because that is the entire diagnostic value
+// ("connection refused", "i/o timeout", "certificate signed by unknown
+// authority") — but by CLASSIFICATION, never verbatim. See scrubInnerError.
+//
+// A non-*url.Error goes through the same classifier: it is not automatically
+// URL-free just because it is not a *url.Error (round 7).
 func scrubURLError(err error) string {
 	return scrubURLErrorAt(err, 0)
 }

@@ -302,18 +302,6 @@ func (c *CLI) showZonesDisplay(cfg *config.Config, detail bool, filterZone strin
 	return nil
 }
 
-// zoneCounterOverflowActive reports whether the helper says its per-zone
-// hot-path slot table has overflowed (#6845).
-//
-// Fails to FALSE on any error, deliberately: the caller uses it to REPLACE a
-// truthful three-cause message with a specific one-cause message, so a wrong
-// true would tell the operator to go reduce their zone count when the real cause
-// might be an idle zone. An unreachable helper means "cannot say", and "cannot
-// say" must fall back to the honest ambiguous line rather than guess.
-//
-// The status read is per-invocation of `show security zones` and only on the
-// branch that has already decided the zone is unpopulated, so it costs nothing on
-// the healthy path.
 // zoneCounterLayoutVersion reports the helper's per-zone counter layout version,
 // or unknownToCaller when no status could be read.
 //
@@ -332,6 +320,18 @@ func zoneCounterLayoutVersion(c *CLI) uint32 {
 	return status.ZoneCounterLayoutVersion
 }
 
+// zoneCounterOverflowActive reports whether the helper says its per-zone
+// hot-path slot table has overflowed (#6845).
+//
+// Fails to FALSE on any error, deliberately: the caller uses it to REPLACE a
+// truthful three-cause message with a specific one-cause message, so a wrong
+// true would tell the operator to go reduce their zone count when the real cause
+// might be an idle zone. An unreachable helper means "cannot say", and "cannot
+// say" must fall back to the honest ambiguous line rather than guess.
+//
+// The status read is per-invocation of `show security zones` and only on the
+// branch that has already decided the zone is unpopulated, so it costs nothing on
+// the healthy path.
 func zoneCounterOverflowActive(c *CLI) bool {
 	if c == nil {
 		return false

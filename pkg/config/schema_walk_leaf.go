@@ -220,6 +220,21 @@ func validateSecurityLogHostNode15270(node *Node, _ *schemaNode) error {
 	return nil
 }
 
+// siblingSuppliesHostPort15270 reports whether a sibling `host port <n>`
+// node supplies the port for a modifier-only `host <addr>` sibling (#15270).
+// FormatSet renders braced `host { <addr>; port <n>; }` as two set lines.
+func siblingSuppliesHostPort15270(siblings []*Node) bool {
+	for _, s := range siblings {
+		if s == nil || len(s.Keys) != 3 || s.Keys[0] != "host" || s.Keys[1] != "port" {
+			continue
+		}
+		if ValidateInteger(1, 65535)(s.Keys[2]) == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // validateTypedLeaf validates the value token(s) of a typed leaf.
 //
 // Value/modifier tokens come from node.Keys[1:] (flat-set + hierarchical
@@ -246,21 +261,6 @@ func validateSecurityLogHostNode15270(node *Node, _ *schemaNode) error {
 //     valid value (`transmit-rate 1g`); otherwise it fails. This preserves
 //     the pre-#1319 schedulerHasTypedTransmitRate behaviour.
 //   - missing value: a typed leaf with no value token fails.
-//
-// siblingSuppliesHostPort15270 reports whether a sibling `host port <n>`
-// node supplies the port for a modifier-only `host <addr>` sibling (#15270).
-// FormatSet renders braced `host { <addr>; port <n>; }` as two set lines.
-func siblingSuppliesHostPort15270(siblings []*Node) bool {
-	for _, s := range siblings {
-		if s == nil || len(s.Keys) != 3 || s.Keys[0] != "host" || s.Keys[1] != "port" {
-			continue
-		}
-		if ValidateInteger(1, 65535)(s.Keys[2]) == nil {
-			return true
-		}
-	}
-	return false
-}
 func validateTypedLeaf(node *Node, leafSchema *schemaNode, parentPath []string, siblings []*Node, vc *walkContext) error {
 	leafName := node.Keys[0]
 	path := append(append([]string(nil), parentPath...), leafName)

@@ -234,12 +234,8 @@ const (
 	AttestArmPermission = config.PermAll
 )
 
-// SystemActionPrefixPermissions returns the prefix-priced SystemAction
-// families other than the attestation arm (which is priced strictly above
-// the default and is matched by callers before this list). Every entry
-// costs config.PermMaint; the list exists so the census can enumerate the
-// families the handler's non-switch branches serve instead of trusting
-// prose.
+// systemActionPrefixPermissionsList builds the canonical prefix-priced
+// SystemAction family list exposed by SystemActionPrefixPermissions.
 func systemActionPrefixPermissionsList() []Entry {
 	return []Entry{
 		{Key: "cluster-failover:", Permission: config.PermMaint},
@@ -253,7 +249,11 @@ func systemActionPrefixPermissionsList() []Entry {
 }
 
 // SystemActionPrefixPermissions returns a copy of the prefix-priced
-// SystemAction families.
+// SystemAction families other than the attestation arm (which is priced
+// strictly above the default and is matched by callers before this list).
+// Every entry costs config.PermMaint; the list exists so the census can
+// enumerate the families the handler's non-switch branches serve instead of
+// trusting prose.
 func SystemActionPrefixPermissions() []Entry {
 	return append([]Entry(nil), systemActionPrefixPermissions...)
 }

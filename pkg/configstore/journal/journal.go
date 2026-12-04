@@ -397,22 +397,6 @@ func (j *Journal) LegacyScrubDegraded() bool {
 	return j.legacyDegraded
 }
 
-// migrateLegacyLocked runs once on first use (Log or Tail), under
-// j.mu, alongside the permission repair: every owned segment that
-// still carries a legacy v1 before/after payload is rewritten once
-// without those payloads (#15143). Pre-#1896 lines embed the full
-// compiled config — including the cleartext REST api-auth password
-// and API keys — and the #10826 salted-hash migration rewrote
-// active/rollback/rescue/archive copies but had no journal arm, so
-// the cleartext survived in .config.journal[.N] at 0600 until
-// rotation aged it out. Dropping before/after preserves exactly the
-// metadata the renderers print (timestamp/action/detail, plus any
-// config_hash/principal a line carries); full trees already live in
-// the rollback slots. A segment that cannot be read or rewritten
-// safely is removed rather than left secret-bearing (its metadata
-// is lost, loudly, instead of its credentials staying on disk).
-// Failures latch legacyDegraded and retry on the next use, mirroring
-// the #9898 F-113 permission-repair discipline. Caller holds j.mu.
 // ScrubLegacyPayloads runs the #15143 scrub explicitly (first use of
 // Log/Tail also runs it via migratePermsLocked). Store.Load calls it
 // during the #10826 api-auth migration so the journal arm lands with
@@ -429,6 +413,22 @@ func (j *Journal) ScrubLegacyPayloads() {
 	j.migrateLegacyLocked()
 }
 
+// migrateLegacyLocked runs once on first use (Log or Tail), under
+// j.mu, alongside the permission repair: every owned segment that
+// still carries a legacy v1 before/after payload is rewritten once
+// without those payloads (#15143). Pre-#1896 lines embed the full
+// compiled config — including the cleartext REST api-auth password
+// and API keys — and the #10826 salted-hash migration rewrote
+// active/rollback/rescue/archive copies but had no journal arm, so
+// the cleartext survived in .config.journal[.N] at 0600 until
+// rotation aged it out. Dropping before/after preserves exactly the
+// metadata the renderers print (timestamp/action/detail, plus any
+// config_hash/principal a line carries); full trees already live in
+// the rollback slots. A segment that cannot be read or rewritten
+// safely is removed rather than left secret-bearing (its metadata
+// is lost, loudly, instead of its credentials staying on disk).
+// Failures latch legacyDegraded and retry on the next use, mirroring
+// the #9898 F-113 permission-repair discipline. Caller holds j.mu.
 func (j *Journal) migrateLegacyLocked() {
 	if j.scrubbed {
 		return
@@ -651,29 +651,6 @@ func chmodOwnerOnly(path string) error {
 	return nil
 }
 
-// Log appends an entry, rotating first when the current segment is
-// over the size threshold. The append is fsynced (the journal is the
-// only audit record now that config payloads live in rollback storage,
-// and appends are operator-paced); segment creation and rotation get a
-// directory fsync so the namespace change survives power loss too.
-//
-// Lock discipline (#4829): j.mu is held ONLY for the segment-state
-// mutation — rotation, open, the torn-tail check, and the buffered
-// f.Write — inside appendLocked. The durability step (f.Sync and, on
-// create/rotate, SyncDir) runs with j.mu RELEASED, because fsync
-// provides durability, NOT visibility: the record's bytes are already in
-// the page cache once f.Write returns. A concurrent Tail takes the same
-// j.mu, so it observes the segment namespace either before appendLocked
-// acquires the lock or after it releases the lock — never mid-rotation
-// (no duplicate inode) and never mid-write (no torn read) — yet it no
-// longer stalls for the writer's fsync (hundreds of ms on a busy disk).
-// Durability is unchanged: Log returns success only after f.Sync (and,
-// when the namespace changed, SyncDir) succeed.
-//
-// Concurrent Log callers serialize on the fast in-lock write via
-// appendLocked, then fsync in parallel with j.mu released; O_APPEND makes
-// each write land atomically at EOF, and every writer fsyncs its own fd,
-// so durability holds regardless of interleaving.
 // Fence latches the journal shut for a factory reset (#15281 D08-03).
 // Once fenced, Log is a silent no-op: it must not recreate the
 // .config.journal the zeroize erased (or is erasing) with the prior
@@ -706,6 +683,29 @@ func (j *Journal) Fenced() bool {
 	return j.fenced
 }
 
+// Log appends an entry, rotating first when the current segment is
+// over the size threshold. The append is fsynced (the journal is the
+// only audit record now that config payloads live in rollback storage,
+// and appends are operator-paced); segment creation and rotation get a
+// directory fsync so the namespace change survives power loss too.
+//
+// Lock discipline (#4829): j.mu is held ONLY for the segment-state
+// mutation — rotation, open, the torn-tail check, and the buffered
+// f.Write — inside appendLocked. The durability step (f.Sync and, on
+// create/rotate, SyncDir) runs with j.mu RELEASED, because fsync
+// provides durability, NOT visibility: the record's bytes are already in
+// the page cache once f.Write returns. A concurrent Tail takes the same
+// j.mu, so it observes the segment namespace either before appendLocked
+// acquires the lock or after it releases the lock — never mid-rotation
+// (no duplicate inode) and never mid-write (no torn read) — yet it no
+// longer stalls for the writer's fsync (hundreds of ms on a busy disk).
+// Durability is unchanged: Log returns success only after f.Sync (and,
+// when the namespace changed, SyncDir) succeed.
+//
+// Concurrent Log callers serialize on the fast in-lock write via
+// appendLocked, then fsync in parallel with j.mu released; O_APPEND makes
+// each write land atomically at EOF, and every writer fsyncs its own fd,
+// so durability holds regardless of interleaving.
 func (j *Journal) Log(entry *Entry) error {
 	if entry.Timestamp.IsZero() {
 		entry.Timestamp = time.Now()

@@ -12,12 +12,6 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 )
 
-// checkPermission verifies the current user's login class permits the given
-// command. `parts` is the resolved operational command line (parts[0] is the
-// canonical top-level word, parts[1:] its arguments). Most commands are gated
-// on the top-level word alone, but a few privileged subcommands need a finer
-// gate (see requiredPermission). If userClass is empty (not set), all actions
-// are allowed for backward compatibility.
 // resolveClassPerms returns the coarse permission set for a login class,
 // consulting the system-defined built-ins FIRST and then any custom `system
 // login class <name>` defined in the active config (#4304 S-2). A custom
@@ -38,6 +32,12 @@ func (c *CLI) resolveClassPerms(class string) ([]config.LoginClassPermission, bo
 	return config.ResolveClassPermissions(cfg, class)
 }
 
+// checkPermission verifies the current user's login class permits the given
+// command. `parts` is the resolved operational command line (parts[0] is the
+// canonical top-level word, parts[1:] its arguments). Most commands are gated
+// on the top-level word alone, but a few privileged subcommands need a finer
+// gate (see requiredPermission). If userClass is empty (not set), all actions
+// are allowed for backward compatibility.
 func (c *CLI) checkPermission(parts []string) error {
 	if c.UserClass() == "" {
 		return nil

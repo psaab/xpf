@@ -2,6 +2,15 @@ package config
 
 import "fmt"
 
+// deferJunosHostWarnings (#17153, #13138) is the single definition of
+// whether the Junos host direct-delivery warnings are deferred to the
+// final effective-ingress pass: true exactly on the tolerant path
+// (opts.tolerant), where a tolerant quarantine can change the effective
+// ingress the projection observes. Both call sites (runTailGates here
+// and the final pass in compileExpanded) must use this helper so the
+// two copies of the former four-flag OR cannot drift.
+func deferJunosHostWarnings(opts compileOpts) bool { return opts.tolerant }
+
 // runTailGates runs the P7 "tail gates" phase of config compilation — the
 // contiguous trailing validation / finalization gate sequence extracted from
 // compileExpanded as step 3 of the #4406 god-orchestrator decomposition
@@ -21,16 +30,6 @@ import "fmt"
 // fail-open gates and BEFORE the final `return cfg, nil`. The pre-existing
 // tail-gate sequence and warning-append order remain unchanged; #11571 adds
 // the managed-multicast migration gate immediately after ValidateConfig.
-//
-// deferJunosHostWarnings (#17153, #13138) is the single definition of
-// whether the Junos host direct-delivery warnings are deferred to the
-// final effective-ingress pass: true exactly on the tolerant path
-// (opts.tolerant), where a tolerant quarantine can change the effective
-// ingress the projection observes. Both call sites (runTailGates here
-// and the final pass in compileExpanded) must use this helper so the
-// two copies of the former four-flag OR cannot drift.
-func deferJunosHostWarnings(opts compileOpts) bool { return opts.tolerant }
-
 func runTailGates(cfg *Config, opts compileOpts) error {
 	// #13138: defer the VRF-sensitive advisory only when a tolerant quarantine
 	// can change the effective ingress that the projection observes. All other

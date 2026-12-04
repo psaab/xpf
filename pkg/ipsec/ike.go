@@ -1113,30 +1113,6 @@ func (m *Manager) GetSAStatus() ([]SAStatus, error) {
 	return sas, nil
 }
 
-// parseSAOutput parses the human-readable output of `swanctl --list-sas`
-// (the command GetSAStatus invokes). The real strongSwan layout is, for each
-// tunnel:
-//
-//	site-a: #1, ESTABLISHED, IKEv2, 8f7c..._i* 4d3c..._r
-//	  local  '10.0.1.1' @ 10.0.1.1[500]
-//	  remote '10.0.2.1' @ 10.0.2.1[500]
-//	  AES_CBC-256/HMAC_SHA2_256_128/PRF_HMAC_SHA2_256/MODP_2048
-//	  established 42s ago, rekeying in 13342s
-//	  site-a: #1, reqid 1, INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
-//	    installed 42s ago, rekeying in 3358s, expires in 3918s
-//	    in  c1234567,  1420 bytes,    12 packets,     2s ago
-//	    out c7654321,  1638 bytes,    14 packets,     2s ago
-//	    local  10.0.1.0/24
-//	    remote 10.0.2.0/24
-//
-// The IKE SA header has no leading whitespace; endpoints appear as
-// "local/remote 'id' @ host[port]" (the "@" distinguishes an endpoint from a
-// child traffic-selector line, which is a bare CIDR); the CHILD SA header is
-// indented and carries ", reqid <n>,"; per-direction counters are the
-// "in/out <spi>, <bytes> bytes, <packets> packets" lines. An earlier version
-// of this parser assumed an "ipsec statusall"-style layout (local: A === B /
-// local_ts = C / bytes_in=N) that swanctl never emits, so every SA field but
-// the name/state came back blank (#3937).
 // sanitizeSAStatus neutralizes terminal control sequences in every field of a
 // parsed swanctl SA record (#6584).
 //
@@ -1178,6 +1154,30 @@ func sanitizeSAStatus(sa *SAStatus) {
 	sa.Rekey = termsafe.SanitizeForDisplay(sa.Rekey)
 }
 
+// parseSAOutput parses the human-readable output of `swanctl --list-sas`
+// (the command GetSAStatus invokes). The real strongSwan layout is, for each
+// tunnel:
+//
+//	site-a: #1, ESTABLISHED, IKEv2, 8f7c..._i* 4d3c..._r
+//	  local  '10.0.1.1' @ 10.0.1.1[500]
+//	  remote '10.0.2.1' @ 10.0.2.1[500]
+//	  AES_CBC-256/HMAC_SHA2_256_128/PRF_HMAC_SHA2_256/MODP_2048
+//	  established 42s ago, rekeying in 13342s
+//	  site-a: #1, reqid 1, INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
+//	    installed 42s ago, rekeying in 3358s, expires in 3918s
+//	    in  c1234567,  1420 bytes,    12 packets,     2s ago
+//	    out c7654321,  1638 bytes,    14 packets,     2s ago
+//	    local  10.0.1.0/24
+//	    remote 10.0.2.0/24
+//
+// The IKE SA header has no leading whitespace; endpoints appear as
+// "local/remote 'id' @ host[port]" (the "@" distinguishes an endpoint from a
+// child traffic-selector line, which is a bare CIDR); the CHILD SA header is
+// indented and carries ", reqid <n>,"; per-direction counters are the
+// "in/out <spi>, <bytes> bytes, <packets> packets" lines. An earlier version
+// of this parser assumed an "ipsec statusall"-style layout (local: A === B /
+// local_ts = C / bytes_in=N) that swanctl never emits, so every SA field but
+// the name/state came back blank (#3937).
 func parseSAOutput(output string) []SAStatus {
 	var sas []SAStatus
 	var currentConn *SAStatus

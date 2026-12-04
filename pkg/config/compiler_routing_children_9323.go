@@ -230,6 +230,28 @@ func validateRoutingInstanceChildTokensAST(nodes []*Node, lenient bool) ([]strin
 	return warnings, nil
 }
 
+// routingInstancePropertyNodes9323 returns the statement nodes whose packed
+// tails need a leaf-grammar check. The normal compile path has already run
+// normalizeCompactStanzas, so an instance is normally bare with one child per
+// statement. Keep the packed fallback for direct callers of this gate and for
+// the unnormalized shape documented by routingInstanceChildTokensOf9323.
+func routingInstancePropertyNodes9323(inst *Node) []*Node {
+	if inst == nil {
+		return nil
+	}
+	if len(inst.Keys) >= 2 {
+		return []*Node{{
+			Keys:            append([]string(nil), inst.Keys[1:]...),
+			KeysQuoted:      maskSlice(inst.KeysQuoted, 1, len(inst.Keys)),
+			KeysBracketed:   maskSlice(inst.KeysBracketed, 1, len(inst.Keys)),
+			BracketedClosed: bracketedClosedForKeySpan(inst, 1, len(inst.Keys)),
+			Children:        inst.Children,
+			IsLeaf:          inst.IsLeaf,
+		}}
+	}
+	return inst.Children
+}
+
 // routingInstanceChildTokensOf9323 returns the property keywords one instance
 // node carries, across ALL THREE spellings that reach this gate.
 //
@@ -268,29 +290,6 @@ func validateRoutingInstanceChildTokensAST(nodes []*Node, lenient bool) ([]strin
 // tail is a packed/elided instance keyword and its Children belong to that
 // keyword; only a bare `[<name>]` node has Children that are the instance's own
 // properties.
-//
-// routingInstancePropertyNodes9323 returns the statement nodes whose packed
-// tails need a leaf-grammar check. The normal compile path has already run
-// normalizeCompactStanzas, so an instance is normally bare with one child per
-// statement. Keep the packed fallback for direct callers of this gate and for
-// the unnormalized shape documented by routingInstanceChildTokensOf9323.
-func routingInstancePropertyNodes9323(inst *Node) []*Node {
-	if inst == nil {
-		return nil
-	}
-	if len(inst.Keys) >= 2 {
-		return []*Node{{
-			Keys:            append([]string(nil), inst.Keys[1:]...),
-			KeysQuoted:      maskSlice(inst.KeysQuoted, 1, len(inst.Keys)),
-			KeysBracketed:   maskSlice(inst.KeysBracketed, 1, len(inst.Keys)),
-			BracketedClosed: bracketedClosedForKeySpan(inst, 1, len(inst.Keys)),
-			Children:        inst.Children,
-			IsLeaf:          inst.IsLeaf,
-		}}
-	}
-	return inst.Children
-}
-
 func routingInstanceChildTokensOf9323(inst *Node) []string {
 	// Packed or brace-elided: `[VRF-A security]`, `[VRF-A instance-type vrf]`.
 	// The instance keyword is the first tail token. Children, if any, are that

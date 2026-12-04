@@ -432,8 +432,6 @@ func firewallArgsHaveWord(args []string, word string) bool {
 	return false
 }
 
-// firewallFamilyArg extracts the value of the loose trailing `family <f>`
-// modifier from the firewall show arguments, or "" if absent (#4422).
 // firewallArgCount counts exact occurrences of word in args (#15719).
 func firewallArgCount(args []string, word string) int {
 	n := 0
@@ -445,6 +443,8 @@ func firewallArgCount(args []string, word string) int {
 	return n
 }
 
+// firewallFamilyArg extracts the value of the loose trailing `family <f>`
+// modifier from the firewall show arguments, or "" if absent (#4422).
 func firewallFamilyArg(args []string) string {
 	for i := 0; i+1 < len(args); i++ {
 		if args[i] == "family" {

@@ -126,13 +126,6 @@ func ValidateMasterPasswordPRF(raw string) error {
 	return fmt.Errorf("invalid pseudorandom-function %q (expected one of: %s)", raw, strings.Join(MasterPasswordPRFNames, ", "))
 }
 
-// ValidateIntegerMin returns a closure that accepts any bare integer
-// >= min — the "no upper bound" spelling for typed leaves whose runtime
-// consumes the full integer range. The representational maximum is
-// implied by strconv.ParseInt's 64-bit limit (larger inputs fail as
-// "not an integer"). Preferred over ValidateInteger(min, math.MaxInt64)
-// so the operator error reads "must be at least N" instead of quoting a
-// 19-digit range bound.
 // ValidateVRRPGroupID (#8839) validates a VRRP group's IDENTITY token -- the
 // `<id>` in `vrrp-group <id>`, not a value under it.
 //
@@ -162,6 +155,13 @@ func ValidateVRRPGroupID(raw string) error {
 	return nil
 }
 
+// ValidateIntegerMin returns a closure that accepts any bare integer
+// >= min — the "no upper bound" spelling for typed leaves whose runtime
+// consumes the full integer range. The representational maximum is
+// implied by strconv.ParseInt's 64-bit limit (larger inputs fail as
+// "not an integer"). Preferred over ValidateInteger(min, math.MaxInt64)
+// so the operator error reads "must be at least N" instead of quoting a
+// 19-digit range bound.
 func ValidateIntegerMin(min int64) LeafValidator {
 	return func(raw string) error {
 		if strings.TrimSpace(raw) == "" {

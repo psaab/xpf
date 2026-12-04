@@ -28,12 +28,6 @@ import (
 // "enabled"/"active": nothing consumes the stanza.
 const UserIdentificationStatusInert = "INERT (accepted-only; no runtime effect)"
 
-// userIdentificationStanzasIn returns the deduplicated, config-order list of
-// user-identification sub-stanzas present under node (a `services` or
-// `security` root), or nil when no user-identification stanza is present.
-// It is the detection half of userIdentificationWarnings, shared so the
-// warning and the compiled record can never disagree about which stanzas a
-// config carries.
 // detectUserIdentification returns the named sub-stanzas under node and
 // whether any user-identification stanza (named or bare) is present. It
 // covers every authored shape: braced, flat-set, packed-root
@@ -103,6 +97,12 @@ func userIdentificationPresent(node *Node) (stanzas []string, present bool) {
 	return detectUserIdentification(node)
 }
 
+// userIdentificationStanzasIn returns the deduplicated, config-order list of
+// user-identification sub-stanzas present under node (a `services` or
+// `security` root), or nil when no user-identification stanza is present.
+// It is the detection half of userIdentificationWarnings, shared so the
+// warning and the compiled record can never disagree about which stanzas a
+// config carries.
 func userIdentificationStanzasIn(node *Node) []string {
 	stanzas, present := detectUserIdentification(node)
 	if !present {

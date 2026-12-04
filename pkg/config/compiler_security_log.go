@@ -16,16 +16,6 @@ import (
 // syslog dial and silently lose audit records (#5250 A3-b2 F2).
 func validSyslogPort(n int) bool { return n >= 1 && n <= 65535 }
 
-// securityLogTransportSchema resolves the schema node for
-// `security log stream <s> transport` (#6821).
-//
-// Both readers of that container's packed tail — compileLog and the #3350
-// tls-profile strict check — expand it through `packedBodyChildren` with THIS
-// node, and `walkSchemaNode` validates the same expansion because the node sets
-// `packedTail: true`. Resolving it in one place is what stops the three from
-// drifting: a schema move that broke the lookup would make the expansion
-// silently return the unexpanded children again, which is the original defect.
-// TestSecurityLogTransportSchemaResolves6821 fails loudly if the path moves.
 // securityLogStreamSchema9391 resolves the `security log stream <s>` body — the
 // container itself, not one of its children — so a flat-set run of its own
 // leaves can be expanded before the reader walks it.
@@ -78,6 +68,16 @@ func securityLogInstanceBody(inst struct {
 	return expandFlatRun(body, schema)
 }
 
+// securityLogTransportSchema resolves the schema node for
+// `security log stream <s> transport` (#6821).
+//
+// Both readers of that container's packed tail — compileLog and the #3350
+// tls-profile strict check — expand it through `packedBodyChildren` with THIS
+// node, and `walkSchemaNode` validates the same expansion because the node sets
+// `packedTail: true`. Resolving it in one place is what stops the three from
+// drifting: a schema move that broke the lookup would make the expansion
+// silently return the unexpanded children again, which is the original defect.
+// TestSecurityLogTransportSchemaResolves6821 fails loudly if the path moves.
 func securityLogTransportSchema() *schemaNode {
 	return refSecurityLogTransport.resolve()
 }

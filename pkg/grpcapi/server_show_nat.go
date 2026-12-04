@@ -42,34 +42,6 @@ func (s *Server) showNATNPTv6(cfg *config.Config, buf *strings.Builder) {
 	natshow.RenderNPTv6(buf, cfg)
 }
 
-// acquireNATShowWalk takes a sessionWalkLimiter slot for a `show security nat`
-// topic that drives a full v4+v6 conntrack walk inside pkg/natshow (#6553),
-// and returns the ADMISSION-LEASE context the walk must run under (#7315).
-//
-// These topics are reachable over the FABRIC listener (ShowText is on
-// fabricAllowedUnaryMethods), unlike the loopback-only NAT RPCs, and before
-// #6553 they walked the whole table with no admission at all.
-//
-// #6553 could only land the ADMISSION half: pkg/natshow's Render* helpers took
-// no context and are shared with pkg/cli, so it used the plain Acquire and
-// disclosed cancellation as a residual. #7315 threads the context through
-// pkg/natshow, so this now AcquireCtx's and hands the lease context down.
-// Admission bounds CONCURRENCY; the lease bounds DURATION under a
-// disconnected client — and the two fail independently, because a handler can
-// hold its slot correctly and still run the walk to completion after the
-// client is gone. That matters here specifically because REST and gRPC alias
-// ONE 4-slot diagcmd.SessionWalkLimiter: the slot a departed client's walk
-// keeps is a slot the REST surfaces that DO honour cancellation are queueing
-// for.
-//
-// AcquireCtx rather than Acquire also makes these topics consistent with
-// GetNATPoolStats / GetNATDestination (server_nat.go), which have taken the
-// lease form since #6553. There is no in-process delegation under ShowText
-// today, so the lease-REUSE arm of AcquireCtx is not exercised from here; it
-// is the cancellation propagation that is load-bearing.
-//
-// ShowText returns this handler error verbatim, so an over-cap topic surfaces
-// as codes.ResourceExhausted.
 // acquireNATSnapshotRead takes a diagcmd.SnapshotReadLimiter slot for a
 // `show security nat` topic that copies an IN-PROCESS structure rather than
 // walking the conntrack table.
@@ -103,6 +75,34 @@ func (s *Server) acquireNATSnapshotRead(what string) (func(), error) {
 	return release, nil
 }
 
+// acquireNATShowWalk takes a sessionWalkLimiter slot for a `show security nat`
+// topic that drives a full v4+v6 conntrack walk inside pkg/natshow (#6553),
+// and returns the ADMISSION-LEASE context the walk must run under (#7315).
+//
+// These topics are reachable over the FABRIC listener (ShowText is on
+// fabricAllowedUnaryMethods), unlike the loopback-only NAT RPCs, and before
+// #6553 they walked the whole table with no admission at all.
+//
+// #6553 could only land the ADMISSION half: pkg/natshow's Render* helpers took
+// no context and are shared with pkg/cli, so it used the plain Acquire and
+// disclosed cancellation as a residual. #7315 threads the context through
+// pkg/natshow, so this now AcquireCtx's and hands the lease context down.
+// Admission bounds CONCURRENCY; the lease bounds DURATION under a
+// disconnected client — and the two fail independently, because a handler can
+// hold its slot correctly and still run the walk to completion after the
+// client is gone. That matters here specifically because REST and gRPC alias
+// ONE 4-slot diagcmd.SessionWalkLimiter: the slot a departed client's walk
+// keeps is a slot the REST surfaces that DO honour cancellation are queueing
+// for.
+//
+// AcquireCtx rather than Acquire also makes these topics consistent with
+// GetNATPoolStats / GetNATDestination (server_nat.go), which have taken the
+// lease form since #6553. There is no in-process delegation under ShowText
+// today, so the lease-REUSE arm of AcquireCtx is not exercised from here; it
+// is the cancellation propagation that is load-bearing.
+//
+// ShowText returns this handler error verbatim, so an over-cap topic surfaces
+// as codes.ResourceExhausted.
 func (s *Server) acquireNATShowWalk(ctx context.Context, what string) (func(), context.Context, error) {
 	release, walkCtx, err := sessionWalkLimiter.AcquireCtx(ctx)
 	if err != nil {

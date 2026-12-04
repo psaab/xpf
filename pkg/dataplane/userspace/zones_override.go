@@ -55,14 +55,6 @@ func effectiveHostInboundTokens(zone *config.ZoneConfig, ref string, ifaceHI *co
 		lowerDedup(config.EffectiveHostInboundTokens(zp, ip, overridden))
 }
 
-// lowerDedup lower-cases, trims and de-duplicates in one pass, preserving first
-// -seen order. The shared config helper dedups on the AUTHORED token (it
-// preserves case for the display surfaces), so `SSH` and `ssh` both survive it
-// and would collapse to a duplicate `ssh` here. Plain lowerTokens does not
-// dedup, so it would leak that duplicate into the dataplane view — harmless for
-// the classifier, which is set-based, but a gratuitous change to a snapshot
-// other tests compare exactly. Dedup on the LOWER-CASED token, exactly as this
-// function did before it delegated.
 // effectiveHostInboundExcept returns the effective `protocols X
 // except` tokens (#15671) for the same resolution as
 // effectiveHostInboundTokens: interface stanza replaces zone stanza.
@@ -76,6 +68,14 @@ func effectiveHostInboundExcept(zone *config.ZoneConfig, ifaceHI *config.HostInb
 	return nil
 }
 
+// lowerDedup lower-cases, trims and de-duplicates in one pass, preserving first
+// -seen order. The shared config helper dedups on the AUTHORED token (it
+// preserves case for the display surfaces), so `SSH` and `ssh` both survive it
+// and would collapse to a duplicate `ssh` here. Plain lowerTokens does not
+// dedup, so it would leak that duplicate into the dataplane view — harmless for
+// the classifier, which is set-based, but a gratuitous change to a snapshot
+// other tests compare exactly. Dedup on the LOWER-CASED token, exactly as this
+// function did before it delegated.
 func lowerDedup(in []string) []string {
 	if len(in) == 0 {
 		return nil

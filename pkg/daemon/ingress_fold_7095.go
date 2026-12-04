@@ -20,22 +20,6 @@ import (
 // member netdev recreated without a commit does not leave the closures naming
 // its dead ifindex until the next commit.
 
-// buildIngressFoldFn returns the resolver SessionSync stamps outgoing sessions
-// with: a session's node-local {ifindex, vlan} to the fold of the interface's
-// CLUSTER-STABLE name.
-//
-// Returns nil when there is nothing to resolve with, and nil is a supported
-// value — SessionSync stamps 0, the unknown sentinel, which is what a legacy
-// peer sends anyway. The failure mode of this whole path is degradation to the
-// #4792 zone approximation, never a wrong interface name.
-//
-// THE IFINDEX SNAPSHOT IS TAKEN ONCE PER APPLY (and per link refresh,
-// #15263), not per session: the send path walks every session in a bulk sync,
-// and a netlink round trip each would put a syscall on that loop. A NIC that
-// appears after this snapshot folds to 0 until the next commit or link
-// refresh — it degrades, it does not lie. (A RECYCLED ifindex is the
-// one case that could name the wrong device; that is #6987, which predates this
-// change and is tracked separately for the local display path as well.)
 func buildIngressFoldResolver(cfg *config.Config) func(uint32) (uint32, uint16, bool) {
 	if cfg == nil {
 		return nil
@@ -125,6 +109,22 @@ func buildIngressFoldResolverWithIfaces(cfg *config.Config, ifaces []net.Interfa
 	}
 }
 
+// buildIngressFoldFn returns the resolver SessionSync stamps outgoing sessions
+// with: a session's node-local {ifindex, vlan} to the fold of the interface's
+// CLUSTER-STABLE name.
+//
+// Returns nil when there is nothing to resolve with, and nil is a supported
+// value — SessionSync stamps 0, the unknown sentinel, which is what a legacy
+// peer sends anyway. The failure mode of this whole path is degradation to the
+// #4792 zone approximation, never a wrong interface name.
+//
+// THE IFINDEX SNAPSHOT IS TAKEN ONCE PER APPLY (and per link refresh,
+// #15263), not per session: the send path walks every session in a bulk sync,
+// and a netlink round trip each would put a syscall on that loop. A NIC that
+// appears after this snapshot folds to 0 until the next commit or link
+// refresh — it degrades, it does not lie. (A RECYCLED ifindex is the
+// one case that could name the wrong device; that is #6987, which predates this
+// change and is tracked separately for the local display path as well.)
 func buildIngressFoldFn(cfg *config.Config) func(ifindex uint32, vlan uint16) uint32 {
 	if cfg == nil {
 		return nil

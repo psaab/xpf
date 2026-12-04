@@ -124,11 +124,6 @@ func cosInterfaceMatchesSelector(name, selector string) bool {
 		strings.HasPrefix(config.LinuxIfName(name), selector+".")
 }
 
-// FormatCoSClassifiers renders `show class-of-service classifier [name <n>]
-// [type <dscp|ieee-802.1>]` from the compiled classifiers. DSCP code points
-// render as 6-bit binary and 802.1p PCP as 3-bit binary, matching the vSRX
-// "Code point" column. A queue's loss priority defaults to "low" (the Junos
-// classifier default) when the config omits it.
 // noteUninstalledCoSEntries emits the #6534 annotation for classifier /
 // rewrite-rule / scheduler-map entries the userspace snapshot builder SKIPS
 // because they name an undefined forwarding-class. Such an object installs a
@@ -167,6 +162,11 @@ func noteUninstalledCoSEntries(b *strings.Builder, cos *config.ClassOfServiceCon
 	}
 }
 
+// FormatCoSClassifiers renders `show class-of-service classifier [name <n>]
+// [type <dscp|ieee-802.1>]` from the compiled classifiers. DSCP code points
+// render as 6-bit binary and 802.1p PCP as 3-bit binary, matching the vSRX
+// "Code point" column. A queue's loss priority defaults to "low" (the Junos
+// classifier default) when the config omits it.
 func FormatCoSClassifiers(cfg *config.Config, nameFilter, typeFilter string) string {
 	if cfg == nil || cfg.ClassOfService == nil {
 		return "No class-of-service classifiers configured\n"

@@ -1572,13 +1572,6 @@ func policyScopeIsMultiZone(pol *config.Policy) bool {
 	return len(pol.Match.FromZones) > 1 || len(pol.Match.ToZones) > 1
 }
 
-// configHasMultiZoneScopedPolicy scans every policy the snapshot builder lowers
-// through buildOneRuleSnapshot — the global tier AND the zone-pair tier — for a
-// multi-zone scope. Only global policies carry a zone scope today (the compiler
-// never populates Match.FromZones/ToZones for a zone-pair policy), but the
-// emitter stamps MatchFromZone/MatchToZone from the SAME Match fields for every
-// rule, so the gate covers the whole emission surface rather than assuming the
-// compiler's current tier discipline.
 // ConfigHasMultiZoneScopedPolicy is the exported form of
 // configHasMultiZoneScopedPolicy, for the #6650 CROSS-CHASSIS gate in
 // pkg/daemon.
@@ -1592,6 +1585,13 @@ func ConfigHasMultiZoneScopedPolicy(cfg *config.Config) bool {
 	return configHasMultiZoneScopedPolicy(cfg)
 }
 
+// configHasMultiZoneScopedPolicy scans every policy the snapshot builder lowers
+// through buildOneRuleSnapshot — the global tier AND the zone-pair tier — for a
+// multi-zone scope. Only global policies carry a zone scope today (the compiler
+// never populates Match.FromZones/ToZones for a zone-pair policy), but the
+// emitter stamps MatchFromZone/MatchToZone from the SAME Match fields for every
+// rule, so the gate covers the whole emission surface rather than assuming the
+// compiler's current tier discipline.
 func configHasMultiZoneScopedPolicy(cfg *config.Config) bool {
 	if cfg == nil {
 		return false

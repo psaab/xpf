@@ -385,24 +385,6 @@ func (m *managementReconciler) startLocked(ctx context.Context, next api.Config)
 	return nil
 }
 
-// effectiveHTTPListener returns the effective STATE of the HTTP REST listener
-// for `show system services` (#6385/#6401):
-//
-//   - nil reconciler → StateDisabled: --api-addr was empty, so Daemon.Run never
-//     started the HTTP listener. A genuinely-off listener, distinct from a
-//     failed one.
-//   - configured but never converged (curSet false) → StateFailed: the boot
-//     bind failed. Reports lastHTTPAttempt (the address it could not bind).
-//   - converged but the live HTTP leg is no longer serving (an UNEXPECTED serve
-//     exit — EffectiveHTTPAddr returns "") → StateFailed, symmetric with the
-//     gRPC serve-exit clear. Reports m.cur.addr (or lastHTTPAttempt). A day-2
-//     rebind FAILURE is NOT this case: it RETAINS the old serving leg (its
-//     socket stays live → EffectiveHTTPAddr non-empty), so it correctly stays
-//     Listening.
-//   - converged and serving → StateListening: reports the ACTUAL bound address
-//     from the live server (EffectiveHTTPAddr — so an ephemeral :0 resolves to
-//     its concrete port).
-//
 // effectiveHTTPSListener returns the effective STATE of the HTTPS REST listener
 // (#8597 K86), asking the server what is actually serving rather than trusting
 // the converged fingerprint — the same question the commit-path reconcile asks
@@ -443,6 +425,23 @@ func (m *managementReconciler) effectiveHTTPSListener() sysservices.Listener {
 	return sysservices.Listener{Addr: bound, State: sysservices.StateListening}
 }
 
+// effectiveHTTPListener returns the effective STATE of the HTTP REST listener
+// for `show system services` (#6385/#6401):
+//
+//   - nil reconciler → StateDisabled: --api-addr was empty, so Daemon.Run never
+//     started the HTTP listener. A genuinely-off listener, distinct from a
+//     failed one.
+//   - configured but never converged (curSet false) → StateFailed: the boot
+//     bind failed. Reports lastHTTPAttempt (the address it could not bind).
+//   - converged but the live HTTP leg is no longer serving (an UNEXPECTED serve
+//     exit — EffectiveHTTPAddr returns "") → StateFailed, symmetric with the
+//     gRPC serve-exit clear. Reports m.cur.addr (or lastHTTPAttempt). A day-2
+//     rebind FAILURE is NOT this case: it RETAINS the old serving leg (its
+//     socket stays live → EffectiveHTTPAddr non-empty), so it correctly stays
+//     Listening.
+//   - converged and serving → StateListening: reports the ACTUAL bound address
+//     from the live server (EffectiveHTTPAddr — so an ephemeral :0 resolves to
+//     its concrete port).
 func (m *managementReconciler) effectiveHTTPListener() sysservices.Listener {
 	if m == nil {
 		return sysservices.Listener{State: sysservices.StateDisabled}

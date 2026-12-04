@@ -232,6 +232,13 @@ func interfaceMonitorNameAttributable(cfg *Config, name string) bool {
 	return false
 }
 
+func interfaceMonitorNameAttributableForRG(cfg *Config, name string, rgID int) bool {
+	if !interfaceMonitorNameAttributable(cfg, name) {
+		return interfaceMonitorPeerOfDeclaredReth(cfg, name, rgID)
+	}
+	return true
+}
+
 // interfaceMonitorPeerOfDeclaredReth handles the single-node effective
 // configuration shape carried by docs/ha-cluster*.conf expanded for one node
 // and, especially, test/incus/xpf-cluster-fw{0,1}.conf. Those files declare
@@ -246,13 +253,6 @@ func interfaceMonitorNameAttributable(cfg *Config, name string) bool {
 // effective config is attributable beside declared ge-7/0/1 -> reth0 in
 // RG 1, while ge-0/0/99 beside ge-0/0/0 -> reth0 remains an undeclared typo:
 // same slot is not a peer twin, and the PIC/port tail must match exactly.
-func interfaceMonitorNameAttributableForRG(cfg *Config, name string, rgID int) bool {
-	if !interfaceMonitorNameAttributable(cfg, name) {
-		return interfaceMonitorPeerOfDeclaredReth(cfg, name, rgID)
-	}
-	return true
-}
-
 func interfaceMonitorPeerOfDeclaredReth(cfg *Config, name string, rgID int) bool {
 	if cfg == nil || rgID <= 0 {
 		return false

@@ -169,6 +169,19 @@ var (
 	userspaceSyncedSessionIDOnce sync.Once
 )
 
+// adoptedOrLocalSyncedSessionID returns the id to stamp into the BPF conntrack
+// mirror for a peer-synced session (#6666).
+//
+// The peer's stable cross-node id when it sent one; a fresh node-local id
+// otherwise. The fallback is what makes this rolling-upgrade safe: a mixed-base
+// peer sends 0, and that path is byte-identical to pre-#6666.
+func adoptedOrLocalSyncedSessionID(rtFlowSessionID uint64) uint64 {
+	if rtFlowSessionID != 0 {
+		return rtFlowSessionID
+	}
+	return nextUserspaceSyncedSessionID()
+}
+
 // nextUserspaceSyncedSessionID mints the node-local BPF-ABI SessionID stamped on
 // a session converted from a userspace-helper delta (#6198).
 //
@@ -216,19 +229,6 @@ var (
 // This id stays NODE-LOCAL by design: the cross-node correlatable id is the
 // separate RTFlowSessionID (#5212), which rides its own wire field and is
 // adopted verbatim by the peer helper. See docs/session-sync-architecture.md.
-// adoptedOrLocalSyncedSessionID returns the id to stamp into the BPF conntrack
-// mirror for a peer-synced session (#6666).
-//
-// The peer's stable cross-node id when it sent one; a fresh node-local id
-// otherwise. The fallback is what makes this rolling-upgrade safe: a mixed-base
-// peer sends 0, and that path is byte-identical to pre-#6666.
-func adoptedOrLocalSyncedSessionID(rtFlowSessionID uint64) uint64 {
-	if rtFlowSessionID != 0 {
-		return rtFlowSessionID
-	}
-	return nextUserspaceSyncedSessionID()
-}
-
 func nextUserspaceSyncedSessionID() uint64 {
 	userspaceSyncedSessionIDOnce.Do(func() {
 		userspaceSyncedSessionIDs.Store(userspaceSyncedSessionIDSeed(daemonMonotonicNanos()))
