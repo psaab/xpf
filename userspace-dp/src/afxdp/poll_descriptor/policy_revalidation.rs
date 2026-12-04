@@ -1233,15 +1233,12 @@ fn reverse_companion_in_demotion_window_skew(
     if !sessions.forwarding_resolution_is_stale(fwd_generation) {
         return false;
     }
-    let stored_rg = crate::afxdp::forwarding::owner_rg_for_resolution(
+    crate::afxdp::session_glue::resolution_rg_has_demotion_window_skew(
         forwarding,
+        ha_state,
+        now_secs,
         forward_decision.resolution,
-    );
-    stored_rg > 0
-        && forwarding.peer_owned_rgs.contains(&stored_rg)
-        && ha_state
-            .get(&stored_rg)
-            .is_some_and(|group| group.is_forwarding_active(now_secs))
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]

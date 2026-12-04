@@ -2749,7 +2749,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // for every non-NAT64 flow, so the common path stays untouched.
                 let mut session_nat64_reverse: Option<Nat64ReverseInfo> = None;
                 let mut flow_cache_owner_rg_id = 0i32;
-                let mut suppress_discard_deny_cache_seed = false;
+                let mut demotion_window_non_forwarding_drop = false;
                 // #3073: the admitting policy rule's 1-based hit-counter handle
                 // for this flow (0 = none). Set from the resolved session
                 // metadata (hit) or the install metadata (miss) below, then
@@ -3946,7 +3946,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // policy-generation/ICMP/foreign-hit gates: even a
                         // fresh policy verdict cannot keep a translation the
                         // live NAT configuration no longer permits.
-                        suppress_discard_deny_cache_seed =
+                        demotion_window_non_forwarding_drop =
                             resolved.demotion_window_stored_pair_only;
                         let mut session_hit_revocation =
                             source_nat_revocation_on_session_hit_with_demotion_window(
@@ -3977,12 +3977,28 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // unstamped during a demotion-window FIB skew.
                                 resolved.demotion_window_stored_pair_only,
                             );
+                        // #18637: when `demotion_window_stored_pair_only` is
+                        // active, `resolved.decision.resolution` is the fresh
+                        // non-forwarding drop (`egress_ifindex == 0`) while
+                        // the stored forward row still holds its real
+                        // locally-forwarding egress. Judge `owner_hit_icmp_verdict`
+                        // and `foreign_hit_verdict` against that stored forward
+                        // decision so neither evaluates `to_zone == 0`.
+                        let judged_hit_decision = if resolved.demotion_window_stored_pair_only {
+                            sessions
+                                .revalidation_canonical_key(&resolved.key)
+                                .and_then(|canonical| sessions.entry_with_origin(&canonical))
+                                .map(|(stored_decision, _, _)| stored_decision)
+                                .unwrap_or(resolved.decision)
+                        } else {
+                            resolved.decision
+                        };
                         let owner_icmp_verdict =
                             if session_hit_revocation.is_none() && foreign_arrival_zone.is_none() {
                                 owner_hit_icmp_verdict(
                                     worker_ctx.forwarding,
                                     &resolved.metadata,
-                                    resolved.decision,
+                                    judged_hit_decision,
                                     flow,
                                     meta,
                                     packet_frame,
@@ -4045,7 +4061,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     sessions,
                                     &resolved.key,
                                     &resolved.metadata,
-                                    resolved.decision,
+                                    judged_hit_decision,
                                     flow,
                                     meta,
                                     packet_frame,
@@ -4075,7 +4091,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             binding.ifindex,
                                             packet_frame,
                                             telemetry.counters,
-                                            resolved.decision,
+                                            judged_hit_decision,
                                             flow,
                                             meta,
                                             deny.judged_from_zone,
@@ -4198,7 +4214,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 binding.ifindex,
                                 packet_frame,
                                 telemetry.counters,
-                                resolved.decision,
+                                judged_hit_decision,
                                 flow,
                                 meta,
                                 deny.judged_from_zone,
@@ -11673,7 +11689,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         }
                         ForwardingDisposition::DiscardRoute => {
                             telemetry.dbg.disposition_other += 1;
-                            if !suppress_discard_deny_cache_seed
+                            if !demotion_window_non_forwarding_drop
                                 && let Some(flow) = flow.as_ref()
                             {
                                 let ingress_logical = resolve_ingress_logical_ifindex(
@@ -11730,6 +11746,19 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     }
                                 }
                             }
+                            if demotion_window_non_forwarding_drop {
+                                // #18637: a FIB-stale forward hit whose
+                                // NoRoute came from a proven demotion-window
+                                // FIB/HA skew has already been judged on its
+                                // stored forward pair (SNAT + zone policy).
+                                // Drop cleanly locally without zone-0
+                                // transit_policy_adjudication (which would
+                                // emit spurious POLICY_DENY and seed a
+                                // deny-cache entry under default-deny) and
+                                // without kernel TUN reinjection (which would
+                                // fail-open under default-permit).
+                                suppress_slow_path_reinject = true;
+                            } else {
                             // #7480: adjudicate the zone pair BEFORE the trailing
                             // #1913 chokepoint hands this frame to the kernel FIB.
                             //
@@ -12073,6 +12102,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                         ForwardingDisposition::MissingNeighbor => {

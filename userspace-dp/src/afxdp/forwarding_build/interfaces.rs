@@ -1232,6 +1232,9 @@ pub(super) fn populate_interfaces(
         // prefix owned by a different routing-instance.
         let (connected_table_v4, connected_table_v6) =
             connected_route_tables(&iface.routing_instance);
+        if iface.connected_rg_peer_owned && iface.redundancy_group > 0 {
+            state.peer_owned_rgs.insert(iface.redundancy_group);
+        }
         // #5659/#14662: track whether this interface registered at least one
         // local-delivery target in EITHER map (`local_*` or the table-scoped
         // `interface_nat_*`). A NAT-diverted address still delivers locally
@@ -1240,9 +1243,6 @@ pub(super) fn populate_interfaces(
         // exposure worth the empty-zone fail-closed sentinel installed after
         // this loop; counting only `local_*` left a diverted unzoned
         // interface with no sentinel while packets still reached it.
-        if iface.connected_rg_peer_owned && iface.redundancy_group > 0 {
-            state.peer_owned_rgs.insert(iface.redundancy_group);
-        }
         let mut registered_local = false;
         for addr in &iface.addresses {
             if iface.admin_disabled {
