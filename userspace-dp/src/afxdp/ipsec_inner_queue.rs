@@ -31,8 +31,9 @@
 //! - Dead workers are reaped explicitly: the generation is retired, the queue
 //!   drained, and every orphan descriptor terminalized exactly once (E34).
 
+use super::bounded_inbox::{BoundedInbox, Refused};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Initial S7 sizing: 512 pooled descriptors. Final value S7/T22-owned.
@@ -148,11 +149,17 @@ pub(crate) static IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL: AtomicU64 = AtomicU64::ne
 // operators can distinguish a momentary mutex race (retryable, queue may
 // be empty) from genuine depth exhaustion (E23 drop).
 pub(crate) static IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// #17291 (R4-Q10-02): per-worker ingress inbox poison recoveries (once per
+/// poison event via `BoundedInbox`).
+pub(crate) static IPSEC_INNER_WORKER_QUEUE_POISON_RECOVERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// #15150: verdict posts that failed only because the queue mutex was held,
 /// never because the queue was at depth. Separate from E24 so contention
 /// can no longer masquerade as a full queue.
 pub(crate) static IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// #17291 (R4-Q10-02): verdict inbox poison recoveries (once per poison event
+/// via `BoundedInbox`).
+pub(crate) static IPSEC_INNER_VERDICT_QUEUE_POISON_RECOVERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_SLAB_EXHAUSTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// #17286 (R4-Q10-01): slab buffer mutex poison recoveries across all slab
 /// accessors and release paths. Incremented once per poison event (`clear_poison`
@@ -556,29 +563,17 @@ impl IpsecInnerPostError {
 }
 
 /// Per-worker bounded MPSC ingress queue carrying pool-slot descriptors.
+/// #17291: thin newtype over the shared [`BoundedInbox`].
 pub(crate) struct IpsecInnerIngressQueue {
     worker_id: u32,
-    pending: Mutex<VecDeque<IpsecInnerDescriptor>>,
-    /// #15151: exact pending depth, maintained under `pending` on every
-    /// mutation. Lets producers/workers gate on emptiness with a single
-    /// atomic load instead of taking the queue mutex (the B12-03
-    /// cross-worker serialization point).
-    pending_count: std::sync::atomic::AtomicUsize,
-    /// Retirement fence. Set under the `pending` lock by `close_and_drain`;
-    /// checked under the same lock by `try_enqueue`. Closed queues stay
-    /// permanently closed: worker-ID reuse installs a fresh queue object so a
-    /// pre-retirement `Arc` clone can never enqueue stale work into the new
-    /// generation (ABA-safe).
-    closed: AtomicBool,
+    inbox: BoundedInbox<IpsecInnerDescriptor, IPSEC_INNER_QUEUE_DEPTH>,
 }
 
 impl IpsecInnerIngressQueue {
     pub(crate) fn new(worker_id: u32) -> Self {
         Self {
             worker_id,
-            pending: Mutex::new(VecDeque::with_capacity(IPSEC_INNER_QUEUE_DEPTH)),
-            pending_count: std::sync::atomic::AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
+            inbox: BoundedInbox::new(&IPSEC_INNER_WORKER_QUEUE_POISON_RECOVERIES_TOTAL),
         }
     }
 
@@ -587,21 +582,17 @@ impl IpsecInnerIngressQueue {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.inbox.is_closed()
     }
 
     /// #15151: lock-free exact pending depth (maintained under the lock).
     pub(crate) fn pending_len(&self) -> usize {
-        self.pending_count.load(Ordering::Acquire)
+        self.inbox.pending_len()
     }
 
     /// #15151: lock-free emptiness gate for the worker poll path.
     pub(crate) fn has_pending(&self) -> bool {
-        self.pending_len() != 0
-    }
-
-    fn sync_pending_count(&self, pending: &VecDeque<IpsecInnerDescriptor>) {
-        self.pending_count.store(pending.len(), Ordering::Release);
+        self.inbox.has_pending()
     }
 
     /// Try-or-drop enqueue. The producer never waits on a worker-owned
@@ -611,21 +602,17 @@ impl IpsecInnerIngressQueue {
         &self,
         desc: IpsecInnerDescriptor,
     ) -> Result<(), IpsecInnerEnqueueError> {
-        let Ok(mut pending) = self.pending.try_lock() else {
-            IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return Err(IpsecInnerEnqueueError::Busy(desc));
-        };
-        if self.closed.load(Ordering::Acquire) {
-            IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return Err(IpsecInnerEnqueueError::Full(desc));
+        match self.inbox.try_push(desc) {
+            Ok(()) => Ok(()),
+            Err(Refused::Busy(desc)) => {
+                IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL.fetch_add(1, Ordering::Relaxed);
+                Err(IpsecInnerEnqueueError::Busy(desc))
+            }
+            Err(Refused::Full(desc) | Refused::Closed(desc)) => {
+                IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                Err(IpsecInnerEnqueueError::Full(desc))
+            }
         }
-        if pending.len() >= IPSEC_INNER_QUEUE_DEPTH {
-            IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return Err(IpsecInnerEnqueueError::Full(desc));
-        }
-        pending.push_back(desc);
-        self.sync_pending_count(&pending);
-        Ok(())
     }
 
     /// Atomically close the queue and drain everything. Retirement/reaper path
@@ -633,11 +620,7 @@ impl IpsecInnerIngressQueue {
     /// second call drains stragglers (normally none, since `try_enqueue`
     /// rejects after close) without reopening.
     pub(crate) fn close_and_drain(&self) -> Vec<IpsecInnerDescriptor> {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        self.closed.store(true, Ordering::Release);
-        let drained: Vec<IpsecInnerDescriptor> = pending.drain(..).collect();
-        self.sync_pending_count(&pending);
-        drained
+        self.inbox.close_and_drain()
     }
 
     /// Drain up to `budget` descriptors into a caller-owned, preallocated
@@ -653,16 +636,7 @@ impl IpsecInnerIngressQueue {
             scratch.capacity() >= budget.min(IPSEC_INNER_DRAIN_BUDGET),
             "D11 worker scratch must be preallocated for its poll budget"
         );
-        scratch.clear();
-        if !self.has_pending() {
-            return false;
-        }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let take = pending.len().min(budget);
-        scratch.extend(pending.drain(..take));
-        let more = !pending.is_empty();
-        self.sync_pending_count(&pending);
-        more
+        self.inbox.drain_into(scratch, budget)
     }
 
     /// Compatibility helper for cold tests/reaper paths. Production workers
@@ -676,11 +650,16 @@ impl IpsecInnerIngressQueue {
 
     /// Drain everything (retirement/reaper path only; allocation is outside
     /// the worker poll hot path).
+    #[cfg(test)]
     pub(crate) fn drain_all(&self) -> Vec<IpsecInnerDescriptor> {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let drained: Vec<IpsecInnerDescriptor> = pending.drain(..).collect();
-        self.sync_pending_count(&pending);
+        let mut drained = Vec::new();
+        self.inbox.drain_into(&mut drained, usize::MAX);
         drained
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<IpsecInnerDescriptor>> {
+        self.inbox.lock_for_test()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -742,45 +721,37 @@ impl Default for IpsecInnerDoubleBatch {
 /// (#15150) and only a true-full queue at depth refuses, counting E24.
 /// Contention on the try path is counted separately and returns the
 /// verdict unposted so the caller can retain it instead of denying.
+/// #17291: thin newtype over the shared [`BoundedInbox`].
 pub(crate) struct IpsecInnerVerdictQueue {
-    pending: Mutex<VecDeque<IpsecInnerVerdict>>,
-    /// #15151: exact pending depth (maintained under `pending`); the
-    /// verdict drain gates on this instead of locking every iteration.
-    pending_count: std::sync::atomic::AtomicUsize,
+    inbox: BoundedInbox<IpsecInnerVerdict, IPSEC_INNER_VERDICT_QUEUE_DEPTH>,
 }
 
 impl IpsecInnerVerdictQueue {
     pub(crate) fn new() -> Self {
         Self {
-            pending: Mutex::new(VecDeque::with_capacity(IPSEC_INNER_VERDICT_QUEUE_DEPTH)),
-            pending_count: std::sync::atomic::AtomicUsize::new(0),
+            inbox: BoundedInbox::new(&IPSEC_INNER_VERDICT_QUEUE_POISON_RECOVERIES_TOTAL),
         }
     }
 
     pub(crate) fn pending_len(&self) -> usize {
-        self.pending_count.load(Ordering::Acquire)
+        self.inbox.pending_len()
     }
 
     pub(crate) fn has_pending(&self) -> bool {
-        self.pending_len() != 0
-    }
-
-    fn sync_pending_count(&self, pending: &VecDeque<IpsecInnerVerdict>) {
-        self.pending_count.store(pending.len(), Ordering::Release);
+        self.inbox.has_pending()
     }
 
     /// Blocking post: the producer waits for the queue mutex rather than
     /// turning a momentary hold (the consumer drains every worker tick)
     /// into a lost verdict. Only a true-full queue refuses (#15150).
     pub(crate) fn post(&self, verdict: IpsecInnerVerdict) -> Result<(), IpsecInnerVerdict> {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.len() >= IPSEC_INNER_VERDICT_QUEUE_DEPTH {
-            IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return Err(verdict);
+        match self.inbox.push(verdict) {
+            Ok(()) => Ok(()),
+            Err(Refused::Full(v) | Refused::Closed(v) | Refused::Busy(v)) => {
+                IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                Err(v)
+            }
         }
-        pending.push_back(verdict);
-        self.sync_pending_count(&pending);
-        Ok(())
     }
 
     /// Try post: contention counts CONTENDED (#15150), never E24; the
@@ -791,42 +762,38 @@ impl IpsecInnerVerdictQueue {
         &self,
         verdict: IpsecInnerVerdict,
     ) -> Result<(), IpsecInnerPostError> {
-        let Ok(mut pending) = self.pending.try_lock() else {
-            IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return Err(IpsecInnerPostError::Busy(verdict));
-        };
-        if pending.len() >= IPSEC_INNER_VERDICT_QUEUE_DEPTH {
-            IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return Err(IpsecInnerPostError::Full(verdict));
+        match self.inbox.try_push(verdict) {
+            Ok(()) => Ok(()),
+            Err(Refused::Busy(verdict)) => {
+                IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                Err(IpsecInnerPostError::Busy(verdict))
+            }
+            Err(Refused::Full(verdict) | Refused::Closed(verdict)) => {
+                IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                Err(IpsecInnerPostError::Full(verdict))
+            }
         }
-        pending.push_back(verdict);
-        self.sync_pending_count(&pending);
-        Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_budget(&self, budget: usize) -> Vec<IpsecInnerVerdict> {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let take = pending.len().min(budget);
-        let out: Vec<IpsecInnerVerdict> = pending.drain(..take).collect();
-        self.sync_pending_count(&pending);
+        let mut out = Vec::with_capacity(budget.min(IPSEC_INNER_VERDICT_QUEUE_DEPTH));
+        self.inbox.drain_into(&mut out, budget);
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<IpsecInnerVerdict>> {
+        self.inbox.lock_for_test()
     }
 
     pub(crate) fn len(&self) -> usize {
         self.pending_len()
     }
+
     /// #15151: an empty queue returns without taking the lock.
     pub(crate) fn drain_into(&self, scratch: &mut Vec<IpsecInnerVerdict>, budget: usize) -> bool {
-        scratch.clear();
-        if !self.has_pending() {
-            return false;
-        }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let take = pending.len().min(budget);
-        scratch.extend(pending.drain(..take));
-        let more = !pending.is_empty();
-        self.sync_pending_count(&pending);
-        more
+        self.inbox.drain_into(scratch, budget)
     }
 }
 
@@ -2490,6 +2457,7 @@ pub(crate) fn reap_provisional_record(record: &ProvisionalRecord) -> Provisional
 }
 
 /// Drain non-P2 descriptors whose relative acknowledgement interval elapsed.
+#[cfg(test)]
 pub(crate) fn drain_timed_out(
     queue: &IpsecInnerIngressQueue,
     pool: &IpsecInnerSlabPool,
@@ -2504,6 +2472,7 @@ pub(crate) fn drain_timed_out(
 
 /// Drain P2 descriptors by their Go-stamped absolute CLOCK_MONOTONIC point.
 /// Queue transit consumes the original budget; it is never restarted here.
+#[cfg(test)]
 pub(crate) fn drain_p2_timed_out(
     queue: &IpsecInnerIngressQueue,
     pool: &IpsecInnerSlabPool,
@@ -2515,6 +2484,7 @@ pub(crate) fn drain_p2_timed_out(
     })
 }
 
+#[cfg(test)]
 fn drain_expired<F>(
     queue: &IpsecInnerIngressQueue,
     pool: &IpsecInnerSlabPool,
@@ -2547,13 +2517,7 @@ where
         }
     }
     // Re-queue survivors at the FRONT in order (bounded: they came from here).
-    if !keep.is_empty() {
-        let mut pending = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for desc in keep.into_iter().rev() {
-            pending.push_front(desc);
-        }
-        queue.sync_pending_count(&pending);
-    }
+    queue.inbox.requeue_front(keep);
     timed_out
 }
 
@@ -2635,7 +2599,7 @@ mod tests {
         let before = IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL.load(Ordering::Relaxed);
         let before_busy = IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL.load(Ordering::Relaxed);
         let queue = IpsecInnerIngressQueue::new(0);
-        let guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = queue.lock_for_test();
         assert!(matches!(
             queue.try_enqueue(test_desc(81, 0)),
             Err(IpsecInnerEnqueueError::Busy(_))
@@ -2657,7 +2621,7 @@ mod tests {
         let full_before = IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.load(Ordering::Relaxed);
         let contended_before = IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL.load(Ordering::Relaxed);
         let queue = IpsecInnerVerdictQueue::new();
-        let guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = queue.lock_for_test();
         assert!(matches!(
             queue.try_post(IpsecInnerVerdict::WouldPermit {
                 request_id: 81,
@@ -2681,7 +2645,7 @@ mod tests {
     #[test]
     fn contended_post_waits_and_delivers_would_permit_15150() {
         let queue = std::sync::Arc::new(IpsecInnerVerdictQueue::new());
-        let guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = queue.lock_for_test();
         let poster = {
             let queue = queue.clone();
             std::thread::spawn(move || {
@@ -2721,7 +2685,7 @@ mod tests {
         let slab_id = pool.acquire().expect("slab");
         let mut desc = test_desc(151_510, slab_id);
         desc.worker_set_generation = generation;
-        let guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = queue.lock_for_test();
         let result = transport.admit_descriptor(desc);
         drop(guard);
         assert_eq!(result, Err(reason::WORKER_QUEUE_BUSY));
@@ -2764,12 +2728,8 @@ mod tests {
     fn idle_drain_skips_shared_locks_when_empty() {
         let transport = IpsecInnerWorkerTransport::new([0]);
         let queue = transport.queue_for(0).expect("worker queue");
-        let _queue_guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let _verdicts_guard = transport
-            .verdicts
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue_guard = queue.lock_for_test();
+        let _verdicts_guard = transport.verdicts.lock_for_test();
         let _lifecycle_guard = transport.lock_lifecycle();
         let mut batch = IpsecInnerDoubleBatch::new();
         assert_eq!(transport.drain_worker(0, &mut batch), 0);
@@ -2787,7 +2747,7 @@ mod tests {
         let before_full = IPSEC_INNER_WORKER_QUEUE_FULL_TOTAL.load(Ordering::Relaxed);
         let before_busy = IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL.load(Ordering::Relaxed);
         let queue = IpsecInnerIngressQueue::new(0);
-        let guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = queue.lock_for_test();
         let refused = queue.try_enqueue(test_desc(151_512, 0));
         drop(guard);
         assert!(matches!(refused, Err(IpsecInnerEnqueueError::Busy(_))));
@@ -2915,11 +2875,7 @@ mod tests {
         let holder = {
             let transport = transport.clone();
             std::thread::spawn(move || {
-                let _guard = transport
-                    .verdicts
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let _guard = transport.verdicts.lock_for_test();
                 let _ = held_tx.send(());
                 std::thread::sleep(std::time::Duration::from_millis(50));
             })

@@ -68,6 +68,8 @@ macro_rules! debug_log {
 mod bind;
 #[path = "binding_state/mod.rs"]
 mod binding_state;
+#[path = "bounded_inbox.rs"]
+mod bounded_inbox;
 #[path = "bpf_map/mod.rs"]
 mod bpf_map;
 // #4800: test-only exclusion between readers and movers of the process-global

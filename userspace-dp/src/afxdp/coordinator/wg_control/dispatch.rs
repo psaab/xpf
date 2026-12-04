@@ -289,11 +289,14 @@ pub(super) fn dispatch_inbound(
                                 crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_ENQUEUED_TOTAL
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            Err(_descriptor) if queue.is_closed() => {
+                            Err(
+                                crate::afxdp::bounded_inbox::Refused::Closed(_)
+                                | crate::afxdp::bounded_inbox::Refused::Busy(_),
+                            ) => {
                                 crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_QUEUE_SHED_TOTAL
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            Err(_descriptor) => {
+                            Err(crate::afxdp::bounded_inbox::Refused::Full(_)) => {
                                 crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_QUEUE_FULL_TOTAL
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }

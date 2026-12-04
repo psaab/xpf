@@ -10,8 +10,10 @@
 //! to a worker for full pipeline adjudication under the tunnel zone. The
 //! return leg reuses the #10409 worker→WG delivery map unchanged.
 //!
-//! Shape mirrors `ipsec_inner_queue.rs` (per-worker bounded MPSC +
-//! bounded drain) and `worker_queue.rs` (poison recovery, capacity shed):
+//! Backed by the shared [`crate::afxdp::bounded_inbox::BoundedInbox`]
+//! (presized per-worker bounded MPSC, lock-free idle emptiness gate,
+//! retirement fence, `Busy`/`Full`/`Closed` refusal split, and single-count
+//! poison recovery):
 //!
 //! - One [`WgUncoveredIngressQueue`] per worker, published by the
 //!   coordinator in a live `ArcSwap<BTreeMap<u32, _>>` table (the
@@ -43,9 +45,10 @@
 //! never adjudicated under a replacement's identity
 //! (`logical_ingress.rs` fencing invariant).
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use super::bounded_inbox::{BoundedInbox, Refused};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::afxdp::TunnelKind;
 
@@ -120,93 +123,62 @@ pub(crate) struct WgUncoveredDescriptor {
 
 /// Per-worker bounded MPSC ingress queue carrying
 /// [`WgUncoveredDescriptor`]s from WG control threads to one worker.
+/// #17291: thin newtype over the shared [`BoundedInbox`].
 pub(crate) struct WgUncoveredIngressQueue {
-    pending: Mutex<VecDeque<WgUncoveredDescriptor>>,
-    closed: AtomicBool,
+    inbox: BoundedInbox<WgUncoveredDescriptor, WG_UNCOVERED_QUEUE_DEPTH>,
 }
 
 impl WgUncoveredIngressQueue {
     pub(in crate::afxdp) fn new() -> Self {
         Self {
-            pending: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            inbox: BoundedInbox::new(&WG_UNCOVERED_QUEUE_POISON_RECOVERIES),
         }
     }
 
-    fn lock_recover(&self) -> std::sync::MutexGuard<'_, VecDeque<WgUncoveredDescriptor>> {
-        // #17201: crate-level tolerant helper with this queue's counter hook.
-        crate::sync_util::lock_tolerant_counted(
-            &self.pending,
-            Some(&WG_UNCOVERED_QUEUE_POISON_RECOVERIES),
-        )
-    }
-
-    /// Enqueue without blocking. `Err(descriptor)` hands the descriptor back
-    /// on full (caller drops + counts [`WG_UNCOVERED_QUEUE_FULL_TOTAL`]) or
-    /// closed (caller counts [`WG_UNCOVERED_QUEUE_SHED_TOTAL`]).
+    /// Enqueue without blocking. Distinguishes `Refused::Full` (caller counts
+    /// [`WG_UNCOVERED_QUEUE_FULL_TOTAL`]) from `Refused::Closed` and
+    /// `Refused::Busy` (caller counts [`WG_UNCOVERED_QUEUE_SHED_TOTAL`]), so
+    /// lock contention never masquerades as queue-full (`#15151` / `#17291`).
     pub(in crate::afxdp) fn try_enqueue(
         &self,
         desc: WgUncoveredDescriptor,
-    ) -> Result<(), WgUncoveredDescriptor> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(desc);
-        }
-        let mut pending = match self.pending.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                self.pending.clear_poison();
-                WG_UNCOVERED_QUEUE_POISON_RECOVERIES.fetch_add(1, Ordering::Relaxed);
-                poisoned.into_inner()
-            }
-            Err(std::sync::TryLockError::WouldBlock) => return Err(desc),
-        };
-        // Re-check under the lock: `close_and_drain` sets closed before
-        // draining, so anything enqueued after this point would strand.
-        if self.closed.load(Ordering::Acquire) {
-            return Err(desc);
-        }
-        if pending.len() >= WG_UNCOVERED_QUEUE_DEPTH {
-            return Err(desc);
-        }
-        pending.push_back(desc);
-        Ok(())
+    ) -> Result<(), Refused<WgUncoveredDescriptor>> {
+        self.inbox.try_push(desc)
     }
 
-    /// Drain up to `budget` descriptors into `batch`. Returns the count
-    /// moved. Called only by the owning worker.
+    /// Append up to `budget` descriptors into `batch` without clearing prior
+    /// entries, returning the count moved. Called only by the owning worker;
+    /// an empty queue returns `0` without taking the mutex (`#15151`).
     pub(in crate::afxdp) fn drain_into(
         &self,
         batch: &mut Vec<WgUncoveredDescriptor>,
         budget: usize,
     ) -> usize {
-        let mut pending = self.lock_recover();
-        let mut moved = 0;
-        while moved < budget {
-            let Some(desc) = pending.pop_front() else {
-                break;
-            };
-            batch.push(desc);
-            moved += 1;
-        }
-        moved
+        self.inbox.drain_append_into(batch, budget)
     }
 
     /// Close the queue and hand back its backlog for orphan accounting. The
     /// closed flag is set BEFORE draining (under the same lock the producer
     /// re-checks), so no enqueue can land after the drain.
     pub(in crate::afxdp) fn close_and_drain(&self) -> Vec<WgUncoveredDescriptor> {
-        let mut pending = self.lock_recover();
-        self.closed.store(true, Ordering::Release);
-        pending.drain(..).collect()
+        self.inbox.close_and_drain()
     }
 
+    #[cfg(test)]
     pub(in crate::afxdp) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.inbox.is_closed()
     }
 
     #[cfg(test)]
     pub(in crate::afxdp) fn len(&self) -> usize {
-        self.lock_recover().len()
+        self.inbox.pending_len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn lock_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::VecDeque<WgUncoveredDescriptor>> {
+        self.inbox.lock_for_test()
     }
 }
 
@@ -526,7 +498,10 @@ mod tests {
         }
         assert_eq!(queue.len(), WG_UNCOVERED_QUEUE_DEPTH);
         let refused = queue.try_enqueue(test_descriptor(999)).expect_err("full");
-        assert_eq!(refused.tunnel_endpoint_id, 999, "refusal hands it back");
+        assert!(
+            matches!(&refused, Refused::Full(d) if d.tunnel_endpoint_id == 999),
+            "full refusal must report Refused::Full and hand descriptor back, got {refused:?}"
+        );
         assert_eq!(queue.len(), WG_UNCOVERED_QUEUE_DEPTH);
     }
 
@@ -555,7 +530,10 @@ mod tests {
         let orphans = queue.close_and_drain();
         assert_eq!(orphans.len(), 2);
         assert!(queue.is_closed());
-        assert!(queue.try_enqueue(test_descriptor(3)).is_err());
+        assert!(matches!(
+            queue.try_enqueue(test_descriptor(3)),
+            Err(Refused::Closed(_))
+        ));
         assert!(queue.close_and_drain().is_empty());
     }
 
@@ -1353,17 +1331,63 @@ mod tests {
     #[test]
     fn enqueue_refuses_under_lock_contention_10597() {
         let queue = WgUncoveredIngressQueue::new();
-        let held = queue.pending.lock().expect("test lock");
+        let held = queue.lock_for_test();
         let refused = queue
             .try_enqueue(test_descriptor(1))
             .expect_err("contended try_lock must refuse, never block");
-        assert_eq!(refused.tunnel_endpoint_id, 1, "refusal hands it back");
+        assert!(
+            matches!(&refused, Refused::Busy(d) if d.tunnel_endpoint_id == 1),
+            "contended refusal must report Refused::Busy and hand descriptor back, got {refused:?}"
+        );
         drop(held);
         assert!(
             queue.try_enqueue(test_descriptor(1)).is_ok(),
             "released lock admits"
         );
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn idle_drain_skips_mutex_when_empty_17291() {
+        let queue = WgUncoveredIngressQueue::new();
+        let _held = queue.lock_for_test();
+        let mut batch = vec![test_descriptor(77)];
+        assert_eq!(
+            queue.drain_into(&mut batch, WG_UNCOVERED_DRAIN_BUDGET),
+            0,
+            "idle drain must return 0 on atomic gate without taking mutex"
+        );
+        assert_eq!(
+            batch.len(),
+            1,
+            "append semantics must preserve prior entries in batch"
+        );
+    }
+
+    #[test]
+    fn poisoned_queue_recovers_once_and_admits_17291() {
+        let queue = WgUncoveredIngressQueue::new();
+        let before = WG_UNCOVERED_QUEUE_POISON_RECOVERIES.load(Ordering::Relaxed);
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = queue.lock_for_test();
+                panic!("simulated WG uncovered queue panic");
+            })
+            .join()
+        });
+        assert!(panicked.is_err());
+        assert!(queue.inbox.is_poisoned());
+        assert!(queue.try_enqueue(test_descriptor(42)).is_ok());
+        assert!(!queue.inbox.is_poisoned());
+        assert_eq!(
+            WG_UNCOVERED_QUEUE_POISON_RECOVERIES.load(Ordering::Relaxed) - before,
+            1
+        );
+        assert!(queue.try_enqueue(test_descriptor(43)).is_ok());
+        assert_eq!(
+            WG_UNCOVERED_QUEUE_POISON_RECOVERIES.load(Ordering::Relaxed) - before,
+            1
+        );
     }
 }
 
