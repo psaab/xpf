@@ -355,33 +355,21 @@ func (d *Daemon) detachRIMemberDeviceConflict(conflict config.RoutingInstanceMem
 	}
 }
 
-// tunnelsWithTheirOwnRIStanza names every configured tunnel device with an
+// tunnelsWithTheirOwnRIStanza names every effective tunnel device with an
 // explicit routing-instance stanza. The tunnel manager owns those bindings;
 // list-member reconciliation must not bind or reassert them.
+//
+// Shares collectEffectiveTunnels with collectAppliedTunnels so usability
+// gating (#9156), interface-level WireGuard authority, non-inherited parent
+// suppression (#12520/#13139), and unit precedence (#19007) cannot drift.
 func tunnelsWithTheirOwnRIStanza(cfg *config.Config) map[string]bool {
+	return tunnelsWithTheirOwnRIStanzaFromEffective(collectEffectiveTunnels(cfg, false))
+}
+
+func tunnelsWithTheirOwnRIStanzaFromEffective(effective []*config.TunnelConfig) map[string]bool {
 	out := map[string]bool{}
-	if cfg == nil {
-		return out
-	}
-	for _, ifc := range cfg.Interfaces.Interfaces {
-		if ifc == nil {
-			continue
-		}
-		// #19007: mirror collectAppliedTunnels unit precedence — a unit tunnel
-		// sharing the interface's Linux device shadows the parent stanza.
-		parentOverridden := false
-		for _, unit := range ifc.Units {
-			if unit == nil || unit.Tunnel == nil {
-				continue
-			}
-			if ifc.Tunnel != nil && ifc.Tunnel.Name != "" && unit.Tunnel.Name == ifc.Tunnel.Name {
-				parentOverridden = true
-			}
-			if unit.Tunnel.RoutingInstance != "" && unit.Tunnel.Name != "" {
-				out[unit.Tunnel.Name] = true
-			}
-		}
-		if tc := ifc.Tunnel; tc != nil && !parentOverridden && tc.RoutingInstance != "" && tc.Name != "" {
+	for _, tc := range effective {
+		if tc != nil && tc.RoutingInstance != "" && tc.Name != "" {
 			out[tc.Name] = true
 		}
 	}

@@ -16,6 +16,8 @@ func collectAppliedTunnels(cfg *config.Config) []*config.TunnelConfig {
 		return nil
 	}
 	anchorOnly := dataplane.EffectiveType(cfg.System.DataplaneType) == dataplane.TypeUserspace
+	effective := collectEffectiveTunnels(cfg, true)
+	stanzaOwned := tunnelsWithTheirOwnRIStanzaFromEffective(effective)
 	// Linux interface name -> routing-instance whose `interface` list
 	// names it. Forwarding instances do not bind Linux VRFs; contested devices
 	// and tunnel-stanza-owned devices are excluded from list ownership. Feeds
@@ -23,7 +25,6 @@ func collectAppliedTunnels(cfg *config.Config) []*config.TunnelConfig {
 	riListMember := map[string]string{}
 	tunMap := cfg.TunnelNameMap()
 	multiClaimed := config.RoutingInstanceDualClaimedLinuxNames(cfg, tunMap)
-	stanzaOwned := tunnelsWithTheirOwnRIStanza(cfg)
 	for _, ri := range cfg.RoutingInstances {
 		if ri == nil || ri.InstanceType == "forwarding" {
 			continue
@@ -34,104 +35,325 @@ func collectAppliedTunnels(cfg *config.Config) []*config.TunnelConfig {
 			}
 		}
 	}
+	for _, tc := range effective {
+		tc.AnchorOnly = anchorOnly
+		if stanzaOwned[tc.Name] {
+			tc.RIListMember = ""
+		} else {
+			tc.RIListMember = riListMember[tc.Name]
+		}
+	}
+	return effective
+}
+
+// collectEffectiveTunnels resolves the single effective TunnelConfig per Linux
+// device within each configured interface, shared between collectAppliedTunnels
+// and tunnelsWithTheirOwnRIStanza so apply-time routing intent and RI stanza
+// ownership cannot drift (#19007).
+//
+// Invariants preserved across #9156, #6941, #7786, #12520, #13139, and #19007:
+//   - Only tunnels passing config.TunnelHasUsableEndpoints are emitted or can
+//     override an interface-level tunnel (#9156).
+//   - Interface-level WireGuard is authoritative on its Linux device (matching
+//     EmitTunnelEndpointNames in pkg/config/tunnelemit.go): a non-WG unit on
+//     the same device cannot shadow it, and shared-device WG units consolidate
+//     into one record with deduplicated Addresses and merged WgPeers (#6941,
+//     #7786).
+//   - A non-WG interface-level tunnel is emitted only when inherited — i.e.,
+//     (len(Units) == 0 && !AuthoredUnits) or at least one unit has
+//     unit.Tunnel == nil — matching EmitTunnelEndpointNames and
+//     routingInstanceTunnelDeviceClaims (#12520, #13139).
+//   - Consolidation is per-interface (preserving distinct-interface derived
+//     name collisions observed by #6964) and clones before mutating so cfg is
+//     never modified in place.
+func collectEffectiveTunnels(cfg *config.Config, logWarnings bool) []*config.TunnelConfig {
+	if cfg == nil {
+		return nil
+	}
+	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
+	for name := range cfg.Interfaces.Interfaces {
+		ifNames = append(ifNames, name)
+	}
+	sort.Strings(ifNames)
+
 	var tunnels []*config.TunnelConfig
-	for _, ifc := range cfg.Interfaces.Interfaces {
+	for _, ifName := range ifNames {
+		ifc := cfg.Interfaces.Interfaces[ifName]
 		if ifc == nil {
 			continue
 		}
-		// WireGuard tunnels carry no GRE-style local `source` (the peer
-		// lives in WgEndpoint; the local side is just a listen port), so
-		// the Source!="" gate that screens half-configured GRE/IPIP
-		// stanzas must not drop them. Found live in #1736 S2b: without
-		// this, `interfaces wgN tunnel mode wireguard` compiled and fed
-		// the dataplane snapshot, but applyWireguardTunLocked never ran,
-		// so the persistent wgN TUN was never created and the Rust
-		// control thread's open_tun failed. The dataplane side already
-		// special-cases the missing source
-		// (pkg/dataplane/userspace/tunnels.go); this is the routing-side
-		// twin.
-		// #9156: ONE predicate, shared with EmitTunnelEndpointNames. This gate
-		// used to be `Source != "" || Mode == "wireguard"`, which admitted a
-		// tunnel with a source and NO destination — while the emitter, which
-		// requires both, gave the dataplane no endpoint for it. The device was
-		// created, brought up and addressed, and every packet routed into it
-		// disappeared. Refusing to create it turns a silent blackhole into an
-		// absent interface plus this warning.
-		// #19007: unit tunnel precedence on the same Linux device (#13139,
-		// mirrored from pkg/dataplane/compiler_iface.go fillRoutingInstanceVRFNames).
-		// When a unit carries its own tunnel stanza for the interface's Linux
-		// device (e.g. unit 0 overriding routing-instance A -> B), the unit
-		// tunnel is the device's sole effective intent: emitting both parent
-		// and unit makes ApplyTunnels bind A then B (a B->A->B master flap)
-		// and reconcile the device's addresses twice on every apply.
-		parentOverridden := false
-		if ifc.Tunnel != nil && ifc.Tunnel.Name != "" {
-			for _, unit := range ifc.Units {
-				if unit != nil && unit.Tunnel != nil && unit.Tunnel.Name == ifc.Tunnel.Name {
-					parentOverridden = true
-					break
-				}
-			}
+		tunnels = append(tunnels, collectEffectiveInterfaceTunnels(ifc, logWarnings)...)
+	}
+	return tunnels
+}
+
+func collectEffectiveInterfaceTunnels(ifc *config.InterfaceConfig, logWarnings bool) []*config.TunnelConfig {
+	unitNums := make([]int, 0, len(ifc.Units))
+	for unitNum := range ifc.Units {
+		unitNums = append(unitNums, unitNum)
+	}
+	sort.Ints(unitNums)
+
+	byDev := make(map[string]*config.TunnelConfig)
+	var devOrder []string
+	recordDev := func(tc *config.TunnelConfig) {
+		if tc == nil || tc.Name == "" {
+			return
 		}
-		if ifc.Tunnel != nil && !parentOverridden && !config.TunnelHasUsableEndpoints(ifc.Tunnel) {
-			slog.Warn("tunnel not applied: missing endpoint",
-				"interface", ifc.Tunnel.Name,
-				"mode", ifc.Tunnel.Mode,
-				"source", ifc.Tunnel.Source,
-				"destination", ifc.Tunnel.Destination,
-				"issue", "#9156")
+		if _, exists := byDev[tc.Name]; !exists {
+			devOrder = append(devOrder, tc.Name)
 		}
-		if ifc.Tunnel != nil && !parentOverridden && config.TunnelHasUsableEndpoints(ifc.Tunnel) {
-			tc := *ifc.Tunnel
-			tc.AnchorOnly = anchorOnly
-			tc.MTU = ifc.MTU
-			if stanzaOwned[tc.Name] {
-				tc.RIListMember = ""
-			} else {
-				tc.RIListMember = riListMember[tc.Name]
-			}
-			tunnels = append(tunnels, &tc)
-		}
-		unitNums := make([]int, 0, len(ifc.Units))
-		for unitNum := range ifc.Units {
-			unitNums = append(unitNums, unitNum)
-		}
-		sort.Ints(unitNums)
-		for _, unitNum := range unitNums {
-			unit := ifc.Units[unitNum]
-			if unit == nil || unit.Tunnel == nil {
-				continue
-			}
-			// #9156: the per-unit loop screened NOTHING. A unit tunnel with no
-			// endpoints at all reached applyAnchorLocked, which has no endpoint
-			// check either, so it was created and brought up. This is the same
-			// shared predicate the interface-level arm and the emitter use.
-			if !config.TunnelHasUsableEndpoints(unit.Tunnel) {
+		byDev[tc.Name] = tc
+	}
+	recordOrMergeUnit := func(unit *config.InterfaceUnit, inheritParentAddrs bool) {
+		if !config.TunnelHasUsableEndpoints(unit.Tunnel) {
+			if logWarnings {
 				slog.Warn("unit tunnel not applied: missing endpoint",
 					"interface", unit.Tunnel.Name,
 					"mode", unit.Tunnel.Mode,
 					"source", unit.Tunnel.Source,
 					"destination", unit.Tunnel.Destination,
 					"issue", "#9156")
+			}
+			return
+		}
+		if existing, ok := byDev[unit.Tunnel.Name]; ok {
+			existing.Addresses = appendUniqueTunnelAddrs(existing.Addresses, unit.Tunnel.Addresses)
+			if existing.Mode == config.TunnelModeWireGuard && unit.Tunnel.Mode == config.TunnelModeWireGuard {
+				existing.WgPeers = mergeUniqueWgPeers(existing.WgPeers, unit.Tunnel.WgPeers)
+			}
+			if unit.MTU > 0 && (existing.MTU == 0 || unit.MTU < existing.MTU) {
+				existing.MTU = unit.MTU
+			}
+			if existing.RoutingInstance == "" && unit.Tunnel.RoutingInstance != "" {
+				existing.RoutingInstance = unit.Tunnel.RoutingInstance
+			}
+			return
+		}
+		tc := cloneTunnelConfig(unit.Tunnel)
+		// Unit-level MTU overrides interface-level, mirroring the
+		// compiler_iface precedence (#1884).
+		tc.MTU = ifc.MTU
+		if unit.MTU > 0 {
+			tc.MTU = unit.MTU
+		}
+		tc.Addresses = appendUniqueTunnelAddrs(nil, tc.Addresses)
+		if inheritParentAddrs && ifc.Tunnel != nil && tc.Name == ifc.Tunnel.Name &&
+			config.TunnelHasUsableEndpoints(ifc.Tunnel) {
+			tc.Addresses = appendUniqueTunnelAddrs(tc.Addresses, ifc.Tunnel.Addresses)
+		}
+		recordDev(tc)
+	}
+
+	if ifc.Tunnel != nil && ifc.Tunnel.Mode == config.TunnelModeWireGuard {
+		// #9899 P2: an interface that authored units but kept none had every
+		// unit quarantined on the lenient path; match EmitTunnelEndpointNames.
+		if len(ifc.Units) == 0 && ifc.AuthoredUnits {
+			return nil
+		}
+		hasInheritingUnit := len(ifc.Units) == 0
+		for _, unitNum := range unitNums {
+			unit := ifc.Units[unitNum]
+			if unit == nil || unit.Tunnel == nil {
+				hasInheritingUnit = true
+				break
+			}
+		}
+		var wgTC *config.TunnelConfig
+		if ifc.Tunnel.Name != "" {
+			wgTC = cloneTunnelConfig(ifc.Tunnel)
+			wgTC.MTU = ifc.MTU
+			wgTC.Addresses = appendUniqueTunnelAddrs(nil, ifc.Tunnel.Addresses)
+			recordDev(wgTC)
+		}
+		hasSharedWGUnit := false
+		sharedRIs := map[string]struct{}{}
+		sharedUnitMTU := 0
+		for _, unitNum := range unitNums {
+			unit := ifc.Units[unitNum]
+			if unit == nil || unit.Tunnel == nil {
 				continue
 			}
-			tc := *unit.Tunnel
-			tc.AnchorOnly = anchorOnly
-			// Unit-level MTU overrides interface-level, mirroring the
-			// compiler_iface precedence (#1884).
-			tc.MTU = ifc.MTU
-			if unit.MTU > 0 {
-				tc.MTU = unit.MTU
+			if unit.Tunnel.Name == ifc.Tunnel.Name {
+				// Interface-level WireGuard is authoritative on its own Linux
+				// device (matching EmitTunnelEndpointNames in tunnelemit.go):
+				// a non-WG unit on the same device must not suppress or replace it.
+				if unit.Tunnel.Mode != config.TunnelModeWireGuard {
+					if logWarnings && !config.TunnelHasUsableEndpoints(unit.Tunnel) {
+						slog.Warn("unit tunnel not applied: missing endpoint",
+							"interface", unit.Tunnel.Name,
+							"mode", unit.Tunnel.Mode,
+							"source", unit.Tunnel.Source,
+							"destination", unit.Tunnel.Destination,
+							"issue", "#9156")
+					}
+					continue
+				}
+				hasSharedWGUnit = true
+				if wgTC != nil {
+					wgTC.Addresses = appendUniqueTunnelAddrs(wgTC.Addresses, unit.Tunnel.Addresses)
+					wgTC.WgPeers = mergeUniqueWgPeers(wgTC.WgPeers, unit.Tunnel.WgPeers)
+				}
+				if unit.Tunnel.RoutingInstance != "" {
+					sharedRIs[unit.Tunnel.RoutingInstance] = struct{}{}
+				}
+				if unit.MTU > 0 && (sharedUnitMTU == 0 || unit.MTU < sharedUnitMTU) {
+					sharedUnitMTU = unit.MTU
+				}
+				continue
 			}
-			if stanzaOwned[tc.Name] {
-				tc.RIListMember = ""
+			// Distinct Linux device under a WireGuard interface (e.g., mode-overriding
+			// GRE/IPIP unit on wgNuM, #6941/#11060).
+			recordOrMergeUnit(unit, false)
+		}
+		if wgTC != nil {
+			if sharedUnitMTU > 0 {
+				wgTC.MTU = sharedUnitMTU
+			}
+			if hasSharedWGUnit {
+				if !hasInheritingUnit {
+					if len(sharedRIs) == 1 {
+						for ri := range sharedRIs {
+							wgTC.RoutingInstance = ri
+						}
+					} else {
+						wgTC.RoutingInstance = ""
+					}
+				} else if wgTC.RoutingInstance == "" && len(sharedRIs) == 1 {
+					for ri := range sharedRIs {
+						wgTC.RoutingInstance = ri
+					}
+				}
+			}
+		}
+	} else {
+		parentInherited := false
+		if ifc.Tunnel != nil {
+			if len(ifc.Units) == 0 {
+				parentInherited = !ifc.AuthoredUnits
 			} else {
-				tc.RIListMember = riListMember[tc.Name]
+				for _, unitNum := range unitNums {
+					unit := ifc.Units[unitNum]
+					if unit == nil || unit.Tunnel == nil {
+						parentInherited = true
+						break
+					}
+				}
 			}
-			tunnels = append(tunnels, &tc)
+		}
+		// Only a usable unit tunnel sharing the parent's Linux device overrides
+		// the parent stanza (#9156, #19007).
+		parentOverridden := false
+		if ifc.Tunnel != nil && ifc.Tunnel.Name != "" {
+			for _, unitNum := range unitNums {
+				unit := ifc.Units[unitNum]
+				if unit != nil && unit.Tunnel != nil &&
+					unit.Tunnel.Name == ifc.Tunnel.Name &&
+					config.TunnelHasUsableEndpoints(unit.Tunnel) {
+					parentOverridden = true
+					break
+				}
+			}
+		}
+		if ifc.Tunnel != nil && parentInherited && !parentOverridden {
+			if !config.TunnelHasUsableEndpoints(ifc.Tunnel) {
+				if logWarnings {
+					slog.Warn("tunnel not applied: missing endpoint",
+						"interface", ifc.Tunnel.Name,
+						"mode", ifc.Tunnel.Mode,
+						"source", ifc.Tunnel.Source,
+						"destination", ifc.Tunnel.Destination,
+						"issue", "#9156")
+				}
+			} else {
+				tc := cloneTunnelConfig(ifc.Tunnel)
+				tc.MTU = ifc.MTU
+				tc.Addresses = appendUniqueTunnelAddrs(nil, ifc.Tunnel.Addresses)
+				recordDev(tc)
+			}
+		}
+		for _, unitNum := range unitNums {
+			unit := ifc.Units[unitNum]
+			if unit == nil || unit.Tunnel == nil {
+				continue
+			}
+			recordOrMergeUnit(unit, parentInherited && parentOverridden)
 		}
 	}
-	return tunnels
+
+	out := make([]*config.TunnelConfig, 0, len(devOrder))
+	for _, dev := range devOrder {
+		out = append(out, byDev[dev])
+	}
+	return out
+}
+
+func cloneTunnelConfig(src *config.TunnelConfig) *config.TunnelConfig {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Addresses != nil {
+		cp.Addresses = append([]string(nil), src.Addresses...)
+	}
+	if src.WgPeers != nil {
+		cp.WgPeers = make([]config.WgPeerConfig, len(src.WgPeers))
+		for i, p := range src.WgPeers {
+			cp.WgPeers[i] = p
+			if p.AllowedIPs != nil {
+				cp.WgPeers[i].AllowedIPs = append([]string(nil), p.AllowedIPs...)
+			}
+		}
+	}
+	return &cp
+}
+
+func appendUniqueTunnelAddrs(dst []string, addrs []string) []string {
+	if len(addrs) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(addrs))
+	for _, a := range dst {
+		seen[a] = struct{}{}
+	}
+	for _, a := range addrs {
+		if _, ok := seen[a]; ok {
+			continue
+		}
+		seen[a] = struct{}{}
+		dst = append(dst, a)
+	}
+	return dst
+}
+
+func mergeUniqueWgPeers(dst []config.WgPeerConfig, peers []config.WgPeerConfig) []config.WgPeerConfig {
+	if len(peers) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(peers))
+	for _, p := range dst {
+		seen[strings.ToLower(p.PublicKeyHex)] = struct{}{}
+	}
+	added := false
+	for _, p := range peers {
+		canon := strings.ToLower(p.PublicKeyHex)
+		if _, ok := seen[canon]; ok {
+			continue
+		}
+		seen[canon] = struct{}{}
+		cp := p
+		if p.AllowedIPs != nil {
+			cp.AllowedIPs = append([]string(nil), p.AllowedIPs...)
+		}
+		dst = append(dst, cp)
+		added = true
+	}
+	if added && len(dst) > 1 {
+		sort.Slice(dst, func(i, j int) bool {
+			return dst[i].PublicKeyHex < dst[j].PublicKeyHex
+		})
+	}
+	return dst
 }
 
 // linkLocalV6Net is the fe80::/64 prefix every IPv6-capable interface

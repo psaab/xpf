@@ -692,7 +692,7 @@ func TestTunnelStanzaOwnerUsesCompiledModeOverrideDevice11060(t *testing.T) {
 					3: {
 						Number: 3,
 						Tunnel: &config.TunnelConfig{
-							Name: "wg0u3", Mode: "gre", RoutingInstance: "blue",
+							Name: "wg0u3", Mode: "gre", Source: "192.0.2.1", Destination: "192.0.2.2", RoutingInstance: "blue",
 						},
 					},
 				},

@@ -17,8 +17,12 @@
 #      (always-appended census packages).
 #   3. A Go-only change in a temp clone still selects the census
 #      packages (always-append is not the all-seed fallback).
-#   4. A docs/log-only change selects exactly the census packages
-#      (explicit never-read allowlist, not the all-seed fallback).
+#   4. A docs/log-only change exercises the explicit never-read allowlist
+#      plus the #19003 cluster-key census rule: tracked .md/.conf/.set files
+#      select exactly pkg/config + the census packages (and their reverse
+#      dependents), while non-census docs/log/*.txt and exempt generated
+#      mirrors (docs/issues/{issue,pr}-history.md) stay census-only (not the
+#      all-seed fallback).
 #   5. census_packages in the selector matches the live set of
 #      import-less tree-scanning packages, so a new census package
 #      cannot appear unlisted (and a renamed one fails closed here
@@ -113,14 +117,32 @@ else
 fi
 
 # 4-19003. #19003 scoping controls for the cluster-key census ownership rule:
-#   (a) a non-Markdown/conf/set file under docs/log/ stays census-only (no pkg/config);
-#   (b) an exempt generated history mirror (docs/issues/issue-history.md) stays
+#   (a) tracked .conf and .set files under docs/log/ select pkg/config + census
+#       packages (exact $want), while a non-.conf/.set/.md file (.txt) stays
 #       census-only (no pkg/config);
-#   (c) a package-local Markdown file in an importer of pkg/config
-#       (pkg/policymatch/zz_19003_selftest.md) still selects pkg/config because
-#       #18744 scans all tracked *.md;
+#   (b) both exempt generated history mirrors (docs/issues/issue-history.md and
+#       docs/issues/pr-history.md) stay census-only (no pkg/config);
+#   (c) a package-local Markdown file in a Go package whose reverse-import +
+#       reads-source-of closure does NOT reach pkg/config (pkg/upgrade/runtime,
+#       pinned non-vacuous by the paired .txt control) still selects pkg/config
+#       because #18744 scans all tracked *.md;
 #   (d) the selector's extension tuple and exempt set match cluster_key_census_18744_test.go.
 census_only_want="github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
+
+for ext in conf set; do
+  printf 'system { host-name selftest; }\n' > "$tmp/clone/docs/log/19003-selftest.$ext"
+  git -C "$tmp/clone" add "docs/log/19003-selftest.$ext"
+  git -C "$tmp/clone" commit --quiet -m "selftest: docs/log .$ext change"
+  out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && ok "docs/log-only (.$ext): selector exits 0" || bad "docs/log-only (.$ext): rc=$rc out=$out"
+  sel=${out#Affected Go packages: }
+  if [ "$sel" = "$want" ]; then
+    ok "docs/log-only (.$ext): exactly pkg/config + census packages + reverse dependents (#19003)"
+  else
+    bad "docs/log-only (.$ext): want [$want] got [$sel]"
+  fi
+  git -C "$tmp/clone" reset --quiet --hard HEAD^
+done
 
 printf 'plain log note\n' > "$tmp/clone/docs/log/19003-selftest.txt"
 git -C "$tmp/clone" add docs/log/19003-selftest.txt
@@ -135,27 +157,48 @@ else
 fi
 git -C "$tmp/clone" reset --quiet --hard HEAD^
 
-printf '\n<!-- selftest #19003 -->\n' >> "$tmp/clone/docs/issues/issue-history.md"
-git -C "$tmp/clone" add docs/issues/issue-history.md
-git -C "$tmp/clone" commit --quiet -m "selftest: exempt history mirror change"
+for mirror in docs/issues/issue-history.md docs/issues/pr-history.md; do
+  printf '\n<!-- selftest #19003 -->\n' >> "$tmp/clone/$mirror"
+  git -C "$tmp/clone" add "$mirror"
+  git -C "$tmp/clone" commit --quiet -m "selftest: exempt history mirror change ($mirror)"
+  out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && ok "exempt $(basename "$mirror"): selector exits 0" || bad "exempt $(basename "$mirror"): rc=$rc out=$out"
+  sel=${out#Affected Go packages: }
+  if [ "$sel" = "$census_only_want" ]; then
+    ok "exempt $(basename "$mirror"): stays census-only without pkg/config (#19003)"
+  else
+    bad "exempt $(basename "$mirror"): want [$census_only_want] got [$sel]"
+  fi
+  git -C "$tmp/clone" reset --quiet --hard HEAD^
+done
+
+# Non-vacuity control for 4-19003(c): pkg/upgrade/runtime must NOT reach
+# pkg/config through reverse-imports or reads-source-of edges on a non-census
+# file, proving the .md assertion below genuinely requires the #19003 rule.
+printf 'non-census note\n' > "$tmp/clone/pkg/upgrade/runtime/zz_19003_selftest.txt"
+git -C "$tmp/clone" add pkg/upgrade/runtime/zz_19003_selftest.txt
+git -C "$tmp/clone" commit --quiet -m "selftest: package-local non-census control"
 out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
-[ "$rc" -eq 0 ] && ok "exempt issue-history.md: selector exits 0" || bad "exempt issue-history.md: rc=$rc out=$out"
+[ "$rc" -eq 0 ] && ok "pkg/upgrade/runtime/*.txt: selector exits 0" || bad "pkg/upgrade/runtime/*.txt: rc=$rc out=$out"
 sel=${out#Affected Go packages: }
-if [ "$sel" = "$census_only_want" ]; then
-  ok "exempt issue-history.md: stays census-only without pkg/config (#19003)"
-else
-  bad "exempt issue-history.md: want [$census_only_want] got [$sel]"
-fi
+case " $sel " in
+  *" github.com/psaab/xpf/pkg/config "*)
+    bad "pkg/upgrade/runtime/*.txt: must NOT reach pkg/config (otherwise .md leg is vacuous)"
+    ;;
+  *)
+    ok "pkg/upgrade/runtime/*.txt: does not reach pkg/config (non-vacuity control, #19003)"
+    ;;
+esac
 git -C "$tmp/clone" reset --quiet --hard HEAD^
 
-printf '# selftest #19003\n' > "$tmp/clone/pkg/policymatch/zz_19003_selftest.md"
-git -C "$tmp/clone" add pkg/policymatch/zz_19003_selftest.md
+printf '# selftest #19003\n' > "$tmp/clone/pkg/upgrade/runtime/zz_19003_selftest.md"
+git -C "$tmp/clone" add pkg/upgrade/runtime/zz_19003_selftest.md
 git -C "$tmp/clone" commit --quiet -m "selftest: package-local markdown change"
 out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
-[ "$rc" -eq 0 ] && ok "pkg/policymatch/*.md: selector exits 0" || bad "pkg/policymatch/*.md: rc=$rc out=$out"
+[ "$rc" -eq 0 ] && ok "pkg/upgrade/runtime/*.md: selector exits 0" || bad "pkg/upgrade/runtime/*.md: rc=$rc out=$out"
 sel=${out#Affected Go packages: }
 contains "$sel" "github.com/psaab/xpf/pkg/config" \
-  "pkg/policymatch/*.md: selects pkg/config for #18744 cluster-key census (#19003)"
+  "pkg/upgrade/runtime/*.md: selects pkg/config for #18744 cluster-key census (#19003)"
 git -C "$tmp/clone" reset --quiet --hard HEAD^
 
 parity_19003=$(python3 - <<'PY'
