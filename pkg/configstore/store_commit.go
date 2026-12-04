@@ -735,12 +735,12 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 	}
 	previousHash := ""
 	previousDeadline := time.Time{}
-	if s.db != nil && s.confirmTimer != nil {
+	if s.confirmTimer != nil {
 		// The previous live window must survive a crash after the new record
 		// lands but before the candidate becomes active.
 		previousHash = guardedConfigHash(s.active)
 		previousDeadline = s.confirmDeadline
-	} else if s.db != nil && s.confirmResolvePendingPersist {
+	} else if s.confirmResolvePendingPersist {
 		// A prior rollback may still be owed. Bind both generations to their
 		// own deadlines: the new arm's provisional deadline belongs to the
 		// candidate, while the old record's effective deadline belongs to the
@@ -780,46 +780,44 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 			return nil, fmt.Errorf("commit confirmed failed: prior rollback record does not bind the active config on disk")
 		}
 	}
-	if s.db != nil {
-		// #14172: the confirm record carries no guarded tree, so the DB
-		// carries its encryption profile for this arm. A guarded tree that
-		// ADDS a master-password over a plaintext rollback target must
-		// seal confirm.json (see confirmEncryptionCover). Armed under
-		// s.mu like every other record write below; cleared on return —
-		// later writers recover the armed profile from the on-disk
-		// record's self-describing envelope (#14719), so clearing the
-		// transient field no longer strips their encryption.
-		s.db.writeConfirmCover = confirmEncryptionCover{profile: masterPasswordPRF(committedTree)}
-		defer func() { s.db.writeConfirmCover = confirmEncryptionCover{} }()
-		if _, err := s.db.encodeConfirm(&confirmRecord{
-			Deadline:         widestConfirmDeadline,
-			ArmedAt:          widestConfirmDeadline,
-			ArmedBootID:      "00000000-0000-0000-0000-000000000000",
-			PrevTree:         prevTree,
-			FirstCommit:      prevFirst,
-			GuardedHash:      guardedConfigHash(committedTree),
-			PreviousHash:     previousHash,
-			PreviousDeadline: widestConfirmDeadline,
-			Resolved:         true,
-		}); err != nil {
-			return nil, fmt.Errorf("commit confirmed failed: the rollback record would not survive a restart: %w", err)
+	// #14172: the confirm record carries no guarded tree, so the DB
+	// carries its encryption profile for this arm. A guarded tree that
+	// ADDS a master-password over a plaintext rollback target must
+	// seal confirm.json (see confirmEncryptionCover). Armed under
+	// s.mu like every other record write below; cleared on return —
+	// later writers recover the armed profile from the on-disk
+	// record's self-describing envelope (#14719), so clearing the
+	// transient field no longer strips their encryption.
+	s.db.writeConfirmCover = confirmEncryptionCover{profile: masterPasswordPRF(committedTree)}
+	defer func() { s.db.writeConfirmCover = confirmEncryptionCover{} }()
+	if _, err := s.db.encodeConfirm(&confirmRecord{
+		Deadline:         widestConfirmDeadline,
+		ArmedAt:          widestConfirmDeadline,
+		ArmedBootID:      "00000000-0000-0000-0000-000000000000",
+		PrevTree:         prevTree,
+		FirstCommit:      prevFirst,
+		GuardedHash:      guardedConfigHash(committedTree),
+		PreviousHash:     previousHash,
+		PreviousDeadline: widestConfirmDeadline,
+		Resolved:         true,
+	}); err != nil {
+		return nil, fmt.Errorf("commit confirmed failed: the rollback record would not survive a restart: %w", err)
+	}
+	provisional := &confirmRecord{
+		Deadline:         provisionalDeadline,
+		ArmedAt:          provisionalArmedAt,
+		ArmedBootID:      armBootID,
+		PrevTree:         prevTree,
+		FirstCommit:      prevFirst,
+		GuardedHash:      guardedConfigHash(committedTree),
+		PreviousHash:     previousHash,
+		PreviousDeadline: previousDeadline,
+	}
+	if err := s.writeConfirmState(provisional); err != nil {
+		if isPostRenameDurabilityFailure(err) && s.confirmTimer == nil && !s.confirmResolvePendingPersist {
+			s.resolveConfirmRemovalLocked("commit_confirmed_record_reject")
 		}
-		provisional := &confirmRecord{
-			Deadline:         provisionalDeadline,
-			ArmedAt:          provisionalArmedAt,
-			ArmedBootID:      armBootID,
-			PrevTree:         prevTree,
-			FirstCommit:      prevFirst,
-			GuardedHash:      guardedConfigHash(committedTree),
-			PreviousHash:     previousHash,
-			PreviousDeadline: previousDeadline,
-		}
-		if err := s.writeConfirmState(provisional); err != nil {
-			if isPostRenameDurabilityFailure(err) && s.confirmTimer == nil && !s.confirmResolvePendingPersist {
-				s.resolveConfirmRemovalLocked("commit_confirmed_record_reject")
-			}
-			return nil, fmt.Errorf("commit confirmed failed: persist rollback record before active config: %w", err)
-		}
+		return nil, fmt.Errorf("commit confirmed failed: persist rollback record before active config: %w", err)
 	}
 	runCommitConfirmedCrashHook(commitConfirmedStageRecord)
 	// #16064: same best-effort rollback preparation as the plain commit path,
@@ -954,14 +952,12 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 		FirstCommit: s.confirmPrevFirst,
 		GuardedHash: guardedConfigHash(s.active),
 	}
-	if s.db != nil {
-		if err := s.writeConfirmState(finalRecord); err != nil {
-			s.noteConfirmArmFailureLocked(finalRecord, err)
-		} else {
-			s.confirmRecoveryReadFailed = false
-			s.confirmArmDegraded = false
-			s.confirmArmRec = nil
-		}
+	if err := s.writeConfirmState(finalRecord); err != nil {
+		s.noteConfirmArmFailureLocked(finalRecord, err)
+	} else {
+		s.confirmRecoveryReadFailed = false
+		s.confirmArmDegraded = false
+		s.confirmArmRec = nil
 	}
 	runCommitConfirmedCrashHook(commitConfirmedStageBind)
 
@@ -973,9 +969,6 @@ func (s *Store) commitConfirmedLocked(minutes int, principal string) (*config.Co
 // caller controls whether it is the pre-active provisional record or the
 // post-promotion finalized record. Caller holds s.mu.
 func (s *Store) writeConfirmState(rec *confirmRecord) error {
-	if s.db == nil {
-		return nil
-	}
 	return s.db.WriteConfirm(rec)
 }
 
@@ -1005,12 +998,8 @@ func (s *Store) noteConfirmArmFailureLocked(rec *confirmRecord, err error) {
 // fired). It now RETURNS the DeleteConfirm error (a durable-removal failure)
 // instead of only logging it, so a caller that can act on it does — an explicit
 // ConfirmCommit surfaces it to the operator; the non-returning resolution paths
-// route it through resolveConfirmRemovalLocked to retain retry debt. A nil DB
-// (embedder without persistence) is a clean no-op. Caller holds s.mu.
+// route it through resolveConfirmRemovalLocked to retain retry debt. Caller holds s.mu.
 func (s *Store) removeConfirmState() error {
-	if s.db == nil {
-		return nil
-	}
 	if err := s.db.DeleteConfirm(); err != nil {
 		slog.Warn("failed to remove persisted commit-confirmed state", "err", err, "issue", "#5835")
 		return err
@@ -1068,11 +1057,8 @@ func confirmRecordIdentity(rec *confirmRecord) string {
 }
 
 // readConfirmRecordLocked reads the persisted record, or nil when there is
-// none, the DB is absent, or it cannot be read. Caller holds s.mu.
+// none or it cannot be read. Caller holds s.mu.
 func (s *Store) readConfirmRecordLocked() *confirmRecord {
-	if s.db == nil {
-		return nil
-	}
 	rec, err := s.db.ReadConfirm()
 	if err != nil {
 		return nil
@@ -1089,7 +1075,7 @@ func (s *Store) readConfirmRecordLocked() *confirmRecord {
 // which a resolved record is mistaken for a pending one, never widen it. Caller
 // holds s.mu.
 func (s *Store) markConfirmResolvedLocked(rec *confirmRecord) {
-	if s.db == nil || rec == nil || rec.Resolved {
+	if rec == nil || rec.Resolved {
 		return
 	}
 	tombstone := *rec
@@ -1111,9 +1097,6 @@ func (s *Store) markConfirmResolvedLocked(rec *confirmRecord) {
 // (`writeConfirmState` always writes a record `ReadConfirm` accepts), so
 // re-driving the delete is correct for both. Caller holds s.mu.
 func (s *Store) confirmRemovalSupersededLocked() bool {
-	if s.db == nil {
-		return false
-	}
 	rec, err := s.db.ReadConfirm()
 	if err != nil || rec == nil {
 		return false

@@ -72,9 +72,6 @@ func (s *Store) loadFirstCommitTeardownLocked() {
 	s.firstCommitTeardownRollbackHash = ""
 	s.firstCommitTeardownMarkerDurable = false
 	s.firstCommitTeardownRollbackDurable = false
-	if s.db == nil {
-		return
-	}
 	path := firstCommitTeardownMarkerPath(s.db.dir)
 	// Bounded + non-regular-refusing read: this runs at the top of Load, so
 	// a FIFO here must not hang boot nor a runaway file exhaust memory
@@ -118,7 +115,7 @@ func (s *Store) discardSupersededFirstCommitTeardownLocked(activeHash string) {
 		}
 		return
 	}
-	if s.db != nil && s.firstCommitTeardownMarkerDurable {
+	if s.firstCommitTeardownMarkerDurable {
 		path := firstCommitTeardownMarkerPath(s.db.dir)
 		if _, err := fsatomic.RemoveDurable(path); err != nil {
 			slog.Warn("could not durably remove superseded FIRST-rollback debt marker",
@@ -138,7 +135,7 @@ func (s *Store) discardSupersededFirstCommitTeardownLocked(activeHash string) {
 func (s *Store) noteFirstCommitTeardownLocked() error {
 	s.firstCommitTeardownOwed = true
 	s.firstCommitTeardownRollbackDurable = true
-	if s.db == nil || s.firstCommitTeardownMarkerDurable {
+	if s.firstCommitTeardownMarkerDurable {
 		return nil
 	}
 	data, err := json.Marshal(firstCommitTeardownMarker{
@@ -210,18 +207,16 @@ func (s *Store) ClearFirstCommitTeardown() error {
 	if !s.firstCommitTeardownRollbackDurable {
 		return fmt.Errorf("cannot clear FIRST-rollback teardown debt before rollback persistence is durable")
 	}
-	if s.db != nil {
-		path := firstCommitTeardownMarkerPath(s.db.dir)
-		if _, err := fsatomic.RemoveDurable(path); err != nil {
-			return fmt.Errorf("remove FIRST-rollback teardown debt: %w", err)
-		}
-		if !s.firstCommitTeardownMarkerDurable {
-			// The marker write failed earlier, so recovery intentionally kept
-			// confirm.json. Teardown has now succeeded; resolve that retained
-			// record through the ordinary tombstone/deletion path. A failed
-			// removal remains the store's normal confirm-removal retry debt.
-			s.resolveConfirmRemovalLocked("first_commit_teardown_complete")
-		}
+	path := firstCommitTeardownMarkerPath(s.db.dir)
+	if _, err := fsatomic.RemoveDurable(path); err != nil {
+		return fmt.Errorf("remove FIRST-rollback teardown debt: %w", err)
+	}
+	if !s.firstCommitTeardownMarkerDurable {
+		// The marker write failed earlier, so recovery intentionally kept
+		// confirm.json. Teardown has now succeeded; resolve that retained
+		// record through the ordinary tombstone/deletion path. A failed
+		// removal remains the store's normal confirm-removal retry debt.
+		s.resolveConfirmRemovalLocked("first_commit_teardown_complete")
 	}
 	s.firstCommitTeardownOwed = false
 	s.firstCommitTeardownGeneration = ""

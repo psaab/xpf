@@ -85,9 +85,6 @@ func (s *Store) BeginFirstCommitHostAuthCloseout(gen uint64) (bool, error) {
 	if gen != s.confirmGen || s.confirmPrevTree == nil || !s.confirmPrevFirst {
 		return false, nil
 	}
-	if s.db == nil {
-		return false, errors.New("config DB unavailable for first-commit host-auth closeout")
-	}
 	if err := s.db.WriteFirstCommitHostAuthCloseout(gen); err != nil {
 		return false, err
 	}
@@ -98,9 +95,6 @@ func (s *Store) BeginFirstCommitHostAuthCloseout(gen uint64) (bool, error) {
 func (s *Store) PendingFirstCommitHostAuthCloseout() (*FirstCommitHostAuthCloseout, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.db == nil {
-		return nil, errors.New("config DB unavailable for first-commit host-auth closeout")
-	}
 	return s.db.ReadFirstCommitHostAuthCloseout()
 }
 
@@ -110,9 +104,6 @@ func (s *Store) PendingFirstCommitHostAuthCloseout() (*FirstCommitHostAuthCloseo
 func (s *Store) CompleteFirstCommitHostAuthCloseout(gen uint64) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.db == nil {
-		return errors.New("config DB unavailable for first-commit host-auth closeout")
-	}
 	record, err := s.db.ReadFirstCommitHostAuthCloseout()
 	if err != nil || record == nil || record.Generation != gen {
 		return err
@@ -126,8 +117,5 @@ func (s *Store) CompleteFirstCommitHostAuthCloseout(gen uint64) error {
 func (s *Store) ClearSupersededFirstCommitHostAuthCloseout() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.db == nil {
-		return errors.New("config DB unavailable for first-commit host-auth closeout")
-	}
 	return s.db.DeleteFirstCommitHostAuthCloseout()
 }

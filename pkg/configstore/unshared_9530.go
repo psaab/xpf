@@ -177,9 +177,6 @@ func (s *Store) noteLocalActivePromotionLocked() {
 
 func (s *Store) setUnsharedLocked(rec *unsharedRecord) {
 	s.unshared = rec
-	if s.db == nil {
-		return
-	}
 	if rec == nil {
 		if err := s.db.DeleteUnshared(); err != nil {
 			slog.Warn("configstore: could not remove the unshared-commit mark", "err", err, "issue", "#15142")
@@ -407,9 +404,6 @@ func (s *Store) ConfigSyncDivergenceAlarm() string {
 
 // loadUnsharedMarkLocked restores the mark at boot. Callers hold s.mu.
 func (s *Store) loadUnsharedMarkLocked() {
-	if s.db == nil {
-		return
-	}
 	rec, err := s.db.ReadUnshared()
 	if err != nil {
 		slog.Warn("configstore: ignoring an unreadable unshared-commit mark", "err", err, "issue", "#9530")

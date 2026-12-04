@@ -360,9 +360,6 @@ func (s *Store) loadRescueFallbackLocked() error {
 // present so the migration path fails closed (defers the active rewrite)
 // rather than assuming no record is at risk (#15273).
 func (s *Store) confirmFileExists() bool {
-	if s.db == nil {
-		return false
-	}
 	if _, err := os.Stat(s.db.confirmPath()); err == nil {
 		return true
 	} else if !os.IsNotExist(err) {
@@ -396,16 +393,13 @@ func (s *Store) migrateActiveAPIAuthSecrets(tree *config.ConfigTree, committed, 
 		return false, fmt.Errorf("hash persisted api-auth credentials: %w: %v", ErrConfigDBUnreadable, err)
 	}
 
-	var rec *confirmRecord
 	confirmReadFailed := false
-	if s.db != nil {
-		rec, err = s.db.ReadConfirm()
-		if err != nil {
-			// #8566: retain the unreadable record and let the tail of Load
-			// report degraded recovery; do not make legacy credentials fatal.
-			rec = nil
-			confirmReadFailed = s.confirmFileExists()
-		}
+	rec, err := s.db.ReadConfirm()
+	if err != nil {
+		// #8566: retain the unreadable record and let the tail of Load
+		// report degraded recovery; do not make legacy credentials fatal.
+		rec = nil
+		confirmReadFailed = s.confirmFileExists()
 	}
 	prevChanged := false
 	if rec != nil && rec.PrevTree != nil {
@@ -793,9 +787,6 @@ func (s *Store) absentActiveHasRecoveryMarkers() bool {
 			return true
 		}
 	}
-	if s.db == nil {
-		return false
-	}
 	entries, err := os.ReadDir(s.db.dir)
 	if err != nil {
 		return true
@@ -894,7 +885,7 @@ func readActiveCommittedMarker(dbDir string) (present, committed bool, err error
 // alarm check. Set it before Load. The callback runs under the Store lock with
 // the just-loaded compiled config, and must not call back into Store.
 func (s *Store) SetConfirmRecoveryClockSkewCheck(check func(*config.Config) bool) {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return
 	}
 	s.db.confirmRecoveryClockSkewCheck = check
@@ -975,9 +966,6 @@ func normalizePendingConfirmTree(tree *config.ConfigTree) bool {
 // config is the safety property, and the operator needs the reverted tree
 // reachable to fix it from the CLI.
 func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
-	if s.db == nil {
-		return nil
-	}
 	rec, err := s.db.ReadConfirm()
 	if err != nil {
 		// #8566: this used to be a bare WARN + `return nil`, so `Load` reported

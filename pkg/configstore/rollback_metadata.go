@@ -110,10 +110,7 @@ const (
 )
 
 func (s *Store) rollbackMetadataPath() string {
-	if s.db != nil {
-		return filepath.Join(s.db.dir, rollbackMetadataFilename)
-	}
-	return filepath.Join(dbDirFor(s.filePath), rollbackMetadataFilename)
+	return filepath.Join(s.db.dir, rollbackMetadataFilename)
 }
 
 func rollbackSlotHash(data []byte) string {
@@ -218,7 +215,7 @@ func (s *Store) writeRollbackMetadataGenerationNextBound(generation uint64,
 // rollbackPersistDegraded and journals, never fails the promotion.
 // Caller must hold s.mu (write lock) and have just durably written active.
 func (s *Store) rebindRollbackMetadataLocked() {
-	if s.filePath == "" || s.db == nil {
+	if s.filePath == "" {
 		return
 	}
 	entries := s.history.List()
@@ -385,7 +382,7 @@ func (s *Store) readRollbackMetadataSnapshotFull() rollbackMetadataSnapshot {
 // still matches s.active. Skipped only when there is no primary binding to
 // preserve (fresh or legacy DB, or the sidecar names a different active).
 func (s *Store) prepareRollbackForCommit(committedTree *config.ConfigTree, description string) error {
-	if s.filePath == "" || s.db == nil || s.active == nil || committedTree == nil {
+	if s.filePath == "" || s.active == nil || committedTree == nil {
 		return nil
 	}
 	snap := s.readRollbackMetadataSnapshotFull()
@@ -574,16 +571,10 @@ func rollbackSkewSlotAdmission(snap rollbackMetadataSnapshot, pendingSkew bool, 
 }
 
 func (s *Store) rollbackActivePath() string {
-	if s.db != nil {
-		return s.db.activePath()
-	}
-	return ActiveDBPath(dbDirFor(s.filePath))
+	return s.db.activePath()
 }
 
 func (s *Store) rollbackActiveBindingForWrite() (string, rollbackSlotIdentity) {
-	if s.db == nil {
-		return "", rollbackSlotIdentity{}
-	}
 	tree := s.active
 	if tree == nil {
 		var err error
@@ -600,9 +591,6 @@ func (s *Store) rollbackActiveBindingForWrite() (string, rollbackSlotIdentity) {
 }
 
 func (s *Store) rollbackActiveBindingFromDisk() (string, rollbackSlotIdentity, bool) {
-	if s.db == nil {
-		return "", rollbackSlotIdentity{}, false
-	}
 	tree, err := s.db.ReadActive()
 	if err != nil || tree == nil {
 		return "", rollbackSlotIdentity{}, false
@@ -685,10 +673,7 @@ const (
 )
 
 func (s *Store) apiAuthMigrationStagingPath() string {
-	if s.db != nil {
-		return filepath.Join(s.db.dir, apiAuthMigrationStagingFilename)
-	}
-	return filepath.Join(dbDirFor(s.filePath), apiAuthMigrationStagingFilename)
+	return filepath.Join(s.db.dir, apiAuthMigrationStagingFilename)
 }
 
 func (s *Store) writeAPIAuthMigrationStaging(oldHash string, oldIdentity rollbackSlotIdentity, newHash string,

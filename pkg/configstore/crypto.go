@@ -423,7 +423,7 @@ func (db *DB) confirmEncryptionPRF(prevTree *config.ConfigTree, cover confirmEnc
 // one small prefix read, never a full MaxConfigSize parse of a
 // near-ceiling record on every tombstone/retry encode.
 func (db *DB) existingConfirmDiskPRF() string {
-	if db == nil || db.dir == "" {
+	if db.dir == "" {
 		return ""
 	}
 	prefix, err := readFilePrefix(db.confirmPath(), 256)
