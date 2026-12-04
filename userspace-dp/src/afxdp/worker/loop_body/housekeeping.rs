@@ -28,7 +28,8 @@
 use super::*;
 
 use super::close_barrier::{
-    BlockedAt, BlockedVerdict, close_permits_available, front_close_still_blocked,
+    BlockedAt, BlockedVerdict, CLOSE_OVERFLOW_FAIR_SLICE, close_permits_available,
+    front_close_still_blocked,
 };
 // Re-exported under its pre-split path so cells that predate the
 // close_barrier.rs split (and run unchanged against older heads) name it.
@@ -162,10 +163,17 @@ pub(super) fn run_session_housekeeping(
         shared_sessions,
         shared_owner_rg_indexes,
     );
-    // #19026 (R13 F1): parked Closes are the oldest pending work (each was
-    // the oldest delta of its store when it parked); retry them first, every
-    // tick, before anything queued since.
-    close_barrier.begin_pass();
+    // #19026 (R13 F1) / #19064: parked Closes are the oldest pending work
+    // (each was the oldest delta of its store when it parked); retry a bounded
+    // slice first, every tick, before anything queued since.
+    close_barrier.begin_pass(loop_now_ns);
+    // #19064 (Codex residual 3): stamp any pre-existing deferred overflow
+    // entries (e.g., seeded before expiry) with the pre-expiry ring sequence
+    // before new expiries push into the ring or append to the overflow suffix.
+    close_barrier.sync_overflow_watermarks(
+        deferred_expiry_overflow_deltas.len(),
+        sessions.current_delta_seq(),
+    );
     retry_parked_closes(
         sessions,
         bindings,
@@ -287,6 +295,10 @@ pub(super) fn run_session_housekeeping(
             .into_iter()
             .filter_map(|entry| entry.overflow_close),
     );
+    close_barrier.sync_overflow_watermarks(
+        expiry_overflow_deltas.len(),
+        sessions.current_delta_seq(),
+    );
     if drain_ring_bounded(
         sessions,
         bindings,
@@ -304,68 +316,153 @@ pub(super) fn run_session_housekeeping(
         *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
         return true;
     }
-    // #19026 (R13 N7 / R14 R1 on 661d9cb6ba): a pass that stopped at its
-    // parking budget returns with deltas still in the ring. The overflow
-    // suffix must not run ahead of them (a Close would overtake its own
-    // session's older Open/Update, the N2 order), so it waits for a later
-    // pass, exactly as on the HoldRx arm above.
-    if sessions.has_pending_deltas() {
+    // #19026 (R13 N7 / R14 R1) + #19064 (Codex residual 3): an overflow Close
+    // must never overtake an older ring delta (so it waits while
+    // `front_delta_seq <= watermark`). Once every ring delta older than the
+    // overflow head has drained or parked (`front_delta_seq > watermark`), the
+    // eligible overflow prefix receives a bounded fairness slice even when
+    // sustained budget-exhausting refills keep the ring non-empty.
+    let ring_non_empty = sessions.has_pending_deltas();
+    let eligible_overflow = close_barrier.eligible_overflow_prefix(sessions.front_delta_seq());
+    if eligible_overflow == 0 {
         *deferred_expiry_overflow_deltas = std::mem::take(&mut expiry_overflow_deltas);
-    }
-    while !expiry_overflow_deltas.is_empty() {
-        let Some(rest) = flush_overflow_chunks(
-            sessions,
-            bindings,
-            binding_lookup,
-            shared_recycles,
-            shared_runtime,
-            shared_sessions,
-            shared_owner_rg_indexes,
-            worker_lossless_wedged,
-            flush_deltas,
-            &expiry_overflow_deltas,
-        ) else {
-            break;
-        };
-        expiry_overflow_deltas = rest;
-        // A chunk's flush requeued into the (otherwise drained) ring: that is
-        // not a blocked head. The rest of the suffix waits for a later pass,
-        // behind the requeued chunk, which the final ring drain retires.
-        if sessions.has_pending_deltas() {
-            *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
-            break;
-        }
-        match close_barrier.on_blocked(
-            sessions,
-            &mut expiry_overflow_deltas,
-            BlockedAt::Overflow,
-            worker_id,
-            loop_now_ns,
-        ) {
-            BlockedVerdict::HoldRx => {
+    } else if !ring_non_empty {
+        while !expiry_overflow_deltas.is_empty() {
+            let before_len = expiry_overflow_deltas.len();
+            let Some(rest) = flush_overflow_chunks(
+                sessions,
+                bindings,
+                binding_lookup,
+                shared_recycles,
+                shared_runtime,
+                shared_sessions,
+                shared_owner_rg_indexes,
+                worker_lossless_wedged,
+                flush_deltas,
+                &expiry_overflow_deltas,
+            ) else {
+                close_barrier.consume_overflow_watermarks(before_len);
+                break;
+            };
+            let consumed = before_len.saturating_sub(rest.len());
+            close_barrier.consume_overflow_watermarks(consumed);
+            expiry_overflow_deltas = rest;
+            // A chunk's flush requeued into the (otherwise drained) ring: that
+            // is not a blocked head. The rest of the suffix waits for a later
+            // pass, behind the requeued chunk, which the final ring drain
+            // retires.
+            if sessions.has_pending_deltas() {
                 *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
-                return true;
+                break;
             }
-            BlockedVerdict::Parked => {
-                // Each park copies the remaining suffix once; bound the pass.
-                if close_barrier.spend(expiry_overflow_deltas.len().saturating_add(1)) {
+            match close_barrier.on_blocked(
+                sessions,
+                &mut expiry_overflow_deltas,
+                BlockedAt::Overflow,
+                worker_id,
+                loop_now_ns,
+            ) {
+                BlockedVerdict::HoldRx => {
+                    *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
+                    return true;
+                }
+                BlockedVerdict::Parked => {
+                    // Each park copies the remaining suffix once; bound the pass.
+                    if close_barrier.spend(expiry_overflow_deltas.len().saturating_add(1)) {
+                        *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
+                        break;
+                    }
+                }
+                BlockedVerdict::PollRx => {
                     *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
                     break;
                 }
             }
-            BlockedVerdict::PollRx => {
-                *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
-                break;
+        }
+    } else {
+        // #19064 (Codex residual 3): ring stayed non-empty (budget exit under
+        // sustained refill), but `expiry_overflow_deltas[..eligible_overflow]`
+        // are strictly older than every delta remaining in the ring. Retire
+        // one bounded fairness slice capped by `delta_ring_room()` so a lost
+        // permit race in `flush_deltas` never overflows/drops on requeue.
+        let ring_room = sessions.delta_ring_room();
+        if ring_room > 0 {
+            let slice_len = eligible_overflow
+                .min(ring_room)
+                .min(CLOSE_OVERFLOW_FAIR_SLICE);
+            let head_blocked = !close_permits_available(&expiry_overflow_deltas[0]);
+            if head_blocked {
+                match close_barrier.on_blocked(
+                    sessions,
+                    &mut expiry_overflow_deltas,
+                    BlockedAt::Overflow,
+                    worker_id,
+                    loop_now_ns,
+                ) {
+                    BlockedVerdict::HoldRx => {
+                        *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
+                        return true;
+                    }
+                    BlockedVerdict::Parked => {
+                        close_barrier.spend(expiry_overflow_deltas.len().saturating_add(1));
+                    }
+                    BlockedVerdict::PollRx => {}
+                }
+            } else {
+                let slice = &expiry_overflow_deltas[..slice_len];
+                let handled = purge_queued_flows_for_closed_deltas(
+                    bindings,
+                    binding_lookup,
+                    shared_recycles,
+                    shared_runtime,
+                    shared_sessions,
+                    shared_owner_rg_indexes,
+                    slice,
+                    Some(&mut *sessions),
+                );
+                let mut requeued = 0usize;
+                if handled > 0 {
+                    sessions.clear_last_drained_seqs();
+                    let queued_before = sessions.pending_delta_count();
+                    flush_deltas(sessions, bindings, worker_lossless_wedged, &slice[..handled]);
+                    requeued = sessions.pending_delta_count().saturating_sub(queued_before);
+                    if requeued > 0 {
+                        sessions.stamp_front_delta_seqs(requeued, 0);
+                    }
+                    expiry_overflow_deltas.drain(..handled);
+                    close_barrier.consume_overflow_watermarks(handled);
+                }
+                if requeued == 0 && handled < slice_len {
+                    match close_barrier.on_blocked(
+                        sessions,
+                        &mut expiry_overflow_deltas,
+                        BlockedAt::Overflow,
+                        worker_id,
+                        loop_now_ns,
+                    ) {
+                        BlockedVerdict::HoldRx => {
+                            *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
+                            return true;
+                        }
+                        BlockedVerdict::Parked => {
+                            close_barrier.spend(expiry_overflow_deltas.len().saturating_add(1));
+                        }
+                        BlockedVerdict::PollRx => {}
+                    }
+                }
             }
         }
+        *deferred_expiry_overflow_deltas = expiry_overflow_deltas;
     }
     // #19026 (Codex review of bbe57884f2, P2#3): an overflow chunk's purge
     // can succeed and its flush then lose the permit race, requeueing the
     // chunk into the ring. A purge count does not prove the flush retired it.
     // Master drained the ring once more after the overflow suffix; so does
-    // this, through the same bounded barrier, so requeued teardown retires (or
-    // holds RX inside the bound) before RX polls.
+    // this, through the same bounded barrier, unless the pass already spent
+    // its parking budget (a requeued chunk is stamped seq=0 and drains first
+    // on the next pass).
     if sessions.has_pending_deltas()
+        && !close_barrier.is_budget_exhausted()
         && drain_ring_bounded(
             sessions,
             bindings,
@@ -528,8 +625,13 @@ fn flush_overflow_chunks(
             deltas,
             Some(&mut *sessions),
         );
+        sessions.clear_last_drained_seqs();
         let queued_before = sessions.pending_delta_count();
         flush_deltas(sessions, bindings, worker_lossless_wedged, &deltas[..handled]);
+        let requeued = sessions.pending_delta_count().saturating_sub(queued_before);
+        if requeued > 0 {
+            sessions.stamp_front_delta_seqs(requeued, 0);
+        }
         if handled < deltas.len() {
             return Some(overflow[start + handled..].to_vec());
         }
@@ -537,7 +639,7 @@ fn flush_overflow_chunks(
         // race and requeued this chunk into the ring. Stop here: the rest of
         // the suffix is newer than that chunk (order), and stopping after one
         // chunk keeps every requeue within the ring's room (no drop).
-        if sessions.pending_delta_count() > queued_before {
+        if requeued > 0 {
             return Some(overflow[end..].to_vec());
         }
         start = end;
@@ -577,32 +679,48 @@ fn retry_parked_closes(
         return;
     }
     if !cancelled.is_empty() {
-        close_barrier.parked.retain(|delta| {
-            !(delta.kind == SessionDeltaKind::Close
-                && cancelled
-                    .iter()
-                    .any(|(key, session_id)| *key == delta.key && *session_id == delta.session_id))
-        });
+        close_barrier.parked.cancel(&cancelled);
+        if close_barrier.parked.is_empty() {
+            return;
+        }
     }
-    // #19026 (Codex review of b62a36e29d): one in-order walk of the whole
-    // slot, survivors kept in their order. Fold 3 bounded this walk with a
-    // cursor and `swap_remove`; that permuted the slot (a newer Close of a key
-    // retired before an older one, with stable permits) and let refilled
-    // arrivals starve an eligible old Close. It was removed rather than
-    // repaired: the walk is O(parked) per call again, a stated residual
-    // (#19064, worker/README.md).
-    let parked = std::mem::take(&mut close_barrier.parked);
-    let mut still_parked = Vec::new();
-    for delta in parked {
-        // #19026 (Codex review of bbe57884f2, P2#2): a retry whose flush loses
-        // the permit race is requeued by the flush; with no ring room that
-        // requeue drops it, and the retry below would read "not requeued" as
-        // retired. Retry only with room; the ring drain later this tick makes
-        // room.
-        if !close_permits_available(&delta) || !sessions.delta_ring_has_room() {
-            still_parked.push(delta);
+    // #19026 (Codex review of bbe57884f2, P2#2): a retry whose flush loses
+    // the permit race is requeued by the flush; with no ring room that
+    // requeue drops it, and the retry below would read "not requeued" as
+    // retired. Retry only with room; do not burn pass budget when the ring is
+    // full so the post-drain retry gets the full budget.
+    if !sessions.delta_ring_has_room() {
+        return;
+    }
+    let remaining_budget = close_barrier.remaining_parked_retry_budget();
+    if remaining_budget == 0 {
+        return;
+    }
+    // #19064 (R13-N8 & R14): bounded, per-key FIFO, starvation-free retry.
+    // At most `CLOSE_PARKED_RETRY_BUDGET` parked entries are inspected per
+    // housekeeping pass. Each key's oldest Close is checked first through the
+    // zero-alloc read-only `TupleGate::install_claim_would_refuse` probe;
+    // blocked or partially-retired keys rotate to the tail in O(1), so newer
+    // arrivals never starve an older ready Close and same-key Closes strictly
+    // preserve FIFO age order.
+    let mut remaining_keys = close_barrier.parked.key_count();
+    let mut inspected = 0usize;
+    while inspected < remaining_budget && remaining_keys > 0 {
+        if !sessions.delta_ring_has_room() {
+            break;
+        }
+        let Some(front) = close_barrier.parked.front_delta() else {
+            break;
+        };
+        inspected += 1;
+        remaining_keys -= 1;
+        if !close_permits_available(front) {
+            close_barrier.parked.rotate_front_to_back();
             continue;
         }
+        let Some((slot_idx, delta)) = close_barrier.parked.pop_front_delta_of_head_key() else {
+            break;
+        };
         let one = std::slice::from_ref(&delta);
         let handled = purge_queued_flows_for_closed_deltas(
             bindings,
@@ -615,22 +733,33 @@ fn retry_parked_closes(
             Some(&mut *sessions),
         );
         if handled == 0 {
-            still_parked.push(delta);
+            close_barrier
+                .parked
+                .restore_front_delta_and_rotate(slot_idx, delta);
             continue;
         }
+        sessions.clear_last_drained_seqs();
         let queued_before = sessions.pending_delta_count();
         flush_deltas(sessions, bindings, worker_lossless_wedged, one);
         let requeued = sessions.pending_delta_count() > queued_before
             && sessions.front_pending_delta().is_some_and(|front| {
-                front.kind == delta.kind && front.key == delta.key && front.session_id == delta.session_id
+                front.kind == delta.kind
+                    && front.key == delta.key
+                    && front.session_id == delta.session_id
             });
         if requeued {
             if let Some(back) = sessions.pop_front_delta() {
-                still_parked.push(back);
+                close_barrier
+                    .parked
+                    .restore_front_delta_and_rotate(slot_idx, back);
             }
+        } else if close_barrier.parked.finish_head_retirement(slot_idx) {
+            // This key has another queued Close exposed at its front; it has
+            // not been inspected yet in this call.
+            remaining_keys += 1;
         }
     }
-    close_barrier.parked = still_parked;
+    close_barrier.record_parked_retry_work(inspected);
 }
 
 // #13075: the loop's `drain_and_flush_all!` macro as a fn (shared with
@@ -674,13 +803,14 @@ pub(super) fn drain_and_flush_all_impl(
             Some(&mut *sessions),
         );
         if handled < deltas.len() {
+            let suffix_seqs = sessions.split_last_drained_seqs(handled);
             flush_deltas(
                 sessions,
                 bindings,
                 worker_lossless_wedged,
                 &deltas[..handled],
             );
-            sessions.requeue_deltas_front(&deltas[handled..]);
+            sessions.requeue_deltas_front_with_seqs(&deltas[handled..], &suffix_seqs);
             sessions.set_close_head_blocked(true);
             *deferred_delta_cleanup = true;
             break;

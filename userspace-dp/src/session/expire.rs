@@ -65,7 +65,7 @@ impl SessionTable {
         if self.deltas.len() >= MAX_SESSION_DELTAS {
             return false;
         }
-        self.deltas.push_back(delta);
+        self.push_delta_entry(delta);
         true
     }
 

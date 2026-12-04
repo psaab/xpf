@@ -1426,7 +1426,7 @@ fn a_ready_old_close_retires_despite_parked_store_refill_19026() {
     for i in 0..513u16 {
         h.queue_close(key_19026(55_000 + i), 1000 + u64::from(i));
     }
-    h.close_barrier.parked = h.sessions.drain_deltas(4096);
+    h.close_barrier.parked = h.sessions.drain_deltas(4096).into_iter().collect();
     let mut retired_at = None;
     for pass in 0..8u64 {
         assert!(!h.tick(BASE_NS + pass * TICK_NS));
@@ -1442,11 +1442,12 @@ fn a_ready_old_close_retires_despite_parked_store_refill_19026() {
     assert_eq!(retired_at, Some(0), "it retires on the first pass it is eligible, ahead of later arrivals");
 }
 
-/// The restored walk reaches the whole slot in one pass, in order: 1,000
-/// parked Closes whose permits free together all retire on the next pass,
-/// in the order they parked.
+/// #19064 (superseding #19026 fold 4's unbounded single-pass walk): 1,000
+/// parked Closes whose permits free together retire in exact parked order
+/// across bounded passes (`CLOSE_PARKED_RETRY_BUDGET` per pass), so lifting a
+/// wide clear fence never spikes one tick past the 1 ms RX bound.
 #[test]
-fn every_freed_parked_close_retires_in_one_pass_in_order_19026() {
+fn every_freed_parked_close_retires_in_order_within_budget_19064() {
     let mut h = Harness19026::new();
     let blocked: Vec<SessionKey> = (0..1000u16).map(|i| key_19026(36_000 + i)).collect();
     for (i, key) in blocked.iter().enumerate() {
@@ -1467,17 +1468,38 @@ fn every_freed_parked_close_retires_in_one_pass_in_order_19026() {
     let parked_order: Vec<u64> = h.close_barrier.parked.iter().map(|d| d.session_id).collect();
     drop(held);
     let before = h.flushed.len();
-    h.tick(now);
+    let budget = super::close_barrier::CLOSE_PARKED_RETRY_BUDGET;
+    let max_passes = 1000usize.div_ceil(budget);
+    for _ in 0..max_passes {
+        let flushed_before = h.flushed.len();
+        assert!(!h.tick(now), "parked retirement pass polls RX");
+        let retired_this_pass = h.flushed.len() - flushed_before;
+        assert!(
+            retired_this_pass <= budget,
+            "#19064: one pass retired {retired_this_pass} parked Closes (budget {budget})"
+        );
+        assert!(
+            h.close_barrier.last_pass_parked_inspected <= budget,
+            "#19064: one pass inspected {} parked Closes (budget {budget})",
+            h.close_barrier.last_pass_parked_inspected
+        );
+        now += TICK_NS;
+    }
     let retired: Vec<u64> = h.flushed[before..].iter().map(|d| d.session_id).collect();
-    assert_eq!(retired, parked_order, "every freed parked Close retires in one pass, in parked order");
+    assert_eq!(
+        retired, parked_order,
+        "every freed parked Close retires in parked order across bounded passes"
+    );
     assert!(h.close_barrier.parked.is_empty());
 }
 
-/// A Close parked last, whose permit frees while every earlier one stays
-/// blocked, retires on the next pass: the walk skips the blocked ones and
-/// keeps them, in order.
+/// #19064 (superseding #19026 fold 4's unbounded single-pass walk): a Close
+/// parked last, whose permit frees while 600 earlier ones stay blocked,
+/// retires within `ceil(601 / CLOSE_PARKED_RETRY_BUDGET)` bounded passes while
+/// each pass inspects at most `CLOSE_PARKED_RETRY_BUDGET` entries and every
+/// blocked Close stays parked.
 #[test]
-fn a_parked_close_freed_last_retires_on_the_next_pass_19026() {
+fn a_parked_close_freed_last_retires_within_bounded_passes_19064() {
     let mut h = Harness19026::new();
     let stuck: Vec<SessionKey> = (0..600u16).map(|i| key_19026(38_000 + i)).collect();
     let last = key_19026(38_700);
@@ -1500,13 +1522,29 @@ fn a_parked_close_freed_last_retires_on_the_next_pass_19026() {
         }
     }
     assert_eq!(h.close_barrier.parked.len(), 601, "FIXTURE: every Close parked");
-    let stuck_order: Vec<u64> = h.close_barrier.parked[..600].iter().map(|d| d.session_id).collect();
+    let stuck_ids: std::collections::BTreeSet<u64> =
+        (0..600u64).map(|i| 0x1903_c000 + i).collect();
     drop(held_last);
-    h.tick(now);
-    let kept: Vec<u64> = h.close_barrier.parked.iter().map(|d| d.session_id).collect();
+    let budget = super::close_barrier::CLOSE_PARKED_RETRY_BUDGET;
+    let max_passes = 601usize.div_ceil(budget);
+    for _ in 0..max_passes {
+        assert!(!h.tick(now), "parked retry pass polls RX");
+        assert!(
+            h.close_barrier.last_pass_parked_inspected <= budget,
+            "#19064: inspected {} > budget {budget}",
+            h.close_barrier.last_pass_parked_inspected
+        );
+        now += TICK_NS;
+    }
+    let kept: std::collections::BTreeSet<u64> =
+        h.close_barrier.parked.iter().map(|d| d.session_id).collect();
     drop(held);
-    assert_eq!(h.flushed_closes_for(&last), 1, "the freed Close retires on the next pass");
-    assert_eq!(kept, stuck_order, "the blocked Closes stay parked, in order");
+    assert_eq!(
+        h.flushed_closes_for(&last),
+        1,
+        "the freed Close retires within ceil(601 / {budget}) passes"
+    );
+    assert_eq!(kept, stuck_ids, "all 600 blocked Closes stay parked");
 }
 
 /// Codex review of 661d9cb6ba (P1, the drop half), on a DRAINED ring. An
@@ -1590,4 +1628,450 @@ fn an_overflow_suffix_retires_while_rx_refills_the_ring_every_pass_19026() {
         "the suffix retires on the first pass, right after the Open RX queued before it"
     );
     assert_eq!(kinds.iter().filter(|close| **close).count(), 8, "every Close flushes once");
+}
+
+// ---- #19064: RX share floor across runs, bounded parked retry + read-only probe,
+//              and overflow-suffix progress fairness ----
+
+fn key_19064(tag: u8, idx: u32) -> SessionKey {
+    SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(
+            10,
+            190,
+            tag,
+            ((idx >> 16) & 0xff) as u8,
+        )),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(
+            172,
+            19,
+            tag,
+            ((idx >> 8) & 0xff) as u8,
+        )),
+        src_port: 1024 + (idx as u16 % 60_000),
+        dst_port: 443 + ((idx / 60_000) as u16),
+        discriminator: Default::default(),
+        routing_domain: 0,
+    }
+}
+
+/// #19064 (R13 D8): sustained chained blocked Closes (one new blocked Close
+/// queued on every RX-polling tick) must not starve RX to ~1 batch/ms (~90/1000
+/// ticks). Across runs, the barrier enforces an RX share floor.
+#[test]
+fn chained_blocked_closes_keep_rx_share_floor_across_runs_19064() {
+    let mut h = Harness19026::new();
+    let keys: Vec<SessionKey> = (0..1024u32).map(|i| key_19064(64, i)).collect();
+    let held = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(keys.clone())
+        .expect("hold every chained tuple");
+
+    let mut next_key = 0usize;
+    h.queue_close(keys[next_key].clone(), 0x1906_4000);
+    next_key += 1;
+
+    let ticks = 1_000u64;
+    let mut now = BASE_NS;
+    let mut rx_polled = 0u64;
+    let mut skip_run = 0u64;
+    let mut longest_skip_run = 0u64;
+    for _ in 0..ticks {
+        if h.tick(now) {
+            skip_run += 1;
+            longest_skip_run = longest_skip_run.max(skip_run);
+        } else {
+            rx_polled += 1;
+            skip_run = 0;
+            // RX produces a new blocked Close on every RX-polling tick (D8).
+            h.queue_close(keys[next_key].clone(), 0x1906_4000 + next_key as u64);
+            next_key += 1;
+        }
+        now += TICK_NS;
+    }
+    drop(held);
+
+    eprintln!(
+        "#19064 D8: ticks={ticks} rx_polled={rx_polled} longest_skip_run={longest_skip_run} \
+         parked={}",
+        h.close_barrier.parked.len()
+    );
+    assert!(
+        longest_skip_run <= BARRIER_TICKS,
+        "#19064 D8: single run exceeded BARRIER_TICKS ({longest_skip_run} > {BARRIER_TICKS})"
+    );
+    assert!(
+        rx_polled >= 700,
+        "#19064 D8: chained blocked Closes starved RX to {rx_polled}/{ticks} ticks \
+         (expected >= 700 with cross-run RX share floor)"
+    );
+}
+
+/// #19064 (R13 D8, adversarial short-run variant): even when every blocked
+/// Close frees just BEFORE the 1 ms single-run bound (so nothing parks on the
+/// first run), chaining 0.8 ms holds separated by single RX ticks must still
+/// honor the cross-run RX share floor.
+#[test]
+fn adversarial_sub_ms_blocked_runs_still_honor_rx_share_floor_19064() {
+    let mut h = Harness19026::new();
+    let gate = crate::afxdp::bpf_map::global_tuple_gate();
+    let mut now = BASE_NS;
+    let ticks = 1_000u64;
+    let mut rx_polled = 0u64;
+    let mut run_ticks = 0u64;
+    let mut next_idx = 0u32;
+
+    let k0 = key_19064(69, next_idx);
+    next_idx += 1;
+    h.queue_close(k0.clone(), 0x1906_9000);
+    let mut current_hold = Some(gate.try_acquire_installs([k0]).expect("hold k0"));
+
+    for _ in 0..ticks {
+        if run_ticks == 8 {
+            // Free right before the 10-tick (1 ms) single-run bound!
+            drop(current_hold.take());
+        }
+        if h.tick(now) {
+            run_ticks += 1;
+        } else {
+            rx_polled += 1;
+            run_ticks = 0;
+            // Immediately drop any old hold and arm a fresh blocked Close on
+            // the very next tick.
+            drop(current_hold.take());
+            let k = key_19064(69, next_idx);
+            next_idx += 1;
+            h.queue_close(k.clone(), 0x1906_9000 + u64::from(next_idx));
+            current_hold = Some(gate.try_acquire_installs([k]).expect("hold next"));
+        }
+        now += TICK_NS;
+    }
+    drop(current_hold);
+
+    eprintln!("#19064 D8-short: ticks={ticks} rx_polled={rx_polled}");
+    assert!(
+        rx_polled >= 700,
+        "#19064 D8-short: sub-ms chained runs starved RX to {rx_polled}/{ticks} ticks"
+    );
+}
+
+/// #19064 (Codex residual 3): a deferred #10309 overflow suffix whose own
+/// permits are free must make progress even when every pass's first ring drain
+/// exhausts `CLOSE_PARK_PASS_BUDGET` under sustained interleaved refill, while
+/// STILL respecting ring-before-overflow order for older ring deltas.
+#[test]
+fn overflow_suffix_progresses_under_sustained_budget_exhausting_refill_19064() {
+    let mut h = Harness19026::new();
+    let blocked_keys: Vec<SessionKey> = (0..2500u32).map(|i| key_19064(65, i)).collect();
+    let held = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(blocked_keys.clone())
+        .expect("hold every refill blocked tuple");
+
+    let mut next_blocked = 0usize;
+    let mut next_open = 0u32;
+    // Initial ring: 256 interleaved (blocked Close, free Open) pairs (512
+    // deltas so every park re-drains a full 256-delta batch and 16 parks hit
+    // CLOSE_PARK_PASS_BUDGET = 4096), followed by Open(ordered_k).
+    for _ in 0..256 {
+        h.queue_close(
+            blocked_keys[next_blocked].clone(),
+            0x1906_5000 + next_blocked as u64,
+        );
+        next_blocked += 1;
+        h.queue_open(key_19064(66, next_open));
+        next_open += 1;
+    }
+    let ordered_k = key_19064(67, 1);
+    h.queue_open(ordered_k.clone());
+
+    // Overflow suffix: Close(ordered_k) plus 15 more free Closes.
+    let mut producer = SessionTable::new();
+    producer.emit_close_delta_with_origin(
+        ordered_k.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        false,
+        0x1906_7001,
+    );
+    for i in 2..17u32 {
+        producer.emit_close_delta_with_origin(
+            key_19064(67, i),
+            decision_19026(),
+            metadata_19026(),
+            SessionOrigin::ForwardFlow,
+            false,
+            0x1906_7000 + u64::from(i),
+        );
+    }
+    h.deferred_expiry_overflow_deltas = producer.drain_deltas(4096);
+    assert_eq!(h.deferred_expiry_overflow_deltas.len(), 16, "FIXTURE: 16 free overflow Closes");
+
+    // Hold initial tick, then jump past the barrier so parking starts.
+    let mut now = BASE_NS;
+    assert!(h.tick(now), "FIXTURE: initial blocked tick holds RX");
+    now += super::close_barrier::CLOSE_PERMIT_BARRIER_NS;
+
+    let mut passes_with_non_empty_ring = 0usize;
+    let mut total_passes = 0usize;
+    for _ in 0..40 {
+        total_passes += 1;
+        assert!(!h.tick(now), "post-bound pass must poll RX");
+        assert!(
+            h.sessions.has_pending_deltas(),
+            "FIXTURE: pass {total_passes} must keep the ring non-empty (budget-exhausting refill)"
+        );
+        passes_with_non_empty_ring += 1;
+        // Sustain budget-exhausting ring contention: refill 32 interleaved pairs
+        // so the ring NEVER empties on the next pass.
+        for _ in 0..32 {
+            h.queue_close(
+                blocked_keys[next_blocked].clone(),
+                0x1906_5000 + next_blocked as u64,
+            );
+            next_blocked += 1;
+            h.queue_open(key_19064(66, next_open));
+            next_open += 1;
+        }
+        now += TICK_NS;
+        if h.deferred_expiry_overflow_deltas.is_empty() {
+            break;
+        }
+    }
+    let remaining = h.deferred_expiry_overflow_deltas.len();
+    drop(held);
+
+    let k_order: Vec<SessionDeltaKind> = h
+        .flushed
+        .iter()
+        .filter(|d| d.key == ordered_k)
+        .map(|d| d.kind)
+        .collect();
+    eprintln!(
+        "#19064 residual 3: total_passes={total_passes} non_empty_ring_passes={passes_with_non_empty_ring} \
+         remaining={remaining} k_order={k_order:?}"
+    );
+    assert!(
+        passes_with_non_empty_ring >= 10,
+        "FIXTURE: ring must stay non-empty across budget-exhausting passes ({passes_with_non_empty_ring})"
+    );
+    assert_eq!(
+        remaining, 0,
+        "#19064 residual 3: overflow suffix starved under sustained budget-exhausting refill \
+         ({remaining}/16 still deferred after {total_passes} passes)"
+    );
+    assert_eq!(
+        k_order,
+        vec![SessionDeltaKind::Open, SessionDeltaKind::Close],
+        "#19064: overflow Close(K) must still flush strictly AFTER its older ring Open(K)"
+    );
+}
+
+/// #19064 (R13-N8 / R14): 16,000 parked Closes have strictly O(1)-bounded
+/// per-pass inspection count (`<= CLOSE_PARKED_RETRY_BUDGET`), sub-millisecond
+/// wall cost in release, starvation-free retirement of the tail entry while
+/// 15,999 others remain blocked, and bounded multi-pass drainage when all
+/// 16,000 free at once.
+#[test]
+fn parked_retry_cost_at_16000_parked_19064() {
+    let mut h = Harness19026::new();
+    let count = 16_000usize;
+    let keys: Vec<SessionKey> = (0..count as u32).map(|i| key_19064(68, i)).collect();
+    let held_head = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(keys[..count - 1].to_vec())
+        .expect("hold 15,999 tuples");
+    let held_tail = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([keys[count - 1].clone()])
+        .expect("hold tail tuple");
+    let mut producer = SessionTable::new();
+    for (i, key) in keys.iter().enumerate() {
+        producer.emit_close_delta_with_origin(
+            key.clone(),
+            decision_19026(),
+            metadata_19026(),
+            SessionOrigin::ForwardFlow,
+            false,
+            0x1906_8000 + i as u64,
+        );
+        if producer.pending_delta_count() >= 4096 {
+            h.close_barrier.parked.extend(producer.drain_deltas(4096));
+        }
+    }
+    h.close_barrier.parked.extend(producer.drain_deltas(4096));
+    assert_eq!(h.close_barrier.parked.len(), count, "FIXTURE: 16,000 parked Closes");
+
+    let budget = super::close_barrier::CLOSE_PARKED_RETRY_BUDGET;
+    let mut now = BASE_NS;
+    let start = std::time::Instant::now();
+    let ticks = 20u64;
+    for _ in 0..ticks {
+        assert!(!h.tick(now), "parked Closes never hold RX");
+        assert!(
+            h.close_barrier.last_pass_parked_inspected <= budget,
+            "#19064 R13-N8: pass inspected {} parked entries > budget {budget}",
+            h.close_barrier.last_pass_parked_inspected
+        );
+        now += TICK_NS;
+    }
+    let per_tick_us = start.elapsed().as_micros() as u64 / ticks;
+    eprintln!(
+        "#19064 16k parked: avg_us_per_tick={per_tick_us} inspected_per_pass={}",
+        h.close_barrier.last_pass_parked_inspected
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        per_tick_us < 1_000,
+        "#19064 R13-N8/R14: 16,000 parked Closes cost {per_tick_us} us/tick (exceeds 1 ms RX bound)"
+    );
+
+    // Free ONLY the very last entry while 15,999 stay held: must retire within
+    // one full round-robin rotation (`ceil(16000 / budget)` passes).
+    let tail_key = keys[count - 1].clone();
+    drop(held_tail);
+    let rotation_passes = count.div_ceil(budget) + 1;
+    let mut tail_retired_at = None;
+    for pass in 0..rotation_passes {
+        assert!(!h.tick(now));
+        assert!(h.close_barrier.last_pass_parked_inspected <= budget);
+        if tail_retired_at.is_none() && h.flushed_closes_for(&tail_key) == 1 {
+            tail_retired_at = Some(pass);
+            break;
+        }
+        now += TICK_NS;
+    }
+    assert!(
+        tail_retired_at.is_some(),
+        "#19064: freed tail Close at 16,000 parked must retire within one rotation ({rotation_passes} passes)"
+    );
+    assert_eq!(h.close_barrier.parked.len(), count - 1);
+
+    // Release all remaining 15,999: must drain cleanly within bounded passes
+    // without exceeding `budget` inspections on any pass.
+    drop(held_head);
+    let drain_passes = (count - 1).div_ceil(budget) + 1;
+    for _ in 0..drain_passes {
+        assert!(!h.tick(now));
+        assert!(h.close_barrier.last_pass_parked_inspected <= budget);
+        now += TICK_NS;
+        if h.close_barrier.parked.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        h.close_barrier.parked.is_empty(),
+        "all 16,000 parked Closes drain cleanly ({} remaining)",
+        h.close_barrier.parked.len()
+    );
+    assert_eq!(h.flushed.len(), count, "every parked Close retires exactly once");
+}
+
+/// #19064 (R13-N8): strict per-key FIFO even when two parked Closes of the
+/// SAME key fence DIFFERENT permit sets (an older ordinary Close blocked on
+/// its reverse key, and a newer purge-retirement Close whose forward-only
+/// permit is free). The newer Close must wait behind the older one.
+#[test]
+fn same_key_parked_closes_keep_fifo_even_with_different_reverse_permits_19064() {
+    let mut h = Harness19026::new();
+    let k = key_19064(70, 1);
+    let rev = crate::session::reverse_session_key(&k, decision_19026().nat);
+
+    // Older Close is an ordinary close (fences k AND rev).
+    h.sessions.emit_close_delta_with_origin(
+        k.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        false,
+        201,
+    );
+    // Newer Close is a purge-retirement close (fences ONLY k).
+    h.sessions.emit_close_delta_with_origin(
+        k.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        true,
+        202,
+    );
+    h.close_barrier.parked = h.sessions.drain_deltas(4096).into_iter().collect();
+    assert_eq!(h.close_barrier.parked.len(), 2);
+
+    // Hold ONLY `rev`: `k` itself is FREE, so 202's permits are free while
+    // 201's reverse permit is held!
+    let held_rev = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([rev])
+        .expect("hold reverse tuple");
+
+    let mut now = BASE_NS;
+    for _ in 0..4 {
+        assert!(!h.tick(now));
+        now += TICK_NS;
+    }
+    assert_eq!(
+        h.flushed_closes_for(&k),
+        0,
+        "#19064: newer purge-retirement Close(202) must NOT overtake blocked older Close(201)"
+    );
+    assert_eq!(h.close_barrier.parked.len(), 2);
+
+    drop(held_rev);
+    assert!(!h.tick(now));
+    let ids: Vec<u64> = h
+        .flushed
+        .iter()
+        .filter(|d| d.key == k)
+        .map(|d| d.session_id)
+        .collect();
+    assert_eq!(ids, vec![201, 202], "#19064: per-key FIFO preserved [201, 202]");
+    assert!(h.close_barrier.parked.is_empty());
+}
+
+/// #19064 (R13-N8): even an eligible old Close sitting at the VERY TAIL of
+/// 1,024 parked Closes retires within `ceil(1024 / CLOSE_PARKED_RETRY_BUDGET)`
+/// passes despite 256 new eligible arrivals appended after every pass.
+#[test]
+fn tail_ready_old_close_retires_despite_continuous_refill_19064() {
+    let mut h = Harness19026::new();
+    let initial = 1024u32;
+    let victim = key_19064(71, initial - 1);
+    let mut producer = SessionTable::new();
+    for i in 0..initial {
+        producer.emit_close_delta_with_origin(
+            key_19064(71, i),
+            decision_19026(),
+            metadata_19026(),
+            SessionOrigin::ForwardFlow,
+            false,
+            0x1906_b000 + u64::from(i),
+        );
+    }
+    h.close_barrier.parked = producer.drain_deltas(4096).into_iter().collect();
+
+    let budget = super::close_barrier::CLOSE_PARKED_RETRY_BUDGET;
+    let max_passes = (initial as usize).div_ceil(budget);
+    let mut retired_at = None;
+    for pass in 0..max_passes {
+        assert!(!h.tick(BASE_NS + pass as u64 * TICK_NS));
+        if retired_at.is_none() && h.flushed_closes_for(&victim) == 1 {
+            retired_at = Some(pass);
+            break;
+        }
+        for j in 0..256u32 {
+            producer.emit_close_delta_with_origin(
+                key_19064(72, (pass as u32) * 256 + j),
+                decision_19026(),
+                metadata_19026(),
+                SessionOrigin::ForwardFlow,
+                false,
+                0x1906_c000 + (pass as u64) * 256 + u64::from(j),
+            );
+        }
+        h.close_barrier.parked.extend(producer.drain_deltas(4096));
+    }
+    assert!(
+        retired_at.is_some(),
+        "#19064: tail victim at index {} must retire within {max_passes} passes despite continuous 256/pass refill",
+        initial - 1
+    );
+    assert_eq!(h.flushed_closes_for(&victim), 1);
 }
