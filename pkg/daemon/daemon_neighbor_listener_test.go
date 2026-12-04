@@ -438,11 +438,40 @@ func TestNeighborProbeMaxTargetsValidation_17330(t *testing.T) {
 	for _, tc := range cases {
 		t.Run("raw="+tc.raw, func(t *testing.T) {
 			t.Setenv(neighborProbeMaxTargetsEnv, tc.raw)
+			t.Setenv(neighborProbeMaxTargetsLegacyEnv, "")
 			if got := readNeighborProbeMaxTargets(); got != tc.want {
 				t.Fatalf("readNeighborProbeMaxTargets() with %s=%q = %d, want %d", neighborProbeMaxTargetsEnv, tc.raw, got, tc.want)
 			}
 		})
 	}
+}
+
+func TestNeighborProbeMaxTargetsAliasPrecedence_17331(t *testing.T) {
+	t.Run("deprecated alias accepted when canonical unset", func(t *testing.T) {
+		t.Setenv(neighborProbeMaxTargetsEnv, "")
+		t.Setenv(neighborProbeMaxTargetsLegacyEnv, "900")
+		if got := readNeighborProbeMaxTargets(); got != 900 {
+			t.Fatalf("readNeighborProbeMaxTargets() with alias=900 = %d, want 900", got)
+		}
+	})
+
+	t.Run("deprecated alias rejects malformed values", func(t *testing.T) {
+		for _, bad := range []string{"15m", "900s", "4294967297", "2147483648", "-1", "0"} {
+			t.Setenv(neighborProbeMaxTargetsEnv, "")
+			t.Setenv(neighborProbeMaxTargetsLegacyEnv, bad)
+			if got := readNeighborProbeMaxTargets(); got != neighborProbeMaxTargetsDefault {
+				t.Fatalf("readNeighborProbeMaxTargets() with alias=%q = %d, want %d", bad, got, neighborProbeMaxTargetsDefault)
+			}
+		}
+	})
+
+	t.Run("canonical takes precedence over deprecated alias", func(t *testing.T) {
+		t.Setenv(neighborProbeMaxTargetsEnv, "512")
+		t.Setenv(neighborProbeMaxTargetsLegacyEnv, "1024")
+		if got := readNeighborProbeMaxTargets(); got != 512 {
+			t.Fatalf("readNeighborProbeMaxTargets() with canonical=512 alias=1024 = %d, want 512", got)
+		}
+	})
 }
 
 func TestNeighborProbeMaxTargetsReadOnceAtConstruction_17330(t *testing.T) {
@@ -460,6 +489,7 @@ func TestNeighborProbeMaxTargetsReadOnceAtConstruction_17330(t *testing.T) {
 	DaemonLockPath = filepath.Join(t.TempDir(), "xpfd.lock")
 
 	t.Setenv(neighborProbeMaxTargetsEnv, "512")
+	t.Setenv(neighborProbeMaxTargetsLegacyEnv, "")
 	d, err := New(Options{
 		ConfigFile:  filepath.Join(t.TempDir(), "xpf.conf"),
 		NoDataplane: true,

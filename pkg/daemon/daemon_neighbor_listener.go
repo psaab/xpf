@@ -56,21 +56,26 @@ const usableNUD = netlink.NUD_REACHABLE | netlink.NUD_STALE |
 
 // neighborProbeMaxTargetsDefault caps the per-tick force-probe
 // target count by default. Override via env
-// BPFRX_NEIGHBOR_PROBE_MAX_TARGETS for sites with very large
+// XPF_NEIGHBOR_PROBE_MAX_TARGETS (or deprecated alias
+// BPFRX_NEIGHBOR_PROBE_MAX_TARGETS) for sites with very large
 // address-books. Read once at daemon construction via
-// readNeighborProbeMaxTargets (#17330).
+// readNeighborProbeMaxTargets (#17330, #17331).
 const (
-	neighborProbeMaxTargetsEnv     = "BPFRX_NEIGHBOR_PROBE_MAX_TARGETS"
-	neighborProbeMaxTargetsDefault = 256
-	neighborProbeMaxTargetsMax     = 65536
+	neighborProbeMaxTargetsEnv       = "XPF_NEIGHBOR_PROBE_MAX_TARGETS"
+	neighborProbeMaxTargetsLegacyEnv = "BPFRX_NEIGHBOR_PROBE_MAX_TARGETS"
+	neighborProbeMaxTargetsDefault   = 256
+	neighborProbeMaxTargetsMax       = 65536
 )
 
 // readNeighborProbeMaxTargets reads and validates the per-tick probe-target
-// cap once at daemon construction. Invalid or out-of-range values emit a
-// one-time warning and fall back to neighborProbeMaxTargetsDefault.
+// cap once at daemon construction. Canonical XPF_NEIGHBOR_PROBE_MAX_TARGETS
+// takes precedence over deprecated alias BPFRX_NEIGHBOR_PROBE_MAX_TARGETS.
+// Invalid or out-of-range values emit a one-time warning and fall back to
+// neighborProbeMaxTargetsDefault.
 func readNeighborProbeMaxTargets() int {
-	return envknob.PositiveInt(
+	return envknob.PositiveIntWithAlias(
 		neighborProbeMaxTargetsEnv,
+		neighborProbeMaxTargetsLegacyEnv,
 		neighborProbeMaxTargetsDefault,
 		neighborProbeMaxTargetsMax,
 	)
