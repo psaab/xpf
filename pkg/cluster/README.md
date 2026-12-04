@@ -791,20 +791,35 @@ ownership. The same keep can follow the two-minute degraded-promotion timeout
 if the hold lasts longer than that timeout.
 
 **Not-takeover-ready peers do not take the RG from a preempt incumbent
-(#16741).** The startup sync hold (#7162/#14406) gates only the rejoiner:
-it stays secondary until bulk sync completes or the 30s hold times out.
-That left the incumbent's preempt arm untouched, so a rejoining
-higher-priority node that had armed (weight back to 255) but was still
-held made the incumbent demote into an RG owned by neither node for the
-rest of the hold. While the hold is active the daemon installs a
-startup-hold election debt (`SetStartupSyncHold`, same floor-1 cost as
-the dataplane-arm debt) on the rejoiner, so its heartbeat advertises
-the arm floor — the shape the receiver records as
-`PeerGroupState.takeoverReady=false`. A preempt incumbent that already
-owns the RG then stays owner (its yield arms are skipped) until the
-hold releases and the real weight returns, at which point ordinary
-preempt ordering hands the RG over. A peer that IS primary is not
-covered — that is a dual-active to resolve, not a hold to wait out.
+(#16741) or an arm-debt owner (#18731).** The startup sync hold (#7162/#14406)
+gates only the rejoiner: it stays secondary until bulk sync completes or the
+30s hold times out. That left the incumbent's preempt arm untouched, so a
+rejoining higher-priority node that had armed (weight back to 255) but was
+still held made the incumbent demote into an RG owned by neither node for the
+rest of the hold. While the hold is active the daemon installs a startup-hold
+election debt (`SetStartupSyncHold`, same floor-1 cost as the dataplane-arm
+debt) on the rejoiner, so its heartbeat advertises the arm floor — the shape
+the receiver records as `PeerGroupState.takeoverReady=false`.
+
+Weight alone does not cover a healthy-weighted peer whose local readiness gate
+is closed (`!rg.IsReadyForTakeover(m.takeoverHoldTime)` in cluster mode — e.g.
+fabric-convergence hold, helper restart, or an active `takeover-hold-time`
+window). For those RGs `buildHeartbeat` appends an optional `XPFR` section
+(`magic(4) + count(1) + wireRGID[count]`) right after `XPFT` inside the
+MAC-covered body, ahead of the fixed-tail epoch and `XPFA` auth trailers (no HA
+protocol version bump; omitted when every RG is takeover-ready so steady-state
+frames are byte-identical; older peers without `XPFR` fall back to the
+weight-above-floor check). `handlePeerHeartbeat` clears
+`PeerGroupState.takeoverReady` for any flagged RG.
+
+Both a preempt incumbent's yield arms (#16741) AND the #12164 arm-debt yield
+paths — `verifiedArmDebtPeer`, the non-preempt arm-debt yield, and the
+committed-primary pin arm-debt release (#18731) — require `peerGroup.takeoverReady`
+when the peer is `StateSecondary`. An owner with arm debt therefore keeps the
+RG at weight 1 until a peer that will actually promote exists, instead of
+yielding into an ownerless window. A peer that IS primary is not covered — that
+is a dual-active to resolve, not a hold to wait out. Cells:
+`arm_debt_takeover_ready_18731_test.go`.
 
 It is FALSE for a peer that is merely `StateSecondary` with weight > 1, or
 at weight 1 without observed PRIMARY history (both are cold-boot shapes,

@@ -79,6 +79,13 @@ const (
 	// echo section and never see it.
 	heartbeatClockMagic       = "XPFT"
 	heartbeatClockTrailerSize = 4 + 8
+	// heartbeatReadinessMagic marks the optional #18731 per-RG
+	// not-takeover-ready section: magic(4) + count(1) + wireRGID[count].
+	// Placed right after the optional XPFT clock section INSIDE the signed
+	// body (before the fixed-tail epoch and auth trailers), so older readers
+	// ignore it and fixed-tail trailer offsets never move. Omitted when empty
+	// so steady-state frames are byte-identical to pre-#18731.
+	heartbeatReadinessMagic = "XPFR"
 	// heartbeatAuthMagic marks the optional #4107 PSK/HMAC auth trailer.
 	// Distinct from heartbeatMagic ("BPFX") so a reader can unambiguously
 	// detect a trailer at the tail of a frame. The trailer is appended AFTER
@@ -126,6 +133,9 @@ const (
 //	  peer session/sequence received by the sender.
 //	  Optional "XPFT" clock section (#18585): the sender's wall clock as
 //	  int64 unix nanoseconds, used only to MEASURE peer clock offset.
+//	  Optional "XPFR" readiness section (#18731): count(1) + wireRGID[count]
+//	  for RGs whose local takeover-readiness gate is closed (omitted when
+//	  every RG is takeover-ready).
 //
 // The echo trailer is additive and appears before optional fixed-tail
 // authentication/epoch trailers. Older readers ignore it after the version
@@ -155,6 +165,11 @@ type HeartbeatPacket struct {
 	// 83->82 monitors) rather than being dropped itself. It is a measurement
 	// input only — nothing authenticates, elects or signs with it.
 	WallClockUnixNano int64
+	// NotTakeoverReadyGroups lists the wire RG IDs whose local readiness gate
+	// currently blocks takeover (!IsReadyForTakeover in cluster mode, #18731).
+	// Absent/empty means no RG is flagged as not-takeover-ready (including
+	// frames from older senders that do not emit the XPFR section).
+	NotTakeoverReadyGroups []uint8
 }
 
 // HeartbeatGroup is a per-RG entry in the heartbeat.
@@ -340,14 +355,35 @@ func marshalHeartbeatBody(pkt *HeartbeatPacket, tailReserve int) []byte {
 	if pkt.WallClockUnixNano != 0 {
 		clockTrailerSize = heartbeatClockTrailerSize
 	}
-	versionReserve := heartbeatVersionTrailerSize + echoTrailerSize + clockTrailerSize
+	notReadyGroups := pkt.NotTakeoverReadyGroups
+	if len(notReadyGroups) > maxHeartbeatGroups {
+		notReadyGroups = notReadyGroups[:maxHeartbeatGroups]
+	}
+	readinessTrailerSize := 0
+	if len(notReadyGroups) > 0 {
+		// Reserve space for the optional XPFR section without ever displacing
+		// the version/echo/clock trailers or fixed-tail auth/epoch trailers.
+		// Off+1 accounts for the 1-byte NumMonitors field written below.
+		minBase := off + 1 + heartbeatVersionTrailerSize + echoTrailerSize + clockTrailerSize
+		maxReadySpace := maxHeartbeatSize - tailReserve - minBase
+		if maxReadySpace >= len(heartbeatReadinessMagic)+1+1 {
+			maxCount := maxReadySpace - len(heartbeatReadinessMagic) - 1
+			if len(notReadyGroups) > maxCount {
+				notReadyGroups = notReadyGroups[:maxCount]
+			}
+			readinessTrailerSize = len(heartbeatReadinessMagic) + 1 + len(notReadyGroups)
+		} else {
+			notReadyGroups = nil
+		}
+	}
+	versionReserve := heartbeatVersionTrailerSize + echoTrailerSize + clockTrailerSize + readinessTrailerSize
 	if pkt.SoftwareVersion != "" {
 		version = []byte(pkt.SoftwareVersion)
 		if len(version) > maxHeartbeatSoftwareVersionSize {
 			version = version[:maxHeartbeatSoftwareVersionSize]
 		}
-		if off+heartbeatVersionTrailerSize+len(version)+echoTrailerSize+clockTrailerSize <= maxHeartbeatSize-tailReserve {
-			versionReserve = heartbeatVersionTrailerSize + len(version) + echoTrailerSize + clockTrailerSize
+		if off+1+heartbeatVersionTrailerSize+len(version)+echoTrailerSize+clockTrailerSize+readinessTrailerSize <= maxHeartbeatSize-tailReserve {
+			versionReserve = heartbeatVersionTrailerSize + len(version) + echoTrailerSize + clockTrailerSize + readinessTrailerSize
 		} else {
 			version = nil
 		}
@@ -419,6 +455,14 @@ func marshalHeartbeatBody(pkt *HeartbeatPacket, tailReserve int) []byte {
 			off += len(heartbeatClockMagic)
 			binary.LittleEndian.PutUint64(buf[off:off+8], uint64(pkt.WallClockUnixNano))
 			off += 8
+		}
+		if readinessTrailerSize != 0 {
+			copy(buf[off:off+len(heartbeatReadinessMagic)], heartbeatReadinessMagic)
+			off += len(heartbeatReadinessMagic)
+			buf[off] = uint8(len(notReadyGroups))
+			off++
+			copy(buf[off:off+len(notReadyGroups)], notReadyGroups)
+			off += len(notReadyGroups)
 		}
 	}
 	return buf[:off]
@@ -530,6 +574,18 @@ func UnmarshalHeartbeat(data []byte) (*HeartbeatPacket, error) {
 			string(data[off:off+len(heartbeatClockMagic)]) == heartbeatClockMagic {
 			off += len(heartbeatClockMagic)
 			pkt.WallClockUnixNano = int64(binary.LittleEndian.Uint64(data[off : off+8]))
+			off += 8
+		}
+		// #18731: optional per-RG not-takeover-ready section, right after XPFT
+		// (or XPFE / HA version when earlier optional sections are absent).
+		if off+len(heartbeatReadinessMagic)+1 <= len(data) &&
+			string(data[off:off+len(heartbeatReadinessMagic)]) == heartbeatReadinessMagic {
+			count := int(data[off+len(heartbeatReadinessMagic)])
+			start := off + len(heartbeatReadinessMagic) + 1
+			if count > 0 && start+count <= len(data) {
+				pkt.NotTakeoverReadyGroups = append([]uint8(nil), data[start:start+count]...)
+				off = start + count
+			}
 		}
 	}
 

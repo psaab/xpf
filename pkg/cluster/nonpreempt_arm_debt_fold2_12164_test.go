@@ -150,7 +150,9 @@ func TestNonPreemptArmDebtYieldRequiresPositiveDebt12164(t *testing.T) {
 			// debt-vs-marker distinction, so the peer must win on
 			// ordering in the yield rows.
 			pg := &PeerGroupState{GroupID: 1, State: StateSecondary, Priority: 200, Weight: 255,
-				heartbeatEchoSession: m.LocalProcessToken(), heartbeatEchoSequence: 7,
+				takeoverReady:           true,
+				heartbeatEchoSession:    m.LocalProcessToken(),
+				heartbeatEchoSequence:   7,
 				heartbeatEchoLeaseUntil: time.Now().Add(time.Minute)}
 			result, _ := m.electRG(m.groups[1], pg)
 			if tc.yield && result != electLocalSecondary {

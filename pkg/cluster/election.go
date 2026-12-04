@@ -442,10 +442,10 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 			// Arm-debt exception (F3): a committed owner that lost its
 			// dataplane must hand back to a healthy old owner instead of
 			// blackholing behind the pin. Same gate as the non-preempt
-			// yield below (positive local arm debt + greater peer weight
-			// + a peer that wins the receiver ordering + live echo
-			// lease): fall through to normal election so the yield rule
-			// can fire, keeping the pin only while no verified peer
+			// yield below (positive local arm debt + takeover-ready peer +
+			// greater peer weight + a peer that wins the receiver ordering +
+			// live echo lease, #18731): fall through to normal election so the
+			// yield rule can fire, keeping the pin only while no verified peer
 			// exists. The ordering conjunct is load-bearing: without it
 			// the pin drops on an effective tie the yield refuses, and
 			// with preempt the recovered old owner then retakes an
@@ -455,6 +455,7 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 			// commit (#12164 N5).
 			if rg.GroupID != 0 && m.dataplaneArmDebtLocked(rg.GroupID) > 0 &&
 				peerGroup.State == StateSecondary &&
+				peerGroup.takeoverReady &&
 				peerWeight > localWeight &&
 				(peerEff > localEff || (peerEff == localEff && m.peerNodeID < m.nodeID)) &&
 				peerGroup.heartbeatEchoSession == m.LocalProcessToken() &&
@@ -520,9 +521,15 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 	// this receiver-side hold, the raw-priority preempt arm below immediately
 	// re-promotes the yielded higher-priority node on the next heartbeat,
 	// causing a primary/secondary flap and dual-primary window.
+	//
+	// #18731: a secondary peer must also advertise takeoverReady — yielding to
+	// a healthy-weighted peer whose readiness gate is closed (startup/sync
+	// hold, takeover-hold-time, fabric-convergence hold, etc.) drops the RG
+	// into an ownerless window until the hold clears. An already-PRIMARY peer
+	// owns the RG and stays eligible so dual-active resolution still converges.
 	verifiedArmDebtPeer := rg.GroupID != 0 &&
 		m.dataplaneArmDebtLocked(rg.GroupID) > 0 &&
-		(peerGroup.State == StatePrimary || peerGroup.State == StateSecondary) &&
+		(peerGroup.State == StatePrimary || (peerGroup.State == StateSecondary && peerGroup.takeoverReady)) &&
 		peerWeight > localWeight &&
 		(peerEff > localEff || (peerEff == localEff && m.peerNodeID < m.nodeID)) &&
 		peerGroup.heartbeatEchoSession == m.LocalProcessToken() &&
@@ -682,8 +689,10 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 		// This arm-debt rule therefore applies only to positive-weight peers.
 		// RG0 is excluded: demotion would move config authority and
 		// auto-confirm a pending commit (#12164 N5).
+		// #18731: a secondary peer must also be takeoverReady; otherwise keep
+		// the RG at weight 1 instead of yielding into an ownerless window.
 		if rg.GroupID != 0 && m.dataplaneArmDebtLocked(rg.GroupID) > 0 &&
-			(peerGroup.State == StatePrimary || peerGroup.State == StateSecondary) &&
+			(peerGroup.State == StatePrimary || (peerGroup.State == StateSecondary && peerGroup.takeoverReady)) &&
 			peerWeight > localWeight &&
 			(peerEff > localEff || (peerEff == localEff && m.peerNodeID < m.nodeID)) &&
 			peerGroup.heartbeatEchoSession == m.LocalProcessToken() &&

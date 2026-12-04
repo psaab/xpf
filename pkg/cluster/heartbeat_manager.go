@@ -623,6 +623,7 @@ func (m *Manager) buildHeartbeat() *HeartbeatPacket {
 		pkt.PeerHeartbeatSession = m.latestPeerHeartbeatSession
 		pkt.PeerHeartbeatSequence = m.latestPeerHeartbeatSequence
 	}
+	var notTakeoverReady []uint8
 	for _, rg := range m.groups {
 		// A kernel-upgrade hold parks this node SECONDARY unconditionally
 		// (electRG returns NoChange before any gate), so it cannot promote.
@@ -634,13 +635,25 @@ func (m *Manager) buildHeartbeat() *HeartbeatPacket {
 		if m.kernelUpgradeHold {
 			wireWeight = 0
 		}
+		wireID := wireRGID(rg.GroupID)
 		pkt.Groups = append(pkt.Groups, HeartbeatGroup{
-			GroupID:  wireRGID(rg.GroupID),
+			GroupID:  wireID,
 			Priority: clampWirePriority(rg.LocalPriority),
 			Weight:   clampWireWeight(wireWeight),
 			State:    uint8(rg.State),
 		})
+		// #18731: advertise per-RG takeover readiness when the cluster
+		// readiness gate is active so an arm-debt owner (or preempt incumbent)
+		// does not yield to a healthy-weight peer whose readiness gate is
+		// closed (sync hold, takeover-hold-time, fabric convergence, etc.).
+		if m.controlInterface != "" && !rg.IsReadyForTakeover(m.takeoverHoldTime) {
+			notTakeoverReady = append(notTakeoverReady, wireID)
+		}
 	}
+	if len(notTakeoverReady) > 1 {
+		sort.Slice(notTakeoverReady, func(i, j int) bool { return notTakeoverReady[i] < notTakeoverReady[j] })
+	}
+	pkt.NotTakeoverReadyGroups = notTakeoverReady
 
 	// #18540: the planned-shutdown resign markers go FIRST, so the
 	// monitor-section cap (#14704) can never truncate them away.
@@ -857,6 +870,13 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 		localSession = m.LocalProcessToken()
 		localSequence = m.hbCounter.Load()
 	}
+	var notTakeoverReady map[int]bool
+	if len(pkt.NotTakeoverReadyGroups) > 0 {
+		notTakeoverReady = make(map[int]bool, len(pkt.NotTakeoverReadyGroups))
+		for _, wireID := range pkt.NotTakeoverReadyGroups {
+			notTakeoverReady[m.localRGIDForWireByte(wireID)] = true
+		}
+	}
 	for _, g := range pkt.Groups {
 		// #8337: key by the LOCAL config id the wire byte resolves to, which is
 		// how every reader of m.peerGroups indexes it.
@@ -899,7 +919,7 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 			heartbeatEchoSequence:     peerEchoSequence,
 			heartbeatEchoLeaseUntil:   leaseUntil,
 			peerWasPrimaryThisSession: wasPrimary || NodeState(g.State) == StatePrimary,
-			takeoverReady:             int(g.Weight) > maxRedundancyGroupWeight-DataplaneArmMonitorCost,
+			takeoverReady:             int(g.Weight) > maxRedundancyGroupWeight-DataplaneArmMonitorCost && !notTakeoverReady[localID],
 		}
 	}
 	// Apply pending transfer-commit overrides + expire transfer-grace
