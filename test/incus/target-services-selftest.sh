@@ -22,6 +22,16 @@
 # port table, so nothing here touches a cluster.
 set -uo pipefail
 
+# #19036: sanitize ambient cluster/lock/target env vars so inherited caller
+# state cannot perturb any hermetic cell.
+unset BPFRX_CLUSTER_ENV _XPF_CLUSTER_ENV_FILE _XPF_CLUSTER_ENV_STATE \
+      INCUS_REMOTE TARGET_V4 TARGET_ALIAS_V4 MOUSE_TARGET_V4 \
+      MOUSE_TARGET_IPERF_PROVIDER PROBE_FROM CLUSTER_LAN_HOST_NAME LAN_HOST
+for _v in "${!XPF_CLUSTER_@}" "${!XPF_WITH_CLUSTER_@}"; do
+    unset "$_v"
+done
+unset _v
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUBJECT="${SCRIPT_DIR}/target-services.sh"
 TMP="$(mktemp -d)"
@@ -304,7 +314,7 @@ $(cat "$SETUP_LOG")"
 # completing both the iperf and echo sweeps.
 DOWN_TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP" "$ALIAS_TMP" "$DOWN_TMP"' EXIT
-mkdir -p "${DOWN_TMP}/bin" "${DOWN_TMP}/proc/"{1,146115,2002,2003,3000,3001,3101,3201,4567}
+mkdir -p "${DOWN_TMP}/bin" "${DOWN_TMP}/proc/"{1,146115,2002,2003,3000,3001,3101,3201,4567,6001,6002,6003,6004}
 FAKE_LOG="${DOWN_TMP}/fake.log"
 cat > "${DOWN_TMP}/bin/ss" <<'FAKE'
 #!/usr/bin/env bash
@@ -328,6 +338,8 @@ case "$port" in
       echo 'LISTEN 0 4096 *:5201 *:* users:(("systemd",pid=1,fd=47),("iperf3",pid=4567,fd=3))'
     elif [[ "${FAKE_SOCKET_UNIT_MIXED:-0}" == 1 ]]; then
       echo 'LISTEN 0 4096 *:5201 *:* users:(("systemd",pid=1,fd=47),("iperf3",pid=4567,fd=3),("iperf3",pid=146115,fd=3),("iperf3",pid=5555,fd=4))'
+    elif [[ "${FAKE_CGROUP_EDGE:-0}" == 1 ]]; then
+      echo 'LISTEN 0 4096 *:5201 *:* users:(("systemd",pid=1,fd=47),("init-helper",pid=6001,fd=4),("nested-init",pid=6002,fd=5),("iperf3",pid=6003,fd=6),("iperf3",pid=6004,fd=7),("iperf3",pid=146115,fd=8))'
     elif [[ "${FAKE_FAILED_IPERF:-0}" == 1 ]]; then
       echo 'LISTEN 0 4096 0.0.0.0:5201 0.0.0.0:* users:(("iperf3",pid=146115,fd=3))'
     else
@@ -395,6 +407,10 @@ echo '0::/system.slice/mouse-echo.service/child' > "${DOWN_TMP}/proc/3001/cgroup
 echo '0::/.lxc' > "${DOWN_TMP}/proc/3101/cgroup"
 echo '0::/.lxc' > "${DOWN_TMP}/proc/3201/cgroup"
 echo '0::/system.slice/system-iperf3.slice/iperf3@5201.service' > "${DOWN_TMP}/proc/4567/cgroup"
+echo '0::/init.scope' > "${DOWN_TMP}/proc/6001/cgroup"
+echo '0::/lxc.payload.xpf-tcp-target/init.scope' > "${DOWN_TMP}/proc/6002/cgroup"
+echo '0::/system.slice/iperf3@5201-1-[2001:559:8585:80::210]:5201.service' > "${DOWN_TMP}/proc/6003/cgroup"
+echo '0::/system.slice/iperf3@5201.service/conn:[2001:db8::1]' > "${DOWN_TMP}/proc/6004/cgroup"
 cat > "${DOWN_TMP}/incus" <<'STUB3'
 #!/usr/bin/env bash
 case "$1" in
@@ -412,6 +428,7 @@ case "$1" in
         FAKE_METADATA_FAIL="${FAKE_METADATA_FAIL:-0}" \
         FAKE_SOCKET_UNIT_IPERF="${FAKE_SOCKET_UNIT_IPERF:-0}" \
         FAKE_SOCKET_UNIT_MIXED="${FAKE_SOCKET_UNIT_MIXED:-0}" \
+        FAKE_CGROUP_EDGE="${FAKE_CGROUP_EDGE:-0}" \
         FAKE_PID1_ON_ECHO="${FAKE_PID1_ON_ECHO:-0}" \
         BASH_ENV="${FAKE_KILL_ENV}" PATH="${FAKE_BIN}:${PATH}" bash -c "$script"
       exit $?
@@ -602,6 +619,78 @@ for mode_spec in "units|172.16.80.202|172.16.80.202|1" "unmanaged|172.16.80.203|
         pass "#19036: ${mlabel} defense-in-depth spares PID 1, socket-activated iperf3 (4567), and unreadable-cgroup PID (5555), while killing detached orphans"
     fi
 done
+
+# Non-overlapping mutant killers + cgroup parser edge cases (#19036):
+# (a) Non-PID-1 processes in root /init.scope (6001) and nested */init.scope
+#     (6002) kill any regression that drops init.scope or re-anchors it to `/`;
+#     colon-bearing unit paths (6003, and 6004 with `:` after `.service/`) kill
+#     greedy `${line##*:}` cgroup parsing.
+# (b) PID 1 with a synthetic non-init.scope cgroup (`0::/.lxc`) kills any
+#     regression that drops `pid <= 1` while init.scope stays intact.
+: > "$FAKE_LOG"
+echo '0::/.lxc' > "${DOWN_TMP}/proc/1/cgroup"
+down_out="$(
+    env PATH="${DOWN_TMP}:${PATH}" FAKE_BIN="${DOWN_TMP}/bin" \
+        FAKE_KILL_ENV="${DOWN_TMP}/bin/kill" FAKE_PROC_ROOT="${DOWN_TMP}/proc" \
+        FAKE_LOG="$FAKE_LOG" FAKE_TARGET_IP="172.16.80.202" FAKE_SYSTEMD=1 \
+        FAKE_FAILED_IPERF=1 FAKE_CGROUP_EDGE=1 \
+        TARGET_V4=172.16.80.202 TARGET_ALIAS_V4=172.16.80.202 \
+        MOUSE_TARGET_V4=172.16.80.201 INCUS_REMOTE=loss \
+        MOUSE_TARGET_IPERF_PROVIDER=units \
+        bash "${DOWN_TMP}/target-services.sh" down 2>&1
+)"; down_rc=$?
+echo '0::/init.scope' > "${DOWN_TMP}/proc/1/cgroup"
+if [[ $down_rc -ne 0 ]]; then
+    fail "#19036: cgroup edge / non-overlapping guard cell rc=$down_rc: $down_out"
+elif grep -Eq '^kill .* (1|6001|6002|6003|6004)$' "$FAKE_LOG"; then
+    fail "#19036: signalled PID 1 (non-init.scope cgroup), non-PID-1 init.scope/nested-init.scope (6001/6002), or colon-bearing cgroup (6003/6004): $(cat "$FAKE_LOG")"
+elif ! grep -q '^kill .*146115$' "$FAKE_LOG"; then
+    fail "#19036: cgroup edge cell missed detached orphan 146115: $(cat "$FAKE_LOG")"
+else
+    pass "#19036: non-overlapping guards spare PID 1 (even with /.lxc cgroup), non-PID-1 root/nested init.scope (6001/6002), and colon-bearing unit paths (6003/6004) while killing orphan 146115"
+fi
+
+# Fail-closed cluster-env.sh loading (#19036): nonexistent BPFRX_CLUSTER_ENV or
+# a failing cluster-env.sh must refuse (rc 2) with diagnostic and zero incus
+# calls rather than falling open to loss/units defaults.
+BROKEN_ENV_TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP" "$ALIAS_TMP" "$DOWN_TMP" "$BROKEN_ENV_TMP"' EXIT
+mkdir -p "${BROKEN_ENV_TMP}/bin"
+cat > "${BROKEN_ENV_TMP}/bin/incus" <<'STUB_NONE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_INCUS_CALLED:?}"
+exit 0
+STUB_NONE
+chmod +x "${BROKEN_ENV_TMP}/bin/incus"
+
+rm -f "${BROKEN_ENV_TMP}/incus-called"
+env_out="$(
+    env PATH="${BROKEN_ENV_TMP}/bin:${PATH}" \
+        STUB_INCUS_CALLED="${BROKEN_ENV_TMP}/incus-called" \
+        BPFRX_CLUSTER_ENV="/nonexistent/19036-missing.env" \
+        bash "$SUBJECT" down 2>&1
+)"; env_rc=$?
+if [[ $env_rc -eq 2 && ! -e "${BROKEN_ENV_TMP}/incus-called" ]] \
+    && grep -q 'REFUSE: failed to load .*cluster-env\.sh' <<<"$env_out"; then
+    pass "#19036: nonexistent BPFRX_CLUSTER_ENV fails closed (rc 2, zero incus calls)"
+else
+    fail "#19036: nonexistent BPFRX_CLUSTER_ENV did not fail closed (rc=$env_rc, incus_called=$(test -e "${BROKEN_ENV_TMP}/incus-called" && echo yes || echo no)); out: $env_out"
+fi
+
+cp "$SUBJECT" "${BROKEN_ENV_TMP}/target-services.sh"
+printf 'echo "simulated cluster-env failure" >&2; return 1\n' > "${BROKEN_ENV_TMP}/cluster-env.sh"
+rm -f "${BROKEN_ENV_TMP}/incus-called"
+env_out="$(
+    env PATH="${BROKEN_ENV_TMP}/bin:${PATH}" \
+        STUB_INCUS_CALLED="${BROKEN_ENV_TMP}/incus-called" \
+        bash "${BROKEN_ENV_TMP}/target-services.sh" down 2>&1
+)"; env_rc=$?
+if [[ $env_rc -eq 2 && ! -e "${BROKEN_ENV_TMP}/incus-called" ]] \
+    && grep -q 'REFUSE: failed to load .*cluster-env\.sh' <<<"$env_out"; then
+    pass "#19036: broken cluster-env.sh fails closed (rc 2, zero incus calls)"
+else
+    fail "#19036: broken cluster-env.sh did not fail closed (rc=$env_rc, incus_called=$(test -e "${BROKEN_ENV_TMP}/incus-called" && echo yes || echo no)); out: $env_out"
+fi
 
 # --- summary ------------------------------------------------------------
 if [[ $fails -eq 0 ]]; then

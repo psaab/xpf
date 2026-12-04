@@ -20,10 +20,31 @@
 # surface — exactly what systemd will run at boot.
 set -uo pipefail
 
+# #19036: sanitize ambient cluster/lock/target env vars so running this
+# selftest inside an outer with-cluster.sh cell (e.g. inherited
+# XPF_CLUSTER_LOCK_HELD or XPF_WITH_CLUSTER_TEST_ROOT) cannot perturb any cell.
+unset BPFRX_CLUSTER_ENV _XPF_CLUSTER_ENV_FILE _XPF_CLUSTER_ENV_STATE \
+      INCUS_REMOTE MOUSE_TARGET_NAME MOUSE_TARGET_V4 MOUSE_TARGET_V6 \
+      MOUSE_TARGET_PF MOUSE_TARGET_VLAN MOUSE_TARGET_IMAGE \
+      MOUSE_TARGET_IPERF_PROVIDER MOUSE_TARGET_CLAIM_PROBE \
+      TARGET_ALIAS_V4 LAN_ROUTED_PREFIX6 WAN_GW80_6 WAN_GW80_4 DMZ_GW4
+for _v in "${!XPF_CLUSTER_@}" "${!XPF_WITH_CLUSTER_@}"; do
+    unset "$_v"
+done
+unset _v
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUBJECT="${SCRIPT_DIR}/mouse-target-setup.sh"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$(realpath "$(mktemp -d)")"
+BG_PIDS=()
+cleanup_selftest() {
+    local p
+    for p in "${BG_PIDS[@]:-}"; do
+        [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+    done
+    rm -rf "$TMP"
+}
+trap cleanup_selftest EXIT
 fails=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 pass() { echo "ok: $*"; }
@@ -983,6 +1004,7 @@ env -u XPF_CLUSTER_LOCK_HELD PATH="${TMP}/bin:${PATH}" \
     "${SCRIPT_DIR}/with-cluster.sh" "tcp gate holder" -- \
     bash -c 'touch "'"${lroot}"'/held"; sleep 6' >"${lroot}/holder.out" 2>&1 &
 holder_pid=$!
+BG_PIDS+=("$holder_pid")
 for _ in $(seq 50); do [[ -e "${lroot}/held" ]] && break; sleep 0.1; done
 if [[ ! -e "${lroot}/held" ]]; then
     kill "$holder_pid" 2>/dev/null || true
@@ -1051,6 +1073,119 @@ if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -e "${lroot}/xpf-cl
     pass "#19036: live ancestor holding loss lock calling tcp up refuses (rc 2, zero side effects)"
 else
     fail "#19036: cross-cluster nested lock cell was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+
+# 10g. Derived symlink paths: when XPF_CLUSTER_* are unset and a derived leaf
+# (lock or epoch) is a symlink, refuse fail-closed before any lock/incus call.
+lroot="${TMP}/lockroot-derived-sym-lock"
+mkdir -p "${lroot}/xpf-cluster-state"
+ln -s "${lroot}/real.lock" "${lroot}/xpf-cluster-tcp.lock"
+run_lockroot "$lroot" up BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_CLUSTER_LOCK path .* traverses symlink' "${TMP}/up.out"; then
+    pass "#19036: derived lock leaf symlink refuses (rc 2, zero incus side effects)"
+else
+    fail "#19036: derived lock leaf symlink was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+lroot="${TMP}/lockroot-derived-sym-epoch"
+mkdir -p "${lroot}/xpf-cluster-state"
+ln -s "${lroot}/real.epoch" "${lroot}/xpf-cluster-state/epoch-tcp"
+run_lockroot "$lroot" up BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_CLUSTER_EPOCH path .* traverses symlink' "${TMP}/up.out"; then
+    pass "#19036: derived epoch leaf symlink refuses (rc 2, zero incus side effects)"
+else
+    fail "#19036: derived epoch leaf symlink was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+
+# 10h. Multi-slash trailing symlink (`path//`): stripping all trailing slashes
+# catches the symlink and refuses fail-closed.
+lroot="${TMP}/lockroot-multislash-sym"
+mkdir -p "${lroot}/xpf-cluster-state"
+ln -s "${lroot}/real.lock" "${lroot}/xpf-cluster-tcp.lock"
+run_lockroot "$lroot" up \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+    XPF_CLUSTER_LOCK="${lroot}/xpf-cluster-tcp.lock//" \
+    XPF_CLUSTER_OWNER="${lroot}/xpf-cluster-tcp.owner" \
+    XPF_CLUSTER_EPOCH="${lroot}/xpf-cluster-state/epoch-tcp"
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_CLUSTER_LOCK path .* traverses symlink' "${TMP}/up.out"; then
+    pass "#19036: multi-slash trailing symlink (path//) refuses (rc 2, zero incus side effects)"
+else
+    fail "#19036: multi-slash trailing symlink was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+
+# 10i. Intermediate symlinked parent directory: refused for explicit tuple,
+# derived epoch parent (`xpf-cluster-state`), and `XPF_WITH_CLUSTER_TEST_ROOT`.
+lroot="${TMP}/lockroot-interm-sym"
+mkdir -p "${lroot}/real/xpf-cluster-state"
+ln -s "${lroot}/real" "${lroot}/linkdir"
+run_lockroot "${lroot}/real" up \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+    XPF_CLUSTER_LOCK="${lroot}/linkdir/xpf-cluster-tcp.lock" \
+    XPF_CLUSTER_OWNER="${lroot}/real/xpf-cluster-tcp.owner" \
+    XPF_CLUSTER_EPOCH="${lroot}/real/xpf-cluster-state/epoch-tcp"
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_CLUSTER_LOCK path .* traverses symlink' "${TMP}/up.out"; then
+    pass "#19036: intermediate symlinked parent dir on explicit tuple refuses (rc 2)"
+else
+    fail "#19036: intermediate symlinked parent dir on explicit tuple was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+lroot="${TMP}/lockroot-derived-sym-state"
+mkdir -p "${lroot}" "${TMP}/elsewhere-state"
+ln -s "${TMP}/elsewhere-state" "${lroot}/xpf-cluster-state"
+run_lockroot "$lroot" up BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_CLUSTER_EPOCH path .* traverses symlink' "${TMP}/up.out"; then
+    pass "#19036: intermediate symlinked xpf-cluster-state dir on derived tuple refuses (rc 2)"
+else
+    fail "#19036: intermediate symlinked xpf-cluster-state dir was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+run_lockroot "${lroot}/../lockroot-interm-sym/linkdir" up \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_WITH_CLUSTER_TEST_ROOT path ' "${TMP}/up.out"; then
+    pass "#19036: symlink/traversal XPF_WITH_CLUSTER_TEST_ROOT refuses (rc 2)"
+else
+    fail "#19036: symlink/traversal XPF_WITH_CLUSTER_TEST_ROOT was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+
+# 10j. Relative path refuses (rc 2, zero side effects).
+lroot="${TMP}/lockroot-relative"
+mkdir -p "${lroot}/xpf-cluster-state"
+run_lockroot "$lroot" up \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+    XPF_CLUSTER_LOCK="xpf-cluster-tcp.lock" \
+    XPF_CLUSTER_OWNER="${lroot}/xpf-cluster-tcp.owner" \
+    XPF_CLUSTER_EPOCH="${lroot}/xpf-cluster-state/epoch-tcp"
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_CLUSTER_LOCK must be an absolute path' "${TMP}/up.out"; then
+    pass "#19036: relative XPF_CLUSTER_LOCK path refuses (rc 2, zero incus side effects)"
+else
+    fail "#19036: relative XPF_CLUSTER_LOCK path was not refused (rc=$(<"${TMP}/rc")); output:
+$(<"${TMP}/up.out")"
+fi
+
+# 10k. `..` traversal / non-canonical path refuses (rc 2, zero side effects).
+lroot="${TMP}/lockroot-dotdot"
+mkdir -p "${lroot}/sub" "${lroot}/xpf-cluster-state"
+run_lockroot "$lroot" up \
+    BPFRX_CLUSTER_ENV=test/incus/tcp-userspace-cluster.env \
+    XPF_CLUSTER_LOCK="${lroot}/sub/../xpf-cluster-tcp.lock" \
+    XPF_CLUSTER_OWNER="${lroot}/xpf-cluster-tcp.owner" \
+    XPF_CLUSTER_EPOCH="${lroot}/xpf-cluster-state/epoch-tcp"
+if [[ "$(<"${TMP}/rc")" == 2 && ! -s "${TMP}/incus.log" && ! -s "${TMP}/exec.log" ]] \
+    && grep -q 'REFUSE: XPF_CLUSTER_LOCK path .* is non-canonical' "${TMP}/up.out"; then
+    pass "#19036: .. traversal in XPF_CLUSTER_LOCK refuses (rc 2, zero incus side effects)"
+else
+    fail "#19036: .. traversal in XPF_CLUSTER_LOCK was not refused (rc=$(<"${TMP}/rc")); output:
 $(<"${TMP}/up.out")"
 fi
 
