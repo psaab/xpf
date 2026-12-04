@@ -55,6 +55,9 @@ func (m *Manager) recordHelperStatusLocked(status *ProcessStatus) {
 	// status-poll clock for unrelated control-request replies.
 	*status = m.stampHelperStatusLiveness(*status)
 	m.setLastStatusLocked(*status)
+	// #18775: feed per-link unstamped fabric-ingress drop counters from the
+	// helper status already received here (zero extra control-socket traffic).
+	observeFabricUnstampedIngressDrops(status)
 }
 
 // addEventStreamStatus combines the monotonic counters from a retired helper

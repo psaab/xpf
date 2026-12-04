@@ -30,6 +30,12 @@ func (m *Manager) SyncFabricState() {
 	// #18719: re-arm the fabric-segment watcher on every refresh, before the
 	// empty-set return, so removing the fabric also stops its tap.
 	fabricsegment.Default().Update(fabricSegmentLinks(fabrics))
+	// #18775: seed any newly armed or re-keyed link from the already-cached
+	// helper status (zero extra control-socket RPCs) so the very next status
+	// poll detects any unstamped fabric-ingress drop delta.
+	if m.helperStatusObserved {
+		observeFabricUnstampedIngressDrops(&m.lastStatus)
+	}
 	if len(fabrics) == 0 {
 		return
 	}
@@ -128,4 +134,32 @@ func fabricSegmentLinks(fabrics []FabricSnapshot) []fabricsegment.Link {
 		})
 	}
 	return links
+}
+
+// observeFabricUnstampedIngressDrops sums BindingStatus.UnstampedFabricIngressDrops
+// per binding interface from an already-received helper ProcessStatus and feeds
+// fabricsegment.Default() with zero additional control-socket RPCs (#18775).
+func observeFabricUnstampedIngressDrops(status *ProcessStatus) {
+	if status == nil || len(status.Bindings) == 0 {
+		return
+	}
+	mon := fabricsegment.Default()
+	if !mon.HasWatched() {
+		return
+	}
+	var dropsByParent map[string]uint64
+	for i := range status.Bindings {
+		b := &status.Bindings[i]
+		if b.Interface == "" {
+			continue
+		}
+		if dropsByParent == nil {
+			dropsByParent = make(map[string]uint64, len(status.Bindings))
+		}
+		dropsByParent[b.Interface] += b.UnstampedFabricIngressDrops
+	}
+	if len(dropsByParent) == 0 {
+		return
+	}
+	mon.ObserveUnstampedIngressDrops(dropsByParent)
 }

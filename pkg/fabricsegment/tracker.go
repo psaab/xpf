@@ -16,7 +16,12 @@
 // AF_PACKET tap on the fabric parent, which only sees frames the XDP shim
 // hands to the kernel (ARP, LLDP, NDP, kernel-forwarded traffic), behind a
 // kernel cBPF filter that discards every frame from the two known fabric
-// MACs, so userspace wakes only for a candidate foreign source.
+// MACs, so userspace wakes only for a candidate foreign source. For unicast
+// IP frames that the XDP shim redirects to the userspace helper (and which
+// therefore never reach the AF_PACKET tap), the watcher also observes each
+// fabric parent's cumulative UnstampedFabricIngressDrops counter from the
+// helper status the daemon already polls (#18775), adding zero control-socket
+// traffic.
 package fabricsegment
 
 import (
@@ -72,7 +77,16 @@ type Tracker struct {
 	// and immediately re-raise the alarm.
 	overflowLast time.Time
 	raised       bool
-	retired      bool // sealed by Retire; a canceled sampler may still deliver one final packet
+	// #18775: per-link unstamped fabric-ingress drop evidence from the helper's
+	// BindingStatus.UnstampedFabricIngressDrops (summed across bindings on
+	// link.Parent). Independent hold window and raise-once/clear-once edges
+	// from tap evidence so clearing one never prematurely clears the other.
+	unstampedSeeded bool
+	unstampedPrev   uint64    // last observed cumulative counter value
+	unstampedDrops  uint64    // drops accumulated in the current active alarm episode
+	unstampedLast   time.Time // time of the last observed counter increase
+	unstampedRaised bool
+	retired         bool // sealed by Retire; a canceled sampler may still deliver one final packet
 	// onTransition runs outside mu but while transitionMu serializes callbacks.
 	// detail is the alarm summary on a raise, and the reason on a clear.
 	// Nil means no callback.
@@ -82,6 +96,15 @@ type Tracker struct {
 // ClearHoldExpired is the clear reason when no foreign source was seen for
 // AlarmHold.
 const ClearHoldExpired = "no non-peer source MAC seen within the hold window"
+
+// ClearUnstampedHoldExpired is the clear reason when no unstamped
+// fabric-ingress drop was observed for AlarmHold (#18775).
+const ClearUnstampedHoldExpired = "no unstamped fabric-ingress drop seen within the hold window"
+
+// ClearUnstampedRetiredPrefix prefixes the clear detail emitted when an active
+// unstamped fabric-ingress alarm is retired, so logTransition pairs it with
+// the #18775 clear message rather than the #18719 tap clear message (#18775).
+const ClearUnstampedRetiredPrefix = "unstamped fabric ingress: "
 
 // ClearWatcherDown is the clear reason when the hold window ran out while the
 // sampler was not running: nothing was observed, which is not the same as a
@@ -176,6 +199,76 @@ func (t *Tracker) Observe(src net.HardwareAddr, now time.Time) {
 	}
 }
 
+// ObserveUnstampedIngressDrops records the cumulative unstamped fabric-ingress
+// drop counter for this link's parent interface at now (#18775). The first
+// observation seeds the baseline so a newly armed or re-keyed link does not
+// alarm on historical drops. A counter decrease (helper restart or binding
+// reset) re-baselines without wrapping uint64 or raising a false alarm. Any
+// monotonic increase raises (or refreshes) the alarm for AlarmHold; a quiet
+// counter clears once AlarmHold has elapsed since the last increase.
+func (t *Tracker) ObserveUnstampedIngressDrops(total uint64, now time.Time) {
+	t.transitionMu.Lock()
+	defer t.transitionMu.Unlock()
+
+	t.mu.Lock()
+	if t.retired {
+		t.mu.Unlock()
+		return
+	}
+	if !t.unstampedSeeded {
+		t.unstampedSeeded = true
+		t.unstampedPrev = total
+		t.mu.Unlock()
+		return
+	}
+	if total < t.unstampedPrev {
+		t.unstampedPrev = total
+		fireClear := t.unstampedRaised && now.Sub(t.unstampedLast) > AlarmHold
+		if fireClear {
+			t.unstampedRaised = false
+			t.unstampedDrops = 0
+		}
+		t.mu.Unlock()
+		if fireClear && t.onTransition != nil {
+			t.onTransition(t.link, false, ClearUnstampedHoldExpired)
+		}
+		return
+	}
+	delta := total - t.unstampedPrev
+	t.unstampedPrev = total
+	if delta == 0 {
+		fireClear := t.unstampedRaised && now.Sub(t.unstampedLast) > AlarmHold
+		if fireClear {
+			t.unstampedRaised = false
+			t.unstampedDrops = 0
+		}
+		t.mu.Unlock()
+		if fireClear && t.onTransition != nil {
+			t.onTransition(t.link, false, ClearUnstampedHoldExpired)
+		}
+		return
+	}
+	fireExpiredClear := t.unstampedRaised && now.Sub(t.unstampedLast) > AlarmHold
+	if fireExpiredClear {
+		t.unstampedRaised = false
+		t.unstampedDrops = 0
+	}
+	t.unstampedDrops += delta
+	t.unstampedLast = now
+	fireRaise := !t.unstampedRaised
+	t.unstampedRaised = true
+	summary := t.unstampedSummaryLocked(now)
+	t.mu.Unlock()
+	if t.onTransition != nil {
+		if fireExpiredClear {
+			t.onTransition(t.link, false, ClearUnstampedHoldExpired)
+		}
+		if fireRaise {
+			t.onTransition(t.link, true, summary)
+		}
+	}
+}
+
 // Tick expires sources older than AlarmHold and clears the alarm when none
 // remain. The sampler calls it on every receive timeout.
 func (t *Tracker) Tick(now time.Time) { t.tick(now, ClearHoldExpired) }
@@ -199,13 +292,23 @@ func (t *Tracker) tick(now time.Time, reason string) {
 	if quiet {
 		t.overflow = 0
 	}
-	fire := t.raised && quiet
-	if fire {
+	fireTap := t.raised && quiet
+	if fireTap {
 		t.raised = false
 	}
+	fireUnstamped := t.unstampedRaised && now.Sub(t.unstampedLast) > AlarmHold
+	if fireUnstamped {
+		t.unstampedRaised = false
+		t.unstampedDrops = 0
+	}
 	t.mu.Unlock()
-	if fire && t.onTransition != nil {
-		t.onTransition(t.link, false, reason)
+	if t.onTransition != nil {
+		if fireTap {
+			t.onTransition(t.link, false, reason)
+		}
+		if fireUnstamped {
+			t.onTransition(t.link, false, ClearUnstampedHoldExpired)
+		}
 	}
 }
 
@@ -218,11 +321,19 @@ func (t *Tracker) Retire(reason string) {
 
 	t.mu.Lock()
 	t.retired = true
-	fire := t.raised
+	fireTap := t.raised
 	t.raised = false
+	fireUnstamped := t.unstampedRaised
+	t.unstampedRaised = false
+	t.unstampedDrops = 0
 	t.mu.Unlock()
-	if fire && t.onTransition != nil {
-		t.onTransition(t.link, false, reason)
+	if t.onTransition != nil {
+		if fireTap {
+			t.onTransition(t.link, false, reason)
+		}
+		if fireUnstamped {
+			t.onTransition(t.link, false, ClearUnstampedRetiredPrefix+reason)
+		}
 	}
 }
 
@@ -234,6 +345,27 @@ func (t *Tracker) Alarm(now time.Time) string {
 		return ""
 	}
 	return t.summaryLocked(now)
+}
+
+// UnstampedAlarm returns the operator-facing unstamped fabric-ingress drop
+// alarm line, or "" when not raised (#18775).
+func (t *Tracker) UnstampedAlarm(now time.Time) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.unstampedRaised {
+		return ""
+	}
+	return t.unstampedSummaryLocked(now)
+}
+
+func (t *Tracker) unstampedSummaryLocked(now time.Time) string {
+	ago := now.Sub(t.unstampedLast).Round(time.Second)
+	if ago < 0 {
+		ago = 0
+	}
+	return fmt.Sprintf("fabric link %s (%s): %d frame(s) from non-peer sources dropped as unstamped fabric ingress, last %s ago: "+
+		"the fabric is not a private two-peer L2 segment, so the #10105 zone stamp is cloneable on it (#18775)",
+		t.link.Name, t.link.Parent, t.unstampedDrops, ago)
 }
 
 func (t *Tracker) summaryLocked(now time.Time) string {

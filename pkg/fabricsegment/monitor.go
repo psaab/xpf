@@ -229,6 +229,34 @@ func waitTicking(ctx context.Context, tracker *Tracker, d time.Duration) bool {
 	}
 }
 
+// ObserveUnstampedIngressDrops feeds per-parent cumulative unstamped
+// fabric-ingress drop counts (from the helper's ProcessStatus.Bindings, summed
+// per binding Interface) into every armed fabric link whose Parent is present
+// in dropsByParent (#18775). Parents absent from dropsByParent are left
+// untouched so partial or binding-less status payloads do not reset baselines.
+// Non-fabric interfaces in dropsByParent are ignored.
+func (m *Monitor) ObserveUnstampedIngressDrops(dropsByParent map[string]uint64) {
+	if m == nil || len(dropsByParent) == 0 {
+		return
+	}
+	type target struct {
+		tracker *Tracker
+		total   uint64
+	}
+	m.mu.Lock()
+	now := m.now()
+	var targets []target
+	for _, mon := range m.running {
+		if total, ok := dropsByParent[mon.link.Parent]; ok {
+			targets = append(targets, target{tracker: mon.tracker, total: total})
+		}
+	}
+	m.mu.Unlock()
+	for _, tgt := range targets {
+		tgt.tracker.ObserveUnstampedIngressDrops(tgt.total, now)
+	}
+}
+
 // Alarms returns the operator-facing lines, ordered by link name: a raised
 // alarm, and a "watcher not running" line for a link whose sampler is down
 // (an unwatched link must not read as a clean one).
@@ -259,8 +287,23 @@ func (m *Monitor) Alarms() []string {
 		if line := r.mon.tracker.Alarm(now); line != "" {
 			out = append(out, line)
 		}
+		if line := r.mon.tracker.UnstampedAlarm(now); line != "" {
+			out = append(out, line)
+		}
 	}
 	return out
+}
+
+// HasWatched reports whether any fabric link is currently armed, without
+// allocating or sorting a link snapshot (#18775).
+func (m *Monitor) HasWatched() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	n := len(m.running)
+	m.mu.Unlock()
+	return n > 0
 }
 
 // Watched returns the armed links, ordered by name.
@@ -300,8 +343,23 @@ func (m *Monitor) trackerFor(link Link) *Tracker {
 // when the segment stopped (or resumed) looking private.
 func logTransition(link Link, raised bool, detail string) {
 	if raised {
+		if strings.Contains(detail, "unstamped fabric ingress") {
+			slog.Warn("fabric segment: unstamped fabric-ingress drops on the fabric link (#18775)",
+				"fabric", link.Name, "parent", link.Parent, "detail", detail)
+			return
+		}
 		slog.Warn("fabric segment: non-peer source MAC on the fabric link (#18719)",
 			"fabric", link.Name, "parent", link.Parent, "detail", detail)
+		return
+	}
+	if detail == ClearUnstampedHoldExpired {
+		slog.Info("fabric segment: unstamped fabric-ingress alarm cleared (#18775)",
+			"fabric", link.Name, "parent", link.Parent, "reason", detail, "hold", AlarmHold.String())
+		return
+	}
+	if reason, ok := strings.CutPrefix(detail, ClearUnstampedRetiredPrefix); ok {
+		slog.Info("fabric segment: unstamped fabric-ingress alarm cleared (#18775)",
+			"fabric", link.Name, "parent", link.Parent, "reason", reason, "hold", AlarmHold.String())
 		return
 	}
 	slog.Info("fabric segment: alarm cleared (#18719)",

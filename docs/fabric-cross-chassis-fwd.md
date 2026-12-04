@@ -1553,11 +1553,23 @@ constraint reminder in the #18719 sense (`docs/config-schema.md`,
       counts for the delivery bursts. For invisible classes, the helper's
       `xpf_userspace_fabric_unstamped_ingress_drops_total` rows likewise
       included exact and one-above counts. Treat these as aggregate gate
-      evidence, not exact per-frame counts; the drop counter is still the
+      evidence, not exact per-frame counts; the drop counter is the
       complementary signal for unicast IP from a third speaker.
-      Surfacing it in the alarm is #18775.
-    - So the detector sees a third host's ARP/ND/DHCP/mDNS/MLD chatter, not
-      unicast traffic aimed at the cluster.
+    - **Unstamped-ingress drop feed (#18775).** To cover the unicast-IP gap
+      without adding control-socket traffic, `pkg/dataplane/userspace` sums
+      each fabric parent's `BindingStatus.UnstampedFabricIngressDrops` from
+      every polled `ProcessStatus` (`observeFabricUnstampedIngressDrops` in
+      `pkg/dataplane/userspace/manager_fabric_sync.go`, called from
+      `recordHelperStatusLocked` in
+      `pkg/dataplane/userspace/manager_status.go`) and feeds
+      `pkg/fabricsegment`'s `Monitor.ObserveUnstampedIngressDrops`. Each
+      armed link seeds its baseline on first observation, ignores counter
+      resets (`new < prev` across helper restarts or binding rebinds without
+      wrapping `uint64`), and raises on any monotonic increase with the same
+      15-minute `AlarmHold` and raise-once/clear-once logging, independently
+      of tap evidence. Live loss baseline (`5ea2105faf`, 3× 60s `iperf3 -P
+      12` + 4× RG2 failover/failback cycles) recorded `0 -> 0` on both `fab0`
+      and `fab1`.
   - **Not evidence.** Frames to the IEEE 802.1 link-constrained groups
     (`01:80:c2:00:00:00`-`0f`: STP/RSTP, LACP, 802.1X, LLDP). A bridge never
     relays them, so they prove only the adjacent switch port, and a fabric on
@@ -1598,11 +1610,14 @@ constraint reminder in the #18719 sense (`docs/config-schema.md`,
 - **Alarm.** A foreign source raises an alarm, rendered as a `Warning: fabric
   link <fab> (<parent>) received N frame(s) from source MAC(s) that are
   neither peer's fabric MAC (...)` line in `show chassis cluster status`
-  above the redundancy-group blocks.
-  - It is logged once at the raise (WARN) and once at the clear (INFO, with
-    the reason).
-  - It holds for `AlarmHold` (15 min) after the last foreign frame,
-    including frames from sources beyond the 8 tracked ones.
+  above the redundancy-group blocks; monotonic per-link unstamped
+  fabric-ingress drops (#18775) render alongside it as `Warning: fabric link
+  <fab> (<parent>): N frame(s) from non-peer sources dropped as unstamped
+  fabric ingress, last ... (#18775)`.
+  - Each evidence channel is logged once at the raise (WARN) and once at the
+    clear (INFO, with the reason) and holds independently for `AlarmHold`
+    (15 min) after its last observation (including tap frames from sources
+    beyond the 8 tracked ones).
   - A forged stamp carries an xpf source MAC, so this detector cannot see a
     stamp forgery itself; it sees the shared segment that makes one
     possible.
