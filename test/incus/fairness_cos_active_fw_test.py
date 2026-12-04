@@ -67,10 +67,17 @@ _GREEN_WRAPPER = textwrap.dedent(
             *) shift ;;
         esac
     done
+    capture_file="$(dirname "$out_dir")/equal-flow/metrics-raw.prom"
     for _ in {1..100}; do
-        [[ -e "$CURL_SENTINEL" ]] && break
+        if grep -q '^# xpf_fairness_scrape_end timestamp=' "$capture_file" 2>/dev/null; then
+            break
+        fi
         sleep 0.02
     done
+    if ! grep -q '^# xpf_fairness_scrape_end timestamp=' "$capture_file"; then
+        echo "class-sweep fixture did not observe a complete equal-flow scrape" >&2
+        exit 1
+    fi
     ts=$(($(date +%s) - 5))
     for sample in 1 2; do
         sample_dir="$out_dir/sample-$sample"
@@ -94,21 +101,26 @@ _GREEN_WRAPPER = textwrap.dedent(
     """
 )
 
-# The interrupted-run wrapper: once the scraper's first curl lands it
-# BLOCKS, so the sweep is provably mid-class (scraper live, wrapper
+# The interrupted-run wrapper: once the scraper writes a complete record
+# it BLOCKS, so the sweep is provably mid-class (scraper live, wrapper
 # foreground) when the test delivers its signal.
 _BLOCKING_WRAPPER = textwrap.dedent(
     """\
     #!/usr/bin/env bash
     set -euo pipefail
+    out_dir=
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --out-dir) out_dir=$2; shift 2 ;;
             --) shift; break ;;
             *) shift ;;
         esac
     done
+    capture_file="$(dirname "$out_dir")/equal-flow/metrics-raw.prom"
     for _ in {1..500}; do
-        [[ -e "$CURL_SENTINEL" ]] && break
+        if grep -q '^# xpf_fairness_scrape_end timestamp=' "$capture_file" 2>/dev/null; then
+            break
+        fi
         sleep 0.02
     done
     sleep 5
@@ -119,8 +131,8 @@ _FAKE_CURL = textwrap.dedent(
     """\
     #!/usr/bin/env bash
     set -euo pipefail
-    touch "$CURL_SENTINEL"
     cat <<'PROM'
+    xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="2"} 1
     xpf_fairness_equal_flow_estimate_valid{ifindex="14",queue_id="2"} 1
     xpf_fairness_equal_flow_sampled_active_workers{ifindex="14",queue_id="2"} 2
     xpf_fairness_equal_flow_unsampled_active_workers{ifindex="14",queue_id="2"} 0
@@ -145,6 +157,16 @@ _FAKE_CURL = textwrap.dedent(
 def _write_exec(path: pathlib.Path, body: str) -> None:
     path.write_text(body, encoding="utf-8")
     path.chmod(0o755)
+
+
+def _has_complete_scrape(out_root: pathlib.Path) -> bool:
+    for raw in out_root.glob("*/equal-flow/metrics-raw.prom"):
+        try:
+            if "# xpf_fairness_scrape_end timestamp=" in raw.read_text(encoding="utf-8"):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 class FairnessCosActiveFwTests(unittest.TestCase):
@@ -244,7 +266,6 @@ class FairnessCosActiveFwTests(unittest.TestCase):
         fake_harness = tmp_path / "fake-harness.sh"
         fake_eval = tmp_path / "fake-eval"
         fake_curl = tmp_path / "curl"
-        curl_sentinel = tmp_path / "curl-called"
         out_root = tmp_path / "sweep"
         _write_exec(fake_wrapper, wrapper_body)
         _write_exec(fake_harness, "#!/usr/bin/env bash\nexit 0\n")
@@ -255,7 +276,6 @@ class FairnessCosActiveFwTests(unittest.TestCase):
             "fake_harness": fake_harness,
             "fake_eval": fake_eval,
             "fake_curl": fake_curl,
-            "curl_sentinel": curl_sentinel,
             "out_root": out_root,
         }
 
@@ -271,7 +291,7 @@ class FairnessCosActiveFwTests(unittest.TestCase):
             "ARTIFACT_ROOT": str(fakes["out_root"]),
             "CLASS_FILTER": "q2",
             "COS_IFINDEX": "14",
-            "CURL_SENTINEL": str(fakes["curl_sentinel"]),
+            "IPERF_LAUNCH_ARG_2": "loss:cluster-userspace-host",
             "WRAPPER": str(fakes["fake_wrapper"]),
             "HARNESS": str(fakes["fake_harness"]),
             "FAIRNESS_EVAL": str(fakes["fake_eval"]),
@@ -279,6 +299,7 @@ class FairnessCosActiveFwTests(unittest.TestCase):
             "EQUAL_FLOW_ESTIMATOR_WINDOW_SECS": "0",
             "FINAL_BURST": "0",
         }
+        env.pop("BPFRX_CLUSTER_ENV", None)
         env.pop("DATAPLANE_VM", None)
         env.pop("TARGET_VM", None)
         env.update(extra)
@@ -297,9 +318,12 @@ class FairnessCosActiveFwTests(unittest.TestCase):
                 "APPLY_COS_CONFIG": str(fakes["fake_apply"]),
                 "APPLY_LOG": str(fakes["apply_log"]),
                 "ARTIFACT_ROOT": str(fakes["artifact_root"]),
+                "COS_IFINDEX": "14",
+                "METRICS_URL": "http://127.0.0.1:8080/metrics",
                 "SWEEP": str(fakes["fake_sweep"]),
                 "INCUS_LOG": str(incus_log),
             }
+            env.pop("BPFRX_CLUSTER_ENV", None)
             env.pop("TARGET_VM", None)
             result = subprocess.run(
                 [str(HEADROOM)],
@@ -330,9 +354,12 @@ class FairnessCosActiveFwTests(unittest.TestCase):
                 "APPLY_COS_CONFIG": str(fakes["fake_apply"]),
                 "APPLY_LOG": str(fakes["apply_log"]),
                 "ARTIFACT_ROOT": str(fakes["artifact_root"]),
+                "COS_IFINDEX": "14",
+                "METRICS_URL": "http://127.0.0.1:8080/metrics",
                 "SWEEP": str(fakes["fake_sweep"]),
                 "TARGET_VM": "loss:xpf-userspace-fw9",
             }
+            env.pop("BPFRX_CLUSTER_ENV", None)
             result = subprocess.run(
                 [str(HEADROOM)],
                 env=env,
@@ -423,9 +450,15 @@ class FairnessCosActiveFwTests(unittest.TestCase):
                 "unable to detect the active primary firewall for dataplane capture",
                 result.stderr,
             )
-            # Fail-closed happens before any class work is spent.
+            # Fail-closed happens before any class work or dataplane capture is spent.
+            self.assertEqual(
+                list(fakes["out_root"].glob("q*")),
+                [],
+                "sweep ran a class despite no primary",
+            )
             self.assertFalse(
-                fakes["curl_sentinel"].exists(), "sweep ran a class despite no primary"
+                (fakes["out_root"] / "dataplane").exists(),
+                "sweep captured dataplane telemetry despite no primary",
             )
 
     def test_sweep_explicit_dataplane_vm_skips_detection(self):
@@ -510,7 +543,7 @@ class FairnessCosActiveFwTests(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
-                    if fakes["curl_sentinel"].exists():
+                    if _has_complete_scrape(fakes["out_root"]):
                         scraper_pid = self._find_scraper_pid(proc.pid)
                         if scraper_pid is not None:
                             break
