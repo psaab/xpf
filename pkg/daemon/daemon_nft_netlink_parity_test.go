@@ -327,6 +327,38 @@ func runNftNetlinkParityInner(t *testing.T) {
 		parityCheck(t, xnft.Lo0TableName, oracle, func() error { _, err := inst.InstallLo0(spec); return err })
 	})
 
+	// #18747: cross-family nfproto guard parity. Covers bare discard,
+	// protocol+port accept with no L3 address, flex-match, and explicit
+	// ip/ip6 predicates (proving zero duplicate meta nfproto on either side)
+	// in both inet-only and dual-family configs.
+	t.Run("lo0_cross_family_nfproto_18747", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.System.Lo0FilterInputV4 = "v4"
+		cfg.System.Lo0FilterInputV6 = "v6"
+		cfg.Firewall.FiltersInet = map[string]*config.FirewallFilter{
+			"v4": {Name: "v4", Terms: []*config.FirewallFilterTerm{
+				{Name: "ssh4", Protocols: []string{"tcp"}, DestinationPorts: []string{"22"}, Action: config.FilterActionAccept},
+				{Name: "src4", SourceAddresses: []string{"10.0.0.0/8"}, Action: config.FilterActionAccept},
+				{Name: "dscp4", Protocols: []string{"tcp"}, DSCPs: []string{"ef"}, Action: config.FilterActionAccept},
+				{Name: "deny4", Action: config.FilterActionDiscard},
+			}},
+		}
+		cfg.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+			"v6": {Name: "v6", Terms: []*config.FirewallFilterTerm{
+				{Name: "https6", Protocols: []string{"tcp"}, DestinationPorts: []string{"443"}, Action: config.FilterActionAccept},
+				{Name: "src6", SourceAddresses: []string{"2001:db8::/32"}, Action: config.FilterActionAccept},
+				{Name: "deny6", Action: config.FilterActionDiscard},
+			}},
+		}
+		oracleDual := buildLo0FilterPayload(cfg, "v4", "v6")
+		specDual := toNftLo0Spec(cfg, "v4", "v6")
+		parityCheck(t, xnft.Lo0TableName, oracleDual, func() error { _, err := inst.InstallLo0(specDual); return err })
+
+		oracleV4Only := buildLo0FilterPayload(cfg, "v4", "")
+		specV4Only := toNftLo0Spec(cfg, "v4", "")
+		parityCheck(t, xnft.Lo0TableName, oracleV4Only, func() error { _, err := inst.InstallLo0(specV4Only); return err })
+	})
+
 	// #13955: IPv4 is-fragment cannot be represented at lo0's input hook.
 	// The text mirror must reject the atomic load; the netlink builder's
 	// fail-closed refusal is pinned in pkg/nftables.

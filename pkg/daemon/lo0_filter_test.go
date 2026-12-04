@@ -296,8 +296,8 @@ func TestNftRuleFromTermPrefixListExpansion(t *testing.T) {
 	}
 
 	rule := nftRule(t, term, "ip", prefixLists)
-	// Should contain expanded CIDRs in nft set syntax
-	want := "ip saddr { 10.0.1.0/24, 10.0.2.0/24, 192.168.1.0/24 } meta l4proto 6 th dport 22 accept"
+	// Should contain expanded CIDRs in nft set syntax with the #18747 nfproto guard
+	want := "meta nfproto ipv4 ip saddr { 10.0.1.0/24, 10.0.2.0/24, 192.168.1.0/24 } meta l4proto 6 th dport 22 accept"
 	if rule != want {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 	}
@@ -325,7 +325,7 @@ func TestNftRuleFromTermPrefixListExcept(t *testing.T) {
 	// admin-prohibited) mirroring the userspace reject-reply synthesis, so the
 	// except predicate must appear on BOTH.
 	rules := nftRulesFromTerm(term, "ip", prefixLists)
-	match := "ip saddr != { 10.0.1.0/24, 10.0.2.0/24 } meta l4proto 6 th dport 22"
+	match := "meta nfproto ipv4 ip saddr != { 10.0.1.0/24, 10.0.2.0/24 } meta l4proto 6 th dport 22"
 	want := []string{
 		match + " meta l4proto 6 reject with tcp reset",
 		match + " reject with icmpx type admin-prohibited",
@@ -347,14 +347,14 @@ func TestNftRuleFromTermRejectVsDiscard(t *testing.T) {
 		action     config.FilterAction
 		wantAction string
 	}{
-		{config.FilterActionAccept, "accept"},
-		{config.FilterActionDiscard, "drop"},
+		{config.FilterActionAccept, "meta nfproto ipv4 accept"},
+		{config.FilterActionDiscard, "meta nfproto ipv4 drop"},
 		// #14632: an empty action WITHOUT an authored `next term` is a
 		// modifier-only term — Junos nonterminating actions carry an implicit
 		// accept, so the kernel mirror TERMINATES as `accept` (shadowing
 		// later terms exactly as the Rust evaluator does). Only an authored
 		// `then next term` term (NextTerm set, tested below) falls through.
-		{config.FilterActionUnset, "accept"},
+		{config.FilterActionUnset, "meta nfproto ipv4 accept"},
 	}
 
 	for _, tt := range tests {
@@ -373,8 +373,8 @@ func TestNftRuleFromTermRejectVsDiscard(t *testing.T) {
 	// protocols including TCP — a different wire response than userspace).
 	reject := nftRulesFromTerm(&config.FirewallFilterTerm{Name: "test", Action: config.FilterActionReject}, "ip", prefixLists)
 	wantReject := []string{
-		"meta l4proto 6 reject with tcp reset",
-		"reject with icmpx type admin-prohibited",
+		"meta nfproto ipv4 meta l4proto 6 reject with tcp reset",
+		"meta nfproto ipv4 reject with icmpx type admin-prohibited",
 	}
 	if len(reject) != len(wantReject) {
 		t.Fatalf("reject lowered to %d rules, want %d: %v", len(reject), len(wantReject), reject)
@@ -407,15 +407,15 @@ func TestNftRuleFromTermUnknownActionFailsClosed(t *testing.T) {
 		action     config.FilterAction
 		wantAction string
 	}{
-		// Known terminating actions still map correctly.
-		{"known-accept", config.FilterActionAccept, "accept"},
-		{"known-discard", config.FilterActionDiscard, "drop"},
+		// Known terminating actions still map correctly (with #18747 nfproto guard).
+		{"known-accept", config.FilterActionAccept, "meta nfproto ipv4 accept"},
+		{"known-discard", config.FilterActionDiscard, "meta nfproto ipv4 drop"},
 		// Unknown / future action strings a mixed-version snapshot could carry.
 		// All must FAIL CLOSED to drop (mirroring Rust FilterAction::Discard),
 		// never fail open to accept.
-		{"unknown-redirect", config.FilterAction("redirect"), "drop"},
-		{"unknown-sample", config.FilterAction("sample-and-accept"), "drop"},
-		{"unknown-garbage", config.FilterAction("frobnicate"), "drop"},
+		{"unknown-redirect", config.FilterAction("redirect"), "meta nfproto ipv4 drop"},
+		{"unknown-sample", config.FilterAction("sample-and-accept"), "meta nfproto ipv4 drop"},
+		{"unknown-garbage", config.FilterAction("frobnicate"), "meta nfproto ipv4 drop"},
 	}
 
 	for _, tt := range tests {
@@ -443,7 +443,7 @@ func TestNftRuleFromTermMultiplePorts(t *testing.T) {
 	}
 
 	rule := nftRule(t, term, "ip", prefixLists)
-	want := "meta l4proto 6 th dport { 80, 443 } accept"
+	want := "meta nfproto ipv4 meta l4proto 6 th dport { 80, 443 } accept"
 	if rule != want {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 	}
@@ -458,8 +458,8 @@ func TestNftRuleFromTermSingleSourceAddr(t *testing.T) {
 		SourceAddresses: []string{"10.0.1.0/24"},
 		Action:          config.FilterActionAccept,
 	}
-	if rule := nftRule(t, term, "ip", prefixLists); rule != "ip saddr 10.0.1.0/24 accept" {
-		t.Errorf("v4 literal in ip chain: got %q, want %q", rule, "ip saddr 10.0.1.0/24 accept")
+	if rule := nftRule(t, term, "ip", prefixLists); rule != "meta nfproto ipv4 ip saddr 10.0.1.0/24 accept" {
+		t.Errorf("v4 literal in ip chain: got %q, want %q", rule, "meta nfproto ipv4 ip saddr 10.0.1.0/24 accept")
 	}
 }
 
@@ -521,7 +521,7 @@ func TestNftRuleFromTermAddressSemantics3433(t *testing.T) {
 				Name: "any-accept", SourceAddresses: []string{"any"}, Action: config.FilterActionAccept,
 			},
 			fam:  "ip",
-			want: "accept",
+			want: "meta nfproto ipv4 accept",
 		},
 		{
 			// H03: a defined-but-empty POSITIVE prefix-list is constrained +
@@ -547,7 +547,7 @@ func TestNftRuleFromTermAddressSemantics3433(t *testing.T) {
 				DestinationPorts:  []string{"22"}, Action: config.FilterActionDiscard,
 			},
 			fam:  "ip",
-			want: "meta l4proto 6 th dport 22 drop",
+			want: "meta nfproto ipv4 meta l4proto 6 th dport 22 drop",
 		},
 		{
 			// #14132: an unresolved positive prefix-list is no longer lowered
@@ -574,7 +574,7 @@ func TestNftRuleFromTermAddressSemantics3433(t *testing.T) {
 				Action:            config.FilterActionDiscard,
 			},
 			fam:  "ip",
-			want: "ip saddr 172.16.0.0/24 drop",
+			want: "meta nfproto ipv4 ip saddr 172.16.0.0/24 drop",
 		},
 		{
 			// H09, REVISED by #6512: a malformed literal is emitted VERBATIM so
@@ -600,7 +600,7 @@ func TestNftRuleFromTermAddressSemantics3433(t *testing.T) {
 				Name: "bad", SourceAddresses: []string{"10.0.0.0/99"}, Action: config.FilterActionAccept,
 			},
 			fam:  "ip",
-			want: "ip saddr 10.0.0.0/99 accept",
+			want: "meta nfproto ipv4 ip saddr 10.0.0.0/99 accept",
 		},
 		{
 			// Non-empty except is representable in nft as a negated set.
@@ -610,7 +610,7 @@ func TestNftRuleFromTermAddressSemantics3433(t *testing.T) {
 				Action: config.FilterActionDiscard,
 			},
 			fam:  "ip",
-			want: "ip saddr != { 10.0.0.0/8, 192.168.0.0/16 } drop",
+			want: "meta nfproto ipv4 ip saddr != { 10.0.0.0/8, 192.168.0.0/16 } drop",
 		},
 	}
 
@@ -635,7 +635,7 @@ func TestNftRuleFromTermICMPTypeCode(t *testing.T) {
 		Action:    config.FilterActionDiscard,
 	}
 	rule := nftRule(t, term, "ip6", prefixLists)
-	want := "icmpv6 type 134 icmpv6 code 0 drop"
+	want := "meta nfproto ipv6 icmpv6 type 134 icmpv6 code 0 drop"
 	if rule != want {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 	}
@@ -647,7 +647,7 @@ func TestNftRuleFromTermICMPTypeCode(t *testing.T) {
 		Action:    config.FilterActionDiscard,
 	}
 	rule2 := nftRule(t, term2, "ip", prefixLists)
-	want2 := "icmp type 5 drop"
+	want2 := "meta nfproto ipv4 icmp type 5 drop"
 	if rule2 != want2 {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule2, want2)
 	}
@@ -674,7 +674,7 @@ func TestNftRuleFromTermICMPCodeOnly(t *testing.T) {
 		Action:    config.FilterActionDiscard,
 	}
 	ruleV4 := nftRule(t, v4, "ip", prefixLists)
-	wantV4 := "meta l4proto 1 icmp code 4 drop"
+	wantV4 := "meta nfproto ipv4 meta l4proto 1 icmp code 4 drop"
 	if ruleV4 != wantV4 {
 		t.Errorf("v4 code-only:\n  got:  %s\n  want: %s", ruleV4, wantV4)
 	}
@@ -690,7 +690,7 @@ func TestNftRuleFromTermICMPCodeOnly(t *testing.T) {
 		Action:    config.FilterActionDiscard,
 	}
 	ruleV6 := nftRule(t, v6, "ip6", prefixLists)
-	wantV6 := "meta l4proto 58 icmpv6 code 1 drop"
+	wantV6 := "meta nfproto ipv6 meta l4proto 58 icmpv6 code 1 drop"
 	if ruleV6 != wantV6 {
 		t.Errorf("v6 code-only:\n  got:  %s\n  want: %s", ruleV6, wantV6)
 	}
@@ -705,7 +705,7 @@ func TestNftRuleFromTermICMPCodeOnly(t *testing.T) {
 		Action:    config.FilterActionDiscard,
 	}
 	ruleMulti := nftRule(t, multi, "ip", prefixLists)
-	wantMulti := "icmp code { 0, 4 } drop"
+	wantMulti := "meta nfproto ipv4 icmp code { 0, 4 } drop"
 	if ruleMulti != wantMulti {
 		t.Errorf("multi code-only:\n  got:  %s\n  want: %s", ruleMulti, wantMulti)
 	}
@@ -723,14 +723,14 @@ func TestNftRuleFromTermDSCP(t *testing.T) {
 	// #3436: the DSCP name resolves to its numeric value (ef == 46). nft's DSCP
 	// names are lowercase only and do not cover every xpf code point (e.g. `be`),
 	// so emitting the numeric value is unconditionally nft-safe.
-	want := "ip dscp 46 accept"
+	want := "meta nfproto ipv4 ip dscp 46 accept"
 	if rule != want {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 	}
 
 	// IPv6 traffic-class
 	rule6 := nftRule(t, term, "ip6", prefixLists)
-	want6 := "ip6 dscp 46 accept"
+	want6 := "meta nfproto ipv6 ip6 dscp 46 accept"
 	if rule6 != want6 {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule6, want6)
 	}
@@ -764,7 +764,7 @@ func TestNftRuleFromTermProtocolAliases(t *testing.T) {
 			term := &config.FirewallFilterTerm{
 				Name: "p", Protocols: []string{c.proto}, Action: config.FilterActionAccept,
 			}
-			want := c.want + " accept"
+			want := "meta nfproto ipv4 " + c.want + " accept"
 			if rule := nftRule(t, term, "ip", prefixLists); rule != want {
 				t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 			}
@@ -781,7 +781,7 @@ func TestNftRuleFromTermProtocolMultiAliasSet(t *testing.T) {
 	term := &config.FirewallFilterTerm{
 		Name: "p", Protocols: []string{"junos-gre", "tcp", "50"}, Action: config.FilterActionAccept,
 	}
-	want := "meta l4proto { 47, 6, 50 } accept"
+	want := "meta nfproto ipv4 meta l4proto { 47, 6, 50 } accept"
 	if rule := nftRule(t, term, "ip", prefixLists); rule != want {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 	}
@@ -810,7 +810,7 @@ func TestNftRuleFromTermDSCPNamesAndCase(t *testing.T) {
 			term := &config.FirewallFilterTerm{
 				Name: "d", DSCPs: []string{c.dscp}, Action: config.FilterActionAccept,
 			}
-			want := c.want + " accept"
+			want := "meta nfproto ipv4 " + c.want + " accept"
 			if rule := nftRule(t, term, "ip", prefixLists); rule != want {
 				t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 			}
@@ -821,7 +821,7 @@ func TestNftRuleFromTermDSCPNamesAndCase(t *testing.T) {
 	multi := &config.FirewallFilterTerm{
 		Name: "d", DSCPs: []string{"EF", "af21", "0"}, Action: config.FilterActionAccept,
 	}
-	want := "ip dscp { 46, 18, 0 } accept"
+	want := "meta nfproto ipv4 ip dscp { 46, 18, 0 } accept"
 	if rule := nftRule(t, multi, "ip", prefixLists); rule != want {
 		t.Errorf("got:\n  %s\nwant:\n  %s", rule, want)
 	}
@@ -845,21 +845,21 @@ func TestNftRuleFromTermTCPFlags(t *testing.T) {
 			// Single required flag — no parentheses needed on either side.
 			name:  "syn-only",
 			flags: []string{"syn"},
-			want:  "meta l4proto 6 tcp flags & syn == syn drop",
+			want:  "meta nfproto ipv4 meta l4proto 6 tcp flags & syn == syn drop",
 		},
 		{
 			// Plain list is the Junos AND-conjunction (both required), NOT a
 			// disjunctive comma set. mask == required == syn|ack.
 			name:  "syn-ack-list",
 			flags: []string{"syn", "ack"},
-			want:  "meta l4proto 6 tcp flags & (syn | ack) == (syn | ack) drop",
+			want:  "meta nfproto ipv4 meta l4proto 6 tcp flags & (syn | ack) == (syn | ack) drop",
 		},
 		{
 			// Negated form: SYN required, ACK forbidden. The mentioned mask is
 			// syn|ack; the required side is just syn (ACK must be clear).
 			name:  "syn-not-ack",
 			flags: []string{"syn", "&", "!ack"},
-			want:  "meta l4proto 6 tcp flags & (syn | ack) == syn drop",
+			want:  "meta nfproto ipv4 meta l4proto 6 tcp flags & (syn | ack) == syn drop",
 		},
 	}
 	for _, c := range cases {
@@ -950,8 +950,8 @@ func TestNftRuleFromTermTCPFlagsUnrepresentableFailsClosed(t *testing.T) {
 		TCPFlags: []string{"syn", "|", "ack"},
 		Action:   config.FilterActionAccept,
 	}
-	if rule := nftRule(t, only, "ip", prefixLists); rule != "meta l4proto 6 drop" {
-		t.Errorf("tcp-flags-only unrepresentable term: got %q, want %q (TCP-scoped drop, not bare drop)", rule, "meta l4proto 6 drop")
+	if rule := nftRule(t, only, "ip", prefixLists); rule != "meta nfproto ipv4 meta l4proto 6 drop" {
+		t.Errorf("tcp-flags-only unrepresentable term: got %q, want %q (TCP-scoped drop, not bare drop)", rule, "meta nfproto ipv4 meta l4proto 6 drop")
 	}
 
 	// A discard-term is already a deny; the unrepresentable flag makes it drop
@@ -962,7 +962,7 @@ func TestNftRuleFromTermTCPFlagsUnrepresentableFailsClosed(t *testing.T) {
 		TCPFlags:  []string{"bogus"},
 		Action:    config.FilterActionDiscard,
 	}
-	if rule := nftRule(t, discard, "ip", prefixLists); rule != "meta l4proto 6 meta l4proto 6 drop" {
+	if rule := nftRule(t, discard, "ip", prefixLists); rule != "meta nfproto ipv4 meta l4proto 6 meta l4proto 6 drop" {
 		t.Errorf("discard-term with unrepresentable tcp-flags: got %q, want a TCP-scoped drop", rule)
 	}
 
@@ -1000,7 +1000,7 @@ func TestNftRuleFromTermTCPFlagsUnrepresentableFailsClosed(t *testing.T) {
 		TCPFlags:  []string{"syn", "&", "!ack"},
 		Action:    config.FilterActionAccept,
 	}
-	if rule := nftRule(t, valid, "ip", prefixLists); rule != "meta l4proto 6 tcp flags & (syn | ack) == syn accept" {
+	if rule := nftRule(t, valid, "ip", prefixLists); rule != "meta nfproto ipv4 meta l4proto 6 tcp flags & (syn | ack) == syn accept" {
 		t.Errorf("representable tcp-flags term must be unchanged, got: %s", rule)
 	}
 }
@@ -1068,7 +1068,7 @@ func TestNftRuleFromTermPortExcept(t *testing.T) {
 		Action:          config.FilterActionAccept,
 	}
 	rule := nftRule(t, term, "ip", prefixLists)
-	want := "meta l4proto 6 th dport != 22 accept"
+	want := "meta nfproto ipv4 meta l4proto 6 th dport != 22 accept"
 	if rule != want {
 		t.Errorf("dest-port-except single:\n got:  %s\n want: %s", rule, want)
 	}
@@ -1081,7 +1081,7 @@ func TestNftRuleFromTermPortExcept(t *testing.T) {
 		Action:          config.FilterActionAccept,
 	}
 	rule2 := nftRule(t, term2, "ip", prefixLists)
-	want2 := "meta l4proto 6 th dport != { 80, 443 } accept"
+	want2 := "meta nfproto ipv4 meta l4proto 6 th dport != { 80, 443 } accept"
 	if rule2 != want2 {
 		t.Errorf("dest-port-except multi:\n got:  %s\n want: %s", rule2, want2)
 	}
@@ -1094,7 +1094,7 @@ func TestNftRuleFromTermPortExcept(t *testing.T) {
 		Action:            config.FilterActionDiscard,
 	}
 	rule3 := nftRule(t, term3, "ip", prefixLists)
-	want3 := "meta l4proto 17 th sport != 123 drop"
+	want3 := "meta nfproto ipv4 meta l4proto 17 th sport != 123 drop"
 	if rule3 != want3 {
 		t.Errorf("source-port-except:\n got:  %s\n want: %s", rule3, want3)
 	}
@@ -1116,7 +1116,7 @@ func TestNftRuleFromTermFragment(t *testing.T) {
 		t.Fatalf("IPv4 fragment rule = %q, want fail-closed refusal %q", rule, nftRefuseIPv4Lo0Fragment)
 	}
 	rule6 := nftRule(t, term, "ip6", prefixLists)
-	want6 := "exthdr frag exists drop"
+	want6 := "meta nfproto ipv6 exthdr frag exists drop"
 	if rule6 != want6 {
 		t.Errorf("ip6 fragment:\n got:  %s\n want: %s", rule6, want6)
 	}
@@ -1178,12 +1178,18 @@ func TestNftRuleFromTermFallThroughNoBareAccept(t *testing.T) {
 		Protocols:       []string{"tcp"},
 		ForwardingClass: "expedited-forwarding",
 	}
-	if got := nftRule(t, fcTerm, "ip", prefixLists); got != "meta l4proto 6 accept" {
-		t.Errorf("modifier-only-unhonored: got %q, want terminating %q", got, "meta l4proto 6 accept")
+	if got := nftRule(t, fcTerm, "ip", prefixLists); got != "meta nfproto ipv4 meta l4proto 6 accept" {
+		t.Errorf("modifier-only-unhonored: got %q, want terminating %q", got, "meta nfproto ipv4 meta l4proto 6 accept")
 	}
 
 	// H07 / #3445 (authored-bit form): a `then { count; log; next term; }`
 	// term emits a single NON-TERMINATING rule so later terms stay reachable.
+	nfprotoFor := func(fam string) string {
+		if fam == "ip6" {
+			return "meta nfproto ipv6"
+		}
+		return "meta nfproto ipv4"
+	}
 	for _, fam := range []string{"ip", "ip6"} {
 		term := &config.FirewallFilterTerm{
 			Name:      "t1",
@@ -1197,7 +1203,7 @@ func TestNftRuleFromTermFallThroughNoBareAccept(t *testing.T) {
 			t.Fatalf("next-term-count+log (%s): got %d rules, want 1: %v", fam, len(rules), rules)
 		}
 		got := rules[0]
-		want := `meta l4proto 6 log prefix "xpf-lo0 t1: " counter name "xpflo0_tcp-seen"`
+		want := nfprotoFor(fam) + ` meta l4proto 6 log prefix "xpf-lo0 t1: " counter name "xpflo0_tcp-seen"`
 		if got != want {
 			t.Errorf("next-term-count+log (%s):\n  got:  %s\n  want: %s", fam, got, want)
 		}
@@ -1221,7 +1227,7 @@ func TestNftRuleFromTermFallThroughNoBareAccept(t *testing.T) {
 		if len(rules) != 1 {
 			t.Fatalf("modifier-only-count+log (%s): got %d rules, want 1: %v", fam, len(rules), rules)
 		}
-		want := `meta l4proto 6 log prefix "xpf-lo0 t1: " counter name "xpflo0_tcp-seen" accept`
+		want := nfprotoFor(fam) + ` meta l4proto 6 log prefix "xpf-lo0 t1: " counter name "xpflo0_tcp-seen" accept`
 		if rules[0] != want {
 			t.Errorf("modifier-only-count+log (%s):\n  got:  %s\n  want: %s", fam, rules[0], want)
 		}
@@ -1248,8 +1254,9 @@ func TestNftRuleFromTermRoutingInstanceTerminatesAccept(t *testing.T) {
 		addr string
 		want string
 	}{
-		{"ip", "10.0.0.0/8", "ip saddr 10.0.0.0/8 accept"},
-		{"ip6", "2001:db8::/32", "ip6 saddr 2001:db8::/32 accept"},
+		// #18747: authored lo0 rules carry their family nfproto guard.
+		{"ip", "10.0.0.0/8", "meta nfproto ipv4 ip saddr 10.0.0.0/8 accept"},
+		{"ip6", "2001:db8::/32", "meta nfproto ipv6 ip6 saddr 2001:db8::/32 accept"},
 	}
 	for _, c := range cases {
 		term := &config.FirewallFilterTerm{
@@ -1346,7 +1353,7 @@ func TestNftRuleFromTermLogMirror(t *testing.T) {
 		Action:           config.FilterActionAccept,
 	}
 	got := nftRule(t, term, "ip", prefixLists)
-	want := `meta l4proto 6 th dport 22 log prefix "xpf-lo0 log-ssh: " accept`
+	want := `meta nfproto ipv4 meta l4proto 6 th dport 22 log prefix "xpf-lo0 log-ssh: " accept`
 	if got != want {
 		t.Errorf("log+accept:\n  got:  %s\n  want: %s", got, want)
 	}
@@ -1357,7 +1364,7 @@ func TestNftRuleFromTermLogMirror(t *testing.T) {
 	// log on a discard: the log fires before the drop.
 	dterm := &config.FirewallFilterTerm{Name: "log-drop", Log: true, Action: config.FilterActionDiscard}
 	dgot := nftRule(t, dterm, "ip", prefixLists)
-	dwant := `log prefix "xpf-lo0 log-drop: " drop`
+	dwant := `meta nfproto ipv4 log prefix "xpf-lo0 log-drop: " drop`
 	if dgot != dwant {
 		t.Errorf("log+discard:\n  got:  %s\n  want: %s", dgot, dwant)
 	}
@@ -1380,7 +1387,7 @@ func TestNftRuleFromTermCountMirror(t *testing.T) {
 		Action:           config.FilterActionAccept,
 	}
 	got := nftRule(t, term, "ip", prefixLists)
-	want := `meta l4proto 6 th dport 22 counter name "xpflo0_ssh-hits" accept`
+	want := `meta nfproto ipv4 meta l4proto 6 th dport 22 counter name "xpflo0_ssh-hits" accept`
 	if got != want {
 		t.Errorf("count+accept:\n  got:  %s\n  want: %s", got, want)
 	}

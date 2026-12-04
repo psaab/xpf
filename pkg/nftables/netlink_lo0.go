@@ -255,6 +255,12 @@ func buildLo0TermNetlink(p *nlPlan, t Lo0FilterTerm, f nlFamily) {
 		}
 	}
 	applyMatches := func(a *ruleAsm) {
+		// #18747: family inet and family inet6 lo0 filters share one `inet
+		// xpf_lo0` input chain, so every authored rule establishes its family's
+		// nfproto first. Subsequent L3/ICMP/DSCP/frag helpers call
+		// needNfproto(f), which deduplicates against this guard so only one
+		// meta nfproto expression is emitted.
+		a.needNfproto(f)
 		if len(srcAddrs) > 0 {
 			a.saddr(f, srcAddrs, t.SrcExcept)
 		}

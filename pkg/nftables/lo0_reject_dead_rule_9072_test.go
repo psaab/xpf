@@ -41,9 +41,11 @@ func rejectRules9072(t *testing.T, protos ...string) string {
 const tcpCompare9072 = "cmp(op=0,reg=1,06)"
 
 // countCompares9072 counts `meta l4proto` compares in ONE rule line — the
-// signature of the defect is TWO of them in a single rule.
+// signature of the defect is TWO of them in a single rule. Scoped to
+// meta(key=16,reg=1) (MetaKeyL4PROTO) so the #18747 meta(key=15,reg=1)
+// (MetaKeyNFPROTO) family guard is not miscounted as an l4proto compare.
 func countCompares9072(rule string) int {
-	return strings.Count(rule, "cmp(op=0,reg=1,")
+	return strings.Count(rule, "meta(key=16,reg=1) cmp(op=0,reg=1,")
 }
 
 func TestRejectTermEmitsNoContradictoryRule9072(t *testing.T) {
@@ -125,13 +127,12 @@ func TestRejectTermStillRejectsEveryNamedProtocol9072(t *testing.T) {
 	}
 }
 
-// The no-protocol case must stay BYTE-IDENTICAL to the pre-#9072 golden. That
-// case is the one the existing goldens pin, and a fix that drifted it would be a
-// behaviour change smuggled in beside a cosmetic one.
+// The no-protocol case must stay BYTE-IDENTICAL to TestGoldenRejectTermPair
+// (including the #18747 meta nfproto ipv4 guard).
 func TestRejectTermWithNoProtocolIsUnchanged9072(t *testing.T) {
 	got := rejectRules9072(t)
-	want := "r00: meta(key=16,reg=1) " + tcpCompare9072 + " reject(type=1,code=0)\n" +
-		"r01: reject(type=2,code=3)\n"
+	want := "r00: meta(key=15,reg=1) cmp(op=0,reg=1,02) meta(key=16,reg=1) " + tcpCompare9072 + " reject(type=1,code=0)\n" +
+		"r01: meta(key=15,reg=1) cmp(op=0,reg=1,02) reject(type=2,code=3)\n"
 	if got != want {
 		t.Errorf("#9072: the no-protocol reject pair changed. It is what "+
 			"TestGoldenRejectTermPair pins and it must not move:\n  got:  %q\n  want: %q",

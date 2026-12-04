@@ -42,9 +42,10 @@ import (
 // (a prerouting counter in the same run proves it arrived).
 const lo0VRFSlaveChild18728 = "XPF_LO0_VRF_SLAVE_CHILD_18728"
 
-func TestLo0ImplicitDiscardExemptsVRFSlavesOnRealKernel18728(t *testing.T) {
-	if os.Getenv(lo0VRFSlaveChild18728) == "1" {
-		lo0VRFSlaveChild18728Body(t)
+func runLo0RealKernelNetnsTest(t *testing.T, childEnv, testName, startedMarker, passedMarker string, body func(*testing.T)) {
+	t.Helper()
+	if os.Getenv(childEnv) == "1" {
+		body(t)
 		return
 	}
 	if findNft() == "" {
@@ -62,18 +63,25 @@ func TestLo0ImplicitDiscardExemptsVRFSlavesOnRealKernel18728(t *testing.T) {
 		}
 	}
 	cmd := testguard.ReexecCommand(t, "unshare", append(testguard.UnshareFlags("-rn"), os.Args[0], "-test.run",
-		"^TestLo0ImplicitDiscardExemptsVRFSlavesOnRealKernel18728$", "-test.count=1", "-test.v")...)
-	cmd.Env = append(os.Environ(), lo0VRFSlaveChild18728+"=1")
+		"^"+testName+"$", "-test.count=1", "-test.v")...)
+	cmd.Env = append(os.Environ(), childEnv+"=1")
 	out, err := cmd.CombinedOutput()
-	if !strings.Contains(string(out), "NETNS-CHILD-STARTED-18728") {
+	if !strings.Contains(string(out), startedMarker) {
 		if os.Getenv("XPF_REQUIRE_NETNS") == "" {
 			testguard.NetnsUnavailable(t, "netns unavailable (%v): %s", err, out)
 		}
 		t.Fatalf("netns child never started (%v): %s", err, out)
 	}
-	if err != nil || !strings.Contains(string(out), "NETNS-CHILD-PASSED-18728") {
+	if err != nil || !strings.Contains(string(out), passedMarker) {
 		t.Fatalf("real-kernel cell failed inside namespace (%v):\n%s", err, out)
 	}
+}
+
+func TestLo0ImplicitDiscardExemptsVRFSlavesOnRealKernel18728(t *testing.T) {
+	runLo0RealKernelNetnsTest(t, lo0VRFSlaveChild18728,
+		"TestLo0ImplicitDiscardExemptsVRFSlavesOnRealKernel18728",
+		"NETNS-CHILD-STARTED-18728", "NETNS-CHILD-PASSED-18728",
+		lo0VRFSlaveChild18728Body)
 }
 
 func lo0VRFSlaveChild18728Body(t *testing.T) {
@@ -349,4 +357,235 @@ func lo0VRFSlaveChild18728Body(t *testing.T) {
 		return
 	}
 	fmt.Println("NETNS-CHILD-PASSED-18728")
+}
+
+// #18747: real-kernel cross-family isolation proof for `inet xpf_lo0`.
+// Runs inside an isolated user+network namespace (`unshare -rn`) with a veth
+// peer namespace and live IPv4 + IPv6 TCP/22 listeners and dynamic IPv6 ND:
+//
+//  1. family inet-only filter ending in `then discard` (with NO inet6 filter):
+//     IPv6 ND resolves dynamically and IPv6 TCP/22 connects; positive control:
+//     unmatched IPv4 TCP/22 is dropped.
+//  2. family inet `protocol tcp destination-port 22 then accept` + family inet6
+//     `then discard`: IPv4 TCP/22 connects, while IPv6 TCP/22 is DROPPED (the
+//     inet accept term must NOT admit IPv6 ahead of inet6 discard). Same when
+//     inet6 relies on the #18728 implicit final discard.
+//  3. family inet6-only filter ending in `then discard`: IPv4 TCP/22 connects;
+//     positive control: IPv6 TCP/22 is dropped. And family inet6 TCP/22 accept
+//     does NOT admit IPv4 TCP/22 ahead of family inet discard.
+const lo0CrossFamilyChild18747 = "XPF_LO0_CROSS_FAMILY_CHILD_18747"
+
+func TestLo0CrossFamilyIsolationOnRealKernel18747(t *testing.T) {
+	runLo0RealKernelNetnsTest(t, lo0CrossFamilyChild18747,
+		"TestLo0CrossFamilyIsolationOnRealKernel18747",
+		"NETNS-CHILD-STARTED-18747", "NETNS-CHILD-PASSED-18747",
+		lo0CrossFamilyChild18747Body)
+}
+
+func lo0CrossFamilyChild18747Body(t *testing.T) {
+	fmt.Println("NETNS-CHILD-STARTED-18747")
+	run := func(name string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s %s: %v: %s", name, strings.Join(args, " "), err, out)
+		}
+	}
+	selfNS, err := os.Readlink("/proc/thread-self/ns/net")
+	if err != nil {
+		t.Fatalf("read own netns: %v", err)
+	}
+	peerCmd := exec.Command("unshare", "-n", "sleep", "300")
+	if err := peerCmd.Start(); err != nil {
+		t.Fatalf("start peer namespace: %v", err)
+	}
+	t.Cleanup(func() { _ = peerCmd.Process.Kill(); _ = peerCmd.Wait() })
+	peerPID := strconv.Itoa(peerCmd.Process.Pid)
+	for range 300 {
+		if ns, err := os.Readlink("/proc/" + peerPID + "/ns/net"); err == nil && ns != selfNS {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	run("ip", "link", "set", "lo", "up")
+	run("ip", "link", "add", "ge-0-0-1", "type", "veth", "peer", "name", "pdata", "netns", peerPID)
+	run("ip", "addr", "add", "10.0.61.1/24", "dev", "ge-0-0-1")
+	run("ip", "-6", "addr", "add", "fd00:61::1/64", "dev", "ge-0-0-1", "nodad")
+	run("ip", "link", "set", "ge-0-0-1", "up")
+	for _, args := range [][]string{
+		{"link", "set", "lo", "up"},
+		{"addr", "add", "10.0.61.100/24", "dev", "pdata"},
+		{"-6", "addr", "add", "fd00:61::100/64", "dev", "pdata", "nodad"},
+		{"link", "set", "pdata", "up"},
+	} {
+		run("nsenter", append([]string{"-t", peerPID, "-n", "ip"}, args...)...)
+	}
+
+	// Listen on TCP port 22 on both IPv4 and IPv6 in this namespace.
+	ln4, err := net.Listen("tcp4", "10.0.61.1:22")
+	if err != nil {
+		t.Fatalf("listen tcp4 :22: %v", err)
+	}
+	t.Cleanup(func() { _ = ln4.Close() })
+	ln6, err := net.Listen("tcp6", "[fd00:61::1]:22")
+	if err != nil {
+		t.Fatalf("listen tcp6 :22: %v", err)
+	}
+	t.Cleanup(func() { _ = ln6.Close() })
+	acceptLoop := func(ln net.Listener) {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}
+	go acceptLoop(ln4)
+	go acceptLoop(ln6)
+
+	// Re-exec this test binary inside the peer namespace to dial TCP/22 with
+	// zero external tool dependencies beyond nsenter.
+	dialFromPeer := func(target string) bool {
+		c := exec.Command("nsenter", "-t", peerPID, "-n", os.Args[0], "-test.run", "^TestLo0CrossFamilyIsolationDialHelper18747$", "-test.count=1")
+		c.Env = append(os.Environ(), "XPF_LO0_18747_DIAL="+target)
+		return c.Run() == nil
+	}
+	flushV6Neigh := func() {
+		_ = exec.Command("ip", "-6", "neigh", "flush", "dev", "ge-0-0-1").Run()
+		_ = exec.Command("nsenter", "-t", peerPID, "-n", "ip", "-6", "neigh", "flush", "dev", "pdata").Run()
+	}
+	pingV6FromPeer := func() bool {
+		return exec.Command("nsenter", "-t", peerPID, "-n", "ping", "-6", "-c", "2", "-W", "1", "fd00:61::1").Run() == nil
+	}
+
+	inst := xnft.NewNetlinkInstaller()
+	install := func(cfg *config.Config, v4, v6 string) {
+		t.Helper()
+		spec := toNftLo0Spec(cfg, v4, v6)
+		if _, err := inst.InstallLo0(spec); err != nil {
+			t.Fatalf("InstallLo0(%q, %q): %v", v4, v6, err)
+		}
+	}
+
+	// Cell 1: family inet-only filter ending in `then discard` (no inet6 filter).
+	// Dynamic IPv6 ND must resolve (ping -6 succeeds after neigh flush) AND IPv6
+	// TCP/22 must connect; positive control: unmatched IPv4 TCP/22 is dropped.
+	cfg1 := &config.Config{}
+	cfg1.System.Lo0FilterInputV4 = "inet-deny"
+	cfg1.Firewall.FiltersInet = map[string]*config.FirewallFilter{
+		"inet-deny": {Name: "inet-deny", Terms: []*config.FirewallFilterTerm{
+			{Name: "allow-https4", Protocols: []string{"tcp"}, DestinationPorts: []string{"443"}, Action: config.FilterActionAccept},
+			{Name: "deny-rest4", Action: config.FilterActionDiscard},
+		}},
+	}
+	install(cfg1, "inet-deny", "")
+	flushV6Neigh()
+	if !pingV6FromPeer() {
+		t.Errorf("cell 1: family inet-only discard blocked IPv6 ND/ICMPv6")
+	}
+	if !dialFromPeer("[fd00:61::1]:22") {
+		t.Errorf("cell 1: family inet-only discard blocked IPv6 TCP/22")
+	}
+	if dialFromPeer("10.0.61.1:22") {
+		t.Errorf("cell 1 positive control: unmatched IPv4 TCP/22 was NOT dropped by inet discard")
+	}
+
+	// Cell 2a: family inet accept TCP/22 + family inet6 explicit discard.
+	// IPv4 TCP/22 must connect; IPv6 TCP/22 must be DROPPED (inet accept must
+	// not admit IPv6 ahead of inet6 discard).
+	cfg2a := &config.Config{}
+	cfg2a.System.Lo0FilterInputV4 = "inet-ssh"
+	cfg2a.System.Lo0FilterInputV6 = "inet6-deny"
+	cfg2a.Firewall.FiltersInet = map[string]*config.FirewallFilter{
+		"inet-ssh": {Name: "inet-ssh", Terms: []*config.FirewallFilterTerm{
+			{Name: "allow-ssh4", Protocols: []string{"tcp"}, DestinationPorts: []string{"22"}, Action: config.FilterActionAccept},
+			{Name: "deny4", Action: config.FilterActionDiscard},
+		}},
+	}
+	cfg2a.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+		"inet6-deny": {Name: "inet6-deny", Terms: []*config.FirewallFilterTerm{
+			{Name: "allow-nd", ICMPTypes: []int{135, 136}, Action: config.FilterActionAccept},
+			{Name: "deny6", Action: config.FilterActionDiscard},
+		}},
+	}
+	install(cfg2a, "inet-ssh", "inet6-deny")
+	if !dialFromPeer("10.0.61.1:22") {
+		t.Errorf("cell 2a: family inet TCP/22 accept did not admit IPv4 TCP/22")
+	}
+	if dialFromPeer("[fd00:61::1]:22") {
+		t.Errorf("cell 2a: family inet TCP/22 accept leaked and admitted IPv6 TCP/22 ahead of inet6 discard")
+	}
+
+	// Cell 2b: family inet accept TCP/22 + family inet6 allowlist (relying on
+	// #18728 implicit final discard). IPv6 TCP/22 must still be DROPPED.
+	cfg2b := &config.Config{}
+	cfg2b.System.Lo0FilterInputV4 = "inet-ssh"
+	cfg2b.System.Lo0FilterInputV6 = "inet6-allow-nd"
+	cfg2b.Firewall.FiltersInet = cfg2a.Firewall.FiltersInet
+	cfg2b.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+		"inet6-allow-nd": {Name: "inet6-allow-nd", Terms: []*config.FirewallFilterTerm{
+			{Name: "allow-nd", ICMPTypes: []int{135, 136}, Action: config.FilterActionAccept},
+		}},
+	}
+	install(cfg2b, "inet-ssh", "inet6-allow-nd")
+	if !dialFromPeer("10.0.61.1:22") {
+		t.Errorf("cell 2b: family inet TCP/22 accept did not admit IPv4 TCP/22")
+	}
+	if dialFromPeer("[fd00:61::1]:22") {
+		t.Errorf("cell 2b: family inet TCP/22 accept leaked and admitted IPv6 TCP/22 ahead of inet6 implicit discard")
+	}
+
+	// Cell 3a: family inet6-only filter ending in `then discard` (no inet filter).
+	// IPv4 TCP/22 must connect; positive control: IPv6 TCP/22 is dropped.
+	cfg3a := &config.Config{}
+	cfg3a.System.Lo0FilterInputV6 = "inet6-deny"
+	cfg3a.Firewall.FiltersInet6 = cfg2a.Firewall.FiltersInet6
+	install(cfg3a, "", "inet6-deny")
+	if !dialFromPeer("10.0.61.1:22") {
+		t.Errorf("cell 3a: family inet6-only discard blocked IPv4 TCP/22")
+	}
+	if dialFromPeer("[fd00:61::1]:22") {
+		t.Errorf("cell 3a positive control: unmatched IPv6 TCP/22 was NOT dropped by inet6 discard")
+	}
+
+	// Cell 3b: family inet6 accept TCP/22 + family inet explicit discard.
+	// IPv6 TCP/22 must connect; IPv4 TCP/22 must be DROPPED.
+	cfg3b := &config.Config{}
+	cfg3b.System.Lo0FilterInputV4 = "inet-deny"
+	cfg3b.System.Lo0FilterInputV6 = "inet6-ssh"
+	cfg3b.Firewall.FiltersInet = cfg1.Firewall.FiltersInet
+	cfg3b.Firewall.FiltersInet6 = map[string]*config.FirewallFilter{
+		"inet6-ssh": {Name: "inet6-ssh", Terms: []*config.FirewallFilterTerm{
+			{Name: "allow-nd", ICMPTypes: []int{135, 136}, Action: config.FilterActionAccept},
+			{Name: "allow-ssh6", Protocols: []string{"tcp"}, DestinationPorts: []string{"22"}, Action: config.FilterActionAccept},
+			{Name: "deny6", Action: config.FilterActionDiscard},
+		}},
+	}
+	install(cfg3b, "inet-deny", "inet6-ssh")
+	if !dialFromPeer("[fd00:61::1]:22") {
+		t.Errorf("cell 3b: family inet6 TCP/22 accept did not admit IPv6 TCP/22")
+	}
+	if dialFromPeer("10.0.61.1:22") {
+		t.Errorf("cell 3b: family inet6 TCP/22 accept leaked and admitted IPv4 TCP/22")
+	}
+
+	if t.Failed() {
+		out, _ := exec.Command(findNft(), "list", "table", "inet", xnft.Lo0TableName).CombinedOutput()
+		t.Logf("table:\n%s", out)
+		return
+	}
+	fmt.Println("NETNS-CHILD-PASSED-18747")
+}
+
+func TestLo0CrossFamilyIsolationDialHelper18747(t *testing.T) {
+	target := os.Getenv("XPF_LO0_18747_DIAL")
+	if target == "" {
+		return
+	}
+	c, err := net.DialTimeout("tcp", target, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("dial %s: %v", target, err)
+	}
+	_ = c.Close()
 }

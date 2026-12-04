@@ -184,8 +184,10 @@ func TestGoldenRejectTermPair(t *testing.T) {
 		t.Fatalf("build error: %v", p.err)
 	}
 	got := canonRules(p)
-	want := "r00: meta(key=16,reg=1) cmp(op=0,reg=1,06) reject(type=1,code=0)\n" +
-		"r01: reject(type=2,code=3)\n"
+	// #18747: each family's authored lo0 rules carry their meta nfproto guard
+	// (key=15, 02=NFPROTO_IPV4) so inet terms never match IPv6 packets.
+	want := "r00: meta(key=15,reg=1) cmp(op=0,reg=1,02) meta(key=16,reg=1) cmp(op=0,reg=1,06) reject(type=1,code=0)\n" +
+		"r01: meta(key=15,reg=1) cmp(op=0,reg=1,02) reject(type=2,code=3)\n"
 	if got != want {
 		t.Errorf("reject pair mismatch:\n  got:  %q\n  want: %q", got, want)
 	}

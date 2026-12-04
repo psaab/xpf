@@ -39,8 +39,9 @@ func TestNftRoutingInstanceWithNextTermStillTerminatesMirroringRust9140(t *testi
 		addr string
 		want string
 	}{
-		{"ip", "10.0.0.0/8", "ip saddr 10.0.0.0/8 accept"},
-		{"ip6", "2001:db8::/32", "ip6 saddr 2001:db8::/32 accept"},
+		// #18747: every authored lo0 rule carries its family nfproto guard.
+		{"ip", "10.0.0.0/8", "meta nfproto ipv4 ip saddr 10.0.0.0/8 accept"},
+		{"ip6", "2001:db8::/32", "meta nfproto ipv6 ip6 saddr 2001:db8::/32 accept"},
 	} {
 		term := &config.FirewallFilterTerm{
 			Name:            "steer-and-next",

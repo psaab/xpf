@@ -43,8 +43,9 @@ func TestNftModifierOnlyTerminatesAsAccept14632(t *testing.T) {
 	fcTerm := &config.FirewallFilterTerm{
 		Name: "fc-only", Protocols: []string{"tcp"}, ForwardingClass: "expedited-forwarding",
 	}
-	if got := nftRule(t, fcTerm, "ip", prefixLists); got != "meta l4proto 6 accept" {
-		t.Errorf("unhonored-modifier-only: got %q, want terminating %q", got, "meta l4proto 6 accept")
+	// #18747: authored inet rules carry their family nfproto guard.
+	if got := nftRule(t, fcTerm, "ip", prefixLists); got != "meta nfproto ipv4 meta l4proto 6 accept" {
+		t.Errorf("unhonored-modifier-only: got %q, want terminating %q", got, "meta nfproto ipv4 meta l4proto 6 accept")
 	}
 
 	// Control: authored `next term` (with the same honored modifiers) still

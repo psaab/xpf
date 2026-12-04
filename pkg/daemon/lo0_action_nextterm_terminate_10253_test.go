@@ -52,6 +52,12 @@ func TestNftActionNextTermTerminatesMirroringRust10253(t *testing.T) {
 		// into a silent fall-through.
 		{"unknown-fails-closed", config.FilterAction("frobnicate"), "drop"},
 	}
+	nfprotoFor := func(fam string) string {
+		if fam == "ip6" {
+			return "meta nfproto ipv6"
+		}
+		return "meta nfproto ipv4"
+	}
 	for _, c := range single {
 		t.Run(c.name, func(t *testing.T) {
 			for _, fam := range []string{"ip", "ip6"} {
@@ -60,10 +66,12 @@ func TestNftActionNextTermTerminatesMirroringRust10253(t *testing.T) {
 					Action:   c.action,
 					NextTerm: true,
 				}
-				if got := nftRule(t, term, fam, prefixLists); got != c.want {
+				// #18747: every authored lo0 rule carries its family nfproto guard.
+				want := nfprotoFor(fam) + " " + c.want
+				if got := nftRule(t, term, fam, prefixLists); got != want {
 					t.Errorf("action %q + next-term (%s): got %q, want terminating %q "+
 						"(must terminate like Rust continue_term=false, #5142/#10253)",
-						c.action, fam, got, c.want)
+						c.action, fam, got, want)
 				}
 			}
 		})
@@ -79,9 +87,10 @@ func TestNftActionNextTermTerminatesMirroringRust10253(t *testing.T) {
 				NextTerm: true,
 			}
 			rules := nftRulesFromTerm(term, fam, prefixLists)
+			nf := nfprotoFor(fam)
 			want := []string{
-				"meta l4proto 6 reject with tcp reset",
-				"reject with icmpx type admin-prohibited",
+				nf + " meta l4proto 6 reject with tcp reset",
+				nf + " reject with icmpx type admin-prohibited",
 			}
 			if len(rules) != len(want) {
 				t.Fatalf("reject + next-term (%s): got %d rules, want %d: %v "+
@@ -108,7 +117,7 @@ func TestNftActionNextTermTerminatesMirroringRust10253(t *testing.T) {
 			NextTerm: true,
 		}
 		rules := nftRulesFromTerm(term, "ip", prefixLists)
-		want := `log prefix "xpf-lo0 clash-mods: " counter name "xpflo0_hits" accept`
+		want := `meta nfproto ipv4 log prefix "xpf-lo0 clash-mods: " counter name "xpflo0_hits" accept`
 		if len(rules) != 1 {
 			t.Fatalf("accept + next-term + log/count: got %d rules, want 1: %v", len(rules), rules)
 		}
@@ -156,9 +165,9 @@ func TestNftActionlessAndRITermsUnaffected10253(t *testing.T) {
 		}
 	}
 
-	// Pure terminal without NextTerm: unchanged.
-	if got := nftRule(t, &config.FirewallFilterTerm{Name: "t1", Action: config.FilterActionDiscard}, "ip", prefixLists); got != "drop" {
-		t.Errorf("pure discard: got %q, want %q", got, "drop")
+	// Pure terminal without NextTerm: carries its family nfproto guard (#18747).
+	if got := nftRule(t, &config.FirewallFilterTerm{Name: "t1", Action: config.FilterActionDiscard}, "ip", prefixLists); got != "meta nfproto ipv4 drop" {
+		t.Errorf("pure discard: got %q, want %q", got, "meta nfproto ipv4 drop")
 	}
 
 	// Routing-instance terms terminate as accept with or without NextTerm.
@@ -168,8 +177,8 @@ func TestNftActionlessAndRITermsUnaffected10253(t *testing.T) {
 			RoutingInstance: "mgmt-vrf",
 			NextTerm:        nextTerm,
 		}
-		if got := nftRule(t, term, "ip", prefixLists); got != "accept" {
-			t.Errorf("routing-instance (nextTerm=%v): got %q, want terminating %q", nextTerm, got, "accept")
+		if got := nftRule(t, term, "ip", prefixLists); got != "meta nfproto ipv4 accept" {
+			t.Errorf("routing-instance (nextTerm=%v): got %q, want terminating %q", nextTerm, got, "meta nfproto ipv4 accept")
 		}
 	}
 }

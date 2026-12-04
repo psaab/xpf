@@ -325,6 +325,16 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 	if emitNoRule {
 		return nil
 	}
+	// #18747: family inet and family inet6 lo0 filters share one `inet xpf_lo0`
+	// input chain, so every authored rule carries its family's `meta nfproto`
+	// guard. Placed first to match buildLo0TermNetlink's `a.needNfproto(f)` so
+	// nft reuses this dependency for any later ip/ip6/icmp/dscp/frag match and
+	// never leaks an inet term onto IPv6 (or an inet6 term onto IPv4).
+	if family == "ip6" {
+		parts = append(parts, "meta nfproto ipv6")
+	} else {
+		parts = append(parts, "meta nfproto ipv4")
+	}
 	parts = append(parts, addrParts...)
 
 	protoParts := nftTermProtocolPredicates(term)

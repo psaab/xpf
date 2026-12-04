@@ -161,9 +161,11 @@ func TestLo0ExplicitDiscardTermUnchanged18728(t *testing.T) {
 		&config.FirewallFilterTerm{Name: "deny-rest", Action: config.FilterActionDiscard})
 	payload := buildLo0FilterPayload(cfg, "protect-re", "")
 	lines := strings.Split(payload, "\n")
-	last := lines[len(lines)-4] // "    drop", "  }", "}", ""
-	if strings.TrimSpace(last) != "drop" {
-		t.Fatalf("authored unconstrained discard must render as a bare drop (no implicit rule after it); tail:\n%s", strings.Join(lines[len(lines)-6:], "\n"))
+	last := lines[len(lines)-4] // "    meta nfproto ipv4 drop", "  }", "}", ""
+	// #18747: authored inet discard carries `meta nfproto ipv4` (so it does
+	// not drop IPv6) and still carries no iifname exemption or implicit drop.
+	if strings.TrimSpace(last) != "meta nfproto ipv4 drop" {
+		t.Fatalf("authored unconstrained inet discard must render as `meta nfproto ipv4 drop` (no iifname scope, no implicit rule after it); tail:\n%s", strings.Join(lines[len(lines)-6:], "\n"))
 	}
 	if strings.Contains(payload, "xpflo0implicit") {
 		t.Fatalf("an authored catch-all discard leaves no implicit rule:\n%s", payload)
