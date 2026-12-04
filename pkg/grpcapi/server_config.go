@@ -22,7 +22,7 @@ import (
 // keeps the historical InvalidArgument mapping so existing clients see no
 // behavior change.
 func configMutationStatus(err error) error {
-	if errors.Is(err, configstore.ErrConfigLockedByOther) {
+	if errors.Is(err, configstore.ErrConfigLockedByOther) || errors.Is(err, configstore.ErrConfigLocked) {
 		return status.Errorf(codes.FailedPrecondition, "%v", err)
 	}
 	if errors.Is(err, configstore.ErrCommitCheckBusy) {
@@ -32,6 +32,18 @@ func configMutationStatus(err error) error {
 		return status.Errorf(codes.FailedPrecondition, "%v", err)
 	}
 	return status.Errorf(codes.InvalidArgument, "%v", err)
+}
+
+// confirmOnlyCommitStatus maps a ConfirmCommitPrincipalAs error from Commit's
+// ConfirmOnly branch (#19071). A lock-holder refusal (ErrConfigLockedByOther /
+// ErrConfigLocked) if the lock turned over between AuthorizeCommitAs and
+// ConfirmCommitPrincipalAs maps to FailedPrecondition (never PermissionDenied
+// and never Internal); any other unexpected confirm error keeps Internal.
+func confirmOnlyCommitStatus(err error) error {
+	if errors.Is(err, configstore.ErrConfigLockedByOther) || errors.Is(err, configstore.ErrConfigLocked) {
+		return status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
+	return status.Errorf(codes.Internal, "%v", err)
 }
 
 // journalPrincipalForContext consumes the principal captured by the
@@ -352,10 +364,7 @@ func (s *Server) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.CommitR
 	// edits are committed rather than silently dropped.
 	if s.store.ConfirmOnly() {
 		if err := s.store.ConfirmCommitPrincipalAs(sessionID, journalPrincipalForContext(s, ctx, sessionID)); err != nil {
-			if errors.Is(err, configstore.ErrConfigLockedByOther) {
-				return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
-			}
-			return nil, status.Errorf(codes.Internal, "%v", err)
+			return nil, confirmOnlyCommitStatus(err)
 		}
 		return &pb.CommitResponse{}, nil
 	}
