@@ -29,6 +29,7 @@ import (
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
 	"github.com/psaab/xpf/pkg/lldp"
@@ -36,6 +37,7 @@ import (
 	"github.com/psaab/xpf/pkg/natpoolalarm"
 	"github.com/psaab/xpf/pkg/osident"
 	"github.com/psaab/xpf/pkg/policymatch"
+	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/rpm"
 	"github.com/psaab/xpf/pkg/sysservices"
@@ -135,9 +137,16 @@ type CLI struct {
 	// about a node mid-roll. Nil outside the daemon, where the command reports
 	// an idle channel.
 	kernelUpgradeStatusFn func() upgrade.ChannelStatus
-	hostname              string
-	username              string
-	uid                   int
+	// hostInboundAppliedFn returns the #7181/#17323 APPLIED state of the
+	// host-inbound nftables surface (`inet xpf_hostinbound`), wired to
+	// Daemon.HostInboundApplied so `show security zones [detail]` on the
+	// console reports the same applied-vs-desired verdict as REST and gRPC.
+	// Nil outside the daemon (unit tests / offline CLI), where it renders
+	// nothing rather than claiming "not-established".
+	hostInboundAppliedFn func() hostinbound.Applied
+	hostname             string
+	username             string
+	uid                  int
 	// userClass is the RBAC login class (#6701, #16071). Guarded by
 	// userClassMu: the daemon re-resolves it when the active config
 	// changes while the console is running commands, so readers must
@@ -200,6 +209,7 @@ type CLI struct {
 	startTime          time.Time
 
 	vrrpMgr *vrrp.Manager
+	raMgr   *ra.Manager
 
 	// fwdSampler supplies 5s/1m/5m CPU windows to
 	// `show chassis forwarding` (#881).  Nil when no sampler is
@@ -450,6 +460,14 @@ func (c *CLI) SetKernelUpgradeStatusFn(fn func() upgrade.ChannelStatus) {
 	c.kernelUpgradeStatusFn = fn
 }
 
+// SetHostInboundAppliedFn wires the #7181/#17323 applied-state snapshot for
+// `show security zones [detail]` on the console so it renders the same
+// applied-vs-desired verdict as REST and gRPC. Nil leaves the command
+// rendering desired-only (absence claims nothing).
+func (c *CLI) SetHostInboundAppliedFn(fn func() hostinbound.Applied) {
+	c.hostInboundAppliedFn = fn
+}
+
 // SetDDNSOwnedRecordsFn sets a callback for retrieving the DHCP
 // dynamic-DNS records this node currently owns (#1387 inc-2).
 func (c *CLI) SetDDNSOwnedRecordsFn(fn func() []dhcpserver.DDNSOwnedRecordView) {
@@ -530,6 +548,12 @@ func (c *CLI) refreshUserClass() {
 // SetVRRPManager sets the VRRP manager for runtime state queries.
 func (c *CLI) SetVRRPManager(m *vrrp.Manager) {
 	c.vrrpMgr = m
+}
+
+// SetRAManager sets the embedded IPv6 Router Advertisement sender manager for
+// live `show ipv6 router-advertisement` status (#17323).
+func (c *CLI) SetRAManager(m *ra.Manager) {
+	c.raMgr = m
 }
 
 // SetApplyConfigFn wires the daemon's full reconcile callback into the

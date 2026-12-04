@@ -37,6 +37,7 @@ import (
 	"github.com/psaab/xpf/pkg/frr"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
 	"github.com/psaab/xpf/pkg/lldp"
@@ -201,10 +202,10 @@ type Config struct {
 	// reports that the daemon has not recorded an outcome.
 	BootstrapImportFn func() bootstrapshow.Snapshot
 
-	// HostInboundAppliedFn returns the #7181 APPLIED state of the host-inbound
-	// nftables surface. nil in a no-daemon unit-test build; an unset callback
-	// renders desired-only rather than claiming "not enforced".
-	HostInboundAppliedFn func() HostInboundApplied
+	// HostInboundAppliedFn returns the #7181/#17323 APPLIED state of the
+	// host-inbound nftables surface. nil in a no-daemon unit-test build; an
+	// unset callback renders desired-only rather than claiming "not enforced".
+	HostInboundAppliedFn func() hostinbound.Applied
 	// PeerLookupFn overrides how the primary listener's #5278 authorization
 	// gate learns which local account owns a connection. Production leaves it
 	// nil and the gate calls authz.LookupPeer, which reads the kernel's socket
@@ -287,7 +288,7 @@ type Server struct {
 	// `bootstrap-import` ShowText topic (#6496). Wired from
 	// Config.BootstrapImportFn; nil in a no-daemon unit-test build.
 	bootstrapImportFn    func() bootstrapshow.Snapshot
-	hostInboundAppliedFn func() HostInboundApplied
+	hostInboundAppliedFn func() hostinbound.Applied
 	// requestedAddr is the primary gRPC bind requested at construction
 	// (--grpc-addr). Immutable, so it is read without effMu; it is the fallback
 	// address reported while pre-bind and on a bind failure (#6385/#6401).

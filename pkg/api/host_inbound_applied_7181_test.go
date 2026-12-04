@@ -4,8 +4,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/hostinbound"
 )
 
 // #7181: the tri-state must not collapse.
@@ -20,12 +22,12 @@ import (
 func TestHostInboundAppliedIsTriState7181(t *testing.T) {
 	cases := []struct {
 		name string
-		snap HostInboundAppliedSnapshot
+		snap hostinbound.Applied
 		want string
 	}{
 		{
 			name: "never established — a configured default-deny is NOT in force",
-			snap: HostInboundAppliedSnapshot{Known: true},
+			snap: hostinbound.Applied{Known: true},
 			want: HostInboundAppliedNotEstablished,
 		},
 		{
@@ -33,12 +35,12 @@ func TestHostInboundAppliedIsTriState7181(t *testing.T) {
 			// render failed. A renderer keyed on Established alone says
 			// "current" here and is wrong in the direction that matters.
 			name: "established but the latest render FAILED — stale, not current",
-			snap: HostInboundAppliedSnapshot{Known: true, Established: true, LastApplyFailed: true, Generation: 3},
+			snap: hostinbound.Applied{Established: true, LastApplyFailed: true, Generation: 3},
 			want: HostInboundAppliedStale,
 		},
 		{
 			name: "established and current",
-			snap: HostInboundAppliedSnapshot{Known: true, Established: true, Generation: 4},
+			snap: hostinbound.Applied{Known: true, Established: true, Generation: 4},
 			want: HostInboundAppliedCurrent,
 		},
 	}
@@ -60,9 +62,9 @@ func TestHostInboundAppliedIsTriState7181(t *testing.T) {
 // they cannot tell a box that re-rendered a second ago from one that has been
 // standing on the same generation since boot.
 func TestHostInboundAppliedCarriesItsEvidence7181(t *testing.T) {
-	got := hostInboundAppliedInfo(HostInboundAppliedSnapshot{
+	got := hostInboundAppliedInfo(hostinbound.Applied{
 		Known: true, Established: true, LastApplyFailed: true,
-		Generation: 7, LastFailureUnixSec: 1690000000, GapFenceActive: true,
+		Generation: 7, LastFailureAt: time.Unix(1690000000, 0), GapFenceActive: true,
 		BarrierRetained: true, BarrierPendingDetail: "untrust/ge-0-0-1.0 inet6",
 	})
 	if got.Generation != 7 {
@@ -101,9 +103,9 @@ func TestZonesHandlerRendersTheAppliedState7181(t *testing.T) {
 		// The STALE state deliberately: it is the row a renderer keyed on the
 		// sticky bool gets wrong, so if the handler ever renders from
 		// Established alone this fixture catches it here too.
-		hostInboundAppliedFn: func() HostInboundAppliedSnapshot {
-			return HostInboundAppliedSnapshot{
-				Known: true, Established: true, LastApplyFailed: true, Generation: 9,
+		hostInboundAppliedFn: func() hostinbound.Applied {
+			return hostinbound.Applied{
+				Established: true, LastApplyFailed: true, Generation: 3,
 			}
 		},
 	}

@@ -2875,20 +2875,24 @@ type ZoneInfo struct {
 	EgressBytes         uint64   `protobuf:"varint,9,opt,name=egress_bytes,json=egressBytes,proto3" json:"egress_bytes,omitempty"`
 	TcpRst              bool     `protobuf:"varint,10,opt,name=tcp_rst,json=tcpRst,proto3" json:"tcp_rst,omitempty"`
 	Description         string   `protobuf:"bytes,11,opt,name=description,proto3" json:"description,omitempty"`
-	// host_inbound_configured (#3328/#3405) records whether the zone is
-	// host-inbound ENFORCING. Post-#3405 EVERY configured security zone is
-	// enforcing (Junos default-deny parity), so this is the dataplane posture
-	// bit (ZoneSnapshot.HostInboundConfigured) and is TRUE for every zone this
-	// RPC returns. A zone with NO `host-inbound-traffic` stanza default-DENIES
-	// host-bound traffic exactly like an explicit empty stanza (deny-all) —
-	// there is no admit-all posture for a configured zone. The admitted set
-	// lives in host_inbound_system_services / host_inbound_protocols (empty =
-	// deny-all) plus any per-interface override in interface_host_inbound.
-	// Before #3653 this was re-derived from config shape and reported false for
-	// a no-stanza zone — the pre-#3405 "false = admit-all" reading, the OPPOSITE
-	// of runtime. Global ICMP/ND/PMTUD accepts still bypass the per-zone host-inbound
-	// deny; lifelines are fxp0 plus explicitly configured cluster control/fabric
-	// links, not bare em0/fab* spellings.
+	// host_inbound_configured (#3328/#3405, clarified #17323) records the
+	// CONFIGURED / DESIRED host-inbound posture bit (mirroring
+	// ZoneSnapshot.HostInboundConfigured), NOT whether the kernel nftables table
+	// is currently installed and enforcing it. Post-#3405 EVERY configured
+	// security zone has a desired default-deny posture (Junos default-deny
+	// parity), so this bit is TRUE for every zone this RPC returns — a zone with
+	// NO `host-inbound-traffic` stanza desires default-deny exactly like an
+	// explicit empty stanza (deny-all). To know whether the kernel surface is
+	// actually enforcing that desired posture (current vs stale vs
+	// not-established), read `host_inbound_applied` below (#7181/#17323). The
+	// admitted set lives in host_inbound_system_services /
+	// host_inbound_protocols (empty = deny-all) plus any per-interface override
+	// in interface_host_inbound. Before #3653 this was re-derived from config
+	// shape and reported false for a no-stanza zone — the pre-#3405 "false =
+	// admit-all" reading, the OPPOSITE of the intended posture. Global
+	// ICMP/ND/PMTUD accepts still bypass the per-zone host-inbound deny;
+	// lifelines are fxp0 plus explicitly configured cluster control/fabric links,
+	// not bare em0/fab* spellings.
 	HostInboundConfigured bool `protobuf:"varint,12,opt,name=host_inbound_configured,json=hostInboundConfigured,proto3" json:"host_inbound_configured,omitempty"`
 	// host_inbound_system_services / host_inbound_protocols (#3328) carry the
 	// ZONE-LEVEL admission set, kept distinct so automation can tell a
@@ -2948,8 +2952,15 @@ type ZoneInfo struct {
 	// profile value); clients MUST fall back to the bare screen_profile
 	// rendering and MUST never render UNKNOWN as enforcing.
 	ScreenDisposition ZoneScreenDisposition `protobuf:"varint,21,opt,name=screen_disposition,json=screenDisposition,proto3,enum=xpf.v1.ZoneScreenDisposition" json:"screen_disposition,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// host_inbound_applied (#7181, #17323) reports the APPLIED state of the
+	// host-inbound nftables surface (`inet xpf_hostinbound`), separating desired
+	// default-deny config from whether a kernel table is actually enforcing it.
+	// Absent (nil) when the server predates #17323 or the applied-state callback
+	// is unwired — clients MUST render nothing rather than claiming
+	// "not-established".
+	HostInboundApplied *HostInboundApplied `protobuf:"bytes,22,opt,name=host_inbound_applied,json=hostInboundApplied,proto3" json:"host_inbound_applied,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ZoneInfo) Reset() {
@@ -3129,6 +3140,100 @@ func (x *ZoneInfo) GetScreenDisposition() ZoneScreenDisposition {
 	return ZoneScreenDisposition_ZONE_SCREEN_DISPOSITION_UNKNOWN
 }
 
+func (x *ZoneInfo) GetHostInboundApplied() *HostInboundApplied {
+	if x != nil {
+		return x.HostInboundApplied
+	}
+	return nil
+}
+
+// HostInboundApplied (#7181, #17323) carries the APPLIED state of the
+// host-inbound nftables surface (`inet xpf_hostinbound`).
+type HostInboundApplied struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Ordered tri-state verdict: "not-established", "current", or "stale".
+	State                string `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
+	Generation           uint64 `protobuf:"varint,2,opt,name=generation,proto3" json:"generation,omitempty"`
+	LastFailureUnixSec   int64  `protobuf:"varint,3,opt,name=last_failure_unix_sec,json=lastFailureUnixSec,proto3" json:"last_failure_unix_sec,omitempty"`
+	GapFenceActive       bool   `protobuf:"varint,4,opt,name=gap_fence_active,json=gapFenceActive,proto3" json:"gap_fence_active,omitempty"`
+	BarrierRetained      bool   `protobuf:"varint,5,opt,name=barrier_retained,json=barrierRetained,proto3" json:"barrier_retained,omitempty"`
+	BarrierPendingDetail string `protobuf:"bytes,6,opt,name=barrier_pending_detail,json=barrierPendingDetail,proto3" json:"barrier_pending_detail,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *HostInboundApplied) Reset() {
+	*x = HostInboundApplied{}
+	mi := &file_xpf_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostInboundApplied) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostInboundApplied) ProtoMessage() {}
+
+func (x *HostInboundApplied) ProtoReflect() protoreflect.Message {
+	mi := &file_xpf_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostInboundApplied.ProtoReflect.Descriptor instead.
+func (*HostInboundApplied) Descriptor() ([]byte, []int) {
+	return file_xpf_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *HostInboundApplied) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *HostInboundApplied) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+func (x *HostInboundApplied) GetLastFailureUnixSec() int64 {
+	if x != nil {
+		return x.LastFailureUnixSec
+	}
+	return 0
+}
+
+func (x *HostInboundApplied) GetGapFenceActive() bool {
+	if x != nil {
+		return x.GapFenceActive
+	}
+	return false
+}
+
+func (x *HostInboundApplied) GetBarrierRetained() bool {
+	if x != nil {
+		return x.BarrierRetained
+	}
+	return false
+}
+
+func (x *HostInboundApplied) GetBarrierPendingDetail() string {
+	if x != nil {
+		return x.BarrierPendingDetail
+	}
+	return ""
+}
+
 // InterfaceHostInbound (#3328, #3362) is a per-interface host-inbound-traffic
 // override: a zone may expose a service (e.g. ssh) on one interface while
 // denying it on the others. `configured` is always true for an emitted entry
@@ -3146,7 +3251,7 @@ type InterfaceHostInbound struct {
 
 func (x *InterfaceHostInbound) Reset() {
 	*x = InterfaceHostInbound{}
-	mi := &file_xpf_proto_msgTypes[42]
+	mi := &file_xpf_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3158,7 +3263,7 @@ func (x *InterfaceHostInbound) String() string {
 func (*InterfaceHostInbound) ProtoMessage() {}
 
 func (x *InterfaceHostInbound) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[42]
+	mi := &file_xpf_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3171,7 +3276,7 @@ func (x *InterfaceHostInbound) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InterfaceHostInbound.ProtoReflect.Descriptor instead.
 func (*InterfaceHostInbound) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{42}
+	return file_xpf_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *InterfaceHostInbound) GetInterface() string {
@@ -3210,7 +3315,7 @@ type GetPoliciesRequest struct {
 
 func (x *GetPoliciesRequest) Reset() {
 	*x = GetPoliciesRequest{}
-	mi := &file_xpf_proto_msgTypes[43]
+	mi := &file_xpf_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3222,7 +3327,7 @@ func (x *GetPoliciesRequest) String() string {
 func (*GetPoliciesRequest) ProtoMessage() {}
 
 func (x *GetPoliciesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[43]
+	mi := &file_xpf_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3235,7 +3340,7 @@ func (x *GetPoliciesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPoliciesRequest.ProtoReflect.Descriptor instead.
 func (*GetPoliciesRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{43}
+	return file_xpf_proto_rawDescGZIP(), []int{44}
 }
 
 type GetPoliciesResponse struct {
@@ -3272,7 +3377,7 @@ type GetPoliciesResponse struct {
 
 func (x *GetPoliciesResponse) Reset() {
 	*x = GetPoliciesResponse{}
-	mi := &file_xpf_proto_msgTypes[44]
+	mi := &file_xpf_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3284,7 +3389,7 @@ func (x *GetPoliciesResponse) String() string {
 func (*GetPoliciesResponse) ProtoMessage() {}
 
 func (x *GetPoliciesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[44]
+	mi := &file_xpf_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3297,7 +3402,7 @@ func (x *GetPoliciesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPoliciesResponse.ProtoReflect.Descriptor instead.
 func (*GetPoliciesResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{44}
+	return file_xpf_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *GetPoliciesResponse) GetPolicies() []*PolicyInfo {
@@ -3325,7 +3430,7 @@ type PolicyInfo struct {
 
 func (x *PolicyInfo) Reset() {
 	*x = PolicyInfo{}
-	mi := &file_xpf_proto_msgTypes[45]
+	mi := &file_xpf_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3337,7 +3442,7 @@ func (x *PolicyInfo) String() string {
 func (*PolicyInfo) ProtoMessage() {}
 
 func (x *PolicyInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[45]
+	mi := &file_xpf_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3350,7 +3455,7 @@ func (x *PolicyInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyInfo.ProtoReflect.Descriptor instead.
 func (*PolicyInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{45}
+	return file_xpf_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *PolicyInfo) GetFromZone() string {
@@ -3483,7 +3588,7 @@ type PolicyRule struct {
 
 func (x *PolicyRule) Reset() {
 	*x = PolicyRule{}
-	mi := &file_xpf_proto_msgTypes[46]
+	mi := &file_xpf_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3495,7 +3600,7 @@ func (x *PolicyRule) String() string {
 func (*PolicyRule) ProtoMessage() {}
 
 func (x *PolicyRule) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[46]
+	mi := &file_xpf_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3508,7 +3613,7 @@ func (x *PolicyRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyRule.ProtoReflect.Descriptor instead.
 func (*PolicyRule) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{46}
+	return file_xpf_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *PolicyRule) GetName() string {
@@ -3706,7 +3811,7 @@ type GetSessionsRequest struct {
 
 func (x *GetSessionsRequest) Reset() {
 	*x = GetSessionsRequest{}
-	mi := &file_xpf_proto_msgTypes[47]
+	mi := &file_xpf_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3718,7 +3823,7 @@ func (x *GetSessionsRequest) String() string {
 func (*GetSessionsRequest) ProtoMessage() {}
 
 func (x *GetSessionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[47]
+	mi := &file_xpf_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3731,7 +3836,7 @@ func (x *GetSessionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionsRequest.ProtoReflect.Descriptor instead.
 func (*GetSessionsRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{47}
+	return file_xpf_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *GetSessionsRequest) GetLimit() int32 {
@@ -3874,7 +3979,7 @@ type GetSessionsResponse struct {
 
 func (x *GetSessionsResponse) Reset() {
 	*x = GetSessionsResponse{}
-	mi := &file_xpf_proto_msgTypes[48]
+	mi := &file_xpf_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3886,7 +3991,7 @@ func (x *GetSessionsResponse) String() string {
 func (*GetSessionsResponse) ProtoMessage() {}
 
 func (x *GetSessionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[48]
+	mi := &file_xpf_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3899,7 +4004,7 @@ func (x *GetSessionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionsResponse.ProtoReflect.Descriptor instead.
 func (*GetSessionsResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{48}
+	return file_xpf_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *GetSessionsResponse) GetTotal() int32 {
@@ -4013,7 +4118,7 @@ type SessionEntry struct {
 
 func (x *SessionEntry) Reset() {
 	*x = SessionEntry{}
-	mi := &file_xpf_proto_msgTypes[49]
+	mi := &file_xpf_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4025,7 +4130,7 @@ func (x *SessionEntry) String() string {
 func (*SessionEntry) ProtoMessage() {}
 
 func (x *SessionEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[49]
+	mi := &file_xpf_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4038,7 +4143,7 @@ func (x *SessionEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionEntry.ProtoReflect.Descriptor instead.
 func (*SessionEntry) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{49}
+	return file_xpf_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *SessionEntry) GetSrcAddr() string {
@@ -4281,7 +4386,7 @@ type GetSessionSummaryRequest struct {
 
 func (x *GetSessionSummaryRequest) Reset() {
 	*x = GetSessionSummaryRequest{}
-	mi := &file_xpf_proto_msgTypes[50]
+	mi := &file_xpf_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4293,7 +4398,7 @@ func (x *GetSessionSummaryRequest) String() string {
 func (*GetSessionSummaryRequest) ProtoMessage() {}
 
 func (x *GetSessionSummaryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[50]
+	mi := &file_xpf_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4306,7 +4411,7 @@ func (x *GetSessionSummaryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionSummaryRequest.ProtoReflect.Descriptor instead.
 func (*GetSessionSummaryRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{50}
+	return file_xpf_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *GetSessionSummaryRequest) GetIncludePeer() bool {
@@ -4419,7 +4524,7 @@ type GetSessionSummaryResponse struct {
 
 func (x *GetSessionSummaryResponse) Reset() {
 	*x = GetSessionSummaryResponse{}
-	mi := &file_xpf_proto_msgTypes[51]
+	mi := &file_xpf_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4431,7 +4536,7 @@ func (x *GetSessionSummaryResponse) String() string {
 func (*GetSessionSummaryResponse) ProtoMessage() {}
 
 func (x *GetSessionSummaryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[51]
+	mi := &file_xpf_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4444,7 +4549,7 @@ func (x *GetSessionSummaryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionSummaryResponse.ProtoReflect.Descriptor instead.
 func (*GetSessionSummaryResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{51}
+	return file_xpf_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *GetSessionSummaryResponse) GetTotalEntries() int32 {
@@ -4539,7 +4644,7 @@ type GetNATSourceRequest struct {
 
 func (x *GetNATSourceRequest) Reset() {
 	*x = GetNATSourceRequest{}
-	mi := &file_xpf_proto_msgTypes[52]
+	mi := &file_xpf_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4551,7 +4656,7 @@ func (x *GetNATSourceRequest) String() string {
 func (*GetNATSourceRequest) ProtoMessage() {}
 
 func (x *GetNATSourceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[52]
+	mi := &file_xpf_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4564,7 +4669,7 @@ func (x *GetNATSourceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATSourceRequest.ProtoReflect.Descriptor instead.
 func (*GetNATSourceRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{52}
+	return file_xpf_proto_rawDescGZIP(), []int{53}
 }
 
 type GetNATSourceResponse struct {
@@ -4576,7 +4681,7 @@ type GetNATSourceResponse struct {
 
 func (x *GetNATSourceResponse) Reset() {
 	*x = GetNATSourceResponse{}
-	mi := &file_xpf_proto_msgTypes[53]
+	mi := &file_xpf_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4588,7 +4693,7 @@ func (x *GetNATSourceResponse) String() string {
 func (*GetNATSourceResponse) ProtoMessage() {}
 
 func (x *GetNATSourceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[53]
+	mi := &file_xpf_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4601,7 +4706,7 @@ func (x *GetNATSourceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATSourceResponse.ProtoReflect.Descriptor instead.
 func (*GetNATSourceResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{53}
+	return file_xpf_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *GetNATSourceResponse) GetRules() []*NATSourceInfo {
@@ -4648,7 +4753,7 @@ type NATSourceInfo struct {
 
 func (x *NATSourceInfo) Reset() {
 	*x = NATSourceInfo{}
-	mi := &file_xpf_proto_msgTypes[54]
+	mi := &file_xpf_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4660,7 +4765,7 @@ func (x *NATSourceInfo) String() string {
 func (*NATSourceInfo) ProtoMessage() {}
 
 func (x *NATSourceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[54]
+	mi := &file_xpf_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4673,7 +4778,7 @@ func (x *NATSourceInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NATSourceInfo.ProtoReflect.Descriptor instead.
 func (*NATSourceInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{54}
+	return file_xpf_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *NATSourceInfo) GetFromZone() string {
@@ -4761,7 +4866,7 @@ type GetNATDestinationRequest struct {
 
 func (x *GetNATDestinationRequest) Reset() {
 	*x = GetNATDestinationRequest{}
-	mi := &file_xpf_proto_msgTypes[55]
+	mi := &file_xpf_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4773,7 +4878,7 @@ func (x *GetNATDestinationRequest) String() string {
 func (*GetNATDestinationRequest) ProtoMessage() {}
 
 func (x *GetNATDestinationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[55]
+	mi := &file_xpf_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4786,7 +4891,7 @@ func (x *GetNATDestinationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATDestinationRequest.ProtoReflect.Descriptor instead.
 func (*GetNATDestinationRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{55}
+	return file_xpf_proto_rawDescGZIP(), []int{56}
 }
 
 type GetNATDestinationResponse struct {
@@ -4805,7 +4910,7 @@ type GetNATDestinationResponse struct {
 
 func (x *GetNATDestinationResponse) Reset() {
 	*x = GetNATDestinationResponse{}
-	mi := &file_xpf_proto_msgTypes[56]
+	mi := &file_xpf_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4817,7 +4922,7 @@ func (x *GetNATDestinationResponse) String() string {
 func (*GetNATDestinationResponse) ProtoMessage() {}
 
 func (x *GetNATDestinationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[56]
+	mi := &file_xpf_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4830,7 +4935,7 @@ func (x *GetNATDestinationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATDestinationResponse.ProtoReflect.Descriptor instead.
 func (*GetNATDestinationResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{56}
+	return file_xpf_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *GetNATDestinationResponse) GetRules() []*NATDestInfo {
@@ -4872,7 +4977,7 @@ type NATDestPoolInfo struct {
 
 func (x *NATDestPoolInfo) Reset() {
 	*x = NATDestPoolInfo{}
-	mi := &file_xpf_proto_msgTypes[57]
+	mi := &file_xpf_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4884,7 +4989,7 @@ func (x *NATDestPoolInfo) String() string {
 func (*NATDestPoolInfo) ProtoMessage() {}
 
 func (x *NATDestPoolInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[57]
+	mi := &file_xpf_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4897,7 +5002,7 @@ func (x *NATDestPoolInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NATDestPoolInfo.ProtoReflect.Descriptor instead.
 func (*NATDestPoolInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{57}
+	return file_xpf_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *NATDestPoolInfo) GetName() string {
@@ -4964,7 +5069,7 @@ type NATDestInfo struct {
 
 func (x *NATDestInfo) Reset() {
 	*x = NATDestInfo{}
-	mi := &file_xpf_proto_msgTypes[58]
+	mi := &file_xpf_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4976,7 +5081,7 @@ func (x *NATDestInfo) String() string {
 func (*NATDestInfo) ProtoMessage() {}
 
 func (x *NATDestInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[58]
+	mi := &file_xpf_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4989,7 +5094,7 @@ func (x *NATDestInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NATDestInfo.ProtoReflect.Descriptor instead.
 func (*NATDestInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{58}
+	return file_xpf_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *NATDestInfo) GetName() string {
@@ -5084,7 +5189,7 @@ type GetScreenRequest struct {
 
 func (x *GetScreenRequest) Reset() {
 	*x = GetScreenRequest{}
-	mi := &file_xpf_proto_msgTypes[59]
+	mi := &file_xpf_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5096,7 +5201,7 @@ func (x *GetScreenRequest) String() string {
 func (*GetScreenRequest) ProtoMessage() {}
 
 func (x *GetScreenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[59]
+	mi := &file_xpf_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5109,7 +5214,7 @@ func (x *GetScreenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetScreenRequest.ProtoReflect.Descriptor instead.
 func (*GetScreenRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{59}
+	return file_xpf_proto_rawDescGZIP(), []int{60}
 }
 
 type GetScreenResponse struct {
@@ -5121,7 +5226,7 @@ type GetScreenResponse struct {
 
 func (x *GetScreenResponse) Reset() {
 	*x = GetScreenResponse{}
-	mi := &file_xpf_proto_msgTypes[60]
+	mi := &file_xpf_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5133,7 +5238,7 @@ func (x *GetScreenResponse) String() string {
 func (*GetScreenResponse) ProtoMessage() {}
 
 func (x *GetScreenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[60]
+	mi := &file_xpf_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5146,7 +5251,7 @@ func (x *GetScreenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetScreenResponse.ProtoReflect.Descriptor instead.
 func (*GetScreenResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{60}
+	return file_xpf_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *GetScreenResponse) GetScreens() []*ScreenInfo {
@@ -5176,7 +5281,7 @@ type ScreenInfo struct {
 
 func (x *ScreenInfo) Reset() {
 	*x = ScreenInfo{}
-	mi := &file_xpf_proto_msgTypes[61]
+	mi := &file_xpf_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5188,7 +5293,7 @@ func (x *ScreenInfo) String() string {
 func (*ScreenInfo) ProtoMessage() {}
 
 func (x *ScreenInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[61]
+	mi := &file_xpf_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5201,7 +5306,7 @@ func (x *ScreenInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScreenInfo.ProtoReflect.Descriptor instead.
 func (*ScreenInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{61}
+	return file_xpf_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *ScreenInfo) GetName() string {
@@ -5251,7 +5356,7 @@ type GetEventsRequest struct {
 
 func (x *GetEventsRequest) Reset() {
 	*x = GetEventsRequest{}
-	mi := &file_xpf_proto_msgTypes[62]
+	mi := &file_xpf_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5263,7 +5368,7 @@ func (x *GetEventsRequest) String() string {
 func (*GetEventsRequest) ProtoMessage() {}
 
 func (x *GetEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[62]
+	mi := &file_xpf_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5276,7 +5381,7 @@ func (x *GetEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventsRequest.ProtoReflect.Descriptor instead.
 func (*GetEventsRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{62}
+	return file_xpf_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *GetEventsRequest) GetLimit() int32 {
@@ -5323,7 +5428,7 @@ type GetEventsResponse struct {
 
 func (x *GetEventsResponse) Reset() {
 	*x = GetEventsResponse{}
-	mi := &file_xpf_proto_msgTypes[63]
+	mi := &file_xpf_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5335,7 +5440,7 @@ func (x *GetEventsResponse) String() string {
 func (*GetEventsResponse) ProtoMessage() {}
 
 func (x *GetEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[63]
+	mi := &file_xpf_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5348,7 +5453,7 @@ func (x *GetEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventsResponse.ProtoReflect.Descriptor instead.
 func (*GetEventsResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{63}
+	return file_xpf_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *GetEventsResponse) GetEvents() []*EventEntry {
@@ -5415,7 +5520,7 @@ type EventEntry struct {
 
 func (x *EventEntry) Reset() {
 	*x = EventEntry{}
-	mi := &file_xpf_proto_msgTypes[64]
+	mi := &file_xpf_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5427,7 +5532,7 @@ func (x *EventEntry) String() string {
 func (*EventEntry) ProtoMessage() {}
 
 func (x *EventEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[64]
+	mi := &file_xpf_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5440,7 +5545,7 @@ func (x *EventEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventEntry.ProtoReflect.Descriptor instead.
 func (*EventEntry) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{64}
+	return file_xpf_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *EventEntry) GetTime() string {
@@ -5668,7 +5773,7 @@ type GetInterfacesRequest struct {
 
 func (x *GetInterfacesRequest) Reset() {
 	*x = GetInterfacesRequest{}
-	mi := &file_xpf_proto_msgTypes[65]
+	mi := &file_xpf_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5680,7 +5785,7 @@ func (x *GetInterfacesRequest) String() string {
 func (*GetInterfacesRequest) ProtoMessage() {}
 
 func (x *GetInterfacesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[65]
+	mi := &file_xpf_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5693,7 +5798,7 @@ func (x *GetInterfacesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetInterfacesRequest.ProtoReflect.Descriptor instead.
 func (*GetInterfacesRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{65}
+	return file_xpf_proto_rawDescGZIP(), []int{66}
 }
 
 type GetInterfacesResponse struct {
@@ -5705,7 +5810,7 @@ type GetInterfacesResponse struct {
 
 func (x *GetInterfacesResponse) Reset() {
 	*x = GetInterfacesResponse{}
-	mi := &file_xpf_proto_msgTypes[66]
+	mi := &file_xpf_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5717,7 +5822,7 @@ func (x *GetInterfacesResponse) String() string {
 func (*GetInterfacesResponse) ProtoMessage() {}
 
 func (x *GetInterfacesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[66]
+	mi := &file_xpf_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5730,7 +5835,7 @@ func (x *GetInterfacesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetInterfacesResponse.ProtoReflect.Descriptor instead.
 func (*GetInterfacesResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{66}
+	return file_xpf_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *GetInterfacesResponse) GetInterfaces() []*InterfaceInfo {
@@ -5763,7 +5868,7 @@ type InterfaceInfo struct {
 
 func (x *InterfaceInfo) Reset() {
 	*x = InterfaceInfo{}
-	mi := &file_xpf_proto_msgTypes[67]
+	mi := &file_xpf_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5775,7 +5880,7 @@ func (x *InterfaceInfo) String() string {
 func (*InterfaceInfo) ProtoMessage() {}
 
 func (x *InterfaceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[67]
+	mi := &file_xpf_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5788,7 +5893,7 @@ func (x *InterfaceInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InterfaceInfo.ProtoReflect.Descriptor instead.
 func (*InterfaceInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{67}
+	return file_xpf_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *InterfaceInfo) GetName() string {
@@ -5857,7 +5962,7 @@ type ShowInterfacesDetailRequest struct {
 
 func (x *ShowInterfacesDetailRequest) Reset() {
 	*x = ShowInterfacesDetailRequest{}
-	mi := &file_xpf_proto_msgTypes[68]
+	mi := &file_xpf_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5869,7 +5974,7 @@ func (x *ShowInterfacesDetailRequest) String() string {
 func (*ShowInterfacesDetailRequest) ProtoMessage() {}
 
 func (x *ShowInterfacesDetailRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[68]
+	mi := &file_xpf_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5882,7 +5987,7 @@ func (x *ShowInterfacesDetailRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShowInterfacesDetailRequest.ProtoReflect.Descriptor instead.
 func (*ShowInterfacesDetailRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{68}
+	return file_xpf_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *ShowInterfacesDetailRequest) GetFilter() string {
@@ -5908,7 +6013,7 @@ type ShowInterfacesDetailResponse struct {
 
 func (x *ShowInterfacesDetailResponse) Reset() {
 	*x = ShowInterfacesDetailResponse{}
-	mi := &file_xpf_proto_msgTypes[69]
+	mi := &file_xpf_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5920,7 +6025,7 @@ func (x *ShowInterfacesDetailResponse) String() string {
 func (*ShowInterfacesDetailResponse) ProtoMessage() {}
 
 func (x *ShowInterfacesDetailResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[69]
+	mi := &file_xpf_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5933,7 +6038,7 @@ func (x *ShowInterfacesDetailResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShowInterfacesDetailResponse.ProtoReflect.Descriptor instead.
 func (*ShowInterfacesDetailResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{69}
+	return file_xpf_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *ShowInterfacesDetailResponse) GetOutput() string {
@@ -5951,7 +6056,7 @@ type GetDHCPLeasesRequest struct {
 
 func (x *GetDHCPLeasesRequest) Reset() {
 	*x = GetDHCPLeasesRequest{}
-	mi := &file_xpf_proto_msgTypes[70]
+	mi := &file_xpf_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5963,7 +6068,7 @@ func (x *GetDHCPLeasesRequest) String() string {
 func (*GetDHCPLeasesRequest) ProtoMessage() {}
 
 func (x *GetDHCPLeasesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[70]
+	mi := &file_xpf_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5976,7 +6081,7 @@ func (x *GetDHCPLeasesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDHCPLeasesRequest.ProtoReflect.Descriptor instead.
 func (*GetDHCPLeasesRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{70}
+	return file_xpf_proto_rawDescGZIP(), []int{71}
 }
 
 type GetDHCPLeasesResponse struct {
@@ -5988,7 +6093,7 @@ type GetDHCPLeasesResponse struct {
 
 func (x *GetDHCPLeasesResponse) Reset() {
 	*x = GetDHCPLeasesResponse{}
-	mi := &file_xpf_proto_msgTypes[71]
+	mi := &file_xpf_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6000,7 +6105,7 @@ func (x *GetDHCPLeasesResponse) String() string {
 func (*GetDHCPLeasesResponse) ProtoMessage() {}
 
 func (x *GetDHCPLeasesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[71]
+	mi := &file_xpf_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6013,7 +6118,7 @@ func (x *GetDHCPLeasesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDHCPLeasesResponse.ProtoReflect.Descriptor instead.
 func (*GetDHCPLeasesResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{71}
+	return file_xpf_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *GetDHCPLeasesResponse) GetLeases() []*DHCPLeaseInfo {
@@ -6039,7 +6144,7 @@ type DHCPLeaseInfo struct {
 
 func (x *DHCPLeaseInfo) Reset() {
 	*x = DHCPLeaseInfo{}
-	mi := &file_xpf_proto_msgTypes[72]
+	mi := &file_xpf_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6051,7 +6156,7 @@ func (x *DHCPLeaseInfo) String() string {
 func (*DHCPLeaseInfo) ProtoMessage() {}
 
 func (x *DHCPLeaseInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[72]
+	mi := &file_xpf_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6064,7 +6169,7 @@ func (x *DHCPLeaseInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DHCPLeaseInfo.ProtoReflect.Descriptor instead.
 func (*DHCPLeaseInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{72}
+	return file_xpf_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *DHCPLeaseInfo) GetInterface() string {
@@ -6136,7 +6241,7 @@ type DHCPDelegatedPrefix struct {
 
 func (x *DHCPDelegatedPrefix) Reset() {
 	*x = DHCPDelegatedPrefix{}
-	mi := &file_xpf_proto_msgTypes[73]
+	mi := &file_xpf_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6148,7 +6253,7 @@ func (x *DHCPDelegatedPrefix) String() string {
 func (*DHCPDelegatedPrefix) ProtoMessage() {}
 
 func (x *DHCPDelegatedPrefix) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[73]
+	mi := &file_xpf_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6161,7 +6266,7 @@ func (x *DHCPDelegatedPrefix) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DHCPDelegatedPrefix.ProtoReflect.Descriptor instead.
 func (*DHCPDelegatedPrefix) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{73}
+	return file_xpf_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *DHCPDelegatedPrefix) GetInterface() string {
@@ -6207,7 +6312,7 @@ type GetDHCPClientIdentifiersRequest struct {
 
 func (x *GetDHCPClientIdentifiersRequest) Reset() {
 	*x = GetDHCPClientIdentifiersRequest{}
-	mi := &file_xpf_proto_msgTypes[74]
+	mi := &file_xpf_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6219,7 +6324,7 @@ func (x *GetDHCPClientIdentifiersRequest) String() string {
 func (*GetDHCPClientIdentifiersRequest) ProtoMessage() {}
 
 func (x *GetDHCPClientIdentifiersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[74]
+	mi := &file_xpf_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6232,7 +6337,7 @@ func (x *GetDHCPClientIdentifiersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDHCPClientIdentifiersRequest.ProtoReflect.Descriptor instead.
 func (*GetDHCPClientIdentifiersRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{74}
+	return file_xpf_proto_rawDescGZIP(), []int{75}
 }
 
 type GetDHCPClientIdentifiersResponse struct {
@@ -6244,7 +6349,7 @@ type GetDHCPClientIdentifiersResponse struct {
 
 func (x *GetDHCPClientIdentifiersResponse) Reset() {
 	*x = GetDHCPClientIdentifiersResponse{}
-	mi := &file_xpf_proto_msgTypes[75]
+	mi := &file_xpf_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6256,7 +6361,7 @@ func (x *GetDHCPClientIdentifiersResponse) String() string {
 func (*GetDHCPClientIdentifiersResponse) ProtoMessage() {}
 
 func (x *GetDHCPClientIdentifiersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[75]
+	mi := &file_xpf_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6269,7 +6374,7 @@ func (x *GetDHCPClientIdentifiersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDHCPClientIdentifiersResponse.ProtoReflect.Descriptor instead.
 func (*GetDHCPClientIdentifiersResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{75}
+	return file_xpf_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *GetDHCPClientIdentifiersResponse) GetIdentifiers() []*DHCPClientIdentifierInfo {
@@ -6291,7 +6396,7 @@ type DHCPClientIdentifierInfo struct {
 
 func (x *DHCPClientIdentifierInfo) Reset() {
 	*x = DHCPClientIdentifierInfo{}
-	mi := &file_xpf_proto_msgTypes[76]
+	mi := &file_xpf_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6303,7 +6408,7 @@ func (x *DHCPClientIdentifierInfo) String() string {
 func (*DHCPClientIdentifierInfo) ProtoMessage() {}
 
 func (x *DHCPClientIdentifierInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[76]
+	mi := &file_xpf_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6316,7 +6421,7 @@ func (x *DHCPClientIdentifierInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DHCPClientIdentifierInfo.ProtoReflect.Descriptor instead.
 func (*DHCPClientIdentifierInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{76}
+	return file_xpf_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *DHCPClientIdentifierInfo) GetInterface() string {
@@ -6356,7 +6461,7 @@ type ClearDHCPClientIdentifierRequest struct {
 
 func (x *ClearDHCPClientIdentifierRequest) Reset() {
 	*x = ClearDHCPClientIdentifierRequest{}
-	mi := &file_xpf_proto_msgTypes[77]
+	mi := &file_xpf_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6368,7 +6473,7 @@ func (x *ClearDHCPClientIdentifierRequest) String() string {
 func (*ClearDHCPClientIdentifierRequest) ProtoMessage() {}
 
 func (x *ClearDHCPClientIdentifierRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[77]
+	mi := &file_xpf_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6381,7 +6486,7 @@ func (x *ClearDHCPClientIdentifierRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClearDHCPClientIdentifierRequest.ProtoReflect.Descriptor instead.
 func (*ClearDHCPClientIdentifierRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{77}
+	return file_xpf_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *ClearDHCPClientIdentifierRequest) GetInterface() string {
@@ -6400,7 +6505,7 @@ type ClearDHCPClientIdentifierResponse struct {
 
 func (x *ClearDHCPClientIdentifierResponse) Reset() {
 	*x = ClearDHCPClientIdentifierResponse{}
-	mi := &file_xpf_proto_msgTypes[78]
+	mi := &file_xpf_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6412,7 +6517,7 @@ func (x *ClearDHCPClientIdentifierResponse) String() string {
 func (*ClearDHCPClientIdentifierResponse) ProtoMessage() {}
 
 func (x *ClearDHCPClientIdentifierResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[78]
+	mi := &file_xpf_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6425,7 +6530,7 @@ func (x *ClearDHCPClientIdentifierResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use ClearDHCPClientIdentifierResponse.ProtoReflect.Descriptor instead.
 func (*ClearDHCPClientIdentifierResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{78}
+	return file_xpf_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *ClearDHCPClientIdentifierResponse) GetMessage() string {
@@ -6443,7 +6548,7 @@ type GetRoutesRequest struct {
 
 func (x *GetRoutesRequest) Reset() {
 	*x = GetRoutesRequest{}
-	mi := &file_xpf_proto_msgTypes[79]
+	mi := &file_xpf_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6455,7 +6560,7 @@ func (x *GetRoutesRequest) String() string {
 func (*GetRoutesRequest) ProtoMessage() {}
 
 func (x *GetRoutesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[79]
+	mi := &file_xpf_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6468,7 +6573,7 @@ func (x *GetRoutesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRoutesRequest.ProtoReflect.Descriptor instead.
 func (*GetRoutesRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{79}
+	return file_xpf_proto_rawDescGZIP(), []int{80}
 }
 
 type GetRoutesResponse struct {
@@ -6481,7 +6586,7 @@ type GetRoutesResponse struct {
 
 func (x *GetRoutesResponse) Reset() {
 	*x = GetRoutesResponse{}
-	mi := &file_xpf_proto_msgTypes[80]
+	mi := &file_xpf_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6493,7 +6598,7 @@ func (x *GetRoutesResponse) String() string {
 func (*GetRoutesResponse) ProtoMessage() {}
 
 func (x *GetRoutesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[80]
+	mi := &file_xpf_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6506,7 +6611,7 @@ func (x *GetRoutesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRoutesResponse.ProtoReflect.Descriptor instead.
 func (*GetRoutesResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{80}
+	return file_xpf_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *GetRoutesResponse) GetRoutes() []*RouteInfo {
@@ -6536,7 +6641,7 @@ type RouteInfo struct {
 
 func (x *RouteInfo) Reset() {
 	*x = RouteInfo{}
-	mi := &file_xpf_proto_msgTypes[81]
+	mi := &file_xpf_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6548,7 +6653,7 @@ func (x *RouteInfo) String() string {
 func (*RouteInfo) ProtoMessage() {}
 
 func (x *RouteInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[81]
+	mi := &file_xpf_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6561,7 +6666,7 @@ func (x *RouteInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteInfo.ProtoReflect.Descriptor instead.
 func (*RouteInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{81}
+	return file_xpf_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *RouteInfo) GetDestination() string {
@@ -6608,7 +6713,7 @@ type GetOSPFStatusRequest struct {
 
 func (x *GetOSPFStatusRequest) Reset() {
 	*x = GetOSPFStatusRequest{}
-	mi := &file_xpf_proto_msgTypes[82]
+	mi := &file_xpf_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6620,7 +6725,7 @@ func (x *GetOSPFStatusRequest) String() string {
 func (*GetOSPFStatusRequest) ProtoMessage() {}
 
 func (x *GetOSPFStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[82]
+	mi := &file_xpf_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6633,7 +6738,7 @@ func (x *GetOSPFStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOSPFStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetOSPFStatusRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{82}
+	return file_xpf_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *GetOSPFStatusRequest) GetType() string {
@@ -6652,7 +6757,7 @@ type GetOSPFStatusResponse struct {
 
 func (x *GetOSPFStatusResponse) Reset() {
 	*x = GetOSPFStatusResponse{}
-	mi := &file_xpf_proto_msgTypes[83]
+	mi := &file_xpf_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6664,7 +6769,7 @@ func (x *GetOSPFStatusResponse) String() string {
 func (*GetOSPFStatusResponse) ProtoMessage() {}
 
 func (x *GetOSPFStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[83]
+	mi := &file_xpf_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6677,7 +6782,7 @@ func (x *GetOSPFStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOSPFStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetOSPFStatusResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{83}
+	return file_xpf_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *GetOSPFStatusResponse) GetOutput() string {
@@ -6696,7 +6801,7 @@ type GetBGPStatusRequest struct {
 
 func (x *GetBGPStatusRequest) Reset() {
 	*x = GetBGPStatusRequest{}
-	mi := &file_xpf_proto_msgTypes[84]
+	mi := &file_xpf_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6708,7 +6813,7 @@ func (x *GetBGPStatusRequest) String() string {
 func (*GetBGPStatusRequest) ProtoMessage() {}
 
 func (x *GetBGPStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[84]
+	mi := &file_xpf_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6721,7 +6826,7 @@ func (x *GetBGPStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBGPStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetBGPStatusRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{84}
+	return file_xpf_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *GetBGPStatusRequest) GetType() string {
@@ -6740,7 +6845,7 @@ type GetBGPStatusResponse struct {
 
 func (x *GetBGPStatusResponse) Reset() {
 	*x = GetBGPStatusResponse{}
-	mi := &file_xpf_proto_msgTypes[85]
+	mi := &file_xpf_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6752,7 +6857,7 @@ func (x *GetBGPStatusResponse) String() string {
 func (*GetBGPStatusResponse) ProtoMessage() {}
 
 func (x *GetBGPStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[85]
+	mi := &file_xpf_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6765,7 +6870,7 @@ func (x *GetBGPStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBGPStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetBGPStatusResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{85}
+	return file_xpf_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *GetBGPStatusResponse) GetOutput() string {
@@ -6783,7 +6888,7 @@ type GetRIPStatusRequest struct {
 
 func (x *GetRIPStatusRequest) Reset() {
 	*x = GetRIPStatusRequest{}
-	mi := &file_xpf_proto_msgTypes[86]
+	mi := &file_xpf_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6795,7 +6900,7 @@ func (x *GetRIPStatusRequest) String() string {
 func (*GetRIPStatusRequest) ProtoMessage() {}
 
 func (x *GetRIPStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[86]
+	mi := &file_xpf_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6808,7 +6913,7 @@ func (x *GetRIPStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRIPStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetRIPStatusRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{86}
+	return file_xpf_proto_rawDescGZIP(), []int{87}
 }
 
 type GetRIPStatusResponse struct {
@@ -6820,7 +6925,7 @@ type GetRIPStatusResponse struct {
 
 func (x *GetRIPStatusResponse) Reset() {
 	*x = GetRIPStatusResponse{}
-	mi := &file_xpf_proto_msgTypes[87]
+	mi := &file_xpf_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6832,7 +6937,7 @@ func (x *GetRIPStatusResponse) String() string {
 func (*GetRIPStatusResponse) ProtoMessage() {}
 
 func (x *GetRIPStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[87]
+	mi := &file_xpf_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6845,7 +6950,7 @@ func (x *GetRIPStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRIPStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetRIPStatusResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{87}
+	return file_xpf_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *GetRIPStatusResponse) GetOutput() string {
@@ -6864,7 +6969,7 @@ type GetISISStatusRequest struct {
 
 func (x *GetISISStatusRequest) Reset() {
 	*x = GetISISStatusRequest{}
-	mi := &file_xpf_proto_msgTypes[88]
+	mi := &file_xpf_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6876,7 +6981,7 @@ func (x *GetISISStatusRequest) String() string {
 func (*GetISISStatusRequest) ProtoMessage() {}
 
 func (x *GetISISStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[88]
+	mi := &file_xpf_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6889,7 +6994,7 @@ func (x *GetISISStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetISISStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetISISStatusRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{88}
+	return file_xpf_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *GetISISStatusRequest) GetType() string {
@@ -6908,7 +7013,7 @@ type GetISISStatusResponse struct {
 
 func (x *GetISISStatusResponse) Reset() {
 	*x = GetISISStatusResponse{}
-	mi := &file_xpf_proto_msgTypes[89]
+	mi := &file_xpf_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6920,7 +7025,7 @@ func (x *GetISISStatusResponse) String() string {
 func (*GetISISStatusResponse) ProtoMessage() {}
 
 func (x *GetISISStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[89]
+	mi := &file_xpf_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6933,7 +7038,7 @@ func (x *GetISISStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetISISStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetISISStatusResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{89}
+	return file_xpf_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *GetISISStatusResponse) GetOutput() string {
@@ -6951,7 +7056,7 @@ type GetIPsecSARequest struct {
 
 func (x *GetIPsecSARequest) Reset() {
 	*x = GetIPsecSARequest{}
-	mi := &file_xpf_proto_msgTypes[90]
+	mi := &file_xpf_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6963,7 +7068,7 @@ func (x *GetIPsecSARequest) String() string {
 func (*GetIPsecSARequest) ProtoMessage() {}
 
 func (x *GetIPsecSARequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[90]
+	mi := &file_xpf_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6976,7 +7081,7 @@ func (x *GetIPsecSARequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetIPsecSARequest.ProtoReflect.Descriptor instead.
 func (*GetIPsecSARequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{90}
+	return file_xpf_proto_rawDescGZIP(), []int{91}
 }
 
 type GetIPsecSAResponse struct {
@@ -6988,7 +7093,7 @@ type GetIPsecSAResponse struct {
 
 func (x *GetIPsecSAResponse) Reset() {
 	*x = GetIPsecSAResponse{}
-	mi := &file_xpf_proto_msgTypes[91]
+	mi := &file_xpf_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7000,7 +7105,7 @@ func (x *GetIPsecSAResponse) String() string {
 func (*GetIPsecSAResponse) ProtoMessage() {}
 
 func (x *GetIPsecSAResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[91]
+	mi := &file_xpf_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7013,7 +7118,7 @@ func (x *GetIPsecSAResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetIPsecSAResponse.ProtoReflect.Descriptor instead.
 func (*GetIPsecSAResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{91}
+	return file_xpf_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *GetIPsecSAResponse) GetOutput() string {
@@ -7036,7 +7141,7 @@ type PingRequest struct {
 
 func (x *PingRequest) Reset() {
 	*x = PingRequest{}
-	mi := &file_xpf_proto_msgTypes[92]
+	mi := &file_xpf_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7048,7 +7153,7 @@ func (x *PingRequest) String() string {
 func (*PingRequest) ProtoMessage() {}
 
 func (x *PingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[92]
+	mi := &file_xpf_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7061,7 +7166,7 @@ func (x *PingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PingRequest.ProtoReflect.Descriptor instead.
 func (*PingRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{92}
+	return file_xpf_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *PingRequest) GetTarget() string {
@@ -7108,7 +7213,7 @@ type PingResponse struct {
 
 func (x *PingResponse) Reset() {
 	*x = PingResponse{}
-	mi := &file_xpf_proto_msgTypes[93]
+	mi := &file_xpf_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7120,7 +7225,7 @@ func (x *PingResponse) String() string {
 func (*PingResponse) ProtoMessage() {}
 
 func (x *PingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[93]
+	mi := &file_xpf_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7133,7 +7238,7 @@ func (x *PingResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PingResponse.ProtoReflect.Descriptor instead.
 func (*PingResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{93}
+	return file_xpf_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *PingResponse) GetOutput() string {
@@ -7154,7 +7259,7 @@ type TracerouteRequest struct {
 
 func (x *TracerouteRequest) Reset() {
 	*x = TracerouteRequest{}
-	mi := &file_xpf_proto_msgTypes[94]
+	mi := &file_xpf_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7166,7 +7271,7 @@ func (x *TracerouteRequest) String() string {
 func (*TracerouteRequest) ProtoMessage() {}
 
 func (x *TracerouteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[94]
+	mi := &file_xpf_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7179,7 +7284,7 @@ func (x *TracerouteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TracerouteRequest.ProtoReflect.Descriptor instead.
 func (*TracerouteRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{94}
+	return file_xpf_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *TracerouteRequest) GetTarget() string {
@@ -7212,7 +7317,7 @@ type TracerouteResponse struct {
 
 func (x *TracerouteResponse) Reset() {
 	*x = TracerouteResponse{}
-	mi := &file_xpf_proto_msgTypes[95]
+	mi := &file_xpf_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7224,7 +7329,7 @@ func (x *TracerouteResponse) String() string {
 func (*TracerouteResponse) ProtoMessage() {}
 
 func (x *TracerouteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[95]
+	mi := &file_xpf_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7237,7 +7342,7 @@ func (x *TracerouteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TracerouteResponse.ProtoReflect.Descriptor instead.
 func (*TracerouteResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{95}
+	return file_xpf_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *TracerouteResponse) GetOutput() string {
@@ -7267,7 +7372,7 @@ type ClearSessionsRequest struct {
 
 func (x *ClearSessionsRequest) Reset() {
 	*x = ClearSessionsRequest{}
-	mi := &file_xpf_proto_msgTypes[96]
+	mi := &file_xpf_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7279,7 +7384,7 @@ func (x *ClearSessionsRequest) String() string {
 func (*ClearSessionsRequest) ProtoMessage() {}
 
 func (x *ClearSessionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[96]
+	mi := &file_xpf_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7292,7 +7397,7 @@ func (x *ClearSessionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClearSessionsRequest.ProtoReflect.Descriptor instead.
 func (*ClearSessionsRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{96}
+	return file_xpf_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *ClearSessionsRequest) GetSourcePrefix() string {
@@ -7392,7 +7497,7 @@ type ClearSessionsResponse struct {
 
 func (x *ClearSessionsResponse) Reset() {
 	*x = ClearSessionsResponse{}
-	mi := &file_xpf_proto_msgTypes[97]
+	mi := &file_xpf_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7404,7 +7509,7 @@ func (x *ClearSessionsResponse) String() string {
 func (*ClearSessionsResponse) ProtoMessage() {}
 
 func (x *ClearSessionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[97]
+	mi := &file_xpf_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7417,7 +7522,7 @@ func (x *ClearSessionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClearSessionsResponse.ProtoReflect.Descriptor instead.
 func (*ClearSessionsResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{97}
+	return file_xpf_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *ClearSessionsResponse) GetIpv4Cleared() int32 {
@@ -7456,7 +7561,7 @@ type ClearCountersRequest struct {
 
 func (x *ClearCountersRequest) Reset() {
 	*x = ClearCountersRequest{}
-	mi := &file_xpf_proto_msgTypes[98]
+	mi := &file_xpf_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7468,7 +7573,7 @@ func (x *ClearCountersRequest) String() string {
 func (*ClearCountersRequest) ProtoMessage() {}
 
 func (x *ClearCountersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[98]
+	mi := &file_xpf_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7481,7 +7586,7 @@ func (x *ClearCountersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClearCountersRequest.ProtoReflect.Descriptor instead.
 func (*ClearCountersRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{98}
+	return file_xpf_proto_rawDescGZIP(), []int{99}
 }
 
 type ClearCountersResponse struct {
@@ -7492,7 +7597,7 @@ type ClearCountersResponse struct {
 
 func (x *ClearCountersResponse) Reset() {
 	*x = ClearCountersResponse{}
-	mi := &file_xpf_proto_msgTypes[99]
+	mi := &file_xpf_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7504,7 +7609,7 @@ func (x *ClearCountersResponse) String() string {
 func (*ClearCountersResponse) ProtoMessage() {}
 
 func (x *ClearCountersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[99]
+	mi := &file_xpf_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7517,7 +7622,7 @@ func (x *ClearCountersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClearCountersResponse.ProtoReflect.Descriptor instead.
 func (*ClearCountersResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{99}
+	return file_xpf_proto_rawDescGZIP(), []int{100}
 }
 
 type GetNATPoolStatsRequest struct {
@@ -7528,7 +7633,7 @@ type GetNATPoolStatsRequest struct {
 
 func (x *GetNATPoolStatsRequest) Reset() {
 	*x = GetNATPoolStatsRequest{}
-	mi := &file_xpf_proto_msgTypes[100]
+	mi := &file_xpf_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7540,7 +7645,7 @@ func (x *GetNATPoolStatsRequest) String() string {
 func (*GetNATPoolStatsRequest) ProtoMessage() {}
 
 func (x *GetNATPoolStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[100]
+	mi := &file_xpf_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7553,7 +7658,7 @@ func (x *GetNATPoolStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATPoolStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetNATPoolStatsRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{100}
+	return file_xpf_proto_rawDescGZIP(), []int{101}
 }
 
 type GetNATPoolStatsResponse struct {
@@ -7567,7 +7672,7 @@ type GetNATPoolStatsResponse struct {
 
 func (x *GetNATPoolStatsResponse) Reset() {
 	*x = GetNATPoolStatsResponse{}
-	mi := &file_xpf_proto_msgTypes[101]
+	mi := &file_xpf_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7579,7 +7684,7 @@ func (x *GetNATPoolStatsResponse) String() string {
 func (*GetNATPoolStatsResponse) ProtoMessage() {}
 
 func (x *GetNATPoolStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[101]
+	mi := &file_xpf_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7592,7 +7697,7 @@ func (x *GetNATPoolStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATPoolStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetNATPoolStatsResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{101}
+	return file_xpf_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *GetNATPoolStatsResponse) GetPools() []*NATPoolStats {
@@ -7645,7 +7750,7 @@ type NATPoolStats struct {
 
 func (x *NATPoolStats) Reset() {
 	*x = NATPoolStats{}
-	mi := &file_xpf_proto_msgTypes[102]
+	mi := &file_xpf_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7657,7 +7762,7 @@ func (x *NATPoolStats) String() string {
 func (*NATPoolStats) ProtoMessage() {}
 
 func (x *NATPoolStats) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[102]
+	mi := &file_xpf_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7670,7 +7775,7 @@ func (x *NATPoolStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NATPoolStats.ProtoReflect.Descriptor instead.
 func (*NATPoolStats) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{102}
+	return file_xpf_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *NATPoolStats) GetName() string {
@@ -7750,7 +7855,7 @@ type NATRuleSetSessions struct {
 
 func (x *NATRuleSetSessions) Reset() {
 	*x = NATRuleSetSessions{}
-	mi := &file_xpf_proto_msgTypes[103]
+	mi := &file_xpf_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7762,7 +7867,7 @@ func (x *NATRuleSetSessions) String() string {
 func (*NATRuleSetSessions) ProtoMessage() {}
 
 func (x *NATRuleSetSessions) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[103]
+	mi := &file_xpf_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7775,7 +7880,7 @@ func (x *NATRuleSetSessions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NATRuleSetSessions.ProtoReflect.Descriptor instead.
 func (*NATRuleSetSessions) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{103}
+	return file_xpf_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *NATRuleSetSessions) GetFromZone() string {
@@ -7814,7 +7919,7 @@ type GetVRRPStatusRequest struct {
 
 func (x *GetVRRPStatusRequest) Reset() {
 	*x = GetVRRPStatusRequest{}
-	mi := &file_xpf_proto_msgTypes[104]
+	mi := &file_xpf_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7826,7 +7931,7 @@ func (x *GetVRRPStatusRequest) String() string {
 func (*GetVRRPStatusRequest) ProtoMessage() {}
 
 func (x *GetVRRPStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[104]
+	mi := &file_xpf_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7839,7 +7944,7 @@ func (x *GetVRRPStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVRRPStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetVRRPStatusRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{104}
+	return file_xpf_proto_rawDescGZIP(), []int{105}
 }
 
 type GetVRRPStatusResponse struct {
@@ -7852,7 +7957,7 @@ type GetVRRPStatusResponse struct {
 
 func (x *GetVRRPStatusResponse) Reset() {
 	*x = GetVRRPStatusResponse{}
-	mi := &file_xpf_proto_msgTypes[105]
+	mi := &file_xpf_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7864,7 +7969,7 @@ func (x *GetVRRPStatusResponse) String() string {
 func (*GetVRRPStatusResponse) ProtoMessage() {}
 
 func (x *GetVRRPStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[105]
+	mi := &file_xpf_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7877,7 +7982,7 @@ func (x *GetVRRPStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVRRPStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetVRRPStatusResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{105}
+	return file_xpf_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *GetVRRPStatusResponse) GetInstances() []*VRRPInstanceInfo {
@@ -7908,7 +8013,7 @@ type VRRPInstanceInfo struct {
 
 func (x *VRRPInstanceInfo) Reset() {
 	*x = VRRPInstanceInfo{}
-	mi := &file_xpf_proto_msgTypes[106]
+	mi := &file_xpf_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7920,7 +8025,7 @@ func (x *VRRPInstanceInfo) String() string {
 func (*VRRPInstanceInfo) ProtoMessage() {}
 
 func (x *VRRPInstanceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[106]
+	mi := &file_xpf_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7933,7 +8038,7 @@ func (x *VRRPInstanceInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VRRPInstanceInfo.ProtoReflect.Descriptor instead.
 func (*VRRPInstanceInfo) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{106}
+	return file_xpf_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *VRRPInstanceInfo) GetInterface() string {
@@ -8028,7 +8133,7 @@ type MatchPoliciesRequest struct {
 
 func (x *MatchPoliciesRequest) Reset() {
 	*x = MatchPoliciesRequest{}
-	mi := &file_xpf_proto_msgTypes[107]
+	mi := &file_xpf_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8040,7 +8145,7 @@ func (x *MatchPoliciesRequest) String() string {
 func (*MatchPoliciesRequest) ProtoMessage() {}
 
 func (x *MatchPoliciesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[107]
+	mi := &file_xpf_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8053,7 +8158,7 @@ func (x *MatchPoliciesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MatchPoliciesRequest.ProtoReflect.Descriptor instead.
 func (*MatchPoliciesRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{107}
+	return file_xpf_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *MatchPoliciesRequest) GetFromZone() string {
@@ -8341,7 +8446,7 @@ type MatchPoliciesResponse struct {
 
 func (x *MatchPoliciesResponse) Reset() {
 	*x = MatchPoliciesResponse{}
-	mi := &file_xpf_proto_msgTypes[108]
+	mi := &file_xpf_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8353,7 +8458,7 @@ func (x *MatchPoliciesResponse) String() string {
 func (*MatchPoliciesResponse) ProtoMessage() {}
 
 func (x *MatchPoliciesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[108]
+	mi := &file_xpf_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8366,7 +8471,7 @@ func (x *MatchPoliciesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MatchPoliciesResponse.ProtoReflect.Descriptor instead.
 func (*MatchPoliciesResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{108}
+	return file_xpf_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *MatchPoliciesResponse) GetPolicyName() string {
@@ -8646,7 +8751,7 @@ type HostInboundAdmission struct {
 
 func (x *HostInboundAdmission) Reset() {
 	*x = HostInboundAdmission{}
-	mi := &file_xpf_proto_msgTypes[109]
+	mi := &file_xpf_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8658,7 +8763,7 @@ func (x *HostInboundAdmission) String() string {
 func (*HostInboundAdmission) ProtoMessage() {}
 
 func (x *HostInboundAdmission) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[109]
+	mi := &file_xpf_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8671,7 +8776,7 @@ func (x *HostInboundAdmission) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostInboundAdmission.ProtoReflect.Descriptor instead.
 func (*HostInboundAdmission) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{109}
+	return file_xpf_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *HostInboundAdmission) GetStatus() HostInboundAdmissionStatus {
@@ -8716,7 +8821,7 @@ type GetNATRuleStatsRequest struct {
 
 func (x *GetNATRuleStatsRequest) Reset() {
 	*x = GetNATRuleStatsRequest{}
-	mi := &file_xpf_proto_msgTypes[110]
+	mi := &file_xpf_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8728,7 +8833,7 @@ func (x *GetNATRuleStatsRequest) String() string {
 func (*GetNATRuleStatsRequest) ProtoMessage() {}
 
 func (x *GetNATRuleStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[110]
+	mi := &file_xpf_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8741,7 +8846,7 @@ func (x *GetNATRuleStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATRuleStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetNATRuleStatsRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{110}
+	return file_xpf_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *GetNATRuleStatsRequest) GetRuleSet() string {
@@ -8774,7 +8879,7 @@ type GetNATRuleStatsResponse struct {
 
 func (x *GetNATRuleStatsResponse) Reset() {
 	*x = GetNATRuleStatsResponse{}
-	mi := &file_xpf_proto_msgTypes[111]
+	mi := &file_xpf_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8786,7 +8891,7 @@ func (x *GetNATRuleStatsResponse) String() string {
 func (*GetNATRuleStatsResponse) ProtoMessage() {}
 
 func (x *GetNATRuleStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[111]
+	mi := &file_xpf_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8799,7 +8904,7 @@ func (x *GetNATRuleStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATRuleStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetNATRuleStatsResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{111}
+	return file_xpf_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *GetNATRuleStatsResponse) GetRules() []*NATRuleStats {
@@ -8849,7 +8954,7 @@ type NATRuleStats struct {
 
 func (x *NATRuleStats) Reset() {
 	*x = NATRuleStats{}
-	mi := &file_xpf_proto_msgTypes[112]
+	mi := &file_xpf_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8861,7 +8966,7 @@ func (x *NATRuleStats) String() string {
 func (*NATRuleStats) ProtoMessage() {}
 
 func (x *NATRuleStats) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[112]
+	mi := &file_xpf_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8874,7 +8979,7 @@ func (x *NATRuleStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NATRuleStats.ProtoReflect.Descriptor instead.
 func (*NATRuleStats) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{112}
+	return file_xpf_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *NATRuleStats) GetRuleSet() string {
@@ -9002,7 +9107,7 @@ type GetNATDeterministicRequest struct {
 
 func (x *GetNATDeterministicRequest) Reset() {
 	*x = GetNATDeterministicRequest{}
-	mi := &file_xpf_proto_msgTypes[113]
+	mi := &file_xpf_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9014,7 +9119,7 @@ func (x *GetNATDeterministicRequest) String() string {
 func (*GetNATDeterministicRequest) ProtoMessage() {}
 
 func (x *GetNATDeterministicRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[113]
+	mi := &file_xpf_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9027,7 +9132,7 @@ func (x *GetNATDeterministicRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATDeterministicRequest.ProtoReflect.Descriptor instead.
 func (*GetNATDeterministicRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{113}
+	return file_xpf_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *GetNATDeterministicRequest) GetDirection() NATDeterministicDirection {
@@ -9096,7 +9201,7 @@ type GetNATDeterministicResponse struct {
 
 func (x *GetNATDeterministicResponse) Reset() {
 	*x = GetNATDeterministicResponse{}
-	mi := &file_xpf_proto_msgTypes[114]
+	mi := &file_xpf_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9108,7 +9213,7 @@ func (x *GetNATDeterministicResponse) String() string {
 func (*GetNATDeterministicResponse) ProtoMessage() {}
 
 func (x *GetNATDeterministicResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[114]
+	mi := &file_xpf_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9121,7 +9226,7 @@ func (x *GetNATDeterministicResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNATDeterministicResponse.ProtoReflect.Descriptor instead.
 func (*GetNATDeterministicResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{114}
+	return file_xpf_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *GetNATDeterministicResponse) GetFound() bool {
@@ -9244,7 +9349,7 @@ type CompleteRequest struct {
 
 func (x *CompleteRequest) Reset() {
 	*x = CompleteRequest{}
-	mi := &file_xpf_proto_msgTypes[115]
+	mi := &file_xpf_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9256,7 +9361,7 @@ func (x *CompleteRequest) String() string {
 func (*CompleteRequest) ProtoMessage() {}
 
 func (x *CompleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[115]
+	mi := &file_xpf_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9269,7 +9374,7 @@ func (x *CompleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteRequest.ProtoReflect.Descriptor instead.
 func (*CompleteRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{115}
+	return file_xpf_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *CompleteRequest) GetLine() string {
@@ -9310,7 +9415,7 @@ type CompleteResponse struct {
 
 func (x *CompleteResponse) Reset() {
 	*x = CompleteResponse{}
-	mi := &file_xpf_proto_msgTypes[116]
+	mi := &file_xpf_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9322,7 +9427,7 @@ func (x *CompleteResponse) String() string {
 func (*CompleteResponse) ProtoMessage() {}
 
 func (x *CompleteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[116]
+	mi := &file_xpf_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9335,7 +9440,7 @@ func (x *CompleteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteResponse.ProtoReflect.Descriptor instead.
 func (*CompleteResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{116}
+	return file_xpf_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *CompleteResponse) GetCandidates() []string {
@@ -9364,7 +9469,7 @@ type ShowTextRequest struct {
 
 func (x *ShowTextRequest) Reset() {
 	*x = ShowTextRequest{}
-	mi := &file_xpf_proto_msgTypes[117]
+	mi := &file_xpf_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9376,7 +9481,7 @@ func (x *ShowTextRequest) String() string {
 func (*ShowTextRequest) ProtoMessage() {}
 
 func (x *ShowTextRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[117]
+	mi := &file_xpf_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9389,7 +9494,7 @@ func (x *ShowTextRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShowTextRequest.ProtoReflect.Descriptor instead.
 func (*ShowTextRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{117}
+	return file_xpf_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *ShowTextRequest) GetTopic() string {
@@ -9417,7 +9522,7 @@ type ShowTextResponse struct {
 
 func (x *ShowTextResponse) Reset() {
 	*x = ShowTextResponse{}
-	mi := &file_xpf_proto_msgTypes[118]
+	mi := &file_xpf_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9429,7 +9534,7 @@ func (x *ShowTextResponse) String() string {
 func (*ShowTextResponse) ProtoMessage() {}
 
 func (x *ShowTextResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[118]
+	mi := &file_xpf_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9442,7 +9547,7 @@ func (x *ShowTextResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShowTextResponse.ProtoReflect.Descriptor instead.
 func (*ShowTextResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{118}
+	return file_xpf_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *ShowTextResponse) GetOutput() string {
@@ -9468,7 +9573,7 @@ type GetSystemInfoRequest struct {
 
 func (x *GetSystemInfoRequest) Reset() {
 	*x = GetSystemInfoRequest{}
-	mi := &file_xpf_proto_msgTypes[119]
+	mi := &file_xpf_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9480,7 +9585,7 @@ func (x *GetSystemInfoRequest) String() string {
 func (*GetSystemInfoRequest) ProtoMessage() {}
 
 func (x *GetSystemInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[119]
+	mi := &file_xpf_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9493,7 +9598,7 @@ func (x *GetSystemInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSystemInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetSystemInfoRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{119}
+	return file_xpf_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *GetSystemInfoRequest) GetType() string {
@@ -9512,7 +9617,7 @@ type GetSystemInfoResponse struct {
 
 func (x *GetSystemInfoResponse) Reset() {
 	*x = GetSystemInfoResponse{}
-	mi := &file_xpf_proto_msgTypes[120]
+	mi := &file_xpf_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9524,7 +9629,7 @@ func (x *GetSystemInfoResponse) String() string {
 func (*GetSystemInfoResponse) ProtoMessage() {}
 
 func (x *GetSystemInfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[120]
+	mi := &file_xpf_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9537,7 +9642,7 @@ func (x *GetSystemInfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSystemInfoResponse.ProtoReflect.Descriptor instead.
 func (*GetSystemInfoResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{120}
+	return file_xpf_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *GetSystemInfoResponse) GetOutput() string {
@@ -9577,7 +9682,7 @@ type SystemActionRequest struct {
 
 func (x *SystemActionRequest) Reset() {
 	*x = SystemActionRequest{}
-	mi := &file_xpf_proto_msgTypes[121]
+	mi := &file_xpf_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9589,7 +9694,7 @@ func (x *SystemActionRequest) String() string {
 func (*SystemActionRequest) ProtoMessage() {}
 
 func (x *SystemActionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[121]
+	mi := &file_xpf_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9602,7 +9707,7 @@ func (x *SystemActionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SystemActionRequest.ProtoReflect.Descriptor instead.
 func (*SystemActionRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{121}
+	return file_xpf_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *SystemActionRequest) GetAction() string {
@@ -9691,7 +9796,7 @@ type SystemActionResponse struct {
 
 func (x *SystemActionResponse) Reset() {
 	*x = SystemActionResponse{}
-	mi := &file_xpf_proto_msgTypes[122]
+	mi := &file_xpf_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9703,7 +9808,7 @@ func (x *SystemActionResponse) String() string {
 func (*SystemActionResponse) ProtoMessage() {}
 
 func (x *SystemActionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[122]
+	mi := &file_xpf_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9716,7 +9821,7 @@ func (x *SystemActionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SystemActionResponse.ProtoReflect.Descriptor instead.
 func (*SystemActionResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{122}
+	return file_xpf_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *SystemActionResponse) GetMessage() string {
@@ -9743,7 +9848,7 @@ type MonitorPacketDropRequest struct {
 
 func (x *MonitorPacketDropRequest) Reset() {
 	*x = MonitorPacketDropRequest{}
-	mi := &file_xpf_proto_msgTypes[123]
+	mi := &file_xpf_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9755,7 +9860,7 @@ func (x *MonitorPacketDropRequest) String() string {
 func (*MonitorPacketDropRequest) ProtoMessage() {}
 
 func (x *MonitorPacketDropRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[123]
+	mi := &file_xpf_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9768,7 +9873,7 @@ func (x *MonitorPacketDropRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MonitorPacketDropRequest.ProtoReflect.Descriptor instead.
 func (*MonitorPacketDropRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{123}
+	return file_xpf_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *MonitorPacketDropRequest) GetSourcePrefix() string {
@@ -9843,7 +9948,7 @@ type MonitorPacketDropResponse struct {
 
 func (x *MonitorPacketDropResponse) Reset() {
 	*x = MonitorPacketDropResponse{}
-	mi := &file_xpf_proto_msgTypes[124]
+	mi := &file_xpf_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9855,7 +9960,7 @@ func (x *MonitorPacketDropResponse) String() string {
 func (*MonitorPacketDropResponse) ProtoMessage() {}
 
 func (x *MonitorPacketDropResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[124]
+	mi := &file_xpf_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9868,7 +9973,7 @@ func (x *MonitorPacketDropResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MonitorPacketDropResponse.ProtoReflect.Descriptor instead.
 func (*MonitorPacketDropResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{124}
+	return file_xpf_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *MonitorPacketDropResponse) GetLine() string {
@@ -9888,7 +9993,7 @@ type MonitorInterfaceRequest struct {
 
 func (x *MonitorInterfaceRequest) Reset() {
 	*x = MonitorInterfaceRequest{}
-	mi := &file_xpf_proto_msgTypes[125]
+	mi := &file_xpf_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9900,7 +10005,7 @@ func (x *MonitorInterfaceRequest) String() string {
 func (*MonitorInterfaceRequest) ProtoMessage() {}
 
 func (x *MonitorInterfaceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[125]
+	mi := &file_xpf_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9913,7 +10018,7 @@ func (x *MonitorInterfaceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MonitorInterfaceRequest.ProtoReflect.Descriptor instead.
 func (*MonitorInterfaceRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{125}
+	return file_xpf_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *MonitorInterfaceRequest) GetInterfaceName() string {
@@ -9939,7 +10044,7 @@ type MonitorInterfaceResponse struct {
 
 func (x *MonitorInterfaceResponse) Reset() {
 	*x = MonitorInterfaceResponse{}
-	mi := &file_xpf_proto_msgTypes[126]
+	mi := &file_xpf_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9951,7 +10056,7 @@ func (x *MonitorInterfaceResponse) String() string {
 func (*MonitorInterfaceResponse) ProtoMessage() {}
 
 func (x *MonitorInterfaceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[126]
+	mi := &file_xpf_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9964,7 +10069,7 @@ func (x *MonitorInterfaceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MonitorInterfaceResponse.ProtoReflect.Descriptor instead.
 func (*MonitorInterfaceResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{126}
+	return file_xpf_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *MonitorInterfaceResponse) GetFrame() string {
@@ -9991,7 +10096,7 @@ type GetZonePairSummaryRequest struct {
 
 func (x *GetZonePairSummaryRequest) Reset() {
 	*x = GetZonePairSummaryRequest{}
-	mi := &file_xpf_proto_msgTypes[127]
+	mi := &file_xpf_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10003,7 +10108,7 @@ func (x *GetZonePairSummaryRequest) String() string {
 func (*GetZonePairSummaryRequest) ProtoMessage() {}
 
 func (x *GetZonePairSummaryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[127]
+	mi := &file_xpf_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10016,7 +10121,7 @@ func (x *GetZonePairSummaryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetZonePairSummaryRequest.ProtoReflect.Descriptor instead.
 func (*GetZonePairSummaryRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{127}
+	return file_xpf_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *GetZonePairSummaryRequest) GetIncludePeer() bool {
@@ -10041,7 +10146,7 @@ type ZonePairSessionSummary struct {
 
 func (x *ZonePairSessionSummary) Reset() {
 	*x = ZonePairSessionSummary{}
-	mi := &file_xpf_proto_msgTypes[128]
+	mi := &file_xpf_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10053,7 +10158,7 @@ func (x *ZonePairSessionSummary) String() string {
 func (*ZonePairSessionSummary) ProtoMessage() {}
 
 func (x *ZonePairSessionSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[128]
+	mi := &file_xpf_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10066,7 +10171,7 @@ func (x *ZonePairSessionSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ZonePairSessionSummary.ProtoReflect.Descriptor instead.
 func (*ZonePairSessionSummary) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{128}
+	return file_xpf_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *ZonePairSessionSummary) GetFromZone() string {
@@ -10134,7 +10239,7 @@ type GetZonePairSummaryResponse struct {
 
 func (x *GetZonePairSummaryResponse) Reset() {
 	*x = GetZonePairSummaryResponse{}
-	mi := &file_xpf_proto_msgTypes[129]
+	mi := &file_xpf_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10146,7 +10251,7 @@ func (x *GetZonePairSummaryResponse) String() string {
 func (*GetZonePairSummaryResponse) ProtoMessage() {}
 
 func (x *GetZonePairSummaryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[129]
+	mi := &file_xpf_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10159,7 +10264,7 @@ func (x *GetZonePairSummaryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetZonePairSummaryResponse.ProtoReflect.Descriptor instead.
 func (*GetZonePairSummaryResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{129}
+	return file_xpf_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *GetZonePairSummaryResponse) GetZonePairs() []*ZonePairSessionSummary {
@@ -10223,7 +10328,7 @@ type GetClusterHAStateRequest struct {
 
 func (x *GetClusterHAStateRequest) Reset() {
 	*x = GetClusterHAStateRequest{}
-	mi := &file_xpf_proto_msgTypes[130]
+	mi := &file_xpf_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10235,7 +10340,7 @@ func (x *GetClusterHAStateRequest) String() string {
 func (*GetClusterHAStateRequest) ProtoMessage() {}
 
 func (x *GetClusterHAStateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[130]
+	mi := &file_xpf_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10248,7 +10353,7 @@ func (x *GetClusterHAStateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetClusterHAStateRequest.ProtoReflect.Descriptor instead.
 func (*GetClusterHAStateRequest) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{130}
+	return file_xpf_proto_rawDescGZIP(), []int{131}
 }
 
 // ClusterRGState is one redundancy group's typed state for #17095.
@@ -10275,7 +10380,7 @@ type ClusterRGState struct {
 
 func (x *ClusterRGState) Reset() {
 	*x = ClusterRGState{}
-	mi := &file_xpf_proto_msgTypes[131]
+	mi := &file_xpf_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10287,7 +10392,7 @@ func (x *ClusterRGState) String() string {
 func (*ClusterRGState) ProtoMessage() {}
 
 func (x *ClusterRGState) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[131]
+	mi := &file_xpf_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10300,7 +10405,7 @@ func (x *ClusterRGState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClusterRGState.ProtoReflect.Descriptor instead.
 func (*ClusterRGState) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{131}
+	return file_xpf_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *ClusterRGState) GetId() int32 {
@@ -10424,7 +10529,7 @@ type GetClusterHAStateResponse struct {
 
 func (x *GetClusterHAStateResponse) Reset() {
 	*x = GetClusterHAStateResponse{}
-	mi := &file_xpf_proto_msgTypes[132]
+	mi := &file_xpf_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10436,7 +10541,7 @@ func (x *GetClusterHAStateResponse) String() string {
 func (*GetClusterHAStateResponse) ProtoMessage() {}
 
 func (x *GetClusterHAStateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_xpf_proto_msgTypes[132]
+	mi := &file_xpf_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10449,7 +10554,7 @@ func (x *GetClusterHAStateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetClusterHAStateResponse.ProtoReflect.Descriptor instead.
 func (*GetClusterHAStateResponse) Descriptor() ([]byte, []int) {
-	return file_xpf_proto_rawDescGZIP(), []int{132}
+	return file_xpf_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *GetClusterHAStateResponse) GetLocalNodeId() int32 {
@@ -10685,7 +10790,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x11\n" +
 	"\x0fGetZonesRequest\":\n" +
 	"\x10GetZonesResponse\x12&\n" +
-	"\x05zones\x18\x01 \x03(\v2\x10.xpf.v1.ZoneInfoR\x05zones\"\x93\b\n" +
+	"\x05zones\x18\x01 \x03(\v2\x10.xpf.v1.ZoneInfoR\x05zones\"\xe1\b\n" +
 	"\bZoneInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\rR\x02id\x12%\n" +
@@ -10710,7 +10815,17 @@ const file_xpf_proto_rawDesc = "" +
 	"\x10quarantine_state\x18\x12 \x01(\x0e2\x1b.xpf.v1.ZoneQuarantineStateR\x0fquarantineState\x128\n" +
 	"\x18quarantine_survivor_zone\x18\x13 \x01(\tR\x16quarantineSurvivorZone\x12-\n" +
 	"\x12unbound_interfaces\x18\x14 \x03(\tR\x11unboundInterfaces\x12L\n" +
-	"\x12screen_disposition\x18\x15 \x01(\x0e2\x1d.xpf.v1.ZoneScreenDispositionR\x11screenDisposition\"\x9b\x01\n" +
+	"\x12screen_disposition\x18\x15 \x01(\x0e2\x1d.xpf.v1.ZoneScreenDispositionR\x11screenDisposition\x12L\n" +
+	"\x14host_inbound_applied\x18\x16 \x01(\v2\x1a.xpf.v1.HostInboundAppliedR\x12hostInboundApplied\"\x88\x02\n" +
+	"\x12HostInboundApplied\x12\x14\n" +
+	"\x05state\x18\x01 \x01(\tR\x05state\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x02 \x01(\x04R\n" +
+	"generation\x121\n" +
+	"\x15last_failure_unix_sec\x18\x03 \x01(\x03R\x12lastFailureUnixSec\x12(\n" +
+	"\x10gap_fence_active\x18\x04 \x01(\bR\x0egapFenceActive\x12)\n" +
+	"\x10barrier_retained\x18\x05 \x01(\bR\x0fbarrierRetained\x124\n" +
+	"\x16barrier_pending_detail\x18\x06 \x01(\tR\x14barrierPendingDetail\"\x9b\x01\n" +
 	"\x14InterfaceHostInbound\x12\x1c\n" +
 	"\tinterface\x18\x01 \x01(\tR\tinterface\x12\x1e\n" +
 	"\n" +
@@ -11467,7 +11582,7 @@ func file_xpf_proto_rawDescGZIP() []byte {
 }
 
 var file_xpf_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_xpf_proto_msgTypes = make([]protoimpl.MessageInfo, 135)
+var file_xpf_proto_msgTypes = make([]protoimpl.MessageInfo, 136)
 var file_xpf_proto_goTypes = []any{
 	(ConfigFormat)(0),                         // 0: xpf.v1.ConfigFormat
 	(ConfigTarget)(0),                         // 1: xpf.v1.ConfigTarget
@@ -11521,99 +11636,100 @@ var file_xpf_proto_goTypes = []any{
 	(*GetZonesRequest)(nil),                   // 49: xpf.v1.GetZonesRequest
 	(*GetZonesResponse)(nil),                  // 50: xpf.v1.GetZonesResponse
 	(*ZoneInfo)(nil),                          // 51: xpf.v1.ZoneInfo
-	(*InterfaceHostInbound)(nil),              // 52: xpf.v1.InterfaceHostInbound
-	(*GetPoliciesRequest)(nil),                // 53: xpf.v1.GetPoliciesRequest
-	(*GetPoliciesResponse)(nil),               // 54: xpf.v1.GetPoliciesResponse
-	(*PolicyInfo)(nil),                        // 55: xpf.v1.PolicyInfo
-	(*PolicyRule)(nil),                        // 56: xpf.v1.PolicyRule
-	(*GetSessionsRequest)(nil),                // 57: xpf.v1.GetSessionsRequest
-	(*GetSessionsResponse)(nil),               // 58: xpf.v1.GetSessionsResponse
-	(*SessionEntry)(nil),                      // 59: xpf.v1.SessionEntry
-	(*GetSessionSummaryRequest)(nil),          // 60: xpf.v1.GetSessionSummaryRequest
-	(*GetSessionSummaryResponse)(nil),         // 61: xpf.v1.GetSessionSummaryResponse
-	(*GetNATSourceRequest)(nil),               // 62: xpf.v1.GetNATSourceRequest
-	(*GetNATSourceResponse)(nil),              // 63: xpf.v1.GetNATSourceResponse
-	(*NATSourceInfo)(nil),                     // 64: xpf.v1.NATSourceInfo
-	(*GetNATDestinationRequest)(nil),          // 65: xpf.v1.GetNATDestinationRequest
-	(*GetNATDestinationResponse)(nil),         // 66: xpf.v1.GetNATDestinationResponse
-	(*NATDestPoolInfo)(nil),                   // 67: xpf.v1.NATDestPoolInfo
-	(*NATDestInfo)(nil),                       // 68: xpf.v1.NATDestInfo
-	(*GetScreenRequest)(nil),                  // 69: xpf.v1.GetScreenRequest
-	(*GetScreenResponse)(nil),                 // 70: xpf.v1.GetScreenResponse
-	(*ScreenInfo)(nil),                        // 71: xpf.v1.ScreenInfo
-	(*GetEventsRequest)(nil),                  // 72: xpf.v1.GetEventsRequest
-	(*GetEventsResponse)(nil),                 // 73: xpf.v1.GetEventsResponse
-	(*EventEntry)(nil),                        // 74: xpf.v1.EventEntry
-	(*GetInterfacesRequest)(nil),              // 75: xpf.v1.GetInterfacesRequest
-	(*GetInterfacesResponse)(nil),             // 76: xpf.v1.GetInterfacesResponse
-	(*InterfaceInfo)(nil),                     // 77: xpf.v1.InterfaceInfo
-	(*ShowInterfacesDetailRequest)(nil),       // 78: xpf.v1.ShowInterfacesDetailRequest
-	(*ShowInterfacesDetailResponse)(nil),      // 79: xpf.v1.ShowInterfacesDetailResponse
-	(*GetDHCPLeasesRequest)(nil),              // 80: xpf.v1.GetDHCPLeasesRequest
-	(*GetDHCPLeasesResponse)(nil),             // 81: xpf.v1.GetDHCPLeasesResponse
-	(*DHCPLeaseInfo)(nil),                     // 82: xpf.v1.DHCPLeaseInfo
-	(*DHCPDelegatedPrefix)(nil),               // 83: xpf.v1.DHCPDelegatedPrefix
-	(*GetDHCPClientIdentifiersRequest)(nil),   // 84: xpf.v1.GetDHCPClientIdentifiersRequest
-	(*GetDHCPClientIdentifiersResponse)(nil),  // 85: xpf.v1.GetDHCPClientIdentifiersResponse
-	(*DHCPClientIdentifierInfo)(nil),          // 86: xpf.v1.DHCPClientIdentifierInfo
-	(*ClearDHCPClientIdentifierRequest)(nil),  // 87: xpf.v1.ClearDHCPClientIdentifierRequest
-	(*ClearDHCPClientIdentifierResponse)(nil), // 88: xpf.v1.ClearDHCPClientIdentifierResponse
-	(*GetRoutesRequest)(nil),                  // 89: xpf.v1.GetRoutesRequest
-	(*GetRoutesResponse)(nil),                 // 90: xpf.v1.GetRoutesResponse
-	(*RouteInfo)(nil),                         // 91: xpf.v1.RouteInfo
-	(*GetOSPFStatusRequest)(nil),              // 92: xpf.v1.GetOSPFStatusRequest
-	(*GetOSPFStatusResponse)(nil),             // 93: xpf.v1.GetOSPFStatusResponse
-	(*GetBGPStatusRequest)(nil),               // 94: xpf.v1.GetBGPStatusRequest
-	(*GetBGPStatusResponse)(nil),              // 95: xpf.v1.GetBGPStatusResponse
-	(*GetRIPStatusRequest)(nil),               // 96: xpf.v1.GetRIPStatusRequest
-	(*GetRIPStatusResponse)(nil),              // 97: xpf.v1.GetRIPStatusResponse
-	(*GetISISStatusRequest)(nil),              // 98: xpf.v1.GetISISStatusRequest
-	(*GetISISStatusResponse)(nil),             // 99: xpf.v1.GetISISStatusResponse
-	(*GetIPsecSARequest)(nil),                 // 100: xpf.v1.GetIPsecSARequest
-	(*GetIPsecSAResponse)(nil),                // 101: xpf.v1.GetIPsecSAResponse
-	(*PingRequest)(nil),                       // 102: xpf.v1.PingRequest
-	(*PingResponse)(nil),                      // 103: xpf.v1.PingResponse
-	(*TracerouteRequest)(nil),                 // 104: xpf.v1.TracerouteRequest
-	(*TracerouteResponse)(nil),                // 105: xpf.v1.TracerouteResponse
-	(*ClearSessionsRequest)(nil),              // 106: xpf.v1.ClearSessionsRequest
-	(*ClearSessionsResponse)(nil),             // 107: xpf.v1.ClearSessionsResponse
-	(*ClearCountersRequest)(nil),              // 108: xpf.v1.ClearCountersRequest
-	(*ClearCountersResponse)(nil),             // 109: xpf.v1.ClearCountersResponse
-	(*GetNATPoolStatsRequest)(nil),            // 110: xpf.v1.GetNATPoolStatsRequest
-	(*GetNATPoolStatsResponse)(nil),           // 111: xpf.v1.GetNATPoolStatsResponse
-	(*NATPoolStats)(nil),                      // 112: xpf.v1.NATPoolStats
-	(*NATRuleSetSessions)(nil),                // 113: xpf.v1.NATRuleSetSessions
-	(*GetVRRPStatusRequest)(nil),              // 114: xpf.v1.GetVRRPStatusRequest
-	(*GetVRRPStatusResponse)(nil),             // 115: xpf.v1.GetVRRPStatusResponse
-	(*VRRPInstanceInfo)(nil),                  // 116: xpf.v1.VRRPInstanceInfo
-	(*MatchPoliciesRequest)(nil),              // 117: xpf.v1.MatchPoliciesRequest
-	(*MatchPoliciesResponse)(nil),             // 118: xpf.v1.MatchPoliciesResponse
-	(*HostInboundAdmission)(nil),              // 119: xpf.v1.HostInboundAdmission
-	(*GetNATRuleStatsRequest)(nil),            // 120: xpf.v1.GetNATRuleStatsRequest
-	(*GetNATRuleStatsResponse)(nil),           // 121: xpf.v1.GetNATRuleStatsResponse
-	(*NATRuleStats)(nil),                      // 122: xpf.v1.NATRuleStats
-	(*GetNATDeterministicRequest)(nil),        // 123: xpf.v1.GetNATDeterministicRequest
-	(*GetNATDeterministicResponse)(nil),       // 124: xpf.v1.GetNATDeterministicResponse
-	(*CompleteRequest)(nil),                   // 125: xpf.v1.CompleteRequest
-	(*CompleteResponse)(nil),                  // 126: xpf.v1.CompleteResponse
-	(*ShowTextRequest)(nil),                   // 127: xpf.v1.ShowTextRequest
-	(*ShowTextResponse)(nil),                  // 128: xpf.v1.ShowTextResponse
-	(*GetSystemInfoRequest)(nil),              // 129: xpf.v1.GetSystemInfoRequest
-	(*GetSystemInfoResponse)(nil),             // 130: xpf.v1.GetSystemInfoResponse
-	(*SystemActionRequest)(nil),               // 131: xpf.v1.SystemActionRequest
-	(*SystemActionResponse)(nil),              // 132: xpf.v1.SystemActionResponse
-	(*MonitorPacketDropRequest)(nil),          // 133: xpf.v1.MonitorPacketDropRequest
-	(*MonitorPacketDropResponse)(nil),         // 134: xpf.v1.MonitorPacketDropResponse
-	(*MonitorInterfaceRequest)(nil),           // 135: xpf.v1.MonitorInterfaceRequest
-	(*MonitorInterfaceResponse)(nil),          // 136: xpf.v1.MonitorInterfaceResponse
-	(*GetZonePairSummaryRequest)(nil),         // 137: xpf.v1.GetZonePairSummaryRequest
-	(*ZonePairSessionSummary)(nil),            // 138: xpf.v1.ZonePairSessionSummary
-	(*GetZonePairSummaryResponse)(nil),        // 139: xpf.v1.GetZonePairSummaryResponse
-	(*GetClusterHAStateRequest)(nil),          // 140: xpf.v1.GetClusterHAStateRequest
-	(*ClusterRGState)(nil),                    // 141: xpf.v1.ClusterRGState
-	(*GetClusterHAStateResponse)(nil),         // 142: xpf.v1.GetClusterHAStateResponse
-	nil,                                       // 143: xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
-	nil,                                       // 144: xpf.v1.ScreenInfo.ThresholdsEntry
+	(*HostInboundApplied)(nil),                // 52: xpf.v1.HostInboundApplied
+	(*InterfaceHostInbound)(nil),              // 53: xpf.v1.InterfaceHostInbound
+	(*GetPoliciesRequest)(nil),                // 54: xpf.v1.GetPoliciesRequest
+	(*GetPoliciesResponse)(nil),               // 55: xpf.v1.GetPoliciesResponse
+	(*PolicyInfo)(nil),                        // 56: xpf.v1.PolicyInfo
+	(*PolicyRule)(nil),                        // 57: xpf.v1.PolicyRule
+	(*GetSessionsRequest)(nil),                // 58: xpf.v1.GetSessionsRequest
+	(*GetSessionsResponse)(nil),               // 59: xpf.v1.GetSessionsResponse
+	(*SessionEntry)(nil),                      // 60: xpf.v1.SessionEntry
+	(*GetSessionSummaryRequest)(nil),          // 61: xpf.v1.GetSessionSummaryRequest
+	(*GetSessionSummaryResponse)(nil),         // 62: xpf.v1.GetSessionSummaryResponse
+	(*GetNATSourceRequest)(nil),               // 63: xpf.v1.GetNATSourceRequest
+	(*GetNATSourceResponse)(nil),              // 64: xpf.v1.GetNATSourceResponse
+	(*NATSourceInfo)(nil),                     // 65: xpf.v1.NATSourceInfo
+	(*GetNATDestinationRequest)(nil),          // 66: xpf.v1.GetNATDestinationRequest
+	(*GetNATDestinationResponse)(nil),         // 67: xpf.v1.GetNATDestinationResponse
+	(*NATDestPoolInfo)(nil),                   // 68: xpf.v1.NATDestPoolInfo
+	(*NATDestInfo)(nil),                       // 69: xpf.v1.NATDestInfo
+	(*GetScreenRequest)(nil),                  // 70: xpf.v1.GetScreenRequest
+	(*GetScreenResponse)(nil),                 // 71: xpf.v1.GetScreenResponse
+	(*ScreenInfo)(nil),                        // 72: xpf.v1.ScreenInfo
+	(*GetEventsRequest)(nil),                  // 73: xpf.v1.GetEventsRequest
+	(*GetEventsResponse)(nil),                 // 74: xpf.v1.GetEventsResponse
+	(*EventEntry)(nil),                        // 75: xpf.v1.EventEntry
+	(*GetInterfacesRequest)(nil),              // 76: xpf.v1.GetInterfacesRequest
+	(*GetInterfacesResponse)(nil),             // 77: xpf.v1.GetInterfacesResponse
+	(*InterfaceInfo)(nil),                     // 78: xpf.v1.InterfaceInfo
+	(*ShowInterfacesDetailRequest)(nil),       // 79: xpf.v1.ShowInterfacesDetailRequest
+	(*ShowInterfacesDetailResponse)(nil),      // 80: xpf.v1.ShowInterfacesDetailResponse
+	(*GetDHCPLeasesRequest)(nil),              // 81: xpf.v1.GetDHCPLeasesRequest
+	(*GetDHCPLeasesResponse)(nil),             // 82: xpf.v1.GetDHCPLeasesResponse
+	(*DHCPLeaseInfo)(nil),                     // 83: xpf.v1.DHCPLeaseInfo
+	(*DHCPDelegatedPrefix)(nil),               // 84: xpf.v1.DHCPDelegatedPrefix
+	(*GetDHCPClientIdentifiersRequest)(nil),   // 85: xpf.v1.GetDHCPClientIdentifiersRequest
+	(*GetDHCPClientIdentifiersResponse)(nil),  // 86: xpf.v1.GetDHCPClientIdentifiersResponse
+	(*DHCPClientIdentifierInfo)(nil),          // 87: xpf.v1.DHCPClientIdentifierInfo
+	(*ClearDHCPClientIdentifierRequest)(nil),  // 88: xpf.v1.ClearDHCPClientIdentifierRequest
+	(*ClearDHCPClientIdentifierResponse)(nil), // 89: xpf.v1.ClearDHCPClientIdentifierResponse
+	(*GetRoutesRequest)(nil),                  // 90: xpf.v1.GetRoutesRequest
+	(*GetRoutesResponse)(nil),                 // 91: xpf.v1.GetRoutesResponse
+	(*RouteInfo)(nil),                         // 92: xpf.v1.RouteInfo
+	(*GetOSPFStatusRequest)(nil),              // 93: xpf.v1.GetOSPFStatusRequest
+	(*GetOSPFStatusResponse)(nil),             // 94: xpf.v1.GetOSPFStatusResponse
+	(*GetBGPStatusRequest)(nil),               // 95: xpf.v1.GetBGPStatusRequest
+	(*GetBGPStatusResponse)(nil),              // 96: xpf.v1.GetBGPStatusResponse
+	(*GetRIPStatusRequest)(nil),               // 97: xpf.v1.GetRIPStatusRequest
+	(*GetRIPStatusResponse)(nil),              // 98: xpf.v1.GetRIPStatusResponse
+	(*GetISISStatusRequest)(nil),              // 99: xpf.v1.GetISISStatusRequest
+	(*GetISISStatusResponse)(nil),             // 100: xpf.v1.GetISISStatusResponse
+	(*GetIPsecSARequest)(nil),                 // 101: xpf.v1.GetIPsecSARequest
+	(*GetIPsecSAResponse)(nil),                // 102: xpf.v1.GetIPsecSAResponse
+	(*PingRequest)(nil),                       // 103: xpf.v1.PingRequest
+	(*PingResponse)(nil),                      // 104: xpf.v1.PingResponse
+	(*TracerouteRequest)(nil),                 // 105: xpf.v1.TracerouteRequest
+	(*TracerouteResponse)(nil),                // 106: xpf.v1.TracerouteResponse
+	(*ClearSessionsRequest)(nil),              // 107: xpf.v1.ClearSessionsRequest
+	(*ClearSessionsResponse)(nil),             // 108: xpf.v1.ClearSessionsResponse
+	(*ClearCountersRequest)(nil),              // 109: xpf.v1.ClearCountersRequest
+	(*ClearCountersResponse)(nil),             // 110: xpf.v1.ClearCountersResponse
+	(*GetNATPoolStatsRequest)(nil),            // 111: xpf.v1.GetNATPoolStatsRequest
+	(*GetNATPoolStatsResponse)(nil),           // 112: xpf.v1.GetNATPoolStatsResponse
+	(*NATPoolStats)(nil),                      // 113: xpf.v1.NATPoolStats
+	(*NATRuleSetSessions)(nil),                // 114: xpf.v1.NATRuleSetSessions
+	(*GetVRRPStatusRequest)(nil),              // 115: xpf.v1.GetVRRPStatusRequest
+	(*GetVRRPStatusResponse)(nil),             // 116: xpf.v1.GetVRRPStatusResponse
+	(*VRRPInstanceInfo)(nil),                  // 117: xpf.v1.VRRPInstanceInfo
+	(*MatchPoliciesRequest)(nil),              // 118: xpf.v1.MatchPoliciesRequest
+	(*MatchPoliciesResponse)(nil),             // 119: xpf.v1.MatchPoliciesResponse
+	(*HostInboundAdmission)(nil),              // 120: xpf.v1.HostInboundAdmission
+	(*GetNATRuleStatsRequest)(nil),            // 121: xpf.v1.GetNATRuleStatsRequest
+	(*GetNATRuleStatsResponse)(nil),           // 122: xpf.v1.GetNATRuleStatsResponse
+	(*NATRuleStats)(nil),                      // 123: xpf.v1.NATRuleStats
+	(*GetNATDeterministicRequest)(nil),        // 124: xpf.v1.GetNATDeterministicRequest
+	(*GetNATDeterministicResponse)(nil),       // 125: xpf.v1.GetNATDeterministicResponse
+	(*CompleteRequest)(nil),                   // 126: xpf.v1.CompleteRequest
+	(*CompleteResponse)(nil),                  // 127: xpf.v1.CompleteResponse
+	(*ShowTextRequest)(nil),                   // 128: xpf.v1.ShowTextRequest
+	(*ShowTextResponse)(nil),                  // 129: xpf.v1.ShowTextResponse
+	(*GetSystemInfoRequest)(nil),              // 130: xpf.v1.GetSystemInfoRequest
+	(*GetSystemInfoResponse)(nil),             // 131: xpf.v1.GetSystemInfoResponse
+	(*SystemActionRequest)(nil),               // 132: xpf.v1.SystemActionRequest
+	(*SystemActionResponse)(nil),              // 133: xpf.v1.SystemActionResponse
+	(*MonitorPacketDropRequest)(nil),          // 134: xpf.v1.MonitorPacketDropRequest
+	(*MonitorPacketDropResponse)(nil),         // 135: xpf.v1.MonitorPacketDropResponse
+	(*MonitorInterfaceRequest)(nil),           // 136: xpf.v1.MonitorInterfaceRequest
+	(*MonitorInterfaceResponse)(nil),          // 137: xpf.v1.MonitorInterfaceResponse
+	(*GetZonePairSummaryRequest)(nil),         // 138: xpf.v1.GetZonePairSummaryRequest
+	(*ZonePairSessionSummary)(nil),            // 139: xpf.v1.ZonePairSessionSummary
+	(*GetZonePairSummaryResponse)(nil),        // 140: xpf.v1.GetZonePairSummaryResponse
+	(*GetClusterHAStateRequest)(nil),          // 141: xpf.v1.GetClusterHAStateRequest
+	(*ClusterRGState)(nil),                    // 142: xpf.v1.ClusterRGState
+	(*GetClusterHAStateResponse)(nil),         // 143: xpf.v1.GetClusterHAStateResponse
+	nil,                                       // 144: xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
+	nil,                                       // 145: xpf.v1.ScreenInfo.ThresholdsEntry
 }
 var file_xpf_proto_depIdxs = []int32{
 	0,   // 0: xpf.v1.ShowConfigRequest.format:type_name -> xpf.v1.ConfigFormat
@@ -11622,158 +11738,159 @@ var file_xpf_proto_depIdxs = []int32{
 	40,  // 3: xpf.v1.ListHistoryResponse.entries:type_name -> xpf.v1.HistoryEntry
 	45,  // 4: xpf.v1.GetD11AttestationLedgerResponse.records:type_name -> xpf.v1.D11LedgerRecord
 	46,  // 5: xpf.v1.GetD11AttestationLedgerResponse.failures:type_name -> xpf.v1.D11LedgerFailure
-	143, // 6: xpf.v1.GetGlobalStatsResponse.screen_drop_details:type_name -> xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
+	144, // 6: xpf.v1.GetGlobalStatsResponse.screen_drop_details:type_name -> xpf.v1.GetGlobalStatsResponse.ScreenDropDetailsEntry
 	51,  // 7: xpf.v1.GetZonesResponse.zones:type_name -> xpf.v1.ZoneInfo
-	52,  // 8: xpf.v1.ZoneInfo.interface_host_inbound:type_name -> xpf.v1.InterfaceHostInbound
+	53,  // 8: xpf.v1.ZoneInfo.interface_host_inbound:type_name -> xpf.v1.InterfaceHostInbound
 	3,   // 9: xpf.v1.ZoneInfo.per_zone_counter_availability:type_name -> xpf.v1.ZoneCounterAvailability
 	7,   // 10: xpf.v1.ZoneInfo.quarantine_state:type_name -> xpf.v1.ZoneQuarantineState
 	8,   // 11: xpf.v1.ZoneInfo.screen_disposition:type_name -> xpf.v1.ZoneScreenDisposition
-	55,  // 12: xpf.v1.GetPoliciesResponse.policies:type_name -> xpf.v1.PolicyInfo
-	56,  // 13: xpf.v1.PolicyInfo.rules:type_name -> xpf.v1.PolicyRule
-	59,  // 14: xpf.v1.GetSessionsResponse.sessions:type_name -> xpf.v1.SessionEntry
-	58,  // 15: xpf.v1.GetSessionsResponse.peer:type_name -> xpf.v1.GetSessionsResponse
-	6,   // 16: xpf.v1.GetSessionsResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
-	61,  // 17: xpf.v1.GetSessionSummaryResponse.peer:type_name -> xpf.v1.GetSessionSummaryResponse
-	6,   // 18: xpf.v1.GetSessionSummaryResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
-	64,  // 19: xpf.v1.GetNATSourceResponse.rules:type_name -> xpf.v1.NATSourceInfo
-	68,  // 20: xpf.v1.GetNATDestinationResponse.rules:type_name -> xpf.v1.NATDestInfo
-	113, // 21: xpf.v1.GetNATDestinationResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
-	67,  // 22: xpf.v1.GetNATDestinationResponse.pools:type_name -> xpf.v1.NATDestPoolInfo
-	71,  // 23: xpf.v1.GetScreenResponse.screens:type_name -> xpf.v1.ScreenInfo
-	144, // 24: xpf.v1.ScreenInfo.thresholds:type_name -> xpf.v1.ScreenInfo.ThresholdsEntry
-	74,  // 25: xpf.v1.GetEventsResponse.events:type_name -> xpf.v1.EventEntry
-	77,  // 26: xpf.v1.GetInterfacesResponse.interfaces:type_name -> xpf.v1.InterfaceInfo
-	82,  // 27: xpf.v1.GetDHCPLeasesResponse.leases:type_name -> xpf.v1.DHCPLeaseInfo
-	83,  // 28: xpf.v1.DHCPLeaseInfo.delegated_prefixes:type_name -> xpf.v1.DHCPDelegatedPrefix
-	86,  // 29: xpf.v1.GetDHCPClientIdentifiersResponse.identifiers:type_name -> xpf.v1.DHCPClientIdentifierInfo
-	91,  // 30: xpf.v1.GetRoutesResponse.routes:type_name -> xpf.v1.RouteInfo
-	112, // 31: xpf.v1.GetNATPoolStatsResponse.pools:type_name -> xpf.v1.NATPoolStats
-	113, // 32: xpf.v1.GetNATPoolStatsResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
-	116, // 33: xpf.v1.GetVRRPStatusResponse.instances:type_name -> xpf.v1.VRRPInstanceInfo
-	119, // 34: xpf.v1.MatchPoliciesResponse.host_inbound:type_name -> xpf.v1.HostInboundAdmission
-	4,   // 35: xpf.v1.HostInboundAdmission.status:type_name -> xpf.v1.HostInboundAdmissionStatus
-	122, // 36: xpf.v1.GetNATRuleStatsResponse.rules:type_name -> xpf.v1.NATRuleStats
-	5,   // 37: xpf.v1.GetNATDeterministicRequest.direction:type_name -> xpf.v1.NATDeterministicDirection
-	2,   // 38: xpf.v1.MonitorInterfaceRequest.summary_mode:type_name -> xpf.v1.MonitorInterfaceSummaryMode
-	138, // 39: xpf.v1.GetZonePairSummaryResponse.zone_pairs:type_name -> xpf.v1.ZonePairSessionSummary
-	139, // 40: xpf.v1.GetZonePairSummaryResponse.peer:type_name -> xpf.v1.GetZonePairSummaryResponse
-	6,   // 41: xpf.v1.GetZonePairSummaryResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
-	9,   // 42: xpf.v1.ClusterRGState.local_state:type_name -> xpf.v1.RGNodeState
-	9,   // 43: xpf.v1.ClusterRGState.peer_state:type_name -> xpf.v1.RGNodeState
-	141, // 44: xpf.v1.GetClusterHAStateResponse.redundancy_groups:type_name -> xpf.v1.ClusterRGState
-	10,  // 45: xpf.v1.BpfrxService.EnterConfigure:input_type -> xpf.v1.EnterConfigureRequest
-	12,  // 46: xpf.v1.BpfrxService.ExitConfigure:input_type -> xpf.v1.ExitConfigureRequest
-	14,  // 47: xpf.v1.BpfrxService.GetConfigModeStatus:input_type -> xpf.v1.GetConfigModeStatusRequest
-	16,  // 48: xpf.v1.BpfrxService.Set:input_type -> xpf.v1.SetRequest
-	18,  // 49: xpf.v1.BpfrxService.Delete:input_type -> xpf.v1.DeleteRequest
-	20,  // 50: xpf.v1.BpfrxService.Load:input_type -> xpf.v1.LoadRequest
-	22,  // 51: xpf.v1.BpfrxService.Commit:input_type -> xpf.v1.CommitRequest
-	24,  // 52: xpf.v1.BpfrxService.CommitCheck:input_type -> xpf.v1.CommitCheckRequest
-	26,  // 53: xpf.v1.BpfrxService.CommitConfirmed:input_type -> xpf.v1.CommitConfirmedRequest
-	28,  // 54: xpf.v1.BpfrxService.ConfirmCommit:input_type -> xpf.v1.ConfirmCommitRequest
-	30,  // 55: xpf.v1.BpfrxService.Rollback:input_type -> xpf.v1.RollbackRequest
-	32,  // 56: xpf.v1.BpfrxService.ShowConfig:input_type -> xpf.v1.ShowConfigRequest
-	34,  // 57: xpf.v1.BpfrxService.ShowCompare:input_type -> xpf.v1.ShowCompareRequest
-	36,  // 58: xpf.v1.BpfrxService.ShowRollback:input_type -> xpf.v1.ShowRollbackRequest
-	38,  // 59: xpf.v1.BpfrxService.ListHistory:input_type -> xpf.v1.ListHistoryRequest
-	41,  // 60: xpf.v1.BpfrxService.GetStatus:input_type -> xpf.v1.GetStatusRequest
-	47,  // 61: xpf.v1.BpfrxService.GetGlobalStats:input_type -> xpf.v1.GetGlobalStatsRequest
-	49,  // 62: xpf.v1.BpfrxService.GetZones:input_type -> xpf.v1.GetZonesRequest
-	53,  // 63: xpf.v1.BpfrxService.GetPolicies:input_type -> xpf.v1.GetPoliciesRequest
-	57,  // 64: xpf.v1.BpfrxService.GetSessions:input_type -> xpf.v1.GetSessionsRequest
-	60,  // 65: xpf.v1.BpfrxService.GetSessionSummary:input_type -> xpf.v1.GetSessionSummaryRequest
-	137, // 66: xpf.v1.BpfrxService.GetZonePairSummary:input_type -> xpf.v1.GetZonePairSummaryRequest
-	62,  // 67: xpf.v1.BpfrxService.GetNATSource:input_type -> xpf.v1.GetNATSourceRequest
-	65,  // 68: xpf.v1.BpfrxService.GetNATDestination:input_type -> xpf.v1.GetNATDestinationRequest
-	69,  // 69: xpf.v1.BpfrxService.GetScreen:input_type -> xpf.v1.GetScreenRequest
-	72,  // 70: xpf.v1.BpfrxService.GetEvents:input_type -> xpf.v1.GetEventsRequest
-	43,  // 71: xpf.v1.BpfrxService.GetD11AttestationLedger:input_type -> xpf.v1.GetD11AttestationLedgerRequest
-	75,  // 72: xpf.v1.BpfrxService.GetInterfaces:input_type -> xpf.v1.GetInterfacesRequest
-	78,  // 73: xpf.v1.BpfrxService.ShowInterfacesDetail:input_type -> xpf.v1.ShowInterfacesDetailRequest
-	80,  // 74: xpf.v1.BpfrxService.GetDHCPLeases:input_type -> xpf.v1.GetDHCPLeasesRequest
-	84,  // 75: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:input_type -> xpf.v1.GetDHCPClientIdentifiersRequest
-	89,  // 76: xpf.v1.BpfrxService.GetRoutes:input_type -> xpf.v1.GetRoutesRequest
-	92,  // 77: xpf.v1.BpfrxService.GetOSPFStatus:input_type -> xpf.v1.GetOSPFStatusRequest
-	94,  // 78: xpf.v1.BpfrxService.GetBGPStatus:input_type -> xpf.v1.GetBGPStatusRequest
-	96,  // 79: xpf.v1.BpfrxService.GetRIPStatus:input_type -> xpf.v1.GetRIPStatusRequest
-	98,  // 80: xpf.v1.BpfrxService.GetISISStatus:input_type -> xpf.v1.GetISISStatusRequest
-	100, // 81: xpf.v1.BpfrxService.GetIPsecSA:input_type -> xpf.v1.GetIPsecSARequest
-	110, // 82: xpf.v1.BpfrxService.GetNATPoolStats:input_type -> xpf.v1.GetNATPoolStatsRequest
-	120, // 83: xpf.v1.BpfrxService.GetNATRuleStats:input_type -> xpf.v1.GetNATRuleStatsRequest
-	123, // 84: xpf.v1.BpfrxService.GetNATDeterministic:input_type -> xpf.v1.GetNATDeterministicRequest
-	114, // 85: xpf.v1.BpfrxService.GetVRRPStatus:input_type -> xpf.v1.GetVRRPStatusRequest
-	117, // 86: xpf.v1.BpfrxService.MatchPolicies:input_type -> xpf.v1.MatchPoliciesRequest
-	102, // 87: xpf.v1.BpfrxService.Ping:input_type -> xpf.v1.PingRequest
-	104, // 88: xpf.v1.BpfrxService.Traceroute:input_type -> xpf.v1.TracerouteRequest
-	133, // 89: xpf.v1.BpfrxService.MonitorPacketDrop:input_type -> xpf.v1.MonitorPacketDropRequest
-	135, // 90: xpf.v1.BpfrxService.MonitorInterface:input_type -> xpf.v1.MonitorInterfaceRequest
-	106, // 91: xpf.v1.BpfrxService.ClearSessions:input_type -> xpf.v1.ClearSessionsRequest
-	108, // 92: xpf.v1.BpfrxService.ClearCounters:input_type -> xpf.v1.ClearCountersRequest
-	87,  // 93: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:input_type -> xpf.v1.ClearDHCPClientIdentifierRequest
-	127, // 94: xpf.v1.BpfrxService.ShowText:input_type -> xpf.v1.ShowTextRequest
-	129, // 95: xpf.v1.BpfrxService.GetSystemInfo:input_type -> xpf.v1.GetSystemInfoRequest
-	131, // 96: xpf.v1.BpfrxService.SystemAction:input_type -> xpf.v1.SystemActionRequest
-	125, // 97: xpf.v1.BpfrxService.Complete:input_type -> xpf.v1.CompleteRequest
-	140, // 98: xpf.v1.BpfrxService.GetClusterHAState:input_type -> xpf.v1.GetClusterHAStateRequest
-	11,  // 99: xpf.v1.BpfrxService.EnterConfigure:output_type -> xpf.v1.EnterConfigureResponse
-	13,  // 100: xpf.v1.BpfrxService.ExitConfigure:output_type -> xpf.v1.ExitConfigureResponse
-	15,  // 101: xpf.v1.BpfrxService.GetConfigModeStatus:output_type -> xpf.v1.GetConfigModeStatusResponse
-	17,  // 102: xpf.v1.BpfrxService.Set:output_type -> xpf.v1.SetResponse
-	19,  // 103: xpf.v1.BpfrxService.Delete:output_type -> xpf.v1.DeleteResponse
-	21,  // 104: xpf.v1.BpfrxService.Load:output_type -> xpf.v1.LoadResponse
-	23,  // 105: xpf.v1.BpfrxService.Commit:output_type -> xpf.v1.CommitResponse
-	25,  // 106: xpf.v1.BpfrxService.CommitCheck:output_type -> xpf.v1.CommitCheckResponse
-	27,  // 107: xpf.v1.BpfrxService.CommitConfirmed:output_type -> xpf.v1.CommitConfirmedResponse
-	29,  // 108: xpf.v1.BpfrxService.ConfirmCommit:output_type -> xpf.v1.ConfirmCommitResponse
-	31,  // 109: xpf.v1.BpfrxService.Rollback:output_type -> xpf.v1.RollbackResponse
-	33,  // 110: xpf.v1.BpfrxService.ShowConfig:output_type -> xpf.v1.ShowConfigResponse
-	35,  // 111: xpf.v1.BpfrxService.ShowCompare:output_type -> xpf.v1.ShowCompareResponse
-	37,  // 112: xpf.v1.BpfrxService.ShowRollback:output_type -> xpf.v1.ShowRollbackResponse
-	39,  // 113: xpf.v1.BpfrxService.ListHistory:output_type -> xpf.v1.ListHistoryResponse
-	42,  // 114: xpf.v1.BpfrxService.GetStatus:output_type -> xpf.v1.GetStatusResponse
-	48,  // 115: xpf.v1.BpfrxService.GetGlobalStats:output_type -> xpf.v1.GetGlobalStatsResponse
-	50,  // 116: xpf.v1.BpfrxService.GetZones:output_type -> xpf.v1.GetZonesResponse
-	54,  // 117: xpf.v1.BpfrxService.GetPolicies:output_type -> xpf.v1.GetPoliciesResponse
-	58,  // 118: xpf.v1.BpfrxService.GetSessions:output_type -> xpf.v1.GetSessionsResponse
-	61,  // 119: xpf.v1.BpfrxService.GetSessionSummary:output_type -> xpf.v1.GetSessionSummaryResponse
-	139, // 120: xpf.v1.BpfrxService.GetZonePairSummary:output_type -> xpf.v1.GetZonePairSummaryResponse
-	63,  // 121: xpf.v1.BpfrxService.GetNATSource:output_type -> xpf.v1.GetNATSourceResponse
-	66,  // 122: xpf.v1.BpfrxService.GetNATDestination:output_type -> xpf.v1.GetNATDestinationResponse
-	70,  // 123: xpf.v1.BpfrxService.GetScreen:output_type -> xpf.v1.GetScreenResponse
-	73,  // 124: xpf.v1.BpfrxService.GetEvents:output_type -> xpf.v1.GetEventsResponse
-	44,  // 125: xpf.v1.BpfrxService.GetD11AttestationLedger:output_type -> xpf.v1.GetD11AttestationLedgerResponse
-	76,  // 126: xpf.v1.BpfrxService.GetInterfaces:output_type -> xpf.v1.GetInterfacesResponse
-	79,  // 127: xpf.v1.BpfrxService.ShowInterfacesDetail:output_type -> xpf.v1.ShowInterfacesDetailResponse
-	81,  // 128: xpf.v1.BpfrxService.GetDHCPLeases:output_type -> xpf.v1.GetDHCPLeasesResponse
-	85,  // 129: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:output_type -> xpf.v1.GetDHCPClientIdentifiersResponse
-	90,  // 130: xpf.v1.BpfrxService.GetRoutes:output_type -> xpf.v1.GetRoutesResponse
-	93,  // 131: xpf.v1.BpfrxService.GetOSPFStatus:output_type -> xpf.v1.GetOSPFStatusResponse
-	95,  // 132: xpf.v1.BpfrxService.GetBGPStatus:output_type -> xpf.v1.GetBGPStatusResponse
-	97,  // 133: xpf.v1.BpfrxService.GetRIPStatus:output_type -> xpf.v1.GetRIPStatusResponse
-	99,  // 134: xpf.v1.BpfrxService.GetISISStatus:output_type -> xpf.v1.GetISISStatusResponse
-	101, // 135: xpf.v1.BpfrxService.GetIPsecSA:output_type -> xpf.v1.GetIPsecSAResponse
-	111, // 136: xpf.v1.BpfrxService.GetNATPoolStats:output_type -> xpf.v1.GetNATPoolStatsResponse
-	121, // 137: xpf.v1.BpfrxService.GetNATRuleStats:output_type -> xpf.v1.GetNATRuleStatsResponse
-	124, // 138: xpf.v1.BpfrxService.GetNATDeterministic:output_type -> xpf.v1.GetNATDeterministicResponse
-	115, // 139: xpf.v1.BpfrxService.GetVRRPStatus:output_type -> xpf.v1.GetVRRPStatusResponse
-	118, // 140: xpf.v1.BpfrxService.MatchPolicies:output_type -> xpf.v1.MatchPoliciesResponse
-	103, // 141: xpf.v1.BpfrxService.Ping:output_type -> xpf.v1.PingResponse
-	105, // 142: xpf.v1.BpfrxService.Traceroute:output_type -> xpf.v1.TracerouteResponse
-	134, // 143: xpf.v1.BpfrxService.MonitorPacketDrop:output_type -> xpf.v1.MonitorPacketDropResponse
-	136, // 144: xpf.v1.BpfrxService.MonitorInterface:output_type -> xpf.v1.MonitorInterfaceResponse
-	107, // 145: xpf.v1.BpfrxService.ClearSessions:output_type -> xpf.v1.ClearSessionsResponse
-	109, // 146: xpf.v1.BpfrxService.ClearCounters:output_type -> xpf.v1.ClearCountersResponse
-	88,  // 147: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:output_type -> xpf.v1.ClearDHCPClientIdentifierResponse
-	128, // 148: xpf.v1.BpfrxService.ShowText:output_type -> xpf.v1.ShowTextResponse
-	130, // 149: xpf.v1.BpfrxService.GetSystemInfo:output_type -> xpf.v1.GetSystemInfoResponse
-	132, // 150: xpf.v1.BpfrxService.SystemAction:output_type -> xpf.v1.SystemActionResponse
-	126, // 151: xpf.v1.BpfrxService.Complete:output_type -> xpf.v1.CompleteResponse
-	142, // 152: xpf.v1.BpfrxService.GetClusterHAState:output_type -> xpf.v1.GetClusterHAStateResponse
-	99,  // [99:153] is the sub-list for method output_type
-	45,  // [45:99] is the sub-list for method input_type
-	45,  // [45:45] is the sub-list for extension type_name
-	45,  // [45:45] is the sub-list for extension extendee
-	0,   // [0:45] is the sub-list for field type_name
+	52,  // 12: xpf.v1.ZoneInfo.host_inbound_applied:type_name -> xpf.v1.HostInboundApplied
+	56,  // 13: xpf.v1.GetPoliciesResponse.policies:type_name -> xpf.v1.PolicyInfo
+	57,  // 14: xpf.v1.PolicyInfo.rules:type_name -> xpf.v1.PolicyRule
+	60,  // 15: xpf.v1.GetSessionsResponse.sessions:type_name -> xpf.v1.SessionEntry
+	59,  // 16: xpf.v1.GetSessionsResponse.peer:type_name -> xpf.v1.GetSessionsResponse
+	6,   // 17: xpf.v1.GetSessionsResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
+	62,  // 18: xpf.v1.GetSessionSummaryResponse.peer:type_name -> xpf.v1.GetSessionSummaryResponse
+	6,   // 19: xpf.v1.GetSessionSummaryResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
+	65,  // 20: xpf.v1.GetNATSourceResponse.rules:type_name -> xpf.v1.NATSourceInfo
+	69,  // 21: xpf.v1.GetNATDestinationResponse.rules:type_name -> xpf.v1.NATDestInfo
+	114, // 22: xpf.v1.GetNATDestinationResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
+	68,  // 23: xpf.v1.GetNATDestinationResponse.pools:type_name -> xpf.v1.NATDestPoolInfo
+	72,  // 24: xpf.v1.GetScreenResponse.screens:type_name -> xpf.v1.ScreenInfo
+	145, // 25: xpf.v1.ScreenInfo.thresholds:type_name -> xpf.v1.ScreenInfo.ThresholdsEntry
+	75,  // 26: xpf.v1.GetEventsResponse.events:type_name -> xpf.v1.EventEntry
+	78,  // 27: xpf.v1.GetInterfacesResponse.interfaces:type_name -> xpf.v1.InterfaceInfo
+	83,  // 28: xpf.v1.GetDHCPLeasesResponse.leases:type_name -> xpf.v1.DHCPLeaseInfo
+	84,  // 29: xpf.v1.DHCPLeaseInfo.delegated_prefixes:type_name -> xpf.v1.DHCPDelegatedPrefix
+	87,  // 30: xpf.v1.GetDHCPClientIdentifiersResponse.identifiers:type_name -> xpf.v1.DHCPClientIdentifierInfo
+	92,  // 31: xpf.v1.GetRoutesResponse.routes:type_name -> xpf.v1.RouteInfo
+	113, // 32: xpf.v1.GetNATPoolStatsResponse.pools:type_name -> xpf.v1.NATPoolStats
+	114, // 33: xpf.v1.GetNATPoolStatsResponse.rule_set_sessions:type_name -> xpf.v1.NATRuleSetSessions
+	117, // 34: xpf.v1.GetVRRPStatusResponse.instances:type_name -> xpf.v1.VRRPInstanceInfo
+	120, // 35: xpf.v1.MatchPoliciesResponse.host_inbound:type_name -> xpf.v1.HostInboundAdmission
+	4,   // 36: xpf.v1.HostInboundAdmission.status:type_name -> xpf.v1.HostInboundAdmissionStatus
+	123, // 37: xpf.v1.GetNATRuleStatsResponse.rules:type_name -> xpf.v1.NATRuleStats
+	5,   // 38: xpf.v1.GetNATDeterministicRequest.direction:type_name -> xpf.v1.NATDeterministicDirection
+	2,   // 39: xpf.v1.MonitorInterfaceRequest.summary_mode:type_name -> xpf.v1.MonitorInterfaceSummaryMode
+	139, // 40: xpf.v1.GetZonePairSummaryResponse.zone_pairs:type_name -> xpf.v1.ZonePairSessionSummary
+	140, // 41: xpf.v1.GetZonePairSummaryResponse.peer:type_name -> xpf.v1.GetZonePairSummaryResponse
+	6,   // 42: xpf.v1.GetZonePairSummaryResponse.peer_status:type_name -> xpf.v1.PeerFetchStatus
+	9,   // 43: xpf.v1.ClusterRGState.local_state:type_name -> xpf.v1.RGNodeState
+	9,   // 44: xpf.v1.ClusterRGState.peer_state:type_name -> xpf.v1.RGNodeState
+	142, // 45: xpf.v1.GetClusterHAStateResponse.redundancy_groups:type_name -> xpf.v1.ClusterRGState
+	10,  // 46: xpf.v1.BpfrxService.EnterConfigure:input_type -> xpf.v1.EnterConfigureRequest
+	12,  // 47: xpf.v1.BpfrxService.ExitConfigure:input_type -> xpf.v1.ExitConfigureRequest
+	14,  // 48: xpf.v1.BpfrxService.GetConfigModeStatus:input_type -> xpf.v1.GetConfigModeStatusRequest
+	16,  // 49: xpf.v1.BpfrxService.Set:input_type -> xpf.v1.SetRequest
+	18,  // 50: xpf.v1.BpfrxService.Delete:input_type -> xpf.v1.DeleteRequest
+	20,  // 51: xpf.v1.BpfrxService.Load:input_type -> xpf.v1.LoadRequest
+	22,  // 52: xpf.v1.BpfrxService.Commit:input_type -> xpf.v1.CommitRequest
+	24,  // 53: xpf.v1.BpfrxService.CommitCheck:input_type -> xpf.v1.CommitCheckRequest
+	26,  // 54: xpf.v1.BpfrxService.CommitConfirmed:input_type -> xpf.v1.CommitConfirmedRequest
+	28,  // 55: xpf.v1.BpfrxService.ConfirmCommit:input_type -> xpf.v1.ConfirmCommitRequest
+	30,  // 56: xpf.v1.BpfrxService.Rollback:input_type -> xpf.v1.RollbackRequest
+	32,  // 57: xpf.v1.BpfrxService.ShowConfig:input_type -> xpf.v1.ShowConfigRequest
+	34,  // 58: xpf.v1.BpfrxService.ShowCompare:input_type -> xpf.v1.ShowCompareRequest
+	36,  // 59: xpf.v1.BpfrxService.ShowRollback:input_type -> xpf.v1.ShowRollbackRequest
+	38,  // 60: xpf.v1.BpfrxService.ListHistory:input_type -> xpf.v1.ListHistoryRequest
+	41,  // 61: xpf.v1.BpfrxService.GetStatus:input_type -> xpf.v1.GetStatusRequest
+	47,  // 62: xpf.v1.BpfrxService.GetGlobalStats:input_type -> xpf.v1.GetGlobalStatsRequest
+	49,  // 63: xpf.v1.BpfrxService.GetZones:input_type -> xpf.v1.GetZonesRequest
+	54,  // 64: xpf.v1.BpfrxService.GetPolicies:input_type -> xpf.v1.GetPoliciesRequest
+	58,  // 65: xpf.v1.BpfrxService.GetSessions:input_type -> xpf.v1.GetSessionsRequest
+	61,  // 66: xpf.v1.BpfrxService.GetSessionSummary:input_type -> xpf.v1.GetSessionSummaryRequest
+	138, // 67: xpf.v1.BpfrxService.GetZonePairSummary:input_type -> xpf.v1.GetZonePairSummaryRequest
+	63,  // 68: xpf.v1.BpfrxService.GetNATSource:input_type -> xpf.v1.GetNATSourceRequest
+	66,  // 69: xpf.v1.BpfrxService.GetNATDestination:input_type -> xpf.v1.GetNATDestinationRequest
+	70,  // 70: xpf.v1.BpfrxService.GetScreen:input_type -> xpf.v1.GetScreenRequest
+	73,  // 71: xpf.v1.BpfrxService.GetEvents:input_type -> xpf.v1.GetEventsRequest
+	43,  // 72: xpf.v1.BpfrxService.GetD11AttestationLedger:input_type -> xpf.v1.GetD11AttestationLedgerRequest
+	76,  // 73: xpf.v1.BpfrxService.GetInterfaces:input_type -> xpf.v1.GetInterfacesRequest
+	79,  // 74: xpf.v1.BpfrxService.ShowInterfacesDetail:input_type -> xpf.v1.ShowInterfacesDetailRequest
+	81,  // 75: xpf.v1.BpfrxService.GetDHCPLeases:input_type -> xpf.v1.GetDHCPLeasesRequest
+	85,  // 76: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:input_type -> xpf.v1.GetDHCPClientIdentifiersRequest
+	90,  // 77: xpf.v1.BpfrxService.GetRoutes:input_type -> xpf.v1.GetRoutesRequest
+	93,  // 78: xpf.v1.BpfrxService.GetOSPFStatus:input_type -> xpf.v1.GetOSPFStatusRequest
+	95,  // 79: xpf.v1.BpfrxService.GetBGPStatus:input_type -> xpf.v1.GetBGPStatusRequest
+	97,  // 80: xpf.v1.BpfrxService.GetRIPStatus:input_type -> xpf.v1.GetRIPStatusRequest
+	99,  // 81: xpf.v1.BpfrxService.GetISISStatus:input_type -> xpf.v1.GetISISStatusRequest
+	101, // 82: xpf.v1.BpfrxService.GetIPsecSA:input_type -> xpf.v1.GetIPsecSARequest
+	111, // 83: xpf.v1.BpfrxService.GetNATPoolStats:input_type -> xpf.v1.GetNATPoolStatsRequest
+	121, // 84: xpf.v1.BpfrxService.GetNATRuleStats:input_type -> xpf.v1.GetNATRuleStatsRequest
+	124, // 85: xpf.v1.BpfrxService.GetNATDeterministic:input_type -> xpf.v1.GetNATDeterministicRequest
+	115, // 86: xpf.v1.BpfrxService.GetVRRPStatus:input_type -> xpf.v1.GetVRRPStatusRequest
+	118, // 87: xpf.v1.BpfrxService.MatchPolicies:input_type -> xpf.v1.MatchPoliciesRequest
+	103, // 88: xpf.v1.BpfrxService.Ping:input_type -> xpf.v1.PingRequest
+	105, // 89: xpf.v1.BpfrxService.Traceroute:input_type -> xpf.v1.TracerouteRequest
+	134, // 90: xpf.v1.BpfrxService.MonitorPacketDrop:input_type -> xpf.v1.MonitorPacketDropRequest
+	136, // 91: xpf.v1.BpfrxService.MonitorInterface:input_type -> xpf.v1.MonitorInterfaceRequest
+	107, // 92: xpf.v1.BpfrxService.ClearSessions:input_type -> xpf.v1.ClearSessionsRequest
+	109, // 93: xpf.v1.BpfrxService.ClearCounters:input_type -> xpf.v1.ClearCountersRequest
+	88,  // 94: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:input_type -> xpf.v1.ClearDHCPClientIdentifierRequest
+	128, // 95: xpf.v1.BpfrxService.ShowText:input_type -> xpf.v1.ShowTextRequest
+	130, // 96: xpf.v1.BpfrxService.GetSystemInfo:input_type -> xpf.v1.GetSystemInfoRequest
+	132, // 97: xpf.v1.BpfrxService.SystemAction:input_type -> xpf.v1.SystemActionRequest
+	126, // 98: xpf.v1.BpfrxService.Complete:input_type -> xpf.v1.CompleteRequest
+	141, // 99: xpf.v1.BpfrxService.GetClusterHAState:input_type -> xpf.v1.GetClusterHAStateRequest
+	11,  // 100: xpf.v1.BpfrxService.EnterConfigure:output_type -> xpf.v1.EnterConfigureResponse
+	13,  // 101: xpf.v1.BpfrxService.ExitConfigure:output_type -> xpf.v1.ExitConfigureResponse
+	15,  // 102: xpf.v1.BpfrxService.GetConfigModeStatus:output_type -> xpf.v1.GetConfigModeStatusResponse
+	17,  // 103: xpf.v1.BpfrxService.Set:output_type -> xpf.v1.SetResponse
+	19,  // 104: xpf.v1.BpfrxService.Delete:output_type -> xpf.v1.DeleteResponse
+	21,  // 105: xpf.v1.BpfrxService.Load:output_type -> xpf.v1.LoadResponse
+	23,  // 106: xpf.v1.BpfrxService.Commit:output_type -> xpf.v1.CommitResponse
+	25,  // 107: xpf.v1.BpfrxService.CommitCheck:output_type -> xpf.v1.CommitCheckResponse
+	27,  // 108: xpf.v1.BpfrxService.CommitConfirmed:output_type -> xpf.v1.CommitConfirmedResponse
+	29,  // 109: xpf.v1.BpfrxService.ConfirmCommit:output_type -> xpf.v1.ConfirmCommitResponse
+	31,  // 110: xpf.v1.BpfrxService.Rollback:output_type -> xpf.v1.RollbackResponse
+	33,  // 111: xpf.v1.BpfrxService.ShowConfig:output_type -> xpf.v1.ShowConfigResponse
+	35,  // 112: xpf.v1.BpfrxService.ShowCompare:output_type -> xpf.v1.ShowCompareResponse
+	37,  // 113: xpf.v1.BpfrxService.ShowRollback:output_type -> xpf.v1.ShowRollbackResponse
+	39,  // 114: xpf.v1.BpfrxService.ListHistory:output_type -> xpf.v1.ListHistoryResponse
+	42,  // 115: xpf.v1.BpfrxService.GetStatus:output_type -> xpf.v1.GetStatusResponse
+	48,  // 116: xpf.v1.BpfrxService.GetGlobalStats:output_type -> xpf.v1.GetGlobalStatsResponse
+	50,  // 117: xpf.v1.BpfrxService.GetZones:output_type -> xpf.v1.GetZonesResponse
+	55,  // 118: xpf.v1.BpfrxService.GetPolicies:output_type -> xpf.v1.GetPoliciesResponse
+	59,  // 119: xpf.v1.BpfrxService.GetSessions:output_type -> xpf.v1.GetSessionsResponse
+	62,  // 120: xpf.v1.BpfrxService.GetSessionSummary:output_type -> xpf.v1.GetSessionSummaryResponse
+	140, // 121: xpf.v1.BpfrxService.GetZonePairSummary:output_type -> xpf.v1.GetZonePairSummaryResponse
+	64,  // 122: xpf.v1.BpfrxService.GetNATSource:output_type -> xpf.v1.GetNATSourceResponse
+	67,  // 123: xpf.v1.BpfrxService.GetNATDestination:output_type -> xpf.v1.GetNATDestinationResponse
+	71,  // 124: xpf.v1.BpfrxService.GetScreen:output_type -> xpf.v1.GetScreenResponse
+	74,  // 125: xpf.v1.BpfrxService.GetEvents:output_type -> xpf.v1.GetEventsResponse
+	44,  // 126: xpf.v1.BpfrxService.GetD11AttestationLedger:output_type -> xpf.v1.GetD11AttestationLedgerResponse
+	77,  // 127: xpf.v1.BpfrxService.GetInterfaces:output_type -> xpf.v1.GetInterfacesResponse
+	80,  // 128: xpf.v1.BpfrxService.ShowInterfacesDetail:output_type -> xpf.v1.ShowInterfacesDetailResponse
+	82,  // 129: xpf.v1.BpfrxService.GetDHCPLeases:output_type -> xpf.v1.GetDHCPLeasesResponse
+	86,  // 130: xpf.v1.BpfrxService.GetDHCPClientIdentifiers:output_type -> xpf.v1.GetDHCPClientIdentifiersResponse
+	91,  // 131: xpf.v1.BpfrxService.GetRoutes:output_type -> xpf.v1.GetRoutesResponse
+	94,  // 132: xpf.v1.BpfrxService.GetOSPFStatus:output_type -> xpf.v1.GetOSPFStatusResponse
+	96,  // 133: xpf.v1.BpfrxService.GetBGPStatus:output_type -> xpf.v1.GetBGPStatusResponse
+	98,  // 134: xpf.v1.BpfrxService.GetRIPStatus:output_type -> xpf.v1.GetRIPStatusResponse
+	100, // 135: xpf.v1.BpfrxService.GetISISStatus:output_type -> xpf.v1.GetISISStatusResponse
+	102, // 136: xpf.v1.BpfrxService.GetIPsecSA:output_type -> xpf.v1.GetIPsecSAResponse
+	112, // 137: xpf.v1.BpfrxService.GetNATPoolStats:output_type -> xpf.v1.GetNATPoolStatsResponse
+	122, // 138: xpf.v1.BpfrxService.GetNATRuleStats:output_type -> xpf.v1.GetNATRuleStatsResponse
+	125, // 139: xpf.v1.BpfrxService.GetNATDeterministic:output_type -> xpf.v1.GetNATDeterministicResponse
+	116, // 140: xpf.v1.BpfrxService.GetVRRPStatus:output_type -> xpf.v1.GetVRRPStatusResponse
+	119, // 141: xpf.v1.BpfrxService.MatchPolicies:output_type -> xpf.v1.MatchPoliciesResponse
+	104, // 142: xpf.v1.BpfrxService.Ping:output_type -> xpf.v1.PingResponse
+	106, // 143: xpf.v1.BpfrxService.Traceroute:output_type -> xpf.v1.TracerouteResponse
+	135, // 144: xpf.v1.BpfrxService.MonitorPacketDrop:output_type -> xpf.v1.MonitorPacketDropResponse
+	137, // 145: xpf.v1.BpfrxService.MonitorInterface:output_type -> xpf.v1.MonitorInterfaceResponse
+	108, // 146: xpf.v1.BpfrxService.ClearSessions:output_type -> xpf.v1.ClearSessionsResponse
+	110, // 147: xpf.v1.BpfrxService.ClearCounters:output_type -> xpf.v1.ClearCountersResponse
+	89,  // 148: xpf.v1.BpfrxService.ClearDHCPClientIdentifier:output_type -> xpf.v1.ClearDHCPClientIdentifierResponse
+	129, // 149: xpf.v1.BpfrxService.ShowText:output_type -> xpf.v1.ShowTextResponse
+	131, // 150: xpf.v1.BpfrxService.GetSystemInfo:output_type -> xpf.v1.GetSystemInfoResponse
+	133, // 151: xpf.v1.BpfrxService.SystemAction:output_type -> xpf.v1.SystemActionResponse
+	127, // 152: xpf.v1.BpfrxService.Complete:output_type -> xpf.v1.CompleteResponse
+	143, // 153: xpf.v1.BpfrxService.GetClusterHAState:output_type -> xpf.v1.GetClusterHAStateResponse
+	100, // [100:154] is the sub-list for method output_type
+	46,  // [46:100] is the sub-list for method input_type
+	46,  // [46:46] is the sub-list for extension type_name
+	46,  // [46:46] is the sub-list for extension extendee
+	0,   // [0:46] is the sub-list for field type_name
 }
 
 func init() { file_xpf_proto_init() }
@@ -11781,18 +11898,18 @@ func file_xpf_proto_init() {
 	if File_xpf_proto != nil {
 		return
 	}
-	file_xpf_proto_msgTypes[46].OneofWrappers = []any{}
-	file_xpf_proto_msgTypes[107].OneofWrappers = []any{}
+	file_xpf_proto_msgTypes[47].OneofWrappers = []any{}
 	file_xpf_proto_msgTypes[108].OneofWrappers = []any{}
-	file_xpf_proto_msgTypes[118].OneofWrappers = []any{}
-	file_xpf_proto_msgTypes[132].OneofWrappers = []any{}
+	file_xpf_proto_msgTypes[109].OneofWrappers = []any{}
+	file_xpf_proto_msgTypes[119].OneofWrappers = []any{}
+	file_xpf_proto_msgTypes[133].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_xpf_proto_rawDesc), len(file_xpf_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   135,
+			NumMessages:   136,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

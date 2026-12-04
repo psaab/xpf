@@ -1,6 +1,8 @@
 // Package api implements the HTTP REST API and Prometheus metrics endpoint.
 package api
 
+import "github.com/psaab/xpf/pkg/hostinbound"
+
 // Response is the standard JSON response envelope.
 type Response struct {
 	Success bool   `json:"success"`
@@ -1153,9 +1155,9 @@ type HostInboundAppliedInfo struct {
 }
 
 // Applied-state values, exported so consumers compare against a constant
-// rather than a string literal that can drift.
+// rather than a string literal that can drift (#7181, #17323).
 const (
-	HostInboundAppliedNotEstablished = "not-established"
-	HostInboundAppliedCurrent        = "current"
-	HostInboundAppliedStale          = "stale"
+	HostInboundAppliedNotEstablished = hostinbound.StateNotEstablished
+	HostInboundAppliedCurrent        = hostinbound.StateCurrent
+	HostInboundAppliedStale          = hostinbound.StateStale
 )

@@ -9,6 +9,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
+	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/policymatch"
 	"github.com/psaab/xpf/pkg/zonecounters"
 )
@@ -25,6 +26,11 @@ func (c *CLI) showZonesDisplay(cfg *config.Config, detail bool, filterZone strin
 	quarantined := config.ZoneQuarantineExclusions(quarantineNames)
 	if cr != nil && config.ZoneInventoryDiffers(zoneNames, cr.ZoneIDs) {
 		fmt.Println(config.ZoneQuarantineDriftNote)
+	}
+
+	var appliedSnap hostinbound.Applied
+	if c.hostInboundAppliedFn != nil {
+		appliedSnap = c.hostInboundAppliedFn()
 	}
 
 	// #3408: surface a per-zone counter read failure as a warning AFTER all
@@ -128,6 +134,23 @@ func (c *CLI) showZonesDisplay(cfg *config.Config, detail bool, filterZone strin
 			ProtocolsLabel: "Allowed host-inbound protocols",
 		}) {
 			fmt.Println(line)
+		}
+		// #7181/#17323: the lines above are DESIRED config. Render the APPLIED
+		// kernel state right next to the stanza in BOTH non-detail and detail
+		// modes so an operator reading a default-deny posture sees whether the
+		// kernel table is current, stale, or not-established. Unwired/unknown
+		// renders nothing (absence claims nothing).
+		if appliedSnap.IsKnown() {
+			fmt.Printf("  Host-inbound applied: %s (generation %d)\n",
+				appliedSnap.StateLabel(), appliedSnap.Generation)
+			if appliedSnap.GapFenceActive {
+				fmt.Println("  Host-inbound gap fence: ACTIVE " +
+					"(an address is denied by the additive fence, not the main table)")
+			}
+			if appliedSnap.BarrierRetained {
+				fmt.Printf("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n",
+					appliedSnap.BarrierPendingDetail)
+			}
 		}
 
 		// Per-zone traffic counters (xpf extension, not in Junos)

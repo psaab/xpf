@@ -1005,6 +1005,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// box can answer "why didn't my day-0 config apply?" from the CLI they
 		// are already in instead of leaving it to curl the loopback REST API.
 		shell.SetBootstrapImportFn(d.bootstrapShowSnapshot)
+		// #7181/#17323: the APPLIED state of the host-inbound nft surface on
+		// the console, reading the exact same Daemon.HostInboundApplied latch
+		// that gRPC and REST consume so all five zone surfaces agree.
+		shell.SetHostInboundAppliedFn(d.HostInboundApplied)
 		shell.SetRPMResultsFn(func() []*rpm.ProbeResult {
 			if d.rpm != nil {
 				return d.rpm.Results()
@@ -1069,6 +1073,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// local and remote never disagree.
 		shell.SetListenersFn(d.effectiveListeners)
 		shell.SetVRRPManager(d.vrrpMgr)
+		// #17323: live embedded RA sender status for console `show ipv6
+		// router-advertisement` (parity with gRPC ShowText).
+		shell.SetRAManager(d.ra)
 		shell.SetFabricPeer(d.fabricPeerAddrs, d.clusterPeerVRFDevice)
 
 		// Set the RBAC login class for the in-process console shell (#6701).

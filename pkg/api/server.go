@@ -37,6 +37,7 @@ import (
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
 	"github.com/psaab/xpf/pkg/logging"
@@ -137,25 +138,6 @@ type CompileHealthSnapshot struct {
 // so pkg/api -> pkg/daemon stays a one-way edge (#4184). The daemon injects a
 // callback returning this; /health surfaces the day-0 config-import outcome so
 // a failed bootstrap import is visible beyond a single journald WARN.
-// HostInboundAppliedSnapshot mirrors daemon.HostInboundAppliedState without the
-// import, keeping pkg/api -> pkg/daemon a one-way edge (#4184).
-//
-// #7181: every zone projection until now rendered host-inbound from CONFIG --
-// the DESIRED state -- with no way to say whether the kernel surface enforcing
-// it is in place. Established is STICKY (a later failed render does not clear
-// it), so it must never be rendered alone as "enforcement is in force"; paired
-// with LastApplyFailed it separates never-established / current / stale.
-type HostInboundAppliedSnapshot struct {
-	Known                bool // false = the daemon could not be asked; claims NOTHING
-	Established          bool
-	Generation           uint64
-	LastApplyFailed      bool
-	LastFailureUnixSec   int64
-	GapFenceActive       bool
-	BarrierRetained      bool
-	BarrierPendingDetail string
-}
-
 type BootstrapImportSnapshot struct {
 	Status  string // "ok" | "loaded-from-db" | "rescue-fallback" | "no-config" | "credential-apply-pending" | "credential-apply-failed" | "import-failed" | ""
 	Error   string // detail when Status reports an apply failure
@@ -293,10 +275,10 @@ type Config struct {
 	// from readiness rotation. Optional; if nil, fields are omitted.
 	BinaryUpgradeStatusFn func() BinaryUpgradeStatusSnapshot
 
-	// HostInboundAppliedFn returns the #7181 APPLIED state of the host-inbound
-	// nftables surface. nil renders desired-only, exactly as before #7181 -- an
-	// unwired callback must never be reported as healthy.
-	HostInboundAppliedFn func() HostInboundAppliedSnapshot
+	// HostInboundAppliedFn returns the #7181/#17323 APPLIED state of the
+	// host-inbound nftables surface. nil renders desired-only, exactly as
+	// before #7181 -- an unwired callback must never be reported as healthy.
+	HostInboundAppliedFn func() hostinbound.Applied
 	// ConfigPersistDegradedFn surfaces the configstore's persist-degraded
 	// state via /health and the xpf_daemon_config_persist_degraded gauge
 	// (#1799, mirrors the CompileHealthFn pattern). Returning true means
@@ -822,8 +804,8 @@ type Server struct {
 	compileHealthFn       func() CompileHealthSnapshot
 	bootstrapImportFn     func() BootstrapImportSnapshot
 	binaryUpgradeStatusFn func() BinaryUpgradeStatusSnapshot
-	// #7181: applied state of the host-inbound nft surface; nil = unwired.
-	hostInboundAppliedFn                 func() HostInboundAppliedSnapshot
+	// #7181/#17323: applied state of the host-inbound nft surface; nil = unwired.
+	hostInboundAppliedFn                 func() hostinbound.Applied
 	configPersistDegradedFn              func() bool
 	earlyInputGuardSwapFailedFn          func() bool
 	configApplyDebtFn                    func() (bool, uint64, string)

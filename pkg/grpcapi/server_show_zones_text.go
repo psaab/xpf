@@ -18,6 +18,7 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/policymatch"
 	"github.com/psaab/xpf/pkg/zonecounters"
 )
@@ -67,6 +68,10 @@ func (s *Server) showZonesDetail(cfg *config.Config, filter string, buf *strings
 	cr := s.applyResult()
 	if cr != nil && config.ZoneInventoryDiffers(allZoneNames, cr.ZoneIDs) {
 		buf.WriteString(config.ZoneQuarantineDriftNote + "\n")
+	}
+	var appliedSnap hostinbound.Applied
+	if s.hostInboundAppliedFn != nil {
+		appliedSnap = s.hostInboundAppliedFn()
 	}
 	// #3408: surface a per-zone counter read failure as a warning AFTER all
 	// zones rather than silently dropping the traffic-statistics block.
@@ -147,22 +152,20 @@ func (s *Server) showZonesDetail(cfg *config.Config, filter string, buf *strings
 			buf.WriteString(line)
 			buf.WriteString("\n")
 		}
-		// #7181: the lines above are DESIRED config. This one is what the kernel
-		// is actually enforcing. Rendered next to the stanza deliberately -- an
-		// operator reading a default-deny posture needs the applied state in the
-		// same glance, because "configured" and "in force" were previously
-		// indistinguishable here.
-		if s.hostInboundAppliedFn != nil {
-			if ap := s.hostInboundAppliedFn(); ap.Known {
-				fmt.Fprintf(buf, "  Host-inbound applied: %s (generation %d)\n",
-					ap.AppliedStateLabel(), ap.Generation)
-				if ap.GapFenceActive {
-					buf.WriteString("  Host-inbound gap fence: ACTIVE " +
-						"(an address is denied by the additive fence, not the main table)\n")
-				}
-				if ap.BarrierRetained {
-					fmt.Fprintf(buf, "  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n", ap.BarrierPendingDetail)
-				}
+		// #7181/#17323: the lines above are DESIRED config. This one is what
+		// the kernel is actually enforcing. Rendered next to the stanza
+		// deliberately -- an operator reading a default-deny posture needs the
+		// applied state in the same glance, because "configured" and "in force"
+		// were previously indistinguishable here.
+		if appliedSnap.IsKnown() {
+			fmt.Fprintf(buf, "  Host-inbound applied: %s (generation %d)\n",
+				appliedSnap.StateLabel(), appliedSnap.Generation)
+			if appliedSnap.GapFenceActive {
+				buf.WriteString("  Host-inbound gap fence: ACTIVE " +
+					"(an address is denied by the additive fence, not the main table)\n")
+			}
+			if appliedSnap.BarrierRetained {
+				fmt.Fprintf(buf, "  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n", appliedSnap.BarrierPendingDetail)
 			}
 		}
 		// Traffic counters. Never read the survivor's live counters under a

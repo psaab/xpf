@@ -12,6 +12,7 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/feeds"
+	"github.com/psaab/xpf/pkg/hostinbound"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/policymatch"
 )
@@ -26,6 +27,10 @@ func (s *Server) zonesHandler(w http.ResponseWriter, _ *http.Request) {
 	cr := s.applyResult()
 	quarantineNames := config.ZoneQuarantineNamesForConfig(cfg)
 	quarantinedZones := config.ZoneQuarantineExclusions(quarantineNames)
+	var appliedSnap hostinbound.Applied
+	if s.hostInboundAppliedFn != nil {
+		appliedSnap = s.hostInboundAppliedFn()
+	}
 	// #3408: a per-zone counter read failure must not be reported as a clean
 	// 0 — surface it as HTTP 500 after building, mirroring the global
 	// /stats/global contract (#3345).
@@ -160,14 +165,13 @@ func (s *Server) zonesHandler(w http.ResponseWriter, _ *http.Request) {
 				}
 			}
 		}
-		// #7181: attach the APPLIED state of the host-inbound surface. The stanza
-		// rendered above is DESIRED config; without this a zone reports its
-		// host-inbound posture as configured while no kernel table may exist.
-		// Omitted when the callback is unwired, so an absent daemon claims nothing.
-		if s.hostInboundAppliedFn != nil {
-			if snap := s.hostInboundAppliedFn(); snap.Known {
-				zi.HostInboundApplied = hostInboundAppliedInfo(snap)
-			}
+		// #7181/#17323: attach the APPLIED state of the host-inbound surface.
+		// The stanza rendered above is DESIRED config; without this a zone
+		// reports its host-inbound posture as configured while no kernel table
+		// may exist. Omitted when the callback is unwired or unknown, so an
+		// absent daemon claims nothing.
+		if appliedSnap.IsKnown() {
+			zi.HostInboundApplied = hostInboundAppliedInfo(appliedSnap)
 		}
 		zones = append(zones, zi)
 	}
@@ -998,27 +1002,15 @@ func screenChecks(p *config.ScreenProfile) []string {
 	return config.ScreenChecks(p)
 }
 
-// hostInboundAppliedInfo maps the daemon's applied-state snapshot to the REST
-// projection.
-//
-// The ORDER of these arms is the whole point. `Established` is sticky-true, so
-// testing it first and reporting "current" would render a box whose latest
-// render FAILED as healthy — the exact conflation #7181 exists to remove.
-func hostInboundAppliedInfo(snap HostInboundAppliedSnapshot) *HostInboundAppliedInfo {
-	out := &HostInboundAppliedInfo{
+// hostInboundAppliedInfo maps the canonical hostinbound.Applied snapshot to
+// the REST projection via the single shared StateLabel mapper (#7181, #17323).
+func hostInboundAppliedInfo(snap hostinbound.Applied) *HostInboundAppliedInfo {
+	return &HostInboundAppliedInfo{
+		State:                snap.StateLabel(),
 		Generation:           snap.Generation,
-		LastFailureUnixSec:   snap.LastFailureUnixSec,
+		LastFailureUnixSec:   snap.LastFailureUnixSec(),
 		GapFenceActive:       snap.GapFenceActive,
 		BarrierRetained:      snap.BarrierRetained,
 		BarrierPendingDetail: snap.BarrierPendingDetail,
 	}
-	switch {
-	case !snap.Established:
-		out.State = HostInboundAppliedNotEstablished
-	case snap.LastApplyFailed:
-		out.State = HostInboundAppliedStale
-	default:
-		out.State = HostInboundAppliedCurrent
-	}
-	return out
 }

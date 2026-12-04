@@ -13,6 +13,7 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/hostinbound"
 )
 
 func (s *Server) GetZones(_ context.Context, _ *pb.GetZonesRequest) (*pb.GetZonesResponse, error) {
@@ -24,6 +25,11 @@ func (s *Server) GetZones(_ context.Context, _ *pb.GetZonesRequest) (*pb.GetZone
 	cr := s.applyResult()
 	quarantineNames := config.ZoneQuarantineNamesForConfig(cfg)
 	quarantinedZones := config.ZoneQuarantineExclusions(quarantineNames)
+
+	var appliedSnap hostinbound.Applied
+	if s.hostInboundAppliedFn != nil {
+		appliedSnap = s.hostInboundAppliedFn()
+	}
 
 	// #3408: a per-zone counter read failure must surface as codes.Internal
 	// rather than a clean-zero field, mirroring GetGlobalStats (#3345).
@@ -90,18 +96,28 @@ func (s *Server) GetZones(_ context.Context, _ *pb.GetZonesRequest) (*pb.GetZone
 			zi.HostInboundProtocols = append(zi.HostInboundProtocols, zone.HostInboundTraffic.Protocols...)
 		}
 		// host_inbound_configured mirrors ZoneSnapshot.HostInboundConfigured
-		// (#3070/#3362/#3405). Post-#3405 EVERY configured security zone is
-		// host-inbound ENFORCING (Junos default-deny parity): a zone with no
-		// `host-inbound-traffic` stanza default-DENIES host-bound traffic
-		// exactly like an explicit empty stanza. buildZoneSnapshots sets
-		// HostInboundConfigured=true unconditionally for every non-nil zone
-		// (dataplane/userspace/zones.go). Re-deriving the bit from config shape
-		// (stanza-or-override) reported false for a no-stanza zone — the API's
-		// own "false = admit-all" contract, the exact OPPOSITE of the runtime
-		// default-deny (#3653). Report the dataplane truth: enforcing. The
-		// admitted token set (which may be empty = deny-all) lives in the split
-		// fields below.
+		// (#3070/#3362/#3405, clarified #17323). It carries the CONFIGURED /
+		// DESIRED default-deny posture bit (Junos default-deny parity), NOT
+		// whether the kernel nftables table is installed and enforcing it —
+		// buildZoneSnapshots sets HostInboundConfigured=true unconditionally
+		// for every non-nil zone (dataplane/userspace/zones.go). Re-deriving
+		// the bit from config shape (stanza-or-override) reported false for a
+		// no-stanza zone — the API's own "false = admit-all" contract, the
+		// exact OPPOSITE of the intended posture (#3653). Kernel enforcement
+		// truth (not-established / stale / current) is carried separately in
+		// HostInboundApplied below (#7181/#17323). The admitted token set
+		// (which may be empty = deny-all) lives in the split fields above.
 		zi.HostInboundConfigured = true
+		if appliedSnap.IsKnown() {
+			zi.HostInboundApplied = &pb.HostInboundApplied{
+				State:                appliedSnap.StateLabel(),
+				Generation:           appliedSnap.Generation,
+				LastFailureUnixSec:   appliedSnap.LastFailureUnixSec(),
+				GapFenceActive:       appliedSnap.GapFenceActive,
+				BarrierRetained:      appliedSnap.BarrierRetained,
+				BarrierPendingDetail: appliedSnap.BarrierPendingDetail,
+			}
+		}
 		for _, ref := range zone.SortedInterfaceHostInboundRefs() {
 			hib := zone.InterfaceHostInbound[ref]
 			zi.InterfaceHostInbound = append(zi.InterfaceHostInbound, &pb.InterfaceHostInbound{

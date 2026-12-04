@@ -344,6 +344,22 @@ func (c *ctl) showZones(filter string) error {
 		}) {
 			fmt.Println(line)
 		}
+		// #7181/#17323: render the APPLIED kernel state alongside the DESIRED
+		// host-inbound stanza above. Nil means an older server or unwired
+		// daemon callback — absence renders nothing rather than fabricating
+		// "not-established".
+		if ap := z.GetHostInboundApplied(); ap != nil && ap.GetState() != "" {
+			fmt.Printf("  Host-inbound applied: %s (generation %d)\n",
+				ap.GetState(), ap.GetGeneration())
+			if ap.GetGapFenceActive() {
+				fmt.Println("  Host-inbound gap fence: ACTIVE " +
+					"(an address is denied by the additive fence, not the main table)")
+			}
+			if ap.GetBarrierRetained() {
+				fmt.Printf("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n",
+					ap.GetBarrierPendingDetail())
+			}
+		}
 		// #12899: a quarantined zone has no attributable counters — the builder
 		// omits the zone, so the survivor's live volume must never read under
 		// the quarantined name (the F4 rule the local/gRPC-text surfaces

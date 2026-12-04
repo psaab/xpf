@@ -207,21 +207,10 @@ func (d *Daemon) startGRPCServer(ctx context.Context, wg *sync.WaitGroup, eventB
 		// command (#5031 withholds it from /health because that endpoint is
 		// unauthenticated, which is a different question from privilege).
 		BootstrapImportFn: d.bootstrapShowSnapshot,
-		// #7181: the APPLIED state of the host-inbound nft surface, so `show
-		// security zones` reports what the kernel enforces rather than only what
-		// the config asks for.
-		HostInboundAppliedFn: func() grpcapi.HostInboundApplied {
-			st := d.HostInboundApplied()
-			return grpcapi.HostInboundApplied{
-				Known:                true,
-				Established:          st.Established,
-				Generation:           st.Generation,
-				LastApplyFailed:      st.LastApplyFailed,
-				GapFenceActive:       st.GapFenceActive,
-				BarrierRetained:      st.BarrierRetained,
-				BarrierPendingDetail: st.BarrierPendingDetail,
-			}
-		},
+		// #7181/#17323: the APPLIED state of the host-inbound nft surface, so
+		// `show security zones [detail]` reports what the kernel enforces
+		// rather than only what the config asks for.
+		HostInboundAppliedFn: d.HostInboundApplied,
 		RPMResultsFn: func() []*rpm.ProbeResult {
 			if d.rpm != nil {
 				return d.rpm.Results()
@@ -679,23 +668,9 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		},
 		// #4184: surface the day-0 / bootstrap config-import outcome so a
 		// failed import is visible on /health, not just a boot-time WARN.
-		// #7181: same applied state on the REST surface.
-		HostInboundAppliedFn: func() api.HostInboundAppliedSnapshot {
-			st := d.HostInboundApplied()
-			snap := api.HostInboundAppliedSnapshot{
-				Known:                true,
-				Established:          st.Established,
-				Generation:           st.Generation,
-				LastApplyFailed:      st.LastApplyFailed,
-				GapFenceActive:       st.GapFenceActive,
-				BarrierRetained:      st.BarrierRetained,
-				BarrierPendingDetail: st.BarrierPendingDetail,
-			}
-			if !st.LastFailureAt.IsZero() {
-				snap.LastFailureUnixSec = st.LastFailureAt.Unix()
-			}
-			return snap
-		},
+		// #7181/#17323: same applied state on the REST surface via the shared
+		// hostinbound.Applied type.
+		HostInboundAppliedFn: d.HostInboundApplied,
 		BootstrapImportFn: func() api.BootstrapImportSnapshot {
 			b := d.BootstrapImportSnapshot()
 			return api.BootstrapImportSnapshot{
