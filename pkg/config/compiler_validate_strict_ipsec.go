@@ -579,7 +579,7 @@ func validateIPsecManualKeyStrict(cfg *Config) error {
 //
 // Each is held to the same IsUsableIPsecEndpoint predicate the gateway
 // cross-reference gate (validateIPsecGatewayReferencesStrict) already
-// applies to an inline vpn.Gateway literal, so every effective endpoint —
+// applies to inline VPN endpoints (vpn.InlineEndpoints), so every effective endpoint —
 // object field or inline literal — obeys one grammar and cannot drift.
 // Valid IPv4, IPv6, and dotted-FQDN endpoints are preserved; only a value
 // strongSwan itself would reject is caught, so a legitimate hostname or

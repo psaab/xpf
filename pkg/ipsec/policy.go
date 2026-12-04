@@ -705,8 +705,8 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 		if gc.localAddr != "" {
 			fmt.Fprintf(&b, "    local_addrs = %s\n", sanitizeSwanctlValue(gc.localAddr))
 		}
-		if len(gc.remoteAddrs) > 0 {
-			fmt.Fprintf(&b, "    remote_addrs = %s\n", sanitizeSwanctlValue(strings.Join(gc.remoteAddrs, ",")))
+		if joined := joinNonEmptyRemoteAddrs(gc.remoteAddrs); joined != "" {
+			fmt.Fprintf(&b, "    remote_addrs = %s\n", sanitizeSwanctlValue(joined))
 		}
 		if gw != nil {
 			switch gw.NATTraversal {
@@ -893,11 +893,11 @@ func (m *Manager) renderConfigMembersWithConnectionKeys(
 //     responder-only (directly constructed / peer-synced config) is
 //     likewise treated as responder-only: DynamicHostname only ever
 //     means the identity form (#14590)
-//   - defined gateway with neither + not responder-only   -> ok=false
-//   - no gateway object, vpn.Gateway is a usable IP/host -> remote = it
-//   - no gateway object, vpn.Gateway empty               -> ok=true,
-//     remote="" (connection emitted with no remote_addrs line, as before)
-//   - no gateway object, vpn.Gateway a dangling/dotless name -> ok=false
+//   - defined gateway with neither + not responder-only     -> ok=false
+//   - no gateway object, usable inline endpoints            -> remote = endpoints
+//   - no gateway object, no gateway spec                    -> ok=true,
+//     remote=nil (connection emitted with no remote_addrs line, as before)
+//   - no gateway object, dangling/dotless name              -> ok=false
 //
 // This mirrors the commit-time validator validateIPsecGatewayReferencesStrict
 // exactly, using the same config.IsUsableIPsecEndpoint predicate.
@@ -918,6 +918,20 @@ func hasDiscriminatingRemoteIdentityRender(gw *config.IPsecGateway) bool {
 
 func responderOnlyGateway(gw *config.IPsecGateway) bool {
 	return gw != nil && (gw.ResponderOnly || gw.DynamicHostname != "")
+}
+
+// joinNonEmptyRemoteAddrs filters empty/whitespace-only entries before
+// joining remote_addrs with "," at the swanctl render seam so rendered
+// remote_addrs matches swanctlAddrSlice / ExpectedLoadedConns even on
+// non-normalized direct-constructed structs (#17252).
+func joinNonEmptyRemoteAddrs(addrs []string) string {
+	var parts []string
+	for _, a := range addrs {
+		if strings.TrimSpace(a) != "" {
+			parts = append(parts, a)
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func resolveRemoteAddr(ipsecCfg *config.IPsecConfig, vpn *config.IPsecVPN) (

@@ -11,9 +11,9 @@ import (
 //   - its IKE gateway is responder-only (`dynamic` with no address,
 //     rendering remote_addrs = %any) but carries neither a remote-identity
 //     nor a `dynamic hostname` FQDN identity (#14591, Y09-04; #14590), or
-//   - it has no gateway at all (vpn.Gateway == ""), so the renderer
-//     resolves gw == nil and remote == "" (#15989): no gateway object
-//     carries a peer address or identity to scope by, or
+//   - it has no gateway at all (no GatewayRef, InlineEndpoints, or legacy
+//     Gateway), so the renderer resolves gw == nil and remote == nil (#15989):
+//     no gateway object carries a peer address or identity to scope by, or
 //   - its gateway (or inline endpoint) is addressed only by hostname
 //     with no remote-identity (#16708): the hostname is a dial target,
 //     never the identity the peer presents (#16680), so no peer selector
@@ -25,10 +25,10 @@ import (
 //     remote-identity is `inet 0.0.0.0` / `inet6 ::` / `*` / `%any`.
 //     The empty-string checks below missed every non-empty wildcard:
 //     IsAnyIPsecSelector / IsAnyIPsecRemoteIdentity /
-//     HasDiscriminatingIPsecAddress are the shared discriminators.
+//     HasDiscriminatingIPsecAddresses are the shared discriminators.
 //
-// Inline-endpoint VPNs (vpn.Gateway is a usable IP literal, gw == nil
-// but remote != "") are NOT rejected: the peer address is the selector.
+// Inline-endpoint VPNs (InlineEndpoints carries a usable IP literal, gw == nil)
+// are NOT rejected: the peer address is the selector.
 //
 // A responder-only or gateway-less connection accepts an initiator from
 // any address, so the only thing binding its PSK to the intended peer is
@@ -139,7 +139,11 @@ func validateIPsecResponderIdentityStrict(cfg *Config) error {
 		if HasDiscriminatingIPsecAddresses(inlineEndpoints) {
 			continue
 		}
-		if len(inlineEndpoints) > 0 && IsAnyIPsecSelector(inlineEndpoints[0]) {
+		first := rawGw
+		if len(inlineEndpoints) > 0 {
+			first = inlineEndpoints[0]
+		}
+		if IsAnyIPsecSelector(first) {
 			return fmt.Errorf("security ipsec vpn %q: inline gateway "+
 				"endpoint %q is an unspecified/wildcard address "+
 				"(0.0.0.0/::/%%any); its pre-shared key cannot be "+

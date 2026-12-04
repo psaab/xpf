@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,12 +73,13 @@ func gatewayAddressValues(p *Node) []string {
 	return out
 }
 
-// dedupeIPsecEndpoints returns non-empty endpoints in authored order with
-// duplicates dropped (#17252).
+// dedupeIPsecEndpoints returns trimmed non-empty endpoints in authored order
+// with duplicates dropped (#17252).
 func dedupeIPsecEndpoints(values []string) []string {
 	var out []string
 	seen := make(map[string]bool, len(values))
 	for _, v := range values {
+		v = strings.TrimSpace(v)
 		if v == "" || seen[v] {
 			continue
 		}
@@ -85,6 +87,14 @@ func dedupeIPsecEndpoints(values []string) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+// ipsecLocalAddressEndpoints splits a local-address string (which remains a
+// raw scalar on IPsecGateway/IPsecVPN and may carry a comma-separated list on
+// tolerant loads or hand-constructed structs) into individual endpoints
+// (#17772, #17252).
+func ipsecLocalAddressEndpoints(localAddress string) []string {
+	return SplitIPsecEndpointList(localAddress)
 }
 
 // accumulateGatewayAddresses appends distinct endpoints to the gateway's
@@ -103,6 +113,7 @@ func accumulateGatewayAddresses(gw *IPsecGateway, values []string) {
 		seen[a] = true
 	}
 	for _, v := range values {
+		v = strings.TrimSpace(v)
 		if v == "" || seen[v] {
 			continue
 		}
@@ -112,8 +123,9 @@ func accumulateGatewayAddresses(gw *IPsecGateway, values []string) {
 	gw.Address = strings.Join(gw.Addresses, ",")
 }
 
-// EffectiveAddresses returns the gateway's peer endpoints in authored order
-// (#17252). Compiled gateways populate Addresses directly; the fallback to
+// EffectiveAddresses returns a fresh slice of the gateway's peer endpoints in
+// authored order (#17252). Compiled gateways clone Addresses directly so
+// callers cannot alias or mutate internal config state; the fallback to
 // SplitIPsecEndpointList(gw.Address) exists solely for hand-constructed
 // structs (unit tests, legacy peer-sync/JSON payloads) that set only the
 // deprecated Address field.
@@ -122,12 +134,12 @@ func (gw *IPsecGateway) EffectiveAddresses() []string {
 		return nil
 	}
 	if len(gw.Addresses) > 0 {
-		return gw.Addresses
+		return slices.Clone(gw.Addresses)
 	}
 	if gw.Address == "" {
 		return nil
 	}
-	return SplitIPsecEndpointList(gw.Address)
+	return dedupeIPsecEndpoints(SplitIPsecEndpointList(gw.Address))
 }
 
 // AddressDisplay returns the comma-joined remote gateway address string for
@@ -136,10 +148,7 @@ func (gw *IPsecGateway) AddressDisplay() string {
 	if gw == nil {
 		return ""
 	}
-	if len(gw.Addresses) > 0 {
-		return strings.Join(gw.Addresses, ",")
-	}
-	return gw.Address
+	return strings.Join(gw.EffectiveAddresses(), ",")
 }
 
 // RawGatewaySpec returns the raw configured gateway specifier for diagnostics
@@ -190,7 +199,7 @@ func (ipsec *IPsecConfig) ResolveVPNGateway(vpn *IPsecVPN) (gwName string, gw *I
 		return "", nil, nil
 	}
 	if len(vpn.InlineEndpoints) > 0 {
-		return "", nil, vpn.InlineEndpoints
+		return "", nil, slices.Clone(vpn.InlineEndpoints)
 	}
 	if vpn.Gateway == "" {
 		return "", nil, nil

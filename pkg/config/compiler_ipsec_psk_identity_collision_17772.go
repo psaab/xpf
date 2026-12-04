@@ -123,7 +123,11 @@ func IPsecPSKIdentityConflicts(ipsec *IPsecConfig) []IPsecPSKIdentityConflict {
 			if localAddress == "" && gw != nil {
 				localAddress = gw.LocalAddress
 			}
-			if addr, err := netip.ParseAddr(strings.TrimSpace(localAddress)); err == nil {
+			for _, endpoint := range ipsecLocalAddressEndpoints(localAddress) {
+				addr, err := netip.ParseAddr(strings.TrimSpace(endpoint))
+				if err != nil {
+					continue
+				}
 				identity, rendered := ipsecIKEIdentityKey("inet", addr.String())
 				group.localIdentities = append(group.localIdentities, ipsecPSKPeerSelector{identity: identity, rendered: rendered})
 			}

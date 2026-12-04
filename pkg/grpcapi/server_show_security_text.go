@@ -1324,7 +1324,7 @@ func (s *Server) showIKE(cfg *config.Config, buf *strings.Builder) {
 			if gw == nil {
 				// #12903: a present-but-nil gateway map value is admitted by
 				// the tolerant-load / peer-sync path (#1960); skip it rather
-				// than dereferencing gw.Address and panicking the display
+				// than dereferencing gw fields and panicking the display
 				// handler (same class as #5221 / #7197).
 				continue
 			}

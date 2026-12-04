@@ -203,18 +203,11 @@ func swanctlAddrList(v string) []string {
 }
 
 // swanctlAddrSlice is the slice-native counterpart to swanctlAddrList for
-// typed remote endpoint lists (#17252).
+// typed remote endpoint lists (#17252). Delegating to swanctlAddrList over the
+// joined slice keeps ExpectedLoadedConns aligned with rendered remote_addrs
+// even on non-normalized directly constructed structs.
 func swanctlAddrSlice(addrs []string) []string {
-	var out []string
-	for _, a := range addrs {
-		if a = strings.TrimSpace(sanitizeSwanctlValue(a)); a != "" {
-			out = append(out, a)
-		}
-	}
-	if len(out) == 0 {
-		return []string{"%any"}
-	}
-	return out
+	return swanctlAddrList(strings.Join(addrs, ","))
 }
 
 // Equal reports whether c and o describe the same loaded connections: the same connection
