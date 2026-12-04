@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // #9051: re-authorize a long-lived stream while it runs.
@@ -51,6 +53,16 @@ var streamReauthInterval9051 = 5 * time.Second
 // bound exists only so a wedged decision cannot hold the RPC open.
 var streamWatcherExitBound18761 = 2 * time.Second
 
+// streamFirstMsgTimeout18768 bounds the open-to-first-message window for
+// request-dependent server streams (#18768). A client that opens a
+// request-dependent stream and never delivers its first request message
+// passes only the coarse open floor while holding an HTTP/2 stream slot and
+// a re-auth watcher goroutine; expiring this window returns
+// codes.DeadlineExceeded so grpc-go closes the stream and the watcher exits.
+// A var, not a const, ONLY so a test can shorten it; production never writes
+// it. Tests must restore it with t.Cleanup.
+var streamFirstMsgTimeout18768 = 5 * time.Second
+
 // authzRecvStream defers the request-dependent half of stream
 // authorization to the first RecvMsg (#17175).
 //
@@ -83,9 +95,11 @@ var streamWatcherExitBound18761 = 2 * time.Second
 // it is documented here rather than silently implied.
 type authzRecvStream struct {
 	grpc.ServerStream
-	s          *Server
-	fullMethod string
-	baseCtx    context.Context
+	s                *Server
+	fullMethod       string
+	baseCtx          context.Context
+	firstMsgTimeout  time.Duration
+	firstMsgDeadline time.Time
 
 	mu       sync.Mutex
 	decided  bool
@@ -103,7 +117,11 @@ func (w *authzRecvStream) Context() context.Context {
 }
 
 // RecvMsg runs the deferred full authorization on the first message
-// and retains it for the re-auth tick. For a request-independent
+// and retains it for the re-auth tick. For a request-dependent stream
+// (#18768), the first RecvMsg is bounded by firstMsgDeadline so a client
+// that opens a stream and never sends its request message fails with
+// codes.DeadlineExceeded instead of holding an HTTP/2 stream slot and a
+// re-auth watcher goroutine indefinitely. For a request-independent
 // stream that verdict decides identically for the decoded message
 // and the typed empty request (census-enforced), so the duplicate of
 // the open-time verdict changes nothing. A denied first message
@@ -111,11 +129,21 @@ func (w *authzRecvStream) Context() context.Context {
 // generated wrapper propagates before the handler body runs — the
 // client sees the denial, never stream output.
 func (w *authzRecvStream) RecvMsg(m any) error {
-	if err := w.ServerStream.RecvMsg(m); err != nil {
+	w.mu.Lock()
+	already := w.decided
+	w.mu.Unlock()
+
+	var err error
+	if !already && !w.firstMsgDeadline.IsZero() {
+		err = w.recvFirstBounded(m)
+	} else {
+		err = w.ServerStream.RecvMsg(m)
+	}
+	if err != nil {
 		return err
 	}
 	w.mu.Lock()
-	already := w.decided
+	already = w.decided
 	if !already {
 		w.decided = true
 		w.retained = m
@@ -132,6 +160,52 @@ func (w *authzRecvStream) RecvMsg(m any) error {
 	w.authCtx = authorizedCtx
 	w.mu.Unlock()
 	return nil
+}
+
+// recvFirstBounded runs the underlying ServerStream.RecvMsg under
+// w.firstMsgDeadline (#18768). grpc-go's serverStream.RecvMsg blocks on the
+// transport stream's own context rather than a child context created by an
+// interceptor, so returning codes.DeadlineExceeded here causes the generated
+// stream handler and interceptor to return immediately, which makes grpc-go
+// write trailers / RST_STREAM and cancel the transport stream — unblocking the
+// helper goroutine cleanly. We never touch m after a timeout or context cancel,
+// avoiding any data race with the in-flight RecvMsg.
+func (w *authzRecvStream) recvFirstBounded(m any) error {
+	remaining := time.Until(w.firstMsgDeadline)
+	if remaining <= 0 {
+		slog.Warn("gRPC stream terminated: first request message not received within bound (#18768)",
+			"method", w.fullMethod, "bound", w.firstMsgTimeout)
+		return status.Errorf(codes.DeadlineExceeded,
+			"gRPC stream %s did not receive its first request message within %s",
+			w.fullMethod, w.firstMsgTimeout)
+	}
+	recvErr := make(chan error, 1)
+	if w.s != nil {
+		w.s.streamFirstMsgRecvActive.Add(1)
+	}
+	go func() {
+		if w.s != nil {
+			defer w.s.streamFirstMsgRecvActive.Add(-1)
+		}
+		recvErr <- w.ServerStream.RecvMsg(m)
+	}()
+	t := time.NewTimer(remaining)
+	defer t.Stop()
+	select {
+	case err := <-recvErr:
+		return err
+	case <-t.C:
+		slog.Warn("gRPC stream terminated: first request message not received within bound (#18768)",
+			"method", w.fullMethod, "bound", w.firstMsgTimeout)
+		return status.Errorf(codes.DeadlineExceeded,
+			"gRPC stream %s did not receive its first request message within %s",
+			w.fullMethod, w.firstMsgTimeout)
+	case <-w.baseCtx.Done():
+		// Client hangup or mid-wait revocation from the #9051 watcher:
+		// return promptly so authorizeStreamContinuously can surface any
+		// revocation verdict and join the watcher cleanly.
+		return status.FromContextError(w.baseCtx.Err()).Err()
+	}
 }
 
 // retainedRequest returns the retained request and whether the first
@@ -192,12 +266,11 @@ func (s *Server) authorizeStreamContinuously(
 	// first and nobody is reading -- a leaked goroutine parked on an unread
 	// channel is exactly the kind of slow resource loss a per-stream watcher
 	// must not introduce.
-	// #9903 GPT-1: capture the tick interval BEFORE spawning the watcher.
-	// The test helper shortens the package var and restores it on cleanup;
-	// a watcher that read the var at its own (unscheduled) start would race
-	// the restore across sequential runs. All var reads are now sequenced
-	// in the interceptor body.
+	// #9903 GPT-1 / #18768: capture package-var durations BEFORE spawning
+	// any goroutine so test cleanup restores cannot race with background
+	// goroutines across sequential runs.
 	interval := streamReauthInterval9051
+	firstMsgTimeout := streamFirstMsgTimeout18768
 
 	// #17175: wrap the stream so its first RecvMsg retains the decoded
 	// message and runs the full authorization there. The watcher below
@@ -205,14 +278,23 @@ func (s *Server) authorizeStreamContinuously(
 	// never the typed empty request: ticks price exactly what the
 	// client sent, for request-independent streams too (their verdict
 	// decides identically for any message, census-enforced).
+	// #18768: for request-dependent streams, bound the open-to-first-message
+	// window from stream open so an idle client cannot pin an HTTP/2 slot
+	// and a watcher goroutine without sending its request.
 	recv := &authzRecvStream{
 		ServerStream: ss,
 		s:            s,
 		fullMethod:   fullMethod,
 		baseCtx:      ctx,
 	}
+	if streamNeedsRequest17175(fullMethod) && firstMsgTimeout > 0 {
+		recv.firstMsgTimeout = firstMsgTimeout
+		recv.firstMsgDeadline = time.Now().Add(firstMsgTimeout)
+	}
 
+	s.streamWatchersActive.Add(1)
 	go func() {
+		defer s.streamWatchersActive.Add(-1)
 		defer close(watcherExited)
 		t := time.NewTicker(interval)
 		defer t.Stop()

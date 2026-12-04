@@ -89,7 +89,7 @@ apply (with a warning) — the residual is a wiped `/var/lib/xpf`.
 recovery, and clearing the key deletes the record so reinstalling the same key
 is a fresh first keying.
 
-**Primary-listener stream authorization (#17175, #9051, #18760).**
+**Primary-listener stream authorization (#17175, #9051, #18760, #18768).**
 `principalStreamInterceptor` prices a server-streaming method in up to three
 places:
 
@@ -122,8 +122,19 @@ Two censuses keep the declaration honest:
   and a request-dependent stream is declared `true`.
 
 The per-stream allow and deny cells sit beside the second census.
-`authorizeStreamContinuously` waits, with a bound, for its re-auth watcher to
-exit before returning, so no tick outlives its stream.
+`authorizeStreamContinuously` waits up to `streamWatcherExitBound18761` (2 s)
+for its re-auth watcher to exit before returning: an ordinary tick finishes
+before the RPC returns, while a wedged authorization is abandoned with a
+warning after 2 s rather than holding the RPC open indefinitely.
+
+For request-dependent streams (`streamNeedsRequest17175` true),
+`authzRecvStream` bounds the open-to-first-message window to
+`streamFirstMsgTimeout18768` (5 s, #18768): a client that opens a stream and
+never delivers its complete first request message (or never half-closes) fails
+with `codes.DeadlineExceeded`, releasing the HTTP/2 stream slot and letting
+the re-auth watcher exit cleanly. Delivering the first message within the
+window cancels the first-message timer so long-lived streaming continues
+unbounded by it.
 
 **Fabric stream args-binding and continuous re-auth (#16031, #11524 Phase 2).**
 Fabric `MonitorInterface` streams must carry the #11082 args-bound token
