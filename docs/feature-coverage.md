@@ -21,9 +21,9 @@ the userspace dataplane admission boundary is in
   winnuke, ip-sweep, port-scan, SYN-FIN, no-flag, FIN-no-ACK, syn-frag,
   source-route-option, icmp-flood, udp-flood, icmp-fragment, limit-session)
   — each enforced in the dataplane; 15 carry a dedicated per-reason drop
-  counter (`SCREEN_REASON_DROP_COUNT` in userspace-dp/src/screen/mod.rs,
-  session-limit-src/dst folded to one) and icmp-fragment folds to the
-  aggregate counter. Plus SYN cookie flood
+  counter (`SCREEN_REASON_DROP_COUNT`, `screen_reason_drop_index` in
+  `userspace-dp/src/screen/mod.rs`, session-limit-src/dst folded to one) and
+  icmp-fragment folds to the aggregate `screen_drops` counter. Plus SYN cookie flood
   protection (userspace-minted/validated SYN-ACK cookies replied through
   the AF_XDP TX path). **SYN-flood sub-thresholds (#3315)**:
   `source-threshold` / `destination-threshold` are per-source-IP /
@@ -100,7 +100,7 @@ the userspace dataplane admission boundary is in
   warned at most once per minute.
 - **Firewall filters**: policer (token bucket + three-color), lo0 filter,
   flexible match, port ranges, hit counters, logging, forwarding-class
-  DSCP rewrite.
+  DSCP rewrite, DSCP action.
   - **`source-address 0.0.0.0/0` + `source-prefix-list X except`
     composes (#4338).** The canonical Junos "match any EXCEPT the
     management hosts, then reject" lockdown idiom — a match-any positive
@@ -356,6 +356,13 @@ the userspace dataplane admission boundary is in
   design choice. Adjudicated in #6125: the delivery posture is retained;
   strict PMTUD (DF → PTB) would require an explicit operator config knob.
 - **ALG control**, allow-dns-reply, allow-embedded-icmp.
+- **Configurable SYN-first TCP session-miss guard**: SYN-first by default;
+  `no-syn-check` admits non-closing mid-stream transit misses, while bare
+  RST/FIN always drop (#10703/#4400); `strict-syn-check` drops
+  SYN-carrying-data and pre-handshake data and is commit-exclusive with
+  `no-syn-check`/`no-syn-check-in-tunnel` (#16479); host-inbound
+  `LocalDelivery` still caches only SYN-first sessions and delivers declined
+  packets to the local stack (#4539).
 - **Configurable timeouts** (per-application inactivity).
 - **Session management**: filtered clearing, idle time tracking, brief
   tabular view, aggregation reporting.
@@ -363,7 +370,7 @@ the userspace dataplane admission boundary is in
 ## Routing & networking
 
 - **FRR integration**: static, OSPF, BGP, IS-IS, RIP, ECMP multipath,
-  export/redistribute.
+  export/redistribute, route filtering by protocol/CIDR.
 - **Protocol interface scoping (#11310)**: references to declared interfaces in
   global OSPF/OSPFv3/RIP/IS-IS stanzas must belong to the default instance;
   per-instance stanzas may reference only interfaces owned by that instance,
@@ -385,13 +392,15 @@ the userspace dataplane admission boundary is in
   `.link` files, configures addresses/DHCP via `.network` files, brings
   down unconfigured interfaces (see
   [`network-topology.md`](network-topology.md) and the interface-management
-  notes in [`critical-patterns.md`](critical-patterns.md)).
+  notes in [`../CLAUDE.md`](../CLAUDE.md) "Critical Patterns to Know").
 
 ## High availability
 
-- **Chassis cluster**: compiler default is private-RG election over the control
+- **Chassis cluster**: state machine with weight-based failover, manual
+  failover/reset, and Junos-style show/request commands. The compiler default
+  is private-RG election over the control
   link; RETH VRRP is suppressed (`compileChassis` in `pkg/config/compiler_chassis.go` — `PrivateRGElection` default;
-  `pkg/vrrp/vrrp.go:153-156`). Under private-RG election a cluster with
+  `CollectRethInstances` in `pkg/vrrp/vrrp.go`). Under private-RG election a cluster with
   redundancy groups must set BOTH `control-interface` and `peer-address`:
   the heartbeat is the only peer detector and starts only with the complete
   pair, so strict commit rejects an incomplete pair (#16746 —
@@ -449,12 +458,14 @@ the userspace dataplane admission boundary is in
 - **Legacy VRRP-backed RETH mode** (`no-private-rg-election`, unless
   `no-reth-vrrp` is also set): the 30ms default advertisement yields a
   >90ms/<120ms steady-state master-down timer for priorities 1–255; timer
-  formula, not measured end-to-end restoration (`pkg/vrrp/vrrp.go:153-166`;
+  formula, not measured end-to-end restoration (`CollectRethInstances` in `pkg/vrrp/vrrp.go`;
   `pkg/vrrp/instance_timing.go:112-128`).
 - **Native VRRPv3**: Go state machine, AF_PACKET, per-instance sockets, IPv6
   NODAD; the 30ms RETH advertisement default applies only in legacy
   VRRP-backed mode. Async GARP burst is independent of single-interface
-  tracking, which uses nested `track-interface <if> priority-cost <n>`.
+  tracking, which uses nested `track-interface <if> priority-cost <n>`
+  (effective-priority demotion clamped `[1,254]` on link-down; owner-255
+  exempt).
   Tracking follows the configured interface NAME (Junos semantics) and is
   robust to a runtime kernel rename: the link watcher keys rename detection
   on the stable ifindex, so when the tracked name is renamed away (a single
@@ -562,10 +573,11 @@ the userspace dataplane admission boundary is in
   >16 targets add waves (for example, 64 unreachable targets have a 3.7s
   cycle budget, not a sub-second bound) (`pkg/cluster/monitor.go:28-57,
   242-276,383-398,585-600`).
-- **Bondless RETH**: RETH uses physical-member mapping rather than Linux
+- **Bondless RETH**: RETH uses physical-member mapping (`RethToPhysical`
+  resolution) rather than Linux
   bonding. In legacy VRRP-backed mode, VRRP runs on those physical members;
   private-RG election is the compiler default and suppresses RETH VRRP
-  (`pkg/vrrp/vrrp.go:153-166`; `compileChassis` in `pkg/config/compiler_chassis.go`).
+  (`CollectRethInstances` in `pkg/vrrp/vrrp.go`; `compileChassis` in `pkg/config/compiler_chassis.go`).
   The virtual MAC is per-node, per-RETH
   (`02:bf:72:CC:RR:(2*reth-index+node-id)`).
 - **VRRP L2 identity is a deliberate deviation from RFC 5798 (#5091).** The RFC
@@ -785,7 +797,9 @@ the userspace dataplane admission boundary is in
 ## Management
 
 - **Interactive CLI**: Junos-style prefix matching, tab completion, `?`
-  help, pipe filters (`| match`, `| count`, `| except`).
+  help ("Possible completions:" headers), pipe filters (`| match`, `| count`,
+  `| except`), zone/interface/policy descriptions, flow statistics, and
+  config validation warnings.
 - **Remote CLI**: `cli` binary connects via gRPC with full tab/`?` parity.
 - **gRPC API**: 48+ RPCs (config, sessions, stats, routes, IPsec, DHCP,
   cluster).

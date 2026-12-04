@@ -118,15 +118,19 @@ token grouping, value-slot `?` completion, and commit-check typed-leaf
 validation) is owned by `config.setSchema` in `pkg/config/schema.go`
 (completion helpers in `pkg/config/schema_complete.go`) plus
 `config.SchemaValidate` in `pkg/config/schema_walk.go` — NOT cmdtree.
-Add a config-mode typed leaf by editing `setSchema` (see
-[`config-schema.md`](config-schema.md)); add an operational command by
-editing cmdtree.
+Config-mode completers route `set` paths through
+`config.CompleteSetPathWithValues`. Add a config-mode typed leaf by editing
+`setSchema` (see [`config-schema.md`](config-schema.md)); add an operational
+command by editing cmdtree.
 
 ## APIs
 
 - **gRPC** on `127.0.0.1:50051` — 48+ RPCs (config, sessions, stats,
-  routes, IPsec, DHCP, cluster). The loopback listener (`Server.Run`) is
-  the trusted local surface and serves the full service.
+  routes, IPsec, DHCP, cluster). The loopback listener (`Server.Run`) serves
+  the full service and is per-principal authorized server-side since #5278: a
+  `stats.Handler` resolves the connection's peer UID at connection setup and
+  unary+stream interceptors evaluate the caller's `system login` class (shared
+  `pkg/authz` decision) before any handler runs; unmapped methods default-deny.
 - **Cluster fabric gRPC listener** (`Server.RunFabricListener`) — in
   cluster mode xpfd binds a second gRPC listener on the sync/fabric IP
   (`<fabric-ip>:50051`) so a node can proxy monitor requests to its peer
@@ -455,47 +459,101 @@ editing cmdtree.
 | Path | Description |
 |------|-------------|
 | `bpf/headers/*.h` | Retained C ABI mirror (common/conntrack/maps only; helpers/nat/trace deleted in #17146) read by the shim build (`MAX_INTERFACES`) and Go/Rust parity tests; not compiled. The legacy `bpf/xdp/*.c` and `bpf/tc/*.c` source were deleted in #1476 |
-| `pkg/config/` | Junos parser, AST, typed config, compiler |
-| `pkg/cmdtree/` | Single source of truth for the operational CLI command tree |
-| `pkg/configstore/` | Candidate/active/commit/rollback, atomic DB persistence, JSONL audit journal |
-| `pkg/dataplane/` | Runtime contracts, retained userspace shim embed/loader, eBPF/DPDK retirement-error sentinels (#1476/#1525) |
-| `pkg/dataplane/userspace/` | Go manager for the Rust userspace dataplane |
 | `userspace-xdp/` | Retained Rust XDP shim that redirects packets into the AF_XDP userspace runtime |
 | `userspace-dp/` | Rust AF_XDP userspace dataplane binary |
-| `pkg/daemon/` | Daemon lifecycle, reconciliation, interface management |
-| `pkg/cluster/` | Chassis cluster HA (state machine, session sync, config sync, IPsec SA sync) |
-| `pkg/vrrp/` | Native VRRPv3 state machine; 30ms default RETH advertisements only in legacy VRRP-backed mode (`no-private-rg-election`, unless `no-reth-vrrp`); the compiler-default private-RG mode suppresses RETH VRRP (`pkg/config/compiler_system.go:3132-3137`, `pkg/vrrp/vrrp.go:153-166`) |
-| `pkg/ra/` | Embedded RA sender (replaces radvd) |
-| `pkg/cli/` | Interactive Junos-style CLI |
-| `pkg/logging/` | Ring buffer reader, event buffer, syslog client |
-| `pkg/dhcp/` | DHCPv4/DHCPv6 clients |
-| `pkg/frr/` | FRR config generation + managed section in frr.conf |
-| `pkg/networkd/` | systemd-networkd .link/.network file generation |
-| `pkg/routing/` | GRE tunnels, VRFs, XFRM interfaces, rib-group + next-table route leaking |
-| `pkg/ipsec/` | strongSwan config + SA queries |
-| `pkg/api/` | HTTP REST API + Prometheus collector |
-| `pkg/grpcapi/` | gRPC server + protobuf bindings |
-| `pkg/flowexport/` | NetFlow v9 exporter |
-| `pkg/feeds/` | Dynamic address feed fetcher |
-| `pkg/dhcpserver/` | Kea DHCP server management |
-| `pkg/dhcprelay/` | DHCP relay with Option 82 |
-| `pkg/eventengine/` | Event-driven automation engine |
-| `pkg/rpm/` | RPM probe manager |
-| `pkg/snmp/` | SNMP agent (system + ifTable MIB) |
-| `pkg/lldp/` | LLDP protocol |
 | `proto/xpf/v1/` | Protobuf service definition |
-| `cmd/xpfd/` | Daemon main binary |
-| `cmd/cli/` | Remote CLI client binary |
+| `cmd/cli/` | Remote Junos-style CLI client binary (connects via gRPC) |
+| `cmd/shim-manifest/` | Build tool recomputing the userspace-xdp source-to-object freshness manifest (#4977) |
+| `cmd/shimverify/` | Build-time kernel BPF verifier gate for userspace-xdp shim candidate objects (#1864) |
+| `cmd/xpfd/` | Firewall control-plane daemon main binary |
+| `pkg/api/` | HTTP REST API (`127.0.0.1:8080`) + Prometheus collector |
+| `pkg/appid/` | Application identification runtime mapping Junos `applications` / `application-set` definitions |
+| `pkg/argforms/` | Surface-neutral reconstruction of argument-bearing operational commands for authorization (#17179) |
+| `pkg/authz/` | Server-side principal derivation and authorization shared by REST and gRPC local control-plane surfaces (#5278/#5561) |
+| `pkg/bootstrapshow/` | Day-0 / bootstrap config-import outcome renderer and status vocabulary (#4184) |
+| `pkg/cli/` | Interactive Junos-style CLI |
+| `pkg/cliterm/` | Shared CLI terminal, pipe-filter, history, and operational show-argument grammar helpers (#17225) |
+| `pkg/clockskew/` | NTP clock-skew sampling and monitoring for clustered fabric RPC authentication |
+| `pkg/cluster/` | Chassis cluster HA (state machine, session sync, config sync, IPsec tunnel re-init sync) |
+| `pkg/clusterfailover/` | Cross-node failover proxy deadline and budget helpers (#15081) |
+| `pkg/cmdtree/` | Single source of truth for the operational CLI command tree |
+| `pkg/coalesce/` | Debounced, throttled, dirty-bit actuation loop (#7437) |
+| `pkg/config/` | Junos parser, AST, typed config, schema validation, compiler |
+| `pkg/configstore/` | Candidate/active/commit/rollback, atomic DB persistence, JSONL audit journal |
+| `pkg/daemon/` | Daemon lifecycle, TTY detection, signal handling, reconciliation, interface management |
+| `pkg/dataplane/` | Runtime contracts (`Manager.LoadUserspaceShim` + accessors), retained userspace shim embed/loader (`loader_userspace_shim.go`), eBPF/DPDK retirement-error sentinels (#1476/#1525) |
+| `pkg/dataplane/userspace/` | Go manager for the Rust AF_XDP userspace dataplane |
+| `pkg/ddns/` | Provider-neutral Dynamic DNS spine (RFC 2136 updates, state, hostname generation) |
+| `pkg/denyaudit/` | Rate-limited logging and aggregate accounting for authorization denials (#9042) |
+| `pkg/devicemap/` | Bare-metal `chassis device-map` PCI/permanent-MAC NIC identity resolver (#1956) |
+| `pkg/dhcp/` | DHCPv4/DHCPv6 clients and canonical classless-route admission gate (`classless_admit.go`) |
+| `pkg/dhcprelay/` | DHCPv4 (Option 82) and DHCPv6 relay agent |
+| `pkg/dhcpserver/` | Kea DHCPv4/v6 server config generation and lifecycle management |
+| `pkg/diagcmd/` | Shared ping/traceroute diagnostic argv construction across CLI, REST, and gRPC |
+| `pkg/docsref/` | Repo-wide documentation-citation and canonical-doc-contract verification tests (no runtime code) |
+| `pkg/durationaudit/` | Repo-wide AST census guarding against unbounded `time.Duration` config-knob overflows (#8642) |
+| `pkg/envknob/` | Strict, validated accessors for XPF runtime environment variables |
+| `pkg/eventengine/` | Event-driven automation engine (`event-options` policies) |
+| `pkg/fabricsegment/` | Supervised AF_PACKET fabric-segment traffic sampler and alarm monitor |
+| `pkg/factoryreset/` | Shared factory-reset (`zeroize`) artifact wipe across CLI and gRPC entry points |
+| `pkg/fairness/` | RSS worker-distribution and fairness expectation grammar and evaluator |
+| `pkg/feeds/` | Dynamic address feed fetcher |
+| `pkg/firewallshow/` | Shared `show firewall` renderers (lo0 counters, DSCP rewrite annotations, implicit-discard, internal exemptions) |
+| `pkg/flowexport/` | NetFlow v9 and IPFIX (v10) flow exporters |
+| `pkg/frr/` | FRR config generation + managed section in `/etc/frr/frr.conf` |
+| `pkg/fsatomic/` | Durable atomic file-replacement writers (`WriteFileDurable`, #1894) |
+| `pkg/fwdstatus/` | Forwarding-daemon health view builder/renderer for `show chassis forwarding` |
+| `pkg/grpcapi/` | gRPC server, fabric auth/allowlist interceptors, and protobuf bindings |
+| `pkg/hostinbound/` | Presentation-free applied-state snapshot and tri-state mapper for host-inbound nftables (`inet xpf_hostinbound`) shared across daemon, API, gRPC, and CLI (#7181/#17323) |
+| `pkg/ipmon/` | `services ip-monitoring` probe-driven preferred-route failover engine (#1827) |
+| `pkg/ipsec/` | strongSwan `swanctl.conf` generation + SA queries |
+| `pkg/ipsecname/` | Canonical strongSwan connection and child-SA name derivation (#9624) |
+| `pkg/linkstate/` | Single source for kernel `IFLA_OPERSTATE` carrier-up checks (#17132) |
+| `pkg/linuxsock/` | Single source for `SOCK_CLOEXEC` raw/datagram socket creation |
+| `pkg/lldp/` | IEEE 802.1AB LLDP protocol implementation |
+| `pkg/logging/` | Multi-backend structured logging, ring buffer reader, event buffer, syslog client |
+| `pkg/memlockcensus/` | Test-suite gate preventing `RLIMIT_MEMLOCK`-dependent tests from going silently inert (#8371) |
+| `pkg/monitoriface/` | Kernel + userspace interface-statistics snapshot reader and renderer |
+| `pkg/nat/` | Shared control-plane NAT domain queries across CLI, gRPC, and REST |
+| `pkg/natpoolalarm/` | NAT source pool-utilization-alarm runtime monitor (#2079) |
+| `pkg/natshow/` | Shared `show security nat` rule/pool renderers across CLI and gRPC |
+| `pkg/netname/` | Single source for predictable udev network-interface name resolution (#7426) |
+| `pkg/networkd/` | systemd-networkd `.link`/`.network`/`.netdev` file generation |
+| `pkg/nfqueue/` | Bounded L3/fragment packet classifier for NFQUEUE capture/deny pipelines |
+| `pkg/nftables/` | Netlink nftables manager (HA RST suppression, host-inbound, lo0 input filter) |
+| `pkg/optopic/` | Metadata registry for multiplexed operational RPCs (`ShowText` topics and `SystemAction` verbs, #16136) |
+| `pkg/osident/` | Invoking-process OS credential resolver for local CLI surfaces (#6701) |
+| `pkg/peerclient/` | Transport-neutral peer-proxy reconciliation shared by CLI and gRPC frontends (#16154) |
+| `pkg/policymatch/` | Operator-side security-policy simulator shared by `match-policies` surfaces |
+| `pkg/ra/` | Embedded IPv6 Router Advertisement sender (replaces radvd) |
+| `pkg/refactoraudit/` | Modularity heatmap freshness and threshold enforcement tests (no xpf runtime code; includes `structaudit` analyzer) |
+| `pkg/rendersafe/` | Shared render-side escaping/validation guards for third-party daemon configs |
+| `pkg/routing/` | Static routes, GRE tunnels, VRFs, XFRM interfaces, tunnel keepalives, rib-group + next-table route leaking via netlink |
+| `pkg/rpm/` | Real-time Performance Monitoring probe manager (ICMP, TCP, HTTP) |
+| `pkg/scheduler/` | Time-window evaluator for Junos `schedulers` blocks |
+| `pkg/showaudit/` | Cross-cutting gate ensuring rejected dataplane objects are not rendered as active (#6534) |
+| `pkg/snmp/` | SNMPv1/v2c/v3 agent (system + ifTable MIB, traps) |
+| `pkg/sysinfo/` | Shared host-system information renderers |
+| `pkg/sysservices/` | Effective management-listener and sshd state queries for `show system services` |
+| `pkg/termsafe/` | Terminal escape-sequence sanitizer for device-originated strings displayed in CLI output |
+| `pkg/upgrade/` | In-place/rolling ISSU software upgrade, kernel A/B promotion/rollback, and recovery state machine |
+| `pkg/vipstamp/` | Direct-mode RETH VIP `IFA_PROTO` kernel ownership stamping (#18573) |
+| `pkg/vrrp/` | Native VRRPv3 state machine (AF_PACKET, IPv6 NODAD); 30ms default RETH advertisements only in legacy VRRP-backed mode (`no-private-rg-election`, unless `no-reth-vrrp`); compiler-default private-RG mode suppresses RETH VRRP (`compileChassis` in `pkg/config/compiler_chassis.go`, `CollectRethInstances` in `pkg/vrrp/vrrp.go`) |
+| `pkg/webmgmt/` | Single source of truth for the web-management service port/admission contract |
+| `pkg/wgkey/` | Stateless WireGuard X25519 key generator for `request security wireguard generate-private-key` |
+| `pkg/wireschema/` | Go JSON wire-name extractor from struct tags (#17137) |
+| `pkg/zonecounters/` | Canonical operator-facing wording for unavailable per-zone traffic counters |
 | `docs/` | Protocol docs, design notes, test plans, feature gaps |
-| `test/incus/` | Test environment scripts and configs |
+| `test/incus/` | Test environment scripts, configs, and systemd units |
 
 ## See also
 
 - [`engineering-style.md`](engineering-style.md) — coding/review
   discipline and hot-path allocation rules.
-- [`critical-patterns.md`](critical-patterns.md) — the project-specific
+- [`../CLAUDE.md`](../CLAUDE.md) ("Critical Patterns to Know", also linked from
+  [`critical-patterns.md`](critical-patterns.md)) — the project-specific
   gotchas (byte order, struct alignment, BPF verifier, SR-IOV/XDP,
-  interface management) that repeatedly bite.
+  interface management, chassis cluster HA) that repeatedly bite.
 - [`network-topology.md`](network-topology.md) — test-VM and HA-cluster
   interface maps.
 - [`feature-coverage.md`](feature-coverage.md) — the full feature matrix.

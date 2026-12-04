@@ -4,8 +4,8 @@ This documents the interface maps for the two test environments. For how
 *deployed* appliances map vNICs/SR-IOV to interface names, see the
 positional naming contract in [`deploy-quickstart.md`](deploy-quickstart.md)
 and [`../examples/deploy/README.md`](../examples/deploy/README.md). For
-the SR-IOV/XDP driver caveats, see the "XDP on SR-IOV interfaces" section
-of [`critical-patterns.md`](critical-patterns.md).
+the SR-IOV/XDP driver caveats, see the "XDP on SR-IOV Interfaces" section
+of [`../CLAUDE.md`](../CLAUDE.md) ("Critical Patterns to Know").
 
 All interfaces are managed by xpfd — renamed via `.link` files,
 configured via `.network` files. Startup naming by
@@ -74,9 +74,14 @@ loss:xpf-userspace-fw{0,1} — node-id 0 / 1, /etc/xpf/node-id present:
                          reth0.80  172.16.80.8/24      —   data path target VLAN
 ```
 
-Smoke iperf3 target: `$IPERF_TARGET4` (loss `172.16.80.202`) /
-`2001:559:8585:80::200` (on
-reth0.80 WAN path, AF_XDP zero-copy fast path). Per-class iperf3 servers
-live on ports 5200-5211 matching `test/incus/cos-iperf-config.set`. Do
-NOT use `172.16.100.x` — that reaches a different `loss:` uplink path
-capped at ~9-10 Gb/s.
+Smoke iperf3 targets: `$IPERF_TARGET4` (`172.16.80.202`) /
+`$IPERF_TARGET6` (`2001:559:8585:80::200`) on the `reth0.80` WAN path
+(AF_XDP zero-copy fast path). Read `IPERF_TARGET4/6` from
+`test/incus/loss-userspace-cluster.env` via `test/incus/cluster-env.sh`;
+v4 `.202` is the `loss:xpf-mouse-target` container and v6 `::200` is
+external lab hardware. Do NOT measure v4 `172.16.80.200`: the external v6
+box also answers ARP for it, so a node can resolve it to the wrong host
+(#18576). Per-class iperf3 servers live on ports 5200-5211 matching
+`test/incus/cos-iperf-config.set`. Do NOT use `172.16.100.x` — that
+reaches a different `loss:` uplink path capped at ~9-10 Gb/s and was the
+misdiagnosed "cluster ceiling" in #1578.

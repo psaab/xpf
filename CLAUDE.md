@@ -67,6 +67,9 @@ whether the code is correct.
 | `.claude/skills/campaign/SKILL.md` | before driving an issue/PR backlog to zero | THE single campaign skill: research firehose triage, keeper/monitor, triple hostile review, three-cluster gates, merge discipline, disk guard. Do not invent a parallel PR-closing process alongside it |
 | `COMMITAGENT.md` | before driving a stacked branch series | stack ownership, narrow helper roles, and the commit/stack discipline |
 | `README.md` | when touching a public-facing surface | what the product claims to do; a behaviour change that contradicts it is a docs bug too |
+| `docs/architecture.md` | before changing packages, APIs, command trees, or adding/removing a `pkg/*` or `cmd/*` directory | canonical architecture, design patterns, gRPC/REST/fabric auth & redaction contracts, and the single canonical Code Layout table |
+| `docs/feature-coverage.md` | before changing or documenting firewall, NAT, screen, filter, routing, HA, observability, or management behaviour | canonical feature matrix and userspace dataplane capability contracts |
+| `docs/network-topology.md` | before running standalone VM or HA cluster tests / benchmarks | canonical standalone `xpf-fw` and `loss:xpf-userspace-fw0/fw1` interface maps and smoke iperf3 targets |
 | `docs/config-schema.md` | before adding a config-mode leaf | `setSchema` typed leaves, multi-value leaves, bracketed-list collapse (#2419 class) |
 | the module's own `README.md` / `docs/*.md` | in the SAME change as the code | updating them is part of the contract, not follow-up work. If none is needed, say why in the review notes. |
 
@@ -350,77 +353,16 @@ userspace cluster by default and need **no** `CLUSTER_LAN_HOST` override —
 still remote-qualified (`CLUSTER_LAN_HOST=cluster-userspace-host` →
 `loss:cluster-userspace-host`); `make test-cluster-env-lib` guards this.
 
-## Architecture
+## Architecture & Code Layout
 
 > [!IMPORTANT]
-> DPDK dataplane retired in #1525. Do not add new DPDK code. The
-> `dpdk_worker/` C tree and `pkg/dataplane/dpdk/` Go manager are
-> removed in #1527/#1528.
+> DPDK dataplane retired in #1525 (`dpdk_worker/` and `pkg/dataplane/dpdk/` removed in #1527/#1528). Legacy eBPF forwarding source (`bpf/xdp/`, `bpf/tc/`) was deleted in #1476 (#1373). All runtime packet forwarding runs in `userspace-dp` behind the retained `userspace-xdp` AF_XDP shim.
 
-The legacy BPF pipeline source was deleted in #1476 (mechanical source
-removal phase of the #1373 eBPF retirement umbrella). All new
-packet-forwarding work happens in `userspace-dp` and its `userspace-xdp`
-AF_XDP shim. The historical 14-program tail-call pipeline (XDP ingress
-main → screen → zone → conntrack → policy → nat → nat64 → forward; TC
-egress main → screen_egress → conntrack → nat → forward) is preserved
-in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
-
-### Key Design Patterns (retained Rust AF_XDP shim + userspace-dp)
-- **Userspace AF_XDP shim** (`userspace-xdp/src/lib.rs`): per-CPU
-  binding arrays steer packets from native XDP to userspace queues.
-- **Dual session entries** (forward + reverse) in the shared conntrack
-  HASH map continue to back HA session-sync.
-- **Three-phase config compilation**: Junos AST → typed Go structs →
-  userspace-dp control messages (no eBPF map writes after #1476).
-- **FRR-managed routing**: all routes (static, DHCP, per-VRF) via
-  managed section in `/etc/frr/frr.conf`.
-- **Full interface management**: xpfd owns ALL interfaces on the
-  firewall — renames them via `.link` files, configures addresses/DHCP
-  via `.network` files, and brings down unconfigured interfaces.
-
-### APIs
-- **gRPC** on 127.0.0.1:50051 — 48+ RPCs (config, sessions, stats, routes, IPsec, DHCP, cluster). Per-principal authorized server-side since #5278: a `stats.Handler` resolves the connection's peer UID at connection setup and unary+stream interceptors evaluate the caller's `system login` class (shared `pkg/authz` decision) before any handler runs. Unmapped method = deny; the fabric listener keeps its own #4107/#4122 chain
-- **HTTP REST** on 127.0.0.1:8080 — health, Prometheus metrics, config endpoints
-- **CLI** — Interactive Junos-style with tab completion, `?` help, `| match` pipe
-- **Remote CLI** — `cli` binary connects via gRPC
-- **Command Trees (two-SSOT split, #1319)** — `pkg/cmdtree/tree.go` is the single source of truth for the **operational** tree (`run`/`show`/`clear`/`request`/...): tab completion + `?` help across local CLI, remote CLI, and gRPC. The **config-mode `set`/`delete`/`show`/`edit` grammar** (structural completion, flat-set token grouping, value-slot `?` completion, AND commit-check typed-leaf validation) is owned by `config.setSchema` in `pkg/config/schema.go` (completion helpers in `pkg/config/schema_complete.go`) + `config.SchemaValidate` in `pkg/config/schema_walk.go` — NOT cmdtree. Config-mode completers route `set` paths through `config.CompleteSetPathWithValues`. Add a config-mode typed leaf by editing `setSchema` (see `docs/config-schema.md`); add an operational command by editing cmdtree.
-
-## Code Layout
-| Path | Description |
-|------|-------------|
-| `bpf/headers/*.h` | Retained C ABI mirror (common, conntrack, maps; helpers/nat/trace deleted in #17146) read by the shim build (`MAX_INTERFACES`) and userspace-dp parity tests; not compiled. The legacy `bpf/xdp/*.c` and `bpf/tc/*.c` source were deleted in #1476. |
-| `pkg/config/` | Junos parser, AST, typed config, compiler |
-| `pkg/cmdtree/` | Single source of truth for all CLI command trees |
-| `pkg/configstore/` | Candidate/active/commit/rollback, atomic DB persistence, JSONL audit journal |
-| `pkg/dataplane/` | Manager type (kept for Manager.LoadUserspaceShim + accessors), retained Rust AF_XDP shim loader in `loader_userspace_shim.go`, retirement-error sentinels (#1476). Legacy bpf2go bindings deleted in #1476. |
-| `pkg/dataplane/userspace/` | Go manager for the Rust AF_XDP userspace dataplane |
-| `pkg/daemon/` | Daemon lifecycle (TTY detection, signal handling) |
-| `pkg/cluster/` | Chassis cluster HA (state machine, session sync, config sync, IPsec SA sync) |
-| `pkg/cli/` | Interactive Junos-style CLI |
-| `pkg/logging/` | Ring buffer reader, event buffer, syslog client |
-| `pkg/dhcp/` | DHCPv4/DHCPv6 clients |
-| `pkg/frr/` | FRR config generation + managed section in frr.conf |
-| `pkg/networkd/` | systemd-networkd .link/.network file generation |
-| `pkg/routing/` | GRE tunnels, VRFs, XFRM interfaces, rib-group + next-table route leaking via netlink |
-| `pkg/ipsec/` | strongSwan config + SA queries |
-| `pkg/api/` | HTTP REST API + Prometheus collector |
-| `pkg/grpcapi/` | gRPC server + protobuf bindings |
-| `pkg/flowexport/` | NetFlow v9 exporter |
-| `pkg/feeds/` | Dynamic address feed fetcher |
-| `pkg/dhcpserver/` | Kea DHCP server management |
-| `pkg/eventengine/` | Event-driven automation engine |
-| `pkg/rpm/` | RPM probe manager |
-| `proto/xpf/v1/` | Protobuf service definition |
-| `cmd/xpfd/` | Daemon main binary |
-| `cmd/cli/` | Remote CLI client binary |
-| `pkg/vrrp/` | Native VRRPv3 state machine (legacy VRRP-backed RETH mode uses 30ms default advertisements, AF_PACKET, IPv6 NODAD) |
-| `pkg/ra/` | Embedded RA sender (replaces radvd) |
-| `docs/` | Protocol docs, feature gaps, phase notes, test plans, memory backups |
-| `test/incus/` | Test environment (setup.sh, config, systemd unit) |
-| `userspace-xdp/` | XDP shim for AF_XDP packet steering |
-| `userspace-dp/` | Primary Rust AF_XDP userspace dataplane helper |
+`docs/architecture.md` is the **single canonical home** for the system architecture, key design patterns, API/auth/redaction contracts (loopback gRPC `#5278`, fabric gRPC allowlist/PSK `#4107`/`#4122`, REST off-loopback/CSRF/`/metrics` gates), the two-SSOT command-tree split (`pkg/cmdtree/tree.go` for operational vs `config.setSchema` in `pkg/config/schema.go` for config mode, `#1319`), and the full **Code Layout** table covering every `cmd/*` and `pkg/*` package. Do not duplicate the Code Layout table here; update `docs/architecture.md` when adding, removing, or changing package responsibilities.
 
 ## Critical Patterns to Know
+
+`CLAUDE.md` is the **single canonical home** for project-specific critical patterns and gotchas (`docs/critical-patterns.md` redirects here). Update this section directly rather than duplicating bullets elsewhere.
 
 ### Byte Order
 - Use `binary.NativeEndian.Uint32(ip4)` for BPF `__be32` fields — **NOT** `BigEndian`
@@ -447,17 +389,26 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
   measurement: a compiler tested only against `family inet` looks shape-agnostic
   while being blind to every non-compound container. `pkg/config/ast_shape_doc_8808_test.go`
   pins both claims so this cannot rot again.
+- **For `compoundKey` containers, the real variable is BRACING**, and there are three shapes (#8808):
+
+  | spelling | tree |
+  |---|---|
+  | `family inet { dhcp; }` | `[family inet]` + child `[dhcp]` (COMPOUND) |
+  | `family { inet { dhcp; } }` | `[family]` → `[inet]` → `[dhcp]` (SPLIT) |
+  | `family inet dhcp;` | `[family inet dhcp]` (PACKED, the #2419 class) |
+
+  The compiler must handle **all three**. The SPLIT form is where a bare `Node{Keys:["family"]}` with an `inet` child actually comes from — an operator bracing the family separately, never a `set` command. Pinned by `TestFlatSetAndHierarchicalProduceTheSameTree8808` and `TestBracingProducesThreeDistinctShapes8808` in `pkg/config/ast_shape_contract_8808_test.go`.
 - **Bracketed lists (`[ a b c ]`) collapse onto ONE leaf's Keys in BOTH shapes (#2419).** The lexer strips `[`/`]`, so `from protocol [ tcp udp icmp ]` becomes a single leaf `Keys=["protocol","tcp","udp","icmp"]` whether parsed hierarchically or via flat-set `SetPath`. A `multi: true` leaf in `setSchema` absorbs every trailing non-sibling token onto its node key. A compiler reading a multi-value leaf MUST read `child.Keys[1:]` AND `child.Children` and accumulate (use `firewallMatchValues`); reading only `Keys[1]` drops all but the first list value (the #2419 bug). See `docs/config-schema.md` "Multi-value leaves and bracketed lists".
 - **Testing flat set syntax:** ALWAYS use `ParseSetCommand()` + `tree.SetPath()` loop, NEVER `NewParser()` — the parser treats newlines as whitespace and will merge all set lines into one giant node
 
-### BPF Verifier
+### BPF Verifier (retained AF_XDP shim)
 - Branch merges lose packet range — re-read `ctx->data`/`ctx->data_end` after branches
 - Combined stack limit is 512 bytes across call frames — use `__noinline` and scratch maps
 - Variable-offset pkt pointer: verifier refuses range tracking when `var_off` is wide (0xffff) — use constant-offset from validated pointer instead
 - **Narrowing meta offsets**: when using `meta->l3_offset` (u16) for packet pointer math, mask with `& 0x3F` to narrow var_off so verifier can track range (`66833c5`)
 - `__u16` type causes sign-extension (`smin=-32768`) — fails for pkt pointer math
 - `iter.Next(&key, nil)` crashes in cilium/ebpf v0.20 — always use `var val []byte`
-- xdp_zone fails verifier on kernel 6.12 (NAT64 complexity) — passes on 6.18+
+- xdp_zone fails verifier on kernel 6.12 (NAT64 complexity) — the shim's verifier floor is kernel ≥ 6.18 (asserted by the image bake, #1864)
 
 ### TTY Detection
 - Use `unix.IoctlGetTermios(fd, TCGETS)` — **not** `os.ModeCharDevice` (`/dev/null` is a CharDevice)
@@ -472,8 +423,21 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
   - Non-RETH interfaces: match by `MACAddress=` (MAC is stable)
   - RETH member interfaces: match by `OriginalName=` (PCI kernel name) — MAC alternates between physical (boot) and virtual (daemon), so `MACAddress=` is unreliable
   - `ensureRethLinkOriginalName()` auto-fixes stale `.link` files that use `MACAddress=` for RETH members
+  - **The pre-rename name comes from the KERNEL, not from arithmetic (#6677).** `deriveKernelName()` asks for the interface's kernel alternative names / udev `ID_NET_NAME_PATH` (`/run/udev/data/n<ifindex>`) first and only falls back to deriving one from the sysfs PCI address. Altnames are the candidate set udev itself computed and stay stable across renames. Re-deriving from the address misses ARI (slot+function folded into one 8-bit function number), SR-IOV VF naming (`physfn` address + VF index, e.g. `enp183s0f0v0` vs `enp183s2f0`), and multi-port `npN` suffixes (`enp183s0f0np0`). Altname selection follows systemd's default `NamePolicy` order (`eno` → `ens` → `enp`), accepting `eth` last only and never MAC-based `enx`.
+  - **ARI arithmetic is deliberately NOT implemented in the `pciAddrToEnp` fallback (#7415).** systemd's `net_id` folds `func += slot * 8` when `ari_enabled == 1`, which could diverge only on an ARI-enabled **non-VF** NIC at a **non-zero** PCI slot AND when udev data is absent (early boot before settle or container). Because no such hardware was available to reproduce and fixture against `udevadm test-builtin net_id`, guessing in a silent-rename path was rejected. Hardware discriminator:
+    ```bash
+    for d in /sys/bus/pci/devices/*/; do
+      [ "$(cat "$d/ari_enabled" 2>/dev/null)" = 1 ] || continue
+      [ -e "$d/physfn" ] && continue                   # skip VFs
+      case "$(basename "$d")" in *:00.*) continue;; esac # skip slot 0
+      [ -d "$d/net" ] && echo "DISCRIMINATOR: $(basename "$d")"
+    done
+    ```
+    If reproduced on real hardware, pass the device path to `pciAddrToEnp` and add a real `udevadm` fixture while keeping udev-first primary.
+  - **Collision-safe positional rename (#4178).** `renamePositional` is two-pass like device-map mode: capture every NIC's `OriginalName=` from existing `.link` files BEFORE writing any file, break target-name collisions via `xpf-tmp-N` (`breakNameCollisions`), then write each `.link` and rename to the final name so an enumeration shift cannot corrupt the `OriginalName=` chain or EEXIST-strand a rename.
+- **HA config-arrival re-naming (#4179).** An HA node with `/etc/xpf/node-id` but no committed config boots NOT in bootstrap mode (HA-node guard) and names its NICs standalone (`fxp0`, `ge-0-0-X`) because the nil active config carries no cluster stanza. The one-shot `emptyHANamingPending` flag makes the first non-empty cluster config that arrives (`SyncApply` or local commit) re-run startup naming (`em0` + `ge-<fpc>-0-X`, node 1 → FPC 7) via `maybeReapplyConfigArrivalNaming` in `applyConfigLocked` BEFORE reconcile wires interfaces, without a daemon restart and without re-arming the dataplane. A standalone config or later commit is a no-op; transient netlink/enumeration errors leave the flag set to retry on the next apply.
 - **`.network` files**: configure addresses (static), DHCP avoidance, RA disable, VLAN parent flags
-  - `KeepConfiguration=static` on RETH interfaces preserves VRRP VIPs across `networkctl reload`; DHCP rows carry `KeepConfiguration=yes` so a reconfigure preserves the daemon's lease address in both finite- and forever-lifetime shapes (#14594; `dhcp` alone strips forever leases, proven on systemd 262); standalone `vrrp-group` rows carry the static keep via `KeepForeignStatic` (#15061) — their VIPs are installed by pkg/vrrp and never rendered as `Address=`
+  - `KeepConfiguration=static` on RETH interfaces preserves VRRP VIPs across `networkctl reload`; a VLAN parent carries `169.254.<cluster-id>.<rg*2+node+1>/32` as the cluster-scoped VRRP advert source for a VRRP-backed RETH with an addressed untagged unit (`VLANParentAddresses`, #9721); DHCP rows carry `KeepConfiguration=yes` so a reconfigure preserves the daemon's lease address in both finite- and forever-lifetime shapes (#14594; `dhcp` alone strips forever leases, proven on systemd 262); standalone `vrrp-group` rows carry the static keep via `KeepForeignStatic` (#15061) — their VIPs are installed by pkg/vrrp and never rendered as `Address=`
 - Stale files are auto-removed; `networkctl reload` called only when files actually change
 - **DHCP interfaces**: daemon's DHCP client manages the address; address reconciliation is skipped
 - **Bootstrap (#1922 lifeline, #7114 appliance gate)**: on a NORMAL boot the
@@ -489,7 +453,7 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
   lifeline falls back to the first enumerated NIC, restoring the image's
   vNIC#1 -> fxp0 factory contract on that artifact only (`isApplianceFactoryBoot`
   / `chooseBootstrapLifeline`, `docs/install-images.md`)
-- DHCP-learned default routes get admin distance 200 in FRR (lower priority than static routes). DHCP-learned classless routes are evaluated by the single canonical ordered gate table in `pkg/dhcp/classless_admit.go` (`EvaluateClasslessAdmit`, `TrustClasslessOverride`, #17329) across FRR render, non-management connected collection, and management-VRF netlink reconciliation: routes are suppressed, with a visible warning, when a rendered/operator static route, live dynamic RIB route, or connected subnet in the same table contains them. In table 999, only `RTPROT_STATIC` (and multipath `0x58`) routes are operator authority; xpf-owned `RTPROT_DHCP` routes and ordinary connected/kernel routes do not suppress DHCP. #11362 separately fences classless routes: a route contained by a gatewayless `RTPROT_KERNEL` connected prefix on a configured cluster control/fabric interface is suppressed regardless of the classless trust override. Unexpected other protocols warn. An option-121 `/0` follows the normal DHCP-default suppression contract; unusually broad classless `/1` prefixes and non-forwardable martians (`0/8`, `127/8`, `169.254/16`, `224/4`, `240/4`) are refused by default. Set `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1` only when deliberately trusting the DHCP server; it restores other covered/broad/martian/incomplete-inventory learned classless routes **and** martian DHCPv4 option-3/option-121 gateways (#10728), never cluster control/fabric connected-prefix routes, and emits a loud security warning.
+- DHCP-learned default routes get admin distance 200 in FRR (lower priority than static routes). DHCP-learned classless routes are evaluated by the single canonical ordered gate table in `pkg/dhcp/classless_admit.go` (`EvaluateClasslessAdmit`, `TrustClasslessOverride`, #17329) across FRR render, non-management connected collection, and management-VRF netlink reconciliation: routes are suppressed, with a visible warning, when a rendered/operator static route, live dynamic RIB route, or connected subnet in the same table contains them. FRR reads live main/instance tables for non-static routes (BGP/OSPF/IS-IS/RIP, tunnel next-hops, plus the preferred-route overlay) and checks static FIB rows from renderable config (not FRR staticd, which stamps xpf's own DHCP classless routes); a live dynamic `/0` does not cover specific classless prefixes, and an incomplete live-table read fails closed for classless routes while keeping DHCP defaults independent. In table 999, only `RTPROT_STATIC` and xpf-stamped management multipath statics (`0x58`, `config.ManagementVRFMultipathStaticProtocol`, #12539/#14972) are operator authority; xpf-owned `RTPROT_DHCP` routes and ordinary connected/kernel routes are not operator authority, while a gatewayless `RTPROT_KERNEL` connected prefix in table 999 suppresses any DHCP classless route it contains by default (#11383). Competing eligible DHCP defaults in table 999 select the lexically first interface per family (gateway breaks ties) and warn (#11363). #11362 separately fences classless routes: a route contained by a gatewayless `RTPROT_KERNEL` connected prefix on a configured cluster control/fabric interface is suppressed regardless of the classless trust override. Unexpected other protocols warn. An option-121 `/0` follows the normal DHCP-default suppression contract; unusually broad classless `/1` prefixes and non-forwardable martians (`0/8`, `127/8`, `169.254/16`, `224/4`, `240/4`) are refused by default. Set `XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1` only when deliberately trusting the DHCP server; it restores other covered/general-connected-overlap/broad/martian/incomplete-inventory learned classless routes **and** martian DHCPv4 option-3/option-121 gateways (#10728), never cluster control/fabric connected-prefix routes, and emits a loud security warning.
 - **Device-map mode (#1956, bare metal)**: an opt-in `set chassis device-map`
   stanza replaces positional naming with a STABLE-IDENTITY managed allowlist.
   When `len(chassis device-map entries) > 0`, the daemon renames ONLY the
@@ -514,51 +478,67 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
 
 ### XDP on SR-IOV Interfaces
 - **iavf (VF driver) has NO native XDP support** — only generic/SKB mode works, which creates a full `sk_buff` per packet (~16% CPU overhead from `memcpy_orig` + `memset_orig`). Performance drops from 25+ Gbps to ~6.8 Gbps
-- **i40e/ice (PF driver) has native XDP** — driver-mode XDP processes packets before SKB allocation, much faster
+- **i40e/ice/mlx5 (PF driver) have native XDP** — driver-mode XDP processes packets before SKB allocation, much faster
 - **`bpf_redirect_map` requires `ndo_xdp_xmit` on target** — you cannot redirect from a native XDP program to an interface that lacks native XDP support. If the target doesn't implement `ndo_xdp_xmit`, the redirect silently fails. This means mixing native+generic interfaces in a redirect set does not work
-- **xpf workaround: `redirect_capable` map** — per-interface flag checked in `xdp_forward.c`. Interfaces without native XDP get `XDP_PASS` (kernel forwarding path) instead of `bpf_redirect_map`. This lets native interfaces redirect between each other while non-native interfaces fall back to kernel forwarding
 - **XDP on PF does NOT see VF traffic** — SR-IOV hardware switching delivers VF packets directly to VFs, bypassing the PF's XDP program entirely. You cannot use PF XDP to firewall VF traffic. Each VF would need its own XDP program (but iavf doesn't support native XDP, so that's generic-only)
 - **Current test env uses PF passthrough (i40e)** — the entire PF (`enp10s0f0np0`) is passed through to the VM via VFIO, not a VF. This gives native XDP on the WAN interface. All interfaces (virtio + i40e PF) run native XDP
 - **The loss userspace cluster (`loss:xpf-userspace-fw0/fw1`) is a different env** — its dataplane interfaces (`ge-0-0-1`/`ge-0-0-2`) are **mlx5_core SR-IOV VFs** (`ethtool -i` → `driver: mlx5_core`), not i40e, and these VFs **do** support native XDP and exact/masked ntuple steering (verified in #1649 research plan, commit `36fcd1b8`). Each VF exposes **6 combined RX queues → 6 workers** — the denominator for the per-flow CoV floor in `docs/fairness-regimes.md`. The i40e PF-passthrough note above is the standalone test VM, not this cluster
-- **Why not VF passthrough** — VFs use the iavf driver which forces generic mode. Even with the `redirect_capable` workaround, the WAN interface itself runs in generic XDP which is slower for ingress processing. PF passthrough avoids this entirely
-- **Gotcha: PF passthrough claims the whole NIC** — no VFs can be used by other VMs when the PF is passed through. For multi-VM setups, VF passthrough with generic XDP + `redirect_capable` fallback is the only option (at a performance cost)
+- **Why not Intel VF passthrough** — Intel VFs use the iavf driver which forces generic/SKB XDP mode (no native AF_XDP zero-copy), cutting throughput sharply. PF passthrough (or mlx5 VFs) avoids this entirely
+- **Gotcha: PF passthrough claims the whole NIC** — no VFs can be used by other VMs when the PF is passed through. For multi-VM setups, VF passthrough is the only option (mlx5 VFs keep native XDP; Intel VFs fall back to generic). See the deploy backing table in `docs/deploy-quickstart.md`.
 
 ### Chassis Cluster (HA)
 - **Unplanned peer loss — default private-RG election (#12173)**: the compiler
   default uses control-link private-RG election and suppresses RETH VRRP
-  (`compileChassis` in `pkg/config/compiler_chassis.go` — `NoRethVRRP`, `PrivateRGElection` default; `pkg/vrrp/README.md:950-964`).
+  (`compileChassis` in `pkg/config/compiler_chassis.go` — `NoRethVRRP`, `PrivateRGElection` default; see "RETH ownership modes and nil config slots" in `pkg/vrrp/README.md`).
   The heartbeat staleness threshold is interval × threshold — 100ms × 5 = 500ms
-  at runtime defaults or 200ms × 5 ≈ 1s in the deployed lab config
-  (`DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` and `heartbeatReceiver.checkTimeout` in `pkg/cluster/heartbeat.go`;
-  `docs/ha-cluster-userspace.conf:71-72`). The receiver checks staleness four
-  times per interval (`timeoutChecksPerInterval`, `pkg/cluster/heartbeat.go:1464-1501`,
-  #18639), so a dead peer is declared at threshold + at most ¼ interval:
-  0.5–0.525s at defaults, 1.0–1.05s in the lab config (subject to
-  startup/restart grace). Recent session-sync traffic can still defer the
-  timeout (`syncSuppressesPeerTimeoutLocked`, `pkg/cluster/heartbeat_suppress.go:318-342`,
-  #17056): only while sync is connected and inbound peer traffic is ≤2s old,
-  capped at 5s of continuous suppression. But recency alone no longer proves
-  the peer alive (#18570/#18561): at the first missed heartbeat (>1.5
-  intervals old) the receiver sends ONE sync-level liveness probe
-  (`prearmPeerLivenessProbe`, `heartbeat_suppress.go:235-249`, armed from
-  `heartbeat.go:1567-1573`). At the timeout tick, a peer that answers
-  sync-level heartbeats (`PeerHeartbeatAckSupported`, `pkg/cluster/sync.go:2724`)
-  keeps the suppression only if a sync frame NEWER than the probe has
-  arrived (`peerAnsweredLivenessProbeLocked`, `heartbeat_suppress.go:268-294`).
-  So a hard-killed peer, whose half-open sync socket still reads "connected",
-  is declared at the heartbeat threshold rather than up to 2s later; a peer
-  that answers (heartbeat path broken, sync alive) keeps the recency rule and
-  the 5s cap. Two exceptions remain. A peer that never proved ack support
-  (an older build mid-upgrade) keeps the recency-only rule, up to ~2s past
-  the threshold. A probe that could not be pre-armed (the late tick fell
-  inside a restart/boot grace) is sent on the timeout tick and given
-  (2×threshold−3)/2 intervals to answer: 350ms at defaults, 700ms in the lab
-  (`livenessProbeAnswerWindowLocked`, `heartbeat_suppress.go:206-213`).
-  Process crash (FIN disconnects sync) or sync idle >2s skips the suppression
-  entirely. These are detection times, not end-to-end traffic-restoration
-  latency (`handlePeerTimeout`, `pkg/cluster/heartbeat_manager.go:947-1001`,
-  suppression decision at `:968`); master's loss ledger puts the per-stream
-  crash resume median at ~1.7s.
+  at runtime defaults or 200ms × 5 = 1s in the deployed lab config, configured
+  with `set chassis cluster heartbeat-interval <ms>` and `heartbeat-threshold <n>`
+  (`DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` in `pkg/cluster/heartbeat.go`;
+  `docs/ha-cluster-userspace.conf:71-72`). <!-- mirror:private-rg-peer-loss-detection n=6 -->The receiver checks
+  staleness every quarter heartbeat interval (interval / 4, floored at 10 ms;
+  #18639), so a peer is declared within that check period of its last admitted
+  heartbeat turning interval × threshold old. While session sync looks
+  connected, a peer that has acked a sync-level heartbeat on this incarnation
+  (#18570) must answer a liveness probe sent at its first missed heartbeat
+  (once its last heartbeat is 1.5 intervals old); any sync frame handled after
+  the probe counts as the answer. A hard-crashed peer is then declared at the
+  threshold, provided the ack latch had armed and no frame the peer queued
+  before it died is handled after the probe: about 0.5–0.525 s after its last
+  heartbeat (0.4–0.525 s after the crash) at defaults and 1.0–1.05 s (0.8–1.05
+  s) in the lab. A frame is stamped when it is handled, not when it arrived
+  (`notePeerLiveness`), so a pre-crash backlog handled after the probe answers
+  it; on the half-open socket a hard crash leaves, no FIN watchdog bounds that
+  backlog, and the recency rule below runs from the last such frame. If no
+  probe could be pre-armed because the late heartbeats fell inside the 5 s
+  restart grace or the boot floor, the crash is declared counting from the
+  grace's end: at the first check after it if sync is then disconnected or
+  more than 2 s stale; otherwise an ack-capable peer is probed then and gets
+  (threshold − 1.5) intervals (350 ms at defaults, 700 ms in the lab) plus a
+  check period, and a peer without ack support follows the rule below. A
+  peer without ack support keeps the #17056 recency rule: max(threshold,
+  remaining 2 s sync window) plus a check period, with a 5 s cap on continuous
+  suppression. A process crash that sends FIN, or sync idle for more than 2 s,
+  falls back to the plain threshold when the receiving standby is caught up,
+  subject to startup/restart grace; a standby still draining a backlog when
+  the peer's FIN/RST arrives keeps sync installed while it drains, and its
+  frames refresh peer recency for up to one 1 s watchdog tick, so there
+  detection is up to max(threshold, ~3 s) plus a check period — about 3.0 s at
+  defaults and 3.05 s in the lab, under the 5 s cap (#18521; the probe does
+  not shorten it, because backlog frames handled after the probe answer it).
+  `show chassis cluster information` prints "Liveness probes sent: N
+  (unanswered at timeout: M, peer acks probes: yes|no)", which tells an
+  operator which case applies. These are detection times, not traffic
+  restoration: activation adds about 0.34–0.44 s from peer-lost to the first
+  ping reply on the lab clusters (#18561), so a lab crash outage lands near
+  1.4 s.<!-- /mirror:private-rg-peer-loss-detection --> Master's loss ledger
+  puts the per-stream crash resume median at ~1.7s (`timeoutCheckInterval` and
+  `heartbeatReceiver.checkTimeout` in `pkg/cluster/heartbeat.go`;
+  `prearmPeerLivenessProbe`, `peerAnsweredLivenessProbeLocked`,
+  `livenessProbeAnswerWindowLocked`, and `syncSuppressesPeerTimeoutLocked` in
+  `pkg/cluster/heartbeat_suppress.go`; `PeerHeartbeatAckSupported` in
+  `pkg/cluster/sync.go`; `notePeerLiveness` in
+  `pkg/cluster/sync_payload_caps_16041.go`; `handlePeerTimeout` in
+  `pkg/cluster/heartbeat_manager.go`).
   Separately, interface/IP monitors poll each second and require 3 consecutive
   failed polls, followed by a 5s hold-down before another transition; IP sweeps
   use at most 16 concurrent 800ms probes, so more than 16 targets add probe
@@ -567,14 +547,23 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
   unless `no-reth-vrrp` is also set): RETH VRRP advertisements default to 30ms
   only in this mode, configurable via
   `set chassis cluster reth-advertise-interval <ms>`
-  (`reth-advertise-interval` in `compileChassis`, `pkg/config/compiler_chassis.go`; `pkg/vrrp/vrrp.go:153-166`).
+  (`reth-advertise-interval` in `compileChassis`, `pkg/config/compiler_chassis.go`; `CollectRethInstances` in `pkg/vrrp/vrrp.go`).
   With a 30ms learned/current advertisement, the master-down timer is
   3×advertisement + priority skew (>90ms and <120ms for priorities 1–255);
   this is a timer value, not measured end-to-end failover latency
-  (`pkg/vrrp/instance_timing.go:112-128`). A non-preempting BACKUP that has
-  heard no peer advertisement arms the 3s deafness shield at process start and
-  when sync hold releases (`pkg/vrrp/instance.go:71-93`;
-  `pkg/vrrp/instance_timing.go:11-41`)
+  (`pkg/vrrp/instance_timing.go:112-128`).
+- **Deafness windows and the extended master-down timer (#7579)**: in legacy
+  VRRP-backed mode a BACKUP promotes when its master-down timer expires; that
+  arm is deliberately UNGATED by `preempt` — RFC 5798's preempt governs
+  displacing a master it can HEAR, not filling an apparent vacancy. When
+  `preempt=false`, the implementation extends this deafness window to 3s in
+  TWO places: **process start**, before the AF_PACKET receiver is capturing,
+  and **sync-hold release**, when a rejoining node is installing synced
+  sessions and about to do VIP work. Missing the second extension produced an
+  observed ~12.9s dual-owner window. `handleBackupRx` resets to the normal
+  master-down timer on the first advert, so a heard peer does not pay the 3s
+  floor (`pkg/vrrp/instance.go:71-93`; `pkg/vrrp/instance_timing.go:11-41`;
+  `pkg/vrrp/instance_rx.go:151-173`)
 - **Planned failover**: legacy VRRP shutdown sends three priority-0
   advertisements; the backup arms a 1ms master-down timer, and the run-loop
   test requires its MASTER advertisement within 50ms (test constraint, not an
@@ -582,18 +571,25 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
   `pkg/vrrp/instance_prio0_run_test.go:143-149`). Private-RG operator failover
   uses an explicit peer-transfer/resignation path, not peer-loss heartbeat
   detection (`pkg/cluster/failover.go:447-450`;
-  `pkg/cluster/election.go:1021-1042`). Private-RG planned shutdown without an
-  explicit transfer sends no resign frame: `Manager.Stop` is the single
-  cluster-stop call and stops the heartbeat sender/receiver. After `rg_active`
-  clears, the peer promotes through heartbeat-loss detection no sooner than its
-  500ms/1s heartbeat threshold, and potentially later under the sync-recency
-  guard. This is not an end-to-end restoration bound
-  (`pkg/cluster/manager.go:1026-1077`;
-  `pkg/daemon/daemon_run_shutdown.go:418-428`;
+  `pkg/cluster/election.go:1021-1042`). An orderly default private-RG shutdown
+  with a live peer calls `d.cluster.ResignForPlannedShutdown()`
+  (`pkg/cluster/planned_shutdown_resign.go`) BEFORE `d.cluster.Stop()`
+  (`Manager.Stop` in `pkg/cluster/manager.go`), installing the resign debt on
+  every RG at weight 0 and immediately sending a heartbeat so the peer promotes
+  on that frame, even through a manual-failover hold (#18540). Only a stop that
+  never reaches the resign (crash, SIGKILL), a lone node (which skips the
+  resign), or a peer carrying an aborted-transfer marker falls back to
+  heartbeat-loss detection (no sooner than the 500ms/1s heartbeat threshold,
+  and potentially later under the sync-recency guard). No end-to-end
+  restoration bound is asserted (`ResignForPlannedShutdown` in
+  `pkg/daemon/daemon_run_shutdown.go` and `pkg/cluster/planned_shutdown_resign.go`;
+  `Manager.Stop` in `pkg/cluster/manager.go`;
   `DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` and `heartbeatReceiver.checkTimeout` in `pkg/cluster/heartbeat.go`;
   `pkg/cluster/heartbeat_suppress.go`)
 - **VRRP advertisement**: VRRP-backed RETH instances (legacy `no-private-rg-election`, unless `no-reth-vrrp` is set) default to 30ms; `AdvertiseInterval` is milliseconds internally, centiseconds on wire per RFC 5798
 - **Async GARP**: `becomeMaster()` runs GARP in a goroutine — first pair <1ms, remaining at 50ms intervals in background. Critical path: addVIPs → sendAdvert → emitEvent (sync), then go sendGARP(false) (async). `sendGARP` has two suppression gates: a per-epoch dedup (`garpEpoch`/`lastGARPEpoch`) and a 500ms time dampener (`lastGARPTime`/`garpDampened`). `sendGARP(force)` — `force=true` bypasses ONLY the time dampener (keeps the epoch dedup); the routine `becomeMaster`/periodic path passes `force=false` so storm-control survives (#2081)
+- **Fail-closed VIP ownership (#5082) and rollback surfacing (#9509)**: `becomeMaster()` gates the MASTER advert/event on successful required-VIP actuation (`addVIPs` returns structured per-VIP results). On any required-VIP failure `becomeMaster` rolls back partial adds, reverts to `StateBackup`, and returns `false` without advertising/emitting; the run-loop re-arms `rearmForRetry`. A failed rollback delete is surfaced unconditionally after `setState(StateBackup)` and releasing `vipMu` via `surfaceStaleVIP` (`vipRemoveFailures`, `vipDiverged`, generation-fenced reconcile; #9509), while `ReconcileVIPs`' superseded rollback stays log-only (`becomeBackup` always follows with a full surfaced removal). A monotonic `ownerGen` (bumped by `setState`) is captured before netlink add and revalidated under `vipMu` after add so `ReconcileVIPs` never re-adds VIPs or forces GARP after a superior advert demotes to BACKUP.
+- **Address owner always preempts (#4116)**: a VRRP instance whose configured priority is 255 (IP address owner) preempts a lower-priority master irrespective of `no-preempt` or sync-hold suppression (RFC 5798 §6.1). `getPreempt()` and `shouldPreemptObservedMaster()` OR-in `cfg.Priority == 255` (composing with `getPriority`'s owner-255 track-demotion exemption). Applies to VRRP-instance election, not default private-RG mode.
 - **Fabric forwarding**: the userspace dataplane redirects packets for peer-owned synced sessions over the fabric link — `resolve_fabric_redirect()` / `ingress_is_fabric()` in `userspace-dp/src/afxdp/forwarding/fabric.rs` (re-exported through the `forwarding` module; see `docs/fabric-cross-chassis-fwd.md`) — prevents TCP death on VRRP failback. The pre-#1476 eBPF mechanism (`try_fabric_redirect()` in xdp_zone) is historical
 - **RETH virtual MAC**: per node and per RETH `02:bf:72:CC:RR:(2*reth-index+node-id)`; `programRethMAC()` does link DOWN→set MAC→link UP
 - **VIP reconciliation**: `ReconcileVIPs()` re-adds VRRP VIPs after `programRethMAC` link DOWN/UP (which removes all kernel addresses). It bumps `garpEpoch` AND calls `sendGARP(true)` (forced) — the MAC just changed, so the post-MAC-change GARP must defeat BOTH gates: the epoch bump clears the dedup, `force=true` clears the time dampener. Before #2081 the dampener still swallowed this burst if any routine GARP fired in the prior 500ms → peers held a stale ARP entry → blackhole until it aged out
@@ -611,13 +607,14 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
   staleness threshold); the deployed lab config uses 200ms × 5 (1s). The knobs
   are `set chassis cluster heartbeat-interval <ms>` and
   `set chassis cluster heartbeat-threshold <n>`; timeout is subject to
-  startup/restart grace and the sync-recency guard above. The bind retry loop
-  also handles simultaneous boot
+  startup/restart grace (the 30s cold-boot floor ends early once inbound bulk
+  sync completes and the peer is then heard gap-free for 5s, #18549) and the
+  sync-recency guard above. The bind retry loop also handles simultaneous boot
   (`DefaultHeartbeatInterval`/`DefaultHeartbeatThreshold` and `heartbeatReceiver.checkTimeout` in `pkg/cluster/heartbeat.go`;
-  `pkg/daemon/daemon_ha_sync.go:1514-1570`;
+  `startHeartbeatWithRetryForEpoch` and `startHeartbeatForCommsEpoch` in `pkg/daemon/daemon_ha_sync.go`;
   `pkg/cluster/heartbeat_suppress.go`;
   `docs/ha-cluster-userspace.conf:71-72`)
-- **Session sync connect**: immediate first dial, 1s retry (`pkg/cluster/sync_conn.go:1379-1414`)
+- **Session sync connect**: immediate first dial, 1s retry (`SessionSync.fabricConnectLoop` in `pkg/cluster/sync_conn.go`)
 - **Event debounce**: 500ms for cluster state → VRRP priority updates in
   legacy VRRP-backed mode only; skipped when RETH VRRP is suppressed
   (`pkg/daemon/daemon_ha.go:782-824`)
@@ -627,86 +624,9 @@ in git history; `git log -- bpf/xdp/ bpf/tc/` walks the deleted source.
 - systemd unit has `TimeoutStopSec=20` as safety net, `RestartSec=1`
 
 ## Feature Coverage
-- **Firewall**: Stateful inspection, zone-based policies (including global policies), address books, application matching, multi-term apps, filtered session clearing
-- **NAT**: SNAT (interface + pool, address-persistent), DNAT (with hit counters), static 1:1, NAT64
-- **IPv4 + IPv6**: Dual-stack, DHCPv4/v6 clients, Router Advertisements
-- **Screen/IDS**: 16 checks (land, syn-flood, ping-death, teardrop, winnuke, ip-sweep, port-scan, syn-fin, no-flag, fin-no-ack, syn-frag, source-route-option, icmp-flood, udp-flood, icmp-fragment, limit-session) — each dataplane-enforced; 15 carry a dedicated per-reason drop counter (`SCREEN_REASON_DROP_COUNT`, `screen_reason_drop_index` in userspace-dp/src/screen/mod.rs, session-limit-src/dst folded to one) + icmp-fragment folds to the aggregate `screen_drops`. SYN cookie flood protection (XDP-generated SYN-ACK cookies with source validation) is a separate mechanism; SYN-flood sub-thresholds (#3315: per-source/per-destination caps on a no-eviction count-min sketch + log-only alarm-threshold; `timeout` ENFORCED in #3527 as a per-zone override of the half-open session window `tcp_opening_ns`)
-- **Routing**: FRR integration (static, OSPF, BGP, IS-IS, RIP), VRFs, GRE tunnels, export/redistribute, ECMP multipath, next-table + rib-group inter-VRF route leaking, route filtering by protocol/CIDR, probe-driven WAN failover (`services ip-monitoring` preferred-route injection, #1827)
-- **VLANs**: 802.1Q tagging, trunk ports
-- **IPsec**: strongSwan config generation, IKE proposals, gateway compilation, XFRM interfaces
-- **Observability**: Syslog (facility/severity/category filtering, structured RT_FLOW format, TCP/TLS transport, event mode local file), NetFlow v9 (1-in-N sampling), Prometheus, RPM probes, dynamic feeds, SNMP (ifTable MIB), dataplane buffer utilization (`show system buffers`), session aggregation reporting
-- **Flow**: TCP MSS clamping (ingress XDP + egress TC on the legacy path, plus userspace handling where admitted), ALG control, allow-dns-reply, allow-embedded-icmp, configurable timeouts (per-application inactivity), configurable SYN-first TCP session-miss guard (SYN-first by default; `no-syn-check` admits non-closing mid-stream transit misses, while bare RST/FIN always drop, #10703/#4400; `strict-syn-check` drops SYN-carrying-data and pre-handshake data and is commit-exclusive with `no-syn-check`/`no-syn-check-in-tunnel`, #16479; host-inbound LocalDelivery still caches only SYN-first sessions and delivers declined packets to the local stack, #4539), firewall filters (port ranges, hit counters, logging, forwarding-class DSCP rewrite, DSCP action)
-- **HA**: Chassis cluster state machine (weight-based failover, manual
-  failover/reset, Junos-style show/request commands), native VRRPv3 (Go state
-  machine, AF_PACKET receiver, per-instance sockets, IPv6 NODAD), async GARP
-  burst, and single-interface tracking (`track-interface <if> priority-cost
-  <n>`, effective-priority demotion clamped [1,254] on link-down, owner-255
-  exempt). Only legacy VRRP-backed RETH mode (`no-private-rg-election`,
-  unless `no-reth-vrrp`) runs VRRP on physical bondless-RETH members, with
-  30ms default advertisement; compiler-default private-RG election suppresses
-  RETH VRRP. Bondless RETH uses `RethToPhysical` resolution and per-node
-  virtual MACs. Private-RG election is the default, with incremental session
-  sync (1s sweep + ring buffer + helper session-delta deletes), config sync (RG0
-  primary → secondary, `${node}` variable quoting, authority enforced on
-  reconnect #78), IPsec SA sync, fabric cross-chassis forwarding, and ISSU
-  (`compileChassis` in `pkg/config/compiler_chassis.go` — `PrivateRGElection` default;
-  `pkg/vrrp/vrrp.go:153-166`).
-- **DHCP**: Relay (Option 82), server (Kea integration with lease display)
-- **CLI**: Junos-style prefix matching, "Possible completions:" headers, zone/interface descriptions, session idle time, session brief tabular view, flow statistics, policy descriptions, config validation warnings
 
-## Network Topology (Test VM)
+`docs/feature-coverage.md` is the **single canonical home** for the feature coverage inventory (firewall/NAT/screen/filters, flow processing including the SYN-first session-miss guard, routing/VRFs/tunnels, chassis cluster HA, observability, management, and the userspace dataplane capability matrix). Pair it with `docs/feature-gaps.md`, `docs/vsrx-gaps.md`, and `docs/userspace-dataplane-gaps.md` for parity and admission boundaries.
 
-All interfaces are managed by xpfd — renamed via `.link` files, configured via `.network` files.
-Startup naming by `enumerateAndRenameInterfaces()` assigns vSRX names based on PCI bus order.
+## Network Topology (Test Environments)
 
-```
-Standalone VM (xpf-fw) — no /etc/xpf/node-id, no em0:
-  Virtio (PCI bus 05-08):
-    enp5s0  → fxp0       DHCP          — mgmt zone (SSH + ping)
-    enp6s0  → ge-0-0-0   10.0.1.10     — trust zone
-    enp7s0  → ge-0-0-1   10.0.2.10     — untrust zone
-    enp8s0  → ge-0-0-2   10.0.30.10    — dmz zone
-  i40e PCI passthrough (PCI bus 09+, always higher than virtio):
-    enp9s0f0np0   → ge-0-0-3  172.16.50.5  — wan zone (VLAN 50, IPv6)
-    enp101s0f1np1 → ge-0-0-4               — loss zone
-
-Test containers:
-  trust-host    10.0.1.102  (2001:559:8585:bf01::102)  — xpf-trust bridge
-  untrust-host  10.0.2.102  (2001:559:8585:bf02::102)  — xpf-untrust bridge
-  dmz-host      10.0.30.101 (2001:559:8585:bf03::101)  — xpf-dmz bridge
-```
-
-**HA cluster on `loss:xpf-userspace-fw0/fw1`** — different topology from
-the standalone VM above. Do NOT extrapolate the standalone PCI map to
-the loss userspace cluster; the WAN interface there is `ge-0-0-2` (node 0
-name — node 1 uses FPC 7, i.e. `ge-7-0-2`), not `ge-0-0-3`, and
-`ge-0-0-0` is the fabric IPVLAN parent (not WAN). The
-per-cluster wiring is canonical in `docs/ha-cluster-userspace.conf` +
-`test/incus/loss-userspace-cluster.env`. Summary:
-
-```
-loss:xpf-userspace-fw{0,1} — node-id 0 / 1, /etc/xpf/node-id present:
-  NOTE: ge-* names below are node 0; node 1 substitutes FPC 7
-  (ge-7-0-1 / ge-7-0-2) per pkg/daemon/linksetup.go (fpc=7 for node 1)
-  and docs/ha-cluster-userspace.conf (node1: ge-7/0/1, ge-7/0/2).
-  Virtio (PCI bus 05-07, lower bus → lower vSRX name):
-    enp5s0  → fxp0       DHCP                          — mgmt zone (SSH + ping)
-    enp6s0  → em0        10.99.{0..12}.{1,2}           — cluster control plane / heartbeat
-    enp7s0  → ge-0-0-0   fab0 IPVLAN parent            — fabric (xdpgeneric — fabric path only)
-  mlx5 SR-IOV VF (PCI bus 08-09 — native XDP):
-    enp8s0  → ge-0-0-1   reth1.0 (LAN, 10.0.61.1/24)   — LAN-side, mlx5_core xdp native
-    enp9s0  → ge-0-0-2   reth0 (WAN; VLAN 50 + 80)     — WAN-side, mlx5_core xdp native
-                         reth0.50  172.16.50.8/24      —   transit
-                         reth0.80  172.16.80.8/24      —   data path target VLAN
-
-Smoke iperf3 targets: 172.16.80.202 / 2001:559:8585:80::200 (on reth0.80
-WAN path, AF_XDP zero-copy fast path). Read `IPERF_TARGET4/6` from
-`test/incus/loss-userspace-cluster.env` via `test/incus/cluster-env.sh`;
-v4 .202 is the `loss:xpf-mouse-target` container and v6 ::200 is external
-lab hardware. Do NOT measure v4 172.16.80.200: the external v6 box also
-answers ARP for it, so a node can resolve it to the wrong host (#18576).
-Per-class iperf3 servers live on ports 5200-5211 matching
-`test/incus/cos-iperf-config.set`. Do NOT use 172.16.100.x — that reaches a
-different `loss:` uplink path capped at ~9-10 Gb/s and was the misdiagnosed
-"cluster ceiling" in #1578.
-```
+`docs/network-topology.md` is the **single canonical home** for the standalone VM (`xpf-fw`) and HA cluster (`loss:xpf-userspace-fw0/fw1`) interface maps, PCI bus ordering, and smoke `iperf3` target addresses (`IPERF_TARGET4`/`IPERF_TARGET6` via `test/incus/cluster-env.sh`; do not extrapolate the standalone PCI map to the loss cluster, and do not measure v4 `172.16.80.200` or `172.16.100.x`).
