@@ -1444,6 +1444,9 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 		if verifyErr := hostAuthNftInstaller14969().VerifyHostInboundOverlay(*overlay); verifyErr != nil {
 			verifyErr = tagNftInstallErr(verifyErr)
 			d.noteHostInboundApplyFailed(time.Now())
+			if errors.Is(verifyErr, xnft.ErrGenerationChanged) {
+				return &hostInboundOverlayGenRaceError{err: verifyErr}
+			}
 			return fmt.Errorf("verify host-input fence overlay: %w", verifyErr)
 		}
 	}

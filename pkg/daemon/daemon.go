@@ -1169,6 +1169,17 @@ type Daemon struct {
 	// testBeforeConfigSyncPromotion pauses in the Store's pre-promotion gate
 	// after admission-time checks, for deterministic authority-race tests.
 	testBeforeConfigSyncPromotion func()
+	// testBeforeHostInboundGenRaceRedrive fires after a commit/sync/rollback
+	// releases its initial applySem hold and before its one-shot #18758
+	// host-inbound re-drive acquires a new applySem hold; nil outside tests.
+	testBeforeHostInboundGenRaceRedrive func()
+	// testBeforeTransferPreActivateAcquire marks beginTransferPreActivation
+	// right before it blocks on applySem; nil outside deterministic tests.
+	testBeforeTransferPreActivateAcquire func()
+	// commitLocalHadOtherErrs18758 records, strictly under applySem, whether
+	// the most recent applyAndSyncCommittedWithPeerSnapshotAuthorization had
+	// local errors other than a tail host-inbound overlay generation race.
+	commitLocalHadOtherErrs18758 bool
 	// dnsRefreshMu guards the published-answer baseline.
 	// lastDNSRefreshAnswers holds the DNS state (prefixes and resolver failure
 	// flag) last actually APPLIED for lastDNSRefreshBase (store generation +

@@ -297,7 +297,14 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	defer d.applySem.Release(1)
+	semHeld := true
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			d.applySem.Release(1)
+		}
+	}
+	defer releaseSem()
 
 	// #15055 (A32-02): re-test the bootstrap gate under applySem. The
 	// pre-Acquire check above is a TOCTOU: a commit that passed it while a
@@ -418,7 +425,14 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	if err != nil {
 		return nil, err
 	}
+	var promotedGen uint64
+	var appliedDigest string
+	if d.store != nil {
+		promotedGen, _ = d.store.ActiveSnapshot()
+		appliedDigest = d.store.ActiveDigest()
+	}
 	applied, applyErr := d.applyAndSyncCommittedWithPeerSnapshotAuthorization(oldActive, compiled, syncPeer, peerSnapshotAuth)
+	otherLocalErrs := d.commitLocalHadOtherErrs18758
 	// The event engine promotes configuration autonomously and has no caller
 	// to present its warnings. Also preserve reminders after any promoted
 	// apply error: response handlers may return before presenting warnings,
@@ -426,6 +440,13 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	if compiled != nil && (applyErr != nil ||
 		(authority.IsInternal() && authority.JournalPrincipal() == "system:event-engine")) {
 		d.store.InvalidateScopedAdvisoryBaseline()
+	}
+	// #18758: release the commit's applySem hold BEFORE any one-shot
+	// host-inbound generation-race re-drive so a queued HA transfer
+	// pre-activation acquires applySem FIFO in between.
+	releaseSem()
+	if compiled != nil && applyErr != nil && !applyErrSkipsPeerSync(applyErr) && hasHostInboundTailGenRaceErr(applyErr) {
+		applyErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, appliedDigest, otherLocalErrs, applyErr, false)
 	}
 	return applied, applyErr
 }
@@ -502,6 +523,7 @@ func (d *Daemon) applyAndSyncCommittedWithPeerSnapshotAuthorization(
 	respCfg := out.respCfg
 	applyErr := out.applyErr
 	if out.fatal {
+		d.commitLocalHadOtherErrs18758 = true
 		// Fatal (required-protocol-gate: dataplane disarmed/fail-closed), a
 		// daemon-stop context abort (#2926 boundary), or a policy READ
 		// authority refusal that blocked local publication: the finalize
@@ -529,6 +551,8 @@ func (d *Daemon) applyAndSyncCommittedWithPeerSnapshotAuthorization(
 	// the daemon-side descriptor copy keyed by activeGen. That copy
 	// is retained here in every outcome for peer retry/reconnect and
 	// pruned by the next commit's bind.
+	otherLocal, _ := replaceHostInboundTailGenRaceErr(out.localErr, nil)
+	d.commitLocalHadOtherErrs18758 = otherLocal != nil
 	joined := out.joined
 	resp := compiled
 	if respCfg != nil {
@@ -686,7 +710,14 @@ func (d *Daemon) syncAndApplyWithAncestry(
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	defer d.applySem.Release(1)
+	semHeld := true
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			d.applySem.Release(1)
+		}
+	}
+	defer releaseSem()
 
 	// #5281: reject a peer-driven sync-apply while a factory reset is in
 	// progress. SyncApply persists the peer config as active before the
@@ -924,13 +955,16 @@ func (d *Daemon) syncAndApplyWithAncestry(
 	// treated as converged (TOCTOU). ActiveDigest keys the same space
 	// ActiveApplied() reads (configTextDigest(s.active.Format())).
 	appliedDigest := d.store.ActiveDigest()
+	promotedGen, _ := d.store.ActiveSnapshot()
 
 	var armedActive bool
+	var discharged bool
 	var finalizeOut promotedApplyOutcome
-	defer func() {
-		if !armedActive {
+	runDischarge := func() {
+		if !armedActive || discharged {
 			return
 		}
+		discharged = true
 		// #5578: surface a PARTIAL session invalidation to handleConfigSync
 		// (which logs it and returns it up the sync-recv path) so a peer-pushed
 		// policy deletion/tightening that could not fully drop this node's synced
@@ -949,7 +983,8 @@ func (d *Daemon) syncAndApplyWithAncestry(
 		clearErr := d.dischargeAndStampSyncLocked(oldActive, finalizeOut.newCfg, appliedDigest, retErr)
 		finalizeOut.clearErr = clearErr
 		retErr = errors.Join(retErr, clearErr)
-	}()
+	}
+	defer runDischarge()
 
 	// #5564: capture the apply error instead of returning early on ANY error.
 	// applyErrSkipsPeerSync (shared with the commit apply) classifies
@@ -1002,7 +1037,17 @@ func (d *Daemon) syncAndApplyWithAncestry(
 	if finalizeOut.deferredPending {
 		return compiled, &cluster.ConfigApplyPendingError{Completion: finalizeOut.deferredCompletion}
 	}
-	return compiled, applyErr
+	retErr = applyErr
+	runDischarge()
+	otherLocal, _ := replaceHostInboundTailGenRaceErr(retErr, nil)
+	otherLocalErrs := otherLocal != nil
+	// #18758: release hold #1 before any one-shot host-inbound generation-race
+	// re-drive so queued HA transfer pre-activation acquires applySem FIFO.
+	releaseSem()
+	if compiled != nil && retErr != nil && hasHostInboundTailGenRaceErr(retErr) {
+		retErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, appliedDigest, otherLocalErrs, retErr, false)
+	}
+	return compiled, retErr
 }
 
 // deviceMapPassiveAdmissionAlarm raises a loud, never-silent HA-health alarm
@@ -1056,7 +1101,14 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	if err := d.applySem.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	defer d.applySem.Release(1)
+	semHeld := true
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			d.applySem.Release(1)
+		}
+	}
+	defer releaseSem()
 
 	// #5281: reject a commit-confirmed while a factory reset is in progress
 	// (same rationale as commitAndApply — CommitConfirmed persists the candidate
@@ -1208,12 +1260,26 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	if err != nil {
 		return nil, err
 	}
+	var promotedGen uint64
+	var appliedDigest string
+	if d.store != nil {
+		promotedGen, _ = d.store.ActiveSnapshot()
+		appliedDigest = d.store.ActiveDigest()
+	}
 	applied, applyErr := d.applyAndSyncCommittedWithPeerSnapshotAuthorization(oldActive, compiled, syncPeer, peerSnapshotAuth)
+	otherLocalErrs := d.commitLocalHadOtherErrs18758
 	if compiled != nil && applyErr != nil {
 		// A promoted commit-confirmed apply error is returned to callers
 		// before warning presentation. Re-open scoped reminders before
 		// releasing applySem so a queued commit cannot consume them.
 		d.store.InvalidateScopedAdvisoryBaseline()
+	}
+	// #18758: release the commit-confirmed applySem hold BEFORE any one-shot
+	// host-inbound generation-race re-drive so a queued HA transfer
+	// pre-activation acquires applySem FIFO in between.
+	releaseSem()
+	if compiled != nil && applyErr != nil && !applyErrSkipsPeerSync(applyErr) && hasHostInboundTailGenRaceErr(applyErr) {
+		applyErr = d.redriveHostInboundAfterGenRace(compiled, promotedGen, appliedDigest, otherLocalErrs, applyErr, false)
 	}
 	return applied, applyErr
 }
@@ -1271,7 +1337,14 @@ func (d *Daemon) executeConfirmedRollback(gen uint64) {
 		refreshedTarget = config.RefreshDNSForPreflight(sampledTarget)
 	}
 	_ = d.applySem.Acquire(context.Background(), 1)
-	defer d.applySem.Release(1)
+	semHeld := true
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			d.applySem.Release(1)
+		}
+	}
+	defer releaseSem()
 
 	// #15054/#6788: a shutdown-fenced daemon must not run this transaction's
 	// unconditional apply. This callback previously acquired applySem with
@@ -1492,6 +1565,8 @@ func (d *Daemon) executeConfirmedRollback(gen uint64) {
 	//      target, not a new candidate whose dataplane effect is
 	//      untested on either node. Pinned by
 	//      TestPromotedApplyDrivers17025/rollback_fatalApply_stillResyncs.
+	promotedGen, _ := d.store.ActiveSnapshot()
+	appliedDigest := d.store.ActiveDigest()
 	out := d.finalizePromotedApplyLocked(promotedApply{
 		kind:            promotedApplyRollback,
 		oldActive:       oldActive,
@@ -1516,6 +1591,14 @@ func (d *Daemon) executeConfirmedRollback(gen uint64) {
 	// Runs UNCONDITIONALLY on the local apply outcome — see decision (2) above.
 	d.resyncRolledBackConfigToPeer()
 	slog.Warn("commit confirmed timed out, configuration rolled back")
+	otherLocal, _ := replaceHostInboundTailGenRaceErr(out.localErr, nil)
+	otherLocalErrs := otherLocal != nil
+	// #18758: release the rollback's applySem hold BEFORE any one-shot
+	// host-inbound generation-race re-drive.
+	releaseSem()
+	if !out.fatal && applyTarget != nil && hasHostInboundTailGenRaceErr(out.localErr) {
+		_ = d.redriveHostInboundAfterGenRace(applyTarget, promotedGen, appliedDigest, otherLocalErrs, out.localErr, true)
+	}
 }
 
 // resyncRolledBackConfigToPeer pushes the just-promoted rollback-target config

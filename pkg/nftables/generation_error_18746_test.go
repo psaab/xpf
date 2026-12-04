@@ -110,7 +110,7 @@ func TestOverlayReadbackLabelsItsOwnGenerationFailure18746(t *testing.T) {
 	})
 	buf := captureSlog18746(t)
 	err := in.VerifyHostInboundOverlay(overlay18721())
-	const want = "host overlay readback: generation changed during readback (1 commits observed, generation 1 -> 2); failing closed"
+	const want = "host overlay readback: generation changed during readback (1 commits observed, generation 1 -> 2); failing closed (a concurrent nftables commit raced the readback; re-run commit)"
 	if err == nil || err.Error() != want {
 		t.Fatalf("overlay readback = %v, want %q", err, want)
 	}

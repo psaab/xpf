@@ -249,10 +249,14 @@ func (e *GenerationChangedError) Is(target error) bool { return target == ErrGen
 //
 // Earlier folds retried after a backoff, bounded by a deadline. Every version
 // of that bound rested on an assumed pass time that a measured slow pass broke.
-// A single pass is the only shape whose cost under applySem is provable, so
-// the retries were removed rather than tuned again. A concurrent commit, from
-// xpf or from outside it, now fails that readback closed. A caller outside
-// that applySem budget may re-read (RereadOnGenerationChange).
+// A single pass is bounded by a measured maximum (168 ms on the canonical HA
+// config at loadavg ~40; see TestOverlayReadbackFitsTransferPreActivateWait18721),
+// rather than retrying under applySem, so the retries were removed rather than
+// tuned again (#18721, #18758). A concurrent commit, from xpf or from outside
+// it, now fails that readback closed. A caller outside that applySem budget
+// may re-read (RereadOnGenerationChange), and the commit apply path may
+// perform one bounded re-drive under a new applySem hold after releasing its
+// commit hold (#18758).
 func readAtStableNftGeneration(gen func() (uint32, error), read func() error) error {
 	before, err := gen()
 	if err != nil {

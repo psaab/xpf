@@ -224,7 +224,7 @@ func (in *netlinkInstaller) VerifyHostInboundOverlay(overlay HostInputFenceOverl
 	if errors.As(err, &moved) {
 		slog.Warn("host overlay readback: generation changed during readback; failing closed",
 			"commits_observed", moved.CommitsObserved, "generation_before", moved.Before, "generation_after", moved.After)
-		return fmt.Errorf("host overlay readback: %w; failing closed", err)
+		return fmt.Errorf("host overlay readback: %w; failing closed (a concurrent nftables commit raced the readback; re-run commit)", err)
 	}
 	return err
 }

@@ -35,13 +35,15 @@ var errTransferPreActivationUnsupported = errors.New("dataplane has no transfer 
 // operator's failover command; a commit in flight may hold the semaphore for
 // seconds, and an apply that is stuck would otherwise hang the request.
 //
-// COUPLED to the pkg/nftables host-input overlay readback (#18721). That
-// readback runs under applySem and is exactly one pass (no retries). Its worst
-// case is the two readbacks reconcileIpsecHostInputFence can make in one hold,
-// at the 168 ms measured-maximum pass, and it must leave this wait 100 ms of
-// headroom: 2 x 168 + 100 = 436 < 500.
-// TestOverlayReadbackFitsTransferPreActivateWait18721 enforces it, so lowering
-// this wait fails the test.
+// COUPLED to the pkg/nftables host-input overlay readback (#18721, #18758).
+// That readback runs under applySem and is exactly one pass (no retries). Its
+// worst case is the two readbacks reconcileIpsecHostInputFence can make in one
+// hold, at the 168 ms measured-maximum pass (canonical HA config, loadavg ~40),
+// and it must leave this wait 100 ms of headroom: 2 x 168 + 100 = 436 < 500.
+// That 100 ms headroom also covers the reconcile hold's two InstallHostInbound
+// commits and spec rendering, which were not measured in the #18721 loadavg ~40
+// readback pass (#18758). TestOverlayReadbackFitsTransferPreActivateWait18721
+// enforces it, so lowering this wait fails the test.
 const transferPreActivateLockWait = 500 * time.Millisecond
 
 var errTransferPreActivationLockBusy = errors.New("apply semaphore busy")
@@ -84,6 +86,9 @@ func (d *Daemon) beginTransferPreActivation(rgIDs []int) error {
 		if d.applySem == nil {
 			epoch = pre.BeginTransferPreActivation(ids, time.Now().Add(transferPreActivateTTL))
 			return d.preActivationRoutesPublished()
+		}
+		if d.testBeforeTransferPreActivateAcquire != nil {
+			d.testBeforeTransferPreActivateAcquire()
 		}
 		ctx, cancel := context.WithTimeout(d.applyCancelCtx(), transferPreActivateLockWait)
 		err := d.applySem.Acquire(ctx, 1)

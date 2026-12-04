@@ -83,6 +83,7 @@ pkg/nftables/netlink_kernel_test.go	nft	private-net+mount	package-TestMain:testg
 pkg/nftables/netlink_scenario_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/nftables/netlink_transport_12128_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/nftables/overlay_readback_generation_18721_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
+pkg/nftables/readback_gen_race_18758_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/nftables/rst_suppress_live_15727_test.go	netlink+nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/nftables/rst_suppress_live_16839_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/nftables/transit_barrier_9852_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run

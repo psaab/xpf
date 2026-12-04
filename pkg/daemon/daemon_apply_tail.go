@@ -272,6 +272,12 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// remaining apply steps still run so management/SSH reconcile is never
 	// skipped by a host-inbound nft failure.
 	hostInboundErr := d.applyHostInboundFilter(cfg)
+	if hostInboundErr != nil {
+		var overlayRace *hostInboundOverlayGenRaceError
+		if errors.As(hostInboundErr, &overlayRace) {
+			hostInboundErr = &hostInboundTailGenRaceError{err: hostInboundErr}
+		}
+	}
 
 	// 9.6. Write SSH known hosts file
 	d.applySSHKnownHosts(cfg)

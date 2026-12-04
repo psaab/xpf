@@ -25,7 +25,12 @@ const ipsecReconcileOverlayReadbacksPerHold18721 = 2
 const overlayReadbackPassAllowance18721 = 168 * time.Millisecond
 
 // overlayReadbackPreactivateHeadroom18721 is the margin the worst case must
-// leave below transferPreActivateLockWait.
+// leave below transferPreActivateLockWait. Note (#18758): this 100 ms headroom
+// also covers the reconcile hold's two InstallHostInbound commits and spec
+// rendering, which were not measured in the #18721 loadavg ~40 readback pass
+// (pkg/nftables TestTransitFenceSpecChangeSelfCollisionAndLatency18758 measures
+// InstallHostInbound vs VerifyHostInboundOverlay on an unloaded private netns,
+// while the canonical HA loadavg ~40 figure above covers only the readback pass).
 const overlayReadbackPreactivateHeadroom18721 = 100 * time.Millisecond
 
 // #18721 folds 5-8. The overlay readback runs UNDER applySem. HA transfer
