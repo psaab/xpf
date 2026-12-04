@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -216,6 +217,32 @@ type envelopeHeader struct {
 type EnvelopeCompatibility struct {
 	FormatVersion int
 	MinReader     int
+}
+
+// ActiveDBPath returns the active config DB file path inside dbDir (#17287).
+func ActiveDBPath(dbDir string) string {
+	return filepath.Join(dbDir, "active.json")
+}
+
+// maxEnvelopeHeaderBytes caps the prefix read when inspecting an active DB's
+// single-line compatibility envelope header without loading the full payload.
+const maxEnvelopeHeaderBytes = 8192
+
+// ReadActiveEnvelopeHeader reads the bounded header prefix of dbDir's active
+// config DB via ReadBoundedPrefix (O_NONBLOCK|O_NOFOLLOW + regular-file check)
+// and parses its compatibility envelope header (#17287).
+//
+// Return contract:
+//   - open/read failure (including os.ErrNotExist): (zero, false, err)
+//   - legacy pre-envelope active DB: (zero, false, nil)
+//   - malformed envelope header: (zero, true, err)
+//   - valid envelope header: (compat, true, nil)
+func ReadActiveEnvelopeHeader(dbDir string) (EnvelopeCompatibility, bool, error) {
+	prefix, err := ReadBoundedPrefix(ActiveDBPath(dbDir), maxEnvelopeHeaderBytes)
+	if err != nil {
+		return EnvelopeCompatibility{}, false, err
+	}
+	return InspectEnvelopeHeader(prefix)
 }
 
 // InspectEnvelopeHeader parses the envelope's supported format metadata

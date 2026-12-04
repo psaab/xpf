@@ -258,20 +258,19 @@ func validateDBSnapshot(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("snapshot path is not a directory")
 	}
-	active := filepath.Join(dir, "active.json")
+	active := configstore.ActiveDBPath(dir)
 	if _, err := os.Stat(active); err != nil {
-		return fmt.Errorf("active.json: %w", err)
+		return fmt.Errorf("%s: %w", filepath.Base(active), err)
 	}
 	return nil
 }
 
 func (r *Runner) validateEnvelopeCompatibility(plan rollbackPlan) error {
-	data, err := os.ReadFile(filepath.Join(plan.snapshotDir, "active.json"))
+	compat, enveloped, err := configstore.ReadActiveEnvelopeHeader(plan.snapshotDir)
 	if err != nil {
-		return fmt.Errorf("read rollback snapshot envelope: %w", err)
-	}
-	compat, enveloped, err := configstore.InspectEnvelopeHeader(data)
-	if err != nil {
+		if !enveloped {
+			return fmt.Errorf("read rollback snapshot envelope: %w", err)
+		}
 		return fmt.Errorf("refusing rollback from current %s to target %s: malformed snapshot envelope (%w); roll forward or re-stage an envelope-compatible rollback target", plan.fromVersion, plan.toVersion, err)
 	}
 	if !enveloped {

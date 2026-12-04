@@ -1464,15 +1464,14 @@ func envelopeCompatibleWithReader(compat configstore.EnvelopeCompatibility, read
 }
 
 func (r *Runner) validateForwardEnvelopeCompatibility(targetVersion, targetBin string) error {
-	data, err := os.ReadFile(filepath.Join(r.cfg.ConfigDBDir, "active.json"))
-	if os.IsNotExist(err) {
-		return nil
-	}
+	compat, enveloped, err := configstore.ReadActiveEnvelopeHeader(r.cfg.ConfigDBDir)
 	if err != nil {
-		return fmt.Errorf("read live config DB envelope: %w", err)
-	}
-	compat, enveloped, err := configstore.InspectEnvelopeHeader(data)
-	if err != nil {
+		if !enveloped {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("read live config DB envelope: %w", err)
+		}
 		return fmt.Errorf("malformed live config DB envelope: %w", err)
 	}
 	if !enveloped {

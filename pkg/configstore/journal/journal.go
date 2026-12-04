@@ -1232,8 +1232,13 @@ func openSegmentNoFollow(path string) (*os.File, error) {
 	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return nil, refuseSymlinkedSegment(path)
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, _, err := fsatomic.OpenRegularNoFollow(path)
 	if err != nil {
+		var notReg *fsatomic.NotRegularFileError
+		if errors.As(err, &notReg) {
+			return nil, fmt.Errorf("journal segment %s is not a regular file (mode %s) — "+
+				"refusing to read audit history from it", path, notReg.Mode)
+		}
 		if _, rerr := os.Readlink(path); rerr == nil {
 			return nil, refuseSymlinkedSegment(path)
 		}
@@ -1241,17 +1246,6 @@ func openSegmentNoFollow(path string) (*os.File, error) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("open journal segment: %w", err)
-	}
-	fi, serr := f.Stat()
-	if serr != nil {
-		f.Close()
-		return nil, fmt.Errorf("stat journal segment: %w", serr)
-	}
-	if !fi.Mode().IsRegular() {
-		mode := fi.Mode()
-		f.Close()
-		return nil, fmt.Errorf("journal segment %s is not a regular file (mode %s) — "+
-			"refusing to read audit history from it", path, mode)
 	}
 	return f, nil
 }

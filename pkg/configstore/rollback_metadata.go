@@ -635,13 +635,12 @@ func rollbackMetadataForOversizedSlot(entries []rollbackSlotMetadataEntry, slot 
 	if slot < 0 || slot >= len(entries) {
 		return time.Time{}, "", false
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	f, info, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return time.Time{}, "", false
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= MaxConfigSize {
+	if info.Size() <= MaxConfigSize {
 		return time.Time{}, "", false
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)

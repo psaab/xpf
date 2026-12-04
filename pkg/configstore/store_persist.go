@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -35,23 +34,11 @@ const FactoryResetPendingPrefix = "#xpf-zeroize-pending v=1\n"
 var FactoryResetPendingPath = filepath.Join("/etc/xpf", FactoryResetPendingBase)
 
 func hasFactoryResetPendingMarker(path string) (bool, error) {
-	f, err := os.Open(path)
+	prefix, err := ReadBoundedPrefix(path, len(FactoryResetPendingPrefix))
 	if err != nil {
 		return false, err
 	}
-	prefix := make([]byte, len(FactoryResetPendingPrefix))
-	_, readErr := io.ReadFull(f, prefix)
-	closeErr := f.Close()
-	if closeErr != nil {
-		return false, closeErr
-	}
-	if readErr == nil {
-		return string(prefix) == FactoryResetPendingPrefix, nil
-	}
-	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return false, nil
-	}
-	return false, readErr
+	return string(prefix) == FactoryResetPendingPrefix, nil
 }
 
 // IsFactoryResetPending reports whether configDir's day-0 stamp carries a

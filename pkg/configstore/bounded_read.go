@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"syscall"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // ErrExceedsLimit is returned (wrapped) when a bounded read refuses a source
@@ -38,6 +39,15 @@ func ReadBounded(r io.Reader, max int64) ([]byte, error) {
 	return data, nil
 }
 
+// OpenRegularNoFollow opens path read-only with O_NONBLOCK|O_NOFOLLOW and
+// verifies via fstat that the opened descriptor is a regular file (#6753,
+// #7469, #17287). Callers that need the open descriptor itself (e.g. streaming
+// hashes or reading and fsyncing the same inode) use this instead of raw
+// os.Open/os.OpenFile.
+func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
+	return fsatomic.OpenRegularNoFollow(path)
+}
+
 // ReadBoundedFile reads path, refusing anything larger than max bytes while
 // allocating at most max+1 bytes REGARDLESS of the file's reported size.
 //
@@ -48,7 +58,8 @@ func ReadBounded(r io.Reader, max int64) ([]byte, error) {
 // fires. Reading through an io.LimitReader(max+1) on a single opened
 // descriptor closes the window: the allocation is bounded by the limit, not by
 // what Stat claimed, and reaching the (max+1)-th byte proves the file is
-// over-cap. A non-regular file (dir/device/FIFO) is refused up front.
+// over-cap. A non-regular file (dir/device/FIFO) is refused up front via
+// OpenRegularNoFollow.
 //
 // The IsRegular check MUST precede the read, and the ordering is load-bearing
 // rather than stylistic (#7469). On a pipe, O_NONBLOCK silently turns a
@@ -66,26 +77,42 @@ func ReadBounded(r io.Reader, max int64) ([]byte, error) {
 // is unchanged; it only ensures a non-regular path can be reached, classified
 // and refused instead of hanging the process.
 func ReadBoundedFile(path string, max int64) ([]byte, error) {
-	// Authoritative config-store reads must not follow a symlink at the final
-	// path component. O_NONBLOCK keeps FIFO rejection nonblocking; both flags
-	// are no-ops for regular files.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	f, _, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: not a regular file", path)
-	}
 	data, err := ReadBounded(f, max)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return data, nil
+}
+
+// ReadBoundedPrefix opens path via OpenRegularNoFollow (O_NONBLOCK|O_NOFOLLOW
+// + regular-file check) and reads up to n bytes from the start of the file
+// (#17287). A shorter file returns all available bytes with err == nil; a
+// longer file returns its first n bytes without error. Non-regular files
+// (FIFOs, directories, devices) and final-component symlinks are refused
+// without blocking.
+func ReadBoundedPrefix(path string, n int) ([]byte, error) {
+	if n < 0 {
+		return nil, fmt.Errorf("%s: negative prefix length %d", path, n)
+	}
+	f, _, err := OpenRegularNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, n)
+	m, readErr := io.ReadFull(f, buf)
+	closeErr := f.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("%s: %w", path, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("%s: %w", path, closeErr)
+	}
+	return buf[:m], nil
 }
 
 // ReadBoundedConfigFile reads a configuration file under the same MaxConfigSize

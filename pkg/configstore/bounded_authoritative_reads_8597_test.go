@@ -1,91 +1,463 @@
 package configstore
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// #8597 (muse-004 K70) — the most privileged reads on the boot path were the
-// least bounded.
+// #8597 / #17287 (R4-Q27-02) — every authoritative file read in
+// pkg/configstore/** (including pkg/configstore/journal/**) must route through
+// OpenRegularNoFollow / ReadBoundedFile / ReadBoundedPrefix (which open with
+// O_NONBLOCK|O_NOFOLLOW and verify IsRegular before reading).
 //
-// This module already has an answer to an unbounded authoritative read:
-// ReadBoundedFile (#6753/#4909), which caps the read AND refuses a non-regular
-// file. The comment at ReadBoundedConfigFile states the reasoning — a ceiling
-// enforced only AFTER the file is resident "bounds what the store will ACCEPT,
-// never what a caller will ALLOCATE".
-//
-// Six reads had not been brought along, and the most important was the
-// SSOT the daemon must load to take over (active.json via readTreeMeta) and
-// the commit-confirmed record (confirm.json via ReadConfirm).
-//
-// The finding names those two. A census of os.ReadFile in this package found
-// SIX: the rescue config text, the text rollback slots, and both master-key
-// reads were also unbounded — the last pair reading a whole file before
-// checking that its length is exactly 32.
+// Previously (#8597) this guard was a literal line scan for "os.ReadFile(" over
+// *.go in the top-level package only, which missed raw os.Open readers
+// (readFilePrefix, hasFactoryResetPendingMarker, adoptPublishedMasterKey) and
+// omitted pkg/configstore/journal/**. #17287 replaces it with a go/parser +
+// go/ast canary walking the full pkg/configstore tree (filesystem-only, no
+// .git dependency) flagging os.Open, os.ReadFile, and os.OpenFile outside
+// bounded_read.go.
 
-// TestNoUnboundedAuthoritativeReadRemains_8597 is the census, and it is the
-// cell that catches a SEVENTH site appearing later.
+// allowedDirectOsReadFunctions_17287 is the explicit, receiver-aware allowlist
+// for raw os.Open / os.ReadFile / os.OpenFile calls inside pkg/configstore/**.
+// Key format: "<rel-dir>::[RecvType.]func" (matching pkg/fsatomic canaries).
 //
-// It scans the package source rather than exercising each path, because the
-// property is "no authoritative read uses os.ReadFile" and that is a statement
-// about the code, not about one execution. The positive control below keeps it
-// from passing on a broken pattern.
-func TestNoUnboundedAuthoritativeReadRemains_8597(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("glob: %v", err)
+// ONLY directory handles belong here (OpenRegularNoFollow rejects directories
+// by design). Never allowlist a regular-file reader here — route it through
+// OpenRegularNoFollow, ReadBoundedFile, or ReadBoundedPrefix instead.
+var allowedDirectOsReadFunctions_17287 = map[string]string{
+	// NewDB opens the .configdb directory itself with O_RDONLY|O_NOFOLLOW|O_NONBLOCK
+	// solely to fstat IsDir() and fchmod 0700 without a path race (#9897 F-037).
+	".::NewDB": "directory handle for fstat(IsDir)+fchmod(0700) on .configdb (#9897)",
+}
+
+var forbiddenOsReadCalls_17287 = map[string]bool{
+	"Open":     true,
+	"ReadFile": true,
+	"OpenFile": true,
+}
+
+type boundedReadScanResult struct {
+	scanned        int
+	scannedJournal int
+	violations     []string
+	allowedHits    map[string]int
+}
+
+func scanBoundedReadTree(root string) (boundedReadScanResult, error) {
+	res := boundedReadScanResult{
+		allowedHits: make(map[string]int),
 	}
-	var offenders []string
-	var scanned int
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return rerr
+		}
+		rel = filepath.ToSlash(rel)
+		res.scanned++
+		if strings.HasPrefix(rel, "journal/") {
+			res.scannedJournal++
+		}
+		// bounded_read.go IS the primitive layer.
+		if rel == "bounded_read.go" {
+			return nil
+		}
+		src, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		viols, hits, perr := scanBoundedReadFile(rel, src)
+		if perr != nil {
+			return perr
+		}
+		res.violations = append(res.violations, viols...)
+		for k, n := range hits {
+			res.allowedHits[k] += n
+		}
+		return nil
+	})
+	return res, err
+}
+
+func scanBoundedReadFile(relPath string, src []byte) (violations []string, allowedHits map[string]int, err error) {
+	allowedHits = make(map[string]int)
+	fset := token.NewFileSet()
+	f, perr := parser.ParseFile(fset, relPath, src, 0)
+	if perr != nil {
+		return nil, nil, fmt.Errorf("parse %s: %w", relPath, perr)
+	}
+	osAlias := ""
+	for _, imp := range f.Imports {
+		ip, uerr := strconv.Unquote(imp.Path.Value)
+		if uerr != nil || ip != "os" {
 			continue
 		}
-		src, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
+		osAlias = "os"
+		if imp.Name != nil {
+			osAlias = imp.Name.Name
+			if osAlias == "." {
+				violations = append(violations,
+					fmt.Sprintf("%s: dot-import of os defeats the bounded-read canary", relPath))
+				return violations, allowedHits, nil
+			}
 		}
-		scanned++
-		for i, line := range strings.Split(string(src), "\n") {
-			trimmed := strings.TrimSpace(line)
-			// Comments are not code. A census that matches its own explanatory
-			// prose reports the property as broken whether or not it is.
-			if strings.HasPrefix(trimmed, "//") {
+	}
+	if osAlias == "" || osAlias == "_" {
+		return nil, allowedHits, nil
+	}
+
+	relDir := filepath.ToSlash(filepath.Dir(relPath))
+	checkNode := func(node ast.Node, scopeKey string) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok || id.Name != osAlias {
+				return true
+			}
+			if !forbiddenOsReadCalls_17287[sel.Sel.Name] {
+				return true
+			}
+			if _, allowed := allowedDirectOsReadFunctions_17287[scopeKey]; allowed {
+				allowedHits[scopeKey]++
+				return true
+			}
+			pos := fset.Position(call.Pos())
+			violations = append(violations,
+				fmt.Sprintf("%s:%d (%s): direct %s.%s call — use OpenRegularNoFollow / ReadBoundedFile / ReadBoundedPrefix",
+					relPath, pos.Line, scopeKey, osAlias, sel.Sel.Name))
+			return true
+		})
+	}
+
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body == nil {
 				continue
 			}
-			if strings.Contains(line, "os.ReadFile(") {
-				offenders = append(offenders, f+":"+itoa8597(i+1)+": "+trimmed)
-			}
+			scopeKey := relDir + "::" + funcDeclKey(d)
+			checkNode(d.Body, scopeKey)
+		case *ast.GenDecl:
+			scopeKey := relDir + "::<pkg-init>"
+			checkNode(d, scopeKey)
 		}
 	}
-	if scanned == 0 {
-		t.Fatal("the census scanned no files; the glob is wrong, not the package clean")
+	return violations, allowedHits, nil
+}
+
+func funcDeclKey(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return fn.Name.Name
 	}
-	if len(offenders) > 0 {
-		t.Errorf("unbounded read(s) in pkg/configstore — use ReadBoundedFile, which "+
-			"also refuses a non-regular file (#6753/#4909/#8597):\n  %s",
-			strings.Join(offenders, "\n  "))
+	t := fn.Recv.List[0].Type
+	if star, ok := t.(*ast.StarExpr); ok {
+		t = star.X
+	}
+	if idx, ok := t.(*ast.IndexExpr); ok {
+		t = idx.X
+	}
+	if id, ok := t.(*ast.Ident); ok {
+		return id.Name + "." + fn.Name.Name
+	}
+	return fn.Name.Name
+}
+
+// TestNoUnboundedAuthoritativeReadRemains_8597 is the AST canary enforcing
+// that NO production file under pkg/configstore/** (including journal/**)
+// calls os.Open, os.ReadFile, or os.OpenFile outside bounded_read.go, except
+// the explicit directory-handle allowlist.
+func TestNoUnboundedAuthoritativeReadRemains_8597(t *testing.T) {
+	res, err := scanBoundedReadTree(".")
+	if err != nil {
+		t.Fatalf("scanBoundedReadTree: %v", err)
+	}
+	if res.scanned == 0 {
+		t.Fatal("the AST canary scanned no files; the walk is wrong, not the package clean")
+	}
+	if res.scannedJournal == 0 {
+		t.Fatal("the AST canary did not scan pkg/configstore/journal/**; subpackage coverage is broken")
+	}
+	for key := range allowedDirectOsReadFunctions_17287 {
+		if res.allowedHits[key] == 0 {
+			t.Errorf("allowlist entry %q had 0 hits — remove stale exemption", key)
+		}
+	}
+	if len(res.violations) > 0 {
+		t.Errorf("raw os.Open / os.ReadFile / os.OpenFile call(s) in pkg/configstore/** "+
+			"— use OpenRegularNoFollow / ReadBoundedFile / ReadBoundedPrefix (#8597/#17287):\n  %s",
+			strings.Join(res.violations, "\n  "))
 	}
 }
 
-// TestCensusCanSeeAnUnboundedRead_8597 is the POSITIVE CONTROL for the census.
-// "No offenders" is also what a broken pattern returns, so this proves the
-// scan finds the string when it is present — in this very file, which uses
-// os.ReadFile legitimately as a TEST helper.
-func TestCensusCanSeeAnUnboundedRead_8597(t *testing.T) {
-	src, err := os.ReadFile("bounded_authoritative_reads_8597_test.go")
-	if err != nil {
-		t.Fatalf("read self: %v", err)
+// TestBoundedReadCanaryCatchesMutation_17287 is the mutation self-test for the
+// AST canary: re-adding os.Open in readFilePrefix (the exact #17287 regression
+// class) MUST turn the canary RED, along with os.ReadFile, os.OpenFile,
+// aliased os imports, and violations under journal/. Comments mentioning
+// os.Open must NOT false-positive.
+func TestBoundedReadCanaryCatchesMutation_17287(t *testing.T) {
+	t.Run("mutated crypto.go readFilePrefix with os.Open turns canary RED", func(t *testing.T) {
+		src, err := os.ReadFile("crypto.go")
+		if err != nil {
+			t.Fatalf("read crypto.go: %v", err)
+		}
+		target := "return ReadBoundedPrefix(path, n)"
+		if !strings.Contains(string(src), target) {
+			t.Fatalf("crypto.go no longer contains %q; update mutation anchor", target)
+		}
+		mutated := strings.Replace(string(src), target, "f, err := os.Open(path); if err != nil { return nil, err }; _ = f.Close(); return nil, nil", 1)
+		viols, _, err := scanBoundedReadFile("crypto.go", []byte(mutated))
+		if err != nil {
+			t.Fatalf("scan mutated crypto.go: %v", err)
+		}
+		if len(viols) == 0 {
+			t.Fatal("AST canary stayed GREEN after re-adding os.Open in crypto.go readFilePrefix")
+		}
+		joined := strings.Join(viols, "\n")
+		if !strings.Contains(joined, "readFilePrefix") || !strings.Contains(joined, "os.Open") {
+			t.Fatalf("violation did not name readFilePrefix / os.Open: %s", joined)
+		}
+	})
+
+	t.Run("catches os.ReadFile, os.OpenFile, aliased os, and journal subpackage", func(t *testing.T) {
+		cases := []struct {
+			rel  string
+			src  string
+			want string
+		}{
+			{
+				rel:  "synthetic_readfile.go",
+				src:  "package configstore\nimport \"os\"\nfunc f(p string) ([]byte, error) { return os.ReadFile(p) }\n",
+				want: "os.ReadFile",
+			},
+			{
+				rel:  "synthetic_openfile.go",
+				src:  "package configstore\nimport \"os\"\nfunc f(p string) (*os.File, error) { return os.OpenFile(p, 0, 0) }\n",
+				want: "os.OpenFile",
+			},
+			{
+				rel:  "synthetic_alias.go",
+				src:  "package configstore\nimport myos \"os\"\nfunc f(p string) (*myos.File, error) { return myos.Open(p) }\n",
+				want: "myos.Open",
+			},
+			{
+				rel:  "journal/synthetic_journal.go",
+				src:  "package journal\nimport \"os\"\nfunc f(p string) (*os.File, error) { return os.Open(p) }\n",
+				want: "journal/synthetic_journal.go",
+			},
+		}
+		for _, tc := range cases {
+			viols, _, err := scanBoundedReadFile(tc.rel, []byte(tc.src))
+			if err != nil {
+				t.Fatalf("scan %s: %v", tc.rel, err)
+			}
+			if len(viols) == 0 || !strings.Contains(strings.Join(viols, "\n"), tc.want) {
+				t.Errorf("%s: got violations %v, want substring %q", tc.rel, viols, tc.want)
+			}
+		}
+	})
+
+	t.Run("comments mentioning os.Open do not false-positive", func(t *testing.T) {
+		src := "package configstore\nimport \"os\"\n// Never call os.Open or os.ReadFile directly.\nvar _ = os.ErrNotExist\n"
+		viols, _, err := scanBoundedReadFile("comment_only.go", []byte(src))
+		if err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if len(viols) != 0 {
+			t.Fatalf("comment triggered false-positive violation: %v", viols)
+		}
+	})
+}
+
+// TestBoundedReadersRefuseSymlinkAndFIFO_17287 verifies behaviorally that
+// every reader migrated in #17287 refuses symlinks and FIFOs without hanging,
+// adoptPublishedMasterKey fsyncs through its single opened fd, and
+// ReadActiveEnvelopeHeader enforces the bounded-header contract for pkg/upgrade.
+func TestBoundedReadersRefuseSymlinkAndFIFO_17287(t *testing.T) {
+	dir := t.TempDir()
+
+	realFile := filepath.Join(dir, "real.txt")
+	if err := os.WriteFile(realFile, []byte(FactoryResetPendingPrefix+"payload"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(string(src), "os.ReadFile(") {
-		t.Fatal("the census pattern does not appear in a file known to contain it; " +
-			"the pattern is wrong and a clean result from it means nothing")
+	symPath := filepath.Join(dir, "sym.txt")
+	if err := os.Symlink(realFile, symPath); err != nil {
+		t.Fatal(err)
 	}
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	t.Run("ReadBoundedPrefix handles short, exact, long, symlink, FIFO", func(t *testing.T) {
+		short, err := ReadBoundedPrefix(realFile, 4096)
+		if err != nil || string(short) != FactoryResetPendingPrefix+"payload" {
+			t.Fatalf("short prefix = (%q, %v)", short, err)
+		}
+		capped, err := ReadBoundedPrefix(realFile, len(FactoryResetPendingPrefix))
+		if err != nil || string(capped) != FactoryResetPendingPrefix {
+			t.Fatalf("capped prefix = (%q, %v)", capped, err)
+		}
+		if _, err := ReadBoundedPrefix(symPath, 32); err == nil {
+			t.Fatal("ReadBoundedPrefix followed symlink")
+		}
+		if _, err := ReadBoundedPrefix(fifoPath, 32); err == nil {
+			t.Fatal("ReadBoundedPrefix accepted FIFO")
+		}
+	})
+
+	t.Run("readFilePrefix refuses symlink and FIFO", func(t *testing.T) {
+		if _, err := readFilePrefix(symPath, 32); err == nil {
+			t.Fatal("readFilePrefix followed symlink")
+		}
+		if _, err := readFilePrefix(fifoPath, 32); err == nil {
+			t.Fatal("readFilePrefix accepted FIFO")
+		}
+	})
+
+	t.Run("hasFactoryResetPendingMarker refuses symlink and FIFO", func(t *testing.T) {
+		ok, err := hasFactoryResetPendingMarker(realFile)
+		if err != nil || !ok {
+			t.Fatalf("real marker = (%v, %v), want (true, nil)", ok, err)
+		}
+		if _, err := hasFactoryResetPendingMarker(symPath); err == nil {
+			t.Fatal("hasFactoryResetPendingMarker followed symlink")
+		}
+		if _, err := hasFactoryResetPendingMarker(fifoPath); err == nil {
+			t.Fatal("hasFactoryResetPendingMarker accepted FIFO")
+		}
+	})
+
+	t.Run("adoptPublishedMasterKey refuses symlink/FIFO and fsyncs same fd", func(t *testing.T) {
+		if _, err := adoptPublishedMasterKey(symPath); err == nil {
+			t.Fatal("adoptPublishedMasterKey followed symlink")
+		}
+		if _, err := adoptPublishedMasterKey(fifoPath); err == nil {
+			t.Fatal("adoptPublishedMasterKey accepted FIFO")
+		}
+
+		keyDir := t.TempDir()
+		keyPath := filepath.Join(keyDir, "master.key")
+		wantKey := bytes.Repeat([]byte{0x42}, 32)
+		if err := os.WriteFile(keyPath, wantKey, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keyInfo, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantStat := keyInfo.Sys().(*syscall.Stat_t)
+
+		origSync := syncMasterKeyFile
+		t.Cleanup(func() { syncMasterKeyFile = origSync })
+		syncedSameInode := false
+		syncMasterKeyFile = func(f *os.File) error {
+			fi, serr := f.Stat()
+			if serr != nil {
+				return serr
+			}
+			st := fi.Sys().(*syscall.Stat_t)
+			if st.Dev == wantStat.Dev && st.Ino == wantStat.Ino {
+				syncedSameInode = true
+			}
+			return f.Sync()
+		}
+
+		gotKey, err := adoptPublishedMasterKey(keyPath)
+		if err != nil {
+			t.Fatalf("adoptPublishedMasterKey: %v", err)
+		}
+		if !bytes.Equal(gotKey, wantKey) {
+			t.Fatalf("key mismatch")
+		}
+		if !syncedSameInode {
+			t.Fatal("adoptPublishedMasterKey did not fsync the opened key inode")
+		}
+	})
+
+	t.Run("ReadActiveEnvelopeHeader contract", func(t *testing.T) {
+		absentDir := t.TempDir()
+		_, enveloped, err := ReadActiveEnvelopeHeader(absentDir)
+		if enveloped || !os.IsNotExist(err) {
+			t.Fatalf("absent = (enveloped=%v, err=%v), want (false, ErrNotExist)", enveloped, err)
+		}
+
+		legacyDir := t.TempDir()
+		if err := os.WriteFile(ActiveDBPath(legacyDir), []byte(`{"Children":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, enveloped, err = ReadActiveEnvelopeHeader(legacyDir)
+		if err != nil || enveloped {
+			t.Fatalf("legacy = (enveloped=%v, err=%v), want (false, nil)", enveloped, err)
+		}
+
+		envDir := t.TempDir()
+		header := buildEnvelopeHeaderLine("test-17287", true, EnvelopeFormatVersion)
+		// Oversized body (>MaxConfigSize) still parses the bounded header prefix cleanly.
+		bigBody := append(append([]byte(nil), header...), bytes.Repeat([]byte("x"), 64*1024)...)
+		if err := os.WriteFile(ActiveDBPath(envDir), bigBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		compat, enveloped, err := ReadActiveEnvelopeHeader(envDir)
+		if err != nil || !enveloped || compat.FormatVersion != EnvelopeFormatVersion || compat.MinReader != EnvelopeFormatVersion {
+			t.Fatalf("valid envelope = (%+v, %v, %v)", compat, enveloped, err)
+		}
+
+		badDir := t.TempDir()
+		if err := os.WriteFile(ActiveDBPath(badDir), []byte(envelopeMagic+" v=bogus\n{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, enveloped, err = ReadActiveEnvelopeHeader(badDir)
+		if err == nil || !enveloped {
+			t.Fatalf("malformed envelope = (enveloped=%v, err=%v), want (true, non-nil)", enveloped, err)
+		}
+
+		fifoDir := t.TempDir()
+		if err := syscall.Mkfifo(ActiveDBPath(fifoDir), 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		_, enveloped, err = ReadActiveEnvelopeHeader(fifoDir)
+		if err == nil || enveloped {
+			t.Fatalf("FIFO active.json = (enveloped=%v, err=%v), want (false, non-nil)", enveloped, err)
+		}
+
+		symDir := t.TempDir()
+		if err := os.Symlink(ActiveDBPath(envDir), ActiveDBPath(symDir)); err != nil {
+			t.Fatal(err)
+		}
+		_, enveloped, err = ReadActiveEnvelopeHeader(symDir)
+		if err == nil || enveloped {
+			t.Fatalf("symlink active.json = (enveloped=%v, err=%v), want (false, non-nil)", enveloped, err)
+		}
+	})
 }
 
 // TestAuthoritativeReadsRefuseAnOversizedFile_8597 drives the two the finding
@@ -173,16 +545,4 @@ func TestOrdinaryAuthoritativeReadsStillWork_8597(t *testing.T) {
 	if got == nil || len(got.Children) != 1 || len(got.Children[0].Keys) != 3 {
 		t.Fatalf("round-trip lost the tree: %+v", got)
 	}
-}
-
-func itoa8597(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }

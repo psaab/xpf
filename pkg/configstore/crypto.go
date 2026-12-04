@@ -444,20 +444,11 @@ func (db *DB) existingConfirmDiskPRF() string {
 	return env.PRF
 }
 
-// readFilePrefix reads up to n bytes from the start of path. A short
-// file returns what exists; any error returns nil.
+// readFilePrefix reads up to n bytes from the start of path without following
+// symlinks or blocking on a FIFO (#17287). A short file returns what exists;
+// any error returns nil.
 func readFilePrefix(path string, n int) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	buf := make([]byte, n)
-	m, err := io.ReadFull(f, buf)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, err
-	}
-	return buf[:m], nil
+	return ReadBoundedPrefix(path, n)
 }
 
 // aad is the AES-GCM additional authenticated data. The envelope write path
@@ -970,22 +961,22 @@ func (db *DB) readOrCreateMasterKey() ([]byte, error) {
 // the same key (an EIO-leave heals on the next acquisition; there is no
 // double-EIO strand: durability is re-established, not assumed).
 func adoptPublishedMasterKey(path string) ([]byte, error) {
-	data, err := ReadBoundedFile(path, maxMasterKeyFileSize)
+	f, _, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return nil, fmt.Errorf("read published master key: %w", err)
 	}
+	data, rerr := ReadBounded(f, maxMasterKeyFileSize)
+	if rerr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("read published master key: %s: %w", path, rerr)
+	}
 	if len(data) != 32 {
+		_ = f.Close()
 		return nil, fmt.Errorf("invalid published master key length in %s", path)
 	}
-	// Sync the content through a second descriptor: ReadBoundedFile above
-	// already closed its own. A concurrent replace between the read and
-	// this open (a mixed-version renamer — the accepted upgrade-window
-	// residual) could sync a successor inode while these bytes are used;
-	// post-fix publishers never replace, so the window is empty for them.
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("adopt published master key: open: %w", err)
-	}
+	// Sync the content through the SAME opened descriptor (#17287): avoids a
+	// second raw os.Open and guarantees the synced inode is the exact inode
+	// whose 32 key bytes were just read.
 	serr := syncMasterKeyFile(f)
 	cerr := f.Close()
 	if serr != nil {
