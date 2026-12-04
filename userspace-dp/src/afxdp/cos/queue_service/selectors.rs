@@ -519,12 +519,14 @@ pub(super) enum SurplusPass {
     /// A colocated turn (`residual::build_colocated_nonexact_turn_batch`):
     /// non-exact queues only; a root shortfall skips the queue WITHOUT
     /// parking it (an attempt that cannot be built leaves the queue as it
-    /// found it); and at most `max_packets` packets from the queue THIS
-    /// selection serves, as a true packet limit in the builder
-    /// (`build_cos_batch_from_queue_capped`; Codex v6.2 P2-2: the former
-    /// head-length byte estimate let mixed sizes exceed it). Codex v6.1 P2-4:
-    /// no budget from another queue's head. A turn spends at most the whole
-    /// packets its opportunity credit holds (the minimum: one).
+    /// found it); treats the visit's deficit as `max(surplus_deficit, turn_budget)`
+    /// without mutating or banking DRR `surplus_deficit` (#19143); and takes
+    /// at most `max_packets` packets from the queue THIS selection serves, as
+    /// a true packet limit in the builder (`build_cos_batch_from_queue_capped`;
+    /// Codex v6.2 P2-2: the former head-length byte estimate let mixed sizes
+    /// exceed it). Codex v6.1 P2-4: no budget from another queue's head. A
+    /// turn spends at most the whole packets its opportunity credit holds (the
+    /// minimum: one).
     Colocated { max_packets: u64 },
 }
 
@@ -603,25 +605,41 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 continue;
             };
             let queue = &mut root.queues[queue_idx];
-
+            // #19143: a colocated turn bounded by `turn_bytes < head_len` can
+            // never build a packet from this queue; skip without advancing RR
+            // or touching DRR deficit.
+            if pass.colocated()
+                && effective_nonexact_budget.is_some_and(|budget| budget < head_len)
+            {
+                continue;
+            }
             if per_batch {
                 // #18748 (Rule 2 and the pool floor): surplus takes root per
                 // batch, leaving the pool floor (`root_limit`), and only for a
                 // batch it can build: a non-exact queue needs the residual
                 // budget to cover its head, and a visit needs its deficit
                 // (after this visit's quantum) to.
-                let deficit = if queue.hot.surplus_deficit < head_len {
+                let base_deficit = if pass.colocated() {
                     queue
                         .hot
                         .surplus_deficit
-                        .saturating_add(cos_surplus_quantum_bytes(queue))
+                        .max(effective_nonexact_budget.unwrap_or(0))
                 } else {
                     queue.hot.surplus_deficit
                 };
+                let deficit = if base_deficit < head_len {
+                    base_deficit.saturating_add(cos_surplus_quantum_bytes(queue))
+                } else {
+                    base_deficit
+                };
                 if deficit < head_len {
-                    // The visit cannot send: bank its quantum, as the deficit
-                    // step below does when root is held, without taking root.
-                    queue.hot.surplus_deficit = deficit;
+                    // The visit cannot send: for ordinary surplus, bank its
+                    // quantum, as the deficit step below does when root is
+                    // held, without taking root. Colocated turns never mutate
+                    // DRR deficit (#19143).
+                    if !pass.colocated() {
+                        queue.hot.surplus_deficit = deficit;
+                    }
                     continue;
                 }
                 let budget = if queue.config.exact {
@@ -659,23 +677,39 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 }
                 continue;
             }
-            if queue.hot.surplus_deficit < head_len {
-                queue.hot.surplus_deficit = queue
+            let visit_deficit = if pass.colocated() {
+                // #19143: colocated turns read `max(surplus_deficit, turn_budget)`
+                // without banking or mutating `queue.hot.surplus_deficit`.
+                let base = queue
                     .hot
                     .surplus_deficit
-                    .saturating_add(cos_surplus_quantum_bytes(queue));
-                if queue.hot.surplus_deficit < head_len {
-                    continue;
+                    .max(effective_nonexact_budget.unwrap_or(0));
+                if base < head_len {
+                    let banked = base.saturating_add(cos_surplus_quantum_bytes(queue));
+                    if banked < head_len {
+                        continue;
+                    }
+                    banked
+                } else {
+                    base
                 }
-            }
+            } else {
+                if queue.hot.surplus_deficit < head_len {
+                    queue.hot.surplus_deficit = queue
+                        .hot
+                        .surplus_deficit
+                        .saturating_add(cos_surplus_quantum_bytes(queue));
+                    if queue.hot.surplus_deficit < head_len {
+                        continue;
+                    }
+                }
+                queue.hot.surplus_deficit
+            };
             root.rr_index_by_priority[priority] = (start + offset + 1) % indices_len;
             let secondary_budget = if !queue.config.exact {
-                queue
-                    .hot
-                    .surplus_deficit
-                    .min(effective_nonexact_budget.unwrap_or(u64::MAX))
+                visit_deficit.min(effective_nonexact_budget.unwrap_or(u64::MAX))
             } else {
-                queue.hot.surplus_deficit
+                visit_deficit
             };
             let max_packets = match pass {
                 SurplusPass::Colocated { max_packets } => usize::try_from(max_packets).unwrap_or(usize::MAX),

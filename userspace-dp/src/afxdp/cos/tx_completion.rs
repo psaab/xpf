@@ -1148,8 +1148,12 @@ pub(in crate::afxdp) fn apply_cos_send_result(
                     queue.hot.tokens = queue.hot.tokens.saturating_sub(sent_bytes);
                 }
                 CoSServicePhase::Surplus => {
-                    queue.hot.surplus_deficit =
-                        queue.hot.surplus_deficit.saturating_sub(sent_bytes);
+                    // #19143: colocated turns are paid by local turn credits
+                    // and neither bank nor charge DRR `surplus_deficit`.
+                    if !turn {
+                        queue.hot.surplus_deficit =
+                            queue.hot.surplus_deficit.saturating_sub(sent_bytes);
+                    }
                 }
             }
             // #760 instrumentation: record non-exact / surplus /
@@ -1278,8 +1282,12 @@ pub(in crate::afxdp) fn apply_cos_prepared_result(
                     queue.hot.tokens = queue.hot.tokens.saturating_sub(sent_bytes);
                 }
                 CoSServicePhase::Surplus => {
-                    queue.hot.surplus_deficit =
-                        queue.hot.surplus_deficit.saturating_sub(sent_bytes);
+                    // #19143: colocated turns are paid by local turn credits
+                    // and neither bank nor charge DRR `surplus_deficit`.
+                    if !turn {
+                        queue.hot.surplus_deficit =
+                            queue.hot.surplus_deficit.saturating_sub(sent_bytes);
+                    }
                 }
             }
             // #760 instrumentation, the FOURTH apply_* site. This is

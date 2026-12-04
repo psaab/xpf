@@ -59,8 +59,12 @@ mod.rs for further file-level breakdown.
   - **Turn size.** A funded turn's packet limit is enforced in the builder
     (`build_cos_batch_from_queue_capped`). The minimum is one packet per
     1 ms epoch, out of debt only.
-  - **State hygiene.** A turn attempt never parks a queue, and never stamps
-    #18748's floor hold.
+  - **State hygiene.** A turn attempt never parks a queue, never stamps
+    #18748's floor hold, and neither banks nor charges DRR `surplus_deficit`
+    (#19143: `SurplusPass::Colocated` uses `max(surplus_deficit, turn_bytes)`
+    directly in `select_cos_surplus_batch_filtered` without the 2 KiB
+    `saved_deficits` stack array, and turn settlement skips the DRR deficit
+    debit).
   - **The shipped contract and its trades:** `docs/cos-traffic-shaping.md`,
     "Colocated Non-Exact Service Beside an Exact Class".
 - **Flow-fair gate is `flow_fair_state.is_some()` (#1735).** The runtime
@@ -531,15 +535,34 @@ mod.rs for further file-level breakdown.
         local mask even on a root with no exact class, where a non-exact
         guarantee then succeeds at once. Scheduling there is unchanged; the
         CPU cost is unmeasured.
-      - The colocated turn adds two more (#19100). While a turn is pending,
-        each drain's turn attempt computes the local exact demand mask and,
-        with a valid pace, whether a demanding exact queue holds tokens for
-        its head. On a runnable flow-fair exact queue each calls
-        `cos_queue_front`, a linear scan of the active flow buckets, before
-        the exact selector's own. With the republish that is up to four
-        scans per demanding queue per pass. This is also unmeasured. An O(1)
-        credit-gate exit, a single walk, and a ≥ 1k-bucket probe are filed as
-        #19143.
+      - Colocated turn head scans (#19100, reduced in #19143). Previously,
+        while a turn was pending, each drain's turn attempt ran up to two
+        `cos_queue_front` active-bucket scans per runnable flow-fair exact
+        queue (`local_exact_demand_mask` plus `exact_holds_tokens`), and
+        turn settlement ran an unconditional `local_exact_demand_mask` in
+        `apply_cos_{send,prepared}_result` (1 settle scan on single-worker
+        private roots; 2 on multi-worker shared roots, counting
+        `refresh_cos_interface_activity` → `publish_cos_exact_backlog_on_cos`).
+        #19143 checks the O(1) credit gates first (`!v61_funded_credits &&
+        (v6_min_turn_done || !v61_minimum_credits)` → 0 scans), skips head
+        scans on minimum turns and inside the pace window when
+        `elapsed < 100 us || committed >= pace` (0 scans), and folds the
+        funded-behind check into a single `cos_exact_queue_demands_reservation`
+        walk (≤ 1 scan per runnable exact queue, O(1) for parked queues).
+        Combined with #19144 deferring `local_exact_demand_mask` in
+        `apply_cos_{send,prepared}_result` to private-root ordinary surplus
+        debits only, turn and guarantee settle scans drop 1 → 0 on
+        single-worker private roots and 2 → 1 on multi-worker shared roots
+        (where `publish_cos_exact_backlog_on_cos` still runs once). On a
+        4,096-bucket flow-fair exact queue (`--release`), credit-ineligible
+        turn attempts dropped from 2.00 scans / 11,229 ns to 0.00 scans /
+        4.6 ns, and funded-behind attempts from 2.00 scans / 11,175 ns to
+        1.00 scan / 5,635 ns; pinned by
+        `queue_service/tests/turn_scan_and_cleanups_19143.rs`
+        (`front_scan_probe::count()` at ≥ 1,024 active buckets). The
+        post-exact `republish_cos_exact_demand_if_changed` walk remains
+        separate because `service_exact_guarantee_queue_direct_with_info`
+        can top up or park exact queues in between (#18748 R6 P2).
     - What it costs in lease operations: on a root with an exact class, one
       acquire CAS per batch and one release CAS when a drain ends with
       unspent credit (a partial grant, a short TX ring), on top of the
