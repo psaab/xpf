@@ -18,6 +18,7 @@
 #   ./test/incus/cluster-setup.sh create             # Launch both VMs + test container
 #   ./test/incus/cluster-setup.sh destroy            # Tear down VMs + container
 #   ./test/incus/cluster-setup.sh deploy [0|1|all]   # Build .deb (default) or raw binaries (XPF_DEPLOY_FAST=1), install/cut over on VM(s)
+#   ./test/incus/cluster-setup.sh reset-config       # Canonical config reset on both nodes (stop both, push conf + clear DB, staggered start, verify parity)
 #   ./test/incus/cluster-setup.sh ssh 0|1            # Shell into VM
 #   ./test/incus/cluster-setup.sh status             # Show all VM status
 #   ./test/incus/cluster-setup.sh logs 0|1           # Show xpfd logs
@@ -663,6 +664,18 @@ cmd_deploy() {
 		*) die "Usage: $0 deploy [0|1|all]" ;;
 	esac
 
+	# #19112/#18756: pre-validate canonical reset requirements (target=all,
+	# config present, full render + key byte-range check) BEFORE spending time
+	# on build, acquiring the cluster lock, or invalidating the manifest.
+	if [[ "${XPF_DEPLOY_CANONICAL_RESET:-0}" == "1" ]]; then
+		if [[ "$target" != "all" ]]; then
+			die "XPF_DEPLOY_CANONICAL_RESET=1 requires target 'all' (a single-node reset lets the running peer sync stale config back, #19112)"
+		fi
+		[[ -f "$CLUSTER_CONF" ]] || die "XPF_DEPLOY_CANONICAL_RESET=1: config file not found: $CLUSTER_CONF"
+		deploy_validate_cluster_conf "$CLUSTER_CONF" "${CLUSTER_AUTH_KEY_FILE:-}" \
+			|| die "XPF_DEPLOY_CANONICAL_RESET=1: refusing before deploy — $CLUSTER_CONF failed config/key render validation"
+	fi
+
 	# Dogfood deploy mode (#1917 increment B, C1; default since #9486, validated
 	# live on the loss userspace cluster). The default builds the .deb and drives
 	# the verified in-place cut-over (`xpfd upgrade --rolling`), exercising the
@@ -781,6 +794,16 @@ cmd_deploy() {
 			1)   deploy_manifest_guard_step "deb deploy of node 1"; deploy_vm_deb 1 ;;
 			all) deploy_manifest_guard_step "deb rolling deploy"; deploy_rolling_deb ;;
 		esac
+	fi
+
+	# #19112: when a canonical reset is requested alongside deploy all, run the
+	# dedicated stop-both -> push/clear -> staggered-start -> parity-verified
+	# reset AFTER the rolling upgrade so deploy_rolling stays hitless for normal
+	# upgrades while canonical resets cannot have peer config sync restore the
+	# pre-reset config.
+	if [[ "${XPF_DEPLOY_CANONICAL_RESET:-0}" == "1" ]]; then
+		deploy_manifest_guard_step "canonical config reset"
+		canonical_reset_cluster_config
 	fi
 
 	# Record the deployed image identity before the gate has a chance to build
@@ -1046,6 +1069,34 @@ deploy_rolling() {
 	info "Rolling deploy complete."
 }
 
+# canonical_reset_cluster_config resets both nodes cleanly to $CLUSTER_CONF
+# using the #19112 stop-both -> push/clear -> staggered-start -> parity-check
+# sequence (deploy-lib.sh deploy_canonical_reset). Leaves deploy_rolling
+# untouched for hitless rolling deploys.
+canonical_reset_cluster_config() {
+	local r0 r1 idx vm
+	for idx in 0 1; do
+		vm=$(vm_name "$idx")
+		if ! incus info "$(r "$vm")" &>/dev/null 2>&1; then
+			die "Instance $vm does not exist. Run '$0 create' first."
+		fi
+	done
+	[[ -f "$CLUSTER_CONF" ]] || die "Canonical reset: config file not found: $CLUSTER_CONF"
+	# Validate full config/key render BEFORE pushing Phase-0 artifacts or stopping daemons.
+	deploy_validate_cluster_conf "$CLUSTER_CONF" "${CLUSTER_AUTH_KEY_FILE:-}" \
+		|| die "Canonical reset: refusing before touching cluster — $CLUSTER_CONF failed config/key render validation"
+	r0=$(r "$VM0")
+	r1=$(r "$VM1")
+	push_shared_umem_phase0_artifact 1 "$r1"
+	push_shared_umem_phase0_artifact 0 "$r0"
+	deploy_canonical_reset "$r0" "$r1" "$CLUSTER_CONF" "${CLUSTER_AUTH_KEY_FILE:-}"
+}
+
+cmd_reset_config() {
+	canonical_reset_cluster_config
+	deploy_rss_after all
+}
+
 deploy_vm() {
 	local idx="$1"
 	local vm
@@ -1294,13 +1345,14 @@ cmd_restart() {
 # ── Main ─────────────────────────────────────────────────────────────
 
 usage() {
-	echo "Usage: $0 {init|create|destroy|deploy|ssh|status|logs|journal|start|stop|restart} [args]"
+	echo "Usage: $0 {init|create|destroy|deploy|reset-config|ssh|status|logs|journal|start|stop|restart} [args]"
 	echo ""
 	echo "Commands:"
 	echo "  init                 Create networks and profile"
 	echo "  create               Launch both VMs + test container"
 	echo "  destroy              Tear down VMs + container, optionally networks/profile"
 	echo "  deploy [0|1|all]     Build .deb (default; XPF_DEPLOY_FAST=1 = raw push) and cut over on VM(s) (default: all)"
+	echo "  reset-config         Canonical config reset on both VMs (stop both, push conf + clear DB, staggered start, verify parity)"
 	echo "  ssh 0|1              Shell into VM"
 	echo "  status               Show all VM/container/network status"
 	echo "  logs 0|1             Show recent xpfd logs for VM"
@@ -1321,8 +1373,9 @@ case "${1:-}" in
 	init)       require_cluster_cell init; cmd_init ;;
 	create)     require_cluster_cell create; cmd_create ;;
 	destroy)    require_cluster_cell destroy; cmd_destroy ;;
-	deploy)     cmd_deploy "${2:-all}" ;;
-	ssh)        cmd_ssh "${2:-}" ;;
+	deploy)       cmd_deploy "${2:-all}" ;;
+	reset-config) require_cluster_cell reset-config; cmd_reset_config ;;
+	ssh)          cmd_ssh "${2:-}" ;;
 	status)     cmd_status ;;
 	logs)       cmd_logs "${2:-}" ;;
 	journal)    cmd_journal "${2:-}" ;;

@@ -2456,3 +2456,325 @@ deploy_push_cluster_conf() (
 	deploy_render_cluster_conf "$src" "$key_file" "$conf_dir/xpf.conf" || exit 2
 	incus file push --mode 0600 --uid 0 --gid 0 "$conf_dir/xpf.conf" "${instance}${dest}" || exit 3
 )
+
+# deploy_validate_cluster_conf <src> <key_file>: exercise the full render path
+# (including deploy_render_cluster_conf's Python byte-range check for NUL,
+# non-ASCII, and control bytes, #18756) into a private temp dir removed on
+# EXIT. Calling this BEFORE stopping xpfd ensures an unusable key refuses
+# cleanly without leaving the cluster stopped.
+deploy_validate_cluster_conf() (
+	src="${1:-}" key_file="${2:-}"
+	conf_dir="$(umask 077 && mktemp -d)" || exit 1
+	trap 'rm -rf "$conf_dir"' EXIT
+	deploy_render_cluster_conf "$src" "$key_file" "$conf_dir/xpf.conf" || exit 2
+)
+
+# ── Canonical cluster config reset (#19112) ──────────────────────────────
+#
+# Restarting one node at a time after clearing /etc/xpf/.configdb lets the
+# restarted node rejoin a peer that still holds the pre-reset config in memory,
+# and config sync carries the old config back (observed 15/20 stale across
+# loss, tcp and udp in gate runner G5). deploy_rolling stays hitless for
+# rolling upgrades; a canonical reset MUST stop xpfd on BOTH nodes before
+# mutating config or DB state, push the rendered canonical conf and clear DB /
+# rescue / numbered rollback slots on both while both daemons are stopped,
+# start node1 alone then node0 after a stagger, restore node0 as primary with
+# Manual=no, and verify post-reset display-set config parity on both nodes.
+DEPLOY_CANONICAL_RESET_STAGGER_S="${DEPLOY_CANONICAL_RESET_STAGGER_S:-5}"
+DEPLOY_CONFIG_PARITY_TRIES="${DEPLOY_CONFIG_PARITY_TRIES:-15}"
+DEPLOY_CONFIG_PARITY_DELAY="${DEPLOY_CONFIG_PARITY_DELAY:-2}"
+
+# deploy_clear_config_state <rinst>: clear .configdb, rescue.conf, and exact
+# numeric rollback slots (xpf.conf.<digits>) on <rinst> (#10297). Fails closed
+# if any removal or find command fails or any numbered rollback slot survives.
+deploy_clear_config_state() {
+	local rinst="$1"
+	incus exec -n "$rinst" -- rm -rf /etc/xpf/.configdb \
+		|| die "canonical reset: failed to clear /etc/xpf/.configdb on $rinst"
+	incus exec -n "$rinst" -- rm -f /etc/xpf/rescue.conf \
+		|| die "canonical reset: failed to clear /etc/xpf/rescue.conf on $rinst"
+	incus exec -n "$rinst" -- bash -c 'set -e; find /etc/xpf -maxdepth 1 -type f -regextype posix-extended -regex ".*/xpf[.]conf[.][0-9]+" -delete; remaining=$(find /etc/xpf -maxdepth 1 -type f -regextype posix-extended -regex ".*/xpf[.]conf[.][0-9]+" -print -quit); if [ -n "$remaining" ]; then echo "refusing: rollback slot survived canonical reset: $remaining" >&2; exit 1; fi' \
+		|| die "canonical reset: failed to clear numbered rollback slots on $rinst"
+}
+
+# deploy_canonical_conf_has_cos <conf_path>: rc 0 iff the canonical config file
+# declares an active class-of-service stanza or set statement after stripping
+# /* ... */ block comments and # line comments (respecting quoted strings).
+deploy_canonical_conf_has_cos() {
+	local conf="${1:-}"
+	[[ -f "$conf" ]] || return 1
+	python3 -I - "$conf" <<'PY'
+import re, sys
+
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+out = []
+i = 0
+n = len(text)
+in_quote = False
+while i < n:
+    ch = text[i]
+    if in_quote:
+        out.append(ch)
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            in_quote = False
+        i += 1
+        continue
+    if ch == '"':
+        in_quote = True
+        out.append(ch)
+        i += 1
+    elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+        end = text.find("*/", i + 2)
+        if end == -1:
+            break
+        out.append("\n" * text[i:end + 2].count("\n"))
+        i = end + 2
+    elif ch == "#":
+        nl = text.find("\n", i)
+        if nl == -1:
+            break
+        out.append("\n")
+        i = nl + 1
+    else:
+        out.append(ch)
+        i += 1
+
+cleaned = "".join(out)
+for line in cleaned.splitlines():
+    if re.match(r"^\s*(?:set\s+)?class-of-service(?:\s|\{|$)", line):
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# deploy_node_manual_clear_every_rg_ok <node>: pure stdin predicate over
+# `show chassis cluster status` (#18757 hardened grammar). Succeeds ONLY IF:
+#   - any `Node name:` header(s) present agree and match <node> (prevents
+#     swapped-node or peer-row false passes);
+#   - at least one numeric `Redundancy group: <N>` block is present (non-numeric
+#     RG headers are rejected);
+#   - every RG block contains EXACTLY ONE row for <node>, with numeric priority,
+#     valid Preempt (yes|no), and Manual == "no".
+deploy_node_manual_clear_every_rg_ok() {
+	local node="${1:?deploy_node_manual_clear_every_rg_ok: node required}"
+	awk -v node="$node" '
+		BEGIN {
+			target = tolower(node)
+			hdr_node = ""
+			bad = 0
+			rg = ""
+		}
+		/^[Nn][Oo][Dd][Ee][[:space:]]+[Nn][Aa][Mm][Ee]:[[:space:]]*/ {
+			line = $0
+			sub(/^[Nn][Oo][Dd][Ee][[:space:]]+[Nn][Aa][Mm][Ee]:[[:space:]]*/, "", line)
+			split(line, f, /[[:space:]]+/)
+			parsed = tolower(f[1])
+			if (parsed == "" || (hdr_node != "" && hdr_node != parsed) || parsed != target) {
+				bad = 1
+				exit 1
+			}
+			hdr_node = parsed
+			next
+		}
+		/^Redundancy group:[[:space:]]/ {
+			rg_tok = $3
+			sub(/,$/, "", rg_tok)
+			if (rg_tok !~ /^[0-9]+$/) {
+				bad = 1
+				exit 1
+			}
+			rg = rg_tok
+			seen[rg] = 1
+			next
+		}
+		tolower($1) == target {
+			if (rg == "") {
+				bad = 1
+				exit 1
+			}
+			count[rg]++
+			if (count[rg] > 1) {
+				bad = 1
+				exit 1
+			}
+			if ($2 !~ /^[0-9]+$/ || ($4 != "yes" && $4 != "no") || $5 != "no") {
+				bad = 1
+				exit 1
+			}
+			ok[rg] = 1
+		}
+		END {
+			if (bad) { exit 1 }
+			n = 0
+			for (g in seen) {
+				n++
+				if (count[g] != 1 || !(g in ok)) { exit 1 }
+			}
+			if (n == 0) { exit 1 }
+			exit 0
+		}
+	'
+}
+
+# deploy_verify_manual_clear <r0> <r1>: assert Manual=no on every redundancy
+# group on BOTH nodes (ManualFailover is local, unsynced per-node state, #7688)
+# AND assert both nodes report the exact same non-empty set of RG IDs.
+deploy_verify_manual_clear() {
+	local r0="$1" r1="$2"
+	local try s0="" s1="" ok0=0 ok1=0 rgs0="" rgs1=""
+	for (( try = 0; try < DEPLOY_CONFIG_PARITY_TRIES; try++ )); do
+		ok0=0; ok1=0
+		s0=$(incus exec -n "$r0" -- cli -c "show chassis cluster status" 2>/dev/null || true)
+		if printf '%s\n' "$s0" | deploy_node_manual_clear_every_rg_ok node0; then
+			ok0=1
+		fi
+		s1=$(incus exec -n "$r1" -- cli -c "show chassis cluster status" 2>/dev/null || true)
+		if printf '%s\n' "$s1" | deploy_node_manual_clear_every_rg_ok node1; then
+			ok1=1
+		fi
+		rgs0=$(printf '%s\n' "$s0" | deploy_rolling_rg_ids)
+		rgs1=$(printf '%s\n' "$s1" | deploy_rolling_rg_ids)
+		if (( ok0 && ok1 )) && [[ -n "$rgs0" && "$rgs0" == "$rgs1" ]]; then
+			return 0
+		fi
+		if (( try + 1 < DEPLOY_CONFIG_PARITY_TRIES && DEPLOY_CONFIG_PARITY_DELAY > 0 )); then
+			sleep "$DEPLOY_CONFIG_PARITY_DELAY"
+		fi
+	done
+	die "canonical reset: Manual=no / RG-set parity not verified on both nodes after ${DEPLOY_CONFIG_PARITY_TRIES} attempts (node0_ok=${ok0} node1_ok=${ok1} rgs0=[${rgs0//$'\n'/,}] rgs1=[${rgs1//$'\n'/,}]).
+Last status from $r0:
+${s0}
+Last status from $r1:
+${s1}"
+}
+
+# deploy_read_active_display_set <rinst>: read `show configuration | display set`
+# from <rinst> with bounded retries until a non-empty set-format output arrives.
+deploy_read_active_display_set() {
+	local rinst="$1"
+	local try out="" rc
+	for (( try = 0; try < DEPLOY_CONFIG_PARITY_TRIES; try++ )); do
+		rc=0
+		out=$(incus exec -n "$rinst" -- cli -c "show configuration | display set" 2>/dev/null) || rc=$?
+		if (( rc == 0 )) && grep -q '^set ' <<<"$out"; then
+			printf '%s\n' "$out"
+			return 0
+		fi
+		if (( try + 1 < DEPLOY_CONFIG_PARITY_TRIES && DEPLOY_CONFIG_PARITY_DELAY > 0 )); then
+			sleep "$DEPLOY_CONFIG_PARITY_DELAY"
+		fi
+	done
+	return 1
+}
+
+# deploy_verify_canonical_config_parity <r0> <r1> [canonical_conf]: fail-closed
+# post-reset guard (#19112). Asserts both nodes answer `show configuration |
+# display set`, carry identical display-set sha256, carry 0 class-of-service
+# lines whenever [canonical_conf] has no class-of-service stanza (and fails
+# closed if a non-empty [canonical_conf] path does not exist), and (when
+# XPF_CANONICAL_EXPECTED_SHA256 is set) match that expected sha256 or prefix.
+deploy_verify_canonical_config_parity() {
+	local r0="${1:-}" r1="${2:-}" canonical_conf="${3:-}"
+	local cfg0 cfg1 sha0 sha1 cos0 cos1
+	if [[ -n "$canonical_conf" && ! -f "$canonical_conf" ]]; then
+		die "canonical reset parity check FAILED: canonical config file not found: $canonical_conf"
+	fi
+	cfg0=$(deploy_read_active_display_set "$r0") \
+		|| die "canonical reset parity check FAILED: could not read active 'show configuration | display set' from $r0"
+	cfg1=$(deploy_read_active_display_set "$r1") \
+		|| die "canonical reset parity check FAILED: could not read active 'show configuration | display set' from $r1"
+	sha0=$(printf '%s\n' "$cfg0" | sha256sum | awk '{print $1}')
+	sha1=$(printf '%s\n' "$cfg1" | sha256sum | awk '{print $1}')
+	cos0=$(grep -Ec '^set class-of-service([[:space:]]|$)' <<<"$cfg0" || true)
+	cos1=$(grep -Ec '^set class-of-service([[:space:]]|$)' <<<"$cfg1" || true)
+	if [[ "$sha0" != "$sha1" ]]; then
+		die "canonical reset parity check FAILED (nodes diverged): $r0 sha256=${sha0} cos-lines=${cos0}; $r1 sha256=${sha1} cos-lines=${cos1}"
+	fi
+	if [[ -n "$canonical_conf" ]] && ! deploy_canonical_conf_has_cos "$canonical_conf"; then
+		if (( cos0 != 0 || cos1 != 0 )); then
+			die "canonical reset parity check FAILED (stale CoS config survived reset to CoS-free $canonical_conf): $r0 sha256=${sha0} cos-lines=${cos0}; $r1 sha256=${sha1} cos-lines=${cos1}"
+		fi
+	fi
+	if [[ -n "${XPF_CANONICAL_EXPECTED_SHA256:-}" ]]; then
+		if [[ "$sha0" != "${XPF_CANONICAL_EXPECTED_SHA256}"* ]]; then
+			die "canonical reset parity check FAILED (sha256 mismatch vs XPF_CANONICAL_EXPECTED_SHA256=${XPF_CANONICAL_EXPECTED_SHA256}): $r0 sha256=${sha0} cos-lines=${cos0}; $r1 sha256=${sha1} cos-lines=${cos1}"
+		fi
+	fi
+	info "Canonical reset config parity verified: $r0 sha256=${sha0} cos-lines=${cos0}; $r1 sha256=${sha1} cos-lines=${cos1}."
+}
+
+# deploy_canonical_reset <r0> <r1> <cluster_conf> [key_file]:
+# Reset both HA cluster nodes cleanly to <cluster_conf> without peer config
+# sync restoring the pre-reset config (#19112):
+#   0. Validate conf and cluster key (full render + byte check) BEFORE stopping
+#      either daemon.
+#   1. Stop xpfd on node1, then on node0.
+#   2. Push rendered canonical conf and clear .configdb, rescue.conf, and
+#      numbered rollback slots on BOTH nodes while both daemons are stopped.
+#   3. Start node1 alone, wait DEPLOY_CANONICAL_RESET_STAGGER_S (default 5s),
+#      then start node0.
+#   4. Restore node0 as primary across all RGs and verify Manual=no + RG parity.
+#   5. Verify post-reset display-set config parity (and 0 CoS lines if
+#      <cluster_conf> has no class-of-service stanza) on BOTH nodes.
+deploy_canonical_reset() {
+	local r0="${1:-}" r1="${2:-}" cluster_conf="${3:-}" key_file="${4:-}"
+	local rinst push_rc
+	[[ -n "$r0" && -n "$r1" ]] || die "canonical reset: both node instances are required"
+	[[ -f "$cluster_conf" ]] || die "canonical reset: config file not found: $cluster_conf"
+	if [[ ! "$DEPLOY_CANONICAL_RESET_STAGGER_S" =~ ^[0-9]+$ ]]; then
+		die "canonical reset: DEPLOY_CANONICAL_RESET_STAGGER_S must be a non-negative integer, got '$DEPLOY_CANONICAL_RESET_STAGGER_S'"
+	fi
+	# Validate full config render + key byte-range BEFORE stopping either daemon
+	# so a missing, open-mode, or bad-byte (NUL/control/non-ASCII) key never
+	# leaves the cluster stopped (#18756).
+	deploy_validate_cluster_conf "$cluster_conf" "$key_file" \
+		|| die "canonical reset: refusing to stop cluster — $cluster_conf failed pre-stop config/key render validation"
+
+	# Step 1: stop xpfd on BOTH nodes (node1, then node0) BEFORE any config/DB
+	# mutation so neither peer can sync stale in-memory config back.
+	info "Canonical reset: stopping xpfd on $r1, then $r0 (#19112)..."
+	incus exec -n "$r1" -- systemctl stop xpfd \
+		|| die "canonical reset: failed to stop xpfd on $r1 — aborting before config/DB mutation"
+	incus exec -n "$r0" -- systemctl stop xpfd \
+		|| die "canonical reset: failed to stop xpfd on $r0 — aborting before config/DB mutation"
+
+	# Step 2: push rendered canonical config and clear DB/rescue/rollback state
+	# on BOTH nodes while both daemons are stopped.
+	for rinst in "$r1" "$r0"; do
+		info "Canonical reset: pushing canonical config and clearing DB/rollback state on $rinst..."
+		incus exec -n "$rinst" -- mkdir -p /etc/xpf \
+			|| die "canonical reset: failed to ensure /etc/xpf on $rinst"
+		push_rc=0
+		deploy_push_cluster_conf "$cluster_conf" "$key_file" "$rinst" /etc/xpf/xpf.conf || push_rc=$?
+		case "$push_rc" in
+		0) ;;
+		2) die "canonical reset: refusing to push $cluster_conf to $rinst (see the cluster key message above)" ;;
+		*) die "canonical reset: pushing $cluster_conf to $rinst failed (exit $push_rc)" ;;
+		esac
+		deploy_clear_config_state "$rinst"
+	done
+
+	# Step 3: start node1 alone, stagger, then start node0.
+	info "Canonical reset: starting xpfd on $r1 alone..."
+	incus exec -n "$r1" -- systemctl start xpfd \
+		|| die "canonical reset: failed to start xpfd on $r1"
+	if (( DEPLOY_CANONICAL_RESET_STAGGER_S > 0 )); then
+		sleep "$DEPLOY_CANONICAL_RESET_STAGGER_S"
+	fi
+	info "Canonical reset: starting xpfd on $r0..."
+	incus exec -n "$r0" -- systemctl start xpfd \
+		|| die "canonical reset: failed to start xpfd on $r0"
+
+	# Step 4: settle roles, restore node0 as primary, and assert Manual=no + RG parity.
+	deploy_reassert_primary_node0 "$r0" "$r1"
+	deploy_verify_manual_clear "$r0" "$r1"
+
+	# Step 5: verify post-reset config parity (fail-closed on divergence or
+	# surviving stale CoS config).
+	deploy_verify_canonical_config_parity "$r0" "$r1" "$cluster_conf"
+	info "Canonical reset complete."
+}
