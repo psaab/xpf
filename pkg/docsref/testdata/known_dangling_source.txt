@@ -10,7 +10,7 @@
 #   - a listed pair that now RESOLVES fails (remove it);
 #   - a listed pair no longer cited in that doc fails (dead grandfathering).
 #
-# Every row from the 15 module READMEs repaired in #17336 is absent here (0 rows
+# Every row from the 16 module READMEs repaired in #17336 is absent here (0 rows
 # from userspace-dp/** READMEs, pkg/natpoolalarm/README.md, pkg/flowexport/README.md).
 #
 # Format: <citing-doc><TAB><token>  (sorted lexicographically; comments start with #).
@@ -220,10 +220,8 @@ docs/xdp-io-uring-userspace-dataplane.md	src/io_uring_write.rs
 docs/xdp-io-uring-userspace-dataplane.md	src/slowpath.rs
 pkg/cluster/README.md	cluster.go
 pkg/config/README.md	inspect.rs
-pkg/daemon/README.md	github.com/vishvananda/netlink/nl/nl_linux.go
 pkg/daemon/README.md	untargeted_reply_readiness_19169_test.go
 pkg/dataplane/README.md	bad_rangenolock.go
-pkg/dataplane/README.md	github.com/vishvananda/netlink/nl/nl_linux.go
 pkg/dataplane/README.md	helper_exit_grace_18791_test.go
 pkg/dataplane/README.md	manager.go
 pkg/dataplane/README.md	pkg/conntrack/gc.go

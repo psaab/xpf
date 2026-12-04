@@ -241,7 +241,12 @@
 # (`scripts/vm-test-run.sh --with-git -- make test-git-leg`). Per #19066,
 # `scripts/go-skip-census.sh` counts `testguard.RequireGitCheckout` as `other`
 # so these sites stay visible to the census: total 662 -> 668, other 496 -> 502.
-total        = 668
+# #17336 adds two `testguard.RequireGitCheckout` sites in
+# pkg/docsref/source_path_citations_test.go (TestNoNewDanglingSourcePathCitations,
+# TestSourcePathBaselineNoResolvedOrUncited), registered in scripts/test-git-leg.sh
+# and forced under XPF_REQUIRE_GIT=1 in `make test-git-leg`: total 668 -> 670,
+# other 502 -> 504.
+total        = 670
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
@@ -250,7 +255,7 @@ priv-absent  = 147
 priv-present = 18
 
 # Everything else: environment-, tool- and fixture-gated skips.
-other        = 502
+other        = 504
 
 # Skips this census counted but could NOT classify: `t.SkipNow()` (no message
 # by construction) and non-literal messages. Deliberately a REPORTED bucket

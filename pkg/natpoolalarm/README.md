@@ -170,4 +170,4 @@ raise=0/clear=0 is an always-firing alarm). See `docs/config-schema.md` #2079.
 - `../config/compiler_nat_pool_alarm_test.go` — commit-time threshold validation.
 - `../config/natpoolalarm_inapplicable_7361_test.go` — address-only advisory +
   deterministic sentence (narrowed to the partial-signal claim, #9896).
-- `../../api/metrics_test.go` — `max_tracked_flows` denominator emission.
+- `../api/metrics_test.go` — `max_tracked_flows` denominator emission.

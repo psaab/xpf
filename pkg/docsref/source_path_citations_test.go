@@ -12,12 +12,14 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testguard"
 )
 
 // #17336 (R4-Q62-01): Module READMEs, CLAUDE.md, and top-level docs/*.md cite
 // Rust and Go source files by module-relative, crate-relative, or repo-root
-// path (including own `## Files` ownership tables). File splits and moves
-// previously left those citations dangling with no gate catching them.
+// path (including own `## Files` / `## File layout` sections). File splits and
+// moves previously left those citations dangling with no gate catching them.
 //
 // This ratchet resolves every backticked `[\w./-]+\.(rs|go)` citation (with
 // optional `:N[-M]` line range or `::symbol` suffix) across live READMEs,
@@ -29,8 +31,7 @@ import (
 const sourceBaselineFile = "testdata/known_dangling_source.txt"
 
 var (
-	sourceHistoricalBannerRe = regexp.MustCompile(`Status:\s*HISTORICAL`)
-	sourceBacktickSpanRe     = regexp.MustCompile("`([^`\\n]+)`")
+	sourceHistoricalBannerRe = regexp.MustCompile(`^\s*(?:>\s*)?(?:\*\*)?Status:\s*HISTORICAL\b`)
 	sourceFileTokenRe        = regexp.MustCompile(`[A-Za-z0-9_./*-]+\.(?:rs|go)`)
 )
 
@@ -43,7 +44,7 @@ var sourceExcludedPrefixes = []string{
 	"docs/research/",
 }
 
-// repairedModuleReadmes17336 lists the 15 module READMEs repaired in #17336
+// repairedModuleReadmes17336 lists all 16 module READMEs repaired in #17336
 // (R4-Q62-01); testdata/known_dangling_source.txt must hold ZERO rows for any
 // of them.
 var repairedModuleReadmes17336 = []string{
@@ -59,6 +60,7 @@ var repairedModuleReadmes17336 = []string{
 	"userspace-dp/src/afxdp/worker/README.md",
 	"userspace-dp/src/event_stream/README.md",
 	"userspace-dp/src/filter/README.md",
+	"userspace-dp/src/server/README.md",
 	"userspace-dp/src/session/README.md",
 	"pkg/natpoolalarm/README.md",
 	"pkg/flowexport/README.md",
@@ -71,6 +73,22 @@ type sourceCitationKey struct {
 
 func (k sourceCitationKey) String() string {
 	return k.Doc + "\t" + k.Token
+}
+
+func compareSourceKeys(a, b sourceCitationKey) int {
+	if a.Doc < b.Doc {
+		return -1
+	}
+	if a.Doc > b.Doc {
+		return 1
+	}
+	if a.Token < b.Token {
+		return -1
+	}
+	if a.Token > b.Token {
+		return 1
+	}
+	return 0
 }
 
 type sourceFileIndex struct {
@@ -102,30 +120,53 @@ func cleanSourceToken(tok string) string {
 	return strings.TrimPrefix(tok, "./")
 }
 
-// resolveOwnDir requires a file listed in column 1 of a README's `## Files`
-// table to resolve directly within that README's own directory (no repo-wide
-// unique-basename fallback that could mask a deleted local file with an
-// unrelated sibling elsewhere in the tree).
-func (idx *sourceFileIndex) resolveOwnDir(doc, tok string) bool {
-	c := cleanSourceToken(tok)
-	dir := path.Dir(doc)
+func hasParentTraversal(c string) bool {
+	return c == ".." || strings.HasPrefix(c, "../") || strings.Contains(c, "/../")
+}
+
+func resolveFromDirStrict(dir, c string) (string, bool) {
 	var cand string
-	if dir == "." {
+	if dir == "." || dir == "" {
 		cand = path.Clean(c)
 	} else {
 		cand = path.Clean(dir + "/" + c)
+	}
+	if cand == ".." || strings.HasPrefix(cand, "../") {
+		return "", false
+	}
+	return cand, true
+}
+
+// resolveOwnDir requires a file listed in column 1 of a README's `## Files` /
+// `## File layout` table or bulleted list to resolve directly within that
+// README's own directory (no repo-wide unique-basename fallback that could
+// mask a deleted local file with an unrelated sibling elsewhere in the tree).
+func (idx *sourceFileIndex) resolveOwnDir(doc, tok string) bool {
+	c := cleanSourceToken(tok)
+	cand, ok := resolveFromDirStrict(path.Dir(doc), c)
+	if !ok {
+		return false
 	}
 	return idx.files[cand]
 }
 
 // resolveGeneral resolves a source-path token in #17336's lookup order:
-//  1. citing file's directory and each ancestor directory up to repo root
-//  2. userspace-dp/src
-//  3. userspace-dp/src/afxdp
-//  4. repo root
+//  1. explicit parent-traversal paths (`../...`) resolve ONLY relative to the
+//     citing file's directory (no ancestor walk, crate root, or basename fallback)
+//  2. citing file's directory and each ancestor directory up to repo root
+//  3. userspace-dp/src
+//  4. userspace-dp/src/afxdp
 //  5. unique-basename fallback (for bare filenames with a single match repo-wide)
 func (idx *sourceFileIndex) resolveGeneral(doc, tok string) bool {
 	c := cleanSourceToken(tok)
+	if hasParentTraversal(c) {
+		cand, ok := resolveFromDirStrict(path.Dir(doc), c)
+		if !ok {
+			return false
+		}
+		return idx.files[cand]
+	}
+
 	dir := path.Dir(doc)
 	for {
 		var cand string
@@ -146,14 +187,8 @@ func (idx *sourceFileIndex) resolveGeneral(doc, tok string) bool {
 		}
 		dir = parent
 	}
-	for _, base := range []string{"userspace-dp/src", "userspace-dp/src/afxdp", ""} {
-		var cand string
-		if base == "" {
-			cand = path.Clean(c)
-		} else {
-			cand = path.Clean(base + "/" + c)
-		}
-		if idx.files[cand] {
+	for _, base := range []string{"userspace-dp/src", "userspace-dp/src/afxdp"} {
+		if idx.files[path.Clean(base+"/"+c)] {
 			return true
 		}
 	}
@@ -163,9 +198,10 @@ func (idx *sourceFileIndex) resolveGeneral(doc, tok string) bool {
 	return false
 }
 
-// sourceRepoRoot locates the repository root without requiring `.git`, so the
-// gate runs cleanly both in a git worktree and inside vm-test-run.sh without
-// `--with-git`.
+// sourceRepoRoot locates the repository root without requiring `.git`, so
+// synthetic self-tests run cleanly in both no-git runner lanes and git
+// checkouts. Live repo census tests additionally enforce
+// testguard.RequireGitCheckout(t, root).
 func sourceRepoRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
@@ -180,33 +216,39 @@ func sourceRepoRoot(t *testing.T) string {
 	return root
 }
 
-// collectSourceRepoFiles lists repo-relative slash paths. When `.git` is
-// present it uses `git ls-files -z` so untracked developer scratch files never
-// pollute the gate; when `.git` is absent (vm-test-run.sh synced tree) it
-// walks the synced workspace directly.
-func collectSourceRepoFiles(t *testing.T, root string) []string {
+// collectGitTrackedLiveFiles returns sorted repo-relative slash paths of all
+// git-tracked files that still exist in the working tree (excluding unstaged
+// working-tree deletions via `git ls-files -z --deleted`).
+func collectGitTrackedLiveFiles(t *testing.T, root string) []string {
 	t.Helper()
-	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
-		cmd := exec.Command("git", "-C", root, "ls-files", "-z")
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("git ls-files in %s: %v", root, err)
-		}
-		parts := bytes.Split(out, []byte{0})
-		files := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if len(p) == 0 {
-				continue
-			}
-			files = append(files, filepath.ToSlash(string(p)))
-		}
-		sort.Strings(files)
-		return files
-	}
-	files, err := walkSourceTreeFiles(root)
+	lsOut, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
 	if err != nil {
-		t.Fatalf("walk repo tree %s: %v", root, err)
+		t.Fatalf("git ls-files in %s: %v", root, err)
 	}
+	delOut, err := exec.Command("git", "-C", root, "ls-files", "-z", "--deleted").Output()
+	if err != nil {
+		t.Fatalf("git ls-files --deleted in %s: %v", root, err)
+	}
+	deleted := make(map[string]bool)
+	for _, p := range bytes.Split(delOut, []byte{0}) {
+		if len(p) == 0 {
+			continue
+		}
+		deleted[filepath.ToSlash(string(p))] = true
+	}
+	parts := bytes.Split(lsOut, []byte{0})
+	files := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		rel := filepath.ToSlash(string(p))
+		if deleted[rel] {
+			continue
+		}
+		files = append(files, rel)
+	}
+	sort.Strings(files)
 	return files
 }
 
@@ -276,6 +318,87 @@ func hasHistoricalStatusBanner(content string) bool {
 	return false
 }
 
+// updateFenceState updates CommonMark fenced-code-block state for one line and
+// reports whether the line itself is a fence delimiter (and therefore skipped).
+func updateFenceState(line string, fenceChar *byte, fenceLen *int) (isFenceLine bool) {
+	stripped := strings.TrimLeft(line, " \t")
+	if *fenceChar == 0 {
+		if len(stripped) < 3 || (stripped[0] != '`' && stripped[0] != '~') {
+			return false
+		}
+		ch := stripped[0]
+		k := 0
+		for k < len(stripped) && stripped[k] == ch {
+			k++
+		}
+		if k < 3 {
+			return false
+		}
+		info := stripped[k:]
+		// CommonMark: backtick fence info strings may not contain backticks
+		// (so inline ```code``` on one line is not an opening fence).
+		if ch == '`' && strings.ContainsRune(info, '`') {
+			return false
+		}
+		*fenceChar = ch
+		*fenceLen = k
+		return true
+	}
+
+	if len(stripped) >= *fenceLen && stripped[0] == *fenceChar {
+		k := 0
+		for k < len(stripped) && stripped[k] == *fenceChar {
+			k++
+		}
+		if k >= *fenceLen && strings.TrimSpace(stripped[k:]) == "" {
+			*fenceChar = 0
+			*fenceLen = 0
+			return true
+		}
+	}
+	return false
+}
+
+// extractBacktickSpans extracts CommonMark inline code spans from a single
+// line, matching multi-backtick delimiters by exact run length so a
+// double-backtick span does not desynchronize subsequent `bar.rs` spans.
+func extractBacktickSpans(line string) []string {
+	var spans []string
+	n := len(line)
+	for i := 0; i < n; {
+		if line[i] != '`' {
+			i++
+			continue
+		}
+		start := i
+		for i < n && line[i] == '`' {
+			i++
+		}
+		ticks := i - start
+		found := -1
+		for j := i; j < n; {
+			if line[j] != '`' {
+				j++
+				continue
+			}
+			k := j
+			for k < n && line[k] == '`' {
+				k++
+			}
+			if k-j == ticks {
+				found = j
+				break
+			}
+			j = k
+		}
+		if found >= 0 {
+			spans = append(spans, line[i:found])
+			i = found + ticks
+		}
+	}
+	return spans
+}
+
 func isSourceTokenPreChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
 		c == '_' || c == '.' || c == '/' || c == '*' || c == '-'
@@ -286,10 +409,21 @@ func isSourceTokenPostChar(c byte) bool {
 		c == '_' || c == '.' || c == '/' || c == '-'
 }
 
+func isExternalModuleOrURLToken(tok string) bool {
+	if strings.Contains(tok, "//") {
+		return true
+	}
+	if first, _, ok := strings.Cut(tok, "/"); ok {
+		if first != "." && first != ".." && strings.Contains(first, ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func extractSourceTokens(text string) []string {
 	var out []string
-	for _, spanMatch := range sourceBacktickSpanRe.FindAllStringSubmatch(text, -1) {
-		span := spanMatch[1]
+	for _, span := range extractBacktickSpans(text) {
 		for _, loc := range sourceFileTokenRe.FindAllStringIndex(span, -1) {
 			s, e := loc[0], loc[1]
 			if s > 0 && isSourceTokenPreChar(span[s-1]) {
@@ -298,8 +432,12 @@ func extractSourceTokens(text string) []string {
 			if e < len(span) && isSourceTokenPostChar(span[e]) {
 				continue
 			}
+			if s >= 3 && span[s-3:s] == "://" {
+				continue
+			}
 			tok := span[s:e]
-			if strings.Contains(tok, "*") || strings.Contains(tok, "..") || strings.HasPrefix(tok, "_") {
+			if strings.Contains(tok, "*") || strings.Contains(tok, "...") ||
+				strings.HasPrefix(tok, "_") || isExternalModuleOrURLToken(tok) {
 				continue
 			}
 			out = append(out, tok)
@@ -308,23 +446,66 @@ func extractSourceTokens(text string) []string {
 	return out
 }
 
+// splitBulletLeadingFiles splits a `## Files` / `## File layout` bullet line
+// (`- \`file.rs\` — description`) into its leading file-list portion (checked
+// strictly in the README's own directory) and its trailing description.
+func splitBulletLeadingFiles(trimmed string) (lead, tail string) {
+	rest := strings.TrimLeft(trimmed[2:], " \t")
+	if !strings.HasPrefix(rest, "`") {
+		return "", trimmed
+	}
+	bestIdx := -1
+	for _, sep := range []string{" — ", " -- ", " - ", ": "} {
+		if idx := strings.Index(rest, sep); idx > 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+		}
+	}
+	if bestIdx > 0 {
+		return rest[:bestIdx], rest[bestIdx:]
+	}
+	return rest, ""
+}
+
+func parseSourceBaseline(body, name string) (map[sourceCitationKey]bool, error) {
+	set := make(map[sourceCitationKey]bool)
+	var prev sourceCitationKey
+	havePrev := false
+
+	for i, raw := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Count(raw, "\t") != 1 {
+			return nil, fmt.Errorf("%s:%d: malformed baseline row %q (want exactly one TAB separating `<doc>\\t<token>`)", name, i+1, raw)
+		}
+		doc, tok, _ := strings.Cut(raw, "\t")
+		if doc == "" || tok == "" || strings.TrimSpace(doc) != doc || strings.TrimSpace(tok) != tok {
+			return nil, fmt.Errorf("%s:%d: malformed baseline row %q (unexpected empty field or whitespace)", name, i+1, raw)
+		}
+		k := sourceCitationKey{Doc: doc, Token: tok}
+		if set[k] {
+			return nil, fmt.Errorf("%s:%d: duplicate baseline row %q", name, i+1, k.String())
+		}
+		if havePrev && compareSourceKeys(prev, k) >= 0 {
+			return nil, fmt.Errorf("%s:%d: baseline out of lexicographic order (%q after %q)", name, i+1, k.String(), prev.String())
+		}
+		set[k] = true
+		prev = k
+		havePrev = true
+	}
+	return set, nil
+}
+
 func loadSourceBaseline(t *testing.T, baselinePath string) map[sourceCitationKey]bool {
 	t.Helper()
 	b, err := os.ReadFile(baselinePath)
 	if err != nil {
 		t.Fatalf("read %s: %v", baselinePath, err)
 	}
-	set := make(map[sourceCitationKey]bool)
-	for i, raw := range strings.Split(string(b), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		doc, tok, ok := strings.Cut(line, "\t")
-		if !ok || strings.TrimSpace(doc) == "" || strings.TrimSpace(tok) == "" {
-			t.Fatalf("%s:%d: malformed baseline row %q (want `<doc>\\t<token>`)", baselinePath, i+1, raw)
-		}
-		set[sourceCitationKey{Doc: strings.TrimSpace(doc), Token: strings.TrimSpace(tok)}] = true
+	set, err := parseSourceBaseline(string(b), baselinePath)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return set
 }
@@ -340,10 +521,7 @@ type sourceAuditResult struct {
 
 func sortSourceKeys(keys []sourceCitationKey) {
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].Doc != keys[j].Doc {
-			return keys[i].Doc < keys[j].Doc
-		}
-		return keys[i].Token < keys[j].Token
+		return compareSourceKeys(keys[i], keys[j]) < 0
 	})
 }
 
@@ -366,20 +544,18 @@ func auditSourcePathCitations(root string, docs []string, allFiles []string, bas
 		res.docsScanned++
 
 		isReadme := doc == "README.md" || strings.HasSuffix(doc, "/README.md")
-		inFence := false
+		var fenceChar byte
+		fenceLen := 0
 		inFilesSection := false
 
 		for _, line := range strings.Split(content, "\n") {
+			if updateFenceState(line, &fenceChar, &fenceLen) || fenceChar != 0 {
+				continue
+			}
 			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-				inFence = !inFence
-				continue
-			}
-			if inFence {
-				continue
-			}
 			if isReadme && strings.HasPrefix(trimmed, "## ") {
-				inFilesSection = strings.EqualFold(trimmed, "## files")
+				inFilesSection = strings.EqualFold(trimmed, "## files") ||
+					strings.EqualFold(trimmed, "## file layout")
 			}
 
 			record := func(tok string, strictOwn bool) {
@@ -405,6 +581,18 @@ func auditSourcePathCitations(root string, docs []string, allFiles []string, bas
 						record(tok, true)
 					}
 					for _, tok := range extractSourceTokens(parts[2]) {
+						record(tok, false)
+					}
+					continue
+				}
+			}
+			if isReadme && inFilesSection && (strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ")) {
+				lead, tail := splitBulletLeadingFiles(trimmed)
+				if lead != "" {
+					for _, tok := range extractSourceTokens(lead) {
+						record(tok, true)
+					}
+					for _, tok := range extractSourceTokens(tail) {
 						record(tok, false)
 					}
 					continue
@@ -450,20 +638,25 @@ func targetSourceDocs(allFiles []string) []string {
 
 // TestNoNewDanglingSourcePathCitations enforces the #17336 (R4-Q62-01) ratchet:
 // no live module README, CLAUDE.md, or top-level docs/*.md may introduce an
-// unresolved `.rs` / `.go` source-path citation, and none of the 15 repaired
+// unresolved `.rs` / `.go` source-path citation, and none of the 16 repaired
 // module READMEs may carry a grandfathered row in known_dangling_source.txt.
+//
+// Runs in git checkouts (`make test-git-leg`, #19080) so untracked developer
+// scratch files never pollute the gate and working-tree deletions are caught
+// immediately via `git ls-files --deleted`.
 //
 // FAIL-ON-REVERT: rename `userspace-dp/src/afxdp/tx/rings.rs` (or cite a
 // missing `.rs`/`.go` path in any tracked README/doc) without updating the
 // citing doc and this test fails.
 func TestNoNewDanglingSourcePathCitations(t *testing.T) {
 	root := sourceRepoRoot(t)
-	allFiles := collectSourceRepoFiles(t, root)
+	testguard.RequireGitCheckout(t, root)
+	allFiles := collectGitTrackedLiveFiles(t, root)
 	docs := targetSourceDocs(allFiles)
 	baseline := loadSourceBaseline(t, sourceBaselineFile)
 
 	// Pin the #17336 acceptance invariant: zero baseline rows from any of the
-	// 15 repaired module READMEs.
+	// 16 repaired module READMEs.
 	repairedSet := make(map[string]bool, len(repairedModuleReadmes17336))
 	for _, r := range repairedModuleReadmes17336 {
 		repairedSet[r] = true
@@ -513,7 +706,8 @@ func TestNoNewDanglingSourcePathCitations(t *testing.T) {
 // be removed from testdata/known_dangling_source.txt.
 func TestSourcePathBaselineNoResolvedOrUncited(t *testing.T) {
 	root := sourceRepoRoot(t)
-	allFiles := collectSourceRepoFiles(t, root)
+	testguard.RequireGitCheckout(t, root)
+	allFiles := collectGitTrackedLiveFiles(t, root)
 	docs := targetSourceDocs(allFiles)
 	baseline := loadSourceBaseline(t, sourceBaselineFile)
 
@@ -541,26 +735,42 @@ func TestSourcePathBaselineNoResolvedOrUncited(t *testing.T) {
 }
 
 // TestSourcePathCitationsSelfTest pins the validator's fail-on-revert behavior
-// without mutating the repository checkout.
+// without mutating the repository checkout. Runs in all lanes (with or without
+// `.git`).
 func TestSourcePathCitationsSelfTest(t *testing.T) {
+	writeFixture := func(t *testing.T, dir, rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
 	t.Run("SimulatedRenameRingsRSFlagsTxReadme", func(t *testing.T) {
 		root := sourceRepoRoot(t)
-		allFiles := collectSourceRepoFiles(t, root)
-
+		txDir := filepath.Join(root, "userspace-dp/src/afxdp/tx")
+		txFiles, err := walkSourceTreeFiles(txDir)
+		if err != nil {
+			t.Fatalf("walk tx dir: %v", err)
+		}
 		const orig = "userspace-dp/src/afxdp/tx/rings.rs"
 		const renamed = "userspace-dp/src/afxdp/tx/rings2.rs"
-		mutated := make([]string, 0, len(allFiles))
+		mutated := make([]string, 0, len(txFiles))
 		replaced := false
-		for _, f := range allFiles {
-			if f == orig {
+		for _, rel := range txFiles {
+			full := "userspace-dp/src/afxdp/tx/" + rel
+			if full == orig {
 				mutated = append(mutated, renamed)
 				replaced = true
 			} else {
-				mutated = append(mutated, f)
+				mutated = append(mutated, full)
 			}
 		}
 		if !replaced {
-			t.Fatalf("premise broken: %s not present in repo file list", orig)
+			t.Fatalf("premise broken: %s not present under %s", orig, txDir)
 		}
 
 		res, err := auditSourcePathCitations(
@@ -588,18 +798,8 @@ func TestSourcePathCitationsSelfTest(t *testing.T) {
 
 	t.Run("FixtureDocMissingRootPrefixedPathFails", func(t *testing.T) {
 		dir := t.TempDir()
-		writeFixture := func(rel, body string) {
-			t.Helper()
-			full := filepath.Join(dir, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				t.Fatalf("mkdir %s: %v", rel, err)
-			}
-			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
-				t.Fatalf("write %s: %v", rel, err)
-			}
-		}
-		writeFixture("userspace-dp/src/real.rs", "pub fn ok() {}\n")
-		writeFixture("docs/fixture.md", "# Fixture\n\nSee `userspace-dp/src/real.rs` and `userspace-dp/src/does_not_exist.rs:12-20`.\n")
+		writeFixture(t, dir, "userspace-dp/src/real.rs", "pub fn ok() {}\n")
+		writeFixture(t, dir, "docs/fixture.md", "# Fixture\n\nSee `userspace-dp/src/real.rs` and `userspace-dp/src/does_not_exist.rs:12-20`.\n")
 
 		allFiles, err := walkSourceTreeFiles(dir)
 		if err != nil {
@@ -618,15 +818,11 @@ func TestSourcePathCitationsSelfTest(t *testing.T) {
 		}
 	})
 
-	t.Run("HistoricalBannerExcluded", func(t *testing.T) {
+	t.Run("RelativeParentPathResolution", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o755); err != nil {
-			t.Fatalf("mkdir: %v", err)
-		}
-		doc := "# Old Split Plan\n\n> Status: HISTORICAL (2026-03-28) — superseded\n\nStill mentions `userspace-dp/src/afxdp.rs`.\n"
-		if err := os.WriteFile(filepath.Join(dir, "docs/old.md"), []byte(doc), 0o644); err != nil {
-			t.Fatalf("write: %v", err)
-		}
+		writeFixture(t, dir, "pkg/api/metrics_test.go", "package api\n")
+		writeFixture(t, dir, "pkg/natpoolalarm/README.md", "# natpoolalarm\n\nValid: `../api/metrics_test.go`.\nBroken: `../../api/metrics_test.go`.\nEllipsis ignored: `userspace-dp/.../foo.rs`.\n")
+
 		allFiles, err := walkSourceTreeFiles(dir)
 		if err != nil {
 			t.Fatalf("walk: %v", err)
@@ -635,28 +831,36 @@ func TestSourcePathCitationsSelfTest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("audit: %v", err)
 		}
-		if len(res.newDangling) != 0 {
-			t.Fatalf("historical doc should not produce dangling citations, got %v", res.newDangling)
+		want := sourceCitationKey{Doc: "pkg/natpoolalarm/README.md", Token: "../../api/metrics_test.go"}
+		if len(res.newDangling) != 1 || res.newDangling[0] != want {
+			t.Fatalf("expected broken ../../ path %v to fail and ../ path to pass, got newDangling=%v resolved=%d",
+				want, res.newDangling, res.resolvedCount)
 		}
-		if len(res.historicalDocs) != 1 || res.historicalDocs[0] != "docs/old.md" {
-			t.Fatalf("expected docs/old.md in historicalDocs, got %v", res.historicalDocs)
+		if res.resolvedCount != 1 {
+			t.Fatalf("expected 1 resolved citation (../api/metrics_test.go), got %d", res.resolvedCount)
 		}
 	})
 
-	t.Run("OwnFilesTableRejectsUnrelatedUniqueBasename", func(t *testing.T) {
+	t.Run("CodeFenceMultiBacktickAndExternalURLs", func(t *testing.T) {
 		dir := t.TempDir()
-		writeFixture := func(rel, body string) {
-			t.Helper()
-			full := filepath.Join(dir, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				t.Fatalf("mkdir %s: %v", rel, err)
-			}
-			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
-				t.Fatalf("write %s: %v", rel, err)
-			}
-		}
-		writeFixture("other/dispatch.rs", "pub fn unrelated() {}\n")
-		writeFixture("tx/README.md", "# tx\n\n## Files\n\n| File | Purpose |\n|------|---------|\n| `dispatch.rs` | split into dispatch/ |\n")
+		body := strings.Join([]string{
+			"# Fence & Span Test",
+			"",
+			"````markdown",
+			"```",
+			"`inside_4tick_fence.rs`",
+			"```",
+			"````",
+			"",
+			"~~~text",
+			"```",
+			"`inside_tilde_fence.rs`",
+			"~~~",
+			"",
+			"Double-tick ``inline `code` span`` followed by `real_missing.rs`.",
+			"External URL `https://github.com/vishvananda/netlink/nl/nl_linux.go` and module `github.com/vishvananda/netlink/nl/nl_linux.go`.",
+		}, "\n")
+		writeFixture(t, dir, "docs/fences.md", body)
 
 		allFiles, err := walkSourceTreeFiles(dir)
 		if err != nil {
@@ -666,26 +870,66 @@ func TestSourcePathCitationsSelfTest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("audit: %v", err)
 		}
-		want := sourceCitationKey{Doc: "tx/README.md", Token: "dispatch.rs"}
+		want := sourceCitationKey{Doc: "docs/fences.md", Token: "real_missing.rs"}
 		if len(res.newDangling) != 1 || res.newDangling[0] != want {
-			t.Fatalf("expected own ## Files table to reject unrelated unique basename %v, got %v", want, res.newDangling)
+			t.Fatalf("expected only %v in newDangling, got %v", want, res.newDangling)
+		}
+	})
+
+	t.Run("HistoricalBannerAnchoredAndTop10LinesOnly", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFixture(t, dir, "docs/valid_hist.md", "# Old Split Plan\n\n> Status: HISTORICAL (2026-03-28) — superseded\n\nStill mentions `userspace-dp/src/afxdp.rs`.\n")
+		writeFixture(t, dir, "docs/midline_prose.md", "# Live Doc\n\nSee Status: HISTORICAL note elsewhere, cites `userspace-dp/src/missing_midline.rs`.\n")
+		writeFixture(t, dir, "docs/line11_hist.md", "# Live Doc\n2\n3\n4\n5\n6\n7\n8\n9\n10\n> Status: HISTORICAL on line 11\nCites `userspace-dp/src/missing_line11.rs`.\n")
+
+		allFiles, err := walkSourceTreeFiles(dir)
+		if err != nil {
+			t.Fatalf("walk: %v", err)
+		}
+		res, err := auditSourcePathCitations(dir, targetSourceDocs(allFiles), allFiles, map[sourceCitationKey]bool{})
+		if err != nil {
+			t.Fatalf("audit: %v", err)
+		}
+		if len(res.historicalDocs) != 1 || res.historicalDocs[0] != "docs/valid_hist.md" {
+			t.Fatalf("expected only docs/valid_hist.md in historicalDocs, got %v", res.historicalDocs)
+		}
+		want := []sourceCitationKey{
+			{Doc: "docs/line11_hist.md", Token: "userspace-dp/src/missing_line11.rs"},
+			{Doc: "docs/midline_prose.md", Token: "userspace-dp/src/missing_midline.rs"},
+		}
+		if len(res.newDangling) != len(want) || res.newDangling[0] != want[0] || res.newDangling[1] != want[1] {
+			t.Fatalf("expected %v in newDangling, got %v", want, res.newDangling)
+		}
+	})
+
+	t.Run("OwnFilesTableAndBulletedFileLayoutRejectUnrelatedUniqueBasename", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFixture(t, dir, "other/dispatch.rs", "pub fn unrelated() {}\n")
+		writeFixture(t, dir, "other/engine.rs", "pub fn unrelated_engine() {}\n")
+		writeFixture(t, dir, "tx/README.md", "# tx\n\n## Files\n\n| File | Purpose |\n|------|---------|\n| `dispatch.rs` | split into dispatch/ |\n")
+		writeFixture(t, dir, "filter/README.md", "# filter\n\n## File layout\n\n- `engine.rs` — split into engine/\n")
+
+		allFiles, err := walkSourceTreeFiles(dir)
+		if err != nil {
+			t.Fatalf("walk: %v", err)
+		}
+		res, err := auditSourcePathCitations(dir, targetSourceDocs(allFiles), allFiles, map[sourceCitationKey]bool{})
+		if err != nil {
+			t.Fatalf("audit: %v", err)
+		}
+		want := []sourceCitationKey{
+			{Doc: "filter/README.md", Token: "engine.rs"},
+			{Doc: "tx/README.md", Token: "dispatch.rs"},
+		}
+		if len(res.newDangling) != len(want) || res.newDangling[0] != want[0] || res.newDangling[1] != want[1] {
+			t.Fatalf("expected %v in newDangling, got %v", want, res.newDangling)
 		}
 	})
 
 	t.Run("BaselineRatchetDetectsResolvedAndUncited", func(t *testing.T) {
 		dir := t.TempDir()
-		writeFixture := func(rel, body string) {
-			t.Helper()
-			full := filepath.Join(dir, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				t.Fatalf("mkdir %s: %v", rel, err)
-			}
-			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
-				t.Fatalf("write %s: %v", rel, err)
-			}
-		}
-		writeFixture("pkg/foo/bar.go", "package foo\n")
-		writeFixture("pkg/foo/README.md", "# foo\n\nUses `bar.go`.\n")
+		writeFixture(t, dir, "pkg/foo/bar.go", "package foo\n")
+		writeFixture(t, dir, "pkg/foo/README.md", "# foo\n\nUses `bar.go`.\n")
 
 		allFiles, err := walkSourceTreeFiles(dir)
 		if err != nil {
@@ -704,6 +948,23 @@ func TestSourcePathCitationsSelfTest(t *testing.T) {
 		}
 		if len(res.uncitedBaseline) != 1 || res.uncitedBaseline[0].Token != "removed.go" {
 			t.Fatalf("expected removed.go in uncitedBaseline, got %v", res.uncitedBaseline)
+		}
+	})
+
+	t.Run("BaselineParserRejectsDuplicatesUnsortedAndMalformed", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			body string
+		}{
+			{"duplicate", "a.md\tfoo.go\na.md\tfoo.go\n"},
+			{"unsorted", "b.md\tfoo.go\na.md\tbar.go\n"},
+			{"extra_tab", "a.md\tfoo.go\textra\n"},
+			{"no_tab", "a.md foo.go\n"},
+		}
+		for _, tc := range badCases {
+			if _, err := parseSourceBaseline(tc.body, tc.name); err == nil {
+				t.Errorf("parseSourceBaseline(%s) succeeded, want error", tc.name)
+			}
 		}
 	})
 }

@@ -44,8 +44,9 @@ Mirrors the BPF firewall-filter pipeline in userspace.
     fail-wide security bug. The Go gate is the primary defense; this is
     the helper-boundary backstop against version/snapshot drift.
 - `engine/` — per-term evaluation, first-match-wins (the #1546 split of
-  the monolithic `engine.rs` into `mod.rs` / `eval.rs` / `matching.rs` /
-  `policer.rs` / `tx_selection.rs` / `cache_sensitive*.rs`). Since #16128
+  the former monolithic engine file into `engine/mod.rs` / `engine/eval.rs` /
+  `engine/matching.rs` / `engine/policer.rs` / `engine/tx_selection.rs` /
+  `engine/cache_sensitive.rs` + `engine/cache_sensitive/`). Since #16128
   each evaluator flavour is ONE family-generic term-walk
   (`term_matches_family` / `evaluate_*_family` behind thin v4/v6 wrappers,
   monomorphised; `term_matches_family` and `crate::prefix::nets_match` are

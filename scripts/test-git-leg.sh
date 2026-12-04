@@ -31,6 +31,8 @@ GIT_LEG_TESTS=(
 	"./pkg/refactoraudit/ TestTouchedFileCrossedModularityThreshold"
 	"./pkg/config/ TestNoTrackedFileCarriesARealClusterKey18744"
 	"./pkg/dataplane/ TestFreshnessGateRejectsHandRegeneratedManifest13963"
+	"./pkg/docsref/ TestNoNewDanglingSourcePathCitations"
+	"./pkg/docsref/ TestSourcePathBaselineNoResolvedOrUncited"
 )
 
 if [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]]; then

@@ -21,7 +21,7 @@ That made review, navigation, and refactoring unnecessarily expensive.
 
 Split the monolith into focused modules with clear responsibility boundaries, no public API churn, and test-equivalent behavior.
 
-## Historical Pre-Split Layout (2026-03-28)
+## Historical Layout After 2026-03-28 Split (Pre-#1084)
 
 ```text
 userspace-dp/src/
