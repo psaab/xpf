@@ -122,14 +122,79 @@ if ! command -v jq >/dev/null 2>&1; then
     echo "fairness-cos-class-sweep: jq is required to build the aggregate summary" >&2
     exit 2
 fi
-if ! metrics_probe=$(curl -fsS --max-time 1 "$METRICS_URL" 2>/dev/null); then
-    echo "fairness-cos-class-sweep: metrics endpoint unavailable: $METRICS_URL" >&2
-    cos_gate_void metrics-unavailable
+# #19113: On a 0-packet idle cluster (including right after apply-cos-config.sh,
+# which calls reset_binding_cos_runtime), userspace-dp lazily materializes
+# status.CoSInterfaces on the first TX packet enqueue AND populates
+# status.CoSActiveFlowCounts only for flows touched within ACTIVE_WINDOW_EPOCHS
+# (~650 ms). Pre-traffic preflight therefore verifies HTTP reachability plus
+# the two unconditionally-emitted userspace-dp CoS/fairness collector series
+# (emitted whenever fetchUserspaceStatus succeeds, even with 0 packets and
+# empty CoSInterfaces/CoSActiveFlowCounts). Once sweep traffic runs, post-
+# traffic checks enforce BOTH per-ifindex CoS telemetry AND active-flow rows
+# for (COS_IFINDEX, queue).
+cos_collector_ready() {
+    awk '
+        /^xpf_userspace_cos_no_owner_binding_drops_total[[:space:]]+[-+0-9.eE]+([[:space:]]+[0-9]+)?$/ {
+            have_drops = 1
+        }
+        /^xpf_fairness_cos_active_flow_counts_truncated[[:space:]]+[-+0-9.eE]+([[:space:]]+[0-9]+)?$/ {
+            have_trunc = 1
+        }
+        END { exit (have_drops && have_trunc) ? 0 : 1 }
+    '
+}
+
+cos_metrics_present_for_ifindex() {
+    local ifindex=$1
+    awk -v want="ifindex=\"${ifindex}\"" '
+        /^xpf_userspace_cos_[a-z0-9_]+\{[^}]+\}[[:space:]]+[-+0-9.eE]+([[:space:]]+[0-9]+)?$/ {
+            labels = substr($0, index($0, "{") + 1)
+            sub(/\}.*/, "", labels)
+            n = split(labels, parts, ",")
+            for (i = 1; i <= n; i++) {
+                if (parts[i] == want) {
+                    found = 1
+                    exit 0
+                }
+            }
+        }
+        END { exit found ? 0 : 1 }
+    '
+}
+
+active_flow_rows_present_for_class() {
+    local raw_file=$1
+    local ifindex=$2
+    local queue_id=$3
+    [[ -s "$raw_file" ]] || return 1
+    awk -v want_if="ifindex=\"${ifindex}\"" -v want_q="queue_id=\"${queue_id}\"" '
+        /^xpf_userspace_cos_active_flow_count\{[^}]+\}[[:space:]]+[-+0-9.eE]+([[:space:]]+[0-9]+)?$/ {
+            labels = substr($0, index($0, "{") + 1)
+            sub(/\}.*/, "", labels)
+            n = split(labels, parts, ",")
+            has_if = 0
+            has_q = 0
+            for (i = 1; i <= n; i++) {
+                if (parts[i] == want_if) has_if = 1
+                if (parts[i] == want_q) has_q = 1
+            }
+            if (has_if && has_q) {
+                found = 1
+                exit 0
+            }
+        }
+        END { exit found ? 0 : 1 }
+    ' "$raw_file"
+}
+
+if ! metrics_probe=$(curl -fsS --max-time 1 "$METRICS_URL" 2>/dev/null) || [[ -z "$metrics_probe" ]]; then
+    echo "fairness-cos-class-sweep: metrics endpoint unreachable: $METRICS_URL" >&2
+    cos_gate_void metrics-endpoint-unreachable
     exit 2
 fi
-if ! grep -q '^xpf_userspace_cos_active_flow_count{' <<<"$metrics_probe"; then
-    echo "fairness-cos-class-sweep: no active-flow metric rows from $METRICS_URL" >&2
-    cos_gate_void metrics-unavailable
+if ! cos_collector_ready <<<"$metrics_probe"; then
+    echo "fairness-cos-class-sweep: userspace CoS/fairness collector metrics absent from $METRICS_URL" >&2
+    cos_gate_void cos-metrics-absent
     exit 2
 fi
 
@@ -647,6 +712,8 @@ fi
 
 overall_status=0
 dataplane_status=0
+missing_cos_ifindex_metrics=0
+missing_active_flow_rows=0
 SWEEP_START_ISO=$(date -Is)
 selected_classes=()
 for spec in "${classes[@]}"; do
@@ -688,6 +755,37 @@ for spec in "${selected_classes[@]}"; do
         > "$out/wrapper.stdout" 2> "$out/wrapper.stderr"
     status=$?
     stop_equal_flow_class_capture "$EQUAL_FLOW_CAPTURE_PID"
+    cos_ifindex_status=0
+    active_flow_status=0
+    # Evaluate post-traffic CoS ifindex and active-flow checks ONLY when sweep
+    # traffic actually ran (wrapper returned 0/1) or when fairness-harness.sh
+    # itself exited 2 reporting missing CoS active-flow rows alongside a
+    # populated metrics capture — never mask pre-traffic launch/target errors.
+    # fairness_multi_sample.py redirects per-sample harness stderr into
+    # "$out/samples/sample-*/stderr.log" and writes only a summary pointer to
+    # "$out/wrapper.stderr", so scan both.
+    check_live_cos_metrics=0
+    if (( status == 0 || status == 1 )); then
+        check_live_cos_metrics=1
+    elif [[ -s "$equal_flow_dir/metrics-raw.prom" ]] &&
+        grep -q '^# xpf_fairness_scrape_end timestamp=' "$equal_flow_dir/metrics-raw.prom" 2>/dev/null; then
+        for stderr_log in "$out/wrapper.stderr" "$out"/samples/sample-*/stderr.log; do
+            if [[ -f "$stderr_log" ]] && grep -q 'no CoS active-flow metric rows' "$stderr_log" 2>/dev/null; then
+                check_live_cos_metrics=1
+                break
+            fi
+        done
+    fi
+    if (( check_live_cos_metrics == 1 )); then
+        if ! [[ -s "$equal_flow_dir/metrics-raw.prom" ]] ||
+            ! cos_metrics_present_for_ifindex "$COS_IFINDEX" < "$equal_flow_dir/metrics-raw.prom"; then
+            cos_ifindex_status=2
+            missing_cos_ifindex_metrics=1
+        elif ! active_flow_rows_present_for_class "$equal_flow_dir/metrics-raw.prom" "$COS_IFINDEX" "$queue"; then
+            active_flow_status=2
+            missing_active_flow_rows=1
+        fi
+    fi
     analyze_equal_flow_class_capture "$equal_flow_dir" "$queue" "$out/samples/summary.json"
     equal_flow_status=$?
     if (( equal_flow_status == 0 )); then
@@ -698,6 +796,24 @@ for spec in "${selected_classes[@]}"; do
     capture_dataplane_snapshot after "$out"
     write_dataplane_delta "$out/dataplane/status-before.json" "$out/dataplane/status-after.json" "$out/dataplane"
     append_dataplane_class_summary "$label" "$out/dataplane/counter-delta.json"
+    if (( cos_ifindex_status != 0 )); then
+        overall_status=$INFRA_EXIT_STATUS
+        append_error_row "$label" "$port" "$queue" "$rate" "$INFRA_EXIT_STATUS"
+        echo "fairness-cos-class-sweep: CoS metric family absent under traffic for $label (ifindex=$COS_IFINDEX) from $METRICS_URL" >&2
+        if (( status == INFRA_EXIT_STATUS || (status != 0 && status != 1) )); then
+            sed -n '1,80p' "$out/wrapper.stderr" >&2
+        fi
+        continue
+    fi
+    if (( active_flow_status != 0 )); then
+        overall_status=$INFRA_EXIT_STATUS
+        append_error_row "$label" "$port" "$queue" "$rate" "$INFRA_EXIT_STATUS"
+        echo "fairness-cos-class-sweep: no active-flow metric rows observed under traffic for $label (ifindex=$COS_IFINDEX queue_id=$queue) from $METRICS_URL" >&2
+        if (( status == INFRA_EXIT_STATUS || (status != 0 && status != 1) )); then
+            sed -n '1,80p' "$out/wrapper.stderr" >&2
+        fi
+        continue
+    fi
     if (( equal_flow_status != 0 )); then
         overall_status=$INFRA_EXIT_STATUS
         append_error_row "$label" "$port" "$queue" "$rate" "$INFRA_EXIT_STATUS"
@@ -885,7 +1001,14 @@ fi
 echo "fairness-cos-class-sweep: wrote $SUMMARY_TSV"
 echo "fairness-cos-class-sweep: wrote $SUMMARY_MD"
 gate_status=0
-gate_output=$(python3 - "$SUMMARY_TSV" "$overall_status" "${#selected_classes[@]}" <<'PY'
+if (( missing_cos_ifindex_metrics != 0 )); then
+    gate_output="COS_GATE fairness-cos-class-sweep VOID reason=cos-metrics-absent"
+    gate_status=2
+elif (( missing_active_flow_rows != 0 )); then
+    gate_output="COS_GATE fairness-cos-class-sweep VOID reason=no-active-flow-rows-under-traffic"
+    gate_status=2
+else
+    gate_output=$(python3 - "$SUMMARY_TSV" "$overall_status" "${#selected_classes[@]}" <<'PY'
 import csv
 import math
 import sys
@@ -932,7 +1055,8 @@ print(f"COS_GATE fairness-cos-class-sweep {verdict} reason=-- max_gap={max(gaps)
 raise SystemExit(status)
 PY
 )
-gate_status=$?
+    gate_status=$?
+fi
 if grep -q '^COS_GATE fairness-cos-class-sweep ' <<<"$gate_output"; then
     COS_GATE_EMITTED=1
 else

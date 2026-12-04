@@ -132,6 +132,8 @@ _FAKE_CURL = textwrap.dedent(
     #!/usr/bin/env bash
     set -euo pipefail
     cat <<'PROM'
+    xpf_userspace_cos_no_owner_binding_drops_total 0
+    xpf_fairness_cos_active_flow_counts_truncated 0
     xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="2"} 1
     xpf_fairness_equal_flow_estimate_valid{ifindex="14",queue_id="2"} 1
     xpf_fairness_equal_flow_sampled_active_workers{ifindex="14",queue_id="2"} 2

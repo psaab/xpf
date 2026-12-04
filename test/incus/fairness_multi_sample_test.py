@@ -623,6 +623,8 @@ class FairnessMultiSampleTest(unittest.TestCase):
                     #!/usr/bin/env bash
                     set -euo pipefail
                     cat <<'PROM'
+                    xpf_userspace_cos_no_owner_binding_drops_total 0
+                    xpf_fairness_cos_active_flow_counts_truncated 0
                     xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="2"} 1
                     xpf_fairness_equal_flow_estimate_valid{ifindex="14",queue_id="2"} 1
                     xpf_fairness_equal_flow_sampled_active_workers{ifindex="14",queue_id="2"} 2
@@ -762,6 +764,8 @@ class FairnessMultiSampleTest(unittest.TestCase):
                     #!/usr/bin/env bash
                     set -euo pipefail
                     cat <<'PROM'
+                    xpf_userspace_cos_no_owner_binding_drops_total 0
+                    xpf_fairness_cos_active_flow_counts_truncated 0
                     xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="2"} 1
                     xpf_fairness_equal_flow_estimate_valid{ifindex="14",queue_id="2"} 1
                     xpf_fairness_equal_flow_sampled_active_workers{ifindex="14",queue_id="2"} 1.5
@@ -819,6 +823,352 @@ class FairnessMultiSampleTest(unittest.TestCase):
             self.assertEqual(row[0], "q2-iperf-1g")
             self.assertEqual(row[4], "2")
             self.assertEqual(row[5], "ERROR")
+
+    def _run_class_sweep_fixture(
+        self,
+        tmp_path: Path,
+        fake_curl_body: str,
+        *,
+        wrapper_sentinel: Path | None = None,
+        wrapper_body: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        fake_wrapper = tmp_path / "fake-wrapper.sh"
+        fake_harness = tmp_path / "fake-harness.sh"
+        fake_eval = tmp_path / "fake-eval"
+        fake_curl = tmp_path / "curl"
+        out_root = tmp_path / "sweep"
+        if wrapper_body is None:
+            sentinel_line = f'touch "{wrapper_sentinel}"\n' if wrapper_sentinel is not None else ""
+            wrapper_body = textwrap.dedent(
+                f"""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                {sentinel_line}out_dir=
+                while [[ $# -gt 0 ]]; do
+                    case "$1" in
+                        --out-dir) out_dir=$2; shift 2 ;;
+                        --) shift; break ;;
+                        *) shift ;;
+                    esac
+                done
+                capture_file="$(dirname "$out_dir")/equal-flow/metrics-raw.prom"
+                for _ in {{1..100}}; do
+                    if grep -q '^# xpf_fairness_scrape_end timestamp=' "$capture_file" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.02
+                done
+                ts=$(($(date +%s) - 5))
+                sample_dir="$out_dir/sample-1"
+                mkdir -p "$sample_dir/artifacts"
+                cat > "$sample_dir/artifacts/iperf-single.json" <<JSON
+                {{"start":{{"timestamp":{{"timesecs":$ts}},"test_start":{{"duration":120}}}}}}
+                JSON
+                cat > "$out_dir/summary.json" <<JSON
+                {{
+                  "verdict": "PASS",
+                  "observed_cov": {{"mean": 0.1, "max": 0.2, "sample_stdev": 0.01}},
+                  "cstruct": {{"mean": 0.3}},
+                  "gap": {{"mean": -0.2, "max": -0.1}},
+                  "samples": [
+                    {{"sample": 1, "sample_dir": "$sample_dir", "verdict": "PASS", "aggregate_mbps": 500.0, "starved_flow_count": 0}}
+                  ]
+                }}
+                JSON
+                exit 0
+                """
+            )
+        fake_wrapper.write_text(wrapper_body, encoding="utf-8")
+        fake_harness.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        fake_eval.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        fake_curl.write_text(fake_curl_body, encoding="utf-8")
+        for path in (fake_wrapper, fake_harness, fake_eval, fake_curl):
+            path.chmod(0o755)
+        env = {
+            **os.environ,
+            "SKIP_TARGET_PRECHECK": "1",
+            "IPERF_LAUNCH_ARG_2": "loss:cluster-userspace-host",
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "ARTIFACT_ROOT": str(out_root),
+            "CAPTURE_DATAPLANE": "0",
+            "CLASS_FILTER": "q2",
+            "COS_IFINDEX": "14",
+            "WRAPPER": str(fake_wrapper),
+            "HARNESS": str(fake_harness),
+            "FAIRNESS_EVAL": str(fake_eval),
+            "WARMUP": "0",
+            "EQUAL_FLOW_ESTIMATOR_WINDOW_SECS": "0",
+            "FINAL_BURST": "0",
+        }
+        # #19004 parity: never inherit caller cluster-env pins into hermetic sweep fixtures.
+        env.pop("BPFRX_CLUSTER_ENV", None)
+        env.pop("_XPF_CLUSTER_ENV_FILE", None)
+        result = subprocess.run(
+            [str(CLASS_SWEEP_PATH)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=10,
+        )
+        return result, out_root
+
+    def test_class_sweep_idle_preflight_passes_without_active_flow_rows_19113(self) -> None:
+        # #19113: on a real 0-packet idle cluster (including right after
+        # apply-cos-config.sh), status.CoSInterfaces is [] and
+        # status.CoSActiveFlowCounts is [], so preflight sees ZERO per-ifindex
+        # rows — only the two unconditionally-emitted userspace-dp CoS/fairness
+        # collector series. Per-ifindex CoS and active_flow_count rows appear
+        # only once sweep traffic starts.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            call_count = tmp_path / "curl-calls"
+            fake_curl_body = textwrap.dedent(
+                f"""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                n=0
+                [[ -f "{call_count}" ]] && n=$(<"{call_count}")
+                n=$((n + 1))
+                printf '%s' "$n" >"{call_count}"
+                cat <<'PROM'
+                # HELP xpf_userspace_cos_no_owner_binding_drops_total Cross-worker CoS drops
+                xpf_userspace_cos_no_owner_binding_drops_total 0
+                # HELP xpf_fairness_cos_active_flow_counts_truncated Truncation gauge
+                xpf_fairness_cos_active_flow_counts_truncated 0
+                PROM
+                if (( n > 1 )); then
+                    cat <<'PROM'
+                xpf_userspace_cos_waterfill_epochs_total{{ifindex="14"}} 1
+                xpf_userspace_cos_flow_fair_flows_active{{ifindex="14",queue_id="2"}} 12
+                xpf_userspace_cos_active_flow_count{{ifindex="14",queue_id="2",worker_id="0"}} 12
+                xpf_fairness_equal_flow_estimate_valid{{ifindex="14",queue_id="2"}} 1
+                xpf_fairness_equal_flow_sampled_active_workers{{ifindex="14",queue_id="2"}} 1
+                xpf_fairness_equal_flow_unsampled_active_workers{{ifindex="14",queue_id="2"}} 0
+                xpf_fairness_equal_flow_target_per_flow_bps{{ifindex="14",queue_id="2"}} 1000
+                xpf_fairness_equal_flow_observed_bps{{ifindex="14",queue_id="2"}} 1000
+                xpf_fairness_equal_flow_capped_bps{{ifindex="14",queue_id="2"}} 1000
+                xpf_fairness_equal_flow_suppressed_bps{{ifindex="14",queue_id="2"}} 0
+                xpf_fairness_equal_flow_throughput_loss_ratio{{ifindex="14",queue_id="2"}} 0
+                xpf_fairness_equal_flow_worker_observed_bps{{ifindex="14",queue_id="2",worker_id="0"}} 1000
+                xpf_fairness_equal_flow_worker_observed_per_flow_bps{{ifindex="14",queue_id="2",worker_id="0"}} 1000
+                xpf_fairness_equal_flow_worker_cap_bps{{ifindex="14",queue_id="2",worker_id="0"}} 1000
+                xpf_fairness_equal_flow_worker_suppressed_bps{{ifindex="14",queue_id="2",worker_id="0"}} 0
+                PROM
+                fi
+                """
+            )
+            result, _ = self._run_class_sweep_fixture(tmp_path, fake_curl_body)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("COS_GATE fairness-cos-class-sweep PASS reason=--", result.stdout)
+            self.assertGreaterEqual(int(call_count.read_text(encoding="utf-8")), 2)
+
+    def test_class_sweep_preflight_voids_on_unreachable_metrics_endpoint_19113(self) -> None:
+        for label, body in (
+            ("curl-error", "#!/usr/bin/env bash\nexit 7\n"),
+            ("empty-body", "#!/usr/bin/env bash\nexit 0\n"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                sentinel = tmp_path / "wrapper-ran"
+                result, _ = self._run_class_sweep_fixture(
+                    tmp_path, body, wrapper_sentinel=sentinel
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(
+                    "COS_GATE fairness-cos-class-sweep VOID reason=metrics-endpoint-unreachable",
+                    result.stdout,
+                )
+                self.assertFalse(sentinel.exists(), "wrapper ran despite unreachable metrics endpoint")
+
+    def test_class_sweep_preflight_voids_when_cos_collector_metrics_absent_19113(self) -> None:
+        # Both unconditional userspace-dp CoS/fairness collector series are
+        # required; missing either (e.g. helper down or non-userspace build)
+        # must VOID preflight with reason=cos-metrics-absent before traffic.
+        for label, prom_body in (
+            ("helper-down-only-go", "go_goroutines 42\n"),
+            ("missing-trunc-gauge", "xpf_userspace_cos_no_owner_binding_drops_total 0\n"),
+            ("missing-drops-counter", "xpf_fairness_cos_active_flow_counts_truncated 0\n"),
+            (
+                "help-comments-only",
+                "# HELP xpf_userspace_cos_no_owner_binding_drops_total x\n"
+                "# HELP xpf_fairness_cos_active_flow_counts_truncated x\n",
+            ),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                sentinel = tmp_path / "wrapper-ran"
+                fake_curl_body = (
+                    "#!/usr/bin/env bash\nset -euo pipefail\ncat <<'PROM'\n"
+                    f"{prom_body}PROM\n"
+                )
+                result, _ = self._run_class_sweep_fixture(
+                    tmp_path, fake_curl_body, wrapper_sentinel=sentinel
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(
+                    "COS_GATE fairness-cos-class-sweep VOID reason=cos-metrics-absent",
+                    result.stdout,
+                )
+                self.assertFalse(sentinel.exists(), "wrapper ran despite absent CoS collector metrics")
+
+    def test_class_sweep_voids_when_cos_ifindex_absent_under_traffic_19113(self) -> None:
+        # Preflight passes on unconditional idle metrics, traffic runs, yet live
+        # scrapes carry per-ifindex CoS metrics ONLY for wrong ifindex="140"
+        # (decoy for ifindex="14"). Post-traffic check must VOID cos-metrics-absent.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_curl_body = textwrap.dedent(
+                """\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                cat <<'PROM'
+                xpf_userspace_cos_no_owner_binding_drops_total 0
+                xpf_fairness_cos_active_flow_counts_truncated 0
+                xpf_userspace_cos_waterfill_epochs_total{ifindex="140"} 1
+                xpf_userspace_cos_active_flow_count{ifindex="140",queue_id="2",worker_id="0"} 12
+                xpf_fairness_equal_flow_estimate_valid{ifindex="14",queue_id="2"} 1
+                xpf_fairness_equal_flow_sampled_active_workers{ifindex="14",queue_id="2"} 1
+                xpf_fairness_equal_flow_unsampled_active_workers{ifindex="14",queue_id="2"} 0
+                xpf_fairness_equal_flow_target_per_flow_bps{ifindex="14",queue_id="2"} 1000
+                xpf_fairness_equal_flow_observed_bps{ifindex="14",queue_id="2"} 1000
+                xpf_fairness_equal_flow_capped_bps{ifindex="14",queue_id="2"} 1000
+                xpf_fairness_equal_flow_suppressed_bps{ifindex="14",queue_id="2"} 0
+                xpf_fairness_equal_flow_throughput_loss_ratio{ifindex="14",queue_id="2"} 0
+                xpf_fairness_equal_flow_worker_observed_bps{ifindex="14",queue_id="2",worker_id="0"} 1000
+                xpf_fairness_equal_flow_worker_observed_per_flow_bps{ifindex="14",queue_id="2",worker_id="0"} 1000
+                xpf_fairness_equal_flow_worker_cap_bps{ifindex="14",queue_id="2",worker_id="0"} 1000
+                xpf_fairness_equal_flow_worker_suppressed_bps{ifindex="14",queue_id="2",worker_id="0"} 0
+                PROM
+                """
+            )
+            result, _ = self._run_class_sweep_fixture(tmp_path, fake_curl_body)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("CoS metric family absent under traffic", result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-class-sweep VOID reason=cos-metrics-absent",
+                result.stdout,
+            )
+
+    def test_class_sweep_voids_when_active_flow_rows_missing_under_traffic_19113(self) -> None:
+        # Preflight passes, traffic runs, per-ifindex CoS telemetry is present
+        # for ifindex=14, yet live scrapes have NO valid xpf_userspace_cos_active_flow_count
+        # for exact (ifindex=14, queue_id=2) — decoys for ifindex=140, queue_id=20,
+        # queue_id=6, and malformed/value-less sample lines must all be rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_curl_body = textwrap.dedent(
+                """\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                cat <<'PROM'
+                xpf_userspace_cos_no_owner_binding_drops_total 0
+                xpf_fairness_cos_active_flow_counts_truncated 0
+                xpf_userspace_cos_waterfill_epochs_total{ifindex="14"} 1
+                xpf_userspace_cos_flow_fair_flows_active{ifindex="14",queue_id="2"} 0
+                xpf_userspace_cos_active_flow_count{ifindex="140",queue_id="2",worker_id="0"} 4
+                xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="20",worker_id="0"} 4
+                xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="6",worker_id="0"} 4
+                xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="2"} notanumber
+                xpf_userspace_cos_active_flow_count{ifindex="14",queue_id="2"
+                xpf_fairness_equal_flow_estimate_valid{ifindex="14",queue_id="2"} 1
+                xpf_fairness_equal_flow_sampled_active_workers{ifindex="14",queue_id="2"} 1
+                xpf_fairness_equal_flow_unsampled_active_workers{ifindex="14",queue_id="2"} 0
+                xpf_fairness_equal_flow_target_per_flow_bps{ifindex="14",queue_id="2"} 1000
+                xpf_fairness_equal_flow_observed_bps{ifindex="14",queue_id="2"} 1000
+                xpf_fairness_equal_flow_capped_bps{ifindex="14",queue_id="2"} 1000
+                xpf_fairness_equal_flow_suppressed_bps{ifindex="14",queue_id="2"} 0
+                xpf_fairness_equal_flow_throughput_loss_ratio{ifindex="14",queue_id="2"} 0
+                xpf_fairness_equal_flow_worker_observed_bps{ifindex="14",queue_id="2",worker_id="0"} 1000
+                xpf_fairness_equal_flow_worker_observed_per_flow_bps{ifindex="14",queue_id="2",worker_id="0"} 1000
+                xpf_fairness_equal_flow_worker_cap_bps{ifindex="14",queue_id="2",worker_id="0"} 1000
+                xpf_fairness_equal_flow_worker_suppressed_bps{ifindex="14",queue_id="2",worker_id="0"} 0
+                PROM
+                """
+            )
+            result, out_root = self._run_class_sweep_fixture(tmp_path, fake_curl_body)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("no active-flow metric rows observed under traffic", result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-class-sweep VOID reason=no-active-flow-rows-under-traffic",
+                result.stdout,
+            )
+            summary_lines = (out_root / "summary.tsv").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(summary_lines), 2)
+            row = summary_lines[1].split("\t")
+            self.assertEqual(row[0], "q2-iperf-1g")
+            self.assertEqual(row[4], "2")
+            self.assertEqual(row[5], "ERROR")
+
+    def test_class_sweep_wrapper_failure_attribution_19113(self) -> None:
+        # 1. Pre-traffic wrapper infra error (e.g. dead iperf3 target) must NOT
+        #    be masked as reason=no-active-flow-rows-under-traffic.
+        # 2. Live fairness-harness exit-2 reporting missing CoS active-flow rows
+        #    alongside a populated scrape MUST surface no-active-flow-rows-under-traffic.
+        idle_curl = textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            cat <<'PROM'
+            xpf_userspace_cos_no_owner_binding_drops_total 0
+            xpf_fairness_cos_active_flow_counts_truncated 0
+            xpf_userspace_cos_waterfill_epochs_total{ifindex="14"} 1
+            PROM
+            """
+        )
+        with self.subTest(case="pretraffic-target-error"), tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            failing_wrapper = textwrap.dedent(
+                """\
+                #!/usr/bin/env bash
+                echo "iperf3: unable to connect to server: Connection refused" >&2
+                exit 2
+                """
+            )
+            result, _ = self._run_class_sweep_fixture(
+                tmp_path, idle_curl, wrapper_body=failing_wrapper
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("iperf3: unable to connect", result.stderr)
+            self.assertNotIn("reason=no-active-flow-rows-under-traffic", result.stdout)
+            self.assertIn("COS_GATE fairness-cos-class-sweep VOID reason=", result.stdout)
+
+        with self.subTest(case="live-harness-missing-active-flow-rows"), tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harness_void_wrapper = textwrap.dedent(
+                """\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                out_dir=
+                while [[ $# -gt 0 ]]; do
+                    case "$1" in
+                        --out-dir) out_dir=$2; shift 2 ;;
+                        --) shift; break ;;
+                        *) shift ;;
+                    esac
+                done
+                capture_file="$(dirname "$out_dir")/equal-flow/metrics-raw.prom"
+                for _ in {1..100}; do
+                    if grep -q '^# xpf_fairness_scrape_end timestamp=' "$capture_file" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.02
+                done
+                mkdir -p "$out_dir/sample-1"
+                echo "fairness-harness: no CoS active-flow metric rows for ifindex 14 queue 2 from http://127.0.0.1:8080/metrics" \
+                    > "$out_dir/sample-1/stderr.log"
+                echo "fairness-multi-sample: sample 1 harness exited 2; see $out_dir/sample-1" >&2
+                exit 2
+                """
+            )
+            result, _ = self._run_class_sweep_fixture(
+                tmp_path, idle_curl, wrapper_body=harness_void_wrapper
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-class-sweep VOID reason=no-active-flow-rows-under-traffic",
+                result.stdout,
+            )
 
     def test_equal_flow_capture_reduces_complete_target_rows(self) -> None:
         raw = textwrap.dedent(
