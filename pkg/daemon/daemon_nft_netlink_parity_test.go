@@ -284,6 +284,90 @@ func runNftNetlinkParityInner(t *testing.T) {
 		parityCheck(t, xnft.HostInboundGapTableName, gapOracle, func() error { return inst.InstallGapFence(gapSpec) })
 	})
 
+	t.Run("vrf_slave_ingress_gaps_18767", func(t *testing.T) {
+		// #18767 F1/F2/O1: pin oracle-vs-netlink parity for:
+		// - F1: unzoned VRF-slave iifname NDISC twins (unicast, multicast,
+		//   non-unicast, and DHCP backstops),
+		// - F2: main-chain multicast & non-unicast VRF-member iifname twins
+		//   (retaining + ndp-except views),
+		// - O1: ambiguous-ingress drops excluding LifelineVRFScopes co-members
+		//   via `meta sdifname != ...` (both single-name and multi-name sets,
+		//   in steady state and cold-boot fence).
+		for _, tc := range []struct {
+			name           string
+			lifelineSlaves []string
+			unzonedVRF     []string
+		}{
+			{"single_lifeline_and_unzoned_vrf", []string{"fxp0"}, []string{"ge-unz0"}},
+			{"multi_lifeline_and_unzoned_vrf", []string{"em0", "fxp0"}, []string{"ge-unz0", "ge-unz1"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				vrfViews := []dpuserspace.ZoneHostInboundView{
+					{
+						Zone:               "z1",
+						SystemServices:     []string{"ssh"},
+						V4Addrs:            []string{"10.187.10.1"},
+						V6Addrs:            []string{"2001:db8:187:10::1"},
+						IngressDenyV4:      []string{"10.187.99.1"},
+						IngressDenyV6:      []string{"2001:db8:187:99::1"},
+						IngressDenyNetdevs: []string{"ge-amb0", "vrf-amb"},
+						LifelineVRFScopes: []config.HostInboundVRFIngressScope{
+							{Master: "vrf-amb", Slaves: tc.lifelineSlaves},
+							{Master: "vrf-other", Slaves: []string{"em9"}},
+						},
+					},
+					{
+						Zone:             "z2",
+						SystemServices:   []string{"https"},
+						ProtocolsExcept:  []string{"ndp"},
+						V4Addrs:          []string{"10.187.20.1"},
+						V6Addrs:          []string{"2001:db8:187:20::1"},
+						IngressVRFScopes: []config.HostInboundVRFIngressScope{{Master: "vrf-f2", Slaves: []string{"ge-f2-0", "ge-f2-1"}}},
+					},
+					{
+						Zone:             "z3",
+						SystemServices:   []string{"ssh"},
+						Protocols:        []string{"ospf"},
+						V4Addrs:          []string{"10.187.30.1"},
+						V6Addrs:          []string{"2001:db8:187:30::1"},
+						IngressVRFScopes: []config.HostInboundVRFIngressScope{{Master: "vrf-f2", Slaves: []string{"ge-f2-2"}}},
+					},
+				}
+				vrfBackstop := dhcpBackstopLists{v4: tc.unzonedVRF, v6: tc.unzonedVRF}
+				oracle := buildHostInboundFilterPayloadWithUnzonedIngress(
+					vrfViews, []string{"10.187.88.1"}, []string{"2001:db8:187:88::1"},
+					[]string{"ge-plain-unz"}, tc.unzonedVRF,
+					nil, nil, true, nil, nil, nil, vrfBackstop,
+				)
+				if !strings.Contains(oracle, "meta sdifname != ") {
+					t.Fatalf("O1 oracle omitted lifeline co-member exclusion:\n%s", oracle)
+				}
+				spec := toNftHostInboundSpecWithUnzonedIngress(
+					vrfViews, []string{"10.187.88.1"}, []string{"2001:db8:187:88::1"},
+					[]string{"ge-plain-unz"}, tc.unzonedVRF, nil, nil, nil, true, nil,
+				)
+				spec.UnleasedVRFSlavesV4 = tc.unzonedVRF
+				spec.UnleasedVRFSlavesV6 = tc.unzonedVRF
+				parityCheck(t, xnft.HostInboundTableName, oracle, func() error { return inst.InstallHostInbound(spec) })
+
+				fenceOracle := buildHostInboundFencePayloadWithIngress(
+					vrfViews, []string{"10.187.88.1"}, []string{"2001:db8:187:88::1"},
+					nil, nil, nil, nil, []string{"ge-plain-unz"}, tc.unzonedVRF, vrfBackstop,
+				)
+				fenceSpec := xnft.FenceSpec{
+					Views:                   toNftViews(vrfViews),
+					UnzonedV4:               []string{"10.187.88.1"},
+					UnzonedV6:               []string{"2001:db8:187:88::1"},
+					UnzonedIngressNetdevs:   []string{"ge-plain-unz"},
+					UnzonedIngressVRFSlaves: tc.unzonedVRF,
+					UnleasedVRFSlavesV4:     tc.unzonedVRF,
+					UnleasedVRFSlavesV6:     tc.unzonedVRF,
+				}
+				parityCheck(t, xnft.HostInboundTableName, fenceOracle, func() error { return inst.InstallColdBootFence(fenceSpec) })
+			})
+		}
+	})
+
 	t.Run("gap_shared_exception", func(t *testing.T) {
 		// #10751 M1: the lifeline-ingress exception ACCEPT for shared
 		// values plus the bare DROP covering them must render

@@ -2998,6 +2998,7 @@ func emitHostInboundICMPAccepts(rules *[]string, views []dpuserspace.ZoneHostInb
 // supplied ingress sets; ambiguous and unzoned ingress gets drops only.
 func emitHostInboundMulticastIngressGuards(rules *[]string, views []dpuserspace.ZoneHostInboundView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	for _, family := range []string{"ip", "ip6"} {
 		groups := config.HostInboundMulticastGroupsForFamily(family)
 		if len(groups) == 0 {
@@ -3006,6 +3007,9 @@ func emitHostInboundMulticastIngressGuards(rules *[]string, views []dpuserspace.
 		if len(unzonedIngressVRFSlaves) > 0 {
 			scope := "meta sdifname " + nftIifnameSet(unzonedIngressVRFSlaves) + " " + family + " daddr "
 			*rules = append(*rules, "    "+scope+nftAddrSet(groups)+" drop")
+			// #18767 F1: NDISC member-iifname twin (sdif unset).
+			iifScope := "iifname " + nftIifnameSet(unzonedIngressVRFSlaves) + " " + family + " daddr "
+			*rules = append(*rules, "    "+iifScope+nftAddrSet(groups)+" drop")
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			scope := "iifname " + nftIifnameSet(unzonedIngressNetdevs) + " " + family + " daddr "
@@ -3019,11 +3023,13 @@ func emitHostInboundMulticastIngressGuards(rules *[]string, views []dpuserspace.
 			for _, vrf := range v.IngressVRFScopes {
 				if vrf.Master != "" && len(vrf.Slaves) > 0 {
 					emitHostInboundMulticastScope(rules, v, hostInboundVRFIngressPrefix(vrf.Master, vrf.Slaves), family, groups)
+					// #18767 F2 / #16861: NDISC presents the VRF member as iifname with sdif unset.
+					emitHostInboundMulticastScope(rules, v, "iifname "+nftIifnameSet(vrf.Slaves)+" ", family, groups)
 				}
 			}
 		}
 		if len(ambiguous) > 0 {
-			scope := "iifname " + nftIifnameSet(ambiguous) + " " + family + " daddr "
+			scope := hostInboundAmbiguousIngressPrefix(ambiguous, ambiguousLifelineSlaves) + family + " daddr "
 			*rules = append(*rules, "    "+scope+nftAddrSet(groups)+" drop")
 		}
 	}
@@ -3060,6 +3066,7 @@ func emitHostInboundNonUnicastIngressGuards(rules *[]string, views []dpuserspace
 	// accept policy, without becoming a global ACCEPT that bypasses policy.
 	*rules = append(*rules, "    ip6 daddr ff02::/16 icmpv6 type { 130, 131, 132, 143 } return")
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	classes := []struct {
 		family string
 		addrs  []string
@@ -3072,6 +3079,8 @@ func emitHostInboundNonUnicastIngressGuards(rules *[]string, views []dpuserspace
 		addrs := class.addrs
 		if len(unzonedIngressVRFSlaves) > 0 {
 			*rules = append(*rules, "    meta sdifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
+			// #18767 F1: NDISC member-iifname twin (sdif unset).
+			*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressNetdevs)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
@@ -3084,11 +3093,13 @@ func emitHostInboundNonUnicastIngressGuards(rules *[]string, views []dpuserspace
 			for _, vrf := range v.IngressVRFScopes {
 				if vrf.Master != "" && len(vrf.Slaves) > 0 {
 					emitHostInboundNonUnicastScope(rules, v, hostInboundVRFIngressPrefix(vrf.Master, vrf.Slaves), family, addrs)
+					// #18767 F2 / #16861: NDISC presents the VRF member as iifname with sdif unset.
+					emitHostInboundNonUnicastScope(rules, v, "iifname "+nftIifnameSet(vrf.Slaves)+" ", family, addrs)
 				}
 			}
 		}
 		if len(ambiguous) > 0 {
-			*rules = append(*rules, "    iifname "+nftIifnameSet(ambiguous)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
+			*rules = append(*rules, "    "+hostInboundAmbiguousIngressPrefix(ambiguous, ambiguousLifelineSlaves)+family+" daddr "+nftAddrSet(addrs)+" drop")
 		}
 	}
 }
@@ -3117,6 +3128,7 @@ func emitHostInboundNonUnicastScope(rules *[]string, v dpuserspace.ZoneHostInbou
 // its exact local members.
 func emitHostInboundMulticastFenceDrops(rules *[]string, views []dpuserspace.ZoneHostInboundView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	for _, family := range []string{"ip", "ip6"} {
 		groups := config.HostInboundMulticastGroupsForFamily(family)
 		if len(groups) == 0 {
@@ -3124,9 +3136,10 @@ func emitHostInboundMulticastFenceDrops(rules *[]string, views []dpuserspace.Zon
 		}
 		if len(unzonedIngressVRFSlaves) > 0 {
 			*rules = append(*rules, "    meta sdifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" "+family+" daddr "+nftAddrSet(groups)+" drop")
+			*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" "+family+" daddr "+nftAddrSet(groups)+" drop")
 		}
 		if len(ambiguous) > 0 {
-			*rules = append(*rules, "    iifname "+nftIifnameSet(ambiguous)+" "+family+" daddr "+nftAddrSet(groups)+" drop")
+			*rules = append(*rules, "    "+hostInboundAmbiguousIngressPrefix(ambiguous, ambiguousLifelineSlaves)+family+" daddr "+nftAddrSet(groups)+" drop")
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressNetdevs)+" "+family+" daddr "+nftAddrSet(groups)+" drop")
@@ -3140,6 +3153,7 @@ func emitHostInboundMulticastFenceDrops(rules *[]string, views []dpuserspace.Zon
 				if vrf.Master != "" && len(vrf.Slaves) > 0 {
 					scope := hostInboundVRFIngressPrefix(vrf.Master, vrf.Slaves)
 					*rules = append(*rules, "    "+scope+family+" daddr "+nftAddrSet(groups)+" drop")
+					*rules = append(*rules, "    iifname "+nftIifnameSet(vrf.Slaves)+" "+family+" daddr "+nftAddrSet(groups)+" drop")
 				}
 			}
 		}
@@ -3151,6 +3165,7 @@ func emitHostInboundMulticastFenceDrops(rules *[]string, views []dpuserspace.Zon
 // ND admits and link-scope MLD fall-through, before the broad established accept.
 func emitHostInboundNonUnicastFenceDrops(rules *[]string, views []dpuserspace.ZoneHostInboundView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	for _, class := range []struct {
 		family string
 		addrs  []string
@@ -3161,6 +3176,7 @@ func emitHostInboundNonUnicastFenceDrops(rules *[]string, views []dpuserspace.Zo
 		family, addrs := class.family, class.addrs
 		if len(unzonedIngressVRFSlaves) > 0 {
 			*rules = append(*rules, "    meta sdifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
+			*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressVRFSlaves)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			*rules = append(*rules, "    iifname "+nftIifnameSet(unzonedIngressNetdevs)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
@@ -3190,7 +3206,7 @@ func emitHostInboundNonUnicastFenceDrops(rules *[]string, views []dpuserspace.Zo
 			}
 		}
 		if len(ambiguous) > 0 {
-			*rules = append(*rules, "    iifname "+nftIifnameSet(ambiguous)+" "+family+" daddr "+nftAddrSet(addrs)+" drop")
+			*rules = append(*rules, "    "+hostInboundAmbiguousIngressPrefix(ambiguous, ambiguousLifelineSlaves)+family+" daddr "+nftAddrSet(addrs)+" drop")
 		}
 	}
 }
@@ -3592,16 +3608,19 @@ func emitDHCPBackstopHostInboundDeny(rules *[]string, backstopV4, backstopV6 []s
 	}
 	if len(vrfBackstop.v4) > 0 {
 		*rules = append(*rules, "    meta sdifname "+nftIifnameSet(vrfBackstop.v4)+" meta nfproto ipv4 fib daddr type { local, anycast } drop")
+		*rules = append(*rules, "    iifname "+nftIifnameSet(vrfBackstop.v4)+" meta nfproto ipv4 fib daddr type { local, anycast } drop")
 	}
 	if len(backstopV6) > 0 {
 		*rules = append(*rules, "    iifname "+nftIifnameSet(backstopV6)+" meta nfproto ipv6 fib daddr type { local, anycast } drop")
 	}
 	if len(vrfBackstop.v6) > 0 {
 		*rules = append(*rules, "    meta sdifname "+nftIifnameSet(vrfBackstop.v6)+" meta nfproto ipv6 fib daddr type { local, anycast } drop")
+		*rules = append(*rules, "    iifname "+nftIifnameSet(vrfBackstop.v6)+" meta nfproto ipv6 fib daddr type { local, anycast } drop")
 		// VRF-strict link-local route lookup can be unreachable even when the
 		// destination is assigned to this slave; do not let that failed FIB
 		// classification open the DHCP backstop.
 		*rules = append(*rules, "    meta sdifname "+nftIifnameSet(vrfBackstop.v6)+" meta nfproto ipv6 ip6 daddr fe80::/10 drop")
+		*rules = append(*rules, "    iifname "+nftIifnameSet(vrfBackstop.v6)+" meta nfproto ipv6 ip6 daddr fe80::/10 drop")
 	}
 }
 
@@ -3623,20 +3642,27 @@ func emitDHCPBackstopGapHostInboundDeny(rules *[]string, backstopV4, backstopV6 
 	}
 	if len(vrfBackstop.v4) > 0 {
 		emitDrop("meta sdifname "+nftIifnameSet(vrfBackstop.v4)+" meta nfproto ipv4", "ip", retainedV4)
+		emitDrop("iifname "+nftIifnameSet(vrfBackstop.v4)+" meta nfproto ipv4", "ip", retainedV4)
 	}
 	if len(backstopV6) > 0 {
 		emitDrop("iifname "+nftIifnameSet(backstopV6)+" meta nfproto ipv6", "ip6", retainedV6)
 	}
 	if len(vrfBackstop.v6) > 0 {
 		emitDrop("meta sdifname "+nftIifnameSet(vrfBackstop.v6)+" meta nfproto ipv6", "ip6", retainedV6)
+		emitDrop("iifname "+nftIifnameSet(vrfBackstop.v6)+" meta nfproto ipv6", "ip6", retainedV6)
 		// The VRF-strict link-local lookup can be unreachable, so apply this
 		// narrow fallback independently of the FIB predicate but preserve
 		// destinations already covered by the retained main table.
-		scope := "meta sdifname " + nftIifnameSet(vrfBackstop.v6) + " meta nfproto ipv6 ip6 daddr fe80::/10"
-		if len(retainedV6) > 0 {
-			scope += " ip6 daddr != " + nftAddrSet(retainedV6)
+		for _, prefix := range []string{
+			"meta sdifname " + nftIifnameSet(vrfBackstop.v6),
+			"iifname " + nftIifnameSet(vrfBackstop.v6),
+		} {
+			scope := prefix + " meta nfproto ipv6 ip6 daddr fe80::/10"
+			if len(retainedV6) > 0 {
+				scope += " ip6 daddr != " + nftAddrSet(retainedV6)
+			}
+			*rules = append(*rules, "    "+scope+" drop")
 		}
-		*rules = append(*rules, "    "+scope+" drop")
 	}
 }
 

@@ -266,6 +266,13 @@ func emitTransitFencePinhole(p *nlPlan, spec ForwardFenceSpec) {
 			}
 		} else {
 			p.rule().iifname(spec.AllowedIfnames).emit(verdictAccept()...)
+			// #18767 C1: an l3mdev (VRF) slave presents the VRF master as
+			// iifname on the inet forward hook and is visible only via
+			// meta sdifname. Emit the inet-only sdifname twin alongside
+			// iifname; the bridge family refuses sdifname (ipsec_divert.go).
+			if p.table.Family == nftables.TableFamilyINet {
+				p.rule().sdifname(spec.AllowedIfnames).emit(verdictAccept()...)
+			}
 		}
 	}
 	witnessDeclared := false

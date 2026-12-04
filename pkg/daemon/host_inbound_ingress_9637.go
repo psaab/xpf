@@ -410,6 +410,47 @@ func emitHostInboundAmbiguousIngressAccepts(rules *[]string, views []dpuserspace
 	}
 }
 
+// hostInboundAmbiguousLifelineVRFSlaves returns the sorted, deduplicated
+// lifeline slave names belonging to any VRF master present in the ambiguous
+// ingress list. Ambiguous drops match by iifname (which holds the VRF master
+// for enslaved ingress), so excluding these slaves via `meta sdifname != ...`
+// preserves lifeline co-members of an ambiguous VRF (#18767 O1).
+func hostInboundAmbiguousLifelineVRFSlaves(views []dpuserspace.ZoneHostInboundView, ambiguous []string) []string {
+	if len(ambiguous) == 0 {
+		return nil
+	}
+	ambigSet := make(map[string]bool, len(ambiguous))
+	for _, name := range ambiguous {
+		ambigSet[name] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range views {
+		for _, scope := range v.LifelineVRFScopes {
+			if !ambigSet[scope.Master] {
+				continue
+			}
+			for _, slave := range scope.Slaves {
+				if slave == "" || seen[slave] {
+					continue
+				}
+				seen[slave] = true
+				out = append(out, slave)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hostInboundAmbiguousIngressPrefix(ambiguous, lifelineSlaves []string) string {
+	prefix := "iifname " + nftIifnameSet(ambiguous) + " "
+	if len(lifelineSlaves) > 0 {
+		prefix += "meta sdifname != " + nftIifnameSet(lifelineSlaves) + " "
+	}
+	return prefix
+}
+
 // emitHostInboundAmbiguousIngressDrop fails closed for unmatched traffic on an
 // ambiguous effective netdev. The junos-host counter is shared with unzoned
 // drops because neither case has a uniquely attributable source zone.
@@ -418,8 +459,9 @@ func emitHostInboundAmbiguousIngressDrop(rules *[]string, views []dpuserspace.Zo
 	if len(netdevs) == 0 || len(dests) == 0 {
 		return
 	}
+	lifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, netdevs)
 	cn := xnft.HostInboundDenyCounterName(dpuserspace.UnzonedHostInboundZoneLabel, family)
-	scope := "iifname " + nftIifnameSet(netdevs) + " " + family + " daddr " + nftAddrSet(dests)
+	scope := hostInboundAmbiguousIngressPrefix(netdevs, lifelineSlaves) + family + " daddr " + nftAddrSet(dests)
 	*rules = append(*rules, "    "+scope+" counter name \""+cn+"\" drop")
 }
 
@@ -436,7 +478,9 @@ func emitHostInboundUnzonedIngressDrop(rules *[]string, netdevs []string, family
 }
 
 // emitHostInboundUnzonedVRFIngressDrop uses the slave name visible through
-// meta sdifname before any zone rule scoped to the shared LOCAL_IN master.
+// meta sdifname before any zone rule scoped to the shared LOCAL_IN master,
+// plus an iifname twin for NDISC (which presents member iifname, sdif unset,
+// #18767 F1).
 func emitHostInboundUnzonedVRFIngressDrop(rules *[]string, slaves []string, family string, dests []string) {
 	if !hostInboundEmitsUnzonedIngressDrop(slaves, dests) {
 		return
@@ -444,4 +488,6 @@ func emitHostInboundUnzonedVRFIngressDrop(rules *[]string, slaves []string, fami
 	cn := xnft.HostInboundDenyCounterName(dpuserspace.UnzonedHostInboundZoneLabel, family)
 	scope := "meta sdifname " + nftIifnameSet(slaves) + " " + family + " daddr " + nftAddrSet(dests)
 	*rules = append(*rules, "    "+scope+" counter name \""+cn+"\" drop")
+	iifScope := "iifname " + nftIifnameSet(slaves) + " " + family + " daddr " + nftAddrSet(dests)
+	*rules = append(*rules, "    "+iifScope+" counter name \""+cn+"\" drop")
 }

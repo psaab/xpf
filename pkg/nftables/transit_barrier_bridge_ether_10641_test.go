@@ -152,8 +152,8 @@ func TestBridgeFenceDesiredShapeCarriesEther10641(t *testing.T) {
 		}
 	}
 	inet := desiredTransitFenceRuleShapes(spec, gnft.TableFamilyINet)
-	if len(inet) != 1 || inet[0].hasEther {
-		t.Fatalf("desired inet shapes = %+v, want one ether-less rule", inet)
+	if len(inet) != 2 || inet[0].hasEther || inet[0].sdif || inet[1].hasEther || !inet[1].sdif {
+		t.Fatalf("desired inet shapes = %+v, want two ether-less rules (iifname + sdifname)", inet)
 	}
 }
 
@@ -213,15 +213,17 @@ func TestInetFenceUnmarkedUnchanged10641(t *testing.T) {
 	if p.err != nil {
 		t.Fatalf("inet pinhole plan failed: %v", p.err)
 	}
-	// Control: the inet leg keeps the exact pre-fix shape — one rule, no
-	// link-layer match (inet forward carries IP only, and LL is not
+	// Control: the inet leg stays ether-less (iifname + #18767 sdifname twin,
+	// no link-layer match — inet forward carries IP only, and LL is not
 	// addressable in that family).
-	if len(p.rules) != 1 {
-		t.Fatalf("inet fence emitted %d rules, want 1 (unchanged)", len(p.rules))
+	if len(p.rules) != 2 {
+		t.Fatalf("inet fence emitted %d rules, want 2 (iifname + sdifname)", len(p.rules))
 	}
-	for i, e := range p.rules[0] {
-		if _, isPayload := e.(*expr.Payload); isPayload {
-			t.Fatalf("inet rule expr %d is a payload match — the inet leg must stay ether-less", i)
+	for rIdx, rule := range p.rules {
+		for i, e := range rule {
+			if _, isPayload := e.(*expr.Payload); isPayload {
+				t.Fatalf("inet rule %d expr %d is a payload match — the inet leg must stay ether-less", rIdx, i)
+			}
 		}
 	}
 }
@@ -292,7 +294,7 @@ func TestArmedBridgeFenceLoadsInKernel10641(t *testing.T) {
 
 	_, wantBE := bridgeEtherGolden10641()
 	assertFenceFamily10641(t, gnft.TableFamilyBridge, 4, wantBE, true)
-	assertFenceFamily10641(t, gnft.TableFamilyINet, 2, nil, false)
+	assertFenceFamily10641(t, gnft.TableFamilyINet, 3, nil, false)
 
 	// The production live-shape read must accept its own install: a faithful
 	// table takes the skip path.

@@ -1,5 +1,7 @@
 package nftables
 
+import "sort"
+
 // hostInboundIngressDestinations mirrors the daemon oracle's helper of the same
 // name: every judged firewall-local address per family (each view's, including
 // withheld lifeline-shared ingress-deny values, then the unzoned ones),
@@ -382,6 +384,45 @@ func emitHostInboundAmbiguousIngressAcceptsNetlink(p *nlPlan, views []HostInboun
 	}
 }
 
+// hostInboundAmbiguousLifelineVRFSlaves mirrors the daemon oracle helper:
+// returns sorted, deduplicated lifeline slave names belonging to any VRF
+// master present in the ambiguous ingress list (#18767 O1).
+func hostInboundAmbiguousLifelineVRFSlaves(views []HostInboundZoneView, ambiguous []string) []string {
+	if len(ambiguous) == 0 {
+		return nil
+	}
+	ambigSet := make(map[string]bool, len(ambiguous))
+	for _, name := range ambiguous {
+		ambigSet[name] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range views {
+		for _, scope := range v.LifelineVRFScopes {
+			if !ambigSet[scope.Master] {
+				continue
+			}
+			for _, slave := range scope.Slaves {
+				if slave == "" || seen[slave] {
+					continue
+				}
+				seen[slave] = true
+				out = append(out, slave)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (p *nlPlan) ambiguousIngressRule(ambiguous, lifelineSlaves []string) *ruleAsm {
+	r := p.rule().iifname(ambiguous)
+	if len(lifelineSlaves) > 0 {
+		r.sdifnameExcept(lifelineSlaves)
+	}
+	return r
+}
+
 // emitHostInboundAmbiguousIngressDropNetlink fails closed for unmatched
 // traffic on an ambiguous effective netdev. The junos-host counter is shared
 // with unzoned drops because neither case has a uniquely attributable zone.
@@ -390,8 +431,9 @@ func emitHostInboundAmbiguousIngressDropNetlink(p *nlPlan, views []HostInboundZo
 	if len(netdevs) == 0 || len(dests) == 0 {
 		return
 	}
+	lifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, netdevs)
 	cn := HostInboundDenyCounterName(unzonedHostInboundZoneLabel, familyToken(f))
-	p.rule().iifname(netdevs).daddr(f, dests, false).counterRef(cn).emit(verdictDrop()...)
+	p.ambiguousIngressRule(netdevs, lifelineSlaves).daddr(f, dests, false).counterRef(cn).emit(verdictDrop()...)
 }
 
 // emitHostInboundUnzonedIngressDropNetlink denies configured unzoned physical
@@ -405,11 +447,13 @@ func emitHostInboundUnzonedIngressDropNetlink(p *nlPlan, netdevs []string, f nlF
 }
 
 // emitHostInboundUnzonedVRFIngressDropNetlink matches an unzoned VRF slave
-// before any zone policy scoped to the shared LOCAL_IN master.
+// before any zone policy scoped to the shared LOCAL_IN master, plus an iifname
+// twin for NDISC (member iifname, sdif unset, #18767 F1).
 func emitHostInboundUnzonedVRFIngressDropNetlink(p *nlPlan, slaves []string, f nlFamily, dests []string) {
 	if !hostInboundEmitsUnzonedIngressDrop(slaves, dests) {
 		return
 	}
 	cn := HostInboundDenyCounterName(unzonedHostInboundZoneLabel, familyToken(f))
 	p.rule().sdifname(slaves).daddr(f, dests, false).counterRef(cn).emit(verdictDrop()...)
+	p.rule().iifname(slaves).daddr(f, dests, false).counterRef(cn).emit(verdictDrop()...)
 }

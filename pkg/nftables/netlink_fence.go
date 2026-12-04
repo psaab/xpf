@@ -126,12 +126,19 @@ func emitDHCPBackstopDropNetlink(p *nlPlan, f nlFamily, netdevs, vrfSlaves []str
 		r := p.rule().sdifname(vrfSlaves)
 		r.needNfproto(f)
 		r.fibLocalOrAnycast().emit(verdictDrop()...)
+		// #18767 F1: NDISC member-iifname twin (sdif unset).
+		rIIF := p.rule().iifname(vrfSlaves)
+		rIIF.needNfproto(f)
+		rIIF.fibLocalOrAnycast().emit(verdictDrop()...)
 		if f == famV6 {
 			// VRF-strict lookup can return unreachable for link-local
 			// destinations despite a local address on the slave.
 			linkLocal := p.rule().sdifname(vrfSlaves)
 			linkLocal.needNfproto(famV6)
 			linkLocal.daddr(famV6, []string{"fe80::/10"}, false).emit(verdictDrop()...)
+			linkLocalIIF := p.rule().iifname(vrfSlaves)
+			linkLocalIIF.needNfproto(famV6)
+			linkLocalIIF.daddr(famV6, []string{"fe80::/10"}, false).emit(verdictDrop()...)
 		}
 	}
 }
@@ -157,17 +164,26 @@ func emitDHCPBackstopGapDropNetlink(p *nlPlan, f nlFamily, netdevs, vrfSlaves, r
 		r := p.rule().sdifname(vrfSlaves)
 		r.needNfproto(f)
 		emit(r)
+		// #18767 F1: NDISC member-iifname twin (sdif unset).
+		rIIF := p.rule().iifname(vrfSlaves)
+		rIIF.needNfproto(f)
+		emit(rIIF)
 		if f == famV6 {
 			// The FIB lookup can be unreachable for VRF link-local
 			// destinations, so retain an explicit prefix-scoped drop. Keep
 			// the retained main-table coverage exclusion on this path too.
-			linkLocal := p.rule().sdifname(vrfSlaves)
-			linkLocal.needNfproto(famV6)
-			linkLocal.daddr(famV6, []string{"fe80::/10"}, false)
-			if len(retained) > 0 {
-				linkLocal.daddr(famV6, retained, true)
+			for _, mk := range []func() *ruleAsm{
+				func() *ruleAsm { return p.rule().sdifname(vrfSlaves) },
+				func() *ruleAsm { return p.rule().iifname(vrfSlaves) },
+			} {
+				linkLocal := mk()
+				linkLocal.needNfproto(famV6)
+				linkLocal.daddr(famV6, []string{"fe80::/10"}, false)
+				if len(retained) > 0 {
+					linkLocal.daddr(famV6, retained, true)
+				}
+				linkLocal.emit(verdictDrop()...)
 			}
-			linkLocal.emit(verdictDrop()...)
 		}
 	}
 }

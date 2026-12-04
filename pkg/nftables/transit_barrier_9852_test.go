@@ -118,21 +118,23 @@ func TestArmedTransitFencePlanShape10302(t *testing.T) {
 	if p.err != nil {
 		t.Fatalf("armed pinhole plan failed: %v", p.err)
 	}
-	if len(p.rules) != 1 {
-		t.Fatalf("armed fence emitted %d rules, want one explicit pinhole", len(p.rules))
+	if len(p.rules) != 2 {
+		t.Fatalf("armed fence emitted %d rules, want two explicit pinholes (iifname + sdifname)", len(p.rules))
 	}
-	rule := p.rules[0]
-	if len(rule) < 3 {
-		t.Fatalf("armed pinhole expression count = %d, want iifname comparison plus verdict", len(rule))
-	}
-	if meta, ok := rule[0].(*expr.Meta); !ok || meta.Key != expr.MetaKeyIIFNAME {
-		t.Fatalf("armed pinhole first expression = %#v, want iifname meta", rule[0])
-	}
-	if cmp, ok := rule[1].(*expr.Cmp); !ok || cmp.Op != expr.CmpOpEq {
-		t.Fatalf("armed pinhole second expression = %#v, want iifname equality", rule[1])
-	}
-	if verdict, ok := rule[len(rule)-1].(*expr.Verdict); !ok || verdict.Kind != expr.VerdictAccept {
-		t.Fatalf("armed pinhole verdict = %#v, want ACCEPT", rule[len(rule)-1])
+	for i, wantKey := range []expr.MetaKey{expr.MetaKeyIIFNAME, expr.MetaKey(metaKeySDIFNAME)} {
+		rule := p.rules[i]
+		if len(rule) < 3 {
+			t.Fatalf("armed pinhole[%d] expression count = %d, want interface comparison plus verdict", i, len(rule))
+		}
+		if meta, ok := rule[0].(*expr.Meta); !ok || meta.Key != wantKey {
+			t.Fatalf("armed pinhole[%d] first expression = %#v, want meta key %d", i, rule[0], wantKey)
+		}
+		if cmp, ok := rule[1].(*expr.Cmp); !ok || cmp.Op != expr.CmpOpEq {
+			t.Fatalf("armed pinhole[%d] second expression = %#v, want interface equality", i, rule[1])
+		}
+		if verdict, ok := rule[len(rule)-1].(*expr.Verdict); !ok || verdict.Kind != expr.VerdictAccept {
+			t.Fatalf("armed pinhole[%d] verdict = %#v, want ACCEPT", i, rule[len(rule)-1])
+		}
 	}
 
 	empty := newBuildPlan(t, "xpf_transit_10302_empty", *gnft.ChainPriorityFilter)

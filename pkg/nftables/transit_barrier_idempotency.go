@@ -60,6 +60,9 @@ func forwardFenceSpecsEqual(a, b ForwardFenceSpec) bool {
 
 type transitFenceRuleShape struct {
 	ifnames []string
+	// sdif is true for the #18767 C1 inet-only `meta sdifname` VRF-slave
+	// pinhole twin. Bridge and marked shapes never carry it (sdif=false).
+	sdif    bool
 	mark    *ForwardFenceMark
 	counter string
 	// hasEther/ether is the #10641 bridge-leg ethertype conjunction. Inet and
@@ -76,18 +79,21 @@ type transitFenceLiveShape struct {
 }
 
 func desiredTransitFenceRuleShapes(spec ForwardFenceSpec, family gnft.TableFamily) []transitFenceRuleShape {
-	out := make([]transitFenceRuleShape, 0, len(spec.AllowedIfnames)+len(spec.AllowedMarks))
+	out := make([]transitFenceRuleShape, 0, len(spec.AllowedIfnames)+len(spec.AllowedMarks)+1)
 	if len(spec.AllowedIfnames) > 0 {
+		names := canonicalFenceNames(spec.AllowedIfnames)
 		if family == gnft.TableFamilyBridge {
 			// #10641: the desired bridge shape is three ether-qualified
 			// rules in emission order, so a live table that lost the
 			// qualification reads back UNEQUAL and takes the replace path.
-			names := canonicalFenceNames(spec.AllowedIfnames)
 			for _, ether := range bridgeTransitFenceEtherTypes {
 				out = append(out, transitFenceRuleShape{ifnames: names, hasEther: true, ether: ether})
 			}
 		} else {
-			out = append(out, transitFenceRuleShape{ifnames: canonicalFenceNames(spec.AllowedIfnames)})
+			out = append(out, transitFenceRuleShape{ifnames: names})
+			if family == gnft.TableFamilyINet {
+				out = append(out, transitFenceRuleShape{ifnames: names, sdif: true})
+			}
 		}
 	}
 	for _, mark := range spec.AllowedMarks {
@@ -231,7 +237,7 @@ func forwardFenceLiveShapeEqual(spec ForwardFenceSpec, family gnft.TableFamily, 
 }
 
 func transitFenceRuleShapeEqual(a, b transitFenceRuleShape) bool {
-	if len(a.ifnames) != len(b.ifnames) || a.counter != b.counter ||
+	if len(a.ifnames) != len(b.ifnames) || a.sdif != b.sdif || a.counter != b.counter ||
 		a.hasEther != b.hasEther || (a.hasEther && a.ether != b.ether) {
 		return false
 	}
@@ -253,9 +259,10 @@ func decodeTransitFenceRule(rule *gnft.Rule, sets map[string][]string) (transitF
 	var out transitFenceRuleShape
 	idx := 0
 	meta, ok := rule.Exprs[idx].(*expr.Meta)
-	if !ok || meta.Key != expr.MetaKeyIIFNAME || meta.SourceRegister || meta.Register == 0 {
+	if !ok || (meta.Key != expr.MetaKeyIIFNAME && meta.Key != expr.MetaKey(metaKeySDIFNAME)) || meta.SourceRegister || meta.Register == 0 {
 		return transitFenceRuleShape{}, "", false
 	}
+	out.sdif = meta.Key == expr.MetaKey(metaKeySDIFNAME)
 	reg := meta.Register
 	idx++
 	if idx >= len(rule.Exprs) {
@@ -290,6 +297,18 @@ afterIfname:
 	setName := ""
 	if lookup, ok := rule.Exprs[1].(*expr.Lookup); ok {
 		setName = lookup.SetName
+	}
+	// #18767 C1: an sdifname pinhole is strictly unmarked and ether-less
+	// (inet only); reject any trailing payload/mark/counter expressions.
+	if out.sdif {
+		if idx != len(rule.Exprs)-1 {
+			return transitFenceRuleShape{}, "", false
+		}
+		verdict, ok := rule.Exprs[idx].(*expr.Verdict)
+		if !ok || verdict.Kind != expr.VerdictAccept {
+			return transitFenceRuleShape{}, "", false
+		}
+		return out, setName, true
 	}
 	// #10641: the bridge-leg unmarked pinhole carries an ethertype
 	// conjunction (LL payload load @12/2 + equality) between the ingress

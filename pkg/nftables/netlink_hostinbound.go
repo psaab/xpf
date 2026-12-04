@@ -440,6 +440,7 @@ func emitHostInboundICMPAcceptsNetlink(p *nlPlan, views []HostInboundZoneView, p
 // shared VRF slaves get drops without zone accepts.
 func emitHostInboundMulticastGuardsNetlink(p *nlPlan, views []HostInboundZoneView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	for _, f := range []nlFamily{famV4, famV6} {
 		family := familyToken(f)
 		groups := config.HostInboundMulticastGroupsForFamily(family)
@@ -448,6 +449,8 @@ func emitHostInboundMulticastGuardsNetlink(p *nlPlan, views []HostInboundZoneVie
 		}
 		if len(unzonedIngressVRFSlaves) > 0 {
 			p.rule().sdifname(unzonedIngressVRFSlaves).daddr(f, groups, false).emit(verdictDrop()...)
+			// #18767 F1: NDISC member-iifname twin (sdif unset).
+			p.rule().iifname(unzonedIngressVRFSlaves).daddr(f, groups, false).emit(verdictDrop()...)
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			p.rule().iifname(unzonedIngressNetdevs).daddr(f, groups, false).emit(verdictDrop()...)
@@ -463,13 +466,18 @@ func emitHostInboundMulticastGuardsNetlink(p *nlPlan, views []HostInboundZoneVie
 				if scope.Master == "" || len(scope.Slaves) == 0 {
 					continue
 				}
+				sc := scope
 				emitHostInboundMulticastScopeNetlink(p, v, f, groups, func(addrs []string) *ruleAsm {
-					return p.rule().iifname([]string{scope.Master}).sdifname(scope.Slaves).daddr(f, addrs, false)
+					return p.rule().iifname([]string{sc.Master}).sdifname(sc.Slaves).daddr(f, addrs, false)
+				})
+				// #18767 F2 / #16861: NDISC presents the VRF member as iifname with sdif unset.
+				emitHostInboundMulticastScopeNetlink(p, v, f, groups, func(addrs []string) *ruleAsm {
+					return p.rule().iifname(sc.Slaves).daddr(f, addrs, false)
 				})
 			}
 		}
 		if len(ambiguous) > 0 {
-			p.rule().iifname(ambiguous).daddr(f, groups, false).emit(verdictDrop()...)
+			p.ambiguousIngressRule(ambiguous, ambiguousLifelineSlaves).daddr(f, groups, false).emit(verdictDrop()...)
 		}
 	}
 }
@@ -506,6 +514,7 @@ func emitHostInboundNonUnicastIngressGuardsNetlink(p *nlPlan, views []HostInboun
 	p.rule().daddr(famV6, []string{"ff02::/16"}, false).
 		icmpType(famV6, []uint8{130, 131, 132, 143}).emit(verdictReturn()...)
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	classes := []struct {
 		family nlFamily
 		addrs  []string
@@ -516,6 +525,8 @@ func emitHostInboundNonUnicastIngressGuardsNetlink(p *nlPlan, views []HostInboun
 	for _, class := range classes {
 		if len(unzonedIngressVRFSlaves) > 0 {
 			p.rule().sdifname(unzonedIngressVRFSlaves).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
+			// #18767 F1: NDISC member-iifname twin (sdif unset).
+			p.rule().iifname(unzonedIngressVRFSlaves).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			p.rule().iifname(unzonedIngressNetdevs).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
@@ -531,13 +542,18 @@ func emitHostInboundNonUnicastIngressGuardsNetlink(p *nlPlan, views []HostInboun
 				if scope.Master == "" || len(scope.Slaves) == 0 {
 					continue
 				}
+				sc := scope
 				emitHostInboundNonUnicastScopeNetlink(p, v, class.family, func() *ruleAsm {
-					return p.rule().iifname([]string{scope.Master}).sdifname(scope.Slaves).daddr(class.family, class.addrs, false)
+					return p.rule().iifname([]string{sc.Master}).sdifname(sc.Slaves).daddr(class.family, class.addrs, false)
+				})
+				// #18767 F2 / #16861: NDISC presents the VRF member as iifname with sdif unset.
+				emitHostInboundNonUnicastScopeNetlink(p, v, class.family, func() *ruleAsm {
+					return p.rule().iifname(sc.Slaves).daddr(class.family, class.addrs, false)
 				})
 			}
 		}
 		if len(ambiguous) > 0 {
-			p.rule().iifname(ambiguous).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
+			p.ambiguousIngressRule(ambiguous, ambiguousLifelineSlaves).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
 		}
 	}
 }
@@ -573,6 +589,7 @@ func emitHostInboundNonUnicastScopeNetlink(p *nlPlan, v HostInboundZoneView, f n
 // the retained main table.
 func emitHostInboundMulticastFenceDropsNetlink(p *nlPlan, views []HostInboundZoneView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	for _, f := range []nlFamily{famV4, famV6} {
 		groups := config.HostInboundMulticastGroupsForFamily(familyToken(f))
 		if len(groups) == 0 {
@@ -580,9 +597,10 @@ func emitHostInboundMulticastFenceDropsNetlink(p *nlPlan, views []HostInboundZon
 		}
 		if len(unzonedIngressVRFSlaves) > 0 {
 			p.rule().sdifname(unzonedIngressVRFSlaves).daddr(f, groups, false).emit(verdictDrop()...)
+			p.rule().iifname(unzonedIngressVRFSlaves).daddr(f, groups, false).emit(verdictDrop()...)
 		}
 		if len(ambiguous) > 0 {
-			p.rule().iifname(ambiguous).daddr(f, groups, false).emit(verdictDrop()...)
+			p.ambiguousIngressRule(ambiguous, ambiguousLifelineSlaves).daddr(f, groups, false).emit(verdictDrop()...)
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			p.rule().iifname(unzonedIngressNetdevs).daddr(f, groups, false).emit(verdictDrop()...)
@@ -596,6 +614,8 @@ func emitHostInboundMulticastFenceDropsNetlink(p *nlPlan, views []HostInboundZon
 				if scope.Master != "" && len(scope.Slaves) > 0 {
 					p.rule().iifname([]string{scope.Master}).sdifname(scope.Slaves).
 						daddr(f, groups, false).emit(verdictDrop()...)
+					p.rule().iifname(scope.Slaves).
+						daddr(f, groups, false).emit(verdictDrop()...)
 				}
 			}
 		}
@@ -608,6 +628,7 @@ func emitHostInboundMulticastFenceDropsNetlink(p *nlPlan, views []HostInboundZon
 // after it.
 func emitHostInboundNonUnicastFenceDropsNetlink(p *nlPlan, views []HostInboundZoneView, unzonedIngressNetdevs, unzonedIngressVRFSlaves []string) {
 	ambiguous := hostInboundAmbiguousIngressNetdevs(views)
+	ambiguousLifelineSlaves := hostInboundAmbiguousLifelineVRFSlaves(views, ambiguous)
 	for _, class := range []struct {
 		family nlFamily
 		addrs  []string
@@ -617,6 +638,7 @@ func emitHostInboundNonUnicastFenceDropsNetlink(p *nlPlan, views []HostInboundZo
 	} {
 		if len(unzonedIngressVRFSlaves) > 0 {
 			p.rule().sdifname(unzonedIngressVRFSlaves).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
+			p.rule().iifname(unzonedIngressVRFSlaves).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
 		}
 		if len(unzonedIngressNetdevs) > 0 {
 			p.rule().iifname(unzonedIngressNetdevs).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
@@ -653,7 +675,7 @@ func emitHostInboundNonUnicastFenceDropsNetlink(p *nlPlan, views []HostInboundZo
 			}
 		}
 		if len(ambiguous) > 0 {
-			p.rule().iifname(ambiguous).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
+			p.ambiguousIngressRule(ambiguous, ambiguousLifelineSlaves).daddr(class.family, class.addrs, false).emit(verdictDrop()...)
 		}
 	}
 }
