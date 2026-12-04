@@ -51,10 +51,12 @@
 //!    the type's own module may name `ArcSwap<RuntimeView>` — that spelling
 //!    reappearing means the raw writer has escaped again, which is precisely
 //!    how the probe got in.
-//! 2. **No view constructed outside the choke point.** Sites outside the type's
-//!    own module must be the choke point, or carry the marker
-//!    `runtime-view-canary: test-local` — which is honoured ONLY in a file's
-//!    test half, so it cannot silence production code.
+//! 2. **No view constructed outside the choke point.** Production code outside
+//!    the type's own module may construct a `RuntimeView` (via ANY
+//!    `RuntimeView::<ctor>(` or struct literal `RuntimeView {`) ONLY at the
+//!    choke point. Test-only code — inline `#[cfg(test)]` regions and external
+//!    files proven reachable ONLY through `#[cfg(test)]` module declarations —
+//!    never compiles into production and is excluded from Rules 2 and 3.
 //! 3. **One load per reader.** Each production reader takes BOTH halves from a
 //!    single `load()`. Residual, stated rather than papered over: the count
 //!    keys on the `shared_runtime.load(` spelling, so a future reader that
@@ -80,17 +82,9 @@
 //! Adding a legitimate site is meant to be possible — update the table below
 //! and say why in the PR. Silently growing one is not.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
-
-/// Marker that exempts a `RuntimeView` construction line (rule 2). Test-local
-/// views built for a test-local channel never reach a worker.
-///
-/// Honoured ONLY in a file's TEST half (after the first top-level
-/// `#[cfg(test)]`). A reviewer pointed out that an unconstrained marker
-/// silences production code just as happily — so a production line carrying it
-/// still counts.
-const TEST_LOCAL_MARKER: &str = "runtime-view-canary: test-local";
+use std::path::{Component, Path, PathBuf};
 
 /// Rule 1: the only file allowed to publish into the runtime channel.
 const PUBLISH_CHOKE_POINT: &str = "src/afxdp/coordinator/mod.rs";
@@ -116,10 +110,10 @@ const ALLOWED_CONSTRUCTION: &[(&str, usize, &str)] = &[
 /// (see [`split_halves`]).
 const ALLOWED_READER_LOADS: &[(&str, usize, &str)] = &[
     (
-        "src/afxdp/worker/loop_body/mod.rs",
+        "src/afxdp/worker/loop_body/reconcile.rs",
         1,
-        "refresh_runtime_view — the per-tick worker refresh; BOTH halves come \
-         from this one load",
+        "refresh_runtime_view — the per-tick worker refresh (moved out of \
+         loop_body/mod.rs in #13075); BOTH halves come from this one load",
     ),
     (
         "src/afxdp/worker/loop_body/setup.rs",
@@ -576,8 +570,7 @@ fn production_half(content: &str) -> String {
 /// `RuntimeView::default()` and `shared_runtime.load()` in prose, and counting
 /// those made the canary fire on its own documentation — a false positive that
 /// would have been "fixed" by weakening the counts. A trailing comment on a
-/// line that also holds code is kept, so the `TEST_LOCAL_MARKER` still works and
-/// a construction cannot hide behind one.
+/// line that also holds code is kept so a construction cannot hide behind one.
 fn code_lines(content: &str) -> impl Iterator<Item = &str> {
     content
         .lines()
@@ -605,20 +598,364 @@ fn code_blob_no_whitespace(content: &str) -> String {
         .collect()
 }
 
-/// Does this line CONSTRUCT a `RuntimeView` (as opposed to naming the type in a
-/// signature)? `-> RuntimeView {` is a return type, not a construction.
+/// Count `RuntimeView` constructions in `code` (comments and literals masked).
 ///
-/// P-MECH's tunnel-row constructor is still a RuntimeView construction choke
-/// point. It is recognized explicitly rather than treated as an unguarded
-/// alternate spelling.
-fn constructs_runtime_view(line: &str) -> bool {
-    if line.contains("RuntimeView::new(")
-        || line.contains("RuntimeView::new_with_ipsec_tunnel_rows(")
-        || line.contains("RuntimeView::default()")
-    {
-        return true;
+/// Matches ANY `RuntimeView::<ident>(` associated constructor call (including
+/// `new`, `new_with_ipsec_tunnel_rows`, `new_with_ipsec_authority`, `default`,
+/// and any future constructor without enumerating names — #17290) as well as
+/// struct literals `RuntimeView { ... }`, across arbitrary line wraps.
+/// `-> RuntimeView {` is a return type, not a construction.
+fn count_runtime_view_constructions(code: &str) -> usize {
+    let masked = mask_non_code(code);
+    let b = masked.as_bytes();
+    let n = b.len();
+    let target = b"RuntimeView";
+    let mut count = 0usize;
+    let mut i = 0usize;
+
+    let is_ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let is_ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+
+    while i + target.len() <= n {
+        if &b[i..i + target.len()] == target {
+            let before_ok = i == 0 || !is_ident_char(b[i - 1]);
+            let after_idx = i + target.len();
+            let after_ok = after_idx == n || !is_ident_char(b[after_idx]);
+            if before_ok && after_ok {
+                let mut k = after_idx;
+                while k < n && b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k + 1 < n && b[k] == b':' && b[k + 1] == b':' {
+                    k += 2;
+                    while k < n && b[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < n && is_ident_start(b[k]) {
+                        while k < n && is_ident_char(b[k]) {
+                            k += 1;
+                        }
+                        while k < n && b[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < n && (b[k] == b'(' || (k + 2 < n && &b[k..k + 3] == b"::<")) {
+                            count += 1;
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                } else if k < n && b[k] == b'{' {
+                    // Exclude return-type annotations (`fn f() -> RuntimeView {`).
+                    let mut p = i;
+                    while p > 0 && b[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    let is_return_type = p >= 2 && b[p - 2] == b'-' && b[p - 1] == b'>';
+                    if !is_return_type {
+                        count += 1;
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
     }
-    line.contains("RuntimeView {") && !line.contains("-> RuntimeView {")
+    count
+}
+
+/// Does this snippet CONSTRUCT a `RuntimeView` (as opposed to naming the type
+/// in a signature)?
+fn constructs_runtime_view(line: &str) -> bool {
+    count_runtime_view_constructions(line) > 0
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Parse external `mod <ident>;` (with optional `#[path = "..."]`) and
+/// `include!("...")` targets referenced by `half` of `parent_file`.
+///
+/// Only non-inline module declarations (`mod name;`, not `mod name { ... }`)
+/// produce edges. String literals are read from `half` at byte offsets found
+/// in `mask_non_code(half)`, so comments and quoted text cannot forge edges.
+fn external_module_refs(
+    parent_file: &Path,
+    half: &str,
+    known: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let masked = mask_non_code(half);
+    let mb = masked.as_bytes();
+    let orig = half.as_bytes();
+    let n = mb.len();
+    let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new(""));
+    let parent_name = parent_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mod_root_dir = matches!(parent_name, "mod.rs" | "lib.rs" | "main.rs");
+    let stem_dir = parent_file
+        .file_stem()
+        .map(|s| parent_dir.join(s))
+        .unwrap_or_else(|| parent_dir.to_path_buf());
+
+    let is_ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let is_ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+
+    let parse_quoted = |start: usize, end: usize| -> Option<String> {
+        let mut p = start;
+        while p < end && orig[p] != b'"' {
+            p += 1;
+        }
+        if p >= end {
+            return None;
+        }
+        p += 1;
+        let q_start = p;
+        while p < end && orig[p] != b'"' {
+            if orig[p] == b'\\' {
+                p += 2;
+                continue;
+            }
+            p += 1;
+        }
+        if p >= end {
+            return None;
+        }
+        std::str::from_utf8(&orig[q_start..p])
+            .ok()
+            .map(ToOwned::to_owned)
+    };
+
+    let mut refs = Vec::new();
+    let mut pending_path: Option<String> = None;
+    let mut i = 0usize;
+
+    while i < n {
+        // An elided line (`\u{0}`) separates non-adjacent code across the other
+        // half: clear `pending_path` so a `#[path = "..."]` cannot bleed across
+        // an elided `#[cfg(test)]` item onto a following `mod` declaration.
+        if mb[i] == 0 {
+            pending_path = None;
+            i += 1;
+            continue;
+        }
+        if mb[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Attribute: check for `#[path = "..."]`, keep pending_path across
+        // sibling attributes (`#[cfg(...)]`, `#[allow(...)]`), and clear on
+        // unrelated items.
+        if mb[i] == b'#' && i + 1 < n && mb[i + 1] == b'[' {
+            let attr_start = i + 2;
+            let mut j = attr_start;
+            let mut depth = 1i64;
+            while j < n && depth > 0 {
+                match mb[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let attr_end = j.saturating_sub(1);
+            let inner = masked[attr_start..attr_end].trim();
+            if inner.starts_with("path") && inner[4..].trim_start().starts_with('=') {
+                pending_path = parse_quoted(attr_start, attr_end);
+            }
+            i = j;
+            continue;
+        }
+        // `include!("...")`
+        if mb[i..].starts_with(b"include")
+            && (i == 0 || !is_ident_char(mb[i - 1]))
+            && i + 7 < n
+            && !is_ident_char(mb[i + 7])
+        {
+            let mut k = i + 7;
+            while k < n && mb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < n && mb[k] == b'!' {
+                k += 1;
+                while k < n && mb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < n && mb[k] == b'(' {
+                    let open = k + 1;
+                    let mut close = open;
+                    while close < n && mb[close] != b')' {
+                        close += 1;
+                    }
+                    if let Some(inc) = parse_quoted(open, close) {
+                        refs.push(normalize_path(&parent_dir.join(inc)));
+                    }
+                    pending_path = None;
+                    i = close.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+        // Visibility prefix (`pub`, `pub(...)`) does not clear `pending_path`.
+        if mb[i..].starts_with(b"pub")
+            && (i == 0 || !is_ident_char(mb[i - 1]))
+            && (i + 3 == n || !is_ident_char(mb[i + 3]))
+        {
+            i += 3;
+            while i < n && mb[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < n && mb[i] == b'(' {
+                let mut depth = 1i64;
+                i += 1;
+                while i < n && depth > 0 {
+                    match mb[i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // `mod <ident>;` (external module) vs `mod <ident> {` (inline module).
+        if mb[i..].starts_with(b"mod")
+            && (i == 0 || !is_ident_char(mb[i - 1]))
+            && (i + 3 == n || !is_ident_char(mb[i + 3]))
+        {
+            let mut k = i + 3;
+            while k < n && mb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < n && is_ident_start(mb[k]) {
+                let name_start = k;
+                while k < n && is_ident_char(mb[k]) {
+                    k += 1;
+                }
+                let name = &masked[name_start..k];
+                while k < n && mb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < n && mb[k] == b';' {
+                    if let Some(rel_path) = pending_path.take() {
+                        refs.push(normalize_path(&parent_dir.join(rel_path)));
+                    } else {
+                        let base = if mod_root_dir { parent_dir } else { &stem_dir };
+                        let file_candidate = normalize_path(&base.join(format!("{name}.rs")));
+                        let dir_candidate = normalize_path(&base.join(name).join("mod.rs"));
+                        if known.contains(&file_candidate) {
+                            refs.push(file_candidate);
+                        } else {
+                            refs.push(dir_candidate);
+                        }
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+            pending_path = None;
+            i += 3;
+            continue;
+        }
+        // Any other token cancels a pending `#[path = ...]`.
+        pending_path = None;
+        if is_ident_start(mb[i]) {
+            while i < n && is_ident_char(mb[i]) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    refs
+}
+
+/// Partition crate files into those reachable ONLY under `#[cfg(test)]`.
+///
+/// Computed from the real `mod` / `#[path = ...]` / `include!` graph starting
+/// at the crate root(s), NOT from filenames: removing `#[cfg(test)]` from a
+/// `*_tests.rs` declaration immediately promotes that file into the production
+/// set so Rules 2 and 3 fail closed. Orphan files stay in the production set
+/// (scanned more, never less).
+fn cfg_test_only_files(
+    src: &Path,
+    files: &[(PathBuf, String)],
+) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    let mut prod_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut test_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let known: HashSet<PathBuf> = files
+        .iter()
+        .map(|(path, _)| normalize_path(path))
+        .collect();
+
+    for (path, content) in files {
+        let norm = normalize_path(path);
+        let (prod, test) = split_halves(content);
+        prod_edges.insert(norm.clone(), external_module_refs(&norm, &prod, &known));
+        test_edges.insert(norm.clone(), external_module_refs(&norm, &test, &known));
+    }
+
+    let mut prod_reachable: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    for root in ["main.rs", "lib.rs"] {
+        let candidate = normalize_path(&src.join(root));
+        if known.contains(&candidate) && prod_reachable.insert(candidate.clone()) {
+            queue.push_back(candidate);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        if let Some(nexts) = prod_edges.get(&curr) {
+            for next in nexts {
+                if known.contains(next) && prod_reachable.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+
+    let mut test_only: HashSet<PathBuf> = HashSet::new();
+    let mut tqueue: VecDeque<PathBuf> = VecDeque::new();
+    for curr in &prod_reachable {
+        if let Some(nexts) = test_edges.get(curr) {
+            for next in nexts {
+                if known.contains(next)
+                    && !prod_reachable.contains(next)
+                    && test_only.insert(next.clone())
+                {
+                    tqueue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    while let Some(curr) = tqueue.pop_front() {
+        for map in [&prod_edges, &test_edges] {
+            if let Some(nexts) = map.get(&curr) {
+                for next in nexts {
+                    if known.contains(next)
+                        && !prod_reachable.contains(next)
+                        && test_only.insert(next.clone())
+                    {
+                        tqueue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    (prod_reachable, test_only)
 }
 
 /// Rule 1b: does this line name the raw `ArcSwap<RuntimeView>`?
@@ -684,21 +1021,13 @@ fn scan_publish(rel: &str, content: &str, violations: &mut Vec<Violation>) {
     if rel == RUNTIME_VIEW_DEFINITION {
         return;
     }
-    // The `test-local` marker is honoured ONLY in a file's TEST half. Left
-    // unconstrained it silences PRODUCTION code — a reviewer flagged that the
-    // marker's mere presence on any line suppressed the rule. Which half a line
-    // lands in comes from region tracking, not from truncating at the first
-    // `#[cfg(test)]`: under truncation every line below a test-only `use` was
-    // "test half", so the marker silenced production code after all.
-    let (production, test_half) = split_halves(content);
-    let constructions = code_lines(&production)
-        .filter(|line| constructs_runtime_view(line))
-        .count()
-        + code_lines(&test_half)
-            .filter(|line| {
-                constructs_runtime_view(line) && !line.contains(TEST_LOCAL_MARKER)
-            })
-            .count();
+    // Rule 2 scans the file's PRODUCTION half only (inline `#[cfg(test)]`
+    // regions and verified `#[cfg(test)]`-only external test files never
+    // compile into the production binary). In production code, the `test-local`
+    // marker is never honoured and ANY `RuntimeView::<ctor>(` or `RuntimeView {`
+    // construction counts regardless of line wrapping or constructor name.
+    let (production, _test_half) = split_halves(content);
+    let constructions = count_runtime_view_constructions(&production);
     let expected = ALLOWED_CONSTRUCTION
         .iter()
         .find(|(file, _, _)| *file == rel)
@@ -713,13 +1042,12 @@ fn scan_publish(rel: &str, content: &str, violations: &mut Vec<Violation>) {
         violations.push(Violation {
             rule: "2 (no view built outside the choke point)",
             detail: format!(
-                "{rel}: {constructions} RuntimeView construction(s), expected \
+                "{rel}: {constructions} production RuntimeView construction(s), expected \
                  {expected} ({why}). `RuntimeView` is not Clone, so construction \
                  is the ONLY way to obtain a view value — which makes this the \
-                 rule that catches a publish however it reaches the channel. If \
-                 the site is a test-local view for a test-local channel, put \
-                 `{TEST_LOCAL_MARKER}` on the construction line IN THE FILE'S \
-                 TEST HALF; otherwise publish through the choke point."
+                 rule that catches a publish however it reaches the channel. \
+                 Publish through the choke point ({PUBLISH_CHOKE_POINT}), or \
+                 place test-only views inside a `#[cfg(test)]` region/module."
             ),
         });
     }
@@ -756,8 +1084,27 @@ fn scan_reader_loads(rel: &str, production: &str, violations: &mut Vec<Violation
 #[test]
 fn runtime_view_publish_and_read_sites_are_pinned() {
     let src = crate_src();
+    let files: Vec<(PathBuf, String)> = rust_sources(&src)
+        .into_iter()
+        .map(|path| {
+            let content = fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("cannot read {} — {err}", path.display()));
+            (path, content)
+        })
+        .collect();
+    let (prod_reachable, test_only) = cfg_test_only_files(&src, &files);
+    assert!(
+        prod_reachable.contains(&normalize_path(&src.join("afxdp/coordinator/mod.rs")))
+            && prod_reachable.contains(&normalize_path(
+                &src.join("afxdp/worker/loop_body/reconcile.rs")
+            )),
+        "module-graph reachability missed core production files (reached {}); \
+         refusing to trust cfg(test)-only classification",
+        prod_reachable.len()
+    );
+
     let mut violations = Vec::new();
-    for path in rust_sources(&src) {
+    for (path, content) in &files {
         let rel = format!(
             "src/{}",
             path.strip_prefix(&src)
@@ -765,10 +1112,20 @@ fn runtime_view_publish_and_read_sites_are_pinned() {
                 .to_string_lossy()
                 .replace('\\', "/")
         );
-        let content = fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("cannot read {} — {err}", path.display()));
-        scan_publish(&rel, &content, &mut violations);
-        scan_reader_loads(&rel, &production_half(&content), &mut violations);
+        let norm = normalize_path(path);
+        if test_only.contains(&norm) {
+            // Even in verified `#[cfg(test)]`-only files, Rules 1 and 1b stay
+            // active so raw `ArcSwap<RuntimeView>` or `.runtime.publish(` never
+            // creep in; Rules 2 and 3 apply strictly to production code.
+            scan_publish(
+                &rel,
+                &format!("#[cfg(test)]\nmod external_test {{\n{content}\n}}\n"),
+                &mut violations,
+            );
+            continue;
+        }
+        scan_publish(&rel, content, &mut violations);
+        scan_reader_loads(&rel, &production_half(content), &mut violations);
     }
 
     // Every entry in the tables must correspond to a real file, or the table has
@@ -1119,7 +1476,7 @@ mod self_tests {
     fn detects_a_second_reader_load() {
         let mut v = Vec::new();
         scan_reader_loads(
-            "src/afxdp/worker/loop_body/mod.rs",
+            "src/afxdp/worker/loop_body/reconcile.rs",
             "let view = shared_runtime.load();\nlet again = shared_runtime.load();\n",
             &mut v,
         );
@@ -1146,7 +1503,7 @@ mod self_tests {
                        let a = shared_runtime.load();\n let b = shared_runtime.load();\n}\n";
         let mut v = Vec::new();
         scan_reader_loads(
-            "src/afxdp/worker/loop_body/mod.rs",
+            "src/afxdp/worker/loop_body/reconcile.rs",
             &production_half(content),
             &mut v,
         );
@@ -1384,7 +1741,7 @@ mod self_tests {
     fn detects_a_reader_load_wrapped_across_lines() {
         let mut v = Vec::new();
         scan_reader_loads(
-            "src/afxdp/worker/loop_body/mod.rs",
+            "src/afxdp/worker/loop_body/reconcile.rs",
             "let a = shared_runtime.load();\nlet b = shared_runtime\n    .load();\n",
             &mut v,
         );
@@ -1454,5 +1811,96 @@ mod self_tests {
         );
         assert!(constructs_runtime_view("        RuntimeView::new(v, f)"));
         assert!(constructs_runtime_view("        RuntimeView::default()"));
+        assert!(constructs_runtime_view(
+            "        RuntimeView::new_with_ipsec_authority(v, f, rows, gen, inv, pub_gen)"
+        ));
+        assert!(constructs_runtime_view(
+            "        RuntimeView\n            ::new_future_constructor(v, f)"
+        ));
+    }
+
+    #[test]
+    fn detects_any_future_constructor_in_production_17290() {
+        let mut v = Vec::new();
+        scan_publish(
+            "src/afxdp/ha/somewhere.rs",
+            "fn leak() { let _ = RuntimeView::new_with_ipsec_authority(a, b, c, d, e, f); }\n",
+            &mut v,
+        );
+        assert!(
+            v.iter().any(|x| x.rule.starts_with('2')),
+            "any production RuntimeView::<ctor>( must fire rule 2 without name enumeration: {v:?}"
+        );
+    }
+
+    #[test]
+    fn external_cfg_test_module_classification_fails_closed_17290() {
+        let root = Path::new("/virtual/src");
+        let main_rs = root.join("main.rs");
+        let helper_tests = root.join("helper_tests.rs");
+
+        // Under #[cfg(test)], helper_tests.rs is classified test-only.
+        let files = vec![
+            (
+                main_rs.clone(),
+                "#[cfg(test)]\n#[path = \"helper_tests.rs\"]\nmod helper_tests;\n".to_string(),
+            ),
+            (
+                helper_tests.clone(),
+                "fn t() { let _ = RuntimeView::new(a, b); let _ = shared_runtime.load(); }\n"
+                    .to_string(),
+            ),
+        ];
+        let (prod, test_only) = cfg_test_only_files(root, &files);
+        assert!(prod.contains(&main_rs));
+        assert!(test_only.contains(&helper_tests));
+
+        // Remove #[cfg(test)] -> helper_tests.rs becomes production (fail closed!).
+        let files_prod = vec![
+            (
+                main_rs.clone(),
+                "#[path = \"helper_tests.rs\"]\nmod helper_tests;\n".to_string(),
+            ),
+            (
+                helper_tests.clone(),
+                "fn t() { let _ = RuntimeView::new(a, b); let _ = shared_runtime.load(); }\n"
+                    .to_string(),
+            ),
+        ];
+        let (prod2, test_only2) = cfg_test_only_files(root, &files_prod);
+        assert!(prod2.contains(&helper_tests));
+        assert!(!test_only2.contains(&helper_tests));
+    }
+
+    #[test]
+    fn pending_path_does_not_bleed_across_elided_cfg_test_lines_17290() {
+        let root = Path::new("/virtual/src");
+        let main_rs = root.join("main.rs");
+        let test_target = root.join("test_target.rs");
+        let prod_child = root.join("prod_child.rs");
+
+        // `#[path = "test_target.rs"]` precedes an elided `#[cfg(test)]` item;
+        // it must NOT bleed onto the following production `mod prod_child;`.
+        let files = vec![
+            (
+                main_rs.clone(),
+                "#[path = \"test_target.rs\"]\n\
+                 #[cfg(test)]\n\
+                 mod t;\n\
+                 mod prod_child;\n"
+                    .to_string(),
+            ),
+            (test_target.clone(), "fn t() {}\n".to_string()),
+            (prod_child.clone(), "fn p() {}\n".to_string()),
+        ];
+        let (prod, _) = cfg_test_only_files(root, &files);
+        assert!(
+            prod.contains(&prod_child),
+            "plain `mod prod_child;` must resolve via `known` without bleeding `test_target.rs`"
+        );
+        assert!(
+            !prod.contains(&test_target),
+            "elided `#[cfg(test)]` boundary must clear `pending_path`"
+        );
     }
 }

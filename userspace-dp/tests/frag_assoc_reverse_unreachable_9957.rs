@@ -358,34 +358,194 @@ fn lookup_discards_reverse(source: &str, offset: usize) -> bool {
     compact.contains("let(decision,_reverse)=")
 }
 
+/// Return `(fn_name, fn_body)` for the top-level function enclosing `offset` in
+/// comment-stripped `source`. Used to verify that each `frag_assoc` installer
+/// guards its own NAT64 vs non-NAT64 domain rather than keying on a frozen
+/// caller count (#17290).
+fn enclosing_fn(source: &str, offset: usize) -> Option<(String, &str)> {
+    let prefix = &source[..offset];
+    let mut search_end = prefix.len();
+    while let Some(pos) = prefix[..search_end].rfind("fn ") {
+        let before_ok = pos == 0
+            || !is_ident_continue(prefix.as_bytes()[pos - 1]);
+        if before_ok {
+            let name_start = skip_ws(source, pos + 3);
+            if let Some((name, name_end)) = identifier_at(source, name_start) {
+                // Find the function's opening `{` after its parameter/return list.
+                let mut cursor = name_end;
+                let bytes = source.as_bytes();
+                let mut paren = 0usize;
+                while cursor < source.len() {
+                    match bytes[cursor] {
+                        b'(' => paren += 1,
+                        b')' => paren = paren.saturating_sub(1),
+                        b'{' if paren == 0 => {
+                            if let Some(close) = balanced_call_end(source, cursor)
+                                && offset >= cursor
+                                && offset <= close
+                            {
+                                return Some((name.to_string(), &source[cursor..=close]));
+                            }
+                            break;
+                        }
+                        b';' if paren == 0 => break,
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+            }
+        }
+        search_end = pos;
+    }
+    None
+}
+
+/// Verify `arg` carries `nat64_reverse` gated on equality (`==`) with
+/// `AF_INET` (rejecting `AF_INET6` and `!= AF_INET` — #17290).
+fn has_af_inet_equality_guard(arg: &str) -> bool {
+    let compact: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+    if !contains_standalone_ident(&compact, "nat64_reverse") {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = compact[search..].find("AF_INET") {
+        let pos = search + rel;
+        let end = pos + "AF_INET".len();
+        let after_ok = !bytes.get(end).is_some_and(|b| is_ident_continue(*b));
+        if after_ok {
+            // Accept `==AF_INET` or `==libc::AF_INET` (reject `!=` and bare mention).
+            let before = &compact[..pos];
+            let eq_before = before.ends_with("==") || before.ends_with("==libc::");
+            if eq_before {
+                return true;
+            }
+        }
+        search = end;
+    }
+    false
+}
+
+fn contains_standalone_ident(text: &str, ident: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(ident) {
+        let pos = search + rel;
+        let end = pos + ident.len();
+        let before_ok = pos == 0 || !is_ident_continue(bytes[pos - 1]);
+        let after_ok = !bytes.get(end).is_some_and(|b| is_ident_continue(*b));
+        if before_ok && after_ok {
+            return true;
+        }
+        search = end;
+    }
+    false
+}
+
+/// True iff `compact_body` checks `decision.nat.nat64` positively (not preceded
+/// by `!`), proving a non-NAT64 installer rejects NAT64 rather than gating ON
+/// NAT64 (`!decision.nat.nat64`) — #17290.
+fn excludes_nat64_without_negation(compact_body: &str) -> bool {
+    let needle = "decision.nat.nat64";
+    let bytes = compact_body.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = compact_body[search..].find(needle) {
+        let pos = search + rel;
+        if pos == 0 || bytes[pos - 1] != b'!' {
+            return true;
+        }
+        search = pos + needle.len();
+    }
+    false
+}
+
 #[test]
 fn production_fragment_association_installs_keep_family_specific_reverse_info_9957() {
     let sites = production_method_sites("install");
     let listing = listed(&sites);
-    assert_eq!(
-        sites.len(),
-        2,
-        "#9957/#10132 production FragAssoc install-family caller set changed: {listing:?}"
+    assert!(
+        !sites.is_empty(),
+        "#9957/#10132 expected production FragAssoc install-family callers, found none"
     );
     assert!(
         sites
             .iter()
             .all(|site| rel(&site.file) == "afxdp/poll_descriptor/frag_assoc.rs"),
-        "#9957/#10132 production association installs moved outside the two audited \
-         poll-descriptor sites: {listing:?}"
+        "#9957/#10132 production association installs moved outside the audited \
+         poll-descriptor module: {listing:?}"
+    );
+
+    // #17290: classify EVERY production install site by its real invariant
+    // rather than pinning a frozen caller count (which broke when #13526 added
+    // `missing_neighbor_install_fragment_assoc` with `reverse = None`):
+    //   - Exactly ONE NAT64 install site passes `nat64_reverse` gated on
+    //     `== AF_INET` inside a NAT64-gated function (`!decision.nat.nat64`).
+    //   - Every other production install site MUST pass `None` for reverse info
+    //     and explicitly exclude NAT64 (positive `decision.nat.nat64` guard) so
+    //     ordinary same-family / plain / missing-neighbor installs can never
+    //     populate `Nat64ReverseInfo`.
+    let mut nat64_sites = Vec::new();
+    let mut non_nat64_sites = Vec::new();
+    let mut violations = Vec::new();
+
+    for site in &sites {
+        let source = code_source_for(&site.file);
+        let Some((fn_name, fn_body)) = enclosing_fn(&source, site.offset) else {
+            violations.push(format!(
+                "{}:{} {} has no enclosing fn body",
+                rel(&site.file),
+                site.line,
+                site.method
+            ));
+            continue;
+        };
+        let compact_body: String = fn_body.chars().filter(|c| !c.is_whitespace()).collect();
+        match site.third_arg.as_deref() {
+            Some("None") => {
+                // Non-NAT64 installer: must exclude `decision.nat.nat64` (without `!`).
+                if !excludes_nat64_without_negation(&compact_body) {
+                    violations.push(format!(
+                        "{}:{} ({fn_name}) passes reverse=None without a positive decision.nat.nat64 exclusion",
+                        rel(&site.file),
+                        site.line
+                    ));
+                }
+                non_nat64_sites.push(format!("{}:{} ({fn_name})", rel(&site.file), site.line));
+            }
+            Some(arg) if has_af_inet_equality_guard(arg) => {
+                if !compact_body.contains("!decision.nat.nat64") {
+                    violations.push(format!(
+                        "{}:{} ({fn_name}) passes nat64_reverse without gating on !decision.nat.nat64",
+                        rel(&site.file),
+                        site.line
+                    ));
+                }
+                nat64_sites.push(format!("{}:{} ({fn_name})", rel(&site.file), site.line));
+            }
+            other => {
+                violations.push(format!(
+                    "{}:{} ({fn_name}) passes unexpected reverse arg {other:?} \
+                     (must be `None` for non-NAT64 or `== AF_INET`-gated `nat64_reverse` for NAT64)",
+                    rel(&site.file),
+                    site.line
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "#9957/#10132 fragment-association install invariant violation(s):\n  {}",
+        violations.join("\n  ")
+    );
+    assert_eq!(
+        nat64_sites.len(),
+        1,
+        "#10132 expected exactly 1 NAT64 AF_INET reverse-info install site, found {nat64_sites:?} (all: {listing:?})"
     );
     assert!(
-        sites
-            .iter()
-            .any(|site| site.third_arg.as_deref() == Some("None")),
-        "#9957 ordinary same-family association must retain reverse=None: {listing:?}"
-    );
-    assert!(
-        sites.iter().any(|site| site
-            .third_arg
-            .as_deref()
-            .is_some_and(|arg| arg.contains("nat64_reverse"))),
-        "#10132 NAT64 association must carry Nat64ReverseInfo on AF_INET: {listing:?}"
+        !non_nat64_sites.is_empty(),
+        "#9957 expected at least 1 ordinary same-family/plain reverse=None install site (all: {listing:?})"
     );
 }
 
@@ -393,40 +553,48 @@ fn production_fragment_association_installs_keep_family_specific_reverse_info_99
 fn production_fragment_association_lookups_preserve_nat64_reverse_9957() {
     let sites = production_method_sites("lookup");
     let listing = listed(&sites);
-    assert_eq!(
-        sites.len(),
-        2,
-        "#9957/#10132 production fragment-association lookup-family caller set changed: {listing:?}"
+    assert!(
+        !sites.is_empty(),
+        "#9957/#10132 expected production fragment-association lookup callers, found none"
     );
     assert!(
         sites
             .iter()
             .all(|site| rel(&site.file) == "afxdp/poll_descriptor/frag_assoc.rs"),
-        "#9957/#10132 production association lookups moved outside the two audited \
-         poll-descriptor sites: {listing:?}"
+        "#9957/#10132 production association lookups moved outside the audited \
+         poll-descriptor module: {listing:?}"
     );
-    let bindings = sites
-        .iter()
-        .map(|site| {
-            let source = code_source_for(&site.file);
-            let statement_start = source[..site.offset].rfind(';').map_or(0, |idx| idx + 1);
-            source[statement_start..site.offset]
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>();
+    let mut preserving = Vec::new();
+    let mut discarding = Vec::new();
+    let mut unclassified = Vec::new();
+    for site in &sites {
+        let source = code_source_for(&site.file);
+        let statement_start = source[..site.offset].rfind(';').map_or(0, |idx| idx + 1);
+        let binding: String = source[statement_start..site.offset]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let label = format!("{}:{} {}", rel(&site.file), site.line, site.method);
+        if binding.contains("let(decision,reverse)=") {
+            preserving.push(label);
+        } else if binding.contains("let(decision,_reverse)=") {
+            discarding.push(label);
+        } else {
+            unclassified.push(format!("{label} (binding={binding})"));
+        }
+    }
     assert!(
-        bindings
-            .iter()
-            .any(|binding| binding.contains("let(decision,reverse)=")),
-        "#10132 NAT64 lookup must preserve reverse info: {listing:?}"
+        unclassified.is_empty(),
+        "#9957/#10132 unclassified fragment-association lookup binding(s): {unclassified:?}"
+    );
+    assert_eq!(
+        preserving.len(),
+        1,
+        "#10132 expected exactly 1 NAT64 reverse-preserving lookup site, found {preserving:?} (all: {listing:?})"
     );
     assert!(
-        bindings
-            .iter()
-            .any(|binding| binding.contains("let(decision,_reverse)=")),
-        "#9957 ordinary lookup must continue discarding reverse info: {listing:?}"
+        !discarding.is_empty(),
+        "#9957 expected at least 1 ordinary reverse-discarding lookup site (all: {listing:?})"
     );
 }
 
@@ -482,4 +650,32 @@ fn lookup_binding_is_tied_to_the_same_call_9957() {
     let bad_sites = method_sites_in_source(Path::new("synthetic.rs"), &bad, "lookup");
     assert_eq!(bad_sites.len(), 1);
     assert!(!lookup_discards_reverse(&bad, bad_sites[0].offset));
+}
+
+#[test]
+fn frag_assoc_reverse_guard_rejects_inverted_predicates_17290() {
+    assert!(has_af_inet_equality_guard(
+        "(addr_family == libc::AF_INET).then_some(nat64_reverse).flatten()"
+    ));
+    assert!(
+        !has_af_inet_equality_guard(
+            "(addr_family == libc::AF_INET6).then_some(nat64_reverse).flatten()"
+        ),
+        "AF_INET6 must not match AF_INET guard"
+    );
+    assert!(
+        !has_af_inet_equality_guard(
+            "(addr_family != libc::AF_INET).then_some(nat64_reverse).flatten()"
+        ),
+        "!= AF_INET must not match == AF_INET guard"
+    );
+    assert!(!has_af_inet_equality_guard("nat64_reverse"));
+
+    assert!(excludes_nat64_without_negation(
+        "ifdecision.nat.nat64||(!plain&&!same){returnfalse;}"
+    ));
+    assert!(
+        !excludes_nat64_without_negation("if!decision.nat.nat64{returnfalse;}"),
+        "negated !decision.nat.nat64 must not satisfy non-NAT64 exclusion"
+    );
 }
