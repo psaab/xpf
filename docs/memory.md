@@ -178,7 +178,7 @@ TC Egress:   main -> screen_egress -> conntrack -> nat -> forward
 - `binary.NativeEndian` for BPF `__be32` IP fields — **NEVER BigEndian**
 - C struct padding: always match Go struct size to C sizeof (trailing Pad bytes)
 - Parser handles both `{ }` hierarchical and flat `set` syntax
-- **Flat set tests:** Use `ParseSetCommand()` + `tree.SetPath()`, NOT `NewParser()` (newlines are whitespace in parser)
+- **Flat set tests:** Use `config.ApplySetLine(tree, line)` (in-package: `parseSetCommands` in `pkg/config/helpers_test.go`), NOT `NewParser()` (newlines are whitespace in parser); reserve `ParseSetCommand()` + `tree.SetPath()` (`parseSetCommandsNilMask`) only for legacy nil-mask tests (`#17288`)
 - IPv6 sessions use `session_v6_scratch` per-CPU map (stack too small)
 - **TTL check must exist in BOTH xdp_nat AND xdp_forward:**
   - `xdp_nat`: catches NAT'd traffic before NAT rewrite (preserves original IPs for ICMP TE)

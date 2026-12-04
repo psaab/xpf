@@ -14,8 +14,8 @@ protocol), read [`engineering-style.md`](engineering-style.md).
 - **Byte Order** — native-endian `__be32` encoding for cilium/ebpf.
 - **C/Go Struct Alignment** — matching C `sizeof` and trailing padding.
 - **Parser Dual AST Shape & Set Syntax Testing** — compound vs split vs packed
-  bracing (`#8808`), bracketed-list collapse (`#2419`), and `ParseSetCommand()`
-  + `SetPath()` testing.
+  bracing (`#8808`), bracketed-list collapse (`#2419`), and
+  `config.ApplySetLine()` flat-set testing (`#17288`).
 - **BPF Verifier (retained AF_XDP shim)** — packet range, stack limit, offset
   narrowing, and kernel >= 6.18 floor (`#1864`).
 - **TTY Detection** — `TCGETS` ioctl instead of `os.ModeCharDevice`.

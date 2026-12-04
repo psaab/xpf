@@ -121,9 +121,17 @@ coverage: `pkg/config/parse_node_budget_8597_test.go` (bounded-heap ratio with
 a positive control, the diagnostic-cap interaction, a
 10x-real-configuration over-reach control, and the parser-wide-vs-per-block
 distinction).
+- `ApplySetLine(tree *ConfigTree, line string) error` — `apply_set_line.go`.
+  Canonical single-source flat-set AST builder (`#17288`) shared by
+  `pkg/configstore` (`applyEditLine` for `LoadSet`, `LoadMerge`,
+  `LoadOverride`, `DeactivateFromInput`, and `ActivateFromInput`) and the
+  `pkg/config` test kit (`parseSetCommands`): handles `annotate` plus
+  `ParseSetVerbGroupedClosed` -> verb switch -> `SetPathQuotedGrouped` with
+  full quote/bracket provenance and `#12516` enforcement.
 - `ParseSetCommand(input string) ([]string, error)` — `parser.go`.
-  Parses one flat-set line into the path components. The caller then
-  applies that path with `tree.SetPath()` to build the AST.
+  Legacy nil-mask flat-set path parser (used with `tree.SetPath()`, which
+  passes nil quote and bracket masks); keep only for synthesized-path
+  callers or tests explicitly pinning the legacy nil-mask API.
 - `ConfigTree` — `ast.go`. Hierarchical node tree built by both shapes.
   `ast.go` owns the AST node types (`Node`, `ConfigTree`) and tree
   navigation/mutation helpers — the parser's data model.
@@ -387,11 +395,15 @@ command. Believing the flat form has a different shape is how a defect proven
 against the compound shape gets assumed not to apply to `set` input; it does
 (#8763, #8797).
 
-**Testing flat-set syntax:** ALWAYS use `ParseSetCommand()` + a
-`tree.SetPath()` loop, NEVER `NewParser()` on a multi-line set blob. The
-parser treats newlines as whitespace and merges multiple set lines into
-one giant node. This trap has bitten the project repeatedly — see
-CLAUDE.md.
+**Testing flat-set syntax:** ALWAYS use `config.ApplySetLine(tree, line)`
+(in-package tests: `parseSetCommands` in `pkg/config/helpers_test.go`, which
+wraps `ApplySetLine` → `ParseSetVerbGroupedClosed` + `SetPathQuotedGrouped`,
+matching operator `set` / `load set` / display-set replay), NEVER
+`NewParser()` on a multi-line set blob. The parser treats newlines as
+whitespace and merges multiple set lines into one giant node. Reserve
+`ParseSetCommand()` + `tree.SetPath()` (or `parseSetCommandsNilMask`) ONLY
+for tests explicitly pinning the legacy nil-mask API. This trap has bitten
+the project repeatedly — see `CLAUDE.md`.
 
 **WireGuard test fixtures (#14373, #18875):** any fixture that compiles a
 WireGuard tunnel must use valid 32-byte keys. Commit/hydrate validation rejects

@@ -729,13 +729,6 @@ func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) err
 	return nil
 }
 
-// applyEditLine parses a single flat command line and applies the correct
-// edit to tree based on its verb (#2008 H1): set, delete, deactivate, or
-// activate. Centralizing the verb switch keeps every flat-line replay path
-// (LoadMerge flat + hierarchical-via-FormatSet, LoadSet) in agreement, so
-// `show | display set` output — which emits `deactivate <path>` for inactive
-// nodes — round-trips back to an inactive node instead of being skipped (and
-// reloaded active) or parsed as a junk path literally starting "deactivate".
 // hasFlatVerb reports whether a line begins with one of the flat config-edit
 // verbs that applyEditLine can actually replay (set/delete/deactivate/
 // activate) followed by at least one path token. It delegates to the shared

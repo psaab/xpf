@@ -9,8 +9,8 @@ import (
 // tree using the canonical operator grouped-set channel (#17288).
 //
 // It is the single source of truth shared by pkg/configstore (applyEditLine for
-// LoadSet, LoadMerge flat/hierarchical replay, DeactivateFromInput, and
-// ActivateFromInput) and the pkg/config test kit (parseSetCommands), so test
+// LoadSet, LoadMerge flat/hierarchical replay, LoadOverride, DeactivateFromInput,
+// and ActivateFromInput) and the pkg/config test kit (parseSetCommands), so test
 // flat-set builders cannot drift from the operator path (#6668, #6673, #9881,
 // #12516, #15718, #16522).
 //
