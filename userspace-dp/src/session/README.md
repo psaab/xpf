@@ -954,10 +954,15 @@ The rest of the contract:
     stale.
   - What pair completion guarantees is CLASSIFICATION, not an unconditional
     reap. A companion still alive inside `now_tick` (e.g. mixed per-zone
-    windows) is not visited (`idle_crossed == false`). An owed forward still
-    inside its #18742 retention floor or an owed `SharedPromote` forward that
-    hits the #19063 restore fence (`promote_fence_step`) returns `KeepAlive` or
-    `Defer`, exactly as in wheel order, and is neither reaped nor Closed; a
+    windows) is not visited (`idle_crossed == false`). Companion keys are
+    deduplicated before classification, and companions already deferred into
+    `now_tick` during the same pass's tick drain or carrying an active #19063
+    restore-fence hold (`now_ns < hold.until_ns`) are skipped so they are not
+    re-probed prematurely. An owed forward still inside its #18742 retention
+    floor or an owed `SharedPromote` forward that hits the #19063 restore fence
+    (`promote_fence_step`) returns `KeepAlive` or `Defer`, exactly as in wheel
+    order, and is neither reaped nor Closed (and when its unpopped hint is
+    already queued in the target tick, no duplicate `WheelEntry` is pushed); a
     companion already deferred or held to a future tick (`wheel_tick > now_tick`,
     under #18742, #19063, or #2120 HOLD) is skipped so it is not re-probed or
     double-deferred.

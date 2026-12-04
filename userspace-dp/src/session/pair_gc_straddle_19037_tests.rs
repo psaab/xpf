@@ -344,9 +344,15 @@ fn straddling_pair_with_live_companion_in_current_tick_is_not_reaped_early_19037
 
 /// #18742 floor preservation: when the forward half of a completed local TCP
 /// pair is still inside its #18742 retention floor, pair completion must NOT
-/// reap it early (and if it was already deferred to a future tick `> now_tick`,
-/// must NOT spuriously re-visit or re-probe `node_served` for it). Once both
-/// halves are past the floor and straddle a tick, both reap together.
+/// reap it early:
+/// 1. Already deferred to `tick > now_tick`: skipped (`pair_completions == 0`,
+///    no extra `node_served` probe).
+/// 2. Unpopped in `now_tick` before floor end: classified once, stays kept with
+///    zero duplicate `WheelEntry` (`re_bucketed == 0`), and reaps cleanly on
+///    the next pass (`scanned == 1`, `dropped_gone == 0`, `dropped_stale == 0`).
+/// 3. Popped from `k - 1` and deferred into `now_tick` earlier in the SAME pass
+///    before reverse reaps: skipped by `owed_pair_companions` (`pair_completions
+///    == 0`, no same-pass double probe).
 #[test]
 fn straddling_pair_preserves_18742_retention_floor_19037() {
     let t0 = 1_000 * SEC;
@@ -519,8 +525,13 @@ fn straddling_pair_preserves_18742_retention_floor_19037() {
     let _ = table2.drain_deltas(usize::MAX);
 
     let reaped2 = table2.expire_stale_entries_ha(t0 + 31_300 * MS, Some(&ha2));
+    let stats2 = table2.last_pop_stats();
     assert_eq!(reaped2.len(), 1);
     assert_eq!(reaped2[0].key, rev2);
+    assert_eq!(
+        stats2.re_bucketed, 0,
+        "#19037: unpopped now_tick companion deferred back into now_tick must not push a duplicate WheelEntry"
+    );
     assert!(
         table2.entry_by_key(&fwd2).is_some(),
         "#18742: forward visited in now_tick before its floor deadline must remain kept"
@@ -532,6 +543,425 @@ fn straddling_pair_preserves_18742_retention_floor_19037() {
             .all(|d| d.kind != SessionDeltaKind::Close),
         "#18742: kept forward must emit no Close"
     );
+
+    // Step to t0 + 32.3 s (now_tick = t0 + 32): the single original queued hint
+    // in tick t0+31 pops, reaps fwd2, and emits its Close with zero duplicate
+    // gone/stale hints.
+    let reaped2_next = table2.expire_stale_entries_ha(t0 + 32_300 * MS, Some(&ha2));
+    let stats2_next = table2.last_pop_stats();
+    let closes2_next: Vec<SessionKey> = table2
+        .drain_deltas(usize::MAX)
+        .into_iter()
+        .filter(|d| d.kind == SessionDeltaKind::Close)
+        .map(|d| d.key)
+        .collect();
+    assert_eq!(reaped2_next.len(), 1);
+    assert_eq!(reaped2_next[0].key, fwd2);
+    assert_eq!(closes2_next, vec![fwd2]);
+    assert_eq!(
+        stats2_next.scanned, 1,
+        "#19037: tick t0+31 must hold exactly one WheelEntry (no duplicate)"
+    );
+    assert_eq!(stats2_next.dropped_gone, 0);
+    assert_eq!(stats2_next.dropped_stale, 0);
+    assert_eq!(table2.len(), 0);
+
+    // Part 3: forward is popped from `'ticks` BEFORE reverse in the SAME pass,
+    // defers into `now_tick`, and then reverse reaps. `owed_pair_companions`
+    // must skip forward so it is never classified/probed a second time in the
+    // same call.
+    let mut table3 = SessionTable::new();
+    let fwd3 = key_v4();
+    let rev3 = super::tests::install_forward_reverse_pair(
+        &mut table3,
+        &fwd3,
+        t0,
+        crate::tcp_flags::TCP_SYN,
+    );
+    assert!(
+        table3
+            .lookup_with_origin(
+                &rev3,
+                t0 + MS,
+                crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+            )
+            .is_some()
+    );
+    table3.account_packet(
+        &rev3,
+        60,
+        crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+        0,
+    );
+    assert!(
+        table3
+            .lookup_with_origin(&fwd3, t0 + 2 * MS, crate::tcp_flags::TCP_ACK)
+            .is_some()
+    );
+    table3.account_packet(&fwd3, 52, crate::tcp_flags::TCP_ACK, 0);
+    let sid3 = table3.session_id_for(&fwd3);
+    // Schedule fwd3 at tick t0+4 (pops first) and rev3 at tick t0+5 (pops second).
+    {
+        let f = table3.entry_by_key_mut(&fwd3).expect("fwd3");
+        f.last_seen_ns = t0 + 500 * MS; // floor ends at t0 + 31.5 s -> defers into tick t0+31
+        f.expires_after_ns = 4 * SEC;
+    }
+    table3.push_to_wheel(&fwd3, t0);
+    {
+        let r = table3.entry_by_key_mut(&rev3).expect("rev3");
+        r.last_seen_ns = t0 - SEC; // floor ends at t0 + 30.0 s -> reaps at t0 + 31.3 s
+        r.expires_after_ns = 6 * SEC;
+    }
+    table3.push_to_wheel(&rev3, t0);
+
+    let probes3 = Cell::new(0u64);
+    let node_served3 = |_: &SessionKey| {
+        probes3.set(probes3.get() + 1);
+        NodeServedEvidence {
+            handshake_wire: TcpHandshakeState::Established.to_wire(),
+            shared_established: true,
+            shared_incarnation: Some((sid3, 0)),
+            shared_served: Some(100),
+            shared_evidence_max_cadence_ns: Some(cadence),
+            ..NodeServedEvidence::default()
+        }
+    };
+    let ha3 = ha_ctx(&node_served3, &forwards, &epoch);
+    let _ = table3.expire_stale_entries_ha(t0, Some(&ha3));
+    let _ = table3.drain_deltas(usize::MAX);
+
+    probes3.set(0);
+    let reaped3 = table3.expire_stale_entries_ha(t0 + 31_300 * MS, Some(&ha3));
+    let stats3 = table3.last_pop_stats();
+    assert_eq!(reaped3.len(), 1);
+    assert_eq!(reaped3[0].key, rev3);
+    assert_eq!(
+        stats3.pair_completions, 0,
+        "#19037: forward already deferred into now_tick in this pass must not be revisited"
+    );
+    assert_eq!(stats3.re_bucketed, 1);
+    assert_eq!(
+        probes3.get(),
+        2,
+        "#19037: exactly one probe for fwd3 and one for rev3 (no same-pass double probe)"
+    );
+    assert!(table3.entry_by_key(&fwd3).is_some());
+
+    let reaped3_next = table3.expire_stale_entries_ha(t0 + 32_300 * MS, Some(&ha3));
+    let stats3_next = table3.last_pop_stats();
+    assert_eq!(reaped3_next.len(), 1);
+    assert_eq!(reaped3_next[0].key, fwd3);
+    assert_eq!(stats3_next.scanned, 1);
+    assert_eq!(stats3_next.dropped_gone, 0);
+    assert_eq!(stats3_next.dropped_stale, 0);
+    assert_eq!(table3.len(), 0);
+}
+
+/// #19063 + #19037: a `SharedPromote` forward row carrying an active restore
+/// fence hold whose `until_ns` falls later inside `now_tick` (`wheel_tick ==
+/// now_tick`, `now_ns < hold.until_ns`) must be skipped by
+/// `owed_pair_companions` when its reverse half reaps from `now_tick - 1`, so
+/// `promote_fence_step` never takes a premature `(ha.shared_row)(key)` read
+/// before hold end and never duplicates its queued wheel hint.
+#[test]
+fn straddling_pair_skips_active_19063_promote_fence_hold_19037() {
+    let t0 = 1_000 * SEC;
+    let cadence = 13 * SEC;
+    let mut table = SessionTable::new();
+    let forward = udp_key(19_063);
+    let reverse = reverse_session_key(&forward, NatDecision::default());
+
+    let mut fwd_md = metadata();
+    fwd_md.is_reverse = false;
+    assert!(table.install_with_protocol_with_origin(
+        forward.clone(),
+        decision(),
+        fwd_md,
+        SessionOrigin::SharedPromote,
+        t0,
+        crate::ip_proto::PROTO_UDP,
+        0,
+    ));
+    let session_id = table.session_id_for(&forward);
+    assert_ne!(session_id, 0);
+
+    let shared_row = |_key: &SessionKey| {
+        Some(SharedRowIdentity {
+            session_id,
+            packets: 5,
+            last_served_ns: 0,
+        })
+    };
+    let node_served = |_: &SessionKey| NodeServedEvidence::default();
+    let forwards = |_: i32| true;
+    let epoch = |_: i32| 0u32;
+    let ha = ExpireHaContext {
+        node_active: true,
+        forwards_rg: &forwards,
+        epoch_of: &epoch,
+        ceiling_mult: STALE_SYNCED_CEILING_MULT,
+        ceiling_abs_ns: STALE_SYNCED_CEILING_ABS_NS,
+        node_served: &node_served,
+        shared_row: &shared_row,
+        fence_evidence_cadence_ns: cadence,
+    };
+
+    let _ = table.expire_stale_entries_ha(t0, Some(&ha));
+    // Arm the #19063 restore-fence hold at t0 + 61.5 s:
+    // until_ns = t0 + 61.5 s + 13 s + 1 s = t0 + 75.5 s -> wheel_tick = t0 + 75.
+    let arm_ns = t0 + 61_500 * MS;
+    let armed_reaped = table.expire_stale_entries_ha(arm_ns, Some(&ha));
+    assert!(
+        armed_reaped.is_empty(),
+        "premise: forward enters restore-fence hold"
+    );
+    assert_eq!(table.promote_fence_shared_reads_for_test(), 1);
+    let hold = table
+        .promote_fence_hold_for(&forward)
+        .expect("premise: promote fence hold armed");
+    assert_eq!(hold.until_ns, t0 + 75_500 * MS);
+
+    // Install reverse half whose deadline lands in tick t0 + 74 (< now_tick = t0 + 75).
+    let mut rev_md = metadata();
+    rev_md.is_reverse = true;
+    assert!(table.install_with_protocol_with_origin(
+        reverse.clone(),
+        decision(),
+        rev_md,
+        SessionOrigin::SharedPromote,
+        t0 + 14 * SEC,
+        crate::ip_proto::PROTO_UDP,
+        0,
+    ));
+    let _ = table.drain_deltas(usize::MAX);
+
+    // At t0 + 75.3 s (now_tick = t0 + 75 < hold.until_ns = t0 + 75.5 s):
+    // reverse reaps from tick t0 + 74; forward's armed hold has NOT ended yet.
+    let reaped = table.expire_stale_entries_ha(t0 + 75_300 * MS, Some(&ha));
+    let stats = table.last_pop_stats();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].key, reverse);
+    assert_eq!(
+        stats.pair_completions, 0,
+        "#19037/#19063: active promote-fence hold must be skipped before until_ns"
+    );
+    assert_eq!(stats.re_bucketed, 0);
+    assert_eq!(
+        table.promote_fence_shared_reads_for_test(),
+        1,
+        "#19037/#19063: no premature shared_row read before hold end"
+    );
+    assert!(table.entry_by_key(&forward).is_some());
+    assert!(
+        table
+            .drain_deltas(usize::MAX)
+            .into_iter()
+            .all(|d| d.kind != SessionDeltaKind::Close)
+    );
+
+    // Next pass at t0 + 76.3 s (past hold.until_ns): the single queued tick-75
+    // hint pops, takes the single hold-end shared read, reaps forward, and
+    // emits Close.
+    let next_reaped = table.expire_stale_entries_ha(t0 + 76_300 * MS, Some(&ha));
+    let next_stats = table.last_pop_stats();
+    let closes: Vec<SessionKey> = table
+        .drain_deltas(usize::MAX)
+        .into_iter()
+        .filter(|d| d.kind == SessionDeltaKind::Close)
+        .map(|d| d.key)
+        .collect();
+    assert_eq!(next_reaped.len(), 1);
+    assert_eq!(next_reaped[0].key, forward);
+    assert_eq!(closes, vec![forward]);
+    assert_eq!(
+        table.promote_fence_shared_reads_for_test(),
+        2,
+        "#19063: exactly two shared reads total (crossing + hold end)"
+    );
+    assert_eq!(next_stats.scanned, 1);
+    assert_eq!(next_stats.dropped_gone, 0);
+    assert_eq!(next_stats.dropped_stale, 0);
+    assert_eq!(table.len(), 0);
+}
+
+/// Companion key deduplication: when two distinct reaped entries derive the
+/// SAME idle-crossed companion key in `now_tick` (e.g. replaced NAT reverse
+/// rows pointing back to the same forward key), `owed_pair_companions` must
+/// schedule that companion ONCE (`pair_completions == 1`, zero duplicate probes
+/// or re-buckets).
+#[test]
+fn duplicate_companion_keys_are_deduplicated_in_pair_completion_19037() {
+    let t0 = 1_000 * SEC;
+
+    // Case A: UDP forward reaps — deduplicated companion is visited once.
+    {
+        let mut table = SessionTable::new();
+        let forward = udp_key(19_038);
+        let rev1 = SessionKey {
+            src_ip: forward.dst_ip,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            src_port: forward.dst_port,
+            dst_port: 51_001,
+            ..forward.clone()
+        };
+        let rev2 = SessionKey {
+            src_ip: forward.dst_ip,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            src_port: forward.dst_port,
+            dst_port: 51_002,
+            ..forward.clone()
+        };
+        let rev_nat = NatDecision {
+            rewrite_src: Some(forward.dst_ip),
+            rewrite_dst: Some(forward.src_ip),
+            rewrite_src_port: Some(forward.dst_port),
+            rewrite_dst_port: Some(forward.src_port),
+            ..NatDecision::default()
+        };
+        assert_eq!(reverse_session_key(&rev1, rev_nat), forward);
+        assert_eq!(reverse_session_key(&rev2, rev_nat), forward);
+        assert_ne!(rev1, rev2);
+
+        let mut rev_dec = decision();
+        rev_dec.nat = rev_nat;
+        install_udp_half(&mut table, &rev1, rev_dec, true, t0);
+        install_udp_half(&mut table, &rev2, rev_dec, true, t0);
+        install_udp_half(&mut table, &forward, decision(), false, t0 + 1_100 * MS);
+        let _ = table.drain_deltas(usize::MAX);
+        let _ = table.expire_stale_entries(t0);
+
+        let reaped = table.expire_stale_entries(t0 + 61_300 * MS);
+        let stats = table.last_pop_stats();
+        let closes: Vec<SessionKey> = table
+            .drain_deltas(usize::MAX)
+            .into_iter()
+            .filter(|d| d.kind == SessionDeltaKind::Close)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(reaped.len(), 3);
+        assert_eq!(closes, vec![forward]);
+        assert_eq!(
+            stats.pair_completions, 1,
+            "#19037: duplicate companion key must be completed once, not twice"
+        );
+        assert_eq!(stats.dropped_gone, 0);
+        assert_eq!(table.len(), 0);
+    }
+
+    // Case B: TCP forward kept by #18742 floor in `now_tick` — deduplication
+    // prevents a second `node_served` probe and any duplicate re-bucket.
+    {
+        let cadence = 30 * SEC;
+        let window = 5 * SEC;
+        let mut table = SessionTable::new();
+        let forward = key_v4();
+        let rev1 = super::tests::install_forward_reverse_pair(
+            &mut table,
+            &forward,
+            t0,
+            crate::tcp_flags::TCP_SYN,
+        );
+        assert!(
+            table
+                .lookup_with_origin(
+                    &rev1,
+                    t0 + MS,
+                    crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+                )
+                .is_some()
+        );
+        table.account_packet(
+            &rev1,
+            60,
+            crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+            0,
+        );
+        assert!(
+            table
+                .lookup_with_origin(&forward, t0 + 2 * MS, crate::tcp_flags::TCP_ACK)
+                .is_some()
+        );
+        table.account_packet(&forward, 52, crate::tcp_flags::TCP_ACK, 0);
+        let sid = table.session_id_for(&forward);
+
+        // Second reverse row with NAT pointing back to `forward`.
+        let rev2 = SessionKey {
+            src_ip: forward.dst_ip,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+            src_port: forward.dst_port,
+            dst_port: 55_555,
+            ..forward.clone()
+        };
+        let rev2_nat = NatDecision {
+            rewrite_src: Some(forward.dst_ip),
+            rewrite_dst: Some(forward.src_ip),
+            rewrite_src_port: Some(forward.dst_port),
+            rewrite_dst_port: Some(forward.src_port),
+            ..NatDecision::default()
+        };
+        assert_eq!(reverse_session_key(&rev2, rev2_nat), forward);
+        let mut rev2_dec = decision();
+        rev2_dec.nat = rev2_nat;
+        let mut rev2_md = metadata();
+        rev2_md.is_reverse = true;
+        assert!(table.install_with_protocol(
+            rev2.clone(),
+            rev2_dec,
+            rev2_md,
+            t0,
+            crate::ip_proto::PROTO_TCP,
+            crate::tcp_flags::TCP_ACK,
+        ));
+
+        for rev in [&rev1, &rev2] {
+            let r = table.entry_by_key_mut(rev).expect("rev");
+            r.last_seen_ns = t0 - SEC; // floor ends at t0 + 30.0 s (tick t0+30)
+            r.expires_after_ns = window;
+            table.push_to_wheel(rev, t0);
+        }
+        {
+            let f = table.entry_by_key_mut(&forward).expect("fwd");
+            f.last_seen_ns = t0 + 500 * MS; // floor ends at t0 + 31.5 s (tick t0+31)
+            f.expires_after_ns = window;
+        }
+        table.push_to_wheel(&forward, t0 + 500 * MS);
+
+        let probes = Cell::new(0u64);
+        let node_served = |_: &SessionKey| {
+            probes.set(probes.get() + 1);
+            NodeServedEvidence {
+                handshake_wire: TcpHandshakeState::Established.to_wire(),
+                shared_established: true,
+                shared_incarnation: Some((sid, 0)),
+                shared_served: Some(100),
+                shared_evidence_max_cadence_ns: Some(cadence),
+                ..NodeServedEvidence::default()
+            }
+        };
+        let forwards = |_: i32| true;
+        let epoch = |_: i32| 0u32;
+        let ha = ha_ctx(&node_served, &forwards, &epoch);
+
+        let _ = table.expire_stale_entries_ha(t0, Some(&ha));
+        let _ = table.expire_stale_entries_ha(t0 + 6_300 * MS, Some(&ha));
+        let _ = table.drain_deltas(usize::MAX);
+
+        probes.set(0);
+        let reaped = table.expire_stale_entries_ha(t0 + 31_300 * MS, Some(&ha));
+        let stats = table.last_pop_stats();
+        assert_eq!(reaped.len(), 2, "both reverses past floor reap");
+        assert_eq!(
+            stats.pair_completions, 1,
+            "#19037: duplicate companion key must be visited once"
+        );
+        assert_eq!(stats.re_bucketed, 0);
+        assert_eq!(
+            probes.get(),
+            3,
+            "#19037: one probe per reaped reverse plus ONE deduplicated probe for forward"
+        );
+        assert!(table.entry_by_key(&forward).is_some());
+    }
 }
 
 /// #18780 + #19037 combined: a budget-cut pass that reaps straddling pairs

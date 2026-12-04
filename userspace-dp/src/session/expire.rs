@@ -260,6 +260,11 @@ impl SessionTable {
         self.wheel_observe(now_ns);
         let now_tick = now_ns / WHEEL_TICK_NS;
         let mut expired_entries = Vec::new();
+        // #19037: keys popped from `'ticks` and deferred back into `<= now_tick`
+        // (e.g. a #18742 floor ending later inside `now_tick`), skipped by
+        // `owed_pair_companions` so the same call never classifies/probes them
+        // twice. Zero-alloc when empty.
+        let mut deferred_to_now_tick: FxHashSet<SessionKey> = FxHashSet::default();
         let mut pops_left = EXPIRY_PASS_MAX_POPS;
         'ticks: while self.wheel.cursor_tick < now_tick {
             let bucket_idx = bucket_for_tick(self.wheel.cursor_tick);
@@ -309,7 +314,16 @@ impl SessionTable {
                     .pop_front()
                     .expect("bucket length snapshot bounds the iteration");
                 self.last_pop_stats.scanned += 1;
-                self.classify_expiry_hint(key, scheduled_tick, now_ns, ha, &mut expired_entries);
+                self.classify_expiry_hint(
+                    key,
+                    scheduled_tick,
+                    now_ns,
+                    now_tick,
+                    ha,
+                    &mut expired_entries,
+                    false,
+                    Some(&mut deferred_to_now_tick),
+                );
             }
             self.wheel.cursor_tick = self.wheel.cursor_tick.saturating_add(1);
         }
@@ -320,12 +334,28 @@ impl SessionTable {
         // `now_tick`). Each owed companion goes through the SAME classification
         // (`classify_expiry_hint`: HA gate, retention arms, #18742 floor,
         // #19063 restore fence, reap and Close) as in wheel order. Its wheel
-        // hint stays queued and drops lazily as gone/stale when later visited.
+        // hint stays queued (`hint_still_queued = true`) and drops lazily as
+        // gone/stale when later visited, or stays as the single canonical hint
+        // if deferred back into the same tick.
         if !expired_entries.is_empty() {
-            let owed = self.owed_pair_companions(&expired_entries, now_ns, now_tick);
+            let owed = self.owed_pair_companions(
+                &expired_entries,
+                now_ns,
+                now_tick,
+                &deferred_to_now_tick,
+            );
             for (key, scheduled_tick) in owed {
                 self.last_pop_stats.pair_completions += 1;
-                self.classify_expiry_hint(key, scheduled_tick, now_ns, ha, &mut expired_entries);
+                self.classify_expiry_hint(
+                    key,
+                    scheduled_tick,
+                    now_ns,
+                    now_tick,
+                    ha,
+                    &mut expired_entries,
+                    true,
+                    None,
+                );
             }
         }
         let expired = expired_entries.len() as u64;
@@ -338,13 +368,20 @@ impl SessionTable {
     /// Case 1 (gone) / Case 2 (stale) / Case 3 (idle-crossed: HA standby gate,
     /// companion retention, #18742 floor, #16223/#18722/#18742 node evidence,
     /// #19063 restore fence, reap + Close) / Case 4 (still alive: re-bucket).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#17200: wide dataplane signature; internal expiry helper"
+    )]
     fn classify_expiry_hint(
         &mut self,
         key: SessionKey,
         scheduled_tick: u64,
         now_ns: u64,
+        now_tick: u64,
         ha: Option<&ExpireHaContext<'_>>,
         expired_entries: &mut Vec<ExpiredSession>,
+        hint_still_queued: bool,
+        mut deferred_to_now_tick: Option<&mut FxHashSet<SessionKey>>,
     ) {
         // Case 1: entry already removed elsewhere — drop hint.
         let Some(entry) = self.entry_by_key(&key) else {
@@ -446,7 +483,7 @@ impl SessionTable {
                         em.last_seen_ns = now_ns;
                         em.seen_rg_epoch = new_epoch;
                         self.last_pop_stats.healed_on_promote += 1;
-                        self.rebucket_alive_entry(&key, now_ns);
+                        self.rebucket_alive_entry(&key, now_ns, hint_still_queued);
                         return;
                     }
                     StandbyGateDecision::Hold => {
@@ -555,12 +592,14 @@ impl SessionTable {
             if companion_eligible
                 && e_closing
                 && !e_terminal
-                && self.closing_counters_keep_alive(&key, e_nat, now_ns)
+                && self.closing_counters_keep_alive(&key, e_nat, now_ns, hint_still_queued)
             {
                 self.last_pop_stats.kept_alive_by_companion += 1;
                 return;
             }
-            if companion_eligible && self.companion_keeps_alive(&key, e_nat, e_terminal, now_ns) {
+            if companion_eligible
+                && self.companion_keeps_alive(&key, e_nat, e_terminal, now_ns, hint_still_queued)
+            {
                 self.last_pop_stats.kept_alive_by_companion += 1;
                 return;
             }
@@ -606,11 +645,17 @@ impl SessionTable {
                     let retention_floor_ns =
                         e_expires_after_ns.max(cadence_ns.saturating_add(SESSION_GC_INTERVAL_NS));
                     if now_ns.saturating_sub(e_last_seen_ns) < retention_floor_ns {
-                        self.defer_expiry_until(
+                        let deferred_tick = self.defer_expiry_until(
                             &key,
                             now_ns,
                             e_last_seen_ns.saturating_add(retention_floor_ns),
+                            hint_still_queued,
                         );
+                        if deferred_tick <= now_tick
+                            && let Some(deferred) = deferred_to_now_tick.as_deref_mut()
+                        {
+                            deferred.insert(key);
+                        }
                         return;
                     }
                 }
@@ -652,7 +697,13 @@ impl SessionTable {
                     }
                     ev
                 };
-                if self.opening_companion_keeps_alive(&key, e_nat, now_ns, node_evidence) {
+                if self.opening_companion_keeps_alive(
+                    &key,
+                    e_nat,
+                    now_ns,
+                    node_evidence,
+                    hint_still_queued,
+                ) {
                     self.last_pop_stats.kept_alive_by_companion += 1;
                     return;
                 }
@@ -694,11 +745,17 @@ impl SessionTable {
                         );
                         em.last_seen_ns = em.last_seen_ns.max(last_seen_ns);
                         self.last_pop_stats.kept_alive_by_companion += 1;
-                        self.rebucket_alive_entry(&key, now_ns);
+                        self.rebucket_alive_entry(&key, now_ns, hint_still_queued);
                         return;
                     }
                     PromoteFence::Defer { until_ns } => {
-                        self.defer_expiry_until(&key, now_ns, until_ns);
+                        let deferred_tick =
+                            self.defer_expiry_until(&key, now_ns, until_ns, hint_still_queued);
+                        if deferred_tick <= now_tick
+                            && let Some(deferred) = deferred_to_now_tick.as_deref_mut()
+                        {
+                            deferred.insert(key);
+                        }
                         return;
                     }
                     PromoteFence::Close => {}
@@ -814,16 +871,21 @@ impl SessionTable {
             let entry_mut = self
                 .entry_by_key_mut(&key)
                 .expect("entry was just read via entry_by_key; no concurrent mutation");
+            let already_queued = hint_still_queued
+                && new_target_tick == entry_mut.wheel_tick
+                && entry_mut.held_wheel_tick == 0;
             entry_mut.wheel_tick = new_target_tick;
             entry_mut.held_wheel_tick = 0;
             entry_mut.held_wheel_last_seen_ns = 0;
             entry_mut.held_wheel_expires_after_ns = 0;
             entry_mut.held_wheel_first_held_ns = 0;
-            self.wheel.buckets[new_bucket].push_back(WheelEntry {
-                key,
-                scheduled_tick: new_target_tick,
-            });
-            self.last_pop_stats.re_bucketed += 1;
+            if !already_queued {
+                self.wheel.buckets[new_bucket].push_back(WheelEntry {
+                    key,
+                    scheduled_tick: new_target_tick,
+                });
+                self.last_pop_stats.re_bucketed += 1;
+            }
         }
     }
 
@@ -869,14 +931,10 @@ impl SessionTable {
         if let Some(epoch) = epoch {
             entry_mut.seen_rg_epoch = epoch;
         }
-        self.rebucket_alive_entry(key, now_ns);
+        self.rebucket_alive_entry(key, now_ns, false);
         true
     }
 
-    /// Re-bucket an entry whose `last_seen_ns` was refreshed by real
-    /// activity, a companion keepalive, or SELF-HEAL. Leaving the held world
-    /// clears its horizon marker; ordinary AGE/Close deadlines use the main
-    /// timer-wheel target.
     /// #18780 (R7 F1) / #19037: the idle-crossed companions this pass owes
     /// before returning, as `(key, canonical hint tick)`.
     ///
@@ -892,9 +950,11 @@ impl SessionTable {
     /// (`tick == now_tick`) — lets a reply miss locally as `Absent` instead of
     /// `IdleCrossed` and resolve through the still-published shared copy.
     ///
-    /// Owed: the companion of every row this call reaped, if it is still in
-    /// the table, carries a canonical hint, is already idle-crossed at
-    /// `now_ns`, and has `wheel_tick <= now_tick`.
+    /// Owed: the companion of every row this call reaped, deduplicated by key,
+    /// if it is still in the table, carries a canonical hint, is already
+    /// idle-crossed at `now_ns`, has `wheel_tick <= now_tick`, was not already
+    /// deferred into `now_tick` during this call's `'ticks` loop, and does not
+    /// carry an active `#19063` restore-fence hold (`now_ns < hold.until_ns`).
     /// - `idle_crossed` leaves still-live companions untouched (mixed per-zone
     ///   windows or a deadline later inside `now_tick`).
     /// - `tick <= now_tick` covers both due-this-pass budget cuts (`< now_tick`)
@@ -904,6 +964,12 @@ impl SessionTable {
     ///   already explicitly deferred or held to a future tick `> now_tick`
     ///   (#18742 retention floor, #19063 restore fence, #2120 standby HOLD) so
     ///   they are not spuriously re-probed or double-deferred.
+    /// - Skipping active `#19063` holds whose `until_ns` ends later inside
+    ///   `now_tick` avoids a premature `(ha.shared_row)(key)` read before hold
+    ///   end; skipping `deferred_to_now_tick` avoids re-probing a companion
+    ///   that `'ticks` already classified and deferred in this same pass.
+    /// - Deduplicating companion keys ensures two reaped rows deriving the same
+    ///   companion key never classify or probe it twice.
     ///
     /// At most one companion per reaped row, so a call reaps at most
     /// `2 * EXPIRY_PASS_MAX_REAPS` rows.
@@ -912,26 +978,56 @@ impl SessionTable {
         reaped: &[ExpiredSession],
         now_ns: u64,
         now_tick: u64,
+        deferred_to_now_tick: &FxHashSet<SessionKey>,
     ) -> Vec<(SessionKey, u64)> {
         let mut owed = Vec::new();
+        let mut seen: FxHashSet<SessionKey> = FxHashSet::default();
         for row in reaped {
             // The same derivation the retention probe uses: a row's own NAT
             // decision recovers its companion in both directions.
             let companion = reverse_session_key(&row.key, row.decision.nat);
+            if !deferred_to_now_tick.is_empty() && deferred_to_now_tick.contains(&companion) {
+                continue;
+            }
             let Some(entry) = self.entry_by_key(&companion) else {
                 continue;
             };
             let tick = entry.wheel_tick;
             let canonical = entry.held_wheel_tick == 0 || entry.held_wheel_tick == tick;
             let idle_crossed = now_ns.saturating_sub(entry.last_seen_ns) > entry.expires_after_ns;
-            if canonical && idle_crossed && tick <= now_tick {
+            if !(canonical && idle_crossed && tick <= now_tick) {
+                continue;
+            }
+            // #19063: a forward `SharedPromote` row with an armed restore-fence
+            // hold whose `until_ns` ends later inside `now_tick` must wait for
+            // its queued tick-`now_tick` hint rather than taking a premature
+            // `(ha.shared_row)(key)` read before hold end.
+            let active_promote_fence_hold = entry.origin == SessionOrigin::SharedPromote
+                && !entry.metadata.is_reverse
+                && !entry.reset
+                && !(entry.fin_own && entry.fin_peer)
+                && !self.promote_fence_holds.is_empty()
+                && self
+                    .promote_fence_holds
+                    .get(&companion)
+                    .is_some_and(|hold| {
+                        hold.armed_last_seen_ns == entry.last_seen_ns && now_ns < hold.until_ns
+                    });
+            if active_promote_fence_hold {
+                continue;
+            }
+            if seen.insert(companion.clone()) {
                 owed.push((companion, tick));
             }
         }
         owed
     }
 
-    fn rebucket_alive_entry(&mut self, key: &SessionKey, now_ns: u64) {
+    /// Re-bucket an entry whose `last_seen_ns` was refreshed by real
+    /// activity, a companion keepalive, or SELF-HEAL. Leaving the held world
+    /// clears its horizon marker; ordinary AGE/Close deadlines use the main
+    /// timer-wheel target.
+    fn rebucket_alive_entry(&mut self, key: &SessionKey, now_ns: u64, hint_still_queued: bool) {
         let Some(entry) = self.entry_by_key(key) else {
             return;
         };
@@ -942,37 +1038,53 @@ impl SessionTable {
         let Some(entry_mut) = self.entry_by_key_mut(key) else {
             return;
         };
+        let already_queued = hint_still_queued
+            && new_target_tick == entry_mut.wheel_tick
+            && entry_mut.held_wheel_tick == 0;
         entry_mut.wheel_tick = new_target_tick;
         entry_mut.held_wheel_tick = 0;
         entry_mut.held_wheel_last_seen_ns = 0;
         entry_mut.held_wheel_expires_after_ns = 0;
         entry_mut.held_wheel_first_held_ns = 0;
-        self.wheel.buckets[new_bucket].push_back(WheelEntry {
-            key: key.clone(),
-            scheduled_tick: new_target_tick,
-        });
-        self.last_pop_stats.re_bucketed += 1;
+        if !already_queued {
+            self.wheel.buckets[new_bucket].push_back(WheelEntry {
+                key: key.clone(),
+                scheduled_tick: new_target_tick,
+            });
+            self.last_pop_stats.re_bucketed += 1;
+        }
     }
 
     /// Recheck an idle-crossed row at a retention-only deadline. Unlike
     /// `rebucket_alive_entry`, this leaves the configured idle window and
-    /// packet-activity anchor unchanged.
-    fn defer_expiry_until(&mut self, key: &SessionKey, now_ns: u64, deadline_ns: u64) {
+    /// packet-activity anchor unchanged. Returns the scheduled wheel tick.
+    fn defer_expiry_until(
+        &mut self,
+        key: &SessionKey,
+        now_ns: u64,
+        deadline_ns: u64,
+        hint_still_queued: bool,
+    ) -> u64 {
         let scheduled_tick = target_tick_for(now_ns, deadline_ns);
         let bucket = bucket_for_tick(scheduled_tick);
         let entry = self
             .entry_by_key_mut(key)
             .expect("retention defer: entry was just read from the expiry wheel");
+        let already_queued =
+            hint_still_queued && scheduled_tick == entry.wheel_tick && entry.held_wheel_tick == 0;
         entry.wheel_tick = scheduled_tick;
         entry.held_wheel_tick = 0;
         entry.held_wheel_last_seen_ns = 0;
         entry.held_wheel_expires_after_ns = 0;
         entry.held_wheel_first_held_ns = 0;
-        self.wheel.buckets[bucket].push_back(WheelEntry {
-            key: key.clone(),
-            scheduled_tick,
-        });
-        self.last_pop_stats.re_bucketed += 1;
+        if !already_queued {
+            self.wheel.buckets[bucket].push_back(WheelEntry {
+                key: key.clone(),
+                scheduled_tick,
+            });
+            self.last_pop_stats.re_bucketed += 1;
+        }
+        scheduled_tick
     }
 
     fn schedule_held_recheck(
@@ -1034,6 +1146,7 @@ impl SessionTable {
         key: &SessionKey,
         entry_nat: NatDecision,
         now_ns: u64,
+        hint_still_queued: bool,
     ) -> bool {
         let companion_key = reverse_session_key(key, entry_nat);
         let forward_key = {
@@ -1076,7 +1189,7 @@ impl SessionTable {
             return false;
         };
         em.last_seen_ns = now_ns;
-        self.rebucket_alive_entry(key, now_ns);
+        self.rebucket_alive_entry(key, now_ns, hint_still_queued);
         true
     }
 
@@ -1150,6 +1263,7 @@ impl SessionTable {
         entry_nat: NatDecision,
         entry_terminal: bool,
         now_ns: u64,
+        hint_still_queued: bool,
     ) -> bool {
         if entry_terminal {
             return false;
@@ -1207,7 +1321,7 @@ impl SessionTable {
             return false;
         };
         em.last_seen_ns = companion_last_seen;
-        self.rebucket_alive_entry(key, now_ns);
+        self.rebucket_alive_entry(key, now_ns, hint_still_queued);
         true
     }
 
@@ -1256,6 +1370,7 @@ impl SessionTable {
         entry_nat: NatDecision,
         now_ns: u64,
         node_evidence: NodeServedEvidence,
+        hint_still_queued: bool,
     ) -> bool {
         let Some(entry) = self.entry_by_key(key) else {
             return false;
@@ -1367,7 +1482,7 @@ impl SessionTable {
                     });
             if advanced || shared_evidence_recent || sibling_evidence_recent {
                 em.last_seen_ns = now_ns;
-                self.rebucket_alive_entry(key, now_ns);
+                self.rebucket_alive_entry(key, now_ns, hint_still_queued);
                 self.align_node_kept_companion(key, entry_nat, now_ns);
                 return true;
             }
@@ -1408,7 +1523,7 @@ impl SessionTable {
             return false;
         };
         em.last_seen_ns = companion_last_seen;
-        self.rebucket_alive_entry(key, now_ns);
+        self.rebucket_alive_entry(key, now_ns, hint_still_queued);
         true
     }
     /// #18722 (#18742 review): the node-level arm decides for the TUPLE, so
@@ -1464,7 +1579,7 @@ impl SessionTable {
         cm.node_served_last_change_ns = last_change_ns;
         if cm.last_seen_ns < now_ns {
             cm.last_seen_ns = now_ns;
-            self.rebucket_alive_entry(&companion_key, now_ns);
+            self.rebucket_alive_entry(&companion_key, now_ns, true);
         }
     }
 
