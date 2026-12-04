@@ -7,6 +7,9 @@
 #   - pkg/docsref (isHistoricalArchive): skips citations from these files.
 #   - scripts/ci_affected_go_tests.sh (never_read): a change confined to
 #     these paths reads no Go source, so it does not seed every package.
+#     Tracked *.conf/*.set/*.md files outside the two generated history
+#     mirrors still select pkg/config directly for the #18744 cluster-key
+#     census (#19003).
 #
 # Format: one pattern per line. A pattern is an exact repo-relative path,
 # or contains a single "*" matching any (possibly empty) run of characters.

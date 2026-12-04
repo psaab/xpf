@@ -315,6 +315,32 @@ while queue:
             selected.add(importer)
             queue.append(importer)
 
+# #19003: pkg/config cluster-key census (#18744,
+# TestNoTrackedFileCarriesARealClusterKey18744) runs
+# "git ls-files -- *.conf *.set *.md", excluding only the two generated
+# issue/PR history mirrors (censusExempt18744). Those paths can match
+# never_read (historical-archive logs) or sit inside another Go package
+# whose reverse-import closure never reaches pkg/config. Select pkg/config
+# directly without expanding its reverse-importers (no Go API changed).
+cluster_key_census_pkg = "github.com/psaab/xpf/pkg/config"
+cluster_key_census_exts = (".conf", ".set", ".md")
+cluster_key_census_exempt = {
+    "docs/issues/issue-history.md",
+    "docs/issues/pr-history.md",
+}
+if any(
+    path.endswith(cluster_key_census_exts) and path not in cluster_key_census_exempt
+    for path in changed
+):
+    if cluster_key_census_pkg not in packages:
+        print(
+            "cluster-key census package no longer exists; update "
+            "scripts/ci_affected_go_tests.sh: " + cluster_key_census_pkg,
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    selected.add(cluster_key_census_pkg)
+
 print(" ".join(sorted(selected)))
 ')
 fi

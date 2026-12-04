@@ -93,22 +93,106 @@ for p in docsref durationaudit memlockcensus refactoraudit showaudit; do
   contains "$sel" "github.com/psaab/xpf/pkg/$p" "go-only: census pkg/$p appended"
 done
 
-# 4. docs/log-only change: the census packages plus their reverse
-#    dependents (structaudit imports refactoraudit), and nothing else.
-#    This distinguishes the never-read allowlist from the all-seed
-#    fallback: a selector that simply seeds all for non-Go paths fails
-#    this leg, and one that seeds nothing fails it too.
+# 4. docs/log-only Markdown change (#14647, #19003): the census packages plus
+#    their reverse dependents (structaudit imports refactoraudit), PLUS
+#    pkg/config directly (without expanding pkg/config's reverse-importers)
+#    because TestNoTrackedFileCarriesARealClusterKey18744 reads tracked *.md.
+#    This distinguishes the never-read allowlist + cluster-key census rule from
+#    both the all-seed fallback and seeding nothing.
 printf '# selftest\n' > "$tmp/clone/docs/log/14647-selftest.md"
 git -C "$tmp/clone" add docs/log/14647-selftest.md
 git -C "$tmp/clone" commit --quiet -m "selftest: docs/log-only change"
 out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
 [ "$rc" -eq 0 ] && ok "docs/log-only: selector exits 0" || bad "docs/log-only: rc=$rc out=$out"
 sel=${out#Affected Go packages: }
-want="github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
+want="github.com/psaab/xpf/pkg/config github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
 if [ "$sel" = "$want" ]; then
-  ok "docs/log-only: exactly census packages + reverse dependents"
+  ok "docs/log-only (.md): exactly pkg/config + census packages + reverse dependents (#19003)"
 else
-  bad "docs/log-only: want [$want] got [$sel]"
+  bad "docs/log-only (.md): want [$want] got [$sel]"
+fi
+
+# 4-19003. #19003 scoping controls for the cluster-key census ownership rule:
+#   (a) a non-Markdown/conf/set file under docs/log/ stays census-only (no pkg/config);
+#   (b) an exempt generated history mirror (docs/issues/issue-history.md) stays
+#       census-only (no pkg/config);
+#   (c) a package-local Markdown file in an importer of pkg/config
+#       (pkg/policymatch/zz_19003_selftest.md) still selects pkg/config because
+#       #18744 scans all tracked *.md;
+#   (d) the selector's extension tuple and exempt set match cluster_key_census_18744_test.go.
+census_only_want="github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
+
+printf 'plain log note\n' > "$tmp/clone/docs/log/19003-selftest.txt"
+git -C "$tmp/clone" add docs/log/19003-selftest.txt
+git -C "$tmp/clone" commit --quiet -m "selftest: docs/log non-md change"
+out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "docs/log-only (.txt): selector exits 0" || bad "docs/log-only (.txt): rc=$rc out=$out"
+sel=${out#Affected Go packages: }
+if [ "$sel" = "$census_only_want" ]; then
+  ok "docs/log-only (.txt): stays census-only without pkg/config (#19003)"
+else
+  bad "docs/log-only (.txt): want [$census_only_want] got [$sel]"
+fi
+git -C "$tmp/clone" reset --quiet --hard HEAD^
+
+printf '\n<!-- selftest #19003 -->\n' >> "$tmp/clone/docs/issues/issue-history.md"
+git -C "$tmp/clone" add docs/issues/issue-history.md
+git -C "$tmp/clone" commit --quiet -m "selftest: exempt history mirror change"
+out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "exempt issue-history.md: selector exits 0" || bad "exempt issue-history.md: rc=$rc out=$out"
+sel=${out#Affected Go packages: }
+if [ "$sel" = "$census_only_want" ]; then
+  ok "exempt issue-history.md: stays census-only without pkg/config (#19003)"
+else
+  bad "exempt issue-history.md: want [$census_only_want] got [$sel]"
+fi
+git -C "$tmp/clone" reset --quiet --hard HEAD^
+
+printf '# selftest #19003\n' > "$tmp/clone/pkg/policymatch/zz_19003_selftest.md"
+git -C "$tmp/clone" add pkg/policymatch/zz_19003_selftest.md
+git -C "$tmp/clone" commit --quiet -m "selftest: package-local markdown change"
+out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "pkg/policymatch/*.md: selector exits 0" || bad "pkg/policymatch/*.md: rc=$rc out=$out"
+sel=${out#Affected Go packages: }
+contains "$sel" "github.com/psaab/xpf/pkg/config" \
+  "pkg/policymatch/*.md: selects pkg/config for #18744 cluster-key census (#19003)"
+git -C "$tmp/clone" reset --quiet --hard HEAD^
+
+parity_19003=$(python3 - <<'PY'
+import re, sys
+
+sel = open("scripts/ci_affected_go_tests.sh", encoding="utf-8").read()
+go = open("pkg/config/cluster_key_census_18744_test.go", encoding="utf-8").read()
+
+m_sel_ex = re.search(r"cluster_key_census_exempt\s*=\s*\{([^}]*)\}", sel)
+m_go_ex = re.search(r"var censusExempt18744\s*=\s*map\[string\]bool\{([^}]*)\}", go)
+if not m_sel_ex or not m_go_ex:
+    print("MISSING_EXEMPT")
+    sys.exit(0)
+sel_ex = sorted(re.findall(r'"([^"]+)"', m_sel_ex.group(1)))
+go_ex = sorted(re.findall(r'"([^"]+)"\s*:\s*true', m_go_ex.group(1)))
+if sel_ex != go_ex:
+    print(f"EXEMPT_DRIFT sel={sel_ex} go={go_ex}")
+    sys.exit(0)
+
+m_sel_ext = re.search(r"cluster_key_census_exts\s*=\s*\(([^)]*)\)", sel)
+m_go_ls = re.search(r'exec\.Command\("git",\s*"-C",\s*root,\s*"ls-files",\s*"--",([^)]*)\)', go)
+if not m_sel_ext or not m_go_ls:
+    print("MISSING_EXTS")
+    sys.exit(0)
+sel_exts = sorted(re.findall(r'"(\.[^"]+)"', m_sel_ext.group(1)))
+go_exts = sorted(g.lstrip("*") for g in re.findall(r'"(\*\.[^"]+)"', m_go_ls.group(1)))
+if sel_exts != go_exts:
+    print(f"EXT_DRIFT sel={sel_exts} go={go_exts}")
+    sys.exit(0)
+
+print("OK")
+PY
+)
+if [ "$parity_19003" = "OK" ]; then
+  ok "cluster-key census parity: selector exts/exempt match cluster_key_census_18744_test.go (#19003)"
+else
+  bad "cluster-key census parity (#19003): $parity_19003"
 fi
 
 # 4b. (#15241 A58-01) A change to a Go file another package's test reads
