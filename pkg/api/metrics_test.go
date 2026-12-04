@@ -3682,10 +3682,11 @@ func metricHasLabels(pb *dto.Metric, want map[string]string) bool {
 	return true
 }
 
-// #1829 Phase 1: emitCoSSojourn must surface the sojourn trio for
-// EVERY queue row (no gating — a windowed-min 0 is a real "no
-// standing queue" signal, the gate evidence's strongest negative
-// result), with GAUGE typing and (ifindex, queue_id) labels.
+// #1829 Phase 1 / #19024: emitCoSSojourn must surface all four sojourn
+// gauges for EVERY queue row (no gating — a windowed-min 0 is a real
+// "no standing queue" signal, and a window-peak 0 beside a non-zero
+// lifetime peak is a real "no spike in the last publish window" signal),
+// with GAUGE typing and (ifindex, queue_id) labels.
 func TestEmitCoSSojourn_LabelsValuesAndGaugeType(t *testing.T) {
 	c := &xpfCollector{
 		cosSojournEwmaNS: prometheus.NewDesc(
@@ -3724,6 +3725,15 @@ func TestEmitCoSSojourn_LabelsValuesAndGaugeType(t *testing.T) {
 				// zeros (windowed-min 0 = no standing queue;
 				// window-peak 0 = no spike in last publish window).
 				{QueueID: 5},
+				// #19024: queue with a historical lifetime peak (38.5 s)
+				// and a quiet latest publish window (window_peak == 0):
+				// lifetime peak stays high while window_peak emits 0
+				// (must not fall back to lifetime peak or omit the series).
+				{
+					QueueID:             6,
+					SojournPeakNS:       38500000000,
+					SojournWindowPeakNS: 0,
+				},
 			},
 		}},
 	}
@@ -3765,6 +3775,10 @@ func TestEmitCoSSojourn_LabelsValuesAndGaugeType(t *testing.T) {
 		{c.cosSojournPeakNS, "5"}:        0,
 		{c.cosSojournWindowPeakNS, "5"}:  0,
 		{c.cosSojournWindowedMinNS, "5"}: 0,
+		{c.cosSojournEwmaNS, "6"}:        0,
+		{c.cosSojournPeakNS, "6"}:        38500000000,
+		{c.cosSojournWindowPeakNS, "6"}:  0,
+		{c.cosSojournWindowedMinNS, "6"}: 0,
 	}
 	if !reflect.DeepEqual(values, want) {
 		t.Fatalf("sojourn metric values: got %+v, want %+v", values, want)

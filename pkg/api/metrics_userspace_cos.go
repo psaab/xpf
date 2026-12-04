@@ -121,12 +121,13 @@ func (c *xpfCollector) emitCoSLeaseClaimFlow(ch chan<- prometheus.Metric, status
 	}
 }
 
-// #1829 Phase 1: dequeue-time sojourn gauges, emitted unconditionally
-// for every queue row (cardinality = interfaces x queues): a windowed
-// min of 0 is a real "no standing queue in the last ~2 windows"
+// #1829 Phase 1 / #19024: dequeue-time sojourn gauges, emitted
+// unconditionally for every queue row (cardinality = interfaces x queues):
+// a windowed min of 0 is a real "no standing queue in the last ~2 windows"
 // signal — gating on non-zero would make the gate evidence's
-// strongest negative result (queues never stand) invisible. All three
-// are MAX-merged across worker instances and workers upstream (worst
+// strongest negative result (queues never stand) invisible — and a window
+// peak of 0 beside a non-zero lifetime peak signals a quiet publish window.
+// All four are MAX-merged across worker instances and workers upstream (worst
 // instance); see the AGGREGATION contract on the Rust CoSQueueStatus.
 func (c *xpfCollector) emitCoSSojourn(ch chan<- prometheus.Metric, status *dpuserspace.ProcessStatus) {
 	for i := range status.CoSInterfaces {

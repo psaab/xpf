@@ -2907,17 +2907,11 @@ fn build_worker_cos_statuses_max_merges_sojourn_with_staleness() {
     // instance B) is visible in sojourn_window_peak_ns (MAX = 3 ms)
     // even though lifetime sojourn_peak_ns stays at 9 ms.
     let next_t = base + COS_SOJOURN_WINDOW_NS;
-    map_a
-        .get_mut(&80)
-        .unwrap()
-        .queues[0]
+    map_a.get_mut(&80).unwrap().queues[0]
         .telemetry
         .sojourn
         .record(next_t - 3_000_000, next_t);
-    map_b
-        .get_mut(&80)
-        .unwrap()
-        .queues[0]
+    map_b.get_mut(&80).unwrap().queues[0]
         .telemetry
         .sojourn
         .record(next_t - 2_000_000, next_t);
