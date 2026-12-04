@@ -12,6 +12,8 @@ import os
 import re
 import subprocess
 import tempfile
+import time
+import signal
 import threading
 import unittest
 from unittest import mock
@@ -430,9 +432,35 @@ class MoveVerdict(unittest.TestCase):
         self.assertEqual(v, soak.FAIL)
         self.assertIn("v6", why[0])
 
+    def test_traffic_ended_by_the_harness_is_void(self):
+        # #19054: the run's planned end (or the soak's watchdog) left the
+        # window unobserved: VOID, with the reason. So did a generator that
+        # had stopped by itself in an EARLIER move, charged there.
+        for kind in ("iperf", "ping"):
+            for by, cause in (("harness", "the traffic run's planned end came before this window closed"),
+                              ("after", "stopped by itself in move 2, which scored FAIL")):
+                with self.subTest(kind=kind, by=by):
+                    v, why = self.verdict(rec([rgres()], dict(GOOD_TRAFFIC, **{
+                        f"{kind}_covered": False, f"{kind}_uncovered_by": by,
+                        f"{kind}_uncovered_cause": cause})))
+                    self.assertEqual(v, soak.VOID, why)
+                    self.assertTrue(any("did not cover the move window" in w and cause in w for w in why), why)
+
     def test_traffic_generator_death_fails(self):
-        self.assertEqual(self.verdict(rec([rgres()], dict(GOOD_TRAFFIC, iperf_covered=False)))[0], soak.FAIL)
-        self.assertEqual(self.verdict(rec([rgres()], dict(GOOD_TRAFFIC, ping_covered=False)))[0], soak.FAIL)
+        # A generator that stopped by itself, before its planned end and not
+        # by the soak, is a FAIL of the move (#19054 review), as is one whose
+        # cause was not recorded.
+        for kind in ("iperf", "ping"):
+            for by in ("self", None):
+                with self.subTest(kind=kind, by=by):
+                    t = dict(GOOD_TRAFFIC, **{f"{kind}_covered": False})
+                    if by:
+                        t[f"{kind}_uncovered_by"] = by
+                        t[f"{kind}_uncovered_cause"] = "it was last seen running 3.0 s before this window closed"
+                    v, why = self.verdict(rec([rgres()], t))
+                    self.assertEqual(v, soak.FAIL, why)
+                    self.assertTrue(any("did not cover the move window" in w and "the move it stopped in" in w
+                                        for w in why), why)
 
     def test_traffic_ignored_when_disabled(self):
         self.assertEqual(self.verdict(rec([rgres()], {}), traffic=False)[0], soak.PASS)
@@ -533,7 +561,8 @@ class Traffic(unittest.TestCase):
         return "\n".join(lines)
 
     def _iperf(self, anchor, n, dead=None, streams=(5, 7)):
-        lines = []
+        lines = [f"{anchor + 0.002:.6f} " + json.dumps({"event": "start", "data": {"timestamp": {
+            "timesecs": int(anchor), "timemillisecs": int(round(anchor * 1000))}}})]
         for i in range(n):
             st = []
             for sid in streams:
@@ -614,6 +643,17 @@ class FakeClock:
 
 
 class Proc:
+    """A fake generator process. Like Popen.poll(), poll() says whether it
+    still runs, from the fake generator's lifetime. The soak reads liveness
+    from the generators' output (#19054 review); poll() keeps the fake
+    faithful to Popen, so earlier soaks that polled run against it too."""
+
+    def __init__(self, alive=None):
+        self.alive = alive
+
+    def poll(self):
+        return None if self.alive is None or self.alive() else 0
+
     def wait(self, timeout=None):
         return 0
 
@@ -668,6 +708,15 @@ class FakeCluster:
     0.3 s after that move's CLI: "gap" (a 1.5 s outage of ping and every
     stream), "stall" (stream 7 stalls 2.5 s), "die" (stream 7 stops for good).
     """
+
+    # A real generator starts after the soak launches it (an incus exec,
+    # iperf3's connect): its output, and the -t/-w it counts, begin this
+    # long after the launch (#19054 review, rounds 2-3).
+    GEN_START_DELAY_S = 0.15
+    # iperf3 stamps its `start` event when it connects, this long before the
+    # test start its interval offsets count from.
+    IPERF_CONNECT_LEAD_S = 0.01
+    IPERF_SIGINT = "interrupt - the client has terminated by signal Interrupt(2)"
 
     def __init__(self, clock, owner, skew_s=0.0, cli_rc_on_error=0, lag_polls=0, lan_off=3.0,
                  stuck_traffic=False, revert_after_s=None, dual_after_land=False, helper_lie=False,
@@ -729,6 +778,12 @@ class FakeCluster:
         self.moves_seen = 0
         self.counters = {0: {}, 1: {}}
         self.files = {}
+        self.ping_O = {}
+        self.heartbeats = 0
+        self.watchdog_limit_s = None
+        self.watchdog_start_out = "watchdog-running"
+        self.watchdog_marker = None
+        self.watchdog_rc = 0
         self.gen_start = None
         self.last_emit = None
         self.udp_probe_started_at = None
@@ -745,6 +800,13 @@ class FakeCluster:
         self.udp_probe_snapshot_count = 0
         self.ping_seq = {}
         self.iv_index = {}
+        self.gen_t0 = {}        # (kind, fam) -> when its output starts (fake clock)
+        self.gen_end = {}       # (kind, fam) -> when its output stops
+        self.planned_end = {}   # (kind, fam) -> when its own -t/-w runs out
+        self.gen_events = set()  # (kind, fam, "start"|"end") already written
+        self.killed = set()     # generators that did not reach their -t/-w
+        self.reader_delay = 0.002  # the LAN-side reader's arrival-stamp delay
+        self.watchdog_token = None
         self.events = []  # (lan_t0, lan_t1, kind)
         self._status_lock = threading.Lock()
         self.v6_neigh_initial = None
@@ -1015,18 +1077,81 @@ class FakeCluster:
         kind = "iperf" if "iperf3" in script else "ping"
         fam = "v6" if " -6 " in script else "v4"
         self.files[(kind, fam)] = outfile
+        if kind == "ping":
+            self.ping_O[fam] = " -O " in script
         if self.gen_start is None:
             self.target_prepared_when_generators_started = self.target_prepared
             self.gen_start = self.last_emit = self.clock_.t
+        t0 = self.clock_.t + self.GEN_START_DELAY_S
+        self.gen_t0[(kind, fam)] = t0
+        # #19054: the generator stops by itself after its own -t/-w seconds,
+        # counted from its own start.
+        m = re.search(r" -t (\d+) " if kind == "iperf" else r" -w (\d+) ", script)
+        if m:
+            self.gen_end[(kind, fam)] = self.planned_end[(kind, fam)] = t0 + int(m.group(1))
         if kind == "iperf" and self.busy_iperf:
             with open(outfile, "a") as f:
-                f.write(f"{self.clock_.t + self.lan_off:.6f} " + json.dumps(
+                f.write(f"{self._stamp(self.clock_.t)} " + json.dumps(
                     {"event": "error", "data": "error - the server is busy running a test. try again later"}) + "\n")
-        return Proc(), open(os.devnull, "w")
+        return Proc(alive=lambda k=kind, f=fam: self._gen_alive(k, f)), open(os.devnull, "w")
+
+    def _gen_alive(self, kind, fam):
+        if self.gen_start is None or (kind == "iperf" and self.busy_iperf):
+            return False
+        return self.clock_.t < self.gen_end.get((kind, fam), float("inf"))
+
+    def _stamp(self, at):
+        """The LAN reader's stamp for a line written at fake time `at`: its
+        wall clock (the LAN clock), then its monotonic clock (the fake clock)
+        read just before and after."""
+        m = at + self.reader_delay
+        if not hasattr(soak, "parse_arrival"):
+            return f"{m + self.lan_off:.6f}"  # the reader before the D1 correction (for RED)
+        return f"{m + self.lan_off:.6f}@{m:.6f}:{m:.6f}"
+
+    def _iperf_event(self, fam, at, event, data):
+        """Write an iperf3 event that happened at fake time `at`."""
+        with open(self.files[("iperf", fam)], "a") as f:
+            f.write(f"{self._stamp(at)} " + json.dumps({"event": event, "data": data}) + "\n")
+
+    def sigint(self, kinds, at):
+        """The harness's SIGINT at fake time `at`: iperf3 reports it and its
+        end, as iperf3 3.22 does; each listed generator's output stops."""
+        for kind, fam in kinds:
+            self.gen_end[(kind, fam)] = min(self.gen_end.get((kind, fam), float("inf")), at)
+            self.killed.add((kind, fam))
+            if kind == "iperf":
+                self._iperf_event(fam, at, "error", self.IPERF_SIGINT)
+                self._iperf_event(fam, at, "end", {})
 
     def lan_sh(self, script):
+        # The soak's stop: it records which generators were running, then
+        # SIGINTs them (generator_stop_script).
+        self.lan_scripts = getattr(self, "lan_scripts", []) + [script]
+        if self.gen_start is None:
+            return 0, ""
+        now = self.clock_.t
+        up = sorted((kind, fam) for kind, fam in self.files if self._gen_alive(kind, fam))
+        self.sigint(up, now)
         self.gen_start = None  # generators stopped
-        return 0, ""
+        return 0, f"STOPPED {now + self.lan_off:.6f}" + "".join(f" {k}{f}" for k, f in up) + "\n"
+
+    def start_traffic_watchdog(self, run_id, limit_s, token=None):
+        self.watchdog_token = token
+        self.watchdog_limit_s = limit_s
+        self.watchdog_started_before_generators = self.gen_start is None
+        return 0, self.watchdog_start_out
+
+    def traffic_heartbeat(self, run_id):
+        self.heartbeats += 1
+
+    def traffic_watchdog_fired(self, run_id):
+        if not hasattr(soak, "parse_watchdog_marker"):
+            # The soak before #19054's round-2 fold read only the marker's
+            # text (its IncusCluster ignored the rc), so earlier soaks run
+            # against this fake for RED, as they did against the real one.
+            return self.watchdog_marker or None
+        return self.watchdog_rc, self.watchdog_marker or ""
 
     # -- node-side host-originated probes (#19050) ----------------------
 
@@ -1099,19 +1224,28 @@ class FakeCluster:
         for (kind, fam), path in list(self.files.items()):
             if kind == "iperf" and self.busy_iperf:
                 continue
+            t0 = self.gen_t0[(kind, fam)]
+            t_gen = min(t, self.gen_end.get((kind, fam), t))
+            if kind == "iperf" and t >= t0 and (kind, fam, "start") not in self.gen_events:
+                self.gen_events.add((kind, fam, "start"))
+                stamp = t0 - self.IPERF_CONNECT_LEAD_S + self.lan_off
+                self._iperf_event(fam, t0, "start", {"timestamp": {
+                    "timesecs": int(stamp), "timemillisecs": int(stamp * 1000)}})
             with open(path, "a") as f:
                 if kind == "ping":
                     seq = self.ping_seq.get(fam, 0)
-                    while self.gen_start + (seq + 1) * 0.01 <= t:
+                    while t0 + (seq + 1) * 0.01 <= t_gen:
                         seq += 1
-                        ts = self.gen_start + seq * 0.01 + self.lan_off
+                        ts = t0 + seq * 0.01 + self.lan_off
                         if not self._in(ts, "gap"):
                             f.write(f"[{ts:.6f}] 64 bytes from x: icmp_seq={seq % 65536} ttl=63 time=0.1 ms\n")
+                        elif self.ping_O.get(fam):  # ping -O reports each unanswered probe
+                            f.write(f"[{ts:.6f}] no answer yet for icmp_seq={seq % 65536}\n")
                     self.ping_seq[fam] = seq
                 else:
                     i = self.iv_index.get(fam, 0)
-                    while self.gen_start + (i + 1) * 0.1 <= t:
-                        mid = self.gen_start + i * 0.1 + 0.05 + self.lan_off
+                    while t0 + (i + 1) * 0.1 <= t_gen + 1e-9:
+                        mid = t0 + i * 0.1 + 0.05 + self.lan_off
                         gap = self._in(mid, "gap")
                         st = []
                         for sid in (5, 7, 9):
@@ -1121,14 +1255,19 @@ class FakeCluster:
                         ev = {"event": "interval", "data": {"streams": st, "sum": {
                             "start": i * 0.1, "end": (i + 1) * 0.1,
                             "bits_per_second": sum(s["bits_per_second"] for s in st), "omitted": False}}}
-                        f.write(f"{self.gen_start + (i + 1) * 0.1 + self.lan_off + 0.002:.6f} {json.dumps(ev)}\n")
+                        f.write(f"{self._stamp(t0 + (i + 1) * 0.1)} {json.dumps(ev)}\n")
                         i += 1
                     self.iv_index[fam] = i
+            end = self.planned_end.get((kind, fam))
+            if (kind == "iperf" and end is not None and t >= end and (kind, fam) not in self.killed
+                    and (kind, fam, "end") not in self.gen_events):
+                self.gen_events.add((kind, fam, "end"))  # its -t ran out
+                self._iperf_event(fam, end, "end", {})
 
 
 def run_fake(cluster, clock, moves=6, rgs="2", issuer=0, sleep_s=5.0, traffic=True, helper_check=True,
              v6=False, restore=True, files=None, strict_cost=False, managed_v6=None, form=soak.FORM_TARGETED,
-             expect_transfer=False, routed=None, host4=False):
+             expect_transfer=False, routed=None, host4=False, traffic_s=None, now_fn=None):
     with tempfile.TemporaryDirectory() as d:
         cfg = soak.Config(moves=moves, sleep_s=sleep_s, rgs=rgs, issuer=issuer, traffic=traffic, form=form,
                           helper_check=helper_check, restore=restore, strict_cost=strict_cost,
@@ -1138,9 +1277,11 @@ def run_fake(cluster, clock, moves=6, rgs="2", issuer=0, sleep_s=5.0, traffic=Tr
                           target4="172.16.80.200", target6="2001:db8::200" if v6 else "",
                           lan_vip4="10.0.61.1", routed=list(routed or []),
                           host4_target="172.16.100.200" if host4 else "",
-                          host4_anchor="172.16.50.1" if host4 else "")
+                          host4_anchor="172.16.50.1" if host4 else "",
+                          **({"traffic_s": traffic_s} if traffic_s is not None else {}))
         logs = []
-        rc = soak.Soak(cfg, cluster, now_fn=clock.now, sleep_fn=clock.sleep, log=logs.append).run()
+        kw = {"mono_fn": clock.now} if now_fn is not None else {}
+        rc = soak.Soak(cfg, cluster, now_fn=now_fn or clock.now, sleep_fn=clock.sleep, log=logs.append, **kw).run()
         with open(os.path.join(d, "result.json")) as f:
             res = json.load(f)
         if files is not None:
@@ -2710,7 +2851,6 @@ class DualSampleReporting19041(unittest.TestCase):
         self.assertNotIn("dual_samples=", "\n".join(logs))
 
 
-
 R4 = soak.RoutedProbe("r4", "172.16.100.200", "v4", 0.01, True)
 R6 = soak.RoutedProbe("r6", "2001:4860:4860::8888", "v6", 0.1, False)
 
@@ -3342,6 +3482,1202 @@ class ManualHoldTeardown18757(unittest.TestCase):
         self.assertIn("node1 RG0", msg)
         self.assertIn("could not verify Manual failover state", msg)
         self.assertIn("node0 status read failed (incus transport timeout)", msg)
+
+
+class SlowCliCluster(FakeCluster):
+    """Every move CLI takes `cli_extra_s` more fake seconds: moves slower
+    than the pre-#19054 traffic estimate (sleep + converge + 4 s per move)."""
+
+    cli_extra_s = 20.0
+
+    def cli(self, node, cmd):
+        self.clock_.sleep(self.cli_extra_s)
+        return super().cli(node, cmd)
+
+
+class TrafficCoverage19054(unittest.TestCase):
+    """#19054: a move window the traffic generators did not cover is VOID,
+    never PASS, COST or FAIL, and the default run length covers moves slower
+    than the old estimate."""
+
+    def uncovered(self, res):
+        return [m for m in res["moves"]
+                if any(not (t.get("ping_covered") and t.get("iperf_covered"))
+                       for t in (m.get("traffic") or {}).values())]
+
+    def test_no_uncovered_move_is_scored(self):
+        # The traffic is told to run 12 s; the run needs about 3 x 6 s.
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=3, traffic_s=12)
+        gone = self.uncovered(res)
+        self.assertTrue(gone, "the fixture must leave at least one window uncovered")
+        for m in gone:
+            self.assertEqual(m["verdict"], "VOID", m["reasons"])
+            self.assertTrue(any("did not cover the move window" in r and "unscored" in r for r in m["reasons"]),
+                            m["reasons"])
+            self.assertTrue(any("planned end came before this window closed" in r for r in m["reasons"]),
+                            m["reasons"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(res["summary"]["counts"]["FAIL"], 0, res["summary"])
+
+    def test_moves_slower_than_the_old_estimate_stay_covered(self):
+        # 6 moves of ~26 s each: the pre-#19054 run length (6 x 14 + 60 =
+        # 144 s) expires before the last window; the new default does not.
+        clock = FakeClock()
+        c = SlowCliCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=6)
+        self.assertEqual(self.uncovered(res), [])
+        self.assertEqual(rc, 0, res["summary"])
+        self.assertGreaterEqual(res["preflight"]["traffic_s"], 6 * soak.TRAFFIC_S_PER_MOVE_CAP)
+
+
+class Rg1DualDuringRg2Landing(FakeCluster):
+    """Codex's #19055 reproduction: after RG2's move CLI, each node's next
+    status read claims RG1 too, so the first sample of RG2's landing poll
+    reads RG1 primary on both nodes. RG1 already landed on node1."""
+
+    def cli(self, node, cmd):
+        out = super().cli(node, cmd)
+        if "redundancy-group 2" in cmd:
+            self.rg1_dual_next = {0, 1}
+        return out
+
+    def status(self, node):
+        if node in getattr(self, "rg1_dual_next", set()):
+            self.rg1_dual_next.discard(node)
+            with self._status_lock:
+                self._apply_time(self.clock_.t)
+                view = status_text({**self.owner, 1: node}, node)
+            self.clock_.sleep(self.STATUS_READ_S)
+            return view
+        return super().status(node)
+
+
+class OtherRgsDuringLandingPoll19055(unittest.TestCase):
+    """#19055: with several RGs moved per move, every landing-poll sample
+    scores dual-active for every RG the run moves."""
+
+    def test_an_earlier_rgs_dual_active_during_a_later_landing_poll_fails(self):
+        clock = FakeClock()
+        c = Rg1DualDuringRg2Landing(clock, {1: 0, 2: 0})
+        rc, res, _ = run_fake(c, clock, moves=1, rgs="1,2")
+        move = res["moves"][0]
+        rg1 = [r for r in move["rgs"] if r["rg"] == 1][0]
+        self.assertTrue(rg1["dual_active"], rg1)
+        self.assertEqual(rg1["dual_samples"], 1)
+        self.assertIn("during RG2's landing poll", rg1["dual_detail"])
+        self.assertEqual(move["verdict"], "FAIL", move["reasons"])
+        self.assertTrue(any(r.startswith("RG1 dual-active") for r in move["reasons"]), move["reasons"])
+        self.assertEqual(rc, 1)
+
+    def test_a_clean_two_rg_move_has_no_dual_sample(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {1: 0, 2: 0})
+        rc, res, _ = run_fake(c, clock, moves=2, rgs="1,2")
+        self.assertEqual(rc, 0, res["summary"])
+        self.assertEqual(res["summary"]["dual_samples"], 0)
+
+    def test_a_later_rgs_dual_active_seen_early_is_kept(self):
+        # RG2 (moved second) claims both primaries during RG1's landing poll:
+        # the reading waits for RG2's result.
+        class Rg2DualDuringRg1(FakeCluster):
+            def cli(self, node, cmd):
+                out = super().cli(node, cmd)
+                if "redundancy-group 1" in cmd:
+                    self.rg2_dual_next = {0, 1}
+                return out
+
+            def status(self, node):
+                if node in getattr(self, "rg2_dual_next", set()):
+                    self.rg2_dual_next.discard(node)
+                    with self._status_lock:
+                        self._apply_time(self.clock_.t)
+                        view = status_text({**self.owner, 2: node}, node)
+                    self.clock_.sleep(self.STATUS_READ_S)
+                    return view
+                return super().status(node)
+        clock = FakeClock()
+        c = Rg2DualDuringRg1(clock, {1: 0, 2: 0})
+        rc, res, _ = run_fake(c, clock, moves=1, rgs="1,2")
+        rg2 = [r for r in res["moves"][0]["rgs"] if r["rg"] == 2][0]
+        self.assertTrue(rg2["dual_active"], rg2)
+        self.assertIn("during RG1's landing poll", rg2["dual_detail"])
+        self.assertEqual(rc, 1)
+
+
+class LateGapCluster(FakeCluster):
+    """Codex's #19056 reproduction. The move's traffic has a 1.51 s outage
+    (ping and every stream) late in the window, and the controller's wall
+    clock steps back 3 s one second after the move CLI returns. The LAN
+    host's clock does not step."""
+
+    def cli(self, node, cmd):
+        out = super().cli(node, cmd)
+        lan_now = self.clock_.t + self.lan_off
+        self.events.append((lan_now + 3.4, lan_now + 4.91, "gap"))
+        self.step_at = self.clock_.t + 1.0
+        return out
+
+
+class WallClockStep19056(unittest.TestCase):
+    """#19056: traffic windows are anchored on the monotonic clock."""
+
+    def run_step(self, step_s):
+        clock = FakeClock()
+        c = LateGapCluster(clock, {2: 0})
+
+        def wall():
+            stepped = getattr(c, "step_at", None) is not None and clock.t >= c.step_at
+            return clock.now() - (step_s if stepped else 0.0)
+        return run_fake(c, clock, moves=1, now_fn=wall)
+
+    def test_a_backward_wall_step_cannot_hide_a_late_outage(self):
+        rc, res, _ = self.run_step(3.0)
+        move = res["moves"][0]
+        self.assertEqual(move["verdict"], "FAIL", move["reasons"])
+        self.assertTrue(any("ping gap" in r for r in move["reasons"]), move["reasons"])
+        self.assertTrue(any("aggregate outage" in r for r in move["reasons"]), move["reasons"])
+        self.assertEqual(rc, 1)
+
+    def test_control_without_a_step_also_fails(self):
+        rc, res, _ = self.run_step(0.0)
+        self.assertEqual(res["moves"][0]["verdict"], "FAIL")
+
+    def test_lan_time_maps_the_monotonic_clock_onto_the_lan_clock(self):
+        # In production the monotonic clock is nowhere near the wall clock.
+        # After the preflight, a monotonic moment must land on the LAN
+        # host's clock.
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        cfg = soak.Config(rgs="2", traffic=False, helper_check=False)
+        s = soak.Soak(cfg, c, now_fn=clock.now, sleep_fn=clock.sleep,
+                      log=lambda *_: None, mono_fn=lambda: clock.t + 1000.0)
+        why, _ = s.preflight()
+        self.assertIsNone(why)
+        clock.sleep(2.0)
+        self.assertAlmostEqual(s.lan_time(s.now()), clock.t + c.lan_off, places=2)
+
+    def test_a_wall_step_during_the_preflight_offset_cannot_hide_an_outage(self):
+        # Codex's #19056 review finding 3: the controller wall clock steps
+        # back 3 s right after the first LAN-clock sample, and the later
+        # samples are slower, so the first (pre-step) sample stays the
+        # minimum-RTT one. The late outage must FAIL either way.
+        class PreflightStep(LateGapCluster):
+            lan_reads = 0
+            step = 0.0
+            stepped = False
+
+            def clock(self, ref):
+                if ref == self.lan:
+                    self.lan_reads += 1
+                    if self.lan_reads > 1:
+                        self.clock_.sleep(0.02)
+                return super().clock(ref)
+
+        for jump in (0.0, -3.0):
+            with self.subTest(jump=jump):
+                clock = FakeClock()
+                c = PreflightStep(clock, {2: 0})
+
+                def wall():
+                    result = clock.now() + c.step
+                    if c.lan_reads == 1 and not c.stepped:
+                        c.stepped = True
+                        c.step = jump
+                    return result
+                rc, res, _ = run_fake(c, clock, moves=1, now_fn=wall, restore=False)
+                self.assertEqual(res["moves"][0]["verdict"], "FAIL", res["moves"][0]["reasons"])
+
+
+class SlowHelperCluster(FakeCluster):
+    """Each helper read takes 1 fake second, so at SOAK_SLEEP=2 the landing
+    poll plus the helper reads use up the whole post-landing window
+    (#19061)."""
+
+    def helper(self, node):
+        self.clock_.sleep(1.0)
+        return super().helper(node)
+
+
+class ZeroSampleWindow19061(unittest.TestCase):
+    """#19061: every post-landing window takes at least one sample, so the
+    next move's precondition is never an older move's reading."""
+
+    def test_a_used_up_window_still_samples_and_the_next_move_is_not_void(self):
+        clock = FakeClock()
+        c = SlowHelperCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=4, sleep_s=2.0)
+        self.assertEqual(res["summary"]["counts"]["VOID"], 0, [m["reasons"] for m in res["moves"]])
+        for m in res["moves"]:
+            r = m["rgs"][0]
+            self.assertGreaterEqual(r["window_samples"], 1, m)
+            self.assertTrue(r["window_extended"], m)  # the fixture uses the window up every time
+            self.assertEqual(r["pre_owner"], 1 - r["target"], m)
+        self.assertEqual(rc, 0, res["summary"])
+
+    def test_a_normal_window_samples_several_times_without_extension(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=2)
+        for m in res["moves"]:
+            self.assertGreater(m["rgs"][0]["window_samples"], 1)
+            self.assertFalse(m["rgs"][0]["window_extended"])
+
+
+class LastMoveLateStall(FakeCluster):
+    """G1's #19062 shape: on the LAST move, stream 7 stalls from 1.5 s after
+    the CLI returns until 6.0 s after it: a 4.5 s stall that recovers, as
+    the same stream did on every other move."""
+
+    last_move = 1
+
+    def cli(self, node, cmd):
+        out = super().cli(node, cmd)
+        if self.moves_seen == self.last_move:
+            lan_now = self.clock_.t + self.lan_off
+            self.events.append((lan_now + 1.5, lan_now + 6.0, "stall"))
+        return out
+
+
+class FinalMoveTail19062(unittest.TestCase):
+    """#19062: the traffic runs past the last window long enough for a stall
+    there to show its recovery. A stall the traffic stop cuts before the
+    COST cap is VOID, never 'never recovered'."""
+
+    def test_a_recovering_stall_in_the_last_window_is_a_cost_not_a_fail(self):
+        clock = FakeClock()
+        c = LastMoveLateStall(clock, {2: 0})
+        c.last_move = 2
+        rc, res, _ = run_fake(c, clock, moves=2, sleep_s=2.0)
+        last = res["moves"][-1]
+        self.assertEqual(last["verdict"], "COST", last["reasons"])
+        self.assertTrue(any("stream 7 stalled" in r and "recovered" in r for r in last["reasons"]), last["reasons"])
+        self.assertEqual(last["traffic"]["v4"]["died_streams"], [])
+        self.assertEqual(rc, 0, res["summary"])
+
+    def test_a_stall_cut_by_the_traffic_stop_before_the_cap_is_void(self):
+        # The traffic run is told to end about 1.7 s after the last window,
+        # while stream 7 is 2.4 s into its stall: covered, but cut.
+        clock = FakeClock()
+        c = LastMoveLateStall(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=1, sleep_s=2.0, traffic_s=8)
+        last = res["moves"][-1]
+        v4 = last["traffic"]["v4"]
+        self.assertTrue(v4["iperf_covered"] and v4["ping_covered"], v4)  # the fixture's precondition
+        self.assertEqual(v4["cut_streams"], [7], v4)
+        self.assertEqual(v4["died_streams"], [], v4)
+        self.assertEqual(last["verdict"], "VOID", last["reasons"])
+        self.assertTrue(any("recovery was not observable" in r for r in last["reasons"]), last["reasons"])
+        self.assertEqual(rc, 2)
+
+    def test_a_stall_that_outlasts_the_cap_still_fails(self):
+        # Stream 7 stalls from 1.5 s after the last CLI and never comes back.
+        class NeverRecovers(FakeCluster):
+            def cli(self, node, cmd):
+                out = super().cli(node, cmd)
+                lan_now = self.clock_.t + self.lan_off
+                self.events.append((lan_now + 1.5, float("inf"), "stall"))
+                return out
+        clock = FakeClock()
+        c = NeverRecovers(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=1, sleep_s=2.0)
+        last = res["moves"][-1]
+        self.assertEqual(last["traffic"]["v4"]["died_streams"], [7])
+        self.assertEqual(last["verdict"], "FAIL", last["reasons"])
+        self.assertTrue(any("never recovered" in r for r in last["reasons"]), last["reasons"])
+
+
+class Blackhole(FakeCluster):
+    """Codex's #19054 review finding 2: 0.3 s after the move CLI returns,
+    the dataplane stops delivering ping and TCP for good, and the UDP probe
+    loses its replies. The generators keep running."""
+
+    def cli(self, node, cmd):
+        out = super().cli(node, cmd)
+        self.events.append((self.clock_.t + self.lan_off + 0.3, float("inf"), "gap"))
+        return out
+
+
+class GeneratorLifetime19054(unittest.TestCase):
+    """#19054 review: coverage is the generators' lifetime through the
+    window END (from their own output, not from what the traffic
+    delivered)."""
+
+    def test_a_generator_that_ends_before_the_window_closes_does_not_cover_it(self):
+        # Codex finding 1: traffic_s=9 ends both generators about 0.4 s
+        # before the only window closes. Judged against the fake's actual
+        # generator end, not against the coverage flags under test.
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=1, traffic_s=9, restore=False)
+        m = res["moves"][0]
+        gen_end_lan = c.gen_end[("iperf", "v4")] + c.lan_off
+        self.assertLess(gen_end_lan, m["t_next_lan"])  # the fixture's premise
+        self.assertNotIn(m["verdict"], ("PASS", "COST"), m["reasons"])
+        self.assertFalse(m["traffic"]["v4"]["ping_covered"] and m["traffic"]["v4"]["iperf_covered"])
+        self.assertTrue(any("did not cover the move window" in r for r in m["reasons"]), m["reasons"])
+        # It ended at its plan: the harness's end, so VOID (R16).
+        self.assertEqual(m["verdict"], "VOID", m["reasons"])
+        self.assertTrue(any("planned end" in r for r in m["reasons"]), m["reasons"])
+
+    def test_a_blackhole_with_live_generators_fails(self):
+        # Codex finding 2: live generators, nothing delivered. That is a
+        # dataplane failure, not "the generator stopped".
+        clock = FakeClock()
+        c = Blackhole(clock, {2: 0}, faults={1: "udp-lost"})
+        rc, res, _ = run_fake(c, clock, moves=1, restore=False)
+        m = res["moves"][0]
+        v4 = m["traffic"]["v4"]
+        self.assertTrue(v4["ping_covered"] and v4["iperf_covered"], v4)
+        self.assertEqual(m["verdict"], "FAIL", m["reasons"])
+        why = " | ".join(m["reasons"])
+        self.assertIn("ping gap", why)
+        self.assertIn("aggregate outage", why)
+        self.assertIn("never recovered", why)
+        self.assertIn("UDP probe LOST", why)
+        self.assertEqual(rc, 1)
+
+
+class VoidNeverOverridesFail19062(unittest.TestCase):
+    """#19062 review: VOID means "cannot judge". Any evidence that proves a
+    FAIL, on any stream or probe, gives FAIL whatever VOID reasons the move
+    also has."""
+
+    B = soak.Budget()
+
+    def test_a_cut_stall_does_not_suppress_another_streams_proven_failure(self):
+        # Codex finding 4: window [0, 18), traffic through 20 s. Stream 5 is
+        # stalled from 1 s on (19 s, past the cap), stream 7 from 15 s on
+        # (cut at 5 s), stream 9 and ping healthy throughout.
+        ivs = []
+        for i in range(200):
+            ts = i / 10
+            streams = {5: 0.0 if ts >= 1 else 2e9, 7: 0.0 if ts >= 15 else 2e9, 9: 2e9}
+            ivs.append((ts, ts + 0.1, streams, sum(streams.values())))
+        replies = [(i / 100, i) for i in range(2001)]
+        stalls, agg = soak.stream_stalls(ivs, self.B.low_bps)
+        facts = soak.traffic_for_window(0, 18, soak.ping_gaps(replies), replies, stalls, agg, ivs, self.B)
+        self.assertTrue(facts["ping_covered"] and facts["iperf_covered"])
+        self.assertEqual((facts["died_streams"], facts["cut_streams"]), ([5], [7]))
+        verdict, why = soak.move_verdict(rec([rgres()], facts), self.B, True)
+        self.assertEqual(verdict, soak.FAIL, why)
+        self.assertTrue(any("[5]" in w and "never recovered" in w for w in why), why)
+        self.assertTrue(any(w.startswith("VOID evidence:") and "[7]" in w for w in why), why)
+
+    def test_any_fail_evidence_beats_any_void_reason(self):
+        # Property: every pairing of one FAIL evidence with one VOID reason
+        # is a FAIL.
+        fails = {
+            "died stream": lambda r, t: t.update(died_streams=[7], worst_stall_ms=12000.0, worst_stall_stream=7),
+            "closed ping gap": lambda r, t: t.update(ping_max_gap_ms=1500.0),
+            "aggregate outage": lambda r, t: t.update(agg_worst_ms=1500.0),
+            "several streams stalled": lambda r, t: t.update(stalled_streams=[5, 9], worst_stall_ms=3000.0),
+            "dual-active": lambda r, t: setattr(r, "dual_active", True),
+            "CLI error": lambda r, t: setattr(r, "cli_class", soak.CLI_ERROR),
+            "did not land": lambda r, t: setattr(r, "landed_s", None),
+            "UDP LOST": "LOST",
+        }
+        voids = {
+            "ping uncovered": lambda r, t, m: t.update(ping_covered=False, ping_uncovered_by="harness"),
+            "iperf uncovered": lambda r, t, m: t.update(iperf_covered=False, iperf_uncovered_by="harness"),
+            "cut stream": lambda r, t, m: t.update(cut_streams=[9]),
+            "UDP VOID": "VOID",
+            "fallback": lambda r, t, m: setattr(r, "cli_class", soak.CLI_FALLBACK),
+        }
+        for fname, fail in fails.items():
+            for vname, void in voids.items():
+                if fname == "CLI error" and vname == "fallback":
+                    continue  # one CLI reply cannot be both
+                if fname == "UDP LOST" and vname == "UDP VOID":
+                    continue  # one probe verdict cannot be both
+                with self.subTest(fail=fname, void=vname):
+                    r = rgres()
+                    t = dict(GOOD_TRAFFIC)
+                    m = rec([r], t)
+                    status = None
+                    if callable(fail):
+                        fail(r, t)
+                    else:
+                        status = fail
+                    if callable(void):
+                        void(r, t, m)
+                    else:
+                        status = void
+                    if status:
+                        m.udp_probe = {"status": status, "detail": f"UDP probe {status}: test", "metrics": {}}
+                    verdict, why = soak.move_verdict(m, self.B, True)
+                    self.assertEqual(verdict, soak.FAIL, why)
+
+    def test_follow_counters_are_not_judged_without_traffic(self):
+        # An uncovered window carried no generated traffic, so RETH-member
+        # counters that did not move are not evidence: VOID, not FAIL.
+        r = rgres()
+        r.follow_expected = True
+        r.member_delta = {0: 0, 1: 0}
+        verdict, why = soak.move_verdict(rec([r], dict(GOOD_TRAFFIC, iperf_covered=False,
+                                                     iperf_uncovered_by="harness")), self.B, True)
+        self.assertEqual(verdict, soak.VOID, why)
+        # Control: with the traffic covering the window, the same counters FAIL.
+        verdict, why = soak.move_verdict(rec([r], dict(GOOD_TRAFFIC)), self.B, True)
+        self.assertEqual(verdict, soak.FAIL, why)
+
+    def test_void_reasons_alone_stay_void(self):
+        for name, change in (("ping uncovered", {"ping_covered": False, "ping_uncovered_by": "harness"}),
+                             ("cut stream", {"cut_streams": [9]})):
+            with self.subTest(void=name):
+                verdict, why = soak.move_verdict(rec([rgres()], dict(GOOD_TRAFFIC, **change)), self.B, True)
+                self.assertEqual(verdict, soak.VOID, why)
+
+
+class BlackholeAfter(FakeCluster):
+    """R16's #19054 probe: from the 3rd move CLI on, ping gets no replies
+    and every iperf3 stream carries 0 bit/s. Both generators keep running."""
+
+    def cli(self, node, cmd):
+        out = super().cli(node, cmd)
+        if self.moves_seen == 3:
+            self.events.append((self.clock_.t + self.lan_off, float("inf"), "gap"))
+        return out
+
+
+class GeneratorsStopAt(FakeCluster):
+    """At move `at`, the listed generators exit `delay` s after its CLI
+    returns: iperf3 with a connection reset (the product killed it) or, with
+    `watchdog`, by the soak's LAN-host watchdog, which records which
+    generators were alive at its instant and SIGINTs them (iperf3 reports
+    the SIGINT, as iperf3 3.22 does). `watchdog` picks the marker the soak
+    then reads: "valid", "timeout" (the read timed out), "stale" (an
+    instant outside this run), or "foreign" (another run's token).
+    `blackhole_at`: from that move's CLI on, nothing is answered.
+    `stall_at`: (move, s) stream 7 carries nothing from s after that
+    move's CLI on."""
+
+    def __init__(self, clock, owner, at, kinds, watchdog=None, delay=0.3, blackhole_at=None,
+                 stall_at=None, **kw):
+        super().__init__(clock, owner, **kw)
+        self.stop_at, self.stop_kinds, self.by_watchdog = at, kinds, watchdog
+        self.delay, self.blackhole_at, self.stall_at = delay, blackhole_at, stall_at
+
+    def cli(self, node, cmd):
+        out = super().cli(node, cmd)
+        if self.moves_seen == self.blackhole_at:
+            self.events.append((self.clock_.t + self.lan_off, float("inf"), "gap"))
+        if self.stall_at and self.moves_seen == self.stall_at[0]:
+            self.events.append((self.clock_.t + self.stall_at[1] + self.lan_off, float("inf"), "stall"))
+        if self.moves_seen == self.stop_at and self.gen_start is not None:
+            t = self.clock_.t + self.delay
+            if self.by_watchdog:
+                # The soak before the round-2/3 folds had a guard and no
+                # token or alive list; give it the marker it read, so these
+                # cells run on it for RED.
+                guard = getattr(soak, "WATCHDOG_GUARD_S", 0.0)
+                at = t - guard + self.lan_off
+                names = "".join(f" {k}{f}" for k, f in self.stop_kinds)
+                tail = f" {self.watchdog_token}{names}" if hasattr(soak, "generator_stop_script") else ""
+                self.watchdog_rc, self.watchdog_marker = {
+                    "valid": (0, f"{at:.6f} 301{tail}"),
+                    "timeout": (124, "error: incus exec fake:lan timed out"),
+                    "stale": (0, f"0 301{tail}"),
+                    "foreign": (0, f"{at:.6f} 301 0123456789ab{names}"),
+                }[self.by_watchdog]
+                self.sigint(self.stop_kinds, t)
+            else:
+                for kind, fam in self.stop_kinds:
+                    self.gen_end[(kind, fam)] = t
+                    self.killed.add((kind, fam))
+                    if kind == "iperf":
+                        self._iperf_event(fam, t, "error",
+                                          "error - unable to receive results: Connection reset by peer")
+        return out
+
+
+class HarnessOnlyVoid19054(unittest.TestCase):
+    """#19054 review (R16): VOID only when the harness could not observe.
+    Traffic that stopped answering, or a generator that stopped by itself,
+    is evidence; status-derived failures FAIL whatever the traffic did."""
+
+    B = soak.Budget()
+
+    def test_a_blackhole_from_move_3_fails_every_move_after_it(self):
+        clock = FakeClock()
+        c = BlackholeAfter(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=5)
+        self.assertEqual(verdicts(res), ["PASS", "PASS", "FAIL", "FAIL", "FAIL"],
+                         [m["reasons"] for m in res["moves"]])
+        for m in res["moves"][2:]:
+            v4 = m["traffic"]["v4"]
+            self.assertTrue(v4["ping_covered"] and v4["iperf_covered"], v4)
+        self.assertEqual(rc, 1)
+
+    def test_a_stream_the_product_killed_fails_its_move(self):
+        # R16 round 2, F1: the move it stopped in FAILs; the later moves had
+        # no iperf3 at all, so they are VOID, naming that move.
+        clock = FakeClock()
+        c = GeneratorsStopAt(clock, {2: 0}, at=2, kinds=[("iperf", "v4")])
+        rc, res, _ = run_fake(c, clock, moves=5)
+        self.assertEqual(verdicts(res), ["PASS", "FAIL", "VOID", "VOID", "VOID"],
+                         [m["reasons"] for m in res["moves"]])
+        why = " | ".join(res["moves"][1]["reasons"])
+        self.assertIn("iperf3 did not cover the move window", why)
+        self.assertIn("Connection reset by peer", why)
+        for m in res["moves"][2:]:
+            self.assertTrue(any("stopped by itself in move 2, which scored FAIL" in r for r in m["reasons"]),
+                            m["reasons"])
+        self.assertEqual(rc, 1)
+
+    def test_traffic_the_watchdog_stopped_is_void(self):
+        # The twin of the cell above: the same exits, stopped by the soak's
+        # own watchdog (its valid marker is the only difference).
+        kinds = [("iperf", "v4"), ("ping", "v4")]
+        clock = FakeClock()
+        c = GeneratorsStopAt(clock, {2: 0}, at=2, kinds=kinds, watchdog="valid")
+        rc, res, logs = run_fake(c, clock, moves=3)
+        self.assertEqual(verdicts(res), ["PASS", "VOID", "VOID"], [m["reasons"] for m in res["moves"]])
+        self.assertTrue(all(any("watchdog stopped the traffic" in r for r in m["reasons"])
+                            for m in res["moves"][1:]), [m["reasons"] for m in res["moves"]])
+        self.assertTrue(any("traffic watchdog stopped the generators" in l for l in logs))
+        self.assertEqual(rc, 2)
+
+    def test_an_unusable_watchdog_marker_never_voids_a_death(self):
+        # Codex round 2, P1 3: a marker read that timed out, a stale marker,
+        # or no marker at all: the same exits are generators that stopped by
+        # themselves, so the move they stopped in FAILs.
+        kinds = [("iperf", "v4"), ("ping", "v4")]
+        for marker in ("timeout", "stale", "foreign", None):
+            with self.subTest(marker=marker):
+                clock = FakeClock()
+                c = GeneratorsStopAt(clock, {2: 0}, at=2, kinds=kinds, watchdog=marker)
+                rc, res, logs = run_fake(c, clock, moves=3)
+                self.assertEqual(verdicts(res), ["PASS", "FAIL", "VOID"], [m["reasons"] for m in res["moves"]])
+                if marker:
+                    self.assertTrue(any("watchdog's marker is unusable" in l for l in logs), logs)
+                self.assertEqual(rc, 1)
+
+    def test_a_blackholed_ping_the_watchdog_stopped_still_fails_on_its_gap(self):
+        # Blackhole from move 2; the watchdog stops everything 3 s into
+        # move 3. With -O the ping's own lines show it alive, unanswered,
+        # up to the watchdog's instant, so move 3 is harness-ended AND
+        # FAILs on the ping gap that -O proved before the stop. (Without
+        # -O, ping would look dead since move 2 and move 3 would be VOID.)
+        clock = FakeClock()
+        c = GeneratorsStopAt(clock, {2: 0}, at=3, kinds=[("iperf", "v4"), ("ping", "v4")],
+                             watchdog="valid", delay=3.0, blackhole_at=2)
+        rc, res, _ = run_fake(c, clock, moves=3, restore=False)
+        m2, m3 = res["moves"][1], res["moves"][2]
+        self.assertEqual(m2["verdict"], "FAIL", m2["reasons"])
+        self.assertEqual(m3["traffic"]["v4"].get("ping_uncovered_by"), "harness", m3["traffic"]["v4"])
+        self.assertEqual(m3["verdict"], "FAIL", m3["reasons"])
+        self.assertTrue(any(r.startswith("v4 ping gap") for r in m3["reasons"]), m3["reasons"])
+
+    def test_a_death_in_the_final_tail_fails_the_last_move(self):
+        # R16 round 3, F1: after the last window the traffic runs on for the
+        # COST cap plus 2 s. iperf3 reset there, 8 s after move 3's CLI: the
+        # last move FAILs. With a stall from 1 s after that CLI, the same.
+        for stall_at in (None, (3, 1.0)):
+            with self.subTest(stall=stall_at):
+                clock = FakeClock()
+                c = GeneratorsStopAt(clock, {2: 0}, at=3, kinds=[("iperf", "v4")], delay=8.0, stall_at=stall_at)
+                rc, res, _ = run_fake(c, clock, moves=3, restore=False)
+                self.assertEqual(verdicts(res), ["PASS", "PASS", "FAIL"], [m["reasons"] for m in res["moves"]])
+                self.assertTrue(any("final tail" in r and "Connection reset by peer" in r
+                                    for r in res["moves"][2]["reasons"]), res["moves"][2]["reasons"])
+                self.assertEqual(rc, 1)
+
+    def test_a_stall_cut_by_a_death_is_not_a_cut_stall(self):
+        # R16 round 3, F1: stream 7 stalls from 1 s after move 2's CLI and
+        # iperf3 is reset 0.3 s after move 3's. The data ended because iperf3
+        # stopped by itself, so move 2's stall never recovered (FAIL), not
+        # "cut by the traffic stop" (VOID).
+        clock = FakeClock()
+        c = GeneratorsStopAt(clock, {2: 0}, at=3, kinds=[("iperf", "v4")], stall_at=(2, 1.0))
+        rc, res, _ = run_fake(c, clock, moves=4, restore=False)
+        self.assertEqual(verdicts(res), ["PASS", "FAIL", "FAIL", "VOID"], [m["reasons"] for m in res["moves"]])
+        self.assertEqual(res["moves"][1]["traffic"]["v4"]["died_streams"], [7], res["moves"][1]["traffic"]["v4"])
+        # Control: the harness's own stop cutting the same stall is VOID.
+        clock = FakeClock()
+        c = GeneratorsStopAt(clock, {2: 0}, at=3, kinds=[("iperf", "v4"), ("ping", "v4")], watchdog="valid",
+                             stall_at=(2, 1.0))
+        rc, res, _ = run_fake(c, clock, moves=4, restore=False)
+        self.assertEqual(verdicts(res), ["PASS", "VOID", "VOID", "VOID"], [m["reasons"] for m in res["moves"]])
+
+    def test_the_fake_generators_start_late(self):
+        # Codex round 3, N2: the fake's generators start GEN_START_DELAY_S
+        # after their launch, output and -t/-w alike.
+        clock = FakeClock()
+        clock.t = 100.0
+        c = FakeCluster(clock, {2: 0}, lan_off=0.0)
+        with tempfile.TemporaryDirectory() as d:
+            c.popen_lan("exec ping -4 -D -O -i 0.01 -W 1 -w 10 x", os.path.join(d, "ping.log"))
+            c.popen_lan("sh -c 'exec iperf3 -4 -c x -p 5211 -P 8 -t 10 -i 0.1' | python3", os.path.join(d, "iperf.jsonl"))
+            clock.sleep(0.11)
+            for name in ("ping.log", "iperf.jsonl"):
+                with open(os.path.join(d, name)) as f:
+                    self.assertEqual(f.read(), "", name)
+            clock.sleep(0.19)  # 100.30
+            with open(os.path.join(d, "ping.log")) as f:
+                self.assertEqual(soak.parse_ping(f.read())[0][0], 100.16)
+            with open(os.path.join(d, "iperf.jsonl")) as f:
+                text = f.read()
+            self.assertAlmostEqual(soak.iperf_generator_anchor(text), 100.14, places=3)
+            intervals, _, _ = soak.parse_iperf_stream(text)
+            self.assertAlmostEqual(intervals[0][1], 100.24, places=3)  # true 100.25, a lower bound
+            self.assertEqual(c.planned_end[("iperf", "v4")], 110.15)
+
+    def test_ping_outlives_iperf3s_planned_end(self):
+        # traffic_s=12 under 3 moves: iperf3 ends by plan in move 2 or 3,
+        # and ping, whose -w runs PING_DEADLINE_EXTRA_S longer, still
+        # covers every window.
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=3, traffic_s=12)
+        self.assertTrue(any(not m["traffic"]["v4"]["iperf_covered"] for m in res["moves"]))
+        self.assertTrue(all(m["traffic"]["v4"]["ping_covered"] for m in res["moves"]),
+                        [m["traffic"]["v4"] for m in res["moves"]])
+
+    def test_status_failures_fail_with_uncovered_traffic(self):
+        # R16 F2: these are judged from status, CLI and helper reads, not
+        # traffic; a window the harness left unobserved must not demote them.
+        harness_gone = dict(GOOD_TRAFFIC, iperf_covered=False, iperf_uncovered_by="harness",
+                            ping_covered=False, ping_uncovered_by="harness")
+        late = rgres(landed=0.7 + self.B.converge_s + 1.0)
+        reverted = rgres()
+        reverted.reverted = "node0 primary 1.2 s after landing"
+        for name, r in (("dual-active", rgres(dual=True)), ("did not land", rgres(landed=None)),
+                        ("landed past the bound", late), ("reverted", reverted),
+                        ("CLI error", rgres(cli=soak.CLI_ERROR)),
+                        ("helper disagrees", rgres(helper={1: False, 0: True}))):
+            with self.subTest(status=name):
+                verdict, why = soak.move_verdict(rec([r], dict(harness_gone)), self.B, True)
+                self.assertEqual(verdict, soak.FAIL, why)
+                self.assertTrue(any(w.startswith("VOID evidence:") and "did not cover" in w for w in why), why)
+
+    def test_ping_replies_are_not_ping_liveness(self):
+        # R16 round 2, F3: a line captured from a real unanswered
+        # `ping -4 -D -O` on udp:xpf-testrunner2 (iputils 20250605).
+        captured = "[1794292908.739579] no answer yet for icmp_seq=1\n"
+        self.assertEqual(soak.parse_ping(captured), [])
+        self.assertEqual(soak.ping_last_seen(captured), 1794292908.739579)
+        text = ("[100.000000] 64 bytes from x: icmp_seq=1 ttl=63 time=0.1 ms\n"
+                "[100.010000] no answer yet for icmp_seq=2\n"
+                "[100.015000] From 10.0.61.1 icmp_seq=3 Destination Host Unreachable\n"
+                "[100.020000] no answer yet for icmp_seq=3\n")
+        self.assertEqual(soak.parse_ping(text), [(100.0, 1)])
+        self.assertEqual(soak.ping_last_seen(text), 100.02)
+
+
+def ping_text(replies_to, silent_to=None, start=0.0):
+    """`ping -D -O` output: replies every 10 ms from `start` through
+    `replies_to`, then "no answer yet" lines through `silent_to`."""
+    lines, seq = [], 0
+    while round(start + seq * 0.01, 6) <= replies_to:
+        lines.append(f"[{start + seq * 0.01:.6f}] 64 bytes from x: icmp_seq={seq} ttl=63 time=0.1 ms")
+        seq += 1
+    while silent_to is not None and round(start + seq * 0.01, 6) <= silent_to:
+        lines.append(f"[{start + seq * 0.01:.6f}] no answer yet for icmp_seq={seq}")
+        seq += 1
+    return "\n".join(lines) + "\n"
+
+
+RESET = "error - unable to receive results: Connection reset by peer"
+SIGINT = "interrupt - the client has terminated by signal Interrupt(2)"  # iperf3 3.22
+
+
+def reader_stamp(at, step_at=None, step=0.0):
+    """The LAN reader's stamp for a line it read at `at`: wall@mono:mono.
+    From `step_at` on, its wall clock has stepped by `step`."""
+    wall = at + (step if step_at is not None and at >= step_at else 0.0)
+    if not hasattr(soak, "parse_arrival"):
+        return f"{wall:.6f}"  # the reader before the D1 correction (for RED)
+    return f"{wall:.6f}@{at:.6f}:{at:.6f}"
+
+
+def iperf_text(until, error_at=None, error=RESET, start=0.0, reader_delay=0.002, end_at=None,
+               connect=None, stall=None, step_at=None, step=0.0, mono=True):
+    """`iperf3 --json-stream` output as the LAN reader stamps it, every line
+    arriving `reader_delay` after iperf3 wrote it: the start event (iperf3's
+    own connect stamp, `connect`, default `start`), healthy 100 ms intervals
+    from the epoch `start`, ending start+0.1 .. `until`, an error event at
+    `error_at`, and an end event at `end_at`. `stall`: (stream, from, to)
+    carries nothing in relative time [from, to). The reader's wall clock
+    steps by `step` for lines read from `step_at` on; `mono=False` drops
+    its monotonic stamps."""
+    connect = start if connect is None else connect
+
+    def stamp(at):
+        return reader_stamp(at, step_at, step) if mono else f"{at:.6f}"
+    lines = [f"{stamp(connect + reader_delay)} " + json.dumps({"event": "start", "data": {"timestamp": {
+        "timesecs": int(connect), "timemillisecs": int(round(connect * 1000))}}})]
+    i = 0
+    while round(start + (i + 1) * 0.1, 6) <= until:
+        st = [{"socket": s, "start": i * 0.1, "end": (i + 1) * 0.1,
+               "bits_per_second": 0.0 if stall and s == stall[0] and stall[1] <= round(i * 0.1, 6) < stall[2]
+               else 2e9} for s in (5, 7, 9)]
+        ev = {"event": "interval", "data": {"streams": st, "sum": {
+            "start": i * 0.1, "end": (i + 1) * 0.1, "bits_per_second": sum(x["bits_per_second"] for x in st),
+            "omitted": False}}}
+        lines.append(f"{stamp(start + (i + 1) * 0.1 + reader_delay)} {json.dumps(ev)}")
+        i += 1
+    if error_at is not None:
+        lines.append(f"{stamp(error_at + reader_delay)} " + json.dumps({"event": "error", "data": error}))
+    if end_at is not None:
+        lines.append(f"{stamp(end_at + reader_delay)} " + json.dumps({"event": "end", "data": {}}))
+    return "\n".join(lines) + "\n"
+
+
+def stopped_iperf(until, **kw):
+    """iperf3 healthy through `until`, where the harness's SIGINT stopped it."""
+    return iperf_text(until, error_at=until, error=SIGINT, end_at=until, **kw)
+
+
+BOTH = ("pingv4", "iperfv4")
+
+
+class HarnessInstants19054(unittest.TestCase):
+    """#19054 review, rounds 2-3 (Codex P1s, R16 F1/F2): who ended a
+    generator comes from what the generators and the harness record, with
+    no time tolerance and no reader clock. Each case is a reviewer's
+    fixture, scored by the soak's own Soak.finish() from LAN-host logs
+    written for it, beside its twin."""
+
+    B = soak.Budget()
+
+    def score(self, windows, ping, iperf, planned_end=720.0, watchdog=None, stop=None, pres=None):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = soak.Config(moves=len(windows), rgs="2", traffic=True, outdir=d, run_id="u", budget=self.B,
+                              target4="172.16.80.200", target6="")
+            s = soak.Soak(cfg, None, log=lambda *_: None)
+            s.traffic_end_lan = planned_end
+            if watchdog is not None:
+                s.watchdog_fired_at, s.watchdog_alive = watchdog[0], frozenset(watchdog[1])
+            if stop is not None:
+                s.soak_stop = (stop[0], frozenset(stop[1]))
+            for kind, text in (("ping", ping), ("iperf", iperf)):
+                with open(s._path(kind, "v4"), "w") as f:
+                    f.write(text)
+            moves = []
+            for n, (t0, t1) in enumerate(windows, 1):
+                m = rec([rgres(pre=(pres or {}).get(n, 0))])
+                m.index, m.traffic, m.t_issue_lan, m.t_next_lan = n, None, t0, t1
+                moves.append(m)
+            s.finish(moves, {"traffic_s": 720}, [])
+        return [(m.verdict, m.reasons, m.traffic["v4"]) for m in moves]
+
+    def verdict(self, ping, iperf, **kw):
+        v, why, facts = self.score([(0.0, 10.0)], ping, iperf, **kw)[0]
+        return (v, why), facts
+
+    def test_a_reset_just_before_the_window_end_fails(self):
+        # Codex 1: window [0,10), healthy intervals through 9.900, reset at
+        # 9.910. Coverage never extends past 9.900.
+        (v, why), f = self.verdict(ping_text(10.5), iperf_text(9.9, error_at=9.91), stop=(10.5, ["pingv4"]))
+        self.assertFalse(f["iperf_covered"], f)
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("Connection reset by peer" in w for w in why), why)
+        # Twin: the same stream healthy through 10.5 passes.
+        (v, why), _ = self.verdict(ping_text(10.5), stopped_iperf(10.5), stop=(10.5, BOTH))
+        self.assertEqual(v, soak.PASS, why)
+
+    def test_a_delayed_reader_cannot_stretch_a_dead_stream(self):
+        # Codex round 3, N1: every line reaches the reader 0.150 s late; the
+        # true reset is at 9.910 (read at 10.060). iperf3's own clock puts
+        # its last interval at 9.900: the window it died in FAILs.
+        (v, why), f = self.verdict(ping_text(10.5), iperf_text(9.9, error_at=9.91, reader_delay=0.15),
+                                   stop=(10.5, ["pingv4"]))
+        self.assertFalse(f["iperf_covered"], f)
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertFalse(any("final tail" in w for w in why), why)  # charged to its window, not the tail
+        # Over two windows, the move it died in FAILs and the next is VOID.
+        # Reader time would have passed move 1 and FAILed move 2.
+        got = self.score([(0.0, 10.0), (10.0, 20.0)], ping_text(20.5),
+                         iperf_text(9.9, error_at=9.91, reader_delay=0.15), stop=(20.5, ["pingv4"]))
+        self.assertEqual([g[0] for g in got], [soak.FAIL, soak.VOID], [g[1] for g in got])
+        # Healthy twin, read just as late: both windows PASS.
+        got = self.score([(0.0, 10.0), (10.0, 20.0)], ping_text(20.5), stopped_iperf(20.5, reader_delay=0.15),
+                         stop=(20.5, BOTH))
+        self.assertEqual([g[0] for g in got], [soak.PASS, soak.PASS], [g[1] for g in got])
+
+    def test_a_stall_is_charged_wherever_iperf3s_epoch_puts_it(self):
+        # Codex final review, D1: iperf3 connected at 100.000 but its
+        # intervals count from 100.600. Stream 7 carries nothing for
+        # relative [4.5, 14.6): really [105.1, 115.2), 10.1 s inside the
+        # move [105, 125), past the 10 s COST cap. On the connect stamp
+        # alone it starts at 104.5, in no window, and the move PASSed. The
+        # arrivals bound the epoch at 100.602, so the stall is charged here.
+        iperf = iperf_text(137.0, start=100.6, connect=100.0, stall=(7, 4.5, 14.6), error_at=137.0, error=SIGINT,
+                           end_at=137.0)
+        got = self.score([(105.0, 125.0)], ping_text(137.0, start=100.0), iperf, stop=(137.0, BOTH))
+        v, why, f = got[0]
+        self.assertTrue(f["iperf_covered"], f)  # coverage stays on the lower bound
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("stream 7 stalled 10100 ms" in w for w in why), why)
+        self.assertAlmostEqual(soak.iperf_epoch_slack(iperf), 0.602, places=3)
+        # Healthy twin: the same clocks with no stall PASS.
+        got = self.score([(105.0, 125.0)], ping_text(137.0, start=100.0),
+                         iperf_text(137.0, start=100.6, connect=100.0, error_at=137.0, error=SIGINT, end_at=137.0),
+                         stop=(137.0, BOTH))
+        self.assertEqual(got[0][0], soak.PASS, got[0][1])
+
+    def test_a_reader_clock_step_voids_the_stall_timing(self):
+        # Codex D1 correction: the reader's wall clock steps back 0.200 s
+        # just before it reads the last interval (rel 36.4, emitted at
+        # 137.000; stamped 136.802). min(arrival - end) falls to 100.402 and
+        # the slack to 0.402, so the 10.1 s stall at 104.5 left the window
+        # [105,125) and the move PASSed. The monotonic stamps show the step:
+        # the timing is not certifiable, so the move is VOID.
+        def run(step):
+            iperf = iperf_text(137.0, start=100.6, connect=100.0, stall=(7, 4.5, 14.6), error_at=137.05,
+                               error=SIGINT, end_at=137.05, step_at=137.0, step=step)
+            return self.score([(105.0, 125.0)], ping_text(137.0, start=100.0), iperf, stop=(137.1, BOTH))[0]
+        v, why, f = run(-0.2)
+        self.assertEqual(v, soak.VOID, why)
+        self.assertTrue(any("reader clock stepped; timing not certifiable" in w for w in why), why)
+        # No-step twin: the stall is placed, and the move FAILs.
+        v, why, _ = run(0.0)
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("stream 7 stalled 10100 ms" in w for w in why), why)
+        # A reader with no monotonic stamps cannot be checked: VOID too.
+        iperf = iperf_text(137.0, start=100.6, connect=100.0, error_at=137.05, error=SIGINT, end_at=137.05,
+                           mono=False)
+        v, why, _ = self.score([(105.0, 125.0)], ping_text(137.0, start=100.0), iperf, stop=(137.1, BOTH))[0]
+        self.assertEqual(v, soak.VOID, why)
+
+    def test_a_later_window_names_the_charged_moves_actual_verdict(self):
+        # Codex round 3: "which FAILed for it" was written before the
+        # verdicts. Here move 1 is a precondition VOID, so it did not FAIL
+        # for the death it is charged with, and move 2 says so.
+        got = self.score([(0.0, 10.0), (10.0, 20.0)], ping_text(20.5), iperf_text(9.9, error_at=9.91),
+                         stop=(20.5, ["pingv4"]), pres={1: 1})
+        self.assertEqual([g[0] for g in got], [soak.VOID, soak.VOID], [g[1] for g in got])
+        self.assertTrue(any("stopped by itself in move 1, which scored VOID" in w for w in got[1][1]), got[1][1])
+
+    def test_a_death_after_the_last_window_fails_the_last_move(self):
+        # R16 round 3, F1 (unit): healthy through 12.0, reset at 12.01, in the
+        # final tail before the soak's stop at 15.
+        (v, why), f = self.verdict(ping_text(15.0), iperf_text(12.0, error_at=12.01), stop=(15.0, ["pingv4"]))
+        self.assertTrue(f["iperf_covered"], f)
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any("final tail" in w and "Connection reset by peer" in w for w in why), why)
+        # A ping the soak's stop did not find running died in the tail too.
+        (v, why), _ = self.verdict(ping_text(12.0), stopped_iperf(15.0), stop=(15.0, ["iperfv4"]))
+        self.assertEqual(v, soak.FAIL, why)
+        # Twin: both running at the soak's stop.
+        (v, why), _ = self.verdict(ping_text(15.0), stopped_iperf(15.0), stop=(15.0, BOTH))
+        self.assertEqual(v, soak.PASS, why)
+
+    def test_a_reset_near_the_planned_end_fails(self):
+        # Codex 2: planned end 11, healthy to 9.100, reset at 9.110. R16 F2:
+        # a reset 1 s before a planned end that falls inside the window.
+        for planned_end, until in ((11.0, 9.1), (9.5, 8.5)):
+            with self.subTest(planned_end=planned_end):
+                (v, why), _ = self.verdict(ping_text(10.5), iperf_text(until, error_at=until + 0.01),
+                                           planned_end=planned_end, stop=(10.5, ["pingv4"]))
+                self.assertEqual(v, soak.FAIL, why)
+        # Twin: iperf3's own -t ran out at 9.6 (its end event, no error).
+        (v, why), f = self.verdict(ping_text(10.5), iperf_text(9.6, end_at=9.6), planned_end=9.5,
+                                   stop=(10.5, ["pingv4"]))
+        self.assertEqual(f["iperf_uncovered_by"], "harness", f)
+        self.assertEqual(v, soak.VOID, why)
+        # A reset just before its own -t ran out is still a reset.
+        (v, why), _ = self.verdict(ping_text(10.5), iperf_text(9.6, error_at=9.61), planned_end=9.5,
+                                   stop=(10.5, ["pingv4"]))
+        self.assertEqual(v, soak.FAIL, why)
+
+    def test_a_gap_proved_before_the_harness_stop_is_kept(self):
+        # Codex 4: planned end 9; ping replies through 6.000, then only "no
+        # answer yet" through 9.000; iperf3 runs out its -t at 9.1.
+        (v, why), f = self.verdict(ping_text(6.0, silent_to=9.0), iperf_text(9.1, end_at=9.1), planned_end=9.0)
+        self.assertEqual(f["ping_uncovered_by"], "harness", f)
+        self.assertEqual(v, soak.FAIL, why)
+        self.assertTrue(any(w.startswith("v4 ping gap 30") for w in why), why)
+        # Twin: answered through 9.000, the same harness end is VOID.
+        (v, why), _ = self.verdict(ping_text(9.0), iperf_text(9.1, end_at=9.1), planned_end=9.0)
+        self.assertEqual(v, soak.VOID, why)
+
+    def test_the_watchdog_ends_only_what_it_found_running(self):
+        # The watchdog stopped the traffic at 8.0. What it found running
+        # (kill -0) and SIGINTed is harness-ended; what had already stopped
+        # stopped by itself.
+        (v, _), f = self.verdict(ping_text(8.0), stopped_iperf(8.0), watchdog=(8.0, BOTH))
+        self.assertEqual((f["ping_uncovered_by"], f["iperf_uncovered_by"]), ("harness", "harness"), f)
+        self.assertEqual(v, soak.VOID)
+        (v, _), f = self.verdict(ping_text(8.0), iperf_text(7.0), watchdog=(8.0, ["pingv4"]))
+        self.assertEqual(f["iperf_uncovered_by"], "self", f)
+        self.assertEqual(v, soak.FAIL)
+        (v, _), f = self.verdict(ping_text(7.0), stopped_iperf(8.0), watchdog=(8.0, ["iperfv4"]))
+        self.assertEqual(f["ping_uncovered_by"], "self", f)
+        self.assertEqual(v, soak.FAIL)
+
+    def test_only_iperf3s_own_sigint_text_is_the_harness(self):
+        # Codex round 3: the exact SIGINT text, in both iperf3 forms, is the
+        # harness's stop; another "interrupt" (the server's) is a death.
+        for error, want in ((SIGINT, soak.VOID), ("interrupt - the client has terminated", soak.VOID),
+                            ("interrupt - the server has terminated", soak.FAIL)):
+            with self.subTest(error=error):
+                (v, why), _ = self.verdict(ping_text(9.0), iperf_text(9.0, error_at=9.0, error=error, end_at=9.0),
+                                           stop=(9.0, ["pingv4"]))
+                self.assertEqual(v, want, why)
+
+    def test_iperf3_needs_its_own_clock(self):
+        # Without its start timestamp iperf3's intervals have no generator
+        # time, and the traffic preflight voids the run.
+        text = "\n".join(l for l in iperf_text(5.0).splitlines() if '"start"' not in l)
+        self.assertIsNone(soak.iperf_generator_anchor(text))
+        self.assertEqual(soak.parse_iperf_stream(text)[0], [])
+        self.assertAlmostEqual(soak.iperf_generator_anchor(iperf_text(5.0, start=12.345)), 12.345)
+
+    def test_watchdog_markers_are_checked(self):
+        parse = soak.parse_watchdog_marker
+        self.assertEqual(parse(0, "1000.5 301 tok pingv4 iperfv4\n", 900.0, 1100.0, "tok"),
+                         (1000.5, frozenset(BOTH), None))
+        self.assertEqual(parse(0, "", 900.0, 1100.0, "tok"), (None, None, None))
+        for rc, out in ((124, "error: incus exec lan timed out"), (1, "1000.5 301 tok pingv4"),
+                        (0, "0 301 tok pingv4"), (0, "1200 301 tok pingv4"), (0, "garbage"),
+                        (0, "1000.5 301 other pingv4"), (0, "1000.5 301")):
+            with self.subTest(rc=rc, out=out):
+                at, up, problem = parse(rc, out, 900.0, 1100.0, "tok")
+                self.assertIsNone(at)
+                self.assertTrue(problem)
+
+
+class TrafficWatchdog19054(unittest.TestCase):
+    """#19054 review (R16): the generators run for a long cap, so a dead
+    controller must not leave them running. A LAN-host watchdog keyed to the
+    controller's heartbeat stops them."""
+
+    def test_the_soak_starts_the_watchdog_first_and_feeds_it_every_move(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        rc, res, _ = run_fake(c, clock, moves=3)
+        self.assertEqual(rc, 0, res["summary"])
+        self.assertTrue(c.watchdog_started_before_generators)
+        self.assertGreaterEqual(c.watchdog_limit_s, soak.WATCHDOG_MIN_S)
+        self.assertLessEqual(c.watchdog_limit_s, 3600)  # bounded well below the -t/-w cap
+        self.assertEqual(c.heartbeats, 3)
+
+    def test_no_watchdog_no_traffic(self):
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        c.watchdog_start_out = ""
+        rc, res, _ = run_fake(c, clock, moves=2)
+        self.assertEqual(rc, 2)
+        self.assertIn("traffic watchdog", res["void"])
+        self.assertEqual(c.files, {}, "no generator may start without the watchdog")
+
+    def test_the_soak_stop_releases_the_watchdog(self):
+        # The stop removes the heartbeat file, which is the watchdog's
+        # signal to exit (cell below) rather than fire later.
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        run_fake(c, clock, moves=1)
+        self.assertTrue(any("/tmp/r-soak-t.alive" in s and "kill -INT" in s for s in c.lan_scripts),
+                        c.lan_scripts)
+
+    def test_the_real_starter_runs_a_watchdog_the_stop_releases(self):
+        # IncusCluster's own starter, heartbeat and marker reader, with
+        # `incus exec <lan> --` replaced by a local exec in this runner.
+        class LocalIncus(soak.IncusCluster):
+            def _exec(self, ref, argv, timeout=None):
+                p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout or 30)
+                return p.returncode, p.stdout + p.stderr
+
+        rid = f"wdcell-{os.getpid()}"
+        base = f"/tmp/r-soak-{rid}"
+        fast = soak.traffic_watchdog_script
+        c = LocalIncus({0: "fw0", 1: "fw1"}, "lan", "target")
+        try:
+            with mock.patch.object(soak, "traffic_watchdog_script",
+                                   lambda r, limit_s, token: fast(r, limit_s, token, poll_s=0.2)):
+                rc, out = c.start_traffic_watchdog(rid, 300, "tok")
+            self.assertIn("watchdog-running", out, (rc, out))
+            with open(f"{base}.wdpid") as f:
+                wd = int(f.read())
+
+            def running(pid):
+                # The detached watchdog is not our child: once its starter
+                # exits, whoever adopts it reaps it, so read /proc rather
+                # than trust kill -0 on a zombie.
+                try:
+                    with open(f"/proc/{pid}/stat") as f:
+                        return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+                except (FileNotFoundError, ProcessLookupError):
+                    return False
+            self.assertTrue(running(wd))
+            c.traffic_heartbeat(rid)
+            self.assertTrue(os.path.exists(f"{base}.alive"))
+            self.assertEqual(c.traffic_watchdog_fired(rid), (0, ""))
+            os.remove(f"{base}.alive")  # the soak's stop
+            deadline = time.monotonic() + 5
+            while running(wd) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(running(wd), "the watchdog did not exit after the stop removed its heartbeat file")
+            with open(f"{base}.watchdog", "w") as f:
+                f.write("1700000000 301\n")
+            self.assertEqual(c.traffic_watchdog_fired(rid), (0, "1700000000 301\n"))
+            self.assertFalse(os.path.exists(f"{base}.watchdog"))
+            # A watchdog that dies at once is not reported running.
+            with mock.patch.object(soak, "traffic_watchdog_script",
+                                   lambda r, limit_s, token: f"echo $$ > /tmp/r-soak-{r}.wdpid; exit 0"):
+                rc, out = c.start_traffic_watchdog(rid, 300, "tok")
+            self.assertNotIn("watchdog-running", out, (rc, out))
+        finally:
+            for suffix in (".alive", ".wdpid", ".watchdog"):
+                try:
+                    os.remove(base + suffix)
+                except FileNotFoundError:
+                    pass
+
+    def test_real_ping_output_parses(self):
+        # A positive control for the stricter reply pattern: this runner's
+        # iputils ping, with the soak's -D -O, against loopback.
+        try:
+            p = subprocess.run(["ping", "-4", "-D", "-O", "-i", "0.2", "-c", "3", "127.0.0.1"],
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.skipTest(f"no usable ping: {e}")
+        if p.returncode != 0:
+            self.skipTest(f"ping exited {p.returncode}: {p.stdout + p.stderr}")
+        replies = soak.parse_ping(p.stdout)
+        self.assertEqual([seq for _, seq in replies], [1, 2, 3], p.stdout)
+        self.assertEqual(soak.ping_last_seen(p.stdout), replies[-1][0])
+
+    def _launch(self, d, name, then):
+        # Launch a stand-in the way the soak launches a generator: the shell
+        # records its pid file (pid_record_command; before the final commit,
+        # a bare `echo $$`), then runs `then`. SIGINT has its default action
+        # (a background job of a non-interactive shell inherits it ignored).
+        path = os.path.join(d, f"r-soak-wd.{name}.pid")
+        record = getattr(soak, "pid_record_command", lambda p: f"echo $$ > {p}; ")
+        proc = subprocess.Popen(["sh", "-c", record(path) + then],
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if os.path.exists(path):
+                with open(path) as f:
+                    if f.read().endswith("\n"):
+                        break
+            time.sleep(0.01)
+        return proc, path
+
+    def _generator(self, d):
+        return self._launch(d, "iperfv4", "exec sleep 60")[0]
+
+    def test_the_watchdog_stops_a_generator_whose_controller_went_away(self):
+        # The real script, in a scratch root: no heartbeat after its start.
+        with tempfile.TemporaryDirectory() as d:
+            gen = self._generator(d)
+            try:
+                wd = subprocess.Popen(["sh", "-c", soak.traffic_watchdog_script("wd", limit_s=1, token="tok",
+                                                                                 poll_s=0.5, root=d)])
+                gen.wait(timeout=8)
+                wd.wait(timeout=5)
+                with open(os.path.join(d, "r-soak-wd.watchdog")) as f:
+                    marker = f.read()
+                at, up, problem = soak.parse_watchdog_marker(0, marker, 0.0, time.time(), "tok")
+                self.assertIsNone(problem, marker)
+                self.assertGreater(int(marker.split()[1]), 1)
+                # It recorded the generator as running at its instant (kill
+                # -0), then SIGINTed it.
+                self.assertEqual(up, frozenset({"iperfv4"}), marker)
+            finally:
+                if gen.poll() is None:
+                    gen.kill()
+                    gen.wait()
+
+    def test_the_watchdog_spares_a_live_controller_and_exits_on_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = self._generator(d)
+            try:
+                alive = os.path.join(d, "r-soak-wd.alive")
+                wd = subprocess.Popen(["sh", "-c", soak.traffic_watchdog_script("wd", limit_s=2, token="tok",
+                                                                                 poll_s=0.5, root=d)])
+                for _ in range(10):  # 5 s of heartbeats, past the 2 s limit
+                    time.sleep(0.5)
+                    os.utime(alive, None)
+                self.assertIsNone(gen.poll())
+                os.remove(alive)  # the soak's own stop
+                wd.wait(timeout=5)
+                self.assertIsNone(gen.poll())
+                self.assertFalse(os.path.exists(os.path.join(d, "r-soak-wd.watchdog")))
+            finally:
+                gen.kill()
+                gen.wait()
+
+
+    def test_the_real_stop_records_what_was_running(self):
+        # generator_stop_script, as the soak's own stop runs it: a running
+        # generator is listed and SIGINTed; a dead one's pid file is not
+        # listed (#19054 review, round 3).
+        with tempfile.TemporaryDirectory() as d:
+            gen = self._generator(d)
+            gone, _ = self._launch(d, "pingv4", "exit 0")
+            gone.wait()
+            try:
+                p = subprocess.run(["sh", "-c", soak.generator_stop_script("wd", root=d) + 'echo "STOPPED $t$up"'],
+                                   capture_output=True, text=True, timeout=10)
+                at, up = soak.parse_stop_record(p.stdout)
+                self.assertIsNotNone(at, p.stdout + p.stderr)
+                self.assertEqual(up, frozenset({"iperfv4"}), p.stdout)
+                gen.wait(timeout=5)
+            finally:
+                if gen.poll() is None:
+                    gen.kill()
+                    gen.wait()
+
+    def test_a_reused_or_unreaped_ping_pid_does_not_certify_a_dead_ping(self):
+        # Codex final review, D2: the soak's real stop, then its scoring.
+        # The ping covered the window [0,10) and stopped by itself at 12,
+        # before the soak's stop at 22. Its pid file then names either
+        # another live process (its PID reused) or an exited but unreaped
+        # process (a zombie). `kill -0` answers for both, and the stop
+        # listed pingv4 as running, so the move PASSed. Identity (the PID
+        # and its start time) and the zombie state say it was not.
+        for case in ("reused", "zombie"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
+                held = []
+                try:
+                    if case == "reused":
+                        old, path = self._launch(d, "pingv4", "exit 0")
+                        old.wait()
+                        with open(path) as f:
+                            fields = f.read().split()
+                        # The PID's new owner. Start times count clock ticks,
+                        # and a real reuse comes much later than its first
+                        # owner; one started in the same tick would look like
+                        # it, so wait for the next tick.
+                        while True:
+                            other = subprocess.Popen(["sleep", "60"])
+                            held.append(other)
+                            with open(f"/proc/{other.pid}/stat") as f:
+                                if f.read().rsplit(")", 1)[1].split()[19] != fields[1]:
+                                    break
+                            other.kill()
+                            time.sleep(0.02)
+                        with open(path, "w") as f:
+                            f.write(" ".join([str(other.pid)] + fields[1:]) + "\n")
+                    else:
+                        zombie, _ = self._launch(d, "pingv4", "exit 0")
+                        held.append(zombie)
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            with open(f"/proc/{zombie.pid}/stat") as f:
+                                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                                    break
+                            time.sleep(0.01)
+                    p = subprocess.run(["sh", "-c", soak.generator_stop_script("wd", root=d) + 'echo "STOPPED $t$up"'],
+                                       capture_output=True, text=True, timeout=10)
+                    at, up = soak.parse_stop_record(p.stdout)
+                    self.assertIsNotNone(at, p.stdout + p.stderr)
+                    self.assertNotIn("pingv4", up, p.stdout)
+                    got = HarnessInstants19054("score").score(
+                        [(0.0, 10.0)], ping_text(12.0), stopped_iperf(22.0), stop=(22.0, set(up) | {"iperfv4"}))
+                    self.assertEqual(got[0][0], soak.FAIL, got[0][1])
+                    self.assertTrue(any("ping stopped by itself in the final tail" in w for w in got[0][1]), got[0][1])
+                finally:
+                    for proc in held:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait()
 
 
 if __name__ == "__main__":
