@@ -1,9 +1,11 @@
 package dataplane
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/vishvananda/netlink"
 )
 
 // An interface-level tunnel owns one resolved Linux netdev even when its zone
@@ -219,5 +221,123 @@ func TestDeletedInterfaceMTUPlansExplicitLinuxDefault_9985(t *testing.T) {
 	}
 	if pd.mtu != defaultPhysicalMTU9985 {
 		t.Fatalf("plan[%s].mtu = %d, want explicit Linux default %d", phys, pd.mtu, defaultPhysicalMTU9985)
+	}
+}
+
+// #19028: Linux's loopback device ("lo", ARPHRD_LOOPBACK) defaults to MTU
+// 65536, not 1500. Materializing 1500 for an unconfigured loopback MTU caused
+// compileZones to call LinkSetMTU(lo, 1500) on an already-converged loopback
+// and record a spurious host mutation.
+func TestLoopbackDefaultMTUPlans65536_19028(t *testing.T) {
+	t.Run("untagged no explicit MTU plans 65536", func(t *testing.T) {
+		cfg := &config.Config{
+			Security: config.SecurityConfig{Zones: map[string]*config.ZoneConfig{
+				"trust": {Name: "trust", Interfaces: []string{"lo.0"}},
+			}},
+			Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
+				"lo": {Name: "lo", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			}},
+		}
+		pd := planPhysDesired(cfg)["lo"]
+		if pd == nil || pd.mtu != defaultLoopbackMTU || pd.mtuExplicit {
+			t.Fatalf("plan[lo] = %+v, want mtu=%d mtuExplicit=false", pd, defaultLoopbackMTU)
+		}
+	})
+
+	t.Run("tagged no explicit MTU plans 65536", func(t *testing.T) {
+		cfg := &config.Config{
+			Security: config.SecurityConfig{Zones: map[string]*config.ZoneConfig{
+				"trust": {Name: "trust", Interfaces: []string{"lo.10"}},
+			}},
+			Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
+				"lo": {Name: "lo", Units: map[int]*config.InterfaceUnit{10: {Number: 10, VlanID: 10}}},
+			}},
+		}
+		pd := planPhysDesired(cfg)["lo"]
+		if pd == nil || pd.mtu != defaultLoopbackMTU || pd.mtuExplicit {
+			t.Fatalf("plan[lo] = %+v, want mtu=%d mtuExplicit=false", pd, defaultLoopbackMTU)
+		}
+	})
+
+	t.Run("explicit interface MTU honored on lo", func(t *testing.T) {
+		cfg := &config.Config{
+			Security: config.SecurityConfig{Zones: map[string]*config.ZoneConfig{
+				"trust": {Name: "trust", Interfaces: []string{"lo.0"}},
+			}},
+			Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
+				"lo": {Name: "lo", MTU: 16384, Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
+			}},
+		}
+		pd := planPhysDesired(cfg)["lo"]
+		if pd == nil || pd.mtu != 16384 || !pd.mtuExplicit {
+			t.Fatalf("plan[lo] = %+v, want mtu=16384 mtuExplicit=true", pd)
+		}
+	})
+
+	t.Run("explicit unit MTU honored on lo", func(t *testing.T) {
+		cfg := &config.Config{
+			Security: config.SecurityConfig{Zones: map[string]*config.ZoneConfig{
+				"trust": {Name: "trust", Interfaces: []string{"lo.0"}},
+			}},
+			Interfaces: config.InterfacesConfig{Interfaces: map[string]*config.InterfaceConfig{
+				"lo": {Name: "lo", Units: map[int]*config.InterfaceUnit{0: {Number: 0, MTU: 9000}}},
+			}},
+		}
+		pd := planPhysDesired(cfg)["lo"]
+		if pd == nil || pd.mtu != 9000 || !pd.mtuExplicit {
+			t.Fatalf("plan[lo] = %+v, want mtu=9000 mtuExplicit=true", pd)
+		}
+	})
+}
+
+// #19028: effectivePhysMTUWanted ensures a materialized (non-explicit) default
+// targets Linux's loopback default (65536) whenever the resolved kernel link
+// has loopback encap, and attemptPhysMTU9841 emits zero LinkSetMTU writes and
+// zero host mutations when that link is already converged at 65536.
+func TestEffectivePhysMTUWantedLoopbackEncap_19028(t *testing.T) {
+	loLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+		Name: "lo-renamed", Index: 1, MTU: defaultLoopbackMTU, EncapType: "loopback",
+	}}
+	ethLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+		Name: "ge-0-0-1", Index: 2, MTU: defaultPhysicalMTU9985, EncapType: "ether",
+	}}
+
+	if got := effectivePhysMTUWanted(&physDesired{mtu: defaultPhysicalMTU9985, mtuExplicit: false}, loLink, nil); got != defaultLoopbackMTU {
+		t.Fatalf("materialized default on loopback link = %d, want %d", got, defaultLoopbackMTU)
+	}
+	if got := effectivePhysMTUWanted(&physDesired{mtu: 16384, mtuExplicit: true}, loLink, nil); got != 16384 {
+		t.Fatalf("explicit MTU on loopback link = %d, want 16384", got)
+	}
+	if got := effectivePhysMTUWanted(&physDesired{mtu: 0, mtuExplicit: false}, loLink, nil); got != 0 {
+		t.Fatalf("zero/owned MTU on loopback link = %d, want 0", got)
+	}
+	if got := effectivePhysMTUWanted(&physDesired{mtu: defaultPhysicalMTU9985, mtuExplicit: false}, loLink, errors.New("lookup failed")); got != defaultPhysicalMTU9985 {
+		t.Fatalf("materialized default with lookup error = %d, want %d", got, defaultPhysicalMTU9985)
+	}
+	if got := effectivePhysMTUWanted(&physDesired{mtu: defaultPhysicalMTU9985, mtuExplicit: false}, ethLink, nil); got != defaultPhysicalMTU9985 {
+		t.Fatalf("materialized default on ether link = %d, want %d", got, defaultPhysicalMTU9985)
+	}
+
+	origSeam := linkSetMTUSeam
+	t.Cleanup(func() { linkSetMTUSeam = origSeam })
+	writes := 0
+	linkSetMTUSeam = func(l netlink.Link, mtu int) error {
+		writes++
+		return nil
+	}
+
+	result := newValidationResult()
+	want := effectivePhysMTUWanted(&physDesired{mtu: defaultPhysicalMTU9985, mtuExplicit: false}, loLink, nil)
+	if wrote := attemptPhysMTU9841(result, physMTUAttempt9841{
+		physName: "lo-renamed", configRef: "lo-renamed",
+		ifindex: 1, want: want, link: loLink,
+	}); wrote {
+		t.Fatal("attemptPhysMTU9841 reported a write on a converged 65536 loopback link")
+	}
+	if writes != 0 {
+		t.Fatalf("linkSetMTUSeam called %d times on converged loopback link, want 0", writes)
+	}
+	if result.HostMutated() {
+		t.Fatalf("converged loopback link recorded host mutation: %q", result.hostMutationSummary())
 	}
 }
