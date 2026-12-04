@@ -366,7 +366,7 @@ impl Fixture {
             }
             super::flush_session_deltas_loop(
                 &mut worker.table,
-                &[],
+                &mut [],
                 SteeringMap::unshared_for_test(-1),
                 -1,
                 -1,
@@ -1956,7 +1956,7 @@ impl Fixture {
             }
             super::flush_session_deltas_loop(
                 &mut worker.table,
-                &[],
+                &mut [],
                 SteeringMap::unshared_for_test(-1),
                 -1,
                 -1,

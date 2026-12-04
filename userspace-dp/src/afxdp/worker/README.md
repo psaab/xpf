@@ -260,8 +260,7 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
     of the reincarnation on the peer (Codex R16 F1; see `afxdp/README.md`
     "A superseded stale Close sends no HA close"). That holds only for a
     reincarnation the peer hears of. A same-id re-materialization (#19047) is
-    NOT a reincarnation: its newer promote Open can follow the parked
-    Close (Codex observed `ha=[2,1]`).
+    retired synchronously when the waiting Close flushes (below).
   - **One order for the ring and the deferred overflow suffix (#10309 /
     #19064).** An overflow Close that could not retire is kept in
     `deferred_expiry_overflow_deltas` with its ring-sequence watermark
@@ -285,15 +284,24 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
   - Each park logs one rate-limited `xpf-dp: wN: #19026 session close
     parked after N us` line, at most one per 10 s process-wide. The line
     names the tuple and a `TupleGate::probe()` of the holder class.
-  - **Residual: every Close that waits across an RX poll** (R14 R2 on
-    661d9cb6ba). That is the parked Closes, the Closes a budget exit leaves
-    in the ring, and a deferred overflow suffix. While one of them waits, RX
-    polls, so a packet of its tuple can re-materialize a same-id row from the
-    still-published shared copy. That row outlives the Close and ages out on
-    its own idle timer: the #10419 hazard, for those tuples (#19047, including
-    its `ha=[2,1]` same-id promote order). Cycle 1 retired such a row with a bare
-    `DeleteSynced(key)`, which could delete a queued replacement incarnation
-    (Codex R15 P1#4), so that mechanism was removed.
+  - **Same-id re-materialization retirement (#19047).** While a Close waits
+    across an RX poll (a parked Close, a Close a budget exit left in the ring,
+    or a deferred `#10309` overflow suffix), RX can re-materialize a same-id
+    row (forward, reverse, or both — including promoting it to `SharedPromote`)
+    from the still-published shared copy and briefly forward packets until the
+    Close retires. When the Close finally takes its tuple install permits and
+    flushes inside `flush_session_deltas`, it synchronously retires any
+    matching same-id local row(s) on THIS worker (via
+    `DeleteOrigin::LocalCloseRetirement` — identity-conditional on
+    `delta.session_id`, silent with zero duplicate Close deltas, no `#9048`
+    peer-owner refusal, releasing NAT/NAT64/steering/flow-cache state for both
+    halves and forward-wire aliases) and cancels any queued same-id `Open` /
+    `Update` in the ring or trailing in the same batch (preventing `ha=[2,1]`).
+    Because retirement runs synchronously on the closing worker's own thread
+    with `&mut SessionTable` already borrowed (never through the bounded worker
+    command queue), there is no queue-full retry hazard, a lost flush permit
+    race never deletes prematurely, and any replacement incarnation
+    (`new_id != old_id`) stays untouched.
   - Before #19026 the skip was unbounded. Because the heartbeat is stored
     before housekeeping, a worker whose Close never got its permit looked
     healthy while it polled no RX at all; #19032 tracks the detector gap.
@@ -301,7 +309,9 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
     leaves the queue no shorter, instead of re-draining in-call.
   - Do not re-introduce an unbounded `return true` from housekeeping.
   - Cells: `loop_body/housekeeping_rx_starvation_19026_tests.rs`; the
-    superseded-Close HA leg: `loop_body/superseded_close_ha_leg_19026_tests.rs`.
+    superseded-Close HA leg: `loop_body/superseded_close_ha_leg_19026_tests.rs`;
+    same-id re-materialization retirement:
+    `loop_body/parked_close_remat_19047_tests.rs`.
   - Not in this change (#19063): restored `SharedPromote` copies on several
     workers still each close at their own idle deadline, as on master. So a
     restored session's RT_FLOW Close is emitted once per copy, not exactly

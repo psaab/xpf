@@ -688,7 +688,106 @@ pub(in crate::afxdp) fn export_close_direct(
 // recurring stalls cannot starve the suffix. An immediate failure (a
 // DISCONNECTED stream) re-arms nothing (#14646: the reconnect FullResync
 // covers it).
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn flush_session_deltas(
+    ident: &BindingIdentity,
+    live: Option<&BindingLiveState>,
+    session_map: SteeringMap<'_>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    deltas: &[SessionDelta],
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    recent_session_deltas: &Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
+    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    event_stream: &Option<crate::event_stream::EventStreamWorkerHandle>,
+    forwarding: &ForwardingState,
+    shared_runtime: &RuntimeViewReader,
+    worker_lossless_wedged: &mut bool,
+    bulk_lossless_wedged: &mut bool,
+    current_sessions: Option<&mut crate::session::SessionTable>,
+) -> bool {
+    flush_session_deltas_inner(
+        ident,
+        live,
+        session_map,
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        deltas,
+        shared_sessions,
+        shared_nat_sessions,
+        shared_forward_wire_sessions,
+        shared_owner_rg_indexes,
+        recent_session_deltas,
+        peer_worker_commands,
+        worker_commands_by_id,
+        event_stream,
+        forwarding,
+        shared_runtime,
+        worker_lossless_wedged,
+        bulk_lossless_wedged,
+        current_sessions,
+        None,
+    )
+}
+
+/// #19047: worker-loop twin of [`flush_session_deltas`] that also records any
+/// locally retired re-materialized keys (plus forward-wire aliases, #18656)
+/// into `deleted_local_keys` so the caller can invalidate its per-binding
+/// flow caches immediately after the flush returns.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn flush_session_deltas_with_local_invalidations(
+    ident: &BindingIdentity,
+    live: Option<&BindingLiveState>,
+    session_map: SteeringMap<'_>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    deltas: &[SessionDelta],
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    recent_session_deltas: &Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
+    peer_worker_commands: &[Arc<Mutex<VecDeque<WorkerCommand>>>],
+    worker_commands_by_id: &BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>>,
+    event_stream: &Option<crate::event_stream::EventStreamWorkerHandle>,
+    forwarding: &ForwardingState,
+    shared_runtime: &RuntimeViewReader,
+    worker_lossless_wedged: &mut bool,
+    bulk_lossless_wedged: &mut bool,
+    current_sessions: Option<&mut crate::session::SessionTable>,
+    deleted_local_keys: &mut Vec<SessionKey>,
+) -> bool {
+    flush_session_deltas_inner(
+        ident,
+        live,
+        session_map,
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        deltas,
+        shared_sessions,
+        shared_nat_sessions,
+        shared_forward_wire_sessions,
+        shared_owner_rg_indexes,
+        recent_session_deltas,
+        peer_worker_commands,
+        worker_commands_by_id,
+        event_stream,
+        forwarding,
+        shared_runtime,
+        worker_lossless_wedged,
+        bulk_lossless_wedged,
+        current_sessions,
+        Some(deleted_local_keys),
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+fn flush_session_deltas_inner(
     ident: &BindingIdentity,
     live: Option<&BindingLiveState>,
     session_map: SteeringMap<'_>,
@@ -717,6 +816,7 @@ pub(super) fn flush_session_deltas(
     // #18780: per-drain-cycle bulk (LossResync) lossless-wedge latch (see doc above).
     bulk_lossless_wedged: &mut bool,
     mut current_sessions: Option<&mut crate::session::SessionTable>,
+    mut deleted_local_keys: Option<&mut Vec<SessionKey>>,
 ) -> bool {
     let zone_name_to_id = &forwarding.zone_name_to_id;
     let zone_id_to_name = &forwarding.zone_id_to_name;
@@ -741,7 +841,22 @@ pub(super) fn flush_session_deltas(
     // #18780: and the bulk kind's first failure this cycle closes the bulk gate
     // for every later call this cycle (one bulk budget per cycle, not per batch).
     let mut bulk_loss_this_batch = *bulk_lossless_wedged;
+    // #19047: `(key, session_id)` pairs whose retiring Close must suppress any
+    // trailing same-id `Open`/`Update` in `deltas` (and, on a mid-batch permit
+    // race requeue, cancel them out of the requeued suffix) so HA never sees
+    // `[Close, Open]` (`ha=[2,1]`). Zero-alloc when no trailing non-Close exists.
+    let batch_has_non_close = deltas.iter().any(|d| d.kind != SessionDeltaKind::Close);
+    let mut cancelled_same_id_opens: Vec<(SessionKey, u64)> = Vec::new();
     for (delta_index, delta) in deltas.iter().enumerate() {
+        if !cancelled_same_id_opens.is_empty()
+            && delta.kind != SessionDeltaKind::Close
+            && delta.session_id != 0
+            && cancelled_same_id_opens
+                .iter()
+                .any(|(key, id)| *id == delta.session_id && *key == delta.key)
+        {
+            continue;
+        }
         // #10512: the plan's bounded worker retry contract forbids dropping a
         // close when its install permit is busy. Requeue this suffix before
         // returning so the next worker poll retries cleanup and flush.
@@ -760,7 +875,16 @@ pub(super) fn flush_session_deltas(
                 Ok(permits) => permits,
                 Err(_) => {
                     let fully_requeued = if let Some(sessions) = current_sessions.as_deref_mut() {
-                        sessions.requeue_deltas_front(&deltas[delta_index..])
+                        let ok = sessions.requeue_deltas_front(&deltas[delta_index..]);
+                        // #19047 (Seat 1 P1 / Seat 2 P1-2): replay batch-local
+                        // same-id Open/Update cancellations AFTER requeueing so
+                        // `#19064`'s `last_drained_seqs` indexing stays exact
+                        // and a trailing same-id Open behind this permit-raced
+                        // Close is never resurrected on a later pass.
+                        for (key, id) in &cancelled_same_id_opens {
+                            sessions.cancel_pending_non_close_deltas(key, *id);
+                        }
+                        ok
                     } else {
                         false
                     };
@@ -836,6 +960,38 @@ pub(super) fn flush_session_deltas(
         if delta.kind == SessionDeltaKind::Close
             && delta.origin != crate::session::SessionOrigin::MissingNeighborSeed
         {
+            let reverse_key = (!delta.purge_retirement)
+                .then(|| reverse_session_key(&delta.key, delta.decision.nat));
+            // #19047: capture the local reverse half's expected identity BEFORE
+            // any shared removal. Fast path (`0` or `== scoped_id`) touches no
+            // shared lock. Only a distinct nonzero local reverse id consults
+            // `shared_sessions` (pre-removal) to verify it is this closing
+            // forward's own two-id companion rather than a replacement or
+            // NAT-colliding flow.
+            let local_reverse_expected_id = if scoped_id != 0
+                && let Some(rev_key) = reverse_key.as_ref().filter(|rk| *rk != &delta.key)
+                && let Some(sessions) = current_sessions.as_deref()
+            {
+                match sessions.session_id_for(rev_key) {
+                    0 => 0,
+                    id if id == scoped_id => scoped_id,
+                    local_rev_id => {
+                        let shared = super::shared_ops::lock_shared_recover(shared_sessions);
+                        let fwd_matches = shared
+                            .get(&delta.key)
+                            .is_some_and(|e| e.session_id == scoped_id);
+                        let rev_matches = fwd_matches
+                            && shared.get(rev_key).is_some_and(|e| {
+                                e.session_id == local_rev_id
+                                    && e.metadata.is_reverse
+                                    && reverse_session_key(rev_key, e.decision.nat) == delta.key
+                            });
+                        if rev_matches { local_rev_id } else { 0 }
+                    }
+                }
+            } else {
+                0
+            };
             let teardown_ok = if stale {
                 matches!(
                     super::shared_ops::remove_shared_session_if(
@@ -914,23 +1070,19 @@ pub(super) fn flush_session_deltas(
             // The forward-half BPF alias deletes above (idempotent) and every
             // outward leg (event-stream HA close, RT_FLOW, RPC, recent-deltas)
             // still run — only the shared teardowns (authorized up front) and
-            if !delta.purge_retirement {
+            if let Some(reverse_key) = reverse_key {
                 // #15784: capture the companion incarnation BEFORE the
                 // reverse shared entry is removed below — the stale-close
                 // replicate further down must name the incarnation that
                 // was live at capture time, not a post-delete re-read
                 // (which normally finds nothing and yields 0 = uncaptured).
                 let companion_expected_id = if stale {
-                    super::shared_ops::lookup_shared_session(
-                        shared_sessions,
-                        &reverse_session_key(&delta.key, delta.decision.nat),
-                    )
-                    .map(|e| e.session_id)
-                    .unwrap_or(0)
+                    super::shared_ops::lookup_shared_session(shared_sessions, &reverse_key)
+                        .map(|e| e.session_id)
+                        .unwrap_or(0)
                 } else {
                     0
                 };
-                let reverse_key = reverse_session_key(&delta.key, delta.decision.nat);
                 if !stale {
                     delete_live_session_entry(session_map, &reverse_key, delta.decision.nat, true);
                     crate::afxdp::bpf_map::delete_bpf_conntrack_entry_under_gate(
@@ -949,6 +1101,65 @@ pub(super) fn flush_session_deltas(
                     );
                     // #9560 round 3: same for the reverse half's own shared entry.
                     release_coordinator_session_rows(session_map, &reverse_key);
+                }
+                // #19047: while a Close waited across an RX poll (parked behind
+                // a held tuple permit, left in the ring by a parking-budget
+                // exit, or in a deferred #10309 overflow suffix), a packet of
+                // its tuple could re-materialize a same-id row (forward,
+                // reverse, or both — including promoting to `SharedPromote`)
+                // from the still-published shared copy. Sibling fan-out below
+                // reaches only peer workers, so synchronously retire any
+                // matching same-id local row(s) on THIS worker right here while
+                // `_close_install_permits` is held and `&mut SessionTable` is
+                // already borrowed: zero command-queue round-trip, zero
+                // queue-full hazard, zero duplicate Close deltas, and any
+                // replacement incarnation (`session_id != scoped_id`) stays
+                // untouched. Forward and reverse are checked independently so a
+                // reverse-only re-materialization is retired even when the
+                // forward half is already absent locally.
+                if scoped_id != 0
+                    && let Some(sessions) = current_sessions.as_deref_mut()
+                {
+                    let mut local_deleted_scratch = Vec::new();
+                    let deleted_keys = deleted_local_keys
+                        .as_deref_mut()
+                        .unwrap_or(&mut local_deleted_scratch);
+                    let _ = super::session_glue::commands::handle_delete_local_close_retirement_conditional(
+                        sessions,
+                        session_map,
+                        forwarding,
+                        &delta.key,
+                        scoped_id,
+                        teardown_ok,
+                        deleted_keys,
+                        ident.worker_id,
+                    );
+                    if local_reverse_expected_id != 0 {
+                        let _ = super::session_glue::commands::handle_delete_local_close_retirement_conditional(
+                            sessions,
+                            session_map,
+                            forwarding,
+                            &reverse_key,
+                            local_reverse_expected_id,
+                            teardown_ok,
+                            deleted_keys,
+                            ident.worker_id,
+                        );
+                    }
+                    // #19047 (Seat 1 P2): O(1) when `pending_non_close_deltas == 0`,
+                    // so run unconditionally for every retiring Close with a
+                    // nonzero id even if the local row was already gone before
+                    // this parked/waiting Close flushed.
+                    sessions.cancel_pending_non_close_deltas(&delta.key, scoped_id);
+                    if batch_has_non_close
+                        && deltas[delta_index + 1..].iter().any(|d| {
+                            d.kind != SessionDeltaKind::Close
+                                && d.session_id == scoped_id
+                                && d.key == delta.key
+                        })
+                    {
+                        cancelled_same_id_opens.push((delta.key.clone(), scoped_id));
+                    }
                 }
                 // Replicate + emit below are mismatch-safe (conditional on
                 // scoped_id), so they run on Absent too — only the

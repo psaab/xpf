@@ -55,11 +55,15 @@
 // - Park log (R13 F5/F6): one rate-limited line per park naming the blocked
 //   tuple and a `TupleGate::probe()` of its holder class.
 //
-// Residual (stated, not handled here): while a Close waits across an RX poll
-// (a parked Close, a Close a budget exit left in the ring, or a deferred
-// overflow suffix), a packet of its tuple can re-materialize a same-id row
-// from the still-published shared copy: the #10419 hazard, for those tuples.
-// Tracked in #19047.
+// #19047: while a Close waits across an RX poll (a parked Close, a Close a
+// budget exit left in the ring, or a deferred overflow suffix), a packet of
+// its tuple can re-materialize a same-id row from the still-published shared
+// copy and briefly forward until the Close retires. When the Close takes its
+// tuple permits and flushes (`session_delta.rs::flush_session_deltas`), it
+// synchronously retires any matching same-id local forward/reverse rows on
+// THIS worker (identity-conditional, silent, with NAT/steering/flow-cache
+// cleanup and same-id Open/Update cancellation), so the re-materialized row
+// never outlives its Close and any replacement incarnation stays untouched.
 
 use super::*;
 

@@ -100,6 +100,10 @@ mod respawn_authority_reearn_19030_tests;
 #[path = "rx_poll_epoch_19032_tests.rs"]
 mod rx_poll_epoch_19032_tests;
 
+#[cfg(test)]
+#[path = "parked_close_remat_19047_tests.rs"]
+mod parked_close_remat_19047_tests;
+
 // #13075 (D4-12): cold snapshot-rotation reconciliation (discriminator,
 // ancestry matchers, rematch/rebind walkers, the #6291/#6592 refresh seam,
 // #9856 export state) lives in reconcile.rs. `pub(super) use` keeps every
@@ -172,7 +176,7 @@ mod tests;
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn flush_session_deltas_loop(
     sessions: &mut crate::session::SessionTable,
-    bindings: &[BindingWorker],
+    bindings: &mut [BindingWorker],
     session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
     conntrack_v4_fd: c_int,
     conntrack_v6_fd: c_int,
@@ -193,10 +197,13 @@ fn flush_session_deltas_loop(
     worker_id: u32,
     deltas: &[SessionDelta],
 ) {
+    // #19047: zero-alloc when empty; populated only if a retiring Close evicts
+    // a same-id local row that re-materialized while the Close waited across RX.
+    let mut deleted_local_keys: Vec<SessionKey> = Vec::new();
     let event_stream_out_of_sync = match bindings.first() {
         Some(binding) => {
             let ident = binding.identity();
-            flush_session_deltas(
+            flush_session_deltas_with_local_invalidations(
                 &ident,
                 Some(&binding.live),
                 binding.bpf_maps.session_map.handle(),
@@ -216,6 +223,7 @@ fn flush_session_deltas_loop(
                 &mut *worker_lossless_wedged,
                 &mut *bulk_lossless_wedged,
                 Some(&mut *sessions),
+                &mut deleted_local_keys,
             )
         }
         None => {
@@ -226,7 +234,7 @@ fn flush_session_deltas_loop(
                 interface: Arc::<str>::from(""),
                 ifindex: -1,
             };
-            flush_session_deltas(
+            flush_session_deltas_with_local_invalidations(
                 &ident,
                 None,
                 session_map,
@@ -246,9 +254,13 @@ fn flush_session_deltas_loop(
                 &mut *worker_lossless_wedged,
                 &mut *bulk_lossless_wedged,
                 Some(&mut *sessions),
+                &mut deleted_local_keys,
             )
         }
     };
+    if !deleted_local_keys.is_empty() {
+        invalidate_flow_cache_slots_for_deleted_sessions(bindings, &deleted_local_keys);
+    }
     if event_stream_out_of_sync {
         sessions.set_delta_loss();
     }

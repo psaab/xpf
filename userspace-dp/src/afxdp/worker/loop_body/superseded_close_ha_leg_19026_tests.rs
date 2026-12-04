@@ -179,7 +179,7 @@ impl F1Worker {
         let runtime = self.runtime.reader();
         super::flush_session_deltas_loop(
             &mut self.table,
-            &[],
+            &mut [],
             SteeringMap::unshared_for_test(-1),
             -1,
             -1,

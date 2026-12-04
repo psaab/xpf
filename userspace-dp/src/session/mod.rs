@@ -2279,6 +2279,15 @@ pub(crate) struct SessionTable {
     /// `drain_deltas` call so `requeue_deltas_front` restores exact sequence
     /// numbers without allocating on steady-state drains.
     last_drained_seqs: Vec<u64>,
+    /// #19047: live count of non-Close (`Open`/`Update`) entries currently
+    /// queued in `deltas`, making `cancel_pending_non_close_deltas` an O(1)
+    /// no-op when no non-Close delta is pending.
+    pending_non_close_deltas: usize,
+    /// #19047: monotonic total of non-Close deltas removed from `deltas` by
+    /// `cancel_pending_non_close_deltas`, so housekeeping's overflow-requeue
+    /// accounting does not under-count requeues when a retiring Close shrinks
+    /// the ring in the same flush call.
+    cancelled_non_close_deltas: u64,
     /// HA transition withheld by a deferring flow-cache probe until the
     /// packet survives output-filter/policer admission:
     /// `(admission_key, matched_key, class_before, handshake_before)`.
@@ -2800,6 +2809,8 @@ impl SessionTable {
             delta_seqs: VecDeque::with_capacity(MAX_SESSION_DELTAS.min(256)),
             last_delta_seq: 0,
             last_drained_seqs: Vec::new(),
+            pending_non_close_deltas: 0,
+            cancelled_non_close_deltas: 0,
             pending_probe_state_updates: Vec::new(),
             pending_probe_undo: Vec::new(),
             pending_probe_stage_transitions: Vec::new(),
@@ -7947,6 +7958,10 @@ impl SessionTable {
         self.last_drained_seqs.clear();
         for _ in 0..drain {
             if let Some(delta) = self.deltas.pop_front() {
+                if delta.kind != SessionDeltaKind::Close {
+                    self.pending_non_close_deltas =
+                        self.pending_non_close_deltas.saturating_sub(1);
+                }
                 out.push(delta);
                 let seq = self.delta_seqs.pop_front().unwrap_or(0);
                 self.last_drained_seqs.push(seq);
@@ -7954,6 +7969,13 @@ impl SessionTable {
         }
         self.delta_drained = self.delta_drained.saturating_add(out.len() as u64);
         debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        debug_assert_eq!(
+            self.pending_non_close_deltas,
+            self.deltas
+                .iter()
+                .filter(|d| d.kind != SessionDeltaKind::Close)
+                .count()
+        );
         out
     }
 
@@ -7984,6 +8006,63 @@ impl SessionTable {
         self.delta_seqs.remove(pos);
         debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
         true
+    }
+
+    /// #19047: drop any queued Open/Update deltas in the ring for
+    /// `(key, session_id)` once that incarnation's retiring Close flushes.
+    /// Prevents a same-id promote Open or TCP-state Update from flushing
+    /// AFTER the Close (`ha=[2,1]`). Filters `self.deltas` and
+    /// `self.delta_seqs` in strict 1:1 lockstep with zero heap allocations,
+    /// and short-circuits in O(1) when `pending_non_close_deltas == 0`. Never
+    /// touches a replacement incarnation (`delta.session_id != session_id`)
+    /// or Close deltas.
+    pub(crate) fn cancel_pending_non_close_deltas(
+        &mut self,
+        key: &SessionKey,
+        session_id: u64,
+    ) -> usize {
+        if session_id == 0 || self.pending_non_close_deltas == 0 {
+            return 0;
+        }
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        let len = self.deltas.len();
+        let mut removed = 0usize;
+        for _ in 0..len {
+            let delta = self.deltas.pop_front().expect("len matches deltas");
+            let seq = self.delta_seqs.pop_front().expect("len matches delta_seqs");
+            if delta.kind != SessionDeltaKind::Close
+                && delta.key == *key
+                && delta.session_id == session_id
+            {
+                removed += 1;
+            } else {
+                self.deltas.push_back(delta);
+                self.delta_seqs.push_back(seq);
+            }
+        }
+        if removed > 0 {
+            self.pending_non_close_deltas = self.pending_non_close_deltas.saturating_sub(removed);
+            self.cancelled_non_close_deltas = self
+                .cancelled_non_close_deltas
+                .saturating_add(removed as u64);
+        }
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        debug_assert_eq!(
+            self.pending_non_close_deltas,
+            self.deltas
+                .iter()
+                .filter(|d| d.kind != SessionDeltaKind::Close)
+                .count()
+        );
+        removed
+    }
+
+    /// #19047: monotonic count of non-Close ring deltas removed by
+    /// [`cancel_pending_non_close_deltas`]. Used by housekeeping's overflow
+    /// flush sites so ring shrinkage from cancellations never under-counts
+    /// requeued deltas or under-stamps `stamp_front_delta_seqs`.
+    pub(crate) fn cancelled_non_close_deltas(&self) -> u64 {
+        self.cancelled_non_close_deltas
     }
 
     /// #19026: cancellations `cancel_pending_close` could not apply to the
@@ -8069,6 +8148,9 @@ impl SessionTable {
         let tail_start = self.last_drained_seqs.len().saturating_sub(deltas.len());
         let fallback_seq = self.delta_seqs.front().copied().unwrap_or(0);
         for (i, delta) in deltas[..retained].iter().enumerate().rev() {
+            if delta.kind != SessionDeltaKind::Close {
+                self.pending_non_close_deltas = self.pending_non_close_deltas.saturating_add(1);
+            }
             self.deltas.push_front(delta.clone());
             let seq = if exact_tail {
                 self.last_drained_seqs[tail_start + i]
@@ -8083,6 +8165,13 @@ impl SessionTable {
             self.last_drained_seqs.clear();
         }
         debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        debug_assert_eq!(
+            self.pending_non_close_deltas,
+            self.deltas
+                .iter()
+                .filter(|d| d.kind != SessionDeltaKind::Close)
+                .count()
+        );
         dropped == 0
     }
 
@@ -8104,11 +8193,21 @@ impl SessionTable {
         }
         let fallback_seq = self.delta_seqs.front().copied().unwrap_or(0);
         for (i, delta) in deltas[..retained].iter().enumerate().rev() {
+            if delta.kind != SessionDeltaKind::Close {
+                self.pending_non_close_deltas = self.pending_non_close_deltas.saturating_add(1);
+            }
             self.deltas.push_front(delta.clone());
             let seq = seqs.get(i).copied().unwrap_or(fallback_seq);
             self.delta_seqs.push_front(seq);
         }
         debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        debug_assert_eq!(
+            self.pending_non_close_deltas,
+            self.deltas
+                .iter()
+                .filter(|d| d.kind != SessionDeltaKind::Close)
+                .count()
+        );
         dropped == 0
     }
     /// #9856: drain tombstones harvested by terminal removals for an active
@@ -8178,10 +8277,20 @@ impl SessionTable {
     /// deltas behind it can flow.
     pub(crate) fn pop_front_delta(&mut self) -> Option<SessionDelta> {
         let out = self.deltas.pop_front();
-        if out.is_some() {
+        if let Some(ref delta) = out {
+            if delta.kind != SessionDeltaKind::Close {
+                self.pending_non_close_deltas = self.pending_non_close_deltas.saturating_sub(1);
+            }
             self.delta_seqs.pop_front();
         }
         debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        debug_assert_eq!(
+            self.pending_non_close_deltas,
+            self.deltas
+                .iter()
+                .filter(|d| d.kind != SessionDeltaKind::Close)
+                .count()
+        );
         out
     }
 
@@ -8420,6 +8529,9 @@ impl SessionTable {
 
     #[inline]
     pub(super) fn push_delta_entry(&mut self, delta: SessionDelta) {
+        if delta.kind != SessionDeltaKind::Close {
+            self.pending_non_close_deltas = self.pending_non_close_deltas.saturating_add(1);
+        }
         self.last_delta_seq = self.last_delta_seq.saturating_add(1);
         self.deltas.push_back(delta);
         self.delta_seqs.push_back(self.last_delta_seq);

@@ -2071,7 +2071,11 @@ mod poll_stages;
 // Issue 67.1: session-delta processing (flush_session_deltas et al.)
 // extracted into afxdp/session_delta.rs.
 mod session_delta;
-use session_delta::{flush_session_deltas, purge_queued_flows_for_closed_deltas};
+#[cfg(test)]
+use session_delta::flush_session_deltas;
+use session_delta::{
+    flush_session_deltas_with_local_invalidations, purge_queued_flows_for_closed_deltas,
+};
 
 // #1651 B3: dead-host negative neighbor cache helpers.
 mod neg_neigh;

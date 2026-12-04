@@ -1,14 +1,11 @@
 use super::super::*;
 use crate::afxdp::DeferredRedirectDelete;
 /// #17073: the caller contract of [`handle_delete_synced_with_guard`],
-/// encoded once here instead of as two positional bools at every call
-/// site. The three real modes are exhaustive: the fourth bool
-/// combination (peer-owner guard on, mirror deferred) compiled but
-/// had no caller, and the RT_FLOW close reason was keyed on the
-/// mirror-timing flag, so a future non-deferred policy delete would
-/// have logged CLEAR instead of POLICY_DELETE. Each variant now
-/// carries its close reason and mirror timing together, so the two
-/// can never be recombined incorrectly.
+/// encoded once here instead of as positional bools at every call site.
+/// The four real modes are exhaustive: `PeerSync`, `LocalClear`,
+/// `PolicyBatch`, and `#19047`'s `LocalCloseRetirement`. Each variant
+/// carries its peer-owner guard, close reason, NAT-release policy, and
+/// mirror timing together, so they can never be recombined incorrectly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::afxdp::session_glue) enum DeleteOrigin {
     /// Peer-sync delete (`WorkerCommand::DeleteSynced` and its scoped
@@ -27,13 +24,28 @@ pub(in crate::afxdp::session_glue) enum DeleteOrigin {
     /// deferred-intent accumulator is passed alongside this variant,
     /// never as a bare `&mut Vec` next to positional bools.
     PolicyBatch,
+    /// #19047 local close retirement: retiring a same-`session_id`
+    /// local row that re-materialized on THIS worker while its own
+    /// Close waited across an RX poll (parked behind a held tuple
+    /// permit, left in the ring by a parking-budget exit, or in a
+    /// deferred #10309 overflow suffix). No peer-owner guard (this
+    /// worker is the local closer, so even a `SharedPromote` row of
+    /// the same session id must go), remove BPF steering claims
+    /// immediately, and emit no harvested close (the retiring Close
+    /// itself is the one logical close). `release_nat` is `true` only
+    /// when the retiring Close still owned shared authority
+    /// (`teardown_ok`); when `false`, ordinary SNAT/NAT64 worker-bit
+    /// release is skipped so a replacement incarnation's live
+    /// reservation is never dropped, while any explicitly recorded
+    /// persistent lease hold is still released.
+    LocalCloseRetirement { release_nat: bool },
 }
 
 impl DeleteOrigin {
     /// Whether the peer-owner guard refuses a delete that would tear
     /// down a live locally-owned session (#9048). Only peer-sync
-    /// deletes enforce it; locally initiated clears and policy
-    /// removals act on this node's own authority.
+    /// deletes enforce it; locally initiated clears, policy removals,
+    /// and local close retirements act on this node's own authority.
     pub(super) fn enforces_peer_owner(self) -> bool {
         matches!(self, Self::PeerSync)
     }
@@ -45,7 +57,7 @@ impl DeleteOrigin {
     /// construction, independent of when the mirror rows are removed.
     pub(super) fn close_reason(self) -> Option<u8> {
         match self {
-            Self::PeerSync => None,
+            Self::PeerSync | Self::LocalCloseRetirement { .. } => None,
             Self::LocalClear => Some(crate::event_stream::codec::RT_FLOW_CLOSE_REASON_CLEAR),
             Self::PolicyBatch => {
                 Some(crate::event_stream::codec::RT_FLOW_CLOSE_REASON_POLICY_DELETE)
@@ -324,6 +336,59 @@ pub(in crate::afxdp::session_glue) fn handle_delete_synced_conditional(
         companion.map(|k| (k, companion_expected_id)),
     );
 }
+
+/// #19047: synchronously retire one same-`session_id` local row that
+/// re-materialized on THIS worker while its own Close waited across an RX poll
+/// (parked behind a held tuple permit, left in the ring by a parking-budget
+/// exit, or in a deferred #10309 overflow suffix).
+///
+/// Called from `flush_session_deltas` on the closing worker's own thread
+/// while the Close's tuple install permits are held and `&mut SessionTable` is
+/// already borrowed — zero command-queue round-trip, zero queue-full drop
+/// hazard, and zero heap allocation or clock read on the fast path when no
+/// matching local row exists. `release_nat` must be `true` only when the
+/// retiring Close still owned shared authority (`teardown_ok`); when `false`,
+/// ordinary SNAT/NAT64 worker-bit release is skipped so a replacement
+/// incarnation's live reservation is never dropped. Returns `true` iff a
+/// matching local row was actually removed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
+pub(in crate::afxdp) fn handle_delete_local_close_retirement_conditional(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    expected_id: u64,
+    release_nat: bool,
+    deleted_keys: &mut Vec<SessionKey>,
+    worker_id: u32,
+) -> bool {
+    if expected_id == 0 || sessions.session_id_for(key) != expected_id {
+        return false;
+    }
+    let now_ns = crate::afxdp::wg::counters::monotonic_now_ns();
+    let empty_ha: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
+    let mut deferred_redirects = Vec::new();
+    handle_delete_synced_with_guard(
+        sessions,
+        session_map,
+        forwarding,
+        &empty_ha,
+        key.clone(),
+        now_ns,
+        now_ns / 1_000_000_000,
+        deleted_keys,
+        worker_id,
+        DeleteOrigin::LocalCloseRetirement { release_nat },
+        &mut deferred_redirects,
+        expected_id,
+        None,
+    );
+    true
+}
+
 pub(in crate::afxdp::session_glue) fn handle_delete_synced_with_guard(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
@@ -455,37 +520,82 @@ pub(in crate::afxdp::session_glue) fn handle_delete_synced_with_guard(
         }
     }
     if let Some(lookup) = delete_alias {
-        // #4388: release the NAT pool port reserved for this peer-synced
-        // session at install (`handle_upsert_synced` /
-        // `reserve_synced_source_nat_allocation`) so the standby's local
-        // allocator can reuse it. This is the same-key mirror of the
-        // reservation and a no-op for a non-pool / non-reserved session
-        // (`release_flow` returns false when the flow was never tracked).
-        crate::nat::release_source_nat_allocation_for_worker_with_hold(
-            &forwarding.iface_nat_allocators,
-            &forwarding.source_nat_rules,
-            &key,
-            lookup.decision.nat,
-            lookup.metadata.is_reverse,
-            now_ns,
-            worker_id,
-            persistent_hold_16615,
-        );
-        // #4512: mirror for NAT64. `handle_upsert_synced` now RESERVES a
-        // peer-synced NAT64 forward flow's translated pool port in this node's
-        // local allocator (`reserve_synced_nat64_allocation`), so this release
-        // frees it on delete-sync with the same flow key — the standby-side
-        // reserve/release pair that stops a post-failover local flow from
-        // reusing the synced port (a no-op for a non-NAT64 / non-reserved
-        // session, mirroring the source-NAT release above).
-        crate::nat64::release_nat64_allocation_for_worker(
-            &forwarding.nat64,
-            &key,
-            lookup.decision.nat,
-            lookup.metadata.is_reverse,
-            now_ns,
-            worker_id,
-        );
+        match origin {
+            DeleteOrigin::LocalCloseRetirement { release_nat } => {
+                // #19047 (Seat 2 P2-1): never fall back to legacy domain-keyed
+                // `release_persistent_inbound_for_session` when no recorded
+                // hold exists — release ONLY an explicitly recorded hold handle
+                // so a stale Close cannot decrement a replacement's inbound
+                // persistent lease.
+                if !lookup.metadata.is_reverse
+                    && let Some(hold) = persistent_hold_16615
+                {
+                    crate::nat::release_recorded_persistent_inbound_hold(
+                        &forwarding.source_nat_rules,
+                        hold,
+                        now_ns,
+                    );
+                }
+                // #19047 (Seat 2 P1-1): on a stale Close (`release_nat == false`,
+                // i.e. `teardown_ok == false`), a replacement incarnation S2
+                // already owns `shared_sessions` (and its `UpsertSynced` may
+                // still be queued to this worker). Releasing ordinary SNAT/NAT64
+                // worker bits here would drop S2's `Untracked` (`holders == 0`)
+                // or shared worker-bit reservation on the same `(flow, translated)`.
+                if release_nat {
+                    crate::nat::release_source_nat_allocation_for_worker_preserving_persistent_hold(
+                        &forwarding.iface_nat_allocators,
+                        &forwarding.source_nat_rules,
+                        &key,
+                        lookup.decision.nat,
+                        lookup.metadata.is_reverse,
+                        now_ns,
+                        worker_id,
+                    );
+                    crate::nat64::release_nat64_allocation_for_worker(
+                        &forwarding.nat64,
+                        &key,
+                        lookup.decision.nat,
+                        lookup.metadata.is_reverse,
+                        now_ns,
+                        worker_id,
+                    );
+                }
+            }
+            _ => {
+                // #4388: release the NAT pool port reserved for this peer-synced
+                // session at install (`handle_upsert_synced` /
+                // `reserve_synced_source_nat_allocation`) so the standby's local
+                // allocator can reuse it. This is the same-key mirror of the
+                // reservation and a no-op for a non-pool / non-reserved session
+                // (`release_flow` returns false when the flow was never tracked).
+                crate::nat::release_source_nat_allocation_for_worker_with_hold(
+                    &forwarding.iface_nat_allocators,
+                    &forwarding.source_nat_rules,
+                    &key,
+                    lookup.decision.nat,
+                    lookup.metadata.is_reverse,
+                    now_ns,
+                    worker_id,
+                    persistent_hold_16615,
+                );
+                // #4512: mirror for NAT64. `handle_upsert_synced` now RESERVES a
+                // peer-synced NAT64 forward flow's translated pool port in this node's
+                // local allocator (`reserve_synced_nat64_allocation`), so this release
+                // frees it on delete-sync with the same flow key — the standby-side
+                // reserve/release pair that stops a post-failover local flow from
+                // reusing the synced port (a no-op for a non-NAT64 / non-reserved
+                // session, mirroring the source-NAT release above).
+                crate::nat64::release_nat64_allocation_for_worker(
+                    &forwarding.nat64,
+                    &key,
+                    lookup.decision.nat,
+                    lookup.metadata.is_reverse,
+                    now_ns,
+                    worker_id,
+                );
+            }
+        }
         if origin.removes_mirror_immediately() {
             delete_session_map_entry_for_removed_session(
                 session_map,
@@ -543,5 +653,133 @@ pub(in crate::afxdp::session_glue) fn handle_delete_synced_with_guard(
                 None,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod local_close_retirement_19047_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// #19047 (Seat 3 F1): under a live active `ha_state` where `owner_rg_id`
+    /// is forwarding-active, `DeleteOrigin::PeerSync` refuses to tear down a
+    /// `SharedPromote` row (#9048 peer-owner guard), whereas
+    /// `DeleteOrigin::LocalCloseRetirement` bypasses the peer-owner guard and
+    /// silently retires the same-id `SharedPromote` row with zero extra Close
+    /// deltas.
+    #[test]
+    fn local_close_retirement_bypasses_peer_owner_guard_under_active_ha_state_19047() {
+        assert!(DeleteOrigin::PeerSync.enforces_peer_owner());
+        assert!(!DeleteOrigin::LocalCloseRetirement { release_nat: true }.enforces_peer_owner());
+        assert!(!DeleteOrigin::LocalCloseRetirement { release_nat: false }.enforces_peer_owner());
+
+        let mut sessions = SessionTable::new();
+        let key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 64, 55)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 81, 55)),
+            src_port: 19_485,
+            dst_port: 5201,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        let decision = SessionDecision {
+            resolution: crate::afxdp::testfx::test_resolution(),
+            nat: crate::nat::NatDecision::default(),
+            install_table_domain: 0,
+            install_table_check: 0,
+        };
+        let mut metadata = crate::afxdp::testfx::test_metadata();
+        metadata.owner_rg_id = 1;
+        let session_id = 0x1904_7f01;
+        let now_secs = 1_000u64;
+        let now_ns = now_secs * 1_000_000_000;
+        assert!(sessions.upsert_synced_with_origin(
+            crate::session::SessionInstall {
+                key: key.clone(),
+                decision,
+                metadata,
+                source_nat_static: None,
+                origin: SessionOrigin::SharedPromote,
+                now_ns,
+                protocol: PROTO_UDP,
+                tcp_flags: 0,
+                session_id,
+                tcp_close_class: 0,
+                tcp_handshake_state: 0,
+                persistent_lease_hold: None,
+                fwd_packets: 1,
+                rev_packets: 0,
+            },
+            true,
+        ));
+        assert_eq!(sessions.session_id_for(&key), session_id);
+
+        let mut ha_state = BTreeMap::new();
+        ha_state.insert(
+            1,
+            HAGroupRuntime {
+                active: true,
+                watchdog_timestamp: now_secs,
+                lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        );
+        let forwarding = ForwardingState::default();
+
+        // Control: PeerSync enforces #9048 and refuses the SharedPromote row.
+        let mut deleted_peer = Vec::new();
+        let mut deferred_peer = Vec::new();
+        handle_delete_synced_with_guard(
+            &mut sessions,
+            SteeringMap::unshared_for_test(-1),
+            &forwarding,
+            &ha_state,
+            key.clone(),
+            now_ns,
+            now_secs,
+            &mut deleted_peer,
+            0,
+            DeleteOrigin::PeerSync,
+            &mut deferred_peer,
+            session_id,
+            None,
+        );
+        assert_eq!(
+            sessions.session_id_for(&key),
+            session_id,
+            "control: PeerSync must refuse locally-owned SharedPromote row under active ha_state"
+        );
+        assert!(deleted_peer.is_empty());
+
+        // LocalCloseRetirement bypasses #9048 and silently retires the same-id row.
+        let mut deleted_local = Vec::new();
+        let mut deferred_local = Vec::new();
+        handle_delete_synced_with_guard(
+            &mut sessions,
+            SteeringMap::unshared_for_test(-1),
+            &forwarding,
+            &ha_state,
+            key.clone(),
+            now_ns,
+            now_secs,
+            &mut deleted_local,
+            0,
+            DeleteOrigin::LocalCloseRetirement { release_nat: true },
+            &mut deferred_local,
+            session_id,
+            None,
+        );
+        assert_eq!(
+            sessions.session_id_for(&key),
+            0,
+            "#19047: LocalCloseRetirement must retire SharedPromote row even under active ha_state"
+        );
+        assert_eq!(deleted_local, vec![key]);
+        assert_eq!(
+            sessions.pending_delta_count(),
+            0,
+            "#19047: LocalCloseRetirement must stay silent (zero extra Close deltas)"
+        );
     }
 }

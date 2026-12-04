@@ -443,8 +443,12 @@ pub(super) fn run_session_housekeeping(
                 if handled > 0 {
                     sessions.clear_last_drained_seqs();
                     let queued_before = sessions.pending_delta_count();
+                    let cancelled_before = sessions.cancelled_non_close_deltas();
                     flush_deltas(sessions, bindings, worker_lossless_wedged, &slice[..handled]);
-                    requeued = sessions.pending_delta_count().saturating_sub(queued_before);
+                    let cancelled_in_flush =
+                        (sessions.cancelled_non_close_deltas() - cancelled_before) as usize;
+                    requeued = (sessions.pending_delta_count() + cancelled_in_flush)
+                        .saturating_sub(queued_before);
                     if requeued > 0 {
                         sessions.stamp_front_delta_seqs(requeued, 0);
                     }
@@ -609,7 +613,7 @@ fn drain_ring_bounded(
 /// suffix (its head is the blocked Close) when a Close cannot take its tuple
 /// permit, `None` when everything retired.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn flush_overflow_chunks(
+pub(super) fn flush_overflow_chunks(
     sessions: &mut crate::session::SessionTable,
     bindings: &mut [BindingWorker],
     binding_lookup: &WorkerBindingLookup,
@@ -646,8 +650,12 @@ fn flush_overflow_chunks(
         );
         sessions.clear_last_drained_seqs();
         let queued_before = sessions.pending_delta_count();
+        let cancelled_before = sessions.cancelled_non_close_deltas();
         flush_deltas(sessions, bindings, worker_lossless_wedged, &deltas[..handled]);
-        let requeued = sessions.pending_delta_count().saturating_sub(queued_before);
+        let cancelled_in_flush =
+            (sessions.cancelled_non_close_deltas() - cancelled_before) as usize;
+        let requeued =
+            (sessions.pending_delta_count() + cancelled_in_flush).saturating_sub(queued_before);
         if requeued > 0 {
             sessions.stamp_front_delta_seqs(requeued, 0);
         }
@@ -762,8 +770,11 @@ fn retry_parked_closes(
         }
         sessions.clear_last_drained_seqs();
         let queued_before = sessions.pending_delta_count();
+        let cancelled_before = sessions.cancelled_non_close_deltas();
         flush_deltas(sessions, bindings, worker_lossless_wedged, one);
-        let requeued = sessions.pending_delta_count() > queued_before
+        let cancelled_in_flush =
+            (sessions.cancelled_non_close_deltas() - cancelled_before) as usize;
+        let requeued = sessions.pending_delta_count() + cancelled_in_flush > queued_before
             && sessions.front_pending_delta().is_some_and(|front| {
                 front.kind == delta.kind
                     && front.key == delta.key

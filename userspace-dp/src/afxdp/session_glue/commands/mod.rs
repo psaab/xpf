@@ -39,6 +39,7 @@ pub(in crate::afxdp) mod upsert_synced;
 mod worker_command_drain;
 mod worker_command_helpers;
 
+pub(in crate::afxdp) use delete_synced::handle_delete_local_close_retirement_conditional;
 pub(in crate::afxdp::session_glue) use delete_synced::{
     handle_delete_synced, handle_delete_synced_conditional, handle_probe_policy_tuples,
     handle_remove_policy_item,
