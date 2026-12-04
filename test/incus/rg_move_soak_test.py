@@ -799,6 +799,7 @@ class FakeCluster:
         self.udp_probe_session_queries = []
         self.udp_probe_snapshot_count = 0
         self.ping_seq = {}
+        self.route_O = {}
         self.iv_index = {}
         self.gen_t0 = {}        # (kind, fam) -> when its output starts (fake clock)
         self.gen_end = {}       # (kind, fam) -> when its output stops
@@ -1069,11 +1070,18 @@ class FakeCluster:
     def popen_lan(self, script, outfile):
         m = re.search(r"\.route(\w+)\.pid", script)
         if m:
+            name = m.group(1)
             interval = float(re.search(r" -i ([0-9.]+) ", script).group(1))
-            self.route_files[m.group(1)] = (outfile, interval)
+            self.route_files[name] = (outfile, interval)
+            self.route_O[name] = " -O " in script
             if self.gen_start is None:
                 self.gen_start = self.last_emit = self.clock_.t
-            return Proc(), open(os.devnull, "w")
+            t0 = self.clock_.t + self.GEN_START_DELAY_S
+            self.gen_t0[("route", name)] = t0
+            mw = re.search(r" -w (\d+) ", script)
+            if mw:
+                self.gen_end[("route", name)] = self.planned_end[("route", name)] = t0 + int(mw.group(1))
+            return Proc(alive=lambda n=name: self._gen_alive("route", n)), open(os.devnull, "w")
         kind = "iperf" if "iperf3" in script else "ping"
         fam = "v6" if " -6 " in script else "v4"
         self.files[(kind, fam)] = outfile
@@ -1131,7 +1139,8 @@ class FakeCluster:
         if self.gen_start is None:
             return 0, ""
         now = self.clock_.t
-        up = sorted((kind, fam) for kind, fam in self.files if self._gen_alive(kind, fam))
+        all_gens = list(self.files) + [("route", n) for n in self.route_files]
+        up = sorted((kind, fam) for kind, fam in all_gens if self._gen_alive(kind, fam))
         self.sigint(up, now)
         self.gen_start = None  # generators stopped
         return 0, f"STOPPED {now + self.lan_off:.6f}" + "".join(f" {k}{f}" for k, f in up) + "\n"
@@ -1185,12 +1194,16 @@ class FakeCluster:
 
     def _emit_routed(self, t):
         for name, (path, interval) in list(self.route_files.items()):
+            t0 = self.gen_t0.get(("route", name), self.gen_start)
+            t_gen = min(t, self.gen_end.get(("route", name), t))
             seq = self.route_seq.get(name, 0)
             with open(path, "a") as f:
-                while self.gen_start + (seq + 1) * interval <= t:
+                while t0 + (seq + 1) * interval <= t_gen:
                     seq += 1
-                    ts = self.gen_start + seq * interval + self.lan_off
+                    ts = t0 + seq * interval + self.lan_off
                     if name in self.routed_dead or self._in(ts, "gap") or self._in(ts, "rgap"):
+                        if self.route_O.get(name):
+                            f.write(f"[{ts:.6f}] no answer yet for icmp_seq={seq % 65536}\n")
                         continue
                     f.write(f"[{ts:.6f}] 64 bytes from r: icmp_seq={seq % 65536} ttl=60 time=1.0 ms\n")
             self.route_seq[name] = seq
@@ -4768,10 +4781,10 @@ class Residuals19085(unittest.TestCase):
                                 stop=(22.0, BOTH))[0]
         self.assertEqual(v, soak.FAIL, why)
         self.assertTrue(any("final-tail ping gap" in w for w in why), why)
-        # Blackhole straddling last_t1: only 0.5 s inside [0, 10), then 2.0 s
-        # more in the final tail -> 2.5 s open gap FAILs.
-        v, why, _ = self._score([(0.0, 10.0)], ping_text(9.5, silent_to=12.0), stopped_iperf(12.0),
-                                stop=(12.0, BOTH))[0]
+        # Blackhole straddling last_t1: only 0.6 s inside [0, 10) and only 0.6 s
+        # in the final tail, neither exceeding 1.0 s alone, but 1.2 s combined -> FAIL.
+        v, why, _ = self._score([(0.0, 10.0)], ping_text(9.4, silent_to=10.6), stopped_iperf(10.6),
+                                stop=(10.6, BOTH))[0]
         self.assertEqual(v, soak.FAIL, why)
         self.assertTrue(any("final-tail ping gap" in w for w in why), why)
         # Sub-budget 0.5 s gap in the final tail stays PASS.
@@ -4889,10 +4902,196 @@ class Residuals19085(unittest.TestCase):
         c = SilentStopCluster(clock, {2: 0})
         rc, res, logs = run_fake(c, clock, moves=2, restore=False)
         self.assertTrue(any("soak's own traffic stop left no record" in l for l in logs), logs)
+        # #19085 review (Seat 3 P2): must NOT misattribute a lost own-stop
+        # record to an absent watchdog marker.
+        self.assertFalse(any("iperf3 reported SIGINT without a matching recorded stop" in l for l in logs), logs)
         # Fails closed: ping stopped normally by the soak reads as self-ended
         # (FAIL, exit 1), never PASS or VOID.
         self.assertEqual(rc, 1)
         self.assertEqual(verdicts(res), ["PASS", "FAIL"], [m["reasons"] for m in res["moves"]])
+
+    # -- Round-1 hostile review folds (#19085) --------------------------
+
+    def test_p0_real_unix_epoch_2000_lines_no_false_void(self):
+        # Seat 2 P0: at current Unix epoch (~1.8e9), float64 ULP (~2.4e-7 s)
+        # plus %.6f rounding previously false-VOIDed healthy runs at 1e-6.
+        lines = []
+        base_m1 = time.monotonic()
+        base_w = max(time.time(), 1_790_000_000.0)
+        base_m2 = time.monotonic()
+        lines.append(f"{base_w:.6f}@{base_m1:.6f}:{base_m2:.6f} " + json.dumps(
+            {"event": "start", "data": {"timestamp": {"timesecs": int(base_w),
+                                                       "timemillisecs": int(round(base_w * 1000))}}}))
+        # Generate 2400 real time.monotonic()/time.time() stamped lines at real
+        # Unix-epoch magnitude (shifted to >= 1.79e9 if host clock differs).
+        w_shift = base_w - time.time()
+        for i in range(2400):
+            dt = (i + 1) * 0.1
+            m1 = time.monotonic() + dt
+            w = time.time() + w_shift + dt
+            m2 = time.monotonic() + dt
+            ev = {"event": "interval", "data": {"streams": [{"socket": 5, "start": i * 0.1, "end": dt,
+                                                              "bits_per_second": 2e9}],
+                                                "sum": {"start": i * 0.1, "end": dt,
+                                                        "bits_per_second": 2e9, "omitted": False}}}
+            lines.append(f"{w:.6f}@{m1:.6f}:{m2:.6f} {json.dumps(ev)}")
+        text = "\n".join(lines) + "\n"
+        self.assertIsNone(soak.iperf_reader_step(text))
+        # Explicit float64 ULP + %.6f rounding jitter (2.2 us, > old 1 us
+        # limit, << 10 us allowance) must NOT false-VOID, while a real 1 ms
+        # step still VOIDs.
+        ep = 1_790_000_000.0
+        ulp_jitter = "\n".join([
+            f"{ep:.6f}@100.000000:100.000000 " + json.dumps({"event": "start", "data": {"timestamp": {"timemillisecs": int(ep * 1000)}}}),
+            f"{ep + 0.1000022:.6f}@100.100000:100.100000 " + json.dumps({"event": "interval", "data": {"streams": [{"socket": 5, "start": 0.0, "end": 0.1, "bits_per_second": 2e9}], "sum": {"start": 0.0, "end": 0.1, "bits_per_second": 2e9, "omitted": False}}}),
+        ]) + "\n"
+        self.assertIsNone(soak.iperf_reader_step(ulp_jitter))
+        real_step = "\n".join([
+            f"{ep:.6f}@100.000000:100.000000 " + json.dumps({"event": "start", "data": {"timestamp": {"timemillisecs": int(ep * 1000)}}}),
+            f"{ep + 0.099000:.6f}@100.100000:100.100000 " + json.dumps({"event": "interval", "data": {"streams": [{"socket": 5, "start": 0.0, "end": 0.1, "bits_per_second": 2e9}], "sum": {"start": 0.0, "end": 0.1, "bits_per_second": 2e9, "omitted": False}}}),
+        ]) + "\n"
+        self.assertIsNotNone(soak.iperf_reader_step(real_step))
+        # Negative bound (interval arriving > 50 ms before connect + end) is
+        # still caught as a clock step (NIT).
+        bad_start = 1_790_000_100.0
+        bad = "\n".join([
+            f"{bad_start:.6f}@100.000000:100.000000 " + json.dumps(
+                {"event": "start", "data": {"timestamp": {"timemillisecs": int(bad_start * 1000)}}}),
+            f"{bad_start - 0.1:.6f}@99.900000:99.900000 " + json.dumps(
+                {"event": "interval", "data": {"streams": [{"socket": 5, "start": 0.0, "end": 0.1,
+                                                             "bits_per_second": 2e9}],
+                                               "sum": {"start": 0.0, "end": 0.1,
+                                                       "bits_per_second": 2e9, "omitted": False}}}),
+        ]) + "\n"
+        self.assertIsNotNone(soak.iperf_reader_step(bad))
+        # And iperf_epoch_slack conservatively adds 2 * STAMP_RESOLUTION_S.
+        ip = stopped_iperf(115.0, start=100.0, connect=100.0, reader_delay=0.0)
+        self.assertGreaterEqual(soak.iperf_epoch_slack(ip), 2.0 * soak.STAMP_RESOLUTION_S - 1e-12)
+
+    def test_p1_routed_probe_harness_end_is_void_not_fail(self):
+        # Seat 1 P1: with routed=[R4] (default on loss/tcp/udp), planned-end
+        # and watchdog-stopped uncovered windows must VOID (exit 2), not FAIL.
+        clock = FakeClock()
+        c = FakeCluster(clock, {1: 0, 2: 0})
+        rc, res, logs = run_fake(c, clock, moves=4, rgs="1", sleep_s=2.0, routed=[R4],
+                                 traffic_s=8, restore=False)
+        self.assertEqual(rc, 2, "\n".join(logs[-10:]))
+        self.assertNotIn("FAIL", verdicts(res), [m["reasons"] for m in res["moves"]])
+        self.assertIn("VOID", verdicts(res), [m["reasons"] for m in res["moves"]])
+        # Watchdog stop on all generators including route r4 -> VOID, exit 2.
+        clock2 = FakeClock()
+        c2 = GeneratorsStopAt(clock2, {1: 0, 2: 0}, at=2,
+                              kinds=[("iperf", "v4"), ("ping", "v4"), ("route", "r4")],
+                              watchdog="valid")
+        rc2, res2, logs2 = run_fake(c2, clock2, moves=3, rgs="1", sleep_s=2.0, routed=[R4], restore=False)
+        self.assertEqual(verdicts(res2), ["PASS", "VOID", "VOID"], [m["reasons"] for m in res2["moves"]])
+        self.assertEqual(rc2, 2, logs2)
+        # Control: routed probe stopping BY ITSELF (no watchdog) still FAILs move 2.
+        clock3 = FakeClock()
+        c3 = GeneratorsStopAt(clock3, {1: 0, 2: 0}, at=2, kinds=[("route", "r4")], watchdog=None)
+        rc3, res3, _ = run_fake(c3, clock3, moves=3, rgs="1", sleep_s=2.0, routed=[R4], restore=False)
+        self.assertEqual(verdicts(res3), ["PASS", "FAIL", "VOID"], [m["reasons"] for m in res3["moves"]])
+        self.assertEqual(rc3, 1)
+
+    def test_p1_host4_immune_to_preflight_wall_clock_step(self):
+        # Seat 1 P1 (#19056 + #19050): controller wall clock steps by +25 s
+        # between node0/node1 and lan wall samples during preflight(). Monotonic
+        # offsets keep host4 window bounds accurate so real host4 lag is still
+        # scored COST (not suppressed as N/A) and node1_minus_node0_s stays exact.
+        clock = FakeClock()
+        c = FakeCluster(clock, {1: 0, 2: 0}, skew_s=1.5)
+        c.host_route_lag_s = 0.6  # > 250 ms budget -> must score COST
+        wall_step = [0.0]
+        orig_clock = c.clock
+
+        def stepping_clock(ref):
+            if ref == c.lan and wall_step[0] == 0.0:
+                wall_step[0] = 25.0
+            return orig_clock(ref)
+
+        c.clock = stepping_clock
+        rc, res, logs = run_fake(c, clock, moves=2, rgs="1", sleep_s=2.0, routed=[R4], host4=True,
+                                 restore=False, now_fn=lambda: clock.t + wall_step[0])
+        self.assertEqual(rc, 0, "\n".join(logs[-10:]))
+        self.assertEqual(verdicts(res), ["COST", "COST"], [m["reasons"] for m in res["moves"]])
+        for m in res["moves"]:
+            self.assertEqual(m["host4"]["status"], "MEASURED", m["host4"])
+            self.assertGreater(m["host4"]["lag_ms"], 250.0, m["host4"])
+        self.assertAlmostEqual(res["preflight"]["node1_minus_node0_s"], 1.5, places=1)
+
+    def test_p2_final_tail_single_stream_to_end_death_is_void_not_pass(self):
+        # Seat 1 P2: single stream 7 dies 3 s into the final tail and stays
+        # stalled through the harness stop at 22 s (9 s > 2 s, <= 10 s cap).
+        # Cannot certify PASS -> VOID (tail_cut_streams=[7]).
+        ip_cut = iperf_multi_stall(22.0, {7}, 13.0, 22.0)
+        v, why, f = self._score([(0.0, 10.0)], ping_text(22.0), ip_cut, stop=(22.0, BOTH))[0]
+        self.assertEqual(v, soak.VOID, why)
+        self.assertEqual(f.get("tail_cut_streams"), [7], f)
+        # Brief 0.2 s dip right at stop (<= 2 s budget) stays PASS.
+        ip_brief = iperf_multi_stall(22.0, {7}, 21.8, 22.0)
+        v2, why2, _ = self._score([(0.0, 10.0)], ping_text(22.0), ip_brief, stop=(22.0, BOTH))[0]
+        self.assertEqual(v2, soak.PASS, why2)
+
+    def test_p2_generator_stop_script_does_not_signal_reused_pid(self):
+        # Seat 1 P2: generator_stop_script loop 2 must signal ONLY PIDs whose
+        # identity (PID + start time, non-zombie) matched in loop 1, never an
+        # unrelated process occupying a reused PID.
+        with tempfile.TemporaryDirectory() as d:
+            other = subprocess.Popen(["sleep", "60"])
+            try:
+                path = os.path.join(d, "r-soak-wd.pingv4.pid")
+                with open(path, "w") as f:
+                    f.write(f"{other.pid} 999999999999\n")
+                p = subprocess.run(["sh", "-c", soak.generator_stop_script("wd", root=d) + 'echo "STOPPED $t$up"'],
+                                   capture_output=True, text=True, timeout=10)
+                at, up = soak.parse_stop_record(p.stdout)
+                self.assertIsNotNone(at, p.stdout + p.stderr)
+                self.assertNotIn("pingv4", up, p.stdout)
+                time.sleep(0.05)
+                self.assertIsNone(other.poll(), "reused PID was wrongly signalled by generator_stop_script")
+            finally:
+                if other.poll() is None:
+                    other.kill()
+                other.wait()
+
+    def test_p2_whitespace_only_watchdog_marker_is_unusable(self):
+        # Seat 2 P2: genuinely empty output ("") means absent marker; non-empty
+        # whitespace ("\n", "  \n") is an unusable marker, not "never fired".
+        self.assertEqual(soak.parse_watchdog_marker(0, "", 10.0, 20.0, "tok"), (None, None, None))
+        for raw in ("\n", "   \t\n"):
+            with self.subTest(raw=raw):
+                at, up, prob = soak.parse_watchdog_marker(0, raw, 10.0, 20.0, "tok")
+                self.assertIsNone(at)
+                self.assertIsNone(up)
+                self.assertIsNotNone(prob)
+                self.assertIn("whitespace-only", prob)
+
+    def test_p2_stop_traffic_wd_check_wiring_and_real_shell(self):
+        # Seat 3 P2: pin that Soak.stop_traffic() runs the WATCHDOG_GONE check
+        # and verify its real shell behavior for both live and exited wdpid.
+        clock = FakeClock()
+        c = FakeCluster(clock, {2: 0})
+        rc, _, _ = run_fake(c, clock, moves=1, restore=False)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(".wdpid" in s and "WATCHDOG_GONE" in s for s in c.lan_scripts), c.lan_scripts)
+        with tempfile.TemporaryDirectory() as d:
+            wdpid_path = os.path.join(d, "r-soak-wd.wdpid")
+            wd_check = (f'if [ -f {wdpid_path} ]; then read wdpid < {wdpid_path} 2>/dev/null; '
+                        f'[ -n "$wdpid" ] && ! kill -0 "$wdpid" 2>/dev/null && echo "WATCHDOG_GONE"; fi')
+            live = subprocess.Popen(["sleep", "60"])
+            try:
+                with open(wdpid_path, "w") as f:
+                    f.write(f"{live.pid}\n")
+                p_live = subprocess.run(["sh", "-c", wd_check], capture_output=True, text=True, timeout=5)
+                self.assertNotIn("WATCHDOG_GONE", p_live.stdout)
+                live.kill()
+                live.wait()
+                p_dead = subprocess.run(["sh", "-c", wd_check], capture_output=True, text=True, timeout=5)
+                self.assertIn("WATCHDOG_GONE", p_dead.stdout)
+            finally:
+                if live.poll() is None:
+                    live.kill()
+                live.wait()
 
 
 if __name__ == "__main__":

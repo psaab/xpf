@@ -456,7 +456,8 @@ to the moment the next one is issued, on the LAN host's clock.
   can look uncovered when its connect-before-interval lead (plus any
   whole-second truncation) pulls its last interval before `t1`; that fails
   closed to **VOID** (never PASS), skipping coverage-dependent checks
-  (`tail_gbps` and RETH follow counters) while preserving all independently
+  (`tail_gbps`, RETH follow counters, and the LAN neighbour MAC check in
+  `follow_reasons`) while preserving all independently
   observed FAIL evidence (ping gaps, aggregate outages, stalls, deaths, and
   status/helper/UDP checks; #19085, Codex R1). In normal runs the 12 s final
   tail keeps the last interval well past the final window's end.
@@ -469,9 +470,13 @@ to the moment the next one is issued, on the LAN host's clock.
     `time.time()` arrival (`<wall>@<mono>:<mono>`). CLOCK_MONOTONIC is
     slewed with the wall clock but never stepped, so wall - monotonic stays
     constant unless the clock stepped. If it moves by more than the
-    stamps' resolution (their 1 µs printing, plus the time between the
-    reads), every window of that family is VOID: "reader clock stepped;
-    timing not certifiable". The bound is one minimum over the whole run,
+    stamp-resolution allowance (`STAMP_RESOLUTION_S = 10 µs`, absorbing
+    float64 ULP and `%.6f` rounding at Unix epoch `~1.8e9`, plus the time
+    between the reads; `2 × STAMP_RESOLUTION_S` is conservatively added to
+    `iperf_epoch_slack` so sub-threshold jitter never drops a stall), or if
+    an interval arrives more than 50 ms before `start.timestamp + end`,
+    every window of that family is VOID: "reader clock stepped;
+    timing not certifiable" (#19085). The bound is one minimum over the whole run,
     so all of them depend on it. The same holds for stamps with no
     monotonic time. This fails closed: VOID, never PASS (D1 correction).
   - Charging a stall to every window it could fall in is conservative,
@@ -887,9 +892,19 @@ One verdict per move:
     it with the `/proc/<pid>/stat` observed-alive-at-stop record.
   - In a harness-ended window, the checks that need traffic through the
     window's END are skipped for that family: no ping replies in the tail
-    and a low tail rate. So are the traffic-follow counters. A ping gap is
-    still judged up to the last line ping wrote: an unanswered stretch that
-    `-O` proved before the harness stopped the traffic is kept.
+    and a low tail rate. So are the traffic-follow checks (`follow_reasons`:
+    RETH-member packet counters and the LAN host's neighbour MAC entry). A
+    ping gap is still judged up to the last line ping wrote: an unanswered
+    stretch that `-O` proved before the harness stopped the traffic is kept.
+    Routed-destination probes (#19050) use the same `-O`, PID+start-time
+    identity, `+60 s` deadline margin, and harness-vs-self end
+    classification so harness-stopped routed windows VOID rather than FAIL,
+    and `host4` maps windows onto each node's clock through monotonic
+    offsets (#19056) so controller wall-clock steps during preflight cannot
+    shift them. A single stream that starts stalling over `SOAK_MAX_STALL_MS`
+    in the final tail and is still stalled when the harness stops traffic
+    before `SOAK_MAX_COST_STALL_MS` is also VOID (`tail_cut_streams`, never
+    PASS; #19085).
   - Everything that was actually observed still counts: a closed ping gap,
     a stall's measured length, an aggregate outage, the UDP probe, and the
     status, helper and CLI checks. Any of them FAILs the move. So do a

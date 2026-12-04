@@ -406,13 +406,13 @@ def generator_stop_script(run_id: str, root: str = "/tmp") -> str:
     the start time recorded at launch (pid_record_command). A reused PID
     or an unreaped exit is not the generator (final commit, D2)."""
     base = f"{root}/r-soak-{run_id}"
-    return (f't=$(date +%s.%N); up=""; '
+    return (f't=$(date +%s.%N); up=""; pids=""; '
             f'for p in {base}.*.pid; do [ -f "$p" ] || continue; '
             f'n=${{p##*/}}; n=${{n#r-soak-{run_id}.}}; n=${{n%.pid}}; '
             f'read pid st < "$p" || continue; l=""; read -r l 2>/dev/null < "/proc/$pid/stat"; '
             f's=${{l##*") "}}; set -- $s; '
-            f'[ -n "$l" ] && [ "$1" != Z ] && [ "${{20}}" = "$st" ] && up="$up $n"; done; '
-            f'for p in {base}.*.pid; do [ -f "$p" ] && read pid st < "$p" && kill -INT "$pid" 2>/dev/null; done; ')
+            f'[ -n "$l" ] && [ "$1" != Z ] && [ "${{20}}" = "$st" ] && {{ up="$up $n"; pids="$pids $pid"; }}; done; '
+            f'for pid in $pids; do kill -INT "$pid" 2>/dev/null; done; ')
 
 
 def traffic_watchdog_script(run_id: str, limit_s: int, token: str, poll_s: float = WATCHDOG_POLL_S,
@@ -458,9 +458,12 @@ def parse_watchdog_marker(rc: int, out: str, started_at: float, read_at: float,
     unusable marker never counts as a harness stop."""
     if rc != 0:
         return None, None, f"the marker read failed (rc={rc}): {(out or '').strip()[:120]}"
-    text = (out or "").strip()
-    if not text:
+    raw = out or ""
+    if raw == "":
         return None, None, None
+    text = raw.strip()
+    if not text:
+        return None, None, f"whitespace-only marker {raw[:80]!r}"
     parts = text.split()
     if len(parts) < 3 or not re.fullmatch(r"\d+(?:\.\d+)?", parts[0]) or not parts[1].isdigit():
         return None, None, f"malformed marker {text[:80]!r}"
@@ -584,7 +587,12 @@ def iperf_generator_anchor(text: str) -> Optional[float]:
     return None
 
 
-STAMP_RESOLUTION_S = 1e-6  # the reader prints each clock to the microsecond
+# At current Unix epoch (~1.8e9), float64 ULP is ~2.4e-7 s plus %.6f rounding;
+# 10 us absorbs float64/formatting jitter on healthy live runs while still
+# catching real clock steps, and 2 * STAMP_RESOLUTION_S is conservatively added
+# to iperf_epoch_slack() so sub-threshold jitter never drops a stall (#19085).
+STAMP_RESOLUTION_S = 1e-5
+CLOCK_STEP_ANCHOR_TOL_S = 0.05  # arrival >50 ms before iperf3 connect+end implies a clock step
 
 
 def parse_arrival(token: str) -> Tuple[float, Optional[Tuple[float, float]]]:
@@ -624,6 +632,24 @@ def iperf_reader_step(text: str) -> Optional[str]:
         if lo > hi:
             return (f"reader clock stepped; timing not certifiable (its wall clock moved at least "
                     f"{lo - hi:.6f} s against its monotonic clock, at LAN {wall:.3f})")
+    anchor = iperf_generator_anchor(text)
+    if anchor is not None:
+        for line in (text or "").splitlines():
+            parts = line.split(" ", 1)
+            if len(parts) != 2:
+                continue
+            try:
+                arrival = parse_arrival(parts[0])[0]
+                ev = json.loads(parts[1])
+                summ = ev["data"]["sum"] if ev.get("event") == "interval" else None
+                if summ is None or summ.get("omitted"):
+                    continue
+                bound = arrival - float(summ["end"])
+            except (ValueError, KeyError, TypeError, AttributeError, json.JSONDecodeError):
+                continue
+            if bound < anchor - CLOCK_STEP_ANCHOR_TOL_S:
+                return (f"reader/generator clock stepped; timing not certifiable "
+                        f"(interval arrived {anchor - bound:.3f} s before iperf3's start timestamp)")
     return None
 
 
@@ -652,7 +678,7 @@ def iperf_epoch_slack(text: str) -> float:
         except (ValueError, KeyError, TypeError, AttributeError, json.JSONDecodeError):
             continue
         upper = bound if upper is None else min(upper, bound)
-    return max(0.0, upper - anchor) if upper is not None else 0.0
+    return (max(0.0, upper - anchor) + 2.0 * STAMP_RESOLUTION_S) if upper is not None else 0.0
 
 
 def parse_iperf_stream(text: str) -> Tuple[List[Tuple[float, float, Dict[int, float], float]], bool, bool]:
@@ -958,28 +984,40 @@ class RoutedProbe:
 
 
 def routed_for_window(t0: float, t1: float, gaps: List[PingGap], replies: List[Tuple[float, int]],
-                      budget: Budget) -> Dict:
+                      budget: Budget, ping_alive_until: Optional[float] = None) -> Dict:
     """One routed probe's ping facts for one move window [t0, t1), LAN clock."""
-    t = traffic_for_window(t0, t1, gaps, replies, [], [], [], budget)
-    return {k: t[k] for k in ("ping_lost", "ping_max_gap_ms", "ping_tail_replies", "ping_covered")}
+    t = traffic_for_window(t0, t1, gaps, replies, [], [], [], budget, ping_alive_until=ping_alive_until)
+    return {k: t[k] for k in ("ping_lost", "ping_max_gap_ms", "ping_open_gap_ms", "ping_tail_replies", "ping_covered")}
 
 
 def routed_reasons(routed: Optional[Dict[str, Dict]], budget: Budget) -> Tuple[List[str], List[str]]:
     """(FAIL reasons, COST reasons) from one move's routed-probe facts. A
     probe VOIDed by its baseline control contributes nothing here: the run
-    already exits 2 for it (it is a disabled check, never a PASS)."""
+    already exits 2 for it (it is a disabled check, never a PASS). A routed
+    probe uncovered because the harness ended it (or after an earlier self-end)
+    is routed to `routed_void` in move_verdict() rather than FAILing here."""
     reasons: List[str] = []
     costs: List[str] = []
     for name, t in sorted((routed or {}).items()):
         if t.get("void"):
             continue
         what = f"routed {name} ({t.get('target')})"
-        if not t.get("ping_covered", False):
-            reasons.append(f"{what} ping did not cover the move window (ping died or never started)")
-            continue
-        if t.get("ping_tail_replies", 0) == 0:
+        covered = t.get("ping_covered", False)
+        if not covered:
+            if t.get("ping_uncovered_by") not in ("harness", "after"):
+                cause = t.get("ping_uncovered_cause")
+                if cause:
+                    reasons.append(f"{what} ping did not cover the move window: {cause}; a generator that "
+                                   "stopped by itself fails the move it stopped in (#19054)")
+                else:
+                    reasons.append(f"{what} ping did not cover the move window (ping died or never started)")
+                    continue
+        if t.get("ping_tail_death"):
+            reasons.append(f"{what} ping stopped by itself in the final tail, after this last move's "
+                           f"window and before the soak's stop: {t['ping_tail_death']} (#19054)")
+        if covered and t.get("ping_tail_replies", 0) == 0:
             reasons.append(f"routed traffic did not resume: no {what} replies in the last {budget.tail_s:g}s of the window")
-        gap = t.get("ping_max_gap_ms")
+        gap = max((g for g in (t.get("ping_max_gap_ms"), t.get("ping_open_gap_ms")) if g is not None), default=None)
         if gap is not None and gap > budget.max_gap_ms:
             msg = f"{what} ping gap {gap:g} ms > {budget.max_gap_ms:g} ms ({t.get('ping_lost')} lost)"
             if t.get("gap_fails", True):
@@ -1180,6 +1218,16 @@ def family_traffic(windows: List[Tuple[int, float, float]], ping_text: str, iper
             if tail_worst is not None and tail_worst.seconds * 1000.0 > budget.max_cost_stall_ms:
                 out[-1]["tail_worst_stall_ms"] = round(tail_worst.seconds * 1000.0, 1)
                 out[-1]["tail_worst_stall_stream"] = tail_worst.stream
+            # #19085 review (Seat 1 P2): a single stream stalling over
+            # max_stall_ms starting in the final tail and still stalled when
+            # traffic stops before the COST cap cannot be certified PASS.
+            tail_cut = sorted({s.stream for s in tail_stalls
+                               if s.to_end and budget.max_stall_ms < s.seconds * 1000.0 <= budget.max_cost_stall_ms})
+            if tail_cut:
+                if ends["iperf"][0] != "harness":
+                    out[-1]["died_streams"] = sorted(set(out[-1].get("died_streams") or []) | set(tail_cut))
+                else:
+                    out[-1]["tail_cut_streams"] = tail_cut
         if ends["iperf"] == ("harness", "the soak's SIGINT"):
             # #19085 (Codex R6): iperf3 reported SIGINT, yet neither the
             # watchdog marker nor the soak's own stop recorded it as running
@@ -1216,7 +1264,8 @@ def follow_reasons(r: RGMoveResult, budget: Budget) -> List[str]:
 def move_verdict(rec: MoveRecord, budget: Budget, traffic_enabled: bool) -> Tuple[str, List[str]]:
     """Score one move.
 
-    VOID (precondition) dominates. Then every correctness FAIL reason. COST is
+    VOID (precondition) dominates except for generator self-deaths charged to
+    this move (#19085 R5). Then every correctness FAIL reason. COST is
     narrow (seat AF): ONE stream's stall over budget, from which it
     recovered, while ping and the aggregate stayed within budget — #18559's
     TCP-backoff cost, judged master-relative like row H10. A ping gap or an
@@ -1251,6 +1300,17 @@ def move_verdict(rec: MoveRecord, budget: Budget, traffic_enabled: bool) -> Tupl
                     if t.get(f"{kind}_tail_death"):
                         death_reasons.append(f"{fam} {label} stopped by itself in the final tail, after this last move's "
                                              f"window and before the soak's stop: {t[f'{kind}_tail_death']} (#19054)")
+            for name, t in sorted((rec.routed or {}).items()):
+                if t.get("void"):
+                    continue
+                what = f"routed {name} ({t.get('target')})"
+                if not t.get("ping_covered", False) and t.get("ping_uncovered_by") not in ("harness", "after"):
+                    cause = t.get("ping_uncovered_cause", "cause not recorded")
+                    death_reasons.append(f"{what} ping did not cover the move window: {cause}; a generator that "
+                                         "stopped by itself fails the move it stopped in (#19054)")
+                if t.get("ping_tail_death"):
+                    death_reasons.append(f"{what} ping stopped by itself in the final tail, after this last move's "
+                                         f"window and before the soak's stop: {t['ping_tail_death']} (#19054)")
         if death_reasons:
             return FAIL, death_reasons + [f"VOID evidence: {p}" for p in pre_void]
         return VOID, pre_void
@@ -1380,13 +1440,26 @@ def move_verdict(rec: MoveRecord, budget: Budget, traffic_enabled: bool) -> Tupl
             elif tail_stall > budget.max_cost_stall_ms:
                 reasons.append(f"{fam} final-tail: stream {t.get('tail_worst_stall_stream')} stalled {tail_stall:g} ms > "
                                f"{budget.max_cost_stall_ms:g} ms after the last window closed (#19085)")
+            if t.get("tail_cut_streams"):
+                uncovered.append(f"{fam} final-tail stream(s) {t['tail_cut_streams']} were still stalled "
+                                 f"(over {budget.max_stall_ms:g} ms) when the traffic stopped, before the "
+                                 f"{budget.max_cost_stall_ms:g} ms COST cap; their recovery was not "
+                                 "observable, so the move is unscored unless other evidence FAILs it (#19085)")
         r_reasons, r_costs = routed_reasons(rec.routed, budget)
         reasons.extend(r_reasons)
         costs.extend(r_costs)
-    # #19050: a routed probe whose baseline control failed has no evidence
-    # for this move. Like a VOID UDP probe, it never lets the move PASS.
-    routed_void = [f"routed probe {n} VOID: {t['void']}" for n, t in sorted((rec.routed or {}).items())
-                   if t.get("void")] if traffic_enabled else []
+    # #19050 + #19054: a routed probe whose baseline control failed, OR whose
+    # ping was stopped by the harness (or after an earlier self-end) before the
+    # window closed, is VOID (never PASS, and never a false FAIL on harness stop).
+    routed_void: List[str] = []
+    if traffic_enabled:
+        for n, t in sorted((rec.routed or {}).items()):
+            if t.get("void"):
+                routed_void.append(f"routed probe {n} VOID: {t['void']}")
+            elif not t.get("ping_covered", False) and t.get("ping_uncovered_by") in ("harness", "after"):
+                cause = t.get("ping_uncovered_cause", "cause not recorded")
+                routed_void.append(f"routed {n} ({t.get('target')}) ping did not cover the move window: "
+                                   f"{cause}; the move is unscored unless other evidence FAILs it (#19054)")
     # #19050 (R14-1, R4 F2): host4 is scored, not reported.
     h4 = (rec.host4 or {}) if traffic_enabled else {}
     h4_status = h4.get("status")
@@ -2020,6 +2093,10 @@ class Soak:
         self.host4_void: Optional[str] = None
         self.host4_leak: Optional[str] = None
         self.node_offset: Dict[int, float] = {0: 0.0, 1: 0.0}
+        # #19056 + #19050: monotonic offsets (node clock minus controller
+        # monotonic clock), so a controller wall-clock step cannot shift host4
+        # window bounds or node1_minus_node0_s.
+        self.node_mono_offset: Dict[int, float] = {0: self.lan_mono_offset, 1: self.lan_mono_offset}
         self.node_procs: List = []
 
         self.move_commands_issued = 0
@@ -2118,18 +2195,24 @@ class Soak:
         if offs["lan"] is None:
             return "cannot read the LAN host clock", info
         self.lan_offset = offs["lan"][0]
-        # #19056 review: an anchor taken after the wall-clock samples could
-        # pair a pre-step offset with a post-step anchor. Measure the LAN
-        # clock against the monotonic clock directly instead.
-        lan_map = measure_offset(self.c.clock, self.c.lan, self.now)
-        if lan_map is None:
+        # #19056 review (+ #19050 host4): an anchor taken after the wall-clock
+        # samples could pair a pre-step offset with a post-step anchor. Measure
+        # the LAN host AND both firewall nodes directly against the monotonic
+        # clock so a controller wall-clock step before, during or after
+        # preflight cannot shift traffic windows, host4 bounds, or peer skew.
+        mono_offs = {}
+        for name, ref in (("node0", self.c.fw[0]), ("node1", self.c.fw[1]), ("lan", self.c.lan)):
+            mono_offs[name] = measure_offset(self.c.clock, ref, self.now)
+        if mono_offs["lan"] is None:
             return "cannot read the LAN host clock", info
-        self.lan_mono_offset = lan_map[0]
-        if offs["node0"] and offs["node1"]:
-            info["node1_minus_node0_s"] = round(offs["node1"][0] - offs["node0"][0], 2)
+        self.lan_mono_offset = mono_offs["lan"][0]
+        if mono_offs["node0"] and mono_offs["node1"]:
+            info["node1_minus_node0_s"] = round(mono_offs["node1"][0] - mono_offs["node0"][0], 2)
         for n in (0, 1):
             if offs[f"node{n}"]:
                 self.node_offset[n] = offs[f"node{n}"][0]
+            if mono_offs[f"node{n}"]:
+                self.node_mono_offset[n] = mono_offs[f"node{n}"][0]
         info["chrony"] = {n: self.c.chrony(n) for n in (0, 1)}
         # #18585 builds print the heartbeat-measured peer offset; record it
         # beside the harness's own measurement (absent on older builds).
@@ -2180,8 +2263,9 @@ class Soak:
             self.procs.append(self.c.popen_lan(iperf, self._path("iperf", fam)))
         for p in self.cfg.routed:
             v = "-6" if p.family == "v6" else "-4"
-            ping = (f"echo $$ > /tmp/r-soak-{rid}.route{p.name}.pid; exec ping {v} -D -i {p.interval_s:g} -W 1"
-                    f" -w {duration_s} {shlex.quote(p.target)}")
+            ping = (f"{pid_record_command(f'/tmp/r-soak-{rid}.route{p.name}.pid')}"
+                    f"exec ping {v} -D -O -i {p.interval_s:g} -W 1"
+                    f" -w {duration_s + PING_DEADLINE_EXTRA_S} {shlex.quote(p.target)}")
             self.procs.append(self.c.popen_lan(ping, self._path("route", p.name)))
         if self.cfg.host4_target and self.cfg.host4_anchor:
             for n in (0, 1):
@@ -3009,6 +3093,7 @@ class Soak:
                 if (facts and facts[-1].get("iperf_unmatched_sigint")
                         and self.watchdog_started_lan is not None
                         and self.watchdog_fired_at is None
+                        and self.soak_stop[0] is not None
                         and not self.watchdog_marker_warned):
                     self.watchdog_marker_warned = True
                     self.log(f"WARNING: {fam} iperf3 reported SIGINT without a matching recorded stop "
@@ -3017,12 +3102,11 @@ class Soak:
                 for m, t in zip(moves, facts):
                     m.traffic = m.traffic or {}
                     m.traffic[fam] = t
-            self.score_routed(moves, disabled)
+            self.score_routed(moves, disabled, stops=stops, causes=causes)
         for m in moves:
             m.verdict, m.reasons = move_verdict(m, cfg.budget, cfg.traffic)
-        # A window after a generator's death names the move charged with it,
-        # by that move's ACTUAL verdict (a precondition VOID move did not
-        # FAIL for it).
+        # A window after a generator's death names the move charged with it by
+        # that move's actual verdict.
         by_index = {m.index: m for m in moves}
         for m in moves:
             changed = False
@@ -3032,6 +3116,11 @@ class Soak:
                     if k is not None and k in by_index:
                         t[f"{kind}_uncovered_cause"] += f", which scored {by_index[k].verdict}; this window had none of it"
                         changed = True
+            for t in (m.routed or {}).values():
+                k = t.get("ping_charged_move")
+                if k is not None and k in by_index:
+                    t["ping_uncovered_cause"] += f", which scored {by_index[k].verdict}; this window had none of it"
+                    changed = True
             if changed:
                 m.verdict, m.reasons = move_verdict(m, cfg.budget, cfg.traffic)
         summary = summarize(moves, cfg.traffic, disabled, cfg.strict_cost)
@@ -3058,24 +3147,49 @@ class Soak:
                      "moves": [asdict(m) for m in moves]})
         return summary["exit"]
 
-    def score_routed(self, moves: List[MoveRecord], disabled: List[str]):
-        """#19050: attach each move's routed-probe facts (LAN clock) and its
-        target's host-originated route lag (the target's clock)."""
+    def score_routed(self, moves: List[MoveRecord], disabled: List[str],
+                     stops: Optional[List[Tuple[str, float, Optional[frozenset]]]] = None,
+                     causes: Optional[Dict[str, str]] = None):
+        """#19050 + #19054 + #19056: attach each move's routed-probe facts (LAN
+        clock, with #19054 generator-end classification so harness-ended windows
+        VOID rather than FAIL) and its target's host-originated route lag (the
+        target's clock, mapped via monotonic offsets)."""
         cfg = self.cfg
+        stop_list = stops or []
+        cause_map = causes or {}
         for p in cfg.routed:
             void = self.routed_void.get(p.name)
             if void:
                 disabled.append(f"routed probe {p.name} VOID: {void}")
-            replies = parse_ping(self._read(self._path("route", p.name)))
+            text = self._read(self._path("route", p.name))
+            replies = parse_ping(text)
             gaps = ping_gaps(replies)
+            last = ping_last_seen(text)
+            end_by, end_why = generator_end("ping", f"routed {p.name} ping", f"route{p.name}",
+                                            last, None, False, stop_list, self.traffic_end_lan)
+            charged: Optional[int] = None
             for m in moves:
                 m.routed = m.routed or {}
                 if void:
                     m.routed[p.name] = {"void": void, "target": p.target}
                     continue
-                facts = routed_for_window(m.t_issue_lan, m.t_next_lan, gaps, replies, cfg.budget)
+                facts = routed_for_window(m.t_issue_lan, m.t_next_lan, gaps, replies, cfg.budget,
+                                          ping_alive_until=last if last is not None else float("-inf"))
                 facts.update(target=p.target, gap_fails=p.gap_fails, interval_s=p.interval_s)
+                if not facts["ping_covered"]:
+                    if end_by == "harness":
+                        by, cause = "harness", cause_map.get(end_why, end_why)
+                    elif charged is not None:
+                        by, cause = "after", f"routed {p.name} ping stopped by itself in move {charged}"
+                        facts["ping_charged_move"] = charged
+                    else:
+                        charged = m.index
+                        where = "" if last is None else f", {m.t_next_lan - last:.1f} s before this window closed"
+                        by, cause = end_by, f"{end_why}{where}"
+                    facts["ping_uncovered_by"], facts["ping_uncovered_cause"] = by, cause
                 m.routed[p.name] = facts
+            if moves and not void and end_by == "self" and charged is None:
+                moves[-1].routed[p.name]["ping_tail_death"] = end_why
         if not (cfg.host4_target and cfg.host4_anchor):
             return
         if self.host4_void:
@@ -3091,9 +3205,9 @@ class Soak:
         routed = {n: parse_host_ping(self._read(self._path("host", f"{n}-routed"))) for n in (0, 1)}
         for m in moves:
             t, o = m.target, 1 - m.target
-            # LAN clock -> this host's clock -> each node's clock.
-            st = self.node_offset[t] - self.lan_offset
-            so = self.node_offset[o] - self.lan_offset
+            # #19056: LAN clock -> controller monotonic clock -> each node's clock.
+            st = self.node_mono_offset[t] - self.lan_mono_offset
+            so = self.node_mono_offset[o] - self.lan_mono_offset
             m.host4 = host4_move(anchor[t], routed[t], m.t_issue_lan + st, m.t_next_lan + st,
                                  anchor[o], routed[o], m.t_issue_lan + so, m.t_next_lan + so)
 
