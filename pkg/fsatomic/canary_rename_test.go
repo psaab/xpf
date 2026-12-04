@@ -51,7 +51,7 @@ var allowedRenameFunctions = map[string]string{
 // # THE RULE, and why it is not a path allowlist
 //
 // A bare os.Rename is accepted when the enclosing function ALSO reaches a
-// durability primitive (fsatomic.SyncDir or fsatomic.RenameDurable). That is
+// durability primitive (fsatomic.SyncDir). That is
 // what a correct rotation looks like: N renames into one directory, then ONE
 // SyncDir. Keying on the function's own behaviour rather than on a list of
 // blessed paths means the rule cannot rot as files move, and a new rotation
@@ -130,8 +130,7 @@ func TestNoUnsyncedRename(t *testing.T) {
 				switch {
 				case pkgIdent.Name == osName && sel.Sel.Name == "Rename":
 					renames = append(renames, call.Pos())
-				case pkgIdent.Name == "fsatomic" &&
-					(sel.Sel.Name == "SyncDir" || sel.Sel.Name == "RenameDurable"):
+				case pkgIdent.Name == "fsatomic" && sel.Sel.Name == "SyncDir":
 					syncs = true
 				}
 				return true
@@ -150,7 +149,7 @@ func TestNoUnsyncedRename(t *testing.T) {
 			}
 			for _, pos := range renames {
 				violations = append(violations, fmt.Sprintf(
-					"%s: bare os.Rename in %s with no fsatomic.SyncDir / RenameDurable "+
+					"%s: bare os.Rename in %s with no fsatomic.SyncDir "+
 						"in the same function", fset.Position(pos), funcKey(pkgRel, fn)))
 			}
 		}
@@ -181,8 +180,7 @@ func TestNoUnsyncedRename(t *testing.T) {
 		t.Errorf("#9057: %d bare os.Rename site(s) with no directory fsync.\n"+
 			"A rename is atomic for the ENTRY, but the entry is not durable until the "+
 			"containing directory is fsynced. Rotate the generations, then call "+
-			"fsatomic.SyncDir(filepath.Dir(path)) ONCE — or use fsatomic.RenameDurable "+
-			"for a single rename. If the namespace change is genuinely not the durable "+
+			"fsatomic.SyncDir(filepath.Dir(path)) ONCE. If the namespace change is genuinely not the durable "+
 			"artifact, add the function to allowedRenameFunctions WITH A REASON.\n  %s",
 			len(violations), strings.Join(violations, "\n  "))
 	}

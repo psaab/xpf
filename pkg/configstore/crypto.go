@@ -196,8 +196,7 @@ func hasMasterPassword(node *config.Node) bool {
 }
 
 // masterPasswordInSubtree reports whether node or any descendant IS a
-// `master-password` node (#16724 presence counterpart of
-// masterPasswordPRFInSubtree, which keeps answering Q2's value question).
+// `master-password` node (#16724 presence scan across raw groups blocks).
 // Read-only and total — nil-safe and never errors — because it runs on the
 // config write path, which must not fail.
 func masterPasswordInSubtree(node *config.Node) bool {
@@ -299,32 +298,6 @@ func masterPasswordPRFOfNode(node *config.Node) string {
 			continue
 		}
 		if v := nodeValue(prf); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-// masterPasswordPRFInSubtree recursively searches node and all its descendants
-// for any `master-password { pseudorandom-function <X> }` and returns the first
-// non-empty PRF value found. It is read-only and total — nil-safe and never
-// errors or panics on a malformed tree — because it runs on the config write
-// path, which must not fail. See masterPasswordPRF for why the groups/
-// apply-groups scan (#5231) recurses instead of keying on a literal `system`
-// node name.
-func masterPasswordPRFInSubtree(node *config.Node) string {
-	if node == nil {
-		return ""
-	}
-	if len(node.Keys) > 0 && node.Keys[0] == "master-password" {
-		if prf := node.FindChild("pseudorandom-function"); prf != nil {
-			if v := nodeValue(prf); v != "" {
-				return v
-			}
-		}
-	}
-	for _, child := range node.Children {
-		if v := masterPasswordPRFInSubtree(child); v != "" {
 			return v
 		}
 	}

@@ -338,10 +338,6 @@ type rollbackMetadataSnapshot struct {
 	NextActiveHash string
 }
 
-func (s *Store) readRollbackMetadata() []rollbackSlotMetadataEntry {
-	return s.readRollbackMetadataSnapshotFull().Entries
-}
-
 func (s *Store) readRollbackMetadataSnapshot() (uint64, string, rollbackSlotIdentity, []rollbackSlotMetadataEntry) {
 	snap := s.readRollbackMetadataSnapshotFull()
 	return snap.Generation, snap.ActiveHash, snap.Identity, snap.Entries
@@ -574,29 +570,6 @@ func rollbackSkewSlotAdmission(snap rollbackMetadataSnapshot, pendingSkew bool, 
 		return true, ts, c
 	}
 	return true, time.Time{}, ""
-}
-
-// classifyRollbackSlotBytes characterizes rollbackSkewSlotAdmission's
-// hash-edge decisions for table tests:
-//
-//   - pending[pos] (the prepared future content hash) admits, stamped with
-//     pending attributes;
-//   - the pre-shift chain (active hash at pos 0, committed[pos-1] after)
-//     admits, stamped with committed attributes;
-//   - anything else refuses.
-//
-// pendingOK is the certified-skew gate; when it is false nothing admits.
-func classifyRollbackSlotBytes(pendingOK bool, snap rollbackMetadataSnapshot, pos int,
-	slotHash string) (admit, viaPending bool) {
-	valid, _, _ := rollbackSkewSlotAdmission(snap, pendingOK, pos+1, slotHash, rollbackSlotIdentity{}, false)
-	if !valid {
-		return false, false
-	}
-	if pos < len(snap.Entries) && snap.Entries[pos].PendingHash != "" &&
-		slotHash == snap.Entries[pos].PendingHash {
-		return true, true
-	}
-	return true, false
 }
 
 func (s *Store) rollbackActivePath() string {

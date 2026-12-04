@@ -288,17 +288,6 @@ func sanitizeEnvelopeToken(s string) string {
 	}, s)
 }
 
-// wrapEnvelope prepends the magic header line to body. body is the
-// already-(maybe-)encrypted JSON bytes. committed stamps the #1922 step-0
-// marker (see buildEnvelopeHeaderLine).
-func wrapEnvelope(body []byte, writer string, committed bool, minReader int) []byte {
-	header := buildEnvelopeHeaderLine(writer, committed, minReader)
-	out := make([]byte, 0, len(header)+len(body))
-	out = append(out, header...)
-	out = append(out, body...)
-	return out
-}
-
 // stripEnvelope validates the magic header line, enforces the min-reader
 // gate, and returns the body bytes (everything after the first newline).
 // The caller MUST have confirmed hasEnvelope(data) first.

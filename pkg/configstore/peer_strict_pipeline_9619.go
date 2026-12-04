@@ -52,31 +52,10 @@ import (
 // Standalone (nodeID < 0) and any id without a two-node peer are a no-op. The
 // tolerant ingresses do not call this, so a config already on disk that is
 // invalid for this node still loads with its warnings (#1960).
-func validatePeerStrictPipeline(peerTree *config.ConfigTree, nodeID int) error {
-	return validatePeerStrictPipelineWithCurrent(peerTree, nodeID, nil)
-}
-
-// validatePeerStrictPipelineWithCurrent is validatePeerStrictPipeline
-// with the peer's own persisted/current compiled config supplied for the
-// #16025 fold-3 staged-rotation gate. The peer view uses the same shared
-// candidate tree, but the exception's "existing primary" proof must be
-// the peer's persisted primary, not the local node's: both nodes hold
-// the same persisted primary in a synced cluster, yet the gate derives
-// it per-view so a peer whose persisted primary differs (or is absent)
-// does not inherit the local node's migration state. Callers without
-// persisted state pass nil, keeping the exception closed for the peer
-// exactly as fold 2 keeps it closed locally.
-func validatePeerStrictPipelineWithCurrent(peerTree *config.ConfigTree, nodeID int, peerCurrent *config.Config) error {
-	return validatePeerStrictPipelineJudged(peerTree, nodeID, peerCurrent, peerCurrent != nil)
-}
-
-// validatePeerStrictPipelineJudged runs the peer view with the same #18744
-// placeholder decision as the local view, so a shared commit cannot pass on
-// one node's view and be refused on the other's.
-func validatePeerStrictPipelineJudged(peerTree *config.ConfigTree, nodeID int, peerCurrent *config.Config, judgePlaceholders bool) error {
-	return validatePeerStrictPipelineJudgedWithPackedTailGate18771(peerTree, nodeID, peerCurrent, judgePlaceholders, false)
-}
-
+//
+// peerCurrent is the peer's own persisted/current compiled config for the
+// #16025 fold-3 staged-rotation gate; judgePlaceholders applies the #18744
+// placeholder decision; eligible controls the #18771 packed-tail gate.
 func validatePeerStrictPipelineJudgedWithPackedTailGate18771(peerTree *config.ConfigTree, nodeID int, peerCurrent *config.Config, judgePlaceholders, eligible bool) error {
 	peerID, ok := config.PeerNodeID(nodeID)
 	if peerTree == nil || !ok {

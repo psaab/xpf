@@ -849,14 +849,6 @@ func flatVerb15999(line string) string {
 	return fields[0]
 }
 
-func isShrinkVerb15999(line string) bool {
-	switch flatVerb15999(line) {
-	case "delete", "deactivate":
-		return true
-	}
-	return false
-}
-
 func replayFlatLinesMode15999(working *config.ConfigTree, lines []string, scrub bool) (int, error) {
 	// FINAL CONTRACT v3 (#15999): no mode flags, NO intermediate
 	// result adjudication. Bounds: (a) FINAL result only — refuse

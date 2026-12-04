@@ -5,7 +5,7 @@
 // readability (#2158 code-motion, no behavior change):
 //   - store.go         — Store struct, New, node/cluster accessors, the
 //     compile/schema-validate pipeline, SyncApply
-//   - store_persist.go — Load/Save, writeActive*, journal helpers, the
+//   - store_persist.go — Load, writeActive*, journal helpers, the
 //     #1799 degrade-and-retry persist machinery,
 //     config archival, and rescue config
 //   - store_lock.go    — config-mode enter/exit locking + edit-path nav
@@ -844,15 +844,11 @@ func (s *Store) placeholderJudgedLocked(bootstrapImport bool) bool {
 	return !bootstrapImport
 }
 
-// compileTreeStrict compiles with no active config (current nil). Only Store
-// candidate paths pass a non-nil current, the config active immediately before
-// the candidate, for the #16025 fold-2 staged-rotation gate; CheckText/day-0
-// callers use this one, so a fresh candidate cannot claim the migration
-// exception.
-func compileTreeStrict(tree *config.ConfigTree, nodeID int) (*config.Config, error) {
-	return compileTreeStrictWithPackedTailGate18771(tree, nodeID, false)
-}
-
+// compileTreeStrictWithPackedTailGate18771 compiles with no active config
+// (current nil). Only Store candidate paths pass a non-nil current, the config
+// active immediately before the candidate, for the #16025 fold-2 staged-rotation
+// gate; CheckText/day-0 callers use this one, so a fresh candidate cannot claim
+// the migration exception.
 func compileTreeStrictWithPackedTailGate18771(tree *config.ConfigTree, nodeID int, eligible bool) (*config.Config, error) {
 	return compileTreeStrictWithCurrentAndPackedTailGate18771(tree, nodeID, nil, eligible)
 }

@@ -119,8 +119,8 @@ func TestSweepCrashTemps17171(t *testing.T) {
 	}
 	list := func() ([]string, error) { return []string{link, regular}, nil }
 	var symErr *FactoryResetSymlinkError
-	if err := SweepCrashTemps(list); !errors.As(err, &symErr) {
-		t.Fatalf("expected FactoryResetSymlinkError, got %v", err)
+	if listErr, err := SweepCrashTempsWithListError(list); listErr != nil || !errors.As(err, &symErr) {
+		t.Fatalf("expected (nil, FactoryResetSymlinkError), got (listErr=%v, err=%v)", listErr, err)
 	}
 	if _, err := os.Lstat(regular); !os.IsNotExist(err) {
 		t.Fatalf("regular temp survived: %v", err)

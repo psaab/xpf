@@ -1434,14 +1434,6 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 	return nil
 }
 
-// Save persists the active configuration to disk.
-func (s *Store) Save() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	return s.writeActive(s.active)
-}
-
 // writeActive persists tree as the on-disk active configuration.
 // Routes through the writeActiveFn test seam when set (#1799);
 // otherwise uses the DB's durable temp + fsync + rename + dir-fsync

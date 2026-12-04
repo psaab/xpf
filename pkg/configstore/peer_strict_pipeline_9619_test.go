@@ -417,3 +417,10 @@ apply-groups "${node}";
 			"pipeline was handed the raw candidate instead of the rewritten clone: %v", err)
 	}
 }
+
+// validatePeerStrictPipeline is the test-facing wrapper over
+// validatePeerStrictPipelineJudgedWithPackedTailGate18771 with no prior peer
+// config (peerCurrent=nil, judgePlaceholders=false, eligible=false).
+func validatePeerStrictPipeline(peerTree *config.ConfigTree, nodeID int) error {
+	return validatePeerStrictPipelineJudgedWithPackedTailGate18771(peerTree, nodeID, nil, false, false)
+}

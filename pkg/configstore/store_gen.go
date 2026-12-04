@@ -277,7 +277,7 @@ func (s *Store) CandidateConfigForCompletion() (*config.Config, bool) {
 		return nil, false
 	}
 	s.completionMu.Unlock()
-	compiled, err := s.compileTreeWithPackedTailGate18771(s.candidate, false)
+	compiled, err := s.compileTree(s.candidate)
 	s.completionMu.Lock()
 	s.completionCache, s.completionCacheGen, s.completionCacheOK = compiled, gen, err == nil
 	s.completionMu.Unlock()

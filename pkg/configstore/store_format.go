@@ -3,7 +3,6 @@ package configstore
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -297,7 +296,7 @@ func (s *Store) CompileCandidate() (*config.Config, error) {
 	if s.candidate == nil {
 		return nil, fmt.Errorf("not in configuration mode")
 	}
-	return s.compileTreeWithPackedTailGate18771(s.candidate, false)
+	return s.compileTree(s.candidate)
 }
 
 // EverCommitted reports the #1922 step-0 marker: true once a config has
@@ -679,11 +678,6 @@ func (s *Store) ShowCompareAtPath(path []string) string {
 // default so behaviour is identical except for the masking, and each accepts a
 // path (nil/empty selects the whole tree, matching FormatPath(nil) == Format).
 
-// forDisplay returns a redacted deep clone of t, or nil if t is nil.
-func forDisplay(t *config.ConfigTree) *config.ConfigTree {
-	return t.RedactedClone()
-}
-
 // ShowActiveRedacted renders the active config (optional subtree) as
 // hierarchical text with secrets masked.
 func (s *Store) ShowActiveRedacted(path []string) string {
@@ -952,16 +946,4 @@ func (s *Store) ShowCompareRollbackActiveRedactedAtPath(n int, path []string) (s
 		return "[no changes]\n", nil
 	}
 	return diff, nil
-}
-
-// splitLines splits a string into non-empty lines.
-func splitLines(s string) []string {
-	var lines []string
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			lines = append(lines, line)
-		}
-	}
-	return lines
 }

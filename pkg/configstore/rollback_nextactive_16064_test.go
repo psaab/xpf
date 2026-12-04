@@ -894,3 +894,92 @@ func TestSkewDeeperEqualExactAttrs16064(t *testing.T) {
 		t.Fatalf("control dup = (%q,%v), want current (%q,%v)", dup2.Comment, dup2.Timestamp, "other-third", fixed)
 	}
 }
+
+// TestRollbackSkewSlotAdmissionEdges16064 table-tests rollbackSkewSlotAdmission's
+// direct hash-edge decisions without an intermediate production wrapper (#17332):
+// certified-skew gate closed, pending hash match, pre-shift chain match (slot 1
+// via ActiveHash and slot >= 2 via prior entry Hash), and uncertified hash refusal.
+func TestRollbackSkewSlotAdmissionEdges16064(t *testing.T) {
+	tPending0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tCommitted0 := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC)
+	tCommitted1 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	snap := rollbackMetadataSnapshot{
+		ActiveHash: "hash-active-old",
+		Entries: []rollbackSlotMetadataEntry{
+			{
+				Hash:             "hash-slot1-old",
+				Timestamp:        tCommitted0,
+				Comment:          "committed-0",
+				PendingHash:      "hash-slot1-pending",
+				PendingTimestamp: tPending0,
+				PendingComment:   "pending-0",
+			},
+			{
+				Hash:      "hash-slot2-old",
+				Timestamp: tCommitted1,
+				Comment:   "committed-1",
+			},
+		},
+	}
+
+	cases := []struct {
+		name        string
+		pendingSkew bool
+		slot        int
+		hash        string
+		wantValid   bool
+		wantTS      time.Time
+		wantComment string
+	}{
+		{
+			name:        "skew gate closed refuses pending hash",
+			pendingSkew: false,
+			slot:        1,
+			hash:        "hash-slot1-pending",
+			wantValid:   false,
+		},
+		{
+			name:        "slot 1 pending hash admits with pending attrs",
+			pendingSkew: true,
+			slot:        1,
+			hash:        "hash-slot1-pending",
+			wantValid:   true,
+			wantTS:      tPending0,
+			wantComment: "pending-0",
+		},
+		{
+			name:        "slot 1 pre-shift active hash admits with committed attrs",
+			pendingSkew: true,
+			slot:        1,
+			hash:        "hash-active-old",
+			wantValid:   true,
+			wantTS:      tCommitted0,
+			wantComment: "committed-0",
+		},
+		{
+			name:        "slot 2 pre-shift chain hash admits with committed attrs",
+			pendingSkew: true,
+			slot:        2,
+			hash:        "hash-slot1-old",
+			wantValid:   true,
+			wantTS:      tCommitted1,
+			wantComment: "committed-1",
+		},
+		{
+			name:        "unknown hash refuses",
+			pendingSkew: true,
+			slot:        1,
+			hash:        "hash-rogue",
+			wantValid:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			valid, ts, comment := rollbackSkewSlotAdmission(snap, tc.pendingSkew, tc.slot, tc.hash, rollbackSlotIdentity{}, false)
+			if valid != tc.wantValid || !ts.Equal(tc.wantTS) || comment != tc.wantComment {
+				t.Fatalf("rollbackSkewSlotAdmission(%v, slot=%d, %q) = (%v, %v, %q), want (%v, %v, %q)",
+					tc.pendingSkew, tc.slot, tc.hash, valid, ts, comment, tc.wantValid, tc.wantTS, tc.wantComment)
+			}
+		})
+	}
+}

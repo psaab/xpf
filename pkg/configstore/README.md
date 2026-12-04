@@ -444,10 +444,9 @@ yielded.
   clone). A resolver that scanned only top-level `system` stanzas therefore
   missed the group-declared PRF and wrote `active.json` (IKE PSKs, WireGuard
   keys, SNMP communities, user secrets) in plaintext despite encryption being
-  configured via a group. `masterPasswordPRF` now **recursively** walks every
-  `groups` block (`masterPasswordPRFInSubtree`) and treats **any**
-  `master-password { pseudorandom-function <X> }` descendant as
-  encryption-configured, regardless of the intervening node name. The recursion
+  configured via a group. `masterPasswordConfigured` **recursively** walks every
+  `groups` block (`masterPasswordInSubtree`) and treats **any**
+  `master-password` descendant as encryption-configured, regardless of the intervening node name. The recursion
   is required — not cosmetic: a group's children can be authored under a `<*>`
   wildcard node whose body Junos merges into the top-level `system` stanza at
   apply-groups expansion (`walkGroupToContext` / `mergeNodes`,
@@ -1349,8 +1348,8 @@ per-path:
   reboot. `DeleteRescueConfig` fsyncs `rescue.conf`'s directory after the
   unlink (its creator `SaveRescueConfig` is dir-synced); the resurrected
   copy would otherwise re-expose the cleartext secret leaves rescue.conf
-  carries (IKE PSK / SNMP community / auth-keys, #4056). `FactoryResetConfigDir`
-  (the on-box `request system zeroize`) additionally fsyncs `.configdb`
+  carries (IKE PSK / SNMP community / auth-keys, #4056). `FactoryResetConfigDirWithSync`
+  (the shared config-root zeroize primitive) additionally fsyncs `.configdb`
   BETWEEN the key-first `master.key` unlink and the ciphertext `RemoveAll`
   — so an interrupted wipe can never leave ciphertext together with a
   still-durable key — and PROPAGATES the final `configDir` fsync error
@@ -1382,8 +1381,8 @@ per-path:
   `/etc/frr/x.conf` → deletes xpf's own rendered `frr.conf`). A denylist is
   inherently incomplete on a wildcard wipe; ownership scoping bounds the
   deletion to xpf's own files instead, with the denylist kept as
-  defense-in-depth. `FactoryResetConfigDir` is the shared config-root
-  primitive used by `grpcapi.zeroizeConfigDir`; the dedicated `<root>/.configdb`
+  defense-in-depth. `FactoryResetConfigDirWithSync` is the shared config-root
+  primitive used by `factoryreset.wipeConfigDir`; the dedicated `<root>/.configdb`
   and `<root>/tls` subdir `RemoveAll`s stay because those are exclusively
   xpf-owned subdirectories.
 - **Symlinked erase targets are REFUSED, not unlinked (#9013).** `os.Remove`
@@ -1416,8 +1415,8 @@ per-path:
     erasure in the other direction against a backup of the DB. There the body
     erase still proceeds: the key cannot be destroyed, but removing the
     ciphertext leaves nothing on this box for it to decrypt.
-  - **One shared config-root primitive.** `FactoryResetConfigDir` is called by
-    `grpcapi.zeroizeConfigDir` through `PerformZeroizeWipe`, used by both gRPC
+  - **One shared config-root primitive.** `FactoryResetConfigDirWithSync` is called by
+    `factoryreset.wipeConfigDir` through `PerformZeroizeWipe`, used by both gRPC
     and console reset paths. CLI and RPC callers therefore share the same
     root validation, symlink/hard-link checks, and artifact sweep. The other
     wipe legs (archive, rendered configs, snapshots, and system state) remain

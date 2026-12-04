@@ -40,7 +40,7 @@ func TestNewFailsClosedWhenDBDirUnusable(t *testing.T) {
 
 // TestNewSucceedsAndLoadWorks pins the happy path of the two-value
 // constructor: a writable directory yields a working store whose Load
-// and Save round-trip without panicking.
+// and Commit round-trip without panicking.
 func TestNewSucceedsAndLoadWorks(t *testing.T) {
 	s, err := New(filepath.Join(t.TempDir(), "xpf.conf"))
 	if err != nil {
@@ -49,7 +49,13 @@ func TestNewSucceedsAndLoadWorks(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if err := s.Save(); err != nil {
-		t.Fatalf("Save: %v", err)
+	if err := s.EnterConfigure(); err != nil {
+		t.Fatalf("EnterConfigure: %v", err)
+	}
+	if err := s.SetFromInput("system host-name test-host"); err != nil {
+		t.Fatalf("SetFromInput: %v", err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
 	}
 }

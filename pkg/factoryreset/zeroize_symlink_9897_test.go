@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // forbidRoot9897 registers dir as a shared/system root for one test (the
@@ -152,7 +153,9 @@ func TestZeroizeMirrorParitySymlinkedRoot9897(t *testing.T) {
 				name string
 				fn   func(configDir, configBase string) error
 			}{
-				{"configstore.FactoryResetConfigDir", configstore.FactoryResetConfigDir},
+				{"configstore.FactoryResetConfigDirWithSync", func(configDir, configBase string) error {
+					return configstore.FactoryResetConfigDirWithSync(configDir, configBase, fsatomic.SyncDir)
+				}},
 				{"grpcapi.wipeConfigDir", wipeConfigDir},
 			} {
 				root := t.TempDir()

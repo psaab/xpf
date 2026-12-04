@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -310,4 +311,17 @@ func TestFormatSetLines17773MatchesFormatSet(t *testing.T) {
 			t.Fatalf("FormatSetLines reuse line %d = %q, want %q", i, reused[i], got[i])
 		}
 	}
+}
+
+// splitLines splits a string into non-empty lines (test helper for comparing
+// FormatSet() against FormatSetLines()).
+func splitLines(s string) []string {
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }

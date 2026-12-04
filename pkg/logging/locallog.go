@@ -427,8 +427,8 @@ func (lw *LocalLogWriter) rotate() error {
 	}
 	renameErr := os.Rename(lw.path, lw.path+".1")
 	// #9057: ONE directory fsync covering the whole generational shift. Every
-	// rename above lands in the same directory, so a per-rename
-	// fsatomic.RenameDurable would issue N fsyncs where one suffices. Without
+	// rename above lands in the same directory, so batching all renames into
+	// one SyncDir avoids N redundant fsyncs. Without
 	// it the renames are atomic but the ENTRIES are not durable, and an
 	// unclean shutdown can lose which generation a name points at. Rotation
 	// fires once per maxSize (10 MB default), so the cost is negligible.

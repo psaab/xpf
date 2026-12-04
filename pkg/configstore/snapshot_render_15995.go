@@ -133,18 +133,6 @@ func RenderCompareCleartext(oldTree, newTree *config.ConfigTree, path []string, 
 	return diff
 }
 
-// RenderRollbackRedacted renders one rollback snapshot tree at path in
-// the named format, mirroring the ShowRollback*RedactedPath family.
-func RenderRollbackRedacted(tree *config.ConfigTree, path []string, format string) string {
-	return RenderShowRedacted(tree, path, format)
-}
-
-// RenderRollbackInheritanceRedacted renders one rollback snapshot tree
-// at path with inheritance annotations.
-func RenderRollbackInheritanceRedacted(tree *config.ConfigTree, path []string, nodeID int) (string, error) {
-	return RenderShowInheritanceRedacted(tree, path, nodeID)
-}
-
 // The rollback slot error travels inside RollbackCapture.Err
 // (#17215): gates price a nil Slot as "renders nothing", handlers
 // surface capture.Err before rendering — no second live-store read

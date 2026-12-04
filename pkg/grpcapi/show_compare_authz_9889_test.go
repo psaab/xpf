@@ -399,7 +399,7 @@ func candidateReadingStoreMethods9889(t *testing.T) map[string]bool {
 	// Guard the family itself: the wrappers the candidate compiles go through
 	// today, and the name the old three-name list matched. If the derivation
 	// stops reaching them, the compile arm below is vacuous.
-	for _, want := range []string{"Store.compileTree", "Store.compileTreeWithPackedTailGate18771", "compileTreeStrict"} {
+	for _, want := range []string{"Store.compileTree", "Store.compileTreeWithPackedTailGate18771", "compileTreeStrictWithPackedTailGate18771"} {
 		if !family[want] {
 			t.Fatalf("compile family %v is missing %s: the derivation from config.CompileConfig* "+
 				"no longer reaches the store's compile wrappers", sortedKeys9889(storeSetKeys9889(family)), want)

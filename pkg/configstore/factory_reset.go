@@ -433,33 +433,11 @@ func EraseFileForReset(path string) error {
 	return nil
 }
 
-// SweepCrashTemps erases every path returned by list, each through
-// EraseFileForReset, joining per-file failures. The ddns/ipsec/feeds
-// crash-temp triplet (#17171) shared this list-then-refuse-then-remove
-// loop; it lives here so a hardening of the erase discipline lands in
-// all of them at once. list itself stays per-package (the crash-temp
-// match rule differs and backs post-sweep verification). Callers wrap
-// the joined error with their own prefix.
-func SweepCrashTemps(list func() ([]string, error)) error {
-	temps, err := list()
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, full := range temps {
-		if err := EraseFileForReset(full); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// SweepCrashTempsWithListError is SweepCrashTemps with the list failure
-// split out (#17171 fold): the per-package ListCrashTemps functions
-// already embed their own "<pkg>: " prefix, so when SweepCrashTemps
-// returned that failure under the caller's identical "%w" wrap it read
-// "ddns: ddns: inspect …". The caller checks listErr FIRST and returns
-// it unwrapped; only per-file erase failures take the "<pkg>: %w" wrap.
+// SweepCrashTempsWithListError erases every path returned by list, each
+// through EraseFileForReset, joining per-file failures, with the list failure
+// split out (#17171): the per-package ListCrashTemps functions already embed
+// their own "<pkg>: " prefix, so callers check listErr FIRST and return it
+// unwrapped; only per-file erase failures take the "<pkg>: %w" wrap.
 // listErr is nil whenever listing succeeded (even if erases failed).
 func SweepCrashTempsWithListError(list func() ([]string, error)) (listErr error, err error) {
 	temps, lerr := list()
@@ -805,10 +783,10 @@ func canonicalForbiddenAlias(resolved string) string {
 	return ""
 }
 
-// FactoryResetConfigDir erases the config-root leg of a factory reset (#4858).
-// grpcapi's coordinator uses the same primitive exposed by configstore, so
-// callers share the same ownership, durability, and artifact rules while the
-// coordinator runs the other system-wide reset legs separately.
+// FactoryResetConfigDirWithSync erases the config-root leg of a factory reset
+// (#4858) using the supplied, non-nil directory-sync barrier. The factoryreset
+// coordinator delegates to this shared implementation while retaining its
+// package-local sync seam for failure tests.
 //
 // configBase is the config file's base name (e.g. "xpf.conf"), used to
 // recognize the numbered text rollback slots "<configBase>.<N>".
@@ -867,7 +845,7 @@ func canonicalForbiddenAlias(resolved string) string {
 // directory-fsync error is now PROPAGATED (#5197) — a fsync failure means the
 // erasure may not be on stable storage, so it must not be reported as a clean
 // zeroize the way the discarded end-of-function d.Sync() previously was. The
-// durability barriers route through the package fsync seam (rbSyncDir) so a
+// durability barriers route through the supplied syncDir barrier so a
 // dropped sync fails a test RED.
 //
 // Scope: this erases the config-DB SSOT + journal + rollback state under
@@ -880,13 +858,6 @@ func canonicalForbiddenAlias(resolved string) string {
 // feed-shrink epoch history (FeedShrinkHistoryPath) is also outside configDir;
 // grpcapi erases it after fencing the daemon's persistence callback. Neither
 // artifact belongs in the exact-name top-level configDir census below.
-func FactoryResetConfigDir(configDir, configBase string) error {
-	return FactoryResetConfigDirWithSync(configDir, configBase, rbSyncDir)
-}
-
-// FactoryResetConfigDirWithSync performs the config-root zeroize leg with the
-// supplied, non-nil directory-sync barrier. grpcapi delegates to this shared
-// implementation while retaining its package-local sync seam for failure tests.
 func FactoryResetConfigDirWithSync(configDir, configBase string, syncDir func(string) error) error {
 	if syncDir == nil {
 		return fmt.Errorf("zeroize: directory sync barrier is required")
