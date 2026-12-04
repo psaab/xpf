@@ -218,7 +218,7 @@ system {
 // scan that requires an intervening node literally named `system`
 // (systemBlocksOfNode) does NOT see a master-password under `<*>`, resolves the
 // PRF as empty, and writes active.json in PLAINTEXT despite encryption being
-// active. The recursive group walk (masterPasswordPRFInSubtree) finds the
+// active. The recursive group walk (masterPasswordInSubtree) finds the
 // master-password regardless of the intervening node name.
 //
 // Built with the real hierarchical parser so it exercises the true reachability

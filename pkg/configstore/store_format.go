@@ -898,7 +898,7 @@ func (s *Store) ShowCompareRedactedAtPath(path []string) string {
 // ShowCompareRollbackRedacted returns a diff between rollback slot n and the
 // candidate with secrets masked on both sides. It must use the fingerprint-
 // aware redacted compare (as ShowCompareRedacted does): constant-masking both
-// arms via forDisplay collapses distinct secrets to the same placeholder, so
+// arms via RedactedClone collapses distinct secrets to the same placeholder, so
 // a secret-only rollback difference would render as [no changes] (#14170).
 func (s *Store) ShowCompareRollbackRedacted(n int) (string, error) {
 	return s.ShowCompareRollbackRedactedAtPath(n, nil)

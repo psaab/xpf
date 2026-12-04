@@ -23,7 +23,7 @@ returns an error when the `.configdb` directory cannot be created.
 There is no file-only fallback backend — every persistence path
 dereferences the DB, so the old "falling back to file-only" warning was
 describing code that never existed, followed by a nil-pointer panic on
-the first Load/Save/commit.
+the first Load/commit.
 
 ## File permissions — secrets at rest (#4056)
 
@@ -1951,12 +1951,14 @@ On a chassis cluster one candidate is committed on one node and config-sync
 carries the raw group tree to the other, which ingests it on the tolerant path
 (`SyncApply` -> `compileTreeLenient`, where legacy typed-leaf violations warn;
 the raw-AST redaction placeholder remains a hard rejection before promotion).
-So `compileTreeStrict` checks the peer's `${node}` expansion as well as the local
-one. It runs the `pkg/config` peer-effective registry first (#5876 source NAT,
-#4785 IPIP), then `validatePeerStrictPipeline`, which repeats the local strict
-steps for the peer node: `schemaValidateExpandedTreeForNode`,
-`config.CompileConfigForNode` and `crossCheckRAIntervals`. A failure is
-reported as `chassis cluster peer node<N>: ...` wrapping the gate's own error.
+So the strict compile pipeline (`compileTreeStrictJudgedDrops18771`) checks
+the peer's `${node}` expansion as well as the local one. It runs the
+`pkg/config` peer-effective registry first (#5876 source NAT, #4785 IPIP),
+then `validatePeerStrictPipelineJudgedWithPackedTailGate18771`, which repeats
+the local strict steps for the peer node: `schemaValidateExpandedTreeForNode`,
+`config.CompileConfigForNodeJudgingPlaceholdersWithPackedTailGate18771`, and
+`crossCheckRAIntervals`. A failure is reported as `chassis cluster peer
+node<N>: ...` wrapping the gate's own error.
 
 - The peer tree is a clone with `rewriteRetiredDataplaneType(SyncCaller)`
   applied (#6861 F2), because that is what the standby compiles. A peer-only
@@ -1967,7 +1969,7 @@ reported as `chassis cluster peer node<N>: ...` wrapping the gate's own error.
   leaf that reaches the other node by config-sync is warned about on that
   node's tolerant ingress.
 - Standalone (`nodeID < 0`) runs no peer check. `Store.Load` and
-  `Store.SyncApply` do not call `compileTreeStrict`; legacy typed-leaf
+  `Store.SyncApply` do not call the strict compile pipeline; legacy typed-leaf
   violations still load with warnings, but the redaction placeholder is
   rejected before promotion.
 - `CheckText` (`xpfd check-config`) shares the function, so day-0 validation

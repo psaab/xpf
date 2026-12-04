@@ -158,8 +158,8 @@ func (c *CLI) zeroizeConfigRoot() (configDir, configBase string, err error) {
 	// custom -config placed directly in a shared directory (or a directory-shaped
 	// -config, where filepath.Dir climbs to the PARENT) would otherwise turn the
 	// factory reset into a broad deletion of *.conf / .configdb / tls siblings xpf
-	// does not own. Fail CLOSED (the shared FactoryResetConfigDir primitive guards
-	// again, but stopping here gives the earliest, clearest operator error).
+	// does not own. Fail CLOSED (the shared FactoryResetConfigDirWithSync primitive
+	// guards again, but stopping here gives the earliest, clearest operator error).
 	// #9897 F-040: validate the RESOLVED root, not just the lexical path — a
 	// link into a forbidden directory must be refused at this early gate too.
 	// The ORIGINAL path is still returned (the shared wipe primitive

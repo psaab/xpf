@@ -6,9 +6,10 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// validatePeerStrictPipeline runs the strict commit pipeline — the same steps
-// compileTreeStrict runs for the submitting node — against the PEER node's
-// effective view of a chassis-cluster candidate (#9619).
+// validatePeerStrictPipelineJudgedWithPackedTailGate18771 runs the strict
+// commit pipeline — the same steps the strict compile pipeline
+// (compileTreeStrictJudgedDrops18771) runs for the submitting node — against
+// the PEER node's effective view of a chassis-cluster candidate (#9619).
 //
 // A shared commit is strict-checked on one node only, and what config-sync
 // carries to the other node is the raw group tree, which that node ingests on
@@ -23,9 +24,9 @@ import (
 // was another peer-only hole. Running the pipeline itself on the peer view
 // closes the class rather than the next member of it.
 //
-// peerTree must be the tree the peer will compile: compileTreeStrict hands in
-// its clone with rewriteRetiredDataplaneType already applied (#6861 F2), the
-// same rewrite SyncApply performs before compileTreeLenient.
+// peerTree must be the tree the peer will compile: the strict compile pipeline
+// hands in its clone with rewriteRetiredDataplaneType already applied
+// (#6861 F2), the same rewrite SyncApply performs before compileTreeLenient.
 //
 // Every step is the local one, unchanged, so the peer is refused exactly what
 // its own commit would refuse:

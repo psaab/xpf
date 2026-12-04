@@ -133,7 +133,7 @@ func wipeConfigDir(configDir, configBase string) error {
 // communities), and after a factory reset + reboot there is no next write to
 // that base to self-heal it (#5475). The glob is the exact one the configstore
 // NewDB sweep uses inside .configdb (configstore/db.go) — KEEP IN SYNC with
-// fsatomic's temp naming and the sibling configstore.FactoryResetConfigDir
+// fsatomic's temp naming and the sibling configstore.FactoryResetConfigDirWithSync
 // sweep. It is intentionally narrow: only a dotfile that contains ".tmp-"
 // matches, so legitimate dotfiles (.config.journal, .config.journal.N) are left
 // for their own rules. The pattern is a constant, so Match never errors.

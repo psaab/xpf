@@ -13,8 +13,9 @@ import (
 // #18962, configstore half. The commit-outcome WORDING of the schema walk's
 // valueless-statement refusal is now selected by the arm the caller already
 // runs: every commit / commit-check / auth-safe / peer-strict caller passes
-// strict (compileTreeStrictJudged, compileAuthSafeCandidate,
-// validatePeerStrictPipelineJudged), and the tolerant Store.Load /
+// strict (compileTreeStrictJudgedDrops18771, compileAuthSafeCandidate,
+// validatePeerStrictPipelineJudgedWithPackedTailGate18771), and the tolerant
+// Store.Load /
 // Store.SyncApply ingress (compileTreeLenient) passes lenient — where the
 // finding is logged-and-continued and the booted config really does silently
 // lack the statement, which is what the drop wording states.
@@ -120,11 +121,11 @@ func TestValuelessTailThroughCheckTextStrictSeam_18962(t *testing.T) {
 	}
 }
 
-// Seam (b), peer-strict: validatePeerStrictPipeline (the narrowest production
-// entry of validatePeerStrictPipelineJudged) runs the strict pipeline on the
-// PEER node's view — the call at peer_strict_pipeline_9619.go:81. A shared
-// commit carrying a valueless leaf must be refused with the strict tail for
-// the peer, wrapped in the #9619 peer-error head.
+// Seam (b), peer-strict: validatePeerStrictPipeline (test wrapper over
+// validatePeerStrictPipelineJudgedWithPackedTailGate18771) runs the strict
+// pipeline on the PEER node's view — the call in peer_strict_pipeline_9619.go.
+// A shared commit carrying a valueless leaf must be refused with the strict
+// tail for the peer, wrapped in the #9619 peer-error head.
 func TestValuelessTailThroughPeerStrictSeam_18962(t *testing.T) {
 	tree, errs := config.NewParser(valuelessDescription18962).Parse()
 	if len(errs) > 0 {

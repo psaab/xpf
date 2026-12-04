@@ -1469,10 +1469,10 @@ directory (`FactoryResetForbiddenRoots`: `/`, `/etc`, `/srv`, `/home`, `/var`,
 subdirectory pass. The guard runs at both resolution points
 (`(*Server).zeroizeConfigRoot`, `(*CLI).zeroizeConfigRoot`) — so a bad root
 fails **closed before any wipe leg runs**, erasing nothing — and, as
-defense-in-depth, again inside **each** config-state wipe primitive before it
-touches disk: the CLI's `configstore.FactoryResetConfigDir` and the gRPC
-`grpcapi.zeroizeConfigDir` (the latter is the more destructive one — it
-`RemoveAll`s `<root>/tls` and `<root>/.configdb`), so neither primitive trusts
+defense-in-depth, again inside the shared config-state wipe primitive before it
+touches disk: `configstore.FactoryResetConfigDirWithSync` (invoked via
+`factoryreset.wipeConfigDir`, which `RemoveAll`s `<root>/tls` and
+`<root>/.configdb`), so the primitive never trusts
 its caller to have handed it an xpf-owned root.
 
 **Rendered service-config erasure (#4585).** The wipe erases that

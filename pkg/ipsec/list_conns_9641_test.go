@@ -69,7 +69,7 @@ func parseListConnsTextEndpoints9641(rest string) []string {
 		if tok == "" {
 			continue
 		}
-		if idx := strings.LastIndexByte(tok, '['); idx >= 0 && strings.HasSuffix(tok, "]") {
+		if idx := strings.LastIndexByte(tok, '['); idx > 0 && strings.HasSuffix(tok, "]") {
 			tok = tok[:idx]
 		}
 		out = append(out, tok)
@@ -119,16 +119,16 @@ func TestParseListConnsRawAgreesWithTextFixture9641(t *testing.T) {
 				case line != "" && line[0] != ' ' && strings.Contains(line, ": IKE"):
 					cur = line[:strings.Index(line, ":")]
 					text[cur] = &LoadedConn{}
+				case cur != "" && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") &&
+					(strings.Contains(line, ": TUNNEL") || strings.Contains(line, ": TRANSPORT")):
+					name := strings.TrimSpace(line[:strings.Index(line, ":")])
+					text[cur].Children = append(text[cur].Children, name)
 				case cur != "" && strings.HasPrefix(line, "  local:"):
 					text[cur].LocalAddrs = append(text[cur].LocalAddrs,
 						parseListConnsTextEndpoints9641(strings.TrimPrefix(line, "  local:"))...)
 				case cur != "" && strings.HasPrefix(line, "  remote:"):
 					text[cur].RemoteAddrs = append(text[cur].RemoteAddrs,
 						parseListConnsTextEndpoints9641(strings.TrimPrefix(line, "  remote:"))...)
-				case cur != "" && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") &&
-					(strings.Contains(line, ": TUNNEL") || strings.Contains(line, ": TRANSPORT")):
-					name := strings.TrimSpace(line[:strings.Index(line, ":")])
-					text[cur].Children = append(text[cur].Children, name)
 				}
 			}
 			if len(text) == 0 {

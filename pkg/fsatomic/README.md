@@ -35,7 +35,8 @@ decides the writer:
 |---|---|---|
 | DurableState | `WriteFileDurable` | active config, rollback slot 1, rescue config, `master.key`, DHCPv6 DUID, `frr.conf`, `/etc/hostname`, sudoers + `authorized_keys`, TLS cert + key, lifeline record, provisioned-users marker |
 | AtomicGeneratedConfig | `WriteFileAtomic` | swanctl conf, Kea configs, networkd `.link`/`.network`, rollback slots 2..N, sshd/rsyslog/chrony drop-ins, `ssh_known_hosts`, `/etc/timezone`, `/etc/resolv.conf` |
-| BestEffortKernelKnob | direct `os.WriteFile` | procfs/sysfs knobs (rename impossible there); the `/etc/resolv.conf` bind-mount in-place fallback (EXDEV/EBUSY) |
+| BestEffortKernelKnob | `WriteKernelKnob` / `KernelKnobs` (direct write inside `pkg/fsatomic` only) | procfs/sysfs knobs (rename impossible there); the `/etc/resolv.conf` bind-mount in-place fallback (EXDEV/EBUSY) |
+| DurableNamespace | renames followed by ONE `SyncDir` | audit-journal segment rotation, local-log and flow-trace rotation, CLI monitor trace rotation |
 
 The AtomicGeneratedConfig class exists precisely so hot apply paths never
 pay an fsync; fsync costs land only on operator-paced commit paths.

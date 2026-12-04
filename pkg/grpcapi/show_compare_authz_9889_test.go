@@ -279,7 +279,8 @@ var candidateReadProbe9889 = map[string][]gateProbe9889{
 // enumerated from handler behaviour rather than from the price table.
 //
 // Hop 0 (configstore): a candidate-content source is a *Store method that
-// references the candidate FIELD and either redacts for display (forDisplay),
+// references the candidate FIELD and either redacts for display
+// (FormatPath*Redacted* / FormatCompareRedactedAtPath / RedactedClone),
 // belongs to the Show render family, or COMPILES the candidate (a compiled
 // config — and the commit-check error/warning text derived from it — carries
 // candidate identifiers, so diagnostic readers are candidate readers too).
@@ -413,7 +414,7 @@ func candidateReadingStoreMethods9889(t *testing.T) map[string]bool {
 			continue
 		}
 		touchesCandidate := false
-		callsForDisplay := false
+		redactsForDisplay := false
 		compilesCandidate := false
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch e := n.(type) {
@@ -426,8 +427,13 @@ func candidateReadingStoreMethods9889(t *testing.T) map[string]bool {
 					}
 				}
 			case *ast.CallExpr:
-				if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "forDisplay" {
-					callsForDisplay = true
+				if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+					name := sel.Sel.Name
+					if name == "RedactedClone" ||
+						name == "FormatCompareRedactedAtPath" ||
+						(strings.HasPrefix(name, "FormatPath") && strings.Contains(name, "Redacted")) {
+						redactsForDisplay = true
+					}
 				}
 				// s.compileTree(s.candidate), its wrappers, and any other
 				// compile-family member: compiling the candidate derives a
@@ -445,7 +451,7 @@ func candidateReadingStoreMethods9889(t *testing.T) map[string]bool {
 			}
 			return true
 		})
-		if touchesCandidate && (callsForDisplay || compilesCandidate || strings.HasPrefix(fn.Name.Name, "Show")) {
+		if touchesCandidate && (redactsForDisplay || compilesCandidate || strings.HasPrefix(fn.Name.Name, "Show")) {
 			out[fn.Name.Name] = true
 		}
 	}
