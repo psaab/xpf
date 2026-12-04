@@ -66,10 +66,10 @@ func setupLowerPriorityIncumbent19208(t *testing.T, preempt bool) (node0, node1 
 	t.Helper()
 	node0, node1 = pair19208(t, preempt, 200, 100)
 	node0.mu.Lock()
-	node0.groups[2].State = StateSecondary
+	node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 	node0.mu.Unlock()
 	node1.mu.Lock()
-	node1.groups[2].State = StatePrimary
+	node1.setLocalRGStateLocked(node1.groups[2], StatePrimary)
 	node1.mu.Unlock()
 	// Make node0 not ready before exchanging heartbeats so preempt doesn't
 	// immediately move RG2 to node0 during fixture setup.
@@ -236,7 +236,7 @@ func TestAbortRestoreNegativeControls19208(t *testing.T) {
 			// Peer has ALREADY claimed Primary.
 			node0.SetRGReady(2, true, nil)
 			node0.mu.Lock()
-			node0.groups[2].State = StatePrimary
+			node0.setLocalRGStateLocked(node0.groups[2], StatePrimary)
 			node0.mu.Unlock()
 			wireDeliver19208(t, node1, node0)
 
@@ -305,7 +305,7 @@ func TestAbortRestoreNegativeControls19208(t *testing.T) {
 		// shape where #18715 retries to hand ownership to the healthy peer).
 		node0.SetRGReady(2, true, nil)
 		node0.mu.Lock()
-		node0.groups[2].State = StateSecondary
+		node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 		node0.mu.Unlock()
 		wireDeliver19208(t, node1, node0)
 
@@ -343,7 +343,7 @@ func TestPostAckAbortRestoresBeforeUDPHeartbeat19208(t *testing.T) {
 			// and node1 has received that heartbeat (peerGroups[2].takeoverReady==true).
 			node0.SetRGReady(2, true, nil)
 			node0.mu.Lock()
-			node0.groups[2].State = StateSecondary
+			node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 			node0.mu.Unlock()
 			if tc.preempt {
 				// Pin node1 primary during setup so preempt doesn't move RG2 before transfer starts.
@@ -473,7 +473,7 @@ func TestPostAckLocalCommitReadyAbortRestoresWithoutPeerSelfPromotion19208(t *te
 	node0, node1 := setupLowerPriorityIncumbent19208(t, false)
 	node0.SetRGReady(2, true, nil)
 	node0.mu.Lock()
-	node0.groups[2].State = StateSecondary
+	node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 	node0.mu.Unlock()
 	wireDeliver19208(t, node1, node0)
 	wireDeliver19208(t, node0, node1)
@@ -542,10 +542,10 @@ func TestNeitherPrimaryRespectsPeerNotTakeoverReady19208(t *testing.T) {
 			node0, node1 := pair19208(t, tc.preempt, tc.prio0, tc.prio1)
 			// Both start StateSecondary ("Neither is primary").
 			node0.mu.Lock()
-			node0.groups[2].State = StateSecondary
+			node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 			node0.mu.Unlock()
 			node1.mu.Lock()
-			node1.groups[2].State = StateSecondary
+			node1.setLocalRGStateLocked(node1.groups[2], StateSecondary)
 			node1.mu.Unlock()
 
 			// node0 (higher priority / lower node-ID) is full weight 255, but
@@ -617,7 +617,7 @@ func TestNeitherPrimaryPeerNotTakeoverReadySafetyControls19208(t *testing.T) {
 			// single-node election does not pre-arm a cold-boot timer before
 			// peer heartbeats are exchanged.
 			node0.mu.Lock()
-			node0.groups[2].State = StateSecondary
+			node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 			node0.groups[2].Ready = false
 			node0.groups[2].ReadySince = time.Time{}
 			node0.groups[2].ReadinessReasons = []string{"cold boot"}
@@ -627,7 +627,7 @@ func TestNeitherPrimaryPeerNotTakeoverReadySafetyControls19208(t *testing.T) {
 			}
 			node0.mu.Unlock()
 			node1.mu.Lock()
-			node1.groups[2].State = StateSecondary
+			node1.setLocalRGStateLocked(node1.groups[2], StateSecondary)
 			node1.groups[2].Ready = false
 			node1.groups[2].ReadySince = time.Time{}
 			node1.groups[2].ReadinessReasons = []string{"cold boot"}
@@ -663,10 +663,10 @@ func TestNeitherPrimaryPeerNotTakeoverReadySafetyControls19208(t *testing.T) {
 			node0.SetRGReady(2, false, []string{"not ready"})
 			node1.SetMonitorWeight(2, DataplaneArmMonitorIface, true, DataplaneArmMonitorCost)
 			node0.mu.Lock()
-			node0.groups[2].State = StateSecondary
+			node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 			node0.mu.Unlock()
 			node1.mu.Lock()
-			node1.groups[2].State = StateSecondary
+			node1.setLocalRGStateLocked(node1.groups[2], StateSecondary)
 			node1.mu.Unlock()
 
 			wireDeliver19208(t, node1, node0)
@@ -680,17 +680,17 @@ func TestNeitherPrimaryPeerNotTakeoverReadySafetyControls19208(t *testing.T) {
 		for _, preempt := range []bool{false, true} {
 			node0, node1 := pair19208(t, preempt, 200, 100)
 			node0.mu.Lock()
-			node0.groups[2].State = StateSecondary
+			node0.setLocalRGStateLocked(node0.groups[2], StateSecondary)
 			node0.mu.Unlock()
 			node1.mu.Lock()
-			node1.groups[2].State = StateSecondary
+			node1.setLocalRGStateLocked(node1.groups[2], StateSecondary)
 			node1.mu.Unlock()
 			node0.SetRGReady(2, false, []string{"not ready"})
 
 			wireDeliver19208(t, node1, node0)
 			// Reset to Secondary and simulate duplicate node-id.
 			node1.mu.Lock()
-			node1.groups[2].State = StateSecondary
+			node1.setLocalRGStateLocked(node1.groups[2], StateSecondary)
 			node1.peerNodeID = node1.nodeID
 			res, _ := node1.electRG(node1.groups[2], &PeerGroupState{
 				GroupID:            2,

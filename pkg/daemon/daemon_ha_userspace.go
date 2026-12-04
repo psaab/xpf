@@ -99,10 +99,16 @@ func (d *Daemon) updateSessionSyncTimeoutProfile(cfg *config.Config) {
 		return
 	}
 	profile := receiverSessionTimeoutProfileFromConfig(cfg)
+	// #16880 + #19209: hold d.sessionSyncPtrMu across Store and applying to
+	// d.sessionSync so a concurrent publishSessionSyncIfCurrent cannot load a
+	// stale profile and overwrite this update, while never acquiring
+	// d.clusterCommsMu under userspace.Manager.mu.
+	d.sessionSyncPtrMu.Lock()
 	d.sessionSyncTimeoutProfile.Store(&profile)
-	if ss := d.getSessionSync(); ss != nil {
+	if ss := d.sessionSync; ss != nil {
 		ss.SetReceiverSessionTimeoutProfile(profile)
 	}
+	d.sessionSyncPtrMu.Unlock()
 }
 
 // activeAppliedZoneOwnershipSnapshot captures only a stable active snapshot

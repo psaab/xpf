@@ -402,7 +402,7 @@ func TestPreemptArmDebtHoldRelease17781(t *testing.T) {
 		// proves bidirectional liveness. An expired lease must not pin the
 		// yielded owner secondary indefinitely.
 		peer.mu.Lock()
-		peer.groups[1].State = StateSecondary
+		peer.setLocalRGStateLocked(peer.groups[1], StateSecondary)
 		peer.mu.Unlock()
 		owner.mu.Lock()
 		pg := owner.peerGroups[1]

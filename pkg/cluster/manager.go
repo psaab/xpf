@@ -245,10 +245,16 @@ type Manager struct {
 	unkeyedAlarmHook func(rung string, raised bool, expiry time.Time)
 	unkeyedAuditHook func(action, operator string, rgID, nodeID int, at time.Time, reason string)
 
-	nodeID         int
-	clusterID      int
-	groups         map[int]*RedundancyGroupState
-	monitorWeights map[monitorKey]int // per-RG per-interface monitor weights
+	nodeID    int
+	clusterID int
+	groups    map[int]*RedundancyGroupState
+	// localPrimarySnap is an immutable, atomically published projection of
+	// m.groups membership and StatePrimary flags (#19209). Updated under
+	// m.mu.Lock() via publishLocalPrimarySnapLocked on every m.groups or
+	// rg.State mutation so LocalGroupPrimary / IsLocalPrimary /
+	// IsLocalPrimaryAny are wait-free and allocation-free without acquiring mu.
+	localPrimarySnap atomic.Pointer[localGroupPrimarySnap]
+	monitorWeights   map[monitorKey]int // per-RG per-interface monitor weights
 	// Advances on local RG creation and every primary-role transition; guarded by mu.
 	mastershipGen uint64
 	mu            sync.RWMutex

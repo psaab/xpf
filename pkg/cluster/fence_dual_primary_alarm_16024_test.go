@@ -25,7 +25,7 @@ func TestUnconfirmedTakeoverAlarm16024_DefaultFencing(t *testing.T) {
 	m.mu.Lock()
 	// Pin the observed peer-primary/local-secondary partition state. The local
 	// node becomes primary only after the peer-loss election below.
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 	if m.IsLocalPrimary(0) {
 		t.Fatal("fixture must start secondary while the last peer heartbeat says primary")

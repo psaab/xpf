@@ -69,7 +69,7 @@ func TestUpdateConfig_RemovesGroup_TimerDoesNotElect(t *testing.T) {
 		t.Fatal("precondition: RG1 should exist")
 	}
 	// Drive RG1 to a known non-primary state, then arm the hold timer.
-	rg1.State = StateSecondary
+	m.SetGroupStateForTesting(1, StateSecondary)
 	m.SetRGReady(1, true, nil)
 	if rg1.holdTimer == nil {
 		t.Fatal("precondition: RG1 hold timer should be armed")
@@ -82,7 +82,7 @@ func TestUpdateConfig_RemovesGroup_TimerDoesNotElect(t *testing.T) {
 
 	// Force the captured state to a sentinel a stale election would overwrite.
 	m.mu.Lock()
-	rg1.State = StateSecondary
+	m.setLocalRGStateLocked(rg1, StateSecondary)
 	m.mu.Unlock()
 
 	// Wait well past the 20ms hold interval for any leaked timer to fire.

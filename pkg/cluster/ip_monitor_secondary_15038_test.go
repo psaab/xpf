@@ -212,7 +212,7 @@ func TestIPMonitorTwoManagerColdBootAndSurvivor_15038(t *testing.T) {
 	secondary.mu.Lock()
 	secondary.peerAlive = false
 	secondary.peerEverSeen = true
-	secondary.groups[1].State = StateSecondary
+	secondary.setLocalRGStateLocked(secondary.groups[1], StateSecondary)
 	secondary.mu.Unlock()
 	secondary.mu.Lock()
 	secondary.electSingleNode()

@@ -38,7 +38,7 @@ func TestManualHoldClearsAgainstCommittedPrimaryPeer15734(t *testing.T) {
 	// (the stranded node0 view: secondary-hold, Manual=yes).
 	m.mu.Lock()
 	rg := m.groups[2]
-	rg.State = StateSecondaryHold
+	m.setLocalRGStateLocked(rg, StateSecondaryHold)
 	rg.ManualFailover = true
 	rg.ManualFailoverAt = time.Now().Add(-3 * time.Second) // past the 2s guard
 	rg.transferCommitRolePinned = true
@@ -120,7 +120,7 @@ func TestManualHoldCommittedPrimaryRespectsTimeGuard15734(t *testing.T) {
 
 	m.mu.Lock()
 	rg := m.groups[2]
-	rg.State = StateSecondaryHold
+	m.setLocalRGStateLocked(rg, StateSecondaryHold)
 	rg.ManualFailover = true
 	rg.ManualFailoverAt = time.Now() // just armed
 	rg.transferCommitRolePinned = true

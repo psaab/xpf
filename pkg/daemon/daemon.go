@@ -880,9 +880,20 @@ type Daemon struct {
 	// the /var/lib/xpf journal) and the real KernelSystem are used. Tests inject a
 	// runner pointed at a temp journal + a stub system to drive the
 	// armed/not-armed/unreadable branches without a live UEFI host.
-	kernelRunnerFn             func() (*upgrade.KernelRunner, error)
-	kernelSystemFn             func() upgrade.KernelSystem
-	sessionSync                *cluster.SessionSync
+	kernelRunnerFn func() (*upgrade.KernelRunner, error)
+	kernelSystemFn func() upgrade.KernelSystem
+	sessionSync    *cluster.SessionSync
+	// sessionSyncPtrMu is ordered strictly after clusterCommsMu and
+	// userspace.Manager.mu (and before leaf SessionSync.primaryLivenessScanIntervalMu)
+	// (#19209). Every production write to sessionSync holds clusterCommsMu ->
+	// sessionSyncPtrMu via setSessionSyncLocked, while getSessionSync and
+	// updateSessionSyncTimeoutProfile acquire only sessionSyncPtrMu so:
+	//  - callbacks under userspace.Manager.mu never acquire clusterCommsMu and
+	//    cannot form a transitive cycle against clusterCommsMu ->
+	//    cluster.Manager.mu -> userspace.Manager.mu, and
+	//  - the #16880 (sessionSyncTimeoutProfile, sessionSync) handoff stays
+	//    strictly serialized against publishSessionSyncIfCurrent.
+	sessionSyncPtrMu           sync.Mutex
 	syncBulkPrimed             atomic.Bool
 	syncPeerBulkPrimed         atomic.Bool
 	syncPeerConnected          atomic.Bool

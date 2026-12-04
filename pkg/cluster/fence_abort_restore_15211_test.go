@@ -31,7 +31,7 @@ func setupFenceAbort15211(t *testing.T, preempt bool) *Manager {
 	m.peerAlive = true
 	m.peerEverSeen = true
 	for _, rg := range m.groups {
-		rg.State = StateSecondary
+		m.setLocalRGStateLocked(rg, StateSecondary)
 	}
 	m.mu.Unlock()
 	// Drain config events.
@@ -182,7 +182,7 @@ func TestFenceConfirmedStillClearsOperatorIntent15211(t *testing.T) {
 	m.peerAlive = true
 	m.peerEverSeen = true
 	for _, rg := range m.groups {
-		rg.State = StateSecondary
+		m.setLocalRGStateLocked(rg, StateSecondary)
 	}
 	m.mu.Unlock()
 	if _, err := m.ManualFailover(0); err != nil {
@@ -239,7 +239,7 @@ func failOpenManager15211(t *testing.T) *Manager {
 	m.peerAlive = true
 	m.peerEverSeen = true
 	for _, rg := range m.groups {
-		rg.State = StateSecondary
+		m.setLocalRGStateLocked(rg, StateSecondary)
 	}
 	m.mu.Unlock()
 	if _, err := m.ManualFailover(0); err != nil {

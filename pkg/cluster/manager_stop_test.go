@@ -78,7 +78,7 @@ func TestStop_SuppressesHoldTimerElection(t *testing.T) {
 	// Force a clean not-ready secondary baseline (mirrors the existing
 	// election tests). No event is emitted by this direct state edit.
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.groups[0].Ready = false
 	m.groups[0].ReadySince = time.Time{}
 	m.mu.Unlock()
@@ -139,7 +139,7 @@ func TestHoldTimer_StillPromotesWhenRunning(t *testing.T) {
 	})
 
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.groups[0].Ready = false
 	m.groups[0].ReadySince = time.Time{}
 	m.mu.Unlock()

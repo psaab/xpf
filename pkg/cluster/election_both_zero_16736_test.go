@@ -161,7 +161,7 @@ func TestBothZeroExcludesResignedShapes16736(t *testing.T) {
 	pinned.mu.Lock()
 	rg := pinned.groups[1]
 	rg.Weight = 0 // ForceSecondary pin shape: no debt installed
-	rg.State = StateSecondary
+	pinned.setLocalRGStateLocked(rg, StateSecondary)
 	pinned.peerAlive = true
 	pinned.mu.Unlock()
 	res, _ := func() (electionResult, string) {
@@ -222,7 +222,7 @@ func TestBothZeroDuplicateNodeIDFailsClosed16736(t *testing.T) {
 	m := bothZeroFixture16736(t, 0, false)
 	m.mu.Lock()
 	m.peerNodeID = 0 // duplicate
-	m.groups[1].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[1], StatePrimary)
 	res, reason := m.electRG(m.groups[1], &PeerGroupState{GroupID: 1, State: StateSecondary, Weight: 0, Priority: 100})
 	m.mu.Unlock()
 	if res != electLocalSecondary {

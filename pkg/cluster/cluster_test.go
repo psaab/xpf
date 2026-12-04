@@ -657,7 +657,7 @@ func TestRequestPeerFailoverAllowsTransferWithSyncWhenHeartbeatLost(t *testing.T
 		Weight:   255,
 		State:    StatePrimary,
 	}
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.groups[0].Ready = true
 	m.groups[0].ReadySince = time.Now().Add(-m.takeoverHoldTime - time.Second)
 	m.groups[0].ReadinessReasons = nil
@@ -765,7 +765,7 @@ func TestRequestPeerFailoverBatchAllowsTransferWithSyncWhenHeartbeatLost(t *test
 			Weight:   255,
 			State:    StatePrimary,
 		}
-		m.groups[rgID].State = StateSecondary
+		m.setLocalRGStateLocked(m.groups[rgID], StateSecondary)
 		m.groups[rgID].Ready = true
 		m.groups[rgID].ReadySince = time.Now().Add(-m.takeoverHoldTime - time.Second)
 		m.groups[rgID].ReadinessReasons = nil
@@ -1780,7 +1780,7 @@ func TestElectionSkipsDisabled(t *testing.T) {
 
 	// Force state to disabled directly (simulating admin action).
 	m.mu.Lock()
-	m.groups[0].State = StateDisabled
+	m.setLocalRGStateLocked(m.groups[0], StateDisabled)
 	m.mu.Unlock()
 
 	// Re-apply config — disabled state should be preserved by electSingleNode.
@@ -1914,7 +1914,7 @@ func TestForceSecondary_SkipsDisabled(t *testing.T) {
 
 	// Disable RG 1.
 	m.mu.Lock()
-	m.groups[1].State = StateDisabled
+	m.setLocalRGStateLocked(m.groups[1], StateDisabled)
 	m.mu.Unlock()
 
 	if err := m.ForceSecondary(); err != nil {
@@ -2062,8 +2062,8 @@ func TestIsLocalPrimaryAny(t *testing.T) {
 
 	// Manually set both to secondary
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
-	m.groups[1].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
+	m.setLocalRGStateLocked(m.groups[1], StateSecondary)
 	m.mu.Unlock()
 
 	if m.IsLocalPrimaryAny() {
@@ -2072,7 +2072,7 @@ func TestIsLocalPrimaryAny(t *testing.T) {
 
 	// Make only RG 0 primary
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	if !m.IsLocalPrimaryAny() {
@@ -2098,8 +2098,8 @@ func TestActiveActiveElection(t *testing.T) {
 
 	// Manually set states to simulate election result.
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary   // node 0 wins RG 0
-	m.groups[1].State = StateSecondary // node 1 wins RG 1
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)   // node 0 wins RG 0
+	m.setLocalRGStateLocked(m.groups[1], StateSecondary) // node 1 wins RG 1
 	m.mu.Unlock()
 
 	if !m.IsLocalPrimary(0) {

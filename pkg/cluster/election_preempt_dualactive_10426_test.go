@@ -25,7 +25,7 @@ func setupPreemptDualActiveWinner(t *testing.T) *Manager {
 	recvEvent19161(t, m.Events(), "drain the UpdateConfig event")
 
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 	return m
 }
@@ -80,7 +80,7 @@ func TestElection_PreemptDualActive_TieWinnerEmitsReaffirm(t *testing.T) {
 	recvEvent19161(t, m.Events(), "the next event")
 
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	pkt := &HeartbeatPacket{
@@ -137,7 +137,7 @@ func TestElection_PreemptDualActive_LoserYieldsWithoutReaffirm(t *testing.T) {
 	recvEvent19161(t, m.Events(), "the next event")
 
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	pkt := &HeartbeatPacket{
@@ -208,7 +208,7 @@ func TestElection_NonPreemptDualActive_WinnerControl(t *testing.T) {
 	recvEvent19161(t, m.Events(), "the next event")
 
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	m.handlePeerHeartbeat(preemptDualActiveWinnerHeartbeat())

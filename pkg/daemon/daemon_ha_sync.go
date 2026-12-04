@@ -1421,19 +1421,42 @@ func (d *Daemon) handleConfigSyncWithAncestry(
 }
 
 // getSessionSync returns the currently-published cluster session-sync object
-// under clusterCommsMu (#4958). It is nil when cluster comms are stopped or
-// still constructing. Every reader outside the constructor MUST go through this
-// accessor rather than touching d.sessionSync directly: the field is published
-// asynchronously by the startClusterComms constructor goroutine and nilled by
-// stopClusterComms, so a bare field read races the write (and a bare
-// `d.sessionSync != nil && d.sessionSync.X()` can nil-deref if stop nils
-// between the two loads). Callers capture the returned pointer once and operate
-// on it — the lock is never held across a call into SessionSync.
+// without acquiring d.clusterCommsMu (#4958, #19209). It is nil when cluster
+// comms are stopped or still constructing. Every reader outside clusterCommsMu
+// MUST go through this accessor rather than touching d.sessionSync directly.
+// Acquiring only d.sessionSyncPtrMu keeps callbacks invoked under
+// userspace.Manager.mu (such as appliedConfigCommitter ->
+// updateSessionSyncTimeoutProfile or sessionInventoryRequester) from inverting
+// against clusterCommsMu -> cluster.Manager.mu -> userspace.Manager.mu.
+//
+// Callers capture the returned pointer once and operate on it — no lock is
+// ever held across general calls into SessionSync.
 func (d *Daemon) getSessionSync() *cluster.SessionSync {
-	d.clusterCommsMu.Lock()
+	d.sessionSyncPtrMu.Lock()
 	ss := d.sessionSync
-	d.clusterCommsMu.Unlock()
+	d.sessionSyncPtrMu.Unlock()
 	return ss
+}
+
+// setSessionSyncLocked updates d.sessionSync while holding d.clusterCommsMu
+// (caller's responsibility) and d.sessionSyncPtrMu (#19209). Readers holding
+// d.clusterCommsMu are serialized by d.clusterCommsMu; lock-free-of-
+// clusterCommsMu readers in getSessionSync and updateSessionSyncTimeoutProfile
+// are serialized by d.sessionSyncPtrMu.
+//
+// When publishing a non-nil ss, the cached #16880 timeout profile is loaded
+// and applied under d.sessionSyncPtrMu before storing d.sessionSync = ss so a
+// concurrent updateSessionSyncTimeoutProfile cannot store a newer profile,
+// observe nil, and have publication overwrite ss with a stale profile.
+func (d *Daemon) setSessionSyncLocked(ss *cluster.SessionSync) {
+	d.sessionSyncPtrMu.Lock()
+	if ss != nil {
+		if profile := d.sessionSyncTimeoutProfile.Load(); profile != nil {
+			ss.SetReceiverSessionTimeoutProfile(*profile)
+		}
+	}
+	d.sessionSync = ss
+	d.sessionSyncPtrMu.Unlock()
 }
 
 // normalizeFab1Host returns a comparable host representation for a resolved
@@ -1680,13 +1703,6 @@ func (d *Daemon) publishSessionSyncIfCurrent(gen uint64, ss *cluster.SessionSync
 			"publish_gen", gen, "current_gen", d.clusterCommsGen)
 		return false
 	}
-	// An applied-profile callback may have run after constructor-local seeding
-	// but before this object became visible. Reconcile the cached authority
-	// under the publication lock; a callback racing after this load waits for
-	// the lock, then observes and updates the newly-published object.
-	if profile := d.sessionSyncTimeoutProfile.Load(); profile != nil {
-		ss.SetReceiverSessionTimeoutProfile(*profile)
-	}
 	// #6650: stamp this node's config-snapshot protocol version onto every
 	// session-sync instance as it is published, so the peer's commit path can
 	// refuse to push a config this node cannot represent. Done HERE rather than
@@ -1694,7 +1710,12 @@ func (d *Daemon) publishSessionSyncIfCurrent(gen uint64, ss *cluster.SessionSync
 	// generation-gated point every live instance passes through -- a stamp at
 	// construction would also stamp instances a superseded epoch drops.
 	ss.SetLocalSnapshotProtocolVersion(userspace.ProtocolVersion)
-	d.sessionSync = ss
+	// #16880 + #19209: setSessionSyncLocked reconciles the cached timeout
+	// profile and publishes d.sessionSync = ss atomically under
+	// d.sessionSyncPtrMu so any concurrent updateSessionSyncTimeoutProfile
+	// either runs before publication (and is loaded here) or waits on
+	// d.sessionSyncPtrMu and updates the newly-published ss.
+	d.setSessionSyncLocked(ss)
 	return true
 }
 
@@ -1744,7 +1765,7 @@ func (d *Daemon) unpublishSessionSyncIfCurrent(gen uint64, ss *cluster.SessionSy
 	d.clusterCommsMu.Lock()
 	removed := gen == d.clusterCommsGen && d.sessionSync == ss
 	if removed {
-		d.sessionSync = nil
+		d.setSessionSyncLocked(nil)
 	}
 	d.clusterCommsMu.Unlock()
 	if removed && d.cluster != nil {
@@ -2596,7 +2617,7 @@ func (d *Daemon) stopClusterCommsWithFinalizer(finalize func()) bool {
 		d.clusterCommsLifecycleMu.Unlock()
 		return false
 	}
-	d.sessionSync = nil
+	d.setSessionSyncLocked(nil)
 	for slot := range d.fabricSlots {
 		d.fabricSlots[slot].refreshCh = nil
 	}
@@ -2704,7 +2725,7 @@ func (d *Daemon) retirePredecessorSessionSync(ss *cluster.SessionSync) {
 	d.clusterCommsMu.Lock()
 	removed := d.sessionSync == ss
 	if removed {
-		d.sessionSync = nil
+		d.setSessionSyncLocked(nil)
 	}
 	d.clusterCommsMu.Unlock()
 	if removed {

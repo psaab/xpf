@@ -37,7 +37,7 @@ func confirmFenceManager(t *testing.T) *Manager {
 	// fence-after-election shape. Starting secondary is what makes the
 	// discriminator actually vary.
 	for _, rg := range m.groups {
-		rg.State = StateSecondary
+		m.setLocalRGStateLocked(rg, StateSecondary)
 	}
 	m.mu.Unlock()
 	return m
@@ -378,7 +378,7 @@ func TestConfirmedFencePromotesEvenIfAHeartbeatLandsInTheWindow7147(t *testing.T
 	m.peerAlive = true
 	m.peerEverSeen = true
 	for _, rg := range m.groups {
-		rg.State = StateSecondary
+		m.setLocalRGStateLocked(rg, StateSecondary)
 		// Ready, but only just — so IsReadyForTakeover is false for the whole
 		// takeover-hold window and readinessGateVerdictLocked would decline if
 		// the gate were armed.

@@ -31,7 +31,7 @@ func fenceManager9640(t *testing.T, policy string, rgs int) *Manager {
 	m.peerAlive = true
 	m.peerEverSeen = true
 	for _, rg := range m.groups {
-		rg.State = StateSecondary
+		m.setLocalRGStateLocked(rg, StateSecondary)
 	}
 	m.mu.Unlock()
 	return m

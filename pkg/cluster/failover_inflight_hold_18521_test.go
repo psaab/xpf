@@ -172,7 +172,7 @@ func TestSlowTransferCommitsAgainstHigherPriorityOwner18521(t *testing.T) {
 	rg := requester.groups[2]
 	rg.ManualFailover = true
 	rg.ManualFailoverAt = time.Now().Add(-time.Minute)
-	rg.State = StateSecondaryHold
+	requester.setLocalRGStateLocked(rg, StateSecondaryHold)
 	requester.mu.Unlock()
 	owner.handlePeerHeartbeat(requester.buildHeartbeat())
 	if !owner.IsLocalPrimary(2) {
@@ -243,7 +243,7 @@ func TestLostCommitAndAbortWithSyncDownReelectsOwner18521(t *testing.T) {
 	rg := requester.groups[2]
 	rg.ManualFailover = true
 	rg.ManualFailoverAt = time.Now().Add(-time.Minute)
-	rg.State = StateSecondaryHold
+	requester.setLocalRGStateLocked(rg, StateSecondaryHold)
 	requester.mu.Unlock()
 	owner.handlePeerHeartbeat(requester.buildHeartbeat())
 
@@ -302,7 +302,7 @@ func TestLostCommitAndAbortThenSyncReconnectsReelectsOwner18525(t *testing.T) {
 	rg := requester.groups[2]
 	rg.ManualFailover = true
 	rg.ManualFailoverAt = time.Now().Add(-time.Minute)
-	rg.State = StateSecondaryHold
+	requester.setLocalRGStateLocked(rg, StateSecondaryHold)
 	requester.mu.Unlock()
 	owner.handlePeerHeartbeat(requester.buildHeartbeat())
 

@@ -37,7 +37,7 @@ func abortFixture15164(t *testing.T, preempt bool) (requester, owner *Manager) {
 
 	// Owner is primary; requester sees it via heartbeat.
 	owner.mu.Lock()
-	owner.groups[0].State = StatePrimary
+	owner.setLocalRGStateLocked(owner.groups[0], StatePrimary)
 	owner.groups[0].Ready = true
 	owner.groups[0].ReadySince = time.Now().Add(-time.Hour)
 	owner.mu.Unlock()
@@ -180,7 +180,7 @@ func TestAbortedPeerFailoverBatchDoesNotRepromoteRequester15164(t *testing.T) {
 	recvEvent19161(t, owner.Events(), "the next event")
 	owner.mu.Lock()
 	for _, id := range []int{1, 2} {
-		owner.groups[id].State = StatePrimary
+		owner.setLocalRGStateLocked(owner.groups[id], StatePrimary)
 	}
 	owner.mu.Unlock()
 	requester.handlePeerHeartbeat(&HeartbeatPacket{
@@ -258,7 +258,7 @@ func TestStaleAbortDoesNotRestoreNewerHold15164(t *testing.T) {
 	owner.UpdateConfig(cfg)
 	recvEvent19161(t, owner.Events(), "the next event")
 	owner.mu.Lock()
-	owner.groups[0].State = StatePrimary
+	owner.setLocalRGStateLocked(owner.groups[0], StatePrimary)
 	owner.mu.Unlock()
 	if _, err := owner.ManualFailover(0); err != nil {
 		t.Fatalf("ManualFailover: %v", err)

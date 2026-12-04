@@ -53,6 +53,7 @@ func newHandoffTestManager(t *testing.T) *Manager {
 	t.Helper()
 	m := NewManager(0, 1)
 	m.groups[1] = &RedundancyGroupState{GroupID: 1, State: StatePrimary}
+	m.publishLocalPrimarySnapLocked()
 	return m
 }
 
@@ -62,7 +63,7 @@ func TestWaitForUpgradeHandoffConfirmedImmediately(t *testing.T) {
 	m := newHandoffTestManager(t)
 	m.mu.Lock()
 	m.peerAlive = true
-	m.groups[1].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[1], StateSecondary)
 	m.peerGroups[1] = PeerGroupState{GroupID: 1, State: StatePrimary}
 	m.mu.Unlock()
 
@@ -80,7 +81,7 @@ func TestWaitForUpgradeHandoffTimesOutWithoutPeerPrimary(t *testing.T) {
 	m := newHandoffTestManager(t)
 	m.mu.Lock()
 	m.peerAlive = true
-	m.groups[1].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[1], StateSecondary)
 	m.peerGroups[1] = PeerGroupState{GroupID: 1, State: StateSecondary}
 	m.mu.Unlock()
 
@@ -98,7 +99,7 @@ func TestWaitForUpgradeHandoffNotConfirmedWhileLocalStillPrimary(t *testing.T) {
 	m := newHandoffTestManager(t)
 	m.mu.Lock()
 	m.peerAlive = true
-	m.groups[1].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[1], StatePrimary)
 	m.peerGroups[1] = PeerGroupState{GroupID: 1, State: StatePrimary}
 	m.mu.Unlock()
 
@@ -115,7 +116,7 @@ func TestWaitForUpgradeHandoffNotConfirmedWhenPeerDead(t *testing.T) {
 	m := newHandoffTestManager(t)
 	m.mu.Lock()
 	m.peerAlive = false
-	m.groups[1].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[1], StateSecondary)
 	m.peerGroups[1] = PeerGroupState{GroupID: 1, State: StatePrimary}
 	m.mu.Unlock()
 
@@ -134,6 +135,7 @@ func newMultiRGManager(t *testing.T) *Manager {
 	for _, gid := range []int{0, 1, 2} {
 		m.groups[gid] = &RedundancyGroupState{GroupID: gid, State: StateSecondary}
 	}
+	m.publishLocalPrimarySnapLocked()
 	m.peerAlive = true
 	return m
 }
@@ -201,6 +203,7 @@ func TestWaitForUpgradeHandoffSkipsDisabledRG(t *testing.T) {
 	m.groups[0] = &RedundancyGroupState{GroupID: 0, State: StateSecondary}
 	m.groups[1] = &RedundancyGroupState{GroupID: 1, State: StateDisabled}
 	m.mu.Lock()
+	m.publishLocalPrimarySnapLocked()
 	m.peerAlive = true
 	m.peerGroups[0] = PeerGroupState{GroupID: 0, State: StatePrimary}
 	// RG1 is disabled — no peer entry required.
@@ -219,6 +222,7 @@ func TestWaitForUpgradeHandoffNoEnabledRGsNotConfirmed(t *testing.T) {
 	m := NewManager(0, 1)
 	m.groups[0] = &RedundancyGroupState{GroupID: 0, State: StateDisabled}
 	m.mu.Lock()
+	m.publishLocalPrimarySnapLocked()
 	m.peerAlive = true
 	m.peerGroups[0] = PeerGroupState{GroupID: 0, State: StatePrimary}
 	m.mu.Unlock()

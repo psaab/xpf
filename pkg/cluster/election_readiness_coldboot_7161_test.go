@@ -53,7 +53,7 @@ func setNotReady7161(t *testing.T, m *Manager) {
 		t.Fatal("precondition: the RG must be NOT ready or every assertion below " +
 			"is about a different state than the one named")
 	}
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 }
 
 func electState7161(m *Manager, peerAlive, peerEverSeen bool) NodeState {

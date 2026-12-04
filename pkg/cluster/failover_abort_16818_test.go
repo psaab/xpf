@@ -36,7 +36,7 @@ func abortFixture16818(t *testing.T, reqPrio, ownPrio int) (requester, owner *Ma
 	// false so UpdateConfig's initial election cannot promote the
 	// higher-priority requester before the first heartbeat.
 	owner.mu.Lock()
-	owner.groups[0].State = StatePrimary
+	owner.setLocalRGStateLocked(owner.groups[0], StatePrimary)
 	owner.groups[0].Ready = true
 	owner.groups[0].ReadySince = time.Now().Add(-time.Hour)
 	owner.mu.Unlock()
@@ -48,7 +48,7 @@ func abortFixture16818(t *testing.T, reqPrio, ownPrio int) (requester, owner *Ma
 		},
 	})
 	requester.mu.Lock()
-	requester.groups[0].State = StateSecondary
+	requester.setLocalRGStateLocked(requester.groups[0], StateSecondary)
 	requester.groups[0].Ready = true
 	requester.groups[0].ReadySince = time.Now().Add(-time.Hour)
 	requester.groups[0].ReadinessReasons = nil
@@ -197,7 +197,7 @@ func TestAbortedPeerFailoverBatchDemotesRequester16818(t *testing.T) {
 			recvEvent19161(t, owner.Events(), "the next event")
 			owner.mu.Lock()
 			for _, id := range []int{1, 2} {
-				owner.groups[id].State = StatePrimary
+				owner.setLocalRGStateLocked(owner.groups[id], StatePrimary)
 				owner.groups[id].Ready = true
 				owner.groups[id].ReadySince = time.Now().Add(-time.Hour)
 			}
@@ -212,7 +212,7 @@ func TestAbortedPeerFailoverBatchDemotesRequester16818(t *testing.T) {
 			})
 			requester.mu.Lock()
 			for _, id := range []int{1, 2} {
-				requester.groups[id].State = StateSecondary
+				requester.setLocalRGStateLocked(requester.groups[id], StateSecondary)
 				requester.groups[id].Ready = true
 				requester.groups[id].ReadySince = time.Now().Add(-time.Hour)
 				requester.groups[id].ReadinessReasons = nil

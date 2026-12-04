@@ -187,6 +187,7 @@ func TestElectRGArmDebtRequiresPeerTakeoverReady18731(t *testing.T) {
 				transferCommitRole:       StatePrimary,
 			}
 			m.groups[1] = rg
+			m.publishLocalPrimarySnapLocked()
 			m.monitorWeights[monitorKey{rgID: 1, iface: DataplaneArmMonitorIface}] = DataplaneArmMonitorCost
 
 			unreadyPeer := &PeerGroupState{

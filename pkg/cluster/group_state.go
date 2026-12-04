@@ -182,6 +182,7 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 			delete(m.groups, id)
 		}
 	}
+	m.publishLocalPrimarySnapLocked()
 
 	// Update heartbeat parameters.
 	// #8642: `> 0` cannot see wrap — the residue is positive by construction.
@@ -578,6 +579,48 @@ func (m *Manager) GroupState(rgID int) *RedundancyGroupState {
 	return &cp
 }
 
+// localGroupPrimarySnap is an immutable, atomically published projection of
+// m.groups membership and StatePrimary flags (#19209).
+//
+// Reads (LocalGroupPrimary, IsLocalPrimary, IsLocalPrimaryAny) perform a
+// single atomic pointer load with zero locks and zero allocations. This
+// eliminates the userspace.Manager.mu -> cluster.Manager.mu.RLock AB-BA
+// deadlock edge against WithLocalMastershipSnapshot (cluster.Manager.mu.RLock
+// -> userspace.Manager.mu) and removes RWMutex contention from #8640's
+// per-frame proxy-ARP hot path.
+//
+// Invariant: every mutation of m.groups (add/remove in updateConfig) or any
+// local RedundancyGroupState.State (setLocalRGStateLocked) MUST call
+// m.publishLocalPrimarySnapLocked() while holding m.mu.Lock().
+type localGroupPrimarySnap struct {
+	knownMask   uint64       // bit rgID set iff rgID in [0,63] is in m.groups
+	primaryMask uint64       // bit rgID set iff rgID in [0,63] is StatePrimary
+	overflow    map[int]bool // immutable map for rgID < 0 || rgID >= 64 (nil in normal configs)
+}
+
+// publishLocalPrimarySnapLocked builds and atomically publishes an immutable
+// snapshot of m.groups membership and StatePrimary flags (#19209).
+// Caller holds m.mu.Lock().
+func (m *Manager) publishLocalPrimarySnapLocked() {
+	snap := &localGroupPrimarySnap{}
+	for id, rg := range m.groups {
+		primary := rg != nil && rg.State == StatePrimary
+		if id >= 0 && id < 64 {
+			bit := uint64(1) << uint(id)
+			snap.knownMask |= bit
+			if primary {
+				snap.primaryMask |= bit
+			}
+			continue
+		}
+		if snap.overflow == nil {
+			snap.overflow = make(map[int]bool)
+		}
+		snap.overflow[id] = primary
+	}
+	m.localPrimarySnap.Store(snap)
+}
+
 // setLocalRGStateLocked publishes a local RG state transition. Caller holds
 // m.mu. The generation changes only when local primary ownership changes;
 // secondary-to-secondary transitions do not invalidate a bulk ownership view.
@@ -594,6 +637,7 @@ func (m *Manager) setLocalRGStateLocked(rg *RedundancyGroupState, state NodeStat
 	if state != StatePrimary {
 		rg.clearDualActiveHold()
 	}
+	m.publishLocalPrimarySnapLocked()
 }
 
 // LocalMastershipSnapshot returns a coherent local-primary answer and its
@@ -676,13 +720,13 @@ func (m *Manager) SetPeerHeartbeatAgeForTesting(age time.Duration) {
 }
 
 // IsLocalPrimary returns true if this node is primary for the given RG.
+//
+// #19209: wait-free and allocation-free via localPrimarySnap so callers
+// holding another lock (such as userspace.Manager.mu) can never invert against
+// cluster.Manager.mu.
 func (m *Manager) IsLocalPrimary(rgID int) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if rg, ok := m.groups[rgID]; ok {
-		return rg.State == StatePrimary
-	}
-	return false
+	primary, _ := m.LocalGroupPrimary(rgID)
+	return primary
 }
 
 // LocalGroupPrimary reports whether this node is primary for rgID, and whether
@@ -699,16 +743,31 @@ func (m *Manager) IsLocalPrimary(rgID int) bool {
 // `false`, which the responder must distinguish: unknown has to fall back to
 // the older signal rather than suppress.
 //
-// So: one RLock, one map lookup, no allocation, no callback, and the two facts
-// the caller actually needs.
+// #19209: served wait-free from the atomically published localPrimarySnap
+// (one atomic pointer load, zero locks, zero allocations) so callers holding
+// userspace.Manager.mu cannot deadlock against WithLocalMastershipSnapshot
+// (which holds cluster.Manager.mu.RLock across userspace.Manager.mu) and a
+// queued cluster.Manager.mu.Lock writer.
 func (m *Manager) LocalGroupPrimary(rgID int) (primary bool, known bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	rg, ok := m.groups[rgID]
-	if !ok {
+	if m == nil {
 		return false, false
 	}
-	return rg.State == StatePrimary, true
+	snap := m.localPrimarySnap.Load()
+	if snap == nil {
+		return false, false
+	}
+	if rgID >= 0 && rgID < 64 {
+		bit := uint64(1) << uint(rgID)
+		if snap.knownMask&bit == 0 {
+			return false, false
+		}
+		return snap.primaryMask&bit != 0, true
+	}
+	if snap.overflow == nil {
+		return false, false
+	}
+	primary, known = snap.overflow[rgID]
+	return primary, known
 }
 
 // IsPeerPrimary reports whether the PEER node is primary for the given RG,
@@ -756,11 +815,21 @@ func (m *Manager) PeerPrimaryRGs() (rgs []int, peerAlive bool) {
 }
 
 // IsLocalPrimaryAny returns true if this node is primary for any RG.
+//
+// #19209: wait-free and allocation-free via localPrimarySnap.
 func (m *Manager) IsLocalPrimaryAny() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, rg := range m.groups {
-		if rg.State == StatePrimary {
+	if m == nil {
+		return false
+	}
+	snap := m.localPrimarySnap.Load()
+	if snap == nil {
+		return false
+	}
+	if snap.primaryMask != 0 {
+		return true
+	}
+	for _, primary := range snap.overflow {
+		if primary {
 			return true
 		}
 	}

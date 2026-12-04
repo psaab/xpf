@@ -369,7 +369,7 @@ func TestFailedFenceRestorationKeepsHigherPriorityRequesterFenced17713(t *testin
 			// later explicit transfer-out is then allowed to promote normally.
 			owner.mu.Lock()
 			for _, id := range ids {
-				owner.groups[id].State = StatePrimary
+				owner.setLocalRGStateLocked(owner.groups[id], StatePrimary)
 			}
 			owner.mu.Unlock()
 			requester.handlePeerHeartbeat(owner.buildHeartbeat())

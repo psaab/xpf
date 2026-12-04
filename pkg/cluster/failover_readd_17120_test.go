@@ -132,7 +132,7 @@ func TestForceSecondaryReaddDuringBarrierAborts17120(t *testing.T) {
 func TestDisabledRGManualFailoverDuringForceSecondaryBarrier17120(t *testing.T) {
 	m := readdFixture17120(t)
 	m.mu.Lock()
-	m.groups[1].State = StateDisabled
+	m.setLocalRGStateLocked(m.groups[1], StateDisabled)
 	m.mu.Unlock()
 
 	entered := make(chan struct{})

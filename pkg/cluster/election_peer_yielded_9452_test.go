@@ -71,7 +71,7 @@ func peerTransferredOutWhileNotReady(t *testing.T, peerState NodeState, peerWeig
 
 	m.mu.Lock()
 	rg := m.groups[0]
-	rg.State = StateSecondary
+	m.setLocalRGStateLocked(rg, StateSecondary)
 	rg.Ready = false
 	rg.ReadySince = time.Time{}
 	rg.ReadinessReasons = []string{"session sync startup hold: bulk sync not yet complete"}

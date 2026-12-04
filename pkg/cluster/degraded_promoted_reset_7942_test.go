@@ -32,7 +32,7 @@ func TestDegradedPromotedIsClearedWhenReadyAgain7942(t *testing.T) {
 
 	m.mu.Lock()
 	rg := m.groups[0]
-	rg.State = StateSecondary
+	m.setLocalRGStateLocked(rg, StateSecondary)
 	rg.Ready = false
 	rg.ReadySince = time.Time{}
 	rg.ReadinessReasons = []string{"userspace XSK liveness not proven"}

@@ -189,7 +189,7 @@ func TestIPMonitorDemotedNodeReleasesFrozenDebt16734(t *testing.T) {
 	n0.mu.Lock()
 	n0.peerAlive = false
 	n0.peerEverSeen = true
-	n0.groups[1].State = StateSecondary
+	n0.setLocalRGStateLocked(n0.groups[1], StateSecondary)
 	n0.electSingleNode()
 	n0.mu.Unlock()
 	if !n0.IsLocalPrimary(1) {
@@ -579,7 +579,7 @@ func TestIPMonitorBothDemotedRecoverOneOwner16734(t *testing.T) {
 	n0.mu.Lock()
 	n0.peerAlive = false
 	n0.peerEverSeen = true
-	n0.groups[1].State = StateSecondary
+	n0.setLocalRGStateLocked(n0.groups[1], StateSecondary)
 	n0.electSingleNode()
 	n0.mu.Unlock()
 	// n1 was pinned secondary by the test and never re-elected (no peer

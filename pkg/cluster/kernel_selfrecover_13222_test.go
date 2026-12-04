@@ -20,6 +20,7 @@ func TestSetKernelUpgradeHoldDemotionCountsFailover13222(t *testing.T) {
 			transferCommitRolePinned: true,
 		}
 	}
+	m.publishLocalPrimarySnapLocked()
 	m.SetKernelUpgradeHold(KernelUpgradeHoldCandidate)
 	for id, rg := range m.groups {
 		if rg.State != StateSecondary {
@@ -57,6 +58,7 @@ func TestResetAllFailoverRejoinsAllDrainedRGs13222(t *testing.T) {
 			transferCommitRolePinned: true,
 		}
 	}
+	m.publishLocalPrimarySnapLocked()
 	m.SetKernelUpgradeHold(KernelUpgradeHoldCandidate)
 	if !m.KernelUpgradeHeld() {
 		t.Fatal("setup: hold not armed")

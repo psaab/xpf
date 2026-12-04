@@ -53,7 +53,7 @@ func markPeerSeen16745(m *Manager, r *heartbeatReceiver, age time.Duration) int6
 		1: {GroupID: 1, Priority: 200, Weight: 255, State: StatePrimary},
 	}
 	if rg, ok := m.groups[1]; ok {
-		rg.State = StateSecondary
+		m.setLocalRGStateLocked(rg, StateSecondary)
 	}
 	m.mu.Unlock()
 	return seed

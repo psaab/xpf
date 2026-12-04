@@ -36,7 +36,7 @@ func manualFailoverManager16016(t *testing.T, rgIDs ...int) (*Manager, *authorit
 	m.mu.Lock()
 	for _, rgID := range rgIDs {
 		rg := m.groups[rgID]
-		rg.State = StatePrimary
+		m.setLocalRGStateLocked(rg, StatePrimary)
 		rg.Weight = 255
 		rg.ManualFailover = false
 		rg.ManualFailoverAt = time.Time{}

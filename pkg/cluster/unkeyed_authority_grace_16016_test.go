@@ -767,7 +767,7 @@ func TestExpiredUnkeyedHeartbeatAndElectionHold16016(t *testing.T) {
 	m, clock, _ := setupAuthorityManager16016(t)
 	m.UpdateConfig(groupConfig16016())
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.peerAlive = false
 	m.mu.Unlock()
 	clock.advance(73 * time.Hour)
@@ -798,7 +798,7 @@ func TestProofGenerationAfterPeerStateAndNoSyncRelease16016(t *testing.T) {
 	m, clock, _ := setupAuthorityManager16016(t)
 	m.UpdateConfig(groupConfig16016())
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 	clock.advance(73 * time.Hour)
 	m.UnkeyedAuthorityExpired()
@@ -846,7 +846,7 @@ func TestKeyedSecondaryRestartConfirmedAbsentHoldsUntilHeartbeatProof16016(t *te
 	groupConfig := groupConfig16016()
 	primary.UpdateConfig(groupConfig)
 	primary.mu.Lock()
-	primary.groups[0].State = StatePrimary
+	primary.setLocalRGStateLocked(primary.groups[0], StatePrimary)
 	primary.peerAlive = false
 	primary.mu.Unlock()
 	clock.advance(73 * time.Hour)
@@ -884,7 +884,7 @@ func TestKeyedSecondaryRestartConfirmedAbsentHoldsUntilHeartbeatProof16016(t *te
 	}
 	secondary.mu.Lock()
 	rg := secondary.groups[0]
-	rg.State = StateSecondary
+	secondary.setLocalRGStateLocked(rg, StateSecondary)
 	rg.Weight = 255
 	rg.Ready = true
 	rg.ReadySince = time.Now().Add(-time.Hour)
@@ -960,7 +960,7 @@ func TestInterposedKeyClearRekeyDoesNotReleaseRecoveryHold16016(t *testing.T) {
 	groupConfig := groupConfig16016()
 	m.UpdateConfig(groupConfig)
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 	clock.advance(73 * time.Hour)
 	if !m.UnkeyedAuthorityExpired() {
@@ -1046,7 +1046,7 @@ func TestForcePrimaryRecoveryPinnedAndAudited16016(t *testing.T) {
 	m, clock, _ := setupAuthorityManager16016(t)
 	m.UpdateConfig(groupConfig16016())
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 	clock.advance(73 * time.Hour)
 	m.UnkeyedAuthorityExpired()
@@ -1095,7 +1095,7 @@ func TestForcePrimaryRecoveryBlockedByKernelUpgradeHold16016(t *testing.T) {
 	m, clock, _ := setupAuthorityManager16016(t)
 	m.UpdateConfig(groupConfig16016())
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 	clock.advance(73 * time.Hour)
 	m.UnkeyedAuthorityExpired()
@@ -1361,7 +1361,7 @@ func TestForcePrimaryRecoveryPinSurvivesNonPrimaryProof16016(t *testing.T) {
 	m, clock, _ := setupAuthorityManager16016(t)
 	m.UpdateConfig(groupConfig16016())
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 	clock.advance(73 * time.Hour)
 	if !m.UnkeyedAuthorityExpired() {
@@ -1743,7 +1743,7 @@ func TestExpiredUnkeyedGraceSuppressesConfigAndReadinessElections16016(t *testin
 	m.mu.Lock()
 	m.peerEverSeen = true
 	m.peerConfirmedAbsent = true
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 
 	// Config replacement and both readiness election edges must retain the

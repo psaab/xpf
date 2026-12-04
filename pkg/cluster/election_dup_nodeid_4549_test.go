@@ -27,7 +27,7 @@ func TestElection_DualActive_DuplicateNodeIDYields(t *testing.T) {
 
 	// Force local to primary.
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	// Peer heartbeat: SAME node-id (0), same priority → equal effective
@@ -61,7 +61,7 @@ func TestElection_Preempt_DuplicateNodeIDYields(t *testing.T) {
 	recvEvent19161(t, m.Events(), "the next event")
 
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	pkt := &HeartbeatPacket{

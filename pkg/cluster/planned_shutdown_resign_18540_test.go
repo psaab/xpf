@@ -58,13 +58,13 @@ func restartFixture18540(t *testing.T) (leaving, holder *Manager) {
 	}
 	leaving.mu.Lock()
 	for _, id := range restartRGs18540 {
-		leaving.groups[id].State = StatePrimary
+		leaving.setLocalRGStateLocked(leaving.groups[id], StatePrimary)
 	}
 	leaving.mu.Unlock()
 	holder.mu.Lock()
 	for _, id := range restartRGs18540 {
 		rg := holder.groups[id]
-		rg.State = StateSecondaryHold
+		holder.setLocalRGStateLocked(rg, StateSecondaryHold)
 		rg.ManualFailover = true
 		// The restore step ran well before the cycle: the 2s dual-resign
 		// guard in electRG is long past, as it was on the loss cluster.

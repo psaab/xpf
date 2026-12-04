@@ -134,6 +134,7 @@ func TestNonPreemptArmDebtYieldRequiresPositiveDebt12164(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewManager(0, 1)
 			m.groups[1] = &RedundancyGroupState{GroupID: 1, State: StatePrimary, LocalPriority: 200, Weight: 200, MonitorFails: []string{DataplaneArmMonitorIface, "ge-0/0/0"}}
+			m.publishLocalPrimarySnapLocked()
 			m.monitorWeights[monitorKey{rgID: 1, iface: "ge-0/0/0"}] = 55
 			if tc.present {
 				m.monitorWeights[monitorKey{rgID: 1, iface: DataplaneArmMonitorIface}] = tc.debt

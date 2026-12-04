@@ -59,7 +59,7 @@ func TestRequestPeerFailoverReaddSkipsStaleHoldRestore10244(t *testing.T) {
 		m.UpdateConfig(makeConfig(makeRG(0, true, map[int]int{0: 100})))
 		m.mu.Lock()
 		newRG = m.groups[0]
-		newRG.State = StateSecondary
+		m.setLocalRGStateLocked(newRG, StateSecondary)
 		m.mu.Unlock()
 		return fmt.Errorf("dataplane not settled")
 	})
@@ -120,8 +120,8 @@ func TestRequestPeerFailoverBatchReaddSkipsStaleHoldRestore10244(t *testing.T) {
 		))
 		m.mu.Lock()
 		new1, new2 = m.groups[1], m.groups[2]
-		new1.State = StateSecondary
-		new2.State = StateSecondary
+		m.setLocalRGStateLocked(new1, StateSecondary)
+		m.setLocalRGStateLocked(new2, StateSecondary)
 		m.mu.Unlock()
 		return fmt.Errorf("dataplane not settled")
 	})
@@ -220,7 +220,7 @@ func TestRequestPeerFailoverReaddPreservesNewReservation10244(t *testing.T) {
 		m.UpdateConfig(makeConfig(makeRG(0, true, map[int]int{0: 100})))
 		m.mu.Lock()
 		if rg := m.groups[0]; rg != nil {
-			rg.State = StateSecondary
+			m.setLocalRGStateLocked(rg, StateSecondary)
 			rg.Ready = true
 			rg.ReadySince = time.Now().Add(-m.takeoverHoldTime - time.Second)
 			rg.ReadinessReasons = nil

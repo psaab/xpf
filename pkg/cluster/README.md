@@ -196,8 +196,15 @@ running heartbeat onto the defaults just as a changed value does.
   for every group they return. In production that is routing discovery
   plus FRR queries, up to 2 s per group. HA hot paths that need only IDs,
   ownership, state or monitor failures use `GroupIDs` / `DataGroupIDs`,
-  `LocalGroupPrimary` / `IsLocalPrimary`, `LocalGroupState` and
-  `MonitorFailuresByGroup`, none of which invoke the callback (#19169).
+  `LocalGroupPrimary` / `IsLocalPrimary` / `IsLocalPrimaryAny`,
+  `LocalGroupState` and `MonitorFailuresByGroup`, none of which invoke the
+  callback (#19169). `LocalGroupPrimary`, `IsLocalPrimary`, and
+  `IsLocalPrimaryAny` are served wait-free and allocation-free from an
+  atomically published `localPrimarySnap` (`atomic.Pointer`) updated under
+  `m.mu.Lock()` on every `m.groups` or local `rg.State` mutation (#19209),
+  so callers holding `userspace.Manager.mu` cannot deadlock against
+  `WithLocalMastershipSnapshot` (`cluster.Manager.mu.RLock` ->
+  `userspace.Manager.mu`) and a queued `cluster.Manager.mu.Lock` writer.
 - Peer-state accessors (`PeerAlive`, `PeerNodeID`,
   `PeerGroupStates`, `PeerGroupPrimary`, software/HA-protocol version,
   `PeerMonitorStatuses`) — `peer_state.go`.

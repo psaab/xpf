@@ -39,7 +39,7 @@ func restartedPeer18540(t *testing.T) *Manager {
 	}
 	p.mu.Lock()
 	for _, id := range restartRGs18540 {
-		p.groups[id].State = StateSecondary
+		p.setLocalRGStateLocked(p.groups[id], StateSecondary)
 	}
 	p.mu.Unlock()
 	if p.LocalProcessToken() == 0 {
@@ -104,7 +104,7 @@ func TestSameIncarnationOrUnversionedPeerKeepsFailoverHolds18540(t *testing.T) {
 		old, holder := restartFixture18540(t)
 		old.mu.Lock()
 		for _, id := range restartRGs18540 {
-			old.groups[id].State = StateSecondary
+			old.setLocalRGStateLocked(old.groups[id], StateSecondary)
 		}
 		old.mu.Unlock()
 		for _, id := range restartRGs18540 {

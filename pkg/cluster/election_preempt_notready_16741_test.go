@@ -63,7 +63,7 @@ func preemptRejoinFixture16741(t *testing.T, preempt bool) (rejoiner, incumbent 
 	rejoiner.mu.Lock()
 	rejoiner.groups[1].Ready = true
 	rejoiner.groups[1].ReadySince = time.Now().Add(-time.Hour)
-	rejoiner.groups[1].State = StateSecondary
+	rejoiner.setLocalRGStateLocked(rejoiner.groups[1], StateSecondary)
 	rejoiner.mu.Unlock()
 	// ...then the sync hold closes its gate: not ready for takeover.
 	rejoiner.SetRGReady(1, false, []string{"session sync startup hold: bulk sync not yet complete"})
@@ -72,12 +72,12 @@ func preemptRejoinFixture16741(t *testing.T, preempt bool) (rejoiner, incumbent 
 	// directly — UpdateConfig's isolated election may have resolved
 	// the initial both-secondary differently per preempt setting.
 	incumbent.mu.Lock()
-	incumbent.groups[1].State = StatePrimary
+	incumbent.setLocalRGStateLocked(incumbent.groups[1], StatePrimary)
 	incumbent.groups[1].Ready = true
 	incumbent.groups[1].ReadySince = time.Now().Add(-time.Hour)
 	incumbent.mu.Unlock()
 	rejoiner.mu.Lock()
-	rejoiner.groups[1].State = StateSecondary
+	rejoiner.setLocalRGStateLocked(rejoiner.groups[1], StateSecondary)
 	rejoiner.mu.Unlock()
 	if rejoiner.IsLocalPrimary(1) {
 		t.Fatal("fixture: rejoiner must start secondary")
@@ -241,7 +241,7 @@ func TestGateClosedPeerDoesNotPromoteHeldLocal16741(t *testing.T) {
 	m.UpdateConfig(cfg)
 	m.mu.Lock()
 	rg := m.groups[0]
-	rg.State = StateSecondary
+	m.setLocalRGStateLocked(rg, StateSecondary)
 	rg.Ready = false
 	rg.ReadySince = time.Time{}
 	rg.ReadinessReasons = []string{"session sync startup hold: bulk sync not yet complete"}
@@ -292,7 +292,7 @@ func TestCommittedOwnerNotDemotedByGateClosedPeer16741(t *testing.T) {
 		m.mu.Lock()
 		m.groups[1].transferCommitRolePinned = true
 		m.groups[1].transferCommitRole = StatePrimary
-		m.groups[1].State = StatePrimary
+		m.setLocalRGStateLocked(m.groups[1], StatePrimary)
 		m.groups[1].Ready = true
 		m.groups[1].ReadySince = time.Now().Add(-time.Hour)
 		m.mu.Unlock()

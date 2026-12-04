@@ -117,7 +117,7 @@ func TestForceSecondarySkipsBarrierForDisabledRG10261(t *testing.T) {
 	m := forceSecondaryBarrierFixture10261(t)
 
 	m.mu.Lock()
-	m.groups[1].State = StateDisabled
+	m.setLocalRGStateLocked(m.groups[1], StateDisabled)
 	m.mu.Unlock()
 
 	var mu sync.Mutex

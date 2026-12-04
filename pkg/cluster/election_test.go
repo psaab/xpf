@@ -337,7 +337,7 @@ func TestElection_PeerSecondaryHold_BecomesPrimary(t *testing.T) {
 	recvEvent19161(t, m.Events(), "the next event")
 
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 
 	pkt := &HeartbeatPacket{
@@ -403,7 +403,7 @@ func TestElection_DisabledState_Preserved(t *testing.T) {
 
 	// Force disabled.
 	m.mu.Lock()
-	m.groups[0].State = StateDisabled
+	m.setLocalRGStateLocked(m.groups[0], StateDisabled)
 	m.mu.Unlock()
 
 	// Peer heartbeat arrives.
@@ -560,7 +560,7 @@ func TestElection_TiePriority_LowerNodeWins(t *testing.T) {
 	// Both nodes have same effective priority, preempt enabled.
 	// Both are secondary initially for election purposes.
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.mu.Unlock()
 
 	pkt := &HeartbeatPacket{
@@ -592,7 +592,7 @@ func TestElection_BlocksPromotionWhenNotReady(t *testing.T) {
 
 	// Force back to secondary for a clean test.
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	m.groups[0].Ready = false
 	m.groups[0].ReadySince = time.Time{}
 	m.mu.Unlock()
@@ -624,7 +624,7 @@ func TestElection_AllowsPromotionAfterHoldTimer(t *testing.T) {
 
 	// Force back to secondary.
 	m.mu.Lock()
-	m.groups[0].State = StateSecondary
+	m.setLocalRGStateLocked(m.groups[0], StateSecondary)
 	// Mark ready with a ReadySince in the past (>holdTime ago).
 	m.groups[0].Ready = true
 	m.groups[0].ReadySince = time.Now().Add(-100 * time.Millisecond)
@@ -657,7 +657,7 @@ func TestElection_DoesNotDemoteExistingPrimary(t *testing.T) {
 
 	// Force to primary (simulating an already-established primary).
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.groups[0].Ready = false
 	m.groups[0].ReadySince = time.Time{}
 	m.mu.Unlock()
@@ -895,7 +895,7 @@ func TestElection_NonPreemptDualActive_LowerPriorityYields(t *testing.T) {
 
 	// Force local to primary.
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	// Peer is also primary with higher priority.
@@ -924,7 +924,7 @@ func TestElection_NonPreemptDualActive_TieBreakNodeID(t *testing.T) {
 
 	// Force local to primary.
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	// Peer (node 0) also primary with same priority.
@@ -953,7 +953,7 @@ func TestElection_NonPreemptDualActive_WinnerStays(t *testing.T) {
 
 	// Force local to primary.
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	// Peer also primary with lower priority.
@@ -982,7 +982,7 @@ func TestElection_NonPreemptDualActive_PreemptSelfResolves(t *testing.T) {
 
 	// Force local to primary.
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 
 	// Peer (node 0) also primary with higher priority.
@@ -1025,7 +1025,7 @@ func setupDualActiveWinner(t *testing.T) *Manager {
 	recvEvent19161(t, m.Events(), "drain the UpdateConfig event")
 
 	m.mu.Lock()
-	m.groups[0].State = StatePrimary
+	m.setLocalRGStateLocked(m.groups[0], StatePrimary)
 	m.mu.Unlock()
 	return m
 }
