@@ -309,3 +309,75 @@ func TestDNSQuarantineSnapshotFixtureFresh17722(t *testing.T) {
 			dnsQuarantineFixture17722)
 	}
 }
+
+// #18842: an address-set mixing an unavailable dns-name with a tainted mixed
+// address or undefined member must fail closed at the whole-snapshot level
+// (address sentinel + PolicyContentRejectionReasons), never downgrade to
+// #17722 per-rule DNS quarantine or silent match-none permit.
+func TestMixedTaintedDNSAndStaticSiblingSetFailClosedWholeSnapshot18842(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action config.PolicyAction
+		target string
+	}{
+		{"deny tainted mixed cold DNS", config.PolicyDeny, "mixed-cold"},
+		{"permit tainted mixed cold DNS", config.PolicyPermit, "mixed-cold"},
+		{"deny tainted mixed failed DNS", config.PolicyDeny, "mixed-failed"},
+		{"permit tainted mixed failed DNS", config.PolicyPermit, "mixed-failed"},
+		{"deny set with cold DNS + undefined sibling", config.PolicyDeny, "set-dangler"},
+		{"permit set with cold DNS + tainted sibling", config.PolicyPermit, "set-tainted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := dnsCfg16595(&config.Address{
+				Name:          "bad",
+				DNSName:       "cold-18842.example.invalid",
+				DNSUnresolved: true,
+			})
+			ab := cfg.Security.AddressBook
+			ab.Addresses["mixed-cold"] = &config.Address{
+				Name:               "mixed-cold",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-cold-18842.example.invalid",
+				DNSUnresolved:      true,
+				UnimplementedForms: []string{"dns-name"},
+			}
+			ab.Addresses["mixed-failed"] = &config.Address{
+				Name:               "mixed-failed",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-failed-18842.example.invalid",
+				DNSLookupFailed:    true,
+				UnimplementedForms: []string{"dns-name"},
+			}
+			ab.AddressSets = map[string]*config.AddressSet{
+				"set-dangler": {Name: "set-dangler", Addresses: []string{"bad", "missing-sibling"}},
+				"set-tainted": {Name: "set-tainted", Addresses: []string{"bad", "mixed-cold"}},
+			}
+			cfg.Security.Policies = []*config.ZonePairPolicies{
+				{FromZone: "trust", ToZone: "untrust", Policies: []*config.Policy{
+					{
+						Name: "p1",
+						Match: config.PolicyMatch{
+							SourceAddresses:      []string{"any"},
+							DestinationAddresses: []string{tc.target},
+							Applications:         []string{"any"},
+						},
+						Action: tc.action,
+					},
+				}},
+			}
+
+			rules, err := buildPolicySnapshotsWithSchedulerStateAndFeeds(cfg, nil, nil)
+			if err != nil || len(rules) != 1 {
+				t.Fatalf("build rules=%d err=%v", len(rules), err)
+			}
+			if !addressListHasSentinel(rules[0].DestinationLiterals) && !addressListHasSentinel(rules[0].DestinationAddresses) {
+				t.Errorf("expected whole-snapshot address sentinel, got literals=%v addrs=%v appTerms=%+v",
+					rules[0].DestinationLiterals, rules[0].DestinationAddresses, rules[0].ApplicationTerms)
+			}
+			reasons := PolicyContentRejectionReasons(cfg, nil)
+			if len(reasons) == 0 || !strings.Contains(reasons[0], tc.target) {
+				t.Errorf("expected PolicyContentRejectionReasons naming %q, got %v", tc.target, reasons)
+			}
+		})
+	}
+}

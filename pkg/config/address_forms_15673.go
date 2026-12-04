@@ -254,15 +254,28 @@ func dnsIPsToPrefixes(ips []string, family string) []string {
 	return out
 }
 
+// isUntaintedDNSOnly reports whether a is a pure, untainted dns-name entry
+// (no static prefix, no expanded range/wildcard prefixes, and no taint such
+// as mixed/unimplemented forms, duplicate prefixes, trailing tokens, or
+// oversized range). Shared by strict validation, DNSEntryLookupFailed /
+// DNSEntryResolutionUnavailable, and userspace DNS quarantine so a tainted
+// mixed address (e.g. prefix + dns-name, #9524) is never misclassified as a
+// transient DNS-unavailable entry (#18842).
+func (a *Address) isUntaintedDNSOnly() bool {
+	return a != nil && a.DNSName != "" &&
+		a.Value == "" && len(a.ExpandedPrefixes) == 0 &&
+		a.RangeSpec == "" && a.WildcardSpec == "" &&
+		len(a.UnimplementedForms) == 0 &&
+		len(a.DuplicatePrefixes) == 0 &&
+		len(a.TrailingTokens) == 0 && a.OversizedRange == ""
+}
+
 // hasSuccessfulFamilyEmptyDNS reports an untainted, family-scoped DNS entry
 // whose successful resolution currently has no usable prefixes.
 func (a *Address) hasSuccessfulFamilyEmptyDNS() bool {
-	return a != nil && a.DNSName != "" &&
+	return a.isUntaintedDNSOnly() &&
 		(a.DNSFamily == "ipv4-only" || a.DNSFamily == "ipv6-only") &&
-		!a.DNSLookupFailed && !a.DNSUnresolved && a.Value == "" &&
-		len(a.DNSAddresses) == 0 && len(a.ExpandedPrefixes) == 0 &&
-		len(a.UnimplementedForms) == 0 && len(a.DuplicatePrefixes) == 0 &&
-		len(a.TrailingTokens) == 0 && a.OversizedRange == ""
+		!a.DNSLookupFailed && !a.DNSUnresolved && len(a.DNSAddresses) == 0
 }
 
 // resolveDNSAddressEntry populates one entry FROM THE CACHE ONLY
@@ -427,6 +440,19 @@ func (ab *AddressBook) DNSEntryResolutionUnavailable(name string) bool {
 	return ab.dnsEntryResolutionState(name, true)
 }
 
+// DNSResolutionUnavailableOnly reports whether name's address-book closure
+// fails to resolve SOLELY because at least one untainted dns-name member has
+// unavailable resolution (lookup failed or cold-cache unresolved), with no
+// tainted, colliding, undefined, empty-set, unknown-member, or successful-empty
+// DNS failure anywhere in the closure (#18842).
+func (ab *AddressBook) DNSResolutionUnavailableOnly(name string) bool {
+	if ab == nil {
+		return false
+	}
+	err, dnsUnavailableOnly := policyMatchAddressBookResolution(ab, name)
+	return err != nil && dnsUnavailableOnly
+}
+
 func (ab *AddressBook) dnsEntryResolutionState(name string, includeUnresolved bool) bool {
 	if ab == nil {
 		return false
@@ -438,8 +464,11 @@ func (ab *AddressBook) dnsEntryResolutionState(name string, includeUnresolved bo
 			return false
 		}
 		seen[ref] = true
+		if _, collided := ab.CollidingNames[ref]; collided {
+			return false
+		}
 		if a, ok := ab.Addresses[ref]; ok && a != nil {
-			return a.DNSName != "" && (a.DNSLookupFailed || (includeUnresolved && a.DNSUnresolved))
+			return a.isUntaintedDNSOnly() && (a.DNSLookupFailed || (includeUnresolved && a.DNSUnresolved))
 		}
 		if set, ok := ab.AddressSets[ref]; ok && set != nil {
 			for _, m := range set.Addresses {

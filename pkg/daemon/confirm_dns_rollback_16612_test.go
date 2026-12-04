@@ -267,6 +267,31 @@ func TestRollbackTargetRefusedOnlyForDNSUnit16612(t *testing.T) {
 	if !targetHasUnavailableDNSResolution(named) {
 		t.Fatal("an unavailable DNS entry in a named book must be detected")
 	}
+	// #18842: a tainted mixed address (prefix + dns-name) must NOT trigger
+	// DNS-only refresh/deferral classification during rollback preflight.
+	tainted := &config.Config{}
+	tainted.Security.AddressBook = &config.AddressBook{
+		Addresses: map[string]*config.Address{
+			"mixed-cold": {
+				Name:               "mixed-cold",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-cold.example.invalid",
+				DNSUnresolved:      true,
+				UnimplementedForms: []string{"dns-name"},
+			},
+			"mixed-failed": {
+				Name:               "mixed-failed",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-failed.example.invalid",
+				DNSLookupFailed:    true,
+				UnimplementedForms: []string{"dns-name"},
+			},
+		},
+		AddressSets: map[string]*config.AddressSet{},
+	}
+	if targetHasUnavailableDNSResolution(tainted) {
+		t.Fatal("tainted mixed prefix+dns-name entries must not report unavailable DNS resolution")
+	}
 }
 
 // TestRefreshDNSForPreflightDoesNotMutate16612: the preflight clone is

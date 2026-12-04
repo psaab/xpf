@@ -123,9 +123,10 @@ func targetHasUnavailableDNSResolution(cfg *config.Config) bool {
 		if b == nil {
 			return
 		}
-		for _, a := range b.Addresses {
-			if a != nil && a.DNSName != "" && (a.DNSLookupFailed || a.DNSUnresolved) {
+		for name := range b.Addresses {
+			if b.DNSEntryResolutionUnavailable(name) {
 				found = true
+				return
 			}
 		}
 	}

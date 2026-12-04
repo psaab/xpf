@@ -373,7 +373,7 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 					"address-book %q: range-address %s, so this entry resolves to no usable address", name, entry.OversizedRange))
 				continue
 			}
-			if entry.DNSName != "" && len(entry.UsableValues()) == 0 {
+			if entry.isUntaintedDNSOnly() && len(entry.UsableValues()) == 0 {
 				switch {
 				case entry.DNSLookupFailed:
 					warnings = append(warnings, fmt.Sprintf(

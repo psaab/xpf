@@ -329,3 +329,203 @@ func TestJunosHostSiblingStaticSurvivesRuntimeEmptyDNS17721(t *testing.T) {
 		t.Fatalf("failed-lookup control lost sibling static deny: %+v", proj.Programs[0].RulesV4)
 	}
 }
+
+// #18842: a tainted mixed address (prefix + dns-name, #9524) and an address-set
+// combining an unavailable dns-name with a statically invalid sibling must NOT
+// masquerade as transient DNS-unavailable entries.
+func TestTaintedMixedDNSAndStaticSiblingSetNotDNSUnavailable18842(t *testing.T) {
+	ab := &AddressBook{
+		Addresses: map[string]*Address{
+			"cold": {
+				Name:          "cold",
+				DNSName:       "cold-18842.example.invalid",
+				DNSUnresolved: true,
+			},
+			"failed": {
+				Name:            "failed",
+				DNSName:         "failed-18842.example.invalid",
+				DNSLookupFailed: true,
+			},
+			"mixed-cold": {
+				Name:               "mixed-cold",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-cold-18842.example.invalid",
+				DNSUnresolved:      true,
+				UnimplementedForms: []string{"dns-name"},
+			},
+			"mixed-failed": {
+				Name:               "mixed-failed",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-failed-18842.example.invalid",
+				DNSLookupFailed:    true,
+				UnimplementedForms: []string{"dns-name"},
+			},
+			"collided-cold": {
+				Name:          "collided-cold",
+				DNSName:       "collided-18842.example.invalid",
+				DNSUnresolved: true,
+			},
+		},
+		AddressSets: map[string]*AddressSet{
+			"pure-dns-set":     {Name: "pure-dns-set", Addresses: []string{"cold", "failed"}},
+			"set-with-dangler": {Name: "set-with-dangler", Addresses: []string{"cold", "no-such-addr"}},
+			"set-with-tainted": {Name: "set-with-tainted", Addresses: []string{"cold", "mixed-cold"}},
+		},
+		CollidingNames: map[string]struct{}{
+			"collided-cold": {},
+		},
+	}
+
+	for _, name := range []string{"mixed-cold", "mixed-failed", "collided-cold"} {
+		if ab.DNSEntryLookupFailed(name) {
+			t.Errorf("%s: tainted/colliding entry must not report DNSEntryLookupFailed", name)
+		}
+		if ab.DNSEntryResolutionUnavailable(name) {
+			t.Errorf("%s: tainted/colliding entry must not report DNSEntryResolutionUnavailable", name)
+		}
+		if ab.DNSResolutionUnavailableOnly(name) {
+			t.Errorf("%s: tainted/colliding entry must not report DNSResolutionUnavailableOnly", name)
+		}
+	}
+	for _, setName := range []string{"set-with-dangler", "set-with-tainted"} {
+		if ab.DNSResolutionUnavailableOnly(setName) {
+			t.Errorf("%s: address-set with a static failure must not report DNSResolutionUnavailableOnly", setName)
+		}
+	}
+	// Controls: pure untainted DNS entries and a pure DNS set stay unavailable-only.
+	for _, name := range []string{"cold", "failed", "pure-dns-set"} {
+		if !ab.DNSResolutionUnavailableOnly(name) {
+			t.Errorf("control %s: pure unavailable DNS must still report DNSResolutionUnavailableOnly", name)
+		}
+	}
+
+	// Strict commit AND validatePolicyMatchAddressSetMembersStrict directly
+	// must reject a policy referencing an address-set that mixes a cold-cache
+	// dns-name with an undefined member (must not bypass via
+	// DNSEntryResolutionUnavailable).
+	tree := buildTree(t, []string{
+		"set security zones security-zone trust",
+		"set security zones security-zone untrust",
+		"set security address-book global address cold dns-name cold-set-18842.example.invalid",
+		"set security address-book global address-set mixed-bad address cold",
+		"set security address-book global address-set mixed-bad address missing-member",
+		"set security policies from-zone trust to-zone untrust policy p1 match source-address mixed-bad",
+		"set security policies from-zone trust to-zone untrust policy p1 match destination-address any",
+		"set security policies from-zone trust to-zone untrust policy p1 match application any",
+		"set security policies from-zone trust to-zone untrust policy p1 then deny",
+	})
+	if _, err := CompileConfig(tree); err == nil || !strings.Contains(err.Error(), "missing-member") {
+		t.Fatalf("strict commit must reject address-set mixing cold DNS with undefined member naming missing-member; got %v", err)
+	}
+	lenientCfg, lerr := CompileConfigLenient(tree)
+	if lerr != nil {
+		t.Fatalf("lenient compile: %v", lerr)
+	}
+	if err := validatePolicyMatchAddressSetMembersStrict(lenientCfg, false); err == nil || !strings.Contains(err.Error(), "missing-member") {
+		t.Fatalf("validatePolicyMatchAddressSetMembersStrict must reject set mixing cold DNS with undefined member; got %v", err)
+	}
+
+	// Empty member reference after a cold DNS member must still report the
+	// static empty-member culprit rather than the cold DNS sibling.
+	ab.AddressSets["set-with-empty"] = &AddressSet{Name: "set-with-empty", Addresses: []string{"cold", ""}}
+	if cause, dnsOnly := policyMatchAddressBookResolution(ab, "set-with-empty"); dnsOnly || cause == nil || !strings.Contains(cause.Error(), "empty member reference") {
+		t.Fatalf("set-with-empty: got cause=%v dnsOnly=%v, want static empty member reference error", cause, dnsOnly)
+	}
+}
+
+// #18842: junos-host deny projection must treat a tainted mixed address
+// (prefix + dns-name, #9524) as unrepresentable even when DNS is cold or
+// failed — both when sole and when paired with a valid static sibling.
+func TestJunosHostRejectsTaintedMixedDNSAddress18842(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		addr      *Address
+		withSib   bool
+		wantRepr  bool
+		wantFound bool
+	}{
+		{
+			name: "sole tainted mixed cold DNS",
+			addr: &Address{
+				Name:               "mixed",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-cold-18842.example.invalid",
+				DNSUnresolved:      true,
+				UnimplementedForms: []string{"dns-name"},
+			},
+			withSib:   false,
+			wantRepr:  false,
+			wantFound: false,
+		},
+		{
+			name: "tainted mixed cold DNS with static sibling",
+			addr: &Address{
+				Name:               "mixed",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-cold-18842.example.invalid",
+				DNSUnresolved:      true,
+				UnimplementedForms: []string{"dns-name"},
+			},
+			withSib:   true,
+			wantRepr:  false,
+			wantFound: false,
+		},
+		{
+			name: "tainted mixed failed DNS with static sibling",
+			addr: &Address{
+				Name:               "mixed",
+				Value:              "10.10.0.0/24",
+				DNSName:            "mixed-failed-18842.example.invalid",
+				DNSLookupFailed:    true,
+				UnimplementedForms: []string{"dns-name"},
+			},
+			withSib:   true,
+			wantRepr:  false,
+			wantFound: false,
+		},
+		{
+			name: "control: pure untainted cold DNS with static sibling stays representable",
+			addr: &Address{
+				Name:          "mixed",
+				DNSName:       "pure-cold-18842.example.invalid",
+				DNSUnresolved: true,
+			},
+			withSib:   true,
+			wantRepr:  true,
+			wantFound: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := jhTestConfig()
+			cfg.Security.AddressBook.Addresses["mixed"] = tc.addr
+			if !tc.wantRepr {
+				if _, _, _, _, ok := junosHostResolveAddrSet(cfg, []string{"mixed"}, nil); ok {
+					t.Fatal("junosHostResolveAddrSet must return ok=false for tainted mixed DNS entry")
+				}
+			}
+			policies := []*Policy{jhDeny("block-mixed", []string{"mixed"}, []string{"any"})}
+			if tc.withSib {
+				policies = append(policies, jhDeny("block-static", []string{"bad-net"}, []string{"any"}))
+			}
+			cfg.Security.Policies = []*ZonePairPolicies{
+				{FromZone: "untrust", ToZone: "junos-host", Policies: policies},
+			}
+			proj := BuildJunosHostDenyProjection(cfg)
+			if len(proj.Programs) != 1 {
+				t.Fatalf("expected 1 program, got %d", len(proj.Programs))
+			}
+			prog := proj.Programs[0]
+			if prog.Representable != tc.wantRepr {
+				t.Fatalf("Representable = %v, want %v (prog=%+v)", prog.Representable, tc.wantRepr, prog)
+			}
+			if proj.RenderedPolicyKeys[JunosHostZonePairPolicyKey("untrust", "block-mixed")] {
+				t.Fatal("block-mixed must not be marked rendered")
+			}
+			if tc.withSib {
+				if got := proj.RenderedPolicyKeys[JunosHostZonePairPolicyKey("untrust", "block-static")]; got != tc.wantFound {
+					t.Fatalf("block-static rendered = %v, want %v", got, tc.wantFound)
+				}
+			}
+		})
+	}
+}

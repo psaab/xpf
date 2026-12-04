@@ -334,8 +334,21 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 	var resolve func(ref string) bool
 	resolve = func(ref string) bool {
 		if ref == "" {
+			if staticErr == nil {
+				staticErr = fmt.Errorf("empty member reference")
+			}
 			if firstErr == nil {
-				firstErr = fmt.Errorf("empty member reference")
+				firstErr = staticErr
+			}
+			hasStaticFailure = true
+			return false
+		}
+		if _, collided := ab.CollidingNames[ref]; collided {
+			if staticErr == nil {
+				staticErr = fmt.Errorf("address %q collides in address-book namespace", show(ref))
+			}
+			if firstErr == nil {
+				firstErr = staticErr
 			}
 			hasStaticFailure = true
 			return false
@@ -348,12 +361,8 @@ func policyMatchAddressBookResolution(ab *AddressBook, name string) (error, bool
 			// expand to many); an empty expansion still fails closed.
 			values := addr.UsableValues()
 			if len(values) == 0 {
-				dnsUnavailable := addr.DNSName != "" &&
-					(addr.DNSLookupFailed || addr.DNSUnresolved) &&
-					addr.Value == "" && len(addr.ExpandedPrefixes) == 0 &&
-					len(addr.UnimplementedForms) == 0 &&
-					len(addr.DuplicatePrefixes) == 0 &&
-					len(addr.TrailingTokens) == 0 && addr.OversizedRange == ""
+				dnsUnavailable := addr.isUntaintedDNSOnly() &&
+					(addr.DNSLookupFailed || addr.DNSUnresolved)
 				if dnsUnavailable {
 					if firstErr == nil {
 						firstErr = fmt.Errorf("address %q has no configured prefix "+
@@ -529,13 +538,13 @@ func validatePolicyMatchAddressSetMembersStrict(cfg *Config, lenient bool) error
 		if !isDefinedName(tok) {
 			return nil
 		}
-		if err := policyMatchAddressBookResolves(ab, tok); err != nil {
-			// #16595: runtime-empty because the resolver failed is not a
-			// static shape — warn-only (the compile warning names it).
-			// #17782: a cold-cache entry is unresolved, not a successful
-			// zero-answer result. The daemon warms it outside applySem before
-			// commit and repeats this gate against the resulting answers.
-			if ab.DNSEntryResolutionUnavailable(tok) {
+		if err, dnsUnavailableOnly := policyMatchAddressBookResolution(ab, tok); err != nil {
+			// #16595/#17782/#18842: tolerate runtime-empty ONLY when the
+			// closure failed solely because an untainted dns-name is failed or
+			// cold-cache unresolved. A tainted mixed form or an address-set
+			// carrying any static failure (undefined/tainted/colliding sibling)
+			// must still be rejected here rather than masked by a DNS sibling.
+			if dnsUnavailableOnly {
 				return nil
 			}
 			return policyMatchAddressSetError(scope, policyName, field, displayPolicyAddressBookName(tok), err, lenient)

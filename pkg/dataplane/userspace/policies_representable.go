@@ -36,7 +36,7 @@ func tokenResolvesViaDNSResolutionUnavailable(cfg *config.Config, tok string) bo
 	if cfg == nil || cfg.Security.AddressBook == nil {
 		return false
 	}
-	if !cfg.Security.AddressBook.DNSEntryResolutionUnavailable(tok) {
+	if !cfg.Security.AddressBook.DNSResolutionUnavailableOnly(tok) {
 		return false
 	}
 	// The entry must currently contribute nothing; a stale answer retained

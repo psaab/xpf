@@ -177,7 +177,7 @@ func junosHostNameUnrepresentable(ab *AddressBook, feedBound map[string]bool, na
 		// keep rendering. Successful unscoped empty answers remain
 		// unrepresentable; their strict/diagnostic semantics are unchanged.
 		if a, ok := ab.Addresses[name]; ok && a != nil && len(a.UsableValues()) == 0 {
-			runtimeEmptyDNS := a.DNSName != "" && (a.DNSLookupFailed || a.DNSUnresolved)
+			runtimeEmptyDNS := a.isUntaintedDNSOnly() && (a.DNSLookupFailed || a.DNSUnresolved)
 			if !runtimeEmptyDNS && !a.hasSuccessfulFamilyEmptyDNS() {
 				return true
 			}
