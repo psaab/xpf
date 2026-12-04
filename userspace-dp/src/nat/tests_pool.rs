@@ -13704,6 +13704,7 @@ fn snat_9388_reserve_and_release_agree_on_post_dnat_port() {
 /// It is deliberately a copy and not a call: its whole job is to answer "what
 /// did the old code produce / how long did the old code take", and a version
 /// that shared the new implementation could answer neither.
+#[inline(never)]
 fn nested_scan_index_map_oracle_9163(
     prev_v4: &[Ipv4Addr],
     prev_v6: &[Ipv6Addr],
@@ -13766,7 +13767,8 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
     // Release uses 2 * MAX_POOL_PREFIX_HOSTS (131,072, 1/8 of the 16x
     // aggregate commit gate) so the O(N^2) oracle clears the 250 ms bound by
     // ~4x+ even on fast-layout binaries (#19044). Debug keeps 65,536 where the
-    // unoptimized oracle already takes >100 s (>50x the 2 s debug bound).
+    // unoptimized oracle already takes >7 s–100 s+ (>3.5x–50x the 2 s debug
+    // bound).
     const N: usize = if cfg!(debug_assertions) {
         65_536
     } else {
@@ -13777,6 +13779,7 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
     } else {
         Duration::from_millis(250)
     };
+    const FIXED_SAMPLES: usize = 5;
     const MIN_ORACLE_SPEEDUP: u32 = 10;
 
     let prev = dense_v4_pool_9163(N, 0x0a00_0000);
@@ -13784,9 +13787,27 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
     // The realistic edit: every previous address is retained and one is added.
     new.push(Ipv4Addr::from(0x0b00_0000));
 
-    let start = Instant::now();
-    let map = crate::nat::retained_pool_index_map(&prev, &[], &new, &[]);
-    let fixed = start.elapsed();
+    // Take the minimum over FIXED_SAMPLES calls so a single OS preemption
+    // pause or allocator burst under parallel `cargo test --release` cannot
+    // falsely trip the 10x speedup assertion, while an O(N^2) revert still
+    // slows every sample (~1.7 s each) and fails both `fixed < BOUND` and 10x.
+    let mut fixed = Duration::MAX;
+    let mut map = None;
+    for _ in 0..FIXED_SAMPLES {
+        let start = Instant::now();
+        let m = std::hint::black_box(crate::nat::retained_pool_index_map(
+            std::hint::black_box(prev.as_slice()),
+            &[],
+            std::hint::black_box(new.as_slice()),
+            &[],
+        ));
+        let elapsed = start.elapsed();
+        if elapsed < fixed {
+            fixed = elapsed;
+        }
+        map = Some(m);
+    }
+    let map = map.expect("FIXED_SAMPLES >= 1");
 
     assert_eq!(
         map.len(),
@@ -13797,7 +13818,12 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
     assert_eq!(map.get(&(N - 1)), Some(&(N - 1)));
 
     let start = Instant::now();
-    let oracle = std::hint::black_box(nested_scan_index_map_oracle_9163(&prev, &[], &new, &[]));
+    let oracle = std::hint::black_box(nested_scan_index_map_oracle_9163(
+        std::hint::black_box(prev.as_slice()),
+        &[],
+        std::hint::black_box(new.as_slice()),
+        &[],
+    ));
     let nested = start.elapsed();
     assert_eq!(
         map, oracle,
@@ -13805,7 +13831,7 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
     );
 
     eprintln!(
-        "nat #9163 (N={N}, bound={BOUND:?}): fixed={fixed:?} ({:.2} ms), oracle={nested:?} ({:.2} ms), ratio={:.1}x",
+        "nat #9163 (N={N}, bound={BOUND:?}, fixed_samples={FIXED_SAMPLES}): fixed_min={fixed:?} ({:.2} ms), oracle={nested:?} ({:.2} ms), ratio={:.1}x",
         fixed.as_secs_f64() * 1_000.0,
         nested.as_secs_f64() * 1_000.0,
         nested.as_secs_f64() / fixed.as_secs_f64().max(1e-9),
@@ -13820,17 +13846,17 @@ fn retained_index_map_is_bounded_at_max_prefix_hosts_9163() {
     );
     assert!(
         fixed < BOUND,
-        "retained-pool index remap over {N} addresses took {fixed:?}, over the {BOUND:?} \
-         bound (the nested-scan oracle took {nested:?} on this machine). This runs on the \
-         snapshot-apply critical section under the same mutex that serializes the control \
-         socket, and holding it past ~7 s expires the helper's 10 s per-RG forwarding \
-         lease (#9163).",
+        "retained-pool index remap over {N} addresses took min {fixed:?} across \
+         {FIXED_SAMPLES} samples, over the {BOUND:?} bound (the nested-scan oracle took \
+         {nested:?} on this machine). This runs on the snapshot-apply critical section \
+         under the same mutex that serializes the control socket, and holding it past \
+         ~7 s expires the helper's 10 s per-RG forwarding lease (#9163).",
     );
     assert!(
         nested >= fixed.saturating_mul(MIN_ORACLE_SPEEDUP),
         "COMPLEXITY SEPARATION FAILED: nested-scan oracle ({nested:?}) was less than \
-         {MIN_ORACLE_SPEEDUP}x slower than fixed path ({fixed:?}) over {N} addresses \
-         (#9163 / #19044).",
+         {MIN_ORACLE_SPEEDUP}x slower than fixed path min ({fixed:?} across \
+         {FIXED_SAMPLES} samples) over {N} addresses (#9163 / #19044).",
     );
 }
 
