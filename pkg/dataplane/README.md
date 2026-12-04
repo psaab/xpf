@@ -1941,7 +1941,9 @@ snap`, and there are two of them — one per acceptance path).
   screen profiles, default policy, flow timeouts, firewall filters, flow
   config, port mirroring.
   - **The NAT phases no longer build eBPF NAT map records (#6420).**
-    `compileNAT` / `compileStaticNAT` / `compileNAT64` (`compiler_nat.go`)
+    `compileNATWithStaging` / `compileStaticNAT` / `compileNAT64WithStaging` (`compiler_nat.go`,
+    sharing one `natPersistentStaging` committed once after both NAT and NAT64
+    succeed, #14679/#17307)
     used to construct `SNATValue`, `SNATValueV6`, `SNATEgressValue`,
     `NATPoolConfig`, static-NAT and `NAT64Config` records and
     hand them to `SetSNATRule` / `SetNATPoolConfig` / the

@@ -99,8 +99,8 @@ func compilePoolIDs(t *testing.T, cfg *config.Config) *CompileResult {
 	t.Helper()
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(idProbeDP{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
+	if err := compileNATPhases(idProbeDP{}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases: %v", err)
 	}
 	return result
 }
@@ -194,10 +194,12 @@ func TestNAT64AutoAssignAlsoSaturates_8597(t *testing.T) {
 		Name: "n64", Prefix: "64:ff9b::/96", SourcePool: "nat64pool",
 	}}
 
+	dp := idProbeDP{}
+	staging := newNATPersistentStaging(dp)
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(idProbeDP{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
+	if err := compileNATWithStaging(dp, cfg, result, staging); err != nil {
+		t.Fatalf("compileNATWithStaging: %v", err)
 	}
 	before := result.nextPoolID
 	if before != maxSourceNATPoolID {
@@ -205,9 +207,10 @@ func TestNAT64AutoAssignAlsoSaturates_8597(t *testing.T) {
 			"this cell needs the cursor AT the boundary or it measures nothing",
 			before, maxSourceNATPoolID)
 	}
-	if err := compileNAT64(idProbeDP{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT64: %v", err)
+	if err := compileNAT64WithStaging(dp, cfg, result, staging); err != nil {
+		t.Fatalf("compileNAT64WithStaging: %v", err)
 	}
+	staging.commit()
 
 	if _, ok := result.poolIDs["nat64pool"]; !ok {
 		t.Fatal("the auto-assign branch did not run — non-vacuity check")

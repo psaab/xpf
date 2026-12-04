@@ -22,7 +22,7 @@ func TestNAT64EmptyPrefixValidateBeforeMutate15278(t *testing.T) {
 	}
 	// Real pass also must not abort on empty prefix.
 	result := &CompileResult{poolIDs: make(map[string]uint8)}
-	if err := compileNAT64(idProbeDP{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT64 real pass must skip empty-prefix, got: %v", err)
+	if err := compileNATPhases(idProbeDP{}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases real pass must skip empty-prefix, got: %v", err)
 	}
 }

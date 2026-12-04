@@ -118,7 +118,7 @@ func TestCompileConfigNATPhaseFailureReturnsResult_15943(t *testing.T) {
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
 	assignScreenIDs(result, cfg)
-	if err := compileNAT(&recordingDP{}, cfg, result); err != nil {
+	if err := compileNATPhases(&recordingDP{}, cfg, result); err != nil {
 		t.Fatalf("missing SNAT pool must warn-and-skip (#16422), got: %v", err)
 	}
 }

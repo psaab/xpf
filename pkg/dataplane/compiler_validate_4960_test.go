@@ -310,7 +310,7 @@ func TestNoHostMutationWhenNATPhaseFails_4960(t *testing.T) {
 	cfg := failLaterNATPhaseConfig()
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(&recordingDP{}, cfg, result); err != nil {
+	if err := compileNATPhases(&recordingDP{}, cfg, result); err != nil {
 		t.Fatalf("both passes must warn-and-skip a dangling SNAT pool (#16422), got: %v", err)
 	}
 	if err := validateBeforeMutate(failLaterNATPhaseConfig()); err != nil {

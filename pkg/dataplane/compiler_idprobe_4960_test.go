@@ -356,8 +356,9 @@ func compileIDsOnce(t *testing.T, cfg *config.Config) map[string]any {
 	if err := compilePolicies(dp, cfg, result); err != nil {
 		t.Fatalf("compilePolicies: %v", err)
 	}
-	if err := compileNAT(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
+	natStaging := newNATPersistentStaging(dp)
+	if err := compileNATWithStaging(dp, cfg, result, natStaging); err != nil {
+		t.Fatalf("compileNATWithStaging: %v", err)
 	}
 	if err := compileStaticNAT(dp, cfg, result); err != nil {
 		t.Fatalf("compileStaticNAT: %v", err)
@@ -383,9 +384,10 @@ func compileIDsOnce(t *testing.T, cfg *config.Config) map[string]any {
 		}
 	}
 	finalizeNATCounterIDs(result)
-	if err := compileNAT64(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT64: %v", err)
+	if err := compileNAT64WithStaging(dp, cfg, result, natStaging); err != nil {
+		t.Fatalf("compileNAT64WithStaging: %v", err)
 	}
+	natStaging.commit()
 	return map[string]any{
 		"ZoneIDs":       result.ZoneIDs,
 		"ScreenIDs":     result.screenIDs,

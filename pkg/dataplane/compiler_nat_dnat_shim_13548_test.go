@@ -50,7 +50,7 @@ func compileDNAT13548(t *testing.T, cfg *config.Config) (*CompileResult, error) 
 	t.Helper()
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	err := compileNAT(idProbeDP{}, cfg, result)
+	err := compileNATPhases(idProbeDP{}, cfg, result)
 	return result, err
 }
 

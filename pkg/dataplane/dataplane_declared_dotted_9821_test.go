@@ -318,8 +318,8 @@ func TestSNATEgressIPDeclaredDotted9821(t *testing.T) {
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
 	result.ifCache["ge-0-0-5.0"] = &net.Interface{Index: 90, Name: "ge-0-0-5.0"}
-	if err := compileNAT(&shimFakeDP9821{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
+	if err := compileNATPhases(&shimFakeDP9821{}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases: %v", err)
 	}
 	if seen["ge-0-0-5"] {
 		t.Errorf("live query inputs = %v — first-cut truncation ge-0-0-5 must never be queried", seen)
@@ -350,8 +350,8 @@ func TestSNATEgressIPDeclaredDotted9821(t *testing.T) {
 	result2 := newValidationResult()
 	assignZoneIDs(result2, cfg2)
 	result2.ifCache["ge-0-0-5.0"] = &net.Interface{Index: 90, Name: "ge-0-0-5.0"}
-	if err := compileNAT(&shimFakeDP9821{}, cfg2, result2); err != nil {
-		t.Fatalf("compileNAT(empty): %v", err)
+	if err := compileNATPhases(&shimFakeDP9821{}, cfg2, result2); err != nil {
+		t.Fatalf("compileNATPhases(empty): %v", err)
 	}
 	msgs2 := rec.Messages()
 	found = false

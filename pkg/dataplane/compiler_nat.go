@@ -238,12 +238,12 @@ func finalizeNATCounterIDs(result *CompileResult) {
 //	260 pools -> 256 distinct IDs, 4 colliding IDs, NextPoolID=4
 //	pool ID 0 is shared by [pool256 pool000]
 //
-// and a wrapped NextPoolID then hands compileNAT64's auto-assign branch an id
+// and a wrapped NextPoolID then hands compileNAT64WithStaging's auto-assign branch an id
 // another pool already holds.
 //
 // It saturates rather than rejecting, and warns. Rejecting would fail a commit
 // that works today: nothing indexes a live structure by this id since #8606
-// (see the note on compileNAT), so 256 pools forward correctly right now and a
+// (see the note on compileNATWithStaging), so 256 pools forward correctly right now and a
 // new commit-time refusal would be a regression dressed as a fix. Saturating
 // keeps the aliasing bounded to the last id and makes it AUDIBLE, which is the
 // same exhaustion contract assignNATCounterID uses for the sibling identifier
@@ -265,48 +265,10 @@ func nextSourceNATPoolID(cur uint8, poolName string) uint8 {
 // range the numbering is declared in, not a policy limit.
 const maxSourceNATPoolID uint8 = 255
 
-// compileNAT resolves the source- and destination-NAT configuration into the
-// identifiers and runtime state that OUTLIVE the compile, and rejects the
-// configurations that cannot be enforced.
-//
-// What escapes this function, i.e. what it exists for after #6420:
-//
-//   - result.poolIDs / result.nextPoolID — compile-internal source-NAT pool
-//     numbering that compileNAT64's auto-assign branch continues from.
-//     Unexported on CompileResult and omitted from ApplyResult (#17310):
-//     operator surfaces (`show security nat source pool`, REST/gRPC pool
-//     views, Prometheus pool metrics) read helper live pool status keyed by
-//     pool NAME since #8606 and never consult pool IDs.
-//
-//   - result.NATCounterIDs — the per-rule translation hit counter IDs stamped
-//     onto the userspace config snapshot (buildSnapshotWithSchedulerStateAnd-
-//     NATCounters) and read back by every operator NAT surface.
-//
-//   - result.addrIDs / result.nextAddrID — compile-internal scratch holding
-//     the implicit "_snat_match_<cidr>" address-book entries
-//     resolveSNATMatchAddr synthesizes.
-//
-//   - the persistent-NAT table (dp.GetPersistentNAT), which
-//     `show security nat source persistent-nat-table` reads. This is the
-//     one dataplane call in this file that is NOT a shim no-op.
-//
-//   - the errors: an unknown zone, an unknown pool, and a DNAT match/pool
-//     address that is a prefix rather than a host still fail the compile, and
-//     the #4960 validate-before-mutate pre-pass surfaces them ahead of the
-//     first host mutation.
-//
-// What it no longer does is BUILD eBPF NAT map records. The legacy
-// snat_rules / snat_rules_v6 / dnat_table / dnat_table_v6 / nat_pool_configs /
-// nat_pool_ips_v4 / nat_pool_ips_v6 / snat_egress_ips writes were retired with
-// the eBPF dataplane (#1373/#1476). The only production compile path is
-// Manager.CompileUserspaceShim, whose userspaceShimCompileDataplane implements
-// every NAT setter and every stale-NAT deleter as `return nil` (loader.go), and
-// the AF_XDP helper receives NAT policy through the config snapshot instead.
-// The record construction was therefore pure work whose product was discarded.
-
 // natPersistentStaging accumulates persistent-NAT registrations across
-// compileNAT and compileNAT64 so the live table is swapped only after both
-// succeed (#14679). Discarded pre-pass compiles have pnat==nil.
+// compileNATWithStaging and compileNAT64WithStaging so the live table is
+// swapped only after both succeed (#14679, #17307). Discarded pre-pass
+// compiles have pnat==nil.
 type natPersistentStaging struct {
 	pnat        *PersistentNATTable
 	poolConfigs map[string]PersistentNATPoolInfo
@@ -335,9 +297,9 @@ func (s *natPersistentStaging) commit() {
 
 // registerPool stages one pool's persistent registration using exact
 // allocator semantics for the caller: expanded addresses for SNAT pools,
-// NAT64 host addresses for NAT64-only pools. Returns true when a config was
-// staged. Duplicate pool names keep the first staged config, mirroring
-// compileNAT's compiledPools de-duplication.
+// NAT64 host addresses for NAT64-only pools. Duplicate pool names keep the
+// first staged config, mirroring compileNATWithStaging's compiledPools
+// de-duplication.
 func (s *natPersistentStaging) registerPool(pool *config.NATPool, effPNAT *config.PersistentNATConfig, addrs []netip.Addr, dp DataPlane) {
 	if s == nil || s.pnat == nil || pool == nil || effPNAT == nil {
 		return
@@ -360,14 +322,51 @@ func (s *natPersistentStaging) registerPool(pool *config.NATPool, effPNAT *confi
 		"permit", string(effPNAT.Permit))
 }
 
-func compileNAT(dp DataPlane, cfg *config.Config, result *CompileResult) error {
-	return compileNATWithStaging(dp, cfg, result, nil)
-}
-
+// compileNATWithStaging resolves the source- and destination-NAT configuration
+// into the identifiers and runtime state that OUTLIVE the compile, and rejects
+// the configurations that cannot be enforced.
+//
+// Callers must pass a non-nil *natPersistentStaging shared with
+// compileNAT64WithStaging and call staging.commit() once after both phases
+// succeed (#14679, #17307).
+//
+// What escapes this function, i.e. what it exists for after #6420:
+//
+//   - result.poolIDs / result.nextPoolID — compile-internal source-NAT pool
+//     numbering that compileNAT64WithStaging's auto-assign branch continues
+//     from. Unexported on CompileResult and omitted from ApplyResult (#17310):
+//     operator surfaces (`show security nat source pool`, REST/gRPC pool
+//     views, Prometheus pool metrics) read helper live pool status keyed by
+//     pool NAME since #8606 and never consult pool IDs.
+//
+//   - result.NATCounterIDs — the per-rule translation hit counter IDs stamped
+//     onto the userspace config snapshot (buildSnapshotWithSchedulerStateAnd-
+//     NATCounters) and read back by every operator NAT surface.
+//
+//   - result.addrIDs / result.nextAddrID — compile-internal scratch holding
+//     the implicit "_snat_match_<cidr>" address-book entries
+//     resolveSNATMatchAddr synthesizes.
+//
+//   - the persistent-NAT table (dp.GetPersistentNAT, staged via staging),
+//     which `show security nat source persistent-nat-table` reads. This is the
+//     one dataplane call in this file that is NOT a shim no-op.
+//
+//   - the errors: an unknown zone, an unknown pool, and a DNAT match/pool
+//     address that is a prefix rather than a host still fail the compile, and
+//     the #4960 validate-before-mutate pre-pass surfaces them ahead of the
+//     first host mutation.
+//
+// What it no longer does is BUILD eBPF NAT map records. The legacy
+// snat_rules / snat_rules_v6 / dnat_table / dnat_table_v6 / nat_pool_configs /
+// nat_pool_ips_v4 / nat_pool_ips_v6 / snat_egress_ips writes were retired with
+// the eBPF dataplane (#1373/#1476). The only production compile path is
+// Manager.CompileUserspaceShim, whose userspaceShimCompileDataplane implements
+// every NAT setter and every stale-NAT deleter as `return nil` (loader.go), and
+// the AF_XDP helper receives NAT policy through the config snapshot instead.
+// The record construction was therefore pure work whose product was discarded.
 func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResult, staging *natPersistentStaging) error {
-	ownStaging := staging == nil
-	if ownStaging {
-		staging = newNATPersistentStaging(dp)
+	if staging == nil {
+		return fmt.Errorf("compileNATWithStaging: nil persistent NAT staging")
 	}
 	natCfg := &cfg.Security.NAT
 
@@ -789,12 +788,8 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 		}
 	}
 
-	// Record highest pool ID so compileNAT64 can auto-assign additional pools.
+	// Record highest pool ID so compileNAT64WithStaging can auto-assign additional pools.
 	result.nextPoolID = poolID
-
-	if ownStaging {
-		staging.commit()
-	}
 	return nil
 }
 
@@ -1104,8 +1099,13 @@ func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 	return nil
 }
 
-// compileNAT64 validates the NAT64 rule-sets and resolves each one's source
-// pool, auto-assigning a pool ID to a pool that no SNAT rule referenced.
+// compileNAT64WithStaging validates the NAT64 rule-sets and resolves each
+// one's source pool, auto-assigning a pool ID to a pool that no SNAT rule
+// referenced.
+//
+// Callers must pass the same non-nil *natPersistentStaging used for
+// compileNATWithStaging and call staging.commit() once after both phases
+// succeed (#14679, #17307).
 //
 // The nat64_configs / nat64_count / nat64_prefix_map and nat_pool_* writes
 // went with the eBPF dataplane (#1373/#1476/#6420) — SetNAT64Config,
@@ -1116,25 +1116,12 @@ func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 // (not exported or projected to ApplyResult; operator surfaces read helper
 // live status by pool name since #8606), persistent-NAT staging, and the
 // prefix/source-pool checks surfaced during compile and the #4960 pre-pass.
-func compileNAT64(dp DataPlane, cfg *config.Config, result *CompileResult) error {
-	return compileNAT64WithStaging(dp, cfg, result, nil)
-}
-
 func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileResult, staging *natPersistentStaging) error {
+	if staging == nil {
+		return fmt.Errorf("compileNAT64WithStaging: nil persistent NAT staging")
+	}
 	ruleSets := cfg.Security.NAT.NAT64
-	ownStaging := staging == nil
-	if ownStaging {
-		staging = newNATPersistentStaging(dp)
-	}
-	// When called standalone, stage any SNAT persistent pools already in
-	// poolIDs so committing does not wipe them. Production passes shared staging.
-	if ownStaging && staging.pnat != nil {
-		stageExistingSNATPersistentPools14679(dp, cfg, result, staging)
-	}
 	if len(ruleSets) == 0 {
-		if ownStaging {
-			staging.commit()
-		}
 		return nil
 	}
 
@@ -1234,72 +1221,5 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 	}
 
 	compileInfo(dp, "NAT64 compilation complete", "prefixes", count)
-	if ownStaging {
-		staging.commit()
-	}
 	return nil
-}
-
-// stageExistingSNATPersistentPools14679 stages SNAT pools already numbered in
-// result.poolIDs for a standalone compileNAT64 commit. It mirrors compileNAT's
-// SNAT registration gate (expanded addresses + aggregate budget, rule-effective
-// persistence with pool fallback).
-func stageExistingSNATPersistentPools14679(dp DataPlane, cfg *config.Config, result *CompileResult, staging *natPersistentStaging) {
-	if cfg == nil || staging == nil || staging.pnat == nil {
-		return
-	}
-	overBudget := config.SourceNATAggregateOverBudgetPools(cfg)
-	// Pool-level fallback for pools with no SNAT rule (defensive; compileNAT
-	// normally registers rule-referenced pools).
-	seenRulePool := make(map[string]bool)
-	for _, rs := range cfg.Security.NAT.Source {
-		if rs == nil {
-			continue
-		}
-		for _, rule := range rs.Rules {
-			if rule == nil || rule.Then.PoolName == "" {
-				continue
-			}
-			if _, numbered := result.poolIDs[rule.Then.PoolName]; !numbered {
-				continue
-			}
-			pool := cfg.Security.NAT.SourcePools[rule.Then.PoolName]
-			if pool == nil || staging.registered[pool.Name] {
-				continue
-			}
-			seenRulePool[pool.Name] = true
-			effPNAT, hasPNAT := rule.EffectivePersistentNAT(cfg)
-			if !hasPNAT || effPNAT == nil {
-				staging.registered[pool.Name] = true
-				continue
-			}
-			expanded, usable := config.SourceNATPoolExpandedAddresses(pool)
-			if usable && overBudget[pool.Name] {
-				usable = false
-			}
-			if !usable {
-				staging.registered[pool.Name] = true
-				continue
-			}
-			staging.registerPool(pool, effPNAT, expanded, dp)
-		}
-	}
-	for name := range result.poolIDs {
-		if seenRulePool[name] || staging.registered[name] {
-			continue
-		}
-		pool := cfg.Security.NAT.SourcePools[name]
-		if pool == nil || pool.PersistentNAT == nil {
-			continue
-		}
-		expanded, usable := config.SourceNATPoolExpandedAddresses(pool)
-		if usable && overBudget[pool.Name] {
-			usable = false
-		}
-		if !usable {
-			staging.registered[pool.Name] = true
-			continue
-		}
-		staging.registerPool(pool, pool.PersistentNAT, expanded, dp)
-	}
 }

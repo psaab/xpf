@@ -16,7 +16,7 @@ func captureCompileNAT6918(t *testing.T, cfg *config.Config) ([]string, error) {
 	// to-zone path under test is never reached.
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	err := compileNAT(idProbeDP{}, cfg, result)
+	err := compileNATPhases(idProbeDP{}, cfg, result)
 	return rec.Messages(), err
 }
 

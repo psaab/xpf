@@ -28,11 +28,8 @@ func TestCompileNAT64SingularPoolAddressAndPersistentNAT14679(t *testing.T) {
 	dp := &persistentPoolDP14110{pnat: pnat}
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
-	}
-	if err := compileNAT64(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT64 failed on singular pool.Address: %v", err)
+	if err := compileNATPhases(dp, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases failed on singular pool.Address: %v", err)
 	}
 	if pool, _, ok := pnat.LookupPool(netip.MustParseAddr("198.51.100.7")); !ok || pool != "nat64-singular" {
 		t.Fatalf("LookupPool(198.51.100.7) = %q, ok=%v; want nat64-singular", pool, ok)
@@ -69,12 +66,8 @@ func TestCompileNAT64PoisonedPoolRejected14679(t *testing.T) {
 			dp := &persistentPoolDP14110{pnat: pnat}
 			result := newValidationResult()
 			assignZoneIDs(result, cfg)
-			if err := compileNAT(dp, cfg, result); err != nil {
-				t.Fatalf("compileNAT: %v", err)
-			}
-			err := compileNAT64(dp, cfg, result)
-			if err != nil {
-				t.Fatalf("compileNAT64 must warn-and-skip poisoned NAT64 pool %v (#16422), got: %v", tc.addrs, err)
+			if err := compileNATPhases(dp, cfg, result); err != nil {
+				t.Fatalf("compileNATPhases must warn-and-skip poisoned NAT64 pool %v (#16422), got: %v", tc.addrs, err)
 			}
 			if _, ok := result.poolIDs["p1"]; ok {
 				t.Fatalf("poisoned pool p1 must not receive a pool ID, got %v", result.poolIDs)
@@ -103,11 +96,8 @@ func TestCompileNAT64ValidAddressesPoolRegisters14679(t *testing.T) {
 	dp := &persistentPoolDP14110{pnat: pnat}
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
-	}
-	if err := compileNAT64(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT64: %v", err)
+	if err := compileNATPhases(dp, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases: %v", err)
 	}
 	for _, a := range []string{"198.51.100.7", "198.51.100.8"} {
 		if pool, _, ok := pnat.LookupPool(netip.MustParseAddr(a)); !ok || pool != "p1" {
@@ -128,8 +118,8 @@ func TestCompileNATFailurePreservesPersistentPools14679(t *testing.T) {
 	// Keep stamp: FromZone non-empty so HasNATFromScopeStamp true, zone lookup fails.
 	result := newValidationResult()
 	assignZoneIDs(result, persistentPoolCfg14110())
-	if err := compileNAT(&persistentPoolDP14110{pnat: pnat}, cfg, result); err == nil {
-		t.Fatal("expected compileNAT to fail on unknown zone")
+	if err := compileNATPhases(&persistentPoolDP14110{pnat: pnat}, cfg, result); err == nil {
+		t.Fatal("expected compileNATPhases to fail on unknown zone")
 	}
 	if _, _, ok := pnat.LookupPool(netip.MustParseAddr("192.0.2.5")); !ok {
 		t.Fatal("failed compileNAT wiped prior persistent pool configs (192.0.2.5 lost)")
@@ -149,8 +139,8 @@ func TestCompileNATSuccessRemovesStalePools14679(t *testing.T) {
 	}}
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(&persistentPoolDP14110{pnat: pnat}, cfg, result); err != nil {
-		t.Fatalf("compileNAT empty: %v", err)
+	if err := compileNATPhases(&persistentPoolDP14110{pnat: pnat}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases empty: %v", err)
 	}
 	if _, _, ok := pnat.LookupPool(netip.MustParseAddr("192.0.2.5")); ok {
 		t.Fatal("stale pool still resolves after successful empty recompile")
@@ -201,14 +191,14 @@ func TestCompileNATRejectsUnstampedDNAT14679(t *testing.T) {
 	}
 	result := newValidationResult()
 	assignZoneIDs(result, &rt)
-	err = compileNAT(idProbeDP{}, &rt, result)
+	err = compileNATPhases(idProbeDP{}, &rt, result)
 	if err == nil || !strings.Contains(err.Error(), `destination NAT from-zone "" not found`) {
 		t.Fatalf("unstamped DNAT error = %v, want destination NAT from-zone \"\" not found", err)
 	}
 	// Control: stamped original passes.
 	result2 := newValidationResult()
 	assignZoneIDs(result2, cfg)
-	if err := compileNAT(idProbeDP{}, cfg, result2); err != nil {
+	if err := compileNATPhases(idProbeDP{}, cfg, result2); err != nil {
 		t.Fatalf("stamped DNAT control failed: %v", err)
 	}
 }

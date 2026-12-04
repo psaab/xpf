@@ -76,8 +76,8 @@ func compilePersistentPools14110(t *testing.T) *PersistentNATTable {
 	dp := &persistentPoolDP14110{pnat: pnat}
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
+	if err := compileNATPhases(dp, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases: %v", err)
 	}
 	return pnat
 }
@@ -112,7 +112,7 @@ func TestPersistentNATPoolRegistrationExpandsMembers14110(t *testing.T) {
 	cfg := persistentPoolCfg14110()
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(&persistentPoolDP14110{pnat: pnat}, cfg, result); err != nil {
+	if err := compileNATPhases(&persistentPoolDP14110{pnat: pnat}, cfg, result); err != nil {
 		t.Fatalf("recompile: %v", err)
 	}
 	if _, _, ok := pnat.LookupPool(netip.MustParseAddr("192.0.2.6")); !ok {

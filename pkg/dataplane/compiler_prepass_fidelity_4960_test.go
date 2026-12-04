@@ -333,7 +333,7 @@ func TestPrePassPersistentNATCallsCannotFail_4960(t *testing.T) {
 	pnatIdents := map[string]bool{}
 	for _, d := range natFile.Decls {
 		fn, ok := d.(*ast.FuncDecl)
-		if !ok || (fn.Name.Name != "compileNAT" && fn.Name.Name != "compileNATWithStaging" && fn.Name.Name != "newNATPersistentStaging") || fn.Body == nil {
+		if !ok || (fn.Name.Name != "compileNATWithStaging" && fn.Name.Name != "newNATPersistentStaging") || fn.Body == nil {
 			continue
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {

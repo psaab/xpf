@@ -381,8 +381,8 @@ func TestCompileNATAssignsInterfaceModeCountersWithoutToZone12525(t *testing.T) 
 	t.Cleanup(func() { slog.SetDefault(oldLogger) })
 
 	result := newValidationResult()
-	if err := compileNAT(&natWriteTripwireDP{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
+	if err := compileNATPhases(&natWriteTripwireDP{}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases: %v", err)
 	}
 	finalizeNATCounterIDs(result)
 	for _, ruleSet := range []string{"RS-iface", "RS-ri", "RS-any"} {

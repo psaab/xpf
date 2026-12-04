@@ -35,11 +35,8 @@ func TestCompileNAT64FivePrefixesAllRegistered15678(t *testing.T) {
 	dp := &persistentPoolDP14110{pnat: pnat}
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	if err := compileNAT(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
-	}
-	if err := compileNAT64(dp, cfg, result); err != nil {
-		t.Fatalf("compileNAT64: %v", err)
+	if err := compileNATPhases(dp, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases: %v", err)
 	}
 	for i := 1; i <= 5; i++ {
 		poolName := fmt.Sprintf("p64-%d", i)

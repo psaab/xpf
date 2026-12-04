@@ -60,8 +60,8 @@ func runDNATDiag16143(t *testing.T, match config.NATMatch) string {
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
 	// notAValidationDP reports the real pass, so compileWarn/compileInfo emit.
-	if err := compileNAT(&notAValidationDP{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT: %v", err)
+	if err := compileNATPhases(&notAValidationDP{}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases: %v", err)
 	}
 	return buf.String()
 }
@@ -180,8 +180,8 @@ func TestSNATAbsentAxisStillCompilesWildcard16143(t *testing.T) {
 		}
 		result := newValidationResult()
 		assignZoneIDs(result, cfg)
-		if err := compileNAT(&notAValidationDP{}, cfg, result); err != nil {
-			t.Fatalf("compileNAT: %v", err)
+		if err := compileNATPhases(&notAValidationDP{}, cfg, result); err != nil {
+			t.Fatalf("compileNATPhases: %v", err)
 		}
 		out := buf.String()
 		if !strings.Contains(out, want) {

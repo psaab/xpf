@@ -26,8 +26,8 @@ func nat64Cfg15000(sourcePool string, pools map[string]*config.NATPool) *config.
 func TestCompileNAT64UndefinedPoolWarnSkips15000(t *testing.T) {
 	cfg := nat64Cfg15000("missing-pool", nil)
 	result := newValidationResult()
-	if err := compileNAT64(discardingDataPlane{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT64 must warn-skip undefined pool, got error: %v", err)
+	if err := compileNATPhases(discardingDataPlane{}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases must warn-skip undefined pool, got error: %v", err)
 	}
 	if _, ok := result.poolIDs["missing-pool"]; ok {
 		t.Fatalf("undefined pool must not be assigned an ID")
@@ -37,8 +37,8 @@ func TestCompileNAT64UndefinedPoolWarnSkips15000(t *testing.T) {
 func TestCompileNAT64OmittedPoolWarnSkips15000(t *testing.T) {
 	cfg := nat64Cfg15000("", nil)
 	result := newValidationResult()
-	if err := compileNAT64(discardingDataPlane{}, cfg, result); err != nil {
-		t.Fatalf("compileNAT64 must warn-skip omitted pool, got error: %v", err)
+	if err := compileNATPhases(discardingDataPlane{}, cfg, result); err != nil {
+		t.Fatalf("compileNATPhases must warn-skip omitted pool, got error: %v", err)
 	}
 }
 
@@ -69,7 +69,7 @@ func TestCompileNAT64DefinedPoolControl15000(t *testing.T) {
 	}
 	cfg := nat64Cfg15000("p64", pools)
 	result := newValidationResult()
-	if err := compileNAT64(discardingDataPlane{}, cfg, result); err != nil {
+	if err := compileNATPhases(discardingDataPlane{}, cfg, result); err != nil {
 		t.Fatalf("defined pool must compile: %v", err)
 	}
 	if _, ok := result.poolIDs["p64"]; !ok {
