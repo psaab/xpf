@@ -23,23 +23,27 @@ package daemon
 // while comparing the resulting ruleset with the retained exec-`nft` oracle.
 //
 // SHARED-DERIVATION BOUNDARY (#17324 / R4-Q30-03):
-// The oracle calls a small reviewed allowlist of shared pkg/nftables rule
+// The oracle calls a small reviewed allowlist of 8 shared pkg/nftables rule
 // derivation helpers (HostInboundStaleReplyGuardRules,
 // HostInboundStaleReplyFenceRules, HostInboundScreenFloodRules,
-// CanonicalHostInputFenceOverlay, Lo0NeedsPortProtocolFallback,
-// Lo0TermComparesPort, Lo0PortFallbackProtocols) and feeds the first three
-// through the same toNftViews() converter. For those constructs a bare
-// oracle-vs-netlink diff proves RENDERING parity only — a common-mode bug in
-// the helper or in toNftViews would cancel out. See the "T1 proves rendering
-// only for" table in pkg/daemon/README.md for the canonical inventory.
+// HostInboundWGIngressByZone, CanonicalHostInputFenceOverlay,
+// Lo0NeedsPortProtocolFallback, Lo0TermComparesPort, Lo0PortFallbackProtocols)
+// and feeds the first four through the same toNftViews() converter. For those
+// constructs a bare oracle-vs-netlink diff proves RENDERING parity only — a
+// common-mode bug in the helper or in toNftViews would cancel out. See the
+// "T1 proves rendering only for" table in pkg/daemon/README.md for the
+// canonical inventory.
 //
 // Three layers close that blind spot:
-//   1. TestOracleSharesOnlyAllowlistedDerivations (daemon_nft_oracle_independence_test.go)
-//      enforces the exact AST allowlist across daemon_nft*.go and this file.
+//   1. TestOracleSharesOnlyAllowlistedDerivations (daemon_nft_oracle_census_test.go)
+//      enforces the exact AST allowlist across daemon_nft*.go, split oracle
+//      helper files (host_inbound_ingress_9637.go, host_inbound_reinject_9637.go),
+//      all files reachable from text-oracle entrypoints via intra-package call
+//      graph, and this file, plus bidirectional README table sync.
 //   2. The property_*_from_config subtests below assert config-derived security
 //      properties directly on BOTH the oracle kernel dump and the netlink kernel
 //      dump without calling any shared pkg/nftables derivation helper.
-//   3. Pure-unit property cells in daemon_nft_oracle_independence_test.go and
+//   3. Pure-unit property cells in daemon_nft_oracle_property_test.go and
 //      pkg/nftables/oracle_shared_derivation_property_test.go pin both sides
 //      even without a netns.
 
@@ -919,7 +923,7 @@ func runNftNetlinkParityInner(t *testing.T) {
 			dump string
 		}{{"oracle-kernel-dump", dumpOracle}, {"netlink-kernel-dump", dumpNetlink}} {
 			rules := extractInputChainRules(side.dump)
-			assertFloodScreenPropertyFromConfig(t, side.name, cfg, rules)
+			assertFloodScreenPropertyFromConfig(t, side.name, cfg, rules, false)
 			assertStaleReplySteadyStatePropertyFromConfig(t, side.name, rules)
 		}
 	})
@@ -971,31 +975,96 @@ func runNftNetlinkParityInner(t *testing.T) {
 		}
 		ovOracle := buildHostInboundFilterPayloadWithOverlay(cfgViews, nil, nil, nil, nil, true, overlay, nil, nil, dhcpBackstopLists{})
 		ovSpec := toNftHostInboundSpecWithOverlay(cfgViews, nil, nil, nil, nil, nil, true, overlay)
-		_, _, iifOracle, iifNetlink := parityCheckDumps(t, xnft.HostInboundTableName, ovOracle, func() error {
+		dumpOracle, dumpNetlink, iifOracle, iifNetlink := parityCheckDumps(t, xnft.HostInboundTableName, ovOracle, func() error {
 			return inst.InstallHostInbound(ovSpec)
 		})
-		// Per-rule netlink scopes (byte-exact even for anonymous ifname sets):
-		// verify the deduplicated canonical head rules exist on both sides.
+		// Align kernel-dumped rule lines with per-rule netlink iifname scopes:
+		// verify the 3 canonical overlay scopes appear BEFORE the first accept
+		// rule, in exact canonical order (vrf-c;sdif:ge-1, vrf-c;sdif:ge-2,
+		// vrf-a,vrf-b), and that every matching rule terminates with `drop`.
+		wantOrder := []string{"vrf-c;sdif:ge-1", "vrf-c;sdif:ge-2", "vrf-a,vrf-b"}
 		for _, side := range []struct {
 			name   string
+			dump   string
 			scopes []string
-		}{{"overlay-oracle-iif", iifOracle}, {"overlay-netlink-iif", iifNetlink}} {
-			wantScopes := map[string]int{
-				"vrf-c;sdif:ge-1": 0,
-				"vrf-c;sdif:ge-2": 0,
-				"vrf-a,vrf-b":     0,
+		}{
+			{"overlay-oracle", dumpOracle, iifOracle},
+			{"overlay-netlink", dumpNetlink, iifNetlink},
+		} {
+			rules := extractInputChainRules(side.dump)
+			if len(rules) != len(side.scopes) {
+				t.Fatalf("%s: input chain rule count (%d) != netlink scope count (%d)", side.name, len(rules), len(side.scopes))
 			}
-			for _, sc := range side.scopes {
-				if _, tracked := wantScopes[sc]; tracked {
-					wantScopes[sc]++
+			firstAccept := len(rules)
+			for i, line := range rules {
+				if strings.HasSuffix(line, " accept") {
+					firstAccept = i
+					break
 				}
 			}
-			for sc, count := range wantScopes {
-				if count != 1 {
-					t.Errorf("%s: expected canonical overlay scope %q exactly once, got %d (all scopes: %v)",
-						side.name, sc, count, side.scopes)
+			wantIdx := make(map[string]int, len(wantOrder))
+			wantCount := make(map[string]int, len(wantOrder))
+			for _, sc := range wantOrder {
+				wantIdx[sc] = -1
+			}
+			for i := 0; i < firstAccept; i++ {
+				sc := side.scopes[i]
+				if _, tracked := wantIdx[sc]; !tracked {
+					continue
+				}
+				if !strings.HasSuffix(rules[i], " drop") {
+					t.Errorf("%s: head overlay scope %q at rule %d is not a DROP rule: %q", side.name, sc, i, rules[i])
+				}
+				wantCount[sc]++
+				if wantIdx[sc] < 0 {
+					wantIdx[sc] = i
 				}
 			}
+			// Ensure none of the overlay scopes appear after the first accept either.
+			for i := firstAccept; i < len(rules); i++ {
+				if _, tracked := wantIdx[side.scopes[i]]; tracked {
+					t.Errorf("%s: overlay scope %q appeared after first accept at rule %d: %q", side.name, side.scopes[i], i, rules[i])
+				}
+			}
+			for _, sc := range wantOrder {
+				if wantCount[sc] != 1 {
+					t.Errorf("%s: expected canonical head DROP overlay scope %q exactly once before first accept, got %d (head scopes: %v)",
+						side.name, sc, wantCount[sc], side.scopes[:firstAccept])
+				}
+			}
+			if wantIdx[wantOrder[0]] >= 0 && wantIdx[wantOrder[1]] >= 0 && wantIdx[wantOrder[2]] >= 0 {
+				if !(wantIdx[wantOrder[0]] < wantIdx[wantOrder[1]] && wantIdx[wantOrder[1]] < wantIdx[wantOrder[2]]) {
+					t.Errorf("%s: overlay head DROP order wrong: want %v ascending, got indices (%d, %d, %d)",
+						side.name, wantOrder, wantIdx[wantOrder[0]], wantIdx[wantOrder[1]], wantIdx[wantOrder[2]])
+				}
+			}
+		}
+	})
+
+	t.Run("property_wg_zone_ingress_from_config", func(t *testing.T) {
+		wgViews, wgListen, wgZoneMap := wgZoneIngressPropertyFixture()
+		wgOracle := buildHostInboundFilterPayload(wgViews, nil, nil, nil, wgZoneMap, true)
+		wgSpec := toNftHostInboundSpec(wgViews, nil, nil, nil, wgListen, wgZoneMap, true)
+		dumpOracle, dumpNetlink, _, _ := parityCheckDumps(t, xnft.HostInboundTableName, wgOracle, func() error {
+			return inst.InstallHostInbound(wgSpec)
+		})
+		for _, side := range []struct {
+			name string
+			dump string
+		}{{"wg-steady-oracle-kernel-dump", dumpOracle}, {"wg-steady-netlink-kernel-dump", dumpNetlink}} {
+			assertWGZoneIngressSteadyProperty(t, side.name, extractInputChainRules(side.dump))
+		}
+
+		wgFenceOracle := buildHostInboundFencePayload(wgViews, nil, nil, wgListen, wgZoneMap, nil, nil, dhcpBackstopLists{})
+		wgFenceSpec := xnft.FenceSpec{Views: toNftViews(wgViews), WGListenPorts: wgListen, WGZonePorts: wgZoneMap}
+		fDumpOracle, fDumpNetlink, _, _ := parityCheckDumps(t, xnft.HostInboundTableName, wgFenceOracle, func() error {
+			return inst.InstallColdBootFence(wgFenceSpec)
+		})
+		for _, side := range []struct {
+			name string
+			dump string
+		}{{"wg-fence-oracle-kernel-dump", fDumpOracle}, {"wg-fence-netlink-kernel-dump", fDumpNetlink}} {
+			assertWGZoneIngressFenceProperty(t, side.name, extractInputChainRules(side.dump))
 		}
 	})
 

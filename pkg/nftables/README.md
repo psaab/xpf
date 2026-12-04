@@ -113,9 +113,9 @@ host path. Three test layers pin this:
   rendering parity only; see the canonical `"T1 proves rendering only for"`
   table in `pkg/daemon/README.md`, guarded by
   `TestOracleSharesOnlyAllowlistedDerivations`
-  (`pkg/daemon/daemon_nft_oracle_independence_test.go`), with independent
+  (`pkg/daemon/daemon_nft_oracle_census_test.go`), with independent
   config/spec-driven property cells in `TestNftNetlinkParity`,
-  `pkg/daemon/daemon_nft_oracle_independence_test.go`, and
+  `pkg/daemon/daemon_nft_oracle_property_test.go`, and
   `oracle_shared_derivation_property_test.go`. **Runs where `nft` exists;
   SKIPs with a logged reason otherwise** (no silent caps).
 - **T1b golden expr** (`netlink_golden_test.go`): per-construct
