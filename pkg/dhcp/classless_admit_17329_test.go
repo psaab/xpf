@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -385,108 +386,199 @@ func TestDeleteConnectedGateRowMutation_17329(t *testing.T) {
 	}
 }
 
+// Fail-closed guarantees on invalid learned prefix and EvaluateClasslessAdmitGate (#17329).
+func TestClasslessAdmitFailClosedInvalidPrefixAndGate_17329(t *testing.T) {
+	t.Run("invalid learned prefix refused even under trust=true", func(t *testing.T) {
+		for _, trust := range []bool{false, true} {
+			v := EvaluateClasslessAdmit(ClasslessAdmitFacts{}, trust)
+			if v.Admit || v.Gate != ClasslessGateInvalidPrefix || v.Reason != "invalid prefix" {
+				t.Errorf("trust=%v EvaluateClasslessAdmit(invalid) = %+v, want non-overridable invalid-prefix refusal", trust, v)
+			}
+		}
+	})
+
+	t.Run("dhcpDefaultGatewayAcceptable refuses invalid Addr even under override", func(t *testing.T) {
+		t.Setenv(ClasslessTrustOverrideEnv, "1")
+		if dhcpDefaultGatewayAcceptable(netip.Addr{}, "option-3") {
+			t.Fatal("dhcpDefaultGatewayAcceptable accepted invalid zero Addr under override")
+		}
+	})
+
+	t.Run("EvaluateClasslessAdmitGate unknown gate fails closed even under trust=true", func(t *testing.T) {
+		facts := ClasslessAdmitFacts{
+			Learned: netip.MustParsePrefix("198.51.100.0/24"),
+		}
+		for _, trust := range []bool{false, true} {
+			v := EvaluateClasslessAdmitGate("nonexistent-gate", facts, trust)
+			if v.Admit || v.Gate != ClasslessGateUnknown || v.Reason != "unknown gate" {
+				t.Errorf("trust=%v EvaluateClasslessAdmitGate(unknown) = %+v, want non-overridable unknown-gate refusal", trust, v)
+			}
+		}
+	})
+
+	t.Run("EvaluateClasslessAdmitGate preserves non-overridable fences before overridable gate", func(t *testing.T) {
+		fenceErr := errors.New("control link missing")
+		cases := []struct {
+			name     string
+			facts    ClasslessAdmitFacts
+			wantGate string
+		}{
+			{
+				name: "fenced prefix blocks even when requesting connected gate under trust=true",
+				facts: ClasslessAdmitFacts{
+					Learned:   netip.MustParsePrefix("10.77.0.42/32"),
+					Fenced:    []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")},
+					Connected: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")},
+				},
+				wantGate: ClasslessGateFenced,
+			},
+			{
+				name: "fenced inventory error blocks even when requesting connected gate under trust=true",
+				facts: ClasslessAdmitFacts{
+					Learned:            netip.MustParsePrefix("198.51.100.0/24"),
+					FencedInventoryErr: fenceErr,
+				},
+				wantGate: ClasslessGateFencedInventory,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				v := EvaluateClasslessAdmitGate(ClasslessGateConnected, tc.facts, true)
+				if v.Admit || v.Gate != tc.wantGate {
+					t.Fatalf("EvaluateClasslessAdmitGate(connected, trust=true) = %+v, want non-overridable refusal at %q", v, tc.wantGate)
+				}
+			})
+		}
+	})
+}
+
 // Acceptance census (#17329):
-//   - zero `if !?trustClassless` branches in pkg/
-//   - exactly 1 production const and 1 production os.Getenv for
+//   - zero `if ... trustClassless` branches across pkg/ and cmd/
+//   - exactly 1 production string literal and 1 production env read
+//     (os.Getenv / os.LookupEnv / syscall.Getenv) for
 //     XPF_DHCP_TRUST_CLASSLESS_OVERRIDE outside *_test.go files
 func TestClasslessAdmitSingleEnvSourceCensus_17329(t *testing.T) {
-	pkgRoot, err := filepath.Abs("..")
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
-		t.Fatalf("resolve pkg root: %v", err)
+		t.Fatalf("resolve repo root: %v", err)
 	}
-	trustBranchRE := regexp.MustCompile(`\bif\s+!?trustClassless\b`)
+	trustBranchRE := regexp.MustCompile(`(?m)\bif\b[^\n{]*\btrustClassless\b`)
 
 	var (
 		branchHits  []string
-		constSites  []string
-		getenvSites []string
+		literalHits []string
+		envReadHits []string
 	)
-	err = filepath.WalkDir(pkgRoot, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			if strings.HasPrefix(d.Name(), ".") || d.Name() == "testdata" {
-				return filepath.SkipDir
+	for _, rootName := range []string{"pkg", "cmd"} {
+		absRoot := filepath.Join(repoRoot, rootName)
+		err = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			return nil
-		}
-		if !strings.HasSuffix(p, ".go") {
-			return nil
-		}
-		src, rerr := os.ReadFile(p)
-		if rerr != nil {
-			return rerr
-		}
-		rel, _ := filepath.Rel(pkgRoot, p)
-		rel = filepath.ToSlash(rel)
+			if d.IsDir() {
+				if strings.HasPrefix(d.Name(), ".") || d.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(p, ".go") {
+				return nil
+			}
+			src, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			rel, _ := filepath.Rel(repoRoot, p)
+			rel = filepath.ToSlash(rel)
 
-		// Check `if !?trustClassless` across ALL pkg/ Go files.
-		if trustBranchRE.Match(src) {
-			branchHits = append(branchHits, rel)
-		}
-		if strings.HasSuffix(p, "_test.go") {
-			return nil
-		}
+			// Check `if ... trustClassless` across ALL pkg/ and cmd/ Go files.
+			if !strings.HasSuffix(p, "_test.go") && trustBranchRE.Match(src) {
+				branchHits = append(branchHits, rel)
+			}
+			if strings.HasSuffix(p, "_test.go") {
+				return nil
+			}
 
-		fset := token.NewFileSet()
-		f, perr := parser.ParseFile(fset, p, src, 0)
-		if perr != nil {
-			return perr
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.ValueSpec:
-				for i, val := range node.Values {
-					lit, ok := val.(*ast.BasicLit)
-					if ok && lit.Kind == token.STRING && lit.Value == `"`+ClasslessTrustOverrideEnv+`"` {
-						name := ""
-						if i < len(node.Names) {
-							name = node.Names[i].Name
-						}
-						constSites = append(constSites, rel+":"+name)
-					}
+			fset := token.NewFileSet()
+			f, perr := parser.ParseFile(fset, p, src, 0)
+			if perr != nil {
+				return perr
+			}
+			osAliases := map[string]bool{}
+			syscallAliases := map[string]bool{}
+			for _, imp := range f.Imports {
+				impPath, uerr := strconv.Unquote(imp.Path.Value)
+				if uerr != nil {
+					continue
 				}
-			case *ast.CallExpr:
-				sel, ok := node.Fun.(*ast.SelectorExpr)
-				if !ok || sel.Sel.Name != "Getenv" {
-					return true
+				local := filepath.Base(impPath)
+				if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
+					local = imp.Name.Name
 				}
-				pkgIdent, ok := sel.X.(*ast.Ident)
-				if !ok || pkgIdent.Name != "os" || len(node.Args) != 1 {
-					return true
+				switch impPath {
+				case "os":
+					osAliases[local] = true
+				case "syscall":
+					syscallAliases[local] = true
 				}
-				switch arg := node.Args[0].(type) {
-				case *ast.Ident:
-					if arg.Name == "ClasslessTrustOverrideEnv" || arg.Name == "dhcpClasslessTrustOverrideEnv" {
-						getenvSites = append(getenvSites, rel+":"+arg.Name)
-					}
-				case *ast.SelectorExpr:
-					if arg.Sel.Name == "ClasslessTrustOverrideEnv" {
-						getenvSites = append(getenvSites, rel+":"+arg.Sel.Name)
-					}
+			}
+
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch node := n.(type) {
 				case *ast.BasicLit:
-					if arg.Kind == token.STRING && arg.Value == `"`+ClasslessTrustOverrideEnv+`"` {
-						getenvSites = append(getenvSites, rel+":"+arg.Value)
+					if node.Kind == token.STRING {
+						if unquoted, uerr := strconv.Unquote(node.Value); uerr == nil && unquoted == ClasslessTrustOverrideEnv {
+							literalHits = append(literalHits, rel)
+						}
+					}
+				case *ast.CallExpr:
+					sel, ok := node.Fun.(*ast.SelectorExpr)
+					if !ok || len(node.Args) != 1 {
+						return true
+					}
+					pkgIdent, ok := sel.X.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					isEnvCall := (osAliases[pkgIdent.Name] && (sel.Sel.Name == "Getenv" || sel.Sel.Name == "LookupEnv")) ||
+						(syscallAliases[pkgIdent.Name] && sel.Sel.Name == "Getenv")
+					if !isEnvCall {
+						return true
+					}
+					switch arg := node.Args[0].(type) {
+					case *ast.Ident:
+						if arg.Name == "ClasslessTrustOverrideEnv" || arg.Name == "dhcpClasslessTrustOverrideEnv" {
+							envReadHits = append(envReadHits, rel+":"+pkgIdent.Name+"."+sel.Sel.Name+"("+arg.Name+")")
+						}
+					case *ast.SelectorExpr:
+						if arg.Sel.Name == "ClasslessTrustOverrideEnv" {
+							envReadHits = append(envReadHits, rel+":"+pkgIdent.Name+"."+sel.Sel.Name+"("+arg.Sel.Name+")")
+						}
+					case *ast.BasicLit:
+						if arg.Kind == token.STRING {
+							if unquoted, uerr := strconv.Unquote(arg.Value); uerr == nil && unquoted == ClasslessTrustOverrideEnv {
+								envReadHits = append(envReadHits, rel+":"+pkgIdent.Name+"."+sel.Sel.Name+"(literal)")
+							}
+						}
 					}
 				}
-			}
-			return true
+				return true
+			})
+			return nil
 		})
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk pkg/: %v", err)
+		if err != nil {
+			t.Fatalf("walk %s: %v", absRoot, err)
+		}
 	}
 	if len(branchHits) != 0 {
-		t.Errorf("found forbidden `if !?trustClassless` branch(es): %v", branchHits)
+		t.Errorf("found forbidden `if ... trustClassless` branch(es): %v", branchHits)
 	}
-	if len(constSites) != 1 || constSites[0] != "dhcp/classless_admit.go:ClasslessTrustOverrideEnv" {
-		t.Errorf("production const sites for %s = %v, want [dhcp/classless_admit.go:ClasslessTrustOverrideEnv]",
-			ClasslessTrustOverrideEnv, constSites)
+	if len(literalHits) != 1 || literalHits[0] != "pkg/dhcp/classless_admit.go" {
+		t.Errorf("production string literals for %s = %v, want [pkg/dhcp/classless_admit.go]",
+			ClasslessTrustOverrideEnv, literalHits)
 	}
-	if len(getenvSites) != 1 || getenvSites[0] != "dhcp/classless_admit.go:ClasslessTrustOverrideEnv" {
-		t.Errorf("production os.Getenv sites for %s = %v, want [dhcp/classless_admit.go:ClasslessTrustOverrideEnv]",
-			ClasslessTrustOverrideEnv, getenvSites)
+	if len(envReadHits) != 1 || envReadHits[0] != "pkg/dhcp/classless_admit.go:os.Getenv(ClasslessTrustOverrideEnv)" {
+		t.Errorf("production env reads for %s = %v, want [pkg/dhcp/classless_admit.go:os.Getenv(ClasslessTrustOverrideEnv)]",
+			ClasslessTrustOverrideEnv, envReadHits)
 	}
 }

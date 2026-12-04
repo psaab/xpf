@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -44,10 +47,11 @@ func TestClasslessAdmitBackendParityFRRvsMgmtVRF_17329(t *testing.T) {
 	invErr := errors.New("injected route inventory failure")
 
 	type parityCase struct {
-		name      string
-		frrFacts  func() dhcp.ClasslessAdmitFacts
-		mgmtFacts func() dhcp.ClasslessAdmitFacts
-		wantGate  string
+		name          string
+		frrFacts      func() dhcp.ClasslessAdmitFacts
+		mgmtFacts     func() dhcp.ClasslessAdmitFacts
+		wantGate      string
+		wantTrueGates []string
 	}
 
 	cases := []parityCase{
@@ -237,8 +241,9 @@ func TestClasslessAdmitBackendParityFRRvsMgmtVRF_17329(t *testing.T) {
 			},
 		},
 		{
-			name:     "explicit IPv6 RIO ::/0 covered by dynamic ::/0 matches identically",
-			wantGate: dhcp.ClasslessGateUnsafe,
+			name:          "explicit IPv6 RIO ::/0 covered by dynamic ::/0 matches identically",
+			wantGate:      dhcp.ClasslessGateUnsafe,
+			wantTrueGates: []string{dhcp.ClasslessGateUnsafe, dhcp.ClasslessGateDynamic},
 			frrFacts: func() dhcp.ClasslessAdmitFacts {
 				return frr.ClasslessAdmitFacts(&frr.FullConfig{
 					RIBRoutes: []frr.RIBRoute{{Destination: "::/0"}},
@@ -254,8 +259,9 @@ func TestClasslessAdmitBackendParityFRRvsMgmtVRF_17329(t *testing.T) {
 			},
 		},
 		{
-			name:     "multi-hit broad + operator default matches identically",
-			wantGate: dhcp.ClasslessGateUnsafe,
+			name:          "multi-hit broad + operator default matches identically",
+			wantGate:      dhcp.ClasslessGateUnsafe,
+			wantTrueGates: []string{dhcp.ClasslessGateUnsafe, dhcp.ClasslessGateOperator},
 			frrFacts: func() dhcp.ClasslessAdmitFacts {
 				return frr.ClasslessAdmitFacts(&frr.FullConfig{
 					StaticRoutes: []*config.StaticRoute{{
@@ -324,6 +330,19 @@ func TestClasslessAdmitBackendParityFRRvsMgmtVRF_17329(t *testing.T) {
 					t.Errorf("trust=%v len(Hits) mismatch: frr=%+v mgmt=%+v",
 						trust, fv.Hits, mv.Hits)
 				}
+				if trust && len(tc.wantTrueGates) > 0 {
+					if len(fv.Hits) != len(tc.wantTrueGates) {
+						t.Errorf("trust=true len(Hits) = %d (%+v), want %d (%v)",
+							len(fv.Hits), fv.Hits, len(tc.wantTrueGates), tc.wantTrueGates)
+					} else {
+						for i, wantG := range tc.wantTrueGates {
+							if fv.Hits[i].Gate != wantG || mv.Hits[i].Gate != wantG {
+								t.Errorf("trust=true Hits[%d].Gate frr=%q mgmt=%q, want %q",
+									i, fv.Hits[i].Gate, mv.Hits[i].Gate, wantG)
+							}
+						}
+					}
+				}
 				for i := range fv.Hits {
 					if i >= len(mv.Hits) {
 						break
@@ -386,6 +405,113 @@ func TestConnectedGateSharedAcrossBothBackends_17329(t *testing.T) {
 		got := replacedDestinations9943(fake.replaced)
 		if got["192.0.2.42/32"] != 0 || got["203.0.113.0/24"] != 1 {
 			t.Fatalf("mgmt-VRF backend cell connected gate failed: %+v", got)
+		}
+	})
+}
+
+// TestMgmtVRFInventoryFailureTrustOverrideFailClosed_17329 pins the #11362
+// fail-closed boundary on route-inventory failures under
+// XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1:
+//   - clustered config -> refused (non-overridable #11362 fence)
+//   - cfg == nil (store unavailable) -> refused (fail-closed)
+//   - positively proven standalone (cfg != nil && cfg.Chassis.Cluster == nil)
+//     -> overridden with loud security warning (parity with FRR)
+func TestMgmtVRFInventoryFailureTrustOverrideFailClosed_17329(t *testing.T) {
+	t.Run("clustered config refuses under trust override", func(t *testing.T) {
+		t.Setenv(dhcp.ClasslessTrustOverrideEnv, "1")
+		store := testStoreWithSetConfig(t, []string{
+			"set chassis cluster cluster-id 1",
+			"set chassis cluster node 0",
+			"set chassis cluster authentication-key xpf-test-cluster-authentication-key-17329",
+			"set chassis cluster control-interface em0",
+			"set chassis cluster peer-address 10.77.0.2",
+			"set chassis cluster fabric-interface fab0",
+			"set chassis cluster fabric-peer-address 10.78.0.2",
+			"set chassis cluster redundancy-group 1 node 0 priority 200",
+			"set interfaces fxp0 unit 0 family inet address 192.0.2.2/24",
+			"set interfaces em0 unit 0 family inet address 10.77.0.1/24",
+			"set interfaces fab0 unit 0 family inet address 10.78.0.1/24",
+		})
+		fake := &fakeMgmtProgrammer{
+			links:   map[string]int{"fxp0": 7, "em0": 8, "fab0": 9},
+			listErr: errors.New("injected netlink table dump failure"),
+		}
+		lease := classlessLease9943("198.51.100.0/24")
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
+
+		err := (&Daemon{store: store}).applyMgmtVRFRoutesTo(
+			fake, []*dhcp.Lease{lease}, map[string]bool{"fxp0": true, "em0": true, "fab0": true},
+		)
+		if err == nil {
+			t.Fatal("expected route inventory error")
+		}
+		if len(fake.replaced) != 0 {
+			t.Fatalf("clustered inventory failure must refuse even under trust override: %v", replacedDestinations9943(fake.replaced))
+		}
+		if !strings.Contains(logs.String(), "without a complete cluster control/fabric prefix inventory (#11362)") {
+			t.Errorf("missing #11362 refusal alarm: %s", logs.String())
+		}
+	})
+
+	t.Run("nil active config fails closed under trust override", func(t *testing.T) {
+		t.Setenv(dhcp.ClasslessTrustOverrideEnv, "1")
+		fake := &fakeMgmtProgrammer{
+			links:   map[string]int{"fxp0": 7},
+			listErr: errors.New("injected netlink table dump failure"),
+		}
+		lease := classlessLease9943("198.51.100.0/24")
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
+
+		err := (&Daemon{}).applyMgmtVRFRoutesTo(fake, []*dhcp.Lease{lease}, map[string]bool{"fxp0": true})
+		if err == nil {
+			t.Fatal("expected route inventory error")
+		}
+		if len(fake.replaced) != 0 {
+			t.Fatalf("nil-config inventory failure must fail closed even under trust override: %v", replacedDestinations9943(fake.replaced))
+		}
+		if !strings.Contains(logs.String(), "without a complete cluster control/fabric prefix inventory (#11362)") {
+			t.Errorf("missing #11362 fail-closed alarm: %s", logs.String())
+		}
+	})
+
+	t.Run("confirmed standalone overrides with warning under trust override", func(t *testing.T) {
+		t.Setenv(dhcp.ClasslessTrustOverrideEnv, "1")
+		store := testStoreWithSetConfig(t, []string{
+			"set interfaces fxp0 unit 0 family inet address 192.0.2.2/24",
+		})
+		if cfg := store.ActiveConfig(); cfg == nil || cfg.Chassis.Cluster != nil {
+			t.Fatal("fixture must compile a standalone config")
+		}
+		fake := &fakeMgmtProgrammer{
+			links:   map[string]int{"fxp0": 7},
+			listErr: errors.New("injected netlink table dump failure"),
+		}
+		lease := classlessLease9943("198.51.100.0/24")
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
+
+		err := (&Daemon{store: store}).applyMgmtVRFRoutesTo(fake, []*dhcp.Lease{lease}, map[string]bool{"fxp0": true})
+		if err == nil {
+			t.Fatal("expected route inventory error to still be surfaced")
+		}
+		if got := replacedDestinations9943(fake.replaced); got["198.51.100.0/24"] != 1 {
+			t.Fatalf("confirmed standalone must admit route under trust override, got %v (logs: %s)", got, logs.String())
+		}
+		for _, want := range []string{
+			"SECURITY: DHCP classless trust override allows a route despite incomplete route inventory (#9943)",
+			"env=" + dhcp.ClasslessTrustOverrideEnv,
+		} {
+			if !strings.Contains(logs.String(), want) {
+				t.Errorf("standalone override warning missing %q: %s", want, logs.String())
+			}
 		}
 	})
 }

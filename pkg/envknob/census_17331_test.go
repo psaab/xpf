@@ -43,6 +43,7 @@ var censusTraversalSentinels = []string{
 	"pkg/daemon/daemon.go",
 	"pkg/daemon/daemon_neighbor_listener.go",
 	"pkg/daemon/daemon_flow.go",
+	"pkg/dhcp/classless_admit.go",
 	"pkg/dhcp/dhcpv4.go",
 	"pkg/frr/config_render.go",
 	"pkg/nfqueue/pipeline_attest_10484.go",

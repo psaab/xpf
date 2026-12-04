@@ -24,6 +24,8 @@ func TrustClasslessOverride() bool {
 // overridable gates so a hard fence can never be bypassed or shadowed when
 // XPF_DHCP_TRUST_CLASSLESS_OVERRIDE=1 is set.
 const (
+	ClasslessGateInvalidPrefix   = "invalid-prefix"
+	ClasslessGateUnknown         = "unknown-gate"
 	ClasslessGateFencedInventory = "fenced-inventory"
 	ClasslessGateFenced          = "fenced"
 	ClasslessGateConnected       = "connected"
@@ -226,16 +228,58 @@ func EvaluateClasslessAdmit(f ClasslessAdmitFacts, trust bool) ClasslessAdmitVer
 // non-management connected subnets) use this to enforce their stage through
 // the same policy table without prematurely tripping downstream stages or
 // duplicating trust/containment logic.
+//
+// Fail-closed guarantees (#17329):
+//   - An unknown gateName returns a non-overridable refusal rather than Admit=true.
+//   - When the requested gate is overridable, all non-overridable fence gates
+//     (e.g. #11362 cluster control/fabric fences) are always prepended so a
+//     caller supplying Fenced/FencedInventoryErr can never bypass them.
 func EvaluateClasslessAdmitGate(gateName string, f ClasslessAdmitFacts, trust bool) ClasslessAdmitVerdict {
-	for _, g := range classlessAdmitGates {
+	var target *ClasslessAdmitGate
+	fences := make([]ClasslessAdmitGate, 0, len(classlessAdmitGates))
+	for i := range classlessAdmitGates {
+		g := classlessAdmitGates[i]
+		if !g.Overridable {
+			fences = append(fences, g)
+		}
 		if g.Name == gateName {
-			return evaluateClasslessAdmitWithGates(f, trust, []ClasslessAdmitGate{g})
+			target = &classlessAdmitGates[i]
 		}
 	}
-	return ClasslessAdmitVerdict{Admit: true}
+	if target == nil {
+		hit := ClasslessAdmitHit{
+			Gate:        ClasslessGateUnknown,
+			Overridable: false,
+			Reason:      "unknown gate",
+		}
+		return ClasslessAdmitVerdict{
+			Admit:  false,
+			Gate:   hit.Gate,
+			Reason: hit.Reason,
+			Hits:   []ClasslessAdmitHit{hit},
+		}
+	}
+	if target.Overridable {
+		gates := append(fences, *target)
+		return evaluateClasslessAdmitWithGates(f, trust, gates)
+	}
+	return evaluateClasslessAdmitWithGates(f, trust, []ClasslessAdmitGate{*target})
 }
 
 func evaluateClasslessAdmitWithGates(f ClasslessAdmitFacts, trust bool, gates []ClasslessAdmitGate) ClasslessAdmitVerdict {
+	if !f.Learned.IsValid() {
+		hit := ClasslessAdmitHit{
+			Gate:        ClasslessGateInvalidPrefix,
+			Overridable: false,
+			Reason:      "invalid prefix",
+		}
+		return ClasslessAdmitVerdict{
+			Admit:  false,
+			Gate:   hit.Gate,
+			Reason: hit.Reason,
+			Hits:   []ClasslessAdmitHit{hit},
+		}
+	}
 	var hits []ClasslessAdmitHit
 	for _, g := range gates {
 		cov, reason, triggered := g.Check(f)
@@ -315,6 +359,10 @@ func LogClasslessAdmitVerdict(verdict ClasslessAdmitVerdict, ctx ClasslessAdmitL
 
 func logFRRClasslessHit(hit ClasslessAdmitHit, overridden bool, ctx ClasslessAdmitLogContext) {
 	switch hit.Gate {
+	case ClasslessGateInvalidPrefix, ClasslessGateUnknown:
+		slog.Warn("SECURITY: refusing DHCP classless route (invalid prefix or unknown gate, #17329)",
+			"destination", ctx.Destination, "gate", hit.Gate, "reason", hit.Reason,
+			"gateway", ctx.Gateway, "vrf", ctx.VRF)
 	case ClasslessGateFencedInventory:
 		slog.Warn("SECURITY: refusing DHCP classless route without a "+
 			"complete fenced prefix inventory (#11362)",
@@ -397,11 +445,19 @@ func logFRRClasslessHit(hit ClasslessAdmitHit, overridden bool, ctx ClasslessAdm
 
 func logMgmtVRFClasslessHit(hit ClasslessAdmitHit, overridden bool, ctx ClasslessAdmitLogContext) {
 	switch hit.Gate {
+	case ClasslessGateInvalidPrefix, ClasslessGateUnknown:
+		slog.Warn("SECURITY: refusing management-VRF DHCP classless route (invalid prefix or unknown gate, #17329)",
+			"interface", ctx.Interface, "destination", ctx.Destination,
+			"gate", hit.Gate, "reason", hit.Reason, "table", ctx.Table)
 	case ClasslessGateFencedInventory:
+		var errVal any = ctx.InventoryErr
+		if errVal == nil {
+			errVal = hit.Reason
+		}
 		slog.Warn("SECURITY: refusing management-VRF DHCP classless route "+
 			"without a complete cluster control/fabric prefix inventory (#11362)",
 			"interface", ctx.Interface, "destination", ctx.Destination,
-			"table", ctx.Table, "err", ctx.InventoryErr)
+			"table", ctx.Table, "err", errVal)
 	case ClasslessGateFenced:
 		ctrlIface := ""
 		if ctx.FencedInterface != nil {

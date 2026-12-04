@@ -192,23 +192,11 @@ func mgmtRoutePrefix(route netlink.Route, family int) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, ones).Masked(), true
 }
 
-const (
-	unlimitedRoutePriority = -1
-	dhcpRoutePriorityLimit = 200
-)
+const dhcpRoutePriorityLimit = 200
 
-// mgmtRouteCoveringPrefix returns the most-specific route that contains a
-// learned prefix. Only a route at least as broad as the learned prefix can
-// override it; a broader learned route does not override a more-specific route
-// and remains necessary for uncovered addresses.
-func mgmtRouteCoveringPrefix(
-	learned netip.Prefix,
-	routes []netlink.Route,
-	family int,
-) (netip.Prefix, netlink.Route, bool) {
-	return mgmtRouteCoveringPrefixAtPriority(learned, routes, family, unlimitedRoutePriority)
-}
-
+// mgmtRouteCoveringPrefixAtPriority returns the most-specific route at
+// Priority <= maxPriority (or any priority when maxPriority < 0) that contains
+// a learned prefix, using the shared classless covering predicate (#17329).
 func mgmtRouteCoveringPrefixAtPriority(
 	learned netip.Prefix,
 	routes []netlink.Route,

@@ -496,7 +496,14 @@ func (d *Daemon) applyMgmtVRFRoutesTo(nlh mgmtRouteProgrammer, leases []*dhcp.Le
 				mgmtVRFRouteInventory(nlh, netlink.FAMILY_V6, controlFabricLinks)
 		}
 		if operatorInventoryErr != nil {
-			if len(controlFabricInterfaces) > 0 && controlFabricInventoryErr == nil {
+			// Only leave operatorInventoryErr overridable when the node is
+			// positively proven standalone (cfg != nil && cfg.Chassis.Cluster == nil).
+			// When active config is unavailable, cluster mode is active, or
+			// control/fabric interfaces are present, promote the inventory
+			// failure into the non-overridable #11362 fence.
+			if needsControlFabricInventory &&
+				(cfg == nil || cfg.Chassis.Cluster != nil || len(controlFabricInterfaces) > 0) &&
+				controlFabricInventoryErr == nil {
 				controlFabricInventoryErr = operatorInventoryErr
 			}
 			slog.Warn("SECURITY: refusing DHCP routes because management-VRF "+

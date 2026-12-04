@@ -518,7 +518,10 @@ type FullConfig struct {
 	GenerateRoutes    []*config.GenerateRoute
 	DHCPRoutes        []DHCPRoute
 	// ConnectedRoutes carries optional same-VRF connected subnets for the
-	// shared classless route admission evaluator (#17329).
+	// shared classless route admission evaluator (#17329). Production currently
+	// enforces ClasslessGateConnected upstream in Daemon.collectDHCPRoutes;
+	// callers must not populate ConnectedRoutes alongside that upstream gate
+	// without deduplicating trust-override warnings.
 	ConnectedRoutes []RIBRoute
 	RIBRoutes       []RIBRoute
 	// RIBRouteInventoryFailed makes classless routes fail closed after an
