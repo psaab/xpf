@@ -171,6 +171,7 @@ xpf-userspace-dp	afxdp::coordinator::wg_control::kernel_path::tests::tunnel_rout
 xpf-userspace-dp	afxdp::coordinator::wg_control::kernel_path::tests::unparseable_inner_fails_closed_for_uncovered_transit_10527
 xpf-userspace-dp	afxdp::coordinator::wg_control::kernel_path::tests::unreadable_ingress_map_fails_closed_for_uncovered_transit_10527
 xpf-userspace-dp	afxdp::coordinator::wg_control::kernel_path::tests::v4_key_matches_the_shims_big_endian_parse_14323
+xpf-userspace-dp	afxdp::coordinator::wg_control::tests::dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::encap_and_send_full_mtu_v6_inner_sends_capped_16499
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::encapped_size_capped_pad_fits_standard_formula_rows_16499
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::failed_initiation_send_retains_pending_13665
@@ -1558,6 +1559,7 @@ xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::a_same_key
 xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::a_same_key_replacement_releases_the_predecessors_rows_9560
 xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::a_synced_delete_for_an_absent_session_honours_the_rows_other_owners_9560
 xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::a_tunnel_discriminator_alias_keeps_the_shared_row_until_its_last_owner_goes_9560
+xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::aliased_held_row_walk_restores_survivor_on_republish_and_empty_release_14650
 xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::aliased_pass_over_redirect_is_coalesced_and_restored_14650
 xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::aliased_redirect_release_restores_pass_for_survivor_14650
 xpf-userspace-dp	afxdp::session_glue::steering_row_owners_9560_tests::an_aliased_teardown_keeps_the_row_the_coordinator_holds_9560
