@@ -4,6 +4,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -61,12 +62,111 @@ func FeedEntryPathError(rawPath string) string {
 	}
 	ref, err := url.Parse(rawPath)
 	if err != nil {
-		return fmt.Sprintf("not a parseable URL path: %v", err)
+		return fmt.Sprintf("not a parseable URL path: %s", redactURLParseError(rawPath, err))
 	}
 	if ref.Scheme != "" || ref.Opaque != "" || ref.Host != "" || ref.User != nil {
 		return "not a plain relative path (scheme, opaque, or authority present)"
 	}
 	return ""
+}
+
+// redactURLParseError formats a URL parse / request-construction error without
+// echoing raw URL credentials (#19001). (*url.Error).Error() embeds the raw
+// URL verbatim, and net/url's inner cause can quote a credential-bearing
+// authority slice (e.g. a missing-'@' typo like "https://user:SECRET.example/"
+// yields `invalid port ":SECRET.example" after host`). Every embedded *url.Error
+// URL is rewritten through RedactURL; whenever RedactURL transforms the input,
+// quoted parser payloads in the inner cause are masked too so neither userinfo
+// nor query/fragment tokens survive into commit errors or lenient warnings.
+func redactURLParseError(raw string, err error) string {
+	return redactURLParseErrorDepth(raw, err, 0)
+}
+
+func redactURLParseErrorDepth(raw string, err error, depth int) string {
+	if err == nil {
+		return ""
+	}
+	if depth >= 4 {
+		return "URL parse error"
+	}
+	redactedRaw := RedactURL(raw)
+	rawChanged := raw != "" && redactedRaw != raw
+
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		target := ue.URL
+		if target == "" {
+			target = raw
+		}
+		redactedURL := RedactURL(target)
+		targetChanged := target != "" && redactedURL != target
+
+		cause := "URL parse error"
+		if ue.Err != nil {
+			var nested *url.Error
+			if errors.As(ue.Err, &nested) {
+				cause = redactURLParseErrorDepth(target, ue.Err, depth+1)
+			} else {
+				cause = ue.Err.Error()
+				if targetChanged {
+					cause = strings.ReplaceAll(cause, target, redactedURL)
+				}
+				if rawChanged {
+					cause = strings.ReplaceAll(cause, raw, redactedRaw)
+				}
+				if targetChanged || rawChanged {
+					cause = redactQuotedParsePayload(cause)
+				}
+			}
+		}
+		if ue.Op != "" {
+			return fmt.Sprintf("%s %q: %s", ue.Op, redactedURL, cause)
+		}
+		return fmt.Sprintf("%q: %s", redactedURL, cause)
+	}
+
+	msg := err.Error()
+	if rawChanged {
+		msg = strings.ReplaceAll(msg, raw, redactedRaw)
+		msg = redactQuotedParsePayload(msg)
+	}
+	return msg
+}
+
+// redactQuotedParsePayload replaces double-quoted substrings in a net/url
+// inner error once the corresponding URL is known to be credential-bearing,
+// matching pkg/rpm's urlParseErrClass16642 discipline (#19001).
+func redactQuotedParsePayload(text string) string {
+	if !strings.ContainsRune(text, '"') {
+		return text
+	}
+	var b strings.Builder
+	for {
+		open := strings.IndexByte(text, '"')
+		if open < 0 {
+			b.WriteString(text)
+			return b.String()
+		}
+		b.WriteString(text[:open])
+		closeIdx := -1
+		for i := open + 1; i < len(text); i++ {
+			switch text[i] {
+			case '\\':
+				i++ // skip the escaped byte
+			case '"':
+				closeIdx = i
+			}
+			if closeIdx >= 0 {
+				break
+			}
+		}
+		if closeIdx < 0 {
+			b.WriteString(SecretRedacted)
+			return b.String()
+		}
+		b.WriteString(SecretRedacted)
+		text = text[closeIdx+1:]
+	}
 }
 
 // IsPlaintextFeedURL reports whether url is a plaintext-http feed URL.
