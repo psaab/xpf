@@ -93,6 +93,10 @@ mod superseded_close_ha_leg_19026_tests;
 #[path = "restore_fence_19063_tests.rs"]
 mod restore_fence_19063_tests;
 
+#[cfg(test)]
+#[path = "rx_poll_epoch_19032_tests.rs"]
+mod rx_poll_epoch_19032_tests;
+
 // #13075 (D4-12): cold snapshot-rotation reconciliation (discriminator,
 // ancestry matchers, rematch/rebind walkers, the #6291/#6592 refresh seam,
 // #9856 export state) lives in reconcile.rs. `pub(super) use` keeps every
@@ -245,6 +249,14 @@ fn flush_session_deltas_loop(
     if event_stream_out_of_sync {
         sessions.set_delta_loss();
     }
+}
+
+/// #19032: advance a worker's monotonic RX-poll progress epoch, skipping 0 on
+/// wrap so 0 stays reserved for "never reached the binding sweep yet".
+#[inline]
+pub(super) fn next_rx_poll_epoch(prev: u64) -> u64 {
+    let next = prev.wrapping_add(1);
+    if next == 0 { 1 } else { next }
 }
 
 pub(crate) fn worker_loop(
@@ -558,6 +570,10 @@ pub(crate) fn worker_loop(
     // this worker's RX poll (one bound per run of held ticks), and parks a
     // blocked close at that bound (close_barrier.rs `CLOSE_PERMIT_BARRIER_NS`).
     let mut close_permit_barrier = close_barrier::ClosePermitBarrier::default();
+    // #19032: worker-local monotonic RX-poll progress counter. Published via
+    // one Relaxed store only after the binding sweep (`poll_binding`) runs,
+    // never before a pre-sweep `continue` such as `run_session_housekeeping`.
+    let mut rx_poll_epoch: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
         let loop_now_ns = monotonic_nanos();
         // #5468: reset the per-drain-cycle aggregate lossless-wedge latch. It is
@@ -1472,6 +1488,13 @@ pub(crate) fn worker_loop(
                 did_work = true;
             }
         }
+        // #19032: publish RX-poll progress after the binding sweep runs (even
+        // when 0 packets arrived). Any tick that `continue`d before the sweep
+        // (e.g. housekeeping barrier) skips this store while heartbeat still
+        // advances, letting the Go liveness tracker detect RX-starved workers
+        // without false-wedging idle ones.
+        rx_poll_epoch = next_rx_poll_epoch(rx_poll_epoch);
+        runtime_atomics.store_rx_poll_epoch(rx_poll_epoch);
         // #18520: relay the handshake transitions this sweep observed on
         // pairs split across workers (SYN-ACK on this worker, SYN on a
         // sibling, or the reverse) to the siblings, so the worker holding

@@ -1599,6 +1599,16 @@ impl super::Coordinator {
             .collect()
     }
 
+    /// #19032: per-worker monotonic RX-poll progress epochs, indexed in the
+    /// exact same worker order as [`Self::worker_heartbeats`].
+    pub fn worker_rx_poll_epochs(&self) -> Vec<u64> {
+        self.workers
+            .records()
+            .iter()
+            .map(|(_, rec)| rec.handle.runtime_atomics.rx_poll_epoch())
+            .collect()
+    }
+
     pub fn worker_count(&self) -> usize {
         self.workers.records().len()
     }
@@ -2014,6 +2024,7 @@ impl super::Coordinator {
                 crate::protocol::WorkerRuntimeStatus {
                     worker_id: *worker_id,
                     tid: handle.runtime_atomics.tid(),
+                    rx_poll_epoch: handle.runtime_atomics.rx_poll_epoch(),
                     wall_ns: s.wall_ns,
                     active_ns: s.active_ns,
                     idle_spin_ns: s.idle_spin_ns,

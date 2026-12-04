@@ -233,8 +233,16 @@ pub(crate) struct WorkerRuntimeWindow {
 /// #1311 round-2 finding); a single Release-store fence is
 /// insufficient to publish multiple Relaxed values as a coherent
 /// tuple.
-#[repr(align(64))]
+#[repr(C, align(64))]
 pub(crate) struct WorkerRuntimeAtomics {
+    /// #19032: per-worker monotonic RX-poll progress epoch, bumped via one
+    /// `Relaxed` store on every worker tick that executes the binding sweep
+    /// (`poll_binding`). Isolated on its own 64-byte cache line (offset 0,
+    /// followed by 56 bytes of padding) so per-tick hot writes never false-
+    /// share with the ~1s `publish()` / seqlock / `dead` / `holders_retired`
+    /// fields below or with sibling workers' `WorkerRuntimeAtomics`.
+    pub rx_poll_epoch: AtomicU64,
+    _pad_rx_poll_epoch: [u8; 56],
     pub wall_ns: AtomicU64,
     pub active_ns: AtomicU64,
     pub idle_spin_ns: AtomicU64,
@@ -350,6 +358,8 @@ pub(crate) struct WorkerRuntimeAtomics {
 impl WorkerRuntimeAtomics {
     pub fn new() -> Self {
         Self {
+            rx_poll_epoch: AtomicU64::new(0),
+            _pad_rx_poll_epoch: [0; 56],
             wall_ns: AtomicU64::new(0),
             active_ns: AtomicU64::new(0),
             idle_spin_ns: AtomicU64::new(0),
@@ -712,7 +722,28 @@ impl WorkerRuntimeAtomics {
     pub fn tid(&self) -> u64 {
         self.tid.load(Ordering::Relaxed)
     }
+
+    /// #19032: record the worker's monotonic RX-poll progress epoch from the
+    /// binding sweep. Single-writer (owning worker thread), single `Relaxed`
+    /// store on a dedicated cache line — zero RMW, zero locks, zero allocs.
+    #[inline]
+    pub fn store_rx_poll_epoch(&self, epoch: u64) {
+        self.rx_poll_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    /// #19032: read the worker's monotonic RX-poll progress epoch.
+    #[inline]
+    pub fn rx_poll_epoch(&self) -> u64 {
+        self.rx_poll_epoch.load(Ordering::Relaxed)
+    }
 }
+
+// #19032: pin the cache-line isolation invariant at compile time so the hot
+// per-tick `rx_poll_epoch` store can never false-share with the ~1s publish /
+// seqlock / coordinator-read fields or with sibling workers' structs.
+const _: () = assert!(std::mem::align_of::<WorkerRuntimeAtomics>() == 64);
+const _: () = assert!(std::mem::offset_of!(WorkerRuntimeAtomics, rx_poll_epoch) == 0);
+const _: () = assert!(std::mem::offset_of!(WorkerRuntimeAtomics, wall_ns) == 64);
 
 impl Default for WorkerRuntimeAtomics {
     fn default() -> Self {

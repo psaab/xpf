@@ -85,6 +85,18 @@ type helperStatusClock struct {
 	elapsedAt atomic.Int64
 }
 
+// workerRXPollTrack tracks one worker's monotonic RX-poll progress epoch
+// across answered statuses (#19032). A healthy idle worker still sweeps
+// poll_binding at least once per millisecond (~1000x/s), so its epoch advances
+// between every status poll even with 0 RX packets. A worker that keeps
+// stamping heartbeat while skipping poll_binding (e.g., via a pre-sweep
+// continue) holds a constant epoch while heartbeat stays fresh.
+type workerRXPollTrack struct {
+	initialized  bool
+	lastEpoch    uint64
+	stalledSince time.Time
+}
+
 // helperLivenessTracker holds the round-trip and heartbeat evidence for ONE
 // helper generation. Its mutex is a leaf: nothing else is locked under it.
 type helperLivenessTracker struct {
@@ -118,6 +130,18 @@ type helperLivenessTracker struct {
 	hbOldestIdx  int
 	frozenStreak int
 	lastStatusAt time.Time
+
+	// #19032: per-worker RX-poll progress epoch stall tracking, evaluated only
+	// at answered statuses while forwarding is armed and the helper publishes
+	// worker_rx_poll_epochs. Uses the same confirmation streak and duration
+	// bounds as heartbeat freeze so a polling gap or transient blip cannot
+	// false-trigger, while an RX-starved worker with a fresh heartbeat demotes
+	// at helperWorkerFrozenAfter and kills at helperWorkerFrozenKillAfter.
+	rxPollWorkers []workerRXPollTrack
+	rxStallOldest time.Duration
+	rxStallIdx    int
+	rxStallEpoch  uint64
+	rxStallStreak int
 
 	// suspected verdict with hysteresis
 	reason         string // why the verdict is raised, for the transition log
@@ -191,6 +215,8 @@ func (t *helperLivenessTracker) resetWithGrace(gen uint64, now time.Time, inheri
 	t.silentTrips = 0
 	t.silentSince = time.Time{}
 	t.hbOldest, t.hbOldestIdx, t.frozenStreak, t.lastStatusAt = 0, -1, 0, time.Time{}
+	t.rxPollWorkers = nil
+	t.rxStallOldest, t.rxStallIdx, t.rxStallEpoch, t.rxStallStreak = 0, -1, 0, 0
 	t.inherited = inheritNotReady
 	t.forwardingReadySeen = false
 	t.suspected = inheritNotReady
@@ -240,6 +266,8 @@ func (t *helperLivenessTracker) retireGeneration(keepInherited bool) bool {
 	t.lastAnswer = time.Time{} // no live generation: the answer age is undefined, not growing
 	t.silentSince, t.silentTrips = time.Time{}, 0
 	t.hbOldest, t.hbOldestIdx, t.frozenStreak = 0, -1, 0
+	t.rxPollWorkers = nil
+	t.rxStallOldest, t.rxStallIdx, t.rxStallEpoch, t.rxStallStreak = 0, -1, 0, 0
 	if !preserveInherited {
 		t.suspected, t.inherited = false, false
 		t.graceUntil = time.Time{}
@@ -307,6 +335,14 @@ func (t *helperLivenessTracker) noteRoundTrip(gen uint64, start, end time.Time, 
 // noteStatus records an answered status and its worker heartbeats. A raw
 // ForwardingArmed report does not prove dataplane forwarding readiness.
 func (t *helperLivenessTracker) noteStatus(gen uint64, now time.Time, heartbeats []time.Time, forwardingArmed bool) {
+	t.noteStatusWithRXEpochs(gen, now, heartbeats, nil, forwardingArmed)
+}
+
+// noteStatusWithRXEpochs records an answered status, its worker heartbeats,
+// and (when published by the helper) its per-worker RX-poll progress epochs
+// (#19032). Older helpers omit rxPollEpochs (empty/nil); RX-stall tracking
+// stays dormant in that case.
+func (t *helperLivenessTracker) noteStatusWithRXEpochs(gen uint64, now time.Time, heartbeats []time.Time, rxPollEpochs []uint64, forwardingArmed bool) {
 	t.mu.Lock()
 	defer t.unlockAndFlush()
 	if gen != t.gen || t.retired {
@@ -338,7 +374,42 @@ func (t *helperLivenessTracker) noteStatus(gen uint64, now time.Time, heartbeats
 	} else {
 		t.frozenStreak = 0
 	}
-	if t.frozenWorkerLocked() >= 0 {
+
+	// #19032: per-worker RX-poll progress tracking. Disarmed workers are parked
+	// and legacy helpers omit worker_rx_poll_epochs — both reset stall state.
+	if !forwardingArmed || len(rxPollEpochs) == 0 {
+		t.rxPollWorkers = nil
+		t.rxStallOldest, t.rxStallIdx, t.rxStallEpoch, t.rxStallStreak = 0, -1, 0, 0
+	} else {
+		if len(t.rxPollWorkers) != len(rxPollEpochs) {
+			t.rxPollWorkers = make([]workerRXPollTrack, len(rxPollEpochs))
+		}
+		t.rxStallOldest, t.rxStallIdx, t.rxStallEpoch = 0, -1, 0
+		for i, epoch := range rxPollEpochs {
+			if i < len(heartbeats) && heartbeats[i].IsZero() {
+				// Worker has not yet published a heartbeat; reset its baseline.
+				t.rxPollWorkers[i] = workerRXPollTrack{}
+				continue
+			}
+			w := &t.rxPollWorkers[i]
+			if !w.initialized || epoch != w.lastEpoch {
+				w.initialized = true
+				w.lastEpoch = epoch
+				w.stalledSince = now
+				continue
+			}
+			if age := now.Sub(w.stalledSince); age > t.rxStallOldest {
+				t.rxStallOldest, t.rxStallIdx, t.rxStallEpoch = age, i, epoch
+			}
+		}
+		if t.rxStallOldest >= helperWorkerFrozenAfter {
+			t.rxStallStreak++
+		} else {
+			t.rxStallStreak = 0
+		}
+	}
+
+	if t.frozenWorkerLocked() >= 0 || t.rxStalledWorkerLocked() >= 0 {
 		t.healthySince, t.healthyTrips = time.Time{}, 0
 	}
 	t.evaluateLocked(now)
@@ -396,6 +467,16 @@ func (t *helperLivenessTracker) frozenWorkerLocked() int {
 	return t.hbOldestIdx
 }
 
+// rxStalledWorkerLocked returns the index of the worker whose RX-poll progress
+// epoch has not advanced for at least helperWorkerFrozenAfter across
+// helperWorkerFrozenStatuses consecutive answered statuses (#19032), or -1.
+func (t *helperLivenessTracker) rxStalledWorkerLocked() int {
+	if t.rxStallStreak < helperWorkerFrozenStatuses {
+		return -1
+	}
+	return t.rxStallIdx
+}
+
 func (t *helperLivenessTracker) silenceSpanLocked(now time.Time) time.Duration {
 	if t.silentSince.IsZero() || t.silentTrips < helperWedgeMinSilentTrips {
 		return 0
@@ -414,6 +495,8 @@ func (t *helperLivenessTracker) evaluateLocked(now time.Time) {
 		reason = fmt.Sprintf("no control request answered for %s over %d round trips", span.Round(100*time.Millisecond), t.silentTrips)
 	} else if i := t.frozenWorkerLocked(); i >= 0 {
 		reason = fmt.Sprintf("worker %d heartbeat %s old", i, t.hbOldest.Round(100*time.Millisecond))
+	} else if i := t.rxStalledWorkerLocked(); i >= 0 {
+		reason = fmt.Sprintf("worker %d rx poll epoch stalled at %d for %s (heartbeat fresh)", i, t.rxStallEpoch, t.rxStallOldest.Round(100*time.Millisecond))
 	}
 	if reason != "" {
 		if !t.suspected {
@@ -467,6 +550,9 @@ func (t *helperLivenessTracker) killDue(now time.Time) (bool, time.Duration) {
 	if t.frozenWorkerLocked() >= 0 {
 		frozen = t.hbOldest
 	}
+	if t.rxStalledWorkerLocked() >= 0 && t.rxStallOldest > frozen {
+		frozen = t.rxStallOldest
+	}
 	if span < helperWedgeMinSpan && frozen < helperWorkerFrozenKillAfter {
 		return false, max(span, frozen)
 	}
@@ -486,6 +572,9 @@ func (t *helperLivenessTracker) killReason(now time.Time) string {
 	}
 	if i := t.frozenWorkerLocked(); i >= 0 {
 		return fmt.Sprintf("worker %d heartbeat %s old", i, t.hbOldest.Round(time.Second))
+	}
+	if i := t.rxStalledWorkerLocked(); i >= 0 {
+		return fmt.Sprintf("worker %d rx poll epoch stalled at %d for %s (heartbeat fresh)", i, t.rxStallEpoch, t.rxStallOldest.Round(time.Second))
 	}
 	return "unknown"
 }

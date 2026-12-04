@@ -445,6 +445,7 @@ pub(crate) fn run() -> Result<(), String> {
             neighbor_replace_applied: None,
             route_entries: 0,
             worker_heartbeats: Vec::new(),
+            worker_rx_poll_epochs: Vec::new(),
             worker_runtime: Vec::new(),
             cos_no_owner_binding_drops_total: 0,
             neighbor_warm_drops_total: 0,

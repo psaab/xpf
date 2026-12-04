@@ -706,9 +706,10 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 			pollResultTime := time.Now()
 			if pollErr == nil {
 				m.noteStatusPollResultLocked(nil, pollResultTime)
-				// #18685: worker heartbeats and the arm state feed the
-				// frozen-worker and post-kill parts of the wedge verdict.
-				m.noteHelperStatus(pollProcGen, pollReturnedAt, status.WorkerHeartbeats, status.ForwardingArmed)
+				// #18685/#19032: worker heartbeats, RX-poll progress epochs, and the
+				// arm state feed the frozen-worker, RX-stall, and post-kill parts of
+				// the wedge verdict.
+				m.noteHelperStatusWithRXEpochs(pollProcGen, pollReturnedAt, status.WorkerHeartbeats, status.WorkerRXPollEpochs, status.ForwardingArmed)
 			} else if errors.Is(pollErr, errStatusDecode) {
 				// #18293: answered but undecodable. Surface it as a decode
 				// error and never kill: the helper provably answered.
