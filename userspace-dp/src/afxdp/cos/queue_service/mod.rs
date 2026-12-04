@@ -85,7 +85,7 @@ mod settle;
 mod waterfill;
 use residual::{
     build_colocated_nonexact_turn_batch, nonexact_surplus_budget_under_exact_demand,
-    NonExactSurplusBudget,
+    reserve_nonexact_surplus_for_candidate, NonExactSurplusBudget,
 };
 #[cfg(test)]
 use residual::residual_rate_and_burst;

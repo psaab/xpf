@@ -495,6 +495,35 @@ fn apply_cos_send_result_debits_shared_residual_surplus_budget() {
         after,
         "zero-byte settlement must refund 100% of the reservation"
     );
+
+    // #19144 root-teardown guard: even if the root interface disappears from
+    // `cos_interfaces` before settlement, unused reserved bytes MUST still be
+    // refunded to `shared_exact_backlog`.
+    let teardown_res = shared_exact_backlog.reserve_residual_surplus_budget(
+        1_000_001,
+        residual_rate,
+        residual_burst,
+        1500,
+        3000,
+    );
+    assert_eq!(teardown_res.reserved_bytes, 3000);
+    binding.cos.cos_interfaces.remove(&42);
+    apply_cos_send_result(
+        &mut binding,
+        42,
+        1,
+        CoSServicePhase::Surplus,
+        3000,
+        teardown_res,
+        1500,
+        1,
+        std::collections::VecDeque::new(),
+    );
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst),
+        after - 1500,
+        "root teardown before apply_cos_send_result must still refund reserved - sent_bytes"
+    );
 }
 
 #[test]
@@ -597,6 +626,34 @@ fn apply_cos_prepared_result_debits_shared_residual_surplus_budget() {
         shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst),
         after,
         "zero-byte prepared settlement must refund 100% of the reservation"
+    );
+
+    // #19144 root-teardown guard (prepared variant): removing the root from
+    // `cos_interfaces` before settlement must still refund reserved - sent_bytes.
+    let teardown_res = shared_exact_backlog.reserve_residual_surplus_budget(
+        1_000_001,
+        residual_rate,
+        residual_burst,
+        1500,
+        3000,
+    );
+    assert_eq!(teardown_res.reserved_bytes, 3000);
+    binding.cos.cos_interfaces.remove(&42);
+    apply_cos_prepared_result(
+        &mut binding,
+        42,
+        1,
+        CoSServicePhase::Surplus,
+        3000,
+        teardown_res,
+        1500,
+        1,
+        std::collections::VecDeque::new(),
+    );
+    assert_eq!(
+        shared_exact_backlog.residual_surplus_budget(1_000_001, residual_rate, residual_burst),
+        after - 1500,
+        "root teardown before apply_cos_prepared_result must still refund reserved - sent_bytes"
     );
 }
 

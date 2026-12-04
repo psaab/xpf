@@ -824,14 +824,14 @@ pub(in crate::afxdp) fn refund_unused_residual_surplus(
     reservation: ResidualSurplusReservation,
     sent_bytes: u64,
 ) {
-    let unused = reservation.reserved_bytes.saturating_sub(sent_bytes);
+    let unused = u64::from(reservation.reserved_bytes).saturating_sub(sent_bytes);
     if unused > 0
         && let Some(backlog) = shared_exact_backlog
     {
         backlog.refund_residual_surplus_budget(
             unused,
             reservation.generation,
-            reservation.burst_bytes,
+            u64::from(reservation.burst_bytes),
         );
     }
 }
