@@ -1,10 +1,6 @@
 package nftables
 
 import (
-	"fmt"
-	"strconv"
-	"strings"
-
 	"github.com/psaab/xpf/pkg/appid"
 )
 
@@ -60,29 +56,6 @@ func Lo0PortFallbackProtocols() []uint8 {
 		}
 	}
 	return out
-}
-
-// Lo0PortFallbackL4ProtoExpr renders the nft TEXT form of the same guard, in the
-// numeric spelling #3436 requires (nft does not understand this project's Junos
-// protocol aliases, and a raw alias is a parse error that rejects the whole
-// atomic table).
-//
-// Returns "" when the protocol set cannot be resolved, which the caller must
-// treat as "emit nothing" — an unresolvable fallback is a bug in the SSOT, not
-// an operator input, and a malformed predicate would reject the entire ruleset.
-func Lo0PortFallbackL4ProtoExpr() string {
-	nums := Lo0PortFallbackProtocols()
-	if len(nums) == 0 {
-		return ""
-	}
-	if len(nums) == 1 {
-		return "meta l4proto " + strconv.Itoa(int(nums[0]))
-	}
-	parts := make([]string, 0, len(nums))
-	for _, n := range nums {
-		parts = append(parts, strconv.Itoa(int(n)))
-	}
-	return fmt.Sprintf("meta l4proto { %s }", strings.Join(parts, ", "))
 }
 
 // Lo0NeedsPortProtocolFallback reports whether a term compares a transport port

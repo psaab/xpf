@@ -360,7 +360,7 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 		xnft.Lo0TermComparesPort(term.SourcePorts, term.DestinationPorts,
 			term.SourcePortsExcept, term.DestPortsExcept),
 	) {
-		if expr := xnft.Lo0PortFallbackL4ProtoExpr(); expr != "" {
+		if expr := lo0PortFallbackL4ProtoExpr(); expr != "" {
 			parts = append(parts, expr)
 		}
 	}
@@ -661,4 +661,23 @@ func nftRulesFromTerm(term *config.FirewallFilterTerm, family string, prefixList
 		action = "drop"
 	}
 	return []string{joinNftFields(match, modStr, action)}
+}
+
+// lo0PortFallbackL4ProtoExpr renders the nft TEXT form of the #9953 port
+// protocol fallback guard in numeric spelling (#3436). It lives beside its
+// sole (text-oracle) consumer rather than in pkg/nftables (#17324) so the
+// production netlink package never emits nft text syntax.
+func lo0PortFallbackL4ProtoExpr() string {
+	nums := xnft.Lo0PortFallbackProtocols()
+	if len(nums) == 0 {
+		return ""
+	}
+	if len(nums) == 1 {
+		return "meta l4proto " + strconv.Itoa(int(nums[0]))
+	}
+	parts := make([]string, 0, len(nums))
+	for _, n := range nums {
+		parts = append(parts, strconv.Itoa(int(n)))
+	}
+	return "meta l4proto { " + strings.Join(parts, ", ") + " }"
 }

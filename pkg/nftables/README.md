@@ -107,7 +107,16 @@ host path. Three test layers pin this:
   exemption-widen that preserves the global union) assert the netlink dump
   or per-rule iifname scope DIVERGES from the oracle. A dedicated
   `lo0_unrepresentable_port_fails_closed` sub-case asserts BOTH sides fail
-  CLOSED on a port token nft cannot resolve. **Runs where `nft` exists;
+  CLOSED on a port token nft cannot resolve. **Shared-derivation boundary
+  (#17324):** for the reviewed derivations the text oracle shares with
+  `pkg/nftables` (and passes through `toNftViews`), a bare diff proves
+  rendering parity only; see the canonical `"T1 proves rendering only for"`
+  table in `pkg/daemon/README.md`, guarded by
+  `TestOracleSharesOnlyAllowlistedDerivations`
+  (`pkg/daemon/daemon_nft_oracle_independence_test.go`), with independent
+  config/spec-driven property cells in `TestNftNetlinkParity`,
+  `pkg/daemon/daemon_nft_oracle_independence_test.go`, and
+  `oracle_shared_derivation_property_test.go`. **Runs where `nft` exists;
   SKIPs with a logged reason otherwise** (no silent caps).
 - **T1b golden expr** (`netlink_golden_test.go`): per-construct
   `[]expr.Any` asserted against goldens DERIVED FROM nft-text semantics

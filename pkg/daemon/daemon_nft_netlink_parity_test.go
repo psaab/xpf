@@ -21,6 +21,27 @@ package daemon
 // The production converter in daemon_nft_netlink.go maps daemon dpuserspace
 // views/programs/terms to pkg/nftables specs. This test exercises that converter
 // while comparing the resulting ruleset with the retained exec-`nft` oracle.
+//
+// SHARED-DERIVATION BOUNDARY (#17324 / R4-Q30-03):
+// The oracle calls a small reviewed allowlist of shared pkg/nftables rule
+// derivation helpers (HostInboundStaleReplyGuardRules,
+// HostInboundStaleReplyFenceRules, HostInboundScreenFloodRules,
+// CanonicalHostInputFenceOverlay, Lo0NeedsPortProtocolFallback,
+// Lo0TermComparesPort, Lo0PortFallbackProtocols) and feeds the first three
+// through the same toNftViews() converter. For those constructs a bare
+// oracle-vs-netlink diff proves RENDERING parity only — a common-mode bug in
+// the helper or in toNftViews would cancel out. See the "T1 proves rendering
+// only for" table in pkg/daemon/README.md for the canonical inventory.
+//
+// Three layers close that blind spot:
+//   1. TestOracleSharesOnlyAllowlistedDerivations (daemon_nft_oracle_independence_test.go)
+//      enforces the exact AST allowlist across daemon_nft*.go and this file.
+//   2. The property_*_from_config subtests below assert config-derived security
+//      properties directly on BOTH the oracle kernel dump and the netlink kernel
+//      dump without calling any shared pkg/nftables derivation helper.
+//   3. Pure-unit property cells in daemon_nft_oracle_independence_test.go and
+//      pkg/nftables/oracle_shared_derivation_property_test.go pin both sides
+//      even without a netns.
 
 import (
 	"github.com/psaab/xpf/internal/testguard"
@@ -877,6 +898,122 @@ func runNftNetlinkParityInner(t *testing.T) {
 				"the parity gate would miss a metric-blindness fail-open")
 		}
 	})
+
+	// #17324 / R4-Q30-03: Independent config-driven PROPERTY cells on BOTH
+	// kernel dumps (oracle and netlink). A bare diff cannot detect a common-mode
+	// defect in the shared pkg/nftables derivation helpers or in toNftViews;
+	// these subtests derive expected properties directly from *config.Config so
+	// deleting stale-reply guards, flood screens, overlay drops, or lo0 port
+	// fallback turns T1 itself RED.
+	t.Run("property_host_inbound_flood_screens_and_stale_reply_from_config", func(t *testing.T) {
+		cfg := configPropertyHostInboundFixture()
+		cfgViews := dpuserspace.BuildZoneHostInboundViews(cfg)
+		cfgUnzonedV4, cfgUnzonedV6 := dpuserspace.BuildUnzonedHostInboundAddrs(cfg)
+		cfgOracle := buildHostInboundFilterPayload(cfgViews, cfgUnzonedV4, cfgUnzonedV6, nil, nil, true)
+		cfgSpec := toNftHostInboundSpec(cfgViews, cfgUnzonedV4, cfgUnzonedV6, nil, nil, nil, true)
+		dumpOracle, dumpNetlink, _, _ := parityCheckDumps(t, xnft.HostInboundTableName, cfgOracle, func() error {
+			return inst.InstallHostInbound(cfgSpec)
+		})
+		for _, side := range []struct {
+			name string
+			dump string
+		}{{"oracle-kernel-dump", dumpOracle}, {"netlink-kernel-dump", dumpNetlink}} {
+			rules := extractInputChainRules(side.dump)
+			assertFloodScreenPropertyFromConfig(t, side.name, cfg, rules)
+			assertStaleReplySteadyStatePropertyFromConfig(t, side.name, rules)
+		}
+	})
+
+	t.Run("property_fence_stale_reply_from_config", func(t *testing.T) {
+		cfg := configPropertyHostInboundFixture()
+		cfgViews := dpuserspace.BuildZoneHostInboundViews(cfg)
+		cfgUnzonedV4, cfgUnzonedV6 := dpuserspace.BuildUnzonedHostInboundAddrs(cfg)
+
+		fenceOracle := buildHostInboundFencePayload(cfgViews, cfgUnzonedV4, cfgUnzonedV6, nil, nil, nil, nil, dhcpBackstopLists{})
+		fenceSpec := xnft.FenceSpec{Views: toNftViews(cfgViews), UnzonedV4: cfgUnzonedV4, UnzonedV6: cfgUnzonedV6}
+		dumpOracle, dumpNetlink, _, _ := parityCheckDumps(t, xnft.HostInboundTableName, fenceOracle, func() error {
+			return inst.InstallColdBootFence(fenceSpec)
+		})
+		allV4 := []string{"198.51.100.1", "198.51.101.1", "198.51.102.1"}
+		allV6 := []string{"2001:db8:100::1", "2001:db8:101::1", "2001:db8:102::1"}
+		for _, side := range []struct {
+			name string
+			dump string
+		}{{"cold-boot-oracle-kernel-dump", dumpOracle}, {"cold-boot-netlink-kernel-dump", dumpNetlink}} {
+			assertStaleReplyFenceProperty(t, side.name, extractInputChainRules(side.dump), allV4, allV6)
+		}
+
+		gapOracle := buildHostInboundGapFencePayload(cfgViews, cfgUnzonedV4, cfgUnzonedV6, nil, nil, nil, nil, nil, nil, nil, dhcpBackstopLists{}, nil, nil)
+		gapSpec := xnft.GapFenceSpec{Views: toNftViews(cfgViews), UncoveredV4: cfgUnzonedV4, UncoveredV6: cfgUnzonedV6}
+		gapDumpOracle, gapDumpNetlink, _, _ := parityCheckDumps(t, xnft.HostInboundGapTableName, gapOracle, func() error {
+			return inst.InstallGapFence(gapSpec)
+		})
+		for _, side := range []struct {
+			name string
+			dump string
+		}{{"gap-fence-oracle-kernel-dump", gapDumpOracle}, {"gap-fence-netlink-kernel-dump", gapDumpNetlink}} {
+			assertStaleReplyFenceProperty(t, side.name, extractInputChainRules(side.dump), cfgUnzonedV4, cfgUnzonedV6)
+		}
+	})
+
+	t.Run("property_host_input_fence_overlay_canonical", func(t *testing.T) {
+		cfg := configPropertyHostInboundFixture()
+		cfgViews := dpuserspace.BuildZoneHostInboundViews(cfg)
+		overlay := &xnft.HostInputFenceOverlay{
+			MasterSet: []string{"vrf-b", "vrf-a", "vrf-b"},
+			MasterSlavePairs: []xnft.HostInputFencePair{
+				{Master: "vrf-c", Slave: "ge-2"},
+				{Master: "vrf-c", Slave: "ge-1"},
+				{Master: "vrf-c", Slave: "ge-2"},
+			},
+			Generation: 7,
+			State:      "closed",
+		}
+		ovOracle := buildHostInboundFilterPayloadWithOverlay(cfgViews, nil, nil, nil, nil, true, overlay, nil, nil, dhcpBackstopLists{})
+		ovSpec := toNftHostInboundSpecWithOverlay(cfgViews, nil, nil, nil, nil, nil, true, overlay)
+		_, _, iifOracle, iifNetlink := parityCheckDumps(t, xnft.HostInboundTableName, ovOracle, func() error {
+			return inst.InstallHostInbound(ovSpec)
+		})
+		// Per-rule netlink scopes (byte-exact even for anonymous ifname sets):
+		// verify the deduplicated canonical head rules exist on both sides.
+		for _, side := range []struct {
+			name   string
+			scopes []string
+		}{{"overlay-oracle-iif", iifOracle}, {"overlay-netlink-iif", iifNetlink}} {
+			wantScopes := map[string]int{
+				"vrf-c;sdif:ge-1": 0,
+				"vrf-c;sdif:ge-2": 0,
+				"vrf-a,vrf-b":     0,
+			}
+			for _, sc := range side.scopes {
+				if _, tracked := wantScopes[sc]; tracked {
+					wantScopes[sc]++
+				}
+			}
+			for sc, count := range wantScopes {
+				if count != 1 {
+					t.Errorf("%s: expected canonical overlay scope %q exactly once, got %d (all scopes: %v)",
+						side.name, sc, count, side.scopes)
+				}
+			}
+		}
+	})
+
+	t.Run("property_lo0_port_fallback_from_config", func(t *testing.T) {
+		lo0Cfg := configPropertyLo0FallbackFixture()
+		lo0Oracle := buildLo0FilterPayload(lo0Cfg, "lo0-v4", "lo0-v6")
+		lo0Spec := toNftLo0Spec(lo0Cfg, "lo0-v4", "lo0-v6")
+		dumpOracle, dumpNetlink, _, _ := parityCheckDumps(t, xnft.Lo0TableName, lo0Oracle, func() error {
+			_, err := inst.InstallLo0(lo0Spec)
+			return err
+		})
+		for _, side := range []struct {
+			name string
+			dump string
+		}{{"lo0-oracle-kernel-dump", dumpOracle}, {"lo0-netlink-kernel-dump", dumpNetlink}} {
+			assertLo0PortFallbackProperty(t, side.name, extractInputChainRules(side.dump))
+		}
+	})
 }
 
 // stripOneCounterRef removes the FIRST `counter name "<n>"` reference from an nft
@@ -896,17 +1033,22 @@ var counterRefRe = regexp.MustCompile(`counter name "[^"]*" `)
 
 func parityCheck(t *testing.T, table, oracleText string, install func() error) {
 	t.Helper()
+	parityCheckDumps(t, table, oracleText, install)
+}
+
+func parityCheckDumps(t *testing.T, table, oracleText string, install func() error) (dumpOracle, dumpNetlink string, iifOracle, iifNetlink []string) {
+	t.Helper()
 	nftDeleteTableBestEffort(table)
 	nftLoad(t, oracleText)
-	dumpOracle := nftListNormalized(t, table)
-	iifOracle := iifnameScopeByRule(t, table)
+	dumpOracle = nftListNormalized(t, table)
+	iifOracle = iifnameScopeByRule(t, table)
 	nftDeleteTableBestEffort(table)
 
 	if err := install(); err != nil {
 		t.Fatalf("netlink install failed: %v", err)
 	}
-	dumpNetlink := nftListNormalized(t, table)
-	iifNetlink := iifnameScopeByRule(t, table)
+	dumpNetlink = nftListNormalized(t, table)
+	iifNetlink = iifnameScopeByRule(t, table)
 	nftDeleteTableBestEffort(table)
 
 	if dumpOracle != dumpNetlink {
@@ -922,6 +1064,7 @@ func parityCheck(t *testing.T, table, oracleText string, install func() error) {
 		t.Errorf("IIFNAME PER-RULE SCOPE DIFF for %s (netlink diverged from the exec-nft oracle):\n"+
 			"--- oracle per-rule iifname ---\n%v\n--- netlink ---\n%v", table, iifOracle, iifNetlink)
 	}
+	return dumpOracle, dumpNetlink, iifOracle, iifNetlink
 }
 
 func nftLoad(t *testing.T, payload string) {

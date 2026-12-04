@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -125,19 +126,24 @@ func TestOracleDoesNotNarrowAPortlessTerm_9953(t *testing.T) {
 }
 
 // The two render paths must agree on the TEXT and the NUMBERS, not merely both
-// "have a guard". They are driven from one SSOT in pkg/nftables precisely so
-// this cannot drift; this cell is what would notice if someone re-derived it.
+// "have a guard". The numeric protocol set lives in pkg/nftables
+// (Lo0PortFallbackProtocols), and lo0PortFallbackL4ProtoExpr renders its nft
+// text form right beside the text oracle (#17324).
 func TestBothRenderPathsUseTheSameFallback_9953(t *testing.T) {
 	got := rulesForTerm9953(t, &config.FirewallFilterTerm{
 		Name: "ssh", DestinationPorts: []string{"22"}, Action: config.FilterActionAccept,
 	})
-	want := xnft.Lo0PortFallbackL4ProtoExpr()
+	want := lo0PortFallbackL4ProtoExpr()
 	if want == "" {
-		t.Fatal("premise: the shared fallback expression resolved to empty")
+		t.Fatal("premise: the fallback expression resolved to empty")
+	}
+	for _, proto := range xnft.Lo0PortFallbackProtocols() {
+		if !strings.Contains(want, strconv.Itoa(int(proto))) {
+			t.Errorf("#9953: oracle fallback text %q omits protocol %d from Lo0PortFallbackProtocols", want, proto)
+		}
 	}
 	if !strings.Contains(got, want) {
-		t.Errorf("#9953: the oracle did not emit the SHARED fallback expression %q. Both render "+
-			"paths take it from pkg/nftables so they agree by construction; a hand-written copy "+
-			"here is how they drift.\ngot: %q", want, got)
+		t.Errorf("#9953: the oracle did not emit the fallback expression %q rendered from "+
+			"pkg/nftables.Lo0PortFallbackProtocols.\ngot: %q", want, got)
 	}
 }

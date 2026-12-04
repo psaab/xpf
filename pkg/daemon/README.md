@@ -3963,6 +3963,27 @@ never lock an operator out of a remote box it manages.
   `hostInboundEnforced` (#5790), and the cold-boot / coverage-gap fences still
   install fail-closed (#5644/#5789).
 
+  **T1 proves rendering only for shared derivations (#17324 / R4-Q30-03).**
+  Where the text oracle (`daemon_nft.go`, `daemon_nft_term_lower.go`) calls a
+  shared `pkg/nftables` derivation helper — or feeds it through the shared
+  `toNftViews` converter (`daemon_nft_netlink.go`) — a bare oracle-vs-netlink
+  diff is common-mode and proves **rendering parity only**, NOT semantic
+  independence. The exact allowlist of shared helpers (naming formatters plus
+  the reviewed derivations below) is enforced by AST census
+  (`TestOracleSharesOnlyAllowlistedDerivations` in
+  `daemon_nft_oracle_independence_test.go`), and every reviewed shared
+  derivation is pinned independently from `*config.Config` / spec inputs
+  (never calling the helper to compute expected rules) on BOTH sides:
+
+  | Shared symbol (oracle call site) | Why it is shared | Independent semantic proof (not calling the helper) |
+  |---|---|---|
+  | `toNftViews` (`daemon_nft.go` → stale-reply & flood-screen calls) | Feeds `pkg/nftables` view-shaped helpers without duplicating the view struct across packages | `TestHostInboundFloodScreenPropertyFromConfig` + `TestHostInboundStaleReplyGuardPropertyFromConfig` (`daemon_nft_oracle_independence_test.go`) and `TestNftNetlinkParity/property_*_from_config` (`daemon_nft_netlink_parity_test.go`) derive expectations directly from `*config.Config` |
+  | `xnft.HostInboundStaleReplyGuardRules` (`daemon_nft.go`, steady-state & gap fence) | Single catalog-to-rule derivation shared with the #5566/#9506 conntrack flush matchers (`pkg/nftables/stale_reply_catalog.go`) | `TestHostInboundStaleReplyGuardPropertyFromConfig` (`daemon_nft_oracle_independence_test.go`), `TestNftNetlinkParity/property_host_inbound_flood_screens_and_stale_reply_from_config` + `property_fence_stale_reply_from_config` (`daemon_nft_netlink_parity_test.go`), `TestNetlinkHostInboundStaleReplyGuardProperty` (`pkg/nftables/oracle_shared_derivation_property_test.go`) |
+  | `xnft.HostInboundStaleReplyFenceRules` (`daemon_nft.go`, cold-boot fence) | Shares the all-services-denied catalog derivation with `pkg/nftables/stale_reply_catalog.go` | `TestHostInboundStaleReplyGuardPropertyFromConfig` (`daemon_nft_oracle_independence_test.go`), `TestNftNetlinkParity/property_fence_stale_reply_from_config` (`daemon_nft_netlink_parity_test.go`), `TestNetlinkHostInboundStaleReplyGuardProperty` (`pkg/nftables/oracle_shared_derivation_property_test.go`) |
+  | `xnft.HostInboundScreenFloodRules` (`daemon_nft.go`) | Single per-zone/per-family threshold coalescing and 8× aggregate ceiling (`pkg/nftables/host_inbound_screens.go`) | `TestHostInboundFloodScreenPropertyFromConfig` (`daemon_nft_oracle_independence_test.go`), `TestNftNetlinkParity/property_host_inbound_flood_screens_and_stale_reply_from_config` (`daemon_nft_netlink_parity_test.go`), `TestNetlinkHostInboundFloodScreenProperty` (`pkg/nftables/oracle_shared_derivation_property_test.go`) |
+  | `xnft.CanonicalHostInputFenceOverlay` (`daemon_nft.go`) | Canonical master/slave sorting and deduplication shared with overlay readback (`pkg/nftables/netlink_spec.go`) | `TestHostInputFenceOverlayCanonicalProperty` (`daemon_nft_oracle_independence_test.go`), `TestNftNetlinkParity/property_host_input_fence_overlay_canonical` (`daemon_nft_netlink_parity_test.go`), `TestNetlinkHostInputFenceOverlayCanonicalProperty` (`pkg/nftables/oracle_shared_derivation_property_test.go`) |
+  | `xnft.Lo0NeedsPortProtocolFallback`, `xnft.Lo0TermComparesPort`, `xnft.Lo0PortFallbackProtocols` (`daemon_nft_term_lower.go`) | Single predicate and `[tcp, udp]` numeric fallback SSOT (`pkg/nftables/lo0_port_fallback_9953.go`); nft text rendering (`lo0PortFallbackL4ProtoExpr`) lives in `daemon_nft_term_lower.go` beside its sole oracle consumer | `TestLo0PortFallbackPropertyFromConfig` (`daemon_nft_oracle_independence_test.go`), `TestNftNetlinkParity/property_lo0_port_fallback_from_config` (`daemon_nft_netlink_parity_test.go`), `lo0_th_port_l4proto_guard_9953_test.go`, `pkg/nftables/lo0_th_port_l4proto_guard_9953_test.go` |
+
   **#7181 — the APPLIED state is now exported.** Until #7181 the observed-state
   machine never left this package: `hostInboundEnforced` had no exported
   accessor and no reader outside `daemon_nft.go`, so every operator-facing zone

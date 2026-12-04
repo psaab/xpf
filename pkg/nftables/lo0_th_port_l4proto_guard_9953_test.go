@@ -107,14 +107,6 @@ func TestLo0PortFallbackCoversBothTransportProtocols_9953(t *testing.T) {
 				want.name, want.num, nums, want.name)
 		}
 	}
-	// And the rendered text must carry both, since that is what nft parses.
-	expr := Lo0PortFallbackL4ProtoExpr()
-	for _, want := range []string{"6", "17"} {
-		if !strings.Contains(expr, want) {
-			t.Errorf("#9953: rendered fallback %q omits protocol %s", expr, want)
-		}
-	}
-
 	// EXACTLY those two, and nothing else.
 	//
 	// "contains tcp and udp" is not sufficient, and a mutation proved it: adding
