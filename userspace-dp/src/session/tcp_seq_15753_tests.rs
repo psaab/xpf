@@ -91,9 +91,10 @@ fn pptp_data_seq_verdict_in_out_unknown_16037() {
 /// must consume that snapshot. A verdict taken after
 /// `note_tcp_seq_scaled` for the same segment would validate an
 /// out-of-window payload against its own mutated `rcv_nxt` — the
-/// fold defect this guards. This reads the production source because
-/// the descriptor loop needs a live UMEM/binding to drive (the same
-/// reason #6664/#13079 use source guards).
+/// fold defect this guards. This reads the production source as a fast
+/// structural pin in `session` tests; `poll_binding_process_descriptor` itself
+/// is drivable end to end in `afxdp` tests via `txn_run_descriptor*`
+/// (#10522, #13769, #17292).
 #[test]
 fn pptp_teach_verdict_is_snapshotted_before_the_note_16037() {
     let poll = include_str!("../afxdp/poll_descriptor/mod.rs");

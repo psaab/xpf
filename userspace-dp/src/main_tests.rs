@@ -5859,9 +5859,9 @@ fn replan_after_initial_ifindex_failure_respects_disarmed_box_13714() {
 /// interface this shim has no authority over.
 ///
 /// WHY A SOURCE GUARD. The property is an ORDER inside a BPF program that no
-/// test in this workspace can execute — the same reason #5173's index path and
-/// #7480's wiring are pinned rather than run. What is pinned here is exactly
-/// the ordering, not a spelling.
+/// test in this workspace can execute — the same reason #5173's index path is
+/// pinned rather than run. What is pinned here is exactly the ordering, not a
+/// spelling.
 ///
 /// WHY TOKEN SEQUENCES AND NOT BARE NAMES. `shim_token_vec` tokenizes comments
 /// and string literals like code (see the #5173 module notes), and the fix's own

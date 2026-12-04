@@ -12494,12 +12494,12 @@ fn next_table_target_uses_table_lpm_without_rule_restart_9955() {
 ///
 /// The third fact — that an armed entry then recycles the frame before the
 /// slow-path reinject — is control flow inside
-/// `poll_binding_process_descriptor`, which no test in this crate can drive
-/// (it needs a live binding, UMEM and descriptor ring). It is stated in the
-/// PR body with its line references rather than asserted here, and the
-/// behavioural guard for the fix lives at the arming site instead, where it
-/// IS executable: `lan_to_xfrmi_timeout_does_not_arm_the_dead_host_cache_6710`
-/// in neighbor_dispatch.rs.
+/// `poll_binding_process_descriptor` (drivable in-crate via
+/// `txn_run_descriptor*` / `txn_run_descriptor_with_reinjector`, though not
+/// exercised by this `forwarding_build` unit test). The behavioural guard for
+/// the #6710 fix lives at the arming site instead:
+/// `lan_to_xfrmi_timeout_does_not_arm_the_dead_host_cache_6710` in
+/// `neighbor_dispatch.rs`.
 #[test]
 fn xfrmi_egress_resolves_a_negative_cache_key_6710() {
     fn snapshot(secure_tunnel: bool) -> ConfigSnapshot {

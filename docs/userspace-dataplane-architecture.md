@@ -4127,9 +4127,13 @@ is [`userspace-dataplane-gaps.md`](userspace-dataplane-gaps.md).
 - Both refusal points — the filtered `maybe_reinject_slow_path` wrapper and
   the trailing chokepoint in `poll_binding_process_descriptor` — route
   through ONE function, `slow_path_admit` (#6664), so the predicate and the
-  accounting cannot disagree about a frame. Before that the accounting was
+  accounting cannot disagree about a frame. Before #6664 the accounting was
   duplicated per caller, and a mutation deleting the `poll_descriptor` copy
-  passed the whole suite because no test drives that function.
+  passed the suite because no test exercised that copy's fail-closed
+  accounting at the time (the `txn_run_descriptor*` /
+  `txn_run_descriptor_with_reinjector` harness drives
+  `poll_binding_process_descriptor` end to end — see #10522 for the trailing
+  chokepoint and #13769 / #17292 for the `NoRoute` arm).
 - The raw `maybe_reinject_slow_path_from_frame` primitive does NOT apply the
   filter. It has exactly TWO intentional unfiltered non-test callers, and
   neither can carry a disposition the predicate would refuse:

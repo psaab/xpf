@@ -4,12 +4,12 @@
 //! the kernel FIB with no zone policy, session, NAT or screen — and nothing
 //! downstream re-checks it. The destination is attacker-chosen.
 //!
-//! These cells cover `noroute_policy_denial`, which exists as a function
-//! precisely so this is testable: the call site is the `NoRoute` arm of
-//! `poll_binding_process_descriptor`, which no test in this crate can drive (it
-//! needs a live binding, a UMEM and a descriptor ring — the same reason #6664
-//! had to use a source guard). The wiring is guarded separately; the semantics
-//! are guarded here.
+//! These cells cover the policy semantics of `noroute_policy_denial` directly
+//! as a focused unit suite. End-to-end wiring of the `NoRoute` arm inside
+//! `poll_binding_process_descriptor` — including adjudication, `PolicyDenied`
+//! downgrade and zero reinjection through the trailing chokepoint — is driven
+//! behaviourally via `txn_run_descriptor*` / `txn_run_descriptor_with_reinjector`
+//! in `afxdp/poll_descriptor/noroute_adjudication_12906_tests.rs` (#13769, #17292).
 
 use super::noroute_policy_denial;
 use crate::policy::{PolicyAction, PolicyState, parse_policy_state};

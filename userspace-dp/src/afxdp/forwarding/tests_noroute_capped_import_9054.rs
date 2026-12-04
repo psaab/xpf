@@ -20,10 +20,12 @@
 //! retaining a logical egress identity is adjudicated against that egress zone.
 //!
 //! The cells below are written against `noroute_policy_denial_gated`, the same
-//! function the arm calls. The arm itself is not drivable from this crate (it
-//! needs a live binding, a UMEM and a descriptor ring), which is why #7480 also
-//! reaches it through a function and why `slow_path_admit_single_site_6664.rs`
-//! guards the WIRING by reading source.
+//! function the arm calls, to cover the capped/uncapped policy matrix directly.
+//! End-to-end wiring of the `NoRoute` arm inside `poll_binding_process_descriptor`
+//! (including capped-import fail-closed downgrade and zero reinjection) is driven
+//! behaviourally via `txn_run_descriptor_with_reinjector` in
+//! `afxdp/poll_descriptor/noroute_adjudication_12906_tests.rs` (#13769, #17292),
+//! which replaced the retired #7480 source pin.
 
 use super::noroute_policy_denial_gated;
 use crate::afxdp::types::ForwardingState;

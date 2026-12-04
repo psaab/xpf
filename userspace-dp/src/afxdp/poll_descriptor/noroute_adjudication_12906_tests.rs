@@ -15,7 +15,11 @@
 //! #13769 also adds end-to-end cells below that drive a descriptor through
 //! `poll_binding_process_descriptor` itself, so the arm's wiring — notably
 //! the #13645 effective-protocol argument — is held behaviourally, not by
-//! feeding the selector and adjudicator by hand.
+//! feeding the selector and adjudicator by hand. #17292 adds the sibling
+//! reinjector-wired cells (`txn_run_descriptor_with_reinjector`) proving
+//! both adjudication and the `PolicyDenied` downgrade / zero-reinject
+//! fail-closed drop across uncapped and capped imports, replacing the
+//! retired #7480 source pin.
 
 use super::*;
 use crate::afxdp::forwarding_build::build_forwarding_state;
@@ -910,5 +914,192 @@ fn noroute_descriptor_uses_effective_protocol_for_ah_deny_13769() {
             .test_packet_count(),
         1,
         "the configured AH rule itself must adjudicate the descriptor"
+    );
+}
+
+/// #17292: build a MAIN-table (`install_table_domain == 0`) NoRoute fixture
+/// driven end to end through `poll_binding_process_descriptor` with a
+/// worker-less `SlowPathReinjector` (`txn_run_descriptor_with_reinjector`).
+///
+/// Using the MAIN routing domain with NAT rules cleared guarantees the frame
+/// reaches the trailing `#1913` `slow_path_admit` chokepoint eligible for
+/// delegated slow-path reinjection unless the NoRoute arm itself downgrades
+/// `decision.resolution.disposition` to `PolicyDenied` — verified by the
+/// default-permit positive control below.
+fn run_main_table_noroute_with_reinjector_17292(
+    default_policy: &str,
+    learned_route_import_capped: bool,
+) -> (
+    BatchCounters,
+    DebugPollCounters,
+    crate::afxdp::worker::BindingWorker,
+    Arc<crate::slowpath::SlowPathReinjector>,
+) {
+    let mut snapshot = nat_snapshot();
+    snapshot.routes.clear();
+    snapshot.source_nat_rules.clear();
+    snapshot.destination_nat_rules.clear();
+    snapshot.static_nat_rules.clear();
+    snapshot.policies.clear();
+    snapshot.default_policy = default_policy.to_string();
+    snapshot.learned_route_import_capped = learned_route_import_capped;
+    let forwarding = build_forwarding_state(&snapshot);
+    let ha_state = crate::afxdp::tests_support::txn_ha_state();
+
+    let unrouted_dst = std::net::Ipv4Addr::new(198, 51, 100, 42);
+    let route = crate::afxdp::forwarding::lookup_forwarding_resolution_inner(
+        &forwarding,
+        None,
+        IpAddr::V4(unrouted_dst),
+        None,
+    )
+    .resolution;
+    assert_eq!(
+        route.disposition,
+        ForwardingDisposition::NoRoute,
+        "fixture premise: destination must miss MAIN FIB and enter the NoRoute arm"
+    );
+    assert_eq!(
+        route.egress_ifindex, 0,
+        "fixture premise: base NoRoute carries zero egress_ifindex"
+    );
+
+    let frame = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+        std::net::Ipv4Addr::new(10, 0, 61, 102),
+        unrouted_dst,
+        40000,
+        443,
+        crate::afxdp::TCP_FLAG_SYN,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    let meta = crate::afxdp::tests_support::txn_meta_v4(
+        24,
+        crate::afxdp::TCP_FLAG_SYN,
+        frame.len() as u16,
+    );
+
+    let mut binding = crate::afxdp::worker::BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+    binding.interface = std::sync::Arc::<str>::from("reth1.0");
+    let mut sessions = crate::session::SessionTable::new();
+    let reinjector = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker(
+        1500,
+    ));
+    reinjector.enable_test_packet_capture();
+
+    let (batch, dbg) = crate::afxdp::tests_support::txn_run_descriptor_with_reinjector(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &frame,
+        meta,
+        &reinjector,
+    );
+    (batch, dbg, binding, reinjector)
+}
+
+/// #17292 (retiring `#7480` source pin `noroute_arm_adjudicates_before_reinjecting_7480`):
+/// sibling behavioural cell to `#13769` using `txn_run_descriptor_with_reinjector`.
+///
+/// Proves end to end through `poll_binding_process_descriptor` that:
+///   1. A policy-denied `NoRoute` frame (both uncapped `#7480` and capped
+///      `learned_route_import_capped` `#9522`) runs adjudication, downgrades
+///      `decision.resolution.disposition` to `PolicyDenied`
+///      (`batch.policy_denied_packets == 1`, `batch.route_miss_packets == 0`),
+///      and is refused fail-closed at the trailing `slow_path_admit` chokepoint
+///      with ZERO frames enqueued to `SlowPathReinjector`.
+///   2. Positive control: the exact same MAIN-table `NoRoute` frame under
+///      default-permit DOES reach the delegated slow-path outlet (1 packet
+///      enqueued), proving the zero-reinject assertions above are load-bearing
+///      and not masked by route-identity drops or NAT fences.
+///
+/// FAIL-ON-REVERT:
+///   * Deleting the NoRoute adjudication call -> `dbg.policy_deny == 0`,
+///     `batch.policy_denied_packets == 0`, frame reinjects (1 enqueued) -> RED.
+///   * Deleting ONLY `decision.resolution.disposition = ForwardingDisposition::PolicyDenied`
+///     (which `#13769` alone cannot catch because `dbg.policy_deny` still bumps)
+///     -> `batch.policy_denied_packets == 0`, `batch.route_miss_packets == 1`,
+///     and `reinjector.test_enqueued_packets()` receives 1 frame -> RED.
+///   * Restoring `#9054` capped-import bypass (`learned_route_import_capped == true`
+///     skipping adjudication) -> capped case reinjects 1 frame -> RED.
+#[test]
+fn noroute_denied_downgrades_and_never_reinjects_17292() {
+    for capped in [false, true] {
+        let (batch, dbg, binding, reinjector) =
+            run_main_table_noroute_with_reinjector_17292("deny", capped);
+
+        assert_eq!(dbg.rx, 1, "capped={capped}: descriptor must enter poll body");
+        assert_eq!(
+            dbg.no_route, 1,
+            "capped={capped}: unrouted destination must enter the NoRoute arm"
+        );
+        assert_eq!(
+            dbg.policy_deny, 1,
+            "capped={capped}: NoRoute arm must run policy adjudication (#7480/#9522)"
+        );
+        assert_eq!(dbg.forward, 0, "capped={capped}: denied NoRoute must not forward");
+        assert!(
+            reinjector.test_enqueued_delegated().is_empty()
+                && reinjector.test_enqueued_packets().is_empty(),
+            "capped={capped}: denied NoRoute frame must NEVER be reinjected to the kernel FIB \
+             (enqueued_delegated={:?}; if the PolicyDenied downgrade is deleted, \
+             slow_path_admit admits NoRoute and enqueues the frame here)",
+            reinjector.test_enqueued_delegated()
+        );
+        assert_eq!(
+            batch.policy_denied_packets, 1,
+            "capped={capped}: NoRoute deny must downgrade disposition to PolicyDenied \
+             before record_forwarding_disposition"
+        );
+        assert_eq!(
+            batch.route_miss_packets, 0,
+            "capped={capped}: downgraded PolicyDenied frame must not be recorded as NoRoute"
+        );
+        assert_eq!(
+            binding.live.slow_path_packets.load(Ordering::Relaxed),
+            0,
+            "capped={capped}: denied NoRoute must not count as a slow-path reinject"
+        );
+        assert_eq!(
+            binding.live.slow_path_drops.load(Ordering::Relaxed),
+            0,
+            "capped={capped}: refusal must occur at slow_path_admit before entering the reinjector"
+        );
+        assert!(
+            !binding.scratch.scratch_recycle.is_empty(),
+            "capped={capped}: refused NoRoute descriptor must be recycled fail-closed"
+        );
+    }
+
+    // Positive control: the exact same MAIN-table NoRoute frame under
+    // default-permit must reach the delegated slow-path outlet, proving the
+    // fixture is reinjectable and nothing upstream masks a missing downgrade.
+    let (permit_batch, permit_dbg, permit_binding, permit_reinjector) =
+        run_main_table_noroute_with_reinjector_17292("permit", false);
+    assert_eq!(permit_dbg.rx, 1);
+    assert_eq!(permit_dbg.no_route, 1);
+    assert_eq!(permit_dbg.policy_deny, 0);
+    assert_eq!(permit_dbg.forward, 0);
+    assert_eq!(permit_batch.policy_denied_packets, 0);
+    assert_eq!(permit_batch.route_miss_packets, 1);
+    assert_eq!(
+        permit_reinjector.test_enqueued_delegated(),
+        vec![true],
+        "positive control: permitted MAIN-table NoRoute must select the Delegated outlet"
+    );
+    let enqueued = permit_reinjector.test_enqueued_packets();
+    assert_eq!(
+        enqueued.len(),
+        1,
+        "positive control: permitted MAIN-table NoRoute must reach SlowPathReinjector"
+    );
+    assert!(
+        enqueued[0].0,
+        "positive control: permitted NoRoute must take the Delegated slow-path outlet"
+    );
+    assert_eq!(
+        permit_binding.live.slow_path_packets.load(Ordering::Relaxed),
+        1,
+        "positive control: permitted NoRoute must credit slow_path_packets"
     );
 }

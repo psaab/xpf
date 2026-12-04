@@ -130,8 +130,11 @@ pub(in crate::afxdp) fn handle_forward_build_failure(
 /// Before #6664 the accounting lived at each caller. That is a divergence that
 /// could only ever be a bug, never a policy difference, and it showed up as one
 /// immediately: a mutation deleting the `poll_descriptor` copy passed the whole
-/// suite, because no test drives that function. Collapsing the two sites into
-/// one is what makes the behaviour testable at all.
+/// suite because no test exercised that copy's fail-closed accounting at the
+/// time (the `txn_run_descriptor*` / `txn_run_descriptor_with_reinjector`
+/// harness does drive `poll_binding_process_descriptor` end to end — see
+/// #10522, #13769 and #17292). Collapsing the two sites into one ensures the
+/// predicate and accounting cannot diverge even across untested paths.
 pub(in crate::afxdp) fn slow_path_admit(
     live: &BindingLiveState,
     disposition: ForwardingDisposition,

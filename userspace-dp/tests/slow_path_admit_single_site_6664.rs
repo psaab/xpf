@@ -2,20 +2,24 @@
 //! through exactly ONE door — `slow_path_admit` — and both kernel-reinject
 //! refusal points must walk through it.
 //!
-//! WHY A SOURCE GUARD RATHER THAN A BEHAVIOURAL TEST. The second refusal point
-//! is the trailing chokepoint in `poll_binding_process_descriptor`, and no test
-//! in this crate drives that function. That is not an oversight this issue
-//! could fix: it takes a live binding, a UMEM, a descriptor ring and a worker
-//! context. So the accounting there is unobservable to the suite, and before
-//! #6664 that was demonstrated rather than assumed — a mutation deleting the
-//! `poll_descriptor` copy of the fail-closed accounting passed the entire
+//! WHY A STRUCTURAL GUARD ALONGSIDE BEHAVIOURAL TESTS (#17292).
+//! `poll_binding_process_descriptor` IS directly drivable in-crate via the
+//! `txn_run_descriptor*` / `txn_run_descriptor_with_reinjector` harness (used
+//! e.g. by `#10522` for the trailing reinject chokepoint and by `#13769` /
+//! `#17292` for the `NoRoute` arm). Before `#6664`, however, the fail-closed
+//! drop accounting was duplicated per caller and no test happened to exercise
+//! the `poll_descriptor` copy, so a mutation deleting that copy passed the
 //! cargo suite.
 //!
-//! #6664's answer was to collapse the predicate and the accounting into one
-//! function so there is a single site to get wrong. This test is what makes
-//! that answer load-bearing instead of a convention: reverting either refusal
-//! point to a bare `is_slow_path_eligible()` call reds here, at the wiring,
-//! which is the property a behavioural test cannot reach.
+//! `#6664` collapsed the predicate and the accounting into one function
+//! (`slow_path_admit`) so there is a single site to get wrong. The guards kept
+//! in this file hold whole-crate NEGATIVE invariants that targeted behavioural
+//! tests cannot exhaustively prove across all production files:
+//!   * no OTHER production call site consults `is_slow_path_eligible` outside
+//!     `slow_path_admit`;
+//!   * both refusal points share `slow_path_admit`;
+//!   * no undocumented production caller bypasses the predicate by calling the
+//!     raw reinject primitive directly (`#7480`).
 //!
 //! FAIL-ON-REVERT, in both directions:
 //!   * a second production call to `is_slow_path_eligible` (e.g. restoring the
@@ -176,9 +180,9 @@ fn both_reinject_refusal_points_call_slow_path_admit_6664() {
          `slow_path_admit`: the filtered `maybe_reinject_slow_path` wrapper in \
          tx/dispatch/slow_path.rs and the trailing chokepoint in \
          poll_binding_process_descriptor. Found {files:?}.\n\
-         The chokepoint is not covered by any behavioural test in this crate \
-         (it needs a live binding, UMEM and descriptor ring), so this is the \
-         only place a regression there is visible."
+         Behavioural chokepoint coverage lives in `txn_run_descriptor_with_reinjector` \
+         cells (#10522, #17292); this structural guard pins that both refusal sites \
+         share `slow_path_admit` so predicate and accounting cannot drift apart."
     );
 }
 
@@ -242,242 +246,12 @@ fn raw_reinject_primitive_caller_set_is_pinned_7480() {
     );
 }
 
-/// Extract a brace-delimited block starting at the first `{` at or after
-/// `anchor` in comment-stripped source text, skipping string/char literals so
-/// literal braces cannot desync brace balance.
-fn brace_block_after<'a>(source: &'a str, anchor: &str) -> Option<&'a str> {
-    let start_pos = source.find(anchor)?;
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    // Walk to the opening `{` of the arm or function body (skipping parens for
-    // `fn foo(...) -> Ret {`). If `anchor` already ends with `{`, start there.
-    // Stop and return `None` on a top-level `;` (`paren == 0`) so a statement
-    // like `let _ = adjudication.denial;` cannot skip into a later sibling block.
-    let mut i = if anchor.ends_with('{') {
-        start_pos + anchor.len() - 1
-    } else {
-        let mut cursor = start_pos + anchor.len();
-        let mut paren = 0usize;
-        while cursor < n {
-            match bytes[cursor] {
-                b'(' => paren += 1,
-                b')' => paren = paren.saturating_sub(1),
-                b';' if paren == 0 => return None,
-                b'{' if paren == 0 => break,
-                _ => {}
-            }
-            cursor += 1;
-        }
-        cursor
-    };
-    if i >= n || bytes[i] != b'{' {
-        return None;
-    }
-    let open = i;
-    let mut depth = 0usize;
-    while i < n {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < n {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            b'\'' if i + 2 < n && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') => {
-                i += 1;
-                if bytes[i] == b'\\' {
-                    i += 2;
-                }
-                while i < n && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&source[open..=i]);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn compact_ws(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-/// True iff `helper_body` constructs `TransitPolicyAdjudication { ... }` with a
-/// `denial` field bound to `denial` (shorthand `denial` or `denial: denial`),
-/// independent of field ordering and rejecting `denial: None` (#17290).
-fn struct_literal_binds_denial(helper_body: &str) -> bool {
-    let Some(block) = brace_block_after(helper_body, "TransitPolicyAdjudication") else {
-        return false;
-    };
-    let inner = block
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or("");
-    let mut fields = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in inner.char_indices() {
-        match ch {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                fields.push(compact_ws(&inner[start..idx]));
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    fields.push(compact_ws(&inner[start..]));
-    fields.iter().any(|f| f == "denial" || f == "denial:denial")
-}
-
-/// #7480: the NoRoute arm must actually ADJUDICATE before the trailing
-/// chokepoint, and must express its refusal as a `PolicyDenied` downgrade.
-///
-/// WHY A SOURCE GUARD. Same reason as the two above: the call site is inside
-/// `poll_binding_process_descriptor`, which no test in this crate can drive (it
-/// needs a live binding, a UMEM and a descriptor ring). The policy SEMANTICS are
-/// unit-tested against `noroute_policy_denial` and `transit_policy_adjudication`
-/// directly; what no behavioural test in this crate can see is whether the arm
-/// still calls the adjudication chain and downgrades denied frames.
-///
-/// #17290: anchored on the composition chain (`NoRoute` arm ->
-/// `transit_policy_adjudication` -> `noroute_policy_denial_gated*` ->
-/// `noroute_policy_denial_at`) with brace-balanced block extraction rather than
-/// requiring an inlined call name or a fixed adjacent `MissingNeighbor` arm
-/// (#12906 extracted `transit_policy_adjudication` into `transit_policy.rs`).
-///
-/// FAIL-ON-REVERT: delete the adjudication call from the NoRoute arm, stop
-/// downgrading `adjudication.denial` to `PolicyDenied`, drop the denial field
-/// in `transit_policy_adjudication`, or bypass the `#9522` gated entry point
-/// (`noroute_policy_denial_gated*`), and this reds.
-#[test]
-fn noroute_arm_adjudicates_before_reinjecting_7480() {
-    let poll_mod = code_lines(&repo_src().join("afxdp/poll_descriptor/mod.rs")).join("\n");
-    let arm = brace_block_after(&poll_mod, "ForwardingDisposition::NoRoute => {")
-        .expect("the NoRoute arm is gone from poll_descriptor/mod.rs");
-    let compact_arm = compact_ws(arm);
-
-    // 1. Follow the adjudication hop: either direct `noroute_policy_denial_gated*(`
-    //    in the arm, or the #12906 `transit_policy_adjudication(` helper in
-    //    `poll_descriptor/transit_policy.rs`.
-    let direct_gated = compact_arm.contains("noroute_policy_denial_gated(")
-        || compact_arm.contains("noroute_policy_denial_gated_at(");
-    if direct_gated {
-        let denial_branch = brace_block_after(arm, "noroute_policy_denial_gated_at(")
-            .or_else(|| brace_block_after(arm, "noroute_policy_denial_gated("))
-            .expect(
-                "direct noroute_policy_denial_gated* call in NoRoute arm must branch on its result",
-            );
-        assert!(
-            compact_ws(denial_branch)
-                .contains("decision.resolution.disposition=ForwardingDisposition::PolicyDenied"),
-            "the NoRoute arm's direct gated-denial branch no longer downgrades a \
-             denied frame to PolicyDenied. The downgrade IS the enforcement: it is \
-             what makes the existing chokepoint refuse the frame and account the \
-             fail-closed drop."
-        );
-    } else {
-        assert!(
-            compact_arm.contains("transit_policy_adjudication(")
-                && compact_arm.contains("adjudication.denial"),
-            "the NoRoute arm no longer adjudicates the zone pair via \
-             `transit_policy_adjudication` (consuming `adjudication.denial`) or a \
-             direct `noroute_policy_denial_gated*` call. Without it a NoRoute frame \
-             is slow-path eligible and the trailing #1913 chokepoint hands it to \
-             the kernel FIB — the #6664/#7480 bypass."
-        );
-
-        // 2. The `adjudication.denial` branch itself must downgrade the frame to
-        //    `PolicyDenied` (scoped to that branch so a sibling NAT-fence branch
-        //    cannot mask dropping the policy-denial downgrade).
-        let denial_branch = brace_block_after(arm, "adjudication.denial")
-            .expect("the NoRoute arm must branch on `adjudication.denial`");
-        assert!(
-            compact_ws(denial_branch)
-                .contains("decision.resolution.disposition=ForwardingDisposition::PolicyDenied"),
-            "the NoRoute `adjudication.denial` branch no longer downgrades a denied \
-             frame to PolicyDenied. The downgrade IS the enforcement: it is what makes \
-             the existing chokepoint refuse the frame and account the fail-closed drop."
-        );
-
-        // 3. Verify `transit_policy_adjudication` calls the #9522 gated entry point
-        //    and returns its `denial` verbatim in `TransitPolicyAdjudication`.
-        let transit_policy =
-            code_lines(&repo_src().join("afxdp/poll_descriptor/transit_policy.rs")).join("\n");
-        let helper_body = brace_block_after(&transit_policy, "fn transit_policy_adjudication(")
-            .expect("transit_policy_adjudication is gone from poll_descriptor/transit_policy.rs");
-        let compact_helper = compact_ws(helper_body);
-
-        let helper_calls_gated = compact_helper
-            .contains("letdenial=crate::afxdp::forwarding::noroute_policy_denial_gated(")
-            || compact_helper
-                .contains("letdenial=crate::afxdp::forwarding::noroute_policy_denial_gated_at(")
-            || compact_helper.contains("letdenial=noroute_policy_denial_gated(")
-            || compact_helper.contains("letdenial=noroute_policy_denial_gated_at(");
-        assert!(
-            helper_calls_gated,
-            "`transit_policy_adjudication` must bind `let denial =` from the #9522 \
-             shared gated entry point (`noroute_policy_denial_gated` / \
-             `noroute_policy_denial_gated_at`). Calling the raw helper or dropping \
-             the call lets capped/uncapped NoRoute adjudication drift or bypass #7480."
-        );
-        assert!(
-            struct_literal_binds_denial(helper_body),
-            "`transit_policy_adjudication` must return the computed `denial` in \
-             `TransitPolicyAdjudication` rather than discarding it or substituting None."
-        );
-    }
-
-    // 4. Always verify `noroute_policy_denial_gated_at` in `afxdp/forwarding/mod.rs`
-    //    delegates to `noroute_policy_denial_at` (complete hop chain).
-    let fwd_mod = code_lines(&repo_src().join("afxdp/forwarding/mod.rs")).join("\n");
-    let gated_body = brace_block_after(&fwd_mod, "fn noroute_policy_denial_gated_at(")
-        .expect("noroute_policy_denial_gated_at is gone from afxdp/forwarding/mod.rs");
-    assert!(
-        compact_ws(gated_body).contains("noroute_policy_denial_at("),
-        "`noroute_policy_denial_gated_at` must delegate to `noroute_policy_denial_at`"
-    );
-}
-
-#[test]
-fn brace_block_after_stops_at_semicolon_and_denial_field_order_17290() {
-    let discarded = "let _ = adjudication.denial;\nif other { decision.resolution.disposition = ForwardingDisposition::PolicyDenied; }";
-    assert!(
-        brace_block_after(discarded, "adjudication.denial").is_none(),
-        "a semicolon statement must not skip into a later sibling block"
-    );
-    let branched = "if let Some(r) = adjudication.denial { decision.resolution.disposition = ForwardingDisposition::PolicyDenied; }";
-    assert!(brace_block_after(branched, "adjudication.denial").is_some());
-
-    assert!(struct_literal_binds_denial(
-        "TransitPolicyAdjudication { denial, from_zone_id }"
-    ));
-    assert!(struct_literal_binds_denial(
-        "TransitPolicyAdjudication { from_zone_id, denial, }"
-    ));
-    assert!(struct_literal_binds_denial(
-        "TransitPolicyAdjudication { from_zone_id, denial: denial }"
-    ));
-    assert!(!struct_literal_binds_denial(
-        "TransitPolicyAdjudication { from_zone_id, denial: None }"
-    ));
-}
+// #17292: `noroute_arm_adjudicates_before_reinjecting_7480` (previously
+// re-anchored in #17290) was retired once behavioural end-to-end cells in
+// `userspace-dp/src/afxdp/poll_descriptor/noroute_adjudication_12906_tests.rs`
+// (`noroute_descriptor_uses_effective_protocol_for_ah_deny_13769` and
+// `noroute_denied_downgrades_and_never_reinjects_17292`) drove the real
+// `poll_binding_process_descriptor` NoRoute arm through
+// `txn_run_descriptor_with_reinjector`, asserting both adjudication and the
+// `PolicyDenied` downgrade / zero-reinject fail-closed drop across uncapped
+// (#7480) and capped (#9522) imports.
