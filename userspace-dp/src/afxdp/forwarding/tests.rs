@@ -1178,8 +1178,8 @@ fn split_rg_cluster_reject_does_not_shadow_forwarding_default_15742() {
 /// the fabric helper redirects. Controls: (a) an unmarked (operator)
 /// discard is outranked the same way; (b) RG1 locally owned forwards
 /// locally. The terminal path itself is pinned by #16216 below.
-/// FAIL-ON-REVERT: drop the peer-owned binding in
-/// resolve_next_hop_target_v4/v6 and the split lookup egress is 0.
+/// FAIL-ON-REVERT: withhold peer-owned connected rows from `connected_v4/v6`
+/// without a bare-gateway fallback and the split lookup egress is 0.
 #[test]
 fn split_rg_cluster_discard_demotes_to_fabric_redirect_15742() {
     let build = |cluster: bool| {
@@ -1330,8 +1330,8 @@ fn split_rg_cluster_discard_demotes_to_fabric_redirect_15742() {
 /// else could carry the prefix. The FIB must bind the peer-owned egress so
 /// the row HA-demotes and crosses the fabric on the split node, and
 /// forwards locally once the RG is local again.
-/// FAIL-ON-REVERT: drop either `peer_owned_connected_target_v4/v6` call and
-/// that family's lookup egress is 0.
+/// FAIL-ON-REVERT: withhold peer-owned connected rows from `connected_v4/v6`
+/// without a bare-gateway fallback and that family's lookup egress is 0.
 #[test]
 fn static_via_peer_owned_gateway_binds_peer_owned_egress_18517() {
     let mut snapshot = nat_snapshot_with_fabric();
@@ -12953,10 +12953,11 @@ fn terminal_gateway_owner_table_scoped_15917() {
         IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
         IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
     ] {
-        // #18517: the bare gateway binds its peer-owned owner at FIB
-        // build (`peer_owned_connected_target_*`, row-table scoped), so the
-        // forwarding row is selected and the scoping property moves to the
-        // bound egress. The gateway-owner arm itself is pinned by
+        // #18517 / #19171 Stage B: the bare gateway binds its peer-owned owner
+        // at FIB build directly through `infer_connected_route_target_*` (row-
+        // table scoped over `connected_v4/v6`), so the forwarding row is
+        // selected and the scoping property moves to the bound egress. The
+        // gateway-owner arm itself is pinned by
         // `terminal_gateway_owner_reached_by_out_of_table_explicit_member_18517`.
         let raw = lookup_forwarding_resolution(&state, dst).resolution;
         assert_eq!(

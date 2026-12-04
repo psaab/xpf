@@ -7039,13 +7039,14 @@ fn rehome_or_retain_missing_neighbor_table_18659() {
     );
 }
 
-/// #18672: with a locally ACTIVE owner, a MissingNeighbor gets the
-/// ForwardCandidate keep tests. It keeps the candidate when it names the
-/// destination's connected egress, or when the owner is unknown (#16524
-/// mirror). Otherwise, the transient-FIB-lag case, it retains the stored
-/// redirect exactly as a ForwardCandidate does. Before #18672 the WAN
-/// MissingNeighbor row was returned as-is: the #18659 row shape (seat W
-/// repro on #18660).
+/// #18672 / #19171 Stage B: with peer-owned connected rows staying in the
+/// transit FIB (Stage A), the transient-FIB-lag state (owner active while FIB
+/// withholds the connected row and answers WAN) no longer arises. Stage B
+/// removed the owner-active transient retain arm from
+/// `rehome_or_retain_fabric_redirect`, so `DestinationOwner::Active(_)` and
+/// `DestinationOwner::Unknown` return their candidate directly without a
+/// connected-prefix scan. Real split-FIB delivery for an active owner is pinned
+/// end-to-end by `split_rg_transient_mixed_state_retains_redirect_15958b`.
 #[test]
 fn rehome_or_retain_owner_active_missing_neighbor_18672() {
     use crate::afxdp::session_glue::DestinationOwner;
@@ -7066,6 +7067,14 @@ fn rehome_or_retain_owner_active_missing_neighbor_18672() {
         lan_ifindex, 13,
         "fixture: the connected egress is not the WAN VLAN"
     );
+    // Stage B inertness premise: the real FIB lookup on the split snapshot
+    // already answers the LAN unit (never the WAN VLAN 13).
+    let fib_answer =
+        crate::afxdp::forwarding::lookup_forwarding_resolution(&forwarding, lan_host).resolution;
+    assert_eq!(
+        fib_answer.egress_ifindex, lan_ifindex,
+        "#19171 Stage B: split FIB answers the LAN interface directly, got {fib_answer:?}"
+    );
     let rehome = |candidate: ForwardingResolution, owner: DestinationOwner, target: IpAddr| {
         crate::afxdp::session_glue::rehome_or_retain_fabric_redirect(
             &forwarding,
@@ -7083,22 +7092,18 @@ fn rehome_or_retain_owner_active_missing_neighbor_18672() {
         neighbor_mac: Some([0x00, 0x10, 0xdb, 0xff, 0x10, 0x01]),
         ..wan_mn
     };
-    // Control: the ForwardCandidate on the WAN retains (transient FIB lag).
-    let fc = rehome(wan_fc, DestinationOwner::Active(2), lan_host);
+    // #19171 Stage B: owner-active transient retain arm removed — active owner
+    // adopts its candidate directly (the FIB itself answers `lan_ifindex`).
     assert_eq!(
-        fc.disposition,
-        ForwardingDisposition::FabricRedirect,
-        "control: {fc:?}"
+        rehome(wan_fc, DestinationOwner::Active(2), lan_host),
+        wan_fc,
+        "#19171 Stage B: owner-active returns candidate directly"
     );
-    assert_eq!(fc.egress_ifindex, 4);
-    // The fix: the MissingNeighbor on the same egress retains the same way.
-    let mn = rehome(wan_mn, DestinationOwner::Active(2), lan_host);
     assert_eq!(
-        mn.disposition,
-        ForwardingDisposition::FabricRedirect,
-        "owner-active MissingNeighbor off the connected egress must not launder onto WAN, got {mn:?}"
+        rehome(wan_mn, DestinationOwner::Active(2), lan_host),
+        wan_mn,
+        "#19171 Stage B: owner-active MissingNeighbor returns candidate directly"
     );
-    assert_eq!(mn.egress_ifindex, 4);
     // On the destination's connected egress it resolves locally: kept.
     let on_link = ForwardingResolution {
         egress_ifindex: lan_ifindex,
@@ -8970,29 +8975,23 @@ fn failback_routed_destination_rehomes_16524() {
         "connected failback must re-home to the LAN candidate, got {out2:?}"
     );
     assert_eq!(out2.egress_ifindex, 5);
-    // Transient-mixed guard: known owner active (dest_rg=2) but
-    // candidate egresses WAN (FIB lag) — must RETAIN redirect.
-    // The WAN candidate's zone (13098) is known, so retention
-    // resolves via the zone-encoded fabric redirect; asserting
-    // on the LAN destination zone (21230) is also known via the
-    // LAN egress row, so either zone retains — use the stored
-    // companion's destination zone as production does (the LAN
-    // zone for a LAN-target reply, here modelled with the WAN
-    // candidate to prove the connected test, not zone knowledge,
-    // is what retains).
+    // #19171 Stage B: the owner-active transient-FIB-lag retain arm is removed
+    // because peer-owned connected rows stay in transit. Active owners adopt
+    // their candidate directly, while Inactive owners still retain as
+    // defense-in-depth (#15958b/#18659).
     let out3 = crate::afxdp::session_glue::rehome_or_retain_fabric_redirect(
         &forwarding,
         stored,
         wan_candidate,
         13098,
-        crate::afxdp::session_glue::DestinationOwner::Active(2),
+        crate::afxdp::session_glue::DestinationOwner::Inactive(2),
         Some(lan_target),
         None,
     );
     assert_eq!(
         out3.disposition,
         ForwardingDisposition::FabricRedirect,
-        "transient split FIB must retain redirect (no WAN laundering), got {out3:?}"
+        "inactive connected owner still retains redirect as defense-in-depth, got {out3:?}"
     );
     // Fabric-egress candidate under unknown owner must not re-home
     // (anti-loop): candidate egress is the fabric parent.
@@ -9226,7 +9225,7 @@ fn reresolve_destination_owner_fabric_table_17047() {
         ("Unknown x Command: routed re-homes", FabricArrival::Command { fabric_ingress: false }, wan, routed, &ha_both_active, ForwardingDisposition::ForwardCandidate, 14),
         ("Active x Packet: connected candidate re-homes", packet(false), lan, lan_target, &ha_both_active, ForwardingDisposition::ForwardCandidate, 5),
         ("Active x Command: connected candidate re-homes", FabricArrival::Command { fabric_ingress: false }, lan, lan_target, &ha_both_active, ForwardingDisposition::ForwardCandidate, 5),
-        ("Active x Packet: WAN candidate retained (transient)", packet(false), wan, lan_target, &ha_both_active, ForwardingDisposition::FabricRedirect, 4),
+        ("Active x Packet: transient retain removed (#19171 Stage B)", packet(false), wan, lan_target, &ha_both_active, ForwardingDisposition::ForwardCandidate, 14),
         ("Inactive x Packet: WAN candidate retained", packet(false), wan, lan_target, &ha_rg2_inactive, ForwardingDisposition::FabricRedirect, 4),
         ("Inactive x Command: WAN candidate retained", FabricArrival::Command { fabric_ingress: false }, wan, lan_target, &ha_rg2_inactive, ForwardingDisposition::FabricRedirect, 4),
     ];
@@ -9282,8 +9281,9 @@ fn reresolve_single_source_guard_17047() {
         }
         rehome_callers += src.matches("rehome_or_retain_fabric_redirect(").count();
     }
-    // resolution.rs: 1 def + 1 call in reresolve; reverse_synth.rs: 1 call.
-    assert_eq!(rehome_callers, 3, "rehome entry must have exactly its consolidated callers (def + reresolve + reverse_synth)");
+    // resolution.rs: 1 def + 1 call in reresolve (#19171 Stage B removed the
+    // dead pre-enforce call in reverse_synth.rs).
+    assert_eq!(rehome_callers, 2, "rehome entry must have exactly its consolidated callers (def + reresolve)");
 }
 
 /// #18518: every fixture above pins zone ids 1/2, which fit in the V1

@@ -47,14 +47,16 @@ the HA refresh/demote commands. For a stored `FabricRedirect`,
 may replace the redirect. A `MissingNeighbor` candidate on a local,
 non-fabric egress is judged like a `ForwardCandidate`.
 - A known owner that is not forwarding-active here keeps the redirect
-  (#18659).
-- A locally active owner keeps the candidate only on the destination's
-  connected egress, and otherwise retains the redirect (#18672).
-- Either retain also needs the destination's zone to be known on this node
-  (`destination_zone_known`), the same precondition as the
-  `ForwardCandidate` retain. Without it the candidate is returned.
-- An unknown owner, a fabric egress and a zero egress keep the candidate
-  verbatim.
+  (#18659), as defense-in-depth unless a strictly more-specific route covers
+  the target.
+- A locally active owner or an unknown owner returns the candidate directly
+  (#19171 Stage B removed the #15958b/#18672 transient-FIB-lag owner-active
+  retain arm and the matching `candidate_matches_destination` check in
+  `fabric_redirect_rehome_agrees`, because peer-owned connected rows now stay
+  in transit and the FIB answers the connected interface directly).
+- Retain for an inactive owner also needs the destination's zone to be known on
+  this node (`destination_zone_known`). Without it the candidate is returned.
+- A fabric egress and a zero egress keep the candidate verbatim.
 
 The packet-path backstop `reverse_hit_departed_destination_redirect`
 (`resolve.rs`) is narrower than the refresh path. It converts a

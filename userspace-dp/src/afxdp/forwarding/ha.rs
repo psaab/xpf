@@ -1123,17 +1123,11 @@ fn fabric_redirect_rehome_agrees(
         && ha_state
             .get(&candidate_egress_rg)
             .is_some_and(|group| group.is_forwarding_active(now_secs));
-    let candidate_matches_destination = if destination_owner_rg > 0 && !more_specific {
-        let connected = crate::afxdp::session_glue::connected_ifindex_for_target_in_table(
-            forwarding,
-            target_ip,
-            install_table,
-        );
-        connected > 0 && candidate.egress_ifindex == connected
-    } else {
-        true
-    };
-    candidate_is_local && candidate_egress_is_active && candidate_matches_destination
+    // #19171 Stage B: peer-owned connected rows stay in transit, so the fresh
+    // FIB lookup above already selects the destination's connected interface
+    // (or a more-specific route), matching `rehome_or_retain_fabric_redirect`
+    // without a redundant `connected_ifindex_for_target_in_table` scan.
+    candidate_is_local && candidate_egress_is_active
 }
 
 /// #16217 (Wire18, B2): re-validate a fabric-established (adopted) mark

@@ -1,6 +1,8 @@
-//! #18517 review fold: the split-node bare-gateway binding
-//! (`peer_owned_connected_target_v4/v6` in `forwarding_build/fib.rs`) and the
-//! #15917 gateway-owner terminal attribution it left behind.
+//! #18517 review fold: split-node bare-gateway binding (since #19171 Stage A/B,
+//! peer-owned connected rows stay in `connected_v4/v6` and bind directly
+//! through `infer_connected_route_target_v4/v6`, with the dead
+//! `peer_owned_connected_target_v4/v6` fallback removed) and the #15917
+//! gateway-owner terminal attribution it left behind.
 //!
 //! All cells drive the production builder (`build_forwarding_state`) from a
 //! snapshot, so each shape below is reachable from the helper's input, not
@@ -485,9 +487,10 @@ fn ecmp_static_with_one_peer_owned_member_18517() {
 /// fabric, and forwards locally once RG3 is local. The scoping control: a
 /// tenant static whose gateway (172.16.80.1) only the DEFAULT table's
 /// peer-owned `reth0.80` covers must stay unbound in the tenant table.
-/// FAIL-ON-REVERT: drop either family's binding and that family's tenant
-/// default is stranded at ifindex 0; drop the `entry.table == table` filter
-/// in `peer_owned_connected_target_v4/v6` and the control binds ifindex 12.
+/// FAIL-ON-REVERT: drop either family's connected gateway binding and that
+/// family's tenant default is stranded at ifindex 0; drop the
+/// `entry.table == table` filter in `infer_connected_route_target_v4/v6` and
+/// the control binds ifindex 12.
 #[test]
 fn tenant_vrf_static_binds_its_own_peer_owned_reth_18517() {
     let mut snapshot = split_node_snapshot();

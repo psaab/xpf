@@ -1433,9 +1433,6 @@ fn resolve_next_hop_target_v4(
     if let Some((ifindex, endpoint)) = infer_connected_route_target_v4(state, ip, table) {
         return vec![(Some(ip), ifindex, endpoint, 1)];
     }
-    if let Some((ifindex, endpoint)) = peer_owned_connected_target_v4(state, ip, table) {
-        return vec![(Some(ip), ifindex, endpoint, 1)];
-    }
     let expanded = recursive_gateway_target_v4(
         state,
         recursive_routes,
@@ -1497,9 +1494,6 @@ fn resolve_next_hop_target_v6(
     if ip.is_unicast_link_local() {
         return vec![(Some(ip), 0, 0, 1)];
     }
-    if let Some((ifindex, endpoint)) = peer_owned_connected_target_v6(state, ip, table) {
-        return vec![(Some(ip), ifindex, endpoint, 1)];
-    }
     let expanded = recursive_gateway_target_v6(
         state,
         recursive_routes,
@@ -1539,40 +1533,6 @@ fn resolve_ifindex(
         .get(name)
         .copied()
         .or_else(|| linux_names.get(name).copied())
-}
-
-/// #18517: a bare gateway that no transit connected row covers may still be
-/// directly connected on a PEER-OWNED RETH unit: #15742 withholds that prefix
-/// from the transit rows on the split node and `populate_interfaces` records
-/// it in `connected_v*_peer_owned` instead. Binding the gateway there gives the
-/// member its real egress, so HA enforcement sees the peer-owned RG
-/// (HAInactive) and fabric-redirects the flow to the owner. Without it the
-/// member stayed at ifindex 0: the row resolved to NoRoute (never rescued)
-/// and, as a configured static, shadowed any kernel route for the same prefix.
-///
-/// Precondition by construction, not by naming: only rows pushed BECAUSE
-/// their unit is peer-owned are consulted, each scoped by its OWN table
-/// (`entry.table == table`, exactly as `infer_connected_route_target_v4`
-/// scopes transit rows, #4446). The by-ifindex ledger is NOT consulted: it
-/// merges every row sharing an ifindex under ONE first-claimed instance, so
-/// a non-peer-owned prefix of another instance could be bound
-/// (`bare_gateway_never_binds_a_non_peer_owned_ledger_row_18517`).
-fn peer_owned_connected_target_v4(state: &ForwardingState, ip: Ipv4Addr, table: &str) -> Option<(i32, u16)> {
-    state
-        .connected_v4_peer_owned
-        .iter()
-        .find(|entry| entry.table == table && entry.prefix.contains(ip))
-        .map(|entry| (entry.ifindex, entry.tunnel_endpoint_id))
-}
-
-/// #18517: v6 twin of `peer_owned_connected_target_v4`. The caller has
-/// already refused unicast link-local gateways (#12398 B1).
-fn peer_owned_connected_target_v6(state: &ForwardingState, ip: Ipv6Addr, table: &str) -> Option<(i32, u16)> {
-    state
-        .connected_v6_peer_owned
-        .iter()
-        .find(|entry| entry.table == table && entry.prefix.contains(ip))
-        .map(|entry| (entry.ifindex, entry.tunnel_endpoint_id))
 }
 
 // #16130 NOT genericized: `infer_connected_route_target_v6` carries the

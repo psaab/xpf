@@ -583,54 +583,14 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
             .resolution
         });
     let owner_rg_id = owner_rg_for_resolution(forwarding, resolved);
-    // #15958b: a fabric-ingress (punt-origin) forward whose LAN target
-    // resolves via a gateway/default route on an RG this node does not
-    // own for the LAN (the connected LAN prefix is HA-suppressed on
-    // the punt origin, so the FIB answers with the WAN gateway route)
-    // must still redirect the reply to the LAN owner. The gateway
-    // route's owner is the WAN RG (locally active), so the
-    // owner-inactive test below never fires and the reply is emitted
-    // on the WAN egress instead of the fabric. Detect that shape:
-    // fabric ingress + a ForwardCandidate whose egress zone differs
-    // from the ingress (LAN) zone the reply must reach. The reply
-    // target zone is the session ingress zone; if the resolved egress
-    // zone is not it, the route does not reach the LAN owner.
-    // Destination-owner test (M2, per-address round-2): the RG of
-    // the connected interface serving `target_ip` specifically —
-    // a co-zoned interface owned by another RG must not decide.
-    // #17047: typed owner (this site's local keeps the
-    // known-active-only meaning its synthesis arms need; the
-    // session_glue unknown-or-active polarity lives only in
-    // `DestinationOwner` now).
+    // #19171 Stage B: peer-owned connected prefixes stay in `connected_v{4,6}`,
+    // so `resolved` already selects the peer-owned connected interface (or a
+    // more-specific route). The pre-enforce #15958b `rehome_or_retain` call is
+    // removed: the fabric-ingress inactive-owner arm below handles the redirect
+    // and fails closed to `HAInactive` when no fabric peer is available.
     let dest_rg = super::connected_owner_rg_for_target_in_table(forwarding, target_ip, table);
     let destination_owner = super::DestinationOwner::from_dest_rg(dest_rg, ha_state, now_secs);
     let destination_owner_known_active = matches!(destination_owner, super::DestinationOwner::Active(_));
-    if fabric_ingress
-        && !destination_owner_known_active
-        && dest_rg > 0
-        && forwarding.egress_zone_id(resolved.egress_ifindex) != ingress_zone
-    {
-        // Round-3 item 3: even with NO fabric peer resolved, store
-        // FabricRedirect intent (zeroed egress) rather than the WAN
-        // candidate — packets drop fail-closed until a hit/refresh
-        // re-resolution finds the peer; never emit on WAN. Unknown
-        // destination owner (dest_rg == 0) is not peer-ownership:
-        // keep the candidate.
-        if dest_rg > 0 {
-            let redirected = super::rehome_or_retain_fabric_redirect(
-                forwarding,
-                resolved,
-                resolved,
-                ingress_zone,
-                super::DestinationOwner::Inactive(dest_rg),
-                Some(target_ip),
-                table,
-            );
-            if redirected.disposition == ForwardingDisposition::FabricRedirect {
-                return redirected;
-            }
-        }
-    }
     // #16217 (FZDiag33 death point B): the adopted-flow twin of the
     // arm above. Post-takeover on the new owner the forward flow was
     // FABRIC-ADOPTED (this node now owns the WAN egress RG), so its
@@ -687,13 +647,6 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
             super::forwarding::resolve_zone_encoded_fabric_redirect_by_id(forwarding, ingress_zone)
     {
         return redirect;
-    }
-    if enforced.disposition == ForwardingDisposition::HAInactive
-        && destination_owner_known_active
-        && !more_specific
-        && resolved.disposition == ForwardingDisposition::ForwardCandidate
-    {
-        return resolved;
     }
     if allow_unseeded_tunnel_local
         && enforced.disposition == ForwardingDisposition::HAInactive

@@ -658,10 +658,6 @@ impl DestinationOwner {
     pub(in crate::afxdp) fn is_active_or_unknown(self) -> bool {
         matches!(self, DestinationOwner::Unknown | DestinationOwner::Active(_))
     }
-
-    pub(in crate::afxdp) fn is_unknown(self) -> bool {
-        matches!(self, DestinationOwner::Unknown)
-    }
 }
 
 /// #17047: typed re-resolution context for the stored-session pipeline.
@@ -927,22 +923,21 @@ pub(in crate::afxdp) fn direct_arrival_rederivation(
     )
 }
 
-/// RI-scoped re-home (round-5): the connected-interface test runs
-/// in the session's installing table.
+/// RI-scoped re-home-or-retain verdict for a stored `FabricRedirect`.
 ///
-/// #16524: when the destination has no connected owner
-/// (`DestinationOwner::Unknown`), a non-fabric local
-/// ForwardCandidate is not a gateway-route mis-resolution of a
-/// connected LAN destination — it is the correct routed egress
-/// (e.g. an Internet destination via the default gateway). Re-home
-/// it unconditionally. With a known connected owner, keep the
-/// connected-interface equality test so a transient split FIB that
-/// still answers via the WAN gateway does not launder the reply
-/// onto WAN egress (#15958b transient-mixed-state).
+/// #19171 Stage B: peer-owned connected rows stay in the transit FIB, so a
+/// locally active destination owner (`DestinationOwner::Active(_)`) always
+/// resolves its own connected interface directly (no transient withheld-FIB
+/// lag) and a gateway-routed destination (`DestinationOwner::Unknown`, #16524)
+/// adopts its local routed candidate. Both return `candidate` directly without
+/// extra connected-prefix scans.
 ///
-/// #17047: single entry point — the former
-/// `..._scoped_15958b` / `..._16524` boolean twins are gone; the
-/// owner classification is the typed `DestinationOwner`.
+/// For `DestinationOwner::Inactive(_)`, this function remains as compact
+/// defense-in-depth (#15958b/#18659): if a non-fabric local `ForwardCandidate`
+/// or `MissingNeighbor` without a covering more-specific route ever reaches
+/// here for a peer-owned connected destination whose zone is known, retain the
+/// redirect resolved against the current fabric peer list (or fail closed with
+/// zeroed egress if no peer is resolvable).
 pub(in crate::afxdp) fn rehome_or_retain_fabric_redirect(
     forwarding: &ForwardingState,
     stored: ForwardingResolution,
@@ -952,30 +947,17 @@ pub(in crate::afxdp) fn rehome_or_retain_fabric_redirect(
     target: Option<IpAddr>,
     table: Option<&str>,
 ) -> ForwardingResolution {
-    rehome_or_retain_fabric_redirect_inner(
-        forwarding,
-        stored,
-        candidate,
-        destination_zone,
-        owner.is_active_or_unknown(),
-        owner.is_unknown(),
-        target,
-        table,
-    )
-}
-
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn rehome_or_retain_fabric_redirect_inner(
-    forwarding: &ForwardingState,
-    stored: ForwardingResolution,
-    candidate: ForwardingResolution,
-    destination_zone: u32,
-    destination_owner_active: bool,
-    destination_owner_unknown: bool,
-    target: Option<IpAddr>,
-    table: Option<&str>,
-) -> ForwardingResolution {
-    if candidate.disposition == ForwardingDisposition::FabricRedirect {
+    if candidate.disposition == ForwardingDisposition::FabricRedirect
+        || owner.is_active_or_unknown()
+    {
+        return candidate;
+    }
+    let local_candidate = matches!(
+        candidate.disposition,
+        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+    ) && candidate.egress_ifindex > 0
+        && !super::forwarding::ingress_is_fabric(forwarding, candidate.egress_ifindex);
+    if !local_candidate {
         return candidate;
     }
     // #19171 fold 1 (codex-e P2-2): a local candidate for a target that a route
@@ -983,89 +965,19 @@ fn rehome_or_retain_fabric_redirect_inner(
     // (connected wins every tie since #19171), whatever the connected owner's
     // state. It replaces the stored redirect.
     if let Some(target) = target
-        && matches!(
-            candidate.disposition,
-            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
-        )
-        && candidate.egress_ifindex > 0
-        && !super::forwarding::ingress_is_fabric(forwarding, candidate.egress_ifindex)
         && super::forwarding::more_specific_route_than_connected(forwarding, target, table)
     {
         return candidate;
     }
-    if destination_owner_active {
-        if let Some(target) = target {
-            let connected_ifindex = connected_ifindex_for_target_in_table(forwarding, target, table);
-            let egress_is_fabric = candidate.egress_ifindex > 0
-                && super::forwarding::ingress_is_fabric(forwarding, candidate.egress_ifindex);
-            // #16524: unknown owner + non-fabric local candidate
-            // re-homes even when no connected prefix serves the
-            // target (gateway-routed destination). The candidate's
-            // egress RG, when known, must be forwarding-active is
-            // already guaranteed by HA enforcement upstream; here
-            // we only refuse fabric egress (anti-loop).
-            // #18672: a MissingNeighbor takes the same two keep tests as a
-            // ForwardCandidate. Its next hop is unresolved, but it names the
-            // same local egress.
-            let local_candidate = matches!(
-                candidate.disposition,
-                ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
-            );
-            if destination_owner_unknown
-                && local_candidate
-                && candidate.egress_ifindex > 0
-                && !egress_is_fabric
-            {
-                return candidate;
-            }
-            if local_candidate
-                && connected_ifindex > 0
-                && candidate.egress_ifindex == connected_ifindex
-                && !egress_is_fabric
-            {
-                return candidate;
-            }
-            // Owner active but the fresh route does not reach the
-            // connected destination (transient FIB lag): retain the
-            // redirect below rather than laundering to WAN.
-        } else {
-            return candidate;
-        }
-    }
-    // #18659: a MissingNeighbor candidate on a local, non-fabric egress is
-    // the same gateway-route mis-resolution as the ForwardCandidate above,
-    // caught before its next hop resolved. On the node that has just taken
-    // the WAN RG, the split FIB answers a peer-owned LAN client with the WAN
-    // default gateway, and that gateway's ARP/ND entry is not learned yet.
-    // Returning it here rewrote every stored FabricRedirect reverse row onto
-    // the unresolved WAN gateway at RG activation. Replies then took the
-    // MissingNeighbor arm, whose #1913 gate judged wan->wan and denied them.
-    // #18659 retained the redirect only for a known owner RG that is not
-    // forwarding-active here.
-    // #18672: a MissingNeighbor reaches this point in two cases, and both
-    // retain the redirect:
-    // - the owner is known and not active here (#18659);
-    // - the owner is active but the candidate missed both keep tests above.
-    //   That is the transient-FIB-lag case, the same one in which a
-    //   ForwardCandidate retains.
-    // An unknown owner never reaches here with a usable local egress: the
-    // #16524 keep test above returned it. A fabric or zero egress is not a
-    // local mis-route and is still returned verbatim.
-    let missing_neighbor_retained = candidate.disposition == ForwardingDisposition::MissingNeighbor
-        && candidate.egress_ifindex > 0
-        && !super::forwarding::ingress_is_fabric(forwarding, candidate.egress_ifindex);
-    if candidate.disposition != ForwardingDisposition::ForwardCandidate
-        && !missing_neighbor_retained
-    {
-        return candidate;
-    }
-    let destination_zone_known = forwarding.egress.iter().any(|(ifindex, _)| {
-        forwarding.egress_zone_id(*ifindex) == destination_zone
-    }) || forwarding
-        .connected_v4_by_ifindex
-        .keys()
-        .chain(forwarding.connected_v6_by_ifindex.keys())
-        .any(|ifindex| forwarding.egress_zone_id(*ifindex) == destination_zone);
+    let destination_zone_known = forwarding
+        .egress
+        .iter()
+        .any(|(ifindex, _)| forwarding.egress_zone_id(*ifindex) == destination_zone)
+        || forwarding
+            .connected_v4_by_ifindex
+            .keys()
+            .chain(forwarding.connected_v6_by_ifindex.keys())
+            .any(|ifindex| forwarding.egress_zone_id(*ifindex) == destination_zone);
     if !destination_zone_known {
         return candidate;
     }

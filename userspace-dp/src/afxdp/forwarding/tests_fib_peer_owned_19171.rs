@@ -9,7 +9,23 @@ use super::super::forwarding_build::*;
 use super::super::test_fixtures::*;
 use super::tests_split_rg_gateway_18517::{address, find_route_v4, find_route_v6, route, split_node_snapshot};
 use super::*;
-use crate::InterfaceSnapshot;
+use crate::{InterfaceSnapshot, RouteSnapshot};
+
+fn active_ha_runtime(now_secs: u64) -> HAGroupRuntime {
+    HAGroupRuntime {
+        active: true,
+        watchdog_timestamp: now_secs,
+        lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+    }
+}
+
+fn inactive_ha_runtime(now_secs: u64) -> HAGroupRuntime {
+    HAGroupRuntime {
+        active: false,
+        watchdog_timestamp: now_secs,
+        lease: HAForwardingLease::Inactive,
+    }
+}
 
 /// Census row 2: equal-length transit rows in one table now break the tie to
 /// the LOWEST ifindex (the #17053 canonical rule), not snapshot order. Two
@@ -490,4 +506,295 @@ fn more_specific_route_than_connected_recognizes_pre_table_leak_over_connected_1
         !more_specific_route_than_connected(&state, target6, None),
         "v6 post-table leak must not preempt covering connected prefix"
     );
+}
+
+/// #19171 Stage B (Item 1): `#16270` connected-win (`connected_win_republication_owed_v4/v6`
+/// and `table_has_cluster_terminal_v4/v6`) is dead after Stage A and removed.
+/// For both IPv4 and IPv6 on a split node with `connected_rg_peer_owned = true`
+/// and a `/0` `cluster_terminal` route:
+/// - a strictly more-specific operator discard/reject (`/25`, `/65`) stands
+///   under LPM (never overridden by connected-win);
+/// - an equal-length operator discard/reject (`/24`, `/64`) is beaten directly
+///   by the in-transit peer-owned connected row via LPM, then HA-judged to
+///   `HAInactive` and fabric-redirected.
+#[test]
+fn stage_b_connected_win_inert_v4_and_v6_19171() {
+    for is_reject in [false, true] {
+        let mut snapshot = nat_snapshot_with_fabric();
+        snapshot
+            .routes
+            .retain(|r| r.destination != "0.0.0.0/0" && r.destination != "::/0");
+        for iface in &mut snapshot.interfaces {
+            if iface.name == "reth0.80" {
+                iface.connected_rg_peer_owned = true;
+            }
+        }
+        let mk_route = |family: &str, table: &str, dst: &str, cluster: bool, reject: bool| {
+            RouteSnapshot {
+                table: table.to_string(),
+                family: family.to_string(),
+                destination: dst.to_string(),
+                next_hops: vec![],
+                next_hop_weights: vec![],
+                discard: !reject,
+                reject,
+                cluster_terminal: cluster,
+                next_table: String::new(),
+                preference: 200,
+                rule_priority: 0,
+                mtu: 0,
+                next_table_route: false,
+            }
+        };
+        snapshot.routes.push(mk_route("inet", "inet.0", "0.0.0.0/0", true, false));
+        snapshot.routes.push(mk_route("inet6", "inet6.0", "::/0", true, false));
+        snapshot.routes.push(mk_route("inet", "inet.0", "172.16.80.0/25", false, is_reject));
+        snapshot.routes.push(mk_route("inet6", "inet6.0", "2001:559:8585:80::/65", false, is_reject));
+        snapshot.routes.push(mk_route("inet", "inet.0", "172.16.80.0/24", false, is_reject));
+        snapshot.routes.push(mk_route("inet6", "inet6.0", "2001:559:8585:80::/64", false, is_reject));
+        let state = build_forwarding_state(&snapshot);
+        let now_secs = monotonic_nanos() / 1_000_000_000;
+        let ha_rg1_inactive = BTreeMap::from([
+            (1, inactive_ha_runtime(now_secs)),
+            (2, active_ha_runtime(now_secs)),
+        ]);
+        let want_op = if is_reject {
+            ForwardingDisposition::RejectRoute
+        } else {
+            ForwardingDisposition::DiscardRoute
+        };
+        // Strictly more-specific operator discard/reject stands.
+        for dst in [
+            IpAddr::V4(Ipv4Addr::new(172, 16, 80, 100)),
+            IpAddr::V6("2001:559:8585:80::100".parse().expect("v6 more-specific")),
+        ] {
+            let raw = lookup_forwarding_resolution(&state, dst).resolution;
+            assert_eq!(
+                raw.disposition, want_op,
+                "reject={is_reject} {dst}: more-specific operator terminal must stand, got {raw:?}"
+            );
+        }
+        // Equal-length operator discard/reject loses directly to the in-transit
+        // peer-owned connected row via LPM, then HA-judges to HAInactive -> FabricRedirect.
+        for dst in [
+            IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200)),
+            IpAddr::V6("2001:559:8585:80:8000::200".parse().expect("v6 equal-len")),
+        ] {
+            let raw = lookup_forwarding_resolution(&state, dst).resolution;
+            assert!(
+                matches!(
+                    raw.disposition,
+                    ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+                ) && raw.egress_ifindex == 12,
+                "reject={is_reject} {dst}: in-transit peer-owned connected row must beat equal-length terminal, got {raw:?}"
+            );
+            let enforced = enforce_ha_resolution_snapshot(&state, &ha_rg1_inactive, now_secs, raw);
+            assert_eq!(enforced.disposition, ForwardingDisposition::HAInactive);
+            let redirected =
+                redirect_via_fabric_if_needed_at(&state, &ha_rg1_inactive, now_secs, enforced, 24, None);
+            assert_eq!(redirected.disposition, ForwardingDisposition::FabricRedirect);
+        }
+    }
+}
+
+/// #19171 Stage B (Item 3): in-prefix peer-owned destinations no longer reach
+/// `select_source_ifindex_v4/v6` or the stamped cluster-terminal rescue (the
+/// dead `by_ifindex_connected` fallback is removed), while off-link / routed
+/// destinations hitting a `/0` `cluster_terminal` STILL stamp `source_ifindex`
+/// via the gateway-owner fallback and STILL rescue via `#16216`
+/// (`discard_route_is_cluster_terminal_peer_owned`) and evict via `#16269`
+/// (`discard_route_cluster_terminal_now_local`).
+#[test]
+fn stage_b_cluster_terminal_offlink_rescue_live_in_prefix_bypassed_19171() {
+    let mut snapshot = nat_snapshot_with_fabric();
+    snapshot.routes.retain(|r| r.destination != "0.0.0.0/0" && r.destination != "::/0");
+    for iface in &mut snapshot.interfaces {
+        if iface.name == "reth0.80" {
+            iface.connected_rg_peer_owned = true;
+        }
+    }
+    // Add an out-of-table explicit-interface forwarding default (ifindex = 0,
+    // gateway inside peer-owned reth0.80) + pref-200 cluster_terminal so off-link
+    // destinations select the cluster_terminal and attribute via gateway-owner.
+    snapshot.routes.push(RouteSnapshot {
+        table: "inet.0".to_string(),
+        family: "inet".to_string(),
+        destination: "0.0.0.0/0".to_string(),
+        next_hops: vec!["172.16.80.1@nonexistent0".to_string()],
+        next_hop_weights: vec![],
+        discard: false,
+        reject: false,
+        cluster_terminal: false,
+        next_table: String::new(),
+        preference: 5,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    snapshot.routes.push(RouteSnapshot {
+        table: "inet6.0".to_string(),
+        family: "inet6".to_string(),
+        destination: "::/0".to_string(),
+        next_hops: vec!["2001:559:8585:80::1@nonexistent0".to_string()],
+        next_hop_weights: vec![],
+        discard: false,
+        reject: false,
+        cluster_terminal: false,
+        next_table: String::new(),
+        preference: 5,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    for (family, table, dst) in [
+        ("inet", "inet.0", "0.0.0.0/0"),
+        ("inet6", "inet6.0", "::/0"),
+    ] {
+        snapshot.routes.push(RouteSnapshot {
+            table: table.to_string(),
+            family: family.to_string(),
+            destination: dst.to_string(),
+            next_hops: vec![],
+            next_hop_weights: vec![],
+            discard: true,
+            reject: false,
+            cluster_terminal: true,
+            next_table: String::new(),
+            preference: 200,
+            rule_priority: 0,
+            mtu: 0,
+            next_table_route: false,
+        });
+    }
+    let state = build_forwarding_state(&snapshot);
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    let ha_active = BTreeMap::from([(1, active_ha_runtime(now_secs))]);
+    let ha_inactive = BTreeMap::from([(1, inactive_ha_runtime(now_secs))]);
+
+    // In-prefix targets bypass the cluster terminal completely (hit Connected).
+    for dst in [
+        IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200)),
+        IpAddr::V6("2001:559:8585:80::200".parse().expect("v6 in-prefix")),
+    ] {
+        let raw = lookup_forwarding_resolution(&state, dst).resolution;
+        assert!(
+            matches!(
+                raw.disposition,
+                ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+            ) && raw.egress_ifindex == 12,
+            "{dst}: in-prefix peer-owned target must bypass cluster_terminal, got {raw:?}"
+        );
+    }
+
+    // Off-link targets hit ClusterTerminalHAInactive with source_ifindex == 12,
+    // preserve provenance across demotion, rescue when peer-owned (#16216), and
+    // evict when local (#16269).
+    for dst in [
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        IpAddr::V6("2001:4860:4860::8888".parse().expect("v6 off-link")),
+    ] {
+        let raw = lookup_forwarding_resolution(&state, dst).resolution;
+        assert_eq!(
+            raw.disposition,
+            ForwardingDisposition::ClusterTerminalHAInactive,
+            "{dst}: off-link target must hit cluster_terminal, got {raw:?}"
+        );
+        assert_eq!(
+            raw.source_ifindex, 12,
+            "{dst}: gateway-owner attribution must stamp source_ifindex=12"
+        );
+        let demoted = enforce_ha_resolution_snapshot(&state, &ha_active, now_secs, raw);
+        assert_eq!(demoted.disposition, ForwardingDisposition::DiscardRoute);
+        assert_eq!(demoted.source_ifindex, 12, "{dst}: #16216 provenance preserved");
+        assert!(discard_route_is_cluster_terminal_peer_owned(
+            &state,
+            &ha_inactive,
+            now_secs,
+            &demoted
+        ));
+        assert!(discard_route_cluster_terminal_now_local(
+            &state, &ha_active, now_secs, &demoted
+        ));
+        let rescued =
+            redirect_via_fabric_if_needed_at(&state, &ha_inactive, now_secs, demoted, 24, None);
+        assert_eq!(
+            rescued.disposition,
+            ForwardingDisposition::FabricRedirect,
+            "{dst}: #16216 off-link rescue must remain live"
+        );
+    }
+}
+
+/// #19171 Stage B (Items 2 & 5): after removing the dead pre-enforce #15958b
+/// retain call and raw-return arm in `reverse_resolution_for_session_in_table_gated`
+/// plus the transient owner-active retain arm in `rehome_or_retain_fabric_redirect`,
+/// split-node fabric-ingress reverse synthesis still redirects with a peer, fails
+/// closed to `HAInactive` with no peer (Stage A 2a), and delivers locally once
+/// the LAN RG is active (both IPv4 and IPv6).
+#[test]
+fn stage_b_reverse_synth_and_rehome_simplification_19171() {
+    let mut snapshot = nat_snapshot_with_fabric();
+    for iface in &mut snapshot.interfaces {
+        if iface.name == "reth1.0" {
+            iface.connected_rg_peer_owned = true;
+        }
+    }
+    let state = build_forwarding_state(&snapshot);
+    let mut no_fabric = build_forwarding_state(&snapshot);
+    no_fabric.fabrics.clear();
+    let neighbors = Arc::new(ShardedNeighborMap::new());
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    let lan_zone = state.egress_zone_id(24);
+    let split = BTreeMap::from([
+        (1, active_ha_runtime(now_secs)),
+        (2, inactive_ha_runtime(now_secs)),
+    ]);
+    let both_active = BTreeMap::from([
+        (1, active_ha_runtime(now_secs)),
+        (2, active_ha_runtime(now_secs)),
+    ]);
+
+    for client in [
+        IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102)),
+        IpAddr::V6("2001:559:8585:ef00::102".parse().expect("lan v6")),
+    ] {
+        // Fabric-ingress synthesis with inactive LAN RG2 and fabric peer -> FabricRedirect.
+        let redirected = crate::afxdp::shared_ops::reverse_resolution_for_session_in_table_gated(
+            &state, &split, &neighbors, client, lan_zone, true, now_secs, false, None, false,
+        );
+        assert_eq!(
+            redirected.disposition,
+            ForwardingDisposition::FabricRedirect,
+            "{client}: split fabric-ingress synthesis must redirect over fabric, got {redirected:?}"
+        );
+        // Same with no fabric peer -> HAInactive on LAN egress 24 (never WAN 12).
+        let fail_closed = crate::afxdp::shared_ops::reverse_resolution_for_session_in_table_gated(
+            &no_fabric, &split, &neighbors, client, lan_zone, true, now_secs, false, None, false,
+        );
+        assert_eq!(
+            (fail_closed.disposition, fail_closed.egress_ifindex),
+            (ForwardingDisposition::HAInactive, 24),
+            "{client}: no-peer split synthesis must fail closed to HAInactive on LAN, got {fail_closed:?}"
+        );
+        // Once LAN RG2 is active -> local LAN egress 24.
+        let local = crate::afxdp::shared_ops::reverse_resolution_for_session_in_table_gated(
+            &state,
+            &both_active,
+            &neighbors,
+            client,
+            lan_zone,
+            true,
+            now_secs,
+            false,
+            None,
+            false,
+        );
+        assert!(
+            matches!(
+                local.disposition,
+                ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+            ) && local.egress_ifindex == 24,
+            "{client}: active LAN RG2 must resolve locally on egress 24, got {local:?}"
+        );
+    }
 }

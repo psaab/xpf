@@ -156,16 +156,16 @@ pub(in crate::afxdp) struct ForwardingState {
     pub(in crate::afxdp) connected_v6_by_ifindex: FastMap<i32, Vec<PrefixV6>>,
     pub(in crate::afxdp) connected_v4: Vec<ConnectedRouteV4>,
     pub(in crate::afxdp) connected_v6: Vec<ConnectedRouteV6>,
-    /// #18517: the connected rows withheld from `connected_v4`/`connected_v6`
-    /// because their RETH unit's RG is peer-owned (#15742), each with its OWN
-    /// row table. `populate_interfaces` pushes a row here exactly when it
-    /// skips the transit push, so membership IS the peer-owned property; the
-    /// FIB build binds a bare gateway only to these rows
-    /// (`peer_owned_connected_target_v4/v6`), never to an arbitrary
-    /// by-ifindex ledger row. Read only by the FIB build; the vectors stay in
-    /// every published state (one row per peer-owned unit address, never read
-    /// on the packet path). Sorted longest-prefix-first, lowest ifindex first
-    /// on equal lengths (`sort_connected`).
+    /// #18517 / #19171: connected rows whose RETH unit's RG was marked
+    /// `connected_rg_peer_owned` at snapshot build time, each with its own
+    /// row table. Since #19171 Stage A the rows also stay in `connected_v4`/
+    /// `connected_v6` (so bare gateways bind directly through
+    /// `infer_connected_route_target_v4/v6`, and Stage B removed the dead
+    /// `peer_owned_connected_target_v4/v6` fallback). Kept as the build-time
+    /// peer-owned mark for readers that must never treat a peer-held VIP as
+    /// this node's (e.g. ICMP Frag-Needed / Packet-Too-Big source selection).
+    /// Sorted longest-prefix-first, lowest ifindex first on equal lengths
+    /// (`sort_connected`).
     pub(in crate::afxdp) connected_v4_peer_owned: Vec<ConnectedRouteV4>,
     pub(in crate::afxdp) connected_v6_peer_owned: Vec<ConnectedRouteV6>,
     /// #18637: redundancy groups (>0) that at least one interface in this
