@@ -1310,13 +1310,13 @@ func TestWithTighteningWarningsSilentAddressless10752(t *testing.T) {
 // funnel clears per attempt.
 func TestApplyAndSyncCommittedWarnsTighteningStranded10752(t *testing.T) {
 	d, _, _ := minimalApplyCtxDaemon(t)
-	origInstaller, origDelete := nftInstaller, conntrackDeleteFilters
+	origInstaller, origDelete := nftInstallerImpl, conntrackDeleteFilters
 	origRange, origListeners := readEphemeralPortRange, readLocalTCPListenerPorts
 	defer func() {
-		nftInstaller, conntrackDeleteFilters = origInstaller, origDelete
+		nftInstallerImpl, conntrackDeleteFilters = origInstaller, origDelete
 		readEphemeralPortRange, readLocalTCPListenerPorts = origRange, origListeners
 	}()
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return nil },
 	}
 	readEphemeralPortRange = func() (uint16, uint16) { return 32768, 60999 }
@@ -1375,13 +1375,13 @@ func TestApplyAndSyncCommittedWarnsTighteningStranded10752(t *testing.T) {
 // never an evidence line naming wan from lan's flow.
 func TestApplyAndSyncCommittedAdvisoryCrossScope10752(t *testing.T) {
 	d, _, _ := minimalApplyCtxDaemon(t)
-	origInstaller, origDelete := nftInstaller, conntrackDeleteFilters
+	origInstaller, origDelete := nftInstallerImpl, conntrackDeleteFilters
 	origRange, origListeners := readEphemeralPortRange, readLocalTCPListenerPorts
 	defer func() {
-		nftInstaller, conntrackDeleteFilters = origInstaller, origDelete
+		nftInstallerImpl, conntrackDeleteFilters = origInstaller, origDelete
 		readEphemeralPortRange, readLocalTCPListenerPorts = origRange, origListeners
 	}()
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return nil },
 	}
 	readEphemeralPortRange = func() (uint16, uint16) { return 32768, 60999 }
@@ -1425,13 +1425,13 @@ func TestApplyAndSyncCommittedAdvisoryCrossScope10752(t *testing.T) {
 // commit must warn naming the zone with the exempt/bare clause.
 func TestApplyAndSyncCommittedWarnsExemptRemoval10752(t *testing.T) {
 	d, _, _ := minimalApplyCtxDaemon(t)
-	origInstaller, origDelete := nftInstaller, conntrackDeleteFilters
+	origInstaller, origDelete := nftInstallerImpl, conntrackDeleteFilters
 	origRange, origListeners := readEphemeralPortRange, readLocalTCPListenerPorts
 	defer func() {
-		nftInstaller, conntrackDeleteFilters = origInstaller, origDelete
+		nftInstallerImpl, conntrackDeleteFilters = origInstaller, origDelete
 		readEphemeralPortRange, readLocalTCPListenerPorts = origRange, origListeners
 	}()
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return nil },
 	}
 	readEphemeralPortRange = func() (uint16, uint16) { return 32768, 60999 }
@@ -1479,13 +1479,13 @@ func TestApplyAndSyncCommittedWarnsExemptRemoval10752(t *testing.T) {
 // kept with no guard, so the commit must warn with the exempt/bare clause.
 func TestApplyAndSyncCommittedWarnsBareRemoval10752(t *testing.T) {
 	d, _, _ := minimalApplyCtxDaemon(t)
-	origInstaller, origDelete := nftInstaller, conntrackDeleteFilters
+	origInstaller, origDelete := nftInstallerImpl, conntrackDeleteFilters
 	origRange, origListeners := readEphemeralPortRange, readLocalTCPListenerPorts
 	defer func() {
-		nftInstaller, conntrackDeleteFilters = origInstaller, origDelete
+		nftInstallerImpl, conntrackDeleteFilters = origInstaller, origDelete
 		readEphemeralPortRange, readLocalTCPListenerPorts = origRange, origListeners
 	}()
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return nil },
 	}
 	readEphemeralPortRange = func() (uint16, uint16) { return 32768, 60999 }

@@ -14,8 +14,8 @@ import (
 
 func TestDay2StaticAddressFencePreservesDHCPBackstop13927(t *testing.T) {
 	installFakeNetworkctl(t)
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	makeConfig := func(addresses []string, dhcp bool) *config.Config {
 		cfg := &config.Config{}
@@ -35,7 +35,7 @@ func TestDay2StaticAddressFencePreservesDHCPBackstop13927(t *testing.T) {
 
 	injected := errors.New("host-inbound render failed")
 	var gapSpecs []xnft.GapFenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return injected },
 		gapFence: func(spec xnft.GapFenceSpec) error {
 			gapSpecs = append(gapSpecs, spec)
@@ -93,8 +93,8 @@ func TestDay2StaticAddressFencePreservesDHCPBackstop13927(t *testing.T) {
 
 func TestDay2StaticAddressFencedBeforeNetworkd13927(t *testing.T) {
 	installFakeNetworkctl(t)
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	cfg := &config.Config{}
 	cfg.Interfaces.Interfaces = map[string]*config.InterfaceConfig{
@@ -107,7 +107,7 @@ func TestDay2StaticAddressFencedBeforeNetworkd13927(t *testing.T) {
 	}
 
 	var gapSpecs []xnft.GapFenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		gapFence: func(spec xnft.GapFenceSpec) error {
 			gapSpecs = append(gapSpecs, spec)
 			return nil

@@ -18,12 +18,12 @@ import (
 //     Config-Sync (CF) monitor-failure reason (Manager.SetConfigSyncHealth is fed
 //     applyErr.Error()) name the TRUE cause distinctly, not a generic apply error.
 func TestHostInboundInstallNFTablesUnavailableDistinctReason(t *testing.T) {
-	origInst := nftInstaller
+	origInst := nftInstallerImpl
 	origProbe := nftProbeAvailable
-	defer func() { nftInstaller = origInst; nftProbeAvailable = origProbe }()
+	defer func() { nftInstallerImpl = origInst; nftProbeAvailable = origProbe }()
 
 	install := errors.New("nftables flush xpf_hostinbound: operation not supported")
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return install },
 	}
 	// The functional probe reports the subsystem is absent (nf_tables not loadable).
@@ -51,12 +51,12 @@ func TestHostInboundInstallNFTablesUnavailableDistinctReason(t *testing.T) {
 // must fail closed but must NOT be mis-classified as a subsystem-unavailable
 // failure — that distinct reason is reserved for a genuinely absent subsystem.
 func TestHostInboundInstallGenericFailureNotTagged(t *testing.T) {
-	origInst := nftInstaller
+	origInst := nftInstallerImpl
 	origProbe := nftProbeAvailable
-	defer func() { nftInstaller = origInst; nftProbeAvailable = origProbe }()
+	defer func() { nftInstallerImpl = origInst; nftProbeAvailable = origProbe }()
 
 	install := errors.New("nftables flush xpf_hostinbound: file exists")
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return install },
 	}
 	nftProbeAvailable = func() error { return nil } // subsystem healthy

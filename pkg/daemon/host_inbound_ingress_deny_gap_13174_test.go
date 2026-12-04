@@ -34,8 +34,8 @@ func TestHostInboundDesiredAndUncoveredIncludeIngressDeny13174(t *testing.T) {
 }
 
 func TestHostInboundGapFenceForUnleasedOnlyNewcomer13174(t *testing.T) {
-	origInstaller := nftInstaller
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	origInstaller := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 	origSample := sampleHostInboundSnapshots
 	t.Cleanup(func() { sampleHostInboundSnapshots = origSample })
 
@@ -62,7 +62,7 @@ func TestHostInboundGapFenceForUnleasedOnlyNewcomer13174(t *testing.T) {
 			scriptedSnap10751("ge-0/0/9.0", "trust"),
 		}
 	}
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(makeConfig(false)); err != nil {
 		t.Fatalf("initial host-inbound install: %v", err)
@@ -73,7 +73,7 @@ func TestHostInboundGapFenceForUnleasedOnlyNewcomer13174(t *testing.T) {
 	installErr := errors.New("injected real host-inbound failure")
 	var gapCalls int
 	var gapSpec xnft.GapFenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return installErr },
 		gapFence: func(spec xnft.GapFenceSpec) error {
 			gapCalls++
@@ -94,12 +94,12 @@ func TestHostInboundGapFenceForUnleasedOnlyNewcomer13174(t *testing.T) {
 }
 
 func TestHostInboundNoScopeTeardownClearsGapDebt13174(t *testing.T) {
-	origInstaller := nftInstaller
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	origInstaller := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 	origSample := sampleHostInboundSnapshots
 	t.Cleanup(func() { sampleHostInboundSnapshots = origSample })
 	sampleHostInboundSnapshots = func(*config.Config) []dpuserspace.InterfaceSnapshot { return nil }
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	d := &Daemon{}
 	d.hostInboundDHCPRetainedAddrs = map[string]struct{}{hostInboundDropAddrKey('4', "192.0.2.2"): {}}
 	d.noteHostInboundGapApplyResult(errors.New("old gap failure"))

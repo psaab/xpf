@@ -3632,9 +3632,15 @@ never lock an operator out of a remote box it manages.
       superseded MID-OWNER could still be the last writer below its
       entry. Now every seam re-checks immediately before its syscall:
       the nft installs/deletes go through `guardedNftInstaller14969`
-      (the `nftInstallerGuard14969` the #14969 docs named — it wraps
-      `nftInstaller` at the lo0/host-inbound call sites in
-      `daemon_nft.go`); the exec seam (`runWithHostAuthExec15539` in
+      (the `nftInstallerGuard14969` the #14969 docs named — since #17319
+      the raw `nftInstallerImpl` backing var is privatized behind the single
+      `nftInst()` accessor in `daemon_nft.go` so EVERY production nftables
+      call site — including early-input barrier handoff/rearm, transit gate,
+      and IPsec divert/quarantine — goes through the fence, and
+      `setEarlyInputHandoffDone` / `writeMarkerLocked` re-check the
+      generation before writing the durable handoff marker or flipping
+      `earlyInputHandoffDone`; pinned by `hostauth_nft_guard_17319_test.go`);
+      the exec seam (`runWithHostAuthExec15539` in
       `exec_timeout.go`) re-validates BEFORE the spawn, kills an
       in-flight child when a newer authority advances, and re-validates
       after it returns; the direct filesystem writes in
@@ -3944,8 +3950,8 @@ never lock an operator out of a remote box it manages.
   (`daemon_nft_netlink_parity_test.go`) diffs the oracle `nft -f -` dump
   vs the netlink dump in a private netns. **PR-3 (the CUTOVER) is done:**
   production now installs and tears down every host-inbound / lo0 /
-  cold-boot-fence / gap-fence table through the netlink `nftInstaller` seam
-  (`daemon_nft_netlink.go`), so a node needs only the kernel `nf_tables`
+  cold-boot-fence / gap-fence table through the netlink `nftInst()` seam
+  (wrapping `nftInstallerImpl` in `daemon_nft_netlink.go` / `daemon_nft.go`), so a node needs only the kernel `nf_tables`
   MODULE — never the `nft` BINARY (the #6387 fw1 config-sync trap). The
   daemon dpuserspace views / junos-host programs / lo0 terms are copied into
   the `pkg/nftables` input specs by the promoted converters (`toNft*` in
@@ -4088,7 +4094,7 @@ never lock an operator out of a remote box it manages.
 - lo0 input filters (`interfaces lo0 unit 0 family inet[6] filter input
   <name>`) lock down host-bound/control-plane traffic via an nftables table
   `inet xpf_lo0`. `daemon_nft.go:applyLo0Filter` installs the table via the
-  netlink `nftInstaller` (`toNftLo0Spec` → `InstallLo0`) since #6387 PR-3; the
+  netlink `nftInst()` (`toNftLo0Spec` → `InstallLo0`) since #6387 PR-3; the
   `buildLo0FilterPayload` text below is now the parity-CI ORACLE (the netlink
   build is proven bit-equivalent to it), not the production path. nft parses an
   `-f -` payload **atomically** — a syntax error on any
@@ -4143,7 +4149,7 @@ never lock an operator out of a remote box it manages.
   `applyConfigLocked` joins it (`lo0Err`) into the commit result alongside
   `networkdErr`/`dhcpServerErr`/`hostInboundErr`, so a committed lo0 filter that
   did not reach the kernel reports commit FAILURE rather than silent success.
-  The teardown (no filter bound) calls the netlink `nftInstaller.DeleteTable`
+  The teardown (no filter bound) calls the netlink `nftInst().DeleteTable`
   (#6387 PR-3), which lists-then-deletes: the benign absent-table case is a
   no-op (nil), while a genuine teardown failure (stale filter left in the
   kernel) still surfaces fail-closed. Boot / DHCP

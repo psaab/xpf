@@ -16,12 +16,12 @@ import (
 // bound, restoring both on cleanup.
 func withBound17854(t *testing.T, fake *fakeNftInstaller, bound time.Duration) {
 	t.Helper()
-	origInstaller, origBound := nftInstaller, earlyInputPendingHandoffBound
+	origInstaller, origBound := nftInstallerImpl, earlyInputPendingHandoffBound
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		earlyInputPendingHandoffBound = origBound
 	})
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	earlyInputPendingHandoffBound = bound
 }
 

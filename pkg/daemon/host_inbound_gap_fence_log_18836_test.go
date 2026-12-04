@@ -28,16 +28,16 @@ func TestHostInboundGapFenceLog18836(t *testing.T) {
 
 		rec := testlog.Capture(t, slog.LevelDebug)
 
-		origInstaller := nftInstaller
+		origInstaller := nftInstallerImpl
 		origProbe := nftProbeAvailable
 		// Keep tagNftInstallErr from probing a real netlink socket: the
 		// subsystem reads available, so an injected failure stays untagged.
 		nftProbeAvailable = func() error { return nil }
-		t.Cleanup(func() { nftInstaller = origInstaller; nftProbeAvailable = origProbe })
+		t.Cleanup(func() { nftInstallerImpl = origInstaller; nftProbeAvailable = origProbe })
 
 		var gotSpec xnft.GapFenceSpec
 		var calls int
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			gapFence: func(s xnft.GapFenceSpec) error {
 				calls++
 				gotSpec = s

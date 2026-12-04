@@ -477,12 +477,12 @@ func TestApplyTailProductionInterleaveOrder16170(t *testing.T) {
 	sudoersSentinel := errors.New("sentinel-16170-tail-sudoers")
 	sshSentinel := errors.New("sentinel-16170-tail-ssh")
 
-	origInstaller := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	origInstaller := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return hostSentinel },
 		lo0:         func(xnft.Lo0FilterSpec) error { return lo0Sentinel },
 	}
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 
 	f.d.reconcileDNSFn = func(*config.Config, bool) error { return dnsSentinel }
 	f.d.vrrpMgr = nil

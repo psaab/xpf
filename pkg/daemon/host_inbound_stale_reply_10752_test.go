@@ -612,9 +612,9 @@ func TestHostInboundInstallPrecedesConntrackFlush10752(t *testing.T) {
 	// flood; sweep misses extend it with no retry debt), and non-catalog
 	// box-oriented tuples have no guard at all (HIGH residuals in the matrix).
 	var order []string
-	origInstaller, origDelete := nftInstaller, conntrackDeleteFilters
-	defer func() { nftInstaller, conntrackDeleteFilters = origInstaller, origDelete }()
-	nftInstaller = &fakeNftInstaller{
+	origInstaller, origDelete := nftInstallerImpl, conntrackDeleteFilters
+	defer func() { nftInstallerImpl, conntrackDeleteFilters = origInstaller, origDelete }()
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error {
 			order = append(order, "install")
 			return nil

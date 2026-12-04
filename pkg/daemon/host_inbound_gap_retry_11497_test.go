@@ -29,8 +29,8 @@ import (
 // 2 lands the lease with nft down (double-fail), phase 3 heals nft and fires
 // ONLY the wall-clock retry tick with snapshots and config unchanged.
 func TestDoubleNftFailAutoConverges11497(t *testing.T) {
-	origInstaller := nftInstaller
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	origInstaller := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 	origSample := sampleHostInboundSnapshots
 	t.Cleanup(func() { sampleHostInboundSnapshots = origSample })
 	origReassert := hostInboundGapReassertFn
@@ -66,7 +66,7 @@ func TestDoubleNftFailAutoConverges11497(t *testing.T) {
 	// Phase 1: enforcement installs cleanly; nothing is owed (control against
 	// an unconditional latch).
 	sampleHostInboundSnapshots = func(*config.Config) []dpuserspace.InterfaceSnapshot { return s1 }
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("phase 1 (install): %v", err)
 	}
@@ -85,7 +85,7 @@ func TestDoubleNftFailAutoConverges11497(t *testing.T) {
 	gapErr := errors.New("nftables: gap fence load failed")
 	var realCalls, gapCalls int
 	sampleHostInboundSnapshots = func(*config.Config) []dpuserspace.InterfaceSnapshot { return s2 }
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { realCalls++; return realErr },
 		gapFence:    func(xnft.GapFenceSpec) error { gapCalls++; return gapErr },
 	}
@@ -119,7 +119,7 @@ func TestDoubleNftFailAutoConverges11497(t *testing.T) {
 	origInterval := hostInboundGapReassertInterval
 	t.Cleanup(func() { hostInboundGapReassertInterval = origInterval })
 	hostInboundGapReassertInterval = 10 * time.Millisecond
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	applies := 0
 	converged := make(chan struct{}, 1)
 	hostInboundGapReassertFn = func(d *Daemon) error {

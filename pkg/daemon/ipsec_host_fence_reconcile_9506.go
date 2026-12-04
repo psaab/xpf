@@ -203,7 +203,7 @@ func ipsecDivertSpecMasters9506(spec xnft.IpsecDivertSpec) []string {
 // shutdown runs after the supervisor loop joins. This helper does not acquire
 // applySem itself.
 func (d *Daemon) holdIpsecHostInputFenceForDivertTransition(extraMasters []string) error {
-	if d == nil || nftInstaller == nil {
+	if d == nil || nftInst() == nil {
 		return fmt.Errorf("host-input fence hold requires daemon and nftables installer")
 	}
 	if d.ipsecS4 == nil {
@@ -264,7 +264,7 @@ func (d *Daemon) holdIpsecHostInputFenceForDivertTransition(extraMasters []strin
 		if d.ipsecS4.loadPermit() != permit {
 			return fmt.Errorf("host-input fence hold permit changed before overlay readback")
 		}
-		if err := nftInstaller.VerifyHostInboundOverlay(*desired); err == nil {
+		if err := nftInst().VerifyHostInboundOverlay(*desired); err == nil {
 			if d.ipsecS4.loadPermit() != permit {
 				return fmt.Errorf("host-input fence hold permit changed during overlay readback")
 			}

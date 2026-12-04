@@ -87,11 +87,11 @@ func TestHostInboundApplyReassertsTCPloose10752(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origInstaller := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	origInstaller := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return nil },
 	}
-	defer func() { nftInstaller = origInstaller }()
+	defer func() { nftInstallerImpl = origInstaller }()
 
 	cfg := hostInboundFlushTestConfig("snmp")
 	d := &Daemon{}

@@ -297,10 +297,10 @@ func (d *Daemon) removeUnownedBootTransitBarrier15147() {
 	if configstore.TransitGateOwnedOnDisk(configFile) {
 		return
 	}
-	if nftInstaller == nil {
+	if nftInst() == nil {
 		return
 	}
-	if err := nftInstaller.RemoveTransitBarrier(); err != nil {
+	if err := nftInst().RemoveTransitBarrier(); err != nil {
 		slog.Warn("failed to remove unowned boot transit barrier; foreign-host forwarding stays fenced until the barrier is removed",
 			"err", err)
 		return
@@ -370,10 +370,10 @@ func (d *Daemon) ownsInputBarrier16458() bool {
 // no-brick); the release is attempted once per bootstrap entry and never
 // falls back to installing the guard.
 func (d *Daemon) removeUnownedBootInputBarrier16458() bool {
-	if d == nil || d.ownsInputBarrier16458() || nftInstaller == nil {
+	if d == nil || d.ownsInputBarrier16458() || nftInst() == nil {
 		return false
 	}
-	if err := nftInstaller.RemoveEarlyInputBarrier(); err != nil {
+	if err := nftInst().RemoveEarlyInputBarrier(); err != nil {
 		slog.Warn("failed to remove unowned boot input barrier; foreign-host services on non-lifeline NICs stay fenced until the barrier is removed",
 			"err", err)
 		return false
@@ -622,7 +622,7 @@ func (d *Daemon) markDataplaneNotArmed(stage, reason string) {
 }
 
 func (d *Daemon) openTransitGateLocked() error {
-	if nftInstaller == nil {
+	if nftInst() == nil {
 		writeTransitForwardSysctls(true)
 		return nil
 	}
@@ -635,7 +635,7 @@ func (d *Daemon) openTransitGateLocked() error {
 			if err != nil {
 				return err
 			}
-			if err := nftInstaller.InstallArmedTransitFence(spec); err != nil {
+			if err := nftInst().InstallArmedTransitFence(spec); err != nil {
 				if xnft.IsTransitBarrierBridgeUnsupportedOnly(err) {
 					// #10725 A7-F4: no degraded open. ip_forward does not govern
 					// bridged frames at all, so a missing bridge leg behind an
@@ -664,7 +664,7 @@ func (d *Daemon) openTransitGateLocked() error {
 // unconditional DROP. It never removes the forward fence while the gate is
 // being opened.
 func (d *Daemon) applyTransitBarrier(armed bool) error {
-	if nftInstaller == nil {
+	if nftInst() == nil {
 		return nil
 	}
 	if armed {
@@ -674,7 +674,7 @@ func (d *Daemon) applyTransitBarrier(armed bool) error {
 				"kernel transit will remain closed", "err", err)
 			return err
 		}
-		if err := nftInstaller.InstallArmedTransitFence(spec); err != nil {
+		if err := nftInst().InstallArmedTransitFence(spec); err != nil {
 			if xnft.IsTransitBarrierBridgeUnsupportedOnly(err) {
 				// #10725 A7-F4: no degraded open. ip_forward does not govern
 				// bridged frames at all, so a missing bridge leg behind an
@@ -691,7 +691,7 @@ func (d *Daemon) applyTransitBarrier(armed bool) error {
 		}
 		return nil
 	}
-	if err := nftInstaller.InstallTransitBarrier(); err != nil {
+	if err := nftInst().InstallTransitBarrier(); err != nil {
 		slog.Warn("failed to install the unarmed transit barrier; ip_forward=0 still "+
 			"closes transit, so this is a loss of defence-in-depth rather than an "+
 			"open forwarding path", "err", err)

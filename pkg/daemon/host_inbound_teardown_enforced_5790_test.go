@@ -27,8 +27,8 @@ import (
 // assertion goes RED, AND the failed reinstall skips the fence (fencePayload stays
 // empty) — a second RED that pins the fail-open the issue describes.
 func TestHostInboundTeardownClearsEnforcedThenFailedReinstallFences_5790(t *testing.T) {
-	orig := nftInstaller
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	defer func() { nftInstallerImpl = orig }()
 
 	enforceable := hostInboundTestConfig()
 	d := &Daemon{}
@@ -37,7 +37,7 @@ func TestHostInboundTeardownClearsEnforcedThenFailedReinstallFences_5790(t *test
 	// Seed a standing pre-activation fence (#14012/#14033) so step 2 can prove
 	// teardown deletes its table: without this seed the teardown's preactivation
 	// delete is indistinguishable from "forgot to delete" retention.
-	nftInstaller = &fakeNftInstaller{} // all succeed
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
 	if err := d.applyHostInboundFilter(enforceable); err != nil {
 		t.Fatalf("step 1 (install) apply: %v", err)
 	}
@@ -51,7 +51,7 @@ func TestHostInboundTeardownClearsEnforcedThenFailedReinstallFences_5790(t *test
 	// (#14012/#14033) tables, so accept any of those targets and record which
 	// were removed. No install op may run.
 	deleted := map[string]bool{}
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		del: func(name string) error {
 			if name != xnft.HostInboundTableName && name != xnft.HostInboundGapTableName && name != xnft.HostInboundPreActivationTableName {
 				t.Fatalf("step 2: unexpected delete target %q", name)
@@ -93,7 +93,7 @@ func TestHostInboundTeardownClearsEnforcedThenFailedReinstallFences_5790(t *test
 	injected := errors.New("nftables: reinstall real load failed")
 	var realCalls, fenceCalls int
 	var fenceSpec xnft.FenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { realCalls++; return injected },
 		coldBootFence: func(spec xnft.FenceSpec) error {
 			fenceCalls++
@@ -139,11 +139,11 @@ func TestHostInboundTeardownClearsEnforcedThenFailedReinstallFences_5790(t *test
 // over (or fail-open relative to) a live table. Moving the Store(false) out of the
 // success-only path makes this RED.
 func TestHostInboundTeardownFailureKeepsEnforced_5790(t *testing.T) {
-	orig := nftInstaller
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	defer func() { nftInstallerImpl = orig }()
 
 	// Establish enforcement (flag true).
-	nftInstaller = &fakeNftInstaller{} // all succeed
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
 		t.Fatalf("setup install: %v", err)
@@ -154,7 +154,7 @@ func TestHostInboundTeardownFailureKeepsEnforced_5790(t *testing.T) {
 
 	// Non-enforceable config, but the teardown FAILS.
 	injected := errors.New("nftables: delete table failed")
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		del: func(string) error { return injected },
 	}
 	err := d.applyHostInboundFilter(&config.Config{})

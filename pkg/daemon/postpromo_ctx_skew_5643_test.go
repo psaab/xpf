@@ -57,11 +57,11 @@ func TestPostPromotionCancelRunsHostAuthorizationCloseout(t *testing.T) {
 
 	// Hermetic nftables: count every kernel-touching op through the netlink
 	// installer seam (#6387 PR-3: applyLo0Filter / applyHostInboundFilter route
-	// their install + table-delete through nftInstaller) instead of shelling out.
-	orig := nftInstaller
+	// their install + table-delete through nftInstallerImpl) instead of shelling out.
+	orig := nftInstallerImpl
 	nftCalls := 0
-	nftInstaller = &countingNftInstaller{calls: &nftCalls}
-	defer func() { nftInstaller = orig }()
+	nftInstallerImpl = &countingNftInstaller{calls: &nftCalls}
+	defer func() { nftInstallerImpl = orig }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -169,10 +169,10 @@ func TestPostPromotionCancelReconcilesRootAuth(t *testing.T) {
 func TestC1PostPromotionCancelRunsHostAuthorizationCloseout(t *testing.T) {
 	installFakeNetworkctl(t)
 
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	nftCalls := 0
-	nftInstaller = &countingNftInstaller{calls: &nftCalls}
-	defer func() { nftInstaller = orig }()
+	nftInstallerImpl = &countingNftInstaller{calls: &nftCalls}
+	defer func() { nftInstallerImpl = orig }()
 
 	sentinel, _ := stageRootAuthEnv(t, "$6$old5643salt$oldroot")
 
@@ -226,10 +226,10 @@ func assertRootAuthApplied(t *testing.T, sentinel, why string) {
 func TestLiveApplyRunsHostAuthorizationTailOnce(t *testing.T) {
 	installFakeNetworkctl(t)
 
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	nftCalls := 0
-	nftInstaller = &countingNftInstaller{calls: &nftCalls}
-	defer func() { nftInstaller = orig }()
+	nftInstallerImpl = &countingNftInstaller{calls: &nftCalls}
+	defer func() { nftInstallerImpl = orig }()
 
 	dp := &runtimeOnlyApplyTestDP{}
 	d := &Daemon{

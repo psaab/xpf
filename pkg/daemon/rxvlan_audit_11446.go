@@ -341,7 +341,7 @@ func (d *Daemon) quarantineRxVlanBinding(ctx context.Context, parent string, sta
 	d.transitGateMu.Lock()
 	defer d.transitGateMu.Unlock()
 	var barrierErr error
-	if nftInstaller == nil {
+	if nftInst() == nil {
 		barrierErr = errors.New("nft transit barrier installer unavailable")
 	} else {
 		barrierErr = d.applyTransitBarrier(false)

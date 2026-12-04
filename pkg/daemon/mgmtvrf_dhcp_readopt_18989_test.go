@@ -46,9 +46,9 @@ func setupReadoptApplyFixture18989(t *testing.T, stateDir string, mgmtFake *fake
 	sysClassNetRoot = t.TempDir()
 	t.Cleanup(func() { sysClassNetRoot = origSysNet })
 
-	origNFT := nftInstaller
-	nftInstaller = &fakeNftInstaller{}
-	t.Cleanup(func() { nftInstaller = origNFT })
+	origNFT := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{}
+	t.Cleanup(func() { nftInstallerImpl = origNFT })
 
 	d := f.d
 	d.opts.NoDataplane = false

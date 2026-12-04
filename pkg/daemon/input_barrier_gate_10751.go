@@ -42,7 +42,7 @@ func ensureEarlyInputProtectionForNaming(cfg *config.Config) bool {
 }
 
 func ensureEarlyInputProtectionForNamingForBoot(cfg *config.Config, everCommitted bool) bool {
-	present, err := nftInstaller.EarlyInputBarrierPresent()
+	present, err := nftInst().EarlyInputBarrierPresent()
 	if err != nil {
 		slog.Warn("cannot attest early host-input barrier before link activation; proceeding",
 			"err", tagNftInstallErr(err))
@@ -53,7 +53,7 @@ func ensureEarlyInputProtectionForNamingForBoot(cfg *config.Config, everCommitte
 		// Bind to a named var: the refusal log below sits outside the
 		// if/else-if chain, so an if-scoped shadow would read the outer
 		// (nil-at-this-point) err and log err=<nil> on a real failure.
-		installErr := nftInstaller.InstallEarlyInputBarrierWithLifelineAdmit(lifelines)
+		installErr := nftInst().InstallEarlyInputBarrierWithLifelineAdmit(lifelines)
 		if installErr == nil {
 			slog.Warn("early host-input barrier missing before link activation; installed lifeline guard",
 				"lifelines", lifelines)
@@ -70,7 +70,7 @@ func ensureEarlyInputProtectionForNamingForBoot(cfg *config.Config, everCommitte
 	// Present (global unit form or an older guard): converge to the current
 	// lifeline variant so any later retention admits recovery. Best-effort:
 	// the standing table still protects on failure; the first apply retries.
-	if err := nftInstaller.InstallEarlyInputBarrierWithLifelineAdmit(lifelines); err != nil {
+	if err := nftInst().InstallEarlyInputBarrierWithLifelineAdmit(lifelines); err != nil {
 		slog.Warn("cannot converge early barrier to lifeline guard before link activation; proceeding with standing table",
 			"lifelines", lifelines, "err", tagNftInstallErr(err))
 	}
@@ -176,11 +176,17 @@ func (d *Daemon) requireEarlyInputProtectionPreApply(cfg *config.Config) error {
 	if d.earlyInputHandoffDone.Load() {
 		return nil
 	}
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
 	// Doing pre-handoff work proves this process has not handed off; drop a
 	// stale marker from a previous process so the CLI guard stays accurate.
 	clearEarlyInputHandoffMarker()
 
-	if err := nftInstaller.InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); err != nil {
+	if err := nftInst().InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return err
+		}
 		err = tagNftInstallErr(err)
 		d.noteHostInboundApplyFailed(time.Now())
 		return fmt.Errorf("install early host-input guard before first handoff: %w", err)
@@ -202,6 +208,13 @@ func (d *Daemon) requireEarlyInputProtectionPreApply(cfg *config.Config) error {
 // until then). A variant-install failure retains the global barrier (fail
 // closed) and is LOUD — the console remains for recovery.
 func (d *Daemon) ensureEarlyInputBootstrapGuard() {
+	_ = d.ensureEarlyInputBootstrapGuardErr()
+}
+
+func (d *Daemon) ensureEarlyInputBootstrapGuardErr() error {
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
 	var cfg *config.Config
 	if d.store != nil {
 		cfg = d.store.ActiveConfig()
@@ -211,15 +224,19 @@ func (d *Daemon) ensureEarlyInputBootstrapGuard() {
 	// stale marker for the same invariant as above.
 	clearEarlyInputHandoffMarker()
 
-	if err := nftInstaller.InstallEarlyInputBarrierWithLifelineAdmit(lifelines); err != nil {
+	if err := nftInst().InstallEarlyInputBarrierWithLifelineAdmit(lifelines); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return err
+		}
 		d.earlyInputGuardSwapFailed.Store(true)
 		slog.Error("bootstrap cannot install lifeline-admitting input guard; global barrier retained — use the console if management is unreachable",
 			"lifelines", lifelines, "err", tagNftInstallErr(err))
-		return
+		return err
 	}
 	d.earlyInputGuardSwapFailed.Store(false)
 	slog.Warn("bootstrap swapped the global input barrier for a lifeline-admitting guard; data-interface services stay closed until the first commit",
 		"lifelines", lifelines)
+	return nil
 }
 
 // rearmEarlyInputBootstrapGuard marks the daemon pre-handoff again and installs
@@ -237,15 +254,22 @@ func (d *Daemon) ensureEarlyInputBootstrapGuard() {
 // kept for the unowned corner the same way ensureEarlyInputBootstrapGuard
 // is gated at its call site.
 func (d *Daemon) rearmEarlyInputBootstrapGuard() error {
-	d.earlyInputHandoffDone.Store(false)
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
 	if !d.ownsInputBarrier16458() {
+		d.earlyInputHandoffDone.Store(false)
 		d.removeUnownedBootInputBarrier16458()
 		return nil
 	}
-	d.ensureEarlyInputBootstrapGuard()
-	if d.EarlyInputGuardSwapFailed() {
+	if err := d.ensureEarlyInputBootstrapGuardErr(); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return err
+		}
+		d.earlyInputHandoffDone.Store(false)
 		return errors.New("bootstrap lifeline input guard could not be installed")
 	}
+	d.earlyInputHandoffDone.Store(false)
 	return nil
 }
 
@@ -441,17 +465,20 @@ func hostInboundCoverageNewcomers(cfg *config.Config, installed map[string]struc
 // xnft.GenerationChangeRereads times, when a commit lands during the read
 // (#18746, AG on #18759).
 func (d *Daemon) removeEarlyInputBarrierAtHandoff(cfg *config.Config, expectedTables []string, installedCovered map[string]struct{}) (refusal error) {
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
 	if d.earlyInputHandoffDone.Load() {
-		return nftInstaller.RemoveEarlyInputBarrier()
+		return nftInst().RemoveEarlyInputBarrier()
 	}
 	defer func() {
-		if refusal != nil {
+		if refusal != nil && !errors.Is(refusal, errHostAuthStaleOwner14969) {
 			d.noteEarlyInputHandoffRefused18746(refusal)
 		}
 	}()
-	present, err := nftInstaller.EarlyInputBarrierPresent()
+	present, err := nftInst().EarlyInputBarrierPresent()
 	if err == nil && present {
-		if removeErr := nftInstaller.RemoveEarlyInputBarrier(); removeErr != nil {
+		if removeErr := nftInst().RemoveEarlyInputBarrier(); removeErr != nil {
 			return removeErr
 		}
 		for _, table := range expectedTables {
@@ -464,7 +491,7 @@ func (d *Daemon) removeEarlyInputBarrierAtHandoff(cfg *config.Config, expectedTa
 			reads := 0
 			ok, readErr := xnft.RereadOnGenerationChange(xnft.GenerationChangeRereads, func() (bool, error) {
 				reads++
-				return nftInstaller.TableEnforcing(table)
+				return nftInst().TableEnforcing(table)
 			})
 			if reads > 1 {
 				// Once per handoff: evidence that the re-read path ran.
@@ -481,7 +508,10 @@ func (d *Daemon) removeEarlyInputBarrierAtHandoff(cfg *config.Config, expectedTa
 				slog.Warn("enforcement table missing after barrier removal (concurrent flush?); guard reinstalled, handoff refused",
 					"table", table)
 			}
-			if installErr := nftInstaller.InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); installErr != nil {
+			if installErr := nftInst().InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); installErr != nil {
+				if errors.Is(installErr, errHostAuthStaleOwner14969) {
+					return fmt.Errorf("reinstall early guard at handoff: %w", installErr)
+				}
 				return fmt.Errorf("reinstall early guard at handoff: %w", tagNftInstallErr(installErr))
 			}
 			if readErr != nil {
@@ -501,7 +531,10 @@ func (d *Daemon) removeEarlyInputBarrierAtHandoff(cfg *config.Config, expectedTa
 		if drift := hostInboundCoverageNewcomers(cfg, installedCovered, sampleHostInboundSnapshots(cfg)); len(drift) > 0 {
 			slog.Warn("fresh addresses not covered by installed enforcement after barrier removal; reinstalling guard and refusing handoff",
 				"newcomers", strings.Join(drift, ","))
-			if installErr := nftInstaller.InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); installErr != nil {
+			if installErr := nftInst().InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); installErr != nil {
+				if errors.Is(installErr, errHostAuthStaleOwner14969) {
+					return fmt.Errorf("reinstall early guard at handoff: %w", installErr)
+				}
 				return fmt.Errorf("reinstall early guard at handoff: %w", tagNftInstallErr(installErr))
 			}
 			return fmt.Errorf("host-inbound addresses changed after barrier removal; retry: %s", strings.Join(drift, ","))
@@ -514,7 +547,10 @@ func (d *Daemon) removeEarlyInputBarrierAtHandoff(cfg *config.Config, expectedTa
 	} else {
 		slog.Warn("early barrier missing at handoff (concurrent flush wiped enforcement?); guard reinstalled, handoff refused")
 	}
-	if installErr := nftInstaller.InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); installErr != nil {
+	if installErr := nftInst().InstallEarlyInputBarrierWithLifelineAdmit(d.resolveEarlyInputGuardLifelines(cfg)); installErr != nil {
+		if errors.Is(installErr, errHostAuthStaleOwner14969) {
+			return fmt.Errorf("reinstall early guard at handoff: %w", installErr)
+		}
 		return fmt.Errorf("reinstall early guard at handoff: %w", tagNftInstallErr(installErr))
 	}
 	if err != nil {
@@ -558,6 +594,12 @@ var EarlyInputHandoffMarkerPath = "/run/xpf/early-input-handoff.done"
 // enforcement is live, so a recovered box must not keep reporting
 // swap-failed (#10751 R4-7).
 func (d *Daemon) setEarlyInputHandoffDone() error {
+	// #17319: refuse a superseded host-auth closeout owner before touching the
+	// durable handoff marker or the in-memory handoff latch. Uncaptured
+	// goroutines (normal apply tail, startup/bootstrap) are never refused.
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
 	first := !d.earlyInputHandoffDone.Load()
 	// #16050: 0750 (not 0755) so /run/xpf is not world-traversable; these
 	// markers are flock-held ownership proofs an unprivileged flock could
@@ -571,11 +613,17 @@ func (d *Daemon) setEarlyInputHandoffDone() error {
 	}
 	_ = os.Chmod(filepath.Dir(EarlyInputHandoffMarkerPath), 0o750)
 	if err := writeMarkerLocked(EarlyInputHandoffMarkerPath, "handed-off\n", &earlyInputHandoffLockFile); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return err
+		}
 		slog.Warn("cannot record early-input handoff marker", "err", err)
 		if !first {
 			return nil
 		}
 		return fmt.Errorf("record early-input handoff marker: %w", err)
+	}
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
 	}
 	d.earlyInputHandoffDone.Store(true)
 	d.earlyInputGuardSwapFailed.Store(false)
@@ -611,6 +659,9 @@ func EarlyInputHandoffMarked() bool {
 // off" invariant after a restart. Best-effort; failures are silent (a stale
 // marker only makes the CLI conservative until the next handoff).
 func clearEarlyInputHandoffMarker() {
+	if hostAuthSeamStale14969() {
+		return
+	}
 	releaseMarkerLock(&earlyInputHandoffLockFile)
 	_ = os.Remove(EarlyInputHandoffMarkerPath)
 }
@@ -660,6 +711,9 @@ var flockFn = func(fd int, how int) error { return unix.Flock(fd, how) }
 func writeMarkerLocked(path, content string, slot **os.File) error {
 	markerLockMu.Lock()
 	defer markerLockMu.Unlock()
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
 	if *slot != nil {
 		if fi, err := (*slot).Stat(); err == nil {
 			if pi, perr := os.Stat(path); perr == nil && os.SameFile(fi, pi) {
@@ -688,6 +742,10 @@ func writeMarkerLocked(path, content string, slot **os.File) error {
 	if lerr != nil {
 		_ = f.Close()
 		return lerr
+	}
+	if err := checkHostAuthSeam14969(); err != nil {
+		_ = f.Close()
+		return err
 	}
 	// Tighten pre-existing group/other bits (a 0644 file from before the
 	// 0600 discipline); best-effort — a failure here must not wedge the
@@ -832,6 +890,9 @@ func markerHeldByOtherSlot(slot **os.File) bool {
 // which the next apply hands off), so it must never fail the commit.
 // Retried on every successful install, healing any earlier failure.
 func noteHostInboundInstalled() {
+	if hostAuthSeamStale14969() {
+		return
+	}
 	// #16050: 0750, as at setEarlyInputHandoffDone.
 	if err := os.MkdirAll(filepath.Dir(HostInboundFirstApplyMarkerPath), 0o750); err != nil {
 		slog.Warn("cannot record host-inbound first-apply marker", "err", err)

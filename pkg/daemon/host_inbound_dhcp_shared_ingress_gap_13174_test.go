@@ -11,8 +11,8 @@ import (
 )
 
 func TestHostInboundGapDropsIngressDeniedSharedAddressOnNewDHCPInterface13174(t *testing.T) {
-	origInstaller := nftInstaller
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	origInstaller := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 	origSample := sampleHostInboundSnapshots
 	t.Cleanup(func() { sampleHostInboundSnapshots = origSample })
 
@@ -45,14 +45,14 @@ func TestHostInboundGapDropsIngressDeniedSharedAddressOnNewDHCPInterface13174(t 
 		t.Fatalf("fixture must put shared address only in ingress-deny scope: %+v", views)
 	}
 
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(cfg1); err != nil {
 		t.Fatalf("initial real host-inbound install: %v", err)
 	}
 	installErr := errors.New("injected real host-inbound install failure")
 	var gapSpec xnft.GapFenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return installErr },
 		gapFence: func(spec xnft.GapFenceSpec) error {
 			gapSpec = spec

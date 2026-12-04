@@ -34,8 +34,8 @@ func TestColdBootHostInboundInstallFailureInstallsFence(t *testing.T) {
 	injected := errors.New("nftables: rule load failed")
 	var hostInboundCalls, fenceCalls int
 	var fenceSpec xnft.FenceSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error {
 			hostInboundCalls++
 			return injected // real ruleset install fails (injected cold-boot install failure)
@@ -46,7 +46,7 @@ func TestColdBootHostInboundInstallFailureInstallsFence(t *testing.T) {
 			return nil // the fence installs
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	// Cold boot: no enforcement table has ever loaded.
@@ -193,8 +193,8 @@ func TestDay2HostInboundInstallFailureNoFence(t *testing.T) {
 	cfg := hostInboundTestConfig()
 
 	// First apply: real install succeeds → enforcement established.
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{} // all succeed
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("first (successful) apply: %v", err)
@@ -208,7 +208,7 @@ func TestDay2HostInboundInstallFailureNoFence(t *testing.T) {
 	// cold-boot fence NOR the additive gap fence must be installed.
 	injected := errors.New("nftables: transient failure")
 	var hostInboundCalls, fenceCalls, gapCalls int
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { hostInboundCalls++; return injected },
 		coldBootFence: func(xnft.FenceSpec) error {
 			fenceCalls++
@@ -221,7 +221,7 @@ func TestDay2HostInboundInstallFailureNoFence(t *testing.T) {
 			return nil
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	err := d.applyHostInboundFilter(cfg)
 	if err == nil {
@@ -246,12 +246,12 @@ func TestColdBootFenceCatastrophicFailureSurfaced(t *testing.T) {
 
 	realErr := errors.New("nftables: rule load failed")
 	fenceErr := errors.New("nftables: kernel refused fence")
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound:   func(xnft.HostInboundSpec) error { return realErr },
 		coldBootFence: func(xnft.FenceSpec) error { return fenceErr },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	err := d.applyHostInboundFilter(cfg)
@@ -339,8 +339,8 @@ func TestColdBootCatalogFenceAddsAddressGap5759(t *testing.T) {
 	var realSpecs []xnft.HostInboundSpec
 	var fenceSpecs []xnft.FenceSpec
 	var gapSpecs []xnft.GapFenceSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error {
 			realSpecs = append(realSpecs, spec)
 			return injected // the real ruleset always fails
@@ -354,7 +354,7 @@ func TestColdBootCatalogFenceAddsAddressGap5759(t *testing.T) {
 			return nil
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	// --- Apply 1: addressless ingress — the fence denies catalog multicast. ---
 	err := d.applyHostInboundFilter(cfg)
@@ -458,15 +458,15 @@ func TestColdBootFenceUnzonedDropPublishesState5759(t *testing.T) {
 
 			calls := 0
 			var fenceSpec xnft.FenceSpec
-			orig := nftInstaller
-			nftInstaller = &fakeNftInstaller{
+			orig := nftInstallerImpl
+			nftInstallerImpl = &fakeNftInstaller{
 				coldBootFence: func(spec xnft.FenceSpec) error {
 					calls++
 					fenceSpec = spec
 					return nil
 				},
 			}
-			defer func() { nftInstaller = orig }()
+			defer func() { nftInstallerImpl = orig }()
 
 			sets := dpuserspace.FenceAddrSets{
 				Views: tc.views, UnzonedV4: tc.unzonedV4, UnzonedV6: tc.unzonedV6,

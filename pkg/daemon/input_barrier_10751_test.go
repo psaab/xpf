@@ -24,12 +24,12 @@ import (
 )
 
 func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	t.Run("real host-inbound install", func(t *testing.T) {
 		var events []string
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			hostInbound: func(xnft.HostInboundSpec) error {
 				events = append(events, "real")
 				return nil
@@ -56,7 +56,7 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 
 	t.Run("real install surfaces barrier removal failure", func(t *testing.T) {
 		removeErr := errors.New("early input barrier removal failed")
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			hostInbound: func(xnft.HostInboundSpec) error { return nil },
 			earlyInputBarrierRemove: func() error {
 				return removeErr
@@ -90,7 +90,7 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 	t.Run("address-scoped fallback fence", func(t *testing.T) {
 		var events []string
 		installErr := errors.New("real host-inbound load failed")
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			hostInbound: func(xnft.HostInboundSpec) error {
 				events = append(events, "real")
 				return installErr
@@ -131,7 +131,7 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 	t.Run("failed replacement after success marks stale", func(t *testing.T) {
 		installErr := errors.New("replacement host-inbound load failed")
 		calls := 0
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			hostInbound: func(xnft.HostInboundSpec) error {
 				calls++
 				if calls == 1 {
@@ -169,7 +169,7 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 		var events []string
 		installErr := errors.New("real host-inbound load failed")
 		fenceErr := errors.New("fallback fence load failed")
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			hostInbound: func(xnft.HostInboundSpec) error {
 				events = append(events, "real")
 				return installErr
@@ -202,7 +202,7 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 	t.Run("addressless multicast fallback keeps barrier for pending address", func(t *testing.T) {
 		var events []string
 		installErr := errors.New("real host-inbound load failed")
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			hostInbound: func(xnft.HostInboundSpec) error {
 				events = append(events, "real")
 				return installErr
@@ -233,7 +233,7 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 
 	t.Run("no-enforcement teardown", func(t *testing.T) {
 		var events []string
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			del: func(name string) error {
 				events = append(events, "delete:"+name)
 				return nil
@@ -266,7 +266,7 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 
 	t.Run("teardown surfaces barrier removal failure", func(t *testing.T) {
 		removeErr := errors.New("early input barrier removal failed")
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			del:                     func(string) error { return nil },
 			earlyInputBarrierRemove: func() error { return removeErr },
 		}
@@ -287,8 +287,8 @@ func TestEarlyInputBarrierHandoffFollowsEnforcement10751(t *testing.T) {
 }
 
 func TestEarlyInputHandoffGatedOnLo0AndIntent10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	lo0OnlyConfig := func() *config.Config {
 		cfg := &config.Config{}
@@ -305,7 +305,7 @@ func TestEarlyInputHandoffGatedOnLo0AndIntent10751(t *testing.T) {
 		fake := &fakeNftInstaller{
 			lo0: func(xnft.Lo0FilterSpec) error { return errors.New("lo0 load failed") },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		cfg := lo0OnlyConfig()
 		d := &Daemon{}
 		// Tail order: lo0 first, then host-inbound on the same Daemon.
@@ -327,7 +327,7 @@ func TestEarlyInputHandoffGatedOnLo0AndIntent10751(t *testing.T) {
 
 	t.Run("successful lo0 hands off on host teardown", func(t *testing.T) {
 		fake := &fakeNftInstaller{}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		cfg := lo0OnlyConfig()
 		d := &Daemon{}
 		if err := d.applyLo0Filter(cfg); err != nil {
@@ -348,7 +348,7 @@ func TestEarlyInputHandoffGatedOnLo0AndIntent10751(t *testing.T) {
 		fake := &fakeNftInstaller{
 			lo0: func(xnft.Lo0FilterSpec) error { return errors.New("lo0 load failed") },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		cfg := lo0FenceTestConfig()
 		d := &Daemon{}
 		if err := d.applyLo0Filter(cfg); err == nil {
@@ -375,7 +375,7 @@ func TestEarlyInputHandoffGatedOnLo0AndIntent10751(t *testing.T) {
 
 	t.Run("addressless enforcing zone retains barrier without programs", func(t *testing.T) {
 		fake := &fakeNftInstaller{}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		cfg := enforcingZoneNoProgramConfig10751(t, nil, true)
 		if len(dpuserspace.AddresslessEnforcingZones(cfg)) == 0 {
 			t.Fatal("fixture has no addressless enforcing zone; the test would be vacuous")
@@ -401,7 +401,7 @@ func TestEarlyInputHandoffGatedOnLo0AndIntent10751(t *testing.T) {
 			installed = spec
 			return nil
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		// Phase 1: DHCP-pending, nothing resolved — barrier retained.
 		if err := d.applyHostInboundFilter(enforcingZoneNoProgramConfig10751(t, nil, true)); err != nil {
@@ -460,12 +460,12 @@ func enforcingZoneNoProgramConfig10751(t *testing.T, addrs []string, dhcp bool) 
 }
 
 func TestEarlyInputBarrierAttestation10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	t.Run("pre-handoff apply converges to lifeline guard", func(t *testing.T) {
 		fake := &fakeNftInstaller{}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
 			t.Fatalf("converge-then-install apply: %v", err)
@@ -500,7 +500,7 @@ func TestEarlyInputBarrierAttestation10751(t *testing.T) {
 				return nil
 			},
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		err := d.applyHostInboundFilter(hostInboundTestConfig())
 		if !errors.Is(err, installErr) {
@@ -519,7 +519,7 @@ func TestEarlyInputBarrierAttestation10751(t *testing.T) {
 
 	t.Run("post-handoff apply does not reinstall", func(t *testing.T) {
 		fake := &fakeNftInstaller{}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		d.earlyInputHandoffDone.Store(true)
 		if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
@@ -534,13 +534,13 @@ func TestEarlyInputBarrierAttestation10751(t *testing.T) {
 }
 
 func TestEarlyInputGateForLinkActivation10751(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origProbe := nftProbeAvailable
-	t.Cleanup(func() { nftInstaller = origInstaller; nftProbeAvailable = origProbe })
+	t.Cleanup(func() { nftInstallerImpl = origInstaller; nftProbeAvailable = origProbe })
 
 	t.Run("present barrier converges to guard and proceeds", func(t *testing.T) {
 		fake := &fakeNftInstaller{}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		if !ensureEarlyInputProtectionForNaming(nil) {
 			t.Fatal("gate refused with the barrier present")
 		}
@@ -562,7 +562,7 @@ func TestEarlyInputGateForLinkActivation10751(t *testing.T) {
 		fake := &fakeNftInstaller{
 			earlyInputBarrierPresent: func() (bool, error) { return false, nil },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		if !ensureEarlyInputProtectionForNaming(nil) {
 			t.Fatal("gate refused after a successful guard install")
 		}
@@ -582,7 +582,7 @@ func TestEarlyInputGateForLinkActivation10751(t *testing.T) {
 			earlyInputBarrierPresent:         func() (bool, error) { return false, nil },
 			earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("nft unavailable") },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		nftProbeAvailable = func() error { return errors.New("no nf_tables") }
 		if !ensureEarlyInputProtectionForNaming(nil) {
 			t.Fatal("gate refused on an unenforceable platform; boot must never brick where no enforcement is possible")
@@ -594,7 +594,7 @@ func TestEarlyInputGateForLinkActivation10751(t *testing.T) {
 			earlyInputBarrierPresent:         func() (bool, error) { return false, nil },
 			earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("guard install failed") },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		nftProbeAvailable = func() error { return nil }
 		if ensureEarlyInputProtectionForNaming(nil) {
 			t.Fatal("gate proceeded with protection known-absent and nft usable")
@@ -605,14 +605,14 @@ func TestEarlyInputGateForLinkActivation10751(t *testing.T) {
 		fake := &fakeNftInstaller{
 			earlyInputBarrierPresent: func() (bool, error) { return false, errors.New("netlink readback failed") },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		if !ensureEarlyInputProtectionForNaming(nil) {
 			t.Fatal("gate refused on a presence-readback error; it blocks on known-absent, not on unobservable")
 		}
 	})
 
 	t.Run("naming policy performs no link activation on gate refusal", func(t *testing.T) {
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			earlyInputBarrierPresent:         func() (bool, error) { return false, nil },
 			earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("reinstall failed") },
 		}
@@ -642,13 +642,13 @@ func TestEarlyInputGateForLinkActivation10751(t *testing.T) {
 }
 
 func TestEarlyInputBootstrapGuard10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	t.Run("bootstrap swaps global barrier for lifeline guard", func(t *testing.T) {
 		withFailClosedBootDetect(t, func() (string, bool, error) { return "hb0", true, nil })
 		fake := &fakeNftInstaller{}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		d.bootstrapMode.Store(true)
 		d.ensureEarlyInputBootstrapGuard()
@@ -674,7 +674,7 @@ func TestEarlyInputBootstrapGuard10751(t *testing.T) {
 
 	t.Run("guard install failure retains the global barrier", func(t *testing.T) {
 		withFailClosedBootDetect(t, func() (string, bool, error) { return "hb0", true, nil })
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("kernel install failed") },
 		}
 		d := &Daemon{}
@@ -688,7 +688,7 @@ func TestEarlyInputBootstrapGuard10751(t *testing.T) {
 	t.Run("detection failure still admits default lifelines", func(t *testing.T) {
 		withFailClosedBootDetect(t, func() (string, bool, error) { return "", false, errors.New("no routes readable") })
 		fake := &fakeNftInstaller{}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		d.bootstrapMode.Store(true)
 		d.ensureEarlyInputBootstrapGuard()
@@ -904,8 +904,8 @@ func TestEarlyInputBarrierBootUnitAndStaging10751(t *testing.T) {
 }
 
 func TestEarlyInputPendingIntentAllBranches10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	scenarios := []struct {
 		name        string
@@ -965,7 +965,7 @@ func TestEarlyInputPendingIntentAllBranches10751(t *testing.T) {
 				return nil
 			}
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		// Phase 1: pending intent — barrier retained.
 		err := d.applyHostInboundFilter(phase1)
@@ -1189,8 +1189,8 @@ func TestResolveEarlyInputGuardLifelinesExcludesMaster15286(t *testing.T) {
 }
 
 func TestEarlyInputHandoffReattestation10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	counts := func(fake *fakeNftInstaller) (installs, removes int) {
 		t.Helper()
@@ -1209,7 +1209,7 @@ func TestEarlyInputHandoffReattestation10751(t *testing.T) {
 		fake := &fakeNftInstaller{
 			earlyInputBarrierPresent: func() (bool, error) { return false, nil },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		err := d.applyHostInboundFilter(hostInboundTestConfig())
 		if err == nil || !strings.Contains(err.Error(), "handoff refused") {
@@ -1231,7 +1231,7 @@ func TestEarlyInputHandoffReattestation10751(t *testing.T) {
 		fake := &fakeNftInstaller{
 			earlyInputBarrierPresent: func() (bool, error) { return false, errors.New("unreadable") },
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		err := d.applyHostInboundFilter(hostInboundTestConfig())
 		if err == nil || !strings.Contains(err.Error(), "handoff refused") {
@@ -1261,7 +1261,7 @@ func TestEarlyInputHandoffReattestation10751(t *testing.T) {
 				return errors.New("tripwire reinstall failed")
 			},
 		}
-		nftInstaller = fake
+		nftInstallerImpl = fake
 		d := &Daemon{}
 		err := d.applyHostInboundFilter(hostInboundTestConfig())
 		if err == nil {
@@ -1278,10 +1278,10 @@ func TestEarlyInputHandoffReattestation10751(t *testing.T) {
 }
 
 func TestEarlyInputRefusalAbortsActivationBoundary10751(t *testing.T) {
-	origInstaller, origProbe := nftInstaller, nftProbeAvailable
-	t.Cleanup(func() { nftInstaller, nftProbeAvailable = origInstaller, origProbe })
+	origInstaller, origProbe := nftInstallerImpl, nftProbeAvailable
+	t.Cleanup(func() { nftInstallerImpl, nftProbeAvailable = origInstaller, origProbe })
 	refuseInstaller := func() {
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			earlyInputBarrierPresent: func() (bool, error) { return false, nil },
 			earlyInputBarrierLifelineInstall: func([]string) error {
 				return errors.New("guard install failed")
@@ -1318,7 +1318,7 @@ func TestEarlyInputRefusalAbortsActivationBoundary10751(t *testing.T) {
 		installFakeNetworkctl(t)
 		refuseInstaller()
 		tailCalled := false
-		if fake, ok := nftInstaller.(*fakeNftInstaller); ok {
+		if fake, ok := nftInstallerImpl.(*fakeNftInstaller); ok {
 			fake.hostInbound = func(xnft.HostInboundSpec) error { tailCalled = true; return nil }
 			fake.lo0 = func(xnft.Lo0FilterSpec) error { tailCalled = true; return nil }
 		}
@@ -1357,11 +1357,11 @@ func TestEarlyInputRefusalAbortsActivationBoundary10751(t *testing.T) {
 }
 
 func TestEarlyInputHandoffMarker10751(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origMarker := EarlyInputHandoffMarkerPath
-	t.Cleanup(func() { nftInstaller = origInstaller; EarlyInputHandoffMarkerPath = origMarker })
+	t.Cleanup(func() { nftInstallerImpl = origInstaller; EarlyInputHandoffMarkerPath = origMarker })
 	EarlyInputHandoffMarkerPath = filepath.Join(t.TempDir(), "early-input-handoff.done")
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 
 	t.Run("successful handoff writes marker", func(t *testing.T) {
 		d := &Daemon{}
@@ -1388,8 +1388,8 @@ func TestEarlyInputHandoffMarker10751(t *testing.T) {
 }
 
 func TestEarlyInputGuardSwapFailedSignal10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	withFailClosedBootDetect(t, func() (string, bool, error) { return "hb0", true, nil })
 
 	d := &Daemon{}
@@ -1397,14 +1397,14 @@ func TestEarlyInputGuardSwapFailedSignal10751(t *testing.T) {
 	if d.EarlyInputGuardSwapFailed() {
 		t.Fatal("fresh daemon reports swap failure")
 	}
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("nope") },
 	}
 	d.ensureEarlyInputBootstrapGuard()
 	if !d.EarlyInputGuardSwapFailed() {
 		t.Fatal("failed swap did not latch the signal")
 	}
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	d.ensureEarlyInputBootstrapGuard()
 	if d.EarlyInputGuardSwapFailed() {
 		t.Fatal("successful swap did not clear the signal")
@@ -1417,9 +1417,9 @@ func TestEarlyInputGuardSwapFailedSignal10751(t *testing.T) {
 // reporting swap-failed with the gauge and /health stuck on (#10751 R4-7).
 // RED on revert: drop the clear and the latch stays set after handoff.
 func TestHandoffClearsSwapFailedLatch10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
+	nftInstallerImpl = &fakeNftInstaller{
 		earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("swap failed") },
 	}
 	d := &Daemon{}
@@ -1427,7 +1427,7 @@ func TestHandoffClearsSwapFailedLatch10751(t *testing.T) {
 	if !d.EarlyInputGuardSwapFailed() {
 		t.Fatal("failed swap must latch the signal")
 	}
-	nftInstaller = &fakeNftInstaller{} // heal: the handoff path succeeds
+	nftInstallerImpl = &fakeNftInstaller{} // heal: the handoff path succeeds
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
 		t.Fatalf("handoff apply: %v", err)
 	}
@@ -1506,10 +1506,10 @@ func assertBarrierRetained10751(t *testing.T, fake *fakeNftInstaller, d *Daemon)
 // error. RED on revert: drop the newcomer block and the apply succeeds with
 // a removal.
 func TestSnapshotNewcomerRetainsBarrierRealInstall10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	v4 := scriptedAddr10751("inet", "10.0.0.1/24", int(netlink.SCOPE_UNIVERSE))
 	newcomer := scriptedAddr10751("inet6", "2001:db8::99/64", int(netlink.SCOPE_UNIVERSE))
@@ -1536,10 +1536,10 @@ func TestSnapshotNewcomerRetainsBarrierRealInstall10751(t *testing.T) {
 // without the newcomer check the handoff would proceed with the lease
 // uncovered; the install covered A only. RED on revert: same as above.
 func TestSnapshotNewcomerBeatsPendingMasking10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{
 		"ge-0/0/0": {Number: 0},
 		"ge-0/0/1": {Number: 0, DHCPv6: true},
@@ -1576,10 +1576,10 @@ func TestSnapshotNewcomerBeatsPendingMasking10751(t *testing.T) {
 // accept`. The newcomer comparison is include-all; scope-link is excluded
 // ONLY from pending-intent resolution.
 func TestSnapshotNewcomerLinkLocalRetainsBarrier10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	v4 := scriptedAddr10751("inet", "10.0.0.1/24", int(netlink.SCOPE_UNIVERSE))
 	ll := scriptedAddr10751("inet6", "fe80::7/64", int(netlink.SCOPE_LINK))
@@ -1600,11 +1600,11 @@ func TestSnapshotNewcomerLinkLocalRetainsBarrier10751(t *testing.T) {
 // destinations (not "changed": a stable fence-withheld address is
 // uncovered without any change).
 func TestSnapshotNewcomerRetainsBarrierFallback10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	installErr := errors.New("real host-inbound load failed")
 	fake := &fakeNftInstaller{hostInbound: func(xnft.HostInboundSpec) error { return installErr }}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	v4 := scriptedAddr10751("inet", "10.0.0.1/24", int(netlink.SCOPE_UNIVERSE))
 	newcomer := scriptedAddr10751("inet6", "2001:db8::99/64", int(netlink.SCOPE_UNIVERSE))
@@ -1625,11 +1625,11 @@ func TestSnapshotNewcomerRetainsBarrierFallback10751(t *testing.T) {
 // runs before the pending arm, so this errors rather than silently
 // retaining).
 func TestSnapshotNewcomerAbortsTeardownHandoff10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	var deleted []string
 	fake := &fakeNftInstaller{del: func(name string) error { deleted = append(deleted, name); return nil }}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0, DHCP: true, DHCPv6: true}})
 	s2 := []dpuserspace.InterfaceSnapshot{scriptedSnap10751("ge-0/0/0.0", "trust",
 		scriptedAddr10751("inet", "203.0.113.5/24", int(netlink.SCOPE_UNIVERSE)))}
@@ -1650,10 +1650,10 @@ func TestSnapshotNewcomerAbortsTeardownHandoff10751(t *testing.T) {
 // samples hand off normally — the seam and the newcomer check must not
 // disturb the stable path.
 func TestSnapshotStableHandsOff10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	s := []dpuserspace.InterfaceSnapshot{scriptedSnap10751("ge-0/0/0.0", "trust",
 		scriptedAddr10751("inet", "10.0.0.1/24", int(netlink.SCOPE_UNIVERSE)))}
@@ -1681,10 +1681,10 @@ func TestSnapshotStableHandsOff10751(t *testing.T) {
 // address that VANISHED since the install sample is over-denied
 // harmlessly, so the handoff proceeds.
 func TestSnapshotRemovalStillHandsOff10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	v4 := scriptedAddr10751("inet", "10.0.0.1/24", int(netlink.SCOPE_UNIVERSE))
 	gone := scriptedAddr10751("inet6", "2001:db8::99/64", int(netlink.SCOPE_UNIVERSE))
@@ -1712,8 +1712,8 @@ func TestSnapshotRemovalStillHandsOff10751(t *testing.T) {
 // re-read — reinstall the guard and refuse WITHOUT recording handoff-done.
 // RED on revert: drop the post-remove loop and the handoff succeeds.
 func TestHandoffRefusesWhenEnforcementMissingAfterRemove10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{
 		earlyInputBarrierPresent: func() (bool, error) { return true, nil },
 		tableEnforcing: func(name string) (bool, error) {
@@ -1723,7 +1723,7 @@ func TestHandoffRefusesWhenEnforcementMissingAfterRemove10751(t *testing.T) {
 			return true, nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	d := &Daemon{}
 	err := d.applyHostInboundFilter(hostInboundTestConfig())
 	if err == nil || !strings.Contains(err.Error(), "missing after barrier removal") {
@@ -1755,14 +1755,14 @@ func TestHandoffRefusesWhenEnforcementMissingAfterRemove10751(t *testing.T) {
 // TestHandoffRefusesOnUnreadableEnforcement10751: an unreadable post-remove
 // readback refuses too — it cannot prove the enforcement survived.
 func TestHandoffRefusesOnUnreadableEnforcement10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	readErr := errors.New("nftables list denied")
 	fake := &fakeNftInstaller{
 		earlyInputBarrierPresent: func() (bool, error) { return true, nil },
 		tableEnforcing:           func(string) (bool, error) { return false, readErr },
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	d := &Daemon{}
 	err := d.applyHostInboundFilter(hostInboundTestConfig())
 	if err == nil || !strings.Contains(err.Error(), "unreadable after barrier removal") {
@@ -1777,8 +1777,8 @@ func TestHandoffRefusesOnUnreadableEnforcement10751(t *testing.T) {
 // standing gap fence expects BOTH tables; a missing gap table refuses even
 // when the main table reads present.
 func TestHandoffVerifiesGapTableWhenStanding10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	installErr := errors.New("real host-inbound load failed")
 	fake := &fakeNftInstaller{
 		hostInbound:              func(xnft.HostInboundSpec) error { return installErr },
@@ -1787,7 +1787,7 @@ func TestHandoffVerifiesGapTableWhenStanding10751(t *testing.T) {
 			return name != xnft.HostInboundGapTableName, nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	d := &Daemon{}
 	d.hostInboundEnforced.Store(true) // retained generation; empty coverage forces a gap
 	d.hostInboundCoveredAddrs = map[string]struct{}{}
@@ -1810,13 +1810,13 @@ func TestHandoffVerifiesGapTableWhenStanding10751(t *testing.T) {
 // no expected tables — intended-empty needs no readback, so even a
 // report-everything-absent kernel still hands off, consulting nothing.
 func TestHandoffSkipsVerifyOnTeardown10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{
 		earlyInputBarrierPresent: func() (bool, error) { return true, nil },
 		tableEnforcing:           func(string) (bool, error) { return false, nil },
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(&config.Config{}); err != nil {
 		t.Fatalf("teardown apply err = %v, want nil", err)
@@ -1837,8 +1837,8 @@ func TestHandoffSkipsVerifyOnTeardown10751(t *testing.T) {
 // arriving. RED on revert: without the DHCP-intent guard the zone stays
 // pending and no removal runs.
 func TestNoDHCPLinkLocalOnlyHandsOff10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	var specs []xnft.HostInboundSpec
 	fake := &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error {
@@ -1846,7 +1846,7 @@ func TestNoDHCPLinkLocalOnlyHandsOff10751(t *testing.T) {
 			return nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	s := []dpuserspace.InterfaceSnapshot{scriptedSnap10751("ge-0/0/0.0", "trust",
 		scriptedAddr10751("inet6", "fe80::7/64", int(netlink.SCOPE_LINK)))}
@@ -1910,10 +1910,10 @@ func scriptSnapshot3Phase10751(t *testing.T, s1, s2, s3 []dpuserspace.InterfaceS
 // never covered it, so the handoff must refuse. RED on revert: compare
 // raw rows and the handoff succeeds over the uncovered destination.
 func TestCoverageNewcomerFindsLifelineWithheld10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	cfg.Security.Zones["trust"].HostInboundTraffic = &config.HostInboundTraffic{SystemServices: []string{"ssh"}}
 	uni := int(netlink.SCOPE_UNIVERSE)
@@ -1962,10 +1962,10 @@ func TestCoverageNewcomerFindsLifelineWithheld10751(t *testing.T) {
 // must not stall the handoff. (Raw include-all comparison would flag it
 // and retry spuriously.)
 func TestCoverageNewcomerIgnoresLifelineOnly10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	uni := int(netlink.SCOPE_UNIVERSE)
 	y := scriptedAddr10751("inet", "10.0.0.1/24", uni)
@@ -1993,10 +1993,10 @@ func TestCoverageNewcomerIgnoresLifelineOnly10751(t *testing.T) {
 // finished pre-removal comparison. RED on revert: drop the S3 check and
 // the handoff succeeds over the uncovered address.
 func TestPostRemovalCoverageDriftReinstalls10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	uni := int(netlink.SCOPE_UNIVERSE)
 	y := scriptedAddr10751("inet", "10.0.0.1/24", uni)
@@ -2056,10 +2056,10 @@ func blockHandoffMarker10751(t *testing.T) {
 // RED on revert: warn-past (nil error) completes the handoff in memory
 // with no marker on disk.
 func TestHandoffMarkerWriteFailureBlocksHandoff10751(t *testing.T) {
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	origMarker := EarlyInputHandoffMarkerPath
-	t.Cleanup(func() { nftInstaller = orig; EarlyInputHandoffMarkerPath = origMarker })
-	nftInstaller = &fakeNftInstaller{}
+	t.Cleanup(func() { nftInstallerImpl = orig; EarlyInputHandoffMarkerPath = origMarker })
+	nftInstallerImpl = &fakeNftInstaller{}
 	blockHandoffMarker10751(t)
 	d := &Daemon{}
 	err := d.applyHostInboundFilter(hostInboundTestConfig())
@@ -2091,10 +2091,10 @@ func TestHandoffMarkerWriteFailureBlocksHandoff10751(t *testing.T) {
 // idempotent marker refresh failure must NOT fail the commit (already
 // durable from the first handoff; live enforcement re-checked by ensure).
 func TestPostHandoffMarkerRefreshBestEffort10751(t *testing.T) {
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	origMarker := EarlyInputHandoffMarkerPath
-	t.Cleanup(func() { nftInstaller = orig; EarlyInputHandoffMarkerPath = origMarker })
-	nftInstaller = &fakeNftInstaller{}
+	t.Cleanup(func() { nftInstallerImpl = orig; EarlyInputHandoffMarkerPath = origMarker })
+	nftInstallerImpl = &fakeNftInstaller{}
 	EarlyInputHandoffMarkerPath = filepath.Join(t.TempDir(), "early-input-handoff.done")
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
@@ -2125,8 +2125,8 @@ func TestPostHandoffMarkerRefreshBestEffort10751(t *testing.T) {
 // RED on revert: baseline on S1 real desiredDrop reports no newcomer and
 // hands off over the uncovered W.
 func TestFallbackRefusesStableSharedNotCoveredByFence10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	installErr := errors.New("real host-inbound load failed")
 	var fenceSpecs []xnft.FenceSpec
 	var realSpecs []xnft.HostInboundSpec
@@ -2145,7 +2145,7 @@ func TestFallbackRefusesStableSharedNotCoveredByFence10751(t *testing.T) {
 			return nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := newcomerCfg10751("trust", map[string]*config.InterfaceUnit{"ge-0/0/0": {Number: 0}})
 	cfg.Security.Zones["trust"].HostInboundTraffic = &config.HostInboundTraffic{SystemServices: []string{"ssh"}}
 	uni := int(netlink.SCOPE_UNIVERSE)
@@ -2197,9 +2197,9 @@ func TestFallbackRefusesStableSharedNotCoveredByFence10751(t *testing.T) {
 // must log the REAL install failure, not err=<nil> (carried Host6
 // diagnostic: the log sat outside the if-scoped shadow).
 func TestGateRefusalLogsInstallError10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
+	nftInstallerImpl = &fakeNftInstaller{
 		earlyInputBarrierPresent:         func() (bool, error) { return false, nil },
 		earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("guard-install failed") },
 	}
@@ -2220,10 +2220,10 @@ func TestGateRefusalLogsInstallError10751(t *testing.T) {
 // TestHostInboundInstallRecordsFirstApplyMarker10751: a successful
 // host-inbound install records first-apply ownership for `ensure`.
 func TestHostInboundInstallRecordsFirstApplyMarker10751(t *testing.T) {
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	origMarker := HostInboundFirstApplyMarkerPath
-	t.Cleanup(func() { nftInstaller = orig; HostInboundFirstApplyMarkerPath = origMarker })
-	nftInstaller = &fakeNftInstaller{}
+	t.Cleanup(func() { nftInstallerImpl = orig; HostInboundFirstApplyMarkerPath = origMarker })
+	nftInstallerImpl = &fakeNftInstaller{}
 	HostInboundFirstApplyMarkerPath = filepath.Join(t.TempDir(), "host-inbound-applied.done")
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
@@ -2239,10 +2239,10 @@ func TestHostInboundInstallRecordsFirstApplyMarker10751(t *testing.T) {
 // fail-closed (the opposite direction from the handoff marker, which
 // blocks because memory-true + marker-absent would inject).
 func TestHostInboundInstallMarkerBestEffort10751(t *testing.T) {
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	origMarker := HostInboundFirstApplyMarkerPath
-	t.Cleanup(func() { nftInstaller = orig; HostInboundFirstApplyMarkerPath = origMarker })
-	nftInstaller = &fakeNftInstaller{}
+	t.Cleanup(func() { nftInstallerImpl = orig; HostInboundFirstApplyMarkerPath = origMarker })
+	nftInstallerImpl = &fakeNftInstaller{}
 	blocker := filepath.Join(t.TempDir(), "blocker")
 	if err := os.WriteFile(blocker, []byte("x"), 0644); err != nil {
 		t.Fatalf("stage blocker: %v", err)
@@ -2282,9 +2282,9 @@ func TestFirstApplyMarkerRedirectedInTests10751(t *testing.T) {
 	if HostInboundFirstApplyMarkerPath == "/run/xpf/host-inbound-applied.done" {
 		t.Fatal("first-apply marker not redirected into temp: root runs would plant host state")
 	}
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
-	nftInstaller = &fakeNftInstaller{}
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
+	nftInstallerImpl = &fakeNftInstaller{}
 	_ = os.Remove(HostInboundFirstApplyMarkerPath)
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
@@ -2491,8 +2491,8 @@ func unzonedDHCPConfig10751(withTrustZone bool) *config.Config {
 // interface rule. RED on revert: without the backstop the spec has no
 // unleased rule while the handoff still completes.
 func TestUnzonedDHCPHandsOffWithInterfaceDrop10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	var specs []xnft.HostInboundSpec
 	fake := &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error {
@@ -2500,7 +2500,7 @@ func TestUnzonedDHCPHandsOffWithInterfaceDrop10751(t *testing.T) {
 			return nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := unzonedDHCPConfig10751(true)
 	uni := int(netlink.SCOPE_UNIVERSE)
 	y := scriptedAddr10751("inet", "10.0.0.1/24", uni)
@@ -2563,8 +2563,8 @@ func TestUnzonedDHCPHandsOffWithInterfaceDrop10751(t *testing.T) {
 // DHCP unit (nothing enforceable by address) must NOT tear down — it
 // installs the interface backstop and hands off protected.
 func TestUnzonedDHCPBlocksTeardown10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	var specs []xnft.HostInboundSpec
 	var deleted []string
 	fake := &fakeNftInstaller{
@@ -2574,7 +2574,7 @@ func TestUnzonedDHCPBlocksTeardown10751(t *testing.T) {
 		},
 		del: func(name string) error { deleted = append(deleted, name); return nil },
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := unzonedDHCPConfig10751(false)
 	s := []dpuserspace.InterfaceSnapshot{scriptedSnap10751("ge-0/0/9.0", "")}
 	scriptSnapshotTransition10751(t, s, s)
@@ -2600,8 +2600,8 @@ func TestUnzonedDHCPBlocksTeardown10751(t *testing.T) {
 // and the handoff completes protected; healing converges to the real
 // table. Failure must never drop the backstop before convergence.
 func TestUnzonedDHCPFallbackKeepsInterfaceDrop10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	installErr := errors.New("real host-inbound load failed")
 	var fenceSpecs []xnft.FenceSpec
 	var realSpecs []xnft.HostInboundSpec
@@ -2620,7 +2620,7 @@ func TestUnzonedDHCPFallbackKeepsInterfaceDrop10751(t *testing.T) {
 			return nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := unzonedDHCPConfig10751(false)
 	s := []dpuserspace.InterfaceSnapshot{scriptedSnap10751("ge-0/0/9.0", "")}
 	scriptSnapshotTransition10751(t, s, s)
@@ -2744,8 +2744,8 @@ func sharedLifelineDataSnaps10751() []dpuserspace.InterfaceSnapshot {
 // revert: gap-DROPs W without the exception (lockout) or hands off over
 // it (fail-open).
 func TestFallbackDoubleFailureRefusesWithGapException10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	installErr := errors.New("real host-inbound load failed")
 	calls := 0
 	var gapSpecs []xnft.GapFenceSpec
@@ -2763,7 +2763,7 @@ func TestFallbackDoubleFailureRefusesWithGapException10751(t *testing.T) {
 			return nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := sharedLifelineDataConfig10751()
 	s := sharedLifelineDataSnaps10751()
 	if hostInboundHasPendingEnforcingIntentFromSnapshots(cfg, s) {
@@ -2848,8 +2848,8 @@ func assertGapExceptShared10751(t *testing.T, spec xnft.GapFenceSpec, wantUncove
 // baseline excludes conditionally-denied shared) — converging on the next
 // successful real install, never by fencing management.
 func TestGapInstallExceptLifelineShared10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	installErr := errors.New("real host-inbound load failed")
 	var gapSpecs []xnft.GapFenceSpec
 	fake := &fakeNftInstaller{
@@ -2859,7 +2859,7 @@ func TestGapInstallExceptLifelineShared10751(t *testing.T) {
 			return nil
 		},
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := sharedLifelineDataConfig10751()
 	uni := int(netlink.SCOPE_UNIVERSE)
 	s := []dpuserspace.InterfaceSnapshot{
@@ -2893,8 +2893,8 @@ func TestGapInstallExceptLifelineShared10751(t *testing.T) {
 // revert: W missing from the gap (data fail-open) or refused post-handoff
 // (never heals without a barrier to retain).
 func TestGapExceptLifelineSharedDayTwo10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	installErr := errors.New("real host-inbound load failed")
 	calls := 0
 	var gapSpecs []xnft.GapFenceSpec
@@ -2913,7 +2913,7 @@ func TestGapExceptLifelineSharedDayTwo10751(t *testing.T) {
 		},
 		del: func(name string) error { deleted = append(deleted, name); return nil },
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	cfg := sharedLifelineDataConfig10751()
 	uni := int(netlink.SCOPE_UNIVERSE)
 	s := []dpuserspace.InterfaceSnapshot{

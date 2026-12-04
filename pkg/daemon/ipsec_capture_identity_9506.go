@@ -32,10 +32,11 @@ type ipsecIdentityRemover9506 interface {
 // that can read/write the kernel metadata witness and therefore the only path
 // that needs the durable allocator.
 func ipsecCaptureDurableIdentityEnabled9506() bool {
-	if nftInstaller == nil {
+	inst := nftInst()
+	if inst == nil {
 		return false
 	}
-	installer, ok := nftInstaller.(ipsecDurableIdentityInstaller9506)
+	installer, ok := inst.(ipsecDurableIdentityInstaller9506)
 	return ok && installer.UsesDurableIpsecIdentity9506()
 }
 
@@ -100,8 +101,9 @@ func ipsecCaptureInstallSpec9506(spec xnft.IpsecDivertSpec) (xnft.IpsecDivertSpe
 // authorization; the fresh sequence is only the removal event and must not
 // authorize deleting another runtime's table.
 func removeIpsecDivert9506(owner *xnft.IpsecDivertSpec) error {
+	inst := nftInst()
 	if !ipsecCaptureDurableIdentityEnabled9506() {
-		return nftInstaller.RemoveIpsecDivert()
+		return inst.RemoveIpsecDivert()
 	}
 	allocator, err := ipsecCaptureIdentityAllocator9506()
 	if err != nil {
@@ -119,10 +121,10 @@ func removeIpsecDivert9506(owner *xnft.IpsecDivertSpec) error {
 			LabelSchema:     owner.LabelSchema,
 		}
 	}
-	if remover, ok := nftInstaller.(ipsecIdentityRemover9506); ok {
+	if remover, ok := inst.(ipsecIdentityRemover9506); ok {
 		return remover.RemoveIpsecDivertWithIdentity9506(request)
 	}
-	return nftInstaller.RemoveIpsecDivert()
+	return inst.RemoveIpsecDivert()
 }
 
 // installIpsecQuarantine9506 obtains a fresh operation identity before the
@@ -134,10 +136,11 @@ func installIpsecQuarantine9506(spec xnft.IpsecDivertSpec) error {
 	if err != nil {
 		return err
 	}
-	if guardInstaller, ok := nftInstaller.(ipsecCaptureQuarantineInstaller); ok {
+	inst := nftInst()
+	if guardInstaller, ok := inst.(ipsecCaptureQuarantineInstaller); ok {
 		return guardInstaller.InstallIpsecQuarantineGuard(stamped)
 	}
-	return nftInstaller.InstallIpsecDivert(stamped)
+	return inst.InstallIpsecDivert(stamped)
 }
 
 // installIpsecQuarantineForDaemon16618 is installIpsecQuarantine9506 with

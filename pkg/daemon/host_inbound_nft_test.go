@@ -616,14 +616,14 @@ func TestHostInboundFilterConfiguredControlInterfaceLifeline(t *testing.T) {
 // return the error (so applyConfigLocked fails the commit closed) rather than
 // swallow it at WARN. With the pre-fix warn-only code the function returned
 // nothing and this goes RED. #6387 PR-3: the install goes through the netlink
-// nftInstaller seam, stubbed here to inject a failure without a real kernel.
+// nftInstallerImpl seam, stubbed here to inject a failure without a real kernel.
 func TestHostInboundFilterApplyFailureSurfaced(t *testing.T) {
 	cfg := hostInboundTestConfig()
 
 	injected := errors.New("nftables: rule load failed")
 	var called bool
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error {
 			called = true
 			// Sanity: an enforceable view exists, so the spec carries the enforced
@@ -634,7 +634,7 @@ func TestHostInboundFilterApplyFailureSurfaced(t *testing.T) {
 			return injected
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	err := d.applyHostInboundFilter(cfg)
@@ -669,14 +669,14 @@ func TestHostInboundFilterDeleteFailureSurfaced(t *testing.T) {
 
 	injected := errors.New("nftables: device or resource busy")
 	var gotName string
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		del: func(name string) error {
 			gotName = name
 			return injected
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	err := d.applyHostInboundFilter(cfg)
@@ -726,9 +726,9 @@ func TestNftDeleteTableIdempotentAddDelete(t *testing.T) {
 // a successful apply (enforceable view) and a successful/benign teardown (no
 // enforceable view) must NOT report a commit failure.
 func TestHostInboundFilterApplySuccessNoError(t *testing.T) {
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{} // every op succeeds
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{} // every op succeeds
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {

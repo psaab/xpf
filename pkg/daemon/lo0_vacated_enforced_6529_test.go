@@ -60,12 +60,12 @@ func installsImplicitDiscardOnly18728(t *testing.T, cfg *config.Config, priorEnf
 	t.Helper()
 	calls, fences := 0, 0
 	var spec xnft.Lo0FilterSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0:              func(s xnft.Lo0FilterSpec) error { calls++; spec = s; return nil },
 		lo0ColdBootFence: func(xnft.FenceSpec) error { fences++; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	d.lo0Enforced.Store(priorEnforced)
@@ -133,13 +133,13 @@ func TestLo0InstallerDriftRefusesAndFences9940(t *testing.T) {
 			cfg := lo0FenceTestConfig()
 			zero := 0
 			calls, fences := 0, 0
-			orig := nftInstaller
-			nftInstaller = &fakeNftInstaller{
+			orig := nftInstallerImpl
+			nftInstallerImpl = &fakeNftInstaller{
 				lo0:              func(xnft.Lo0FilterSpec) error { calls++; return nil },
 				lo0Rules:         &zero,
 				lo0ColdBootFence: func(xnft.FenceSpec) error { fences++; return nil },
 			}
-			defer func() { nftInstaller = orig }()
+			defer func() { nftInstallerImpl = orig }()
 
 			d := &Daemon{}
 			d.lo0Enforced.Store(tc.enforced)
@@ -200,8 +200,8 @@ func TestRealLo0FilterStillEnforces6529(t *testing.T) {
 
 	failNext := false
 	fences := 0
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(xnft.Lo0FilterSpec) error {
 			if failNext {
 				return injected
@@ -210,7 +210,7 @@ func TestRealLo0FilterStillEnforces6529(t *testing.T) {
 		},
 		lo0ColdBootFence: func(xnft.FenceSpec) error { fences++; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	if err := d.applyLo0Filter(cfg); err != nil {

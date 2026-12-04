@@ -60,9 +60,9 @@ func seamTransitClose9686(t *testing.T) (v4, v6 string, fake *fakeNftInstaller) 
 	t.Helper()
 	v4, v6 = withTempTransitForwardSysctls(t, "1")
 	fake = &fakeNftInstaller{}
-	orig := nftInstaller
-	nftInstaller = fake
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	nftInstallerImpl = fake
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	return v4, v6, fake
 }
 

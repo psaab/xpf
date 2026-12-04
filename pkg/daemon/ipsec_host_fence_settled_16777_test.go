@@ -20,12 +20,12 @@ import (
 // acquire and open) and with a non-SAFE census (must still acquire and
 // install) prove the early return is scoped to the settled state.
 func TestReconcileIpsecHostInputFenceSettledSafeSkipsApplySem16777(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
 		hostInputFenceAllLocalAddrs = origCensus
@@ -37,7 +37,7 @@ func TestReconcileIpsecHostInputFenceSettledSafeSkipsApplySem16777(t *testing.T)
 	hostInputFenceConntrackDeleteFilters = func(netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) {
 		return 0, nil
 	}
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound:     func(xnft.HostInboundSpec) error { return nil },
 		overlayReadback: func(xnft.HostInputFenceOverlay) error { return nil },
 	}

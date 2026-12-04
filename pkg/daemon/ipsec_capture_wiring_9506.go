@@ -1743,7 +1743,7 @@ func (d *Daemon) commitIpsecCaptureStage(old, staged *ipsecCaptureRuntime) error
 	if !pending {
 		return nil
 	}
-	if nftInstaller == nil {
+	if nftInst() == nil {
 		_ = d.rollbackIpsecCaptureStage(old, staged)
 		return errors.New("ipsec capture: nftables installer is unavailable")
 	}
@@ -1811,7 +1811,7 @@ func (d *Daemon) commitIpsecCaptureStage(old, staged *ipsecCaptureRuntime) error
 	staged.spec = installSpec
 	oldRetired := false
 	drainAttempted := false
-	guarded, canGuard := nftInstaller.(ipsecCaptureGuardedInstaller)
+	guarded, canGuard := nftInstIpsecGuarded()
 	if old != nil && canGuard {
 		err := guarded.InstallIpsecDivertWithDrain(staged.spec, func() error {
 			drainAttempted = true
@@ -1829,7 +1829,7 @@ func (d *Daemon) commitIpsecCaptureStage(old, staged *ipsecCaptureRuntime) error
 			// drain starts, actor teardown may be partial and the
 			// quarantine/orphan path is needed.
 			guardVerified := false
-			if verifier, ok := nftInstaller.(ipsecCaptureGuardVerifier); ok {
+			if verifier, ok := nftInst().(ipsecCaptureGuardVerifier); ok {
 				if verifyErr := verifier.VerifyIpsecQuarantineGuard(); verifyErr == nil {
 					guardVerified = true
 				} else {
@@ -1859,7 +1859,7 @@ func (d *Daemon) commitIpsecCaptureStage(old, staged *ipsecCaptureRuntime) error
 			return fmt.Errorf("ipsec capture: guarded divert transition: %w", err)
 		}
 	} else {
-		if err := nftInstaller.InstallIpsecDivert(staged.spec); err != nil {
+		if err := nftInst().InstallIpsecDivert(staged.spec); err != nil {
 			_ = d.rollbackIpsecCaptureStage(old, staged)
 			return fmt.Errorf("ipsec capture: install divert: %w", err)
 		}
@@ -1872,7 +1872,7 @@ func (d *Daemon) commitIpsecCaptureStage(old, staged *ipsecCaptureRuntime) error
 				rollbackSpec, identityErr := ipsecCaptureInstallSpec9506(old.spec)
 				rollbackOK := false
 				if identityErr == nil {
-					if rollbackErr := nftInstaller.InstallIpsecDivert(rollbackSpec); rollbackErr != nil {
+					if rollbackErr := nftInst().InstallIpsecDivert(rollbackSpec); rollbackErr != nil {
 						slog.Warn("ipsec capture: old divert rollback install failed", "err", rollbackErr)
 					} else {
 						rollbackOK = true
@@ -1983,7 +1983,7 @@ func (d *Daemon) shutdownIpsecCapture() {
 	if active == nil && staged == nil && !orphaned {
 		return
 	}
-	if nftInstaller != nil {
+	if nftInst() != nil {
 		var owner *xnft.IpsecDivertSpec
 		remove := true
 		if active != nil {

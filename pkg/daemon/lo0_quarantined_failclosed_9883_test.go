@@ -108,8 +108,8 @@ func TestQuarantinedLo0ColdStartFences9883(t *testing.T) {
 
 	lo0Calls, fenceCalls := 0, 0
 	var fenceSpec xnft.FenceSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(xnft.Lo0FilterSpec) error { lo0Calls++; return nil },
 		lo0ColdBootFence: func(s xnft.FenceSpec) error {
 			fenceSpec = s
@@ -117,7 +117,7 @@ func TestQuarantinedLo0ColdStartFences9883(t *testing.T) {
 			return nil
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	if d.lo0Enforced.Load() {
@@ -156,8 +156,8 @@ func TestQuarantinedLo0ColdStartFences9883(t *testing.T) {
 func TestQuarantinedLo0ExistingStateRetains9883(t *testing.T) {
 	real := lo0FenceTestConfig()
 
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{}
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{}
 	d := &Daemon{}
 	if err := d.applyLo0Filter(real); err != nil {
 		t.Fatalf("real install: %v", err)
@@ -168,11 +168,11 @@ func TestQuarantinedLo0ExistingStateRetains9883(t *testing.T) {
 
 	dangling := lenientQuarantinedLo0Config9883(t)
 	lo0Calls, fenceCalls := 0, 0
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0:              func(xnft.Lo0FilterSpec) error { lo0Calls++; return nil },
 		lo0ColdBootFence: func(xnft.FenceSpec) error { fenceCalls++; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	err := d.applyLo0Filter(dangling)
 	if err == nil {

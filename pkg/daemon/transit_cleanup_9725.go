@@ -15,8 +15,8 @@ import (
 // the pins while forwarding may still be open.
 func CloseKernelTransitForCleanup() error {
 	var errs []error
-	if nftInstaller != nil {
-		if err := nftInstaller.InstallTransitBarrier(); err != nil {
+	if inst := nftInst(); inst != nil {
+		if err := inst.InstallTransitBarrier(); err != nil {
 			errs = append(errs, fmt.Errorf("install transit barrier: %w", err))
 		}
 	}

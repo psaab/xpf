@@ -37,11 +37,11 @@ func TestApplyConfigLockedSurfacesHostInboundFailure(t *testing.T) {
 	// no-filter teardown and the host-inbound gap/fence paths do NOT also surface
 	// `injected` — isolating this test to the hostInboundErr join term (dropping it
 	// from the join must be the ONLY thing that makes the commit go green → RED).
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return injected },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	networkDir := t.TempDir()
 	d := &Daemon{
@@ -101,11 +101,11 @@ func TestApplyConfigLockedSurfacesLo0Failure(t *testing.T) {
 	// host-inbound no-enforceable-view TEARDOWN (this config takes it) and every
 	// other table delete succeed (nil del hook), so removing lo0Err from the join
 	// must be the ONLY thing that surfaces `injected` → RED-on-revert.
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(xnft.Lo0FilterSpec) error { return injected },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	networkDir := t.TempDir()
 	d := &Daemon{

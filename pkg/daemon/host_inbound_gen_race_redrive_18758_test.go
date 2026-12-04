@@ -58,7 +58,7 @@ func newGenRaceRedriveFixture18758(t *testing.T, verifyFn func(attempt int32, o 
 	t.Helper()
 	base := newCredentialTailFixture6790(t)
 
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origSample := sampleHostInboundSnapshots
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
@@ -68,7 +68,7 @@ func newGenRaceRedriveFixture18758(t *testing.T, verifyFn func(attempt int32, o 
 	origHandoffPath := EarlyInputHandoffMarkerPath
 	origFirstApplyPath := HostInboundFirstApplyMarkerPath
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		sampleHostInboundSnapshots = origSample
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
@@ -154,7 +154,7 @@ func newGenRaceRedriveFixture18758(t *testing.T, verifyFn func(attempt int32, o 
 		tableEnforcing: func(string) (bool, error) { return true, nil },
 	}
 	f.fake = fake
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	return f
 }
 

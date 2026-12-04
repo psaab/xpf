@@ -33,10 +33,10 @@ func realKernelInstaller18746(t *testing.T) xnft.Installer {
 	t.Helper()
 	enterPrivateNetns9813(t)
 	installer := xnft.NewNetlinkInstaller()
-	orig := nftInstaller
-	nftInstaller = installer
+	orig := nftInstallerImpl
+	nftInstallerImpl = installer
 	t.Cleanup(func() {
-		nftInstaller = orig
+		nftInstallerImpl = orig
 		_ = installer.DeleteTable(xnft.Lo0TableName)
 		_ = installer.DeleteTable(xnft.HostInboundTableName)
 		_ = installer.RemoveEarlyInputBarrier()
@@ -127,11 +127,11 @@ func TestKernelTruthDeclaresDriftOnAZeroHopOnlyTable18746(t *testing.T) {
 // Debug, and the third consecutive one logs a single Warn. A readable pass
 // resets the count.
 func TestKernelTruthStuckUnreadableIsVisible18746(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	readErr := errors.New("generation changed during readback")
 	failing := true
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) {
 			if failing {
 				return false, readErr
@@ -231,7 +231,7 @@ func (e emptyLo0Renderer18746) InstallLo0(xnft.Lo0FilterSpec) (int, error) {
 // operator filter (lo0Enforced) and installed no fence.
 func TestLo0EmptyShellGuardFiresOnTheRealInstaller18746(t *testing.T) {
 	installer := realKernelInstaller18746(t)
-	nftInstaller = emptyLo0Renderer18746{installer}
+	nftInstallerImpl = emptyLo0Renderer18746{installer}
 	cfg := lo0FenceTestConfig()
 	d := &Daemon{}
 	err := d.applyLo0Filter(cfg)

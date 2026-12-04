@@ -39,7 +39,8 @@ import (
 //   - Every host-mutation seam the owners reach re-checks the calling
 //     goroutine's captured generation IMMEDIATELY before the mutation
 //     (not only at owner entry — #15539): the nft installer guard
-//     (guardedNftInstaller14969 wraps nftInstaller in daemon_nft.go),
+//     (guardedNftInstaller14969 wraps nftInstallerImpl behind the single
+//     nftInst() accessor in daemon_nft.go, #17319),
 //     the exec seam (runCommandTimeout / runCommandStdinTimeout, via
 //     runWithHostAuthExec15539 which re-validates BOTH sides of the
 //     child spawn and kills a stale owner's in-flight command when a

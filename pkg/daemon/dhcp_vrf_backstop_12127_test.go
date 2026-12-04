@@ -45,7 +45,7 @@ func TestHostInboundDHCPManagementVRFDelivery12127(t *testing.T) {
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("apply main host-inbound table: %v", err)
 	}
-	if err := nftInstaller.DeleteTable(xnft.HostInboundTableName); err != nil {
+	if err := nftInst().DeleteTable(xnft.HostInboundTableName); err != nil {
 		t.Fatalf("remove main table for network-path positive control: %v", err)
 	}
 	assertManagementVRFPacketOutcome12127(t, probes, true)
@@ -138,17 +138,17 @@ func TestHostInboundDHCPManagementVRFGapDelivery12127(t *testing.T) {
 
 func installDaemonDHCPBackstopTestHooks12127(t *testing.T, installer xnft.Installer) {
 	t.Helper()
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origSamples := sampleHostInboundSnapshots
 	origDelete := conntrackDeleteFilters
 	origPostureWrite, origPostureRead := hostPostureWriteFile, hostPostureReadFile
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		sampleHostInboundSnapshots = origSamples
 		conntrackDeleteFilters = origDelete
 		hostPostureWriteFile, hostPostureReadFile = origPostureWrite, origPostureRead
 	})
-	nftInstaller = installer
+	nftInstallerImpl = installer
 	conntrackDeleteFilters = func(netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) { return 0, nil }
 	hostPostureWriteFile = func(string, []byte, os.FileMode) error { return nil }
 	hostPostureReadFile = func(string) ([]byte, error) { return []byte("0"), nil }

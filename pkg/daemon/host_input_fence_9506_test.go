@@ -37,12 +37,12 @@ func TestHostInputFenceConntrackFilterFullRevocation9506(t *testing.T) {
 }
 
 func TestHostInputFenceOverlayInstallAndReadback9506(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
 		hostInputFenceAllLocalAddrs = origCensus
@@ -56,7 +56,7 @@ func TestHostInputFenceOverlayInstallAndReadback9506(t *testing.T) {
 	}
 	var got xnft.HostInboundSpec
 	var verified xnft.HostInputFenceOverlay
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error {
 			got = spec
 			return nil
@@ -188,12 +188,12 @@ func TestHostInputFenceLiveReadbackAndRestore9506(t *testing.T) {
 }
 
 func TestHostInputFenceOverlayReadbackFailureIsNotPublished9506(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
 		hostInputFenceAllLocalAddrs = origCensus
@@ -202,7 +202,7 @@ func TestHostInputFenceOverlayReadbackFailureIsNotPublished9506(t *testing.T) {
 	conntrackDeleteFilters = func(netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) { return 0, nil }
 	hostInputFenceConntrackDeleteFilters = func(netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) { return 0, nil }
 	injected := errors.New("overlay readback mismatch")
-	nftInstaller = &fakeNftInstaller{overlayReadback: func(xnft.HostInputFenceOverlay) error { return injected }}
+	nftInstallerImpl = &fakeNftInstaller{overlayReadback: func(xnft.HostInputFenceOverlay) error { return injected }}
 	d := &Daemon{}
 	d.setHostInputFenceOverlay(&xnft.HostInputFenceOverlay{MasterSet: []string{"st0"}, Generation: 1, PermitEpoch: 1, State: "CLOSING"})
 	err := d.applyHostInboundFilter(hostInboundTestConfig())
@@ -215,12 +215,12 @@ func TestHostInputFenceOverlayReadbackFailureIsNotPublished9506(t *testing.T) {
 }
 
 func TestHostInputFenceReconcileColdStartFailureRetainsFence9506(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
 		hostInputFenceAllLocalAddrs = origCensus
@@ -229,7 +229,7 @@ func TestHostInputFenceReconcileColdStartFailureRetainsFence9506(t *testing.T) {
 	conntrackDeleteFilters = func(netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) { return 0, nil }
 	hostInputFenceConntrackDeleteFilters = func(netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) { return 0, nil }
 	injected := errors.New("cold-start overlay readback mismatch")
-	nftInstaller = &fakeNftInstaller{overlayReadback: func(xnft.HostInputFenceOverlay) error { return injected }}
+	nftInstallerImpl = &fakeNftInstaller{overlayReadback: func(xnft.HostInputFenceOverlay) error { return injected }}
 	store := newConfigStore(t, filepath.Join(t.TempDir(), "config.db"))
 	if err := store.EnterConfigure(); err != nil {
 		t.Fatalf("EnterConfigure: %v", err)
@@ -260,12 +260,12 @@ func TestHostInputFenceReconcileColdStartFailureRetainsFence9506(t *testing.T) {
 }
 
 func TestHostInputFenceRetireAckThenClear9506(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
 		hostInputFenceAllLocalAddrs = origCensus
@@ -277,7 +277,7 @@ func TestHostInputFenceRetireAckThenClear9506(t *testing.T) {
 		events = append(events, "ct")
 		return 0, nil
 	}
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error {
 			if spec.Overlay == nil {
 				t.Fatal("retire candidate omitted empty overlay marker")
@@ -315,11 +315,11 @@ func TestHostInputFenceRetireAckThenClear9506(t *testing.T) {
 	}
 }
 func TestHostInputFenceRetireAbortsAfterPermitRevoke9506(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		hostInputFenceConntrackDeleteFilters = origDelete
 		hostInputFenceAllLocalAddrs = origCensus
 	})
@@ -332,7 +332,7 @@ func TestHostInputFenceRetireAbortsAfterPermitRevoke9506(t *testing.T) {
 		return 0, nil
 	}
 	installs := 0
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error {
 			installs++
 			return nil

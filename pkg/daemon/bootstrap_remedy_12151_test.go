@@ -76,13 +76,13 @@ func TestBootstrapNonIndexRemedyIsActionable12151(t *testing.T) {
 			dir := t.TempDir()
 			oldLinkDir, oldRecord := linkDir, lifelineRecordFileForTest
 			oldDetect, oldEnumerate := detectLifelineInterfaceFn, enumeratePCINICsFn
-			oldRename, oldReload, oldInstaller := renameInterfaceFn, networkctlReloadFn, nftInstaller
+			oldRename, oldReload, oldInstaller := renameInterfaceFn, networkctlReloadFn, nftInstallerImpl
 			oldLink, oldAddr, oldRoute := lifelineLinkByName, lifelineAddrList, lifelineRouteList
 			oldNetworkd := networkdActiveFn
 			t.Cleanup(func() {
 				linkDir, lifelineRecordFileForTest = oldLinkDir, oldRecord
 				detectLifelineInterfaceFn, enumeratePCINICsFn = oldDetect, oldEnumerate
-				renameInterfaceFn, networkctlReloadFn, nftInstaller = oldRename, oldReload, oldInstaller
+				renameInterfaceFn, networkctlReloadFn, nftInstallerImpl = oldRename, oldReload, oldInstaller
 				lifelineLinkByName, lifelineAddrList, lifelineRouteList = oldLink, oldAddr, oldRoute
 				networkdActiveFn = oldNetworkd
 			})
@@ -122,7 +122,7 @@ func TestBootstrapNonIndexRemedyIsActionable12151(t *testing.T) {
 			renamed, reloaded := false, false
 			renameInterfaceFn = func(string, string) error { renamed = true; return nil }
 			networkctlReloadFn = func() error { reloaded = true; return nil }
-			nftInstaller = &fakeNftInstaller{}
+			nftInstallerImpl = &fakeNftInstaller{}
 
 			logs, restore := captureSlog(t)
 			t.Cleanup(restore)

@@ -23,14 +23,14 @@ import (
 
 func handoffFake18746(t *testing.T, enforcing func() (bool, error)) (*fakeNftInstaller, *int) {
 	t.Helper()
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	reads := 0
 	fake := &fakeNftInstaller{tableEnforcing: func(string) (bool, error) {
 		reads++
 		return enforcing()
 	}}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	return fake, &reads
 }
 

@@ -22,8 +22,8 @@ import (
 // nftApplyPayload runs `nft -f -` with the supplied ruleset payload on stdin.
 //
 // #6387 PR-3: production NO LONGER calls this — the host-inbound / lo0 / fence
-// install and teardown go through the netlink nftInstaller seam
-// (daemon_nft_netlink.go), dropping the `nft` BINARY dependency. This var and
+// install and teardown go through the netlink nftInst() seam
+// (daemon_nft_netlink.go / daemon_nft.go), dropping the `nft` BINARY dependency. This var and
 // the build*Payload text builders are RETAINED as the exec-`nft` ORACLE the T1
 // ruleset-parity CI diffs the netlink build against (daemon_nft_netlink_parity_
 // test.go), plus the payload-shape tests (TestNftDeleteTable*IdempotentAddDelete).
@@ -61,148 +61,189 @@ var nftDeleteTable = func(family, name string) ([]byte, error) {
 	return nftApplyPayload(payload)
 }
 
-// guardedNftInstaller14969 wraps the nftInstaller seam so EVERY
-// install/delete re-checks the calling goroutine's host-auth generation
-// immediately before the netlink transaction (#15539; the
-// nftInstallerGuard14969 the #14969 docs named but never landed). The
-// owner-entry checks in applyLo0Filter / applyHostInboundFilterWithOverlay
-// alone left the installs below them unfenced: a stale owner could pass
-// its entry, be superseded while rendering, and still install/delete
-// last. Mutating methods refuse a superseded owner with
-// errHostAuthStaleOwner14969; read-only probes (barrier presence, table
-// enforcement) pass through — they mutate nothing. For uncaptured
-// goroutines (the normal tail and every non-host-auth installer user)
-// the guard never refuses, so behaviour is unchanged.
-type guardedNftInstaller14969 struct{ inner xnft.Installer }
+// guardedNftInstaller14969 wraps nftInstallerImpl so EVERY mutating
+// install/delete/fence operation re-checks the calling goroutine's host-auth
+// generation immediately before the netlink transaction (#15539/#17319; the
+// nftInstallerGuard14969 the #14969 docs named). It embeds xnft.Installer so
+// read-only probes (EarlyInputBarrierPresent, VerifyHostInboundOverlay,
+// TableEnforcing, TableDropsInput, VerifyIpsecQuarantineGuard) pass through
+// without hand-forwarding boilerplate, while every mutator is explicitly
+// overridden to check checkHostAuthSeam14969() first.
+//
+// TestGuardedNftInstallerCoversAllMethods17319 reflects over the complete
+// xnft.Installer method set and inspects this type's AST so any new method
+// added to xnft.Installer must be explicitly classified as a guarded mutator
+// override or a read-only probe — a new mutator can never silently bypass the
+// fence. Mutating methods refuse a superseded owner with
+// errHostAuthStaleOwner14969; for uncaptured goroutines (the normal tail and
+// every non-host-auth installer user) the guard never refuses.
+type guardedNftInstaller14969 struct {
+	xnft.Installer
+}
 
 func (g guardedNftInstaller14969) InstallEarlyInputBarrier() error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallEarlyInputBarrier()
+	return g.Installer.InstallEarlyInputBarrier()
 }
 
 func (g guardedNftInstaller14969) RemoveEarlyInputBarrier() error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.RemoveEarlyInputBarrier()
-}
-
-func (g guardedNftInstaller14969) EarlyInputBarrierPresent() (bool, error) {
-	return g.inner.EarlyInputBarrierPresent()
+	return g.Installer.RemoveEarlyInputBarrier()
 }
 
 func (g guardedNftInstaller14969) InstallEarlyInputBarrierWithLifelineAdmit(lifelines []string) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallEarlyInputBarrierWithLifelineAdmit(lifelines)
+	return g.Installer.InstallEarlyInputBarrierWithLifelineAdmit(lifelines)
 }
 
 func (g guardedNftInstaller14969) InstallHostInbound(spec xnft.HostInboundSpec) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallHostInbound(spec)
-}
-
-func (g guardedNftInstaller14969) VerifyHostInboundOverlay(overlay xnft.HostInputFenceOverlay) error {
-	return g.inner.VerifyHostInboundOverlay(overlay)
+	return g.Installer.InstallHostInbound(spec)
 }
 
 func (g guardedNftInstaller14969) InstallColdBootFence(spec xnft.FenceSpec) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallColdBootFence(spec)
+	return g.Installer.InstallColdBootFence(spec)
 }
 
 func (g guardedNftInstaller14969) InstallLo0ColdBootFence(spec xnft.FenceSpec) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallLo0ColdBootFence(spec)
+	return g.Installer.InstallLo0ColdBootFence(spec)
 }
 
 func (g guardedNftInstaller14969) InstallGapFence(spec xnft.GapFenceSpec) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallGapFence(spec)
+	return g.Installer.InstallGapFence(spec)
 }
 
 func (g guardedNftInstaller14969) InstallLo0(spec xnft.Lo0FilterSpec) (int, error) {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return 0, err
 	}
-	return g.inner.InstallLo0(spec)
+	return g.Installer.InstallLo0(spec)
 }
 
 func (g guardedNftInstaller14969) DeleteTable(name string) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.DeleteTable(name)
-}
-
-func (g guardedNftInstaller14969) TableEnforcing(name string) (bool, error) {
-	return g.inner.TableEnforcing(name)
-}
-
-func (g guardedNftInstaller14969) TableDropsInput(name string) (bool, error) {
-	return g.inner.TableDropsInput(name)
+	return g.Installer.DeleteTable(name)
 }
 
 func (g guardedNftInstaller14969) InstallIpsecDivert(spec xnft.IpsecDivertSpec) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallIpsecDivert(spec)
-}
-
-func (g guardedNftInstaller14969) VerifyIpsecQuarantineGuard() error {
-	return g.inner.VerifyIpsecQuarantineGuard()
+	return g.Installer.InstallIpsecDivert(spec)
 }
 
 func (g guardedNftInstaller14969) RemoveIpsecDivert() error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.RemoveIpsecDivert()
+	return g.Installer.RemoveIpsecDivert()
 }
 
 func (g guardedNftInstaller14969) InstallTransitBarrier() error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallTransitBarrier()
+	return g.Installer.InstallTransitBarrier()
 }
 
 func (g guardedNftInstaller14969) InstallArmedTransitFence(spec xnft.ForwardFenceSpec) error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.InstallArmedTransitFence(spec)
+	return g.Installer.InstallArmedTransitFence(spec)
 }
 
 func (g guardedNftInstaller14969) RemoveTransitBarrier() error {
 	if err := checkHostAuthSeam14969(); err != nil {
 		return err
 	}
-	return g.inner.RemoveTransitBarrier()
+	return g.Installer.RemoveTransitBarrier()
 }
 
-// hostAuthNftInstaller14969 returns nftInstaller wrapped in the #15539
-// generation guard. Call sites that install/delete host-auth nft state
-// (the lo0 / host-inbound owners and their fence helpers) go through
-// this accessor so the re-check lands immediately before the netlink
-// transaction rather than only at owner entry.
-func hostAuthNftInstaller14969() xnft.Installer {
-	if nftInstaller == nil {
+// Optional IPsec installer capability forwarding through guardedNftInstaller14969
+// (#17319): preserves production-vs-fake capability detection without exposing
+// raw nftInstallerImpl outside nftInst(), while fencing every optional mutator.
+
+func (g guardedNftInstaller14969) UsesDurableIpsecIdentity9506() bool {
+	installer, ok := g.Installer.(ipsecDurableIdentityInstaller9506)
+	return ok && installer.UsesDurableIpsecIdentity9506()
+}
+
+func (g guardedNftInstaller14969) RemoveIpsecDivertWithIdentity9506(req xnft.IpsecDivertRemovalIdentity9506) error {
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
+	if remover, ok := g.Installer.(ipsecIdentityRemover9506); ok {
+		return remover.RemoveIpsecDivertWithIdentity9506(req)
+	}
+	return g.Installer.RemoveIpsecDivert()
+}
+
+func (g guardedNftInstaller14969) InstallIpsecQuarantineGuard(spec xnft.IpsecDivertSpec) error {
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
+	if guardInstaller, ok := g.Installer.(ipsecCaptureQuarantineInstaller); ok {
+		return guardInstaller.InstallIpsecQuarantineGuard(spec)
+	}
+	return g.Installer.InstallIpsecDivert(spec)
+}
+
+type guardedIpsecCaptureInstaller14969 struct {
+	inner ipsecCaptureGuardedInstaller
+}
+
+func (g guardedIpsecCaptureInstaller14969) InstallIpsecDivertWithDrain(spec xnft.IpsecDivertSpec, drain func() error) error {
+	if err := checkHostAuthSeam14969(); err != nil {
+		return err
+	}
+	return g.inner.InstallIpsecDivertWithDrain(spec, drain)
+}
+
+// nftInstIpsecGuarded returns the optional guarded-drain IPsec installer
+// capability wrapped in the #14969/#17319 host-auth generation fence,
+// preserving false when the active backing installer does not support it.
+func nftInstIpsecGuarded() (ipsecCaptureGuardedInstaller, bool) {
+	inst := nftInst()
+	g, ok := inst.(guardedNftInstaller14969)
+	if !ok {
+		return nil, false
+	}
+	inner, ok := g.Installer.(ipsecCaptureGuardedInstaller)
+	if !ok {
+		return nil, false
+	}
+	return guardedIpsecCaptureInstaller14969{inner: inner}, true
+}
+
+// nftInst is the SINGLE production accessor for the package's nftables
+// installer seam (#17319). It always wraps nftInstallerImpl in
+// guardedNftInstaller14969 (returning nil when nftInstallerImpl is nil) so no
+// production call site can bypass the host-auth generation fence.
+func nftInst() xnft.Installer {
+	if nftInstallerImpl == nil {
 		return nil
 	}
-	return guardedNftInstaller14969{inner: nftInstaller}
+	return guardedNftInstaller14969{Installer: nftInstallerImpl}
 }
 
 // Base-chain hook-input priorities for the two daemon-generated local-delivery
@@ -281,7 +322,12 @@ func (d *Daemon) applyLo0Filter(cfg *config.Config) (retErr error) {
 	// #10751/B1: publish this apply's lo0 outcome for the host-inbound
 	// handoff gate. The tail runs lo0 before host-inbound, so by the time
 	// the host-inbound branches decide on barrier removal this flag is fresh.
-	defer func() { d.lo0LastFailed.Store(retErr != nil) }()
+	// #17319: a superseded owner abstaining must not corrupt live state.
+	defer func() {
+		if !errors.Is(retErr, errHostAuthStaleOwner14969) {
+			d.lo0LastFailed.Store(retErr != nil)
+		}
+	}()
 	filterV4 := cfg.System.Lo0FilterInputV4
 	filterV6 := cfg.System.Lo0FilterInputV6
 	if filterV4 == "" && filterV6 == "" {
@@ -290,7 +336,7 @@ func (d *Daemon) applyLo0Filter(cfg *config.Config) (retErr error) {
 		// error here is a REAL teardown failure that left a stale lo0 input filter in
 		// the kernel: surface it so the commit fails closed rather than reporting that
 		// the lo0 filter was removed when it was not (#6387 PR-3: via netlink).
-		if err := hostAuthNftInstaller14969().DeleteTable(xnft.Lo0TableName); err != nil {
+		if err := nftInst().DeleteTable(xnft.Lo0TableName); err != nil {
 			// Teardown FAILED: a stale xpf_lo0 table (real filter OR a prior fence)
 			// may still be installed. Surface the failure (fail closed) and do NOT
 			// clear lo0Enforced — if a real filter was the live table it may
@@ -387,8 +433,11 @@ func (d *Daemon) applyLo0Filter(cfg *config.Config) (retErr error) {
 	// CI). An unrepresentable port/DSCP token fails the build CLOSED (the installer
 	// returns an error and installs nothing), mirroring the oracle's nft rejection.
 	spec := toNftLo0Spec(cfg, filterV4, filterV6)
-	rules, err := hostAuthNftInstaller14969().InstallLo0(spec)
+	rules, err := nftInst().InstallLo0(spec)
 	if err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return fmt.Errorf("apply lo0 nftables filter: %w", err)
+		}
 		err = tagNftInstallErr(err)
 		slog.Warn("failed to apply lo0 filter", "err", err)
 		// #6476 cold-boot fail-closed fence. Install (or re-install) a fence UNLESS a
@@ -601,7 +650,7 @@ func (d *Daemon) installLo0ColdBootFence(sets dpuserspace.FenceAddrSets, wgZoneP
 		DHCPv6AdmitVRFSlaves:     sets.AdmitVRFSlavesV6,
 		NoIPv6RejectZeroHopLimit: sets.NoIPv6RejectZeroHopLimit,
 	}
-	if err := hostAuthNftInstaller14969().InstallLo0ColdBootFence(spec); err != nil {
+	if err := nftInst().InstallLo0ColdBootFence(spec); err != nil {
 		err = tagNftInstallErr(err)
 		slog.Error("COLD-BOOT FAIL-OPEN GUARD: lo0 install failed AND the fail-closed "+
 			"fence could not be installed; host-bound services may be reachable without "+
@@ -1067,11 +1116,14 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 		// leave a bootstrap daemon without its management/data ingress fence.
 		if d.inBootstrap() && d.earlyInputHandoffDone.Load() {
 			if err := d.rearmEarlyInputBootstrapGuard(); err != nil {
+				if errors.Is(err, errHostAuthStaleOwner14969) {
+					return err
+				}
 				d.noteHostInboundApplyFailed(time.Now())
 				return fmt.Errorf("%w; preserving host-inbound tables", err)
 			}
 		}
-		if err := hostAuthNftInstaller14969().DeleteTable(xnft.HostInboundTableName); err != nil {
+		if err := nftInst().DeleteTable(xnft.HostInboundTableName); err != nil {
 			// Teardown FAILED: a stale xpf_hostinbound table may still be installed
 			// in the kernel. Surface the failure (fail closed) and — critically — do
 			// NOT clear hostInboundEnforced: the flag's meaning ("a real load or
@@ -1088,16 +1140,21 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 		// the main teardown failure above: a table the delete could not remove may
 		// still be installed, so KEEP the coverage/enforced state and surface the
 		// error (fail closed) rather than clearing state over a live gap table.
-		if err := hostAuthNftInstaller14969().DeleteTable(xnft.HostInboundGapTableName); err != nil {
+		if err := nftInst().DeleteTable(xnft.HostInboundGapTableName); err != nil {
 			err = tagNftInstallErr(err)
 			slog.Warn("failed to delete stale host-inbound gap fence table", "err", err)
 			return fmt.Errorf("delete stale host-inbound gap fence nftables table: %w", err)
 		}
 		d.hostInboundGapFenceSpec = nil
-		if err := hostAuthNftInstaller14969().DeleteTable(xnft.HostInboundPreActivationTableName); err != nil {
+		if err := nftInst().DeleteTable(xnft.HostInboundPreActivationTableName); err != nil {
 			err = tagNftInstallErr(err)
 			slog.Warn("failed to delete stale host-inbound preactivation fence table", "err", err)
 			return fmt.Errorf("delete stale host-inbound preactivation fence nftables table: %w", err)
+		}
+		// #17319: if superseded during the final DeleteTable, abstain before
+		// mutating daemon enforcement state or attempting barrier handoff.
+		if err := checkHostAuthSeam14969(); err != nil {
+			return err
 		}
 		d.hostInboundPreActivationFence = nil
 		// Teardown SUCCEEDED: no xpf_hostinbound (or gap) table is installed now.
@@ -1183,6 +1240,9 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 			}
 		}
 		if err := d.removeEarlyInputBarrierAtHandoff(cfg, nil, nil); err != nil {
+			if errors.Is(err, errHostAuthStaleOwner14969) {
+				return fmt.Errorf("remove early host-input barrier after host-inbound teardown: %w", err)
+			}
 			err = tagNftInstallErr(err)
 			slog.Warn("failed to remove early host-input barrier after no-enforcement teardown", "err", err)
 			// The tables are gone but the handoff is incomplete: record the
@@ -1191,6 +1251,9 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 			return fmt.Errorf("remove early host-input barrier after host-inbound teardown: %w", err)
 		}
 		if err := d.setEarlyInputHandoffDone(); err != nil {
+			if errors.Is(err, errHostAuthStaleOwner14969) {
+				return fmt.Errorf("record early-input handoff after host-inbound teardown: %w", err)
+			}
 			d.noteHostInboundApplyFailed(time.Now())
 			return fmt.Errorf("record early-input handoff after host-inbound teardown: %w", err)
 		}
@@ -1250,7 +1313,10 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 	spec.UnleasedV4, spec.UnleasedV6 = unleasedV4, unleasedV6
 	spec.UnleasedVRFSlavesV4, spec.UnleasedVRFSlavesV6 = dhcpBackstops.VRFSlavesV4, dhcpBackstops.VRFSlavesV6
 	spec.DHCPv6Admit, spec.DHCPv6AdmitVRFSlaves = dhcpBackstops.AdmitV6, dhcpBackstops.AdmitVRFSlavesV6
-	if err := hostAuthNftInstaller14969().InstallHostInbound(spec); err != nil {
+	if err := nftInst().InstallHostInbound(spec); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return fmt.Errorf("apply host-inbound nftables filter: %w", err)
+		}
 		err = tagNftInstallErr(err)
 		slog.Warn("failed to apply host-inbound filter", "err", err)
 		// #5644 (M37) cold-boot fail-closed fence. The atomic `-f -` load leaves
@@ -1285,6 +1351,9 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 			// covered rather than only the zone-model ones.
 			sets := dpuserspace.BuildFenceAddrSetsFromSnapshots(cfg, snaps1, views)
 			if fenceErr := d.installHostInboundColdBootFence(sets, wgListenPorts, wgZonePorts); fenceErr != nil {
+				if errors.Is(fenceErr, errHostAuthStaleOwner14969) {
+					return errors.Join(fmt.Errorf("apply host-inbound nftables filter: %w", err), fenceErr)
+				}
 				// The real install failed AND no fallback stands: record the
 				// staleness — the worst applied state — alongside the error.
 				d.noteHostInboundApplyFailed(time.Now())
@@ -1348,6 +1417,9 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 					// newcomer. Latch exactly this state so the scoped 30s owner
 					// can re-drive the active config after nftables recovers.
 					joinedErr := errors.Join(fmt.Errorf("apply host-inbound nftables filter: %w", err), gapErr)
+					if errors.Is(gapErr, errHostAuthStaleOwner14969) {
+						return joinedErr
+					}
 					d.noteHostInboundGapApplyResult(joinedErr)
 					d.noteHostInboundApplyFailed(time.Now())
 					return joinedErr
@@ -1420,15 +1492,22 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 				d.noteEarlyInputPendingRetained(detail)
 				slog.Warn("retaining early host-input barrier after fenced fallback: enforcing scopes have no address yet", "barrier_retained", true, "pending", detail)
 			} else if barrierErr := d.removeEarlyInputBarrierAtHandoff(cfg, hostInboundHandoffExpectedTables(d.hostInboundGapFenceActive.Load()), fallbackBaseline); barrierErr != nil {
-				barrierErr = tagNftInstallErr(barrierErr)
-				slog.Warn("failed to remove early host-input barrier after fenced fallback", "err", barrierErr)
+				if !errors.Is(barrierErr, errHostAuthStaleOwner14969) {
+					barrierErr = tagNftInstallErr(barrierErr)
+					slog.Warn("failed to remove early host-input barrier after fenced fallback", "err", barrierErr)
+				}
 				barrierHandoffErr = fmt.Errorf("remove early host-input barrier after host-inbound fallback: %w", barrierErr)
 			} else if err := d.setEarlyInputHandoffDone(); err != nil {
-				slog.Warn("failed to record early-input handoff after fenced fallback", "err", err)
+				if !errors.Is(err, errHostAuthStaleOwner14969) {
+					slog.Warn("failed to record early-input handoff after fenced fallback", "err", err)
+				}
 				barrierHandoffErr = fmt.Errorf("record early-input handoff after host-inbound fallback: %w", err)
 			} else {
 				d.clearEarlyInputBarrierRetained()
 			}
+		}
+		if errors.Is(barrierHandoffErr, errHostAuthStaleOwner14969) {
+			return errors.Join(fmt.Errorf("apply host-inbound nftables filter: %w", err), barrierHandoffErr)
 		}
 		// #7181: the retained generation is unchanged and may still be
 		// protecting, so this marks the applied state STALE rather than
@@ -1441,7 +1520,7 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 	// ownership for `ensure` (best-effort; absence only makes it install).
 	noteHostInboundInstalled()
 	if overlay != nil {
-		if verifyErr := hostAuthNftInstaller14969().VerifyHostInboundOverlay(*overlay); verifyErr != nil {
+		if verifyErr := nftInst().VerifyHostInboundOverlay(*overlay); verifyErr != nil {
 			verifyErr = tagNftInstallErr(verifyErr)
 			d.noteHostInboundApplyFailed(time.Now())
 			if errors.Is(verifyErr, xnft.ErrGenerationChanged) {
@@ -1474,7 +1553,10 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 	// lingering fence only over-denies); the next successful real install
 	// retries the delete and clears the marker.
 	gapFenceRetained := false
-	if err := hostAuthNftInstaller14969().DeleteTable(xnft.HostInboundGapTableName); err != nil {
+	if err := nftInst().DeleteTable(xnft.HostInboundGapTableName); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return err
+		}
 		slog.Warn("failed to delete obsolete host-inbound gap fence after successful real install",
 			"err", err)
 		gapFenceRetained = true
@@ -1482,7 +1564,10 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 		d.hostInboundGapFenceSpec = nil
 	}
 	preActivationFenceRetained := false
-	if err := hostAuthNftInstaller14969().DeleteTable(xnft.HostInboundPreActivationTableName); err != nil {
+	if err := nftInst().DeleteTable(xnft.HostInboundPreActivationTableName); err != nil {
+		if errors.Is(err, errHostAuthStaleOwner14969) {
+			return err
+		}
 		slog.Warn("failed to delete obsolete host-inbound preactivation fence after successful real install",
 			"err", err)
 		preActivationFenceRetained = true
@@ -1558,6 +1643,9 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 			slog.Warn("early host-input barrier handoff bound expired; handing off after real install", "bound", earlyInputPendingHandoffBound.String(), "pending", detail)
 		}
 		if barrierErr := d.removeEarlyInputBarrierAtHandoff(cfg, []string{xnft.HostInboundTableName}, desiredDrop); barrierErr != nil {
+			if errors.Is(barrierErr, errHostAuthStaleOwner14969) {
+				return fmt.Errorf("remove early host-input barrier after host-inbound install: %w", barrierErr)
+			}
 			barrierErr = tagNftInstallErr(barrierErr)
 			slog.Warn("failed to remove early host-input barrier after real install", "err", barrierErr)
 			barrierHandoffErr = fmt.Errorf("remove early host-input barrier after host-inbound install: %w", barrierErr)
@@ -1627,6 +1715,9 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 	// so applied-success is still recorded.
 	if !effectiveLo0 && !effectivePending && !effectiveChanged {
 		if err := d.setEarlyInputHandoffDone(); err != nil {
+			if errors.Is(err, errHostAuthStaleOwner14969) {
+				return fmt.Errorf("record early-input handoff after host-inbound install: %w", err)
+			}
 			// The real table stands covering desiredDrop but the handoff
 			// is incomplete without a durable marker: established-
 			// but-STALE, and the next apply retries the marker.
@@ -1664,7 +1755,7 @@ func (d *Daemon) installHostInboundGapFence(spec xnft.GapFenceSpec) error {
 	}
 	// #6387 PR-3: install via netlink (parity-proven equivalent to the exec-`nft`
 	// buildHostInboundGapFencePayload oracle).
-	if err := hostAuthNftInstaller14969().InstallGapFence(spec); err != nil {
+	if err := nftInst().InstallGapFence(spec); err != nil {
 		err = tagNftInstallErr(err)
 		slog.Error("COVERAGE-GAP FAIL-OPEN GUARD: host-inbound real install failed AND the additive "+
 			"gap fence for newly-appeared local addresses could not be installed; those addresses "+
@@ -1799,7 +1890,7 @@ func (d *Daemon) installHostInboundColdBootFence(sets dpuserspace.FenceAddrSets,
 		UnzonedIngressVRFSlaves:  sets.UnzonedIngressVRFSlaves,
 		NoIPv6RejectZeroHopLimit: sets.NoIPv6RejectZeroHopLimit,
 	}
-	if err := hostAuthNftInstaller14969().InstallColdBootFence(spec); err != nil {
+	if err := nftInst().InstallColdBootFence(spec); err != nil {
 		err = tagNftInstallErr(err)
 		slog.Error("COLD-BOOT FAIL-OPEN GUARD: host-inbound install failed AND the fail-closed "+
 			"fence could not be installed; host-bound services may be reachable without "+

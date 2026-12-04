@@ -113,8 +113,8 @@ func TestColdBootLo0InstallFailureInstallsFence(t *testing.T) {
 	injected := errors.New("nftables: lo0 rule load failed")
 	var lo0Calls, fenceCalls int
 	var fenceSpec xnft.FenceSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(xnft.Lo0FilterSpec) error {
 			lo0Calls++
 			return injected // real lo0 ruleset install fails (injected cold-boot failure)
@@ -125,7 +125,7 @@ func TestColdBootLo0InstallFailureInstallsFence(t *testing.T) {
 			return nil // the fence installs
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	// Cold boot: no real lo0 filter is loaded.
@@ -245,8 +245,8 @@ func TestDay2Lo0InstallFailureNoFence(t *testing.T) {
 	cfg := lo0FenceTestConfig()
 
 	// First apply: real install succeeds → a real filter is now loaded.
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{} // all succeed
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
 	d := &Daemon{}
 	if err := d.applyLo0Filter(cfg); err != nil {
 		t.Fatalf("first (successful) apply: %v", err)
@@ -259,7 +259,7 @@ func TestDay2Lo0InstallFailureNoFence(t *testing.T) {
 	// load, so NO fence must be installed.
 	injected := errors.New("nftables: transient failure")
 	var lo0Calls, fenceCalls int
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(xnft.Lo0FilterSpec) error { lo0Calls++; return injected },
 		lo0ColdBootFence: func(xnft.FenceSpec) error {
 			fenceCalls++
@@ -267,7 +267,7 @@ func TestDay2Lo0InstallFailureNoFence(t *testing.T) {
 			return nil
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	err := d.applyLo0Filter(cfg)
 	if err == nil {
@@ -292,12 +292,12 @@ func TestColdBootLo0FenceCatastrophicFailureSurfaced(t *testing.T) {
 
 	realErr := errors.New("nftables: lo0 rule load failed")
 	fenceErr := errors.New("nftables: kernel refused lo0 fence")
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0:              func(xnft.Lo0FilterSpec) error { return realErr },
 		lo0ColdBootFence: func(xnft.FenceSpec) error { return fenceErr },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	err := d.applyLo0Filter(cfg)
@@ -351,8 +351,8 @@ func TestColdBootLo0ZeroDropFenceLeavesEnforcedFalse(t *testing.T) {
 	injected := errors.New("nftables: lo0 zero-drop cold boot")
 	var fenceCalls int
 	var fenceSpec xnft.FenceSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(xnft.Lo0FilterSpec) error { return injected },
 		lo0ColdBootFence: func(spec xnft.FenceSpec) error {
 			fenceCalls++
@@ -360,7 +360,7 @@ func TestColdBootLo0ZeroDropFenceLeavesEnforcedFalse(t *testing.T) {
 			return nil
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	err := d.applyLo0Filter(cfg)
@@ -389,9 +389,9 @@ func TestColdBootLo0ZeroDropFenceLeavesEnforcedFalse(t *testing.T) {
 // clears the lo0Enforced gate, so a later cold-boot failure fences rather
 // than assuming a retained table (the #5790 teardown-clears-state parity for lo0).
 func TestLo0TeardownClearsEnforced(t *testing.T) {
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{} // all succeed
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	// Load a real filter with a successful real install.
@@ -444,15 +444,15 @@ func TestColdBootLo0FenceThenNewAddressReFences(t *testing.T) {
 
 	injected := errors.New("nftables: lo0 real load failure")
 	var fenceSpecs []xnft.FenceSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(xnft.Lo0FilterSpec) error { return injected }, // real install always fails
 		lo0ColdBootFence: func(spec xnft.FenceSpec) error {
 			fenceSpecs = append(fenceSpecs, spec)
 			return nil
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 

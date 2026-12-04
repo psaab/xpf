@@ -44,11 +44,11 @@ func lo0Cfg6806(term *config.FirewallFilterTerm) *config.Config {
 func lowerLo0Term6806(t *testing.T, cfg *config.Config) xnft.Lo0FilterTerm {
 	t.Helper()
 	var got xnft.Lo0FilterSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(s xnft.Lo0FilterSpec) error { got = s; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	if err := d6806().applyLo0Filter(cfg); err != nil {
 		t.Fatalf("applyLo0Filter: %v", err)

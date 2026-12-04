@@ -28,14 +28,14 @@ func hostDriftDaemon15264() *Daemon {
 }
 
 func TestKernelTruthDriftMarksHostInboundStale15264(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := hostDriftDaemon15264()
 	if !d.HostInboundApplied().Current() {
 		t.Fatalf("precondition: want Current, got %+v", d.HostInboundApplied())
 	}
 	// Out-of-band flush: kernel reports no DROP on either table.
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, nil },
 		tableEnforcing:  func(string) (bool, error) { return false, nil },
 	}
@@ -80,10 +80,10 @@ func TestKernelTruthDriftMarksHostInboundStale15264(t *testing.T) {
 }
 
 func TestKernelTruthPresentKeepsCurrent15264(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := hostDriftDaemon15264()
-	nftInstaller = &fakeNftInstaller{} // defaults: drops=true, enforcing=true
+	nftInstallerImpl = &fakeNftInstaller{} // defaults: drops=true, enforcing=true
 	d.recheckHostKernelTruth15264(time.Now())
 	if !d.HostInboundApplied().Current() {
 		t.Fatalf("control: tables present must stay Current: %+v", d.HostInboundApplied())
@@ -94,10 +94,10 @@ func TestKernelTruthPresentKeepsCurrent15264(t *testing.T) {
 // so TableDropsInput reads false but the table IS enforcing by shape. Must
 // stay Current — a false stale here would lie in the opposite direction.
 func TestKernelTruthProgramOnlyStaysCurrent15264(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := hostDriftDaemon15264()
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, nil },
 		tableEnforcing:  func(string) (bool, error) { return true, nil },
 	}
@@ -110,11 +110,11 @@ func TestKernelTruthProgramOnlyStaysCurrent15264(t *testing.T) {
 // lo0-only drift: never-established host-inbound is untouched, while an
 // established lo0 table that vanished clears its latch.
 func TestKernelTruthLo0DriftOnly15264(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := &Daemon{applySem: semaphore.NewWeighted(1)} // #17861: recheck takes applySem
 	d.lo0Enforced.Store(true)
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, nil },
 		tableEnforcing:  func(name string) (bool, error) { return name != xnft.Lo0TableName, nil },
 	}
@@ -128,11 +128,11 @@ func TestKernelTruthLo0DriftOnly15264(t *testing.T) {
 }
 
 func TestKernelTruthNotEstablishedIsNoop15264(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := &Daemon{applySem: semaphore.NewWeighted(1)} // nothing established, nothing configured
 	calls := 0
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { calls++; return false, nil },
 		tableEnforcing:  func(string) (bool, error) { calls++; return false, nil },
 	}
@@ -146,10 +146,10 @@ func TestKernelTruthNotEstablishedIsNoop15264(t *testing.T) {
 }
 
 func TestKernelTruthReadErrorKeepsCurrent15264(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := hostDriftDaemon15264()
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, errors.New("netlink boom") },
 		tableEnforcing:  func(string) (bool, error) { return false, errors.New("netlink boom") },
 	}
@@ -168,12 +168,12 @@ func TestKernelTruthReadErrorKeepsCurrent15264(t *testing.T) {
 // computed an empty uncovered set, and installed NEITHER fence — this
 // cell is RED pre-fix (fenceCalls==0, gapCalls==0) and GREEN post-fix.
 func TestKernelTruthFlushThenFailedReapplyInstallsColdBootFence16823(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	cfg := hostInboundTestConfig()
 
 	// Step 1: real install succeeds → covered={172.16.50.8, 2001:db8:50::8}.
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	d := &Daemon{applySem: semaphore.NewWeighted(1)} // #17861: recheck takes applySem
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("step 1 (install): %v", err)
@@ -187,7 +187,7 @@ func TestKernelTruthFlushThenFailedReapplyInstallsColdBootFence16823(t *testing.
 
 	// Step 2: out-of-band `nft flush ruleset` → recheck proves both tables
 	// (and the gap table) gone.
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, nil },
 		tableEnforcing:  func(string) (bool, error) { return false, nil },
 	}
@@ -210,7 +210,7 @@ func TestKernelTruthFlushThenFailedReapplyInstallsColdBootFence16823(t *testing.
 	injected := errors.New("nftables: re-apply install failed")
 	var fenceCalls, gapCalls int
 	var fenceSpec xnft.FenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return injected },
 		coldBootFence: func(spec xnft.FenceSpec) error {
 			fenceCalls++
@@ -249,16 +249,16 @@ func TestKernelTruthFlushThenFailedReapplyInstallsColdBootFence16823(t *testing.
 // is the documented recovery path and must stay green on both sides of
 // the fix.
 func TestKernelTruthFlushThenSuccessfulReapplyConverges16823(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	cfg := hostInboundTestConfig()
 
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	d := &Daemon{applySem: semaphore.NewWeighted(1)} // #17861: recheck takes applySem
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("step 1 (install): %v", err)
 	}
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, nil },
 		tableEnforcing:  func(string) (bool, error) { return false, nil },
 	}
@@ -268,7 +268,7 @@ func TestKernelTruthFlushThenSuccessfulReapplyConverges16823(t *testing.T) {
 	}
 
 	var fenceCalls int
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		coldBootFence: func(xnft.FenceSpec) error { fenceCalls++; return nil },
 	}
 	if err := d.applyHostInboundFilter(cfg); err != nil {
@@ -293,8 +293,8 @@ func TestKernelTruthFlushThenSuccessfulReapplyConverges16823(t *testing.T) {
 // is gone, and retains both when the gap table still stands (partial
 // flush) or cannot be read.
 func TestKernelTruthDriftClearsGapMarkerWhenGapTableGone16823(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 
 	newDriftGapDaemon := func() *Daemon {
 		d := hostDriftDaemon15264()
@@ -306,7 +306,7 @@ func TestKernelTruthDriftClearsGapMarkerWhenGapTableGone16823(t *testing.T) {
 
 	t.Run("gap gone clears marker and specs", func(t *testing.T) {
 		d := newDriftGapDaemon()
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			tableDropsInput: func(string) (bool, error) { return false, nil },
 			tableEnforcing:  func(string) (bool, error) { return false, nil },
 		}
@@ -321,7 +321,7 @@ func TestKernelTruthDriftClearsGapMarkerWhenGapTableGone16823(t *testing.T) {
 
 	t.Run("gap standing retains marker and specs", func(t *testing.T) {
 		d := newDriftGapDaemon()
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			tableDropsInput: func(string) (bool, error) { return false, nil },
 			tableEnforcing: func(name string) (bool, error) {
 				return name == xnft.HostInboundGapTableName, nil
@@ -342,7 +342,7 @@ func TestKernelTruthDriftClearsGapMarkerWhenGapTableGone16823(t *testing.T) {
 
 	t.Run("gap read error retains marker", func(t *testing.T) {
 		d := newDriftGapDaemon()
-		nftInstaller = &fakeNftInstaller{
+		nftInstallerImpl = &fakeNftInstaller{
 			tableDropsInput: func(string) (bool, error) { return false, nil },
 			tableEnforcing: func(name string) (bool, error) {
 				if name == xnft.HostInboundGapTableName {
@@ -362,8 +362,8 @@ func TestKernelTruthDriftClearsGapMarkerWhenGapTableGone16823(t *testing.T) {
 // latch clear, a heal re-arms the one-shot Warn, and a second flush warns
 // again (exactly once).
 func TestKernelTruthDriftWarnRearmsAfterHeal16823(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := hostDriftDaemon15264()
 	flushed := &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, nil },
@@ -374,7 +374,7 @@ func TestKernelTruthDriftWarnRearmsAfterHeal16823(t *testing.T) {
 	buf, restore := captureSlog(t)
 	defer restore()
 
-	nftInstaller = flushed
+	nftInstallerImpl = flushed
 	d.recheckHostKernelTruth15264(time.Now())
 	d.recheckHostKernelTruth15264(time.Now())
 	if got := strings.Count(buf.String(), "marking applied state stale"); got != 1 {
@@ -384,13 +384,13 @@ func TestKernelTruthDriftWarnRearmsAfterHeal16823(t *testing.T) {
 	// Heal: a successful real install clears staleness; the next clean
 	// pass re-arms the de-dupe.
 	d.noteHostInboundApplySucceeded()
-	nftInstaller = present
+	nftInstallerImpl = present
 	d.recheckHostKernelTruth15264(time.Now())
 	if d.hostDriftNoticed15264.Load() {
 		t.Fatal("clean pass after heal must re-arm the drift warn")
 	}
 
-	nftInstaller = flushed
+	nftInstallerImpl = flushed
 	d.recheckHostKernelTruth15264(time.Now())
 	if got := strings.Count(buf.String(), "marking applied state stale"); got != 2 {
 		t.Fatalf("second flush must warn again (total 2), got %d:\n%s", got, buf.String())
@@ -413,8 +413,8 @@ func TestKernelTruthDriftWarnRearmsAfterHeal16823(t *testing.T) {
 // post-fix (the probe holds applySem across its whole pass, so the clears
 // complete before the publication, which supersedes them).
 func TestKernelTruthDriftClearSparesConcurrentFreshApply17861(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := hostDriftDaemon15264()
 	// Retention state of the FLUSHED generation — what the recheck may clear.
 	d.hostInboundCoveredAddrs = map[string]struct{}{hostInboundDropAddrKey('4', "198.51.100.7"): {}}
@@ -428,7 +428,7 @@ func TestKernelTruthDriftClearSparesConcurrentFreshApply17861(t *testing.T) {
 	// the issue's window — observation complete, clears not yet run.
 	inProbe := make(chan struct{})
 	resume := make(chan struct{})
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		tableDropsInput: func(string) (bool, error) { return false, nil },
 		tableEnforcing: func(name string) (bool, error) {
 			if name == xnft.HostInboundTableName {

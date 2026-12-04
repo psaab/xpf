@@ -16,9 +16,9 @@ import (
 
 func newGuardedDaemon16703(t *testing.T, fake *guardedFake14696) (*Daemon, *ipsecCaptureRuntime, *ipsecCaptureRuntime) {
 	t.Helper()
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
-	nftInstaller = fake
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
+	nftInstallerImpl = fake
 	old := &ipsecCaptureRuntime{}
 	staged := stagedIpsecCaptureRuntime9506(t)
 	d := &Daemon{ipsecCapture: old, ipsecCaptureStaged: staged, ipsecCaptureStagePending: true}
@@ -110,9 +110,9 @@ func TestGuardedFailureBeforeDrainKeepsOldActor17750(t *testing.T) {
 	fake := &preDrainGuardFailureInstaller17750{guardedErr: errors.New("quarantine guard install failed")}
 	fake.quarantineVerify = func() error { return errors.New("guard table missing") }
 	fake.quarantineGuard = func(xnft.IpsecDivertSpec) error { return errors.New("guard install failed") }
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
-	nftInstaller = fake
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
+	nftInstallerImpl = fake
 
 	old := stagedIpsecCaptureRuntime9506(t)
 	if err := old.actor.Start(); err != nil {

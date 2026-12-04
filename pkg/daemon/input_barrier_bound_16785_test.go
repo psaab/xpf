@@ -104,10 +104,10 @@ func withLANRow16785(t *testing.T) []dpuserspace.InterfaceSnapshot {
 // test without the address-expectation gate retains the barrier here
 // (removes=0, handoffDone=false) while the apply returns nil.
 func TestEarlyInputPDOnlyZonedHandsOff16785(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	snaps := withLANRow16785(t)
 	cfg := pdOnlyZonedConfig16785(t)
 	if hostInboundHasPendingEnforcingIntentFromSnapshots(cfg, snaps) {
@@ -145,9 +145,9 @@ func TestEarlyInputPDOnlyZonedHandsOff16785(t *testing.T) {
 // hands off once the bound expires, without any lease landing.
 // FAIL-ON-REVERT: removing the bound leaves removes=0 after expiry.
 func TestEarlyInputNeverLeasingZonedBound16785(t *testing.T) {
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	origBound := earlyInputPendingHandoffBound
-	t.Cleanup(func() { nftInstaller = orig; earlyInputPendingHandoffBound = origBound })
+	t.Cleanup(func() { nftInstallerImpl = orig; earlyInputPendingHandoffBound = origBound })
 	earlyInputPendingHandoffBound = time.Minute
 
 	for _, tc := range []struct {
@@ -159,7 +159,7 @@ func TestEarlyInputNeverLeasingZonedBound16785(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeNftInstaller{}
-			nftInstaller = fake
+			nftInstallerImpl = fake
 			snaps := withLANRow16785(t)
 			cfg := tc.cfg(t)
 			if !hostInboundHasPendingEnforcingIntentFromSnapshots(cfg, snaps) {

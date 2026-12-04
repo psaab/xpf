@@ -123,7 +123,7 @@ func TestFirstCommitRollbackRetiresOwnedHostAuth12169(t *testing.T) {
 	// --- nft: record every table teardown; the abandoned commit's
 	// host-inbound + lo0 tables must both be deleted. Keep all kernel and
 	// lifeline observation seams hermetic.
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	var deleted, nftEvents []string
 	nftFake := &fakeNftInstaller{
 		del: func(name string) error {
@@ -136,8 +136,8 @@ func TestFirstCommitRollbackRetiresOwnedHostAuth12169(t *testing.T) {
 			return nil
 		},
 	}
-	nftInstaller = nftFake
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	nftInstallerImpl = nftFake
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 	origMarker := EarlyInputHandoffMarkerPath
 	EarlyInputHandoffMarkerPath = filepath.Join(root, "early-input-handoff.done")
 	t.Cleanup(func() { EarlyInputHandoffMarkerPath = origMarker })
@@ -359,7 +359,7 @@ func isolateFirstCommitRollbackHostAuth12169(t *testing.T) {
 	origSudoers, origSudoersValidate := sudoersDir, validateSudoersFile
 	origSSHDPath, origSSHDReload, origSSHDValidate := sshdConfPath, sshdReloadCmd, sshdValidateCmd
 	origChownSSHDir := chownSSHDir
-	origInstaller, origBarrierPath := nftInstaller, EarlyInputHandoffMarkerPath
+	origInstaller, origBarrierPath := nftInstallerImpl, EarlyInputHandoffMarkerPath
 	origSnapshots := sampleHostInboundSnapshots
 	origDetect, origRecord := detectLifelineInterfaceFn, lifelineRecordNameFn
 
@@ -371,7 +371,7 @@ func isolateFirstCommitRollbackHostAuth12169(t *testing.T) {
 	sudoersDir = filepath.Join(root, "sudoers.d")
 	sshdConfPath = filepath.Join(root, "sshd_config.d", "00-xpf.conf")
 	EarlyInputHandoffMarkerPath = filepath.Join(root, "early-input-handoff.done")
-	nftInstaller = noopNftInstaller{}
+	nftInstallerImpl = noopNftInstaller{}
 	sampleHostInboundSnapshots = func(*config.Config) []dpuserspace.InterfaceSnapshot { return nil }
 	detectLifelineInterfaceFn = func() (string, bool, error) { return "", false, nil }
 	lifelineRecordNameFn = func() (string, bool) { return "", false }
@@ -404,7 +404,7 @@ func isolateFirstCommitRollbackHostAuth12169(t *testing.T) {
 		sudoersDir, validateSudoersFile = origSudoers, origSudoersValidate
 		sshdConfPath, sshdReloadCmd, sshdValidateCmd = origSSHDPath, origSSHDReload, origSSHDValidate
 		chownSSHDir = origChownSSHDir
-		nftInstaller, EarlyInputHandoffMarkerPath = origInstaller, origBarrierPath
+		nftInstallerImpl, EarlyInputHandoffMarkerPath = origInstaller, origBarrierPath
 		sampleHostInboundSnapshots = origSnapshots
 		detectLifelineInterfaceFn, lifelineRecordNameFn = origDetect, origRecord
 	})

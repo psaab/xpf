@@ -80,7 +80,7 @@ import (
 
 var hostKernelTruthInterval15264 = 30 * time.Second
 
-// The kernel readback seam is nftInstaller, like every other nft read in
+// The kernel readback seam is nftInst(), like every other nft read in
 // this package; tests script it via fakeNftInstaller.
 
 // recheckHostKernelTruth15264 performs one kernel-truth pass. now is the
@@ -93,7 +93,7 @@ var hostKernelTruthInterval15264 = 30 * time.Second
 // semaphore from there, and the next tick of a still-running daemon
 // re-probes.
 func (d *Daemon) recheckHostKernelTruth15264(now time.Time) {
-	if d == nil || nftInstaller == nil {
+	if d == nil || nftInst() == nil {
 		return
 	}
 	if err := d.applySem.Acquire(d.applyCancelCtx(), 1); err != nil {
@@ -111,7 +111,7 @@ func (d *Daemon) recheckHostKernelTruth15264(now time.Time) {
 	// successful real install or a daemon teardown clears it, so the
 	// warn de-dupe and the never-established no-probe property both hold.
 	if d.hostInboundEstablished15264.Load() {
-		drops, err := nftInstaller.TableDropsInput(xnft.HostInboundTableName)
+		drops, err := nftInst().TableDropsInput(xnft.HostInboundTableName)
 		switch {
 		case err != nil:
 			// Unreadable proves nothing; stay Current (counted below).
@@ -123,7 +123,7 @@ func (d *Daemon) recheckHostKernelTruth15264(now time.Time) {
 			// an empty shell (drift) or a program-only generation whose
 			// DROPs live in subchains (legitimate). TableEnforcing
 			// separates them: a program-only table still has rules.
-			enforcing, enErr := nftInstaller.TableEnforcing(xnft.HostInboundTableName)
+			enforcing, enErr := nftInst().TableEnforcing(xnft.HostInboundTableName)
 			if enErr != nil {
 				unreadable = append(unreadable, fmt.Errorf("%s enforcing: %w", xnft.HostInboundTableName, enErr))
 			}
@@ -151,7 +151,7 @@ func (d *Daemon) recheckHostKernelTruth15264(now time.Time) {
 				// fence replaces the MAIN table, so it shares the main
 				// table's fate and needs no separate probe.
 				if d.hostInboundGapFenceActive.Load() {
-					if gapEnforcing, gapErr := nftInstaller.TableEnforcing(xnft.HostInboundGapTableName); gapErr == nil && !gapEnforcing {
+					if gapEnforcing, gapErr := nftInst().TableEnforcing(xnft.HostInboundGapTableName); gapErr == nil && !gapEnforcing {
 						d.hostInboundGapFenceActive.Store(false)
 						d.hostInboundGapFenceSpec = nil
 						d.hostInboundPreActivationFence = nil
@@ -172,7 +172,7 @@ func (d *Daemon) recheckHostKernelTruth15264(now time.Time) {
 	// A standing fence (lo0Enforced false) is not probed: it is already
 	// reported as not-a-real-filter.
 	if d.lo0Enforced.Load() {
-		enforcing, err := nftInstaller.TableEnforcing(xnft.Lo0TableName)
+		enforcing, err := nftInst().TableEnforcing(xnft.Lo0TableName)
 		if err != nil {
 			unreadable = append(unreadable, fmt.Errorf("%s enforcing: %w", xnft.Lo0TableName, err))
 		}

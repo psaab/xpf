@@ -20,9 +20,9 @@ import (
 func withBarrierRecorder(t *testing.T) *fakeNftInstaller {
 	t.Helper()
 	f := &fakeNftInstaller{}
-	prev := nftInstaller
-	nftInstaller = f
-	t.Cleanup(func() { nftInstaller = prev })
+	prev := nftInstallerImpl
+	nftInstallerImpl = f
+	t.Cleanup(func() { nftInstallerImpl = prev })
 	return f
 }
 

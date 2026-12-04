@@ -382,7 +382,7 @@ func TestSupersededMidOwnerRootKeys15539(t *testing.T) {
 // --- nft installs (:241 InstallLo0, :909 InstallHostInbound, deletes) ---
 
 func TestSupersededMidOwnerNFTInstall15539(t *testing.T) {
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	fake := &fakeNftInstaller{}
 	var lo0Calls, hostInboundCalls, deleteCalls int
 	release := make(chan struct{})
@@ -398,8 +398,8 @@ func TestSupersededMidOwnerNFTInstall15539(t *testing.T) {
 	fake.lo0 = func(xnft.Lo0FilterSpec) error { lo0Calls++; block(); return nil }
 	fake.hostInbound = func(xnft.HostInboundSpec) error { hostInboundCalls++; return nil }
 	fake.del = func(string) error { deleteCalls++; return nil }
-	nftInstaller = fake
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	nftInstallerImpl = fake
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 
 	d := &Daemon{}
 	gen := beginHostAuthAuthority14969()
@@ -408,7 +408,7 @@ func TestSupersededMidOwnerNFTInstall15539(t *testing.T) {
 		errCh <- runWithHostAuthGeneration14969(gen, func() error {
 			// Direct guarded-installer call: the seam an owner reaches
 			// after rendering (applyLo0Filter:241 shape).
-			_, err := hostAuthNftInstaller14969().InstallLo0(xnft.Lo0FilterSpec{})
+			_, err := nftInst().InstallLo0(xnft.Lo0FilterSpec{})
 			return err
 		})
 	}()
@@ -441,7 +441,7 @@ func TestSupersededMidOwnerNFTInstall15539(t *testing.T) {
 		defer close(done)
 		_ = runWithHostAuthGeneration14969(gen2, func() error {
 			beginHostAuthAuthority14969()
-			delErr = hostAuthNftInstaller14969().DeleteTable(xnft.Lo0TableName)
+			delErr = nftInst().DeleteTable(xnft.Lo0TableName)
 			return delErr
 		})
 	}()
@@ -461,7 +461,7 @@ func TestSupersededMidOwnerNFTInstall15539(t *testing.T) {
 		defer close(done3)
 		_ = runWithHostAuthGeneration14969(gen3, func() error {
 			beginHostAuthAuthority14969()
-			hiErr = hostAuthNftInstaller14969().InstallHostInbound(xnft.HostInboundSpec{})
+			hiErr = nftInst().InstallHostInbound(xnft.HostInboundSpec{})
 			return hiErr
 		})
 	}()
@@ -474,13 +474,13 @@ func TestSupersededMidOwnerNFTInstall15539(t *testing.T) {
 	}
 
 	// Control: current generation installs/deletes normally.
-	if _, err := hostAuthNftInstaller14969().InstallLo0(xnft.Lo0FilterSpec{}); err != nil {
+	if _, err := nftInst().InstallLo0(xnft.Lo0FilterSpec{}); err != nil {
 		t.Fatalf("control InstallLo0 = %v", err)
 	}
-	if err := hostAuthNftInstaller14969().InstallHostInbound(xnft.HostInboundSpec{}); err != nil {
+	if err := nftInst().InstallHostInbound(xnft.HostInboundSpec{}); err != nil {
 		t.Fatalf("control InstallHostInbound = %v", err)
 	}
-	if err := hostAuthNftInstaller14969().DeleteTable(xnft.Lo0TableName); err != nil {
+	if err := nftInst().DeleteTable(xnft.Lo0TableName); err != nil {
 		t.Fatalf("control DeleteTable = %v", err)
 	}
 	_ = entered

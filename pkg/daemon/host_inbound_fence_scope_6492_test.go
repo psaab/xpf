@@ -25,12 +25,12 @@ func fenceScopeInstaller(t *testing.T, cfg *config.Config) (xnft.FenceSpec, int)
 	injected := errors.New("nftables: injected cold-boot lo0 failure")
 	var spec xnft.FenceSpec
 	calls := 0
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0:              func(xnft.Lo0FilterSpec) error { return injected },
 		lo0ColdBootFence: func(s xnft.FenceSpec) error { spec = s; calls++; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	if d.lo0Enforced.Load() {
@@ -189,12 +189,12 @@ func TestStickyReRenderNeverFencesLifelineShared6492(t *testing.T) {
 
 	injected := errors.New("nftables: persistent lo0 install failure (degraded boot)")
 	var specs []xnft.FenceSpec
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0:              func(xnft.Lo0FilterSpec) error { return injected },
 		lo0ColdBootFence: func(s xnft.FenceSpec) error { specs = append(specs, s); return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	const rounds = 4

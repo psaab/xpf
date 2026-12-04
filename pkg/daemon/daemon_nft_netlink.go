@@ -25,17 +25,19 @@ import (
 	xnft "github.com/psaab/xpf/pkg/nftables"
 )
 
-// nftInstaller is the netlink host-inbound / lo0 / fence installer seam (#6387
-// PR-3). Production installs every host-inbound / lo0 / cold-boot-fence /
-// gap-fence ruleset AND every table teardown through the google/nftables netlink
-// API, so a node needs only the kernel nf_tables MODULE — never the `nft` BINARY
-// (the #6387 fw1 trap). It is a package var so the fail-closed regression tests
-// inject an install/teardown failure through a fake Installer without a live
-// kernel: this is the SINGLE failure-injection seam that replaces the pre-PR-3
-// nftApplyPayload / nftDeleteTable stub seam (all five kernel-touching ops —
-// real install, cold-boot fence, gap fence, lo0 install, table delete — share
-// it, so a netlink install failure still fails the commit closed, invariant H7).
-var nftInstaller xnft.Installer = xnft.NewNetlinkInstaller()
+// nftInstallerImpl is the raw netlink host-inbound / lo0 / fence installer
+// backing seam (#6387 PR-3, privatized in #17319). Production installs every
+// host-inbound / lo0 / cold-boot-fence / gap-fence ruleset AND every table
+// teardown through the google/nftables netlink API, so a node needs only the
+// kernel nf_tables MODULE — never the `nft` BINARY (the #6387 fw1 trap).
+//
+// Production code MUST NOT reference nftInstallerImpl directly; every call
+// site goes through nftInst() (daemon_nft.go), which wraps it in
+// guardedNftInstaller14969 so no mutating nftables operation can bypass the
+// #14969/#15539/#17319 host-auth generation fence. Only nftInst() and unit
+// tests (for failure injection via fakeNftInstaller) touch this package var;
+// TestNftInstallerSingleGuardedAccessor17319 enforces this at the AST level.
+var nftInstallerImpl xnft.Installer = xnft.NewNetlinkInstaller()
 
 // nftProbeAvailable functionally probes whether the kernel nf_tables subsystem is
 // usable (#6387 §12.5). It is a package var so tests can force "available" and

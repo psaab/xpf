@@ -112,10 +112,10 @@ func TestApplyConfigLockedRunsHostAuthCloseoutOnNonCancelDataplaneAbortAndBootst
 	t.Run("dataplane abort", func(t *testing.T) {
 		installFakeNetworkctl(t)
 
-		orig := nftInstaller
+		orig := nftInstallerImpl
 		inst := &closeoutInstaller14356{}
-		nftInstaller = inst
-		defer func() { nftInstaller = orig }()
+		nftInstallerImpl = inst
+		defer func() { nftInstallerImpl = orig }()
 
 		// Script a newcomer address so applyHostInboundPreNetworkdAddressFence
 		// installs the preactivation fence before the abort (mirrors the
@@ -179,10 +179,10 @@ func TestApplyConfigLockedRunsHostAuthCloseoutOnNonCancelDataplaneAbortAndBootst
 	t.Run("bootstrap error", func(t *testing.T) {
 		installFakeNetworkctl(t)
 
-		orig := nftInstaller
+		orig := nftInstallerImpl
 		inst := &closeoutInstaller14356{refuseBarrier: true}
-		nftInstaller = inst
-		defer func() { nftInstaller = orig }()
+		nftInstallerImpl = inst
+		defer func() { nftInstallerImpl = orig }()
 
 		sentinel, _ := stageRootAuthEnv(t, "$6$old14356salt$oldroot")
 
@@ -249,10 +249,10 @@ func TestApplyConfigLockedRunsHostAuthCloseoutOnEarliestPostPromotionErrors(t *t
 	t.Run("early input protection refusal", func(t *testing.T) {
 		installFakeNetworkctl(t)
 
-		orig := nftInstaller
+		orig := nftInstallerImpl
 		inst := &closeoutInstaller14356{failLifeline: true}
-		nftInstaller = inst
-		defer func() { nftInstaller = orig }()
+		nftInstallerImpl = inst
+		defer func() { nftInstallerImpl = orig }()
 
 		sentinel, _ := stageRootAuthEnv(t, "$6$old14356salt$oldroot")
 
@@ -278,10 +278,10 @@ func TestApplyConfigLockedRunsHostAuthCloseoutOnEarliestPostPromotionErrors(t *t
 	t.Run("preactivation fence install failure", func(t *testing.T) {
 		installFakeNetworkctl(t)
 
-		orig := nftInstaller
+		orig := nftInstallerImpl
 		inst := &closeoutInstaller14356{failGap: true}
-		nftInstaller = inst
-		defer func() { nftInstaller = orig }()
+		nftInstallerImpl = inst
+		defer func() { nftInstallerImpl = orig }()
 
 		// #19102: cfg below carries rootAuthCloseoutCfg(rootAuthCloseoutHash),
 		// so root-auth must point at a throwaway identity DB and fake chpasswd

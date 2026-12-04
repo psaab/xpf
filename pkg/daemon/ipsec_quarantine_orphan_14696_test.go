@@ -30,11 +30,11 @@ func (g *guardedFake14696) InstallIpsecDivertWithDrain(spec xnft.IpsecDivertSpec
 }
 
 func TestIpsecQuarantineOrphanEmptyStageCommitRemoves14696(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	injected := errors.New("guarded transition failed")
 	fake := &guardedFake14696{guardedErr: injected}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 
 	old := &ipsecCaptureRuntime{}
 	staged := stagedIpsecCaptureRuntime9506(t)
@@ -70,11 +70,11 @@ func TestIpsecQuarantineOrphanEmptyStageCommitRemoves14696(t *testing.T) {
 }
 
 func TestIpsecQuarantineOrphanShutdownRemoves14696(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	injected := errors.New("guarded transition failed")
 	fake := &guardedFake14696{guardedErr: injected}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 
 	old := &ipsecCaptureRuntime{}
 	staged := stagedIpsecCaptureRuntime9506(t)

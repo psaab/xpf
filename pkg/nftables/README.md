@@ -22,7 +22,7 @@ the counter READERS the observability surface scrapes.
 The `Installer` interface (`netlink_installer.go`) is the concrete
 injection seam covering every kernel-touching host-inbound / lo0 / fence
 operation. Since #6387 PR-3 it is the PRODUCTION path: `pkg/daemon`
-(`daemon_nft_netlink.go`) drives it via the `nftInstaller` package var
+(`daemon_nft_netlink.go` / `daemon_nft.go`) drives it via the guarded `nftInst()` accessor (wrapping `nftInstallerImpl`)
 instead of the exec-`nft` package vars (`nftApplyPayload` /
 `nftDeleteTable`, now retained only as the parity-CI ORACLE), so a node
 needs the kernel `nf_tables` MODULE but no `nft` BINARY:

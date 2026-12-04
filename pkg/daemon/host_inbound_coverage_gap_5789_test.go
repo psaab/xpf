@@ -34,12 +34,12 @@ import (
 // without touching the retained table. Reverting the day-2 coverage-gap branch
 // leaves the new address fail-open (no gap payload) → RED.
 func TestHostInboundCoverageGapFencesNewAddressAfterFailedRerender_5789(t *testing.T) {
-	orig := nftInstaller
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	defer func() { nftInstallerImpl = orig }()
 
 	// Step 1: enforceable config with wan addrs 172.16.50.8 / 2001:db8:50::8 —
 	// real install succeeds → coverage recorded.
-	nftInstaller = &fakeNftInstaller{} // all succeed
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {
 		t.Fatalf("step 1 (install): %v", err)
@@ -59,7 +59,7 @@ func TestHostInboundCoverageGapFencesNewAddressAfterFailedRerender_5789(t *testi
 	injected := errors.New("nftables: rerender failed")
 	var realCalls, gapCalls int
 	var gapSpec xnft.GapFenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { realCalls++; return injected }, // real ruleset fails
 		gapFence:    func(spec xnft.GapFenceSpec) error { gapCalls++; gapSpec = spec; return nil },
 	}
@@ -114,8 +114,8 @@ func TestHostInboundCoverageGapFencesNewAddressAfterFailedRerender_5789(t *testi
 // case (gap install also fails) is now retried by the scoped #11497 owner;
 // see TestDoubleNftFailAutoConverges11497.
 func TestVRFLeaseWindowBoundedByGapAfterFailedRerender10751(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	cfg := &config.Config{}
 	cfg.Interfaces.Interfaces = map[string]*config.InterfaceConfig{
 		"ge-0/0/0": {Name: "ge-0/0/0", Units: map[int]*config.InterfaceUnit{0: {Number: 0}}},
@@ -128,7 +128,7 @@ func TestVRFLeaseWindowBoundedByGapAfterFailedRerender10751(t *testing.T) {
 
 	// Step 1: sibling zoned+addressed (enforcement on), VRF unit unleased.
 	var specs []xnft.HostInboundSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error { specs = append(specs, spec); return nil },
 	}
 	uni := int(netlink.SCOPE_UNIVERSE)
@@ -180,7 +180,7 @@ func TestVRFLeaseWindowBoundedByGapAfterFailedRerender10751(t *testing.T) {
 	injected := errors.New("nftables: VRF-lease rerender failed")
 	var realCalls, gapCalls int
 	var gapSpec xnft.GapFenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { realCalls++; return injected },
 		gapFence:    func(spec xnft.GapFenceSpec) error { gapCalls++; gapSpec = spec; return nil },
 	}
@@ -237,8 +237,8 @@ func TestVRFLeaseWindowBoundedByGapAfterFailedRerender10751(t *testing.T) {
 // fence must protect the new address. This is the case the sticky boolean cannot
 // distinguish (enforced=true, but covered={}).
 func TestHostInboundProgramOnlyThenAddressGapFence_5789(t *testing.T) {
-	orig := nftInstaller
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	defer func() { nftInstallerImpl = orig }()
 
 	unit := &config.InterfaceUnit{Number: 0, DHCP: true} // addressless initially
 	cfg := &config.Config{}
@@ -273,7 +273,7 @@ func TestHostInboundProgramOnlyThenAddressGapFence_5789(t *testing.T) {
 
 	// Step 1: program-only real install (no address drops) succeeds → enforced
 	// true, covered EMPTY.
-	nftInstaller = &fakeNftInstaller{} // all succeed
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("step 1 (program-only install): %v", err)
 	}
@@ -289,7 +289,7 @@ func TestHostInboundProgramOnlyThenAddressGapFence_5789(t *testing.T) {
 	injected := errors.New("nftables: issue 5789 program-then-address failure")
 	var gapCalls int
 	var gapSpec xnft.GapFenceSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return injected }, // real ruleset fails
 		gapFence:    func(spec xnft.GapFenceSpec) error { gapCalls++; gapSpec = spec; return nil },
 	}
@@ -315,11 +315,11 @@ func TestHostInboundProgramOnlyThenAddressGapFence_5789(t *testing.T) {
 // (the atomic-untouched table still protects everything). If the coverage check
 // were wrong (always treating enforced as stale) this would spuriously fence.
 func TestHostInboundFullyCoveredFailedRerenderNoGap_5789(t *testing.T) {
-	orig := nftInstaller
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	defer func() { nftInstallerImpl = orig }()
 
 	// Install once (coverage = the wan addrs).
-	nftInstaller = &fakeNftInstaller{} // all succeed
+	nftInstallerImpl = &fakeNftInstaller{} // all succeed
 	d := &Daemon{}
 	cfg := hostInboundTestConfig()
 	if err := d.applyHostInboundFilter(cfg); err != nil {
@@ -329,7 +329,7 @@ func TestHostInboundFullyCoveredFailedRerenderNoGap_5789(t *testing.T) {
 	// Same config, real rerender fails, but coverage is COMPLETE → no gap.
 	injected := errors.New("nftables: transient failure, same address set")
 	var realCalls, gapCalls int
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { realCalls++; return injected },
 		gapFence: func(xnft.GapFenceSpec) error {
 			gapCalls++
@@ -353,12 +353,12 @@ func TestHostInboundFullyCoveredFailedRerenderNoGap_5789(t *testing.T) {
 // gap table, so a later enforceable generation whose first real load fails takes
 // the cold-boot fence (there is no retained table to cover anything).
 func TestHostInboundTeardownClearsCoverageAndGap_5789(t *testing.T) {
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	deleted := map[string]bool{}
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		del: func(name string) error { deleted[name] = true; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	if err := d.applyHostInboundFilter(hostInboundTestConfig()); err != nil {

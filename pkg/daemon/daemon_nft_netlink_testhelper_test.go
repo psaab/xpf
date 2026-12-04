@@ -7,11 +7,11 @@ package daemon
 // seam the plan §12.4 requires, covering every kernel-touching op (real
 // host-inbound install, cold-boot fence, gap fence, lo0 install, table delete).
 //
-// A package init() also installs a NO-OP nftInstaller as the default for the whole
+// A package init() also installs a NO-OP nftInstallerImpl as the default for the whole
 // daemon test binary, so the many tests that drive applyConfigLocked / applyConfig
 // (and thus the host-inbound + lo0 apply tail) do not shell out to a real kernel
 // nf_tables subsystem; a test that asserts a specific fail-closed behavior
-// overrides nftInstaller with a fakeNftInstaller and restores it. It also forces
+// overrides nftInstallerImpl with a fakeNftInstaller and restores it. It also forces
 // nftProbeAvailable to "available" so the nf_tables-unavailable classification
 // unit tests. And it redirects the #10751 handoff + first-apply markers
 // into a temp dir: marker writes are durable (a failed first handoff write
@@ -28,7 +28,7 @@ import (
 func init() {
 	// Default every daemon unit test to a no-op installer (production defaults to
 	// the real netlink installer). Fail-closed tests override per-test.
-	nftInstaller = noopNftInstaller{}
+	nftInstallerImpl = noopNftInstaller{}
 	// Classification defaults to "subsystem available" so tagNftInstallErr does not
 	// probe a real socket and does not tag an injected non-nf_tables failure.
 	nftProbeAvailable = func() error { return nil }

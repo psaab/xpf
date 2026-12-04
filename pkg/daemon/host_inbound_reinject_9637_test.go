@@ -409,10 +409,10 @@ func TestHostInboundReinjectTunName9637(t *testing.T) {
 // setters live at the single ApplyConfig call site; this test pins the render
 // side of that contract.
 func TestHostInboundReinjectFreshGateWiring9637(t *testing.T) {
-	origInst := nftInstaller
-	defer func() { nftInstaller = origInst }()
+	origInst := nftInstallerImpl
+	defer func() { nftInstallerImpl = origInst }()
 	var got []xnft.HostInboundSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(spec xnft.HostInboundSpec) error {
 			got = append(got, spec)
 			return nil
@@ -685,15 +685,15 @@ func TestHostInboundReinjectReapplySetsFreshGate9637(t *testing.T) {
 func reinjectProductionHarness9637(t *testing.T, dp *runtimeOnlyApplyTestDP) (*Daemon, *[]xnft.HostInboundSpec) {
 	t.Helper()
 	installFakeNetworkctl(t)
-	orig := nftInstaller
+	orig := nftInstallerImpl
 	var got []xnft.HostInboundSpec
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(s xnft.HostInboundSpec) error {
 			got = append(got, s)
 			return nil
 		},
 	}
-	t.Cleanup(func() { nftInstaller = orig })
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	d := &Daemon{
 		networkd: networkd.NewInDir(t.TempDir()),
 		store:    newConfigStore(t, filepath.Join(t.TempDir(), "config.db")),

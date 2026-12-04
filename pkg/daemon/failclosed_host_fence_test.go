@@ -49,9 +49,9 @@ func withFailClosedBootLifelineFile(t *testing.T) {
 // withFailClosedBootNft installs a recording fake nft installer.
 func withFailClosedBootNft(t *testing.T, fake *fakeNftInstaller) {
 	t.Helper()
-	prev := nftInstaller
-	nftInstaller = fake
-	t.Cleanup(func() { nftInstaller = prev })
+	prev := nftInstallerImpl
+	nftInstallerImpl = fake
+	t.Cleanup(func() { nftInstallerImpl = prev })
 }
 
 func failClosedBootTestLink(name string, loopback bool) *testLink {

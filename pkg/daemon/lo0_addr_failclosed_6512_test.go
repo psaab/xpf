@@ -13,11 +13,11 @@ import (
 // production builder FAILS CLOSED on a malformed address token; this half proves
 // the token actually REACHES that builder on the production path and that a
 // failed install is handled fail-closed. The seam between the halves is
-// nftInstaller.InstallLo0, the injection point #6387 PR-3 established for every
+// nftInstallerImpl.InstallLo0, the injection point #6387 PR-3 established for every
 // fail-closed lo0/host-inbound regression test.
 //
 // Production call path: applyLo0Filter -> toNftLo0Spec ->
-// nftInstaller.InstallLo0(spec) -> buildLo0FilterNetlink -> lo0AddrScope ->
+// nftInstallerImpl.InstallLo0(spec) -> buildLo0FilterNetlink -> lo0AddrScope ->
 // filterFamilyAddrs.
 
 // TestMalformedPrefixListEntryReachesLo0Builder6512 pins the reachability half.
@@ -45,11 +45,11 @@ func TestMalformedPrefixListEntryReachesLo0Builder6512(t *testing.T) {
 
 	var got xnft.Lo0FilterSpec
 	calls := 0
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(s xnft.Lo0FilterSpec) error { got = s; calls++; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	if err := d6512().applyLo0Filter(cfg); err != nil {
 		t.Fatalf("applyLo0Filter: %v", err)
@@ -87,12 +87,12 @@ func TestLo0AddressBuildFailureFencesAndSurfaces6512(t *testing.T) {
 	injected := errors.New(`lo0 filter term "block-mgmt" source-address (except=false): malformed address "10.0.0.0/99" (neither an IP nor a CIDR prefix)`)
 
 	fences := 0
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0:              func(xnft.Lo0FilterSpec) error { return injected },
 		lo0ColdBootFence: func(xnft.FenceSpec) error { fences++; return nil },
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := d6512()
 	err := d.applyLo0Filter(cfg)

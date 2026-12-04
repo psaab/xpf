@@ -166,8 +166,8 @@ func TestLo0FilterApplyFailureSurfaced(t *testing.T) {
 
 	injected := errors.New("nftables: lo0 rule load failed")
 	var called bool
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		lo0: func(spec xnft.Lo0FilterSpec) error {
 			called = true
 			// Sanity: the spec fed to the installer must carry the configured lo0
@@ -178,7 +178,7 @@ func TestLo0FilterApplyFailureSurfaced(t *testing.T) {
 			return injected
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	err := d.applyLo0Filter(cfg)
@@ -206,14 +206,14 @@ func TestLo0FilterDeleteFailureSurfaced(t *testing.T) {
 
 	injected := errors.New("nftables: device or resource busy")
 	var gotName string
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{
 		del: func(name string) error {
 			gotName = name
 			return injected
 		},
 	}
-	defer func() { nftInstaller = orig }()
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	err := d.applyLo0Filter(cfg)
@@ -232,9 +232,9 @@ func TestLo0FilterDeleteFailureSurfaced(t *testing.T) {
 // successful apply (configured filter) and a successful/benign teardown (no
 // filter bound) must NOT report a commit failure.
 func TestLo0FilterApplySuccessNoError(t *testing.T) {
-	orig := nftInstaller
-	nftInstaller = &fakeNftInstaller{} // every op succeeds
-	defer func() { nftInstaller = orig }()
+	orig := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{} // every op succeeds
+	defer func() { nftInstallerImpl = orig }()
 
 	d := &Daemon{}
 	if err := d.applyLo0Filter(lo0FilterTestConfig()); err != nil {

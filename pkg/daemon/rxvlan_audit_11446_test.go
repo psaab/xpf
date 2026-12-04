@@ -163,13 +163,13 @@ func TestRxVlanAuditQuarantinesFailedDisableBehindClosedFence11446(t *testing.T)
 	}
 	t.Cleanup(func() { rxVlanAuditLinkByName = oldByName })
 
-	oldInstaller := nftInstaller
+	oldInstaller := nftInstallerImpl
 	installer := &fakeNftInstaller{barrierInstall: func() error {
 		events = append(events, "barrier")
 		return nil
 	}}
-	nftInstaller = installer
-	t.Cleanup(func() { nftInstaller = oldInstaller })
+	nftInstallerImpl = installer
+	t.Cleanup(func() { nftInstallerImpl = oldInstaller })
 
 	disableErr := errors.New("ethtool refused rxvlan off")
 	oldRun := runCommandTimeout
@@ -255,11 +255,11 @@ func TestRxVlanAuditRecoveryDoesNotArmFailedDataplaneStart11446(t *testing.T) {
 	}
 	t.Cleanup(func() { rxVlanAuditLinkSetDown = oldSetDown })
 
-	oldInstaller := nftInstaller
-	nftInstaller = &fakeNftInstaller{barrierInstall: func() error {
+	oldInstaller := nftInstallerImpl
+	nftInstallerImpl = &fakeNftInstaller{barrierInstall: func() error {
 		return errors.New("injected transit barrier failure")
 	}}
-	t.Cleanup(func() { nftInstaller = oldInstaller })
+	t.Cleanup(func() { nftInstallerImpl = oldInstaller })
 
 	disableErr := errors.New("ethtool refused rxvlan off")
 	targetQueries := 0

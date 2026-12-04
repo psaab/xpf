@@ -26,8 +26,8 @@ import (
 // additive gap fence stands, phase 3 heals the real install but fails only
 // the gap-table delete.
 func TestGapDeleteFailureAfterRealInstallReportsFence15221(t *testing.T) {
-	origInstaller := nftInstaller
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	origInstaller := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 	origSample := sampleHostInboundSnapshots
 	t.Cleanup(func() { sampleHostInboundSnapshots = origSample })
 
@@ -60,7 +60,7 @@ func TestGapDeleteFailureAfterRealInstallReportsFence15221(t *testing.T) {
 
 	// Phase 1: real install succeeds.
 	sampleHostInboundSnapshots = func(*config.Config) []dpuserspace.InterfaceSnapshot { return s1 }
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("phase 1 (install): %v", err)
 	}
@@ -75,7 +75,7 @@ func TestGapDeleteFailureAfterRealInstallReportsFence15221(t *testing.T) {
 	// gap fence stands beside the retained table.
 	realErr := errors.New("nftables: real host-inbound load failed")
 	sampleHostInboundSnapshots = func(*config.Config) []dpuserspace.InterfaceSnapshot { return s2 }
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound: func(xnft.HostInboundSpec) error { return realErr },
 	}
 	if err := d.applyHostInboundFilter(cfg); err == nil {
@@ -93,7 +93,7 @@ func TestGapDeleteFailureAfterRealInstallReportsFence15221(t *testing.T) {
 	// the commit errors — never Current with GapFenceActive=false.
 	gapDeleteErr := errors.New("nftables: gap table delete failed")
 	var deletedTables []string
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		del: func(name string) error {
 			deletedTables = append(deletedTables, name)
 			if name == xnft.HostInboundGapTableName {
@@ -134,7 +134,7 @@ func TestGapDeleteFailureAfterRealInstallReportsFence15221(t *testing.T) {
 	// Phase 4 (control): once the delete heals, the next successful real
 	// install retires the fence and the probe clears — no behaviour change
 	// outside the cited mechanism.
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("phase 4 (healed install): %v", err)
 	}
@@ -154,8 +154,8 @@ func TestGapDeleteFailureAfterRealInstallReportsFence15221(t *testing.T) {
 // case (gap delete succeeds after a real install, or no gap ever stood)
 // stays Current with no fence reported.
 func TestGapDeleteSuccessClearsFence15221(t *testing.T) {
-	origInstaller := nftInstaller
-	t.Cleanup(func() { nftInstaller = origInstaller })
+	origInstaller := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = origInstaller })
 	origSample := sampleHostInboundSnapshots
 	t.Cleanup(func() { sampleHostInboundSnapshots = origSample })
 
@@ -177,7 +177,7 @@ func TestGapDeleteSuccessClearsFence15221(t *testing.T) {
 		t.Fatalf("configstore.New: %v", err)
 	}
 	d := &Daemon{applySem: semaphore.NewWeighted(1), store: s}
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	if err := d.applyHostInboundFilter(cfg); err != nil {
 		t.Fatalf("install: %v", err)
 	}

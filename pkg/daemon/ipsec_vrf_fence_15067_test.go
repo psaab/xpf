@@ -107,12 +107,12 @@ func TestIpsecHostFenceRetiresAfterVRFOpen15067(t *testing.T) {
 	vrf, xfrmi, outlet := vrfTopologyLinks15067()
 	stubTopology15067(t, []netlink.Link{xfrmi, vrf, outlet}, map[int]netlink.Link{22: vrf})
 
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
 		hostInputFenceAllLocalAddrs = origCensus
@@ -122,7 +122,7 @@ func TestIpsecHostFenceRetiresAfterVRFOpen15067(t *testing.T) {
 	hostInputFenceConntrackDeleteFilters = func(netlink.InetFamily, ...netlink.CustomConntrackFilter) (uint, error) { return 0, nil }
 	var lastSpec xnft.HostInboundSpec
 	var installs int
-	nftInstaller = &fakeNftInstaller{
+	nftInstallerImpl = &fakeNftInstaller{
 		hostInbound:     func(spec xnft.HostInboundSpec) error { lastSpec = spec; installs++; return nil },
 		overlayReadback: func(xnft.HostInputFenceOverlay) error { return nil },
 	}

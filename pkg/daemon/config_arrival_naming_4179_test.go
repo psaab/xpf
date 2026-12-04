@@ -235,9 +235,9 @@ func TestConfigArrivalRenamingSkippedWhenNotPending(t *testing.T) {
 // errEarlyInputProtectionRefused before any rename is attempted.
 func refuseBarrierForNamingTest10751(t *testing.T) {
 	t.Helper()
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
-	nftInstaller = &fakeNftInstaller{
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
+	nftInstallerImpl = &fakeNftInstaller{
 		earlyInputBarrierPresent:         func() (bool, error) { return false, nil },
 		earlyInputBarrierLifelineInstall: func([]string) error { return errors.New("guard reinstall failed") },
 	}
@@ -290,7 +290,7 @@ func TestBootstrapExitAbortsTakeoverOnBarrierRefusal10751(t *testing.T) {
 	}
 
 	// Heal: the barrier is present again, so the retry takes over.
-	nftInstaller = &fakeNftInstaller{}
+	nftInstallerImpl = &fakeNftInstaller{}
 	if err := d.maybeExitBootstrapOnFirstConfig(standaloneConfig()); err != nil {
 		t.Fatalf("retry after healing err = %v, want nil", err)
 	}

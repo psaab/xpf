@@ -884,12 +884,12 @@ func stagedIpsecCaptureRuntime9506(t *testing.T) *ipsecCaptureRuntime {
 }
 
 func TestCommitIpsecCaptureStageRemoveFailureUsesNftInstaller9506(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{
 		divertRemove: func() error { return errors.New("remove failed") },
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	old := &ipsecCaptureRuntime{}
 	d := &Daemon{ipsecCapture: old, ipsecCaptureStagePending: true}
 	if err := d.commitIpsecCaptureStage(old, nil); err == nil {
@@ -904,12 +904,12 @@ func TestCommitIpsecCaptureStageRemoveFailureUsesNftInstaller9506(t *testing.T) 
 }
 
 func TestCommitIpsecCaptureStageInstallFailureUsesNftInstaller9506(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := &fakeNftInstaller{
 		divertInstall: func(xnft.IpsecDivertSpec) error { return errors.New("install failed") },
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	staged := stagedIpsecCaptureRuntime9506(t)
 	d := &Daemon{ipsecCaptureStaged: staged, ipsecCaptureStagePending: true}
 	if err := d.commitIpsecCaptureStage(nil, staged); err == nil {
@@ -924,10 +924,10 @@ func TestCommitIpsecCaptureStageInstallFailureUsesNftInstaller9506(t *testing.T)
 }
 
 func TestCommitIpsecCaptureStageActorStartFailureRestoresDivert9506(t *testing.T) {
-	orig := nftInstaller
-	t.Cleanup(func() { nftInstaller = orig })
+	orig := nftInstallerImpl
+	t.Cleanup(func() { nftInstallerImpl = orig })
 	fake := new(fakeNftInstaller)
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	staged := stagedIpsecCaptureRuntime9506(t)
 	if err := staged.actor.Start(); err != nil {
 		t.Fatalf("pre-start actor: %v", err)
@@ -974,12 +974,12 @@ func TestIpsecCaptureWitnessUsesD11JoinKey10484(t *testing.T) {
 }
 func newF1CaptureFenceTestEnv(t *testing.T, withCapture bool, removeErr error) (*Daemon, *fakeNftInstaller, *[]string) {
 	t.Helper()
-	origInstaller := nftInstaller
+	origInstaller := nftInstallerImpl
 	origDelete := conntrackDeleteFilters
 	origOverlayDelete := hostInputFenceConntrackDeleteFilters
 	origCensus := hostInputFenceAllLocalAddrs
 	t.Cleanup(func() {
-		nftInstaller = origInstaller
+		nftInstallerImpl = origInstaller
 		conntrackDeleteFilters = origDelete
 		hostInputFenceConntrackDeleteFilters = origOverlayDelete
 		hostInputFenceAllLocalAddrs = origCensus
@@ -1066,7 +1066,7 @@ func newF1CaptureFenceTestEnv(t *testing.T, withCapture bool, removeErr error) (
 		*events = append(*events, "remove")
 		return removeErr
 	}
-	nftInstaller = fake
+	nftInstallerImpl = fake
 	if withCapture {
 		d.ipsecCapture = &ipsecCaptureRuntime{
 			supervisor: supervisor,
