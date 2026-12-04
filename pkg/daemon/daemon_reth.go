@@ -857,6 +857,9 @@ func rethUnitHasIPv6(rethCfg *config.InterfaceConfig, unitNum int) bool {
 // two units share a vlan-id (an invalid config Junos rejects), the lowest
 // unit number wins deterministically and the collision is logged.
 func rethUnitForVlanID(rethCfg *config.InterfaceConfig, vid int) (int, bool) {
+	if rethCfg == nil {
+		return 0, false
+	}
 	found := -1
 	matches := 0
 	for unitNum, unit := range rethCfg.Units {
@@ -951,6 +954,9 @@ func rethSubIfaceVlanID(cfg *config.Config, subName string) (int, bool) {
 				break
 			}
 			prefix = prefix[:dot]
+			if prefix == "" {
+				break
+			}
 			if _, _, ok := config.LookupInterfaceByLinuxName(cfg, prefix); ok {
 				vid, err := strconv.Atoi(subName[len(prefix)+1:])
 				if err != nil || vid <= 0 {
@@ -961,7 +967,7 @@ func rethSubIfaceVlanID(cfg *config.Config, subName string) (int, bool) {
 		}
 	}
 	split := cfg.SplitInterfaceUnitRef(subName)
-	if !split.HasUnit {
+	if !split.HasUnit || split.Base == "" {
 		return 0, false
 	}
 	vid, err := strconv.Atoi(split.UnitTok)

@@ -484,6 +484,70 @@ func (c *Config) SplitInterfaceUnitRef(ref string) InterfaceRefSplit {
 	return splitInterfaceRefWithDeclared(isDeclared, ref)
 }
 
+// ResolveUnitRefByLinuxName resolves a Junos or Linux-spelled interface/unit
+// reference with exact-declared-first precedence (#8994, #9821, #19010),
+// extended with LookupInterfaceByLinuxName (#8829) so slash/dash cross-
+// spellings (e.g. declared "ge-0/0/0.10" referenced as "ge-0-0-0.10" or
+// "ge-0-0-0.10.20", or declared "ge-0-0-0.10" referenced as "ge-0/0/0.10")
+// resolve to the declared stanza key and numeric unit:
+//
+//  1. Exact declared match (exact key or LinuxIfName) -> (declaredKey, 0, true).
+//  2. Canonical alias exact declared match -> (declaredKey, 0, true).
+//  3. Longest declared dot-prefix (exact key or LinuxIfName) + non-negative
+//     integer suffix -> (declaredKey, unit, true); non-numeric or negative
+//     suffix -> (ref, 0, false).
+//  4. Fallback via SplitInterfaceUnitRef (nil-receiver safe): empty base
+//     (leading dot like ".0", ".10") or non-numeric/negative suffix ->
+//     (ref, 0, false).
+//
+// Shared by pkg/config's ip-monitoring strict validator and pkg/cluster's
+// probe interface resolver so commit validation and runtime probing cannot
+// diverge.
+func (c *Config) ResolveUnitRefByLinuxName(ref string) (base string, unit int, validUnit bool) {
+	if ref == "" {
+		return "", 0, false
+	}
+	if c != nil && c.Interfaces.Interfaces != nil {
+		if key, _, ok := LookupInterfaceByLinuxName(c, ref); ok {
+			return key, 0, true
+		}
+		if canon := CanonicalInterfaceUnitRef(ref); canon != ref {
+			if key, _, ok := LookupInterfaceByLinuxName(c, canon); ok {
+				return key, 0, true
+			}
+		}
+		for prefix := ref; ; {
+			dot := strings.LastIndexByte(prefix, '.')
+			if dot < 0 {
+				break
+			}
+			prefix = prefix[:dot]
+			if prefix == "" {
+				break
+			}
+			if key, _, ok := LookupInterfaceByLinuxName(c, prefix); ok {
+				n, err := strconv.Atoi(ref[len(prefix)+1:])
+				if err != nil || n < 0 {
+					return ref, 0, false
+				}
+				return key, n, true
+			}
+		}
+	}
+	split := c.SplitInterfaceUnitRef(ref)
+	if split.Base == "" {
+		return ref, 0, false
+	}
+	if !split.HasUnit {
+		return split.Base, 0, true
+	}
+	n, err := strconv.Atoi(split.UnitTok)
+	if err != nil || n < 0 {
+		return ref, 0, false
+	}
+	return split.Base, n, true
+}
+
 // splitInterfaceRefWithDeclared is SplitInterfaceUnitRef over an abstract
 // declared-name predicate, so AST-side consumers (which hold node names, not
 // a *Config) share the ONE precedence implementation instead of re-deriving
