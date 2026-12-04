@@ -699,8 +699,8 @@ pub(in crate::afxdp) struct BindingLiveState {
     pub(super) neg_neigh_keys: AtomicU64,
     /// #1789: per-binding count of failed USERSPACE_SESSIONS BPF-map
     /// publishes (`publish_live_session_entry` /
-    /// `publish_live_session_key` returning `Err`) on the worker poll
-    /// paths that previously discarded the result with `let _ =`. A
+    /// `publish_session_map_entry_for_session` returning `Err`) on the worker
+    /// poll paths that previously discarded the result with `let _ =`. A
     /// failed publish means the XDP shim never learns the session key
     /// and takes the NO_SESSION degraded path (drop in STRICT mode), so
     /// this is the cause-side signal for rising shim no-session

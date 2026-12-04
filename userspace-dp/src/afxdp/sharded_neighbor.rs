@@ -679,7 +679,7 @@ impl ShardedNeighborMap {
 
     /// Insert `key → val` and return whether the cache changed.
     /// Returns `false` if the key already existed with the same MAC.
-    /// Mirrors `neighbor::update_dynamic_neighbor` semantics.
+    /// Override-unconditional insert; callers must already have applied the solicitation gate.
     pub(crate) fn insert_if_changed(&self, key: (i32, IpAddr), val: NeighborEntry) -> bool {
         // #9893: the Override-unconditional leg of the CAS below. This is
         // used by other RX learns whose protocol allows replacement.

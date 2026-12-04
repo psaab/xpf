@@ -16,7 +16,8 @@ use super::routing_domain_publish_9517_tests::host_bound_key;
 use super::*;
 use crate::afxdp::bpf_map::{
     RECORDER_ONLY_MAP_FD, SessionMapWriteRecord, SteeringHolder, SteeringRowOwners,
-    clear_session_map_writes, session_map_row, session_map_writes,
+    clear_session_map_writes, publish_session_rows, release_session_rows, session_map_row,
+    session_map_writes,
 };
 use crate::session::TunnelDiscriminator;
 
@@ -318,7 +319,7 @@ fn a_row_the_registry_never_saw_is_still_deleted_9560() {
     let owners = SteeringRowOwners::default();
     let key = host_bound_key();
     clear_session_map_writes();
-    delete_live_session_key(steering(&owners), &key, &key);
+    release_session_rows(steering(&owners), &key, std::slice::from_ref(&key));
     let writes = session_map_writes();
     assert_eq!(
         deletes_of(&writes, &key),
@@ -656,12 +657,13 @@ fn a_same_key_replacement_releases_the_predecessors_rows_9560() {
 
 /// #14650 decisive integration cell: two aliased entries share one 40-byte
 /// row, one published REDIRECT and the other PASS_TO_KERNEL through the real
-/// `publish_session_rows` seam (recorder fd). The PASS publish must not leave
-/// the shim row at PASS while the REDIRECT owner survives, and releasing the
-/// PASS owner must restore (write) REDIRECT, not delete the row.
+/// `publish_session_rows` / `release_session_rows` seam (recorder fd). The
+/// PASS publish must not leave the shim row at PASS while the REDIRECT owner
+/// survives, and releasing the PASS owner must restore (write) REDIRECT
+/// exactly once (pinning `release_entry`'s `released` dedup), not delete the
+/// row.
 #[test]
 fn aliased_pass_over_redirect_is_coalesced_and_restored_14650() {
-    use crate::afxdp::bpf_map::{delete_live_session_key, publish_session_map_key};
     let owners = SteeringRowOwners::default();
     let redirect_owner = in_domain(1);
     let pass_owner = in_domain(2);
@@ -674,72 +676,187 @@ fn aliased_pass_over_redirect_is_coalesced_and_restored_14650() {
     // the row key (both encode identically).
     let row_key = redirect_owner.clone();
     clear_session_map_writes();
-    publish_session_map_key(steering(&owners), &row_key, USERSPACE_SESSION_ACTION_REDIRECT, &redirect_owner)
-        .expect("redirect publish");
-    publish_session_map_key(steering(&owners), &row_key, USERSPACE_SESSION_ACTION_PASS_TO_KERNEL, &pass_owner)
-        .expect("pass publish");
+    publish_session_rows(
+        steering(&owners),
+        &redirect_owner,
+        &[(row_key.clone(), USERSPACE_SESSION_ACTION_REDIRECT)],
+    )
+    .expect("redirect publish");
+    publish_session_rows(
+        steering(&owners),
+        &pass_owner,
+        &[(row_key.clone(), USERSPACE_SESSION_ACTION_PASS_TO_KERNEL)],
+    )
+    .expect("pass publish");
     let writes = session_map_writes();
-    let pass_writes = writes.iter().filter(|w| w.value == Some(USERSPACE_SESSION_ACTION_PASS_TO_KERNEL)).count();
+    let pass_writes = writes
+        .iter()
+        .filter(|w| w.value == Some(USERSPACE_SESSION_ACTION_PASS_TO_KERNEL))
+        .count();
     assert_eq!(
         pass_writes, 0,
         "a PASS publish over a shared REDIRECT row must be coalesced to REDIRECT; \
          the shim must never see PASS while a REDIRECT owner survives (#14650). Writes: {writes:?}"
     );
-    // Release the PASS owner: the row must be restored to REDIRECT (a write
-    // of 1), not deleted, and the survivor must still own it.
+    // Release the PASS owner: the row must be restored to REDIRECT (exactly
+    // one write of 1), not deleted, and the survivor must still own it.
     clear_session_map_writes();
-    delete_live_session_key(steering(&owners), &row_key, &pass_owner);
+    release_session_rows(
+        steering(&owners),
+        &pass_owner,
+        std::slice::from_ref(&row_key),
+    );
     let after = session_map_writes();
     assert_eq!(
-        deletes_of(&after, &redirect_owner), 0,
+        deletes_of(&after, &redirect_owner),
+        0,
         "releasing the PASS owner deleted the shared row under the REDIRECT survivor (#14650). Writes: {after:?}"
     );
-    assert!(
-        after.iter().any(|w| w.value == Some(USERSPACE_SESSION_ACTION_REDIRECT)),
-        "releasing the PASS owner must restore REDIRECT for the survivor (#14650). Writes: {after:?}"
+    assert_eq!(
+        after
+            .iter()
+            .filter(|w| w.value == Some(USERSPACE_SESSION_ACTION_REDIRECT))
+            .count(),
+        1,
+        "releasing the PASS owner must restore REDIRECT once for the survivor (#14650). Writes: {after:?}"
     );
     assert_eq!(owners.owner_count(&session_map_row(&redirect_owner)), 1);
 }
 
 /// #14650 reverse order: PASS first, then a REDIRECT publish on the same
-/// aliased row, then the REDIRECT owner releases. The row must end at PASS
-/// for the surviving PASS owner (restored, not deleted, not stuck at
+/// aliased row, then the REDIRECT owner releases through the real
+/// `publish_session_rows` / `release_session_rows` seam. The row must end at
+/// PASS for the surviving PASS owner (restored once, not deleted, not stuck at
 /// REDIRECT).
 #[test]
 fn aliased_redirect_release_restores_pass_for_survivor_14650() {
-    use crate::afxdp::bpf_map::{delete_live_session_key, publish_session_map_key};
     let owners = SteeringRowOwners::default();
     let pass_owner = in_domain(1);
     let redirect_owner = in_domain(2);
     let row_key = pass_owner.clone();
     clear_session_map_writes();
-    publish_session_map_key(
+    publish_session_rows(
         steering(&owners),
-        &row_key,
-        USERSPACE_SESSION_ACTION_PASS_TO_KERNEL,
         &pass_owner,
+        &[(row_key.clone(), USERSPACE_SESSION_ACTION_PASS_TO_KERNEL)],
     )
     .expect("pass publish");
-    publish_session_map_key(
+    publish_session_rows(
         steering(&owners),
-        &row_key,
-        USERSPACE_SESSION_ACTION_REDIRECT,
         &redirect_owner,
+        &[(row_key.clone(), USERSPACE_SESSION_ACTION_REDIRECT)],
     )
     .expect("redirect publish");
     clear_session_map_writes();
-    delete_live_session_key(steering(&owners), &row_key, &redirect_owner);
+    release_session_rows(
+        steering(&owners),
+        &redirect_owner,
+        std::slice::from_ref(&row_key),
+    );
     let after = session_map_writes();
     assert_eq!(
         deletes_of(&after, &pass_owner),
         0,
         "releasing the REDIRECT owner deleted the shared row under the PASS survivor (#14650). Writes: {after:?}"
     );
-    assert!(
+    assert_eq!(
         after
             .iter()
-            .any(|w| w.value == Some(USERSPACE_SESSION_ACTION_PASS_TO_KERNEL)),
-        "releasing the REDIRECT owner must restore PASS for the surviving PASS owner (#14650). Writes: {after:?}"
+            .filter(|w| w.value == Some(USERSPACE_SESSION_ACTION_PASS_TO_KERNEL))
+            .count(),
+        1,
+        "releasing the REDIRECT owner must restore PASS once for the surviving PASS owner (#14650). Writes: {after:?}"
+    );
+    assert_eq!(owners.owner_count(&session_map_row(&pass_owner)), 1);
+}
+
+/// #14650/#17276 held-row walk integration cell: exercises `publish_entry`'s
+/// stale `held_rows` walk (re-publishing an owner onto a different row restores
+/// the surviving aliased owner's action) and `release_entry`'s `held.iter()`
+/// walk (releasing with an empty slice restores the surviving aliased owner's
+/// action via `session_key_for_row`).
+#[test]
+fn aliased_held_row_walk_restores_survivor_on_republish_and_empty_release_14650() {
+    let owners = SteeringRowOwners::default();
+    let pass_owner = in_domain(1);
+    let redirect_owner = in_domain(2);
+    let row_key = pass_owner.clone();
+    let mut other_row_key = redirect_owner.clone();
+    other_row_key.src_port = other_row_key.src_port.wrapping_add(1);
+    assert_ne!(
+        session_map_row(&row_key),
+        session_map_row(&other_row_key),
+        "control: replacement row must map to a distinct 40-byte steering row"
+    );
+
+    publish_session_rows(
+        steering(&owners),
+        &pass_owner,
+        &[(row_key.clone(), USERSPACE_SESSION_ACTION_PASS_TO_KERNEL)],
+    )
+    .expect("pass publish");
+    publish_session_rows(
+        steering(&owners),
+        &redirect_owner,
+        &[(row_key.clone(), USERSPACE_SESSION_ACTION_REDIRECT)],
+    )
+    .expect("redirect publish");
+
+    // 1. Re-publish `redirect_owner` onto a different row: `publish_entry`'s
+    // stale `held_rows` walk must release `row_key` and restore PASS for the
+    // surviving `pass_owner`.
+    clear_session_map_writes();
+    publish_session_rows(
+        steering(&owners),
+        &redirect_owner,
+        &[(other_row_key.clone(), USERSPACE_SESSION_ACTION_REDIRECT)],
+    )
+    .expect("republish onto distinct row");
+    let after_republish = session_map_writes();
+    assert_eq!(
+        deletes_of(&after_republish, &pass_owner),
+        0,
+        "stale-row release during publish_entry deleted the shared row under the PASS survivor (#14650). Writes: {after_republish:?}"
+    );
+    assert_eq!(
+        after_republish
+            .iter()
+            .filter(|w| session_map_row(&w.key) == session_map_row(&row_key)
+                && w.value == Some(USERSPACE_SESSION_ACTION_PASS_TO_KERNEL))
+            .count(),
+        1,
+        "stale-row release during publish_entry must restore PASS once for the surviving PASS owner (#14650). Writes: {after_republish:?}"
+    );
+    assert_eq!(owners.owner_count(&session_map_row(&pass_owner)), 1);
+    assert_eq!(owners.owner_count(&session_map_row(&other_row_key)), 1);
+
+    // 2. Re-claim the aliased row, then release via an EMPTY slice:
+    // `release_entry`'s `held.iter()` walk must find the held row and restore
+    // PASS for the surviving `pass_owner` without naming `row_key`.
+    publish_session_rows(
+        steering(&owners),
+        &redirect_owner,
+        &[(row_key.clone(), USERSPACE_SESSION_ACTION_REDIRECT)],
+    )
+    .expect("re-claim aliased row");
+    assert_eq!(owners.owner_count(&session_map_row(&pass_owner)), 2);
+
+    clear_session_map_writes();
+    release_session_rows(steering(&owners), &redirect_owner, &[]);
+    let after_empty_release = session_map_writes();
+    assert_eq!(
+        deletes_of(&after_empty_release, &pass_owner),
+        0,
+        "empty-slice release_entry deleted the shared row under the PASS survivor (#14650). Writes: {after_empty_release:?}"
+    );
+    assert_eq!(
+        after_empty_release
+            .iter()
+            .filter(|w| session_map_row(&w.key) == session_map_row(&row_key)
+                && w.value == Some(USERSPACE_SESSION_ACTION_PASS_TO_KERNEL))
+            .count(),
+        1,
+        "empty-slice release_entry must walk held_rows and restore PASS once for the survivor (#14650). Writes: {after_empty_release:?}"
     );
     assert_eq!(owners.owner_count(&session_map_row(&pass_owner)), 1);
 }

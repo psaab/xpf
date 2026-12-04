@@ -2380,11 +2380,8 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
             Err(()),
             "wrong-family lookup must not read {key:?}",
         );
-        assert_eq!(
-            crate::afxdp::bpf_map::delete_bpf_conntrack_entry_result(
-                wrong_v4, wrong_v6, key,
-            ),
-            crate::afxdp::bpf_map::ConntrackDeleteResult::KernelError,
+        assert!(
+            !crate::afxdp::bpf_map::delete_bpf_conntrack_entry_under_gate(wrong_v4, wrong_v6, key),
             "wrong-family delete must not select {key:?}'s test row",
         );
         assert_eq!(

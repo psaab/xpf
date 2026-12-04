@@ -349,9 +349,6 @@ fn key_shard_idx(key: &SessionKey) -> usize {
 //   `write_steering_row`, or collecting deferred ops;
 // - `commit_deferred_steering_ops` (`commit_deferred_row`):
 //   `delete_steering_row`, `session_key_for_row`, and `write_steering_row`;
-// - `publish_session_map_key`: `write_steering_row`;
-// - `delete_live_session_key`: `delete_steering_row` and
-//   `write_steering_row`;
 // - `retire_worker_steering_rows`: `delete_steering_row`,
 //   `session_key_for_row` and `write_steering_row`.
 // Those do BPF syscalls and touch the test recorder's thread-local, and take
@@ -568,35 +565,9 @@ impl SteeringRowOwners {
         lock(self.holdings.shard_at(key_shard_idx(key)))
     }
 
-    /// Write ONE row for `owner` as `holder` with action byte `action`,
-    /// releasing nothing else the holder has for `owner`. `write(action)`
-    /// (the BPF update) runs under the row's shard lock, and a claim is
-    /// recorded only if it succeeds.
-    ///
-    /// #14650: the registry is action-aware. If the row already has owners
-    /// whose recorded action differs, the physical write is COALESCED to the
-    /// fail-safe surviving action (REDIRECT wins): the caller still believes
-    /// it wrote `action`, but the shim never sees PASS while a REDIRECT
-    /// owner shares the row. The claim records the caller's `action` so a
-    /// later release can recompute what the survivor needs.
-    pub(crate) fn publish_row(
-        &self,
-        row: &SteeringRow,
-        owner: &SessionKey,
-        holder: SteeringHolder,
-        action: u8,
-        write: impl FnOnce(u8) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let claim = holder.claim();
-        let _publication = self.coordinator_publication_shared(holder);
-        let mut holdings = self.holdings_shard(owner);
-        self.write_and_claim(&mut holdings, row, owner, claim, action, write)
-    }
-
     /// Test-only action-less publish (recorded action 0 = unknown; fixtures
     /// using it never share a row across actions). Production steering writes
-    /// go through the `u8`-payload `publish_entry` / action-explicit
-    /// `publish_row` above.
+    /// go through the `u8`-payload `publish_entry` below.
     #[cfg(test)]
     pub(crate) fn publish_row_for_test(
         &self,
@@ -605,7 +576,10 @@ impl SteeringRowOwners {
         holder: SteeringHolder,
         write: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        self.publish_row(row, owner, holder, 0, |_| write())
+        let claim = holder.claim();
+        let _publication = self.coordinator_publication_shared(holder);
+        let mut holdings = self.holdings_shard(owner);
+        self.write_and_claim(&mut holdings, row, owner, claim, 0, |_| write())
     }
 
     /// Publish every row of one entry as `holder`. The payload is carried
@@ -674,20 +648,6 @@ impl SteeringRowOwners {
         }
     }
 
-
-    /// Give up ONE row as `holder`; see `release_entry`.
-    pub(crate) fn release_row(
-        &self,
-        row: &SteeringRow,
-        owner: &SessionKey,
-        holder: SteeringHolder,
-        mut delete: impl FnMut(&SteeringRow),
-        mut restore: impl FnMut(&SteeringRow, u8),
-    ) -> OwnerRemoval {
-        let claim = holder.claim();
-        let mut holdings = self.holdings_shard(owner);
-        self.release_locked(Some(&mut *holdings), row, owner, claim, &mut delete, &mut restore)
-    }
 
     /// Drop every WORKER claim WITHOUT a BPF delete, preserving coordinator
     /// claims (#14650). Call only once every worker is joined
@@ -1181,7 +1141,14 @@ mod tests {
         let owners = SteeringRowOwners::default();
         assert_eq!(release(&owners, &key(0, 1000), W0, &[5]), vec![5]);
         assert_eq!(
-            owners.release_row(&row(5), &key(0, 1000), W0, |_| (), |_, _| ()),
+            owners.release_locked(
+                None,
+                &row(5),
+                &key(0, 1000),
+                W0.claim(),
+                &mut |_| (),
+                &mut |_, _| ()
+            ),
             OwnerRemoval::Unregistered
         );
     }

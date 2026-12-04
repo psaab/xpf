@@ -501,10 +501,12 @@ impl TupleGate {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn shard_count(&self) -> usize {
         SHARD_COUNT
     }
 
+    #[cfg(test)]
     pub(crate) fn shard_capacity(&self) -> usize {
         SHARD_CAP
     }

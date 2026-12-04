@@ -867,24 +867,6 @@ mod newneigh_request_tests {
     }
 }
 
-/// Monitor kernel neighbor table changes via netlink RTM_NEWNEIGH events.
-/// When the kernel resolves ARP/NDP (from our send_raw_frame solicitations
-/// or from slow-path reinject), it sends a netlink notification. This thread
-/// receives it and updates the helper's dynamic_neighbors cache instantly,
-/// so the next packet for that destination finds the neighbor and forwards
-/// directly through XSK — no waiting for the Go-side snapshot refresh.
-pub(super) fn update_dynamic_neighbor(
-    dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    ifindex: i32,
-    ip: IpAddr,
-    entry: NeighborEntry,
-) -> bool {
-    let key = (ifindex, ip);
-    let changed = dynamic_neighbors.insert_if_changed(key, entry);
-    dynamic_neighbors.mark_kernel_backed_if_same(&key, entry.mac);
-    changed
-}
-
 pub(super) fn remove_dynamic_neighbor(
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     ifindex: i32,
@@ -1497,6 +1479,12 @@ fn set_neigh_monitor_rcvbuf(fd: libc::c_int, request: libc::c_int) -> libc::c_in
     eff
 }
 
+/// Monitor kernel neighbor table changes via netlink RTM_NEWNEIGH events.
+/// When the kernel resolves ARP/NDP (from our send_raw_frame solicitations
+/// or from slow-path reinject), it sends a netlink notification. This thread
+/// receives it and updates the helper's dynamic_neighbors cache instantly,
+/// so the next packet for that destination finds the neighbor and forwards
+/// directly through XSK — no waiting for the Go-side snapshot refresh.
 pub(super) fn neigh_monitor_thread(
     stop: Arc<AtomicBool>,
     dynamic_neighbors: Arc<ShardedNeighborMap>,

@@ -16941,7 +16941,7 @@ fn delete_synced_records_key_even_when_session_already_absent() {
     // gone (an earlier delete, or a GC reap observed on this worker) while
     // the cached descriptor lives on. Gating the record on the table lookup
     // would leave that stale permit in place, so the record is
-    // unconditional — the `delete_live_session_key` arm must record too.
+    // unconditional — the `release_all_session_rows` no-entry arm must record too.
     let mut sessions = SessionTable::new();
     let forwarding = test_forwarding_state();
     let key = test_key();

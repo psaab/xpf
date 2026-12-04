@@ -372,7 +372,7 @@ fn session_key_for_row(row: &SteeringRow) -> SessionKey {
 /// REDIRECT while a REDIRECT owner shares the row and restores the
 /// survivor's action on release, so the recorder sees exactly what the
 /// shim would see.
-fn publish_session_rows(
+pub(super) fn publish_session_rows(
     map: SteeringMap<'_>,
     owner: &SessionKey,
     rows: &[(SessionKey, u8)],
@@ -405,7 +405,7 @@ fn publish_session_rows(
 /// #9560/#14650: give up one entry's rows through the handle's holder: every
 /// row `keys` names and every other row it holds for `owner`. A surviving
 /// owner's action is restored instead of leaving the removed owner's value.
-fn release_session_rows(map: SteeringMap<'_>, owner: &SessionKey, keys: &[SessionKey]) {
+pub(super) fn release_session_rows(map: SteeringMap<'_>, owner: &SessionKey, keys: &[SessionKey]) {
     let rows: smallvec::SmallVec<[SteeringRow; 4]> = keys.iter().map(session_map_row).collect();
     map.owners.release_entry(
         owner,
@@ -428,33 +428,6 @@ fn release_session_rows(map: SteeringMap<'_>, owner: &SessionKey, keys: &[Sessio
             let _ = write_steering_row(map, key, action);
         },
     );
-}
-
-pub(super) fn publish_session_map_key(
-    map: SteeringMap<'_>,
-    key: &SessionKey,
-    value: u8,
-    owner: &SessionKey,
-) -> io::Result<()> {
-    // #14648: the single-row sibling of the publish_session_rows chokepoint.
-    if !steering_key_is_publishable(key) {
-        return Ok(());
-    }
-    // #9560/#14650: ONE row, claimed for `owner` without releasing its other
-    // rows. The write runs under the row's shard lock with the coalesced
-    // action, so a PASS write cannot hijack a shared REDIRECT row.
-    map.owners
-        .publish_row(&session_map_row(key), owner, map.holder, value, |action| {
-            write_steering_row(map, key, action)
-        })
-}
-
-pub(super) fn publish_live_session_key(
-    map: SteeringMap<'_>,
-    key: &SessionKey,
-    owner: &SessionKey,
-) -> io::Result<()> {
-    publish_session_map_key(map, key, USERSPACE_SESSION_ACTION_REDIRECT, owner)
 }
 
 pub(super) fn publish_live_session_entry(
@@ -1224,21 +1197,6 @@ pub(crate) enum ConntrackDeleteResult {
     GateBusy,
     KernelError,
     Superseded,
-}
-
-/// Delete a session entry from the BPF conntrack map and retain gate refusal.
-pub(crate) fn delete_bpf_conntrack_entry_result(
-    conntrack_v4_fd: c_int,
-    conntrack_v6_fd: c_int,
-    key: &SessionKey,
-) -> ConntrackDeleteResult {
-    match crate::afxdp::bpf_map::global_tuple_gate().with_publish(key, || {
-        delete_bpf_conntrack_entry_raw(conntrack_v4_fd, conntrack_v6_fd, key)
-    }) {
-        Ok(true) => ConntrackDeleteResult::Deleted,
-        Ok(false) => ConntrackDeleteResult::KernelError,
-        Err(_) => ConntrackDeleteResult::GateBusy,
-    }
 }
 
 fn conntrack_maps_unavailable(conntrack_v4_fd: c_int, conntrack_v6_fd: c_int) -> bool {
@@ -2258,21 +2216,6 @@ pub(super) fn verify_session_key_in_bpf(map_fd: c_int, key: &SessionKey) -> bool
     rc == 0
 }
 
-pub(super) fn delete_live_session_key(map: SteeringMap<'_>, key: &SessionKey, owner: &SessionKey) {
-    // #9560: `owner` gives up this one row through the handle's holder. The BPF row goes only
-    // when no owner remains, and the delete runs under the same shard lock as that decision.
-    // A row no owner holds is deleted as before.
-    map.owners.release_row(
-        &session_map_row(key),
-        owner,
-        map.holder,
-        |row| delete_steering_row(map, row, Some(key)),
-        |_, action| {
-            let _ = write_steering_row(map, key, action);
-        },
-    );
-}
-
 pub(super) fn delete_live_session_entry(
     map: SteeringMap<'_>,
     key: &SessionKey,
@@ -2668,4 +2611,5 @@ pub(in crate::afxdp) use ctrl_row::*;
 pub(in crate::afxdp) use ha::*;
 pub(in crate::afxdp) use metrics::*;
 pub(in crate::afxdp) use pin::*;
+pub(in crate::afxdp) use publish_conntrack::ALG_DISABLE_PPTP;
 pub(in crate::afxdp) use steering_owners::*;

@@ -12747,10 +12747,10 @@ fn distinct_workers_are_distinct_holders_of_one_registry_9560() {
 
     let mut deleted = 0usize;
     for worker_id in [0u32, 1] {
-        registry.release_row(
-            &row,
+        registry.release_entry(
             &key,
             crate::afxdp::bpf_map::SteeringHolder::Worker(worker_id),
+            &[row],
             |_| deleted += 1,
             |_, _| {},
         );
@@ -12760,10 +12760,10 @@ fn distinct_workers_are_distinct_holders_of_one_registry_9560() {
         "a row was deleted while worker 2 still held it: releases are per holder, and the \
          row goes only with the LAST one"
     );
-    registry.release_row(
-        &row,
+    registry.release_entry(
         &key,
         crate::afxdp::bpf_map::SteeringHolder::Worker(2),
+        &[row],
         |_| deleted += 1,
         |_, _| {},
     );

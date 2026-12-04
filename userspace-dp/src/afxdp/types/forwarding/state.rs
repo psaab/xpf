@@ -1217,10 +1217,11 @@ impl ForwardingState {
 
 impl ForwardingState {
     /// #15655: PPTP ALG is enabled unless `security alg pptp disable`
-    /// (bit 0x10) is set. Gates both TCP/1723 control learning and GRE v1
-    /// data association; neither is gated on gre-performance-acceleration.
+    /// (`ALG_DISABLE_PPTP`, 0x10) is set. Gates both TCP/1723 control learning
+    /// and GRE v1 data association; neither is gated on
+    /// gre-performance-acceleration.
     pub(in crate::afxdp) fn pptp_enabled(&self) -> bool {
-        self.alg_disable_flags & 0x10 == 0
+        self.alg_disable_flags & crate::afxdp::bpf_map::ALG_DISABLE_PPTP == 0
     }
 
     /// #16208: paired insert for an interface host address: adds `addr`
