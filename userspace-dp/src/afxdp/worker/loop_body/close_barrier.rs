@@ -14,13 +14,14 @@
 //   `CLOSE_PERMIT_BARRIER_NS` of the run's start the tick skips RX; only a
 //   tick that polls RX ends the run.
 // - Cross-run RX share floor (#19064, R13 D8): a hold-debt accumulator with
-//   cooldown hysteresis guarantees RX at least `CLOSE_PERMIT_BARRIER_RX_FLOOR_RATIO`
-//   ns of RX wall time per 1 ns of held time (3:1 => >= 75% RX share across
-//   runs, even when every RX tick queues a fresh blocked Close or an adversary
-//   chains sub-millisecond non-parking holds). Once a run hits the 1 ms bound
-//   or hold debt hits `CLOSE_PERMIT_BARRIER_MAX_DEBT_NS`, cooldown stays active
-//   and newly blocked Closes park immediately until RX wall time pays down the
-//   debt to zero, after which the next blocked episode gets a full 1 ms window.
+//   cooldown hysteresis charges `CLOSE_PERMIT_BARRIER_RX_FLOOR_RATIO` ns of RX
+//   cooldown debt per 1 ns of held time (3:1 => 75% steady-state RX share on
+//   parking runs, and ~73–75% minus clamp quantization on adversarial sub-ms
+//   non-parking runs, even when every RX tick queues a fresh blocked Close).
+//   Once a run hits the 1 ms bound or hold debt hits
+//   `CLOSE_PERMIT_BARRIER_MAX_DEBT_NS`, cooldown stays active and newly blocked
+//   Closes park immediately until RX wall time pays down the debt to zero,
+//   after which the next blocked episode gets a full 1 ms window.
 // - Park at the bound (R13 F1, R1(b)): past it the blocked Close leaves the
 //   FIFO for a side slot (`parked`), and the drain continues in the same
 //   tick. The deltas behind it (the other Closes, every session's HA
@@ -71,9 +72,10 @@ use super::*;
 pub(super) const CLOSE_PERMIT_BARRIER_NS: u64 = 1_000_000;
 
 /// #19064 (R13 D8): nanoseconds of RX-polling wall time owed per nanosecond of
-/// held-RX time across runs. A 3:1 ratio guarantees RX at least 75% of wall
-/// time under sustained chained blocked Closes (e.g., an HA-import clear fence)
-/// while still giving isolated contention episodes a full 1 ms hold window.
+/// held-RX time across runs. A 3:1 ratio gives 75% steady-state RX share on
+/// sustained parking runs (and ~73–75% minus clamp quantization on adversarial
+/// sub-ms non-parking runs) while still giving isolated contention episodes a
+/// full 1 ms hold window.
 pub(super) const CLOSE_PERMIT_BARRIER_RX_FLOOR_RATIO: u64 = 3;
 
 /// #19064 (R13 D8): ceiling on accumulated cross-run hold debt (= 3 ms of RX
@@ -138,10 +140,17 @@ fn try_claim_close_permit_barrier_warn(now_ns: u64) -> bool {
 /// callers.
 #[inline]
 pub(super) fn close_permits_available(delta: &SessionDelta) -> bool {
+    close_permits_available_on(&crate::afxdp::bpf_map::global_tuple_gate(), delta)
+}
+
+#[inline]
+pub(super) fn close_permits_available_on(
+    gate: &crate::afxdp::bpf_map::TupleGate,
+    delta: &SessionDelta,
+) -> bool {
     if delta.kind != SessionDeltaKind::Close {
         return true;
     }
-    let gate = crate::afxdp::bpf_map::global_tuple_gate();
     if delta.purge_retirement {
         !gate.install_claim_would_refuse(&[&delta.key])
     } else {

@@ -107,7 +107,7 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
 | `loop_body/export_slice.rs` | #13075 per-tick CommandExport slice and steady-state delta drain (`run_export_slice`, `#[inline(never)]`). |
 | `loop_body/gc_teardown.rs` | #13075 session-expiry/GC and control-plane delete teardown helpers, re-exported for worker call sites. #18780: the #16223 replica fence is evaluated once per reap call (`replica_fence_marks`, one `shared_sessions` pass, unchanged predicate) instead of one full-map scan per replica; the pass is still O(N shared rows) per call (residual measured in `session/README.md`). |
 | `loop_body/housekeeping.rs` | #13075 per-tick session expiry/GC housekeeping and close-delta drain (`run_session_housekeeping`, `#[inline(never)]`). #18780: each call's expiry is bounded (`EXPIRY_PASS_MAX_REAPS`/`EXPIRY_PASS_MAX_POPS`, pair-atomic cut); a cut walk resumes on the next loop iteration (`SessionTable::expiry_backlog`) and every row a call reaps has its Close queued in that call (#10309) and retired in it, with two #19026 exceptions: the Close is parked behind a held tuple permit, or the pass spends its parking budget first. A spent budget leaves the Close in the ring (even with its permit free) or in the deferred overflow suffix. Either way it waits across the RX poll. A cut pass guarantees each reaped row's companion is CLASSIFIED in the same call, not reaped: a `SharedPromote` forward can be kept alive or deferred by the restore fence. See `session/README.md` "Per-call budget (#18780)". #19026 parked-first retries, bounded ring drain, ring-before-overflow order. |
-| `loop_body/close_barrier.rs` | #19026 / #19064 bounded close-permit barrier: one 1 ms RX bound per run of held ticks, cross-run RX share floor (3:1 cooldown debt, >= 75% RX share), park at the bound into a bounded per-key FIFO `ParkedCloseQueue` with zero-alloc read-only `TupleGate::install_claim_would_refuse` pre-checks, ring-watermark-gated overflow fairness slice, head-blocked bit, rate-limited park log. |
+| `loop_body/close_barrier.rs` | #19026 / #19064 bounded close-permit barrier: one 1 ms RX bound per run of held ticks, cross-run RX share floor (3:1 cooldown debt, 75% steady-state RX share on parking runs and ~73–75% minus clamp quantization on sub-ms runs), park at the bound into a bounded per-key FIFO `ParkedCloseQueue` with zero-alloc read-only `TupleGate::install_claim_would_refuse` pre-checks, ring-watermark-gated overflow fairness slice, head-blocked bit, rate-limited park log. |
 | `loop_body/idle_poll.rs` | #6431 `#[inline]` classification of Interrupt-mode idle `poll(2)` returns and one-shot fault summary. |
 | `loop_body/mod.rs` | `worker_loop` steady-state orchestrator; retains per-tick call ordering while selected control slices are `#[inline(never)]` calls into sibling modules. |
 | `loop_body/pptp_drain.rs` | #13075 per-tick PPTP control-inbox drain (`run_pptp_control_drain`, `#[inline(never)]`). |
@@ -150,10 +150,11 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
     of held time (clamped to `CLOSE_PERMIT_BARRIER_MAX_DEBT_NS`, 3 ms) and
     drains 1:1 during RX-polling wall time. Once a run hits the 1 ms bound or
     accumulated debt hits 3 ms, cooldown stays active and newly blocked Closes
-    park immediately until RX wall time pays the debt back to 0, guaranteeing
-    RX at least 75% of wall time under sustained chained blocked Closes (and
-    even against adversarial sub-ms non-parking runs) while isolated blocked
-    episodes after cooldown still get a full 1 ms teardown-before-poll window.
+    park immediately until RX wall time pays the debt back to 0, delivering
+    a 75% steady-state RX share on sustained parking runs (and ~73–75% minus
+    clamp quantization on adversarial sub-ms non-parking runs, e.g. `736/1000`
+    ticks) while isolated blocked episodes after cooldown still get a full
+    1 ms teardown-before-poll window.
   - **At the bound the blocked Close is parked** out of the FIFO into a
     per-key FIFO side queue (`ParkedCloseQueue`), and the drain continues in
     the same tick: the deltas behind it (the other Closes, HA sync, RT_FLOW,
@@ -168,8 +169,11 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
     same-key Closes strictly preserve FIFO age order even under changing
     permit availability or differing reverse-key permit sets, and newer
     arrivals never starve older eligible Closes. Once a parked Close's permit
-    frees it retires within `ceil(parked_keys / CLOSE_PARKED_RETRY_BUDGET)`
-    passes whose ring has room. Three rules keep the parked slot as good as
+    frees, a key's oldest (depth-1) parked Close retires within
+    `ceil(parked_keys / CLOSE_PARKED_RETRY_BUDGET)` passes whose ring has room;
+    a depth-`d` parked Close on the same key retires within
+    `d * ceil(parked_keys / CLOSE_PARKED_RETRY_BUDGET)` passes (strict per-key
+    FIFO). Three rules keep the parked slot as good as
     the ring it left (Codex review of bbe57884f2):
     - **Cancellation reaches it.** `SessionTable::cancel_pending_close` (the
       pressure-shed retry's reply-evidence protection) searches the ring.
@@ -238,9 +242,10 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
       full-slot `try_acquire_installs` walk with `ParkedCloseQueue` +
       `CLOSE_PARKED_RETRY_BUDGET = 256` + zero-alloc read-only
       `TupleGate::install_claim_would_refuse` pre-checks reduced 16,000 parked
-      Closes from ~14.9 ms/tick (up to 29–36 ms under load in R13) to ~58
-      µs/tick on `udp:xpf-testrunner3`, while preserving strict per-key FIFO
-      order (even when same-key Closes fence different reverse keys) and
+      Closes from ~14.9 ms/tick (up to 29–36 ms under load in R13) to a 63
+      µs/tick release median on `tcp:xpf-testrunner2` (55 µs/tick release
+      default-parallel, 235 µs/tick debug), while preserving strict per-key
+      FIFO order (even when same-key Closes fence different reverse keys) and
       starvation-free round-robin progress under continuous refill.
 
     The cost: with more blocked work than one budget, the Closes left in
@@ -257,16 +262,20 @@ pass. RX is unaffected either way — the rings are swept on every loop pass;
     reincarnation the peer hears of. A same-id re-materialization (#19047) is
     NOT a reincarnation: its newer promote Open can follow the parked
     Close (Codex observed `ha=[2,1]`).
-  - **One order for the ring and the deferred overflow suffix (#10309).** An
-    overflow Close that could not retire is kept in
-    `deferred_expiry_overflow_deltas` and retried on later ticks AFTER the
-    ring drains, never before it: the ring can hold an older Open/Update of
-    the same session, and a Close must not overtake its own session's older
-    delta (cycle 1 retired the suffix first and emitted Close before Open:
-    Codex R15 P1#3). Deltas queued since the deferral also drain first. For
-    the same session those are newer deltas of a re-materialized same-id row
-    (a Close after them is the correct order) or a new incarnation (the
-    Close is id-fenced at flush); different sessions carry no order.
+  - **One order for the ring and the deferred overflow suffix (#10309 /
+    #19064).** An overflow Close that could not retire is kept in
+    `deferred_expiry_overflow_deltas` with its ring-sequence watermark
+    (`ClosePermitBarrier::overflow_watermarks`) and waits while any older ring
+    delta remains (`front_delta_seq <= watermark`), never overtaking its own
+    session's older Open/Update (cycle 1 retired the suffix first and emitted
+    Close before Open: Codex R15 P1#3). When the ring empties, the whole
+    suffix drains; when sustained budget-exhausting refills leave only newer
+    deltas (`front_delta_seq > watermark`) in the ring, the eligible prefix
+    still receives a bounded fairness slice (`CLOSE_OVERFLOW_FAIR_SLICE`,
+    capped by `delta_ring_room()`). For the same session, newer deltas queued
+    before retirement are either a re-materialized same-id row or a new
+    incarnation (the Close is id-fenced at flush); different sessions carry no
+    order.
   - `SessionTable::close_head_blocked` makes a blocked head cost one permit
     try per tick instead of a 256-delta drain and requeue. The post-RX
     export and loss-resync slices also leave a blocked head to housekeeping

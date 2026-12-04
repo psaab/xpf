@@ -247,21 +247,23 @@ pub(super) fn run_export_slice(
             Some(&mut *sessions),
         );
         if handled < deltas.len() {
-            // Match drain_and_flush_all_impl: successful tuple-gate
-            // handling is not complete until its delta prefix is flushed.
-            // Only the blocked suffix remains queued for the next tick.
-            flush_deltas(
+            // Match drain_and_flush_all_impl: requeue the blocked suffix with
+            // its exact saved sequence numbers BEFORE flushing the handled
+            // prefix so any flush permit-race requeue lands strictly ahead of
+            // the suffix, preserving FIFO order and `delta_seqs` monotonicity.
+            super::housekeeping::flush_partial_prefix_and_requeue_suffix(
                 sessions,
                 bindings,
                 worker_lossless_wedged,
-                &deltas[..handled],
+                flush_deltas,
+                &deltas,
+                handled,
             );
-            sessions.requeue_deltas_front(&deltas[handled..]);
-            sessions.set_close_head_blocked(true);
             return (true, did_work);
         }
         // #2669: flush unconditionally — see flush_drained_session_deltas!.
         flush_deltas(sessions, bindings, worker_lossless_wedged, &deltas);
+        sessions.clear_last_drained_seqs();
     }
     (false, did_work)
 }

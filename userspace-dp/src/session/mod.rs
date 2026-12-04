@@ -2274,7 +2274,7 @@ pub(crate) struct SessionTable {
     /// when every ring delta older than a deferred #10309 overflow suffix has
     /// drained/parked even under sustained budget-exhausting ring refills.
     delta_seqs: VecDeque<u64>,
-    next_delta_seq: u64,
+    last_delta_seq: u64,
     /// #19064: reusable buffer of sequence numbers popped by the most recent
     /// `drain_deltas` call so `requeue_deltas_front` restores exact sequence
     /// numbers without allocating on steady-state drains.
@@ -2781,7 +2781,7 @@ impl SessionTable {
             demoted_owner_rgs: FxHashSet::default(),
             deltas: VecDeque::with_capacity(MAX_SESSION_DELTAS.min(256)),
             delta_seqs: VecDeque::with_capacity(MAX_SESSION_DELTAS.min(256)),
-            next_delta_seq: 1,
+            last_delta_seq: 0,
             last_drained_seqs: Vec::new(),
             pending_probe_state_updates: Vec::new(),
             pending_probe_undo: Vec::new(),
@@ -7988,7 +7988,13 @@ impl SessionTable {
     /// #19064: sequence number of the most recently enqueued ring delta (0
     /// before any delta has ever been pushed).
     pub(crate) fn current_delta_seq(&self) -> u64 {
-        self.next_delta_seq.saturating_sub(1)
+        self.last_delta_seq
+    }
+
+    /// #19064: snapshot of the ring's parallel sequence numbers (tests).
+    #[cfg(test)]
+    pub(crate) fn delta_seqs_for_test(&self) -> Vec<u64> {
+        self.delta_seqs.iter().copied().collect()
     }
 
     /// #19064: sequence number of the oldest delta currently at the front of
@@ -8063,7 +8069,10 @@ impl SessionTable {
     }
 
     /// #19064: requeue `deltas` at the front using their exact saved `seqs`
-    /// from [`split_last_drained_seqs`].
+    /// from [`split_last_drained_seqs`]. Leaves `last_drained_seqs` intact so
+    /// a caller that requeues the unhandled suffix BEFORE flushing the handled
+    /// prefix retains `[..handled]` in `last_drained_seqs` in case the prefix
+    /// flush loses a tuple-permit race and calls [`requeue_deltas_front`].
     pub(crate) fn requeue_deltas_front_with_seqs(
         &mut self,
         deltas: &[SessionDelta],
@@ -8081,7 +8090,6 @@ impl SessionTable {
             let seq = seqs.get(i).copied().unwrap_or(fallback_seq);
             self.delta_seqs.push_front(seq);
         }
-        self.last_drained_seqs.clear();
         debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
         dropped == 0
     }
@@ -8356,10 +8364,9 @@ impl SessionTable {
 
     #[inline]
     pub(super) fn push_delta_entry(&mut self, delta: SessionDelta) {
-        let seq = self.next_delta_seq;
-        self.next_delta_seq = self.next_delta_seq.wrapping_add(1).max(1);
+        self.last_delta_seq = self.last_delta_seq.saturating_add(1);
         self.deltas.push_back(delta);
-        self.delta_seqs.push_back(seq);
+        self.delta_seqs.push_back(self.last_delta_seq);
         debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
     }
 

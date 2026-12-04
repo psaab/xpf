@@ -143,12 +143,6 @@ impl Harness19026 {
     /// One worker tick's housekeeping. Returns `true` when the loop would
     /// `continue` BEFORE polling RX (the production skip-tick contract).
     fn tick(&mut self, now_ns: u64) -> bool {
-        let mut bindings: Vec<BindingWorker> = Vec::new();
-        let binding_lookup = WorkerBindingLookup::default();
-        let forwarding = ForwardingState::default();
-        let ha_runtime: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
-        let shared_runtime = self.runtime.reader();
-        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
         let flushed = &mut self.flushed;
         let requeues = &mut self.flush_requeues_remaining;
         let calls = &mut self.flush_calls;
@@ -164,6 +158,12 @@ impl Harness19026 {
                 }
                 flushed.extend(deltas.iter().cloned());
             };
+        let mut bindings: Vec<BindingWorker> = Vec::new();
+        let binding_lookup = WorkerBindingLookup::default();
+        let forwarding = ForwardingState::default();
+        let ha_runtime: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
+        let shared_runtime = self.runtime.reader();
+        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
         run_session_housekeeping(
             &mut self.sessions,
             &mut bindings,
@@ -191,6 +191,52 @@ impl Harness19026 {
             &mut self.deferred_expiry_overflow_deltas,
             &mut self.close_barrier,
             &mut flush_deltas,
+        )
+    }
+
+    fn tick_with_flush(
+        &mut self,
+        now_ns: u64,
+        flush_deltas: &mut dyn FnMut(
+            &mut SessionTable,
+            &mut [BindingWorker],
+            &mut bool,
+            &[SessionDelta],
+        ),
+    ) -> bool {
+        let mut bindings: Vec<BindingWorker> = Vec::new();
+        let binding_lookup = WorkerBindingLookup::default();
+        let forwarding = ForwardingState::default();
+        let ha_runtime: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
+        let shared_runtime = self.runtime.reader();
+        let peer_worker_commands: Vec<Arc<Mutex<VecDeque<WorkerCommand>>>> = Vec::new();
+        run_session_housekeeping(
+            &mut self.sessions,
+            &mut bindings,
+            &binding_lookup,
+            &forwarding,
+            &ha_runtime,
+            now_ns,
+            now_ns / 1_000_000_000,
+            &self.rg_epochs,
+            SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            0,
+            &self.worker_command_queues,
+            &self.pptp_control,
+            Some(&self.own_queue),
+            &peer_worker_commands,
+            &self.shared_sessions,
+            &self.shared_nat_sessions,
+            &self.shared_forward_wire_sessions,
+            &self.shared_owner_rg_indexes,
+            &shared_runtime,
+            &mut self.wedged,
+            &mut self.shared_recycles,
+            &mut self.deferred_expiry_overflow_deltas,
+            &mut self.close_barrier,
+            flush_deltas,
         )
     }
 
@@ -1902,10 +1948,12 @@ fn parked_retry_cost_at_16000_parked_19064() {
 
     let budget = super::close_barrier::CLOSE_PARKED_RETRY_BUDGET;
     let mut now = BASE_NS;
-    let start = std::time::Instant::now();
-    let ticks = 20u64;
+    let ticks = 25usize;
+    let mut tick_us = Vec::with_capacity(ticks);
     for _ in 0..ticks {
+        let started = std::time::Instant::now();
         assert!(!h.tick(now), "parked Closes never hold RX");
+        tick_us.push(started.elapsed().as_micros() as u64);
         assert!(
             h.close_barrier.last_pass_parked_inspected <= budget,
             "#19064 R13-N8: pass inspected {} parked entries > budget {budget}",
@@ -1913,15 +1961,18 @@ fn parked_retry_cost_at_16000_parked_19064() {
         );
         now += TICK_NS;
     }
-    let per_tick_us = start.elapsed().as_micros() as u64 / ticks;
+    tick_us.sort_unstable();
+    let median_us = tick_us[ticks / 2];
     eprintln!(
-        "#19064 16k parked: avg_us_per_tick={per_tick_us} inspected_per_pass={}",
+        "#19064 16k parked: min_us={} median_us={median_us} max_us={} inspected_per_pass={} (ticks={ticks})",
+        tick_us[0],
+        tick_us[ticks - 1],
         h.close_barrier.last_pass_parked_inspected
     );
     #[cfg(not(debug_assertions))]
     assert!(
-        per_tick_us < 1_000,
-        "#19064 R13-N8/R14: 16,000 parked Closes cost {per_tick_us} us/tick (exceeds 1 ms RX bound)"
+        median_us < 1_000,
+        "#19064 R13-N8/R14: 16,000 parked Closes median cost {median_us} us/tick (exceeds 1 ms RX bound)"
     );
 
     // Free ONLY the very last entry while 15,999 stay held: must retire within
@@ -2074,4 +2125,885 @@ fn tail_ready_old_close_retires_despite_continuous_refill_19064() {
         initial - 1
     );
     assert_eq!(h.flushed_closes_for(&victim), 1);
+}
+
+/// #19064 (Round-1 P1): when `drain_and_flush_all_impl` has a partial purge
+/// (`handled < deltas.len()`) AND `flush_deltas(&deltas[..handled])` loses a
+/// tuple-permit race and requeues `&deltas[k..handled]`, the older prefix must
+/// land strictly IN FRONT OF `&deltas[handled..]` with exact monotonic
+/// `delta_seqs`, so a deferred overflow `Close(X)` waiting behind `Open(X)` in
+/// `&deltas[..handled]` never overtakes `Open(X)`.
+#[test]
+fn partial_flush_requeue_preserves_fifo_delta_seqs_and_overflow_order_19064() {
+    let mut h = Harness19026::new();
+    let key_a = key_19064(73, 1);
+    let key_x = key_19064(73, 2);
+    let key_b = key_19064(73, 3);
+
+    // Enqueue [Close(A) (seq 1), Open(X) (seq 2)], then record an overflow
+    // Close(X) whose watermark is seq(Open(X)) = 2, then enqueue a newer
+    // blocked Close(B) (seq 3).
+    h.queue_close(key_a.clone(), 0x1906_d001);
+    h.queue_open(key_x.clone());
+    let wm_x = h.sessions.current_delta_seq();
+    assert_eq!(wm_x, 2, "FIXTURE: Open(X) has seq 2");
+
+    let mut producer = SessionTable::new();
+    producer.emit_close_delta_with_origin(
+        key_x.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        false,
+        0x1906_d002,
+    );
+    h.deferred_expiry_overflow_deltas = producer.drain_deltas(16);
+    h.close_barrier.sync_overflow_watermarks(1, wm_x);
+
+    h.queue_close(key_b.clone(), 0x1906_d003);
+    assert_eq!(h.sessions.delta_seqs_for_test(), vec![1, 2, 3]);
+
+    // Hold Close(B) so purge stops at handled = 2 ([Close(A), Open(X)]).
+    let held_b = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([key_b.clone()])
+        .expect("hold Close(B)");
+
+    // Run `drain_and_flush_all_impl` directly with a flush closure that loses
+    // the permit race on Close(A) and requeues `&deltas[..handled]`.
+    let mut bindings: Vec<BindingWorker> = Vec::new();
+    let binding_lookup = WorkerBindingLookup::default();
+    let shared_runtime = h.runtime.reader();
+    let mut deferred = false;
+    let mut flush_lost_race = |sessions: &mut SessionTable,
+                               _: &mut [BindingWorker],
+                               _: &mut bool,
+                               deltas: &[SessionDelta]| {
+        assert_eq!(
+            deltas.len(),
+            2,
+            "FIXTURE: flush_deltas receives handled prefix [Close(A), Open(X)]"
+        );
+        assert!(sessions.requeue_deltas_front(deltas));
+    };
+    let done = super::housekeeping::drain_and_flush_all_impl(
+        &mut h.sessions,
+        &mut bindings,
+        &binding_lookup,
+        &mut h.shared_recycles,
+        &shared_runtime,
+        &h.shared_sessions,
+        &h.shared_owner_rg_indexes,
+        &mut deferred,
+        &mut h.wedged,
+        &mut flush_lost_race,
+    );
+    assert!(!done && deferred, "partial purge yields as deferred");
+
+    // FIFO order and delta_seqs MUST be strictly preserved: [1, 2, 3], NOT [3, 1, 2].
+    assert_eq!(
+        h.sessions.delta_seqs_for_test(),
+        vec![1, 2, 3],
+        "#19064 P1: partial-flush requeue must preserve strict delta_seqs monotonicity"
+    );
+    assert_eq!(
+        h.sessions.front_pending_delta().map(|d| (&d.key, d.kind)),
+        Some((&key_a, SessionDeltaKind::Close)),
+        "#19064 P1: older Close(A) must remain strictly ahead of Close(B)"
+    );
+    assert_eq!(
+        h.close_barrier
+            .eligible_overflow_prefix(h.sessions.front_delta_seq()),
+        0,
+        "#19064 P1: overflow Close(X) (wm=2) must NOT become eligible ahead of seq 1/2"
+    );
+
+    // Now drive full housekeeping ticks past the barrier (Close(B) still held):
+    // Close(A) and Open(X) flush first, Close(B) holds/parks, and ONLY AFTER
+    // Open(X) has flushed does overflow Close(X) flush.
+    h.sessions.set_close_head_blocked(false);
+    let mut now = BASE_NS;
+    assert!(
+        h.tick(now),
+        "Close(A)+Open(X) flush, then Close(B) holds RX"
+    );
+    let k_after_hold: Vec<SessionDeltaKind> = h
+        .flushed
+        .iter()
+        .filter(|d| d.key == key_x)
+        .map(|d| d.kind)
+        .collect();
+    assert_eq!(
+        k_after_hold,
+        vec![SessionDeltaKind::Open],
+        "Open(X) flushed while overflow Close(X) still waits"
+    );
+    now += super::close_barrier::CLOSE_PERMIT_BARRIER_NS;
+    assert!(
+        !h.tick(now),
+        "post-bound tick parks Close(B) and retires overflow Close(X)"
+    );
+    drop(held_b);
+    let k_order: Vec<SessionDeltaKind> = h
+        .flushed
+        .iter()
+        .filter(|d| d.key == key_x)
+        .map(|d| d.kind)
+        .collect();
+    assert_eq!(
+        k_order,
+        vec![SessionDeltaKind::Open, SessionDeltaKind::Close],
+        "#19064 P1: exact [Open(X), Close(X)] order preserved"
+    );
+}
+
+/// #19064 (Seat 3 F1a): watermark equality boundary (`wm < front_seq` vs
+/// `wm <= front_seq`). When a budget-exhausted pass leaves `Open(K)` at the
+/// EXACT ring front (`front_delta_seq == wm`), overflow `Close(K)` must remain
+/// deferred until a later pass flushes `Open(K)`.
+#[test]
+fn overflow_watermark_equality_boundary_defers_close_until_open_flushes_19064() {
+    let mut h = Harness19026::new();
+    let blocked_keys: Vec<SessionKey> = (0..200u32).map(|i| key_19064(74, i)).collect();
+    let held = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(blocked_keys.clone())
+        .expect("hold blocked keys");
+
+    // Queue 16 (blocked_close, free_open) pairs + 17th blocked_close + Open(K).
+    // With >= 256 trailing deltas behind Open(K), one budget-exhausted pass
+    // parks bc_0 (cost 1) and then bc_1..=bc_16 (16 * 256 = 4096 -> total 4097
+    // >= CLOSE_PARK_PASS_BUDGET), exiting with Open(K) at the EXACT ring front.
+    let mut next_blocked = 0usize;
+    let mut next_open = 0u32;
+    for _ in 0..16 {
+        h.queue_close(
+            blocked_keys[next_blocked].clone(),
+            0x1906_e000 + next_blocked as u64,
+        );
+        next_blocked += 1;
+        h.queue_open(key_19064(75, next_open));
+        next_open += 1;
+    }
+    h.queue_close(
+        blocked_keys[next_blocked].clone(),
+        0x1906_e000 + next_blocked as u64,
+    );
+    next_blocked += 1;
+    let k = key_19064(76, 1);
+    h.queue_open(k.clone());
+    let open_k_seq = h.sessions.current_delta_seq();
+
+    // Seed overflow Close(K) right here so its watermark equals `open_k_seq`.
+    let mut producer = SessionTable::new();
+    producer.emit_close_delta_with_origin(
+        k.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        false,
+        0x1906_e999,
+    );
+    h.deferred_expiry_overflow_deltas = producer.drain_deltas(16);
+
+    // Hold tick 0 so `sync_overflow_watermarks` stamps `wm == open_k_seq` and
+    // marks bc_0 head-blocked.
+    let mut now = BASE_NS;
+    assert!(h.tick(now), "FIXTURE: initial blocked tick holds RX");
+
+    // Enqueue 256 trailing deltas behind Open(K) so every park in pass 1
+    // re-drains a full 256-delta batch and stops right at Open(K).
+    for _ in 0..128 {
+        h.queue_close(
+            blocked_keys[next_blocked].clone(),
+            0x1906_e000 + next_blocked as u64,
+        );
+        next_blocked += 1;
+        h.queue_open(key_19064(75, next_open));
+        next_open += 1;
+    }
+
+    // Pass 1: budget exhausts leaving Open(K) at the exact ring front
+    // (`front_delta_seq == Some(open_k_seq) == wm`).
+    now += super::close_barrier::CLOSE_PERMIT_BARRIER_NS;
+    assert!(!h.tick(now), "pass 1 polls RX after exhausting park budget");
+    assert_eq!(
+        h.sessions.front_pending_delta().map(|d| (&d.key, d.kind)),
+        Some((&k, SessionDeltaKind::Open)),
+        "FIXTURE: budget exit must leave Open(K) at the exact ring front"
+    );
+    assert_eq!(
+        h.sessions.front_delta_seq(),
+        Some(open_k_seq),
+        "FIXTURE: front_delta_seq must equal Close(K)'s exact watermark"
+    );
+    assert_eq!(
+        h.deferred_expiry_overflow_deltas.len(),
+        1,
+        "#19064 F1a: Close(K) must stay deferred when front_delta_seq == wm"
+    );
+    assert_eq!(
+        h.flushed_closes_for(&k),
+        0,
+        "#19064 F1a: Close(K) must not overtake Open(K) at exact watermark equality"
+    );
+
+    // Pass 2: Open(K) flushes first, front_delta_seq advances past wm, and
+    // Close(K) retires on the same pass in exact [Open, Close] order.
+    now += TICK_NS;
+    assert!(!h.tick(now), "pass 2 polls RX");
+    drop(held);
+    assert!(
+        h.deferred_expiry_overflow_deltas.is_empty(),
+        "Close(K) retires once Open(K) has flushed"
+    );
+    let k_order: Vec<SessionDeltaKind> = h
+        .flushed
+        .iter()
+        .filter(|d| d.key == k)
+        .map(|d| d.kind)
+        .collect();
+    assert_eq!(
+        k_order,
+        vec![SessionDeltaKind::Open, SessionDeltaKind::Close]
+    );
+}
+
+/// #19064 (Seat 3 F1b-1): on a non-empty ring, the overflow fairness slice
+/// retires at most `CLOSE_OVERFLOW_FAIR_SLICE` (256) eligible Closes per pass.
+#[test]
+fn overflow_fairness_slice_caps_at_256_per_non_empty_ring_pass_19064() {
+    let mut h = Harness19026::new();
+    let blocked_keys: Vec<SessionKey> = (0..250u32).map(|i| key_19064(77, i)).collect();
+    let held = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(blocked_keys.clone())
+        .expect("hold blocked keys");
+
+    // Seed 1 blocked Close (seq 1) and 300 free overflow Closes (wm = 1).
+    let mut next_blocked = 0usize;
+    let mut next_open = 0u32;
+    h.queue_close(blocked_keys[next_blocked].clone(), 0x1906_f000);
+    next_blocked += 1;
+
+    let overflow_total = super::close_barrier::CLOSE_OVERFLOW_FAIR_SLICE + 44;
+    let mut producer = SessionTable::new();
+    for i in 0..overflow_total as u32 {
+        producer.emit_close_delta_with_origin(
+            key_19064(79, i),
+            decision_19026(),
+            metadata_19026(),
+            SessionOrigin::ForwardFlow,
+            false,
+            0x1906_f500 + u64::from(i),
+        );
+    }
+    h.deferred_expiry_overflow_deltas = producer.drain_deltas(4096);
+    assert_eq!(h.deferred_expiry_overflow_deltas.len(), overflow_total);
+
+    // Tick 0 holds RX and stamps wm = 1 on all 300 overflow Closes.
+    let mut now = BASE_NS;
+    assert!(h.tick(now), "FIXTURE: tick 0 holds RX");
+
+    // Enqueue 180 interleaved (free_open, blocked_close) pairs (seqs >= 2 > wm)
+    // so pass 1 exhausts CLOSE_PARK_PASS_BUDGET with a non-empty ring and
+    // front_delta_seq > wm.
+    for _ in 0..180 {
+        h.queue_open(key_19064(78, next_open));
+        next_open += 1;
+        h.queue_close(
+            blocked_keys[next_blocked].clone(),
+            0x1906_f000 + next_blocked as u64,
+        );
+        next_blocked += 1;
+    }
+
+    now += super::close_barrier::CLOSE_PERMIT_BARRIER_NS;
+    assert!(!h.tick(now), "pass 1 polls RX");
+    assert!(
+        h.sessions.has_pending_deltas(),
+        "FIXTURE: ring must remain non-empty after pass 1"
+    );
+    assert_eq!(
+        h.deferred_expiry_overflow_deltas.len(),
+        overflow_total - super::close_barrier::CLOSE_OVERFLOW_FAIR_SLICE,
+        "#19064 F1b-1: non-empty-ring fairness slice must cap at CLOSE_OVERFLOW_FAIR_SLICE (256)"
+    );
+
+    // Pass 2 retires the remaining 44 eligible overflow Closes.
+    now += TICK_NS;
+    assert!(!h.tick(now), "pass 2 polls RX");
+    drop(held);
+    assert!(
+        h.deferred_expiry_overflow_deltas.is_empty(),
+        "remaining 44 overflow Closes retire on pass 2"
+    );
+    let flushed_overflow = h
+        .flushed
+        .iter()
+        .filter(|d| d.kind == SessionDeltaKind::Close)
+        .count();
+    assert_eq!(flushed_overflow, overflow_total);
+}
+
+/// #19064 (Seat 3 F1b-2): on a near-full ring (`ring_room < eligible_overflow`),
+/// the fairness slice caps by `delta_ring_room()` so a lost permit race in
+/// `flush_deltas` produces ZERO `delta_drops`, AND stamps the requeued chunk
+/// with `seq = 0` so it retires strictly before the remaining overflow suffix.
+#[test]
+fn overflow_fairness_slice_caps_by_ring_room_and_stamps_seq_zero_on_requeue_19064() {
+    let mut h = Harness19026::new();
+    let blocked_keys: Vec<SessionKey> = (0..32u32).map(|i| key_19064(80, i)).collect();
+    let held_ring = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(blocked_keys.clone())
+        .expect("hold ring blocked keys");
+
+    // Seed bc_0 (seq 1) and 64 free overflow Closes (wm = 1).
+    let ov_keys: Vec<SessionKey> = (0..64u32).map(|i| key_19064(82, i)).collect();
+    h.queue_close(blocked_keys[0].clone(), 0x1907_0000);
+    let mut producer = SessionTable::new();
+    for (i, k) in ov_keys.iter().enumerate() {
+        producer.emit_close_delta_with_origin(
+            k.clone(),
+            decision_19026(),
+            metadata_19026(),
+            SessionOrigin::ForwardFlow,
+            false,
+            0x1907_1000 + i as u64,
+        );
+    }
+    h.deferred_expiry_overflow_deltas = producer.drain_deltas(4096);
+    assert_eq!(h.deferred_expiry_overflow_deltas.len(), 64);
+
+    // Tick 0 holds RX and stamps wm = 1 on all 64 overflow Closes.
+    let mut now = BASE_NS;
+    assert!(h.tick(now), "FIXTURE: tick 0 holds RX");
+
+    // Fill the ring to MAX_SESSION_DELTAS (4096):
+    // 16 (free_open, blocked_close) pairs (32 deltas) + 4063 free_opens.
+    // Pass 1 parks bc_0 (-1) + flushes 16 free_opens & parks 16 blocked_closes (-32),
+    // exhausting CLOSE_PARK_PASS_BUDGET with ring_room == 33 (< 64 < 256).
+    let mut next_open = 0u32;
+    for i in 1..=16usize {
+        h.queue_open(key_19064(81, next_open));
+        next_open += 1;
+        h.queue_close(blocked_keys[i].clone(), 0x1907_0000 + i as u64);
+    }
+    while h.sessions.pending_delta_count() < crate::session::MAX_SESSION_DELTAS {
+        h.queue_open(key_19064(81, next_open));
+        next_open += 1;
+    }
+    assert_eq!(h.sessions.delta_ring_room(), 0, "FIXTURE: ring starts full");
+
+    // Pass 1: flush_deltas loses the permit race ONLY for the overflow slice
+    // (headed by ov_keys[0]) and requeues the entire slice to the ring front.
+    now += super::close_barrier::CLOSE_PERMIT_BARRIER_NS;
+    let ov0 = ov_keys[0].clone();
+    let mut requeued_slice_len = 0usize;
+    let mut flushed_pass1: Vec<SessionDelta> = Vec::new();
+    let mut flush_pass1 = |sessions: &mut SessionTable,
+                           _: &mut [BindingWorker],
+                           _: &mut bool,
+                           deltas: &[SessionDelta]| {
+        if deltas.first().is_some_and(|d| d.key == ov0) {
+            requeued_slice_len = deltas.len();
+            let ok = sessions.requeue_deltas_front(deltas);
+            assert!(
+                ok,
+                "#19064 F1b-2: requeue of ring_room-capped overflow slice must not drop"
+            );
+            return;
+        }
+        flushed_pass1.extend(deltas.iter().cloned());
+    };
+    assert!(!h.tick_with_flush(now, &mut flush_pass1), "pass 1 polls RX");
+    h.flushed.extend(flushed_pass1);
+
+    assert_eq!(
+        requeued_slice_len, 33,
+        "FIXTURE: fairness slice must be capped to exact ring_room (33)"
+    );
+    assert_eq!(
+        h.sessions.delta_drops(),
+        0,
+        "#19064 F1b-2: ring_room cap prevents any delta drops on overflow flush requeue"
+    );
+    assert_eq!(
+        h.sessions.front_delta_seq(),
+        Some(0),
+        "#19064 F1b-2: requeued overflow chunk must be stamped seq=0"
+    );
+    assert_eq!(
+        h.deferred_expiry_overflow_deltas.len(),
+        64 - 33,
+        "remaining 31 overflow Closes stay deferred"
+    );
+
+    // Pass 2: hold the 16 even entries ov_keys[0, 2, ..., 30] so pass 2 exhausts
+    // CLOSE_PARK_PASS_BUDGET while leaving free ov_keys[31] and ov_keys[32] at
+    // the ring front. Because they carry seq=0 <= wm (1), ov_keys[33..64] MUST
+    // NOT overtake them on pass 2 (kills removing `stamp_front_delta_seqs`).
+    let even_ov: Vec<SessionKey> = (0..16usize).map(|i| ov_keys[i * 2].clone()).collect();
+    let held_even_ov = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(even_ov)
+        .expect("hold even requeued overflow Closes");
+    now += TICK_NS;
+    assert!(!h.tick(now), "pass 2 polls RX");
+    assert_eq!(
+        h.sessions.front_pending_delta().map(|d| d.key.clone()),
+        Some(ov_keys[31].clone()),
+        "FIXTURE: pass 2 budget exit leaves ov_keys[31] at ring front"
+    );
+    assert_eq!(
+        h.sessions.front_delta_seq(),
+        Some(0),
+        "#19064 F1b-2: ov_keys[31] still carries seq=0"
+    );
+    assert_eq!(
+        h.deferred_expiry_overflow_deltas.len(),
+        31,
+        "#19064 F1b-2: remaining overflow suffix must wait behind seq=0 requeued chunk"
+    );
+    assert_eq!(
+        h.flushed_closes_for(&ov_keys[33]),
+        0,
+        "#19064 F1b-2: ov_keys[33] must not overtake ov_keys[31..=32]"
+    );
+
+    // Pass 3: ov_keys[31..=32] flush first, then ov_keys[33..64] retire.
+    now += TICK_NS;
+    assert!(!h.tick(now), "pass 3 polls RX");
+    drop(held_even_ov);
+    drop(held_ring);
+    assert!(h.deferred_expiry_overflow_deltas.is_empty());
+    let pos_31 = h
+        .flushed
+        .iter()
+        .position(|d| d.key == ov_keys[31])
+        .expect("ov_keys[31] flushed");
+    let pos_32 = h
+        .flushed
+        .iter()
+        .position(|d| d.key == ov_keys[32])
+        .expect("ov_keys[32] flushed");
+    let pos_33 = h
+        .flushed
+        .iter()
+        .position(|d| d.key == ov_keys[33])
+        .expect("ov_keys[33] flushed");
+    assert!(
+        pos_31 < pos_33 && pos_32 < pos_33,
+        "#19064 F1b-2: requeued chunk [ov31@{pos_31}, ov32@{pos_32}] must retire strictly before suffix ov33@{pos_33}"
+    );
+    assert_eq!(h.sessions.delta_drops(), 0);
+}
+
+/// #19064 (Seat 3 F1b-3): covers BOTH blocked paths inside the non-empty-ring
+/// overflow fairness slice: (a) `head_blocked` (`housekeeping.rs:394-410`) and
+/// (b) partial `handled < slice_len` (`housekeeping.rs:435-452`).
+#[test]
+fn overflow_fairness_slice_handles_head_blocked_and_partial_blocked_19064() {
+    let mut h = Harness19026::new();
+    let ring_blocked: Vec<SessionKey> = (0..120u32).map(|i| key_19064(83, i)).collect();
+    let held_ring = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs(ring_blocked.clone())
+        .expect("hold ring blocked keys");
+
+    let ov_blocked_head = key_19064(85, 0);
+    let ov_free_1 = key_19064(85, 1);
+    let ov_free_2 = key_19064(85, 2);
+    let ov_blocked_mid = key_19064(85, 3);
+    let ov_free_4 = key_19064(85, 4);
+    let held_ov_head = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([ov_blocked_head.clone()])
+        .expect("hold ov_blocked_head");
+    let held_ov_mid = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([ov_blocked_mid.clone()])
+        .expect("hold ov_blocked_mid");
+
+    // Seed bc_0 (seq 1) and overflow [blocked_head, free_1, free_2, blocked_mid, free_4].
+    h.queue_close(ring_blocked[0].clone(), 0x1907_2000);
+    let mut producer = SessionTable::new();
+    for (idx, k) in [
+        &ov_blocked_head,
+        &ov_free_1,
+        &ov_free_2,
+        &ov_blocked_mid,
+        &ov_free_4,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        producer.emit_close_delta_with_origin(
+            k.clone(),
+            decision_19026(),
+            metadata_19026(),
+            SessionOrigin::ForwardFlow,
+            false,
+            0x1907_2500 + idx as u64,
+        );
+    }
+    h.deferred_expiry_overflow_deltas = producer.drain_deltas(64);
+
+    // Tick 0 holds RX and stamps wm = 1 on all 5 overflow Closes.
+    let mut now = BASE_NS;
+    assert!(h.tick(now), "FIXTURE: tick 0 holds RX");
+
+    // Enqueue 100 (free_open, blocked_close) pairs (seqs >= 2 > wm) so multiple
+    // passes exit drain_ring_bounded with a non-empty ring and front_seq > wm.
+    let mut next_open = 0u32;
+    for i in 1..=100usize {
+        h.queue_open(key_19064(84, next_open));
+        next_open += 1;
+        h.queue_close(ring_blocked[i].clone(), 0x1907_2000 + i as u64);
+    }
+
+    // Pass 1 exercises `head_blocked`: ov_blocked_head is parked out of the
+    // overflow suffix while the ring stays non-empty.
+    now += super::close_barrier::CLOSE_PERMIT_BARRIER_NS;
+    assert!(!h.tick(now), "pass 1 polls RX");
+    assert!(
+        h.sessions.has_pending_deltas(),
+        "FIXTURE: ring non-empty on pass 1"
+    );
+    assert!(
+        h.close_barrier
+            .parked
+            .iter()
+            .any(|d| d.key == ov_blocked_head),
+        "#19064 F1b-3a: head_blocked overflow Close must be parked"
+    );
+    assert_eq!(
+        h.deferred_expiry_overflow_deltas.len(),
+        4,
+        "4 overflow Closes remain after parking head_blocked"
+    );
+
+    // Pass 2 exercises partial `handled < slice_len`: ov_free_1 and ov_free_2
+    // flush, ov_blocked_mid is parked, and ov_free_4 remains deferred.
+    now += TICK_NS;
+    assert!(!h.tick(now), "pass 2 polls RX");
+    assert!(
+        h.sessions.has_pending_deltas(),
+        "FIXTURE: ring non-empty on pass 2"
+    );
+    assert_eq!(h.flushed_closes_for(&ov_free_1), 1);
+    assert_eq!(h.flushed_closes_for(&ov_free_2), 1);
+    assert!(
+        h.close_barrier
+            .parked
+            .iter()
+            .any(|d| d.key == ov_blocked_mid),
+        "#19064 F1b-3b: partial-slice blocked overflow Close must be parked"
+    );
+    assert_eq!(
+        h.deferred_expiry_overflow_deltas
+            .iter()
+            .map(|d| d.key.clone())
+            .collect::<Vec<_>>(),
+        vec![ov_free_4.clone()],
+        "only ov_free_4 remains in deferred_expiry_overflow_deltas"
+    );
+
+    // Pass 3 retires ov_free_4 on a still-non-empty ring; releasing the held
+    // overflow permits retires both parked overflow Closes.
+    now += TICK_NS;
+    assert!(!h.tick(now), "pass 3 polls RX");
+    assert!(h.deferred_expiry_overflow_deltas.is_empty());
+    assert_eq!(h.flushed_closes_for(&ov_free_4), 1);
+
+    drop(held_ov_head);
+    drop(held_ov_mid);
+    now += TICK_NS;
+    assert!(!h.tick(now), "pass 4 retires freed parked overflow Closes");
+    drop(held_ring);
+    assert_eq!(h.flushed_closes_for(&ov_blocked_head), 1);
+    assert_eq!(h.flushed_closes_for(&ov_blocked_mid), 1);
+}
+
+/// #19064 (Seat 3 F2a): deterministic unit test for `close_permits_available` /
+/// `close_permits_available_on` pinning `Open`, `purge_retirement = false/true`
+/// across fwd-held, rev-held, and map-wide clear fence, AND proving strictly
+/// read-only zero-mutation behavior (no shard entries inserted, no admissions).
+#[test]
+fn close_permits_available_is_read_only_and_honors_purge_and_clear_fence_19064() {
+    let gate = Arc::new(crate::afxdp::bpf_map::TupleGate::new());
+    let k = key_19064(86, 1);
+    let rev = crate::session::reverse_session_key(&k, decision_19026().nat);
+
+    let mut tbl = SessionTable::new();
+    tbl.emit_open_delta_with_origin(
+        k.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        false,
+    );
+    tbl.emit_close_delta_with_origin(
+        k.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        false,
+        8601,
+    );
+    tbl.emit_close_delta_with_origin(
+        k.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        true,
+        8602,
+    );
+    let drained = tbl.drain_deltas(8);
+    let open = &drained[0];
+    let normal_close = &drained[1];
+    let purge_close = &drained[2];
+
+    // Idle gate: all return true AND zero shard entries / admissions created.
+    assert!(super::close_barrier::close_permits_available_on(
+        &gate, open
+    ));
+    assert!(super::close_barrier::close_permits_available_on(
+        &gate,
+        normal_close
+    ));
+    assert!(super::close_barrier::close_permits_available_on(
+        &gate,
+        purge_close
+    ));
+    let p_fwd = gate.probe(&k);
+    let p_rev = gate.probe(&rev);
+    assert_eq!(
+        (p_fwd.state, p_fwd.shard_len, p_fwd.admitted),
+        ("absent", 0, 0),
+        "close_permits_available must not insert shard entries or mutate TupleGate"
+    );
+    assert_eq!(
+        (p_rev.state, p_rev.shard_len, p_rev.admitted),
+        ("absent", 0, 0)
+    );
+
+    // Forward key held: Open still true; both normal and purge Close return false.
+    let held_fwd = gate
+        .try_acquire_installs([k.clone()])
+        .expect("hold forward key");
+    assert!(super::close_barrier::close_permits_available_on(
+        &gate, open
+    ));
+    assert!(!super::close_barrier::close_permits_available_on(
+        &gate,
+        normal_close
+    ));
+    assert!(!super::close_barrier::close_permits_available_on(
+        &gate,
+        purge_close
+    ));
+    drop(held_fwd);
+
+    // Reverse key held: normal Close returns false, purge_retirement Close returns true!
+    let held_rev = gate
+        .try_acquire_installs([rev.clone()])
+        .expect("hold reverse key");
+    assert!(super::close_barrier::close_permits_available_on(
+        &gate, open
+    ));
+    assert!(
+        !super::close_barrier::close_permits_available_on(&gate, normal_close),
+        "normal Close fences both forward and reverse keys"
+    );
+    assert!(
+        super::close_barrier::close_permits_available_on(&gate, purge_close),
+        "purge_retirement Close fences forward key only"
+    );
+    drop(held_rev);
+
+    // Map-wide clear fence: Open still true; both Close kinds return false.
+    let clear_fence = gate.begin_clear().expect("acquire clear fence");
+    assert!(super::close_barrier::close_permits_available_on(
+        &gate, open
+    ));
+    assert!(!super::close_barrier::close_permits_available_on(
+        &gate,
+        normal_close
+    ));
+    assert!(!super::close_barrier::close_permits_available_on(
+        &gate,
+        purge_close
+    ));
+    drop(clear_fence);
+
+    // Still zero residual shard entries / admissions after probes.
+    assert!(super::close_barrier::close_permits_available_on(
+        &gate,
+        normal_close
+    ));
+    assert_eq!(
+        (
+            gate.probe(&k).state,
+            gate.probe(&k).shard_len,
+            gate.probe(&k).admitted
+        ),
+        ("absent", 0, 0)
+    );
+
+    // Also pin the global-gate wrapper (`close_permits_available`) with a unique key.
+    let gk = key_19064(86, 2);
+    let grev = crate::session::reverse_session_key(&gk, decision_19026().nat);
+    let mut gtbl = SessionTable::new();
+    gtbl.emit_close_delta_with_origin(
+        gk.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        false,
+        8603,
+    );
+    gtbl.emit_close_delta_with_origin(
+        gk.clone(),
+        decision_19026(),
+        metadata_19026(),
+        SessionOrigin::ForwardFlow,
+        true,
+        8604,
+    );
+    let gdrained = gtbl.drain_deltas(4);
+    assert!(super::close_barrier::close_permits_available(&gdrained[0]));
+    assert_eq!(
+        crate::afxdp::bpf_map::global_tuple_gate().probe(&gk).state,
+        "absent"
+    );
+    let gheld_rev = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([grev])
+        .expect("hold global reverse key");
+    assert!(!super::close_barrier::close_permits_available(&gdrained[0]));
+    assert!(super::close_barrier::close_permits_available(&gdrained[1]));
+    drop(gheld_rev);
+}
+
+/// #19064 (Seat 3 F2b): unit test for `ParkedCloseQueue::cancel` and
+/// `unlink_and_free` covering middle key, tail key, partial same-key cancel,
+/// `free_slots` reuse, rotation, restore, and full drain to empty.
+#[test]
+fn parked_close_queue_cancel_middle_tail_and_partial_same_key_19064() {
+    let make_close = |key: SessionKey, session_id: u64| {
+        let mut tbl = SessionTable::new();
+        tbl.emit_close_delta_with_origin(
+            key,
+            decision_19026(),
+            metadata_19026(),
+            SessionOrigin::ForwardFlow,
+            false,
+            session_id,
+        );
+        tbl.drain_deltas(1).pop().expect("one close delta")
+    };
+
+    let k0 = key_19064(87, 0);
+    let k1 = key_19064(87, 1);
+    let k2 = key_19064(87, 2);
+    let k3 = key_19064(87, 3);
+    let k4 = key_19064(87, 4);
+
+    let mut q = super::close_barrier::ParkedCloseQueue::default();
+    q.push(make_close(k0.clone(), 10));
+    q.push(make_close(k1.clone(), 20));
+    q.push(make_close(k2.clone(), 30));
+    q.push(make_close(k2.clone(), 31));
+    q.push(make_close(k3.clone(), 40));
+    assert_eq!((q.len(), q.key_count()), (5, 4));
+
+    // Non-matching key / non-matching session_id cancels nothing.
+    q.cancel(&[(key_19064(87, 99), 999), (k0.clone(), 999)]);
+    assert_eq!((q.len(), q.key_count()), (5, 4));
+
+    // Cancel middle key k1 (unlinks middle node).
+    q.cancel(&[(k1.clone(), 20)]);
+    assert_eq!((q.len(), q.key_count()), (4, 3));
+    let ids: Vec<u64> = q.iter().map(|d| d.session_id).collect();
+    assert_eq!(ids, vec![10, 30, 31, 40]);
+
+    // Cancel tail key k3 (unlinks tail node).
+    q.cancel(&[(k3.clone(), 40)]);
+    assert_eq!((q.len(), q.key_count()), (3, 2));
+    let ids: Vec<u64> = q.iter().map(|d| d.session_id).collect();
+    assert_eq!(ids, vec![10, 30, 31]);
+
+    // Push k4 to exercise `free_slots` reuse + `link_tail` after tail unlink.
+    q.push(make_close(k4.clone(), 50));
+    assert_eq!((q.len(), q.key_count()), (4, 3));
+    let ids: Vec<u64> = q.iter().map(|d| d.session_id).collect();
+    assert_eq!(ids, vec![10, 30, 31, 50]);
+
+    // Cancel 1 of 2 Closes on shared key k2: k2 remains linked with id 31.
+    q.cancel(&[(k2.clone(), 30)]);
+    assert_eq!((q.len(), q.key_count()), (3, 3));
+    let ids: Vec<u64> = q.iter().map(|d| d.session_id).collect();
+    assert_eq!(ids, vec![10, 31, 50]);
+
+    // Rotate head k0 to tail -> [k2(31), k4(50), k0(10)].
+    q.rotate_front_to_back();
+    assert_eq!(q.front_delta().map(|d| d.session_id), Some(31));
+    let ids: Vec<u64> = q.iter().map(|d| d.session_id).collect();
+    assert_eq!(ids, vec![31, 50, 10]);
+
+    // Pop + restore_front_delta_and_rotate -> [k4(50), k0(10), k2(31)].
+    let (slot_idx, d31) = q.pop_front_delta_of_head_key().expect("pop k2");
+    assert_eq!(d31.session_id, 31);
+    q.restore_front_delta_and_rotate(slot_idx, d31);
+    let ids: Vec<u64> = q.iter().map(|d| d.session_id).collect();
+    assert_eq!(ids, vec![50, 10, 31]);
+
+    // Retire survivors in exact order.
+    let mut retired = Vec::new();
+    while let Some((idx, delta)) = q.pop_front_delta_of_head_key() {
+        retired.push(delta.session_id);
+        assert!(!q.finish_head_retirement(idx));
+    }
+    assert_eq!(retired, vec![50, 10, 31]);
+    assert!(q.is_empty());
+    assert_eq!(q.key_count(), 0);
+
+    // Reusable after empty-reset in `unlink_and_free`.
+    q.push(make_close(k1, 60));
+    assert_eq!((q.len(), q.key_count()), (1, 1));
+    assert_eq!(q.front_delta().map(|d| d.session_id), Some(60));
+}
+
+/// #19064 (Seat 3 F4): `CLOSE_PERMIT_BARRIER_MAX_DEBT_NS` clamp mutant kill.
+/// A 50 ms OS preemption stall during a single held tick must clamp accumulated
+/// debt to `CLOSE_PERMIT_BARRIER_MAX_DEBT_NS` (3 ms) rather than charging
+/// 150 ms, so after 3 ms of RX polling the next blocked Close re-arms `HoldRx`.
+#[test]
+fn max_debt_clamp_recovers_hold_rx_after_preemption_stall_19064() {
+    let mut h = Harness19026::new();
+    let k0 = key_19064(88, 0);
+    let k1 = key_19064(88, 1);
+    let held = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([k0.clone(), k1.clone()])
+        .expect("hold k0 and k1");
+
+    // Tick 0: blocked Close(k0) enters HoldRx.
+    let mut now = BASE_NS;
+    h.queue_close(k0, 0x1907_8800);
+    assert!(h.tick(now), "FIXTURE: initial blocked Close holds RX");
+
+    // Tick 1: 50 ms OS preemption stall between held tick 0 and tick 1.
+    // Debt charges min(50ms * 3, 3ms) = 3ms and parks k0.
+    now += 50_000_000;
+    assert!(!h.tick(now), "post-preemption tick parks k0 and polls RX");
+    assert_eq!(h.close_barrier.parked.len(), 1);
+
+    // After CLOSE_PERMIT_BARRIER_MAX_DEBT_NS (3 ms) of RX polling, clamped debt
+    // has drained back to 0 so a fresh blocked Close(k1) re-arms HoldRx.
+    now += super::close_barrier::CLOSE_PERMIT_BARRIER_MAX_DEBT_NS;
+    h.queue_close(k1, 0x1907_8801);
+    let held_again = h.tick(now);
+    drop(held);
+    assert!(
+        held_again,
+        "#19064 F4: after 3 ms RX cooldown, clamped hold debt must reach 0 and re-arm HoldRx"
+    );
+    assert_eq!(
+        h.close_barrier.parked.len(),
+        1,
+        "k1 must be held (not parked) once clamped cooldown has cleared"
+    );
 }

@@ -177,3 +177,123 @@ fn steady_state_contention_flushes_prefix_and_requeues_suffix() {
         "#13653: requeued suffix must be the gate-blocked close delta"
     );
 }
+
+/// #19064 (Round-1 P1): when `run_export_slice`'s steady-state drain hits a
+/// partial purge (`handled < deltas.len()`) AND `flush_deltas(&deltas[..handled])`
+/// loses a tuple-permit race and requeues `&deltas[k..handled]`, the older
+/// prefix must land strictly IN FRONT OF `&deltas[handled..]` with exact
+/// monotonic `delta_seqs` — never inflating its seqs from the unsplit tail or
+/// letting a deferred overflow `Close(X)` overtake `Open(X)`.
+#[test]
+fn steady_state_partial_flush_requeue_preserves_fifo_and_delta_seqs_19064() {
+    let channel = RuntimeViewChannel::default();
+    let shared_runtime = channel.reader();
+    let shared_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>> =
+        Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let export_buffer = ExportBufferState::new();
+    let session_export_ack = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let mut sessions = SessionTable::new();
+    let key_a = gate_key(19_064);
+    let key_x = gate_key(19_065);
+    let key_b = gate_key(19_066);
+
+    // Enqueue [Close(A) (seq 1), Open(X) (seq 2)], record overflow watermark
+    // wm = 2 for Close(X), then enqueue newer Close(B) (seq 3).
+    queue_close(&mut sessions, key_a.clone());
+    sessions.emit_open_delta_with_origin(
+        key_x.clone(),
+        gate_decision(),
+        gate_metadata(),
+        SessionOrigin::ForwardFlow,
+        false,
+    );
+    let wm_x = sessions.current_delta_seq();
+    assert_eq!(wm_x, 2, "FIXTURE: Open(X) has seq 2");
+
+    let mut barrier = super::close_barrier::ClosePermitBarrier::default();
+    barrier.sync_overflow_watermarks(1, wm_x);
+
+    queue_close(&mut sessions, key_b.clone());
+    assert_eq!(sessions.delta_seqs_for_test(), vec![1, 2, 3]);
+
+    // Hold Close(B) so purge stops at handled = 2 ([Close(A), Open(X)]).
+    let held = crate::afxdp::bpf_map::global_tuple_gate()
+        .try_acquire_installs([key_b.clone()])
+        .expect("hold Close(B)");
+
+    let mut bindings: Vec<BindingWorker> = Vec::new();
+    let binding_lookup = WorkerBindingLookup::default();
+    let forwarding = ForwardingState::default();
+    let mut worker_export: Option<WorkerExportState> = None;
+    let mut export_echo_scratch: Vec<(
+        SessionKey,
+        SessionDecision,
+        SessionMetadata,
+        SessionOrigin,
+    )> = Vec::new();
+    let mut shared_recycles: Vec<(u32, u64)> = Vec::new();
+    let mut worker_lossless_wedged = false;
+
+    // Simulate flush_session_deltas losing the permit race on Close(A) and
+    // requeueing the handled prefix [Close(A), Open(X)].
+    let mut flush_deltas = |sessions: &mut SessionTable,
+                            _: &mut [BindingWorker],
+                            _: &mut bool,
+                            deltas: &[SessionDelta]| {
+        assert_eq!(
+            deltas.len(),
+            2,
+            "FIXTURE: handled prefix is [Close(A), Open(X)]"
+        );
+        assert!(sessions.requeue_deltas_front(deltas));
+    };
+
+    let (skip_tick, _did_work) = run_export_slice(
+        &mut sessions,
+        &mut bindings,
+        &binding_lookup,
+        &forwarding,
+        &mut worker_export,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &export_buffer,
+        &mut export_echo_scratch,
+        &mut shared_recycles,
+        &shared_runtime,
+        &shared_sessions,
+        &shared_owner_rg_indexes,
+        &session_export_ack,
+        0,
+        &mut flush_deltas,
+        &mut worker_lossless_wedged,
+    );
+    drop(held);
+
+    assert!(skip_tick, "partial purge with requeue must yield the tick");
+    assert_eq!(
+        sessions.delta_seqs_for_test(),
+        vec![1, 2, 3],
+        "#19064 P1: run_export_slice must preserve exact monotonic delta_seqs [1, 2, 3]"
+    );
+    assert_eq!(
+        barrier.eligible_overflow_prefix(sessions.front_delta_seq()),
+        0,
+        "#19064 P1: overflow Close(X) (wm=2) must wait behind requeued [Close(A)@1, Open(X)@2]"
+    );
+
+    let drained = sessions.drain_deltas(16);
+    let order: Vec<(SessionKey, SessionDeltaKind)> =
+        drained.into_iter().map(|d| (d.key, d.kind)).collect();
+    assert_eq!(
+        order,
+        vec![
+            (key_a, SessionDeltaKind::Close),
+            (key_x, SessionDeltaKind::Open),
+            (key_b, SessionDeltaKind::Close),
+        ],
+        "#19064 P1: strict FIFO order [Close(A), Open(X), Close(B)] must be preserved"
+    );
+}

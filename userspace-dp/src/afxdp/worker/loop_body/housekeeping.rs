@@ -269,7 +269,10 @@ pub(super) fn run_session_housekeeping(
     //   - the bounded barrier parks it behind a held tuple permit;
     //   - the pass spends its parking budget (`CLOSE_PARK_PASS_BUDGET`)
     //     first. That returns with deltas still in the ring, including
-    //     Closes whose permits are FREE, and defers the overflow suffix.
+    //     Closes whose permits are FREE, and defers any overflow entry whose
+    //     ring watermark has not yet been passed (eligible older overflow
+    //     entries still receive a bounded fairness slice,
+    //     `CLOSE_OVERFLOW_FAIR_SLICE`, capped by ring room).
     // Either way, those Closes wait across the RX poll.
     // A full ring may have accepted the first Close deltas and returned the
     // suffix that did not fit on their `ExpiredSession` records. Drain the
@@ -294,13 +297,17 @@ pub(super) fn run_session_housekeeping(
     // exceptions) holds for the reverse's shared copy too. (A pair
     // whose halves are due in DIFFERENT ticks can still straddle two passes,
     // as before #18780: #19037.)
-    // #19026 (cycle 2, Codex R15 P1#3 / R13 N2): an earlier tick's deferred
-    // suffix is retired HERE, after the ring, never before it: the ring can
-    // still hold an older Open/Update of the same session, and a Close must
-    // not overtake its own session's older delta. Deltas RX queued since the
-    // deferral also drain first; for the same session those are newer
-    // deltas of a re-materialized same-id row (Close after them is the
-    // correct order) or a new incarnation (id-fenced at flush).
+    // #19026 (cycle 2, Codex R15 P1#3 / R13 N2) + #19064 (Codex residual 3):
+    // an earlier tick's deferred suffix is retired HERE, never ahead of any
+    // older ring delta (`front_delta_seq <= watermark`): the ring can still
+    // hold an older Open/Update of the same session, and a Close must not
+    // overtake its own session's older delta. When the ring empties, the whole
+    // suffix drains; when sustained budget-exhausting refills leave only newer
+    // deltas (`front_delta_seq > watermark`) in the ring, the eligible prefix
+    // still retires in a bounded fairness slice (`CLOSE_OVERFLOW_FAIR_SLICE`,
+    // capped by `delta_ring_room()`). For the same session, newer deltas queued
+    // before retirement are either a re-materialized same-id row or a new
+    // incarnation (id-fenced at flush).
     let mut expiry_overflow_deltas = std::mem::take(deferred_expiry_overflow_deltas);
     expiry_overflow_deltas.extend(
         expired_entries
@@ -659,9 +666,12 @@ fn flush_overflow_chunks(
     None
 }
 
-/// #19026 (R13 F1): retry every parked Close (oldest first). One whose
-/// permit is free retires through the ordinary purge + flush. One the flush
-/// requeued (it lost the permit race) goes back to the slot.
+/// #19026 (R13 F1) / #19064 (R13-N8 & R14): retry up to
+/// `CLOSE_PARKED_RETRY_BUDGET` parked Closes per housekeeping pass in
+/// round-robin key order, strictly oldest-first per key. One whose permit is
+/// free retires through the ordinary purge + flush; one the flush requeued (it
+/// lost the permit race) returns to the front of its key's FIFO and rotates
+/// that key to the tail.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 fn retry_parked_closes(
     sessions: &mut crate::session::SessionTable,
@@ -760,11 +770,12 @@ fn retry_parked_closes(
                     && front.session_id == delta.session_id
             });
         if requeued {
-            if let Some(back) = sessions.pop_front_delta() {
-                close_barrier
-                    .parked
-                    .restore_front_delta_and_rotate(slot_idx, back);
-            }
+            let back = sessions
+                .pop_front_delta()
+                .expect("requeued parked close must be present at ring front");
+            close_barrier
+                .parked
+                .restore_front_delta_and_rotate(slot_idx, back);
         } else if close_barrier.parked.finish_head_retirement(slot_idx) {
             // This key has another queued Close exposed at its front; it has
             // not been inspected yet in this call.
@@ -772,6 +783,42 @@ fn retry_parked_closes(
         }
     }
     close_barrier.record_parked_retry_work(inspected);
+}
+
+/// #19064 (Round-1 P1): partial-purge requeue + prefix flush shared by
+/// `drain_and_flush_all_impl` and `export_slice::run_export_slice`.
+///
+/// Requeues the unhandled suffix `&deltas[handled..]` with its exact saved
+/// sequence numbers BEFORE calling `flush_deltas(&deltas[..handled])`, while
+/// keeping `[..handled]` in `last_drained_seqs`. If `flush_deltas` loses a
+/// tuple-permit race and requeues `&deltas[k..handled]` to the ring front, that
+/// older prefix lands strictly IN FRONT OF `&deltas[handled..]` with its exact
+/// `[s_k..s_{handled-1}]` sequence numbers (zero drops because `deltas` was
+/// just drained from the ring), preserving strict FIFO order and `delta_seqs`
+/// monotonicity.
+pub(super) fn flush_partial_prefix_and_requeue_suffix(
+    sessions: &mut crate::session::SessionTable,
+    bindings: &mut [BindingWorker],
+    worker_lossless_wedged: &mut bool,
+    flush_deltas: &mut dyn FnMut(
+        &mut crate::session::SessionTable,
+        &mut [BindingWorker],
+        &mut bool,
+        &[SessionDelta],
+    ),
+    deltas: &[SessionDelta],
+    handled: usize,
+) {
+    let suffix_seqs = sessions.split_last_drained_seqs(handled);
+    sessions.requeue_deltas_front_with_seqs(&deltas[handled..], &suffix_seqs);
+    flush_deltas(
+        sessions,
+        bindings,
+        worker_lossless_wedged,
+        &deltas[..handled],
+    );
+    sessions.clear_last_drained_seqs();
+    sessions.set_close_head_blocked(true);
 }
 
 // #13075: the loop's `drain_and_flush_all!` macro as a fn (shared with
@@ -815,20 +862,20 @@ pub(super) fn drain_and_flush_all_impl(
             Some(&mut *sessions),
         );
         if handled < deltas.len() {
-            let suffix_seqs = sessions.split_last_drained_seqs(handled);
-            flush_deltas(
+            flush_partial_prefix_and_requeue_suffix(
                 sessions,
                 bindings,
                 worker_lossless_wedged,
-                &deltas[..handled],
+                flush_deltas,
+                &deltas,
+                handled,
             );
-            sessions.requeue_deltas_front_with_seqs(&deltas[handled..], &suffix_seqs);
-            sessions.set_close_head_blocked(true);
             *deferred_delta_cleanup = true;
             break;
         }
         // #2669: flush UNCONDITIONALLY (see mod.rs macro for rationale).
         flush_deltas(sessions, bindings, worker_lossless_wedged, &deltas);
+        sessions.clear_last_drained_seqs();
         // #19026: the flush takes the close permits again and, when one is
         // busy, requeues the suffix it could not retire. A pass that left the
         // queue no shorter made no progress: yield to the caller's bounded
