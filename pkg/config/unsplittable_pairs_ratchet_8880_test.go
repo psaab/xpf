@@ -332,7 +332,11 @@ func TestUnsplittablePairRatchet8880(t *testing.T) {
 	//
 	// Re-derived at this base, twice, not computed as 460 - 8.
 	const (
-		wantArgs2 = 101
+		// #19199/#19202/#19204 (7e1245b53c) grows args>=2 101 -> 102 by
+		// admitting multi leaf `ingress interface` on non-packedStatements
+		// `port-mirroring instance input ingress` (re-derived at 2c2fbe7b7f,
+		// #18847).
+		wantArgs2 = 102
 		// #8928 admitted `ip-monitoring policy`, so exactly one more pair is
 		// in scope and therefore one more is unsplittable. Re-derived by
 		// running the cell at this base, not by adding one to the old value.
@@ -382,7 +386,12 @@ func TestUnsplittablePairRatchet8880(t *testing.T) {
 		// packed/split parity cell, and packedStatements was measured NOT
 		// applicable -- opting in reds the #8768 fixture guard without
 		// changing chain behavior.
-		wantArgs1 = 453
+		// #18847 (re-derived at 2c2fbe7b7f, after #16580 fbb5435233 opted
+		// `dhcp-relay` into packedStatements, #17172 ff3249592a opted
+		// `ipsec/gateway/dead-peer-detection` into packedStatements, and
+		// #18762/#18787/#19199/#18771 landed scope admissions): tightens
+		// args>=1 453 -> 450.
+		wantArgs1 = 450
 	)
 	pairs2, _ := unsplittablePairs8880(2)
 	pairs1, conflict1 := unsplittablePairs8880(1)

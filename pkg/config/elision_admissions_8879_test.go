@@ -813,6 +813,16 @@ func TestAdmittedDropsAreReadSomewhere8879(t *testing.T) {
 		"security pre-id-default-policy":   "pre-id session logging is inert; no pre-identification admit path exists",
 		"interface-routes rib-group":       "global main-to-instance import is unsupported and rejected at strict commit",
 		"routing-options interface-routes": "global main-to-instance import is unsupported and rejected at strict commit",
+		// #15782/#15840 (fd06005c8b): `system license autoupdate` now emits an
+		// explicit accepted-but-inert commit warning (previously inert without
+		// warning, so counted in the READ upper bound). Re-derived (#18847):
+		// 58 of 68 READ upper bound, 10 advisory-only.
+		"system license":     "license autoupdate URL is accepted-only; no license fetcher is implemented (#15782)",
+		"license autoupdate": "license autoupdate URL is accepted-only; no license fetcher is implemented (#15782)",
+		// #16079 (b3186f72d4): `services application-identification` child
+		// knobs (`no-application-system-cache`) now emit explicit accepted-only
+		// advisories on strict and tolerant paths (#18847).
+		"services application-identification": "application-identification child knobs are accepted-only advisories (#16079)",
 	}
 	inertMarkers := []string{
 		"inert", "no runtime effect", "no effect", "accepted-only",
@@ -1156,12 +1166,15 @@ func TestElisionSuppressedAValidation8879(t *testing.T) {
 			"ECMP / consistent-hash load-balancing is silently disabled"},
 		// THIRD instance (#8943). Same shape, security-relevant: a
 		// destination-NAT rule naming a pool that does not exist.
+		// #15001 (306f84dc92) rejects undefined NAT `from zone` references at
+		// strict commit, so all three arms define `security-zone untrust` to
+		// isolate discrimination on the pool cross-reference (#18847).
 		{"security nat destination",
-			`security { nat { destination { rule-set rs1 { from zone untrust; rule r1 { ` +
+			`security { zones { security-zone untrust; } nat { destination { rule-set rs1 { from zone untrust; rule r1 { ` +
 				`match { destination-address 10.9.0.0/24; } then { destination-nat pool no-such-pool-7717; } } } } } }`,
-			`security { nat destination { rule-set rs1 { from zone untrust; rule r1 { ` +
+			`security { zones { security-zone untrust; } nat destination { rule-set rs1 { from zone untrust; rule r1 { ` +
 				`match { destination-address 10.9.0.0/24; } then { destination-nat pool no-such-pool-7717; } } } } }`,
-			`security { nat { destination { pool ok-pool-7717 { address 10.9.0.9/32; } ` +
+			`security { zones { security-zone untrust; } nat { destination { pool ok-pool-7717 { address 10.9.0.9/32; } ` +
 				`rule-set rs1 { from zone untrust; rule r1 { match { destination-address 10.9.0.0/24; } ` +
 				`then { destination-nat pool ok-pool-7717; } } } } } }`,
 			"destination NAT silently does not translate"},

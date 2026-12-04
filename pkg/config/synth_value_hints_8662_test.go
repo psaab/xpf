@@ -26,6 +26,11 @@ func TestSynthPairUsesSchemaValueHints8662(t *testing.T) {
 		want string // v1 must be this
 	}{
 		{"unit number", &schemaNode{valueHint: ValueHintUnitNumber}, "0"},
+		// #14442 / #14729 (bec950e950): `interfaces xpfname unit` left the
+		// divergence inventory because the compact reader was fixed; pin the
+		// shipped unit schema node directly here (matching the bgp peer-as
+		// precedent below) so synthPair coverage survives the fix (#18847).
+		{"interfaces unit as shipped", schemaInterfaces.wildcard.children["unit"], "0"},
 		{"interface name", &schemaNode{valueHint: ValueHintInterfaceName}, "ge-0/0/0.0"},
 		{"numeric placeholder", &schemaNode{placeholder: "<0..255>"}, "1"},
 		// #8690: these three cases carry the `protocols` family's synthesis
@@ -92,7 +97,11 @@ func TestHintExposedDivergencesStayVisible8662(t *testing.T) {
 	// One from each family the sweep exposed, chosen because each is a value an
 	// operator would notice missing.
 	for _, want := range []string{
-		"interfaces xpfname unit",
+		// #14442 / #14729 (bec950e950): `interfaces xpfname unit` left the
+		// inventory because #14442 routed interface-level reads through
+		// packedBody(ifBody), fixing the compact reader. Its ValueHintUnitNumber
+		// synthesis coverage stays pinned directly on the shipped schema node in
+		// TestSynthPairUsesSchemaValueHints8662 above (#18847).
 		"system login user xpfarg uid",
 		// #8690 family 4 normalized the two protocols entries that used to sit
 		// here — `protocols ospf reference-bandwidth` and `protocols isis

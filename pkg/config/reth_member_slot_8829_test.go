@@ -87,7 +87,10 @@ func TestInterfaceSlotParsesBothSpellings8829(t *testing.T) {
 // shape.
 func TestAlignmentGateSeesBothSpellings8829(t *testing.T) {
 	mk := func(iface string) string {
-		return `chassis { cluster { node-id 0; reth-count 1; ` +
+		// #16456 (088d3c99ab) rejects unknown `chassis cluster` statements;
+		// the Junos/compiler keyword is `node 0`, not `node-id 0` (which
+		// previously dropped silently and zero-defaulted NodeID to 0) (#18847).
+		return `chassis { cluster { node 0; reth-count 1; ` +
 			`authentication-key "s3cret-cluster-key-value"; } ` +
 			`device-map { interface ` + iface + ` { pci 0000:01:00.0; } } }`
 	}

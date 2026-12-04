@@ -480,12 +480,13 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			open:   "tunnel",
 			closer: " } }",
 			stmts: map[string]string{
-				"source":          "source 10.0.0.1",
-				"destination":     "destination 10.0.0.2",
-				"mode":            "mode gre",
-				"key":             "key 42",
-				"ttl":             "ttl 64",
-				"keepalive-retry": "keepalive-retry 3",
+				"source":                  "source 10.0.0.1",
+				"destination":             "destination 10.0.0.2",
+				"mode":                    "mode gre",
+				"key":                     "key 42",
+				"ttl":                     "ttl 64",
+				"keepalive-retry":         "keepalive-retry 3",
+				"clear-dont-fragment-bit": "clear-dont-fragment-bit",
 			},
 			second: map[string]string{
 				"source":          "source 10.0.0.9",
@@ -502,12 +503,13 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 			open:   "tunnel",
 			closer: " } } }",
 			stmts: map[string]string{
-				"source":          "source 10.0.0.1",
-				"destination":     "destination 10.0.0.2",
-				"mode":            "mode gre",
-				"key":             "key 42",
-				"ttl":             "ttl 64",
-				"keepalive-retry": "keepalive-retry 3",
+				"source":                  "source 10.0.0.1",
+				"destination":             "destination 10.0.0.2",
+				"mode":                    "mode gre",
+				"key":                     "key 42",
+				"ttl":                     "ttl 64",
+				"keepalive-retry":         "keepalive-retry 3",
+				"clear-dont-fragment-bit": "clear-dont-fragment-bit",
 			},
 			second: map[string]string{
 				"source":          "source 10.0.0.9",
@@ -1091,6 +1093,196 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				return out
 			},
 		},
+		// #14431/#14558 (4660f154d6): interface family inet/inet6 filter opt-in.
+		"interfaces/*/unit/family/inet/filter": {
+			prefix: "firewall { family inet { filter f1 { term t { then accept; } } filter f2 { term t { then accept; } } filter f3 { term t { then accept; } } filter f4 { term t { then accept; } } } } interfaces { ge-0/0/0 { unit 0 { family inet { ",
+			open:   "filter",
+			closer: " } } } }",
+			stmts: map[string]string{
+				"input":  "input f1",
+				"output": "output f2",
+			},
+			second: map[string]string{
+				"input":  "input f3",
+				"output": "output f4",
+			},
+			read: func(c *Config) string {
+				ifc := c.Interfaces.Interfaces["ge-0/0/0"]
+				if ifc == nil || ifc.Units[0] == nil {
+					return "<no unit>"
+				}
+				u := ifc.Units[0]
+				return fmt.Sprintf("in4=%q out4=%q", u.FilterInputV4, u.FilterOutputV4)
+			},
+		},
+		"interfaces/*/unit/family/inet6/filter": {
+			prefix: "firewall { family inet6 { filter f1 { term t { then accept; } } filter f2 { term t { then accept; } } filter f3 { term t { then accept; } } filter f4 { term t { then accept; } } } } interfaces { ge-0/0/0 { unit 0 { family inet6 { ",
+			open:   "filter",
+			closer: " } } } }",
+			stmts: map[string]string{
+				"input":  "input f1",
+				"output": "output f2",
+			},
+			second: map[string]string{
+				"input":  "input f3",
+				"output": "output f4",
+			},
+			read: func(c *Config) string {
+				ifc := c.Interfaces.Interfaces["ge-0/0/0"]
+				if ifc == nil || ifc.Units[0] == nil {
+					return "<no unit>"
+				}
+				u := ifc.Units[0]
+				return fmt.Sprintf("in6=%q out6=%q", u.FilterInputV6, u.FilterOutputV6)
+			},
+		},
+		// #16865 (5f0ed4347c): `family iso` opted into packedStatements; no
+		// `("iso", ...)` leaf is admitted to compactNormalizeInScope today, so
+		// `stmts` is empty and the reverse check keeps it honest if one is added.
+		"interfaces/*/unit/family/iso": {
+			prefix: "interfaces { lo0 { unit 0 { family { ",
+			open:   "iso",
+			closer: " } } } }",
+			stmts:  map[string]string{},
+			read: func(c *Config) string {
+				ifc := c.Interfaces.Interfaces["lo0"]
+				if ifc == nil || ifc.Units[0] == nil {
+					return "<no unit>"
+				}
+				return fmt.Sprintf("iso=%v", ifc.Units[0].ISOAddresses)
+			},
+		},
+		// #16580 (fbb5435233): DHCPv4/v6 relay containers opted into packedStatements.
+		"forwarding-options/dhcp-relay": {
+			prefix: "forwarding-options { ",
+			open:   "dhcp-relay",
+			closer: " }",
+			stmts: map[string]string{
+				"active-server-group": "active-server-group sg1",
+				"server-group":        "server-group sg1 10.0.0.10",
+				"group":               "group g1 interface ge-0/0/0.0",
+			},
+			second: map[string]string{
+				"active-server-group": "active-server-group sg2",
+				"server-group":        "server-group sg2 10.0.0.20",
+				"group":               "group g2 interface ge-0/0/1.0",
+			},
+			read: func(c *Config) string {
+				r := c.ForwardingOptions.DHCPRelay
+				if r == nil {
+					return "<no relay>"
+				}
+				var sgs []string
+				for name, sg := range r.ServerGroups {
+					sgs = append(sgs, fmt.Sprintf("%s=%v", name, sg.Servers))
+				}
+				sort.Strings(sgs)
+				var gs []string
+				for name, g := range r.Groups {
+					gs = append(gs, fmt.Sprintf("%s(asg=%q,if=%v)", name, g.ActiveServerGroup, g.Interfaces))
+				}
+				sort.Strings(gs)
+				return fmt.Sprintf("asg=%q sgs=%v gs=%v", r.ActiveServerGroup, sgs, gs)
+			},
+		},
+		"forwarding-options/dhcp-relay/group": {
+			prefix: "forwarding-options { dhcp-relay { server-group sg1 { 10.0.0.10; } server-group sg2 { 10.0.0.20; } ",
+			open:   "group g1",
+			closer: " } }",
+			stmts: map[string]string{
+				"active-server-group": "active-server-group sg1",
+				"interface":           "interface ge-0/0/0.0",
+			},
+			second: map[string]string{
+				"active-server-group": "active-server-group sg2",
+				"interface":           "interface ge-0/0/1.0",
+			},
+			read: func(c *Config) string {
+				r := c.ForwardingOptions.DHCPRelay
+				if r == nil || r.Groups["g1"] == nil {
+					return "<no group>"
+				}
+				g := r.Groups["g1"]
+				return fmt.Sprintf("asg=%q if=%v", g.ActiveServerGroup, g.Interfaces)
+			},
+		},
+		"forwarding-options/dhcp-relay/dhcpv6/group": {
+			// Supply a relay-level default active-server-group and a baseline
+			// sibling `group g1` with an interface so validateDHCPRelayV6Config9553
+			// accepts both single-leaf same-leaf fixtures (`active-server-group`
+			// repeated alone, and `interface` repeated alone) while every
+			// admitted leaf remains live and observable (#18847).
+			prefix: "forwarding-options { dhcp-relay { dhcpv6 { server-group sg0 { 2001:db8::1; } server-group sg1 { 2001:db8::10; } server-group sg2 { 2001:db8::20; } active-server-group sg0; group g1 { interface ge-0/0/9.0; } ",
+			open:   "group g1",
+			closer: " } } }",
+			stmts: map[string]string{
+				"active-server-group": "active-server-group sg1",
+				"interface":           "interface ge-0/0/0.0",
+			},
+			second: map[string]string{
+				"active-server-group": "active-server-group sg2",
+				"interface":           "interface ge-0/0/1.0",
+			},
+			read: func(c *Config) string {
+				r := c.ForwardingOptions.DHCPRelay
+				if r == nil || r.V6 == nil || r.V6.Groups["g1"] == nil {
+					return "<no v6 group>"
+				}
+				g := r.V6.Groups["g1"]
+				return fmt.Sprintf("asg=%q if=%v", g.ActiveServerGroup, g.Interfaces)
+			},
+		},
+		// #15691/#15893 (959eeee6c5): DHCPv4/v6 local-server pool containers.
+		"system/services/dhcp-local-server/group/pool": {
+			prefix: "system { services { dhcp-local-server { group g1 { ",
+			open:   "pool p1",
+			closer: " } } } }",
+			stmts: map[string]string{
+				"dns-server":     "dns-server 10.0.1.53",
+				"static-binding": "static-binding 00:11:22:33:44:55 fixed-address 10.0.1.50",
+			},
+			second: map[string]string{
+				"dns-server":     "dns-server 10.0.1.54",
+				"static-binding": "static-binding 00:11:22:33:44:66 fixed-address 10.0.1.51",
+			},
+			read: func(c *Config) string {
+				s := c.System.DHCPServer.DHCPLocalServer
+				if s == nil || s.Groups["g1"] == nil || len(s.Groups["g1"].Pools) == 0 {
+					return "<no pool>"
+				}
+				p := s.Groups["g1"].Pools[0]
+				var sb []string
+				for _, b := range p.StaticBindings {
+					sb = append(sb, fmt.Sprintf("%s=%s", b.MACAddress, b.FixedAddress))
+				}
+				return fmt.Sprintf("dns=%v sb=%v", p.DNSServers, sb)
+			},
+		},
+		"system/services/dhcpv6-local-server/group/pool": {
+			prefix: "system { services { dhcpv6-local-server { group g1 { ",
+			open:   "pool p1",
+			closer: " } } } }",
+			stmts: map[string]string{
+				"dns-server":     "dns-server 2001:db8:1::53",
+				"static-binding": "static-binding 00:11:22:33:44:55 fixed-address 2001:db8:1::50",
+			},
+			second: map[string]string{
+				"dns-server":     "dns-server 2001:db8:1::54",
+				"static-binding": "static-binding 00:11:22:33:44:66 fixed-address 2001:db8:1::51",
+			},
+			read: func(c *Config) string {
+				s := c.System.DHCPServer.DHCPv6LocalServer
+				if s == nil || s.Groups["g1"] == nil || len(s.Groups["g1"].Pools) == 0 {
+					return "<no v6 pool>"
+				}
+				p := s.Groups["g1"].Pools[0]
+				var sb []string
+				for _, b := range p.StaticBindings {
+					sb = append(sb, fmt.Sprintf("%s=%s", b.MACAddress, b.FixedAddress))
+				}
+				return fmt.Sprintf("dns=%v sb=%v", p.DNSServers, sb)
+			},
+		},
 	}
 }
 
@@ -1218,6 +1410,18 @@ func TestPackedOptInHoldsForEveryLeafPair8768(t *testing.T) {
 		"security/zones/security-zone/address-book address-set+description": true,
 		"security/address-book/global address-set+description":              true,
 		"security/address-book/* address-set+description":                   true,
+		// #18847: `forwarding-options/dhcp-relay` (`group` container head,
+		// opted in by #16580 fbb5435233). Same nested-elision shape as
+		// `address-set` above: `group` is a container with no closing brace in
+		// a packed run, so `group g1 interface ge-0/0/0.0 active-server-group
+		// sg1;` binds `active-server-group` inside `group g1` (it is also a
+		// declared child of `group`), and `group g1 interface ge-0/0/0.0
+		// server-group sg1 10.0.0.10;` absorbs the trailing tokens into
+		// `group`'s multi `interface` leaf (because `server-group`'s IP tail is
+		// outside its schema `args: 1`). Every reverse pair and same-leaf pair
+		// agrees.
+		"forwarding-options/dhcp-relay group+active-server-group": true,
+		"forwarding-options/dhcp-relay group+server-group":        true,
 		// The reverse order, which surfaced only once the fixture was written
 		// FLAT and the parse guard above stopped the arm failing silently.
 		// Re-derived against origin/master rather than carried over:
@@ -1846,8 +2050,8 @@ func tunnelRead8904(perUnit bool) func(*Config) string {
 					out += "|<nil>"
 					continue
 				}
-				out += fmt.Sprintf("|src=%s dst=%s mode=%s key=%d ttl=%d kar=%d",
-					tn.Source, tn.Destination, tn.Mode, tn.Key, tn.TTL, tn.KeepaliveRetry)
+				out += fmt.Sprintf("|src=%s dst=%s mode=%s key=%d ttl=%d kar=%d df=%v",
+					tn.Source, tn.Destination, tn.Mode, tn.Key, tn.TTL, tn.KeepaliveRetry, tn.ClearDontFragmentBit)
 			}
 		}
 		return out

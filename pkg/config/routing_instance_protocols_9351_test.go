@@ -568,31 +568,50 @@ func TestPerInstanceBGPNeighbourElidedSpellingHasNoGateToDisarm9351(t *testing.T
 		return compileTree(tree, o, nil)
 	}
 
-	// --- peer-as: a gate DOES fire, and it objects to the DROP, not the shape.
+	// --- peer-as: #14409 (c927186fe3) taught applyBGPNeighborProps9192
+	// (bgpNeighborBody14409) to expand packed neighbor tails directly via
+	// packedBodyChildren, so elided `neighbor 10.0.0.2 peer-as 65001;` now
+	// compiles cleanly and binds PeerAS=65001 whether the compact-normalize
+	// pass is on or off. Pin both that survival AND that a genuinely missing
+	// peer-as (`neighbor 10.0.0.2;`) is STILL rejected by the missing-peer-as
+	// gate in both passes (so the gate is not disarmed) (#18847).
+	neighbourPeerAS := func(cfg *Config) uint32 {
+		if cfg == nil {
+			return 0
+		}
+		for _, ri := range cfg.RoutingInstances {
+			if ri.Name == "V" && ri.BGP != nil && len(ri.BGP.Neighbors) > 0 {
+				return ri.BGP.Neighbors[0].PeerAS
+			}
+		}
+		return 0
+	}
 	bracedAS := `routing-instances { V { instance-type vrf; protocols { bgp { group g1 { type external; neighbor 10.0.0.2 { peer-as 65001; } } } } } }`
 	elidedAS := `routing-instances { V { instance-type vrf; protocols { bgp { group g1 { type external; neighbor 10.0.0.2 peer-as 65001; } } } } }`
+	missingAS := `routing-instances { V { instance-type vrf; protocols { bgp { group g1 { type external; neighbor 10.0.0.2; } } } } }`
 	for _, skip := range []bool{true, false} {
-		if _, err := compile(bracedAS, skip); err != nil {
+		if cfg, err := compile(bracedAS, skip); err != nil {
 			t.Fatalf("BRACED peer-as must be legitimate in both passes (skipPass=%v): %v", skip, err)
+		} else if got := neighbourPeerAS(cfg); got != 65001 {
+			t.Fatalf("BRACED peer-as (skipPass=%v) = %d, want 65001", skip, got)
 		}
-	}
-	_, offErr := compile(elidedAS, true)
-	if offErr == nil {
-		t.Errorf("with the pass DISABLED the elided peer-as should be dropped and REJECTED; " +
-			"an acceptance here means the reading below is not measuring what it claims")
-	} else if !strings.Contains(offErr.Error(), "missing/invalid peer-as") {
-		// Assert the MESSAGE, not merely the failure: a rejection for some other
-		// reason would score this cell green while the gate under discussion is
-		// silent.
-		t.Errorf("the pass-disabled rejection must name the MISSING VALUE, which is what makes "+
-			"this a benign disarm rather than a real one; got %q", offErr)
-	}
-	if _, err := compile(elidedAS, false); err != nil {
-		t.Errorf("with the pass ENABLED the elided peer-as must survive and the same gate accept: %v", err)
+		if cfg, err := compile(elidedAS, skip); err != nil {
+			t.Errorf("ELIDED peer-as must survive via #14409 packed-tail expansion in both passes (skipPass=%v): %v", skip, err)
+		} else if got := neighbourPeerAS(cfg); got != 65001 {
+			t.Errorf("ELIDED peer-as (skipPass=%v) = %d, want 65001", skip, got)
+		}
+		_, missErr := compile(missingAS, skip)
+		if missErr == nil {
+			t.Errorf("missing peer-as must still be REJECTED (skipPass=%v); an acceptance means the gate was disarmed", skip)
+		} else if !strings.Contains(missErr.Error(), "missing/invalid peer-as") {
+			t.Errorf("missing peer-as rejection (skipPass=%v) must name the MISSING VALUE; got %q", skip, missErr)
+		}
 	}
 
 	// --- export / import: NO gate fires in any leg, so the verdict cannot
-	// distinguish "carried" from "dropped". Read the compiled value.
+	// distinguish "carried" from "dropped". Read the compiled value. Under
+	// #14409 (c927186fe3) bgpNeighborBody14409 expands packed neighbor tails
+	// directly, so elided `export pol1` reaches the neighbour in BOTH passes.
 	neighbourPolicies := func(cfg *Config) (string, string) {
 		for _, ri := range cfg.RoutingInstances {
 			if ri.Name == "V" && ri.BGP != nil && len(ri.BGP.Neighbors) > 0 {
@@ -624,9 +643,8 @@ func TestPerInstanceBGPNeighbourElidedSpellingHasNoGateToDisarm9351(t *testing.T
 		t.Fatalf("CONTROL: braced export/import = %q/%q, want pol1/pol1", be, bi)
 	}
 	eOff, _ := compile(elided, true)
-	if ex, _ := neighbourPolicies(eOff); ex != "" {
-		t.Errorf("with the pass DISABLED the elided export should be DROPPED (that is the #9351 "+
-			"defect and what makes the pass load-bearing here); got %q", ex)
+	if ex, _ := neighbourPolicies(eOff); ex != "pol1" {
+		t.Errorf("with the pass DISABLED #14409 packed-tail expansion must still carry elided export; got %q, want %q", ex, be)
 	}
 	eOn, _ := compile(elided, false)
 	if ex, _ := neighbourPolicies(eOn); ex != "pol1" {

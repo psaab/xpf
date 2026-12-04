@@ -138,8 +138,10 @@ var dupConservationInventory8436 = []string{
 	"applications application",
 	"chassis device-map interface",
 	"security flow traceoptions packet-filter",
+	// #17802 (e02d19e36d/6700989e17/30b67fbfa7): `security ipsec vpn xpfname
+	// traffic-selector` now CONSERVES (compileIPsec merges distinct same-named
+	// traffic-selector fragments), so its former row is deleted (#18847).
 	"security ike proposal",
-	"security ipsec vpn xpfname traffic-selector",
 	"security nat nat64 rule-set",
 	"system services dhcp-local-server group xpfname pool xpfname static-binding",
 	"system services dhcpv6-local-server group xpfname pool xpfname static-binding",
@@ -231,6 +233,13 @@ var dupConservationSkipped8436 = []string{
 	"policy-options community",
 	"policy-options policy-statement",
 	"policy-options policy-statement xpfname term",
+	// #16679 (4714f168af) / #17833 (1a63f4ea54) / #19195 (989751e269):
+	// `bgpMultihopSchema16679` declares `args: 1` with only one scalar child
+	// (`ttl`; `no-nexthop-change` is an args:0 flag), so no two-leaf duplicate
+	// fixture exists (#18847).
+	"protocols bgp group xpfname multihop",
+	"protocols bgp group xpfname neighbor xpfname multihop",
+	"protocols bgp multihop",
 	"protocols lldp interface",
 	"protocols ospf3 area",
 	"protocols ospf area xpfname interface xpfname authentication md5",
@@ -252,6 +261,10 @@ var dupConservationSkipped8436 = []string{
 	"security address-book global address-set",
 	"security dynamic-address address-name",
 	"security dynamic-address feed-server xpfname feed-name",
+	// #15270: `security log stream <name> host` became a value-or-container
+	// node (`args: 1`) with only one child (`port`), so no two-leaf duplicate
+	// fixture exists (#18847).
+	"security log stream xpfname host",
 	"security nat destination rule-set",
 	"security nat destination rule-set xpfname rule",
 	"security nat proxy-arp interface",
@@ -279,6 +292,10 @@ var dupConservationSkipped8436 = []string{
 	"snmp community xpfname routing-instance",
 	"snmp trap-group",
 	"system backup-router",
+	// #15709/#15910 (05db1c7b19): `system syslog time-format` declares only
+	// args:0 flag children (`year`, `millisecond`), so no two-leaf duplicate
+	// fixture exists (#18847).
+	"system syslog time-format",
 	"system ntp threshold",
 	// #15691: `... group xpfname pool` (both families) was skipped here;
 	// the census can now build a pool fixture from the declared pool
@@ -401,6 +418,11 @@ var dupConservationSkipped8436 = []string{
 	"routing-options rib xpfname static route xpfname qualified-next-hop",
 	"security ipsec proposal",
 	"security log stream",
+	// #15709/#15910 (05db1c7b19): `system ntp authentication-key` is an
+	// accepted-but-inert advisory knob (`systemInertKnobWarnings`); its `type`
+	// and `value` children are not compiled into `SystemConfig`, so the second
+	// leaf is unobservable in the typed config (#18847).
+	"system ntp authentication-key",
 	"system services dhcp-local-server group xpfname interface",
 	"system services dhcpv6-local-server group xpfname interface",
 	// #11544: the synthesized pair for these named credential containers is
