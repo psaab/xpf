@@ -78,9 +78,11 @@ pub(super) fn run_session_housekeeping(
     // the session wheel only sees the closures + node_active.
     let ha_map = ha_runtime;
     let rg_epochs_for_gate = &rg_epochs;
-    // node_active: does this node forward at least one RG right now?
-    // Excludes a standalone node (empty/all-inactive map) from ever
-    // holding (mirrors session_glue's forwards-any pattern).
+    // node_active: does this node forward at least one HA RG right now?
+    // A whole-node HA standby has a non-empty `ha_map` with all RGs inactive
+    // (`node_active == false`), so `#19065` holds `SharedPromote` and
+    // peer-synced copies. A standalone node has `ha_map.is_empty()` and
+    // forwards RG-less (`owner_rg_id <= 0`) sessions via `forwards_rg` below.
     let node_active = ha_map
         .values()
         .any(|group| group.is_forwarding_active(loop_now_secs));
@@ -90,9 +92,19 @@ pub(super) fn run_session_housekeeping(
                 .get(&rg)
                 .map(|group| group.is_forwarding_active(loop_now_secs))
                 .unwrap_or(false)
+        } else if ha_map.is_empty() {
+            // Standalone node (no HA groups configured): forwards RG-less
+            // sessions (`owner_rg_id <= 0`), matching
+            // `promote::node_forwards_session_rg`, so a standalone post-respawn
+            // re-earned `SharedPromote` (#19030) ages and closes normally
+            // instead of entering `#19065` standby HOLD.
+            true
         } else {
-            // owner_rg_id <= 0 (fabric / unresolved-owner reverse):
-            // "forwards here" == the node forwards anything.
+            // HA cluster node with owner_rg_id <= 0 (fabric / unresolved-owner
+            // reverse): "forwards here" == the node forwards anything. On a
+            // whole-node standby (non-empty `ha_map` with all RGs inactive),
+            // this returns false so `#19065` holds `SharedPromote` and
+            // peer-synced copies.
             node_active
         }
     };
