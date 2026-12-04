@@ -649,14 +649,23 @@ inlining. Treat the trend as a defect, not a style preference.
   is a refactor cue. Pull subsystems into their own helpers (state
   machine → enum + dispatch fn, repeated parameter cluster → context
   struct). The standing cautionary example is
-  `poll_binding_process_descriptor` in `afxdp.rs`: #945 brought it
-  down from 31 parameters to 15, but the body is still long and the
-  parameter cluster is still a refactor smell — tracked as #961.
+  `userspace-dp/src/afxdp/poll_descriptor/mod.rs::poll_binding_process_descriptor_with_injection`
+  (an 18-parameter wrapper over the 20-parameter, ~13k-line
+  `poll_binding_process_descriptor_in_view` body): #945 trimmed the
+  original 31-parameter function, #1084 split the former monolith into
+  `userspace-dp/src/afxdp/mod.rs` and submodules, and #961 was closed
+  as `NOT_PLANNED` (`plan-kill`). It has **no open refactor issue**:
+  full decomposition is deferred rather than under active ownership,
+  with expiry condition that any change adding a new packet stage or
+  parameter cluster to `poll_descriptor/mod.rs` must extract its logic
+  into a focused helper instead of waving growth through as already
+  owned.
 - **One responsibility per module.** A module that mixes admission
   policy with byte-mutation, or memory mapping with ring management,
   will get sliced apart eventually — do it on the way in. The
-  `userspace-dp/src/afxdp/` decomposition (`tx/`, `cos/`, the planned
-  `umem/` and `frame/` splits in #986/#988) is the working template.
+  completed `userspace-dp/src/afxdp/` decomposition (`tx/`, `cos/`,
+  `umem/` from #986, and `frame/` from #988) is the working reference
+  template.
 - **Refactor with new features, not after.** When a feature would
   add ~200+ LOC to a module that's already approaching the threshold
   above, the PR splits the module first, lands the feature on the
