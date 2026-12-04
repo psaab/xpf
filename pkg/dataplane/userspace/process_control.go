@@ -1,11 +1,9 @@
 package userspace
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -202,9 +200,6 @@ func (m *Manager) requestDetailedAtSocket(req ControlRequest, controlSocket stri
 			m.noteHelperControlAnswered(rtGen)
 		}
 	}()
-	if controlSocket == "" {
-		return ControlResponse{}, &knownUnsentError{msg: errControlSocketNotConfigured.Error(), cause: errControlSocketNotConfigured}
-	}
 	// #18560: grant the helper the userspace_ctrl stamp advance for this
 	// round trip. Stamped here, before the marshal and before armControlIO,
 	// so the grant always ends before the connection deadline can fire
@@ -214,131 +209,34 @@ func (m *Manager) requestDetailedAtSocket(req ControlRequest, controlSocket stri
 	} else {
 		req.CtrlStampDeadlineMonoNS = 0
 	}
-	// Pre-flight size check (#2744). Serialize the request once and reject
-	// it here if it would exceed the receiver's cap, so the operator sees
-	// an actionable config error at apply time rather than a silent
-	// control-socket EOF after the config is already committed. The most
-	// common offender is a feed-heavy apply_snapshot whose inline feed
-	// prefixes push the body past MaxControlRequestBytes.
-	body, err := json.Marshal(&req)
-	if err != nil {
-		// The digest stamp hashes a projection of an apply_snapshot while the
-		// wire body carries the full struct (Config included), so stamp
-		// success does not prove this marshal succeeds. Either way the helper
-		// provably received nothing: classify beside the verbatim message
-		// (convention per helperRejectedError below), cause stays inspectable.
-		return ControlResponse{}, &knownUnsentError{msg: err.Error(), cause: errors.Join(errControlRequestEncode, err)}
-	}
-	if len(body) > MaxControlRequestBytes {
-		return ControlResponse{}, &knownUnsentError{msg: fmt.Sprintf(
-			"userspace control request %q is %d bytes, exceeding the dataplane "+
-				"control-socket limit of %d bytes; this is most often a "+
-				"dynamic-address feed with too many prefixes — reduce the feed "+
-				"size or split the address book (the dataplane would reject this "+
-				"request before applying it)",
-			req.Type, len(body), MaxControlRequestBytes), cause: errControlRequestTooLarge}
-	}
-	// #9003: SO_PEERCRED before a single byte is written. `apply_snapshot`
-	// carries the WireGuard local private key and every per-peer preshared key
-	// in CLEARTEXT (tunnels.go), so "whoever holds this path" is not an
-	// acceptable answer to "who am I talking to". The check is race-free where a
-	// path check is not: the kernel answers for the socket THIS connection is
-	// attached to, so swapping the path between a stat and the connect defeats
-	// nothing.
-	conn, err := dialTrustedHelperSocket("control socket", controlSocket, 2*time.Second)
-	if err != nil {
-		return ControlResponse{}, err
-	}
-	defer conn.Close()
-	// Size the round-trip deadline to the request body (#4036). A fixed 3s was
-	// too short for a large apply_snapshot (up to MaxControlRequestBytes / 64
-	// MiB of feed-backed address-book CIDRs): the helper receives+decodes+
-	// applies the whole body before replying, which can exceed 3s, so Go timed
-	// out and reported the apply FAILED while the dataplane had applied it live.
-	// controlRoundtripDeadline keeps the 3s base for small requests (status
-	// poll stays responsive) and scales up for a large apply, capped so a hung
-	// helper still times out.
-	//
-	// #8526: the deadline is applied through armControlIO rather than set
-	// directly, so a stop in progress can bound it. EVERY *Manager method that
-	// holds m.mu across a control round trip reaches the socket here, so this
-	// single site is what keeps a 67s hold from outrunning the unit's 20s
-	// TimeoutStopSec. See control_shutdown_8526.go; the census and the
-	// single-site property are asserted, not asserted-by-comment, in
+	// Size the round-trip deadline to the request body (#4036), raised to the
+	// verb's work floor (#9344), and applied through armControlIO so a stop in
+	// progress can bound it (#8526). See control_shutdown_8526.go and
 	// control_shutdown_census_8526_test.go.
-	// #9344: the deadline is sized off the body AND raised to the verb's work
-	// floor. `export_owner_rg_sessions` carries a ~60-byte body and so got the
-	// 3 s small-request base, while the helper spends up to 15 s waiting for
-	// worker acks before writing its first byte — the caller could abandon a
-	// round trip the helper was still legitimately performing.
-	m.armControlIO(conn, controlWorkDeadline(req.Type, len(body)))
-	defer m.releaseControlIO(conn)
-	// Reuse the pre-flight-serialized body; the Rust receiver frames on a
-	// single trailing newline (json.Encoder appends one).
-	if _, err := conn.Write(append(body, '\n')); err != nil {
-		return ControlResponse{}, err
+	arm := func(conn net.Conn, bodyLen int) func() {
+		m.armControlIO(conn, controlWorkDeadline(req.Type, bodyLen))
+		return func() { m.releaseControlIO(conn) }
 	}
-	// #9003: byte-bounded, not merely deadline-bounded. Over AF_UNIX a 3 s
-	// deadline still admits GB-scale allocation at memory bandwidth, and
-	// ControlResponse retains four unbounded slice fields.
-	bounded := boundedResponseReader(conn)
-	var decodeErr error
-	if req.Type == "fib_dump" {
-		decodeErr = decodeFIBDumpResponse(bounded, &resp)
-	} else {
-		decodeErr = json.NewDecoder(bufio.NewReader(bounded)).Decode(&resp)
-	}
-	received = bounded.received > 0
-	if decodeErr != nil {
-		// #9322: the cap is checked FIRST. A truncated body reaches
-		// json.Decoder as io.ErrUnexpectedEOF, byte-identical to a helper that
-		// died mid-write. FIB additionally drains its framed response so a
-		// complete JSON prefix cannot hide over-cap suffix bytes.
-		if bounded.truncated {
-			return ControlResponse{}, responseCapError(req.Type, decodeErr)
-		}
-		// A bare EOF here means the helper closed the socket without writing a
-		// response — it rejected the request before replying (e.g. a request
-		// that failed to decode, like the #1961 wire-type mismatch). This is
-		// silence, NOT a decode failure: no bytes were answered. Keep it
-		// untagged so the #9651 wedge detector still counts it (#18293).
-		if errors.Is(decodeErr, io.EOF) || errors.Is(decodeErr, io.ErrUnexpectedEOF) {
-			return ControlResponse{}, fmt.Errorf(
-				"control socket closed with no response to %q request (EOF); the "+
-					"helper rejected it before replying — check the helper log "+
-					"for a decode/handler error: %w", req.Type, decodeErr)
-		}
-		// #18293: a read-deadline expiry is silence too, exactly like EOF.
-		// The helper accepted (or never even accepted — the canonical
-		// #9651 wedge shape) and stalled/never wrote, so the round-trip
-		// deadline fired. json.Decoder surfaces that as the raw net
-		// timeout, not EOF, so without this arm every silent helper
-		// would be minted as "answered but undecodable" below and the
-		// wedge detector would never kill it (fail-open). This check
-		// precedes any byte-count reasoning: even a partial prefix
-		// followed by a stall is silence, not a completed answer.
-		if isStatusReadTimeout(decodeErr) {
-			return ControlResponse{}, decodeErr
-		}
+	resp, fail := roundTrip(controlSocket, "control socket", 2*time.Second, arm, req)
+	received = fail.received
+	switch fail.kind {
+	case rpcFailNone:
+		return resp, nil
+	case rpcFailUnsent, rpcFailDial, rpcFailWrite:
+		return ControlResponse{}, fail.err
+	case rpcFailRead:
 		// #18293: mint decode ONLY when bytes were actually received and
-		// failed to decode. Tag ONLY a status poll: the wedge detector
-		// keys on this class, and tagging other verbs would let their
-		// callers' errors.Is checks see a class meant for the poll. The
-		// message and cause are unchanged. No bytes received and not a
-		// recognized silence shape above stays untagged (conservative:
-		// wedge-countable).
-		if req.Type == "status" && bounded.received > 0 {
-			return ControlResponse{}, &statusDecodeError{cause: decodeErr}
+		// failed to decode (not cap, EOF, or read timeout). Tag ONLY a status
+		// poll: the wedge detector keys on this class.
+		if fail.readKind == rpcReadOther && req.Type == "status" && fail.received {
+			return ControlResponse{}, &statusDecodeError{cause: fail.err}
 		}
-		return ControlResponse{}, decodeErr
+		return ControlResponse{}, fail.err
+	case rpcFailRejected:
+		return ControlResponse{}, newHelperRejectionWithCode(fail.msg, fail.code, fail.class)
+	default:
+		return ControlResponse{}, fail.err
 	}
-	if !resp.OK {
-		if resp.Error == "" {
-			resp.Error = "unknown helper error"
-		}
-		return ControlResponse{}, newHelperRejectionWithCode(resp.Error, resp.ErrorCode, resp.ErrorRetryClass)
-	}
-	return resp, nil
 }
 
 // errHelperRejected marks a normal IN-BAND refusal: the helper decoded the
@@ -546,97 +444,89 @@ func (m *Manager) requestSessionSyncLocked(req ControlRequest) error {
 	return err
 }
 
-func (m *Manager) requestSessionSyncResponseLocked(req ControlRequest) (response ControlResponse, retErr error) {
+// recordSessionSocketFailure charges #13301 session-socket error/timeout
+// counters ONLY for transport failures (dial, write, read). Pre-dial unsent
+// errors (unconfigured socket, encode failure, request cap) and in-band helper
+// rejections (such as NeedsControlSocket or synced-import refusals) are NOT
+// transport failures and leave sessionSocketErrors unchanged (#17312).
+func (m *Manager) recordSessionSocketFailure(fail rpcFailure) {
+	if !fail.isTransport() {
+		return
+	}
+	m.sessionSocketErrors.Add(1)
+	if fail.isTimeout() {
+		m.sessionSocketTimeouts.Add(1)
+	}
+}
+
+func classifySessionSyncRejection(fail rpcFailure) error {
+	// A repair result is a healthy-helper response but non-success: shared
+	// authority committed, and either a per-worker repair is pending or its
+	// bounded latch overflowed. A distinct prefix also makes older readers
+	// take their unknown-error fail-closed path rather than classifying the
+	// result as a rollback-class semantic refusal.
+	if strings.HasPrefix(fail.msg, syncedImportRepairPrefix) {
+		reason := strings.TrimPrefix(fail.msg, syncedImportRepairPrefix)
+		switch reason {
+		case "worker-repair-pending":
+			return fmt.Errorf("%w: %s", errSyncedImportRepairPending, reason)
+		case "worker-repair-overflow":
+			return fmt.Errorf("%w: %s", errSyncedImportRepairOverflow, reason)
+		default:
+			return newHelperRejectionWithCode(fail.msg, fail.code, fail.class)
+		}
+	}
+	// #6785: only the distinct semantic-refusal prefix maps to
+	// ErrSyncedImportRefused. These responses mean the helper did not take
+	// the import, unlike the committed worker-repair states above.
+	if strings.HasPrefix(fail.msg, syncedImportRefusedPrefix) {
+		reason := strings.TrimPrefix(fail.msg, syncedImportRefusedPrefix)
+		if reason == "gate-busy" {
+			return fmt.Errorf("%w: %s", errSyncedImportGateBusy, reason)
+		}
+		return fmt.Errorf("%w: %s", dataplane.ErrSyncedImportRefused, reason)
+	}
+	// Only the helper's known pure-validation failures are deterministic.
+	// In-band mirror-write-failed and unknown responses remain retryable:
+	// acking them could advertise a row that never reached shared authority.
+	if strings.HasPrefix(fail.msg, "parse ") ||
+		strings.HasPrefix(fail.msg, "refusing synced session with unresolved IPv6 extension-header") {
+		return fmt.Errorf("%w: %s", dataplane.ErrSyncedImportRejected, fail.msg)
+	}
+	return newHelperRejectionWithCode(fail.msg, fail.code, fail.class)
+}
+
+func (m *Manager) requestSessionSyncResponseLocked(req ControlRequest) (ControlResponse, error) {
 	m.sessionSocketRequests.Add(1)
-	defer func() {
-		if retErr == nil {
-			return
-		}
-		m.sessionSocketErrors.Add(1)
-		var netErr net.Error
-		if errors.As(retErr, &netErr) && netErr.Timeout() {
-			m.sessionSocketTimeouts.Add(1)
-		}
-	}()
-	sockPath := m.sessionSocketPath()
-	if sockPath == "" {
-		return ControlResponse{}, errors.New("session socket not configured")
+	// A bounded dial + round-trip deadline so a hung helper fails THIS request
+	// in a few seconds instead of the OS default. Transport failures
+	// (dial/write/read) are wrapped with errSessionHelperUnreachable so a bulk
+	// caller can abort the rest of the batch (#5380) and charge #13301
+	// sessionSocketErrors; unsent errors and in-band rejections do not.
+	resp, fail := roundTrip(
+		m.sessionSocketPath(),
+		"session socket",
+		sessionSyncDialTimeout,
+		fixedDeadlineArm(sessionSyncRoundtripDeadline),
+		req,
+	)
+	m.recordSessionSocketFailure(fail)
+	switch fail.kind {
+	case rpcFailNone:
+		return resp, nil
+	case rpcFailUnsent:
+		return ControlResponse{}, fail.err
+	case rpcFailDial:
+		return ControlResponse{}, fmt.Errorf("%w: dial session socket: %w", errSessionHelperUnreachable, fail.err)
+	case rpcFailWrite:
+		return ControlResponse{}, fmt.Errorf("%w: write session request: %w", errSessionHelperUnreachable, fail.err)
+	case rpcFailRead:
+		return ControlResponse{}, fmt.Errorf("%w: read session response: %w", errSessionHelperUnreachable, fail.err)
+	case rpcFailRejected:
+		return ControlResponse{}, classifySessionSyncRejection(fail)
+	default:
+		return ControlResponse{}, fail.err
 	}
-	// A bounded dial + round-trip deadline so a hung helper (accepts the
-	// connection but never reads/replies) fails THIS request in a few seconds
-	// instead of the OS default. Transport failures (dial/write/read) are
-	// wrapped with errSessionHelperUnreachable so a bulk caller can abort the
-	// rest of the batch instead of paying this deadline once per request
-	// (#5380).
-	// #9003: same peer check as the control socket. The session socket sits in
-	// the same directory, is bound by the same helper, and reaches the same
-	// handler dispatch — a squatter on it installs and reads sessions.
-	conn, err := dialTrustedHelperSocket("session socket", sockPath, sessionSyncDialTimeout)
-	if err != nil {
-		return ControlResponse{}, fmt.Errorf("%w: dial session socket: %w", errSessionHelperUnreachable, err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(sessionSyncRoundtripDeadline))
-	if err := json.NewEncoder(conn).Encode(&req); err != nil {
-		return ControlResponse{}, fmt.Errorf("%w: write session request: %w", errSessionHelperUnreachable, err)
-	}
-	var resp ControlResponse
-	// #9003: byte-bounded as well as deadline-bounded — see requestDetailedLocked.
-	bounded := boundedResponseReader(conn)
-	if err := json.NewDecoder(bufio.NewReader(bounded)).Decode(&resp); err != nil {
-		// #9322: name the cap. The CLASSIFICATION is deliberately unchanged —
-		// this stays errSessionHelperUnreachable, which gates takeover-readiness
-		// (#5247) — because a response we could not read is a response we could
-		// not read, whatever ended it. What changes is that the operator is told
-		// WHICH of the two ended it; reclassifying a truncation as healthy would
-		// be a #6785-shaped decision with HA blast radius, and it is not this
-		// change's to make.
-		if bounded.truncated {
-			return ControlResponse{}, fmt.Errorf("%w: read session response: %w",
-				errSessionHelperUnreachable, responseCapError(req.Type, err))
-		}
-		return ControlResponse{}, fmt.Errorf("%w: read session response: %w", errSessionHelperUnreachable, err)
-	}
-	if !resp.OK {
-		if resp.Error == "" {
-			resp.Error = "unknown helper error"
-		}
-		// A repair result is a healthy-helper response but non-success: shared
-		// authority committed, and either a per-worker repair is pending or its
-		// bounded latch overflowed. A distinct prefix also makes older readers
-		// take their unknown-error fail-closed path rather than classifying the
-		// result as a rollback-class semantic refusal.
-		if strings.HasPrefix(resp.Error, syncedImportRepairPrefix) {
-			reason := strings.TrimPrefix(resp.Error, syncedImportRepairPrefix)
-			switch reason {
-			case "worker-repair-pending":
-				return ControlResponse{}, fmt.Errorf("%w: %s", errSyncedImportRepairPending, reason)
-			case "worker-repair-overflow":
-				return ControlResponse{}, fmt.Errorf("%w: %s", errSyncedImportRepairOverflow, reason)
-			default:
-				return ControlResponse{}, errors.New(resp.Error)
-			}
-		}
-		// #6785: only the distinct semantic-refusal prefix maps to
-		// ErrSyncedImportRefused. These responses mean the helper did not take
-		// the import, unlike the committed worker-repair states above.
-		if strings.HasPrefix(resp.Error, syncedImportRefusedPrefix) {
-			reason := strings.TrimPrefix(resp.Error, syncedImportRefusedPrefix)
-			if reason == "gate-busy" {
-				return ControlResponse{}, fmt.Errorf("%w: %s", errSyncedImportGateBusy, reason)
-			}
-			return ControlResponse{}, fmt.Errorf("%w: %s", dataplane.ErrSyncedImportRefused, reason)
-		}
-		// Only the helper's known pure-validation failures are deterministic.
-		// In-band mirror-write-failed and unknown responses remain retryable:
-		// acking them could advertise a row that never reached shared authority.
-		if strings.HasPrefix(resp.Error, "parse ") ||
-			strings.HasPrefix(resp.Error, "refusing synced session with unresolved IPv6 extension-header") {
-			return ControlResponse{}, fmt.Errorf("%w: %s", dataplane.ErrSyncedImportRejected, resp.Error)
-		}
-		return ControlResponse{}, errors.New(resp.Error)
-	}
-	return resp, nil
 }
 
 // requestHAWatchdogSessionAtPath publishes a lease-only HA refresh via the
@@ -708,18 +598,8 @@ func (m *Manager) requestHAWatchdogSessionAtPathForGeneration(
 
 // requestHAWatchdogSessionLockedAtPath performs ONE session-socket HA round
 // trip. The caller MUST already hold m.sessionMu; it is not reentrant.
-func (m *Manager) requestHAWatchdogSessionLockedAtPath(groups []HAGroupStatus, sockPath string) (retErr error) {
+func (m *Manager) requestHAWatchdogSessionLockedAtPath(groups []HAGroupStatus, sockPath string) error {
 	m.sessionSocketRequests.Add(1)
-	defer func() {
-		if retErr == nil {
-			return
-		}
-		m.sessionSocketErrors.Add(1)
-		var netErr net.Error
-		if errors.As(retErr, &netErr) && netErr.Timeout() {
-			m.sessionSocketTimeouts.Add(1)
-		}
-	}()
 	req := ControlRequest{
 		Type:           "update_ha_state",
 		SuppressStatus: true,
@@ -728,40 +608,36 @@ func (m *Manager) requestHAWatchdogSessionLockedAtPath(groups []HAGroupStatus, s
 	if m.sessionRequestHook != nil {
 		return m.sessionRequestHook(req, nil)
 	}
-	if sockPath == "" {
-		return errors.New("session socket not configured")
-	}
-	conn, err := dialTrustedHelperSocket("session socket", sockPath, sessionSyncDialTimeout)
-	if err != nil {
-		return fmt.Errorf("%w: dial session socket: %w", errSessionHelperUnreachable, err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(sessionSyncRoundtripDeadline))
-	if err := json.NewEncoder(conn).Encode(&req); err != nil {
-		return fmt.Errorf("%w: write session HA request: %w", errSessionHelperUnreachable, err)
-	}
-	var resp ControlResponse
-	bounded := boundedResponseReader(conn)
-	if err := json.NewDecoder(bufio.NewReader(bounded)).Decode(&resp); err != nil {
-		if bounded.truncated {
-			return fmt.Errorf("%w: read session HA response: %w",
-				errSessionHelperUnreachable, responseCapError(req.Type, err))
-		}
-		return fmt.Errorf("%w: read session HA response: %w", errSessionHelperUnreachable, err)
-	}
-	if !resp.OK {
-		if resp.Error == "" {
-			resp.Error = "unknown helper error"
-		}
+	_, fail := roundTrip(
+		sockPath,
+		"session socket",
+		sessionSyncDialTimeout,
+		fixedDeadlineArm(sessionSyncRoundtripDeadline),
+		req,
+	)
+	m.recordSessionSocketFailure(fail)
+	switch fail.kind {
+	case rpcFailNone:
+		return nil
+	case rpcFailUnsent:
+		return fail.err
+	case rpcFailDial:
+		return fmt.Errorf("%w: dial session socket: %w", errSessionHelperUnreachable, fail.err)
+	case rpcFailWrite:
+		return fmt.Errorf("%w: write session HA request: %w", errSessionHelperUnreachable, fail.err)
+	case rpcFailRead:
+		return fmt.Errorf("%w: read session HA response: %w", errSessionHelperUnreachable, fail.err)
+	case rpcFailRejected:
 		// #9629: NeedsLock is the CORRECT answer from a HEALTHY helper
 		// (transition/CLEAR owned by main), classified on the stable prefix
 		// (never the remainder), exactly like syncedImportRefusedPrefix.
-		if strings.HasPrefix(resp.Error, haRefreshNeedsControlPrefix) {
+		if strings.HasPrefix(fail.msg, haRefreshNeedsControlPrefix) {
 			return errHARefreshNeedsControlSocket
 		}
-		return errors.New(resp.Error)
+		return newHelperRejectionWithCode(fail.msg, fail.code, fail.class)
+	default:
+		return fail.err
 	}
-	return nil
 }
 
 var requiredProcessStatusFields = [...]string{"pid", "started_at", "control_socket"}

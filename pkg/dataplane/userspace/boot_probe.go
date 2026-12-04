@@ -1,9 +1,6 @@
 package userspace
 
 import (
-	"bufio"
-	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -83,9 +80,6 @@ func ProbeForwardingArmed(controlSocket string, timeout time.Duration) (bool, er
 // It deliberately does NOT interpret Enabled/ForwardingArmed — the caller
 // decides what "ready" means.
 func ProbeStatus(controlSocket string, timeout time.Duration) (*ProcessStatus, error) {
-	if controlSocket == "" {
-		return nil, errors.New("userspace dataplane control socket not configured")
-	}
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
@@ -94,31 +88,21 @@ func ProbeStatus(controlSocket string, timeout time.Duration) (*ProcessStatus, e
 	// fail-closed guard has not run and no path check has happened yet. Whoever
 	// answers here decides the #1993 fail-closed boot decision and the #5286
 	// upgrade-readiness gate, so a squatter could LIE about Enabled /
-	// ForwardingArmed. SO_PEERCRED is what makes that answer attributable.
-	conn, err := dialTrustedHelperSocket("control socket", controlSocket, timeout)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-
-	if err := json.NewEncoder(conn).Encode(&ControlRequest{Type: "status"}); err != nil {
-		return nil, err
-	}
-	var resp ControlResponse
-	// #9003: byte-bounded as well as deadline-bounded.
-	bounded := boundedResponseReader(conn)
-	if err := json.NewDecoder(bufio.NewReader(bounded)).Decode(&resp); err != nil {
-		// #9322: the third boundedResponseReader call site. It returns the error
-		// bare, so without this a truncation here surfaces as an unadorned
-		// "unexpected EOF" with nothing naming the cap.
-		if bounded.truncated {
-			return nil, responseCapError("status", err)
-		}
-		return nil, err
-	}
-	if !resp.OK {
+	// ForwardingArmed. SO_PEERCRED inside roundTrip is what makes that answer
+	// attributable.
+	resp, fail := roundTrip(
+		controlSocket,
+		"control socket",
+		timeout,
+		fixedDeadlineArm(timeout),
+		ControlRequest{Type: "status"},
+	)
+	switch fail.kind {
+	case rpcFailNone:
+		return resp.Status, nil
+	case rpcFailRejected:
 		return nil, nil
+	default:
+		return nil, fail.err
 	}
-	return resp.Status, nil
 }

@@ -411,9 +411,21 @@ func (e endlessReader) Read(p []byte) (int, error) {
 // would report a clean board while the other four stayed unbounded — which is
 // how the originating report counted three of them and missed the fourth.
 func TestEveryHelperResponseDecodeIsBounded9003(t *testing.T) {
+	// #17312 consolidated all four helper-socket transports (control,
+	// session-sync, session-HA, ProbeStatus) onto helper_rpc.go:roundTrip.
+	// Assert that the old transport files contain zero direct json.NewDecoder
+	// calls and that the remaining sites (helper_rpc.go + Kea) are all bounded.
+	for _, retired := range []string{"boot_probe.go", "process_control.go"} {
+		src, err := os.ReadFile(retired)
+		if err != nil {
+			t.Fatalf("read %s: %v", retired, err)
+		}
+		if strings.Contains(string(src), "json.NewDecoder(") {
+			t.Errorf("%s calls json.NewDecoder directly instead of routing through helper_rpc.go:roundTrip", retired)
+		}
+	}
 	sites := map[string][]string{
-		"boot_probe.go":                  {"ProbeStatus"},
-		"process_control.go":             {"requestDetailedLocked", "requestSessionSyncLocked", "requestHAWatchdogSessionLockedAtPath"},
+		"helper_rpc.go":                  {"roundTrip"},
 		"../../dhcpserver/lease_sync.go": {"keaControl"},
 	}
 	decodeRe := regexp.MustCompile(`json\.NewDecoder\(([^)]*)`)
@@ -458,14 +470,13 @@ func TestEveryHelperResponseDecodeIsBounded9003(t *testing.T) {
 			}
 		}
 	}
-	// POSITIVE CONTROL on the census itself: the five sites (four #9003 enumerated
-	// plus session HA refresh #9629) must all still be found. A refactor that
-	// moves one somewhere this walk does not look would otherwise silently
-	// shrink the population to a green.
-	if total != 5 {
-		t.Fatalf("census matched %d json.NewDecoder sites across the helper/Kea control sockets, want the 5 "+
-			"(4 #9003 enumerated + session HA #9629); a different number means the population moved and this guard no longer "+
-			"covers what it claims", total)
+	// POSITIVE CONTROL on the census itself: the unified helper_rpc.go roundTrip
+	// site (covering control, session-sync, session-HA, and ProbeStatus) plus
+	// Kea control socket must both be found.
+	if total != 2 {
+		t.Fatalf("census matched %d json.NewDecoder sites across the helper/Kea control sockets, want 2 "+
+			"(helper_rpc.go:roundTrip + dhcpserver/lease_sync.go:keaControl); a different number means "+
+			"the population moved and this guard no longer covers what it claims", total)
 	}
 }
 
@@ -540,16 +551,18 @@ func TestHelperSocketTrustIsWiredAtEveryCallSite9003(t *testing.T) {
 
 	// Every DIAL of a helper socket must go through the peer check. A bare
 	// net.DialTimeout here is the pre-#9003 shape: it hands the WireGuard
-	// private key to whoever holds the path.
-	for _, rel := range []string{"process_control.go", "boot_probe.go"} {
+	// private key to whoever holds the path. Since #17312, helper_rpc.go is
+	// the single helper-socket dial caller; process_control.go and
+	// boot_probe.go route through it and must never dial directly.
+	for _, rel := range []string{"helper_rpc.go", "process_control.go", "boot_probe.go"} {
 		src := read(rel)
 		if strings.Contains(src, `net.DialTimeout("unix"`) {
 			t.Errorf("%s dials a helper socket without verifying the peer (bare net.DialTimeout); "+
 				"use dialTrustedHelperSocket", rel)
 		}
-		if !strings.Contains(src, "dialTrustedHelperSocket(") {
-			t.Errorf("%s never calls dialTrustedHelperSocket", rel)
-		}
+	}
+	if !strings.Contains(read("helper_rpc.go"), "dialTrustedHelperSocket(") {
+		t.Errorf("helper_rpc.go never calls dialTrustedHelperSocket")
 	}
 
 	// The event-stream ACCEPT path installs the connecting process as the event

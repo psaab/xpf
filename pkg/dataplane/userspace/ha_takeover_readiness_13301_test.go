@@ -72,6 +72,10 @@ func TestHATakeoverReadinessBlockerEnumBounded13301(t *testing.T) {
 
 func TestSessionSocketRPCCounters13301(t *testing.T) {
 	m := New()
+	// Point at a missing socket on disk so this exercises a transport (dial)
+	// failure: #17312 charges SessionSocketErrors ONLY for transport failures
+	// (dial/write/read), not pre-dial unsent errors or in-band rejections.
+	m.cfg.ControlSocket = filepath.Join(shortSockDir9322(t), "control.sock")
 	if _, err := m.requestSessionSyncResponse(ControlRequest{Type: "session_sync"}); err == nil {
 		t.Fatal("expected error with no session socket")
 	}

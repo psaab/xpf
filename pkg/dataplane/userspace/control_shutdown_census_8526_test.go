@@ -199,25 +199,16 @@ func TestControlDeadlineHasExactlyOneSite8526(t *testing.T) {
 	//                            SHORTENS the deadline of a round trip already
 	//                            in flight. It never lengthens one, so it
 	//                            cannot be a bypass.
-	// requestSessionSyncResponseLocked — the dedicated SESSION socket, not this
-	// one. Flat sessionSyncRoundtripDeadline (3s), already inside the stop budget
-	// by construction; this is the response-returning split of the old
-	// requestSessionSyncLocked wrapper.
-	// requestHAWatchdogSessionLockedAtPath — same session socket + flat 3s
-	//                            deadline as its sync sibling, and it never
-	//                            takes m.mu (proven by
-	//                            TestRequestHAWatchdogSessionNeverTakesManagerMu9629),
-	//                            so there is no lock hold for the stop bound
-	//                            to cap. SessionMu-only by construction.
-	// ProbeStatus              — a standalone one-shot probe that stands up no
-	//                            Manager and holds no lock; its deadline is the
-	//                            caller's own timeout argument.
+	// fixedDeadlineArm         — the #17312 unified helper-RPC fixed-deadline
+	//                            arm used ONLY by the two session-socket
+	//                            callers (flat 3s sessionSyncRoundtripDeadline,
+	//                            sessionMu-only, never takes m.mu) and
+	//                            ProbeStatus (standalone one-shot probe holding
+	//                            no Manager lock, caller timeout).
 	want := map[string]bool{
-		"armControlIO":                         true,
-		"cutInFlightControlIOLocked":           true,
-		"requestSessionSyncResponseLocked":     true,
-		"requestHAWatchdogSessionLockedAtPath": true,
-		"ProbeStatus":                          true,
+		"armControlIO":               true,
+		"cutInFlightControlIOLocked": true,
+		"fixedDeadlineArm":           true,
 	}
 
 	facts := analyzeControlCalls8526(t, ".")
@@ -225,9 +216,9 @@ func TestControlDeadlineHasExactlyOneSite8526(t *testing.T) {
 	for _, f := range facts {
 		if f.setsDeadline {
 			got[f.name] = f.file
-			if f.name == "requestSessionSyncResponseLocked" && f.deadlineCalls != 1 {
+			if f.name == "fixedDeadlineArm" && f.deadlineCalls != 1 {
 				t.Errorf(
-					"requestSessionSyncResponseLocked has %d SetDeadline calls; expected exactly one",
+					"fixedDeadlineArm has %d SetDeadline calls; expected exactly one",
 					f.deadlineCalls,
 				)
 			}
