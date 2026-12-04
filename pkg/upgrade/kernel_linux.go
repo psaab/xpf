@@ -805,20 +805,7 @@ func (s *realKernelSystem) VerifyDataplane() (bool, error) {
 		// Fail closed: the caller reverts (reboot to known-good).
 		return false, err
 	}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	err = cmd.Run()
-	if err == nil {
-		return true, nil
-	}
-	if ee, ok := err.(*exec.ExitError); ok {
-		// exit 3 = REJECT (verifier rejected the shim). main.go contract.
-		if ee.ExitCode() == 3 {
-			return false, nil
-		}
-	}
-	return false, fmt.Errorf("verify-dataplane exec failed: %w (output: %s)", err, strings.TrimSpace(out.String()))
+	return runVerifyGate(cmd)
 }
 
 // ForwardBeacon proves the candidate kernel can actually FORWARD, not merely

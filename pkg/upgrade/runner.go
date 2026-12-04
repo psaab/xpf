@@ -100,9 +100,10 @@ type System interface {
 	// FreeBytes reports available bytes on the filesystem backing path.
 	FreeBytes(path string) (uint64, error)
 	// VerifyDataplane runs `<bin> verify-dataplane` and reports whether it
-	// PASSED. A REJECT (exit 3) returns (false, nil); any other failure
-	// returns an error.
-	VerifyDataplane(bin string, env []string) (bool, error)
+	// PASSED. `verify-dataplane` loads the embedded shim against anonymous
+	// maps, reads live pins for ABI compatibility, and writes nothing. A
+	// REJECT (exit 3) returns (false, nil); any other failure returns an error.
+	VerifyDataplane(bin string) (bool, error)
 	// BinaryVersion runs `<bin> version` and returns the version token.
 	BinaryVersion(bin string) (string, error)
 	// EnvelopeReaderVersion runs the target binary's pure

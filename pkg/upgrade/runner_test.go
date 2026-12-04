@@ -185,7 +185,7 @@ func (f *fakeSystem) RunningUnitExe(string) (string, error) {
 	}
 	return f.runningUnitExe, nil
 }
-func (f *fakeSystem) VerifyDataplane(string, []string) (bool, error) {
+func (f *fakeSystem) VerifyDataplane(string) (bool, error) {
 	f.log("verify")
 	if f.verifyHook != nil {
 		f.verifyHook()

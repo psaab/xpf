@@ -1956,21 +1956,11 @@ func (r *Runner) removeStaleVersionDir(ver string) error {
 }
 
 // verify runs the kernel verify-dataplane gate against the COPIED binary
-// with throwaway socket/state/pin paths (plan §8 inv. 10). Pure.
+// (#17333). `verify-dataplane` loads the embedded shim against anonymous maps,
+// reads live pins for ABI compatibility, and writes nothing.
 func (r *Runner) verify(j *Journal) error {
 	bin := filepath.Join(r.versionDir(j.TargetVersion), "xpfd")
-	tmp, err := os.MkdirTemp("", "xpf-verify-*")
-	if err != nil {
-		return fmt.Errorf("mktemp for verify isolation: %w", err)
-	}
-	defer os.RemoveAll(tmp)
-	// Throwaway paths so verify never touches a live socket/state/pin.
-	env := []string{
-		"XPF_CONTROL_SOCKET=" + filepath.Join(tmp, "verify.sock"),
-		"XPF_STATE_FILE=" + filepath.Join(tmp, "verify.state"),
-		"XPF_BPF_PIN_DIR=" + filepath.Join(tmp, "pins"),
-	}
-	pass, err := r.cfg.Sys.VerifyDataplane(bin, env)
+	pass, err := r.cfg.Sys.VerifyDataplane(bin)
 	if err != nil {
 		return err
 	}

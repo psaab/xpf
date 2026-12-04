@@ -47,8 +47,9 @@ const (
 	// checksummed, and atomically renamed to versions/<ver>/.
 	StateCopied State = "COPIED"
 
-	// StateVerified: versions/<ver>/xpfd --verify-dataplane passed against
-	// the running kernel using throwaway socket/state paths.
+	// StateVerified: versions/<ver>/xpfd verify-dataplane passed against
+	// the running kernel (loads the embedded shim against anonymous maps,
+	// reads live pins for ABI compatibility, and writes nothing).
 	StateVerified State = "VERIFIED"
 
 	// StateStopped: the old daemon has been stopped (systemctl stop). On

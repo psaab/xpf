@@ -123,9 +123,16 @@ func (s *realSystem) FreeBytes(path string) (uint64, error) {
 	return st.Bavail * uint64(st.Bsize), nil
 }
 
-func (s *realSystem) VerifyDataplane(bin string, env []string) (bool, error) {
-	cmd := exec.Command(bin, "verify-dataplane")
-	cmd.Env = append(os.Environ(), env...)
+// runVerifyGate runs a `<xpfd> verify-dataplane` command and classifies its
+// exit status for both the binary-cut and kernel-promote channels (#17333):
+//   - exit 0          -> (true, nil)   PASS
+//   - exit 3          -> (false, nil)  REJECT (kernel verifier rejected shim; #9558)
+//   - any other exit  -> (false, err)  operational / headroom / unmeasured / exec error
+//
+// Preserving the exit-3 REJECT vs other-exit error distinction (#9558) keeps
+// deterministic verifier rejections separate from execution or headroom-floor
+// failures across both upgrade channels.
+func runVerifyGate(cmd *exec.Cmd) (bool, error) {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -133,13 +140,18 @@ func (s *realSystem) VerifyDataplane(bin string, env []string) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	if ee, ok := err.(*exec.ExitError); ok {
-		// exit 3 = REJECT (verifier rejected the shim). main.go contract.
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		// exit 3 = REJECT (verifier rejected the shim). main.go contract (#9558).
 		if ee.ExitCode() == 3 {
 			return false, nil
 		}
 	}
 	return false, fmt.Errorf("verify-dataplane exec failed: %w (output: %s)", err, strings.TrimSpace(out.String()))
+}
+
+func (s *realSystem) VerifyDataplane(bin string) (bool, error) {
+	return runVerifyGate(exec.Command(bin, "verify-dataplane"))
 }
 
 func (s *realSystem) BinaryVersion(bin string) (string, error) {

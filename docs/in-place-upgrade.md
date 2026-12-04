@@ -198,7 +198,8 @@ of the rolling/kernel drain paths (#5845).
   keying `versions/` by garbage (#1967 C1; `BinaryVersion` never falls back
   to the raw output).
 - **VERIFY** — `versions/<ver>/xpfd verify-dataplane` against the running
-  kernel with throwaway socket/state/pin env paths. A REJECT aborts with
+  kernel. `verify-dataplane` loads the embedded shim against anonymous maps,
+  reads live pins for ABI compatibility, and writes nothing. A REJECT aborts with
   the live dataplane untouched. On a verify failure the just-copied
   `versions/<ver>/` is removed and the journal is rewound below COPIED, so
   a same-version retry (operator drops a corrected binary into `staged/`)
