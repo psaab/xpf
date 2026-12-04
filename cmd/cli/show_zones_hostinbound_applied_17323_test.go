@@ -34,8 +34,10 @@ func (d *directZoneClient17323) ShowText(ctx context.Context, in *pb.ShowTextReq
 
 // #17323: remote `show security zones` (via structured GetZones) AND remote
 // `show security zones detail` (via ShowText zones-detail) MUST both render
-// "stale" for Applied{Established: true, LastApplyFailed: true, Generation: 3},
-// and MUST render nothing when host_inbound_applied is absent.
+// "stale" for Applied{Established: true, LastApplyFailed: true, Generation: 3}
+// (as well as not-established and current, multi-zone + screen-profile, and
+// clean empty barrier detail), omit gap/barrier lines when false, and render
+// nothing when host_inbound_applied is absent or unknown.
 func TestRemoteShowZonesHostInboundApplied17323(t *testing.T) {
 	store, err := configstore.New(filepath.Join(t.TempDir(), "xpf.conf"))
 	if err != nil {
@@ -43,7 +45,18 @@ func TestRemoteShowZonesHostInboundApplied17323(t *testing.T) {
 	}
 	store.SetCompiledForTesting(&config.Config{
 		Security: config.SecurityConfig{
+			Screen: map[string]*config.ScreenProfile{
+				"corp": {Name: "corp", TCP: config.TCPScreen{SynFlood: &config.SynFloodConfig{AttackThreshold: 500}}},
+			},
 			Zones: map[string]*config.ZoneConfig{
+				"trust": {
+					Name:          "trust",
+					ScreenProfile: "corp",
+					Interfaces:    []string{"ge-0/0/1.0"},
+					HostInboundTraffic: &config.HostInboundTraffic{
+						SystemServices: []string{"ssh"},
+					},
+				},
 				"untrust": {
 					Name:       "untrust",
 					Interfaces: []string{"ge-0/0/0.0"},
@@ -73,9 +86,12 @@ func TestRemoteShowZonesHostInboundApplied17323(t *testing.T) {
 			t.Fatalf("showZones: %v", err)
 		}
 	})
+	if got := strings.Count(nonDetailOut, "Host-inbound applied: stale (generation 3)"); got != 2 {
+		t.Errorf("remote show security zones rendered stale line %d times, want 2:\n%s", got, nonDetailOut)
+	}
 	for _, want := range []string{
+		"Screen: corp",
 		"Host-inbound: default deny (no stanza)",
-		"Host-inbound applied: stale (generation 3)",
 		"Host-inbound gap fence: ACTIVE",
 		"Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: untrust/ge-0-0-0.0 inet6)",
 	} {
@@ -90,8 +106,11 @@ func TestRemoteShowZonesHostInboundApplied17323(t *testing.T) {
 			t.Fatalf("showTextFiltered zones-detail: %v", err)
 		}
 	})
+	if got := strings.Count(detailOut, "Host-inbound applied: stale (generation 3)"); got != 2 {
+		t.Errorf("remote show security zones detail rendered stale line %d times, want 2:\n%s", got, detailOut)
+	}
 	for _, want := range []string{
-		"Host-inbound applied: stale (generation 3)",
+		"Screen: corp",
 		"Host-inbound gap fence: ACTIVE",
 		"Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: untrust/ge-0-0-0.0 inet6)",
 	} {
@@ -100,15 +119,108 @@ func TestRemoteShowZonesHostInboundApplied17323(t *testing.T) {
 		}
 	}
 
-	// Unwired server / older server omitting host_inbound_applied renders nothing.
-	unwiredSrv := grpcapi.NewServer("", grpcapi.Config{Store: store})
-	unwiredCtl := &ctl{client: &directZoneClient17323{srv: unwiredSrv}}
-	unwiredOut := captureStdout(t, func() {
-		if err := unwiredCtl.showZones(""); err != nil {
-			t.Fatalf("showZones (unwired): %v", err)
+	// Empty BarrierPendingDetail renders cleanly without trailing "pending: )".
+	t.Run("barrier retained with empty detail", func(t *testing.T) {
+		bSrv := grpcapi.NewServer("", grpcapi.Config{
+			Store: store,
+			HostInboundAppliedFn: func() hostinbound.Applied {
+				return hostinbound.Applied{
+					Established:     true,
+					LastApplyFailed: true,
+					Generation:      3,
+					BarrierRetained: true,
+				}
+			},
+		})
+		bCtl := &ctl{client: &directZoneClient17323{srv: bSrv}}
+		out := captureStdout(t, func() {
+			if err := bCtl.showZones("untrust"); err != nil {
+				t.Fatalf("showZones: %v", err)
+			}
+		})
+		if !strings.Contains(out, "Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections)\n") {
+			t.Errorf("missing clean barrier line:\n%s", out)
+		}
+		if strings.Contains(out, "pending: )") {
+			t.Errorf("rendered awkward empty pending detail:\n%s", out)
 		}
 	})
-	if strings.Contains(unwiredOut, "Host-inbound applied:") {
-		t.Errorf("unwired remote show security zones must render no applied line:\n%s", unwiredOut)
+
+	// Tri-state coverage (not-established, current) with negative flag-absence checks.
+	for _, tc := range []struct {
+		name string
+		ap   hostinbound.Applied
+		want string
+	}{
+		{
+			name: "not-established",
+			ap:   hostinbound.Applied{Known: true},
+			want: "Host-inbound applied: not-established (generation 0)",
+		},
+		{
+			name: "current",
+			ap:   hostinbound.Applied{Known: true, Established: true, Generation: 4},
+			want: "Host-inbound applied: current (generation 4)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSrv := grpcapi.NewServer("", grpcapi.Config{
+				Store:                store,
+				HostInboundAppliedFn: func() hostinbound.Applied { return tc.ap },
+			})
+			tCtl := &ctl{client: &directZoneClient17323{srv: tSrv}}
+			for _, mode := range []string{"non-detail", "detail"} {
+				out := captureStdout(t, func() {
+					var runErr error
+					if mode == "non-detail" {
+						runErr = tCtl.showZones("")
+					} else {
+						runErr = tCtl.showTextFiltered("zones-detail", "")
+					}
+					if runErr != nil {
+						t.Fatalf("%s: %v", mode, runErr)
+					}
+				})
+				if !strings.Contains(out, tc.want) {
+					t.Errorf("%s missing %q:\n%s", mode, tc.want, out)
+				}
+				if strings.Contains(out, "Host-inbound gap fence:") {
+					t.Errorf("%s unexpectedly rendered gap fence:\n%s", mode, out)
+				}
+				if strings.Contains(out, "Host-inbound barrier:") {
+					t.Errorf("%s unexpectedly rendered barrier:\n%s", mode, out)
+				}
+			}
+		})
+	}
+
+	// Unwired server AND unknown zero-value callback omit applied state on BOTH views.
+	for _, tc := range []struct {
+		name string
+		fn   func() hostinbound.Applied
+	}{
+		{name: "unwired nil", fn: nil},
+		{name: "unknown zero value", fn: func() hostinbound.Applied { return hostinbound.Applied{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uSrv := grpcapi.NewServer("", grpcapi.Config{Store: store, HostInboundAppliedFn: tc.fn})
+			uCtl := &ctl{client: &directZoneClient17323{srv: uSrv}}
+			for _, mode := range []string{"non-detail", "detail"} {
+				out := captureStdout(t, func() {
+					var runErr error
+					if mode == "non-detail" {
+						runErr = uCtl.showZones("")
+					} else {
+						runErr = uCtl.showTextFiltered("zones-detail", "")
+					}
+					if runErr != nil {
+						t.Fatalf("%s (%s): %v", tc.name, mode, runErr)
+					}
+				})
+				if strings.Contains(out, "Host-inbound applied:") {
+					t.Errorf("%s (%s) must render no applied line:\n%s", tc.name, mode, out)
+				}
+			}
+		})
 	}
 }

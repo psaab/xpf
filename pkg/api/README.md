@@ -306,14 +306,20 @@ destination rule`, unknown selectors deny), matching the gRPC charges for
     identical (`PolicyRule.log` / `log_session_init` / `log_session_close`).
   - `GET /api/v1/security/zones` enumerates security zones (`ZoneInfo`,
     types.go). The host-inbound admission set is surfaced distinctly
-    (#3328): `host_inbound_configured` is the dataplane posture bit
-    (mirrors `ZoneSnapshot.HostInboundConfigured`, #3070/#3362/#3405).
-    Post-#3405 EVERY configured security zone is host-inbound ENFORCING
-    (Junos default-deny parity), so this bit is `true` for every zone the
-    endpoint returns — it reports the dataplane truth, not config shape.
-    A zone with NO `host-inbound-traffic` stanza default-DENIES host-bound
-    traffic exactly like an explicit empty stanza; there is no admit-all
-    posture for a configured zone. The admitted set lives in
+    (#3328): `host_inbound_configured` is the configured/desired posture bit
+    (mirrors `ZoneSnapshot.HostInboundConfigured`, #3070/#3362/#3405,
+    clarified #17323). Post-#3405 EVERY configured security zone has a
+    desired default-deny posture (Junos default-deny parity), so this bit is
+    `true` for every zone the endpoint returns — it reports the intended
+    default-deny posture, not config shape and not whether the kernel table
+    is currently enforcing it. A zone with NO `host-inbound-traffic` stanza
+    desires default-deny exactly like an explicit empty stanza; there is no
+    admit-all posture for a configured zone. Kernel enforcement truth
+    (`not-established` / `stale` / `current`, generation, failure timestamp,
+    gap fence, retained barrier) is carried separately in
+    `host_inbound_applied`, mapped from the single presentation-free
+    `pkg/hostinbound.Applied` snapshot (#7181/#17323; omitted when unwired or
+    unknown). The admitted set lives in
     `host_inbound_system_services` and `host_inbound_protocols` (empty =
     deny-all; kept split so a system-service such as ssh/ping/dhcp is
     distinguishable from a routing protocol such as ospf/bgp), plus any

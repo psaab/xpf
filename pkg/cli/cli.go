@@ -210,6 +210,9 @@ type CLI struct {
 
 	vrrpMgr *vrrp.Manager
 	raMgr   *ra.Manager
+	// raStatusFn is a test seam overriding raMgr.Status() in console RA
+	// rendering tests without requiring live ICMPv6 sockets.
+	raStatusFn func() []ra.SenderInfo
 
 	// fwdSampler supplies 5s/1m/5m CPU windows to
 	// `show chassis forwarding` (#881).  Nil when no sampler is
@@ -661,6 +664,13 @@ func (c *CLI) runOneLine() (done bool, err error) {
 	// changes (failover) are reflected immediately.
 	c.refreshPrompt()
 	return false, nil
+}
+
+// ExecForTest dispatches a single CLI command line without opening readline,
+// for cross-package tests (e.g. pkg/daemon) verifying end-to-end console
+// rendering alongside gRPC and REST (#17323).
+func (c *CLI) ExecForTest(line string) error {
+	return c.dispatch(line)
 }
 
 // Run starts the interactive CLI loop.

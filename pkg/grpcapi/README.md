@@ -1324,13 +1324,20 @@ contract.
   cross-surface disposition table.
 - `GetZones` enumerates security zones (`ZoneInfo`). The host-inbound
   admission set is surfaced distinctly (#3328): `host_inbound_configured`
-  is the dataplane posture bit (mirrors `ZoneSnapshot.HostInboundConfigured`,
-  #3070/#3362/#3405). Post-#3405 EVERY configured security zone is
-  host-inbound ENFORCING (Junos default-deny parity), so this bit is `true`
-  for every zone the RPC returns — it reports the dataplane truth, not
-  config shape. A zone with NO `host-inbound-traffic` stanza default-DENIES
-  host-bound traffic exactly like an explicit empty stanza; there is no
-  admit-all posture for a configured zone. The admitted set lives in
+  is the configured/desired posture bit (mirrors
+  `ZoneSnapshot.HostInboundConfigured`, #3070/#3362/#3405, clarified #17323).
+  Post-#3405 EVERY configured security zone has a desired default-deny
+  posture (Junos default-deny parity), so this bit is `true` for every zone
+  the RPC returns — it reports the intended default-deny posture, not config
+  shape and not whether the kernel table is currently enforcing it. A zone
+  with NO `host-inbound-traffic` stanza desires default-deny exactly like an
+  explicit empty stanza; there is no admit-all posture for a configured zone.
+  Kernel enforcement truth (`not-established` / `stale` / `current`,
+  generation, failure timestamp, gap fence, retained barrier) is carried
+  separately in `host_inbound_applied` (field 22 on `ZoneInfo`) and in
+  `ShowText` `zones-detail`, both consuming the shared
+  `pkg/hostinbound.Applied` snapshot via `Config.HostInboundAppliedFn`
+  (#7181/#17323; omitted when unwired or unknown). The admitted set lives in
   `host_inbound_system_services` / `host_inbound_protocols` (empty =
   deny-all; split so a service is distinguishable from a routing protocol);
   `interface_host_inbound` (repeated `InterfaceHostInbound`) carries

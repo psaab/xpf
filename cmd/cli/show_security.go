@@ -356,8 +356,11 @@ func (c *ctl) showZones(filter string) error {
 					"(an address is denied by the additive fence, not the main table)")
 			}
 			if ap.GetBarrierRetained() {
-				fmt.Printf("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n",
-					ap.GetBarrierPendingDetail())
+				if detail := ap.GetBarrierPendingDetail(); detail != "" {
+					fmt.Printf("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n", detail)
+				} else {
+					fmt.Println("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections)")
+				}
 			}
 		}
 		// #12899: a quarantined zone has no attributable counters — the builder

@@ -58,9 +58,27 @@ func TestAppliedIsKnownAndLastFailureUnixSec(t *testing.T) {
 		t.Fatalf("zero LastFailureUnixSec() = %d, want 0", zero.LastFailureUnixSec())
 	}
 
-	cold := Applied{Known: true}
-	if !cold.IsKnown() {
-		t.Fatal("cold-boot Known:true must report IsKnown() == true")
+	ts := time.Unix(1690000000, 0)
+	// Every populated field arm must individually satisfy IsKnown().
+	arms := []struct {
+		name string
+		in   Applied
+	}{
+		{name: "Known", in: Applied{Known: true}},
+		{name: "Established", in: Applied{Established: true}},
+		{name: "Generation", in: Applied{Generation: 1}},
+		{name: "LastApplyFailed", in: Applied{LastApplyFailed: true}},
+		{name: "LastFailureAt", in: Applied{LastFailureAt: ts}},
+		{name: "GapFenceActive", in: Applied{GapFenceActive: true}},
+		{name: "BarrierRetained", in: Applied{BarrierRetained: true}},
+		{name: "BarrierPendingDetail", in: Applied{BarrierPendingDetail: "untrust/ge-0-0-0.0 inet6"}},
+	}
+	for _, tc := range arms {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.in.IsKnown() {
+				t.Fatalf("Applied{%s} must report IsKnown() == true", tc.name)
+			}
+		})
 	}
 
 	staleLiteral := Applied{Established: true, LastApplyFailed: true, Generation: 3}
@@ -68,7 +86,6 @@ func TestAppliedIsKnownAndLastFailureUnixSec(t *testing.T) {
 		t.Fatal("populated Applied literal must report IsKnown() == true")
 	}
 
-	ts := time.Unix(1690000000, 0)
 	withTS := Applied{LastFailureAt: ts}
 	if got := withTS.LastFailureUnixSec(); got != 1690000000 {
 		t.Fatalf("LastFailureUnixSec() = %d, want 1690000000", got)

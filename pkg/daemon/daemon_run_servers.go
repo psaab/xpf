@@ -148,10 +148,12 @@ func grpcRunErrIsFatal(err error) bool {
 	return errors.Is(err, grpcapi.ErrManagementPortHeld)
 }
 
-// startGRPCServer constructs and launches the gRPC API server goroutine.
-// Extracted verbatim from Run()'s PHASE 5 (#4662 Increment 2); the leaf
-// startup block carries no ordering dependency (same code, same call point).
-func (d *Daemon) startGRPCServer(ctx context.Context, wg *sync.WaitGroup, eventBuf *logging.EventBuffer, fwdSampler *fwdstatus.Sampler) {
+// grpcServerConfig builds the grpcapi.Config the gRPC API server runs with.
+// Mirroring apiServerConfig (#9443), it is its own method so
+// TestGRPCServerConfigBindsEveryHook17323 can inspect every hook assignment at
+// runtime and fail on any func field left nil that is not a documented test
+// seam (#17323).
+func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwdstatus.Sampler) grpcapi.Config {
 	// #2114 (r4): wire the LIVE indirection, not a startup snapshot of the
 	// published backend. grpcapi.Server keeps its Config.DP for the daemon's
 	// lifetime (pkg/grpcapi/server.go NewServer), so handing it the interface
@@ -171,7 +173,7 @@ func (d *Daemon) startGRPCServer(ctx context.Context, wg *sync.WaitGroup, eventB
 	if d.feeds != nil {
 		feedsAckFn = d.feeds.AcknowledgeFeedShrink
 	}
-	grpcSrv := grpcapi.NewServer(d.opts.GRPCAddr, grpcapi.Config{
+	return grpcapi.Config{
 		Store: d.store,
 		DP:    grpcDP,
 		D11ArmFn: func(runID string, permitEpoch uint64, markerHex string) error {
@@ -288,7 +290,14 @@ func (d *Daemon) startGRPCServer(ctx context.Context, wg *sync.WaitGroup, eventB
 		// the SAME source the local console CLI reads (shell.SetListenersFn), so
 		// the two surfaces can never diverge.
 		ListenersFn: d.effectiveListeners,
-	})
+	}
+}
+
+// startGRPCServer constructs and launches the gRPC API server goroutine.
+// Extracted verbatim from Run()'s PHASE 5 (#4662 Increment 2); the leaf
+// startup block carries no ordering dependency (same code, same call point).
+func (d *Daemon) startGRPCServer(ctx context.Context, wg *sync.WaitGroup, eventBuf *logging.EventBuffer, fwdSampler *fwdstatus.Sampler) {
+	grpcSrv := grpcapi.NewServer(d.opts.GRPCAddr, d.grpcServerConfig(eventBuf, fwdSampler))
 	d.publishGRPCSrv(grpcSrv)
 	wg.Add(1)
 	go func() {

@@ -148,8 +148,12 @@ func (c *CLI) showZonesDisplay(cfg *config.Config, detail bool, filterZone strin
 					"(an address is denied by the additive fence, not the main table)")
 			}
 			if appliedSnap.BarrierRetained {
-				fmt.Printf("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n",
-					appliedSnap.BarrierPendingDetail)
+				if appliedSnap.BarrierPendingDetail != "" {
+					fmt.Printf("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n",
+						appliedSnap.BarrierPendingDetail)
+				} else {
+					fmt.Println("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections)")
+				}
 			}
 		}
 

@@ -93,17 +93,17 @@ func (s *Server) zonesHandler(w http.ResponseWriter, _ *http.Request) {
 			zi.HostInboundProtocols = append(zi.HostInboundProtocols, zone.HostInboundTraffic.Protocols...)
 		}
 		// HostInboundConfigured mirrors ZoneSnapshot.HostInboundConfigured
-		// (#3070/#3362/#3405). Post-#3405 EVERY configured security zone is
-		// host-inbound ENFORCING (Junos default-deny parity): a zone with no
-		// `host-inbound-traffic` stanza default-DENIES host-bound traffic
-		// exactly like an explicit empty stanza. buildZoneSnapshots sets
-		// HostInboundConfigured=true unconditionally for every non-nil zone
-		// (dataplane/userspace/zones.go). Re-deriving the bit from config shape
-		// (stanza-or-override) reported false for a no-stanza zone — the API's
-		// own "false = admit-all" contract, the exact OPPOSITE of the runtime
-		// default-deny (#3653). Report the dataplane truth: enforcing. The
-		// admitted token set (which may be empty = deny-all) lives in the split
-		// fields below.
+		// (#3070/#3362/#3405, clarified #17323). It carries the CONFIGURED /
+		// DESIRED default-deny posture bit (Junos default-deny parity), NOT
+		// whether the kernel nftables table is installed and enforcing it —
+		// buildZoneSnapshots sets HostInboundConfigured=true unconditionally
+		// for every non-nil zone (dataplane/userspace/zones.go). Re-deriving
+		// the bit from config shape (stanza-or-override) reported false for a
+		// no-stanza zone — the API's own "false = admit-all" contract, the
+		// exact OPPOSITE of the intended default-deny posture (#3653). Kernel
+		// enforcement truth (not-established / stale / current) is carried
+		// separately in HostInboundApplied (#7181/#17323). The admitted token
+		// set (which may be empty = deny-all) lives in the split fields above.
 		zi.HostInboundConfigured = true
 		for _, ref := range zone.SortedInterfaceHostInboundRefs() {
 			hib := zone.InterfaceHostInbound[ref]

@@ -15,7 +15,10 @@ package — see the twins note under Gotchas below.
   start; add a new command in `pkg/cmdtree/tree.go` and it shows up
   here, in the remote CLI, and in gRPC tab completion automatically.
 - Per-injection setters: `SetForwardingSampler`, `SetRPMResultsFn`,
-  `SetFeedsFn`, `SetFeedsAckFn`, `SetLLDPNeighborsFn`, `SetVRRPManager`,
+  `SetFeedsFn`, `SetFeedsAckFn`, `SetLLDPNeighborsFn`,
+  `SetHostInboundAppliedFn` (#17323, `pkg/hostinbound.Applied` for
+  `show security zones [detail]`), `SetVRRPManager`, `SetRAManager` (#17323,
+  live `show ipv6 router-advertisement` via `pkg/ra/format.go`),
   `SetApplyConfigFn`, `SetCommitFns`, …. All on `*CLI`.
 - Daemon/CLI-assembled static routes render an omitted Junos preference as
   explicit FRR distance 5 before any VRF/table suffix (#17699/#9942/#12514).

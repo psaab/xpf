@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/frr"
+	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/routing"
 	"github.com/psaab/xpf/pkg/termsafe"
 	"github.com/psaab/xpf/pkg/vrrp"
@@ -750,54 +752,17 @@ func (c *CLI) showIPv6Neighbors() error {
 
 func (c *CLI) showIPv6RouterAdvertisement() error {
 	// #17323: when the daemon's embedded RA manager is wired, render live
-	// sender status (matching gRPC ShowText `ipv6-router-advertisement`,
-	// including draining / join-timed-out senders and Last RA sent). When
-	// unwired (offline CLI / unit test), fall back to configured values and
-	// label them explicitly as configured so live status is never implied.
+	// sender status through the shared ra.FormatSenderStatus formatter
+	// (byte-identical to gRPC ShowText `ipv6-router-advertisement`, including
+	// draining / join-timed-out senders and Last RA sent). When unwired
+	// (offline CLI / unit test), fall back to configured values and label them
+	// explicitly as configured so live status is never implied.
+	if c.raStatusFn != nil {
+		ra.FormatSenderStatus(os.Stdout, c.raStatusFn())
+		return nil
+	}
 	if c.raMgr != nil {
-		senders := c.raMgr.Status()
-		if len(senders) == 0 {
-			fmt.Println("Router Advertisements: no active senders")
-			return nil
-		}
-		fmt.Printf("Router Advertisement: %d sender(s)\n\n", len(senders))
-		for _, info := range senders {
-			fmt.Printf("Interface: %s\n", info.Interface)
-			if info.State == "draining" {
-				if info.JoinTimedOut {
-					fmt.Println("  State:              draining (join timed out; reclaiming)")
-				} else {
-					fmt.Println("  State:              draining (withdrawing)")
-				}
-				fmt.Println()
-				continue
-			}
-			fmt.Printf("  Source address:     %s\n", info.SrcAddr)
-			fmt.Printf("  Router lifetime:    %ds\n", info.Lifetime)
-			fmt.Printf("  Preference:         %s\n", info.Preference)
-			fmt.Printf("  Max RA interval:    %ds\n", info.MaxInterval)
-			fmt.Printf("  Min RA interval:    %ds\n", info.MinInterval)
-			if info.Managed {
-				fmt.Println("  Managed flag:       on")
-			}
-			if info.Other {
-				fmt.Println("  Other config flag:  on")
-			}
-			if info.LinkMTU > 0 {
-				fmt.Printf("  Link MTU:           %d\n", info.LinkMTU)
-			}
-			for _, pfx := range info.Prefixes {
-				fmt.Printf("  Prefix:             %s\n", pfx)
-			}
-			if len(info.DNSServers) > 0 {
-				fmt.Printf("  DNS servers:        %s\n", strings.Join(info.DNSServers, ", "))
-			}
-			if info.NAT64Prefix != "" {
-				fmt.Printf("  PREF64:             %s\n", info.NAT64Prefix)
-			}
-			fmt.Printf("  Last RA sent:       %s\n", info.LastRA)
-			fmt.Println()
-		}
+		ra.FormatSenderStatus(os.Stdout, c.raMgr.Status())
 		return nil
 	}
 

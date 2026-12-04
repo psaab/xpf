@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -125,23 +126,58 @@ func TestZonesHandlerRendersTheAppliedState7181(t *testing.T) {
 			"Established bool alone reports this box as enforcing while its latest "+
 			"render failed.\n--- body ---\n%s", "stale", body)
 	}
+	// Verify exact JSON schema and omitempty contract (zero optional fields omitted).
+	var env struct {
+		Success bool             `json:"success"`
+		Data    []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal zones JSON: %v", err)
+	}
+	if len(env.Data) == 0 {
+		t.Fatalf("expected at least one zone in REST response: %s", body)
+	}
+	apObj, ok := env.Data[0]["host_inbound_applied"].(map[string]any)
+	if !ok {
+		t.Fatalf("host_inbound_applied missing or wrong type: %#v", env.Data[0]["host_inbound_applied"])
+	}
+	if apObj["state"] != "stale" || apObj["generation"] != float64(3) {
+		t.Errorf("host_inbound_applied = %#v, want state=stale generation=3", apObj)
+	}
+	for _, omitted := range []string{"last_failure_unix_sec", "gap_fence_active", "barrier_retained", "barrier_pending_detail"} {
+		if _, present := apObj[omitted]; present {
+			t.Errorf("expected zero/false field %q to be omitted by omitempty: %#v", omitted, apObj)
+		}
+	}
 }
 
-// The unwired case must render NOTHING rather than a false verdict. An absent
-// key claims nothing; a `"state":"not-established"` from a daemon that was
-// never asked is a claim, and a wrong one.
+// The unwired case AND the unknown zero-value callback must render NOTHING
+// rather than a false verdict. An absent key claims nothing; a
+// `"state":"not-established"` from a daemon that was never asked is a claim,
+// and a wrong one.
 func TestZonesHandlerOmitsAppliedStateWhenUnwired7181(t *testing.T) {
-	s := &Server{
-		store: nilZoneValueAPIStore(t),
-		dp: &schedulerCounterAPIDP{
-			Manager:  dataplane.New(),
-			counters: map[uint32]dataplane.CounterValue{},
-		},
-	}
-	rr := httptest.NewRecorder()
-	s.zonesHandler(rr, httptest.NewRequest("GET", "/api/v1/security/zones", nil))
-	if strings.Contains(rr.Body.String(), "host_inbound_applied") {
-		t.Errorf("an unwired callback still rendered an applied state. Absence must "+
-			"claim nothing.\n--- body ---\n%s", rr.Body.String())
+	for _, tc := range []struct {
+		name string
+		fn   func() hostinbound.Applied
+	}{
+		{name: "unwired nil callback", fn: nil},
+		{name: "unknown zero value", fn: func() hostinbound.Applied { return hostinbound.Applied{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{
+				store: nilZoneValueAPIStore(t),
+				dp: &schedulerCounterAPIDP{
+					Manager:  dataplane.New(),
+					counters: map[uint32]dataplane.CounterValue{},
+				},
+				hostInboundAppliedFn: tc.fn,
+			}
+			rr := httptest.NewRecorder()
+			s.zonesHandler(rr, httptest.NewRequest("GET", "/api/v1/security/zones", nil))
+			if strings.Contains(rr.Body.String(), "host_inbound_applied") {
+				t.Errorf("%s still rendered an applied state. Absence must claim nothing.\n--- body ---\n%s",
+					tc.name, rr.Body.String())
+			}
+		})
 	}
 }

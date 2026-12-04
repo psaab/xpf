@@ -165,7 +165,11 @@ func (s *Server) showZonesDetail(cfg *config.Config, filter string, buf *strings
 					"(an address is denied by the additive fence, not the main table)\n")
 			}
 			if appliedSnap.BarrierRetained {
-				fmt.Fprintf(buf, "  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n", appliedSnap.BarrierPendingDetail)
+				if appliedSnap.BarrierPendingDetail != "" {
+					fmt.Fprintf(buf, "  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: %s)\n", appliedSnap.BarrierPendingDetail)
+				} else {
+					buf.WriteString("  Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections)\n")
+				}
 			}
 		}
 		// Traffic counters. Never read the survivor's live counters under a

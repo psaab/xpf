@@ -76,7 +76,9 @@ type Applied struct {
 // Known: true in a struct literal; Known: true distinguishes a live cold-boot
 // "not-established" snapshot from the zero value.
 func (a Applied) IsKnown() bool {
-	return a.Known || a.Established || a.Generation != 0 || a.LastApplyFailed || a.GapFenceActive || a.BarrierRetained
+	return a.Known || a.Established || a.Generation != 0 || a.LastApplyFailed ||
+		!a.LastFailureAt.IsZero() || a.GapFenceActive || a.BarrierRetained ||
+		a.BarrierPendingDetail != ""
 }
 
 // Current reports whether the applied surface is both established and not

@@ -3980,11 +3980,21 @@ never lock an operator out of a remote box it manages.
   exactly it. Rendering it as `current` is the confidently-wrong answer #5719
   refused to ship on the counter side.
 
-  Carried by a generation counter (successful real installs only), a
-  last-apply-failed flag with its timestamp, and a gap-fence-active marker, all
-  written on the same `applySem`-serialized paths as the latch. Rendered by REST
-  (`ZoneInfo.host_inbound_applied`, omitted entirely when the daemon was not
-  asked) and by gRPC `ShowText`. **An unwired callback renders NOTHING rather
+  Carried by the single presentation-free `pkg/hostinbound.Applied` snapshot
+  (aliased as `HostInboundAppliedState` in `host_inbound_applied_7181.go`) —
+  generation counter (successful real installs only), last-apply-failed flag
+  with its timestamp, gap-fence-active marker, and retained early-input barrier
+  state, all written on the same `applySem`-serialized paths as the latch.
+  Wired directly to `Daemon.HostInboundApplied` across all five zone surfaces
+  (#7181/#17323): REST (`ZoneInfo.host_inbound_applied`), gRPC structured
+  `GetZones` (rendered by remote `show security zones`), gRPC `ShowText`
+  `zones-detail`, and console `show security zones [detail]` (via
+  `shell.SetHostInboundAppliedFn` in `daemon_run.go`; console RA status is
+  similarly wired via `shell.SetRAManager`). Completeness of `grpcapi.Config`
+  and `*cli.CLI` frontend wiring is enforced by
+  `frontend_wiring_census_test.go` (`grpcServerConfig` in
+  `daemon_run_servers.go` and `(*Daemon).Run` in `daemon_run.go`). **An
+  unwired callback renders NOTHING rather
   than "not enforced"** — absence claims nothing, the same contract
   `PerZoneCountersAvailable` uses. When the netlink install fails because the
   kernel `nf_tables` subsystem is UNAVAILABLE, the returned error is tagged

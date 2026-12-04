@@ -13,12 +13,25 @@ import (
 )
 
 // #17323: BOTH structured GetZones AND ShowText `zones-detail` must surface
-// the canonical hostinbound.Applied state (including the stale middle row),
-// and MUST omit it when the callback is unwired or returns the zero value.
+// the canonical hostinbound.Applied state (including the stale middle row,
+// not-established, current, multi-zone + screen-profile, and empty barrier
+// detail), omit gap/barrier lines when false, and MUST omit applied state
+// completely when the callback is unwired or returns the zero value.
 func TestGetZonesAndShowTextHostInboundApplied17323(t *testing.T) {
 	cfg := &config.Config{
 		Security: config.SecurityConfig{
+			Screen: map[string]*config.ScreenProfile{
+				"corp": {Name: "corp", TCP: config.TCPScreen{SynFlood: &config.SynFloodConfig{AttackThreshold: 500}}},
+			},
 			Zones: map[string]*config.ZoneConfig{
+				"trust": {
+					Name:          "trust",
+					ScreenProfile: "corp",
+					Interfaces:    []string{"ge-0/0/1.0"},
+					HostInboundTraffic: &config.HostInboundTraffic{
+						SystemServices: []string{"ssh"},
+					},
+				},
 				"untrust": {
 					Name:       "untrust",
 					Interfaces: []string{"ge-0/0/0.0"},
@@ -44,31 +57,33 @@ func TestGetZonesAndShowTextHostInboundApplied17323(t *testing.T) {
 		},
 	})
 
-	// Structured GetZones
+	// Structured GetZones (both zones receive the applied-state snapshot)
 	resp, err := srv.GetZones(context.Background(), &pb.GetZonesRequest{})
 	if err != nil {
 		t.Fatalf("GetZones: %v", err)
 	}
-	zi := getGRPCZone(t, resp, "untrust")
-	ap := zi.GetHostInboundApplied()
-	if ap == nil {
-		t.Fatal("GetZones omitted host_inbound_applied")
-	}
-	if ap.GetState() != "stale" {
-		t.Errorf("GetZones state = %q, want %q", ap.GetState(), "stale")
-	}
-	if ap.GetGeneration() != 3 {
-		t.Errorf("GetZones generation = %d, want 3", ap.GetGeneration())
-	}
-	if ap.GetLastFailureUnixSec() != 1690000000 {
-		t.Errorf("GetZones last_failure_unix_sec = %d, want 1690000000", ap.GetLastFailureUnixSec())
-	}
-	if !ap.GetGapFenceActive() {
-		t.Error("GetZones lost gap_fence_active")
-	}
-	if !ap.GetBarrierRetained() || ap.GetBarrierPendingDetail() != "untrust/ge-0-0-0.0 inet6" {
-		t.Errorf("GetZones lost barrier state: retained=%v detail=%q",
-			ap.GetBarrierRetained(), ap.GetBarrierPendingDetail())
+	for _, zName := range []string{"trust", "untrust"} {
+		zi := getGRPCZone(t, resp, zName)
+		ap := zi.GetHostInboundApplied()
+		if ap == nil {
+			t.Fatalf("%s: GetZones omitted host_inbound_applied", zName)
+		}
+		if ap.GetState() != "stale" {
+			t.Errorf("%s: GetZones state = %q, want %q", zName, ap.GetState(), "stale")
+		}
+		if ap.GetGeneration() != 3 {
+			t.Errorf("%s: GetZones generation = %d, want 3", zName, ap.GetGeneration())
+		}
+		if ap.GetLastFailureUnixSec() != 1690000000 {
+			t.Errorf("%s: GetZones last_failure_unix_sec = %d, want 1690000000", zName, ap.GetLastFailureUnixSec())
+		}
+		if !ap.GetGapFenceActive() {
+			t.Errorf("%s: GetZones lost gap_fence_active", zName)
+		}
+		if !ap.GetBarrierRetained() || ap.GetBarrierPendingDetail() != "untrust/ge-0-0-0.0 inet6" {
+			t.Errorf("%s: GetZones lost barrier state: retained=%v detail=%q",
+				zName, ap.GetBarrierRetained(), ap.GetBarrierPendingDetail())
+		}
 	}
 
 	// ShowText zones-detail
@@ -77,8 +92,11 @@ func TestGetZonesAndShowTextHostInboundApplied17323(t *testing.T) {
 		t.Fatalf("ShowText zones-detail: %v", err)
 	}
 	out := stResp.GetOutput()
+	if got := strings.Count(out, "Host-inbound applied: stale (generation 3)"); got != 2 {
+		t.Errorf("ShowText rendered stale line %d times, want 2:\n%s", got, out)
+	}
 	for _, want := range []string{
-		"Host-inbound applied: stale (generation 3)",
+		"Screen: corp",
 		"Host-inbound gap fence: ACTIVE",
 		"Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections; pending: untrust/ge-0-0-0.0 inet6)",
 	} {
@@ -87,24 +105,52 @@ func TestGetZonesAndShowTextHostInboundApplied17323(t *testing.T) {
 		}
 	}
 
-	// Tri-state checks: cold-boot not-established and current.
+	// Empty BarrierPendingDetail when BarrierRetained==true renders cleanly.
+	t.Run("barrier retained with empty detail", func(t *testing.T) {
+		s := NewServer("", Config{
+			Store: store,
+			HostInboundAppliedFn: func() hostinbound.Applied {
+				return hostinbound.Applied{
+					Established:     true,
+					LastApplyFailed: true,
+					Generation:      3,
+					BarrierRetained: true,
+				}
+			},
+		})
+		st, err := s.ShowText(context.Background(), &pb.ShowTextRequest{Topic: "zones-detail"})
+		if err != nil {
+			t.Fatalf("ShowText: %v", err)
+		}
+		if !strings.Contains(st.GetOutput(), "Host-inbound barrier: RETAINED (early input barrier still dropping new host-bound connections)\n") {
+			t.Errorf("missing clean barrier line:\n%s", st.GetOutput())
+		}
+		if strings.Contains(st.GetOutput(), "pending: )") {
+			t.Errorf("rendered awkward empty pending detail:\n%s", st.GetOutput())
+		}
+	})
+
+	// Tri-state checks: cold-boot not-established and current on BOTH GetZones and ShowText.
 	for _, tc := range []struct {
 		name      string
 		ap        hostinbound.Applied
 		wantState string
 		wantGen   uint64
+		wantLine  string
 	}{
 		{
 			name:      "not-established",
 			ap:        hostinbound.Applied{Known: true},
 			wantState: "not-established",
 			wantGen:   0,
+			wantLine:  "Host-inbound applied: not-established (generation 0)",
 		},
 		{
 			name:      "current",
 			ap:        hostinbound.Applied{Known: true, Established: true, Generation: 4},
 			wantState: "current",
 			wantGen:   4,
+			wantLine:  "Host-inbound applied: current (generation 4)",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,8 +163,22 @@ func TestGetZonesAndShowTextHostInboundApplied17323(t *testing.T) {
 				t.Fatalf("GetZones: %v", err)
 			}
 			got := getGRPCZone(t, r, "untrust").GetHostInboundApplied()
-			if got == nil || got.GetState() != tc.wantState || got.GetGeneration() != tc.wantGen {
-				t.Errorf("GetZones = %+v, want state=%q gen=%d", got, tc.wantState, tc.wantGen)
+			if got == nil || got.GetState() != tc.wantState || got.GetGeneration() != tc.wantGen ||
+				got.GetGapFenceActive() || got.GetBarrierRetained() {
+				t.Errorf("GetZones = %+v, want state=%q gen=%d gap=false barrier=false", got, tc.wantState, tc.wantGen)
+			}
+			st, err := s.ShowText(context.Background(), &pb.ShowTextRequest{Topic: "zones-detail"})
+			if err != nil {
+				t.Fatalf("ShowText: %v", err)
+			}
+			if !strings.Contains(st.GetOutput(), tc.wantLine) {
+				t.Errorf("ShowText missing %q:\n%s", tc.wantLine, st.GetOutput())
+			}
+			if strings.Contains(st.GetOutput(), "Host-inbound gap fence:") {
+				t.Errorf("ShowText unexpectedly rendered gap fence:\n%s", st.GetOutput())
+			}
+			if strings.Contains(st.GetOutput(), "Host-inbound barrier:") {
+				t.Errorf("ShowText unexpectedly rendered barrier:\n%s", st.GetOutput())
 			}
 		})
 	}

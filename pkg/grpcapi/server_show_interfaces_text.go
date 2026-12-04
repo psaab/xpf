@@ -26,6 +26,7 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	dpformat "github.com/psaab/xpf/pkg/dataplane/userspace/format"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/ra"
 	"github.com/vishvananda/netlink"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -554,54 +555,7 @@ func (s *Server) showVLANs(cfg *config.Config, buf *strings.Builder) {
 func (s *Server) showIPv6RouterAdvertisement(cfg *config.Config, buf *strings.Builder) {
 	if s.raMgr == nil {
 		fmt.Fprintln(buf, "Router Advertisements: not available")
-	} else {
-		senders := s.raMgr.Status()
-		if len(senders) == 0 {
-			fmt.Fprintln(buf, "Router Advertisements: no active senders")
-		} else {
-			fmt.Fprintf(buf, "Router Advertisement: %d sender(s)\n\n", len(senders))
-			for _, info := range senders {
-				fmt.Fprintf(buf, "Interface: %s\n", info.Interface)
-				if info.State == "draining" {
-					// A withdrawing router (emitting its lifetime-0 goodbye);
-					// no longer advertising. Report state and move on. #5094: a
-					// join-timed-out entry is being self-healed by the reclaimer
-					// (its wedged owner has not yet released) — surface that so
-					// an operator sees a stuck drain, not a silent hang.
-					if info.JoinTimedOut {
-						fmt.Fprintln(buf, "  State:              draining (join timed out; reclaiming)")
-					} else {
-						fmt.Fprintln(buf, "  State:              draining (withdrawing)")
-					}
-					fmt.Fprintln(buf)
-					continue
-				}
-				fmt.Fprintf(buf, "  Source address:     %s\n", info.SrcAddr)
-				fmt.Fprintf(buf, "  Router lifetime:    %ds\n", info.Lifetime)
-				fmt.Fprintf(buf, "  Preference:         %s\n", info.Preference)
-				fmt.Fprintf(buf, "  Max RA interval:    %ds\n", info.MaxInterval)
-				fmt.Fprintf(buf, "  Min RA interval:    %ds\n", info.MinInterval)
-				if info.Managed {
-					fmt.Fprintln(buf, "  Managed flag:       on")
-				}
-				if info.Other {
-					fmt.Fprintln(buf, "  Other config flag:  on")
-				}
-				if info.LinkMTU > 0 {
-					fmt.Fprintf(buf, "  Link MTU:           %d\n", info.LinkMTU)
-				}
-				for _, pfx := range info.Prefixes {
-					fmt.Fprintf(buf, "  Prefix:             %s\n", pfx)
-				}
-				if len(info.DNSServers) > 0 {
-					fmt.Fprintf(buf, "  DNS servers:        %s\n", strings.Join(info.DNSServers, ", "))
-				}
-				if info.NAT64Prefix != "" {
-					fmt.Fprintf(buf, "  PREF64:             %s\n", info.NAT64Prefix)
-				}
-				fmt.Fprintf(buf, "  Last RA sent:       %s\n", info.LastRA)
-				fmt.Fprintln(buf)
-			}
-		}
+		return
 	}
+	ra.FormatSenderStatus(buf, s.raMgr.Status())
 }

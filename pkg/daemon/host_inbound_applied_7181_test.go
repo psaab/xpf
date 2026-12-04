@@ -85,7 +85,7 @@ func TestHostInboundGapFenceClearedByASuccessfulInstall7181(t *testing.T) {
 func TestHostInboundAppliedNilDaemonClaimsNothing7181(t *testing.T) {
 	var d *Daemon
 	got := d.HostInboundApplied()
-	if got.Established || got.Current() {
-		t.Errorf("a nil daemon claimed enforcement: %+v", got)
+	if got.IsKnown() || got.Established || got.Current() {
+		t.Errorf("a nil daemon claimed enforcement or known state: %+v", got)
 	}
 }
