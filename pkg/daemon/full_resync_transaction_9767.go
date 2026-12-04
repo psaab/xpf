@@ -109,6 +109,15 @@ func (d *Daemon) discardUserspaceSessionDeltasLocked(drainer userspaceSessionDel
 			discarded++
 			continue
 		}
+		// #19045 (Item 1): fence unsequenced (StreamSeq == 0) fallback copies
+		// against newer streamed events so a stale fallback Open/Update can
+		// never resurrect a session already closed on the stream or overwrite
+		// a newer streamed incarnation, and a stale fallback Close for an older
+		// incarnation cannot delete a live successor.
+		if delta.StreamSeq == 0 && d.userspaceStreamFallbackFence.shouldDiscardConnectedFallback(delta) {
+			discarded++
+			continue
+		}
 		keep = append(keep, delta)
 	}
 	if len(keep) > 0 {
@@ -151,6 +160,7 @@ func (d *Daemon) queueUserspaceSessionDeltasComplete(
 	}
 	sink := &pacedQueueDeltaSink{ss: ss, wait: installWait}
 	n := d.walkUserspaceSessionDeltas(ss, zoneIDs, deltas, sink)
+	d.recordFullResyncDeltasFenceLocked(deltas)
 	if sink.missed > 0 {
 		return n - sink.missed, fmt.Errorf("%d of %d session installs did not reach the session-sync send queue",
 			sink.missed, sink.installs)
@@ -210,5 +220,6 @@ func (d *Daemon) walkPageIntoPacedSink(sink *pacedQueueDeltaSink, zoneIDs map[st
 		return errUserspaceDeltaSchemaWithheld
 	}
 	d.walkUserspaceSessionDeltas(ss, zoneIDs, deltas, sink)
+	d.recordFullResyncDeltasFenceLocked(deltas)
 	return nil
 }

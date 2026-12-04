@@ -194,6 +194,9 @@ fn flush_session_deltas_loop(
     // #18780: the per-drain-cycle bulk (LossResync) latch; see
     // `flush_session_deltas`.
     bulk_lossless_wedged: &mut bool,
+    // #19045: the per-iteration total lossless-wait deadline shared by both
+    // incremental and bulk pushes (including slow-drain successes).
+    lossless_wait_deadline: &mut Option<std::time::Instant>,
     worker_id: u32,
     deltas: &[SessionDelta],
 ) {
@@ -222,6 +225,7 @@ fn flush_session_deltas_loop(
                 shared_runtime,
                 &mut *worker_lossless_wedged,
                 &mut *bulk_lossless_wedged,
+                &mut *lossless_wait_deadline,
                 Some(&mut *sessions),
                 &mut deleted_local_keys,
             )
@@ -253,6 +257,7 @@ fn flush_session_deltas_loop(
                 shared_runtime,
                 &mut *worker_lossless_wedged,
                 &mut *bulk_lossless_wedged,
+                &mut *lossless_wait_deadline,
                 Some(&mut *sessions),
                 &mut deleted_local_keys,
             )
@@ -607,6 +612,10 @@ pub(crate) fn worker_loop(
         // budgets in one iteration). Captured only by `flush_deltas` below,
         // which every flush of this iteration goes through.
         let mut worker_bulk_lossless_wedged = false;
+        // #19045: per-iteration total lossless-wait deadline shared by both
+        // delta kinds (including slow-drain successes). Lazily armed on the
+        // first Full wait so the healthy fast path performs zero clock reads.
+        let mut worker_lossless_wait_deadline: Option<std::time::Instant> = None;
         // #869: attribute elapsed delta to the previous loop's state.
         {
             let delta = loop_now_ns.saturating_sub(wr_last_loop_ns);
@@ -1325,6 +1334,7 @@ pub(crate) fn worker_loop(
                 &shared_runtime,
                 wedged,
                 &mut worker_bulk_lossless_wedged,
+                &mut worker_lossless_wait_deadline,
                 worker_id,
                 deltas,
             );

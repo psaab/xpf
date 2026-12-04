@@ -609,11 +609,29 @@ cluster-scoped.
         `fresh_loss_within_probe_horizon_probes_first_and_restarts_from_slot_0_19048`,
         `rg_activate_clears_owed_resume_slot_and_exports_rows_below_it_19048`,
         and `rg_demote_clears_owed_resume_slot_and_restarts_from_slot_0_19048`.
-      - Residuals, filed together: a refused page's remainder is still
-        mirrored into the fallback as seq-0 copies, which a later fallback
-        drain can apply after a newer streamed Close (#16627 class); and a
-        slow consumer that frees a slot just before each deadline can still
-        stretch one iteration past one budget per kind (#19045).
+      - **#19045 resolved both stream residuals:**
+        1. *No seq-0 fallback mirror for owed bulk pages + Go fallback fence:*
+           once a connected bulk refusal sets `SessionTable::is_resync_export_refused`,
+           `flush_session_deltas` stops mirroring the refused row and the
+           remainder of its page into the seq-0 RPC fallback (`refused_bulk_resync_page_does_not_mirror_superseded_opens_to_fallback_19045`).
+           Disconnected streams still mirror into the fallback (#14646). On the
+           Go side, `Daemon.userspaceStreamFallbackFence` (under
+           `userspaceDeltaSyncMu`, bounded FIFO) fences any remaining
+           `StreamSeq == 0` fallback copies against newer streamed events so a
+           fallback Open/Update can never resurrect a streamed Close or
+           overwrite a live successor, and a stale fallback Close cannot delete
+           a live successor.
+        2. *Single per-iteration total lossless-wait deadline:* `worker_loop`
+           resets `worker_lossless_wait_deadline: Option<Instant> = None` per
+           iteration and threads it through `flush_session_deltas` into
+           `EventStreamWorkerHandle::push_delta_lossless_within_seq_deadline` /
+           `send_lossless_encoded`. Lazily armed on the first `Full` encounter
+           (zero clock reads on the healthy fast path; zero-wait probes never
+           arm or consume it), so even a slow slot-trickling consumer freeing
+           1 slot every 900 ms stays bounded within one
+           `WORKER_LOSSLESS_QUEUE_BUDGET` (`send_lossless_shared_deadline_bounds_slow_trickle_19045`,
+           `slow_consumer_slot_trickle_stays_within_single_iteration_budget_19045`,
+           `worker_loop_resets_lossless_wait_deadline_per_iteration_19045`).
     - Only the off-worker-loop paths (bulk export on connect
       `AllSessionsExport::push`, tunnel-remap purge `push_purge_close_deltas`)
       keep the longer 5 s `LOSSLESS_QUEUE_TIMEOUT` via `push_delta_lossless`,

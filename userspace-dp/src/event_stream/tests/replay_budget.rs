@@ -861,3 +861,91 @@ fn concurrent_lossless_full_drops_do_not_strand_seq_3878() {
         "#3878: concurrent lossless Full-drops must not strand a sequence number",
     );
 }
+
+/// #19045 (Item 2): a shared per-iteration deadline bounds TOTAL lossless wait
+/// across multiple slow-drain sends (Codex F3's slot-trickle shape), instead of
+/// resetting the budget after each successful send. A zero-budget probe never
+/// arms or consumes the shared deadline.
+#[test]
+fn send_lossless_shared_deadline_bounds_slow_trickle_19045() {
+    let (handle, rx) = test_worker_handle_connected(2, DataplaneEventRateLimitConfig::default());
+    let zone_map = FxHashMap::default();
+    let delta = test_close_delta(crate::session::SessionDeltaKind::Open);
+
+    // Fill the 2-slot channel.
+    for _ in 0..2 {
+        assert!(
+            handle
+                .push_delta_lossless_within_seq(&delta, &zone_map, Duration::from_millis(50))
+                .is_ok()
+        );
+    }
+
+    // A zero-budget probe fails immediately and leaves the shared deadline unset.
+    let mut deadline: Option<Instant> = None;
+    let probe_err = handle
+        .push_delta_lossless_within_seq_deadline(
+            &delta,
+            &zone_map,
+            Duration::ZERO,
+            Some(&mut deadline),
+        )
+        .expect_err("zero-budget probe on full channel must time out immediately");
+    assert!(probe_err.is_timeout());
+    assert!(
+        deadline.is_none(),
+        "#19045: zero-budget probe must never arm the shared iteration deadline"
+    );
+
+    // Slow consumer frees 1 slot every 70 ms (6 slots total = 420 ms if each
+    // send got a fresh 150 ms budget). With a single shared 150 ms deadline,
+    // total wall time must stay bounded to ~150 ms, well under 300 ms.
+    let budget = Duration::from_millis(150);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reader = stop.clone();
+    let reader = std::thread::spawn(move || {
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(70));
+            if stop_reader.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = rx.try_recv();
+        }
+        rx
+    });
+
+    let start = Instant::now();
+    let mut sent = 0usize;
+    let mut timed_out = false;
+    for _ in 0..6 {
+        match handle.push_delta_lossless_within_seq_deadline(
+            &delta,
+            &zone_map,
+            budget,
+            Some(&mut deadline),
+        ) {
+            Ok(_) => sent += 1,
+            Err(err) => {
+                assert!(err.is_timeout(), "expected TimedOut, got {err}");
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let _rx = reader.join().expect("reader thread");
+
+    assert!(
+        deadline.is_some(),
+        "#19045: non-zero send hitting Full must arm the shared deadline"
+    );
+    assert!(
+        timed_out && sent < 6,
+        "#19045: slow trickle must hit the shared iteration deadline before all 6 sends (sent={sent})"
+    );
+    assert!(
+        elapsed < Duration::from_millis(320),
+        "#19045: total wait across slow-trickle sends ({elapsed:?}) exceeded single shared budget ({budget:?})"
+    );
+}

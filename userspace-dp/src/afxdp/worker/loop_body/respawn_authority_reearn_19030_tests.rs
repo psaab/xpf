@@ -519,6 +519,7 @@ impl ReearnFixture {
                 &shared_runtime,
                 &mut worker.wedged,
                 &mut false,
+                &mut None,
                 w as u32,
                 &deltas,
             );

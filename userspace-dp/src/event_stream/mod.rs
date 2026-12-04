@@ -737,9 +737,18 @@ impl EventStreamWorkerHandle {
     /// #16627: on success returns the sequence of the frame that was
     /// actually enqueued (the allocated seq for session deltas), so the
     /// caller can stamp it onto the fallback-leg copy.
+    /// #19045: `shared_deadline`, when `Some`, shares ONE wall-clock deadline
+    /// across multiple lossless pushes (for example, every incremental and
+    /// bulk push in one worker-loop iteration, including slow-drain pushes
+    /// that succeed shortly before the deadline). The deadline is lazily armed
+    /// on the first `Full` encounter so the healthy fast path (immediate
+    /// `try_send` success) performs zero `Instant::now()` calls. A zero
+    /// `timeout` (the #18780/#19048 probe) never sleeps and never arms or
+    /// consumes `shared_deadline`.
     fn send_lossless_encoded<F>(
         &self,
         timeout: Duration,
+        mut shared_deadline: Option<&mut Option<Instant>>,
         mut encode: F,
     ) -> Result<u64, LosslessSendError>
     where
@@ -748,7 +757,7 @@ impl EventStreamWorkerHandle {
         if !self.shared.connected.load(Ordering::Acquire) {
             return Err(LosslessSendError::NotConnected);
         }
-        let deadline = Instant::now() + timeout;
+        let mut local_deadline: Option<Instant> = None;
         loop {
             // Raw `tx.try_send` (NOT `try_send_frame`): a `Full` here is a
             // RETRY, not a drop, so it must not bump `frames_dropped` — the
@@ -796,12 +805,22 @@ impl EventStreamWorkerHandle {
                     if !self.shared.connected.load(Ordering::Acquire) {
                         return Err(LosslessSendError::Disconnected { seq: reported_seq });
                     }
-                    if Instant::now() >= deadline {
+                    if timeout.is_zero() {
+                        return Err(LosslessSendError::TimedOut { seq: reported_seq });
+                    }
+                    let now = Instant::now();
+                    let deadline = match shared_deadline.as_deref_mut() {
+                        Some(slot) => *slot.get_or_insert_with(|| now + timeout),
+                        None => *local_deadline.get_or_insert_with(|| now + timeout),
+                    };
+                    if now >= deadline {
                         return Err(LosslessSendError::TimedOut { seq: reported_seq });
                     }
                     #[cfg(test)]
                     LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.set(c.get() + 1));
-                    thread::sleep(LOSSLESS_QUEUE_RETRY_DELAY);
+                    thread::sleep(
+                        LOSSLESS_QUEUE_RETRY_DELAY.min(deadline.saturating_duration_since(now)),
+                    );
                 }
                 Err((EventStreamSendError::Disconnected, reported_seq)) => {
                     return Err(LosslessSendError::ChannelClosed { seq: reported_seq });
@@ -817,7 +836,7 @@ impl EventStreamWorkerHandle {
     /// `send_lossless_encoded` closure.
     #[cfg(test)]
     fn send_frame_lossless(&self, frame: EventFrame) -> Result<(), String> {
-        self.send_lossless_encoded(LOSSLESS_QUEUE_TIMEOUT, move || (frame.clone(), None))
+        self.send_lossless_encoded(LOSSLESS_QUEUE_TIMEOUT, None, move || (frame.clone(), None))
             .map(|_| ())
             .map_err(|err| err.to_string())
     }
@@ -934,7 +953,20 @@ impl EventStreamWorkerHandle {
         zone_name_to_id: &FxHashMap<String, u32>,
         budget: Duration,
     ) -> Result<u64, LosslessSendError> {
-        let result = self.send_lossless_encoded(budget, || {
+        self.push_delta_lossless_within_seq_deadline(delta, zone_name_to_id, budget, None)
+    }
+
+    /// #19045: [`push_delta_lossless_within_seq`] with an optional shared
+    /// per-iteration deadline so slow-drain successes across incremental and
+    /// bulk pushes cannot stretch one worker-loop iteration past `budget`.
+    pub(crate) fn push_delta_lossless_within_seq_deadline(
+        &self,
+        delta: &SessionDelta,
+        zone_name_to_id: &FxHashMap<String, u32>,
+        budget: Duration,
+        shared_deadline: Option<&mut Option<Instant>>,
+    ) -> Result<u64, LosslessSendError> {
+        let result = self.send_lossless_encoded(budget, shared_deadline, || {
             let seq = self.next_seq();
             (
                 Self::encode_delta_frame(seq, delta, zone_name_to_id),

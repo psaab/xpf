@@ -2075,6 +2075,9 @@ type Daemon struct {
 	// observed before the snapshot, convergence instead relies on the helper's
 	// snapshot/event coherence; this mutex does not supply that premise.
 	userspaceDeltaSyncMu sync.Mutex
+	// userspaceStreamFallbackFence orders/fences StreamSeq == 0 fallback copies
+	// against newer streamed events (#19045). Guarded by userspaceDeltaSyncMu.
+	userspaceStreamFallbackFence userspaceStreamFallbackFence
 	// userspaceZoneIDs caches the stable zone-id map across event-stream
 	// deltas (#9905, F-152): the map is a pure function of the active
 	// config, so it is rebuilt only when the store's active generation

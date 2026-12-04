@@ -8511,6 +8511,15 @@ impl SessionTable {
         std::mem::take(&mut self.resync_export_refused)
     }
 
+    /// #19045: whether the currently running LossResync export has already
+    /// been refused by a connected stream and therefore has an owed retry
+    /// armed from the refused row's slab slot. Used by `flush_session_deltas`
+    /// to avoid mirroring superseded bulk Opens into the seq-0 RPC fallback.
+    #[inline]
+    pub fn is_resync_export_refused(&self) -> bool {
+        self.resync_export_refused
+    }
+
     /// #18780: peek the loss-of-sync latch without clearing it (tests).
     #[cfg(test)]
     pub fn delta_loss_pending(&self) -> bool {

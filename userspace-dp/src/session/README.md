@@ -1056,10 +1056,21 @@ The rest of the contract:
     (`rg_activate_clears_owed_resume_slot_and_exports_rows_below_it_19048`,
     `rg_demote_clears_owed_resume_slot_and_restarts_from_slot_0_19048`).
     Details in `event_stream/README.md`.
-  - The residual: while the stream stays unread, a cohort drains at 256 reaps
-    per iteration of up to ~2 s (two budgets), and its rows keep their NAT
-    ports and session-limit slots until reaped. Pressure-shed admission
-    (`can_admit_new_flow`) still applies.
+  - **#19045 residuals resolved:**
+    - *Total per-iteration lossless-wait bound:* `worker_loop` now resets a
+      single lazily-armed per-iteration deadline (`worker_lossless_wait_deadline`)
+      shared across BOTH incremental and bulk lossless pushes (including
+      successful slow-drain pushes in `send_lossless_encoded`), bounding total
+      lossless wait per iteration to `WORKER_LOSSLESS_QUEUE_BUDGET` (1 s) even
+      under a slow slot-trickling consumer (zero `Instant::now()` calls on the
+      healthy fast path; zero-wait probes never arm or consume it).
+    - *Refused bulk page fallback suppression:* once `owe_resync_after_refused_export`
+      arms on a connected stream, `flush_session_deltas` no longer mirrors the
+      refused bulk row or the remainder of its page into the binding's seq-0
+      RPC fallback (`SessionTable::is_resync_export_refused`). Separately, the
+      Go daemon's `userspaceStreamFallbackFence` (guarded by
+      `userspaceDeltaSyncMu`) fences any remaining `StreamSeq == 0` fallback
+      copies against newer streamed events (including streamed Closes).
 
 **Why it exists.** RG activation (`RefreshOwnerRGS` → `refresh_for_ha_transition`)
 re-stamps every HA-managed row to the activation instant T0. With UDP's 60 s
@@ -1087,48 +1098,30 @@ closure locks the node-global `shared_sessions` map (#18663 made it keyed), so
 before this every crossed UDP row, and every deliberate reap, took that lock
 for evidence nothing read.
 
-**Replica fence in one pass.** The reap of WorkerLocalImport replicas
-(`afxdp/worker/loop_body/gc_teardown.rs::replica_fence_marks`) evaluates the
-#16223 fence for the whole call in one pass over `shared_sessions`. That is
-O(N + C log C) under one lock hold, instead of a `values().any()` scan per
-replica (O(N × C)). The per-replica scan was a C × N term left after #18663:
-the authoring node's T0+120 cohort is ~5/6 replicas, and an unanswered UDP row
-(the one-packet burst shape) is never stamped Established, so its scan never
-short-circuited.
+**Replica fence keyed by `session_id` (#19045).** The reap of WorkerLocalImport
+replicas (`afxdp/worker/loop_body/gc_teardown.rs::replica_fence_marks`) now
+evaluates the #16223 fence via the exact `SharedSessionIdIndex`
+(`SharedSessionOwnerRgIndexes::session_id_keys`, mapping non-zero
+`session_id -> SmallVec<[SessionKey; 2]>` over `shared_sessions`). Candidates
+are sorted and grouped by distinct `session_id` once; under one
+`shared_sessions -> session_id_keys` lock hold, each distinct candidate id
+probes the index in O(1) and checks only the shared rows carrying that id
+against the unchanged predicate (Established wire + bare-tuple match on the
+stored key or its derived reverse key).
 
-- The predicate is unchanged, including its protocol-blindness. The ct-slice
-  collector (`established_forward_slice`) takes any answered forward row, UDP
-  included, and `restamp_shared_handshakes_established` stamps that row's
-  shared rows Established. So an answered UDP flow's same-id replica is still
-  fenced. A "TCP only" shortcut would change that decision.
-- Several candidates can share one session id (both halves of a replica
-  adopt the serving id), and one candidate can be matched by two Established
-  rows. All of them are resolved
-  (`batched_fence_keeps_every_replica_of_paired_sessions_18780`).
-- The lock is taken with `lock_shared_recover`.
-- **Residual (R7 F3).** It is still one full shared-map read per reap call,
-  under the node-global lock, and the budget does not bound N. A cohort of C
-  replicas costs `ceil(C / 256)` such reads on each worker.
-  - Measured hold per call (release, one 256-replica call, best of 5, two
-    runs, 8-vCPU runner VM at load ~6): 0.24-0.28 ms at 34k shared rows,
-    1.5-2.3 ms at 131k, 3.7-4.7 ms at 262k. R7 measured 1.5 / 4.4 / 8.4 ms
-    for the same cell on the workstation at load 13-17. At 131k+ rows one
-    call's hold exceeds the ~2 ms RX-ring fill the 256 slice is sized
-    against, and other workers' shared lookups wait behind it.
-  - Keying it was considered and not built here, because no EXISTING index
-    keys it exactly. The direct arm could use `bare_tuple_sessions` exactly
-    (the #16491 index). The reverse arm, however, matches the bare tuple of
-    each row's derived reverse key across routing domains, and the only
-    reverse index (`served_aliases`, #18663) is keyed on the scoped alias, so
-    it cannot serve that arm. An exact keyed form is possible: the predicate
-    also requires `E.session_id == X.session_id != 0`, so a new
-    `session_id -> shared keys` index, used to generate candidates that are
-    then re-checked against the unchanged predicate, would be exact and
-    domain-independent. It would have to be hooked into every publish,
-    remove and id-mutation path of `shared_sessions`, which is a change of
-    its own (R7 N2).
-  - Not exercised live: the udp lab bounce left fw0 all peer-synced.
-    Tracked with the other #18780 residuals in #19045.
+- The index is maintained under `shared_sessions` on every publish/replacement
+  (`publish_shared_session_inner`, fast-path skipping the lock on same-id
+  republications), removal (`remove_shared_session_if`), and wholesale clear
+  (`SharedSessionOwnerRgIndexes::clear`).
+- Lock hold drops from O(N shared rows) (3.7-4.7 ms at 262k rows in #18780) to
+  O(candidates) — 0 shared rows visited for unserved replicas, independent of
+  total table size N.
+- The predicate is unchanged, including its protocol-blindness (answered UDP
+  flows restamped Established stay fenced), multi-key sessions (forward +
+  reverse + forward-wire alias), cross-domain bare-tuple matching, and
+  `lock_shared_recover` poison recovery. Pinned by
+  `replica_fence_keyed_lookup_is_o1_in_table_size_and_maintains_index_19045` and
+  all existing `#18780` replica-fence cells.
 
 **Not covered.** `RefreshOwnerRGS` is still one O(table) worker command, with a
 session-map publish per row, at T0 itself (#19027).

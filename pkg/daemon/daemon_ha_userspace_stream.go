@@ -335,6 +335,9 @@ func (d *Daemon) watchUserspaceEventStreamCallbacks(ctx context.Context) {
 // callback-not-ready queue instead of reaching session sync. The fallback
 // loop now re-installs whenever it observes a different stream instance.
 func (d *Daemon) installEventStreamCallbacks(es *dpuserspace.EventStream) {
+	// #19045: a brand-new EventStream instance starts a fresh sequence space,
+	// so reset the per-key streamed-event fallback fence before wiring callbacks.
+	d.resetUserspaceStreamFallbackFence()
 	es.SetOnEvent(func(eventType uint8, seq uint64, delta dpuserspace.SessionDeltaInfo) bool {
 		// #16627: stamp the wire sequence onto the delta so the queued
 		// copy and any fallback copy share one identity; the connected
@@ -514,7 +517,10 @@ func (d *Daemon) handleEventStreamDelta(eventType uint8, delta dpuserspace.Sessi
 	if d.userspaceDeltaAfterLockForTest != nil {
 		d.userspaceDeltaAfterLockForTest()
 	}
-	d.queueUserspaceSessionDeltasLocked(zoneIDs, []dpuserspace.SessionDeltaInfo{delta})
+	queued := d.queueUserspaceSessionDeltasLocked(zoneIDs, []dpuserspace.SessionDeltaInfo{delta})
+	if queued > 0 {
+		d.recordStreamedDeltaFenceLocked(delta)
+	}
 	if d.userspaceDeltaAfterQueueForTest != nil {
 		d.userspaceDeltaAfterQueueForTest()
 	}
@@ -1146,7 +1152,8 @@ func (d *Daemon) drainUserspaceSessionDeltasWithConfigLocked(
 				return total, err
 			}
 			d.recordUserspaceDeltaSchema(status.SessionDeltaSchemaFingerprint)
-			total += d.queueUserspaceSessionDeltasLocked(zoneIDs, deltas)
+			filtered := d.userspaceStreamFallbackFence.filterDisconnectedFallback(deltas)
+			total += d.queueUserspaceSessionDeltasLocked(zoneIDs, filtered)
 			errTotal := d.userspaceDeltaDrainStatusErrors.Add(1)
 			if emit, suppressed := d.userspaceDeltaDrainStatusWarn.shouldLog(time.Now(), userspaceDeltaDrainStatusWarnInterval); emit {
 				slog.Warn("userspace: session-delta drain queued deltas despite helper status-apply error",
@@ -1163,7 +1170,8 @@ func (d *Daemon) drainUserspaceSessionDeltasWithConfigLocked(
 		if len(deltas) == 0 {
 			break
 		}
-		total += d.queueUserspaceSessionDeltasLocked(zoneIDs, deltas)
+		filtered := d.userspaceStreamFallbackFence.filterDisconnectedFallback(deltas)
+		total += d.queueUserspaceSessionDeltasLocked(zoneIDs, filtered)
 		if len(deltas) < 256 {
 			break
 		}

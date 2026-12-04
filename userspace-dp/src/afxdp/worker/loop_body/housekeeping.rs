@@ -248,6 +248,7 @@ pub(super) fn run_session_housekeeping(
         loop_now_ns,
         worker_id,
         shared_sessions,
+        shared_owner_rg_indexes,
     );
     sessions.defer_conntrack_deletes(deferred_conntrack_deletes);
     if local_expired > 0 {

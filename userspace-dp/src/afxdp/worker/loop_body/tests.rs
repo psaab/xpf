@@ -360,6 +360,7 @@ mod flow_cache_invalidation_tests {
                 now,
                 0,
                 &shared,
+                &shared_owner_rg_indexes,
             );
             hit
         };
@@ -651,6 +652,7 @@ mod flow_cache_invalidation_tests {
                 now,
                 0,
                 &shared,
+                &shared_owner_rg_indexes,
             );
             let descriptor_live = cache_hits(&mut binding, &key, &rg_epochs);
             assert!(
@@ -702,6 +704,7 @@ mod flow_cache_invalidation_tests {
             now,
             0,
             &shared,
+            &shared_owner_rg_indexes,
         );
         let descriptor_live = cache_hits(&mut binding, &key, &rg_epochs);
         assert!(
@@ -736,6 +739,7 @@ mod flow_cache_invalidation_tests {
                 now,
                 0,
                 &shared,
+                &shared_owner_rg_indexes,
             );
             if reaped_flow {
                 reaped_when_idle = true;
@@ -871,13 +875,15 @@ mod flow_cache_invalidation_tests {
         let mut binding = BindingWorker::new_for_mirror_test(0, 0, REAP_INGRESS_IF, 0);
         insert_cache_entry(&mut binding, &key, None);
         assert!(cache_hits(&mut binding, &key, &rg_epochs));
-        let shared = std::sync::Arc::new(std::sync::Mutex::new({
-            let mut map = FastMap::default();
-            let mut serving = serving_shared_entry(&key, 4242);
-            serving.persistent_lease_hold = Some(serving_hold);
-            map.insert(key.clone(), serving);
-            map
-        }));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let nat_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let wire_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+        let mut serving = serving_shared_entry(&key, 4242);
+        serving.persistent_lease_hold = Some(serving_hold);
+        crate::afxdp::shared_ops::publish_shared_session(
+            &shared, &nat_map, &wire_map, &indexes, &serving,
+        );
         let mut expired = expired_replica(key.clone(), 4242);
         expired.persistent_lease_hold = Some(replica_hold);
         reap_expired_sessions(
@@ -890,6 +896,7 @@ mod flow_cache_invalidation_tests {
             nat_now_ns + 3,
             0,
             &shared,
+            &indexes,
         );
         assert!(
             cache_hits(&mut binding, &key, &rg_epochs),
@@ -915,6 +922,7 @@ mod flow_cache_invalidation_tests {
             nat_now_ns + 3,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
         assert!(
             !cache_hits(&mut binding, &key, &rg_epochs),
@@ -949,6 +957,7 @@ mod flow_cache_invalidation_tests {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
 
         assert!(
@@ -985,6 +994,7 @@ mod flow_cache_invalidation_tests {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
 
         assert!(
@@ -1019,6 +1029,7 @@ mod flow_cache_invalidation_tests {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
 
         assert!(
@@ -1056,6 +1067,7 @@ mod flow_cache_invalidation_tests {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
         assert!(
             !cache_hits(&mut binding, &wire, &rg_epochs),
@@ -1214,6 +1226,7 @@ mod flow_cache_invalidation_tests {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
 
         assert!(
@@ -1304,6 +1317,7 @@ mod flow_cache_invalidation_tests {
                 1_000_000_000,
                 0,
                 &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+                &SharedSessionOwnerRgIndexes::default(),
             );
             assert_eq!(deferred.len(), 1, "GateBusy must retain the delete");
             assert_eq!(
@@ -1671,14 +1685,20 @@ mod flow_cache_invalidation_tests {
         let rg_epochs = reap_rg_epochs();
         let forwarding = ForwardingState::default();
         let shared_rows = 512u32;
-        let shared = std::sync::Arc::new(std::sync::Mutex::new({
-            let mut map = FastMap::default();
-            for i in 0..shared_rows {
-                let key = udp_replica_key(10_000 + i);
-                map.insert(key.clone(), shared_row(&key, 90_000 + u64::from(i), 0));
-            }
-            map
-        }));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let nat_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let wire_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+        for i in 0..shared_rows {
+            let key = udp_replica_key(10_000 + i);
+            crate::afxdp::shared_ops::publish_shared_session(
+                &shared,
+                &nat_map,
+                &wire_map,
+                &indexes,
+                &shared_row(&key, 90_000 + u64::from(i), 0),
+            );
+        }
         for replicas in [64u32, 256] {
             let mut binding = BindingWorker::new_for_mirror_test(0, 0, REAP_INGRESS_IF, 0);
             let mut expired = Vec::new();
@@ -1698,6 +1718,7 @@ mod flow_cache_invalidation_tests {
                 1_000_000_000,
                 0,
                 &shared,
+                &indexes,
             );
             let visited = fence_rows_visited() - before;
             assert!(
@@ -1729,11 +1750,17 @@ mod flow_cache_invalidation_tests {
         let rg_epochs = reap_rg_epochs();
         let forwarding = ForwardingState::default();
         let key = udp_replica_key(7);
-        let shared = std::sync::Arc::new(std::sync::Mutex::new({
-            let mut map = FastMap::default();
-            map.insert(key.clone(), shared_row(&key, 8_780, 0));
-            map
-        }));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let nat_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let wire_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+        crate::afxdp::shared_ops::publish_shared_session(
+            &shared,
+            &nat_map,
+            &wire_map,
+            &indexes,
+            &shared_row(&key, 8_780, 0),
+        );
         // The production chain, on a serving worker's table: an answered UDP
         // flow -> ct-slice collector -> shared Established restamp.
         let mut table = crate::session::SessionTable::new();
@@ -1788,6 +1815,7 @@ mod flow_cache_invalidation_tests {
             1_000_000_000,
             0,
             &shared,
+            &indexes,
         );
         assert!(
             cache_hits(&mut binding, &key, &rg_epochs),
@@ -1824,20 +1852,23 @@ mod flow_cache_invalidation_tests {
             ..reap_key(41_007)
         };
         let other_domain = reap_key(41_007);
-        let shared = std::sync::Arc::new(std::sync::Mutex::new({
-            let mut map = FastMap::default();
-            map.insert(direct.clone(), shared_row(&direct, 1, established));
-            map.insert(alias_forward.clone(), shared_row(&alias_forward, 2, established));
-            map.insert(opening_row.clone(), shared_row(&opening_row, 3, opening));
-            map.insert(zero_id.clone(), shared_row(&zero_id, 0, established));
-            map.insert(not_replica.clone(), shared_row(&not_replica, 5, established));
-            map.insert(other_id.clone(), shared_row(&other_id, 6, established));
-            map.insert(
-                other_domain_row.clone(),
-                shared_row(&other_domain_row, 7, established),
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let nat_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let wire_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+        for entry in [
+            shared_row(&direct, 1, established),
+            shared_row(&alias_forward, 2, established),
+            shared_row(&opening_row, 3, opening),
+            shared_row(&zero_id, 0, established),
+            shared_row(&not_replica, 5, established),
+            shared_row(&other_id, 6, established),
+            shared_row(&other_domain_row, 7, established),
+        ] {
+            crate::afxdp::shared_ops::publish_shared_session(
+                &shared, &nat_map, &wire_map, &indexes, &entry,
             );
-            map
-        }));
+        }
         let cases: [(&SessionKey, ExpiredSession, bool, &str); 7] = [
             (&direct, expired_replica(direct.clone(), 1), true, "direct key"),
             (&alias, expired_replica(alias.clone(), 2), true, "derived reverse key"),
@@ -1870,6 +1901,7 @@ mod flow_cache_invalidation_tests {
             1_000_000_000,
             0,
             &shared,
+            &indexes,
         );
         for (key, _, fenced, arm) in &cases {
             assert_eq!(
@@ -1906,28 +1938,42 @@ mod flow_cache_invalidation_tests {
         let established = crate::session::TcpHandshakeState::Established.to_wire();
         const SESSIONS: u32 = 32;
         for both_rows_established in [true, false] {
-            let mut map = FastMap::default();
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let nat_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let wire_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let indexes = SharedSessionOwnerRgIndexes::default();
             let mut batch = Vec::new();
             let mut binding = BindingWorker::new_for_mirror_test(0, 0, REAP_INGRESS_IF, 0);
             for s in 0..SESSIONS {
                 let id = 50_000 + u64::from(s);
                 let forward = udp_replica_key(20_000 + s);
                 let reverse = crate::session::reverse_session_key(&forward, NatDecision::default());
-                map.insert(forward.clone(), shared_row(&forward, id, established));
+                crate::afxdp::shared_ops::publish_shared_session(
+                    &shared,
+                    &nat_map,
+                    &wire_map,
+                    &indexes,
+                    &shared_row(&forward, id, established),
+                );
                 let mut reverse_row = shared_row(
                     &reverse,
                     id,
                     if both_rows_established { established } else { 0 },
                 );
                 reverse_row.metadata.is_reverse = true;
-                map.insert(reverse.clone(), reverse_row);
+                crate::afxdp::shared_ops::publish_shared_session(
+                    &shared,
+                    &nat_map,
+                    &wire_map,
+                    &indexes,
+                    &reverse_row,
+                );
                 for key in [&forward, &reverse] {
                     insert_cache_entry(&mut binding, key, None);
                     batch.push(expired_replica(key.clone(), id));
                 }
             }
             assert_eq!(batch.len() % 2, 0, "premise: an even candidate count");
-            let shared = std::sync::Arc::new(std::sync::Mutex::new(map));
             reap_expired_sessions(
                 std::slice::from_mut(&mut binding),
                 &batch,
@@ -1938,6 +1984,7 @@ mod flow_cache_invalidation_tests {
                 1_000_000_000,
                 0,
                 &shared,
+                &indexes,
             );
             let unfenced: Vec<String> = batch
                 .iter()
@@ -1964,11 +2011,292 @@ mod flow_cache_invalidation_tests {
                 1_000_000_000,
                 0,
                 &shared,
+                &indexes,
             );
             assert!(
                 !cache_hits(&mut binding, &orphan, &rg_epochs),
                 "#18780 control: an unserved replica is still torn down"
             );
+        }
+    }
+
+    /// #19045 (Item 3): the #16223 replica fence must be O(1) in total shared
+    /// table size N via `SharedSessionOwnerRgIndexes::session_id_keys`, maintain
+    /// exact index consistency across publish/replace/remove/clear, and match
+    /// the full-table predicate across every arm (including multi-key sessions
+    /// and NAT reverse keys).
+    #[test]
+    fn replica_fence_keyed_lookup_is_o1_in_table_size_and_maintains_index_19045() {
+        let rg_epochs = reap_rg_epochs();
+        let forwarding = ForwardingState::default();
+        let established = crate::session::TcpHandshakeState::Established.to_wire();
+        let opening = crate::session::TcpHandshakeState::Opening.to_wire();
+
+        // Part 1: index maintenance across publish, same-id republish, cross-id
+        // replacement (id -> new_id, id -> 0, 0 -> id), multi-key sessions
+        // (forward + reverse + forward-wire alias in shared_sessions),
+        // remove_shared_session_if (Declined vs Removed), and clear.
+        {
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let nat_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let wire_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let indexes = SharedSessionOwnerRgIndexes::default();
+
+            let k1 = reap_key(45_001);
+            let k1_nat = NatDecision {
+                rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
+                rewrite_src_port: Some(50_001),
+                ..NatDecision::default()
+            };
+            let k1_rev = crate::session::reverse_session_key(&k1, k1_nat);
+            let k1_wire = crate::session::forward_wire_key(&k1, k1_nat);
+            assert_ne!(
+                k1_wire, k1,
+                "premise: SNAT produces distinct forward-wire key"
+            );
+
+            let mut fwd = shared_row(&k1, 1001, established);
+            fwd.decision.nat = k1_nat;
+            let mut rev = shared_row(&k1_rev, 1001, established);
+            rev.metadata.is_reverse = true;
+            let wire = shared_row(&k1_wire, 1001, established);
+
+            for e in [&fwd, &rev, &wire] {
+                crate::afxdp::shared_ops::publish_shared_session(
+                    &shared, &nat_map, &wire_map, &indexes, e,
+                );
+            }
+            {
+                let idx = indexes.session_id_keys.lock().unwrap();
+                assert_eq!(idx.id_count(), 1);
+                assert_eq!(
+                    idx.total_key_count(),
+                    3,
+                    "fwd + rev + wire alias all indexed under id 1001"
+                );
+            }
+
+            // Same-id republish must not duplicate keys in the index.
+            crate::afxdp::shared_ops::publish_shared_session(
+                &shared, &nat_map, &wire_map, &indexes, &fwd,
+            );
+            assert_eq!(
+                indexes.session_id_keys.lock().unwrap().total_key_count(),
+                3,
+                "same-id republish must be idempotent"
+            );
+
+            // Replace k1 with a new incarnation id 1002: old id 1001 loses k1,
+            // new id 1002 gains k1.
+            let mut fwd_new = fwd.clone();
+            fwd_new.session_id = 1002;
+            crate::afxdp::shared_ops::publish_shared_session(
+                &shared, &nat_map, &wire_map, &indexes, &fwd_new,
+            );
+            {
+                let idx = indexes.session_id_keys.lock().unwrap();
+                assert_eq!(idx.id_count(), 2);
+                assert_eq!(idx.keys(1001).map(|s| s.len()), Some(2));
+                assert_eq!(idx.keys(1002).map(|s| s.len()), Some(1));
+            }
+
+            // Replace k1 with id 0: removes k1 from 1002 and never indexes id 0.
+            let mut fwd_zero = fwd.clone();
+            fwd_zero.session_id = 0;
+            crate::afxdp::shared_ops::publish_shared_session(
+                &shared, &nat_map, &wire_map, &indexes, &fwd_zero,
+            );
+            {
+                let idx = indexes.session_id_keys.lock().unwrap();
+                assert_eq!(idx.id_count(), 1);
+                assert!(idx.keys(1002).is_none());
+                assert!(idx.keys(0).is_none());
+            }
+
+            // Replace k1 from 0 -> 1003: re-indexes under 1003.
+            let mut fwd_re = fwd.clone();
+            fwd_re.session_id = 1003;
+            crate::afxdp::shared_ops::publish_shared_session(
+                &shared, &nat_map, &wire_map, &indexes, &fwd_re,
+            );
+            assert_eq!(
+                indexes
+                    .session_id_keys
+                    .lock()
+                    .unwrap()
+                    .keys(1003)
+                    .map(|s| s.len()),
+                Some(1)
+            );
+
+            // Declined conditional removal leaves index untouched.
+            let declined = crate::afxdp::shared_ops::remove_shared_session_if(
+                &shared,
+                &nat_map,
+                &wire_map,
+                &indexes,
+                &k1,
+                |_| false,
+            );
+            assert!(matches!(
+                declined,
+                crate::afxdp::shared_ops::SharedRemoval::Declined
+            ));
+            assert_eq!(
+                indexes
+                    .session_id_keys
+                    .lock()
+                    .unwrap()
+                    .keys(1003)
+                    .map(|s| s.len()),
+                Some(1)
+            );
+
+            // Accepted removal cleans up 1003 completely.
+            crate::afxdp::shared_ops::remove_shared_session(
+                &shared, &nat_map, &wire_map, &indexes, &k1,
+            );
+            assert!(indexes.session_id_keys.lock().unwrap().keys(1003).is_none());
+
+            // Verify NAT derived-reverse fencing works for id 1001 while k1_fwd
+            // was replaced/removed (only rev + wire remain under 1001), AND
+            // verify old id 1002 (no longer in shared) is NOT fenced!
+            let mut binding = BindingWorker::new_for_mirror_test(0, 0, REAP_INGRESS_IF, 0);
+            insert_cache_entry(&mut binding, &k1_rev, None);
+            insert_cache_entry(&mut binding, &k1, None);
+            reap_expired_sessions(
+                std::slice::from_mut(&mut binding),
+                &[
+                    expired_replica(k1_rev.clone(), 1001),
+                    expired_replica(k1.clone(), 1002),
+                ],
+                &forwarding,
+                SteeringMap::unshared_for_test(-1),
+                -1,
+                -1,
+                1_000_000_000,
+                0,
+                &shared,
+                &indexes,
+            );
+            assert!(
+                cache_hits(&mut binding, &k1_rev, &rg_epochs),
+                "#19045: surviving rev row under id 1001 must fence its replica"
+            );
+            assert!(
+                !cache_hits(&mut binding, &k1, &rg_epochs),
+                "#19045: replaced/removed incarnation id 1002 must NOT fence its replica"
+            );
+
+            // Wholesale clear empties the index completely.
+            indexes.clear(&shared, &wire_map);
+            {
+                let idx = indexes.session_id_keys.lock().unwrap();
+                assert_eq!(idx.id_count(), 0);
+                assert_eq!(idx.total_key_count(), 0);
+            }
+        }
+
+        // Part 2: scaling invariance in total shared table size N.
+        // At both N=512 and N=8192 background rows:
+        // - 256 unserved replicas visit ZERO shared rows (pure O(1) index misses);
+        // - 256 served replicas (128 pairs) visit <= 256 shared rows regardless of N;
+        // - every fence decision matches the exact reference full-scan oracle.
+        for background_rows in [512u32, 8_192u32] {
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let nat_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let wire_map = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+            let indexes = SharedSessionOwnerRgIndexes::default();
+            for i in 0..background_rows {
+                let k = udp_replica_key(100_000 + i);
+                let stage = if i % 2 == 0 { established } else { opening };
+                crate::afxdp::shared_ops::publish_shared_session(
+                    &shared,
+                    &nat_map,
+                    &wire_map,
+                    &indexes,
+                    &shared_row(&k, 900_000 + u64::from(i), stage),
+                );
+            }
+
+            // 256 unserved replicas -> 0 shared rows visited!
+            let mut binding = BindingWorker::new_for_mirror_test(0, 0, REAP_INGRESS_IF, 0);
+            let mut unserved = Vec::with_capacity(256);
+            for i in 0..256u32 {
+                let k = udp_replica_key(i);
+                insert_cache_entry(&mut binding, &k, None);
+                unserved.push(expired_replica(k, 700_000 + u64::from(i)));
+            }
+            let before = fence_rows_visited();
+            reap_expired_sessions(
+                std::slice::from_mut(&mut binding),
+                &unserved,
+                &forwarding,
+                SteeringMap::unshared_for_test(-1),
+                -1,
+                -1,
+                1_000_000_000,
+                0,
+                &shared,
+                &indexes,
+            );
+            let visited_unserved = fence_rows_visited() - before;
+            assert_eq!(
+                visited_unserved, 0,
+                "#19045: at N={background_rows} shared rows, 256 unserved replicas visited \
+                 {visited_unserved} rows instead of 0 (must be O(1) in table size)"
+            );
+            for e in &unserved {
+                assert!(!cache_hits(&mut binding, &e.key, &rg_epochs));
+            }
+
+            // Publish 128 served NAT pairs (256 replicas) into the SAME large map.
+            let mut served_batch = Vec::with_capacity(256);
+            let mut served_binding = BindingWorker::new_for_mirror_test(0, 0, REAP_INGRESS_IF, 0);
+            for s in 0..128u32 {
+                let id = 800_000 + u64::from(s);
+                let fwd = udp_replica_key(50_000 + s);
+                let nat = NatDecision {
+                    rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))),
+                    rewrite_src_port: Some(30_000 + s as u16),
+                    ..NatDecision::default()
+                };
+                let rev = crate::session::reverse_session_key(&fwd, nat);
+                let mut f_row = shared_row(&fwd, id, established);
+                f_row.decision.nat = nat;
+                crate::afxdp::shared_ops::publish_shared_session(
+                    &shared, &nat_map, &wire_map, &indexes, &f_row,
+                );
+                for k in [&fwd, &rev] {
+                    insert_cache_entry(&mut served_binding, k, None);
+                    served_batch.push(expired_replica(k.clone(), id));
+                }
+            }
+            let before = fence_rows_visited();
+            reap_expired_sessions(
+                std::slice::from_mut(&mut served_binding),
+                &served_batch,
+                &forwarding,
+                SteeringMap::unshared_for_test(-1),
+                -1,
+                -1,
+                1_000_000_000,
+                0,
+                &shared,
+                &indexes,
+            );
+            let visited_served = fence_rows_visited() - before;
+            assert!(
+                visited_served <= 128,
+                "#19045: at N={background_rows} shared rows, 128 served pairs (256 replicas) \
+                 visited {visited_served} shared rows (expected <= 128, O(1) in table size)"
+            );
+            for e in &served_batch {
+                assert!(
+                    cache_hits(&mut served_binding, &e.key, &rg_epochs),
+                    "#19045: served NAT pair replica must stay fenced at N={background_rows}"
+                );
+            }
         }
     }
 
@@ -2773,6 +3101,7 @@ mod gc_reap_source_nat_release_tests_6901 {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
 
         assert_eq!(
@@ -2824,6 +3153,7 @@ mod gc_reap_source_nat_release_tests_6901 {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
 
         assert_eq!(
@@ -2959,6 +3289,7 @@ mod gc_reap_nat64_release_tests_7740 {
             1_000_000_000,
             0,
             &std::sync::Arc::new(std::sync::Mutex::new(FastMap::default())),
+            &SharedSessionOwnerRgIndexes::default(),
         );
     }
 
@@ -3387,6 +3718,7 @@ mod expiry_resync_lossless_wait_18780_tests {
         // The per-iteration latches `worker_loop` resets at the loop top.
         let mut worker_lossless_wedged = false;
         let mut worker_bulk_lossless_wedged = false;
+        let mut worker_lossless_wait_deadline: Option<std::time::Instant> = None;
         let mut flush_deltas = |sessions: &mut SessionTable,
                                 bindings: &mut [BindingWorker],
                                 wedged: &mut bool,
@@ -3409,6 +3741,7 @@ mod expiry_resync_lossless_wait_18780_tests {
                 &reader,
                 wedged,
                 &mut worker_bulk_lossless_wedged,
+                &mut worker_lossless_wait_deadline,
                 WORKER,
                 deltas,
             );
@@ -3591,6 +3924,7 @@ mod expiry_resync_lossless_wait_18780_tests {
         let commands = crate::afxdp::empty_worker_commands_by_id();
         let mut worker_lossless_wedged = false;
         let mut worker_bulk_lossless_wedged = false;
+        let mut worker_lossless_wait_deadline: Option<std::time::Instant> = None;
         let mut flush_deltas = |sessions: &mut SessionTable,
                                 bindings: &mut [BindingWorker],
                                 wedged: &mut bool,
@@ -3613,6 +3947,7 @@ mod expiry_resync_lossless_wait_18780_tests {
                 &reader,
                 wedged,
                 &mut worker_bulk_lossless_wedged,
+                &mut worker_lossless_wait_deadline,
                 WORKER,
                 deltas,
             );
@@ -3679,6 +4014,7 @@ mod expiry_resync_lossless_wait_18780_tests {
         let pptp_control = crate::session::pptp_control::PptpControlInbox::default();
         let mut worker_lossless_wedged = false;
         let mut worker_bulk_lossless_wedged = false;
+        let mut worker_lossless_wait_deadline: Option<std::time::Instant> = None;
         let mut flush_deltas = |sessions: &mut SessionTable,
                                 bindings: &mut [BindingWorker],
                                 wedged: &mut bool,
@@ -3701,6 +4037,7 @@ mod expiry_resync_lossless_wait_18780_tests {
                 &reader,
                 wedged,
                 &mut worker_bulk_lossless_wedged,
+                &mut worker_lossless_wait_deadline,
                 WORKER,
                 deltas,
             );
@@ -4849,6 +5186,229 @@ mod expiry_resync_lossless_wait_18780_tests {
         assert!(
             sessions.loss_resync_resume_slot_for_test().is_none(),
             "#19048 (R1 F2): empty-owner-RGs resync must consume stale loss_resync_resume_slot"
+        );
+    }
+
+    /// #19045 (Item 1, Rust leg): when a connected event stream refuses a bulk
+    /// LossResync page (`TimedOut` -> `owe_resync_after_refused_export`), neither
+    /// the refused row nor the remainder of its export page may be mirrored into
+    /// the binding's RPC fallback buffer as `stream_seq = 0` copies. Otherwise a
+    /// later connected drain can apply those stale bulk Opens after a newer
+    /// streamed Close and resurrect closed sessions on the peer.
+    #[test]
+    fn refused_bulk_resync_page_does_not_mirror_superseded_opens_to_fallback_19045() {
+        let t0 = 1_000 * SEC;
+        let owned = 600u32;
+        let capacity = 64usize;
+        let mut sessions = SessionTable::new();
+        for i in 0..owned {
+            install_pair(&mut sessions, i, t0);
+        }
+        let _ = sessions.drain_deltas(usize::MAX);
+        sessions.set_delta_loss();
+
+        // Connected 64-slot stream: the first 64 bulk Opens succeed on the
+        // stream, row 64 times out and arms the owed resync, and rows 64..600
+        // of the same page must NOT be mirrored into the binding's fallback.
+        let (handle, rx) = crate::event_stream::test_worker_handle_connected(
+            capacity,
+            crate::event_stream::DataplaneEventRateLimitConfig::default(),
+        );
+        let event_stream = Some(handle);
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        let now = t0 + 10 * SEC;
+
+        let stalled = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+        assert_eq!(
+            stalled.bulk_waits, 1,
+            "premise: first bulk refusal waited one budget"
+        );
+        assert!(
+            sessions.delta_loss_pending(),
+            "premise: owed resync is armed"
+        );
+        assert!(
+            sessions.loss_resync_resume_slot_for_test().is_some(),
+            "premise: owed resync recorded the refused row's resume slot"
+        );
+
+        let after_stall = bindings[0].live.snapshot();
+        assert_eq!(
+            after_stall.session_delta_pending, 0,
+            "#19045 (Item 1): refused bulk LossResync page mirrored {} superseded Opens into \
+             the seq-0 RPC fallback instead of 0",
+            after_stall.session_delta_pending
+        );
+        assert_eq!(after_stall.session_delta_dropped, 0);
+
+        // Delete a row from the refused suffix while stalled, then let the
+        // consumer resume: the owed resync delivers every surviving row on the
+        // stream and the fallback buffer stays completely empty (zero stale
+        // seq-0 Opens to overtake the Close).
+        let closed_key = key(owned - 1);
+        sessions.delete(&closed_key);
+        let _ = sessions.drain_deltas(usize::MAX);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = spawn_reader(rx, stop.clone());
+        run_until_delivered(&mut sessions, &mut bindings, now, &event_stream);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let frames = reader.join().expect("reader thread");
+
+        let received = received_open_payloads(&frames);
+        let expected = expected_open_payloads(&mut sessions);
+        assert_eq!(expected.len(), (owned - 1) as usize);
+        let missing = expected
+            .iter()
+            .filter(|p| !received.contains_key(*p))
+            .count();
+        assert_eq!(
+            missing, 0,
+            "#19045: owed resync must still deliver all surviving rows"
+        );
+        assert_eq!(
+            bindings[0].live.snapshot().session_delta_pending,
+            0,
+            "#19045: fallback buffer must remain empty across the owed resync recovery"
+        );
+    }
+
+    /// #19045 (Item 2): Codex F3's slow-consumer slot-trickle scenario in a
+    /// production worker-loop iteration (`run_iteration`: incremental Close
+    /// flush + bulk LossResync export). A consumer that frees 1 slot every
+    /// ~450 ms would let 6+ sends each succeed after waiting ~450 ms (or
+    /// ~900 ms -> 5.4 s) if the deadline reset per send or only closed on
+    /// failed sends. With the single per-iteration `worker_lossless_wait_deadline`
+    /// shared across BOTH incremental and bulk sends, the whole iteration stays
+    /// strictly within ~1 × `WORKER_LOSSLESS_QUEUE_BUDGET` (well below
+    /// `HEARTBEAT_STALE_AFTER`).
+    #[test]
+    fn slow_consumer_slot_trickle_stays_within_single_iteration_budget_19045() {
+        let t0 = 1_000 * SEC;
+        // 8 idle pairs expire in one housekeeping pass -> 8 incremental Close
+        // deltas, followed by 64 live pairs exported by LossResync once the
+        // slow trickle hits the single iteration deadline.
+        let mut sessions = SessionTable::new();
+        for i in 0..8u32 {
+            install_pair(&mut sessions, i, t0);
+        }
+        for i in 8..72u32 {
+            install_pair(&mut sessions, i, t0 + 30 * SEC);
+        }
+        let _ = sessions.drain_deltas(usize::MAX);
+        let _ = sessions.expire_stale_entries(t0);
+
+        let (handle, rx) = crate::event_stream::test_worker_handle_connected(
+            2,
+            crate::event_stream::DataplaneEventRateLimitConfig::default(),
+        );
+        // Fill the 2-slot channel so every subsequent send hits Full first.
+        let filler_delta = SessionDelta {
+            provenance: crate::session::ExportProvenance::Incremental,
+            kind: SessionDeltaKind::Open,
+            key: key(99_999),
+            decision: decision(),
+            metadata: metadata(false),
+            policy_generation: 0,
+            origin: crate::session::SessionOrigin::ForwardFlow,
+            fabric_redirect_sync: false,
+            created_ns: t0,
+            last_seen_ns: t0,
+            counters: crate::session::SessionCounters::default(),
+            observed_tos: 0,
+            observed_tcp_flags: 0,
+            session_id: 99_999,
+            bulk_resync: false,
+            is_admission: false,
+            tcp_close_class: 0,
+            tcp_handshake_state: 0,
+            pptp_call_ids: 0,
+            purge_retirement: false,
+            source_nat_static: None,
+        };
+        let zones = ForwardingState::default().zone_name_to_id;
+        for _ in 0..2 {
+            assert!(
+                handle
+                    .push_delta_lossless_within_seq(
+                        &filler_delta,
+                        &zones,
+                        std::time::Duration::from_millis(50)
+                    )
+                    .is_ok()
+            );
+        }
+
+        // Slow consumer frees 1 slot every 450 ms (8 Closes + bulk = >4 s
+        // without a shared per-iteration deadline).
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_reader = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let mut drained = 0usize;
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                if stop_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if rx.try_recv().is_ok() {
+                    drained += 1;
+                }
+            }
+            (rx, drained)
+        });
+
+        let event_stream = Some(handle);
+        let it = run_iteration(&mut sessions, t0 + 61 * SEC, &event_stream);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_rx, drained) = reader.join().expect("reader thread");
+
+        assert!(
+            drained >= 1,
+            "premise: slow consumer freed at least one slot before the deadline (drained={drained})"
+        );
+        assert_eq!(
+            it.incremental_waits, 1,
+            "#19045: once the single iteration deadline expires, incremental must fail and wedge once"
+        );
+        assert!(
+            sessions.delta_loss_pending(),
+            "#19045: losslessness preserved — hitting the iteration deadline keeps resync owed"
+        );
+        assert!(
+            it.elapsed < crate::afxdp::WORKER_LOSSLESS_QUEUE_BUDGET * 2,
+            "#19045: slow-consumer trickle iteration took {:?} (must stay within ~1 × \
+             WORKER_LOSSLESS_QUEUE_BUDGET = {:?}, not stretch across multiple sends/kinds)",
+            it.elapsed,
+            crate::afxdp::WORKER_LOSSLESS_QUEUE_BUDGET
+        );
+    }
+
+    /// #19045 (Item 2) SOURCE PIN: `worker_lossless_wait_deadline` must be
+    /// declared and reset per iteration inside `worker_loop`'s `while !stop`
+    /// loop and captured by that iteration's `flush_deltas` closure.
+    #[test]
+    fn worker_loop_resets_lossless_wait_deadline_per_iteration_19045() {
+        let src = include_str!("mod.rs");
+        let find_once = |needle: &str| {
+            let at = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("#19045: `{needle}` is gone"));
+            assert_eq!(
+                src.matches(needle).count(),
+                1,
+                "#19045: `{needle}` must appear once"
+            );
+            at
+        };
+        let loop_top = find_once("while !stop.load(Ordering::Relaxed) {");
+        let deadline_decl =
+            find_once("let mut worker_lossless_wait_deadline: Option<std::time::Instant> = None;");
+        let closure = find_once("let mut flush_deltas = |");
+        let capture = find_once("&mut worker_lossless_wait_deadline,");
+        assert!(
+            loop_top < deadline_decl && deadline_decl < closure && closure < capture,
+            "#19045: worker_lossless_wait_deadline must be reset per worker_loop iteration \
+             and captured by flush_deltas"
         );
     }
 }

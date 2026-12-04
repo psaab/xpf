@@ -196,6 +196,7 @@ impl F1Worker {
             &mut self.wedged,
             // #18780: the per-drain-cycle bulk (LossResync) latch.
             &mut false,
+            &mut None,
             0,
             deltas,
         );
@@ -259,6 +260,7 @@ impl F1Worker {
                 &shared_runtime,
                 wedged,
                 &mut false, // #18780 bulk (LossResync) latch
+                &mut None,
                 0,
                 deltas,
             );
@@ -752,6 +754,7 @@ impl F1Worker {
                 &shared_runtime,
                 wedged,
                 &mut false, // #18780 bulk (LossResync) latch
+                &mut None,
                 0,
                 deltas,
             );

@@ -581,6 +581,20 @@ fn publish_shared_session_inner(
         let previous_owner_rg = previous
             .as_ref()
             .map(|existing| existing.metadata.owner_rg_id);
+        let previous_session_id = previous.as_ref().map_or(0, |existing| existing.session_id);
+        // #19045: maintain `session_id -> shared keys` under `shared_sessions`
+        // (same leaf-lock order as `served_aliases` / `bare_tuple_sessions`).
+        // Fast-path skips the index lock on same-id republications (including
+        // id-0 -> id-0).
+        if previous_session_id != entry.session_id {
+            let mut id_index = lock_shared_recover(&shared_owner_rg_indexes.session_id_keys);
+            if previous_session_id != 0 {
+                id_index.remove(previous_session_id, &entry.key);
+            }
+            if entry.session_id != 0 {
+                id_index.insert(entry.session_id, &entry.key);
+            }
+        }
         {
             #[cfg(test)]
             SHARED_ALIAS_PRIMARY_LOCK_HOOK_18663.with(|hook| {
@@ -1018,6 +1032,10 @@ pub(in crate::afxdp) fn remove_shared_session_if(
             let mut served_aliases =
                 lock_shared_recover(&shared_owner_rg_indexes.served_aliases);
             update_shared_served_aliases(&mut served_aliases, entry, false);
+        }
+        if entry.session_id != 0 {
+            lock_shared_recover(&shared_owner_rg_indexes.session_id_keys)
+                .remove(entry.session_id, &entry.key);
         }
         lock_shared_recover(&shared_owner_rg_indexes.bare_tuple_sessions).remove(&entry.key);
         remove_owner_rg_index_entry(

@@ -711,6 +711,7 @@ pub(super) fn flush_session_deltas(
     bulk_lossless_wedged: &mut bool,
     current_sessions: Option<&mut crate::session::SessionTable>,
 ) -> bool {
+    let mut lossless_wait_deadline: Option<std::time::Instant> = None;
     flush_session_deltas_inner(
         ident,
         live,
@@ -730,6 +731,7 @@ pub(super) fn flush_session_deltas(
         shared_runtime,
         worker_lossless_wedged,
         bulk_lossless_wedged,
+        &mut lossless_wait_deadline,
         current_sessions,
         None,
     )
@@ -759,6 +761,7 @@ pub(super) fn flush_session_deltas_with_local_invalidations(
     shared_runtime: &RuntimeViewReader,
     worker_lossless_wedged: &mut bool,
     bulk_lossless_wedged: &mut bool,
+    lossless_wait_deadline: &mut Option<std::time::Instant>,
     current_sessions: Option<&mut crate::session::SessionTable>,
     deleted_local_keys: &mut Vec<SessionKey>,
 ) -> bool {
@@ -781,6 +784,7 @@ pub(super) fn flush_session_deltas_with_local_invalidations(
         shared_runtime,
         worker_lossless_wedged,
         bulk_lossless_wedged,
+        lossless_wait_deadline,
         current_sessions,
         Some(deleted_local_keys),
     )
@@ -815,6 +819,9 @@ fn flush_session_deltas_inner(
     worker_lossless_wedged: &mut bool,
     // #18780: per-drain-cycle bulk (LossResync) lossless-wedge latch (see doc above).
     bulk_lossless_wedged: &mut bool,
+    // #19045: single per-iteration lossless-wait deadline shared by both kinds
+    // (including slow-drain successes). Lazily armed on the first Full wait.
+    lossless_wait_deadline: &mut Option<std::time::Instant>,
     mut current_sessions: Option<&mut crate::session::SessionTable>,
     mut deleted_local_keys: Option<&mut Vec<SessionKey>>,
 ) -> bool {
@@ -1363,7 +1370,17 @@ fn flush_session_deltas_inner(
                             c.set((attempts + 1, refused));
                         });
                     }
-                    match es.push_delta_lossless_within_seq(delta, zone_name_to_id, budget) {
+                    let shared_deadline = if probe {
+                        None
+                    } else {
+                        Some(&mut *lossless_wait_deadline)
+                    };
+                    match es.push_delta_lossless_within_seq_deadline(
+                        delta,
+                        zone_name_to_id,
+                        budget,
+                        shared_deadline,
+                    ) {
                         Ok(seq) => {
                             // #16627: the stream now carries this delta;
                             // stamp its sequence and skip the fallback
@@ -1543,9 +1560,23 @@ fn flush_session_deltas_inner(
         if streamed_seq != 0 {
             info.stream_seq = streamed_seq;
         }
+        // #19045 (Item 1): once a connected stream refuses a bulk LossResync
+        // push, `owe_resync_after_refused_export` records the refused row's
+        // slab slot and re-arms the resync. Do NOT mirror the refused row or
+        // the remainder of its page into the binding's RPC fallback with
+        // `stream_seq = 0` — a later connected drain could apply those stale
+        // bulk Opens after a newer streamed Close and resurrect closed
+        // sessions on the peer. On a disconnected stream
+        // `is_resync_export_refused()` stays false, so bulk deltas continue to
+        // reach the fallback (#14646).
+        let bulk_superseded_by_owed_resync = delta.bulk_resync
+            && current_sessions
+                .as_deref()
+                .is_some_and(|table| table.is_resync_export_refused());
         if !telemetry_only_seed
             && !ha_superseded
             && streamed_seq == 0
+            && !bulk_superseded_by_owed_resync
             && !matches!(
                 delta.provenance,
                 crate::session::ExportProvenance::CommandExport(_)

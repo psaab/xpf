@@ -610,6 +610,70 @@ pub(in crate::afxdp) struct SharedServedAliasIndex {
     owners: FastMap<SessionKey, smallvec::SmallVec<[SessionKey; 1]>>,
 }
 
+/// #19045: exact `session_id -> shared keys` index over `shared_sessions`
+/// (entries with `session_id != 0` only). Maintained under `shared_sessions`
+/// on every publish, replacement, removal, and wholesale clear (lock order:
+/// `shared_sessions` -> `session_id_keys`, leaf lock matching
+/// `bare_tuple_sessions` and `served_aliases`).
+///
+/// `replica_fence_marks` (#16223) queries this index under one `shared_sessions`
+/// lock hold to find the exact candidate rows sharing a replica's non-zero
+/// `session_id`, then re-checks the unchanged predicate (Established wire +
+/// bare tuple match on stored key or derived reverse key). That turns the
+/// global lock hold from O(N shared rows) into O(candidates), with inline
+/// capacity 2 covering the common forward+reverse pair with zero heap
+/// allocation per session_id.
+#[derive(Default)]
+pub(in crate::afxdp) struct SharedSessionIdIndex {
+    keys_by_id: FastMap<u64, smallvec::SmallVec<[SessionKey; 2]>>,
+}
+
+impl SharedSessionIdIndex {
+    pub(in crate::afxdp) fn insert(&mut self, session_id: u64, key: &SessionKey) {
+        if session_id == 0 {
+            return;
+        }
+        let keys = self.keys_by_id.entry(session_id).or_default();
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+
+    pub(in crate::afxdp) fn remove(&mut self, session_id: u64, key: &SessionKey) {
+        if session_id == 0 {
+            return;
+        }
+        let mut empty = false;
+        if let Some(keys) = self.keys_by_id.get_mut(&session_id) {
+            if let Some(index) = keys.iter().position(|candidate| candidate == key) {
+                keys.swap_remove(index);
+            }
+            empty = keys.is_empty();
+        }
+        if empty {
+            self.keys_by_id.remove(&session_id);
+        }
+    }
+
+    pub(in crate::afxdp) fn keys(&self, session_id: u64) -> Option<&[SessionKey]> {
+        self.keys_by_id.get(&session_id).map(|keys| keys.as_slice())
+    }
+
+    pub(in crate::afxdp) fn clear(&mut self) {
+        self.keys_by_id.clear();
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn id_count(&self) -> usize {
+        self.keys_by_id.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn total_key_count(&self) -> usize {
+        self.keys_by_id.values().map(|keys| keys.len()).sum()
+    }
+}
+
 impl SharedServedAliasIndex {
     pub(in crate::afxdp) fn insert(&mut self, alias: &SessionKey, owner: &SessionKey) {
         let owners = self.owners.entry(alias.clone()).or_default();
@@ -770,6 +834,10 @@ pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     /// under the shared-primary lock during publish/remove so evidence lookup
     /// cannot observe a primary/alias publication gap.
     pub(in crate::afxdp) served_aliases: Arc<Mutex<SharedServedAliasIndex>>,
+    /// #19045: `session_id -> shared keys` over `shared_sessions` (non-zero
+    /// ids only). Kept under `shared_sessions` on every publish/remove/clear
+    /// so `replica_fence_marks` (#16223) is O(candidates) instead of O(N).
+    pub(in crate::afxdp) session_id_keys: Arc<Mutex<SharedSessionIdIndex>>,
     /// #18662: exact `entry.key` -> map-slot index for forward-wire aliases
     /// queried by the ct-slice stage/count reader.
     pub(in crate::afxdp) stage_counts_forward_wire_sessions: Arc<Mutex<SharedEntryKeyIndex>>,
@@ -870,6 +938,7 @@ impl Default for SharedSessionOwnerRgIndexes {
             wire_ambiguities: Arc::new(Mutex::new(SharedNatAmbiguityIndex::default())),
             bare_tuple_sessions: Arc::new(Mutex::new(SharedSessionBareTupleIndex::default())),
             served_aliases: Arc::new(Mutex::new(SharedServedAliasIndex::default())),
+            session_id_keys: Arc::new(Mutex::new(SharedSessionIdIndex::default())),
             stage_counts_forward_wire_sessions: Arc::new(Mutex::new(FastMap::default())),
             punt_seeds: Arc::new(crate::session::PuntSeedDirectory::new()),
             coordinator_steering: Arc::new(std::sync::OnceLock::new()),
@@ -901,6 +970,7 @@ impl SharedSessionOwnerRgIndexes {
         drop(bare_tuple_sessions);
         served_aliases.clear();
         drop(served_aliases);
+        crate::afxdp::shared_ops::lock_shared_recover(&self.session_id_keys).clear();
         self.unowned_local_authority.clear_under_shared_lock();
         // #19147: every coordinator claim stood for a shared entry just
         // cleared. Retire them all (no BPF delete; the rows linger unowned, as
