@@ -282,6 +282,16 @@ func (t *helperLivenessTracker) generation() uint64 {
 	return t.gen
 }
 
+// resetWorkerRXPollTracking clears per-worker RX-poll epoch baselines and
+// stall streaks after an in-place worker teardown or rebind (stop_workers /
+// rebind) where the worker count may remain unchanged (#19032).
+func (t *helperLivenessTracker) resetWorkerRXPollTracking() {
+	t.mu.Lock()
+	t.rxPollWorkers = nil
+	t.rxStallOldest, t.rxStallIdx, t.rxStallEpoch, t.rxStallStreak = 0, -1, 0, 0
+	t.mu.Unlock()
+}
+
 // noteRGActivate records an update_ha_state; kills wait out helperWedgeRGGrace
 // after it, so a failover's own control-socket load is never a restart.
 func (t *helperLivenessTracker) noteRGActivate(now time.Time) {
@@ -300,10 +310,15 @@ func (t *helperLivenessTracker) noteAnswered(gen uint64, end time.Time) {
 	t.lastAnswer = end
 	t.silentSince = time.Time{}
 	t.silentTrips = 0
-	if t.healthySince.IsZero() {
-		t.healthySince = end
+	// #19032: non-status RPC answers must not pre-arm clear hysteresis while a
+	// worker is still frozen or RX-stalled; hysteresis begins only once status
+	// confirms the worker recovered.
+	if t.frozenWorkerLocked() < 0 && t.rxStalledWorkerLocked() < 0 {
+		if t.healthySince.IsZero() {
+			t.healthySince = end
+		}
+		t.healthyTrips++
 	}
-	t.healthyTrips++
 	t.evaluateLocked(end)
 }
 
@@ -570,11 +585,20 @@ func (t *helperLivenessTracker) killReason(now time.Time) string {
 	if span := t.silenceSpanLocked(now); span >= helperWedgeMinSpan {
 		return fmt.Sprintf("no control request answered for %s over %d round trips", span.Round(time.Second), t.silentTrips)
 	}
-	if i := t.frozenWorkerLocked(); i >= 0 {
-		return fmt.Sprintf("worker %d heartbeat %s old", i, t.hbOldest.Round(time.Second))
-	}
-	if i := t.rxStalledWorkerLocked(); i >= 0 {
-		return fmt.Sprintf("worker %d rx poll epoch stalled at %d for %s (heartbeat fresh)", i, t.rxStallEpoch, t.rxStallOldest.Round(time.Second))
+	hbIdx := t.frozenWorkerLocked()
+	hbDue := hbIdx >= 0 && t.hbOldest >= helperWorkerFrozenKillAfter
+	rxIdx := t.rxStalledWorkerLocked()
+	rxDue := rxIdx >= 0 && t.rxStallOldest >= helperWorkerFrozenKillAfter
+	switch {
+	case hbDue && rxDue:
+		if t.rxStallOldest > t.hbOldest {
+			return fmt.Sprintf("worker %d rx poll epoch stalled at %d for %s (heartbeat fresh)", rxIdx, t.rxStallEpoch, t.rxStallOldest.Round(time.Second))
+		}
+		return fmt.Sprintf("worker %d heartbeat %s old", hbIdx, t.hbOldest.Round(time.Second))
+	case hbDue:
+		return fmt.Sprintf("worker %d heartbeat %s old", hbIdx, t.hbOldest.Round(time.Second))
+	case rxDue:
+		return fmt.Sprintf("worker %d rx poll epoch stalled at %d for %s (heartbeat fresh)", rxIdx, t.rxStallEpoch, t.rxStallOldest.Round(time.Second))
 	}
 	return "unknown"
 }
