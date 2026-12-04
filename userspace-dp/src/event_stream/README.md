@@ -583,21 +583,22 @@ cluster-scoped.
       - *Stream-scoped probe-first (no per-retry bulk budget).* Probe-first is
         tracked separately from the episode-scoped resume slot via
         `loss_resync_probe_until_ns` (`LOSS_RESYNC_PROBE_HORIZON_NS` =
-        `HEARTBEAT_STALE_AFTER` = 5 s, #19048). Whenever a connected stream
-        refused an export within the horizon — whether resuming an owed episode
-        or restarting from slot 0 after a fresh loss or RG flip — the export's
-        first push is a ZERO-wait probe (`arm_loss_resync_probe`); against a
-        still-full channel it times out at once, the resync stays owed, the
-        probe is neither mirrored into the fallback nor counted as a drop, the
-        probe horizon is refreshed, and the next retry waits
+        `HEARTBEAT_STALE_AFTER` = 5 s, #19048). Any owed continuation
+        (`resume.is_some()`, even if delayed past the horizon by
+        `CommandExport` or a held close-permit barrier), as well as any fresh
+        or post-RG-flip export starting within the horizon of a prior connected
+        refusal, probes first with a ZERO-wait push (`arm_loss_resync_probe`);
+        against a still-full channel it times out at once, the resync stays
+        owed, the probe is neither mirrored into the fallback nor counted as a
+        drop, the probe horizon is refreshed, and the next retry waits
         `LOSS_RESYNC_RETRY_INTERVAL_NS` (10 ms). Clean export completion
-        (or expiry past `LOSS_RESYNC_PROBE_HORIZON_NS`) clears probe-first so
-        normal recovery never probes forever. Only an export with no recent
-        refusal, or one whose probe got through, waits a full bulk budget.
-        Before #18780 cycle 3, a quiet worker blocked one full budget every
-        iteration for the whole stall (R8 H1, R7 R1); before #19048, a
-        churning worker with a fresh loss per iteration still paid one bulk
-        budget per retry.
+        (or expiry past `LOSS_RESYNC_PROBE_HORIZON_NS` for fresh episodes)
+        clears probe-first so normal recovery never probes forever. Only a
+        fresh export with no recent refusal, or one whose probe got through,
+        waits a full bulk budget. Before #18780 cycle 3, a quiet worker blocked
+        one full budget every iteration for the whole stall (R8 H1, R7 R1);
+        before #19048, a churning worker with a fresh loss per iteration still
+        paid one bulk budget per retry.
       - The failure kind is now typed (`LosslessSendError`), so "a connected
         stream stayed full" is `TimedOut` for both a full-budget wait and a
         zero-wait probe, and a not-connected stream or dead producer is never

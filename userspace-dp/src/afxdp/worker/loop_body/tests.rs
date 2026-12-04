@@ -4632,4 +4632,97 @@ mod expiry_resync_lossless_wait_18780_tests {
              after demote_owner_rg"
         );
     }
+
+    /// #19048 (Round-1 F1): an owed continuation (`resume = Some(S)`) that is
+    /// delayed past `LOSS_RESYNC_PROBE_HORIZON_NS` (e.g. by a long
+    /// `CommandExport` window or a held close-permit barrier, #19063) must
+    /// STILL probe at zero wait first (`(0 bulk waits, 1 refused probe)`),
+    /// preserving #18780 cycle 3 while fresh episodes (`resume == None`) still
+    /// expire past the horizon.
+    #[test]
+    fn owed_continuation_delayed_past_probe_horizon_still_probes_first_19048() {
+        let sleeps = || crate::event_stream::LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.get());
+        let t0 = 1_000 * SEC;
+        let owned = 300u32;
+        let capacity = 64usize;
+        let mut sessions = SessionTable::new();
+        for i in 0..owned {
+            install_pair(&mut sessions, i, t0);
+        }
+        let _ = sessions.drain_deltas(usize::MAX);
+        let (event_stream, _unread) = unread_full_stream_with(capacity);
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        let now = t0 + 10 * SEC;
+
+        sessions.set_delta_loss();
+        let first = run_resync(&mut sessions, &mut bindings, now, &event_stream);
+        assert_eq!(
+            (first.bulk_waits, first.probe_attempts),
+            (1, 0),
+            "premise: first export against an unrefused stream waits one bulk budget"
+        );
+        assert!(
+            sessions.delta_loss_pending(),
+            "premise: refused export stays owed"
+        );
+        let resume = sessions
+            .loss_resync_resume_slot_for_test()
+            .expect("premise: refused export recorded resume slot S");
+
+        // Delay past LOSS_RESYNC_PROBE_HORIZON_NS WITHOUT a fresh loss:
+        // owed continuation still probes at zero wait and keeps its slot.
+        let delayed = now + super::delta_recovery::LOSS_RESYNC_PROBE_HORIZON_NS + 1_000_000;
+        let sleeps_before = sleeps();
+        let retry = run_resync(&mut sessions, &mut bindings, delayed, &event_stream);
+        let retry_sleeps = sleeps() - sleeps_before;
+        assert_eq!(
+            retry_sleeps, 0,
+            "#19048 (R1 F1): owed continuation delayed past probe horizon waited at send boundary \
+             ({retry_sleeps} sleeps)"
+        );
+        assert_eq!(
+            (retry.bulk_waits, retry.probe_attempts, retry.probe_refused),
+            (0, 1, 1),
+            "#19048 (R1 F1): owed continuation delayed past probe horizon must still probe first \
+             at zero wait"
+        );
+        assert!(
+            sessions.delta_loss_pending(),
+            "owed continuation stays owed after refused probe"
+        );
+        assert_eq!(
+            sessions.loss_resync_resume_slot_for_test(),
+            Some(resume),
+            "#19048 (R1 F1): owed continuation keeps its resume slot across the delayed probe"
+        );
+
+        // #19048 (R1 F2): if all owned rows disappear before the next retry,
+        // the empty-owner-RGs resync still consumes the stale resume slot.
+        for i in 0..owned {
+            let fwd = key(i);
+            let rev = crate::session::reverse_session_key(&fwd, NatDecision::default());
+            sessions.delete(&fwd);
+            sessions.delete(&rev);
+        }
+        let _ = sessions.drain_deltas(usize::MAX);
+        assert!(
+            sessions.all_owner_rg_ids().is_empty(),
+            "premise: no owner RGs remain after deleting all rows"
+        );
+        let empty = run_resync(
+            &mut sessions,
+            &mut bindings,
+            delayed + 20 * 1_000_000,
+            &event_stream,
+        );
+        assert_eq!(
+            (empty.bulk_waits, empty.probe_attempts),
+            (0, 0),
+            "premise: empty export sends nothing"
+        );
+        assert!(
+            sessions.loss_resync_resume_slot_for_test().is_none(),
+            "#19048 (R1 F2): empty-owner-RGs resync must consume stale loss_resync_resume_slot"
+        );
+    }
 }

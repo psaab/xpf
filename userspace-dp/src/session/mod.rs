@@ -8322,16 +8322,18 @@ impl SessionTable {
     /// - `resume_slot` is episode-scoped: the slot recorded by an earlier
     ///   refused export of this episode, or `None` for a full export from
     ///   slot 0 (fresh loss episode or RG activate/demote).
-    /// - `probe_first` is stream-scoped within the retry horizon: `true`
-    ///   whenever a connected stream refused an export within
-    ///   `loss_resync_probe_until_ns`, regardless of episode. Once `now_ns`
-    ///   passes the horizon, the expired deadline is cleared and `probe_first`
-    ///   returns `false`.
+    /// - `probe_first` is `true` for any owed continuation
+    ///   (`resume_slot.is_some()`, preserving #18780 cycle 3 / #19063 even if
+    ///   delayed past `loss_resync_probe_until_ns` by `CommandExport`, a held
+    ///   close-permit barrier, or a slow multi-chunk walk) OR for any export
+    ///   starting within `loss_resync_probe_until_ns` of a prior connected
+    ///   refusal. Once `now_ns` passes the horizon, the expired deadline is
+    ///   cleared so fresh episodes (`resume_slot == None`) return `false`.
     pub fn begin_loss_resync_export(&mut self, now_ns: u64) -> (Option<usize>, bool) {
         self.loss_resync_exporting = true;
         self.resync_export_refused = false;
         self.loss_resync_probe = false;
-        let probe_first = match self.loss_resync_probe_until_ns {
+        let within_horizon = match self.loss_resync_probe_until_ns {
             Some(until_ns) if now_ns <= until_ns => true,
             Some(_) => {
                 self.loss_resync_probe_until_ns = None;
@@ -8339,7 +8341,9 @@ impl SessionTable {
             }
             None => false,
         };
-        (self.loss_resync_resume_slot.take(), probe_first)
+        let resume = self.loss_resync_resume_slot.take();
+        let probe_first = resume.is_some() || within_horizon;
+        (resume, probe_first)
     }
 
     /// #18780: the LossResync export ended (completed, refused or interrupted).

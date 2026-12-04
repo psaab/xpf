@@ -113,6 +113,11 @@ pub(super) fn run_delta_recovery(
             let owner_rgs = $owner_rgs;
             let mut refused = false;
             let mut pushed_any = false;
+            // #18780 (review cycle 3) / #19048: DURABLE progress with
+            // stream-scoped probe-first. Begin/end unconditionally so an empty
+            // `all_owner_rg_ids()` still consumes any stale resume slot and
+            // sweeps any expired probe horizon without allocating a chunk Vec.
+            let (resume, mut probing) = sessions.begin_loss_resync_export(loop_now_ns);
             if !owner_rgs.is_empty() {
                 // #9856 M2c: LossResync keeps this unfiltered full-rescan
                 // (`u64::MAX` preserves today's re-announce-everything
@@ -120,21 +125,18 @@ pub(super) fn run_delta_recovery(
                 // kick_epoch + multi-pass cursor in the branch below. M4
                 // forks the two legs (provenance) properly.
                 //
-                // #18780 (review cycle 3) / #19048: DURABLE progress with
-                // stream-scoped probe-first. The walk is paged
-                // (`forward_export_candidates_page`) and starts where a
-                // refused export of this episode stopped
+                // The walk is paged (`forward_export_candidates_page`) and
+                // starts where a refused export of this episode stopped
                 // (`begin_loss_resync_export`), at the refused row's own slab
                 // slot; a fresh loss episode or RG activate/demote restarts it
                 // at slot 0. Rows are read live per page, so a removed or
                 // replaced row is never re-exported from a stale copy.
-                // Whenever a connected stream refused an export within
-                // `LOSS_RESYNC_PROBE_HORIZON_NS` — regardless of episode — the
-                // export first PROBES the stream with a single zero-wait push
-                // (`arm_loss_resync_probe`); a still-stalled consumer then
-                // costs no bulk budget, and full-chunk export only proceeds
-                // once the probe gets through.
-                let (resume, mut probing) = sessions.begin_loss_resync_export(loop_now_ns);
+                // Owed continuations (`resume.is_some()`), as well as any
+                // export within `LOSS_RESYNC_PROBE_HORIZON_NS` of a prior
+                // connected refusal, first PROBE the stream with a single
+                // zero-wait push (`arm_loss_resync_probe`); a still-stalled
+                // consumer then costs no bulk budget, and full-chunk export
+                // only proceeds once the probe gets through.
                 let mut cursor = resume.unwrap_or(0);
                 let mut chunk = Vec::with_capacity(RESYNC_EXPORT_CHUNK);
                 loop {
@@ -188,8 +190,8 @@ pub(super) fn run_delta_recovery(
                         crate::session::ExportWalkOutcome::Complete => break,
                     }
                 }
-                sessions.end_loss_resync_export();
             }
+            sessions.end_loss_resync_export();
             (refused, pushed_any)
         }};
     }
