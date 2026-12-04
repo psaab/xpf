@@ -2202,12 +2202,15 @@ for each idle-crossed entry before removing it (the plain
 `expire_stale_entries(now_ns)` / `ha = None` path is standalone behavior —
 every idle entry ages, exactly as before):
 
-- **SELF-HEAL** (edge) — peer-synced, this node now FORWARDS the entry's
-  RG, but `seen_rg_epoch` predates the activation (`RefreshOwnerRGS` may
-  not have landed). Re-stamp `last_seen_ns`, record the new epoch,
-  re-bucket; fires once per activation, then the entry ages normally.
+- **SELF-HEAL** (edge) — peer-synced (or a `SharedPromote` copy that was
+  actually held while off-RG, `first_held_ns != 0`, #19065), this node now
+  FORWARDS the entry's RG, but `seen_rg_epoch` predates the activation
+  (`RefreshOwnerRGS` may not have landed). Re-stamp `last_seen_ns`, record the
+  new epoch, re-bucket; fires once per activation, then the entry ages normally.
   `first_held_ns` is left UNTOUCHED so a flapping RG cannot reset the leak
-  ceiling.
+  ceiling. An unheld `SharedPromote` copy (`first_held_ns == 0`) never
+  self-heals on initial activation so idle restored copies still age after one
+  window (+ `#19063` restore fence).
   The same edit, including recording the current epoch, is also applied
   outside the wheel by `restamp_lapsed_peer_synced` (#18550). It runs when a
   synced import lands on a peer-synced row that is ALREADY idle-crossed on the
@@ -2225,14 +2228,13 @@ every idle entry ages, exactly as before):
   cluster-only, including fabric-promoted `fabric_ingress = true` copies so
   off-RG restored copies never bypass HOLD on split-RG or whole-node standby),
   or this node forwards something (`peer_synced || is_shared_promote || node_active`,
-  the "in a cluster" guard that excludes a standalone node). Held unless held
-  past the stale-synced ceiling. `ReapStaleSynced` reaps locally without
-  emitting HA or RT_FLOW Close deltas (#19065). A held `SharedPromote` copy
-  (`first_held_ns != 0`) self-heals once if its RG fails back before
-  `RefreshOwnerRGS` lands; an unheld `SharedPromote` copy (`first_held_ns == 0`)
-  never self-heals on initial activation.
-- **AGE** — normal removal: active-node-owned, standalone, non-`SharedPromote`
-  fabric-ingress, or a held entry past the ceiling (`ReapStaleSynced`, silent).
+  the "in a cluster" guard that excludes a standalone node). Only peer-synced
+  `fabric_ingress` rows bypass HOLD (`fabric_ingress && peer_synced`, #19065),
+  so pre-demote `ForwardFlow` / local `fabric_ingress` rows are held too. Held
+  unless held past the stale-synced ceiling. `ReapStaleSynced` reaps locally
+  without emitting HA or RT_FLOW Close deltas (#19065).
+- **AGE** — normal removal: active-node-owned, standalone, peer-synced
+  `fabric_ingress`, or a held entry past the ceiling (`ReapStaleSynced`, silent).
 
 Held entries are rechecked on the far edge of the timer-wheel window
 (255 seconds), not on each worker tick. Each next recheck is aligned to
@@ -2449,10 +2451,11 @@ other copies AGE one window after the activation re-stamp.
     another worker serves A. Timely publication does not prevent it.
   - **#19047** (a parked Close's tuple re-materializes).
   - The same-key/same-id restart collision (above).
-  - Off-RG copies are held by the #2120/#19065 standby gate (including
-    fabric-promoted copies and whole-node standby) and emit zero HA or
-    RT_FLOW Closes while this node does not forward the RG (including at the
-    `ReapStaleSynced` ceiling).
+- **Off-RG copies (#19065).** Off-RG copies are held by the `#2120`/`#19065`
+  standby gate (including fabric-promoted copies, pre-demote `fabric_ingress`
+  local rows, and whole-node standby) and emit zero HA or RT_FLOW Closes while
+  this node does not forward the RG (including at the `ReapStaleSynced`
+  ceiling).
 - **RT_FLOW close of an idle restored session.**
   - For a fixed cohort of N restored copies, at most N emit attempts:
     typically 1, because the first non-stale flush fans `DeleteSynced` out

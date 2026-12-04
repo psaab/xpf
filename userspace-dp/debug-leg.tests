@@ -4259,6 +4259,7 @@ xpf-userspace-dp	session::tests::expire_fabric_ingress_ages_normally
 xpf-userspace-dp	session::tests::expire_flapping_rg_still_reaps
 xpf-userspace-dp	session::tests::expire_hold_does_not_poison_selfheal_under_epoch_skew
 xpf-userspace-dp	session::tests::expire_holds_all_peer_synced_origins
+xpf-userspace-dp	session::tests::expire_holds_fabric_ingress_forward_flow_in_demotion_window_19065
 xpf-userspace-dp	session::tests::expire_holds_fabric_promoted_shared_promote_on_non_forwarding_node_19065
 xpf-userspace-dp	session::tests::expire_holds_peer_synced_owner_rg_zero_whole_node_standby
 xpf-userspace-dp	session::tests::expire_holds_peer_synced_when_rg_inactive

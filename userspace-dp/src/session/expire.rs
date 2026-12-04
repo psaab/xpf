@@ -169,20 +169,25 @@ impl SessionTable {
     /// When `ha` is `Some`, the Case-3 (idle-crossed) arm makes a
     /// three-way SELF-HEAL / HOLD / AGE decision before `remove_entry`:
     ///
-    /// 1. **SELF-HEAL** (edge): the entry is peer-synced, this node now
-    ///    FORWARDS its RG, but the entry's recorded epoch predates the
-    ///    activation (`RefreshOwnerRGS` may not have landed yet) — fires
-    ///    once, re-stamps `last_seen_ns`, re-buckets, records the new
-    ///    epoch. `first_held_ns` is left UNTOUCHED so a flapping RG
-    ///    cannot reset the leak ceiling.
+    /// 1. **SELF-HEAL** (edge): the entry is peer-synced (or a `SharedPromote`
+    ///    copy that was actually held while off-RG, `first_held_ns != 0`,
+    ///    #19065), this node now FORWARDS its RG, but the entry's recorded
+    ///    epoch predates the activation (`RefreshOwnerRGS` may not have landed
+    ///    yet) — fires once, re-stamps `last_seen_ns`, re-buckets, records the
+    ///    new epoch. `first_held_ns` is left UNTOUCHED so a flapping RG cannot
+    ///    reset the leak ceiling. Unheld `SharedPromote` copies
+    ///    (`first_held_ns == 0`) never self-heal on initial activation.
     /// 2. **HOLD**: this node does NOT forward the session (standby /
-    ///    demotion window) and it is peer-synced or this node forwards
-    ///    something (`peer_synced || node_active`, the "in a cluster"
-    ///    guard that excludes standalone). Held unless it has been held
-    ///    past the stale-synced ceiling, in which case it is reaped
-    ///    (bounded lost-delete leak).
-    /// 3. **AGE**: normal `remove_entry` (active-node-owned, or
-    ///    standalone, or ceiling-exceeded held entry).
+    ///    demotion window) and it is peer-synced, `SharedPromote` (#19065:
+    ///    cluster-only, synced-derived), or this node forwards something
+    ///    (`peer_synced || is_shared_promote || node_active`, the "in a
+    ///    cluster" guard that excludes standalone). Only peer-synced
+    ///    `fabric_ingress` entries skip HOLD (`fabric_ingress && peer_synced`,
+    ///    #19065). Held unless it has been held past the stale-synced ceiling,
+    ///    in which case `ReapStaleSynced` reaps it locally without emitting
+    ///    HA or RT_FLOW Close deltas (bounded lost-delete leak).
+    /// 3. **AGE**: normal `remove_entry` (active-node-owned, standalone,
+    ///    peer-synced `fabric_ingress`, or ceiling-exceeded held entry).
     ///
     /// When `ha` is `None` (standalone / tests), behavior is identical to
     /// the pre-#2120 unconditional wheel: every idle-crossed entry ages.
@@ -1446,16 +1451,15 @@ impl SessionTable {
         first_held_ns: u64,
         seen_rg_epoch: u32,
     ) -> StandbyGateDecision {
+        let peer_synced = origin.is_peer_synced();
         let is_shared_promote = origin == SessionOrigin::SharedPromote;
-        // Fabric-ingress sessions age normally — they are not held
-        // standby state (matches the existing fabric-skip convention),
-        // EXCEPT `SharedPromote` copies (#19065): a fabric hit on a
-        // peer-synced session stamps `fabric_ingress = true` alongside
-        // `SharedPromote` (`promote.rs`), and an expiring `SharedPromote`
-        // row emits HA and RT_FLOW Close deltas. Bypassing the standby
-        // hold for it on a non-forwarding node lets the old owner Close
-        // a session the new owner still serves.
-        if fabric_ingress && !is_shared_promote {
+        // Peer-synced fabric-ingress sessions age normally — they are not held
+        // standby state (matches the existing fabric-skip convention) and emit
+        // no Close deltas. Non-peer-synced rows (`SharedPromote` promoted by a
+        // fabric hit, or pre-demote `ForwardFlow` / local rows with
+        // `fabric_ingress = true`, #19065) DO emit Close deltas on expiry, so
+        // they must NOT skip the standby hold on a non-forwarding node.
+        if fabric_ingress && peer_synced {
             return StandbyGateDecision::Age;
         }
         // #10888/#16218: an opening import has only its original opening
@@ -1478,7 +1482,6 @@ impl SessionTable {
         // Opening rows take the same SelfHeal/Hold path as established
         // rows (#16218); `is_opening` no longer selects a separate arm.
         let _ = is_opening;
-        let peer_synced = origin.is_peer_synced();
         // forwards_here: does THIS node forward this session right now?
         // (rg > 0 → per-RG predicate; rg <= 0 → node-level.)
         let forwards_here = (ha.forwards_rg)(owner_rg_id);

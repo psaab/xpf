@@ -8515,7 +8515,9 @@ fn expire_holds_fabric_promoted_shared_promote_on_non_forwarding_node_19065() {
     }
 
     // Positive twin: when THIS node actively owns RG 1 (`&[1]`), an idle
-    // fabric-promoted SharedPromote copy ages cleanly and emits its Close.
+    // fabric-promoted SharedPromote copy ages cleanly and emits its Close
+    // even with a non-zero RG epoch (`&|_| 1` — unheld `first_held_ns == 0`
+    // must NOT self-heal on initial activation).
     let mut table = SessionTable::new();
     table.set_timeouts(SessionTimeouts::from_seconds(300, 0, 0));
     let key = key_v4();
@@ -8534,8 +8536,13 @@ fn expire_holds_fabric_promoted_shared_promote_on_non_forwarding_node_19065() {
     ));
     let _ = table.drain_deltas(8);
     table.last_gc_ns = then + 301_000_000_000;
-    let expired = run_expire_ha(&mut table, past_tcp_timeout(then), &[1], &|_| 0);
+    let expired = run_expire_ha(&mut table, past_tcp_timeout(then), &[1], &|_| 1);
     assert_eq!(expired.len(), 1, "active owner must age fabric-promoted SharedPromote");
+    assert_eq!(
+        table.last_pop_stats().healed_on_promote,
+        0,
+        "#19065: unheld SharedPromote must not self-heal on non-zero epoch"
+    );
     assert_eq!(table.last_pop_stats().held_standby, 0);
     assert!(
         table
@@ -8543,6 +8550,62 @@ fn expire_holds_fabric_promoted_shared_promote_on_non_forwarding_node_19065() {
             .iter()
             .any(|d| d.kind == SessionDeltaKind::Close && d.key == key),
         "active owner must emit Close delta for idle fabric-promoted SharedPromote"
+    );
+}
+
+#[test]
+fn expire_holds_fabric_ingress_forward_flow_in_demotion_window_19065() {
+    // #19065 (Seat 1 fold): a pre-demote `ForwardFlow` row with
+    // `fabric_ingress = true` (RG 1 moved away while RG 2 stays active here,
+    // `DemoteOwnerRGS` not yet applied) must NOT skip HOLD via `fabric_ingress`
+    // and emit a live Close — only peer-synced `fabric_ingress` rows bypass
+    // HOLD. Past the stale ceiling it reaps silently via `ReapStaleSynced`.
+    let mut table = SessionTable::new();
+    table.set_timeouts(SessionTimeouts::from_seconds(300, 0, 0));
+    let key = key_v4();
+    let then = 1_000_000_000u64;
+    let mut md = metadata();
+    md.owner_rg_id = 1;
+    md.fabric_ingress = true;
+    assert!(table.install_with_protocol_with_origin(
+        key.clone(),
+        decision(),
+        md,
+        SessionOrigin::ForwardFlow,
+        then,
+        PROTO_TCP,
+        0x10,
+    ));
+    let _ = table.drain_deltas(8);
+
+    let hold_at = past_tcp_timeout(then);
+    table.last_gc_ns = hold_at - 1_000_000_000;
+    let expired = run_expire_ha(&mut table, hold_at, &[2], &|_| 0);
+    assert!(
+        expired.is_empty(),
+        "#19065: pre-demote ForwardFlow with fabric_ingress must HOLD on split-RG non-owner"
+    );
+    assert_eq!(table.last_pop_stats().held_standby, 1);
+    assert!(
+        table
+            .drain_deltas(16)
+            .iter()
+            .all(|d| d.kind != SessionDeltaKind::Close),
+        "#19065: held fabric_ingress ForwardFlow must emit zero Close deltas"
+    );
+
+    let ceiling_at = hold_at + 3 * 300_000_000_000 + 2_000_000_000;
+    table.last_gc_ns = ceiling_at - 1_000_000_000;
+    let expired = run_expire_ha(&mut table, ceiling_at, &[2], &|_| 0);
+    assert_eq!(expired.len(), 1, "stale ceiling reaps locally");
+    assert_eq!(table.last_pop_stats().reaped_stale_synced, 1);
+    assert!(expired[0].overflow_close.is_none());
+    assert!(
+        table
+            .drain_deltas(16)
+            .iter()
+            .all(|d| d.kind != SessionDeltaKind::Close),
+        "#19065: ReapStaleSynced for pre-demote fabric_ingress ForwardFlow must emit zero Close deltas"
     );
 }
 
