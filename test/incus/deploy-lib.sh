@@ -1986,7 +1986,8 @@ deploy_allow_downgrade() {
 }
 
 # DEPLOY_DEB_MANAGED_BINARIES are the binaries a deb stages and a cut copies
-# into the live version dir (the four the postinst publishes).
+# into the live version dir (the four the postinst publishes), pinned against
+# manifest.Names() by TestManagedBinaryDriftCanary (#17101, #18845).
 DEPLOY_DEB_MANAGED_BINARIES=(xpfd cli xpf-userspace-dp xpf-day0-config)
 
 # deploy_live_version_bin_sha256 <rinst> <name>: sha256 of <name> in the node's

@@ -162,6 +162,70 @@ func stagedSrcMismatches(pairs map[string]string) []string {
 	return msgs
 }
 
+// topLevelBuiltNames returns the managed binaries whose StagedSrc equals Name
+// (compiled top-level build outputs that override_dh_auto_clean removes so a
+// skipped build step can never stage a stale binary; checked-in scripts under
+// scripts/image/ are not build outputs).
+func topLevelBuiltNames() []string {
+	var out []string
+	for _, b := range All() {
+		if b.StagedSrc == b.Name {
+			out = append(out, b.Name)
+		}
+	}
+	return out
+}
+
+var (
+	rulesCleanLine       = regexp.MustCompile(`(?m)^\trm -f[[:space:]]+([^\n]+)`)
+	cleanSelftestGrep    = regexp.MustCompile(`grep -qx 'rm -f ([^']+)'`)
+	deployDebManagedLine = regexp.MustCompile(`(?m)^DEPLOY_DEB_MANAGED_BINARIES=\(([^)]*)\)`)
+)
+
+// parseRulesClean parses the single `rm -f ...` line inside
+// override_dh_auto_clean, returning the binary names, its byte offset in src,
+// and true iff exactly one line matched.
+func parseRulesClean(src string) ([]string, int, bool) {
+	const startMarker = "override_dh_auto_clean:"
+	start := strings.Index(src, startMarker)
+	if start < 0 {
+		return nil, -1, false
+	}
+	bodyStart := start + len(startMarker)
+	body := src[bodyStart:]
+	if end := nextTopLevel(body); end >= 0 {
+		body = body[:end]
+	}
+	ms := rulesCleanLine.FindAllStringSubmatchIndex(body, -1)
+	if len(ms) != 1 {
+		return nil, -1, false
+	}
+	names := strings.Fields(body[ms[0][2]:ms[0][3]])
+	return names, bodyStart + ms[0][0], len(names) > 0
+}
+
+// parseCleanSelftestRule parses the single `grep -qx 'rm -f ...'` assertion in
+// scripts/clean-shared-cargo-selftest.sh pinning override_dh_auto_clean.
+func parseCleanSelftestRule(src string) ([]string, int, bool) {
+	ms := cleanSelftestGrep.FindAllStringSubmatchIndex(src, -1)
+	if len(ms) != 1 {
+		return nil, -1, false
+	}
+	names := strings.Fields(src[ms[0][2]:ms[0][3]])
+	return names, ms[0][0], len(names) > 0
+}
+
+// parseDeployDebManagedBinaries parses the single
+// `DEPLOY_DEB_MANAGED_BINARIES=(...)` array literal in test/incus/deploy-lib.sh.
+func parseDeployDebManagedBinaries(src string) ([]string, int, bool) {
+	ms := deployDebManagedLine.FindAllStringSubmatchIndex(src, -1)
+	if len(ms) != 1 {
+		return nil, -1, false
+	}
+	names := strings.Fields(src[ms[0][2]:ms[0][3]])
+	return names, ms[0][0], len(names) > 0
+}
+
 // nextTopLevel returns the offset of the first line in body that begins a new
 // top-level make construct (column-0, non-blank, non-comment, non-recipe), or
 // -1 if none. Recipe lines are TAB-indented; a directory `install -d` that is
@@ -405,9 +469,9 @@ var censusAllowlist = map[string][]string{
 func censusVerifiedSpans(t *testing.T, root string, want []string) map[string][]span {
 	t.Helper()
 	out := map[string][]span{}
-	add := func(rel string, names []string) {
+	addAt := func(rel string, names []string, from int) {
 		src := readFile(t, root, rel)
-		start := indexSpan(src, names, 0)
+		start := indexSpan(src, names, from)
 		if start < 0 {
 			t.Errorf("census: %s: verified occurrence %q not found as a "+
 				"contiguous token run — extractor/census tokenisation diverged (#17101)", rel, names)
@@ -415,6 +479,7 @@ func censusVerifiedSpans(t *testing.T, root string, want []string) map[string][]
 		}
 		out[rel] = append(out[rel], span{start: start, names: append([]string(nil), names...)})
 	}
+	add := func(rel string, names []string) { addAt(rel, names, 0) }
 	// Shell sites carrying a BINS="..." literal (extractBINS).
 	for _, rel := range []string{
 		"debian/xpf.preinst", "debian/xpf.postinst", "debian/xpf.postrm",
@@ -441,6 +506,44 @@ func censusVerifiedSpans(t *testing.T, root string, want []string) map[string][]
 	// the recipe; the staged-path comment run is allowlisted above.
 	for _, name := range gotRules {
 		add("debian/rules", []string{name})
+	}
+	// debian/rules override_dh_auto_clean (#18839): must clean every
+	// top-level compiled managed binary (StagedSrc == Name), and
+	// scripts/clean-shared-cargo-selftest.sh must pin that exact line.
+	builtWant := topLevelBuiltNames()
+	gotClean, cleanOff, okClean := parseRulesClean(rulesSrc)
+	if !okClean {
+		t.Fatal("debian/rules: override_dh_auto_clean must contain a single `rm -f <built binaries>` line")
+	}
+	if !sortedEqual(gotClean, builtWant) {
+		t.Errorf("debian/rules: override_dh_auto_clean rm list %q diverges from top-level built manifest binaries %q", gotClean, builtWant)
+	}
+	addAt("debian/rules", gotClean, cleanOff)
+	{
+		rel := "scripts/clean-shared-cargo-selftest.sh"
+		selftestSrc := readFile(t, root, rel)
+		gotSelftestClean, selftestOff, ok := parseCleanSelftestRule(selftestSrc)
+		if !ok {
+			t.Fatalf("%s: expected a single `grep -qx 'rm -f ...'` pin matching debian/rules override_dh_auto_clean", rel)
+		}
+		if strings.Join(gotSelftestClean, " ") != strings.Join(gotClean, " ") {
+			t.Errorf("%s: pinned clean list %q diverges from debian/rules override_dh_auto_clean %q", rel, gotSelftestClean, gotClean)
+		}
+		addAt(rel, gotSelftestClean, selftestOff)
+	}
+	// test/incus/deploy-lib.sh DEPLOY_DEB_MANAGED_BINARIES: full deb payload
+	// set verified against manifest.Names().
+	{
+		rel := "test/incus/deploy-lib.sh"
+		deploySrc := readFile(t, root, rel)
+		gotDebBins, debOff, ok := parseDeployDebManagedBinaries(deploySrc)
+		if !ok {
+			t.Fatalf("%s: expected a single `DEPLOY_DEB_MANAGED_BINARIES=(...)` literal", rel)
+		}
+		if !sortedEqual(gotDebBins, want) {
+			t.Errorf("%s: DEPLOY_DEB_MANAGED_BINARIES=%q diverges from manifest.Names()=%q", rel, gotDebBins, want)
+		}
+		addAt(rel, gotDebBins, debOff)
 	}
 	// preinst-besteffort-test.sh literal for-loop (first full loop).
 	{
@@ -855,6 +958,41 @@ case "$1" in`
 		if got := hasShellShebang(shebang); got != wantShell {
 			t.Errorf("hasShellShebang(%q) = %v, want %v", shebang, got, wantShell)
 		}
+	}
+
+	// #18845 extractors (override_dh_auto_clean, clean-shared-cargo-selftest,
+	// DEPLOY_DEB_MANAGED_BINARIES): fail closed when absent and catch drift.
+	builtWant := topLevelBuiltNames()
+	cleanOK := "override_dh_auto_clean:\n\trm -f " + strings.Join(builtWant, " ") + "\n"
+	if got, off, ok := parseRulesClean(cleanOK); !ok || off < 0 || !sortedEqual(got, builtWant) {
+		t.Fatalf("parseRulesClean rejected valid snippet: got=%q off=%d ok=%v", got, off, ok)
+	}
+	cleanDrifted := "override_dh_auto_clean:\n\trm -f " + strings.Join(builtWant[:len(builtWant)-1], " ") + "\n"
+	if got, _, ok := parseRulesClean(cleanDrifted); !ok || sortedEqual(got, builtWant) {
+		t.Fatalf("parseRulesClean failed to detect drifted clean list: got=%q ok=%v", got, ok)
+	}
+	if _, _, ok := parseRulesClean("override_dh_auto_install:\n\ttrue\n"); ok {
+		t.Fatal("parseRulesClean must fail closed when override_dh_auto_clean is absent")
+	}
+
+	selftestOK := "grep -qx 'rm -f " + strings.Join(builtWant, " ") + "'\n"
+	if got, off, ok := parseCleanSelftestRule(selftestOK); !ok || off < 0 || strings.Join(got, " ") != strings.Join(builtWant, " ") {
+		t.Fatalf("parseCleanSelftestRule rejected valid snippet: got=%q off=%d ok=%v", got, off, ok)
+	}
+	if _, _, ok := parseCleanSelftestRule("no clean pin here\n"); ok {
+		t.Fatal("parseCleanSelftestRule must fail closed when grep pin is absent")
+	}
+
+	debOK := "DEPLOY_DEB_MANAGED_BINARIES=(" + ShellBINS() + ")\n"
+	if got, off, ok := parseDeployDebManagedBinaries(debOK); !ok || off < 0 || !sortedEqual(got, want) {
+		t.Fatalf("parseDeployDebManagedBinaries rejected valid snippet: got=%q off=%d ok=%v", got, off, ok)
+	}
+	debDrifted := "DEPLOY_DEB_MANAGED_BINARIES=(" + strings.Join(want[:len(want)-1], " ") + ")\n"
+	if got, _, ok := parseDeployDebManagedBinaries(debDrifted); !ok || sortedEqual(got, want) {
+		t.Fatalf("parseDeployDebManagedBinaries failed to detect drifted list: got=%q ok=%v", got, ok)
+	}
+	if _, _, ok := parseDeployDebManagedBinaries("# missing literal\n"); ok {
+		t.Fatal("parseDeployDebManagedBinaries must fail closed when literal is absent")
 	}
 }
 
