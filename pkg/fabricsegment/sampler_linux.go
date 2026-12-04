@@ -83,7 +83,7 @@ func readTap(ctx context.Context, rx *linuxsock.PpollRecv, tracker *Tracker) err
 		n, _, err := rx.Recv(buf)
 		now := time.Now()
 		if err != nil {
-			if errors.Is(err, linuxsock.ErrWakeStopped) {
+			if errors.Is(err, linuxsock.ErrWakeStopped) || ctx.Err() != nil {
 				return nil
 			}
 			if errors.Is(err, linuxsock.ErrRecvTimeout) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) || errors.Is(err, unix.ENETDOWN) {
@@ -92,9 +92,6 @@ func readTap(ctx context.Context, rx *linuxsock.PpollRecv, tracker *Tracker) err
 				}
 				tracker.Tick(now)
 				continue
-			}
-			if ctx.Err() != nil {
-				return nil
 			}
 			return err
 		}
@@ -182,6 +179,8 @@ func newFilteredTap(link Link) (int, error) {
 	// This node's own transmissions are not evidence; best-effort on kernels
 	// without the option (the filter drops our source MAC anyway).
 	_ = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1)
+	// Belt-and-suspenders guard in case ppoll reports readiness on a frame the
+	// kernel drops before Recvfrom; normal idle ticks and cancel use PpollRecv.
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 1}); err != nil {
 		return fail(err)
 	}

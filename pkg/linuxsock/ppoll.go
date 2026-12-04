@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -41,6 +42,7 @@ type PpollRecv struct {
 	timeout time.Duration
 	pollFn  func(fds []unix.PollFd, timeout *unix.Timespec, sigmask *unix.Sigset_t) (int, error)
 
+	stopped   atomic.Bool
 	wakeOnce  sync.Once
 	closeOnce sync.Once
 }
@@ -115,6 +117,9 @@ func (p *PpollRecv) Recv(buf []byte) (int, unix.Sockaddr, error) {
 		if p.timeout > 0 {
 			rem := time.Until(deadline)
 			if rem <= 0 {
+				if p.stopped.Load() {
+					return 0, nil, ErrWakeStopped
+				}
 				return 0, nil, ErrRecvTimeout
 			}
 			t := unix.NsecToTimespec(rem.Nanoseconds())
@@ -144,6 +149,9 @@ func (p *PpollRecv) Recv(buf []byte) (int, unix.Sockaddr, error) {
 			return 0, nil, ErrWakeStopped
 		}
 		if n == 0 && p.timeout > 0 {
+			if p.stopped.Load() {
+				return 0, nil, ErrWakeStopped
+			}
 			return 0, nil, ErrRecvTimeout
 		}
 		// Spurious wakeup with neither fd readable: poll again.
@@ -155,6 +163,7 @@ func (p *PpollRecv) Recv(buf []byte) (int, unix.Sockaddr, error) {
 // non-blocking. A receiver built without a wake fd (wakeFD <= 0)
 // skips the write.
 func (p *PpollRecv) SignalStop() {
+	p.stopped.Store(true)
 	if p.wakeFD <= 0 {
 		return
 	}

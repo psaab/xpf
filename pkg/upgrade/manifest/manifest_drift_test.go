@@ -177,21 +177,21 @@ func topLevelBuiltNames() []string {
 }
 
 var (
-	rulesCleanLine       = regexp.MustCompile(`(?m)^\trm -f[[:space:]]+([^\n]+)`)
-	cleanSelftestGrep    = regexp.MustCompile(`grep -qx 'rm -f ([^']+)'`)
-	deployDebManagedLine = regexp.MustCompile(`(?m)^DEPLOY_DEB_MANAGED_BINARIES=\(([^)]*)\)`)
+	rulesCleanTarget     = regexp.MustCompile(`(?m)^override_dh_auto_clean:[ \t]*$`)
+	rulesCleanLine       = regexp.MustCompile(`(?m)^\trm -f[ \t]+([^\n]+)`)
+	cleanSelftestGrep    = regexp.MustCompile(`(?m)^[^#\n]*grep -qx 'rm -f ([^']+)'`)
+	deployDebManagedLine = regexp.MustCompile(`(?m)^[ \t]*DEPLOY_DEB_MANAGED_BINARIES=\(([^)]*)\)`)
 )
 
-// parseRulesClean parses the single `rm -f ...` line inside
-// override_dh_auto_clean, returning the binary names, its byte offset in src,
-// and true iff exactly one line matched.
+// parseRulesClean parses the single `rm -f ...` line inside the single
+// override_dh_auto_clean target, returning the binary names, its byte offset
+// in src, and true iff exactly one target and one `rm -f` line matched.
 func parseRulesClean(src string) ([]string, int, bool) {
-	const startMarker = "override_dh_auto_clean:"
-	start := strings.Index(src, startMarker)
-	if start < 0 {
+	targets := rulesCleanTarget.FindAllStringIndex(src, -1)
+	if len(targets) != 1 {
 		return nil, -1, false
 	}
-	bodyStart := start + len(startMarker)
+	bodyStart := targets[0][1]
 	body := src[bodyStart:]
 	if end := nextTopLevel(body); end >= 0 {
 		body = body[:end]
@@ -961,11 +961,18 @@ case "$1" in`
 	}
 
 	// #18845 extractors (override_dh_auto_clean, clean-shared-cargo-selftest,
-	// DEPLOY_DEB_MANAGED_BINARIES): fail closed when absent and catch drift.
+	// DEPLOY_DEB_MANAGED_BINARIES): fail closed when absent, commented, or
+	// duplicated, catch drift/reordering, and return an offset past preceding
+	// decoy runs.
 	builtWant := topLevelBuiltNames()
-	cleanOK := "override_dh_auto_clean:\n\trm -f " + strings.Join(builtWant, " ") + "\n"
-	if got, off, ok := parseRulesClean(cleanOK); !ok || off < 0 || !sortedEqual(got, builtWant) {
+	builtStr := strings.Join(builtWant, " ")
+	builtDecoy := "# decoy comment naming " + builtStr + "\n"
+
+	cleanOK := builtDecoy + "override_dh_auto_clean:\n\trm -f " + builtStr + "\n"
+	if got, off, ok := parseRulesClean(cleanOK); !ok || off <= 0 || !sortedEqual(got, builtWant) {
 		t.Fatalf("parseRulesClean rejected valid snippet: got=%q off=%d ok=%v", got, off, ok)
+	} else if idx := indexSpan(cleanOK, got, off); idx <= indexSpan(cleanOK, got, 0) {
+		t.Fatalf("parseRulesClean offset %d did not skip preceding decoy run (idx=%d)", off, idx)
 	}
 	cleanDrifted := "override_dh_auto_clean:\n\trm -f " + strings.Join(builtWant[:len(builtWant)-1], " ") + "\n"
 	if got, _, ok := parseRulesClean(cleanDrifted); !ok || sortedEqual(got, builtWant) {
@@ -974,18 +981,44 @@ case "$1" in`
 	if _, _, ok := parseRulesClean("override_dh_auto_install:\n\ttrue\n"); ok {
 		t.Fatal("parseRulesClean must fail closed when override_dh_auto_clean is absent")
 	}
+	if _, _, ok := parseRulesClean(cleanOK + "override_dh_auto_clean:\n\trm -f " + builtStr + "\n"); ok {
+		t.Fatal("parseRulesClean must fail closed on duplicate override_dh_auto_clean targets")
+	}
+	if _, _, ok := parseRulesClean("override_dh_auto_clean:\n\trm -f " + builtStr + "\n\trm -f " + builtStr + "\n"); ok {
+		t.Fatal("parseRulesClean must fail closed on duplicate rm -f lines")
+	}
 
-	selftestOK := "grep -qx 'rm -f " + strings.Join(builtWant, " ") + "'\n"
-	if got, off, ok := parseCleanSelftestRule(selftestOK); !ok || off < 0 || strings.Join(got, " ") != strings.Join(builtWant, " ") {
+	selftestOK := builtDecoy + "if ! printf '%s\\n' \"$out\" | grep -qx 'rm -f " + builtStr + "'; then\n"
+	if got, off, ok := parseCleanSelftestRule(selftestOK); !ok || off <= 0 || strings.Join(got, " ") != builtStr {
 		t.Fatalf("parseCleanSelftestRule rejected valid snippet: got=%q off=%d ok=%v", got, off, ok)
+	} else if idx := indexSpan(selftestOK, got, off); idx <= indexSpan(selftestOK, got, 0) {
+		t.Fatalf("parseCleanSelftestRule offset %d did not skip preceding decoy run (idx=%d)", off, idx)
+	}
+	selftestDrifted := "grep -qx 'rm -f " + strings.Join(builtWant[:len(builtWant)-1], " ") + "'\n"
+	if got, _, ok := parseCleanSelftestRule(selftestDrifted); !ok || strings.Join(got, " ") == builtStr {
+		t.Fatalf("parseCleanSelftestRule failed to detect drifted clean pin: got=%q ok=%v", got, ok)
+	}
+	reorderedBuilt := append([]string{builtWant[len(builtWant)-1]}, builtWant[:len(builtWant)-1]...)
+	selftestReordered := "grep -qx 'rm -f " + strings.Join(reorderedBuilt, " ") + "'\n"
+	if got, _, ok := parseCleanSelftestRule(selftestReordered); !ok || strings.Join(got, " ") == builtStr {
+		t.Fatalf("parseCleanSelftestRule failed to detect reordered clean pin: got=%q ok=%v", got, ok)
 	}
 	if _, _, ok := parseCleanSelftestRule("no clean pin here\n"); ok {
 		t.Fatal("parseCleanSelftestRule must fail closed when grep pin is absent")
 	}
+	if _, _, ok := parseCleanSelftestRule("# grep -qx 'rm -f " + builtStr + "'\n"); ok {
+		t.Fatal("parseCleanSelftestRule must fail closed when grep pin is commented out")
+	}
+	if _, _, ok := parseCleanSelftestRule(selftestOK + selftestOK); ok {
+		t.Fatal("parseCleanSelftestRule must fail closed on duplicate grep pins")
+	}
 
-	debOK := "DEPLOY_DEB_MANAGED_BINARIES=(" + ShellBINS() + ")\n"
-	if got, off, ok := parseDeployDebManagedBinaries(debOK); !ok || off < 0 || !sortedEqual(got, want) {
+	debDecoy := "# decoy comment naming " + ShellBINS() + "\n"
+	debOK := debDecoy + "DEPLOY_DEB_MANAGED_BINARIES=(" + ShellBINS() + ")\n"
+	if got, off, ok := parseDeployDebManagedBinaries(debOK); !ok || off <= 0 || !sortedEqual(got, want) {
 		t.Fatalf("parseDeployDebManagedBinaries rejected valid snippet: got=%q off=%d ok=%v", got, off, ok)
+	} else if idx := indexSpan(debOK, got, off); idx <= indexSpan(debOK, got, 0) {
+		t.Fatalf("parseDeployDebManagedBinaries offset %d did not skip preceding decoy run (idx=%d)", off, idx)
 	}
 	debDrifted := "DEPLOY_DEB_MANAGED_BINARIES=(" + strings.Join(want[:len(want)-1], " ") + ")\n"
 	if got, _, ok := parseDeployDebManagedBinaries(debDrifted); !ok || sortedEqual(got, want) {
@@ -993,6 +1026,9 @@ case "$1" in`
 	}
 	if _, _, ok := parseDeployDebManagedBinaries("# missing literal\n"); ok {
 		t.Fatal("parseDeployDebManagedBinaries must fail closed when literal is absent")
+	}
+	if _, _, ok := parseDeployDebManagedBinaries(debOK + "DEPLOY_DEB_MANAGED_BINARIES=(" + ShellBINS() + ")\n"); ok {
+		t.Fatal("parseDeployDebManagedBinaries must fail closed on duplicate literals")
 	}
 }
 
