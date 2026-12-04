@@ -34,6 +34,10 @@ func dbDirFor(configFile string) string {
 //     active write, so a failed first write must not brick genuine bootstrap.
 //   - rollback.*.json: dead DB rollback slot names removed in #13469 (no build
 //     ever wrote them in production).
+//   - rollback-meta.json, unshared.json, first-commit-hostauth-closeout.json:
+//     auxiliary sidecars (metadata paired with numbered text slots, HA unshared
+//     alarm mark, and uncommitted first-commit host-auth cleanup record) that
+//     do not independently stand in for committed config history.
 var historyArtifactNames = []string{
 	"confirm.json",
 	firstCommitTeardownMarkerBase,

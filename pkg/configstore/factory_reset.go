@@ -802,7 +802,7 @@ func canonicalForbiddenAlias(resolved string) string {
 //     the page cache and the filesystem is free to persist the ciphertext
 //     removal while losing the key removal, breaking the guarantee.
 //   - .configdb/            — the SSOT: active.json, confirm.json,
-//     rollback-metadata.json, and durable recovery/state markers. Store.Load
+//     rollback-meta.json, and durable recovery/state markers. Store.Load
 //     reloads active.json on the next boot, so the whole tree must go or the
 //     "erased" config is restored.
 //   - .configdb.restore.partial / .configdb.old — key-bearing DB recovery copies
@@ -1130,7 +1130,7 @@ func eraseConfigDB(dbDir string, fail func(error), syncDir func(string) error) [
 		// fail() excludes (nothing was removed, so nothing to make durable).
 		fail(syncDir(dbDir))
 	}
-	// The config SSOT (active.json, confirm.json, rollback-metadata.json,
+	// The config SSOT (active.json, confirm.json, rollback-meta.json,
 	// state markers, and any residual key). RemoveAll erases the whole tree and
 	// is nil on absent.
 	fail(os.RemoveAll(dbDir))

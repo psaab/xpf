@@ -194,7 +194,7 @@ func refuseSymlinkedDBDir(dir string) error {
 
 // activePath returns the path to the active config file.
 func (db *DB) activePath() string {
-	return filepath.Join(db.dir, "active.json")
+	return ActiveDBPath(db.dir)
 }
 
 // ReadActive loads the active configuration from disk.

@@ -111,7 +111,7 @@ func (s *Store) Load() error {
 		// no rollback/.configdb markers survive. A numbered text rollback
 		// slot (the canonical history) or a .configdb recovery marker
 		// (historyArtifactNames: confirm.json, first-commit-teardown.json,
-		// api-auth-migration-staging.json) proves this store previously
+		// api-auth-migration.json) proves this store previously
 		// persisted configuration.
 		// Treating that deleted active DB as fresh would import the stale
 		// day-0 xpf.conf and the next commit would overwrite surviving history
@@ -873,7 +873,7 @@ func ownedOnDisk(path string) bool {
 // directories, or touching the key. Absent reads (false, false, nil); a
 // present non-enveloped (legacy) DB reads committed per migration rule C3.
 func readActiveCommittedMarker(dbDir string) (present, committed bool, err error) {
-	data, err := ReadBoundedFile(filepath.Join(dbDir, "active.json"), MaxConfigSize)
+	data, err := ReadBoundedFile(ActiveDBPath(dbDir), MaxConfigSize)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, false, nil

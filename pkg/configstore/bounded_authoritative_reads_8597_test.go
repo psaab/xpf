@@ -32,16 +32,22 @@ import (
 // bounded_read.go.
 
 // allowedDirectOsReadFunctions_17287 is the explicit, receiver-aware allowlist
-// for raw os.Open / os.ReadFile / os.OpenFile calls inside pkg/configstore/**.
+// for direct os.Open / os.ReadFile / os.OpenFile references (both calls and
+// function-value expressions) inside pkg/configstore/**.
 // Key format: "<rel-dir>::[RecvType.]func" (matching pkg/fsatomic canaries).
 //
-// ONLY directory handles belong here (OpenRegularNoFollow rejects directories
-// by design). Never allowlist a regular-file reader here — route it through
+// ONLY directory handles and O_APPEND|O_CREATE|O_RDWR write-mode seams belong
+// here (OpenRegularNoFollow is read-only and rejects directories by design).
+// Never allowlist a regular-file reader here — route it through
 // OpenRegularNoFollow, ReadBoundedFile, or ReadBoundedPrefix instead.
 var allowedDirectOsReadFunctions_17287 = map[string]string{
 	// NewDB opens the .configdb directory itself with O_RDONLY|O_NOFOLLOW|O_NONBLOCK
 	// solely to fstat IsDir() and fchmod 0700 without a path race (#9897 F-037).
 	".::NewDB": "directory handle for fstat(IsDir)+fchmod(0700) on .configdb (#9897)",
+	// Journal.New wires the append-write openFile seam (O_APPEND|O_CREATE|O_RDWR|O_NOFOLLOW + IsRegular).
+	"journal::New": "append-write openFile seam initializer (O_APPEND|O_CREATE|O_RDWR|O_NOFOLLOW)",
+	// Journal.appendLocked defaults nil openFile to os.OpenFile for append-only writes with O_NOFOLLOW+IsRegular.
+	"journal::Journal.appendLocked": "append-write openFile seam default (O_APPEND|O_CREATE|O_RDWR|O_NOFOLLOW)",
 }
 
 var forbiddenOsReadCalls_17287 = map[string]bool{
@@ -80,10 +86,6 @@ func scanBoundedReadTree(root string) (boundedReadScanResult, error) {
 		if strings.HasPrefix(rel, "journal/") {
 			res.scannedJournal++
 		}
-		// bounded_read.go IS the primitive layer.
-		if rel == "bounded_read.go" {
-			return nil
-		}
 		src, readErr := os.ReadFile(path)
 		if readErr != nil {
 			return readErr
@@ -108,39 +110,39 @@ func scanBoundedReadFile(relPath string, src []byte) (violations []string, allow
 	if perr != nil {
 		return nil, nil, fmt.Errorf("parse %s: %w", relPath, perr)
 	}
-	osAlias := ""
+	osAliases := make(map[string]bool)
 	for _, imp := range f.Imports {
 		ip, uerr := strconv.Unquote(imp.Path.Value)
 		if uerr != nil || ip != "os" {
 			continue
 		}
-		osAlias = "os"
+		alias := "os"
 		if imp.Name != nil {
-			osAlias = imp.Name.Name
-			if osAlias == "." {
+			alias = imp.Name.Name
+			if alias == "." {
 				violations = append(violations,
 					fmt.Sprintf("%s: dot-import of os defeats the bounded-read canary", relPath))
 				return violations, allowedHits, nil
 			}
+			if alias == "_" {
+				continue
+			}
 		}
+		osAliases[alias] = true
 	}
-	if osAlias == "" || osAlias == "_" {
+	if len(osAliases) == 0 {
 		return nil, allowedHits, nil
 	}
 
 	relDir := filepath.ToSlash(filepath.Dir(relPath))
 	checkNode := func(node ast.Node, scopeKey string) {
 		ast.Inspect(node, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
+			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
 			id, ok := sel.X.(*ast.Ident)
-			if !ok || id.Name != osAlias {
+			if !ok || !osAliases[id.Name] {
 				return true
 			}
 			if !forbiddenOsReadCalls_17287[sel.Sel.Name] {
@@ -150,10 +152,10 @@ func scanBoundedReadFile(relPath string, src []byte) (violations []string, allow
 				allowedHits[scopeKey]++
 				return true
 			}
-			pos := fset.Position(call.Pos())
+			pos := fset.Position(sel.Pos())
 			violations = append(violations,
-				fmt.Sprintf("%s:%d (%s): direct %s.%s call — use OpenRegularNoFollow / ReadBoundedFile / ReadBoundedPrefix",
-					relPath, pos.Line, scopeKey, osAlias, sel.Sel.Name))
+				fmt.Sprintf("%s:%d (%s): direct %s.%s reference — use OpenRegularNoFollow / ReadBoundedFile / ReadBoundedPrefix",
+					relPath, pos.Line, scopeKey, id.Name, sel.Sel.Name))
 			return true
 		})
 	}
@@ -184,6 +186,9 @@ func funcDeclKey(fn *ast.FuncDecl) string {
 	}
 	if idx, ok := t.(*ast.IndexExpr); ok {
 		t = idx.X
+	}
+	if idxList, ok := t.(*ast.IndexListExpr); ok {
+		t = idxList.X
 	}
 	if id, ok := t.(*ast.Ident); ok {
 		return id.Name + "." + fn.Name.Name
@@ -272,6 +277,16 @@ func TestBoundedReadCanaryCatchesMutation_17287(t *testing.T) {
 				rel:  "journal/synthetic_journal.go",
 				src:  "package journal\nimport \"os\"\nfunc f(p string) (*os.File, error) { return os.Open(p) }\n",
 				want: "journal/synthetic_journal.go",
+			},
+			{
+				rel:  "synthetic_funcval.go",
+				src:  "package configstore\nimport \"os\"\nvar fn = os.Open\n",
+				want: "os.Open",
+			},
+			{
+				rel:  "synthetic_multi_import.go",
+				src:  "package configstore\nimport (\n\t\"os\"\n\t_ \"os\"\n)\nfunc f(p string) (*os.File, error) { return os.Open(p) }\n",
+				want: "os.Open",
 			},
 		}
 		for _, tc := range cases {

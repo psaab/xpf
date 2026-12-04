@@ -144,7 +144,9 @@ pkg/factoryreset.RedirectWipePathsForTesting	cross-package seam: called by tests
 pkg/frr.ManagedSectionMarkersForTest	cross-package seam: called by tests in pkg/daemon
 pkg/frr.NewForTest	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon and 1 more
 pkg/frr.SetFRRGroupResolverForTest	cross-package seam: called by tests in pkg/daemon, pkg/factoryreset
+pkg/fsatomic.SetAfterRemoveSyncDirForTesting	cross-package seam: called by tests in pkg/configstore (#17283)
 pkg/fsatomic.SetAfterRenameSyncDirForTesting	cross-package seam: called by tests in pkg/cluster, pkg/configstore, pkg/upgrade
+pkg/fsatomic.SetRemoveFileForTesting	cross-package seam: called by tests in pkg/configstore (#17283)
 pkg/fsatomic.SetRenameFileForTesting	cross-package seam: called by tests in pkg/cluster, pkg/configstore, pkg/upgrade
 pkg/ipsec.(Manager).SetSwanctlForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/l2announce.ExerciseBurstFollowupsForTesting	cross-package seam: called by tests in pkg/cluster (#17325/#17327)
