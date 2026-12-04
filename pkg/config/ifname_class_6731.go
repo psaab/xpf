@@ -157,3 +157,40 @@ func IsManagementIfName(name string) bool {
 		strings.HasPrefix(name, "fab") ||
 		strings.HasPrefix(name, "em")
 }
+
+// controlPlaneNetdevNameClasses are the name classes the userspace dataplane
+// never adjudicates and therefore never shims (#18740, #18793).
+//
+// Deliberately narrower than IsManagementIfName:
+//   - "fab": the zone interface fab0 resolves to its local member's parent
+//     netdev (pkg/dataplane/compiler_iface.go, LocalFabricMember), which
+//     carries the fabric redirect path and stays shimmed.
+//   - lo0, tunnels and secure tunnels are governed by their own gates.
+var controlPlaneNetdevNameClasses = []struct {
+	name   string
+	prefix string
+}{
+	{name: "fxp name", prefix: "fxp"},
+	{name: "em name", prefix: "em"},
+}
+
+// ControlPlaneNetdevNameClass reports which control-plane name class a netdev
+// or interface name belongs to ("fxp name", "em name"), judged on the name
+// with any ".unit" suffix removed. ok is false for every other name.
+//
+// Single-sourced across pkg/config (#18793), pkg/dataplane (#18740), and
+// pkg/dataplane/userspace (ingress_exclusions.go) so the commit-time warning,
+// the XDP attach-set exclusion, and the userspace ingress exclusion cannot
+// disagree about which names are never adjudicated.
+func ControlPlaneNetdevNameClass(name string) (class string, ok bool) {
+	base := strings.TrimSpace(name)
+	if idx := strings.IndexByte(base, '.'); idx >= 0 {
+		base = base[:idx]
+	}
+	for _, c := range controlPlaneNetdevNameClasses {
+		if strings.HasPrefix(base, c.prefix) {
+			return c.name, true
+		}
+	}
+	return "", false
+}

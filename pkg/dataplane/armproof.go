@@ -297,14 +297,21 @@ type UnarmedSurface struct {
 	Reason string
 	// StillForwarding marks the sharp variant: the surface was skipped but the
 	// netdev is (or may still be) UP, in a security zone, with NO XDP
-	// attached. `set interfaces <if> disable` whose netlink.LinkSetDown then
-	// fails is exactly that — the disable branch logs the failure at WARN and
-	// continues, and address reconciliation runs regardless. (Pre-#10302 this
-	// read "forwarded through by the kernel": with ip_forward=1 that was the
-	// #5275 policy-free-router state. Under the armed forward fence a link
-	// with no XDP program is never a pinhole, so its transit is
-	// fence-dropped: the gap is a blackholed zone member — outage plus
-	// uncovered zone — not a bypass. It still reads as UNCOVERED rather
+	// attached — EXCEPT the control-plane netdev class (fxp*/em*, matched by
+	// ControlPlaneNetdevNameClass, #18740/#18793): although em0 and fxp0 are
+	// literally UP, in a security zone, with no XDP attached,
+	// controlPlaneSurfaceRecord deliberately leaves StillForwarding false
+	// because the userspace dataplane never adjudicates them (they carry
+	// host-bound management/control traffic only, so their unshimmed kernel
+	// path matches the shim's pass verdict and they count as CoverageSkipped,
+	// not CoverageUncovered). `set interfaces <if> disable` whose
+	// netlink.LinkSetDown then fails is the sharp case — the disable branch
+	// logs the failure at WARN and continues, and address reconciliation runs
+	// regardless. (Pre-#10302 this read "forwarded through by the kernel": with
+	// ip_forward=1 that was the #5275 policy-free-router state. Under the armed
+	// forward fence a link with no XDP program is never a pinhole, so its
+	// transit is fence-dropped: the gap is a blackholed zone member — outage
+	// plus uncovered zone — not a bypass. It still reads as UNCOVERED rather
 	// than merely skipped, because the zone has neither enforcement nor
 	// service. The FIELD NAME is now a misnomer kept for churn reasons:
 	// what it marks is UP-zoned-unshimmed, not actual forwarding.)

@@ -2037,6 +2037,7 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 	warnings = append(warnings, validateHostInboundOverrideReplaceWarnings(cfg)...)
 	warnings = append(warnings, validateHostInboundCrossScopeExceptWarnings(cfg)...)
 	warnings = append(warnings, validateDeviceMapHostInboundLifelineWarnings11365(cfg)...)
+	warnings = append(warnings, validateControlPlaneNameDataPortWarnings18793(cfg)...)
 
 	// #6460: warn when a DHCP server's interface zone omits the matching
 	// host-inbound service. DHCPv4's default raw AF_PACKET receive path still
