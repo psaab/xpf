@@ -1382,9 +1382,15 @@ rc=$?
 # bash function `incus` mock stays in scope; simulate an enclosing live #1875
 # lock cell here, and test the unwrapped re-exec path end-to-end below (#17302).
 _saved_xpf_lock="${XPF_CLUSTER_LOCK-__UNSET__}"
+_saved_xpf_owner="${XPF_CLUSTER_OWNER-__UNSET__}"
+_saved_xpf_epoch="${XPF_CLUSTER_EPOCH-__UNSET__}"
 _saved_xpf_lock_held="${XPF_CLUSTER_LOCK_HELD-__UNSET__}"
+_saved_xpf_apt_quiet="${XPF_CLUSTER_APT_QUIET-__UNSET__}"
 export XPF_CLUSTER_LOCK="$WORK/selftest-10.lock"
+export XPF_CLUSTER_OWNER="$WORK/selftest-10.owner"
+export XPF_CLUSTER_EPOCH="$WORK/selftest-10.epoch"
 export XPF_CLUSTER_LOCK_HELD="${XPF_CLUSTER_LOCK}:$$"
+export XPF_CLUSTER_APT_QUIET=0
 export XPF_EXE_READBACK_TRIES=1
 mkfake <<'FAKE'
 #!/usr/bin/env bash
@@ -2085,10 +2091,25 @@ if [[ "$_saved_xpf_lock" == "__UNSET__" ]]; then
 else
 	export XPF_CLUSTER_LOCK="$_saved_xpf_lock"
 fi
+if [[ "$_saved_xpf_owner" == "__UNSET__" ]]; then
+	unset XPF_CLUSTER_OWNER
+else
+	export XPF_CLUSTER_OWNER="$_saved_xpf_owner"
+fi
+if [[ "$_saved_xpf_epoch" == "__UNSET__" ]]; then
+	unset XPF_CLUSTER_EPOCH
+else
+	export XPF_CLUSTER_EPOCH="$_saved_xpf_epoch"
+fi
 if [[ "$_saved_xpf_lock_held" == "__UNSET__" ]]; then
 	unset XPF_CLUSTER_LOCK_HELD
 else
 	export XPF_CLUSTER_LOCK_HELD="$_saved_xpf_lock_held"
+fi
+if [[ "$_saved_xpf_apt_quiet" == "__UNSET__" ]]; then
+	unset XPF_CLUSTER_APT_QUIET
+else
+	export XPF_CLUSTER_APT_QUIET="$_saved_xpf_apt_quiet"
 fi
 
 # ── 10h. #17302: harness-result.sh --cluster owns its #1875 lock cell ──
@@ -2117,10 +2138,15 @@ set -euo pipefail
 purpose="$1"; shift
 [[ "$1" == "--" ]] || exit 2
 shift
-printf '%s\n' "$purpose" >>"$STUB_WC_LOG"
-# Mirror real with-cluster.sh: export "<lock>:<holderpid>" and run the child
-# without exec so $$ stays alive as an ancestor for both measurement and
-# post-run exe_check.
+printf '%s|%s\n' "$purpose" "${1:-}" >>"$STUB_WC_LOG"
+# Mirror real with-cluster.sh: on a re-entrant call (XPF_CLUSTER_LOCK_HELD
+# already names a live ancestor), run the command directly without replacing
+# the outer marker; otherwise export "<lock>:<holderpid>" and run without exec
+# so $$ stays alive as an ancestor for both measurement and post-run exe_check.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cluster-lock.sh"
+if xpf_cluster_lock_held; then
+	exec "$@"
+fi
 export XPF_CLUSTER_LOCK_HELD="${XPF_CLUSTER_LOCK}:$$"
 rc=0
 "$@" || rc=$?
@@ -2140,6 +2166,17 @@ if [[ "$held" == *:* ]]; then
 	fi
 fi
 printf '%s alive=%s\n' "$held" "$alive" >>"$STUB_INCUS_LOG"
+if [[ "${1:-}" == exec && "$*" == *"apt-daily.service"* && -n "${STUB_APT_MODE:-}" ]]; then
+	node="$2"
+	if [[ "$STUB_APT_MODE" == "busy" && "$node" == *"fw0"* ]]; then
+		printf 'UNIT|apt-daily.service|3|activating\n'
+	else
+		printf 'UNIT|apt-daily.service|3|inactive\n'
+	fi
+	printf 'UNIT|apt-daily-upgrade.service|3|inactive\n'
+	printf 'PS_OK\n'
+	exit 0
+fi
 case "$*" in
 *'pidof xpf-userspace-dp'*) printf '%s  /proc/9876/exe\n' "$STUB_HELPER_SHA" ;;
 *) printf '%s  /proc/1234/exe\n' "$STUB_XPFD_SHA" ;;
@@ -2166,12 +2203,12 @@ PY
 }
 
 # 10h-1: Unwrapped recipe-shaped invocation (XPF_CLUSTER_LOCK_HELD unset) ->
-# re-execs through with-cluster.sh ONCE; gate AND every exe_check readback
-# observe the exact same live cell marker.
+# re-execs through with-cluster.sh ONCE (no double call after re-exec); gate
+# AND every exe_check readback observe the exact same live cell marker.
 rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
 mkdir -p "$LOCK_WORK/ledger"
 (
-	env -u XPF_CLUSTER_LOCK_HELD \
+	env -u XPF_CLUSTER_LOCK_HELD -u XPF_HARNESS_RESULT_LOCK_CHECKED \
 		PATH="$LOCK_WORK/bin:$PATH" \
 		XPF_CLUSTER_LOCK="$lock_file" \
 		XPF_EXE_READBACK_TRIES=1 \
@@ -2191,7 +2228,7 @@ mkdir -p "$LOCK_WORK/ledger"
 )
 rc_17302=$?
 wc_lines=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
-wc_purpose=$([[ -f "$LOCK_WORK/wc.log" ]] && head -1 "$LOCK_WORK/wc.log" || echo "")
+wc_entry=$([[ -f "$LOCK_WORK/wc.log" ]] && head -1 "$LOCK_WORK/wc.log" || echo "")
 gate_held=$([[ -f "$LOCK_WORK/gate.log" ]] && head -1 "$LOCK_WORK/gate.log" || echo "")
 incus_lines=$([[ -f "$LOCK_WORK/incus.log" ]] && wc -l <"$LOCK_WORK/incus.log" || echo 0)
 if [[ -f "$LOCK_WORK/incus.log" ]]; then
@@ -2201,7 +2238,7 @@ else
 fi
 if [[ "$rc_17302" == "0" &&
 	"$wc_lines" == "1" &&
-	"$wc_purpose" == "harness-result test-failover" &&
+	"$wc_entry" == "harness-result test-failover|bash" &&
 	"$gate_held" == "${lock_file}:"* &&
 	"$incus_lines" -ge 2 &&
 	"$incus_mismatch" == "0" &&
@@ -2210,15 +2247,17 @@ if [[ "$rc_17302" == "0" &&
 	"$(_17302_row_field helper_exe_check)" == "MATCH" ]]; then
 	ok "#17302: unwrapped --cluster run re-execs through with-cluster.sh once; measurement and exe_check share one live cell"
 else
-	bad "#17302: unwrapped --cluster run failed: rc=$rc_17302 wc_lines=$wc_lines purpose='$wc_purpose' gate_held='$gate_held' incus_lines=$incus_lines incus_mismatch=$incus_mismatch verdict=$(_17302_row_field verdict) exe=$(_17302_row_field exe_check) helper=$(_17302_row_field helper_exe_check)"
+	bad "#17302: unwrapped --cluster run failed: rc=$rc_17302 wc_lines=$wc_lines entry='$wc_entry' gate_held='$gate_held' incus_lines=$incus_lines incus_mismatch=$incus_mismatch verdict=$(_17302_row_field verdict) exe=$(_17302_row_field exe_check) helper=$(_17302_row_field helper_exe_check)"
 fi
 
-# 10h-2: Re-entrant invocation (already inside a live ancestor cell) -> runs
-# lock-free with ZERO with-cluster.sh calls and attests under the outer marker.
+# 10h-2: External re-entrant invocation (already inside a live ancestor cell) ->
+# runs with-cluster.sh `-- true` preflight ONCE (zero re-exec of harness-result.sh)
+# and attests directly under the outer cell's marker.
 rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
 mkdir -p "$LOCK_WORK/ledger"
 (
-	PATH="$LOCK_WORK/bin:$PATH" \
+	env -u XPF_HARNESS_RESULT_LOCK_CHECKED \
+		PATH="$LOCK_WORK/bin:$PATH" \
 		XPF_CLUSTER_LOCK="$lock_file" \
 		XPF_CLUSTER_LOCK_HELD="${lock_file}:$$" \
 		XPF_EXE_READBACK_TRIES=1 \
@@ -2237,16 +2276,19 @@ mkdir -p "$LOCK_WORK/ledger"
 )
 rc_reent=$?
 wc_reent=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+wc_reent_entry=$([[ -f "$LOCK_WORK/wc.log" ]] && head -1 "$LOCK_WORK/wc.log" || echo "")
 if [[ -f "$LOCK_WORK/incus.log" ]]; then
 	incus_reent_mismatch=$(grep -cvF "${lock_file}:$$ alive=1" "$LOCK_WORK/incus.log" || true)
 else
 	incus_reent_mismatch=99
 fi
-if [[ "$rc_reent" == "0" && "$wc_reent" == "0" && "$incus_reent_mismatch" == "0" &&
+if [[ "$rc_reent" == "0" && "$wc_reent" == "1" &&
+	"$wc_reent_entry" == "harness-result test-failover|true" &&
+	"$incus_reent_mismatch" == "0" &&
 	"$(_17302_row_field verdict)" == "PASS" && "$(_17302_row_field exe_check)" == "MATCH" ]]; then
-	ok "#17302: already-held live ancestor cell is re-entrant (no nested with-cluster.sh exec)"
+	ok "#17302: already-held live ancestor cell runs lock-free re-entrant preflight only (no nested re-exec)"
 else
-	bad "#17302: re-entrant run failed: rc=$rc_reent wc=$wc_reent incus_mismatch=$incus_reent_mismatch verdict=$(_17302_row_field verdict)"
+	bad "#17302: re-entrant run failed: rc=$rc_reent wc=$wc_reent entry='$wc_reent_entry' incus_mismatch=$incus_reent_mismatch verdict=$(_17302_row_field verdict)"
 fi
 
 # 10h-3: Stale/dead XPF_CLUSTER_LOCK_HELD marker is NOT trusted -> re-execs
@@ -2257,7 +2299,8 @@ true &
 dead_pid=$!
 wait "$dead_pid"
 (
-	PATH="$LOCK_WORK/bin:$PATH" \
+	env -u XPF_HARNESS_RESULT_LOCK_CHECKED \
+		PATH="$LOCK_WORK/bin:$PATH" \
 		XPF_CLUSTER_LOCK="$lock_file" \
 		XPF_CLUSTER_LOCK_HELD="${lock_file}:${dead_pid}" \
 		XPF_EXE_READBACK_TRIES=1 \
@@ -2276,6 +2319,7 @@ wait "$dead_pid"
 )
 rc_stale=$?
 wc_stale=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+wc_stale_entry=$([[ -f "$LOCK_WORK/wc.log" ]] && head -1 "$LOCK_WORK/wc.log" || echo "")
 gate_stale_held=$([[ -f "$LOCK_WORK/gate.log" ]] && head -1 "$LOCK_WORK/gate.log" || echo "")
 if [[ -f "$LOCK_WORK/incus.log" ]]; then
 	incus_stale_mismatch=$(grep -cvF "${gate_stale_held} alive=1" "$LOCK_WORK/incus.log" || true)
@@ -2283,20 +2327,21 @@ else
 	incus_stale_mismatch=99
 fi
 if [[ "$rc_stale" == "0" && "$wc_stale" == "1" &&
+	"$wc_stale_entry" == "harness-result test-failover|bash" &&
 	"$gate_stale_held" == "${lock_file}:"* &&
 	"$gate_stale_held" != "${lock_file}:${dead_pid}" &&
 	"$incus_stale_mismatch" == "0" ]]; then
 	ok "#17302: stale/dead XPF_CLUSTER_LOCK_HELD re-execs into a live lock cell (fail-closed)"
 else
-	bad "#17302: stale marker failed: rc=$rc_stale wc=$wc_stale gate_held='$gate_stale_held' dead_pid=$dead_pid incus_mismatch=$incus_stale_mismatch"
+	bad "#17302: stale marker failed: rc=$rc_stale wc=$wc_stale entry='$wc_stale_entry' gate_held='$gate_stale_held' dead_pid=$dead_pid incus_mismatch=$incus_stale_mismatch"
 fi
 
 # 10h-4: Negative controls — --hermetic and child --fixture do NOT acquire the
-# cluster lock even when XPF_CLUSTER_LOCK_HELD is unset.
+# cluster lock even when XPF_CLUSTER_LOCK_HELD is unset; verify BOTH rows.
 rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
 mkdir -p "$LOCK_WORK/ledger"
 (
-	env -u XPF_CLUSTER_LOCK_HELD \
+	env -u XPF_CLUSTER_LOCK_HELD -u XPF_HARNESS_RESULT_LOCK_CHECKED \
 		PATH="$LOCK_WORK/bin:$PATH" \
 		XPF_CLUSTER_LOCK="$lock_file" \
 		STUB_WC_LOG="$LOCK_WORK/wc.log" \
@@ -2309,7 +2354,7 @@ mkdir -p "$LOCK_WORK/ledger"
 )
 rc_herm=$?
 (
-	env -u XPF_CLUSTER_LOCK_HELD \
+	env -u XPF_CLUSTER_LOCK_HELD -u XPF_HARNESS_RESULT_LOCK_CHECKED \
 		PATH="$LOCK_WORK/bin:$PATH" \
 		XPF_CLUSTER_LOCK="$lock_file" \
 		STUB_WC_LOG="$LOCK_WORK/wc.log" \
@@ -2322,11 +2367,19 @@ rc_herm=$?
 )
 rc_fix=$?
 wc_neg=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+neg_scopes=$(python3 - "$LOCK_WORK/ledger" "$SCRIPT_DIR" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[2])
+import ledger_compare as lc
+rows = lc._sorted_rows([json.loads(l) for l in lc.load_ledger_text(sys.argv[1]).splitlines() if l.strip()])
+print(",".join(f"{r.get('gate')}={r.get('measurement_scope')}" for r in rows))
+PY
+)
 if [[ "$rc_herm" == "0" && "$rc_fix" == "0" && "$wc_neg" == "0" &&
-	"$(_17302_row_field measurement_scope)" == "hermetic" ]]; then
-	ok "#17302: --hermetic and child --fixture runs do not enter with-cluster.sh"
+	"$neg_scopes" == "test-wire-properties=hermetic,test-failover=hermetic" ]]; then
+	ok "#17302: --hermetic and child --fixture runs do not enter with-cluster.sh (both rows hermetic)"
 else
-	bad "#17302: hermetic/fixture negative control failed: rc_herm=$rc_herm rc_fix=$rc_fix wc=$wc_neg scope=$(_17302_row_field measurement_scope)"
+	bad "#17302: hermetic/fixture negative control failed: rc_herm=$rc_herm rc_fix=$rc_fix wc=$wc_neg scopes='$neg_scopes'"
 fi
 
 # 10h-5: Missing/non-executable with-cluster.sh fails closed (rc 2, no child,
@@ -2335,7 +2388,7 @@ rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WOR
 mkdir -p "$LOCK_WORK/ledger"
 chmod -x "$LOCK_WORK/with-cluster.sh"
 (
-	env -u XPF_CLUSTER_LOCK_HELD \
+	env -u XPF_CLUSTER_LOCK_HELD -u XPF_HARNESS_RESULT_LOCK_CHECKED \
 		PATH="$LOCK_WORK/bin:$PATH" \
 		XPF_CLUSTER_LOCK="$lock_file" \
 		STUB_WC_LOG="$LOCK_WORK/wc.log" \
@@ -2354,6 +2407,191 @@ if [[ "$rc_missing_wc" == "2" && ! -e "$LOCK_WORK/gate.log" &&
 	ok "#17302: non-executable with-cluster.sh fails closed (rc=2, no child, no incus, no row)"
 else
 	bad "#17302: missing/non-executable with-cluster.sh did not fail closed: rc=$rc_missing_wc gate=$([[ -e "$LOCK_WORK/gate.log" ]] && echo ran || echo untouched) incus=$([[ -e "$LOCK_WORK/incus.log" ]] && echo ran || echo untouched) rows=$missing_wc_rows"
+fi
+
+# 10h-5b: Missing/unreadable cluster-lock.sh fails closed (rc 2, no child,
+# no incus, no ledger row).
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+mv "$LOCK_WORK/cluster-lock.sh" "$LOCK_WORK/cluster-lock.sh.hidden"
+(
+	env -u XPF_CLUSTER_LOCK_HELD -u XPF_HARNESS_RESULT_LOCK_CHECKED \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		bash "$LOCK_WORK/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env testenv --cluster \
+			--ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >/dev/null 2>&1
+)
+rc_missing_cl=$?
+mv "$LOCK_WORK/cluster-lock.sh.hidden" "$LOCK_WORK/cluster-lock.sh"
+missing_cl_rows=$(find "$LOCK_WORK/ledger" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+if [[ "$rc_missing_cl" == "2" && ! -e "$LOCK_WORK/gate.log" &&
+	! -e "$LOCK_WORK/incus.log" && "$missing_cl_rows" == "0" ]]; then
+	ok "#17302: missing/unreadable cluster-lock.sh fails closed (rc=2, no child, no incus, no row)"
+else
+	bad "#17302: missing cluster-lock.sh did not fail closed: rc=$rc_missing_cl gate=$([[ -e "$LOCK_WORK/gate.log" ]] && echo ran || echo untouched) incus=$([[ -e "$LOCK_WORK/incus.log" ]] && echo ran || echo untouched) rows=$missing_cl_rows"
+fi
+
+# 10h-5c: Sourcing harness-result.sh as a library and calling harness_result_run
+# without a held lock must NOT replace the caller shell via exec (caller keeps
+# executing after harness_result_run returns, with a single with-cluster.sh call).
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/wc.log" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+sourced_out=$(
+	env -u XPF_CLUSTER_LOCK_HELD -u XPF_HARNESS_RESULT_LOCK_CHECKED \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_CLUSTER_LOCK="$lock_file" \
+		XPF_EXE_READBACK_TRIES=1 \
+		BPFRX_CLUSTER_ENV='' \
+		STUB_WC_LOG="$LOCK_WORK/wc.log" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		STUB_XPFD_SHA="$lock_xpfd_sha" \
+		STUB_HELPER_SHA="$lock_helper_sha" \
+		bash -c '
+			source "$1/harness-result.sh"
+			harness_result_run --gate test-failover --adapter smoke-cells --env testenv --cluster \
+				--node fake:fw0 --node-peer fake:fw1 \
+				--build-exe "$1/xpfd" --ledger "$1/ledger" \
+				-- "$1/fake-gate.sh" >/dev/null 2>&1
+			printf "CALLER_CONTINUED:%s\n" "$?"
+		' _ "$LOCK_WORK"
+)
+wc_sourced=$([[ -f "$LOCK_WORK/wc.log" ]] && wc -l <"$LOCK_WORK/wc.log" || echo 0)
+if [[ "$sourced_out" == "CALLER_CONTINUED:0" && "$wc_sourced" == "1" &&
+	"$(_17302_row_field verdict)" == "PASS" && "$(_17302_row_field exe_check)" == "MATCH" ]]; then
+	ok "#17302: sourced harness_result_run returns to caller instead of replacing shell via exec"
+else
+	bad "#17302: sourced harness_result_run failed: out='$sourced_out' wc=$wc_sourced verdict=$(_17302_row_field verdict)"
+fi
+
+# 10h-6: Real with-cluster.sh re-entrant preflight (#19165 cross-cluster refusal
+# and #19114 XPF_CLUSTER_APT_QUIET=1 enforcement). Uses XPF_WITH_CLUSTER_TEST_MODE=1
+# + XPF_WITH_CLUSTER_TEST_ROOT with real with-cluster.sh + staged $HARNESS_RESULT_LIB.
+REAL_WC_ROOT="$LOCK_WORK/real-wc"
+REAL_WC_LOCKS="$LOCK_WORK/real-wc-locks"
+mkdir -p "$REAL_WC_ROOT/test/incus" "$REAL_WC_LOCKS/xpf-cluster-state"
+cp "$HARNESS_RESULT_LIB" "$REAL_WC_ROOT/test/incus/harness-result.sh"
+for _rf in with-cluster.sh cluster-lock.sh cluster-build-identity.sh cluster-env.sh \
+	deploy-lib.sh vm-target-guard.sh ha-assurance-lib.sh \
+	loss-userspace-cluster.env tcp-userspace-cluster.env; do
+	cp "$SCRIPT_DIR/$_rf" "$REAL_WC_ROOT/test/incus/$_rf"
+done
+chmod +x "$REAL_WC_ROOT/test/incus/harness-result.sh" "$REAL_WC_ROOT/test/incus/with-cluster.sh"
+real_loss_lock="$REAL_WC_LOCKS/xpf-cluster.lock"
+real_loss_owner="$REAL_WC_LOCKS/xpf-cluster.owner"
+real_loss_epoch="$REAL_WC_LOCKS/xpf-cluster-state/epoch"
+printf 'epoch-sentinel-17302\n' >"$real_loss_epoch"
+
+# 10h-6a: Re-entrant held loss lock + tcp BPFRX_CLUSTER_ENV -> refused rc=2 (#19165),
+# gate does not run, incus does not run, no ledger row.
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+(
+	cd "$REAL_WC_ROOT" && env -u XPF_HARNESS_RESULT_LOCK_CHECKED \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_WITH_CLUSTER_TEST_MODE=1 \
+		XPF_WITH_CLUSTER_TEST_ROOT="$REAL_WC_LOCKS" \
+		XPF_CLUSTER_LOCK="$real_loss_lock" \
+		XPF_CLUSTER_OWNER="$real_loss_owner" \
+		XPF_CLUSTER_EPOCH="$real_loss_epoch" \
+		XPF_CLUSTER_LOCK_HELD="${real_loss_lock}:$$" \
+		XPF_CLUSTER_APT_QUIET=0 \
+		XPF_EXE_READBACK_TRIES=1 \
+		BPFRX_CLUSTER_ENV="test/incus/tcp-userspace-cluster.env" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		STUB_XPFD_SHA="$lock_xpfd_sha" \
+		STUB_HELPER_SHA="$lock_helper_sha" \
+		bash "$REAL_WC_ROOT/test/incus/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env tcp-userspace-cluster --cluster \
+			--node tcp:xpf-tcp-fw0 --node-peer tcp:xpf-tcp-fw1 \
+			--build-exe "$LOCK_WORK/xpfd" --ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >"$LOCK_WORK/real-19165.out" 2>&1
+)
+rc_19165=$?
+rows_19165=$(find "$LOCK_WORK/ledger" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+if [[ "$rc_19165" == "2" && ! -e "$LOCK_WORK/gate.log" && ! -e "$LOCK_WORK/incus.log" &&
+	"$rows_19165" == "0" ]] && grep -q 'REFUSED: BPFRX_CLUSTER_ENV=.*tcp-userspace-cluster.env is not the loss cluster' "$LOCK_WORK/real-19165.out"; then
+	ok "#17302/#19165: re-entrant held loss lock refuses tcp BPFRX_CLUSTER_ENV (rc=2, no gate/incus/row)"
+else
+	bad "#17302/#19165: cross-cluster re-entrant check failed: rc=$rc_19165 gate=$([[ -e "$LOCK_WORK/gate.log" ]] && echo ran || echo untouched) incus=$([[ -e "$LOCK_WORK/incus.log" ]] && echo ran || echo untouched) rows=$rows_19165 out='$(tr '\n' '|' <"$LOCK_WORK/real-19165.out")'"
+fi
+
+# 10h-6b: Re-entrant held loss lock + XPF_CLUSTER_APT_QUIET=1 + busy apt -> refused rc=2 (#19114),
+# gate does not run, no ledger row.
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+(
+	cd "$REAL_WC_ROOT" && env -u XPF_HARNESS_RESULT_LOCK_CHECKED \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_WITH_CLUSTER_TEST_MODE=1 \
+		XPF_WITH_CLUSTER_TEST_ROOT="$REAL_WC_LOCKS" \
+		XPF_CLUSTER_LOCK="$real_loss_lock" \
+		XPF_CLUSTER_OWNER="$real_loss_owner" \
+		XPF_CLUSTER_EPOCH="$real_loss_epoch" \
+		XPF_CLUSTER_LOCK_HELD="${real_loss_lock}:$$" \
+		XPF_CLUSTER_APT_QUIET=1 \
+		STUB_APT_MODE=busy \
+		XPF_EXE_READBACK_TRIES=1 \
+		BPFRX_CLUSTER_ENV="test/incus/loss-userspace-cluster.env" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		STUB_XPFD_SHA="$lock_xpfd_sha" \
+		STUB_HELPER_SHA="$lock_helper_sha" \
+		bash "$REAL_WC_ROOT/test/incus/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env loss-userspace-cluster --cluster \
+			--node loss:xpf-userspace-fw0 --node-peer loss:xpf-userspace-fw1 \
+			--build-exe "$LOCK_WORK/xpfd" --ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >"$LOCK_WORK/real-19114-busy.out" 2>&1
+)
+rc_19114_busy=$?
+rows_19114_busy=$(find "$LOCK_WORK/ledger" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+if [[ "$rc_19114_busy" == "2" && ! -e "$LOCK_WORK/gate.log" && "$rows_19114_busy" == "0" ]] &&
+	grep -q 'apt-daily.service=activating' "$LOCK_WORK/real-19114-busy.out"; then
+	ok "#17302/#19114: re-entrant held lock with XPF_CLUSTER_APT_QUIET=1 refuses busy apt (rc=2, no gate/row)"
+else
+	bad "#17302/#19114: busy apt re-entrant check failed: rc=$rc_19114_busy gate=$([[ -e "$LOCK_WORK/gate.log" ]] && echo ran || echo untouched) rows=$rows_19114_busy out='$(tr '\n' '|' <"$LOCK_WORK/real-19114-busy.out")'"
+fi
+
+# 10h-6c: Positive control — matching loss env + XPF_CLUSTER_APT_QUIET=1 + quiet apt
+# passes cleanly without bumping the epoch (no second lock acquire).
+rm -rf "$LOCK_WORK/ledger" "$LOCK_WORK/incus.log" "$LOCK_WORK/gate.log"
+mkdir -p "$LOCK_WORK/ledger"
+(
+	cd "$REAL_WC_ROOT" && env -u XPF_HARNESS_RESULT_LOCK_CHECKED \
+		PATH="$LOCK_WORK/bin:$PATH" \
+		XPF_WITH_CLUSTER_TEST_MODE=1 \
+		XPF_WITH_CLUSTER_TEST_ROOT="$REAL_WC_LOCKS" \
+		XPF_CLUSTER_LOCK="$real_loss_lock" \
+		XPF_CLUSTER_OWNER="$real_loss_owner" \
+		XPF_CLUSTER_EPOCH="$real_loss_epoch" \
+		XPF_CLUSTER_LOCK_HELD="${real_loss_lock}:$$" \
+		XPF_CLUSTER_APT_QUIET=1 \
+		STUB_APT_MODE=quiet \
+		XPF_EXE_READBACK_TRIES=1 \
+		BPFRX_CLUSTER_ENV="test/incus/loss-userspace-cluster.env" \
+		STUB_INCUS_LOG="$LOCK_WORK/incus.log" \
+		STUB_GATE_LOG="$LOCK_WORK/gate.log" \
+		STUB_XPFD_SHA="$lock_xpfd_sha" \
+		STUB_HELPER_SHA="$lock_helper_sha" \
+		bash "$REAL_WC_ROOT/test/incus/harness-result.sh" run \
+			--gate test-failover --adapter smoke-cells --env loss-userspace-cluster --cluster \
+			--node loss:xpf-userspace-fw0 --node-peer loss:xpf-userspace-fw1 \
+			--build-exe "$LOCK_WORK/xpfd" --ledger "$LOCK_WORK/ledger" \
+			-- "$LOCK_WORK/fake-gate.sh" >"$LOCK_WORK/real-19114-quiet.out" 2>&1
+)
+rc_19114_quiet=$?
+epoch_after=$(cat "$real_loss_epoch")
+if [[ "$rc_19114_quiet" == "0" && "$epoch_after" == "epoch-sentinel-17302" &&
+	"$(_17302_row_field verdict)" == "PASS" && "$(_17302_row_field exe_check)" == "MATCH" ]]; then
+	ok "#17302/#19165/#19114: matching re-entrant cell with quiet apt passes lock-free without bumping epoch"
+else
+	bad "#17302/#19165/#19114: quiet re-entrant control failed: rc=$rc_19114_quiet epoch='$epoch_after' verdict=$(_17302_row_field verdict) out='$(tr '\n' '|' <"$LOCK_WORK/real-19114-quiet.out")'"
 fi
 
 # 10g. harness_exe_scope as a table. The three cells above drive it through the

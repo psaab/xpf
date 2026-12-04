@@ -1366,24 +1366,45 @@ harness_result_run() {
 	# harness-result.sh read back the running binaries, letting a sibling lane
 	# deploy in between and turn a valid run into exe_check=MISMATCH (VOID).
 	# Re-exec through with-cluster.sh when XPF_CLUSTER_LOCK_HELD does not name
-	# a live ancestor cell; already-locked cells (e.g. cluster-deploy-and-gate
-	# or an outer with-cluster.sh) pass through lock-free.
+	# a live ancestor cell; external already-locked cells (e.g.
+	# cluster-deploy-and-gate or an outer with-cluster.sh) still run
+	# with-cluster.sh's lock-free re-entrant preflight (`-- true`) so #19165
+	# cross-cluster lock-vs-env refusal and #19114 XPF_CLUSTER_APT_QUIET=1
+	# cannot be bypassed.
 	if [[ "$mode" == "cluster" ]]; then
 		if ! declare -F xpf_cluster_lock_held >/dev/null; then
-			# shellcheck disable=SC1091
-			source "$HARNESS_RESULT_DIR/cluster-lock.sh" || {
-				_hr_warn "run: cannot source $HARNESS_RESULT_DIR/cluster-lock.sh — refusing unlocked cluster run (#17302)"
+			local cluster_lock="${HARNESS_RESULT_DIR}/cluster-lock.sh"
+			if [[ ! -r "$cluster_lock" ]]; then
+				_hr_warn "run: $cluster_lock is missing or unreadable — refusing unlocked cluster run (#17302)"
+				return 2
+			fi
+			# shellcheck disable=SC1090
+			source "$cluster_lock" || {
+				_hr_warn "run: cannot source $cluster_lock — refusing unlocked cluster run (#17302)"
 				return 2
 			}
 		fi
+		local with_cluster="${HARNESS_RESULT_DIR}/with-cluster.sh"
+		if [[ ! -x "$with_cluster" ]]; then
+			_hr_warn "run: $with_cluster is missing or not executable — refusing unlocked cluster run (#17302)"
+			return 2
+		fi
 		if ! xpf_cluster_lock_held; then
-			local with_cluster="${HARNESS_RESULT_DIR}/with-cluster.sh"
-			if [[ ! -x "$with_cluster" ]]; then
-				_hr_warn "run: $with_cluster is missing or not executable — refusing unlocked cluster run (#17302)"
-				return 2
-			fi
 			local self_script="${HARNESS_RESULT_DIR}/${BASH_SOURCE[0]##*/}"
-			exec "$with_cluster" "harness-result ${gate}" -- bash "$self_script" run "${orig_args[@]}"
+			if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+				XPF_HARNESS_RESULT_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
+					exec "$with_cluster" "harness-result ${gate}" -- bash "$self_script" run "${orig_args[@]}"
+			else
+				(
+					XPF_HARNESS_RESULT_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:${BASHPID}" \
+						exec "$with_cluster" "harness-result ${gate}" -- bash "$self_script" run "${orig_args[@]}"
+				)
+				return $?
+			fi
+		elif [[ -n "${XPF_CLUSTER_LOCK_HELD:-}" && "${XPF_HARNESS_RESULT_LOCK_CHECKED:-}" == "${XPF_CLUSTER_LOCK_HELD}" ]]; then
+			unset XPF_HARNESS_RESULT_LOCK_CHECKED
+		else
+			"$with_cluster" "harness-result ${gate}" -- true || return $?
 		fi
 	fi
 

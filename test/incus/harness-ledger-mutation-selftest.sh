@@ -62,17 +62,18 @@ WORK=$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-harness-mutation.X
 [[ -n "$WORK" && -d "$WORK" ]] || { echo "FATAL: work dir not created: '$WORK'" >&2; exit 2; }
 trap 'rm -rf "$WORK"' EXIT
 
-# deploy-lib.sh and cluster-env.sh are staged alongside because
-# harness-result.sh sources them from its OWN directory: deploy-lib.sh for the
-# running-exe readback, cluster-env.sh for the FW0/FW1 names that map node
-# instances to per-node manifest slots (#11845). Without them the staged copy
-# silently degrades every cluster cell to UNAVAILABLE and the positive control
-# reds -- which is the control doing its job, but the cause would be the
-# staging, not the code.
+# deploy-lib.sh, cluster-env.sh, cluster-lock.sh, and with-cluster.sh are
+# staged alongside because harness-result.sh sources/invokes them from its OWN
+# directory: deploy-lib.sh for the running-exe readback, cluster-env.sh for the
+# FW0/FW1 names that map node instances to per-node manifest slots (#11845),
+# and cluster-lock.sh/with-cluster.sh for the #17302 cluster lock cell and
+# re-entrant preflight. Without them the staged copy fails closed or degrades
+# every cluster cell to UNAVAILABLE and the positive control reds -- which is
+# the control doing its job, but the cause would be the staging, not the code.
 cp "$SCRIPT_DIR/ledger_compare.py" "$SCRIPT_DIR/ledger_compare_test.py" \
 	"$SCRIPT_DIR/harness-result.sh" "$SCRIPT_DIR/deploy-lib.sh" \
 	"$SCRIPT_DIR/cluster-env.sh" "$SCRIPT_DIR/cluster-lock.sh" \
-	"$SCRIPT_DIR/with-cluster.sh" "$WORK/" || {
+	"$SCRIPT_DIR/cluster-build-identity.sh" "$SCRIPT_DIR/with-cluster.sh" "$WORK/" || {
 	echo "FATAL: cannot stage the files under mutation" >&2
 	exit 1
 }
@@ -418,6 +419,13 @@ MUTATIONS = {
         "\t\tif false; then",
         "the #17302 cluster lock-cell re-exec: unwrapped --cluster gates "
         "attest outside a #1875 lock cell",
+    ),
+    "cluster-run-skips-reentrant-preflight": (
+        SH_FILE, "sh",
+        '\t\t\t"$with_cluster" "harness-result ${gate}" -- true || return $?',
+        "\t\t\t:",
+        "the #17302 re-entrant with-cluster preflight: external held cells "
+        "bypass #19165 cross-cluster refusal and #19114 apt-quiet checks",
     ),
     "identical-repeat-counted-twice": (
         PY_FILE, "py",
