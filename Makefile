@@ -1583,6 +1583,21 @@ test-shim-ext-parity-lib:
 test-shim-ext-parity-selftest:
 	sh ./test/mutation/selftest-shim-ext-parity-acceptance.sh
 
+# #6923 / #10771: hermetic privilege-contract selftest for the BPF_EXIST
+# cannot-create probe (fake cc and sudo; verifies SKIP 77 without passwordless
+# sudo and `sudo -n` invocation when available; no BPF map, no host sudo).
+# Also runs in `make selftest`.
+.PHONY: test-bpf-exist-selftest test-bpf-exist-probe
+test-bpf-exist-selftest:
+	sh ./test/mutation/selftest-bpf-exist-cannot-create_6923.sh --selftest
+
+# #6923: opt-in live BPF_EXIST cannot-create kernel probe (compiles a small C
+# probe and runs via `sudo -n`; SKIPs 77 without cc or passwordless sudo).
+# Standalone by design (#10771 coord-selftest-sudo: not in `make test`; in
+# `make selftest` only when XPF_SELFTEST_ALLOW_SUDO=1).
+test-bpf-exist-probe:
+	sh ./test/mutation/selftest-bpf-exist-cannot-create_6923.sh
+
 # #8136: the WHOLE test/incus Python suite. Before this, the only target that
 # ran any of it passed a LITERAL filename as the discovery pattern, so 1 of 21
 # files ran and the other 20 were executed by nothing — long enough for real
