@@ -2601,6 +2601,18 @@ type IPsecTrafficSelector struct {
 	RemoteIP string
 }
 
+// MarshalJSON redacts any credential embedded in InlineEndpoints on JSON
+// render (#6733/#17252). RedactURL leaves ordinary IPs and hostnames
+// untouched while failing closed if a credential-bearing URL ever reaches
+// InlineEndpoints on a tolerant load. Value receiver matches PKICAProfile so
+// both IPsecVPN and *IPsecVPN are covered; the alias preserves every field.
+func (v IPsecVPN) MarshalJSON() ([]byte, error) {
+	type alias IPsecVPN
+	out := alias(v)
+	out.InlineEndpoints = redactURLSlice(out.InlineEndpoints)
+	return json.Marshal(out)
+}
+
 // IPsecVPN defines an IPsec VPN tunnel.
 type IPsecVPN struct {
 	Name string

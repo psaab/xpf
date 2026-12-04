@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -323,6 +324,46 @@ func TestIPsecEndpointHelpersDoNotAliasBackingSlices17252(t *testing.T) {
 	_ = append(gotInline, "192.0.2.89")
 	if !reflect.DeepEqual(vpn.InlineEndpoints, []string{"203.0.113.1", "203.0.113.2"}) {
 		t.Fatalf("ResolveVPNGateway aliased vpn.InlineEndpoints: %v", vpn.InlineEndpoints)
+	}
+}
+
+// TestIPsecVPNMarshalJSONRedactsInlineEndpoints17252 pins that IPsecVPN.MarshalJSON
+// leaves ordinary peer IPs/hostnames untouched, redacts credential-bearing URLs
+// without mutating the backing slice, and covers both value and pointer forms.
+func TestIPsecVPNMarshalJSONRedactsInlineEndpoints17252(t *testing.T) {
+	const secret = "SECRET17252JSON"
+	orig := []string{
+		"198.51.100.1",
+		"vpn.example.com",
+		"https://user:" + secret + "@peer.example.com/ike?token=" + secret,
+	}
+	vpn := IPsecVPN{
+		Name:            "site",
+		InlineEndpoints: append([]string(nil), orig...),
+	}
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{name: "value", val: vpn},
+		{name: "pointer", val: &vpn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.val)
+			if err != nil {
+				t.Fatalf("json.Marshal(%s): %v", tc.name, err)
+			}
+			body := string(raw)
+			if strings.Contains(body, secret) {
+				t.Fatalf("json.Marshal(%s) leaked secret in %s", tc.name, body)
+			}
+			if !strings.Contains(body, `"198.51.100.1"`) || !strings.Contains(body, `"vpn.example.com"`) {
+				t.Fatalf("json.Marshal(%s) unexpectedly altered ordinary endpoints: %s", tc.name, body)
+			}
+		})
+	}
+	if !reflect.DeepEqual(vpn.InlineEndpoints, orig) {
+		t.Fatalf("MarshalJSON mutated vpn.InlineEndpoints: got %v, want %v", vpn.InlineEndpoints, orig)
 	}
 }
 

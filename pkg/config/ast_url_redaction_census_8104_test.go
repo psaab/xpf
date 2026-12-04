@@ -129,6 +129,13 @@ var astLeafForRedactedField = map[string]astLeafClaim{
 	"PKICAProfile.CRLURL": {
 		set: `set security pki ca-profile c1 revocation-check crl url "%s"`,
 	},
+	"IPsecVPN.InlineEndpoints": {
+		set: `set security ipsec vpn v1 ike gateway "%s"`,
+		accepted: "security ipsec vpn <name> ike gateway holds an IKE gateway object name or " +
+			"legacy inline peer IP/hostname list (IsUsableIPsecEndpointList admits only literal " +
+			"IPs and bare hostnames, never URLs); MarshalJSON redacts InlineEndpoints as " +
+			"defense-in-depth for direct structs and the #6733 URL-shaped field census",
+	},
 }
 
 // discoverTypedURLRedactionSites returns "Type.Field" for every URL-redaction
