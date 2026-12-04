@@ -3,6 +3,7 @@ package networkd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -103,10 +104,12 @@ func TestRenderLinkRefusals17042(t *testing.T) {
 // #19006: capture slog.Default() for the duration of this test so the
 // expected fail-closed WARN from the blocked-directory case below does not
 // print a raw `rename .../.10-xpf-ge-0-0-4.link.tmp-... .../10-xpf-ge-0-0-4.link:
-// file exists` line to package stderr. Because this file sorts last in
-// pkg/networkd, an uncaptured WARN landed directly above `FAIL` whenever an
-// unrelated earlier test failed in a non-verbose `go test ./pkg/networkd`
-// run, making a passing negative check look like a temp-file rename failure.
+// file exists` line to package stderr. TestWriteUnitIfChanged17042 is the
+// sole test touching 10-xpf-ge-0-0-4.link and emitting that uncaptured
+// writeIfChanged rename-EEXIST WARN, so whenever an unrelated earlier test
+// failed in a non-verbose `go test ./pkg/networkd` run, Go flushed stderr
+// with that WARN visible right above `FAIL`, making a passing negative check
+// look like a temp-file rename failure.
 func TestWriteUnitIfChanged17042(t *testing.T) {
 	var logBuf bytes.Buffer
 	prevLog := slog.Default()
@@ -166,26 +169,68 @@ func TestWriteUnitIfChanged17042(t *testing.T) {
 // TestWriteUnitIfChangedConcurrentWriters19006 pins #19006: concurrent
 // WriteUnitIfChanged calls targeting the same .link file in the same
 // directory never collide on temp-file names (fsatomic uses os.CreateTemp
-// with a random suffix, not PID) and never fail atomic replacement with
-// file exists, leaving zero leaked temp files and a non-torn final body.
+// with a random suffix, not PID), never fail atomic replacement with
+// file exists, never expose a torn or partial file to a concurrent reader,
+// and leave only the target .link file in the directory (zero leaked temps).
 func TestWriteUnitIfChangedConcurrentWriters19006(t *testing.T) {
 	prevLog := slog.Default()
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 	t.Cleanup(func() { slog.SetDefault(prevLog) })
 
 	dir := t.TempDir()
+	targetName := FilePrefix + "ge-0-0-4.link"
+	targetPath := filepath.Join(dir, targetName)
 	const (
 		workers = 16
 		iters   = 25
 		bodyA   = "[Match]\nOriginalName=enp8s0\n\n[Link]\nName=ge-0-0-4\nMTUBytes=1500\n"
-		bodyB   = "[Match]\nOriginalName=enp8s0\n\n[Link]\nName=ge-0-0-4\nMTUBytes=9000\n"
+		bodyB   = "[Match]\nOriginalName=enp8s0\n\n[Link]\nName=ge-0-0-4\nMTUBytes=9000\n" +
+			"Description=xpf-concurrent-atomic-rename-distinct-length-payload-line-1\n" +
+			"Description=xpf-concurrent-atomic-rename-distinct-length-payload-line-2\n" +
+			"Description=xpf-concurrent-atomic-rename-distinct-length-payload-line-3\n"
 	)
 
 	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
+		wg         sync.WaitGroup
+		readerWG   sync.WaitGroup
+		mu         sync.Mutex
+		errs       []error
+		readErrs   []string
+		goodReads  int
+		stopReader = make(chan struct{})
 	)
+
+	// Concurrent reader polling while writers replace the file; a non-atomic
+	// truncate+write mutant exposes an empty or partial body here.
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		for {
+			b, err := os.ReadFile(targetPath)
+			if err == nil {
+				s := string(b)
+				if s != bodyA && s != bodyB {
+					mu.Lock()
+					readErrs = append(readErrs, fmt.Sprintf("torn/unexpected read (len=%d): %q", len(s), s))
+					mu.Unlock()
+				} else {
+					mu.Lock()
+					goodReads++
+					mu.Unlock()
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				mu.Lock()
+				readErrs = append(readErrs, "unexpected read error: "+err.Error())
+				mu.Unlock()
+			}
+			select {
+			case <-stopReader:
+				return
+			default:
+			}
+		}
+	}()
+
 	start := make(chan struct{})
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -207,18 +252,34 @@ func TestWriteUnitIfChangedConcurrentWriters19006(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	close(stopReader)
+	readerWG.Wait()
 
 	if len(errs) != 0 {
 		t.Fatalf("concurrent WriteUnitIfChanged produced %d error(s), first: %v", len(errs), errs[0])
 	}
-	data, err := os.ReadFile(filepath.Join(dir, FilePrefix+"ge-0-0-4.link"))
+	if len(readErrs) != 0 {
+		t.Fatalf("concurrent reader observed %d torn/failed read(s), first: %s", len(readErrs), readErrs[0])
+	}
+	if goodReads == 0 {
+		t.Fatalf("concurrent reader observed 0 completed reads during %d writes", workers*iters)
+	}
+	data, err := os.ReadFile(targetPath)
 	if err != nil {
 		t.Fatalf("read final .link file: %v", err)
 	}
 	if string(data) != bodyA && string(data) != bodyB {
 		t.Fatalf("final .link file has torn/unexpected content: %q", string(data))
 	}
-	if temps, err := filepath.Glob(filepath.Join(dir, ".*.tmp-*")); err != nil || len(temps) != 0 {
-		t.Fatalf("leaked temp files after concurrent writes: temps=%v err=%v", temps, err)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	if len(entries) != 1 || entries[0].Name() != targetName {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("dir entries after concurrent writes = %v, want only [%s] (leaked temp files)", names, targetName)
 	}
 }
