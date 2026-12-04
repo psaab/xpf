@@ -150,11 +150,12 @@ var (
 	rustIdentRe9428       = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 )
 
-// braceBody9428 returns the text between the `{` at open and its matching `}`,
-// skipping `//` line comments so a brace in a comment cannot unbalance it.
-func braceBody9428(src string, open int) (string, bool) {
+// braceBodyRange9428 returns the text between the `{` at open and its matching
+// `}`, plus the index of the closing `}`, skipping `//` line comments so a
+// brace in a comment cannot unbalance it.
+func braceBodyRange9428(src string, open int) (string, int, bool) {
 	if open < 0 || open >= len(src) || src[open] != '{' {
-		return "", false
+		return "", -1, false
 	}
 	depth := 0
 	for i := open; i < len(src); i++ {
@@ -170,11 +171,18 @@ func braceBody9428(src string, open int) (string, bool) {
 		case '}':
 			depth--
 			if depth == 0 {
-				return src[open+1 : i], true
+				return src[open+1 : i], i, true
 			}
 		}
 	}
-	return "", false
+	return "", -1, false
+}
+
+// braceBody9428 returns the text between the `{` at open and its matching `}`,
+// skipping `//` line comments so a brace in a comment cannot unbalance it.
+func braceBody9428(src string, open int) (string, bool) {
+	body, _, ok := braceBodyRange9428(src, open)
+	return body, ok
 }
 
 func stripRustLineComments9428(s string) string {
@@ -271,8 +279,14 @@ func rustKeyWire9428(rust string) (fields []string, wire map[string]string, live
 		if loc[2] >= 0 { // `struct PendingPoolAllocator {` / `impl PendingPoolAllocator {`
 			continue
 		}
-		body, ok := braceBody9428(rust, loc[1]-1)
+		body, closeIdx, ok := braceBodyRange9428(rust, loc[1]-1)
 		if !ok {
+			continue
+		}
+		// #17877 (c1313abd1d): a temporary `PendingPoolAllocator { ... }.charge()`
+		// computes budget charge for a retained draining allocator and is never
+		// stored in `pendings` or passed to `key_for` / `allocator_key_for`.
+		if strings.HasPrefix(strings.TrimSpace(rust[closeIdx+1:]), ".charge()") {
 			continue
 		}
 		inLoop := loc[0] >= loopStart && loc[0] < loopStart+loopLen
@@ -400,6 +414,21 @@ func rustKeyWire9428(rust string) (fields []string, wire map[string]string, live
 			"LIVENESS: expected the three #16840 no-translation 0/0 aliases, found %d", zeroAliasCalls))
 	}
 
+	// #17877 (c1313abd1d): `previous_drain_allocator_key` passes
+	// `self.pool_allocator.port_low` / `self.pool_allocator.port_high` to key
+	// a previously constructed allocator by its actual built range. Confirm
+	// `PendingPoolAllocator::build_range` still derives that range solely from
+	// `(0, 0)` (no-translation alias) or `(self.port_low, self.port_high)`.
+	buildRangeRe := regexp.MustCompile(`fn\s+build_range\s*\(\s*&self\s*\)\s*->\s*\(\s*u16\s*,\s*u16\s*\)\s*\{`)
+	buildRangeTracesPending := false
+	if loc := buildRangeRe.FindStringIndex(rust); loc != nil {
+		if brBody, ok := braceBody9428(rust, loc[1]-1); ok {
+			brClean := stripRustLineComments9428(brBody)
+			buildRangeTracesPending = strings.Contains(brClean, "(self.port_low, self.port_high)") &&
+				strings.Contains(brClean, "(0, 0)")
+		}
+	}
+
 	for _, f := range fields {
 		if rf, ok := keyRule[f]; ok {
 			w, why := resolveOrigin(origin{"rule", rf})
@@ -432,6 +461,13 @@ func rustKeyWire9428(rust string) (fields []string, wire map[string]string, live
 				if len(origins) == 0 {
 					liveness = append(liveness, fmt.Sprintf(
 						"LIVENESS: call at line %d passes `%s`, and no PendingPoolAllocator construction sets it", line, arg))
+				}
+			case strings.HasPrefix(arg, "self.pool_allocator.") && buildRangeTracesPending:
+				field := strings.TrimPrefix(arg, "self.pool_allocator.")
+				if (field == "port_low" || field == "port_high") && len(pendingOrigins[field]) > 0 {
+					origins = pendingOrigins[field]
+				} else {
+					origins = []origin{{"unresolved", fmt.Sprintf("argument `%s` at line %d", arg, line)}}
 				}
 			case strings.HasPrefix(arg, "self.") && len(pendingOrigins[strings.TrimPrefix(arg, "self.")]) > 0:
 				origins = pendingOrigins[strings.TrimPrefix(arg, "self.")]

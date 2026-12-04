@@ -112,9 +112,10 @@ var scanPrimitives = map[string]bool{
 // TestScanCarriersReallyWalk below binds each one against its source
 // rather than trusting the name.
 var scanCarriers = map[string]bool{
-	"RenderSourceRuleDetail": true,
-	"RenderDestRuleDetail":   true,
-	"RenderPersistentDetail": true,
+	"RenderSourceRuleDetail":            true,
+	"RenderSourceRuleDetailWithRuntime": true,
+	"RenderDestRuleDetail":              true,
+	"RenderPersistentDetail":            true,
 }
 
 // sessionWalkAcquirers are the receiver spellings that count as taking the
@@ -436,41 +437,66 @@ func TestScanDetectorSparesTheKnownFalseHits7294(t *testing.T) {
 func TestScanCarriersReallyWalk7294(t *testing.T) {
 	root := repoRoot(t)
 	byName := parsePackageFacts(t, filepath.Join(root, "pkg/natshow"))
-	// walkSessionValues is where pkg/natshow actually touches the table.
-	walker := ""
+	// Walk transitively within pkg/natshow: walkSessionEntries is the single
+	// primitive caller (#17737), walkSessionValues wraps it for value-only
+	// renderers, and RenderSourceRuleDetail / RenderSourceRuleDetailWithRuntime
+	// delegate through renderSourceRuleDetail (#16547).
+	reachesScan := map[string]bool{}
 	for name, fns := range byName {
 		for _, f := range fns {
 			for _, s := range f.scans {
 				if scanPrimitives[s] {
-					walker = name
+					reachesScan[name] = true
 				}
 			}
 		}
 	}
-	if walker == "" {
+	if len(reachesScan) == 0 {
 		t.Fatal("no function in pkg/natshow calls a scan primitive; the scanCarriers " +
 			"allowlist now names functions that do not walk")
 	}
-	for carrier := range scanCarriers {
-		fns, ok := byName[carrier]
-		if !ok {
-			t.Errorf("scanCarriers names %q but pkg/natshow has no such function", carrier)
-			continue
-		}
-		reaches := false
-		for _, f := range fns {
-			if f.callees[walker] {
-				reaches = true
+	for changed := true; changed; {
+		changed = false
+		for name, fns := range byName {
+			if reachesScan[name] {
+				continue
 			}
-			for _, s := range f.scans {
-				if scanPrimitives[s] {
-					reaches = true
+			for _, f := range fns {
+				for callee := range f.callees {
+					if reachesScan[callee] {
+						reachesScan[name] = true
+						changed = true
+						break
+					}
+				}
+				if reachesScan[name] {
+					break
 				}
 			}
 		}
-		if !reaches {
-			t.Errorf("scanCarriers names %q but it does not reach %s; the entry covers nothing",
-				carrier, walker)
+	}
+	for carrier := range scanCarriers {
+		if _, ok := byName[carrier]; !ok {
+			t.Errorf("scanCarriers names %q but pkg/natshow has no such function", carrier)
+			continue
 		}
+		if !reachesScan[carrier] {
+			t.Errorf("scanCarriers names %q but it does not reach a scan primitive in pkg/natshow; the entry covers nothing",
+				carrier)
+		}
+	}
+	// Bidirectional completeness: every exported pkg/natshow function that
+	// transitively reaches a scan primitive must be registered in scanCarriers
+	// so a new wrapper (like #16547's RenderSourceRuleDetailWithRuntime) cannot
+	// silently slip past TestEverySessionScanSurfaceIsAdmitted7294.
+	var missing []string
+	for name := range reachesScan {
+		if ast.IsExported(name) && !scanCarriers[name] {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(missing)
+	for _, name := range missing {
+		t.Errorf("pkg/natshow.%s transitively reaches a scan primitive but is missing from scanCarriers", name)
 	}
 }

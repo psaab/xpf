@@ -1,11 +1,11 @@
 {
-  "version": 54,
+  "version": 77,
   "generation": 0,
   "generated_at": "1970-01-01T00:00:00Z",
   "summary": {
     "host_name": "",
     "dataplane_type": "",
-    "interface_count": 2,
+    "interface_count": 5,
     "zone_count": 1,
     "policy_count": 0,
     "scheduler_count": 0,
@@ -29,7 +29,7 @@
   "zones": [
     {
       "name": "trust",
-      "id": 50675,
+      "id": 2868932339,
       "host_inbound_configured": true
     }
   ],
@@ -199,6 +199,13 @@
             "ge-0/0/6": true
           },
           "TCPRst": false,
+          "ApplicationTracking": false,
+          "SourceIdentityLog": false,
+          "EnableReverseReroute": false,
+          "UnidirectionalRefresh": false,
+          "AdvancePBRProfile": "",
+          "AdvancedConnectionTracking": null,
+          "WhiteList": null,
           "AddressBook": null
         }
       },
@@ -223,6 +230,7 @@
         "Mode": "",
         "Format": "",
         "SourceInterface": "",
+        "SourceAddress": "",
         "Streams": null,
         "Report": false,
         "Profiles": null
@@ -238,6 +246,8 @@
         "AllowDNSReply": false,
         "AllowEmbeddedICMP": false,
         "AllowUnstampedFabricIngress": false,
+        "RequireAuthenticatedFabricStamps": false,
+        "DropForeignSessionHits": false,
         "GREPerformanceAcceleration": false,
         "PowerModeDisable": false,
         "SynFloodProtectionMode": "",
@@ -257,6 +267,7 @@
         "FTPDisable": false,
         "SIPDisable": false,
         "TFTPDisable": false,
+        "PPTPDisable": false,
         "UnsupportedProtos": null
       },
       "IPsec": {
@@ -267,6 +278,7 @@
         "Policies": null,
         "VPNs": null
       },
+      "PKI": null,
       "DynamicAddress": {
         "FeedServers": null,
         "AddressBindings": null
@@ -311,7 +323,9 @@
                 "10.55.0.1/24"
               ],
               "PrimaryAddress": "",
+              "PrimaryAddressV6": "",
               "PreferredAddress": "",
+              "PreferredAddressV6": "",
               "MTU": 0,
               "DHCP": false,
               "DHCPOptions": null,
@@ -344,7 +358,9 @@
                 "10.55.100.1/24"
               ],
               "PrimaryAddress": "",
+              "PrimaryAddressV6": "",
               "PreferredAddress": "",
+              "PreferredAddressV6": "",
               "MTU": 0,
               "DHCP": false,
               "DHCPOptions": null,
@@ -402,7 +418,9 @@
                 "10.56.0.1/24"
               ],
               "PrimaryAddress": "",
+              "PrimaryAddressV6": "",
               "PreferredAddress": "",
+              "PreferredAddressV6": "",
               "MTU": 0,
               "DHCP": false,
               "DHCPOptions": null,
@@ -528,12 +546,15 @@
       "NameServers": null,
       "NTPServers": null,
       "NTPServerOptions": null,
+      "NTPPeers": null,
+      "NTPPeerOptions": null,
       "NTPServerKeyIDs": null,
       "NTPThreshold": 0,
       "NTPThresholdAction": "",
       "NoRedirects": false,
       "BackupRouter": "",
       "BackupRouterDst": "",
+      "BackupRouterDsts": null,
       "Lo0FilterInputV4": "",
       "Lo0FilterInputV6": "",
       "DataplaneType": "",

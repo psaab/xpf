@@ -138,6 +138,10 @@ func TestJunosHostResidualPathsRemainWarned6612(t *testing.T) {
 		// terminalFallback marks scoped permits whose direct kernel rules now
 		// include a terminal default deny but still retain a userspace warning.
 		terminalFallback bool
+		// emptyPermitTerminalDeny marks an authored permit whose match domain
+		// is empty (emits no RETURN in either family) yet since #14349 still
+		// retains a fail-closed terminal default deny in both v4 and v6.
+		emptyPermitTerminalDeny bool
 	}{
 		{
 			name:       "scheduler-gated deny (time-windowed, cannot be a static rule)",
@@ -228,8 +232,9 @@ func TestJunosHostResidualPathsRemainWarned6612(t *testing.T) {
 			// could not be localised — the other would keep the row green.
 			cmds: concat(residualBase, policy("dstx-permit", "any", "any", "any", "permit"),
 				[]string{"set security policies from-zone untrust to-zone junos-host policy dstx-permit match destination-address-excluded"}),
-			flip:      concat(residualBase, policy("dstx-permit", "any", "any", "any", "permit")),
-			flipRules: false,
+			flip:                    concat(residualBase, policy("dstx-permit", "any", "any", "any", "permit")),
+			flipRules:               false,
+			emptyPermitTerminalDeny: true,
 		},
 		{
 			name:             "source-restricted permit (return plus terminal default deny)",
@@ -259,6 +264,24 @@ func TestJunosHostResidualPathsRemainWarned6612(t *testing.T) {
 				}
 				if len(p.RulesV6) != 1 || !terminal(p.RulesV6[0]) {
 					t.Errorf("v6 rules = %+v, want terminal default deny for the unpermitted family", p.RulesV6)
+				}
+			} else if row.emptyPermitTerminalDeny {
+				// #14349 (9d3f908f05): an authored permit with an empty match
+				// domain emits no RETURN in either family, yet retains the
+				// fail-closed terminal default DROP in both v4 and v6.
+				progs := BuildJunosHostPrograms(cfg)
+				if len(progs) != 1 {
+					t.Fatalf("want one representable ingress program, got %+v", progs)
+				}
+				p := progs[0]
+				terminal := func(r config.JunosHostDenyRule) bool {
+					return r.Verdict == config.JunosHostDrop && r.SrcAny && r.DstAny
+				}
+				if len(p.RulesV4) != 1 || !terminal(p.RulesV4[0]) {
+					t.Errorf("v4 rules = %+v, want only terminal default deny (no permit return)", p.RulesV4)
+				}
+				if len(p.RulesV6) != 1 || !terminal(p.RulesV6[0]) {
+					t.Errorf("v6 rules = %+v, want only terminal default deny (no permit return)", p.RulesV6)
 				}
 			} else if n := residualRuleCount(cfg); n != 0 {
 				t.Errorf("unrepresentable residual rendered %d kernel rule(s); it must emit NOTHING",

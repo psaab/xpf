@@ -273,6 +273,9 @@ func TestJunosHostIngressScopeCoverage6619(t *testing.T) {
 		{
 			// The VLAN subunit is a distinct device; unit 0 is explicitly in
 			// both zoneB and vrA, so the parent master and .50 stay covered.
+			// #11061 rejects mixed-routing zones on strict commits (same legacy
+			// shape as row 3 above), so persisted configs reach this runtime
+			// projection through tolerant load.
 			name:       "explicit parent unit enslaved, subunit is not — both scopes stay enforceable",
 			zone:       "zoneB",
 			policyName: "denyB",
@@ -284,10 +287,11 @@ func TestJunosHostIngressScopeCoverage6619(t *testing.T) {
 					"set routing-instances vrA interface ge-0/0/1.0",
 				},
 				vrfScopeDeny("zoneB", "denyB")),
-			wantScoped:    []string{"ge-0-0-1.50", "vrf-vrA"},
-			wantDirect:    []string{"ge-0-0-1.50"},
-			wantVRFScopes: []config.HostInboundVRFIngressScope{{Master: "vrf-vrA", Slaves: []string{"ge-0-0-1"}}},
-			wantRules:     true,
+			compileLenient: true,
+			wantScoped:     []string{"ge-0-0-1.50", "vrf-vrA"},
+			wantDirect:     []string{"ge-0-0-1.50"},
+			wantVRFScopes:  []config.HostInboundVRFIngressScope{{Master: "vrf-vrA", Slaves: []string{"ge-0-0-1"}}},
+			wantRules:      true,
 		},
 		{
 			// A bare routing-instance member fans down to every configured unit

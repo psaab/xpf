@@ -381,7 +381,7 @@ func TestOwnerRGExportRejectsOversizedDataPage9344(t *testing.T) {
 // charged for every delta.
 func TestOwnerRGExportCompletesSixWorkerWindow15161(t *testing.T) {
 	m, _, sock := pagingManager9344(t, MinProtocolOwnerRGExportPaging)
-	const pages = 48 // 48 * 8192 = 393216 = 6 * 65536 forward deltas
+	const pages = (6 * 65536) / ownerRGExportPageDeltas // 393216 = 6 * 65536 forward deltas
 	replies := make([]pageReply9344, pages)
 	for i := range pages - 1 {
 		replies[i] = pageReply9344{deltas: ownerRGExportPageDeltas, more: true}
@@ -411,7 +411,7 @@ func TestOwnerRGExportCompletesSixWorkerWindow15161(t *testing.T) {
 // ErrOwnerRGExportIncomplete with zero collected.
 func TestOwnerRGExportStreamsSixteenWorkerWindow16515(t *testing.T) {
 	m, _, sock := pagingManager9344(t, MinProtocolOwnerRGExportPaging)
-	const pages = 128 // 128 * 8192 = 1048576 = 16 * 65536 forward deltas
+	const pages = (16 * 65536) / ownerRGExportPageDeltas // 1048576 = 16 * 65536 forward deltas
 	replies := make([]pageReply9344, pages)
 	for i := range pages - 1 {
 		replies[i] = pageReply9344{deltas: ownerRGExportPageDeltas, more: true}

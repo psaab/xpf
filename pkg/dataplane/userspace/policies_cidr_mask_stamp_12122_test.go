@@ -70,8 +70,22 @@ func publishCIDRMaskSchedulerSnapshot12122(t *testing.T, cfg *config.Config) *Co
 		}
 		defer conn.Close()
 		var req ControlRequest
-		if err := json.NewDecoder(conn).Decode(&req); err != nil {
+		var wire struct {
+			*ControlRequest
+			Snapshot *struct {
+				*ConfigSnapshot
+				Config json.RawMessage `json:"config"`
+			} `json:"snapshot"`
+		}
+		wire.ControlRequest = &req
+		if err := json.NewDecoder(conn).Decode(&wire); err != nil {
 			return
+		}
+		// The real helper ignores snapshot.config. Decode it as raw JSON so
+		// redacted IPsec PSKs (#14139) are not fed to Secret.UnmarshalJSON,
+		// matching overlayControlServer (#18894).
+		if wire.Snapshot != nil {
+			req.Snapshot = wire.Snapshot.ConfigSnapshot
 		}
 		reqCh <- req
 		_ = json.NewEncoder(conn).Encode(ControlResponse{

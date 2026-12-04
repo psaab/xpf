@@ -536,7 +536,13 @@ func TestRetryDebtRetryConvergesAndSteadies9642(t *testing.T) {
 	if retryBody.Generation != 9 {
 		t.Fatalf("retry published generation %d, want 9 (the debt, not a fresh build)", retryBody.Generation)
 	}
-	wantHash, ok1 := snapshotContentHash(attempted)
+	// #15937 (348f6a291d): an empty-policy full-build retry re-marks
+	// ClearPolicies=true on the wire before sending (spent back to false after
+	// the send), and snapshotContentHash intentionally covers ClearPolicies.
+	if !retryBody.ClearPolicies {
+		t.Fatal("empty-policy full-build retry did not carry #15937 ClearPolicies authorization")
+	}
+	wantHash, ok1 := snapshotContentHashWithClear(attempted, true)
 	gotHash, ok2 := snapshotContentHash(&retryBody)
 	if !ok1 || !ok2 || wantHash != gotHash {
 		t.Fatal("retry published different content than the attempted snapshot")

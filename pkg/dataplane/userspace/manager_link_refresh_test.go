@@ -200,8 +200,16 @@ func TestInterfaceLinkRefreshTracksBindOnlyTunnelNetdev11530(t *testing.T) {
 	index = 0
 	setLink(index, mtu)
 	published, err := m.RefreshInterfaceRowsForLink(cfg, linuxName)
-	if err != nil || !published || len(m.lastSnapshot.Interfaces) != 0 {
-		t.Fatalf("tunnel DELLINK refresh = (%t, %v), rows=%+v; want published empty snapshot",
+	// #15946 H44-02 (d1ea69f9aa): on-demand SecureTunnel rows with build-time
+	// ifindex 0 are intentionally retained across revalidation with Ifindex=0,
+	// MTU=0, EgressZone="", and LinkUp=false so the helper sees the cleared
+	// link rather than dropping the on-demand tunnel identity.
+	deletedRow, deletedOK := rowByName7949(m.lastSnapshot.Interfaces, unitRef)
+	if err != nil || !published || len(m.lastSnapshot.Interfaces) != 1 || !deletedOK ||
+		deletedRow.LinuxName != linuxName || deletedRow.Ifindex != 0 || deletedRow.MTU != 0 ||
+		!deletedRow.SecureTunnel || deletedRow.Zone != "vpn" || deletedRow.EgressZone != "" ||
+		deletedRow.LinkUp == nil || *deletedRow.LinkUp {
+		t.Fatalf("tunnel DELLINK refresh = (%t, %v), rows=%+v; want published zero-ifindex SecureTunnel row (LinkUp=false)",
 			published, err, m.lastSnapshot.Interfaces)
 	}
 	if !m.InterfaceLinkNameRelevant(linuxName) || m.InterfaceLinkRefreshTriggerName() != linuxName {

@@ -305,14 +305,18 @@ func TestCapFlagIsWiredEndToEnd9054(t *testing.T) {
 	}
 
 	// 3. The NoRoute arm calls the adjudication helper, which in turn calls
-	// the gated policy entry point. The call moved out of poll_descriptor/mod.rs
-	// when the helper was extracted; assert both ends of that delegation.
+	// the gated policy entry point. #12906 (cbfd9969b2) extracted the helper
+	// out of poll_descriptor/mod.rs, #17031 (63a975baa9) consolidated it into
+	// poll_descriptor/transit_policy.rs as transit_policy_adjudication, and
+	// #17303 (3d20d46968) added an earlier one-line debug-counter match arm,
+	// so anchor on the block arm `ForwardingDisposition::NoRoute => {` and
+	// assert both ends of the delegation.
 	poll := read("userspace-dp/src/afxdp/poll_descriptor/mod.rs")
-	const noRouteArm = "ForwardingDisposition::NoRoute =>"
-	noRouteStart := strings.Index(poll, noRouteArm)
-	if noRouteStart < 0 {
-		t.Fatal("poll_descriptor/mod.rs has no NoRoute arm; the census has no positive control")
+	const noRouteArm = "ForwardingDisposition::NoRoute => {"
+	if n := strings.Count(poll, noRouteArm); n != 1 {
+		t.Fatalf("poll_descriptor/mod.rs has %d %q arms, want 1; the census cannot stay unambiguous", n, noRouteArm)
 	}
+	noRouteStart := strings.Index(poll, noRouteArm)
 	armBodyStart := noRouteStart + len(noRouteArm)
 	nextArm := regexp.MustCompile(`(?m)^[\t ]+ForwardingDisposition::[A-Za-z0-9_]+[\t ]*=>`).
 		FindStringIndex(poll[armBodyStart:])
@@ -320,12 +324,20 @@ func TestCapFlagIsWiredEndToEnd9054(t *testing.T) {
 		t.Fatal("could not find the end of the NoRoute arm in poll_descriptor/mod.rs")
 	}
 	noRouteBody := poll[armBodyStart : armBodyStart+nextArm[0]]
-	if !strings.Contains(noRouteBody, "noroute_policy_adjudication(") {
-		t.Error("the NoRoute arm does not call noroute_policy_adjudication")
+	if !strings.Contains(noRouteBody, "transit_policy_adjudication(") {
+		t.Error("the NoRoute arm does not call transit_policy_adjudication")
 	}
-	adjudication := read("userspace-dp/src/afxdp/poll_descriptor/noroute_adjudication.rs")
-	if !strings.Contains(adjudication, "forwarding::noroute_policy_denial_gated_at(") {
-		t.Error("noroute_policy_adjudication does not call noroute_policy_denial_gated_at; " +
+	adjudication := read("userspace-dp/src/afxdp/poll_descriptor/transit_policy.rs")
+	fnStart := strings.Index(adjudication, "fn transit_policy_adjudication(")
+	if fnStart < 0 {
+		t.Fatal("transit_policy.rs has no transit_policy_adjudication function")
+	}
+	fnTail := adjudication[fnStart:]
+	if nextMod := strings.Index(fnTail, "\n#[cfg(test)]"); nextMod > 0 {
+		fnTail = fnTail[:nextMod]
+	}
+	if !strings.Contains(fnTail, "forwarding::noroute_policy_denial_gated_at(") {
+		t.Error("transit_policy_adjudication does not call noroute_policy_denial_gated_at; " +
 			"capped and uncapped NoRoute frames would bypass zone policy")
 	}
 
@@ -347,7 +359,7 @@ func TestCapFlagIsWiredEndToEnd9054(t *testing.T) {
 	}
 
 	// POSITIVE CONTROL: prove the reader reaches real source.
-	if !strings.Contains(poll, noRouteArm) || !strings.Contains(adjudication,
+	if !strings.Contains(poll, noRouteArm) || !strings.Contains(fnTail,
 		"forwarding::noroute_policy_denial_gated_at(") {
 		t.Fatal("the census did not find the NoRoute arm and its gated decision call")
 	}

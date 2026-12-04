@@ -41,20 +41,22 @@ const (
 	// export contract. v1 helpers silently truncate at Max and are refused.
 	MinProtocolOwnerRGExportPaging = 2
 
-	// ownerRGExportPageDeltas is the per-page cap.
-	ownerRGExportPageDeltas = 8192
+	// ownerRGExportPageDeltas is the per-page cap. Sized so one worst-case
+	// page (4096 x 2108 B = ~8.2 MiB) keeps >=4x safety margin under
+	// MaxControlResponseBytes (64 MiB).
+	ownerRGExportPageDeltas = 4096
 
 	// ownerRGExportEstimatedDeltaBytes conservatively mirrors the measured
 	// worst-case JSON sizing (the test reflects the current wire schema). It
 	// sizes ONE page against MaxControlResponseBytes; it must NOT be charged
 	// against retained deltas (#15161/#16515), because retained form is no
 	// longer []SessionDeltaInfo at all.
-	ownerRGExportEstimatedDeltaBytes = 1863 // #11064 ICMP, #11070 ingress/rule-ID, #12187 source-NAT provenance; reflected worst-case 1863 (TestOwnerRGExportPageFitsTheResponseCap9344)
+	ownerRGExportEstimatedDeltaBytes = 2108 // #11064 ICMP, #11070 ingress/rule-ID, #12187 source-NAT provenance, #13965 PPTP call-id, #15176 nat-scope, #17780 app-timeout-stated, #18927 forward-wire-alias; reflected worst-case 2108 (TestOwnerRGExportPageFitsTheResponseCap9344)
 	// maxOwnerRGExportDataPages is the structural data-page bound. Each
 	// kick-visible session can produce one open plus one terminal tombstone
 	// while the window drains: 16 workers * DEFAULT_MAX_SESSIONS * 2 /
-	// 8192 deltas = 512 pages.
-	maxOwnerRGExportDataPages = 512
+	// 4096 deltas = 1024 pages.
+	maxOwnerRGExportDataPages = 1024
 	// One additional request is reserved for the terminal probe when the
 	// final data page filled exactly while the worker ACK still lagged.
 	maxOwnerRGExportPages = maxOwnerRGExportDataPages + 1
@@ -108,9 +110,9 @@ func (f OwnerRGExportPageFunc) OnOwnerRGExportPage(deltas []SessionDeltaInfo) er
 // and keeps applyHelperStatusLocked the single writer in RPC order.
 //
 // #16515: no window-wide []SessionDeltaInfo is retained. Only one decoded
-// page (<=8192 deltas) lives at a time; the sink converts each page into its
+// page (<=4096 deltas) lives at a time; the sink converts each page into its
 // own compact form (cluster rows / queued installs) before the next request.
-// The structural bound is maxOwnerRGExportDataPages (512 pages = 16 workers
+// The structural bound is maxOwnerRGExportDataPages (1024 pages = 16 workers
 // x DEFAULT_MAX_SESSIONS x 2 records), not a byte budget: a 16-worker
 // realistic window (~1M forward deltas) previously exceeded any fixed
 // 256 MiB retention bound at the 520-byte struct floor alone.

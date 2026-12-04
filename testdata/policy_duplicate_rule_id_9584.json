@@ -17,7 +17,7 @@
   },
   {
     "rule_id": "trust-\u003euntrust/p1",
-    "policy_id": 256,
+    "policy_id": 1,
     "name": "p1",
     "from_zone": "trust",
     "to_zone": "untrust",
