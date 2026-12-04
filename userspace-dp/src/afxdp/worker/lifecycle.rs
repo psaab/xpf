@@ -41,11 +41,11 @@ pub(super) fn poll_binding(
     mirror_targets: &MirrorTargetMap,
     sessions: &mut SessionTable,
     screen: &mut ScreenState,
-    validation: ValidationState,
+    validation: &mut ValidationState,
     now_ns: u64,
     now_secs: u64,
     ha_startup_grace_until_secs: u64,
-    forwarding: &ForwardingState,
+    forwarding: &Arc<ForwardingState>,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     ha_state_fresh: &Arc<ArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
@@ -73,7 +73,9 @@ pub(super) fn poll_binding(
     cold_path_sample_mask: u64,
     injected_packet: Option<(Vec<u8>, UserspaceDpMeta)>,
     // #18560: the forwarding views this worker has left (matched-view grace).
-    prev_views: &crate::afxdp::PrevViews,
+    prev_views: &mut crate::afxdp::PrevViews,
+    // #19059: read-only view handle for eager validation-only FIB adoption.
+    shared_runtime: &RuntimeViewReader,
 ) -> bool {
     let (left, rest) = bindings.split_at_mut(binding_index);
     let Some((binding, right)) = rest.split_first_mut() else {
@@ -229,66 +231,130 @@ pub(super) fn poll_binding(
         // #18560: the held pass's view. An expired view (or a parked packet
         // whose view is gone) falls back to the current one, which then drops
         // the packet as a generation mismatch, as before.
-        let (held_view, pass_forwarding, pass_validation) =
-            held_pass_view(&binding.view_held, prev_views, now_ns, forwarding, validation);
-        let pass = crate::afxdp::PassView {
-            prev_views: (!prev_views.is_empty()).then_some(prev_views),
-            held_pass,
-            view: held_view,
-        };
-        let worker_ctx = WorkerContext {
-            ident,
-            binding_lookup,
-            mirror_targets,
-            forwarding: pass_forwarding,
-            ha_state,
-            forwarding_active_rgs: &forwarding_active_rgs,
-            dynamic_neighbors,
-            pptp_control,
-            neighbor_resolver,
-            shared_sessions,
-            shared_nat_sessions,
-            shared_forward_wire_sessions,
-            shared_owner_rg_indexes,
-            ike_exchanges,
-            slow_path,
-            event_stream,
-            local_tunnel_deliveries,
-            recent_exceptions,
-            last_resolution,
-            peer_worker_commands,
-            worker_commands_by_id,
-            rg_epochs,
-            cold_path_sample_mask,
-        };
+        // #19059: ordinary passes borrow `forwarding` (not `prev_views`) for
+        // `WorkerContext`, leaving `prev_views` and `validation` mutably
+        // available for eager validation-only FIB adoption.
         let mut telemetry = TelemetryContext {
             dbg,
             counters: &mut counters,
         };
-        // #14945 (3): hand the stage the split sibling bindings so a
-        // cross-binding cache hit that shares this UMEM can take the
-        // inline TX path. `binding` is disjoint from `left`/`right`.
-        poll_binding_process_descriptor_in_view(
-            binding,
-            binding_index,
-            left,
-            right,
-            &area,
-            available,
-            if shape.take_injected { injected_packet.take() } else { None },
-            sessions,
-            screen,
-            pass_validation,
-            now_ns,
-            now_secs,
-            ha_startup_grace_until_secs,
-            worker_id,
-            conntrack_v4_fd,
-            conntrack_v6_fd,
-            &worker_ctx,
-            &mut telemetry,
-            pass,
-        );
+        let injected_for_pass = if shape.take_injected { injected_packet.take() } else { None };
+        if held_pass {
+            let (held_view, pass_forwarding, pass_validation) =
+                held_pass_view(&binding.view_held, prev_views, now_ns, forwarding, *validation);
+            let pass = crate::afxdp::PassView {
+                prev_views: (!prev_views.is_empty()).then_some(&*prev_views),
+                held_pass: true,
+                view: held_view,
+            };
+            let worker_ctx = WorkerContext {
+                ident,
+                binding_lookup,
+                mirror_targets,
+                forwarding: pass_forwarding,
+                ha_state,
+                forwarding_active_rgs: &forwarding_active_rgs,
+                dynamic_neighbors,
+                pptp_control,
+                neighbor_resolver,
+                shared_sessions,
+                shared_nat_sessions,
+                shared_forward_wire_sessions,
+                shared_owner_rg_indexes,
+                ike_exchanges,
+                slow_path,
+                event_stream,
+                local_tunnel_deliveries,
+                recent_exceptions,
+                last_resolution,
+                peer_worker_commands,
+                worker_commands_by_id,
+                rg_epochs,
+                cold_path_sample_mask,
+            };
+            poll_binding_process_descriptor_in_view(
+                binding,
+                binding_index,
+                left,
+                right,
+                &area,
+                available,
+                injected_for_pass,
+                sessions,
+                screen,
+                pass_validation,
+                now_ns,
+                now_secs,
+                ha_startup_grace_until_secs,
+                worker_id,
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                &worker_ctx,
+                &mut telemetry,
+                pass,
+                None,
+            );
+        } else {
+            let pass_validation = *validation;
+            let pass = crate::afxdp::PassView {
+                prev_views: None,
+                held_pass: false,
+                view: None,
+            };
+            let eager_fib = crate::afxdp::EagerFibAdoption {
+                forwarding,
+                shared_runtime,
+                validation,
+                prev_views,
+            };
+            let worker_ctx = WorkerContext {
+                ident,
+                binding_lookup,
+                mirror_targets,
+                forwarding: forwarding.as_ref(),
+                ha_state,
+                forwarding_active_rgs: &forwarding_active_rgs,
+                dynamic_neighbors,
+                pptp_control,
+                neighbor_resolver,
+                shared_sessions,
+                shared_nat_sessions,
+                shared_forward_wire_sessions,
+                shared_owner_rg_indexes,
+                ike_exchanges,
+                slow_path,
+                event_stream,
+                local_tunnel_deliveries,
+                recent_exceptions,
+                last_resolution,
+                peer_worker_commands,
+                worker_commands_by_id,
+                rg_epochs,
+                cold_path_sample_mask,
+            };
+            poll_binding_process_descriptor_in_view(
+                binding,
+                binding_index,
+                left,
+                right,
+                &area,
+                available,
+                injected_for_pass,
+                sessions,
+                screen,
+                pass_validation,
+                now_ns,
+                now_secs,
+                ha_startup_grace_until_secs,
+                worker_id,
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                &worker_ctx,
+                &mut telemetry,
+                pass,
+                Some(eager_fib),
+            );
+        }
         if available == 0 {
             did_work |= binding.pending_pmech_reverse.len() < pending_pmech_before;
         }

@@ -826,18 +826,47 @@ impl PassView<'_> {
     }
 
     /// Whether a packet the classifier rejected belongs to a retained view
-    /// other than this pass's own, i.e. must be parked for a held pass.
+    /// other than this pass's own, i.e. must be parked for a held pass, using
+    /// an explicit `prev_views` reference (needed when an ordinary pass holds
+    /// `&mut PrevViews` via [`EagerFibAdoption`]).
     #[inline]
-    pub(in crate::afxdp) fn parks(&self, meta: &UserspaceDpMeta, disposition: PacketDisposition, now_ns: u64) -> bool {
+    pub(in crate::afxdp) fn parks_with(
+        &self,
+        prev_views: Option<&PrevViews>,
+        meta: &UserspaceDpMeta,
+        disposition: PacketDisposition,
+        now_ns: u64,
+    ) -> bool {
         matches!(
             disposition,
             PacketDisposition::ConfigGenerationMismatch | PacketDisposition::FibGenerationMismatch
-        ) && self.prev_views.is_some_and(|views| {
+        ) && prev_views.is_some_and(|views| {
             views
                 .find(meta.config_generation, meta.fib_generation, now_ns)
                 .is_some_and(|index| Some(index) != self.view)
         })
     }
+
+    /// Whether a packet the classifier rejected belongs to a retained view
+    /// other than this pass's own, i.e. must be parked for a held pass.
+    #[inline]
+    pub(in crate::afxdp) fn parks(&self, meta: &UserspaceDpMeta, disposition: PacketDisposition, now_ns: u64) -> bool {
+        self.parks_with(self.prev_views, meta, disposition, now_ns)
+    }
+}
+
+/// #19059: mutable worker-side view state handed to an ordinary descriptor
+/// pass so an AHEAD `FibGenerationMismatch` against a validation-only publish
+/// (exact same forwarding `Arc`) can be adopted in place without tearing
+/// `(validation, forwarding)`.
+///
+/// Absent (`None`) on held passes and in harnesses without a live
+/// `RuntimeViewReader`; when absent, every AHEAD mismatch stays a drop.
+pub(in crate::afxdp) struct EagerFibAdoption<'a> {
+    pub(in crate::afxdp) forwarding: &'a Arc<ForwardingState>,
+    pub(in crate::afxdp) shared_runtime: &'a RuntimeViewReader,
+    pub(in crate::afxdp) validation: &'a mut ValidationState,
+    pub(in crate::afxdp) prev_views: &'a mut PrevViews,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

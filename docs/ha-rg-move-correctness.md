@@ -562,15 +562,26 @@ nodes):
     than removing it silently, so a later learn or DELNEIGH still bumps.
     It also bumps for a changed fabric link, which a cached FabricRedirect
     takes its MACs from.
-- **AHEAD, about 6%.** The helper advances the stamp right after its view store
-  (#18598); a worker reads its view once per loop tick, so for a few ms it
-  drops packets already stamped with the view it has not adopted yet.
-  About 65% of these are at FIB-only bumps, whose views are identical in
-  content.
-- **NEWER, about 8%.** In the batch that straddles a publish, a flow's
-  current-stamped packet re-seeds its entry before the held pass runs the
-  same flow's older packets, which then miss. At most one batch (63
-  packets) per flow per publish on a native ring.
+- **AHEAD, about 6% (validation-only FIB-bump share fixed by #19059).**
+  The helper advances the stamp right after its view store (#18598); a worker
+  reads its view once per loop tick, so for a few ms it dropped packets already
+  stamped with the view it had not adopted yet. About 65% of these were at
+  FIB-only bumps (`republish_runtime_validation`), whose views reuse the exact
+  same `Arc<ForwardingState>`. On an AHEAD `FibGenerationMismatch` during an
+  ordinary native pass (with no packets parked in the batch), the worker now
+  eagerly adopts the validation-only FIB advance iff `Arc::ptr_eq` confirms
+  the published view carries the exact same forwarding `Arc`, keeping rotated
+  forwarding publishes strictly fail-closed (#6592).
+- **NEWER, about 8% (straddling-batch reseed fixed by #19059).** In the batch
+  that straddled a publish (`[OLD.., NEW..]`), a flow's current-stamped packet
+  used to re-seed its flow-cache entry before the held pass ran the same flow's
+  parked older packets, causing up to 63 `NEWER` held-misses per flow per
+  publish and reordering new ahead of old. Once an ordinary batch parks any
+  descriptor, it now unreads the first subsequent current-view (or
+  eagerly-adoptable AHEAD FIB) descriptor back onto the RX ring via
+  `ReadRx::unread_last()` and breaks so the held pass drains the parked prefix
+  while the old-generation flow-cache entries are still intact, then the next
+  batch processes the newer tail in FIFO order.
 
 Neither residual is a forwarding change: both are fail-closed drops of
 packets whose result the publish did not change.

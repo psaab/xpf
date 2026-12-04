@@ -907,3 +907,50 @@ fn manager_push_changing_a_link_local_v6_static_mac_advances_its_epoch_19034() {
     );
     assert_ne!(epoch6(&coordinator), before, "a v6 push that changes the resolved MAC must advance the shard epoch");
 }
+
+/// #19059 (R7 comment): a stale routes-only refresh sampled BEFORE the netlink
+/// monitor observed a newer MAC for a manager key must NOT erase that newer
+/// dynamic row. When the subsequent snapshot names the new MAC, the retained
+/// dynamic row still confirms it through the #13951 fence and advances the
+/// shard epoch.
+#[test]
+fn stale_same_mac_refresh_preserves_monitor_learned_newer_mac_19059() {
+    let mut coordinator = coordinator_with_manager_gateway();
+    assert!(
+        coordinator
+            .dynamic_neighbors_ref()
+            .insert_if_changed(key(), NeighborEntry { mac: MAC_B }),
+        "premise: monitor learns newer MAC_B in dynamic map"
+    );
+    assert_eq!(
+        coordinator.static_neighbor_mac_for_test(GW_IFINDEX, gw()),
+        Some(MAC_A),
+        "premise: static table still holds MAC_A until Go confirms MAC_B"
+    );
+
+    // Stale routes-only refresh sampled before the neighbor changed (still MAC_A).
+    coordinator
+        .refresh_runtime_snapshot(&snap(Some(MAC_A), 2))
+        .expect("stale routes-only refresh");
+    assert_eq!(
+        coordinator.dynamic_neighbors_ref().get(&key()).map(|e| e.mac),
+        Some(MAC_B),
+        "a stale same-MAC refresh must preserve the monitor-learned newer dynamic row"
+    );
+
+    let before = epoch(&coordinator);
+    // Subsequent refresh carrying the new MAC_B must now pass #13951 and bump.
+    coordinator
+        .refresh_runtime_snapshot(&snap(Some(MAC_B), 3))
+        .expect("refresh carrying confirmed MAC_B");
+    assert_eq!(
+        coordinator.static_neighbor_mac_for_test(GW_IFINDEX, gw()),
+        Some(MAC_B),
+        "preserved dynamic MAC_B confirms the snapshot update through the #13951 fence"
+    );
+    assert_ne!(
+        epoch(&coordinator),
+        before,
+        "switching the resolved static MAC A -> B must advance the shard epoch"
+    );
+}

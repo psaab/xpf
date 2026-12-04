@@ -373,6 +373,7 @@ fn run_pass_neigh(
         &worker_ctx,
         &mut telemetry,
         pass,
+        None,
     );
     batch
 }
@@ -2225,4 +2226,770 @@ fn held_pass_drops_tunnel_over_dynamic_only_outer_ecmp_on_live_member_change_190
             },
         );
     }
+}
+
+/// #19059: push `stamps.len()` distinct UMEM frames of `fx`'s UDP packet onto
+/// the RX ring, each carrying its own `(config_generation, fib_generation)`
+/// stamp in its own UMEM frame slot so a single batch can straddle a publish.
+fn push_stamped_batch_19059(fx: &mut GreFixture, start_slot: usize, stamps: &[(u64, u32)]) {
+    let meta_len = std::mem::size_of::<UserspaceDpMeta>();
+    for (i, &(cfg, fib)) in stamps.iter().enumerate() {
+        let frame_offset = (start_slot + i) * (UMEM_FRAME_SIZE as usize) + 128;
+        let mut meta = fx.meta;
+        meta.config_generation = cfg;
+        meta.fib_generation = fib;
+        let meta_bytes = unsafe {
+            std::slice::from_raw_parts((&meta as *const UserspaceDpMeta).cast::<u8>(), meta_len)
+        };
+        unsafe {
+            fx.binding
+                .umem
+                .area()
+                .slice_mut_unchecked(frame_offset - meta_len, meta_len)
+                .expect("meta slice")
+                .copy_from_slice(meta_bytes);
+            fx.binding
+                .umem
+                .area()
+                .slice_mut_unchecked(frame_offset, fx.frame.len())
+                .expect("frame slice")
+                .copy_from_slice(&fx.frame);
+        }
+        fx.binding.xsk.rx.push_for_test(XdpDesc {
+            addr: frame_offset as u64,
+            len: fx.frame.len() as u32,
+            options: 0,
+        });
+    }
+}
+
+/// #19059: run one descriptor pass with explicit `available`, optional sibling
+/// binding, optional `EagerFibAdoption`, and live HA snapshot.
+#[expect(clippy::too_many_arguments, reason = "test helper matching poll_binding_process_descriptor_in_view")]
+fn run_batch_19059(
+    fx: &mut GreFixture,
+    right_siblings: &mut [BindingWorker],
+    forwarding: &ForwardingState,
+    validation: ValidationState,
+    available: u32,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    pass: PassView<'_>,
+    eager_fib: Option<EagerFibAdoption<'_>>,
+) -> BatchCounters {
+    let ident = fx.binding.identity();
+    let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(&fx.binding));
+    let mirror_targets = MirrorTargetMap::default();
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let ike_exchanges = Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
+    let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let last_resolution = Arc::new(Mutex::new(None));
+    let peer_worker_commands = Vec::new();
+    let rg_epochs = std::array::from_fn(|_| AtomicU32::new(0));
+    let pptp = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+    let worker_ctx = WorkerContext {
+        pptp_control: &pptp,
+        ident: &ident,
+        binding_lookup: &binding_lookup,
+        mirror_targets: &mirror_targets,
+        forwarding,
+        ha_state,
+        forwarding_active_rgs: &*EMPTY_FWD_ACTIVE_RGS_16217,
+        dynamic_neighbors,
+        neighbor_resolver: None,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat_sessions,
+        shared_forward_wire_sessions: &shared_forward_wire_sessions,
+        shared_owner_rg_indexes: &shared_owner_rg_indexes,
+        ike_exchanges: &ike_exchanges,
+        slow_path: None,
+        event_stream: None,
+        local_tunnel_deliveries: &fx.deliveries,
+        recent_exceptions: &recent_exceptions,
+        last_resolution: &last_resolution,
+        peer_worker_commands: &peer_worker_commands,
+        worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+        rg_epochs: &rg_epochs,
+        cold_path_sample_mask: 0xff,
+    };
+    let mut screen = ScreenState::new();
+    let mut batch = BatchCounters::default();
+    let mut dbg = DebugPollCounters::default();
+    let mut telemetry = TelemetryContext {
+        dbg: &mut dbg,
+        counters: &mut batch,
+    };
+    let area = UmemAreaHandle::from_umem(&fx.binding.umem);
+    super::poll_descriptor::poll_binding_process_descriptor_in_view(
+        &mut fx.binding,
+        0,
+        &mut [],
+        right_siblings,
+        &area,
+        available,
+        None,
+        &mut fx.sessions,
+        &mut screen,
+        validation,
+        NOW_NS,
+        NOW_NS / 1_000_000_000,
+        0,
+        0,
+        -1,
+        -1,
+        &worker_ctx,
+        &mut telemetry,
+        pass,
+        eager_fib,
+    );
+    batch
+}
+
+/// #19059 (item 2 — AHEAD at FIB-only bumps): when the coordinator publishes a
+/// validation-only FIB advance reusing the exact same `Arc<ForwardingState>`,
+/// a worker still on `(7, 9)` eagerly adopts `(7, 10)` mid-batch on the first
+/// `(7, 10)` packet, preserves `(7, 9)` in `prev_views`, resets sibling
+/// `seen_current_stamp`, and forwards every packet with zero AHEAD drops.
+#[test]
+fn ahead_fib_only_bump_eagerly_adopts_mid_batch_without_drops_19059() {
+    let mut fx = udp_flow_fixture();
+    let fwd = Arc::clone(&fx.forwarding);
+    let ha = txn_ha_state();
+    let dynamic = Arc::new(ShardedNeighborMap::default());
+
+    // Seed session + flow cache at (7, 9).
+    run_pass_neigh(&mut fx, &fwd, STAMPED, PassView::current(), true, &ha, &dynamic);
+    run_pass_neigh(&mut fx, &fwd, STAMPED, PassView::current(), true, &ha, &dynamic);
+    assert!(
+        fx.binding.flow.flow_cache.entries.iter().flatten().next().is_some(),
+        "premise: flow cache is seeded at (7, 9)"
+    );
+
+    // Coordinator publishes validation-only FIB bump (7, 9) -> (7, 10) reusing `fwd`.
+    let fib_next = ValidationState {
+        fib_generation: 10,
+        ..STAMPED
+    };
+    let channel = RuntimeViewChannel::default();
+    channel.publish_for_test(fib_next, Arc::clone(&fwd));
+    let reader = channel.reader();
+
+    // Sibling binding had already validated (7, 9); adoption must clear its flag.
+    let mut sibling = BindingWorker::new_for_mirror_test(1, 0, 25, 0);
+    sibling.seen_current_stamp = true;
+
+    let mut worker_validation = STAMPED;
+    let mut prev_views = PrevViews::default();
+    push_stamped_batch_19059(&mut fx, 2, &[(7, 9), (7, 9), (7, 10), (7, 10), (7, 10)]);
+    let batch = run_batch_19059(
+        &mut fx,
+        std::slice::from_mut(&mut sibling),
+        &fwd,
+        worker_validation,
+        5,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+
+    assert_eq!(
+        fx.binding.live.generation_mismatch_ahead.load(Ordering::Relaxed),
+        0,
+        "validation-only FIB bump must incur 0 AHEAD drops"
+    );
+    assert_eq!(
+        fx.binding.live.generation_mismatch_behind.load(Ordering::Relaxed),
+        0,
+        "no BEHIND drops on straddling FIB-only batch"
+    );
+    assert_eq!(batch.validated_packets, 5, "all 5 packets must validate");
+    assert_eq!(
+        fx.binding.scratch.scratch_forwards.len(),
+        5,
+        "all 5 packets (2 old + 3 new FIB gen) must forward"
+    );
+    assert_eq!(
+        worker_validation, fib_next,
+        "worker validation must advance in place to (7, 10)"
+    );
+    assert_eq!(
+        prev_views.find(7, 9, NOW_NS),
+        Some(0),
+        "left view (7, 9) must be retained in prev_views for other bindings"
+    );
+    assert!(
+        !sibling.seen_current_stamp,
+        "eager adoption must reset sibling bindings' seen_current_stamp"
+    );
+    assert!(
+        fx.binding.seen_current_stamp,
+        "ingress binding validated (7, 10) packets after adoption"
+    );
+    let cached = fx
+        .binding
+        .flow
+        .flow_cache
+        .entries
+        .iter()
+        .flatten()
+        .next()
+        .expect("flow cache re-seeded at (7, 10)");
+    assert_eq!(
+        (cached.stamp.config_generation, cached.stamp.fib_generation),
+        (7, 10),
+        "flow cache entry must be re-seeded at (7, 10)"
+    );
+}
+
+/// #19059 (item 2 fail-closed — #6592): when the published `(7, 10)` view
+/// rotated the forwarding `Arc` (real route/policy/RG-ownership rebuild),
+/// eager adoption MUST refuse and packets stamped `(7, 10)` must drop as AHEAD.
+#[test]
+fn ahead_fib_bump_on_rotated_forwarding_arc_fails_closed_19059() {
+    let mut fx = udp_flow_fixture();
+    let fwd_old = Arc::clone(&fx.forwarding);
+    let fwd_new = Arc::new((*fwd_old).clone());
+    let ha = txn_ha_state();
+    let dynamic = Arc::new(ShardedNeighborMap::default());
+
+    run_pass_neigh(&mut fx, &fwd_old, STAMPED, PassView::current(), true, &ha, &dynamic);
+    run_pass_neigh(&mut fx, &fwd_old, STAMPED, PassView::current(), true, &ha, &dynamic);
+
+    let fib_next = ValidationState {
+        fib_generation: 10,
+        ..STAMPED
+    };
+    let channel = RuntimeViewChannel::default();
+    channel.publish_for_test(fib_next, Arc::clone(&fwd_new));
+    let reader = channel.reader();
+
+    let mut worker_validation = STAMPED;
+    let mut prev_views = PrevViews::default();
+    push_stamped_batch_19059(&mut fx, 2, &[(7, 10), (7, 10), (7, 10)]);
+    let batch = run_batch_19059(
+        &mut fx,
+        &mut [],
+        &fwd_old,
+        worker_validation,
+        3,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd_old,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+
+    assert_eq!(
+        fx.binding.live.generation_mismatch_ahead.load(Ordering::Relaxed),
+        3,
+        "rotated forwarding Arc must fail closed and drop all 3 packets as AHEAD"
+    );
+    assert_eq!(batch.validated_packets, 0);
+    assert!(fx.binding.scratch.scratch_forwards.is_empty());
+    assert_eq!(worker_validation, STAMPED, "worker validation must remain on (7, 9)");
+    assert!(prev_views.is_empty(), "refused adoption must not touch prev_views");
+}
+
+/// #19059 (item 2 fail-closed): a config-generation advance (even reusing the
+/// same Arc) and a spoofed ahead FIB stamp when the published view did not
+/// advance must both fail closed as AHEAD drops.
+#[test]
+fn ahead_config_bump_and_spoofed_fib_stamp_fail_closed_19059() {
+    let mut fx = udp_flow_fixture();
+    let fwd = Arc::clone(&fx.forwarding);
+    let ha = txn_ha_state();
+    let dynamic = Arc::new(ShardedNeighborMap::default());
+
+    let channel = RuntimeViewChannel::default();
+    channel.publish_for_test(NEWER, Arc::clone(&fwd));
+    let reader = channel.reader();
+
+    let mut worker_validation = STAMPED;
+    let mut prev_views = PrevViews::default();
+    push_stamped_batch_19059(&mut fx, 2, &[(8, 9), (8, 9)]);
+    run_batch_19059(
+        &mut fx,
+        &mut [],
+        &fwd,
+        worker_validation,
+        2,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+    assert_eq!(
+        fx.binding.live.generation_mismatch_ahead.load(Ordering::Relaxed),
+        2,
+        "config-generation bump must never eagerly adopt"
+    );
+    assert_eq!(worker_validation, STAMPED);
+    assert!(prev_views.is_empty());
+
+    // Now publish STAMPED (no advance) and send a spoofed ahead FIB stamp (7, 99).
+    channel.publish_for_test(STAMPED, Arc::clone(&fwd));
+    push_stamped_batch_19059(&mut fx, 6, &[(7, 99)]);
+    run_batch_19059(
+        &mut fx,
+        &mut [],
+        &fwd,
+        worker_validation,
+        1,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+    assert_eq!(
+        fx.binding.live.generation_mismatch_ahead.load(Ordering::Relaxed),
+        3,
+        "spoofed ahead FIB stamp with no published advance must drop as AHEAD"
+    );
+    assert_eq!(worker_validation, STAMPED);
+}
+
+/// #19059 (item 2): after eager validation-only FIB adoption mid-batch, any
+/// trailing/out-of-order `(7, 9)` packet in the same batch (e.g. RPS/generic
+/// ring) sees `(7, 9)` in `prev_views` and parks instead of dropping BEHIND.
+#[test]
+fn ahead_fib_only_bump_retains_left_view_for_trailing_old_packets_19059() {
+    let mut fx = udp_flow_fixture();
+    let fwd = Arc::clone(&fx.forwarding);
+    let ha = txn_ha_state();
+    let dynamic = Arc::new(ShardedNeighborMap::default());
+
+    let fib_next = ValidationState {
+        fib_generation: 10,
+        ..STAMPED
+    };
+    let channel = RuntimeViewChannel::default();
+    channel.publish_for_test(fib_next, Arc::clone(&fwd));
+    let reader = channel.reader();
+
+    let mut worker_validation = STAMPED;
+    let mut prev_views = PrevViews::default();
+    // First packet triggers eager adoption to (7, 10); second is a trailing (7, 9).
+    push_stamped_batch_19059(&mut fx, 2, &[(7, 10), (7, 9)]);
+    run_batch_19059(
+        &mut fx,
+        &mut [],
+        &fwd,
+        worker_validation,
+        2,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+    assert_eq!(worker_validation, fib_next);
+    assert_eq!(
+        fx.binding.live.generation_mismatch_ahead.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        fx.binding.live.generation_mismatch_behind.load(Ordering::Relaxed),
+        0,
+        "trailing (7, 9) packet must park against the newly retained view, not drop BEHIND"
+    );
+    assert_eq!(
+        fx.binding.view_held.len(),
+        1,
+        "trailing (7, 9) packet must be parked for the held pass"
+    );
+}
+
+/// #19059 (item 3 — NEWER in-batch reseed): a single RX batch straddling a
+/// publish `[3x (7, 9), 3x (8, 9)]` parks the 3 older packets and stops BEFORE
+/// the first `(8, 9)` packet (putting it back on the RX ring). The held pass
+/// then serves all 3 older packets from the intact `(7, 9)` flow-cache entry
+/// (0 NEWER held-misses, strict FIFO order), and the following ordinary pass
+/// consumes and forwards the 3 `(8, 9)` packets with exact metadata counts.
+#[test]
+fn straddling_batch_serves_parked_old_packets_before_new_reseed_19059() {
+    let mut fx = udp_flow_fixture();
+    let fwd = Arc::clone(&fx.forwarding);
+    let ha = txn_ha_state();
+    let dynamic = Arc::new(ShardedNeighborMap::default());
+
+    // Seed session + flow cache under (7, 9).
+    run_pass_neigh(&mut fx, &fwd, STAMPED, PassView::current(), true, &ha, &dynamic);
+    run_pass_neigh(&mut fx, &fwd, STAMPED, PassView::current(), true, &ha, &dynamic);
+
+    // Worker adopts (8, 9), retaining (7, 9).
+    let views = views_with(STAMPED, &fwd, NEWER);
+    let normal = PassView {
+        prev_views: Some(&views),
+        held_pass: false,
+        view: None,
+    };
+
+    // Single straddling batch: 3 old (7, 9) followed by 3 new (8, 9).
+    push_stamped_batch_19059(
+        &mut fx,
+        2,
+        &[(7, 9), (7, 9), (7, 9), (8, 9), (8, 9), (8, 9)],
+    );
+
+    // Pass 1 (ordinary): parks the 3 old packets, unreads the first (8, 9) and stops.
+    let b1 = run_batch_19059(&mut fx, &mut [], &fwd, NEWER, 6, &ha, &dynamic, normal, None);
+    assert_eq!(
+        fx.binding.view_held.len(),
+        3,
+        "all 3 old packets must be parked"
+    );
+    assert_eq!(
+        fx.binding.scratch.scratch_forwards.len(),
+        0,
+        "new (8, 9) packets must not run ahead of parked (7, 9) packets"
+    );
+    assert_eq!(
+        fx.binding.xsk.rx.available(),
+        3,
+        "the 3 (8, 9) packets must remain unread on the RX ring"
+    );
+    assert_eq!(
+        b1.metadata_packets, 3,
+        "unread (8, 9) descriptor must not be counted before it is processed"
+    );
+    let cached = fx
+        .binding
+        .flow
+        .flow_cache
+        .entries
+        .iter()
+        .flatten()
+        .next()
+        .expect("flow cache entry must still be present");
+    assert_eq!(
+        (cached.stamp.config_generation, cached.stamp.fib_generation),
+        (7, 9),
+        "flow cache must NOT be re-seeded to (8, 9) before the held pass runs"
+    );
+
+    // Pass 2 (held): drains the 3 parked (7, 9) packets against the intact (7, 9) entry.
+    let (held_idx, held_fwd, held_val) =
+        super::worker::held_pass_view(&fx.binding.view_held, &views, NOW_NS, &fwd, NEWER);
+    assert_eq!(held_idx, Some(0));
+    let held_pass = PassView {
+        prev_views: Some(&views),
+        held_pass: true,
+        view: held_idx,
+    };
+    run_batch_19059(&mut fx, &mut [], held_fwd, held_val, 0, &ha, &dynamic, held_pass, None);
+    assert!(fx.binding.view_held.is_empty(), "held pass drained view_held");
+    assert_eq!(
+        fx.binding.live.generation_held_hits.load(Ordering::Relaxed),
+        3,
+        "all 3 parked packets must hit the intact (7, 9) entry"
+    );
+    assert_eq!(
+        fx.binding.live.generation_held_misses.load(Ordering::Relaxed),
+        0,
+        "0 NEWER held-misses when straddling batch yields to the held pass"
+    );
+    assert_eq!(
+        fx.binding.scratch.scratch_forwards.len(),
+        3,
+        "all 3 older packets forwarded in FIFO order before any newer packet"
+    );
+
+    // Pass 3 (ordinary): consumes the 3 remaining (8, 9) packets from the RX ring.
+    let b3 = run_batch_19059(&mut fx, &mut [], &fwd, NEWER, 3, &ha, &dynamic, normal, None);
+    assert_eq!(fx.binding.xsk.rx.available(), 0, "RX ring fully drained");
+    assert_eq!(b3.metadata_packets, 3, "exact metadata count for the 3 (8, 9) packets");
+    assert_eq!(b3.validated_packets, 3);
+    assert_eq!(
+        fx.binding.scratch.scratch_forwards.len(),
+        3,
+        "all 3 newer packets forwarded after the older ones"
+    );
+    let cached_after = fx
+        .binding
+        .flow
+        .flow_cache
+        .entries
+        .iter()
+        .flatten()
+        .next()
+        .expect("flow cache re-seeded at (8, 9)");
+    assert_eq!(
+        (
+            cached_after.stamp.config_generation,
+            cached_after.stamp.fib_generation
+        ),
+        (8, 9),
+        "flow cache is now seeded at (8, 9)"
+    );
+}
+
+/// #19059 (item 3 fail-closed): pausing a straddling batch for the held pass
+/// still fails closed when (a) the new view denies the flow, or (b) live HA
+/// demotes the flow's RG (both the held pass and the new-view pass refuse to
+/// forward locally).
+#[test]
+fn straddling_batch_new_view_deny_or_demote_still_fails_closed_19059() {
+    // Subcase (a): new view (8, 9) has no permit policy (default deny).
+    {
+        let mut fx = udp_flow_fixture();
+        let fwd_old = Arc::clone(&fx.forwarding);
+        let mut deny_snap = nat_snapshot_with_fabric();
+        deny_snap.policies.clear();
+        let fwd_deny = Arc::new(build_forwarding_state(&deny_snap));
+        let ha = txn_ha_state();
+        let dynamic = Arc::new(ShardedNeighborMap::default());
+
+        run_pass_neigh(&mut fx, &fwd_old, STAMPED, PassView::current(), true, &ha, &dynamic);
+        run_pass_neigh(&mut fx, &fwd_old, STAMPED, PassView::current(), true, &ha, &dynamic);
+
+        let views = views_with(STAMPED, &fwd_old, NEWER);
+        let normal = PassView {
+            prev_views: Some(&views),
+            held_pass: false,
+            view: None,
+        };
+        push_stamped_batch_19059(&mut fx, 2, &[(7, 9), (7, 9), (8, 9), (8, 9)]);
+
+        // Pass 1: parks the 2 old packets, leaves the 2 new packets unread.
+        run_batch_19059(&mut fx, &mut [], &fwd_deny, NEWER, 4, &ha, &dynamic, normal, None);
+        assert_eq!(fx.binding.view_held.len(), 2);
+        assert_eq!(fx.binding.xsk.rx.available(), 2);
+
+        // Pass 2 (held): serves the 2 (7, 9) packets under their own (7, 9) view.
+        let (held_idx, held_fwd, held_val) =
+            super::worker::held_pass_view(&fx.binding.view_held, &views, NOW_NS, &fwd_deny, NEWER);
+        let held_pass = PassView {
+            prev_views: Some(&views),
+            held_pass: true,
+            view: held_idx,
+        };
+        run_batch_19059(&mut fx, &mut [], held_fwd, held_val, 0, &ha, &dynamic, held_pass, None);
+        assert_eq!(fx.binding.live.generation_held_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(fx.binding.scratch.scratch_forwards.len(), 2);
+
+        // Pass 3 (ordinary under fwd_deny): the 2 (8, 9) packets must be denied!
+        run_batch_19059(&mut fx, &mut [], &fwd_deny, NEWER, 2, &ha, &dynamic, normal, None);
+        assert_eq!(fx.binding.xsk.rx.available(), 0);
+        assert!(
+            fx.binding.scratch.scratch_forwards.is_empty(),
+            "new-view packets must fail closed under the denying (8, 9) policy"
+        );
+    }
+
+    // Subcase (b): live HA demotes RG 1 during the straddling batch.
+    {
+        let mut fx = udp_flow_fixture();
+        let fwd = Arc::clone(&fx.forwarding);
+        let ha_active = txn_ha_state();
+        let mut ha_demoted = ha_active.clone();
+        for group in ha_demoted.values_mut() {
+            group.active = false;
+            group.lease = HAForwardingLease::Inactive;
+        }
+        let dynamic = Arc::new(ShardedNeighborMap::default());
+
+        run_pass_neigh(&mut fx, &fwd, STAMPED, PassView::current(), true, &ha_active, &dynamic);
+        run_pass_neigh(&mut fx, &fwd, STAMPED, PassView::current(), true, &ha_active, &dynamic);
+
+        let views = views_with(STAMPED, &fwd, NEWER);
+        let normal = PassView {
+            prev_views: Some(&views),
+            held_pass: false,
+            view: None,
+        };
+        push_stamped_batch_19059(&mut fx, 2, &[(7, 9), (7, 9), (8, 9), (8, 9)]);
+
+        // Pass 1: parks the 2 old packets, unreads the 2 new packets.
+        run_batch_19059(&mut fx, &mut [], &fwd, NEWER, 4, &ha_demoted, &dynamic, normal, None);
+        assert_eq!(fx.binding.view_held.len(), 2);
+        assert_eq!(fx.binding.xsk.rx.available(), 2);
+
+        // Pass 2 (held under demoted live HA): must fail closed (0 forwarded, 2 held misses).
+        let (held_idx, held_fwd, held_val) =
+            super::worker::held_pass_view(&fx.binding.view_held, &views, NOW_NS, &fwd, NEWER);
+        let held_pass = PassView {
+            prev_views: Some(&views),
+            held_pass: true,
+            view: held_idx,
+        };
+        run_batch_19059(&mut fx, &mut [], held_fwd, held_val, 0, &ha_demoted, &dynamic, held_pass, None);
+        assert_eq!(fx.binding.live.generation_held_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(fx.binding.live.generation_held_misses.load(Ordering::Relaxed), 2);
+        assert!(
+            fx.binding.scratch.scratch_forwards.is_empty(),
+            "held pass must fail closed when the RG is demoted"
+        );
+
+        // Pass 3 (ordinary under demoted live HA): must never forward locally;
+        // every queued forward must be redirected to the peer via FabricRedirect.
+        run_batch_19059(&mut fx, &mut [], &fwd, NEWER, 2, &ha_demoted, &dynamic, normal, None);
+        assert_eq!(fx.binding.xsk.rx.available(), 0);
+        assert!(
+            fx.binding
+                .scratch
+                .scratch_forwards
+                .iter()
+                .all(|req| req.decision.resolution.disposition == ForwardingDisposition::FabricRedirect),
+            "new-view pass under demoted HA must never forward locally (only FabricRedirect or drop)"
+        );
+    }
+}
+
+/// #19059 (items 2 + 3 combined): when a batch has parked older-view `(7, 8)`
+/// packets followed by AHEAD FIB-only `(7, 10)` packets while the worker sits
+/// on `(7, 9)`, the batch stops before `(7, 10)` WITHOUT eagerly adopting yet
+/// (protecting `prev_views` and the `(7, 8)` flow-cache entry). The held pass
+/// drains `(7, 8)`, and the following ordinary pass eagerly adopts `(7, 10)`
+/// and forwards both with 0 AHEAD drops and 0 NEWER held-misses.
+#[test]
+fn straddling_batch_parked_old_then_ahead_fib_bump_drains_held_first_19059() {
+    let mut fx = udp_flow_fixture();
+    let fwd = Arc::clone(&fx.forwarding);
+    let ha = txn_ha_state();
+    let dynamic = Arc::new(ShardedNeighborMap::default());
+
+    let v8 = ValidationState {
+        fib_generation: 8,
+        ..STAMPED
+    };
+    let v9 = STAMPED; // (7, 9)
+    let v10 = ValidationState {
+        fib_generation: 10,
+        ..STAMPED
+    };
+
+    // Seed flow cache at (7, 8).
+    fx.meta.fib_generation = 8;
+    run_pass_neigh(&mut fx, &fwd, v8, PassView::current(), true, &ha, &dynamic);
+    run_pass_neigh(&mut fx, &fwd, v8, PassView::current(), true, &ha, &dynamic);
+    fx.meta.fib_generation = 9;
+
+    // Worker has moved to (7, 9), retaining (7, 8); coordinator already bumped to (7, 10).
+    let mut worker_validation = v9;
+    let mut prev_views = views_with(v8, &fwd, v9);
+    let channel = RuntimeViewChannel::default();
+    channel.publish_for_test(v10, Arc::clone(&fwd));
+    let reader = channel.reader();
+
+    push_stamped_batch_19059(&mut fx, 2, &[(7, 8), (7, 8), (7, 10), (7, 10)]);
+
+    // Pass 1: parks the 2x (7, 8) packets and unreads the 2x (7, 10) packets.
+    run_batch_19059(
+        &mut fx,
+        &mut [],
+        &fwd,
+        worker_validation,
+        4,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+    assert_eq!(worker_validation, v9, "must not eagerly adopt while old packets are parked");
+    assert_eq!(fx.binding.view_held.len(), 2);
+    assert_eq!(fx.binding.xsk.rx.available(), 2);
+
+    // Pass 2 (held): serves both (7, 8) packets from the intact (7, 8) entry.
+    let (held_idx, held_fwd, held_val) =
+        super::worker::held_pass_view(&fx.binding.view_held, &prev_views, NOW_NS, &fwd, worker_validation);
+    assert_eq!(held_idx, Some(0));
+    let held_pass = PassView {
+        prev_views: Some(&prev_views),
+        held_pass: true,
+        view: held_idx,
+    };
+    run_batch_19059(&mut fx, &mut [], held_fwd, held_val, 0, &ha, &dynamic, held_pass, None);
+    assert_eq!(fx.binding.live.generation_held_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(fx.binding.live.generation_held_misses.load(Ordering::Relaxed), 0);
+    assert_eq!(fx.binding.scratch.scratch_forwards.len(), 2);
+
+    // Pass 3 (ordinary): reads the 2x (7, 10) packets, eagerly adopts (7, 10), forwards both.
+    run_batch_19059(
+        &mut fx,
+        &mut [],
+        &fwd,
+        worker_validation,
+        2,
+        &ha,
+        &dynamic,
+        PassView::current(),
+        Some(EagerFibAdoption {
+            forwarding: &fwd,
+            shared_runtime: &reader,
+            validation: &mut worker_validation,
+            prev_views: &mut prev_views,
+        }),
+    );
+    assert_eq!(worker_validation, v10, "eagerly adopted (7, 10) once view_held drained");
+    assert_eq!(fx.binding.live.generation_mismatch_ahead.load(Ordering::Relaxed), 0);
+    assert_eq!(fx.binding.live.generation_mismatch_behind.load(Ordering::Relaxed), 0);
+    assert_eq!(fx.binding.scratch.scratch_forwards.len(), 2);
+}
+
+/// #19059: pin the production wiring of both the straddling-batch unread guard
+/// and eager validation-only FIB adoption across `poll_descriptor`, `lifecycle`,
+/// and `worker/loop_body`.
+#[test]
+fn wiring_19059_eager_fib_and_unread_guard_present() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/afxdp");
+    let descriptor =
+        std::fs::read_to_string(root.join("poll_descriptor/mod.rs")).expect("read descriptor");
+    assert_eq!(
+        descriptor.matches("received.unread_last();").count(),
+        1,
+        "poll_descriptor must unread the first post-park current/ahead-FIB descriptor"
+    );
+    assert_eq!(
+        descriptor
+            .matches("try_adopt_validation_only_fib_advance(")
+            .count(),
+        1,
+        "poll_descriptor must call try_adopt_validation_only_fib_advance on AHEAD FIB mismatch"
+    );
+    let lifecycle =
+        std::fs::read_to_string(root.join("worker/lifecycle.rs")).expect("read lifecycle");
+    assert_eq!(
+        lifecycle.matches("EagerFibAdoption {").count(),
+        1,
+        "poll_binding must wire EagerFibAdoption on ordinary passes"
+    );
+    let loop_body =
+        std::fs::read_to_string(root.join("worker/loop_body/mod.rs")).expect("read loop_body");
+    assert_eq!(
+        loop_body.matches("last_alarmed_fib_generation").count(),
+        4,
+        "worker_loop must track last_alarmed_fib_generation across eager FIB adoption"
+    );
 }

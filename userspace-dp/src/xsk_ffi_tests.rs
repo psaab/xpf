@@ -1421,3 +1421,63 @@ fn socket_create_passes_inhibit_prog_load_to_libxdp_9726() {
         );
     }
 }
+
+/// #19059: `ReadRx::unread_last()` returns the most recently read descriptor
+/// back to the RX ring so `release()` advances only past the consumed prefix
+/// and `Drop` cancels the unread tail (including the unread descriptor) back
+/// onto the ring without leaking consumer slots, both at 0 and across u32 wrap.
+#[test]
+fn read_rx_unread_last_cancels_descriptor_back_to_ring_19059() {
+    for origin in CURSOR_ORIGINS {
+        let mut rx = RingRx::new_for_test(-1, 8);
+        seed_cons_at(&mut rx.ring, origin);
+        rx.push_for_test(desc(0xA0));
+        rx.push_for_test(desc(0xA1));
+        rx.push_for_test(desc(0xA2));
+        rx.push_for_test(desc(0xA3));
+
+        {
+            let mut r = rx.receive(4);
+            assert_eq!(r.read().expect("d0").addr, 0xA0);
+            assert_eq!(r.read().expect("d1").addr, 0xA1);
+            assert_eq!(r.read().expect("d2").addr, 0xA2);
+            r.unread_last();
+            r.release();
+        }
+
+        assert_eq!(
+            unsafe { *rx.ring.consumer },
+            origin.wrapping_add(2),
+            "origin={origin}: consumer must advance only past the 2 consumed descriptors"
+        );
+        assert_eq!(
+            rx.ring.cached_cons,
+            origin.wrapping_add(2),
+            "origin={origin}: cached_cons must cancel back to consumer (zero leaked slots)"
+        );
+        assert_eq!(
+            rx.available(),
+            2,
+            "origin={origin}: unread descriptor + tail must remain available on the ring"
+        );
+
+        {
+            let mut r = rx.receive(4);
+            assert_eq!(r.read().expect("re-read d2").addr, 0xA2);
+            assert_eq!(r.read().expect("d3").addr, 0xA3);
+            assert!(r.read().is_none(), "origin={origin}: ring must now be empty");
+            r.release();
+        }
+
+        assert_eq!(
+            unsafe { *rx.ring.consumer },
+            origin.wrapping_add(4),
+            "origin={origin}: all 4 descriptors consumed across the two batches"
+        );
+        assert_eq!(
+            rx.ring.cached_cons,
+            origin.wrapping_add(4),
+            "origin={origin}: cached_cons stays aligned with consumer"
+        );
+    }
+}

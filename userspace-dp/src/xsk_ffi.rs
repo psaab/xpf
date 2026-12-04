@@ -1034,6 +1034,25 @@ impl ReadRx<'_> {
         Some(XdpDesc { addr, len, options })
     }
 
+    /// #19059: put back the most recently read descriptor so `release()` does
+    /// not advance past it and `Drop` cancels it (along with any remaining
+    /// peeked descriptors) back to the RX ring.
+    ///
+    /// Valid only when at least one descriptor has been read since the last
+    /// `release()`. Used by the straddling-batch guard so a current-view
+    /// packet read right after parked older-view packets waits until the held
+    /// pass finishes draining those parked packets.
+    #[inline]
+    pub fn unread_last(&mut self) {
+        debug_assert!(
+            self.read_count > 0,
+            "unread_last requires a prior read in this batch"
+        );
+        if self.read_count > 0 {
+            self.read_count -= 1;
+        }
+    }
+
     /// Release the descriptors read so far back to the kernel.
     ///
     /// #5716: this ADVANCES the guard's base cursor past the released

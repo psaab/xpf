@@ -932,6 +932,7 @@ pub(super) fn poll_binding_process_descriptor_with_injection(
         worker_ctx,
         telemetry,
         PassView::current(),
+        None,
     );
 }
 
@@ -968,6 +969,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     worker_ctx: &WorkerContext,
     telemetry: &mut TelemetryContext,
     pass: PassView<'_>,
+    mut eager_fib: Option<crate::afxdp::EagerFibAdoption<'_>>,
 ) {
     // #7212: publish the generation this pass forwards under BEFORE any packet
     // is processed, so a session installed during the pass is stamped with the
@@ -1072,6 +1074,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
         0
     };
     let mut held_next = 0usize;
+    let mut validation = validation;
+    let mut parked_in_batch = false;
     // #18560: a held pass's flow-cache lookups compare only. Cleared below
     // before the pass returns, so no ordinary pass ever runs with it set.
     binding.flow.flow_cache.held_compare_only = pass.held_pass;
@@ -1107,16 +1111,80 @@ pub(super) fn poll_binding_process_descriptor_in_view(
             } else {
                 break;
             };
+        let mut parsed_meta = injected_meta;
+        // #19059 (NEWER in-batch reseed guard): if this ordinary batch has
+        // already parked at least one native descriptor for a held pass, stop
+        // before processing a current-view (or eagerly-adoptable FIB-bump)
+        // native descriptor. Running a newer-stamped packet in the same batch
+        // would evict and re-seed the flow-cache entry before the held pass
+        // drains the parked older packets (dropping up to 63 segments per flow
+        // as NEWER held-misses and reordering new ahead of old). Put the
+        // descriptor back onto the RX ring BEFORE recording any RX or metadata
+        // telemetry; the next `poll_binding` iteration runs the held pass
+        // while the old-generation flow-cache entries are still intact, and
+        // the iteration after reads this descriptor and the rest of the ring
+        // in FIFO order.
+        if parked_in_batch && !pass.held_pass && !is_injected && !was_replay {
+            if let Some(meta) = try_parse_metadata(area.area(), desc) {
+                let disp = classify_metadata(meta, validation);
+                if disp == PacketDisposition::Valid
+                    || (eager_fib.is_some()
+                        && disp == PacketDisposition::FibGenerationMismatch
+                        && meta.fib_generation > validation.fib_generation)
+                {
+                    received.unread_last();
+                    break;
+                }
+                parsed_meta = Some(meta);
+            }
+        }
         if should_record_rx_descriptor_telemetry(is_injected, was_replay) {
             record_rx_descriptor_telemetry(desc, area, telemetry, worker_ctx);
         }
         let mut recycle_now = true;
-        if let Some(meta) = injected_meta.or_else(|| try_parse_metadata(area.area(), desc)) {
+        if let Some(meta) = parsed_meta.or_else(|| try_parse_metadata(area.area(), desc)) {
             // #18560: a held pass's packets were counted when first read.
             if !pass.held_pass {
                 telemetry.counters.metadata_packets += 1;
             }
-            let disposition = classify_metadata(meta, validation);
+            let mut disposition = classify_metadata(meta, validation);
+            // #19059 (AHEAD at FIB-only bumps): on an AHEAD FIB mismatch in an
+            // ordinary native pass, check whether the coordinator published a
+            // validation-only FIB advance over the exact same
+            // `Arc<ForwardingState>` this worker already holds. Adopting it in
+            // place preserves #6592 (same forwarding Arc, zero table tear) and
+            // eliminates mid-tick/mid-batch AHEAD drops while staying strictly
+            // fail-closed on any forwarding-Arc rotation, config change,
+            // rollback, or spoofed ahead stamp.
+            if disposition == PacketDisposition::FibGenerationMismatch
+                && !pass.held_pass
+                && !is_injected
+                && !was_replay
+                && !parked_in_batch
+                && meta.fib_generation > validation.fib_generation
+                && let Some(eager) = eager_fib.as_mut()
+                && let Some(live) = crate::afxdp::try_adopt_validation_only_fib_advance(
+                    eager.forwarding,
+                    validation,
+                    eager.shared_runtime,
+                )
+            {
+                eager
+                    .prev_views
+                    .on_tick(validation, eager.forwarding, live, now_ns);
+                binding.seen_current_stamp = false;
+                for sibling in left.iter_mut().chain(right.iter_mut()) {
+                    sibling.seen_current_stamp = false;
+                }
+                validation = live;
+                *eager.validation = live;
+                sessions.set_forwarding_revalidation_gen_with_neighbor(
+                    live.config_generation,
+                    live.fib_generation,
+                    live.neighbor_generation,
+                );
+                disposition = classify_metadata(meta, validation);
+            }
             if disposition == PacketDisposition::Valid {
                 telemetry.counters.validated_packets += 1;
                 telemetry.counters.validated_bytes += desc.len as u64;
@@ -13874,12 +13942,21 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 }
             } else if !is_injected
                 && (!was_replay || pass.held_pass)
-                && pass.parks(&meta, disposition, now_ns)
+                && pass.parks_with(
+                    eager_fib
+                        .as_ref()
+                        .map(|e| &*e.prev_views)
+                        .or(pass.prev_views),
+                    &meta,
+                    disposition,
+                    now_ns,
+                )
             {
                 // #18560: stamped with a forwarding view this worker has left.
                 // Park it; the next poll of this binding processes it under
                 // that view's tables and validation. Not recycled here.
                 binding.view_held.push((desc, meta));
+                parked_in_batch = true;
                 recycle_now = false;
             } else {
                 // #18560: split every generation-mismatch DROP by the stamp's

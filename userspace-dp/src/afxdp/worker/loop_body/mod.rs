@@ -567,8 +567,11 @@ pub(crate) fn worker_loop(
     let mut wr_state = WorkerRuntimeState::IdleBlock;
     let mut wr_last_loop_ns = monotonic_nanos();
     let mut wr_last_publish_ns = wr_last_loop_ns;
-    // #11075: last route-change alarm emission (rate-limit state).
+    // #11075: last route-change alarm emission (rate-limit state) and the last
+    // FIB generation checked for that alarm (kept separate from `validation`
+    // because #19059 may eagerly advance `validation.fib_generation` mid-tick).
     let mut last_route_change_alarm_ns: u64 = 0;
+    let mut last_alarmed_fib_generation: u32 = validation.fib_generation;
     // #18560: forwarding views this worker has left, kept for the packets the
     // shim still stamps with them (matched-view grace, `PrevViews`).
     let mut prev_views = crate::afxdp::PrevViews::default();
@@ -946,7 +949,7 @@ pub(crate) fn worker_loop(
         // resolution changes the egress zone. Count sessions awaiting that
         // lazy work and rate-limit the alarm; this tick does no route lookup.
         if crate::afxdp::poll_descriptor::should_alarm_route_change(
-            validation.fib_generation,
+            last_alarmed_fib_generation,
             live_validation.fib_generation,
             sessions.len(),
             last_route_change_alarm_ns,
@@ -956,12 +959,13 @@ pub(crate) fn worker_loop(
                 .fetch_add(sessions.len() as u64, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
                 "xpf-userspace-dp: WARNING: FIB generation {} -> {} with {} established sessions: stale sessions re-resolve on next hit; zone policy is re-judged if the egress zone changes (#11373/#12074)",
-                validation.fib_generation,
+                last_alarmed_fib_generation,
                 live_validation.fib_generation,
                 sessions.len(),
             );
             last_route_change_alarm_ns = loop_now_ns;
         }
+        last_alarmed_fib_generation = live_validation.fib_generation;
         // #18560: keep the view being left (its tables are the current
         // `forwarding` Arc until the swap below) for the packets still stamped
         // with it; otherwise drop expired views.
@@ -1477,7 +1481,7 @@ pub(crate) fn worker_loop(
                 mirror_targets.as_ref(),
                 &mut sessions,
                 &mut screen_state,
-                validation,
+                &mut validation,
                 loop_now_ns,
                 loop_now_secs,
                 ha_startup_grace_until_secs,
@@ -1508,7 +1512,8 @@ pub(crate) fn worker_loop(
                 &rg_epochs,
                 cold_path_sample_mask,
                 injected_packet,
-                &prev_views,
+                &mut prev_views,
+                &shared_runtime,
             ) {
                 did_work = true;
             }

@@ -2816,14 +2816,46 @@ own view's flow-cache entry:
     split by direction. A valid held-view miss is not a metadata mismatch
     and does not increment either counter.
 
-  So the saving is measurable and so is what remains: AHEAD stays, by design.
+  So the saving is measurable and so is what remains: AHEAD on rotated
+  forwarding publishes stays a drop by design, while validation-only FIB
+  publishes and straddling-batch reseeds are handled by `#19059` below.
+- **Validation-only FIB bumps and straddling batches (#19059).**
+  - **Eager adoption of validation-only FIB bumps (`types/runtime_view.rs`,
+    `try_adopt_validation_only_fib_advance`).** On an AHEAD
+    `FibGenerationMismatch` during an ordinary native descriptor pass (with no
+    packets parked in the current batch), the worker checks the live
+    `RuntimeView` and adopts its `ValidationState` in place **only** when
+    `Arc::ptr_eq(worker_forwarding, live.forwarding())` holds (ABA-impossible
+    while the worker holds its `Arc`), both snapshots are installed,
+    `config_generation` and `neighbor_generation` are unchanged, and
+    `fib_generation` strictly advanced. The left view is retained in
+    `prev_views`, `seen_current_stamp` is cleared across all worker bindings,
+    and `sessions.set_forwarding_revalidation_gen_with_neighbor` advances to
+    the adopted pair. Any publish that rotated `ForwardingState`, changed
+    `config_generation` or `neighbor_generation`, rolled back, or arrived as a
+    spoofed ahead stamp fails closed as an AHEAD drop. The `#11075/#12074`
+    route-change alarm in `worker_loop` tracks `last_alarmed_fib_generation`
+    separately so eager adoption never suppresses it.
+  - **Straddling-batch unread guard (`poll_descriptor/mod.rs`,
+    `ReadRx::unread_last`).** When an ordinary batch has already parked at
+    least one older-view native descriptor (`parked_in_batch`), the loop stops
+    before processing the first subsequent current-view (or eagerly-adoptable
+    AHEAD FIB) native descriptor: it calls `received.unread_last()` before
+    recording RX/metadata telemetry and breaks so `ReadRx::release` + `Drop`
+    cancel the unread tail back onto the RX ring. The immediately following
+    `poll_binding` batch runs the held pass while the old-generation
+    flow-cache entries are still intact (eliminating up to 63 `NEWER`
+    held-misses per flow per publish), and the next batch processes the
+    current-stamped tail in strict FIFO order.
 - **Cost** (seat AE: stated, not "nothing").
-  - Per packet of ordinary (Valid) traffic, the descriptor pass carries four
+  - Per packet of ordinary (Valid) traffic, the descriptor pass carries five
     well-predicted branches: `held_next < held_len`, the `!pass.held_pass`
-    guard before the PMech pop, the `metadata_packets` guard, and the
-    `pass.held_pass` test on the flow-cache `Consumed` arm. It also carries
-    one branch-free flag store, `seen_current_stamp`. The iperf3 A/B against
-    master is the measurement (`docs/log/18560.md`).
+    guard before the PMech pop, the register-local `parked_in_batch` guard
+    (false on every non-straddling batch), the `metadata_packets` guard, and
+    the `pass.held_pass` test on the flow-cache `Consumed` arm. It also carries
+    one branch-free flag store, `seen_current_stamp`. Eager FIB adoption sits
+    entirely on the cold AHEAD `FibGenerationMismatch` branch. The iperf3 A/B
+    against master is the measurement (`docs/log/18560.md`).
   - The park check itself sits in the mismatch branch.
   - Per RX batch, the poll adds one `view_held.is_empty()` test and a
     two-slot `PrevViews::is_empty()` test.
@@ -2841,9 +2873,12 @@ own view's flow-cache entry:
   by its flow-cache entry, and a CoS runtime change clears the retained views.
   A publish that renumbers zones can attribute one window of held packets'
   zone counters to the new slot map (counters only).
-- **Ordering.** Inside the one RX batch per binding that straddles the stamp
-  switch, parked (older) packets are transmitted after the batch's
-  current-stamped ones.
+- **Ordering.** On single-producer (native) RX rings, `#19059`'s
+  straddling-batch unread guard breaks the ordinary batch at the first
+  current-stamped descriptor after any parked packet so the held pass drains
+  the older-stamped prefix first, preserving strict FIFO transmission order
+  across the publish. Only multi-CPU RPS reorder windows on generic rings can
+  still deliver an older-stamped straggler behind a current-stamped packet.
 
 ## First-hit source-NAT revalidation on a non-owner (#16215, #18531, #18691)
 

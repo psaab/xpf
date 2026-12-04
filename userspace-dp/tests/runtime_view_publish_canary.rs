@@ -140,9 +140,12 @@ const ALLOWED_READER_LOADS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/afxdp/types/runtime_view.rs",
-        1,
-        "load_forwarding_if_changed — the #1188 short-circuit for \
-         forwarding-only readers",
+        2,
+        "load_forwarding_if_changed (#1188 short-circuit for forwarding-only \
+         readers) + try_adopt_validation_only_fib_advance (#19059 eager \
+         adoption of validation-only FIB bumps, gated on Arc::ptr_eq against \
+         the worker's held forwarding Arc so (validation, forwarding) can \
+         never tear)",
     ),
     (
         "src/afxdp/coordinator/wg_control/mod.rs",

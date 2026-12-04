@@ -1078,6 +1078,18 @@ impl RuntimeViewChannel {
     pub(in crate::afxdp) fn publish(&self, view: Arc<RuntimeView>) {
         self.inner.store(view);
     }
+
+    /// Test-only helper to publish a coherent `(validation, forwarding)` pair
+    /// on a test-local channel without repeating `RuntimeView::new` across
+    /// test modules scanned by `runtime_view_publish_canary`.
+    #[cfg(test)]
+    pub(in crate::afxdp) fn publish_for_test(
+        &self,
+        validation: ValidationState,
+        forwarding: Arc<ForwardingState>,
+    ) {
+        self.publish(Arc::new(RuntimeView::new(validation, forwarding)));
+    }
 }
 
 /// The READ side of the runtime-view channel — what workers, the GRE
@@ -1128,6 +1140,49 @@ pub(in crate::afxdp) fn load_forwarding_if_changed(
         None
     } else {
         Some(view.forwarding().clone())
+    }
+}
+
+/// #19059: check whether the latest published [`RuntimeView`] is a
+/// validation-only FIB advance over the worker's ALREADY-HELD `forwarding`
+/// `Arc`.
+///
+/// # Why this preserves #6592
+///
+/// A torn pair pairs a newer validation with an older forwarding table (or
+/// vice versa). This helper returns `Some(live)` ONLY when:
+/// 1. `Arc::ptr_eq(forwarding, view.forwarding())` — the published view
+///    carries the EXACT same `Arc<ForwardingState>` the worker already holds
+///    (ABA-impossible while the worker holds `forwarding`);
+/// 2. both snapshots are installed, `config_generation` and
+///    `neighbor_generation` are unchanged, and `fib_generation` strictly
+///    advanced (`live.fib_generation > current_validation.fib_generation`).
+///
+/// Therefore `(live, forwarding)` IS the exact coherent pair the coordinator
+/// published (`Coordinator::republish_runtime_validation`), never a torn pair.
+/// Any publish that rotated `ForwardingState` (config apply, route/policy
+/// rebuild, neighbor push, fabric refresh, stop) allocates a new `Arc`, fails
+/// `Arc::ptr_eq`, and returns `None` (fail-closed).
+#[inline]
+pub(in crate::afxdp) fn try_adopt_validation_only_fib_advance(
+    forwarding: &Arc<ForwardingState>,
+    current_validation: ValidationState,
+    shared_runtime: &RuntimeViewReader,
+) -> Option<ValidationState> {
+    if !current_validation.snapshot_installed {
+        return None;
+    }
+    let view = shared_runtime.load();
+    let live = view.validation();
+    if live.snapshot_installed
+        && Arc::ptr_eq(forwarding, view.forwarding())
+        && live.config_generation == current_validation.config_generation
+        && live.neighbor_generation == current_validation.neighbor_generation
+        && live.fib_generation > current_validation.fib_generation
+    {
+        Some(live)
+    } else {
+        None
     }
 }
 
@@ -1630,5 +1685,108 @@ mod tests {
         );
         assert!(!view.pmech_inventory().complete());
         assert!(!view.pmech_inventory().has_main_table_routes());
+    }
+
+    #[test]
+    fn validation_only_fib_advance_predicate_table_19059() {
+        let base = ValidationState {
+            snapshot_installed: true,
+            config_generation: 7,
+            fib_generation: 9,
+            neighbor_generation: 2,
+        };
+        let fwd_a = Arc::new(ForwardingState::default());
+        let fwd_b = Arc::new(ForwardingState::default());
+        let channel = RuntimeViewChannel::default();
+        let reader = channel.reader();
+
+        // Validation-only FIB advance over the EXACT same forwarding Arc -> adopt.
+        let fib_next = ValidationState {
+            fib_generation: 10,
+            ..base
+        };
+        channel.publish_for_test(fib_next, Arc::clone(&fwd_a));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(&fwd_a, base, &reader),
+            Some(fib_next),
+            "same forwarding Arc + strictly newer fib_generation must adopt"
+        );
+
+        // Different forwarding Arc (even if default-equal) -> refuse (#6592).
+        channel.publish_for_test(fib_next, Arc::clone(&fwd_b));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(&fwd_a, base, &reader),
+            None,
+            "rotated forwarding Arc must never eagerly adopt"
+        );
+
+        // Same Arc, equal or rolled-back fib_generation -> refuse.
+        channel.publish_for_test(base, Arc::clone(&fwd_a));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(&fwd_a, base, &reader),
+            None,
+            "equal fib_generation is not an advance"
+        );
+        let rollback = ValidationState {
+            fib_generation: 8,
+            ..base
+        };
+        channel.publish_for_test(rollback, Arc::clone(&fwd_a));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(&fwd_a, base, &reader),
+            None,
+            "rolled-back fib_generation must fail closed"
+        );
+
+        // Same Arc, config_generation changed -> refuse.
+        let cfg_advance = ValidationState {
+            config_generation: 8,
+            fib_generation: 10,
+            ..base
+        };
+        channel.publish_for_test(cfg_advance, Arc::clone(&fwd_a));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(&fwd_a, base, &reader),
+            None,
+            "config_generation change must fail closed"
+        );
+
+        // Same Arc, neighbor_generation changed -> refuse.
+        let neigh_advance = ValidationState {
+            fib_generation: 10,
+            neighbor_generation: 3,
+            ..base
+        };
+        channel.publish_for_test(neigh_advance, Arc::clone(&fwd_a));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(&fwd_a, base, &reader),
+            None,
+            "neighbor_generation change must fail closed"
+        );
+
+        // Uninstalled current or live snapshot -> refuse.
+        let uninstalled = ValidationState {
+            snapshot_installed: false,
+            ..fib_next
+        };
+        channel.publish_for_test(uninstalled, Arc::clone(&fwd_a));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(&fwd_a, base, &reader),
+            None,
+            "uninstalled live view must fail closed"
+        );
+        channel.publish_for_test(fib_next, Arc::clone(&fwd_a));
+        assert_eq!(
+            try_adopt_validation_only_fib_advance(
+                &fwd_a,
+                ValidationState {
+                    snapshot_installed: false,
+                    ..base
+                },
+                &reader,
+            ),
+            None,
+            "uninstalled current view must fail closed"
+        );
     }
 }
