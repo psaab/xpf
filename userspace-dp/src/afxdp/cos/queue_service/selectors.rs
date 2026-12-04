@@ -233,14 +233,16 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
         let head_len = cos_item_len(head);
         // #18748 review cycle 3 (Rule 2): on a per-batch root, root credit
         // for this visit only once the queue's own tokens cover its head.
-        let root_gate = acquire_exact_visit_root(
+        let wake_root_tokens = acquire_exact_visit_root(
             &mut root.tokens,
             per_batch_root_lease(per_batch, &root.shared_root_lease),
             queue.hot.tokens,
             head_len,
             now_ns,
         );
-        if root_gate && root.tokens < head_len {
+        if let Some(wake_root_tokens) = wake_root_tokens
+            && root.tokens < head_len
+        {
             // #18748: whether this queue parks still demanding its reservation.
             let parks_with_demand = queue.hot.tokens >= head_len;
             // #760 instrumentation: record the per-queue observation
@@ -271,7 +273,7 @@ pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
                 continue;
             }
             if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
-                root.tokens,
+                wake_root_tokens,
                 root.shaping_rate_bytes,
                 queue.hot.tokens,
                 queue.transmit_rate_bytes(),
@@ -433,7 +435,7 @@ pub(in crate::afxdp) fn select_nonexact_cos_guarantee_batch_into(
             continue;
         };
         let head_len = cos_item_len(head);
-        if per_batch {
+        let wake_root_tokens = if per_batch {
             // #18748 (Rule 2 and the pool floor): root for this visit only
             // once the guarantee's own tokens cover its head, leaving the
             // pool floor (`root_limit`).
@@ -449,13 +451,16 @@ pub(in crate::afxdp) fn select_nonexact_cos_guarantee_batch_into(
                 &mut root.tokens,
                 root.shared_root_lease.as_deref(),
                 visit,
+                head_len,
                 root_limit,
                 now_ns,
-            );
-        }
+            )
+        } else {
+            root.tokens
+        };
         if root.tokens < head_len {
             if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
-                root.tokens,
+                wake_root_tokens,
                 root.shaping_rate_bytes,
                 queue.hot.tokens,
                 queue.transmit_rate_bytes(),
@@ -622,7 +627,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
             {
                 continue;
             }
-            if per_batch {
+            let wake_root_tokens = if per_batch {
                 // #18748 (Rule 2 and the pool floor): surplus takes root per
                 // batch, leaving the pool floor (`root_limit`), and only for a
                 // batch it can build: a non-exact queue needs the residual
@@ -660,10 +665,13 @@ pub(super) fn select_cos_surplus_batch_filtered(
                     &mut root.tokens,
                     root.shared_root_lease.as_deref(),
                     budget.min(cos_guarantee_visit_cap_bytes()).max(head_len),
+                    head_len,
                     root_limit,
                     now_ns,
-                );
-            }
+                )
+            } else {
+                root.tokens
+            };
             if root.tokens < head_len {
                 // A turn never parks (`SurplusPass::Colocated`).
                 if pass.colocated() {
@@ -672,7 +680,7 @@ pub(super) fn select_cos_surplus_batch_filtered(
                 // #18748: whether this queue parks still demanding its reservation.
                 let parks_with_demand = queue.config.exact && queue.hot.tokens >= head_len;
                 if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
-                    root.tokens,
+                    wake_root_tokens,
                     root.shaping_rate_bytes,
                     queue.hot.tokens,
                     queue.transmit_rate_bytes(),

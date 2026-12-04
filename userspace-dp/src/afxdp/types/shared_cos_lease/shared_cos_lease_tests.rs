@@ -4030,3 +4030,162 @@ fn the_pace_share_never_pairs_two_epochs_under_a_live_writer_19100() {
     );
     assert!(coherent > 0, "premise: the reader observed published epochs ({unavailable} unavailable)");
 }
+
+#[test]
+fn shared_cos_root_lease_state_size_and_alignment_unchanged_19073() {
+    // #19073 HPC invariant: concurrent exact protection reuses the single
+    // packed `credits` word on `SharedCoSLeaseState` (zero new shared atomics
+    // or cache lines).
+    assert_eq!(std::mem::size_of::<SharedCoSLeaseState>(), 64);
+    assert_eq!(std::mem::align_of::<SharedCoSLeaseState>(), 64);
+}
+
+#[test]
+fn shared_cos_root_lease_acquire_per_batch_exact_not_blocked_by_concurrent_nonexact_19073() {
+    // On a 16 KB root (C = 4,096 B, F = 2,048 B), a concurrent 3,000 B
+    // non-exact batch leaves `C - outstanding = 1,096 < 1,500`, which parked
+    // exact under legacy `acquire`. `acquire_per_batch` lets exact take up to
+    // `C` from the remaining pool while conserving `avail + out <= burst`.
+    let shaping = 25 * 1_000_000_000 / 8;
+    let burst = 16_000u64;
+    let lease = SharedCoSRootLease::new(shaping, burst, 6);
+    let cap = lease.max_total_leased();
+    assert_eq!(cap, tx_frame_capacity() as u64);
+    let floor = cap / 2;
+    let now = 1_000_000_000u64;
+
+    // Non-exact acquires a 3,000 B P1 frame leaving `floor` in the pool.
+    let ne = lease.acquire_per_batch(now, 3_000, 3_000, floor);
+    assert_eq!(ne, Ok(3_000));
+    assert_eq!(lease.outstanding_for_test(), 3_000);
+
+    // Concurrent exact acquires a full `C`-byte visit despite `outstanding = 3,000`.
+    let ex = lease.acquire_per_batch(now, cap, 1_500, 0);
+    assert_eq!(ex, Ok(cap));
+    let (avail, out, _) = shared_cos_lease_snapshot(&lease);
+    assert_eq!(out, 3_000 + cap);
+    assert_eq!(avail + out, burst);
+
+    // Settle both batches: outstanding returns cleanly to 0.
+    lease.consume(3_000);
+    lease.consume(cap);
+    let (avail_end, out_end, _) = shared_cos_lease_snapshot(&lease);
+    assert_eq!(out_end, 0);
+    assert_eq!(avail_end, burst - 3_000 - cap);
+}
+
+#[test]
+fn shared_cos_root_lease_acquire_per_batch_min_bytes_refusal_does_zero_cas_19073() {
+    // When available credit above `pool_floor` is below `min_bytes`,
+    // `acquire_per_batch` must refuse without mutating `credits` (zero CASes
+    // on `credits`) and return the observed shortfall balance for wakeup-tick
+    // estimation.
+    let shaping = 25 * 1_000_000_000 / 8;
+    let lease = SharedCoSRootLease::new(shaping, 16_000, 6);
+    let now = 1_000_000_000u64;
+    // Initialize refill clock and drain available pool down to 1,000 B.
+    let _ = lease.acquire_per_batch(now, 4_000, 1_500, 0);
+    lease.consume(4_000);
+    lease
+        .state
+        .credits
+        .store(pack_shared_cos_lease_credits(1_000, 0), Ordering::Relaxed);
+    let _ = lease_cas_probe::take();
+
+    let res = lease.acquire_per_batch(now, 4_000, 1_500, 0);
+    assert_eq!(res, Err(1_000));
+    assert_eq!(
+        lease_cas_probe::take(),
+        0,
+        "sub-head refusal must perform zero CASes on shared root lease"
+    );
+    let (avail, out, _) = shared_cos_lease_snapshot(&lease);
+    assert_eq!(avail, 1_000);
+    assert_eq!(out, 0);
+}
+
+#[test]
+fn shared_cos_root_lease_acquire_per_batch_nonexact_2c_cap_19073() {
+    // While exact holds `C` in flight, non-exact (`pool_floor > 0`) still gets
+    // a full `C` batch (including 3,000 B P1 frames and G1a/G2 guarantees),
+    // but cannot push total outstanding past `2 * C`. When `pool_floor == 0`
+    // (exact idle), non-exact is not held to `2 * C`.
+    let shaping = 25 * 1_000_000_000 / 8;
+    let lease = SharedCoSRootLease::new(shaping, 16_000, 6);
+    let cap = lease.max_total_leased();
+    let floor = cap / 2;
+    let now = 1_000_000_000u64;
+
+    // Exact holds `C` in flight.
+    assert_eq!(lease.acquire_per_batch(now, cap, 1_500, 0), Ok(cap));
+    // Non-exact peer still gets a full 3,000 B P1 batch concurrently with exact.
+    assert_eq!(lease.acquire_per_batch(now, 3_000, 3_000, floor), Ok(3_000));
+    // Second non-exact peer sees `2*C - (C + 3000) = 1,096 < 1,500`, while
+    // `avail_above_floor = 16,000 - cap - 3,000 - floor = 6,856 >= 1,500`:
+    // refused with zero CASes and returns `Err(avail_above_floor)` so
+    // `estimate_cos_queue_wakeup_tick` wakes in a single 50 us wheel tick
+    // instead of a full low-rate refill duration.
+    let expected_avail_above_floor = 16_000 - cap - 3_000 - floor;
+    let _ = lease_cas_probe::take();
+    assert_eq!(
+        lease.acquire_per_batch(now, 3_000, 1_500, floor),
+        Err(expected_avail_above_floor)
+    );
+    assert_eq!(
+        lease_cas_probe::take(),
+        0,
+        "2*C headroom refusal must perform zero CASes on shared root lease"
+    );
+    // Exact (pool_floor == 0) is still unrestricted by `2 * C` and can acquire
+    // from the remaining available pool.
+    assert_eq!(lease.acquire_per_batch(now, cap, 1_500, 0), Ok(cap));
+    let (avail, out, _) = shared_cos_lease_snapshot(&lease);
+    assert_eq!(avail + out, 16_000);
+}
+
+#[test]
+fn shared_cos_root_lease_acquire_per_batch_edge_cases_19073() {
+    let shaping = 25 * 1_000_000_000 / 8;
+    let now = 1_000_000_000u64;
+
+    // 1. `requested == 0` -> Err(0) with zero CASes.
+    let lease = SharedCoSRootLease::new(shaping, 16_000, 6);
+    let cap = lease.max_total_leased();
+    // Prime last_refill_ns once, then reset probe.
+    let _ = lease.acquire_per_batch(now, 1_500, 1_500, 0);
+    lease.release_unused(1_500);
+    let _ = lease_cas_probe::take();
+    assert_eq!(lease.acquire_per_batch(now, 0, 0, 0), Err(0));
+    assert_eq!(lease_cas_probe::take(), 0);
+
+    // 2. `min_bytes > C` -> Err(avail_above_floor) with zero CASes.
+    assert_eq!(
+        lease.acquire_per_batch(now, cap + 1, cap + 1, 0),
+        Err(16_000)
+    );
+    assert_eq!(lease_cas_probe::take(), 0);
+
+    // 3. `min_bytes == 0`: succeeds up to `requested.min(C)` when pool > floor,
+    //    and returns Err(0) with zero CASes when `pool_floor >= available_tokens`.
+    assert_eq!(lease.acquire_per_batch(now, 1_000, 0, 0), Ok(1_000));
+    lease.release_unused(1_000);
+    let _ = lease_cas_probe::take();
+    assert_eq!(lease.acquire_per_batch(now, 1_000, 0, 16_000), Err(0));
+    assert_eq!(lease.acquire_per_batch(now, 1_000, 1_000, 20_000), Err(0));
+    assert_eq!(lease_cas_probe::take(), 0);
+
+    // 4. `burst_bytes < 2 * C` (explicit one-frame burst = 4,096 B, C = 4,096 B,
+    //    F = 2,048 B): non-exact respects pool_floor and conservation holds.
+    let frame_cap = tx_frame_capacity() as u64;
+    let small = SharedCoSRootLease::new(shaping, frame_cap, 4);
+    assert_eq!(small.max_total_leased(), frame_cap);
+    assert!(small.config.burst_bytes < small.max_total_leased().saturating_mul(2));
+    let floor = frame_cap / 2;
+    assert_eq!(small.acquire_per_batch(now, 3_000, 3_000, floor), Err(frame_cap - floor));
+    assert_eq!(small.acquire_per_batch(now, 1_500, 1_500, floor), Ok(1_500));
+    assert_eq!(small.acquire_per_batch(now, frame_cap, 1_500, 0), Ok(frame_cap - 1_500));
+    let (avail, out, _) = shared_cos_lease_snapshot(&small);
+    assert_eq!(avail, 0);
+    assert_eq!(out, frame_cap);
+    assert_eq!(avail + out, frame_cap);
+}

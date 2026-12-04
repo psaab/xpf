@@ -424,14 +424,18 @@ mod.rs for further file-level breakdown.
     nothing (`republish_cos_exact_demand_if_changed`): a selector top-up can
     turn a queue into demand and park it on root with no enqueue, service or
     settle to publish the change.
-  - Root credit on a shaped root (#18748, #19075). The shared root
-    lease grants whoever asks first, up to its outstanding cap `C`
-    (`max_total_leased`: `burst / 4` at most on bursts `>= 4 × tx_frame_capacity`,
-    floored at `min(tx_frame_capacity, burst)` since #19051 so a small explicit
-    root burst down to one frame still admits a full frame), and credit a worker
-    keeps in `root.tokens` between drains is out of every other worker's reach. Two
-    mechanisms make "a worker holds root it cannot spend" impossible rather
-    than detected after the fact:
+  - Root credit on a shaped root (#18748, #19075, #19073). On a per-batch
+    shaped root, `SharedCoSRootLease::acquire_per_batch` caps each individual
+    batch grant at `C` (`max_total_leased`: `burst / 4` at most on bursts
+    `>= 4 × tx_frame_capacity`, floored at `min(tx_frame_capacity, burst)`
+    since #19051 so a small explicit root burst down to one frame still admits
+    a full frame), lets exact (`pool_floor == 0`) draw from `available_tokens`
+    without being blocked by concurrent peers' `outstanding_leased_tokens`, and
+    bounds aggregate outstanding credit for non-exact acquires while exact is
+    active (`pool_floor > 0`) at `2 * C`; credit a worker keeps in `root.tokens`
+    between drains is out of every other worker's reach. Two mechanisms make
+    "a worker holds root it cannot spend" impossible rather than detected after
+    the fact:
     - Rule 2, no root credit held between drains
       (`tx_completion::cos_root_credit_per_batch`: every shaped root with a
       shared root lease, whether or not it carries an exact class — #18748
@@ -468,7 +472,7 @@ mod.rs for further file-level breakdown.
       grant, guarantee and surplus alike, never takes the lease's AVAILABLE
       pool below one frame `F = min(tx_frame_capacity, C / 2)`
       (`RootGrantLimit::nonexact`,
-      `SharedCoSRootLease::acquire_above_pool_floor`). Exact service takes
+      `SharedCoSRootLease::acquire_per_batch`). Exact service takes
       the whole pool (`RootGrantLimit::FULL`). With no root credit held
       between drains, an exact frame would otherwise find the pool
       best-effort had just drained, root-park for a 50 us wheel tick and
@@ -598,14 +602,29 @@ mod.rs for further file-level breakdown.
       accounting including failed drains across 16 KB / 96 KB / default
       bursts, and a six-worker contention bench run on demand);
       `docs/log/18748.md` and `docs/log/19075.md` have the numbers.
-    - No share of the root is reserved for exact demand at the lease. Review
-      cycle 3 had a "Rule 1" that held non-exact grants to `C - R` of the
-      outstanding cap, `R` the demanding exact classes' share. It gave a
-      configured non-exact guarantee nothing when the demanding exact rates
-      covered the root, and it never sent a non-exact packet larger than
-      `C - R` (a 3,000-byte packet at a 16 KB root). The serial drain
-      simulation cannot exercise it, and a six-thread probe held a 12 Gb/s
-      exact class at its rate without it. It was split out to #19073.
+    - No `C - R` share of the root is reserved for exact demand at the lease
+      (cycle 3's "Rule 1" gave a configured non-exact guarantee nothing when
+      demanding exact rates covered the root and never sent a non-exact
+      packet larger than `C - R`, e.g. 3,000 B at a 16 KB root). Instead,
+      #19073 solves concurrent-in-flight exact starvation via
+      `SharedCoSRootLease::acquire_per_batch` on the same single packed
+      `state.credits` `AtomicU64` (zero new shared atomics/cache lines): each
+      batch grant is capped at `C = max_total_leased`, exact acquires
+      (`pool_floor == 0`) are not blocked by concurrent peers'
+      `outstanding_leased_tokens` (Rule 2 holds `outstanding == 0` between
+      drains and the pool floor keeps `available >= F`), non-exact acquires
+      while exact is active (`pool_floor > 0`) bound total outstanding at
+      `2 * C` (allowing full exact + non-exact overlap including 3,000 B P1
+      frames and G1a/G2 guarantees while bounding non-exact thundering-herd
+      pool drain on 12–24 KB roots), and sub-`min_bytes` misses return the
+      observed shortfall with zero CASes so concurrent peers never lose
+      sub-head fragments transiently. #19073 also removed the premature
+      pre-submit `refresh_cos_interface_activity` call in
+      `build_nonexact_cos_batch_with_demand`, which previously refunded
+      in-flight `root.tokens` back to `available_tokens` before
+      `submit_cos_batch` whenever a non-exact batch emptied its queue. Pinned
+      in `queue_service/tests/concurrent_root_reserve_19073.rs` and
+      `shared_cos_lease_tests.rs`; `docs/log/19073.md` has the measurements.
     - This replaces cycle 1's surplus-release predicate
       (`hold_root_only_for_spendable_surplus`) and cycle 2's 200 us idle
       reclaim timer (`reclaim_idle_root_credit`), both removed: each guessed

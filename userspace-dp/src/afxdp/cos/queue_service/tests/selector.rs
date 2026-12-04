@@ -1554,7 +1554,11 @@ fn shared_residual_reservation_refunds_on_unused_retry_and_drop_19144() {
         let (backlog, now) = seed_pool(10_000);
         let root_lease = Arc::new(SharedCoSRootLease::new(25_000_000_000 / 8, 64 * 1024, 2));
         // Drain the entire root lease so acquire_root_for_batch grants 0.
-        while root_lease.acquire(now, u64::MAX) > 0 {}
+        while {
+            let g = root_lease.acquire(now, u64::MAX);
+            root_lease.consume(g);
+            g > 0
+        } {}
         let mut root = residual_and_exact_test_root(false);
         root.tokens = 0;
         root.shared_root_lease = Some(root_lease.clone());

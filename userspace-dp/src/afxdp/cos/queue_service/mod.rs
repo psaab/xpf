@@ -604,22 +604,34 @@ fn build_nonexact_cos_batch_with_demand(
             }
         }
     };
-    if selected.is_some() {
-        refresh_cos_interface_activity(binding, root_ifindex);
-    }
+    // #19073: do NOT call `refresh_cos_interface_activity` here before
+    // `submit_cos_batch` settles the built batch. When `selected` popped the
+    // last resident items from the worker's queue(s), a pre-submit refresh
+    // saw `old_nonempty > 0 && new_nonempty == 0` and immediately ran
+    // `release_cos_root_lease_on_cos` (and `release_unused_v8` on any empty
+    // guaranteed queue), refunding the in-flight batch's root credit back to
+    // `SharedCoSRootLease::available_tokens` before transmit; `submit_cos_batch`
+    // then transmitted the batch unshaped and `consume(sent_bytes)` subtracted
+    // from concurrent peers' `outstanding_leased_tokens`. Every exit arm of
+    // `submit_local` / `submit_prepared` (Ok / Retry / Drop) already calls
+    // `refresh_cos_interface_activity` at the true post-submit settle boundary,
+    // matching `build_colocated_nonexact_turn_batch`.
     selected
 }
 
-/// #18748 review cycle 3 (Rule 2): the exact selectors' root step on a root
-/// that takes root credit per batch (`root_lease` is `Some` only there). An
-/// exact queue whose own tokens cover its head acquires root for its visit
-/// (own tokens, capped at the visit cap) from the full outstanding cap; one
-/// whose own tokens are short takes no root at all, so a worker never holds
-/// root while its exact queue waits on queue-lease credit (the crossed
-/// lease). Returns whether the selector's root-token gate applies: it does
-/// not for a short queue on a per-batch root, which the own-token gate
-/// handles (parks it on its own tokens, or leaves a surplus-sharing queue to
-/// the surplus pass). On other roots it is a no-op that returns true.
+/// #18748 review cycle 3 (Rule 2) + #19073: the exact selectors' root step on a
+/// root that takes root credit per batch (`root_lease` is `Some` only there).
+/// An exact queue whose own tokens cover its head acquires root for its visit
+/// (own tokens, capped at the visit cap) via `acquire_root_for_batch` with
+/// `RootGrantLimit::FULL`; one whose own tokens are short takes no root at all,
+/// so a worker never holds root while its exact queue waits on queue-lease
+/// credit (the crossed lease). Returns `Some(wake_root_tokens)` when the
+/// selector's root-token gate applies (carrying the effective root balance for
+/// wakeup-tick estimation on sub-head miss without stealing credit), or `None`
+/// for a short queue on a per-batch root, which the own-token gate handles
+/// (parks it on its own tokens, or leaves a surplus-sharing queue to the
+/// surplus pass). On other roots (`root_lease.is_none()`) it is a no-op that
+/// returns `Some(*root_tokens)`.
 #[inline]
 fn acquire_exact_visit_root(
     root_tokens: &mut u64,
@@ -627,18 +639,24 @@ fn acquire_exact_visit_root(
     queue_tokens: u64,
     head_len: u64,
     now_ns: u64,
-) -> bool {
+) -> Option<u64> {
     if root_lease.is_none() {
-        return true;
+        return Some(*root_tokens);
     }
     if queue_tokens < head_len {
-        return false;
+        return None;
     }
     let visit = queue_tokens
         .min(cos_guarantee_visit_cap_bytes())
         .max(head_len);
-    acquire_root_for_batch(root_tokens, root_lease, visit, RootGrantLimit::FULL, now_ns);
-    true
+    Some(acquire_root_for_batch(
+        root_tokens,
+        root_lease,
+        visit,
+        head_len,
+        RootGrantLimit::FULL,
+        now_ns,
+    ))
 }
 
 /// The root lease a selector acquires from per batch: `Some` only on a root

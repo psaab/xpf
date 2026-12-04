@@ -467,7 +467,11 @@ fn a_top_up_that_parks_on_root_publishes_its_demand_18748() {
     ));
     // A peer drains the shared root credit, so this worker's prime acquires
     // nothing at `now`.
-    while root_lease.acquire(now, u64::MAX) > 0 {}
+    while {
+        let g = root_lease.acquire(now, u64::MAX);
+        root_lease.consume(g);
+        g > 0
+    } {}
     let exact_lease = Arc::new(SharedCoSQueueLease::new(24 * GBIT, 24 * GBIT / 100, 2));
     let backlog = Arc::new(SharedCoSExactBacklog::new(1));
     let mut fast = test_cos_fast_interfaces(
@@ -539,7 +543,11 @@ fn a_parked_exact_queues_demand_does_not_rescan_its_flow_buckets_18748() {
             SHAPING_BYTES / 100,
             2,
         ));
-        while root_lease.acquire(now, u64::MAX) > 0 {}
+        while {
+            let g = root_lease.acquire(now, u64::MAX);
+            root_lease.consume(g);
+            g > 0
+        } {}
         let exact_lease = Arc::new(SharedCoSQueueLease::new(24 * GBIT, 24 * GBIT / 100, 2));
         let mut fast = test_cos_fast_interfaces(
             IFX,
@@ -1065,7 +1073,11 @@ fn low_rate_run(root_rate: u64, exact_rate: u64, poll_ns: u64, best_effort: bool
 fn returning_a_parked_queues_own_tokens_withdraws_its_demand_18748() {
     let now = 2_000_000_000u64;
     let root_lease = Arc::new(SharedCoSRootLease::new(1_000, 96_000, 2));
-    while root_lease.acquire(now, u64::MAX) > 0 {}
+    while {
+        let g = root_lease.acquire(now, u64::MAX);
+        root_lease.consume(g);
+        g > 0
+    } {}
     let exact_lease = Arc::new(SharedCoSQueueLease::new(1_000, 96_000, 2));
     let backlog = Arc::new(SharedCoSExactBacklog::new(1));
     let mut fast = test_cos_fast_interfaces(

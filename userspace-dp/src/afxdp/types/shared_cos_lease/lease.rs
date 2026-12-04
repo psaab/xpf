@@ -288,6 +288,91 @@ fn shared_cos_lease_acquire_above_floor(
     }
 }
 
+/// #19073: per-batch root lease acquire (for Rule-2 per-batch roots, where
+/// `root.tokens == 0` between drains).
+///
+/// Each individual batch grant is capped at `C = config.max_total_leased` and
+/// leaves `available_floor` bytes in `available_tokens` (0 for exact-guarantee
+/// batches or when exact classes are idle/absent; `F = min(tx_frame_capacity,
+/// C / 2)` for non-exact batches while an exact class has work or within the
+/// 1 ms hold).
+///
+/// Unlike legacy `shared_cos_lease_acquire_above_floor`, exact batches
+/// (`available_floor == 0`) are NOT blocked by concurrent peers'
+/// `outstanding_leased_tokens`: Rule 2 already guarantees `outstanding == 0`
+/// between drains, and the pool floor guarantees `available >= F` while exact
+/// has work, so gating exact on `C - outstanding` caused concurrent non-exact
+/// batches in flight to park exact on the 50 us timer wheel even when
+/// `available_tokens` was abundant. Non-exact batches while exact is active
+/// (`available_floor > 0`) bound total outstanding credit at `2 * C`, which
+/// permits an exact batch and a full non-exact batch (including 3,000 B P1
+/// frames and G1a/G2 guarantees) to overlap concurrently while preventing
+/// multiple non-exact workers on small bursts (12–24 KB) from draining the
+/// entire pool down to `F` in one simultaneous race and thundering-herd
+/// parking.
+///
+/// Requires at least `min_bytes` (the batch's head frame deficit) before
+/// mutating `credits`:
+/// - `Ok(granted)`: CAS succeeded (`granted >= min_bytes`, `granted > 0`),
+///   conserving `available + outstanding <= burst_bytes` in the same single
+///   CAS on `state.credits` (zero new shared fields or atomics).
+/// - `Err(avail_above_floor)`: grant would be `0` or below `min_bytes`; returns
+///   the observed `available_tokens.saturating_sub(available_floor)` with ZERO
+///   CASes so concurrent peers never lose sub-head fragments transiently to a
+///   batch that cannot even send its head frame. When blocked by pool
+///   exhaustion (`avail_above_floor < min_bytes`), the caller gets the exact
+///   pool balance for low-rate wakeup-tick estimation; when a non-exact caller
+///   is blocked purely by the `2 * C` `out_headroom` cap while
+///   `avail_above_floor >= min_bytes`, `estimate_cos_queue_wakeup_tick` sees
+///   zero refill deficit and wakes in a single 50 us wheel tick instead of a
+///   full low-rate refill duration.
+fn shared_cos_lease_acquire_per_batch(
+    config: SharedCoSLeaseConfig,
+    state: &SharedCoSLeaseState,
+    now_ns: u64,
+    requested: u64,
+    min_bytes: u64,
+    available_floor: u64,
+) -> Result<u64, u64> {
+    if requested == 0 {
+        return Err(0);
+    }
+    refill_shared_cos_lease_state(config, state, now_ns);
+    let per_grant_cap = config.max_total_leased;
+    let max_outstanding = if available_floor > 0 {
+        per_grant_cap.saturating_mul(2)
+    } else {
+        u64::MAX
+    };
+    loop {
+        let credits = state.credits.load(Ordering::Acquire);
+        let (available_tokens, outstanding_leased_tokens) =
+            unpack_shared_cos_lease_credits(credits);
+        let out_headroom = max_outstanding.saturating_sub(outstanding_leased_tokens);
+        let avail_above_floor = available_tokens.saturating_sub(available_floor);
+        let granted = requested
+            .min(per_grant_cap)
+            .min(out_headroom)
+            .min(avail_above_floor);
+        if granted == 0 || granted < min_bytes {
+            return Err(avail_above_floor);
+        }
+        let new_credits = pack_shared_cos_lease_credits(
+            available_tokens.saturating_sub(granted),
+            outstanding_leased_tokens.saturating_add(granted),
+        );
+        let swapped = state
+            .credits
+            .compare_exchange_weak(credits, new_credits, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        #[cfg(test)]
+        lease_cas_probe::record();
+        if swapped {
+            return Ok(granted);
+        }
+    }
+}
+
 fn shared_cos_lease_consume(state: &SharedCoSLeaseState, bytes: u64) {
     if bytes == 0 {
         return;
@@ -1731,13 +1816,37 @@ impl SharedCoSRootLease {
         shared_cos_lease_acquire(self.config, &self.state, now_ns, requested)
     }
 
-    /// #18748 (the pool floor): an acquire that leaves `pool_floor` bytes of
-    /// the available pool to other callers; it never takes the pool below
-    /// the floor. Non-exact service on a root with an exact class acquires
-    /// through this (`RootGrantLimit::nonexact`), so a full `acquire` (exact
-    /// service) always finds at least `pool_floor` of credit, less what other
-    /// full acquires took. `pool_floor == 0` is `acquire`. Same single CAS on
-    /// the same packed word; no new shared state.
+    /// #19073: per-batch acquire on a Rule-2 shaped root lease. Caps each
+    /// batch grant at `C` (`max_total_leased`), leaves `pool_floor` bytes in
+    /// `available_tokens`, and refuses sub-`min_bytes` grants without a CAS so
+    /// a worker that cannot send its head frame never transiently steals credit
+    /// from concurrent peers (preserving `available + outstanding <=
+    /// burst_bytes` in the same single CAS on `state.credits`).
+    pub(in crate::afxdp) fn acquire_per_batch(
+        &self,
+        now_ns: u64,
+        requested: u64,
+        min_bytes: u64,
+        pool_floor: u64,
+    ) -> Result<u64, u64> {
+        #[cfg(test)]
+        let _scope = lease_cas_probe::RootScope::enter();
+        shared_cos_lease_acquire_per_batch(
+            self.config,
+            &self.state,
+            now_ns,
+            requested,
+            min_bytes,
+            pool_floor,
+        )
+    }
+
+    /// #18748 (the pool floor): legacy aggregate-`C` acquire that leaves
+    /// `pool_floor` bytes of the available pool to other callers. Production
+    /// per-batch roots now route through `acquire_per_batch` (#19073); kept
+    /// `#[cfg(test)]` for the #18748 lease-floor contention probe in
+    /// `root_reservation_18748.rs`.
+    #[cfg(test)]
     pub(in crate::afxdp) fn acquire_above_pool_floor(
         &self,
         now_ns: u64,

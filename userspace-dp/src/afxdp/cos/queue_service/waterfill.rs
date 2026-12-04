@@ -300,14 +300,16 @@ fn waterfill_phase1_select(
             .wrapping_add(1);
         // #18748 review cycle 3 (Rule 2): on a per-batch root, root credit
         // for this visit only once the queue's own tokens cover its head.
-        let root_gate = acquire_exact_visit_root(
+        let wake_root_tokens = acquire_exact_visit_root(
             &mut root.tokens,
             per_batch_root_lease(per_batch, &root.shared_root_lease),
             queue.hot.tokens,
             head_len,
             now_ns,
         );
-        if root_gate && root.tokens < head_len {
+        if let Some(wake_root_tokens) = wake_root_tokens
+            && root.tokens < head_len
+        {
             // #18748: whether this queue parks still demanding its reservation.
             let parks_with_demand = queue.hot.tokens >= head_len;
             queue
@@ -319,7 +321,7 @@ fn waterfill_phase1_select(
                 continue;
             }
             if let Some(wake_tick) = estimate_cos_queue_wakeup_tick(
-                root.tokens,
+                wake_root_tokens,
                 root.shaping_rate_bytes,
                 queue.hot.tokens,
                 queue.transmit_rate_bytes(),

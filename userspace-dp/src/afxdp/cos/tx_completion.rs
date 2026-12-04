@@ -503,16 +503,18 @@ pub(in crate::afxdp) fn exact_root_frame_bytes(cap: u64) -> u64 {
 /// against master's 11.63 Gb/s). While an exact class is active the floor
 /// is a net gain for best-effort from 16 KB up; its net cost is confined to
 /// roots where `F` plus a head reaches `C`, the 12 KB class (CoS README;
-/// #19074). A reserve on outstanding credit, cycle 3's Rule 1, was split out
-/// to #19073: the serial simulation cannot exercise it, and its review found
-/// it starved non-exact guarantees and small-cap best-effort.
+/// #19074). #19073 replaced cycle 3's rejected Rule 1 (`C - R` reserve) with
+/// `SharedCoSRootLease::acquire_per_batch`: exact (`pool_floor == 0`) is never
+/// blocked by concurrent peers' `outstanding_leased_tokens`, while non-exact
+/// (`pool_floor > 0`) bounds aggregate outstanding credit at `2 * C`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::afxdp) struct RootGrantLimit {
     pub(in crate::afxdp) pool_floor: u64,
 }
 
 impl RootGrantLimit {
-    /// The whole pool (exact service).
+    /// The whole pool (exact service, and non-exact service without an active
+    /// exact pool floor).
     pub(in crate::afxdp) const FULL: Self = Self { pool_floor: 0 };
 
     /// Non-exact service on a root with an exact class, whose lease's
@@ -525,31 +527,38 @@ impl RootGrantLimit {
     }
 }
 
-/// #18748 review cycle 3 (Rule 2) + #19075: top this worker's root credit up
-/// to `need` for the batch it is about to build. The caller has checked the
-/// batch's own gate (exact: own queue tokens cover the head; non-exact
-/// guarantee: its tokens cover the head; surplus: the residual budget covers
-/// it). Exact service and non-exact service without an active exact pool floor
-/// (including every no-exact root) pass `RootGrantLimit::FULL`; non-exact
-/// service on a root with active/held exact work passes
-/// `RootGrantLimit::nonexact`. `lease == None` (a transparent or unshared
-/// root) is a no-op.
+/// #18748 review cycle 3 (Rule 2) + #19075 + #19073: top this worker's root
+/// credit up to `min(need, C)` for the batch it is about to build, requiring
+/// at least `min_bytes` total (`*root_tokens + granted >= min_bytes`) before
+/// mutating the shared lease. Returns the effective root balance for
+/// wakeup-tick estimation (`*root_tokens` on grant, or
+/// `*root_tokens + shortfall_avail` on sub-head miss without stealing credit).
+/// `lease == None` (a transparent or unshared root) is a no-op returning
+/// `*root_tokens`.
 #[inline]
 pub(in crate::afxdp) fn acquire_root_for_batch(
     root_tokens: &mut u64,
     lease: Option<&SharedCoSRootLease>,
     need: u64,
+    min_bytes: u64,
     limit: RootGrantLimit,
     now_ns: u64,
-) {
+) -> u64 {
     let Some(lease) = lease else {
-        return;
+        return *root_tokens;
     };
-    if *root_tokens >= need {
-        return;
+    let target = need.min(lease.max_total_leased());
+    if *root_tokens >= target {
+        return *root_tokens;
     }
-    let granted = lease.acquire_above_pool_floor(now_ns, need - *root_tokens, limit.pool_floor);
-    *root_tokens = root_tokens.saturating_add(granted);
+    let min_grant = min_bytes.saturating_sub(*root_tokens);
+    match lease.acquire_per_batch(now_ns, target - *root_tokens, min_grant, limit.pool_floor) {
+        Ok(granted) => {
+            *root_tokens = root_tokens.saturating_add(granted);
+            *root_tokens
+        }
+        Err(shortfall_avail) => root_tokens.saturating_add(shortfall_avail),
+    }
 }
 
 /// #18748 review cycle 3 (Rule 2): give back the root credit a per-batch root

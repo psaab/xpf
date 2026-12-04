@@ -2203,9 +2203,28 @@ Each carries a RED-on-revert unit test.
     while the demanding exact rates covered the root (R4's G1a: 0.00 Gb/s
     against 6.00, the link idling at 6 of 25), and it never sent a non-exact
     packet larger than `C - R` (Codex: a 3,000-byte packet at a 16 KB root,
-    0 bytes in a second). The serial drain simulation cannot exercise it,
-    and a six-thread probe held a 12 Gb/s exact class at its rate without
-    it. Whether any reserve is needed is #19073.
+    0 bytes in a second). #19073 resolved the concurrent-in-flight question
+    with both an interleaved acquire/build/settle simulation and a real
+    six-thread harness (`cos/queue_service/tests/concurrent_root_reserve_19073.rs`):
+    under true concurrent batches on 12–96 KB roots, gating exact acquires on
+    `C - outstanding` still starved exact (e.g. 4.92/12 Gb/s with 4,158 root
+    parks in 6-thread `16 KB BE3000`, and 0.00–3.41/12–16 Gb/s in interleaved
+    runs) even when `available_tokens` exceeded the head frame. Instead of
+    Rule 1's `C - R` reserve, #19073 replaces the per-batch root acquire with
+    `SharedCoSRootLease::acquire_per_batch` on the same single packed
+    `state.credits` `AtomicU64` (zero new shared fields or cache lines): each
+    batch grant is capped at `C`, exact (`pool_floor == 0`) draws from
+    `available_tokens` without being blocked by concurrent peers'
+    `outstanding_leased_tokens`, non-exact while exact is active
+    (`pool_floor > 0`) bounds aggregate outstanding credit at `2 * C` (so an
+    exact batch and a full non-exact batch — including 3,000 B P1 frames and
+    G1a/G2 guarantees — overlap concurrently while preventing non-exact
+    thundering-herd pool drain), and sub-`min_bytes` calls return the exact
+    shortfall with zero CASes. #19073 also removed the premature pre-submit
+    `refresh_cos_interface_activity` call in `build_nonexact_cos_batch_with_demand`
+    that refunded `root.tokens` back to `available_tokens` whenever a
+    non-exact batch emptied its queue before `submit_cos_batch` ran. See
+    `docs/log/19073.md` for full before/after tables.
 
   **Non-exact transmit-rate guarantees.** The exact demand mask bounds
   best-effort SURPLUS to the residual; a non-exact queue with a
