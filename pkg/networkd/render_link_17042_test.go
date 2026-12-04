@@ -1,9 +1,13 @@
 package networkd
 
 import (
+	"bytes"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -95,7 +99,20 @@ func TestRenderLinkRefusals17042(t *testing.T) {
 // TestWriteUnitIfChanged17042 pins the exported read-compare-write: the
 // path is built from FilePrefix, unchanged content reports changed=false,
 // and a blocked path fails closed (#2987).
+//
+// #19006: capture slog.Default() for the duration of this test so the
+// expected fail-closed WARN from the blocked-directory case below does not
+// print a raw `rename .../.10-xpf-ge-0-0-4.link.tmp-... .../10-xpf-ge-0-0-4.link:
+// file exists` line to package stderr. Because this file sorts last in
+// pkg/networkd, an uncaptured WARN landed directly above `FAIL` whenever an
+// unrelated earlier test failed in a non-verbose `go test ./pkg/networkd`
+// run, making a passing negative check look like a temp-file rename failure.
 func TestWriteUnitIfChanged17042(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
+
 	dir := t.TempDir()
 	changed, err := WriteUnitIfChanged(dir, "ge-0-0-3", ".link", "body\n")
 	if err != nil || !changed {
@@ -117,10 +134,91 @@ func TestWriteUnitIfChanged17042(t *testing.T) {
 		t.Error("slash name must be refused (#9494 confinement)")
 	}
 	// Blocked path: a directory where the file belongs fails closed.
-	if err := os.Mkdir(filepath.Join(dir, FilePrefix+"ge-0-0-4.link"), 0o755); err != nil {
+	// On Unix, Go's os.Rename explicitly returns syscall.EEXIST (os.ErrExist)
+	// when the destination is an existing directory (os/file_unix.go), while
+	// fsatomic.WriteFileAtomic cleans up its random-suffix temp file (#19006).
+	blockedPath := filepath.Join(dir, FilePrefix+"ge-0-0-4.link")
+	if err := os.Mkdir(blockedPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := WriteUnitIfChanged(dir, "ge-0-0-4", ".link", "x"); err == nil || changed {
-		t.Errorf("blocked WriteUnitIfChanged = (%v, %v), want (false, error)", changed, err)
+	changed, err = WriteUnitIfChanged(dir, "ge-0-0-4", ".link", "x")
+	if err == nil || changed {
+		t.Fatalf("blocked WriteUnitIfChanged = (%v, %v), want (false, error)", changed, err)
+	}
+	if !errors.Is(err, os.ErrExist) {
+		t.Errorf("blocked WriteUnitIfChanged error = %v, want errors.Is(_, os.ErrExist)", err)
+	}
+	if !strings.Contains(err.Error(), "write .link") {
+		t.Errorf("blocked WriteUnitIfChanged error = %q, want \"write .link\" prefix", err.Error())
+	}
+	if fi, statErr := os.Stat(blockedPath); statErr != nil || !fi.IsDir() {
+		t.Errorf("blocking directory was altered: fi=%v err=%v", fi, statErr)
+	}
+	if temps, globErr := filepath.Glob(filepath.Join(dir, ".*.tmp-*")); globErr != nil || len(temps) != 0 {
+		t.Errorf("leaked temp files after blocked rename: temps=%v err=%v", temps, globErr)
+	}
+	if !strings.Contains(logBuf.String(), "failed to write networkd file") ||
+		!strings.Contains(logBuf.String(), FilePrefix+"ge-0-0-4.link") {
+		t.Errorf("expected slog WARN for blocked path, got: %q", logBuf.String())
+	}
+}
+
+// TestWriteUnitIfChangedConcurrentWriters19006 pins #19006: concurrent
+// WriteUnitIfChanged calls targeting the same .link file in the same
+// directory never collide on temp-file names (fsatomic uses os.CreateTemp
+// with a random suffix, not PID) and never fail atomic replacement with
+// file exists, leaving zero leaked temp files and a non-torn final body.
+func TestWriteUnitIfChangedConcurrentWriters19006(t *testing.T) {
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	t.Cleanup(func() { slog.SetDefault(prevLog) })
+
+	dir := t.TempDir()
+	const (
+		workers = 16
+		iters   = 25
+		bodyA   = "[Match]\nOriginalName=enp8s0\n\n[Link]\nName=ge-0-0-4\nMTUBytes=1500\n"
+		bodyB   = "[Match]\nOriginalName=enp8s0\n\n[Link]\nName=ge-0-0-4\nMTUBytes=9000\n"
+	)
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	start := make(chan struct{})
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < iters; i++ {
+				body := bodyA
+				if (id+i)%2 == 1 {
+					body = bodyB
+				}
+				if _, err := WriteUnitIfChanged(dir, "ge-0-0-4", ".link", body); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+
+	if len(errs) != 0 {
+		t.Fatalf("concurrent WriteUnitIfChanged produced %d error(s), first: %v", len(errs), errs[0])
+	}
+	data, err := os.ReadFile(filepath.Join(dir, FilePrefix+"ge-0-0-4.link"))
+	if err != nil {
+		t.Fatalf("read final .link file: %v", err)
+	}
+	if string(data) != bodyA && string(data) != bodyB {
+		t.Fatalf("final .link file has torn/unexpected content: %q", string(data))
+	}
+	if temps, err := filepath.Glob(filepath.Join(dir, ".*.tmp-*")); err != nil || len(temps) != 0 {
+		t.Fatalf("leaked temp files after concurrent writes: temps=%v err=%v", temps, err)
 	}
 }
