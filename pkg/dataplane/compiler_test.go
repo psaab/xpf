@@ -2,7 +2,6 @@ package dataplane
 
 import (
 	"net"
-	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -926,12 +925,14 @@ func TestApplyTunnelHostInboundSkipsNilZone(t *testing.T) {
 	}
 }
 
-// TestValidateZoneScreenReferences_SkipsQuarantinedCollisionLoser is the
-// #14338 regression: a quarantined collision-loser zone referencing an
-// undefined screen profile must not abort the pre-mutation sweep, because
-// programZoneMaps will never install that zone. Fail-closed is preserved:
-// a non-quarantined zone with the same bad reference must still be rejected.
-func TestValidateZoneScreenReferences_SkipsQuarantinedCollisionLoser(t *testing.T) {
+// TestZoneScreenCompilationSkipsQuarantinedCollisionLoser_14338 is the
+// #14338 + #17316 regression: a quarantined collision-loser zone referencing an
+// undefined screen profile must neither abort the pre-pass nor be programmed by
+// programZoneMaps. Under #17316, a non-quarantined survivor with a missing
+// screen profile also succeeds through the legacy compiler with
+// ScreenProfileID == 0 so the userspace snapshot builder owns
+// ScreenMissingProfiles and the #7168 conservative default.
+func TestZoneScreenCompilationSkipsQuarantinedCollisionLoser_14338(t *testing.T) {
 	if config.StableZoneID("zzq17760") != config.StableZoneID("zzq8100") {
 		t.Fatalf("test premise broken: zzq17760/zzq8100 no longer collide")
 	}
@@ -952,13 +953,40 @@ func TestValidateZoneScreenReferences_SkipsQuarantinedCollisionLoser(t *testing.
 	if _, excluded := config.ZoneQuarantineExclusionsForConfig(cfg)["zzq17760"]; excluded {
 		t.Fatalf("test premise broken: survivor zzq17760 quarantined")
 	}
+	if err := validateBeforeMutate(cfg); err != nil {
+		t.Fatalf("quarantined collision loser with missing screen must pass pre-pass, got: %v", err)
+	}
 	result := newValidationResult()
-	result.ScreenIDs["good-screen"] = 1
-	if err := validateZoneScreenReferences(cfg, result); err != nil {
-		t.Fatalf("quarantined collision loser with missing screen must be skipped, got: %v", err)
+	assignZoneIDs(result, cfg)
+	assignScreenIDs(result, cfg)
+	dp := &tunnelHostInboundTestDP{}
+	if _, err := programZoneMaps(dp, cfg, result); err != nil {
+		t.Fatalf("programZoneMaps with quarantined loser: %v", err)
+	}
+	if len(dp.zoneCfgs) != 1 {
+		t.Fatalf("expected 1 programmed zone (survivor only), got %d: %+v", len(dp.zoneCfgs), dp.zoneCfgs)
+	}
+	zc, ok := dp.zoneCfgs[result.ZoneIDs["zzq17760"]]
+	if !ok {
+		t.Fatalf("survivor zzq17760 was not programmed")
+	}
+	if zc.ScreenProfileID != result.ScreenIDs["good-screen"] {
+		t.Fatalf("survivor ScreenProfileID = %d, want %d", zc.ScreenProfileID, result.ScreenIDs["good-screen"])
+	}
+	foundExcluded := false
+	for _, u := range result.unarmedSurfaces {
+		if u.Name == "zone:zzq8100" {
+			foundExcluded = true
+			break
+		}
+	}
+	if !foundExcluded {
+		t.Fatalf("expected quarantined loser zone:zzq8100 in unarmedSurfaces, got %+v", result.unarmedSurfaces)
 	}
 
-	// Fail-closed control: same bad reference on the survivor must reject.
+	// Single-owner control (#17316): same missing reference on the survivor
+	// also passes with ScreenProfileID == 0 (never aborting the apply) while
+	// quarantined zzq8100 remains excluded.
 	cfg2 := &config.Config{
 		Security: config.SecurityConfig{
 			Screen: map[string]*config.ScreenProfile{
@@ -973,8 +1001,21 @@ func TestValidateZoneScreenReferences_SkipsQuarantinedCollisionLoser(t *testing.
 	if _, excluded := config.ZoneQuarantineExclusionsForConfig(cfg2)["zzq8100"]; !excluded {
 		t.Fatalf("control premise broken: zzq8100 not quarantined")
 	}
-	err := validateZoneScreenReferences(cfg2, result)
-	if err == nil || !strings.Contains(err.Error(), `"missing-screen" not found for zone "zzq17760"`) {
-		t.Fatalf("non-quarantined zone with missing screen must be rejected, got: %v", err)
+	if err := validateBeforeMutate(cfg2); err != nil {
+		t.Fatalf("non-quarantined survivor with missing screen must pass pre-pass (#17316), got: %v", err)
+	}
+	result2 := newValidationResult()
+	assignZoneIDs(result2, cfg2)
+	assignScreenIDs(result2, cfg2)
+	dp2 := &tunnelHostInboundTestDP{}
+	if _, err := programZoneMaps(dp2, cfg2, result2); err != nil {
+		t.Fatalf("programZoneMaps with missing screen on survivor (#17316): %v", err)
+	}
+	zc2, ok := dp2.zoneCfgs[result2.ZoneIDs["zzq17760"]]
+	if !ok {
+		t.Fatalf("survivor zzq17760 was not programmed in control")
+	}
+	if zc2.ScreenProfileID != 0 {
+		t.Fatalf("survivor with missing screen ScreenProfileID = %d, want 0", zc2.ScreenProfileID)
 	}
 }

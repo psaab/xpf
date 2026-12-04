@@ -74,6 +74,19 @@ func SetLinkPinPathForTest(dir string) (restore func()) {
 	return func() { linkPinPath = old }
 }
 
+// legacyMapPinPath defaults to bpfPinPath in production; tests that drive
+// CompileUserspaceShim end-to-end redirect it with SetLegacyMapPinPathForTest
+// so legacy map pin sweeps never touch the host's /sys/fs/bpf/xpf.
+var legacyMapPinPath = bpfPinPath
+
+// SetLegacyMapPinPathForTest redirects the legacy map pin sweep directory and
+// returns a restore func. It is for tests only.
+func SetLegacyMapPinPathForTest(dir string) (restore func()) {
+	old := legacyMapPinPath
+	legacyMapPinPath = dir
+	return func() { legacyMapPinPath = old }
+}
+
 // removeUserspaceShimXDPLinkPins deletes every `xdp_*` link pin for an
 // interface with NO live link in this process, so the attach is a FRESH
 // attach rather than a pinned-link reuse — reuse (`existing.Update`)
@@ -426,7 +439,7 @@ var userspaceShimLegacyOnlyMapPins = []string{
 }
 
 func cleanupUserspaceShimLegacyOnlyMapPins() error {
-	return cleanupUserspaceShimLegacyOnlyMapPinsIn(bpfPinPath, userspaceShimLegacyOnlyMapPins)
+	return cleanupUserspaceShimLegacyOnlyMapPinsIn(legacyMapPinPath, userspaceShimLegacyOnlyMapPins)
 }
 
 func cleanupUserspaceShimLegacyOnlyMapPinsIn(pinDir string, names []string) error {

@@ -12,16 +12,16 @@ import (
 // rowProductionSymbol maps each `validationPhases` row to the PRODUCTION
 // function whose position inside CompileConfig defines that row's precedence.
 //
-// Two rows are not a plain compileX call and are mapped deliberately:
+// One row is not a plain compileX call and is mapped deliberately:
 //
-//   - "zone screen references" -> compileZones. The sweep is hoisted to the TOP
-//     of compileZones, so its precedence is compileZones' position, which is
-//     first.
 //   - "firewall filter protocols" -> compileFirewallFilters. The row runs
 //     validateFilterProtocols, a pure check that production performs inside
 //     that phase rather than as a call of its own in CompileConfig.
+//
+// #17316 retired the "zone screen references" row: dangling zone->screen
+// references no longer abort compileZones (missing profiles resolve to 0) and
+// are owned solely by the userspace snapshot builder on the apply path.
 var rowProductionSymbol = map[string]string{
-	"zone screen references":    "compileZones",
 	"address book":              "compileAddressBook",
 	"applications":              "compileApplications",
 	"policies":                  "compilePolicies",

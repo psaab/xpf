@@ -328,19 +328,16 @@ func TestNoHostMutationWhenNATPhaseFails_4960(t *testing.T) {
 // SCOPE, because this test's claim was overstated at r1 (#6894 r2 F3): it
 // asserts on got[i].name and NOTHING else, so it binds INDEX -> NAME. Replacing
 // the BODY of a row with `func() error { return nil }`, leaving names and order
-// intact, was measured to keep the whole package GREEN for ten of the thirteen
+// intact, was measured to keep the whole package GREEN for most
 // rows. TestEachValidationPhaseRowRunsItsOwnCompiler_4960 below is what binds
 // NAME -> BODY; neither test substitutes for the other.
 func TestValidationPhaseTableMatchesDocumentedCoverage_4960(t *testing.T) {
-	// #6894 r5 F5: "zone screen references" leads, because compileZones is
-	// CompileConfig's first phase and validateZoneScreenReferences is the first
-	// thing inside it. It used to sit eighth, which broke the property the whole
-	// ordering exists for — and this list could not detect that, because it is a
-	// hand-written copy compared against another hand-written list. Anyone
-	// reordering here must check CompileConfig, not just make the two lists
-	// agree again.
+	// #17316: "zone screen references" was retired when dangling zone->screen
+	// references became infallible in pkg/dataplane (resolving to ID/flags 0)
+	// with the userspace snapshot builder as single apply-path owner.
+	// "address book" now leads, matching CompileConfig's production order
+	// (bound structurally by TestPrePassRowOrderMatchesCompileConfig_4960).
 	want := []string{
-		"zone screen references",
 		"address book", "applications", "policies", "nat", "static nat",
 		"nat64", "nptv6", "screen profiles",
 		"default policy", "flow timeouts",
@@ -688,21 +685,6 @@ func TestEachValidationPhaseRowRunsItsOwnCompiler_4960(t *testing.T) {
 				}
 			}),
 			want: "set screen config sp-6894",
-		},
-		{
-			// #6894 r5. Distinct from the row above on purpose: the profile SET
-			// here is empty and VALID (compileScreenProfiles passes over it), and
-			// what rejects is a ZONE naming a profile that does not exist. That
-			// is the reference compileZones used to resolve mid-loop, after an
-			// earlier zone had already mutated the host.
-			phase: "zone screen references",
-			dp:    discardingDataPlane{},
-			cfg: emptyCfgWith(func(c *config.Config) {
-				c.Security.Zones = map[string]*config.ZoneConfig{
-					"trust": {Name: "trust", ScreenProfile: "no-such-screen-6894"},
-				}
-			}),
-			want: "no-such-screen-6894",
 		},
 		{
 			phase: "default policy",

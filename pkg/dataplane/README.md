@@ -1992,19 +1992,17 @@ snap`, and there are two of them — one per acceptance path).
     mutated instead of half-applied with no undo path. It can therefore fail
     the whole compile on its own. It is additive — every real phase keeps its
     position — but it does change WHICH error an operator sees when a config
-    carries more than one fault. Precedence is the pre-pass ROW ORDER, because
-    the pre-pass returns on the first failing row. An unknown screen-profile
-    reference is now reported by a pre-pass row (`zone screen references`)
-    sitting FIRST in the table, so it is the error an operator sees when a
-    config carries it alongside any other pre-pass fault. It remains a
-    zones-phase fault as well — #6894 hoisted `validateZoneScreenReferences`
-    to the top of `compileZones`, so a caller reaching that phase without the
-    pre-pass still rejects before any zone is programmed. The earlier wording
-    ("no longer a zones-phase fault at all") described only the pre-pass half
-    and read as though the zones-phase check had been removed. Read the order off `validationPhases` rather than trusting this
-    sentence — the previous wording had the two the wrong way round. That file
-    states what the pre-pass
-    does and does not cover; the coverage table is not the whole compile.
+    carries more than one fault. Precedence is the pre-pass ROW ORDER
+    (`validationPhases`), because the pre-pass returns on the first failing
+    row. Dangling zone→screen-profile references are intentionally NOT a
+    pre-pass or `compileZones` fault (#17316): strict commits reject them in
+    `pkg/config`, `buildZoneConfig` and `mapZoneInterface` (`compiler_iface.go`)
+    resolve a missing profile to ID/flags `0` (infallible, preserving #4960),
+    and the userspace snapshot builder (`userspace/screens.go`) is the single
+    apply-path owner that records `ScreenMissingProfiles` for the #7168
+    conservative default. Read the order off `validationPhases` in
+    `compiler_validate_4960.go`; that file states what the pre-pass does and
+    does not cover, and the coverage table is not the whole compile.
   - **An abort AFTER the mutation point is now REPORTED** (`compiler_hostmutation_4960.go`,
     #4960). The pre-pass covers the config-shape classes, but three fallible
     steps still run after the zones phase has mutated the host, and there is no

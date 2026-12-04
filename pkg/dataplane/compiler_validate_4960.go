@@ -276,7 +276,7 @@ func validateBeforeMutate(cfg *config.Config) error {
 // discardingDataPlane{}; the seam exists so a test can fail exactly ONE
 // dataplane method and prove which ROW of the table surfaces it.
 //
-// That is not a convenience. Five of the thirteen rows -- nptv6, screen
+// That is not a convenience. Five rows -- nptv6, screen
 // profiles, default policy, flow timeouts, flow config -- have NO
 // config-shaped hard error at all: every bad input inside them is a
 // `slog.Warn(...); continue`, so their only `return err` is a dataplane
@@ -374,10 +374,16 @@ type validationPhase struct {
 // phase it would have reported post-mutation.
 //
 // "The same order" is a claim about PRODUCTION's order, not about this list's
-// internal logic, and the two came apart once (#6894 r5 F5 — see the first
-// row). When adding a row, place it where CompileConfig reaches it, including
-// checks hoisted INSIDE a phase: compileZones is the first phase, so anything
-// it validates up front sorts ahead of every compileX row here.
+// internal logic (#6894 r5 F5, #6894 r7 C3). When adding a row, place it where
+// CompileConfig reaches it, including checks hoisted INSIDE a phase.
+//
+// #17316: dangling zone -> screen-profile references are intentionally NOT a
+// row here. Strict commits reject them in pkg/config; on the tolerant/lenient
+// apply path, buildZoneConfig and mapZoneInterface resolve missing profiles to
+// 0 (infallible, so #4960's no-fallible-check-after-mutation invariant still
+// holds) and the userspace snapshot builder (userspace/screens.go) is the
+// single owner that records ScreenMissingProfiles for the #7168 conservative
+// default.
 //
 // The name set is asserted by TestValidationPhaseTableMatchesDocumentedCoverage_4960.
 // Adding or removing a row without updating that test -- and the coverage
@@ -385,28 +391,6 @@ type validationPhase struct {
 func validationPhases(dp DataPlane, cfg *config.Config, result *CompileResult) []validationPhase {
 	natStaging := newNATPersistentStaging(dp)
 	return []validationPhase{
-		// FIRST, because compileZones is CompileConfig's first phase and
-		// validateZoneScreenReferences is the first thing inside it
-		// (compiler_iface.go). #6894 r5 F5: this row sat eighth, directly after
-		// "screen profiles", on the reasoning that it reads result.ScreenIDs and
-		// so belongs after the row that confirms the profile set. That reasoning
-		// was about a data dependency the table does not have — assignScreenIDs
-		// populates ScreenIDs before the table runs at all — and it broke the
-		// property the ordering exists for. A config with BOTH a bad address-book
-		// entry and a stale zone screen reference was reported by the pre-pass as
-		// "address book" while production would abort in compileZones on the
-		// screen reference, so the pre-pass named a different phase than the one
-		// the operator would otherwise have seen. Nothing caught it: the coverage
-		// test compares this list against another hand-written list, so the two
-		// were wrong together.
-		//
-		// It covers the zone -> profile REFERENCE, which "screen profiles" does
-		// not: compileScreenProfiles compiles the profile SET, while what aborts
-		// is a zone naming a profile the set lacks, resolved per zone inside
-		// compileZones after an earlier zone has already been through
-		// SetZoneConfig and, if it carries interfaces, real netlink and
-		// /proc/sys writes.
-		{"zone screen references", func() error { return validateZoneScreenReferences(cfg, result) }},
 		{"address book", func() error { return compileAddressBook(dp, cfg, result) }},
 		{"applications", func() error { return compileApplications(dp, cfg, result) }},
 		{"policies", func() error { return compilePolicies(dp, cfg, result) }},
@@ -418,14 +402,7 @@ func validationPhases(dp DataPlane, cfg *config.Config, result *CompileResult) [
 		{"default policy", func() error { return compileDefaultPolicy(dp, cfg) }},
 		{"flow timeouts", func() error { return compileFlowTimeouts(dp, cfg) }},
 		// #6894 r1 F2: a config-shape hard error that was reachable after the
-		// mutation point. It was described here as the ONE such error, and that
-		// was wrong — the zone -> screen-profile reference was a second, and the
-		// paragraph below acknowledged it while simultaneously claiming nothing
-		// reached the dataplane. Both could not be true; the sweep added in
-		// #6894 r5 ("zone screen references", above) is what makes the second
-		// half true. Do not restore the "ONE" claim without re-deriving it: a
-		// count stated in a comment is what let a live half-mutation hide for
-		// four rounds.
+		// mutation point inside Phase 10 (compileFirewallFilters).
 		//
 		// validateFilterProtocols is the first FALLIBLE
 		// statement of Phase 10 -- one local map init precedes it
@@ -437,38 +414,12 @@ func validationPhases(dp DataPlane, cfg *config.Config, result *CompileResult) [
 		// downgrade the strict rejection to a warning and then reach
 		// CompileConfig.
 		//
-		// PRECEDENCE, deliberate: hoisting this changes which error an operator
-		// SEES when a config carries both a Phase-2 fault and a bad filter
-		// protocol. The whole pre-pass runs before compileZones, and the pre-pass
-		// returns on the FIRST failing row — so precedence is row order, not
-		// phase order.
-		//
-		// MEASURED at this head, not reasoned: `zone screen references` sits
-		// EARLIER in validationPhases than `firewall filter protocols`, so a
-		// config carrying an unknown screen-profile ref AND
-		// `from protocol bogus-proto` reports the SCREEN error. An earlier
-		// revision of this paragraph asserted the opposite — that the filter
-		// error now wins where the screen error used to — and both halves were
-		// wrong once the screen sweep joined the table ahead of it.
-		//
-		// Stated as an ORDER, deliberately, not as row numbers: the indices shift
-		// whenever a row is inserted, and two readers already disagreed on whether
-		// to count them from 0 or 1. If you add a row, re-derive this example by
-		// reading the table, not by editing the prose around it — a precedence
-		// claim written from intent rather than from the table is exactly what
-		// went stale here.
-		//
-		// Both are hard errors and both abort the same apply, so only the message
-		// changes. Do not "fix" this by moving the row later; the ordering is
-		// what keeps the mutation point clean.
-		//
-		// That "nothing reaches the dataplane either way" was true only for the
-		// filter-protocol half. The screen-reference half DID reach it:
-		// programZoneMaps ranges a map, so an unknown reference on the second
-		// zone visited aborted after the first was already through
-		// SetZoneConfig and its interfaces' netlink / procfs writes. The "zone
-		// screen references" row plus the sweep at the top of compileZones is
-		// what makes the sentence true for both halves.
+		// PRECEDENCE, deliberate: the whole pre-pass runs before compileZones,
+		// and returns on the FIRST failing row -- so precedence is row order,
+		// matching CompileConfig's production order (bound structurally by
+		// TestPrePassRowOrderMatchesCompileConfig_4960). Do not "fix" this by
+		// moving the row later; the ordering is what keeps the mutation point
+		// clean.
 		{"firewall filter protocols", func() error { return validateFilterProtocols(cfg) }},
 		{"flow config", func() error { return compileFlowConfig(dp, cfg, result) }},
 	}

@@ -717,27 +717,14 @@ func planAddressReconcile(existing []netlink.Addr, desired []string, keep []stri
 // This is a decomposition of a former ~900-line function; the composed
 // behavior is identical (#6426).
 func compileZones(dp DataPlane, cfg *config.Config, result *CompileResult) error {
-	// #4960 / #6894 r5: validate EVERY zone's screen reference before the first
-	// zone is programmed. programZoneMaps ranges a Go MAP, so which zone is
-	// visited first is not fixed run to run — and both of the screen lookups it
-	// performs abort the whole compile. An unknown reference on the second zone
-	// visited therefore aborts AFTER the first zone has already been through
-	// SetZoneConfig and, if it has interfaces, real netlink and /proc/sys
-	// writes. That is precisely the half-reconfigured host #4960 exists to
-	// prevent, reached by the mechanism it claims to have closed.
-	//
-	// It is hoisted HERE rather than added to the pre-pass phase table alone
-	// because the reference is validated per ZONE inside this call: the pre-pass
-	// already runs compileScreenProfiles and it did not catch this, since what
-	// is unresolvable is the zone's reference TO a profile, not the profile set
-	// itself. Placing the sweep at the top of compileZones makes it structurally
-	// impossible for any zone to mutate before every zone's reference has been
-	// checked, whatever the caller did first. It is ALSO registered as a
-	// pre-pass row (compiler_validate_4960.go) so the pre-pass reports it with
-	// the same precedence as its siblings.
-	if err := validateZoneScreenReferences(cfg, result); err != nil {
-		return err
-	}
+	// #17316: dangling zone->screen references do NOT abort compileZones (or
+	// the #4960 pre-pass). Strict commits reject them in
+	// pkg/config.validateScreenProfileReferencesStrict; on the tolerant/lenient
+	// apply path, buildZoneConfig and mapZoneInterface resolve a missing profile
+	// to ID/flags 0 (infallible, preserving #4960), and the userspace snapshot
+	// builder (pkg/dataplane/userspace/screens.go:buildScreenMissingProfileRefs)
+	// is the single apply-path owner that records ScreenMissingProfiles for the
+	// #7168 conservative default.
 
 	st, err := programZoneMaps(dp, cfg, result)
 	if err != nil {
@@ -848,21 +835,22 @@ func newZoneMapState() *zoneMapState {
 
 // buildZoneConfig compiles the per-zone dataplane ZoneConfig (screen-profile
 // ID, host-inbound-traffic flags, TCP-RST) for a single security zone.
-func buildZoneConfig(zone *config.ZoneConfig, name string, zid uint32, result *CompileResult) (ZoneConfig, error) {
+// Missing screen profiles resolve to ScreenProfileID 0 (#17316): strict
+// commits reject dangling references in pkg/config, and the userspace snapshot
+// builder owns ScreenMissingProfiles and the #7168 conservative default on the
+// tolerant apply path.
+func buildZoneConfig(zone *config.ZoneConfig, name string, zid uint32, result *CompileResult) ZoneConfig {
 	// Write zone_config
 	zc := ZoneConfig{
 		ZoneID: zid,
 	}
 
-	// Look up screen profile ID for this zone
+	// Look up screen profile ID for this zone (0 when absent/undefined).
 	if zone.ScreenProfile != "" && !zone.DroppedEnforcementChild {
 		if sid, ok := result.ScreenIDs[zone.ScreenProfile]; ok {
 			zc.ScreenProfileID = sid
 			slog.Info("zone screen profile assigned",
 				"zone", name, "screen", zone.ScreenProfile, "id", sid)
-		} else {
-			return ZoneConfig{}, fmt.Errorf("screen profile %q not found for zone %q",
-				zone.ScreenProfile, name)
 		}
 	}
 
@@ -894,7 +882,7 @@ func buildZoneConfig(zone *config.ZoneConfig, name string, zid uint32, result *C
 		zc.TCPRst = 1
 	}
 
-	return zc, nil
+	return zc
 }
 
 // zoneInterfaceQuarantined13164 reports whether any logical key expanded by
@@ -967,10 +955,7 @@ func programZoneMaps(dp DataPlane, cfg *config.Config, result *CompileResult) (*
 		}
 		zid := result.ZoneIDs[name]
 
-		zc, err := buildZoneConfig(zone, name, zid, result)
-		if err != nil {
-			return st, err
-		}
+		zc := buildZoneConfig(zone, name, zid, result)
 		if err := dp.SetZoneConfig(zid, zc); err != nil {
 			return st, fmt.Errorf("set zone config %s: %w", name, err)
 		}
@@ -1404,15 +1389,16 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		}
 	}
 	if zone.ScreenProfile != "" && !zone.DroppedEnforcementChild {
-		profile, ok := cfg.Security.Screen[zone.ScreenProfile]
-		if !ok {
-			return fmt.Errorf("screen profile %q not found for zone %q",
-				zone.ScreenProfile, name)
+		// #17316: missing screen profiles resolve to screenFlags=0 here;
+		// strict commits reject in pkg/config and the userspace snapshot
+		// builder owns ScreenMissingProfiles and the #7168 conservative
+		// default on the tolerant apply path.
+		if profile, ok := cfg.Security.Screen[zone.ScreenProfile]; ok {
+			screenFlags = buildScreenConfig(
+				profile,
+				cfg.Security.Flow.SynFloodProtectionMode == "syn-cookie",
+			).Flags
 		}
-		screenFlags = buildScreenConfig(
-			profile,
-			cfg.Security.Flow.SynFloodProtectionMode == "syn-cookie",
-		).Flags
 	}
 	if izFlags&IfaceFlagTunnel != 0 {
 		st.tunnelIfindexes[physIface.Index] = true
@@ -2767,14 +2753,10 @@ func applyTunnelHostInbound(dp DataPlane, cfg *config.Config, result *CompileRes
 		// (ZoneID, ScreenProfileID, host-inbound, TCPRst) so the full-entry
 		// SetZoneConfig overwrite does not zero ZoneID/ScreenProfileID
 		// (#15765). buildZoneConfig already skips the screen lookup for
-		// DroppedEnforcementChild zones; quarantined/poisoned zones are
-		// excluded above via excludedZones, so this never resurrects one.
-		zc, err := buildZoneConfig(zone, zoneName, zid, result)
-		if err != nil {
-			slog.Warn("tunnel host-inbound: skipping zone with unresolvable screen profile",
-				"zone", zoneName, "err", err)
-			continue
-		}
+		// DroppedEnforcementChild zones and resolves missing profiles to 0
+		// (#17316); quarantined/poisoned zones are excluded above via
+		// excludedZones, so this never resurrects one.
+		zc := buildZoneConfig(zone, zoneName, zid, result)
 		if zc.HostInbound&flags != flags {
 			zc.HostInbound |= flags
 			dp.SetZoneConfig(zid, zc)
@@ -2907,74 +2889,4 @@ func buildScreenConfig(profile *config.ScreenProfile, synCookie bool) ScreenConf
 	}
 
 	return sc
-}
-
-// validateZoneScreenReferences resolves EVERY security zone's `screen-profile`
-// reference before any zone is programmed (#4960 / #6894 r5).
-//
-// WHY THIS IS SEPARATE FROM compileScreenProfiles. That phase compiles the
-// profile SET and is already in the pre-pass table; it is not what fails here.
-// What fails is a zone's reference TO a profile that the set does not contain,
-// and that reference is resolved per zone, inside the mutating loop.
-//
-// TWO lookups resolve it, not one, and this checks BOTH because either aborts
-// the compile:
-//
-//   - buildZoneConfig resolves against result.ScreenIDs (the COMPILED id map)
-//     to fill ZoneConfig.ScreenProfileID, immediately before SetZoneConfig; and
-//   - mapZoneInterface resolves against cfg.Security.Screen (the CONFIG map) to
-//     build the per-interface screen flags, after several host mutations.
-//
-// They normally agree — assignScreenIDs derives one from the other — but they
-// are distinct gates and a fix that hoisted only the first would still abort
-// mid-loop on a VLAN sub-interface. Checking both keeps this sweep a faithful
-// pre-image of what the loop enforces.
-//
-// PURE by construction: it takes no DataPlane and writes nothing. That is the
-// property that makes it safe to run before the mutation point, and it is why
-// the pre-pass can run it against the discarding shim as well.
-//
-// Zones are visited in SORTED order, deliberately. programZoneMaps ranges a Go
-// map, so its abort order is unspecified; a config with two bad references
-// would report whichever the runtime happened to reach first, differing run to
-// run and between the pre-pass and the real pass. Sorting makes the reported
-// offender deterministic and identical on both HA nodes.
-func validateZoneScreenReferences(cfg *config.Config, result *CompileResult) error {
-	if cfg == nil {
-		return nil
-	}
-	excludedZones := config.ZoneQuarantineExclusionsForConfig(cfg)
-	names := make([]string, 0, len(cfg.Security.Zones))
-	for name := range cfg.Security.Zones {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		zone := cfg.Security.Zones[name]
-		// A nil zone slot is reachable on the tolerant / HA-peer-sync paths and
-		// programZoneMaps skips it, so skip it here too: this sweep must reject
-		// exactly what the loop rejects, never more.
-		if zone == nil || zone.ScreenProfile == "" || zone.DroppedEnforcementChild {
-			continue
-		}
-		// #14338: programZoneMaps skips ZoneQuarantineExclusionsForConfig
-		// zones (collision losers / reserved / poisoned), so a missing
-		// screen profile on such a zone would never abort the loop either.
-		// The sweep must not reject more than the loop rejects.
-		if _, excluded := excludedZones[name]; excluded {
-			continue
-		}
-		if result != nil {
-			if _, ok := result.ScreenIDs[zone.ScreenProfile]; !ok {
-				return fmt.Errorf("screen profile %q not found for zone %q",
-					zone.ScreenProfile, name)
-			}
-		}
-		if _, ok := cfg.Security.Screen[zone.ScreenProfile]; !ok {
-			return fmt.Errorf("screen profile %q not found for zone %q",
-				zone.ScreenProfile, name)
-		}
-	}
-	return nil
 }
