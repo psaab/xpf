@@ -189,12 +189,171 @@ func renderNodePathFlat(fp []string) string {
 	for i, k := range fp {
 		clean[i] = sanitizeControlChars(k)
 	}
-	for idx := range secretValueIndicesFlat(fp) {
+	secIdxs := secretValueIndicesFlat(fp)
+	for idx := range secIdxs {
 		if idx >= 0 && idx < len(clean) {
 			clean[idx] = SecretRedacted
 		}
 	}
+	for _, idx := range urlLeafIndices(fp) {
+		if idx >= 0 && idx < len(clean) && !secIdxs[idx] {
+			if red := RedactURL(fp[idx]); red != fp[idx] {
+				clean[idx] = sanitizeControlChars(red)
+			}
+		}
+	}
 	return strings.Join(clean, " ")
+}
+
+// classifyControlCharNode renders the diagnostic path for node n at flattened
+// path fp (base + n.Keys) and reports which local n.Keys indices carry a
+// credential whose raw value must be withheld from strict control-char errors
+// (#6625, #7395, #18998).
+//
+// It reuses the existing #17270/#18997 classifiers directly —
+// secretValueIndicesFlat (secretIndices ∪ secretLeafKeywords),
+// urlLeafIndices + RedactURL, and the embedded change-configuration commands
+// sites discovered by forEachEmbeddedPayload + redactEmbeddedCommand /
+// embeddedJudgedTokens16726 — rather than maintaining a parallel classifier.
+func classifyControlCharNode(n *Node, fp, base []string, sites []embeddedPayloadSite) (string, map[int]bool) {
+	clean := make([]string, len(fp))
+	for i, k := range fp {
+		clean[i] = sanitizeControlChars(k)
+	}
+	withhold := map[int]bool{}
+
+	secIdxs := secretValueIndicesFlat(fp)
+	for idx := range secIdxs {
+		if idx >= 0 && idx < len(clean) {
+			clean[idx] = SecretRedacted
+			if idx >= len(base) {
+				withhold[idx-len(base)] = true
+			}
+		}
+	}
+
+	for _, idx := range urlLeafIndices(fp) {
+		if idx < 0 || idx >= len(clean) || secIdxs[idx] {
+			continue
+		}
+		if red := RedactURL(fp[idx]); red != fp[idx] {
+			clean[idx] = sanitizeControlChars(red)
+			if idx >= len(base) {
+				withhold[idx-len(base)] = true
+			}
+		}
+	}
+
+	for _, site := range sites {
+		if site.node != n || site.start < 0 || site.start >= len(n.Keys) {
+			continue
+		}
+		if !site.joined {
+			local := site.start
+			fpIdx := len(base) + local
+			disp, sensitive := redactEmbeddedCommandForControlChar(n.Keys[local])
+			if sensitive && fpIdx >= 0 && fpIdx < len(clean) {
+				clean[fpIdx] = disp
+				withhold[local] = true
+			}
+			continue
+		}
+
+		// Joined (unquoted) embedded command tail: classify its tokens with the
+		// same verb-normalized secret/URL classifiers used by
+		// redactEmbeddedTokens (#16726/#17270).
+		tail := n.Keys[site.start:]
+		judged := embeddedJudgedTokens16726(tail)
+		embSec := secretValueIndicesFlat(judged)
+		for j := range embSec {
+			local := site.start + j
+			fpIdx := len(base) + local
+			if fpIdx >= 0 && fpIdx < len(clean) {
+				clean[fpIdx] = SecretRedacted
+				withhold[local] = true
+			}
+		}
+		for _, j := range urlLeafIndices(judged) {
+			if embSec[j] {
+				continue
+			}
+			local := site.start + j
+			fpIdx := len(base) + local
+			if local < 0 || local >= len(n.Keys) || fpIdx < 0 || fpIdx >= len(clean) {
+				continue
+			}
+			if red := RedactURL(n.Keys[local]); red != n.Keys[local] {
+				clean[fpIdx] = sanitizeControlChars(red)
+				withhold[local] = true
+			}
+		}
+		// Any individual token inside a joined tail that is itself quoted or
+		// contains whitespace may carry a nested embedded command (matching
+		// ast_redact.go:478-484).
+		for j, tok := range tail {
+			local := site.start + j
+			if withhold[local] {
+				continue
+			}
+			if !n.KeyQuoted(local) && !strings.ContainsAny(tok, " \t\r\n") {
+				continue
+			}
+			if disp, sensitive := redactEmbeddedTokenForControlChar(tok); sensitive {
+				fpIdx := len(base) + local
+				if fpIdx >= 0 && fpIdx < len(clean) {
+					clean[fpIdx] = disp
+					withhold[local] = true
+				}
+			}
+		}
+	}
+
+	return strings.Join(clean, " "), withhold
+}
+
+// redactEmbeddedCommandForControlChar runs the canonical #16726/#17270
+// embedded-command redactor on a quoted change-configuration command payload
+// before it is rendered into a control-char error or sanitizer log (#18998).
+// When the command fails to lex cleanly end-to-end (for example, a bare '@' in
+// an unquoted credential URL or a non-whitespace control byte splitting a
+// credential), it fails closed to SecretRedacted so no credential fragment can
+// survive into diagnostics.
+func redactEmbeddedCommandForControlChar(raw string) (display string, sensitive bool) {
+	redacted, changed := redactEmbeddedCommand(raw, false)
+	sanitized := sanitizeControlChars(raw)
+	if !changed && sanitized != raw {
+		if redSan, chSan := redactEmbeddedCommand(sanitized, false); chSan {
+			redacted, changed = redSan, true
+		}
+	}
+	if !changed {
+		return sanitized, false
+	}
+	if _, _, lexOK, _ := lexConfigMutationLineStrict15167WithComments(sanitized); !lexOK {
+		return SecretRedacted, true
+	}
+	return sanitizeControlChars(redacted), true
+}
+
+// redactEmbeddedTokenForControlChar checks a single quoted or whitespace-bearing
+// token inside a joined embedded-command tail for nested commands or comments,
+// without false-redacting an ordinary single-word identifier that happens to
+// carry a non-whitespace control byte.
+func redactEmbeddedTokenForControlChar(tok string) (display string, sensitive bool) {
+	sanitized := sanitizeControlChars(tok)
+	redacted, changed := redactEmbeddedCommand(sanitized, false)
+	if !changed && strings.ContainsAny(tok, "\"#/") {
+		if redOrig, chOrig := redactEmbeddedCommand(tok, false); chOrig {
+			redacted, changed = redOrig, true
+		}
+	}
+	if !changed {
+		return sanitized, false
+	}
+	if _, _, lexOK, _ := lexConfigMutationLineStrict15167WithComments(sanitized); !lexOK {
+		return SecretRedacted, true
+	}
+	return sanitizeControlChars(redacted), true
 }
 
 // secretValueIndicesFlat returns the positions of the flattened key path that
@@ -336,16 +495,34 @@ func validateNodesControlChars(nodes []*Node, prefix string) error {
 // built from SANITIZED components, and a sanitized token can contain the space
 // being split on — silently shifting every index after it.
 func validateNodesControlCharsAt(nodes []*Node, base []string) error {
+	return validateNodesControlCharsWithSites(nodes, base, nil)
+}
+
+func validateNodesControlCharsWithSites(nodes []*Node, base []string, inherited map[*Node][]embeddedPayloadSite) error {
 	for _, n := range nodes {
-		// #6625/#7395: a credential leaf must never have its VALUE rendered,
-		// and the path renders every key — so for `authentication-key <PSK>`
-		// an un-redacted path published the secret a SECOND time, alongside
-		// the quoted value below.
+		// #6625/#7395/#18998: a credential leaf, credentialed URL, or embedded
+		// change-configuration command carrying a credential must never have
+		// its secret rendered into either the path prefix or the quoted value.
 		fp := append(append([]string(nil), base...), n.Keys...)
-		nodePath := renderNodePathFlat(fp)
+		var selfSites []embeddedPayloadSite
+		if inherited != nil {
+			selfSites = append(selfSites, inherited[n]...)
+		}
+		var childSites map[*Node][]embeddedPayloadSite
+		forEachEmbeddedPayload(n, fp, base, func(payload embeddedPayloadSite) {
+			if payload.node == n {
+				selfSites = append(selfSites, payload)
+				return
+			}
+			if childSites == nil {
+				childSites = make(map[*Node][]embeddedPayloadSite)
+			}
+			childSites[payload.node] = append(childSites[payload.node], payload)
+		})
 		for i, k := range n.Keys {
 			if hasControlChars(k) {
-				if isSecretValueIndex(fp, len(base)+i) {
+				nodePath, withhold := classifyControlCharNode(n, fp, base, selfSites)
+				if withhold[i] {
 					// Report WHERE and WHAT, never the value. The offset plus
 					// the byte is enough to fix the input — a leading tab from
 					// a password manager is offset 0, a trailing CR is the last
@@ -359,12 +536,14 @@ func validateNodesControlCharsAt(nodes []*Node, base []string) error {
 			}
 		}
 		if hasControlChars(n.Annotation) {
+			nodePath, _ := classifyControlCharNode(n, fp, base, selfSites)
 			return fmt.Errorf("%s: annotation %q contains control characters (newlines and other control characters are not allowed in annotations)", nodePath, n.Annotation)
 		}
 		if hasCommentDelim(n.Annotation) {
+			nodePath, _ := classifyControlCharNode(n, fp, base, selfSites)
 			return fmt.Errorf("%s: annotation %q contains a comment delimiter (the sequences '*/' and '/*' are not allowed in annotations — they would close the comment and inject the remaining text as configuration on reload)", nodePath, n.Annotation)
 		}
-		if err := validateNodesControlCharsAt(n.Children, fp); err != nil {
+		if err := validateNodesControlCharsWithSites(n.Children, fp, childSites); err != nil {
 			return err
 		}
 	}
@@ -383,6 +562,10 @@ func sanitizeNodesControlChars(nodes []*Node, prefix string) []string {
 // sanitizeNodesControlCharsAt is the lenient recursion, carrying the path as a
 // slice for the same reason its strict twin does.
 func sanitizeNodesControlCharsAt(nodes []*Node, base []string) []string {
+	return sanitizeNodesControlCharsWithSites(nodes, base, nil)
+}
+
+func sanitizeNodesControlCharsWithSites(nodes []*Node, base []string, inherited map[*Node][]embeddedPayloadSite) []string {
 	var warnings []string
 	for _, n := range nodes {
 		changed := false
@@ -400,17 +583,33 @@ func sanitizeNodesControlCharsAt(nodes []*Node, base []string) []string {
 			n.Annotation = sanitizeCommentDelim(n.Annotation)
 			changed = true
 		}
-		// #7395: the same masking, through the same resolution. The caller LOGS
-		// each path this returns, and this walker runs on Store.Load at BOOT and
-		// on Store.SyncApply for every HA peer-sync — so an already-persisted
-		// key with a stray tab was re-published to the daemon log on every
-		// single boot. The strict validator fires once, on a commit; this is the
-		// worse of the two surfaces, and #6625 fixed only the other one.
+		// #7395/#18998: the same masking, through the same resolution. The
+		// caller LOGS each path this returns, and this walker runs on
+		// Store.Load at BOOT and on Store.SyncApply for every HA peer-sync —
+		// so an already-persisted key or embedded command credential with a
+		// stray control char would otherwise be re-published to the daemon log
+		// on every boot and sync.
 		fp := append(append([]string(nil), base...), n.Keys...)
-		if changed {
-			warnings = append(warnings, renderNodePathFlat(fp))
+		var selfSites []embeddedPayloadSite
+		if inherited != nil {
+			selfSites = append(selfSites, inherited[n]...)
 		}
-		warnings = append(warnings, sanitizeNodesControlCharsAt(n.Children, fp)...)
+		var childSites map[*Node][]embeddedPayloadSite
+		forEachEmbeddedPayload(n, fp, base, func(payload embeddedPayloadSite) {
+			if payload.node == n {
+				selfSites = append(selfSites, payload)
+				return
+			}
+			if childSites == nil {
+				childSites = make(map[*Node][]embeddedPayloadSite)
+			}
+			childSites[payload.node] = append(childSites[payload.node], payload)
+		})
+		if changed {
+			nodePath, _ := classifyControlCharNode(n, fp, base, selfSites)
+			warnings = append(warnings, nodePath)
+		}
+		warnings = append(warnings, sanitizeNodesControlCharsWithSites(n.Children, fp, childSites)...)
 	}
 	return warnings
 }
