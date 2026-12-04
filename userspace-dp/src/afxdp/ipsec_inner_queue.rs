@@ -154,6 +154,10 @@ pub(crate) static IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL: AtomicU64 = AtomicU64::n
 /// can no longer masquerade as a full queue.
 pub(crate) static IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_SLAB_EXHAUSTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// #17286 (R4-Q10-01): slab buffer mutex poison recoveries across all slab
+/// accessors and release paths. Incremented once per poison event (`clear_poison`
+/// restores the unpoisoned fast path).
+pub(crate) static IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_WORKER_RETIRED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_ORPHAN_PROVISIONAL_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -253,6 +257,30 @@ struct SlabSlot {
     refs: AtomicU32,
 }
 
+/// #17286 (R4-Q10-01): unified blocking poison recovery for [`SlabSlot::buf`].
+/// Recovers the committed buffer, clears poison so subsequent locks take the
+/// fast path, and counts once per poison event.
+#[inline]
+fn slab_lock_recover(buf: &Mutex<Vec<u8>>) -> std::sync::MutexGuard<'_, Vec<u8>> {
+    crate::sync_util::lock_tolerant_counted(buf, Some(&IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL))
+}
+
+/// #17286 (R4-Q10-01): unified non-blocking poison recovery for
+/// [`SlabSlot::buf`]. Returns `None` only on genuine contention (`WouldBlock`);
+/// a poisoned mutex is recovered, cleared, and counted once.
+#[inline]
+fn slab_try_lock_recover(buf: &Mutex<Vec<u8>>) -> Option<std::sync::MutexGuard<'_, Vec<u8>>> {
+    match buf.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            buf.clear_poison();
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.fetch_add(1, Ordering::Relaxed);
+            Some(poisoned.into_inner())
+        }
+    }
+}
+
 /// Rust-side slab pool with a hard cap. Sockets write directly into an
 /// acquired slab; free slots are recycled without allocation.
 pub(crate) struct IpsecInnerSlabPool {
@@ -289,22 +317,23 @@ impl IpsecInnerSlabPool {
     }
 
     /// Mutable access to an acquired slot's buffer (socket recv target).
+    /// #17286: recovers uniformly from mutex poison (`clear_poison` + counter)
+    /// so a contained worker panic never leaves a recycled slot unusable.
     pub(crate) fn buffer(&self, slab_id: u32) -> Option<std::sync::MutexGuard<'_, Vec<u8>>> {
-        self.slots.get(slab_id as usize).map(|s| {
-            // Lock poison fails closed: a poisoned slab is unusable, so treat
-            // as unavailable rather than crossing an inconsistent buffer.
-            s.buf.lock().unwrap_or_else(|e| e.into_inner())
-        })
+        self.slots
+            .get(slab_id as usize)
+            .map(|s| slab_lock_recover(&s.buf))
     }
 
     /// Nonblocking mutable access for the socket/submit producer. Contention
-    /// is treated as a slab refusal; no producer path waits on a worker-held
-    /// buffer lock.
+    /// (`WouldBlock`) is treated as a slab refusal so no producer path waits on
+    /// a worker-held buffer lock; mutex poison is recovered uniformly with
+    /// [`Self::buffer`] and the release paths (#17286).
     pub(crate) fn try_buffer(
         &self,
         slab_id: u32,
     ) -> Option<std::sync::MutexGuard<'_, Vec<u8>>> {
-        self.slots.get(slab_id as usize)?.buf.try_lock().ok()
+        slab_try_lock_recover(&self.slots.get(slab_id as usize)?.buf)
     }
 
     /// Worker takes ownership at dequeue (ENQUEUED -> WORKER_OWNED).  The
@@ -366,9 +395,8 @@ impl IpsecInnerSlabPool {
         if prev == 1 {
             // Last hazard/reference: reclaim. A concurrent acquire cannot
             // observe FREE before this store, so reuse is strictly post-ACK.
-            if let Ok(mut buf) = slot.buf.lock() {
-                buf.clear();
-            }
+            // #17286: recover poison and clear buffer before publishing FREE.
+            slab_lock_recover(&slot.buf).clear();
             slot.state.store(SLOT_FREE, Ordering::Release);
             return true;
         }
@@ -404,10 +432,9 @@ impl IpsecInnerSlabPool {
             }
             // The slot is not FREE while reset runs, so acquire() cannot
             // race this clear or observe a half-reset buffer.
+            // #17286: recover poison and clear buffer before publishing FREE.
             slot.refs.store(0, Ordering::Release);
-            if let Ok(mut buf) = slot.buf.lock() {
-                buf.clear();
-            }
+            slab_lock_recover(&slot.buf).clear();
             slot.state.store(SLOT_FREE, Ordering::Release);
             return true;
         }
@@ -468,9 +495,8 @@ impl IpsecInnerSlabPool {
             return false;
         }
         slot.refs.store(0, Ordering::Release);
-        if let Ok(mut buf) = slot.buf.lock() {
-            buf.clear();
-        }
+        // #17286: recover poison and clear buffer before publishing FREE.
+        slab_lock_recover(&slot.buf).clear();
         slot.state.store(SLOT_FREE, Ordering::Release);
         true
     }
@@ -3609,6 +3635,153 @@ mod tests {
             transport.admit_descriptor(dup),
             Err(reason::LEASE_EPOCH),
             "duplicate request_id remains a genuine LEASE_EPOCH refusal"
+        );
+    }
+
+    static SLAB_POISON_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn slab_poison_recovery_reclaims_clears_and_reuses_slot_17286() {
+        let _serial = SLAB_POISON_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pool = IpsecInnerSlabPool::new();
+        let k = pool.acquire().expect("acquire slot");
+        assert!(pool.mark_worker_owned(k));
+
+        // Poison slot k inside a scoped thread while holding pool.buffer(k).
+        let panicking_worker = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut guard = pool.buffer(k).expect("buffer");
+                guard.extend_from_slice(b"stale-worker-bytes");
+                panic!("simulated contained worker panic holding slab buffer");
+            })
+            .join()
+        });
+        assert!(panicking_worker.is_err(), "worker thread must panic");
+        assert!(
+            pool.slots[k as usize].buf.is_poisoned(),
+            "slot mutex must be poisoned after panic"
+        );
+
+        let before = IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed);
+        assert!(
+            pool.reclaim_after_worker_death(k),
+            "reclaim_after_worker_death must reclaim poisoned worker-owned slot"
+        );
+        assert!(
+            !pool.slots[k as usize].buf.is_poisoned(),
+            "reclaim must clear mutex poison"
+        );
+        assert_eq!(
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            1,
+            "poison recovery counter must increment exactly once"
+        );
+
+        let reacquired = pool.acquire().expect("reacquire reclaimed slot");
+        assert_eq!(reacquired, k, "reclaimed slot k must be reacquired");
+        let mut buf = pool
+            .try_buffer(reacquired)
+            .expect("try_buffer must succeed on reclaimed slot");
+        assert!(
+            buf.is_empty(),
+            "stale bytes must be cleared before publishing SLOT_FREE"
+        );
+        buf.extend_from_slice(b"fresh-payload");
+        drop(buf);
+
+        assert_eq!(
+            pool.buffer(reacquired).expect("buffer").as_slice(),
+            b"fresh-payload"
+        );
+        assert_eq!(
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            1,
+            "subsequent try_buffer/buffer accesses must not recount a cleared poison"
+        );
+    }
+
+    #[test]
+    fn slab_try_buffer_distinguishes_would_block_from_poison_and_releases_recover_17286() {
+        let _serial = SLAB_POISON_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pool = IpsecInnerSlabPool::new();
+        let k = pool.acquire().expect("acquire slot");
+
+        // Contention (WouldBlock) returns None and never bumps poison counter.
+        let before = IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed);
+        let held = pool.buffer(k).expect("hold buffer");
+        assert!(
+            pool.try_buffer(k).is_none(),
+            "contended try_buffer must return None"
+        );
+        drop(held);
+        assert_eq!(
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            0
+        );
+
+        // Direct try_buffer on a poisoned slot recovers, clears poison, counts once.
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut guard = pool.buffer(k).expect("buffer");
+                guard.extend_from_slice(b"poison-direct");
+                panic!("poison for try_buffer");
+            })
+            .join()
+        });
+        assert!(pool.slots[k as usize].buf.is_poisoned());
+        let recovered = pool
+            .try_buffer(k)
+            .expect("try_buffer must recover poisoned slab");
+        assert_eq!(recovered.as_slice(), b"poison-direct");
+        drop(recovered);
+        assert!(!pool.slots[k as usize].buf.is_poisoned());
+        assert_eq!(
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            1
+        );
+
+        // force_release recovers and clears a poisoned ENQUEUED slot before FREE.
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut guard = pool.buffer(k).expect("buffer");
+                guard.extend_from_slice(b"poison-force");
+                panic!("poison for force_release");
+            })
+            .join()
+        });
+        assert!(pool.force_release(k));
+        assert_eq!(
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            2
+        );
+        let k2 = pool.acquire().expect("reacquire after force_release");
+        assert_eq!(k2, k);
+        assert!(pool.try_buffer(k2).expect("buffer").is_empty());
+
+        // ack_release recovers and clears a poisoned slot before FREE.
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut guard = pool.buffer(k2).expect("buffer");
+                guard.extend_from_slice(b"poison-ack");
+                panic!("poison for ack_release");
+            })
+            .join()
+        });
+        assert!(pool.ack_release(k2));
+        assert_eq!(
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            3
+        );
+        let k3 = pool.acquire().expect("reacquire after ack_release");
+        assert_eq!(k3, k2);
+        assert!(pool.try_buffer(k3).expect("buffer").is_empty());
+        assert_eq!(
+            IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL.load(Ordering::Relaxed) - before,
+            3
         );
     }
 }
