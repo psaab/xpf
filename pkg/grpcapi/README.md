@@ -163,7 +163,7 @@ MaxConnectionAge an in-flight stream gets the grace window; the peer proxy
 re-dials per operation). Bare `&Server{}` fixtures have a nil gate and keep
 unwrapped listeners, mirroring the REST gate (#16081).
 
-**Forwarded failover proxy budget (#15081, #16432).** `proxyPeerSystemAction` keeps
+**Forwarded failover proxy budget (#15081, #16432, #19033).** `proxyPeerSystemAction` keeps
 the historical 5s deadline for ordinary forwarded actions, but a forwarded
 node-targeted cluster failover (`cluster-failover:<rg>:node<n>` /
 `cluster-failover-data:node<n>`) is sized from the cluster budget
@@ -171,29 +171,33 @@ node-targeted cluster failover (`cluster-failover:<rg>:node<n>` /
 2× the 3s commit settle = 46s): the peer runs the full
 `RequestPeerFailover` sequence, whose barrier ACK alone can be delayed 30+s
 by bulk session sync. If the proxy leg still hits a deadline, the outcome
-is reconciled against heartbeat-advertised RG ownership
-(`IsPeerPrimary` / `PeerPrimaryRGs`): committed transfers report success
-(gRPC OK), anything else reports "outcome unknown … verify ownership before
-retrying" as a distinct non-OK `codes.Unknown` error (#16432) — never a bare
-`DeadlineExceeded` after the peer may have committed, and never OK for a
-transfer that did not move, since `SystemActionResponse` carries only
+is reconciled against heartbeat-advertised peer ownership AND local ownership
+(`IsPeerPrimary` / `PeerPrimaryRGs` and `!IsLocalPrimary`, #19033): committed
+transfers (peer primary and local no longer primary) report success (gRPC OK),
+anything else — including a stale cached "peer is primary" bit while this node
+is still primary — reports "outcome unknown … verify ownership before
+retrying" as a distinct non-OK `codes.Unknown` error (#16432, #19033) — never
+a bare `DeadlineExceeded` after the peer may have committed, and never OK for
+a transfer that did not move, since `SystemActionResponse` carries only
 `message` and the RPC status is the only machine-readable verdict. Since
 #16154 the sizing and reconciliation live in the shared `pkg/peerclient`
 table (byte-golden there); both frontends keep their own dialers, RPC
 deadlines, and fabric-auth credentials.
 
-**Untargeted failover on the owner, and what "reached" means (#18559).**
+**Untargeted failover on the owner, and what "reached" means (#18559, #19033).**
 `executeClusterFailover` runs an untargeted data-RG failover issued on the
 owner, with a live peer and no forwarded marker, as the node-targeted proxy
 above (`untargetedPeerTransfer`); the outcome rules (the ownership-epoch
 fence, the dual-active resign and its #19029 residual, `codes.Aborted` when
-ownership changed during the request, OK when the group already left) are in
+ownership changed during the request, OK when the group already left to the
+peer or `codes.Unknown` when no node reports primary yet per #19033) are in
 `pkg/cluster/README.md`, "The untargeted form on the owner runs the
 transfer". `proxyClusterFailoverSent` also reports whether its result was
 RECONCILED from a proxy deadline against the cached heartbeat view
-(#15081/#16432): that outcome is returned as the targeted form returns it
-and never authorizes a local resign, because a cached "peer is primary" bit
-is not the peer's answer. The only local-resign fallback is a request that provably never
+(#15081/#16432/#19033): that outcome is returned as the targeted form returns
+it (so a stale cached "peer is primary" bit while this node is still primary
+returns `codes.Unknown`, never OK) and never authorizes a local resign,
+because a cached "peer is primary" bit is not the peer's answer. The only local-resign fallback is a request that provably never
 reached the peer, so `dialPeerReached` reports reach per fabric address:
 `peerclient.ProbeFabricTCP` accepting a TCP connection means reached, before
 the `GetStatus` liveness probe runs. When no address yields a connection it

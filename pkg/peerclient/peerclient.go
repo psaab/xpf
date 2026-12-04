@@ -66,6 +66,8 @@ func IsDeadline(err error) bool {
 // *cluster.Manager; both frontends pass their manager directly, so
 // no per-surface adapter code is required.
 type Ownership interface {
+	// IsLocalPrimary reports whether this node is currently primary for rg.
+	IsLocalPrimary(rg int) bool
 	// IsPeerPrimary reports whether the peer is primary for rg.
 	IsPeerPrimary(rg int) bool
 	// PeerAlive reports whether the peer is currently reachable.
@@ -111,7 +113,11 @@ const (
 //
 //	outcome for a targeted failover after a deadline:
 //	  - ownership moved as requested (peer primary for the RG, or for
-//	    every data RG): OutcomeCommitted ("transfer committed");
+//	    every data RG, and this node is no longer primary for any of
+//	    them): OutcomeCommitted ("transfer committed");
+//	  - cached peer view reports primary while this node is still
+//	    primary (#19033: stale cached heartbeat view or dual-active):
+//	    OutcomeUnknown (verify ownership before retrying);
 //	  - peer reachable but ownership did not move: OutcomeUnknown
 //	    with the peer's current primary set;
 //	  - peer unreachable / no cluster view: OutcomeUnknown
@@ -130,6 +136,14 @@ func Reconcile(view Ownership, op clusterfailover.Op, err error) (string, Outcom
 	switch op.Kind {
 	case clusterfailover.KindRGFailoverNode:
 		if view.IsPeerPrimary(op.RG) {
+			if view.IsLocalPrimary(op.RG) {
+				// #19033: a transfer that committed demoted this node
+				// through its #5640 fence before the peer promoted. A
+				// cached "peer is primary" bit while this node is still
+				// primary (stale heartbeat view or dual-active) must not
+				// return OK / "transfer committed".
+				return fmt.Sprintf("Cluster failover outcome unknown for redundancy group %d: forwarded request to node %d timed out; this node is still primary for redundancy group %d (cached peer view also reports primary on node %d) — verify ownership before retrying", op.RG, op.Node, op.RG, op.Node), OutcomeUnknown
+			}
 			return fmt.Sprintf("Manual failover completed for redundancy group %d (transfer committed on node %d; proxy response timed out after the peer committed)", op.RG, op.Node), OutcomeCommitted
 		}
 		if !view.PeerAlive() {
@@ -143,10 +157,16 @@ func Reconcile(view Ownership, op clusterfailover.Op, err error) (string, Outcom
 		}
 		// The peer-side handler moves exactly the data RGs not already
 		// primary on the target; "committed" means every data RG is now
-		// primary on the peer. A partial set is reported as unknown.
+		// primary on the peer and none is still primary locally (#19033).
+		// A partial set or a stale cached peer view while this node is
+		// still primary is reported as unknown.
 		if dataRGs := view.DataGroupIDs(); len(dataRGs) > 0 && len(peerRGs) == len(dataRGs) {
 			committed := true
+			var stillLocal []int
 			for _, rgID := range dataRGs {
+				if view.IsLocalPrimary(rgID) {
+					stillLocal = append(stillLocal, rgID)
+				}
 				found := false
 				for _, prg := range peerRGs {
 					if prg == rgID {
@@ -160,6 +180,9 @@ func Reconcile(view Ownership, op clusterfailover.Op, err error) (string, Outcom
 				}
 			}
 			if committed {
+				if len(stillLocal) > 0 {
+					return fmt.Sprintf("Data failover outcome unknown: forwarded request to node %d timed out; this node is still primary for data redundancy groups %v (cached peer view also reports primary on node %d: %v) — verify ownership before retrying", op.Node, stillLocal, op.Node, peerRGs), OutcomeUnknown
+				}
 				return fmt.Sprintf("Manual failover completed for data redundancy groups %v (transfer committed on node %d; proxy response timed out after the peer committed)", dataRGs, op.Node), OutcomeCommitted
 			}
 		}

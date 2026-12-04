@@ -79,10 +79,13 @@ sibling files (same package, so unexported helpers stay reachable):
     address); only a request that never reached the peer, or the #18585
     clock refusal, falls back to the local resign. `requestPeerSystemActionSent`
     also reports whether its result was reconciled from a proxy deadline
-    against the cached heartbeat view (#15081/#16432); a reconciled outcome
-    is printed as the targeted form prints it and never triggers the
-    dual-active resign. The console CLI has no caller context, so it has no
-    cancellation check.
+    against the cached heartbeat view (#15081/#16432/#19033); a reconciled
+    outcome is returned as the targeted form returns it (`codes.Unknown` when
+    this node is still primary, never OK) and never triggers the dual-active
+    resign. When a derived resign finds this node no longer primary while no
+    node reports primary yet, `untargetedFencedResign` returns `codes.Unknown`
+    (#19033). The console CLI has no caller context, so it has no cancellation
+    check.
 - `cli_request_system.go` — `request system reboot|halt|power-off|zeroize`
   and `software` / `configuration` / `dynamic-dns`.
   - **`zeroize` runs the FULL shared wipe, not a partial config-only one

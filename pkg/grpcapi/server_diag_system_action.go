@@ -185,11 +185,11 @@ func (s *Server) untargetedPeerTransfer(ctx context.Context, op clusterfailover.
 	resp, err, sent, reconciled := s.proxyClusterFailoverSent(ctx, &pb.SystemActionRequest{Action: target.Action()}, target)
 	if reconciled {
 		// The proxy deadline was reconciled against this node's CACHED view
-		// of the peer (#15081/#16432): the outcome is returned exactly as
-		// the targeted form returns it, and nothing resigns. A cached "peer
-		// is primary" bit is not the peer's answer; it can be stale (the
-		// peer just lost a dual-active election), and resigning on it would
-		// leave the group with no owner (review N1).
+		// of the peer (#15081/#16432/#19033): the outcome is returned exactly
+		// as the targeted form returns it, and nothing resigns. When this node
+		// is still primary, peerclient.Reconcile returns codes.Unknown rather
+		// than OK so a stale cached "peer is primary" bit neither claims the
+		// group moved nor authorizes a resign (review N1 / #19033).
 		slog.Info("cluster failover: the untargeted transfer's proxy deadline was reconciled from the heartbeat view; returning that outcome, not resigning",
 			"rg", op.RG, "target_node", target.Node, "err", err, "reply", resp.GetMessage())
 		return resp, err, true
@@ -241,7 +241,8 @@ func (s *Server) untargetedPeerTransfer(ctx context.Context, op clusterfailover.
 // still primary at the epoch captured before the transfer
 // (Manager.ManualFailoverIfMastership), so it cannot demote an owner a newer
 // incarnation installed. A node that is no longer primary at all replies OK
-// with who owns the group (it already left, as asked); primary again at a
+// when the peer reports primary (the group already moved, as asked), or
+// codes.Unknown when no node reports primary yet (#19033); primary again at a
 // newer epoch is reported (codes.Aborted), not acted on.
 func (s *Server) untargetedFencedResign(ctx context.Context, op clusterfailover.Op, targetNode int, epoch uint64, note string) (*pb.SystemActionResponse, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -251,7 +252,14 @@ func (s *Server) untargetedFencedResign(ctx context.Context, op clusterfailover.
 	if errors.Is(err, cluster.ErrNoLongerPrimary) {
 		slog.Info("cluster failover: the group already left this node during the untargeted request; nothing to resign",
 			"rg", op.RG, "target_node", targetNode, "err", err)
-		return &pb.SystemActionResponse{Message: untargetedNoLongerPrimaryReply(s.cluster, op.RG, targetNode)}, nil
+		msg, hasOwner := untargetedNoLongerPrimaryReply(s.cluster, op.RG, targetNode)
+		if !hasOwner {
+			// #19033: no node reports primary yet (ownerless / mid-election).
+			// Return codes.Unknown so a status-checking client does not read
+			// OK as "moved".
+			return nil, status.Error(codes.Unknown, msg)
+		}
+		return &pb.SystemActionResponse{Message: msg}, nil
 	}
 	if errors.Is(err, cluster.ErrMastershipChanged) {
 		return nil, status.Error(codes.Aborted, clusterfailover.UntargetedSupersededMessage(op.RG, targetNode, ""))
@@ -268,9 +276,9 @@ func (s *Server) untargetedFencedResign(ctx context.Context, op clusterfailover.
 }
 
 // untargetedNoLongerPrimaryReply is clusterfailover.UntargetedNoLongerPrimaryMessage
-// filled from mgr: this node's state now, and the peer as owner when the
-// heartbeat view reports it primary. Shared with the in-process CLI twin.
-func untargetedNoLongerPrimaryReply(mgr *cluster.Manager, rg, peerNode int) string {
+// filled from mgr: this node's state now, the peer as owner when the heartbeat
+// view reports it primary, and whether any owner is reported.
+func untargetedNoLongerPrimaryReply(mgr *cluster.Manager, rg, peerNode int) (msg string, hasOwner bool) {
 	// #19169: the reply needs only the state, so no transfer-readiness
 	// callback (routing discovery, then FRR) runs before it.
 	state := "not primary"
@@ -281,7 +289,7 @@ func untargetedNoLongerPrimaryReply(mgr *cluster.Manager, rg, peerNode int) stri
 	if mgr.IsPeerPrimary(rg) {
 		owner = peerNode
 	}
-	return clusterfailover.UntargetedNoLongerPrimaryMessage(rg, state, owner)
+	return clusterfailover.UntargetedNoLongerPrimaryMessage(rg, state, owner), owner >= 0
 }
 
 // untargetedTransferError18559 names the transfer in a failure the peer

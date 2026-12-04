@@ -116,6 +116,7 @@ func TestCLIFrontendGoldenThroughDialPath16154(t *testing.T) {
 			name: "rg committed after timeout",
 			args: []string{"redundancy-group", "1", "node", "1"},
 			setPeer: func(mgr *cluster.Manager) {
+				mgr.SetGroupStateForTesting(1, cluster.StateSecondary)
 				mgr.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 			},
 			wantStdout: goldenCLIRGCommitted16154,
@@ -135,6 +136,8 @@ func TestCLIFrontendGoldenThroughDialPath16154(t *testing.T) {
 			name: "data committed after timeout",
 			args: []string{"data", "node", "1"},
 			setPeer: func(mgr *cluster.Manager) {
+				mgr.SetGroupStateForTesting(1, cluster.StateSecondary)
+				mgr.SetGroupStateForTesting(2, cluster.StateSecondary)
 				mgr.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 				mgr.SetPeerGroupStateForTesting(2, cluster.StatePrimary)
 			},

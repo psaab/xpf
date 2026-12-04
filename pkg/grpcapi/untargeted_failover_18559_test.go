@@ -413,13 +413,13 @@ func isolateClusterState18559(t *testing.T) {
 	t.Cleanup(cluster.SetPeerEpochStatePathForTesting(filepath.Join(d, "epoch")))
 }
 
-// A proxy DEADLINE is not the peer's answer (review N1). node1 is really
-// secondary, node0's cached heartbeat view still says it is primary (it just
-// lost a dual-active election), and the transfer RPC times out. The #15081
-// reconciliation turns that cached bit into "committed"; that is returned as
-// the targeted form returns it, and it must NOT authorize the dual-active
-// resign, which would leave the group with no owner. RED at c2630a05d6:
-// n0 primary=false n1 primary=false failovers=1.
+// A proxy DEADLINE is not the peer's answer (review N1, #19033). node1 is
+// really secondary, node0's cached heartbeat view still says it is primary (it
+// just lost a dual-active election), and the transfer RPC times out. Because
+// node0 is still primary, peerclient.Reconcile returns codes.Unknown with the
+// verify-before-retry text (#19033), never OK "transfer committed", and it
+// must NOT authorize the dual-active resign (which would leave the group with
+// no owner). RED at c2630a05d6: n0 primary=false n1 primary=false failovers=1.
 func TestUntargetedFailoverReconciledDeadlineDoesNotResign18559(t *testing.T) {
 	isolateClusterState18559(t)
 	s, n0, n1, _ := twoNode18559(t, false, cluster.StatePrimary)
@@ -431,8 +431,10 @@ func TestUntargetedFailoverReconciledDeadlineDoesNotResign18559(t *testing.T) {
 		t.Fatalf("a reconciled deadline authorized the resign: n0 primary=%v n1 primary=%v failovers=%d err=%v reply=%q",
 			n0.IsLocalPrimary(1), n1.IsLocalPrimary(1), failoverCount18559(n0, 1), err, resp.GetMessage())
 	}
-	if err != nil || !strings.Contains(resp.GetMessage(), "proxy response timed out after the peer committed") {
-		t.Fatalf("want the reconciled outcome returned as the targeted form returns it: err=%v reply=%q", err, resp.GetMessage())
+	if status.Code(err) != codes.Unknown || !strings.Contains(err.Error(), "outcome unknown") ||
+		!strings.Contains(err.Error(), "verify ownership before retrying") ||
+		strings.Contains(err.Error(), "transfer committed") {
+		t.Fatalf("want codes.Unknown verify-before-retry when still primary (#19033): err=%v reply=%q", err, resp.GetMessage())
 	}
 }
 

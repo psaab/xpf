@@ -203,8 +203,10 @@ func (c *CLI) untargetedPeerTransfer(op clusterfailover.Op) (message string, err
 		message, err, sent, reconciled = c.requestPeerSystemActionSent(context.Background(), target.Action(), "", 0)
 		if reconciled {
 			// A proxy deadline reconciled from this node's CACHED view of
-			// the peer (#15081/#16432) is returned as the targeted form
-			// returns it, and never authorizes a resign (review N1).
+			// the peer (#15081/#16432/#19033) is returned as the targeted
+			// form returns it, and never authorizes a resign (review N1).
+			// When this node is still primary, peerclient.Reconcile returns
+			// codes.Unknown rather than OK (#19033).
 			slog.Info("cluster failover: the untargeted transfer's deadline was reconciled from the heartbeat view; returning that outcome, not resigning",
 				"rg", op.RG, "target_node", target.Node, "err", err, "reply", message)
 			return message, err, true
@@ -242,9 +244,9 @@ func (c *CLI) untargetedPeerTransfer(op clusterfailover.Op) (message string, err
 
 // untargetedFencedResign is the gRPC handler's twin: the local resign the
 // untargeted transfer path derives, only while this node is still primary at
-// the epoch captured before the transfer. No longer primary at all replies
-// who owns the group (it already left, as asked); primary again at a newer
-// epoch is reported (codes.Aborted).
+// the epoch captured before the transfer. No longer primary at all replies OK
+// when the peer reports primary, or codes.Unknown when no node reports primary
+// yet (#19033); primary again at a newer epoch is reported (codes.Aborted).
 func (c *CLI) untargetedFencedResign(op clusterfailover.Op, targetNode int, epoch uint64, note string) (string, error) {
 	outcome, err := c.cluster.ManualFailoverIfMastership(op.RG, epoch)
 	if errors.Is(err, cluster.ErrNoLongerPrimary) {
@@ -260,7 +262,14 @@ func (c *CLI) untargetedFencedResign(op clusterfailover.Op, targetNode int, epoc
 		if c.cluster.IsPeerPrimary(op.RG) {
 			owner = targetNode
 		}
-		return clusterfailover.UntargetedNoLongerPrimaryMessage(op.RG, state, owner), nil
+		msg := clusterfailover.UntargetedNoLongerPrimaryMessage(op.RG, state, owner)
+		if owner < 0 {
+			// #19033: no node reports primary yet (ownerless / mid-election).
+			// Return codes.Unknown so a status-checking client does not read
+			// OK as "moved".
+			return "", status.Error(codes.Unknown, msg)
+		}
+		return msg, nil
 	}
 	if errors.Is(err, cluster.ErrMastershipChanged) {
 		return "", status.Error(codes.Aborted, clusterfailover.UntargetedSupersededMessage(op.RG, targetNode, ""))

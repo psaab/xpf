@@ -61,6 +61,7 @@ func TestGRPCFrontendGolden16154(t *testing.T) {
 			name:   "rg committed after timeout",
 			action: "cluster-failover:1:node1",
 			setPeer: func(mgr *cluster.Manager) {
+				mgr.SetGroupStateForTesting(1, cluster.StateSecondary)
 				mgr.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 			},
 			err:      deadline,
@@ -71,6 +72,7 @@ func TestGRPCFrontendGolden16154(t *testing.T) {
 			name:   "rg committed raw context deadline",
 			action: "cluster-failover:1:node1",
 			setPeer: func(mgr *cluster.Manager) {
+				mgr.SetGroupStateForTesting(1, cluster.StateSecondary)
 				mgr.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 			},
 			err:      context.DeadlineExceeded,
@@ -101,6 +103,8 @@ func TestGRPCFrontendGolden16154(t *testing.T) {
 			name:   "data committed after timeout",
 			action: "cluster-failover-data:node1",
 			setPeer: func(mgr *cluster.Manager) {
+				mgr.SetGroupStateForTesting(1, cluster.StateSecondary)
+				mgr.SetGroupStateForTesting(2, cluster.StateSecondary)
 				mgr.SetPeerGroupStateForTesting(1, cluster.StatePrimary)
 				mgr.SetPeerGroupStateForTesting(2, cluster.StatePrimary)
 			},
