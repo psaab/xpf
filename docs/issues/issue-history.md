@@ -1,6 +1,6 @@
-# bpfrx Issue History
+# xpf Issue History
 
-Complete record of all issues filed and resolved.
+Snapshot as of 2026-10-28 (UTC 2026-10-28T17:20:51Z), issues #6–#18381 (≤ #18381; bodies truncated to 40 lines).
 Total: 9093 issues (8842 closed, 251 open)
 
 ---

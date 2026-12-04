@@ -1,7 +1,7 @@
-# bpfrx Pull Request History
+# xpf Pull Request History
 
-Complete record of all pull requests.
-Total: 9291 PRs (9155 merged)
+Snapshot as of 2026-10-28 (UTC 2026-10-28T17:20:51Z), PRs #1–#18384 (≤ #18384; bodies truncated to 50 lines).
+Total: 9291 PRs (9155 merged, 111 closed, 25 open)
 
 ---
 
