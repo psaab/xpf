@@ -26,14 +26,38 @@ Same-session moved-vs-fresh controls, iperf3 `-P8`:
 | tcp | #18656 | 15.3–15.9 Gbit/s | 16.7 Gbit/s |
 | loss | master | 1.47–1.58 Gbit/s | VOID (iperf3 `--cport` collision) |
 | loss | #18656 | 2.96–3.04 Gbit/s | 3.68–3.77 Gbit/s |
+| loss | master 0.0.30577 (`e82b0353d5`, #18678) | 5.03–5.49 Gbit/s (mean 5.26 Gbit/s) | 4.67–5.65 Gbit/s (mean 5.16 Gbit/s) |
 
 On the fixed build, the new owner serves moved flows from the flow cache:
 on tcp, 19.67M cache hits against 19.61M received packets and 0
 evictions. That leaves the copy-mode fabric itself (#12655) as the limit.
-The loss numbers above come from one session with no master fresh
-baseline, so they are not a statement of the loss fabric ceiling. H9's
-loss floor stays unset until #18678 re-measures it. Matrix row H9
-(`docs/regression-test-matrix.md`) carries the same correction.
+The 2026-11-01 loss rows above had no master fresh baseline, so #18678
+re-measured loss in a single lock cell on `master` `e82b0353d5`
+(`0.0.30577`, UTC `2026-12-04T20:28:36Z..20:37:39Z`, CoS OFF attested on
+`fw0` in-cell with cluster config sync active, and confirmed absent on
+`fw1` post-cell) using single-process `iperf3 -c 172.16.80.202 -p 5211 -P8`
+(`IPERF_TARGET4`, identical path to `test-failover.sh`, non-overlapping
+ephemeral client port sets verified in JSON across all 4 runs) with
+pre/post `/proc/loadavg` and UTC timestamps recorded beside every run
+(including `test-failover.sh`; full 1/5/15 readings in
+`docs/log/18678.md`). Steady moved flows tracked fresh split-RG flows
+(5.03–5.49 vs 4.67–5.65 Gbit/s; pair ratios `5.029/4.668 = 107.7%` and
+`5.491/5.651 = 97.2%`, fresh mean 5.16 Gbit/s), and same-cell
+`test-failover.sh` passed 72/0 (0 cost) with
+`planned_rg1_split_window_aggregate_gbps=4.945 Gbit/s`,
+`planned_rg0_rg2_failback_window_aggregate_gbps=10.406 Gbit/s`, whole-run
+avg 12.126 Gbit/s, and 0 outside-window zero intervals. Derived from that
+4.67–5.65 Gbit/s (mean 5.16 Gbit/s) fresh split-RG rate (not tcp's
+16.7 Gbit/s), H9's loss floor is set at **>= 3.0 Gbit/s** for
+`test-failover` `planned_rg1_split_window_aggregate_gbps` (53.1–64.3% of
+the fresh range, 58.1% of the 5.16 Gbit/s fresh mean — matching tcp's
+~57–63% ratio, safely below measured 4.945 Gbit/s, and cleanly above the
+old #18656 slow-path 2.03 Gbit/s) and **>= 4.0 Gbit/s** for steady-state
+moved-flow `-P8` controls (70.8–85.7% of the fresh range, 77.5% of the
+5.16 Gbit/s fresh mean — safely below measured 5.03–5.49 Gbit/s, and
+cleanly above the old #18656 slow-path 1.47–1.58 Gbit/s). `#12655` still
+owns the copy-mode fabric ceiling. Matrix row H9
+(`docs/regression-test-matrix.md`) carries the same floor.
 
 ## Architecture: How Fabric Redirect Works Today
 
