@@ -1283,6 +1283,78 @@ func packedOptInCases8768() map[string]packedOptInCase8768 {
 				return fmt.Sprintf("dns=%v sb=%v", p.DNSServers, sb)
 			},
 		},
+		// #18771 Slice B: system services dynamic-dns and per-family interface
+		// dynamic-dns containers opted into packedStatements so admitting
+		// ("dynamic-dns", "provider") splits packed runs with zero #8880 growth.
+		"system/services/dynamic-dns": {
+			prefix: "system { services { ",
+			open:   "dynamic-dns",
+			closer: " } }",
+			stmts: map[string]string{
+				"provider": "provider p1 backend rfc2136 update-server 192.0.2.53",
+			},
+			second: map[string]string{
+				"provider": "provider p2 backend rfc2136 update-server 192.0.2.54",
+			},
+			read: func(c *Config) string {
+				if c.System.Services == nil || c.System.Services.DynamicDNS == nil || len(c.System.Services.DynamicDNS.Providers) == 0 {
+					return "<no ddns>"
+				}
+				names := make([]string, 0, len(c.System.Services.DynamicDNS.Providers))
+				for k := range c.System.Services.DynamicDNS.Providers {
+					names = append(names, k)
+				}
+				sort.Strings(names)
+				var parts []string
+				for _, k := range names {
+					p := c.System.Services.DynamicDNS.Providers[k]
+					parts = append(parts, fmt.Sprintf("%s=%s:%s", k, p.Backend, p.UpdateServer))
+				}
+				return strings.Join(parts, ",")
+			},
+		},
+		"interfaces/*/unit/family/inet/dynamic-dns": {
+			prefix: "interfaces { ge-0/0/0 { unit 0 { family inet { ",
+			open:   "dynamic-dns",
+			closer: " } } } }",
+			stmts: map[string]string{
+				"provider": "provider p1",
+			},
+			second: map[string]string{
+				"provider": "provider p2",
+			},
+			read: func(c *Config) string {
+				if c.Interfaces.Interfaces["ge-0/0/0"] == nil || c.Interfaces.Interfaces["ge-0/0/0"].Units[0] == nil {
+					return "<no unit>"
+				}
+				d := c.Interfaces.Interfaces["ge-0/0/0"].Units[0].DynamicDNSInet
+				if d == nil {
+					return "<no ddns4>"
+				}
+				return fmt.Sprintf("provider=%q", d.Provider)
+			},
+		},
+		"interfaces/*/unit/family/inet6/dynamic-dns": {
+			prefix: "interfaces { ge-0/0/0 { unit 0 { family inet6 { ",
+			open:   "dynamic-dns",
+			closer: " } } } }",
+			stmts: map[string]string{
+				"provider": "provider p1",
+			},
+			second: map[string]string{
+				"provider": "provider p2",
+			},
+			read: func(c *Config) string {
+				if c.Interfaces.Interfaces["ge-0/0/0"] == nil || c.Interfaces.Interfaces["ge-0/0/0"].Units[0] == nil {
+					return "<no unit>"
+				}
+				d := c.Interfaces.Interfaces["ge-0/0/0"].Units[0].DynamicDNSInet6
+				if d == nil {
+					return "<no ddns6>"
+				}
+				return fmt.Sprintf("provider=%q", d.Provider)
+			},
+		},
 	}
 }
 
@@ -1522,6 +1594,11 @@ func TestPackedOptInHoldsForEveryLeafPair8768(t *testing.T) {
 
 		"security/ike/proposal description+description":   "IKEProposal has no Description field; value discarded at compile",
 		"security/ipsec/proposal description+description": "IPsecProposal has no Description field; value discarded at compile",
+		// #18771 Slice B: compileInterfaceDynamicDNS is first-wins on scalar
+		// `provider` (`if _, ok := props[k]; !ok`), so two instances read alike
+		// (same shape as interfaces/*/unit description+description above).
+		"interfaces/*/unit/family/inet/dynamic-dns provider+provider":  "scalar binding: compileInterfaceDynamicDNS keeps the FIRST statement's value, so one instance and two read alike",
+		"interfaces/*/unit/family/inet6/dynamic-dns provider+provider": "scalar binding: compileInterfaceDynamicDNS keeps the FIRST statement's value, so one instance and two read alike",
 	}
 	sawUnobservable := map[string]bool{}
 

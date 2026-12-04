@@ -61,8 +61,13 @@ var ddnsProviderStringProps = map[string]bool{
 // leaves, so an already-persisted config an older binary accepted still
 // boots (#1960 fail-closed-on-load class) — the field stays unset either
 // way, matching pre-#4837 runtime behavior exactly; only the warning is new.
-func compileDDNSServices(node *Node, lenient bool) (*DDNSServicesConfig, []string, error) {
-	cat := &DDNSServicesConfig{Providers: map[string]*DDNSProvider{}}
+func compileDDNSServices(existing *DDNSServicesConfig, nodes []*Node, lenient bool) (*DDNSServicesConfig, []string, error) {
+	cat := existing
+	if cat == nil {
+		cat = &DDNSServicesConfig{Providers: map[string]*DDNSProvider{}}
+	} else if cat.Providers == nil {
+		cat.Providers = map[string]*DDNSProvider{}
+	}
 	var warnings []string
 	// #8436: two `provider P { ... }` blocks are ONE provider. Before this each
 	// block compiled to a fresh object stored under one key, so the second
@@ -79,18 +84,32 @@ func compileDDNSServices(node *Node, lenient bool) (*DDNSServicesConfig, []strin
 	// THE DIFFERENT-NAMES CASE IS PRESERVED BY CONSTRUCTION: the grouping is
 	// keyed on the authored provider NAME, so two blocks naming different
 	// providers stay two entries with their own settings.
-	byName := map[string][]*Node{}
+	byName := map[string][]ddnsProviderNode{}
 	var order []string
-	for _, inst := range namedInstances(node.FindChildren("provider")) {
-		if _, seen := byName[inst.name]; !seen {
-			order = append(order, inst.name)
+	for _, node := range nodes {
+		for _, child := range node.FindChildren("provider") {
+			if child == nil {
+				continue
+			}
+			isPeeled := len(child.Keys) < 2
+			for _, inst := range namedInstances([]*Node{child}) {
+				if _, seen := byName[inst.name]; !seen {
+					order = append(order, inst.name)
+				}
+				byName[inst.name] = append(byName[inst.name], ddnsProviderNode{
+					node:     inst.node,
+					isPeeled: isPeeled,
+				})
+			}
 		}
-		byName[inst.name] = append(byName[inst.name], inst.node)
 	}
 	for _, name := range order {
 		p := compileDDNSProvider(name, byName[name]...)
 		if p == nil {
 			continue
+		}
+		if prev := cat.Providers[p.Name]; prev != nil {
+			p = mergeDDNSProvider(prev, p)
 		}
 		cat.Providers[p.Name] = p
 		// TLS enforcement (#4861 + #14372 + #14386): a credentialed HTTP
@@ -139,29 +158,32 @@ func compileDDNSServices(node *Node, lenient bool) (*DDNSServicesConfig, []strin
 		}
 	}
 	// Engine tunables: a duration ("24h") or a bare-seconds integer. They may
-	// appear as a child node OR packed into the block's Keys (flat-set).
+	// appear as child nodes (including repeated packed statements within one
+	// block), packed into the block's Keys (flat-set), or across sibling /
+	// repeated-root `dynamic-dns` blocks. Validate every occurrence and apply
+	// last-wins consistently across intra-block and cross-block repetitions.
 	for _, leaf := range []string{"forced-refresh", "error-backoff-max"} {
-		v := ddnsServicesScalar(node, leaf)
-		if v == "" {
-			continue
-		}
-		s := parseDurationSeconds(v)
-		if s <= 0 {
-			msg := fmt.Sprintf(
-				"system services dynamic-dns %s %q: not a valid duration "+
-					"(e.g. \"24h\") or a positive bare-seconds integer; "+
-					"ignored — falls back to the built-in default", leaf, v)
-			if !lenient {
-				return nil, nil, fmt.Errorf("%s", msg)
+		for _, node := range nodes {
+			for _, v := range ddnsServicesScalars(node, leaf) {
+				s := parseDurationSeconds(v)
+				if s <= 0 {
+					msg := fmt.Sprintf(
+						"system services dynamic-dns %s %q: not a valid duration "+
+							"(e.g. \"24h\") or a positive bare-seconds integer; "+
+							"ignored — falls back to the built-in default", leaf, v)
+					if !lenient {
+						return nil, nil, fmt.Errorf("%s", msg)
+					}
+					warnings = append(warnings, msg)
+					continue
+				}
+				switch leaf {
+				case "forced-refresh":
+					cat.ForcedRefreshSeconds = s
+				case "error-backoff-max":
+					cat.ErrorBackoffMaxSeconds = s
+				}
 			}
-			warnings = append(warnings, msg)
-			continue
-		}
-		switch leaf {
-		case "forced-refresh":
-			cat.ForcedRefreshSeconds = s
-		case "error-backoff-max":
-			cat.ErrorBackoffMaxSeconds = s
 		}
 	}
 	if len(cat.Providers) == 0 && cat.ForcedRefreshSeconds == 0 && cat.ErrorBackoffMaxSeconds == 0 {
@@ -170,21 +192,90 @@ func compileDDNSServices(node *Node, lenient bool) (*DDNSServicesConfig, []strin
 	return cat, warnings, nil
 }
 
-// ddnsServicesScalar finds a top-level scalar leaf value under the dynamic-dns
-// block, tolerating both the hierarchical (child node `key value`) and flat-set
-// (key+value packed into the block's Keys) AST shapes.
-func ddnsServicesScalar(node *Node, key string) string {
-	if c := node.FindChild(key); c != nil {
+// mergeDDNSProvider composes a later-compiled provider block (src) on top of
+// an existing provider (dst) compiled from an earlier `system` or `services`
+// root (#18771). Later non-zero fields override earlier ones (last-wins,
+// matching compileDDNSProvider's cross-block rule); fields omitted by src
+// preserve dst's values, and RequireTSIG latches on.
+func mergeDDNSProvider(dst, src *DDNSProvider) *DDNSProvider {
+	if dst == nil {
+		return src
+	}
+	if src == nil {
+		return dst
+	}
+	out := *src
+	if out.Name == "" {
+		out.Name = dst.Name
+	}
+	if out.Backend == "" {
+		out.Backend = dst.Backend
+	}
+	out.RFC2136Endpoint.MergeFrom(dst.RFC2136Endpoint)
+	if out.Server == "" {
+		out.Server = dst.Server
+	}
+	if out.Username == "" {
+		out.Username = dst.Username
+	}
+	if out.Password.Reveal() == "" {
+		out.Password = dst.Password
+	}
+	if out.URLTemplate == "" {
+		out.URLTemplate = dst.URLTemplate
+	}
+	if out.OKResponse == "" {
+		out.OKResponse = dst.OKResponse
+	}
+	if out.APIToken.Reveal() == "" {
+		out.APIToken = dst.APIToken
+	}
+	if out.Zone == "" {
+		out.Zone = dst.Zone
+	}
+	if out.AWSAccessKeyID == "" {
+		out.AWSAccessKeyID = dst.AWSAccessKeyID
+	}
+	if out.AWSSecretAccessKey.Reveal() == "" {
+		out.AWSSecretAccessKey = dst.AWSSecretAccessKey
+	}
+	if out.AWSRegion == "" {
+		out.AWSRegion = dst.AWSRegion
+	}
+	if out.HostedZoneID == "" {
+		out.HostedZoneID = dst.HostedZoneID
+	}
+	if out.CheckIPURL == "" {
+		out.CheckIPURL = dst.CheckIPURL
+	}
+	if out.CheckIPAllowlist == "" {
+		out.CheckIPAllowlist = dst.CheckIPAllowlist
+	}
+	if out.InstallID == "" {
+		out.InstallID = dst.InstallID
+	}
+	return &out
+}
+
+// ddnsServicesScalars returns every authored value for a top-level scalar leaf
+// under a dynamic-dns block in source order, covering header-packed Keys[1:]
+// first and then braced child nodes (including repeated packed statements
+// within one block) so mixed `dynamic-dns forced-refresh 12h { forced-refresh 6h; }`
+// applies last-wins in source order.
+func ddnsServicesScalars(node *Node, key string) []string {
+	var vals []string
+	for i := 1; i+1 < len(node.Keys); i++ {
+		if node.Keys[i] == key && node.Keys[i+1] != "" {
+			vals = append(vals, node.Keys[i+1])
+			i++
+		}
+	}
+	for _, c := range node.FindChildren(key) {
 		if v := nodeVal(c); v != "" {
-			return v
+			vals = append(vals, v)
 		}
 	}
-	for i := 0; i+1 < len(node.Keys); i++ {
-		if node.Keys[i] == key {
-			return node.Keys[i+1]
-		}
-	}
-	return ""
+	return vals
 }
 
 // parseDurationSeconds parses a duration leaf as either a Go duration string
@@ -218,7 +309,12 @@ func parseDurationSeconds(v string) int {
 // arms. The two orderings involved are explained at `cur` below; the short form
 // is FIRST-wins within a block, LATER-wins across blocks, which is what the
 // flat-set spelling produces.
-func compileDDNSProvider(name string, nodes ...*Node) *DDNSProvider {
+type ddnsProviderNode struct {
+	node     *Node
+	isPeeled bool
+}
+
+func compileDDNSProvider(name string, nodes ...ddnsProviderNode) *DDNSProvider {
 	props := map[string]string{}
 	// cur is the CURRENT block's properties. The walk writes here, not straight
 	// into props, so the two orderings this function needs can differ (#8436):
@@ -234,40 +330,43 @@ func compileDDNSProvider(name string, nodes ...*Node) *DDNSProvider {
 	//   variadic the two blocks never shared a map, so the question could not
 	//   arise; sharing one without this split would have made the FIRST block
 	//   win and quietly inverted a leaf the operator restated.
-	cur := props
-	var walk func(n *Node, isRoot bool)
-	walk = func(n *Node, isRoot bool) {
-		start := 0
-		if isRoot {
-			// Skip the leading "provider" + "<name>" tokens. The named-instance
-			// node's Keys begin with the value (name) when packed flat-set; be
-			// conservative and skip until we are past the name.
-			for start < len(n.Keys) && (n.Keys[start] == "provider" || n.Keys[start] == name) {
-				start++
-			}
+	providerSchema := ddnsServicesSchema().children["provider"]
+	peeledSchema := *providerSchema
+	peeledSchema.args = 0
+
+	for _, entry := range nodes {
+		node := entry.node
+		if node == nil {
+			continue
 		}
-		for i := start; i < len(n.Keys); i++ {
-			k := n.Keys[i]
+		schema := providerSchema
+		if entry.isPeeled {
+			schema = &peeledSchema
+		}
+		// Expand any packed tail through packedBodyChildren (the same
+		// schema-driven splitter SchemaValidate uses for packedTail containers,
+		// #6821) so a bailed/unmodeled tail is never compiled. Within one
+		// block, first occurrence wins; across blocks, later block wins (#8436).
+		cur := map[string]string{}
+		for _, c := range expandRunChildren9235(packedBodyChildren(node, schema), schema) {
+			if c == nil || len(c.Keys) == 0 {
+				continue
+			}
+			k := c.Name()
 			if k == "require-tsig" {
 				if _, ok := cur[k]; !ok {
 					cur[k] = "true"
 				}
 				continue
 			}
-			if ddnsProviderStringProps[k] && i+1 < len(n.Keys) {
-				if _, ok := cur[k]; !ok {
-					cur[k] = n.Keys[i+1]
+			if ddnsProviderStringProps[k] {
+				if v := nodeVal(c); v != "" {
+					if _, ok := cur[k]; !ok {
+						cur[k] = v
+					}
 				}
-				i++
 			}
 		}
-		for _, c := range n.Children {
-			walk(c, false)
-		}
-	}
-	for _, node := range nodes {
-		cur = map[string]string{}
-		walk(node, true)
 		for k, v := range cur {
 			props[k] = v
 		}

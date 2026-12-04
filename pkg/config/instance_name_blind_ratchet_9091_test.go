@@ -283,7 +283,6 @@ var instanceNameBlindBaseline9091 = []string{
 	"/system/services/dhcpv6-local-server/group/pool",
 	// #19195: validator-closed by tailValidator validateDHCPAddressRangeTail15691 (#15691).
 	"/system/services/dhcpv6-local-server/group/pool/address-range",
-	"/system/services/dynamic-dns/provider",
 }
 
 // instanceNameBlindCeiling9091 is derived so the two can never disagree.
@@ -325,6 +324,9 @@ var instanceNameBlindCeiling9091 = len(instanceNameBlindBaseline9091)
 // root ×3, #15752 PKI ca-profile) and arms closedWorld on the 3 remaining blind
 // leaf-complete containers (routing-options generate route ×2, system ntp
 // authentication-key, system syslog time-format).
+// #18771 Slice B moves 77 -> 78: /system/services/dynamic-dns/provider is
+// leaf-complete and opts into packedTail + closedWorld together so trailing
+// unknown tokens and case-variant credentials cannot bypass SchemaValidate.
 var instanceNameArmedBaseline9091 = []string{
 	"/chassis/cluster/control-ports/fpc",
 	"/chassis/cluster/redundancy-group/node",
@@ -400,6 +402,7 @@ var instanceNameArmedBaseline9091 = []string{
 	"/system/ntp/authentication-key",
 	"/system/services/dhcp-local-server/group/pool/static-binding",
 	"/system/services/dhcpv6-local-server/group/pool/static-binding",
+	"/system/services/dynamic-dns/provider",
 	"/system/services/web-management/api-auth/key",
 	"/system/services/web-management/api-auth/user",
 	"/system/syslog/time-format",

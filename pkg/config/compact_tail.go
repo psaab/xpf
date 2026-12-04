@@ -93,14 +93,34 @@ func schemaForPath(path ...string) *schemaNode {
 // Synthesized nodes are FRESH allocations; the input node is never mutated, so
 // a caller that also renders or re-walks the original AST sees exactly what the
 // operator wrote.
+// packedBodyDecline describes why packedBodyChildrenWithDecline declined to
+// expand a non-empty packed tail. When declined is false, expansion succeeded
+// (or there was no packed tail).
+type packedBodyDecline struct {
+	declined       bool
+	declineIdx     int      // index in node.Keys that caused the decline (-1 if declined at braced-body attachment)
+	refusedCredIdx int      // index in node.Keys of the first unquoted/unbracketed #14412 refusal-stub credential head seen before decline (-1 if none)
+	prevStmtPath   []string // Keys along the deepest open level chain immediately preceding declineIdx
+}
+
 func packedBodyChildren(node *Node, schema *schemaNode) []*Node {
+	children, _ := packedBodyChildrenWithDecline(node, schema)
+	return children
+}
+
+// packedBodyChildrenWithDecline is the single source of truth for packed-tail
+// expansion and decline attribution. Both packedBodyChildren and the declined-
+// tail diagnostics in schema_walk.go / compiler_openworld_10707.go consume its
+// exact stepping and decline index so expansion and diagnostics cannot diverge.
+func packedBodyChildrenWithDecline(node *Node, schema *schemaNode) ([]*Node, packedBodyDecline) {
+	noDecline := packedBodyDecline{declineIdx: -1, refusedCredIdx: -1}
 	if node == nil || schema == nil {
-		return nodeChildren(node)
+		return nodeChildren(node), noDecline
 	}
 	consumed, cur := consumeNodeKeys(node.Keys, schema)
 	tail := node.Keys[consumed:]
 	if len(tail) == 0 {
-		return node.Children
+		return node.Children, noDecline
 	}
 	// #10057: this shared synthesis path serves both #9855 inline-leaf
 	// promotion and #7648 group-side container-peer merging. Token provenance
@@ -155,6 +175,21 @@ func packedBodyChildren(node *Node, schema *schemaNode) []*Node {
 	// merely "refused" and looked like a deliberate gate.
 	var roots []*Node
 	var last *Node
+	offset := consumed
+	refusedCredIdx := -1
+	mask := authoredValueMask9635(node.KeysQuoted, node.KeysBracketed, len(node.Keys))
+	collectPrevStmtPath := func() []string {
+		if len(levels) <= 1 {
+			return nil
+		}
+		var prev []string
+		for _, lv := range levels[1:] {
+			if lv.node != nil {
+				prev = append(prev, lv.node.Keys...)
+			}
+		}
+		return prev
+	}
 	for len(tail) > 0 {
 		// Deepest first: a token a nested level declares belongs to that level,
 		// which is what makes the ordinary chain keep its shape.
@@ -190,7 +225,16 @@ func packedBodyChildren(node *Node, schema *schemaNode) []*Node {
 		}
 		if childSchema == nil {
 			// Outside the modelled grammar at every open level. Do not guess.
-			return node.Children
+			return node.Children, packedBodyDecline{
+				declined:       true,
+				declineIdx:     offset,
+				refusedCredIdx: refusedCredIdx,
+				prevStmtPath:   collectPrevStmtPath(),
+			}
+		}
+		if refusedCredIdx < 0 && (mask == nil || !mask[offset]) &&
+			isPackedTailCredentialToken14412(tail[0]) && packedTailCredentialRefused14412(childSchema) {
+			refusedCredIdx = offset
 		}
 		n, refined := consumeNodeKeys(tail, childSchema)
 		// Route-filter's optional range modifier is attached to the same
@@ -234,7 +278,12 @@ func packedBodyChildren(node *Node, schema *schemaNode) []*Node {
 			}
 		}
 		if n <= 0 {
-			return node.Children
+			return node.Children, packedBodyDecline{
+				declined:       true,
+				declineIdx:     offset,
+				refusedCredIdx: refusedCredIdx,
+				prevStmtPath:   collectPrevStmtPath(),
+			}
 		}
 		next := &Node{
 			Keys:          append([]string(nil), tail[:n]...),
@@ -258,6 +307,7 @@ func packedBodyChildren(node *Node, schema *schemaNode) []*Node {
 		}
 		levels = append(levels[:at+1], openLevel{schema: refined, node: next})
 		last = next
+		offset += n
 		tail = tail[n:]
 		if len(tailQuoted) > 0 {
 			tailQuoted = tailQuoted[n:]
@@ -268,7 +318,7 @@ func packedBodyChildren(node *Node, schema *schemaNode) []*Node {
 	}
 
 	if len(node.Children) == 0 {
-		return roots
+		return roots, noDecline
 	}
 	// The parser DOES produce both, contrary to what this comment used to
 	// claim. `authentication md5 7 { key "secret"; }` parses as
@@ -337,13 +387,18 @@ func packedBodyChildren(node *Node, schema *schemaNode) []*Node {
 		for _, ch := range node.Children {
 			if ch == nil || len(ch.Keys) == 0 || rootHeads[ch.Keys[0]] ||
 				resolveSchemaChild(schema, ch.Keys[0]) == nil {
-				return node.Children
+				return node.Children, packedBodyDecline{
+					declined:       true,
+					declineIdx:     -1,
+					refusedCredIdx: refusedCredIdx,
+					prevStmtPath:   collectPrevStmtPath(),
+				}
 			}
 		}
-		return append(append([]*Node(nil), roots...), node.Children...)
+		return append(append([]*Node(nil), roots...), node.Children...), noDecline
 	}
 	last.Children = append(last.Children, node.Children...)
-	return roots
+	return roots, noDecline
 }
 
 // nodeChildren is node.Children with a nil-node guard.

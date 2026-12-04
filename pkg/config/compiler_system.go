@@ -1313,14 +1313,12 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 		}
 	}
 	if svcNode != nil {
-		dhcpNode := svcNode.FindChild("dhcp-local-server")
-		if dhcpNode != nil {
+		for _, dhcpNode := range svcNode.FindChildren("dhcp-local-server") {
 			if err := compileDHCPLocalServer(dhcpNode, &sys.DHCPServer, false); err != nil {
 				return err
 			}
 		}
-		dhcp6Node := svcNode.FindChild("dhcpv6-local-server")
-		if dhcp6Node != nil {
+		for _, dhcp6Node := range svcNode.FindChildren("dhcpv6-local-server") {
 			if err := compileDHCPLocalServer(dhcp6Node, &sys.DHCPServer, true); err != nil {
 				return err
 			}
@@ -1538,8 +1536,12 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 		// system services dynamic-dns — the Surface A provider catalog + engine
 		// tunables (#2691 P2, plan §5.9). The per-interface `dynamic-dns`
 		// bindings reference these named providers.
-		if ddnsNode := svcNode.FindChild("dynamic-dns"); ddnsNode != nil {
-			cat, ddnsWarnings, err := compileDDNSServices(ddnsNode, opts.lenientDDNSDuration)
+		if ddnsNodes := svcNode.FindChildren("dynamic-dns"); len(ddnsNodes) > 0 {
+			var existing *DDNSServicesConfig
+			if sys.Services != nil {
+				existing = sys.Services.DynamicDNS
+			}
+			cat, ddnsWarnings, err := compileDDNSServices(existing, ddnsNodes, opts.lenientDDNSDuration)
 			if err != nil {
 				return err
 			}
@@ -1551,6 +1553,8 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 					sys.Services = &SystemServicesConfig{}
 				}
 				sys.Services.DynamicDNS = cat
+			} else if sys.Services != nil {
+				sys.Services.DynamicDNS = nil
 			}
 		}
 	}

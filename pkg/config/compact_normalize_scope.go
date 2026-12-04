@@ -1989,5 +1989,8 @@ func compactNormalizeInScope(containerKeyword, head string) bool {
 		"vpn-monitor optimized":
 		return true
 	}
+	if compactNormalizeInScopeTwoLevel(containerKeyword, head) {
+		return true
+	}
 	return false
 }

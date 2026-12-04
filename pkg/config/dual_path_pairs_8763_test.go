@@ -58,6 +58,7 @@ func TestDualPathAdmittedPairsArePinned8763(t *testing.T) {
 	// with the fold count recorded so an inert cell cannot pass as a verdict:
 	//
 	//	pair                       folds  elided(off) vs braced  elided(ON) vs braced
+	//	dynamic-dns provider         1     SAME                   SAME    reads-but-inert
 	//	filter interface-specific    1     DIFF                   SAME    clean recovery
 	//	from protocol                1     SAME                   SAME    reads-but-inert
 	//	then count                   1     SAME                   SAME    reads-but-inert
@@ -67,12 +68,15 @@ func TestDualPathAdmittedPairsArePinned8763(t *testing.T) {
 	//	version-ipfix template       1     DIFF                   SAME    clean recovery
 	//	version9 template            1     DIFF                   SAME    clean recovery
 	//
-	// The five `reads-but-inert` rows are already read out of the packed tail
-	// by the firewall filter compiler (packedBodyChildren), so the fold fires
-	// and changes nothing. The three `clean recovery` rows (`filter
-	// interface-specific`, `version-ipfix template`, `version9 template`) are
-	// genuine #8755-class silent drops under `family inet` that the fold
-	// repairs exactly.
+	// The six `reads-but-inert` rows are already read out of the packed tail at
+	// their under-family sites — five by the firewall filter compiler
+	// (packedBodyChildren) and `dynamic-dns provider` by
+	// compileInterfaceDynamicDNS (whose no-family site
+	// `system/services/dynamic-dns/provider` is the #18771 Slice B recovery) —
+	// so the fold fires and changes nothing under `family`. The three `clean
+	// recovery` rows (`filter interface-specific`, `version-ipfix template`,
+	// `version9 template`) are genuine #8755-class silent drops under
+	// `family inet` that the fold repairs exactly.
 	//
 	// #9899 adds nineteen: every other admitted pair in the firewall filter
 	// subtree (`filter term`, `flexible-match-range range`, the twelve
@@ -115,7 +119,23 @@ func TestDualPathAdmittedPairsArePinned8763(t *testing.T) {
 	// including the #4316 advisory warning) — clean recovery across every
 	// site.
 	//
+	// #18771 Slice B added the `dynamic-dns provider` row: admitting
+	// ("dynamic-dns", "provider") in compactNormalizeInScope moved it from
+	// dual-unadmitted into dual-admitted because `dynamic-dns` exists both
+	// without a `family` ancestor (`system services dynamic-dns`) and under
+	// `interfaces * unit * family {inet,inet6} dynamic-dns`. Measured from
+	// scratch in TestDynamicDNSProviderDualPath8763 across all three sites:
+	//   - `family inet` and `family inet6`: folds=1, braced delivers
+	//     (`Provider: "p1"` vs baseline `""`), `elided(off)` == `braced`
+	//     (`SAME`, compileInterfaceDynamicDNS already reads packed Keys),
+	//     `elided(ON)` == `braced` (`SAME`, reads-but-inert).
+	//   - `system services dynamic-dns`: folds=1, braced delivers
+	//     (`Providers["p1"].Backend == "rfc2136"` vs baseline absent),
+	//     `elided(off)` silently drops (`DIFF == baseline`), `elided(ON)` ==
+	//     `braced` (`SAME`, clean recovery).
+	//
 	want := []string{
+		"dynamic-dns provider",
 		"filter interface-specific",
 		"filter term",
 		"flexible-match-range range",
@@ -446,6 +466,129 @@ func TestFilterInterfaceSpecificDualPath8763(t *testing.T) {
 			}
 			t.Logf("#8763/%s: folds=%d braced_delivers=true elided(off)_vs_braced=DIFF(==baseline) elided(ON)_vs_braced=SAME warnings(braced/elidedON)=%d warnings(base/elidedOFF)=%d",
 				tc.name, folds, len(elOnWarn), len(baseWarn))
+		})
+	}
+}
+
+// TestDynamicDNSProviderDualPath8763 measures and pins the #8763 family-shape
+// parity of `("dynamic-dns", "provider")` admitted by #18771 Slice B across
+// all three schema reach sites (`interfaces ... family inet dynamic-dns`,
+// `interfaces ... family inet6 dynamic-dns`, and `system services dynamic-dns`).
+func TestDynamicDNSProviderDualPath8763(t *testing.T) {
+	compileMeasured := func(t *testing.T, text string, skipNormalize bool) (*Config, string, []string) {
+		t.Helper()
+		tree, perrs := NewParser(text).Parse()
+		if len(perrs) > 0 {
+			t.Fatalf("parse %q failed: %v", text, perrs)
+		}
+		opts := strictCompileOpts()
+		opts.skipCompactNormalize = skipNormalize
+		cfg, err := compileTree(tree, opts, nil)
+		if err != nil {
+			t.Fatalf("compileTree(%q, skipNormalize=%v) failed: %v", text, skipNormalize, err)
+		}
+		if cfg == nil {
+			t.Fatalf("compileTree(%q, skipNormalize=%v) returned nil config", text, skipNormalize)
+		}
+		warnings := append([]string(nil), cfg.Warnings...)
+		clone := *cfg
+		clone.Warnings = nil
+		b, err := json.Marshal(&clone)
+		if err != nil {
+			t.Fatalf("marshal %q failed: %v", text, err)
+		}
+		return cfg, string(b), warnings
+	}
+
+	const prov = `system { services { dynamic-dns { provider p1 { backend rfc2136; update-server 192.0.2.53; } } } } `
+
+	cases := []struct {
+		name              string
+		baseline          string
+		braced            string
+		elided            string
+		expectOffRecovery bool // true when elided(off) drops (clean recovery), false when reads-but-inert
+		hasValue          func(*Config) bool
+	}{
+		{
+			name:     "family_inet",
+			baseline: prov + `interfaces { ge-0/0/0 { unit 0 { family inet { address 198.51.100.1/24; dynamic-dns { } } } } }`,
+			braced:   prov + `interfaces { ge-0/0/0 { unit 0 { family inet { address 198.51.100.1/24; dynamic-dns { provider p1; } } } } }`,
+			elided:   prov + `interfaces { ge-0/0/0 { unit 0 { family inet { address 198.51.100.1/24; dynamic-dns provider p1; } } } }`,
+			hasValue: func(c *Config) bool {
+				u := c.Interfaces.Interfaces["ge-0/0/0"].Units[0]
+				return u != nil && u.DynamicDNSInet != nil && u.DynamicDNSInet.Provider == "p1"
+			},
+		},
+		{
+			name:     "family_inet6",
+			baseline: prov + `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::1/64; dynamic-dns { } } } } }`,
+			braced:   prov + `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::1/64; dynamic-dns { provider p1; } } } } }`,
+			elided:   prov + `interfaces { ge-0/0/0 { unit 0 { family inet6 { address 2001:db8::1/64; dynamic-dns provider p1; } } } }`,
+			hasValue: func(c *Config) bool {
+				u := c.Interfaces.Interfaces["ge-0/0/0"].Units[0]
+				return u != nil && u.DynamicDNSInet6 != nil && u.DynamicDNSInet6.Provider == "p1"
+			},
+		},
+		{
+			name:              "no_family_system_services",
+			baseline:          `system { services { dynamic-dns { } } }`,
+			braced:            `system { services { dynamic-dns { provider p1 { backend rfc2136; } } } }`,
+			elided:            `system { services { dynamic-dns provider p1 backend rfc2136; } }`,
+			expectOffRecovery: true,
+			hasValue: func(c *Config) bool {
+				if c.System.Services == nil || c.System.Services.DynamicDNS == nil {
+					return false
+				}
+				p := c.System.Services.DynamicDNS.Providers["p1"]
+				return p != nil && p.Backend == "rfc2136"
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			baseCfg, baseJS, _ := compileMeasured(t, tc.baseline, true)
+			brOffCfg, brOffJS, brOffWarn := compileMeasured(t, tc.braced, true)
+			brOnCfg, brOnJS, brOnWarn := compileMeasured(t, tc.braced, false)
+			elOffCfg, elOffJS, _ := compileMeasured(t, tc.elided, true)
+			elOnCfg, elOnJS, elOnWarn := compileMeasured(t, tc.elided, false)
+			folds := foldCount8763(t, tc.elided)
+
+			if tc.hasValue(baseCfg) {
+				t.Fatalf("baseline unexpectedly delivered provider value")
+			}
+			if !tc.hasValue(brOffCfg) || !tc.hasValue(brOnCfg) {
+				t.Fatalf("braced did not deliver provider value (off=%v on=%v)", tc.hasValue(brOffCfg), tc.hasValue(brOnCfg))
+			}
+			if brOffJS == baseJS {
+				t.Fatalf("braced compiled identically to baseline — reader defect")
+			}
+			if brOffJS != brOnJS {
+				t.Fatalf("compact normalization disturbed braced output")
+			}
+			if folds != 1 {
+				t.Fatalf("folds = %d, want 1", folds)
+			}
+			if tc.expectOffRecovery {
+				if tc.hasValue(elOffCfg) || elOffJS == brOffJS || elOffJS != baseJS {
+					t.Fatalf("expected elided(off) silent drop == baseline, got hasValue=%v", tc.hasValue(elOffCfg))
+				}
+			} else {
+				if !tc.hasValue(elOffCfg) || elOffJS != brOffJS {
+					t.Fatalf("expected elided(off) reads-but-inert == braced, got hasValue=%v", tc.hasValue(elOffCfg))
+				}
+			}
+			if !tc.hasValue(elOnCfg) || elOnJS != brOffJS {
+				t.Fatalf("elided(ON) did not match braced:\n  elOn:   %s\n  braced: %s", elOnJS, brOffJS)
+			}
+			if strings.Join(elOnWarn, "\n") != strings.Join(brOnWarn, "\n") ||
+				strings.Join(brOffWarn, "\n") != strings.Join(brOnWarn, "\n") {
+				t.Fatalf("warning parity mismatch: brOff=%v brOn=%v elOn=%v", brOffWarn, brOnWarn, elOnWarn)
+			}
+			t.Logf("#8763/dynamic-dns-provider/%s: folds=%d braced_delivers=true recovery=%v elided(ON)_vs_braced=SAME",
+				tc.name, folds, tc.expectOffRecovery)
 		})
 	}
 }

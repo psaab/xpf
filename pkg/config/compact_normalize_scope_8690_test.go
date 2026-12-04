@@ -1571,31 +1571,33 @@ func TestNoPairIsAdmittedByTwoFamilySwitches8690(t *testing.T) {
 	// reads every shape by construction, and a future gofmt change cannot move
 	// a case expression out of its reach.
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "compact_normalize_scope.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse predicate source: %v", err)
-	}
 	counts := map[string]int{}
 	total := 0
-	ast.Inspect(file, func(n ast.Node) bool {
-		cc, ok := n.(*ast.CaseClause)
-		if !ok {
+	for _, filename := range []string{"compact_normalize_scope.go", "compact_normalize_scope_two_level.go"} {
+		file, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			t.Fatalf("parse predicate source %s: %v", filename, err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			cc, ok := n.(*ast.CaseClause)
+			if !ok {
+				return true
+			}
+			for _, expr := range cc.List {
+				lit, ok := expr.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				v, err := strconv.Unquote(lit.Value)
+				if err != nil || v == "" || !strings.Contains(v, " ") {
+					continue // not a "container head" pair
+				}
+				total++
+				counts[v]++
+			}
 			return true
-		}
-		for _, expr := range cc.List {
-			lit, ok := expr.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				continue
-			}
-			v, err := strconv.Unquote(lit.Value)
-			if err != nil || v == "" || !strings.Contains(v, " ") {
-				continue // not a "container head" pair
-			}
-			total++
-			counts[v]++
-		}
-		return true
-	})
+		})
+	}
 
 	// REACH CONTROL, and it must cover every SHAPE, not merely be non-empty.
 	//
@@ -1750,27 +1752,29 @@ func itoa8690(n int) string { return strconv.Itoa(n) }
 // inventory both look satisfied.
 func TestNoAdmittedPairIsUnfireable8690(t *testing.T) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "compact_normalize_scope.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse predicate source: %v", err)
-	}
 	admitted := map[string]bool{}
-	ast.Inspect(file, func(n ast.Node) bool {
-		cc, ok := n.(*ast.CaseClause)
-		if !ok {
+	for _, filename := range []string{"compact_normalize_scope.go", "compact_normalize_scope_two_level.go"} {
+		file, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			t.Fatalf("parse predicate source %s: %v", filename, err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			cc, ok := n.(*ast.CaseClause)
+			if !ok {
+				return true
+			}
+			for _, e := range cc.List {
+				lit, ok := e.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				if v, err := strconv.Unquote(lit.Value); err == nil && strings.Contains(v, " ") {
+					admitted[v] = true
+				}
+			}
 			return true
-		}
-		for _, e := range cc.List {
-			lit, ok := e.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				continue
-			}
-			if v, err := strconv.Unquote(lit.Value); err == nil && strings.Contains(v, " ") {
-				admitted[v] = true
-			}
-		}
-		return true
-	})
+		})
+	}
 	if len(admitted) < 400 {
 		t.Fatalf("only %d admitted pairs parsed; the walk has lost reach over the "+
 			"predicate and this cell would report a clean scope for that reason "+

@@ -31,6 +31,7 @@ dead-peer-detection interval	security/ike/gateway/dead-peer-detection,security/i
 dead-peer-detection threshold	security/ike/gateway/dead-peer-detection,security/ipsec/gateway/dead-peer-detection
 deny log	security/policies/from-zone/policy/then/deny,security/policies/global/policy/then/deny
 dscp forwarding-class	class-of-service/classifiers/dscp,class-of-service/rewrite-rules/dscp
+dynamic-dns provider	interfaces/*/unit/family/inet/dynamic-dns,interfaces/*/unit/family/inet6/dynamic-dns,system/services/dynamic-dns
 filter input	interfaces/*/unit/family/inet/filter,interfaces/*/unit/family/inet6/filter
 filter interface-specific	firewall/family/any/filter,firewall/family/inet/filter,firewall/family/inet6/filter,firewall/filter
 filter output	interfaces/*/unit/family/inet/filter,interfaces/*/unit/family/inet6/filter

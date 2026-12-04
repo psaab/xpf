@@ -51,7 +51,8 @@ var shadowedByPreemption16150 = []string{
 	"authentication simple-password",
 }
 
-// parseScopeSource16150 parses compact_normalize_scope.go and returns
+// parseScopeSource16150 parses compact_normalize_scope.go and
+// compact_normalize_scope_two_level.go and returns
 // the distinct case-literal pairs and the container of any top-level
 // `if containerKeyword == "X" || ... { return false }` pre-emption.
 // Parsing (not regex) is load-bearing: see the shape history in
@@ -59,67 +60,76 @@ var shadowedByPreemption16150 = []string{
 func parseScopeSource16150(t *testing.T) (pairs []string, preempted map[string]bool) {
 	t.Helper()
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "compact_normalize_scope.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse predicate source: %v", err)
-	}
 	seen := map[string]bool{}
 	preempted = map[string]bool{}
-	// Find the predicate function first so case literals elsewhere in
-	// the file (none today) cannot pollute the audit.
-	var fn *ast.FuncDecl
-	for _, d := range file.Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "compactNormalizeInScope" {
-			fn = fd
-			break
+	sources := []struct {
+		file string
+		fn   string
+	}{
+		{"compact_normalize_scope.go", "compactNormalizeInScope"},
+		{"compact_normalize_scope_two_level.go", "compactNormalizeInScopeTwoLevel"},
+	}
+	for _, src := range sources {
+		file, err := parser.ParseFile(fset, src.file, nil, 0)
+		if err != nil {
+			t.Fatalf("parse predicate source %s: %v", src.file, err)
 		}
-	}
-	if fn == nil {
-		t.Fatal("compactNormalizeInScope not found in compact_normalize_scope.go")
-	}
-	ast.Inspect(fn, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.CaseClause:
-			for _, e := range node.List {
-				lit, ok := e.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					continue
-				}
-				v, err := strconv.Unquote(lit.Value)
-				if err != nil || !strings.Contains(v, " ") {
-					continue
-				}
-				if !seen[v] {
-					seen[v] = true
-					pairs = append(pairs, v)
-				}
+		// Find the predicate function first so case literals elsewhere in
+		// the file cannot pollute the audit.
+		var fn *ast.FuncDecl
+		for _, d := range file.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == src.fn {
+				fn = fd
+				break
 			}
-		case *ast.IfStmt:
-			// The pre-emption shape: `if containerKeyword == "a" ||
-			// containerKeyword == "b" { return false }` as the first
-			// statement. Collect every string compared against
-			// containerKeyword in such a guard whose body returns false.
-			if !ifReturnsFalse16150(node) {
-				return true
-			}
-			ast.Inspect(node.Cond, func(c ast.Node) bool {
-				be, ok := c.(*ast.BinaryExpr)
-				if !ok || be.Op != token.EQL {
-					return true
-				}
-				ident, lit := be.X, be.Y
-				if id, ok := ident.(*ast.Ident); ok && id.Name == "containerKeyword" {
-					if bl, ok := lit.(*ast.BasicLit); ok && bl.Kind == token.STRING {
-						if v, err := strconv.Unquote(bl.Value); err == nil {
-							preempted[v] = true
-						}
+		}
+		if fn == nil {
+			t.Fatalf("%s not found in %s", src.fn, src.file)
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CaseClause:
+				for _, e := range node.List {
+					lit, ok := e.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					v, err := strconv.Unquote(lit.Value)
+					if err != nil || !strings.Contains(v, " ") {
+						continue
+					}
+					if !seen[v] {
+						seen[v] = true
+						pairs = append(pairs, v)
 					}
 				}
-				return true
-			})
-		}
-		return true
-	})
+			case *ast.IfStmt:
+				// The pre-emption shape: `if containerKeyword == "a" ||
+				// containerKeyword == "b" { return false }` as the first
+				// statement. Collect every string compared against
+				// containerKeyword in such a guard whose body returns false.
+				if !ifReturnsFalse16150(node) {
+					return true
+				}
+				ast.Inspect(node.Cond, func(c ast.Node) bool {
+					be, ok := c.(*ast.BinaryExpr)
+					if !ok || be.Op != token.EQL {
+						return true
+					}
+					ident, lit := be.X, be.Y
+					if id, ok := ident.(*ast.Ident); ok && id.Name == "containerKeyword" {
+						if bl, ok := lit.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+							if v, err := strconv.Unquote(bl.Value); err == nil {
+								preempted[v] = true
+							}
+						}
+					}
+					return true
+				})
+			}
+			return true
+		})
+	}
 	sort.Strings(pairs)
 	return pairs, preempted
 }

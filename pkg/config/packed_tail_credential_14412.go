@@ -139,3 +139,85 @@ func packedTailCredential14412(node *Node, descend *schemaNode, from int) (strin
 	}
 	return "", -1
 }
+
+// declinedPackedTailDiag interprets a packedBodyDecline from
+// packedBodyChildrenWithDecline for schema_walk.go and
+// compiler_openworld_10707.go so strict SchemaValidate and lenient #10707
+// warnings share the exact same stepping, decline index, #14412 credential
+// classification, and secret/URL scrubbing as packedBodyChildren.
+//
+// Returns:
+//   - credTok: non-empty when the declined token (or an earlier refusal-stub
+//     head in the same bailed tail) is an unquoted/unbracketed #14412
+//     credential keyword.
+//   - unknownTok: non-empty (scrubbed via scrubDeclinedPackedTailToken) when
+//     credTok == "" and the decline pinpointed a tail token (declineIdx >= 0).
+//   - fallbackTok: scrubbed fallback token for closed-world SchemaValidate
+//     when the decline happened at braced-body attachment (declineIdx < 0).
+func declinedPackedTailDiag(path []string, node *Node, descend *schemaNode, consumed int, decline packedBodyDecline) (credTok, unknownTok, fallbackTok string) {
+	if !decline.declined || node == nil || descend == nil || descend.closedWorldOpaque {
+		return "", "", ""
+	}
+	if decline.refusedCredIdx >= 0 && decline.refusedCredIdx < len(node.Keys) {
+		return node.Keys[decline.refusedCredIdx], "", ""
+	}
+	if decline.declineIdx >= 0 && decline.declineIdx < len(node.Keys) {
+		mask := authoredValueMask9635(node.KeysQuoted, node.KeysBracketed, len(node.Keys))
+		if (mask == nil || !mask[decline.declineIdx]) && isPackedTailCredentialToken14412(node.Keys[decline.declineIdx]) {
+			return node.Keys[decline.declineIdx], "", ""
+		}
+		scrubbed := scrubDeclinedPackedTailToken(path, node, consumed, decline.prevStmtPath, decline.declineIdx)
+		return "", scrubbed, scrubbed
+	}
+	if consumed >= 0 && consumed < len(node.Keys) {
+		return "", "", scrubDeclinedPackedTailToken(path, node, consumed, nil, consumed)
+	}
+	return "", "", ""
+}
+
+// scrubDeclinedPackedTailToken renders node.Keys[badIdx] safely for strict
+// SchemaValidate errors and lenient #10707 warnings on a declined packedTail
+// line under container path (which already includes node.Keys[:consumed]).
+//
+// Any token at a secret-indexed position in the full node path (path +
+// node.Keys[consumed:]) or immediately following a secret or URL-classified
+// leaf on the packed line is replaced unconditionally with SecretRedacted
+// ("<redacted>") — including <4-byte secret tails that length-gated belt
+// scrubbing cannot mask (Fold 6). All other tokens pass through RedactURL so
+// credential-bearing URLs (userinfo, query, fragment, missing-'@' host:port)
+// never echo cleartext credentials.
+func scrubDeclinedPackedTailToken(path []string, node *Node, consumed int, prevStmtPath []string, badIdx int) string {
+	if node == nil || badIdx < 0 || badIdx >= len(node.Keys) {
+		return ""
+	}
+	tok := node.Keys[badIdx]
+	if badIdx >= consumed {
+		fullPath := make([]string, 0, len(path)+len(node.Keys)-consumed)
+		fullPath = append(fullPath, path...)
+		fullPath = append(fullPath, node.Keys[consumed:]...)
+		targetIdx := len(path) + (badIdx - consumed)
+		for _, idx := range secretIndices(fullPath) {
+			if idx == targetIdx {
+				return SecretRedacted
+			}
+		}
+	}
+	if len(prevStmtPath) > 0 {
+		stmtPath := make([]string, 0, len(path)+len(prevStmtPath)+1)
+		stmtPath = append(stmtPath, path...)
+		stmtPath = append(stmtPath, prevStmtPath...)
+		stmtPath = append(stmtPath, tok)
+		targetIdx := len(stmtPath) - 1
+		for _, idx := range secretIndices(stmtPath) {
+			if idx == targetIdx {
+				return SecretRedacted
+			}
+		}
+		for _, idx := range urlLeafIndices(stmtPath) {
+			if idx == targetIdx {
+				return SecretRedacted
+			}
+		}
+	}
+	return RedactURL(tok)
+}

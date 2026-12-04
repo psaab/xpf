@@ -472,13 +472,23 @@ func validateRPMProbePinsStrict(cfg *Config) error {
 }
 
 func compileDHCPLocalServer(node *Node, dhcp *DHCPServerConfig, isV6 bool) error {
-	lsc := &DHCPLocalServerConfig{
-		Groups: make(map[string]*DHCPServerGroup),
-	}
+	var lsc *DHCPLocalServerConfig
 	if isV6 {
-		dhcp.DHCPv6LocalServer = lsc
+		lsc = dhcp.DHCPv6LocalServer
 	} else {
-		dhcp.DHCPLocalServer = lsc
+		lsc = dhcp.DHCPLocalServer
+	}
+	if lsc == nil {
+		lsc = &DHCPLocalServerConfig{
+			Groups: make(map[string]*DHCPServerGroup),
+		}
+		if isV6 {
+			dhcp.DHCPv6LocalServer = lsc
+		} else {
+			dhcp.DHCPLocalServer = lsc
+		}
+	} else if lsc.Groups == nil {
+		lsc.Groups = make(map[string]*DHCPServerGroup)
 	}
 
 	// #1387 + #2691 P1b (#2663 independent v4/v6 policy): the dynamic-dns block
@@ -489,9 +499,10 @@ func compileDHCPLocalServer(node *Node, dhcp *DHCPServerConfig, isV6 bool) error
 	// domain/server/TSIG/TTL/conflict-policy/source-binding. This replaces the
 	// pre-P1b field-MERGE (mergeDHCPDynamicDNS), under which a v6 `domain`
 	// silently filled an empty v4 field and a single shared struct could not
-	// represent two different servers. mergeDHCPDynamicDNS is retained ONLY for
-	// the degenerate same-family-block-seen-twice case (compileDHCPLocalServer
-	// runs once per family, so it is effectively a defensive no-op now).
+	// represent two different servers. mergeDHCPDynamicDNS composes multiple
+	// same-family dynamic-dns blocks (repeated sibling dhcp-local-server /
+	// dhcpv6-local-server stanzas or two-level brace-elided lines normalized
+	// into sibling children under #18771).
 	for _, ddnsNode := range node.FindChildren("dynamic-dns") {
 		if ddns := compileDHCPDynamicDNS(ddnsNode); ddns != nil {
 			if isV6 {
@@ -535,12 +546,18 @@ func compileDHCPLocalServer(node *Node, dhcp *DHCPServerConfig, isV6 bool) error
 		}
 	}
 
-	if elpNode := node.FindChild("expired-leases-processing"); elpNode != nil {
-		lsc.ExpiredLeases = compileDHCPExpiredLeases(elpNode)
+	for _, elpNode := range node.FindChildren("expired-leases-processing") {
+		if elp := compileDHCPExpiredLeases(elpNode); elp != nil {
+			lsc.ExpiredLeases = mergeDHCPExpiredLeases(lsc.ExpiredLeases, elp)
+		}
 	}
 
 	for _, groupInst := range namedInstances(node.FindChildren("group")) {
-		group := &DHCPServerGroup{Name: groupInst.name}
+		group := lsc.Groups[groupInst.name]
+		if group == nil {
+			group = &DHCPServerGroup{Name: groupInst.name}
+			lsc.Groups[group.Name] = group
+		}
 
 		for _, prop := range groupInst.node.Children {
 			switch prop.Name() {
@@ -716,6 +733,38 @@ func mergeDHCPDynamicDNS(dst, src *DHCPDynamicDNSConfig) *DHCPDynamicDNSConfig {
 	return dst
 }
 
+// mergeDHCPExpiredLeases merges a freshly-compiled expired-leases-processing
+// block (src) into the existing one (dst), field-by-field, so repeated
+// elided or sibling expired-leases-processing stanzas under one family compose
+// without losing earlier fields or explicit-zero cap settings (#18771).
+func mergeDHCPExpiredLeases(dst, src *DHCPExpiredLeasesConfig) *DHCPExpiredLeasesConfig {
+	if dst == nil {
+		return src
+	}
+	dst.Enabled = dst.Enabled || src.Enabled
+	if dst.ReclaimTimerWait == 0 {
+		dst.ReclaimTimerWait = src.ReclaimTimerWait
+	}
+	if dst.FlushReclaimedTimerWait == 0 {
+		dst.FlushReclaimedTimerWait = src.FlushReclaimedTimerWait
+	}
+	if dst.HoldReclaimedTime == 0 {
+		dst.HoldReclaimedTime = src.HoldReclaimedTime
+	}
+	if !dst.MaxReclaimLeasesSet && src.MaxReclaimLeasesSet {
+		dst.MaxReclaimLeases = src.MaxReclaimLeases
+		dst.MaxReclaimLeasesSet = true
+	}
+	if !dst.MaxReclaimTimeSet && src.MaxReclaimTimeSet {
+		dst.MaxReclaimTime = src.MaxReclaimTime
+		dst.MaxReclaimTimeSet = true
+	}
+	if dst.UnwarnedReclaimCycles == 0 {
+		dst.UnwarnedReclaimCycles = src.UnwarnedReclaimCycles
+	}
+	return dst
+}
+
 // dhcpDDNSStringProps are the dynamic-dns leaves that carry a string
 // value (everything except the valueless `enable` flag and the integer
 // `ttl`). Used by compileDHCPDynamicDNS's internal subtree walker to
@@ -751,41 +800,30 @@ func compileDHCPDynamicDNS(node *Node) *DHCPDynamicDNSConfig {
 	props := map[string]string{}
 	enabled := false
 
-	// Walk the subtree. A leaf can appear as a child node (Keys[0]==leaf,
-	// value at Keys[1]) or be packed into a parent node's Keys at any
-	// depth (e.g. flat-set `dynamic-dns ttl 300 domain x` collapses into
-	// one node with Keys=[..., ttl, 300, domain, x]). First value wins so
-	// a later malformed re-set cannot clobber a good one.
-	var walk func(n *Node, isRoot bool)
-	walk = func(n *Node, isRoot bool) {
-		start := 0
-		if isRoot {
-			start = 1 // skip the "dynamic-dns" identifier itself
+	// Expand any packed tail through packedBodyChildren (the same schema-driven
+	// splitter SchemaValidate uses for packedTail containers, #6821) so the
+	// compiler and gate agree identically: a bailed/unmodeled tail is never
+	// compiled. First value wins so a later re-set within one block cannot
+	// clobber an earlier one.
+	ddnsSchema := dhcpDynamicDNSSchema()
+	for _, c := range expandRunChildren9235(packedBodyChildren(node, ddnsSchema), ddnsSchema) {
+		if c == nil || len(c.Keys) == 0 {
+			continue
 		}
-		for i := start; i < len(n.Keys); i++ {
-			k := n.Keys[i]
-			switch {
-			case k == "enable":
-				enabled = true
-			case k == "require-tsig":
-				props["require-tsig"] = "true"
-			case k == "ttl" && i+1 < len(n.Keys):
-				if _, ok := props["ttl"]; !ok {
-					props["ttl"] = n.Keys[i+1]
-				}
-				i++
-			case dhcpDDNSStringProps[k] && i+1 < len(n.Keys):
+		k := c.Name()
+		switch {
+		case k == "enable":
+			enabled = true
+		case k == "require-tsig":
+			props["require-tsig"] = "true"
+		case k == "ttl" || dhcpDDNSStringProps[k]:
+			if v := nodeVal(c); v != "" {
 				if _, ok := props[k]; !ok {
-					props[k] = n.Keys[i+1]
+					props[k] = v
 				}
-				i++
 			}
 		}
-		for _, c := range n.Children {
-			walk(c, false)
-		}
 	}
-	walk(node, true)
 
 	d.Enabled = enabled
 	d.Domain = props["domain"]
@@ -845,29 +883,26 @@ func compileDHCPExpiredLeases(node *Node) *DHCPExpiredLeasesConfig {
 	props := map[string]string{}
 	enabled := false
 
-	var walk func(n *Node, isRoot bool)
-	walk = func(n *Node, isRoot bool) {
-		start := 0
-		if isRoot {
-			start = 1 // skip the "expired-leases-processing" identifier itself
+	// Expand any packed tail through packedBodyChildren (the same schema-driven
+	// splitter SchemaValidate uses for packedTail containers, #6821) so a
+	// bailed/unmodeled tail is never compiled. First value wins within a block.
+	elpSchema := dhcpExpiredLeasesSchema()
+	for _, ch := range expandRunChildren9235(packedBodyChildren(node, elpSchema), elpSchema) {
+		if ch == nil || len(ch.Keys) == 0 {
+			continue
 		}
-		for i := start; i < len(n.Keys); i++ {
-			k := n.Keys[i]
-			switch {
-			case k == "enable":
-				enabled = true
-			case dhcpExpiredLeasesIntProps[k] && i+1 < len(n.Keys):
+		k := ch.Name()
+		switch {
+		case k == "enable":
+			enabled = true
+		case dhcpExpiredLeasesIntProps[k]:
+			if v := nodeVal(ch); v != "" {
 				if _, ok := props[k]; !ok {
-					props[k] = n.Keys[i+1]
+					props[k] = v
 				}
-				i++
 			}
 		}
-		for _, ch := range n.Children {
-			walk(ch, false)
-		}
 	}
-	walk(node, true)
 
 	c.Enabled = enabled
 	// parseInt sets the field from a decimal prop value when present and

@@ -1126,16 +1126,33 @@ func walkSchemaNode(node *Node, parent *schemaNode, path []string, vc *walkConte
 		// bogus packed leaf would validate nothing while the compiler
 		// now reads the same expansion. A non-empty tail that expands
 		// to exactly the authored children is that declined case:
-		// under a closed-world container the tail token is an unknown
-		// keyword and must reject, mirroring the braced spelling.
-		if expanded := packedBodyChildren(node, childSchema); len(expanded) == len(node.Children) && (len(expanded) == 0 || (len(node.Children) > 0 && &expanded[0] == &node.Children[0])) {
+		// check #14412 dropped-credential rejection first (on both
+		// open- and closed-world packedTail containers), and under a
+		// closed-world container reject the unknown tail keyword,
+		// mirroring the braced spelling.
+		expanded, decline := packedBodyChildrenWithDecline(node, childSchema)
+		if decline.declined {
+			credTok, unknownTok, fallbackTok := declinedPackedTailDiag(newPath, node, descendSchema, consumed, decline)
+			if credTok != "" {
+				return schemaPathErrorf(newPath, "packed configuration keyword %q is not a child of this stanza and would be silently dropped — the credential it carries would not take effect; author it under the stanza that declares it, with its exact spelling (#14412)", credTok)
+			}
 			if childClosed {
-				return schemaErrorf(newPath, "%s: unknown configuration keyword %q under closed-world subtree",
-					strings.Join(redactSecretPath(newPath), " "), node.Keys[consumed])
+				badTok := unknownTok
+				if badTok == "" {
+					badTok = fallbackTok
+				}
+				if badTok == "" {
+					badTok = SecretRedacted
+				}
+				fullPath := make([]string, 0, len(newPath)+len(node.Keys)-consumed)
+				fullPath = append(fullPath, newPath...)
+				fullPath = append(fullPath, node.Keys[consumed:]...)
+				return schemaErrorf(fullPath, "%s: unknown configuration keyword %q under closed-world subtree",
+					redactedPathArg(strings.Join(redactSecretPath(newPath), " ")), badTok)
 			}
 		}
 		// The packed body is authored on the container line.
-		walkChildren = packedBodyChildren(node, childSchema)
+		walkChildren = expanded
 	} else {
 		if childSchema.packedFlatRun && len(node.Children) > 0 {
 			// `stream s1 port 5514 category policy` as a child chain
@@ -1283,17 +1300,30 @@ func walkInstanceChildren(node *Node, containerSchema *schemaNode, remaining, ba
 				InheritedFrom: node.InheritedFrom,
 			}
 			wrapper.copyKeyProvenance(node)
-			expanded := packedBodyChildren(wrapper, &shallow)
-			declined := len(expanded) == len(node.Children) && (len(expanded) == 0 || (len(node.Children) > 0 && &expanded[0] == &node.Children[0]))
-			if declined {
+			expanded, decline := packedBodyChildrenWithDecline(wrapper, &shallow)
+			if decline.declined {
+				credTok, unknownTok, fallbackTok := declinedPackedTailDiag(newPath, wrapper, &shallow, consume, decline)
+				if credTok != "" {
+					return schemaPathErrorf(newPath, "packed configuration keyword %q is not a child of this stanza and would be silently dropped — the credential it carries would not take effect; author it under the stanza that declares it, with its exact spelling (#14412)", credTok)
+				}
 				// #19195 (mirroring #16662 at walkSchemaNode:1122-1127):
 				// packedBodyChildren declines when a peeled instance's
 				// packed tail leaves the modelled grammar; under a closed
 				// world that tail token is an unknown keyword and must
 				// reject instead of being silently ignored.
 				if closed {
-					return schemaErrorf(newPath, "%s: unknown configuration keyword %q under closed-world subtree",
-						strings.Join(redactSecretPath(newPath), " "), node.Keys[consume])
+					badTok := unknownTok
+					if badTok == "" {
+						badTok = fallbackTok
+					}
+					if badTok == "" {
+						badTok = SecretRedacted
+					}
+					fullPath := make([]string, 0, len(newPath)+len(node.Keys)-consume)
+					fullPath = append(fullPath, newPath...)
+					fullPath = append(fullPath, node.Keys[consume:]...)
+					return schemaErrorf(fullPath, "%s: unknown configuration keyword %q under closed-world subtree",
+						redactedPathArg(strings.Join(redactSecretPath(newPath), " ")), badTok)
 				}
 			} else {
 				walkChildren = expanded

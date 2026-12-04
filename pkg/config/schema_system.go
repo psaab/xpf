@@ -1047,7 +1047,7 @@ var schemaServices = &schemaNode{desc: "Services configuration", children: map[s
 // (validateDDNSBackendWarnings) and fail-open at runtime, never a hard
 // brick.
 func dhcpDynamicDNSSchema() *schemaNode {
-	return &schemaNode{desc: "Dynamic DNS updates for DHCP leases (#1387)", children: map[string]*schemaNode{
+	return &schemaNode{desc: "Dynamic DNS updates for DHCP leases (#1387)", closedWorld: true, packedTail: true, children: map[string]*schemaNode{
 		"enable": {desc: "Enable dynamic DNS record publishing", children: nil},
 		"domain": {
 			desc:        "Default DNS domain appended to non-FQDN client names",
@@ -1174,8 +1174,8 @@ func dhcpDynamicDNSSchema() *schemaNode {
 // fail-open at runtime). forced-refresh / error-backoff-max accept a Go
 // duration ("24h") or a bare-seconds integer.
 func ddnsServicesSchema() *schemaNode {
-	return &schemaNode{desc: "Dynamic DNS provider catalog + engine tunables (Surface A, #2691)", children: map[string]*schemaNode{
-		"provider": {desc: "Named DDNS provider", args: 1, placeholder: "<provider-name>", children: map[string]*schemaNode{
+	return &schemaNode{desc: "Dynamic DNS provider catalog + engine tunables (Surface A, #2691)", packedStatements: true, children: map[string]*schemaNode{
+		"provider": {desc: "Named DDNS provider", args: 1, placeholder: "<provider-name>", closedWorld: true, packedTail: true, children: map[string]*schemaNode{
 			"backend": {
 				desc:          "DNS-update backend (rfc2136/dyndns2/duckdns/cloudflare/route53/generic)",
 				args:          1,
@@ -1241,7 +1241,7 @@ func ddnsServicesSchema() *schemaNode {
 // mirrors the same bounds for the tolerant load / peer-sync path,
 // where SchemaValidate only warns (see keaExpiredLeasesMap).
 func dhcpExpiredLeasesSchema() *schemaNode {
-	return &schemaNode{desc: "Kea expired-lease reclamation policy (#1387)", children: map[string]*schemaNode{
+	return &schemaNode{desc: "Kea expired-lease reclamation policy (#1387)", closedWorld: true, packedTail: true, children: map[string]*schemaNode{
 		"enable": {desc: "Enable expired-lease reclamation tuning", children: nil},
 		"reclaim-timer": {
 			desc:          "Seconds between reclamation cycles (reclaim-timer-wait-time)",

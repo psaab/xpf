@@ -774,7 +774,7 @@ func wireguardSchemaNode() *schemaNode {
 // name that would be structurally transformed is rejected at commit via
 // ValidateDDNSHostname rather than published wrong with no error.
 func interfaceDynamicDNSSchema() *schemaNode {
-	return &schemaNode{desc: "Publish this interface address via Dynamic DNS (Surface A, #2691)", children: map[string]*schemaNode{
+	return &schemaNode{desc: "Publish this interface address via Dynamic DNS (Surface A, #2691)", packedStatements: true, children: map[string]*schemaNode{
 		"provider": {desc: "system services dynamic-dns provider to publish through", args: 1, placeholder: "<provider-name>", children: nil},
 		"hostname": {
 			desc:        "FQDN to publish for this interface address",

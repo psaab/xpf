@@ -255,7 +255,7 @@ func warnUnknownRoutingLeaves10707(tree *ConfigTree) []string {
 			return
 		}
 		appendWarning(fmt.Sprintf("%s: unmodeled configuration keyword %q is accepted by the open-world schema and may be silently ignored (#10707)",
-			strings.Join(path, " "), keyword))
+			strings.Join(redactSecretPath(path), " "), keyword))
 	}
 	var walkChildren func(nodes []*Node, parent *schemaNode, path []string)
 	var walkInstances func(nodes []*Node, container *schemaNode, remaining int, path []string)
@@ -346,28 +346,18 @@ func warnUnknownRoutingLeaves10707(tree *ConfigTree) []string {
 			consumed, descend := consumeNodeKeys(node.Keys, childSchema)
 			pathLen := len(path)
 			path = append(path, node.Keys[:consumed]...)
-			// #14412: a packed node has no Children for this walk to visit,
-			// so a credential token packed past the identity (misplaced or
-			// case-variant) was invisible here exactly as it was to the
-			// schema walker. Warn on it by the same predicate the strict
-			// gate uses; validly placed packed credentials resolve as
-			// children of descend and stay silent.
+			// #14412 / #15778: a packed node has no Children for this walk to
+			// visit, so a credential or unknown keyword packed past the
+			// identity was invisible here. For non-packedTail containers, use
+			// the open-world #14412 / #15778 tail walkers; for packedTail
+			// containers whose expansion declined, use the shared
+			// packedBodyChildrenWithDecline + declinedPackedTailDiag SSOT so
+			// dropped credentials and scrubbed unknown tail tokens match
+			// SchemaValidate verbatim.
 			if !childSchema.packedTail {
 				if tok, _ := packedTailCredential14412(node, descend, consumed); tok != "" {
 					warn(path, tok)
 				}
-			}
-			// #15778: a packed node (compact/elided one-liner) carries
-			// further statements on its Keys tail with no Children for
-			// the walk above to visit, so an unknown tail keyword
-			// (metric, resolve, bfd-liveness-detection on a static
-			// route, or any bogus token) escaped the #10707 warning
-			// its braced twin draws. Walk the tail through the same
-			// schema resolution, warning only on the first token that
-			// leaves the modelled grammar; tokens before it that
-			// resolve (with their declared values) are consumed, and
-			// quoted/bracketed tokens are authored values (#9635).
-			if !childSchema.packedTail {
 				if childSchema.multi || childSchema.valueList {
 					// A multi/valueList leaf (static next-hop) packs
 					// further PARENT statements past its values
@@ -378,6 +368,15 @@ func warnUnknownRoutingLeaves10707(tree *ConfigTree) []string {
 					warnPackedTail15778(node, parent, 0, path, warn)
 				} else {
 					warnPackedTail15778(node, descend, consumed, path, warn)
+				}
+			} else if len(node.Keys) > consumed {
+				if _, decline := packedBodyChildrenWithDecline(node, childSchema); decline.declined {
+					credTok, unknownTok, _ := declinedPackedTailDiag(path, node, descend, consumed, decline)
+					if credTok != "" {
+						warn(path, credTok)
+					} else if unknownTok != "" {
+						warn(path, unknownTok)
+					}
 				}
 			}
 			remaining := 1 + childSchema.args - consumed
@@ -405,6 +404,23 @@ func warnUnknownRoutingLeaves10707(tree *ConfigTree) []string {
 				walkInstances(node.Children, container, stillMissing, path)
 				path = path[:pathLen]
 				continue
+			}
+			// Mirror schema_walk.go:walkInstanceChildren for peeled packedTail
+			// named instances (`provider { p1 Tsig-Secret ...; }`,
+			// `provider { p1 backend bogus extra; }`): when expansion declines,
+			// warn on the dropped credential (#14412) or scrubbed unknown tail
+			// token (#10707/#15778).
+			if container.packedTail && len(node.Keys) > consumed && consumed >= 1 {
+				shallow := *container
+				shallow.args = consumed - 1
+				if _, decline := packedBodyChildrenWithDecline(node, &shallow); decline.declined {
+					credTok, unknownTok, _ := declinedPackedTailDiag(path, node, &shallow, consumed, decline)
+					if credTok != "" {
+						warn(path, credTok)
+					} else if unknownTok != "" {
+						warn(path, unknownTok)
+					}
+				}
 			}
 			walkChildren(node.Children, container, path)
 			path = path[:pathLen]

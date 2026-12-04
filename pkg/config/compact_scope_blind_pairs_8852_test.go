@@ -168,6 +168,14 @@ var knownBlindScopePairs8852 = map[string]string{
 	"ca-profile enrollment":         "plain-container",
 	"ca-profile revocation-check":   "plain-container",
 	"revocation-check crl":          "plain-container",
+	// #18771 Slice B: two-level DHCP local-server plain-container admissions;
+	// each head is a plain container (args==0, no wildcard, has children) so
+	// arm 2 emits no site for it and equivalence is pinned by
+	// TestTwoLevelSliceB18771 (braced vs two-level packed + gate controls).
+	"dhcp-local-server dynamic-dns":                 "plain-container",
+	"dhcp-local-server expired-leases-processing":   "plain-container",
+	"dhcpv6-local-server dynamic-dns":               "plain-container",
+	"dhcpv6-local-server expired-leases-processing": "plain-container",
 	// #10078: tcp-mss is now a declared kind container so the arm can reject
 	// misspelled kinds while its value tail stays opaque. The compact census
 	// therefore sees a plain container again and emits no site for this pair.
