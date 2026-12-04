@@ -1,11 +1,11 @@
 package daemon
 
 import (
-	"context"
 	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/logging"
 )
@@ -23,27 +23,6 @@ import (
 // pkg/config/syslog_source.go and the default-shape apply below
 // captures the #15078 WARN again.
 
-type syslogWarnCapture16772 struct{ msgs *[]string }
-
-func (h syslogWarnCapture16772) Enabled(context.Context, slog.Level) bool { return true }
-func (h syslogWarnCapture16772) Handle(_ context.Context, r slog.Record) error {
-	if r.Level >= slog.LevelWarn {
-		*h.msgs = append(*h.msgs, r.Message)
-	}
-	return nil
-}
-func (h syslogWarnCapture16772) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h syslogWarnCapture16772) WithGroup(string) slog.Handler      { return h }
-
-func captureDaemonSyslogWarns16772(t *testing.T) *[]string {
-	t.Helper()
-	msgs := &[]string{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(syslogWarnCapture16772{msgs: msgs}))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	return msgs
-}
-
 func countDaemonUnboundWarns16772(msgs []string) int {
 	n := 0
 	for _, m := range msgs {
@@ -59,7 +38,7 @@ func countDaemonUnboundWarns16772(msgs []string) int {
 // real applySyslogConfig and count the #15078 WARN records. Pre-fix
 // the fingerprints alone emitted it (rsi= and gsrc= terms); post-fix 0.
 func TestApplySyslogConfigDefaultShapeNoUnboundWarn16772(t *testing.T) {
-	msgs := captureDaemonSyslogWarns16772(t)
+	rec := testlog.Capture(t, slog.LevelWarn)
 	er := logging.NewEventReader(nil, nil)
 	cfg := syslogFamilyCfg15078("2001:db8:9::1", "", "", "tcp")
 	d := &Daemon{}
@@ -72,17 +51,17 @@ func TestApplySyslogConfigDefaultShapeNoUnboundWarn16772(t *testing.T) {
 	if got := clients[0].SourceAddr(); got != "" {
 		t.Errorf("default-shape stream bound source %q, want \"\" (unbound, kernel-chosen)", got)
 	}
-	if n := countDaemonUnboundWarns16772(*msgs); n != 0 {
-		t.Errorf("captured %d #15078 unbound WARN(s) for a default-shaped stream, want 0 (#16772): %v", n, *msgs)
+	if msgs := rec.Messages(); countDaemonUnboundWarns16772(msgs) != 0 {
+		t.Errorf("captured %d #15078 unbound WARN(s) for a default-shaped stream, want 0 (#16772): %v", countDaemonUnboundWarns16772(msgs), msgs)
 	}
 	// Direct fingerprint probe: both hash helpers resolve unconditionally.
-	msgs2 := captureDaemonSyslogWarns16772(t)
+	rec2 := testlog.Capture(t, slog.LevelWarn)
 	if _, ok := syslogClientFingerprint(cfg); !ok {
 		t.Fatalf("syslogClientFingerprint returned ok=false for a valid config")
 	}
 	_ = syslogStreamFingerprint15231(cfg, "audit", cfg.Security.Log.Streams["audit"], "", "tcp", "")
-	if n := countDaemonUnboundWarns16772(*msgs2); n != 0 {
-		t.Errorf("fingerprints captured %d #15078 unbound WARN(s), want 0 (#16772): %v", n, *msgs2)
+	if msgs2 := rec2.Messages(); countDaemonUnboundWarns16772(msgs2) != 0 {
+		t.Errorf("fingerprints captured %d #15078 unbound WARN(s), want 0 (#16772): %v", countDaemonUnboundWarns16772(msgs2), msgs2)
 	}
 }
 
@@ -101,7 +80,7 @@ func TestApplySyslogConfigConfiguredWrongFamilyStillWarns16772(t *testing.T) {
 	cfg.Interfaces.Interfaces["reth1"].Units[100].PrimaryAddressV6 = ""
 	cfg.Interfaces.Interfaces["reth1"].Units[100].PreferredAddressV6 = ""
 
-	msgs := captureDaemonSyslogWarns16772(t)
+	rec := testlog.Capture(t, slog.LevelWarn)
 	er := logging.NewEventReader(nil, nil)
 	d := &Daemon{}
 	d.applySyslogConfig(er, cfg)
@@ -110,8 +89,8 @@ func TestApplySyslogConfigConfiguredWrongFamilyStillWarns16772(t *testing.T) {
 		t.Fatalf("expected 1 syslog client after apply, got %d", len(clients))
 	}
 	defer clients[0].Close()
-	if n := countDaemonUnboundWarns16772(*msgs); n == 0 {
-		t.Errorf("captured 0 #15078 unbound WARNs for a configured v4-only source-interface with an IPv6 collector, want >= 1 (positive control must stay loud): %v", *msgs)
+	if msgs := rec.Messages(); countDaemonUnboundWarns16772(msgs) == 0 {
+		t.Errorf("captured 0 #15078 unbound WARNs for a configured v4-only source-interface with an IPv6 collector, want >= 1 (positive control must stay loud): %v", msgs)
 	}
 	_ = config.SyslogStream{}
 }

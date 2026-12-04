@@ -16,9 +16,8 @@ import (
 // wrong FPC naming with no diagnostic. RED-on-revert: without the lenient
 // warn, no "node identity mismatch" line is logged.
 func TestLenientNodeIDMismatchWarnsNotRejects(t *testing.T) {
-	// captureWarnLogs installs a mutex-guarded slog sink (syncBuffer): a
-	// persistRetryLoop goroutine leaked from an earlier test races the read
-	// of a raw buffer otherwise (#6446).
+	// captureWarnLogs installs a mutex-guarded slog sink (testlog.SyncBuffer):
+	// slog.SetDefault is process-global (#6446, #17335).
 	buf := captureWarnLogs(t)
 
 	s, err := New(filepath.Join(t.TempDir(), "config.db"))

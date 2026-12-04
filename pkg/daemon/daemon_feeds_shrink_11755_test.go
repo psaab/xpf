@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"crypto/x509"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 )
 
@@ -78,10 +78,7 @@ func TestFeedShrinkHighWaterSurvivesColdDaemonRestart11755(t *testing.T) {
 	body = feedShrinkBody11755(500)
 	bodyMu.Unlock()
 
-	logs := &synchronizedLogBuffer11755{}
-	previousLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+	logs := testlog.CaptureText(t, slog.LevelDebug)
 	// Superseded by #14994 (D39-01): the cold-boot 50000→500 candidate now
 	// trips the restored shrink guard and is refused (0 prefixes, refusal
 	// audit) instead of installing 500 with only a bootstrap audit warning.
@@ -126,23 +123,6 @@ func TestFeedShrinkHighWaterSurvivesColdDaemonRestart11755(t *testing.T) {
 	if !strings.Contains(waitForAuditWarning(), "drastic shrink REFUSED") {
 		t.Fatalf("cold-boot shrink comparison emitted no refusal audit:\n%s", logs.String())
 	}
-}
-
-type synchronizedLogBuffer11755 struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (b *synchronizedLogBuffer11755) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.b.Write(p)
-}
-
-func (b *synchronizedLogBuffer11755) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.b.String()
 }
 
 func feedShrinkBody11755(count int) string {

@@ -1,11 +1,12 @@
 package vrrp
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testlog"
 )
 
 // subjectOnlyHandler passes through only records whose message contains
@@ -45,14 +46,14 @@ func (h subjectOnlyHandler) Handle(ctx context.Context, r slog.Record) error {
 	return h.Handler.Handle(ctx, r)
 }
 
-func captureSlogMatching(t *testing.T, want string) *bytes.Buffer {
+func captureSlogMatching(t *testing.T, want string) *testlog.SyncBuffer {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &testlog.SyncBuffer{}
 	prev := slog.Default()
-	inner := slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+	inner := slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})
 	slog.SetDefault(slog.New(subjectOnlyHandler{Handler: inner, want: want}))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
+	return buf
 }
 
 // TestArrivalIfindexDetector binds the VRRP fail-open warning (#7171).

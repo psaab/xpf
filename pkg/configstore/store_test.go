@@ -18,6 +18,7 @@ func newTestStoreAt(t *testing.T, path string) *Store {
 	if err != nil {
 		t.Fatalf("New(%s): %v", path, err)
 	}
+	t.Cleanup(s.Close)
 	return s
 }
 

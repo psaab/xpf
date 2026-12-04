@@ -16,7 +16,6 @@ package userspace
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +25,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/psaab/xpf/internal/testlog"
 )
 
 type windowHelper18752 struct {
@@ -310,25 +311,10 @@ func TestEachExportNamesItsWindow18752(t *testing.T) {
 	}
 }
 
-// syncBuf18752 is a goroutine-safe log sink: the fake helper and the pager log
-// from different goroutines.
-type syncBuf18752 struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuf18752) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-// lines returns the captured records at level that contain substr.
-func (b *syncBuf18752) lines(level, substr string) []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+// logLines18752 returns the captured text lines at level that contain substr.
+func logLines18752(b *testlog.SyncBuffer, level, substr string) []string {
 	var out []string
-	for _, l := range strings.Split(b.buf.String(), "\n") {
+	for _, l := range strings.Split(b.String(), "\n") {
 		if strings.Contains(l, "level="+level) && strings.Contains(l, substr) {
 			out = append(out, l)
 		}
@@ -336,13 +322,9 @@ func (b *syncBuf18752) lines(level, substr string) []string {
 	return out
 }
 
-func captureLogs18752(t *testing.T) *syncBuf18752 {
+func captureLogs18752(t *testing.T) *testlog.SyncBuffer {
 	t.Helper()
-	b := &syncBuf18752{}
-	prev := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(prev) })
-	slog.SetDefault(slog.New(slog.NewTextHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	return b
+	return testlog.CaptureText(t, slog.LevelDebug)
 }
 
 // bumpGenerationOnEveryPageOne18752 makes every export abort between pages,
@@ -379,10 +361,10 @@ func TestAbandonLogsInfoOnlyWhenItClosedAWindow18752(t *testing.T) {
 	if _, _, err := m.ExportOwnerRGSessionsPaged([]int{1}); !errors.Is(err, ErrOwnerRGExportIncomplete) {
 		t.Fatalf("export 1 err = %v, want the generation-change abort", err)
 	}
-	if got := logs.lines("INFO", abandonClosedMsg18752); len(got) != 1 {
+	if got := logLines18752(logs, "INFO", abandonClosedMsg18752); len(got) != 1 {
 		t.Fatalf("matched abandon logged %d Info %q line(s), want 1: %q", len(got), abandonClosedMsg18752, got)
 	}
-	if got := logs.lines("DEBUG", abandonNoMatchMsg18752); len(got) != 0 {
+	if got := logLines18752(logs, "DEBUG", abandonNoMatchMsg18752); len(got) != 0 {
 		t.Fatalf("matched abandon logged the no-match Debug line: %q", got)
 	}
 
@@ -404,11 +386,11 @@ func TestAbandonLogsInfoOnlyWhenItClosedAWindow18752(t *testing.T) {
 	if open != foreign {
 		t.Fatalf("helper window = %d after the unmatched abandon, want the other export's window %d left open", open, foreign)
 	}
-	if got := logs.lines("INFO", abandonClosedMsg18752); len(got) != 1 {
+	if got := logLines18752(logs, "INFO", abandonClosedMsg18752); len(got) != 1 {
 		t.Fatalf("after the unmatched abandon there are %d Info %q lines, want still 1 — it closed nothing: %q",
 			len(got), abandonClosedMsg18752, got)
 	}
-	if got := logs.lines("DEBUG", abandonNoMatchMsg18752); len(got) != 1 {
+	if got := logLines18752(logs, "DEBUG", abandonNoMatchMsg18752); len(got) != 1 {
 		t.Fatalf("unmatched abandon logged %d Debug %q line(s), want 1", len(got), abandonNoMatchMsg18752)
 	}
 }
@@ -440,13 +422,13 @@ func TestAbandonUnsupportedVerbWarnsOncePerHelperGeneration18752(t *testing.T) {
 	if _, _, abandons := h.snapshot(); len(abandons) != 2 {
 		t.Fatalf("abandons sent = %d, want 2 (the Go side cannot know the helper lacks the verb until it asks)", len(abandons))
 	}
-	if got := logs.lines("WARN", abandonNoVerbMsg18752); len(got) != 1 {
+	if got := logLines18752(logs, "WARN", abandonNoVerbMsg18752); len(got) != 1 {
 		t.Fatalf("two aborts on one helper generation logged %d unsupported-verb Warn(s), want 1: %q", len(got), got)
 	}
-	if got := logs.lines("DEBUG", abandonNoVerbMsg18752); len(got) != 1 {
+	if got := logLines18752(logs, "DEBUG", abandonNoVerbMsg18752); len(got) != 1 {
 		t.Fatalf("the repeat logged %d unsupported-verb Debug line(s), want 1", len(got))
 	}
-	if got := logs.lines("WARN", abandonFailedMsg18752); len(got) != 0 {
+	if got := logLines18752(logs, "WARN", abandonFailedMsg18752); len(got) != 0 {
 		t.Fatalf("an unknown-verb refusal was logged as a failed abandon: %q", got)
 	}
 
@@ -455,7 +437,7 @@ func TestAbandonUnsupportedVerbWarnsOncePerHelperGeneration18752(t *testing.T) {
 	m.procGen++
 	m.mu.Unlock()
 	abort(3)
-	if got := logs.lines("WARN", abandonNoVerbMsg18752); len(got) != 2 {
+	if got := logLines18752(logs, "WARN", abandonNoVerbMsg18752); len(got) != 2 {
 		t.Fatalf("after a helper restart there are %d unsupported-verb Warn(s), want 2", len(got))
 	}
 }

@@ -1,17 +1,17 @@
 package cluster
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/psaab/xpf/internal/testlog"
 )
 
 // preAuthTestAddr is a minimal net.Addr with a settable "ip:port" string so a
@@ -412,32 +412,9 @@ func TestResolveConfiguredPeerIPsLiteral14371(t *testing.T) {
 	}
 }
 
-// syncBuffer16748 is a goroutine-safe log sink: handleNewConnection runs
-// on its own goroutine, so the captured buffer needs its own lock.
-type syncBuffer16748 struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer16748) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer16748) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func withCapturedLog16748(t *testing.T, level slog.Level) *syncBuffer16748 {
+func withCapturedLog16748(t *testing.T, level slog.Level) *testlog.SyncBuffer {
 	t.Helper()
-	buf := &syncBuffer16748{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: level})))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	return buf
+	return testlog.CaptureText(t, level)
 }
 
 // driveGarbageHandshake16748 runs one admitted inbound connection whose

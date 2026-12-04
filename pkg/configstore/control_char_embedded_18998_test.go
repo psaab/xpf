@@ -1,13 +1,12 @@
 package configstore
 
 import (
-	"bytes"
 	"log/slog"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 )
 
@@ -64,30 +63,9 @@ var embeddedControlCharSecrets18998 = []string{
 	"STORE-BLOCK-PATH-18998",
 }
 
-type syncLogBuffer18998 struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuffer18998) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuffer18998) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func captureSlog18998(t *testing.T) *syncLogBuffer18998 {
+func captureSlog18998(t *testing.T) *testlog.SyncBuffer {
 	t.Helper()
-	buf := &syncLogBuffer18998{}
-	orig := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	t.Cleanup(func() { slog.SetDefault(orig) })
-	return buf
+	return testlog.CaptureText(t, slog.LevelWarn)
 }
 
 func TestLoadPersistedControlCharEmbeddedRedactsLogs18998(t *testing.T) {

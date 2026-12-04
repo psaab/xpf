@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
@@ -660,10 +661,7 @@ func TestAbandonedWriteLogsItsLateOutcome18715(t *testing.T) {
 	old := helperDownDemotionBound
 	helperDownDemotionBound = 20 * time.Millisecond
 	t.Cleanup(func() { helperDownDemotionBound = old })
-	var buf syncBuffer18715
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	buf := testlog.CaptureText(t, slog.LevelDebug)
 	d, _ := newDemotion18701(t, true, 0)
 	abandon := func(err error) {
 		ha := &countingHA18715{release: make(chan struct{}), err: err}
@@ -697,23 +695,6 @@ func TestAbandonedWriteLogsItsLateOutcome18715(t *testing.T) {
 			t.Fatalf("missing %q in:\n%s", want, out)
 		}
 	}
-}
-
-type syncBuffer18715 struct {
-	mu sync.Mutex
-	b  strings.Builder
-}
-
-func (s *syncBuffer18715) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer18715) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
 }
 
 // TestReconcileLoopPrepRunsWhenControlStillAnswers18715 (review): the reconcile

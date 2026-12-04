@@ -172,6 +172,7 @@ func TestFirstCommitRollbackDegradedRetryKeepsNeverCommitted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(st.Close)
 	st.SetPersistRetryBackoffForTesting(5*time.Millisecond, 10*time.Millisecond)
 
 	var (

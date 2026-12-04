@@ -1678,15 +1678,33 @@ func (s *Store) noteActivePersistFailureLocked(action string, err error) {
 // persist out-of-order state (the commit paths themselves write under
 // s.mu, so lock-held writes are the existing serialization).
 //
-// Shutdown safety: the Store has no close signal, and none is needed.
-// This is a plain goroutine outside any WaitGroup — it sleeps between
-// attempts and holds s.mu only for the duration of one atomic
-// temp-file write, so it cannot block daemon shutdown; process exit
+// Shutdown safety: Close() signals persistRetryStop to wake any sleeping
+// loop immediately and waits on persistRetryDone for the goroutine to exit
+// (#17335), preventing a degraded Store in a test from leaking a retry
+// goroutine that logs into a later test's slog default (#7075). Production
+// callers that do not call Close() keep the prior behavior: the goroutine
+// sits outside any WaitGroup and holds s.mu only for the duration of one
+// atomic temp-file write, so it cannot block daemon shutdown; process exit
 // simply abandons it.
-func (s *Store) persistRetryLoop(backoff, maxBackoff time.Duration) {
+func (s *Store) persistRetryLoop(backoff, maxBackoff time.Duration, stop <-chan struct{}, done chan struct{}) {
+	defer close(done)
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
 	for {
-		time.Sleep(backoff)
+		select {
+		case <-stop:
+			s.mu.Lock()
+			s.persistRetryActive = false
+			s.mu.Unlock()
+			return
+		case <-timer.C:
+		}
 		s.mu.Lock()
+		if s.closed {
+			s.persistRetryActive = false
+			s.mu.Unlock()
+			return
+		}
 		if !s.persistDegraded && !s.confirmRemoveDegraded && !s.confirmArmDegraded {
 			// A successful write on a commit/sync path already persisted the
 			// current active config, no stale confirm.json removal is owed, and
@@ -1818,6 +1836,7 @@ func (s *Store) persistRetryLoop(backoff, maxBackoff time.Duration) {
 		if backoff > maxBackoff {
 			backoff = maxBackoff
 		}
+		timer.Reset(backoff)
 	}
 }
 

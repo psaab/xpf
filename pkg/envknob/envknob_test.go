@@ -1,13 +1,14 @@
 package envknob
 
 import (
-	"bytes"
 	"log/slog"
 	"math"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testlog"
 )
 
 // resetWarningsForTest clears the package-global one-time warning cache.
@@ -24,23 +25,6 @@ func resetWarningsForTest(t *testing.T) {
 			return true
 		})
 	})
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 func TestPositiveIntValidation(t *testing.T) {
@@ -106,10 +90,7 @@ func TestPositiveIntContractPanicsAndUnboundedMax(t *testing.T) {
 
 	t.Run("unbounded max<=0 accepts large int and omits max from warning", func(t *testing.T) {
 		resetWarningsForTest(t)
-		var buf bytes.Buffer
-		orig := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-		t.Cleanup(func() { slog.SetDefault(orig) })
+		buf := testlog.CaptureText(t, slog.LevelInfo)
 
 		t.Setenv(envName, strconv.Itoa(math.MaxInt))
 		if got := PositiveInt(envName, 10, 0); got != math.MaxInt {
@@ -136,10 +117,7 @@ func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
 
 	t.Run("canonical wins over alias", func(t *testing.T) {
 		resetWarningsForTest(t)
-		var buf bytes.Buffer
-		orig := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-		t.Cleanup(func() { slog.SetDefault(orig) })
+		buf := testlog.CaptureText(t, slog.LevelInfo)
 
 		t.Setenv(canonical, "512")
 		t.Setenv(alias, "1024")
@@ -153,10 +131,7 @@ func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
 
 	t.Run("malformed canonical does not fall back to alias and does not warn deprecation", func(t *testing.T) {
 		resetWarningsForTest(t)
-		var buf bytes.Buffer
-		orig := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-		t.Cleanup(func() { slog.SetDefault(orig) })
+		buf := testlog.CaptureText(t, slog.LevelInfo)
 
 		t.Setenv(canonical, "15m")
 		t.Setenv(alias, "1024")
@@ -173,10 +148,7 @@ func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
 
 	t.Run("alias works with one-time deprecation warning", func(t *testing.T) {
 		resetWarningsForTest(t)
-		var buf bytes.Buffer
-		orig := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-		t.Cleanup(func() { slog.SetDefault(orig) })
+		buf := testlog.CaptureText(t, slog.LevelInfo)
 
 		t.Setenv(canonical, "")
 		t.Setenv(alias, "900")
@@ -194,10 +166,7 @@ func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
 
 	t.Run("invalid value warns once", func(t *testing.T) {
 		resetWarningsForTest(t)
-		var buf bytes.Buffer
-		orig := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-		t.Cleanup(func() { slog.SetDefault(orig) })
+		buf := testlog.CaptureText(t, slog.LevelInfo)
 
 		t.Setenv(canonical, "15m")
 		t.Setenv(alias, "")
@@ -216,10 +185,7 @@ func TestPositiveIntWithAliasPrecedenceAndDeprecationWarning(t *testing.T) {
 
 func TestPositiveIntWithAliasConcurrentWarnOnce(t *testing.T) {
 	resetWarningsForTest(t)
-	var buf syncBuffer
-	orig := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-	t.Cleanup(func() { slog.SetDefault(orig) })
+	buf := testlog.CaptureText(t, slog.LevelInfo)
 
 	const (
 		canonical = "XPF_TEST_ENVKNOB_CONCURRENT_CANONICAL"

@@ -1,10 +1,11 @@
 package config
 
 import (
-	"context"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testlog"
 )
 
 // #16772 (R3-A47-03): resolveSyslogSource warned whenever no address of
@@ -21,27 +22,6 @@ import (
 // FAIL-ON-REVERT: remove the empty-srcIface early return in
 // resolveSyslogSource and the empty/whitespace cells below capture the
 // #15078 WARN again.
-
-type syslogWarnCapture16772 struct{ msgs *[]string }
-
-func (h syslogWarnCapture16772) Enabled(context.Context, slog.Level) bool { return true }
-func (h syslogWarnCapture16772) Handle(_ context.Context, r slog.Record) error {
-	if r.Level >= slog.LevelWarn {
-		*h.msgs = append(*h.msgs, r.Message)
-	}
-	return nil
-}
-func (h syslogWarnCapture16772) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h syslogWarnCapture16772) WithGroup(string) slog.Handler      { return h }
-
-func captureSyslogWarns16772(t *testing.T) *[]string {
-	t.Helper()
-	msgs := &[]string{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(syslogWarnCapture16772{msgs: msgs}))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	return msgs
-}
 
 func countUnboundWarns16772(msgs []string) int {
 	n := 0
@@ -68,23 +48,23 @@ func TestResolveSyslogSource_EmptyIfaceNoWarn16772(t *testing.T) {
 		{"empty hostname collector", "", "collector.example.net"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs := captureSyslogWarns16772(t)
+			rec := testlog.Capture(t, slog.LevelWarn)
 			if got := ResolveSyslogSourceAddrForCollector(cfg, tc.srcIface, tc.collector); got != "" {
 				t.Errorf("ResolveSyslogSourceAddrForCollector(%q, %q) = %q, want \"\" (unbound)",
 					tc.srcIface, tc.collector, got)
 			}
-			if n := countUnboundWarns16772(*msgs); n != 0 {
+			if msgs := rec.Messages(); countUnboundWarns16772(msgs) != 0 {
 				t.Errorf("captured %d #15078 unbound WARN(s) for unconfigured source-interface %q, want 0 (#16772): %v",
-					n, tc.srcIface, *msgs)
+					countUnboundWarns16772(msgs), tc.srcIface, msgs)
 			}
 		})
 	}
 	// The family-blind entry point shares the resolver: also silent.
-	msgs := captureSyslogWarns16772(t)
+	rec := testlog.Capture(t, slog.LevelWarn)
 	if got := ResolveSyslogSourceAddr(cfg, ""); got != "" {
 		t.Errorf("ResolveSyslogSourceAddr(\"\") = %q, want \"\"", got)
 	}
-	if n := countUnboundWarns16772(*msgs); n != 0 {
+	if n := countUnboundWarns16772(rec.Messages()); n != 0 {
 		t.Errorf("family-blind empty resolve captured %d WARN(s), want 0 (#16772)", n)
 	}
 }
@@ -117,14 +97,14 @@ func TestResolveSyslogSource_ConfiguredWrongFamilyStillWarns16772(t *testing.T) 
 		{"ipv6 collector nonexistent iface", "reth9.0", "2001:db8:9::1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs := captureSyslogWarns16772(t)
+			rec := testlog.Capture(t, slog.LevelWarn)
 			if got := ResolveSyslogSourceAddrForCollector(cfg, tc.srcIface, tc.collector); got != "" {
 				t.Errorf("ResolveSyslogSourceAddrForCollector(%q, %q) = %q, want \"\" (unbound)",
 					tc.srcIface, tc.collector, got)
 			}
-			if n := countUnboundWarns16772(*msgs); n != 1 {
+			if msgs := rec.Messages(); countUnboundWarns16772(msgs) != 1 {
 				t.Errorf("captured %d #15078 unbound WARN(s) for configured %q, want exactly 1 (positive control must stay loud): %v",
-					n, tc.srcIface, *msgs)
+					countUnboundWarns16772(msgs), tc.srcIface, msgs)
 			}
 		})
 	}

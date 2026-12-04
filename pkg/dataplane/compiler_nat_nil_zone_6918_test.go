@@ -1,38 +1,23 @@
 package dataplane
 
 import (
-	"context"
 	"log/slog"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// capturingHandler records the message of every slog record emitted during a
-// compile, so a test can assert HOW FAR execution got rather than only that it
-// survived.
-type capturingHandler6918 struct{ msgs *[]string }
-
-func (h capturingHandler6918) Enabled(context.Context, slog.Level) bool { return true }
-func (h capturingHandler6918) Handle(_ context.Context, r slog.Record) error {
-	*h.msgs = append(*h.msgs, r.Message)
-	return nil
-}
-func (h capturingHandler6918) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h capturingHandler6918) WithGroup(string) slog.Handler      { return h }
-
 func captureCompileNAT6918(t *testing.T, cfg *config.Config) ([]string, error) {
 	t.Helper()
-	var msgs []string
-	prev := slog.Default()
-	slog.SetDefault(slog.New(capturingHandler6918{msgs: &msgs}))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	rec := testlog.Capture(t, slog.LevelDebug)
 	// assignZoneIDs is production's prelude to compileNAT (compiler.go runs it
 	// before the NAT phase); without it the from-zone lookup fails first and the
 	// to-zone path under test is never reached.
 	result := newValidationResult()
 	assignZoneIDs(result, cfg)
-	return msgs, compileNAT(idProbeDP{}, cfg, result)
+	err := compileNAT(idProbeDP{}, cfg, result)
+	return rec.Messages(), err
 }
 
 // snatInterfaceModeCfg6918 builds the smallest config that reaches the

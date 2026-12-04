@@ -1,12 +1,12 @@
 package dataplane
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 	"net"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/vishvananda/netlink"
 )
@@ -265,27 +265,6 @@ func TestMapZoneInterfaceDottedDisable9821(t *testing.T) {
 	}
 }
 
-// capturingHandler9821 records slog messages so a test asserts which
-// compileInfo/compileWarn records fired (the 6918 idiom).
-type capturingHandler9821 struct{ msgs *[]string }
-
-func (h capturingHandler9821) Enabled(context.Context, slog.Level) bool { return true }
-func (h capturingHandler9821) Handle(_ context.Context, r slog.Record) error {
-	*h.msgs = append(*h.msgs, r.Message)
-	return nil
-}
-func (h capturingHandler9821) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h capturingHandler9821) WithGroup(string) slog.Handler      { return h }
-
-func captureSlog9821(t *testing.T) *[]string {
-	t.Helper()
-	var msgs []string
-	prev := slog.Default()
-	slog.SetDefault(slog.New(capturingHandler9821{msgs: &msgs}))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &msgs
-}
-
 // TestSNATEgressIPDeclaredDotted9821 (R6-5) pins SNAT egress-IP selection on
 // the D13-fixed derivation: the live query names the declared parent's vlan
 // child (not a first-cut truncation), the info record fires, and the rule
@@ -333,7 +312,7 @@ func TestSNATEgressIPDeclaredDotted9821(t *testing.T) {
 	getInterfaceIPv6Fn = func(_ string, _ *CompileResult) (net.IP, error) {
 		return nil, errTestNoAddr9821
 	}
-	msgs := captureSlog9821(t)
+	rec := testlog.Capture(t, slog.LevelDebug)
 
 	cfg := mkcfg([]string{"ge-0/0/5.0.10"})
 	result := newValidationResult()
@@ -345,21 +324,22 @@ func TestSNATEgressIPDeclaredDotted9821(t *testing.T) {
 	if seen["ge-0-0-5"] {
 		t.Errorf("live query inputs = %v — first-cut truncation ge-0-0-5 must never be queried", seen)
 	}
+	msgs := rec.Messages()
 	found := false
-	for _, m := range *msgs {
+	for _, m := range msgs {
 		if m == "SNAT egress IP resolved" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("no 'SNAT egress IP resolved' record (records: %v)", *msgs)
+		t.Errorf("no 'SNAT egress IP resolved' record (records: %v)", msgs)
 	}
 	if result.PoolIDs["p1"] != 1 {
 		t.Errorf("following pool p1 id = %d, want 1 (interface rule consumed 0)", result.PoolIDs["p1"])
 	}
 
 	// Empty variant: nothing resolves → warn + no consumption.
-	*msgs = nil
+	rec.Reset()
 	for k := range seen {
 		delete(seen, k)
 	}
@@ -373,14 +353,15 @@ func TestSNATEgressIPDeclaredDotted9821(t *testing.T) {
 	if err := compileNAT(&shimFakeDP9821{}, cfg2, result2); err != nil {
 		t.Fatalf("compileNAT(empty): %v", err)
 	}
+	msgs2 := rec.Messages()
 	found = false
-	for _, m := range *msgs {
+	for _, m := range msgs2 {
 		if m == "no IP addresses for interface SNAT" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("no 'no IP addresses for interface SNAT' record (records: %v)", *msgs)
+		t.Errorf("no 'no IP addresses for interface SNAT' record (records: %v)", msgs2)
 	}
 	if result2.PoolIDs["p1"] != 0 {
 		t.Errorf("following pool p1 id = %d, want 0 (empty rule consumes nothing)", result2.PoolIDs["p1"])

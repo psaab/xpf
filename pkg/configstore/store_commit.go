@@ -1145,10 +1145,15 @@ func (s *Store) noteConfirmRemoveFailureLocked(action string, err error) {
 // both a degraded active-config write AND a degraded confirm.json removal until
 // both are durable. Caller holds s.mu (write lock).
 func (s *Store) ensurePersistRetryLoopLocked() {
-	if s.persistRetryActive {
+	if s.closed || s.persistRetryActive {
 		return
 	}
+	if s.persistRetryStop == nil {
+		s.persistRetryStop = make(chan struct{})
+	}
+	done := make(chan struct{})
 	s.persistRetryActive = true
+	s.persistRetryDone = done
 	initial := s.persistRetryInitialBackoff
 	if initial <= 0 {
 		initial = time.Second
@@ -1157,7 +1162,8 @@ func (s *Store) ensurePersistRetryLoopLocked() {
 	if maxBackoff <= 0 {
 		maxBackoff = 60 * time.Second
 	}
-	go s.persistRetryLoop(initial, maxBackoff)
+	stop := s.persistRetryStop
+	go s.persistRetryLoop(initial, maxBackoff, stop, done)
 }
 
 // clearConfirmResolutionPendingLocked finalizes a #5473 DEFERRED confirm.json

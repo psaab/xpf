@@ -1,11 +1,11 @@
 package eventengine
 
 import (
-	"context"
 	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 )
 
@@ -13,26 +13,15 @@ import (
 // xpfd journal (`show log` serves it at PermView). Every warning that carries
 // a command must carry RedactEmbeddedChangeConfigCommand's output instead.
 
-type cmdCapturingHandler16726 struct {
-	cmds []string
-}
-
-func (h *cmdCapturingHandler16726) Enabled(_ context.Context, lvl slog.Level) bool {
-	return lvl >= slog.LevelWarn
-}
-
-func (h *cmdCapturingHandler16726) Handle(_ context.Context, r slog.Record) error {
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == "cmd" {
-			h.cmds = append(h.cmds, a.Value.String())
+func capturedCmds16726(rec *testlog.Recorder) []string {
+	var cmds []string
+	for _, r := range rec.Records() {
+		if cmd, ok := r.Attrs["cmd"]; ok {
+			cmds = append(cmds, cmd)
 		}
-		return true
-	})
-	return nil
+	}
+	return cmds
 }
-
-func (h *cmdCapturingHandler16726) WithAttrs(_ []slog.Attr) slog.Handler { return h }
-func (h *cmdCapturingHandler16726) WithGroup(_ string) slog.Handler      { return h }
 
 func TestClassifyPlanLogsRedactedCmd16726(t *testing.T) {
 	const secret = "LOGSECRET-16726"
@@ -52,24 +41,22 @@ func TestClassifyPlanLogsRedactedCmd16726(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &cmdCapturingHandler16726{}
-			prev := slog.Default()
-			slog.SetDefault(slog.New(h))
-			defer slog.SetDefault(prev)
+			rec := testlog.Capture(t, slog.LevelWarn)
 
 			e := &Engine{}
 			ops, ok := e.classifyPlan(&config.EventPolicy{Name: "p1", ThenCommands: []string{tc.cmd}})
 			if ok || len(ops) != 0 {
 				t.Fatalf("classifyPlan(%q) = (%d ops, ok=%v), want batch rejected", tc.cmd, len(ops), ok)
 			}
-			if len(h.cmds) != 1 {
-				t.Fatalf("captured %d cmd log fields, want 1: %v", len(h.cmds), h.cmds)
+			cmds := capturedCmds16726(rec)
+			if len(cmds) != 1 {
+				t.Fatalf("captured %d cmd log fields, want 1: %v", len(cmds), cmds)
 			}
-			if strings.Contains(h.cmds[0], secret) {
-				t.Errorf("classifyPlan logged raw secret: cmd=%q", h.cmds[0])
+			if strings.Contains(cmds[0], secret) {
+				t.Errorf("classifyPlan logged raw secret: cmd=%q", cmds[0])
 			}
-			if !strings.Contains(h.cmds[0], config.SecretDataPlaceholder) {
-				t.Errorf("classifyPlan logged cmd=%q, want redacted placeholder", h.cmds[0])
+			if !strings.Contains(cmds[0], config.SecretDataPlaceholder) {
+				t.Errorf("classifyPlan logged cmd=%q, want redacted placeholder", cmds[0])
 			}
 		})
 	}

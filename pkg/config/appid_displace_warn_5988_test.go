@@ -1,9 +1,11 @@
 package config
 
 import (
-	"context"
 	"log/slog"
+	"strconv"
 	"testing"
+
+	"github.com/psaab/xpf/internal/testlog"
 )
 
 // #5988: a user application whose stable name-derived NaturalAppIDCandidate hash-collides
@@ -14,41 +16,6 @@ import (
 // attention. Before #5988 the displacement was SILENT; AssignStableAppIDs now
 // emits a slog.Warn naming the app, the natural slot it wanted, and the id it
 // was displaced to. This test locks that observability signal.
-
-// displaceCaptureRecord is one slog record captured by displaceCaptureHandler.
-type displaceCaptureRecord struct {
-	level slog.Level
-	msg   string
-	attrs map[string]slog.Value
-}
-
-// displaceCaptureHandler records every slog record so the test can assert the
-// displacement warning fired with the expected attributes.
-type displaceCaptureHandler struct{ recs *[]displaceCaptureRecord }
-
-func (h displaceCaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
-func (h displaceCaptureHandler) Handle(_ context.Context, r slog.Record) error {
-	attrs := map[string]slog.Value{}
-	r.Attrs(func(a slog.Attr) bool {
-		attrs[a.Key] = a.Value
-		return true
-	})
-	*h.recs = append(*h.recs, displaceCaptureRecord{level: r.Level, msg: r.Message, attrs: attrs})
-	return nil
-}
-func (h displaceCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h displaceCaptureHandler) WithGroup(string) slog.Handler      { return h }
-
-// captureDisplaceWarns installs a capturing slog handler as the default logger
-// for the test's lifetime and returns the slice records land in.
-func captureDisplaceWarns(t *testing.T) *[]displaceCaptureRecord {
-	t.Helper()
-	recs := &[]displaceCaptureRecord{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(displaceCaptureHandler{recs: recs}))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	return recs
-}
 
 // TestAssignStableAppIDsDisplacementWarns_5988 constructs a real user-app vs
 // user-app fold collision (svc-217 and svc-396 both fold to the same
@@ -78,7 +45,7 @@ func TestAssignStableAppIDsDisplacementWarns_5988(t *testing.T) {
 	}
 	natural := NaturalAppIDCandidate(a) // == NaturalAppIDCandidate(b)
 
-	recs := captureDisplaceWarns(t)
+	rec := testlog.Capture(t, slog.LevelDebug)
 
 	out, err := AssignStableAppIDs([]string{a, b})
 	if err != nil {
@@ -101,35 +68,35 @@ func TestAssignStableAppIDsDisplacementWarns_5988(t *testing.T) {
 
 	// The observability contract: a Warn must name the displaced app, the
 	// natural slot it wanted, and the id it was displaced to.
+	recs := rec.Records()
 	var found bool
-	for _, r := range *recs {
-		if r.level != slog.LevelWarn {
+	for _, r := range recs {
+		if r.Level != slog.LevelWarn {
 			continue
 		}
-		app, ok := r.attrs["application"]
-		if !ok || app.String() != b {
+		if r.Attrs["application"] != b {
 			continue
 		}
 		found = true
 
-		nat, ok := r.attrs["natural_app_id"]
+		nat, ok := r.Attrs["natural_app_id"]
 		if !ok {
 			t.Errorf("displacement Warn for %q missing natural_app_id attribute", b)
-		} else if got := AssignedAppID(uint16(nat.Uint64())); got != natural {
-			t.Errorf("displacement Warn natural_app_id = %d, want the wanted slot %d", got, natural)
+		} else if nat != strconv.FormatUint(uint64(natural), 10) {
+			t.Errorf("displacement Warn natural_app_id = %s, want the wanted slot %d", nat, natural)
 		}
 
-		asn, ok := r.attrs["assigned_app_id"]
+		asn, ok := r.Attrs["assigned_app_id"]
 		if !ok {
 			t.Errorf("displacement Warn for %q missing assigned_app_id attribute", b)
-		} else if got := AssignedAppID(uint16(asn.Uint64())); got != displacedID {
-			t.Errorf("displacement Warn assigned_app_id = %d, want the displaced id %d", got, displacedID)
+		} else if asn != strconv.FormatUint(uint64(displacedID), 10) {
+			t.Errorf("displacement Warn assigned_app_id = %s, want the displaced id %d", asn, displacedID)
 		}
 		break
 	}
 	if !found {
 		t.Fatalf("expected a displacement Warn naming the displaced app %q; captured %d records: %+v",
-			b, len(*recs), *recs)
+			b, len(recs), recs)
 	}
 }
 
@@ -144,14 +111,14 @@ func TestAssignStableAppIDsNoDisplacementNoWarn_5988(t *testing.T) {
 		t.Skipf("test fixture stale: %q and %q now collide under the fold", a, c)
 	}
 
-	recs := captureDisplaceWarns(t)
+	rec := testlog.Capture(t, slog.LevelDebug)
 
 	if _, err := AssignStableAppIDs([]string{a, c}); err != nil {
 		t.Fatalf("AssignStableAppIDs(%v) error = %v", []string{a, c}, err)
 	}
-	for _, r := range *recs {
-		if r.level == slog.LevelWarn {
-			if _, ok := r.attrs["application"]; ok {
+	for _, r := range rec.Records() {
+		if r.Level == slog.LevelWarn {
+			if _, ok := r.Attrs["application"]; ok {
 				t.Errorf("no-collision catalog emitted a displacement Warn: %+v", r)
 			}
 		}

@@ -238,6 +238,17 @@ type Store struct {
 	rollbackPersistDelayed     bool
 	persistRetryActive         bool
 	persistRetryInitialBackoff time.Duration
+	// closed records that Close() has been called on this Store (#17335).
+	// Once true, ensurePersistRetryLoopLocked will not spawn a new
+	// persistRetryLoop goroutine. Guarded by mu.
+	closed bool
+	// persistRetryStop is closed by Close() to wake a sleeping
+	// persistRetryLoop immediately instead of waiting out its backoff.
+	// Lazily allocated so zero-value Stores remain safe to Close(). Guarded by mu.
+	persistRetryStop chan struct{}
+	// persistRetryDone is closed by persistRetryLoop on return (via defer) so
+	// Close() can wait for the goroutine to exit completely. Guarded by mu.
+	persistRetryDone chan struct{}
 	// persistRefusedTree is the active tree the persist retry loop last saw
 	// refused by the read ceiling (#9617). The loop does not re-attempt that
 	// tree; any promotion installs a new tree object and resumes retries.
@@ -694,6 +705,31 @@ func New(filePath string) (*Store, error) {
 		persistMarkerCommitted: true,
 		commitCheckSem:         make(chan struct{}, 1),
 	}, nil
+}
+
+// Close stops any running background persist-retry goroutine and cancels any
+// pending commit-confirmed timer (#17335). Close is idempotent, safe even if
+// persistRetryLoop was never started (including on a zero-value Store), and
+// waits for any active persistRetryLoop goroutine to exit before returning.
+// Subsequent degraded persist attempts on a closed Store record degraded state
+// in memory without spawning a new retry goroutine.
+func (s *Store) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		if s.persistRetryStop != nil {
+			close(s.persistRetryStop)
+		}
+	}
+	s.cancelPendingConfirmTimerLocked()
+	done := s.persistRetryDone
+	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // ConfigPath returns the absolute path of the primary config file this Store

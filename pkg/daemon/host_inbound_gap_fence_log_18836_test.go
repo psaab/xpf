@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	xnft "github.com/psaab/xpf/pkg/nftables"
 )
 
@@ -22,13 +23,10 @@ import (
 func TestHostInboundGapFenceLog18836(t *testing.T) {
 	injected := errors.New("nftables: gap fence install failed")
 
-	run := func(t *testing.T, spec xnft.GapFenceSpec, installErr error) (*Daemon, []captureRecord, error) {
+	run := func(t *testing.T, spec xnft.GapFenceSpec, installErr error) (*Daemon, []testlog.Record, error) {
 		t.Helper()
 
-		sink := newCaptureSink()
-		prevLog := slog.Default()
-		slog.SetDefault(slog.New(capturingHandler{sink: sink}))
-		t.Cleanup(func() { slog.SetDefault(prevLog) })
+		rec := testlog.Capture(t, slog.LevelDebug)
 
 		origInstaller := nftInstaller
 		origProbe := nftProbeAvailable
@@ -55,20 +53,20 @@ func TestHostInboundGapFenceLog18836(t *testing.T) {
 		if gotSpec.PreActivation != spec.PreActivation {
 			t.Fatalf("installer saw PreActivation=%v, want %v", gotSpec.PreActivation, spec.PreActivation)
 		}
-		return d, sink.records(), err
+		return d, rec.Records(), err
 	}
 
-	has := func(recs []captureRecord, level slog.Level, substr string) bool {
+	has := func(recs []testlog.Record, level slog.Level, substr string) bool {
 		for _, r := range recs {
-			if r.level == level && strings.Contains(r.msg, substr) {
+			if r.Level == level && strings.Contains(r.Message, substr) {
 				return true
 			}
 		}
 		return false
 	}
-	anyHas := func(recs []captureRecord, substr string) bool {
+	anyHas := func(recs []testlog.Record, substr string) bool {
 		for _, r := range recs {
-			if strings.Contains(r.msg, substr) {
+			if strings.Contains(r.Message, substr) {
 				return true
 			}
 		}

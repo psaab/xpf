@@ -6,10 +6,10 @@ import (
 	"go/token"
 	"io"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/cliterm"
 )
 
@@ -45,24 +45,6 @@ func (b *blockingReader) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 
-// syncBuf is written by the filter goroutine and read by the test goroutine.
-type syncBuf struct {
-	mu sync.Mutex
-	b  strings.Builder
-}
-
-func (s *syncBuf) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuf) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
-
 func TestRemotePipeFilterStreamsBeforeEOF7210(t *testing.T) {
 	// Several matching lines up front, then the stream stalls. A buffering
 	// implementation cannot emit any of them until EOF.
@@ -71,7 +53,7 @@ func TestRemotePipeFilterStreamsBeforeEOF7210(t *testing.T) {
 		head.WriteString("hit line\n")
 	}
 	r := &blockingReader{payload: []byte(head.String()), release: make(chan struct{})}
-	out := &syncBuf{}
+	out := &testlog.SyncBuffer{}
 
 	filterDone := make(chan struct{})
 	go func() {
@@ -117,7 +99,7 @@ func TestRemotePipeFilterStreamsBeforeEOF7210(t *testing.T) {
 // streaming cell would pass for a reason unrelated to streaming.
 func TestRemotePipeFilterProducesNothingWithoutInput7210(t *testing.T) {
 	r := &blockingReader{payload: nil, release: make(chan struct{})}
-	out := &syncBuf{}
+	out := &testlog.SyncBuffer{}
 	filterDone := make(chan struct{})
 	go func() {
 		cliterm.FilterStream(r, out, "match", "hit")

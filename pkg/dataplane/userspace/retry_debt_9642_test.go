@@ -14,7 +14,6 @@ package userspace
 // manager fields a severed write would leave untouched.
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -26,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 )
@@ -1542,10 +1542,7 @@ func TestRetryDebtNeighborProgressesDuringDebt9642(t *testing.T) {
 // repeats are Debug; the tick caller Warns only for non-debt sync failures.
 // Sequential on purpose: it swaps the process-wide slog default.
 func TestRetryDebtLoggingContract9642(t *testing.T) {
-	var buf syncBuffer9642
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	buf := testlog.CaptureText(t, slog.LevelDebug)
 
 	h := newDebtHarness9642(t)
 	defer h.stopLoop(t)
@@ -1563,7 +1560,7 @@ func TestRetryDebtLoggingContract9642(t *testing.T) {
 		h.m.mu.Unlock()
 	}
 	fail()
-	if got := buf.count("retained as retry debt"); got != 1 {
+	if got := strings.Count(buf.String(), "retained as retry debt"); got != 1 {
 		t.Fatalf("debt-record Warn fired %d time(s), want exactly 1", got)
 	}
 	h.m.mu.Lock()
@@ -1573,31 +1570,12 @@ func TestRetryDebtLoggingContract9642(t *testing.T) {
 		t.Fatal("adopt transition did not stamp the debt clock and Warn marker (rate limiter has no baseline)")
 	}
 	fail()
-	if got := buf.count("retained as retry debt"); got != 1 {
+	if got := strings.Count(buf.String(), "retained as retry debt"); got != 1 {
 		t.Fatalf("repeat failure re-Warned the debt record (%d total), want Debug only", got)
 	}
-	if got := buf.count("debt persists"); got != 1 {
+	if got := strings.Count(buf.String(), "debt persists"); got != 1 {
 		t.Fatalf("repeat failure Debug fired %d time(s), want 1", got)
 	}
-}
-
-// syncBuffer9642 is a mutex-guarded slog sink so parallel ticks cannot race
-// the count assertions (the logging cell itself stays sequential).
-type syncBuffer9642 struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (s *syncBuffer9642) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.Write(p)
-}
-
-func (s *syncBuffer9642) count(substr string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return strings.Count(s.buf.String(), substr)
 }
 
 // TestRetryDebtCompileRestartPathKeepsLoop9642 (§9.21): Compile's own restart
@@ -1903,10 +1881,7 @@ func TestRetryDebtWarnRateLimit9642(t *testing.T) {
 // branch's bring-up failure is terminal for the tick — no consumer, no retry
 // — so it Warns every time with the debt state instead of fading to Debug.
 func TestRetryDebtRespawnFailureWarns9642(t *testing.T) {
-	var buf syncBuffer9642
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	buf := testlog.CaptureText(t, slog.LevelDebug)
 
 	h := newDebtHarness9642(t)
 	defer h.stopLoop(t)
@@ -1947,7 +1922,7 @@ func TestRetryDebtRespawnFailureWarns9642(t *testing.T) {
 	if !loopDead {
 		t.Fatal("loop consumer must stay dead when bring-up fails (stale slot wedges every future ensure)")
 	}
-	if got := buf.count("no status-loop consumer until bring-up is retried"); got != 1 {
+	if got := strings.Count(buf.String(), "no status-loop consumer until bring-up is retried"); got != 1 {
 		t.Fatalf("consumer-loss Warn fired %d time(s), want exactly 1 (terminal boundary, always visible)", got)
 	}
 }

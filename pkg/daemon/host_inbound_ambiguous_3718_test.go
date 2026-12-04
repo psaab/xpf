@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
@@ -39,17 +40,14 @@ func ambiguousDaemonCfg(differ bool) *config.Config {
 // on ENTRY (not every apply), and an INFO on RECOVERY once the ambiguity is
 // resolved. An identical-service duplicate must never warn.
 func TestLogHostInboundAmbiguousTransitions(t *testing.T) {
-	sink := newCaptureSink()
-	prev := slog.Default()
-	slog.SetDefault(slog.New(capturingHandler{sink: sink}))
-	defer slog.SetDefault(prev)
+	rec := testlog.Capture(t, slog.LevelDebug)
 
 	d := &Daemon{}
 
 	warnsFor := func(addr string) int {
 		n := 0
-		for _, r := range sink.records() {
-			if r.level == slog.LevelWarn && r.attrs["address"] == addr {
+		for _, r := range rec.Records() {
+			if r.Level == slog.LevelWarn && r.Attrs["address"] == addr {
 				n++
 			}
 		}
@@ -57,8 +55,8 @@ func TestLogHostInboundAmbiguousTransitions(t *testing.T) {
 	}
 	infos := func() int {
 		n := 0
-		for _, r := range sink.records() {
-			if r.level == slog.LevelInfo && r.msg == "host-inbound address ambiguity resolved — the address no longer has an order-dependent host-inbound verdict" {
+		for _, r := range rec.Records() {
+			if r.Level == slog.LevelInfo && r.Message == "host-inbound address ambiguity resolved — the address no longer has an order-dependent host-inbound verdict" {
 				n++
 			}
 		}
@@ -94,10 +92,7 @@ func TestLogHostInboundAmbiguousTransitions(t *testing.T) {
 }
 
 func TestLogHostInboundAmbiguousIngressTransitions11331(t *testing.T) {
-	sink := newCaptureSink()
-	prev := slog.Default()
-	slog.SetDefault(slog.New(capturingHandler{sink: sink}))
-	defer slog.SetDefault(prev)
+	rec := testlog.Capture(t, slog.LevelDebug)
 
 	d := &Daemon{}
 	views := []dpuserspace.ZoneHostInboundView{
@@ -108,12 +103,12 @@ func TestLogHostInboundAmbiguousIngressTransitions11331(t *testing.T) {
 	d.logHostInboundAmbiguousIngressTransitions(views)
 
 	warns := 0
-	for _, r := range sink.records() {
-		if r.level == slog.LevelWarn &&
-			r.msg == "host-inbound effective VRF netdev has ambiguous zone ownership — applying destination-owner service rights before a counted fail-closed drop (#11331)" {
+	for _, r := range rec.Records() {
+		if r.Level == slog.LevelWarn &&
+			r.Message == "host-inbound effective VRF netdev has ambiguous zone ownership — applying destination-owner service rights before a counted fail-closed drop (#11331)" {
 			warns++
-			if r.attrs["netdev"] != "vrf-sfmix" || r.attrs["counter_zone"] != dpuserspace.UnzonedHostInboundZoneLabel {
-				t.Errorf("warning attrs = %v, want netdev and counted sentinel", r.attrs)
+			if r.Attrs["netdev"] != "vrf-sfmix" || r.Attrs["counter_zone"] != dpuserspace.UnzonedHostInboundZoneLabel {
+				t.Errorf("warning attrs = %v, want netdev and counted sentinel", r.Attrs)
 			}
 		}
 	}
@@ -126,10 +121,10 @@ func TestLogHostInboundAmbiguousIngressTransitions11331(t *testing.T) {
 
 	d.logHostInboundAmbiguousIngressTransitions(views[1:])
 	infos := 0
-	for _, r := range sink.records() {
-		if r.level == slog.LevelInfo &&
-			r.msg == "host-inbound ambiguous VRF netdev ownership resolved — zone-scoped ingress rules restored" &&
-			r.attrs["netdev"] == "vrf-sfmix" {
+	for _, r := range rec.Records() {
+		if r.Level == slog.LevelInfo &&
+			r.Message == "host-inbound ambiguous VRF netdev ownership resolved — zone-scoped ingress rules restored" &&
+			r.Attrs["netdev"] == "vrf-sfmix" {
 			infos++
 		}
 	}

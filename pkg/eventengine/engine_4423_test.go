@@ -1,13 +1,12 @@
 package eventengine
 
 import (
-	"context"
 	"log/slog"
 	"regexp"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/rpm"
 )
@@ -133,17 +132,7 @@ func TestFlagAttributesInvalidPerPolicyThrottle(t *testing.T) {
 	now := base
 	e.nowFn = func() time.Time { return now }
 
-	var mu sync.Mutex
-	warnedPolicies := map[string]bool{}
-	prev := slog.Default()
-	slog.SetDefault(slog.New(&capturingHandler{
-		onWarn: func(policy string) {
-			mu.Lock()
-			warnedPolicies[policy] = true
-			mu.Unlock()
-		},
-	}))
-	defer slog.SetDefault(prev)
+	rec := testlog.Capture(t, slog.LevelWarn)
 
 	// Policy A fails at t0 -> warns for A.
 	if e.attributesMatch(polA, rpm.Event{Name: "e"}) {
@@ -156,8 +145,14 @@ func TestFlagAttributesInvalidPerPolicyThrottle(t *testing.T) {
 		t.Fatal("malformed line must fail closed")
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
+	warnedPolicies := map[string]bool{}
+	for _, r := range rec.Records() {
+		if r.Level >= slog.LevelWarn {
+			if p, ok := r.Attrs["policy"]; ok {
+				warnedPolicies[p] = true
+			}
+		}
+	}
 	if !warnedPolicies["A"] {
 		t.Fatal("policy A never warned")
 	}
@@ -275,30 +270,3 @@ func TestBatchContainerMissDeleteIsTolerated(t *testing.T) {
 		t.Fatalf("Rejected=%d; a tolerated container-miss delete must not reject the batch", got)
 	}
 }
-
-// capturingHandler is a minimal slog.Handler that reports the "policy" attribute
-// of WARN records to a callback, for the M11 throttle test.
-type capturingHandler struct {
-	onWarn func(policy string)
-}
-
-func (h *capturingHandler) Enabled(_ context.Context, lvl slog.Level) bool {
-	return lvl >= slog.LevelWarn
-}
-
-func (h *capturingHandler) Handle(_ context.Context, r slog.Record) error {
-	if r.Level < slog.LevelWarn {
-		return nil
-	}
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == "policy" {
-			h.onWarn(a.Value.String())
-			return false
-		}
-		return true
-	})
-	return nil
-}
-
-func (h *capturingHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
-func (h *capturingHandler) WithGroup(_ string) slog.Handler      { return h }

@@ -33,6 +33,7 @@ func TestConfirmRollbackKeepsNeverCommittedAfterItem1bRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(st1.Close)
 	if err := st1.EnterConfigure(); err != nil {
 		t.Fatal(err)
 	}
@@ -55,6 +56,7 @@ func TestConfirmRollbackKeepsNeverCommittedAfterItem1bRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(st2.Close)
 	if err := st2.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -127,6 +129,7 @@ func TestConfirmRollbackDoesNotClearMarkerWhenCommittedButUncompiled(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(st.Close)
 	if err := st.EnterConfigure(); err != nil {
 		t.Fatal(err)
 	}

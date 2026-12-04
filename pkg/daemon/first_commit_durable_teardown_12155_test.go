@@ -37,6 +37,7 @@ func TestExpiredFirstCommitBootTearsDownTakeover12155(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(store.Close)
 	if err := store.EnterConfigure(); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +108,7 @@ func TestExpiredFirstCommitBootTearsDownTakeover12155(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(store.Close)
 	var runtime *firstCommitTeardownRuntime12155
 	d := &Daemon{
 		applySem: semaphore.NewWeighted(1),
@@ -177,6 +179,7 @@ func TestFirstCommitSentinelPermissionFailureBootstraps12167(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(store.Close)
 	if err := store.EnterConfigure(); err != nil {
 		t.Fatal(err)
 	}

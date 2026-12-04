@@ -15,5 +15,6 @@ func newConfigStore(t *testing.T, path string) *configstore.Store {
 	if err != nil {
 		t.Fatalf("configstore.New(%s): %v", path, err)
 	}
+	t.Cleanup(s.Close)
 	return s
 }

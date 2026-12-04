@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/psaab/xpf/internal/testlog"
 	"github.com/psaab/xpf/pkg/api"
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -86,25 +87,22 @@ func TestWebMgmtBindUnresolvableLogsLoudError_5714(t *testing.T) {
 		return nil, fmt.Errorf("no such kernel interface: %s", kernelName)
 	}
 
-	sink := newCaptureSink()
-	prevLog := slog.Default()
-	slog.SetDefault(slog.New(capturingHandler{sink: sink}))
-	defer slog.SetDefault(prevLog)
+	rec := testlog.Capture(t, slog.LevelDebug)
 
 	d := &Daemon{}
 	apiCfg := api.Config{Addr: "127.0.0.1:8080"}
 	d.resolveAPIBinds(&apiCfg, webmgmtIfnameCfg(t, "ge-0/0/9.0"))
 
 	var loud bool
-	for _, r := range sink.records() {
-		if r.level == slog.LevelError && r.attrs["interface"] == "ge-0/0/9.0" {
+	for _, r := range rec.Records() {
+		if r.Level == slog.LevelError && r.Attrs["interface"] == "ge-0/0/9.0" {
 			loud = true
 			break
 		}
 	}
 	if !loud {
 		t.Fatalf("unresolvable web-mgmt interface must log a LOUD ERROR naming the interface, "+
-			"not a silent fallback; got records: %+v", sink.records())
+			"not a silent fallback; got records: %+v", rec.Records())
 	}
 	// Fallback remains on loopback so the authenticated HTTPS API can serve
 	// locally while the configured management interface is unavailable.
