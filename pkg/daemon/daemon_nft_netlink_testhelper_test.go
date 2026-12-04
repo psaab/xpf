@@ -227,9 +227,10 @@ func (f *fakeNftInstaller) InstallLo0(s xnft.Lo0FilterSpec) (int, error) {
 // lowering to zero rules) sets fakeNftInstaller.lo0Rules explicitly rather than
 // relying on this approximation.
 //
-// #18728: each family's implicit final discard adds its drop rule, plus (IPv4
-// only) the VRF-local accept ahead of it when the spec names VRF masters, so
-// a filter with no terms but no catch-all renders one or two rules, not zero.
+// #18728/#18786: each family's implicit final discard adds its drop rule, plus
+// the VRF-local exemption ahead of it when the spec names VRF masters (IPv4:
+// one input accept; IPv6: one input mark-match accept + one output mark rule),
+// so a filter with no terms and no catch-all never renders zero rules.
 func fakeLo0Rules(s xnft.Lo0FilterSpec) int {
 	n := len(s.V4Terms) + len(s.V6Terms)
 	if s.ImplicitDiscardV4 {
@@ -240,6 +241,9 @@ func fakeLo0Rules(s xnft.Lo0FilterSpec) int {
 	}
 	if s.ImplicitDiscardV6 {
 		n++
+		if len(s.ImplicitDiscardVRFMasters) > 0 {
+			n += 2
+		}
 	}
 	return n
 }

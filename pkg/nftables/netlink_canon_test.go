@@ -38,6 +38,9 @@ func canonRule(p *nlPlan, exprs []expr.Any) string {
 func canonExpr(p *nlPlan, e expr.Any) string {
 	switch x := e.(type) {
 	case *expr.Meta:
+		if x.SourceRegister {
+			return fmt.Sprintf("meta(key=%d,sreg=%d)", x.Key, x.Register)
+		}
 		return fmt.Sprintf("meta(key=%d,reg=%d)", x.Key, x.Register)
 	case *expr.Ct:
 		return fmt.Sprintf("ct(key=%d,reg=%d)", x.Key, x.Register)

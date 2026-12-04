@@ -436,6 +436,27 @@ func runNftNetlinkParityInner(t *testing.T) {
 		parityCheck(t, xnft.Lo0TableName, oracle, func() error { _, err := inst.InstallLo0(spec); return err })
 	})
 
+	// #18786: IPv6 VRF-local self-traffic output-hook mark + input-hook mark
+	// match with MULTIPLE VRF masters (vrf-mgmt + a routing-instance VRF,
+	// exercising anonymous oifname/iifname sets alongside the bitwise OR/AND
+	// mark expressions). Single-master vrf-mgmt is covered by
+	// lo0_implicit_discard_cluster_18728 above.
+	t.Run("lo0_vrf_local_ipv6_mark_18786", func(t *testing.T) {
+		cfg := lo0AllowlistCfg18728()
+		cfg.RoutingInstances = []*config.RoutingInstanceConfig{
+			{Name: "blue", InstanceType: "vrf"},
+		}
+		oracle := buildLo0FilterPayload(cfg, "protect-re", "protect-re6")
+		if !strings.Contains(oracle, `meta nfproto ipv6 oifname { "vrf-blue", "vrf-mgmt" } meta mark set meta mark | 0x80000000`) {
+			t.Fatalf("oracle lacks multi-VRF output mark rule:\n%s", oracle)
+		}
+		if !strings.Contains(oracle, `meta nfproto ipv6 iifname { "vrf-blue", "vrf-mgmt" } meta mark & 0x80000000 == 0x80000000 accept`) {
+			t.Fatalf("oracle lacks multi-VRF input mark-match accept:\n%s", oracle)
+		}
+		spec := toNftLo0Spec(cfg, "protect-re", "protect-re6")
+		parityCheck(t, xnft.Lo0TableName, oracle, func() error { _, err := inst.InstallLo0(spec); return err })
+	})
+
 	// #18747: cross-family nfproto guard parity. Covers bare discard,
 	// protocol+port accept with no L3 address, flex-match, and explicit
 	// ip/ip6 predicates (proving zero duplicate meta nfproto on either side)
@@ -923,6 +944,11 @@ var sdifnameSetRe = regexp.MustCompile(`meta sdifname \{[^{}]*\}`)
 // scope assertion and text diff still catch an admission polarity change.
 var sdifnameNeSetRe = regexp.MustCompile(`meta sdifname != \{[^{}]*\}`)
 
+// oifnameSetRe canonicalizes an `oifname { ... }` set away from the text diff
+// (both sides): same empty-element rendering caveat as iifname/sdifname sets.
+// The actual egress scope is asserted per-rule via iifnameScopeByRule below.
+var oifnameSetRe = regexp.MustCompile(`oifname \{[^{}]*\}`)
+
 // nft's parser retains symbolic source-field names in nested meter expressions,
 // while a direct netlink payload key is dumped as bit length and network-header
 // offset. Canonicalize only the IPv4/IPv6 source-address encodings emitted by
@@ -953,6 +979,7 @@ func normalizeNftDump(s string) string {
 		ln = iifnameSetRe.ReplaceAllString(ln, "iifname { IFSET }")
 		ln = sdifnameNeSetRe.ReplaceAllString(ln, "meta sdifname != { IFSET }")
 		ln = sdifnameSetRe.ReplaceAllString(ln, "meta sdifname { IFSET }")
+		ln = oifnameSetRe.ReplaceAllString(ln, "oifname { IFSET }")
 		ln = screenFloodIPv4SourceLimitRe.ReplaceAllString(ln, "{ ip saddr $1 }")
 		ln = screenFloodIPv6SourceLimitRe.ReplaceAllString(ln, "{ ip6 saddr $1 }")
 		ln = normalizeFibAddrTypeSetDump(ln)
@@ -1046,6 +1073,13 @@ func iifnameScopeByRule(t *testing.T, table string) []string {
 	for _, r := range rules {
 		out = append(out, ruleIifnameScope(r, setNames))
 	}
+	// #18786: also decode any `output` chain rules' oifname scopes byte-for-byte
+	// so multi-master `oifname { ... }` sets are verified identically to iifname.
+	if outRules, err := c.GetRules(tbl, &gnft.Chain{Name: "output", Table: tbl}); err == nil {
+		for _, r := range outRules {
+			out = append(out, "output:"+ruleIifnameScope(r, setNames))
+		}
+	}
 	return out
 }
 
@@ -1054,74 +1088,97 @@ func iifnameScopeByRule(t *testing.T, table string) []string {
 // Negation is part of the scope: `iifname != ...` (CmpOpNeq or Lookup Invert)
 // returns "!"+names so a negation flip between oracle and netlink is a per-rule
 // diff, not a silent match. Slave scope (`meta sdifname`, Opus9 gap
-// exception) is decoded identically and appended as ";sdif:<names>" when
-// present; iif-only rules keep the historical bare format.
+// exception) and output-device scope (`meta oifname`, #18786) are decoded
+// identically and appended as ";sdif:<names>" / ";oif:<names>" when present;
+// iif-only rules keep the historical bare format.
 func ruleIifnameScope(r *gnft.Rule, setNames map[string][]string) string {
-	var names, sdifNames []string
-	negated, sdifNegated := false, false
-	pending, pendingSDIF := false, false
+	var names, sdifNames, oifNames []string
+	negated, sdifNegated, oifNegated := false, false, false
+	kind := 0 // 1=iif, 2=sdif, 3=oif
 	var reg uint32
 	for _, e := range r.Exprs {
 		switch x := e.(type) {
 		case *expr.Meta:
-			if x.Key == expr.MetaKeyIIFNAME {
-				pending, pendingSDIF, reg = true, false, x.Register
-				continue
+			switch x.Key {
+			case expr.MetaKeyIIFNAME:
+				kind, reg = 1, x.Register
+			case testMetaKeySDIFNAME:
+				kind, reg = 2, x.Register
+			case expr.MetaKeyOIFNAME:
+				kind, reg = 3, x.Register
+			default:
+				kind = 0
 			}
-			if x.Key == testMetaKeySDIFNAME {
-				pending, pendingSDIF, reg = true, true, x.Register
-				continue
-			}
-			pending = false
+			continue
 		case *expr.Cmp:
-			if pending && x.Register == reg {
+			if kind != 0 && x.Register == reg {
 				name := string(bytesTrimRightZero(x.Data))
-				if pendingSDIF {
-					sdifNames = append(sdifNames, name)
-					if x.Op == expr.CmpOpNeq {
-						sdifNegated = true
-					}
-				} else {
+				switch kind {
+				case 1:
 					names = append(names, name)
 					if x.Op == expr.CmpOpNeq {
 						negated = true
 					}
-				}
-			}
-			pending = false
-		case *expr.Lookup:
-			if pending && x.SourceRegister == reg {
-				if pendingSDIF {
-					sdifNames = append(sdifNames, setNames[x.SetName]...)
-					if x.Invert {
+				case 2:
+					sdifNames = append(sdifNames, name)
+					if x.Op == expr.CmpOpNeq {
 						sdifNegated = true
 					}
-				} else {
+				case 3:
+					oifNames = append(oifNames, name)
+					if x.Op == expr.CmpOpNeq {
+						oifNegated = true
+					}
+				}
+			}
+			kind = 0
+		case *expr.Lookup:
+			if kind != 0 && x.SourceRegister == reg {
+				switch kind {
+				case 1:
 					names = append(names, setNames[x.SetName]...)
 					if x.Invert {
 						negated = true
 					}
+				case 2:
+					sdifNames = append(sdifNames, setNames[x.SetName]...)
+					if x.Invert {
+						sdifNegated = true
+					}
+				case 3:
+					oifNames = append(oifNames, setNames[x.SetName]...)
+					if x.Invert {
+						oifNegated = true
+					}
 				}
 			}
-			pending = false
+			kind = 0
 		default:
-			pending = false
+			kind = 0
 		}
 	}
 	sort.Strings(names)
 	sort.Strings(sdifNames)
+	sort.Strings(oifNames)
 	scope := strings.Join(names, ",")
 	if negated && scope != "" {
 		scope = "!" + scope
 	}
-	if len(sdifNames) == 0 {
-		return scope
+	if len(sdifNames) > 0 {
+		sdifScope := strings.Join(sdifNames, ",")
+		if sdifNegated {
+			sdifScope = "!" + sdifScope
+		}
+		scope += ";sdif:" + sdifScope
 	}
-	sdifScope := strings.Join(sdifNames, ",")
-	if sdifNegated && sdifScope != "" {
-		sdifScope = "!" + sdifScope
+	if len(oifNames) > 0 {
+		oifScope := strings.Join(oifNames, ",")
+		if oifNegated {
+			oifScope = "!" + oifScope
+		}
+		scope += ";oif:" + oifScope
 	}
-	return scope + ";sdif:" + sdifScope
+	return scope
 }
 
 // iifScopesEqual compares two per-rule iifname-scope lists index-by-index (NOT

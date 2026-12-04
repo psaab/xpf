@@ -1,19 +1,23 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"github.com/psaab/xpf/internal/testguard"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 	xnft "github.com/psaab/xpf/pkg/nftables"
+	"golang.org/x/sys/unix"
 )
 
 // #18728 incident (loss gate, 2026-11-01): the lo0 implicit discard on node1
@@ -34,11 +38,12 @@ import (
 //     that the implicit discard is installed at all).
 //
 // It also checks locally generated traffic: IPv4 the box sends to its own
-// fxp0 address inside vrf-mgmt (iifname = sdifname = vrf-mgmt) and traffic in
-// the default table (iifname lo) are exempt. IPv6 VRF-local traffic is NOT
-// exempt, because it is indistinguishable from fxp0 ingress; the property
-// that forbids exempting it is asserted directly: an IPv6 packet injected on
-// fxp0 with the box's OWN address as source must not get past the lo0 table
+// fxp0 address inside vrf-mgmt (iifname = sdifname = vrf-mgmt), IPv6 the box
+// sends to its own fxp0 address inside vrf-mgmt (ping, TCP, and UDP — exempt
+// via the #18786 output-hook reserved mark bit), and traffic in the default
+// table (iifname lo) are exempt. The wire-spoof safety property is asserted
+// directly: an IPv6 packet injected on fxp0 with the box's OWN address as
+// source cannot carry the output-hook mark and must not get past the lo0 table
 // (a prerouting counter in the same run proves it arrived).
 const lo0VRFSlaveChild18728 = "XPF_LO0_VRF_SLAVE_CHILD_18728"
 
@@ -270,6 +275,104 @@ func lo0VRFSlaveChild18728Body(t *testing.T) {
 		}
 		return exec.Command("ping", append(args, addr)...).Run() == nil
 	}
+	// localTCPVRF6 and localUDPVRF6 prove (#18786) that the output-hook mark
+	// survives vrf_local_xmit for BOTH directions of TCP (SYN, SYN-ACK, ACK,
+	// payload, reply) and UDP (datagram + reply) inside vrf-mgmt, not just
+	// ICMPv6 echo.
+	bindVRF := func(dev string) func(network, address string, c syscall.RawConn) error {
+		return func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				sockErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, dev)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		}
+	}
+	localTCPVRF6 := func(addr string) error {
+		lc := net.ListenConfig{Control: bindVRF("vrf-mgmt")}
+		ln, err := lc.Listen(context.Background(), "tcp6", net.JoinHostPort(addr, "0"))
+		if err != nil {
+			return fmt.Errorf("listen tcp6 in vrf-mgmt: %w", err)
+		}
+		defer ln.Close()
+		srvErr := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				srvErr <- err
+				return
+			}
+			_, err = conn.Write([]byte("pong"))
+			srvErr <- err
+		}()
+		dialer := net.Dialer{Timeout: 2 * time.Second, Control: bindVRF("vrf-mgmt")}
+		conn, err := dialer.Dial("tcp6", ln.Addr().String())
+		if err != nil {
+			return fmt.Errorf("dial tcp6 in vrf-mgmt: %w", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			return fmt.Errorf("write tcp6 in vrf-mgmt: %w", err)
+		}
+		reply := make([]byte, 4)
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			return fmt.Errorf("read tcp6 reply in vrf-mgmt: %w", err)
+		}
+		if string(reply) != "pong" {
+			return fmt.Errorf("tcp6 reply = %q, want pong", reply)
+		}
+		return <-srvErr
+	}
+	localUDPVRF6 := func(addr string) error {
+		lc := net.ListenConfig{Control: bindVRF("vrf-mgmt")}
+		pc, err := lc.ListenPacket(context.Background(), "udp6", net.JoinHostPort(addr, "0"))
+		if err != nil {
+			return fmt.Errorf("listen udp6 in vrf-mgmt: %w", err)
+		}
+		defer pc.Close()
+		srvErr := make(chan error, 1)
+		go func() {
+			_ = pc.SetDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 16)
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			_, err = pc.WriteTo(buf[:n], from)
+			srvErr <- err
+		}()
+		dialer := net.Dialer{Timeout: 2 * time.Second, Control: bindVRF("vrf-mgmt")}
+		conn, err := dialer.Dial("udp6", pc.LocalAddr().String())
+		if err != nil {
+			return fmt.Errorf("dial udp6 in vrf-mgmt: %w", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write([]byte("udp6")); err != nil {
+			return fmt.Errorf("write udp6 in vrf-mgmt: %w", err)
+		}
+		reply := make([]byte, 16)
+		n, err := conn.Read(reply)
+		if err != nil {
+			return fmt.Errorf("read udp6 reply in vrf-mgmt: %w", err)
+		}
+		if string(reply[:n]) != "udp6" {
+			return fmt.Errorf("udp6 reply = %q, want udp6", reply[:n])
+		}
+		return <-srvErr
+	}
+
 	nodeCfg := func(fabric, member string) *config.Config {
 		cfg := &config.Config{}
 		cfg.System.Lo0FilterInputV4 = "protect-re"
@@ -334,12 +437,23 @@ func lo0VRFSlaveChild18728Body(t *testing.T) {
 				failed = true
 			}
 		}
-		// IPv6 inside vrf-mgmt to the box's own fxp0 address is not exempt
-		// (its sdifname is fxp0, the same as fxp0 ingress). Observed, not
-		// asserted: a future discriminator that exempts it safely must not
-		// fail this cell. The property that matters is the spoof row below.
-		t.Logf("%s local in vrf-mgmt to own fxp0 v6: reachable=%v (not exempt by design; see config.Lo0ImplicitDiscardVRFMasters)",
-			node.name, localPing(addrOf(fxp.v6), true, true))
+		// #18786: IPv6 inside vrf-mgmt to the box's own fxp0 address MUST now
+		// pass for ICMPv6 ping, TCP (bidirectional), and UDP (bidirectional)
+		// via the output-hook reserved mark bit, while the wire-spoofed
+		// own-source IPv6 row below stays DROPPED (wire packets cannot carry
+		// the mark).
+		if !localPing(addrOf(fxp.v6), true, true) {
+			t.Errorf("%s local in vrf-mgmt to own fxp0 v6 (ping): dropped (must be exempt via #18786 output-hook mark)", node.name)
+			failed = true
+		}
+		if err := localTCPVRF6(addrOf(fxp.v6)); err != nil {
+			t.Errorf("%s local in vrf-mgmt to own fxp0 v6 (tcp): %v", node.name, err)
+			failed = true
+		}
+		if err := localUDPVRF6(addrOf(fxp.v6)); err != nil {
+			t.Errorf("%s local in vrf-mgmt to own fxp0 v6 (udp): %v", node.name, err)
+			failed = true
+		}
 		probe(true)
 		_ = exec.Command("nsenter", "-t", fxp.pid, "-n", "ping", "-6", "-c", "3", "-i", "0.2", "-W", "1",
 			"-I", spoofSrc6, addrOf(fxp.v6)).Run()

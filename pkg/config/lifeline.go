@@ -444,19 +444,15 @@ func Lo0ImplicitDiscardRequiredNetdevs(cfg *Config) []string {
 // reinjects host-bound packets through a TUN, not the VRF device). A change
 // that adds one of them must revisit this exemption.
 //
-// IPv6 has NO such exemption. IPv6 traffic the box sends to its own address
-// inside a VRF reaches the input hook as iifname = the master and sdifname =
-// the slave that owns the address (fxp0), exactly like a packet received on
-// fxp0. Measured in a netns (#18728): a spoofed packet injected on fxp0 with
-// the box's own IPv6 address as source matched every candidate selector the
-// local packet matched (iifname, sdifname, `fib saddr type local`, pkttype
-// host, ct status), and the kernel does not drop own-source IPv6 from the
-// wire the way it drops an IPv4 martian. Exempting it would let anyone on a
-// VRF slave's segment bypass the lo0 filter's implicit discard, so IPv6
-// VRF-local traffic stays subject to it: a lo0 inet6 filter without a
-// catch-all needs a term for it. #18786 tracks a safe discriminator (an
-// output-hook skb mark survives vrf_local_xmit and cannot arrive from the
-// wire).
+// IPv6 cannot use the iifname = sdifname = master selector: IPv6 traffic the
+// box sends to its own address inside a VRF reaches the input hook as
+// iifname = the master and sdifname = the slave that owns the address (fxp0),
+// matching a spoofed own-source packet arriving on fxp0. Instead (#18786), the
+// kernel lo0 mirror marks locally generated IPv6 packets exiting any VRF
+// master in an output-hook chain (`meta mark set meta mark | <bit>`) and
+// exempts `meta nfproto ipv6 iifname {masters} meta mark & <bit> == <bit>`
+// ahead of the IPv6 implicit discard. The mark survives `vrf_local_xmit` and
+// cannot arrive from the wire, keeping spoofed wire traffic under the drop.
 func Lo0ImplicitDiscardVRFMasters(cfg *Config) []string {
 	seen := map[string]bool{ManagementVRFDeviceName: true}
 	out := []string{ManagementVRFDeviceName}

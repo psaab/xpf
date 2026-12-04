@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 )
@@ -196,5 +198,124 @@ func TestLo0NetlinkImplicitDiscardRefusesInvalidExemption18728(t *testing.T) {
 	})
 	if p.err != nil || len(p.rules) != 1 {
 		t.Fatalf("complete exemption must build one rule: err=%v rules=%d", p.err, len(p.rules))
+	}
+}
+
+// #18786: IPv6 VRF-local self-traffic exemption renders an output-hook chain
+// setting Lo0VRFLocalMarkBit (preserving other bits via `(mark & ~bit) ^ bit`)
+// and an input-hook mark-match accept strictly ahead of the IPv6 implicit drop.
+func TestLo0NetlinkVRFLocalIPv6Mark18786(t *testing.T) {
+	// Pin non-overlap with the repo's other skb-mark users:
+	// RPM probe pins (0x1000..0x1031) and AdjudicatedTransitMark (0x58465001).
+	if Lo0VRFLocalMarkBit&AdjudicatedTransitMark != 0 {
+		t.Fatalf("Lo0VRFLocalMarkBit %#x overlaps AdjudicatedTransitMark %#x", Lo0VRFLocalMarkBit, AdjudicatedTransitMark)
+	}
+	for m := uint32(0x1000); m <= 0x1031; m++ {
+		if Lo0VRFLocalMarkBit&m != 0 {
+			t.Fatalf("Lo0VRFLocalMarkBit %#x overlaps RPM probe mark %#x", Lo0VRFLocalMarkBit, m)
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		masters []string
+	}{
+		{"single-vrf", []string{"vrf-mgmt"}},
+		{"multi-vrf", []string{"vrf-blue", "vrf-mgmt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newBuildPlan(t, "xpf_lo0", lo0FilterPriority)
+			buildLo0FilterNetlink(p, Lo0FilterSpec{
+				NoIPv6RejectZeroHopLimit:     true,
+				ImplicitDiscardV6:            true,
+				ImplicitDiscardExemptNetdevs: []string{"lo"},
+				ImplicitDiscardVRFMasters:    tc.masters,
+			})
+			if p.err != nil {
+				t.Fatalf("build: %v", p.err)
+			}
+			// 2 chains: base input + base output.
+			if len(p.chains) != 2 || p.chains[1].Name != "output" ||
+				p.chains[1].Hooknum == nil || *p.chains[1].Hooknum != *nftables.ChainHookOutput ||
+				p.chains[1].Type != nftables.ChainTypeFilter ||
+				p.chains[1].Policy == nil || *p.chains[1].Policy != nftables.ChainPolicyAccept {
+				t.Fatalf("expected input + filter/output/accept chains, got %#v", p.chains)
+			}
+			// 3 rules: input mark-accept, input implicit drop, output mark-OR.
+			if len(p.rules) != 3 || !reflect.DeepEqual(p.ruleChains, []string{"input", "input", "output"}) {
+				t.Fatalf("rules=%d chains=%v, want 3 rules [input, input, output]:\n%s",
+					len(p.rules), p.ruleChains, canonRules(p))
+			}
+
+			// Rule 0 (input): meta nfproto ipv6 iifname {masters} meta mark & bit == bit accept
+			inAccept := p.rules[0]
+			wantMask := binaryutil.NativeEndian.PutUint32(Lo0VRFLocalMarkBit)
+			var sawV6, sawMarkLoad, sawMarkAnd, sawMarkEq, sawAccept bool
+			for i, e := range inAccept {
+				switch x := e.(type) {
+				case *expr.Meta:
+					if x.Key == expr.MetaKeyNFPROTO && i+1 < len(inAccept) {
+						if c, ok := inAccept[i+1].(*expr.Cmp); ok && c.Op == expr.CmpOpEq && len(c.Data) == 1 && c.Data[0] == unix.NFPROTO_IPV6 {
+							sawV6 = true
+						}
+					}
+					if x.Key == expr.MetaKeyMARK && !x.SourceRegister {
+						sawMarkLoad = true
+					}
+				case *expr.Bitwise:
+					if string(x.Mask) == string(wantMask) && string(x.Xor) == "\x00\x00\x00\x00" {
+						sawMarkAnd = true
+					}
+				case *expr.Cmp:
+					if x.Op == expr.CmpOpEq && string(x.Data) == string(wantMask) {
+						sawMarkEq = true
+					}
+				case *expr.Verdict:
+					sawAccept = x.Kind == expr.VerdictAccept
+				}
+			}
+			if !sawV6 || !sawMarkLoad || !sawMarkAnd || !sawMarkEq || !sawAccept {
+				t.Fatalf("input mark-accept missing expected exprs (v6=%v load=%v and=%v eq=%v accept=%v): %s",
+					sawV6, sawMarkLoad, sawMarkAnd, sawMarkEq, sawAccept, canonRule(p, inAccept))
+			}
+
+			// Rule 2 (output): meta nfproto ipv6 oifname {masters} meta mark set meta mark | bit
+			outMark := p.rules[2]
+			wantNotMask := binaryutil.NativeEndian.PutUint32(^Lo0VRFLocalMarkBit)
+			var outV6, outOif, outLoad, outOr, outStore bool
+			for i, e := range outMark {
+				switch x := e.(type) {
+				case *expr.Meta:
+					if x.Key == expr.MetaKeyNFPROTO && i+1 < len(outMark) {
+						if c, ok := outMark[i+1].(*expr.Cmp); ok && c.Op == expr.CmpOpEq && len(c.Data) == 1 && c.Data[0] == unix.NFPROTO_IPV6 {
+							outV6 = true
+						}
+					}
+					if x.Key == expr.MetaKeyOIFNAME {
+						outOif = true
+					}
+					if x.Key == expr.MetaKeyMARK && !x.SourceRegister {
+						outLoad = true
+					}
+					if x.Key == expr.MetaKeyMARK && x.SourceRegister {
+						outStore = true
+					}
+				case *expr.Bitwise:
+					if string(x.Mask) == string(wantNotMask) && string(x.Xor) == string(wantMask) {
+						outOr = true
+					}
+				}
+			}
+			if !outV6 || !outOif || !outLoad || !outOr || !outStore {
+				t.Fatalf("output mark-OR missing expected exprs (v6=%v oif=%v load=%v or=%v store=%v): %s",
+					outV6, outOif, outLoad, outOr, outStore, canonRule(p, outMark))
+			}
+			canonOut := canonRule(p, outMark)
+			for _, m := range tc.masters {
+				if !strings.Contains(canonOut, hex.EncodeToString(ifname16(m))) {
+					t.Errorf("output mark rule missing master %q: %s", m, canonOut)
+				}
+			}
+		})
 	}
 }

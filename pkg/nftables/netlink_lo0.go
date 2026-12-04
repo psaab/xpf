@@ -22,6 +22,34 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 )
 
+// Lo0VRFLocalMarkBit is the reserved skb-mark bit set by the `inet xpf_lo0`
+// output chain on locally generated IPv6 packets exiting a VRF master
+// (`meta nfproto ipv6 oifname {VRF masters} meta mark set meta mark | 0x80000000`)
+// and matched ahead of the IPv6 implicit discard in the `input` chain
+// (`meta nfproto ipv6 iifname {VRF masters} meta mark & 0x80000000 == 0x80000000 accept`)
+// (#18786).
+//
+// Repo-wide skb-mark / fwmark / ct-mark census (docs/log/18786.md):
+//   - RPM next-hop probe pins (pkg/config/types_system.go ProbeFwmarkBase,
+//     pkg/routing/probe_pin.go, pkg/rpm/icmp.go SO_MARK): exact values
+//     0x1000..0x1031 (bits 12 and 5..0; full-mask ip rules).
+//   - Adjudicated transit barrier (pkg/nftables/transit_barrier.go
+//     AdjudicatedTransitMark, userspace-dp/src/slowpath.rs TC clsact on
+//     xpf-usp1 ingress): exact value 0x58465001 (bit 31 is 0; forward hook).
+//   - Host-inbound screen flood aggregate meter set (netlink_hostinbound.go):
+//     uses nftables.TypeMark only as a 32-bit key type for a constant-0 key;
+//     never reads or writes skb->mark.
+//   - Conntrack mark (`ct mark` / CtKeyMARK): zero uses in the repository.
+//   - XFRM marks (`XFRMA_MARK` / swanctl `mark_*`): zero uses (IPsec uses if_id).
+//   - PBR / route-leak ip rules (pkg/routing/rules.go): never emit fwmark.
+//   - eBPF programs (bpf/): zero reads or writes of skb->mark.
+//
+// Bit 31 (0x80000000) is unused by every subsystem above and is OR'd into
+// `meta mark` rather than overwriting it so any existing lower bits are
+// preserved. No packet arriving from a wire interface can carry an skb mark,
+// and the bit survives `vrf_local_xmit` to the input hook.
+const Lo0VRFLocalMarkBit uint32 = 0x80000000
+
 // buildLo0FilterNetlink queues the lo0 filter table (counters + chain + rules)
 // into the plan, mirroring buildLo0FilterPayload. The caller has created the
 // table + `input` chain (priority nftLo0FilterPriority, policy accept).
@@ -82,7 +110,9 @@ func buildLo0FilterNetlink(p *nlPlan, spec Lo0FilterSpec) {
 		buildLo0TermNetlink(p, t, famV6)
 	}
 	if spec.ImplicitDiscardV6 {
+		buildLo0VRFLocalAcceptV6(p, spec.ImplicitDiscardVRFMasters)
 		buildLo0ImplicitDiscardNetlink(p, famV6, "inet6", spec.ImplicitDiscardExemptNetdevs)
+		buildLo0VRFLocalMarkOutputV6(p, spec.ImplicitDiscardVRFMasters)
 	}
 }
 
@@ -113,6 +143,46 @@ func buildLo0VRFLocalAccept(p *nlPlan, f nlFamily, masters []string) {
 	a.iifname(masters)
 	a.sdifname(masters)
 	a.emit(verdictAccept()...)
+}
+
+// buildLo0VRFLocalAcceptV6 queues `meta nfproto ipv6 iifname {VRF masters} meta
+// mark & 0x80000000 == 0x80000000 accept` ahead of the IPv6 implicit discard,
+// mirroring lo0VRFLocalAcceptV6Rule (#18786). Unlike IPv4, IPv6 VRF-local
+// traffic reaches the input hook with the address-owning slave as sdifname,
+// indistinguishable by interface selectors from an own-source spoofed packet
+// arriving on that slave. The reserved mark bit set by
+// buildLo0VRFLocalMarkOutputV6 in the output hook survives vrf_local_xmit and
+// cannot arrive from the wire, so only locally generated traffic matches here.
+func buildLo0VRFLocalAcceptV6(p *nlPlan, masters []string) {
+	if len(masters) == 0 {
+		return
+	}
+	a := p.rule()
+	a.needNfproto(famV6)
+	a.iifname(masters)
+	a.mark(Lo0VRFLocalMarkBit, Lo0VRFLocalMarkBit)
+	a.emit(verdictAccept()...)
+}
+
+// buildLo0VRFLocalMarkOutputV6 declares the `output` chain in `inet xpf_lo0`
+// and marks locally generated IPv6 packets exiting any configured VRF master
+// with Lo0VRFLocalMarkBit (`meta nfproto ipv6 oifname {VRF masters} meta mark
+// set meta mark | 0x80000000`), mirroring lo0VRFLocalMarkOutputV6Rule (#18786).
+// Uses type filter (never type route) so setting the mark does not trigger a
+// reroute lookup, and ORs the bit so any lower mark bits (e.g. RPM SO_MARK)
+// remain intact.
+func buildLo0VRFLocalMarkOutputV6(p *nlPlan, masters []string) {
+	if len(masters) == 0 {
+		return
+	}
+	outChain := p.outputChain("output", lo0FilterPriority)
+	p.inChain(outChain, func() {
+		a := p.rule()
+		a.needNfproto(famV6)
+		a.oifname(masters)
+		a.markOr(Lo0VRFLocalMarkBit)
+		a.emit()
+	})
 }
 
 // buildLo0ImplicitDiscardNetlink queues the Junos implicit final discard for

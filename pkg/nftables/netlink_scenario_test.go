@@ -260,5 +260,5 @@ func newBuildPlan(t *testing.T, tableName string, prio nftables.ChainPriority) *
 		Priority: &p,
 		Policy:   &pol,
 	})
-	return &nlPlan{c: c, table: tbl, chain: ch}
+	return &nlPlan{c: c, table: tbl, chain: ch, chains: []*nftables.Chain{ch}}
 }

@@ -131,6 +131,26 @@ func (p *nlPlan) regularChain(name string) *nftables.Chain {
 	return chain
 }
 
+// outputChain declares a base filter chain on the output hook in the plan's
+// table with policy accept (#18786).
+func (p *nlPlan) outputChain(name string, priority nftables.ChainPriority) *nftables.Chain {
+	if p.err != nil {
+		return nil
+	}
+	prio := priority
+	policy := nftables.ChainPolicyAccept
+	chain := p.c.AddChain(&nftables.Chain{
+		Name:     name,
+		Table:    p.table,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookOutput,
+		Priority: &prio,
+		Policy:   &policy,
+	})
+	p.chains = append(p.chains, chain)
+	return chain
+}
+
 // inChain emits the rules fn builds into ch rather than the plan's base chain.
 func (p *nlPlan) inChain(ch *nftables.Chain, fn func()) {
 	base := p.chain
@@ -445,6 +465,29 @@ func (a *ruleAsm) mark(value, mask uint32) *ruleAsm {
 			Data:     binaryutil.NativeEndian.PutUint32(value & mask),
 		},
 	)
+}
+
+// markOr appends `meta mark set meta mark | <bit>` (non-terminating), setting
+// bit while preserving every other skb-mark bit. nft encodes `x | bit` as a
+// single NFT_BITWISE_BOOL expression `(x & ~bit) ^ bit`; bytes are host-order
+// (NativeEndian), matching ruleAsm.mark (#18786).
+func (a *ruleAsm) markOr(bit uint32) *ruleAsm {
+	return a.add(
+		&expr.Meta{Key: expr.MetaKeyMARK, Register: 1},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           binaryutil.NativeEndian.PutUint32(^bit),
+			Xor:            binaryutil.NativeEndian.PutUint32(bit),
+		},
+		&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 1},
+	)
+}
+
+// oifname appends `oifname "<n>"` / `oifname { .. }` (no family deps).
+func (a *ruleAsm) oifname(names []string) *ruleAsm {
+	return a.add(a.p.oifnameMatch(names)...)
 }
 
 // ct appends a conntrack state / direction predicate (no deps).
@@ -950,6 +993,31 @@ func (p *nlPlan) sdifnameMatch(names []string) []expr.Any {
 	}
 	return []expr.Any{load, &expr.Lookup{SourceRegister: 1, SetName: set.Name, SetID: set.ID}}
 }
+func (p *nlPlan) oifnameMatch(names []string) []expr.Any {
+	if len(names) == 0 {
+		return nil
+	}
+	for _, n := range names {
+		if n == "" || len(n) > unix.IFNAMSIZ-1 || strings.IndexByte(n, 0) >= 0 {
+			p.fail(fmt.Errorf("oifname %q is not a representable interface name (empty, embedded NUL, or over the 15-byte limit) and would never match", n))
+			return nil
+		}
+	}
+	load := &expr.Meta{Key: expr.MetaKeyOIFNAME, Register: 1}
+	if len(names) == 1 {
+		return []expr.Any{load, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: ifname16(names[0])}}
+	}
+	els := make([]nftables.SetElement, len(names))
+	for i, n := range names {
+		els[i] = nftables.SetElement{Key: ifname16(n)}
+	}
+	set := p.addAnonSet(nftables.TypeIFName, false, els)
+	if set == nil {
+		return nil
+	}
+	return []expr.Any{load, &expr.Lookup{SourceRegister: 1, SetName: set.Name, SetID: set.ID}}
+}
+
 func (p *nlPlan) iifnameExceptMatch(names []string) []expr.Any {
 	return p.ifnameExceptMatch(expr.MetaKeyIIFNAME, "iifname", names)
 }

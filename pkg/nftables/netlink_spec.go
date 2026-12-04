@@ -248,9 +248,11 @@ type Lo0FilterSpec struct {
 	// plan if one is missing or any exemption name is empty.
 	ImplicitDiscardRequiredNetdevs []string
 	// ImplicitDiscardVRFMasters are the VRF master devices whose LOCALLY
-	// GENERATED IPv4 traffic (iifname = sdifname = the master) the implicit
-	// discard exempts (config.Lo0ImplicitDiscardVRFMasters), rendered as an
-	// accept immediately ahead of the IPv4 drop. IPv6 has no such accept.
+	// GENERATED traffic the implicit discard exempts
+	// (config.Lo0ImplicitDiscardVRFMasters): for IPv4 via `iifname = sdifname =
+	// master` ahead of the IPv4 drop (#18728), and for IPv6 via an output-hook
+	// reserved mark bit (Lo0VRFLocalMarkBit) matched ahead of the IPv6 drop
+	// (#18786).
 	ImplicitDiscardVRFMasters []string
 }
 
