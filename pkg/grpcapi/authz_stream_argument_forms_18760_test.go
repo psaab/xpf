@@ -2,6 +2,7 @@ package grpcapi
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -161,14 +162,23 @@ func TestStreamWithArgumentFormsIsRequestDependent18760(t *testing.T) {
 			continue
 		}
 		full := "/" + desc.ServiceName + "/" + sd.StreamName
-		named := row.named()
+		empty, named, other := row.empty(), row.named(), row.other()
+		// #18761 NIT (folded in #18768): require empty, named, and other to
+		// share the same non-nil concrete request type; a wrong-typed empty
+		// plus a zero-valued `{}` named row would make the census vacuous.
+		emptyType, namedType, otherType := reflect.TypeOf(empty), reflect.TypeOf(named), reflect.TypeOf(other)
+		if emptyType == nil || emptyType != namedType || emptyType != otherType {
+			t.Errorf("%s: streamArgRows18760 request types must match and be non-nil (empty=%v named=%v other=%v) (#18768)",
+				full, emptyType, namedType, otherType)
+			continue
+		}
 		base, resolved := rpcCanonicalCommand(full, named)
 		if !resolved {
 			t.Errorf("%s: no canonical command for the named request", full)
 			continue
 		}
 		namedForms, namedOK := rpcArgumentForms(cfg, full, named, base)
-		emptyForms, emptyOK := rpcArgumentForms(cfg, full, row.empty(), base)
+		emptyForms, emptyOK := rpcArgumentForms(cfg, full, empty, base)
 		dependent := namedOK != emptyOK || fmt.Sprint(namedForms) != fmt.Sprint(emptyForms)
 		if dependent && !streamNeedsRequest17175(full) {
 			t.Errorf("%s: rpcArgumentForms depends on the request (named=%v/%v typed-empty=%v/%v) but streamRequestSpec17175 declares it request-independent, so open prices the typed empty request (#18760)",

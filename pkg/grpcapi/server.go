@@ -382,8 +382,13 @@ type Server struct {
 	// snapshot to every caller within monitorStatusTTL, collapsing the fan-out to
 	// O(1) queries per tick regardless of interface or subscriber count. Lazily
 	// built by monitorStatusReader; a test may pre-seed it with an injected clock.
-	monitorStatusOnce  sync.Once
-	monitorStatusCache *monitorStatusCache
+	monitorStatusOnce sync.Once
+	// streamWatchersActive and streamFirstMsgRecvActive track live #9051
+	// re-auth watcher goroutines and #18768 bounded first-message RecvMsg
+	// helper goroutines so tests can assert deterministic zero-leak exit.
+	streamWatchersActive     atomic.Int64
+	streamFirstMsgRecvActive atomic.Int64
+	monitorStatusCache       *monitorStatusCache
 }
 
 func (s *Server) userspaceDataplaneStatus() (dpuserspace.ProcessStatus, error) {
