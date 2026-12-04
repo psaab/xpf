@@ -284,18 +284,22 @@ impl SharedCoSExactBacklog {
     }
 
     /// Zero the residual-surplus budget and restart its refill epoch at
-    /// `now_ns`.
+    /// `now_ns` (never rewinding `last_refill_ns` backward if another worker
+    /// has already advanced the clock).
     ///
-    /// #19144 + #7206 A1-b5-F4: stores `last_refill_ns` with `Release` BEFORE
-    /// atomically transitioning the packed `state` word `(gen, _) -> (gen + 1, 0)`
-    /// via `AcqRel` CAS. Any reader observing `gen + 1` via `state.load(Acquire)`
-    /// is guaranteed by Release-Acquire happens-before to observe `last_refill_ns`
-    /// from this reset (or later), while any in-flight refill or refund carrying
-    /// an older `gen` fails its single-word `state` CAS and exits without writing.
+    /// #19144 + #7206 A1-b5-F4: advances `last_refill_ns` via
+    /// `fetch_max(now_ns, AcqRel)` BEFORE atomically transitioning the packed
+    /// `state` word `(gen, _) -> (gen + 1, 0)` via `AcqRel` CAS. Because
+    /// `refill_residual_surplus_budget` also only advances `last_refill_ns`
+    /// forward, `last_refill_ns` is globally monotonically non-decreasing and
+    /// any reader observing `gen + 1` via `state.load(Acquire)` is guaranteed
+    /// by Release-Acquire happens-before to observe `last_refill_ns >= now_ns`,
+    /// while any in-flight refill or refund carrying an older `gen` fails its
+    /// single-word `state` CAS and exits without writing.
     pub(in crate::afxdp) fn reset_residual_surplus_budget(&self, now_ns: u64) {
         self.residual_budget
             .last_refill_ns
-            .store(now_ns, Ordering::Release);
+            .fetch_max(now_ns, Ordering::AcqRel);
         loop {
             let packed = self.residual_budget.state.load(Ordering::Acquire);
             let (generation, _) = unpack_residual_state(packed);

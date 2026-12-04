@@ -3465,6 +3465,16 @@ fn residual_pool_refund_clamps_to_burst_and_respects_reset_generation_19144() {
         5_000,
         "a stale pre-reset refund must not clobber tokens accrued in a newer epoch"
     );
+
+    // 5. A stale-timestamp reset must NEVER rewind `last_refill_ns` backward
+    //    and double-credit `[stale_now, last_refill_ns]` (`fetch_max` vs `store`).
+    backlog.reset_residual_surplus_budget(2_000_000);
+    assert_eq!(
+        backlog.residual_surplus_budget(2_050_000, RATE, BURST),
+        0,
+        "a reset with a stale timestamp (2_000_000 < 2_050_000) must not rewind last_refill_ns \
+         and double-credit the already-elapsed window"
+    );
 }
 
 /// #19144: multi-threaded concurrent stress running `reserve`, `refund`, and
