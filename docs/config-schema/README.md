@@ -31,8 +31,9 @@ xpf maintains **two** command-tree sources of truth:
    `children == nil`.
 3. **Value-slot `?` completion** — placeholder + example values
    (`CompleteSetPathWithValues` in `pkg/config/schema_complete.go`).
-4. **Commit-check validation** — `SchemaValidate` and the generic walker
-   in `pkg/config/schema_walk.go`. Strict ONLY on operator commit /
+4. **Commit-check validation** — `SchemaValidate`
+   (`pkg/config/schema_walk_entry.go`) and the generic walker
+   (`pkg/config/schema_walk.go`). Strict ONLY on operator commit /
    `commit check`; tolerant `Store.Load` / `Store.SyncApply` downgrades
    schema violations to warnings so stored or peer-synced configs never
    blackout-boot a node.
@@ -48,15 +49,16 @@ Edit the leaf's `schemaNode` in the owning domain file
 (`pkg/config/schema_*.go`):
 
 ```go
-"transmit-rate": {
+// Live standard typed leaf (pkg/config/schema_cos.go):
+"bandwidth-limit": {
+    desc:          "Bandwidth limit in bits per second (k|m|g suffix)",
     args:          1,
+    placeholder:   "<bps>",
     valueType:     ValueRate,                // placeholder + opt-in
-    valueDesc:     "Bandwidth (e.g. 100k, 10m, 1g) ...",
-    valueExamples: []string{"100k", "10m", "1g"},
+    valueDesc:     "Bandwidth in bits/sec (e.g. 100k, 10m, 1g) or bps integer; must compile to a non-zero byte/sec rate",
+    valueExamples: []string{"10m", "1g"},
     validator:     ValidateRate,             // commit-check
-    children:      map[string]*schemaNode{   // modifiers ONLY if pre-existing
-        "exact": {children: nil},
-    },
+    children:      nil,                      // modifiers ONLY if pre-existing (each with non-empty desc)
 },
 ```
 
@@ -87,8 +89,8 @@ Edit the leaf's `schemaNode` in the owning domain file
   `ValidateIPv6Address`, `ValidateIPv4CIDR`, `ValidateIPv6CIDR`,
   `ValidatePREF64CIDR`, etc.). For cross-references that must validate
   atomically within a single commit, use `treeValidator` backed by
-  `collectSchemaRefs` (`pkg/config/schema_refs.go`), which unions group
-  bodies so node-variable configs never false-reject.
+  `collectSchemaRefs` (`pkg/config/schema_walk_refs.go`), which unions
+  group bodies so node-variable configs never false-reject.
 - **Typed key slots (named-instance containers).** A container whose
   value is its identity token (`family inet address <cidr> { primary; }`)
   MUST use `keyValueType` / `keyValueDesc` / `keyValueExamples` /
@@ -103,7 +105,8 @@ Edit the leaf's `schemaNode` in the owning domain file
 - **Whole-tail leaves (`tailValidator`) for irregular grammars.** When a
   leaf's tail can begin with either a value or a keyword (e.g. CoS
   `transmit-rate (rate | percent <n> | remainder) [exact]`), set
-  `tailValidator` (leaving `validator` nil). The walker gathers the full
+  `tailValidator` (leaving `validator`, `treeValidator`, and
+  `nodeValidator` nil — `#16163`). The walker gathers the full
   flattened tail via `gatherLeafTailTokens` (`pkg/config/schema_walk_leaf.go`)
   plus same-keyword sibling tails so split-set modifier lines stay valid;
   the compiler reads the same helper so validation and compilation stay
@@ -113,14 +116,20 @@ Edit the leaf's `schemaNode` in the owning domain file
   per-subsystem compiler reads them: for a named-instance container,
   leaves are read from the instance node's children, so uncompiled
   packed tokens beyond the instance name on `node.Keys` are intentionally
-  not validated unless the compiler actually consumes them.
+  not validated unless the compiler actually consumes them — and whenever
+  a compiler DOES consume a container's packed tail via
+  `packedBodyChildren` / `packedBody` (`pkg/config/compact_tail.go`),
+  the container's `schemaNode` MUST opt into validation-time tail
+  expansion with `packedTail: true` (or `packedFlatRun: true` for flat
+  single-line statement runs, `#6821`).
 - **Invariant census (`TestSchemaNodeInvariantCensus16163`).**
   `pkg/config/schema_node_census_16163_test.go` enforces field-combination
   invariants across every live `setSchema` node (`validator` XOR
-  `treeValidator`, `validator` nil under `tailValidator`, `keyValidator`
-  XOR `keyValidatorPos`, every `valueType`/`keyValueType` has a
-  validator owner, and every `ValueEnumOf` example passes its own
-  validator and surfaces in `?` completion). Do not add new violations.
+  `treeValidator`, `tailValidator` forbids `validator`/`treeValidator`/
+  `nodeValidator`, `keyValidator` XOR `keyValidatorPos`, every
+  `valueType`/`keyValueType` has a validator owner, and every
+  `ValueEnumOf` example passes its own validator and surfaces in `?`
+  completion). Do not add new violations.
 - **Help-text discipline (`pkg/config/schema_desc_test.go`).** Every
   `schemaNode` MUST carry a non-empty `desc:` describing verified
   compiler/runtime behavior (units, enums, defaults only when read from
@@ -130,8 +139,8 @@ Edit the leaf's `schemaNode` in the owning domain file
   to add help.
 - **Retiring knobs.** Keep obsolete knobs parseable so stored configs
   always load, record them for a commit warning on both strict and
-  lenient paths, and mark their `desc:` `(retired, ignored)` so
-  completion stops advertising them as live.
+  lenient paths, and mark their `desc:` `(retired, ignored)` so `?` help
+  labels them retired rather than live.
 
 ## Multi-value leaves and bracketed lists (the dual-AST contract)
 
@@ -182,9 +191,8 @@ Keys=[protocol tcp udp icmp]   IsLeaf=true   (no children)
       appear as siblings.
     - Specialized multi-value readers following the same contract:
       `parseDNATPortList` (`pkg/config/compiler_nat_destination.go`),
-      `appendPoolAddresses` (`pkg/config/compiler_nat_helpers.go`),
-      `policyFromListValues` (`pkg/config/compiler_routing.go`), and
-      `descriptionText` (`pkg/config/compiler_security.go`).
+      `appendPoolAddresses` (`pkg/config/compiler_nat_helpers.go`), and
+      `policyFromListValues` (`pkg/config/compiler_routing.go`).
   - Dual-AST bracket-list parity is pinned by
     `TestFlatSetBracketListMatchesHierarchical` in
     `pkg/config/parser_bracket_list_2419_test.go`.
@@ -200,7 +208,12 @@ braced form (`ids-option s1 { icmp { ping-death; } }`) populates
 Use `packedBodyChildren` / `packedBody` (`pkg/config/compact_tail.go`)
 when compiling any stanza that accepts a packed body. It synthesizes
 children only for schema-resolved tail tokens; unresolved tokens remain
-on `node.Keys` so callers never guess unknown structure.
+on `node.Keys` so callers never guess unknown structure. **Mandatory
+pairing (`#6821`):** every container `schemaNode` whose compiler reads
+its packed tail via `packedBodyChildren` / `packedBody` MUST also set
+`packedTail: true` (or `packedFlatRun: true` for flat single-line runs)
+in `pkg/config/schema_*.go` so commit-time `SchemaValidate` checks the
+same packed tail the compiler consumes.
 
 ## Further Reference
 

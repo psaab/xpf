@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,10 @@ class SyncHistoryError(RuntimeError):
 def run_gh(gh_bin: str, args: list[str]) -> str:
     """Run a `gh` subcommand and return stdout, raising SyncHistoryError on failure."""
     cmd = [gh_bin, *args]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise SyncHistoryError(f"failed to execute {gh_bin!r}: {exc}") from exc
     if proc.returncode != 0:
         stderr = (proc.stderr or "").strip()
         raise SyncHistoryError(
@@ -82,7 +86,22 @@ def fetch_live_totals(gh_bin: str, owner: str, name: str) -> tuple[int, int]:
     )
     try:
         payload = json.loads(out)
-        repo = payload["data"]["repository"]
+    except ValueError as exc:
+        raise SyncHistoryError(f"invalid GraphQL JSON payload: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SyncHistoryError(
+            f"unexpected GraphQL totals payload: expected object, got {type(payload).__name__}"
+        )
+    errors = payload.get("errors")
+    if errors:
+        raise SyncHistoryError(f"GraphQL totals query returned errors: {errors}")
+    data = payload.get("data")
+    repo = data.get("repository") if isinstance(data, dict) else None
+    if not isinstance(repo, dict):
+        raise SyncHistoryError(
+            f"GraphQL totals query returned no repository for {owner}/{name}"
+        )
+    try:
         issue_total = int(repo["issues"]["totalCount"])
         pr_total = int(repo["pullRequests"]["totalCount"])
     except (ValueError, KeyError, TypeError) as exc:
@@ -128,8 +147,8 @@ def fetch_all_issues(gh_bin: str, owner: str, name: str) -> list[dict[str, Any]]
     )
     by_num: dict[int, dict[str, Any]] = {}
     for item in raw_items:
-        # GitHub's REST /issues endpoint returns both issues and PRs; PRs carry "pull_request".
-        if "pull_request" in item:
+        # GitHub's REST /issues endpoint returns both issues and PRs; PRs carry a non-null "pull_request".
+        if item.get("pull_request") is not None:
             continue
         by_num[int(item["number"])] = item
     return [by_num[n] for n in sorted(by_num)]
@@ -148,8 +167,9 @@ def fetch_all_prs(gh_bin: str, owner: str, name: str) -> list[dict[str, Any]]:
 
 
 def escape_conflict_markers(text: str) -> str:
-    """Prefix raw git merge-conflict marker lines with `> ` so archives pass marker gates."""
-    lines = text.split("\n")
+    """Normalize line endings and prefix raw git conflict-marker lines with `> `."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
     escaped = [
         f"> {line}" if _CONFLICT_MARKER_RE.match(line) else line
         for line in lines
@@ -265,12 +285,17 @@ def render_pr_history(
 
 def _atomic_write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o644
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -331,7 +356,10 @@ def _parse_utc(raw: str) -> dt.datetime:
     cleaned = raw.strip()
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
-    parsed = dt.datetime.fromisoformat(cleaned)
+    try:
+        parsed = dt.datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise SyncHistoryError(f"invalid --now UTC timestamp {raw!r}: {exc}") from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.astimezone(dt.timezone.utc)
@@ -376,8 +404,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    generated_at = _parse_utc(args.now) if args.now else None
     try:
+        generated_at = _parse_utc(args.now) if args.now else None
         written_issues, written_prs = sync_history(
             gh_bin=args.gh_bin,
             repo=args.repo,

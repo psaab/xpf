@@ -48,6 +48,9 @@ def _write_fake_gh(directory: Path, config: dict) -> Path:
             raise SystemExit(0)
 
         if args[:2] == ["api", "graphql"]:
+            if "graphql_payload" in cfg:
+                print(json.dumps(cfg["graphql_payload"]))
+                raise SystemExit(0)
             out = {{
                 "data": {{
                     "repository": {{
@@ -335,6 +338,152 @@ class SyncHistoryTests(unittest.TestCase):
             self.assertIn("authentication required", res.stderr)
             self.assertFalse((out_dir / "issue-history.md").exists())
             self.assertFalse((out_dir / "pr-history.md").exists())
+
+    def test_crlf_conflict_markers_and_null_pull_request_key(self):
+        """CRLF bodies from GitHub web forms normalize and escape conflict markers cleanly."""
+        crlf_body = "intro\r\n<<<<<<< HEAD\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> master\r\nend\r\n"
+        custom_issue = [
+            {
+                "number": 42,
+                "title": "CRLF conflict markers",
+                "state": "open",
+                "closed_at": None,
+                "pull_request": None,  # explicit null must still be treated as an issue
+                "body": crlf_body,
+            }
+        ]
+        custom_pr = [
+            {
+                "number": 43,
+                "title": "CRLF PR",
+                "state": "open",
+                "merged_at": None,
+                "closed_at": None,
+                "head": {"ref": "fix/crlf"},
+                "body": crlf_body,
+            }
+        ]
+        with tempfile.TemporaryDirectory(prefix="sync-history-crlf-") as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            gh_path = _write_fake_gh(
+                root,
+                {
+                    "live_issues": 1,
+                    "returned_issues": 1,
+                    "live_prs": 1,
+                    "returned_prs": 1,
+                    "custom_issues": custom_issue,
+                    "custom_prs": custom_pr,
+                },
+            )
+            res = self._run_sync(gh_path, out_dir)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            marker_re = re.compile(r"^(<<<<<<< |=======$|>>>>>>> )", flags=re.M)
+            for fname in ("issue-history.md", "pr-history.md"):
+                text = (out_dir / fname).read_text(encoding="utf-8")
+                self.assertNotIn("\r", text)
+                self.assertIsNone(marker_re.search(text))
+                self.assertIn("> <<<<<<< HEAD\n", text)
+                self.assertIn("> =======\n", text)
+                self.assertIn("> >>>>>>> master\n", text)
+
+    def test_graphql_errors_and_null_repository_fail_cleanly(self):
+        """GraphQL errors array or null repository must fail non-zero without clobbering."""
+        cases = [
+            (
+                "graphql-errors",
+                {
+                    "graphql_payload": {
+                        "data": {"repository": {"issues": {"totalCount": 0}, "pullRequests": {"totalCount": 0}}},
+                        "errors": [{"message": "API rate limit exceeded"}],
+                    },
+                },
+                "GraphQL totals query returned errors",
+            ),
+            (
+                "graphql-null-repo",
+                {
+                    "graphql_payload": {"data": {"repository": None}},
+                },
+                "returned no repository",
+            ),
+        ]
+        for label, cfg, expected_err in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"sync-history-{label}-") as tmp:
+                    root = Path(tmp)
+                    out_dir = root / "out"
+                    out_dir.mkdir()
+                    sentinel = "KEEP EXISTING\n"
+                    (out_dir / "issue-history.md").write_text(sentinel, encoding="utf-8")
+                    gh_path = _write_fake_gh(root, cfg)
+                    res = self._run_sync(gh_path, out_dir)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(expected_err, res.stderr)
+                    self.assertEqual((out_dir / "issue-history.md").read_text(encoding="utf-8"), sentinel)
+
+    def test_empty_repo_and_file_permissions_preserved(self):
+        """Empty repo (0 issues, 0 PRs) writes valid 0644 snapshots and preserves existing mode."""
+        with tempfile.TemporaryDirectory(prefix="sync-history-empty-") as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            gh_path = _write_fake_gh(
+                root,
+                {
+                    "live_issues": 0,
+                    "returned_issues": 0,
+                    "live_prs": 0,
+                    "returned_prs": 0,
+                },
+            )
+            res = self._run_sync(gh_path, out_dir)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            issue_path = out_dir / "issue-history.md"
+            pr_path = out_dir / "pr-history.md"
+            self.assertIn("no issues (bodies truncated to 40 lines)", issue_path.read_text(encoding="utf-8"))
+            self.assertIn("Total: 0 issues (0 closed, 0 open)", issue_path.read_text(encoding="utf-8"))
+            self.assertIn("no PRs (bodies truncated to 50 lines)", pr_path.read_text(encoding="utf-8"))
+            self.assertIn("Total: 0 PRs (0 merged, 0 closed, 0 open)", pr_path.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(issue_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(pr_path.stat().st_mode), 0o644)
+
+            # Re-run overwriting existing 0644 files; mode must remain 0644 (not 0600 from mkstemp).
+            res2 = self._run_sync(gh_path, out_dir)
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertEqual(stat.S_IMODE(issue_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(pr_path.stat().st_mode), 0o644)
+
+    def test_missing_gh_binary_and_invalid_now_return_clean_error(self):
+        """Missing gh binary (OSError) and invalid --now exit 1 cleanly without traceback."""
+        with tempfile.TemporaryDirectory(prefix="sync-history-clierr-") as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            missing_gh = root / "does-not-exist-gh"
+            res_missing = self._run_sync(missing_gh, out_dir)
+            self.assertEqual(res_missing.returncode, 1)
+            self.assertIn("sync-history: error:", res_missing.stderr)
+            self.assertNotIn("Traceback", res_missing.stderr)
+
+            gh_path = _write_fake_gh(
+                root,
+                {"live_issues": 0, "returned_issues": 0, "live_prs": 0, "returned_prs": 0},
+            )
+            cmd = [
+                sys.executable,
+                str(_SYNC_SCRIPT),
+                "--gh-bin",
+                str(gh_path),
+                "--out-dir",
+                str(out_dir),
+                "--now",
+                "not-a-timestamp",
+            ]
+            res_now = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(res_now.returncode, 1)
+            self.assertIn("invalid --now UTC timestamp", res_now.stderr)
+            self.assertNotIn("Traceback", res_now.stderr)
 
 
 if __name__ == "__main__":
