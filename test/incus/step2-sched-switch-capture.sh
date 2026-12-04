@@ -280,20 +280,24 @@ if [[ "$PERF_RC" -ne 0 ]]; then
 	exit 1
 fi
 
-# Copy step1 artifacts into the step2 evidence tree for self-containment.
+# Copy this concurrent P1 run's time-aligned step1 artifacts into the step2
+# sched-switch evidence tree: step1-capture.sh overwrites STEP1_OUTDIR on
+# subsequent runs, so the concurrent P1 snapshots are unique to this run.
 for f in worker-tids.txt flow_steer_cold.json flow_steer_samples.jsonl; do
 	if [[ -f "$STEP1_OUTDIR/$f" ]]; then
 		cp "$STEP1_OUTDIR/$f" "$STEP2_OUTDIR/$f"
 	fi
 done
 
-# -- step 7: pull perf artifacts --------------------------------------------
+# -- step 7: render perf-script.txt from guest perf.data ---------------------
 
-log "pulling perf.data and rendering perf-script.txt"
-incus file pull "$FW/tmp/sched-switch.perf.data" "$STEP2_OUTDIR/perf.data"
+# #17317: do not pull raw perf.data into the git tree — it is 25-45 MiB per
+# cell, cannot be re-symbolized without the original helper build-ids, and
+# step2-sched-switch-reduce.py consumes only perf-script.txt.
+log "rendering perf-script.txt from guest /tmp/sched-switch.perf.data (leaving raw perf.data on guest)"
 # `--ns` forces nanosecond-resolution timestamps so the reducer sees
 # full precision (default `perf script` format keeps microseconds).
-# Combined with `-k CLOCK_REALTIME` from perf-record, timestamps are
+# Combined with `--mono-wall-offset-ns`, the reducer converts timestamps to
 # absolute unix wall-clock ns.
 incus_exec "$FW" perf script --ns -i /tmp/sched-switch.perf.data > "$STEP2_OUTDIR/perf-script.txt"
 

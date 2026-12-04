@@ -248,6 +248,8 @@ test/incus/instructions-census-selftest.sh
 test/incus/mirror-census-selftest.sh
 scripts/next-deb-version.sh
 scripts/next-deb-version-selftest.sh
+scripts/tracked-artefact-census.sh
+scripts/tracked-artefact-census-selftest.sh
 "
 shn_err="${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-selftest-shn.$$"
 for s in $SH_SCRIPTS; do
@@ -687,6 +689,10 @@ run_bash test/incus/go-buildtag-census-selftest.sh
 # glob, unguarded python, odd-set drift both ways) plus the run_* missing
 # path, which is FAIL since the same member.
 run_bash test/incus/selftest-census-selftest.sh
+# #17317 (R4-Q59-02): tracked-artefact admission census self-test over isolated
+# fixture git repos (size >1 MiB, banned types, allowlist, stale rows, vacuous
+# empty-repo guard). POSIX sh, hermetic.
+run_shell scripts/tracked-artefact-census-selftest.sh
 
 # -- harness reachability census (#8302) --
 #
@@ -774,6 +780,14 @@ run_bash scripts/go-skip-census.sh
 # registered. The census fails on both unregistered candidates and stale rows.
 hdr "host mutation census"
 run_shell scripts/host-mutation-census.sh
+
+# #17317 (R4-Q59-02): tracked-artefact admission census. Fails when tracked
+# files exceed 1 MiB or match banned artefact patterns (perf.data, *.pcap*,
+# *.o, .gocache/*, target/*) outside scripts/tracked-artefact-allowlist.txt,
+# or when an allowlist row goes stale. Exits 77 (SKIP) on no-git runner lanes
+# unless XPF_REQUIRE_GIT=1. Placed outside §4 like the other census legs.
+hdr "tracked-artefact census"
+run_shell scripts/tracked-artefact-census.sh
 
 # #19080: the Go tests that need a git checkout. In a lane synced with
 # `scripts/vm-test-run.sh --with-git` they run and must all PASS; anywhere

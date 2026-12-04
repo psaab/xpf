@@ -1058,6 +1058,18 @@ test-mirror-census-lib:
 test-next-deb-version-lib:
 	bash ./scripts/next-deb-version-selftest.sh
 
+# #17317 (R4-Q59-02): tracked-artefact admission census. Fails when `git ls-files`
+# contains any file > 1 MiB or a banned artefact path (perf.data, *.perf.data,
+# *.pcap, *.pcapng, *.o, .gocache/*, target/*) not explicitly listed with a
+# reason in scripts/tracked-artefact-allowlist.txt, or when any allowlist row
+# is stale. Hermetic; runs in CI and `make selftest`.
+.PHONY: tracked-artefact-census test-tracked-artefact-census-lib
+tracked-artefact-census:
+	sh scripts/tracked-artefact-census.sh
+
+test-tracked-artefact-census-lib:
+	sh scripts/tracked-artefact-census-selftest.sh
+
 # Bake the distributable appliance image (#1879 Path C): one
 # offline-built bootable root disk (REVIEWED-PIN Ubuntu server cloudimg
 # base — PINNED_BASE_RELEASE + PINNED_BASE_SHA256 in bake.py, not

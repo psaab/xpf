@@ -169,6 +169,8 @@ scripts/proto-regen-check-selftest.sh
 scripts/git-hooks/commit-msg
 scripts/git-hooks/install.sh
 test/incus/ha-smoke-iperf-lib.sh
+scripts/tracked-artefact-census.sh
+scripts/tracked-artefact-census-selftest.sh
 "
 
 sh_ran=0

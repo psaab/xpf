@@ -1,0 +1,84 @@
+# scripts/tracked-artefact-allowlist.txt — deliberate / grandfathered exceptions
+# for scripts/tracked-artefact-census.sh (#17317, R4-Q59-02).
+#
+# Format (strict, tab-separated, no wildcards):
+#   <repo-relative-path>\t<one-line reason>
+#
+# Two-way ratchet:
+#   - Every tracked file > 1 MiB (1,048,576 B) OR matching a banned artefact
+#     pattern (perf.data, *.perf.data, *.pcap, *.pcapng, *.o, .gocache/*,
+#     target/*) MUST appear here or the census fails.
+#   - Every row listed here MUST still be tracked AND still trigger the size
+#     or banned-pattern rule, or the census fails as stale — delete the row
+#     in the same commit that removes or shrinks the file.
+
+# ── Embedded / test BPF object files (*.o) ──────────────────────────────────
+pkg/dataplane/testdata/userspace_xdp_bpfel_1864_reject.o	deliberate verifier-rejection regression fixture for #1864
+pkg/dataplane/userspace_xdp_bpfel.o	deliberately tracked embedded Rust AF_XDP shim (//go:embed userspace_xdp_bpfel.o)
+test/xsk-repro/xdp_pass_redirect.o	deliberate AF_XDP repro helper object for test/xsk-repro
+
+# ── Historical append-only log, generated schema, and issue/review archives ─
+_Log.md	grandfathered historical append-only project log (superseded by docs/log/<issue>.md)
+docs/config-schema.md	generated full Junos configuration schema reference (>1 MiB)
+docs/issues/issue-history.md	generated GitHub issue history archive (>1 MiB)
+docs/issues/pr-history.md	generated GitHub PR history archive (>1 MiB)
+docs/reviews/archive/codex-review-177.md	grandfathered historical multi-round review transcript
+docs/reviews/archive/codex-review-178.md	grandfathered historical multi-round review transcript
+docs/reviews/archive/codex-review-181.md	grandfathered historical multi-round review transcript
+docs/reviews/archive/codex-review-182.md	grandfathered historical multi-round review transcript
+docs/reviews/recovered/opus-review-001.md	grandfathered recovered historical review transcript
+
+# ── Grandfathered pre-guard raw captures under docs/log/10023/raw/ ──────────
+docs/log/10023/raw/baseline/client-tcpdump.pcap	grandfathered pre-guard #10023 packet capture evidence
+docs/log/10023/raw/baseline/fw0-tcpdump.pcap	grandfathered pre-guard #10023 packet capture evidence
+docs/log/10023/raw/baseline/fw1-tcpdump.pcap	grandfathered pre-guard #10023 packet capture evidence
+docs/log/10023/raw/cut/client-tcpdump.pcap	grandfathered pre-guard #10023 packet capture evidence
+docs/log/10023/raw/cut/fw0-tcpdump.pcap	grandfathered pre-guard #10023 packet capture evidence
+docs/log/10023/raw/cut/fw1-tcpdump.pcap	grandfathered pre-guard #10023 packet capture evidence
+docs/log/10023/raw/cut/ss.log	grandfathered pre-guard #10023 socket-stat dump (>1 MiB)
+
+# ── Classifier inputs and reduced evidence under docs/pr/ ───────────────────
+docs/pr/816-step1-rerun/evidence/baseline/fwd-no-cos/run1/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-no-cos/run2/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-no-cos/run3/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-no-cos/run4/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-no-cos/run5/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-with-cos/run1/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-with-cos/run2/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-with-cos/run3/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-with-cos/run4/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/fwd-with-cos/run5/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/rev-with-cos/run1/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/rev-with-cos/run2/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/rev-with-cos/run3/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/rev-with-cos/run4/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/baseline/rev-with-cos/run5/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/no-cos/p5201-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/no-cos/p5202-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/no-cos/p5203-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/no-cos/p5204-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5201-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5201-rev/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5202-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5202-rev/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5203-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5203-rev/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5204-fwd/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/816-step1-rerun/evidence/with-cos/p5204-rev/flow_steer_samples.jsonl	step1-histogram-classify.py input for #816 rerun
+docs/pr/819-step2-discriminator-design/evidence/p5201-fwd-with-cos/sched-switch/flow_steer_samples.jsonl	step2-sched-switch-reduce.py input for #823 P1 capture (unique to P1 run)
+docs/pr/819-step2-discriminator-design/evidence/p5201-fwd-with-cos/sched-switch/perf-script.txt.gz	step2-sched-switch-reduce.py text input for #823 P1 capture (replaces removed perf.data)
+docs/pr/819-step2-discriminator-design/evidence/p5202-fwd-with-cos/sched-switch/flow_steer_samples.jsonl	step2-sched-switch-reduce.py input for #823 P1 capture (unique to P1 run)
+docs/pr/819-step2-discriminator-design/evidence/p5202-fwd-with-cos/sched-switch/perf-script.txt.gz	step2-sched-switch-reduce.py text input for #823 P1 capture (replaces removed perf.data)
+docs/pr/900-100e100m-harness/128stream.json	grandfathered #900 128-stream iperf3 measurement record
+docs/pr/line-rate-investigation/step1-evidence/no-cos/p5201-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/no-cos/p5202-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/no-cos/p5203-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/no-cos/p5204-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5201-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input (referenced by #827 tx-kick)
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5201-rev/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5202-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input (referenced by #827 tx-kick)
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5202-rev/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5203-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5203-rev/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5204-fwd/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input
+docs/pr/line-rate-investigation/step1-evidence/with-cos/p5204-rev/flow_steer_samples.jsonl	step1-classify.sh / step1-histogram-classify.py input

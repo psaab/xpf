@@ -1,0 +1,5 @@
+# Raw perf.data removed (#17317)
+# p5202-fwd-with-cos/sched-switch/perf.data (25,567,437 bytes) was removed
+# because no in-tree tool reads raw perf.data and it cannot be re-symbolized
+# without the original helper build-ids. The committed reducer input
+# perf-script.txt.gz remains intact in this directory.

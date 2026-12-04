@@ -609,6 +609,17 @@ EXPECTED_CENSUS_JOB="$(cat <<'EXPECTED_CENSUS_JOB_EOF'
       - name: Self-test the deb version allocator
         if: ${{ !cancelled() }}
         run: bash ./scripts/next-deb-version-selftest.sh
+      # #17317 (R4-Q59-02): tracked-artefact size/type admission census and
+      # its fixture self-test. Hermetic file/git scan; XPF_REQUIRE_GIT=1 fails
+      # closed if checkout metadata is ever missing.
+      - name: Tracked artefact census
+        if: ${{ !cancelled() }}
+        env:
+          XPF_REQUIRE_GIT: "1"
+        run: sh scripts/tracked-artefact-census.sh
+      - name: Self-test the tracked artefact census
+        if: ${{ !cancelled() }}
+        run: sh scripts/tracked-artefact-census-selftest.sh
 EXPECTED_CENSUS_JOB_EOF
 )"
 # The workflow frame around the census job is pinned too: all seven gate

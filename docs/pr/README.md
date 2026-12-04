@@ -40,7 +40,25 @@ Tracking and ignore rules (#17315):
   `systems-plan-review.md` — one per reviewer angle. Append
   `## Round N verification` sections in place; don't fork new files.
 - Measurement evidence: `validation.md` (narrative) + `evidence/`
-  directory for captured JSON, packet captures, or reduced TSV summaries.
+  directory for captured JSON or reduced TSV/text summaries.
+- **Tracked artefact size and type ceiling (#17317).** Enforced across the
+  whole repo by `scripts/tracked-artefact-census.sh` (`make selftest`,
+  `make tracked-artefact-census`, and `.github/workflows/test.yml`):
+  - **Size limit:** tracked files must be `<= 1 MiB` (`1,048,576` bytes).
+  - **Banned artefact types:** raw `perf.data` / `*.perf.data`, packet
+    captures (`*.pcap`, `*.pcapng`), compiled objects (`*.o`), and build/cache
+    trees (`.gocache/`, `target/`) must not be committed. Reduce raw captures
+    on the guest before pulling into the tree (e.g., `perf script` reduced
+    text rather than raw `perf.data`, `tshark`/`tcpdump` text summaries
+    rather than raw `.pcap`).
+  - **No duplicate cross-step copies:** follow-up probes (such as step2
+    evidence under `docs/pr/819-step2-discriminator-design/`) must reference
+    step1 files via a short pointer file rather than copying step1 artefacts
+    verbatim.
+  - **Deliberate exceptions:** any justified exception must be listed by exact
+    repo-relative path with a reason in `scripts/tracked-artefact-allowlist.txt`
+    (two-way ratchet: stale rows fail the census and must be removed when the
+    file is deleted or shrunk).
 - Post-investigation gap analysis: `remaining-gaps.md` (see
   `line-rate-investigation/`).
 

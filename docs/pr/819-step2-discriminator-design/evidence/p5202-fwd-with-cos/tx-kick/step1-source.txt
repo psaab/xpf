@@ -1,0 +1,5 @@
+# Step 1 source pointer (#17317)
+# The verbatim step1 copies previously stored in this directory were removed
+# to eliminate duplicate tracked blobs under docs/pr/.
+step1_source=docs/pr/line-rate-investigation/step1-evidence/with-cos/p5202-fwd
+files=cluster-status-pre.txt control-status-pre.json cos-interface-pre.txt flow_steer_cold.json flow_steer_samples.jsonl hist-blocks.jsonl iperf3.json verdict.txt worker-tids.txt

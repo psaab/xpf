@@ -1,1 +1,0 @@
-PENDING: /home/ps/git/bpfrx/.claude/worktrees/pr-827-p3-captures/docs/pr/line-rate-investigation/step1-evidence/with-cos/p5201-fwd (run step1-classify.sh next to compute verdict)
