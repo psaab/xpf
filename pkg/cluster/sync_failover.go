@@ -519,6 +519,9 @@ func (s *SessionSync) handleRemoteFailover(conn net.Conn, rgID int, reqID uint64
 		s.sendFailoverAckFrame(conn, syncMsgFailoverAck, []int{rgID}, reqID, failoverAckFailed, errTransferHoldReleased.Error())
 		return
 	}
+	if s.OnRemoteFailoverAcked != nil {
+		s.OnRemoteFailoverAcked([]int{rgID}, reqID)
+	}
 	s.sendFailoverAckFrame(conn, syncMsgFailoverAck, []int{rgID}, reqID, failoverAckApplied, "")
 }
 
@@ -575,6 +578,9 @@ func (s *SessionSync) handleRemoteFailoverBatch(conn net.Conn, rgIDs []int, reqI
 	if !s.transferOutStillHeld(rgIDs, reqID) {
 		s.sendFailoverAckFrame(conn, syncMsgFailoverBatchAck, rgIDs, reqID, failoverAckFailed, errTransferHoldReleased.Error())
 		return
+	}
+	if s.OnRemoteFailoverAcked != nil {
+		s.OnRemoteFailoverAcked(rgIDs, reqID)
 	}
 	s.sendFailoverAckFrame(conn, syncMsgFailoverBatchAck, rgIDs, reqID, failoverAckApplied, "")
 }

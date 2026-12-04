@@ -151,6 +151,7 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 			slog.Warn("cluster: remote transfer-out lease expired without commit, restoring",
 				"rg", rg.GroupID, "req_id", leaseReqID)
 			prior, hasPrior := m.takeOwnerlessPriorHoldLocked(rg.GroupID, leaseReqID)
+			postAck := m.remoteTransferOutLeaseAcked[rg.GroupID]
 			wasIncumbentPrimary := rg.manualFailoverDemotedFromPrimary
 			m.clearRemoteTransferOutLeaseLocked(rg.GroupID)
 			rg.ManualFailover = false
@@ -169,6 +170,7 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 				}
 			} else if wasIncumbentPrimary {
 				rg.restoringAbortedTransferPrimary = true
+				rg.restoringPostAckTransferPrimary = postAck
 			}
 			// Fall through to normal priority/tie-break election below.
 		} else if leased && m.transferChannelIntactLocked(rg.GroupID) &&
@@ -614,6 +616,50 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 		return electNoChange, "Verified peer owns while local dataplane is not ready"
 	}
 
+	// #19208: when neither node is primary, a healthy, armed, takeover-ready
+	// local node must not defer into an ownerless blackhole behind a higher-
+	// priority (or lower-node-ID) secondary peer whose heartbeat explicitly
+	// advertises !takeoverReady (#18731). Requiring localTakeoverReady keeps
+	// simultaneous cold boots safe: when both nodes are still unready, the
+	// lower-priority node stays secondary rather than arming a competing
+	// degraded-promotion timer.
+	peerExplicitlyNotTakeoverReady := peerGroup.State != StatePrimary &&
+		peerGroup.takeoverReadyKnown && !peerGroup.takeoverReady
+	localTakeoverReady := localWeight > maxRedundancyGroupWeight-DataplaneArmMonitorCost &&
+		(m.controlInterface == "" || rg.IsReadyForTakeover(m.takeoverHoldTime))
+
+	// #19208: an incumbent primary that demoted solely for a peer-requested
+	// outbound transfer and whose transfer was aborted (AbortRemoteTransferOut)
+	// or whose transfer-out lease lapsed without a peer takeover MUST restore
+	// ownership immediately when:
+	//   - the lease was already ACKed applied (restoringPostAckTransferPrimary):
+	//     a requester-side post-ACK rollback (lost readiness, localCommitReadyFn
+	//     or commit failure, crash) must restore at t=0ms without waiting for the
+	//     requester's next 200ms UDP !takeoverReady heartbeat, even on a #19140
+	//     degraded rollback or against a legacy pre-#18731 peer; OR
+	//   - pre-ACK, the peer explicitly advertises !takeoverReady (#18731).
+	//
+	// Keeping the pre-ACK path gated on peerExplicitlyNotTakeoverReady and
+	// requiring dataplaneArmDebt == 0 preserves #17713 and #18715: when a
+	// healthy, takeover-ready higher-priority requester aborted because the
+	// owner's fence failed pre-ACK (or the owner incurred dataplane-arm debt),
+	// the lower-priority/sick owner stays Secondary so #18715's retry loop
+	// hands ownership cleanly to the healthy requester. Guarded on neither side
+	// primary (no dual-active) and non-duplicate node-id (#4549 F11).
+	if rg.restoringAbortedTransferPrimary && localWeight > 0 &&
+		m.dataplaneArmDebtLocked(rg.GroupID) == 0 &&
+		rg.State != StatePrimary && peerGroup.State != StatePrimary &&
+		(rg.restoringPostAckTransferPrimary || peerExplicitlyNotTakeoverReady) {
+		if m.nodeID == m.peerNodeID {
+			m.warnDuplicateNodeIDLocked()
+			if rg.State != StateSecondary {
+				return electLocalSecondary, "Restoring primary: duplicate node-id yields (invalid config)"
+			}
+			return electNoChange, ""
+		}
+		return electLocalPrimary, "Restoring primary after aborted transfer"
+	}
+
 	// Preempt enabled: higher priority wins. While both weights are
 	// above zero the comparison is on RAW priority (#16739): Junos
 	// fails over only at threshold 0, so partial monitor debt must not
@@ -647,6 +693,16 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 			if rg.State == StatePrimary && peerCannotTakeOver {
 				return electNoChange, ""
 			}
+			if rg.State != StatePrimary && peerExplicitlyNotTakeoverReady && localTakeoverReady {
+				if m.nodeID == m.peerNodeID {
+					m.warnDuplicateNodeIDLocked()
+					if rg.State != StateSecondary {
+						return electLocalSecondary, "Preempt: duplicate node-id yields (invalid config)"
+					}
+					return electNoChange, ""
+				}
+				return electLocalPrimary, "Peer not takeover-ready"
+			}
 			if rg.State != StateSecondary {
 				return electLocalSecondary, "Preempt: lower priority"
 			}
@@ -666,6 +722,9 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 				}
 				if rg.State == StatePrimary && peerCannotTakeOver {
 					return electNoChange, ""
+				}
+				if rg.State != StatePrimary && peerExplicitlyNotTakeoverReady && localTakeoverReady {
+					return electLocalPrimary, "Peer not takeover-ready"
 				}
 				if rg.State != StateSecondary {
 					return electLocalSecondary, "Higher node ID loses tie"
@@ -761,6 +820,13 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 	if localEff > peerEff {
 		return electLocalPrimary, "Higher priority"
 	} else if localEff < peerEff {
+		if peerExplicitlyNotTakeoverReady && localTakeoverReady {
+			if m.nodeID == m.peerNodeID {
+				m.warnDuplicateNodeIDLocked()
+			} else {
+				return electLocalPrimary, "Peer not takeover-ready"
+			}
+		}
 		if rg.State != StateSecondary {
 			return electLocalSecondary, "Lower priority"
 		}
@@ -775,6 +841,8 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 		// misconfig is otherwise silent, so surface it.
 		if m.nodeID == m.peerNodeID {
 			m.warnDuplicateNodeIDLocked()
+		} else if peerExplicitlyNotTakeoverReady && localTakeoverReady {
+			return electLocalPrimary, "Peer not takeover-ready"
 		}
 		if rg.State != StateSecondary {
 			return electLocalSecondary, "Higher node ID loses tie"
@@ -884,6 +952,7 @@ func (m *Manager) runElection() {
 		result, reason := m.electRG(rg, peerGroup)
 		restoringAbortedPrimary := rg.restoringAbortedTransferPrimary
 		rg.restoringAbortedTransferPrimary = false
+		rg.restoringPostAckTransferPrimary = false
 
 		// Readiness gate: block NEW promotions to primary if the RG
 		// hasn't been ready for takeoverHoldTime. This does NOT demote

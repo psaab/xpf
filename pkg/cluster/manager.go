@@ -76,9 +76,13 @@ type RedundancyGroupState struct {
 	manualFailoverDemotedFromPrimary bool
 	// restoringAbortedTransferPrimary is a one-shot handoff from
 	// AbortRemoteTransferOut or electRG lease expiry into the immediately
-	// following readiness-gate check in runElection, cleared unconditionally
-	// on consumption.
+	// following electRG / readiness-gate check in runElection, cleared
+	// unconditionally on consumption. restoringPostAckTransferPrimary records
+	// that the aborted/lapsed lease had already sent failoverAckApplied
+	// (#19208), distinguishing a post-ACK requester-side rollback from a
+	// pre-ACK owner-side failed fence (#17713/#18715).
 	restoringAbortedTransferPrimary bool
+	restoringPostAckTransferPrimary bool
 	// forcedPrimary pins the break-glass #16016 recovery ownership until an
 	// explicit ResetFailover establishes a new operator decision.
 	forcedPrimary bool
@@ -351,6 +355,10 @@ type Manager struct {
 	// review round 2). The leased hold outlives the 2s dual-resign rescue
 	// only while that binding is intact; see transferChannelIntactLocked.
 	remoteTransferOutLeaseChannel map[int]transferChannelBinding
+	// remoteTransferOutLeaseAcked records per RG that failoverAckApplied was
+	// sent for the currently armed remote transfer-out lease (#19208). Cleared
+	// whenever the lease is re-armed, cleared, or the RG is removed.
+	remoteTransferOutLeaseAcked map[int]bool
 	// remoteTransferOutLease is how long an armed lease survives without a
 	// commit before electRG restores the owner. Sized above the requester's
 	// worst-case post-ACK commit latency; see DefaultRemoteTransferOutLease and
@@ -1052,6 +1060,7 @@ func NewManager(nodeID, clusterID int) *Manager {
 		remoteTransferOutLeaseUntil:    make(map[int]time.Time),
 		remoteTransferOutLeaseReqID:    make(map[int]uint64),
 		remoteTransferOutLeaseChannel:  make(map[int]transferChannelBinding),
+		remoteTransferOutLeaseAcked:    make(map[int]bool),
 		abortedPeerTransferReqID:       make(map[int]uint64),
 		abortedPeerTransferFence:       make(map[int]abortedPeerTransferFence),
 		remoteTransferOutLease:         DefaultRemoteTransferOutLease,

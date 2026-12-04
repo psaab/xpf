@@ -173,6 +173,7 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 			delete(m.remoteTransferOutLeaseUntil, id)
 			delete(m.remoteTransferOutLeaseReqID, id)
 			delete(m.remoteTransferOutLeaseChannel, id)
+			delete(m.remoteTransferOutLeaseAcked, id)
 			m.clearAbortedPeerTransferLocked(id)
 			m.cancelAbortedTransferRetryLocked(id, "redundancy group removed")
 			m.cancelMemberShimTakeoverLocked(id, "redundancy group removed") // #19140

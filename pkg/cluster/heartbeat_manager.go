@@ -920,6 +920,7 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 			heartbeatEchoLeaseUntil:   leaseUntil,
 			peerWasPrimaryThisSession: wasPrimary || NodeState(g.State) == StatePrimary,
 			takeoverReady:             int(g.Weight) > maxRedundancyGroupWeight-DataplaneArmMonitorCost && !notTakeoverReady[localID],
+			takeoverReadyKnown:        true,
 		}
 	}
 	// Apply pending transfer-commit overrides + expire transfer-grace

@@ -128,6 +128,9 @@ func TestWireSessionSyncFailoverCallbacksInstallsHandles_6428(t *testing.T) {
 	if ss.WaitFailoverAppliedBatch == nil {
 		t.Error("wireSessionSyncFailoverCallbacks did not install ss.WaitFailoverAppliedBatch")
 	}
+	if ss.OnRemoteFailoverAcked == nil {
+		t.Error("wireSessionSyncFailoverCallbacks did not install ss.OnRemoteFailoverAcked")
+	}
 }
 
 func TestWireClusterFenceCallbacksInstallsHandle_6428(t *testing.T) {

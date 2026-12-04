@@ -1552,6 +1552,7 @@ func (m *Manager) ArmRemoteTransferOutLease(rgIDs []int, reqID uint64) {
 		}
 		m.remoteTransferOutLeaseUntil[rgID] = until
 		m.remoteTransferOutLeaseReqID[rgID] = reqID
+		delete(m.remoteTransferOutLeaseAcked, rgID)
 		if m.remoteTransferOutLeaseChannel == nil {
 			m.remoteTransferOutLeaseChannel = make(map[int]transferChannelBinding)
 		}
@@ -1609,10 +1610,34 @@ func (m *Manager) ClearRemoteTransferOutLease(rgID int, reqID uint64) {
 	delete(m.ownerlessPriorHolds, rgID) // #18715: FinalizePeerTransferOut already used it
 }
 
+// MarkRemoteTransferOutAcked records that the applied-ACK for reqID is being
+// sent on the session-sync channel (#19208). A subsequent post-ACK abort or
+// lease expiry is a requester-side rollback (not an owner-side failed fence
+// like #17713/#18715), so a healthy incumbent may immediately restore Primary
+// even before the requester's next UDP !takeoverReady heartbeat arrives (or
+// against a legacy pre-#18731 peer that omits XPFR). reqID-bound: a stale call
+// for an old or cleared lease is a no-op.
+func (m *Manager) MarkRemoteTransferOutAcked(rgIDs []int, reqID uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.remoteTransferOutLeaseAcked == nil {
+		m.remoteTransferOutLeaseAcked = make(map[int]bool)
+	}
+	for _, rgID := range rgIDs {
+		rg, ok := m.groups[rgID]
+		cur, leased := m.remoteTransferOutLeaseReqID[rgID]
+		if !ok || !leased || cur != reqID || !rg.ManualFailover {
+			continue
+		}
+		m.remoteTransferOutLeaseAcked[rgID] = true
+	}
+}
+
 func (m *Manager) clearRemoteTransferOutLeaseLocked(rgID int) {
 	delete(m.remoteTransferOutLeaseUntil, rgID)
 	delete(m.remoteTransferOutLeaseReqID, rgID)
 	delete(m.remoteTransferOutLeaseChannel, rgID)
+	delete(m.remoteTransferOutLeaseAcked, rgID)
 }
 
 // transferChannelBinding identifies the session-sync connection set a
@@ -1696,6 +1721,7 @@ func (m *Manager) AbortRemoteTransferOut(rgID int, reqID uint64) error {
 		return nil
 	}
 	prior, hasPrior := m.takeOwnerlessPriorHoldLocked(rgID, reqID)
+	postAck := m.remoteTransferOutLeaseAcked[rgID]
 	m.clearRemoteTransferOutLeaseLocked(rgID)
 	if !rg.ManualFailover {
 		return nil
@@ -1716,11 +1742,13 @@ func (m *Manager) AbortRemoteTransferOut(rgID int, reqID uint64) error {
 	} else {
 		if wasIncumbentPrimary {
 			rg.restoringAbortedTransferPrimary = true
+			rg.restoringPostAckTransferPrimary = postAck
 		}
-		slog.Info("cluster: remote transfer-out aborted by requester, restoring owner", "rg", rgID, "req_id", reqID)
+		slog.Info("cluster: remote transfer-out aborted by requester, restoring owner", "rg", rgID, "req_id", reqID, "post_ack", postAck)
 	}
 	m.runElection()
 	rg.restoringAbortedTransferPrimary = false
+	rg.restoringPostAckTransferPrimary = false
 	return nil
 }
 

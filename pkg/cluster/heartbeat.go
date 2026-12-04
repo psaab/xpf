@@ -840,6 +840,12 @@ type PeerGroupState struct {
 	// preempt incumbent nor an arm-debt owner may yield to it. Older peers
 	// that omit XPFR fall back to the weight-above-floor check alone.
 	takeoverReady bool
+	// takeoverReadyKnown is true when takeoverReady was populated from a
+	// received peer heartbeat (handlePeerHeartbeat). Zero-value PeerGroupState
+	// literals constructed directly in unit tests leave this false so
+	// priority-only election assertions remain unaffected unless they populate
+	// takeoverReady explicitly (#19208).
+	takeoverReadyKnown bool
 }
 
 // heartbeatSender sends periodic heartbeat packets.

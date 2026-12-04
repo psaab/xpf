@@ -1327,6 +1327,13 @@ type SessionSync struct {
 	// "applied" sent then would promote the requester beside it. Nil = no
 	// check (tests that do not model the Manager).
 	TransferOutStillHeld func(rgIDs []int, reqID uint64) bool
+	// OnRemoteFailoverAcked is invoked right before failoverAckApplied is sent
+	// for reqID so the owner marks the transfer-out lease post-ACK (#19208). A
+	// subsequent post-ACK abort or lease expiry can then immediately restore a
+	// healthy lower-priority incumbent without waiting for the requester's next
+	// UDP !takeoverReady heartbeat, while pre-ACK failed fences keep #17713/
+	// #18715 semantics intact.
+	OnRemoteFailoverAcked func(rgIDs []int, reqID uint64)
 	// OnFenceReceived requests this node to disable all RGs, and reports what
 	// that achieved so a sequenced fence can be acknowledged truthfully
 	// (#7147). The returned FenceResult is encoded into syncMsgFenceAck; it is

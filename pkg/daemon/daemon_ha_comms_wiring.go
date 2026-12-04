@@ -719,6 +719,11 @@ func (d *Daemon) wireSessionSyncFailoverCallbacks(ss *cluster.SessionSync) {
 	ss.WaitFailoverAppliedBatch = d.waitFailoverActuatedBatch
 	// #18521 review round 3: "applied" only while the hold still stands.
 	ss.TransferOutStillHeld = d.cluster.RemoteTransferOutStillHeld
+	// #19208: mark the transfer-out lease post-ACK right before sending
+	// failoverAckApplied so a subsequent requester-side abort restores a
+	// healthy lower-priority incumbent at t=0ms without waiting for UDP
+	// !takeoverReady heartbeats.
+	ss.OnRemoteFailoverAcked = d.cluster.MarkRemoteTransferOutAcked
 }
 
 // wireClusterPeerFailoverHooks points the cluster Manager at the sync
