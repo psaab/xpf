@@ -390,6 +390,11 @@ func runDay0Loader(t *testing.T, loaderDir string) string {
 		t.Fatal("resolve regression-test source path")
 	}
 	loader := filepath.Join(filepath.Dir(sourceFile), "..", "..", "scripts", "image", "xpf-day0-config")
+	// #18736: stat the sourced loader in the Go test process before bash runs
+	// it so Go's test cache tracks edits to scripts/image/xpf-day0-config.
+	if _, err := os.Stat(loader); err != nil {
+		t.Fatalf("day-0 loader not found at %s: %v", loader, err)
+	}
 	script := `export XPF_DAY0_SOURCE_ONLY=1
 source "$1" || exit 99
 XPF_DIR="$2"
