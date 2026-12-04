@@ -342,6 +342,10 @@ pub(super) struct Outcome {
     /// #19100 (Codex v6.1 P2-6): per worker, this simulation's colocated
     /// turn counters over the measurement window only (warm-up subtracted).
     pub(super) turns: Vec<crate::afxdp::types::V61TestCounters>,
+    /// #19075: shared root lease available and outstanding credit immediately
+    /// after the measured window ends (burst conservation + zero-held check).
+    pub(super) root_end_available: u64,
+    pub(super) root_end_outstanding: u64,
 }
 
 /// #19100 attribution counters, per worker, over the measured window.
@@ -871,6 +875,13 @@ pub(super) fn simulate(arm: &Arm, seed: u64) -> Outcome {
             )
         })
     });
+    let root_end_available = root_lease.available_for_test(end_ns);
+    let root_end_outstanding = root_lease.outstanding_for_test();
+    let root_burst_cap = arm.root_burst_bytes.max(1_500);
+    assert!(
+        root_end_available.saturating_add(root_end_outstanding) <= root_burst_cap,
+        "harness: root lease burst conservation violated at end of window: available ({root_end_available}) + outstanding ({root_end_outstanding}) > burst ({root_burst_cap})"
+    );
     Outcome {
         exact_bytes,
         exact_class_bytes,
@@ -903,6 +914,8 @@ pub(super) fn simulate(arm: &Arm, seed: u64) -> Outcome {
                 }
             })
             .collect(),
+        root_end_available,
+        root_end_outstanding,
     }
 }
 

@@ -525,13 +525,15 @@ impl RootGrantLimit {
     }
 }
 
-/// #18748 review cycle 3 (Rule 2): top this worker's root credit up to
-/// `need` for the batch it is about to build. The caller has checked the
+/// #18748 review cycle 3 (Rule 2) + #19075: top this worker's root credit up
+/// to `need` for the batch it is about to build. The caller has checked the
 /// batch's own gate (exact: own queue tokens cover the head; non-exact
 /// guarantee: its tokens cover the head; surplus: the residual budget covers
-/// it). Exact service passes `RootGrantLimit::FULL`; non-exact service
-/// passes `RootGrantLimit::nonexact`. `lease == None` (a root that primes
-/// and holds) is a no-op.
+/// it). Exact service and non-exact service without an active exact pool floor
+/// (including every no-exact root) pass `RootGrantLimit::FULL`; non-exact
+/// service on a root with active/held exact work passes
+/// `RootGrantLimit::nonexact`. `lease == None` (a transparent or unshared
+/// root) is a no-op.
 #[inline]
 pub(in crate::afxdp) fn acquire_root_for_batch(
     root_tokens: &mut u64,

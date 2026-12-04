@@ -618,8 +618,8 @@ mod.rs for further file-level breakdown.
     between drains) to shaped roots without an exact class as well
     (`small_cap_19075.rs`): 4 best-effort workers at a 16 KB root rise from
     prime-and-hold fragmentation stall (`min_worker = 0.00 Gb/s`,
-    `max_unserved = 59.90 ms`) to `>= 75%` of the 25 Gb/s root (~20 Gb/s,
-    `max_unserved < 1 ms`), matching #18748's idle-exact arm, with zero
+    `max_unserved = 59.90 ms`) to `19.85-20.51 Gb/s` (`min_worker = 4.62`,
+    `max_unserved = 0.35 ms`), matching #18748's idle-exact arm, with zero
     regression at 96 KB and default burst (`25.00 Gb/s`, and improved
     per-worker fairness: worst worker `2.20 -> 6.04 Gb/s` at 4 workers and
     `0.98 -> 3.90 Gb/s` at 6 workers). Stated limit: under real concurrency

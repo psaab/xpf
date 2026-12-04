@@ -1,11 +1,14 @@
-//! #18748: a root with an exact class holds no root credit between drains
-//! (Rule 2), and non-exact service leaves one frame of the root lease's
-//! available pool (the pool floor). docs/log/18748.md has the design.
+//! #18748 (+ #19075): a shaped root with a shared root lease holds no root
+//! credit between drains (Rule 2 — introduced for exact roots in #18748 and
+//! extended to all shaped shared-lease roots in #19075), and on roots with an
+//! exact class non-exact service leaves one frame of the root lease's
+//! available pool (the pool floor). docs/log/18748.md and docs/log/19075.md
+//! have the design.
 //!
 //! - Rule 2 (`cos_root_credit_per_batch`, `acquire_root_for_batch`,
-//!   `return_unspent_batch_root_credit`): on a root with an exact class a
-//!   worker takes root credit only for the batch it is about to build, after
-//!   that batch's own gate. It returns what it did not spend before the
+//!   `return_unspent_batch_root_credit`): on a shaped root with a shared root
+//!   lease a worker takes root credit only for the batch it is about to build,
+//!   after that batch's own gate. It returns what it did not spend before the
 //!   drain returns, and before the non-exact fallback that follows an exact
 //!   pass that sent nothing (Codex P2 on 2c985b38fa).
 //! - The pool floor (`RootGrantLimit::nonexact`,
@@ -662,11 +665,13 @@ fn per_batch_root_costs_at_most_two_lease_cas_per_batch_more_18748() {
 
 /// Condition 1 of the cycle-3 brief, the contended half: per-batch drain
 /// latency and lease CAS attempts per batch with six workers contending for
-/// one root lease, against the same six workers on a root with no exact
-/// class (prime-and-hold). Wall-clock, so it is ignored by default; run it in
-/// a runner VM with `--ignored --nocapture` and record the numbers in
-/// docs/log/18748.md. The root is shaped far above what six test workers can
-/// send so the lease word, not the rate, is what they contend on.
+/// one root lease across no-exact, idle-exact, and busy-exact roots. Pre-#19075
+/// the no-exact arm used prime-and-hold; after #19075 all three shaped
+/// shared-lease arms take root credit per batch. Wall-clock, so it is ignored
+/// by default; run it in a runner VM with `--ignored --nocapture` and record
+/// the numbers in docs/log/18748.md / docs/log/19075.md. The root is shaped
+/// far above what six test workers can send so the lease word, not the rate,
+/// is what they contend on.
 #[test]
 #[ignore = "wall-clock microbench; run explicitly in a runner VM"]
 fn per_batch_root_contention_bench_18748() {
@@ -763,7 +768,7 @@ fn per_batch_root_contention_bench_18748() {
         )
     };
     eprintln!(
-        "BENCH prime-and-hold (no exact class): {}",
+        "BENCH per-batch root (no exact class): {}",
         report(false, false)
     );
     eprintln!(

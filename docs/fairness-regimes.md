@@ -2242,10 +2242,13 @@ Each carries a RED-on-revert unit test.
   worker still runs below its rate (#19031: 8.1–9.4 of 12 Gb/s in the
   simulation against 4.8–5.8 on master's predicate; floor-pinned by
   `exact_class_whose_v8_lease_under_grants_a_worker_keeps_most_of_its_rate_18748`);
-  a root whose outstanding cap is under one frame cannot send at all
-  (#19051); and a root WITHOUT an exact class still primes and holds, so a
-  small cap split across workers into sub-frame holdings sends nothing
-  (0.00 Gb/s for four best-effort workers at a 16 KB root, #19075).
+  a root whose outstanding cap was under one frame could not send at all
+  (#19051, fixed by flooring `max_total_leased` at `min(tx_frame_capacity, burst)`,
+  pinned in `small_root_burst_19051.rs`); and a root WITHOUT an exact class
+  previously primed and held, so a small cap split across workers into
+  sub-frame holdings sent nothing (0.00 Gb/s for four best-effort workers at
+  a 16 KB root; fixed in #19075 by extending Rule 2 per-batch root credit to
+  all shaped roots with a shared root lease, pinned in `small_cap_19075.rs`).
 
 - **#19025 / #19023 — the colocated non-exact turn.** With #18748's
   reservation holding, a non-exact instance on a worker that also carried an

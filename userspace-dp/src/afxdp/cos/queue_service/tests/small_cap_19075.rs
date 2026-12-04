@@ -1,20 +1,23 @@
 //! #19075: a shaped CoS root with NO exact class must not split a small root
-//! lease cap (`C = burst / 4 >= 1 packet`) into sub-frame holdings that
-//! deadlock forwarding.
+//! lease cap (`C >= 1 packet`) into sub-frame holdings that deadlock
+//! forwarding.
 //!
 //! Pre-fix, `cos_root_credit_per_batch` applied #18748 Rule 2 (per-batch root
 //! credit, zero retained credit between drains) only on roots that have an
 //! exact class. Roots without an exact class kept prime-and-hold: each worker
 //! topped up `root.tokens` and kept it between drains until its root went
 //! empty. With always-backlogged workers and `C` small relative to
-//! `workers * packet_len` (e.g. 4 workers at a 16 KB burst, `C = 4,000 B`),
-//! workers split `C` into sub-packet holdings, headroom hit zero, and no
-//! worker could ever send (0.00 Gb/s across every seed).
+//! `workers * packet_len` (for example, 4 workers at a 16 KB burst:
+//! `C = max(burst / 4, min(tx_frame_capacity, burst)) = 4,096 B` after
+//! #19051, or `4,000 B` before #19051), workers split `C` into sub-packet
+//! holdings, headroom hit zero, and forwarding stalled.
 //!
-//! With #18748 Rule 2 extended to every shaped root that has a shared root
-//! lease, no worker retains root credit between drains, so the cap cannot
-//! fragment at any burst or worker count (for `C >= packet_len`; the sibling
-//! `C < packet_len` floor is #19051).
+//! Together with #19051 (which floors `max_total_leased` at
+//! `min(tx_frame_capacity, burst)` in `shared_cos_lease/lease.rs` so
+//! `C >= 1 frame` for bursts down to one frame), extending #18748 Rule 2 to
+//! every shaped root that has a shared root lease ensures no worker retains
+//! root credit between drains, so the cap cannot fragment at any burst or
+//! worker count.
 
 use super::cos_drain_sim::*;
 use super::*;
@@ -31,24 +34,67 @@ fn no_exact_arm(workers: usize, root_burst_bytes: u64) -> Arm {
     arm
 }
 
+/// #19075 direct scope pin for `cos_root_credit_per_batch`:
+/// - `false` on transparent roots (`shaping_rate_bytes == 0`), even when a
+///   shared root lease is attached (they keep `maybe_top_up_cos_root_lease`'s
+///   fill-to-burst fast path);
+/// - `false` on unshared shaped roots (`shared_root_lease == None`);
+/// - `true` on every shaped root with a shared root lease, both with and
+///   without exact classes.
+#[test]
+fn cos_root_credit_per_batch_predicate_scope_19075() {
+    let lease = Arc::new(SharedCoSRootLease::new(SHAPING_BYTES, 16_000, 4));
+    for exact_rates in [&[][..], &[24 * GBIT][..]] {
+        // Shaped + unshared -> false.
+        let mut unshared_shaped = lab_runtime(exact_rates, 16_000);
+        unshared_shaped.shared_root_lease = None;
+        assert!(
+            !cos_root_credit_per_batch(&unshared_shaped),
+            "unshared shaped root (exact={}) must not use per-batch root credit",
+            !exact_rates.is_empty()
+        );
+
+        // Transparent (shaping_rate_bytes == 0) + shared -> false.
+        let mut transparent_shared = lab_runtime(exact_rates, 16_000);
+        transparent_shared.shaping_rate_bytes = 0;
+        transparent_shared.shared_root_lease = Some(lease.clone());
+        assert!(
+            !cos_root_credit_per_batch(&transparent_shared),
+            "transparent shared root (exact={}) must keep fill-to-burst path",
+            !exact_rates.is_empty()
+        );
+
+        // Shaped + shared -> true (both exact and no-exact roots).
+        let mut shaped_shared = lab_runtime(exact_rates, 16_000);
+        shaped_shared.shared_root_lease = Some(lease.clone());
+        assert!(
+            cos_root_credit_per_batch(&shaped_shared),
+            "shaped shared root (exact={}) must take root credit per batch (#19075)",
+            !exact_rates.is_empty()
+        );
+    }
+}
+
 /// #19075 acceptance & control grid: a shaped root with NO exact class across
 /// small bursts (12–32 KB), 96 KB, and the default burst (1% of shaping rate),
 /// at 1, 2, 4, and 6 best-effort workers (10 Gb/s TX cap each, 25 Gb/s root).
 ///
 /// Row-specific floors pin both the stalled RED rows and the non-stalled
 /// master controls:
-/// - 4 workers at 16 KB (`C = 4,000 B`): primary #19075 acceptance bar (>= 75%
-///   of 25 Gb/s = 18.75 Gb/s; master deadlocks at 0.00 Gb/s on every seed).
+/// - 4 workers at 16 KB (`C = 4,096 B` with #19051's floor): primary #19075
+///   acceptance bar (>= 75% of 25 Gb/s = 18.75 Gb/s; prime-and-hold deadlocks).
 /// - 4 workers at 14/20 KB and 6 workers at 16/20/24/32 KB: additional RED
 ///   fragmentation rows.
 /// - 1 worker (12/16/24 KB), 2 workers at 14 KB (>= 19.5 Gb/s), 4 workers at
-///   12 KB (>= 11.6 Gb/s) & 24 KB (>= 19.5 Gb/s), 6 workers at 12 KB
+///   12 KB (>= 11.6 Gb/s) & 24 KB (>= 19.4 Gb/s), 6 workers at 12 KB
 ///   (>= 11.6 Gb/s): master controls pinned close to master so any candidate
 ///   that regresses them (such as the rejected F2 heuristic) fails this cell.
 /// - 4 & 6 workers at 96 KB and default burst: zero regression (>= 95% of
 ///   25 Gb/s = 23.75 Gb/s).
 /// - Every backlogged worker in every row must be served within
-///   `MAX_UNSERVED_NS` (10 ms).
+///   `MAX_UNSERVED_NS` (10 ms), carry at least `0.5 * (min_gbps / workers)`
+///   (per-worker fairness floor), and conserve burst at window end with zero
+///   retained outstanding credit (`outstanding == 0`, `avail + out <= burst`).
 #[test]
 fn a_no_exact_root_with_a_small_burst_serves_every_worker_19075() {
     let rows: &[(&str, usize, u64, usize, f64)] = &[
@@ -94,6 +140,7 @@ fn a_no_exact_root_with_a_small_burst_serves_every_worker_19075() {
         let max_total = Cell::new(0.0f64);
         let min_worker = Cell::new(f64::INFINITY);
         let max_unserved_ns = Cell::new(0u64);
+        let worker_floor = 0.5 * (min_gbps / workers as f64);
         let checked = check_every_seed(
             &format!("no-exact {label} (burst={root_burst}, len={packet_len})"),
             &arm,
@@ -110,6 +157,13 @@ fn a_no_exact_root_with_a_small_burst_serves_every_worker_19075() {
                         "best-effort carried {total:.2} Gb/s, under {min_gbps:.2} Gb/s"
                     ));
                 }
+                if let Some(w) = (0..workers).find(|&w| o.nonexact_gbps(w) < worker_floor) {
+                    return Err(format!(
+                        "worker {w} carried {:.2} Gb/s, under per-worker fairness floor \
+                         {worker_floor:.2} Gb/s",
+                        o.nonexact_gbps(w)
+                    ));
+                }
                 if let Some(w) = (0..workers).find(|&w| o.longest_unserved_ns[w] > MAX_UNSERVED_NS)
                 {
                     return Err(format!(
@@ -118,12 +172,25 @@ fn a_no_exact_root_with_a_small_burst_serves_every_worker_19075() {
                         MAX_UNSERVED_NS / 1_000_000
                     ));
                 }
+                if o.root_end_outstanding != 0 {
+                    return Err(format!(
+                        "root lease retained {} outstanding bytes at end of window",
+                        o.root_end_outstanding
+                    ));
+                }
+                if o.root_end_available.saturating_add(o.root_end_outstanding) > root_burst {
+                    return Err(format!(
+                        "burst conservation violated: available ({}) + outstanding ({}) > \
+                         burst ({root_burst})",
+                        o.root_end_available, o.root_end_outstanding
+                    ));
+                }
                 Ok(())
             },
         );
         eprintln!(
             "19075-GRID {label:<14} burst={root_burst:<7} total={:5.2}-{:5.2} Gb/s \
-             min_worker={:5.2} Gb/s max_unserved={:.2} ms (floor={min_gbps:.2})",
+             min_worker={:5.2} Gb/s max_unserved={:.2} ms (floor={min_gbps:.2}, wfloor={worker_floor:.2})",
             min_total.get(),
             max_total.get(),
             min_worker.get(),
@@ -230,8 +297,10 @@ fn top_up_19075(binding: &mut BindingWorker, idx: usize, queue_id: u8, port: u16
 /// no-exact roots (both best-effort-only and non-exact-guarantee + best-effort)
 /// at 16,000 B and 96,000 B bursts across every drain exit:
 /// - sent batch;
-/// - partial grant / root-parked no-progress exit;
-/// - TX-ring-starved exit (no free TX frames on every fifth pass).
+/// - partial grant / root-parked no-progress exit (asserted non-vacuously via
+///   `root_token_starvation_parks > 0`);
+/// - TX-ring-starved exit (no free TX frames on every fifth pass, asserted
+///   non-vacuously via `cas > 0 && sent == 0`).
 ///
 /// Asserts after EVERY drain:
 /// 1. `root.tokens == 0` (no worker retains root credit between drains);
@@ -251,7 +320,7 @@ fn no_root_credit_is_held_between_drains_on_a_no_exact_root_19075() {
             let mut now = 2_000_000_000u64;
             let mut sent_guarantee = false;
             let mut sent_be = false;
-            let mut saw_tx_starved_exit = false;
+            let mut tx_starved_with_lease_touch = 0u64;
             let be_idx = usize::from(with_guarantee);
             for step in 0..2_000u64 {
                 now += 1_000;
@@ -263,12 +332,18 @@ fn no_root_credit_is_held_between_drains_on_a_no_exact_root_19075() {
                     for pass in 0..6u64 {
                         let starve_tx = (step + pass) % 5 == 0;
                         let saved = if starve_tx {
-                            saw_tx_starved_exit = true;
                             core::mem::take(&mut binding.tx_pipeline.free_tx_frames)
                         } else {
                             Default::default()
                         };
+                        let _ = lease_cas_probe::take();
+                        let tx_before = binding.live.tx_bytes.load(AtomicOrdering::Relaxed);
                         let _ = drain_shaped_tx(binding, now, &mut Vec::new());
+                        let cas = lease_cas_probe::take();
+                        let sent = binding.live.tx_bytes.load(AtomicOrdering::Relaxed) - tx_before;
+                        if starve_tx && cas > 0 && sent == 0 {
+                            tx_starved_with_lease_touch += 1;
+                        }
                         if starve_tx {
                             binding.tx_pipeline.free_tx_frames = saved;
                         }
@@ -321,9 +396,19 @@ fn no_root_credit_is_held_between_drains_on_a_no_exact_root_19075() {
                         > 0
                 });
             }
+            let root_parks: u64 = bindings
+                .iter()
+                .flat_map(|b| b.cos.cos_interfaces[&IFX].queues.iter())
+                .map(|q| q.telemetry.drop_counters.root_token_starvation_parks)
+                .sum();
             assert!(
-                saw_tx_starved_exit,
-                "{label}: premise: exercised TX starvation"
+                tx_starved_with_lease_touch > 0,
+                "{label}: premise: exercised TX starvation after acquiring root credit \
+                 (count={tx_starved_with_lease_touch})"
+            );
+            assert!(
+                root_parks > 0,
+                "{label}: premise: exercised root-token-starvation park exit (parks={root_parks})"
             );
             assert!(sent_be, "{label}: premise: best-effort sent traffic");
             if with_guarantee {
@@ -399,9 +484,25 @@ fn no_exact_root_all_drain_cas_cost_19075() {
             sent_batches > 500,
             "{label}: expected forward progress (>500 sent batches), got {sent_batches}"
         );
+        if workers > 1 {
+            assert!(
+                all_drains > sent_batches,
+                "{label}: premise: multi-worker run must exercise failed/no-progress drains \
+                 (all_drains={all_drains}, sent_batches={sent_batches})"
+            );
+        }
         assert!(
             cas_per_sent <= 6.0,
             "{label}: sent CAS per batch {cas_per_sent:.2} exceeded 6.0"
+        );
+        assert!(
+            total_per_sent <= 6.0,
+            "{label}: all-drain CAS per sent batch {total_per_sent:.2} exceeded 6.0 \
+             (failed_cas={failed_cas})"
+        );
+        assert!(
+            cas_per_drain <= 6.0,
+            "{label}: CAS per drain {cas_per_drain:.2} exceeded 6.0"
         );
     }
 }
