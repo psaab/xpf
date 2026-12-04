@@ -5047,6 +5047,392 @@ test_cluster_key_lab_confs_carry_only_the_token() {
 	fi
 }
 
+# ── #19112: canonical cluster config reset ──────────────────────────────
+
+# _cr_run <dir> <mode>: run deploy_canonical_reset inside an isolated subshell
+# against a dual-node incus + sleep mock that records every action with its
+# exact target node in <dir>/events.log.
+# Modes:
+#   ok               both nodes settle primary/secondary Manual=no, identical CoS-free config
+#   stop1_fail       systemctl stop xpfd fails on node1
+#   stop0_fail       systemctl stop xpfd fails on node0
+#   parity_mismatch  node1 serves stale pre-reset config (different sha256)
+#   both_stale_cos   both nodes serve identical stale config WITH CoS lines (loss 2/7 shape)
+#   cos_allowed      canonical conf itself has class-of-service, both nodes match
+#   manual_stuck     node1 keeps Manual=yes on RG1 after reassert
+#   rg_mismatch      fw0 reports RG 0,1 while fw1 reports RG 0,1,2
+#   missing_key      tokenised conf with missing key file
+#   bad_byte_key_nul tokenised conf with NUL byte inside key file (#18756)
+#   bad_byte_key_ctl tokenised conf with 0x01 control byte inside key file (#18756)
+_cr_run() {
+	local d="$1" mode="$2" conf keyfile
+	conf="$d/canonical.conf"
+	keyfile="$d/cluster.key"
+	if [[ "$mode" == "cos_allowed" ]]; then
+		cat >"$conf" <<'EOF'
+system { host-name fw; }
+class-of-service { interfaces { ge-0/0/2 { shaping-rate 20g; } } }
+EOF
+	elif [[ "$mode" == "missing_key" ]]; then
+		printf 'chassis { cluster { authentication-key "%s"; } }\n' "$DEPLOY_CLUSTER_KEY_TOKEN" >"$conf"
+	elif [[ "$mode" == "bad_byte_key_nul" || "$mode" == "bad_byte_key_ctl" ]]; then
+		printf 'chassis { cluster { authentication-key "%s"; } }\n' "$DEPLOY_CLUSTER_KEY_TOKEN" >"$conf"
+		mkdir -m 0700 "$d/keys"
+		keyfile="$d/keys/cluster.key"
+		if [[ "$mode" == "bad_byte_key_nul" ]]; then
+			python3 -I -c 'open(__import__("sys").argv[1], "wb").write(b"AbCdEfGh\x00IjKlMnOpQrStUvWx\n")' "$keyfile"
+		else
+			python3 -I -c 'open(__import__("sys").argv[1], "wb").write(b"AbCdEfGh\x01IjKlMnOpQrStUvWx\n")' "$keyfile"
+		fi
+		chmod 0600 "$keyfile"
+	else
+		printf 'system { host-name fw; }\nchassis { cluster { authentication-key "%s"; } }\n' "$DEPLOY_CLUSTER_KEY_TOKEN" >"$conf"
+		mkdir -m 0700 "$d/keys"
+		keyfile="$d/keys/cluster.key"
+		printf 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB=\n' >"$keyfile"
+		chmod 0600 "$keyfile"
+	fi
+	(
+		export DEPLOY_CANONICAL_RESET_STAGGER_S=5
+		export DEPLOY_CONFIG_PARITY_TRIES=2
+		export DEPLOY_CONFIG_PARITY_DELAY=0
+		export DEPLOY_REASSERT_READ_TRIES=2
+		export DEPLOY_REASSERT_READ_DELAY=0
+		export DEPLOY_REASSERT_TRANSFER_TRIES=2
+		export DEPLOY_REASSERT_TRANSFER_DELAY=0
+		export DEPLOY_REASSERT_VERIFY_TRIES=2
+		export DEPLOY_REASSERT_VERIFY_DELAY=0
+		export DEPLOY_REASSERT_PRIME_LIVENESS=0
+		sleep() {
+			printf 'SLEEP %s\n' "$*" >>"$d/events.log"
+		}
+		incus() {
+			local verb="$1"; shift
+			case "$verb" in
+			file)
+				local sub="$1"; shift
+				[[ "$sub" == "push" ]] || return 2
+				local dst="${*: -1}"
+				printf 'PUSH %s\n' "$dst" >>"$d/events.log"
+				return 0
+				;;
+			exec)
+				while [[ "${1:-}" == -* && "$1" != "--" ]]; do shift; done
+				local inst="$1"; shift
+				[[ "${1:-}" == "--" ]] && shift
+				printf 'EXEC %s %s\n' "$inst" "$*" >>"$d/events.log"
+				case "$*" in
+				"systemctl stop xpfd")
+					[[ "$mode" == "stop1_fail" && "$inst" == "loss:fw1" ]] && return 1
+					[[ "$mode" == "stop0_fail" && "$inst" == "loss:fw0" ]] && return 1
+					return 0
+					;;
+				"cli -c show chassis cluster status")
+					local m1="no" local_node="node0"
+					[[ "$inst" == "loss:fw1" ]] && local_node="node1"
+					[[ "$mode" == "manual_stuck" && "$inst" == "loss:fw1" ]] && m1="yes"
+					cat <<STATUS
+Node name: ${local_node}
+Redundancy group: 0 , Failover count: 0
+node0   200       primary        no       no       None
+  Forwarding: rg-active=active vrrp-master=active
+node1   100       secondary      no       no       None
+Redundancy group: 1 , Failover count: 0
+node0   200       primary        no       no       None
+  Takeover ready: ready=true
+node1   100       secondary      no       ${m1}       None
+STATUS
+					if [[ "$mode" == "rg_mismatch" && "$inst" == "loss:fw1" ]]; then
+						cat <<STATUS
+Redundancy group: 2 , Failover count: 0
+node0   200       primary        no       no       None
+node1   100       secondary      no       no       None
+STATUS
+					fi
+					return 0
+					;;
+				"cli -c show configuration | display set")
+					case "$mode" in
+					parity_mismatch)
+						if [[ "$inst" == "loss:fw0" ]]; then
+							printf 'set system host-name fw\nset chassis cluster node0\n'
+						else
+							printf 'set system host-name fw\nset class-of-service interfaces ge-0/0/2 shaping-rate 20g\n'
+						fi
+						;;
+					both_stale_cos|cos_allowed)
+						printf 'set system host-name fw\nset class-of-service interfaces ge-0/0/2 shaping-rate 20g\n'
+						;;
+					*)
+						printf 'set system host-name fw\nset chassis cluster node0\n'
+						;;
+					esac
+					return 0
+					;;
+				*)
+					return 0
+					;;
+				esac
+				;;
+			*)
+				return 2
+				;;
+			esac
+		}
+		deploy_canonical_reset loss:fw0 loss:fw1 "$conf" "$keyfile"
+	) >"$d/out.log" 2>"$d/err.log"
+	printf '%s' "$?"
+}
+
+test_canonical_reset_stop_both_before_mutate_and_start_node1_first_19112() {
+	local d rc stop1 stop0 last_stop first_mut last_mut start1 sleep5 start0
+	d=$(mktemp -d)
+	rc=$(_cr_run "$d" ok)
+	stop1=$(grep -n '^EXEC loss:fw1 systemctl stop xpfd$' "$d/events.log" | head -1 | cut -d: -f1)
+	stop0=$(grep -n '^EXEC loss:fw0 systemctl stop xpfd$' "$d/events.log" | head -1 | cut -d: -f1)
+	first_mut=$(grep -nE '^(PUSH .*/etc/xpf/xpf\.conf|EXEC loss:fw[01] (rm -rf /etc/xpf/\.configdb|rm -f /etc/xpf/rescue\.conf|bash -c set -e; find /etc/xpf ))' "$d/events.log" | head -1 | cut -d: -f1)
+	last_mut=$(grep -nE '^(PUSH .*/etc/xpf/xpf\.conf|EXEC loss:fw[01] (rm -rf /etc/xpf/\.configdb|rm -f /etc/xpf/rescue\.conf|bash -c set -e; find /etc/xpf ))' "$d/events.log" | tail -1 | cut -d: -f1)
+	start1=$(grep -n '^EXEC loss:fw1 systemctl start xpfd$' "$d/events.log" | head -1 | cut -d: -f1)
+	sleep5=$(grep -n '^SLEEP 5$' "$d/events.log" | head -1 | cut -d: -f1)
+	start0=$(grep -n '^EXEC loss:fw0 systemctl start xpfd$' "$d/events.log" | head -1 | cut -d: -f1)
+	last_stop=$(( stop0 > stop1 ? stop0 : stop1 ))
+	if [[ "$rc" == 0 && -n "$stop1" && -n "$stop0" && -n "$first_mut" && -n "$last_mut" && -n "$start1" && -n "$sleep5" && -n "$start0" ]] &&
+		(( stop1 < stop0 && last_stop < first_mut && last_mut < start1 && start1 < sleep5 && sleep5 < start0 )) &&
+		grep -q '^PUSH loss:fw1/etc/xpf/xpf\.conf$' "$d/events.log" &&
+		grep -q '^PUSH loss:fw0/etc/xpf/xpf\.conf$' "$d/events.log" &&
+		grep -q '^EXEC loss:fw1 rm -rf /etc/xpf/\.configdb$' "$d/events.log" &&
+		grep -q '^EXEC loss:fw0 rm -rf /etc/xpf/\.configdb$' "$d/events.log" &&
+		grep -q '^EXEC loss:fw1 rm -f /etc/xpf/rescue\.conf$' "$d/events.log" &&
+		grep -q '^EXEC loss:fw0 rm -f /etc/xpf/rescue\.conf$' "$d/events.log" &&
+		grep -q '^EXEC loss:fw1 bash -c set -e; find /etc/xpf ' "$d/events.log" &&
+		grep -q '^EXEC loss:fw0 bash -c set -e; find /etc/xpf ' "$d/events.log" &&
+		grep -q 'Canonical reset config parity verified:' "$d/out.log"; then
+		ok "canonical reset (#19112): stops node1 then node0 before mutating either, pushes/clears DB+rescue+rollbacks on both while stopped, starts node1 then sleeps 5s then starts node0, verifies parity"
+	else
+		bad "canonical reset (#19112): ordering/parity invariant failed (rc=$rc stop1=$stop1 stop0=$stop0 first_mut=$first_mut last_mut=$last_mut start1=$start1 sleep5=$sleep5 start0=$start0 err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_canonical_reset_refuses_when_stop_fails_before_mutating_19112() {
+	local d rc fails="" mode
+	for mode in stop1_fail stop0_fail; do
+		d=$(mktemp -d)
+		rc=$(_cr_run "$d" "$mode")
+		if [[ "$rc" == 0 ]] || grep -qE '^(PUSH |EXEC .* (rm -rf /etc/xpf/\.configdb|systemctl start xpfd))' "$d/events.log"; then
+			fails+=" $mode(rc=$rc)"
+		fi
+		rm -rf "$d"
+	done
+	if [[ -z "$fails" ]]; then
+		ok "canonical reset (#19112): failed systemctl stop on either node aborts before mutating config/DB or starting"
+	else
+		bad "canonical reset (#19112): stop failure must abort before any mutation:$fails"
+	fi
+}
+
+test_canonical_reset_refuses_missing_key_before_stopping_19112() {
+	local d rc
+	d=$(mktemp -d)
+	rc=$(_cr_run "$d" missing_key)
+	if [[ "$rc" != 0 && ! -s "$d/events.log" ]] &&
+		grep -q 'failed pre-stop config/key render validation' "$d/err.log"; then
+		ok "canonical reset (#19112): missing cluster key refuses BEFORE stopping xpfd on either node"
+	else
+		bad "canonical reset (#19112): missing key must refuse before any incus stop call (rc=$rc err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_canonical_reset_refuses_bad_byte_key_before_stopping_19112() {
+	local d rc fails="" mode
+	for mode in bad_byte_key_nul bad_byte_key_ctl; do
+		d=$(mktemp -d)
+		rc=$(_cr_run "$d" "$mode")
+		if [[ "$rc" == 0 || -s "$d/events.log" ]] ||
+			! grep -q 'failed pre-stop config/key render validation' "$d/err.log"; then
+			fails+=" $mode(rc=$rc)"
+		fi
+		rm -rf "$d"
+	done
+	if [[ -z "$fails" ]]; then
+		ok "canonical reset (#19112/#18756): NUL/control-byte keys fail pre-stop render validation BEFORE stopping xpfd on either node"
+	else
+		bad "canonical reset (#19112/#18756): bad-byte key must refuse before stopping xpfd:$fails"
+	fi
+}
+
+test_canonical_reset_parity_mismatch_hardfails_19112() {
+	local d rc
+	d=$(mktemp -d)
+	rc=$(_cr_run "$d" parity_mismatch)
+	if [[ "$rc" != 0 ]] && grep -q 'canonical reset parity check FAILED (nodes diverged)' "$d/err.log"; then
+		ok "canonical reset (#19112): post-reset display-set sha256 mismatch between nodes hard-fails"
+	else
+		bad "canonical reset (#19112): diverged node configs must hard-fail (rc=$rc err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_canonical_reset_unexpected_cos_lines_hardfails_19112() {
+	local d rc_fail rc_ok
+	d=$(mktemp -d)
+	rc_fail=$(_cr_run "$d" both_stale_cos)
+	local err_fail; err_fail=$(<"$d/err.log")
+	rm -rf "$d"
+	d=$(mktemp -d)
+	rc_ok=$(_cr_run "$d" cos_allowed)
+	rm -rf "$d"
+	if [[ "$rc_fail" != 0 && "$err_fail" == *"stale CoS config survived reset"* && "$rc_ok" == 0 ]]; then
+		ok "canonical reset (#19112): stale CoS lines on both nodes hard-fail for CoS-free canonical conf, while CoS-bearing canonical conf passes"
+	else
+		bad "canonical reset (#19112): CoS parity guard failed (rc_fail=$rc_fail rc_ok=$rc_ok err=$err_fail)"
+	fi
+}
+
+test_canonical_reset_cos_comment_and_expected_sha_guards_19112() {
+	local d fails="" sha_ok rc
+	d=$(mktemp -d)
+	printf '# class-of-service { interfaces { ge-0/0/2 { shaping-rate 20g; } } }\nsystem { host-name fw; }\n' >"$d/hash-comment.conf"
+	printf '/*\nclass-of-service { interfaces { ge-0/0/2 { shaping-rate 20g; } } }\n*/\nsystem { host-name fw; }\n' >"$d/block-comment.conf"
+	printf 'set system host-name fw\nset class-of-service interfaces ge-0/0/2 shaping-rate 20g\n' >"$d/set-cos.conf"
+	printf 'system { host-name fw; }\n' >"$d/clean.conf"
+
+	deploy_canonical_conf_has_cos "$d/hash-comment.conf" && fails+=" hash-comment-false-pos"
+	deploy_canonical_conf_has_cos "$d/block-comment.conf" && fails+=" block-comment-false-pos"
+	deploy_canonical_conf_has_cos "$d/set-cos.conf" || fails+=" set-cos-false-neg"
+
+	# Missing canonical_conf path must fail closed (never silently skip CoS check).
+	rc=0
+	(
+		incus() { printf 'set system host-name fw\n'; }
+		export DEPLOY_CONFIG_PARITY_TRIES=1 DEPLOY_CONFIG_PARITY_DELAY=0
+		deploy_verify_canonical_config_parity loss:fw0 loss:fw1 "$d/does-not-exist.conf"
+	) >/dev/null 2>"$d/missing.err" || rc=$?
+	if [[ "$rc" == 0 ]] || ! grep -q 'canonical config file not found' "$d/missing.err"; then
+		fails+=" missing-conf-did-not-fail-closed"
+	fi
+
+	# Block-commented class-of-service must still catch stale CoS lines on both nodes.
+	rc=0
+	(
+		incus() { printf 'set system host-name fw\nset class-of-service interfaces ge-0/0/2 shaping-rate 20g\n'; }
+		export DEPLOY_CONFIG_PARITY_TRIES=1 DEPLOY_CONFIG_PARITY_DELAY=0
+		deploy_verify_canonical_config_parity loss:fw0 loss:fw1 "$d/block-comment.conf"
+	) >/dev/null 2>"$d/blk.err" || rc=$?
+	if [[ "$rc" == 0 ]] || ! grep -q 'stale CoS config survived reset' "$d/blk.err"; then
+		fails+=" block-comment-stale-cos-missed"
+	fi
+
+	# XPF_CANONICAL_EXPECTED_SHA256 prefix match passes; mismatch hard-fails.
+	sha_ok=$(printf 'set system host-name fw\n' | sha256sum | awk '{print $1}')
+	rc=0
+	(
+		incus() { printf 'set system host-name fw\n'; }
+		export DEPLOY_CONFIG_PARITY_TRIES=1 DEPLOY_CONFIG_PARITY_DELAY=0
+		export XPF_CANONICAL_EXPECTED_SHA256="${sha_ok:0:16}"
+		deploy_verify_canonical_config_parity loss:fw0 loss:fw1 "$d/clean.conf"
+	) >/dev/null 2>&1 || rc=$?
+	[[ "$rc" == 0 ]] || fails+=" expected-sha-match-failed"
+
+	rc=0
+	(
+		incus() { printf 'set system host-name fw\n'; }
+		export DEPLOY_CONFIG_PARITY_TRIES=1 DEPLOY_CONFIG_PARITY_DELAY=0
+		export XPF_CANONICAL_EXPECTED_SHA256="deadbeef00000000"
+		deploy_verify_canonical_config_parity loss:fw0 loss:fw1 "$d/clean.conf"
+	) >/dev/null 2>"$d/sha.err" || rc=$?
+	if [[ "$rc" == 0 ]] || ! grep -q 'sha256 mismatch vs XPF_CANONICAL_EXPECTED_SHA256' "$d/sha.err"; then
+		fails+=" expected-sha-mismatch-passed"
+	fi
+
+	if [[ -z "$fails" ]]; then
+		ok "canonical reset (#19112): comment-stripping CoS detector, missing-conf fail-closed, and XPF_CANONICAL_EXPECTED_SHA256 guard all pass"
+	else
+		bad "canonical reset (#19112): CoS/sha256 parity edge cases failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
+test_canonical_reset_manual_flag_stuck_hardfails_19112() {
+	local d rc
+	d=$(mktemp -d)
+	rc=$(_cr_run "$d" manual_stuck)
+	if [[ "$rc" != 0 ]] && grep -q 'Manual=no / RG-set parity not verified on both nodes' "$d/err.log"; then
+		ok "canonical reset (#19112): surviving Manual=yes on either node hard-fails"
+	else
+		bad "canonical reset (#19112): surviving Manual=yes must hard-fail (rc=$rc err=$(cat "$d/err.log"))"
+	fi
+	rm -rf "$d"
+}
+
+test_canonical_reset_manual_clear_hardened_grammar_19112() {
+	local d fails="" rc
+	d=$(mktemp -d)
+	# Realistic status with Node name header, Forwarding/Takeover sub-lines,
+	# multi-digit RG10, and peer row carrying (local: ...) annotation.
+	local good_status
+	good_status=$(cat <<'EOF'
+Node name: node0
+Redundancy group: 0 , Failover count: 0
+node0   200       primary        no       no       None
+  Forwarding: rg-active=active vrrp-master=active
+node1   100       secondary-hold (local: peer-hold) no       yes      None
+Redundancy group: 10 , Failover count: 1
+node0   200       primary        yes      no       None
+  Takeover ready: ready=true
+node1   100       secondary      yes      no       None
+EOF
+)
+	printf '%s\n' "$good_status" | deploy_node_manual_clear_every_rg_ok node0 || fails+=" good-status-rejected"
+	# Swapped Node name header (status from node1 checked as node0) must reject.
+	printf '%s\n' "${good_status/Node name: node0/Node name: node1}" | deploy_node_manual_clear_every_rg_ok node0 && fails+=" swapped-header-accepted"
+	# Conflicting Node name headers must reject.
+	printf 'Node name: node0\nNode name: node1\nRedundancy group: 0 , Failover count: 0\nnode0 200 primary no no None\n' \
+		| deploy_node_manual_clear_every_rg_ok node0 && fails+=" conflicting-header-accepted"
+	# Duplicate node0 row in the same RG must reject.
+	printf 'Node name: node0\nRedundancy group: 0 , Failover count: 0\nnode0 200 primary no no None\nnode0 200 primary no no None\n' \
+		| deploy_node_manual_clear_every_rg_ok node0 && fails+=" duplicate-row-accepted"
+	# Non-numeric RG header must reject.
+	printf 'Node name: node0\nRedundancy group: bogus , Failover count: 0\nnode0 200 primary no no None\n' \
+		| deploy_node_manual_clear_every_rg_ok node0 && fails+=" nonnumeric-rg-accepted"
+	# Cross-node RG-set mismatch in deploy_verify_manual_clear must hard-fail.
+	rc=$(_cr_run "$d" rg_mismatch)
+	if [[ "$rc" == 0 ]] || ! grep -q 'Manual=no / RG-set parity not verified on both nodes' "$d/err.log"; then
+		fails+=" rg-set-mismatch-accepted(rc=$rc)"
+	fi
+	if [[ -z "$fails" ]]; then
+		ok "canonical reset (#19112/#18757): hardened manual-clear parser handles headers/sub-lines/RG10 and rejects swapped headers, duplicate rows, non-numeric RGs, and cross-node RG mismatch"
+	else
+		bad "canonical reset (#19112/#18757): hardened manual-clear grammar failed:$fails"
+	fi
+	rm -rf "$d"
+}
+
+test_canonical_reset_wiring_and_rolling_preserved_19112() {
+	local f="$SCRIPT_DIR/cluster-setup.sh" rolling_body reset_body deploy_body val_line inv_line phase0_line reset_val_line
+	rolling_body=$(awk '/^deploy_rolling\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$f")
+	reset_body=$(awk '/^canonical_reset_cluster_config\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$f")
+	deploy_body=$(awk '/^cmd_deploy\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$f")
+	val_line=$(grep -n 'deploy_validate_cluster_conf' <<<"$deploy_body" | head -1 | cut -d: -f1)
+	inv_line=$(grep -n 'deploy_manifest_invalidate' <<<"$deploy_body" | head -1 | cut -d: -f1)
+	reset_val_line=$(grep -n 'deploy_validate_cluster_conf' <<<"$reset_body" | head -1 | cut -d: -f1)
+	phase0_line=$(grep -n 'push_shared_umem_phase0_artifact' <<<"$reset_body" | head -1 | cut -d: -f1)
+	if grep -Fq 'reset-config) require_cluster_cell reset-config; cmd_reset_config ;;' "$f" &&
+		grep -Fq 'deploy_canonical_reset "$r0" "$r1" "$CLUSTER_CONF" "${CLUSTER_AUTH_KEY_FILE:-}"' <<<"$reset_body" &&
+		grep -Fq 'XPF_DEPLOY_CANONICAL_RESET' <<<"$deploy_body" &&
+		grep -Fq 'canonical_reset_cluster_config' <<<"$deploy_body" &&
+		[[ -n "$val_line" && -n "$inv_line" && -n "$reset_val_line" && -n "$phase0_line" ]] &&
+		(( val_line < inv_line && reset_val_line < phase0_line )) &&
+		grep -Fq 'deploy_vm "$secondary"' <<<"$rolling_body" &&
+		grep -Fq 'deploy_vm "$primary"' <<<"$rolling_body" &&
+		! grep -Fq 'deploy_canonical_reset' <<<"$rolling_body"; then
+		ok "canonical reset (#19112): cluster-setup.sh wires reset-config, pre-stop/pre-phase0 render validation, and XPF_DEPLOY_CANONICAL_RESET=1 while preserving hitless deploy_rolling"
+	else
+		bad "canonical reset (#19112): cluster-setup.sh wiring or deploy_rolling preservation check failed"
+	fi
+}
+
 test_verify_pushed_sha_match
 test_verify_pushed_sha_mismatch_hardfails
 test_verify_pushed_sha_absent_hardfails
@@ -5182,6 +5568,16 @@ test_cluster_key_push_cleans_up_on_a_signal
 test_cluster_key_refuses_open_permissions
 test_cluster_key_each_env_names_its_own_key_file
 test_cluster_key_lab_confs_carry_only_the_token
+test_canonical_reset_stop_both_before_mutate_and_start_node1_first_19112
+test_canonical_reset_refuses_when_stop_fails_before_mutating_19112
+test_canonical_reset_refuses_missing_key_before_stopping_19112
+test_canonical_reset_refuses_bad_byte_key_before_stopping_19112
+test_canonical_reset_parity_mismatch_hardfails_19112
+test_canonical_reset_unexpected_cos_lines_hardfails_19112
+test_canonical_reset_cos_comment_and_expected_sha_guards_19112
+test_canonical_reset_manual_flag_stuck_hardfails_19112
+test_canonical_reset_manual_clear_hardened_grammar_19112
+test_canonical_reset_wiring_and_rolling_preserved_19112
 echo "----------------------------------------"
 echo "deploy-lib selftest: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]
