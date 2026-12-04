@@ -544,7 +544,6 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		apply: &dataplane.ApplyResult{
 			ZoneIDs:   map[string]uint32{"trust": 1, "untrust": 2},
 			FilterIDs: map[string]uint32{"inet:fin": 0, "inet6:fin6": 100},
-			PoolIDs:   map[string]uint8{"p1": 0},
 		},
 	}
 

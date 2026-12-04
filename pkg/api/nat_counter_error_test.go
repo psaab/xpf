@@ -132,7 +132,7 @@ func TestCollectNATPoolMetricsSkipsSampleAndBumpsOnStatusReadError(t *testing.T)
 	// fail for the wrong reason.
 	dp := &natStatusAndApplyErrAPIDP{
 		Manager: dataplane.New(),
-		result:  &dataplane.ApplyResult{PoolIDs: map[string]uint8{"p1": 7}},
+		result:  &dataplane.ApplyResult{},
 	}
 
 	ch := make(chan prometheus.Metric, 64)

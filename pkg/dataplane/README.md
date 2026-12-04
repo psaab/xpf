@@ -1949,14 +1949,17 @@ snap`, and there are two of them — one per acceptance path).
     production compile path is `Manager.CompileUserspaceShim`, whose
     `userspaceShimCompileDataplane` implements each of them as `return nil`
     (`loader.go`), and the AF_XDP helper receives NAT policy through the
-    config snapshot. The record construction was deleted; what the phases
-    still produce is what OUTLIVES the compile — `result.PoolIDs` /
-    `result.NextPoolID`, `result.NATCounterIDs`, the implicit
-    `_snat_match_<cidr>` entries in `result.AddrIDs`, the persistent-NAT
-    table (`GetPersistentNAT`, the one non-no-op dataplane call in the file),
-    and the compile-failing rejections (unknown zone/pool, a DNAT
+    config snapshot. The record construction was deleted; what the phases still
+    produce that OUTLIVES the compile is `result.NATCounterIDs`, the
+    persistent-NAT table (`GetPersistentNAT`, the one non-no-op dataplane call
+    in the file), and the compile-failing rejections (unknown zone/pool, a DNAT
     match/pool address that is a prefix rather than a host, a mixed-family
     static-NAT rule, a non-/96 NAT64 prefix, an empty NAT64 source pool).
+    `result.poolIDs` / `result.nextPoolID` and the implicit
+    `_snat_match_<cidr>` entries in `result.addrIDs` are compile-internal
+    scratch state only (unexported on `CompileResult` and omitted from
+    `ApplyResult`, #17310; operator NAT pool surfaces read helper live status
+    by pool name since #8606).
     `TestNATCompilerCallsNoDataplaneNATWriter_6420` arms every retired writer
     to FAIL and requires a clean validate, so a reintroduced write reds.
     #7268 extended that deletion to `compileNPTv6`: it no longer writes

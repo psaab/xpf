@@ -175,9 +175,7 @@ func TestCollectNATPoolMetricsDeterministicBlocks(t *testing.T) {
 	c := newCollector(&Server{store: store})
 	dp := &descriptorCoverageDP{
 		Manager: dataplane.New(),
-		apply: &dataplane.ApplyResult{
-			PoolIDs: map[string]uint8{"det": 0, "plain": 1},
-		},
+		apply:   &dataplane.ApplyResult{},
 	}
 
 	ch := make(chan prometheus.Metric)

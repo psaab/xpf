@@ -7,16 +7,13 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 )
 
-// usedPortsDP reports a PoolID for every pool and a zero port counter — which
-// is exactly what production does for a pool the snapshot builder REFUSED.
-// `pkg/dataplane/compiler_nat.go` assigns `PoolIDs` without consulting any
-// disarm predicate, so the lookup succeeds and `ReadNATPortCounter` returns 0.
-//
-// The fixture is therefore not contrived: it reproduces the premise that made
-// three surfaces publish an unmeasured zero.
+// usedPortsDP exposes a loaded dataplane with a non-nil ApplyResult and a zero
+// port counter — reproducing the unmeasured-zero failure mode where a refused
+// pool still prints port usage unless the renderer gates on the disarm verdict
+// (#7473; operator pool occupancy moved to helper live status by pool name in
+// #8606 and ApplyResult.PoolIDs was retired in #17310).
 type usedPortsDP struct {
 	*dataplane.Manager
-	poolIDs map[string]uint8
 }
 
 // IsLoaded must be true or `showNATSourcePool` never resolves an apply result,
@@ -25,12 +22,12 @@ type usedPortsDP struct {
 func (d *usedPortsDP) IsLoaded() bool { return true }
 
 func (d *usedPortsDP) LastApplyResult() *dataplane.ApplyResult {
-	return &dataplane.ApplyResult{PoolIDs: d.poolIDs}
+	return &dataplane.ApplyResult{}
 }
 func (d *usedPortsDP) ReadNATPortCounter(uint32) (uint64, error) { return 0, nil }
 
-func usedPortsCLI(poolIDs map[string]uint8) *CLI {
-	return &CLI{dp: &usedPortsDP{Manager: dataplane.New(), poolIDs: poolIDs}}
+func usedPortsCLI() *CLI {
+	return &CLI{dp: &usedPortsDP{Manager: dataplane.New()}}
 }
 
 // #7473: the live port-usage figures must follow the same disarm verdict the
@@ -47,7 +44,7 @@ func usedPortsCLI(poolIDs map[string]uint8) *CLI {
 // is also the honest reading for a healthy idle one.
 func TestSourceNATUsedPortsFollowsTheDisarmVerdict7473(t *testing.T) {
 	t.Run("showNATSourcePool", func(t *testing.T) {
-		c := usedPortsCLI(map[string]uint8{"p1": 0})
+		c := usedPortsCLI()
 
 		out := captureStdout(t, func() {
 			if err := c.showNATSourcePool(disarmedSourceCfg(), ""); err != nil {
@@ -81,7 +78,7 @@ func TestSourceNATUsedPortsFollowsTheDisarmVerdict7473(t *testing.T) {
 	})
 
 	t.Run("showNATSourceSummary", func(t *testing.T) {
-		c := usedPortsCLI(map[string]uint8{"p1": 0})
+		c := usedPortsCLI()
 
 		out := captureStdout(t, func() {
 			if err := c.showNATSourceSummary(disarmedSourceCfg()); err != nil {

@@ -212,20 +212,24 @@ func execEthtoolContext(ctx context.Context, args ...string) ([]byte, error) {
 // CompileResult holds the result of a config compilation for reference.
 type CompileResult struct {
 	ZoneIDs     map[string]uint32               // zone name -> zone ID
-	ScreenIDs   map[string]uint16               // screen profile name -> profile ID (1-based)
-	AddrIDs     map[string]uint32               // address name -> address ID
 	AppIDs      map[string]config.AssignedAppID // application name -> assigned app ID
-	PoolIDs     map[string]uint8                // NAT pool name -> pool ID (0-based)
-	NextPoolID  uint8                           // next available pool ID (after SNAT assignment)
 	PolicyNames map[uint32]string               // rule_id -> "from-zone/to-zone/policy-name" (or "global/policy-name")
 	AppNames    map[config.AssignedAppID]string // app_id -> application name (for structured logging)
-	PolicySets  int                             // number of policy sets created
 	FilterIDs   map[string]uint32               // "inet:name" or "inet6:name" -> filter_id
-	FilterSpans map[string]FilterCounterSpan
 
 	PolicyScheduleRuleSlots []PolicyScheduleRuleSlot
-	Lo0FilterV4             uint32 // lo0 inet filter ID (0=none), set by compileFirewallFilters
-	Lo0FilterV6             uint32 // lo0 inet6 filter ID (0=none), set by compileFirewallFilters
+
+	// Compile-internal scratch state shared across compiler phases (#17310).
+	// Unexported because no package outside pkg/dataplane reads these fields
+	// and ApplyResult does not project them.
+	screenIDs   map[string]uint16 // screen profile name -> profile ID (1-based)
+	addrIDs     map[string]uint32 // address name -> address ID
+	poolIDs     map[string]uint8  // NAT pool name -> pool ID (0-based)
+	nextPoolID  uint8             // next available pool ID (after SNAT assignment)
+	policySets  int               // number of policy sets created
+	filterSpans map[string]FilterCounterSpan
+	lo0FilterV4 uint32 // lo0 inet filter ID (0xFFFFFFFF=none), set by compileFirewallFilters
+	lo0FilterV6 uint32 // lo0 inet6 filter ID (0xFFFFFFFF=none), set by compileFirewallFilters
 
 	// hostMutations records the CLASSES of live host state this compile
 	// actually changed (#4960), so an abort after the Phase-2 mutation point can
@@ -550,7 +554,7 @@ func assignZoneIDs(result *CompileResult, cfg *config.Config) {
 	}
 }
 
-// assignScreenIDs populates result.ScreenIDs with 1-based ids for every
+// assignScreenIDs populates result.screenIDs with 1-based ids for every
 // configured screen profile, in sorted-name order so the assignment is
 // deterministic. Id 0 is reserved for "no profile", which is why the counter
 // starts at 1.
@@ -579,7 +583,7 @@ func assignScreenIDs(result *CompileResult, cfg *config.Config) {
 	}
 	sort.Strings(screenNames)
 	for _, name := range screenNames {
-		result.ScreenIDs[name] = screenID
+		result.screenIDs[name] = screenID
 		screenID++
 	}
 }
@@ -763,9 +767,9 @@ func CompileConfig(dp DataPlane, cfg *config.Config, isRecompile bool, beforeMut
 
 	slog.Info("config compiled to dataplane",
 		"zones", len(result.ZoneIDs),
-		"addresses", len(result.AddrIDs),
+		"addresses", len(result.addrIDs),
 		"applications", len(result.AppIDs),
-		"policy_sets", result.PolicySets)
+		"policy_sets", result.policySets)
 
 	return result, nil
 }
@@ -1082,7 +1086,7 @@ func compileAddressBook(dp DataPlane, cfg *config.Config, result *CompileResult)
 			continue
 		}
 		addr := def.addr
-		result.AddrIDs[name] = addrID
+		result.addrIDs[name] = addrID
 
 		cidr := addr.Value
 		if !strings.Contains(cidr, "/") {
@@ -1108,7 +1112,7 @@ func compileAddressBook(dp DataPlane, cfg *config.Config, result *CompileResult)
 	// since an address member may legally name another set.
 	for _, setName := range bookNames {
 		if books[setName].set != nil {
-			result.AddrIDs[setName] = addrID
+			result.addrIDs[setName] = addrID
 			addrID++
 		}
 	}
@@ -1117,7 +1121,7 @@ func compileAddressBook(dp DataPlane, cfg *config.Config, result *CompileResult)
 		if def.set == nil {
 			continue
 		}
-		setID := result.AddrIDs[setName]
+		setID := result.addrIDs[setName]
 
 		// Legacy membership semantics (pre-#14335 ExpandAddressSet parity):
 		// every expanded ADDRESS name gets a membership, and a member that
@@ -1130,7 +1134,7 @@ func compileAddressBook(dp DataPlane, cfg *config.Config, result *CompileResult)
 			return fmt.Errorf("address set %q: %w", setName, err)
 		}
 		writeMember := func(memberName string) error {
-			memberID, ok := result.AddrIDs[memberName]
+			memberID, ok := result.addrIDs[memberName]
 			if !ok {
 				cidr := memberName
 				if !strings.Contains(cidr, "/") {
@@ -1421,14 +1425,14 @@ func resolveAddrList(dp DataPlane, cfg *config.Config, names []string, result *C
 		for _, book := range books {
 			for name, addr := range book.Addresses {
 				idName := name
-				if _, found := result.AddrIDs[idName]; !found || seenAddr[idName] {
+				if _, found := result.addrIDs[idName]; !found || seenAddr[idName] {
 					for zn, z := range cfg.Security.Zones {
 						if z == nil || z.AddressBook == nil {
 							continue
 						}
 						if _, isLocal := z.AddressBook.Addresses[name]; isLocal {
 							if q := config.ZoneLocalQualify(zn, name); q != idName {
-								if _, qfound := result.AddrIDs[q]; qfound && !seenAddr[q] {
+								if _, qfound := result.addrIDs[q]; qfound && !seenAddr[q] {
 									idName = q
 								}
 							}
@@ -1443,7 +1447,7 @@ func resolveAddrList(dp DataPlane, cfg *config.Config, names []string, result *C
 				if !valid || familyV4 != isV4 {
 					continue
 				}
-				id, found := result.AddrIDs[idName]
+				id, found := result.addrIDs[idName]
 				if !found {
 					continue
 				}
@@ -1460,12 +1464,12 @@ func resolveAddrList(dp DataPlane, cfg *config.Config, names []string, result *C
 		zoneName = zone[0]
 	}
 	allocSyntheticID := func(name string) (uint32, error) {
-		if id, ok := result.AddrIDs[name]; ok {
+		if id, ok := result.addrIDs[name]; ok {
 			return id, nil
 		}
 		id := result.nextAddrID
 		result.nextAddrID++
-		result.AddrIDs[name] = id
+		result.addrIDs[name] = id
 		if err := dp.SetAddressMembership(id, id); err != nil {
 			return 0, fmt.Errorf("set self-membership for implicit %s: %w", name, err)
 		}
@@ -1492,13 +1496,13 @@ func resolveAddrList(dp DataPlane, cfg *config.Config, names []string, result *C
 					return 0, fmt.Errorf("address %q not found", name)
 				}
 			}
-			if id, ok := result.AddrIDs[config.ZoneLocalQualify(zoneName, lookup)]; ok {
+			if id, ok := result.addrIDs[config.ZoneLocalQualify(zoneName, lookup)]; ok {
 				return id, nil
 			}
-			if id, ok := result.AddrIDs[name]; ok {
+			if id, ok := result.addrIDs[name]; ok {
 				return id, nil
 			}
-		} else if id, ok := result.AddrIDs[name]; ok {
+		} else if id, ok := result.addrIDs[name]; ok {
 			return id, nil
 		}
 		cidr := name
@@ -1820,7 +1824,7 @@ func compilePolicies(dp DataPlane, cfg *config.Config, result *CompileResult) er
 				"index", i, "app_id", er.appID)
 		}
 
-		result.PolicySets++
+		result.policySets++
 		policySetID++
 	}
 
@@ -1965,7 +1969,7 @@ func compilePolicies(dp DataPlane, cfg *config.Config, result *CompileResult) er
 				"index", i, "app_id", er.appID)
 		}
 
-		result.PolicySets++
+		result.policySets++
 		policySetID++
 	}
 
@@ -2093,13 +2097,13 @@ func compileFlowConfig(dp DataPlane, cfg *config.Config, result *CompileResult) 
 	}
 
 	// Lo0 filter IDs for host-bound traffic filtering (0xFFFF = none)
-	if result.Lo0FilterV4 != 0xFFFFFFFF {
-		fc.Lo0FilterV4 = uint16(result.Lo0FilterV4)
+	if result.lo0FilterV4 != 0xFFFFFFFF {
+		fc.Lo0FilterV4 = uint16(result.lo0FilterV4)
 	} else {
 		fc.Lo0FilterV4 = Lo0FilterNone
 	}
-	if result.Lo0FilterV6 != 0xFFFFFFFF {
-		fc.Lo0FilterV6 = uint16(result.Lo0FilterV6)
+	if result.lo0FilterV6 != 0xFFFFFFFF {
+		fc.Lo0FilterV6 = uint16(result.lo0FilterV6)
 	} else {
 		fc.Lo0FilterV6 = Lo0FilterNone
 	}

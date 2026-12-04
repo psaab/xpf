@@ -50,7 +50,7 @@ security {
 	dp := &unknownZoneRecorder11575{}
 	result := &CompileResult{
 		ZoneIDs:   map[string]uint32{"trust": config.StableZoneID("trust")},
-		ScreenIDs: map[string]uint16{"safe": 1},
+		screenIDs: map[string]uint16{"safe": 1},
 	}
 	if _, err := programZoneMaps(dp, cfg, result); err != nil {
 		t.Fatalf("programZoneMaps: %v", err)

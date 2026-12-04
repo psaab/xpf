@@ -121,7 +121,7 @@ func TestNATPoolStatsHandlerUsesRuntimeStatus(t *testing.T) {
 	dp := &natRuntimeStatusAPIDP{
 		Manager:     dataplane.New(),
 		legacyCount: 99,
-		result:      &dataplane.ApplyResult{PoolIDs: map[string]uint8{"p1": 7}},
+		result:      &dataplane.ApplyResult{},
 		status: dpuserspace.ProcessStatus{
 			SourceNATPools: []dpuserspace.SourceNATPoolStatus{
 				{

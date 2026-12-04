@@ -43,7 +43,7 @@ func TestCompileNAT64FivePrefixesAllRegistered15678(t *testing.T) {
 	}
 	for i := 1; i <= 5; i++ {
 		poolName := fmt.Sprintf("p64-%d", i)
-		if _, ok := result.PoolIDs[poolName]; !ok {
+		if _, ok := result.poolIDs[poolName]; !ok {
 			t.Fatalf("pool %s (rule-set %d) got no pool ID — the 4-prefix cap is back", poolName, i)
 		}
 		addr := netip.MustParseAddr(fmt.Sprintf("100.64.0.%d", i))

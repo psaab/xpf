@@ -20,7 +20,7 @@ func TestNATPoolMetricsOmitAddressOnlyPortUsage9995(t *testing.T) {
 		"set security nat source rule-set rs rule r2 then source-nat pool p2",
 	}
 	poolIDs := map[string]uint8{"p1": 0, "p2": 1}
-	got, _ := natPoolGauges(t, setLines, poolIDs)
+	got, _ := natPoolGauges(t, setLines)
 
 	// The Prometheus API has no string N/A value, so an address-only pool
 	// publishes neither its irrelevant port capacity nor usage series.

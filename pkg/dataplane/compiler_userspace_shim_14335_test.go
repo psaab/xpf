@@ -126,20 +126,20 @@ func TestCompileUserspaceShim_DynamicAddressAndZoneLocalAddressBook(t *testing.T
 
 	// On the shim the dynamic and zone-local tokens must resolve to non-any,
 	// non-aliasing IDs, with zone-local winning over the same-named global.
-	dynID := result.AddrIDs["threat-feed"]
+	dynID := result.addrIDs["threat-feed"]
 	if dynID == 0 {
-		t.Fatalf("dynamic binding was not allocated an address ID on the shim; AddrIDs=%v", result.AddrIDs)
+		t.Fatalf("dynamic binding was not allocated an address ID on the shim; addrIDs=%v", result.addrIDs)
 	}
-	localWebID := result.AddrIDs["zone-local/trust/web-server"]
-	globalWebID := result.AddrIDs["web-server"]
+	localWebID := result.addrIDs["zone-local/trust/web-server"]
+	globalWebID := result.addrIDs["web-server"]
 	if localWebID == 0 || globalWebID == 0 {
-		t.Fatalf("zone-local and global web-server IDs missing: local=%d global=%d AddrIDs=%v", localWebID, globalWebID, result.AddrIDs)
+		t.Fatalf("zone-local and global web-server IDs missing: local=%d global=%d addrIDs=%v", localWebID, globalWebID, result.addrIDs)
 	}
 	if localWebID == globalWebID {
 		t.Fatalf("zone-local web-server aliased the global entry (id %d); zone-local must win distinctly", localWebID)
 	}
-	if result.AddrIDs["zone-local/trust/local-set"] == 0 {
-		t.Fatalf("zone-local address-set was not compiled; AddrIDs=%v", result.AddrIDs)
+	if result.addrIDs["zone-local/trust/local-set"] == 0 {
+		t.Fatalf("zone-local address-set was not compiled; addrIDs=%v", result.addrIDs)
 	}
 
 	// A name defined only in trust's book must not leak to a policy from dmz.
@@ -184,7 +184,7 @@ func TestCompileUserspaceShim_DynamicAddressAndZoneLocalAddressBook(t *testing.T
 	legacyCfg.Security.GlobalPolicies = nil
 	dp := &dp13162{}
 	res := &CompileResult{
-		ZoneIDs: make(map[string]uint32), AddrIDs: make(map[string]uint32),
+		ZoneIDs: make(map[string]uint32), addrIDs: make(map[string]uint32),
 		AppIDs: make(map[string]config.AssignedAppID), implicitSets: make(map[string]uint32),
 		nextAddrID: 1,
 	}

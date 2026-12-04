@@ -433,15 +433,15 @@ func validationPhases(dp DataPlane, cfg *config.Config, result *CompileResult) [
 func newValidationResult() *CompileResult {
 	return &CompileResult{
 		ZoneIDs:             make(map[string]uint32),
-		ScreenIDs:           make(map[string]uint16),
-		AddrIDs:             make(map[string]uint32),
+		screenIDs:           make(map[string]uint16),
+		addrIDs:             make(map[string]uint32),
 		AppIDs:              make(map[string]config.AssignedAppID),
-		PoolIDs:             make(map[string]uint8),
+		poolIDs:             make(map[string]uint8),
 		implicitSets:        make(map[string]uint32),
 		NATCounterIDs:       make(map[string]uint32),
-		FilterSpans:         make(map[string]FilterCounterSpan),
-		Lo0FilterV4:         0xFFFFFFFF, // sentinel: no lo0 filter
-		Lo0FilterV6:         0xFFFFFFFF,
+		filterSpans:         make(map[string]FilterCounterSpan),
+		lo0FilterV4:         0xFFFFFFFF, // sentinel: no lo0 filter
+		lo0FilterV6:         0xFFFFFFFF,
 		ifCache:             make(map[string]*net.Interface),
 		linkCache:           make(map[string]netlink.Link),
 		linkIdxMap:          make(map[int]netlink.Link),

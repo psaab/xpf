@@ -40,7 +40,7 @@ func natPoolUsedPortsSamples(t *testing.T, setLines []string, poolIDs map[string
 	c := newCollector(&Server{store: store})
 	dp := &descriptorCoverageDP{
 		Manager: dataplane.New(),
-		apply:   &dataplane.ApplyResult{PoolIDs: poolIDs},
+		apply:   &dataplane.ApplyResult{},
 	}
 	st := &dpuserspace.ProcessStatus{}
 	for name := range poolIDs {
@@ -77,9 +77,10 @@ func natPoolUsedPortsSamples(t *testing.T, setLines []string, poolIDs map[string
 // #7000 made the capacity gauge honest — `xpf_nat_pool_total_ports` is 0 for a
 // refused pool, computed through `SourceNATPoolReportablePorts`. The USAGE
 // gauge in the same loop was not gated at all, and it could not be caught by
-// noticing a wrong number: `cr.PoolIDs` contains refused pools, because
-// `compiler_nat.go` assigns ids without consulting any disarm predicate, so the
-// lookup succeeds and `ReadNATPortCounter` returns 0.
+// noticing a wrong number: if `poolOccupancy[name]` (populated from helper
+// live status since #8606; previously `cr.PoolIDs` + `ReadNATPortCounter`)
+// carries an entry for a refused pool, emitting it publishes usage for a pool
+// the dataplane refused.
 //
 // A published `used=0` says "measured, and nothing is used". An absent series
 // says "not installed". Monitoring cannot tell the first from health — which is
@@ -91,8 +92,8 @@ func natPoolUsedPortsSamples(t *testing.T, setLines []string, poolIDs map[string
 // (`show security nat source pool`, and the summary row), a scrape has no
 // adjacent NOT INSTALLED line to contradict the number.
 //
-// FAIL-ON-REVERT: drop the `&& unusable == ""` from the `cr.PoolIDs` lookup in
-// `collectNATPoolMetrics` and the `bad` leg reds.
+// FAIL-ON-REVERT: drop the `&& unusable == ""` from the `poolOccupancy[name]`
+// lookup in `collectNATPoolMetrics` and the `bad` leg reds.
 func TestNATPoolUsedPortsIsNotEmittedForRefusedPool7473(t *testing.T) {
 	seen := natPoolUsedPortsSamples(t, []string{
 		"set security zones security-zone trust",

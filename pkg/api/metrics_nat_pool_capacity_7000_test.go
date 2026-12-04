@@ -19,7 +19,7 @@ import (
 //
 // This drives the REAL collector and reads the REAL gauge value, because the
 // helper-level test in pkg/config cannot see whether this surface calls it.
-func natPoolGauges(t *testing.T, setLines []string, poolIDs map[string]uint8) (map[string]float64, *xpfCollector) {
+func natPoolGauges(t *testing.T, setLines []string) (map[string]float64, *xpfCollector) {
 	t.Helper()
 	store := newConfigStore(t, t.TempDir())
 	if err := store.EnterConfigure(); err != nil {
@@ -34,7 +34,7 @@ func natPoolGauges(t *testing.T, setLines []string, poolIDs map[string]uint8) (m
 	c := newCollector(&Server{store: store})
 	dp := &descriptorCoverageDP{
 		Manager: dataplane.New(),
-		apply:   &dataplane.ApplyResult{PoolIDs: poolIDs},
+		apply:   &dataplane.ApplyResult{},
 	}
 	ch := make(chan prometheus.Metric)
 	go func() {
@@ -71,7 +71,7 @@ func TestNATPoolTotalPortsGaugeExpandsPrefixMembers7000(t *testing.T) {
 		"set security nat source rule-set rs to zone untrust",
 		"set security nat source rule-set rs rule r1 match source-address 10.0.0.0/8",
 		"set security nat source rule-set rs rule r1 then source-nat pool wide",
-	}, map[string]uint8{"wide": 0})
+	})
 
 	const want = float64(256 * 64512)
 	if v, ok := got["wide"]; !ok || v != want {
@@ -101,7 +101,7 @@ func TestNATPoolTotalPortsGaugeIsZeroForRefusedPool7000(t *testing.T) {
 		// to monitoring.
 		"set security nat source rule-set rs rule r2 match source-address 10.0.0.0/8",
 		"set security nat source rule-set rs rule r2 then source-nat pool good",
-	}, map[string]uint8{"bad": 0, "good": 1})
+	})
 
 	if v, ok := got["bad"]; !ok || v != 0 {
 		t.Fatalf("xpf_nat_pool_total_ports{pool=bad} = %v (present=%v), want 0. "+

@@ -445,12 +445,12 @@ func compileFirewallFilters(dp DataPlane, cfg *config.Config, result *CompileRes
 	dp.ZeroStaleFilterConfigs(filterID)
 
 	result.FilterIDs = filterIDs
-	result.FilterSpans = filterSpans
+	result.filterSpans = filterSpans
 
 	// Resolve lo0 filter IDs for host-bound traffic filtering
 	if cfg.System.Lo0FilterInputV4 != "" {
 		if fid, ok := filterIDs["inet:"+cfg.System.Lo0FilterInputV4]; ok {
-			result.Lo0FilterV4 = fid
+			result.lo0FilterV4 = fid
 			slog.Info("lo0 inet filter assigned", "filter", cfg.System.Lo0FilterInputV4, "id", fid)
 		} else {
 			slog.Warn("lo0 inet filter not found", "filter", cfg.System.Lo0FilterInputV4)
@@ -458,7 +458,7 @@ func compileFirewallFilters(dp DataPlane, cfg *config.Config, result *CompileRes
 	}
 	if cfg.System.Lo0FilterInputV6 != "" {
 		if fid, ok := filterIDs["inet6:"+cfg.System.Lo0FilterInputV6]; ok {
-			result.Lo0FilterV6 = fid
+			result.lo0FilterV6 = fid
 			slog.Info("lo0 inet6 filter assigned", "filter", cfg.System.Lo0FilterInputV6, "id", fid)
 		} else {
 			slog.Warn("lo0 inet6 filter not found", "filter", cfg.System.Lo0FilterInputV6)

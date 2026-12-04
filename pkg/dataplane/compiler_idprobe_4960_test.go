@@ -388,10 +388,10 @@ func compileIDsOnce(t *testing.T, cfg *config.Config) map[string]any {
 	}
 	return map[string]any{
 		"ZoneIDs":       result.ZoneIDs,
-		"ScreenIDs":     result.ScreenIDs,
-		"AddrIDs":       result.AddrIDs,
+		"ScreenIDs":     result.screenIDs,
+		"AddrIDs":       result.addrIDs,
 		"AppIDs":        result.AppIDs,
-		"PoolIDs":       result.PoolIDs,
+		"PoolIDs":       result.poolIDs,
 		"NATCounterIDs": result.NATCounterIDs,
 		"implicitSets":  result.implicitSets,
 		// #6894 r6 F3: the policy/application NAME + set-count dimensions.
@@ -401,7 +401,7 @@ func compileIDsOnce(t *testing.T, cfg *config.Config) map[string]any {
 		// order-dependent id or a double-increment shows here and nowhere else
 		// in this comparison.
 		"PolicyNames": result.PolicyNames,
-		"PolicySets":  result.PolicySets,
+		"PolicySets":  result.policySets,
 		"AppNames":    result.AppNames,
 		// #6894 r8 F4: the scheduler's view of the SAME rule numbering.
 		// PolicyNames is keyed by RuleID, so a shifted policySetID moves its
@@ -413,7 +413,7 @@ func compileIDsOnce(t *testing.T, cfg *config.Config) map[string]any {
 		// Scalar, not a map: an off-by-one in the NAT64 auto-assign branch
 		// would leave every map above identical while the next pool allocated
 		// collides with an existing one.
-		"NextPoolID": result.NextPoolID,
+		"NextPoolID": result.nextPoolID,
 	}
 }
 

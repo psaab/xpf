@@ -1125,7 +1125,7 @@ func unarmedFromZoneMaps(t *testing.T, cfg *config.Config) []string {
 	t.Helper()
 	result := &CompileResult{
 		ZoneIDs:             make(map[string]uint32),
-		ScreenIDs:           make(map[string]uint16),
+		screenIDs:           make(map[string]uint16),
 		ifCache:             make(map[string]*net.Interface),
 		rxTagStripOffCache:  make(map[string]bool),
 		ethtoolApplied:      make(map[string]bool),

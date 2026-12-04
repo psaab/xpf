@@ -108,7 +108,7 @@ func compilePoolIDs(t *testing.T, cfg *config.Config) *CompileResult {
 // collidingIDs reports pool ids held by more than one pool.
 func collidingIDs(result *CompileResult) map[uint8][]string {
 	byID := map[uint8][]string{}
-	for name, id := range result.PoolIDs {
+	for name, id := range result.poolIDs {
 		byID[id] = append(byID[id], name)
 	}
 	out := map[uint8][]string{}
@@ -125,8 +125,8 @@ func collidingIDs(result *CompileResult) map[uint8][]string {
 // never having produced a contested id.
 func TestPoolIDsAreDistinctAtNormalScale_8597(t *testing.T) {
 	result := compilePoolIDs(t, manyPoolCfg(40))
-	if len(result.PoolIDs) != 40 {
-		t.Fatalf("PoolIDs has %d entries, want 40 — the fixture did not assign", len(result.PoolIDs))
+	if len(result.poolIDs) != 40 {
+		t.Fatalf("poolIDs has %d entries, want 40 — the fixture did not assign", len(result.poolIDs))
 	}
 	if c := collidingIDs(result); len(c) != 0 {
 		t.Fatalf("40 pools already collide: %v", c)
@@ -134,7 +134,7 @@ func TestPoolIDsAreDistinctAtNormalScale_8597(t *testing.T) {
 	// 40 > MAX_NAT_POOLS deliberately: the legacy map's 32-slot ABI is NOT a
 	// limit on the numbering, and a fix that capped the allocator there would
 	// break this config, which forwards correctly today.
-	if uint32(len(result.PoolIDs)) <= userspaceShimMaxNATPools {
+	if uint32(len(result.poolIDs)) <= userspaceShimMaxNATPools {
 		t.Fatalf("this cell is meant to exceed the legacy map cap (%d) and does not",
 			userspaceShimMaxNATPools)
 	}
@@ -146,8 +146,8 @@ func TestPoolIDsAreDistinctAtNormalScale_8597(t *testing.T) {
 // hand out ids already in use.
 func TestPoolIDsSaturateRatherThanWrap_8597(t *testing.T) {
 	result := compilePoolIDs(t, manyPoolCfg(260))
-	if len(result.PoolIDs) != 260 {
-		t.Fatalf("PoolIDs has %d entries, want 260", len(result.PoolIDs))
+	if len(result.poolIDs) != 260 {
+		t.Fatalf("poolIDs has %d entries, want 260", len(result.poolIDs))
 	}
 
 	// Saturation aliases the LAST id and nothing else: the 256 pools that fit
@@ -172,10 +172,10 @@ func TestPoolIDsSaturateRatherThanWrap_8597(t *testing.T) {
 
 	// And the cursor compileNAT64 continues from must not have wrapped behind
 	// the ids already handed out.
-	if result.NextPoolID != maxSourceNATPoolID {
-		t.Errorf("NextPoolID=%d, want %d: a wrapped cursor gives compileNAT64's "+
+	if result.nextPoolID != maxSourceNATPoolID {
+		t.Errorf("nextPoolID=%d, want %d: a wrapped cursor gives compileNAT64's "+
 			"auto-assign branch an id another pool already holds (#8597 K75)",
-			result.NextPoolID, maxSourceNATPoolID)
+			result.nextPoolID, maxSourceNATPoolID)
 	}
 }
 
@@ -199,9 +199,9 @@ func TestNAT64AutoAssignAlsoSaturates_8597(t *testing.T) {
 	if err := compileNAT(idProbeDP{}, cfg, result); err != nil {
 		t.Fatalf("compileNAT: %v", err)
 	}
-	before := result.NextPoolID
+	before := result.nextPoolID
 	if before != maxSourceNATPoolID {
-		t.Fatalf("the SNAT phase left NextPoolID at %d, want the saturated %d — "+
+		t.Fatalf("the SNAT phase left nextPoolID at %d, want the saturated %d — "+
 			"this cell needs the cursor AT the boundary or it measures nothing",
 			before, maxSourceNATPoolID)
 	}
@@ -209,13 +209,13 @@ func TestNAT64AutoAssignAlsoSaturates_8597(t *testing.T) {
 		t.Fatalf("compileNAT64: %v", err)
 	}
 
-	if _, ok := result.PoolIDs["nat64pool"]; !ok {
+	if _, ok := result.poolIDs["nat64pool"]; !ok {
 		t.Fatal("the auto-assign branch did not run — non-vacuity check")
 	}
-	if result.NextPoolID != maxSourceNATPoolID {
-		t.Errorf("NextPoolID=%d after the NAT64 auto-assign, want %d. The cursor "+
+	if result.nextPoolID != maxSourceNATPoolID {
+		t.Errorf("nextPoolID=%d after the NAT64 auto-assign, want %d. The cursor "+
 			"wrapped at the second allocation site, so the next pool numbered "+
 			"anywhere starts back at 0 over ids already handed out (#8597 K75)",
-			result.NextPoolID, maxSourceNATPoolID)
+			result.nextPoolID, maxSourceNATPoolID)
 	}
 }

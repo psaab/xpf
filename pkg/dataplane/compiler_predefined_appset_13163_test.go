@@ -57,7 +57,7 @@ func TestCompilePoliciesPredefinedAppSetParity13163(t *testing.T) {
 	}
 	res := &CompileResult{
 		ZoneIDs: map[string]uint32{"trust": 1, "untrust": 2},
-		AddrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID),
+		addrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID),
 		PolicyNames: make(map[uint32]string),
 	}
 	dp := &d13163DP{}

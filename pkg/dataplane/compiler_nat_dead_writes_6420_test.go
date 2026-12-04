@@ -216,19 +216,21 @@ func TestNATCompilerCallsNoDataplaneNATWriter_6420(t *testing.T) {
 			// preserve: each escapes compileNAT and is read by an operator
 			// surface or a later phase.
 			//
-			//   PoolIDs        -> ApplyResult -> `show security nat source pool`,
-			//                     the REST/gRPC pool views, the pool metrics; and
-			//                     pool-nat64 proves compileNAT64's auto-assign
-			//                     branch ran off result.NextPoolID.
+			//   poolIDs        -> compile-internal source-NAT pool numbering
+			//                     (unexported on CompileResult, omitted from
+			//                     ApplyResult, #17310); pool-nat64 proves
+			//                     compileNAT64's auto-assign branch ran off
+			//                     result.nextPoolID.
 			//   NATCounterIDs  -> the userspace config snapshot's per-rule
 			//                     translation hit counter IDs, read back by every
 			//                     operator NAT surface. Both SNAT and static-NAT
 			//                     keys, i.e. compileNAT AND compileStaticNAT.
-			//   AddrIDs        -> resolveSNATMatchAddr's implicit address-book
+			//   addrIDs        -> compile-internal scratch holding
+			//                     resolveSNATMatchAddr's implicit address-book
 			//                     entry for an SNAT match CIDR.
 			for _, want := range []string{"pool-a", "pool-b", "pool-v6", "pool-nat64"} {
-				if _, ok := result.PoolIDs[want]; !ok {
-					t.Errorf("NAT pool %q is absent from result.PoolIDs — either the "+
+				if _, ok := result.poolIDs[want]; !ok {
+					t.Errorf("NAT pool %q is absent from result.poolIDs — either the "+
 						"fixture stopped reaching the NAT phases (making the "+
 						"tripwire assertion above vacuous) or the deletion took the "+
 						"pool numbering with it", want)
@@ -245,10 +247,10 @@ func TestNATCompilerCallsNoDataplaneNATWriter_6420(t *testing.T) {
 						"with is part of the KEPT half of #6420", want, id, ok)
 				}
 			}
-			if _, ok := result.AddrIDs["_snat_match_10.1.0.0/16"]; !ok {
+			if _, ok := result.addrIDs["_snat_match_10.1.0.0/16"]; !ok {
 				t.Error("the implicit \"_snat_match_10.1.0.0/16\" address-book entry " +
 					"is absent — resolveSNATMatchAddr's contribution to " +
-					"result.AddrIDs is part of the KEPT half of #6420")
+					"result.addrIDs is part of the KEPT half of #6420")
 			}
 		})
 	}

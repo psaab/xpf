@@ -76,8 +76,8 @@ func TestCompileNAT64PoisonedPoolRejected14679(t *testing.T) {
 			if err != nil {
 				t.Fatalf("compileNAT64 must warn-and-skip poisoned NAT64 pool %v (#16422), got: %v", tc.addrs, err)
 			}
-			if _, ok := result.PoolIDs["p1"]; ok {
-				t.Fatalf("poisoned pool p1 must not receive a pool ID, got %v", result.PoolIDs)
+			if _, ok := result.poolIDs["p1"]; ok {
+				t.Fatalf("poisoned pool p1 must not receive a pool ID, got %v", result.poolIDs)
 			}
 			// Nothing registered for the poisoned pool.
 			for _, a := range []string{"203.0.113.7", "203.0.113.0"} {

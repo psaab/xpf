@@ -24,13 +24,12 @@ import (
 // `showNATSourcePool` and the first leg reds.
 type recycleScanCLIDP struct {
 	*dataplane.Manager
-	poolIDs map[string]uint8
-	status  dpuserspace.ProcessStatus
+	status dpuserspace.ProcessStatus
 }
 
 func (d *recycleScanCLIDP) IsLoaded() bool { return true }
 func (d *recycleScanCLIDP) LastApplyResult() *dataplane.ApplyResult {
-	return &dataplane.ApplyResult{PoolIDs: d.poolIDs}
+	return &dataplane.ApplyResult{}
 }
 func (d *recycleScanCLIDP) ReadNATPortCounter(uint32) (uint64, error) { return 0, nil }
 func (d *recycleScanCLIDP) Status() (dpuserspace.ProcessStatus, error) {
@@ -41,7 +40,6 @@ func recycleScanCLI(pool dpuserspace.SourceNATPoolStatus) *CLI {
 	return &CLI{
 		dp: &recycleScanCLIDP{
 			Manager: dataplane.New(),
-			poolIDs: map[string]uint8{"p1": 0},
 			status: dpuserspace.ProcessStatus{
 				SourceNATPools: []dpuserspace.SourceNATPoolStatus{pool},
 			},

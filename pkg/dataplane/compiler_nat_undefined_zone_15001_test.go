@@ -107,7 +107,7 @@ func TestCompileNATDefinedZonePrePassControl15001(t *testing.T) {
 	if err := validateBeforeMutateWithResult(discardingDataPlane{}, cfg, result); err != nil {
 		t.Fatalf("pre-pass rejected defined-zone control: %v", err)
 	}
-	if _, ok := result.PoolIDs["pool1"]; !ok {
-		t.Fatalf("defined-zone control did not compile pool1: PoolIDs=%v", result.PoolIDs)
+	if _, ok := result.poolIDs["pool1"]; !ok {
+		t.Fatalf("defined-zone control did not compile pool1: poolIDs=%v", result.poolIDs)
 	}
 }

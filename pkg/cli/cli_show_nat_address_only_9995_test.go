@@ -20,25 +20,19 @@ import (
 
 type addrOnlyCLIDP9995 struct {
 	*dataplane.Manager
-	poolIDs map[string]uint8
-	status  dpuserspace.ProcessStatus
+	status dpuserspace.ProcessStatus
 }
 
 func (d *addrOnlyCLIDP9995) IsLoaded() bool { return true }
 func (d *addrOnlyCLIDP9995) LastApplyResult() *dataplane.ApplyResult {
-	return &dataplane.ApplyResult{PoolIDs: d.poolIDs}
+	return &dataplane.ApplyResult{}
 }
 func (d *addrOnlyCLIDP9995) ReadNATPortCounter(uint32) (uint64, error)  { return 0, nil }
 func (d *addrOnlyCLIDP9995) Status() (dpuserspace.ProcessStatus, error) { return d.status, nil }
 
 func addrOnlyCLI9995(pools ...dpuserspace.SourceNATPoolStatus) *CLI {
-	ids := map[string]uint8{}
-	for i, p := range pools {
-		ids[p.PoolName] = uint8(i)
-	}
 	return &CLI{dp: &addrOnlyCLIDP9995{
 		Manager: dataplane.New(),
-		poolIDs: ids,
 		status:  dpuserspace.ProcessStatus{SourceNATPools: pools},
 	}}
 }

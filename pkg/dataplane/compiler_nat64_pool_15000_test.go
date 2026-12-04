@@ -29,7 +29,7 @@ func TestCompileNAT64UndefinedPoolWarnSkips15000(t *testing.T) {
 	if err := compileNAT64(discardingDataPlane{}, cfg, result); err != nil {
 		t.Fatalf("compileNAT64 must warn-skip undefined pool, got error: %v", err)
 	}
-	if _, ok := result.PoolIDs["missing-pool"]; ok {
+	if _, ok := result.poolIDs["missing-pool"]; ok {
 		t.Fatalf("undefined pool must not be assigned an ID")
 	}
 }
@@ -55,10 +55,10 @@ func TestValidateBeforeMutateUndefinedNAT64Pool15000(t *testing.T) {
 	if err := validateBeforeMutateWithResult(discardingDataPlane{}, cfg, result); err != nil {
 		t.Fatalf("validateBeforeMutate must return nil for undefined NAT64 pool, got: %v", err)
 	}
-	if _, ok := result.PoolIDs["p64"]; !ok {
-		t.Fatalf("defined-pool rule-set must still be compiled, PoolIDs=%v", result.PoolIDs)
+	if _, ok := result.poolIDs["p64"]; !ok {
+		t.Fatalf("defined-pool rule-set must still be compiled, poolIDs=%v", result.poolIDs)
 	}
-	if _, ok := result.PoolIDs["missing-pool"]; ok {
+	if _, ok := result.poolIDs["missing-pool"]; ok {
 		t.Fatalf("missing pool must not get an ID")
 	}
 }
@@ -72,7 +72,7 @@ func TestCompileNAT64DefinedPoolControl15000(t *testing.T) {
 	if err := compileNAT64(discardingDataPlane{}, cfg, result); err != nil {
 		t.Fatalf("defined pool must compile: %v", err)
 	}
-	if _, ok := result.PoolIDs["p64"]; !ok {
-		t.Fatalf("defined pool must be auto-assigned, PoolIDs=%v", result.PoolIDs)
+	if _, ok := result.poolIDs["p64"]; !ok {
+		t.Fatalf("defined pool must be auto-assigned, poolIDs=%v", result.poolIDs)
 	}
 }

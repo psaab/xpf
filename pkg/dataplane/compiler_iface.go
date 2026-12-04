@@ -847,7 +847,7 @@ func buildZoneConfig(zone *config.ZoneConfig, name string, zid uint32, result *C
 
 	// Look up screen profile ID for this zone (0 when absent/undefined).
 	if zone.ScreenProfile != "" && !zone.DroppedEnforcementChild {
-		if sid, ok := result.ScreenIDs[zone.ScreenProfile]; ok {
+		if sid, ok := result.screenIDs[zone.ScreenProfile]; ok {
 			zc.ScreenProfileID = sid
 			slog.Info("zone screen profile assigned",
 				"zone", name, "screen", zone.ScreenProfile, "id", sid)
@@ -2769,7 +2769,7 @@ func applyTunnelHostInbound(dp DataPlane, cfg *config.Config, result *CompileRes
 func compileScreenProfiles(dp DataPlane, cfg *config.Config, result *CompileResult) error {
 	var maxScreenID uint32
 	for name, profile := range cfg.Security.Screen {
-		sid, ok := result.ScreenIDs[name]
+		sid, ok := result.screenIDs[name]
 		if !ok {
 			continue
 		}

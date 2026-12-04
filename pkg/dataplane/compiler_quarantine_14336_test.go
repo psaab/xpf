@@ -68,7 +68,7 @@ func TestCompilePolicies_SkipsQuarantinedZoneStanzas(t *testing.T) {
 	if _, ok := config.ZoneQuarantineExclusionsForConfig(cfg)[colliding]; !ok {
 		t.Fatalf("premise: %q not quarantined: %v", colliding, config.ZoneQuarantineExclusionsForConfig(cfg))
 	}
-	res := &CompileResult{ZoneIDs: make(map[string]uint32), AddrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
+	res := &CompileResult{ZoneIDs: make(map[string]uint32), addrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
 	assignZoneIDs(res, cfg)
 	dp := &quarantinePolicyDP14336{}
 	if err := compilePolicies(dp, cfg, res); err != nil {
@@ -110,8 +110,8 @@ func TestCompilePolicies_SkipsQuarantinedZoneStanzas(t *testing.T) {
 	if res.PolicyScheduleRuleSlots[1].PolicySetID != 2 || res.PolicyScheduleRuleSlots[1].RuleID != 1 { // #16560 contiguous: survivor occupies ID 0, after is ID 1
 		t.Fatalf("after schedule slot shifted: %+v", res.PolicyScheduleRuleSlots[1])
 	}
-	if res.PolicySets != 2 {
-		t.Fatalf("PolicySets=%d want 2", res.PolicySets)
+	if res.policySets != 2 {
+		t.Fatalf("policySets=%d want 2", res.policySets)
 	}
 	// Reserved sentinels must NOT be treated as quarantined: wildcard + host survive.
 	cfg2 := &config.Config{}
@@ -120,7 +120,7 @@ func TestCompilePolicies_SkipsQuarantinedZoneStanzas(t *testing.T) {
 		{FromZone: "any", ToZone: "untrust", Policies: []*config.Policy{mkPol("wild")}},
 		{FromZone: "trust", ToZone: "junos-host", Policies: []*config.Policy{mkPol("host")}},
 	}
-	res2 := &CompileResult{ZoneIDs: make(map[string]uint32), AddrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
+	res2 := &CompileResult{ZoneIDs: make(map[string]uint32), addrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
 	assignZoneIDs(res2, cfg2)
 	dp2 := &quarantinePolicyDP14336{}
 	if err := compilePolicies(dp2, cfg2, res2); err != nil {
@@ -135,7 +135,7 @@ func TestCompilePolicies_SkipsQuarantinedZoneStanzas(t *testing.T) {
 	cfg3 := &config.Config{}
 	cfg3.Security.Zones = map[string]*config.ZoneConfig{"trust": {Name: "trust"}, "untrust": {Name: "untrust"}}
 	cfg3.Security.Policies = []*config.ZonePairPolicies{{FromZone: "trust", ToZone: "nope", Policies: []*config.Policy{mkPol("x")}}}
-	res3 := &CompileResult{ZoneIDs: make(map[string]uint32), AddrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
+	res3 := &CompileResult{ZoneIDs: make(map[string]uint32), addrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
 	assignZoneIDs(res3, cfg3)
 	dp3 := &quarantinePolicyDP14336{}
 	if err := compilePolicies(dp3, cfg3, res3); err != nil {
@@ -148,7 +148,7 @@ func TestCompilePolicies_SkipsQuarantinedZoneStanzas(t *testing.T) {
 	cfg4 := &config.Config{}
 	cfg4.Security.Zones = map[string]*config.ZoneConfig{"trust": {Name: "trust"}, "untrust": {Name: "untrust"}}
 	cfg4.Security.Policies = []*config.ZonePairPolicies{{FromZone: "trust", ToZone: "untrust", Policies: big}}
-	res4 := &CompileResult{ZoneIDs: make(map[string]uint32), AddrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
+	res4 := &CompileResult{ZoneIDs: make(map[string]uint32), addrIDs: make(map[string]uint32), AppIDs: make(map[string]config.AssignedAppID)}
 	assignZoneIDs(res4, cfg4)
 	if err := compilePolicies(&quarantinePolicyDP14336{}, cfg4, res4); err != nil {
 		t.Fatalf("non-quarantined >256 must compile (#16560): %v", err)

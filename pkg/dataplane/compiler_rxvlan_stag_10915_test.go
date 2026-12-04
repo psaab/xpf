@@ -184,7 +184,7 @@ func TestRxVlanStagHwParseFailClosedWiredIntoCompile_10915(t *testing.T) {
 	}
 	result := &CompileResult{
 		ZoneIDs:             map[string]uint32{"trust": 1},
-		ScreenIDs:           make(map[string]uint16),
+		screenIDs:           make(map[string]uint16),
 		rxTagStripOffCache:  make(map[string]bool),
 		ifCache:             make(map[string]*net.Interface),
 		ethtoolApplied:      make(map[string]bool),

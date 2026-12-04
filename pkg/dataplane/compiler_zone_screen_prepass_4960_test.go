@@ -205,19 +205,19 @@ func TestScreenIDsKeySetMirrorsConfig_4960(t *testing.T) {
 			result := newValidationResult()
 			assignScreenIDs(result, cfg)
 
-			if len(result.ScreenIDs) != len(cfg.Security.Screen) {
-				t.Fatalf("ScreenIDs has %d entries, cfg.Security.Screen has %d — the "+
+			if len(result.screenIDs) != len(cfg.Security.Screen) {
+				t.Fatalf("screenIDs has %d entries, cfg.Security.Screen has %d — the "+
 					"two key sets have diverged (#6894 r5 F2)",
-					len(result.ScreenIDs), len(cfg.Security.Screen))
+					len(result.screenIDs), len(cfg.Security.Screen))
 			}
 			for name := range cfg.Security.Screen {
-				if _, ok := result.ScreenIDs[name]; !ok {
-					t.Errorf("profile %q is in cfg.Security.Screen but not ScreenIDs (#6894 r5 F2)", name)
+				if _, ok := result.screenIDs[name]; !ok {
+					t.Errorf("profile %q is in cfg.Security.Screen but not screenIDs (#6894 r5 F2)", name)
 				}
 			}
-			for name := range result.ScreenIDs {
+			for name := range result.screenIDs {
 				if _, ok := cfg.Security.Screen[name]; !ok {
-					t.Errorf("ScreenIDs carries %q, which cfg.Security.Screen does not (#6894 r5 F2)", name)
+					t.Errorf("screenIDs carries %q, which cfg.Security.Screen does not (#6894 r5 F2)", name)
 				}
 			}
 		})
@@ -248,7 +248,7 @@ func TestCompileZonesToleratesStaleScreenRefWithZeroID_17316(t *testing.T) {
 	if _, err := programZoneMaps(dp, cfg, result); err != nil {
 		t.Fatalf("programZoneMaps aborted on a dangling zone->screen reference (#17316): %v", err)
 	}
-	goodID := result.ScreenIDs["sp-good-4960"]
+	goodID := result.screenIDs["sp-good-4960"]
 	if goodID == 0 {
 		t.Fatal("premise: assignScreenIDs assigned 0 to sp-good-4960")
 	}

@@ -57,12 +57,12 @@ func TestCompileAddressBookCrossKindSetMemberOrderIndependent12233(t *testing.T)
 			if err := compileAddressBook(dp, cfg, result); err != nil {
 				t.Fatalf("compileAddressBook: %v", err)
 			}
-			if len(result.AddrIDs) != len(tc.wantIDs) {
-				t.Fatalf("AddrIDs = %v, want exactly %v", result.AddrIDs, tc.wantIDs)
+			if len(result.addrIDs) != len(tc.wantIDs) {
+				t.Fatalf("addrIDs = %v, want exactly %v", result.addrIDs, tc.wantIDs)
 			}
 			for name, want := range tc.wantIDs {
-				if got := result.AddrIDs[name]; got != want {
-					t.Errorf("AddrIDs[%q] = %d, want %d; all IDs: %v", name, got, want, result.AddrIDs)
+				if got := result.addrIDs[name]; got != want {
+					t.Errorf("addrIDs[%q] = %d, want %d; all IDs: %v", name, got, want, result.addrIDs)
 				}
 			}
 			if len(dp.memberships) != len(tc.wantMembership) {

@@ -118,12 +118,12 @@ type ApplyResult struct {
 	ZoneIDs           map[string]uint32
 	ManagedInterfaces []networkd.InterfaceConfig
 	FilterIDs         map[string]uint32
-	FilterSpans       map[string]FilterCounterSpan
 	NATCounterIDs     map[string]uint32
 
-	// Display metadata carried from CompileResult so callers can migrate from
-	// LastCompileResult() to LastApplyResult() without losing runtime lookups.
-	PoolIDs     map[string]uint8                // NAT pool name -> pool ID (0-based)
+	// Display metadata carried from CompileResult for runtime name lookups
+	// through LastApplyResult(). Compile-internal scratch maps (including NAT
+	// pool IDs and filter counter spans) are intentionally omitted (#17310);
+	// operator NAT pool surfaces read helper live status by pool name (#8606).
 	PolicyNames map[uint32]string               // rule_id -> policy path (zone/policy or global/policy)
 	AppNames    map[config.AssignedAppID]string // app_id -> application name (structured logging)
 
@@ -254,10 +254,8 @@ func ApplyResultFromCompileResult(result *CompileResult) *ApplyResult {
 		ZoneIDs:                 maps.Clone(result.ZoneIDs),
 		ManagedInterfaces:       cloneManagedInterfaces(result.ManagedInterfaces),
 		FilterIDs:               maps.Clone(result.FilterIDs),
-		FilterSpans:             maps.Clone(result.FilterSpans),
 		NATCounterIDs:           make(map[string]uint32, len(result.NATCounterIDs)),
 		Capabilities:            Capabilities{ForwardingSupported: true},
-		PoolIDs:                 maps.Clone(result.PoolIDs),
 		PolicyNames:             maps.Clone(result.PolicyNames),
 		AppNames:                maps.Clone(result.AppNames),
 		PolicyScheduleRuleSlots: slices.Clone(result.PolicyScheduleRuleSlots),
@@ -283,10 +281,8 @@ func (r *ApplyResult) Clone() *ApplyResult {
 	out.ZoneIDs = maps.Clone(r.ZoneIDs)
 	out.ManagedInterfaces = cloneManagedInterfaces(r.ManagedInterfaces)
 	out.FilterIDs = maps.Clone(r.FilterIDs)
-	out.FilterSpans = maps.Clone(r.FilterSpans)
 	out.NATCounterIDs = maps.Clone(r.NATCounterIDs)
 	out.Capabilities.UnsupportedReasons = slices.Clone(r.Capabilities.UnsupportedReasons)
-	out.PoolIDs = maps.Clone(r.PoolIDs)
 	out.PolicyNames = maps.Clone(r.PolicyNames)
 	out.AppNames = maps.Clone(r.AppNames)
 	out.PolicyScheduleRuleSlots = slices.Clone(r.PolicyScheduleRuleSlots)

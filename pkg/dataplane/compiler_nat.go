@@ -33,13 +33,13 @@ func resolveSNATMatchAddr(dp DataPlane, cidr string, result *CompileResult) (uin
 
 	// Create implicit address-book entry (LPM trie handles deduplication)
 	synthName := "_snat_match_" + cidr
-	if id, ok := result.AddrIDs[synthName]; ok {
+	if id, ok := result.addrIDs[synthName]; ok {
 		return id, nil
 	}
 
 	addrID := result.nextAddrID
 	result.nextAddrID++
-	result.AddrIDs[synthName] = addrID
+	result.addrIDs[synthName] = addrID
 
 	if err := dp.SetAddressBookEntry(cidr, addrID); err != nil {
 		return 0, fmt.Errorf("set implicit address %s: %w", cidr, err)
@@ -271,24 +271,20 @@ const maxSourceNATPoolID uint8 = 255
 //
 // What escapes this function, i.e. what it exists for after #6420:
 //
-//   - result.PoolIDs / result.NextPoolID — the source-NAT pool numbering that
-//     compileNAT64's auto-assign branch continues from.
-//
-//     THIS USED TO SAY the operator surfaces read the numbering back through
-//     ApplyResult (`show security nat source pool`, the REST/gRPC pool views,
-//     the Prometheus pool metrics). They do not, and have not since #8606
-//     moved every one of them to the helper's live pool status keyed by pool
-//     NAME. Measured for #8597 K75: outside pkg/dataplane the only mentions of
-//     PoolIDs are the two maps.Clone calls in apply.go that copy it into
-//     ApplyResult, and nothing reads it there. Corrected rather than deleted,
-//     because the numbering IS still assigned and still feeds compileNAT64.
+//   - result.poolIDs / result.nextPoolID — compile-internal source-NAT pool
+//     numbering that compileNAT64's auto-assign branch continues from.
+//     Unexported on CompileResult and omitted from ApplyResult (#17310):
+//     operator surfaces (`show security nat source pool`, REST/gRPC pool
+//     views, Prometheus pool metrics) read helper live pool status keyed by
+//     pool NAME since #8606 and never consult pool IDs.
 //
 //   - result.NATCounterIDs — the per-rule translation hit counter IDs stamped
 //     onto the userspace config snapshot (buildSnapshotWithSchedulerStateAnd-
 //     NATCounters) and read back by every operator NAT surface.
 //
-//   - result.AddrIDs / result.nextAddrID — the implicit "_snat_match_<cidr>"
-//     address-book entries resolveSNATMatchAddr synthesizes.
+//   - result.addrIDs / result.nextAddrID — compile-internal scratch holding
+//     the implicit "_snat_match_<cidr>" address-book entries
+//     resolveSNATMatchAddr synthesizes.
 //
 //   - the persistent-NAT table (dp.GetPersistentNAT), which
 //     `show security nat source persistent-nat-table` reads. This is the
@@ -550,7 +546,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 				}
 
 				// Interface pools are anonymous: they consume a pool ID but are
-				// never named in result.PoolIDs.
+				// never named in result.poolIDs.
 				curPoolID = poolID
 				poolID++
 			} else {
@@ -572,14 +568,14 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 
 				// Check if pool was already compiled — skip the reparse.
 				if compiledPools[pool.Name] {
-					curPoolID = result.PoolIDs[pool.Name]
+					curPoolID = result.poolIDs[pool.Name]
 				} else {
 					// First encounter: assign ID, parse addresses.
-					if existingID, exists := result.PoolIDs[pool.Name]; exists {
+					if existingID, exists := result.poolIDs[pool.Name]; exists {
 						curPoolID = existingID
 					} else {
 						curPoolID = poolID
-						result.PoolIDs[pool.Name] = curPoolID
+						result.poolIDs[pool.Name] = curPoolID
 						poolID = nextSourceNATPoolID(poolID, pool.Name)
 					}
 
@@ -618,7 +614,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 			}
 
 			// Resolve SNAT match addresses (supports bracket lists). Each
-			// distinct CIDR gets an implicit address-book ID in result.AddrIDs.
+			// distinct CIDR gets an implicit address-book ID in result.addrIDs.
 			srcAddrs := snatMatchOperands(rule.Match.SourceAddressList())
 			dstAddrs := snatMatchOperands(rule.Match.DestinationAddressList())
 
@@ -692,7 +688,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 
 				// Validate source-address-name if present (config compatibility)
 				for _, name := range rule.Match.SourceAddressNameList() {
-					if _, ok := result.AddrIDs[name]; !ok {
+					if _, ok := result.addrIDs[name]; !ok {
 						compileWarn(dp, "DNAT source-address-name not found in address-book",
 							"rule", rule.Name, "name", name)
 					}
@@ -700,7 +696,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 
 				// #3229: validate destination-address-name (config compat)
 				for _, name := range rule.Match.DestinationAddressNameList() {
-					if _, ok := result.AddrIDs[name]; !ok {
+					if _, ok := result.addrIDs[name]; !ok {
 						compileWarn(dp, "DNAT destination-address-name not found in address-book",
 							"rule", rule.Name, "name", name)
 					}
@@ -794,7 +790,7 @@ func compileNATWithStaging(dp DataPlane, cfg *config.Config, result *CompileResu
 	}
 
 	// Record highest pool ID so compileNAT64 can auto-assign additional pools.
-	result.NextPoolID = poolID
+	result.nextPoolID = poolID
 
 	if ownStaging {
 		staging.commit()
@@ -1115,10 +1111,11 @@ func compileNPTv6(dp DataPlane, cfg *config.Config) error {
 // went with the eBPF dataplane (#1373/#1476/#6420) — SetNAT64Config,
 // SetNAT64Count, SetNATPoolIPV4/V6 and SetNATPoolConfig are `return nil` on the
 // only production compile path (userspaceShimCompileDataplane, loader.go), and
-// the AF_XDP helper builds its NAT64 state from the config snapshot. What still
-// escapes is result.PoolIDs / result.NextPoolID (the pool numbering the
-// operator surfaces read back) plus the prefix and source-pool rejections the
-// #4960 pre-pass surfaces before the first host mutation.
+// the AF_XDP helper builds its NAT64 state from the config snapshot. What
+// remains is the compile-internal result.poolIDs / result.nextPoolID numbering
+// (not exported or projected to ApplyResult; operator surfaces read helper
+// live status by pool name since #8606), persistent-NAT staging, and the
+// prefix/source-pool checks surfaced during compile and the #4960 pre-pass.
 func compileNAT64(dp DataPlane, cfg *config.Config, result *CompileResult) error {
 	return compileNAT64WithStaging(dp, cfg, result, nil)
 }
@@ -1130,7 +1127,7 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 		staging = newNATPersistentStaging(dp)
 	}
 	// When called standalone, stage any SNAT persistent pools already in
-	// PoolIDs so committing does not wipe them. Production passes shared staging.
+	// poolIDs so committing does not wipe them. Production passes shared staging.
 	if ownStaging && staging.pnat != nil {
 		stageExistingSNATPersistentPools14679(dp, cfg, result, staging)
 	}
@@ -1181,7 +1178,7 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 				"rule-set", rs.Name, "prefix", rs.Prefix)
 			continue
 		}
-		if _, pooled := result.PoolIDs[rs.SourcePool]; !pooled {
+		if _, pooled := result.poolIDs[rs.SourcePool]; !pooled {
 			pool, poolExists := cfg.Security.NAT.SourcePools[rs.SourcePool]
 			if !poolExists || pool == nil {
 				compileWarn(dp, "NAT64 rule-set source pool not found, skipping rule-set",
@@ -1198,7 +1195,7 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 		// Look up the source pool ID. If the pool was defined in source NAT
 		// but not referenced by any SNAT rule (e.g. interface-mode rules), we
 		// auto-assign it a pool ID here.
-		poolID, ok := result.PoolIDs[rs.SourcePool]
+		poolID, ok := result.poolIDs[rs.SourcePool]
 		if !ok {
 			pool, poolExists := cfg.Security.NAT.SourcePools[rs.SourcePool]
 			if !poolExists || pool == nil {
@@ -1219,9 +1216,9 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 			// the whole pool, so it has no valid NAT64 addresses.
 			hosts, _ := config.NAT64PoolHostAddresses(pool)
 			// Assign next pool ID (after those used by SNAT).
-			newID := result.NextPoolID
-			result.NextPoolID = nextSourceNATPoolID(result.NextPoolID, pool.Name)
-			result.PoolIDs[pool.Name] = newID
+			newID := result.nextPoolID
+			result.nextPoolID = nextSourceNATPoolID(result.nextPoolID, pool.Name)
+			result.poolIDs[pool.Name] = newID
 			poolID = newID
 
 			if pool.PersistentNAT != nil && staging.pnat != nil && !staging.registered[pool.Name] {
@@ -1244,7 +1241,7 @@ func compileNAT64WithStaging(dp DataPlane, cfg *config.Config, result *CompileRe
 }
 
 // stageExistingSNATPersistentPools14679 stages SNAT pools already numbered in
-// result.PoolIDs for a standalone compileNAT64 commit. It mirrors compileNAT's
+// result.poolIDs for a standalone compileNAT64 commit. It mirrors compileNAT's
 // SNAT registration gate (expanded addresses + aggregate budget, rule-effective
 // persistence with pool fallback).
 func stageExistingSNATPersistentPools14679(dp DataPlane, cfg *config.Config, result *CompileResult, staging *natPersistentStaging) {
@@ -1263,7 +1260,7 @@ func stageExistingSNATPersistentPools14679(dp DataPlane, cfg *config.Config, res
 			if rule == nil || rule.Then.PoolName == "" {
 				continue
 			}
-			if _, numbered := result.PoolIDs[rule.Then.PoolName]; !numbered {
+			if _, numbered := result.poolIDs[rule.Then.PoolName]; !numbered {
 				continue
 			}
 			pool := cfg.Security.NAT.SourcePools[rule.Then.PoolName]
@@ -1287,7 +1284,7 @@ func stageExistingSNATPersistentPools14679(dp DataPlane, cfg *config.Config, res
 			staging.registerPool(pool, effPNAT, expanded, dp)
 		}
 	}
-	for name := range result.PoolIDs {
+	for name := range result.poolIDs {
 		if seenRulePool[name] || staging.registered[name] {
 			continue
 		}

@@ -110,7 +110,7 @@ func TestCompileNATNonZoneSourceNATScopes12525(t *testing.T) {
 			if err != nil {
 				t.Fatalf("compileNAT rejected valid %s source-NAT scope: %v", tc.name, err)
 			}
-			if poolID, ok := result.PoolIDs["pool1"]; !ok || poolID != 0 {
+			if poolID, ok := result.poolIDs["pool1"]; !ok || poolID != 0 {
 				t.Fatalf("pool1 ID = %d (present=%t), want present ID 0 after source-NAT compile", poolID, ok)
 			}
 		})

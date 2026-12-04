@@ -334,8 +334,8 @@ func TestSNATEgressIPDeclaredDotted9821(t *testing.T) {
 	if !found {
 		t.Errorf("no 'SNAT egress IP resolved' record (records: %v)", msgs)
 	}
-	if result.PoolIDs["p1"] != 1 {
-		t.Errorf("following pool p1 id = %d, want 1 (interface rule consumed 0)", result.PoolIDs["p1"])
+	if result.poolIDs["p1"] != 1 {
+		t.Errorf("following pool p1 id = %d, want 1 (interface rule consumed 0)", result.poolIDs["p1"])
 	}
 
 	// Empty variant: nothing resolves → warn + no consumption.
@@ -363,8 +363,8 @@ func TestSNATEgressIPDeclaredDotted9821(t *testing.T) {
 	if !found {
 		t.Errorf("no 'no IP addresses for interface SNAT' record (records: %v)", msgs2)
 	}
-	if result2.PoolIDs["p1"] != 0 {
-		t.Errorf("following pool p1 id = %d, want 0 (empty rule consumes nothing)", result2.PoolIDs["p1"])
+	if result2.poolIDs["p1"] != 0 {
+		t.Errorf("following pool p1 id = %d, want 0 (empty rule consumes nothing)", result2.poolIDs["p1"])
 	}
 }
 

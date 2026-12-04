@@ -60,7 +60,7 @@ func compile13162(t *testing.T, cfg *config.Config) (*dp13162, *CompileResult, e
 	t.Helper()
 	dp := &dp13162{}
 	res := &CompileResult{
-		ZoneIDs: make(map[string]uint32), AddrIDs: make(map[string]uint32),
+		ZoneIDs: make(map[string]uint32), addrIDs: make(map[string]uint32),
 		AppIDs: make(map[string]config.AssignedAppID), implicitSets: make(map[string]uint32),
 		nextAddrID: 1,
 	}
@@ -152,11 +152,11 @@ func TestCompilePoliciesAddressTokens13162(t *testing.T) {
 		t.Fatalf("family wildcard with address book: %v", err)
 	}
 	setID := dp.rules[0].SrcAddrID
-	if !has13162Membership(dp.members, res.AddrIDs["private-v4"], setID) {
-		t.Errorf("IPv4 wildcard set %d omits more-specific v4 book ID %d", setID, res.AddrIDs["private-v4"])
+	if !has13162Membership(dp.members, res.addrIDs["private-v4"], setID) {
+		t.Errorf("IPv4 wildcard set %d omits more-specific v4 book ID %d", setID, res.addrIDs["private-v4"])
 	}
-	if has13162Membership(dp.members, res.AddrIDs["private-v6"], setID) {
-		t.Errorf("IPv4 wildcard set %d includes IPv6 book ID %d", setID, res.AddrIDs["private-v6"])
+	if has13162Membership(dp.members, res.addrIDs["private-v6"], setID) {
+		t.Errorf("IPv4 wildcard set %d includes IPv6 book ID %d", setID, res.addrIDs["private-v6"])
 	}
 	global := cfg13162("any-ipv4", "any")
 	global.Security.GlobalPolicies = global.Security.Policies[0].Policies

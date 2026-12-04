@@ -687,8 +687,8 @@ func TestLo0FilterIDResolution(t *testing.T) {
 	// and that the sentinel value is used when no filter is configured.
 
 	result := &CompileResult{
-		Lo0FilterV4: 0xFFFFFFFF, // sentinel: no filter
-		Lo0FilterV6: 0xFFFFFFFF,
+		lo0FilterV4: 0xFFFFFFFF, // sentinel: no filter
+		lo0FilterV6: 0xFFFFFFFF,
 	}
 
 	// Simulate filter ID assignment (what compileFirewallFilters does)
@@ -706,31 +706,31 @@ func TestLo0FilterIDResolution(t *testing.T) {
 	}
 	if cfg.System.Lo0FilterInputV4 != "" {
 		if fid, ok := filterIDs["inet:"+cfg.System.Lo0FilterInputV4]; ok {
-			result.Lo0FilterV4 = fid
+			result.lo0FilterV4 = fid
 		}
 	}
 	if cfg.System.Lo0FilterInputV6 != "" {
 		if fid, ok := filterIDs["inet6:"+cfg.System.Lo0FilterInputV6]; ok {
-			result.Lo0FilterV6 = fid
+			result.lo0FilterV6 = fid
 		}
 	}
 
-	if result.Lo0FilterV4 != 5 {
-		t.Errorf("Lo0FilterV4 = %d, want 5", result.Lo0FilterV4)
+	if result.lo0FilterV4 != 5 {
+		t.Errorf("lo0FilterV4 = %d, want 5", result.lo0FilterV4)
 	}
-	if result.Lo0FilterV6 != 8 {
-		t.Errorf("Lo0FilterV6 = %d, want 8", result.Lo0FilterV6)
+	if result.lo0FilterV6 != 8 {
+		t.Errorf("lo0FilterV6 = %d, want 8", result.lo0FilterV6)
 	}
 
 	// Verify uint32 → uint16 conversion for BPF flow_config
 	var fc FlowConfigValue
-	if result.Lo0FilterV4 != 0xFFFFFFFF {
-		fc.Lo0FilterV4 = uint16(result.Lo0FilterV4)
+	if result.lo0FilterV4 != 0xFFFFFFFF {
+		fc.Lo0FilterV4 = uint16(result.lo0FilterV4)
 	} else {
 		fc.Lo0FilterV4 = Lo0FilterNone
 	}
-	if result.Lo0FilterV6 != 0xFFFFFFFF {
-		fc.Lo0FilterV6 = uint16(result.Lo0FilterV6)
+	if result.lo0FilterV6 != 0xFFFFFFFF {
+		fc.Lo0FilterV6 = uint16(result.lo0FilterV6)
 	} else {
 		fc.Lo0FilterV6 = Lo0FilterNone
 	}
@@ -746,18 +746,18 @@ func TestLo0FilterIDResolution(t *testing.T) {
 func TestLo0FilterIDSentinel(t *testing.T) {
 	// When no lo0 filter is configured, the sentinel 0xFFFF must be used
 	result := &CompileResult{
-		Lo0FilterV4: 0xFFFFFFFF,
-		Lo0FilterV6: 0xFFFFFFFF,
+		lo0FilterV4: 0xFFFFFFFF,
+		lo0FilterV6: 0xFFFFFFFF,
 	}
 
 	var fc FlowConfigValue
-	if result.Lo0FilterV4 != 0xFFFFFFFF {
-		fc.Lo0FilterV4 = uint16(result.Lo0FilterV4)
+	if result.lo0FilterV4 != 0xFFFFFFFF {
+		fc.Lo0FilterV4 = uint16(result.lo0FilterV4)
 	} else {
 		fc.Lo0FilterV4 = Lo0FilterNone
 	}
-	if result.Lo0FilterV6 != 0xFFFFFFFF {
-		fc.Lo0FilterV6 = uint16(result.Lo0FilterV6)
+	if result.lo0FilterV6 != 0xFFFFFFFF {
+		fc.Lo0FilterV6 = uint16(result.lo0FilterV6)
 	} else {
 		fc.Lo0FilterV6 = Lo0FilterNone
 	}
@@ -773,8 +773,8 @@ func TestLo0FilterIDSentinel(t *testing.T) {
 func TestLo0FilterMissingFilterName(t *testing.T) {
 	// If a referenced filter doesn't exist, the sentinel must be preserved
 	result := &CompileResult{
-		Lo0FilterV4: 0xFFFFFFFF,
-		Lo0FilterV6: 0xFFFFFFFF,
+		lo0FilterV4: 0xFFFFFFFF,
+		lo0FilterV6: 0xFFFFFFFF,
 	}
 
 	filterIDs := map[string]uint32{
@@ -788,18 +788,18 @@ func TestLo0FilterMissingFilterName(t *testing.T) {
 	}
 	if cfg.System.Lo0FilterInputV4 != "" {
 		if fid, ok := filterIDs["inet:"+cfg.System.Lo0FilterInputV4]; ok {
-			result.Lo0FilterV4 = fid
+			result.lo0FilterV4 = fid
 		}
 	}
 
 	// Should remain sentinel since filter wasn't found
-	if result.Lo0FilterV4 != 0xFFFFFFFF {
-		t.Errorf("Lo0FilterV4 = 0x%08x, want 0xFFFFFFFF (unresolved)", result.Lo0FilterV4)
+	if result.lo0FilterV4 != 0xFFFFFFFF {
+		t.Errorf("lo0FilterV4 = 0x%08x, want 0xFFFFFFFF (unresolved)", result.lo0FilterV4)
 	}
 
 	var fc FlowConfigValue
-	if result.Lo0FilterV4 != 0xFFFFFFFF {
-		fc.Lo0FilterV4 = uint16(result.Lo0FilterV4)
+	if result.lo0FilterV4 != 0xFFFFFFFF {
+		fc.Lo0FilterV4 = uint16(result.lo0FilterV4)
 	} else {
 		fc.Lo0FilterV4 = Lo0FilterNone
 	}
@@ -970,8 +970,8 @@ func TestZoneScreenCompilationSkipsQuarantinedCollisionLoser_14338(t *testing.T)
 	if !ok {
 		t.Fatalf("survivor zzq17760 was not programmed")
 	}
-	if zc.ScreenProfileID != result.ScreenIDs["good-screen"] {
-		t.Fatalf("survivor ScreenProfileID = %d, want %d", zc.ScreenProfileID, result.ScreenIDs["good-screen"])
+	if zc.ScreenProfileID != result.screenIDs["good-screen"] {
+		t.Fatalf("survivor ScreenProfileID = %d, want %d", zc.ScreenProfileID, result.screenIDs["good-screen"])
 	}
 	foundExcluded := false
 	for _, u := range result.unarmedSurfaces {

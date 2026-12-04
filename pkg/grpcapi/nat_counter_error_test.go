@@ -94,7 +94,7 @@ func TestGetNATPoolStatsFailsOnRuntimeStatusReadError(t *testing.T) {
 		store: newNATPoolStatsGRPCStore(t),
 		dp: &natPortCtrErrGRPCDP{
 			Manager: dataplane.New(),
-			result:  &dataplane.ApplyResult{PoolIDs: map[string]uint8{"p1": 7}},
+			result:  &dataplane.ApplyResult{},
 		},
 	}
 

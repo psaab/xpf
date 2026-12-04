@@ -177,7 +177,7 @@ func TestCollectNATPoolMetricsSkipsNilPool13275(t *testing.T) {
 	}
 	cfg.Security.NAT.SourcePools["zz-nil-pool"] = nil
 	c := newCollector(&Server{store: store})
-	dp := &descriptorCoverageDP{Manager: dataplane.New(), apply: &dataplane.ApplyResult{PoolIDs: map[string]uint8{"p1": 1}}}
+	dp := &descriptorCoverageDP{Manager: dataplane.New(), apply: &dataplane.ApplyResult{}}
 	metrics := metricsNoPanic13275(t, "collectNATPoolMetrics nil pool", func(ch chan<- prometheus.Metric) {
 		c.collectNATPoolMetrics(ch, dp, &dpuserspace.ProcessStatus{})
 	})

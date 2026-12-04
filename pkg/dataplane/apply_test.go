@@ -23,14 +23,8 @@ func TestApplyResultFromCompileResultCarriesDisplayMetadata(t *testing.T) {
 		FilterIDs: map[string]uint32{
 			"inet:edge-in": 3,
 		},
-		FilterSpans: map[string]FilterCounterSpan{
-			"inet:edge-in": {FilterID: 3, RuleStart: 42, RuleCount: 7},
-		},
 		NATCounterIDs: map[string]uint32{
 			"srcnat/rule-a": 9,
-		},
-		PoolIDs: map[string]uint8{
-			"snat-pool": 2,
 		},
 		PolicyNames: map[uint32]string{
 			100: "trust/untrust/allow-all",
@@ -53,17 +47,11 @@ func TestApplyResultFromCompileResultCarriesDisplayMetadata(t *testing.T) {
 	if got := result.ManagedInterfaces[0].Addresses[0]; got != "192.0.2.1/24" {
 		t.Fatalf("ManagedInterfaces[0].Addresses[0] = %q, want 192.0.2.1/24", got)
 	}
-	if got := result.FilterSpans["inet:edge-in"]; got != (FilterCounterSpan{FilterID: 3, RuleStart: 42, RuleCount: 7}) {
-		t.Fatalf("FilterSpans[inet:edge-in] = %+v", got)
-	}
 	if got := result.NATCounterIDs["srcnat/rule-a"]; got != 9 {
 		t.Fatalf("NATCounterIDs[srcnat/rule-a] = %d, want 9", got)
 	}
 	if !result.Capabilities.ForwardingSupported {
 		t.Fatal("Capabilities.ForwardingSupported = false, want true")
-	}
-	if got := result.PoolIDs["snat-pool"]; got != 2 {
-		t.Fatalf("PoolIDs[snat-pool] = %d, want 2", got)
 	}
 	if got := result.PolicyNames[100]; got != "trust/untrust/allow-all" {
 		t.Fatalf("PolicyNames[100] = %q, want trust/untrust/allow-all", got)
@@ -84,9 +72,7 @@ func TestApplyResultFromCompileResultCarriesDisplayMetadata(t *testing.T) {
 	// Mutate source — verify ApplyResult has independent copies.
 	compileResult.ManagedInterfaces[0].Addresses[0] = "198.51.100.1/24"
 	compileResult.FilterIDs["inet:edge-in"] = 99
-	compileResult.FilterSpans["inet:edge-in"] = FilterCounterSpan{}
 	compileResult.NATCounterIDs["srcnat/rule-a"] = 99
-	compileResult.PoolIDs["snat-pool"] = 99
 	compileResult.PolicyNames[100] = "mutated"
 	compileResult.AppNames[5] = "mutated"
 	compileResult.PolicyScheduleRuleSlots[0].PolicyName = "mutated"
@@ -96,14 +82,8 @@ func TestApplyResultFromCompileResultCarriesDisplayMetadata(t *testing.T) {
 	if got := result.ManagedInterfaces[0].Addresses[0]; got != "192.0.2.1/24" {
 		t.Fatalf("ManagedInterfaces nested Addresses was not copied, got %q", got)
 	}
-	if got := result.FilterSpans["inet:edge-in"].RuleStart; got != 42 {
-		t.Fatalf("FilterSpans was not copied, RuleStart = %d", got)
-	}
 	if got := result.NATCounterIDs["srcnat/rule-a"]; got != 9 {
 		t.Fatalf("NATCounterIDs was not copied, got %d", got)
-	}
-	if got := result.PoolIDs["snat-pool"]; got != 2 {
-		t.Fatalf("PoolIDs was not copied, got %d", got)
 	}
 	if got := result.PolicyNames[100]; got != "trust/untrust/allow-all" {
 		t.Fatalf("PolicyNames was not copied, got %q", got)

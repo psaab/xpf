@@ -15,7 +15,7 @@ import (
 // could not be (#6894 r6 F1).
 //
 // The zone -> screen reference is resolved at two sites: against the compiled
-// `result.ScreenIDs` (compiler_iface.go, buildZoneConfig) and against the raw
+// `result.screenIDs` (compiler_iface.go, buildZoneConfig) and against the raw
 // `cfg.Security.Screen` (compiler_iface.go, mapZoneInterface). Neither is
 // independently bound by a test, and the reasoning recorded for why that is
 // acceptable — rather than a coverage hole to fill — is that the two key sets
@@ -33,8 +33,8 @@ import (
 //
 // So bind the structural property the reasoning actually rests on, as far as an
 // AST canary can: that no OTHER function contains a direct index-assignment or
-// `delete` on a `.ScreenIDs` selector. It is satisfied today — compiler.go
-// carries the single `result.ScreenIDs[name] = screenID`, and every other
+// `delete` on a `.screenIDs` selector. It is satisfied today — compiler.go
+// carries the single `result.screenIDs[name] = screenID`, and every other
 // non-test mention is a read.
 //
 // SCOPE, stated because the earlier header overclaimed it (#6894 r8 F4). This
@@ -72,7 +72,7 @@ func TestAssignScreenIDsIsTheSoleWriter_4960(t *testing.T) {
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch st := n.(type) {
 				case *ast.AssignStmt:
-					// `X.ScreenIDs[k] = v` — an index expression on the LHS.
+					// `X.screenIDs[k] = v` — an index expression on the LHS.
 					for _, lhs := range st.Lhs {
 						if isScreenIDsIndex(lhs) {
 							writers[fn.Name.Name] = append(writers[fn.Name.Name],
@@ -80,7 +80,7 @@ func TestAssignScreenIDsIsTheSoleWriter_4960(t *testing.T) {
 						}
 					}
 				case *ast.CallExpr:
-					// `delete(X.ScreenIDs, k)` removes a key — also a write.
+					// `delete(X.screenIDs, k)` removes a key — also a write.
 					if id, ok := st.Fun.(*ast.Ident); ok && id.Name == "delete" &&
 						len(st.Args) == 2 && isScreenIDsSelector(st.Args[0]) {
 						writers[fn.Name.Name] = append(writers[fn.Name.Name],
@@ -100,7 +100,7 @@ func TestAssignScreenIDsIsTheSoleWriter_4960(t *testing.T) {
 			"without this canary noticing", scanned)
 	}
 	if len(writers) == 0 {
-		t.Fatal("found ZERO writes to result.ScreenIDs. Either the map was renamed " +
+		t.Fatal("found ZERO writes to result.screenIDs. Either the map was renamed " +
 			"or the write form changed (an index assignment or a delete); this " +
 			"canary is now blind and must be taught the new shape")
 	}
@@ -112,7 +112,7 @@ func TestAssignScreenIDsIsTheSoleWriter_4960(t *testing.T) {
 	sort.Strings(names)
 
 	if len(names) != 1 || names[0] != "assignScreenIDs" {
-		t.Errorf("result.ScreenIDs is written from %v, expected only assignScreenIDs.\n"+
+		t.Errorf("result.screenIDs is written from %v, expected only assignScreenIDs.\n"+
 			"  sites: %v\n\n"+
 			"A SECOND writer breaks the construction invariant the zone->screen "+
 			"redundancy argument rests on. `assignScreenIDs` builds ScreenIDs by "+
@@ -137,5 +137,5 @@ func isScreenIDsIndex(e ast.Expr) bool {
 
 func isScreenIDsSelector(e ast.Expr) bool {
 	sel, ok := e.(*ast.SelectorExpr)
-	return ok && sel.Sel != nil && sel.Sel.Name == "ScreenIDs"
+	return ok && sel.Sel != nil && sel.Sel.Name == "screenIDs"
 }
