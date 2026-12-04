@@ -210,11 +210,11 @@ test:
 	$(MAKE) test-nftables-kernel || status=$$?; \
 	$(MAKE) go-skip-census || status=$$?; \
 	echo ""; \
-	echo "make test: NOT EXAMINED by this run — the XDP shim's behavioural"; \
-	echo "  coverage (pkg/dataplane/userspace/fragment_disposition_7494_test.go)"; \
-	echo "  SKIPS unprivileged. It is the ONLY behavioural coverage of the shim's"; \
-	echo "  control flow, and the #1864 verifier gate does not substitute: two"; \
-	echo "  distinct WRONG fixes both pass it. Run 'make vm-test-root' in the disposable VM leg (#9052)."; \
+	echo "make test: NOT EXAMINED by this run — the XDP shim's BPF_PROG_TEST_RUN"; \
+	echo "  behavioural suites under pkg/dataplane/userspace/ SKIP unprivileged,"; \
+	echo "  and the #1864 verifier gate does not substitute: wrong control-flow"; \
+	echo "  fixes can still pass verification. Run 'make vm-test-root' in the"; \
+	echo "  disposable VM leg to execute test-shim-run and test-memlock-guards (#9052, #17308)."; \
 	echo "  XFRM lifecycle tests also SKIP if NETLINK_XFRM is unavailable;"; \
 	echo "  vm-test-root runs them with XPF_REQUIRE_XFRM_LIFECYCLE=1 (#10868)."; \
 	exit $$status
@@ -373,42 +373,44 @@ test-memlock-guards:
 # They exist because the #1864 verifier gate is a HEADROOM instrument, not a
 # correctness one: two distinct WRONG implementations of the #7494 fragment fix
 # both pass it, and nothing else in the tree can tell them apart.
+#
+# #7494/#6743-r2-N3/#17308: a hand-kept `-run` predicate or file list drifts
+# silently — new shim test files landed outside both while the leg stayed green.
+# Derive the shim test file set dynamically from `$(SHIM_TEST_DIR)/*_test.go`
+# files that call the BPF_PROG_TEST_RUN helpers (loadUserspaceXDPTestCollection,
+# runUserspaceXDPTestPacket) or ebpf.NewCollection directly
+# (fragment_disposition_7494_test.go), build the exact anchored `-run` regex
+# from their `func Test...` definitions, fail closed if zero files or tests
+# match, and verify every discovered test appears as a plain-text `=== RUN`
+# line (#12599 pins -json=false against GOFLAGS=-json).
+SHIM_TEST_DIR ?= ./pkg/dataplane/userspace
+.PHONY: test-shim-run
 test-shim-run:
 	@if [ "$$(id -u)" != "0" ]; then \
 		echo "test-shim-run: runs only in the disposable VM lane (make vm-test-root); sudo cannot substitute."; \
 		exit 1; \
 	fi
-	# #7494/#6743-r2-N3: a `-run` predicate is a claim about the names of tests
-	# that do not exist yet, and it fails SILENTLY in the only direction that
-	# matters -- a cell whose name stops matching is not skipped-and-reported,
-	# it is invisible. This target shipped with `TestFragment|TestNonFirstFragment`,
-	# which does not match `TestV6...`, so it printed a clean 4/4 while the v6
-	# cells never executed. A bare count cannot catch that either: the regex also
-	# matches unrelated tests in this package (TestFilterSnapshotIsFragmentSerialized),
-	# so the total is inflated by cells from other files. So the check is by NAME:
-	# every `func Test...` in each covered file must appear as a `=== RUN` line.
-	# #9888: the QinQ disposition cells live in their own file and are covered
-	# too — same predicate extension, same by-name census over both files.
-# #10655: S-tag disposition cells execute the retained object and are included
-# in the by-name test census below.
-# #10864: dispatch wiring cells cover the retained object, not just predicate
-# models, and are included in the same census.
-# #11574/#12119: scoped WG admission and interface-NAT control steering run
-# against the retained object; census every test in the shared admission file.
-# #12055: tagged-only VID-0 local destinations must be dropped by the shim
-# before its kernel-local delivery arms; census the whole focused test file.
-# #16038: exhausted ext-chain cells run against the retained object.
-# #12599: the by-name census parses text RUN records, so pin output against GOFLAGS=-json.
-	@out=$$(go test -json=false ./pkg/dataplane/userspace/ -run 'TestV6|TestFragment|TestNonFirstFragment|TestUserspaceXDPExtChainExhaustion|TestUserspaceXDPQinQ|TestUserspaceXDPSTag|TestUserspaceXDPTaggedOnly|TestUserspaceXDPDispatch|TestBuildUserspaceWGZoneAdmission|TestSyncUserspaceWGZoneMaps|TestUserspaceXDPWireGuard' -v -count=1 2>&1); \
+	@files=$$(awk '{ line = $$0; sub(/\/\/.*/, "", line); if (!seen[FILENAME] && line ~ /(loadUserspaceXDPTestCollection|runUserspaceXDPTestPacket|ebpf\.NewCollection)\(/) { seen[FILENAME]=1; print FILENAME } }' "$(SHIM_TEST_DIR)"/*_test.go 2>/dev/null | sort); \
+	if [ -z "$$files" ]; then \
+		echo "test-shim-run: derived NO shim test files from $(SHIM_TEST_DIR)/*_test.go."; \
+		exit 1; \
+	fi; \
+	names=$$(grep -hoE '^func Test[A-Za-z0-9_]+' $$files | sed 's/^func //' | sort -u); \
+	if [ -z "$$names" ]; then \
+		echo "test-shim-run: derived NO Test functions from shim test files."; \
+		exit 1; \
+	fi; \
+	run_re=$$(printf '%s\n' "$$names" | awk 'NR==1{printf "^(%s", $$0} NR>1{printf "|%s", $$0} END{printf ")$$"}'); \
+	out=$$($(GO) test -json=false "$(SHIM_TEST_DIR)" -run "$$run_re" -v -count=1 2>&1); \
 	status=$$?; \
 	echo "$$out"; \
 	missing=''; \
-	for n in $$(grep -hoE '^func Test[A-Za-z0-9_]+' pkg/dataplane/userspace/fragment_disposition_7494_test.go pkg/dataplane/userspace/ext_chain_exhaustion_16038_test.go pkg/dataplane/userspace/qinq_disposition_9888_test.go pkg/dataplane/userspace/stag_disposition_10655_test.go pkg/dataplane/userspace/tagged_only_local_drop_12055_test.go pkg/dataplane/userspace/xdp_shim_dispatch_10864_test.go pkg/dataplane/userspace/wg_zone_admission_11574_test.go | sed 's/^func //'); do \
+	for n in $$names; do \
 		echo "$$out" | grep -q "^=== RUN   $$n$$" || missing="$$missing $$n"; \
 	done; \
 	if [ -n "$$missing" ]; then \
 		echo "test-shim-run: these cells exist but did NOT run:$$missing"; \
-		echo "test-shim-run: the -run predicate has stopped matching them. Widen it or drop it."; \
+		echo "test-shim-run: the derived -run predicate failed to execute them."; \
 		exit 1; \
 	fi; \
 	exit $$status

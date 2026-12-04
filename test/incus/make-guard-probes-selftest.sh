@@ -32,27 +32,23 @@ bad() { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }
 [ -f "$MAKEFILE" ] || { echo "FAIL: Makefile not found: $MAKEFILE"; exit 1; }
 command -v make >/dev/null 2>&1 || { echo "SKIP: make not installed"; exit 77; }
 
-# Fixture PATHs must select the fake go, not an inherited absolute GO:
-# test-memlock-guards invokes $(GO), which `GO ?= go` would otherwise
-# resolve from the environment past the fixture.
+# Pass GO="$FIX/go" explicitly so both an inherited GO env var and
+# Makefile's HOST_BIN_SHIMS PATH prefix (#18038) cannot divert the
+# hermetic fake-go argv probe through testguard-run.sh (#19084).
 unset GO
 
 FIX=$(mktemp -d); trap 'rm -rf "$FIX"' EXIT
 
 # Canned output: every name either leg censuses, derived with the same
-# pipelines the Makefile recipes use, so a renamed guard moves the
-# fixture with the gate instead of silently uncoupling from it.
+# pipelines the Makefile recipes use, so a renamed guard or new shim test
+# file moves the fixture with the gate instead of silently uncoupling from it.
 CANNED="$FIX/canned.txt"
+SHIM_FILES=$(awk '{ line = $0; sub(/\/\/.*/, "", line); if (!seen[FILENAME] && line ~ /(loadUserspaceXDPTestCollection|runUserspaceXDPTestPacket|ebpf\.NewCollection)\(/) { seen[FILENAME]=1; print FILENAME } }' "$ROOT"/pkg/dataplane/userspace/*_test.go | sort)
+[ -n "$SHIM_FILES" ] || { echo "FAIL: derived NO shim test files — fixture would prove nothing"; exit 1; }
 {
 	sed -n 's/.*Test: "\(Test[A-Za-z0-9_]*\)".*/\1/p' "$ROOT/pkg/memlockcensus/registry.go"
-	grep -hoE '^func Test[A-Za-z0-9_]+' \
-		"$ROOT/pkg/dataplane/userspace/fragment_disposition_7494_test.go" \
-		"$ROOT/pkg/dataplane/userspace/qinq_disposition_9888_test.go" \
-		"$ROOT/pkg/dataplane/userspace/stag_disposition_10655_test.go" \
-		"$ROOT/pkg/dataplane/userspace/tagged_only_local_drop_12055_test.go" \
-		"$ROOT/pkg/dataplane/userspace/xdp_shim_dispatch_10864_test.go" \
-		"$ROOT/pkg/dataplane/userspace/wg_zone_admission_11574_test.go" |
-		sed 's/^func //'
+	# shellcheck disable=SC2086
+	grep -hoE '^func Test[A-Za-z0-9_]+' $SHIM_FILES | sed 's/^func //'
 } | sort -u | while IFS= read -r n; do
 	printf '=== RUN   %s\n--- PASS: %s (0.00s)\n' "$n" "$n"
 done > "$CANNED"
@@ -75,6 +71,9 @@ write_fake_go() {
 	else
 		cat > "$1" <<'EOF'
 #!/bin/sh
+if [ -n "${FAKE_GO_ARGV_LOG:-}" ]; then
+	printf '%s\n' "$@" > "$FAKE_GO_ARGV_LOG"
+fi
 found=0
 for arg do
 	[ "$arg" = "-json=false" ] && found=1
@@ -95,16 +94,75 @@ chmod +x "$FIX/id"
 run_leg() {
 	# shellcheck disable=SC1007  # MAKEFLAGS= clears inherited make flags
 	(cd "$ROOT" && CANNED_GO_OUTPUT="$CANNED" GOFLAGS=-json MAKEFLAGS= \
-		PATH="$FIX:$PATH" make "$1" 2>&1)
+		PATH="$FIX:$PATH" make "$1" GO="$FIX/go" 2>&1)
 }
 
 # ── 1. test-shim-run passes -json=false under GOFLAGS=-json ──
 write_fake_go "$FIX/go" check
-out=$(run_leg test-shim-run); rc=$?
+ARGV_LOG="$FIX/shim-argv.txt"
+out=$(FAKE_GO_ARGV_LOG="$ARGV_LOG" run_leg test-shim-run); rc=$?
 if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^=== RUN'; then
 	ok "test-shim-run: -json=false is passed explicitly under GOFLAGS=-json"
 else
 	bad "test-shim-run argv guard expected pass, got $rc: $out"
+fi
+
+# ── 1b. #17308: test-shim-run dynamically discovers shim callers outside the old 7-file list ──
+if grep -q 'TestUserspaceXDPDegradedCtrlDisabledDropsTransit' "$ARGV_LOG" &&
+	grep -q 'TestUserspaceXDPLandSessionMissDropped13953' "$ARGV_LOG" &&
+	grep -q 'TestUserspaceXDPProxyNDP16660' "$ARGV_LOG" &&
+	grep -q 'TestFragmentHarnessInstrumentIsAlive' "$ARGV_LOG"; then
+	ok "test-shim-run: -run regex dynamically covers shim callers across all pkg/dataplane/userspace files"
+else
+	bad "test-shim-run: -run regex missed dynamically discovered shim callers: $(cat "$ARGV_LOG")"
+fi
+
+# ── 1c. #17308: adding a helper-calling test file changes the executed set with NO Makefile edit ──
+SHIM_FX="$FIX/shim-pkg"
+mkdir -p "$SHIM_FX"
+cat > "$SHIM_FX/a_test.go" <<'EOF'
+package userspace
+func TestSyntheticShimAlpha() { _ = loadUserspaceXDPTestCollection(nil) }
+EOF
+cat > "$SHIM_FX/comment_only_test.go" <<'EOF'
+package userspace
+// loadUserspaceXDPTestCollection(nil) — comment mention only, must not be selected
+func TestSyntheticCommentOnly() {}
+EOF
+CANNED_FX="$FIX/canned-fx.txt"
+printf '=== RUN   TestSyntheticShimAlpha\n--- PASS: TestSyntheticShimAlpha (0.00s)\nPASS\n' > "$CANNED_FX"
+ARGV_FX1="$FIX/shim-fx1.txt"
+out=$(cd "$ROOT" && FAKE_GO_ARGV_LOG="$ARGV_FX1" CANNED_GO_OUTPUT="$CANNED_FX" GOFLAGS=-json MAKEFLAGS='' \
+	PATH="$FIX:$PATH" make test-shim-run GO="$FIX/go" SHIM_TEST_DIR="$SHIM_FX" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'TestSyntheticShimAlpha' "$ARGV_FX1" && ! grep -q 'TestSyntheticCommentOnly' "$ARGV_FX1"; then
+	ok "test-shim-run: fixture selects helper caller and excludes comment-only file"
+else
+	bad "test-shim-run: fixture initial discovery failed (rc=$rc): $out"
+fi
+
+cat > "$SHIM_FX/b_test.go" <<'EOF'
+package userspace
+func TestSyntheticShimBeta() { _ = runUserspaceXDPTestPacket(nil, nil, nil) }
+EOF
+printf '=== RUN   TestSyntheticShimBeta\n--- PASS: TestSyntheticShimBeta (0.00s)\n' >> "$CANNED_FX"
+ARGV_FX2="$FIX/shim-fx2.txt"
+out=$(cd "$ROOT" && FAKE_GO_ARGV_LOG="$ARGV_FX2" CANNED_GO_OUTPUT="$CANNED_FX" GOFLAGS=-json MAKEFLAGS='' \
+	PATH="$FIX:$PATH" make test-shim-run GO="$FIX/go" SHIM_TEST_DIR="$SHIM_FX" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'TestSyntheticShimAlpha' "$ARGV_FX2" && grep -q 'TestSyntheticShimBeta' "$ARGV_FX2"; then
+	ok "test-shim-run: adding a runUserspaceXDPTestPacket caller extends -run with no Makefile edit"
+else
+	bad "test-shim-run: adding a second helper-calling file did not extend -run (rc=$rc): $out"
+fi
+
+# ── 1d. #17308: empty shim directory fails closed ──
+EMPTY_FX="$FIX/empty-pkg"
+mkdir -p "$EMPTY_FX"
+out=$(cd "$ROOT" && CANNED_GO_OUTPUT="$CANNED_FX" GOFLAGS=-json MAKEFLAGS='' \
+	PATH="$FIX:$PATH" make test-shim-run GO="$FIX/go" SHIM_TEST_DIR="$EMPTY_FX" 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'derived NO shim test files'; then
+	ok "test-shim-run: fails closed when zero shim test files match"
+else
+	bad "test-shim-run: expected fail-closed on empty shim dir, got rc=$rc: $out"
 fi
 
 # ── 2. test-memlock-guards passes -json=false under GOFLAGS=-json ──
