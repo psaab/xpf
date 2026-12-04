@@ -2666,19 +2666,22 @@ ha_crash_resume_at() {
 			printf '%s,%s\n' "$sec" "$unc"
 		fi
 	else
-		printf '%s\n' "$failover_at_seconds"
+		printf '%s\n' "${failover_at_seconds:-}"
 	fi
 }
-# ha_crash_event_sec <resume_spec> -- #19206: derive the integer --event-sec
-# from floor(T) of ha_crash_resume_at's T[,U] anchor (clamped >= 0), falling
-# back to $failover_at_seconds if unparseable. Keeps the 3 s excused window
-# unwidened while aligning its left edge with iperf3's 1 s reporting buckets so
-# a crash-straddling bucket like [55.001, 56.001] at T=55.036 is not left
-# outside [failover_at_seconds=56, 59].
+# ha_crash_event_sec <resume_spec> [iperf_log] -- #19206: derive --event-sec
+# from ha_crash_resume_at's T[,U] anchor while keeping the 3 s excused window
+# unwidened. When [iperf_log] is readable, aligns E to the iperf3 reporting
+# bucket containing T: first half of [s_k, e_k) -> s_k (covers a straddling
+# crash bucket even with +/- phase jitter), second half -> s_{k+1} (avoids
+# masking a majority pre-crash bucket and preserves full post-crash coverage).
+# Without a matching bucket/log, falls back to half-up round(T) clamped >= 0;
+# on invalid spec, falls back to ${failover_at_seconds:-}.
 ha_crash_event_sec() {
-	local spec="${1:-}" floored
-	if floored=$(python3 -c '
-import math, sys
+	local spec="${1:-}" log_path="${2:-}" aligned
+	if aligned=$(python3 -c '
+import json, math, sys
+
 parts = sys.argv[1].strip().split(",")
 if len(parts) > 2 or any(part == "" for part in parts):
     raise SystemExit(1)
@@ -2686,11 +2689,84 @@ t_lo = float(parts[0])
 unc = float(parts[1]) if len(parts) == 2 else 0.0
 if not math.isfinite(t_lo) or not math.isfinite(unc) or unc < 0.0:
     raise SystemExit(1)
-print(max(0, math.floor(t_lo)))
-' "$spec" 2>/dev/null) && [[ "$floored" =~ ^[0-9]+$ ]]; then
-		printf '%s\n' "$floored"
+
+log_path = sys.argv[2] if len(sys.argv) > 2 else ""
+
+def _bounds(iv):
+    if not isinstance(iv, dict):
+        return None
+    try:
+        s = iv.get("sum")
+        if isinstance(s, dict) and s.get("start") is not None and s.get("end") is not None:
+            a, b = float(s["start"]), float(s["end"])
+        else:
+            st = iv.get("streams")
+            if not isinstance(st, list) or not st:
+                return None
+            a = float(st[0].get("start") or 0.0)
+            b = float(st[-1].get("end") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if math.isfinite(a) and math.isfinite(b) and b > a:
+        return (a, b)
+    return None
+
+intervals = []
+if log_path:
+    try:
+        with open(log_path, encoding="utf-8") as fh:
+            text = fh.read()
+        parsed_json = None
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict) and isinstance(obj.get("intervals"), list):
+                parsed_json = obj["intervals"]
+        except Exception:
+            pass
+        if parsed_json is not None:
+            for iv in parsed_json:
+                b = _bounds(iv)
+                if b is not None:
+                    intervals.append(b)
+        else:
+            for raw in text.splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(ev, dict) and ev.get("event") == "interval":
+                    b = _bounds(ev.get("data"))
+                    if b is not None:
+                        intervals.append(b)
+    except Exception:
+        intervals = []
+
+chosen = None
+if intervals:
+    intervals.sort()
+    for idx, (s_k, e_k) in enumerate(intervals):
+        if s_k <= t_lo < e_k:
+            if (t_lo - s_k) < 0.5 * (e_k - s_k):
+                chosen = max(0.0, s_k)
+            else:
+                chosen = max(0.0, intervals[idx + 1][0] if idx + 1 < len(intervals) else e_k)
+            break
+        if t_lo < s_k:
+            if s_k - t_lo <= 1.0:
+                chosen = max(0.0, s_k)
+            break
+
+if chosen is not None:
+    print(repr(chosen))
+else:
+    print(max(0, int(math.floor(t_lo + 0.5))))
+' "$spec" "$log_path" 2>/dev/null) && [[ "$aligned" =~ ^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$ ]]; then
+		printf '%s\n' "$aligned"
 	else
-		printf '%s\n' "$failover_at_seconds"
+		printf '%s\n' "${failover_at_seconds:-}"
 	fi
 }
 LOCAL_IPERF_LOG="${TMPDIR:-/var/worktrees/.cache/tmpdir}/iperf3-failover.$$.json-stream.log"
@@ -2704,8 +2780,10 @@ if ! incus exec "$CLUSTER_LAN_HOST" -- cat /tmp/iperf3-failover.log \
 	>"$LOCAL_IPERF_LOG" 2>/dev/null; then
 	printf '{"ok":false,"error":"metrics_capture_failed"}\n' >"$LOCAL_IPERF_METRICS"
 else
-	crash_resume_spec=$(ha_crash_resume_at "$LOCAL_IPERF_LOG")
-	crash_event_sec=$(ha_crash_event_sec "$crash_resume_spec")
+	crash_resume_spec=$(ha_crash_resume_at "$LOCAL_IPERF_LOG") \
+		|| crash_resume_spec="${failover_at_seconds:-}"
+	crash_event_sec=$(ha_crash_event_sec "$crash_resume_spec" "$LOCAL_IPERF_LOG") \
+		|| crash_event_sec="${failover_at_seconds:-}"
 	if ! python3 "${SCRIPT_DIR}/../../scripts/iperf-json-metrics.py" \
 		"$LOCAL_IPERF_LOG" --event-sec "$crash_event_sec" \
 		"${planned_move_args[@]}" --event-window-sec 3 \
