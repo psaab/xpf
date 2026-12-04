@@ -372,7 +372,7 @@ func feedServerBaseURLUnconstructible(resolved string) string {
 	}
 	u, err := url.Parse(resolved)
 	if err != nil {
-		return fmt.Sprintf("not a parseable URL: %v", err)
+		return fmt.Sprintf("not a parseable URL: %s", redactURLParseError(resolved, err))
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		if u.Scheme == "" {
@@ -384,7 +384,7 @@ func feedServerBaseURLUnconstructible(resolved string) string {
 		return "missing host"
 	}
 	if _, err := http.NewRequestWithContext(context.Background(), http.MethodGet, resolved, nil); err != nil {
-		return fmt.Sprintf("http.NewRequestWithContext rejects it: %v", err)
+		return fmt.Sprintf("http.NewRequestWithContext rejects it: %s", redactURLParseError(resolved, err))
 	}
 	return ""
 }
