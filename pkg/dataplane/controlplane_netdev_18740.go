@@ -2,7 +2,8 @@ package dataplane
 
 import (
 	"os"
-	"strings"
+
+	"github.com/psaab/xpf/pkg/config"
 )
 
 // #18740: the management (fxp*) and cluster control-link (em*) netdevs are
@@ -31,39 +32,15 @@ import (
 // recorded as SKIPPED unarmed surfaces so the arm-coverage proof still lists
 // them without counting them toward WouldGate.
 
-// controlPlaneNetdevNameClasses are the name classes the userspace dataplane
-// never adjudicates and therefore never shims. The userspace ingress
-// exclusion consults the SAME list (ControlPlaneNetdevNameClass), so the
-// attach set and the ingress set cannot disagree about these names.
-//
-// Deliberately narrower than the full ingress exclusion:
-//   - "fab": the zone interface fab0 resolves to its local member's PARENT
-//     netdev (compiler_iface.go, LocalFabricMember), which carries the fabric
-//     redirect path and must stay shimmed.
-//   - lo0, tunnels and secure tunnels are separate questions with their own
-//     gates.
-var controlPlaneNetdevNameClasses = []struct {
-	name   string
-	prefix string
-}{
-	{name: "fxp name", prefix: "fxp"},
-	{name: "em name", prefix: "em"},
-}
-
 // ControlPlaneNetdevNameClass reports which control-plane name class a netdev
 // or interface name belongs to ("fxp name", "em name"), judged on the name
 // with any ".unit" suffix removed. ok is false for every other name.
+//
+// Delegates to config.ControlPlaneNetdevNameClass so the config-commit
+// diagnostic (#18793), the XDP attach-set exclusion (#18740), and the
+// userspace ingress exclusion all read one single source of truth.
 func ControlPlaneNetdevNameClass(name string) (class string, ok bool) {
-	base := name
-	if idx := strings.IndexByte(base, '.'); idx >= 0 {
-		base = base[:idx]
-	}
-	for _, c := range controlPlaneNetdevNameClasses {
-		if strings.HasPrefix(base, c.prefix) {
-			return c.name, true
-		}
-	}
-	return "", false
+	return config.ControlPlaneNetdevNameClass(name)
 }
 
 // controlPlaneSurfaceRecord is the arm-coverage record for a control-plane

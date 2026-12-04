@@ -53,10 +53,12 @@ func TestUnchangedCommitsDetachNothing18740(t *testing.T) {
 		t.Fatal("the dataplane link was lost across unchanged commits")
 	}
 
-	// CONTROL, the pre-#18740 shape: a control-link shim the compile attached
-	// is detached at acceptance. That transient is what the fix removes at the
-	// source, so the reconcile must still clean one up (a build upgraded from
-	// one that attached it, or a link adopted from a pin).
+	// CONTROL, the pre-#18740 shape: if a control-link shim is already held in
+	// bpfShim (for example in-process from an earlier compile state),
+	// acceptance still detaches it. After #18790 nothing adopts an em0/fxp0
+	// pin on restart/upgrade; the real upgrade cleanup path is the pin sweep
+	// (removeUserspaceShimXDPLinkPins, covered by
+	// pkg/dataplane/xdp_link_pin_9847_test.go) (#18793).
 	m.bpfShim.SetLinkForTest(ctrlRow18740.Ifindex, &reconcilerLink10519{}, nil)
 	if err := m.syncInterfaceAttachments(&dataplane.CompileResult{}, snap); err != nil {
 		t.Fatalf("control commit: %v", err)
