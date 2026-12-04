@@ -739,39 +739,71 @@ func TestDisconnectedFallbackFenceBlocksExactClosedIncarnationAllowsSuccessor_19
 	})
 }
 
-// TestFallbackFenceStreamBindAndRespawnRewind_19045 verifies #19045 P1:
+// TestFallbackFenceStreamBindAndReconnectReplay_19045 verifies #19045 P1:
 //   - re-wiring callbacks onto the SAME *EventStream (day-2 cluster-comms
 //     restart) preserves the fence so stale seq-0 fallback Opens remain blocked;
-//   - wiring a brand-new *EventStream (rollback/re-arm) resets the fence;
-//   - a helper respawn reconnecting to the SAME *EventStream restarts wire
-//     sequences at 1 (< lastStreamSeq), which resets the fence and admits
-//     post-restart deltas cleanly.
-func TestFallbackFenceStreamBindAndRespawnRewind_19045(t *testing.T) {
+//   - a transient reconnect of the SAME live helper replays un-ACKed frames
+//     (acked_seq+1 < lastStreamSeq): the fence must NOT reset (preserving
+//     already-ACKed Close(S1, seq=50)), and replayed older Open(S2, seq=55)
+//     must NOT regress a newer fenced Close(S2, seq=58) for either v4 or v6;
+//   - wiring a brand-new *EventStream (helper respawn / rollback re-arm) resets
+//     the fence cleanly.
+func TestFallbackFenceStreamBindAndReconnectReplay_19045(t *testing.T) {
 	d, ss, _ := resyncFixture9767(t)
 	cfg := d.store.ActiveConfig()
 	tmp := t.TempDir()
 	es1 := dpuserspace.NewEventStream(filepath.Join(tmp, "es1.sock"))
 	es2 := dpuserspace.NewEventStream(filepath.Join(tmp, "es2.sock"))
 
-	// Initial bind onto es1 + streamed Close at seq=10.
+	// Initial bind onto es1: Close(S1, seq=50) ACKed, Close(S2_v4, seq=58),
+	// Close(S2_v6, seq=59), and another event at seq=60 advance lastStreamSeq=60.
 	d.installEventStreamCallbacks(es1)
-	closedDelta := transitOpen9767()
-	closedDelta.Event = "close"
-	closedDelta.RTFlowSessionID = 101
-	closedDelta.StreamSeq = 10
-	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, closedDelta) {
-		t.Fatal("setup: close on es1 failed")
+	closeS1 := transitOpen9767()
+	closeS1.SrcPort = 46001
+	closeS1.Event = "close"
+	closeS1.RTFlowSessionID = 101
+	closeS1.StreamSeq = 50
+
+	closeS2v4 := transitOpen9767()
+	closeS2v4.SrcPort = 46002
+	closeS2v4.Event = "close"
+	closeS2v4.RTFlowSessionID = 202
+	closeS2v4.StreamSeq = 58
+
+	closeS2v6 := transitOpenV6_9767()
+	closeS2v6.SrcPort = 46003
+	closeS2v6.Event = "close"
+	closeS2v6.RTFlowSessionID = 203
+	closeS2v6.StreamSeq = 59
+
+	openSeq60 := transitOpen9767()
+	openSeq60.SrcPort = 46004
+	openSeq60.RTFlowSessionID = 204
+	openSeq60.StreamSeq = 60
+
+	for _, step := range []struct {
+		typ   uint8
+		delta dpuserspace.SessionDeltaInfo
+	}{
+		{dpuserspace.EventTypeSessionClose, closeS1},
+		{dpuserspace.EventTypeSessionClose, closeS2v4},
+		{dpuserspace.EventTypeSessionClose, closeS2v6},
+		{dpuserspace.EventTypeSessionOpen, openSeq60},
+	} {
+		if !d.handleEventStreamDelta(step.typ, step.delta) {
+			t.Fatalf("setup: stream step seq=%d failed", step.delta.StreamSeq)
+		}
 	}
 	queuedTypes9767(ss)
 
 	// Re-install callbacks onto the SAME es1 (cluster-comms restart): fence must stay intact.
 	d.installEventStreamCallbacks(es1)
-	staleOpen := transitOpen9767()
-	staleOpen.RTFlowSessionID = 101
-	staleOpen.StreamSeq = 0
+	staleOpenS1 := closeS1
+	staleOpenS1.Event = "open"
+	staleOpenS1.StreamSeq = 0
 	disc, err := d.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
-		batches: [][]dpuserspace.SessionDeltaInfo{{staleOpen}},
-	}, cfg, 10)
+		batches: [][]dpuserspace.SessionDeltaInfo{{staleOpenS1}},
+	}, cfg, 60)
 	if err != nil {
 		t.Fatalf("drain after same-stream rewire: %v", err)
 	}
@@ -779,57 +811,75 @@ func TestFallbackFenceStreamBindAndRespawnRewind_19045(t *testing.T) {
 		t.Fatalf("#19045 P1: same-*EventStream re-wire must preserve fence (discarded=%d want 1)", disc)
 	}
 
-	// Helper respawn on the SAME *EventStream: wire sequence rewinds 10 -> 1.
-	respawnOpen := transitOpen9767()
-	respawnOpen.SrcPort = 46001
-	respawnOpen.RTFlowSessionID = 1
-	respawnOpen.StreamSeq = 1
-	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, respawnOpen) {
-		t.Fatal("setup: post-respawn open seq=1 failed")
+	// Same live helper transiently reconnects and replays un-ACKed frames starting
+	// at acked_seq+1 = 51 (< lastStreamSeq=60), including older Open(S2_v4, seq=55)
+	// and Open(S2_v6, seq=56) for sessions already closed at seq=58/59.
+	replaySeq51 := transitOpen9767()
+	replaySeq51.SrcPort = 46005
+	replaySeq51.RTFlowSessionID = 205
+	replaySeq51.StreamSeq = 51
+
+	replayOpenS2v4 := closeS2v4
+	replayOpenS2v4.Event = "open"
+	replayOpenS2v4.StreamSeq = 55
+
+	replayOpenS2v6 := closeS2v6
+	replayOpenS2v6.Event = "open"
+	replayOpenS2v6.StreamSeq = 56
+
+	for _, replay := range []dpuserspace.SessionDeltaInfo{replaySeq51, replayOpenS2v4, replayOpenS2v6} {
+		if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionOpen, replay) {
+			t.Fatalf("setup: reconnect replay seq=%d failed", replay.StreamSeq)
+		}
 	}
 	queuedTypes9767(ss)
 
-	// After sequence rewind, old helper's high watermark (10) is cleared, so a
-	// post-respawn disconnected drain carrying seq=2 is NOT discarded as <= 10,
-	// and old helper's closed key (port 39906) is no longer fenced.
-	postRespawnSeq2 := transitOpen9767()
-	postRespawnSeq2.SrcPort = 46002
-	postRespawnSeq2.RTFlowSessionID = 2
-	postRespawnSeq2.StreamSeq = 2
-	queued, err := d.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
-		batches: [][]dpuserspace.SessionDeltaInfo{{postRespawnSeq2, staleOpen}},
+	// 1. Already-ACKed Close(S1, seq=50) must still be fenced (no reset on seq=51 < 60).
+	// 2. Newer fenced Close(S2_v4, seq=58) and Close(S2_v6, seq=59) must NOT be
+	//    regressed to live by replayed Open(S2, seq=55/56): both stale seq-0 Opens
+	//    and stale seq-0 Updates for S2 must still be discarded!
+	staleOpenS2v4 := closeS2v4
+	staleOpenS2v4.Event = "open"
+	staleOpenS2v4.StreamSeq = 0
+	staleUpdateS2v4 := closeS2v4
+	staleUpdateS2v4.Event = "update"
+	staleUpdateS2v4.StreamSeq = 0
+	staleUpdateS2v6 := closeS2v6
+	staleUpdateS2v6.Event = "update"
+	staleUpdateS2v6.StreamSeq = 0
+
+	discReplay, err := d.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
+		batches: [][]dpuserspace.SessionDeltaInfo{{staleOpenS1, staleOpenS2v4, staleUpdateS2v4, staleUpdateS2v6}},
+	}, cfg, 60)
+	if err != nil {
+		t.Fatalf("connected drain after reconnect replay: %v", err)
+	}
+	if discReplay != 4 {
+		t.Fatalf("#19045 P1: reconnect replay must preserve S1 close and never regress S2 v4/v6 closes (discarded=%d want 4)", discReplay)
+	}
+
+	// Disconnected drain must also still see S1 and S2_v4/S2_v6 as closed (and lastStreamSeq=60 intact).
+	queuedDisconn, err := d.drainUserspaceSessionDeltasLocked(&fakeUserspaceDeltaDrainer{
+		batches: [][]dpuserspace.SessionDeltaInfo{{staleOpenS1, staleOpenS2v4, staleUpdateS2v4, staleUpdateS2v6}},
 	}, cfg)
 	if err != nil {
-		t.Fatalf("drain after helper respawn rewind: %v", err)
+		t.Fatalf("disconnected drain after reconnect replay: %v", err)
 	}
-	if queued != 2 {
-		t.Fatalf("#19045 P1: helper respawn sequence rewind (10->1) must reset fence (queued=%d want 2)", queued)
+	if queuedDisconn != 0 {
+		t.Fatalf("#19045 P1: disconnected drain after reconnect replay must keep S1/S2 closed (queued=%d want 0)", queuedDisconn)
 	}
-	queuedTypes9767(ss)
 
-	// Record a fresh Close on es1 at seq=5, then replace es1 with a NEW es2:
-	// fence must reset.
-	closeAgain := transitOpen9767()
-	closeAgain.Event = "close"
-	closeAgain.RTFlowSessionID = 55
-	closeAgain.StreamSeq = 5
-	if !d.handleEventStreamDelta(dpuserspace.EventTypeSessionClose, closeAgain) {
-		t.Fatal("setup: closeAgain failed")
-	}
-	queuedTypes9767(ss)
-
+	// Replacing es1 with a NEW es2 (helper respawn / rollback re-arm) must reset
+	// the fence cleanly.
 	d.installEventStreamCallbacks(es2)
-	freshOpen := transitOpen9767()
-	freshOpen.RTFlowSessionID = 55
-	freshOpen.StreamSeq = 0
-	disc2, err := d.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
-		batches: [][]dpuserspace.SessionDeltaInfo{{freshOpen}},
+	discAfterReplace, err := d.discardUserspaceSessionDeltasLocked(&discardDrainer16627{
+		batches: [][]dpuserspace.SessionDeltaInfo{{staleOpenS1}},
 	}, cfg, 0)
 	if err != nil {
 		t.Fatalf("drain after new-stream replace: %v", err)
 	}
-	if disc2 != 0 {
-		t.Fatalf("#19045 P1: replacing *EventStream must reset fence (discarded=%d want 0)", disc2)
+	if discAfterReplace != 0 {
+		t.Fatalf("#19045 P1: replacing *EventStream must reset fence (discarded=%d want 0)", discAfterReplace)
 	}
 }
 

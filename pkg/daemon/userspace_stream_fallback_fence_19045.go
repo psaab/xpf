@@ -186,6 +186,12 @@ func fallbackFenceKeyV6(delta dpuserspace.SessionDeltaInfo) (streamFallbackFence
 func (f *userspaceStreamFallbackFence) upsertV4(k streamFallbackFenceKeyV4, seq, sessionID uint64, closed, domainUnstated bool) {
 	f.ensureInit()
 	if existing, ok := f.v4[k]; ok {
+		// Never let a replayed un-ACKed older frame (e.g. Open at seq=55 on a
+		// same-helper transient reconnect) regress a newer fenced state (e.g.
+		// Close at seq=58).
+		if seq != 0 && existing.seq != 0 && seq < existing.seq {
+			return
+		}
 		if closed && sessionID == 0 {
 			sessionID = existing.sessionID
 		}
@@ -210,6 +216,9 @@ func (f *userspaceStreamFallbackFence) upsertV4(k streamFallbackFenceKeyV4, seq,
 func (f *userspaceStreamFallbackFence) upsertV6(k streamFallbackFenceKeyV6, seq, sessionID uint64, closed, domainUnstated bool) {
 	f.ensureInit()
 	if existing, ok := f.v6[k]; ok {
+		if seq != 0 && existing.seq != 0 && seq < existing.seq {
+			return
+		}
 		if closed && sessionID == 0 {
 			sessionID = existing.sessionID
 		}
@@ -279,12 +288,6 @@ func (f *userspaceStreamFallbackFence) lookupForDelta(delta dpuserspace.SessionD
 }
 
 func (f *userspaceStreamFallbackFence) recordDelta(delta dpuserspace.SessionDeltaInfo, seq uint64) {
-	// Helper respawn reconnects to the SAME *EventStream socket listener and
-	// restarts wire sequences from 1. Reset the fence on sequence-space rewind
-	// so the dead helper's high watermark never discards post-restart deltas.
-	if seq != 0 && f.lastStreamSeq != 0 && seq < f.lastStreamSeq {
-		f.reset()
-	}
 	if seq > f.lastStreamSeq {
 		f.lastStreamSeq = seq
 	}
