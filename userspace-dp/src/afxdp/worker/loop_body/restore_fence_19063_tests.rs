@@ -2125,6 +2125,17 @@ fn fabric_promoted_restored_copy_on_non_forwarding_node_emits_no_close_19065() {
             (now - t0) / SEC
         );
     }
+    for w in 0..WORKERS {
+        assert!(
+            !f.has_row(w),
+            "#19065: worker {w}'s stale held copy must be locally reaped past ceiling"
+        );
+        assert_eq!(
+            f.workers[w].table.cumulative_pop_stats().reaped_stale_synced,
+            1,
+            "#19065: worker {w} must have reclaimed its held copy via ReapStaleSynced"
+        );
+    }
 }
 
 /// #19065 whole-node standby twin: ALL RGs moved away (`node_active = false`),
@@ -2182,6 +2193,23 @@ fn restored_copy_on_whole_node_standby_emits_no_close_19065() {
                 (now - t0) / SEC
             );
         }
+        // When `fabric_hit == true`, the peer-synced reverse companion ages
+        // via `fabric_ingress && peer_synced`, so only the forward
+        // `SharedPromote` row hits `ReapStaleSynced` (1). When
+        // `fabric_hit == false`, both forward and synthesized reverse hit
+        // `ReapStaleSynced` (2).
+        let expected_reaped = if fabric_hit { 1 } else { 2 };
+        for w in 0..WORKERS {
+            assert!(
+                !f.has_row(w),
+                "#19065 (fabric_hit={fabric_hit}): worker {w}'s stale held copy must be locally reaped past ceiling"
+            );
+            assert_eq!(
+                f.workers[w].table.cumulative_pop_stats().reaped_stale_synced,
+                expected_reaped,
+                "#19065 (fabric_hit={fabric_hit}): worker {w} ReapStaleSynced count"
+            );
+        }
     }
 }
 
@@ -2193,9 +2221,13 @@ fn restored_copy_on_whole_node_standby_emits_no_close_19065() {
 #[test]
 fn fabric_promoted_restored_copy_on_active_owner_closes_cleanly_when_idle_19065() {
     // Part A: genuinely idle on active owner -> closes cleanly.
+    // Bump RG 1's epoch to 1 (non-zero, simulating post-activation steady state)
+    // to pin that an UNHELD `SharedPromote` copy (`first_held_ns == 0`) never
+    // self-heals on initial activation (kills `first_held_ns != 0` mutant).
     let mut f = Fixture::with_key(0, udp_v4_key());
     let t0 = f.t0;
     f.promote_via_fabric_hit_and_restore(t0);
+    f.rg_epochs[1].store(1, std::sync::atomic::Ordering::Relaxed);
     let id = f.row.session_id;
     let window = f.window_ns();
     f.rounds(t0, t0 + window + 10 * SEC);
@@ -2218,6 +2250,11 @@ fn fabric_promoted_restored_copy_on_active_owner_closes_cleanly_when_idle_19065(
     assert!(!f.shared_present(), "shared row retired on active owner");
     for w in 0..WORKERS {
         assert!(!f.has_row(w), "worker {w}'s copy retired on active owner");
+        assert_eq!(
+            f.workers[w].table.cumulative_pop_stats().healed_on_promote,
+            0,
+            "#19065: unheld active-owner SharedPromote copy must never self-heal on initial activation (worker {w})"
+        );
     }
 
     // Part B: live service on active owner -> #19063 restore fence keeps it alive.
@@ -2256,8 +2293,11 @@ fn held_fabric_promoted_copy_self_heals_on_rg_failback_then_ages_19065() {
     for w in 0..WORKERS {
         assert!(f.has_row(w), "FIXTURE: worker {w} held on standby");
         assert!(
-            f.workers[w].table.first_held_ns_for(&f.row.key).is_some(),
-            "FIXTURE: worker {w} armed first_held_ns"
+            f.workers[w]
+                .table
+                .first_held_ns_for(&f.row.key)
+                .is_some_and(|ns| ns != 0),
+            "FIXTURE: worker {w} armed non-zero first_held_ns"
         );
     }
 
