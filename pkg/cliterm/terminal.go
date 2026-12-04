@@ -444,8 +444,8 @@ func IsSensitiveHistoryLine(line string) bool {
 // contract broken by the denylist that replaced the blanket ban.
 //
 // Resolution is now the config SSOT, not a copy: the resolved path is
-// judged by config.IsSecretValueInPath16794, the union of
-// secretIndices (ast_redact.go) and secretLeafKeywords (secret.go) —
+// judged by config.IsSecretValueInPath16794, backed by
+// secretIndices (secret_classify.go) —
 // the same resolution that masks these values on every display
 // surface, so the history filter cannot drift from it (pinned by
 // TestHistoryPredicatePinnedToSecretSSOT16794). Lexing uses the

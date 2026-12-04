@@ -72,8 +72,8 @@ func TestTrapGroupNameRedactedAST16728(t *testing.T) {
 	}
 }
 
-// The schema-pinned registry (secretLeafKeywordsByRoot via isSecretLeaf)
-// must resolve trap-group under snmp as secret, and only there.
+// The canonical context-gated classifier (contextGatedSecretKeywords via
+// isSecretLeaf) must resolve trap-group under snmp as secret, and only there.
 func TestTrapGroupSchemaPinnedRegistry16728(t *testing.T) {
 	if !isSecretLeaf("snmp", []string{"trap-group", trapGroupCanary16728}) {
 		t.Error("isSecretLeaf(snmp, trap-group) = false, want true (#16728)")

@@ -52,6 +52,12 @@ func TestSingleSecretClassifierTablePin_17274(t *testing.T) {
 		}
 	}
 
+	// Exact table size pin: adding or removing any keyword in
+	// distinctiveSecretKeywordTable must keep this test in sync.
+	if len(seenTable) != len(wantDistinctive) {
+		t.Errorf("distinctiveSecretKeywordTable len = %d, want %d", len(seenTable), len(wantDistinctive))
+	}
+
 	// Removing any one expected keyword from distinctiveSecretKeywordTable
 	// must red this test.
 	for _, kw := range wantDistinctive {
@@ -405,6 +411,12 @@ func TestContextSensitiveSecretLeavesAndControls_17274(t *testing.T) {
 			wantSecret: false,
 		},
 		{
+			name:       "login user named password (value slot)",
+			prefix:     []string{"system", "login", "user"},
+			keys:       []string{"password"},
+			wantSecret: false,
+		},
+		{
 			name:       "class leaf under login user named password",
 			prefix:     []string{"system", "login", "user", "password"},
 			keys:       []string{"class"},
@@ -451,5 +463,85 @@ func TestContextSensitiveSecretLeavesAndControls_17274(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `invalid value "read-wrote"`) {
 		t.Errorf("typedLeafInvalidErrorf over-redacted non-secret descendant authorization: %v", err)
+	}
+}
+
+// TestPackedTailCredentialDerivedFromCanonicalTable_17274 pins
+// isPackedTailCredentialToken14412 directly to distinctiveSecretKeywordTable
+// so adding a new distinctive credential keyword cannot silently drift out of
+// #14412 packed-tail detection (#17274).
+func TestPackedTailCredentialDerivedFromCanonicalTable_17274(t *testing.T) {
+	for _, entry := range distinctiveSecretKeywordTable {
+		want := entry.keyword != "password"
+		for _, spelling := range []string{entry.keyword, strings.ToUpper(entry.keyword)} {
+			if got := isPackedTailCredentialToken14412(spelling); got != want {
+				t.Errorf("isPackedTailCredentialToken14412(%q) = %v, want %v", spelling, got, want)
+			}
+		}
+	}
+	// Explicit carve-out for user-password (unambiguous at a packed-tail head).
+	for _, spelling := range []string{"user-password", "User-Password"} {
+		if !isPackedTailCredentialToken14412(spelling) {
+			t.Errorf("isPackedTailCredentialToken14412(%q) = false, want true", spelling)
+		}
+	}
+	// Context-gated generic tokens and ordinary keywords must stay false.
+	for _, nonPacked := range []string{"password", "secret", "key", "community", "trap-group", "host-name", "description"} {
+		if isPackedTailCredentialToken14412(nonPacked) {
+			t.Errorf("isPackedTailCredentialToken14412(%q) = true, want false", nonPacked)
+		}
+	}
+}
+
+// TestURLLeafKeywordListBackedByURLLeafIndices_17274 verifies that
+// urlLeafKeywordList is load-bearing and every listed keyword is handled by
+// urlLeafIndices in its valid context (#17274).
+func TestURLLeafKeywordListBackedByURLLeafIndices_17274(t *testing.T) {
+	const urlVal = "https://user:pass@example.test/path?token=abc"
+	samplePaths := map[string][]string{
+		"url":           {"security", "dynamic-address", "feed-server", "s1", "url", urlVal},
+		"url-template":  {"system", "services", "dynamic-dns", "provider", "p1", "url-template", urlVal},
+		"checkip-url":   {"system", "services", "dynamic-dns", "provider", "p1", "checkip-url", urlVal},
+		"server":        {"system", "services", "dynamic-dns", "provider", "p1", "server", urlVal},
+		"update-server": {"system", "services", "dynamic-dns", "provider", "p1", "update-server", urlVal},
+		"target":        {"services", "rpm", "probe", "p1", "test", "t1", "target", urlVal},
+		"path":          {"security", "dynamic-address", "feed-server", "s1", "feed-name", "f1", "path", urlVal},
+		"hostname":      {"security", "dynamic-address", "feed-server", "s1", "hostname", urlVal},
+		"endpoint":      {"interfaces", "wg0", "unit", "0", "tunnel", "wireguard", "peer", "p1", "endpoint", urlVal},
+		"archive-sites": {"system", "archival", "configuration", "archive-sites", urlVal},
+	}
+
+	if len(urlLeafKeywordList) != len(samplePaths) {
+		t.Fatalf("urlLeafKeywordList len = %d, want %d — update samplePaths when changing urlLeafKeywordList", len(urlLeafKeywordList), len(samplePaths))
+	}
+	seen := make(map[string]bool, len(urlLeafKeywordList))
+	for _, kw := range urlLeafKeywordList {
+		if seen[kw] {
+			t.Errorf("duplicate %q in urlLeafKeywordList", kw)
+		}
+		seen[kw] = true
+		if !urlLeafKeywords[kw] {
+			t.Errorf("urlLeafKeywords map missing %q", kw)
+		}
+		fp, ok := samplePaths[kw]
+		if !ok {
+			t.Errorf("no sample path registered for urlLeafKeywordList entry %q", kw)
+			continue
+		}
+		got := urlLeafIndices(fp)
+		if len(got) == 0 || got[len(got)-1] != len(fp)-1 {
+			t.Errorf("urlLeafIndices(%v) = %v, want value index %d", fp, got, len(fp)-1)
+		}
+	}
+
+	// Negative controls: ordinary and out-of-context keywords return empty.
+	for _, fp := range [][]string{
+		{"system", "host-name", "fw1"},
+		{"system", "ntp", "server", "192.0.2.1"},
+		{"security", "ike", "gateway", "gw1", "dynamic", "hostname", "peer.example"},
+	} {
+		if got := urlLeafIndices(fp); len(got) != 0 {
+			t.Errorf("urlLeafIndices(%v) = %v, want empty", fp, got)
+		}
 	}
 }

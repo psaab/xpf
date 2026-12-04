@@ -91,7 +91,7 @@ func TestSecretValueNotRenderedInControlCharError6625(t *testing.T) {
 // For an ordinary leaf the value is exactly what the operator needs to see —
 // which invisible character got pasted into their host-name or description.
 //
-// FAIL-ON-REVERT: make the redaction unconditional (drop the secretLeafKeywords
+// FAIL-ON-REVERT: make the redaction unconditional (drop the secretIndices
 // lookup) and this reds.
 func TestNonSecretValueStillRenderedInControlCharError6625(t *testing.T) {
 	for _, leaf := range []string{"host-name", "description", "domain-name"} {
@@ -145,7 +145,7 @@ func TestSecretLeafKeywordsExistInSchema(t *testing.T) {
 // derived from the leaves the compiler wraps in NewSecret() — so the two must
 // agree rather than one being read off the other.
 //
-// FAIL-ON-REVERT: remove any of these from secretLeafKeywords.
+// FAIL-ON-REVERT: remove any of these from distinctiveSecretKeywordTable.
 func TestSecretLeafKeywordsCoverKnownCredentials(t *testing.T) {
 	// Every one of these is wrapped in config.Secret by the compiler:
 	// authentication-key (chassis cluster / VRRP / OSPF / RIP / IS-IS),
@@ -206,8 +206,8 @@ func schemaHasLeafKeyword(t *testing.T, keyword string) bool {
 // TestFRRPolicyValueControlCharsBlocked_4097, not by inspection. This test
 // exists so the distinction cannot regress silently in either direction.
 //
-// FAIL-ON-REVERT: move "community" into secretLeafKeywords (the BGP leg reds),
-// or delete secretLeafKeywordsByRoot (the SNMP leg reds).
+// FAIL-ON-REVERT: move "community" into distinctiveSecretKeywordTable (the BGP
+// leg reds), or drop the snmp context gate in secretIndices (the SNMP leg reds).
 func TestDualUseCommunityRedactedOnlyUnderSNMP6625(t *testing.T) {
 	const val = "\tSECRET-COMMUNITY-STRING\t"
 

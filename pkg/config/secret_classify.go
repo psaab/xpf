@@ -144,10 +144,11 @@ func isClassifiedSecretKeyword(keyword string) bool {
 	return false
 }
 
-// secretLeafProbeValue is a non-qualifier synthetic operand appended by
-// isSecretLeafTokens when probing a leaf path that carries only the keyword
-// (or `pre-shared-key` + format qualifier) and no value token yet.
-const secretLeafProbeValue = "xpf-secret-probe"
+// secretLeafProbeValue is a neutral, non-qualifier synthetic operand appended
+// by isSecretLeafTokens when probing a leaf path that carries only the keyword
+// (or `pre-shared-key` + format qualifier) and no value token yet. It must not
+// itself be credential-shaped (must not contain "secret" or "password").
+const secretLeafProbeValue = "xpf-probe"
 
 // isSecretLeafTokens reports whether keys[0] under prefix carries a secret
 // value according to secretIndices — the single canonical classifier.
@@ -444,7 +445,11 @@ func secretIndices(fp []string) []int {
 		case k != "password" && distinctiveSecretKeywords[k]:
 			// Distinctive secret keywords from distinctiveSecretKeywordTable:
 			// every token after the keyword is secret value (covers
-			// multi-token / bracketed list values too).
+			// multi-token / bracketed list values too). `password` is excluded
+			// here because the `!valuePosition` credential-shape arm above
+			// handles it in every schema-keyword and open-world position while
+			// keeping schema value slots (such as `system login user password`)
+			// unmasked (#17806).
 			for j := i + 1; j < len(fp); j++ {
 				out = append(out, j)
 			}
@@ -466,19 +471,6 @@ func secretIndices(fp []string) []int {
 			// pair, and any other sibling/instance layers Junos AD
 			// profiles carry).
 			if isADUserPasswordLeaf15996(fp, i) {
-				for j := i + 1; j < len(fp); j++ {
-					out = append(out, j)
-				}
-			}
-		case k == "password":
-			// Generic keyword — masked in schema-keyword and open-world
-			// positions by the credential-shape arm above, and kept gated here
-			// for REST api-auth, DDNS, archive-sites (#7511), and AD/LDAP
-			// identity stanzas (#10948, #15943). Value positions (such as
-			// `system login user password`) remain unmasked (#17806).
-			if !valuePosition && containsAnyOf(fp[:i], "api-auth", "dynamic-dns", "archive-sites", "user-identification", "access",
-				"active-directory-access", "identity-management", "local-authentication-table",
-				"authentication-source", "device-information") {
 				for j := i + 1; j < len(fp); j++ {
 					out = append(out, j)
 				}
@@ -681,6 +673,9 @@ func keyHasOSPFMD5Ancestor(fp []string, i int) bool {
 func urlLeafIndices(fp []string) []int {
 	var out []int
 	for i, k := range fp {
+		if !urlLeafKeywords[k] {
+			continue
+		}
 		switch k {
 		case "url", "url-template", "checkip-url":
 			for j := i + 1; j < len(fp); j++ {

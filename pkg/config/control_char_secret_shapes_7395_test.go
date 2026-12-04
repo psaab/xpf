@@ -237,14 +237,22 @@ func TestAllSecretConsumersAgree_7395(t *testing.T) {
 			fullPath := append(append([]string(nil), leafPath...), sentinel7395)
 
 			// 1. isSecretLeaf + isSecretLeafTokens + fold-6 typed-leaf error construction.
+			// Test both short ("abc") and vocabulary ("password") operands on BOTH
+			// typedLeafErrorf and typedLeafInvalidErrorf so fold-6 is verified directly
+			// (the belt scrub skips short/vocabulary tokens).
 			if !isSecretLeaf(strings.Join(tc.prefix, " "), []string{tc.kw}) {
 				t.Errorf("isSecretLeaf(%q, [%q]) = false, want true", strings.Join(tc.prefix, " "), tc.kw)
 			}
 			if !isSecretLeafTokens(tc.prefix, []string{tc.kw}) {
 				t.Errorf("isSecretLeafTokens(%v, [%q]) = false, want true", tc.prefix, tc.kw)
 			}
-			if err := typedLeafErrorf(leafPath, "unknown modifier %q", "abc"); strings.Contains(err.Error(), `"abc"`) || !strings.Contains(err.Error(), SecretRedacted) {
-				t.Errorf("fold-6 typedLeafErrorf did not redact short operand for %v: %v", leafPath, err)
+			for _, fold6Tok := range []string{"abc", "password"} {
+				if err := typedLeafErrorf(leafPath, "unknown modifier %q", fold6Tok); strings.Contains(err.Error(), strconv.Quote(fold6Tok)) || !strings.Contains(err.Error(), SecretRedacted) {
+					t.Errorf("fold-6 typedLeafErrorf did not redact %q for %v: %v", fold6Tok, leafPath, err)
+				}
+				if err := typedLeafInvalidErrorf(leafPath, fold6Tok, nil); strings.Contains(err.Error(), strconv.Quote(fold6Tok)) || !strings.Contains(err.Error(), SecretRedacted) {
+					t.Errorf("fold-6 typedLeafInvalidErrorf did not redact %q for %v: %v", fold6Tok, leafPath, err)
+				}
 			}
 			if err := typedLeafInvalidErrorf(leafPath, sentinel7395, nil); strings.Contains(err.Error(), sentinel7395) || !strings.Contains(err.Error(), SecretRedacted) {
 				t.Errorf("fold-6 typedLeafInvalidErrorf leaked value for %v: %v", leafPath, err)
@@ -271,12 +279,21 @@ func TestAllSecretConsumersAgree_7395(t *testing.T) {
 				}
 			}
 
-			// 4. validateNodesControlChars / secretValueIndicesFlat.
+			// 4. validateNodesControlChars / SanitizeTreeControlChars / secretValueIndicesFlat.
 			if !isSecretValueIndex(fullPath, len(fullPath)-1) {
 				t.Errorf("secretValueIndicesFlat did not mark %v[%d] secret", fullPath, len(fullPath)-1)
 			}
 			if err := validateNodesControlChars(flatLeaf7395(tc.prefix, tc.kw, "\t"+sentinel7395), ""); err == nil || strings.Contains(err.Error(), sentinel7395) {
 				t.Errorf("validateNodesControlChars failed to reject+mask %v: %v", fullPath, err)
+			}
+			sanitized := SanitizeTreeControlChars(&ConfigTree{Children: flatLeaf7395(tc.prefix, tc.kw, "\t"+sentinel7395)})
+			if len(sanitized) == 0 {
+				t.Errorf("SanitizeTreeControlChars returned no warnings for %v", fullPath)
+			}
+			for _, w := range sanitized {
+				if strings.Contains(w, sentinel7395) {
+					t.Errorf("SanitizeTreeControlChars leaked value for %v: %q", fullPath, w)
+				}
 			}
 		})
 	}
@@ -309,6 +326,9 @@ func TestAllSecretConsumersAgree_7395(t *testing.T) {
 		}
 		if err := validateNodesControlChars(flatLeaf7395(prefix, kw, "\t"+plain), ""); err == nil || !strings.Contains(err.Error(), strconv.Quote("\t"+plain)) {
 			t.Errorf("validateNodesControlChars over-redacted non-secret leaf: %v", err)
+		}
+		if got := SanitizeTreeControlChars(&ConfigTree{Children: flatLeaf7395(prefix, kw, "\t"+plain)}); len(got) != 1 || !strings.Contains(got[0], plain) {
+			t.Errorf("SanitizeTreeControlChars over-redacted non-secret leaf: %q", got)
 		}
 	})
 }

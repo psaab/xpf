@@ -176,7 +176,7 @@ func joinNodePath(prefix string, keys []string) string {
 // renderNodePathFlat builds the human-readable path from a FLATTENED key path,
 // masking every secret VALUE token (#7395).
 //
-// It resolves secrecy through secretIndices (ast_redact.go) — the SAME
+// It resolves secrecy through secretIndices (secret_classify.go) — the SAME
 // resolution the raw-AST display paths use, and the only one in the tree that is
 // AST-SHAPE INDEPENDENT. That is the whole point: `authentication-key <PSK>`
 // arrives either as ONE node whose Keys are ["authentication-key", "<PSK>"]

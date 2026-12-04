@@ -5,25 +5,23 @@ import "strings"
 // #14412 (DR13-H5): credential tokens carried in a packed tail that no
 // reader consumes.
 //
-// A credential keyword is drawn from the canonical secret classifier in
-// secret_classify.go (distinctiveSecretKeywordTable / secretIndices) —
-// never a new list. Generic dual-use
-// keywords (`key`, `password`, `secret`, `community`) are deliberately
-// excluded: they need ancestor context to mean "credential" (see
-// secretIndices), and gating on them here would false-reject ordinary
-// value tokens. Case-insensitive matching is the point: `Authentication-Key`
-// names nothing in the (lowercase) schema yet is unambiguously an
-// attempted credential.
+// A credential keyword is derived directly from the canonical secret classifier
+// in secret_classify.go (distinctiveSecretKeywords) — never a separate
+// hand-maintained list — excluding the generic `password` keyword and adding
+// `user-password` (which is structurally gated in secretIndices because it is
+// also a legal login username, but unambiguous at a packed-tail statement
+// head). Generic dual-use keywords (`key`, `password`, `secret`, `community`,
+// `trap-group`) are deliberately excluded: they need ancestor context to mean
+// "credential" (see secretIndices), and gating on them here would false-reject
+// ordinary value tokens. Case-insensitive matching is the point:
+// `Authentication-Key` names nothing in the (lowercase) schema yet is
+// unambiguously an attempted credential.
 func isPackedTailCredentialToken14412(tok string) bool {
-	switch strings.ToLower(tok) {
-	case "authentication-key", "additional-authentication-key",
-		"authentication-password", "privacy-password",
-		"encrypted-password", "simple-password",
-		"pre-shared-key", "preshared-key", "private-key",
-		"api-key", "api-token", "aws-secret-key", "tsig-secret", "user-password":
-		return true
+	lower := strings.ToLower(tok)
+	if lower == "password" {
+		return false
 	}
-	return false
+	return distinctiveSecretKeywords[lower] || lower == "user-password"
 }
 
 // packedTailCredentialRefused14412 reports whether child, resolved at a

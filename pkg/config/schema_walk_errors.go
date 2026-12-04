@@ -168,7 +168,7 @@ func IsTypedLeafSchemaError(err error) bool {
 func typedLeafErrorf(path []string, format string, args ...interface{}) error {
 	// Fold 6: operands ON a secret leaf are dropped unconditionally.
 	// The caller passes only the leaf PATH (the extra token is not
-	// in it), so when isSecretLeaf holds for the leaf keyword, every
+	// in it), so when isSecretLeafTokens holds for the leaf path, every
 	// string arg is an operand of this leaf and is replaced. The
 	// belt exit scrub cannot see short/vocabulary tokens (`abc`,
 	// `password`) — construction is the only sound layer for them.
