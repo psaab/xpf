@@ -1081,6 +1081,7 @@ func TestFormatCoSInterfaceSummaryRendersSojournLine(t *testing.T) {
 						BufferBytes:          32 * 1024,
 						SojournEwmaNS:        2_500_000,
 						SojournPeakNS:        9_000_000,
+						SojournWindowPeakNS:  4_200_000,
 						SojournWindowedMinNS: 1_750_000,
 					},
 				},
@@ -1088,15 +1089,34 @@ func TestFormatCoSInterfaceSummaryRendersSojournLine(t *testing.T) {
 		},
 	}
 	out := FormatCoSInterfaceSummary(testCoSConfig(), status, "reth0.80")
-	want := "Sojourn: win_min=1.8ms  ewma=2.5ms  peak=9.0ms"
+	want := "Sojourn: win_min=1.8ms  ewma=2.5ms  peak=9.0ms  win_peak=4.2ms"
 	if !strings.Contains(out, want) {
 		t.Fatalf("missing %q in output:\n%s", want, out)
 	}
 
-	// A queue that never recorded a sample (peak == 0) must not
-	// render the line at all.
+	// #19024: when no new spike occurred in the latest publish window
+	// (win_peak == 0) while lifetime peak > 0, win_peak renders as 0
+	// beside the preserved lifetime peak.
+	status.CoSInterfaces[0].Queues[0].SojournWindowPeakNS = 0
+	out = FormatCoSInterfaceSummary(testCoSConfig(), status, "reth0.80")
+	wantQuiet := "Sojourn: win_min=1.8ms  ewma=2.5ms  peak=9.0ms  win_peak=0"
+	if !strings.Contains(out, wantQuiet) {
+		t.Fatalf("missing %q in output:\n%s", wantQuiet, out)
+	}
+
+	// #19024: a queue with only win_peak > 0 still renders the Sojourn line.
+	status.CoSInterfaces[0].Queues[0].SojournPeakNS = 0
+	status.CoSInterfaces[0].Queues[0].SojournWindowPeakNS = 4_200_000
+	out = FormatCoSInterfaceSummary(testCoSConfig(), status, "reth0.80")
+	if !strings.Contains(out, "Sojourn: win_min=1.8ms  ewma=2.5ms  peak=0  win_peak=4.2ms") {
+		t.Fatalf("win_peak-only queue must still render Sojourn line:\n%s", out)
+	}
+
+	// A queue that never recorded a sample (peak == 0 && win_peak == 0)
+	// must not render the line at all.
 	status.CoSInterfaces[0].Queues[0].SojournEwmaNS = 0
 	status.CoSInterfaces[0].Queues[0].SojournPeakNS = 0
+	status.CoSInterfaces[0].Queues[0].SojournWindowPeakNS = 0
 	status.CoSInterfaces[0].Queues[0].SojournWindowedMinNS = 0
 	out = FormatCoSInterfaceSummary(testCoSConfig(), status, "reth0.80")
 	if strings.Contains(out, "Sojourn:") {

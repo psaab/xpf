@@ -4852,6 +4852,7 @@ fn aggregate_cos_statuses_max_merges_sojourn_across_worker_snapshots() {
             worker_instances: 1,
             sojourn_ewma_ns: 2_000_000,
             sojourn_peak_ns: 9_000_000,
+            sojourn_window_peak_ns: 3_250_000,
             sojourn_windowed_min_ns: 1_500_000,
             ..Default::default()
         }],
@@ -4866,6 +4867,7 @@ fn aggregate_cos_statuses_max_merges_sojourn_across_worker_snapshots() {
             worker_instances: 1,
             sojourn_ewma_ns: 4_000_000,
             sojourn_peak_ns: 6_000_000,
+            sojourn_window_peak_ns: 5_750_000,
             sojourn_windowed_min_ns: 5_500_000,
             ..Default::default()
         }],
@@ -4878,6 +4880,10 @@ fn aggregate_cos_statuses_max_merges_sojourn_across_worker_snapshots() {
     let q = &aggregated[0].queues[0];
     assert_eq!(q.sojourn_ewma_ns, 4_000_000, "EWMA must MAX-merge");
     assert_eq!(q.sojourn_peak_ns, 9_000_000, "peak must MAX-merge");
+    assert_eq!(
+        q.sojourn_window_peak_ns, 5_750_000,
+        "window peak (#19024) must MAX-merge across workers",
+    );
     assert_eq!(
         q.sojourn_windowed_min_ns, 5_500_000,
         "windowed min (the gate metric) must MAX-merge across workers",

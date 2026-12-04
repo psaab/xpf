@@ -216,9 +216,10 @@ func populatedCoverageStatus() dpuserspace.ProcessStatus {
 				EqualFlowSuppressedGrantBytes:              64,
 				EqualFlowStaleOrTagMismatchEvents:          0,
 				EqualFlowFailOpenReason:                    "",
-				// #1829 Phase 1: dequeue-time sojourn gauges.
+				// #1829 Phase 1 / #19024: dequeue-time sojourn gauges.
 				SojournEwmaNS:        2500000,
 				SojournPeakNS:        9000000,
+				SojournWindowPeakNS:  4200000,
 				SojournWindowedMinNS: 1750000,
 				// #1830 (g): bucket-vs-flow occupancy gauges.
 				FlowFairBucketsOccupied: 6,
@@ -739,9 +740,10 @@ func TestCollectorDescriptorCoverage(t *testing.T) {
 		"xpf_userspace_binding_frag_overlap_shard_full_drops_total",
 		"xpf_userspace_binding_frag_overlap_post_nat_drops_total",
 		"xpf_userspace_binding_frag_overlap_max_lifetime_evictions_total",
-		// #1829 Phase 1: dequeue-time sojourn gauges
+		// #1829 Phase 1 / #19024: dequeue-time sojourn gauges
 		"xpf_userspace_cos_sojourn_ewma_ns",
 		"xpf_userspace_cos_sojourn_peak_ns",
+		"xpf_userspace_cos_sojourn_window_peak_ns",
 		"xpf_userspace_cos_sojourn_windowed_min_ns",
 		// #9165: remote-syslog drop counters. The three SyslogClient drop
 		// accessors had zero production readers before this family existed,

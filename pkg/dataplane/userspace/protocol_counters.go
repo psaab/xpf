@@ -237,19 +237,21 @@ type CoSQueueStatus struct {
 	// unmarshals to the zero value), so this is rolling-upgrade safe;
 	// omitempty only suppresses emitting it on the wire when 0.
 	WaterfillPhase1SelectedNoProgress uint64 `json:"waterfill_phase1_selected_no_progress,omitempty"`
-	// #1829 Phase 1: dequeue-time sojourn telemetry. JSON tags MUST
+	// #1829 Phase 1 / #19024: dequeue-time sojourn telemetry. JSON tags MUST
 	// match the Rust serde rename(...) in protocol/cos.rs exactly.
-	// All three are MAX-merged across worker instances and across
+	// All four are MAX-merged across worker instances and across
 	// workers (worst instance — see the AGGREGATION contract on the
 	// Rust CoSQueueStatus). SojournWindowedMinNS is the #1829 gate
 	// metric: the minimum sojourn over the last 1-2 100 ms windows
 	// (CoDel's standing-queue estimator); it reads 0 when the queue
 	// has not popped for >= 2 windows at snapshot time. SojournPeakNS
-	// is the lifetime maximum; SojournEwmaNS is a shift-add EWMA
-	// (alpha = 1/8) over pops — both supporting context only (biased
-	// high by scheduler service gaps).
+	// is the lifetime maximum; SojournWindowPeakNS (#19024) is the
+	// maximum since the previous status publish (reset at publish so a
+	// historical high-water mark cannot mask later smaller spikes);
+	// SojournEwmaNS is a shift-add EWMA (alpha = 1/8) over pops.
 	SojournEwmaNS        uint64 `json:"sojourn_ewma_ns,omitempty"`
 	SojournPeakNS        uint64 `json:"sojourn_peak_ns,omitempty"`
+	SojournWindowPeakNS  uint64 `json:"sojourn_window_peak_ns,omitempty"`
 	SojournWindowedMinNS uint64 `json:"sojourn_windowed_min_ns,omitempty"`
 	// #1642: post_drain_backup_cos_drops / _cos_drop_bytes were on this
 	// struct, but the Rust helper serializes them on BindingStatus

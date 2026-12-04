@@ -185,17 +185,19 @@ func writeCoSQueueDetail(b *strings.Builder, queue cosQueueView) {
 		queue.admissionBufferDrops,
 		queue.admissionEcnMarked,
 	)
-	// #1829 Phase 1: dequeue-time sojourn line, shown once
+	// #1829 Phase 1 / #19024: dequeue-time sojourn line, shown once
 	// the queue has recorded at least one sample. win_min is
 	// the windowed (100 ms two-bucket) MINIMUM — the
 	// standing-queue gate metric; 0 means "no standing queue
-	// in the last ~2 windows". ewma/peak are supporting
-	// context (biased high by scheduler service gaps).
-	if queue.sojournPeakNS > 0 {
-		fmt.Fprintf(b, "           Sojourn: win_min=%s  ewma=%s  peak=%s\n",
+	// in the last ~2 windows". peak is the lifetime high-water
+	// mark; win_peak is the peak since the previous status
+	// publish (reset at publish).
+	if queue.sojournPeakNS > 0 || queue.sojournWindowPeakNS > 0 {
+		fmt.Fprintf(b, "           Sojourn: win_min=%s  ewma=%s  peak=%s  win_peak=%s\n",
 			formatSojournNS(queue.sojournWindowedMinNS),
 			formatSojournNS(queue.sojournEwmaNS),
 			formatSojournNS(queue.sojournPeakNS),
+			formatSojournNS(queue.sojournWindowPeakNS),
 		)
 	}
 	// #915: surplus-sharing visibility. Rendered only on exact
@@ -698,9 +700,10 @@ func buildCoSQueueViews(cfg *config.Config, view cosInterfaceView) []cosQueueVie
 				qv.equalFlowTargetPolicy = runtimeQueue.EqualFlowTargetPolicy
 			}
 			// #1628 copy-through; rendered only when non-zero.
-			// #1829 copy-through; rendered only when peak > 0.
+			// #1829 / #19024 copy-through; rendered when peak > 0 or win_peak > 0.
 			qv.sojournEwmaNS = runtimeQueue.SojournEwmaNS
 			qv.sojournPeakNS = runtimeQueue.SojournPeakNS
+			qv.sojournWindowPeakNS = runtimeQueue.SojournWindowPeakNS
 			qv.sojournWindowedMinNS = runtimeQueue.SojournWindowedMinNS
 			qv.waterfillPhase1Admissions = runtimeQueue.WaterfillPhase1Admissions
 			qv.waterfillPhase2Admissions = runtimeQueue.WaterfillPhase2Admissions

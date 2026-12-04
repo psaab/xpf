@@ -9,7 +9,7 @@
 use super::*;
 
 pub(in crate::afxdp::worker) fn build_worker_cos_statuses(
-    bindings: &[BindingWorker],
+    bindings: &mut [BindingWorker],
     forwarding: &ForwardingState,
     now_ns: u64,
 ) -> Vec<crate::protocol::CoSInterfaceStatus> {
@@ -17,10 +17,12 @@ pub(in crate::afxdp::worker) fn build_worker_cos_statuses(
     // the per-queue telemetry fields (drain_latency_hist, owner_pps,
     // ...) can be populated from the binding that actually did the
     // work.
+    // #19024: `&mut` allows `accumulate_queue_row` to snapshot-and-reset
+    // `sojourn.window_peak_ns` at status publish without atomics.
     build_worker_cos_statuses_from_maps(
         bindings
-            .iter()
-            .map(|binding| (&binding.cos.cos_interfaces, Some(binding.live.as_ref()))),
+            .iter_mut()
+            .map(|binding| (&mut binding.cos.cos_interfaces, Some(binding.live.as_ref()))),
         forwarding,
         now_ns,
     )
@@ -34,7 +36,7 @@ pub(in crate::afxdp::worker) fn build_worker_cos_statuses_from_maps<'a, I>(
 where
     I: IntoIterator<
         Item = (
-            &'a FastMap<i32, CoSInterfaceRuntime>,
+            &'a mut FastMap<i32, CoSInterfaceRuntime>,
             Option<&'a BindingLiveState>,
         ),
     >,
@@ -52,12 +54,12 @@ where
         // until the telemetry becomes queue-scoped.
         let binding_profile = binding_live.map(owner_profile_snapshot);
         let owner_profile_row = unique_owner_profile_row(cos_map, forwarding);
-        for (&ifindex, root) in cos_map {
+        for (&ifindex, root) in cos_map.iter_mut() {
             let entry = interfaces.entry(ifindex).or_default();
             interface_row::accumulate_interface_root(entry, ifindex, root, forwarding);
             let interface_config = forwarding.cos.interfaces.get(&ifindex);
             let queue_map = queue_maps.entry(ifindex).or_default();
-            for queue in &root.queues {
+            for queue in &mut root.queues {
                 let status = queue_map.entry(queue.queue_id()).or_default();
                 status.queue_id = queue.queue_id();
                 let queue_config = interface_config.and_then(|cfg| {

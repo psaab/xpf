@@ -1546,7 +1546,7 @@ pub(crate) fn worker_loop(
         }
         if loop_now_ns.saturating_sub(last_cos_status_ns) >= COS_STATUS_INTERVAL_NS {
             cos_status.store(Arc::new(build_worker_cos_statuses(
-                &bindings,
+                &mut bindings,
                 forwarding.as_ref(),
                 loop_now_ns,
             )));

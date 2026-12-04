@@ -314,8 +314,11 @@ fn build_worker_cos_statuses_aggregates_runtime_by_interface_and_queue() {
     let mut second = FastMap::default();
     second.insert(80, make_root(2048, false, true, 77, counters_b));
 
-    let statuses =
-        build_worker_cos_statuses_from_maps([(&first, None), (&second, None)], &forwarding, 0);
+    let statuses = build_worker_cos_statuses_from_maps(
+        [(&mut first, None), (&mut second, None)],
+        &forwarding,
+        0,
+    );
     assert_eq!(statuses.len(), 1);
     let iface = &statuses[0];
     assert_eq!(iface.interface_name, "reth0.80");
@@ -557,9 +560,10 @@ fn build_worker_cos_statuses_sums_owner_profile_without_breaking_hist_invariant(
         .store(11, Ordering::Relaxed);
 
     let statuses = build_worker_cos_statuses_from_maps(
-        [(&first, Some(&live_a)), (&second, Some(&live_b))],
+        [(&mut first, Some(&live_a)), (&mut second, Some(&live_b))],
         &forwarding,
-    0, );
+        0,
+    );
     let queue = &statuses[0].queues[0];
 
     // #751: drain_latency_hist + drain_invocations come from
@@ -895,7 +899,8 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
             .store(9, Ordering::Relaxed);
     }
 
-    let statuses = build_worker_cos_statuses_from_maps([(&cos_map, Some(&live))], &forwarding, 0);
+    let statuses =
+        build_worker_cos_statuses_from_maps([(&mut cos_map, Some(&live))], &forwarding, 0);
     let queues = &statuses[0].queues;
     let q0 = queues.iter().find(|q| q.queue_id == 0).unwrap();
     let q4 = queues.iter().find(|q| q.queue_id == 4).unwrap();
@@ -1153,7 +1158,8 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
     let mut cos_map = FastMap::default();
     cos_map.insert(80, root);
 
-    let statuses = build_worker_cos_statuses_from_maps([(&cos_map, Some(&live))], &forwarding, 0);
+    let statuses =
+        build_worker_cos_statuses_from_maps([(&mut cos_map, Some(&live))], &forwarding, 0);
     for queue in &statuses[0].queues {
         assert_eq!(
             queue.drain_invocations, 0,
@@ -1342,7 +1348,8 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_interf
     cos_map.insert(80, make_runtime());
     cos_map.insert(81, make_runtime());
 
-    let statuses = build_worker_cos_statuses_from_maps([(&cos_map, Some(&live))], &forwarding, 0);
+    let statuses =
+        build_worker_cos_statuses_from_maps([(&mut cos_map, Some(&live))], &forwarding, 0);
     assert_eq!(statuses.len(), 2, "both interfaces should appear in output");
     for iface in &statuses {
         for queue in &iface.queues {
@@ -1642,7 +1649,8 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
     let mut cos_map = FastMap::default();
     cos_map.insert(80, root);
 
-    let statuses = build_worker_cos_statuses_from_maps([(&cos_map, Some(&live))], &forwarding, 0);
+    let statuses =
+        build_worker_cos_statuses_from_maps([(&mut cos_map, Some(&live))], &forwarding, 0);
     let queues = &statuses[0].queues;
     let q4 = queues.iter().find(|q| q.queue_id == 4).unwrap();
     let q6 = queues.iter().find(|q| q.queue_id == 6).unwrap();
@@ -2711,8 +2719,11 @@ fn active_flow_buckets_peak_is_max_not_sum_across_workers() {
     let mut second = FastMap::default();
     second.insert(80, make_root(11));
 
-    let statuses =
-        build_worker_cos_statuses_from_maps([(&first, None), (&second, None)], &forwarding, 0);
+    let statuses = build_worker_cos_statuses_from_maps(
+        [(&mut first, None), (&mut second, None)],
+        &forwarding,
+        0,
+    );
     assert_eq!(statuses.len(), 1);
     let iface = &statuses[0];
     assert_eq!(iface.queues.len(), 1);
@@ -2775,8 +2786,11 @@ fn build_worker_cos_statuses_min_epochs_is_per_binding_not_sum() {
     map_b.insert(80, root_b);
 
     // Both bindings belong to the SAME worker snapshot call.
-    let statuses =
-        build_worker_cos_statuses_from_maps([(&map_a, None), (&map_b, None)], &forwarding, 0);
+    let statuses = build_worker_cos_statuses_from_maps(
+        [(&mut map_a, None), (&mut map_b, None)],
+        &forwarding,
+        0,
+    );
     assert_eq!(statuses.len(), 1);
     let iface = &statuses[0];
     assert_eq!(
@@ -2794,7 +2808,8 @@ fn build_worker_cos_statuses_min_epochs_is_per_binding_not_sum() {
     // no items pushed → no backlog
     let mut map_idle = FastMap::default();
     map_idle.insert(80, root_idle);
-    let idle_statuses = build_worker_cos_statuses_from_maps([(&map_idle, None)], &forwarding, 0);
+    let idle_statuses =
+        build_worker_cos_statuses_from_maps([(&mut map_idle, None)], &forwarding, 0);
     assert_eq!(
         idle_statuses[0].waterfill_min_epochs_per_worker,
         u64::MAX,
@@ -2849,8 +2864,11 @@ fn build_worker_cos_statuses_max_merges_sojourn_with_staleness() {
     let mut map_b = FastMap::default();
     map_b.insert(80, root_b);
 
-    let statuses =
-        build_worker_cos_statuses_from_maps([(&map_a, None), (&map_b, None)], &forwarding, base);
+    let statuses = build_worker_cos_statuses_from_maps(
+        [(&mut map_a, None), (&mut map_b, None)],
+        &forwarding,
+        base,
+    );
     assert_eq!(statuses.len(), 1);
     let q = &statuses[0].queues[0];
     assert_eq!(
@@ -2861,19 +2879,74 @@ fn build_worker_cos_statuses_max_merges_sojourn_with_staleness() {
         q.sojourn_peak_ns, 9_000_000,
         "lifetime peak MAX-merges regardless of freshness",
     );
+    assert_eq!(
+        q.sojourn_window_peak_ns, 9_000_000,
+        "first publish snapshots MAX window peak across worker instances",
+    );
     assert!(q.sojourn_ewma_ns > 0);
+
+    // #19024: publish reset both instances' window_peak_ns to 0 while
+    // preserving lifetime peak_ns. An immediate second publish with no
+    // new pops reports window_peak == 0 while lifetime peak stays 9 ms.
+    let statuses_idle = build_worker_cos_statuses_from_maps(
+        [(&mut map_a, None), (&mut map_b, None)],
+        &forwarding,
+        base + 1_000_000,
+    );
+    let q_idle = &statuses_idle[0].queues[0];
+    assert_eq!(
+        q_idle.sojourn_window_peak_ns, 0,
+        "window peak must reset to 0 on status publish",
+    );
+    assert_eq!(
+        q_idle.sojourn_peak_ns, 9_000_000,
+        "lifetime peak must survive status publish reset",
+    );
+
+    // #19024: a subsequent LOWER spike (3 ms on instance A, 2 ms on
+    // instance B) is visible in sojourn_window_peak_ns (MAX = 3 ms)
+    // even though lifetime sojourn_peak_ns stays at 9 ms.
+    let next_t = base + COS_SOJOURN_WINDOW_NS;
+    map_a
+        .get_mut(&80)
+        .unwrap()
+        .queues[0]
+        .telemetry
+        .sojourn
+        .record(next_t - 3_000_000, next_t);
+    map_b
+        .get_mut(&80)
+        .unwrap()
+        .queues[0]
+        .telemetry
+        .sojourn
+        .record(next_t - 2_000_000, next_t);
+    let statuses_next = build_worker_cos_statuses_from_maps(
+        [(&mut map_a, None), (&mut map_b, None)],
+        &forwarding,
+        next_t,
+    );
+    let q_next = &statuses_next[0].queues[0];
+    assert_eq!(
+        q_next.sojourn_window_peak_ns, 3_000_000,
+        "subsequent lower spike must surface in window peak (MAX across instances)",
+    );
+    assert_eq!(
+        q_next.sojourn_peak_ns, 9_000_000,
+        "lifetime peak must stay at the 9 ms high-water mark",
+    );
 
     // Snapshot taken >= 2 windows after BOTH instances' last pops:
     // the gate metric reads 0 across the row.
     let late = base + 2 * COS_SOJOURN_WINDOW_NS;
-    let map_a = {
+    let mut map_a = {
         let mut root = test_cos_runtime_with_queues(25_000_000_000 / 8, vec![exact_queue()]);
         root.queues[0].telemetry.sojourn.record(base - 4_000_000, base);
         let mut map = FastMap::default();
         map.insert(80, root);
         map
     };
-    let statuses = build_worker_cos_statuses_from_maps([(&map_a, None)], &forwarding, late);
+    let statuses = build_worker_cos_statuses_from_maps([(&mut map_a, None)], &forwarding, late);
     assert_eq!(
         statuses[0].queues[0].sojourn_windowed_min_ns, 0,
         "a queue idle for >= 2 windows must not report a standing queue",

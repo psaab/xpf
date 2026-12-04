@@ -3698,6 +3698,11 @@ func TestEmitCoSSojourn_LabelsValuesAndGaugeType(t *testing.T) {
 			"test desc",
 			[]string{"ifindex", "queue_id"}, nil,
 		),
+		cosSojournWindowPeakNS: prometheus.NewDesc(
+			"xpf_userspace_cos_sojourn_window_peak_ns",
+			"test desc",
+			[]string{"ifindex", "queue_id"}, nil,
+		),
 		cosSojournWindowedMinNS: prometheus.NewDesc(
 			"xpf_userspace_cos_sojourn_windowed_min_ns",
 			"test desc",
@@ -3712,10 +3717,12 @@ func TestEmitCoSSojourn_LabelsValuesAndGaugeType(t *testing.T) {
 					QueueID:              4,
 					SojournEwmaNS:        2500000,
 					SojournPeakNS:        9000000,
+					SojournWindowPeakNS:  4200000,
 					SojournWindowedMinNS: 1750000,
 				},
-				// Idle queue: all three gauges must still emit, as
-				// zeros (windowed-min 0 = no standing queue).
+				// Idle queue: all four gauges must still emit, as
+				// zeros (windowed-min 0 = no standing queue;
+				// window-peak 0 = no spike in last publish window).
 				{QueueID: 5},
 			},
 		}},
@@ -3752,9 +3759,11 @@ func TestEmitCoSSojourn_LabelsValuesAndGaugeType(t *testing.T) {
 	want := map[series]float64{
 		{c.cosSojournEwmaNS, "4"}:        2500000,
 		{c.cosSojournPeakNS, "4"}:        9000000,
+		{c.cosSojournWindowPeakNS, "4"}:  4200000,
 		{c.cosSojournWindowedMinNS, "4"}: 1750000,
 		{c.cosSojournEwmaNS, "5"}:        0,
 		{c.cosSojournPeakNS, "5"}:        0,
+		{c.cosSojournWindowPeakNS, "5"}:  0,
 		{c.cosSojournWindowedMinNS, "5"}: 0,
 	}
 	if !reflect.DeepEqual(values, want) {
@@ -3854,6 +3863,7 @@ func TestEmitCoSTelemetryMatchesIndividualEmitters(t *testing.T) {
 						AdmissionEcnMarked:                         26,
 						SojournEwmaNS:                              27,
 						SojournPeakNS:                              28,
+						SojournWindowPeakNS:                        37,
 						SojournWindowedMinNS:                       29,
 						FlowFairBucketsOccupied:                    30,
 						FlowFairFlowsActive:                        31,

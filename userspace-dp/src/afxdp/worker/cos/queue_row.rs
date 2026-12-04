@@ -52,7 +52,7 @@ use super::*;
 #[inline]
 pub(super) fn accumulate_queue_row(
     status: &mut crate::protocol::CoSQueueStatus,
-    queue: &CoSQueueRuntime,
+    queue: &mut CoSQueueRuntime,
     queue_config: Option<&CoSQueueConfig>,
     now_ns: u64,
 ) {
@@ -285,10 +285,14 @@ pub(super) fn accumulate_queue_row(
                 .waterfill_counters
                 .phase1_selected_no_progress,
         );
-    // #1829 Phase 1: sojourn telemetry, MAX-merged across worker
+    // #1829 Phase 1 / #19024: sojourn telemetry, MAX-merged across worker
     // instances (NOT summed — each instance measures its own queue
     // runtime's delay; the row reports the worst instance, matching
     // the gate semantics documented on `protocol::CoSQueueStatus`).
+    // `take_window_peak()` snapshots-and-resets the publish-window peak
+    // on the owner worker thread so each publish captures only spikes
+    // since the previous publish while `sojourn_peak_ns` retains the
+    // lifetime high-water mark.
     // The windowed-min export is evaluated against the snapshot
     // pass's `now_ns` so a queue that stopped popping >= 2 windows
     // ago reads 0 here rather than freezing its last busy reading.
@@ -296,6 +300,9 @@ pub(super) fn accumulate_queue_row(
     // counters above.
     status.sojourn_ewma_ns = status.sojourn_ewma_ns.max(queue.telemetry.sojourn.ewma_ns);
     status.sojourn_peak_ns = status.sojourn_peak_ns.max(queue.telemetry.sojourn.peak_ns);
+    status.sojourn_window_peak_ns = status
+        .sojourn_window_peak_ns
+        .max(queue.telemetry.sojourn.take_window_peak());
     status.sojourn_windowed_min_ns = status
         .sojourn_windowed_min_ns
         .max(queue.telemetry.sojourn.windowed_min_export(now_ns));

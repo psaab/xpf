@@ -86,12 +86,14 @@ type cosQueueView struct {
 	// waterfillPhase1Admissions = TX-ring pressure eating a small class's
 	// guarantee pass (#1630/#4256).
 	waterfillPhase1SelectedNoProgress uint64
-	// #1829 Phase 1: dequeue-time sojourn telemetry (queue-scoped,
+	// #1829 Phase 1 / #19024: dequeue-time sojourn telemetry (queue-scoped,
 	// MAX-merged across workers). Rendered only once the queue has
-	// recorded at least one sample (peak > 0) so idle queues stay
-	// clean. windowedMin is the standing-queue gate metric.
+	// recorded at least one sample (peak > 0 || win_peak > 0) so idle
+	// queues stay clean. windowedMin is the standing-queue gate metric;
+	// windowPeak is the peak since the previous status publish.
 	sojournEwmaNS        uint64
 	sojournPeakNS        uint64
+	sojournWindowPeakNS  uint64
 	sojournWindowedMinNS uint64
 }
 

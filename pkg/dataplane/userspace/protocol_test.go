@@ -1845,6 +1845,7 @@ func TestCoSQueueStatusSojournRoundTrip(t *testing.T) {
 	in := CoSQueueStatus{
 		SojournEwmaNS:        2500000,
 		SojournPeakNS:        9000000,
+		SojournWindowPeakNS:  4200000,
 		SojournWindowedMinNS: 1750000,
 	}
 	raw, err := json.Marshal(&in)
@@ -1858,6 +1859,7 @@ func TestCoSQueueStatusSojournRoundTrip(t *testing.T) {
 	for _, key := range []string{
 		"sojourn_ewma_ns",
 		"sojourn_peak_ns",
+		"sojourn_window_peak_ns",
 		"sojourn_windowed_min_ns",
 	} {
 		if _, ok := obj[key]; !ok {
@@ -1869,17 +1871,17 @@ func TestCoSQueueStatusSojournRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(raw, &back); err != nil {
 		t.Fatalf("unmarshal CoSQueueStatus: %v", err)
 	}
-	if back.SojournEwmaNS != 2500000 || back.SojournPeakNS != 9000000 || back.SojournWindowedMinNS != 1750000 {
+	if back.SojournEwmaNS != 2500000 || back.SojournPeakNS != 9000000 || back.SojournWindowPeakNS != 4200000 || back.SojournWindowedMinNS != 1750000 {
 		t.Fatalf("round-trip mismatch: got %+v, want %+v", back, in)
 	}
 
-	// Pre-#1829 helper payload (keys absent) must decode to zero.
+	// Pre-#1829 / pre-#19024 helper payload (keys absent) must decode to zero.
 	var legacy CoSQueueStatus
 	if err := json.Unmarshal([]byte(`{}`), &legacy); err != nil {
 		t.Fatalf("unmarshal legacy CoSQueueStatus: %v", err)
 	}
-	if legacy.SojournEwmaNS != 0 || legacy.SojournPeakNS != 0 || legacy.SojournWindowedMinNS != 0 {
-		t.Fatalf("legacy decode must zero-default #1829 fields: %+v", legacy)
+	if legacy.SojournEwmaNS != 0 || legacy.SojournPeakNS != 0 || legacy.SojournWindowPeakNS != 0 || legacy.SojournWindowedMinNS != 0 {
+		t.Fatalf("legacy decode must zero-default sojourn fields: %+v", legacy)
 	}
 }
 
