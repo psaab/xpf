@@ -578,7 +578,6 @@ fn build_nonexact_cos_batch_with_demand(
                 // guarantee rates are reserved.
                 let nonexact_budget = nonexact_surplus_budget_under_exact_demand(
                     root,
-                    binding_slot,
                     now_ns,
                     exact_demand_rate,
                     shared_exact_backlog.map(|backlog| &**backlog),

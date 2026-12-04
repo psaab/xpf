@@ -55,6 +55,14 @@ pub(super) fn build_colocated_nonexact_turn_batch(
         // observation (below), not at the epoch boundary.
         root.v61_pace_valid = false;
     }
+    // #19143: check the O(1) credit gates BEFORE walking queues or scanning
+    // flow-fair exact heads. If neither funded credits nor the epoch's
+    // minimum turn can fire, no turn is possible on this pass.
+    let funded_credits = v61_funded_credits(root);
+    let min_eligible = !root.v6_min_turn_done && v61_minimum_credits(root);
+    if !funded_credits && !min_eligible {
+        return None;
+    }
     if !root
         .queues
         .iter()
@@ -66,25 +74,42 @@ pub(super) fn build_colocated_nonexact_turn_batch(
         return None;
     }
     let frame = crate::afxdp::tx_frame_capacity() as u64;
-    let local_demand_mask = local_exact_demand_mask(root);
-    let exact_sent_now = v61_exact_sent_bytes(root);
-    // Pace (needs serviceable local demand). Codex v6.1 P2-3: the share is a
-    // coherent observation or nothing. A failed read leaves the window
-    // unopened (no funded turn on this check), never the full class rate;
-    // and the window opens WHERE the share is observed, so a share is never
-    // applied to time before it was read.
+    // Pace (needs serviceable local demand, and only matters when funded
+    // credits are available). Codex v6.1 P2-3: the share is a coherent
+    // observation or nothing. A failed read leaves the window unopened (no
+    // funded turn on this check), never the full class rate; and the window
+    // opens WHERE the share is observed, so a share is never applied to time
+    // before it was read.
+    //
+    // #19143: run at most ONE walk per eligible funded attempt, and ZERO
+    // head scans when the turn is a minimum turn, or when the pace window is
+    // already open and `elapsed < 100_000 || committed >= pace`. When opening
+    // the window, `elapsed == 0 < 100_000`, so `behind` is false without a
+    // second scan. When already open and behind pace, `cos_exact_queue_demands_reservation`
+    // proves both local exact demand and own-token head coverage in a single
+    // walk (O(1) for parked queues, at most one `cos_queue_front` per runnable
+    // exact queue, short-circuiting on the first demanding queue).
     let mut behind = false;
-    if !local_demand_mask.is_empty() {
-        if !root.v61_pace_valid
-            && let Some(share) = v61_pace_share(root, local_demand_mask)
-        {
-            root.v61_pace_share = share;
-            root.v61_pace_valid = true;
-            root.v6_anchor_ns = now_ns;
-            root.v6_exact_at_epoch_start = exact_sent_now;
-            root.v6_turn_sent = 0;
-        }
-        if root.v61_pace_valid {
+    #[cfg(test)]
+    let mut diag_demand_empty = false;
+    if funded_credits {
+        let exact_sent_now = v61_exact_sent_bytes(root);
+        if !root.v61_pace_valid {
+            let local_demand_mask = local_exact_demand_mask(root);
+            #[cfg(test)]
+            {
+                diag_demand_empty = local_demand_mask.is_empty();
+            }
+            if !local_demand_mask.is_empty()
+                && let Some(share) = v61_pace_share(root, local_demand_mask)
+            {
+                root.v61_pace_share = share;
+                root.v61_pace_valid = true;
+                root.v6_anchor_ns = now_ns;
+                root.v6_exact_at_epoch_start = exact_sent_now;
+                root.v6_turn_sent = 0;
+            }
+        } else {
             let elapsed = now_ns.saturating_sub(root.v6_anchor_ns);
             let pace = (root.v61_pace_share as u128 * elapsed as u128 * 98 / 100 / 1_000_000_000u128)
                 .min(u64::MAX as u128) as u64;
@@ -93,21 +118,30 @@ pub(super) fn build_colocated_nonexact_turn_batch(
             let committed = exact_sent_now
                 .wrapping_sub(root.v6_exact_at_epoch_start)
                 .saturating_add(root.v6_turn_sent);
-            let exact_holds_tokens = root.queues.iter().enumerate().any(|(queue_idx, queue)| {
-                queue.config.exact
-                    && local_demand_mask.counts(queue_idx)
-                    && crate::afxdp::cos::queue_ops::cos_queue_front(queue)
-                        .is_some_and(|head| queue.hot.tokens >= crate::afxdp::cos::cos_item_len(head))
-            });
-            behind = elapsed >= 100_000 && committed < pace && exact_holds_tokens;
+            if elapsed >= 100_000 && committed < pace {
+                let exact_holds_tokens = root.queues.iter().enumerate().any(|(queue_idx, queue)| {
+                    queue.config.exact
+                        && queue.config.guarantee_enabled
+                        && crate::afxdp::cos::queue_ops::cos_exact_queue_demands_reservation(
+                            root.parked_exact_demand,
+                            queue_idx,
+                            queue,
+                        )
+                });
+                #[cfg(test)]
+                {
+                    diag_demand_empty = !exact_holds_tokens;
+                }
+                behind = exact_holds_tokens;
+            }
         }
     }
-    let funded = behind && v61_funded_credits(root);
+    let funded = behind && funded_credits;
     #[cfg(test)]
     {
         use std::sync::atomic::Ordering::Relaxed;
         V61_DIAG[0].fetch_add(1, Relaxed);
-        if local_demand_mask.is_empty() { V61_DIAG[1].fetch_add(1, Relaxed); }
+        if diag_demand_empty { V61_DIAG[1].fetch_add(1, Relaxed); }
         if behind { V61_DIAG[2].fetch_add(1, Relaxed); }
         if root.v61_byte_credit > 0 { V61_DIAG[3].fetch_add(1, Relaxed); }
         if root.v61_opp_credit > 0 { V61_DIAG[4].fetch_add(1, Relaxed); }
@@ -127,7 +161,7 @@ pub(super) fn build_colocated_nonexact_turn_batch(
                 max_packets: (root.v61_opp_credit >> V61_CREDIT_SHIFT) as u64,
             },
         )
-    } else if !root.v6_min_turn_done && v61_minimum_credits(root) {
+    } else if min_eligible {
         (frame, SurplusPass::Colocated { max_packets: 1 })
     } else {
         return None;
@@ -151,15 +185,10 @@ pub(super) fn build_colocated_nonexact_turn_batch(
         Some(lease) if floor_on => RootGrantLimit::nonexact(lease.max_total_leased()),
         _ => RootGrantLimit::FULL,
     };
-    // The turn's byte budget reaches both the root request and the builder
-    // through the surplus deficit, over every queue index; restored after.
-    let mut saved_deficits = [0u64; 256];
-    for (i, queue) in root.queues.iter_mut().enumerate().take(256) {
-        saved_deficits[i] = queue.hot.surplus_deficit;
-        if !queue.config.exact && !cos_queue_is_empty(queue) {
-            queue.hot.surplus_deficit = queue.hot.surplus_deficit.max(turn_bytes);
-        }
-    }
+    // #19143: `SurplusPass::Colocated` applies `max(surplus_deficit, turn_bytes)`
+    // directly inside `select_cos_surplus_batch_filtered` without banking or
+    // mutating DRR deficits (eliminating the 2 KiB `saved_deficits` stack array
+    // and two O(Q) save/restore passes).
     let batch = select_cos_surplus_batch_filtered(
         root,
         now_ns,
@@ -169,9 +198,6 @@ pub(super) fn build_colocated_nonexact_turn_batch(
         local_scratch,
         prepared_scratch,
     );
-    for (i, queue) in root.queues.iter_mut().enumerate().take(256) {
-        queue.hot.surplus_deficit = saved_deficits[i];
-    }
     #[cfg(test)]
     if batch.is_some() {
         if funded {
@@ -472,7 +498,6 @@ pub(super) enum NonExactSurplusBudget<'a> {
 #[inline]
 pub(super) fn nonexact_surplus_budget_under_exact_demand<'a>(
     root: &mut CoSInterfaceRuntime,
-    binding_slot: u32,
     now_ns: u64,
     exact_demand_rate: u64,
     shared_exact_backlog: Option<&'a SharedCoSExactBacklog>,
@@ -499,8 +524,8 @@ pub(super) fn nonexact_surplus_budget_under_exact_demand<'a>(
             return NonExactSurplusBudget::Local(0);
         }
         // The interface-wide residual pool (#18748 metering, #19144
-        // reserve-before-submit) for ordinary (non-turn) surplus.
-        let _ = binding_slot;
+        // reserve-before-submit) for ordinary (non-turn) surplus (#19143
+        // dropped the dead `binding_slot` parameter).
         return NonExactSurplusBudget::Shared {
             backlog,
             rate_bytes: residual_rate,
