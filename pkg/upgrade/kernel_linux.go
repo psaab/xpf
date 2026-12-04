@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/psaab/xpf/pkg/envknob"
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"golang.org/x/sys/unix"
 )
@@ -524,19 +525,20 @@ func (s *realKernelSystem) GetBootNext() (string, error) {
 	return "", nil
 }
 
+const (
+	watchdogTimeoutEnv         = "XPF_KERNEL_WATCHDOG_TIMEOUT_SECS"
+	watchdogTimeoutDefaultSecs = 600
+	watchdogTimeoutMaxSecs     = 3600
+)
+
 // watchdogTimeoutSecs is the timeout armed before the candidate reboot. It must
 // exceed the WORST-CASE time from this arm to the candidate boot petting/
 // disarming the watchdog — which on physical servers includes a full UEFI POST
 // + memory training (minutes), so a 60s default would reset the box mid-POST
-// (r1 AGY). Default 600s; overridable via XPF_KERNEL_WATCHDOG_TIMEOUT_SECS.
+// (r1 AGY). Default 600s, bounded to [1, 3600] before narrowing to int32;
+// overridable via XPF_KERNEL_WATCHDOG_TIMEOUT_SECS (#17330).
 func watchdogTimeoutSecs() int32 {
-	if v := os.Getenv("XPF_KERNEL_WATCHDOG_TIMEOUT_SECS"); v != "" {
-		var n int
-		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
-			return int32(n)
-		}
-	}
-	return 600
+	return int32(envknob.PositiveInt(watchdogTimeoutEnv, watchdogTimeoutDefaultSecs, watchdogTimeoutMaxSecs))
 }
 
 // ArmWatchdog sets a generous timeout and pets once. NOTE: the watchdog is

@@ -31,15 +31,14 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"os"
 	"sort"
-	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane/userspace"
+	"github.com/psaab/xpf/pkg/envknob"
 	"github.com/vishvananda/netlink"
 )
 
@@ -58,17 +57,31 @@ const usableNUD = netlink.NUD_REACHABLE | netlink.NUD_STALE |
 // neighborProbeMaxTargetsDefault caps the per-tick force-probe
 // target count by default. Override via env
 // BPFRX_NEIGHBOR_PROBE_MAX_TARGETS for sites with very large
-// address-books. Read once via getNeighborProbeMaxTargets.
-const neighborProbeMaxTargetsDefault = 256
+// address-books. Read once at daemon construction via
+// readNeighborProbeMaxTargets (#17330).
+const (
+	neighborProbeMaxTargetsEnv     = "BPFRX_NEIGHBOR_PROBE_MAX_TARGETS"
+	neighborProbeMaxTargetsDefault = 256
+	neighborProbeMaxTargetsMax     = 65536
+)
 
-// getNeighborProbeMaxTargets returns the per-tick probe-target
-// cap, honoring BPFRX_NEIGHBOR_PROBE_MAX_TARGETS env override.
-// Invalid / non-positive values fall back to the default.
-func getNeighborProbeMaxTargets() int {
-	if v := os.Getenv("BPFRX_NEIGHBOR_PROBE_MAX_TARGETS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
+// readNeighborProbeMaxTargets reads and validates the per-tick probe-target
+// cap once at daemon construction. Invalid or out-of-range values emit a
+// one-time warning and fall back to neighborProbeMaxTargetsDefault.
+func readNeighborProbeMaxTargets() int {
+	return envknob.PositiveInt(
+		neighborProbeMaxTargetsEnv,
+		neighborProbeMaxTargetsDefault,
+		neighborProbeMaxTargetsMax,
+	)
+}
+
+// neighborProbeMaxTargetsCap returns the daemon's cached per-tick force-probe
+// target cap, falling back to neighborProbeMaxTargetsDefault when d is nil or
+// zero-initialized in unit tests.
+func (d *Daemon) neighborProbeMaxTargetsCap() int {
+	if d != nil && d.neighborProbeMaxTargets > 0 {
+		return d.neighborProbeMaxTargets
 	}
 	return neighborProbeMaxTargetsDefault
 }
@@ -373,7 +386,7 @@ func (d *Daemon) forceProbeNeighbors(cfg *config.Config) {
 	if len(targets) == 0 {
 		return
 	}
-	cap := getNeighborProbeMaxTargets()
+	cap := d.neighborProbeMaxTargetsCap()
 	start, count := d.forceProbeWindow(len(targets), cap)
 	// Review of #18625: both lines fired on every 15 s tick on every node.
 	// The truncation Warn is now edge-triggered, and the count logs at Debug.

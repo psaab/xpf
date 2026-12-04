@@ -898,6 +898,11 @@ type Daemon struct {
 	// in daemon_health.go, a different mechanism from the periodic-resolution
 	// supervision grouped here.
 	neighborGuards neighborPeriodicGuards
+	// neighborProbeMaxTargets caches the validated per-tick force-probe target
+	// cap once at daemon construction (#17330). Zero falls back to
+	// neighborProbeMaxTargetsDefault so struct-literal Daemons in unit tests
+	// work without calling New.
+	neighborProbeMaxTargets int
 	// neighborWarmDialer is the socket factory warmNeighborCache uses to trigger
 	// kernel neighbor (ARP/ND) resolution on failover. Nil in production (the
 	// default udpNeighborWarmDialer is used); tests inject a fake to count
@@ -2592,6 +2597,7 @@ func New(opts Options) (*Daemon, error) {
 	store.SetConfigDBWriterVersion(opts.Version)
 
 	d11ArmEnabled := os.Getenv("XPF_ATTEST_10484_ARM") == "1"
+	neighborProbeMaxTargets := readNeighborProbeMaxTargets()
 	// The D11 ledger key must distinguish the two HA nodes even when they
 	// process identical request/lease tuples.
 	d11NodeID, hostErr := os.Hostname()
@@ -2654,6 +2660,7 @@ func New(opts Options) (*Daemon, error) {
 		failoverActuations:         *newFailoverActuationRegistry(),
 		userspaceDemotionPrepUntil: make(map[int]time.Time),
 		applySem:                   semaphore.NewWeighted(1),
+		neighborProbeMaxTargets:    neighborProbeMaxTargets,
 	}
 	d.flowFamilies = newFlowFamilies(d)
 	store.SetConfirmRecoveryClockSkewCheck(d.confirmRecoveryClockSkewActive)

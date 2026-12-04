@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"net"
+	"path/filepath"
 	"syscall"
 	"testing"
 
@@ -412,5 +413,73 @@ func TestCompositeNUDStateUnusable(t *testing.T) {
 					tc.state, usable, tc.usable)
 			}
 		})
+	}
+}
+
+func TestNeighborProbeMaxTargetsValidation_17330(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int
+	}{
+		{"900", 900},
+		{"1", 1},
+		{"65536", 65536},
+		{"65537", neighborProbeMaxTargetsDefault},
+		{"15m", neighborProbeMaxTargetsDefault},
+		{"900s", neighborProbeMaxTargetsDefault},
+		{"10 minutes", neighborProbeMaxTargetsDefault},
+		{"4294967297", neighborProbeMaxTargetsDefault},
+		{"2147483648", neighborProbeMaxTargetsDefault},
+		{"-1", neighborProbeMaxTargetsDefault},
+		{"0", neighborProbeMaxTargetsDefault},
+		{"", neighborProbeMaxTargetsDefault},
+	}
+
+	for _, tc := range cases {
+		t.Run("raw="+tc.raw, func(t *testing.T) {
+			t.Setenv(neighborProbeMaxTargetsEnv, tc.raw)
+			if got := readNeighborProbeMaxTargets(); got != tc.want {
+				t.Fatalf("readNeighborProbeMaxTargets() with %s=%q = %d, want %d", neighborProbeMaxTargetsEnv, tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNeighborProbeMaxTargetsReadOnceAtConstruction_17330(t *testing.T) {
+	// Zero-value and nil Daemon structs must fall back to the default cap.
+	if got := (&Daemon{}).neighborProbeMaxTargetsCap(); got != neighborProbeMaxTargetsDefault {
+		t.Fatalf("(&Daemon{}).neighborProbeMaxTargetsCap() = %d, want %d", got, neighborProbeMaxTargetsDefault)
+	}
+	var nilDaemon *Daemon
+	if got := nilDaemon.neighborProbeMaxTargetsCap(); got != neighborProbeMaxTargetsDefault {
+		t.Fatalf("(*Daemon)(nil).neighborProbeMaxTargetsCap() = %d, want %d", got, neighborProbeMaxTargetsDefault)
+	}
+
+	origLockPath := DaemonLockPath
+	t.Cleanup(func() { DaemonLockPath = origLockPath })
+	DaemonLockPath = filepath.Join(t.TempDir(), "xpfd.lock")
+
+	t.Setenv(neighborProbeMaxTargetsEnv, "512")
+	d, err := New(Options{
+		ConfigFile:  filepath.Join(t.TempDir(), "xpf.conf"),
+		NoDataplane: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		if d.daemonLockLease != nil {
+			d.daemonLockLease.release()
+		}
+	})
+
+	if got := d.neighborProbeMaxTargetsCap(); got != 512 {
+		t.Fatalf("initial cap = %d, want 512", got)
+	}
+
+	// Mutating the env after daemon construction must not change the cached cap.
+	t.Setenv(neighborProbeMaxTargetsEnv, "1024")
+	if got := d.neighborProbeMaxTargetsCap(); got != 512 {
+		t.Fatalf("cap after env mutation = %d, want frozen 512", got)
 	}
 }
