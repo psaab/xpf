@@ -77,6 +77,21 @@ func TestLegacyEBPFCompilePathCannotRecur17297(t *testing.T) {
 	foundApplyConfig := false
 	var attachXDPCallers []string
 
+	isUserspaceShimCompileType := func(expr ast.Expr) bool {
+		for {
+			switch t := expr.(type) {
+			case *ast.ParenExpr:
+				expr = t.X
+			case *ast.StarExpr:
+				expr = t.X
+			case *ast.Ident:
+				return t.Name == "userspaceShimCompileDataplane"
+			default:
+				return false
+			}
+		}
+	}
+
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -89,7 +104,14 @@ func TestLegacyEBPFCompilePathCannotRecur17297(t *testing.T) {
 
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
+			if !ok {
+				continue
+			}
+			if fn.Name.Name == "skipGenericAttachForVLANChild" {
+				pos := fset.Position(fn.Pos())
+				t.Errorf("%s:%d declares retired legacy function skipGenericAttachForVLANChild", name, pos.Line)
+			}
+			if fn.Body == nil {
 				continue
 			}
 			recv := ""
@@ -131,9 +153,24 @@ func TestLegacyEBPFCompilePathCannotRecur17297(t *testing.T) {
 						t.Errorf("%s:%d references retired legacy symbol %s", name, pos.Line, node.Name)
 					}
 				case *ast.TypeAssertExpr:
-					if id, ok := node.Type.(*ast.Ident); ok && id.Name == "userspaceShimCompileDataplane" {
+					if isUserspaceShimCompileType(node.Type) {
 						pos := fset.Position(node.Pos())
 						t.Errorf("%s:%d type-asserts userspaceShimCompileDataplane (legacy mode branch)", name, pos.Line)
+					}
+				case *ast.TypeSwitchStmt:
+					if node.Body != nil {
+						for _, stmt := range node.Body.List {
+							cc, ok := stmt.(*ast.CaseClause)
+							if !ok {
+								continue
+							}
+							for _, expr := range cc.List {
+								if isUserspaceShimCompileType(expr) {
+									pos := fset.Position(expr.Pos())
+									t.Errorf("%s:%d type-switches on userspaceShimCompileDataplane (legacy mode branch)", name, pos.Line)
+								}
+							}
+						}
 					}
 				case *ast.CallExpr:
 					if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "AttachXDP" {

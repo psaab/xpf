@@ -72,9 +72,10 @@ func compile13162(t *testing.T, cfg *config.Config) (*dp13162, *CompileResult, e
 	return dp, res, err
 }
 
-// #13162 (D4-03): the legacy compiler must lower wildcard and literal tokens,
-// and reject feed-bound names whose runtime prefixes it cannot access rather
-// than treating them as match-any.
+// #13162 (D4-03), updated #17297: policy compilation must lower wildcard and
+// literal address tokens, and allocate a non-zero synthetic address ID for
+// dynamic-address bindings rather than widening them to match-any (real feed
+// prefix enforcement lives in the userspace snapshot).
 func TestCompilePoliciesAddressTokens13162(t *testing.T) {
 	cases := []struct {
 		src, wantCIDR string

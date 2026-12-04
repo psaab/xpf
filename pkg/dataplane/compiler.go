@@ -1184,17 +1184,14 @@ func compileApplications(dp DataPlane, cfg *config.Config, result *CompileResult
 	return nil
 }
 
-// resolveAddrList resolves a list of address names to a single address ID.
-// If the list has one entry, returns that entry's ID directly.
-// If the list has multiple entries, creates an implicit address-set containing
-// all referenced addresses and returns the set's ID.
-// resolveAddrList resolves address-book names and policy address tokens to one
-// address ID. ID 0 is the match-any sentinel; dynamic bindings without feed
-// contents cannot be represented by this compiler and are rejected rather
-// than widened to match-any, except on the userspace shim path whose setters
-// are no-ops and whose real enforcement comes from the userspace snapshot.
-// zone selects the zone-local book consulted ahead of the global book (""
-// = global only, used for unscoped global policies).
+// resolveAddrList resolves address-book names and policy address tokens to a
+// single address ID (returning a single entry's ID directly, or creating an
+// implicit address-set ID when multiple entries are given). ID 0 is the
+// match-any sentinel; dynamic-address bindings allocate a non-zero synthetic
+// address ID rather than widening to match-any, with real feed-prefix
+// enforcement handled by the userspace snapshot (#14335, #17297). zone selects
+// the zone-local book consulted ahead of the global book ("" = global only,
+// used for unscoped global policies).
 func resolveAddrList(dp DataPlane, cfg *config.Config, names []string, result *CompileResult, zone ...string) (uint32, error) {
 	if len(names) == 0 {
 		return 0, nil

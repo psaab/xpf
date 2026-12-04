@@ -1916,9 +1916,9 @@ snap`, and there are two of them — one per acceptance path).
 
 ## Entry points
 
-- `DataPlane` — `dataplane.go`. Legacy BPF-shaped interface kept for the
-  legacy eBPF compiler and compatibility adapters (DPDK retired #1525). New
-  daemon-facing code should not add methods here.
+- `DataPlane` — `dataplane.go`. Legacy BPF-shaped interface kept for
+  `CompileConfig` / `userspaceShimCompileDataplane` and compatibility adapters
+  (DPDK retired #1525). New daemon-facing code should not add methods here.
 - DPDK backend deleted in #1528 (umbrella #1525). The `pkg/dataplane/dpdk`
   package no longer exists.
 - `RuntimeDataPlane`, `ConfigSink`, `SessionStore`, `Telemetry`,
@@ -1928,7 +1928,7 @@ snap`, and there are two of them — one per acceptance path).
   compile/config entry point; userspace AF_XDP does not need to implement the
   legacy BPF-shaped `Compile` method just to receive committed config.
 - `NewRuntimeDataPlane(dpType)` — `dataplane.go`. Runtime-domain constructor
-  kept for the explicit legacy eBPF rollback, the retired-DPDK sentinel, and
+  kept for the retired `TypeEBPF` / `TypeDPDK` sentinels and
   compatibility/test seams such as the userspace runtime registry round-trip.
   The daemon's default and explicit userspace boot path now goes through
   `userspace.Boot()` via `pkg/daemon/buildRuntimeDataPlane()`. The current

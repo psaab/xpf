@@ -809,9 +809,8 @@ type zoneMapState struct {
 	attachedXDP map[int]bool
 	// xdpIfindexes collects ifindexes for deferred XDP attachment.
 	xdpIfindexes []int
-	// tunnelIfindexes: tunnel interfaces need XDP for ingress but must NOT be in
-	// redirect_capable or tx_ports — bpf_redirect_map sends the full Ethernet
-	// frame, but POINTOPOINT tunnels expect raw IP.
+	// tunnelIfindexes marks POINTOPOINT tunnel interfaces (GRE, ip6gre, XFRM)
+	// that require generic-mode XDP ingress attachment rather than native XDP.
 	tunnelIfindexes map[int]bool
 	// #8119/#8120: the merged desired state per physical netdev, decided once
 	// per apply, plus the netdevs already actuated from it. Together they are

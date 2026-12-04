@@ -68,6 +68,7 @@ func TestRetiredEBPFDocsAndDocComments17304(t *testing.T) {
 		"into eBPF " + "map entries",
 		"legacy program " + "loader",
 		"Compile eBPF " + "dataplane",
+		"explicit legacy eBPF " + "rollback",
 	}
 
 	files := []string{
