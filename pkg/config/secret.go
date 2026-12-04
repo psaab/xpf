@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -314,6 +315,19 @@ func urlHostPortPlausible(host string) bool {
 		if end < 0 {
 			return false // unterminated IPv6 literal
 		}
+		interior := host[1:end]
+		// Strip optional IPv6 zone suffix (%25zone or %zone) before validating
+		// that the bracketed interior is a genuine IPv6 literal (#19001).
+		if pct := strings.IndexByte(interior, '%'); pct >= 0 {
+			if strings.ContainsAny(interior[pct+1:], ":@") {
+				return false
+			}
+			interior = interior[:pct]
+		}
+		addr, err := netip.ParseAddr(interior)
+		if err != nil || !addr.Is6() {
+			return false
+		}
 		rest = host[end+1:]
 		if rest == "" {
 			return true
@@ -323,11 +337,20 @@ func urlHostPortPlausible(host string) bool {
 		}
 		return isAllDigits(rest[1:])
 	}
-	i := strings.LastIndexByte(rest, ':')
-	if i < 0 {
+	first := strings.IndexByte(rest, ':')
+	if first < 0 {
 		return true // no port separator at all
 	}
-	return isAllDigits(rest[i+1:])
+	last := strings.LastIndexByte(rest, ':')
+	if first != last {
+		// Multiple colons without brackets: only a bare IPv6 literal (e.g.
+		// "::1", "2001:db8::1") is plausible; "user:SECRET.example:8443",
+		// "user:SECRET:8443", and "user:SECRET:" are missing-'@' credentials
+		// (#19001).
+		addr, err := netip.ParseAddr(rest)
+		return err == nil && addr.Is6()
+	}
+	return isAllDigits(rest[last+1:])
 }
 
 // isAllDigits reports whether s consists solely of ASCII digits. An empty

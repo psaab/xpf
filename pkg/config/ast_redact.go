@@ -709,7 +709,6 @@ func forEachEmbeddedPayload(n *Node, full, base []string, visit func(embeddedPay
 			location := redactedLocName(childFull, len(full)-1)
 			appendEmbeddedPayloadSites(child, 0, location, visit)
 		}
-		return
 	}
 	if tailStart < len(n.Keys) {
 		location := redactedLocName(full, len(base)+tailStart-1)

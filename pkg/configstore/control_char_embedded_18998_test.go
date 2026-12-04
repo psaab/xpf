@@ -177,9 +177,40 @@ func TestCheckTextControlCharEmbeddedRedactsErrors18998(t *testing.T) {
 			secret: "CHECKTEXT-JOINED-18998",
 		},
 		{
-			name:   "block quoted url",
-			text:   embeddedControlCharHier18998,
-			secret: "STORE-QUOTED-SET-18998",
+			name: "block quoted url",
+			text: `
+event-options {
+    policy p-block-url {
+        events ping_test_failed;
+        then {
+            change-configuration {
+                commands {
+                    "set security dynamic-address feed-server fs1 url \"https://user:CHECKTEXT-BLOCK-URL-18998@feeds.example/list\n\"";
+                }
+            }
+        }
+    }
+}
+`,
+			secret: "CHECKTEXT-BLOCK-URL-18998",
+		},
+		{
+			name: "block joined",
+			text: `
+event-options {
+    policy p-block-joined {
+        events ping_test_failed;
+        then {
+            change-configuration {
+                commands {
+                    delete security ike policy pol1 pre-shared-key ascii-text "CHECKTEXT-BLOCK-JOINED-18998\n";
+                }
+            }
+        }
+    }
+}
+`,
+			secret: "CHECKTEXT-BLOCK-JOINED-18998",
 		},
 	}
 
@@ -189,8 +220,18 @@ func TestCheckTextControlCharEmbeddedRedactsErrors18998(t *testing.T) {
 			if err == nil {
 				t.Fatalf("CheckText must reject control char (%s)", tc.name)
 			}
-			if strings.Contains(err.Error(), tc.secret) {
-				t.Fatalf("CheckText error leaked embedded credential %q (#18998): %v", tc.secret, err)
+			msg := err.Error()
+			if strings.Contains(msg, tc.secret) {
+				t.Fatalf("CheckText error leaked embedded credential %q (#18998): %s", tc.secret, msg)
+			}
+			if !strings.Contains(msg, "control characters") {
+				t.Fatalf("CheckText error lost control-char diagnostic (%s): %s", tc.name, msg)
+			}
+			if !strings.Contains(msg, "change-configuration commands") {
+				t.Fatalf("CheckText error lost change-configuration commands location (%s): %s", tc.name, msg)
+			}
+			if !strings.Contains(msg, config.SecretRedacted) {
+				t.Fatalf("CheckText error missing redaction sentinel %q (%s): %s", config.SecretRedacted, tc.name, msg)
 			}
 		})
 	}

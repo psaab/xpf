@@ -2338,8 +2338,10 @@ func scrubUserinfoInText(s string) string {
 		// Preserve trailing sentence punctuation RedactURL would treat
 		// as part of the authority (e.g. "host:53:" in a dial error is
 		// part of the token and must stay attached to the host).
-		if r := config.RedactURL(f); r != f {
-			fields[i] = r
+		trimmed := strings.TrimRight(f, ":")
+		suffix := f[len(trimmed):]
+		if r := config.RedactURL(trimmed); r != trimmed {
+			fields[i] = r + suffix
 			changed = true
 		}
 	}

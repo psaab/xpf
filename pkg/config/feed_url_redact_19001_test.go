@@ -46,6 +46,56 @@ func TestFeedServerMalformedURLRedactsParseReason19001(t *testing.T) {
 			cmd:    `set security dynamic-address feed-server threat hostname "user:HOSTSECRET19001@%"`,
 			secret: "HOSTSECRET19001",
 		},
+		{
+			name:   "base url missing-at with explicit host and port (malformed escape)",
+			cmd:    `set security dynamic-address feed-server threat url "https://user:PORTSECRET19001.example:8443/list%ZZ.txt"`,
+			secret: "PORTSECRET19001",
+		},
+		{
+			name:   "base url missing-at with explicit host and port (plaintext http)",
+			cmd:    `set security dynamic-address feed-server threat url "http://user:PLAINPORT19001.example:8443/list.txt"`,
+			secret: "PLAINPORT19001",
+		},
+		{
+			name:   "base url missing-at with direct numeric port (malformed escape)",
+			cmd:    `set security dynamic-address feed-server threat url "https://user:DIRECTPORT19001:8443/list%ZZ.txt"`,
+			secret: "DIRECTPORT19001",
+		},
+		{
+			name:   "base url missing-at with empty trailing port (malformed escape)",
+			cmd:    `set security dynamic-address feed-server threat url "https://user:EMPTYPORT19001:/list%ZZ.txt"`,
+			secret: "EMPTYPORT19001",
+		},
+		{
+			name:   "hostname leaf missing-at with explicit port (malformed escape)",
+			cmd:    `set security dynamic-address feed-server threat hostname "user:HOSTPORT19001.example:8443/%ZZ"`,
+			secret: "HOSTPORT19001",
+		},
+		{
+			name:   "base url bracketed non-IPv6 authority",
+			cmd:    `set security dynamic-address feed-server threat url "https://[user:BRACKETSECRET19001]/list.txt"`,
+			secret: "BRACKETSECRET19001",
+		},
+		{
+			name:   "base url bracketed non-IPv6 authority with port",
+			cmd:    `set security dynamic-address feed-server threat url "https://[user:BRACKETPORT19001]:8443/list.txt"`,
+			secret: "BRACKETPORT19001",
+		},
+		{
+			name:   "schemeless credentialed url does not echo leading token as scheme",
+			cmd:    `set security dynamic-address feed-server threat url "apitoken19001:x@feeds.example/list.txt"`,
+			secret: "apitoken19001",
+		},
+		{
+			name:   "base url embedded quote in missing-at credential",
+			cmd:    `set security dynamic-address feed-server threat url "https://user:SEC\"RET19001.example/list.txt"`,
+			secret: "RET19001",
+		},
+		{
+			name:   "base url invalid percent escape inside userinfo",
+			cmd:    `set security dynamic-address feed-server threat url "https://u:my%se@feeds.example/"`,
+			secret: "%se",
+		},
 	}
 
 	for _, tc := range cases {
@@ -63,7 +113,7 @@ func TestFeedServerMalformedURLRedactsParseReason19001(t *testing.T) {
 			if strings.Contains(msg, tc.secret) {
 				t.Fatalf("CompileConfig error leaked secret %q (#19001): %s", tc.secret, msg)
 			}
-			if !strings.Contains(msg, "threat") || !strings.Contains(msg, "malformed") {
+			if !strings.Contains(msg, "threat") || (!strings.Contains(msg, "malformed") && !strings.Contains(msg, "plaintext")) {
 				t.Fatalf("CompileConfig error lost diagnostic context: %s", msg)
 			}
 			if !strings.Contains(msg, SecretRedacted) {
@@ -78,8 +128,8 @@ func TestFeedServerMalformedURLRedactsParseReason19001(t *testing.T) {
 			if strings.Contains(joinedWarnings, tc.secret) {
 				t.Fatalf("CompileConfigLenient warning leaked secret %q (#19001): %s", tc.secret, joinedWarnings)
 			}
-			if !strings.Contains(joinedWarnings, "threat") || !strings.Contains(joinedWarnings, "malformed") {
-				t.Fatalf("CompileConfigLenient missing malformed feed-server warning: %v", cfg.Warnings)
+			if !strings.Contains(joinedWarnings, "threat") || (!strings.Contains(joinedWarnings, "malformed") && !strings.Contains(joinedWarnings, "plaintext")) {
+				t.Fatalf("CompileConfigLenient missing feed-server warning: %v", cfg.Warnings)
 			}
 		})
 	}
@@ -106,6 +156,26 @@ func TestFeedEntryMalformedPathRedactsParseReason19001(t *testing.T) {
 			path:   "//user:PATHUSER19001@%",
 			secret: "PATHUSER19001",
 		},
+		{
+			name:   "scheme-relative missing-at with explicit port",
+			path:   "//user:PATHPORT19001.example:8443/list.txt",
+			secret: "PATHPORT19001",
+		},
+		{
+			name:   "scheme-relative missing-at with explicit port and parse error",
+			path:   "//user:PATHPORTESC19001.example:8443/list%ZZ.txt",
+			secret: "PATHPORTESC19001",
+		},
+		{
+			name:   "scheme-relative missing-at with empty trailing port",
+			path:   "//user:PATHEMPTYPORT19001:/list.txt",
+			secret: "PATHEMPTYPORT19001",
+		},
+		{
+			name:   "scheme-relative bracketed non-IPv6 authority",
+			path:   "//[user:PATHBRACKET19001]/list.txt",
+			secret: "PATHBRACKET19001",
+		},
 	}
 
 	for _, tc := range cases {
@@ -124,7 +194,7 @@ func TestFeedEntryMalformedPathRedactsParseReason19001(t *testing.T) {
 			if strings.Contains(msg, tc.secret) {
 				t.Fatalf("CompileConfig error leaked feed-path secret %q (#19001): %s", tc.secret, msg)
 			}
-			if !strings.Contains(msg, "threat") || !strings.Contains(msg, "malformed") {
+			if !strings.Contains(msg, "threat") || (!strings.Contains(msg, "malformed") && !strings.Contains(msg, "plaintext")) {
 				t.Fatalf("CompileConfig error lost diagnostic context: %s", msg)
 			}
 			if !strings.Contains(msg, SecretRedacted) {
@@ -158,6 +228,19 @@ func TestFeedServerValidURLAndPathPositiveControl19001(t *testing.T) {
 }
 
 func TestRedactURLParseErrorEdgeCases19001(t *testing.T) {
+	// Genuine non-HTTP scheme with "://" still names the scheme in the error.
+	ftpTree := buildTree5183(t, []string{
+		`set security dynamic-address feed-server threat url "ftp://feeds.example/list.txt"`,
+		"set security dynamic-address address-name bad profile feed-name threat",
+	})
+	_, ftpErr := CompileConfig(ftpTree)
+	if ftpErr == nil {
+		t.Fatal("CompileConfig must reject ftp:// feed-server url")
+	}
+	if !strings.Contains(ftpErr.Error(), `scheme "ftp" is not http or https`) {
+		t.Fatalf("genuine ftp:// scheme lost diagnostic scheme name: %v", ftpErr)
+	}
+
 	// Clean malformed input preserves full parser diagnostic verbatim.
 	cleanReason := FeedEntryPathError("/denylist%ZZ.txt")
 	if !strings.Contains(cleanReason, `invalid URL escape "%ZZ"`) {

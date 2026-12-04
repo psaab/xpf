@@ -57,6 +57,31 @@ func TestRedactURLCredentialSlots_6609(t *testing.T) {
 			in:   "http://[" + sentinel6609 + "/",
 			why:  "an unterminated bracket cannot be a host, so nothing in it may be printed",
 		},
+		{
+			name: "missing @ with explicit host and numeric port (#19001)",
+			in:   "https://user:" + sentinel6609 + ".example:8443/list.txt",
+			why:  "unbracketed multi-colon authority must not pass via LastIndexByte(':') + numeric port",
+		},
+		{
+			name: "missing @ with numeric port directly after password (#19001)",
+			in:   "https://user:" + sentinel6609 + ":8443/list.txt",
+			why:  "unbracketed multi-colon authority with numeric suffix is not a valid IPv6 literal",
+		},
+		{
+			name: "missing @ with empty trailing port (#19001)",
+			in:   "https://user:" + sentinel6609 + ":/list.txt",
+			why:  "trailing empty port after second colon must not exempt a missing-@ credential",
+		},
+		{
+			name: "bracketed non-IPv6 authority hiding a credential (#19001)",
+			in:   "https://[user:" + sentinel6609 + "]/list.txt",
+			why:  "brackets only exempt genuine IPv6 literals, never arbitrary user:pass text",
+		},
+		{
+			name: "bracketed non-IPv6 authority with port (#19001)",
+			in:   "https://[user:" + sentinel6609 + "]:8443/list.txt",
+			why:  "adding a numeric port after a non-IPv6 bracketed authority must still redact",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := RedactURL(tc.in)
@@ -129,11 +154,18 @@ func TestURLHostPortPlausible_6609(t *testing.T) {
 		{"host:", true},                  // empty port — url.Parse accepts it
 		{"[::1]", true},                  // bare IPv6 literal
 		{"[::1]:8080", true},             // IPv6 literal with port
-		{"::1", true},                    // unbracketed v6: last colon suffix is digits
+		{"[fe80::1%25eth0]:8443", true},  // IPv6 literal with RFC 6874 zone and port
+		{"::1", true},                    // unbracketed v6: valid IPv6 literal
 		{"user:PASSWORD.example", false}, // the missing-@ typo
-		{"host:notaport", false},         // non-numeric port
-		{"[::1", false},                  // unterminated literal
-		{"[::1]junk", false},             // junk after the literal
+		{"user:PASSWORD.example:8443", false},
+		{"user:PASSWORD:8443", false},
+		{"user:PASSWORD:", false},
+		{"[user:PASSWORD]", false},
+		{"[user:PASSWORD]:8443", false},
+		{"[127.0.0.1]", false},
+		{"host:notaport", false}, // non-numeric port
+		{"[::1", false},          // unterminated literal
+		{"[::1]junk", false},     // junk after the literal
 	} {
 		if got := urlHostPortPlausible(tc.host); got != tc.want {
 			t.Fatalf("urlHostPortPlausible(%q) = %v, want %v", tc.host, got, tc.want)

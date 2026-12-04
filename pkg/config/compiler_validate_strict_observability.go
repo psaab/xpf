@@ -378,6 +378,14 @@ func feedServerBaseURLUnconstructible(resolved string) string {
 		if u.Scheme == "" {
 			return "missing http/https scheme"
 		}
+		// A schemeless credentialed URL like "apitoken:x@feeds.example/list.txt"
+		// parses with u.Scheme="apitoken" and u.Opaque="x@feeds.example/list.txt".
+		// Never echo u.Scheme when the URL is opaque or RedactURL masked that
+		// leading slot (#19001); genuine non-HTTP schemes with "://" (e.g.
+		// "ftp://...") still name the scheme.
+		if u.Opaque != "" || !strings.HasPrefix(strings.ToLower(RedactURL(resolved)), strings.ToLower(u.Scheme)+":") {
+			return fmt.Sprintf("scheme %s is not http or https", SecretRedacted)
+		}
 		return fmt.Sprintf("scheme %q is not http or https", u.Scheme)
 	}
 	if u.Host == "" {

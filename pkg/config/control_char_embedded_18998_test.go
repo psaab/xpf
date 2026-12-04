@@ -269,6 +269,226 @@ event-options {
 			secrets: []string{"CONTROL-direct-url-SECRET"},
 			wantLoc: "feed-server fs1 url",
 		},
+		{
+			name:    "quoted set bare missing-at URL split by newline (lexOK true)",
+			build:   parseSet(`set event-options policy p1 then change-configuration commands "set security dynamic-address feed-server fs1 url https://user:PART1SPLIT18998\nPART2SPLIT18998/list"`),
+			secrets: []string{"PART1SPLIT18998", "PART2SPLIT18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name: "quoted set bare missing-at URL split by BEL control char",
+			build: func(t *testing.T) *ConfigTree {
+				t.Helper()
+				tree := parseSet(`set event-options policy p1 then change-configuration commands "set security dynamic-address feed-server fs1 url PLACEHOLDER"`)(t)
+				var inject func([]*Node)
+				inject = func(nodes []*Node) {
+					for _, n := range nodes {
+						for i, k := range n.Keys {
+							if strings.Contains(k, "PLACEHOLDER") {
+								n.Keys[i] = strings.Replace(k, "PLACEHOLDER", "https://user:BELPART118998\x07BELPART218998/list", 1)
+							}
+						}
+						inject(n.Children)
+					}
+				}
+				inject(tree.Children)
+				return tree
+			},
+			secrets: []string{"BELPART118998", "BELPART218998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name:    "joined tail control char inside secret keyword",
+			build:   parseSet(`set event-options policy p1 then change-configuration commands set security ike policy pol1 "pre-shared-key\n" ascii-text JOINEDKWSECRET18998`),
+			secrets: []string{"JOINEDKWSECRET18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name:    "joined tail multi-word quoted keyword token",
+			build:   parseSet(`set event-options policy p1 then change-configuration commands set security ike policy pol1 "pre-shared-key ascii-text" "JOINEDMULTISECRET18998\n"`),
+			secrets: []string{"JOINEDMULTISECRET18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name:    "joined tail unterminated comment prefix after verb",
+			build:   parseSet(`set event-options policy p1 then change-configuration commands set "/* unclosed" "JOINEDCOMMENTSECRET18998\n"`),
+			secrets: []string{"JOINEDCOMMENTSECRET18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name: "joined tail unterminated comment prefix at tail start",
+			build: func(t *testing.T) *ConfigTree {
+				t.Helper()
+				// Unquoted leading "/*unclosed" token starts a joined tail
+				// whose site.command() is an unterminated block comment.
+				leaf := &Node{
+					Keys:       []string{"commands", "/*unclosed", "JOINEDCOMMENTSTART18998\n"},
+					KeysQuoted: []bool{false, false, true},
+					IsLeaf:     true,
+				}
+				return &ConfigTree{Children: []*Node{{
+					Keys: []string{"event-options"},
+					Children: []*Node{{
+						Keys: []string{"policy", "p1"},
+						Children: []*Node{{
+							Keys: []string{"then"},
+							Children: []*Node{{
+								Keys:     []string{"change-configuration"},
+								Children: []*Node{leaf},
+							}},
+						}},
+					}},
+				}}}
+			},
+			secrets: []string{"JOINEDCOMMENTSTART18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name: "provenance-less single-key node with BEL control bytes",
+			build: func(t *testing.T) *ConfigTree {
+				t.Helper()
+				// Hand-constructed AST with no quote provenance and no spaces,
+				// only 0x07 control bytes separating tokens.
+				leaf := &Node{
+					Keys:   []string{"commands", "set\x07security\x07ike\x07policy\x07pol1\x07pre-shared-key\x07ascii-text\x07PROVLESSECRET18998"},
+					IsLeaf: true,
+				}
+				return &ConfigTree{Children: []*Node{{
+					Keys: []string{"event-options"},
+					Children: []*Node{{
+						Keys: []string{"policy", "p1"},
+						Children: []*Node{{
+							Keys: []string{"then"},
+							Children: []*Node{{
+								Keys:     []string{"change-configuration"},
+								Children: []*Node{leaf},
+							}},
+						}},
+					}},
+				}}}
+			},
+			secrets: []string{"PROVLESSECRET18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name: "grandchild under commands block does not leak ancestor embedded command",
+			build: func(t *testing.T) *ConfigTree {
+				t.Helper()
+				grandchild := &Node{
+					Keys:   []string{"nested-bad\n"},
+					IsLeaf: true,
+				}
+				cmdChild := &Node{
+					Keys:       []string{"set security ike policy pol1 pre-shared-key ascii-text GRANDCHILDANCESTOR18998"},
+					KeysQuoted: []bool{true},
+					Children:   []*Node{grandchild},
+				}
+				return &ConfigTree{Children: []*Node{{
+					Keys: []string{"event-options"},
+					Children: []*Node{{
+						Keys: []string{"policy", "p1"},
+						Children: []*Node{{
+							Keys: []string{"then"},
+							Children: []*Node{{
+								Keys: []string{"change-configuration"},
+								Children: []*Node{{
+									Keys:     []string{"commands"},
+									Children: []*Node{cmdChild},
+								}},
+							}},
+						}},
+					}},
+				}}}
+			},
+			secrets: []string{"GRANDCHILDANCESTOR18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name: "grandchild bad annotation under commands block does not leak ancestor embedded command",
+			build: func(t *testing.T) *ConfigTree {
+				t.Helper()
+				grandchild := &Node{
+					Keys:       []string{"nested-ok"},
+					Annotation: "bad */ comment",
+					IsLeaf:     true,
+				}
+				cmdChild := &Node{
+					Keys:       []string{"set security ike policy pol1 pre-shared-key ascii-text GRANDCHILDANNOT18998"},
+					KeysQuoted: []bool{true},
+					Children:   []*Node{grandchild},
+				}
+				return &ConfigTree{Children: []*Node{{
+					Keys: []string{"event-options"},
+					Children: []*Node{{
+						Keys: []string{"policy", "p1"},
+						Children: []*Node{{
+							Keys: []string{"then"},
+							Children: []*Node{{
+								Keys: []string{"change-configuration"},
+								Children: []*Node{{
+									Keys:     []string{"commands"},
+									Children: []*Node{cmdChild},
+								}},
+							}},
+						}},
+					}},
+				}}}
+			},
+			secrets: []string{"GRANDCHILDANNOT18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name: "commands node with BOTH inline payload and children redacts inline payload",
+			build: func(t *testing.T) *ConfigTree {
+				t.Helper()
+				cmdNode := &Node{
+					Keys:       []string{"commands", "set security ike policy pol1 pre-shared-key ascii-text INLINEWITHCHILD18998\n"},
+					KeysQuoted: []bool{false, true},
+					Children:   []*Node{{Keys: []string{"dummy"}, IsLeaf: true}},
+				}
+				return &ConfigTree{Children: []*Node{{
+					Keys: []string{"event-options"},
+					Children: []*Node{{
+						Keys: []string{"policy", "p1"},
+						Children: []*Node{{
+							Keys: []string{"then"},
+							Children: []*Node{{
+								Keys:     []string{"change-configuration"},
+								Children: []*Node{cmdNode},
+							}},
+						}},
+					}},
+				}}}
+			},
+			secrets: []string{"INLINEWITHCHILD18998"},
+			wantLoc: "change-configuration commands",
+		},
+		{
+			name: "commands node with clean inline payload and bad child redacts ancestor inline payload",
+			build: func(t *testing.T) *ConfigTree {
+				t.Helper()
+				cmdNode := &Node{
+					Keys:       []string{"commands", "set security ike policy pol1 pre-shared-key ascii-text CLEANINLINEBADCHILD18998"},
+					KeysQuoted: []bool{false, true},
+					Children:   []*Node{{Keys: []string{"dummy\n"}, IsLeaf: true}},
+				}
+				return &ConfigTree{Children: []*Node{{
+					Keys: []string{"event-options"},
+					Children: []*Node{{
+						Keys: []string{"policy", "p1"},
+						Children: []*Node{{
+							Keys: []string{"then"},
+							Children: []*Node{{
+								Keys:     []string{"change-configuration"},
+								Children: []*Node{cmdNode},
+							}},
+						}},
+					}},
+				}}}
+			},
+			secrets: []string{"CLEANINLINEBADCHILD18998"},
+			wantLoc: "change-configuration commands",
+		},
 	}
 
 	for _, tc := range cases {
