@@ -1612,16 +1612,13 @@ func compilePolicies(dp DataPlane, cfg *config.Config, result *CompileResult) er
 	var totalExpanded int
 	var policySets int
 	// #14336: exclude quarantined zone stanzas (collision losers / poisoned
-	// zones, #13168) exactly as walkPolicyRuleSlots does: discarded rules
-	// must neither abort the compile (>MaxRulesPerPolicy), clobber the
-	// survivor's shared ZonePairKey slot, nor leak into PolicyNames/schedule
-	// slots. Reserved sentinels are never policy-quarantine members
-	// (#14329) — defined-`any`/junos-host/junos-global go through their
-	// dedicated paths — so delete them unconditionally, even when poisoned.
-	quarantined := config.ZoneQuarantineExclusionsForConfig(cfg)
-	for _, name := range []string{config.JunosGlobalZoneName, config.ReservedWildcardZoneName, "junos-host"} {
-		delete(quarantined, name)
-	}
+	// zones, #13168) via the shared config.PolicyQuarantineSet (#14329/#17328)
+	// exactly as walkPolicyRuleSlots does: discarded rules must neither abort
+	// the compile (>MaxRulesPerPolicy), clobber the survivor's shared
+	// ZonePairKey slot, nor leak into PolicyNames/schedule slots, while
+	// reserved sentinels (junos-global / any / junos-host) remain excluded
+	// from policy quarantine so their dedicated paths govern them.
+	quarantined := config.PolicyQuarantineSet(cfg)
 
 	for _, zpp := range cfg.Security.Policies {
 		if zpp == nil {

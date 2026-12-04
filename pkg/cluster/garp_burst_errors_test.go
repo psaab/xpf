@@ -111,12 +111,20 @@ func TestBurstSendErrorsAccessor(t *testing.T) {
 // and reflects increments under the existing burstSend failing seam (#17327).
 func TestFormatStatisticsSurfacesBurstSendErrors17327(t *testing.T) {
 	m := NewManager(0, 1)
+	m.SetSyncStats(&SessionSync{})
 	baseline := BurstSendErrors()
 
 	before := m.FormatStatistics()
 	wantBefore := fmt.Sprintf("GARP/NA burst send errors:  %d", baseline)
 	if !strings.Contains(before, wantBefore) {
 		t.Fatalf("FormatStatistics missing %q:\n%s", wantBefore, before)
+	}
+	ctrlIdx := strings.Index(before, "Control link statistics:")
+	advIdx := strings.Index(before, "Failover advertisement statistics:")
+	syncIdx := strings.Index(before, "Services Synchronized:")
+	if ctrlIdx < 0 || advIdx < 0 || syncIdx < 0 || !(ctrlIdx < advIdx && advIdx < syncIdx) {
+		t.Fatalf("expected Failover advertisement statistics between Control link statistics and Services Synchronized (indices ctrl=%d adv=%d sync=%d):\n%s",
+			ctrlIdx, advIdx, syncIdx, before)
 	}
 
 	// Healthy burst: counter and rendered statistics must stay unchanged.

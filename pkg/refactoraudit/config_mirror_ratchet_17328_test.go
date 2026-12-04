@@ -23,6 +23,9 @@ func TestMaxTotalPolicyRuleExpansionSingleSource17328(t *testing.T) {
 
 	const canonicalFile = "pkg/config/compiler_validate_strict_policy_expansion_13921.go"
 	const userspaceAliasFile = "pkg/dataplane/userspace/policies.go"
+	// Concatenated so this test file itself does not appear in a repo-wide
+	// grep for the literal 65536 definition.
+	const literalNeedle = "MaxTotalPolicyRuleExpansion" + " = 65536"
 
 	var literalSites []string
 	var literalTextSites []string
@@ -52,7 +55,7 @@ func TestMaxTotalPolicyRuleExpansionSingleSource17328(t *testing.T) {
 			return err
 		}
 		for i, line := range strings.Split(string(raw), "\n") {
-			if strings.Contains(line, "MaxTotalPolicyRuleExpansion = 65536") {
+			if strings.Contains(line, literalNeedle) {
 				literalTextSites = append(literalTextSites, fmt.Sprintf("%s:%d", rel, i+1))
 			}
 		}
@@ -63,7 +66,7 @@ func TestMaxTotalPolicyRuleExpansionSingleSource17328(t *testing.T) {
 		}
 		for _, decl := range f.Decls {
 			gd, ok := decl.(*ast.GenDecl)
-			if !ok || gd.Tok != token.CONST {
+			if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
 				continue
 			}
 			for _, spec := range gd.Specs {
@@ -76,21 +79,25 @@ func TestMaxTotalPolicyRuleExpansionSingleSource17328(t *testing.T) {
 						continue
 					}
 					if idx >= len(vs.Values) {
-						t.Errorf("%s: MaxTotalPolicyRuleExpansion const has no RHS value", rel)
+						t.Errorf("%s: MaxTotalPolicyRuleExpansion %s has no RHS value", rel, gd.Tok)
 						continue
 					}
 					pos := fset.Position(ident.Pos())
 					switch val := vs.Values[idx].(type) {
 					case *ast.BasicLit:
 						literalSites = append(literalSites, fmt.Sprintf("%s:%d (%s)", rel, pos.Line, val.Value))
-						if rel == canonicalFile && val.Value == "65536" {
+						if rel == canonicalFile && gd.Tok == token.CONST && val.Value == "65536" {
 							sawCanonicalLiteral = true
 						}
 					case *ast.SelectorExpr:
-						if rel == userspaceAliasFile {
-							if x, ok := val.X.(*ast.Ident); ok && x.Name == "config" && val.Sel.Name == "MaxTotalPolicyRuleExpansion" {
-								sawUserspaceAlias = true
-							}
+						x, ok := val.X.(*ast.Ident)
+						if !ok || x.Name != "config" || val.Sel.Name != "MaxTotalPolicyRuleExpansion" {
+							t.Errorf("%s:%d: MaxTotalPolicyRuleExpansion selector RHS must alias config.MaxTotalPolicyRuleExpansion, got %T.%s",
+								rel, pos.Line, val.X, val.Sel.Name)
+							continue
+						}
+						if rel == userspaceAliasFile && gd.Tok == token.CONST {
+							sawUserspaceAlias = true
 						}
 					default:
 						t.Errorf("%s:%d: unexpected RHS for MaxTotalPolicyRuleExpansion (%T); must be literal only in %s or alias config.MaxTotalPolicyRuleExpansion",
@@ -106,7 +113,7 @@ func TestMaxTotalPolicyRuleExpansionSingleSource17328(t *testing.T) {
 	}
 
 	if !sawCanonicalLiteral {
-		t.Errorf("canonical definition `const MaxTotalPolicyRuleExpansion = 65536` missing from %s", canonicalFile)
+		t.Errorf("canonical definition `const %s` missing from %s", literalNeedle, canonicalFile)
 	}
 	if !sawUserspaceAlias {
 		t.Errorf("%s must declare `const MaxTotalPolicyRuleExpansion = config.MaxTotalPolicyRuleExpansion` (alias, not literal)", userspaceAliasFile)
@@ -116,8 +123,8 @@ func TestMaxTotalPolicyRuleExpansionSingleSource17328(t *testing.T) {
 			len(literalSites), literalSites, canonicalFile)
 	}
 	if len(literalTextSites) != 1 {
-		t.Errorf("production occurrences of `MaxTotalPolicyRuleExpansion = 65536` = %d (%v), want exactly 1 (%s)",
-			len(literalTextSites), literalTextSites, canonicalFile)
+		t.Errorf("production occurrences of `%s` = %d (%v), want exactly 1 (%s)",
+			literalNeedle, len(literalTextSites), literalTextSites, canonicalFile)
 	}
 }
 
@@ -196,19 +203,29 @@ var configCannotImportAllowlist17328 = map[string][]configCannotImportEntry17328
 	// event names, BSD syslog facilities, FRR aliases, helper state paths):
 	"pkg/config/compiler_validate_strict_filter.go": {
 		{
+			anchor: "validateFilterProtocolsStrict",
+			guard:  "test: TestFilterProtocolResolvableMatchesProtocolNumber (pkg/appid)",
+			reason: "protocol validator pinned against appid.ProtocolNumber",
+		},
+		{
 			anchor: "The valid name set is filterDSCPResolvable",
-			guard:  "test: TestFilterDSCPResolvableMatchesDSCPValues (pkg/dataplane)",
+			guard:  "test: TestFilterDSCPResolvableMatchesDSCPValues (pkg/config)",
 			reason: "DSCP validator pinned against dataplane.DSCPValues",
 		},
 		{
 			anchor: "filterDSCPNames INLINE-mirrors",
-			guard:  "test: TestFilterDSCPResolvableMatchesDSCPValues (pkg/dataplane)",
+			guard:  "test: TestFilterDSCPResolvableMatchesDSCPValues (pkg/config)",
 			reason: "DSCP name table pinned against dataplane.DSCPValues",
 		},
 		{
-			anchor: "TestFilterProtocolResolvableMatchesProtocolNumber",
+			anchor: "filterProtocolResolvable reports whether",
 			guard:  "test: TestFilterProtocolResolvableMatchesProtocolNumber (pkg/appid)",
 			reason: "protocol name set pinned against appid.ProtocolNumber",
+		},
+		{
+			anchor: "TestProtocolIsPortBearingMatchesDataplaneExtraction",
+			guard:  "test: TestProtocolIsPortBearingMatchesDataplaneExtraction (pkg/appid)",
+			reason: "port-bearing protocol subset pinned against dataplane ip_proto.rs has_l4_ports",
 		},
 	},
 	"pkg/config/compiler_security_flow.go": {
@@ -345,7 +362,7 @@ var configCannotImportAllowlist17328 = map[string][]configCannotImportEntry17328
 	},
 }
 
-var cannotImportCommentRe17328 = regexp.MustCompile(`(?i)cannot import|import cycle`)
+var cannotImportCommentRe17328 = regexp.MustCompile(`(?i)cannot\s+import|import[\s-]+cycle`)
 
 // #17328 (R4-Q60-04): every production comment group in pkg/config matching
 // `cannot import` or `import cycle` must be accounted for in

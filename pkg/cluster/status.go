@@ -791,6 +791,15 @@ func (m *Manager) FormatStatistics() string {
 	}
 	fmt.Fprintln(&b)
 
+	// #17327 (#2623): surface cumulative failover GARP/NA follow-up burst
+	// send errors (lock-free atomic load) on `show chassis cluster statistics`
+	// (shared by both local CLI and gRPC remote CLI). Emitted BEFORE
+	// `Services Synchronized:` so CLI/gRPC callers that append trailing
+	// session-sync rows keep them under `Services Synchronized:`.
+	fmt.Fprintln(&b, "Failover advertisement statistics:")
+	fmt.Fprintf(&b, "    GARP/NA burst send errors:  %d\n", BurstSendErrors())
+	fmt.Fprintln(&b)
+
 	// Services synchronized table.
 	syncStats := m.GetSyncStats()
 	if syncStats != nil {
@@ -848,13 +857,6 @@ func (m *Manager) FormatStatistics() string {
 	} else {
 		fmt.Fprintln(&b, "Session sync not configured")
 	}
-
-	// #17327 (#2623): surface cumulative failover GARP/NA follow-up burst
-	// send errors (lock-free atomic load) on `show chassis cluster statistics`
-	// (shared by both local CLI and gRPC remote CLI).
-	fmt.Fprintln(&b)
-	fmt.Fprintln(&b, "Failover advertisement statistics:")
-	fmt.Fprintf(&b, "    GARP/NA burst send errors:  %d\n", BurstSendErrors())
 
 	return b.String()
 }

@@ -21,7 +21,7 @@ import (
 
 // masterInstanceWithVIP builds a MASTER vrrpInstance carrying a single IPv4
 // VIP so sendGARP's IPv4 probe branch executes. The interface name is
-// nonexistent so SendGratuitousARPBurst's netlink work is a harmless no-op;
+// nonexistent so SendGratuitousARPBurstGated's netlink work is a harmless no-op;
 // the ARP probe itself is intercepted by the arpProbeFn seam.
 func masterInstanceWithVIP(t *testing.T, vipCIDR string) *vrrpInstance {
 	t.Helper()

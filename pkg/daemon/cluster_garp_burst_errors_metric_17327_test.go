@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -18,6 +19,9 @@ func TestDaemonAPIServerConfigExportsClusterGARPBurstSendErrors17327(t *testing.
 	prodCfg := (&Daemon{}).apiServerConfig(nil)
 	if prodCfg.ClusterGARPBurstSendErrorsFn == nil {
 		t.Fatal("apiServerConfig left ClusterGARPBurstSendErrorsFn nil")
+	}
+	if gotPtr, wantPtr := reflect.ValueOf(prodCfg.ClusterGARPBurstSendErrorsFn).Pointer(), reflect.ValueOf(cluster.BurstSendErrors).Pointer(); gotPtr != wantPtr {
+		t.Fatalf("apiServerConfig wired ClusterGARPBurstSendErrorsFn to %#x, want cluster.BurstSendErrors (%#x)", gotPtr, wantPtr)
 	}
 	wantVal := cluster.BurstSendErrors()
 	if got := prodCfg.ClusterGARPBurstSendErrorsFn(); got != wantVal {
