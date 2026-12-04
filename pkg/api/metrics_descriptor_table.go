@@ -665,7 +665,6 @@ var collectorDescUserspaceDrops = []int{
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerNoroute"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerWorkerQueueFull"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerVerdictQueueFull"),
-	xpfCollectorDescFieldIndex("userspaceIpsecInnerVerdictQueueContended"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerSlabExhausted"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerWorkerRetired"),
 	xpfCollectorDescFieldIndex("userspaceIpsecInnerWorkerOrphanReaped"),

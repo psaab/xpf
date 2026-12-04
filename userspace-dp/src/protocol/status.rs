@@ -718,8 +718,9 @@ pub(crate) struct ProcessStatus {
     pub ipsec_inner_worker_queue_busy_total: u64,
     #[serde(rename = "ipsec_inner_verdict_queue_full_total", default)]
     pub ipsec_inner_verdict_queue_full_total: u64,
-    /// #15150: verdict posts that failed only on mutex contention, never
-    /// at depth. Additive / defaulted for backward compatibility.
+    /// Retired (#17295): production verdict `post` blocks on contention and
+    /// never fails on lock contention; kept as a defaulted wire-compat field
+    /// (always 0) so rolling upgrades / older Go decoders do not break.
     #[serde(rename = "ipsec_inner_verdict_queue_contended_total", default)]
     pub ipsec_inner_verdict_queue_contended_total: u64,
     #[serde(rename = "ipsec_inner_slab_exhausted_total", default)]

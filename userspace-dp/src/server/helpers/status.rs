@@ -298,8 +298,9 @@ pub(crate) fn project_status(state: &mut ServerState) {
         ipsec_inner.ipsec_inner_worker_queue_busy_total;
     state.status.ipsec_inner_verdict_queue_full_total =
         ipsec_inner.ipsec_inner_verdict_queue_full_total;
-    state.status.ipsec_inner_verdict_queue_contended_total =
-        ipsec_inner.ipsec_inner_verdict_queue_contended_total;
+    // Retired (#17295): production verdict `post` blocks on contention; field
+    // kept on wire for skew compatibility and always reports 0.
+    state.status.ipsec_inner_verdict_queue_contended_total = 0;
     state.status.ipsec_inner_slab_exhausted_total = ipsec_inner.ipsec_inner_slab_exhausted_total;
     state.status.ipsec_inner_worker_retired_total = ipsec_inner.ipsec_inner_worker_retired_total;
     state.status.ipsec_inner_worker_orphan_reaped_total =

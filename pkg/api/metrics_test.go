@@ -1621,10 +1621,6 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 			"xpf_userspace_ipsec_inner_verdict_queue_full_total", "IPsec inner verdict queue full",
 			nil, nil,
 		),
-		userspaceIpsecInnerVerdictQueueContended: prometheus.NewDesc(
-			"xpf_userspace_ipsec_inner_verdict_queue_contended_total", "IPsec inner verdict queue contended",
-			nil, nil,
-		),
 		userspaceIpsecInnerSlabExhausted: prometheus.NewDesc(
 			"xpf_userspace_ipsec_inner_slab_exhausted_total", "IPsec inner slab exhausted",
 			nil, nil,
@@ -1854,21 +1850,20 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 		GreDecapEcnIllegalDropsTotal: 3,
 		// #10695: distinct fixture values make every IPsec-inner metric
 		// independently catch a missing or miswired collector mapping.
-		ZoneGateUnzonedTotal:                 101,
-		ZoneGateAmbiguousTotal:               102,
-		ZoneGateStaleTotal:                   103,
-		ZoneGateNoGenerationTotal:            104,
-		IpsecInnerParseDropsTotal:            105,
-		IpsecInnerEcnIllegalDrops:            106,
-		IpsecInnerNorouteTotal:               115,
-		IpsecInnerWorkerQueueFullTotal:       107,
-		IpsecInnerVerdictQueueFullTotal:      108,
-		IpsecInnerVerdictQueueContendedTotal: 114,
-		IpsecInnerSlabExhaustedTotal:         109,
-		IpsecInnerWorkerRetiredTotal:         110,
-		IpsecInnerWorkerOrphanReapedTotal:    111,
-		IpsecInnerOrphanProvisionalTotal:     112,
-		IpsecInnerPermitForwardArmedTotal:    113,
+		ZoneGateUnzonedTotal:              101,
+		ZoneGateAmbiguousTotal:            102,
+		ZoneGateStaleTotal:                103,
+		ZoneGateNoGenerationTotal:         104,
+		IpsecInnerParseDropsTotal:         105,
+		IpsecInnerEcnIllegalDrops:         106,
+		IpsecInnerNorouteTotal:            115,
+		IpsecInnerWorkerQueueFullTotal:    107,
+		IpsecInnerVerdictQueueFullTotal:   108,
+		IpsecInnerSlabExhaustedTotal:      109,
+		IpsecInnerWorkerRetiredTotal:      110,
+		IpsecInnerWorkerOrphanReapedTotal: 111,
+		IpsecInnerOrphanProvisionalTotal:  112,
+		IpsecInnerPermitForwardArmedTotal: 113,
 		// #2317: WG-decap RFC 6040 §4.2 illegal-combo drop counter
 		// emitted unconditionally.
 		WgDecapEcnIllegalDropsTotal: 5,
@@ -2067,12 +2062,13 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 	// publish-error series (-1), for 114. #17218 adds the ipsec-inner
 	// no-route counter and #17123 adds reinject-handler panics (+2), for 116.
 	// #18529 adds four relay counters: 120 total.
+	// #17295 retires dead ipsec_inner_verdict_queue_contended_total (-1): 119 total.
 	// RE-ANCHORED, not relaxed: this count is a deliberate gate — it catches a
 	// series that is emitted but never asserted, which is how a collector grows
 	// an unverified metric. All new series ARE asserted below, so the original
 	// claim still holds and the number moves with the population.
-	if len(got) != 120 {
-		t.Fatalf("emitUserspaceDynamicBufferMetrics: want 120 metrics, got %d", len(got))
+	if len(got) != 119 {
+		t.Fatalf("emitUserspaceDynamicBufferMetrics: want 119 metrics, got %d", len(got))
 	}
 
 	// #8447: DISTINCT values, so a collector that emitted one of the quartet
@@ -2225,7 +2221,6 @@ func TestEmitUserspaceDynamicBufferMetrics(t *testing.T) {
 	assertCounterClose(t, got, c.userspaceIpsecInnerNoroute, nil, 115)
 	assertCounterClose(t, got, c.userspaceIpsecInnerWorkerQueueFull, nil, 107)
 	assertCounterClose(t, got, c.userspaceIpsecInnerVerdictQueueFull, nil, 108)
-	assertCounterClose(t, got, c.userspaceIpsecInnerVerdictQueueContended, nil, 114)
 	assertCounterClose(t, got, c.userspaceIpsecInnerSlabExhausted, nil, 109)
 	assertCounterClose(t, got, c.userspaceIpsecInnerWorkerRetired, nil, 110)
 	assertCounterClose(t, got, c.userspaceIpsecInnerWorkerOrphanReaped, nil, 111)

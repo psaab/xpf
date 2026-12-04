@@ -35,7 +35,6 @@ func TestIPsecInnerStatusExportEndToEnd10695(t *testing.T) {
 	assertCounterClose(t, metrics, collector.userspaceIpsecInnerNoroute, nil, 25)
 	assertCounterClose(t, metrics, collector.userspaceIpsecInnerWorkerQueueFull, nil, 17)
 	assertCounterClose(t, metrics, collector.userspaceIpsecInnerVerdictQueueFull, nil, 18)
-	assertCounterClose(t, metrics, collector.userspaceIpsecInnerVerdictQueueContended, nil, 24)
 	assertCounterClose(t, metrics, collector.userspaceIpsecInnerSlabExhausted, nil, 19)
 	assertCounterClose(t, metrics, collector.userspaceIpsecInnerWorkerRetired, nil, 20)
 	assertCounterClose(t, metrics, collector.userspaceIpsecInnerWorkerOrphanReaped, nil, 21)

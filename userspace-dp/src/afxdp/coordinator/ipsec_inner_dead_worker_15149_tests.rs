@@ -113,6 +113,12 @@ fn desc_15149(
 
 #[test]
 fn dead_worker_sweep_retires_ipsec_inner_worker_15149() {
+    let _serial = crate::sync_util::lock_tolerant(
+        &crate::afxdp::ipsec_inner_queue::IPSEC_INNER_ORPHAN_REAP_TEST_LOCK,
+    );
+    let reaped_before =
+        crate::afxdp::ipsec_inner_queue::IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL
+            .load(Ordering::Relaxed);
     let core = crate::slowpath_reinject_9506::ReinjectCore::new_shared();
     core.publish_epochs(PERMIT_15149, &[(1, QEPOCH_15149), (2, 13)]);
     let slow = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker_with_core(
@@ -168,6 +174,13 @@ fn dead_worker_sweep_retires_ipsec_inner_worker_15149() {
     // Worker 0 panics: supervisor sets `dead`, thread exits, no respawn.
     dead_atomics.dead.store(true, Ordering::Relaxed);
     coordinator.retire_dead_worker_holders();
+    assert_eq!(
+        crate::afxdp::ipsec_inner_queue::IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL
+            .load(Ordering::Relaxed)
+            - reaped_before,
+        1,
+        "dead-worker sweep must advance IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL (#17295)"
+    );
 
     // The survivor is now the sole route for every flow.
     assert_eq!(transport.authority().live_count(), 1);
@@ -252,6 +265,9 @@ fn dead_worker_sweep_retires_ipsec_inner_worker_15149() {
 /// pre-fix list grew by the reaped count on every stop).
 #[test]
 fn stop_inner_delivers_reaped_ipsec_inner_verdicts_16497() {
+    let _serial = crate::sync_util::lock_tolerant(
+        &crate::afxdp::ipsec_inner_queue::IPSEC_INNER_ORPHAN_REAP_TEST_LOCK,
+    );
     let core = crate::slowpath_reinject_9506::ReinjectCore::new_shared();
     core.publish_epochs(PERMIT_15149, &[(1, QEPOCH_15149), (2, 13)]);
     let slow = Arc::new(crate::slowpath::SlowPathReinjector::new_without_worker_with_core(

@@ -11350,6 +11350,9 @@ fn refresh_status_projects_ipsec_inner_counters() {
     use crate::afxdp::ipsec_inner::ipsec_inner_counters_snapshot;
     use std::sync::atomic::Ordering;
 
+    let _serial = crate::sync_util::lock_tolerant(
+        &crate::afxdp::ipsec_inner_queue::IPSEC_INNER_ORPHAN_REAP_TEST_LOCK,
+    );
     let state = new_state(ProcessStatus::default());
     let mut guard = state.lock().expect("server state");
 
@@ -11366,8 +11369,6 @@ fn refresh_status_projects_ipsec_inner_counters() {
         .store(19, Ordering::Relaxed);
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL
         .store(23, Ordering::Relaxed);
-    crate::afxdp::ipsec_inner_queue::IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL
-        .store(43, Ordering::Relaxed);
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_SLAB_EXHAUSTED_TOTAL.store(29, Ordering::Relaxed);
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_WORKER_RETIRED_TOTAL.store(31, Ordering::Relaxed);
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL
@@ -11398,10 +11399,6 @@ fn refresh_status_projects_ipsec_inner_counters() {
     );
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.store(
         before.ipsec_inner_verdict_queue_full_total,
-        Ordering::Relaxed,
-    );
-    crate::afxdp::ipsec_inner_queue::IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL.store(
-        before.ipsec_inner_verdict_queue_contended_total,
         Ordering::Relaxed,
     );
     crate::afxdp::ipsec_inner_queue::IPSEC_INNER_SLAB_EXHAUSTED_TOTAL
@@ -11454,8 +11451,8 @@ fn refresh_status_projects_ipsec_inner_counters() {
         "the verdict-queue-full counter must reach its own status field"
     );
     assert_eq!(
-        guard.status.ipsec_inner_verdict_queue_contended_total, 43,
-        "the verdict-queue-contended counter must reach its own status field"
+        guard.status.ipsec_inner_verdict_queue_contended_total, 0,
+        "retired verdict-queue-contended wire-compat field stays 0 (#17295)"
     );
     assert_eq!(
         guard.status.ipsec_inner_slab_exhausted_total, 29,

@@ -154,10 +154,6 @@ pub(crate) static IPSEC_INNER_WORKER_QUEUE_BUSY_TOTAL: AtomicU64 = AtomicU64::ne
 /// poison event via `BoundedInbox`).
 pub(crate) static IPSEC_INNER_WORKER_QUEUE_POISON_RECOVERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// #15150: verdict posts that failed only because the queue mutex was held,
-/// never because the queue was at depth. Separate from E24 so contention
-/// can no longer masquerade as a full queue.
-pub(crate) static IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// #17291 (R4-Q10-02): verdict inbox poison recoveries (once per poison event
 /// via `BoundedInbox`).
 pub(crate) static IPSEC_INNER_VERDICT_QUEUE_POISON_RECOVERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -169,7 +165,12 @@ pub(crate) static IPSEC_INNER_SLAB_POISON_RECOVERIES_TOTAL: AtomicU64 = AtomicU6
 pub(crate) static IPSEC_INNER_WORKER_RETIRED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_ORPHAN_PROVISIONAL_TOTAL: AtomicU64 = AtomicU64::new(0);
-pub(crate) static IPSEC_INNER_HA_UNKNOWN_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only serializer for tests that assert exact deltas on the process-global
+/// [`IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL`] counter across parallel `cargo test`
+/// threads.
+#[cfg(test)]
+pub(crate) static IPSEC_INNER_ORPHAN_REAP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// D11 pool-slot descriptor (Rust-internal, never on a socket). Immutable once
 /// enqueued.
@@ -542,24 +543,6 @@ impl IpsecInnerEnqueueError {
     }
 }
 
-/// #15151 (B12-03): why a verdict post was refused (same Busy/Full split).
-#[derive(Debug)]
-pub(crate) enum IpsecInnerPostError {
-    Busy(IpsecInnerVerdict),
-    Full(IpsecInnerVerdict),
-}
-
-impl IpsecInnerPostError {
-    pub(crate) fn into_verdict(self) -> IpsecInnerVerdict {
-        match self {
-            Self::Busy(v) | Self::Full(v) => v,
-        }
-    }
-    pub(crate) fn is_busy(&self) -> bool {
-        matches!(self, Self::Busy(_))
-    }
-}
-
 /// Per-worker bounded MPSC ingress queue carrying pool-slot descriptors.
 /// #17291: thin newtype over the shared [`BoundedInbox`].
 pub(crate) struct IpsecInnerIngressQueue {
@@ -724,8 +707,6 @@ impl Default for IpsecInnerDoubleBatch {
 /// Bounded verdict queue (worker -> ReinjectCore). A verdict post never
 /// converts contention into a verdict change: `post` waits on the mutex
 /// (#15150) and only a true-full queue at depth refuses, counting E24.
-/// Contention on the try path is counted separately and returns the
-/// verdict unposted so the caller can retain it instead of denying.
 /// #17291: thin newtype over the shared [`BoundedInbox`].
 pub(crate) struct IpsecInnerVerdictQueue {
     inbox: BoundedInbox<IpsecInnerVerdict, IPSEC_INNER_VERDICT_QUEUE_DEPTH>,
@@ -755,24 +736,6 @@ impl IpsecInnerVerdictQueue {
             Err(Refused::Full(v) | Refused::Closed(v) | Refused::Busy(v)) => {
                 IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
                 Err(v)
-            }
-        }
-    }
-
-    /// Try post: contention counts CONTENDED (#15150), never E24; the
-    /// verdict is returned unposted so the caller can retain it.
-    /// #15151: the Busy/Full error split is kept, with Busy counting
-    /// the #15150 contended counter.
-    pub(crate) fn try_post(&self, verdict: IpsecInnerVerdict) -> Result<(), IpsecInnerPostError> {
-        match self.inbox.try_push(verdict) {
-            Ok(()) => Ok(()),
-            Err(Refused::Busy(verdict)) => {
-                IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                Err(IpsecInnerPostError::Busy(verdict))
-            }
-            Err(Refused::Full(verdict) | Refused::Closed(verdict)) => {
-                IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
-                Err(IpsecInnerPostError::Full(verdict))
             }
         }
     }
@@ -1712,22 +1675,6 @@ impl Default for IpsecInnerRouter {
     }
 }
 
-/// Reaper terminalization of one orphaned descriptor: tombstone-claimed
-/// exactly once. The worker-death join witness permits direct slot reclaim.
-pub(crate) fn reap_orphan_descriptor(
-    pool: &IpsecInnerSlabPool,
-    tombstone: &RequestTombstone,
-    desc: &IpsecInnerDescriptor,
-) -> bool {
-    if !tombstone.claim_stale() {
-        return false;
-    }
-
-    IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.fetch_add(1, Ordering::Relaxed);
-    pool.reclaim_after_worker_death(desc.slab_id);
-    true
-}
-
 #[derive(Clone)]
 struct ActiveIpsecDescriptor {
     worker_id: u32,
@@ -2280,23 +2227,38 @@ impl IpsecInnerWorkerTransport {
         }
     }
 
+    /// #17295 (R4-Q10-03): single post-mortem orphan terminalizer shared by
+    /// both live dead-worker reaper loops (`reap_closed_queue` and the
+    /// `active`-list loop in `join_worker_after_termination`). Claims the
+    /// request tombstone exactly once, advances
+    /// [`IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL`], reclaims the slab under the
+    /// worker-death witness, releases the per-flow router reservation, and
+    /// records the `#15149` terminal Deny verdict.
+    fn terminalize_orphan(&self, desc: &IpsecInnerDescriptor) -> bool {
+        if !self.tombstones.claim_stale(desc.request_id) {
+            return false;
+        }
+        IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        self.pool.reclaim_after_worker_death(desc.slab_id);
+        self.router.release(desc.flow_tag);
+        // #15149: the Go-facing request must complete as Denied, not by ack
+        // timeout. Recorded here because this reap is the terminalization
+        // point; the coordinator sweep drains these via
+        // `take_reaped_terminal_verdicts`.
+        self.push_reaped_verdict(IpsecInnerVerdict::Deny {
+            request_id: desc.request_id,
+            connection_id: desc.connection_id,
+            stage: "d11_worker_dead",
+            reason: reason::SUBMIT_UNAVAILABLE,
+            policy_id: 0,
+        });
+        true
+    }
+
     fn reap_closed_queue(&self, queue: &IpsecInnerIngressQueue) -> usize {
         let mut reaped = 0;
         for desc in queue.close_and_drain() {
-            if self.tombstones.claim_stale(desc.request_id) {
-                self.pool.reclaim_after_worker_death(desc.slab_id);
-                self.router.release(desc.flow_tag);
-                // #15149: the Go-facing request must complete as Denied,
-                // not by ack timeout. Recorded here because this reap is
-                // the terminalization point; the coordinator sweep drains
-                // these via `take_reaped_terminal_verdicts`.
-                self.push_reaped_verdict(IpsecInnerVerdict::Deny {
-                    request_id: desc.request_id,
-                    connection_id: desc.connection_id,
-                    stage: "d11_worker_dead",
-                    reason: reason::SUBMIT_UNAVAILABLE,
-                    policy_id: 0,
-                });
+            if self.terminalize_orphan(&desc) {
                 reaped += 1;
             }
         }
@@ -2346,23 +2308,9 @@ impl IpsecInnerWorkerTransport {
                 }
                 let entry = active.swap_remove(index);
                 changed = true;
-                // #15149: only a successful stale claim terminalizes the
-                // request; an already-posted worker verdict (VERDICT_POSTED)
-                // must remain the single terminal, so no Deny is recorded
-                // when the claim loses.
-                if self.tombstones.claim_stale(entry.desc.request_id) {
-                    self.push_reaped_verdict(IpsecInnerVerdict::Deny {
-                        request_id: entry.desc.request_id,
-                        connection_id: entry.desc.connection_id,
-                        stage: "d11_worker_dead",
-                        reason: reason::SUBMIT_UNAVAILABLE,
-                        policy_id: 0,
-                    });
+                if self.terminalize_orphan(&entry.desc) {
+                    reaped += 1;
                 }
-                self.pool
-                    .reclaim_after_worker_death(entry.desc.slab_id);
-                self.router.release(entry.desc.flow_tag);
-                reaped += 1;
             }
             if changed {
                 self.active_count.store(active.len(), Ordering::Release);
@@ -2604,33 +2552,6 @@ mod tests {
     }
 
     #[test]
-    fn contended_try_post_counts_contention_not_e24_15150() {
-        // #15151: contention arrives as Busy, so FULL (E24) must not move.
-        let full_before = IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.load(Ordering::Relaxed);
-        let contended_before = IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL.load(Ordering::Relaxed);
-        let queue = IpsecInnerVerdictQueue::new();
-        let guard = queue.lock_for_test();
-        assert!(matches!(
-            queue.try_post(IpsecInnerVerdict::WouldPermit {
-                request_id: 81,
-                connection_id: 0,
-            }),
-            Err(IpsecInnerPostError::Busy(_))
-        ));
-        drop(guard);
-        assert_eq!(
-            IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL.load(Ordering::Relaxed) - full_before,
-            0,
-            "contention must not move the E24 full counter"
-        );
-        assert_eq!(
-            IPSEC_INNER_VERDICT_QUEUE_CONTENDED_TOTAL.load(Ordering::Relaxed) - contended_before,
-            1
-        );
-        assert_eq!(queue.len(), 0, "the contended verdict was not posted");
-    }
-
-    #[test]
     fn contended_post_waits_and_delivers_would_permit_15150() {
         let queue = std::sync::Arc::new(IpsecInnerVerdictQueue::new());
         let guard = queue.lock_for_test();
@@ -2822,7 +2743,7 @@ mod tests {
         let queue = IpsecInnerVerdictQueue::new();
         for i in 0..IPSEC_INNER_VERDICT_QUEUE_DEPTH {
             queue
-                .try_post(IpsecInnerVerdict::Deny {
+                .post(IpsecInnerVerdict::Deny {
                     request_id: i as u64 + 1,
                     connection_id: 0,
                     stage: "test",
@@ -2832,7 +2753,7 @@ mod tests {
                 .expect("fits");
         }
         assert!(queue
-            .try_post(IpsecInnerVerdict::WouldPermit {
+            .post(IpsecInnerVerdict::WouldPermit {
                 request_id: 9999,
                 connection_id: 0,
             })
@@ -2912,7 +2833,7 @@ mod tests {
         for i in 0..IPSEC_INNER_VERDICT_QUEUE_DEPTH {
             transport
                 .verdicts
-                .try_post(IpsecInnerVerdict::Deny {
+                .post(IpsecInnerVerdict::Deny {
                     request_id: 10_000 + i as u64,
                     connection_id: 0,
                     stage: "test",
@@ -2971,7 +2892,7 @@ mod tests {
         for i in 0..IPSEC_INNER_VERDICT_QUEUE_DEPTH {
             transport
                 .verdicts
-                .try_post(IpsecInnerVerdict::Deny {
+                .post(IpsecInnerVerdict::Deny {
                     request_id: 20_000 + i as u64,
                     connection_id: 0,
                     stage: "test",
@@ -3082,42 +3003,146 @@ mod tests {
 
     #[test]
     fn worker_death_reaps_orphans_exactly_once() {
+        // #17295 (R4-Q10-03): drive the real production retire_worker +
+        // join_worker_after_termination path across BOTH live reaper loops
+        // (queued orphan in `reap_closed_queue` and worker-owned active orphan
+        // in `join_worker_after_termination`) and verify
+        // `IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL` advances by the exact
+        // reaped count without double-counting on repeat reaps.
+        let _serial = lock_tolerant(&IPSEC_INNER_ORPHAN_REAP_TEST_LOCK);
         let before = IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.load(Ordering::Relaxed);
-        let pool = IpsecInnerSlabPool::new();
-        let queue = IpsecInnerIngressQueue::new(3);
-        let authority = WorkerSetAuthority::new();
-        authority.publish(BTreeSet::from([3, 4]));
-        let worker_set_generation = authority.generation();
-        let id = pool.acquire().unwrap();
-        let mut desc = test_desc(1, id);
-        desc.worker_set_generation = worker_set_generation;
-        queue.try_enqueue(desc.clone()).unwrap();
-        // Worker dies: retire + drain orphans.
-        let retired = authority.retire_worker(3).expect("retired");
-        assert_eq!(retired, worker_set_generation);
-        let orphans = queue.drain_all();
-        assert_eq!(orphans.len(), 1);
-        let t = RequestTombstone::new(1, worker_set_generation);
-        assert!(reap_orphan_descriptor(&pool, &t, &desc));
-        assert!(!reap_orphan_descriptor(&pool, &t, &desc), "exactly once");
+        let transport = IpsecInnerWorkerTransport::new([3, 4]);
+        let pool = transport.pool().clone();
+        let generation = transport.authority().generation();
+
+        // Pick a flow_tag that routes to worker 3 (index 0 in sorted [3, 4]).
+        let flow_tag = (0u64..16)
+            .find(|&tag| transport.authority().route(tag) == Some(3))
+            .expect("flow routed to worker 3");
+
+        // Descriptor A: admitted and drained by worker 3 (WORKER_OWNED / active).
+        let slab_active = pool.acquire().expect("active slab");
+        let mut desc_active = test_desc(101, slab_active);
+        desc_active.flow_tag = flow_tag;
+        desc_active.worker_set_generation = generation;
+        assert_eq!(transport.admit_descriptor(desc_active.clone()), Ok(3));
+        let mut batch = IpsecInnerDoubleBatch::new();
+        assert_eq!(transport.drain_worker(3, &mut batch), 1);
+
+        // Descriptor B: admitted and left ENQUEUED in worker 3's ingress queue.
+        let slab_queued = pool.acquire().expect("queued slab");
+        let mut desc_queued = test_desc(102, slab_queued);
+        desc_queued.flow_tag = flow_tag;
+        desc_queued.worker_set_generation = generation;
+        assert_eq!(transport.admit_descriptor(desc_queued.clone()), Ok(3));
+        assert_eq!(pool.free_count(), IPSEC_INNER_SLAB_CAP - 2);
+
+        // Step 1: retire_worker reaps the queued orphan via reap_closed_queue
+        // -> terminalize_orphan; worker-owned active slab remains pinned until
+        // join witness.
+        assert_eq!(transport.retire_worker(3), Some(1));
         assert_eq!(
             IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.load(Ordering::Relaxed) - before,
-            1
+            1,
+            "retire_worker must bump IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL for queued orphans"
+        );
+        assert_eq!(pool.free_count(), IPSEC_INNER_SLAB_CAP - 1);
+        // No new descriptor routes to the retired worker.
+        assert_eq!(transport.authority().route(7), Some(4));
+
+        // Step 2: join_worker_after_termination reaps the active orphan via
+        // terminalize_orphan and reclaims its slab.
+        assert_eq!(transport.join_worker_after_termination(3), 1);
+        assert_eq!(
+            IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.load(Ordering::Relaxed) - before,
+            2,
+            "join_worker_after_termination must bump IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL for active orphans"
         );
         assert_eq!(pool.free_count(), IPSEC_INNER_SLAB_CAP);
-        // No new descriptor routes to the retired worker.
-        assert_eq!(authority.route(7), Some(4));
+
+        // Step 3: double-reap (retire, join, or direct terminalize_orphan)
+        // must be a no-op and must not double-count.
+        assert_eq!(transport.retire_worker(3), None);
+        assert_eq!(transport.join_worker_after_termination(3), 0);
+        assert!(!transport.terminalize_orphan(&desc_queued));
+        assert!(!transport.terminalize_orphan(&desc_active));
+        assert_eq!(
+            IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.load(Ordering::Relaxed) - before,
+            2,
+            "double-reap must not double-count IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL"
+        );
+
+        // Both orphans produced #15149 terminal Deny verdicts, taken once.
+        let mut verdicts = Vec::new();
+        assert_eq!(transport.take_reaped_terminal_verdicts(&mut verdicts), 2);
+        assert_eq!(
+            verdicts,
+            vec![
+                IpsecInnerVerdict::Deny {
+                    request_id: 102,
+                    connection_id: 0,
+                    stage: "d11_worker_dead",
+                    reason: reason::SUBMIT_UNAVAILABLE,
+                    policy_id: 0,
+                },
+                IpsecInnerVerdict::Deny {
+                    request_id: 101,
+                    connection_id: 0,
+                    stage: "d11_worker_dead",
+                    reason: reason::SUBMIT_UNAVAILABLE,
+                    policy_id: 0,
+                },
+            ]
+        );
+        assert_eq!(transport.take_reaped_terminal_verdicts(&mut verdicts), 0);
+        // Router per-flow reservations for both orphans were released.
+        assert!(
+            !lock_tolerant(&transport.router.inflight_by_flow).contains_key(&flow_tag),
+            "reaped orphans must release per-flow router reservations"
+        );
     }
 
     #[test]
     fn worker_death_reclaims_owned_slot_after_join_witness() {
-        let pool = IpsecInnerSlabPool::new();
+        let _serial = lock_tolerant(&IPSEC_INNER_ORPHAN_REAP_TEST_LOCK);
+        let before = IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.load(Ordering::Relaxed);
+        let transport = IpsecInnerWorkerTransport::new([3]);
+        let pool = transport.pool().clone();
+        let generation = transport.authority().generation();
         let id = pool.acquire().expect("slot");
-        assert!(pool.mark_worker_owned(id));
-        let desc = test_desc(91, id);
-        let tombstone = RequestTombstone::new(91, 1);
-        assert!(reap_orphan_descriptor(&pool, &tombstone, &desc));
+        let mut desc = test_desc(91, id);
+        desc.worker_set_generation = generation;
+        assert_eq!(transport.admit_descriptor(desc), Ok(3));
+        let mut batch = IpsecInnerDoubleBatch::new();
+        assert_eq!(transport.drain_worker(3, &mut batch), 1);
+
+        // Retire alone cannot reclaim a WORKER_OWNED slot.
+        assert_eq!(transport.retire_worker(3), Some(0));
+        assert_eq!(pool.free_count(), IPSEC_INNER_SLAB_CAP - 1);
+        assert_eq!(
+            IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.load(Ordering::Relaxed) - before,
+            0
+        );
+
+        // Join witness reclaims the owned slot, bumps counter, and emits Deny.
+        assert_eq!(transport.join_worker_after_termination(3), 1);
         assert_eq!(pool.free_count(), IPSEC_INNER_SLAB_CAP);
+        assert_eq!(
+            IPSEC_INNER_WORKER_ORPHAN_REAPED_TOTAL.load(Ordering::Relaxed) - before,
+            1
+        );
+        let mut verdicts = Vec::new();
+        assert_eq!(transport.take_reaped_terminal_verdicts(&mut verdicts), 1);
+        assert_eq!(
+            verdicts,
+            vec![IpsecInnerVerdict::Deny {
+                request_id: 91,
+                connection_id: 0,
+                stage: "d11_worker_dead",
+                reason: reason::SUBMIT_UNAVAILABLE,
+                policy_id: 0,
+            }]
+        );
     }
 
     #[test]
@@ -3177,7 +3202,7 @@ mod tests {
         let mut out = Vec::with_capacity(IPSEC_INNER_VERDICT_QUEUE_DEPTH);
         transport
             .verdicts
-            .try_post(IpsecInnerVerdict::WouldPermit {
+            .post(IpsecInnerVerdict::WouldPermit {
                 request_id: 31,
                 connection_id: 99,
             })
@@ -3216,6 +3241,7 @@ mod tests {
 
     #[test]
     fn worker_transport_join_reclaims_only_after_retirement() {
+        let _serial = lock_tolerant(&IPSEC_INNER_ORPHAN_REAP_TEST_LOCK);
         let transport = IpsecInnerWorkerTransport::new([4]);
         let pool = transport.pool().clone();
         let id = pool.acquire().expect("slot");
@@ -3234,6 +3260,7 @@ mod tests {
 
     #[test]
     fn worker_transport_retirement_closes_old_queue_before_reuse() {
+        let _serial = lock_tolerant(&IPSEC_INNER_ORPHAN_REAP_TEST_LOCK);
         let transport = IpsecInnerWorkerTransport::new([7]);
         let pool = transport.pool().clone();
         let old_queue = transport.queue_for(7).expect("old queue");
@@ -3280,6 +3307,7 @@ mod tests {
 
     #[test]
     fn worker_transport_retirement_reaps_queued_descriptors() {
+        let _serial = lock_tolerant(&IPSEC_INNER_ORPHAN_REAP_TEST_LOCK);
         let transport = IpsecInnerWorkerTransport::new([5]);
         let pool = transport.pool().clone();
         let id = pool.acquire().expect("slot");
@@ -3782,12 +3810,12 @@ mod tests {
 
         assert!(
             queue
-                .try_post(IpsecInnerVerdict::WouldPermit {
+                .post(IpsecInnerVerdict::WouldPermit {
                     request_id: 172_912,
                     connection_id: 0,
                 })
                 .is_ok(),
-            "poisoned verdict queue must recover instead of returning permanent Busy"
+            "poisoned verdict queue must recover instead of failing closed"
         );
         assert!(!queue.is_poisoned());
         assert_eq!(

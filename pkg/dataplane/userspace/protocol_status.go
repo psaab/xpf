@@ -976,7 +976,9 @@ type ProcessStatus struct {
 	// wire compat with older helpers (defaults to 0).
 	IpsecInnerWorkerQueueFullTotal  uint64 `json:"ipsec_inner_worker_queue_full_total,omitempty"`
 	IpsecInnerVerdictQueueFullTotal uint64 `json:"ipsec_inner_verdict_queue_full_total,omitempty"`
-	// #15150: verdict posts refused only by mutex contention, never at depth.
+	// Retired (#17295): production verdict `post` blocks on contention; kept on
+	// the JSON status wire for rolling-upgrade skew compatibility (always 0, no
+	// longer exported as a Prometheus series).
 	IpsecInnerVerdictQueueContendedTotal uint64 `json:"ipsec_inner_verdict_queue_contended_total,omitempty"`
 	IpsecInnerSlabExhaustedTotal         uint64 `json:"ipsec_inner_slab_exhausted_total,omitempty"`
 	IpsecInnerWorkerRetiredTotal         uint64 `json:"ipsec_inner_worker_retired_total,omitempty"`
