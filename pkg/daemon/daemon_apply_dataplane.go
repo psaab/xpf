@@ -585,7 +585,7 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 				d.lastRethMembers[linuxName] = struct{}{}
 			}
 			rethCfg := cfg.Interfaces.Interfaces[rethName]
-			if err := d.finishRethMemberLinkTail(linuxName, mac, rethCfg); err != nil {
+			if err := d.finishRethMemberLinkTailWithConfig(cfg, linuxName, mac, rethCfg); err != nil {
 				result.Phase.Networkd = errors.Join(result.Phase.Networkd, err)
 			}
 		}
@@ -960,6 +960,10 @@ func (d *Daemon) abandonLinkCycleLease() {
 // failure skips EVERY child, so it is a different-sized event and belongs in
 // the channel that fails the commit.
 func (d *Daemon) finishRethMemberLinkTail(linuxName string, mac net.HardwareAddr, rethCfg *config.InterfaceConfig) error {
+	return d.finishRethMemberLinkTailWithConfig(nil, linuxName, mac, rethCfg)
+}
+
+func (d *Daemon) finishRethMemberLinkTailWithConfig(cfg *config.Config, linuxName string, mac net.HardwareAddr, rethCfg *config.InterfaceConfig) error {
 	clearDadFailed(linuxName)
 	// Strip stale auto link-locals, preserving any configured unit-0
 	// link-local, and re-add an EUI-64 only if unit 0 has IPv6 and no
@@ -1015,9 +1019,9 @@ func (d *Daemon) finishRethMemberLinkTail(linuxName string, mac net.HardwareAddr
 			// by (`unit 80 vlan-id 180`); the repair resolves the vlan-id
 			// back to its unit(s) before checking for IPv6 — indexing
 			// Units[vid] directly silently skipped the repair (#5107).
-			// The whole decision+action lives in rethSubIfaceLinkLocalRepair
+			// The whole decision+action lives in rethSubIfaceLinkLocalRepairWithConfig
 			// (spy-tested); this loop only enumerates the child netdevs.
-			rethSubIfaceLinkLocalRepair(rethCfg, subName)
+			rethSubIfaceLinkLocalRepairWithConfig(cfg, rethCfg, subName)
 		}
 	}
 	d.renewLinkCycleLease()

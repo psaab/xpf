@@ -907,6 +907,70 @@ func rethSubIfaceNeedsLinkLocal(rethCfg *config.InterfaceConfig, vid int) bool {
 	return false
 }
 
+// rethSubIfaceIsDeclared reports whether subName (or its canonical alias)
+// matches an explicitly declared interface in cfg (exact key or LinuxIfName,
+// #8829/#8994/#19010). Such a netdev is its own declared interface — NOT a
+// RETH VLAN child — even when its name contains a numeric dotted suffix.
+func rethSubIfaceIsDeclared(cfg *config.Config, subName string) bool {
+	if cfg == nil || cfg.Interfaces.Interfaces == nil || subName == "" {
+		return false
+	}
+	if _, _, ok := config.LookupInterfaceByLinuxName(cfg, subName); ok {
+		return true
+	}
+	if canon := config.CanonicalInterfaceUnitRef(subName); canon != subName {
+		if _, _, ok := config.LookupInterfaceByLinuxName(cfg, canon); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// rethSubIfaceVlanID parses the positive kernel vlan-id out of a RETH VLAN
+// sub-interface name (e.g. "ge-7-0-1.180" -> 180) using exact-declared-first
+// precedence matching config.SplitInterfaceUnitRef / ResolveKernelIfName
+// (#8994, #9821, #19010), extended with LinuxIfName matching for slash-named
+// declarations (#8829):
+//  1. If subName (or its canonical alias) matches a declared interface in cfg
+//     (exact key or LinuxIfName), it names that declared interface — not a
+//     VLAN child — so return (0, false).
+//  2. Otherwise check the longest declared dot-prefix (exact key or
+//     LinuxIfName) and parse its single suffix as a positive VLAN ID.
+//  3. Otherwise fall back to cfg.SplitInterfaceUnitRef(subName) (nil-safe).
+func rethSubIfaceVlanID(cfg *config.Config, subName string) (int, bool) {
+	if subName == "" {
+		return 0, false
+	}
+	if rethSubIfaceIsDeclared(cfg, subName) {
+		return 0, false
+	}
+	if cfg != nil && cfg.Interfaces.Interfaces != nil {
+		for prefix := subName; ; {
+			dot := strings.LastIndexByte(prefix, '.')
+			if dot < 0 {
+				break
+			}
+			prefix = prefix[:dot]
+			if _, _, ok := config.LookupInterfaceByLinuxName(cfg, prefix); ok {
+				vid, err := strconv.Atoi(subName[len(prefix)+1:])
+				if err != nil || vid <= 0 {
+					return 0, false
+				}
+				return vid, true
+			}
+		}
+	}
+	split := cfg.SplitInterfaceUnitRef(subName)
+	if !split.HasUnit {
+		return 0, false
+	}
+	vid, err := strconv.Atoi(split.UnitTok)
+	if err != nil || vid <= 0 {
+		return 0, false
+	}
+	return vid, true
+}
+
 // rethSubIfaceNameNeedsLinkLocal parses the kernel vlan-id out of a RETH VLAN
 // sub-interface name (e.g. "ge-7-0-1.180") and reports whether that
 // sub-interface needs its IPv6 link-local re-added after a post-MAC link cycle.
@@ -914,12 +978,14 @@ func rethSubIfaceNeedsLinkLocal(rethCfg *config.InterfaceConfig, vid int) bool {
 // applyDataplaneAndHACore, so the production loop and its regression test share
 // one code path (#5107). A name with no numeric vlan-id suffix returns false.
 func rethSubIfaceNameNeedsLinkLocal(rethCfg *config.InterfaceConfig, subName string) bool {
-	dotIdx := strings.LastIndex(subName, ".")
-	if dotIdx < 0 {
-		return false
-	}
-	vid, err := strconv.Atoi(subName[dotIdx+1:])
-	if err != nil {
+	return rethSubIfaceNameNeedsLinkLocalWithConfig(nil, rethCfg, subName)
+}
+
+// rethSubIfaceNameNeedsLinkLocalWithConfig is rethSubIfaceNameNeedsLinkLocal
+// with exact-declared-first interface resolution against cfg (#19010).
+func rethSubIfaceNameNeedsLinkLocalWithConfig(cfg *config.Config, rethCfg *config.InterfaceConfig, subName string) bool {
+	vid, ok := rethSubIfaceVlanID(cfg, subName)
+	if !ok {
 		return false
 	}
 	return rethSubIfaceNeedsLinkLocal(rethCfg, vid)
@@ -942,15 +1008,18 @@ var (
 // rethSubIfaceNeedsLinkLocal). A name with no numeric vlan-id, or a vlan-id
 // no unit carries, yields nil.
 func configuredRethLinkLocalIPsForVlan(rethCfg *config.InterfaceConfig, subName string) []net.IP {
+	return configuredRethLinkLocalIPsForVlanWithConfig(nil, rethCfg, subName)
+}
+
+// configuredRethLinkLocalIPsForVlanWithConfig is
+// configuredRethLinkLocalIPsForVlan with exact-declared-first interface
+// resolution against cfg (#19010).
+func configuredRethLinkLocalIPsForVlanWithConfig(cfg *config.Config, rethCfg *config.InterfaceConfig, subName string) []net.IP {
 	if rethCfg == nil {
 		return nil
 	}
-	dotIdx := strings.LastIndex(subName, ".")
-	if dotIdx < 0 {
-		return nil
-	}
-	vid, err := strconv.Atoi(subName[dotIdx+1:])
-	if err != nil {
+	vid, ok := rethSubIfaceVlanID(cfg, subName)
+	if !ok {
 		return nil
 	}
 	if _, ok := rethUnitForVlanID(rethCfg, vid); !ok {
@@ -985,9 +1054,20 @@ func configuredRethLinkLocalIPsForVlan(rethCfg *config.InterfaceConfig, subName 
 // loop a trivial one-line delegation and lets a spy-driven test bind the
 // parse/resolve/scan and the repair ordering without real netlink.
 func rethSubIfaceLinkLocalRepair(rethCfg *config.InterfaceConfig, subName string) {
-	configured := configuredRethLinkLocalIPsForVlan(rethCfg, subName)
+	rethSubIfaceLinkLocalRepairWithConfig(nil, rethCfg, subName)
+}
+
+// rethSubIfaceLinkLocalRepairWithConfig is rethSubIfaceLinkLocalRepair with
+// exact-declared-first interface resolution against cfg (#19010). If subName
+// names a separately declared dotted interface rather than a RETH VLAN child,
+// the repair is skipped so its link-locals are neither stripped nor mutated.
+func rethSubIfaceLinkLocalRepairWithConfig(cfg *config.Config, rethCfg *config.InterfaceConfig, subName string) {
+	if rethSubIfaceIsDeclared(cfg, subName) {
+		return
+	}
+	configured := configuredRethLinkLocalIPsForVlanWithConfig(cfg, rethCfg, subName)
 	removeAutoLinkLocalFn(subName, configured)
-	if rethSubIfaceNameNeedsLinkLocal(rethCfg, subName) {
+	if rethSubIfaceNameNeedsLinkLocalWithConfig(cfg, rethCfg, subName) {
 		ensureRethLinkLocalFn(subName, configured)
 	}
 }

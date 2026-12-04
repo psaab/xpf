@@ -977,17 +977,21 @@ func stripCIDR(s string) string {
 }
 
 // resolveProbeInterface maps a Junos unit ref ("reth0.0", "ge-0/0/0.1")
-// to its Linux device name and configured unit addresses. cfg may be nil.
+// or a declared dotted interface name ("ge-0/0/0.10", "eth0.100") to its
+// Linux device name and configured unit addresses. cfg may be nil.
 func resolveProbeInterface(cfg *config.Config, iface string) (device string, addrs []string) {
-	base, unit := splitUnitRef(iface)
+	base, unit, validUnit := splitUnitRef(cfg, iface)
 	if cfg == nil {
 		// No config: still device-bind by name so an unsendable probe is
 		// classified correctly; RETH resolution needs the config.
 		dev := config.LinuxIfName(base)
-		if unit > 0 {
+		if validUnit && unit > 0 {
 			dev = dev + "." + itoa(unit)
 		}
 		return dev, nil
+	}
+	if !validUnit {
+		return config.LinuxIfName(cfg.ResolveReth(iface)), nil
 	}
 	phys := base
 	if p, ok := cfg.RethToPhysical()[base]; ok {
@@ -1007,23 +1011,28 @@ func resolveProbeInterface(cfg *config.Config, iface string) (device string, add
 	if unit > 0 {
 		// Non-VLAN logical unit: Linux sub-interface by unit number when
 		// the unit is not unit 0. Matches the snapshot fallback shape.
-		if !(len(unitAddrs) > 0 && unit == 0) {
-			dev = dev + "." + itoa(unit)
-		}
+		dev = dev + "." + itoa(unit)
 	}
 	return dev, unitAddrs
 }
 
-func splitUnitRef(ref string) (base string, unit int) {
-	i := strings.LastIndex(ref, ".")
-	if i < 0 {
-		return ref, 0
+// splitUnitRef resolves a Junos interface/unit ref with exact-declared-first
+// precedence via config.SplitInterfaceUnitRef (#8994, #9821, #19010). An exact
+// declared interface (including a dotted name) stays bare with unit 0 instead
+// of being last-dot split into an unrelated base.unit; a unit ref on a
+// declared dotted base splits at the longest declared dot-prefix; a malformed
+// non-numeric or negative unit suffix returns validUnit=false so it cannot
+// silently collapse onto unit 0 of the base interface.
+func splitUnitRef(cfg *config.Config, ref string) (base string, unit int, validUnit bool) {
+	split := cfg.SplitInterfaceUnitRef(ref)
+	if !split.HasUnit {
+		return split.Base, 0, true
 	}
-	n, err := strconv.Atoi(ref[i+1:])
-	if err != nil {
-		return ref, 0
+	n, err := strconv.Atoi(split.UnitTok)
+	if err != nil || n < 0 {
+		return ref, 0, false
 	}
-	return ref[:i], n
+	return split.Base, n, true
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
