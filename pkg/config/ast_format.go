@@ -60,17 +60,130 @@ func (t *ConfigTree) FormatInheritance() string {
 	return out
 }
 
+// scopedRenderMode controls whether selectScoped returns the matched AST nodes
+// verbatim, redacted for display, or fingerprint-redacted for compare diffs.
+type scopedRenderMode int
+
+const (
+	scopedCleartext scopedRenderMode = iota
+	scopedRedacted
+	scopedCompareRedacted
+)
+
+// scopedSelection is the shared result of the scoped show pipeline (#17277):
+// navigate unredacted -> compute true parentPrefix -> (clone & redact) -> format.
+// parentPrefix is always the true unmasked ancestor prefix passed to redaction
+// so context-gated predicates see ancestors consumed by navigation (#15979).
+// displayPrefix is the prefix emitted into output context (set lines, JSON
+// parentPath, compare [edit …] headers): equal to parentPrefix in cleartext
+// mode, and masked through maskSecretPathComponents15942 in redacted modes
+// (#15942 / #15973).
+type scopedSelection struct {
+	matches       []*Node
+	parentPrefix  []string
+	displayPrefix []string
+	wholeTree     bool
+}
+
+// selectScoped resolves path on t (unredacted), derives parentPrefix once from
+// navigatePathWidth's true consumed width, and applies mode.
+//
+// Navigating BEFORE redacting preserves paths that name a masked identity token
+// (`snmp community <name>`, credential-bearing `archive-sites <url>`, #15942).
+// Deriving parentPrefix from the true consumed width — rather than a heuristic
+// suffix match against node keys — stays exact when an ancestor repeats the
+// terminal key (#5717), and passing that true prefix as the redaction base
+// ensures every context-gated predicate fires identically across every scoped
+// render surface (#15979).
+func selectScoped(t *ConfigTree, path []string, mode scopedRenderMode) scopedSelection {
+	if t == nil {
+		return scopedSelection{}
+	}
+	if len(path) == 0 {
+		sel := scopedSelection{wholeTree: true}
+		switch mode {
+		case scopedCleartext:
+			sel.matches = t.Children
+		case scopedRedacted:
+			clones := cloneNodes(t.Children)
+			redactNodes(clones, nil)
+			sel.matches = clones
+		case scopedCompareRedacted:
+			clones := cloneNodes(t.Children)
+			fingerprintCompareNodes(clones, nil)
+			sel.matches = clones
+		}
+		return sel
+	}
+	matches, width := navigatePathWidth(t.Children, path)
+	if len(matches) == 0 {
+		return scopedSelection{}
+	}
+	parentPrefix := append([]string(nil), path[:len(path)-width]...)
+	sel := scopedSelection{
+		matches:       matches,
+		parentPrefix:  parentPrefix,
+		displayPrefix: parentPrefix,
+	}
+	switch mode {
+	case scopedRedacted:
+		clones := cloneNodes(matches)
+		redactNodes(clones, parentPrefix)
+		sel.matches = clones
+		sel.displayPrefix = maskSecretPathComponents15942(parentPrefix)
+	case scopedCompareRedacted:
+		clones := cloneNodes(matches)
+		fingerprintCompareNodes(clones, parentPrefix)
+		sel.matches = clones
+		sel.displayPrefix = maskSecretPathComponents15942(parentPrefix)
+	}
+	return sel
+}
+
+// renderMatchedNode renders one matched root node for hierarchical and
+// inheritance scoped views, delegating child rendering to childFormatter.
+func renderMatchedNode(b *strings.Builder, n *Node, childFormatter func(*strings.Builder, []*Node, int)) {
+	if n.Annotation != "" {
+		fmt.Fprintf(b, "/* %s */\n", n.Annotation)
+	}
+	if n.IsLeaf {
+		fmt.Fprintf(b, "%s%s;\n", inactivePrefix(n), formatNodeKeyPath(n))
+		return
+	}
+	fmt.Fprintf(b, "%s%s {\n", inactivePrefix(n), formatNodeKeyPath(n))
+	childFormatter(b, n.Children, 1)
+	fmt.Fprintf(b, "}\n")
+}
+
+func renderScopedHierarchicalWith(sel scopedSelection, childFormatter func(*strings.Builder, []*Node, int)) string {
+	if sel.wholeTree {
+		var b strings.Builder
+		childFormatter(&b, sel.matches, 0)
+		return b.String()
+	}
+	if len(sel.matches) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, n := range sel.matches {
+		renderMatchedNode(&b, n, childFormatter)
+	}
+	return b.String()
+}
+
+func renderScopedHierarchical(sel scopedSelection) string {
+	return renderScopedHierarchicalWith(sel, formatNodes)
+}
+
+func renderScopedInheritance(sel scopedSelection) string {
+	return renderScopedHierarchicalWith(sel, formatNodesInheritance)
+}
+
 // FormatInheritanceForNode is FormatInheritance for the given cluster node
 // (nodeID >= 0), or the standalone view (nodeID < 0). It returns the
 // expansion error instead of hiding it behind the raw tree (#15197).
 func (t *ConfigTree) FormatInheritanceForNode(nodeID int) (string, error) {
-	clone, err := t.expandForInheritance(nodeID)
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	formatNodesInheritance(&b, clone.Children, 0)
-	return b.String(), nil
+	return t.formatPathInheritance(nil, nodeID, scopedCleartext)
 }
 
 // FormatPathInheritance is like FormatPath but with inheritance annotations.
@@ -88,33 +201,18 @@ func (t *ConfigTree) FormatPathInheritance(path []string) string {
 // returns the expansion error instead of rendering the unexpanded subtree
 // (#15197). An unmatched path returns "" with no error, as before.
 func (t *ConfigTree) FormatPathInheritanceForNode(path []string, nodeID int) (string, error) {
-	clone, err := t.expandForInheritance(nodeID)
+	return t.formatPathInheritance(path, nodeID, scopedCleartext)
+}
+
+func (t *ConfigTree) formatPathInheritance(path []string, nodeID int, mode scopedRenderMode) (string, error) {
+	if t == nil {
+		return "", nil
+	}
+	expanded, err := t.expandForInheritance(nodeID)
 	if err != nil {
 		return "", err
 	}
-	if len(path) == 0 {
-		var b strings.Builder
-		formatNodesInheritance(&b, clone.Children, 0)
-		return b.String(), nil
-	}
-	matches := navigatePath(clone.Children, path)
-	if len(matches) == 0 {
-		return "", nil
-	}
-	var b strings.Builder
-	for _, n := range matches {
-		if n.Annotation != "" {
-			fmt.Fprintf(&b, "/* %s */\n", n.Annotation)
-		}
-		if n.IsLeaf {
-			fmt.Fprintf(&b, "%s%s;\n", inactivePrefix(n), formatNodeKeyPath(n))
-		} else {
-			fmt.Fprintf(&b, "%s%s {\n", inactivePrefix(n), formatNodeKeyPath(n))
-			formatNodesInheritance(&b, n.Children, 1)
-			fmt.Fprintf(&b, "}\n")
-		}
-	}
-	return b.String(), nil
+	return renderScopedInheritance(selectScoped(expanded, path, mode)), nil
 }
 
 func formatNodesInheritance(b *strings.Builder, nodes []*Node, indent int) {
@@ -143,9 +241,7 @@ func formatNodesInheritance(b *strings.Builder, nodes []*Node, indent int) {
 
 // Format renders the tree as Junos hierarchical configuration text.
 func (t *ConfigTree) Format() string {
-	var b strings.Builder
-	formatNodes(&b, t.Children, 0)
-	return b.String()
+	return renderScopedHierarchical(selectScoped(t, nil, scopedCleartext))
 }
 
 // inactivePrefix returns the `inactive: ` text-form prefix for a
@@ -289,34 +385,12 @@ func formatNodes(b *strings.Builder, nodes []*Node, indent int) {
 // navigates into the "interfaces" node, then into the child whose second key is "wan0",
 // and formats that subtree. Returns "" if the path is not found.
 func (t *ConfigTree) FormatPath(path []string) string {
-	if len(path) == 0 {
-		return t.Format()
-	}
-	matches := navigatePath(t.Children, path)
-	if len(matches) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for _, n := range matches {
-		if n.Annotation != "" {
-			fmt.Fprintf(&b, "/* %s */\n", n.Annotation)
-		}
-		if n.IsLeaf {
-			fmt.Fprintf(&b, "%s%s;\n", inactivePrefix(n), formatNodeKeyPath(n))
-		} else {
-			fmt.Fprintf(&b, "%s%s {\n", inactivePrefix(n), formatNodeKeyPath(n))
-			formatNodes(&b, n.Children, 1)
-			fmt.Fprintf(&b, "}\n")
-		}
-	}
-	return b.String()
+	return renderScopedHierarchical(selectScoped(t, path, scopedCleartext))
 }
 
 // FormatSet renders the tree as flat "set" commands.
 func (t *ConfigTree) FormatSet() string {
-	var b strings.Builder
-	formatSetNodes(&b, t.Children, nil, nil, nil)
-	return b.String()
+	return renderScopedSet(selectScoped(t, nil, scopedCleartext))
 }
 
 // FormatSetLines renders the same ordered flat commands as FormatSet without
@@ -400,31 +474,26 @@ func nodeKeyBracketMask(n *Node) []bool {
 // FormatPathSet renders a subtree as flat "set" commands.
 // The full path prefix (including parent keys) is included in each set line.
 func (t *ConfigTree) FormatPathSet(path []string) string {
-	if len(path) == 0 {
-		return t.FormatSet()
+	return renderScopedSet(selectScoped(t, path, scopedCleartext))
+}
+
+func renderScopedSet(sel scopedSelection) string {
+	if sel.wholeTree {
+		var b strings.Builder
+		formatSetNodes(&b, sel.matches, nil, nil, nil)
+		return b.String()
 	}
-	matches, width := navigatePathWidth(t.Children, path)
-	if len(matches) == 0 {
+	if len(sel.matches) == 0 {
 		return ""
 	}
-	// Compute the parent prefix: the path elements BEFORE the matched terminal
-	// node. navigatePath consumed exactly `width` trailing `path` tokens into the
-	// terminal node's keys, so the prefix is the leading part of `path` with that
-	// width stripped from the RIGHT. Using the TRUE consumed width — rather than
-	// the node's first key from the LEFT (pre-#5717) or a suffix match of the
-	// node's whole keys (the first #5717 cut) — is the only reconstruction that
-	// stays correct when an ancestor value repeats the terminal node's keys: a
-	// zone NAMED "interfaces" holding an `interfaces` stanza (single-key terminal,
-	// width 1) and a filter NAMED `term` holding a term NAMED `term` (`... filter
-	// term term term`, width 1) both broke the earlier heuristics
-	// (codex-182 A3-b00-C001, #5717).
-	parentPrefix := append([]string(nil), path[:len(path)-width]...)
 	var b strings.Builder
-	for _, n := range matches {
+	for _, n := range sel.matches {
 		// The ancestor prefix is reconstructed from the REQUESTED path, not
 		// walked, so no node is available to source its quote provenance from;
-		// only the matched node's own keys carry a mask (#6673).
-		prefix, prefixQuote, prefixGroup := appendNodeKeysGrouped(parentPrefix, nil, nil, n)
+		// only the matched node's own keys carry a mask (#6673). In redacted
+		// mode, displayPrefix already masks any secret ancestor component
+		// (#15942 / #15973).
+		prefix, prefixQuote, prefixGroup := appendNodeKeysGrouped(sel.displayPrefix, nil, nil, n)
 		if n.IsLeaf {
 			fmt.Fprintf(&b, "set %s\n", joinKeysProvGrouped(prefix, prefixQuote, prefixGroup))
 		} else {
@@ -865,9 +934,7 @@ func quoteKeyProv(keys []string, forceQuote []bool, i int) string {
 // It shows [edit <path>] context headers and +/- prefixed lines for added/removed content.
 // Unchanged sibling nodes within changed containers are shown collapsed as "name { ... }".
 func FormatCompare(oldTree, newTree *ConfigTree) string {
-	var b strings.Builder
-	diffNodes(&b, oldTree.Children, newTree.Children, nil)
-	return b.String()
+	return formatCompareAtPath(oldTree, newTree, nil, scopedCleartext)
 }
 
 // FormatCompareAtPath is FormatCompare filtered to the subtree at path
@@ -890,34 +957,32 @@ func FormatCompare(oldTree, newTree *ConfigTree) string {
 // one shared list where duplicate KeyPaths could pair across
 // siblings.
 func FormatCompareAtPath(oldTree, newTree *ConfigTree, path []string) string {
-	if len(path) == 0 {
-		return FormatCompare(oldTree, newTree)
-	}
-	var oldMatches []*Node
-	oldWidth := 0
-	if oldTree != nil {
-		oldMatches, oldWidth = navigatePathWidth(oldTree.Children, path)
-	}
-	var newMatches []*Node
-	newWidth := 0
-	if newTree != nil {
-		newMatches, newWidth = navigatePathWidth(newTree.Children, path)
-	}
-	if len(oldMatches) == 0 && len(newMatches) == 0 {
+	return formatCompareAtPath(oldTree, newTree, path, scopedCleartext)
+}
+
+func formatCompareAtPath(oldTree, newTree *ConfigTree, path []string, mode scopedRenderMode) string {
+	oldSel := selectScoped(oldTree, path, mode)
+	newSel := selectScoped(newTree, path, mode)
+	return renderScopedCompare(oldSel, newSel, mode)
+}
+
+func renderScopedCompare(oldSel, newSel scopedSelection, mode scopedRenderMode) string {
+	if len(oldSel.matches) == 0 && len(newSel.matches) == 0 {
 		return ""
 	}
-	// The parent prefix comes from the TRUE consumed width (see
-	// FormatPathSet). When exactly one side matches, its width is the
-	// only one available; when both match, navigatePathWidth consumes
-	// the same tokens for the same path, so either side's width gives
-	// the same prefix.
-	width := oldWidth
-	if len(oldMatches) == 0 {
-		width = newWidth
+	// When exactly one side matches, its displayPrefix is the only one
+	// available; when both match, navigatePathWidth consumes the same tokens
+	// for the same path, so either side's prefix gives the same [edit …]
+	// header.
+	editPath := oldSel.displayPrefix
+	if len(oldSel.matches) == 0 {
+		editPath = newSel.displayPrefix
 	}
-	parentPrefix := append([]string(nil), path[:len(path)-width]...)
 	var b strings.Builder
-	diffNodes(&b, oldMatches, newMatches, parentPrefix)
+	diffNodes(&b, oldSel.matches, newSel.matches, editPath)
+	if mode == scopedCompareRedacted {
+		return maskCompareFingerprints(b.String())
+	}
 	return b.String()
 }
 
@@ -1368,25 +1433,20 @@ func formatPrefixedChildren(b *strings.Builder, prefix, indent string, nodes []*
 
 // FormatJSON renders the tree as a JSON object.
 func (t *ConfigTree) FormatJSON() string {
-	obj := nodesToJSON(t.Children)
-	data, err := json.MarshalIndent(obj, "", "  ")
-	if err != nil {
-		return "{}"
-	}
-	return string(data) + "\n"
+	return renderScopedJSON(selectScoped(t, nil, scopedCleartext))
 }
 
 // FormatPathJSON renders a subtree as JSON.
 func (t *ConfigTree) FormatPathJSON(path []string) string {
-	if len(path) == 0 {
-		return t.FormatJSON()
-	}
-	matches, consumed := navigatePathWidth(t.Children, path)
-	if len(matches) == 0 {
+	return renderScopedJSON(selectScoped(t, path, scopedCleartext))
+}
+
+func renderScopedJSON(sel scopedSelection) string {
+	if !sel.wholeTree && len(sel.matches) == 0 {
 		return ""
 	}
-	parentPath := strings.Join(path[:len(path)-consumed], " ")
-	obj := nodesToJSONAt(matches, parentPath)
+	parentPath := strings.Join(sel.displayPrefix, " ")
+	obj := nodesToJSONAt(sel.matches, parentPath)
 	data, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
 		return "{}"
@@ -1396,27 +1456,22 @@ func (t *ConfigTree) FormatPathJSON(path []string) string {
 
 // FormatXML renders the tree as Junos-style XML configuration.
 func (t *ConfigTree) FormatXML() string {
-	var b strings.Builder
-	b.WriteString(xml.Header)
-	b.WriteString("<configuration>\n")
-	formatXMLNodes(&b, t.Children, 1)
-	b.WriteString("</configuration>\n")
-	return b.String()
+	return renderScopedXML(selectScoped(t, nil, scopedCleartext))
 }
 
 // FormatPathXML renders a subtree as Junos-style XML.
 func (t *ConfigTree) FormatPathXML(path []string) string {
-	if len(path) == 0 {
-		return t.FormatXML()
-	}
-	matches := navigatePath(t.Children, path)
-	if len(matches) == 0 {
+	return renderScopedXML(selectScoped(t, path, scopedCleartext))
+}
+
+func renderScopedXML(sel scopedSelection) string {
+	if !sel.wholeTree && len(sel.matches) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString(xml.Header)
 	b.WriteString("<configuration>\n")
-	formatXMLNodes(&b, matches, 1)
+	formatXMLNodes(&b, sel.matches, 1)
 	b.WriteString("</configuration>\n")
 	return b.String()
 }
@@ -1558,18 +1613,15 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
-// nodesToJSON converts a list of AST nodes to a nested JSON structure. Security
-// policy siblings are represented as ordered arrays rather than name-keyed maps,
-// whose marshaled key order is sorted and loses Junos rule order.
+// nodesToJSONAt converts a list of AST nodes to a nested JSON structure under
+// parentPath. Security policy siblings are represented as ordered arrays rather
+// than name-keyed maps, whose marshaled key order is sorted and loses Junos
+// rule order.
 //
 // A deactivated node (#2008 H1) additionally emits a collision-safe marker
 // entry `"<keypath> @inactive": "inactive"` alongside its normal entry. The
 // `@` sigil is not a valid Junos identifier character (lexer.isIdentChar),
 // so the marker key can never collide with a real configuration key.
-func nodesToJSON(nodes []*Node) map[string]interface{} {
-	return nodesToJSONAt(nodes, "")
-}
-
 func nodesToJSONAt(nodes []*Node, parentPath string) map[string]interface{} {
 	result := make(map[string]interface{})
 
