@@ -2268,6 +2268,17 @@ pub(crate) struct SessionTable {
     /// authority bit to reject stale same-RG bulk requests until activation.
     demoted_owner_rgs: FxHashSet<i32>,
     deltas: VecDeque<SessionDelta>,
+    /// #19064: monotonic per-delta sequence numbers, 1:1 parallel with
+    /// `deltas` (0 is reserved for requeued overflow chunks that must precede
+    /// the remaining deferred overflow suffix). Lets the close barrier tell
+    /// when every ring delta older than a deferred #10309 overflow suffix has
+    /// drained/parked even under sustained budget-exhausting ring refills.
+    delta_seqs: VecDeque<u64>,
+    next_delta_seq: u64,
+    /// #19064: reusable buffer of sequence numbers popped by the most recent
+    /// `drain_deltas` call so `requeue_deltas_front` restores exact sequence
+    /// numbers without allocating on steady-state drains.
+    last_drained_seqs: Vec<u64>,
     /// HA transition withheld by a deferring flow-cache probe until the
     /// packet survives output-filter/policer admission:
     /// `(admission_key, matched_key, class_before, handshake_before)`.
@@ -2769,6 +2780,9 @@ impl SessionTable {
             owner_rg_sessions: FxHashMap::default(),
             demoted_owner_rgs: FxHashSet::default(),
             deltas: VecDeque::with_capacity(MAX_SESSION_DELTAS.min(256)),
+            delta_seqs: VecDeque::with_capacity(MAX_SESSION_DELTAS.min(256)),
+            next_delta_seq: 1,
+            last_drained_seqs: Vec::new(),
             pending_probe_state_updates: Vec::new(),
             pending_probe_undo: Vec::new(),
             pending_probe_stage_transitions: Vec::new(),
@@ -7912,12 +7926,16 @@ impl SessionTable {
     pub fn drain_deltas(&mut self, max: usize) -> Vec<SessionDelta> {
         let drain = max.max(1).min(self.deltas.len());
         let mut out = Vec::with_capacity(drain);
+        self.last_drained_seqs.clear();
         for _ in 0..drain {
             if let Some(delta) = self.deltas.pop_front() {
                 out.push(delta);
+                let seq = self.delta_seqs.pop_front().unwrap_or(0);
+                self.last_drained_seqs.push(seq);
             }
         }
         self.delta_drained = self.delta_drained.saturating_add(out.len() as u64);
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
         out
     }
 
@@ -7945,6 +7963,8 @@ impl SessionTable {
             return false;
         };
         self.deltas.remove(pos);
+        self.delta_seqs.remove(pos);
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
         true
     }
 
@@ -7958,6 +7978,50 @@ impl SessionTable {
     /// loses its permit race requeues the Close it was handed).
     pub(crate) fn delta_ring_has_room(&self) -> bool {
         self.deltas.len() < MAX_SESSION_DELTAS
+    }
+
+    /// #19064: remaining free slots in the bounded delta ring.
+    pub(crate) fn delta_ring_room(&self) -> usize {
+        MAX_SESSION_DELTAS.saturating_sub(self.deltas.len())
+    }
+
+    /// #19064: sequence number of the most recently enqueued ring delta (0
+    /// before any delta has ever been pushed).
+    pub(crate) fn current_delta_seq(&self) -> u64 {
+        self.next_delta_seq.saturating_sub(1)
+    }
+
+    /// #19064: sequence number of the oldest delta currently at the front of
+    /// the ring, or `None` when the ring is empty.
+    pub(crate) fn front_delta_seq(&self) -> Option<u64> {
+        self.delta_seqs.front().copied()
+    }
+
+    /// #19064: discard saved drain sequence numbers before flushing non-ring
+    /// deltas (overflow chunks or parked retries) that might requeue into the
+    /// ring on a lost permit race.
+    pub(crate) fn clear_last_drained_seqs(&mut self) {
+        self.last_drained_seqs.clear();
+    }
+
+    /// #19064: split off the trailing sequence numbers `[prefix_len..]` from
+    /// the most recent `drain_deltas` batch so a partial flush of `[..prefix_len]`
+    /// sees only its own sequence numbers if it requeues.
+    pub(crate) fn split_last_drained_seqs(&mut self, prefix_len: usize) -> Vec<u64> {
+        if prefix_len <= self.last_drained_seqs.len() {
+            self.last_drained_seqs.split_off(prefix_len)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// #19064: stamp the first `count` ring entries with `seq` (used to mark
+    /// a requeued overflow chunk with `0` so the remaining overflow suffix
+    /// stays behind it).
+    pub(crate) fn stamp_front_delta_seqs(&mut self, count: usize, seq: u64) {
+        for slot in self.delta_seqs.iter_mut().take(count) {
+            *slot = seq;
+        }
     }
 
     /// Requeue drained deltas at the front when a tuple gate could not be
@@ -7977,9 +8041,48 @@ impl SessionTable {
             self.delta_drops = self.delta_drops.saturating_add(dropped as u64);
             self.note_fresh_delta_loss();
         }
-        for delta in deltas[..retained].iter().rev() {
+        let exact_tail = self.last_drained_seqs.len() >= deltas.len();
+        let tail_start = self.last_drained_seqs.len().saturating_sub(deltas.len());
+        let fallback_seq = self.delta_seqs.front().copied().unwrap_or(0);
+        for (i, delta) in deltas[..retained].iter().enumerate().rev() {
             self.deltas.push_front(delta.clone());
+            let seq = if exact_tail {
+                self.last_drained_seqs[tail_start + i]
+            } else {
+                fallback_seq
+            };
+            self.delta_seqs.push_front(seq);
         }
+        if exact_tail {
+            self.last_drained_seqs.truncate(tail_start);
+        } else {
+            self.last_drained_seqs.clear();
+        }
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        dropped == 0
+    }
+
+    /// #19064: requeue `deltas` at the front using their exact saved `seqs`
+    /// from [`split_last_drained_seqs`].
+    pub(crate) fn requeue_deltas_front_with_seqs(
+        &mut self,
+        deltas: &[SessionDelta],
+        seqs: &[u64],
+    ) -> bool {
+        let retained = deltas.len().min(MAX_SESSION_DELTAS.saturating_sub(self.deltas.len()));
+        let dropped = deltas.len() - retained;
+        if dropped > 0 {
+            self.delta_drops = self.delta_drops.saturating_add(dropped as u64);
+            self.note_fresh_delta_loss();
+        }
+        let fallback_seq = self.delta_seqs.front().copied().unwrap_or(0);
+        for (i, delta) in deltas[..retained].iter().enumerate().rev() {
+            self.deltas.push_front(delta.clone());
+            let seq = seqs.get(i).copied().unwrap_or(fallback_seq);
+            self.delta_seqs.push_front(seq);
+        }
+        self.last_drained_seqs.clear();
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
         dropped == 0
     }
     /// #9856: drain tombstones harvested by terminal removals for an active
@@ -8048,7 +8151,12 @@ impl SessionTable {
     /// a Close whose tuple permit stayed busy past the park bound so the
     /// deltas behind it can flow.
     pub(crate) fn pop_front_delta(&mut self) -> Option<SessionDelta> {
-        self.deltas.pop_front()
+        let out = self.deltas.pop_front();
+        if out.is_some() {
+            self.delta_seqs.pop_front();
+        }
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+        out
     }
 
     /// #19026 (R13 F3) cell seam: deltas ever drained from the ring.
@@ -8246,6 +8354,15 @@ impl SessionTable {
         self.delta_drops
     }
 
+    #[inline]
+    pub(super) fn push_delta_entry(&mut self, delta: SessionDelta) {
+        let seq = self.next_delta_seq;
+        self.next_delta_seq = self.next_delta_seq.wrapping_add(1).max(1);
+        self.deltas.push_back(delta);
+        self.delta_seqs.push_back(seq);
+        debug_assert_eq!(self.deltas.len(), self.delta_seqs.len());
+    }
+
     fn push_delta(&mut self, delta: SessionDelta) {
         if self.deltas.len() >= MAX_SESSION_DELTAS {
             self.delta_drops = self.delta_drops.saturating_add(1);
@@ -8260,7 +8377,7 @@ impl SessionTable {
             self.note_fresh_delta_loss();
             return;
         }
-        self.deltas.push_back(delta);
+        self.push_delta_entry(delta);
     }
 
     /// #964 Step 1: centralized session removal. Eager-cleanup
