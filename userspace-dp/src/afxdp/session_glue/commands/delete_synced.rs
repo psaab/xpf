@@ -706,6 +706,7 @@ mod local_close_retirement_19047_tests {
                 protocol: PROTO_UDP,
                 tcp_flags: 0,
                 session_id,
+                generation: 0,
                 tcp_close_class: 0,
                 tcp_handshake_state: 0,
                 persistent_lease_hold: None,

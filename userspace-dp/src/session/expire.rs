@@ -370,6 +370,8 @@ impl SessionTable {
                     } else {
                         entry.session_id
                     };
+                    let e_seen_shared_session_id = entry.node_served_seen_shared_session_id;
+                    let e_seen_shared_generation = entry.node_served_seen_shared_generation;
                     let e_reset = entry.reset;
                     let e_closing = entry.closing;
                     let e_fin_own = entry.fin_own;
@@ -548,22 +550,42 @@ impl SessionTable {
                         self.last_pop_stats.kept_alive_by_companion += 1;
                         continue;
                     }
-                    // #18742: a short configured timeout must not physically
-                    // erase an eligible row before its exact Established
-                    // sibling can publish the next packet-evidence pass. This
-                    // floor affects wheel retention only; lookup liveness
-                    // continues to use the configured expires_after_ns.
+                    // #18742/#18739: a short configured timeout must not
+                    // physically erase an eligible row before its exact
+                    // Established sibling can publish the next packet-evidence
+                    // pass. Completed local rows stay strictly on
+                    // `(e_session_id, 0)`; peer-synced replicas carry their
+                    // HA `generation` in `node_served_seen_shared_generation`
+                    // (and lone reverse replicas fall back to
+                    // `node_served_seen_shared_session_id` when forward is
+                    // absent), so short-window `SyncImport` rows with
+                    // `generation > 0` keep the same cadence floor. This floor
+                    // affects wheel retention only; lookup liveness continues
+                    // to use the configured `expires_after_ns`.
                     let mut shared_node_evidence = None;
+                    let floor_expected_id = if e_session_id != 0 {
+                        e_session_id
+                    } else if e_origin.is_peer_synced() {
+                        e_seen_shared_session_id
+                    } else {
+                        0
+                    };
+                    let floor_expected_gen = if e_origin.is_peer_synced() {
+                        e_seen_shared_generation
+                    } else {
+                        0
+                    };
                     if companion_eligible
                         && key.protocol == PROTO_TCP
                         && !e_closing
-                        && e_session_id != 0
+                        && floor_expected_id != 0
                         && let Some(ha) = ha
                     {
                         let shared = (ha.node_served)(&key);
                         shared_node_evidence = Some(shared);
                         if shared.shared_established
-                            && shared.shared_incarnation == Some((e_session_id, 0))
+                            && shared.shared_incarnation
+                                == Some((floor_expected_id, floor_expected_gen))
                         {
                             let cadence_ns = shared
                                 .shared_evidence_max_cadence_ns

@@ -1148,9 +1148,10 @@ fn pair_exception_completed_local_row_rejects_unrelated_shared_identity_18722() 
 
 /// PAIR-MODEL EXCEPTION 4: the #16223 B1 split replica. A lone reverse
 /// half (no forward row in this table, no shared row) whose only local
-/// evidence is a node-served stamp is decided alone, on that stamp: kept
-/// at the window-1 check (the stamp reads as a change from 0), reaped at
-/// the window-2 check (unchanged).
+/// evidence is a post-install node-served stamp is decided alone, on that
+/// stamp: because no forward row or stamp existed at install, its
+/// `node_served_seen_local` seeds to 0 (#18739), so the post-install stamp
+/// reads as a change at window 1 (kept) and unchanged at window 2 (reaped).
 #[test]
 fn pair_exception_stamp_only_split_replica_is_decided_alone_18722() {
     let t0 = 1_000 * SEC;
@@ -1884,6 +1885,569 @@ fn preexisting_stamp_and_reverse_first_import_seed_baseline_18739() {
             assert_keep_then_reap(&events, t0, window, "live count-advancing re-import");
         } else {
             assert_reap_in_one_window(&events, t0, window, "dead generation-bumping re-import");
+        }
+    }
+}
+
+/// #18739 Round-1 fold (Seat 1 P1): replacing an unseeded local row
+/// (`allow_replace_local = true`, e.g. failover then sync-back) with a same-id
+/// `SyncImport` preserves `last_seen_ns` but must NOT copy the local row's
+/// `(0, 0, 0, 0, 0)` baselines onto the replica. Instead it seeds from the
+/// local row's pre-replace forward counter total and `(session_id, generation)`:
+/// - dead flow (unchanged counts): reaps in ONE window;
+/// - live flow (counts advanced inside the preserved window): keeps at window 1.
+/// Covers both forward-first and reverse-first replacement order.
+#[test]
+fn local_to_same_id_sync_import_seeds_from_prior_local_counters_18739() {
+    let t0 = 1_000 * SEC;
+    let forwards = |_: i32| true;
+    let epoch = |_: i32| 0u32;
+
+    for reverse_first in [false, true] {
+        for live_advance in [false, true] {
+            let mut table = SessionTable::new();
+            let forward = key_v4();
+            let reverse = reverse_session_key(&forward, crate::nat::NatDecision::default());
+            let mut fwd_meta = super::tests::metadata();
+            fwd_meta.is_reverse = false;
+            assert!(table.install_with_protocol_with_origin(
+                forward.clone(),
+                super::tests::decision(),
+                fwd_meta,
+                SessionOrigin::ForwardFlow,
+                t0,
+                crate::ip_proto::PROTO_TCP,
+                TCP_SYN,
+            ));
+            let session_id = table.session_id_for(&forward);
+            let mut rev_meta = super::tests::metadata();
+            rev_meta.is_reverse = true;
+            assert!(
+                table.install_with_protocol_with_origin_and_source_nat_with_session_id(
+                    reverse.clone(),
+                    super::tests::decision(),
+                    rev_meta,
+                    SessionOrigin::ReverseFlow,
+                    t0,
+                    crate::ip_proto::PROTO_TCP,
+                    TCP_SYN,
+                    None,
+                    session_id,
+                )
+            );
+            for _ in 0..30 {
+                table.account_packet(&forward, 100, TCP_ACK, 0);
+            }
+            for _ in 0..20 {
+                table.account_packet(&reverse, 100, TCP_ACK, 0);
+            }
+            assert_eq!(
+                table.node_served_baselines_for_test(&forward),
+                Some((0, 0, 0, 0)),
+                "premise: local forward row starts unseeded"
+            );
+
+            let (wire_fwd, wire_rev) = if live_advance { (45, 25) } else { (30, 20) };
+            let shared_count = wire_fwd + wire_rev;
+            let order = if reverse_first {
+                [(&reverse, true), (&forward, false)]
+            } else {
+                [(&forward, false), (&reverse, true)]
+            };
+            for (key, is_reverse) in order {
+                let mut metadata = super::tests::metadata();
+                metadata.is_reverse = is_reverse;
+                assert!(table.upsert_synced_with_origin(
+                    SessionInstall {
+                        key: key.clone(),
+                        decision: super::tests::decision(),
+                        metadata,
+                        source_nat_static: None,
+                        origin: SessionOrigin::SyncImport,
+                        now_ns: t0 + 10 * SEC,
+                        protocol: crate::ip_proto::PROTO_TCP,
+                        tcp_flags: 0,
+                        generation: 7,
+                        session_id,
+                        tcp_close_class: 0,
+                        tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                        persistent_lease_hold: None,
+                        fwd_packets: wire_fwd,
+                        rev_packets: wire_rev,
+                    },
+                    true,
+                ));
+            }
+            for (half, key) in [("forward", &forward), ("reverse", &reverse)] {
+                let entry = table.entry_by_key(key).expect("replaced half");
+                assert_eq!(
+                    entry.last_seen_ns, t0,
+                    "reverse_first={reverse_first} live={live_advance} {half}: anchor preserved"
+                );
+                assert_eq!(
+                    table.node_served_baselines_for_test(key),
+                    Some((50, 50, session_id, 7)),
+                    "#18739 Seat 1 P1: {half} must seed from local pre-replace total (50), not 0"
+                );
+            }
+
+            let ev = NodeServedEvidence {
+                handshake_wire: TcpHandshakeState::Established.to_wire(),
+                shared_established: true,
+                shared_served: Some(shared_count),
+                shared_incarnation: Some((session_id, 7)),
+                ..NodeServedEvidence::default()
+            };
+            let node_served = move |_: &SessionKey| ev;
+            let ha = ha_with(&node_served, &forwards, &epoch);
+            let window = table
+                .entry_by_key(&forward)
+                .expect("forward")
+                .expires_after_ns;
+            let events = run_gc_events(&mut table, &ha, &forward, &reverse, t0, t0 + 5 * window);
+            let label = format!("local->sync reverse_first={reverse_first} live={live_advance}");
+            if live_advance {
+                assert_keep_then_reap(&events, t0, window, &label);
+            } else {
+                assert_reap_in_one_window(&events, t0, window, &label);
+            }
+        }
+    }
+}
+
+/// #18739 Round-1 fold (Seat 3 P1 #1): a short-window (5 s) `SyncImport` with
+/// nonzero HA `generation` must still receive the #18742 retention floor so it
+/// does not reap at +6 s before the serving worker's +10 s restamp. Live twin
+/// survives continuously across 10 s cadence restamps; dead twin defers past
+/// +6 s and reaps right after the cadence floor with zero keeps. Also covers a
+/// lone reverse 5 s `SyncImport` (forward absent -> `e_session_id == 0`).
+#[test]
+fn short_window_sync_import_with_nonzero_generation_keeps_cadence_floor_18739() {
+    let t0 = 1_000 * SEC;
+    let window = 5 * SEC;
+    let cadence = 10 * SEC;
+    let forwards = |_: i32| true;
+    let epoch = |_: i32| 0u32;
+
+    for lone_reverse in [false, true] {
+        for live in [true, false] {
+            let mut table = SessionTable::new();
+            let forward = key_v4();
+            let reverse = reverse_session_key(&forward, crate::nat::NatDecision::default());
+            let keys: &[(&SessionKey, bool)] = if lone_reverse {
+                &[(&reverse, true)]
+            } else {
+                &[(&forward, false), (&reverse, true)]
+            };
+            for &(key, is_reverse) in keys {
+                let mut metadata = super::tests::metadata();
+                metadata.is_reverse = is_reverse;
+                assert!(table.upsert_synced_with_origin(
+                    SessionInstall {
+                        key: key.clone(),
+                        decision: super::tests::decision(),
+                        metadata,
+                        source_nat_static: None,
+                        origin: SessionOrigin::SyncImport,
+                        now_ns: t0,
+                        protocol: crate::ip_proto::PROTO_TCP,
+                        tcp_flags: 0,
+                        generation: 7,
+                        session_id: 0x48739,
+                        tcp_close_class: 0,
+                        tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                        persistent_lease_hold: None,
+                        fwd_packets: 40,
+                        rev_packets: 35,
+                    },
+                    false,
+                ));
+                table
+                    .entry_by_key_mut(key)
+                    .expect("installed half")
+                    .expires_after_ns = window;
+                table.push_to_wheel(key, t0);
+            }
+
+            let served = Cell::new(75u64);
+            let node_served = |_: &SessionKey| NodeServedEvidence {
+                handshake_wire: TcpHandshakeState::Established.to_wire(),
+                shared_established: true,
+                shared_incarnation: Some((0x48739, 7)),
+                shared_evidence_max_cadence_ns: Some(cadence),
+                shared_served: Some(served.get()),
+                ..NodeServedEvidence::default()
+            };
+            let ha = ha_with(&node_served, &forwards, &epoch);
+
+            if live {
+                let mut kept = 0usize;
+                let mut now = t0;
+                while now < t0 + 45 * SEC {
+                    now += SEC;
+                    if (now - t0) % cadence == 0 {
+                        served.set(served.get() + 25);
+                    }
+                    let _ = table.expire_stale_entries_ha(now, Some(&ha));
+                    kept += table.last_pop_stats().kept_alive_by_companion;
+                    for &(key, _) in keys {
+                        assert!(
+                            table.entry_by_key(key).is_some(),
+                            "#18739 Seat 3 P1 #1 (lone_reverse={lone_reverse}): live 5 s SyncImport \
+                             with generation=7 reaped at +{} s before cadence restamp",
+                            (now - t0) / SEC
+                        );
+                    }
+                }
+                assert!(
+                    kept >= 2,
+                    "anti-vacuity (lone_reverse={lone_reverse}): kept={kept}"
+                );
+            } else {
+                let mut kept = 0usize;
+                let mut reaped_at = None;
+                let mut now = t0;
+                while now < t0 + 30 * SEC {
+                    now += SEC;
+                    let _ = table.expire_stale_entries_ha(now, Some(&ha));
+                    kept += table.last_pop_stats().kept_alive_by_companion;
+                    if keys.iter().all(|&(k, _)| table.entry_by_key(k).is_none()) {
+                        reaped_at = Some((now - t0) / SEC);
+                        break;
+                    }
+                }
+                assert_eq!(
+                    kept, 0,
+                    "#18739 Seat 3 P1 #1 (lone_reverse={lone_reverse}): dead 5 s SyncImport must not be kept"
+                );
+                let floor_secs = (cadence + SESSION_GC_INTERVAL_NS) / SEC;
+                let reaped_secs = reaped_at.expect("dead 5 s SyncImport must reap");
+                assert!(
+                    reaped_secs >= floor_secs && reaped_secs <= floor_secs + 2,
+                    "#18739 Seat 3 P1 #1 (lone_reverse={lone_reverse}): expected reap right after \
+                     cadence floor ({floor_secs}..={}) s, got {reaped_secs} s",
+                    floor_secs + 2
+                );
+            }
+        }
+    }
+}
+
+/// #18739 Round-1 fold (Seat 3 P1 #2 + Seat 1 P2 + Seat 2 NIT):
+/// 1. Lone reverse split-replica with `wire_packet_total == post_install_stamp`
+///    (both `1` on an Opening TCP SYN and `80`) seeds `node_served_seen_local`
+///    to `0`, so the post-install stamp keeps it at window 1 and reaps at
+///    window 2.
+/// 2. Reverse-before-forward pair import with `R < F`, `R > F`, and a
+///    pre-existing stamp (on `fwd_key` or on `rev_key`, including SNAT)
+///    reconciles the reverse companion when forward installs so a dead pair
+///    reaps at window 1 with zero keeps.
+/// 3. Non-anchor-preserving replacement (different `session_id` OR TCP
+///    handshake transition `Opening -> Established`) resets
+///    `node_served_last_change_ns` to `0` and re-seeds all four baselines.
+#[test]
+fn lone_reverse_equal_stamp_reverse_first_mismatch_and_non_anchor_reset_18739() {
+    let t0 = 1_000 * SEC;
+    let forwards = |_: i32| true;
+    let epoch = |_: i32| 0u32;
+
+    // 1. Lone reverse split-replica where post-install stamp equals wire total.
+    for wire_total in [1u64, 80u64] {
+        let mut table = SessionTable::new();
+        let forward = key_v4();
+        let reverse = reverse_session_key(&forward, crate::nat::NatDecision::default());
+        let mut rev_meta = super::tests::metadata();
+        rev_meta.is_reverse = true;
+        assert!(table.upsert_synced_with_origin(
+            SessionInstall {
+                key: reverse.clone(),
+                decision: super::tests::decision(),
+                metadata: rev_meta,
+                source_nat_static: None,
+                origin: SessionOrigin::SyncImport,
+                now_ns: t0,
+                protocol: crate::ip_proto::PROTO_TCP,
+                tcp_flags: 0,
+                generation: 0,
+                session_id: 0x58739,
+                tcp_close_class: 0,
+                tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: wire_total,
+                rev_packets: 0,
+            },
+            false,
+        ));
+        assert_eq!(
+            table.node_served_baselines_for_test(&reverse).map(|b| b.0),
+            Some(0),
+            "#18739 Seat 3 P1 #2: unstamped lone reverse must seed node_served_seen_local = 0"
+        );
+        table.note_node_served_handshake(
+            &forward,
+            TcpHandshakeState::Established.to_wire(),
+            wire_total,
+        );
+        let node_served = |_: &SessionKey| NodeServedEvidence::default();
+        let ha = ha_with(&node_served, &forwards, &epoch);
+        let window = table
+            .entry_by_key(&reverse)
+            .expect("reverse")
+            .expires_after_ns;
+        let mut events = Vec::new();
+        let mut now = t0;
+        while now < t0 + 5 * window {
+            now += SEC;
+            let _ = table.expire_stale_entries_ha(now, Some(&ha));
+            if table.last_pop_stats().kept_alive_by_companion > 0 {
+                events.push(("kept", now));
+            }
+            if table.entry_by_key(&reverse).is_none() {
+                events.push(("reaped", now));
+                break;
+            }
+        }
+        assert_keep_then_reap(
+            &events,
+            t0,
+            window,
+            &format!("lone reverse wire_total==stamp=={wire_total}"),
+        );
+    }
+
+    // 2. Reverse-before-forward import with R < F, R > F, and pre-existing
+    //    stamps (on forward key, and on reverse key with SNAT).
+    let snat = crate::nat::NatDecision {
+        rewrite_src: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            203, 0, 113, 9,
+        ))),
+        rewrite_src_port: Some(41_879),
+        ..crate::nat::NatDecision::default()
+    };
+    for (label, rev_total, fwd_total, nat, stamp_on_fwd, stamp_on_rev) in [
+        (
+            "R<F",
+            20u64,
+            50u64,
+            crate::nat::NatDecision::default(),
+            false,
+            false,
+        ),
+        (
+            "R>F",
+            80u64,
+            50u64,
+            crate::nat::NatDecision::default(),
+            false,
+            false,
+        ),
+        (
+            "R<F-stamp-fwd",
+            20u64,
+            50u64,
+            crate::nat::NatDecision::default(),
+            true,
+            false,
+        ),
+        ("R<F-snat-stamp-rev", 20u64, 50u64, snat, false, true),
+    ] {
+        let mut table = SessionTable::new();
+        let forward = key_v4();
+        let reverse = reverse_session_key(&forward, nat);
+        if stamp_on_fwd {
+            table.note_node_served_handshake(&forward, TcpHandshakeState::Established.to_wire(), 7);
+        }
+        if stamp_on_rev {
+            table.note_node_served_handshake(&reverse, TcpHandshakeState::Established.to_wire(), 7);
+        }
+        let mut fwd_dec = super::tests::decision();
+        fwd_dec.nat = nat;
+        let mut rev_dec = super::tests::decision();
+        rev_dec.nat = nat.reverse(
+            forward.src_ip,
+            forward.dst_ip,
+            forward.src_port,
+            forward.dst_port,
+        );
+        let mut rev_meta = super::tests::metadata();
+        rev_meta.is_reverse = true;
+        assert!(table.upsert_synced_with_origin(
+            SessionInstall {
+                key: reverse.clone(),
+                decision: rev_dec,
+                metadata: rev_meta,
+                source_nat_static: None,
+                origin: SessionOrigin::SyncImport,
+                now_ns: t0,
+                protocol: crate::ip_proto::PROTO_TCP,
+                tcp_flags: 0,
+                generation: 4,
+                session_id: 0x68739,
+                tcp_close_class: 0,
+                tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: rev_total,
+                rev_packets: 0,
+            },
+            false,
+        ));
+        assert!(table.upsert_synced_with_origin(
+            SessionInstall {
+                key: forward.clone(),
+                decision: fwd_dec,
+                metadata: super::tests::metadata(),
+                source_nat_static: None,
+                origin: SessionOrigin::SyncImport,
+                now_ns: t0,
+                protocol: crate::ip_proto::PROTO_TCP,
+                tcp_flags: 0,
+                generation: 4,
+                session_id: 0x68739,
+                tcp_close_class: 0,
+                tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                persistent_lease_hold: None,
+                fwd_packets: fwd_total,
+                rev_packets: 0,
+            },
+            false,
+        ));
+        for (half, key) in [("forward", &forward), ("reverse", &reverse)] {
+            let local_ev = table.node_served_evidence(key).local_served;
+            assert_eq!(
+                table.node_served_baselines_for_test(key),
+                Some((local_ev.expect("local_served"), fwd_total, 0x68739, 4)),
+                "#18739 {label} {half}: reconciled baselines must match evidence"
+            );
+        }
+        let frozen = NodeServedEvidence {
+            handshake_wire: TcpHandshakeState::Established.to_wire(),
+            shared_established: true,
+            shared_served: Some(fwd_total),
+            shared_incarnation: Some((0x68739, 4)),
+            ..NodeServedEvidence::default()
+        };
+        let node_served = move |_: &SessionKey| frozen;
+        let ha = ha_with(&node_served, &forwards, &epoch);
+        let window = table
+            .entry_by_key(&forward)
+            .expect("forward")
+            .expires_after_ns;
+        let events = run_gc_events(&mut table, &ha, &forward, &reverse, t0, t0 + 5 * window);
+        assert_reap_in_one_window(&events, t0, window, label);
+    }
+
+    // 3. Non-anchor-preserving replacement resets node_served_last_change_ns = 0
+    //    and re-seeds all 4 baselines (both new session_id and TCP stage change).
+    for (label, next_id, next_wire, next_gen, next_fwd, next_rev) in [
+        (
+            "new-session-id",
+            0x7873A_u64,
+            TcpHandshakeState::Opening.to_wire(),
+            9u64,
+            12u64,
+            8u64,
+        ),
+        (
+            "stage-transition",
+            0x78739_u64,
+            TcpHandshakeState::Established.to_wire(),
+            10u64,
+            60u64,
+            50u64,
+        ),
+    ] {
+        let mut table = SessionTable::new();
+        let forward = key_v4();
+        let reverse = reverse_session_key(&forward, crate::nat::NatDecision::default());
+        for (key, is_reverse) in [(&forward, false), (&reverse, true)] {
+            let mut metadata = super::tests::metadata();
+            metadata.is_reverse = is_reverse;
+            assert!(table.upsert_synced_with_origin(
+                SessionInstall {
+                    key: key.clone(),
+                    decision: super::tests::decision(),
+                    metadata,
+                    source_nat_static: None,
+                    origin: SessionOrigin::SyncImport,
+                    now_ns: t0,
+                    protocol: crate::ip_proto::PROTO_TCP,
+                    tcp_flags: 0,
+                    generation: 3,
+                    session_id: 0x78739,
+                    tcp_close_class: 0,
+                    tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+                    persistent_lease_hold: None,
+                    fwd_packets: 20,
+                    rev_packets: 20,
+                },
+                false,
+            ));
+        }
+        // Drive a genuine keep at +21 s so node_served_last_change_ns becomes nonzero.
+        let bumped = NodeServedEvidence {
+            handshake_wire: TcpHandshakeState::Established.to_wire(),
+            shared_established: true,
+            shared_served: Some(90),
+            shared_incarnation: Some((0x78739, 3)),
+            ..NodeServedEvidence::default()
+        };
+        let node_served = move |_: &SessionKey| bumped;
+        let ha = ha_with(&node_served, &forwards, &epoch);
+        let mut now = t0;
+        while now < t0 + 21 * SEC {
+            now += SEC;
+            let _ = table.expire_stale_entries_ha(now, Some(&ha));
+        }
+        assert_ne!(
+            table
+                .entry_by_key(&forward)
+                .expect("kept forward")
+                .node_served_last_change_ns,
+            0,
+            "{label}: premise, prior keep stamped node_served_last_change_ns"
+        );
+
+        let t_replace = t0 + 25 * SEC;
+        for (key, is_reverse) in [(&forward, false), (&reverse, true)] {
+            let mut metadata = super::tests::metadata();
+            metadata.is_reverse = is_reverse;
+            assert!(table.upsert_synced_with_origin(
+                SessionInstall {
+                    key: key.clone(),
+                    decision: super::tests::decision(),
+                    metadata,
+                    source_nat_static: None,
+                    origin: SessionOrigin::SyncImport,
+                    now_ns: t_replace,
+                    protocol: crate::ip_proto::PROTO_TCP,
+                    tcp_flags: 0,
+                    generation: next_gen,
+                    session_id: next_id,
+                    tcp_close_class: 0,
+                    tcp_handshake_state: next_wire,
+                    persistent_lease_hold: None,
+                    fwd_packets: next_fwd,
+                    rev_packets: next_rev,
+                },
+                false,
+            ));
+        }
+        let expected_total = next_fwd + next_rev;
+        for (half, key) in [("forward", &forward), ("reverse", &reverse)] {
+            let entry = table.entry_by_key(key).expect("replaced half");
+            assert_eq!(
+                entry.last_seen_ns, t_replace,
+                "{label} {half}: non-anchor-preserving replacement starts fresh window"
+            );
+            assert_eq!(
+                entry.node_served_last_change_ns, 0,
+                "#18739 Seat 2 NIT ({label} {half}): must reset node_served_last_change_ns to 0"
+            );
+            assert_eq!(
+                table.node_served_baselines_for_test(key),
+                Some((expected_total, expected_total, next_id, next_gen)),
+                "#18739 Seat 2 NIT ({label} {half}): must re-seed all 4 baselines"
+            );
         }
     }
 }

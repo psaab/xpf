@@ -59,6 +59,27 @@ pub(crate) struct PMechInstallPlan {
     pub(crate) plan_expiry_ns: u64,
 }
 
+/// #18739: how `upsert_synced_import` initializes `node_served_*` baselines on
+/// the installed row.
+enum PreservedNodeServed {
+    /// Anchor-preserved re-import of a row that already carried baselines:
+    /// preserve all five fields (with `seen_shared_generation` raised for a
+    /// same-id HA generation bump).
+    Exact((u64, u64, u64, u64, u64)),
+    /// Anchor-preserved replacement of an unseeded local row
+    /// (`allow_replace_local == true`): seed from the local row's pre-replace
+    /// forward counter total (plus surviving stamps when not inherited from an
+    /// already-replaced forward companion) and the incoming wire incarnation.
+    FromUnseededLocal {
+        local_packets: u64,
+        shared_packets: u64,
+        add_visible_stamp: bool,
+    },
+    /// Fresh install (or non-anchor-preserving replacement): seed from the
+    /// incoming wire counters, visible local evidence, and wire incarnation,
+    /// resetting `node_served_last_change_ns` to 0.
+    Fresh,
+}
 
 impl SessionTable {
     /// #1861 §5.1: pre-flight admission for an install group of `needed`
@@ -1177,23 +1198,86 @@ impl SessionTable {
                         // HOLD anchor still match; otherwise it invalidates
                         // the old tick and schedules a current check.
                         //
-                        // #18739: preserve the existing node-served baselines
-                        // alongside `last_seen_ns`. A re-import that keeps the
-                        // old idle anchor must not raise the baseline to a
-                        // newer count (hiding a live advance that occurred
-                        // inside the window) nor reset it to a stale lower
-                        // snapshot count. When the same incarnation's HA
-                        // snapshot resend bumps `wire_generation`, track the
-                        // higher generation so the resend does not read as a
-                        // replacement on the next expiry check.
-                        let preserved_shared_generation =
-                            if existing.node_served_seen_shared_session_id == wire_session_id {
-                                existing
-                                    .node_served_seen_shared_generation
-                                    .max(wire_generation)
-                            } else {
-                                existing.node_served_seen_shared_generation
-                            };
+                        // #18739: preserve existing node-served baselines
+                        // alongside `last_seen_ns` only when the replaced row
+                        // actually carried a baseline (peer-synced replica, or
+                        // a local row that already ran the node-level arm). An
+                        // unseeded local row replaced by a same-id `SyncImport`
+                        // (`allow_replace_local == true`, e.g. failover then
+                        // sync-back) had all-zero baselines by design; copying
+                        // `(0, 0, 0, 0, 0)` onto the replica would reintroduce
+                        // the two-window grace. Instead baseline it from the
+                        // local row's pre-replace forward counter total (or its
+                        // already-replaced same-incarnation forward partner) so
+                        // unchanged counts reap in one window while counts that
+                        // advanced inside the preserved window still keep once.
+                        let existing_has_baseline = existing.origin.is_peer_synced()
+                            || existing.node_served_seen_local != 0
+                            || existing.node_served_seen_shared != 0
+                            || existing.node_served_seen_shared_session_id != 0
+                            || existing.node_served_seen_shared_generation != 0;
+                        let preserved_served = if existing_has_baseline {
+                            let preserved_shared_generation =
+                                if existing.node_served_seen_shared_session_id == wire_session_id {
+                                    existing
+                                        .node_served_seen_shared_generation
+                                        .max(wire_generation)
+                                } else {
+                                    existing.node_served_seen_shared_generation
+                                };
+                            PreservedNodeServed::Exact((
+                                existing.node_served_seen_local,
+                                existing.node_served_seen_shared,
+                                existing.node_served_seen_shared_session_id,
+                                preserved_shared_generation,
+                                existing.node_served_last_change_ns,
+                            ))
+                        } else if !existing.metadata.is_reverse {
+                            let prior_total = existing
+                                .counters
+                                .fwd_packets
+                                .saturating_add(existing.counters.rev_packets);
+                            PreservedNodeServed::FromUnseededLocal {
+                                local_packets: prior_total,
+                                shared_packets: prior_total,
+                                add_visible_stamp: true,
+                            }
+                        } else {
+                            let fwd_key = reverse_session_key(&key, existing.decision.nat);
+                            match self.entry_by_key_quiet(&fwd_key) {
+                                Some(fwd)
+                                    if fwd.origin.is_peer_synced()
+                                        && fwd.session_id == wire_session_id =>
+                                {
+                                    // Forward half was already replaced by the
+                                    // same-incarnation import right before this
+                                    // reverse half; inherit its pre-replace
+                                    // baseline verbatim (already includes any
+                                    // surviving stamp).
+                                    PreservedNodeServed::FromUnseededLocal {
+                                        local_packets: fwd.node_served_seen_local,
+                                        shared_packets: fwd.node_served_seen_shared,
+                                        add_visible_stamp: false,
+                                    }
+                                }
+                                Some(fwd) => {
+                                    let prior_total = fwd
+                                        .counters
+                                        .fwd_packets
+                                        .saturating_add(fwd.counters.rev_packets);
+                                    PreservedNodeServed::FromUnseededLocal {
+                                        local_packets: prior_total,
+                                        shared_packets: prior_total,
+                                        add_visible_stamp: true,
+                                    }
+                                }
+                                None => PreservedNodeServed::FromUnseededLocal {
+                                    local_packets: 0,
+                                    shared_packets: 0,
+                                    add_visible_stamp: true,
+                                },
+                            }
+                        };
                         (
                             Some(existing.last_seen_ns),
                             Some(existing.last_packet_seen_ns),
@@ -1203,22 +1287,46 @@ impl SessionTable {
                             Some(existing.held_wheel_last_seen_ns),
                             Some(existing.held_wheel_expires_after_ns),
                             Some(existing.held_wheel_first_held_ns),
-                            Some((
-                                existing.node_served_seen_local,
-                                existing.node_served_seen_shared,
-                                existing.node_served_seen_shared_session_id,
-                                preserved_shared_generation,
-                                existing.node_served_last_change_ns,
-                            )),
+                            preserved_served,
                         )
                     } else {
-                        (None, None, 0, None, None, None, None, None, None)
+                        (
+                            None,
+                            None,
+                            0,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            PreservedNodeServed::Fresh,
+                        )
                     }
                 }
-                None => (None, None, 0, None, None, None, None, None, None),
+                None => (
+                    None,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    PreservedNodeServed::Fresh,
+                ),
             }
         } else {
-            (None, None, 0, None, None, None, None, None, None)
+            (
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                PreservedNodeServed::Fresh,
+            )
         };
         // A primary-liveness frame renews the HOLD ceiling without changing
         // the preserved inactivity anchor above.
@@ -1270,21 +1378,42 @@ impl SessionTable {
             node_served_seen_shared_session_id,
             node_served_seen_shared_generation,
             node_served_last_change_ns,
-        ) = preserved_node_served.unwrap_or_else(|| {
-            let seeded_local = self.seed_local_served_for_install(
-                &key,
-                decision.nat,
-                metadata.is_reverse,
-                wire_packet_total,
-            );
-            (
-                seeded_local,
-                wire_packet_total,
-                wire_session_id,
-                wire_generation,
-                0,
-            )
-        });
+        ) = match preserved_node_served {
+            PreservedNodeServed::Exact(baselines) => baselines,
+            PreservedNodeServed::FromUnseededLocal {
+                local_packets,
+                shared_packets,
+                add_visible_stamp,
+            } => {
+                let seen_local = if add_visible_stamp {
+                    local_packets.saturating_add(self.visible_stamp_packets(&key))
+                } else {
+                    local_packets
+                };
+                (
+                    seen_local,
+                    shared_packets,
+                    wire_session_id,
+                    wire_generation,
+                    0,
+                )
+            }
+            PreservedNodeServed::Fresh => {
+                let seeded_local = self.seed_local_served_for_install(
+                    &key,
+                    decision.nat,
+                    metadata.is_reverse,
+                    wire_packet_total,
+                );
+                (
+                    seeded_local,
+                    wire_packet_total,
+                    wire_session_id,
+                    wire_generation,
+                    0,
+                )
+            }
+        };
         // #5212 (completes the #4915 follow-up): ADOPT the originating node's
         // session id when it rides the HA session-sync wire, so a session that
         // opens on the primary and closes on the standby after a failover
@@ -1554,6 +1683,52 @@ impl SessionTable {
         let index_key = key.clone();
         self.key_to_handle.insert(key, handle);
         self.index_forward_nat_key(&index_key, handle, decision, &metadata);
+        // #18739: when a fresh or unseeded-local-replacing forward replica
+        // installs AFTER its peer-synced reverse companion (reverse-before-
+        // forward pair import or reverse-first local->sync replacement):
+        // - on `Fresh`, reverse seeded while forward was absent (`0` or
+        //   stamp-only) and may also have carried a different wire packet total
+        //   than the canonical forward row;
+        // - on `FromUnseededLocal`, reverse may have included a forward-key
+        //   `node_served_stamps` entry that `remove_entry(&forward, Replace)`
+        //   just retired.
+        // Reconcile that companion's baselines now that forward is installed so
+        // both halves match `node_served_evidence` and
+        // `shared_node_served_evidence`.
+        if !metadata.is_reverse {
+            let reconcile_rev_local_base = match preserved_node_served {
+                PreservedNodeServed::Fresh => Some(None),
+                PreservedNodeServed::FromUnseededLocal { local_packets, .. } => {
+                    Some(Some(local_packets))
+                }
+                PreservedNodeServed::Exact(_) => None,
+            };
+            if let Some(local_base) = reconcile_rev_local_base {
+                let rev_key = reverse_session_key(&index_key, decision.nat);
+                if rev_key != index_key
+                    && let Some(rev_nat) = self.entry_by_key_quiet(&rev_key).and_then(|rev| {
+                        (rev.metadata.is_reverse
+                            && rev.session_id == session_id
+                            && rev.origin.is_peer_synced()
+                            && rev.node_served_last_change_ns == 0)
+                            .then_some(rev.decision.nat)
+                    })
+                {
+                    let rev_seen_local = match local_base {
+                        Some(prior_local_packets) => {
+                            prior_local_packets.saturating_add(self.visible_stamp_packets(&rev_key))
+                        }
+                        None => self.seed_local_served_for_install(&rev_key, rev_nat, true, 0),
+                    };
+                    if let Some(rev) = self.entry_by_key_mut(&rev_key) {
+                        rev.node_served_seen_local = rev_seen_local;
+                        rev.node_served_seen_shared = node_served_seen_shared;
+                        rev.node_served_seen_shared_session_id = node_served_seen_shared_session_id;
+                        rev.node_served_seen_shared_generation = node_served_seen_shared_generation;
+                    }
+                }
+            }
+        }
         // #9951: the caller's leak incarnation for this row (0 stamps none).
         self.stamp_leak_incarnation(&index_key, leak_incarnation);
         // #965: schedule the synced entry for expiration check.
@@ -1568,17 +1743,37 @@ impl SessionTable {
         true
     }
 
+    /// #18739: max `node_served_stamps` reverse count visible to
+    /// `SessionTable::node_served_evidence` for `key` (on `key` or its
+    /// plain-reverse companion). O(1) skipped when the map is empty.
+    fn visible_stamp_packets(&self, key: &SessionKey) -> u64 {
+        if self.node_served_stamps.is_empty() {
+            return 0;
+        }
+        let mut stamp_packets = 0u64;
+        if let Some(&(_, rev)) = self.node_served_stamps.get(key) {
+            stamp_packets = stamp_packets.max(rev);
+        }
+        let companion_key = reverse_session_key(key, crate::nat::NatDecision::default());
+        if companion_key != *key
+            && let Some(&(_, rev)) = self.node_served_stamps.get(&companion_key)
+        {
+            stamp_packets = stamp_packets.max(rev);
+        }
+        stamp_packets
+    }
+
     /// #18739: compute the `node_served_seen_local` baseline matching what
-    /// `SessionTable::node_served_evidence` will read for this imported row.
+    /// `SessionTable::node_served_evidence` reads for this imported row at
+    /// install time.
     ///
     /// `node_served_evidence` sums two local contributors:
     /// - `local_packets`: the pair's canonical forward row's `fwd + rev`
     ///   counters (for a forward row being installed now, `wire_packet_total`;
     ///   for a reverse row, its existing forward companion's live counters if
-    ///   present, else `wire_packet_total` when no stamp exists so a
-    ///   reverse-before-forward pair import matches the forward row about to
-    ///   install right after — and if no forward row arrives, `local_served`
-    ///   is `None` so this baseline is never compared).
+    ///   present, else `0` so a lone reverse split-replica's baseline equals
+    ///   `node_served_evidence` verbatim — a reverse-before-forward pair import
+    ///   reconciles the reverse half when forward installs right after).
     /// - `stamp_packets`: any pre-existing `node_served_stamps` entry on
     ///   `key` or its plain-reverse companion (O(1) skipped when the map is
     ///   empty).
@@ -1589,34 +1784,18 @@ impl SessionTable {
         is_reverse: bool,
         wire_packet_total: u64,
     ) -> u64 {
-        let mut stamp_packets = 0u64;
-        let mut stamp_found = false;
-        if !self.node_served_stamps.is_empty() {
-            if let Some(&(_, rev)) = self.node_served_stamps.get(key) {
-                stamp_packets = stamp_packets.max(rev);
-                stamp_found = true;
-            }
-            let companion_key = reverse_session_key(key, crate::nat::NatDecision::default());
-            if companion_key != *key
-                && let Some(&(_, rev)) = self.node_served_stamps.get(&companion_key)
-            {
-                stamp_packets = stamp_packets.max(rev);
-                stamp_found = true;
-            }
-        }
+        let stamp_packets = self.visible_stamp_packets(key);
         let local_packets = if !is_reverse {
             wire_packet_total
         } else {
             let fwd_key = reverse_session_key(key, nat);
-            if let Some(fwd) = self.entry_by_key_quiet(&fwd_key) {
-                fwd.counters
-                    .fwd_packets
-                    .saturating_add(fwd.counters.rev_packets)
-            } else if stamp_found {
-                0
-            } else {
-                wire_packet_total
-            }
+            self.entry_by_key_quiet(&fwd_key)
+                .map(|fwd| {
+                    fwd.counters
+                        .fwd_packets
+                        .saturating_add(fwd.counters.rev_packets)
+                })
+                .unwrap_or(0)
         };
         local_packets.saturating_add(stamp_packets)
     }
