@@ -972,6 +972,12 @@ pub(in crate::afxdp) struct ResolvedFlowSessionDecision {
     /// then replace a non-peer-synced local incumbent; every other
     /// resolve keeps the #10582 clobber refusal.
     pub(in crate::afxdp) fabric_adopted: bool,
+    /// #18637: true when a FIB-stale forward hit observed a demotion-window
+    /// FIB/HA ownership skew (`is_demotion_window_fib_skew_non_forwarding`)
+    /// and suppressed `deferred_forwarding_revalidation`. Revalidation then
+    /// judges the STORED forward pair against live NAT/policy without stamping
+    /// either generation, and the discard path skips deny-cache seeding.
+    pub(in crate::afxdp) demotion_window_stored_pair_only: bool,
 }
 
 /// #12644: materialization of a shared hit held until the packet's authority

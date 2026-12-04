@@ -828,6 +828,9 @@ mod tests_icmp_reply_equivalence_19164;
 #[path = "tests_lan_owner_idle_import_18691.rs"]
 mod tests_lan_owner_idle_import_18691;
 #[cfg(test)]
+#[path = "tests_demotion_window_fib_18637.rs"]
+mod tests_demotion_window_fib_18637;
+#[cfg(test)]
 #[path = "tests_fresh_flow_first_reply.rs"]
 mod tests_fresh_flow_first_reply;
 #[cfg(test)]

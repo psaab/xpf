@@ -16019,6 +16019,7 @@ fn purge_translated_synced_hit_full_teardown_13674() {
             shared_identity: Some((1, 0)),
         }),
         fabric_adopted: false,
+        demotion_window_stored_pair_only: false,
     };
     maybe_promote_synced_session_with_conntrack(
         &mut sessions,

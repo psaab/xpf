@@ -331,6 +331,7 @@ impl Fixture {
                 .map(|entry| crate::afxdp::shared_ops::DeferredSharedMaterialization { entry }),
             deferred_synced_purge: None,
             fabric_adopted: false,
+            demotion_window_stored_pair_only: false,
         };
         let siblings = vec![Arc::clone(&self.sibling)];
         maybe_promote_synced_session_with_conntrack(

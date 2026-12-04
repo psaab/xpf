@@ -214,7 +214,18 @@
 //! type-dependent ICMP retain only when the reverse row's #10507 fence does
 //! not require revocation. The NoLocalEntry arm also preserves the parent's
 //! stored-pair verdict for non-Live companions; the Stale arm retains its
-//! #10507 non-Live fence. A same-zone route move retains its policy verdict,
+//! #10507 non-Live fence. #18637 extends the same stored-pair rule symmetrically
+//! to a FIB-stale forward hit observing a proven demotion-window FIB/HA
+//! ownership skew (`is_demotion_window_fib_skew_non_forwarding`: stored real
+//! locally-forwarding egress whose RG is still forwarding-active in `ha_state`
+//! while the live FIB snapshot marks that exact RG `connected_rg_peer_owned`,
+//! and the raw FIB lookup yields `ClusterTerminalHAInactive` or `NoRoute` —
+//! never an operator `DiscardRoute`, `RejectRoute`, or real forwarding move):
+//! the hit does not overwrite the stored resolution, drops the packet on its
+//! non-forwarding disposition, and judges the STORED forward pair against live
+//! SNAT and live zone policy without stamping either generation. Any SNAT
+//! withdrawal, interface readdress, policy deny/reject, or real route/zone move
+//! still revokes immediately. A same-zone route move retains its policy verdict,
 //! session and NAT. Dormant sessions are not walked eagerly; route refresh and
 //! any required policy re-judgment happen on hit.
 //!
@@ -1201,8 +1212,80 @@ fn shared_forward_companion_for_reverse_hit(
     ))
 }
 
+/// #18637: is a reverse hit's FIB-stale forward companion currently observing a
+/// demotion-window FIB/HA ownership skew on its stored egress RG? Used only to
+/// withhold `mark_source_nat_revalidated` (never to bypass SNAT validation).
+fn reverse_companion_in_demotion_window_skew(
+    forwarding: &ForwardingState,
+    sessions: &SessionTable,
+    ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
+    forward_key: &SessionKey,
+    forward_decision: &SessionDecision,
+) -> bool {
+    let Some((ha_state, now_secs)) = ha else {
+        return false;
+    };
+    let Some((_, _, _, fwd_generation)) =
+        sessions.entry_with_origin_and_forwarding_generation(forward_key)
+    else {
+        return false;
+    };
+    if !sessions.forwarding_resolution_is_stale(fwd_generation) {
+        return false;
+    }
+    let stored_rg = crate::afxdp::forwarding::owner_rg_for_resolution(
+        forwarding,
+        forward_decision.resolution,
+    );
+    stored_rg > 0
+        && forwarding.peer_owned_rgs.contains(&stored_rg)
+        && ha_state
+            .get(&stored_rg)
+            .is_some_and(|group| group.is_forwarding_active(now_secs))
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn source_nat_revocation_on_session_hit_with_ingress(
+    forwarding: &ForwardingState,
+    sessions: &mut SessionTable,
+    session_key: &SessionKey,
+    metadata: &SessionMetadata,
+    arrival_ingress_ifindex: u32,
+    arrival_ingress_vlan_id: u16,
+    decision: SessionDecision,
+    flow: &SessionFlow,
+    origin: SessionOrigin,
+    source_nat_static: Option<bool>,
+    source_nat_validation_key: Option<&SessionKey>,
+    now_ns: u64,
+    packet_icmp: Option<(u8, u8)>,
+    fabric_link_ingress: bool,
+    ha: Option<(&BTreeMap<i32, HAGroupRuntime>, u64)>,
+    shared_sessions: Option<&Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>>,
+) -> Option<PolicyRevocation> {
+    source_nat_revocation_on_session_hit_with_demotion_window(
+        forwarding,
+        sessions,
+        session_key,
+        metadata,
+        arrival_ingress_ifindex,
+        arrival_ingress_vlan_id,
+        decision,
+        flow,
+        origin,
+        source_nat_static,
+        source_nat_validation_key,
+        now_ns,
+        packet_icmp,
+        fabric_link_ingress,
+        ha,
+        shared_sessions,
+        false,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
     forwarding: &ForwardingState,
     sessions: &mut SessionTable,
     session_key: &SessionKey,
@@ -1229,6 +1312,12 @@ pub(super) fn source_nat_revocation_on_session_hit_with_ingress(
     // hit finds no local forward companion. `None` keeps the sessionless
     // arm exactly as before.
     shared_sessions: Option<&Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>>,
+    // #18637: true when this forward hit observed a proven demotion-window
+    // FIB/HA skew and suppressed deferred route persistence. Full SNAT
+    // validation still runs against the stored forward pair; only the
+    // valid-case generation stamp is withheld so the row stays stale until
+    // FIB and HA converge.
+    demotion_window_stored_pair_only: bool,
 ) -> Option<PolicyRevocation> {
     // Derive the reverse key, forward query, and local target once. Common
     // reverse hits are Fresh/Stale and never consult the shared map; only the
@@ -1786,7 +1875,18 @@ pub(super) fn source_nat_revocation_on_session_hit_with_ingress(
         ignore_selector,
     );
     if valid {
-        if let Some(canonical_key) = canonical_key.as_ref() {
+        let skip_stamp = demotion_window_stored_pair_only
+            || (metadata.is_reverse
+                && reverse_companion_in_demotion_window_skew(
+                    forwarding,
+                    sessions,
+                    ha,
+                    &forward_key,
+                    &forward_decision,
+                ));
+        if !skip_stamp
+            && let Some(canonical_key) = canonical_key.as_ref()
+        {
             sessions.mark_source_nat_revalidated(canonical_key, static_nat);
         }
         return None;
@@ -1914,7 +2014,54 @@ fn policy_kind_for_resolution(resolution: ForwardingResolution) -> PolicyRevalid
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn revalidate_zone_policy_on_session_hit(
+    forwarding: &ForwardingState,
+    conntrack_v4_fd: std::os::raw::c_int,
+    conntrack_v6_fd: std::os::raw::c_int,
+    sessions: &mut SessionTable,
+    session_key: &SessionKey,
+    metadata: &crate::session::SessionMetadata,
+    decision: crate::session::SessionDecision,
+    flow: Option<&SessionFlow>,
+    meta: UserspaceDpMeta,
+    packet_fabric_ingress: bool,
+    fabric_link_ingress: bool,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    now_ns: u64,
+    now_secs: u64,
+    ingress_ifindex: i32,
+    ha_startup_grace_until_secs: u64,
+    origin: SessionOrigin,
+    policy_source_key: Option<&SessionKey>,
+) -> Option<PolicyRevocation> {
+    revalidate_zone_policy_on_session_hit_with_demotion_window(
+        forwarding,
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        sessions,
+        session_key,
+        metadata,
+        decision,
+        flow,
+        meta,
+        packet_fabric_ingress,
+        fabric_link_ingress,
+        ha_state,
+        dynamic_neighbors,
+        now_ns,
+        now_secs,
+        ingress_ifindex,
+        ha_startup_grace_until_secs,
+        origin,
+        policy_source_key,
+        false,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
     forwarding: &ForwardingState,
     conntrack_v4_fd: std::os::raw::c_int,
     conntrack_v6_fd: std::os::raw::c_int,
@@ -1948,6 +2095,11 @@ pub(super) fn revalidate_zone_policy_on_session_hit(
     // the sessionless arm is its consumer; a Stale entry supplies its own
     // canonical key below.
     policy_source_key: Option<&SessionKey>,
+    // #18637: true when this forward hit observed a proven demotion-window
+    // FIB/HA skew and suppressed deferred route persistence. Judge the STORED
+    // forward pair against live zone policy (so Deny/Reject revokes
+    // immediately) without rebinding egress zone or stamping on Permit.
+    demotion_window_stored_pair_only: bool,
 ) -> Option<PolicyRevocation> {
     let flow = flow?;
     // #10507 packet-time provenance fence, single probe. Evaluated before
@@ -2091,12 +2243,26 @@ pub(super) fn revalidate_zone_policy_on_session_hit(
     // this arm cannot fire for a sessionless hit because that branch returned
     // above. Genuine forward packets bypass the worker (WG socket TX, GRE
     // direct enqueue), so this remains a tunnel-side-arrival guard.
-    if let Some((canon_decision, canon_metadata, canon_origin)) =
-        sessions.entry_with_origin(&canonical_key)
-        && tun_origin_forward(&canon_decision, &canon_metadata, canon_origin)
+    let stored_entry = sessions.entry_with_origin(&canonical_key);
+    if let Some((canon_decision, canon_metadata, canon_origin)) = stored_entry.as_ref()
+        && tun_origin_forward(canon_decision, canon_metadata, *canon_origin)
     {
         return None;
     }
+    // #18637: on a proven demotion-window FIB/HA skew, the packet's fresh
+    // resolution is non-forwarding (egress 0) while the stored forward row
+    // retains its real locally-forwarding egress. Mirror the reply path's
+    // `stored_pair_only` invariant: judge the STORED forward pair against live
+    // zone policy so any policy Deny/Reject or interface zone move revokes
+    // immediately, and leave the row unstamped on Permit.
+    let judged_decision = if demotion_window_stored_pair_only {
+        stored_entry
+            .as_ref()
+            .map(|(canon_decision, _, _)| *canon_decision)
+            .unwrap_or(decision)
+    } else {
+        decision
+    };
     // The forward pair, judged as itself: the tuple and protocol use the
     // from-zone derived from its arrival identity (#9384). An Owner fabric
     // arrival keeps the entry's recorded zone because the fabric link's zone
@@ -2111,7 +2277,9 @@ pub(super) fn revalidate_zone_policy_on_session_hit(
     // the pre-translation source (Junos order, #9382). For every ordinary hit
     // the canonical key IS the packet's tuple, so this is byte-identical
     // unless the arrival actually carried the translation.
-    if arrival_carries_translated_source(decision.nat, flow) && canonical_key == flow.forward_key {
+    if arrival_carries_translated_source(judged_decision.nat, flow)
+        && canonical_key == flow.forward_key
+    {
         // The entry itself is keyed on the translated tuple (a fabric wire
         // seed or a materialized alias replica): this node holds no
         // authenticated original to judge, and the public tuple is not a
@@ -2123,7 +2291,7 @@ pub(super) fn revalidate_zone_policy_on_session_hit(
         return None;
     }
     let input = PolicyJudgmentInput {
-        decision,
+        decision: judged_decision,
         metadata: (*metadata).clone(),
         protocol: meta.protocol,
         src_ip: canonical_key.src_ip,
@@ -2154,6 +2322,9 @@ pub(super) fn revalidate_zone_policy_on_session_hit(
     }
     match zone_policy_deny_on_session_hit(forwarding, &input) {
         ZonePolicyJudgment::Permit => {
+            if demotion_window_stored_pair_only {
+                return None;
+            }
             // #14318/#9384: a permitted re-derivation under a moved egress
             // interface rebinds the pair's egress zone. The judgment already
             // resolved the live to-zone from the stored egress ifindex; use

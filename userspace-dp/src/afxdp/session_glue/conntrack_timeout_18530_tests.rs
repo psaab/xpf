@@ -205,6 +205,7 @@ fn synced_promotion_handshake_completion_refreshes_conntrack_timeout_18530() {
         deferred_shared_materialization: None,
         deferred_synced_purge: None,
         fabric_adopted: false,
+        demotion_window_stored_pair_only: false,
         materialize_divergence: crate::afxdp::session_glue::MaterializeDivergence::None,
         promotion_deferred: false,
     };

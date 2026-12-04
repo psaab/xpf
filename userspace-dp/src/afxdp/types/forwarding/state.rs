@@ -168,6 +168,12 @@ pub(in crate::afxdp) struct ForwardingState {
     /// on equal lengths (`sort_connected`).
     pub(in crate::afxdp) connected_v4_peer_owned: Vec<ConnectedRouteV4>,
     pub(in crate::afxdp) connected_v6_peer_owned: Vec<ConnectedRouteV6>,
+    /// #18637: redundancy groups (>0) that at least one interface in this
+    /// snapshot marked `connected_rg_peer_owned = true` at build time. Read
+    /// only on the FIB-stale forward/reply revalidation slow path to prove
+    /// FIB/HA ownership skew (the FIB snapshot marks the stored egress's RG
+    /// peer-owned while live HA still reports that RG forwarding-active).
+    pub(in crate::afxdp) peer_owned_rgs: FastSet<i32>,
     /// #16217/#17053: build-time cache of the canonical
     /// `connected_lpm_ifindex(.., RowsThenLedger)` owner answer,
     /// keyed by (prefix_len, network) with per-table-key slots.

@@ -613,8 +613,9 @@ use filter::{
     revalidate_static_pbr_route_on_session_hit, stage11_input_filter_terminal,
 };
 use policy_revalidation::{
-    revalidate_zone_policy_on_session_hit, source_nat_revocation_on_session_hit_with_ingress,
-    tun_origin_forward, tun_origin_reverse, tun_origin_reverse_exempt,
+    revalidate_zone_policy_on_session_hit_with_demotion_window,
+    source_nat_revocation_on_session_hit_with_demotion_window, tun_origin_forward,
+    tun_origin_reverse, tun_origin_reverse_exempt,
 };
 
 // Per-batch packet processing lifted from `poll_binding` (#678).
@@ -2748,6 +2749,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // for every non-NAT64 flow, so the common path stays untouched.
                 let mut session_nat64_reverse: Option<Nat64ReverseInfo> = None;
                 let mut flow_cache_owner_rg_id = 0i32;
+                let mut suppress_discard_deny_cache_seed = false;
                 // #3073: the admitting policy rule's 1-based hit-counter handle
                 // for this flow (0 = none). Set from the resolved session
                 // metadata (hit) or the install metadata (miss) below, then
@@ -3944,8 +3946,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // policy-generation/ICMP/foreign-hit gates: even a
                         // fresh policy verdict cannot keep a translation the
                         // live NAT configuration no longer permits.
+                        suppress_discard_deny_cache_seed =
+                            resolved.demotion_window_stored_pair_only;
                         let mut session_hit_revocation =
-                            source_nat_revocation_on_session_hit_with_ingress(
+                            source_nat_revocation_on_session_hit_with_demotion_window(
                                 worker_ctx.forwarding,
                                 sessions,
                                 &resolved.key,
@@ -3969,6 +3973,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // #18710: judge a not-yet-materialized
                                 // forward companion from the shared map.
                                 Some(worker_ctx.shared_sessions),
+                                // #18637: keep stored-pair SNAT judgment
+                                // unstamped during a demotion-window FIB skew.
+                                resolved.demotion_window_stored_pair_only,
                             );
                         let owner_icmp_verdict =
                             if session_hit_revocation.is_none() && foreign_arrival_zone.is_none() {
@@ -3998,7 +4005,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         if session_hit_revocation.is_none() {
                             session_hit_revocation = match foreign_arrival_zone {
                                 None => {
-                                    revalidate_zone_policy_on_session_hit(
+                                    revalidate_zone_policy_on_session_hit_with_demotion_window(
                                         worker_ctx.forwarding,
                                         conntrack_v4_fd,
                                         conntrack_v6_fd,
@@ -4027,6 +4034,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         // alias, so the sessionless verdict
                                         // judges the pre-SNAT source.
                                         resolved.source_nat_validation_key.as_ref(),
+                                        // #18637: judge stored forward pair on
+                                        // demotion-window FIB skew without
+                                        // stamping on Permit.
+                                        resolved.demotion_window_stored_pair_only,
                                     )
                                 }
                                 Some(arrival_zone) => match foreign_hit_verdict(
@@ -11662,7 +11673,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         }
                         ForwardingDisposition::DiscardRoute => {
                             telemetry.dbg.disposition_other += 1;
-                            if let Some(flow) = flow.as_ref() {
+                            if !suppress_discard_deny_cache_seed
+                                && let Some(flow) = flow.as_ref()
+                            {
                                 let ingress_logical = resolve_ingress_logical_ifindex(
                                     worker_ctx.forwarding,
                                     meta.ingress_ifindex as i32,

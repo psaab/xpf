@@ -623,6 +623,7 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
         // #19164 v3: the reply's stored-reverse re-resolution, extracted by code
         // motion into `reverse_reply_resolution` so the embedded-ICMP return
         // consumes the SAME verdict a reply would (no partial mirror).
+        let mut raw_looked_up_disposition = resolved.decision.resolution.disposition;
         decision.resolution = reverse_reply_resolution(
             sessions,
             forwarding,
@@ -643,7 +644,29 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
                 fabric_adopted,
                 adopted_recovery: adopted_recovery.as_ref(),
             },
+            Some(&mut raw_looked_up_disposition),
         );
+        // #18637: on a FIB-stale forward hit whose fresh lookup is
+        // cluster-terminal / NoRoute while the FIB snapshot itself marks the
+        // stored egress RG peer-owned (`connected_rg_peer_owned`) and live HA
+        // still reports that RG forwarding-active (demotion-window FIB/HA
+        // skew), do not overwrite the stored locally-forwarding resolution
+        // with the transient non-forwarding one. Keep the row FIB-stale so
+        // SNAT/policy revalidation judge the STORED forward pair against live
+        // rules (revoking on any real withdrawal or policy deny) without
+        // stamping either generation, while this packet itself still takes its
+        // non-forwarding disposition.
+        let demotion_window_stored_pair_only = !resolved.metadata.is_reverse
+            && forwarding_stale
+            && !keep_transient
+            && is_demotion_window_fib_skew_non_forwarding(
+                forwarding,
+                ha_state,
+                now_secs,
+                resolved.decision.resolution,
+                raw_looked_up_disposition,
+                decision.resolution,
+            );
         // #9752: a terminal outcome arms this worker's purge walk (D8).
         if decision.resolution.disposition == ForwardingDisposition::TableUnavailable {
             flag_install_table_purge(worker_id);
@@ -661,7 +684,7 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
             ack,
         });
         let deferred_forwarding_revalidation =
-            if forwarding_stale && !keep_transient {
+            if forwarding_stale && !keep_transient && !demotion_window_stored_pair_only {
                 let policy_to_zone_id =
                     if decision.resolution.disposition == ForwardingDisposition::FabricRedirect {
                         metadata.egress_zone
@@ -721,6 +744,7 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
             deferred_shared_materialization,
             deferred_synced_purge,
             fabric_adopted,
+            demotion_window_stored_pair_only,
         });
     }
     // #11061: a synthetic/quarantined reply domain cannot be reinterpreted
@@ -928,6 +952,7 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
         deferred_forwarding_revalidation: None,
         deferred_synced_purge: None,
         fabric_adopted: false,
+        demotion_window_stored_pair_only: false,
     })
 }
 
@@ -1462,6 +1487,71 @@ ha_startup_grace_until_secs: u64,) -> ForwardingResolution {
 ///
 /// It returns the resolution only. The caller keeps its own post-processing
 /// (purge flags, deferred writes).
+/// #18637: does a FIB-stale forward hit observe a demotion-window FIB/HA
+/// ownership skew on its stored egress RG?
+///
+/// Strictly fail-closed — ALL six conditions must hold:
+/// 1. `stored_resolution` is a real locally-forwarding egress
+///    (`ForwardCandidate | MissingNeighbor`, `egress_ifindex > 0`) whose
+///    egress interface still exists in the live snapshot (`forwarding.egress`).
+/// 2. `stored_rg = owner_rg_for_resolution(forwarding, stored_resolution) > 0`
+///    (clustered RG only; standalone / RG-less rows never match).
+/// 3. `ha_state` says `stored_rg` is still forwarding-active here NOW.
+/// 4. `forwarding.peer_owned_rgs.contains(&stored_rg)`: the FIB snapshot
+///    itself marked `stored_rg` peer-owned (`connected_rg_peer_owned`),
+///    giving positive proof of FIB/HA skew on that exact RG.
+/// 5. The raw pre-HA FIB lookup was `ClusterTerminalHAInactive` or `NoRoute`
+///    — NEVER an operator `DiscardRoute` (`cluster_terminal: false`),
+///    `RejectRoute`, `LocalDelivery`, or a real forwarding move
+///    (`ForwardCandidate | MissingNeighbor`).
+/// 6. The HA-enforced fresh resolution is non-forwarding
+///    (`DiscardRoute | ClusterTerminalHAInactive | NoRoute | HAInactive`),
+///    so this packet is dropped rather than forwarded out a stale route.
+pub(in crate::afxdp) fn is_demotion_window_fib_skew_non_forwarding(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    now_secs: u64,
+    stored_resolution: ForwardingResolution,
+    raw_looked_up_disposition: ForwardingDisposition,
+    fresh_resolution: ForwardingResolution,
+) -> bool {
+    if !matches!(
+        stored_resolution.disposition,
+        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+    ) || stored_resolution.egress_ifindex <= 0
+        || !forwarding
+            .egress
+            .contains_key(&stored_resolution.egress_ifindex)
+    {
+        return false;
+    }
+    let stored_rg =
+        crate::afxdp::forwarding::owner_rg_for_resolution(forwarding, stored_resolution);
+    if stored_rg <= 0
+        || !ha_state
+            .get(&stored_rg)
+            .is_some_and(|group| group.is_forwarding_active(now_secs))
+    {
+        return false;
+    }
+    if !forwarding.peer_owned_rgs.contains(&stored_rg) {
+        return false;
+    }
+    if !matches!(
+        raw_looked_up_disposition,
+        ForwardingDisposition::ClusterTerminalHAInactive | ForwardingDisposition::NoRoute
+    ) {
+        return false;
+    }
+    matches!(
+        fresh_resolution.disposition,
+        ForwardingDisposition::DiscardRoute
+            | ForwardingDisposition::ClusterTerminalHAInactive
+            | ForwardingDisposition::NoRoute
+            | ForwardingDisposition::HAInactive
+    )
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn reverse_reply_resolution(
     sessions: &SessionTable,
@@ -1476,6 +1566,7 @@ pub(in crate::afxdp) fn reverse_reply_resolution(
     flow: &SessionFlow,
     forwarding_stale: bool,
     arrival: FabricArrival<'_>,
+    raw_disposition_out: Option<&mut ForwardingDisposition>,
 ) -> ForwardingResolution {
     let mut decision = resolved.decision;
     let resolution_target = resolution_target_for_session(flow, decision);
@@ -1532,6 +1623,9 @@ pub(in crate::afxdp) fn reverse_reply_resolution(
         lookup_forwarding_resolution_for_session(forwarding, dynamic_neighbors, flow, decision)
             .resolution
     };
+    if let Some(slot) = raw_disposition_out {
+        *slot = looked_up_resolution.disposition;
+    }
     // #15958b/#17047: stored-session re-resolution is the ONE
     // consolidated pipeline in resolution.rs (lookup variant
     // chosen above; prefer/HA-enforce/fabric composition and

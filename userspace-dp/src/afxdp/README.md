@@ -2880,9 +2880,10 @@ own view's flow-cache entry:
   across the publish. Only multi-CPU RPS reorder windows on generic rings can
   still deliver an older-stamped straggler behind a current-stamped packet.
 
-## First-hit source-NAT revalidation on a non-owner (#16215, #18531, #18691)
+## First-hit source-NAT revalidation on a non-owner (#16215, #18531, #18691, #18637)
 
-`poll_descriptor/policy_revalidation.rs::source_nat_revocation_on_session_hit_with_ingress`
+`poll_descriptor/policy_revalidation.rs::source_nat_revocation_on_session_hit_with_demotion_window`
+(and its wrapper `source_nat_revocation_on_session_hit_with_ingress`)
 is the only producer of `StaleSourceNat`. It judges the FORWARD line of the
 hit's pair against live NAT rules and the egress's addresses, once per stale
 stamp, on the session-hit slow path (`poll_descriptor/mod.rs`; the flow-cache
@@ -2917,6 +2918,28 @@ relies on the #16270 ordering (connected prefixes republished before
 `SetRGActive`). The window between the HA store and the queued refresh is
 #18705. The operator-level account is in
 `docs/ha-failover-status.md` (#18531, #18691).
+
+Defense in depth for the #18620 demotion-window FIB/HA skew (#18637,
+`session_glue/resolve.rs::is_demotion_window_fib_skew_non_forwarding`): on a
+FIB-stale forward hit where ALL six conditions hold — (1) the stored forward
+resolution is locally forwarding (`ForwardCandidate`/`MissingNeighbor`,
+`egress_ifindex > 0`) and that egress row still exists in `forwarding.egress`;
+(2) its egress RG `stored_rg > 0`; (3) live `ha_state` still says `stored_rg`
+is forwarding-active; (4) `forwarding.peer_owned_rgs` (populated at snapshot
+build from `iface.connected_rg_peer_owned`) marks `stored_rg` peer-owned;
+(5) the raw pre-HA FIB lookup returned `ClusterTerminalHAInactive` or `NoRoute`
+(never an operator `DiscardRoute`, `RejectRoute`, `LocalDelivery`, or a real
+forwarding egress move); and (6) the HA-enforced fresh disposition is
+non-forwarding — `resolve.rs` suppresses `deferred_forwarding_revalidation`
+instead of overwriting the stored egress with `DiscardRoute`/`NoRoute` (egress
+0), the packet itself takes its non-forwarding drop disposition (skipping the
+`DiscardRoute` deny-cache seed), and both SNAT and zone-policy revalidation
+judge the STORED forward pair against live NAT rules, live interface addresses,
+and live zone policy without stamping either generation (mirroring the reply
+path's `stored_pair_only` rule). Any real SNAT withdrawal, interface readdress,
+policy deny/reject/removal, real route/zone move, genuine operator
+`DiscardRoute`/`RejectRoute`, or non-skewed `NoRoute` still revokes / fails
+closed immediately. Pinned by `tests_demotion_window_fib_18637.rs`.
 
 A reverse hit whose forward companion this worker has not materialized
 (`SourceNatRevalidationTarget::NoLocalEntry`) can be judged on the forward row

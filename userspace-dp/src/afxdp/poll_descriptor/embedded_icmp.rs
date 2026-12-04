@@ -226,6 +226,7 @@ pub(in crate::afxdp) fn try_reverse_embedded_icmp_error(
                     fabric_adopted: false,
                     adopted_recovery: None,
                 },
+                None,
             )
         }
         None => finalize_embedded_icmp_resolution_parts(
