@@ -96,7 +96,22 @@ func unitDHCPv6IATypes(unit *config.InterfaceUnit) []string {
 	return unit.DHCPv6Client.ClientIATypes
 }
 
-const defaultPhysicalMTU9985 = 1500
+const (
+	defaultPhysicalMTU9985 = 1500
+	defaultLoopbackMTU     = 65536
+)
+
+// defaultPhysMTU returns Linux's default MTU for an unowned netdev when no
+// explicit MTU statement is configured (#9985, #19028). Ethernet/physical
+// netdevs default to 1500, whereas Linux's kernel loopback device "lo"
+// (ARPHRD_LOOPBACK, drivers/net/loopback.c) defaults to 65536 — materializing
+// 1500 on "lo" downgraded a converged loopback netdev on every apply.
+func defaultPhysMTU(physName string) int {
+	if physName == "lo" {
+		return defaultLoopbackMTU
+	}
+	return defaultPhysicalMTU9985
+}
 
 // mtuOwnedNetdevs returns resolved Linux netdev names whose MTU is reconciled
 // by another component. Ownership is collected once, before any reference is
@@ -244,7 +259,7 @@ func planPhysDesired(cfg *config.Config) map[string]*physDesired {
 						if pd.mtu > 0 {
 							pd.mtuExplicit = true
 						} else {
-							pd.mtu = defaultPhysicalMTU9985
+							pd.mtu = defaultPhysMTU(physName)
 						}
 						mtuUnit[physName] = -1
 					}
@@ -267,7 +282,7 @@ func planPhysDesired(cfg *config.Config) map[string]*physDesired {
 			if !mtuOwned[physName] && mtuUnit[physName] == -2 {
 				// Materialise absence so deleting an interface-level mtu
 				// converges the physical netdev to Linux's default.
-				pd.mtu = defaultPhysicalMTU9985
+				pd.mtu = defaultPhysMTU(physName)
 				mtuUnit[physName] = -1
 			}
 			unit, ok := ifCfg.Units[unitNum]

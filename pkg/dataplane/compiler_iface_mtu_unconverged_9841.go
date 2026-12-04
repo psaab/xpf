@@ -483,6 +483,21 @@ type physMTUAttempt9841 struct {
 	lookupErr error
 }
 
+// effectivePhysMTUWanted resolves the MTU target for a physical netdev from
+// its plan and live link attributes. When the plan carries a materialized
+// (non-explicit) default and the resolved link is a loopback netdev
+// (EncapType == "loopback"), it targets Linux's loopback default (65536)
+// rather than the 1500 Ethernet default (#19028).
+func effectivePhysMTUWanted(pd *physDesired, nl netlink.Link, nlErr error) int {
+	if pd == nil || pd.mtu <= 0 {
+		return 0
+	}
+	if !pd.mtuExplicit && nlErr == nil && nl != nil && nl.Attrs() != nil && nl.Attrs().EncapType == "loopback" {
+		return defaultLoopbackMTU
+	}
+	return pd.mtu
+}
+
 // attemptPhysMTU9841 performs the ONE planned MTU write for a netdev,
 // recording an MTUUnconverged iff a fresh observation cannot confirm
 // convergence. Lookup failure (after the caller's retry), refused write

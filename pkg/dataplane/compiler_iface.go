@@ -1511,7 +1511,7 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 			// instead of skipping silently.
 			parentMTUWrote = attemptPhysMTU9841(result, physMTUAttempt9841{
 				physName: physName, configRef: cfgName,
-				ifindex: physIface.Index, want: pd.mtu,
+				ifindex: physIface.Index, want: effectivePhysMTUWanted(pd, nl, nlErr),
 				link: nl, lookupErr: mtuLookupErr,
 			})
 		}
