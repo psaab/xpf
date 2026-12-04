@@ -332,8 +332,10 @@ func bracketedLeafKey(n *Node, i int) string {
 // pwned`. The flat path now owns its own terminal test against the finished
 // LINE (joinQuotedKeysProv in ast_format.go); do not re-point it here.
 func keyNeedsAuthoredQuote(n *Node, i int) bool {
-	return n != nil && i >= 0 && i < len(n.Keys) && n.KeyQuoted(i) &&
-		(i < len(n.Keys)-1 || policyTermInlineKeywords[n.Keys[i]])
+	if n == nil || !n.KeysHaveQuoteProvenance() {
+		return false
+	}
+	return preserveAuthoredQuote(n.Keys, n.KeysQuoted, i, authoredQuoteKeepFinalInlineKeyword)
 }
 
 // keyEscaper escapes exactly the characters that the lexer's readString

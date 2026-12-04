@@ -209,7 +209,7 @@ func formatNodeKeyPath(n *Node) string {
 	}
 	hasQuotedKeyword := false
 	for i := 2; i < len(n.Keys); i++ {
-		if n.KeyBracketed(i) && n.KeyQuoted(i) && policyTermInlineKeywords[n.Keys[i]] {
+		if n.KeyBracketed(i) && n.KeyQuoted(i) && isPolicyTermInlineKeyword(n.Keys[i]) {
 			hasQuotedKeyword = true
 			break
 		}
@@ -235,7 +235,7 @@ func formatNodeKeyPath(n *Node) string {
 		}
 		hasQuotedKeyword, allMembersSafe := false, true
 		for j := i; j < run; j++ {
-			if !policyTermInlineKeywords[n.Keys[j]] {
+			if !isPolicyTermInlineKeyword(n.Keys[j]) {
 				continue
 			}
 			if n.KeyQuoted(j) {
@@ -631,8 +631,7 @@ func appendFormatSetToken(line []byte, first *bool, token string) []byte {
 
 func appendQuoteKeyProv(dst []byte, keys []string, forceQuote []bool, i int) []byte {
 	key := keys[i]
-	if i < len(forceQuote) && forceQuote[i] &&
-		(i < len(keys)-1 || policyTermInlineKeywords[key]) {
+	if preserveAuthoredQuote(keys, forceQuote, i, authoredQuoteKeepFinalInlineKeyword) {
 		dst = append(dst, '"')
 		dst = appendFormatSetEscaped(dst, key)
 		return append(dst, '"')
@@ -640,10 +639,12 @@ func appendQuoteKeyProv(dst []byte, keys []string, forceQuote []bool, i int) []b
 	return appendFormatSetQuotedKey(dst, key)
 }
 
-// appendQuoteKeyProvGrouped mirrors the public grouped renderer: an authored
-// quote on the path's terminal key is suppressed inside a bracket group.
+// appendQuoteKeyProvGrouped mirrors the public grouped renderer
+// (quoteKeyProvForLoadMerge with preserveFinalQuote=false): it passes
+// authoredQuoteDropFinal so an authored quote on the path's terminal key is
+// suppressed inside a bracket group, even for routing-policy inline keywords.
 func appendQuoteKeyProvGrouped(dst []byte, keys []string, forceQuote []bool, i int) []byte {
-	if i < len(forceQuote) && forceQuote[i] && i < len(keys)-1 {
+	if preserveAuthoredQuote(keys, forceQuote, i, authoredQuoteDropFinal) {
 		dst = append(dst, '"')
 		dst = appendFormatSetEscaped(dst, keys[i])
 		return append(dst, '"')
@@ -728,18 +729,16 @@ func equalFormatSetLine(line []byte, previous string) bool {
 // reader compiles ["set"] on replay, which is rejected too, so both of its
 // ingresses decline. The suppression added the hole.
 //
-// Quoting every authored-quoted key except the line's LAST restores that: the
-// last token's quoting decides nothing (a one-token group is identical under
-// both grouping rules), and every earlier token keeps the bit the next parse
-// needs.
+// Each key is rendered via quoteKeyProv (preserveAuthoredQuote with
+// authoredQuoteKeepFinalInlineKeyword): every earlier token keeps the bit the
+// next parse needs for grouping (#6673), an ordinary final token drops its
+// authored quote for Junos normalization, and a terminal routing-policy inline
+// keyword keeps its authored quote (#11779) so it stays a list value rather
+// than a clause boundary.
 func joinQuotedKeysProv(keys []string, forceQuote []bool) string {
 	parts := make([]string, len(keys))
-	for i, k := range keys {
-		if i < len(keys)-1 && i < len(forceQuote) && forceQuote[i] {
-			parts[i] = `"` + keyEscaper.Replace(k) + `"`
-			continue
-		}
-		parts[i] = quoteKey(k)
+	for i := range keys {
+		parts[i] = quoteKeyProv(keys, forceQuote, i)
 	}
 	return strings.Join(parts, " ")
 }
@@ -828,26 +827,35 @@ func joinKeysProvGroupedFrom(keys []string, forceQuote, group []bool, singleBrac
 	return strings.Join(parts, " ")
 }
 
-// quoteKeyProvForLoadMerge preserves an authored quote on the final key when
-// that key is inside a replay-only bracket group. Public display-set output
-// suppresses final-key quotes for ordinary values but retains terminal
-// routing-policy inline keywords so they remain list values on replay. A
-// bracketed leaf also needs final quotes for #9881's distinction between
-// quoted bracket contents and an unquoted bracket that was lexer list sugar.
+// quoteKeyProvForLoadMerge renders keys[i] inside a bracket run using
+// preserveAuthoredQuote. When preserveFinalQuote is true (load-merge leaf
+// bracket runs, #10084), it passes authoredQuoteKeepFinal so a terminal
+// authored quote survives for #9881's distinction between quoted bracket
+// contents and unquoted lexer list sugar. When preserveFinalQuote is false
+// (public display-set bracket groups), it passes authoredQuoteDropFinal and
+// suppresses every terminal authored quote — including routing-policy inline
+// keywords, which are already delimited by the enclosing `[ ... ]` (kept in
+// parity with appendQuoteKeyProvGrouped, #17773). Unbracketed tokens in
+// display-set output use quoteKeyProv (authoredQuoteKeepFinalInlineKeyword).
 func quoteKeyProvForLoadMerge(keys []string, forceQuote []bool, i int, preserveFinalQuote bool) string {
-	if (i < len(keys)-1 || preserveFinalQuote) && i < len(forceQuote) && forceQuote[i] {
+	policy := authoredQuoteDropFinal
+	if preserveFinalQuote {
+		policy = authoredQuoteKeepFinal
+	}
+	if preserveAuthoredQuote(keys, forceQuote, i, policy) {
 		return `"` + keyEscaper.Replace(keys[i]) + `"`
 	}
 	return quoteKey(keys[i])
 }
 
-// quoteKeyProv renders keys[i] with the same authored-quote rule
-// joinQuotedKeysProv applies, including terminal-key suppression for ordinary
-// values (#6673 r11 B1). A terminal routing-policy inline keyword keeps its
-// authored quote because it may be a `from` list value, not a clause boundary.
+// quoteKeyProv renders keys[i] via preserveAuthoredQuote with
+// authoredQuoteKeepFinalInlineKeyword (the same rule joinQuotedKeysProv and
+// appendQuoteKeyProv apply): non-terminal authored quotes are preserved
+// (#6673 r11 B1), ordinary terminal authored quotes are suppressed, and a
+// terminal routing-policy inline keyword keeps its authored quote (#11779)
+// because it may be a `from` list value rather than a clause boundary.
 func quoteKeyProv(keys []string, forceQuote []bool, i int) string {
-	if i < len(forceQuote) && forceQuote[i] &&
-		(i < len(keys)-1 || policyTermInlineKeywords[keys[i]]) {
+	if preserveAuthoredQuote(keys, forceQuote, i, authoredQuoteKeepFinalInlineKeyword) {
 		return `"` + keyEscaper.Replace(keys[i]) + `"`
 	}
 	return quoteKey(keys[i])

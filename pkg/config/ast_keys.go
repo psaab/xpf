@@ -200,6 +200,58 @@ func maskSlice(mask []bool, from, to int) []bool {
 	return mask[from:to]
 }
 
+// authoredQuoteFinalPolicy controls whether preserveAuthoredQuote retains an
+// authored quote on the last key of a slice. Non-terminal authored quotes are
+// always retained because dropping them can change token grouping on re-parse
+// (#6673).
+type authoredQuoteFinalPolicy uint8
+
+const (
+	// authoredQuoteDropFinal suppresses an authored quote on the final key.
+	// Used inside public display-set bracket groups, where the enclosing
+	// `[ ... ]` delimiters already separate the group from following tokens.
+	authoredQuoteDropFinal authoredQuoteFinalPolicy = iota
+	// authoredQuoteKeepFinalInlineKeyword suppresses an authored quote on an
+	// ordinary final key (Junos normalization) but retains it when the final
+	// key is a routing-policy inline keyword (#11779), so a list value such as
+	// `from prefix-list PL2 "then"` stays distinct from a clause boundary.
+	authoredQuoteKeepFinalInlineKeyword
+	// authoredQuoteKeepFinal retains an authored quote even on the final key.
+	// Used by load-merge leaf bracket runs (#10084) so #9881 can distinguish
+	// quoted bracket contents from unquoted lexer list sugar.
+	authoredQuoteKeepFinal
+)
+
+// isPolicyTermInlineKeyword reports whether key is a routing-policy inline
+// clause keyword whose bare form can be misread as a clause boundary (#11779).
+func isPolicyTermInlineKeyword(key string) bool {
+	return policyTermInlineKeywords[key]
+}
+
+// preserveAuthoredQuote is the single source of truth deciding whether keys[i]
+// must be re-emitted quoted solely to preserve its authored-quote provenance
+// (beyond what bareKeySafe/quoteKey already quotes for syntax).
+//
+// quoted may be nil or shorter than keys; a missing entry means no authored
+// quote was recorded. Non-terminal authored quotes are always preserved
+// (#6673); terminal keys follow finalPolicy.
+func preserveAuthoredQuote(keys []string, quoted []bool, i int, finalPolicy authoredQuoteFinalPolicy) bool {
+	if i < 0 || i >= len(keys) || i >= len(quoted) || !quoted[i] {
+		return false
+	}
+	if i < len(keys)-1 {
+		return true
+	}
+	switch finalPolicy {
+	case authoredQuoteKeepFinal:
+		return true
+	case authoredQuoteKeepFinalInlineKeyword:
+		return isPolicyTermInlineKeyword(keys[i])
+	default:
+		return false
+	}
+}
+
 // checkNodeKeyInvariant reports path-qualified key-mask length violations.
 // Nil trees have no violations.
 func checkNodeKeyInvariant(tree *ConfigTree) []string {
