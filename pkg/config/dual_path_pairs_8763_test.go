@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 	"testing"
@@ -56,19 +57,22 @@ func TestDualPathAdmittedPairsArePinned8763(t *testing.T) {
 	// with the traversal fix applied, each against its BRACED reference and
 	// with the fold count recorded so an inert cell cannot pass as a verdict:
 	//
-	//	pair                     folds  elided(off) vs braced  elided(ON) vs braced
-	//	from protocol              1     SAME                   SAME    reads-but-inert
-	//	then count                 1     SAME                   SAME    reads-but-inert
-	//	then forwarding-class      1     SAME                   SAME    reads-but-inert
-	//	then log                   1     SAME                   SAME    reads-but-inert
-	//	then loss-priority         1     SAME                   SAME    reads-but-inert
-	//	version-ipfix template     1     DIFF                   SAME    clean recovery
-	//	version9 template          1     DIFF                   SAME    clean recovery
+	//	pair                       folds  elided(off) vs braced  elided(ON) vs braced
+	//	filter interface-specific    1     DIFF                   SAME    clean recovery
+	//	from protocol                1     SAME                   SAME    reads-but-inert
+	//	then count                   1     SAME                   SAME    reads-but-inert
+	//	then forwarding-class        1     SAME                   SAME    reads-but-inert
+	//	then log                     1     SAME                   SAME    reads-but-inert
+	//	then loss-priority           1     SAME                   SAME    reads-but-inert
+	//	version-ipfix template       1     DIFF                   SAME    clean recovery
+	//	version9 template            1     DIFF                   SAME    clean recovery
 	//
-	// The first five are already read out of the packed tail by the firewall
-	// filter compiler (packedBodyChildren), so the fold fires and changes
-	// nothing. The last two are a genuine #8755-class silent drop under
-	// `family inet` that the fold repairs exactly.
+	// The five `reads-but-inert` rows are already read out of the packed tail
+	// by the firewall filter compiler (packedBodyChildren), so the fold fires
+	// and changes nothing. The three `clean recovery` rows (`filter
+	// interface-specific`, `version-ipfix template`, `version9 template`) are
+	// genuine #8755-class silent drops under `family inet` that the fold
+	// repairs exactly.
 	//
 	// #9899 adds nineteen: every other admitted pair in the firewall filter
 	// subtree (`filter term`, `flexible-match-range range`, the twelve
@@ -96,7 +100,23 @@ func TestDualPathAdmittedPairsArePinned8763(t *testing.T) {
 	// is deleted (the pair left that population); this row is where it lives
 	// now.
 	//
+	// #18771 Slice A added the `filter interface-specific` row: admitting
+	// ("filter", "interface-specific") in compactNormalizeInScope moved it
+	// from dual-unadmitted into dual-admitted because the filter subtree
+	// exists both without a `family` ancestor (`firewall filter`) and under
+	// `family {any,inet,inet6}`. Measured from scratch in
+	// TestFilterInterfaceSpecificDualPath8763 (elided
+	// `firewall { family inet { filter f1 interface-specific; } }` vs braced
+	// vs baseline with `interface-specific` removed, plus `family inet6`,
+	// `family any`, and no-family `firewall { filter f0 interface-specific; }`,
+	// pass off and on): folds=1, DIFF/SAME, braced delivers
+	// (`InterfaceSpecific: true` vs baseline `false`; elided(off) silently
+	// drops to `false` == baseline; elided(ON) matches braced exactly,
+	// including the #4316 advisory warning) — clean recovery across every
+	// site.
+	//
 	want := []string{
+		"filter interface-specific",
 		"filter term",
 		"flexible-match-range range",
 		"from destination-address",
@@ -275,5 +295,157 @@ func TestFamilyReachWalkSeparatesTheThreeClasses8763(t *testing.T) {
 	}
 	if underFam["c h"] && noFam["c h"] {
 		t.Logf("shared subtree recorded under BOTH conditions -- the (node, crossed) visit key holds")
+	}
+}
+
+// TestFilterInterfaceSpecificDualPath8763 measures and pins the #8763
+// family-shape parity of `("filter", "interface-specific")` admitted by #18771
+// Slice A across all four schema reach sites (`family inet`, `family inet6`,
+// `family any`, and no-family `firewall filter`).
+//
+// Each site runs the full three-way #8763 instrument:
+//   - baseline (statement removed) proves `braced` delivers (`InterfaceSpecific: true` vs `false`),
+//   - braced(off) == braced(ON) proves the pass does not disturb braced input,
+//   - elided(off) != braced && elided(off) == baseline proves the un-folded tail silently drops,
+//   - elided(ON) == braced with folds == 1 proves clean recovery (including warning parity).
+func TestFilterInterfaceSpecificDualPath8763(t *testing.T) {
+	compileMeasured := func(t *testing.T, text string, skipNormalize bool) (*Config, string, []string) {
+		t.Helper()
+		tree, perrs := NewParser(text).Parse()
+		if len(perrs) > 0 {
+			t.Fatalf("parse %q failed: %v", text, perrs)
+		}
+		opts := strictCompileOpts()
+		opts.skipCompactNormalize = skipNormalize
+		cfg, err := compileTree(tree, opts, nil)
+		if err != nil {
+			t.Fatalf("compileTree(%q, skipNormalize=%v) failed: %v", text, skipNormalize, err)
+		}
+		if cfg == nil {
+			t.Fatalf("compileTree(%q, skipNormalize=%v) returned nil config", text, skipNormalize)
+		}
+		warnings := append([]string(nil), cfg.Warnings...)
+		clone := *cfg
+		clone.Warnings = nil
+		b, err := json.Marshal(&clone)
+		if err != nil {
+			t.Fatalf("marshal %q failed: %v", text, err)
+		}
+		return cfg, string(b), warnings
+	}
+
+	cases := []struct {
+		name     string
+		baseline string
+		braced   string
+		elided   string
+		hasFlag  func(*Config) bool
+		hasObj   func(*Config) bool
+	}{
+		{
+			name:     "family_inet",
+			baseline: `firewall { family inet { filter f1 { } } }`,
+			braced:   `firewall { family inet { filter f1 { interface-specific; } } }`,
+			elided:   `firewall { family inet { filter f1 interface-specific; } }`,
+			hasObj:   func(c *Config) bool { return c.Firewall.FiltersInet["f1"] != nil },
+			hasFlag: func(c *Config) bool {
+				f := c.Firewall.FiltersInet["f1"]
+				return f != nil && f.InterfaceSpecific
+			},
+		},
+		{
+			name:     "family_inet6",
+			baseline: `firewall { family inet6 { filter f6 { } } }`,
+			braced:   `firewall { family inet6 { filter f6 { interface-specific; } } }`,
+			elided:   `firewall { family inet6 { filter f6 interface-specific; } }`,
+			hasObj:   func(c *Config) bool { return c.Firewall.FiltersInet6["f6"] != nil },
+			hasFlag: func(c *Config) bool {
+				f := c.Firewall.FiltersInet6["f6"]
+				return f != nil && f.InterfaceSpecific
+			},
+		},
+		{
+			name:     "family_any",
+			baseline: `firewall { family any { filter fa { } } }`,
+			braced:   `firewall { family any { filter fa { interface-specific; } } }`,
+			elided:   `firewall { family any { filter fa interface-specific; } }`,
+			hasObj: func(c *Config) bool {
+				return c.Firewall.FiltersInet["fa"] != nil && c.Firewall.FiltersInet6["fa"] != nil
+			},
+			hasFlag: func(c *Config) bool {
+				f4 := c.Firewall.FiltersInet["fa"]
+				f6 := c.Firewall.FiltersInet6["fa"]
+				return f4 != nil && f4.InterfaceSpecific && f6 != nil && f6.InterfaceSpecific
+			},
+		},
+		{
+			name:     "no_family_implicit_inet",
+			baseline: `firewall { filter f0 { } }`,
+			braced:   `firewall { filter f0 { interface-specific; } }`,
+			elided:   `firewall { filter f0 interface-specific; }`,
+			hasObj:   func(c *Config) bool { return c.Firewall.FiltersInet["f0"] != nil },
+			hasFlag: func(c *Config) bool {
+				f := c.Firewall.FiltersInet["f0"]
+				return f != nil && f.InterfaceSpecific
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			baseCfg, baseJS, baseWarn := compileMeasured(t, tc.baseline, true)
+			brOffCfg, brOffJS, brOffWarn := compileMeasured(t, tc.braced, true)
+			brOnCfg, brOnJS, brOnWarn := compileMeasured(t, tc.braced, false)
+			elOffCfg, elOffJS, elOffWarn := compileMeasured(t, tc.elided, true)
+			elOnCfg, elOnJS, elOnWarn := compileMeasured(t, tc.elided, false)
+			folds := foldCount8763(t, tc.elided)
+
+			if !tc.hasObj(baseCfg) || !tc.hasObj(brOffCfg) || !tc.hasObj(brOnCfg) || !tc.hasObj(elOffCfg) || !tc.hasObj(elOnCfg) {
+				t.Fatalf("filter object missing in one of the compiled views")
+			}
+			if tc.hasFlag(baseCfg) {
+				t.Fatalf("baseline unexpectedly set InterfaceSpecific=true")
+			}
+			if !tc.hasFlag(brOffCfg) || !tc.hasFlag(brOnCfg) {
+				t.Fatalf("braced did not deliver InterfaceSpecific=true (off=%v on=%v)", tc.hasFlag(brOffCfg), tc.hasFlag(brOnCfg))
+			}
+			if brOffJS == baseJS {
+				t.Fatalf("braced compiled identically to baseline — reader defect")
+			}
+			if brOffJS != brOnJS {
+				t.Fatalf("compact normalization disturbed braced output")
+			}
+			if folds != 1 {
+				t.Fatalf("folds = %d, want 1", folds)
+			}
+			if tc.hasFlag(elOffCfg) {
+				t.Fatalf("elided(off) unexpectedly set InterfaceSpecific=true")
+			}
+			if elOffJS == brOffJS {
+				t.Fatalf("elided(off) unexpectedly matched braced (expected silent drop DIFF)")
+			}
+			if elOffJS != baseJS {
+				t.Fatalf("elided(off) differed from baseline:\n  elOff: %s\n  base:  %s", elOffJS, baseJS)
+			}
+			if !tc.hasFlag(elOnCfg) {
+				t.Fatalf("elided(ON) did not deliver InterfaceSpecific=true")
+			}
+			if elOnJS != brOffJS {
+				t.Fatalf("elided(ON) did not match braced:\n  elOn:   %s\n  braced: %s", elOnJS, brOffJS)
+			}
+			if strings.Join(elOnWarn, "\n") != strings.Join(brOnWarn, "\n") ||
+				strings.Join(brOffWarn, "\n") != strings.Join(brOnWarn, "\n") {
+				t.Fatalf("warning parity mismatch: brOff=%v brOn=%v elOn=%v", brOffWarn, brOnWarn, elOnWarn)
+			}
+			if len(elOnWarn) != 1 || !strings.Contains(elOnWarn[0], "interface-specific is accepted for compatibility") {
+				t.Fatalf("elided(ON) did not emit the #4316 interface-specific advisory: %v", elOnWarn)
+			}
+			if len(baseWarn) != 0 || len(elOffWarn) != 0 {
+				t.Fatalf("expected zero warnings on baseline/elided(off), got base=%v elOff=%v", baseWarn, elOffWarn)
+			}
+			t.Logf("#8763/%s: folds=%d braced_delivers=true elided(off)_vs_braced=DIFF(==baseline) elided(ON)_vs_braced=SAME warnings(braced/elidedON)=%d warnings(base/elidedOFF)=%d",
+				tc.name, folds, len(elOnWarn), len(baseWarn))
+		})
 	}
 }
