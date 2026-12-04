@@ -559,21 +559,35 @@ func TestSchemaValidate_ModifierTrailingGarbage(t *testing.T) {
 }
 
 // TestSchemaValidate_ExtraTokenStillValidatesChildLeaves: an unknown extra
-// token in a container/instance identity must not hide CHILD leaves from
-// validation. The compiler still names the scheduler and walks its children,
-// so child-leaf garbage under an extra token must still be rejected. The
-// extra token itself is an opt-in skip (Codex r5/r6).
+// token in an OPEN-WORLD container/instance identity must not hide CHILD
+// leaves from validation, so child-leaf garbage under an extra token must
+// still be rejected while valid child leaves pass (Codex r5/r6).
+// Under closed-world subtrees (such as `class-of-service schedulers` since
+// #11800), the extra token itself is rejected as an unknown keyword.
 func TestSchemaValidate_ExtraTokenStillValidatesChildLeaves(t *testing.T) {
+	// Open-world container (`protocols ospf area <id> interface <name>`):
+	// extra identity token still validates child leaf `cost` (1..65535).
+	for _, in := range []string{
+		`protocols { ospf { area 0.0.0.0 { interface { ge-0/0/0.0 extra { cost asd; } } } } }`,
+		`protocols { ospf { area 0.0.0.0 { interface ge-0/0/0.0 extra { cost asd; } } } }`,
+	} {
+		if err := schemaCheck(t, in); err == nil {
+			t.Fatalf("expected rejection for open-world extra-token nested child garbage %q, got nil", in)
+		}
+	}
+	if err := schemaCheck(t, `protocols { ospf { area 0.0.0.0 { interface { ge-0/0/0.0 extra { cost 10; } } } } }`); err != nil {
+		t.Fatalf("expected open-world extra-token with valid child leaf to pass, got %v", err)
+	}
+	// Closed-world container (`class-of-service schedulers`, #11800):
+	// both garbage child and extra token itself are rejected.
 	for _, in := range []string{
 		`class-of-service { schedulers { be extra { transmit-rate asd; } } }`,
 		`class-of-service { schedulers be extra { transmit-rate asd; } }`,
+		`class-of-service { schedulers { be extra { transmit-rate 1g; } } }`,
 	} {
 		if err := schemaCheck(t, in); err == nil {
-			t.Fatalf("expected rejection for extra-token nested child garbage %q, got nil", in)
+			t.Fatalf("expected closed-world rejection for %q, got nil", in)
 		}
-	}
-	if err := schemaCheck(t, `class-of-service { schedulers { be extra { transmit-rate 1g; } } }`); err != nil {
-		t.Fatalf("expected extra-token with valid child leaf to pass, got %v", err)
 	}
 }
 

@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // #14418 (DR15-H3): a group term CONTAINER adopted beside an inline PACKED
 // term leaf. sameKeyedContainers9802 matches containers only, so the inline
@@ -154,13 +157,31 @@ func TestDR15H3FirewallCrossShapeOneTermDiscard14418(t *testing.T) {
 // Controls: both-packed and both-braced spellings must agree with cross-shape.
 
 func TestDR15H3ControlsAgree14418(t *testing.T) {
-	// Both-packed routing control: leaf-branch already merges into ONE t1
-	// (measured on master: group protocol bgp unions, group accept survives
-	// on that path). Pin only the merged-single-term invariant so this control
-	// does not encode a precedence the leaf path never had; the cross-shape
-	// fix must not disturb it.
-	bothPackedRouting := `
+	// Both-packed routing conflict control: #14425 now rejects distinct
+	// routing-term terminal actions (accept vs reject) on the merged term,
+	// mirroring firewall's FilterHasConflictingTerminalActions below.
+	bothPackedRoutingConflict := `
 groups { g1 { policy-options { policy-statement P { term t1 from protocol bgp then accept; } } } }
+policy-options { policy-statement P { term t1 from route-filter 10.0.0.0/8 orlonger then reject; term t2 { then accept; } } }
+apply-groups g1;
+`
+	func() {
+		tree, perrs := NewParser(bothPackedRoutingConflict).Parse()
+		if len(perrs) > 0 {
+			t.Fatalf("parse: %v", perrs)
+		}
+		_, err := CompileConfig(tree)
+		if err == nil {
+			t.Errorf("both-packed routing conflict control: expected conflicting-terminal rejection (#14425)")
+		} else if !strings.Contains(err.Error(), "conflicting terminal actions") || !strings.Contains(err.Error(), "#14425") {
+			t.Errorf("both-packed routing conflict control: unexpected error %q, want conflicting terminal actions (#14425)", err)
+		}
+	}()
+
+	// Both-packed routing (non-conflicting group supplies match only):
+	// leaf-branch merges into ONE t1 preserving both match sides.
+	bothPackedRouting := `
+groups { g1 { policy-options { policy-statement P { term t1 from protocol bgp; } } } }
 policy-options { policy-statement P { term t1 from route-filter 10.0.0.0/8 orlonger then reject; term t2 { then accept; } } }
 apply-groups g1;
 `
@@ -173,16 +194,17 @@ apply-groups g1;
 			t1, n = tm, n+1
 		}
 	}
-	if n != 1 || t1 == nil {
-		t.Fatalf("both-packed routing: n=%d, want 1 merged t1", n)
+	if n != 1 || t1 == nil || t1.Action != "reject" {
+		t.Fatalf("both-packed routing: n=%d t1=%v, want 1/reject", n, t1)
 	}
 	if len(t1.FromProtocols) == 0 || len(t1.RouteFilters) == 0 {
 		t.Errorf("both-packed routing: merged t1 lost a match side: proto=%v rf=%v", t1.FromProtocols, t1.RouteFilters)
 	}
 
-	// Both-braced routing.
+	// Both-braced routing (non-conflicting group supplies match only,
+	// mirroring bothBracedFW below after #14425).
 	bothBracedRouting := `
-groups { g1 { policy-options { policy-statement P { term t1 { then accept; } } } } }
+groups { g1 { policy-options { policy-statement P { term t1 { from { protocol bgp; } } } } } }
 policy-options { policy-statement P { term t1 { from { route-filter 10.0.0.0/8 orlonger; } then reject; } term t2 { then accept; } } }
 apply-groups g1;
 `
@@ -196,6 +218,9 @@ apply-groups g1;
 	}
 	if n != 1 || t1 == nil || t1.Action != "reject" {
 		t.Errorf("both-braced routing: n=%d t1=%v, want 1/reject", n, t1)
+	}
+	if t1 != nil && (len(t1.FromProtocols) == 0 || len(t1.RouteFilters) == 0) {
+		t.Errorf("both-braced routing: merged t1 lost a match side: proto=%v rf=%v", t1.FromProtocols, t1.RouteFilters)
 	}
 
 	// Both-packed firewall: the leaf-merge produces ONE term whose `then`

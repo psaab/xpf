@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 805 // #16580: +1 compared leaf `forwarding-options dhcp-relay active-server-group` (was 804 #15677)
+const gateCoverageFloor = 867 // #18847: reconciled after #16580..#19204 schema/compiler additions and fixing the #16621 flat-set BGP parent prereq (+62 compared leaves, 805 -> 867).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -682,7 +682,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// origin/master run of this same cell: master already exceeds the
 	// old ceilings by +8/+14/+10 from unrelated drift; only the +28
 	// delta here is this change's.)
-	gateBlindUnreachable: 162, // #15659: -2, the direct RI interface-routes rib-group leaves now compare (was 164)
+	gateBlindUnreachable: 190, // #18847: reconciled after #15659..#19204 schema additions (BGP prefix-limit teardown/multihop, DHCPv6 pinned-prefix, ISO address, etc.; exact member diff recorded in testdata/spelling_gate_members_7484.txt; was 162).
 	// #8830: read, value deliberately ignored, advisory says so. Measured at
 	// this head: vrrp-group track-interface priority-cost (inet and inet6),
 	// security log stream transport tls-profile, system dataplane
@@ -714,7 +714,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// #12825 adds `security policy-stats system-wide` to this class after its
 	// accepted value began warning as ignored; the member registry records it.
 	// #12937 measures this population at 45.
-	gateBlindAdvisory: 58, // master 51 (#15046/#15199/#15662) + #15943: seven accepted-only security user-identification leaves, read for diagnostics/redaction with no typed runtime effect (named disposition; TestSecurityUserIdentificationAcceptedOnly15943 pins behavior).
+	gateBlindAdvisory: 105, // #18847: reconciled after #15943..#19204 accepted-only/refused-with-advisory leaves (BGP auth-algorithm/key-chain/prefix-limit/multihop, port-mirroring family, private-rg-election, default-policy, etc.; exact member diff recorded in testdata/spelling_gate_members_7484.txt; was 58).
 	// #7132 raised this 175 -> 176 for `system ntp server ... prefer`.
 	//
 	// Raised deliberately, and it is the one kind of raise that is not a
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 249, // #16572: measured 249 on this head (base master already drifted +28 past the recorded 200 — pre-existing, base-attributed; +21 of the total are the new protocols/routing-instances `disable` flags, value-less shuts read by compileProtocols that a one-leaf probe cannot move). (Previously #15992: +3 require-tsig flags, was 197.) #12937: 194 -> 195; daily exclude moved here (#12822). #13112 moves zone tcp-rst out. #15065: +1 for the newly shared per-instance `routing-options generate route <*> discard` (value-less flag, same class as its global twin). #15047 already counted the two no-preempt flags in this 195; #15046 adds none here. #15199: +2 for vrrp-inet6-group accept-data/no-preempt flags.
+	gateBlindFlag: 279, // #18847: reconciled after #16572..#19204 value-less flags (fabric auth/private, tunnel clear-df, unit disable, dhcpv6, no-install, plus 6 secret-redacted VRRP auth leaves per #4288/5d47880c9c; exact member diff recorded in testdata/spelling_gate_members_7484.txt; was 249).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile

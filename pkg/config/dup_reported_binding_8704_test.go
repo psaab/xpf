@@ -226,7 +226,10 @@ func TestReopenedTrafficSelectorIsRejectedAndReported8704(t *testing.T) {
 // working configuration. This is why the walk scopes `seen` to the immediate
 // holder rather than to the rule.
 func TestSameSelectorNameInTwoVPNsIsNotADuplicate8704(t *testing.T) {
-	const twoVPN = `security { ipsec { vpn v1 { bind-interface st0; traffic-selector ts1 { local-ip 10.0.0.0/24; remote-ip 10.1.0.0/24; } } vpn v2 { bind-interface st0; traffic-selector ts1 { local-ip 10.2.0.0/24; remote-ip 10.3.0.0/24; } } } }`
+	// Distinct bind-interfaces per #17779 and complete IKE proposal/policy/gateway
+	// per #14139/#15989 so strict commit passes; the duplicate-selector scope check
+	// under test is still exercised across two distinct VPN holders.
+	const twoVPN = `security { ike { proposal pr1 { authentication-method pre-shared-keys; dh-group group14; authentication-algorithm sha-256; encryption-algorithm aes-256-cbc; } policy p1 { proposals pr1; pre-shared-key ascii-text s1; } gateway g1 { ike-policy p1; address 198.51.100.1; external-interface ge-0/0/0.0; } gateway g2 { ike-policy p1; address 198.51.100.2; external-interface ge-0/0/0.0; } } ipsec { vpn v1 { bind-interface st0.0; ike { gateway g1; } traffic-selector ts1 { local-ip 10.0.0.0/24; remote-ip 10.1.0.0/24; } } vpn v2 { bind-interface st0.1; ike { gateway g2; } traffic-selector ts1 { local-ip 10.2.0.0/24; remote-ip 10.3.0.0/24; } } } }`
 	tree, errs := NewParser(twoVPN).Parse()
 	if len(errs) > 0 {
 		t.Fatalf("parse: %v", errs)

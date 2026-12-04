@@ -1088,14 +1088,23 @@ func systemInertKnobWarnings(sysNode *Node, system *SystemConfig) []string {
 		if ntp.Name() != "ntp" {
 			continue
 		}
-		if blockHas(ntp, "boot-server") {
+		ntpStmts := hoistAndSplitRun8939(packedBodyChildren(ntp, refSystemNTP.resolve()), refSystemNTP.resolve())
+		hasNTPStmt := func(name string) bool {
+			for _, s := range ntpStmts {
+				if s != nil && s.Name() == name {
+					return true
+				}
+			}
+			return false
+		}
+		if hasNTPStmt("boot-server") {
 			add("system ntp boot-server: accepted but NOT enforced (no one-shot boot-time sync)")
 		}
-		if blockHas(ntp, "authentication-key") {
+		if hasNTPStmt("authentication-key") {
 			// The key VALUE is a secret — name the keyword only.
 			add("system ntp authentication-key: NTP authentication accepted but NOT enforced")
 		}
-		if blockHas(ntp, "source-address") {
+		if hasNTPStmt("source-address") {
 			add("system ntp source-address: accepted but NOT bound (NTP uses the default source IP)")
 		}
 	}

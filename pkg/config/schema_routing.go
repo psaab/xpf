@@ -512,7 +512,7 @@ var schemaProtocols = &schemaNode{desc: "Protocols configuration", children: map
 		// #16621: top-level key inherited by every group and neighbor
 		// (most-specific wins: neighbor > group > bgp). Rendered as
 		// FRR `neighbor X password` (TCP-MD5) via BGPNeighbor.AuthPassword.
-		"authentication-key":       {desc: "Authentication key inherited by all BGP peers (TCP-MD5)", args: 1, placeholder: "<key>", children: nil},
+		"authentication-key":       {desc: "Authentication key inherited by all BGP peers (TCP-MD5)", args: 1, scalar: true, placeholder: "<key>", children: nil},
 		"authentication-key-chain": unmodeledBGPKeychainLeaf(),
 		"authentication-algorithm": unmodeledBGPAuthAlgorithmLeaf(),
 		"graceful-restart":         {desc: "Graceful restart", children: nil},
@@ -552,7 +552,7 @@ var schemaProtocols = &schemaNode{desc: "Protocols configuration", children: map
 			"multihop":                 bgpMultihopSchema16679(),
 			"export":                   {desc: "Export policy", args: 1, multi: true, placeholder: "<policy-name>", refuseNonLeafBlockChildren: true, children: nil},
 			"import":                   {desc: "Import policy", args: 1, multi: true, placeholder: "<policy-name>", refuseNonLeafBlockChildren: true, children: nil},
-			"authentication-key":       {desc: "Authentication key", args: 1, placeholder: "<key>", children: nil},
+			"authentication-key":       {desc: "Authentication key", args: 1, scalar: true, placeholder: "<key>", children: nil},
 			"authentication-key-chain": unmodeledBGPKeychainLeaf(),
 			"authentication-algorithm": unmodeledBGPAuthAlgorithmLeaf(),
 			"default-originate":        {desc: "Default originate", children: nil},
@@ -597,7 +597,7 @@ var schemaProtocols = &schemaNode{desc: "Protocols configuration", children: map
 				"multihop":                 bgpMultihopSchema16679(),
 				"export":                   {desc: "Export policy", args: 1, multi: true, placeholder: "<policy-name>", refuseNonLeafBlockChildren: true, children: nil},
 				"import":                   {desc: "Import policy", args: 1, multi: true, placeholder: "<policy-name>", refuseNonLeafBlockChildren: true, children: nil},
-				"authentication-key":       {desc: "Authentication key", args: 1, placeholder: "<key>", children: nil},
+				"authentication-key":       {desc: "Authentication key", args: 1, scalar: true, placeholder: "<key>", children: nil},
 				"authentication-key-chain": unmodeledBGPKeychainLeaf(),
 				"authentication-algorithm": unmodeledBGPAuthAlgorithmLeaf(),
 				"route-reflector-client":   {desc: "Route reflector client", children: nil},

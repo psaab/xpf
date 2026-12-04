@@ -513,6 +513,10 @@ func TestSlotEscapeCoverage(t *testing.T) {
 			refusedByDesign = append(refusedByDesign, s+"  ("+why+")")
 			continue
 		}
+		if why := vrrpGroupVirtualInet6Refusal15046(s); why != "" {
+			refusedByDesign = append(refusedByDesign, s+"  ("+why+")")
+			continue
+		}
 		t.Errorf("multi leaf %q carries NO slot-escape verdict: it does not commit clean under a "+
 			"synthetic parent path, and it has no row in slotEscapeRows. Add one — a prerequisite "+
 			"base config that commits clean, a value the leaf accepts, and one it must reject.", s)
@@ -556,14 +560,24 @@ func TestSlotEscapeCoverage(t *testing.T) {
 // familyAnyRefusal9017: the excuse exists only if a representative
 // commit is actually refused as not implemented.
 func unsupportedLeafRefusal12553(site string) string {
-	if site != "routing-options rib-groups <*> import-policy" {
+	var lines []string
+	switch site {
+	case "routing-options rib-groups <*> import-policy":
+		lines = []string{
+			"set policy-options policy-statement P1 then accept",
+			"set routing-options rib-groups rg1 import-policy P1",
+		}
+	case "routing-instances <*> routing-options rib-groups <*> import-policy":
+		lines = []string{
+			"set policy-options policy-statement P1 then accept",
+			"set routing-instances RI instance-type vrf",
+			"set routing-instances RI routing-options rib-groups rg1 import-policy P1",
+		}
+	default:
 		return ""
 	}
 	tr := &ConfigTree{}
-	for _, l := range []string{
-		"set policy-options policy-statement P1 then accept",
-		"set routing-options rib-groups rg1 import-policy P1",
-	} {
+	for _, l := range lines {
 		pth, err := ParseSetCommand(l)
 		if err != nil {
 			return ""
@@ -650,4 +664,35 @@ func portMirroringEgressRefusal15256(site string) string {
 		return ""
 	}
 	return "strict commits reject port-mirroring input egress as not modelled (#15256)"
+}
+
+// vrrpGroupVirtualInet6Refusal15046: `vrrp-group` under family inet6 shares
+// vrrpGroupSchemaNode(true) with `vrrp-inet6-group`, so `virtual-inet6-address`
+// appears in setSchema there, but #15046 strictly refuses it under `vrrp-group`
+// (it is valid only under `vrrp-inet6-group`). Measured like the helpers above.
+func vrrpGroupVirtualInet6Refusal15046(site string) string {
+	if site != "interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> virtual-inet6-address" {
+		return ""
+	}
+	tr := &ConfigTree{}
+	for _, l := range []string{
+		"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::1/64 vrrp-group 1 priority 100",
+		"set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::1/64 vrrp-group 1 virtual-inet6-address 2001:db8::254/64",
+	} {
+		pth, err := ParseSetCommand(l)
+		if err != nil {
+			return ""
+		}
+		if err := tr.SetPath(pth); err != nil {
+			return ""
+		}
+	}
+	_, err := CompileConfig(tr)
+	if err == nil {
+		return ""
+	}
+	if !strings.Contains(err.Error(), "#15046") {
+		return ""
+	}
+	return "strict commits reject virtual-inet6-address under vrrp-group (use vrrp-inet6-group, #15046)"
 }

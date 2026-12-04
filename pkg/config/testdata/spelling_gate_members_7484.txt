@@ -35,8 +35,12 @@ flag (read, but value-less)	chassis cluster control-link-recovery
 unreachable (leaf changed nothing)	chassis cluster control-ports fpc <*> port
 flag (read, but value-less)	chassis cluster dhcp-lease-synchronization
 COMPARED	chassis cluster fabric-interface
+flag (read, but value-less)	chassis cluster fabric-interface-authenticated
+flag (read, but value-less)	chassis cluster fabric-interface-private
 COMPARED	chassis cluster fabric-peer-address
 COMPARED	chassis cluster fabric1-interface
+flag (read, but value-less)	chassis cluster fabric1-interface-authenticated
+flag (read, but value-less)	chassis cluster fabric1-interface-private
 COMPARED	chassis cluster fabric1-peer-address
 COMPARED	chassis cluster heartbeat-interval
 COMPARED	chassis cluster heartbeat-threshold
@@ -48,10 +52,12 @@ flag (read, but value-less)	chassis cluster no-reth-vrrp
 COMPARED	chassis cluster node
 COMPARED	chassis cluster peer-address
 COMPARED	chassis cluster peer-fencing
-unreachable (leaf changed nothing)	chassis cluster private-rg-election
+advisory (read, value ignored, warning says so)	chassis cluster private-rg-election
 flag (read, but value-less)	chassis cluster redundancy-group <*> allow-degraded-routing-takeover
 COMPARED	chassis cluster redundancy-group <*> gratuitous-arp-count
 COMPARED	chassis cluster redundancy-group <*> interface-monitor
+COMPARED	chassis cluster redundancy-group <*> ip-monitoring family inet <*> interface
+COMPARED	chassis cluster redundancy-group <*> ip-monitoring family inet <*> secondary-ip-address
 COMPARED	chassis cluster redundancy-group <*> ip-monitoring family inet <*> weight
 COMPARED	chassis cluster redundancy-group <*> ip-monitoring global-threshold
 COMPARED	chassis cluster redundancy-group <*> ip-monitoring global-weight
@@ -251,8 +257,11 @@ flag (read, but value-less)	forwarding-options dhcp-relay group <*> overrides re
 flag (read, but value-less)	forwarding-options dhcp-relay group <*> overrides trust-option-82
 COMPARED	forwarding-options dhcp-relay server-group
 COMPARED	forwarding-options family inet6 mode
-unreachable (leaf changed nothing)	forwarding-options port-mirroring instance <*> input ingress
-unreachable (leaf changed nothing)	forwarding-options port-mirroring instance <*> output
+advisory (read, value ignored, warning says so)	forwarding-options port-mirroring instance <*> family
+unreachable (leaf changed nothing)	forwarding-options port-mirroring instance <*> input egress interface
+COMPARED	forwarding-options port-mirroring instance <*> input ingress interface
+COMPARED	forwarding-options port-mirroring instance <*> input rate
+COMPARED	forwarding-options port-mirroring instance <*> output interface
 COMPARED	forwarding-options sampling instance <*> family inet output flow-server <*> port
 COMPARED	forwarding-options sampling instance <*> family inet output flow-server <*> source-address
 COMPARED	forwarding-options sampling instance <*> family inet output flow-server <*> version-ipfix template
@@ -290,6 +299,7 @@ COMPARED	interfaces <*> native-vlan-id
 flag (read, but value-less)	interfaces <*> no-gratuitous-arp-request
 COMPARED	interfaces <*> redundant-ether-options redundancy-group
 COMPARED	interfaces <*> speed
+flag (read, but value-less)	interfaces <*> tunnel clear-dont-fragment-bit
 COMPARED	interfaces <*> tunnel destination
 COMPARED	interfaces <*> tunnel keepalive
 COMPARED	interfaces <*> tunnel keepalive-retry
@@ -305,12 +315,13 @@ COMPARED	interfaces <*> tunnel wireguard peer <*> persistent-keepalive
 COMPARED	interfaces <*> tunnel wireguard peer <*> preshared-key
 COMPARED	interfaces <*> tunnel wireguard private-key
 COMPARED	interfaces <*> unit <*> description
+flag (read, but value-less)	interfaces <*> unit <*> disable
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> preferred
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> primary
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> accept-data
 COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> advertise-interval
-COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> authentication-key
-COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> authentication-type
+flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> authentication-key
+flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> authentication-type
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> no-preempt
 COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> preempt hold-time
 COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> priority
@@ -338,10 +349,9 @@ flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> pre
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> primary
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> accept-data
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> advertise-interval
+flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> authentication-key
+flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> authentication-type
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> inet6-advertise-interval
-COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> virtual-link-local-address
-COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> authentication-key
-COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> authentication-type
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> no-preempt
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> preempt hold-time
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> priority
@@ -350,12 +360,12 @@ advisory (read, value ignored, warning says so)	interfaces <*> unit <*> family i
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> track-priority-cost
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> virtual-address
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> virtual-inet6-address
+COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> virtual-link-local-address
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> accept-data
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> advertise-interval
+flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> authentication-key
+flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> authentication-type
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> inet6-advertise-interval
-COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> virtual-link-local-address
-COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> authentication-key
-COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> authentication-type
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> no-preempt
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> preempt hold-time
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> priority
@@ -364,10 +374,13 @@ advisory (read, value ignored, warning says so)	interfaces <*> unit <*> family i
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> track-priority-cost
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> virtual-address
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> virtual-inet6-address
+COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> virtual-link-local-address
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 dad-disable
+flag (read, but value-less)	interfaces <*> unit <*> family inet6 dhcpv6
 COMPARED	interfaces <*> unit <*> family inet6 dhcpv6-client client-ia-type
 COMPARED	interfaces <*> unit <*> family inet6 dhcpv6-client client-identifier duid-type
 COMPARED	interfaces <*> unit <*> family inet6 dhcpv6-client client-type
+unreachable (leaf changed nothing)	interfaces <*> unit <*> family inet6 dhcpv6-client prefix-delegating pinned-prefix
 COMPARED	interfaces <*> unit <*> family inet6 dhcpv6-client prefix-delegating preferred-prefix-length
 COMPARED	interfaces <*> unit <*> family inet6 dhcpv6-client prefix-delegating sub-prefix-length
 COMPARED	interfaces <*> unit <*> family inet6 dhcpv6-client req-option
@@ -382,8 +395,10 @@ COMPARED	interfaces <*> unit <*> family inet6 filter output
 COMPARED	interfaces <*> unit <*> family inet6 mtu
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 sampling input
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 sampling output
+unreachable (leaf changed nothing)	interfaces <*> unit <*> family iso address
 COMPARED	interfaces <*> unit <*> inner-vlan-id
 flag (read, but value-less)	interfaces <*> unit <*> point-to-point
+flag (read, but value-less)	interfaces <*> unit <*> tunnel clear-dont-fragment-bit
 COMPARED	interfaces <*> unit <*> tunnel destination
 COMPARED	interfaces <*> unit <*> tunnel keepalive
 COMPARED	interfaces <*> unit <*> tunnel keepalive-retry
@@ -418,6 +433,9 @@ COMPARED	policy-options policy-statement <*> term <*> then origin
 flag (read, but value-less)	policy-options policy-statement <*> term <*> then reject
 flag (read, but value-less)	policy-options policy-statement <*> then accept
 flag (read, but value-less)	policy-options policy-statement <*> then reject
+advisory (read, value ignored, warning says so)	protocols bgp authentication-algorithm
+COMPARED	protocols bgp authentication-key
+advisory (read, value ignored, warning says so)	protocols bgp authentication-key-chain
 COMPARED	protocols bgp cluster-id
 COMPARED	protocols bgp damping half-life
 COMPARED	protocols bgp damping max-suppress
@@ -426,36 +444,54 @@ COMPARED	protocols bgp damping suppress
 flag (read, but value-less)	protocols bgp disable
 COMPARED	protocols bgp export
 flag (read, but value-less)	protocols bgp graceful-restart
+advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-algorithm
 COMPARED	protocols bgp group <*> authentication-key
+advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-key-chain
 unreachable (leaf changed nothing)	protocols bgp group <*> bfd-liveness-detection minimum-interval
 unreachable (leaf changed nothing)	protocols bgp group <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	protocols bgp group <*> default-originate
 COMPARED	protocols bgp group <*> description
 flag (read, but value-less)	protocols bgp group <*> disable
 COMPARED	protocols bgp group <*> export
+advisory (read, value ignored, warning says so)	protocols bgp group <*> family inet unicast prefix-limit drop-excess
+advisory (read, value ignored, warning says so)	protocols bgp group <*> family inet unicast prefix-limit hide-excess
 advisory (read, value ignored, warning says so)	protocols bgp group <*> family inet unicast prefix-limit maximum
+unreachable (leaf changed nothing)	protocols bgp group <*> family inet unicast prefix-limit teardown <*> idle-timeout
+advisory (read, value ignored, warning says so)	protocols bgp group <*> family inet6 unicast prefix-limit drop-excess
+advisory (read, value ignored, warning says so)	protocols bgp group <*> family inet6 unicast prefix-limit hide-excess
 advisory (read, value ignored, warning says so)	protocols bgp group <*> family inet6 unicast prefix-limit maximum
+unreachable (leaf changed nothing)	protocols bgp group <*> family inet6 unicast prefix-limit teardown <*> idle-timeout
 COMPARED	protocols bgp group <*> hold-time
 COMPARED	protocols bgp group <*> import
 COMPARED	protocols bgp group <*> local-address
 COMPARED	protocols bgp group <*> local-as
 COMPARED	protocols bgp group <*> loops
-COMPARED	protocols bgp group <*> multihop
+advisory (read, value ignored, warning says so)	protocols bgp group <*> multihop <*> no-nexthop-change
+unreachable (leaf changed nothing)	protocols bgp group <*> multihop <*> ttl
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-algorithm
 COMPARED	protocols bgp group <*> neighbor <*> authentication-key
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-key-chain
 COMPARED	protocols bgp group <*> neighbor <*> bfd-liveness-detection minimum-interval
 COMPARED	protocols bgp group <*> neighbor <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	protocols bgp group <*> neighbor <*> default-originate
 COMPARED	protocols bgp group <*> neighbor <*> description
 flag (read, but value-less)	protocols bgp group <*> neighbor <*> disable
 COMPARED	protocols bgp group <*> neighbor <*> export
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> family inet unicast prefix-limit drop-excess
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> family inet unicast prefix-limit hide-excess
 COMPARED	protocols bgp group <*> neighbor <*> family inet unicast prefix-limit maximum
+unreachable (leaf changed nothing)	protocols bgp group <*> neighbor <*> family inet unicast prefix-limit teardown <*> idle-timeout
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> family inet6 unicast prefix-limit drop-excess
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> family inet6 unicast prefix-limit hide-excess
 COMPARED	protocols bgp group <*> neighbor <*> family inet6 unicast prefix-limit maximum
+unreachable (leaf changed nothing)	protocols bgp group <*> neighbor <*> family inet6 unicast prefix-limit teardown <*> idle-timeout
 COMPARED	protocols bgp group <*> neighbor <*> hold-time
 COMPARED	protocols bgp group <*> neighbor <*> import
 COMPARED	protocols bgp group <*> neighbor <*> local-address
 COMPARED	protocols bgp group <*> neighbor <*> local-as
 COMPARED	protocols bgp group <*> neighbor <*> loops
-COMPARED	protocols bgp group <*> neighbor <*> multihop
+advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> multihop <*> no-nexthop-change
+unreachable (leaf changed nothing)	protocols bgp group <*> neighbor <*> multihop <*> ttl
 flag (read, but value-less)	protocols bgp group <*> neighbor <*> passive
 COMPARED	protocols bgp group <*> neighbor <*> peer-as
 flag (read, but value-less)	protocols bgp group <*> neighbor <*> remove-private
@@ -463,9 +499,12 @@ flag (read, but value-less)	protocols bgp group <*> neighbor <*> route-reflector
 flag (read, but value-less)	protocols bgp group <*> passive
 COMPARED	protocols bgp group <*> peer-as
 flag (read, but value-less)	protocols bgp group <*> remove-private
+advisory (read, value ignored, warning says so)	protocols bgp group <*> type
 COMPARED	protocols bgp import
 COMPARED	protocols bgp local-as
 flag (read, but value-less)	protocols bgp log-updown
+advisory (read, value ignored, warning says so)	protocols bgp multihop <*> no-nexthop-change
+unreachable (leaf changed nothing)	protocols bgp multihop <*> ttl
 flag (read, but value-less)	protocols bgp multipath ibgp
 flag (read, but value-less)	protocols bgp multipath multiple-as
 COMPARED	protocols bgp router-id
@@ -572,6 +611,9 @@ COMPARED	routing-instances <*> instance-type
 COMPARED	routing-instances <*> interface
 COMPARED	routing-instances <*> interface-routes rib-group inet
 COMPARED	routing-instances <*> interface-routes rib-group inet6
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-algorithm
+COMPARED	routing-instances <*> protocols bgp authentication-key
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-key-chain
 COMPARED	routing-instances <*> protocols bgp cluster-id
 COMPARED	routing-instances <*> protocols bgp damping half-life
 COMPARED	routing-instances <*> protocols bgp damping max-suppress
@@ -580,22 +622,31 @@ COMPARED	routing-instances <*> protocols bgp damping suppress
 flag (read, but value-less)	routing-instances <*> protocols bgp disable
 COMPARED	routing-instances <*> protocols bgp export
 flag (read, but value-less)	routing-instances <*> protocols bgp graceful-restart
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> authentication-algorithm
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> authentication-key
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> authentication-key-chain
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> bfd-liveness-detection minimum-interval
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> bfd-liveness-detection multiplier
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> default-originate
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> description
-flag (read, but value-less)	routing-instances <*> protocols bgp group <*> disable
+unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> disable
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> export
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> family inet unicast prefix-limit drop-excess
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> family inet unicast prefix-limit hide-excess
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> family inet unicast prefix-limit maximum
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> family inet6 unicast prefix-limit drop-excess
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> family inet6 unicast prefix-limit hide-excess
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> family inet6 unicast prefix-limit maximum
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> hold-time
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> import
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> local-address
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> local-as
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> loops
-unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> multihop
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> multihop <*> no-nexthop-change
+unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> multihop <*> ttl
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-algorithm
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key-chain
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> bfd-liveness-detection minimum-interval
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	routing-instances <*> protocols bgp group <*> neighbor <*> default-originate
@@ -607,7 +658,8 @@ COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> import
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> local-address
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> local-as
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> loops
-COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> multihop
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> multihop <*> no-nexthop-change
+unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> neighbor <*> multihop <*> ttl
 flag (read, but value-less)	routing-instances <*> protocols bgp group <*> neighbor <*> passive
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> peer-as
 flag (read, but value-less)	routing-instances <*> protocols bgp group <*> neighbor <*> remove-private
@@ -615,9 +667,12 @@ flag (read, but value-less)	routing-instances <*> protocols bgp group <*> neighb
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> passive
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> peer-as
 unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*> remove-private
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> type
 COMPARED	routing-instances <*> protocols bgp import
 COMPARED	routing-instances <*> protocols bgp local-as
 flag (read, but value-less)	routing-instances <*> protocols bgp log-updown
+advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp multihop <*> no-nexthop-change
+unreachable (leaf changed nothing)	routing-instances <*> protocols bgp multihop <*> ttl
 flag (read, but value-less)	routing-instances <*> protocols bgp multipath ibgp
 flag (read, but value-less)	routing-instances <*> protocols bgp multipath multiple-as
 COMPARED	routing-instances <*> protocols bgp router-id
@@ -714,12 +769,12 @@ unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*>
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> qualified-next-hop <*> preference
 unreachable (leaf changed nothing)	routing-instances <*> routing-options rib <*> static route <*> reject
 advisory (read, value ignored, warning says so)	routing-instances <*> routing-options rib <*> static route <*> rib-group
-unreachable (leaf changed nothing)	routing-instances <*> routing-options rib-groups <*> import-policy
+advisory (read, value ignored, warning says so)	routing-instances <*> routing-options rib-groups <*> import-policy
 COMPARED	routing-instances <*> routing-options rib-groups <*> import-rib
 flag (read, but value-less)	routing-instances <*> routing-options static route <*> discard
 COMPARED	routing-instances <*> routing-options static route <*> next-hop <*> interface
 COMPARED	routing-instances <*> routing-options static route <*> next-table
-unreachable (leaf changed nothing)	routing-instances <*> routing-options static route <*> no-install
+flag (read, but value-less)	routing-instances <*> routing-options static route <*> no-install
 COMPARED	routing-instances <*> routing-options static route <*> preference
 COMPARED	routing-instances <*> routing-options static route <*> qualified-next-hop <*> interface
 COMPARED	routing-instances <*> routing-options static route <*> qualified-next-hop <*> metric
@@ -750,7 +805,7 @@ advisory (read, value ignored, warning says so)	routing-options router-id
 flag (read, but value-less)	routing-options static route <*> discard
 COMPARED	routing-options static route <*> next-hop <*> interface
 COMPARED	routing-options static route <*> next-table
-unreachable (leaf changed nothing)	routing-options static route <*> no-install
+flag (read, but value-less)	routing-options static route <*> no-install
 COMPARED	routing-options static route <*> preference
 COMPARED	routing-options static route <*> qualified-next-hop <*> interface
 COMPARED	routing-options static route <*> qualified-next-hop <*> metric
@@ -794,18 +849,49 @@ flag (read, but value-less)	schedulers scheduler <*> wednesday all-day
 flag (read, but value-less)	schedulers scheduler <*> wednesday exclude
 COMPARED	schedulers scheduler <*> wednesday start-time
 COMPARED	schedulers scheduler <*> wednesday stop-time
+COMPARED	security address-book <*> address-set <*> address
+COMPARED	security address-book <*> address-set <*> address-set
+unreachable (leaf changed nothing)	security address-book <*> address-set <*> description
+COMPARED	security address-book <*> attach zone
+COMPARED	security address-book <*> description
 COMPARED	security address-book global address-set <*> address
 COMPARED	security address-book global address-set <*> address-set
 unreachable (leaf changed nothing)	security address-book global address-set <*> description
+COMPARED	security address-book global description
 unreachable (leaf changed nothing)	security alg <*> disable
 flag (read, but value-less)	security alg dns disable
+flag (read, but value-less)	security alg dns doctoring
+flag (read, but value-less)	security alg dns maximum-message-length
+flag (read, but value-less)	security alg dns oversize-message-drop
+flag (read, but value-less)	security alg dns traceoptions
+flag (read, but value-less)	security alg ftp allow-mismatch-ip-address
 flag (read, but value-less)	security alg ftp disable
+flag (read, but value-less)	security alg ftp ftps-extension
+flag (read, but value-less)	security alg ftp line-break-extension
+flag (read, but value-less)	security alg ftp traceoptions
+flag (read, but value-less)	security alg pptp disable
+flag (read, but value-less)	security alg pptp traceoptions
+flag (read, but value-less)	security alg sip application-screen
+flag (read, but value-less)	security alg sip bulk-call-mode
+flag (read, but value-less)	security alg sip c-timeout
 flag (read, but value-less)	security alg sip disable
+flag (read, but value-less)	security alg sip distribution-ip
+flag (read, but value-less)	security alg sip dscp-rewrite
+flag (read, but value-less)	security alg sip enable-call-distribution
+flag (read, but value-less)	security alg sip hide-via-headers
+flag (read, but value-less)	security alg sip inactive-media-timeout
+flag (read, but value-less)	security alg sip maximum-call-duration
+flag (read, but value-less)	security alg sip retain-hold-resource
+flag (read, but value-less)	security alg sip t1-interval
+flag (read, but value-less)	security alg sip t4-interval
+flag (read, but value-less)	security alg sip traceoptions
 flag (read, but value-less)	security alg tftp disable
+flag (read, but value-less)	security alg tftp traceoptions
 advisory (read, value ignored, warning says so)	security authentication-source
 advisory (read, value ignored, warning says so)	security device-information
 COMPARED	security dynamic-address address-name <*> profile fail-mode
 COMPARED	security dynamic-address address-name <*> profile feed-name
+COMPARED	security dynamic-address feed-server <*> allow-destination
 COMPARED	security dynamic-address feed-server <*> feed-name <*> path
 COMPARED	security dynamic-address feed-server <*> hold-interval
 COMPARED	security dynamic-address feed-server <*> hostname
@@ -817,13 +903,16 @@ COMPARED	security dynamic-address feed-server <*> url
 flag (read, but value-less)	security flow allow-dns-reply
 flag (read, but value-less)	security flow allow-embedded-icmp
 flag (read, but value-less)	security flow allow-unstamped-fabric-ingress
+flag (read, but value-less)	security flow drop-foreign-session-hits
 flag (read, but value-less)	security flow force-ip-reassembly
 flag (read, but value-less)	security flow gre-performance-acceleration
 COMPARED	security flow icmp-session timeout
 COMPARED	security flow multicast-session-lifetime
 flag (read, but value-less)	security flow power-mode-disable
 flag (read, but value-less)	security flow preserve-incoming-fragment-size
+flag (read, but value-less)	security flow require-authenticated-fabric-stamps
 COMPARED	security flow route-change-timeout
+COMPARED	security flow syn-flood-protection-mode
 flag (read, but value-less)	security flow sync-icmp-session
 COMPARED	security flow tcp-mss all-tcp
 COMPARED	security flow tcp-mss gre-in
@@ -831,14 +920,23 @@ COMPARED	security flow tcp-mss gre-out
 COMPARED	security flow tcp-mss ipsec-vpn
 COMPARED	security flow tcp-session closing-timeout
 COMPARED	security flow tcp-session established-timeout
+flag (read, but value-less)	security flow tcp-session fin-invalidate-session
 COMPARED	security flow tcp-session initial-timeout
+COMPARED	security flow tcp-session maximum-window
 flag (read, but value-less)	security flow tcp-session no-sequence-check
 flag (read, but value-less)	security flow tcp-session no-syn-check
 flag (read, but value-less)	security flow tcp-session no-syn-check-in-tunnel
 flag (read, but value-less)	security flow tcp-session rst-invalidate-session
+flag (read, but value-less)	security flow tcp-session rst-sequence-check
 flag (read, but value-less)	security flow tcp-session strict-syn-check
+COMPARED	security flow tcp-session tcp-initial-timeout
+flag (read, but value-less)	security flow tcp-session time-wait-state apply-to-half-close-state
+flag (read, but value-less)	security flow tcp-session time-wait-state apply-to-half-closed-state
+flag (read, but value-less)	security flow tcp-session time-wait-state session-ageout
+COMPARED	security flow tcp-session time-wait-state session-timeout
 COMPARED	security flow tcp-session time-wait-timeout
-COMPARED	security flow traceoptions file
+COMPARED	security flow traceoptions file <*> files
+COMPARED	security flow traceoptions file <*> size
 COMPARED	security flow traceoptions flag
 COMPARED	security flow traceoptions packet-filter <*> destination-prefix
 COMPARED	security flow traceoptions packet-filter <*> protocol
@@ -858,6 +956,7 @@ COMPARED	security ike gateway <*> local-certificate
 COMPARED	security ike gateway <*> nat-traversal
 flag (read, but value-less)	security ike gateway <*> no-nat-traversal
 COMPARED	security ike gateway <*> version
+COMPARED	security ike policy <*> local-certificate
 COMPARED	security ike policy <*> mode
 COMPARED	security ike policy <*> proposal-set
 COMPARED	security ike policy <*> proposals
@@ -918,11 +1017,13 @@ COMPARED	security log mode
 unreachable (leaf changed nothing)	security log profile <*> category session field-extra-name
 flag (read, but value-less)	security log profile <*> default-profile
 COMPARED	security log profile <*> stream-name
+flag (read, but value-less)	security log report
+COMPARED	security log source-address
 COMPARED	security log source-interface
 COMPARED	security log stream <*> category
 COMPARED	security log stream <*> facility
 COMPARED	security log stream <*> format
-COMPARED	security log stream <*> host
+COMPARED	security log stream <*> host <*> port
 COMPARED	security log stream <*> port
 COMPARED	security log stream <*> severity
 COMPARED	security log stream <*> source-address
@@ -944,6 +1045,10 @@ COMPARED	security nat destination rule-set <*> rule <*> match source-address
 COMPARED	security nat destination rule-set <*> rule <*> match source-address-name
 flag (read, but value-less)	security nat destination rule-set <*> rule <*> then destination-nat off
 COMPARED	security nat destination rule-set <*> rule <*> then destination-nat pool
+COMPARED	security nat nat64 rule-set <*> from routing-instance
+COMPARED	security nat nat64 rule-set <*> from zone
+COMPARED	security nat nat64 rule-set <*> match source-address
+COMPARED	security nat nat64 rule-set <*> match source-address-name
 COMPARED	security nat nat64 rule-set <*> prefix
 COMPARED	security nat nat64 rule-set <*> source-pool
 flag (read, but value-less)	security nat natv6v4 no-v6-frag-header
@@ -956,7 +1061,9 @@ COMPARED	security nat source pool <*> persistent-nat inactivity-timeout
 unreachable (leaf changed nothing)	security nat source pool <*> persistent-nat permit
 COMPARED	security nat source pool <*> port deterministic block-size
 COMPARED	security nat source pool <*> port deterministic host address
+advisory (read, value ignored, warning says so)	security nat source pool <*> port no-random-allocation
 flag (read, but value-less)	security nat source pool <*> port no-translation
+flag (read, but value-less)	security nat source pool <*> port random-allocation
 COMPARED	security nat source pool <*> port-overloading-factor
 COMPARED	security nat source pool <*> routing-instance
 COMPARED	security nat source pool-utilization-alarm clear-threshold
@@ -972,7 +1079,8 @@ COMPARED	security nat source rule-set <*> rule <*> match source-address
 COMPARED	security nat source rule-set <*> rule <*> match source-address-name
 flag (read, but value-less)	security nat source rule-set <*> rule <*> then source-nat interface
 flag (read, but value-less)	security nat source rule-set <*> rule <*> then source-nat off
-COMPARED	security nat source rule-set <*> rule <*> then source-nat pool
+advisory (read, value ignored, warning says so)	security nat source rule-set <*> rule <*> then source-nat pool <*> persistent-nat inactivity-timeout
+advisory (read, value ignored, warning says so)	security nat source rule-set <*> rule <*> then source-nat pool <*> persistent-nat permit
 COMPARED	security nat source rule-set <*> to interface
 COMPARED	security nat source rule-set <*> to routing-instance
 COMPARED	security nat source rule-set <*> to zone
@@ -983,7 +1091,17 @@ COMPARED	security nat static rule-set <*> rule <*> match destination-address
 COMPARED	security nat static rule-set <*> rule <*> match destination-port
 COMPARED	security nat static rule-set <*> rule <*> match source-address
 unreachable (leaf changed nothing)	security nat static rule-set <*> rule <*> then static-nat
-unreachable (leaf changed nothing)	security policies default-policy
+unreachable (leaf changed nothing)	security pki auto-re-enrollment certificate-id
+COMPARED	security pki ca-profile <*> ca-identity
+COMPARED	security pki ca-profile <*> enrollment retry
+COMPARED	security pki ca-profile <*> enrollment retry-interval
+COMPARED	security pki ca-profile <*> enrollment url
+unreachable (leaf changed nothing)	security pki ca-profile <*> revocation-check crl disable-on-download-failure
+unreachable (leaf changed nothing)	security pki ca-profile <*> revocation-check crl refresh-interval
+COMPARED	security pki ca-profile <*> revocation-check crl url
+flag (read, but value-less)	security pki ca-profile <*> revocation-check disable
+flag (read, but value-less)	security pki ca-profile <*> revocation-check use-ocsp
+advisory (read, value ignored, warning says so)	security policies default-policy
 unreachable (leaf changed nothing)	security policies default-policy-log
 COMPARED	security policies from-zone <*> <*> <*> policy <*> description
 COMPARED	security policies from-zone <*> <*> <*> policy <*> match application
@@ -1019,6 +1137,7 @@ flag (read, but value-less)	security policies policy-rematch extensive
 advisory (read, value ignored, warning says so)	security policy-stats system-wide
 unreachable (leaf changed nothing)	security pre-id-default-policy then log
 COMPARED	security screen ids-option <*> icmp flood threshold
+COMPARED	security screen ids-option <*> icmp ip-sweep threshold
 COMPARED	security screen ids-option <*> ip ip-sweep threshold
 COMPARED	security screen ids-option <*> limit-session destination-ip-based
 COMPARED	security screen ids-option <*> limit-session source-ip-based
@@ -1035,16 +1154,28 @@ advisory (read, value ignored, warning says so)	security user-identification aut
 advisory (read, value ignored, warning says so)	security user-identification device-information
 advisory (read, value ignored, warning says so)	security user-identification identity-management
 advisory (read, value ignored, warning says so)	security user-identification local-authentication-table
+COMPARED	security zones functional-zone management host-inbound-traffic protocols
+COMPARED	security zones functional-zone management host-inbound-traffic system-services
+COMPARED	security zones functional-zone management interfaces <*> host-inbound-traffic protocols
+COMPARED	security zones functional-zone management interfaces <*> host-inbound-traffic system-services
 COMPARED	security zones security-zone <*> address-book address-set <*> address
 COMPARED	security zones security-zone <*> address-book address-set <*> address-set
 unreachable (leaf changed nothing)	security zones security-zone <*> address-book address-set <*> description
-COMPARED	security zones security-zone <*> description
+COMPARED	security zones security-zone <*> address-book description
+COMPARED	security zones security-zone <*> advance-policy-based-routing-profile
+flag (read, but value-less)	security zones security-zone <*> advanced-connection-tracking mode
+COMPARED	security zones security-zone <*> advanced-connection-tracking timeout
+COMPARED	security zones security-zone <*> advanced-connection-tracking track-all-policies-to-this-zone
+COMPARED	security zones security-zone <*> application-tracking
+COMPARED	security zones security-zone <*> enable-reverse-reroute
 COMPARED	security zones security-zone <*> host-inbound-traffic protocols
 COMPARED	security zones security-zone <*> host-inbound-traffic system-services
 COMPARED	security zones security-zone <*> interfaces <*> host-inbound-traffic protocols
 COMPARED	security zones security-zone <*> interfaces <*> host-inbound-traffic system-services
-COMPARED	security zones security-zone <*> screen
+COMPARED	security zones security-zone <*> source-identity-log
 COMPARED	security zones security-zone <*> tcp-rst
+COMPARED	security zones security-zone <*> unidirectional-session-refreshing
+COMPARED	security zones security-zone <*> white-list
 flag (read, but value-less)	services application-identification
 COMPARED	services flow-monitoring version-ipfix template <*> flow-active-timeout
 COMPARED	services flow-monitoring version-ipfix template <*> flow-inactive-timeout
@@ -1134,6 +1265,8 @@ unreachable (leaf changed nothing)	system login class <*> login-alarms
 unreachable (leaf changed nothing)	system login class <*> login-tip
 COMPARED	system login class <*> permissions
 COMPARED	system login user <*> authentication encrypted-password
+unreachable (leaf changed nothing)	system login user <*> authentication plain-text-password
+unreachable (leaf changed nothing)	system login user <*> authentication plain-text-password-value
 COMPARED	system login user <*> authentication ssh-dsa
 COMPARED	system login user <*> authentication ssh-ed25519
 COMPARED	system login user <*> authentication ssh-rsa
@@ -1142,13 +1275,26 @@ COMPARED	system login user <*> uid
 COMPARED	system master-password pseudorandom-function
 COMPARED	system name-server
 flag (read, but value-less)	system no-redirects
+unreachable (leaf changed nothing)	system ntp authentication-key <*> type
+unreachable (leaf changed nothing)	system ntp authentication-key <*> value
+advisory (read, value ignored, warning says so)	system ntp boot-server
+COMPARED	system ntp peer <*> key
+flag (read, but value-less)	system ntp peer <*> prefer
+COMPARED	system ntp peer <*> routing-instance
+COMPARED	system ntp peer <*> source-address
+COMPARED	system ntp peer <*> version
 COMPARED	system ntp server <*> key
 flag (read, but value-less)	system ntp server <*> prefer
 COMPARED	system ntp server <*> routing-instance
+COMPARED	system ntp server <*> source-address
 COMPARED	system ntp server <*> version
+advisory (read, value ignored, warning says so)	system ntp source-address
 COMPARED	system ntp threshold <*> action
+advisory (read, value ignored, warning says so)	system ntp trusted-key
 unreachable (leaf changed nothing)	system processes
 COMPARED	system root-authentication encrypted-password
+unreachable (leaf changed nothing)	system root-authentication plain-text-password
+unreachable (leaf changed nothing)	system root-authentication plain-text-password-value
 COMPARED	system root-authentication ssh-dsa
 COMPARED	system root-authentication ssh-ed25519
 COMPARED	system root-authentication ssh-rsa
@@ -1158,8 +1304,10 @@ COMPARED	system services dhcp-local-server dynamic-dns conflict-policy
 COMPARED	system services dhcp-local-server dynamic-dns destination-interface
 COMPARED	system services dhcp-local-server dynamic-dns domain
 flag (read, but value-less)	system services dhcp-local-server dynamic-dns enable
+COMPARED	system services dhcp-local-server dynamic-dns forward-zone
 COMPARED	system services dhcp-local-server dynamic-dns hostname-source
 flag (read, but value-less)	system services dhcp-local-server dynamic-dns require-tsig
+COMPARED	system services dhcp-local-server dynamic-dns reverse-zone
 COMPARED	system services dhcp-local-server dynamic-dns routing-instance
 COMPARED	system services dhcp-local-server dynamic-dns source-address
 COMPARED	system services dhcp-local-server dynamic-dns tsig-algorithm
@@ -1184,16 +1332,24 @@ unreachable (leaf changed nothing)	system services dhcp-local-server group <*> i
 unreachable (leaf changed nothing)	system services dhcp-local-server group <*> interface <*> short-cycle-protection-lockout-min-time
 unreachable (leaf changed nothing)	system services dhcp-local-server group <*> interface <*> trace
 unreachable (leaf changed nothing)	system services dhcp-local-server group <*> interface <*> upgrade-server
+COMPARED	system services dhcp-local-server group <*> pool <*> address-range <*> <*> <*> <*> high
+COMPARED	system services dhcp-local-server group <*> pool <*> address-range <*> <*> <*> <*> low
 COMPARED	system services dhcp-local-server group <*> pool <*> dns-server
+COMPARED	system services dhcp-local-server group <*> pool <*> domain-name
+COMPARED	system services dhcp-local-server group <*> pool <*> lease-time
+COMPARED	system services dhcp-local-server group <*> pool <*> router
 COMPARED	system services dhcp-local-server group <*> pool <*> static-binding <*> fixed-address
 COMPARED	system services dhcp-local-server group <*> pool <*> static-binding <*> host-name
+COMPARED	system services dhcp-local-server group <*> pool <*> subnet
 COMPARED	system services dhcpv6-local-server dynamic-dns backend
 COMPARED	system services dhcpv6-local-server dynamic-dns conflict-policy
 COMPARED	system services dhcpv6-local-server dynamic-dns destination-interface
 COMPARED	system services dhcpv6-local-server dynamic-dns domain
 flag (read, but value-less)	system services dhcpv6-local-server dynamic-dns enable
+COMPARED	system services dhcpv6-local-server dynamic-dns forward-zone
 COMPARED	system services dhcpv6-local-server dynamic-dns hostname-source
 flag (read, but value-less)	system services dhcpv6-local-server dynamic-dns require-tsig
+COMPARED	system services dhcpv6-local-server dynamic-dns reverse-zone
 COMPARED	system services dhcpv6-local-server dynamic-dns routing-instance
 COMPARED	system services dhcpv6-local-server dynamic-dns source-address
 COMPARED	system services dhcpv6-local-server dynamic-dns tsig-algorithm
@@ -1218,10 +1374,19 @@ unreachable (leaf changed nothing)	system services dhcpv6-local-server group <*>
 unreachable (leaf changed nothing)	system services dhcpv6-local-server group <*> interface <*> short-cycle-protection-lockout-min-time
 unreachable (leaf changed nothing)	system services dhcpv6-local-server group <*> interface <*> trace
 unreachable (leaf changed nothing)	system services dhcpv6-local-server group <*> interface <*> upgrade-server
+COMPARED	system services dhcpv6-local-server group <*> pool <*> address-range <*> <*> <*> <*> high
+COMPARED	system services dhcpv6-local-server group <*> pool <*> address-range <*> <*> <*> <*> low
 COMPARED	system services dhcpv6-local-server group <*> pool <*> dns-server
+COMPARED	system services dhcpv6-local-server group <*> pool <*> domain-name
+COMPARED	system services dhcpv6-local-server group <*> pool <*> lease-time
+COMPARED	system services dhcpv6-local-server group <*> pool <*> router
 COMPARED	system services dhcpv6-local-server group <*> pool <*> static-binding <*> fixed-address
 COMPARED	system services dhcpv6-local-server group <*> pool <*> static-binding <*> host-name
-flag (read, but value-less)	system services dns
+COMPARED	system services dhcpv6-local-server group <*> pool <*> subnet
+unreachable (leaf changed nothing)	system services dns dns-proxy cache-size
+unreachable (leaf changed nothing)	system services dns dns-proxy default-domain
+unreachable (leaf changed nothing)	system services dns dns-proxy interface
+unreachable (leaf changed nothing)	system services dns dns-proxy view <*> default-domain
 COMPARED	system services dynamic-dns error-backoff-max
 COMPARED	system services dynamic-dns forced-refresh
 COMPARED	system services dynamic-dns provider <*> api-token
@@ -1232,10 +1397,13 @@ COMPARED	system services dynamic-dns provider <*> backend
 COMPARED	system services dynamic-dns provider <*> checkip-allowlist
 COMPARED	system services dynamic-dns provider <*> checkip-url
 COMPARED	system services dynamic-dns provider <*> destination-interface
+COMPARED	system services dynamic-dns provider <*> forward-zone
 COMPARED	system services dynamic-dns provider <*> hosted-zone-id
+COMPARED	system services dynamic-dns provider <*> install-id
 COMPARED	system services dynamic-dns provider <*> ok-response
 COMPARED	system services dynamic-dns provider <*> password
 flag (read, but value-less)	system services dynamic-dns provider <*> require-tsig
+COMPARED	system services dynamic-dns provider <*> reverse-zone
 COMPARED	system services dynamic-dns provider <*> routing-instance
 COMPARED	system services dynamic-dns provider <*> server
 COMPARED	system services dynamic-dns provider <*> source-address
@@ -1253,6 +1421,8 @@ COMPARED	system services ssh client-alive-interval
 COMPARED	system services ssh connection-limit
 COMPARED	system services ssh key-exchange
 COMPARED	system services ssh macs
+flag (read, but value-less)	system services ssh no-password-authentication
+flag (read, but value-less)	system services ssh no-passwords
 COMPARED	system services ssh protocol-version
 advisory (read, value ignored, warning says so)	system services ssh rate-limit
 COMPARED	system services ssh root-login
@@ -1262,6 +1432,7 @@ COMPARED	system services web-management api-auth expires
 COMPARED	system services web-management api-auth key <*> class
 COMPARED	system services web-management api-auth key <*> expires
 COMPARED	system services web-management api-auth key <*> secret
+flag (read, but value-less)	system services web-management api-auth metrics-require-auth
 COMPARED	system services web-management api-auth user <*> class
 COMPARED	system services web-management api-auth user <*> expires
 COMPARED	system services web-management api-auth user <*> password
@@ -1270,6 +1441,18 @@ COMPARED	system services web-management https certificate
 COMPARED	system services web-management https interface
 COMPARED	system services web-management https private-key
 flag (read, but value-less)	system services web-management https system-generated-certificate
+unreachable (leaf changed nothing)	system syslog archive archive-sites
+unreachable (leaf changed nothing)	system syslog archive files
+unreachable (leaf changed nothing)	system syslog archive no-world-readable
+unreachable (leaf changed nothing)	system syslog archive size
+unreachable (leaf changed nothing)	system syslog archive start-time
+unreachable (leaf changed nothing)	system syslog archive transfer-interval
+unreachable (leaf changed nothing)	system syslog archive world-readable
+advisory (read, value ignored, warning says so)	system syslog console allow-duplicates
+advisory (read, value ignored, warning says so)	system syslog console explicit-priority
+advisory (read, value ignored, warning says so)	system syslog console match
+advisory (read, value ignored, warning says so)	system syslog console match-strings
+unreachable (leaf changed nothing)	system syslog console structured-data brief
 advisory (read, value ignored, warning says so)	system syslog file <*> allow-duplicates
 flag (read, but value-less)	system syslog file <*> archive archive-sites
 flag (read, but value-less)	system syslog file <*> archive files
@@ -1293,6 +1476,10 @@ COMPARED	system syslog host <*> port
 advisory (read, value ignored, warning says so)	system syslog host <*> routing-instance
 COMPARED	system syslog host <*> source-address
 unreachable (leaf changed nothing)	system syslog host <*> structured-data brief
+advisory (read, value ignored, warning says so)	system syslog log-rotate-frequency
+unreachable (leaf changed nothing)	system syslog source-address
+unreachable (leaf changed nothing)	system syslog time-format <*> millisecond
+unreachable (leaf changed nothing)	system syslog time-format <*> year
 advisory (read, value ignored, warning says so)	system syslog user <*> allow-duplicates
 advisory (read, value ignored, warning says so)	system syslog user <*> explicit-priority
 advisory (read, value ignored, warning says so)	system syslog user <*> match

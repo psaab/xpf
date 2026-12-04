@@ -510,6 +510,13 @@ var notAValueList = map[string]string{
 	"firewall filter <*> term <*> then reject source-host-isolated":                     "single reject-reason flag; extra values hit UnknownActions (#11355)",
 	"firewall filter <*> term <*> then reject source-route-failed":                      "single reject-reason flag; extra values hit UnknownActions (#11355)",
 	"firewall filter <*> term <*> then reject tcp-reset":                                "single reject-reason flag; extra values hit UnknownActions (#11355)",
+	// #16533 declared `then next term` across all four filter families: bare
+	// action flag, not a value list; extra tokens land in UnknownActions (same
+	// D-shape split as `then reject <reason>` and `policer <*> then discard`).
+	"firewall family any filter <*> term <*> then next term":   "args:0 action flag; extra tokens land in UnknownActions (#16533)",
+	"firewall family inet filter <*> term <*> then next term":  "args:0 action flag; extra tokens land in UnknownActions (#16533)",
+	"firewall family inet6 filter <*> term <*> then next term": "args:0 action flag; extra tokens land in UnknownActions (#16533)",
+	"firewall filter <*> term <*> then next term":              "args:0 action flag; extra tokens land in UnknownActions (#16533)",
 
 	"security screen ids-option <*> alarm-without-drop": "bare flag; trailing tokens land in UnknownLeaves",
 
@@ -533,6 +540,7 @@ var notAValueList = map[string]string{
 	"security screen ids-option <*> tcp fin-no-ack":         "bare flag; trailing tokens land in UnknownLeaves (#6683)",
 	"security screen ids-option <*> tcp land":               "bare flag; trailing tokens land in UnknownLeaves (#6683)",
 	"security screen ids-option <*> tcp no-flag":            "bare flag; trailing tokens land in UnknownLeaves (#6683)",
+	"security screen ids-option <*> tcp tcp-no-flag":        "bare flag alias of tcp no-flag; trailing tokens land in UnknownLeaves (#15256/#6683)",
 	"security screen ids-option <*> tcp syn-fin":            "bare flag; trailing tokens land in UnknownLeaves (#6683)",
 	"security screen ids-option <*> tcp syn-frag":           "bare flag; trailing tokens land in UnknownLeaves (#6683)",
 	"security screen ids-option <*> tcp winnuke":            "bare flag; trailing tokens land in UnknownLeaves (#6683)",
@@ -602,6 +610,17 @@ var notAValueList = map[string]string{
 	// O2: `then { foo bar; }` skips bar the same way — foo is recorded, bar
 	// rides under the unknown head and is skipped by the unknown-head bound.
 	"firewall policer <*> then discard": "args:0 flag; extra tokens land in UnknownActions (strict rejects / lenient warns naming the first) — D-shape second token rides under the unknown head, verified above (#9882)",
+	// #14343: zone `description` and `screen` are scalar args:1 leaves whose
+	// reader (compiler_security_zones.go:1179-1217) records surplus keys or a
+	// braced body (`len(Keys) > 2 || len(Children) > 0`) in UnknownZoneChildren
+	// so strict rejects and lenient quarantines. B-hier-block (`leaf { v1; }`
+	// vs `leaf { v1; v2; }`) always records the same Keys=["leaf"] sentinel
+	// while A/D record Keys=["leaf", v1, v2], so the divergence is diagnostic
+	// shape on malformed non-list input, not a dropped value list.
+	"security zones functional-zone management description": "args:1 scalar leaf; extra tokens or braced body land in UnknownZoneChildren (#14343)",
+	"security zones functional-zone management screen":      "args:1 scalar leaf; extra tokens or braced body land in UnknownZoneChildren (#14343)",
+	"security zones security-zone <*> description":          "args:1 scalar leaf; extra tokens or braced body land in UnknownZoneChildren (#14343)",
+	"security zones security-zone <*> screen":               "args:1 scalar leaf; extra tokens or braced body land in UnknownZoneChildren (#14343)",
 }
 
 // Value pairs must span the DOMAINS setSchema's typed leaves accept, not merely
@@ -1377,9 +1396,11 @@ var gateParentPrereq = map[string]string{
 	"protocols bgp group <*>": "neighbor 10.211.199.1;",
 	// #16621: a top-level BGP authentication-key is inherited by neighbors,
 	// so it is observable only once a group+neighbor materialises. Same
-	// shape as the group row above, one level up.
-	"protocols bgp":                       "group xwgate { peer-as 65002; neighbor 10.211.199.1; }",
-	"routing-instances <*> protocols bgp": "group xwgate { peer-as 65002; neighbor 10.211.199.1; }",
+	// shape as the group row above, one level up. Written as flat statements
+	// (no braces) so gateLeafPrereq's `;`-split produces valid `set` commands
+	// for D/E spellings as well as brace statements for A/B/C/F (#18847).
+	"protocols bgp":                       "group xwgate peer-as 65002; group xwgate neighbor 10.211.199.1;",
+	"routing-instances <*> protocols bgp": "group xwgate peer-as 65002; group xwgate neighbor 10.211.199.1;",
 	// #7492: a `security log stream` with no `host` compiles to NOTHING —
 	// cfg.Security.Log.Streams["s"] stays nil — so every stream-level leaf
 	// (severity, facility, category, source-address, source-interface, ...)

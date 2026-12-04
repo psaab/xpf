@@ -360,6 +360,7 @@ func TestFirewallFusedThenPositiveControls12528(t *testing.T) {
 		flex   bool
 		protos string
 		dports string
+		daddrs string
 	}
 	hier := func(text string) func(*testing.T) *ConfigTree {
 		return func(t *testing.T) *ConfigTree { return parseHierText(t, text) }
@@ -383,8 +384,11 @@ func TestFirewallFusedThenPositiveControls12528(t *testing.T) {
 			"inet", "F", "T", want{action: FilterActionDiscard, frag: true}},
 		{"packed from is-fragment protocol udp", hier(`firewall { family inet { filter F { term T { from is-fragment protocol udp; then discard; } } } }`),
 			"inet", "F", "T", want{action: FilterActionDiscard, frag: true, protos: "udp"}},
-		{"packed from is-fragment destination-port 53", hier(`firewall { family inet { filter F { term T { from is-fragment destination-port 53; then accept; } } } }`),
-			"inet", "F", "T", want{action: FilterActionAccept, frag: true, dports: "53"}},
+		// #15258 rejects is-fragment + L4 port (trailing fragments carry no L4
+		// header), so use an L3 destination-address match to pin the packed
+		// `from is-fragment <arg-match>; then accept;` positive control.
+		{"packed from is-fragment destination-address", hier(`firewall { family inet { filter F { term T { from is-fragment destination-address 203.0.113.0/24; then accept; } } } }`),
+			"inet", "F", "T", want{action: FilterActionAccept, frag: true, daddrs: "203.0.113.0/24"}},
 		{"term named is-fragment", hier(`firewall { family inet { filter F { term is-fragment { from { is-fragment; } then { discard; } } } } }`),
 			"inet", "F", "is-fragment", want{action: FilterActionDiscard, frag: true}},
 		{"term named is-fragment flat", flat("set firewall family inet filter F term is-fragment from is-fragment", "set firewall family inet filter F term is-fragment then discard"),
@@ -470,6 +474,7 @@ func TestFirewallFusedThenPositiveControls12528(t *testing.T) {
 				flex:   term.FlexMatch != nil,
 				protos: strings.Join(term.Protocols, ","),
 				dports: strings.Join(term.DestinationPorts, ","),
+				daddrs: strings.Join(term.DestAddresses, ","),
 			}
 			if got != c.want {
 				t.Fatalf("compiled term = %+v, want %+v", got, c.want)

@@ -322,7 +322,12 @@ func TestMultiLeafAbsorptionPopulation9206(t *testing.T) {
 	// #15053: arming root-authentication + login user authentication brings
 	// their six ssh-* multi leaves inside a closed world (+12 structural
 	// including groups rehosts, +6 distinct).
-	const wantAbsorbing, wantDistinct = 110, 64
+	// #18847: reconciled after subsequent deliberate closedWorld/multi
+	// additions (#15256 port-mirroring, #19194 functional-zone, #19195
+	// closedWorld arming across nat64/proxy-ndp/ssh/address-book/gateway,
+	// #19199 zone white-list) and SSH public-key validation removing the 6
+	// ssh-* leaves from schema-walk absorption: 132 structural (75 distinct).
+	const wantAbsorbing, wantDistinct = 132, 75
 	if absorbing != wantAbsorbing || distinct != wantDistinct {
 		t.Errorf("#9206: %d sites absorb at the schema walk (%d excluding `groups` "+
 			"rehosts), want %d (%d).\n  %s\n\n"+

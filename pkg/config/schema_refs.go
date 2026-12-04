@@ -264,6 +264,7 @@ var (
 	refDynamicAddressFeedServer     = regRef("refDynamicAddressFeedServer", ref("security", "dynamic-address", "feed-server"))
 	refIPsecVPNInstance             = regRef("refIPsecVPNInstance", refInstance("security", "ipsec", "vpn"))
 	refPKICAProfileEnrollment       = regRef("refPKICAProfileEnrollment", ref("security", "pki", "ca-profile", "enrollment"))
+	refPKICAProfileRevocationCheck  = regRef("refPKICAProfileRevocationCheck", ref("security", "pki", "ca-profile", "revocation-check"))
 	refPKICAProfileRevocationCRL    = regRef("refPKICAProfileRevocationCRL", ref("security", "pki", "ca-profile", "revocation-check", "crl"))
 
 	// system / services / snmp / schedulers

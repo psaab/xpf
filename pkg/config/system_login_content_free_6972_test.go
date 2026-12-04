@@ -40,7 +40,9 @@ func TestContentFreeSystemLoginWarns_6972(t *testing.T) {
 // filtered out before it is ever read.
 func TestGrantingSystemLoginDoesNotWarn_6972(t *testing.T) {
 	for _, src := range []string{
-		"system { login { user alice { class ops; } } }",
+		// Built-in class `read-only` per #15717 (strict compile rejects users
+		// referencing an undefined custom class). Keeps the user-only shape.
+		"system { login { user alice { class read-only; } } }",
 		"system { login { class ops { permissions view; } } }",
 	} {
 		t.Run(src, func(t *testing.T) {

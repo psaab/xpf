@@ -87,6 +87,7 @@ func collectWildcardTypedLeafKeyValidators(t *testing.T) []string {
 // not, and a revert that broke only those would have shown up nowhere.
 func TestWildcardTypedLeafKeyValidatorRuleIsWired_6844(t *testing.T) {
 	for _, dest := range []struct{ stanza, src string }{
+		{"console", `system { syslog { console { "daemon;auth" info; } } }`},
 		{"file", `system { syslog { file audit { "daemon;auth" info; } } }`},
 		{"host", `system { syslog { host 192.0.2.10 { "daemon;auth" info; } } }`},
 		{"user", `system { syslog { user root { "daemon;auth" info; } } }`},
@@ -122,6 +123,7 @@ func TestWildcardTypedLeafKeyValidatorRuleIsWired_6844(t *testing.T) {
 // should be a deliberate edit here rather than a surprise.
 func TestWildcardTypedLeafKeyValidatorInventory_6844(t *testing.T) {
 	want := []string{
+		"system syslog console <wildcard-key>",
 		"system syslog file <wildcard-key>",
 		"system syslog host <wildcard-key>",
 		"system syslog user <wildcard-key>",

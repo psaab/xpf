@@ -161,12 +161,16 @@ func warnBGPAuth16621(tree *ConfigTree) []string {
 				}
 			}
 			isBGPRoot := node.Keys[0] == "bgp" && len(path) > 0 && path[len(path)-1] == "protocols"
+			nextPath := path
+			if !inBGP || node.Keys[0] == "group" || node.Keys[0] == "neighbor" {
+				nextPath = append(append([]string(nil), path...), node.Keys[0])
+			}
 			if inBGP || isBGPRoot {
 				for _, tok := range node.Keys {
 					if !bgpAuthRefusedKeyword16621(tok) {
 						continue
 					}
-					loc := append(append([]string(nil), path...), node.Keys[0])
+					loc := append(append([]string(nil), nextPath...), tok)
 					msg := fmt.Sprintf("%s: %s is not implemented by xpf and is not rendered — the BGP session runs without the configured authentication; use authentication-key instead (#16621)",
 						strings.Join(loc, " "), tok)
 					if _, dup := seen[msg]; !dup {
@@ -175,7 +179,7 @@ func warnBGPAuth16621(tree *ConfigTree) []string {
 					}
 				}
 			}
-			walk(node.Children, append(append([]string(nil), path...), node.Keys[0]))
+			walk(node.Children, nextPath)
 		}
 	}
 	walk(tree.Children, nil)

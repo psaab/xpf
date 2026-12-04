@@ -845,6 +845,37 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 				}
 
 				// Children — hierarchical / schema-grouped `port { ... }`.
+				var applyPortFlag func(*Node)
+				applyPortFlag = func(flag *Node) {
+					if flag == nil {
+						return
+					}
+					matched := false
+					for _, k := range flag.Keys {
+						switch k {
+						case "random-allocation":
+							pool.PortRandomAllocation = true
+							pool.PortNoRandomAllocationAuthored = false
+							matched = true
+						case "no-random-allocation":
+							pool.PortRandomAllocation = false
+							pool.PortNoRandomAllocationAuthored = true
+							matched = true
+						case "no-translation":
+							pool.PortNoTranslation = true
+							pool.PortLow = 0
+							pool.PortHigh = 0
+							pool.PortRangeInvalidSpec = ""
+							matched = true
+						}
+					}
+					if !matched {
+						return
+					}
+					for _, nested := range flag.Children {
+						applyPortFlag(nested)
+					}
+				}
 				for _, pc := range prop.Children {
 					switch pc.Name() {
 					case "range":
@@ -876,17 +907,8 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 						// sibling port children handled by the deferred
 						// pass after this loop; if none, that pass
 						// records "<empty>".
-					case "random-allocation":
-						pool.PortRandomAllocation = true
-						pool.PortNoRandomAllocationAuthored = false
-					case "no-random-allocation":
-						pool.PortRandomAllocation = false
-						pool.PortNoRandomAllocationAuthored = true
-					case "no-translation":
-						pool.PortNoTranslation = true
-						pool.PortLow = 0
-						pool.PortHigh = 0
-						pool.PortRangeInvalidSpec = ""
+					case "random-allocation", "no-random-allocation", "no-translation":
+						applyPortFlag(pc)
 					case "deterministic":
 						applyDeterministicChildren(ensureDet(), pc)
 					default:
@@ -960,17 +982,8 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 								// later range clears no-translation
 								// via setPortRange).
 								switch sib.Name() {
-								case "no-translation":
-									pool.PortNoTranslation = true
-									pool.PortLow = 0
-									pool.PortHigh = 0
-									pool.PortRangeInvalidSpec = ""
-								case "random-allocation":
-									pool.PortRandomAllocation = true
-									pool.PortNoRandomAllocationAuthored = false
-								case "no-random-allocation":
-									pool.PortRandomAllocation = false
-									pool.PortNoRandomAllocationAuthored = true
+								case "no-translation", "random-allocation", "no-random-allocation":
+									applyPortFlag(sib)
 								case "deterministic":
 									applyDeterministicChildren(ensureDet(), sib)
 								}

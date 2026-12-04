@@ -377,7 +377,6 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 							valueType:     ValueCIDR,
 							valueDesc:     "IPv6 prefix a delegated IA_PD prefix must be contained by to be accepted despite ULA/overlap (#12533)",
 							valueExamples: []string{"fd00:1234::/48", "2001:db8:1::/48"},
-							keyValidator:  ValidateIPv6CIDR,
 							validator:     ValidateIPv6CIDR,
 							children:      nil, refuseNonLeafBlockChildren: true,
 						},

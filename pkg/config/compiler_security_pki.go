@@ -42,7 +42,7 @@ func compilePKI(node *Node, sec *SecurityConfig) {
 					}
 				}
 			case "revocation-check":
-				for _, r := range c.Children {
+				for _, r := range expandFlatRun(c.Children, refPKICAProfileRevocationCheck.resolve()) {
 					switch r.Name() {
 					case "crl":
 						prof.RevocationCheck = "crl"

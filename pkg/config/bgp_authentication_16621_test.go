@@ -312,3 +312,89 @@ func TestBGPAuthControlsStillCommit16621(t *testing.T) {
 		}
 	}
 }
+
+// #18847 / #16621: BGP authentication-key is a scalar leaf; chaining a refused
+// authentication-algorithm or authentication-key-chain behind it on one flat
+// `set` line must be rejected at SchemaValidate rather than escaping past the
+// untyped leaf boundary.
+func TestBGPAuthKeyScalarRejectsChainedRefusedKeywords16621(t *testing.T) {
+	cases := []struct {
+		name  string
+		lines []string
+	}{
+		{"top key + algorithm", []string{
+			"set protocols bgp local-as 65001",
+			"set protocols bgp authentication-key topsecret authentication-algorithm sha-256",
+		}},
+		{"group key + keychain", []string{
+			"set protocols bgp local-as 65001",
+			"set protocols bgp group G authentication-key groupsecret authentication-key-chain KC1",
+		}},
+		{"neighbor key + algorithm", []string{
+			"set protocols bgp local-as 65001",
+			"set protocols bgp group G peer-as 65002",
+			"set protocols bgp group G neighbor 10.0.0.2 authentication-key nbrsecret authentication-algorithm md5",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := parseSetCommands(t, tc.lines...)
+			if err := SchemaValidate(tree); err == nil {
+				t.Fatalf("SchemaValidate accepted chained refused BGP auth keyword behind authentication-key: %v", tc.lines)
+			}
+		})
+	}
+}
+
+// #18847 / #16621: warnBGPAuth16621 must preserve the enclosing container
+// keyword (`bgp`, `group`, `neighbor`) when `authentication-algorithm` or
+// `authentication-key-chain` is packed onto the container line, producing the
+// exact same warning path as the braced spelling.
+func TestBGPAuthRefusedPackedWarningPathsMatchBraced16621(t *testing.T) {
+	cases := []struct {
+		name       string
+		packed     string
+		braced     string
+		wantPrefix string
+	}{
+		{
+			name:       "packed on bgp",
+			packed:     `protocols { bgp authentication-algorithm md5; }`,
+			braced:     `protocols { bgp { authentication-algorithm md5; } }`,
+			wantPrefix: "protocols bgp authentication-algorithm: ",
+		},
+		{
+			name:       "packed on group",
+			packed:     `protocols { bgp { group G authentication-algorithm md5; } }`,
+			braced:     `protocols { bgp { group G { authentication-algorithm md5; } } }`,
+			wantPrefix: "protocols bgp group authentication-algorithm: ",
+		},
+		{
+			name:       "packed on neighbor",
+			packed:     `protocols { bgp { group G { neighbor 10.0.0.1 authentication-algorithm md5; } } }`,
+			braced:     `protocols { bgp { group G { neighbor 10.0.0.1 { authentication-algorithm md5; } } } }`,
+			wantPrefix: "protocols bgp group neighbor authentication-algorithm: ",
+		},
+		{
+			name:       "packed keychain on group",
+			packed:     `protocols { bgp { group G authentication-key-chain KC1; } }`,
+			braced:     `protocols { bgp { group G { authentication-key-chain KC1; } } }`,
+			wantPrefix: "protocols bgp group authentication-key-chain: ",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			packedWarnings := warnBGPAuth16621(bgpAuthHier16621(t, tc.packed))
+			bracedWarnings := warnBGPAuth16621(bgpAuthHier16621(t, tc.braced))
+			if len(packedWarnings) != 1 || len(bracedWarnings) != 1 {
+				t.Fatalf("warning counts packed=%v braced=%v, want 1 each", packedWarnings, bracedWarnings)
+			}
+			if !strings.HasPrefix(packedWarnings[0], tc.wantPrefix) {
+				t.Errorf("packed warning = %q, want prefix %q", packedWarnings[0], tc.wantPrefix)
+			}
+			if packedWarnings[0] != bracedWarnings[0] {
+				t.Errorf("packed warning %q != braced warning %q", packedWarnings[0], bracedWarnings[0])
+			}
+		})
+	}
+}

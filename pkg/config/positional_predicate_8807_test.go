@@ -356,6 +356,11 @@ var posAdjudicated8807 = map[string]posVerdict8807{
 	// UnknownFrom marker, warns, and forces the affected terms to reject.
 	"policy-statement / from": {"benign", "MEASURED: set and hierarchical policy-level `from neighbor` spellings both fail strict compilation with the #11779 error; " +
 		"both lenient spellings retain UnknownFrom and force the term to reject."},
+	// #16569: statement-level `to` mirrors `from` above (compiler_routing.go:1859):
+	// recorded on ps.UnknownTo so strict compilation rejects and lenient forces
+	// every term to reject in both spellings.
+	"policy-statement / to": {"benign", "MEASURED (#16569): set and hierarchical policy-level `to` spellings both fail strict compilation with the #16569 error; " +
+		"both lenient spellings retain UnknownTo and force terms to reject."},
 }
 
 // posDefectFloor8807 is a RATCHET. It fails in BOTH directions: a rise means an
@@ -559,16 +564,23 @@ var converseAdjudicated8807 = map[string]converseVerdict8807{
 		"three-part remedy is declare / add the field / read it, and only the first is visible to a schema test."},
 	"scheduler / description": {"benign", "Junos permits a display-only description on scheduler <name>; declared to keep this closed-world subtree LEAF-COMPLETE. The compiler has no SchedulerConfig.Description field and ignores it."},
 
-	"policy / description":    {"unmeasured", "declared under a policy container; no localised read clause. NOT MEASURED."},
-	"policy / scheduler-name": {"unmeasured", "NOT MEASURED."},
-	"pool / dns-server":       {"unmeasured", "DHCP pool; NOT MEASURED."},
-	"pool / static-binding":   {"unmeasured", "DHCP pool; NOT MEASURED."},
-	"route / policy":          {"unmeasured", "NOT MEASURED."},
-	"schedulers / scheduler":  {"unmeasured", "NOT MEASURED."},
-	"scheduler / start-date":  {"benign", "The #11358 scanner expands scheduler runs but only checks time boundaries; date bounds remain compiled as Scheduler.StartDate by compileSchedulers, pinned by TestCompileJunosNativeSchedulerFormatsAndPolicyBindings11305 and TestCompileJunosNativeSchedulerFormatsFlatSet11305."},
-	"scheduler / stop-date":   {"benign", "The #11358 scanner expands scheduler runs but only checks time boundaries; date bounds remain compiled as Scheduler.StopDate by compileSchedulers, pinned by TestCompileJunosNativeSchedulerFormats11305 and TestCompileJunosNativeSchedulerFormatsFlatSet11305."},
-	"vpn / traffic-selector":  {"unmeasured", "IPsec VPN; the compiler may read it through a helper rather than a .Name() clause. NOT MEASURED."},
-	"route / rib-group":       {"benign", "#11314's TestStaticRouteRibGroupHasSpecificWarning11314 measures both accepted spellings: the unsupported rib-group is named in a warning and the configured local static route remains. StaticRoute has no RibGroup field, so this raw positional candidate is deliberately not a typed compiler read."},
+	// #18847: policy/{description,scheduler-name} gained explicit switch cases
+	// in compiler_security_policy.go (#4232/#14449), pool/{dns-server,
+	// static-binding} gained explicit switch cases in compiler_services.go
+	// (#15691), and schedulers/scheduler dropped below the converse coverage
+	// gate when CoS scheduler leaves grew. Those five retired rows tighten
+	// converseUnmeasured8807 from 7 -> 2.
+	"route / policy":         {"unmeasured", "NOT MEASURED."},
+	"scheduler / start-date": {"benign", "The #11358 scanner expands scheduler runs but only checks time boundaries; date bounds remain compiled as Scheduler.StartDate by compileSchedulers, pinned by TestCompileJunosNativeSchedulerFormatsAndPolicyBindings11305 and TestCompileJunosNativeSchedulerFormatsFlatSet11305."},
+	"scheduler / stop-date":  {"benign", "The #11358 scanner expands scheduler runs but only checks time boundaries; date bounds remain compiled as Scheduler.StopDate by compileSchedulers, pinned by TestCompileJunosNativeSchedulerFormats11305 and TestCompileJunosNativeSchedulerFormatsFlatSet11305."},
+	// #15753/#15946/#16662/#18762: read in compiler_security_flow.go via
+	// tcpNode.FindChildren("time-wait-state") outside the .Name() switch, so
+	// the AST converse predicate cannot see the read; pinned across all
+	// spellings by time_wait_state_15946_test.go, time_wait_state_packed_16662_test.go,
+	// and tcp_session_every_leaf_spelling_18762_test.go.
+	"tcp-session / time-wait-state": {"benign", "Read via tcpNode.FindChildren(\"time-wait-state\") in compiler_security_flow.go (#15753/#16662/#18762); populates TimeWaitStateSessionTimeout, TimeWaitStateSessionAgeout, and TimeWaitStateApplyToHalfClosed."},
+	"vpn / traffic-selector":        {"unmeasured", "IPsec VPN; the compiler may read it through a helper rather than a .Name() clause. NOT MEASURED."},
+	"route / rib-group":             {"benign", "#11314's TestStaticRouteRibGroupHasSpecificWarning11314 measures both accepted spellings: the unsupported rib-group is named in a warning and the configured local static route remains. StaticRoute has no RibGroup field, so this raw positional candidate is deliberately not a typed compiler read."},
 }
 
 // converseHits8807 returns "container / head" for every head declared at a
@@ -683,7 +695,7 @@ func TestConversePredicateIsPinned8807(t *testing.T) {
 // as findings would have over-reported by 40%. A category that only accumulates
 // stops being a measurement and becomes a registration, which is why this is a
 // ratcheting ceiling and not a logged number.
-const converseUnmeasured8807 = 7
+const converseUnmeasured8807 = 2
 
 // TestConversePredicateControl8807 is #8807's second acceptance control: the
 // instrument must report #8785. Both halves run, because "reports it" alone is
