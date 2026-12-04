@@ -71,7 +71,7 @@ is right and this table needs an edit in the same change.
 |---|---|
 | Shell, total | 121 `*.sh` = 61 runnable + 23 libraries + 37 self-tests (next rows; the harness census's own arithmetic over this directory is 63 + 21 + 37 — it counts the two semantic libraries named below as runnable — and its runnable set also sweeps in `test/nftables/*.sh` and `scripts/userspace-*.sh`: 69 runnable = 44 reached + 25 declared; see the note under the reached/declared lists) |
 | Runnable shell | 61 = 60 harnesses + `harness-result.sh` (the envelope) |
-| Sourced shell libraries | 23 = the 21 named in `scripts/harness-census.sh` (`cluster-cell.sh`, `cluster-env.sh`, `cluster-lock.sh`, `cos-apply-lib.sh`, `deploy-lib.sh`, `fbf-steering-lib.sh`, `failover-client-lib.sh`, `failover-clock-lib.sh`, `failover-journal-lib.sh`, `ha-assurance-lib.sh`, `ha-smoke-iperf-lib.sh`, `host-inbound-lib.sh`, `iperf-throughput-lib.sh`, `mouse-elephant-lib.sh`, `newflow-ceiling-lib.sh`, `private-rg-lib.sh`, `screen-probe-lib.sh`, `stress-failover-lib.sh`, `target-services.sh`, `wire-config-snapshot-lib.sh`, `wire-gate-lib.sh`) + `active-fw.sh` (census-REACHED) + `v6-na-recovery-lib-12495.sh` (declared in `HARNESSES.unreached` as `LIBRARY`) |
+| Sourced shell libraries | 23 — all named in `LIBRARIES` in `scripts/harness-census.sh` (`active-fw.sh`, `cluster-cell.sh`, `cluster-env.sh`, `cluster-lock.sh`, `cos-apply-lib.sh`, `deploy-lib.sh`, `fbf-steering-lib.sh`, `failover-client-lib.sh`, `failover-clock-lib.sh`, `failover-journal-lib.sh`, `ha-assurance-lib.sh`, `ha-smoke-iperf-lib.sh`, `host-inbound-lib.sh`, `iperf-throughput-lib.sh`, `mouse-elephant-lib.sh`, `newflow-ceiling-lib.sh`, `private-rg-lib.sh`, `screen-probe-lib.sh`, `stress-failover-lib.sh`, `target-services.sh`, `v6-na-recovery-lib-12495.sh`, `wire-config-snapshot-lib.sh`, `wire-gate-lib.sh`) |
 | Hermetic shell self-tests | 37 `*-selftest.sh`, listed below |
 | Python | 59 = 27 tests (`*_test.py`, `test_*.py`) + 32 modules/helpers (incl. `unittest_shim.py`, `wire-routing-separation-temporal-selftest.py`) |
 | Cluster defs & fixtures | 26 tracked files that are neither `*.sh` nor `*.py` outside the Rust crates (listed under Non-code files) |
@@ -444,7 +444,7 @@ Self-tests: `make test-deploy-lib` ("deb plan" cells) and
    --gate … --adapter …` (add an adapter row + a self-test cell if it is a
    new source), plus a hermetic `*-selftest.sh` registered in
    `scripts/run-selftests.sh`. Until it has a recipe, declare it in
-   `HARNESSES.unreached` with a `GATE:`/`COMPOSED:`/`DIAGNOSTIC:` reason —
+   `HARNESSES.unreached` with a `GATE:`/`COMPOSED:`/`DIAGNOSTIC:`/`LAB-ONLY:` reason —
    that list only shrinks.
 5. If it is a new `--gate`, either record a run or declare it in
    `LEDGER_COVERAGE.unreached` (VOID-only counts as unreached; shrink-only).

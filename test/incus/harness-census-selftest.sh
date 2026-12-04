@@ -708,6 +708,28 @@ else
 	printf '%s\n' "$out" | sed 's/^/         /' >&2
 fi
 
+# #17306: verify the real tree emits the per-token histogram, exempts
+# active-fw.sh and v6-na-recovery-lib-12495.sh via LIBRARIES (not runnable
+# harnesses), and has zero non-comment LIBRARY lines in HARNESSES.unreached.
+if [[ $rc -eq 0 && "$out" == *"harness census: declared tokens -- GATE="* &&
+	"$out" == *" DIAGNOSTIC="* && "$out" == *" COMPOSED="* && "$out" == *" LAB-ONLY="* ]]; then
+	ok "#17306 real tree census emits per-token histogram"
+else
+	bad "#17306 real tree census missing per-token histogram (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+if [[ $rc -eq 0 && "$out" != *"test/incus/active-fw.sh"* && "$out" != *"test/incus/v6-na-recovery-lib-12495.sh"* ]]; then
+	ok "#17306 active-fw.sh and v6-na-recovery-lib-12495.sh are in LIBRARIES, not runnable harnesses"
+else
+	bad "#17306 active-fw.sh or v6-na-recovery-lib-12495.sh still classified as a runnable harness"
+fi
+lib_rows="$(grep -v '^[[:space:]]*#' "$REPO_ROOT/test/incus/HARNESSES.unreached" | grep -c 'LIBRARY' || true)"
+if [[ "$lib_rows" -eq 0 ]]; then
+	ok "#17306 HARNESSES.unreached has zero non-comment LIBRARY rows"
+else
+	bad "#17306 HARNESSES.unreached still has $lib_rows non-comment LIBRARY row(s)"
+fi
+
 # ── #18785: widened default census scope + selftest-*.sh non-transitivity ──
 # Runs against the real tree with NO CENSUS_HARNESS_GLOBS override so the
 # default glob itself is exercised: every newly-covered directory
@@ -765,6 +787,122 @@ else
 		bad "#18785 removing shim-ext-parity-acceptance.sh's Makefile reach did not red (or misreported) the census (rc=$rc)"
 		printf '%s\n' "$out" | sed 's/^/         /' >&2
 	fi
+fi
+
+# ── cells V1-V3 (#17306) — reason-token vocabulary and histogram ──────────
+# Cell V1: LIBRARY token -> FAIL pointing to LIBRARIES, paired with mutation.
+FX_V1="$(new_fixture reason-library)"
+add_harness "$FX_V1" ctl.sh 'echo control'
+add_harness "$FX_V1" helper.sh 'echo helper'
+cat >"$FX_V1/Makefile" <<'MK'
+control:
+	./test/incus/ctl.sh
+MK
+echo 'test/incus/helper.sh  LIBRARY: sourced helper' >"$FX_V1/test/incus/HARNESSES.unreached"
+out="$(run_census "$FX_V1")" && rc=0 || rc=$?
+if [[ $rc -ne 0 && "$out" == *"disallowed reason token 'LIBRARY'"* && "$out" == *"LIBRARIES"* ]]; then
+	ok "#17306 cell V1: LIBRARY: token FAILS with a pointer to LIBRARIES"
+else
+	bad "#17306 cell V1: LIBRARY: token did not fail with LIBRARIES pointer (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+echo 'test/incus/helper.sh  LIBRARY — sourced helper' >"$FX_V1/test/incus/HARNESSES.unreached"
+out="$(run_census "$FX_V1")" && rc=0 || rc=$?
+if [[ $rc -ne 0 && "$out" == *"disallowed reason token 'LIBRARY'"* && "$out" == *"LIBRARIES"* ]]; then
+	ok "#17306 cell V1b: uncolonized LIBRARY token FAILS with a pointer to LIBRARIES"
+else
+	bad "#17306 cell V1b: uncolonized LIBRARY token did not fail with LIBRARIES pointer (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+M_REASON_LIB="$(mutant reason-token-library '/census-guard: reason-token-library/{n;s/.*/\t\t\t\t:/;}')"
+out="$(run_census "$FX_V1" "$M_REASON_LIB")" && rc=0 || rc=$?
+if [[ $rc -eq 0 ]]; then
+	ok "#17306 cell V1 mutation: disabling the LIBRARY guard flips the cell to PASS"
+else
+	bad "#17306 cell V1 mutation ESCAPED: census still failed (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+# Cell V2: unknown leading token -> FAIL, paired with mutation.
+FX_V2="$(new_fixture reason-unknown)"
+add_harness "$FX_V2" ctl.sh 'echo control'
+add_harness "$FX_V2" mystery.sh 'echo mystery'
+cat >"$FX_V2/Makefile" <<'MK'
+control:
+	./test/incus/ctl.sh
+MK
+echo 'test/incus/mystery.sh  FREEFORM: not in vocabulary' >"$FX_V2/test/incus/HARNESSES.unreached"
+out="$(run_census "$FX_V2")" && rc=0 || rc=$?
+if [[ $rc -ne 0 && "$out" == *"unknown reason token 'FREEFORM:'"* ]]; then
+	ok "#17306 cell V2: unknown leading token FAILS"
+else
+	bad "#17306 cell V2: unknown leading token did not fail (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+echo 'test/incus/mystery.sh  DIAGNOSTIC — missing colon' >"$FX_V2/test/incus/HARNESSES.unreached"
+out="$(run_census "$FX_V2")" && rc=0 || rc=$?
+if [[ $rc -ne 0 && "$out" == *"unknown reason token 'DIAGNOSTIC'"* ]]; then
+	ok "#17306 cell V2b: colon-less DIAGNOSTIC token FAILS"
+else
+	bad "#17306 cell V2b: colon-less DIAGNOSTIC token did not fail (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+M_REASON_UNK="$(mutant reason-token-unknown '/census-guard: reason-token-unknown/{n;s/.*/\t\t\t\t:/;}')"
+out="$(run_census "$FX_V2" "$M_REASON_UNK")" && rc=0 || rc=$?
+if [[ $rc -eq 0 ]]; then
+	ok "#17306 cell V2 mutation: disabling the unknown-token guard flips the cell to PASS"
+else
+	bad "#17306 cell V2 mutation ESCAPED: census still failed (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+# Cell V3: valid {GATE:, DIAGNOSTIC:, COMPOSED:, LAB-ONLY:} + histogram + control + mutation.
+FX_V3="$(new_fixture reason-histogram)"
+add_harness "$FX_V3" ctl.sh 'echo control'
+add_harness "$FX_V3" g.sh 'echo g'
+add_harness "$FX_V3" d.sh 'echo d'
+add_harness "$FX_V3" c.sh 'echo c'
+add_harness "$FX_V3" l.sh 'echo l'
+cat >"$FX_V3/Makefile" <<'MK'
+control:
+	./test/incus/ctl.sh
+MK
+cat >"$FX_V3/test/incus/HARNESSES.unreached" <<'UNR'
+test/incus/g.sh  GATE: needs recipe
+test/incus/d.sh  DIAGNOSTIC: operator probe
+test/incus/c.sh  COMPOSED: called by another unreached harness
+test/incus/l.sh  LAB-ONLY: live-cluster leg with -lib analysis target
+UNR
+out="$(run_census "$FX_V3")" && rc=0 || rc=$?
+if [[ $rc -eq 0 && "$out" == *"harness census: declared tokens -- GATE=1 DIAGNOSTIC=1 COMPOSED=1 LAB-ONLY=1"* ]]; then
+	ok "#17306 cell V3: valid vocabulary incl. LAB-ONLY passes and prints exact histogram"
+else
+	bad "#17306 cell V3: valid vocabulary / histogram check failed (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+# Paired mutation on LAB-ONLY: removing LAB-ONLY: from the allowlist must red FX_V3.
+M_NO_LABONLY="$(mutant reason-token-no-labonly '/census-guard: reason-token-allow/s/ | LAB-ONLY://')"
+out="$(run_census "$FX_V3" "$M_NO_LABONLY")" && rc=0 || rc=$?
+if [[ $rc -ne 0 && "$out" == *"unknown reason token 'LAB-ONLY:'"* ]]; then
+	ok "#17306 cell V3 mutation: removing LAB-ONLY: from allowlist flips the cell to FAIL"
+else
+	bad "#17306 cell V3 mutation ESCAPED: removing LAB-ONLY: did not fail (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
+fi
+
+# Paired control on histogram: changing l.sh from LAB-ONLY: to GATE: updates counts live.
+sed -i 's/LAB-ONLY:/GATE:/' "$FX_V3/test/incus/HARNESSES.unreached"
+out="$(run_census "$FX_V3")" && rc=0 || rc=$?
+if [[ $rc -eq 0 && "$out" == *"harness census: declared tokens -- GATE=2 DIAGNOSTIC=1 COMPOSED=1 LAB-ONLY=0"* ]]; then
+	ok "#17306 cell V3 control: histogram tracks live row changes (GATE=2, LAB-ONLY=0)"
+else
+	bad "#17306 cell V3 control: histogram did not reflect row change (rc=$rc)"
+	printf '%s\n' "$out" | sed 's/^/         /' >&2
 fi
 
 # ── #9006: the UNTRACKED branch, asserted in BOTH directions ──────────────

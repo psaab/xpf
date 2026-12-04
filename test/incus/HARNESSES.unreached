@@ -15,16 +15,18 @@
 # line), or if an entry is not a runnable harness. It cannot be used to
 # re-hide a harness later.
 #
-# Reason vocabulary, so the two cases stay distinguishable:
-#   GATE          — asserts a property and can fail; it is owed a Makefile
+# Reason vocabulary (enforced by scripts/harness-census.sh, colon-terminated):
+#   GATE:         — asserts a property and can fail; it is owed a Makefile
 #                   recipe. Every one of these is a gate the tree built,
 #                   unit-tested, documented, and then ran zero times.
-#   DIAGNOSTIC    — an operator tool with no verdict; hand-invoked by design.
-#   COMPOSED      — only ever run as a step of another harness in this list;
+#   DIAGNOSTIC:   — an operator tool with no verdict; hand-invoked by design.
+#   COMPOSED:     — only ever run as a step of another harness in this list;
 #                   it becomes reached for free when its caller does.
+#   LAB-ONLY:     — live-cluster leg with no hermetic Makefile recipe whose
+#                   analysis layer is separately reached via a -lib target.
+# Sourced libraries belong in LIBRARIES in scripts/harness-census.sh, never here.
+# Run `sh scripts/harness-census.sh` for live counts and the per-token histogram.
 #
-# 61 runnable harnesses on 2026-10-04: 31 reached and 30 declared unreached.
-# Of the declared set, 10 are GATE, 17 DIAGNOSTIC, and 3 COMPOSED.
 # #10716 deferral roster: every unrun GATE has a named owner and due date.
 # The shared loss cluster's live traffic/configuration gates are deferred to
 # @psaab by 2026-10-08; this does not convert a VOID measurement to PASS.
@@ -81,6 +83,5 @@ scripts/userspace-native-gre-validation.sh   DIAGNOSTIC: native-GRE validation w
 scripts/userspace-perf-compare.sh            DIAGNOSTIC: ad-hoc perf A/B between two builds.
 scripts/userspace-phase-cycle.sh             DIAGNOSTIC: wrapper that re-runs userspace-ha-validation.sh across phases.
 
-test/incus/screen-probe.sh	DIAGNOSTIC — #8336 crafted-frame screen probe; arms a screen profile on a LIVE cluster, sends crafted frames and reads the per-reason drop counters, so it needs the shared cluster lock (taken via the #1875 cell since #12911) and has no hermetic recipe. Its analysis layer is reached: `make test-screen-probe-lib` drives screen-probe-selftest.sh over synthetic transcripts, which is where the three-valued DROPPED/PASSED/VOID verdict, the #6440 marker gate, the #12910 label-aware metric extractor and the #12911 exit-status contract are bound.
-test/incus/test-v6-na-recovery-12495.sh	LAB-ONLY — #12495 cluster leg: RG failover + IPv6 NA-burst attribution on the live loss cluster via the #1875 cell; no hermetic recipe. Its analysis layer is reached: `make test-v6-na-recovery-lib` drives the lib selftests.
-test/incus/v6-na-recovery-lib-12495.sh	LIBRARY — sourced analysis layer for test-v6-na-recovery-12495.sh (#12495); exercised via `make test-v6-na-recovery-lib`, not a standalone harness.
+test/incus/screen-probe.sh	DIAGNOSTIC: #8336 crafted-frame screen probe; arms a screen profile on a LIVE cluster, sends crafted frames and reads the per-reason drop counters, so it needs the shared cluster lock (taken via the #1875 cell since #12911) and has no hermetic recipe. Its analysis layer is reached: `make test-screen-probe-lib` drives screen-probe-selftest.sh over synthetic transcripts, which is where the three-valued DROPPED/PASSED/VOID verdict, the #6440 marker gate, the #12910 label-aware metric extractor and the #12911 exit-status contract are bound.
+test/incus/test-v6-na-recovery-12495.sh	LAB-ONLY: #12495 cluster leg: RG failover + IPv6 NA-burst attribution on the live loss cluster via the #1875 cell; no hermetic recipe. Its analysis layer is reached: `make test-v6-na-recovery-lib` drives the lib selftests.

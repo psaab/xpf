@@ -134,6 +134,7 @@ if [ "${CENSUS_LIBRARIES+set}" = set ]; then
 	LIBRARIES=$CENSUS_LIBRARIES
 else
 	LIBRARIES="
+test/incus/active-fw.sh
 test/incus/cluster-cell.sh
 test/incus/cluster-env.sh
 test/incus/cluster-lock.sh
@@ -155,6 +156,7 @@ test/incus/wire-config-snapshot-lib.sh
 test/incus/target-services.sh
 test/incus/ha-assurance-lib.sh
 test/incus/stress-failover-lib.sh
+test/incus/v6-na-recovery-lib-12495.sh
 "
 fi
 
@@ -378,6 +380,10 @@ fi
 
 # ── 5. the declared-unreached list ──
 declared=""
+n_tok_gate=0
+n_tok_diagnostic=0
+n_tok_composed=0
+n_tok_lab_only=0
 if [ -f "$UNREACHED_FILE" ]; then
 	while IFS= read -r line; do
 		case "$line" in
@@ -387,8 +393,27 @@ if [ -f "$UNREACHED_FILE" ]; then
 		reason=${line#"$path"}
 		reason=$(printf '%s' "$reason" | sed 's/^[ 	]*//')
 		[ -n "$path" ] || continue
+		token=""
 		if [ -z "$reason" ]; then
 			note_fail "$UNREACHED_FILE: $path is declared with NO reason (a declaration without a reason is a suppression)"
+		else
+			raw_token=${reason%%[ 	]*}
+			rest=${reason#"$raw_token"}
+			rest=$(printf '%s' "$rest" | sed 's/^[ 	]*//')
+			case "$raw_token" in
+			GATE: | DIAGNOSTIC: | COMPOSED: | LAB-ONLY:) # census-guard: reason-token-allow
+				token=${raw_token%:}
+				if [ -z "$rest" ]; then
+					note_fail "$UNREACHED_FILE: $path has reason token '$raw_token' with NO explanation"
+				fi
+				;;
+			LIBRARY | LIBRARY:) # census-guard: reason-token-library
+				note_fail "$UNREACHED_FILE: $path uses disallowed reason token 'LIBRARY' -- sourced libraries belong in LIBRARIES in $0, not in $UNREACHED_FILE"
+				;;
+			*) # census-guard: reason-token-unknown
+				note_fail "$UNREACHED_FILE: $path has unknown reason token '$raw_token' (expected one of: GATE:, DIAGNOSTIC:, COMPOSED:, LAB-ONLY:)"
+				;;
+			esac
 		fi
 		if [ ! -f "$path" ]; then
 			note_fail "$UNREACHED_FILE: $path does not exist (stale declaration -- delete the line)"
@@ -406,7 +431,17 @@ if [ -f "$UNREACHED_FILE" ]; then
 			note_fail "$UNREACHED_FILE: $path IS reached now -- delete the line (this list is only allowed to shrink)"
 			continue
 		fi
+		if in_list "$path" "$declared"; then
+			note_fail "$UNREACHED_FILE: $path is declared more than once"
+			continue
+		fi
 		declared="$declared $path"
+		case "$token" in
+		GATE) n_tok_gate=$((n_tok_gate + 1)) ;;
+		DIAGNOSTIC) n_tok_diagnostic=$((n_tok_diagnostic + 1)) ;;
+		COMPOSED) n_tok_composed=$((n_tok_composed + 1)) ;;
+		LAB-ONLY) n_tok_lab_only=$((n_tok_lab_only + 1)) ;;
+		esac
 	done <"$UNREACHED_FILE"
 else
 	note_fail "$UNREACHED_FILE is missing (the declared-unreached list is part of the gate, not optional)"
@@ -498,6 +533,7 @@ fi
 
 echo ""
 echo "harness census: $n_harnesses runnable harnesses -- $n_reached reached, $n_declared declared unreached"
+echo "harness census: declared tokens -- GATE=$n_tok_gate DIAGNOSTIC=$n_tok_diagnostic COMPOSED=$n_tok_composed LAB-ONLY=$n_tok_lab_only"
 if [ "$FAIL" -ne 0 ]; then
 	echo "harness census: FAILED ($FAIL problem(s))" >&2
 	exit 1
