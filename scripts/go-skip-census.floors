@@ -246,7 +246,11 @@
 # TestSourcePathBaselineNoResolvedOrUncited), registered in scripts/test-git-leg.sh
 # and forced under XPF_REQUIRE_GIT=1 in `make test-git-leg`: total 668 -> 670,
 # other 502 -> 504.
-total        = 670
+# #17315 adds one `testguard.RequireGitCheckout` site in
+# pkg/docsref/gitignore_tracked_17315_test.go (TestNoTrackedFileIgnoredByGitignore17315),
+# registered in scripts/test-git-leg.sh and forced under XPF_REQUIRE_GIT=1 in
+# `make test-git-leg`: total 670 -> 671, other 504 -> 505.
+total        = 671
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
@@ -255,7 +259,7 @@ priv-absent  = 147
 priv-present = 18
 
 # Everything else: environment-, tool- and fixture-gated skips.
-other        = 504
+other        = 505
 
 # Skips this census counted but could NOT classify: `t.SkipNow()` (no message
 # by construction) and non-literal messages. Deliberately a REPORTED bucket

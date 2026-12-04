@@ -33,6 +33,7 @@ GIT_LEG_TESTS=(
 	"./pkg/dataplane/ TestFreshnessGateRejectsHandRegeneratedManifest13963"
 	"./pkg/docsref/ TestNoNewDanglingSourcePathCitations"
 	"./pkg/docsref/ TestSourcePathBaselineNoResolvedOrUncited"
+	"./pkg/docsref/ TestNoTrackedFileIgnoredByGitignore17315"
 )
 
 if [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]]; then

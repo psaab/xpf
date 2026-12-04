@@ -5,26 +5,29 @@ post-mortems for one PR or closely-related PR series. Contents are
 durable artifacts of the adversarial review cycle — NOT working
 specs (those live at the repo root `docs/` level).
 
-## Subdirectories
+## Discovery and tracking contract
 
-| Dir                          | Scope                                                        | Status                |
-|------------------------------|--------------------------------------------------------------|-----------------------|
-| `678-hotpath-cuts/`          | #678 poll_binding + pending-forward TX hot-path cuts         | closed (PR #743/#744) |
-| `708-enqueue-pacing/`        | #708 enqueue-side pacing on CoS queues                       | closed (PR #734/#742) |
-| `709-owner-hotspot/`         | #709 low-rate exact queue owner worker hotspot               | closed                |
-| `712-cpu-pinning/`           | #712 operator-facing CPU pinning + IRQ isolation recipe      | closed                |
-| `785-umbrella/`              | #785 umbrella — perf fairness plan + cross-worker retrospective | multi-PR (see below) |
-| `785-phase3/`                | MQFQ virtual-finish-time scheduler (PR #796)                 | merged `f37597ec`     |
-| `797-d3/`                    | mlx5 RSS indirection + knob (PR #797)                        | merged `50acc495`     |
-| `800-workers-queues/`        | Workers vs RSS queue-count experiment                        | closed, no PR         |
-| `803-tunables/`              | Step-0 zero-code tunables (governor/budget/coalescence; PR #803) | merged `019c3db6` |
-| `804-instrumentation/`       | Per-binding ring-pressure counters (PR #804)                 | merged `3d2d63a4`     |
-| `807-refactor/`              | Docs refactor into this dir structure (PR #807)              | merged `61ff77c5`     |
-| `1316-lowrate-cos-buffers/`  | #1312/#1316 low-rate exact CoS buffer sizing measurements    | PR #1316              |
-| `1321-validation-contract/`  | #1321 100E100M and surplus give-back validation contract     | PR branch             |
-| `1373-retire-ebpf-dataplane/` | #1373 userspace parity blocker plans | PR branch |
-| `1435-syncookie-smoke/`      | #1435 userspace SYN-cookie loss-cluster smoke evidence       | PR #1435              |
-| `line-rate-investigation/`   | Parent investigation (#798) plan + phase-B step 0 + gaps doc + 8-matrix findings | #798 open |
+Subdirectories under `docs/pr/` are tracked directly in git and discovered
+from the tree rather than via a hand-maintained index table:
+
+- List subdirectories: `ls docs/pr/`
+- List all tracked artifacts: `git ls-files docs/pr`
+- Search plans and reviews: `rg --files docs/pr` / `rg <pattern> docs/pr`
+
+Tracking and ignore rules (#17315):
+
+- **Plans and durable artifacts ship.** Reviewed plans
+  (`docs/pr/<N>-<name>/plan.md`), review records, and durable measurement
+  evidence are committed under `docs/pr/` (matching
+  `docs/engineering-style.md` step 2 and
+  `.claude/skills/triple-review/SKILL.md`), remain visible to `git add` and
+  `rg`, and are citation-gated by `pkg/docsref/docsref_test.go`.
+- **Only ephemeral working files are ignored.** `.gitignore` ignores only
+  unshippable working files under `docs/pr/` (`docs/pr/**/*.draft.md`,
+  `docs/pr/**/followups/`, and `docs/pr/**/scratch/`).
+- **No tracked-and-ignored drift.** `pkg/docsref/gitignore_tracked_17315_test.go`
+  fails if any tracked file under `docs/pr/` is matched by `.gitignore` or if
+  `docs/pr/<N>-<name>/plan.md` becomes ignored.
 
 ## Conventions
 
@@ -61,5 +64,5 @@ Numbered issue/PR plans that previously lived at the `docs/`
 root as `docs/<N>-<name>.md` have been migrated under
 `docs/pr/<N>-<name>/` with the original filename as a subfile
 (plan.md, recipe.md, etc.). This keeps ALL issue-scoped artifacts
-discoverable from one index. Non-issue-scoped docs (architecture,
+discoverable under one directory tree. Non-issue-scoped docs (architecture,
 operator guides, feature designs) stay at the root.

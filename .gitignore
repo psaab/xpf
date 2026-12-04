@@ -59,13 +59,16 @@ test/xsk-repro/libbpf-xsk-shared-test
 # patterns, which is why a grep for the word looked like coverage.
 /artifacts/
 
-# Review-process working files (plan drafts, raw reviewer outputs,
-# follow-up bodies). These live under docs/pr/<n>/ during a review drive
-# and must NEVER ship: they are superseded by the reviewed artifacts and
-# by docs/log/<n>.md, and `git add -A` sweeps any untracked-but-not-ignored
-# path into a commit. Shippable per-PR docs (none currently) would be
-# allow-listed explicitly rather than read off this directory.
-docs/pr/
+# Ephemeral review-process working files under docs/pr/ (#17315).
+# Reviewed plans (`docs/pr/<n>-<slug>/plan.md`), reviews, and durable
+# measurement evidence ship under docs/pr/ per docs/engineering-style.md
+# step 2, .claude/skills/triple-review/SKILL.md, and docs/pr/README.md,
+# and pkg/docsref gates citations to them. Ignore only unshippable
+# working drafts/followups/scratch so `git add` and `rg` see all tracked
+# docs/pr/ files while keeping ephemeral review drafts out of commits.
+docs/pr/**/*.draft.md
+docs/pr/**/followups/
+docs/pr/**/scratch/
 
 # #18178: private per-invocation deb stage (removed by the deb recipe trap)
 /.deb-stage-*/
