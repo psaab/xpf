@@ -275,7 +275,7 @@ func decodeTransitFenceRule(rule *gnft.Rule, sets map[string][]string) (transitF
 		}
 		out.ifnames = []string{string(bytes.TrimRight(match.Data, "\x00"))}
 	case *expr.Lookup:
-		if match.SourceRegister != reg {
+		if match.SourceRegister != reg || match.Invert || match.IsDestRegSet {
 			return transitFenceRuleShape{}, "", false
 		}
 		values, exists := sets[match.SetName]

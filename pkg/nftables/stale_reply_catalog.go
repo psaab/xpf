@@ -293,15 +293,53 @@ func HostInboundStaleReplyGuardRules(views []HostInboundZoneView, unzonedV4, unz
 			}
 		}
 	}
+	lifelineVRFMembers := map[string]map[string]struct{}{}
+	for _, v := range views {
+		for _, scope := range v.LifelineVRFScopes {
+			if scope.Master == "" || len(scope.Slaves) == 0 {
+				continue
+			}
+			if lifelineVRFMembers[scope.Master] == nil {
+				lifelineVRFMembers[scope.Master] = map[string]struct{}{}
+			}
+			for _, slave := range scope.Slaves {
+				if slave != "" {
+					lifelineVRFMembers[scope.Master][slave] = struct{}{}
+				}
+			}
+		}
+	}
 	if deny := staleReplySortedUniqueStrings(collectIngressDenyNetdevs(views)); len(deny) > 0 {
-		appendOwnerGuards(deny, false, nil, false, nil)
+		// #18767 O1: an ambiguous VRF master in IngressDenyNetdevs shares its
+		// LOCAL_IN iifname with lifeline co-members. Exclude those lifeline
+		// slaves via meta sdifname != ... so reply-direction catalog traffic on
+		// a lifeline co-member is never shadowed and dropped.
+		var plainDeny []string
+		var vrfDeny []config.HostInboundVRFIngressScope
+		for _, dev := range deny {
+			if members := lifelineVRFMembers[dev]; len(members) > 0 {
+				slaves := make([]string, 0, len(members))
+				for slave := range members {
+					slaves = append(slaves, slave)
+				}
+				sort.Strings(slaves)
+				vrfDeny = append(vrfDeny, config.HostInboundVRFIngressScope{Master: dev, Slaves: slaves})
+			} else {
+				plainDeny = append(plainDeny, dev)
+			}
+		}
+		if len(plainDeny) > 0 {
+			appendOwnerGuards(plainDeny, false, nil, false, nil)
+		}
+		if len(vrfDeny) > 0 {
+			appendOwnerGuards(nil, false, vrfDeny, true, nil)
+		}
 	}
 	// Direct fallback excludes covered direct netdevs and VRF masters, while
 	// lifelines are excluded only for addresses withheld as lifeline-shared.
 	// VRF-scoped fallback separately guards uncovered slaves.
 	var coveredDirect, lifelineNetdevs []string
 	vrfMembers := map[string]map[string]struct{}{}
-	lifelineVRFMembers := map[string]map[string]struct{}{}
 	hasScopedIngress := false
 	for _, v := range views {
 		direct := hostInboundDirectIngressNetdevs(v)
@@ -324,19 +362,6 @@ func HostInboundStaleReplyGuardRules(views []HostInboundZoneView, unzonedV4, unz
 			for _, slave := range scope.Slaves {
 				if slave != "" {
 					vrfMembers[scope.Master][slave] = struct{}{}
-				}
-			}
-		}
-		for _, scope := range v.LifelineVRFScopes {
-			if scope.Master == "" || len(scope.Slaves) == 0 {
-				continue
-			}
-			if lifelineVRFMembers[scope.Master] == nil {
-				lifelineVRFMembers[scope.Master] = map[string]struct{}{}
-			}
-			for _, slave := range scope.Slaves {
-				if slave != "" {
-					lifelineVRFMembers[scope.Master][slave] = struct{}{}
 				}
 			}
 		}

@@ -90,4 +90,23 @@ func TestInetTransitFenceSDIFNameIdempotency18767(t *testing.T) {
 	if _, _, ok := decodeTransitFenceRule(sdifWithEther, nil); ok {
 		t.Fatal("sdifname rule carrying ether payload must be rejected by decoder")
 	}
+
+	// #18767 review P2: tampered Lookup flags (Invert or IsDestRegSet) must be
+	// rejected by decodeTransitFenceRule for both iifname and sdifname rules.
+	sets := map[string][]string{"__set0": {"ge-in", "ge-out"}}
+	for _, key := range []expr.MetaKey{expr.MetaKeyIIFNAME, expr.MetaKey(metaKeySDIFNAME)} {
+		for _, badLookup := range []*expr.Lookup{
+			{SourceRegister: 1, SetName: "__set0", Invert: true},
+			{SourceRegister: 1, SetName: "__set0", IsDestRegSet: true, DestRegister: 2},
+		} {
+			tampered := &gnft.Rule{Exprs: []expr.Any{
+				&expr.Meta{Key: key, Register: 1},
+				badLookup,
+				&expr.Verdict{Kind: expr.VerdictAccept},
+			}}
+			if _, _, ok := decodeTransitFenceRule(tampered, sets); ok {
+				t.Fatalf("tampered Lookup %+v on meta key %d must be rejected by decoder", badLookup, key)
+			}
+		}
+	}
 }

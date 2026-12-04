@@ -579,3 +579,76 @@ func TestHostInboundStaleReplyAmbiguousIngressUsesOwnerRights11331(t *testing.T)
 		}
 	}
 }
+
+// #18767 O1: an ambiguous VRF master in IngressDenyNetdevs must exclude its
+// LifelineVRFScopes co-members via IngressVRFNegated so reply-direction catalog
+// traffic (SSH/22, DNS/53, SNMP/161, IKE/500/4500) on lifeline co-members is
+// not shadowed and dropped, while non-VRF ambiguous entries keep plain Ingress.
+func TestHostInboundStaleReplyAmbiguousVRFExcludesLifelineCoMembers18767(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		slaves []string
+	}{
+		{"single_lifeline", []string{"fxp0"}},
+		{"multi_lifeline", []string{"em0", "fxp0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			views := []HostInboundZoneView{
+				{
+					Zone:               "z1",
+					SystemServices:     []string{"ssh"},
+					V4Addrs:            []string{"10.187.41.1"},
+					IngressDenyV4:      []string{"10.187.4.99"},
+					IngressDenyNetdevs: []string{"ge-amb-plain", "vrf-o1"},
+					LifelineVRFScopes:  []config.HostInboundVRFIngressScope{{Master: "vrf-o1", Slaves: tc.slaves}},
+				},
+				{
+					Zone:           "z2",
+					SystemServices: []string{"https"},
+					V4Addrs:        []string{"10.187.42.1"},
+				},
+			}
+			rules := HostInboundStaleReplyGuardRules(views, nil, nil, nil, false)
+			// Non-VRF ambiguous device keeps its plain positive Ingress guard.
+			if !guardRuleHasIngressTuple(rules, []string{"ge-amb-plain"}, false, "10.187.4.99", "ip", config.HostInboundProtoUDP, 53) {
+				t.Fatalf("plain ambiguous device ge-amb-plain lost UDP/53 stale-reply guard: %+v", rules)
+			}
+			// Bare master must NOT appear in any positive Ingress slice.
+			for _, r := range rules {
+				if !r.IngressNegated {
+					for _, dev := range r.Ingress {
+						if dev == "vrf-o1" {
+							t.Fatalf("ambiguous VRF master vrf-o1 appeared in bare Ingress without lifeline exclusion: %+v", r)
+						}
+					}
+				}
+			}
+			// Master must appear in IngressVRFScopes with IngressVRFNegated=true excluding tc.slaves.
+			foundVRFNegated := false
+			for _, r := range rules {
+				if !r.IngressVRFNegated || r.Family != "ip" || r.Proto != config.HostInboundProtoUDP ||
+					len(r.Addresses) != 1 || r.Addresses[0] != "10.187.4.99" || len(r.IngressVRFScopes) != 1 {
+					continue
+				}
+				sc := r.IngressVRFScopes[0]
+				if sc.Master != "vrf-o1" || len(sc.Slaves) != len(tc.slaves) {
+					continue
+				}
+				match := true
+				for i := range tc.slaves {
+					if sc.Slaves[i] != tc.slaves[i] {
+						match = false
+						break
+					}
+				}
+				if match {
+					foundVRFNegated = true
+					break
+				}
+			}
+			if !foundVRFNegated {
+				t.Fatalf("missing negated VRF stale-reply guard excluding %v on vrf-o1: %+v", tc.slaves, rules)
+			}
+		})
+	}
+}

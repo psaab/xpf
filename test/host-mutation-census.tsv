@@ -16,6 +16,7 @@ pkg/daemon/host_inbound_lifeline_ingress_deny_12229_test.go	nft+ip	private-net+m
 pkg/daemon/host_inbound_reinject_verdict_9637_test.go	ip	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/host_inbound_shared_vrf_12034_test.go	ip	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/host_inbound_stale_reply_10752_test.go	netlink+nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
+pkg/daemon/host_inbound_vrf_slave_gaps_18767_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/host_input_fence_9506_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/hostauth_fence_15539_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/lo0_addr_failclosed_6512_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run

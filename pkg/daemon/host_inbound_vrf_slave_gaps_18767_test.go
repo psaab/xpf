@@ -355,8 +355,9 @@ func vrfGapC1Child18767Body(t *testing.T) {
 
 // vrfGapF1Child18767Body exercises F1: NDISC arriving on an unzoned VRF slave
 // (and on a DHCP-backstop VRF slave) carries iifname=member with sdif unset.
-// Every unzoned VRF drop (unicast, non-unicast ff02::/16, and DHCP backstop
-// fe80::/10) must drop it rather than falling through to policy accept.
+// Every unzoned VRF drop (unicast, catalog multicast ff02::5, non-unicast
+// ff02::/16, and DHCP backstop FIB + fe80::/10) must drop it while a zoned
+// ND-retaining co-member of the same VRF still admits multicast ND.
 func vrfGapF1Child18767Body(t *testing.T) {
 	fmt.Println("NETNS-CHILD-STARTED-18767-F1")
 	mustRun18767(t, "ip", "link", "set", "lo", "up")
@@ -369,6 +370,7 @@ func vrfGapF1Child18767Body(t *testing.T) {
 	legs := map[string]*leg{
 		"ge-unzoned": {dev: "ge-unzoned", peerDev: "punz", v6: "fd00:187:f1:1::1/64", peerV6: "fd00:187:f1:1::2/64", ll: "fe80::187:1/64", peerLL: "fe80::187:2/64"},
 		"ge-dhcp":    {dev: "ge-dhcp", peerDev: "pdhcp", v6: "fd00:187:f1:2::1/64", peerV6: "fd00:187:f1:2::2/64", ll: "fe80::187:11/64", peerLL: "fe80::187:12/64"},
+		"ge-zoned":   {dev: "ge-zoned", peerDev: "pzoned", v6: "fd00:187:f1:3::3/64", peerV6: "fd00:187:f1:3::9/64", ll: "fe80::187:21/64", peerLL: "fe80::187:22/64"},
 	}
 	for _, l := range legs {
 		l.pid = spawnPeerNS18767(t)
@@ -385,15 +387,34 @@ func vrfGapF1Child18767Body(t *testing.T) {
 		} {
 			mustRun18767(t, "nsenter", append([]string{"-t", l.pid, "-n", "ip"}, args...)...)
 		}
-		pinIPv6Neighbors18767(t, l.dev, "fe80::187:"+strings.Split(strings.Split(l.ll, "/")[0], ":")[3], l.pid, l.peerDev, "fe80::187:"+strings.Split(strings.Split(l.peerLL, "/")[0], ":")[3])
+		pinIPv6Neighbors18767(t, l.dev, strings.Split(l.ll, "/")[0], l.pid, l.peerDev, strings.Split(l.peerLL, "/")[0])
 	}
-	// Pin global unicast neighbors on ge-unzoned too so unicast NS/NA reaches input directly.
+	// Pin global unicast neighbors on ge-unzoned and ge-dhcp so unicast NS/NA reaches input directly.
 	pinIPv6Neighbors18767(t, "ge-unzoned", "fd00:187:f1:1::1", legs["ge-unzoned"].pid, "punz", "fd00:187:f1:1::2")
+	pinIPv6Neighbors18767(t, "ge-dhcp", "fd00:187:f1:2::1", legs["ge-dhcp"].pid, "pdhcp", "fd00:187:f1:2::2")
+
+	// Join ff02::5 on ge-unzoned so catalog-group NS reaches the input hook.
+	unzIface, err := net.InterfaceByName("ge-unzoned")
+	if err != nil {
+		t.Fatalf("ge-unzoned iface: %v", err)
+	}
+	mcastFD, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("mcast join socket: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Close(mcastFD) })
+	if err := unix.SetsockoptIPv6Mreq(mcastFD, unix.IPPROTO_IPV6, unix.IPV6_JOIN_GROUP, &unix.IPv6Mreq{
+		Multiaddr: netip.MustParseAddr("ff02::5").As16(),
+		Interface: uint32(unzIface.Index),
+	}); err != nil {
+		t.Fatalf("join ff02::5 on ge-unzoned: %v", err)
+	}
 
 	// Install steady-state host-inbound with:
 	// - a zoned view that admits any-service to fe80::187:1 (with ndp except so
 	//   no global unscoped ND admit is emitted), so ONLY the earlier
 	//   emitHostInboundUnzonedVRFIngressDrop can drop NDISC arriving on ge-unzoned
+	// - a zoned ND-retaining co-member ge-zoned in the SAME vrf-f1 (positive control)
 	// - ge-unzoned as an unzoned VRF slave (UnzonedIngressVRFSlaves)
 	// - ge-dhcp as a DHCP-backstop VRF slave ONLY (UnleasedVRFSlavesV6, NOT UnleasedV6)
 	spec := xnft.HostInboundSpec{
@@ -411,6 +432,12 @@ func vrfGapF1Child18767Body(t *testing.T) {
 				ProtocolsExcept: []string{"ndp"},
 				V6Addrs:         []string{"fe80::187:1"},
 				IngressNetdevs:  []string{"lo"},
+			},
+			{
+				Zone:             "zoned",
+				SystemServices:   []string{"ssh"},
+				V6Addrs:          []string{"fd00:187:f1:3::3"},
+				IngressVRFScopes: []config.HostInboundVRFIngressScope{{Master: "vrf-f1", Slaves: []string{"ge-zoned"}}},
 			},
 		},
 		UnzonedIngressVRFSlaves: []string{"ge-unzoned"},
@@ -443,14 +470,48 @@ func vrfGapF1Child18767Body(t *testing.T) {
 		failed = true
 	}
 
+	// (b2) Catalog multicast NDISC (NS type 135) to ff02::5 on ge-unzoned
+	// exercises emitHostInboundMulticastGuardsNetlink unzoned VRF slave iifname twin.
+	installProbeTable18767(t, "xpfprobe18767f1b2", "ip6 daddr ff02::5 icmpv6 type 135")
+	sendNDISCFromPeer18767(t, legs["ge-unzoned"].pid, "punz", "ff02::5", "fd00:187:f1:1::1", 135, 3)
+	pre, in = readProbeTable18767(t, "xpfprobe18767f1b2")
+	t.Logf("F1b2 catalog-group ff02::5 NS on unzoned VRF slave: pre=%d in=%d", pre, in)
+	if pre < 3 || in != 0 {
+		t.Errorf("F1b2 catalog-group ff02::5 NS on unzoned VRF slave: pre=%d (want >=3) in=%d (want 0)", pre, in)
+		failed = true
+	}
+
 	// (c) Unicast link-local NDISC (NA type 136) to fe80::187:11 on ge-dhcp
-	// exercises emitDHCPBackstopDropNetlink VRF slave fe80::/10 drop.
+	// exercises emitDHCPBackstopDropNetlink VRF slave fe80::/10 iifname twin.
 	installProbeTable18767(t, "xpfprobe18767f1c", "ip6 daddr fe80::187:11 icmpv6 type 136")
 	sendNDISCFromPeer18767(t, legs["ge-dhcp"].pid, "pdhcp", "fe80::187:11", "fe80::187:11", 136, 3)
 	pre, in = readProbeTable18767(t, "xpfprobe18767f1c")
 	t.Logf("F1c link-local NA on DHCP-backstop VRF slave: pre=%d in=%d", pre, in)
 	if pre < 3 || in != 0 {
 		t.Errorf("F1c link-local NA on DHCP-backstop VRF slave: pre=%d (want >=3) in=%d (want 0)", pre, in)
+		failed = true
+	}
+
+	// (d) Unicast global NDISC (NA type 136) to fd00:187:f1:2::1 on ge-dhcp
+	// exercises emitDHCPBackstopDropNetlink VRF slave FIB iifname twin
+	// (fd00:: is outside fe80::/10 and absent from every address list).
+	installProbeTable18767(t, "xpfprobe18767f1d", "ip6 daddr fd00:187:f1:2::1 icmpv6 type 136")
+	sendNDISCFromPeer18767(t, legs["ge-dhcp"].pid, "pdhcp", "fd00:187:f1:2::1", "fd00:187:f1:2::1", 136, 3)
+	pre, in = readProbeTable18767(t, "xpfprobe18767f1d")
+	t.Logf("F1d global unicast NA on DHCP-backstop VRF slave: pre=%d in=%d", pre, in)
+	if pre < 3 || in != 0 {
+		t.Errorf("F1d global unicast NA on DHCP-backstop VRF slave: pre=%d (want >=3) in=%d (want 0)", pre, in)
+		failed = true
+	}
+
+	// (e) Positive control: multicast NS on zoned ND-retaining co-member ge-zoned
+	// in the SAME vrf-f1 must still pass (proving vrf-f1 is not blanket-dropped).
+	installProbeTable18767(t, "xpfprobe18767f1e", "ip6 daddr ff02::1:ff00:3 icmpv6 type 135")
+	sendNDISCFromPeer18767(t, legs["ge-zoned"].pid, "pzoned", "ff02::1:ff00:3", "fd00:187:f1:3::3", 135, 3)
+	pre, in = readProbeTable18767(t, "xpfprobe18767f1e")
+	t.Logf("F1e multicast NS on zoned ND-retaining co-member of vrf-f1: pre=%d in=%d", pre, in)
+	if pre < 3 || in < 3 {
+		t.Errorf("F1e multicast NS on zoned ND-retaining co-member of vrf-f1: pre=%d in=%d (want both >=3)", pre, in)
 		failed = true
 	}
 
@@ -465,7 +526,9 @@ func vrfGapF1Child18767Body(t *testing.T) {
 // guards for a VRF member whose zone excludes `ndp`. Multicast NS (ff02::1:ff00:1)
 // and catalog-group NS (ff02::5) on that VRF member must be dropped in the main
 // chain, while a sibling VRF member whose zone retains `ndp` still admits
-// multicast NS.
+// solicited-node multicast NS yet still drops catalog-group ff02::5 NS (pinning
+// emitHostInboundMulticastGuardsNetlink's iifname twin independently of the
+// non-unicast guard).
 func vrfGapF2Child18767Body(t *testing.T) {
 	fmt.Println("NETNS-CHILD-STARTED-18767-F2")
 	mustRun18767(t, "ip", "link", "set", "lo", "up")
@@ -494,22 +557,24 @@ func vrfGapF2Child18767Body(t *testing.T) {
 		}
 	}
 
-	// Join ff02::5 on ge-nd-deny so the kernel delivers catalog-group packets
-	// to the input hook (otherwise IPv6 drops unjoined multicast before input).
-	denyIface, err := net.InterfaceByName("ge-nd-deny")
-	if err != nil {
-		t.Fatalf("ge-nd-deny iface: %v", err)
-	}
+	// Join ff02::5 on BOTH ge-nd-deny and ge-nd-keep so catalog-group NS reaches
+	// the input hook on both views.
 	mcastFD, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM, 0)
 	if err != nil {
 		t.Fatalf("mcast join socket: %v", err)
 	}
 	t.Cleanup(func() { _ = unix.Close(mcastFD) })
-	if err := unix.SetsockoptIPv6Mreq(mcastFD, unix.IPPROTO_IPV6, unix.IPV6_JOIN_GROUP, &unix.IPv6Mreq{
-		Multiaddr: netip.MustParseAddr("ff02::5").As16(),
-		Interface: uint32(denyIface.Index),
-	}); err != nil {
-		t.Fatalf("join ff02::5 on ge-nd-deny: %v", err)
+	for _, dev := range []string{"ge-nd-deny", "ge-nd-keep"} {
+		ifc, err := net.InterfaceByName(dev)
+		if err != nil {
+			t.Fatalf("%s iface: %v", dev, err)
+		}
+		if err := unix.SetsockoptIPv6Mreq(mcastFD, unix.IPPROTO_IPV6, unix.IPV6_JOIN_GROUP, &unix.IPv6Mreq{
+			Multiaddr: netip.MustParseAddr("ff02::5").As16(),
+			Interface: uint32(ifc.Index),
+		}); err != nil {
+			t.Fatalf("join ff02::5 on %s: %v", dev, err)
+		}
 	}
 
 	spec := xnft.HostInboundSpec{
@@ -554,13 +619,25 @@ func vrfGapF2Child18767Body(t *testing.T) {
 		failed = true
 	}
 
-	// (c) Positive control: multicast NS on ND-retaining VRF member -> must PASS.
+	// (c) Positive control: solicited-node multicast NS on ND-retaining VRF member -> must PASS.
 	installProbeTable18767(t, "xpfprobe18767f2c", "ip6 daddr ff02::1:ff00:2 icmpv6 type 135")
 	sendNDISCFromPeer18767(t, legs["ge-nd-keep"].pid, "pkeep", "ff02::1:ff00:2", "fd00:187:f2:2::2", 135, 3)
 	pre, in = readProbeTable18767(t, "xpfprobe18767f2c")
 	t.Logf("F2c multicast NS on ND-retaining VRF slave: pre=%d in=%d", pre, in)
 	if pre < 3 || in < 3 {
 		t.Errorf("F2c multicast NS on ND-retaining VRF slave: pre=%d in=%d (want both >=3)", pre, in)
+		failed = true
+	}
+
+	// (d) Mutation-resistance pin: catalog multicast ff02::5 NS on ND-retaining
+	// VRF member (no ospf) -> must be DROPPED by emitHostInboundMulticastGuardsNetlink's
+	// iifname twin (the later ND accept / non-unicast guard would admit it).
+	installProbeTable18767(t, "xpfprobe18767f2d", "ip6 daddr ff02::5 icmpv6 type 135")
+	sendNDISCFromPeer18767(t, legs["ge-nd-keep"].pid, "pkeep", "ff02::5", "fd00:187:f2:2::2", 135, 3)
+	pre, in = readProbeTable18767(t, "xpfprobe18767f2d")
+	t.Logf("F2d catalog-group ff02::5 NS on ND-retaining VRF slave: pre=%d in=%d", pre, in)
+	if pre < 3 || in != 0 {
+		t.Errorf("F2d catalog-group ff02::5 NS on ND-retaining VRF slave: pre=%d (want >=3) in=%d (want 0)", pre, in)
 		failed = true
 	}
 
@@ -571,13 +648,14 @@ func vrfGapF2Child18767Body(t *testing.T) {
 	fmt.Println("NETNS-CHILD-PASSED-18767-F2")
 }
 
-// vrfGapO1Child18767Body exercises O1: an ambiguous VRF master (two views
-// claiming non-lifeline co-members with different service sets -> master in
-// IngressDenyNetdevs) that also holds a lifeline co-member (fxp0 in
-// LifelineVRFScopes). Lifeline traffic (unicast to a lifeline-shared IP in
-// IngressDeny*, catalog multicast, and non-unicast) must NOT be dropped by
-// either steady-state or cold-boot-fence ambiguous drops, while the
-// non-lifeline co-member stays fail-closed.
+// vrfGapO1Child18767Body exercises O1: an ambiguous VRF master alongside a
+// non-VRF ambiguous port (IngressDenyNetdevs: ["ge-amb-plain", "vrf-o1"]) with
+// both single-slave (CmpOpNeq) and multi-slave (Lookup{Invert: true})
+// LifelineVRFScopes. Verifies steady-state unicast, reply-direction stale-reply
+// catalog traffic (UDP/53), IPv4/IPv6 catalog multicast (224.0.0.5, ff02::5),
+// IPv4/IPv6 non-unicast (255.255.255.255, ff02::1), and cold-boot fence drops
+// preserve lifeline co-members while failing closed on non-lifeline VRF
+// co-members AND non-VRF ambiguous ingress (sdif == 0).
 func vrfGapO1Child18767Body(t *testing.T) {
 	fmt.Println("NETNS-CHILD-STARTED-18767-O1")
 	mustRun18767(t, "ip", "link", "set", "lo", "up")
@@ -586,19 +664,27 @@ func vrfGapO1Child18767Body(t *testing.T) {
 
 	type leg struct {
 		dev, peerDev, v4, peerV4, v6, peerV6, gwV4, gwV6, pid string
-	}
-	legs := map[string]*leg{
-		"fxp0":  {dev: "fxp0", peerDev: "pfxp0", v4: "10.187.4.1/24", peerV4: "10.187.4.2/24", v6: "fd00:187:4:1::1/64", peerV6: "fd00:187:4:1::2/64", gwV4: "10.187.4.1", gwV6: "fd00:187:4:1::1"},
-		"ge-z1": {dev: "ge-z1", peerDev: "pz1", v4: "10.187.41.1/24", peerV4: "10.187.41.2/24", v6: "fd00:187:4:11::1/64", peerV6: "fd00:187:4:11::2/64", gwV4: "10.187.41.1", gwV6: "fd00:187:4:11::1"},
+		vrf                                                   bool
+		targetV4, targetV6                                    string
 	}
 	const (
-		sharedV4 = "10.187.4.99"
-		sharedV6 = "fd00:187:4:99::1"
+		sharedV4      = "10.187.4.99"
+		sharedV6      = "fd00:187:4:99::1"
+		sharedPlainV4 = "10.187.43.99"
+		sharedPlainV6 = "fd00:187:4:39::1"
 	)
+	legs := map[string]*leg{
+		"fxp0":         {dev: "fxp0", peerDev: "pfxp0", v4: "10.187.4.1/24", peerV4: "10.187.4.2/24", v6: "fd00:187:4:1::1/64", peerV6: "fd00:187:4:1::2/64", gwV4: "10.187.4.1", gwV6: "fd00:187:4:1::1", vrf: true, targetV4: sharedV4, targetV6: sharedV6},
+		"em0":          {dev: "em0", peerDev: "pem0", v4: "10.187.5.1/24", peerV4: "10.187.5.2/24", v6: "fd00:187:5:1::1/64", peerV6: "fd00:187:5:1::2/64", gwV4: "10.187.5.1", gwV6: "fd00:187:5:1::1", vrf: true, targetV4: sharedV4, targetV6: sharedV6},
+		"ge-z1":        {dev: "ge-z1", peerDev: "pz1", v4: "10.187.41.1/24", peerV4: "10.187.41.2/24", v6: "fd00:187:4:11::1/64", peerV6: "fd00:187:4:11::2/64", gwV4: "10.187.41.1", gwV6: "fd00:187:4:11::1", vrf: true, targetV4: sharedV4, targetV6: sharedV6},
+		"ge-amb-plain": {dev: "ge-amb-plain", peerDev: "pplain", v4: "10.187.43.1/24", peerV4: "10.187.43.2/24", v6: "fd00:187:4:31::1/64", peerV6: "fd00:187:4:31::2/64", gwV4: "10.187.43.1", gwV6: "fd00:187:4:31::1", vrf: false, targetV4: sharedPlainV4, targetV6: sharedPlainV6},
+	}
 	for _, l := range legs {
 		l.pid = spawnPeerNS18767(t)
 		mustRun18767(t, "ip", "link", "add", l.dev, "type", "veth", "peer", "name", l.peerDev, "netns", l.pid)
-		mustRun18767(t, "ip", "link", "set", l.dev, "master", "vrf-o1")
+		if l.vrf {
+			mustRun18767(t, "ip", "link", "set", l.dev, "master", "vrf-o1")
+		}
 		mustRun18767(t, "ip", "addr", "add", l.v4, "dev", l.dev)
 		mustRun18767(t, "ip", "-6", "addr", "add", l.v6, "dev", l.dev, "nodad")
 		mustRun18767(t, "ip", "link", "set", l.dev, "up")
@@ -607,25 +693,33 @@ func vrfGapO1Child18767Body(t *testing.T) {
 			{"addr", "add", l.peerV4, "dev", l.peerDev},
 			{"-6", "addr", "add", l.peerV6, "dev", l.peerDev, "nodad"},
 			{"link", "set", l.peerDev, "up"},
-			{"route", "replace", sharedV4 + "/32", "via", l.gwV4},
-			{"-6", "route", "replace", sharedV6 + "/128", "via", l.gwV6},
+			{"route", "replace", l.targetV4 + "/32", "via", l.gwV4},
+			{"-6", "route", "replace", l.targetV6 + "/128", "via", l.gwV6},
 			{"route", "replace", "224.0.0.0/4", "dev", l.peerDev},
 		} {
 			mustRun18767(t, "nsenter", append([]string{"-t", l.pid, "-n", "ip"}, args...)...)
 		}
 	}
-	// Shared lifeline IP lives on fxp0 (in vrf-o1), withheld into IngressDenyV4/V6.
+	// Shared lifeline IP lives on fxp0 (in vrf-o1), and non-VRF ambiguous target
+	// lives on ge-amb-plain; both are withheld into IngressDenyV4/V6.
 	mustRun18767(t, "ip", "addr", "add", sharedV4+"/32", "dev", "fxp0")
 	mustRun18767(t, "ip", "-6", "addr", "add", sharedV6+"/128", "dev", "fxp0", "nodad")
+	mustRun18767(t, "ip", "addr", "add", sharedPlainV4+"/32", "dev", "ge-amb-plain")
+	mustRun18767(t, "ip", "-6", "addr", "add", sharedPlainV6+"/128", "dev", "ge-amb-plain", "nodad")
 
-	// Join 224.0.0.5 on both fxp0 and ge-z1 so the kernel routes catalog
-	// multicast packets to the input hook instead of dropping them as unjoined.
+	// Join 224.0.0.5 (IPv4) and ff02::5 (IPv6) on all 4 interfaces so the kernel
+	// routes catalog multicast packets to the input hook.
 	mcast4FD, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
 	if err != nil {
 		t.Fatalf("ipv4 mcast join socket: %v", err)
 	}
 	t.Cleanup(func() { _ = unix.Close(mcast4FD) })
-	for _, dev := range []string{"fxp0", "ge-z1"} {
+	mcast6FD, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("ipv6 mcast join socket: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Close(mcast6FD) })
+	for _, dev := range []string{"fxp0", "em0", "ge-z1", "ge-amb-plain"} {
 		ifc, err := net.InterfaceByName(dev)
 		if err != nil {
 			t.Fatalf("iface %s: %v", dev, err)
@@ -636,67 +730,32 @@ func vrfGapO1Child18767Body(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("join 224.0.0.5 on %s: %v", dev, err)
 		}
+		if err := unix.SetsockoptIPv6Mreq(mcast6FD, unix.IPPROTO_IPV6, unix.IPV6_JOIN_GROUP, &unix.IPv6Mreq{
+			Multiaddr: netip.MustParseAddr("ff02::5").As16(),
+			Interface: uint32(ifc.Index),
+		}); err != nil {
+			t.Fatalf("join ff02::5 on %s: %v", dev, err)
+		}
 	}
 
-	views := []xnft.HostInboundZoneView{
-		{
-			Zone:               "z1",
-			SystemServices:     []string{"ssh"},
-			V4Addrs:            []string{"10.187.41.1"},
-			V6Addrs:            []string{"fd00:187:4:11::1"},
-			IngressDenyV4:      []string{sharedV4},
-			IngressDenyV6:      []string{sharedV6},
-			IngressDenyNetdevs: []string{"vrf-o1"},
-			LifelineVRFScopes:  []config.HostInboundVRFIngressScope{{Master: "vrf-o1", Slaves: []string{"fxp0"}}},
-		},
-		{
-			Zone:           "z2",
-			SystemServices: []string{"https"},
-			V4Addrs:        []string{"10.187.42.1"},
-			V6Addrs:        []string{"fd00:187:4:21::1"},
-		},
-	}
-
-	pingShared := func(l *leg, v6 bool) bool {
+	pingTarget := func(l *leg, v6 bool) bool {
 		args := []string{"-t", l.pid, "-n", "ping", "-c", "2", "-W", "1"}
-		dst := sharedV4
+		dst := l.targetV4
 		if v6 {
 			args = append(args, "-6")
-			dst = sharedV6
+			dst = l.targetV6
 		}
 		return exec.Command("nsenter", append(args, dst)...).Run() == nil
 	}
 
-	inst := xnft.NewNetlinkInstaller()
-	if err := inst.InstallHostInbound(xnft.HostInboundSpec{Views: views}); err != nil {
-		t.Fatalf("InstallHostInbound: %v", err)
-	}
-
 	failed := false
-	// (a) Steady-state unicast to lifeline-shared IP (in IngressDenyV4/V6):
-	// fxp0 (lifeline co-member) must survive; ge-z1 (non-lifeline co-member) must drop.
-	for _, tc := range []struct {
-		name string
-		l    *leg
-		v6   bool
-		want bool
-	}{
-		{"steady-lifeline-v4", legs["fxp0"], false, true},
-		{"steady-lifeline-v6", legs["fxp0"], true, true},
-		{"steady-nonlifeline-v4", legs["ge-z1"], false, false},
-		{"steady-nonlifeline-v6", legs["ge-z1"], true, false},
-	} {
-		if got := pingShared(tc.l, tc.v6); got != tc.want {
-			t.Errorf("%s: reachable=%v want %v", tc.name, got, tc.want)
-			failed = true
-		}
-	}
-
-	// (b) Steady-state catalog multicast (224.0.0.5) & non-unicast (255.255.255.255):
-	// fxp0 must not be dropped by ambiguous guard; ge-z1 must be dropped.
 	checkUDP := func(label, dst string, port int, l *leg, wantPass bool) {
 		tbl := "xpfprobe18767o1"
-		installProbeTable18767(t, tbl, "ip daddr "+dst+" udp dport "+strconv.Itoa(port))
+		fam := "ip"
+		if netip.MustParseAddr(dst).Is6() {
+			fam = "ip6"
+		}
+		installProbeTable18767(t, tbl, fam+" daddr "+dst+" udp dport "+strconv.Itoa(port))
 		sendUDPFromPeer18767(t, l.pid, l.peerDev, dst, port, 3)
 		pre, in := readProbeTable18767(t, tbl)
 		t.Logf("%s (%s -> %s:%d): pre=%d in=%d wantPass=%v", label, l.dev, dst, port, pre, in, wantPass)
@@ -710,24 +769,175 @@ func vrfGapO1Child18767Body(t *testing.T) {
 			failed = true
 		}
 		if !wantPass && in != 0 {
-			t.Errorf("%s: in=%d want 0 (non-lifeline co-member escaped ambiguous drop)", label, in)
+			t.Errorf("%s: in=%d want 0 (non-lifeline/non-VRF ambiguous ingress escaped drop)", label, in)
 			failed = true
 		}
 	}
-	checkUDP("steady-mcast-lifeline", "224.0.0.5", 18767, legs["fxp0"], true)
-	checkUDP("steady-mcast-nonlifeline", "224.0.0.5", 18767, legs["ge-z1"], false)
-	checkUDP("steady-bcast-lifeline", "255.255.255.255", 18768, legs["fxp0"], true)
-	checkUDP("steady-bcast-nonlifeline", "255.255.255.255", 18768, legs["ge-z1"], false)
 
-	// (c) Cold-boot fence multicast & non-unicast ambiguous drops:
-	// fxp0 must survive; ge-z1 must drop.
-	if err := inst.InstallColdBootFence(xnft.FenceSpec{Views: views}); err != nil {
-		t.Fatalf("InstallColdBootFence: %v", err)
+	// checkStaleReplyUDP53 originates an outbound UDP flow from (l.targetV4:53)
+	// to (peerV4:peerPort) so Linux conntrack records the reply direction on
+	// return packets to UDP/53 (catalog-denied on z1/z2), then sends 3 replies
+	// from the peer back to l.targetV4:53 and checks whether xpf_hostinbound
+	// passes or drops them.
+	checkStaleReplyUDP53 := func(label string, l *leg, peerPort int, wantPass bool) {
+		tbl := "xpfprobe18767o1sr"
+		installProbeTable18767(t, tbl, "ip daddr "+l.targetV4+" udp sport "+strconv.Itoa(peerPort)+" udp dport 53")
+		routerFD, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+		if err != nil {
+			t.Fatalf("%s router udp socket: %v", label, err)
+		}
+		defer unix.Close(routerFD)
+		_ = unix.SetsockoptInt(routerFD, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+		bindDev := l.dev
+		if l.vrf {
+			bindDev = "vrf-o1"
+		}
+		if err := unix.SetsockoptString(routerFD, unix.SOL_SOCKET, unix.SO_BINDTODEVICE, bindDev); err != nil {
+			t.Fatalf("%s bind router socket to %s: %v", label, bindDev, err)
+		}
+		localAddr := netip.MustParseAddr(l.targetV4).As4()
+		if err := unix.Bind(routerFD, &unix.SockaddrInet4{Port: 53, Addr: localAddr}); err != nil {
+			t.Fatalf("%s bind router %s:53: %v", label, l.targetV4, err)
+		}
+		peerIP := strings.Split(l.peerV4, "/")[0]
+		peerAddr := netip.MustParseAddr(peerIP).As4()
+		if err := unix.Sendto(routerFD, []byte("ct-seed"), 0, &unix.SockaddrInet4{Port: peerPort, Addr: peerAddr}); err != nil {
+			t.Fatalf("%s seed conntrack %s:53 -> %s:%d: %v", label, l.targetV4, peerIP, peerPort, err)
+		}
+		err = testguard.InNetnsPath("/proc/"+l.pid+"/ns/net", func() error {
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+			if err != nil {
+				return err
+			}
+			defer unix.Close(fd)
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+			if err := unix.SetsockoptString(fd, unix.SOL_SOCKET, unix.SO_BINDTODEVICE, l.peerDev); err != nil {
+				return err
+			}
+			if err := unix.Bind(fd, &unix.SockaddrInet4{Port: peerPort, Addr: peerAddr}); err != nil {
+				return err
+			}
+			for range 3 {
+				if err := unix.Sendto(fd, []byte("ct-reply"), 0, &unix.SockaddrInet4{Port: 53, Addr: localAddr}); err != nil {
+					return err
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s send reply from %s: %v", label, l.dev, err)
+		}
+		pre, in := readProbeTable18767(t, tbl)
+		t.Logf("%s (%s reply -> %s:53): pre=%d in=%d wantPass=%v", label, l.dev, l.targetV4, pre, in, wantPass)
+		if pre < 3 {
+			t.Errorf("%s: pre=%d want >=3 (reply probe did not arrive)", label, pre)
+			failed = true
+			return
+		}
+		if wantPass && in < 3 {
+			t.Errorf("%s: in=%d want >=3 (lifeline reply-direction catalog traffic dropped by stale-reply guard)", label, in)
+			failed = true
+		}
+		if !wantPass && in != 0 {
+			t.Errorf("%s: in=%d want 0 (non-lifeline/non-VRF stale reply escaped drop)", label, in)
+			failed = true
+		}
 	}
-	checkUDP("fence-mcast-lifeline", "224.0.0.5", 18769, legs["fxp0"], true)
-	checkUDP("fence-mcast-nonlifeline", "224.0.0.5", 18769, legs["ge-z1"], false)
-	checkUDP("fence-bcast-lifeline", "255.255.255.255", 18770, legs["fxp0"], true)
-	checkUDP("fence-bcast-nonlifeline", "255.255.255.255", 18770, legs["ge-z1"], false)
+
+	inst := xnft.NewNetlinkInstaller()
+	for modeIdx, mode := range []struct {
+		name           string
+		lifelineSlaves []string
+		em0Passes      bool
+	}{
+		{"single_lifeline_cmpneq", []string{"fxp0"}, false},
+		{"multi_lifeline_lookup_invert", []string{"em0", "fxp0"}, true},
+	} {
+		views := []xnft.HostInboundZoneView{
+			{
+				Zone:               "z1",
+				SystemServices:     []string{"ssh"},
+				V4Addrs:            []string{"10.187.41.1"},
+				V6Addrs:            []string{"fd00:187:4:11::1"},
+				IngressDenyV4:      []string{sharedV4, sharedPlainV4},
+				IngressDenyV6:      []string{sharedV6, sharedPlainV6},
+				IngressDenyNetdevs: []string{"ge-amb-plain", "vrf-o1"},
+				LifelineVRFScopes:  []config.HostInboundVRFIngressScope{{Master: "vrf-o1", Slaves: mode.lifelineSlaves}},
+			},
+			{
+				Zone:           "z2",
+				SystemServices: []string{"https"},
+				V4Addrs:        []string{"10.187.42.1"},
+				V6Addrs:        []string{"fd00:187:4:21::1"},
+			},
+		}
+		if err := inst.InstallHostInbound(xnft.HostInboundSpec{Views: views}); err != nil {
+			t.Fatalf("%s InstallHostInbound: %v", mode.name, err)
+		}
+
+		// (a) Steady-state unicast to IngressDenyV4/V6 destinations:
+		for _, tc := range []struct {
+			dev  string
+			want bool
+		}{
+			{"fxp0", true},
+			{"em0", mode.em0Passes},
+			{"ge-z1", false},
+			{"ge-amb-plain", false},
+		} {
+			for _, v6 := range []bool{false, true} {
+				if got := pingTarget(legs[tc.dev], v6); got != tc.want {
+					t.Errorf("%s steady-unicast %s v6=%v: reachable=%v want %v", mode.name, tc.dev, v6, got, tc.want)
+					failed = true
+				}
+			}
+		}
+
+		// (b) Steady-state reply-direction stale-reply guard (UDP/53):
+		basePort := 41000 + modeIdx*100
+		checkStaleReplyUDP53(mode.name+"/stale-reply-fxp0", legs["fxp0"], basePort+1, true)
+		checkStaleReplyUDP53(mode.name+"/stale-reply-em0", legs["em0"], basePort+2, mode.em0Passes)
+		checkStaleReplyUDP53(mode.name+"/stale-reply-ge-z1", legs["ge-z1"], basePort+3, false)
+		checkStaleReplyUDP53(mode.name+"/stale-reply-ge-amb-plain", legs["ge-amb-plain"], basePort+4, false)
+
+		// (c) Steady-state IPv4/IPv6 catalog multicast & non-unicast ambiguous drops:
+		for _, probe := range []struct {
+			tag  string
+			dst  string
+			port int
+		}{
+			{"mcast4", "224.0.0.5", 18767 + modeIdx*10},
+			{"bcast4", "255.255.255.255", 18768 + modeIdx*10},
+			{"mcast6", "ff02::5", 18769 + modeIdx*10},
+			{"nonuni6", "ff02::1", 18770 + modeIdx*10},
+		} {
+			checkUDP(mode.name+"/steady-"+probe.tag+"-fxp0", probe.dst, probe.port, legs["fxp0"], true)
+			checkUDP(mode.name+"/steady-"+probe.tag+"-em0", probe.dst, probe.port, legs["em0"], mode.em0Passes)
+			checkUDP(mode.name+"/steady-"+probe.tag+"-ge-z1", probe.dst, probe.port, legs["ge-z1"], false)
+			checkUDP(mode.name+"/steady-"+probe.tag+"-ge-amb-plain", probe.dst, probe.port, legs["ge-amb-plain"], false)
+		}
+
+		// (d) Cold-boot fence IPv4/IPv6 catalog multicast & non-unicast ambiguous drops:
+		if err := inst.InstallColdBootFence(xnft.FenceSpec{Views: views}); err != nil {
+			t.Fatalf("%s InstallColdBootFence: %v", mode.name, err)
+		}
+		for _, probe := range []struct {
+			tag  string
+			dst  string
+			port int
+		}{
+			{"mcast4", "224.0.0.5", 18867 + modeIdx*10},
+			{"bcast4", "255.255.255.255", 18868 + modeIdx*10},
+			{"mcast6", "ff02::5", 18869 + modeIdx*10},
+			{"nonuni6", "ff02::1", 18870 + modeIdx*10},
+		} {
+			checkUDP(mode.name+"/fence-"+probe.tag+"-fxp0", probe.dst, probe.port, legs["fxp0"], true)
+			checkUDP(mode.name+"/fence-"+probe.tag+"-em0", probe.dst, probe.port, legs["em0"], mode.em0Passes)
+			checkUDP(mode.name+"/fence-"+probe.tag+"-ge-z1", probe.dst, probe.port, legs["ge-z1"], false)
+			checkUDP(mode.name+"/fence-"+probe.tag+"-ge-amb-plain", probe.dst, probe.port, legs["ge-amb-plain"], false)
+		}
+	}
 
 	if failed {
 		out, _ := exec.Command(findNft(), "list", "table", "inet", xnft.HostInboundTableName).CombinedOutput()

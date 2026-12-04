@@ -342,6 +342,12 @@ func runNftNetlinkParityInner(t *testing.T) {
 				if !strings.Contains(oracle, "meta sdifname != ") {
 					t.Fatalf("O1 oracle omitted lifeline co-member exclusion:\n%s", oracle)
 				}
+				if !strings.Contains(oracle, `ct state established,related ct direction reply iifname "vrf-amb" meta sdifname != `) {
+					t.Fatalf("O1 stale-reply oracle omitted lifeline co-member exclusion:\n%s", oracle)
+				}
+				if strings.Contains(oracle, `ct state established,related ct direction reply iifname { "ge-amb0", "vrf-amb" }`) {
+					t.Fatalf("O1 stale-reply oracle emitted bare ambiguous VRF master drop:\n%s", oracle)
+				}
 				spec := toNftHostInboundSpecWithUnzonedIngress(
 					vrfViews, []string{"10.187.88.1"}, []string{"2001:db8:187:88::1"},
 					[]string{"ge-plain-unz"}, tc.unzonedVRF, nil, nil, nil, true, nil,
@@ -364,6 +370,25 @@ func runNftNetlinkParityInner(t *testing.T) {
 					UnleasedVRFSlavesV6:     tc.unzonedVRF,
 				}
 				parityCheck(t, xnft.HostInboundTableName, fenceOracle, func() error { return inst.InstallColdBootFence(fenceSpec) })
+
+				// #18767 review P2: gap-fence multi-element VRF DHCP backstop parity
+				// with retained v4/v6 (including link-local fe80::) exclusions.
+				retainedV4 := []string{"10.187.10.1"}
+				retainedV6 := []string{"2001:db8:187:10::1", "fe80::187:1"}
+				gapOracle := buildHostInboundGapFencePayload(
+					nil, []string{"10.187.88.1"}, []string{"2001:db8:187:88::1"},
+					nil, nil, nil, nil, nil, nil, nil,
+					vrfBackstop, retainedV4, retainedV6,
+				)
+				gapSpec := xnft.GapFenceSpec{
+					UncoveredV4:         []string{"10.187.88.1"},
+					UncoveredV6:         []string{"2001:db8:187:88::1"},
+					UnleasedVRFSlavesV4: tc.unzonedVRF,
+					UnleasedVRFSlavesV6: tc.unzonedVRF,
+					RetainedV4:          retainedV4,
+					RetainedV6:          retainedV6,
+				}
+				parityCheck(t, xnft.HostInboundGapTableName, gapOracle, func() error { return inst.InstallGapFence(gapSpec) })
 			})
 		}
 	})
