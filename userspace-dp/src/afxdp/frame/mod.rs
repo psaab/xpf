@@ -157,8 +157,8 @@ pub(crate) use inspect::forwarding_l2_view_for_test;
 pub(in crate::afxdp) use tcp::{
     SYN_COOKIE_REPLY_MAX_FRAME_LEN, build_reject_rst_frame, build_syn_cookie_ack_rst_frame_into,
     build_syn_cookie_syn_ack_frame_into, extract_tcp_seq_ack_window,
-    extract_tcp_seq_ack_window_scale, frame_has_tcp_rst, tcp_payload_offset,
-    tcp_payload_offset_from_l3,
+    extract_tcp_seq_ack_window_from_meta, extract_tcp_seq_ack_window_scale, frame_has_tcp_rst,
+    tcp_payload_offset, tcp_payload_offset_from_l3,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

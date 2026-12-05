@@ -736,9 +736,22 @@ pub(super) fn stage_flow_cache_hit(
         } else {
             // HA completion is published only after output-filter/policer
             // admission below; probe state update is deferred until then.
-            // #16042: re-derive the packet ACK only if a handshake candidate
-            // or progress arm needs it; established hits never walk L3/L4.
-            sessions.probe_hit_deferring_state_update_with_ack_rollback_verdict_lazy(
+            // #16042/#17268: re-derive the packet ACK via L2/L3/L4 frame parse
+            // only if a handshake candidate or progress arm needs it;
+            // #19211: read (seq, ack, window) in O(1) at stamped `meta.l4_offset`
+            // (already L1-d resident) so established cache hits keep closing
+            // sequence state current with zero frame walk and zero extra key hash.
+            let tcp_seq = crate::afxdp::frame::extract_tcp_seq_ack_window_from_meta(
+                packet_frame,
+                meta,
+            )
+            .map(|(seq, ack, window)| crate::session::TcpHitSeq {
+                seq,
+                ack,
+                window,
+                max_window: worker_ctx.forwarding.tcp_maximum_window,
+            });
+            sessions.probe_hit_deferring_state_update_with_seq_verdict_lazy(
                 &flow.forward_key,
                 // #19173: the incarnation this entry was seeded from. A
                 // same-key replacement since the seed is refused as
@@ -755,6 +768,7 @@ pub(super) fn stage_flow_cache_hit(
                 },
                 cached_descriptor.tx_selection.drop
                     || !cached_descriptor.tx_selection.three_color_policers.is_empty(),
+                tcp_seq,
                 &mut probe_wire_canonical,
             )
         };

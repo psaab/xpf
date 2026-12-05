@@ -206,6 +206,67 @@ pub(in crate::afxdp) fn extract_tcp_seq_ack_window(frame: &[u8]) -> Option<(u32,
     Some((u32::from_be_bytes([tcp[4],tcp[5],tcp[6],tcp[7]]), u32::from_be_bytes([tcp[8],tcp[9],tcp[10],tcp[11]]), u16::from_be_bytes([tcp[14],tcp[15]])))
 }
 
+/// #19211: O(1) TCP `(seq, ack, window)` read using the already-stamped
+/// `meta.l3_offset` and `meta.l4_offset`, bounded by the IP-declared datagram
+/// end (`declared_l3_end`). Unlike [`extract_tcp_seq_ack_window`], this does
+/// not re-walk L2/VLAN/L3/IPv6-extension headers on steady-state established
+/// flow-cache hits (#17268): the TCP header at `meta.l4_offset` is already
+/// L1-d resident from `tcp_payload_len` and the upcoming in-place L4 rewrite.
+#[inline]
+pub(in crate::afxdp) fn extract_tcp_seq_ack_window_from_meta(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+) -> Option<(u32, u32, u16)> {
+    if meta.protocol != PROTO_TCP {
+        return None;
+    }
+    let l3 = meta.l3_offset as usize;
+    let l4 = meta.l4_offset as usize;
+    let first = *frame.get(l3)?;
+    match meta.addr_family as i32 {
+        libc::AF_INET => {
+            if (first >> 4) != 4 {
+                return None;
+            }
+            let ihl = ((first & 0x0f) as usize) * 4;
+            if ihl < 20 || l4 != l3.checked_add(ihl)? {
+                return None;
+            }
+            if *frame.get(l3 + 9)? != PROTO_TCP {
+                return None;
+            }
+        }
+        libc::AF_INET6 => {
+            if (first >> 4) != 6 {
+                return None;
+            }
+            let base_l4 = l3.checked_add(40)?;
+            if l4 < base_l4 {
+                return None;
+            }
+            if *frame.get(l3 + 6)? == PROTO_TCP && l4 != base_l4 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let declared_end = declared_l3_end(frame, l3, meta.addr_family)?;
+    let tcp_min_end = l4.checked_add(20)?;
+    if tcp_min_end > declared_end {
+        return None;
+    }
+    let tcp = frame.get(l4..tcp_min_end)?;
+    let doff = ((tcp[12] >> 4) as usize) * 4;
+    if doff < 20 || l4.checked_add(doff)? > declared_end {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+        u16::from_be_bytes([tcp[14], tcp[15]]),
+    ))
+}
+
 /// #15947 (H29-02): extract (seq, ack, window, window_scale) — the scale
 /// is `Some` only when this segment is a SYN carrying a well-formed
 /// WSOPT (kind 3, length 3). The option walk mirrors

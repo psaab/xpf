@@ -411,7 +411,7 @@ impl SessionTable {
                 // #16042: the relayed SYN-ACK must ack THIS table's client
                 // SYN end, exactly as `handshake_expected_ack` would have
                 // required had the segment landed here.
-                if !Self::handshake_ack_valid(forward.tcp_peer_ack_end, relay.synack_ack) {
+                if !Self::handshake_ack_valid(forward.tcp_peer_ack_end(), relay.synack_ack) {
                     return false;
                 }
                 if let Some(entry) = self.entry_by_key_mut(forward_key) {
@@ -426,7 +426,7 @@ impl SessionTable {
                     // The SYN-ACK was never noted on this table: replace the
                     // install-time expectation with the real server SYN end
                     // for the later classic ACK check and companion window.
-                    entry.tcp_peer_ack_end = relay.server_ack_end;
+                    entry.set_tcp_peer_ack_end(relay.server_ack_end);
                     // #18528: mark the direction's SYN end as validated
                     // evidence. Until this table observes later server
                     // segments, it permits only the exact SYN-end ACK.

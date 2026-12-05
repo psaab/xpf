@@ -184,15 +184,37 @@ impl SessionTable {
         // downstream of the firewall). SYN-ACK gives ISN+1 here; a bare
         // SYN carries no meaningful ACK and is excluded.
         if crate::tcp_flags::has_ack(tcp_flags) {
-            let nat = self.entry_by_key(key).map(|e| e.decision.nat);
-            if let Some(nat) = nat {
-                let companion_key = reverse_session_key(key, nat);
-                if let Some(companion) = self.entry_by_key_mut(&companion_key) {
-                    if !companion.tcp_peer_rcv_nxt_seen
-                        || tcp_seq_after(ack, companion.tcp_peer_rcv_nxt)
-                    {
-                        companion.tcp_peer_rcv_nxt = ack;
-                        companion.tcp_peer_rcv_nxt_seen = true;
+            let resolved = self.record_by_key(key).map(|r| {
+                (
+                    r.key.clone(),
+                    r.entry.decision.nat,
+                    r.entry.tcp_ack_high_seen,
+                    r.entry.tcp_ack_high,
+                )
+            });
+            if let Some((canonical_key, nat, ack_high_seen, ack_high)) = resolved {
+                let target_ack = if ack_high_seen { ack_high } else { ack };
+                let companion_key = reverse_session_key(&canonical_key, nat);
+                if companion_key != canonical_key
+                    && let Some(companion) = self.entry_by_key_mut(&companion_key)
+                {
+                    // #19211 fold (Seat 1 MAJOR #1 + #2): sync companion's
+                    // `tcp_peer_rcv_nxt` directly from `entry`'s post-update
+                    // `tcp_ack_high` so >2 GiB cached progress cannot invert
+                    // against a stale `companion.tcp_peer_rcv_nxt`, and refuse
+                    // to advance past what `companion` actually sent.
+                    let within_sent = !companion.tcp_seq_seen
+                        || !tcp_seq_after(target_ack, companion.tcp_rcv_nxt);
+                    if within_sent {
+                        if ack_high_seen {
+                            companion.tcp_peer_rcv_nxt = target_ack;
+                            companion.tcp_peer_rcv_nxt_seen = true;
+                        } else if !companion.tcp_peer_rcv_nxt_seen
+                            || tcp_seq_after(target_ack, companion.tcp_peer_rcv_nxt)
+                        {
+                            companion.tcp_peer_rcv_nxt = target_ack;
+                            companion.tcp_peer_rcv_nxt_seen = true;
+                        }
                     }
                 }
             }
@@ -259,13 +281,13 @@ impl SessionTable {
         let nat = record.entry.decision.nat;
         let canonical = record.key.clone();
         if let Some(entry) = self.entry_by_key_mut(&canonical) {
-            entry.tcp_peer_ack_end = Some(end);
+            entry.set_tcp_peer_ack_end(Some(end));
         }
         let companion_key = reverse_session_key(&canonical, nat);
         if companion_key != canonical
             && let Some(entry) = self.entry_by_key_mut(&companion_key)
         {
-            entry.tcp_peer_ack_end = Some(end);
+            entry.set_tcp_peer_ack_end(Some(end));
         }
     }
     /// #16042 fold: the ack a handshake segment arriving on `key` must
@@ -295,7 +317,7 @@ impl SessionTable {
         // Non-counting resolver: a companion probe must never perturb
         // the #7919 lookup-miss counters on an ordinary hit.
         self.revalidation_record(&companion_key)
-            .and_then(|companion| companion.entry.tcp_peer_ack_end)
+            .and_then(|companion| companion.entry.tcp_peer_ack_end())
     }
     /// #16042: a SYN-ACK or completing-ACK segment promotes/completes
     /// only when its parsed ack equals the known expectation. Unknown
@@ -332,40 +354,63 @@ impl SessionTable {
     /// bit (exact required). Unknown when no sequence state is
     /// tracked, and for RST also until an endpoint ACK is observed.
     pub fn tcp_closing_seq_verdict(&self, key: &SessionKey, seq: u32, tcp_flags: u8) -> SeqVerdict {
-        let Some(entry) = self.entry_by_key(key) else { return SeqVerdict::Unknown };
+        let Some(record) = self.record_by_key(key) else {
+            return SeqVerdict::Unknown;
+        };
+        let entry = &record.entry;
         if !entry.tcp_seq_seen {
             return SeqVerdict::Unknown;
         }
+        let nat = entry.decision.nat;
+        let companion_key = reverse_session_key(&record.key, nat);
         if crate::tcp_flags::has_rst(tcp_flags) {
-            // #16040 fold (Opus): compare against the endpoint's
-            // tracked receive-next, not the observed send-end
-            // (`tcp_rcv_nxt`). Segments the firewall forwarded but
-            // that were lost downstream advanced the send-end, while
-            // the endpoint's rcv_nxt — and therefore the seq of a
-            // legitimate RST it later answers/aborts with — stayed
-            // behind; exact-vs-send-end dropped that RST and stranded
-            // downstream-loss recovery. The endpoint rcv_nxt is what
-            // `note_tcp_seq_scaled` records from the companion
-            // direction's ACK field (`tcp_peer_rcv_nxt`). Until any
-            // ACK has been observed there is no delivered-state
-            // evidence: Unknown (admitted), never a send-end guess.
-            if !entry.tcp_peer_rcv_nxt_seen {
+            // #16040 fold (Opus) + #19211 fold (Seat 1 MAJOR #1 + #2): compare
+            // against the endpoint's tracked receive-next, not the observed
+            // send-end (`tcp_rcv_nxt`). Forward flow-cache hits record their
+            // high-water ACK locally on `companion.tcp_ack_high` so the hot
+            // path pays zero companion lookup (#18533), leaving
+            // `entry.tcp_peer_rcv_nxt` frozen until a slow-path packet arrives.
+            // Treat `companion.tcp_ack_high` as strictly authoritative whenever
+            // present (avoiding 2 GiB wraparound inversion against a frozen
+            // `entry.tcp_peer_rcv_nxt`), while ignoring any ACK that exceeds
+            // what this direction actually sent (`entry.tcp_rcv_nxt`).
+            let (peer_rcv_nxt_seen, peer_rcv_nxt) = if companion_key != record.key
+                && let Some(companion) = self.entry_by_key_quiet(&companion_key)
+                && companion.tcp_ack_high_seen
+            {
+                if !entry.tcp_seq_seen || !tcp_seq_after(companion.tcp_ack_high, entry.tcp_rcv_nxt)
+                {
+                    (true, companion.tcp_ack_high)
+                } else if entry.tcp_peer_rcv_nxt_seen
+                    && !tcp_seq_after(entry.tcp_peer_rcv_nxt, entry.tcp_rcv_nxt)
+                {
+                    (true, entry.tcp_peer_rcv_nxt)
+                } else {
+                    (false, 0)
+                }
+            } else if entry.tcp_peer_rcv_nxt_seen
+                && (!entry.tcp_seq_seen
+                    || !tcp_seq_after(entry.tcp_peer_rcv_nxt, entry.tcp_rcv_nxt))
+            {
+                (true, entry.tcp_peer_rcv_nxt)
+            } else {
+                (false, 0)
+            };
+            if !peer_rcv_nxt_seen {
                 return SeqVerdict::Unknown;
             }
-            return if seq == entry.tcp_peer_rcv_nxt {
+            return if seq == peer_rcv_nxt {
                 SeqVerdict::Valid
             } else {
                 SeqVerdict::Invalid
             };
         }
-        let nat = entry.decision.nat;
-        let companion_key = reverse_session_key(key, nat);
         // The companion entry advertises the receive window governing
         // this direction. When no companion is tracked (half-open or
         // already reaped), fall back to the sender entry's own window —
         // the pre-fix behaviour — rather than failing open.
         let receiver_wnd = self
-            .entry_by_key(&companion_key)
+            .entry_by_key_quiet(&companion_key)
             .filter(|companion| companion.tcp_seq_seen)
             .map(|companion| companion.tcp_rcv_wnd)
             .unwrap_or(entry.tcp_rcv_wnd);
