@@ -938,6 +938,10 @@ pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     /// holding authority (marked on worker teardown/replay, cleared on publish,
     /// removal, demotion, or prewarm `SharedPromote` restore).
     pub(in crate::afxdp) unowned_local_authority: Arc<UnownedLocalAuthorityIndex>,
+    /// #19046: per-incarnation live packet-admission clocks (`forward_key ->
+    /// (session_id, Arc<LiveServedClock>)`), maintained under `shared_sessions`
+    /// on publish/remove/clear and read by the `#19063` restore close fence.
+    pub(in crate::afxdp) live_served_clocks: Arc<crate::session::LiveServedRegistry>,
 }
 
 /// #19147: what the shared store needs to release coordinator steering claims.
@@ -1021,6 +1025,7 @@ impl Default for SharedSessionOwnerRgIndexes {
             punt_seeds: Arc::new(crate::session::PuntSeedDirectory::new()),
             coordinator_steering: Arc::new(std::sync::OnceLock::new()),
             unowned_local_authority: Arc::new(UnownedLocalAuthorityIndex::default()),
+            live_served_clocks: Arc::new(crate::session::LiveServedRegistry::default()),
         }
     }
 }
@@ -1050,6 +1055,7 @@ impl SharedSessionOwnerRgIndexes {
         drop(served_aliases);
         crate::afxdp::shared_ops::lock_shared_recover(&self.session_id_keys).clear();
         self.unowned_local_authority.clear_under_shared_lock();
+        self.live_served_clocks.clear();
         // #19147: every coordinator claim stood for a shared entry just
         // cleared. Retire them all (no BPF delete; the rows linger unowned, as
         // `retire_workers` leaves worker rows), still under the shared lock so

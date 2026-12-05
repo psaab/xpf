@@ -417,6 +417,9 @@ impl crate::afxdp::Coordinator {
                     unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(
                         Arc::clone(&self.sessions.owner_rg_indexes.unowned_local_authority),
                     ),
+                    live_served_clocks: crate::afxdp::types::LiveServedRegistryHandle(Arc::clone(
+                        &self.sessions.owner_rg_indexes.live_served_clocks,
+                    )),
                 });
                 self.deferred_prewarm
                     .enqueue(crate::afxdp::ha::DeferredPrewarmJob {

@@ -250,6 +250,12 @@ mod pmech_directory;
 // #18562: node-wide read-only view of live #7770 punt seeds (embedded-ICMP
 // matcher only); maintained at this table's insert/remove choke points.
 mod punt_seed_directory;
+// #19046: per-incarnation live packet-admission clocks for the #19063 restore
+// close fence, maintained under `shared_sessions` and cached per slab handle.
+mod live_served;
+pub(crate) use live_served::{LiveServedRegistry, LiveServedSlot};
+#[cfg(test)]
+pub(crate) use live_served::LIVE_SERVED_THROTTLE_NS;
 pub(crate) mod pptp;
 pub(crate) mod pptp_control;
 // #7188: `WireDiscriminator` is exported alongside the class enum because the
@@ -2245,6 +2251,11 @@ struct ProbeUndo {
     /// restores them exactly instead of leaving Established evidence
     /// behind. Bounded fixed array, no heap allocation on the probe path.
     stamp_snapshots: [Option<(SessionKey, Option<(u8, u64)>)>; PROBE_UNDO_STAMP_SLOTS],
+    /// #19046: deferred live-served admission stamp `(handle, session_id, now_ns)`
+    /// withheld while a cached output-filter/policer drop is still possible;
+    /// applied on admission in `emit_probe_hit_state_update` and discarded on
+    /// `rollback_dropped_probe_hit`.
+    deferred_live_served: Option<(usize, u64, u64)>,
 }
 
 impl ProbeUndo {
@@ -2793,6 +2804,15 @@ pub(crate) struct SessionTable {
     /// Bounded by this worker's held restored copies; dropped with the row
     /// in `remove_entry` and on any keep-alive.
     promote_fence_holds: SeededKeyMap<PromoteFenceHold>,
+    /// #19046: node-wide per-incarnation live packet-admission clock registry,
+    /// shared across all workers on this node. Attached once at worker startup
+    /// (`set_live_served_registry`) and on prewarm/promote.
+    live_served_registry: Option<std::sync::Arc<LiveServedRegistry>>,
+    /// #19046: slab-handle-indexed cache of live-served clocks parallel to
+    /// `entries` (empty when no tracked incarnations are installed). Packet
+    /// admission indexes directly by handle with zero `SessionKey` hashes and
+    /// zero locks.
+    live_served_slots: Vec<Option<LiveServedSlot>>,
     /// #19063 cell seam: shared-row reads made by the restore fence.
     #[cfg(test)]
     promote_fence_shared_reads: u64,
@@ -3024,6 +3044,8 @@ impl SessionTable {
             probe_cost_probes: ProbeCostProbes::default(),
             ct_slice_emit_marks: HashMap::with_hasher(state.clone()),
             promote_fence_holds: HashMap::with_hasher(state),
+            live_served_registry: None,
+            live_served_slots: Vec::new(),
             #[cfg(test)]
             promote_fence_shared_reads: 0,
             // #4915: monotonic session-id counter starts at 1 (0 = "unknown"
@@ -3146,6 +3168,99 @@ impl SessionTable {
     /// cross-worker fallback (`icmp_embed/nat_match_v4.rs` / `_v6.rs`).
     pub(crate) fn punt_seed_directory(&self) -> &PuntSeedDirectory {
         &self.punt_seeds
+    }
+
+    /// #19046: share the node's live-served clock registry with this table.
+    /// Called once at worker startup (`worker_loop`).
+    pub(crate) fn set_live_served_registry(&mut self, registry: std::sync::Arc<LiveServedRegistry>) {
+        self.live_served_registry = Some(registry);
+    }
+
+    /// #19046: attach the node's live-served clock registry if this table does
+    /// not yet hold one (used by prewarm/promote/materialize so unit fixtures
+    /// that skip `worker_loop` still connect to the shared clocks).
+    pub(crate) fn ensure_live_served_registry(
+        &mut self,
+        registry: std::sync::Arc<LiveServedRegistry>,
+    ) {
+        if self.live_served_registry.is_none() {
+            self.live_served_registry = Some(registry);
+        }
+    }
+
+    /// #19046: synchronize `key`'s slab handle with the node's live-served
+    /// registry (if installed). Quiet lookup: an absent key never moves the
+    /// `#7919` packet-path lookup miss counters.
+    pub(crate) fn attach_live_served_from_registry(&mut self, key: &SessionKey) {
+        if let Some(&handle) = self.key_to_handle.get(key) {
+            self.sync_live_served_slot_for_handle(handle as usize);
+        }
+    }
+
+    #[inline]
+    fn clear_live_served_slot(&mut self, handle: usize) {
+        if let Some(slot) = self.live_served_slots.get_mut(handle) {
+            *slot = None;
+        }
+    }
+
+    /// #19046: synchronize the handle-indexed live-served slot for `handle` with
+    /// `live_served_registry`. Fast-paths out with zero lock acquisitions when
+    /// no registry is installed or no tracked incarnations exist.
+    fn sync_live_served_slot_for_handle(&mut self, handle: usize) {
+        let Some(registry) = self.live_served_registry.as_ref() else {
+            self.clear_live_served_slot(handle);
+            return;
+        };
+        if !registry.has_any() {
+            self.clear_live_served_slot(handle);
+            return;
+        }
+        let (forward_key, session_id) = match self.entries.get(handle) {
+            Some(record) if record.entry.session_id != 0 => {
+                let fwd = if record.entry.metadata.is_reverse {
+                    reverse_session_key(&record.key, record.entry.decision.nat)
+                } else {
+                    record.key.clone()
+                };
+                (fwd, record.entry.session_id)
+            }
+            _ => {
+                self.clear_live_served_slot(handle);
+                return;
+            }
+        };
+        let Some(clock) = registry.get_for_incarnation(&forward_key, session_id) else {
+            self.clear_live_served_slot(handle);
+            return;
+        };
+        if handle >= self.live_served_slots.len() {
+            self.live_served_slots.resize_with(handle + 1, || None);
+        }
+        if let Some(existing) = self.live_served_slots[handle].as_mut()
+            && existing.session_id == session_id
+            && std::sync::Arc::ptr_eq(&existing.clock, &clock)
+        {
+            return;
+        }
+        self.live_served_slots[handle] = Some(LiveServedSlot {
+            session_id,
+            clock,
+            last_stamped_ns: 0,
+        });
+    }
+
+    /// #19046: record an admitted non-terminal packet on `handle` into its
+    /// shared per-incarnation clock (if attached and matching `session_id`).
+    /// O(1) slice index: zero `SessionKey` hashes, zero locks, amortized <= 4
+    /// atomic writes/sec per flow.
+    #[inline]
+    fn note_live_served_handle(&mut self, handle: usize, session_id: u64, now_ns: u64) {
+        if let Some(Some(slot)) = self.live_served_slots.get_mut(handle)
+            && slot.session_id == session_id
+        {
+            slot.note_packet(now_ns);
+        }
     }
 
     /// #18562: a directory row is a snapshot taken at insert. Every in-place
@@ -4486,6 +4601,8 @@ impl SessionTable {
                 record.entry.created_ns,
             );
         }
+        let live_served_eligible = record.entry.origin == SessionOrigin::SharedPromote
+            || record.entry.origin.is_peer_synced();
         let raw = self.entries.insert(record);
         let handle: u32 = raw.try_into().expect("slab handle exceeds u32");
         if let Some(key) = opening_key {
@@ -4500,6 +4617,14 @@ impl SessionTable {
         // a slightly-high one is merely a few wasted vacant visits.
         if raw + 1 > self.slot_high_watermark {
             self.slot_high_watermark = raw + 1;
+        }
+        // #19046: only sync with the node-wide live-served registry for
+        // `SharedPromote` / peer-synced installs; ordinary local new-flow
+        // inserts just clear any stale slot without taking the registry mutex.
+        if live_served_eligible {
+            self.sync_live_served_slot_for_handle(raw);
+        } else {
+            self.clear_live_served_slot(raw);
         }
         raw
     }
@@ -4565,16 +4690,21 @@ impl SessionTable {
         self.record_by_key_quiet(key).map(|r| &r.entry)
     }
 
-    /// Mutable twin of `record_by_key`, with the identical direct/alias
-    /// resolution and stale-handle validation.
+    /// Mutable twin of `record_by_key`, returning the slab handle alongside
+    /// the matched record so callers can index handle-keyed side tables
+    /// (`live_served_slots`) without re-hashing `key`.
     #[inline]
-    fn record_by_key_mut(&mut self, key: &SessionKey) -> Option<&mut SessionRecord> {
+    fn record_by_key_mut_with_handle(
+        &mut self,
+        key: &SessionKey,
+    ) -> Option<(usize, &mut SessionRecord)> {
         let Some((handle, via_alias)) = self.resolve_lookup_handle(key) else {
             self.lookup_miss_no_handle
                 .fetch_add(1, AtomicOrdering::Relaxed);
             return None;
         };
-        let Some(record) = self.entries.get_mut(handle as usize) else {
+        let handle = handle as usize;
+        let Some(record) = self.entries.get_mut(handle) else {
             self.lookup_miss_stale_handle
                 .fetch_add(1, AtomicOrdering::Relaxed);
             return None;
@@ -4584,7 +4714,14 @@ impl SessionTable {
                 .fetch_add(1, AtomicOrdering::Relaxed);
             return None;
         }
-        Some(record)
+        Some((handle, record))
+    }
+
+    /// Mutable twin of `record_by_key`, with the identical direct/alias
+    /// resolution and stale-handle validation.
+    #[inline]
+    fn record_by_key_mut(&mut self, key: &SessionKey) -> Option<&mut SessionRecord> {
+        self.record_by_key_mut_with_handle(key).map(|(_, record)| record)
     }
 
     /// #7919 TEST SEAM: point `key` at `handle` in the key index, bypassing
@@ -5428,7 +5565,11 @@ impl SessionTable {
             match self.pending_probe_undo.as_slice() {
                 [] => return,
                 [only] if only.canonical_key == *key => {
+                    let deferred_live = only.deferred_live_served;
                     self.pending_probe_undo.clear();
+                    if let Some((handle, session_id, now_ns)) = deferred_live {
+                        self.note_live_served_handle(handle, session_id, now_ns);
+                    }
                     return;
                 }
                 _ => {}
@@ -5445,8 +5586,20 @@ impl SessionTable {
             .revalidation_record(key)
             .map(|record| record.key.clone())
             .unwrap_or_else(|| key.clone());
-        self.pending_probe_undo
-            .retain(|u| u.canonical_key != canonical);
+        let mut admitted_live: Option<(usize, u64, u64)> = None;
+        self.pending_probe_undo.retain(|u| {
+            if u.canonical_key == canonical {
+                if u.deferred_live_served.is_some() {
+                    admitted_live = u.deferred_live_served;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if let Some((handle, session_id, now_ns)) = admitted_live {
+            self.note_live_served_handle(handle, session_id, now_ns);
+        }
         // Round-3: an intervening admitted flow must not discard another
         // flow's deferred transition. Only consume the pending record when
         // it belongs to this key; a mismatching admission leaves it for
@@ -5702,9 +5855,12 @@ impl SessionTable {
         // added just before its first write (see `ProbeUndo`). The probed
         // record's direction and NAT are kept for the completion capture.
         let mut probe_undo: Option<ProbeUndo> = None;
+        let mut live_served_target: Option<(usize, u64)> = None;
+        let mut probed_reverse_live: Option<(usize, u64)> = None;
+        let packet_is_rst = matches!(key.protocol, PROTO_TCP) && has_rst(tcp_flags);
         let ((probed_is_reverse, probed_nat), ack_validation_candidate) =
-            match self.record_by_key_mut(key) {
-            Some(record) => {
+            match self.record_by_key_mut_with_handle(key) {
+            Some((probed_handle, record)) => {
                 // #19173: the cache entry was seeded from ONE incarnation of
                 // this key's record. A same-key replacement (UpsertSynced,
                 // UpsertLocal, a local reinstall) stamps a new install epoch
@@ -5731,8 +5887,11 @@ impl SessionTable {
                         companion: None,
                         shed: None,
                         stamp_snapshots: [None, None],
+                        deferred_live_served: None,
                     });
                 }
+                let entry_non_terminal =
+                    !packet_is_rst && !entry.reset && !(entry.fin_own && entry.fin_peer);
                 let age = now_ns.saturating_sub(entry.last_seen_ns);
                 if age > entry.expires_after_ns {
                     // #16223: this half idle-crossed, but a live
@@ -5745,6 +5904,13 @@ impl SessionTable {
                 // The cache probe precedes optional output admission; its undo
                 // snapshot restores this stamp if a later filter/policer drops.
                 entry.last_packet_seen_ns = now_ns;
+                if entry_non_terminal {
+                    if !entry.metadata.is_reverse {
+                        live_served_target = Some((probed_handle, entry.session_id));
+                    } else {
+                        probed_reverse_live = Some((probed_handle, entry.session_id));
+                    }
+                }
                 // #18520: a live cache hit on this table. Stored only on
                 // change: a steady-state hit on a reverse row is otherwise
                 // read-only (accounting folds onto the forward row), and an
@@ -5965,11 +6131,20 @@ impl SessionTable {
                 .entry_by_key(&matched_key)
                 .map(|entry| entry.metadata.ingress_zone)
                 .and_then(|zone| self.opening_override_for(zone));
-            if let Some(entry) = self.entry_by_key_mut(&matched_key) {
+            if let Some((completed_handle, record)) =
+                self.record_by_key_mut_with_handle(&matched_key)
+            {
+                let entry = &mut record.entry;
                 entry.established = true;
                 entry.handshake_pending = false;
                 entry.syn_ack_first = false;
                 entry.last_seen_ns = now_ns;
+                if companion_crossed {
+                    entry.last_packet_seen_ns = now_ns;
+                    if !packet_is_rst && !entry.reset && !(entry.fin_own && entry.fin_peer) {
+                        live_served_target = Some((completed_handle, entry.session_id));
+                    }
+                }
                 entry.expires_after_ns = session_timeout_ns(
                     matched_key.protocol,
                     tcp_flags,
@@ -6116,7 +6291,7 @@ impl SessionTable {
         if let Some((record_key, nat)) = reverse_fold {
             let mut stamped: Option<(SessionKey, u8, u64)> = None;
             let fwd_key = reverse_session_key(&record_key, nat);
-            if let Some(record) = self.record_by_key_mut(&fwd_key) {
+            if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle(&fwd_key) {
                 // #18533: the forward companion's pre-charge state, from the
                 // borrow that charges it (no extra lookup). Skipped when a
                 // completion already captured it (that copy is the pre-probe
@@ -6146,11 +6321,24 @@ impl SessionTable {
                     entry.tcp_peer_rcv_nxt = hit_seq.ack;
                     entry.tcp_peer_rcv_nxt_seen = true;
                 }
+                // #19046: gate forward-fold live-served stamping on the probed
+                // reverse row being non-terminal AND matching the forward
+                // incarnation's session_id (blocks ABA incarnation leakage and
+                // terminal reverse stragglers).
+                if record.key == fwd_key
+                    && !packet_is_rst
+                    && !entry.reset
+                    && !(entry.fin_own && entry.fin_peer)
+                    && probed_reverse_live.is_some_and(|(_, rev_id)| rev_id == entry.session_id)
+                {
+                    live_served_target = Some((fwd_handle, entry.session_id));
+                }
                 let wire = entry.tcp_handshake_state_wire(fwd_key.protocol);
                 stamped = Some((fwd_key.clone(), wire, entry.counters.rev_packets));
             } else if let Some(entry) = self.entry_by_key_mut(key) {
                 entry.counters.account(true, len);
                 entry.observed_tcp_flags |= tcp_flags;
+                live_served_target = probed_reverse_live;
             }
             if let Some((forward_key, wire, rev)) = stamped {
                 // #18533: one stamp lookup, returning its pre-write value
@@ -6161,13 +6349,17 @@ impl SessionTable {
                 }
             }
         }
-        if let Some(undo) = probe_undo {
+        if let Some(mut undo) = probe_undo {
+            undo.deferred_live_served =
+                live_served_target.map(|(handle, session_id)| (handle, session_id, now_ns));
             self.pending_probe_undo
                 .retain(|u| u.canonical_key != undo.canonical_key);
             if self.pending_probe_undo.len() >= 64 {
                 self.pending_probe_undo.remove(0);
             }
             self.pending_probe_undo.push(undo);
+        } else if let Some((handle, session_id)) = live_served_target {
+            self.note_live_served_handle(handle, session_id, now_ns);
         }
         ProbeHitVerdict::Live
     }
@@ -6481,9 +6673,13 @@ impl SessionTable {
         // the `fwd` counters under this one `&mut record` borrow. For the
         // REVERSE case, snapshot the (Copy) bits needed to recover the forward
         // tuple and fall out of this borrow before the second resolve.
-        let (record_key, nat) = match self.record_by_key_mut(key) {
-            Some(record) => {
+        let packet_is_rst = matches!(key.protocol, PROTO_TCP) && has_rst(tcp_flags);
+        let (record_key, nat, rev_live) = match self.record_by_key_mut_with_handle(key) {
+            Some((probed_handle, record)) => {
                 record.entry.last_packet_seen_ns = packet_seen_ns;
+                let non_terminal = !packet_is_rst
+                    && !record.entry.reset
+                    && !(record.entry.fin_own && record.entry.fin_peer);
                 if !record.entry.metadata.is_reverse {
                     // Forward packet → forward entry. Bump `fwd` in place and
                     // stamp the forward-direction ToS + OR the TCP flags.
@@ -6501,18 +6697,26 @@ impl SessionTable {
                     }
                     record.entry.observed_tos = dscp << 2;
                     record.entry.observed_tcp_flags |= tcp_flags;
+                    let live_session_id = non_terminal.then_some(record.entry.session_id);
                     // #16223: an admitted forward hit on a promoted pair
                     // restamps the node-level served evidence so sibling
                     // replica tables / GC consult live serving counters.
                     let rev = record.entry.counters.rev_packets;
                     let wire = record.entry.tcp_handshake_state_wire(key.protocol);
                     let forward_key = record.key.clone();
+                    if let Some(session_id) = live_session_id {
+                        self.note_live_served_handle(probed_handle, session_id, packet_seen_ns);
+                    }
                     if rev > 0 {
                         self.note_node_served_handshake(&forward_key, wire, rev);
                     }
                     return;
                 }
-                (record.key.clone(), record.entry.decision.nat)
+                (
+                    record.key.clone(),
+                    record.entry.decision.nat,
+                    non_terminal.then_some((probed_handle, record.entry.session_id)),
+                )
             }
             None => return,
         };
@@ -6522,7 +6726,9 @@ impl SessionTable {
         // so the cumulative tcpControlBits reflects both half-flows.
         let fwd_key = reverse_session_key(&record_key, nat);
         let mut stamped: Option<(SessionKey, u8, u64)> = None;
-        if let Some(entry) = self.entry_by_key_mut(&fwd_key) {
+        let mut live_served_target: Option<(usize, u64)> = None;
+        if let Some((fwd_handle, record)) = self.record_by_key_mut_with_handle(&fwd_key) {
+            let entry = &mut record.entry;
             entry.counters.account(true, len);
             // #16489: closing packet accounted after its lookup — fold
             // into the baseline (see the forward arm).
@@ -6533,6 +6739,18 @@ impl SessionTable {
                     .saturating_add(entry.counters.rev_packets);
             }
             entry.observed_tcp_flags |= tcp_flags;
+            // #19046: gate forward-fold live-served stamping on the probed
+            // reverse row being non-terminal AND matching the forward
+            // incarnation's session_id (blocks ABA incarnation leakage and
+            // terminal reverse stragglers).
+            if record.key == fwd_key
+                && !packet_is_rst
+                && !entry.reset
+                && !(entry.fin_own && entry.fin_peer)
+                && rev_live.is_some_and(|(_, rev_id)| rev_id == entry.session_id)
+            {
+                live_served_target = Some((fwd_handle, entry.session_id));
+            }
             let wire = entry.tcp_handshake_state_wire(fwd_key.protocol);
             stamped = Some((fwd_key.clone(), wire, entry.counters.rev_packets));
         } else if let Some(entry) = self.entry_by_key_mut(key) {
@@ -6540,6 +6758,10 @@ impl SessionTable {
             // the reverse entry so the count is not silently dropped.
             entry.counters.account(true, len);
             entry.observed_tcp_flags |= tcp_flags;
+            live_served_target = rev_live;
+        }
+        if let Some((handle, session_id)) = live_served_target {
+            self.note_live_served_handle(handle, session_id, packet_seen_ns);
         }
         if let Some((forward_key, wire, rev)) = stamped {
             self.note_node_served_handshake(&forward_key, wire, rev);
@@ -7806,6 +8028,21 @@ impl SessionTable {
             }
         };
         self.finish_refresh_in_place(key, handle, decision, metadata, now_ns, tail);
+        // #19046: keep the handle's live-served slot synchronized across
+        // in-place refreshes (including clearing a detached slot once the
+        // registry empties, while skipping locks for local rows with no slot).
+        let handle_idx = handle as usize;
+        let has_slot = self
+            .live_served_slots
+            .get(handle_idx)
+            .is_some_and(Option::is_some);
+        let live_eligible = self.entries.get(handle_idx).is_some_and(|record| {
+            record.entry.origin == SessionOrigin::SharedPromote
+                || record.entry.origin.is_peer_synced()
+        });
+        if live_eligible || has_slot {
+            self.sync_live_served_slot_for_handle(handle_idx);
+        }
         // Emit open delta when promoting a peer-synced entry to local
         if let Some(origin) = promote_origin {
             // #3122/#10310: a counted peer import -> local promote is
@@ -8927,6 +9164,7 @@ impl SessionTable {
                 .retire(key, self.punt_seed_table_token, removed_session_id);
         }
         // Only AFTER all indices are clean, return slot to slab.
+        self.clear_live_served_slot(handle as usize);
         let record = self.entries.remove(handle as usize);
         // #2134/#3122/#10310/#10985: decrement the matching zone/IP count
         // for a removed counted session (success path ONLY — the two early

@@ -157,6 +157,12 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
                 shared_owner_rg_indexes
                     .unowned_local_authority
                     .remove_under_shared_lock(&key);
+                // #19046: demoted to peer-synced `SyncImport`, detach any
+                // live-served clock so standby RGs release entries and restore
+                // `!has_any()`.
+                if !entry.metadata.is_reverse {
+                    shared_owner_rg_indexes.live_served_clocks.remove(&key);
+                }
                 demoted_entries.push((previous, entry.clone()));
             }
         }
@@ -805,6 +811,9 @@ pub(in crate::afxdp) fn prewarm_reverse_synced_sessions_for_owner_rgs(
         shared: SharedSessionsHandle(Arc::clone(shared_sessions)),
         unowned_local_authority: crate::afxdp::types::UnownedLocalAuthorityHandle(Arc::clone(
             &shared_owner_rg_indexes.unowned_local_authority,
+        )),
+        live_served_clocks: crate::afxdp::types::LiveServedRegistryHandle(Arc::clone(
+            &shared_owner_rg_indexes.live_served_clocks,
         )),
     });
     let _ = enqueue_prewarm_keys_for_workers(outcome.deferred_keys, &workers, context, None, None);

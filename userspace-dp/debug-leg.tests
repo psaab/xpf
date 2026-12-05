@@ -2588,7 +2588,10 @@ xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::a_delayed_
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::a_half_closed_session_served_on_another_worker_never_closes_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::an_idle_restored_session_closes_after_the_hold_and_leaves_nothing_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::an_unknown_id_never_bridges_last_served_into_another_session_19063
+xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::evidence_published_after_the_hold_still_keeps_the_session_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::republication_keeps_last_served_per_incarnation_19063
+xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restore_fence_19046_tests::incarnation_replacement_and_non_promote_detach_live_served_clock_19046
+xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restore_fence_19046_tests::reverse_fold_rejects_aba_incarnation_mismatch_and_terminal_reverse_19046
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restored_copies_never_close_a_session_another_worker_serves_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restored_copies_never_close_a_session_served_only_in_reverse_19063
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restored_copies_never_close_a_v6_session_another_worker_serves_19063

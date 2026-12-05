@@ -578,6 +578,24 @@ fn publish_shared_session_inner(
         shared_owner_rg_indexes
             .unowned_local_authority
             .remove_under_shared_lock(&entry.key);
+        // #19046: maintain per-incarnation live packet-admission clocks under
+        // `shared_sessions` lock (leaf lock; skips fresh non-`SharedPromote`
+        // rows completely and detaches any replaced forward clock).
+        if !entry.metadata.is_reverse {
+            if entry.origin == SessionOrigin::SharedPromote || previous.is_some() {
+                shared_owner_rg_indexes.live_served_clocks.publish_forward(
+                    &entry.key,
+                    entry.session_id,
+                    entry.origin,
+                    entry.last_served_ns,
+                );
+            }
+        } else if previous
+            .as_ref()
+            .is_some_and(|existing| !existing.metadata.is_reverse)
+        {
+            shared_owner_rg_indexes.live_served_clocks.remove(&entry.key);
+        }
         let previous_owner_rg = previous
             .as_ref()
             .map(|existing| existing.metadata.owner_rg_id);
@@ -1027,6 +1045,11 @@ pub(in crate::afxdp) fn remove_shared_session_if(
     shared_owner_rg_indexes
         .unowned_local_authority
         .remove_under_shared_lock(key);
+    // #19046: detach any per-incarnation live-served clock for a removed or
+    // absent forward row (reverse rows never own a clock under their own key).
+    if removed_entry.as_ref().is_none_or(|e| !e.metadata.is_reverse) {
+        shared_owner_rg_indexes.live_served_clocks.remove(key);
+    }
     if let Some(entry) = removed_entry.as_ref() {
         {
             let mut served_aliases =

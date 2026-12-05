@@ -168,10 +168,11 @@ pub(crate) struct ExpireHaContext<'a> {
     /// its owner RG (the restore fence). Production:
     /// `afxdp::shared_ops::shared_row_identity`; `None` = no shared row.
     pub(crate) shared_row: &'a dyn Fn(&SessionKey) -> Option<SharedRowIdentity>,
-    /// #19063: the estimated publication lag of the shared serving evidence
-    /// (the worker's slab-based ct-slice restamp cadence). The fence holds an
-    /// idle-looking restored copy this long plus one GC interval before its
-    /// ordinary expiry Close. An ESTIMATE, not a bound (session/README.md).
+    /// #19063 / #19046: the hold duration (`fence_evidence_cadence_ns` +
+    /// `SESSION_GC_INTERVAL_NS` >= 1 s). With `#19046`, serving evidence is
+    /// tied directly to packet admission via `LiveServedRegistry` (throttled
+    /// to 250 ms < 1 s), closing the publication-lag window while retaining
+    /// the ct-slice cadence hold as a backstop.
     pub(crate) fence_evidence_cadence_ns: u64,
 }
 
@@ -184,8 +185,8 @@ pub(crate) struct SharedRowIdentity {
     /// workers that restamp it).
     pub(crate) packets: u64,
     /// Newest packet time, in either direction, at which any worker on this
-    /// node served THIS incarnation (`SyncedSessionEntry::last_served_ns`).
-    /// 0 = never stamped.
+    /// node served THIS incarnation — the max of `SyncedSessionEntry::last_served_ns`
+    /// and the `#19046` admission-tied `LiveServedClock`. 0 = never stamped.
     pub(crate) last_served_ns: u64,
 }
 

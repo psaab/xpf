@@ -445,20 +445,28 @@ pub(in crate::afxdp) fn restamp_shared_last_served_batch(
     }
 }
 
-/// #19063: the restore fence's shared-row read: the primary row under
+/// #19063 / #19046: the restore fence's shared-row read: the primary row under
 /// exactly `key` (one keyed lookup, any protocol), as its session id,
-/// max-merged `fwd+rev` counters and `last_served_ns`. Called only for an
-/// expiring forward `SharedPromote` copy (GC pass, cold).
+/// max-merged `fwd+rev` counters, and newest serving timestamp across both the
+/// ct-slice published `last_served_ns` and the `#19046` per-incarnation live
+/// packet-admission clock (`live_served_clocks`). Called only for an expiring
+/// forward `SharedPromote` copy (GC pass, cold).
 pub(in crate::afxdp) fn shared_row_identity(
     shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
     key: &SessionKey,
 ) -> Option<crate::session::SharedRowIdentity> {
     lock_shared_recover(shared_sessions)
         .get(key)
-        .map(|entry| crate::session::SharedRowIdentity {
-            session_id: entry.session_id,
-            packets: entry.fwd_packets.saturating_add(entry.rev_packets),
-            last_served_ns: entry.last_served_ns,
+        .map(|entry| {
+            let live_served_ns = shared_owner_rg_indexes
+                .live_served_clocks
+                .read_for_incarnation(key, entry.session_id);
+            crate::session::SharedRowIdentity {
+                session_id: entry.session_id,
+                packets: entry.fwd_packets.saturating_add(entry.rev_packets),
+                last_served_ns: entry.last_served_ns.max(live_served_ns),
+            }
         })
 }
 

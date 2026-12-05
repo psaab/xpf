@@ -1025,6 +1025,17 @@ fn promote_synced_session_with_conntrack(
         synced_row_incarnation(sessions, shared.sessions, key)
     };
     if incarnation != SyncedRowIncarnation::Current {
+        // #19046: a sibling already promoted this incarnation to `SharedPromote`
+        // while our replicated `UpsertLocal` is still in flight; attach to its
+        // live-served clock immediately so traffic served here is visible to the
+        // restore fence without waiting for ct-slice publication.
+        if incarnation == SyncedRowIncarnation::SharedLocal {
+            sessions.ensure_live_served_registry(Arc::clone(
+                &shared.owner_rg_indexes.live_served_clocks,
+            ));
+            sessions.attach_live_served_from_registry(key);
+            sessions.attach_live_served_from_registry(&companion_key);
+        }
         return (promoted, SyncedPromotion::NotCurrent(incarnation));
     }
     // #18552 (B1): a reverse hit promotes its forward F too, when F is ours
@@ -1245,6 +1256,11 @@ fn promote_synced_session_with_conntrack(
             forward_entry,
         );
     }
+    // #19046: `publish_shared_session` just registered the `SharedPromote`
+    // incarnation's live-served clock; bind this worker's promoted row(s) to it.
+    sessions.ensure_live_served_registry(Arc::clone(&shared.owner_rg_indexes.live_served_clocks));
+    sessions.attach_live_served_from_registry(key);
+    sessions.attach_live_served_from_registry(&companion_key);
     #[cfg(test)]
     run_promote_before_fanout_hook();
     replicate_session_upsert(shared.peer_worker_commands, shared.worker_commands_by_id, &promoted_entry);

@@ -55,6 +55,11 @@ are covered by the last bullet):
   - `reverse_canonical_key` — reverse direction (tuple swapped); NAT ignored (`_nat`, canonical pre-NAT tuple); routing domain ZEROED (reverse-match index).
   - `reverse_session_key` — reverse direction (tuple swapped, callable in either direction with that direction's decision); NAT applied (incl. NAT64 family/proto translation); routing domain PRESERVED.
   - `reverse_match_key` — no direction change and no NAT; probe normalization only — routing domain ZEROED so an arriving reply can probe a reverse-match index.
+- `live_served.rs` — #19046 per-incarnation live packet-admission clocks
+  (`LiveServedClock`, `LiveServedSlot`, `LiveServedRegistry`) for the #19063
+  restore close fence: lock-free, handle-indexed, 250 ms throttled admission
+  timestamps closing the ct-slice publication-lag window with zero
+  `SessionEntry` growth and zero extra hot-path `SessionKey` hashes.
 - `lookup.rs` — forward/reverse tuple match read path: the `lookup`
   family (primary + NAT-translated-reverse alias), the NAT/wire reverse
   finders (`find_forward_nat_match` / `find_forward_wire_match`), the
@@ -2367,7 +2372,7 @@ other copies AGE one window after the activation re-stamp.
 |---|---|---|
 | 1 | this copy served inside its window, in either direction (`packet_counts_and_last_packet_seen_for`: the newer of the forward copy's and its reverse half's packet time) | keep, re-stamped to that time. First, so no shared-row state can override local service. |
 | 2 | no shared primary row under exactly this key, or it names another session id | ordinary AGE + expiry Close (master's path) |
-| 3 | any worker of this node served THIS incarnation inside the window (`SyncedSessionEntry::last_served_ns`) | keep, re-stamped to that time |
+| 3 | any worker of this node served THIS incarnation inside the window (`max(SyncedSessionEntry::last_served_ns, LiveServedRegistry::read_for_incarnation)` — #19046 ties serving evidence directly to packet admission) | keep, re-stamped to that time |
 | 4 | otherwise, no valid hold | hold for `fence_evidence_cadence_ns` + one GC interval (about 14 s at the default slab) |
 | 5 | the hold has not ended | defer to its end |
 | 6 | the hold ended, and the evidence (`last_served_ns` included) changed | hold again on the new evidence |
@@ -2435,10 +2440,34 @@ other copies AGE one window after the activation re-stamp.
   - **Residual:** TCP stragglers of an old connection after its 5-tuple is
     reused arrive on the same `R`. The wire cannot tell them apart, as for
     `account_packet`. They stop after about 2MSL.
-- **Who stamps it.** `last_served_ns` is set by every worker's ct-slice
-  restamp, the minting worker included, through both
-  `restamp_shared_packet_counts_batch` and the single-pair
-  `restamp_shared_packet_counts`.
+- **Who stamps it.** `last_served_ns` is fed by two complementary writers:
+  - **Packet admission (#19046, `session/live_served.rs`):** every tracked
+    `SharedPromote` forward incarnation `(forward_key, session_id)` (non-zero id)
+    owns one `Arc<LiveServedClock>` (`AtomicU64`) in
+    `SharedSessionOwnerRgIndexes::live_served_clocks` (maintained as a leaf
+    lock under `shared_sessions` on publish/remove/clear). Worker
+    `SessionTable`s cache `Option<LiveServedSlot>` in a slab-handle-indexed
+    side vector (`live_served_slots`) — zero `SessionEntry` growth (pinned at
+    648 B by `#18722`), zero extra `SessionKey` hashes on `#18533` established
+    cache hits, zero hot-path locks. Non-terminal packet admission (slow-path
+    `account_packet_at` and flow-cache `probe_hit_inner` / admitted
+    `emit_probe_hit_state_update`; dropped/rolled-back hits and terminal
+    RST/TIME_WAIT rows do not stamp) compares `now_ns - last_stamped_ns` in
+    worker-private memory and performs at most one `fetch_max(..., Release)`
+    per `LIVE_SERVED_THROTTLE_NS` (250 ms) per flow, and always immediately on
+    the first admitted packet (`last_stamped_ns == 0`). `shared_row_identity`
+    merges `entry.last_served_ns.max(live_served_ns)` (`Acquire`). Because the
+    restore fence's minimum hold is `fence_evidence_cadence_ns +
+    SESSION_GC_INTERVAL_NS` (>= 1 s, ~14 s in production) > 250 ms and a hold
+    only closes when `hold.seen == shared` (any raise in `last_served_ns`
+    forces `KeepAlive` or a fresh `Defer`, even when `window < hold`), a packet
+    admitted during a hold prevents `Close` immediately and any packet
+    throttled before a hold (`t_pkt < t_pub + 250 ms`) has already aged past
+    `window` before the hold can end.
+  - **ct-slice restamp (#19063 backstop):** every worker's ct-slice restamp,
+    the minting worker included, through both
+    `restamp_shared_packet_counts_batch` and the single-pair
+    `restamp_shared_packet_counts` (plus `ct_slice_last_served_extras`).
 - **What a restamp carries:** the source copy's either-direction packet
   time, the same pair max as above, and its session id.
 - **Reverse service** reaches it through that packet TIME. The counter fold
@@ -2467,14 +2496,11 @@ other copies AGE one window after the activation re-stamp.
 **Guarantees (node-local).**
 - **No live close on this node.** A restored copy does not close an
   incarnation that a worker of this node served, in either direction,
-  within the copy's window, up to the evidence-publication assumption.
-  Exceptions:
-  - **#19046 class.** The hold is an ESTIMATE of node-wide publication lag.
-    It is the closing worker's slab-based cadence, which
-    `afxdp/worker/loop_body/slice_pacing.rs` calls a baseline, not a bound.
-    Unequal worker cadences, a pending stage/count traversal, pathological
-    alias fan-out or a stalled publisher can each publish a served packet
-    after the hold ends.
+  within the copy's window. **#19046 (closed):** tying serving evidence to
+  packet admission via the per-incarnation `LiveServedClock` closes the
+  publication-lag window completely — a single packet admitted on another
+  worker right before hold end is visible immediately even if that worker's
+  ct-slice restamp lags behind the hold. Remaining exceptions:
   - **The shared primary row is absent, or names another session**
     (Codex review of 9a599d0900, P2c). Cross-worker protection needs a
     discoverable primary shared row for THIS incarnation at the decision.
@@ -2513,9 +2539,14 @@ other copies AGE one window after the activation re-stamp.
   for `owner_rg > 0`). The fence adds no producer: every Close it lets
   through is one master's expiry emits on the same row.
 
-**Cells.** `afxdp/worker/loop_body/restore_fence_19063_tests.rs`. Two cells
-are `#[ignore]`d with the CORRECT assertion: the #19046-class residual, and
-the forward-resume record loss (#19068).
+**Cells.** `afxdp/worker/loop_body/restore_fence_19063_tests.rs` and
+`afxdp/worker/loop_body/restore_fence_19046_tests.rs`. One cell remains
+`#[ignore]`d with the CORRECT assertion: the forward-resume record loss
+(#19068). The former #19046-class residual cell
+(`evidence_published_after_the_hold_still_keeps_the_session_19063`) is now
+enabled and passing alongside the dedicated `#19046` late-service,
+single-packet slow/cache-path (forward and reverse), terminal/half-close,
+throttle/idle-reap, demotion-detach, and incarnation-isolation cells.
 
 ## "Current sessions" gauge accounting (#2428)
 

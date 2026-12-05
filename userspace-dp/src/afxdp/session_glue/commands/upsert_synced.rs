@@ -555,4 +555,10 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
             );
         }
     }
+    // #19046: attach both the upserted key and its derived companion to any
+    // tracked live-served clock (zero locks when registry is absent/empty),
+    // covering retained local rows when `upsert_synced_import` declines replace.
+    sessions.attach_live_served_from_registry(&key);
+    let companion_key = crate::session::reverse_session_key(&key, entry_decision.nat);
+    sessions.attach_live_served_from_registry(&companion_key);
 }

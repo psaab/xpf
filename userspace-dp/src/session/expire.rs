@@ -1742,8 +1742,10 @@ impl SessionTable {
     ///    restamp landed) without service inside the window, so hold again.
     ///
     /// No Silent outcome, no claim: every copy that reaches Close emits, as
-    /// on master. The hold length is an ESTIMATE of node-wide publication
-    /// lag, not a bound (#19046; session/README.md).
+    /// on master. `#19046` ties `shared.last_served_ns` directly to packet
+    /// admission via per-incarnation live clocks (`session/live_served.rs`),
+    /// while keeping the hold (>= `SESSION_GC_INTERVAL_NS` > 250 ms throttle)
+    /// so throttled writes never expose a false-close window.
     #[expect(
         clippy::too_many_arguments,
         reason = "#17200: wide dataplane signature; census in docs/log/17200.md"

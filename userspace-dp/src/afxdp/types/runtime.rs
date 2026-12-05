@@ -1221,6 +1221,20 @@ impl std::fmt::Debug for UnownedLocalAuthorityHandle {
     }
 }
 
+/// #19046: handle to the node's `LiveServedRegistry` carried on
+/// `PrewarmBatchContext` so prewarm attaches live-served clocks on every
+/// worker that restores a `SharedPromote` incarnation.
+#[derive(Clone)]
+pub(in crate::afxdp) struct LiveServedRegistryHandle(
+    pub(in crate::afxdp) Arc<crate::session::LiveServedRegistry>,
+);
+
+impl std::fmt::Debug for LiveServedRegistryHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveServedRegistryHandle")
+    }
+}
+
 /// #18641 (B1): one deferred activation-prewarm key item. Carries ONLY the key
 /// (never a snapshot `SyncedSessionEntry`), plus:
 /// - `forward_key`: for a synthesized reverse, its forward companion key so the
@@ -1262,6 +1276,7 @@ pub(in crate::afxdp) struct PrewarmBatchContext {
     pub(in crate::afxdp) rg_runtime: HaRuntimeHandle,
     pub(in crate::afxdp) shared: SharedSessionsHandle,
     pub(in crate::afxdp) unowned_local_authority: UnownedLocalAuthorityHandle,
+    pub(in crate::afxdp) live_served_clocks: LiveServedRegistryHandle,
 }
 
 impl WorkerCommand {

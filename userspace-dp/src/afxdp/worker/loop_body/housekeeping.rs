@@ -138,9 +138,14 @@ pub(super) fn run_session_housekeeping(
         evidence.shared_evidence_max_cadence_ns = Some(shared_evidence_max_cadence_ns);
         evidence
     };
-    // #19063: the restore fence's keyed shared-row read.
+    // #19063 / #19046: the restore fence's keyed shared-row read (merges
+    // ct-slice `last_served_ns` with the admission-tied live clock).
     let shared_row = |key: &crate::session::SessionKey| {
-        crate::afxdp::shared_ops::shared_row_identity(shared_sessions, key)
+        crate::afxdp::shared_ops::shared_row_identity(
+            shared_sessions,
+            shared_owner_rg_indexes,
+            key,
+        )
     };
     let ha_ctx = crate::session::ExpireHaContext {
         node_active,
