@@ -548,17 +548,13 @@ func verifyFabricStreamArgsToken(keys [][]byte, token, method string, req interf
 // GetStatus/GetSessionSummary/GetZonePairSummary/MonitorInterface and the
 // fabric-safe ShowText topic remain grace-eligible for rollout liveness.
 func fabricAuthGraceAllowed(method string, req interface{}) bool {
-	switch method {
-	case pb.BpfrxService_GetStatus_FullMethodName,
-		pb.BpfrxService_GetSessionSummary_FullMethodName,
-		pb.BpfrxService_GetZonePairSummary_FullMethodName,
-		pb.BpfrxService_MonitorInterface_FullMethodName:
-		return true
-	case pb.BpfrxService_ShowText_FullMethodName:
-		return isFabricSafeShowText(req)
-	default:
+	if !fabricAuthMethodGraceEligible(method) {
 		return false
 	}
+	if method == pb.BpfrxService_ShowText_FullMethodName {
+		return isFabricSafeShowText(req)
+	}
+	return true
 }
 
 // fabricAuthDecision applies the #4107 dual-accept policy for one inbound fabric
@@ -829,11 +825,32 @@ func (s *Server) checkFabricAuthRequest(ctx context.Context, method string, req 
 	return tokenBytes, tokenWindow, tokenOK, nil
 }
 
+func logFabricDenial(surface denyaudit.Surface, key, msg, method, reason string) {
+	if emit, suppressed := denyaudit.Note(surface, key); emit {
+		slog.Warn(msg,
+			"method", method, "reason", reason,
+			"suppressed_since_last", suppressed,
+			"denials_total", denyaudit.Total(surface))
+	} else {
+		slog.Debug(msg,
+			"method", method, "reason", reason)
+	}
+}
+
 // fabricAuthUnaryInterceptor authenticates unary RPCs on the fabric listener
 // with the control-link PSK (#4107). It runs BEFORE the #4122 allowlist
 // interceptor, so an unauthenticated caller is rejected before authorization is
 // even consulted. The loopback listener does NOT install this interceptor.
 func (s *Server) fabricAuthUnaryInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	// #19221: the request body has already arrived and decoded; disarm the
+	// pre-body receive timer before running auth/handler so long-running
+	// legitimate unary RPCs (e.g. 46s proxied cluster-failover) keep their
+	// full RPC deadline. If the timer already fired before disarm ran, abort
+	// immediately so a timed-out mutation cannot consume its replay nonce or
+	// execute the handler.
+	if err := disarmFabricBodyTimeout(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	token, tokenWindow, tokenOK, err := s.checkFabricAuthRequest(ctx, info.FullMethod, req)
 	if err != nil {
 		return nil, err
@@ -841,26 +858,12 @@ func (s *Server) fabricAuthUnaryInterceptor(ctx context.Context, req interface{}
 	if tokenOK && fabricMutationReplayProtected(info.FullMethod, req) {
 		switch s.fabricMutationReplay.consume(fabricMutationReplayIdentity(token, req), tokenWindow) {
 		case fabricReplayDuplicate:
-			if emit, suppressed := denyaudit.Note(denyaudit.SurfaceFabricAuth, "mutating request token was already used"); emit {
-				slog.Warn("fabric gRPC listener rejected call: authentication failed",
-					"method", info.FullMethod, "reason", "mutating request token was already used",
-					"suppressed_since_last", suppressed,
-					"denials_total", denyaudit.Total(denyaudit.SurfaceFabricAuth))
-			} else {
-				slog.Debug("fabric gRPC listener rejected call: authentication failed",
-					"method", info.FullMethod, "reason", "mutating request token was already used")
-			}
+			const reason = "mutating request token was already used"
+			logFabricDenial(denyaudit.SurfaceFabricAuth, reason, "fabric gRPC listener rejected call: authentication failed", info.FullMethod, reason)
 			return nil, status.Error(codes.Unauthenticated, "fabric RPC authentication failed: mutating request token was already used")
 		case fabricReplayCacheFull:
-			if emit, suppressed := denyaudit.Note(denyaudit.SurfaceFabricAuth, "fabric RPC replay cache is full; mutating request refused"); emit {
-				slog.Warn("fabric gRPC listener rejected call: authentication failed",
-					"method", info.FullMethod, "reason", "fabric RPC replay cache is full; mutating request refused",
-					"suppressed_since_last", suppressed,
-					"denials_total", denyaudit.Total(denyaudit.SurfaceFabricAuth))
-			} else {
-				slog.Debug("fabric gRPC listener rejected call: authentication failed",
-					"method", info.FullMethod, "reason", "fabric RPC replay cache is full; mutating request refused")
-			}
+			const reason = "fabric RPC replay cache is full; mutating request refused"
+			logFabricDenial(denyaudit.SurfaceFabricAuth, reason, "fabric gRPC listener rejected call: authentication failed", info.FullMethod, reason)
 			return nil, status.Error(codes.ResourceExhausted, "fabric RPC replay cache is full; mutating request refused")
 		}
 	}
@@ -965,6 +968,19 @@ type fabricAuthServerStream struct {
 }
 
 func (s fabricAuthServerStream) Context() context.Context { return s.ctx }
+
+// RecvMsg delegates to the underlying stream and disarms the #19221 pre-body
+// receive timer as soon as the initial request message arrives, so long-lived
+// MonitorInterface streams are not interrupted after open. If the timer already
+// fired before disarm ran, surface that context error instead of entering the
+// handler.
+func (s fabricAuthServerStream) RecvMsg(m any) error {
+	err := s.ServerStream.RecvMsg(m)
+	if derr := disarmFabricBodyTimeout(s.ctx); err == nil && derr != nil {
+		return status.FromContextError(derr).Err()
+	}
+	return err
+}
 
 // fabricAuthMethodContextKey carries the full gRPC method and unary request
 // digest from the client interceptor to the per-RPC credentials callback.

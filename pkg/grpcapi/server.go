@@ -1055,16 +1055,24 @@ type fabricSupervisorConfig struct {
 // supervision is INTERNAL (#5047). vrfDevice may be empty for the default VRF,
 // or e.g. "vrf-mgmt".
 //
-// #4122 + #4107: the fabric listener is the ONLY network-exposed gRPC surface
-// (the loopback Run() listener binds 127.0.0.1). Two interceptor layers protect
-// it, both absent from the loopback listener, which runs the DIFFERENT #5278
+// #4122 + #4107 + #19221: the fabric listener is the ONLY network-exposed gRPC
+// surface (the loopback Run() listener binds 127.0.0.1). Three layers protect
+// it, all absent from the loopback listener, which runs the DIFFERENT #5278
 // login-class chain instead (a fabric peer is a node, not a local login user —
 // see buildPrimaryServer):
+//  0. fabricInTapHandle (#19221) runs on HTTP/2 HEADERS before stream creation
+//     or body buffering (alongside fabricMaxHeaderListSize, fabricMaxRecvMsgSize,
+//     fabricMaxConcurrentStreams, and fabricBodyReceiveTimeout): rejects
+//     body-independent auth failures (Unauthenticated) first, then non-allowlisted
+//     method names (PermissionDenied) so forged tokens cannot force body
+//     buffering on disallowed methods like Load or Commit.
 //  1. fabricAuth* (#4107) AUTHENTICATES the caller with the control-link PSK
-//     (HMAC token in metadata) so an unauthenticated host on the shared control
-//     segment cannot invoke ANY fabric RPC. Runs FIRST.
+//     (HMAC token bound to method + decoded request digest + single-use mutation
+//     replay cache) so an unauthenticated host on the shared control segment
+//     cannot invoke ANY fabric RPC. Runs FIRST among interceptors.
 //  2. fabricAllowlist* (#4122) AUTHORIZES only the read/monitor/failover RPCs
-//     the peer legitimately proxies; destructive RPCs (Commit/Delete/Rollback,
+//     the peer legitimately proxies (including decoded-request checks for
+//     SystemAction and ShowText); destructive RPCs (Commit/Delete/Rollback,
 //     SystemAction{zeroize,reboot,halt,power-off}) are rejected with
 //     PermissionDenied and never reach a handler.
 func (s *Server) RunFabricListener(ctx context.Context, addr, vrfDevice string) {
@@ -1117,9 +1125,17 @@ func (s *Server) runFabricListener(ctx context.Context, addr string, vrfDeviceFn
 // this only builds the server (mirrors Run()'s split).
 func (s *Server) buildFabricServer() *grpc.Server {
 	return grpc.NewServer(
-		grpc.MaxRecvMsgSize(maxRecvMsgSize),
+		// #19221 (#16478 residual): enforce fabric-specific small inbound
+		// header-list, message, and stream caps plus a pre-body InTapHandle so
+		// unauthenticated or non-allowlisted callers cannot trigger 16 MiB
+		// header or body buffering before the unary/stream interceptors run.
+		// Outbound responses keep maxSendMsgSize so large peer
+		// GetSessions/ShowText replies work.
+		grpc.MaxHeaderListSize(fabricMaxHeaderListSize),
+		grpc.MaxRecvMsgSize(fabricMaxRecvMsgSize),
 		grpc.MaxSendMsgSize(maxSendMsgSize),
-		grpc.MaxConcurrentStreams(maxConcurrentStreams), // #6552
+		grpc.MaxConcurrentStreams(fabricMaxConcurrentStreams),
+		grpc.InTapHandle(s.fabricInTapHandle),
 		// #16478: lifetime bounds complementing the Accept gate. Idle
 		// (no outstanding RPC) connections — the preface-only flood shape —
 		// are GOAWAY-drained after fabricMaxConnectionIdle; every
