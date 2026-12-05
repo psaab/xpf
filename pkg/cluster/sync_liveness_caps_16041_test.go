@@ -356,7 +356,7 @@ func TestSyncPayloadCapHeadroom17093(t *testing.T) {
 	growableWant := map[uint8]int{
 		syncMsgPeerCapabilities:  5 + bootIncarnationLen + 8 + 8 + 1,
 		syncMsgConfigKeyExchange: 1 + syncConfigECDHPubSize,
-		syncMsgBulkStart:         8 + bootIncarnationLen,
+		syncMsgBulkStart:         8 + bootIncarnationLen + bulkStartOwnerClaimMaxLen,
 		syncMsgBulkEnd:           8 + bootIncarnationLen,
 		syncMsgBarrierAck:        24,
 		syncMsgFence:             8,

@@ -2892,17 +2892,51 @@ type zoneOwnershipSnapshot struct {
 	// shouldSyncV4/V6 can tell a multi-RG zone from a single-RG one without
 	// re-reading the live map.
 	zoneRGsByZone ZoneRGMap
+	// mappedRGs records every RG explicitly referenced by zoneRGsByZone or
+	// foldRG at BulkStart (#19346), separating configured/mapped RGs from an
+	// unconfigured RG 0 fallback slot.
+	mappedRGs map[int]struct{}
+	// hasSenderClaim is true when BulkStart carried the #19346 sender RG
+	// ownership claim tail. senderClaimedRGs holds the exact RGs the sender
+	// claimed ownership of for this bulk window (empty when sender owns 0 RGs).
+	hasSenderClaim   bool
+	senderClaimedRGs map[int]struct{}
 	// mapGen is the ownership-map generation captured at bulk start.
 	mapGen uint64
 }
 
 // shouldSync reports whether a zone's sessions are KEPT by this reconcile. It
-// answers from the zone->RG map and RG 0 fallback the bulk started with.
+// answers from the zone->RG map, RG 0 fallback, and optional sender RG claim
+// (#19346) the bulk started with. Any zone containing an RG that neither node
+// claims is kept (never pruned).
 func (z *zoneOwnershipSnapshot) shouldSync(zoneID uint16) bool {
 	if v, ok := z.zones[zoneID]; ok {
-		return v
+		if v {
+			return true
+		}
+		if z.hasSenderClaim {
+			if !z.useRG {
+				return !z.senderClaimsRG(0)
+			}
+			rgs := z.zoneRGsByZone[zoneID]
+			if len(rgs) == 0 {
+				return !z.senderClaimsRG(0)
+			}
+			for _, rg := range rgs {
+				if !z.senderClaimsRG(rg) {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	return z.fallbackPrimary
+	if z.fallbackPrimary {
+		return true
+	}
+	if z.hasSenderClaim && !z.senderClaimsRG(0) {
+		return true
+	}
+	return false
 }
 
 // isMapped reports whether the zone was named by the same ownership snapshot.
@@ -2955,6 +2989,7 @@ func (s *SessionSync) snapshotZoneOwnership() *zoneOwnershipSnapshot {
 		mastershipSnapshotFn:     mastershipSnapshotFn,
 		withMastershipSnapshotFn: withMastershipSnapshotFn,
 		zoneRGsByZone:            zoneRG,
+		mappedRGs:                make(map[int]struct{}, len(zoneRG)+len(foldRGCapture)),
 		mapGen:                   mapGen,
 	}
 	capturePrimary := func(rg int) {
@@ -2975,13 +3010,17 @@ func (s *SessionSync) snapshotZoneOwnership() *zoneOwnershipSnapshot {
 		capturePrimary(0)
 		snap.fallbackPrimary = snap.primary[0]
 	}
-	if isPrimaryForRG != nil || mastershipSnapshotFn != nil {
-		for _, rgs := range zoneRG {
-			for _, rg := range rgs {
+	for _, rgs := range zoneRG {
+		for _, rg := range rgs {
+			snap.mappedRGs[rg] = struct{}{}
+			if isPrimaryForRG != nil || mastershipSnapshotFn != nil {
 				capturePrimary(rg)
 			}
 		}
-		for _, rg := range foldRGCapture {
+	}
+	for _, rg := range foldRGCapture {
+		snap.mappedRGs[rg] = struct{}{}
+		if isPrimaryForRG != nil || mastershipSnapshotFn != nil {
 			capturePrimary(rg)
 		}
 	}
@@ -3191,6 +3230,19 @@ func (s *SessionSync) reconcileStaleSessions(bulkSerial uint64) (bool, uint64, u
 	if err != nil {
 		slog.Warn("cluster sync: reconcile stale sessions failed", "err", err)
 		s.stats.Errors.Add(1)
+		return false, inventoryGeneration, inventoryRequestToken, inventoryRequested
+	}
+	if unclaimed := zoneSnap.unclaimedNonLocalRGs(); len(unclaimed) > 0 {
+		slog.Warn("cluster sync: bulk sender did not claim all non-local-primary RGs; withholding BulkAck and failover release (#19346)",
+			"unclaimed_rgs", unclaimed,
+			"stale_v4", result.StaleV4, "stale_v6", result.StaleV6,
+			"deleted_v4", result.DeletedV4, "deleted_v6", result.DeletedV6,
+			"elapsed", time.Since(start))
+		s.bulkMu.Lock()
+		if !s.bulkInProgress && s.bulkRecvSerial == bulkSerial {
+			s.bulkIncomplete = true
+		}
+		s.bulkMu.Unlock()
 		return false, inventoryGeneration, inventoryRequestToken, inventoryRequested
 	}
 	slog.Info(
