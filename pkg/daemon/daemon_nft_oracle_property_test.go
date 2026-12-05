@@ -190,8 +190,8 @@ func assertFloodScreenPropertyFromConfig(t *testing.T, side string, cfg *config.
 			nfTokens []string
 			icmpToks []string
 		}{
-			{"ip", []string{"meta nfproto ipv4", "ip saddr", "meta l4proto icmp"}, []string{"meta l4proto icmp", "meta l4proto 1", "icmp type"}},
-			{"ip6", []string{"meta nfproto ipv6", "ip6 saddr", "meta l4proto ipv6-icmp"}, []string{"meta l4proto ipv6-icmp", "meta l4proto 58", "icmpv6 type"}},
+			{"ip", []string{"meta nfproto ipv4", "ip saddr", "meta l4proto icmp", "icmp type"}, []string{"meta l4proto icmp", "meta l4proto 1", "icmp type"}},
+			{"ip6", []string{"meta nfproto ipv6", "ip6 saddr", "meta l4proto ipv6-icmp", "icmpv6 type"}, []string{"meta l4proto ipv6-icmp", "meta l4proto 58", "icmpv6 type"}},
 		} {
 			var checks []check
 			if prof.ICMP.FloodThreshold > 0 {

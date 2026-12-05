@@ -135,39 +135,41 @@ func TestHostInboundScreenFloodNetlinkShape11087(t *testing.T) {
 	if len(rules) != 4 {
 		t.Fatalf("normalized rules = %d, want UDP+SYN for both families: %+v", len(rules), rules)
 	}
-	if len(p.screenFloodSets) != 8 {
-		t.Fatalf("dynamic meter sets = %d, want source+aggregate UDP and SYN meters for both families: %+v", len(p.screenFloodSets), p.screenFloodSets)
+	if len(p.screenFloodSets) != 16 {
+		t.Fatalf("dynamic meter sets = %d, want reply+original source+aggregate UDP and SYN meters for both families: %+v", len(p.screenFloodSets), p.screenFloodSets)
 	}
 
 	expectedRates := make(map[string]uint32)
 	expectedFamilies := make(map[string]byte)
 	for _, rule := range rules {
 		family := screenFloodFamily(rule).nfproto
-		aggregateName := HostInboundScreenFloodAggregateSetName(rule)
-		aggregate := p.screenFloodSets[aggregateName]
-		if rule.AggregateThreshold > 0 {
-			expectedRates[aggregateName] = rule.AggregateThreshold
-			expectedFamilies[aggregateName] = family
-			if aggregate == nil || !aggregate.Dynamic || !aggregate.HasTimeout || aggregate.Timeout != HostInboundScreenFloodMeterTimeout || aggregate.Size != 1 || aggregate.KeyType != gnft.TypeMark {
-				t.Errorf("aggregate meter has wrong bound/key type: %+v", aggregate)
+		for _, reply := range []bool{true, false} {
+			aggregateName := HostInboundScreenFloodAggregateSetName(rule, reply)
+			aggregate := p.screenFloodSets[aggregateName]
+			if rule.AggregateThreshold > 0 {
+				expectedRates[aggregateName] = rule.AggregateThreshold
+				expectedFamilies[aggregateName] = family
+				if aggregate == nil || !aggregate.Dynamic || !aggregate.HasTimeout || aggregate.Timeout != HostInboundScreenFloodMeterTimeout || aggregate.Size != 1 || aggregate.KeyType != gnft.TypeMark {
+					t.Errorf("aggregate meter (reply=%v) has wrong bound/key type: %+v", reply, aggregate)
+				}
+			} else if aggregate != nil {
+				t.Errorf("unexpected aggregate meter for per-source screen: %+v", aggregate)
 			}
-		} else if aggregate != nil {
-			t.Errorf("unexpected aggregate meter for per-source screen: %+v", aggregate)
-		}
-		sourceName := HostInboundScreenFloodSetName(rule)
-		source := p.screenFloodSets[sourceName]
-		if rule.SourceThreshold > 0 {
-			expectedRates[sourceName] = rule.SourceThreshold
-			expectedFamilies[sourceName] = family
-			wantSourceType := gnft.TypeIPAddr
-			if rule.Family == "ip6" {
-				wantSourceType = gnft.TypeIP6Addr
+			sourceName := HostInboundScreenFloodSetName(rule, reply)
+			source := p.screenFloodSets[sourceName]
+			if rule.SourceThreshold > 0 {
+				expectedRates[sourceName] = rule.SourceThreshold
+				expectedFamilies[sourceName] = family
+				wantSourceType := gnft.TypeIPAddr
+				if rule.Family == "ip6" {
+					wantSourceType = gnft.TypeIP6Addr
+				}
+				if source == nil || !source.Dynamic || !source.HasTimeout || source.Timeout != HostInboundScreenFloodMeterTimeout || source.Size != HostInboundScreenFloodMeterSize || source.KeyType != wantSourceType {
+					t.Errorf("source meter (reply=%v) has wrong bound/key type: %+v", reply, source)
+				}
+			} else if source != nil {
+				t.Errorf("unexpected source meter without configured source threshold: %+v", source)
 			}
-			if source == nil || !source.Dynamic || !source.HasTimeout || source.Timeout != HostInboundScreenFloodMeterTimeout || source.Size != HostInboundScreenFloodMeterSize || source.KeyType != wantSourceType {
-				t.Errorf("source meter has wrong bound/key type: %+v", source)
-			}
-		} else if source != nil {
-			t.Errorf("unexpected source meter without configured source threshold: %+v", source)
 		}
 	}
 

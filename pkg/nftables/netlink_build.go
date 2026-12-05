@@ -292,7 +292,19 @@ func (a *ruleAsm) thPort(dir string, ports []nlPort, except bool) *ruleAsm {
 
 // icmpType appends `icmp|icmpv6 type <spec>` with its nfproto + l4proto deps.
 func (a *ruleAsm) icmpType(f nlFamily, vals []uint8) *ruleAsm {
-	m := a.p.icmpByteMatch(0, vals, icmpTypeSetKey(f))
+	m := a.p.icmpByteMatch(0, vals, icmpTypeSetKey(f), false)
+	if len(m) == 0 {
+		return a
+	}
+	a.needNfproto(f)
+	a.needL4proto(icmpProto(f))
+	return a.add(m...)
+}
+
+// icmpTypeExcept appends `icmp|icmpv6 type != <spec>` with its nfproto +
+// l4proto deps (#19216).
+func (a *ruleAsm) icmpTypeExcept(f nlFamily, vals []uint8) *ruleAsm {
+	m := a.p.icmpByteMatch(0, vals, icmpTypeSetKey(f), true)
 	if len(m) == 0 {
 		return a
 	}
@@ -304,7 +316,7 @@ func (a *ruleAsm) icmpType(f nlFamily, vals []uint8) *ruleAsm {
 // icmpCode appends `icmp|icmpv6 code <spec>` with its nfproto + l4proto deps
 // (deduped against a preceding type match in the same rule).
 func (a *ruleAsm) icmpCode(f nlFamily, vals []uint8) *ruleAsm {
-	m := a.p.icmpByteMatch(1, vals, icmpCodeSetKey(f))
+	m := a.p.icmpByteMatch(1, vals, icmpCodeSetKey(f), false)
 	if len(m) == 0 {
 		return a
 	}
@@ -749,13 +761,17 @@ func (p *nlPlan) portMatch(off uint32, ports []nlPort, except bool) []expr.Any {
 // anonymous set uses the 1-byte icmp_type/icmp_code datatype (matching nft), so
 // the lookup register width (1 byte) equals the set key width — a 2-byte key
 // (inet_service) here is a hard kernel EINVAL.
-func (p *nlPlan) icmpByteMatch(off uint32, vals []uint8, setKey nftables.SetDatatype) []expr.Any {
+func (p *nlPlan) icmpByteMatch(off uint32, vals []uint8, setKey nftables.SetDatatype, except bool) []expr.Any {
 	if len(vals) == 0 {
 		return nil
 	}
 	load := &expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: off, Len: 1}
 	if len(vals) == 1 {
-		return []expr.Any{load, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{vals[0]}}}
+		op := expr.CmpOpEq
+		if except {
+			op = expr.CmpOpNeq
+		}
+		return []expr.Any{load, &expr.Cmp{Op: op, Register: 1, Data: []byte{vals[0]}}}
 	}
 	els := make([]nftables.SetElement, len(vals))
 	for i, v := range vals {
@@ -765,7 +781,7 @@ func (p *nlPlan) icmpByteMatch(off uint32, vals []uint8, setKey nftables.SetData
 	if set == nil {
 		return nil
 	}
-	return []expr.Any{load, &expr.Lookup{SourceRegister: 1, SetName: set.Name, SetID: set.ID}}
+	return []expr.Any{load, &expr.Lookup{SourceRegister: 1, SetName: set.Name, SetID: set.ID, Invert: except}}
 }
 
 func icmpProto(f nlFamily) uint8 {

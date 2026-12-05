@@ -293,7 +293,13 @@ the worker never sees the packet.
 
 Flood screens are mirrored in the `inet xpf_hostinbound` **input** chain, which
 still sees XDP-passed traffic. Reply-direction rules run before the established
-reply accept; original-direction rules run after any fine `junos-host` policy.
+reply accept using dedicated reply-direction dynamic meter sets (so an
+original-direction flood cannot drain firewall-originated reply buckets);
+original-direction ICMP/ICMPv6 rules run before the mandatory ICMP/ND accepts
+while exempting mandatory ICMPv4 errors (`{3, 11, 12}`) and ICMPv6 errors/ND
+(`{1, 2, 3, 4, 133, 134, 135, 136}`) so echo-request floods cannot starve ND or
+PMTUD (#17894, #19216), and original-direction UDP/SYN rules run after any fine
+`junos-host` policy.
 UDP and ICMP use per-source thresholds plus the worker's 8x zone-saturation
 ceiling; SYN uses the configured zone attack threshold and only adds a per-source
 meter when `source-threshold` is configured. The backstop does not mirror the
