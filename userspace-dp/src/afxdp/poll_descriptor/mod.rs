@@ -1054,6 +1054,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     });
     let mut received = binding.xsk.rx.receive(available);
     binding.scratch.scratch_recycle.clear();
+    binding.scratch.scratch_post_recycles.clear();
     binding.scratch.scratch_forwards.clear();
     binding.scratch.scratch_rst_teardowns.clear();
     binding.scratch.scratch_rst_trigger_keeps.clear();

@@ -47,39 +47,62 @@ impl SharedRecycleBindings for [BindingWorker] {
     }
 }
 
-struct SplitBindings<'a> {
+/// #19222: borrowed fields of the currently polled binding needed by
+/// `apply_shared_recycles_split` when the caller holds disjoint field borrows
+/// (e.g. `InlineTxBindings` inside `stage_flow_cache_hit`) instead of
+/// `&mut BindingWorker`. Stack-only, zero-allocation.
+pub(in crate::afxdp) struct SplitRecycleCurrent<'a> {
+    pub(in crate::afxdp) index: usize,
+    pub(in crate::afxdp) slot: u32,
+    pub(in crate::afxdp) umem: &'a WorkerUmem,
+    pub(in crate::afxdp) pending_fill_frames: &'a mut VecDeque<u64>,
+    pub(in crate::afxdp) live: &'a BindingLiveState,
+}
+
+struct SplitBindingParts<'a> {
     left: &'a mut [BindingWorker],
     current_index: usize,
-    current: &'a mut BindingWorker,
+    current_slot: u32,
+    current_pending_fill_frames: &'a mut VecDeque<u64>,
+    current_live: &'a BindingLiveState,
     right: &'a mut [BindingWorker],
 }
 
-impl SharedRecycleBindings for SplitBindings<'_> {
+impl SharedRecycleBindings for SplitBindingParts<'_> {
     fn binding_count(&self) -> usize {
         self.left.len() + 1 + self.right.len()
     }
     fn slot_at(&self, target_index: usize) -> Option<u32> {
-        split_binding_slot_at(
-            self.left,
-            self.current_index,
-            self.current,
-            self.right,
-            target_index,
-        )
+        if target_index == self.current_index {
+            return Some(self.current_slot);
+        }
+        if target_index < self.current_index {
+            return self.left.get(target_index).map(|binding| binding.slot);
+        }
+        self.right
+            .get(target_index.saturating_sub(self.current_index + 1))
+            .map(|binding| binding.slot)
     }
     fn push(&mut self, target_index: usize, offset: u64) {
-        if let Some(binding) = binding_by_index_mut(
-            self.left,
-            self.current_index,
-            self.current,
-            self.right,
-            target_index,
-        ) {
+        if target_index == self.current_index {
+            self.current_pending_fill_frames.push_back(offset);
+            return;
+        }
+        if target_index < self.current_index {
+            if let Some(binding) = self.left.get_mut(target_index) {
+                binding.tx_pipeline.pending_fill_frames.push_back(offset);
+            }
+            return;
+        }
+        if let Some(binding) = self
+            .right
+            .get_mut(target_index.saturating_sub(self.current_index + 1))
+        {
             binding.tx_pipeline.pending_fill_frames.push_back(offset);
         }
     }
     fn blame_live(&self) -> Option<&BindingLiveState> {
-        Some(&self.current.live)
+        Some(self.current_live)
     }
 }
 
@@ -122,10 +145,9 @@ fn drain_shared_recycles<B: SharedRecycleBindings + ?Sized>(
     dropped
 }
 
-pub(in crate::afxdp) fn apply_shared_recycles(
+pub(in crate::afxdp) fn apply_shared_recycles_split(
     left: &mut [BindingWorker],
-    current_index: usize,
-    current: &mut BindingWorker,
+    current: SplitRecycleCurrent<'_>,
     right: &mut [BindingWorker],
     binding_lookup: &WorkerBindingLookup,
     shared_recycles: &mut Vec<(u32, u64)>,
@@ -138,14 +160,39 @@ pub(in crate::afxdp) fn apply_shared_recycles(
     // single-digit ns against the drain's per-frame ring ops. Deliberately
     // not lazy-gated behind the first unknown: the gate would cost the same
     // order as the scan it skips. The rescue host is `current` itself.
-    let backstop = split_is_single_region(left, current, right).then_some(current_index);
-    let mut bindings = SplitBindings {
+    let backstop = split_is_single_region_umem(left, current.umem, right).then_some(current.index);
+    let mut bindings = SplitBindingParts {
         left,
-        current_index,
-        current,
+        current_index: current.index,
+        current_slot: current.slot,
+        current_pending_fill_frames: current.pending_fill_frames,
+        current_live: current.live,
         right,
     };
     drain_shared_recycles(&mut bindings, binding_lookup, shared_recycles, backstop);
+}
+
+pub(in crate::afxdp) fn apply_shared_recycles(
+    left: &mut [BindingWorker],
+    current_index: usize,
+    current: &mut BindingWorker,
+    right: &mut [BindingWorker],
+    binding_lookup: &WorkerBindingLookup,
+    shared_recycles: &mut Vec<(u32, u64)>,
+) {
+    apply_shared_recycles_split(
+        left,
+        SplitRecycleCurrent {
+            index: current_index,
+            slot: current.slot,
+            umem: &current.umem,
+            pending_fill_frames: &mut current.tx_pipeline.pending_fill_frames,
+            live: &current.live,
+        },
+        right,
+        binding_lookup,
+        shared_recycles,
+    );
 }
 
 // F-149 (#9904): same-region backstop premise, stated because the rescue
@@ -186,14 +233,22 @@ pub(in crate::afxdp) fn apply_shared_recycles(
 // construction: each rescue preserves a REAL pool frame, and
 // `pending_fill_frames` drains every tick, so steady-state accumulation
 // without a producer bug is impossible.
+pub(in crate::afxdp) fn split_is_single_region_umem(
+    left: &[BindingWorker],
+    current_umem: &WorkerUmem,
+    right: &[BindingWorker],
+) -> bool {
+    left.iter()
+        .chain(right.iter())
+        .all(|binding| binding.umem.shares_allocation_with(current_umem))
+}
+
 pub(in crate::afxdp) fn split_is_single_region(
     left: &[BindingWorker],
     current: &BindingWorker,
     right: &[BindingWorker],
 ) -> bool {
-    left.iter()
-        .chain(right.iter())
-        .all(|binding| binding.umem.shares_allocation_with(&current.umem))
+    split_is_single_region_umem(left, &current.umem, right)
 }
 
 fn single_region_backstop_index(bindings: &[BindingWorker]) -> Option<usize> {
@@ -219,24 +274,6 @@ where
         slot,
         slot_at,
     )
-}
-
-fn split_binding_slot_at(
-    left: &[BindingWorker],
-    current_index: usize,
-    current: &BindingWorker,
-    right: &[BindingWorker],
-    target_index: usize,
-) -> Option<u32> {
-    if target_index == current_index {
-        return Some(current.slot);
-    }
-    if target_index < current_index {
-        return left.get(target_index).map(|binding| binding.slot);
-    }
-    right
-        .get(target_index.saturating_sub(current_index + 1))
-        .map(|binding| binding.slot)
 }
 
 pub(super) fn shared_recycle_target_index<F>(

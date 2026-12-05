@@ -44,10 +44,10 @@ use cos::{
     request_runs_under_shared_exact_policy,
 };
 pub(in crate::afxdp) use shared_recycle::{
-    apply_shared_recycles, apply_shared_recycles_to_bindings,
-    log_shared_recycle_unknown_slot_drops, log_shared_recycle_unknown_slot_rescues,
-    record_shared_recycle_unknown_slot_drops, record_shared_recycle_unknown_slot_rescues,
-    resolve_tx_binding_ifindex, split_is_single_region,
+    SplitRecycleCurrent, apply_shared_recycles, apply_shared_recycles_split,
+    apply_shared_recycles_to_bindings, log_shared_recycle_unknown_slot_drops,
+    log_shared_recycle_unknown_slot_rescues, record_shared_recycle_unknown_slot_drops,
+    record_shared_recycle_unknown_slot_rescues, resolve_tx_binding_ifindex, split_is_single_region,
 };
 // Test-only access to internal shared_recycle helpers from the dispatch
 // tests (the `tests/` submodule under this `mod.rs`, reached via `use
@@ -1852,7 +1852,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                         enqueue_ns: 0,
                                     },
                                 );
-                                bound_pending_tx_prepared(target_binding, Some(post_recycles));
+                                bound_pending_tx_prepared(target_binding, post_recycles);
                                 target_binding.tx_counters.pending_in_place_tx_packets += 1;
                                 target_binding
                                     .tx_counters
@@ -2067,7 +2067,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                             enqueue_ns: 0,
                                         },
                                     );
-                                    bound_pending_tx_prepared(target_binding, Some(post_recycles));
+                                    bound_pending_tx_prepared(target_binding, post_recycles);
                                     target_binding.tx_counters.pending_direct_tx_packets += 1;
                                     enqueued_any = true;
                                     dbg_count! {
