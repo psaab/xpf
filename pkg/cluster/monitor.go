@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -603,16 +604,19 @@ func (mon *Monitor) pollCycleMode(ctx context.Context, includeIP bool) {
 				task := ipTasks[ipIdx]
 				ipIdx++
 				if !res.completed {
-					if !task.canMeasure {
-						// #16734: this node cannot measure the target at
-						// all (not primary and no secondary source it
-						// holds). A DOWN state measured while primary
-						// must not stay frozen: release it so the RG
-						// debt reconciles away and the node is again
-						// promotable. Genuinely unmeasurable only —
-						// cycle-deadline/Stop aborts on a measurable
-						// node arrive with canMeasure=true and keep
-						// the #15038/#5301 neutral treatment.
+					if !task.canMeasure || (res.unmeasurable && (mon.mgr == nil || !mon.mgr.IsLocalPrimary(rg.ID))) {
+						// #16734 / #19218: this node cannot measure the target
+						// at all (bound target without an installed
+						// matching-family secondary source, or unbound target
+						// whose non-primary WriteTo failed with an allowlisted
+						// routing/source-absence error). A DOWN state measured
+						// while primary must not stay frozen: release it (once
+						// the dampening hold-down has elapsed) so the RG debt
+						// reconciles away and the node is again promotable.
+						// Cycle-deadline / Stop aborts and non-allowlisted
+						// send errors on a measurable node arrive with
+						// canMeasure=true and unmeasurable=false and keep the
+						// #15038/#5301 neutral treatment.
 						mon.releaseIPTargetState(rg, target)
 					}
 					// Otherwise probe deferred or aborted this cycle
@@ -772,10 +776,15 @@ func (mon *Monitor) pollInterfaceMonitors(ctx context.Context, rg *config.Redund
 // ipProbeResult is one target's probe outcome. completed is false when the
 // probe was aborted by the cycle deadline or Stop, or could not be sent
 // from this node's source (#15038) — in either case the caller skips it
-// for this cycle (no dampening advance).
+// for this cycle (no dampening advance). unmeasurable is true when an
+// unbound target (target.Interface == "") fails WriteTo on a non-primary
+// with an allowlisted routing/source-absence error (ENETUNREACH,
+// EHOSTUNREACH, EINVAL on RTN_BLACKHOLE, or EADDRNOTAVAIL), proving this
+// node has no usable route or source to measure the target (#19218).
 type ipProbeResult struct {
-	reachable bool
-	completed bool
+	reachable    bool
+	completed    bool
+	unmeasurable bool
 }
 
 // ipProbeTask is one snapshot entry: the target plus its resolved probe
@@ -820,7 +829,12 @@ func (mon *Monitor) ipCycleTimeout(numTargets int) time.Duration {
 // measurability a probe of target should use on THIS node (#15038, #16734):
 //
 //   - No interface configured: ("", "", true) — the legacy unbound probe;
-//     the kernel chooses a source, so the node can measure.
+//     the kernel chooses a source, so the node can measure when it has a
+//     route (e.g. primary VIP or independent non-RETH route). If WriteTo
+//     fails on a non-primary with an allowlisted routing/source-absence
+//     error (ENETUNREACH, EHOSTUNREACH, EINVAL, EADDRNOTAVAIL),
+//     probeICMPResult flags ipProbeResult.unmeasurable so Phase 3 releases
+//     any frozen DOWN state after hold-down (#19218).
 //   - This node is primary for the RG: the first unit address (VIP
 //     first, then the configured unit addresses) of the TARGET's address
 //     family (#16425) on the resolved device, measurable. Without one,
@@ -1036,11 +1050,12 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // installed set.)
 
 // probe dispatches one reachability probe, honoring the probeFn test seam.
-func (mon *Monitor) probe(ctx context.Context, task ipProbeTask) (reachable, completed bool) {
+func (mon *Monitor) probe(ctx context.Context, task ipProbeTask) ipProbeResult {
 	if mon.probeFn != nil {
-		return mon.probeFn(ctx, task.target, task.src, task.device)
+		reachable, completed := mon.probeFn(ctx, task.target, task.src, task.device)
+		return ipProbeResult{reachable: reachable, completed: completed}
 	}
-	return mon.probeICMP(ctx, task)
+	return mon.probeICMPResult(ctx, task)
 }
 
 // probeIPTargets bounds concurrent probes under one cycle deadline. Probes
@@ -1070,8 +1085,7 @@ launch:
 		go func(i int, task ipProbeTask) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			reachable, completed := mon.probe(cycleCtx, task)
-			results[i] = ipProbeResult{reachable: reachable, completed: completed}
+			results[i] = mon.probe(cycleCtx, task)
 		}(i, task)
 	}
 	wg.Wait()
@@ -1228,24 +1242,33 @@ func (mon *Monitor) updateIPTargetDampenedState(rg *config.RedundancyGroup, targ
 }
 
 // releaseIPTargetState drops a target's dampened DOWN state when this
-// node cannot measure the target at all (#16734). It runs on the poll
-// goroutine in Phase 3, in the same serial order as
+// node cannot measure the target at all (#16734, #19218). It runs on the
+// poll goroutine in Phase 3, in the same serial order as
 // updateIPTargetDampenedState, and under the same mon.mu discipline
 // (#6550): it touches only mon.ipState and makes no manager call — the
 // following reconcileRGIPDebts derives the debt removal from the
-// cleared state and replays SetMonitorWeight outside the lock. The
-// whole per-target state is dropped (not just down=false) so stale
-// fail/pass counters from the primary epoch do not leak into the next
-// primary epoch; a later measurable probe re-dampens from scratch,
-// exactly like a fresh target. No-op when no state exists.
+// cleared state and replays SetMonitorWeight outside the lock. A dampened
+// DOWN state is held until its holdDownUntil timer elapses (matching
+// evaluateTransition's oscillation guard) so a preemptive primary that
+// just demoted cannot clear its debt and bounce back on the very next 1s
+// poll. Once released, the whole per-target state is dropped (not just
+// down=false) so stale fail/pass counters from the primary epoch do not
+// leak into the next primary epoch; a later measurable probe re-dampens
+// from scratch, exactly like a fresh target. No-op when no state exists.
 func (mon *Monitor) releaseIPTargetState(rg *config.RedundancyGroup, target *config.IPMonitorTarget) {
 	key := ipMonitorKey{rgID: rg.ID, address: target.Address}
 	mon.mu.Lock()
 	st, ok := mon.ipState[key]
-	wasDown := ok && st != nil && st.down
-	if ok {
-		delete(mon.ipState, key)
+	if !ok {
+		mon.mu.Unlock()
+		return
 	}
+	if st != nil && st.down && !mon.now().After(st.holdDownUntil) {
+		mon.mu.Unlock()
+		return
+	}
+	wasDown := st != nil && st.down
+	delete(mon.ipState, key)
 	mon.mu.Unlock()
 	if wasDown {
 		slog.Info("cluster monitor: IP probe unmeasurable on this node, releasing dampened down state",
@@ -1514,6 +1537,11 @@ func (mon *Monitor) recordIPDebtChange(rgID int, name string, installed bool, we
 // The per-socket matching and 800ms read-deadline behavior are unchanged;
 // ctx only adds prompt cancellation of the active socket (#5301).
 func (mon *Monitor) probeICMP(ctx context.Context, task ipProbeTask) (reachable, completed bool) {
+	res := mon.probeICMPResult(ctx, task)
+	return res.reachable, res.completed
+}
+
+func (mon *Monitor) probeICMPResult(ctx context.Context, task ipProbeTask) ipProbeResult {
 	dialer := mon.icmpDialer
 	if dialer == nil {
 		dialer = defaultICMPDialer
@@ -1525,7 +1553,7 @@ func (mon *Monitor) probeICMP(ctx context.Context, task ipProbeTask) (reachable,
 
 	ip := net.ParseIP(addr)
 	if ip == nil {
-		return false, true
+		return ipProbeResult{completed: true}
 	}
 
 	isIPv6 := ip.To4() == nil
@@ -1554,13 +1582,13 @@ func (mon *Monitor) probeICMP(ctx context.Context, task ipProbeTask) (reachable,
 		// secondary case): not a measurement. Without one it is an
 		// environment failure; holding state is still the safe choice —
 		// a capability regression must not demote the RG.
-		return false, false
+		return ipProbeResult{}
 	}
 	defer conn.Close()
 	if task.device != "" {
 		if bc, ok := conn.(interface{ BindToDevice(string) error }); ok {
 			if err := bc.BindToDevice(task.device); err != nil {
-				return false, false
+				return ipProbeResult{}
 			}
 		}
 	}
@@ -1613,13 +1641,13 @@ func (mon *Monitor) probeICMP(ctx context.Context, task ipProbeTask) (reachable,
 	}
 	b, err := msg.Marshal(nil)
 	if err != nil {
-		return false, true
+		return ipProbeResult{completed: true}
 	}
 
 	dst := &net.UDPAddr{IP: ip}
 	if _, err := conn.WriteTo(b, dst); err != nil {
 		if ctx.Err() != nil {
-			return false, false
+			return ipProbeResult{}
 		}
 		// #15038: a send failure on a node that is NOT primary for the
 		// target's RG means the probe could not be sent from an address
@@ -1629,9 +1657,20 @@ func (mon *Monitor) probeICMP(ctx context.Context, task ipProbeTask) (reachable,
 		// manager/role information, e.g. unit tests of the probe itself)
 		// a write error stays a natural completed failure.
 		if task.rgID >= 0 && mon.mgr != nil && !mon.mgr.IsLocalPrimary(task.rgID) {
-			return false, false
+			// #19218: for an unbound target (Interface == ""),
+			// probeSourceFor keeps canMeasure=true because a secondary may
+			// have an independent non-RETH route. When WriteTo fails on a
+			// non-primary with an allowlisted routing/source-absence error
+			// (ENETUNREACH, EHOSTUNREACH, EINVAL on RTN_BLACKHOLE, or
+			// EADDRNOTAVAIL), the target is unmeasurable on this node, so
+			// Phase 3 releases any frozen DOWN state after hold-down. All
+			// other WriteTo errors fail closed (unmeasurable=false, neutral).
+			// Bound targets stay governed by probeSourceFor's netlink-
+			// verified canMeasure contract (#16734/#17759/#18413).
+			unmeasurable := task.target != nil && task.target.Interface == "" && isUnmeasurableICMPWriteErr(err)
+			return ipProbeResult{unmeasurable: unmeasurable}
 		}
-		return false, true
+		return ipProbeResult{completed: true}
 	}
 
 	// Read replies until one matches the request or the deadline expires.
@@ -1647,7 +1686,7 @@ func (mon *Monitor) probeICMP(ctx context.Context, task ipProbeTask) (reachable,
 			// Natural 800ms timeout / read error is a completed failure; a
 			// read error caused by ctx cancellation (watcher closed the
 			// socket) is NOT completed — the caller skips it this cycle.
-			return false, ctx.Err() == nil
+			return ipProbeResult{completed: ctx.Err() == nil}
 		}
 
 		// The responder source address must equal the probed target.
@@ -1669,8 +1708,26 @@ func (mon *Monitor) probeICMP(ctx context.Context, task ipProbeTask) (reachable,
 		if echo.ID != wantID || echo.Seq != wantSeq {
 			continue
 		}
-		return true, true
+		return ipProbeResult{reachable: true, completed: true}
 	}
+}
+
+// isUnmeasurableICMPWriteErr reports whether a WriteTo error on an unbound
+// ICMP socket proves this non-primary node has no usable route or source
+// address for the target (#19218). Fail-closed positive allowlist:
+//   - ENETUNREACH / EHOSTUNREACH: no route after RETH VIP removal
+//   - EINVAL: Linux route lookup on RTN_BLACKHOLE (FRR cluster Null0 default)
+//   - EADDRNOTAVAIL: no usable source address after VIP loss
+//
+// All other errors (EPERM, EACCES, EMSGSIZE, ENETDOWN, ENOBUFS, ENOMEM,
+// EAGAIN, EWOULDBLOCK, EINTR, net.ErrClosed, or unrecognized errors) return
+// false so they keep the #15038 neutral treatment and never release real DOWN
+// state on a secondary that has an independent route to the target.
+func isUnmeasurableICMPWriteErr(err error) bool {
+	return errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL)
 }
 
 // icmpPeerMatchesTarget reports whether the source address of a received
