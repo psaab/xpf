@@ -105,7 +105,7 @@ func narrowedChainSites(bgp *config.BGPConfig, po *config.PolicyOptionsConfig) [
 			Authored:        authored,
 			Kept:            kept,
 			Dropped:         dropped,
-			SurvivorShape:   narrowedSurvivorShape10129(kept, po),
+			SurvivorShape:   narrowedSurvivorShapeForDirection19329(kept, po, strings.HasSuffix(where, " import")),
 			GhostsAreSuffix: suffix,
 		})
 	}

@@ -113,6 +113,17 @@ func beltRouteMapIdentities16867(fc *FullConfig) []beltRouteMapIdentity16867 {
 		add("composed BGP chain", name)
 	}
 
+	// Direction-aware BGP import aliases (#19329).
+	importAliases := collectBGPImportAliases19329(fc)
+	importAliasNames := make([]string, 0, len(importAliases))
+	for name := range importAliases {
+		importAliasNames = append(importAliasNames, name)
+	}
+	sort.Strings(importAliasNames)
+	for _, name := range importAliasNames {
+		add("BGP import alias", name)
+	}
+
 	// Composed redist maps (keys are the exact attached names).
 	for _, name := range mapKeysReq15156(redistComposedChains15156(fc)) {
 		add("composed redistribute", name)
@@ -149,7 +160,7 @@ func beltRouteMapIdentities16867(fc *FullConfig) []beltRouteMapIdentity16867 {
 		if !narrowedAliasEligible10821(site, po) {
 			continue
 		}
-		add("narrowed chain alias", narrowedAliasName10129(site.Kept))
+		add("narrowed chain alias", narrowedSiteAliasName19329(site, po))
 	}
 
 	// QNH metric maps (static + per-policy variants), when a metric set exists.

@@ -88,7 +88,13 @@ func bgpComposedChains(bgp *BGPConfig, pss map[string]*PolicyStatement, dst map[
 			importChain = policyChainDefined(n.Import, pss)
 		}
 		record(exportChain)
-		record(importChain)
+		// #19329: mirror pkg/frr.bgpEffectiveChains — an import chain whose
+		// members carry `from protocol` renders through its specialized BGP
+		// import alias (<chain>-xpf-bgp-in-xpf-chain), never <chain>-xpf-chain
+		// (if also exported, record(exportChain) above still records it).
+		if !bgpImportChainNeedsSpecialization19329(importChain, pss) {
+			record(importChain)
+		}
 	}
 }
 
@@ -123,35 +129,68 @@ func validateBGPComposedChainSequenceBoundStrict(cfg *Config) error {
 			bgpComposedChains(ri.BGP, pss, chains)
 		}
 	}
-	if len(chains) == 0 {
-		return nil
-	}
-	_, carvedComposed := carvedBGPExportShapes16890(cfg)
-	names := make([]string, 0, len(chains))
-	for name := range chains {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		chain := chains[name]
-		base := ComposedChainSequenceCount(&cfg.PolicyOptions, pss, chain)
-		reserve := CarvedComposedExtraSequences16869(&cfg.PolicyOptions, chain, len(carvedComposed[name]) > 0, "permit")
-		n := AddCarvedSequenceReserve16869(base, reserve)
-		if n > MaxRouteMapSequences {
-			carved := ""
-			if reserve > 0 {
-				carved = " including its carved BGP export tail"
+	if len(chains) > 0 {
+		_, carvedComposed := carvedBGPExportShapes16890(cfg)
+		names := make([]string, 0, len(chains))
+		for name := range chains {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			chain := chains[name]
+			base := ComposedChainSequenceCount(&cfg.PolicyOptions, pss, chain)
+			reserve := CarvedComposedExtraSequences16869(&cfg.PolicyOptions, chain, len(carvedComposed[name]) > 0, "permit")
+			n := AddCarvedSequenceReserve16869(base, reserve)
+			if n > MaxRouteMapSequences {
+				carved := ""
+				if reserve > 0 {
+					carved = " including its carved BGP export tail"
+				}
+				return fmt.Errorf(
+					"BGP composed policy chain [ %s ] expands to %d route-map sequences%s, "+
+						"over the FRR ceiling of %d — renderComposedRouteMap concatenates "+
+						"the chain's members into ONE route-map %q with a running sequence "+
+						"number, so it would emit a `route-map` line past sequence %d, which "+
+						"FRR rejects and which poisons the ENTIRE frr-reload; shorten the "+
+						"chain or reduce the members' `from prefix-list` / `from community` / "+
+						"`from as-path` values (each member's Cartesian product drives its "+
+						"count)",
+					strings.Join(chain, " "), n, carved, MaxRouteMapSequences, name, frrMaxRouteMapSeq)
 			}
-			return fmt.Errorf(
-				"BGP composed policy chain [ %s ] expands to %d route-map sequences%s, "+
-					"over the FRR ceiling of %d — renderComposedRouteMap concatenates "+
-					"the chain's members into ONE route-map %q with a running sequence "+
-					"number, so it would emit a `route-map` line past sequence %d, which "+
-					"FRR rejects and which poisons the ENTIRE frr-reload; shorten the "+
-					"chain or reduce the members' `from prefix-list` / `from community` / "+
-					"`from as-path` values (each member's Cartesian product drives its "+
-					"count)",
-				strings.Join(chain, " "), n, carved, MaxRouteMapSequences, name, frrMaxRouteMapSeq)
+		}
+	}
+	// #19329: composed BGP import chains with `from protocol` render through
+	// specialized inbound statements; check their exact specialized sequence
+	// count so both orphan community-chain promotion is caught and import-only
+	// chains whose omitted non-BGP terms brought them under the ceiling pass.
+	importChains := bgpComposedImportChains19329(cfg)
+	if len(importChains) > 0 {
+		importNames := make([]string, 0, len(importChains))
+		for name := range importChains {
+			importNames = append(importNames, name)
+		}
+		sort.Strings(importNames)
+		for _, name := range importNames {
+			chain := importChains[name]
+			if !bgpImportChainNeedsSpecialization19329(chain, pss) {
+				continue
+			}
+			specialized := make(map[string]*PolicyStatement, len(chain))
+			for _, member := range chain {
+				if ps := pss[member]; ps != nil {
+					specialized[member] = SpecializePolicyStatementForBGPImport19329(ps)
+				}
+			}
+			if inCount := ComposedChainSequenceCount(&cfg.PolicyOptions, specialized, chain); inCount > MaxRouteMapSequences {
+				return fmt.Errorf(
+					"BGP composed import policy chain [ %s ] (specialized for BGP import) "+
+						"expands to %d route-map sequences, over the FRR ceiling of %d — "+
+						"rendering its BGP import alias %q would emit a `route-map` line past "+
+						"sequence %d, which FRR rejects and which poisons the ENTIRE "+
+						"frr-reload; shorten the chain or reduce the members' `from "+
+						"prefix-list` / `from community` / `from as-path` values (#19329)",
+					strings.Join(chain, " "), inCount, MaxRouteMapSequences, name, frrMaxRouteMapSeq)
+			}
 		}
 	}
 	return nil

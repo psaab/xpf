@@ -455,6 +455,7 @@ func validatePolicyRouteMapSequenceBoundStrict(cfg *Config) error {
 		return nil
 	}
 	carvedSingles, _ := carvedBGPExportShapes16890(cfg)
+	bgpImports := bgpSingleImportPolicies19329(cfg)
 	names := make([]string, 0, len(pss))
 	for name := range pss {
 		names = append(names, name)
@@ -483,6 +484,26 @@ func validatePolicyRouteMapSequenceBoundStrict(cfg *Config) error {
 					"values (their Cartesian product per term drives the count) or split "+
 					"the policy across multiple policy-statements",
 				name, n, carved, MaxRouteMapSequences, frrMaxRouteMapSeq, routeMapSeqStep, frrMaxRouteMapSeq)
+		}
+		// #19329: BGP import specialization drops `from protocol` on bgp-bearing
+		// terms; if a term carried multiple distinct expanded communities
+		// alongside `from protocol bgp`, dropping FromProtocols promotes it to
+		// an orphan community-chain term (#16835), which can expand to MORE
+		// sequences than the unspecialized base statement. Check the exact
+		// specialized inbound statement so the strict gate and render belt agree.
+		if bgpImports[name] && BGPImportPolicyStatementNeedsSpecialization19329(ps) {
+			specialized := SpecializePolicyStatementForBGPImport19329(ps)
+			if inCount := RouteMapSequenceCount(&cfg.PolicyOptions, specialized); inCount > MaxRouteMapSequences {
+				return fmt.Errorf(
+					"policy-statement %q (specialized for BGP import) expands to %d route-map "+
+						"sequences, over the FRR ceiling of %d (route-map sequence numbers are "+
+						"1..%d in steps of %d, one reserved for the trailing default) — rendering "+
+						"its BGP import alias would emit a `route-map` line past sequence %d, "+
+						"which FRR rejects and which poisons the ENTIRE frr-reload; reduce the "+
+						"number of `from prefix-list` / `from community` / `from as-path` values "+
+						"or split the policy across multiple policy-statements (#19329)",
+					name, inCount, MaxRouteMapSequences, frrMaxRouteMapSeq, routeMapSeqStep, frrMaxRouteMapSeq)
+			}
 		}
 	}
 	return nil

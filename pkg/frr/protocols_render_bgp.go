@@ -21,12 +21,18 @@ import (
 // verbatim from generateProtocolsCluster15158 (#16125);
 // validNeighbors is the single renderable-neighbor set computed by
 // the caller pre-pass, and bfd is the shared BFD accumulator.
-func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, validNeighbors []*config.BGPNeighbor, vrfName, vrfSuffix string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, bfd *bfdSection) {
+func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, validNeighbors []*config.BGPNeighbor, vrfName, vrfSuffix string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault, carvedSingles, carvedComposed map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, bfd *bfdSection) {
 	// #16572: `protocols bgp disable` renders no `router bgp` at all.
 	if bgp != nil && bgp.Disable {
 		return
 	}
 	if bgp != nil && bgp.LocalAS > 0 {
+		// #19329: when direct callers omit section-wide carved sets,
+		// derive instance-local carved sets so dual-use carved export +
+		// import still resolves to the non-carved BGP import alias.
+		if carvedSingles == nil && carvedComposed == nil && policyOptions != nil {
+			carvedSingles, carvedComposed = collectInstanceCarvedMaps19329(bgp, policyOptions)
+		}
 		fmt.Fprintf(b, "router bgp %d%s\n", bgp.LocalAS, vrfSuffix)
 		// #14584: FRR bgpd defaults to `bgp ebgp-requires-policy`
 		// (RFC 8212): an eBGP neighbor with no inbound route-map has
@@ -535,8 +541,10 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 				// the stanza renders `bgp route-reflector
 				// allow-outbound-policy` (#16800). See the `term.NextHop ==
 				//
-				// Inbound filter (#2490/#5277). Same chain composition as the
-				rm = bgpNeighborImportRef(n, bgp, globalImportChain, policyOptions)
+				// Inbound filter (#2490/#5277/#19329). Same chain composition as the
+				// outbound path, with direction-aware BGP import alias substitution
+				// when any member carries `from protocol` or the shared map is carved.
+				rm = bgpNeighborImportRefWithCarved19329(n, bgp, globalImportChain, policyOptions, carvedSingles, carvedComposed)
 				if alias := m.narrowedAliasRef10129(n, bgp, globalImportChain, policyOptions, false); alias != "" {
 					rm = alias
 				}
@@ -580,8 +588,8 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 				// route-map as `set ip/ipv6 next-hop peer-address`, NOT a
 				// neighbor-wide `next-hop-self` knob (#5115) — see the ipv4
 				// block above.
-				// Inbound filter (#2490/#5277) — see the ipv4 block above.
-				rm = bgpNeighborImportRef(n, bgp, globalImportChain, policyOptions)
+				// Inbound filter (#2490/#5277/#19329) — see the ipv4 block above.
+				rm = bgpNeighborImportRefWithCarved19329(n, bgp, globalImportChain, policyOptions, carvedSingles, carvedComposed)
 				if alias := m.narrowedAliasRef10129(n, bgp, globalImportChain, policyOptions, false); alias != "" {
 					rm = alias
 				}

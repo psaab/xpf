@@ -192,52 +192,80 @@ func TestBGPCarvedExplicitDefaultNoNextPolicy16869(t *testing.T) {
 	}
 }
 
-// Finding 2 (accepted tradeoff, mirroring the composed renderer's
-// shared-name note): the standalone map is one FRR object keyed by
-// policy name. A policy used as BOTH an export (carved, originating
-// instance) and an import therefore serves the import attachment with
-// the same carved map — the import-side next-policy escape also lands
-// on the BGP-source-only pair instead of the plain fallback. This is
-// fail-closed for import (deny rather than permit), never fail-open
-// for export, and is pinned here so the change is examined rather
-// than silent. A policy used ONLY as an import never carves.
+// #19329 supersedes the pre-#19329 Finding 2 shared-name tradeoff: FRR
+// bgpd's bgp_input_modifier() leaves rmap_path.type == 0, so `match
+// source-protocol bgp` NEVER matches on inbound route-maps — sharing a
+// carved export map onto an inbound attachment made both `from protocol
+// bgp` terms and the carved `next policy` escape unconditionally fail
+// to match. With direction-aware BGP import aliases (#19329), the
+// export attachment keeps the carved EXP map unchanged while the import
+// attachment (both dual-use and import-only) uses EXP-xpf-bgp-in-xpf-chain,
+// which drops the tautological `match source-protocol bgp` and lands
+// `next policy` on the plain BGP default-accept permit.
 func TestBGPCarvedDualUseImportSharesCarvedEscape16869(t *testing.T) {
 	fc := nextPolicyFC16869("reject", true)
 	// Neighbour C imports the same EXP policy A exports.
 	fc.BGP.Neighbors = append(fc.BGP.Neighbors,
 		&config.BGPNeighbor{Address: "192.0.2.5", PeerAS: 65006, FamilyInet: true, Import: []string{"EXP"}})
 	got := New().buildManagedSection(fc)
-	if !strings.Contains(got, "neighbor 192.0.2.5 route-map EXP in\n") {
-		t.Fatalf("dual-use neighbour C must attach EXP in:\n%s", got)
+	importAlias := bgpImportAliasName19329([]string{"EXP"})
+	if !strings.Contains(got, "neighbor 192.0.2.5 route-map "+importAlias+" in\n") {
+		t.Fatalf("dual-use neighbour C must attach BGP import alias %s in:\n%s", importAlias, got)
 	}
 	if !strings.Contains(got, "neighbor 192.0.2.1 route-map EXP out\n") {
 		t.Fatalf("export neighbour A must attach EXP out:\n%s", got)
 	}
 	exp := routeMapBlock15157(got, "EXP")
 	for _, want := range []string{
+		" match source-protocol bgp\n",
 		" on-match goto 30\n",
 		"route-map EXP deny 20\n",
 		"route-map EXP permit 30\n match source-protocol bgp\n",
 		"route-map EXP deny 40\n",
 	} {
 		if !strings.Contains(exp, want) {
-			t.Errorf("dual-use shared map missing %q:\n%s", want, exp)
+			t.Errorf("export map EXP missing %q:\n%s", want, exp)
 		}
+	}
+	imp := routeMapBlock15157(got, importAlias)
+	if imp == "" {
+		t.Fatalf("BGP import alias %s missing:\n%s", importAlias, got)
+	}
+	if strings.Contains(imp, "match source-protocol") {
+		t.Errorf("BGP import alias must not emit match source-protocol:\n%s", imp)
+	}
+	for _, want := range []string{
+		"route-map " + importAlias + " permit 10\n match community TRANSIT\n on-match goto 30\n",
+		"route-map " + importAlias + " deny 20\n",
+		"route-map " + importAlias + " permit 30\nexit\n",
+	} {
+		if !strings.Contains(imp, want) {
+			t.Errorf("dual-use BGP import alias missing %q:\n%s", want, imp)
+		}
+	}
+	if strings.Contains(imp, "route-map "+importAlias+" deny 40\n") {
+		t.Errorf("dual-use BGP import alias must not carve export deny 40:\n%s", imp)
 	}
 
 	// Import-only control: same policy, origination present (LOCAL on
-	// B), but EXP is never exported — the map must not carve.
+	// B), but EXP is never exported — import alias drops source-protocol
+	// and keeps the plain fallback escape.
 	fc2 := nextPolicyFC16869("reject", true)
 	fc2.BGP.Neighbors[0].Export = nil
 	fc2.BGP.Neighbors[0].Import = []string{"EXP"}
 	got2 := New().buildManagedSection(fc2)
-	exp2 := routeMapBlock15157(got2, "EXP")
-	if exp2 == "" {
-		t.Fatalf("import-only EXP map missing:\n%s", got2)
+	if !strings.Contains(got2, "neighbor 192.0.2.1 route-map "+importAlias+" in\n") {
+		t.Fatalf("import-only neighbour must attach %s in:\n%s", importAlias, got2)
 	}
-	if !strings.Contains(exp2, "route-map EXP permit 30\n") ||
-		strings.Contains(exp2, "route-map EXP permit 30\n match source-protocol bgp") {
-		t.Errorf("import-only EXP must keep the plain fallback escape:\n%s", exp2)
+	imp2 := routeMapBlock15157(got2, importAlias)
+	if imp2 == "" {
+		t.Fatalf("import-only BGP import alias %s missing:\n%s", importAlias, got2)
+	}
+	if strings.Contains(imp2, "match source-protocol") {
+		t.Errorf("import-only BGP import alias must not emit match source-protocol:\n%s", imp2)
+	}
+	if !strings.Contains(imp2, "route-map "+importAlias+" permit 30\nexit\n") {
+		t.Errorf("import-only BGP import alias must keep the plain fallback escape:\n%s", imp2)
 	}
 }
 

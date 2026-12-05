@@ -201,9 +201,7 @@ func bgpNeighborExportChainRef(n *config.BGPNeighbor, bgp *config.BGPConfig, glo
 // protocols_render_bgp.go call for inbound attachments (paired with
 // bgpNeighborExportRef for outbound): the effective route-map name, "" for none.
 func bgpNeighborImportRef(n *config.BGPNeighbor, bgp *config.BGPConfig, globalImportChain []string, po *config.PolicyOptionsConfig) string {
-	return bgpChainRefOrEmptiedDeny(
-		bgpNeighborAuthoredImport(n, bgp),
-		bgpNeighborImportChain(n, globalImportChain, po), po, false)
+	return bgpNeighborImportRefWithCarved19329(n, bgp, globalImportChain, po, nil, nil)
 }
 
 // bgpUsesEmptiedChainDeny reports whether any neighbor in bgp resolves to the

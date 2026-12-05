@@ -15,7 +15,8 @@ import (
 // FRR route-maps are keyed by NAME — one object shared across use sites. The
 // fix renders an OSPF map scoped to each source protocol, selecting only terms
 // applicable to that source and using the redistribute fail-closed default;
-// the BGP neighbor keeps referencing the permit-default base map.
+// the BGP neighbor attaches its permit-default BGP import map (#19329: the
+// direction-aware BGP import alias because SHARED carries `from protocol static`).
 //
 // Revert (redistribute referencing the bare NAME) turns the attachment into
 // `redistribute static route-map SHARED`, leaking the BGP permit-default map.
@@ -65,10 +66,16 @@ func TestBuildManagedSection_CrossContextRouteMapNoLeak_4481(t *testing.T) {
 
 	got := m.buildManagedSection(fc)
 
-	// #2998 preserved: the BGP neighbor applies the base map, which keeps its
-	// trailing permit (BGP default-accept).
-	if !strings.Contains(got, "neighbor 10.0.2.1 route-map SHARED in\n") {
-		t.Fatalf("BGP neighbor must still apply the base route-map SHARED, got:\n%s", got)
+	// #2998 + #19329: SHARED carries `from protocol static`, so the BGP
+	// inbound attachment uses its direction-aware BGP import alias (which
+	// omits the unreachable static term and keeps the #2998 trailing permit);
+	// the base map SHARED also keeps its trailing permit.
+	importAlias := bgpImportAliasName19329([]string{"SHARED"})
+	if !strings.Contains(got, "neighbor 10.0.2.1 route-map "+importAlias+" in\n") {
+		t.Fatalf("BGP neighbor must apply the direction-aware BGP import alias %s, got:\n%s", importAlias, got)
+	}
+	if !strings.Contains(got, "route-map "+importAlias+" permit 10\nexit\n") {
+		t.Errorf("BGP import alias %s must keep the #2998 trailing permit without static term, got:\n%s", importAlias, got)
 	}
 	if !strings.Contains(got, "route-map SHARED permit ") {
 		t.Errorf("base BGP route-map SHARED must keep its #2998 trailing permit, got:\n%s", got)

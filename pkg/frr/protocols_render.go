@@ -175,6 +175,16 @@ func (m *Manager) generateProtocolsWithQNH11447(ospf *config.OSPFConfig, ospfv3 
 // to the deny-tag guard map. Only buildManagedSection passes clusterMode,
 // from fc.ClusterMode; every direct caller keeps the historical render.
 func (m *Manager) generateProtocolsCluster15158(ospf *config.OSPFConfig, ospfv3 *config.OSPFv3Config, bgp *config.BGPConfig, rip *config.RIPConfig, isis *config.ISISConfig, vrfName string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, shared ...*bfdSection) string {
+	return m.generateProtocolsSection19329(ospf, ospfv3, bgp, rip, isis, vrfName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, nil, nil, qnhMetrics, clusterMode, shared...)
+}
+
+// generateProtocolsSection19329 is generateProtocolsCluster15158 with the
+// section-wide #15157 carved single/composed export sets threaded into BGP
+// inbound attachment resolution (#19329), so dual-use policies carved in any
+// instance (default or VRF) route inbound attachments to a non-carved BGP
+// import alias. Direct callers via generateProtocolsCluster15158 pass nil,nil
+// and fall back to instance-local carved sets inside renderBGP16125.
+func (m *Manager) generateProtocolsSection19329(ospf *config.OSPFConfig, ospfv3 *config.OSPFv3Config, bgp *config.BGPConfig, rip *config.RIPConfig, isis *config.ISISConfig, vrfName string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault, carvedSingles, carvedComposed map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, shared ...*bfdSection) string {
 	var b strings.Builder
 	var bfd *bfdSection
 	emitLocal := false
@@ -268,7 +278,7 @@ func (m *Manager) generateProtocolsCluster15158(ospf *config.OSPFConfig, ospfv3 
 		}
 	}
 
-	m.renderBGP16125(&b, bgp, validNeighbors, vrfName, vrfSuffix, ecmpMaxPaths, policyOptions, bgpAcceptDefault, qnhMetrics, clusterMode, bfd)
+	m.renderBGP16125(&b, bgp, validNeighbors, vrfName, vrfSuffix, ecmpMaxPaths, policyOptions, bgpAcceptDefault, carvedSingles, carvedComposed, qnhMetrics, clusterMode, bfd)
 	// #17735: zebra fixes IS-IS at 115 while the managed RIP stanza is
 	// pinned to 100. Junos prefers IS-IS (15/18) over RIP (100), so a
 	// tolerant-loaded same-table pair would install the wrong protocol.
