@@ -365,6 +365,19 @@ type Manager struct {
 	// sent for the currently armed remote transfer-out lease (#19208). Cleared
 	// whenever the lease is re-armed, cleared, or the RG is removed.
 	remoteTransferOutLeaseAcked map[int]bool
+	// inFlightRemoteTransferOut tracks the live remote transfer-out request
+	// holding failoverInProgress[rgID] while its pre-hook runs unlocked
+	// (#19344). AbortRemoteTransferOut latches aborted=true directly on this
+	// entry when reqID matches, immune to TTL expiry and bogus-reqID floods.
+	// Read/written under m.mu.
+	inFlightRemoteTransferOut map[int]*inFlightRemoteTransfer
+	// preAbortedRemoteTransferOut remembers bounded, TTL-pruned aborted reqIDs
+	// per RG for AbortRemoteTransferOut frames that arrived before the
+	// corresponding remote request entered ManualFailoverForRemoteTransfer
+	// (unordered goroutines in sync_failover_recv.go) (#19344). Read/written
+	// under m.mu.
+	preAbortedRemoteTransferOut    map[int][]preAbortedRemoteTransferOutEntry
+	preAbortedRemoteTransferOutTTL time.Duration
 	// remoteTransferOutLease is how long an armed lease survives without a
 	// commit before electRG restores the owner. Sized above the requester's
 	// worst-case post-ACK commit latency; see DefaultRemoteTransferOutLease and
@@ -1067,6 +1080,9 @@ func NewManager(nodeID, clusterID int) *Manager {
 		remoteTransferOutLeaseReqID:    make(map[int]uint64),
 		remoteTransferOutLeaseChannel:  make(map[int]transferChannelBinding),
 		remoteTransferOutLeaseAcked:    make(map[int]bool),
+		inFlightRemoteTransferOut:      make(map[int]*inFlightRemoteTransfer),
+		preAbortedRemoteTransferOut:    make(map[int][]preAbortedRemoteTransferOutEntry),
+		preAbortedRemoteTransferOutTTL: DefaultPreAbortedRemoteTransferOutTTL,
 		abortedPeerTransferReqID:       make(map[int]uint64),
 		abortedPeerTransferFence:       make(map[int]abortedPeerTransferFence),
 		remoteTransferOutLease:         DefaultRemoteTransferOutLease,
@@ -1412,6 +1428,15 @@ func (m *Manager) Stop() {
 	// chains before releasing m.mu so a stopped manager neither launches new
 	// requests nor mutates state on a returning goroutine.
 	m.cancelAllMemberShimTakeoversLocked("manager stopped")
+	// #19344: drop any remembered pre-arrival remote transfer-out aborts and
+	// latch every live in-flight remote transfer-out aborted on teardown (map
+	// deletion remains with releaseReservationLocked).
+	clear(m.preAbortedRemoteTransferOut)
+	for _, inFlight := range m.inFlightRemoteTransferOut {
+		if inFlight != nil {
+			inFlight.aborted = true
+		}
+	}
 	// #16751: the Manager-owned never-seen clock is torn down with the
 	// manager; confirmNeverSeenIfDue also checks m.stopped for a callback
 	// already parked on m.mu.

@@ -381,9 +381,9 @@ func (m *Manager) ownerlessTransferAdmitLocked(rg *RedundancyGroupState, now tim
 // instead would put the ownerless trap back during ISSU, where convergence
 // matters most.
 func (m *Manager) ManualFailoverOwnerless(rgID int, reqID uint64) (FailoverOutcome, error) {
-	return m.manualFailoverWith(rgID, m.ownerlessTransferAdmitLocked, func(*RedundancyGroupState) {
+	return m.manualFailoverWithConfirm(rgID, m.ownerlessTransferAdmitLocked, func(*RedundancyGroupState) {
 		m.noteOwnerlessPriorHoldLocked(rgID, reqID)
-	})
+	}, nil, reqID, true)
 }
 
 // ownerlessPriorHold is the hold an ownerless accept found in place.

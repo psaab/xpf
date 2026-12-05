@@ -253,8 +253,11 @@ func (m *Manager) electRG(rg *RedundancyGroupState, peerGroup *PeerGroupState) (
 			reason := "cluster: clearing manual failover (peer also yielded)"
 			if peerLeaving {
 				reason = "cluster: clearing manual failover (peer resigned for a planned shutdown)"
-				m.clearRemoteTransferOutLeaseLocked(rg.GroupID)
 			}
+			// #19344: clear any remote transfer-out lease whenever the rescue
+			// clears ManualFailover so no dormant lease remains to swallow a
+			// later reused reqID abort.
+			m.clearRemoteTransferOutLeaseLocked(rg.GroupID)
 			// #18715: this rescue ends every hold, as it did before #18715,
 			// so no ownerless prior hold is left to give back.
 			delete(m.ownerlessPriorHolds, rg.GroupID)

@@ -449,8 +449,8 @@ func (d *Daemon) acceptOwnerlessTransferOut(rgID int, reqID uint64) error {
 			d.failoverActuations.resolveRequest(rgID, reqID, barrier, cause)
 		}()
 	}
-	// #5079: the same auto-restore lease as the ordinary path.
-	d.cluster.ArmRemoteTransferOutLease([]int{rgID}, reqID)
+	// #5079/#19344: ManualFailoverOwnerless already armed the auto-restore
+	// lease atomically under Manager.mu when outcome != FailoverSuperseded.
 	return nil
 }
 
