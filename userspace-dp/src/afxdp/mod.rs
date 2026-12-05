@@ -907,6 +907,9 @@ mod tests_synced_static_nptv6_15191;
 #[path = "tests_txn_flow_cache.rs"]
 mod tests_txn_flow_cache;
 #[cfg(test)]
+#[path = "tests_tcp_close_seq_flow_cache_19211.rs"]
+mod tests_tcp_close_seq_flow_cache_19211;
+#[cfg(test)]
 #[path = "tests_late_synced_publish_18550.rs"]
 mod tests_late_synced_publish_18550;
 // #18552: a worker promotion and a late peer import of the same tuple

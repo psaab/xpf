@@ -826,7 +826,10 @@ impl SessionTable {
                 tcp_peer_rcv_nxt_seen: false,
                 tcp_rcv_wnd: 0,
                 tcp_seq_seen: false,
-                tcp_peer_ack_end: None,
+                tcp_ack_high: 0,
+                tcp_ack_high_seen: false,
+                tcp_peer_ack_end: 0,
+                tcp_peer_ack_end_seen: false,
                 tcp_window_scale: None,
                 tcp_syn_seen: false,
                 tcp_ws_negotiated: false,
@@ -1614,7 +1617,10 @@ impl SessionTable {
                 tcp_peer_rcv_nxt_seen: false,
                 tcp_rcv_wnd: 0,
                 tcp_seq_seen: false,
-                tcp_peer_ack_end: None,
+                tcp_ack_high: 0,
+                tcp_ack_high_seen: false,
+                tcp_peer_ack_end: 0,
+                tcp_peer_ack_end_seen: false,
                 tcp_window_scale: None,
                 tcp_syn_seen: false,
                 tcp_ws_negotiated: false,
@@ -1675,6 +1681,21 @@ impl SessionTable {
             Some(epoch) => epoch,
             None => self.next_epoch(),
         };
+        // #19211 fold (Seat 3 #1): a split-RG SyncLiveness re-import of the
+        // same incarnation must not wipe `tcp_ack_high` learned by local
+        // forward flow-cache hits while the live `SharedPromote` reverse
+        // companion still relies on it for RST sequence validation. Preserve
+        // `tcp_ack_high` onto the refreshed row and fold it into the live
+        // same-incarnation companion's `tcp_peer_rcv_nxt` (bounded by what the
+        // companion actually sent).
+        let carried_tcp_ack_high = previous.as_ref().and_then(|prev| {
+            (prev.tcp_ack_high_seen && same_install_incarnation(wire_session_id, prev.session_id))
+                .then_some(prev.tcp_ack_high)
+        });
+        if let Some(ack_high) = carried_tcp_ack_high {
+            record.entry.tcp_ack_high = ack_high;
+            record.entry.tcp_ack_high_seen = true;
+        }
         // #6297: route every slab insert through `insert_record` so the
         // live-extent high-watermark (the budgeted refresh walk's bound) is
         // advanced to cover this new slot.
@@ -1683,6 +1704,18 @@ impl SessionTable {
         let index_key = key.clone();
         self.key_to_handle.insert(key, handle);
         self.index_forward_nat_key(&index_key, handle, decision, &metadata);
+        if let Some(ack_high) = carried_tcp_ack_high {
+            let companion_key = reverse_session_key(&index_key, decision.nat);
+            if companion_key != index_key
+                && self.record_by_key_quiet(&companion_key).is_some()
+                && let Some(companion) = self.entry_by_key_mut(&companion_key)
+                && same_install_incarnation(session_id, companion.session_id)
+                && (!companion.tcp_seq_seen || !tcp_seq_after(ack_high, companion.tcp_rcv_nxt))
+            {
+                companion.tcp_peer_rcv_nxt = ack_high;
+                companion.tcp_peer_rcv_nxt_seen = true;
+            }
+        }
         // #18739: when a fresh or unseeded-local-replacing forward replica
         // installs AFTER its peer-synced reverse companion (reverse-before-
         // forward pair import or reverse-first local->sync replacement):
@@ -2317,9 +2350,12 @@ fn ha_resolution_carry_applies(
 /// - #18520 relay bookkeeping, never a forwarding input: `handshake_relayed`,
 ///   `served_here`;
 /// - TCP sequence tracking, read live by the probe's ACK validation and reset
-///   by every replacement (the slow path sees the same reset row):
+///   by every replacement (except `tcp_ack_high`/`tcp_ack_high_seen`, which
+///   #19211 preserves across same-incarnation re-imports and folds into the
+///   live companion's `tcp_peer_rcv_nxt`):
 ///   `tcp_rcv_nxt`, `tcp_peer_rcv_nxt`, `tcp_peer_rcv_nxt_seen`,
-///   `tcp_rcv_wnd`, `tcp_seq_seen`, `tcp_peer_ack_end`, `tcp_window_scale`,
+///   `tcp_rcv_wnd`, `tcp_seq_seen`, `tcp_ack_high`, `tcp_ack_high_seen`,
+///   `tcp_peer_ack_end`, `tcp_peer_ack_end_seen`, `tcp_window_scale`,
 ///   `tcp_syn_seen`, `tcp_ws_negotiated`;
 /// - `persistent_lease_hold`: NAT lease reference bookkeeping the import's
 ///   hold accounting owns (#16615/#17683); no forwarding input.
@@ -2393,7 +2429,10 @@ fn replacement_keeps_incarnation(
         tcp_peer_rcv_nxt_seen: _,
         tcp_rcv_wnd: _,
         tcp_seq_seen: _,
+        tcp_ack_high: _,
+        tcp_ack_high_seen: _,
         tcp_peer_ack_end: _,
+        tcp_peer_ack_end_seen: _,
         tcp_window_scale: _,
         tcp_syn_seen: _,
         tcp_ws_negotiated: _,

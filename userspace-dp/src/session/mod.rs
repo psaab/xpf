@@ -981,7 +981,7 @@ impl SessionEntry {
             // unconditionally: the caller (poll note site) notes only
             // Owner-admitted segments, and a rejected (bad-ack) SYN-ACK
             // never reaches this note, so it cannot launder ISN evidence.
-            self.tcp_peer_ack_end = Some(seq.wrapping_add(1).wrapping_add(payload_len));
+            self.set_tcp_peer_ack_end(Some(seq.wrapping_add(1).wrapping_add(payload_len)));
         }
         // RFC 7323: scaling applies only after WSOPT is seen on SYNs in
         // BOTH directions. tcp_ws_negotiated is set by the table when it
@@ -1001,9 +1001,84 @@ impl SessionEntry {
         if !self.tcp_seq_seen || tcp_seq_after(end, self.tcp_rcv_nxt) {
             self.tcp_rcv_nxt = end;
         }
-        let _ = ack;
+        if has_ack(tcp_flags)
+            && (!self.tcp_ack_high_seen || tcp_seq_after(ack, self.tcp_ack_high))
+        {
+            self.tcp_ack_high = ack;
+            self.tcp_ack_high_seen = true;
+        }
         self.tcp_rcv_wnd = wnd;
         self.tcp_seq_seen = true;
+    }
+    /// #19211: fast-path TCP sequence/ack/window update for an admitted
+    /// non-SYN/non-FIN flow-cache hit. Mirrors `note_tcp_seq_scaled` for
+    /// established ACK/PSH|ACK segments without SYN option handling or a
+    /// companion lookup: this direction's `ack` is stored high-water in
+    /// `tcp_ack_high` on THIS entry so a forward hit never hashes or probes
+    /// the reverse companion (#18533). `tcp_closing_seq_verdict` treats
+    /// `companion.tcp_ack_high` as authoritative on RST teardown.
+    ///
+    /// #19211 fold (Seat 1 MAJOR #2): forward `seq_end` and `ack` jumps are
+    /// bounded to a plausible active window (`max_jump`, clamped to <= 64 MiB)
+    /// once sequence/ack state has been observed so off-path spoofed `ACK`
+    /// segments cannot jump `tcp_rcv_nxt`/`tcp_ack_high` to an attacker-chosen
+    /// value and defeat `#16040`/`#15753`.
+    #[inline]
+    pub(crate) fn note_tcp_seq_cache_hit(
+        &mut self,
+        seq: u32,
+        ack: u32,
+        window: u16,
+        payload_len: u32,
+        tcp_flags: u8,
+        max_window: u32,
+    ) -> bool {
+        let cap = if max_window == 0 { 65_535 } else { max_window };
+        let shift = if !self.tcp_ws_negotiated {
+            0
+        } else {
+            self.tcp_window_scale.unwrap_or(0)
+        };
+        let wnd = (window as u32).saturating_mul(1u32 << shift).min(cap);
+        let ws_max = if self.tcp_ws_negotiated {
+            65_535u32.saturating_mul(1u32 << shift)
+        } else {
+            65_535u32
+        };
+        let max_jump = cap
+            .max(self.tcp_rcv_wnd)
+            .max(ws_max)
+            .saturating_mul(2)
+            .min(64 * 1024 * 1024);
+        let end = seq.wrapping_add(payload_len);
+        if self.tcp_seq_seen {
+            if tcp_seq_after(end, self.tcp_rcv_nxt) {
+                if end.wrapping_sub(self.tcp_rcv_nxt) > max_jump {
+                    return false;
+                }
+                self.tcp_rcv_nxt = end;
+            } else if self.tcp_rcv_nxt.wrapping_sub(seq) > max_jump {
+                return false;
+            }
+        } else {
+            self.tcp_rcv_nxt = end;
+            self.tcp_seq_seen = true;
+        }
+        let mut ack_accepted = true;
+        if has_ack(tcp_flags) {
+            if !self.tcp_ack_high_seen {
+                self.tcp_ack_high = ack;
+                self.tcp_ack_high_seen = true;
+            } else if tcp_seq_after(ack, self.tcp_ack_high) {
+                if ack.wrapping_sub(self.tcp_ack_high) <= max_jump {
+                    self.tcp_ack_high = ack;
+                } else {
+                    ack_accepted = false;
+                }
+            }
+        }
+        self.tcp_rcv_wnd = wnd;
+        ack_accepted
     }
     /// Validate an incoming RST/FIN seq against the peer direction's window.
     /// Caller passes the companion (sender-direction) entry's tracked state
@@ -1012,6 +1087,26 @@ impl SessionEntry {
     /// the sender will send next — an RST seq must fall in the receiver's
     /// window which is mirrored from the companion. For simplicity the table
     /// method checks against the companion entry; see lookup.rs.
+    /// #19211: unpack the inline `(tcp_peer_ack_end, tcp_peer_ack_end_seen)`
+    /// representation (saves 3 bytes of Option<u32> padding so `SessionEntry`
+    /// stays pinned at 648 B with `tcp_ack_high` added).
+    #[inline]
+    pub(crate) fn tcp_peer_ack_end(&self) -> Option<u32> {
+        self.tcp_peer_ack_end_seen.then_some(self.tcp_peer_ack_end)
+    }
+    #[inline]
+    pub(crate) fn set_tcp_peer_ack_end(&mut self, value: Option<u32>) {
+        match value {
+            Some(v) => {
+                self.tcp_peer_ack_end = v;
+                self.tcp_peer_ack_end_seen = true;
+            }
+            None => {
+                self.tcp_peer_ack_end = 0;
+                self.tcp_peer_ack_end_seen = false;
+            }
+        }
+    }
     #[inline]
     pub(crate) fn tcp_seq_valid(&self, seq: u32) -> bool {
         if !self.tcp_seq_seen {
@@ -1742,6 +1837,14 @@ struct SessionEntry {
     tcp_peer_rcv_nxt_seen: bool,
     tcp_rcv_wnd: u32,
     tcp_seq_seen: bool,
+    /// #19211: highest ACK observed on segments sent IN THIS DIRECTION (which
+    /// acknowledges bytes the COMPANION direction sent). Stored locally on
+    /// this entry so a forward flow-cache hit records client ACKs inside its
+    /// existing single-entry borrow — zero companion lookup or extra key hash
+    /// on the hot path (#18533). Combined with `companion.tcp_peer_rcv_nxt`
+    /// in `tcp_closing_seq_verdict` on RST teardown. Node-local, no wire.
+    tcp_ack_high: u32,
+    tcp_ack_high_seen: bool,
     /// #16042 fold: ack END of THIS direction's SYN (seq + 1 + payload —
     /// a SYN consumes itself and any payload it carries), or `None` when
     /// no SYN was observed/seeded for this direction (mid-stream pickup,
@@ -1755,7 +1858,11 @@ struct SessionEntry {
     /// SYNs it observes; an HA import therefore starts with unknown
     /// evidence and its first completing segment is flags-only
     /// (fail-open), never fail-closed.
-    tcp_peer_ack_end: Option<u32>,
+    /// `tcp_peer_ack_end` / `tcp_peer_ack_end_seen`: stored as a `(u32, bool)`
+    /// pair instead of `Option<u32>` so the 3 bytes of discriminant padding
+    /// pack with adjacent flags and `SessionEntry` stays 648 B (#18722/#19211).
+    tcp_peer_ack_end: u32,
+    tcp_peer_ack_end_seen: bool,
     /// #15947 (H29-02): RFC 7323 window-scale shift learned from this
     /// direction's SYN (WSOPT kind 3), or None until a SYN carrying the
     /// option is noted. Node-local, no wire — a peer re-derives its own
@@ -2040,6 +2147,19 @@ struct PMechReservationRecord {
     dst_ip: IpAddr,
 }
 
+/// #19211: O(1) TCP header sequence/ack/window snapshot passed from the
+/// flow-cache hit path into `probe_hit_inner` so established cached data and
+/// peer ACKs keep closing-segment sequence validation (`tcp_closing_seq_verdict`)
+/// current without adding any extra session-table hash lookup or L2/L3 frame
+/// parse (#17268/#18533).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpHitSeq {
+    pub seq: u32,
+    pub ack: u32,
+    pub window: u16,
+    pub max_window: u32,
+}
+
 /// #15947 fold: one session half's exact pre-probe state.
 #[derive(Clone, Copy)]
 struct ProbeHalfUndo {
@@ -2052,6 +2172,13 @@ struct ProbeHalfUndo {
     last_seen_ns: u64,
     last_packet_seen_ns: u64,
     expires_after_ns: u64,
+    tcp_rcv_nxt: u32,
+    tcp_peer_rcv_nxt: u32,
+    tcp_peer_rcv_nxt_seen: bool,
+    tcp_rcv_wnd: u32,
+    tcp_seq_seen: bool,
+    tcp_ack_high: u32,
+    tcp_ack_high_seen: bool,
 }
 
 impl ProbeHalfUndo {
@@ -2067,6 +2194,13 @@ impl ProbeHalfUndo {
             last_seen_ns: entry.last_seen_ns,
             last_packet_seen_ns: entry.last_packet_seen_ns,
             expires_after_ns: entry.expires_after_ns,
+            tcp_rcv_nxt: entry.tcp_rcv_nxt,
+            tcp_peer_rcv_nxt: entry.tcp_peer_rcv_nxt,
+            tcp_peer_rcv_nxt_seen: entry.tcp_peer_rcv_nxt_seen,
+            tcp_rcv_wnd: entry.tcp_rcv_wnd,
+            tcp_seq_seen: entry.tcp_seq_seen,
+            tcp_ack_high: entry.tcp_ack_high,
+            tcp_ack_high_seen: entry.tcp_ack_high_seen,
         }
     }
 }
@@ -5022,6 +5156,7 @@ impl SessionTable {
             &mut ack_provider,
             &mut ack_cache,
             false,
+            None,
             &mut wire_canonical,
         )
         .is_live()
@@ -5054,6 +5189,7 @@ impl SessionTable {
             &mut ack_provider,
             &mut ack_cache,
             false,
+            None,
             &mut wire_canonical,
         )
         .is_live()
@@ -5092,6 +5228,7 @@ impl SessionTable {
             &mut ack_provider,
             &mut ack_cache,
             true,
+            None,
             &mut wire_canonical,
         )
         .is_live()
@@ -5231,6 +5368,47 @@ impl SessionTable {
             &mut ack_provider,
             &mut ack_cache,
             rollback_possible,
+            None,
+            wire_canonical,
+        )
+    }
+
+    /// #19211: production cache-hit probe carrying an O(1) meta-derived
+    /// [`TcpHitSeq`] snapshot alongside the lazy #17268 handshake ACK
+    /// provider. Updates TCP sequence/ack/window state inside the existing
+    /// session-entry borrow(s) with zero extra `SessionKey` hashes.
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub fn probe_hit_deferring_state_update_with_seq_verdict_lazy<F>(
+        &mut self,
+        key: &SessionKey,
+        expected_install_epoch: u64,
+        now_ns: u64,
+        len: u64,
+        tcp_flags: u8,
+        payload_len: u32,
+        dscp: u8,
+        mut ack_provider: F,
+        rollback_possible: bool,
+        tcp_seq: Option<TcpHitSeq>,
+        wire_canonical: &mut Option<SessionKey>,
+    ) -> ProbeHitVerdict
+    where
+        F: FnMut() -> Option<u32>,
+    {
+        let mut ack_cache = None;
+        self.probe_hit_inner(
+            key,
+            expected_install_epoch,
+            now_ns,
+            len,
+            tcp_flags,
+            payload_len,
+            dscp,
+            false,
+            &mut ack_provider,
+            &mut ack_cache,
+            rollback_possible,
+            tcp_seq,
             wire_canonical,
         )
     }
@@ -5360,6 +5538,13 @@ impl SessionTable {
                 // opening override captured in it), not keep the
                 // established duration the completion stamped.
                 entry.expires_after_ns = snap.expires_after_ns;
+                entry.tcp_rcv_nxt = snap.tcp_rcv_nxt;
+                entry.tcp_peer_rcv_nxt = snap.tcp_peer_rcv_nxt;
+                entry.tcp_peer_rcv_nxt_seen = snap.tcp_peer_rcv_nxt_seen;
+                entry.tcp_rcv_wnd = snap.tcp_rcv_wnd;
+                entry.tcp_seq_seen = snap.tcp_seq_seen;
+                entry.tcp_ack_high = snap.tcp_ack_high;
+                entry.tcp_ack_high_seen = snap.tcp_ack_high_seen;
                 seen = entry.last_seen_ns;
             }
             table.push_to_wheel(half_key, seen);
@@ -5459,6 +5644,7 @@ impl SessionTable {
         ack
     }
 
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn probe_hit_inner<F>(
         &mut self,
         key: &SessionKey,
@@ -5472,6 +5658,7 @@ impl SessionTable {
         ack_provider: &mut F,
         ack_cache: &mut Option<Option<u32>>,
         record_undo: bool,
+        tcp_seq: Option<TcpHitSeq>,
         wire_canonical: &mut Option<SessionKey>,
     ) -> ProbeHitVerdict
     where
@@ -5504,6 +5691,11 @@ impl SessionTable {
         let mut close_class_before = 0u8;
         let mut canonical_refresh_key: Option<SessionKey> = None;
         let mut reverse_fold: Option<(SessionKey, crate::nat::NatDecision)> = None;
+        // #19211: set when this hit has already updated TCP sequence state
+        // (steady-state established hit, including half-close `closing == true`,
+        // or after handshake completion below). Prevents unvalidated wrong-ACK
+        // hits on an incomplete handshake from advancing seq/ack state.
+        let mut tcp_seq_applied = false;
         // #15947 fold / #18533: the deferring arm's rollback record (it is
         // the sole caller that can roll back). The probed record is copied
         // out of the borrow below BEFORE it is mutated; every other piece is
@@ -5626,6 +5818,25 @@ impl SessionTable {
                 } else {
                     reverse_fold = Some((record.key.clone(), entry.decision.nat));
                 }
+                // #19211: keep per-direction TCP seq/ack/window current on
+                // established flow-cache hits (including half-close `closing`,
+                // so peer data sent before the second FIN advances `rcv_nxt`).
+                // Runs inside the existing single-record borrow — zero extra
+                // key hashes (#18533). Incomplete handshakes wait until
+                // completion below so a wrong-ACK packet cannot poison state.
+                if let Some(hit_seq) = tcp_seq
+                    && entry.established
+                    && !entry.handshake_pending
+                {
+                    tcp_seq_applied = entry.note_tcp_seq_cache_hit(
+                        hit_seq.seq,
+                        hit_seq.ack,
+                        hit_seq.window,
+                        payload_len,
+                        tcp_flags,
+                        hit_seq.max_window,
+                    );
+                }
                 }
                 (probed, ack_validation_candidate)
             }
@@ -5665,6 +5876,7 @@ impl SessionTable {
                     ack_provider,
                     ack_cache,
                     record_undo,
+                    tcp_seq,
                     wire_canonical,
                 );
             }
@@ -5765,6 +5977,21 @@ impl SessionTable {
                     &timeouts,
                     entry.metadata.inactivity_timeout_ns,
                     opening_override_ns,
+                );
+            }
+            // #19211: a completing flow-cache hit has passed ACK validation
+            // above; record its seq/ack/window onto the probed direction now.
+            if !tcp_seq_applied
+                && let Some(hit_seq) = tcp_seq
+                && let Some(entry) = self.entry_by_key_mut(key)
+            {
+                tcp_seq_applied = entry.note_tcp_seq_cache_hit(
+                    hit_seq.seq,
+                    hit_seq.ack,
+                    hit_seq.window,
+                    payload_len,
+                    tcp_flags,
+                    hit_seq.max_window,
                 );
             }
             self.propagate_tcp_state_to_companion(
@@ -5904,6 +6131,21 @@ impl SessionTable {
                 let entry = &mut record.entry;
                 entry.counters.account(true, len);
                 entry.observed_tcp_flags |= tcp_flags;
+                // #19211: this reverse cache hit already holds `&mut forward`
+                // for counter folding (zero extra lookup). Mirror its ACK into
+                // `forward.tcp_peer_rcv_nxt` high-water (captured in
+                // `undo.companion` above if rollback is possible), never past
+                // what `forward` actually sent (`forward.tcp_rcv_nxt`).
+                if tcp_seq_applied
+                    && let Some(hit_seq) = tcp_seq
+                    && crate::tcp_flags::has_ack(tcp_flags)
+                    && (!entry.tcp_seq_seen || !tcp_seq_after(hit_seq.ack, entry.tcp_rcv_nxt))
+                    && (!entry.tcp_peer_rcv_nxt_seen
+                        || tcp_seq_after(hit_seq.ack, entry.tcp_peer_rcv_nxt))
+                {
+                    entry.tcp_peer_rcv_nxt = hit_seq.ack;
+                    entry.tcp_peer_rcv_nxt_seen = true;
+                }
                 let wire = entry.tcp_handshake_state_wire(fwd_key.protocol);
                 stamped = Some((fwd_key.clone(), wire, entry.counters.rev_packets));
             } else if let Some(entry) = self.entry_by_key_mut(key) {
@@ -6860,7 +7102,7 @@ impl SessionTable {
         // would skip the check for exactly the common no-WSOPT pair.
         if has_ack(tcp_flags) && companion_key != *hit_key {
             if let (Some(ack), Some(companion)) = (ack, companion) {
-                if let Some(expected) = companion.tcp_peer_ack_end {
+                if let Some(expected) = companion.tcp_peer_ack_end() {
                     if companion.tcp_seq_seen {
                         let send_end = companion.tcp_rcv_nxt;
                         if tcp_seq_after(expected, send_end)

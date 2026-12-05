@@ -292,3 +292,754 @@ fn rst_exact_uses_endpoint_rcv_nxt_not_send_end_16040() {
     assert_eq!(table.tcp_closing_seq_verdict(&forward, 1101, TCP_RST), SeqVerdict::Valid);
     assert_eq!(table.tcp_closing_seq_verdict(&forward, 1051, TCP_RST), SeqVerdict::Invalid, "stale endpoint position no longer exact");
 }
+
+#[test]
+fn dropped_probe_hit_rolls_back_tcp_seq_and_ack_19211() {
+    let forward = key_v4();
+    let mut table = SessionTable::new();
+    let t0 = 10_000_000_000u64;
+    let reverse = install_forward_reverse_pair(&mut table, &forward, t0, TCP_SYN);
+    // Complete handshake so both halves are steady-state established.
+    assert!(table
+        .lookup_with_origin_with_ack(&reverse, t0 + 1_000_000, TCP_SYN | TCP_ACK, 0, Some(1001))
+        .is_some());
+    table.note_tcp_seq(&reverse, 5000, 1001, 4096, 0, TCP_SYN | TCP_ACK, 0);
+    assert!(table
+        .lookup_with_origin_with_ack(&forward, t0 + 2_000_000, TCP_ACK, 0, Some(5001))
+        .is_some());
+    table.note_tcp_seq(&forward, 1001, 5001, 4096, 0, TCP_ACK, 0);
+
+    // Server sends 4000 bytes so reverse.tcp_rcv_nxt = 9001, making client ack=9001 valid.
+    table.note_tcp_seq(&reverse, 5001, 1001, 4096, 4000, TCP_ACK | crate::tcp_flags::TCP_PSH, 0);
+    assert_eq!(table.entry_by_key(&reverse).unwrap().tcp_rcv_nxt, 9001);
+
+    // A droppable forward cache hit advances forward seq/ack, then gets rolled back.
+    let mut wire = None;
+    let verdict = table.probe_hit_deferring_state_update_with_seq_verdict_lazy(
+        &forward,
+        PROBE_ANY_INCARNATION,
+        t0 + 3_000_000,
+        1466,
+        TCP_ACK | crate::tcp_flags::TCP_PSH,
+        1400,
+        0,
+        || None,
+        true,
+        Some(TcpHitSeq {
+            seq: 1001,
+            ack: 9001,
+            window: 8192,
+            max_window: 0,
+        }),
+        &mut wire,
+    );
+    assert!(verdict.is_live());
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_rcv_nxt, 2401);
+    assert_eq!(table.tcp_closing_seq_verdict(&reverse, 9001, TCP_RST), SeqVerdict::Valid);
+
+    table.rollback_dropped_probe_hit(&forward, 1466, TCP_ACK | crate::tcp_flags::TCP_PSH);
+    assert_eq!(
+        table.entry_by_key(&forward).unwrap().tcp_rcv_nxt,
+        1001,
+        "dropped forward cache hit must roll back tcp_rcv_nxt"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&reverse, 9001, TCP_RST),
+        SeqVerdict::Invalid,
+        "dropped forward cache hit must roll back tcp_ack_high"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&reverse, 5001, TCP_RST),
+        SeqVerdict::Valid,
+        "pre-drop endpoint rcv_nxt must be restored"
+    );
+
+    // Client sends 1400 bytes (admitted) so forward.tcp_rcv_nxt = 2401, making reverse ack=2401 valid.
+    table.note_tcp_seq(&forward, 1001, 5001, 4096, 1400, TCP_ACK | crate::tcp_flags::TCP_PSH, 0);
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_rcv_nxt, 2401);
+
+    // Same for a droppable reverse cache hit updating forward.tcp_peer_rcv_nxt.
+    let mut rev_wire = None;
+    let rev_verdict = table.probe_hit_deferring_state_update_with_seq_verdict_lazy(
+        &reverse,
+        PROBE_ANY_INCARNATION,
+        t0 + 4_000_000,
+        66,
+        TCP_ACK,
+        0,
+        0,
+        || None,
+        true,
+        Some(TcpHitSeq {
+            seq: 9001,
+            ack: 2401,
+            window: 8192,
+            max_window: 0,
+        }),
+        &mut rev_wire,
+    );
+    assert!(rev_verdict.is_live());
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_peer_rcv_nxt, 2401);
+
+    table.rollback_dropped_probe_hit(&reverse, 66, TCP_ACK);
+    assert_eq!(
+        table.entry_by_key(&forward).unwrap().tcp_peer_rcv_nxt,
+        1001,
+        "dropped reverse cache hit must roll back forward.tcp_peer_rcv_nxt"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&forward, 2401, TCP_RST),
+        SeqVerdict::Invalid,
+        "dropped reverse cache hit must not advance RST target"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&forward, 1001, TCP_RST),
+        SeqVerdict::Valid,
+        "pre-drop forward RST target must be restored"
+    );
+}
+
+#[test]
+fn split_worker_cached_hits_keep_per_worker_fin_current_and_rst_unknown_19211() {
+    let forward = key_v4();
+    let t0 = 10_000_000_000u64;
+
+    // Worker A: authoritative table serving forward direction only.
+    let mut worker_a = SessionTable::new();
+    let reverse = install_forward_reverse_pair(&mut worker_a, &forward, t0, TCP_SYN);
+    worker_a.seed_tcp_isn(&forward, 1000, 0, TCP_SYN);
+
+    // Worker B: replica table serving reverse direction only.
+    let mut worker_b = SessionTable::new();
+    let synced_fwd = worker_a.synced_entry_for(&forward).expect("synced fwd");
+    let synced_rev = worker_a.synced_entry_for(&reverse).expect("synced rev");
+    let install_replica = |key: SessionKey, synced: crate::afxdp::SyncedSessionEntry| SessionInstall {
+        key,
+        decision: synced.decision,
+        metadata: synced.metadata,
+        source_nat_static: synced.source_nat_static,
+        origin: SessionOrigin::WorkerLocalImport,
+        now_ns: t0,
+        protocol: PROTO_TCP,
+        tcp_flags: TCP_SYN,
+        generation: 0,
+        session_id: synced.session_id,
+        tcp_close_class: 0,
+        tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+        persistent_lease_hold: None,
+        fwd_packets: 0,
+        rev_packets: 0,
+    };
+    assert!(worker_b.upsert_synced_with_origin(install_replica(forward.clone(), synced_fwd), true));
+    worker_b.seed_tcp_isn(&forward, 1000, 0, TCP_SYN);
+    assert!(worker_b.upsert_synced_with_origin(install_replica(reverse.clone(), synced_rev), true));
+
+    // Server SYN-ACK lands on Worker B -> promotes B and relays Promoted to A.
+    assert!(worker_b
+        .lookup_with_origin_with_ack(&reverse, t0 + 1_000_000, TCP_SYN | TCP_ACK, 0, Some(1001))
+        .is_some());
+    worker_b.note_tcp_seq(&reverse, 5000, 1001, 4096, 0, TCP_SYN | TCP_ACK, 0);
+    let mut relays = Vec::new();
+    worker_b.drain_handshake_relays_into(&mut relays);
+    for relay in relays.drain(..) {
+        worker_a.apply_handshake_relay(&relay, t0 + 1_500_000);
+    }
+
+    // Client 3rd ACK lands on Worker A -> completes A and relays Completed to B.
+    assert!(worker_a
+        .lookup_with_origin_with_ack(&forward, t0 + 2_000_000, TCP_ACK, 0, Some(5001))
+        .is_some());
+    worker_a.note_tcp_seq(&forward, 1001, 5001, 4096, 0, TCP_ACK, 0);
+    worker_a.drain_handshake_relays_into(&mut relays);
+    for relay in relays.drain(..) {
+        worker_b.apply_handshake_relay(&relay, t0 + 2_500_000);
+    }
+
+    // Forward cached data (100_000 bytes) served on Worker A only.
+    let mut wire = None;
+    assert!(worker_a
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &forward,
+            PROBE_ANY_INCARNATION,
+            t0 + 3_000_000,
+            1466,
+            TCP_ACK | crate::tcp_flags::TCP_PSH,
+            100_000,
+            0,
+            || None,
+            false,
+            Some(TcpHitSeq {
+                seq: 1001,
+                ack: 5001,
+                window: 4096,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+
+    // Reverse cached data (80_000 bytes) served on Worker B only.
+    let mut rev_wire = None;
+    assert!(worker_b
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &reverse,
+            PROBE_ANY_INCARNATION,
+            t0 + 4_000_000,
+            1466,
+            TCP_ACK | crate::tcp_flags::TCP_PSH,
+            80_000,
+            0,
+            || None,
+            false,
+            Some(TcpHitSeq {
+                seq: 5001,
+                ack: 101_001,
+                window: 4096,
+                max_window: 0,
+            }),
+            &mut rev_wire,
+        )
+        .is_live());
+
+    // Worker A validates forward FIN against its updated rcv_nxt (101_001);
+    // off-window forward FIN is rejected; forward RST is Unknown (never saw server ACK).
+    assert_eq!(worker_a.tcp_closing_seq_verdict(&forward, 101_001, TCP_FIN), SeqVerdict::Valid);
+    assert_eq!(worker_a.tcp_closing_seq_verdict(&forward, 1001, TCP_FIN), SeqVerdict::Invalid);
+    assert_eq!(worker_a.tcp_closing_seq_verdict(&forward, 101_001, TCP_RST), SeqVerdict::Unknown);
+
+    // Worker B validates reverse FIN against its updated rcv_nxt (85_001);
+    // off-window reverse FIN is rejected; reverse RST is Unknown (never saw client ACK).
+    assert_eq!(worker_b.tcp_closing_seq_verdict(&reverse, 85_001, TCP_FIN), SeqVerdict::Valid);
+    assert_eq!(worker_b.tcp_closing_seq_verdict(&reverse, 5001, TCP_FIN), SeqVerdict::Invalid);
+    assert_eq!(worker_b.tcp_closing_seq_verdict(&reverse, 85_001, TCP_RST), SeqVerdict::Unknown);
+
+    // Cross-worker FIN/RST (forward FIN/RST arriving on Worker B where forward.tcp_seq_seen == false)
+    // fails open to Unknown rather than falsely dropping.
+    assert_eq!(worker_b.tcp_closing_seq_verdict(&forward, 101_001, TCP_FIN), SeqVerdict::Unknown);
+    assert_eq!(worker_b.tcp_closing_seq_verdict(&forward, 101_001, TCP_RST), SeqVerdict::Unknown);
+}
+
+#[test]
+fn forward_cached_acks_past_2gib_wraparound_rst_valid_19211() {
+    // Seat 1 MAJOR #1: advance reverse data + forward cached ACKs past 2^31
+    // bytes (~2.4 GiB) in < 2^31 steps while `reverse.tcp_peer_rcv_nxt` stays
+    // frozen at `S_ISN + 1`. `tcp_closing_seq_verdict(&reverse, cur, TCP_RST)`
+    // must treat `forward.tcp_ack_high` as authoritative instead of inverting
+    // `tcp_seq_after(forward.tcp_ack_high, reverse.tcp_peer_rcv_nxt)`.
+    let forward = key_v4();
+    let mut table = SessionTable::new();
+    let t0 = 10_000_000_000u64;
+    let reverse = install_forward_reverse_pair(&mut table, &forward, t0, TCP_SYN);
+    let c_isn = 1000u32;
+    let s_isn = 5000u32;
+    assert!(table
+        .lookup_with_origin_with_ack(&reverse, t0 + 1_000_000, TCP_SYN | TCP_ACK, 0, Some(c_isn + 1))
+        .is_some());
+    table.note_tcp_seq(&reverse, s_isn, c_isn + 1, 65_535, 0, TCP_SYN | TCP_ACK, 0);
+    assert!(table
+        .lookup_with_origin_with_ack(&forward, t0 + 2_000_000, TCP_ACK, 0, Some(s_isn + 1))
+        .is_some());
+    table.note_tcp_seq(&forward, c_isn + 1, s_isn + 1, 65_535, 0, TCP_ACK, 0);
+
+    let step = 60_000u32;
+    let steps = 40_000u32; // 40_000 * 60_000 = 2_400_000_000 > 2^31
+    let mut s_seq = s_isn.wrapping_add(1);
+    let mut wire = None;
+    for i in 0..steps {
+        let now = t0 + 3_000_000 + u64::from(i) * 1_000;
+        assert!(table
+            .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+                &reverse,
+                PROBE_ANY_INCARNATION,
+                now,
+                66,
+                TCP_ACK | crate::tcp_flags::TCP_PSH,
+                step,
+                0,
+                || None,
+                false,
+                Some(TcpHitSeq {
+                    seq: s_seq,
+                    ack: c_isn + 1,
+                    window: 65_535,
+                    max_window: 0,
+                }),
+                &mut wire,
+            )
+            .is_live());
+        s_seq = s_seq.wrapping_add(step);
+        assert!(table
+            .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+                &forward,
+                PROBE_ANY_INCARNATION,
+                now + 500,
+                66,
+                TCP_ACK,
+                0,
+                0,
+                || None,
+                false,
+                Some(TcpHitSeq {
+                    seq: c_isn + 1,
+                    ack: s_seq,
+                    window: 65_535,
+                    max_window: 0,
+                }),
+                &mut wire,
+            )
+            .is_live());
+    }
+
+    // Premise: `reverse.tcp_peer_rcv_nxt` is still frozen at `s_isn + 1`, and
+    // serial arithmetic `tcp_seq_after(s_seq, s_isn + 1)` has wrapped to false.
+    assert_eq!(table.entry_by_key(&reverse).unwrap().tcp_peer_rcv_nxt, s_isn + 1);
+    assert!(
+        !tcp_seq_after(s_seq, s_isn + 1),
+        "premise: cumulative transfer exceeded 2^31 bytes"
+    );
+
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&reverse, s_seq, TCP_RST),
+        SeqVerdict::Valid,
+        "server RST after >2 GiB cached forward ACKs must remain Valid"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&reverse, s_isn + 1, TCP_RST),
+        SeqVerdict::Invalid,
+        "stale pre-cache server RST must remain Invalid"
+    );
+
+    // Slow-path `note_tcp_seq_scaled` on forward must also sync `reverse.tcp_peer_rcv_nxt`
+    // past the 2 GiB wraparound without inverting against stale `s_isn + 1`.
+    table.note_tcp_seq(&forward, c_isn + 1, s_seq, 65_535, 0, TCP_FIN | TCP_ACK, 0);
+    assert_eq!(
+        table.entry_by_key(&reverse).unwrap().tcp_peer_rcv_nxt,
+        s_seq,
+        "slow-path note must sync companion tcp_peer_rcv_nxt past 2 GiB wraparound"
+    );
+}
+
+#[test]
+fn off_path_spoofed_ack_cannot_poison_seq_or_ack_19211() {
+    // Seat 1 MAJOR #2: 2-packet off-path spoofed ACK attack (trying both X and
+    // X ^ 0x8000_0000, plus in-window seq with off-window or unsent ack) must
+    // not poison tcp_rcv_nxt / tcp_ack_high / tcp_peer_rcv_nxt or defeat #16040.
+    let forward = key_v4();
+    let mut table = SessionTable::new();
+    let t0 = 10_000_000_000u64;
+    let reverse = install_forward_reverse_pair(&mut table, &forward, t0, TCP_SYN);
+    let c_isn = 1000u32;
+    let s_isn = 5000u32;
+    assert!(table
+        .lookup_with_origin_with_ack(&reverse, t0 + 1_000_000, TCP_SYN | TCP_ACK, 0, Some(c_isn + 1))
+        .is_some());
+    table.note_tcp_seq(&reverse, s_isn, c_isn + 1, 4096, 0, TCP_SYN | TCP_ACK, 0);
+    assert!(table
+        .lookup_with_origin_with_ack(&forward, t0 + 2_000_000, TCP_ACK, 0, Some(s_isn + 1))
+        .is_some());
+    table.note_tcp_seq(&forward, c_isn + 1, s_isn + 1, 4096, 0, TCP_ACK, 0);
+
+    let spoof_x = 0x1234_5678u32;
+    let spoof_flip = spoof_x ^ 0x8000_0000;
+    let mut wire = None;
+
+    // 1. Two off-window spoofed forward ACKs (X and X ^ 0x8000_0000) with window=0.
+    for (idx, bad) in [spoof_x, spoof_flip].into_iter().enumerate() {
+        assert!(table
+            .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+                &forward,
+                PROBE_ANY_INCARNATION,
+                t0 + 3_000_000 + idx as u64 * 1_000,
+                66,
+                TCP_ACK,
+                100,
+                0,
+                || None,
+                false,
+                Some(TcpHitSeq {
+                    seq: bad,
+                    ack: bad,
+                    window: 0,
+                    max_window: 0,
+                }),
+                &mut wire,
+            )
+            .is_live());
+        // Same spoofed pair on reverse.
+        assert!(table
+            .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+                &reverse,
+                PROBE_ANY_INCARNATION,
+                t0 + 3_500_000 + idx as u64 * 1_000,
+                66,
+                TCP_ACK,
+                100,
+                0,
+                || None,
+                false,
+                Some(TcpHitSeq {
+                    seq: bad,
+                    ack: bad,
+                    window: 0,
+                    max_window: 0,
+                }),
+                &mut wire,
+            )
+            .is_live());
+    }
+
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_rcv_nxt, c_isn + 1);
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_rcv_wnd, 4096);
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_peer_rcv_nxt, c_isn + 1);
+    assert_eq!(table.entry_by_key(&reverse).unwrap().tcp_rcv_nxt, s_isn + 1);
+    assert_eq!(table.entry_by_key(&reverse).unwrap().tcp_rcv_wnd, 4096);
+    assert_eq!(table.entry_by_key(&reverse).unwrap().tcp_peer_rcv_nxt, s_isn + 1);
+
+    for bad in [spoof_x, spoof_flip, spoof_x + 100, spoof_flip + 100] {
+        assert_eq!(table.tcp_closing_seq_verdict(&forward, bad, TCP_RST), SeqVerdict::Invalid);
+        assert_eq!(table.tcp_closing_seq_verdict(&forward, bad, TCP_FIN), SeqVerdict::Invalid);
+        assert_eq!(table.tcp_closing_seq_verdict(&reverse, bad, TCP_RST), SeqVerdict::Invalid);
+        assert_eq!(table.tcp_closing_seq_verdict(&reverse, bad, TCP_FIN), SeqVerdict::Invalid);
+    }
+
+    // 2. In-window seq with ACK claiming unsent bytes (within max_jump, past companion tcp_rcv_nxt):
+    //    must never advance RST target past what the companion actually sent.
+    let unsent_c_ack = (s_isn + 1).wrapping_add(20_000);
+    let unsent_s_ack = (c_isn + 1).wrapping_add(20_000);
+    assert!(table
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &forward,
+            PROBE_ANY_INCARNATION,
+            t0 + 4_000_000,
+            66,
+            TCP_ACK,
+            0,
+            0,
+            || None,
+            false,
+            Some(TcpHitSeq {
+                seq: c_isn + 1,
+                ack: unsent_c_ack,
+                window: 4096,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    assert!(table
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &reverse,
+            PROBE_ANY_INCARNATION,
+            t0 + 4_100_000,
+            66,
+            TCP_ACK,
+            0,
+            0,
+            || None,
+            false,
+            Some(TcpHitSeq {
+                seq: s_isn + 1,
+                ack: unsent_s_ack,
+                window: 4096,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&reverse, unsent_c_ack, TCP_RST),
+        SeqVerdict::Invalid,
+        "unsent forward ack must not authorize forged server RST"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&forward, unsent_s_ack, TCP_RST),
+        SeqVerdict::Invalid,
+        "unsent reverse ack must not authorize forged client RST"
+    );
+    // Legitimate endpoints' closing segments remain Valid.
+    assert_eq!(table.tcp_closing_seq_verdict(&forward, c_isn + 1, TCP_RST), SeqVerdict::Valid);
+    assert_eq!(table.tcp_closing_seq_verdict(&forward, c_isn + 1, TCP_FIN), SeqVerdict::Valid);
+    assert_eq!(table.tcp_closing_seq_verdict(&reverse, s_isn + 1, TCP_RST), SeqVerdict::Valid);
+    assert_eq!(table.tcp_closing_seq_verdict(&reverse, s_isn + 1, TCP_FIN), SeqVerdict::Valid);
+
+    // 3. R2 Seat 2 Finding 1: client sends 4000 bytes (`forward.tcp_rcv_nxt = 5001`),
+    //    then a spoofed reverse cache hit arrives with an OUT-OF-WINDOW `seq` (`spoof_x`)
+    //    carrying an IN-RANGE `ack` (`5001`). `note_tcp_seq_cache_hit` must return false
+    //    so `reverse_fold` does NOT mirror that `ack` into `forward.tcp_peer_rcv_nxt`.
+    table.note_tcp_seq(&forward, c_isn + 1, s_isn + 1, 4096, 4000, TCP_ACK | crate::tcp_flags::TCP_PSH, 0);
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_rcv_nxt, c_isn + 4001);
+    assert!(table
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &reverse,
+            PROBE_ANY_INCARNATION,
+            t0 + 4_200_000,
+            66,
+            TCP_ACK,
+            0,
+            0,
+            || None,
+            false,
+            Some(TcpHitSeq {
+                seq: spoof_x,
+                ack: c_isn + 4001,
+                window: 4096,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    assert_eq!(
+        table.entry_by_key(&forward).unwrap().tcp_peer_rcv_nxt,
+        c_isn + 1,
+        "out-of-window reverse cache hit must not mirror its ack into forward.tcp_peer_rcv_nxt"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&forward, c_isn + 4001, TCP_RST),
+        SeqVerdict::Invalid,
+        "out-of-window reverse hit must not advance client RST target"
+    );
+    assert_eq!(table.tcp_closing_seq_verdict(&forward, c_isn + 1, TCP_RST), SeqVerdict::Valid);
+}
+
+#[test]
+fn split_rg_sync_reimport_preserves_forward_ack_high_for_reverse_rst_19211() {
+    // Seat 3 Finding #1: split-RG SyncLiveness re-import of `forward` over a
+    // live `SharedPromote` `reverse` must preserve `forward.tcp_ack_high` (and
+    // fold it into `reverse.tcp_peer_rcv_nxt`) for the same incarnation, while
+    // a new incarnation (`different session_id`) must NOT inherit it.
+    let forward = key_v4();
+    let mut table = SessionTable::new();
+    let t0 = 10_000_000_000u64;
+    let reverse = install_forward_reverse_pair(&mut table, &forward, t0, TCP_SYN);
+    let synced_fwd = table.synced_entry_for(&forward).expect("synced fwd");
+    let synced_rev = table.synced_entry_for(&reverse).expect("synced rev");
+    let sid = synced_fwd.session_id;
+    assert_ne!(sid, 0);
+
+    // Replace both halves with peer-synced/SharedPromote shape under same session_id.
+    let make_import = |key: SessionKey,
+                       synced: &crate::afxdp::SyncedSessionEntry,
+                       origin: SessionOrigin,
+                       session_id: u64,
+                       now_ns: u64| SessionInstall {
+        key,
+        decision: synced.decision,
+        metadata: synced.metadata.clone(),
+        source_nat_static: synced.source_nat_static,
+        origin,
+        now_ns,
+        protocol: PROTO_TCP,
+        tcp_flags: TCP_ACK,
+        generation: 0,
+        session_id,
+        tcp_close_class: 0,
+        tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+        persistent_lease_hold: None,
+        fwd_packets: 1,
+        rev_packets: 1,
+    };
+    assert!(table.upsert_synced_with_origin(
+        make_import(forward.clone(), &synced_fwd, SessionOrigin::SyncImport, sid, t0 + 1_000_000),
+        true,
+    ));
+    assert!(table.upsert_synced_with_origin(
+        make_import(reverse.clone(), &synced_rev, SessionOrigin::SharedPromote, sid, t0 + 1_000_000),
+        true,
+    ));
+
+    // Seed handshake seq + server data (4000 bytes -> reverse.tcp_rcv_nxt = 9001)
+    // and client ACK via forward cache hit (forward.tcp_ack_high = 9001).
+    table.note_tcp_seq(&reverse, 5000, 1001, 8192, 0, TCP_SYN | TCP_ACK, 0);
+    table.note_tcp_seq(&forward, 1001, 5001, 8192, 0, TCP_ACK, 0);
+    table.note_tcp_seq(&reverse, 5001, 1001, 8192, 4000, TCP_ACK | crate::tcp_flags::TCP_PSH, 0);
+    let mut wire = None;
+    assert!(table
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &forward,
+            PROBE_ANY_INCARNATION,
+            t0 + 2_000_000,
+            66,
+            TCP_ACK,
+            0,
+            0,
+            || None,
+            false,
+            Some(TcpHitSeq {
+                seq: 1001,
+                ack: 9001,
+                window: 8192,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    assert_eq!(table.entry_by_key(&reverse).unwrap().tcp_peer_rcv_nxt, 5001);
+
+    // Split-RG SyncLiveness re-import replaces `forward` with the SAME session_id.
+    assert!(table.upsert_synced_with_origin(
+        make_import(forward.clone(), &synced_fwd, SessionOrigin::SyncImport, sid, t0 + 5_000_000),
+        true,
+    ));
+    assert_eq!(table.entry_by_key(&forward).unwrap().tcp_ack_high, 9001);
+    assert!(table.entry_by_key(&forward).unwrap().tcp_ack_high_seen);
+    assert_eq!(table.entry_by_key(&reverse).unwrap().tcp_peer_rcv_nxt, 9001);
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&reverse, 9001, TCP_RST),
+        SeqVerdict::Valid,
+        "legitimate server RST must remain Valid after split-RG forward SyncLiveness re-import"
+    );
+    assert_eq!(
+        table.tcp_closing_seq_verdict(&reverse, 5001, TCP_RST),
+        SeqVerdict::Invalid,
+        "stale pre-cache server RST must stay Invalid"
+    );
+
+    // A DIFFERENT incarnation (`sid + 1`) reusing the 5-tuple must NOT inherit old tcp_ack_high.
+    assert!(table.upsert_synced_with_origin(
+        make_import(forward.clone(), &synced_fwd, SessionOrigin::SyncImport, sid + 1, t0 + 6_000_000),
+        true,
+    ));
+    assert!(!table.entry_by_key(&forward).unwrap().tcp_ack_high_seen);
+
+    // R2 Seat 2 Finding 2: re-importing a single-direction replica (no companion in table)
+    // with `tcp_ack_high_seen == true` must use a quiet companion check and NOT bump
+    // `#7919` `lookup_miss_no_handle`.
+    let mut single_dir = SessionTable::new();
+    assert!(single_dir.upsert_synced_with_origin(
+        make_import(forward.clone(), &synced_fwd, SessionOrigin::SyncImport, sid, t0 + 1_000_000),
+        true,
+    ));
+    assert!(single_dir
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &forward,
+            PROBE_ANY_INCARNATION,
+            t0 + 2_000_000,
+            66,
+            TCP_ACK,
+            0,
+            0,
+            || None,
+            false,
+            Some(TcpHitSeq {
+                seq: 1001,
+                ack: 9001,
+                window: 8192,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    assert!(single_dir.entry_by_key(&forward).unwrap().tcp_ack_high_seen);
+    let misses_before = single_dir.lookup_miss_counts();
+    assert!(single_dir.upsert_synced_with_origin(
+        make_import(forward.clone(), &synced_fwd, SessionOrigin::SyncImport, sid, t0 + 3_000_000),
+        true,
+    ));
+    assert_eq!(
+        single_dir.lookup_miss_counts(),
+        misses_before,
+        "#7919: single-direction re-import companion fold must stay quiet (no lookup_miss_no_handle bump)"
+    );
+    assert_eq!(single_dir.entry_by_key(&forward).unwrap().tcp_ack_high, 9001);
+}
+
+#[test]
+fn handshake_pending_wrong_ack_does_not_poison_and_valid_completion_advances_and_rolls_back_19211() {
+    // Seat 3 Finding #3: #16042 incomplete handshake interaction.
+    let forward = key_v4();
+    let mut table = SessionTable::new();
+    let t0 = 10_000_000_000u64;
+    let reverse = install_forward_reverse_pair(&mut table, &forward, t0, TCP_SYN);
+    table.seed_tcp_isn(&forward, 1000, 0, TCP_SYN);
+    assert!(table
+        .lookup_with_origin_with_ack(&reverse, t0 + 1_000_000, TCP_SYN | TCP_ACK, 0, Some(1001))
+        .is_some());
+    table.note_tcp_seq(&reverse, 5000, 1001, 8192, 0, TCP_SYN | TCP_ACK, 0);
+    assert!(table.entry_by_key(&forward).unwrap().handshake_pending);
+    assert!(!table.entry_by_key(&forward).unwrap().tcp_seq_seen);
+
+    // 1. Wrong-ACK cache hit while HandshakePending must NOT complete or poison seq/ack state.
+    let mut wire = None;
+    assert!(table
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &forward,
+            PROBE_ANY_INCARNATION,
+            t0 + 2_000_000,
+            1466,
+            TCP_ACK | crate::tcp_flags::TCP_PSH,
+            1400,
+            0,
+            || Some(5002), // wrong ACK (expected 5001)
+            false,
+            Some(TcpHitSeq {
+                seq: 1001,
+                ack: 5002,
+                window: 8192,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    let fwd = table.entry_by_key(&forward).unwrap();
+    assert!(fwd.handshake_pending, "wrong ACK must keep session pending");
+    assert!(!fwd.tcp_seq_seen, "wrong ACK must not set tcp_seq_seen");
+    assert!(!fwd.tcp_ack_high_seen, "wrong ACK must not set tcp_ack_high_seen");
+
+    // 2. Valid completing droppable cache hit advances seq/ack, and rollback restores both.
+    assert!(table
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &forward,
+            PROBE_ANY_INCARNATION,
+            t0 + 3_000_000,
+            1466,
+            TCP_ACK | crate::tcp_flags::TCP_PSH,
+            1400,
+            0,
+            || Some(5001), // exact expected ACK
+            true,
+            Some(TcpHitSeq {
+                seq: 1001,
+                ack: 5001,
+                window: 8192,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    let fwd = table.entry_by_key(&forward).unwrap();
+    assert!(fwd.established && !fwd.handshake_pending);
+    assert_eq!(fwd.tcp_rcv_nxt, 2401);
+    assert!(fwd.tcp_seq_seen);
+    assert_eq!(fwd.tcp_ack_high, 5001);
+
+    table.rollback_dropped_probe_hit(&forward, 1466, TCP_ACK | crate::tcp_flags::TCP_PSH);
+    let fwd = table.entry_by_key(&forward).unwrap();
+    assert!(fwd.handshake_pending, "rollback must restore HandshakePending");
+    assert!(!fwd.tcp_seq_seen, "rollback must restore tcp_seq_seen=false");
+    assert!(!fwd.tcp_ack_high_seen, "rollback must restore tcp_ack_high_seen=false");
+
+    // 3. Admitted valid completing cache hit advances seq/ack and allows subsequent FIN.
+    assert!(table
+        .probe_hit_deferring_state_update_with_seq_verdict_lazy(
+            &forward,
+            PROBE_ANY_INCARNATION,
+            t0 + 4_000_000,
+            1466,
+            TCP_ACK | crate::tcp_flags::TCP_PSH,
+            1400,
+            0,
+            || Some(5001),
+            false,
+            Some(TcpHitSeq {
+                seq: 1001,
+                ack: 5001,
+                window: 8192,
+                max_window: 0,
+            }),
+            &mut wire,
+        )
+        .is_live());
+    table.emit_probe_hit_state_update(&forward);
+    assert_eq!(table.tcp_closing_seq_verdict(&forward, 2401, TCP_FIN), SeqVerdict::Valid);
+    assert_eq!(table.tcp_closing_seq_verdict(&reverse, 5001, TCP_RST), SeqVerdict::Valid);
+}
