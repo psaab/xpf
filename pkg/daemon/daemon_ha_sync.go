@@ -2190,6 +2190,9 @@ func (d *Daemon) startClusterComms(ctx context.Context) {
 						}
 						return d.cluster.WithLocalMastershipSnapshot(snapshot, apply)
 					}
+					ss.RGIneligibleForBulkOwnershipFn = func(rgID int) bool {
+						return d.cluster != nil && d.cluster.IsRGIneligibleForBulkOwnership(rgID)
+					}
 					// #7762: the peer boot epoch reaches the connection
 					// classifier through this callback, NOT through
 					// clusterRuntime. clusterRuntime is the dataplane-backend

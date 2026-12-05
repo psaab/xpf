@@ -124,9 +124,10 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	// full reserve: 64/96 are the historical caps.
 	{id: syncMsgDeleteV4, name: "DeleteV4", encoderMax: 37, maxLen: 64},
 	{id: syncMsgDeleteV6, name: "DeleteV6", encoderMax: 61, maxLen: 96},
-	// appendBootIncarnation(epochBuf[8]): 8 or 8+bootIncarnationLen;
-	// parseBootIncarnation length-gates the tail.
-	growableCap(syncMsgBulkStart, "BulkStart", 8+bootIncarnationLen),
+	// appendBulkStartOwnerClaim(epochBuf[8], bootIncarnation, claimedRGs):
+	// 8 or 8+bootIncarnationLen (legacy), plus optional #19346 sender RG
+	// ownership claim tail (up to bulkStartOwnerClaimMaxLen).
+	growableCap(syncMsgBulkStart, "BulkStart", 8+bootIncarnationLen+bulkStartOwnerClaimMaxLen),
 	growableCap(syncMsgBulkEnd, "BulkEnd", 8+bootIncarnationLen),
 	// BulkAck/Barrier/ClockSync/ConfigApplyAck/Nack handlers read only
 	// the leading u64 and never inspect the tail.

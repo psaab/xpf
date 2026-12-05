@@ -680,6 +680,42 @@ func (m *Manager) WithLocalMastershipSnapshot(snapshot map[int]uint64, apply fun
 	return true, apply()
 }
 
+// IsRGIneligibleForBulkOwnership reports whether rgID is currently unable to be
+// elected primary by either node — either because it is unconfigured or
+// administratively StateDisabled locally, or because this node is ineligible
+// (kernelUpgradeHold, forcedSecondary, or weight 0) while the live peer also
+// reports non-primary with StateDisabled or weight 0 (#19346).
+//
+// Transient hand-off gaps (StateSecondary, StateSecondaryHold, single-side
+// weight-0 demotion while the peer has weight > 0, or active transfer
+// overrides) return false so BulkAck stays withheld until ownership settles.
+func (m *Manager) IsRGIneligibleForBulkOwnership(rgID int) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rg, ok := m.groups[rgID]
+	if !ok {
+		return true
+	}
+	if rg.State == StateDisabled {
+		return true
+	}
+	if rg.State == StatePrimary || rg.forcedPrimary {
+		return false
+	}
+	localIneligible := m.kernelUpgradeHold || rg.forcedSecondary || rg.Weight == 0
+	if !localIneligible || !m.peerAlive {
+		return false
+	}
+	pg, ok := m.peerGroups[rgID]
+	if !ok || pg.StateOverriddenLocally || pg.State == StatePrimary {
+		return false
+	}
+	return pg.State == StateDisabled || pg.Weight == 0
+}
+
 // SetGroupStateForTesting forces an RG's local state without running an
 // election. Test-only, mirroring SetPeerDHCPLeasesForTesting; not for
 // production callers.

@@ -284,16 +284,17 @@ func TestBulkSyncStoreWalkStillFiltersZoneAndReverse6031(t *testing.T) {
 	senderSS.SetZoneRGMap(map[uint16]int{5: 5, 9: 9})
 	// No BulkSnapshotSource: this exercises the store walk.
 
-	// The receiver holds all three; only the one the window carries survives.
+	// The receiver owns RG 1 and RG 9 (so RG 9 is NOT an unowned hand-off RG,
+	// #19346) and starts without foreignZone or reverseOurZone: if the sender's
+	// store walk fails to filter either out, framing it installs it here.
 	receiverDP := &mockSweepDP{
 		v4sessions: map[dataplane.SessionKey]dataplane.SessionValue{
 			hostInboundMirrored: establishedIn(5),
-			foreignZone:         establishedIn(9),
 		},
 	}
 	receiverSS := NewSessionSync(":0", "10.0.0.3:4785", receiverDP)
 	receiverSS.IsPrimaryFn = func() bool { return false }
-	receiverSS.IsPrimaryForRGFn = func(rgID int) bool { return rgID == 1 }
+	receiverSS.IsPrimaryForRGFn = func(rgID int) bool { return rgID == 1 || rgID == 9 }
 	receiverSS.SetZoneRGMap(map[uint16]int{1: 1, 5: 5, 9: 9})
 
 	pumpBulk(t, senderSS, receiverSS)
