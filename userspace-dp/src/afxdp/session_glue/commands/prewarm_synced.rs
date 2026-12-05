@@ -106,6 +106,10 @@ pub(in crate::afxdp::session_glue) fn handle_prewarm_keys_command(
     if keys.is_empty() || !prewarm_fence_valid(context) {
         return;
     }
+    // #19046: ensure this worker table is connected to the node's live-served
+    // clock registry before installing/retaining restored `SharedPromote` rows.
+    ctx.sessions
+        .ensure_live_served_registry(Arc::clone(&context.live_served_clocks.0));
     let planned: Vec<PlannedPrewarmInstall> = {
         let live_runtime = context.rg_runtime.0.load();
         let shared = crate::afxdp::shared_ops::lock_shared_recover(&context.shared.0);
@@ -187,10 +191,19 @@ pub(in crate::afxdp::session_glue) fn handle_prewarm_keys_command(
         if !prewarm_item_owner_fence_valid(context, item.owner_rg_id, item.owner_rg_epoch) {
             continue;
         }
+        let key_for_live = item.entry.key.clone();
+        let nat_for_live = item.entry.decision.nat;
         let key_for_unowned = item
             .clear_unowned_if_installed
-            .then(|| item.entry.key.clone());
+            .then(|| key_for_live.clone());
         super::handle_upsert_synced_command(ctx, item.entry);
+        // #19046: attach the shared live-served clock to both this key and its
+        // derived companion even if the upsert retained a pre-existing local
+        // row of the same incarnation.
+        ctx.sessions.attach_live_served_from_registry(&key_for_live);
+        let companion_for_live = crate::session::reverse_session_key(&key_for_live, nat_for_live);
+        ctx.sessions
+            .attach_live_served_from_registry(&companion_for_live);
         if let Some(key) = key_for_unowned
             && ctx.sessions.holds_local_row(&key)
             && context.unowned_local_authority.0.has_any()

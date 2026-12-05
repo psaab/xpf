@@ -7,7 +7,6 @@ xpf-userspace-dp	afxdp::session_glue::demote_connected_owner_19171_bench_tests::
 xpf-userspace-dp	afxdp::session_glue::demote_connected_owner_19171_tests::reresolve_uncontradicted_cost_bench_19171	MEASUREMENT: #19171 cost bench; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	afxdp::session_glue::pbr_install_table_9752_tests::close_check_and_publish_churn_11299	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	afxdp::session_glue::tests::reconcile_cost_9327	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
-xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::evidence_published_after_the_hold_still_keeps_the_session_19063	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	nat::tests_newflow_lock::production_allocator_churn_reports_m1_and_m8_15956	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	nat::tests_pool::recycle_amortization_9327	MEASUREMENT: ignored family path; preserve default non-ignored debug-leg semantics
 xpf-userspace-dp	session::cache_incarnation_19173_tests::session_entry_install_epoch_line_19173	MEASUREMENT: #19173 SessionEntry install_epoch line; prints only

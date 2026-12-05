@@ -25,6 +25,9 @@ use crate::afxdp::testfx::{test_forwarding_state_split_rgs, test_key, test_metad
 use crate::protocol::SessionDeltaInfo;
 use std::sync::atomic::AtomicU32;
 
+#[path = "restore_fence_19046_tests.rs"]
+mod restore_fence_19046_tests;
+
 const SEC: u64 = 1_000_000_000;
 const WORKERS: usize = 3;
 
@@ -147,6 +150,7 @@ impl Fixture {
             .map(|w| {
                 let mut table = SessionTable::new();
                 table.set_session_id_namespace(0, w as u32);
+                table.set_live_served_registry(Arc::clone(&indexes.live_served_clocks));
                 Worker {
                     table,
                     queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -798,13 +802,12 @@ fn the_fence_does_not_run_on_a_whole_node_standby_19063() {
     }
 }
 
-/// RESIDUAL (#19046 class): the hold is an ESTIMATE of node-wide
-/// publication lag (the closing worker's slab-based cadence), not a bound.
-/// A restamp that lands after the hold ends (an unequal cadence, a pending
-/// traversal, a stalled publisher) closes a live session. The assertion is
-/// the CORRECT outcome; it fails today and stays ignored with its issue.
+/// #19046 (closed #19063 residual): packet admission on worker 2 updates the
+/// per-incarnation live-served clock immediately, so even when worker 2's
+/// ct-slice restamp does not land until after the idle copies' hold would have
+/// ended (+85 s vs ~+75 s), the restore fence sees the admitted packet at +55 s
+/// and keeps the live session with zero Closes.
 #[test]
-#[ignore = "residual: evidence published after the hold ends (#19046 class)"]
 fn evidence_published_after_the_hold_still_keeps_the_session_19063() {
     let mut f = Fixture::with_key(0, udp_v4_key());
     let t0 = f.t0;

@@ -408,6 +408,12 @@ pub(crate) fn worker_loop(
     // node's ONE directory, which the embedded-ICMP matcher reads when an
     // error for a punted flow lands on a worker other than the seed's.
     sessions.set_punt_seed_directory(std::sync::Arc::clone(&shared_owner_rg_indexes.punt_seeds));
+    // #19046: share the node's per-incarnation live-served clock registry so
+    // packet admission on any worker updates restored `SharedPromote` serving
+    // evidence lock-free without waiting for ct-slice publication.
+    sessions.set_live_served_registry(std::sync::Arc::clone(
+        &shared_owner_rg_indexes.live_served_clocks,
+    ));
     // #5143: STARTUP READINESS report. The in-thread XSK/UMEM binds are now
     // done — `bindings` holds ONLY the planned bindings that actually bound
     // (setup's Err arm records a bind failure by leaving the failed binding
