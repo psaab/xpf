@@ -9321,3 +9321,5 @@ fn conntrack_mirror_timeout_tracks_handshake_completion_18530() {
 }
 #[path = "../alloc_free_spine_tests.rs"]
 mod alloc_free_spine_tests;
+#[path = "flow_cache_hit_cross_binding_recycle_19222_tests.rs"]
+mod cross_binding_recycle_19222_tests;

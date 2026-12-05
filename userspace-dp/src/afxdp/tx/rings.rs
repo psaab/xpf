@@ -419,7 +419,8 @@ fn apply_prepared_recycle(
     }
 }
 
-fn recycle_completed_tx_offset(
+#[cfg(test)]
+pub(in crate::afxdp) fn recycle_completed_tx_offset(
     binding: &mut BindingWorker,
     shared_recycles: &mut Vec<(u32, u64)>,
     offset: u64,

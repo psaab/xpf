@@ -1255,7 +1255,7 @@ pub(super) fn retry_pending_neigh(
             if target.umem.shares_allocation_with(&ingress_umem) {
                 forwarded = true;
                 target.tx_pipeline.pending_tx_prepared.push_back(req);
-                bound_pending_tx_prepared(target, Some(shared_recycles));
+                bound_pending_tx_prepared(target, shared_recycles);
                 target.tx_counters.pending_in_place_tx_packets += 1;
                 target
                     .tx_counters

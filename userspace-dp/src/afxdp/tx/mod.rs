@@ -10,6 +10,8 @@ pub(super) use rings::{drain_pending_fill, maybe_wake_rx};
 pub(in crate::afxdp) use rings::{
     maybe_wake_tx, maybe_wake_tx_fields, reap_tx_completions, reap_tx_completions_fields,
 };
+#[cfg(test)]
+pub(in crate::afxdp) use rings::recycle_completed_tx_offset;
 
 pub(super) mod transmit;
 use transmit::transmit_prepared_batch;

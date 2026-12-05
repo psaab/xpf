@@ -97,6 +97,17 @@ pub(super) struct InlineTxBindings<'a> {
     pub(super) right: &'a mut [BindingWorker],
 }
 
+/// #19222: stack-only borrowed identity of the ingress binding passed to
+/// `InlineTxBindings::bound_target` so evicted cross-slot fill recycles route
+/// through the canonical `apply_shared_recycles_split` resolver with zero
+/// allocations and zero locks.
+struct IngressRecycleContext<'a> {
+    index: usize,
+    slot: u32,
+    umem: &'a WorkerUmem,
+    live: &'a BindingLiveState,
+}
+
 impl InlineTxBindings<'_> {
     fn get_mut(&mut self, target_bi: usize, binding_index: usize) -> Option<InlineTxTarget<'_>> {
         if target_bi == binding_index {
@@ -118,18 +129,45 @@ impl InlineTxBindings<'_> {
 
     /// Bound the TARGET binding's prepared queue after a cross-binding
     /// push, exactly as the dispatcher does (`bound_pending_tx_prepared`
-    /// needs the whole binding for overflow recycling/telemetry).
-    fn bound_target(&mut self, target_bi: usize, binding_index: usize) {
-        if target_bi == binding_index {
+    /// needs the whole binding for overflow recycling/telemetry), and
+    /// immediately route any evicted cross-slot fill recycles back to
+    /// their owning binding via `apply_shared_recycles_split` (#19222).
+    ///
+    /// On the non-overflow hot path (`len <= max_pending_tx`),
+    /// `shared_recycles` stays empty and `apply_shared_recycles_split` is
+    /// skipped completely (zero allocations, zero scans).
+    fn bound_target(
+        &mut self,
+        target_bi: usize,
+        ingress: IngressRecycleContext<'_>,
+        binding_lookup: &WorkerBindingLookup,
+        shared_recycles: &mut Vec<(u32, u64)>,
+    ) {
+        if target_bi == ingress.index {
             return;
         }
-        let target = if target_bi < binding_index {
+        let target = if target_bi < ingress.index {
             self.left.get_mut(target_bi)
         } else {
-            self.right.get_mut(target_bi - binding_index - 1)
+            self.right.get_mut(target_bi - ingress.index - 1)
         };
         if let Some(target) = target {
-            bound_pending_tx_prepared(target, None);
+            bound_pending_tx_prepared(target, shared_recycles);
+        }
+        if !shared_recycles.is_empty() {
+            apply_shared_recycles_split(
+                self.left,
+                SplitRecycleCurrent {
+                    index: ingress.index,
+                    slot: ingress.slot,
+                    umem: ingress.umem,
+                    pending_fill_frames: &mut self.ingress.tx_pipeline.pending_fill_frames,
+                    live: ingress.live,
+                },
+                self.right,
+                binding_lookup,
+                shared_recycles,
+            );
         }
     }
 }
@@ -1396,7 +1434,17 @@ pub(super) fn stage_flow_cache_hit(
                     // historic push onto the ingress queue.
                     if !is_self_target {
                         if let Some(target_bi) = inline_target {
-                            tx.bound_target(target_bi, binding_index);
+                            tx.bound_target(
+                                target_bi,
+                                IngressRecycleContext {
+                                    index: binding_index,
+                                    slot: ingress_slot,
+                                    umem: ingress_umem,
+                                    live,
+                                },
+                                worker_ctx.binding_lookup,
+                                &mut scratch.scratch_post_recycles,
+                            );
                         }
                     }
                     dbg_count! {

@@ -56,9 +56,12 @@ pub(in crate::afxdp) fn bound_pending_tx_local(binding: &mut BindingWorker) {
     }
 }
 
+/// #19222: `shared_recycles` is mandatory (non-optional) so no caller can omit
+/// the shared-UMEM recycle sink and accidentally migrate evicted cross-slot
+/// `FillOnSlot*` frames into the target binding's `free_tx_frames` pool.
 pub(in crate::afxdp) fn bound_pending_tx_prepared(
     binding: &mut BindingWorker,
-    mut shared_recycles: Option<&mut Vec<(u32, u64)>>,
+    shared_recycles: &mut Vec<(u32, u64)>,
 ) {
     let limit = binding.tx_pipeline.max_pending_tx;
     while binding.tx_pipeline.pending_tx_prepared.len() > limit {
@@ -70,7 +73,7 @@ pub(in crate::afxdp) fn bound_pending_tx_prepared(
             recycle_prepared_immediately_with_shared(
                 binding,
                 &req,
-                shared_recycles.as_deref_mut(),
+                Some(&mut *shared_recycles),
             );
             binding.live.tx_errors.fetch_add(1, Ordering::Relaxed);
             // #710: same drop category — prepared vs local FIFO is an
