@@ -4855,3 +4855,1439 @@ fn pbr_log_source_agrees_across_hit_seed_and_cache_replay_17038() {
     .expect("plain seed capture must carry log");
     assert_eq!(plain_seeded.source, FilterLogSource::Input);
 }
+
+// ---- #19215: per-flow ECMP hash in tunneled pin, PBR transition, and translated miss ----
+
+fn ecmp_flow_v4(dst: Ipv4Addr, src_port: u16, dst_port: u16) -> SessionFlow {
+    let src = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 102));
+    let dst = IpAddr::V4(dst);
+    SessionFlow {
+        src_ip: src,
+        dst_ip: dst,
+        forward_key: SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: src,
+            dst_ip: dst,
+            src_port,
+            dst_port,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        },
+    }
+}
+
+fn snapshot_with_ecmp_tunnels_19215(
+    table: &str,
+    next_hops: Vec<&str>,
+    with_pbr_to_blue: bool,
+) -> crate::protocol::snapshot::ConfigSnapshot {
+    let mut snapshot = policy_deny_snapshot();
+    if table != "inet.0" {
+        snapshot.forwarding_tables.push(table.into());
+        snapshot.interfaces.push(InterfaceSnapshot {
+            name: "blue0".into(),
+            zone: "lan".into(),
+            routing_instance: "blue".into(),
+            linux_name: "blue0".into(),
+            ifindex: 101,
+            addresses: vec![InterfaceAddressSnapshot {
+                family: "inet".into(),
+                address: "10.250.0.1/24".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    if with_pbr_to_blue {
+        snapshot.filters = vec![FirewallFilterSnapshot {
+            name: "edge-in".into(),
+            family: "inet".into(),
+            terms: vec![pbr_term("pbr-route", "5201", "accept")],
+        }];
+        for iface in snapshot.interfaces.iter_mut() {
+            if iface.ifindex == LAN_IFINDEX {
+                iface.filter_input_v4 = "edge-in".into();
+            }
+        }
+    }
+    push_gre_underlay_10630(&mut snapshot);
+    push_second_gre_10630(&mut snapshot);
+    snapshot.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: table.into(),
+        family: "inet".into(),
+        destination: "198.51.100.0/24".into(),
+        next_hop_weights: vec![],
+        next_hops: next_hops.into_iter().map(String::from).collect(),
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    snapshot
+}
+
+/// #19215 (a): 2-tunnel equal-cost ECMP in both PBR (`blue.inet.0`) and MAIN
+/// (`inet.0`, no filter). A session installed with the per-flow hash's tunnel B
+/// (while per-dst picks tunnel A) must stay pinned on packet-2 revalidation,
+/// while removing tunnel B or retargeting PBR still revokes.
+#[test]
+fn dual_tunnel_ecmp_pin_uses_per_flow_hash_and_revokes_on_removal_or_retarget_19215() {
+    let dst = Ipv4Addr::new(198, 51, 100, 200);
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+
+    for (table_opt, table_name, with_pbr) in [
+        (Some("blue.inet.0"), "blue.inet.0", true),
+        (None, "inet.0", false),
+    ] {
+        let forwarding = build_forwarding_state(&snapshot_with_ecmp_tunnels_19215(
+            table_name,
+            vec!["@gr-0/0/0.0", "@gr-0/0/0.1"],
+            with_pbr,
+        ));
+        let per_dst = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+            &forwarding,
+            &neighbors,
+            IpAddr::V4(dst),
+            table_opt,
+        )
+        .resolution;
+        assert_eq!(
+            per_dst.disposition,
+            ForwardingDisposition::ForwardCandidate,
+            "fixture liveness ({table_name}): per-dst pick must be live"
+        );
+        assert!(
+            matches!(per_dst.tunnel_endpoint_id, 824 | 825),
+            "fixture liveness ({table_name}): per-dst must pick tunnel 824 or 825, got {}",
+            per_dst.tunnel_endpoint_id
+        );
+        let tunnel_a = per_dst.tunnel_endpoint_id;
+
+        let (flow, per_flow) = (10_000u16..12_000u16)
+            .find_map(|sport| {
+                let candidate = ecmp_flow_v4(dst, sport, 5201);
+                let res = match table_opt {
+                    Some(t) => {
+                        crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow_in_table(
+                            &forwarding,
+                            &neighbors,
+                            candidate.dst_ip,
+                            &candidate.forward_key,
+                            t,
+                        )
+                    }
+                    None => {
+                        crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                            &forwarding,
+                            &neighbors,
+                            candidate.dst_ip,
+                            &candidate.forward_key,
+                        )
+                    }
+                }
+                .resolution;
+                (res.disposition == ForwardingDisposition::ForwardCandidate
+                    && res.tunnel_endpoint_id != 0
+                    && res.tunnel_endpoint_id != tunnel_a)
+                    .then_some((candidate, res))
+            })
+            .expect("must find a 5-tuple whose per-flow ECMP pick differs from per-dst");
+        let tunnel_b = per_flow.tunnel_endpoint_id;
+        assert_ne!(tunnel_a, tunnel_b);
+
+        let mut stored = decision();
+        stored.resolution = per_flow;
+        stored.install_table_domain = 0;
+        stored.install_table_check = 0;
+        let sessions = table_with_session(&flow, 7, None);
+        let pkt = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            dst,
+            flow.forward_key.src_port,
+            5201,
+            crate::tcp_flags::TCP_ACK,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+
+        assert!(
+            revalidate_static_pbr_route_on_session_hit(
+                &forwarding,
+                &neighbors,
+                &sessions,
+                &flow.forward_key,
+                &flow,
+                &pkt,
+                meta(LAN_IFINDEX as u32, 0, false),
+                Some(TEST_LAN_ZONE_ID),
+                stored,
+                false,
+            )
+            .is_none(),
+            "#19215 ({table_name}): steady-state 2-tunnel ECMP flow pinned to tunnel {tunnel_b} \
+             (per-dst={tunnel_a}) must stay pinned, not revoke"
+        );
+
+        // Removing tunnel B from the ECMP group must still revoke onto tunnel A.
+        let surviving_nh = if tunnel_a == 824 {
+            "@gr-0/0/0.0"
+        } else {
+            "@gr-0/0/0.1"
+        };
+        let forwarding_after_removal = build_forwarding_state(&snapshot_with_ecmp_tunnels_19215(
+            table_name,
+            vec![surviving_nh],
+            with_pbr,
+        ));
+        let revoked = revalidate_static_pbr_route_on_session_hit(
+            &forwarding_after_removal,
+            &neighbors,
+            &sessions,
+            &flow.forward_key,
+            &flow,
+            &pkt,
+            meta(LAN_IFINDEX as u32, 0, false),
+            Some(TEST_LAN_ZONE_ID),
+            stored,
+            false,
+        )
+        .expect("removing the pinned tunnel B must revoke the session");
+        assert_eq!(revoked.revoked_key.as_ref(), Some(&flow.forward_key));
+        assert_eq!(revoked.resolution.tunnel_endpoint_id, tunnel_a);
+
+        // For the PBR table case, retargeting PBR to green (native) must still revoke.
+        if with_pbr {
+            let mut snap_retarget = snapshot_with_ecmp_tunnels_19215(
+                "blue.inet.0",
+                vec!["@gr-0/0/0.0", "@gr-0/0/0.1"],
+                false,
+            );
+            snap_retarget.forwarding_tables.push("green.inet.0".into());
+            let mut term = pbr_term("pbr-route", "5201", "accept");
+            term.routing_instance = "green".into();
+            snap_retarget.filters = vec![FirewallFilterSnapshot {
+                name: "edge-in".into(),
+                family: "inet".into(),
+                terms: vec![term],
+            }];
+            for iface in snap_retarget.interfaces.iter_mut() {
+                if iface.ifindex == LAN_IFINDEX {
+                    iface.filter_input_v4 = "edge-in".into();
+                }
+            }
+            snap_retarget.interfaces.push(InterfaceSnapshot {
+                name: "green0".into(),
+                zone: "lan".into(),
+                routing_instance: "green".into(),
+                linux_name: "green0".into(),
+                ifindex: 102,
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".into(),
+                    address: "10.251.0.1/24".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            snap_retarget.routes.push(crate::RouteSnapshot {
+                reject: false,
+                cluster_terminal: false,
+                table: "green.inet.0".into(),
+                family: "inet".into(),
+                destination: "198.51.100.0/24".into(),
+                next_hop_weights: vec![],
+                next_hops: vec!["172.16.80.1@reth0.80".into()],
+                discard: false,
+                next_table: String::new(),
+                preference: 0,
+                rule_priority: 0,
+                mtu: 0,
+                next_table_route: false,
+            });
+            let forwarding_retarget = build_forwarding_state(&snap_retarget);
+            let retargeted = revalidate_static_pbr_route_on_session_hit(
+                &forwarding_retarget,
+                &neighbors,
+                &sessions,
+                &flow.forward_key,
+                &flow,
+                &pkt,
+                meta(LAN_IFINDEX as u32, 0, false),
+                Some(TEST_LAN_ZONE_ID),
+                stored,
+                false,
+            )
+            .expect("retargeting PBR from blue to green (native) must still revoke");
+            assert_eq!(retargeted.revoked_key.as_ref(), Some(&flow.forward_key));
+            assert_eq!(retargeted.resolution.tunnel_endpoint_id, 0);
+        }
+    }
+}
+
+/// #19215 (b): mixed direct+tunnel equal-cost ECMP where per-dst picks the
+/// direct member (tunnel_endpoint_id == 0) while per-flow picks the tunnel
+/// member (tunnel_endpoint_id == 824). Packet-2 revalidation must stay pinned
+/// on tunnel 824, and removing the tunnel member must still revoke to direct.
+#[test]
+fn mixed_direct_and_tunnel_ecmp_pin_uses_per_flow_hash_19215() {
+    let forwarding = build_forwarding_state(&snapshot_with_ecmp_tunnels_19215(
+        "inet.0",
+        vec!["172.16.80.1@reth0.80", "@gr-0/0/0.0"],
+        false,
+    ));
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+
+    let dst = (10u8..=250u8)
+        .find_map(|octet| {
+            let ip = Ipv4Addr::new(198, 51, 100, octet);
+            let res = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+                &forwarding,
+                &neighbors,
+                IpAddr::V4(ip),
+                None,
+            )
+            .resolution;
+            (res.disposition == ForwardingDisposition::ForwardCandidate
+                && res.tunnel_endpoint_id == 0)
+                .then_some(ip)
+        })
+        .expect("must find a destination where per-dst picks the direct ECMP member");
+
+    let (flow, per_flow) = (10_000u16..12_000u16)
+        .find_map(|sport| {
+            let candidate = ecmp_flow_v4(dst, sport, 5201);
+            let res = crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                &forwarding,
+                &neighbors,
+                candidate.dst_ip,
+                &candidate.forward_key,
+            )
+            .resolution;
+            (res.disposition == ForwardingDisposition::ForwardCandidate
+                && res.tunnel_endpoint_id == 824)
+                .then_some((candidate, res))
+        })
+        .expect("must find a 5-tuple where per-flow picks tunnel 824 in mixed ECMP");
+
+    let mut stored = decision();
+    stored.resolution = per_flow;
+    stored.install_table_domain = 0;
+    stored.install_table_check = 0;
+    let sessions = table_with_session(&flow, 7, None);
+    let pkt = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 61, 102),
+        dst,
+        flow.forward_key.src_port,
+        5201,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+
+    assert!(
+        revalidate_static_pbr_route_on_session_hit(
+            &forwarding,
+            &neighbors,
+            &sessions,
+            &flow.forward_key,
+            &flow,
+            &pkt,
+            meta(LAN_IFINDEX as u32, 0, false),
+            Some(TEST_LAN_ZONE_ID),
+            stored,
+            false,
+        )
+        .is_none(),
+        "#19215: mixed direct+tunnel ECMP flow pinned to tunnel 824 must not revoke when \
+         per-dst picks direct"
+    );
+
+    let forwarding_direct_only = build_forwarding_state(&snapshot_with_ecmp_tunnels_19215(
+        "inet.0",
+        vec!["172.16.80.1@reth0.80"],
+        false,
+    ));
+    let revoked = revalidate_static_pbr_route_on_session_hit(
+        &forwarding_direct_only,
+        &neighbors,
+        &sessions,
+        &flow.forward_key,
+        &flow,
+        &pkt,
+        meta(LAN_IFINDEX as u32, 0, false),
+        Some(TEST_LAN_ZONE_ID),
+        stored,
+        false,
+    )
+    .expect("removing the tunnel member from mixed ECMP must revoke onto direct");
+    assert_eq!(revoked.revoked_key.as_ref(), Some(&flow.forward_key));
+    assert_eq!(revoked.resolution.tunnel_endpoint_id, 0);
+}
+
+/// #19215 (c): translated (DNAT) 2-tunnel ECMP miss + packet-2 hit alignment.
+/// Drives a real DNAT TCP SYN (miss) and TCP ACK (hit) through
+/// `poll_binding_process_descriptor`, verifying both that the translated miss
+/// selects the per-flow tunnel B (not per-dst tunnel A) and that packet-2
+/// revalidation stays pinned without revoking the session.
+#[test]
+fn dnat_dual_tunnel_ecmp_miss_and_hit_revalidation_agree_19215() {
+    use std::sync::atomic::AtomicU32;
+
+    let vip = Ipv4Addr::new(192, 0, 2, 50);
+    let translated_dst = Ipv4Addr::new(198, 51, 100, 200);
+    let src_ip = Ipv4Addr::new(10, 0, 61, 102);
+
+    let mut snapshot = crate::afxdp::test_fixtures::nat_snapshot();
+    snapshot.source_nat_rules.clear();
+    snapshot.generation = 7;
+    snapshot.fib_generation = 9;
+    push_gre_underlay_10630(&mut snapshot);
+    push_second_gre_10630(&mut snapshot);
+    for iface in snapshot.interfaces.iter_mut() {
+        if iface.ifindex == 77 || iface.ifindex == 78 {
+            iface.redundancy_group = 1;
+            iface.egress_zone = "wan".into();
+        }
+    }
+    for ep in snapshot.tunnel_endpoints.iter_mut() {
+        if ep.id == 824 || ep.id == 825 {
+            ep.redundancy_group = 1;
+        }
+    }
+    snapshot.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "inet.0".into(),
+        family: "inet".into(),
+        destination: "198.51.100.0/24".into(),
+        next_hop_weights: vec![],
+        next_hops: vec!["@gr-0/0/0.0".into(), "@gr-0/0/0.1".into()],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    snapshot
+        .destination_nat_rules
+        .push(crate::DestinationNATRuleSnapshot {
+            name: "dnat-tunnel-ecmp".into(),
+            from_zone: "lan".into(),
+            destination_address: "192.0.2.50".into(),
+            destination_port: 5201,
+            protocol: "tcp".into(),
+            pool_address: "198.51.100.200".into(),
+            pool_port: 5201,
+            ..Default::default()
+        });
+    let forwarding = build_forwarding_state(&snapshot);
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+
+    let per_dst = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+        &forwarding,
+        &neighbors,
+        IpAddr::V4(translated_dst),
+        None,
+    )
+    .resolution;
+    assert_eq!(per_dst.disposition, ForwardingDisposition::ForwardCandidate);
+    let tunnel_a = per_dst.tunnel_endpoint_id;
+    assert!(matches!(tunnel_a, 824 | 825));
+
+    let (wire_flow, per_flow) = (10_000u16..12_000u16)
+        .find_map(|sport| {
+            let candidate = ecmp_flow_v4(vip, sport, 5201);
+            let res = crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                &forwarding,
+                &neighbors,
+                IpAddr::V4(translated_dst),
+                &candidate.forward_key,
+            )
+            .resolution;
+            (res.disposition == ForwardingDisposition::ForwardCandidate
+                && res.tunnel_endpoint_id != 0
+                && res.tunnel_endpoint_id != tunnel_a)
+                .then_some((candidate, res))
+        })
+        .expect("must find a DNAT wire 5-tuple whose per-flow ECMP pick differs from per-dst");
+    let tunnel_b = per_flow.tunnel_endpoint_id;
+    assert_ne!(tunnel_a, tunnel_b);
+
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, LAN_IFINDEX, 0);
+    binding.interface = std::sync::Arc::<str>::from("reth1.0");
+    let ident = binding.identity();
+    let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(&binding));
+    let mirror_targets = MirrorTargetMap::default();
+    let ha_state = crate::afxdp::tests_support::txn_ha_state();
+    let shared_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_nat_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions =
+        std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let ike_exchanges = std::sync::Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
+    let local_tunnel_deliveries = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+        std::collections::BTreeMap::new(),
+    ));
+    let recent_exceptions = std::sync::Arc::new(std::sync::Mutex::new(ExceptionEventRing::new()));
+    let last_resolution = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let peer_worker_commands = Vec::new();
+    let rg_epochs = std::array::from_fn(|_| AtomicU32::new(0));
+    let pptp_control =
+        std::sync::Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+    let worker_ctx = WorkerContext {
+        pptp_control: &pptp_control,
+        ident: &ident,
+        binding_lookup: &binding_lookup,
+        mirror_targets: &mirror_targets,
+        forwarding: &forwarding,
+        ha_state: &ha_state,
+        forwarding_active_rgs: &*crate::afxdp::EMPTY_FWD_ACTIVE_RGS_16217,
+        dynamic_neighbors: &neighbors,
+        neighbor_resolver: None,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat_sessions,
+        shared_forward_wire_sessions: &shared_forward_wire_sessions,
+        slow_path: None,
+        shared_owner_rg_indexes: &shared_owner_rg_indexes,
+        ike_exchanges: &ike_exchanges,
+        event_stream: None,
+        local_tunnel_deliveries: &local_tunnel_deliveries,
+        recent_exceptions: &recent_exceptions,
+        last_resolution: &last_resolution,
+        peer_worker_commands: &peer_worker_commands,
+        worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+        rg_epochs: &rg_epochs,
+        cold_path_sample_mask: 0xff,
+    };
+
+    let mut sessions = SessionTable::new();
+    sessions.set_filter_revalidation_gen(7);
+    let mut screen = ScreenState::new();
+    let area_handle = UmemAreaHandle::from_umem(&binding.umem);
+    let meta_len = std::mem::size_of::<UserspaceDpMeta>();
+
+    let drive = |binding: &mut BindingWorker,
+                 sessions: &mut SessionTable,
+                 screen: &mut ScreenState,
+                 tcp_flags: u8,
+                 now_ns: u64,
+                 slot: usize| {
+        let frame_bytes = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+            src_ip,
+            vip,
+            wire_flow.forward_key.src_port,
+            5201,
+            tcp_flags,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let frame_offset = 128 + slot * 512;
+        let meta_offset = frame_offset - meta_len;
+        let pkt_meta = UserspaceDpMeta {
+            magic: USERSPACE_META_MAGIC,
+            version: USERSPACE_META_VERSION,
+            length: meta_len as u16,
+            ingress_ifindex: LAN_IFINDEX as u32,
+            l3_offset: 14,
+            l4_offset: 34,
+            payload_offset: 54,
+            pkt_len: frame_bytes.len() as u16,
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            tcp_flags,
+            config_generation: 7,
+            fib_generation: 9,
+            ..UserspaceDpMeta::default()
+        };
+        let meta_bytes = unsafe {
+            std::slice::from_raw_parts((&pkt_meta as *const UserspaceDpMeta).cast::<u8>(), meta_len)
+        };
+        unsafe {
+            binding
+                .umem
+                .area()
+                .slice_mut_unchecked(meta_offset, meta_len)
+                .expect("meta slice")
+                .copy_from_slice(meta_bytes);
+            binding
+                .umem
+                .area()
+                .slice_mut_unchecked(frame_offset, frame_bytes.len())
+                .expect("frame slice")
+                .copy_from_slice(&frame_bytes);
+        }
+        binding.xsk.rx.push_for_test(XdpDesc {
+            addr: frame_offset as u64,
+            len: frame_bytes.len() as u32,
+            options: 0,
+        });
+        let mut batch = BatchCounters::default();
+        let mut dbg = DebugPollCounters::default();
+        let mut telemetry = TelemetryContext {
+            dbg: &mut dbg,
+            counters: &mut batch,
+        };
+        crate::afxdp::poll_binding_process_descriptor(
+            binding,
+            0,
+            &area_handle,
+            1,
+            sessions,
+            screen,
+            ValidationState {
+                snapshot_installed: true,
+                config_generation: 7,
+                fib_generation: 9,
+                neighbor_generation: 0,
+            },
+            now_ns,
+            now_ns / 1_000_000_000,
+            0,
+            0,
+            -1,
+            -1,
+            &worker_ctx,
+            &mut telemetry,
+        );
+        (batch, dbg)
+    };
+
+    // Packet 1 (TCP SYN miss): translated miss must install per-flow tunnel B.
+    let (_batch1, dbg1) = drive(
+        &mut binding,
+        &mut sessions,
+        &mut screen,
+        crate::tcp_flags::TCP_SYN,
+        123_000_000_000,
+        0,
+    );
+    assert_eq!(dbg1.session_miss, 1, "packet 1 must take session-miss path");
+    let installed = sessions
+        .lookup(&wire_flow.forward_key, 123_500_000_000, 0)
+        .unwrap_or_else(|| {
+            panic!(
+                "DNAT miss must install forward session (rx={} miss={} create={} tx={} deny={} no_route={} local={} missing_neigh={})",
+                dbg1.rx,
+                dbg1.session_miss,
+                dbg1.session_create,
+                dbg1.tx,
+                dbg1.policy_deny,
+                dbg1.no_route,
+                dbg1.local,
+                dbg1.missing_neigh
+            )
+        });
+    assert_eq!(
+        installed.decision.nat.rewrite_dst,
+        Some(IpAddr::V4(translated_dst)),
+        "installed session must carry DNAT rewrite_dst"
+    );
+    assert_eq!(
+        installed.decision.resolution.tunnel_endpoint_id, tunnel_b,
+        "#19215: translated DNAT miss must pick per-flow tunnel {tunnel_b}, not per-dst {tunnel_a}"
+    );
+
+    // Direct helper check on the installed translated decision: must stay pinned.
+    let ack_frame = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+        src_ip,
+        vip,
+        wire_flow.forward_key.src_port,
+        5201,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    assert!(
+        revalidate_static_pbr_route_on_session_hit(
+            &forwarding,
+            &neighbors,
+            &sessions,
+            &wire_flow.forward_key,
+            &wire_flow,
+            &ack_frame,
+            meta(LAN_IFINDEX as u32, 0, false),
+            Some(TEST_LAN_ZONE_ID),
+            installed.decision,
+            false,
+        )
+        .is_none(),
+        "#19215: translated DNAT 2-tunnel ECMP hit must stay pinned on tunnel {tunnel_b}"
+    );
+
+    // Packet 2 (TCP ACK hit): real poll loop must hit and preserve the session.
+    let (_batch2, dbg2) = drive(
+        &mut binding,
+        &mut sessions,
+        &mut screen,
+        crate::tcp_flags::TCP_ACK,
+        123_600_000_000,
+        1,
+    );
+    assert_eq!(
+        dbg2.session_hit, 1,
+        "packet 2 must hit installed DNAT session"
+    );
+    assert_eq!(
+        dbg2.policy_deny, 0,
+        "#19215: packet 2 must not be discarded by tunneled pin revalidation"
+    );
+    let survived = sessions
+        .lookup(&wire_flow.forward_key, 123_700_000_000, 0)
+        .expect("#19215: DNAT session must survive packet-2 revalidation");
+    assert_eq!(survived.decision.resolution.tunnel_endpoint_id, tunnel_b);
+}
+
+/// #19215 sibling: non-tunneled PBR table transition (`filter.rs:1255-1276`) must
+/// also re-select ECMP members with the per-flow hash instead of per-dst.
+#[test]
+fn non_tunneled_pbr_transition_uses_per_flow_ecmp_hash_19215() {
+    let dst = Ipv4Addr::new(198, 51, 100, 200);
+    let mut snapshot = policy_deny_snapshot();
+    snapshot.forwarding_tables.push("green.inet.0".into());
+    let mut term = pbr_term("pbr-route", "5201", "accept");
+    term.routing_instance = "green".into();
+    snapshot.filters = vec![FirewallFilterSnapshot {
+        name: "edge-in".into(),
+        family: "inet".into(),
+        terms: vec![term],
+    }];
+    for iface in snapshot.interfaces.iter_mut() {
+        if iface.ifindex == LAN_IFINDEX {
+            iface.filter_input_v4 = "edge-in".into();
+        }
+    }
+    snapshot.interfaces.push(InterfaceSnapshot {
+        name: "green0".into(),
+        zone: "lan".into(),
+        routing_instance: "green".into(),
+        linux_name: "green0".into(),
+        ifindex: 102,
+        addresses: vec![InterfaceAddressSnapshot {
+            family: "inet".into(),
+            address: "10.251.0.1/24".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    snapshot.neighbors.push(crate::NeighborSnapshot {
+        interface: "ge-0-0-0.80".into(),
+        ifindex: 12,
+        family: "inet".into(),
+        ip: "172.16.80.1".into(),
+        mac: "00:11:22:33:44:55".into(),
+        state: "reachable".into(),
+        router: true,
+        link_local: false,
+    });
+    snapshot.neighbors.push(crate::NeighborSnapshot {
+        interface: "ge-0-0-0.80".into(),
+        ifindex: 12,
+        family: "inet".into(),
+        ip: "172.16.80.2".into(),
+        mac: "00:11:22:33:44:66".into(),
+        state: "reachable".into(),
+        router: true,
+        link_local: false,
+    });
+    snapshot.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "green.inet.0".into(),
+        family: "inet".into(),
+        destination: "198.51.100.0/24".into(),
+        next_hop_weights: vec![],
+        next_hops: vec!["172.16.80.1@reth0.80".into(), "172.16.80.2@reth0.80".into()],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    let forwarding = build_forwarding_state(&snapshot);
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+
+    let per_dst = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+        &forwarding,
+        &neighbors,
+        IpAddr::V4(dst),
+        Some("green.inet.0"),
+    )
+    .resolution;
+    assert_eq!(per_dst.disposition, ForwardingDisposition::ForwardCandidate);
+    let gw_a = per_dst.next_hop.expect("per-dst gateway");
+
+    let (flow, per_flow) = (10_000u16..12_000u16)
+        .find_map(|sport| {
+            let candidate = ecmp_flow_v4(dst, sport, 5201);
+            let res =
+                crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow_in_table(
+                    &forwarding,
+                    &neighbors,
+                    candidate.dst_ip,
+                    &candidate.forward_key,
+                    "green.inet.0",
+                )
+                .resolution;
+            (res.disposition == ForwardingDisposition::ForwardCandidate
+                && res.next_hop.is_some()
+                && res.next_hop != Some(gw_a))
+                .then_some((candidate, res))
+        })
+        .expect("must find a 5-tuple whose per-flow ECMP gateway differs from per-dst");
+    let gw_b = per_flow.next_hop.expect("per-flow gateway");
+    assert_ne!(gw_a, gw_b);
+
+    let (blue_domain, blue_check) = crate::session::install_table_identity("blue");
+    let mut stored = decision();
+    stored.install_table_domain = blue_domain;
+    stored.install_table_check = blue_check;
+    let sessions = table_with_session(&flow, 7, None);
+    let pkt = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 61, 102),
+        dst,
+        flow.forward_key.src_port,
+        5201,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+
+    let route = revalidate_static_pbr_route_on_session_hit(
+        &forwarding,
+        &neighbors,
+        &sessions,
+        &flow.forward_key,
+        &flow,
+        &pkt,
+        meta(LAN_IFINDEX as u32, 0, false),
+        Some(TEST_LAN_ZONE_ID),
+        stored,
+        false,
+    )
+    .expect("blue->green PBR transition must return a route transition");
+    assert_eq!(route.revoked_key.as_ref(), Some(&flow.forward_key));
+    assert_eq!(
+        route.resolution.next_hop,
+        Some(gw_b),
+        "#19215: non-tunneled PBR transition must select per-flow ECMP gateway {gw_b}, not per-dst {gw_a}"
+    );
+}
+
+/// #19215 fold (MAJOR-1): on an SNAT forward-wire alias hit (`K_wire != K_canon`),
+/// `revalidate_static_pbr_route_on_session_hit` must hash `&canonical_key`
+/// (`K_canon`), not `&flow.forward_key` (`K_wire`), so the pin matches the
+/// session's miss-time / synced canonical hash.
+#[test]
+fn snat_forward_wire_alias_dual_tunnel_ecmp_stays_pinned_19215() {
+    let dst = Ipv4Addr::new(198, 51, 100, 200);
+    let forwarding = build_forwarding_state(&snapshot_with_ecmp_tunnels_19215(
+        "inet.0",
+        vec!["@gr-0/0/0.0", "@gr-0/0/0.1"],
+        false,
+    ));
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+
+    let (canon_flow, canon_res, wire_flow, wire_res) = (10_000u16..12_000u16)
+        .find_map(|sport| {
+            let canon = ecmp_flow_v4(dst, sport, 5201);
+            let c_res =
+                crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                    &forwarding,
+                    &neighbors,
+                    canon.dst_ip,
+                    &canon.forward_key,
+                )
+                .resolution;
+            if c_res.disposition != ForwardingDisposition::ForwardCandidate
+                || c_res.tunnel_endpoint_id == 0
+            {
+                return None;
+            }
+            let wire_src = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 8));
+            let wire = SessionFlow {
+                src_ip: wire_src,
+                dst_ip: IpAddr::V4(dst),
+                forward_key: SessionKey {
+                    src_ip: wire_src,
+                    src_port: 40_001,
+                    ..canon.forward_key.clone()
+                },
+            };
+            let w_res =
+                crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                    &forwarding,
+                    &neighbors,
+                    wire.dst_ip,
+                    &wire.forward_key,
+                )
+                .resolution;
+            (w_res.disposition == ForwardingDisposition::ForwardCandidate
+                && w_res.tunnel_endpoint_id != 0
+                && w_res.tunnel_endpoint_id != c_res.tunnel_endpoint_id)
+                .then_some((canon, c_res, wire, w_res))
+        })
+        .expect("must find K_canon and post-SNAT K_wire that hash to different tunnels");
+    assert_ne!(canon_res.tunnel_endpoint_id, wire_res.tunnel_endpoint_id);
+
+    let mut stored = decision();
+    stored.resolution = canon_res;
+    stored.nat.rewrite_src = Some(wire_flow.src_ip);
+    stored.nat.rewrite_src_port = Some(wire_flow.forward_key.src_port);
+    stored.install_table_domain = 0;
+    stored.install_table_check = 0;
+
+    let mut sessions = SessionTable::new();
+    sessions.set_filter_revalidation_gen(7);
+    assert!(sessions.install_with_protocol_with_origin(
+        canon_flow.forward_key.clone(),
+        stored,
+        metadata(),
+        SessionOrigin::ForwardFlow,
+        1_000,
+        PROTO_TCP,
+        0,
+    ));
+
+    let pkt = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(172, 16, 80, 8),
+        dst,
+        wire_flow.forward_key.src_port,
+        5201,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+
+    assert!(
+        revalidate_static_pbr_route_on_session_hit(
+            &forwarding,
+            &neighbors,
+            &sessions,
+            &canon_flow.forward_key,
+            &wire_flow,
+            &pkt,
+            meta(LAN_IFINDEX as u32, 0, false),
+            Some(TEST_LAN_ZONE_ID),
+            stored,
+            false,
+        )
+        .is_none(),
+        "#19215 MAJOR-1: SNAT forward-wire alias hit must hash K_canon (tunnel {}), not K_wire (tunnel {})",
+        canon_res.tunnel_endpoint_id,
+        wire_res.tunnel_endpoint_id,
+    );
+}
+
+/// #19215 fold (MAJOR-2): on an HA fabric-ingress `FabricRedirect` session
+/// hitting local 2-tunnel ECMP, `reresolve_stored_session` and
+/// `revalidate_static_pbr_route_on_session_hit` must both select per-flow
+/// tunnel B rather than rewriting to per-dst tunnel A and revoking on the same
+/// packet.
+#[test]
+fn fabric_ingress_dual_tunnel_ecmp_reresolve_and_pin_agree_19215() {
+    let dst = Ipv4Addr::new(198, 51, 100, 200);
+    let mut snapshot = crate::afxdp::test_fixtures::nat_snapshot_with_fabric();
+    snapshot.source_nat_rules.clear();
+    push_gre_underlay_10630(&mut snapshot);
+    push_second_gre_10630(&mut snapshot);
+    for iface in snapshot.interfaces.iter_mut() {
+        if iface.ifindex == 77 || iface.ifindex == 78 {
+            iface.redundancy_group = 1;
+            iface.egress_zone = "wan".into();
+        }
+    }
+    for ep in snapshot.tunnel_endpoints.iter_mut() {
+        if ep.id == 824 || ep.id == 825 {
+            ep.redundancy_group = 1;
+        }
+    }
+    snapshot.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "inet.0".into(),
+        family: "inet".into(),
+        destination: "198.51.100.0/24".into(),
+        next_hop_weights: vec![],
+        next_hops: vec!["@gr-0/0/0.0".into(), "@gr-0/0/0.1".into()],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    let forwarding = build_forwarding_state(&snapshot);
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+    let ha_state = crate::afxdp::tests_support::txn_ha_state();
+
+    let per_dst = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+        &forwarding,
+        &neighbors,
+        IpAddr::V4(dst),
+        None,
+    )
+    .resolution;
+    assert_eq!(per_dst.disposition, ForwardingDisposition::ForwardCandidate);
+    let tunnel_a = per_dst.tunnel_endpoint_id;
+    assert!(matches!(tunnel_a, 824 | 825));
+
+    let (flow, per_flow) = (10_000u16..12_000u16)
+        .find_map(|sport| {
+            let candidate = ecmp_flow_v4(dst, sport, 5201);
+            let res = crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                &forwarding,
+                &neighbors,
+                candidate.dst_ip,
+                &candidate.forward_key,
+            )
+            .resolution;
+            (res.disposition == ForwardingDisposition::ForwardCandidate
+                && res.tunnel_endpoint_id != 0
+                && res.tunnel_endpoint_id != tunnel_a)
+                .then_some((candidate, res))
+        })
+        .expect("must find a 5-tuple whose per-flow ECMP tunnel differs from per-dst");
+    let tunnel_b = per_flow.tunnel_endpoint_id;
+    assert_ne!(tunnel_a, tunnel_b);
+
+    let fabric_redirect = ForwardingResolution {
+        disposition: ForwardingDisposition::FabricRedirect,
+        local_ifindex: 0,
+        egress_ifindex: 101,
+        tx_ifindex: 21,
+        tunnel_endpoint_id: 0,
+        next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 13, 2))),
+        neighbor_mac: Some([0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+        src_mac: Some([0x02, 0xbf, 0x72, 0xff, 0x00, 0x01]),
+        tx_vlan_id: 0,
+        source_ifindex: 0,
+        route_mtu: 1500,
+        transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
+    };
+    let mut stored = decision();
+    stored.resolution = fabric_redirect;
+    stored.install_table_domain = 0;
+    stored.install_table_check = 0;
+    let mut stored_meta = metadata();
+    stored_meta.fabric_ingress = true;
+    stored_meta.owner_rg_id = 1;
+
+    let reresolved = crate::afxdp::session_glue::reresolve_stored_session(
+        &forwarding,
+        &ha_state,
+        &neighbors,
+        123,
+        &stored,
+        &stored_meta,
+        &flow.forward_key,
+        flow.dst_ip,
+        fabric_redirect,
+        crate::afxdp::session_glue::FabricArrival::Packet {
+            fabric_ingress: true,
+            fabric_link_ingress: true,
+            ingress_ifindex: 21,
+            ha_startup_grace_until_secs: 0,
+            fabric_adopted: false,
+            adopted_recovery: None,
+        },
+    );
+    assert_eq!(
+        reresolved.disposition,
+        ForwardingDisposition::ForwardCandidate,
+        "fabric-ingress re-resolve must resolve locally onto active tunnel ECMP"
+    );
+    assert_eq!(
+        reresolved.tunnel_endpoint_id, tunnel_b,
+        "#19215 MAJOR-2: reresolve_stored_session must pick per-flow tunnel {tunnel_b}, not per-dst {tunnel_a}"
+    );
+
+    let mut sessions = SessionTable::new();
+    sessions.set_filter_revalidation_gen(7);
+    let mut updated = stored;
+    updated.resolution = reresolved;
+    assert!(sessions.install_with_protocol_with_origin(
+        flow.forward_key.clone(),
+        updated,
+        stored_meta,
+        SessionOrigin::ForwardFlow,
+        1_000,
+        PROTO_TCP,
+        0,
+    ));
+    let pkt = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 61, 102),
+        dst,
+        flow.forward_key.src_port,
+        5201,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    assert!(
+        revalidate_static_pbr_route_on_session_hit(
+            &forwarding,
+            &neighbors,
+            &sessions,
+            &flow.forward_key,
+            &flow,
+            &pkt,
+            meta(21, 0, false),
+            Some(TEST_LAN_ZONE_ID),
+            updated,
+            false,
+        )
+        .is_none(),
+        "#19215 MAJOR-2: pin revalidation must agree with reresolve_stored_session on tunnel {tunnel_b}"
+    );
+}
+
+/// #19215 fold (MAJOR-3): reverse 2-tunnel ECMP synthesis across all 3 callers
+/// (`reverse_session_decision_for_flow`, `build_reverse_session_from_forward_match`,
+/// `synthesized_synced_reverse_entry`) must select per-flow tunnel B for the
+/// reverse canonical key, and reply packet-1 revalidation must stay pinned.
+#[test]
+fn reverse_dual_tunnel_ecmp_synthesis_and_pin_agree_19215() {
+    let client_ip = Ipv4Addr::new(198, 51, 100, 200);
+    let server_ip = Ipv4Addr::new(203, 0, 113, 50);
+    let mut snapshot = crate::afxdp::test_fixtures::nat_snapshot();
+    snapshot.source_nat_rules.clear();
+    push_gre_underlay_10630(&mut snapshot);
+    push_second_gre_10630(&mut snapshot);
+    for iface in snapshot.interfaces.iter_mut() {
+        if iface.ifindex == 77 || iface.ifindex == 78 {
+            iface.redundancy_group = 1;
+            iface.egress_zone = "wan".into();
+        }
+    }
+    for ep in snapshot.tunnel_endpoints.iter_mut() {
+        if ep.id == 824 || ep.id == 825 {
+            ep.redundancy_group = 1;
+        }
+    }
+    snapshot.routes.push(crate::RouteSnapshot {
+        reject: false,
+        cluster_terminal: false,
+        table: "inet.0".into(),
+        family: "inet".into(),
+        destination: "198.51.100.0/24".into(),
+        next_hop_weights: vec![],
+        next_hops: vec!["@gr-0/0/0.0".into(), "@gr-0/0/0.1".into()],
+        discard: false,
+        next_table: String::new(),
+        preference: 0,
+        rule_priority: 0,
+        mtu: 0,
+        next_table_route: false,
+    });
+    let forwarding = build_forwarding_state(&snapshot);
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+    let ha_state = crate::afxdp::tests_support::txn_ha_state();
+
+    let per_dst = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+        &forwarding,
+        &neighbors,
+        IpAddr::V4(client_ip),
+        None,
+    )
+    .resolution;
+    assert_eq!(per_dst.disposition, ForwardingDisposition::ForwardCandidate);
+    let tunnel_a = per_dst.tunnel_endpoint_id;
+    assert!(matches!(tunnel_a, 824 | 825));
+
+    let (fwd_flow, rev_key, rev_per_flow) = (10_000u16..12_000u16)
+        .find_map(|sport| {
+            let fwd = SessionFlow {
+                src_ip: IpAddr::V4(client_ip),
+                dst_ip: IpAddr::V4(server_ip),
+                forward_key: SessionKey {
+                    addr_family: libc::AF_INET as u8,
+                    protocol: PROTO_TCP,
+                    src_ip: IpAddr::V4(client_ip),
+                    dst_ip: IpAddr::V4(server_ip),
+                    src_port: sport,
+                    dst_port: 5201,
+                    discriminator: Default::default(),
+                    routing_domain: 0,
+                },
+            };
+            let rk = fwd.reverse_key_with_nat(NatDecision::default());
+            let res = crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                &forwarding,
+                &neighbors,
+                IpAddr::V4(client_ip),
+                &rk,
+            )
+            .resolution;
+            (res.disposition == ForwardingDisposition::ForwardCandidate
+                && res.tunnel_endpoint_id != 0
+                && res.tunnel_endpoint_id != tunnel_a)
+                .then_some((fwd, rk, res))
+        })
+        .expect("must find a reverse key whose per-flow ECMP tunnel differs from per-dst");
+    let tunnel_b = rev_per_flow.tunnel_endpoint_id;
+    assert_ne!(tunnel_a, tunnel_b);
+
+    // Caller 1: reverse_session_decision_for_flow (new-flow session install).
+    let (_rev_ctx, rev_decision) = crate::afxdp::shared_ops::reverse_session_decision_for_flow(
+        &forwarding,
+        &ha_state,
+        &neighbors,
+        &fwd_flow,
+        LAN_IFINDEX,
+        0,
+        TEST_LAN_ZONE_ID,
+        false,
+        123,
+        false,
+        NatDecision::default(),
+    );
+    assert_eq!(
+        rev_decision.resolution.tunnel_endpoint_id, tunnel_b,
+        "#19215 MAJOR-3: reverse_session_decision_for_flow must pick per-flow tunnel {tunnel_b}, not per-dst {tunnel_a}"
+    );
+
+    // Caller 2: build_reverse_session_from_forward_match (live reverse repair).
+    let mut fwd_meta = metadata();
+    fwd_meta.owner_rg_id = 1;
+    let built = crate::afxdp::shared_ops::build_reverse_session_from_forward_match(
+        &forwarding,
+        &ha_state,
+        &neighbors,
+        crate::session::ForwardSessionMatch {
+            key: fwd_flow.forward_key.clone(),
+            decision: decision(),
+            metadata: fwd_meta.clone(),
+            forwarding_generation: crate::session::ForwardingGenerationStamp::default(),
+            aux: crate::session::SessionLookupAux::unknown(),
+            synced_synthesis: false,
+        },
+        123,
+        0,
+    );
+    assert_eq!(
+        built.decision.resolution.tunnel_endpoint_id, tunnel_b,
+        "#19215 MAJOR-3: build_reverse_session_from_forward_match must pick per-flow tunnel {tunnel_b}"
+    );
+
+    // Caller 3: synthesized_synced_reverse_entry (HA synced reverse prewarm).
+    let synced_fwd = SyncedSessionEntry {
+        sibling_last_seen_ns: 0,
+        last_served_ns: 0,
+        key: fwd_flow.forward_key.clone(),
+        decision: decision(),
+        metadata: fwd_meta,
+        leak_incarnation: 0,
+        origin: SessionOrigin::SyncImport,
+        protocol: PROTO_TCP,
+        tcp_flags: crate::tcp_flags::TCP_SYN,
+        generation: 1,
+        session_id: 1,
+        tcp_close_class: 0,
+        tcp_handshake_state: 0,
+        rev_packets: 0,
+        fwd_packets: 1,
+        pptp_call_ids: 0,
+        persistent_lease_hold: None,
+        source_nat_static: None,
+    };
+    let synced_rev = crate::afxdp::shared_ops::synthesized_synced_reverse_entry(
+        &forwarding,
+        &ha_state,
+        &neighbors,
+        &synced_fwd,
+        123,
+    )
+    .expect("synced reverse entry must synthesize");
+    assert_eq!(
+        synced_rev.decision.resolution.tunnel_endpoint_id, tunnel_b,
+        "#19215 MAJOR-3: synthesized_synced_reverse_entry must pick per-flow tunnel {tunnel_b}"
+    );
+
+    // Reply packet-1 revalidation on the installed reverse entry must stay pinned.
+    let mut sessions = SessionTable::new();
+    sessions.set_filter_revalidation_gen(7);
+    let mut rev_meta = metadata();
+    rev_meta.is_reverse = true;
+    rev_meta.ingress_ifindex = 12;
+    assert!(sessions.install_with_protocol_with_origin(
+        rev_key.clone(),
+        rev_decision,
+        rev_meta,
+        SessionOrigin::ReverseFlow,
+        1_000,
+        PROTO_TCP,
+        0,
+    ));
+    let rev_flow = SessionFlow {
+        src_ip: rev_key.src_ip,
+        dst_ip: rev_key.dst_ip,
+        forward_key: rev_key.clone(),
+    };
+    let reply_pkt = crate::afxdp::tests_support::build_txn_tcp_syn_frame_v4(
+        server_ip,
+        client_ip,
+        5201,
+        fwd_flow.forward_key.src_port,
+        crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    assert!(
+        revalidate_static_pbr_route_on_session_hit(
+            &forwarding,
+            &neighbors,
+            &sessions,
+            &rev_key,
+            &rev_flow,
+            &reply_pkt,
+            meta(12, 80, false),
+            Some(TEST_WAN_ZONE_ID),
+            rev_decision,
+            true,
+        )
+        .is_none(),
+        "#19215 MAJOR-3: reverse packet-1 revalidation must stay pinned on tunnel {tunnel_b}"
+    );
+}
+
+/// #19215: IPv6 parity for 2-tunnel equal-cost ECMP pin + revocation.
+#[test]
+fn ipv6_dual_tunnel_ecmp_pin_uses_per_flow_hash_and_revokes_19215() {
+    let dst = Ipv6Addr::new(0x2001, 0x0db8, 0, 0x80, 0, 0, 0, 0x200);
+    let src = Ipv6Addr::new(0x2001, 0x0db8, 0, 0x61, 0, 0, 0, 0x102);
+
+    let build_v6_snapshot = |next_hops: Vec<&str>| {
+        let mut snapshot = policy_deny_snapshot();
+        push_gre_underlay_10630(&mut snapshot);
+        push_second_gre_10630(&mut snapshot);
+        for iface in snapshot.interfaces.iter_mut() {
+            if iface.ifindex == 77 {
+                iface.addresses.push(InterfaceAddressSnapshot {
+                    family: "inet6".into(),
+                    address: "2001:db8:ff00::1/126".into(),
+                    ..Default::default()
+                });
+            } else if iface.ifindex == 78 {
+                iface.addresses.push(InterfaceAddressSnapshot {
+                    family: "inet6".into(),
+                    address: "2001:db8:ff00::5/126".into(),
+                    ..Default::default()
+                });
+            }
+        }
+        snapshot.routes.push(crate::RouteSnapshot {
+            reject: false,
+            cluster_terminal: false,
+            table: "inet6.0".into(),
+            family: "inet6".into(),
+            destination: "2001:db8:0:80::/64".into(),
+            next_hop_weights: vec![],
+            next_hops: next_hops.into_iter().map(String::from).collect(),
+            discard: false,
+            next_table: String::new(),
+            preference: 0,
+            rule_priority: 0,
+            mtu: 0,
+            next_table_route: false,
+        });
+        snapshot
+    };
+
+    let forwarding = build_forwarding_state(&build_v6_snapshot(vec!["@gr-0/0/0.0", "@gr-0/0/0.1"]));
+    let neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+
+    let per_dst = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+        &forwarding,
+        &neighbors,
+        IpAddr::V6(dst),
+        None,
+    )
+    .resolution;
+    assert_eq!(per_dst.disposition, ForwardingDisposition::ForwardCandidate);
+    let tunnel_a = per_dst.tunnel_endpoint_id;
+    assert!(matches!(tunnel_a, 824 | 825));
+
+    let (flow, per_flow) = (10_000u16..12_000u16)
+        .find_map(|sport| {
+            let candidate = SessionFlow {
+                src_ip: IpAddr::V6(src),
+                dst_ip: IpAddr::V6(dst),
+                forward_key: SessionKey {
+                    addr_family: libc::AF_INET6 as u8,
+                    protocol: PROTO_TCP,
+                    src_ip: IpAddr::V6(src),
+                    dst_ip: IpAddr::V6(dst),
+                    src_port: sport,
+                    dst_port: 5201,
+                    discriminator: Default::default(),
+                    routing_domain: 0,
+                },
+            };
+            let res = crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                &forwarding,
+                &neighbors,
+                candidate.dst_ip,
+                &candidate.forward_key,
+            )
+            .resolution;
+            (res.disposition == ForwardingDisposition::ForwardCandidate
+                && res.tunnel_endpoint_id != 0
+                && res.tunnel_endpoint_id != tunnel_a)
+                .then_some((candidate, res))
+        })
+        .expect("must find an IPv6 5-tuple whose per-flow ECMP tunnel differs from per-dst");
+    let tunnel_b = per_flow.tunnel_endpoint_id;
+    assert_ne!(tunnel_a, tunnel_b);
+
+    let mut stored = decision();
+    stored.resolution = per_flow;
+    stored.install_table_domain = 0;
+    stored.install_table_check = 0;
+    let sessions = table_with_session(&flow, 7, None);
+    let pkt = crate::afxdp::tests_support::build_txn_tcp_frame_v6(
+        src,
+        dst,
+        flow.forward_key.src_port,
+        5201,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+
+    assert!(
+        revalidate_static_pbr_route_on_session_hit(
+            &forwarding,
+            &neighbors,
+            &sessions,
+            &flow.forward_key,
+            &flow,
+            &pkt,
+            meta(LAN_IFINDEX as u32, 0, true),
+            Some(TEST_LAN_ZONE_ID),
+            stored,
+            false,
+        )
+        .is_none(),
+        "#19215: IPv6 2-tunnel ECMP flow pinned to tunnel {tunnel_b} (per-dst={tunnel_a}) must stay pinned"
+    );
+
+    let surviving_nh = if tunnel_a == 824 {
+        "@gr-0/0/0.0"
+    } else {
+        "@gr-0/0/0.1"
+    };
+    let forwarding_after_removal = build_forwarding_state(&build_v6_snapshot(vec![surviving_nh]));
+    let revoked = revalidate_static_pbr_route_on_session_hit(
+        &forwarding_after_removal,
+        &neighbors,
+        &sessions,
+        &flow.forward_key,
+        &flow,
+        &pkt,
+        meta(LAN_IFINDEX as u32, 0, true),
+        Some(TEST_LAN_ZONE_ID),
+        stored,
+        false,
+    )
+    .expect("removing pinned IPv6 tunnel B must revoke onto tunnel A");
+    assert_eq!(revoked.revoked_key.as_ref(), Some(&flow.forward_key));
+    assert_eq!(revoked.resolution.tunnel_endpoint_id, tunnel_a);
+}

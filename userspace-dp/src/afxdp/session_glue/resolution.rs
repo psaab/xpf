@@ -707,7 +707,7 @@ impl FabricArrival<'_> {
 /// stage runs exactly as the copies did, in the same order:
 /// fresh lookup (the caller supplies it — hit arms choose cached /
 /// synced / leak-revoked variants the helper must not hide), then
-/// `prefer_local_forward_candidate_for_fabric_ingress`, then HA
+/// `prefer_local_forward_candidate_for_fabric_ingress_for_flow`, then HA
 /// enforcement selected by `fabric` (`Packet` uses session enforcement;
 /// `Command` uses snapshot enforcement), then — only for a stored
 /// FabricRedirect — the fabric re-redirect composition and the
@@ -766,12 +766,13 @@ pub(in crate::afxdp) fn reresolve_stored_session(
         );
     }
     let install_table = install_table_name_for_session(forwarding, *stored, target);
-    let looked_up = super::prefer_local_forward_candidate_for_fabric_ingress(
+    let looked_up = super::prefer_local_forward_candidate_for_fabric_ingress_for_flow(
         forwarding,
         ha_state,
         dynamic_neighbors,
         now_secs,
         fabric.fabric_ingress(),
+        Some(wire_key),
         target,
         install_table,
         looked_up,
