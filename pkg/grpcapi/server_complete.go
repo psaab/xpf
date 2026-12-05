@@ -2,8 +2,10 @@ package grpcapi
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/psaab/xpf/pkg/cmdtree"
@@ -12,6 +14,90 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+const (
+	// maxCompleteLineBytes bounds CompleteRequest.Line (and total EditPath
+	// bytes) before any field split, canonicalisation, or regex prefix walk
+	// (#19220). Legitimate CLI completion lines stay well below 8 KiB while
+	// oversized payloads from PermView accounts are rejected fail-closed with
+	// InvalidArgument at O(1) cost.
+	maxCompleteLineBytes = 8192
+
+	// maxCompleteWords bounds the number of whitespace-separated tokens (and
+	// EditPath tokens) accepted by Complete and its admission/data-source
+	// gates (#19220). Even deep Junos config paths stay well under 64 words;
+	// 256 leaves generous headroom while capping prefix-walk iterations.
+	maxCompleteWords = 256
+)
+
+// completeInputBoundsError marks an oversized CompleteRequest so both
+// authorizeCompleteRPCCommand and authorizeRPCContext surface it as
+// codes.InvalidArgument rather than a login-class RBAC denial (#19220).
+type completeInputBoundsError struct {
+	msg string
+}
+
+func (e completeInputBoundsError) Error() string { return e.msg }
+
+func (e completeInputBoundsError) GRPCStatus() *status.Status {
+	return status.New(codes.InvalidArgument, e.msg)
+}
+
+// exceedsCompleteWordLimit reports whether s contains more than maxWords
+// unicode.IsSpace-delimited tokens (matching strings.Fields) without
+// allocating a token slice.
+func exceedsCompleteWordLimit(s string, maxWords int) bool {
+	words := 0
+	inWord := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			inWord = false
+		} else if !inWord {
+			inWord = true
+			words++
+			if words > maxWords {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validateCompleteRequestBounds enforces fail-closed byte and token ceilings
+// on a CompleteRequest before any splitting, canonicalisation, or regex
+// evaluation (#19220).
+func validateCompleteRequestBounds(req *pb.CompleteRequest) error {
+	if req == nil {
+		return nil
+	}
+	line := req.GetLine()
+	if len(line) > maxCompleteLineBytes {
+		return completeInputBoundsError{
+			msg: fmt.Sprintf("completion line exceeds maximum length (%d bytes)", maxCompleteLineBytes),
+		}
+	}
+	if exceedsCompleteWordLimit(line, maxCompleteWords) {
+		return completeInputBoundsError{
+			msg: fmt.Sprintf("completion line exceeds maximum word count (%d)", maxCompleteWords),
+		}
+	}
+	editPath := req.GetEditPath()
+	if len(editPath) > maxCompleteWords {
+		return completeInputBoundsError{
+			msg: fmt.Sprintf("completion edit_path exceeds maximum token count (%d)", maxCompleteWords),
+		}
+	}
+	editBytes := 0
+	for _, tok := range editPath {
+		editBytes += len(tok)
+		if editBytes > maxCompleteLineBytes {
+			return completeInputBoundsError{
+				msg: fmt.Sprintf("completion edit_path exceeds maximum length (%d bytes)", maxCompleteLineBytes),
+			}
+		}
+	}
+	return nil
+}
 
 // Complete RPC and its completion-pair helpers (#16138: moved out of
 // server_cluster.go, which now holds only cluster/match-policies
@@ -22,6 +108,15 @@ import (
 var pipeFilterNames = []string{"count", "display", "except", "find", "grep", "last", "match", "no-more"}
 
 func (s *Server) Complete(ctx context.Context, req *pb.CompleteRequest) (*pb.CompleteResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "missing completion request")
+	}
+	if err := validateCompleteRequestBounds(req); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	// req.Pos is the caller-supplied cursor offset into req.Line. It is an
 	// int32 on the wire, so a crafted negative value would make the
 	// upper-bound guard below pass (int(-1) < len(text)) and slice

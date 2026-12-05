@@ -1,6 +1,7 @@
 package grpcapi
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -90,6 +91,10 @@ import (
 // Returns nil when the class configured no regexes, which is the overwhelmingly
 // common case and is checked before anything else is computed.
 func (s *Server) authorizeRPCCommand(cfg *config.Config, class, fullMethod string, req any) error {
+	return s.authorizeRPCCommandWithContext(context.Background(), cfg, class, fullMethod, req)
+}
+
+func (s *Server) authorizeRPCCommandWithContext(ctx context.Context, cfg *config.Config, class, fullMethod string, req any) error {
 	if class == "" {
 		return nil
 	}
@@ -113,7 +118,7 @@ func (s *Server) authorizeRPCCommand(cfg *config.Config, class, fullMethod strin
 		return nil
 	}
 	if isCompleteMethod(fullMethod) {
-		return authorizeCompleteRPCCommand(class, rules, req)
+		return authorizeCompleteRPCCommandContext(ctx, class, rules, req)
 	}
 	// #15077: session-plumbing probes are exempt from the operational
 	// regex gate; the coarse PermView check in authorizeRPCContext
@@ -376,16 +381,27 @@ const (
 // the operational tree, and `run`'s embedded line is canonicalised after
 // the `run` word is stripped.
 func authorizeCompleteRPCCommand(class string, rules config.CompiledLoginRegexes, req any) error {
+	return authorizeCompleteRPCCommandContext(context.Background(), class, rules, req)
+}
+
+func authorizeCompleteRPCCommandContext(ctx context.Context, class string, rules config.CompiledLoginRegexes, req any) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	cr, isComplete := req.(*pb.CompleteRequest)
 	if !isComplete || cr == nil {
 		return fmt.Errorf(
 			"login class %q restricts commands and this Complete request cannot be "+
 				"read, so the restriction cannot be applied to it", class)
 	}
-	full, prefixes, isShowConfig := completeLineForms(cr)
-	if full == "" {
+	if err := validateCompleteRequestBounds(cr); err != nil {
+		return err
+	}
+	words, isShowConfig := completeLineWords(cr)
+	if len(words) == 0 {
 		return nil
 	}
+	full := strings.Join(words, " ")
 	if isShowConfig {
 		if decision := rules.EvaluateForms(full, "show configuration"); !decision.Allowed {
 			return fmt.Errorf("login class %q denies %q (%s)", class, full, decision.Reason)
@@ -397,7 +413,18 @@ func authorizeCompleteRPCCommand(class string, rules config.CompiledLoginRegexes
 	// match the full line, so walk the typed prefixes for a tier denial.
 	// An allowlist-only miss on a prefix does not veto (EvaluateForms
 	// above already required the full line to be affirmatively allowed).
-	for _, prefix := range prefixes {
+	// Slice each prefix directly from full so the walk allocates O(1)
+	// memory instead of O(N^2) prefix copies (#19220).
+	end := 0
+	for i := 0; i < len(words)-1; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if i > 0 {
+			end++
+		}
+		end += len(words[i])
+		prefix := full[:end]
 		if decision := rules.Evaluate(prefix); !decision.Allowed && isTierDeny(decision) {
 			return fmt.Errorf("login class %q denies %q (%s)", class, prefix, decision.Reason)
 		}
@@ -420,7 +447,30 @@ func authorizeCompleteRPCCommand(class string, rules config.CompiledLoginRegexes
 // class's allowlist also cannot be affirmatively matched by it, and
 // the handler's data-source gate applies the same canonicalisation
 // before any live value is read.
+//
+// Each returned prefix is a zero-copy slice of full (#19220), keeping memory
+// O(len(Line)) rather than O(N^2).
 func completeLineForms(req *pb.CompleteRequest) (full string, prefixes []string, isShowConfig bool) {
+	words, isShowConfig := completeLineWords(req)
+	if len(words) == 0 {
+		return "", nil, false
+	}
+	full = strings.Join(words, " ")
+	if len(words) > 1 {
+		prefixes = make([]string, len(words)-1)
+		end := 0
+		for i := 0; i < len(words)-1; i++ {
+			if i > 0 {
+				end++
+			}
+			end += len(words[i])
+			prefixes[i] = full[:end]
+		}
+	}
+	return full, prefixes, isShowConfig
+}
+
+func completeLineWords(req *pb.CompleteRequest) (words []string, isShowConfig bool) {
 	text := req.GetLine()
 	if req.GetPos() >= 0 && int(req.GetPos()) < len(text) {
 		text = text[:req.GetPos()]
@@ -428,7 +478,7 @@ func completeLineForms(req *pb.CompleteRequest) (full string, prefixes []string,
 	if idx := strings.LastIndex(text, "|"); idx >= 0 {
 		text = text[:idx]
 	}
-	words := strings.Fields(text)
+	words = strings.Fields(text)
 	configLine := false
 	if req.GetConfigMode() {
 		// Config-mode `run <line>` embeds a full operational command.
@@ -444,7 +494,7 @@ func completeLineForms(req *pb.CompleteRequest) (full string, prefixes []string,
 		}
 	}
 	if len(words) == 0 {
-		return "", nil, false
+		return nil, false
 	}
 	_, isShowConfig = resolveShowConfigurationWords(words)
 	if !configLine {
@@ -453,11 +503,7 @@ func completeLineForms(req *pb.CompleteRequest) (full string, prefixes []string,
 			isShowConfig = true
 		}
 	}
-	full = strings.Join(words, " ")
-	for i := 1; i < len(words); i++ {
-		prefixes = append(prefixes, strings.Join(words[:i], " "))
-	}
-	return full, prefixes, isShowConfig
+	return words, isShowConfig
 }
 
 func firstWord(words []string) string {
