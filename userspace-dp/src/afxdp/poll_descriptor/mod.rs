@@ -2744,6 +2744,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     .as_ref()
                     .map(|flow| ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow));
                 let mut session_ingress_zone: Option<u32> = None;
+                let mut session_hit_may_revoke = false;
                 // #5606: the matched session's NAT64 reverse info (original v6
                 // src/dst), carried out of the session-hit resolve scope so the
                 // live forward request built below can thread it onto
@@ -3562,6 +3563,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             debug.to_zone = Some(resolved.metadata.egress_zone);
                         }
                         session_ingress_zone = Some(resolved.metadata.ingress_zone);
+                        session_hit_may_revoke = may_revoke;
                         // #12865: session-hit packets credit the session's
                         // admitted egress zone (a FabricRedirect resolution
                         // here would otherwise credit the transport).
@@ -4636,10 +4638,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // tunnel-decapped inners; distinguish that result
                         // from a non-expiring packet so it is dropped rather
                         // than falling through to the forward path.
+                        let is_lladdrless_hit_19213 = resolved.decision.resolution.disposition
+                            == ForwardingDisposition::MissingNeighbor
+                            && resolved.decision.resolution.tunnel_endpoint_id == 0
+                            && worker_ctx
+                                .forwarding
+                                .lladdrless_egress
+                                .contains(&resolved.decision.resolution.egress_ifindex);
                         if matches!(
                             resolved.decision.resolution.disposition,
                             ForwardingDisposition::ForwardCandidate
-                        ) {
+                        ) || is_lladdrless_hit_19213
+                        {
                             // #14642/#14643: the builder returns None both
                             // when the packet does not expire and when its
                             // Time Exceeded is suppressed. Keep the expiry
@@ -11570,6 +11580,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 } else {
                     // Debug: count non-forward dispositions
                     let mut suppress_slow_path_reinject = false;
+                    let mut lladdrless_te_forwarded = false;
                     let mut missing_neighbor_slow_path_decision: Option<SessionDecision> = None;
                     match decision.resolution.disposition {
                         ForwardingDisposition::LocalDelivery => {
@@ -12072,6 +12083,117 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                 }
                                 dbg_count!(telemetry.dbg.missing_neigh += 1);
+                                // #19213: an IPsec xfrmi (`secure_tunnel == true`,
+                                // `ARPHRD_NONE`) is recorded in `lladdrless_egress`,
+                                // carries `tunnel_endpoint_id == 0`, has no L2
+                                // address, and has no AF_XDP binding, so slow-path
+                                // `Adjudicated` q0 reinject to the kernel XFRM
+                                // stack is its sole egress path.
+                                let egress_is_lladdrless = decision.resolution.tunnel_endpoint_id
+                                    == 0
+                                    && worker_ctx
+                                        .forwarding
+                                        .lladdrless_egress
+                                        .contains(&decision.resolution.egress_ifindex);
+                                let lladdrless_main_admitted = egress_is_lladdrless
+                                    && decision.install_table_domain == 0
+                                    && decision
+                                        .nat
+                                        .rewrite_dst
+                                        .or_else(|| flow.as_ref().map(|f| f.dst_ip))
+                                        .or_else(|| {
+                                            crate::afxdp::tx::dispatch::slow_path_l3_dst_ip(
+                                                packet_frame,
+                                                meta,
+                                            )
+                                        })
+                                        .is_some_and(|dst| {
+                                            crate::afxdp::forwarding::direct_main_table_resolves_lladdrless_egress(
+                                                worker_ctx.forwarding,
+                                                dst,
+                                                decision.resolution.egress_ifindex,
+                                            )
+                                        });
+                                if egress_is_lladdrless && session_ingress_zone.is_some() {
+                                    // #19213: an established session hit whose egress
+                                    // is an ARPHRD_NONE xfrmi already passed session-
+                                    // hit policy/NAT revalidation and TTL=1 checks,
+                                    // and carries its committed NAT decision.
+                                    if !lladdrless_main_admitted {
+                                        // Non-MAIN / VRF / next-table: fail closed at
+                                        // the shared slow-path identity boundary.
+                                        missing_neighbor_slow_path_decision = Some(decision);
+                                        break 'missing_neighbor StageOutcome::Continue(());
+                                    }
+                                    if !evaluate_lladdrless_egress_output_filter(
+                                        &worker_ctx.ident,
+                                        packet_frame,
+                                        meta,
+                                        &decision,
+                                        worker_ctx.forwarding,
+                                        flow.as_ref(),
+                                        session_ingress_zone,
+                                        now_ns,
+                                        worker_ctx.event_stream,
+                                        Some(ForwardRejectReply {
+                                            tx_pipeline: &mut binding.tx_pipeline,
+                                            counters: telemetry.counters,
+                                        }),
+                                    ) {
+                                        record_exception(
+                                            worker_ctx.recent_exceptions,
+                                            &worker_ctx.ident,
+                                            "transit_output_filter_drop",
+                                            desc.len,
+                                            Some(meta),
+                                            None,
+                                            worker_ctx.forwarding,
+                                        );
+                                        break 'missing_neighbor StageOutcome::RecycleAndContinue;
+                                    }
+                                    match check_and_record_lladdrless_overlap_9950(
+                                        worker_ctx.forwarding,
+                                        decision,
+                                        overlap_pre_9950,
+                                        now_ns,
+                                        telemetry.counters,
+                                    ) {
+                                        Ok(admissions) => {
+                                            overlap_admission_9950 = admissions;
+                                        }
+                                        Err(()) => {
+                                            break 'missing_neighbor StageOutcome::RecycleAndContinue;
+                                        }
+                                    }
+                                    record_lladdrless_admitted_accounting(
+                                        sessions,
+                                        flow.as_ref(),
+                                        decision,
+                                        meta,
+                                        ingress_zone_override,
+                                        ambiguous_zone,
+                                        admission_to_zone,
+                                        now_ns,
+                                        now_secs,
+                                        worker_ctx,
+                                        telemetry,
+                                    );
+                                    if session_hit_may_revoke
+                                        && should_teardown_tcp_rst_with(
+                                            meta,
+                                            worker_ctx.forwarding.tcp_rst_invalidate_session,
+                                        )
+                                        && let Some(flow) = flow.as_ref()
+                                    {
+                                        binding.scratch.scratch_rst_teardowns.push((
+                                            flow.forward_key.clone(),
+                                            decision.nat,
+                                            None,
+                                        ));
+                                    }
+                                    missing_neighbor_slow_path_decision = Some(decision);
+                                    break 'missing_neighbor StageOutcome::Continue(());
+                                }
                                 // #919/#922: zero-allocation ID-native zone
                                 // resolution. Computed at the TOP of the arm so
                                 // the #1913 policy gate below can run BEFORE the
@@ -12673,12 +12795,65 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // transport keys on the L3 subif, not the VLAN
                                 // parent / tx_ifindex). Computed once per cold
                                 // packet on this arm.
+                                // #19213 / #11326: a VRF/FBF-stamped or default-
+                                // instance `next-table`-resolved packet targeting
+                                // an ARPHRD_NONE xfrmi cannot resolve an L2 neighbor
+                                // and cannot preserve its table/iif identity across
+                                // the generic MAIN-table xpf-usp1 TUN. Skip session
+                                // seeding, ARP probing, and pending_neigh buffering
+                                // so the shared slow-path boundary drops it
+                                // fail-closed with `slow_path_ingress_identity_lost`
+                                // without leaking a session or NAT slot. Note:
+                                // `persistent_lease_hold_outer` has NOT been
+                                // acquired yet (acquisition happens only after
+                                // `pending_installed`), so clear it without calling
+                                // `rollback_persistent_inbound_hold`.
+                                if egress_is_lladdrless && !lladdrless_main_admitted {
+                                    let _ = persistent_lease_hold_outer.take();
+                                    missing_neighbor_slow_path_decision = Some(decision);
+                                    break 'missing_neighbor StageOutcome::Continue(());
+                                }
+                                // #19213 / #14642: handle TTL=1 / Hop Limit=1 BEFORE
+                                // SNAT allocation and session seeding on direct-MAIN
+                                // lladdrless xfrmi traffic so ICMP Time Exceeded
+                                // reaches the real pre-NAT client (and GRE-decapped
+                                // inners are suppressed without reinjection).
+                                if egress_is_lladdrless
+                                    && matches!(
+                                        packet_ttl_would_expire(packet_frame, meta),
+                                        Some(true)
+                                    )
+                                {
+                                    let _ = persistent_lease_hold_outer.take();
+                                    if let Some(flow) = flow.as_ref()
+                                        && let Some(request) = build_local_time_exceeded_request(
+                                            packet_frame,
+                                            desc,
+                                            meta,
+                                            &worker_ctx.ident,
+                                            flow,
+                                            worker_ctx.forwarding,
+                                            worker_ctx.event_stream,
+                                            worker_ctx.dynamic_neighbors,
+                                            worker_ctx.ha_state,
+                                            now_secs,
+                                            telemetry.counters,
+                                        )
+                                    {
+                                        binding.scratch.scratch_forwards.push(request);
+                                        lladdrless_te_forwarded = true;
+                                        break 'missing_neighbor StageOutcome::Continue(());
+                                    }
+                                    break 'missing_neighbor StageOutcome::RecycleAndContinue;
+                                }
                                 let neigh_if = outer_neighbor_ifindex(
                                     worker_ctx.forwarding,
                                     Some(worker_ctx.dynamic_neighbors),
                                     &decision.resolution,
                                 );
-                                if let Some(next_hop) = decision.resolution.next_hop {
+                                if !egress_is_lladdrless
+                                    && let Some(next_hop) = decision.resolution.next_hop
+                                {
                                     let neg_key = (neigh_if, next_hop);
                                     // neg_neigh_gate runs the resolved-wins
                                     // probe (static neighbors THEN dynamic,
@@ -12776,7 +12951,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // the normal stack, which correctly handles VLAN
                                 // tagging and TX offload. The netlink monitor then
                                 // picks up the resolved entry instantly.
-                                if let Some(next_hop) = decision.resolution.next_hop {
+                                if !egress_is_lladdrless
+                                    && let Some(next_hop) = decision.resolution.next_hop
+                                {
                                     // #1912: tunnel-marked decisions are NEVER
                                     // buffered in pending_neigh (R-E), and the
                                     // per-hop neg-cache arms only on a
@@ -12952,7 +13129,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // unequal to any packet timestamp)
                                     // so same-timestamp batch packets
                                     // cannot each fire.
-                                    if let Some(next_hop) = decision.resolution.next_hop {
+                                    if !egress_is_lladdrless
+                                        && let Some(next_hop) = decision.resolution.next_hop
+                                    {
                                         let key = (neigh_if, next_hop);
                                         if !binding.pending_neigh.contains_key(&key) {
                                             let _ = claim_window_attempt(
@@ -13154,6 +13333,84 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         dbg_count!(telemetry.dbg.policy_deny += 1);
                                         telemetry.counters.record_transit_ipsec_fence_drop();
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
+                                    }
+                                    // #19213: evaluate egress output firewall filter
+                                    // (`filter_output_v4` / `filter_output_v6`) and
+                                    // #9950 fragment overlap on direct-MAIN lladdrless
+                                    // xfrmi misses using the post-SNAT tuple BEFORE
+                                    // seeding the session. Roll back SNAT on drop and
+                                    // clear the unacquired persistent lease key.
+                                    if egress_is_lladdrless {
+                                        if !evaluate_lladdrless_egress_output_filter(
+                                            &worker_ctx.ident,
+                                            packet_frame,
+                                            meta,
+                                            &pending_decision,
+                                            worker_ctx.forwarding,
+                                            Some(flow),
+                                            session_ingress_zone,
+                                            now_ns,
+                                            worker_ctx.event_stream,
+                                            Some(ForwardRejectReply {
+                                                tx_pipeline: &mut binding.tx_pipeline,
+                                                counters: telemetry.counters,
+                                            }),
+                                        ) {
+                                            if let Some(release_key) =
+                                                source_nat_release_key.as_ref()
+                                            {
+                                                rollback_source_nat_allocation_for_worker(
+                                                    &worker_ctx.forwarding.iface_nat_allocators,
+                                                    &worker_ctx.forwarding.source_nat_rules,
+                                                    release_key,
+                                                    pending_decision.nat,
+                                                    false,
+                                                    now_ns,
+                                                    worker_id,
+                                                );
+                                            }
+                                            let _ = persistent_lease_hold_outer.take();
+                                            record_exception(
+                                                worker_ctx.recent_exceptions,
+                                                &worker_ctx.ident,
+                                                "transit_output_filter_drop",
+                                                desc.len,
+                                                Some(meta),
+                                                None,
+                                                worker_ctx.forwarding,
+                                            );
+                                            break 'missing_neighbor
+                                                StageOutcome::RecycleAndContinue;
+                                        }
+                                        match check_and_record_lladdrless_overlap_9950(
+                                            worker_ctx.forwarding,
+                                            pending_decision,
+                                            overlap_pre_9950,
+                                            now_ns,
+                                            telemetry.counters,
+                                        ) {
+                                            Ok(admissions) => {
+                                                overlap_admission_9950 = admissions;
+                                            }
+                                            Err(()) => {
+                                                if let Some(release_key) =
+                                                    source_nat_release_key.as_ref()
+                                                {
+                                                    rollback_source_nat_allocation_for_worker(
+                                                        &worker_ctx.forwarding.iface_nat_allocators,
+                                                        &worker_ctx.forwarding.source_nat_rules,
+                                                        release_key,
+                                                        pending_decision.nat,
+                                                        false,
+                                                        now_ns,
+                                                        worker_id,
+                                                    );
+                                                }
+                                                let _ = persistent_lease_hold_outer.take();
+                                                break 'missing_neighbor
+                                                    StageOutcome::RecycleAndContinue;
+                                            }
+                                        }
                                     }
                                     // #14661: every later gate (NPTv6
                                     // Untranslatable, SNAT allocation, final
@@ -13490,6 +13747,21 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         );
                                         drop(seed_install_permit_14661);
                                         telemetry.counters.session_creates += 1;
+                                        if egress_is_lladdrless {
+                                            record_lladdrless_admitted_accounting(
+                                                sessions,
+                                                Some(flow),
+                                                pending_decision,
+                                                meta,
+                                                ingress_zone_override,
+                                                ambiguous_zone,
+                                                admission_to_zone,
+                                                now_ns,
+                                                now_secs,
+                                                worker_ctx,
+                                                telemetry,
+                                            );
+                                        }
                                         // #14661: deferred probe fires ONLY
                                         // now — post-fence, post-SNAT, and
                                         // after the seed committed. Recompute
@@ -13497,7 +13769,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         // at fire time (the early snapshot may
                                         // be stale); the neg-cache gate above
                                         // already admitted this packet.
-                                        if probe_admitted_14661 {
+                                        if probe_admitted_14661 && !egress_is_lladdrless {
                                             if let Some(next_hop) =
                                                 pending_decision.resolution.next_hop
                                             {
@@ -13588,7 +13860,66 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             now_ns,
                                             worker_id,
                                         );
+                                        drop(overlap_admission_9950.take());
                                     }
+                                } else if egress_is_lladdrless {
+                                    // #19213: flowless direct-MAIN lladdrless xfrmi
+                                    // packet — enforce egress output filter, #9950
+                                    // fragment overlap, and zone/NAT accounting.
+                                    if !evaluate_lladdrless_egress_output_filter(
+                                        &worker_ctx.ident,
+                                        packet_frame,
+                                        meta,
+                                        &pending_decision,
+                                        worker_ctx.forwarding,
+                                        None,
+                                        session_ingress_zone,
+                                        now_ns,
+                                        worker_ctx.event_stream,
+                                        Some(ForwardRejectReply {
+                                            tx_pipeline: &mut binding.tx_pipeline,
+                                            counters: telemetry.counters,
+                                        }),
+                                    ) {
+                                        record_exception(
+                                            worker_ctx.recent_exceptions,
+                                            &worker_ctx.ident,
+                                            "transit_output_filter_drop",
+                                            desc.len,
+                                            Some(meta),
+                                            None,
+                                            worker_ctx.forwarding,
+                                        );
+                                        break 'missing_neighbor StageOutcome::RecycleAndContinue;
+                                    }
+                                    match check_and_record_lladdrless_overlap_9950(
+                                        worker_ctx.forwarding,
+                                        pending_decision,
+                                        overlap_pre_9950,
+                                        now_ns,
+                                        telemetry.counters,
+                                    ) {
+                                        Ok(admissions) => {
+                                            overlap_admission_9950 = admissions;
+                                        }
+                                        Err(()) => {
+                                            break 'missing_neighbor
+                                                StageOutcome::RecycleAndContinue;
+                                        }
+                                    }
+                                    record_lladdrless_admitted_accounting(
+                                        sessions,
+                                        None,
+                                        pending_decision,
+                                        meta,
+                                        ingress_zone_override,
+                                        ambiguous_zone,
+                                        admission_to_zone,
+                                        now_ns,
+                                        now_secs,
+                                        worker_ctx,
+                                        telemetry,
+                                    );
                                 }
                                 // Buffer the packet. The ICMP probe resolves ARP
                                 // in ~1ms. The retry loop below re-forwards the
@@ -13663,6 +13994,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     missing_neighbor_slow_path_decision = Some(pending_decision);
                                 }
                                 if !seed_install_refused
+                                    && !egress_is_lladdrless
                                     && pending_decision.resolution.tunnel_endpoint_id == 0
                                     && pending_decision.resolution.next_hop.is_some()
                                     && owned_packet_frame.is_some()
@@ -13672,6 +14004,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         .pending_neigh_decap_drops
                                         .fetch_add(1, Ordering::Relaxed);
                                 } else if !seed_install_refused
+                                    && !egress_is_lladdrless
                                     && pending_decision.resolution.tunnel_endpoint_id == 0
                                     && let Some(hop) = pending_decision.resolution.next_hop
                                 {
@@ -13846,6 +14179,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
+                            if lladdrless_te_forwarded {
+                                // #19213: ICMP Time Exceeded response owns `desc.addr`;
+                                // skip disposition accounting, slow-path reinject, and
+                                // `recycle_now`.
+                                continue;
+                            }
                         }
                         ForwardingDisposition::PolicyDenied => dbg_count!(telemetry.dbg.policy_deny += 1),
                         ForwardingDisposition::HAInactive => dbg_count!(telemetry.dbg.ha_inactive += 1),
@@ -13871,15 +14210,20 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     // already counted by record_forwarding_disposition
                     // above and recycled by the recycle_now epilogue
                     // below — no leak, no double-count.
-                    // #10467/#11326: a generic kernel TUN packet loses the
-                    // original ingress selectors. The shared
+                    // #10467/#11326/#19213: a generic kernel TUN packet loses
+                    // the original ingress selectors. The shared
                     // maybe_reinject_slow_path_from_frame_with_outlet boundary
-                    // terminally drops every non-tunnel MissingNeighbor copy,
-                    // including an unstamped MAIN-table decision admitted on q0;
-                    // native packets remain in pending_neigh, and GRE-decapped
-                    // packets use the existing probe/resolver and retransmission.
-                    // It also drops table-stamped NoRoute and ForwardCandidate
-                    // build fallbacks before any queue reaches the kernel.
+                    // terminally drops every non-tunnel MissingNeighbor copy
+                    // on ordinary link-layer interfaces (including an unstamped
+                    // MAIN-table decision admitted on q0) as well as VRF/FBF-
+                    // stamped lladdrless_egress decisions; native packets remain
+                    // in pending_neigh, and GRE-decapped packets use the existing
+                    // probe/resolver and retransmission. Unstamped MAIN-table
+                    // `lladdrless_egress` (IPsec xfrmi, ARPHRD_NONE) bypasses
+                    // `pending_neigh` and is admitted on q0 so outbound plaintext
+                    // reaches the kernel XFRM stack. Table-stamped NoRoute and
+                    // ForwardCandidate build fallbacks remain dropped before any
+                    // queue reaches the kernel.
                     let missing_neighbor_adjudicated =
                         missing_neighbor_slow_path_decision.is_some();
                     let slow_path_decision =
@@ -13901,7 +14245,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             } else {
                                 SlowPathOutlet::Delegated
                             };
-                            maybe_reinject_slow_path_from_frame_with_outlet(
+                            let accepted = maybe_reinject_slow_path_from_frame_with_outlet(
                                 &worker_ctx.ident,
                                 &binding.live,
                                 worker_ctx.slow_path,
@@ -13915,6 +14259,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 "slow_path",
                                 worker_ctx.forwarding,
                             );
+                            if accepted {
+                                if let Some(mut admissions) = overlap_admission_9950.take() {
+                                    admissions.commit();
+                                }
+                            } else {
+                                drop(overlap_admission_9950.take());
+                            }
                         }
                     }
                 }
@@ -14015,6 +14366,150 @@ pub(super) fn poll_binding_process_descriptor_in_view(
         binding.view_held.drain(..held_len);
     }
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19213: mirrors ForwardCandidate accounting context"
+)]
+fn record_lladdrless_admitted_accounting(
+    sessions: &mut SessionTable,
+    flow: Option<&SessionFlow>,
+    decision: SessionDecision,
+    meta: UserspaceDpMeta,
+    ingress_zone_override: Option<u32>,
+    ambiguous_zone: Option<u32>,
+    admission_to_zone: u32,
+    now_ns: u64,
+    now_secs: u64,
+    worker_ctx: &WorkerContext,
+    telemetry: &mut TelemetryContext,
+) {
+    if let Some(flow) = flow {
+        sessions.account_packet_at(
+            &flow.forward_key,
+            meta.pkt_len as u64,
+            meta.tcp_flags,
+            meta.dscp,
+            now_ns,
+        );
+    }
+    let counter_ingress_logical = resolve_ingress_logical_ifindex(
+        worker_ctx.forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+    )
+    .unwrap_or(meta.ingress_ifindex as i32);
+    let counter_override = admission_zone_override(
+        worker_ctx.forwarding,
+        worker_ctx.ha_state,
+        now_secs,
+        ingress_zone_override,
+        ambiguous_zone,
+        decision.resolution,
+    );
+    let (counter_from_zone, counter_to_zone) = zone_pair_ids_for_flow_with_override(
+        worker_ctx.forwarding,
+        counter_ingress_logical,
+        counter_override,
+        decision.resolution.egress_ifindex,
+    );
+    crate::afxdp::zone_counters::record_zone_traffic(
+        &worker_ctx.forwarding.zone_counter_slot_map,
+        counter_from_zone,
+        crate::afxdp::zone_counters::counter_egress_zone(
+            decision.resolution.disposition,
+            admission_to_zone,
+            counter_to_zone,
+            worker_ctx
+                .forwarding
+                .egress_zone_id(decision.resolution.egress_ifindex),
+        ),
+        meta.pkt_len as u64,
+    );
+    if decision.nat.rewrite_src.is_some() {
+        telemetry.counters.snat_packets += 1;
+    }
+    if decision.nat.rewrite_dst.is_some() {
+        telemetry.counters.dnat_packets += 1;
+    }
+    if decision.nat.nat64 {
+        telemetry.counters.nat64_translations += 1;
+    }
+}
+
+fn check_and_record_lladdrless_overlap_9950(
+    forwarding: &ForwardingState,
+    decision: SessionDecision,
+    overlap_pre_9950: Option<(crate::fragment_overlap::OverlapKey, u8, u32, u32, bool)>,
+    now_ns: u64,
+    counters: &mut BatchCounters,
+) -> Result<Option<crate::fragment_overlap::OverlapAdmissionTokens>, ()> {
+    let Some((pre_key, fragment_next_header, start, end, is_last)) = overlap_pre_9950 else {
+        return Ok(None);
+    };
+    let mut pre_overlap = forwarding
+        .nat64
+        .frag_overlap
+        .check_and_record_fragment_detailed(
+            pre_key,
+            start,
+            end,
+            is_last,
+            now_ns,
+            &crate::fragment_overlap::FRAG_OVERLAP_DROPPED,
+        );
+    let pre_admission = pre_overlap.admission.take();
+    let pre_overlap_dropped = pre_overlap.dropped;
+    counters.record_frag_overlap_result(pre_overlap, false);
+    if pre_overlap_dropped {
+        return Err(());
+    }
+    let egress_domain = if forwarding.has_routing_domains {
+        forwarding
+            .ifindex_to_routing_domain
+            .get(&decision.resolution.egress_ifindex)
+            .copied()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let frag_overlap = forwarding.nat64.frag_overlap.clone();
+    let mut admissions =
+        crate::fragment_overlap::OverlapAdmissionTokens::new(frag_overlap, pre_admission, None);
+    match crate::fragment_overlap::translated_overlap_key(
+        &pre_key,
+        fragment_next_header,
+        &decision.nat,
+        egress_domain,
+    ) {
+        crate::fragment_overlap::TranslatedOverlapKey::Key(post_key)
+            if !crate::fragment_overlap::overlap_same_datagram(&post_key, &pre_key) =>
+        {
+            let mut post_overlap = forwarding
+                .nat64
+                .frag_overlap
+                .check_and_record_fragment_detailed(
+                    post_key,
+                    start,
+                    end,
+                    is_last,
+                    now_ns,
+                    &crate::fragment_overlap::FRAG_OVERLAP_POST_NAT_DROPPED,
+                );
+            admissions.post = post_overlap.admission.take();
+            let post_overlap_dropped = post_overlap.dropped;
+            counters.record_frag_overlap_result(post_overlap, true);
+            if post_overlap_dropped {
+                return Err(());
+            }
+        }
+        crate::fragment_overlap::TranslatedOverlapKey::DropMissingNat64Rewrite => {
+            return Err(());
+        }
+        _ => {}
+    }
+    Ok(Some(admissions))
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn poll_binding_process_descriptor(
     binding: &mut BindingWorker,

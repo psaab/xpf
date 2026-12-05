@@ -58,11 +58,14 @@ use shared_recycle::{
     shared_recycle_target_index, shared_recycle_target_index_for_split,
 };
 pub(in crate::afxdp) use slow_path::{
-    SlowPathOutlet, handle_forward_build_failure,
-    maybe_reinject_slow_path_from_frame_with_outlet, reinject_host_authorized, slow_path_admit,
+    SlowPathOutlet, handle_forward_build_failure, maybe_reinject_slow_path_from_frame_with_outlet,
+    reinject_host_authorized, slow_path_admit, slow_path_l3_dst_ip,
 };
 #[cfg(test)]
-pub(in crate::afxdp) use slow_path::{extract_l3_packet_with_nat, maybe_reinject_slow_path, maybe_reinject_slow_path_from_frame};
+pub(in crate::afxdp) use slow_path::{
+    extract_l3_packet_with_nat, maybe_reinject_slow_path, maybe_reinject_slow_path_from_frame,
+    slow_path_route_identity_requires_drop,
+};
 // pub(in crate::afxdp::tx) was previously pub(super) on the
 // extract_l3_packet[_from_frame] family; the re-export keeps the
 // pre-split sibling-tx/ visibility verbatim.

@@ -504,6 +504,93 @@ pub(super) fn build_live_forward_request_from_frame_with_dynamic(
     })
 }
 
+/// #19213: evaluate the egress interface output firewall filter
+/// (`filter_output_v4` / `filter_output_v6`) for an `lladdrless_egress`
+/// (`xfrmi`) packet that bypasses `build_live_forward_request_from_frame_with_dynamic`
+/// and reinjects via `SlowPathOutlet::Adjudicated` (q0).
+///
+/// Matches on the post-NAT wire tuple (or flowless L3 wire tuple) using the
+/// same `resolve_cos_tx_selection_at_prenat` + `apply_cos_drop_side_effects`
+/// pipeline as `ForwardCandidate`, so `discard`, `reject`, policers, counters,
+/// and `then log` terms on `st0.x` behave identically to bound interfaces.
+/// Returns `true` when admitted and `false` when dropped.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19213: mirrors build_live_forward_request_from_frame_with_dynamic context"
+)]
+pub(super) fn evaluate_lladdrless_egress_output_filter(
+    ingress_ident: &BindingIdentity,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    flow: Option<&SessionFlow>,
+    fabric_ingress_zone: Option<u32>,
+    now_ns: u64,
+    event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
+    reject_reply: Option<ForwardRejectReply<'_>>,
+) -> bool {
+    let non_first_fragment = flow.is_none() && frame_is_non_first_fragment(frame, meta);
+    let fallback_flow;
+    let tx_selection_flow = if flow.is_some() {
+        flow
+    } else if non_first_fragment {
+        None
+    } else if matches!(meta.protocol, PROTO_ICMP | PROTO_ICMPV6)
+        && !meta_icmp_identifier_bearing(frame, meta)
+    {
+        None
+    } else if matches!(meta.protocol, PROTO_TCP | PROTO_UDP)
+        && !meta_l4_ports_in_declared_end(frame, meta)
+    {
+        None
+    } else {
+        fallback_flow = parse_session_flow_from_meta(meta);
+        fallback_flow.as_ref()
+    };
+    let tx_selection_wire_key =
+        tx_selection_flow.map(|flow| forward_wire_key(&flow.forward_key, decision.nat));
+    let ingress_flow_key = tx_selection_flow.map(|flow| &flow.forward_key);
+    let flowless_wire_flow = if tx_selection_flow.is_none() {
+        l3_wire_session_flow_from_frame(frame, meta, decision.nat)
+    } else {
+        None
+    };
+    let flowless_ingress_flow = if tx_selection_flow.is_none() {
+        crate::afxdp::frame::l3_enforcement_flow_from_frame(frame, meta)
+    } else {
+        None
+    };
+    let cos = resolve_cos_tx_selection_at_prenat(
+        forwarding,
+        decision.resolution.egress_ifindex,
+        meta,
+        tx_selection_wire_key.as_ref(),
+        ingress_flow_key,
+        crate::afxdp::frame::term_match_extra_from_frame(frame, meta),
+        now_ns,
+        flowless_wire_flow.as_ref().map(|f| &f.forward_key),
+        flowless_ingress_flow.as_ref().map(|flow| &flow.forward_key),
+    );
+    apply_cos_drop_side_effects(
+        &cos,
+        CoSDropSideEffects {
+            forwarding,
+            meta,
+            ingress_ifindex: ingress_ident.ifindex,
+            egress_ifindex: decision.resolution.egress_ifindex,
+            fabric_ingress_zone,
+            now_ns,
+            flowless_wire_flow,
+        },
+        frame,
+        tx_selection_flow,
+        reject_reply,
+        event_stream,
+    );
+    !cos.drop
+}
+
 /// #7176 (C179-001): the reject-reply and filter-log side effects owed by a
 /// DROPPING output-filter verdict, in one place so every consumer of a
 /// `CoSTxSelection` applies the same ones.

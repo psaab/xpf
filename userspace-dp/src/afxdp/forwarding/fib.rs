@@ -1855,6 +1855,91 @@ fn no_route_lookup_result(resolution: ForwardingResolution) -> ForwardingLookupR
     }
 }
 
+/// #19213 / #11326: return `true` iff `dst` resolves directly in the default
+/// MAIN table (`inet.0` / `inet6.0`) to the `lladdrless_egress` interface
+/// `egress_ifindex` WITHOUT traversing any `next-table` route, `leak_rules`
+/// rib-group/ip-rule handoff, or non-MAIN routing instance.
+///
+/// The kernel receives `xpf-usp1` q0 reinjects with `iif = xpf-usp1`, which is
+/// NOT in `DefaultInstanceIngressIfaces` and has no l3mdev VRF master. Only a
+/// direct MAIN-table route to a default-instance `xfrmi` resolves to the same
+/// `xfrmi` in the kernel without risking a plaintext leak onto a fallback route.
+pub(in crate::afxdp) fn direct_main_table_resolves_lladdrless_egress(
+    state: &ForwardingState,
+    dst: IpAddr,
+    egress_ifindex: i32,
+) -> bool {
+    if egress_ifindex <= 0 || !state.lladdrless_egress.contains(&egress_ifindex) {
+        return false;
+    }
+    if state
+        .ifindex_to_routing_domain
+        .get(&egress_ifindex)
+        .copied()
+        .unwrap_or(0)
+        != 0
+    {
+        return false;
+    }
+    if state
+        .ifindex_to_routing_instance
+        .get(&egress_ifindex)
+        .is_some_and(|ri| !ri.is_empty())
+    {
+        return false;
+    }
+    if leak_incarnation_for_resolution(state, dst, None).is_some() {
+        return false;
+    }
+    let resolution = match dst {
+        IpAddr::V4(ip) => {
+            if matches!(
+                junos_next_table_winner_v4(state, ip, DEFAULT_V4_TABLE),
+                Some((_, JunosNextTable::HandOff(_) | JunosNextTable::Terminal))
+            ) {
+                return false;
+            }
+            lookup_forwarding_resolution_v4_inner(
+                state,
+                None,
+                ip,
+                DEFAULT_V4_TABLE,
+                0,
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+            .resolution
+        }
+        IpAddr::V6(ip) => {
+            if matches!(
+                junos_next_table_winner_v6(state, ip, DEFAULT_V6_TABLE),
+                Some((_, JunosNextTable::HandOff(_) | JunosNextTable::Terminal))
+            ) {
+                return false;
+            }
+            lookup_forwarding_resolution_v6_inner(
+                state,
+                None,
+                ip,
+                DEFAULT_V6_TABLE,
+                0,
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+            .resolution
+        }
+    };
+    resolution.disposition == ForwardingDisposition::MissingNeighbor
+        && resolution.tunnel_endpoint_id == 0
+        && resolution.egress_ifindex == egress_ifindex
+}
+
 /// #9752: the terminal resolution for a session whose installing table is
 /// not resolvable in the current config (retired/unknown instance, owner
 /// change, or absent family without a table-independent local outcome).

@@ -187,20 +187,67 @@ pub(in crate::afxdp) fn reinject_host_authorized(
     matches!(disposition, ForwardingDisposition::LocalDelivery) && gate_proof
 }
 
+/// Extract the L3 destination IP directly from `frame` at `meta.l3_offset`
+/// (zero-allocation fallback for slow-path boundary checks when shim flow
+/// metadata is absent or untested).
+pub(in crate::afxdp) fn slow_path_l3_dst_ip(frame: &[u8], meta: UserspaceDpMeta) -> Option<IpAddr> {
+    let l3 = meta.l3_offset as usize;
+    match meta.addr_family as i32 {
+        libc::AF_INET => {
+            let bytes = frame.get(l3 + 16..l3 + 20)?;
+            Some(IpAddr::V4(Ipv4Addr::new(
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            )))
+        }
+        libc::AF_INET6 => {
+            let bytes: [u8; 16] = frame.get(l3 + 24..l3 + 40)?.try_into().ok()?;
+            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        _ => None,
+    }
+}
+
 /// A generic TUN cannot retain the original ingress iif. Refuse every
-/// non-tunnel MissingNeighbor copy because the q0 mark can admit it even when
-/// the table stamp is zero; native packets remain in the userspace neighbor
-/// retry queue, while GRE-decapped packets keep the existing probe/resolver and
-/// retransmission recovery. Also refuse stamped NoRoute and build-failure
-/// ForwardCandidate fallbacks, which would otherwise be looked up in MAIN.
-pub(in crate::afxdp) fn slow_path_route_identity_requires_drop(decision: SessionDecision) -> bool {
-    decision.resolution.tunnel_endpoint_id == 0
-        && (decision.resolution.disposition == ForwardingDisposition::MissingNeighbor
-            || (decision.install_table_domain != 0
-                && matches!(
-                    decision.resolution.disposition,
-                    ForwardingDisposition::ForwardCandidate | ForwardingDisposition::NoRoute
-                )))
+/// non-tunnel MissingNeighbor copy on ordinary link-layer interfaces because
+/// the q0 mark can admit it even when the table stamp is zero; native packets
+/// remain in the userspace neighbor retry queue, while GRE-decapped packets
+/// keep the existing probe/resolver and retransmission recovery.
+///
+/// #19213 exception: an unstamped MAIN-table (`install_table_domain == 0`)
+/// MissingNeighbor whose post-NAT destination resolves directly in the default
+/// MAIN table (`inet.0` / `inet6.0`, with NO `next-table` / `leak_rules`
+/// handoff and NO non-MAIN routing instance) to an `egress_ifindex` in
+/// `forwarding.lladdrless_egress` (an IPsec `xfrmi`, `ARPHRD_NONE`) is
+/// admitted to `Adjudicated` q0 because the kernel XFRM stack is its sole
+/// egress path. Table-stamped (`install_table_domain != 0`), VRF/non-MAIN, and
+/// default-instance `next-table` -> `xfrmi` decisions remain refused, along
+/// with stamped NoRoute and build-failure ForwardCandidate fallbacks, because
+/// `xpf-usp1` loses the ingress/VRF/FBF selector and would look them up in
+/// kernel MAIN.
+pub(in crate::afxdp) fn slow_path_route_identity_requires_drop(
+    decision: SessionDecision,
+    forwarding: &ForwardingState,
+    post_nat_dst: Option<IpAddr>,
+) -> bool {
+    if decision.resolution.tunnel_endpoint_id != 0 {
+        return false;
+    }
+    if decision.install_table_domain != 0 {
+        return matches!(
+            decision.resolution.disposition,
+            ForwardingDisposition::MissingNeighbor
+                | ForwardingDisposition::ForwardCandidate
+                | ForwardingDisposition::NoRoute
+        );
+    }
+    decision.resolution.disposition == ForwardingDisposition::MissingNeighbor
+        && !post_nat_dst.is_some_and(|dst| {
+            crate::afxdp::forwarding::direct_main_table_resolves_lladdrless_egress(
+                forwarding,
+                dst,
+                decision.resolution.egress_ifindex,
+            )
+        })
 }
 
 #[cold]
@@ -261,8 +308,11 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path(
 /// This helper does NOT apply [`ForwardingDisposition::is_slow_path_eligible`]:
 /// callers must apply that allow-list unless they have a documented reason to
 /// bypass it. The shared output boundary refuses non-tunnel MissingNeighbor
-/// copies (the q0 mark can admit these without their original iif), plus
-/// table-stamped NoRoute and ForwardCandidate fallbacks.
+/// copies on ordinary link-layer interfaces (the q0 mark can admit these
+/// without their original iif), VRF/FBF-stamped and `next-table`-resolved
+/// `lladdrless_egress` copies (#19213/#11326), plus table-stamped NoRoute and
+/// ForwardCandidate fallbacks. Direct MAIN-table `lladdrless_egress` (`xfrmi`)
+/// MissingNeighbor copies are admitted on `Adjudicated` q0.
 ///
 /// The filtered entry point is the `maybe_reinject_slow_path` wrapper
 /// above (and the gated trailing chokepoint in
@@ -358,7 +408,11 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path_from_frame_with_outlet(
     forwarding: &ForwardingState,
 ) -> bool {
     let meta = meta.into();
-    if slow_path_route_identity_requires_drop(decision) {
+    let post_nat_dst = decision
+        .nat
+        .rewrite_dst
+        .or_else(|| slow_path_l3_dst_ip(frame, meta));
+    if slow_path_route_identity_requires_drop(decision, forwarding, post_nat_dst) {
         live.slow_path_drops.fetch_add(1, Ordering::Relaxed);
         record_exception(
             recent_exceptions,
@@ -371,10 +425,8 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path_from_frame_with_outlet(
         );
         return false;
     }
-    // #16511: NAT64 emits the opposite family, so select the tunnel MSS
-    // budget with the translated family (mirrors the frame builder).
-    // Tunnel-marked frames are not reinjected here, so this is the
-    // static/all-tcp value in practice; keep the family correct anyway.
+    // #16511 / #19213: select the TCP MSS budget (opposite family for NAT64,
+    // `all-tcp` / `gre-in` for lladdrless xfrmi reinjection).
     let mut nat64_mss_meta = crate::afxdp::ForwardPacketMeta::from(meta);
     if decision.nat.nat64 {
         nat64_mss_meta.addr_family = match nat64_mss_meta.addr_family as i32 {
@@ -395,7 +447,18 @@ pub(in crate::afxdp) fn maybe_reinject_slow_path_from_frame_with_outlet(
             nat64_mss,
         )
     } else {
-        extract_l3_packet_with_nat(frame, meta, decision.nat)
+        let mut pkt = extract_l3_packet_with_nat(frame, meta, decision.nat);
+        if let Some(ref mut l3) = pkt
+            && decision.resolution.disposition == ForwardingDisposition::MissingNeighbor
+            && decision.resolution.tunnel_endpoint_id == 0
+            && forwarding
+                .lladdrless_egress
+                .contains(&decision.resolution.egress_ifindex)
+            && nat64_mss > 0
+        {
+            let _ = crate::afxdp::frame::clamp_tcp_mss(l3, nat64_mss);
+        }
+        pkt
     };
     let Some(packet) = packet else {
         live.slow_path_drops.fetch_add(1, Ordering::Relaxed);

@@ -174,6 +174,9 @@ pub(in crate::afxdp) use tcp::tcp_header_has_auth_option;
 pub(in crate::afxdp) use inspect::icmp_identifier_bearing;
 // #1352: clamp_tcp_mss_frame is now imported directly by the per-family
 // helpers in frame/build/{ipv4,ipv6}.rs.
+// #19213: clamp_tcp_mss is also shared with slow_path.rs for lladdrless xfrmi
+// L3 reinjection (`all-tcp` / `gre-in`).
+pub(in crate::afxdp) use tcp::clamp_tcp_mss;
 
 // #1046: TCP segmentation builders extracted into tcp_segmentation.rs
 // to keep frame/mod.rs under the modularity-discipline LOC threshold.

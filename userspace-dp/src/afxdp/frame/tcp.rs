@@ -409,7 +409,7 @@ pub(in crate::afxdp) fn tcp_flags_str(flags: u8) -> String {
 ///   - malformed TCP options (length=0, length=1, or option past
 ///     data_offset boundary)
 #[inline]
-pub(super) fn clamp_tcp_mss(packet: &mut [u8], max_mss: u16) -> bool {
+pub(in crate::afxdp) fn clamp_tcp_mss(packet: &mut [u8], max_mss: u16) -> bool {
     if max_mss == 0 {
         return false;
     }

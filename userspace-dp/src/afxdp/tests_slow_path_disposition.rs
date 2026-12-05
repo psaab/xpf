@@ -4831,3 +4831,1904 @@ fn stage11_esp_in_udp_sa_hit_other_source_deny_still_delegates_14125() {
     assert_eq!(recycled, 1);
     assert_eq!(counters.sa_miss_dropped_packets, 0);
 }
+
+/// Build a canonical LAN -> xfrmi (`secure_tunnel == true`, `ARPHRD_NONE`)
+/// snapshot for #19213 descriptor-level tests. When `vrf` is `Some(name)`,
+/// both the LAN ingress interface and the xfrmi egress interface live in that
+/// routing instance and the tunnel destination route is installed in
+/// `<name>.inet.0` (so `install_table_domain != 0`).
+fn xfrmi_outbound_snapshot_19213(
+    secure_tunnel: bool,
+    vrf: Option<&str>,
+    with_snat: bool,
+    policy_action: &str,
+) -> ConfigSnapshot {
+    const XFRMI_IFINDEX: i32 = 42;
+    let mut snapshot = nat_snapshot();
+    snapshot.default_policy = "deny".to_string();
+    snapshot.policies = vec![PolicyRuleSnapshot {
+        name: "lan-to-vpn".to_string(),
+        from_zone: "lan".to_string(),
+        to_zone: "wan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        action: policy_action.to_string(),
+        ..Default::default()
+    }];
+    snapshot.source_nat_rules = if with_snat {
+        vec![SourceNATRuleSnapshot {
+            name: "lan-to-vpn-snat".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "wan".to_string(),
+            source_addresses: vec!["10.0.61.0/24".to_string()],
+            interface_mode: true,
+            ..Default::default()
+        }]
+    } else {
+        Vec::new()
+    };
+    let ri = vrf.unwrap_or("").to_string();
+    let ri_domain = vrf
+        .map(|name| crate::session::install_table_identity(name).0)
+        .unwrap_or(0);
+    let table = match vrf {
+        Some(name) => format!("{name}.inet.0"),
+        None => "inet.0".to_string(),
+    };
+    if let Some(lan) = snapshot.interfaces.iter_mut().find(|i| i.ifindex == 24) {
+        lan.routing_instance = ri.clone();
+        lan.routing_domain = ri_domain;
+    }
+    snapshot.interfaces.push(InterfaceSnapshot {
+        name: "st0.0".to_string(),
+        zone: "wan".to_string(),
+        egress_zone: "wan".to_string(),
+        routing_instance: ri,
+        routing_domain: ri_domain,
+        linux_name: "xfrm0".to_string(),
+        ifindex: XFRMI_IFINDEX,
+        redundancy_group: 1,
+        mtu: 1400,
+        tunnel: true,
+        secure_tunnel,
+        addresses: vec![InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "10.5.5.1/30".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    snapshot.routes.push(RouteSnapshot {
+        table,
+        family: "inet".to_string(),
+        destination: "192.168.99.0/24".to_string(),
+        next_hops: vec!["10.5.5.2".to_string()],
+        preference: 5,
+        ..Default::default()
+    });
+    v5(snapshot)
+}
+
+fn xfrmi_gre_decap_snapshot_19213(secure_tunnel: bool, vrf: Option<&str>) -> ConfigSnapshot {
+    const XFRMI_IFINDEX: i32 = 42;
+    let mut snapshot = gre_to_self_snapshot();
+    snapshot.default_policy = "deny".to_string();
+    snapshot.policies = vec![PolicyRuleSnapshot {
+        name: "gre-lan-to-vpn".to_string(),
+        from_zone: "lan".to_string(),
+        to_zone: "wan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        action: "permit".to_string(),
+        ..Default::default()
+    }];
+    let ri = vrf.unwrap_or("").to_string();
+    let ri_domain = vrf
+        .map(|name| crate::session::install_table_identity(name).0)
+        .unwrap_or(0);
+    let table = match vrf {
+        Some(name) => format!("{name}.inet.0"),
+        None => "inet.0".to_string(),
+    };
+    snapshot.tunnel_endpoints[0].zone = "lan".to_string();
+    if let Some(gre) = snapshot.interfaces.iter_mut().find(|i| i.ifindex == 77) {
+        gre.zone = "lan".to_string();
+        gre.egress_zone = "lan".to_string();
+        gre.routing_instance = ri.clone();
+        gre.routing_domain = ri_domain;
+    }
+    snapshot.interfaces.push(InterfaceSnapshot {
+        name: "st0.0".to_string(),
+        zone: "wan".to_string(),
+        egress_zone: "wan".to_string(),
+        routing_instance: ri,
+        routing_domain: ri_domain,
+        linux_name: "xfrm0".to_string(),
+        ifindex: XFRMI_IFINDEX,
+        redundancy_group: 1,
+        mtu: 1400,
+        tunnel: true,
+        secure_tunnel,
+        addresses: vec![InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "10.5.5.1/30".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    snapshot.routes.push(RouteSnapshot {
+        table,
+        family: "inet".to_string(),
+        destination: "192.168.99.0/24".to_string(),
+        next_hops: vec!["10.5.5.2".to_string()],
+        preference: 5,
+        ..Default::default()
+    });
+    v5(snapshot)
+}
+
+/// #19213: native LAN -> route-based IPsec xfrmi (MAIN table, unstamped) must
+/// bypass BOTH Barrier 1 (#10311 `pending_neigh` buffering/suppression) and
+/// Barrier 2 (#11326 `slow_path_route_identity_requires_drop`), delivering
+/// exactly one `Adjudicated` (q0) TUN enqueue per packet — on BOTH the initial
+/// miss (with SNAT applied and session seeded) AND subsequent established hits
+/// (reusing the seeded session, advancing session/zone/NAT accounting, and
+/// honoring `tcp_rst_invalidate_session` on an owner TCP RST).
+#[test]
+fn lladdrless_xfrmi_native_lan_reinjects_adjudicated_q0_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    let mut snapshot = xfrmi_outbound_snapshot_19213(true, None, true, "permit");
+    snapshot.flow.tcp_rst_invalidate_session = true;
+    let forwarding = build_forwarding_state(&snapshot);
+    assert!(
+        forwarding.lladdrless_egress.contains(&42),
+        "secure_tunnel xfrmi must be recorded in ForwardingState.lladdrless_egress"
+    );
+    let ha_state = txn_ha_state();
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+    binding.interface = Arc::<str>::from("ge-0-0-1");
+    let mut sessions = SessionTable::new();
+    let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+    reinjector.enable_test_packet_capture();
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+    let src_ip = Ipv4Addr::new(10, 0, 61, 102);
+    let dst_ip = Ipv4Addr::new(192, 168, 99, 10);
+    let fwd_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(src_ip),
+        dst_ip: IpAddr::V4(dst_ip),
+        src_port: 40_001,
+        dst_port: 443,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+
+    // Packet 1: TCP SYN (session miss -> seeds session + applies SNAT + Adjudicated q0).
+    let syn_frame = build_txn_tcp_syn_frame_v4(
+        src_ip,
+        dst_ip,
+        40_001,
+        443,
+        crate::tcp_flags::TCP_SYN,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+    let (batch1, _dbg1) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &syn_frame,
+        syn_meta,
+        &reinjector,
+        &exceptions,
+    );
+
+    assert_eq!(batch1.validated_packets, 1);
+    assert_eq!(batch1.neighbor_miss_packets, 1);
+    assert_eq!(batch1.session_creates, 1);
+    assert_eq!(batch1.session_hits, 0);
+    assert_eq!(
+        batch1.snat_packets, 1,
+        "#19213: SNAT packet counter must charge admitted lladdrless xfrmi miss"
+    );
+    assert!(
+        binding.pending_neigh.is_empty(),
+        "#19213: lladdrless xfrmi must not park frames in pending_neigh"
+    );
+    assert_eq!(
+        binding.live.slow_path_drops.load(Ordering::Relaxed),
+        0,
+        "#19213: lladdrless xfrmi MAIN egress must not drop at slow_path boundary"
+    );
+    assert!(
+        !exceptions
+            .lock()
+            .expect("exceptions")
+            .iter()
+            .any(|e| e.reason() == "slow_path_ingress_identity_lost"),
+        "#19213: no slow_path_ingress_identity_lost exception on MAIN xfrmi"
+    );
+    assert_eq!(reinjector.status().queued_packets, 0);
+    assert_eq!(
+        reinjector.delegated_status().queued_packets,
+        1,
+        "#19213: native LAN->xfrmi must deliver one Adjudicated (q0) TUN enqueue"
+    );
+    assert_eq!(
+        reinjector.test_enqueued_delegated(),
+        vec![false],
+        "#19213: enqueue must select Adjudicated q0 (false), not Delegated q1 (true)"
+    );
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    let captured1 = reinjector.test_enqueued_packets();
+    assert_eq!(captured1.len(), 1);
+    assert_eq!(
+        &captured1[0].1[12..16],
+        &[10, 5, 5, 1],
+        "#19213: reinjected L3 packet must carry the composed interface SNAT source"
+    );
+    let counters1 = sessions
+        .session_counters(&fwd_key)
+        .expect("seeded xfrmi session must exist");
+    assert_eq!(counters1.fwd_packets, 1);
+    assert_eq!(counters1.fwd_bytes, syn_frame.len() as u64);
+    assert_eq!(sessions.last_seen_ns(&fwd_key), Some(123_000_000_000));
+    assert_eq!(
+        sessions.observed_close_fields(&fwd_key).map(|(f, _)| f),
+        Some(crate::tcp_flags::TCP_SYN)
+    );
+
+    // Packet 2: same 5-tuple TCP ACK (session hit -> reuses committed session,
+    // no duplicate session_creates, advances counters, recycles UMEM frame once).
+    binding.scratch.scratch_recycle.clear();
+    let ack_frame = build_txn_tcp_syn_frame_v4(
+        src_ip,
+        dst_ip,
+        40_001,
+        443,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    let ack_meta = txn_meta_v4(24, crate::tcp_flags::TCP_ACK, ack_frame.len() as u16);
+    let (batch2, _dbg2) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &ack_frame,
+        ack_meta,
+        &reinjector,
+        &exceptions,
+    );
+
+    assert_eq!(batch2.validated_packets, 1);
+    assert_eq!(batch2.neighbor_miss_packets, 1);
+    assert_eq!(
+        batch2.session_hits, 1,
+        "#19213: second packet must hit the seeded xfrmi session"
+    );
+    assert_eq!(
+        batch2.session_creates, 0,
+        "#19213: established xfrmi hit must not re-seed the session"
+    );
+    assert_eq!(
+        batch2.snat_packets, 1,
+        "#19213: SNAT packet counter must charge established lladdrless xfrmi hit"
+    );
+    assert_eq!(
+        binding.scratch.scratch_recycle.len(),
+        1,
+        "#19213: established xfrmi hit must recycle its UMEM frame exactly once"
+    );
+    assert!(binding.pending_neigh.is_empty());
+    assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 0);
+    assert!(
+        !exceptions
+            .lock()
+            .expect("exceptions")
+            .iter()
+            .any(|e| e.reason() == "slow_path_ingress_identity_lost")
+    );
+    assert_eq!(reinjector.status().queued_packets, 0);
+    assert_eq!(reinjector.delegated_status().queued_packets, 2);
+    assert_eq!(reinjector.test_enqueued_delegated(), vec![false, false]);
+    let captured2 = reinjector.test_enqueued_packets();
+    assert_eq!(captured2.len(), 2);
+    assert_eq!(
+        &captured2[1].1[12..16],
+        &[10, 5, 5, 1],
+        "#19213: established xfrmi hit must preserve the session's SNAT source"
+    );
+    let counters2 = sessions
+        .session_counters(&fwd_key)
+        .expect("established xfrmi session must still exist");
+    assert_eq!(
+        counters2.fwd_packets, 2,
+        "#19213: session fwd_packets must advance on admitted xfrmi hit"
+    );
+    assert_eq!(
+        counters2.fwd_bytes,
+        (syn_frame.len() + ack_frame.len()) as u64
+    );
+    assert_eq!(
+        sessions.observed_close_fields(&fwd_key).map(|(f, _)| f),
+        Some(crate::tcp_flags::TCP_SYN | crate::tcp_flags::TCP_ACK)
+    );
+
+    // Packet 3: owner TCP RST with `tcp_rst_invalidate_session = true` must
+    // schedule RST teardown in `scratch_rst_teardowns` while still reinjecting
+    // the RST onto Adjudicated q0 and recycling the UMEM frame once.
+    binding.scratch.scratch_recycle.clear();
+    binding.scratch.scratch_rst_teardowns.clear();
+    let rst_frame = build_txn_tcp_syn_frame_v4(
+        src_ip,
+        dst_ip,
+        40_001,
+        443,
+        crate::tcp_flags::TCP_RST,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    let rst_meta = txn_meta_v4(24, crate::tcp_flags::TCP_RST, rst_frame.len() as u16);
+    let (batch3, _dbg3) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &rst_frame,
+        rst_meta,
+        &reinjector,
+        &exceptions,
+    );
+    assert_eq!(batch3.session_hits, 1);
+    assert_eq!(
+        binding.scratch.scratch_rst_teardowns.len(),
+        1,
+        "#19213: owner TCP RST on lladdrless xfrmi must schedule rst-invalidate-session teardown"
+    );
+    assert_eq!(binding.scratch.scratch_rst_teardowns[0].0, fwd_key);
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    assert_eq!(reinjector.delegated_status().queued_packets, 3);
+    assert_eq!(
+        reinjector.test_enqueued_delegated(),
+        vec![false, false, false]
+    );
+}
+
+/// #19213: GRE-decapped (`owned_packet_frame.is_some()`) -> route-based IPsec
+/// xfrmi (MAIN table, unstamped) must bypass Barrier 2 (#11326) without
+/// incrementing `pending_neigh_decap_drops`, delivering one `Adjudicated` (q0)
+/// TUN enqueue carrying the decapped inner L3 packet.
+#[test]
+fn lladdrless_xfrmi_gre_decap_reinjects_adjudicated_q0_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    let snapshot = xfrmi_gre_decap_snapshot_19213(true, None);
+    let forwarding = build_forwarding_state(&snapshot);
+    assert!(forwarding.lladdrless_egress.contains(&42));
+    let ha_state = txn_ha_state();
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+    binding.interface = Arc::<str>::from("ge-0-0-0");
+    let mut sessions = SessionTable::new();
+    let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+    reinjector.enable_test_packet_capture();
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+    let inner = build_gre_inner_tcp_syn_packet_v4(Ipv4Addr::new(192, 168, 99, 20));
+    let outer = build_gre_to_self_outer_frame_v4(80, &inner);
+    let meta = gre_to_self_outer_meta(80, outer.len());
+
+    let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &outer,
+        meta,
+        &reinjector,
+        &exceptions,
+    );
+
+    assert_eq!(batch.validated_packets, 1);
+    assert_eq!(batch.neighbor_miss_packets, 1);
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    assert!(binding.pending_neigh.is_empty());
+    assert_eq!(
+        binding
+            .live
+            .pending_neigh_decap_drops
+            .load(Ordering::Relaxed),
+        0,
+        "#19213: GRE-decap -> lladdrless xfrmi is reinjected, not decap-dropped"
+    );
+    assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 0);
+    assert!(
+        !exceptions
+            .lock()
+            .expect("exceptions")
+            .iter()
+            .any(|e| e.reason() == "slow_path_ingress_identity_lost")
+    );
+    assert_eq!(reinjector.status().queued_packets, 0);
+    assert_eq!(reinjector.delegated_status().queued_packets, 1);
+    assert_eq!(reinjector.test_enqueued_delegated(), vec![false]);
+    let captured = reinjector.test_enqueued_packets();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        &captured[0].1[16..20],
+        &[192, 168, 99, 20],
+        "#19213: Adjudicated q0 enqueue must carry the decapped inner IPv4 dst"
+    );
+}
+
+/// #19213 / #11326: VRF-stamped (`install_table_domain != 0`) traffic to an
+/// xfrmi must NEVER be buffered in `pending_neigh`, must NOT seed a session or
+/// allocate SNAT, and must STILL be refused fail-closed at
+/// `slow_path_route_identity_requires_drop` with
+/// `slow_path_ingress_identity_lost` because the generic MAIN-table `xpf-usp1`
+/// TUN cannot preserve VRF/FBF routing-table identity.
+#[test]
+fn lladdrless_xfrmi_vrf_stamped_drops_ingress_identity_lost_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    // Case A: native LAN RX in VRF -> xfrmi in same VRF (with SNAT configured
+    // to prove zero session seeding and zero SNAT leak on VRF fail-closed drop).
+    {
+        let snapshot = xfrmi_outbound_snapshot_19213(true, Some("vrf-blue"), true, "permit");
+        let forwarding = build_forwarding_state(&snapshot);
+        assert!(forwarding.lladdrless_egress.contains(&42));
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let syn_frame = build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            Ipv4Addr::new(192, 168, 99, 30),
+            40_002,
+            443,
+            crate::tcp_flags::TCP_SYN,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+        let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &syn_frame,
+            syn_meta,
+            &reinjector,
+            &exceptions,
+        );
+
+        assert_eq!(batch.validated_packets, 1);
+        assert_eq!(batch.neighbor_miss_packets, 1);
+        assert_eq!(
+            batch.session_creates, 0,
+            "#19213: VRF xfrmi fail-closed drop must not seed a session"
+        );
+        assert_eq!(
+            sessions.len(),
+            0,
+            "#19213: VRF xfrmi fail-closed drop must leave session table empty"
+        );
+        assert_eq!(batch.snat_packets, 0);
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert!(
+            binding.pending_neigh.is_empty(),
+            "#19213: VRF xfrmi must not park in pending_neigh"
+        );
+        assert_eq!(
+            binding.live.slow_path_drops.load(Ordering::Relaxed),
+            1,
+            "#11326: VRF-stamped xfrmi must drop at slow_path identity boundary"
+        );
+        assert_eq!(reinjector.status().queued_packets, 0);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert!(reinjector.test_enqueued_delegated().is_empty());
+        assert_eq!(
+            exceptions
+                .lock()
+                .expect("exceptions")
+                .back()
+                .expect("slow-path exception")
+                .reason(),
+            "slow_path_ingress_identity_lost"
+        );
+    }
+
+    // Case B: GRE-decapped in VRF -> xfrmi in same VRF.
+    {
+        let snapshot = xfrmi_gre_decap_snapshot_19213(true, Some("vrf-blue"));
+        let forwarding = build_forwarding_state(&snapshot);
+        assert!(forwarding.lladdrless_egress.contains(&42));
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-0");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let inner = build_gre_inner_tcp_syn_packet_v4(Ipv4Addr::new(192, 168, 99, 31));
+        let outer = build_gre_to_self_outer_frame_v4(80, &inner);
+        let meta = gre_to_self_outer_meta(80, outer.len());
+        let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &outer,
+            meta,
+            &reinjector,
+            &exceptions,
+        );
+
+        assert_eq!(batch.validated_packets, 1);
+        assert_eq!(batch.neighbor_miss_packets, 1);
+        assert_eq!(batch.session_creates, 0);
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert!(binding.pending_neigh.is_empty());
+        assert_eq!(
+            binding
+                .live
+                .pending_neigh_decap_drops
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(reinjector.status().queued_packets, 0);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert!(reinjector.test_enqueued_delegated().is_empty());
+        assert_eq!(
+            exceptions
+                .lock()
+                .expect("exceptions")
+                .back()
+                .expect("slow-path exception")
+                .reason(),
+            "slow_path_ingress_identity_lost"
+        );
+    }
+}
+
+/// #19213: zone security policy DENY still precedes lladdrless xfrmi reinject.
+#[test]
+fn lladdrless_xfrmi_policy_deny_drops_without_reinject_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    let snapshot = xfrmi_outbound_snapshot_19213(true, None, false, "deny");
+    let forwarding = build_forwarding_state(&snapshot);
+    assert!(forwarding.lladdrless_egress.contains(&42));
+    let ha_state = txn_ha_state();
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+    binding.interface = Arc::<str>::from("ge-0-0-1");
+    let mut sessions = SessionTable::new();
+    let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+    let syn_frame = build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 61, 102),
+        Ipv4Addr::new(192, 168, 99, 40),
+        40_003,
+        443,
+        crate::tcp_flags::TCP_SYN,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+    let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &syn_frame,
+        syn_meta,
+        &reinjector,
+        &exceptions,
+    );
+
+    assert_eq!(batch.validated_packets, 1);
+    assert_eq!(batch.policy_denied_packets, 1);
+    assert_eq!(sessions.len(), 0);
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    assert!(binding.pending_neigh.is_empty());
+    assert_eq!(reinjector.status().queued_packets, 0);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert!(reinjector.test_enqueued_delegated().is_empty());
+}
+
+/// #19213 positive control: an ordinary egress interface NOT in
+/// `lladdrless_egress` (`secure_tunnel == false`) STILL hits #10311
+/// `pending_neigh` buffering for native LAN RX and #11326
+/// `slow_path_ingress_identity_lost` drop for GRE-decapped packets.
+#[test]
+fn ordinary_ethernet_missing_neigh_retains_10311_and_11326_controls_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    // Control 1: native LAN RX -> non-lladdrless egress parks in pending_neigh
+    // and suppresses slow-path reinject (#10311).
+    {
+        let snapshot = xfrmi_outbound_snapshot_19213(false, None, false, "permit");
+        let forwarding = build_forwarding_state(&snapshot);
+        assert!(!forwarding.lladdrless_egress.contains(&42));
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let syn_frame = build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            Ipv4Addr::new(192, 168, 99, 50),
+            40_004,
+            443,
+            crate::tcp_flags::TCP_SYN,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+        let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &syn_frame,
+            syn_meta,
+            &reinjector,
+            &exceptions,
+        );
+
+        assert_eq!(batch.validated_packets, 1);
+        assert_eq!(batch.neighbor_miss_packets, 1);
+        assert_eq!(
+            binding.pending_neigh.len(),
+            1,
+            "#10311 control: ordinary egress must still buffer in pending_neigh"
+        );
+        assert_eq!(reinjector.status().queued_packets, 0);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert!(reinjector.test_enqueued_delegated().is_empty());
+    }
+
+    // Control 2: GRE-decapped -> non-lladdrless egress increments
+    // pending_neigh_decap_drops and drops at #11326 with
+    // slow_path_ingress_identity_lost.
+    {
+        let snapshot = xfrmi_gre_decap_snapshot_19213(false, None);
+        let forwarding = build_forwarding_state(&snapshot);
+        assert!(!forwarding.lladdrless_egress.contains(&42));
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-0");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let inner = build_gre_inner_tcp_syn_packet_v4(Ipv4Addr::new(192, 168, 99, 51));
+        let outer = build_gre_to_self_outer_frame_v4(80, &inner);
+        let meta = gre_to_self_outer_meta(80, outer.len());
+        let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &outer,
+            meta,
+            &reinjector,
+            &exceptions,
+        );
+
+        assert_eq!(batch.validated_packets, 1);
+        assert_eq!(batch.neighbor_miss_packets, 1);
+        assert!(binding.pending_neigh.is_empty());
+        assert_eq!(
+            binding
+                .live
+                .pending_neigh_decap_drops
+                .load(Ordering::Relaxed),
+            1,
+            "#1902 control: GRE-decap -> ordinary egress must count pending_neigh_decap_drops"
+        );
+        assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(reinjector.status().queued_packets, 0);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert!(reinjector.test_enqueued_delegated().is_empty());
+        assert_eq!(
+            exceptions
+                .lock()
+                .expect("exceptions")
+                .back()
+                .expect("slow-path exception")
+                .reason(),
+            "slow_path_ingress_identity_lost"
+        );
+    }
+}
+
+/// #19213 direct boundary unit test: `slow_path_route_identity_requires_drop`
+/// admits ONLY unstamped direct-MAIN (`install_table_domain == 0`, direct
+/// `inet.0`/`inet6.0` match with no `next-table` or non-MAIN instance)
+/// `MissingNeighbor` whose egress is in `lladdrless_egress`, while refusing
+/// VRF-stamped `lladdrless_egress`, missing `post_nat_dst`, ordinary link-layer
+/// `MissingNeighbor`, and stamped `NoRoute`/`ForwardCandidate` fallbacks.
+#[test]
+fn slow_path_route_identity_lladdrless_matrix_19213() {
+    use crate::afxdp::tx::dispatch::slow_path_route_identity_requires_drop;
+
+    let snapshot = xfrmi_outbound_snapshot_19213(true, None, false, "permit");
+    let forwarding = build_forwarding_state(&snapshot);
+    let xfrmi_dst = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 99, 10)));
+
+    let make = |disposition, egress_ifindex, table_domain, tunnel_endpoint_id| SessionDecision {
+        resolution: ForwardingResolution {
+            source_ifindex: 0,
+            disposition,
+            local_ifindex: 0,
+            egress_ifindex,
+            tx_ifindex: egress_ifindex,
+            tunnel_endpoint_id,
+            next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 5, 5, 2))),
+            neighbor_mac: None,
+            src_mac: None,
+            tx_vlan_id: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: NatDecision::default(),
+        install_table_domain: table_domain,
+        install_table_check: if table_domain != 0 { 1 } else { 0 },
+    };
+
+    assert!(
+        !slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::MissingNeighbor, 42, 0, 0),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "unstamped direct-MAIN lladdrless_egress MissingNeighbor must be admitted"
+    );
+    assert!(
+        slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::MissingNeighbor, 42, 0, 0),
+            &forwarding,
+            None,
+        ),
+        "missing post_nat_dst must fail closed"
+    );
+    assert!(
+        slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::MissingNeighbor, 42, 123, 0),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "VRF-stamped lladdrless_egress MissingNeighbor must still drop (#11326)"
+    );
+    assert!(
+        slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::MissingNeighbor, 12, 0, 0),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "unstamped MAIN ordinary Ethernet MissingNeighbor must still drop (#11326)"
+    );
+    assert!(
+        slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::NoRoute, 42, 123, 0),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "VRF-stamped NoRoute must still drop (#11326)"
+    );
+    assert!(
+        slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::ForwardCandidate, 42, 123, 0),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "VRF-stamped ForwardCandidate fallback must still drop (#11326)"
+    );
+    assert!(
+        !slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::ForwardCandidate, 42, 0, 0),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "unstamped ForwardCandidate is not dropped by route-identity gate"
+    );
+    assert!(
+        !slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::LocalDelivery, 42, 123, 0),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "stamped LocalDelivery is not dropped by route-identity gate"
+    );
+    assert!(
+        !slow_path_route_identity_requires_drop(
+            make(ForwardingDisposition::MissingNeighbor, 42, 123, 7),
+            &forwarding,
+            xfrmi_dst,
+        ),
+        "tunnel_endpoint_id != 0 is exempt from the non-tunnel gate"
+    );
+}
+
+/// #19213 R1 Finding 1: a VRF-stamped `xfrmi` fail-closed drop whose ingress
+/// packet matched an actively held persistent-NAT lease MUST NOT call
+/// `rollback_persistent_inbound_hold` (since the hold is never acquired before
+/// `pending_installed`), leaving the live lease's `inbound_flows` refcount
+/// intact for the existing inbound session.
+#[test]
+fn lladdrless_xfrmi_vrf_drop_preserves_active_persistent_nat_lease_hold_19213() {
+    use crate::nat::PersistentNatPermit;
+    use crate::slowpath::SlowPathReinjector;
+
+    const XFRMI_IFINDEX: i32 = 42;
+    let vrf_name = "vrf-blue";
+    let vrf_domain = crate::session::install_table_identity(vrf_name).0;
+    let mut snapshot = nat_snapshot();
+    snapshot.default_policy = "deny".to_string();
+    snapshot.policies = vec![PolicyRuleSnapshot {
+        name: "wan-to-lan".to_string(),
+        from_zone: "wan".to_string(),
+        to_zone: "lan".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        action: "permit".to_string(),
+        ..Default::default()
+    }];
+    snapshot.source_nat_rules = vec![SourceNATRuleSnapshot {
+        name: "persistent-vrf-snat".to_string(),
+        from_zone: "lan".to_string(),
+        to_zone: "wan".to_string(),
+        source_addresses: vec!["192.168.99.0/24".to_string()],
+        pool_name: "persistent-pool".to_string(),
+        pool_addresses: vec!["172.16.80.99".to_string()],
+        port_low: 40_000,
+        port_high: 40_010,
+        persistent_nat: true,
+        persistent_nat_permit_any_remote_host: true,
+        persistent_nat_permit: "any-remote-host".to_string(),
+        persistent_nat_inactivity_timeout: 300,
+        ..Default::default()
+    }];
+    if let Some(wan) = snapshot.interfaces.iter_mut().find(|i| i.ifindex == 12) {
+        wan.routing_instance = vrf_name.to_string();
+        wan.routing_domain = vrf_domain;
+    }
+    snapshot.interfaces.push(InterfaceSnapshot {
+        name: "st0.0".to_string(),
+        zone: "lan".to_string(),
+        egress_zone: "lan".to_string(),
+        routing_instance: vrf_name.to_string(),
+        routing_domain: vrf_domain,
+        linux_name: "xfrm0".to_string(),
+        ifindex: XFRMI_IFINDEX,
+        redundancy_group: 1,
+        mtu: 1400,
+        tunnel: true,
+        secure_tunnel: true,
+        addresses: vec![InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "10.5.5.1/30".to_string(),
+            scope: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    snapshot.routes.push(RouteSnapshot {
+        table: format!("{vrf_name}.inet.0"),
+        family: "inet".to_string(),
+        destination: "192.168.99.0/24".to_string(),
+        next_hops: vec!["10.5.5.2".to_string()],
+        preference: 5,
+        ..Default::default()
+    });
+    let snapshot = v5(snapshot);
+    let forwarding = build_forwarding_state(&snapshot);
+    assert!(forwarding.lladdrless_egress.contains(&XFRMI_IFINDEX));
+
+    // Mint an outbound persistent-NAT lease in `vrf_domain`, release the
+    // outbound flow, and anchor ONE active inbound hold (`inbound_flows == 1`).
+    let internal_ip = Ipv4Addr::new(192, 168, 99, 10);
+    let internal_port = 12_345;
+    let mut counter = None;
+    let scope = crate::nat::NatScopeCtx {
+        routing_domain: vrf_domain,
+        ..Default::default()
+    };
+    let minted = match crate::nat::match_source_nat_result_for_tuple(
+        &forwarding.iface_nat_allocators,
+        &forwarding.source_nat_rules,
+        &scope,
+        "lan",
+        "wan",
+        IpAddr::V4(internal_ip),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        Some(PROTO_TCP),
+        internal_port,
+        80,
+        None,
+        None,
+        1_000_000_000,
+        false,
+        false,
+        crate::nat::NatHolder::Untracked,
+        &mut counter,
+    ) {
+        crate::nat::SourceNatLookup::Matched(d) => d,
+        other => panic!("fixture: persistent SNAT mint must match, got {other:?}"),
+    };
+    let mapped_ip = match minted.rewrite_src {
+        Some(IpAddr::V4(ip)) => ip,
+        other => panic!("fixture: expected IPv4 mapped_ip, got {other:?}"),
+    };
+    let mapped_port = minted.rewrite_src_port.expect("fixture: mapped_port");
+    let outbound_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(internal_ip),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        src_port: internal_port,
+        dst_port: 80,
+        discriminator: Default::default(),
+        routing_domain: vrf_domain,
+    };
+    crate::nat::release_source_nat_allocation_for_worker(
+        &forwarding.iface_nat_allocators,
+        &forwarding.source_nat_rules,
+        &outbound_key,
+        minted,
+        false,
+        1_000_000_001,
+        0,
+    );
+    let lease_key = crate::nat::PersistentSourceKey {
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(internal_ip),
+        src_port: internal_port,
+        routing_scope: vrf_domain,
+        remote: None,
+    };
+    let active_hold = crate::afxdp::poll_descriptor::acquire_persistent_inbound_hold(
+        &forwarding,
+        Some(lease_key),
+        NatDecision {
+            rewrite_dst: Some(IpAddr::V4(internal_ip)),
+            rewrite_dst_port: Some(internal_port),
+            ..Default::default()
+        },
+        1_500_000_000,
+    );
+    assert!(
+        active_hold.is_some(),
+        "fixture: active inbound hold acquired"
+    );
+
+    let read_inbound_flows = || {
+        forwarding.source_nat_rules[0]
+            .pool_allocator
+            .debug_persistent_lease_for_flow(
+                &crate::nat::SourceNatFlowKey {
+                    protocol: PROTO_TCP,
+                    src_ip: IpAddr::V4(internal_ip),
+                    dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                    src_port: internal_port,
+                    dst_port: 80,
+                    routing_scope: vrf_domain,
+                },
+                PersistentNatPermit::AnyRemoteHost,
+            )
+            .map(|l| l.inbound_flows)
+    };
+    assert_eq!(read_inbound_flows(), Some(1));
+
+    // Send a second inbound packet matching the persistent lease on WAN
+    // (`ifindex 12`, `vrf-blue`) that DNATs to `192.168.99.10:12345` -> `st0.0`
+    // in `vrf-blue` and drops fail-closed with `slow_path_ingress_identity_lost`.
+    let ha_state = txn_ha_state();
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 12, 0);
+    binding.interface = Arc::<str>::from("ge-0-0-0");
+    let mut sessions = SessionTable::new();
+    let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+    let mut inbound_frame = build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(198, 51, 100, 20),
+        mapped_ip,
+        50_000,
+        mapped_port,
+        crate::tcp_flags::TCP_SYN,
+        crate::afxdp::tests_support::TEST_WAN_MAC,
+    );
+    inbound_frame = tag_ike_frame_vlan80_10525(inbound_frame);
+    let mut inbound_meta = txn_meta_v4(12, crate::tcp_flags::TCP_SYN, inbound_frame.len() as u16);
+    inbound_meta.ingress_vlan_id = 80;
+    inbound_meta.l3_offset = 18;
+    inbound_meta.l4_offset = 38;
+    inbound_meta.payload_offset = 58;
+
+    let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &inbound_frame,
+        inbound_meta,
+        &reinjector,
+        &exceptions,
+    );
+
+    assert_eq!(batch.validated_packets, 1);
+    assert_eq!(batch.neighbor_miss_packets, 1);
+    assert_eq!(batch.session_creates, 0);
+    assert_eq!(sessions.len(), 0);
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    assert_eq!(
+        exceptions
+            .lock()
+            .expect("exceptions")
+            .back()
+            .expect("slow-path exception")
+            .reason(),
+        "slow_path_ingress_identity_lost"
+    );
+    assert_eq!(
+        read_inbound_flows(),
+        Some(1),
+        "#19213: VRF xfrmi fail-closed drop must NOT decrement an unacquired persistent-NAT inbound_flows refcount"
+    );
+}
+
+/// #19213 R1 Finding 2: a default-instance packet (`install_table_domain == 0`)
+/// matching a `next-table fi-vpn.inet.0` route whose target table resolves to
+/// `st0.0` MUST fail closed with `slow_path_ingress_identity_lost` (zero
+/// `pending_neigh`, zero session seeding, zero TUN enqueues), because the
+/// kernel's `nextTableManager` scopes `ip rule`s to `DefaultInstanceIngressIfaces`
+/// (which never includes `xpf-usp1`), so reinjecting onto q0 would fall through
+/// to kernel MAIN's fallback route and leak IPsec plaintext!
+#[test]
+fn lladdrless_xfrmi_default_instance_next_table_drops_ingress_identity_lost_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    const XFRMI_IFINDEX: i32 = 42;
+    // `st0.0` lives in `fi-vpn` with `routing_domain == 0` (so default-instance
+    // ingress stamps `install_table_domain == 0` on the resolved decision).
+    // Pre-R1 the `install_table_domain == 0` check alone would have admitted
+    // this `next-table` route onto `xpf-usp1` q0, losing `iif` and leaking
+    // plaintext onto `inet.0`'s fallback route.
+    for next_table_route in [true, false] {
+        let mut snapshot = nat_snapshot();
+        snapshot.default_policy = "deny".to_string();
+        snapshot.policies = vec![PolicyRuleSnapshot {
+            name: "lan-to-vpn".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "wan".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            action: "permit".to_string(),
+            ..Default::default()
+        }];
+        snapshot.interfaces.push(InterfaceSnapshot {
+            name: "st0.0".to_string(),
+            zone: "wan".to_string(),
+            egress_zone: "wan".to_string(),
+            routing_instance: "fi-vpn".to_string(),
+            routing_domain: 0,
+            linux_name: "xfrm0".to_string(),
+            ifindex: XFRMI_IFINDEX,
+            redundancy_group: 1,
+            mtu: 1400,
+            tunnel: true,
+            secure_tunnel: true,
+            addresses: vec![InterfaceAddressSnapshot {
+                family: "inet".to_string(),
+                address: "10.5.5.1/30".to_string(),
+                scope: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        // Default-instance `inet.0` hands `192.168.99.0/24` off to
+        // `fi-vpn.inet.0` via `next-table` (while a `0.0.0.0/0` WAN fallback
+        // also exists in `inet.0`).
+        snapshot.routes.push(RouteSnapshot {
+            table: "inet.0".to_string(),
+            family: "inet".to_string(),
+            destination: "192.168.99.0/24".to_string(),
+            next_table: "fi-vpn.inet.0".to_string(),
+            next_table_route,
+            preference: 5,
+            ..Default::default()
+        });
+        snapshot.routes.push(RouteSnapshot {
+            table: "fi-vpn.inet.0".to_string(),
+            family: "inet".to_string(),
+            destination: "192.168.99.0/24".to_string(),
+            next_hops: vec!["10.5.5.2".to_string()],
+            preference: 5,
+            ..Default::default()
+        });
+        let snapshot = v5(snapshot);
+        let forwarding = build_forwarding_state(&snapshot);
+        assert!(forwarding.lladdrless_egress.contains(&XFRMI_IFINDEX));
+        assert!(
+            !crate::afxdp::forwarding::direct_main_table_resolves_lladdrless_egress(
+                &forwarding,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 99, 10)),
+                XFRMI_IFINDEX,
+            ),
+            "#19213: next-table route (next_table_route={next_table_route}) in inet.0 must not qualify as direct MAIN xfrmi"
+        );
+
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let syn_frame = build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            Ipv4Addr::new(192, 168, 99, 10),
+            40_010,
+            443,
+            crate::tcp_flags::TCP_SYN,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+        let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &syn_frame,
+            syn_meta,
+            &reinjector,
+            &exceptions,
+        );
+
+        assert_eq!(batch.validated_packets, 1);
+        assert_eq!(
+            batch.neighbor_miss_packets, 1,
+            "next_table_route={next_table_route}: route must resolve to st0.0 MissingNeighbor"
+        );
+        assert_eq!(batch.session_creates, 0);
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert!(binding.pending_neigh.is_empty());
+        assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(reinjector.status().queued_packets, 0);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert!(reinjector.test_enqueued_delegated().is_empty());
+        assert_eq!(
+            exceptions
+                .lock()
+                .expect("exceptions")
+                .back()
+                .expect("slow-path exception")
+                .reason(),
+            "slow_path_ingress_identity_lost"
+        );
+    }
+}
+
+/// #19213 R1 Finding 3: egress interface output firewall filters
+/// (`filter_output_v4` on `st0.0`) MUST be enforced on BOTH session misses
+/// (blocking before session seed and rolling back SNAT) AND established
+/// session hits (blocking before Adjudicated q0 reinject).
+#[test]
+fn lladdrless_xfrmi_egress_output_filter_discard_blocks_miss_and_hit_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    // Part 1: miss-path discard on post-NAT dst port 8443 -> zero session,
+    // zero TUN enqueues, transit_output_filter_drops == 1, UMEM recycled once.
+    {
+        let mut snapshot = xfrmi_outbound_snapshot_19213(true, None, true, "permit");
+        if let Some(st0) = snapshot.interfaces.iter_mut().find(|i| i.ifindex == 42) {
+            st0.filter_output_v4 = "st0-out-block".to_string();
+        }
+        snapshot.filters.push(FirewallFilterSnapshot {
+            name: "st0-out-block".to_string(),
+            family: "inet".to_string(),
+            terms: vec![
+                FirewallTermSnapshot {
+                    name: "drop-8443".to_string(),
+                    protocols: vec!["tcp".to_string()],
+                    destination_ports: vec!["8443".to_string()],
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "allow-rest".to_string(),
+                    action: "accept".to_string(),
+                    ..Default::default()
+                },
+            ],
+        });
+        let forwarding = build_forwarding_state(&snapshot);
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let syn_frame = build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            Ipv4Addr::new(192, 168, 99, 10),
+            40_020,
+            8443,
+            crate::tcp_flags::TCP_SYN,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+        let (batch, _dbg) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &syn_frame,
+            syn_meta,
+            &reinjector,
+            &exceptions,
+        );
+
+        assert_eq!(batch.transit_output_filter_drops, 1);
+        assert_eq!(batch.session_creates, 0);
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert_eq!(
+            exceptions
+                .lock()
+                .expect("exceptions")
+                .back()
+                .expect("output filter drop exception")
+                .reason(),
+            "transit_output_filter_drop"
+        );
+    }
+
+    // Part 2: established hit whose newly applied `filter_output_v4` on `st0.0`
+    // discards the post-SNAT source (`10.5.5.1/32`) must drop Packet 2 before
+    // Adjudicated q0 reinject.
+    {
+        let snapshot_allow = xfrmi_outbound_snapshot_19213(true, None, true, "permit");
+        let forwarding_allow = build_forwarding_state(&snapshot_allow);
+        let mut snapshot_block = xfrmi_outbound_snapshot_19213(true, None, true, "permit");
+        if let Some(st0) = snapshot_block
+            .interfaces
+            .iter_mut()
+            .find(|i| i.ifindex == 42)
+        {
+            st0.filter_output_v4 = "st0-out-drop-snat".to_string();
+        }
+        snapshot_block.filters.push(FirewallFilterSnapshot {
+            name: "st0-out-drop-snat".to_string(),
+            family: "inet".to_string(),
+            terms: vec![FirewallTermSnapshot {
+                name: "drop-snat-src".to_string(),
+                source_addresses: vec!["10.5.5.1/32".to_string()],
+                source_constrained: true,
+                action: "discard".to_string(),
+                ..Default::default()
+            }],
+        });
+        let forwarding_block = build_forwarding_state(&snapshot_block);
+
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let syn_frame = build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            Ipv4Addr::new(192, 168, 99, 10),
+            40_021,
+            443,
+            crate::tcp_flags::TCP_SYN,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+        let (batch1, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding_allow,
+            &ha_state,
+            &syn_frame,
+            syn_meta,
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(batch1.session_creates, 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 1);
+
+        binding.scratch.scratch_recycle.clear();
+        let ack_frame = build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            Ipv4Addr::new(192, 168, 99, 10),
+            40_021,
+            443,
+            crate::tcp_flags::TCP_ACK,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let ack_meta = txn_meta_v4(24, crate::tcp_flags::TCP_ACK, ack_frame.len() as u16);
+        let (batch2, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding_block,
+            &ha_state,
+            &ack_frame,
+            ack_meta,
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(batch2.session_hits, 1);
+        assert_eq!(
+            batch2.transit_output_filter_drops, 1,
+            "#19213: established xfrmi hit must enforce post-SNAT filter_output_v4"
+        );
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert_eq!(
+            reinjector.delegated_status().queued_packets,
+            1,
+            "#19213: output-filter-dropped hit must not enqueue to TUN"
+        );
+        assert_eq!(
+            exceptions
+                .lock()
+                .expect("exceptions")
+                .back()
+                .expect("output filter drop exception")
+                .reason(),
+            "transit_output_filter_drop"
+        );
+    }
+}
+
+/// #19213 R1 Finding 5: transit forwarding hygiene on `lladdrless_egress`
+/// (`xfrmi`):
+///  1. `tcp_mss_all_tcp` clamps TCP SYN MSS in the Adjudicated q0 L3 packet.
+///  2. TTL=1 on native LAN -> xfrmi emits local ICMP Time Exceeded without
+///     seeding a session or reinjecting to TUN.
+///  3. TTL=1 on GRE-decapped inner -> xfrmi suppresses TE (#14642) and drops
+///     without seeding a session or reinjecting to TUN.
+///  4. #9950 overlapping IPv4 fragment targeting `st0.0` is rejected without
+///     reinjecting to TUN.
+#[test]
+fn lladdrless_xfrmi_mss_clamp_and_ttl_expiry_hygiene_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    // 1. TCP SYN with MSS=1460 clamped to `tcp_mss_all_tcp = 1360`.
+    {
+        let mut snapshot = xfrmi_outbound_snapshot_19213(true, None, false, "permit");
+        snapshot.flow.tcp_mss_all_tcp = 1360;
+        let forwarding = build_forwarding_state(&snapshot);
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        reinjector.enable_test_packet_capture();
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let src_ip = Ipv4Addr::new(10, 0, 61, 102);
+        let dst_ip = Ipv4Addr::new(192, 168, 99, 10);
+        let mut frame = Vec::with_capacity(58);
+        frame.extend_from_slice(&crate::afxdp::tests_support::TEST_LAN_MAC);
+        frame.extend_from_slice(&[0xba, 0x86, 0xe9, 0xf6, 0x4b, 0xd5]);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&44u16.to_be_bytes()); // 20 IP + 24 TCP
+        ip[8] = 64;
+        ip[9] = PROTO_TCP;
+        ip[12..16].copy_from_slice(&src_ip.octets());
+        ip[16..20].copy_from_slice(&dst_ip.octets());
+        let ip_csum = crate::afxdp::frame::checksum16(&ip);
+        ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        frame.extend_from_slice(&ip);
+        let mut tcp = [0u8; 24];
+        tcp[0..2].copy_from_slice(&40_030u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[12] = 6 << 4; // 24 bytes (20 + 4-byte MSS option)
+        tcp[13] = crate::tcp_flags::TCP_SYN;
+        tcp[14..16].copy_from_slice(&0xfaf0u16.to_be_bytes());
+        tcp[20..24].copy_from_slice(&[2, 4, 0x05, 0xb4]); // MSS = 1460
+        let tcp_csum = crate::afxdp::frame::checksum16_ipv4(src_ip, dst_ip, PROTO_TCP, &tcp);
+        tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+        frame.extend_from_slice(&tcp);
+
+        let mut meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, frame.len() as u16);
+        meta.payload_offset = 58;
+        let (_batch, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &frame,
+            meta,
+            &reinjector,
+            &exceptions,
+        );
+        let captured = reinjector.test_enqueued_packets();
+        assert_eq!(captured.len(), 1);
+        let l3 = &captured[0].1;
+        assert_eq!(
+            u16::from_be_bytes([l3[42], l3[43]]),
+            1360,
+            "#19213: lladdrless xfrmi reinject must clamp SYN MSS to tcp_mss_all_tcp"
+        );
+    }
+
+    // 2. Native LAN TTL=1 -> emits local ICMP Time Exceeded in scratch_forwards,
+    // zero session, zero TUN enqueue.
+    {
+        let mut snapshot = xfrmi_outbound_snapshot_19213(true, None, true, "permit");
+        snapshot.neighbors.push(NeighborSnapshot {
+            interface: "reth1.0".to_string(),
+            ifindex: 24,
+            family: "inet".to_string(),
+            ip: "10.0.61.102".to_string(),
+            mac: "ba:86:e9:f6:4b:d5".to_string(),
+            state: "reachable".to_string(),
+            ..Default::default()
+        });
+        let forwarding = build_forwarding_state(&snapshot);
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let mut ttl1_frame = build_txn_tcp_syn_frame_v4(
+            Ipv4Addr::new(10, 0, 61, 102),
+            Ipv4Addr::new(192, 168, 99, 10),
+            40_031,
+            443,
+            crate::tcp_flags::TCP_SYN,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        ttl1_frame[14 + 8] = 1; // TTL = 1
+        ttl1_frame[14 + 10] = 0;
+        ttl1_frame[14 + 11] = 0;
+        let csum = crate::afxdp::frame::checksum16(&ttl1_frame[14..34]);
+        ttl1_frame[14 + 10..14 + 12].copy_from_slice(&csum.to_be_bytes());
+        let meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, ttl1_frame.len() as u16);
+
+        let (batch, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &ttl1_frame,
+            meta,
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(batch.session_creates, 0);
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert_eq!(
+            binding.scratch.scratch_forwards.len(),
+            1,
+            "#19213: native LAN TTL=1 -> xfrmi must emit local ICMP Time Exceeded"
+        );
+    }
+
+    // 3. GRE-decapped inner TTL=1 -> #14642 suppresses TE, zero scratch_forwards,
+    // zero session, zero TUN enqueue, recycled once.
+    {
+        let snapshot = xfrmi_gre_decap_snapshot_19213(true, None);
+        let forwarding = build_forwarding_state(&snapshot);
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-0");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let mut inner = build_gre_inner_tcp_syn_packet_v4(Ipv4Addr::new(192, 168, 99, 25));
+        inner[8] = 1; // inner TTL = 1
+        inner[10] = 0;
+        inner[11] = 0;
+        let csum = crate::afxdp::frame::checksum16(&inner[..20]);
+        inner[10..12].copy_from_slice(&csum.to_be_bytes());
+        let outer = build_gre_to_self_outer_frame_v4(80, &inner);
+        let meta = gre_to_self_outer_meta(80, outer.len());
+
+        let (batch, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &outer,
+            meta,
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(batch.session_creates, 0);
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(binding.scratch.scratch_forwards.len(), 0);
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+    }
+
+    // 4. #9950 overlapping IPv4 fragment on `st0.0` is rejected without
+    // reinjecting the overlapping fragment to TUN.
+    {
+        let snapshot = xfrmi_outbound_snapshot_19213(true, None, false, "permit");
+        let forwarding = build_forwarding_state(&snapshot);
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let src = Ipv4Addr::new(10, 0, 61, 102);
+        let dst = Ipv4Addr::new(192, 168, 99, 60);
+        let build_frag = |frag_off: u16, payload: &[u8]| {
+            let mut f = Vec::with_capacity(14 + 20 + payload.len());
+            f.extend_from_slice(&crate::afxdp::tests_support::TEST_LAN_MAC);
+            f.extend_from_slice(&[0xba, 0x86, 0xe9, 0xf6, 0x4b, 0xd5]);
+            f.extend_from_slice(&0x0800u16.to_be_bytes());
+            let mut ip = [0u8; 20];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+            ip[4..6].copy_from_slice(&0x1921u16.to_be_bytes());
+            ip[6..8].copy_from_slice(&frag_off.to_be_bytes());
+            ip[8] = 64;
+            ip[9] = PROTO_UDP;
+            ip[12..16].copy_from_slice(&src.octets());
+            ip[16..20].copy_from_slice(&dst.octets());
+            let csum = crate::afxdp::frame::checksum16(&ip);
+            ip[10..12].copy_from_slice(&csum.to_be_bytes());
+            f.extend_from_slice(&ip);
+            f.extend_from_slice(payload);
+            f
+        };
+        let frag_meta = |len: usize| {
+            let s = src.octets();
+            let d = dst.octets();
+            UserspaceDpMeta {
+                magic: USERSPACE_META_MAGIC,
+                version: USERSPACE_META_VERSION,
+                length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+                ingress_ifindex: 24,
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_UDP,
+                pkt_len: len as u16,
+                l3_offset: 14,
+                l4_offset: 34,
+                flow_src_port: 40_032,
+                flow_dst_port: 443,
+                flow_src_addr: [s[0], s[1], s[2], s[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                flow_dst_addr: [d[0], d[1], d[2], d[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                config_generation: 7,
+                fib_generation: 9,
+                ..UserspaceDpMeta::default()
+            }
+        };
+
+        // First fragment: offset 0, MF=1, 16 bytes (UDP hdr + 8B payload).
+        let mut udp_head = [0u8; 16];
+        udp_head[0..2].copy_from_slice(&40_032u16.to_be_bytes());
+        udp_head[2..4].copy_from_slice(&443u16.to_be_bytes());
+        udp_head[4..6].copy_from_slice(&24u16.to_be_bytes());
+        let f1 = build_frag(0x2000, &udp_head);
+        let (_b1, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &f1,
+            frag_meta(f1.len()),
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(reinjector.delegated_status().queued_packets, 1);
+
+        // Second fragment: offset 1 (8 bytes) overlaps bytes [8..16) of f1!
+        binding.scratch.scratch_recycle.clear();
+        let f2 = build_frag(0x0001, &[0xBB; 16]);
+        let (_b2, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &f2,
+            frag_meta(f2.len()),
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(
+            reinjector.delegated_status().queued_packets,
+            1,
+            "#19213/#9950: overlapping fragment to lladdrless xfrmi must be dropped"
+        );
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    }
+}
+
+/// #19213 R1 Finding 6: IPv6 parity — direct-MAIN IPv6 LAN -> xfrmi admits via
+/// `Adjudicated` q0 and recycles once, while VRF-stamped IPv6 LAN -> xfrmi
+/// fails closed with `slow_path_ingress_identity_lost` and zero session seed.
+#[test]
+fn lladdrless_xfrmi_ipv6_main_admits_and_vrf_drops_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    let build_v6_snapshot = |vrf: Option<&str>| {
+        const XFRMI_IFINDEX: i32 = 42;
+        let mut snapshot = nat_snapshot();
+        snapshot.default_policy = "deny".to_string();
+        snapshot.policies = vec![PolicyRuleSnapshot {
+            name: "lan-to-vpn-v6".to_string(),
+            from_zone: "lan".to_string(),
+            to_zone: "wan".to_string(),
+            source_addresses: vec!["any".to_string()],
+            destination_addresses: vec!["any".to_string()],
+            applications: vec!["any".to_string()],
+            action: "permit".to_string(),
+            ..Default::default()
+        }];
+        let ri = vrf.unwrap_or("").to_string();
+        let ri_domain = vrf
+            .map(|name| crate::session::install_table_identity(name).0)
+            .unwrap_or(0);
+        let table = match vrf {
+            Some(name) => format!("{name}.inet6.0"),
+            None => "inet6.0".to_string(),
+        };
+        if let Some(lan) = snapshot.interfaces.iter_mut().find(|i| i.ifindex == 24) {
+            lan.routing_instance = ri.clone();
+            lan.routing_domain = ri_domain;
+            lan.addresses.push(InterfaceAddressSnapshot {
+                family: "inet6".to_string(),
+                address: "2001:db8:61::1/64".to_string(),
+                scope: 0,
+                ..Default::default()
+            });
+        }
+        snapshot.interfaces.push(InterfaceSnapshot {
+            name: "st0.0".to_string(),
+            zone: "wan".to_string(),
+            egress_zone: "wan".to_string(),
+            routing_instance: ri,
+            routing_domain: ri_domain,
+            linux_name: "xfrm0".to_string(),
+            ifindex: XFRMI_IFINDEX,
+            redundancy_group: 1,
+            mtu: 1400,
+            tunnel: true,
+            secure_tunnel: true,
+            addresses: vec![InterfaceAddressSnapshot {
+                family: "inet6".to_string(),
+                address: "2001:db8:55::1/64".to_string(),
+                scope: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        snapshot.routes.push(RouteSnapshot {
+            table,
+            family: "inet6".to_string(),
+            destination: "2001:db8:99::/48".to_string(),
+            next_hops: vec!["2001:db8:55::2".to_string()],
+            preference: 5,
+            ..Default::default()
+        });
+        v5(snapshot)
+    };
+
+    let src_v6: Ipv6Addr = "2001:db8:61::102".parse().unwrap();
+    let dst_v6: Ipv6Addr = "2001:db8:99::10".parse().unwrap();
+
+    // Case A: direct-MAIN IPv6 -> xfrmi admits via Adjudicated q0.
+    {
+        let snapshot = build_v6_snapshot(None);
+        let forwarding = build_forwarding_state(&snapshot);
+        assert!(forwarding.lladdrless_egress.contains(&42));
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        reinjector.enable_test_packet_capture();
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let syn_frame = build_txn_tcp_syn_frame_v6(
+            src_v6,
+            dst_v6,
+            40_040,
+            443,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let syn_meta = txn_meta_v6(24, syn_frame.len());
+        let (batch, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &syn_frame,
+            syn_meta,
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(batch.validated_packets, 1);
+        assert_eq!(batch.neighbor_miss_packets, 1);
+        assert_eq!(batch.session_creates, 1);
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert!(binding.pending_neigh.is_empty());
+        assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(reinjector.delegated_status().queued_packets, 1);
+        assert_eq!(reinjector.test_enqueued_delegated(), vec![false]);
+        let captured = reinjector.test_enqueued_packets();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(&captured[0].1[24..40], &dst_v6.octets());
+    }
+
+    // Case B: VRF-stamped IPv6 -> xfrmi fails closed with zero session seed.
+    {
+        let snapshot = build_v6_snapshot(Some("vrf-blue"));
+        let forwarding = build_forwarding_state(&snapshot);
+        assert!(forwarding.lladdrless_egress.contains(&42));
+        let ha_state = txn_ha_state();
+        let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+        binding.interface = Arc::<str>::from("ge-0-0-1");
+        let mut sessions = SessionTable::new();
+        let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+        let syn_frame = build_txn_tcp_syn_frame_v6(
+            src_v6,
+            dst_v6,
+            40_041,
+            443,
+            crate::afxdp::tests_support::TEST_LAN_MAC,
+        );
+        let syn_meta = txn_meta_v6(24, syn_frame.len());
+        let (batch, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+            &mut binding,
+            &mut sessions,
+            &forwarding,
+            &ha_state,
+            &syn_frame,
+            syn_meta,
+            &reinjector,
+            &exceptions,
+        );
+        assert_eq!(batch.validated_packets, 1);
+        assert_eq!(batch.neighbor_miss_packets, 1);
+        assert_eq!(batch.session_creates, 0);
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+        assert!(binding.pending_neigh.is_empty());
+        assert_eq!(binding.live.slow_path_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(reinjector.delegated_status().queued_packets, 0);
+        assert_eq!(
+            exceptions
+                .lock()
+                .expect("exceptions")
+                .back()
+                .expect("slow-path exception")
+                .reason(),
+            "slow_path_ingress_identity_lost"
+        );
+    }
+}
+
+/// #19213 R1 Finding 6: DNAT -> `xfrmi` on BOTH miss and established hit must
+/// evaluate direct-MAIN identity against the post-DNAT destination, apply the
+/// DNAT rewrite into the Adjudicated q0 L3 packet, charge `dnat_packets`, and
+/// recycle UMEM frames once per packet.
+#[test]
+fn lladdrless_xfrmi_dnat_miss_and_hit_reinjects_translated_dst_19213() {
+    use crate::slowpath::SlowPathReinjector;
+
+    let mut snapshot = xfrmi_outbound_snapshot_19213(true, None, false, "permit");
+    snapshot.destination_nat_rules = vec![DestinationNATRuleSnapshot {
+        name: "dnat-to-vpn".to_string(),
+        from_zone: "lan".to_string(),
+        destination_address: "10.99.99.10".to_string(),
+        destination_port: 443,
+        protocol: "tcp".to_string(),
+        pool_address: "192.168.99.77".to_string(),
+        pool_port: 8443,
+        ..Default::default()
+    }];
+    let forwarding = build_forwarding_state(&snapshot);
+    assert!(forwarding.lladdrless_egress.contains(&42));
+    let ha_state = txn_ha_state();
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 24, 0);
+    binding.interface = Arc::<str>::from("ge-0-0-1");
+    let mut sessions = SessionTable::new();
+    let reinjector = Arc::new(SlowPathReinjector::new_without_worker(1500));
+    reinjector.enable_test_packet_capture();
+    let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+
+    // Packet 1: miss (VIP 10.99.99.10:443 -> DNAT 192.168.99.77:8443 via st0.0).
+    let syn_frame = build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 61, 102),
+        Ipv4Addr::new(10, 99, 99, 10),
+        40_050,
+        443,
+        crate::tcp_flags::TCP_SYN,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    let syn_meta = txn_meta_v4(24, crate::tcp_flags::TCP_SYN, syn_frame.len() as u16);
+    let (batch1, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &syn_frame,
+        syn_meta,
+        &reinjector,
+        &exceptions,
+    );
+    assert_eq!(batch1.session_creates, 1);
+    assert_eq!(batch1.dnat_packets, 1);
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    assert_eq!(reinjector.delegated_status().queued_packets, 1);
+    assert_eq!(reinjector.test_enqueued_delegated(), vec![false]);
+    let captured1 = reinjector.test_enqueued_packets();
+    assert_eq!(&captured1[0].1[16..20], &[192, 168, 99, 77]);
+    assert_eq!(
+        u16::from_be_bytes([captured1[0].1[22], captured1[0].1[23]]),
+        8443
+    );
+
+    // Packet 2: established hit preserves the DNAT rewrite.
+    binding.scratch.scratch_recycle.clear();
+    let ack_frame = build_txn_tcp_syn_frame_v4(
+        Ipv4Addr::new(10, 0, 61, 102),
+        Ipv4Addr::new(10, 99, 99, 10),
+        40_050,
+        443,
+        crate::tcp_flags::TCP_ACK,
+        crate::afxdp::tests_support::TEST_LAN_MAC,
+    );
+    let ack_meta = txn_meta_v4(24, crate::tcp_flags::TCP_ACK, ack_frame.len() as u16);
+    let (batch2, _) = txn_run_descriptor_with_reinjector_and_exceptions(
+        &mut binding,
+        &mut sessions,
+        &forwarding,
+        &ha_state,
+        &ack_frame,
+        ack_meta,
+        &reinjector,
+        &exceptions,
+    );
+    assert_eq!(batch2.session_hits, 1);
+    assert_eq!(batch2.session_creates, 0);
+    assert_eq!(batch2.dnat_packets, 1);
+    assert_eq!(binding.scratch.scratch_recycle.len(), 1);
+    assert_eq!(reinjector.delegated_status().queued_packets, 2);
+    assert_eq!(reinjector.test_enqueued_delegated(), vec![false, false]);
+    let captured2 = reinjector.test_enqueued_packets();
+    assert_eq!(&captured2[1].1[16..20], &[192, 168, 99, 77]);
+    assert_eq!(
+        u16::from_be_bytes([captured2[1].1[22], captured2[1].1[23]]),
+        8443
+    );
+}
