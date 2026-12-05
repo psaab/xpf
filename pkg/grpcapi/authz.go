@@ -2,6 +2,7 @@ package grpcapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"strings"
@@ -291,8 +292,23 @@ func (s *Server) authorizeRPCContext(ctx context.Context, fullMethod string, req
 	// config DB and the daemon process, so a regex denial would be theater, and
 	// p.Class is empty for a superuser anyway.
 	if !p.Superuser {
-		if err := s.authorizeRPCCommand(cfg, p.Class, fullMethod, req); err != nil {
-			return nil, denyRPC(fullMethod, required, p, err)
+		var cmdErr error
+		if isCompleteMethod(fullMethod) {
+			// #19220: pass ctx into the unary Complete admission path so
+			// cancellation halts prefix evaluation without affecting #9051
+			// streaming re-auth ticks on other methods.
+			cmdErr = s.authorizeRPCCommandWithContext(ctx, cfg, p.Class, fullMethod, req)
+		} else {
+			cmdErr = s.authorizeRPCCommand(cfg, p.Class, fullMethod, req)
+		}
+		if cmdErr != nil {
+			if boundsErr, ok := cmdErr.(completeInputBoundsError); ok {
+				return nil, status.Error(codes.InvalidArgument, boundsErr.Error())
+			}
+			if errors.Is(cmdErr, context.Canceled) || errors.Is(cmdErr, context.DeadlineExceeded) {
+				return nil, status.FromContextError(cmdErr).Err()
+			}
+			return nil, denyRPC(fullMethod, required, p, cmdErr)
 		}
 		// #9154: the class's `*-configuration` regexes, which this surface did
 		// not consult at all. #7172's acceptance says both dispatch surfaces

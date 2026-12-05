@@ -65,6 +65,7 @@ import (
 // completionAuth is the admitted principal's regex posture for one Complete
 // call, resolved once from the same snapshot the interceptor used.
 type completionAuth struct {
+	ctx            context.Context
 	unrestricted   bool // superuser, or a legacy direct (non-RPC) caller path
 	identified     bool
 	hasClass       bool
@@ -89,7 +90,7 @@ func (s *Server) completionAuthFor(ctx context.Context) completionAuth {
 	if identified && p.Superuser {
 		return completionAuth{unrestricted: true, identified: true}
 	}
-	a := completionAuth{identified: identified, hasClass: p.Class != ""}
+	a := completionAuth{ctx: ctx, identified: identified, hasClass: p.Class != ""}
 	if !identified || p.Class == "" {
 		return a
 	}
@@ -348,23 +349,53 @@ func (a completionAuth) operationalAllowed(words []string) bool {
 	if a.unrestricted {
 		return true
 	}
+	if a.ctx != nil && a.ctx.Err() != nil {
+		return false
+	}
 	if !a.liveAllowed() {
 		return false
 	}
-	canon := canonicalOperationalWords(words)
-	if canon == nil {
+	if len(words) == 0 || len(words) > maxCompleteWords {
 		return false
 	}
+	totalBytes := 0
+	for _, w := range words {
+		totalBytes += len(w)
+		if totalBytes > maxCompleteLineBytes {
+			return false
+		}
+	}
+	canon := canonicalOperationalWords(words)
+	if len(canon) == 0 {
+		return false
+	}
+	var full string
+	if a.opRestricted || (a.confRestricted && len(canon) > 1 && canon[0] == "show") {
+		full = strings.Join(canon, " ")
+	}
 	if a.opRestricted {
-		for i := 1; i <= len(canon); i++ {
-			if !a.opRules.Evaluate(strings.Join(canon[:i], " ")).Allowed {
+		// Evaluate the full canonical form before walking prefixes, and slice
+		// each prefix directly from full (O(1) memory per prefix, #19220).
+		if !a.opRules.Evaluate(full).Allowed {
+			return false
+		}
+		end := 0
+		for i := 0; i < len(canon)-1; i++ {
+			if a.ctx != nil && a.ctx.Err() != nil {
+				return false
+			}
+			if i > 0 {
+				end++
+			}
+			end += len(canon[i])
+			if !a.opRules.Evaluate(full[:end]).Allowed {
 				return false
 			}
 		}
 	}
 	if a.confRestricted && len(canon) > 1 {
 		if canon[0] == "show" {
-			if !a.confRules.Evaluate(strings.Join(canon[1:], " ")).Allowed {
+			if !a.confRules.Evaluate(full[len(canon[0])+1:]).Allowed {
 				return false
 			}
 		}

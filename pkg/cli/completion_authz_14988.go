@@ -361,6 +361,14 @@ func resolveTreeWordForCompletion(level map[string]*cmdtree.Node, w string) (str
 	return resolved, level[resolved], nil, true
 }
 
+const (
+	// maxCompleteLineBytes and maxCompleteWords mirror pkg/grpcapi's fail-closed
+	// completion ceilings (#19220) so CLI live-value prefix evaluation stays
+	// bounded in memory and CPU on oversized token slices.
+	maxCompleteLineBytes = 8192
+	maxCompleteWords     = 256
+)
+
 func (a completionAuthz) operationalLiveAllowed(words []string) bool {
 	if a.unrestricted {
 		return true
@@ -368,20 +376,44 @@ func (a completionAuthz) operationalLiveAllowed(words []string) bool {
 	if !a.liveAllowed() {
 		return false
 	}
-	canon := canonicalOperationalWords(words)
-	if canon == nil {
+	if len(words) == 0 || len(words) > maxCompleteWords {
 		return false
 	}
+	totalBytes := 0
+	for _, w := range words {
+		totalBytes += len(w)
+		if totalBytes > maxCompleteLineBytes {
+			return false
+		}
+	}
+	canon := canonicalOperationalWords(words)
+	if len(canon) == 0 {
+		return false
+	}
+	var full string
+	if a.opRestricted || (a.confRestricted && len(canon) > 1 && canon[0] == "show") {
+		full = strings.Join(canon, " ")
+	}
 	if a.opRestricted {
-		for i := 1; i <= len(canon); i++ {
-			if !a.opRules.Evaluate(strings.Join(canon[:i], " ")).Allowed {
+		// Evaluate the full canonical form before walking prefixes, and slice
+		// each prefix directly from full (O(1) memory per prefix, #19220).
+		if !a.opRules.Evaluate(full).Allowed {
+			return false
+		}
+		end := 0
+		for i := 0; i < len(canon)-1; i++ {
+			if i > 0 {
+				end++
+			}
+			end += len(canon[i])
+			if !a.opRules.Evaluate(full[:end]).Allowed {
 				return false
 			}
 		}
 	}
 	if a.confRestricted && len(canon) > 1 {
 		if canon[0] == "show" {
-			if !a.confRules.Evaluate(strings.Join(canon[1:], " ")).Allowed {
+			if !a.confRules.Evaluate(full[len(canon[0])+1:]).Allowed {
 				return false
 			}
 		}
