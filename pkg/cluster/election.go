@@ -935,6 +935,17 @@ func (m *Manager) runElection() {
 			peerGroup = &pg
 		}
 
+		// #19265: once a live peer owns this RG (StatePrimary), any cold-boot
+		// degraded-promotion timer or NotReadySince window armed while the RG
+		// was ownerless is obsolete regardless of whether electRG returns
+		// electLocalPrimary or electNoChange (e.g. Preempt==false, or
+		// Preempt==true under an arm-debt/transfer hold). Disarming here
+		// prevents a stale timer from firing later or carrying over an
+		// already-expired NotReadySince window if the peer later restarts.
+		if m.peerAlive && peerGroup != nil && peerGroup.State == StatePrimary {
+			m.disarmDegradedFallbackLocked(rg)
+		}
+
 		// A peer restart invalidates the old handoff history. In particular,
 		// do not keep holding on fresh SECONDARY startup frames: the peer has
 		// not claimed ownership in its new session.
@@ -1704,6 +1715,19 @@ func (m *Manager) localWeightIsMonitorDebtLocked(rg *RedundancyGroupState) bool 
 // timer — which is the #110 shape one layer up: a fallback that cannot fire in
 // the case it exists for.
 //
+// #19265: the degraded-promotion fallback exists to prevent an ownerless RG
+// (both nodes secondary or single-node cold boot) — NEVER to steal ownership
+// from a live peer that already reports StatePrimary. Under preempt, a
+// higher-priority (or tie-winning) standby that is not takeover-ready due to a
+// non-arm blocker (weight 255, arm-debt 0, !rg.Ready) still receives
+// electLocalPrimary from electRG while the peer is healthy PRIMARY. Arming the
+// degraded timer there would promote the unready standby DEGRADED after
+// degradedPromoteTimeout and force the healthy incumbent primary to yield.
+// When a live peer owns the RG (StatePrimary), hold secondary without arming
+// the degraded timer and clear any timer/window previously armed while the peer
+// was secondary; runElection's peerYieldedOwnership arm still fails open if
+// that peer reports Weight <= 0 (#9452).
+//
 // Returns (promote, degradedReason). promote=false means hold this RG secondary
 // and the caller must not advance it. A non-empty degradedReason means promote
 // ANYWAY and say so loudly — the RG is not ready, and staying secondary is worse.
@@ -1712,6 +1736,12 @@ func (m *Manager) localWeightIsMonitorDebtLocked(rg *RedundancyGroupState) bool 
 func (m *Manager) readinessGateVerdictLocked(rg *RedundancyGroupState) (bool, string) {
 	if rg.IsReadyForTakeover(m.takeoverHoldTime) {
 		return true, ""
+	}
+	if m.peerAlive {
+		if pg, ok := m.peerGroups[rg.GroupID]; ok && pg.State == StatePrimary {
+			m.disarmDegradedFallbackLocked(rg)
+			return false, ""
+		}
 	}
 	if reason, ok := m.degradedPromoteDueLocked(rg); ok {
 		return true, reason
@@ -1866,7 +1896,8 @@ func (m *Manager) armDegradedTimerLocked(rg *RedundancyGroupState) {
 		remaining = 0
 	}
 	rgID := rg.GroupID
-	rg.degradedTimer = time.AfterFunc(remaining, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(remaining, func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		// Quiesced manager (#4716) and stale-RG (#5245) guards, matching
@@ -1878,8 +1909,11 @@ func (m *Manager) armDegradedTimerLocked(rg *RedundancyGroupState) {
 		if !ok || cur != rg {
 			return
 		}
+		if rg.degradedTimer != timer {
+			return
+		}
 		rg.degradedTimer = nil
-		if rg.Ready {
+		if rg.Ready || rg.NotReadySince.IsZero() {
 			return
 		}
 		slog.Warn("cluster: degraded-promotion timeout expired, re-evaluating election",
@@ -1893,6 +1927,21 @@ func (m *Manager) armDegradedTimerLocked(rg *RedundancyGroupState) {
 			m.electSingleNode()
 		}
 	})
+	rg.degradedTimer = timer
+}
+
+// disarmDegradedFallbackLocked stops any pending degraded-promotion timer and
+// clears NotReadySince without resetting DegradedPromoted. Used when a live
+// peer already owns the RG (StatePrimary), so a previously armed cold-boot
+// fallback cannot fire noisily or leave a stale NotReadySince window that would
+// trigger immediate degraded promotion if the peer later restarts (#19265).
+// Caller must hold m.mu.
+func (m *Manager) disarmDegradedFallbackLocked(rg *RedundancyGroupState) {
+	if rg.degradedTimer != nil {
+		rg.degradedTimer.Stop()
+		rg.degradedTimer = nil
+	}
+	rg.NotReadySince = time.Time{}
 }
 
 // clearDegradedStateLocked cancels the fallback once the RG is ready again, so a
