@@ -874,10 +874,14 @@ pub(crate) fn run() -> Result<(), String> {
         },
     )?;
 
-    // Wait for the session thread to finish.
+    // Wait for the session thread to finish, then join any in-flight off-thread
+    // `session-clear` worker (#19320) before tearing down the coordinator and
+    // checking `quarantined_after_panic` (#9900 F-094). Both accept loops have
+    // already exited here, so no new clear worker can be spawned.
     if let Err(panic) = session_thread.join() {
         eprintln!("xpf-userspace-dp: session thread panicked: {panic:?}");
     }
+    main_session_domain.join_async_clear_threads();
     if let Err(panic) = reinject_servers.submit_thread.join() {
         eprintln!("xpf-userspace-dp: reinject submit thread panicked: {panic:?}");
     }

@@ -12102,3 +12102,375 @@ fn session_delta_loss_probe_uses_wait_start_baseline_18635() {
     assert!(!restarted.valid);
     assert_eq!(restarted.lost_since, None);
 }
+
+/// #19320 RED->GREEN: `mirror_clear_chunk` must NOT run synchronously on the
+/// session-socket (or control-socket) accept thread and starve periodic
+/// `update_ha_state` lease refreshes past the 10 s HA watchdog lease.
+///
+/// Wires the real production `run_accept_loop` + `handle_stream(..., SocketMode::Session)`
+/// over a real UnixListener, pauses `clear_mirror` mid-flight via the test-only
+/// rendezvous, and verifies:
+/// 1. `update_ha_state` lease refresh completes promptly (< 500 ms) while
+///    `clear_mirror` holds the clear fence;
+/// 2. an in-flight exact duplicate `(epoch, operation_id, mutation_id)` fails
+///    fast with `operation-in-flight`;
+/// 3. a concurrent distinct `mirror_clear_chunk` fails fast with
+///    `mirror-clear:clear-in-progress` on BOTH `SocketMode::Session` and
+///    `SocketMode::Main` (single-flight, no extra thread or `TupleGate` wedge);
+/// 4. once released, the original `mirror_clear_chunk` completes with
+///    `session_mirror_complete = true` and empties all seeded synced sessions;
+/// 5. a back-to-back distinct `mirror_clear_chunk` immediately after receiving
+///    the first response succeeds cleanly (proving `AsyncClearGuard` is dropped
+///    BEFORE flushing the reply);
+/// 6. a post-completion exact replay returns the cached success inline.
+#[test]
+fn update_ha_state_not_starved_during_clear_mirror_19320() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct SessionLoopGuard19320 {
+        running: Arc<AtomicBool>,
+        proceed_tx: Option<mpsc::Sender<()>>,
+        server_thread: Option<std::thread::JoinHandle<()>>,
+        domain: crate::afxdp::SessionDomain,
+        sock_dir: PathBuf,
+    }
+
+    impl Drop for SessionLoopGuard19320 {
+        fn drop(&mut self) {
+            if let Some(tx) = self.proceed_tx.take() {
+                let _ = tx.send(());
+            }
+            self.running.store(false, Ordering::SeqCst);
+            if let Some(handle) = self.server_thread.take() {
+                let _ = handle.join();
+            }
+            self.domain.join_async_clear_threads();
+            let _ = std::fs::remove_dir_all(&self.sock_dir);
+        }
+    }
+
+    let state = new_state(ProcessStatus::default());
+    // Seed one active HA RG via the locked path (realistic stored inventory).
+    {
+        let groups = vec![HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 100,
+            ..HAGroupStatus::default()
+        }];
+        state
+            .lock()
+            .expect("state")
+            .afxdp
+            .update_ha_state(&groups)
+            .expect("seed active HA RG");
+    }
+    let domain = state.lock().expect("state").afxdp.session_domain().clone();
+
+    // Seed a synced session via the real sync_session upsert verb so we prove
+    // clear_mirror empties authoritative state end-to-end.
+    {
+        let mut upsert = req("sync_session");
+        upsert.session_sync = Some(SessionSyncRequest {
+            forward_wire_alias_origin: false,
+            operation: "upsert".to_string(),
+            addr_family: libc::AF_INET as u8,
+            protocol: crate::ip_proto::PROTO_TCP,
+            src_ip: "10.0.61.10".to_string(),
+            dst_ip: "172.16.80.200".to_string(),
+            src_port: 40001,
+            dst_port: 443,
+            egress_ifindex: 7,
+            neighbor_mac: "02:bf:72:01:02:03".to_string(),
+            src_mac: "02:bf:72:0a:0b:0c".to_string(),
+            ..SessionSyncRequest::default()
+        });
+        let resp =
+            run_request_with_domain(state.clone(), upsert, domain.clone(), SocketMode::Session);
+        assert!(resp.ok, "seed synced session failed: {}", resp.error);
+    }
+    assert!(
+        state
+            .lock()
+            .expect("state")
+            .afxdp
+            .synced_session_entry_count_for_test()
+            > 0,
+        "fixture must start with at least 1 seeded synced session"
+    );
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+    domain.set_clear_mirror_rendezvous_for_test(entered_tx, proceed_rx);
+
+    // Bind a short-path UnixListener under /tmp and run the production accept loop.
+    let sock_dir = std::env::temp_dir().join(format!(
+        "xpf-19320-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&sock_dir).expect("mkdir sock_dir");
+    let sock_path = sock_dir.join("sessions.sock");
+    let state_file = sock_dir.join("state.json").to_string_lossy().into_owned();
+    let listener = UnixListener::bind(&sock_path).expect("bind session listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+
+    let running = Arc::new(AtomicBool::new(true));
+    let server_thread = {
+        let state = state.clone();
+        let running = running.clone();
+        let domain = domain.clone();
+        let state_file = state_file.clone();
+        std::thread::spawn(move || {
+            let _ = super::accept_loop::run_accept_loop(
+                &listener,
+                super::accept_loop::AcceptLoopSpec {
+                    name: "session socket",
+                    poll: Duration::from_millis(10),
+                    retry_unclassified: true,
+                    peer_label: "session socket",
+                },
+                &running,
+                super::accept_loop::PanicPolicy::QuarantineAndStop {
+                    sock_name: "session",
+                    state: &state,
+                },
+                |stream| {
+                    handle_stream(
+                        stream,
+                        &state_file,
+                        state.clone(),
+                        running.clone(),
+                        domain.clone(),
+                        SocketMode::Session,
+                    )
+                },
+            );
+        })
+    };
+    let mut loop_guard = SessionLoopGuard19320 {
+        running: running.clone(),
+        proceed_tx: Some(proceed_tx),
+        server_thread: Some(server_thread),
+        domain: domain.clone(),
+        sock_dir,
+    };
+
+    let round_trip =
+        |request: &ControlRequest, read_timeout: Duration| -> Result<ControlResponse, String> {
+            let mut conn = UnixStream::connect(&sock_path).map_err(|e| format!("connect: {e}"))?;
+            conn.set_read_timeout(Some(read_timeout))
+                .map_err(|e| format!("set_read_timeout: {e}"))?;
+            conn.set_write_timeout(Some(Duration::from_secs(2)))
+                .map_err(|e| format!("set_write_timeout: {e}"))?;
+            serde_json::to_writer(&mut conn, request).map_err(|e| format!("encode: {e}"))?;
+            conn.write_all(b"\n").map_err(|e| format!("newline: {e}"))?;
+            conn.flush().map_err(|e| format!("flush: {e}"))?;
+            serde_json::from_reader(BufReader::new(conn)).map_err(|e| format!("decode: {e}"))
+        };
+
+    // 1. Start mirror_clear_chunk on Client 1; wait until clear_mirror is mid-flight.
+    let mut clear_req = req("sync_session");
+    clear_req.suppress_status = true;
+    clear_req.session_sync = Some(SessionSyncRequest {
+        operation: "mirror_clear_chunk".to_string(),
+        helper_epoch: 1,
+        operation_id: "1-19320".to_string(),
+        mutation_id: "op:1-19320".to_string(),
+        ..SessionSyncRequest::default()
+    });
+    let clear_sock = sock_path.clone();
+    let clear_req_clone = clear_req.clone();
+    let clear_client = std::thread::spawn(move || {
+        let mut conn = UnixStream::connect(&clear_sock).expect("connect clear client");
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        serde_json::to_writer(&mut conn, &clear_req_clone).expect("write clear req");
+        conn.write_all(b"\n").expect("newline");
+        conn.flush().expect("flush");
+        let resp: ControlResponse =
+            serde_json::from_reader(BufReader::new(conn)).expect("read clear resp");
+        resp
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("clear_mirror never reached its rendezvous");
+
+    // 2. While clear_mirror is actively parked holding the clear fence, an
+    //    update_ha_state lease refresh on the SAME session socket must finish
+    //    promptly (< 500 ms) instead of blocking behind clear_mirror.
+    let mut ha_req = req("update_ha_state");
+    ha_req.suppress_status = true;
+    ha_req.ha_state = Some(HAStateUpdateRequest {
+        groups: vec![HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 250,
+            ..HAGroupStatus::default()
+        }],
+    });
+    let ha_t0 = Instant::now();
+    let ha_result = round_trip(&ha_req, Duration::from_millis(800));
+    let ha_elapsed = ha_t0.elapsed();
+
+    let dup_result = if ha_result.is_ok() {
+        // 3. In-flight exact duplicate must fail fast with operation-in-flight.
+        Some(round_trip(&clear_req, Duration::from_millis(800)))
+    } else {
+        None
+    };
+    let concurrent_result = if ha_result.is_ok() {
+        // 4a. Concurrent distinct mirror_clear_chunk on Session must fail fast.
+        let mut other_clear = req("sync_session");
+        other_clear.suppress_status = true;
+        other_clear.session_sync = Some(SessionSyncRequest {
+            operation: "mirror_clear_chunk".to_string(),
+            helper_epoch: 1,
+            operation_id: "1-19321".to_string(),
+            mutation_id: "op:1-19321".to_string(),
+            ..SessionSyncRequest::default()
+        });
+        Some(round_trip(&other_clear, Duration::from_millis(800)))
+    } else {
+        None
+    };
+    let main_concurrent_resp = if ha_result.is_ok() {
+        // 4b. Concurrent distinct mirror_clear_chunk on Main must also fail
+        //     fast with clear-in-progress rather than blocking in TupleGate.
+        let mut main_clear = req("sync_session");
+        main_clear.suppress_status = true;
+        main_clear.session_sync = Some(SessionSyncRequest {
+            operation: "mirror_clear_chunk".to_string(),
+            helper_epoch: 1,
+            operation_id: "1-19322".to_string(),
+            mutation_id: "op:1-19322".to_string(),
+            ..SessionSyncRequest::default()
+        });
+        Some(run_request_with_domain(
+            state.clone(),
+            main_clear,
+            domain.clone(),
+            SocketMode::Main,
+        ))
+    } else {
+        None
+    };
+
+    if let Some(tx) = loop_guard.proceed_tx.take() {
+        let _ = tx.send(());
+    }
+    let clear_resp = clear_client.join().expect("clear client thread");
+
+    // 5. Immediately after receiving the first clear's response, a back-to-back
+    //    distinct mirror_clear_chunk must succeed (guard dropped before reply).
+    let back_to_back_result = if ha_result.is_ok() {
+        let mut next_clear = req("sync_session");
+        next_clear.suppress_status = true;
+        next_clear.session_sync = Some(SessionSyncRequest {
+            operation: "mirror_clear_chunk".to_string(),
+            helper_epoch: 1,
+            operation_id: "1-19323".to_string(),
+            mutation_id: "op:1-19323".to_string(),
+            ..SessionSyncRequest::default()
+        });
+        Some(round_trip(&next_clear, Duration::from_secs(2)))
+    } else {
+        None
+    };
+
+    // 6. Post-completion exact replay must succeed inline with cached outcome.
+    let replay_result = if ha_result.is_ok() {
+        Some(round_trip(&clear_req, Duration::from_secs(2)))
+    } else {
+        None
+    };
+
+    drop(loop_guard);
+
+    let ha_resp = ha_result.expect(
+        "update_ha_state timed out / failed while clear_mirror was in flight on the session socket (#19320)",
+    );
+    assert!(
+        ha_resp.ok,
+        "update_ha_state refresh must succeed during clear_mirror: {}",
+        ha_resp.error
+    );
+    assert!(
+        ha_elapsed < Duration::from_millis(500),
+        "update_ha_state waited {ha_elapsed:?} behind in-flight clear_mirror (#19320)"
+    );
+    let rg1 = domain
+        .ha_group_status(1)
+        .expect("RG 1 status after refresh");
+    assert!(rg1.forwarding_active, "RG 1 lease must remain active");
+    assert_eq!(
+        rg1.watchdog_timestamp, 250,
+        "RG 1 watchdog timestamp must advance"
+    );
+
+    let dup_resp = dup_result
+        .expect("dup check")
+        .expect("in-flight duplicate must respond promptly");
+    assert!(!dup_resp.ok);
+    assert_eq!(dup_resp.error, "operation-in-flight");
+
+    let concurrent_resp = concurrent_result
+        .expect("concurrent check")
+        .expect("concurrent clear must respond promptly");
+    assert!(!concurrent_resp.ok);
+    assert_eq!(concurrent_resp.error, "mirror-clear:clear-in-progress");
+
+    let main_resp = main_concurrent_resp.expect("main concurrent check");
+    assert!(!main_resp.ok);
+    assert_eq!(main_resp.error, "mirror-clear:clear-in-progress");
+
+    assert!(
+        clear_resp.ok && clear_resp.session_mirror_complete,
+        "original mirror_clear_chunk must complete cleanly: ok={} complete={} err={}",
+        clear_resp.ok,
+        clear_resp.session_mirror_complete,
+        clear_resp.error
+    );
+    assert_eq!(
+        state
+            .lock()
+            .expect("state")
+            .afxdp
+            .synced_session_entry_count_for_test(),
+        0,
+        "clear_mirror must empty all seeded synced sessions"
+    );
+
+    let back_to_back_resp = back_to_back_result
+        .expect("back-to-back check")
+        .expect("back-to-back mirror_clear_chunk must respond promptly");
+    assert!(
+        back_to_back_resp.ok && back_to_back_resp.session_mirror_complete,
+        "immediate back-to-back distinct clear must succeed (guard dropped before reply): ok={} complete={} err={}",
+        back_to_back_resp.ok,
+        back_to_back_resp.session_mirror_complete,
+        back_to_back_resp.error
+    );
+
+    let replay_resp = replay_result
+        .expect("replay check")
+        .expect("post-completion exact replay must respond");
+    assert!(
+        replay_resp.ok && replay_resp.session_mirror_complete,
+        "exact replay must return cached completion: ok={} complete={} err={}",
+        replay_resp.ok,
+        replay_resp.session_mirror_complete,
+        replay_resp.error
+    );
+}
