@@ -2158,7 +2158,8 @@ use disposition::{
 // afxdp/forward_request.rs.
 mod forward_request;
 use forward_request::{
-    ForwardRejectReply, build_live_forward_request_from_frame_with_dynamic, should_install_local_reverse_session,
+    ForwardRejectReply, build_live_forward_request_from_frame_with_dynamic,
+    evaluate_lladdrless_egress_output_filter, should_install_local_reverse_session,
 };
 #[cfg(test)]
 use forward_request::build_live_forward_request_from_frame;

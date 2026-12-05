@@ -1208,13 +1208,26 @@ sync.
     drops such stamped ForwardCandidate fallbacks before the TUN: the kernel
     would see the TUN as iif and lose the FBF/next-table/l3mdev identity.
     The same shared reinject boundary drops stamped NoRoute decisions and
-    every non-tunnel MissingNeighbor copy, including an unstamped MAIN-table
-    decision admitted on q0. Native MissingNeighbor frames stay in
-    `pending_neigh`; GRE-decapped frames retain the existing probe/resolver and
-    retransmission recovery. Tunnel-marked frames remain fail-closed at the
-    existing tunnel-encapsulation gate. Unstamped MAIN NoRoute and
-    ForwardCandidate fallbacks still use delegated q1, which remains unmarked
-    and is dropped by the armed forward fence. The two oversized sites set
+    every non-tunnel MissingNeighbor copy on ordinary link-layer interfaces,
+    including an unstamped MAIN-table decision admitted on q0. Native
+    MissingNeighbor frames on ordinary interfaces stay in `pending_neigh`;
+    GRE-decapped frames retain the existing probe/resolver and retransmission
+    recovery. **Exception (#19213):** an unstamped MAIN-table
+    (`install_table_domain == 0`) MissingNeighbor whose post-NAT destination
+    resolves directly in the default MAIN table (`inet.0` / `inet6.0`, with no
+    `next-table` / `leak_rules` handoff and no non-MAIN routing instance) to an
+    egress in `ForwardingState.lladdrless_egress` (an IPsec `xfrmi`,
+    `ARPHRD_NONE`) bypasses `pending_neigh` buffering/suppression, enforces
+    egress output firewall filters, TTL=1 / `#14642` expiry, `#9950` fragment
+    overlap, session/zone/NAT/RST-invalidation accounting, and TCP MSS clamping
+    (`all-tcp` / `gre-in`), and is admitted on `Adjudicated` q0 so outbound
+    plaintext reaches the kernel XFRM stack. Table-stamped VRF/FBF and
+    default-instance `next-table` `lladdrless_egress` decisions still drop
+    fail-closed as `slow_path_ingress_identity_lost` with zero session seeding.
+    Tunnel-marked frames remain
+    fail-closed at the existing tunnel-encapsulation gate. Unstamped MAIN
+    NoRoute and ForwardCandidate fallbacks still use delegated q1, which
+    remains unmarked and is dropped by the armed forward fence. The two oversized sites set
     `build_failed=true` only (the frame is undeliverable — drop-and-recycle,
     no reinject).
     **Egress-MTU PTB (#2301):** for a forwarded frame the TCP-segmentation

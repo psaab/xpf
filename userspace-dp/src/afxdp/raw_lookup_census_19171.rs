@@ -224,6 +224,8 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/forwarding/fabric.rs", "prefer_local_forward_candidate_for_fabric_ingress_for_flow", "lookup_forwarding_resolution_with_dynamic", 1, Class::Judged),
     ("afxdp/forwarding/fabric.rs", "prefer_local_forward_candidate_for_fabric_ingress_for_flow", "lookup_forwarding_resolution_with_dynamic_for_flow", 1, Class::Judged),
     ("afxdp/forwarding/fabric.rs", "prefer_local_forward_candidate_for_fabric_ingress_for_flow", "lookup_forwarding_resolution_with_dynamic_for_flow_in_table", 1, Class::Judged),
+    ("afxdp/forwarding/fib.rs", "direct_main_table_resolves_lladdrless_egress", "lookup_forwarding_resolution_v4_inner", 1, Class::ReadOnly),
+    ("afxdp/forwarding/fib.rs", "direct_main_table_resolves_lladdrless_egress", "lookup_forwarding_resolution_v6_inner", 1, Class::ReadOnly),
     ("afxdp/forwarding/fib.rs", "lookup_forwarding_for_ip", "lookup_forwarding_resolution", 1, Class::TestOnly),
     ("afxdp/forwarding/fib.rs", "lookup_forwarding_resolution", "lookup_forwarding_resolution_inner", 1, Class::Implementation),
     ("afxdp/forwarding/fib.rs", "lookup_forwarding_resolution_for_nat_flow", "lookup_forwarding_resolution_inner_ecmp", 1, Class::Implementation),

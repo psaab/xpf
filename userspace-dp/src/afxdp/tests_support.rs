@@ -1799,6 +1799,51 @@ pub(super) fn txn_run_descriptor_with_reinjector(
     )
 }
 
+/// Descriptor driver variant with both a worker-less slow-path reinjector and
+/// a caller-owned exception ring, so tests can assert exact exception reasons
+/// (e.g. `slow_path_ingress_identity_lost`) alongside outlet selection.
+pub(super) fn txn_run_descriptor_with_reinjector_and_exceptions(
+    binding: &mut BindingWorker,
+    sessions: &mut SessionTable,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    slow_path: &Arc<crate::slowpath::SlowPathReinjector>,
+    exceptions_out: &Arc<Mutex<ExceptionEventRing>>,
+) -> (BatchCounters, DebugPollCounters) {
+    let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
+    let shared_sessions = Arc::new(Mutex::new(FastMap::default()));
+    txn_run_descriptor_inner_with_slow_path_impl(
+        binding,
+        sessions,
+        forwarding,
+        ha_state,
+        frame,
+        meta,
+        &local_tunnel_deliveries,
+        &shared_sessions,
+        None,
+        Some(slow_path),
+        None,
+        None,
+        None,
+        123_000_000_000,
+        123,
+        ValidationState {
+            snapshot_installed: true,
+            config_generation: 7,
+            fib_generation: 9,
+            neighbor_generation: 0,
+        },
+        None,
+        None,
+        -1,
+        -1,
+        Some(exceptions_out),
+    )
+}
+
 /// The descriptor driver itself. The shared session map is a PARAMETER so a pin can
 /// read what a local install published into it (#9582: the replicated id).
 pub(super) fn txn_run_descriptor_inner(
