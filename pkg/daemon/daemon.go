@@ -1962,8 +1962,17 @@ type Daemon struct {
 	// for each RG so reconciliation can trigger one-shot side effects
 	// (service start/stop, announce bursts) while still reasserting
 	// VIP presence/removal idempotently every pass.
-	directVIPMu    sync.Mutex
-	directVIPOwned map[int]bool
+	//
+	// directVIPShuttingDown latches non-blockingly once runShutdownSequence
+	// enters Tier 2 (before cluster-resign / ra-stop) and again inside
+	// directShutdownRemoveVIPs (#19357). Stored as atomic.Bool so
+	// beginDirectVIPShutdown is strictly lock-free (0s, #19108) and lock-free
+	// readers (shouldOwnDirectVIPs, directAnnounceActive,
+	// scheduleDirectAnnounce, directBurstStillValid, reconcileClusterRAServices)
+	// observe shutdown immediately without nested locking.
+	directVIPMu           sync.Mutex
+	directVIPOwned        map[int]bool
+	directVIPShuttingDown atomic.Bool
 	// frrStaticNHTReevalFn is a #19083 test seam that replaces the launch of
 	// the static-NHT re-evaluation after a VIP removal.
 	frrStaticNHTReevalFn func(rgID int)

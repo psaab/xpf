@@ -510,6 +510,14 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
+	// #19357: latch directVIPShuttingDown non-blockingly (0s, #19108) BEFORE
+	// cluster-resign and ra-stop so an unjoined watchClusterEvents goroutine
+	// observing resign events cannot re-add VIPs/link-locals, re-start RA
+	// senders across ra-stop, schedule announcements, or fire static-NHT
+	// re-evals during Tier-2 teardown (even if RedundancyGroups is empty,
+	// directVIPMu is contended, or later step budgets are tight).
+	d.beginDirectVIPShutdown()
+
 	// #18540: HAND EVERY REDUNDANCY GROUP TO THE PEER NOW (after Kea stop and
 	// before VIP removal, VRRP stop, and d.cluster.Stop which closes the
 	// heartbeat sender). Non-blocking; no-op with no live peer.
@@ -534,11 +542,16 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// Direct-mode: remove VIPs before VRRP stop (VRRP won't manage them).
-	if d.isNoRethVRRP() && cfg.Chassis.Cluster != nil {
+	// Direct-mode: remove VIPs and stable router link-locals under directVIPMu
+	// before VRRP/cluster stop, latching directVIPShuttingDown so an unjoined
+	// watchClusterEvents goroutine cannot re-add them (#19357).
+	if haMode && d.isNoRethVRRP() {
 		budget.runStep("direct-vip-remove", shutdownDirectVIPCap, 0, func() {
 			for _, rg := range cfg.Chassis.Cluster.RedundancyGroups {
-				d.directRemoveVIPs(rg.ID)
+				if rg == nil {
+					continue
+				}
+				d.directShutdownRemoveVIPs(rg.ID)
 			}
 		})
 	}

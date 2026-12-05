@@ -1170,6 +1170,7 @@ func (d *Daemon) reconcileAfterRethLinkCycle(cfg *config.Config, needLinkCycleRe
 				if !d.cluster.IsLocalPrimary(rg.ID) {
 					continue
 				}
+				want := false
 				if needLinkCycleRecovery {
 					// #18579 review Z1: directAddVIPs now also DELETES
 					// leftovers, so it runs under directVIPMu like every other
@@ -1177,11 +1178,19 @@ func (d *Daemon) reconcileAfterRethLinkCycle(cfg *config.Config, needLinkCycleRe
 					// lock so a demotion that raced this apply cannot have its
 					// removal undone by a stale IsLocalPrimary read.
 					d.directVIPMu.Lock()
-					if d.shouldOwnDirectVIPs(rg.ID) {
+					want = d.shouldOwnDirectVIPs(rg.ID)
+					if want {
 						d.directAddVIPs(rg.ID)
 						d.addStableRethLinkLocal(rg.ID)
 					}
 					d.directVIPMu.Unlock()
+				} else if macChangedRGs[rg.ID] {
+					d.directVIPMu.Lock()
+					want = d.shouldOwnDirectVIPs(rg.ID)
+					d.directVIPMu.Unlock()
+				}
+				if !want {
+					continue
 				}
 				if needLinkCycleRecovery {
 					d.scheduleDirectAnnounce(rg.ID, "link-cycle-recovery")

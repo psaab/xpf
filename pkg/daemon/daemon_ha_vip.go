@@ -100,8 +100,10 @@ func (d *Daemon) isNoRethVRRP() bool {
 // (#19169): GroupState runs the transfer-readiness callback (routing and FRR
 // queries, up to 2 s), and this runs under directVIPMu in every direct VIP
 // reconcile, including the helper-down release. An unknown group owns nothing.
+// Once directVIPShuttingDown is latched (#19357), ownership is unconditionally
+// false so late callers never re-add VIPs or link-locals.
 func (d *Daemon) shouldOwnDirectVIPs(rgID int) bool {
-	if d.cluster == nil {
+	if d.directVIPShuttingDown.Load() || d.cluster == nil {
 		return false
 	}
 	primary, known := d.cluster.LocalGroupPrimary(rgID)
@@ -165,6 +167,10 @@ func (d *Daemon) applyDirectVIPOwnership(rgID int, want bool, reason string) {
 func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, reason string) {
 	d.directVIPMu.Lock()
 	want := wantFn(rgID)
+	shuttingDown := d.directVIPShuttingDown.Load()
+	if shuttingDown {
+		want = false
+	}
 	if d.directVIPOwned == nil {
 		d.directVIPOwned = make(map[int]bool)
 	}
@@ -172,7 +178,7 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 	if want {
 		added := d.addDirectVIPs(rgID)
 		d.addDirectStableLinkLocal(rgID)
-		if !prev {
+		if !prev && !d.directVIPShuttingDown.Load() {
 			d.applyRethServicesForRG(rgID)
 		}
 		d.directVIPOwned[rgID] = true
@@ -185,7 +191,7 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 		announce := !prev || added > 0
 		cfg := d.store.ActiveConfig()
 		d.directVIPMu.Unlock()
-		if !prev {
+		if !prev && !d.directVIPShuttingDown.Load() {
 			d.triggerFRRFastInstall19050(rgID, fastEpoch)
 		}
 		if announce {
@@ -210,7 +216,7 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 	}
 	d.directVIPOwned[rgID] = false
 	d.directVIPMu.Unlock()
-	if prev || removed > 0 {
+	if !shuttingDown && !d.directVIPShuttingDown.Load() && (prev || removed > 0) {
 		d.clearRethServicesForRG(rgID)
 		// #19083: the VIP removal moves every owned static's resolution onto
 		// the cluster Null0 default, where the static-NHT map filters it. A
@@ -219,6 +225,43 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 		// force one. Async: never blocks the VIP path.
 		d.triggerStaticNHTReeval19083(rgID)
 	}
+}
+
+// beginDirectVIPShutdown latches directVIPShuttingDown before cluster-resign
+// and ra-stop in runShutdownSequence (#19357). Strictly non-blocking and
+// lock-free (0s, #19108): must never acquire directVIPMu outside a bounded
+// shutdown step because an in-flight watcher holding directVIPMu (e.g.
+// parked on dhcpServer.mu after a timed-out kea-shutdown) would otherwise
+// block the main shutdown goroutine until SIGKILL. directShutdownRemoveVIPs
+// still acquires directVIPMu inside direct-vip-remove's bounded step.
+func (d *Daemon) beginDirectVIPShutdown() {
+	d.directVIPShuttingDown.Store(true)
+}
+
+// directShutdownRemoveVIPs tears down rgID's direct-mode RETH VIPs and shared
+// stable router link-local during runShutdownSequence (#19357). It takes
+// directVIPMu, latches directVIPShuttingDown so an unjoined watchClusterEvents
+// goroutine cannot re-add addresses or re-schedule announcements after teardown
+// begins, cancels any in-flight announce bursts, removes VIPs and the stable
+// router link-local through the standard seams, bumps the #19050 ownership
+// epoch if previously owned, and clears directVIPOwned[rgID]. It intentionally
+// skips clearRethServicesForRG and triggerStaticNHTReeval19083 because Kea and
+// RA are already stopped and FRR is about to stop in the next Tier 2 steps.
+func (d *Daemon) directShutdownRemoveVIPs(rgID int) {
+	d.directVIPMu.Lock()
+	d.directVIPShuttingDown.Store(true)
+	if d.directVIPOwned == nil {
+		d.directVIPOwned = make(map[int]bool)
+	}
+	prev := d.directVIPOwned[rgID]
+	d.cancelDirectAnnounce(rgID)
+	d.removeDirectVIPs(rgID)
+	d.removeDirectStableLinkLocal(rgID)
+	if prev {
+		d.bumpDirectVIPEpoch19050(rgID)
+	}
+	d.directVIPOwned[rgID] = false
+	d.directVIPMu.Unlock()
 }
 
 // triggerStaticNHTReeval19083 forces zebra to re-evaluate static next hops
@@ -391,6 +434,9 @@ func removeStableLLFromInterface(ifName string, ll net.IP) {
 }
 
 func (d *Daemon) directAnnounceActive(rgID int, seq uint64) bool {
+	if d.directVIPShuttingDown.Load() {
+		return false
+	}
 	d.directAnnounceMu.Lock()
 	current := d.directAnnounceSeq[rgID]
 	d.directAnnounceMu.Unlock()
@@ -413,7 +459,14 @@ func (d *Daemon) cancelDirectAnnounce(rgID int) {
 }
 
 func (d *Daemon) scheduleDirectAnnounce(rgID int, reason string) {
+	if d.directVIPShuttingDown.Load() {
+		return
+	}
 	d.directAnnounceMu.Lock()
+	if d.directVIPShuttingDown.Load() {
+		d.directAnnounceMu.Unlock()
+		return
+	}
 	if d.directAnnounceSeq == nil {
 		d.directAnnounceSeq = make(map[int]uint64)
 	}
@@ -499,6 +552,9 @@ var directARPProbeFn = l2announce.SendARPProbe
 // caches for a VIP it no longer owns.
 func (d *Daemon) directBurstStillValid(rgID int, seq uint64) l2announce.BurstStillValid {
 	return func() bool {
+		if d.directVIPShuttingDown.Load() {
+			return false
+		}
 		d.directAnnounceMu.Lock()
 		curSeq := d.directAnnounceSeq[rgID]
 		d.directAnnounceMu.Unlock()
@@ -506,7 +562,7 @@ func (d *Daemon) directBurstStillValid(rgID int, seq uint64) l2announce.BurstSti
 			return false
 		}
 		d.directVIPMu.Lock()
-		owned := d.directVIPOwned != nil && d.directVIPOwned[rgID]
+		owned := !d.directVIPShuttingDown.Load() && d.directVIPOwned != nil && d.directVIPOwned[rgID]
 		d.directVIPMu.Unlock()
 		return owned
 	}
@@ -562,6 +618,9 @@ func (d *Daemon) directSendGARPs(rgID int) {
 	seq := d.directAnnounceSeq[rgID]
 	d.directAnnounceMu.Unlock()
 	stillValid := d.directBurstStillValid(rgID, seq)
+	if !stillValid() {
+		return
+	}
 	_, configured, clamped := cluster.AnnounceBurstCount(cfg, rgID)
 	if clamped && d.warnGARPClampOnce(rgID) {
 		slog.Warn("directSendGARPs: gratuitous-arp-count clamped to runtime safety maximum",
@@ -569,7 +628,11 @@ func (d *Daemon) directSendGARPs(rgID int) {
 			"clamped", clusterClampedCount(cfg, rgID),
 			"max", config.GratuitousARPBurstClamp)
 	}
-	res := l2announce.SendAnnounceTargets(announceTargetsFor(cfg, rgID), stillValid, d.directSender())
+	targets := announceTargetsFor(cfg, rgID)
+	if !stillValid() {
+		return
+	}
+	res := l2announce.SendAnnounceTargets(targets, stillValid, d.directSender())
 	if res.PoolTruncated && d.warnPoolTruncOnce(rgID) {
 		slog.Warn("directSendGARPs: pool proxy-ARP/NDP announce truncated",
 			"rg", rgID, "attempted", res.PoolAttempted,
