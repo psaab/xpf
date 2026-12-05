@@ -2852,12 +2852,13 @@ pub(in crate::afxdp) fn resolve_current_forward_companion(
         fwd_decision,
     )
     .resolution;
-    let looked_up = prefer_local_forward_candidate_for_fabric_ingress(
+    let looked_up = prefer_local_forward_candidate_for_fabric_ingress_for_flow(
         forwarding,
         ha_state,
         dynamic_neighbors,
         now_secs,
         packet_fabric_ingress,
+        Some(&flow.forward_key),
         resolution_target,
         install_table_name_for_session(forwarding, fwd_decision, resolution_target),
         looked_up,

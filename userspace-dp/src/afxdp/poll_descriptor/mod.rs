@@ -5624,17 +5624,34 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     true,
                                 )
                             } else {
+                                // #19215: use the per-flow 5-tuple ECMP hash on
+                                // translated misses (DNAT/NPTv6/NAT64) too so
+                                // miss selection and session-hit revalidation
+                                // select the exact same ECMP member.
                                 (
                                     enforce_ha_resolution_snapshot(
                                         worker_ctx.forwarding,
                                         worker_ctx.ha_state,
                                         now_secs,
-                                        lookup_forwarding_resolution_in_table_with_dynamic(
-                                            worker_ctx.forwarding,
-                                            worker_ctx.dynamic_neighbors,
-                                            effective_resolution_target,
-                                            route_table_override.as_deref(),
-                                        )
+                                        match route_table_override.as_deref() {
+                                            Some(table_name) => {
+                                                lookup_forwarding_resolution_with_dynamic_for_flow_in_table(
+                                                    worker_ctx.forwarding,
+                                                    worker_ctx.dynamic_neighbors,
+                                                    effective_resolution_target,
+                                                    &flow.forward_key,
+                                                    table_name,
+                                                )
+                                            }
+                                            None => {
+                                                lookup_forwarding_resolution_with_dynamic_for_flow(
+                                                    worker_ctx.forwarding,
+                                                    worker_ctx.dynamic_neighbors,
+                                                    effective_resolution_target,
+                                                    &flow.forward_key,
+                                                )
+                                            }
+                                        }
                                         .resolution,
                                     ),
                                     true,
@@ -5656,16 +5673,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             continue;
                         }
                         let fabric_ingress = packet_fabric_ingress;
-                        let mut resolution = prefer_local_forward_candidate_for_fabric_ingress(
-                            worker_ctx.forwarding,
-                            worker_ctx.ha_state,
-                            worker_ctx.dynamic_neighbors,
-                            now_secs,
-                            fabric_ingress,
-                            effective_resolution_target,
-                            route_table_override.as_deref(),
-                            resolution,
-                        );
+                        let mut resolution =
+                            prefer_local_forward_candidate_for_fabric_ingress_for_flow(
+                                worker_ctx.forwarding,
+                                worker_ctx.ha_state,
+                                worker_ctx.dynamic_neighbors,
+                                now_secs,
+                                fabric_ingress,
+                                Some(&flow.forward_key),
+                                effective_resolution_target,
+                                route_table_override.as_deref(),
+                                resolution,
+                            );
                         // #19171 (raw-lookup census U1): judge a WireGuard
                         // transit miss on its SELECTED peer's outer egress
                         // right after HA enforcement (before session/NAT

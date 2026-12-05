@@ -1167,12 +1167,28 @@ pub(super) fn revalidate_static_pbr_route_on_session_hit(
                 install_table_check: desired_identity.1,
             });
         }
-        let fresh = crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
-            forwarding,
-            dynamic_neighbors,
-            target,
-            table.as_deref(),
-        )
+        // #19215: match the miss path's per-flow 5-tuple ECMP hash using
+        // `canonical_key` (pre-SNAT canonical key on forward-wire alias hits
+        // and reverse canonical key on translated-reverse hits) so a tunneled
+        // session installed on a dual-tunnel or mixed direct+tunnel ECMP
+        // member is revalidated against the same member.
+        let fresh = match table.as_deref() {
+            Some(table_name) => {
+                crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow_in_table(
+                    forwarding,
+                    dynamic_neighbors,
+                    target,
+                    &canonical_key,
+                    table_name,
+                )
+            }
+            None => crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                forwarding,
+                dynamic_neighbors,
+                target,
+                &canonical_key,
+            ),
+        }
         .resolution;
         if tunneled_hit_stays_pinned(decision.resolution, fresh) {
             return None;
@@ -1238,12 +1254,26 @@ pub(super) fn revalidate_static_pbr_route_on_session_hit(
         table.as_deref(),
     )
     .unwrap_or_else(|| {
-        crate::afxdp::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
-            forwarding,
-            dynamic_neighbors,
-            target,
-            table.as_deref(),
-        )
+        // #19215: preserve the canonical per-flow 5-tuple ECMP hash on
+        // non-tunneled PBR transitions too so miss and revalidation pick the
+        // same member.
+        match table.as_deref() {
+            Some(table_name) => {
+                crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow_in_table(
+                    forwarding,
+                    dynamic_neighbors,
+                    target,
+                    &canonical_key,
+                    table_name,
+                )
+            }
+            None => crate::afxdp::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                forwarding,
+                dynamic_neighbors,
+                target,
+                &canonical_key,
+            ),
+        }
         .resolution
     });
     // #12056 follow-up: this resolution re-runs ONLY the interface-NAT and

@@ -429,6 +429,7 @@ fn reverse_repair_fabric_redirect_arm_keeps_a_more_specific_route_19171() {
                 false,
                 None,
                 true,
+                None,
             )
         };
         let with_route = repaired(&forwarding(true));
@@ -474,6 +475,7 @@ fn reverse_repair_more_specific_route_via_inactive_rg_still_redirects_19171() {
             false,
             None,
             true,
+            None,
         );
         assert_eq!(
             redirected.disposition,
@@ -499,6 +501,7 @@ fn reverse_repair_more_specific_route_via_inactive_rg_still_redirects_19171() {
             false,
             None,
             false,
+            None,
         );
         assert_eq!(
             enforced.disposition,

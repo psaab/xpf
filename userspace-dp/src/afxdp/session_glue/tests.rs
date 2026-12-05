@@ -6262,6 +6262,7 @@ fn adopted_reverse_reply_converts_to_fabric_redirect_16217() {
         false,
         None,
         false,
+        None,
     );
     assert_eq!(
         gated_off.disposition,
@@ -6280,6 +6281,7 @@ fn adopted_reverse_reply_converts_to_fabric_redirect_16217() {
         false,
         None,
         true,
+        None,
     );
     assert_eq!(
         gated_on.disposition,

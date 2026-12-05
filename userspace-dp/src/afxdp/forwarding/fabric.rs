@@ -936,6 +936,7 @@ pub(in crate::afxdp) fn redirect_via_fabric_if_needed_at(
     resolve_fabric_redirect_for_ingress_zone(forwarding, ingress_zone_id).unwrap_or(resolution)
 }
 
+#[cfg(test)]
 pub(in crate::afxdp) fn prefer_local_forward_candidate_for_fabric_ingress(
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
@@ -948,62 +949,17 @@ pub(in crate::afxdp) fn prefer_local_forward_candidate_for_fabric_ingress(
     install_table: Option<&str>,
     resolution: ForwardingResolution,
 ) -> ForwardingResolution {
-    // #9752: terminal propagates — a zeroed-egress disposition would
-    // otherwise fall through to the default-table substitute below
-    // (the DiscardRoute+fabric rescue shape, verified in review).
-    if resolution.disposition == ForwardingDisposition::TableUnavailable {
-        return resolution;
-    }
-    if !fabric_ingress || matches!(resolution.disposition, ForwardingDisposition::LocalDelivery) {
-        return resolution;
-    }
-
-    let current_owner_rg = owner_rg_for_resolution(forwarding, resolution);
-    let current_egress_is_fabric =
-        resolution.egress_ifindex > 0 && ingress_is_fabric(forwarding, resolution.egress_ifindex);
-    if !current_egress_is_fabric
-        && current_owner_rg > 0
-        && resolution.disposition != ForwardingDisposition::FabricRedirect
-    {
-        return resolution;
-    }
-
-    let local_resolution = enforce_ha_resolution_snapshot(
+    prefer_local_forward_candidate_for_fabric_ingress_for_flow(
         forwarding,
         ha_state,
+        dynamic_neighbors,
         now_secs,
-        match install_table {
-            // #9752: probe in the installing table. Deliberately the
-            // non-flow lookup (existing per-destination hash semantics —
-            // the session path's ECMP spread comes from the main lookup).
-            Some(table) => {
-                lookup_forwarding_resolution_in_table_with_dynamic(
-                    forwarding,
-                    dynamic_neighbors,
-                    target_ip,
-                    Some(table),
-                )
-                .resolution
-            }
-            None => {
-                lookup_forwarding_resolution_with_dynamic(forwarding, dynamic_neighbors, target_ip)
-                    .resolution
-            }
-        },
-    );
-    let local_owner_rg = owner_rg_for_resolution(forwarding, local_resolution);
-    let local_egress_is_fabric = local_resolution.egress_ifindex > 0
-        && ingress_is_fabric(forwarding, local_resolution.egress_ifindex);
-    if matches!(
-        local_resolution.disposition,
-        ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
-    ) && local_owner_rg > 0
-        && !local_egress_is_fabric
-    {
-        return local_resolution;
-    }
-
-    resolution
+        fabric_ingress,
+        None,
+        target_ip,
+        install_table,
+        resolution,
+    )
 }
 /// #16222: per-flow twin of `prefer_local_forward_candidate_for_fabric_ingress`
 /// for the flow-cache revalidation path: the probe uses the per-flow ECMP

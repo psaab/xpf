@@ -99,6 +99,7 @@ pub(in crate::afxdp) fn build_reverse_session_from_forward_match_in_table(
     ha_startup_grace_until_secs: u64,
     table: Option<&str>,
 ) -> SessionLookup {
+    let reverse_key = reverse_session_key(&forward_match.key, forward_match.decision.nat);
     let forward_is_fabric_redirect =
         forward_match.decision.resolution.disposition == ForwardingDisposition::FabricRedirect;
     let requires_fabric_return = forward_match.metadata.fabric_ingress || forward_is_fabric_redirect;
@@ -114,6 +115,7 @@ pub(in crate::afxdp) fn build_reverse_session_from_forward_match_in_table(
             && now_secs <= ha_startup_grace_until_secs,
         table,
         forward_is_fabric_redirect,
+        Some(&reverse_key),
     );
     let metadata = SessionMetadata {
     // from where the ORIGINAL flow went — not from where this packet
@@ -236,11 +238,7 @@ pub(in crate::afxdp) fn build_reverse_session_from_forward_match_in_table(
     // the imported origin marker propagated to this reverse, or the
     // pre-child-4 destination arm for an unmarked legacy row; the reply
     // belongs to the canonical peer.
-    let decision = if reverse_un_nat_targets_itself(
-        &reverse_session_key(&forward_match.key, forward_match.decision.nat),
-        decision.nat,
-        &metadata,
-    ) {
+    let decision = if reverse_un_nat_targets_itself(&reverse_key, decision.nat, &metadata) {
         SessionDecision {
             resolution: alias_reverse_return_resolution(
                 forwarding,
@@ -409,6 +407,7 @@ pub(in crate::afxdp) fn reverse_resolution_for_flow(
     fabric_ingress: bool,
     now_secs: u64,
     allow_unseeded_tunnel_local: bool,
+    flow_key: Option<&SessionKey>,
 ) -> ReverseSessionResolution {
     let table_context = crate::afxdp::forwarding::native_route_table_for_flow_target(
         forwarding,
@@ -433,7 +432,7 @@ pub(in crate::afxdp) fn reverse_resolution_for_flow(
     let resolution = if table_unresolvable {
         crate::afxdp::forwarding::table_unavailable_resolution()
     } else {
-        reverse_resolution_for_session_in_table(
+        reverse_resolution_for_session_in_table_gated(
             forwarding,
             ha_state,
             dynamic_neighbors,
@@ -443,6 +442,8 @@ pub(in crate::afxdp) fn reverse_resolution_for_flow(
             now_secs,
             allow_unseeded_tunnel_local,
             install_table.as_deref(),
+            false,
+            flow_key,
         )
     };
     ReverseSessionResolution {
@@ -493,6 +494,39 @@ pub(in crate::afxdp) fn reverse_session_decision_for_flow(
     allow_unseeded_tunnel_local: bool,
     nat: NatDecision,
 ) -> (ReverseSessionResolution, SessionDecision) {
+    let reverse_key = if nat.nat64 {
+        let dst_v4 = match nat.rewrite_dst {
+            Some(IpAddr::V4(v4)) => v4,
+            _ => Ipv4Addr::UNSPECIFIED,
+        };
+        let snat_v4 = match nat.rewrite_src {
+            Some(IpAddr::V4(v4)) => v4,
+            _ => Ipv4Addr::UNSPECIFIED,
+        };
+        let rev_proto = match flow.forward_key.protocol {
+            PROTO_ICMPV6 => PROTO_ICMP,
+            p => p,
+        };
+        let translated_l4 = nat.rewrite_src_port.unwrap_or(flow.forward_key.src_port);
+        let (src_port, dst_port) = if matches!(flow.forward_key.protocol, PROTO_ICMP | PROTO_ICMPV6)
+        {
+            (translated_l4, flow.forward_key.dst_port)
+        } else {
+            (flow.forward_key.dst_port, translated_l4)
+        };
+        SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: rev_proto,
+            src_ip: IpAddr::V4(dst_v4),
+            dst_ip: IpAddr::V4(snat_v4),
+            src_port,
+            dst_port,
+            discriminator: Default::default(),
+            routing_domain: flow.forward_key.routing_domain,
+        }
+    } else {
+        flow.reverse_key_with_nat(nat)
+    };
     let context = reverse_resolution_for_flow(
         forwarding,
         ha_state,
@@ -504,6 +538,7 @@ pub(in crate::afxdp) fn reverse_session_decision_for_flow(
         fabric_ingress,
         now_secs,
         allow_unseeded_tunnel_local,
+        Some(&reverse_key),
     );
     let decision = SessionDecision {
         resolution: context.resolution,
@@ -549,6 +584,7 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table(
         allow_unseeded_tunnel_local,
         table,
         false,
+        None,
     )
 }
 
@@ -571,15 +607,38 @@ pub(in crate::afxdp) fn reverse_resolution_for_session_in_table_gated(
     allow_unseeded_tunnel_local: bool,
     table: Option<&str>,
     forward_is_fabric_redirect: bool,
+    flow_key: Option<&SessionKey>,
 ) -> ForwardingResolution {
     let resolved = super::interface_nat_local_resolution(forwarding, target_ip, table)
         .unwrap_or_else(|| {
-            super::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
-                forwarding,
-                dynamic_neighbors,
-                target_ip,
-                table,
-            )
+            // #19215: use the reverse canonical key's per-flow 5-tuple ECMP
+            // hash when supplied so reverse synthesis agrees with session-hit
+            // revalidation and stored-session re-resolution.
+            match (table, flow_key) {
+                (Some(table_name), Some(key)) => {
+                    super::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow_in_table(
+                        forwarding,
+                        dynamic_neighbors,
+                        target_ip,
+                        key,
+                        table_name,
+                    )
+                }
+                (None, Some(key)) => {
+                    super::forwarding::lookup_forwarding_resolution_with_dynamic_for_flow(
+                        forwarding,
+                        dynamic_neighbors,
+                        target_ip,
+                        key,
+                    )
+                }
+                (_, None) => super::forwarding::lookup_forwarding_resolution_in_table_with_dynamic(
+                    forwarding,
+                    dynamic_neighbors,
+                    target_ip,
+                    table,
+                ),
+            }
             .resolution
         });
     let owner_rg_id = owner_rg_for_resolution(forwarding, resolved);

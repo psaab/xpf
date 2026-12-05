@@ -760,7 +760,7 @@ fn stage_b_reverse_synth_and_rehome_simplification_19171() {
     ] {
         // Fabric-ingress synthesis with inactive LAN RG2 and fabric peer -> FabricRedirect.
         let redirected = crate::afxdp::shared_ops::reverse_resolution_for_session_in_table_gated(
-            &state, &split, &neighbors, client, lan_zone, true, now_secs, false, None, false,
+            &state, &split, &neighbors, client, lan_zone, true, now_secs, false, None, false, None,
         );
         assert_eq!(
             redirected.disposition,
@@ -770,6 +770,7 @@ fn stage_b_reverse_synth_and_rehome_simplification_19171() {
         // Same with no fabric peer -> HAInactive on LAN egress 24 (never WAN 12).
         let fail_closed = crate::afxdp::shared_ops::reverse_resolution_for_session_in_table_gated(
             &no_fabric, &split, &neighbors, client, lan_zone, true, now_secs, false, None, false,
+            None,
         );
         assert_eq!(
             (fail_closed.disposition, fail_closed.egress_ifindex),
@@ -788,6 +789,7 @@ fn stage_b_reverse_synth_and_rehome_simplification_19171() {
             false,
             None,
             false,
+            None,
         );
         assert!(
             matches!(
