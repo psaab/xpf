@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -41,11 +42,11 @@ const (
 	policyDeleteSemanticBreaker = 3
 )
 
-// Clear-all single-shot bound (#10512 P4/P8): the one clear RPC is
-// already bounded by the transport round-trip deadline; this absolute
-// deadline (checked before AND after the call) bounds a transport that
-// outlives its own deadlines. A var (not const) so the overrun cell can
-// shrink it like the 5380 deadline vars.
+// Clear-all single-shot bound (#10512 P4/P8, #19320): arms BOTH the
+// mirror_clear_chunk transport round-trip deadline (replacing the fixed 3s
+// sessionSyncRoundtripDeadline that previously made this 30s bound unreachable)
+// and the post-RPC recheck. A var (not const) so tests can shrink it like the
+// #5380 deadline vars.
 var clearAllDeadline = 30 * time.Second
 
 // ErrPolicyReadAuthority marks a policy-session READ refused because the
@@ -1168,16 +1169,31 @@ func (m *Manager) BatchDeleteSessionsV6(keys []dataplane.SessionKeyV6) (int, err
 // structural now: one dial exists, so a hung helper costs exactly
 // one round-trip deadline by construction.
 func (m *Manager) ClearAllSessions() (int, int, error) {
-	deadline := time.Now().Add(clearAllDeadline)
+	budget := clearAllDeadline
+	deadline := time.Now().Add(budget)
 	m.mu.Lock()
 	if m.proc == nil || m.proc.Process == nil {
 		m.mu.Unlock()
 		return 0, 0, errSessionHelperUnreachable
 	}
 	req := SessionSyncRequest{Operation: "mirror_clear_chunk"}
-	resp, err := m.syncSessionRequestResponseLocked(req)
+	m.stampSessionMutationLocked(&req)
+	sockPath := m.sessionSocketPath()
+	processGen := m.haWatchdogProcessGen.Load()
 	m.mu.Unlock()
+
+	ctrlReq := ControlRequest{
+		Type:           "sync_session",
+		SuppressStatus: true,
+		SessionSync:    &req,
+	}
+	// #19320: arm the session-socket round trip with the remaining
+	// clearAllDeadline budget under m.clearMu (off m.mu and m.sessionMu) so
+	// clears >3s succeed cleanly within 30s and never block UpdateHAWatchdog
+	// lease refreshes on m.sessionMu.
+	resp, err := m.requestSessionClearResponse(ctrlReq, sockPath, processGen, deadline, budget)
 	if err != nil {
+		slog.Debug("userspace session sync mirror failed", "operation", req.Operation, "err", err)
 		return 0, 0, fmt.Errorf("clear-all: authoritative helper session revocation failed: %w", err)
 	}
 	// P8: re-check post-RPC before accepting terminal (a terminal
@@ -1185,7 +1201,7 @@ func (m *Manager) ClearAllSessions() (int, int, error) {
 	// latency accounting against a transport that outlived its own
 	// bounds — it fails the call, never the revocation).
 	if time.Now().After(deadline) {
-		return 0, 0, fmt.Errorf("clear-all: response arrived after %s", clearAllDeadline)
+		return 0, 0, fmt.Errorf("clear-all: response arrived after %s", budget)
 	}
 	// P10: single-shot never pages — any continuation is a breach,
 	// as is incomplete-with-empty (stranded remainder, no way on).

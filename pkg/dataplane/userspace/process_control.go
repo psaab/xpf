@@ -429,19 +429,51 @@ func (m *Manager) sessionSocketPath() string {
 func (m *Manager) requestSessionSync(req ControlRequest) error {
 	m.sessionMu.Lock()
 	defer m.sessionMu.Unlock()
-	_, err := m.requestSessionSyncResponseLocked(req)
+	_, err := m.requestSessionSyncResponseLocked(req, m.sessionSocketPath(), sessionSyncRoundtripDeadline)
 	return err
 }
 
 func (m *Manager) requestSessionSyncResponse(req ControlRequest) (ControlResponse, error) {
 	m.sessionMu.Lock()
 	defer m.sessionMu.Unlock()
-	return m.requestSessionSyncResponseLocked(req)
+	return m.requestSessionSyncResponseLocked(req, m.sessionSocketPath(), sessionSyncRoundtripDeadline)
 }
 
 func (m *Manager) requestSessionSyncLocked(req ControlRequest) error {
-	_, err := m.requestSessionSyncResponseLocked(req)
+	_, err := m.requestSessionSyncResponseLocked(req, m.sessionSocketPath(), sessionSyncRoundtripDeadline)
 	return err
+}
+
+// requestSessionClearResponse runs one ClearAllSessions mirror_clear_chunk
+// round trip under m.clearMu (never m.sessionMu or m.mu) using the caller's
+// remaining clearAllDeadline budget (#19320). Keeping clear-all off sessionMu
+// ensures UpdateHAWatchdog lease refreshes, UpdateRGActive ownership fences,
+// and teardown drains never block behind a slow clear. Re-checking
+// haWatchdogProcessGen after acquiring m.clearMu prevents a queued clear from
+// dialing a replacement helper incarnation after a stop/restart.
+func (m *Manager) requestSessionClearResponse(
+	req ControlRequest,
+	sockPath string,
+	processGen uint64,
+	deadline time.Time,
+	budget time.Duration,
+) (ControlResponse, error) {
+	m.clearMu.Lock()
+	defer m.clearMu.Unlock()
+	if m.haWatchdogProcessGen.Load() != processGen {
+		return ControlResponse{}, fmt.Errorf("%w: helper generation changed while clear was queued", errSessionHelperUnreachable)
+	}
+	roundtripDeadline := time.Until(deadline)
+	if roundtripDeadline <= 0 {
+		if budget > 0 {
+			return ControlResponse{}, fmt.Errorf("clear-all deadline exceeded after %s", budget)
+		}
+		// Non-positive test budget (#10512 P8): run the round trip under the
+		// default transport bound so ClearAllSessions's post-RPC deadline check
+		// deterministically rejects the late terminal.
+		roundtripDeadline = sessionSyncRoundtripDeadline
+	}
+	return m.requestSessionSyncResponseLocked(req, sockPath, roundtripDeadline)
 }
 
 // recordSessionSocketFailure charges #13301 session-socket error/timeout
@@ -496,18 +528,27 @@ func classifySessionSyncRejection(fail rpcFailure) error {
 	return newHelperRejectionWithCode(fail.msg, fail.code, fail.class)
 }
 
-func (m *Manager) requestSessionSyncResponseLocked(req ControlRequest) (ControlResponse, error) {
+func (m *Manager) requestSessionSyncResponseLocked(
+	req ControlRequest,
+	sockPath string,
+	roundtripDeadline time.Duration,
+) (ControlResponse, error) {
 	m.sessionSocketRequests.Add(1)
 	// A bounded dial + round-trip deadline so a hung helper fails THIS request
-	// in a few seconds instead of the OS default. Transport failures
-	// (dial/write/read) are wrapped with errSessionHelperUnreachable so a bulk
-	// caller can abort the rest of the batch (#5380) and charge #13301
-	// sessionSocketErrors; unsent errors and in-band rejections do not.
+	// in a few seconds (or within clearAllDeadline for mirror_clear_chunk,
+	// #19320) instead of the OS default. Transport failures (dial/write/read)
+	// are wrapped with errSessionHelperUnreachable so a bulk caller can abort
+	// the rest of the batch (#5380) and charge #13301 sessionSocketErrors;
+	// unsent errors and in-band rejections do not.
+	dialTimeout := sessionSyncDialTimeout
+	if roundtripDeadline > 0 && roundtripDeadline < dialTimeout {
+		dialTimeout = roundtripDeadline
+	}
 	resp, fail := roundTrip(
-		m.sessionSocketPath(),
+		sockPath,
 		"session socket",
-		sessionSyncDialTimeout,
-		fixedDeadlineArm(sessionSyncRoundtripDeadline),
+		dialTimeout,
+		fixedDeadlineArm(roundtripDeadline),
 		req,
 	)
 	m.recordSessionSocketFailure(fail)

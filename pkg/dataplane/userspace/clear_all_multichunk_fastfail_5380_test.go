@@ -87,14 +87,16 @@ func TestClearAllSingleShotFastFailsOnHungHelper5380(t *testing.T) {
 	sock := startCountingHungSessionSocket(t, sessionSock)
 
 	// Shrink the per-request bounds so the timing is fast to measure. The
-	// dial succeeds (the socket accepts), so the round-trip deadline is
-	// what the hung clear pays.
-	origDial, origRT := sessionSyncDialTimeout, sessionSyncRoundtripDeadline
+	// dial succeeds (the socket accepts), so clearAllDeadline (#19320) is what
+	// the hung clear pays.
+	origDial, origRT, origClear := sessionSyncDialTimeout, sessionSyncRoundtripDeadline, clearAllDeadline
 	sessionSyncDialTimeout = 400 * time.Millisecond
 	sessionSyncRoundtripDeadline = 400 * time.Millisecond
+	clearAllDeadline = 400 * time.Millisecond
 	t.Cleanup(func() {
 		sessionSyncDialTimeout = origDial
 		sessionSyncRoundtripDeadline = origRT
+		clearAllDeadline = origClear
 	})
 
 	type result struct {

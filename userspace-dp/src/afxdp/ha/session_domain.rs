@@ -94,6 +94,15 @@ pub(crate) struct SessionDomain {
     pub(in crate::afxdp) ha_mutex: Arc<Mutex<()>>,
     pub(in crate::afxdp) helper_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::afxdp) helper_mutations: Arc<Mutex<HelperMutationStore>>,
+    /// #19320: single-flight guard for off-thread `mirror_clear_chunk`
+    /// execution so at most one `session-clear` worker runs at a time while
+    /// the session/control accept threads stay free to service `update_ha_state`
+    /// lease refreshes and control RPCs.
+    async_clear_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// #19320: live `session-clear` worker thread handles tracked so finished
+    /// workers are reaped and shutdown joins any in-flight clear before
+    /// `stop_with_event_stream()` and the `#9900` quarantine check.
+    async_clear_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     /// #10512: helper-owned READ captures survive page-to-page control
     /// requests. Tokens are opaque to Go; entries expire when idle.
     policy_captures: Arc<Mutex<std::collections::HashMap<String, PolicyCapture>>>,
@@ -122,6 +131,13 @@ pub(crate) struct SessionDomain {
     #[cfg(test)]
     pub(in crate::afxdp) ha_refresh_acquired_proceed:
         Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    /// #19320 test-only rendezvous fired inside `clear_mirror_with_batch` after
+    /// acquiring the clear fence, absent from release builds.
+    #[cfg(test)]
+    pub(in crate::afxdp) clear_mirror_entered: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    /// #19320 test-only proceed gate paired with `clear_mirror_entered`.
+    #[cfg(test)]
+    pub(in crate::afxdp) clear_mirror_proceed: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
 }
 
 /// Buffered helper-owned policy READ page state. The buffer is bounded by
@@ -307,7 +323,81 @@ impl Drop for HelperMutationLease {
             .remove(&self.key);
     }
 }
+
+/// #19320: RAII single-flight guard for off-thread `mirror_clear_chunk`
+/// execution. Releasing on drop ensures panics, spawn errors, and normal
+/// completions all restore clear admission cleanly.
+pub(crate) struct AsyncClearGuard {
+    in_flight: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for AsyncClearGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl SessionDomain {
+    /// #19320: claim the single off-thread `mirror_clear_chunk` worker slot.
+    /// Returns `None` if a clear is already running so the accept thread fails
+    /// fast without spawning extra threads or blocking.
+    pub(crate) fn try_begin_async_clear(&self) -> Option<AsyncClearGuard> {
+        use std::sync::atomic::Ordering;
+        self.async_clear_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| AsyncClearGuard {
+                in_flight: Arc::clone(&self.async_clear_in_flight),
+            })
+    }
+
+    /// #19320: record a spawned `session-clear` worker handle and reap any
+    /// already-finished prior handles without blocking the accept thread.
+    pub(crate) fn register_async_clear_thread(&self, handle: std::thread::JoinHandle<()>) {
+        let finished: Vec<std::thread::JoinHandle<()>> = {
+            let mut threads = self
+                .async_clear_threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut done = Vec::new();
+            let mut remaining = Vec::with_capacity(threads.len().saturating_add(1));
+            for existing in threads.drain(..) {
+                if existing.is_finished() {
+                    done.push(existing);
+                } else {
+                    remaining.push(existing);
+                }
+            }
+            remaining.push(handle);
+            *threads = remaining;
+            done
+        };
+        for handle in finished {
+            if let Err(panic) = handle.join() {
+                eprintln!("xpf-userspace-dp: session-clear thread panicked: {panic:?}");
+            }
+        }
+    }
+
+    /// #19320: join every tracked `session-clear` worker thread. Called during
+    /// daemon shutdown after both accept loops have exited so no clear overlaps
+    /// `stop_with_event_stream()` and any `#9900` panic quarantine completes
+    /// before the exit-code check reads `quarantined_after_panic`.
+    pub(crate) fn join_async_clear_threads(&self) {
+        let handles: Vec<std::thread::JoinHandle<()>> = {
+            let mut threads = self
+                .async_clear_threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *threads)
+        };
+        for handle in handles {
+            if let Err(panic) = handle.join() {
+                eprintln!("xpf-userspace-dp: session-clear thread panicked: {panic:?}");
+            }
+        }
+    }
     /// Session mutations from a previous helper generation must not be applied
     /// after a restart. Zero preserves compatibility with pre-epoch peers.
     /// Monotonic re-adopt (P12, permit_epoch precedent): stale in-flight
@@ -456,6 +546,24 @@ impl SessionDomain {
             .lock()
             .expect("HA refresh acquired proceed hook lock") = Some(proceed);
     }
+    /// #19320 test-only rendezvous inside `clear_mirror_with_batch` (after the
+    /// clear fence is acquired). Absent from release builds.
+    #[cfg(test)]
+    pub(crate) fn set_clear_mirror_rendezvous_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .clear_mirror_entered
+            .lock()
+            .expect("clear_mirror entered hook lock") = Some(entered);
+        *self
+            .clear_mirror_proceed
+            .lock()
+            .expect("clear_mirror proceed hook lock") = Some(proceed);
+    }
+
     /// Build a handle from the coordinator's own shared parts.
     ///
     /// Takes borrows of the live fields rather than an `&Coordinator`, so it
@@ -482,6 +590,8 @@ impl SessionDomain {
             dynamic_neighbors: Arc::clone(&neighbors.dynamic),
             helper_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             helper_mutations: Arc::new(Mutex::new(HelperMutationStore::default())),
+            async_clear_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            async_clear_threads: Arc::new(Mutex::new(Vec::new())),
             policy_captures: Arc::new(Mutex::new(std::collections::HashMap::new())),
             policy_capture_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
@@ -494,6 +604,10 @@ impl SessionDomain {
             ha_refresh_acquired: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             ha_refresh_acquired_proceed: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            clear_mirror_entered: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            clear_mirror_proceed: Arc::new(Mutex::new(None)),
         }
     }
 

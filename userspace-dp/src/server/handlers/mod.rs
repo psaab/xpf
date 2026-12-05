@@ -291,6 +291,16 @@ mod fib_response_cap_tests {
     }
 }
 
+fn write_control_response(stream: &UnixStream, response: &ControlResponse) -> Result<(), String> {
+    let mut writer = BufWriter::new(stream);
+    serde_json::to_writer(&mut writer, response).map_err(|e| format!("encode response: {e}"))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|e| format!("write response newline: {e}"))?;
+    writer.flush().map_err(|e| format!("flush response: {e}"))?;
+    Ok(())
+}
+
 pub(crate) fn handle_stream(
     stream: UnixStream,
     state_file: &str,
@@ -396,6 +406,81 @@ pub(crate) fn handle_stream(
     //
     // Measured before removing it: NOTHING consumes `status` on a
     // `sync_session` response. Both daemon senders set `SuppressStatus`
+    // #19320: offload `mirror_clear_chunk` off both the session-socket and
+    // control-socket accept threads onto a single-flight `"session-clear"`
+    // worker so large table clears never starve `update_ha_state` lease
+    // refreshes past the 10 s HA watchdog window or wedge the control accept
+    // loop in `TupleGate::begin_clear`. Pre-flight (domain/epoch/replay/
+    // in-flight/single-flight) runs O(1) inline; the worker holds the client
+    // stream, runs inside `serve_one_catch_unwind` (#9900 F-094), drops its
+    // single-flight guard BEFORE flushing the response (so a back-to-back
+    // clear cannot race the reply), and is tracked on `SessionDomain` for
+    // clean shutdown join.
+    if sync_session::is_clear_request(&request) {
+        let sync_req = request
+            .session_sync
+            .expect("is_clear_request verified session_sync is Some");
+        match sync_session::prepare_async_clear(&session_domain, &sync_req, &mut response) {
+            sync_session::ClearDispatch::Immediate => {
+                return write_control_response(&stream, &response);
+            }
+            sync_session::ClearDispatch::RunAsync { lease, guard } => {
+                let worker_stream = match stream.try_clone() {
+                    Ok(cloned) => cloned,
+                    Err(err) => {
+                        drop(guard);
+                        drop(lease);
+                        response.ok = false;
+                        response.error = format!("mirror-clear:clone-stream:{err}");
+                        return write_control_response(&stream, &response);
+                    }
+                };
+                let clear_domain = session_domain.clone();
+                let clear_state = state.clone();
+                let clear_running = running.clone();
+                match std::thread::Builder::new()
+                    .name("session-clear".to_string())
+                    .spawn(move || {
+                        crate::server::helpers::serve_one_catch_unwind(
+                            "session-clear",
+                            &clear_state,
+                            &clear_running,
+                            move || {
+                                let mut async_response = ControlResponse {
+                                    ok: true,
+                                    ..Default::default()
+                                };
+                                sync_session::execute_clear(
+                                    &clear_domain,
+                                    lease,
+                                    &mut async_response,
+                                );
+                                // Release single-flight admission BEFORE writing
+                                // the response so an immediate back-to-back clear
+                                // cannot observe a stale in-flight flag.
+                                drop(guard);
+                                write_control_response(&worker_stream, &async_response)
+                            },
+                        );
+                    }) {
+                    Ok(handle) => {
+                        session_domain.register_async_clear_thread(handle);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        // Spawn failed before starting: the closure (holding
+                        // `worker_stream`, `guard`, and uncompleted `lease`) is
+                        // already dropped by `Builder::spawn`, so clear admission
+                        // and retryability are restored immediately.
+                        response.ok = false;
+                        response.error = format!("mirror-clear:spawn-failed:{err}");
+                        return write_control_response(&stream, &response);
+                    }
+                }
+            }
+        }
+    }
+
     let served_off_lock = matches!(
         request.request_type.as_str(),
         "sync_session" | "list_sessions_by_policy"
@@ -853,16 +938,7 @@ pub(crate) fn handle_stream(
     if is_fib_dump {
         enforce_fib_response_cap(&mut response, MAX_CONTROL_RESPONSE_BYTES)?;
     }
-    let write_result = (|| -> Result<(), String> {
-        let mut writer = BufWriter::new(&stream);
-        serde_json::to_writer(&mut writer, &response)
-            .map_err(|e| format!("encode response: {e}"))?;
-        writer
-            .write_all(b"\n")
-            .map_err(|e| format!("write response newline: {e}"))?;
-        writer.flush().map_err(|e| format!("flush response: {e}"))?;
-        Ok(())
-    })();
+    let write_result = write_control_response(&stream, &response);
     if let Err(err) = write_result {
         if !response.session_deltas.is_empty()
             && (!drained_delta_slots.is_empty() || !drained_delta_workers.is_empty())

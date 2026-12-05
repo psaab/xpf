@@ -142,8 +142,15 @@ type Manager struct {
 	// the pre-publish XDP attach reconciliation must run (#15042).
 	revalidateChangedIfindex bool
 
-	mu           sync.Mutex
-	sessionMu    sync.Mutex // separate lock for session sync requests (Phase 3)
+	mu        sync.Mutex
+	sessionMu sync.Mutex // separate lock for session sync requests (Phase 3)
+	// clearMu (#19320) serializes slow ClearAllSessions RPCs (up to
+	// clearAllDeadline = 30s) independently of sessionMu and m.mu so a
+	// multi-second clear never blocks UpdateHAWatchdog lease refreshes,
+	// UpdateRGActive ownership fences, or stopLocked teardown drains. Never
+	// acquired while holding m.mu or sessionMu, and nothing holding clearMu
+	// acquires m.mu or sessionMu.
+	clearMu      sync.Mutex
 	controlReqMu sync.Mutex // serializes control-socket requests while statusLoop releases mu for its poll
 	// ctrlIOMu guards ctrlIOConns and ctrlShutdown, the #8526 stop bound on
 	// control-socket round trips. It is a LEAF: nothing holding it acquires

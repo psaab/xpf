@@ -1111,6 +1111,25 @@ impl crate::afxdp::ha::SessionDomain {
         let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
         let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
         let counts = crate::afxdp::bpf_map::clear_bpf_conntrack_maps(v4_fd, v6_fd)?;
+        #[cfg(test)]
+        {
+            if let Some(tx) = self
+                .clear_mirror_entered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self
+                .clear_mirror_proceed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = rx.recv();
+            }
+        }
         loop {
             let (keys, round_start_size): (Vec<SessionKey>, usize) = {
                 let synced = lock_shared_recover(&self.sessions.synced);

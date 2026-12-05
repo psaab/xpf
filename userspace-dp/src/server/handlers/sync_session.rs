@@ -6,10 +6,117 @@ use super::super::helpers::{
 };
 use crate::afxdp::SessionDomain;
 use crate::afxdp::{
-    SYNCED_DELETE_REFUSED_PREFIX, SYNCED_IMPORT_REFUSED_PREFIX, SyncedDeleteMode,
-    SyncedImportOutcome,
+    AsyncClearGuard, HelperMutationLease, SYNCED_DELETE_REFUSED_PREFIX,
+    SYNCED_IMPORT_REFUSED_PREFIX, SyncedDeleteMode, SyncedImportOutcome,
 };
-use crate::{ControlResponse, SessionSyncRequest};
+use crate::{ControlRequest, ControlResponse, SessionSyncRequest};
+
+/// #19320: identifies a `sync_session` request carrying `mirror_clear_chunk` so
+/// the session-socket dispatcher can offload it onto a dedicated single-flight
+/// worker thread instead of starving `update_ha_state` lease refreshes on the
+/// sole session-socket accept loop.
+pub(super) fn is_clear_request(request: &ControlRequest) -> bool {
+    request.request_type == "sync_session"
+        && request
+            .session_sync
+            .as_ref()
+            .is_some_and(|sync| sync.operation == "mirror_clear_chunk")
+}
+
+/// #19320: outcome of non-blocking pre-flight for a session-socket
+/// `mirror_clear_chunk` request.
+pub(super) enum ClearDispatch {
+    /// Pre-flight produced a terminal response inline (unrecognized routing
+    /// domain, stale epoch, cached replay, in-flight duplicate, or another
+    /// clear already in progress).
+    Immediate,
+    /// Ready to run `domain.clear_mirror()` on the off-thread clear worker.
+    RunAsync {
+        lease: Option<HelperMutationLease>,
+        guard: AsyncClearGuard,
+    },
+}
+
+/// #19320: run the O(1) validation, epoch check, mutation-replay check, and
+/// single-flight claim for `mirror_clear_chunk` on the session-socket thread.
+/// Preserves the exact validation order and error tokens of `handle()`.
+pub(super) fn prepare_async_clear(
+    domain: &SessionDomain,
+    sync_req: &SessionSyncRequest,
+    response: &mut ControlResponse,
+) -> ClearDispatch {
+    if matches!(
+        crate::session::routing_domain_from_wire(sync_req.routing_domain),
+        crate::session::WireRoutingDomain::Unrecognized
+    ) {
+        domain.note_unknown_routing_domain_import();
+        response.ok = false;
+        response.error = format!("{SYNCED_IMPORT_REFUSED_PREFIX}routing-domain-unrecognized");
+        return ClearDispatch::Immediate;
+    }
+    if !domain.accepts_helper_epoch(sync_req.helper_epoch) {
+        response.ok = false;
+        response.error = "helper-epoch-stale".to_string();
+        return ClearDispatch::Immediate;
+    }
+    let mutation_lease = if !sync_req.operation_id.is_empty() && !sync_req.mutation_id.is_empty() {
+        match domain.helper_mutation_begin(
+            sync_req.helper_epoch,
+            &sync_req.operation_id,
+            &sync_req.mutation_id,
+        ) {
+            Ok(crate::afxdp::HelperMutationBegin::Replay(outcome)) => {
+                outcome.apply_to_response(response);
+                return ClearDispatch::Immediate;
+            }
+            Ok(crate::afxdp::HelperMutationBegin::Proceed(lease)) => Some(lease),
+            Err(reason) => {
+                response.ok = false;
+                response.error = reason.to_string();
+                return ClearDispatch::Immediate;
+            }
+        }
+    } else {
+        None
+    };
+    match domain.try_begin_async_clear() {
+        Some(guard) => ClearDispatch::RunAsync {
+            lease: mutation_lease,
+            guard,
+        },
+        None => {
+            // Drop any uncompleted mutation lease so a retry after the active
+            // clear finishes is not blocked as in-flight.
+            drop(mutation_lease);
+            response.ok = false;
+            response.error = "mirror-clear:clear-in-progress".to_string();
+            ClearDispatch::Immediate
+        }
+    }
+}
+
+/// #19320: execute `domain.clear_mirror()`, populate `response`, and record
+/// the terminal outcome in the mutation replay store.
+pub(super) fn execute_clear(
+    domain: &SessionDomain,
+    mutation_lease: Option<HelperMutationLease>,
+    response: &mut ControlResponse,
+) {
+    match domain.clear_mirror() {
+        Ok((v4, v6)) => {
+            response.session_mirror_v4_count = v4 as u64;
+            response.session_mirror_v6_count = v6 as u64;
+            response.session_mirror_complete = true;
+        }
+        Err(err) => {
+            response.ok = false;
+            response.error = format!("mirror-clear:{err}");
+        }
+    }
+    if let Some(lease) = mutation_lease {
+        lease.complete(crate::afxdp::HelperMutationOutcome::from_response(response));
+    }
+}
 
 /// #7209: served from the SESSION-DOMAIN HANDLE, not from `&mut ServerState`.
 ///
@@ -234,15 +341,17 @@ pub(super) fn handle(
                 response.error = err;
             }
         },
-        "mirror_clear_chunk" => match domain.clear_mirror() {
-            Ok((v4, v6)) => {
-                response.session_mirror_v4_count = v4 as u64;
-                response.session_mirror_v6_count = v6 as u64;
-                response.session_mirror_complete = true;
+        "mirror_clear_chunk" => match domain.try_begin_async_clear() {
+            Some(guard) => {
+                execute_clear(domain, mutation_lease.take(), response);
+                drop(guard);
             }
-            Err(err) => {
+            None => {
+                // Drop any uncompleted mutation lease so a retry after the
+                // active clear finishes is not blocked as in-flight.
+                drop(mutation_lease.take());
                 response.ok = false;
-                response.error = format!("mirror-clear:{err}");
+                response.error = "mirror-clear:clear-in-progress".to_string();
             }
         },
         // #10512: one identity-conditional policy-delete micro-batch (plan
