@@ -382,7 +382,9 @@ impl Coordinator {
                     .filter(|command| {
                         matches!(
                             command,
-                            WorkerCommand::DeleteSynced(_) | WorkerCommand::DeleteLocalControl(_)
+                            WorkerCommand::DeleteSynced(_)
+                                | WorkerCommand::DeleteLocalControl(_)
+                                | WorkerCommand::DeleteLocalSibling(_)
                         )
                     })
                     .count()

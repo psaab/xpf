@@ -443,7 +443,9 @@ impl ReearnFixture {
                         matches!(
                             cmd,
                             WorkerCommand::DeleteSynced(_)
+                                | WorkerCommand::DeleteLocalSibling(_)
                                 | WorkerCommand::DeleteSyncedConditional { .. }
+                                | WorkerCommand::DeleteLocalSiblingConditional { .. }
                         )
                     })
                     .count()

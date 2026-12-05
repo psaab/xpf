@@ -11852,10 +11852,10 @@ fn replicate_session_delete_delivers_to_poisoned_queue() {
         let pending = queue.lock().expect("queue unpoisoned after replicate");
         assert!(
             pending.iter().any(
-                |command| matches!(command, WorkerCommand::DeleteSynced(deleted)
+                |command| matches!(command, WorkerCommand::DeleteLocalSibling(deleted)
                     if deleted == &key)
             ),
-            "worker {worker_id} missing DeleteSynced"
+            "worker {worker_id} missing DeleteLocalSibling"
         );
     }
     assert!(!queues[0].is_poisoned(), "poison must be cleared");
@@ -13538,8 +13538,8 @@ fn flush_session_deltas_without_binding_reaches_global_consumers() {
     assert!(
         replicated
             .iter()
-            .any(|cmd| matches!(cmd, WorkerCommand::DeleteSynced(k) if *k == key)),
-        "Close delta must replicate a DeleteSynced to the HA peer even with no binding"
+            .any(|cmd| matches!(cmd, WorkerCommand::DeleteLocalSibling(k) if *k == key)),
+        "Close delta must replicate a DeleteLocalSibling to the sibling worker even with no binding"
     );
     // Binding-independent consumer 3: recent-deltas RPC buffer.
     let recent = recent_session_deltas.lock().expect("recent deltas");
@@ -13701,7 +13701,7 @@ fn over_capacity_expiry_close_overflow_reaches_all_consumers_10309() {
         let mut queue = peer_queue.lock().expect("peer queue");
         delete_count += queue
             .iter()
-            .filter(|command| matches!(command, WorkerCommand::DeleteSynced(_)))
+            .filter(|command| matches!(command, WorkerCommand::DeleteLocalSibling(_)))
             .count();
         queue.clear();
     }
@@ -13710,7 +13710,7 @@ fn over_capacity_expiry_close_overflow_reaches_all_consumers_10309() {
         let mut queue = peer_queue.lock().expect("peer queue");
         delete_count += queue
             .iter()
-            .filter(|command| matches!(command, WorkerCommand::DeleteSynced(_)))
+            .filter(|command| matches!(command, WorkerCommand::DeleteLocalSibling(_)))
             .count();
         queue.clear();
     }
@@ -16077,7 +16077,7 @@ fn purge_translated_synced_hit_full_teardown_13674() {
         assert!(
             pending.iter().any(|cmd| matches!(
                 cmd,
-                WorkerCommand::DeleteSyncedConditional { key, expected_id, companion: None, .. }
+                WorkerCommand::DeleteLocalSiblingConditional { key, expected_id, companion: None, .. }
                     if *key == wire_key && *expected_id == 1
             )),
             "purge that removes the captured shared entry must queue an identity-conditional delete to siblings, got {pending:?}",
@@ -16238,7 +16238,7 @@ fn local_hit_purge_removes_shared_and_replicates_14666() {
         "local row must be purged"
     );
     let pending = peer_queue.lock().unwrap();
-    assert!(pending.iter().any(|cmd| matches!(cmd, WorkerCommand::DeleteSyncedConditional { key, expected_id, companion: None, .. } if *key == wire_key && *expected_id == local_id)), "purge must replicate conditional delete with local id {local_id}, got {pending:?}");
+    assert!(pending.iter().any(|cmd| matches!(cmd, WorkerCommand::DeleteLocalSiblingConditional { key, expected_id, companion: None, .. } if *key == wire_key && *expected_id == local_id)), "purge must replicate conditional delete with local id {local_id}, got {pending:?}");
 }
 
 // #14666 leg 1 control: shared replacement with different id must survive.
@@ -18926,7 +18926,7 @@ fn a_queued_deletesynced_leaves_the_release_to_its_worker_8114() {
     assert!(
         pending
             .iter()
-            .any(|cmd| matches!(cmd, WorkerCommand::DeleteSynced(k) if *k == drop8114_key())),
+            .any(|cmd| matches!(cmd, WorkerCommand::DeleteLocalSibling(k) if *k == drop8114_key())),
         "and the delete must actually be on the queue"
     );
 }

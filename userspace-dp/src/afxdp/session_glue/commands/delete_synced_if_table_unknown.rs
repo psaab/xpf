@@ -1,5 +1,5 @@
 use super::super::*;
-use super::handle_delete_synced;
+use super::handle_delete_local_sibling;
 
 /// Apply `WorkerCommand::DeleteSyncedIfTableUnknown`: conditionally
 /// purge this worker's entry when it still carries the captured
@@ -40,7 +40,11 @@ pub(in crate::afxdp::session_glue) fn handle_delete_synced_if_table_unknown(
                 && install_table_purge::install_table_purge_predicate(forwarding, &key, &decision)
         });
     if purgeable {
-        handle_delete_synced(
+        // #19321: install-table purge fan-out is same-node sibling replication
+        // (`replicate_purge_delete`), not a peer HA delete; use
+        // `DeleteOrigin::LocalSiblingFanout` so an active `SharedPromote` row
+        // whose install table disappeared is not refused by the #9048 guard.
+        handle_delete_local_sibling(
             sessions,
             session_map,
             forwarding,

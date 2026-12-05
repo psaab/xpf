@@ -41,8 +41,9 @@ mod worker_command_helpers;
 
 pub(in crate::afxdp) use delete_synced::handle_delete_local_close_retirement_conditional;
 pub(in crate::afxdp::session_glue) use delete_synced::{
-    handle_delete_synced, handle_delete_synced_conditional, handle_probe_policy_tuples,
-    handle_remove_policy_item,
+    handle_delete_local_sibling, handle_delete_local_sibling_command,
+    handle_delete_local_sibling_conditional_command, handle_delete_synced,
+    handle_delete_synced_conditional, handle_probe_policy_tuples, handle_remove_policy_item,
 };
 pub(in crate::afxdp::session_glue) use demote_owner_rgs::handle_demote_owner_rgs;
 // Shared by the worker's peer/local-control delete commands and tests that
@@ -67,9 +68,9 @@ pub(in crate::afxdp::session_glue) use upsert_synced::handle_upsert_synced;
 pub(super) use worker_command_dispatch::{WorkerCommandDispatchContext, dispatch_worker_commands};
 pub(in crate::afxdp::session_glue) use worker_command_drain::take_worker_command_slice;
 pub(in crate::afxdp::session_glue) use worker_command_helpers::{
-    handle_delete_local_control_command, handle_delete_synced_conditional_command,
-    handle_demote_owner_rgs_command, handle_install_pptp_association, handle_install_pptp_call,
-    handle_delete_policy_batch_command, handle_refresh_owner_rgs_command,
+    handle_delete_local_control_command, handle_delete_policy_batch_command,
+    handle_delete_synced_conditional_command, handle_demote_owner_rgs_command,
+    handle_install_pptp_association, handle_install_pptp_call, handle_refresh_owner_rgs_command,
     handle_upsert_synced_command,
 };
 pub(in crate::afxdp::session_glue) use prewarm_synced::handle_prewarm_keys_command;

@@ -2768,7 +2768,7 @@ fn ordinary_close_bypasses_the_stale_check_through_flush() {
     let q = peer_queue.lock().expect("lock");
     assert!(
         q.iter()
-            .any(|c| matches!(c, WorkerCommand::DeleteSynced(k) if k == &key)),
+            .any(|c| matches!(c, WorkerCommand::DeleteLocalSibling(k) if k == &key)),
         "an ordinary close must replicate the forward delete, got {q:?}"
     );
 }
@@ -3015,7 +3015,7 @@ fn colliding_ordinary_close_retires_a_keeps_b10512() {
     let q = peer_queue.lock().expect("lock");
     assert!(
         q.iter().any(|c| matches!(c,
-            WorkerCommand::DeleteSyncedConditional { key, expected_id, companion, companion_expected_id }
+            WorkerCommand::DeleteLocalSiblingConditional { key, expected_id, companion, companion_expected_id }
             if key == &fx.key_a && *expected_id == fx.id_a && companion.as_ref() == Some(&expected_rev) && *companion_expected_id == 0)),
         "stale close must replicate conditionally with the derived companion, got {q:?}"
     );

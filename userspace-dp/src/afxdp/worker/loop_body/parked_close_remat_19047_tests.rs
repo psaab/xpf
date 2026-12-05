@@ -520,14 +520,14 @@ fn parked_close_retires_rematerialized_same_id_forward_and_reverse_19047() {
     assert!(
         peer_cmds
             .iter()
-            .any(|c| matches!(c, WorkerCommand::DeleteSynced(k) if k == &fwd)),
-        "sibling worker still receives forward DeleteSynced: {peer_cmds:?}"
+            .any(|c| matches!(c, WorkerCommand::DeleteLocalSibling(k) if k == &fwd)),
+        "sibling worker still receives forward DeleteLocalSibling: {peer_cmds:?}"
     );
     assert!(
         peer_cmds
             .iter()
-            .any(|c| matches!(c, WorkerCommand::DeleteSynced(k) if k == &rev)),
-        "sibling worker still receives reverse DeleteSynced: {peer_cmds:?}"
+            .any(|c| matches!(c, WorkerCommand::DeleteLocalSibling(k) if k == &rev)),
+        "sibling worker still receives reverse DeleteLocalSibling: {peer_cmds:?}"
     );
 }
 
@@ -704,7 +704,7 @@ fn parked_close_preserves_replacement_incarnation_forward_and_reverse_19047() {
     assert!(
         peer_cmds.iter().any(|c| matches!(
             c,
-            WorkerCommand::DeleteSyncedConditional { key, expected_id, companion, .. }
+            WorkerCommand::DeleteLocalSiblingConditional { key, expected_id, companion, .. }
                 if key == &fwd && *expected_id == old_id && companion.as_ref() == Some(&rev)
         )),
         "sibling fan-out stays identity-conditional on old_id: {peer_cmds:?}"

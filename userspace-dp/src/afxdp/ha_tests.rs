@@ -7665,7 +7665,9 @@ impl Fixture9714 {
             queue.lock().expect("commands").iter().any(|cmd| {
                 matches!(
                     cmd,
-                    WorkerCommand::DeleteSynced(k) | WorkerCommand::DeleteLocalControl(k)
+                    WorkerCommand::DeleteSynced(k)
+                        | WorkerCommand::DeleteLocalControl(k)
+                        | WorkerCommand::DeleteLocalSibling(k)
                         if k == key
                 )
             })

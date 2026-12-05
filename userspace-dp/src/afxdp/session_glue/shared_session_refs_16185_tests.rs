@@ -359,7 +359,7 @@ fn shared_refs_conntrack_v4_reaches_purge_16185() {
         assert!(
             pending.iter().any(|cmd| matches!(
                 cmd,
-                WorkerCommand::DeleteSyncedConditional { key, expected_id, companion: None, .. }
+                WorkerCommand::DeleteLocalSiblingConditional { key, expected_id, companion: None, .. }
                     if *key == wire_key && *expected_id == 1
             )),
             "#16185: purge must queue the conditional delete on the bundle peer queue, got {pending:?}",
