@@ -1236,9 +1236,38 @@ func (m *Manager) ResetFailover(rgID int) error {
 	// its post-hook re-check abandons the trailing SecondaryHold write instead
 	// of clobbering this reset (#5246).
 	m.failoverGen[rgID]++
+	// #19341: release any unmeasurable secondary IP-monitoring DOWN state held
+	// by the anti-ping-pong guard so an operator reset immediately restores
+	// weight and lets this node probe/reclaim.
+	m.releaseHeldUnmeasurableIPDebtsLocked(rg)
 	m.recalcWeight(rg) // restore weight from monitor state + run election
 	slog.Info("cluster: failover reset", "rg", rgID)
 	return nil
+}
+
+// releaseHeldUnmeasurableIPDebtsLocked clears any unmeasurable secondary
+// ip-monitoring DOWN state and its corresponding manager-side election debts
+// for rg so explicit operator failover / reset commands can restore weight
+// synchronously before running election (#19341). Caller MUST hold m.mu.Lock()
+// (acquires mon.mu inside m.mu, preserving the #6550 lock order).
+func (m *Manager) releaseHeldUnmeasurableIPDebtsLocked(rg *RedundancyGroupState) bool {
+	if rg == nil || m.monitor == nil {
+		return false
+	}
+	removed := m.monitor.clearHeldUnmeasurableIPDebts(rg.GroupID)
+	if len(removed) == 0 {
+		return false
+	}
+	for _, name := range removed {
+		delete(m.monitorWeights, monitorKey{rgID: rg.GroupID, iface: name})
+		for i, f := range rg.MonitorFails {
+			if f == name {
+				rg.MonitorFails = append(rg.MonitorFails[:i], rg.MonitorFails[i+1:]...)
+				break
+			}
+		}
+	}
+	return true
 }
 
 // FenceStatus returns the configured fencing action and history of fence events.
@@ -1572,6 +1601,14 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 		m.mu.Unlock()
 		return fmt.Errorf("redundancy group %d not found", rgID)
 	}
+	// #19341: for explicit operator failover requests, synchronously clear any
+	// unmeasurable secondary IP-monitoring debt held by the anti-ping-pong
+	// guard after the peer has acknowledged transfer-out so commit's election
+	// does not reject promotion on stale localWeight == 0.
+	clearedUnmeasurable := false
+	if operator {
+		clearedUnmeasurable = m.releaseHeldUnmeasurableIPDebtsLocked(rg)
+	}
 	// Preserve a local manual-failover hold until the peer has explicitly
 	// acknowledged the transfer-out request. Preflight rejection or request-send
 	// failure must not silently release the existing transfer-out state.
@@ -1589,6 +1626,8 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 		rg.manualFailoverDemotedFromPrimary = false
 		rg.ManualFailoverAt = time.Time{}
 		m.recalcWeight(rg)
+	} else if clearedUnmeasurable && !rg.forcedSecondary {
+		rg.Weight = rgWeightFromDebt(m.monitorDebtTotalLocked(rg))
 	}
 	m.mu.Unlock()
 	if err := m.commitRequestedPeerFailoverWith(rgID, reqID, admit); err != nil {
@@ -2513,6 +2552,7 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 	m.mu.Lock()
 	for _, rgID := range ids {
 		rg := m.groups[rgID]
+		clearedUnmeasurable := m.releaseHeldUnmeasurableIPDebtsLocked(rg)
 		if rg != nil && rg.ManualFailover {
 			snap := m.snapshotOperatorHoldLocked(rgID)
 			// As in the single-RG twin: the batch abort rolls the override
@@ -2527,6 +2567,8 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 			rg.manualFailoverDemotedFromPrimary = false
 			rg.ManualFailoverAt = time.Time{}
 			m.recalcWeight(rg)
+		} else if rg != nil && clearedUnmeasurable && !rg.forcedSecondary {
+			rg.Weight = rgWeightFromDebt(m.monitorDebtTotalLocked(rg))
 		}
 	}
 	m.mu.Unlock()

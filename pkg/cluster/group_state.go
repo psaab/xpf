@@ -830,6 +830,58 @@ func (m *Manager) IsPeerPrimary(rgID int) bool {
 	return false
 }
 
+// ipMonitorPeerView is a value snapshot of the local/peer election posture for
+// one RG, consulted by Monitor.releaseIPTargetState outside mon.mu (#19341).
+type ipMonitorPeerView struct {
+	localPrimary        bool
+	peerAlive           bool
+	hasPeerGroup        bool
+	peerState           NodeState
+	peerStateOverridden bool
+	peerWeight          int
+	localWouldPreempt   bool
+	hbInterval          time.Duration
+}
+
+// ipMonitorPeerSnapshot returns the peer/election posture for rgID under
+// m.mu.RLock. Monitor calls this OUTSIDE mon.mu (preserving the #6550
+// m.mu -> mon.mu lock order) when deciding whether an unmeasurable secondary
+// may release a dampened IP-monitoring DOWN state (#19341).
+func (m *Manager) ipMonitorPeerSnapshot(rgID int) ipMonitorPeerView {
+	if m == nil {
+		return ipMonitorPeerView{hbInterval: DefaultHeartbeatInterval}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	hbInterval := m.hbInterval
+	if hbInterval <= 0 {
+		hbInterval = DefaultHeartbeatInterval
+	}
+	rg, hasRG := m.groups[rgID]
+	view := ipMonitorPeerView{
+		localPrimary: hasRG && rg.State == StatePrimary,
+		peerAlive:    m.peerAlive,
+		hbInterval:   hbInterval,
+	}
+	if !m.peerAlive {
+		return view
+	}
+	pg, ok := m.peerGroups[rgID]
+	if !ok {
+		return view
+	}
+	view.hasPeerGroup = true
+	view.peerState = pg.State
+	view.peerStateOverridden = pg.StateOverriddenLocally
+	view.peerWeight = pg.Weight
+	if hasRG && rg.Preempt {
+		if rg.LocalPriority > pg.Priority || (rg.LocalPriority == pg.Priority && m.nodeID < m.peerNodeID) {
+			view.localWouldPreempt = true
+		}
+	}
+	return view
+}
+
 // PeerPrimaryRGs returns the data redundancy groups the peer currently
 // owns as primary, per the last heartbeat-advertised peer group state,
 // in ascending RG order. It reports peerAlive=false when no peer

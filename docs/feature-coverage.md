@@ -540,9 +540,22 @@ the userspace dataplane admission boundary is in
   independently-routable unbound target keeps measuring normally.
   A not-completed probe then RELEASES any dampened down
   state measured in a prior primary epoch (#16734, #19218) once its
-  dampening hold-down has elapsed, so the ip debt
-  reconciles away and the demoted node becomes promotable again after
-  upstream recovery instead of staying frozen at weight 0 for life.
+  dampening hold-down has elapsed, gated on peer posture (#19341) so a
+  shared upstream outage dead for both nodes does not ping-pong ownership:
+  while a live peer primary is also at weight 0 (#16736 both-zero
+  tie-break), at the dataplane-arm floor (weight 1), actively losing
+  weight, or still inside its initial probe-detection window, the
+  unmeasurable secondary holds its down state instead of returning to
+  weight 255 and triggering `"Peer weight 0"` (or preempt); under
+  `preempt`, a higher-priority node that suffered a local-only failure
+  also holds while the peer stays healthy rather than bouncing back onto
+  an unverified path. Once the peer is lost, transfers out
+  (`StateSecondaryHold`), stays ownerless at weight 0 past the bounded
+  grace (e.g., `kernelUpgradeHold`), recovers to healthy primary weight,
+  fails after having been confirmed healthy, or an operator issues
+  `ResetFailover` / `RequestPeerFailover`, the debt reconciles away and
+  the demoted node becomes promotable again instead of staying frozen at
+  weight 0 for life.
   Only a clean address list without the configured address, or a clean
   link-list confirmation of a missing interface, proves absence. A typed
   `LinkNotFoundError` from `LinkByName` is confirmed only by a clean

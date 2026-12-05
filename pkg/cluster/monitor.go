@@ -27,6 +27,25 @@ type monitorState struct {
 	consecutiveFail int       // consecutive polls seeing failure
 	consecutivePass int       // consecutive polls seeing success
 	holdDownUntil   time.Time // earliest allowed next state change
+
+	// Secondary-only peer observation state for unmeasurable IP-monitoring
+	// release damping (#19341). Guarded by Monitor.mu; reset whenever this
+	// node completes a measurable probe or becomes primary.
+	peerHealthyPolls     int  // consecutive unmeasurable polls seeing peer healthy PRIMARY (Weight > arm floor)
+	peerConfirmedHealthy bool // peer survived a full probe-detection window as healthy PRIMARY
+	sawPeerZeroWeight    bool // peer was observed at Weight <= 0 during this DOWN episode
+	lastPeerWeight       int  // last peer Weight observed while peer was healthy PRIMARY (for drop detection)
+	ownerlessZeroPolls   int  // consecutive polls seeing both nodes non-primary at Weight <= 0
+	unmeasurableHeld     bool // true while this DOWN target is held unmeasurable on a secondary
+}
+
+func (st *monitorState) resetSecondaryObservation() {
+	st.peerHealthyPolls = 0
+	st.peerConfirmedHealthy = false
+	st.sawPeerZeroWeight = false
+	st.lastPeerWeight = 0
+	st.ownerlessZeroPolls = 0
+	st.unmeasurableHeld = false
 }
 
 // Dampening defaults.
@@ -470,10 +489,18 @@ func (mon *Monitor) UpdateGroups(groups []*config.RedundancyGroup) {
 
 	desired := make(map[monitorKey]bool)
 	desiredRGs := make(map[int]bool)
+	desiredIP := make(map[ipMonitorKey]bool)
 	for _, rg := range groups {
 		desiredRGs[rg.ID] = true
 		for _, im := range rg.InterfaceMonitors {
 			desired[monitorKey{rgID: rg.ID, iface: im.Interface}] = true
+		}
+		if rg.IPMonitoring != nil {
+			for _, t := range rg.IPMonitoring.Targets {
+				if t != nil {
+					desiredIP[ipMonitorKey{rgID: rg.ID, address: t.Address}] = true
+				}
+			}
 		}
 	}
 	for key := range mon.ifaceState {
@@ -487,16 +514,13 @@ func (mon *Monitor) UpdateGroups(groups []*config.RedundancyGroup) {
 		}
 	}
 
-	// Purge per-RG IP-monitor state for RGs removed from config (#5990).
-	// ipDebts / ipThresholdState are keyed directly by RG id; ipState embeds
-	// the RG id in its key. Dropping every entry whose RG is no longer desired
-	// gives a same-id re-add a clean slate so reconcileRGIPDebts re-derives the
-	// debt from a fresh probe instead of no-oping against stale bookkeeping.
-	// (A KEPT RG whose ip-monitoring/targets merely changed is NOT purged here —
-	// reconcileRGIPDebts owns that per-poll and clears the obsolete per-target
-	// debt itself.)
+	// Purge per-target IP-monitor dampening state for removed RGs or removed
+	// targets on kept RGs (#5990, #19341), so removing and re-adding a target
+	// starts with fresh dampening/observation state. Per-RG ipDebts /
+	// ipThresholdState are purged only for removed RGs so reconcileRGIPDebts
+	// still observes the diff and clears obsolete target debts on kept RGs.
 	for key := range mon.ipState {
-		if !desiredRGs[key.rgID] {
+		if !desiredIP[key] {
 			delete(mon.ipState, key)
 		}
 	}
@@ -599,25 +623,38 @@ func (mon *Monitor) pollCycleMode(ctx context.Context, includeIP bool) {
 	for _, rg := range groups {
 		statuses = mon.pollInterfaceMonitors(ctx, rg, statuses)
 		if includeIP && rg.IPMonitoring != nil && len(rg.IPMonitoring.Targets) > 0 {
+			// Lazily snapshot peer posture at most ONCE per RG (strictly
+			// outside mon.mu) so every unmeasurable target in the RG sees a
+			// consistent peer view with zero split-view TOCTOU (#19341).
+			var rgPeerView ipMonitorPeerView
+			rgPeerViewLoaded := false
+			loadPeerView := func() ipMonitorPeerView {
+				if !rgPeerViewLoaded {
+					mon.beforeManagerApply()
+					rgPeerView = mon.mgr.ipMonitorPeerSnapshot(rg.ID)
+					rgPeerViewLoaded = true
+				}
+				return rgPeerView
+			}
 			for _, target := range rg.IPMonitoring.Targets {
 				res := ipResults[ipIdx]
 				task := ipTasks[ipIdx]
 				ipIdx++
 				if !res.completed {
 					if !task.canMeasure || (res.unmeasurable && (mon.mgr == nil || !mon.mgr.IsLocalPrimary(rg.ID))) {
-						// #16734 / #19218: this node cannot measure the target
+						// #16734 / #19218 / #19341: this node cannot measure the target
 						// at all (bound target without an installed
 						// matching-family secondary source, or unbound target
 						// whose non-primary WriteTo failed with an allowlisted
 						// routing/source-absence error). A DOWN state measured
-						// while primary must not stay frozen: release it (once
-						// the dampening hold-down has elapsed) so the RG debt
-						// reconciles away and the node is again promotable.
-						// Cycle-deadline / Stop aborts and non-allowlisted
-						// send errors on a measurable node arrive with
-						// canMeasure=true and unmeasurable=false and keep the
-						// #15038/#5301 neutral treatment.
-						mon.releaseIPTargetState(rg, target)
+						// while primary must not stay frozen: release it (gated
+						// on hold-down and peer posture) so the RG debt
+						// reconciles away without ping-ponging ownership during
+						// a shared outage. Cycle-deadline / Stop aborts and
+						// non-allowlisted send errors on a measurable node
+						// arrive with canMeasure=true and unmeasurable=false
+						// and keep the #15038/#5301 neutral treatment.
+						mon.releaseIPTargetState(rg, target, len(ipTasks), loadPeerView)
 					}
 					// Otherwise probe deferred or aborted this cycle
 					// (cycle deadline or Stop) — leave the dampening
@@ -1232,6 +1269,10 @@ func (mon *Monitor) updateIPTargetDampenedState(rg *config.RedundancyGroup, targ
 		state = &monitorState{}
 		mon.ipState[key] = state
 	}
+	// A completed probe means this node is actively measuring the target
+	// again; discard any secondary-only peer observation state from a prior
+	// unmeasurable epoch (#19341).
+	state.resetSecondaryObservation()
 	transitioned := mon.evaluateTransition(state, !reachable)
 	mon.mu.Unlock()
 
@@ -1241,39 +1282,290 @@ func (mon *Monitor) updateIPTargetDampenedState(rg *config.RedundancyGroup, targ
 	}
 }
 
+// dataplaneArmFloorWeight is the RG weight at the dataplane-arm / startup-sync
+// floor (maxRedundancyGroupWeight - DataplaneArmMonitorCost == 1). A peer
+// primary at or below this floor is not healthy enough to safely trigger an
+// unmeasurable secondary's release (#19341): releasing local debt to 255 would
+// immediately invoke #12164 arm-debt yield and ping-pong ownership.
+const dataplaneArmFloorWeight = maxRedundancyGroupWeight - DataplaneArmMonitorCost
+
+// peerHealthyReleasePolls returns the minimum number of consecutive
+// unmeasurable poll cycles during which a live peer must be observed as
+// healthy StatePrimary (Weight > dataplaneArmFloorWeight) before a demoted
+// secondary treats the peer as having survived its own failure-detection
+// window (#19341). Accounts for:
+//   - failThreshold primary probe cycles bounded by
+//     max(1s, waves*ipProbeReadDeadline + ipProbeCycleSlack),
+//   - 2 polls of ticker phase alignment and VIP-bringup lag,
+//   - ceil(2*hbInterval / 1s) of heartbeat propagation, and
+//   - +1 fencepost because the first secondary observation lands immediately
+//     after demotion.
+func (mon *Monitor) peerHealthyReleasePolls(numTargets int, hbInterval time.Duration) int {
+	waves := 1
+	if numTargets > 0 {
+		waves = (numTargets + ipProbeConcurrency - 1) / ipProbeConcurrency
+		if waves < 1 {
+			waves = 1
+		}
+	}
+	primaryCycle := time.Duration(waves)*ipProbeReadDeadline + ipProbeCycleSlack
+	if primaryCycle < time.Second {
+		primaryCycle = time.Second
+	}
+	primaryFailDur := time.Duration(mon.failThreshold()) * primaryCycle
+	primaryFailPolls := int((primaryFailDur + time.Second - 1) / time.Second)
+	if primaryFailPolls < 1 {
+		primaryFailPolls = 1
+	}
+	if hbInterval <= 0 {
+		hbInterval = DefaultHeartbeatInterval
+	}
+	hbPolls := int((2*hbInterval + time.Second - 1) / time.Second)
+	if hbPolls < 1 {
+		hbPolls = 1
+	}
+	// primaryFailPolls + 2 (phase/VIP-bringup lag) + hbPolls + 1 (fencepost).
+	return primaryFailPolls + 2 + hbPolls + 1
+}
+
+// ownerlessZeroReleasePolls returns the bounded grace (in 1s secondary polls)
+// to hold an unmeasurable DOWN state when both nodes report non-primary at
+// weight 0 (#19341). Allows a genuine #16736 lower-node-ID promotion to
+// StatePrimary to propagate over heartbeats before rescuing an ownerless RG
+// whose peer is held secondary (e.g., kernelUpgradeHold).
+func (mon *Monitor) ownerlessZeroReleasePolls(hbInterval time.Duration) int {
+	if hbInterval <= 0 {
+		hbInterval = DefaultHeartbeatInterval
+	}
+	hbPolls := int((2*hbInterval + time.Second - 1) / time.Second)
+	if hbPolls < 1 {
+		hbPolls = 1
+	}
+	return hbPolls + 2
+}
+
 // releaseIPTargetState drops a target's dampened DOWN state when this
-// node cannot measure the target at all (#16734, #19218). It runs on the
-// poll goroutine in Phase 3, in the same serial order as
-// updateIPTargetDampenedState, and under the same mon.mu discipline
-// (#6550): it touches only mon.ipState and makes no manager call — the
-// following reconcileRGIPDebts derives the debt removal from the
-// cleared state and replays SetMonitorWeight outside the lock. A dampened
-// DOWN state is held until its holdDownUntil timer elapses (matching
-// evaluateTransition's oscillation guard) so a preemptive primary that
-// just demoted cannot clear its debt and bounce back on the very next 1s
-// poll. Once released, the whole per-target state is dropped (not just
-// down=false) so stale fail/pass counters from the primary epoch do not
-// leak into the next primary epoch; a later measurable probe re-dampens
-// from scratch, exactly like a fresh target. No-op when no state exists.
-func (mon *Monitor) releaseIPTargetState(rg *config.RedundancyGroup, target *config.IPMonitorTarget) {
+// node cannot measure the target at all (#16734, #19218, #19341). It runs on
+// the poll goroutine in Phase 3, in the same serial order as
+// updateIPTargetDampenedState, and preserves the #6550 m.mu -> mon.mu lock
+// order by loading the per-RG ipMonitorPeerSnapshot strictly OUTSIDE mon.mu
+// (never holding both locks at once).
+func (mon *Monitor) releaseIPTargetState(rg *config.RedundancyGroup, target *config.IPMonitorTarget, totalTargets int, loadPeerView func() ipMonitorPeerView) {
 	key := ipMonitorKey{rgID: rg.ID, address: target.Address}
+
+	// Fast path under mon.mu: avoid touching Manager locks when no dampened
+	// DOWN state exists (the steady-state secondary case).
 	mon.mu.Lock()
 	st, ok := mon.ipState[key]
 	if !ok {
 		mon.mu.Unlock()
 		return
 	}
-	if st != nil && st.down && !mon.now().After(st.holdDownUntil) {
+	if st == nil || !st.down {
+		delete(mon.ipState, key)
 		mon.mu.Unlock()
 		return
 	}
-	wasDown := st != nil && st.down
-	delete(mon.ipState, key)
 	mon.mu.Unlock()
-	if wasDown {
+
+	peerView := loadPeerView()
+	requiredHealthyPolls := mon.peerHealthyReleasePolls(totalTargets, peerView.hbInterval)
+	requiredOwnerlessPolls := mon.ownerlessZeroReleasePolls(peerView.hbInterval)
+
+	mon.mu.Lock()
+	st, ok = mon.ipState[key]
+	if !ok {
+		mon.mu.Unlock()
+		return
+	}
+	if st == nil || !st.down {
+		delete(mon.ipState, key)
+		mon.mu.Unlock()
+		return
+	}
+	if peerView.localPrimary {
+		// Promoted between Phase 1 snapshot and Phase 3 apply; reset
+		// secondary-only observation state so stale history does not leak
+		// across a primary epoch.
+		st.resetSecondaryObservation()
+		mon.mu.Unlock()
+		return
+	}
+	now := mon.now()
+
+	if !peerView.peerAlive || !peerView.hasPeerGroup ||
+		(peerView.peerState == StateSecondaryHold && !peerView.peerStateOverridden) ||
+		peerView.peerState == StateDisabled ||
+		peerView.peerState == StateLost {
+		st.peerHealthyPolls = 0
+		st.ownerlessZeroPolls = 0
+		st.lastPeerWeight = 0
+		if !now.After(st.holdDownUntil) {
+			st.unmeasurableHeld = true
+			mon.mu.Unlock()
+			return
+		}
+		delete(mon.ipState, key)
+		mon.mu.Unlock()
 		slog.Info("cluster monitor: IP probe unmeasurable on this node, releasing dampened down state",
 			"rg", rg.ID, "address", target.Address)
+		return
 	}
+
+	if peerView.peerWeight <= 0 {
+		if st.peerConfirmedHealthy && now.After(st.holdDownUntil) {
+			delete(mon.ipState, key)
+			mon.mu.Unlock()
+			slog.Info("cluster monitor: IP probe unmeasurable on this node, releasing dampened down state after healthy peer failed",
+				"rg", rg.ID, "address", target.Address)
+			return
+		}
+		st.peerHealthyPolls = 0
+		st.lastPeerWeight = 0
+		st.sawPeerZeroWeight = true
+		if peerView.peerState == StatePrimary {
+			// Live #16736 both-zero owner holds primary and continues probing:
+			// hold indefinitely so this unmeasurable secondary cannot bounce
+			// ownership via "Peer weight 0".
+			st.ownerlessZeroPolls = 0
+			st.unmeasurableHeld = true
+			mon.mu.Unlock()
+			return
+		}
+		// Both nodes are non-primary at weight 0 (ownerless, e.g., peer in
+		// kernelUpgradeHold advertising StateSecondary/Weight=0). Wait a
+		// bounded grace so a genuine #16736 lower-node-ID promotion wins
+		// first, then release once hold-down has elapsed.
+		if st.ownerlessZeroPolls < requiredOwnerlessPolls {
+			st.ownerlessZeroPolls++
+		}
+		if st.ownerlessZeroPolls < requiredOwnerlessPolls || !now.After(st.holdDownUntil) {
+			st.unmeasurableHeld = true
+			mon.mu.Unlock()
+			return
+		}
+		delete(mon.ipState, key)
+		mon.mu.Unlock()
+		slog.Info("cluster monitor: IP probe unmeasurable on this node, releasing dampened down state for ownerless zero-weight RG",
+			"rg", rg.ID, "address", target.Address)
+		return
+	}
+
+	st.ownerlessZeroPolls = 0
+
+	if peerView.peerState != StatePrimary {
+		st.peerHealthyPolls = 0
+		st.lastPeerWeight = 0
+		st.unmeasurableHeld = true
+		mon.mu.Unlock()
+		return
+	}
+
+	if peerView.peerWeight <= dataplaneArmFloorWeight {
+		if st.peerConfirmedHealthy && now.After(st.holdDownUntil) {
+			delete(mon.ipState, key)
+			mon.mu.Unlock()
+			slog.Info("cluster monitor: IP probe unmeasurable on this node, releasing dampened down state after healthy peer dropped to arm floor",
+				"rg", rg.ID, "address", target.Address)
+			return
+		}
+		st.peerHealthyPolls = 0
+		st.lastPeerWeight = peerView.peerWeight
+		st.unmeasurableHeld = true
+		mon.mu.Unlock()
+		return
+	}
+
+	// If peer weight decreased since the last observation (e.g., staggered
+	// multi-target degradation 255 -> 127 -> 0), reset confirmation so the
+	// peer gets a fresh detection window before this secondary can release.
+	if st.lastPeerWeight > 0 && peerView.peerWeight < st.lastPeerWeight {
+		st.peerHealthyPolls = 0
+		st.lastPeerWeight = peerView.peerWeight
+		st.unmeasurableHeld = true
+		mon.mu.Unlock()
+		return
+	}
+	st.lastPeerWeight = peerView.peerWeight
+
+	if st.peerHealthyPolls < requiredHealthyPolls {
+		st.peerHealthyPolls++
+	}
+	if st.peerHealthyPolls < requiredHealthyPolls || !now.After(st.holdDownUntil) {
+		st.unmeasurableHeld = true
+		mon.mu.Unlock()
+		return
+	}
+	if !st.sawPeerZeroWeight || peerView.peerWeight >= maxRedundancyGroupWeight {
+		st.peerConfirmedHealthy = true
+	}
+
+	if peerView.localWouldPreempt && (!st.sawPeerZeroWeight || peerView.peerWeight < maxRedundancyGroupWeight) {
+		st.unmeasurableHeld = true
+		mon.mu.Unlock()
+		return
+	}
+
+	delete(mon.ipState, key)
+	mon.mu.Unlock()
+	slog.Info("cluster monitor: IP probe unmeasurable on this node, releasing dampened down state",
+		"rg", rg.ID, "address", target.Address)
+}
+
+// clearHeldUnmeasurableIPDebts drops any ipState entries for rgID that are
+// currently held unmeasurable on this secondary (st.unmeasurableHeld),
+// reconciles mon.ipDebts[rgID] / mon.ipThresholdState[rgID] under mon.mu,
+// and returns the manager-side monitor debt names that were removed so the
+// caller (holding m.mu) can clear them from m.monitorWeights and
+// rg.MonitorFails without re-entering m.mu (#6550, #19341).
+func (mon *Monitor) clearHeldUnmeasurableIPDebts(rgID int) []string {
+	if mon == nil {
+		return nil
+	}
+	mon.mu.Lock()
+	defer mon.mu.Unlock()
+
+	clearedAny := false
+	for key, st := range mon.ipState {
+		if key.rgID == rgID && st != nil && st.unmeasurableHeld {
+			delete(mon.ipState, key)
+			clearedAny = true
+		}
+	}
+	if !clearedAny {
+		return nil
+	}
+
+	var rgCfg *config.RedundancyGroup
+	for _, g := range mon.groups {
+		if g != nil && g.ID == rgID {
+			rgCfg = g
+			break
+		}
+	}
+	var desired map[string]int
+	if rgCfg != nil {
+		desired = mon.desiredRGIPDebts(rgCfg)
+	}
+
+	installed := mon.ipDebts[rgID]
+	if installed == nil {
+		return nil
+	}
+	var removed []string
+	for name := range installed {
+		if _, ok := desired[name]; ok {
+			continue
+		}
+		delete(installed, name)
+		removed = append(removed, name)
+	}
+	if len(installed) == 0 {
+		delete(mon.ipDebts, rgID)
+	}
+	_, aggInstalled := installed[ipAggregateMonitorName]
+	mon.ipThresholdState[rgID] = aggInstalled
+	return removed
 }
 
 // ipAggregateMonitorName is the per-RG monitor name under which the aggregate
