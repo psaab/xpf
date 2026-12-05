@@ -26,6 +26,7 @@ func TestEveryDenialSiteIsBounded9042(t *testing.T) {
 	sites := []struct{ file, fn string }{
 		{"../grpcapi/authz.go", "denyRPC"},
 		{"../grpcapi/fabric_auth.go", "checkFabricAuthRequest"},
+		{"../grpcapi/fabric_auth.go", "logFabricDenial"},
 		{"../grpcapi/server.go", "fabricAllowlistUnaryInterceptor"},
 		{"../grpcapi/server.go", "fabricAllowlistStreamInterceptor"},
 		{"../grpcapi/server_diag_monitor.go", "MonitorInterface"},
@@ -79,7 +80,7 @@ func TestDenialSiteCountIsPinned9042(t *testing.T) {
 		}
 	}
 	sort.Strings(found)
-	const want = 8
+	const want = 9
 	if len(found) != want {
 		t.Errorf("#9042: %d denyaudit.Note call sites, want %d:\n  %s\n\n"+
 			"GREW: a new denial site was added — confirm it is on a per-request path and "+

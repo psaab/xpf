@@ -174,6 +174,56 @@ MaxConnectionAge an in-flight stream gets the grace window; the peer proxy
 re-dials per operation). Bare `&Server{}` fixtures have a nil gate and keep
 unwrapped listeners, mirroring the REST gate (#16081).
 
+**Fabric pre-body auth, header-list, receive-size, stream-cap, and body-timeout bounds (#19221).**
+In `grpc-go`, `processUnaryRPC` calls `recvAndDecompress` (granting a stream
+`WINDOW_UPDATE` up to `MaxRecvMsgSize` and buffering all `DATA` frames with no
+timeout unless the client sent `grpc-timeout`) BEFORE invoking unary
+interceptors, and `operateHeaders` defaults `MaxHeaderListSize` to 16 MiB
+before `InTapHandle` runs. Reusing the primary listener's 16 MiB
+`maxRecvMsgSize` (only needed for `Load`, which the fabric allowlist never
+permits), 256 `maxConcurrentStreams`, and default 16 MiB header-list cap
+without an `InTapHandle` let any unauthenticated on-segment host pin up to
+`28 × 256 × 16 MiB ≈ 112 GiB` of body bytes (and `~14 GiB` of header metadata)
+pre-auth across the #16478 non-peer connection pool. `buildFabricServer`
+(`fabric_preauth_19221.go`) closes this residual with three layers:
+
+- **Fabric-specific transport limits:**
+  `grpc.MaxHeaderListSize(fabricMaxHeaderListSize)` (`16 KiB`, down from
+  grpc-go's 16 MiB default — oversized header blocks are truncated and
+  `RST_STREAM`ed with `FRAME_SIZE_ERROR` in `operateHeaders` before metadata
+  allocation or `InTapHandle`), `grpc.MaxRecvMsgSize(fabricMaxRecvMsgSize)`
+  (`64 KiB`, >60× above the largest allowlisted fabric request — all 8
+  allowlisted request protobufs are small filter/action/status messages <1 KiB;
+  outbound `MaxSendMsgSize` stays at `17 MiB` so large peer `GetSessions` /
+  `ShowText` replies are unaffected), and
+  `grpc.MaxConcurrentStreams(fabricMaxConcurrentStreams)` (`32`, down from
+  `256`).
+- **Pre-body `grpc.InTapHandle` (`fabricInTapHandle`):** runs on HTTP/2
+  `HEADERS` before stream creation or any body buffering. Body-independent auth
+  checks run FIRST (unkeyed non-`GetStatus` #10698, tokenless calls when
+  enforcement is armed or outside read-only rollout grace, syntactically
+  malformed tokens, and invalid HMAC tokens for `GetStatus` and
+  `MonitorInterface` whose signed digest is always the empty request digest ->
+  `Unauthenticated`). Next, for syntactically valid tokens, the method-level
+  allowlist rejects disallowed methods (`Load`, `Commit`, non-allowlisted
+  streams, etc.) with `PermissionDenied` before any body byte is buffered (an
+  explicit pre-body ordering tradeoff documented here and in `server.go` so a
+  forged 64-hex token cannot force body buffering on disallowed methods);
+  post-body `fabricAuthUnaryInterceptor` -> `fabricAllowlistUnaryInterceptor`
+  continue to enforce full request-digest HMAC verification, single-use
+  mutation replay protection, and decoded-request filtering. All pre-body
+  rejections route through rate-limited `denyaudit` logging (`logFabricDenial`)
+  with fixed bounded keys.
+- **Disarmable pre-body receive timeout (`fabricBodyReceiveTimeout = 5s`):**
+  attached in `fabricInTapHandle` so any stream stalling before its initial
+  request body arrives is aborted with `codes.DeadlineExceeded`. Disarmed on
+  entry to `fabricAuthUnaryInterceptor` (after `recvAndDecompress`) and after
+  `MonitorInterface`'s first `RecvMsg`, propagating any already-fired timeout
+  error so a raced timeout cannot consume a mutation replay nonce or run a
+  handler, while long-running legitimate unary handlers (e.g. 46s proxied
+  `cluster-failover`) and long-lived `MonitorInterface` streams keep their full
+  lifetime.
+
 **Forwarded failover proxy budget (#15081, #16432, #19033).** `proxyPeerSystemAction` keeps
 the historical 5s deadline for ordinary forwarded actions, but a forwarded
 node-targeted cluster failover (`cluster-failover:<rg>:node<n>` /
@@ -1226,12 +1276,14 @@ contract.
   exists, so the allowlist cannot rot into a record of things that used
   to be true.
 
-  Both `grpc.NewServer` builders also set
-  `grpc.MaxConcurrentStreams(maxConcurrentStreams)` = 256 (#6552).
-  grpc-go's server default is UNLIMITED streams per connection, which is
-  the multiplier that turns a per-request cost into an amplification;
-  256 is far above real operator load (low tens, single-digit long-lived
-  streams), so it is a runaway ceiling rather than a throttle.
+  `buildPrimaryServer` sets `grpc.MaxConcurrentStreams(maxConcurrentStreams)`
+  = 256 (#6552); `buildFabricServer` tightens the network-exposed fabric
+  listener to `fabricMaxConcurrentStreams` = 32 alongside
+  `fabricMaxRecvMsgSize` = 64 KiB and `fabricMaxHeaderListSize` = 16 KiB
+  (#19221). grpc-go's server default is UNLIMITED streams per connection, which
+  is the multiplier that turns a per-request cost into an amplification; 256
+  (primary) and 32 (fabric) sit far above real operator/peer load, so they act
+  as runaway ceilings rather than throttles.
 
   Both builders set `grpc.MaxSendMsgSize(maxSendMsgSize)` to 17 MiB, matching
   the CLI's 16 MiB configuration ceiling plus 1 MiB framing headroom. Unary
