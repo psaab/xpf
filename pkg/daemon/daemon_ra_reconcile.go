@@ -52,7 +52,9 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	// RA while the daemon is in bootstrap. Entry sets this gate before taking
 	// the same mutex to withdraw, so an in-flight reconcile finishes before
 	// the final withdrawal and no later periodic pass can recreate its senders.
-	if d.inBootstrap() {
+	// #19357: likewise refuse once shutdown has latched directVIPShuttingDown
+	// so an in-flight watcher cannot recreate RA senders across ra-stop.
+	if d.inBootstrap() || d.directVIPShuttingDown.Load() {
 		return
 	}
 
@@ -92,6 +94,9 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 		return
 	}
 
+	if d.directVIPShuttingDown.Load() {
+		return
+	}
 	if err := apply(desired); err != nil {
 		slog.Warn("ra: cluster RA reconcile failed; will retry",
 			"reason", reason, "err", err)
