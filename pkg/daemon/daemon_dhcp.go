@@ -602,32 +602,75 @@ func (d *Daemon) relayRefRGIndexFor(cfg *config.Config) *config.RefRGIndex {
 	return d.relayRefRGIndex
 }
 
+// lookupRGState returns the rgStateMachine for rgID without creating one.
+// Per-packet read-only gates (relayMasterGateOpen) use this rather than
+// getOrCreateRGState so probing an uninitialized, unconfigured, or invalid RG
+// never inserts a ghost entry into d.rgStates that would leak into
+// reconcileRGState or rgForwardingStatus.
+func (d *Daemon) lookupRGState(rgID int) *rgStateMachine {
+	d.rgStatesMu.RLock()
+	s := d.rgStates[rgID]
+	d.rgStatesMu.RUnlock()
+	return s
+}
+
 // relayMasterGateOpen reports whether THIS node may relay client requests
-// received on ifaceName right now (#2456). It is installed on the DHCP relay
-// Manager via SetMasterGate and read PER PACKET, so it reflects live VRRP/
-// cluster master state and a backup→master failover is followed immediately
-// with no relay restart.
+// received on ifaceName right now (#2456, #19212). It is installed on the DHCP
+// relay Manager via SetMasterGate and read PER PACKET, so it reflects live
+// VRRP/cluster master state and a backup→master failover is followed
+// immediately with no relay restart.
 //
 // Decision (mirrors the DDNS per-RG writer gate, ddnsReconcileOptions):
 //   - Standalone (d.cluster == nil): always relay.
 //   - Interface not RG-owned (RG 0): always relay — a non-HA segment is not a
 //     duplicate-relay hazard.
-//   - RG-owned: relay IFF this node is currently MASTER for that RG
-//     (isRethMasterState reads the live rgStateMachine, the SAME source the
-//     DHCP server / DDNS gates use).
+//   - Invalid negative RG (rg < 0 from a tolerant-loaded config): fail closed.
+//   - RG-owned in non-VRRP cluster modes (!cfg.Chassis.Cluster.UsesRethVRRP(),
+//     i.e. default private-rg-election and explicit no-reth-vrrp, #19212):
+//     zero RETH VRRP instances exist on either node, so AllVRRPMaster() is
+//     permanently false. Gate on live cluster RG ownership
+//     (clusterRGOwnership / LocalGroupPrimary), falling back to a read-only
+//     rgStateMachine.IsActive() lookup when the cluster manager does not track
+//     rg, while failing closed whenever a kernel-upgrade hold is armed on
+//     either the cluster manager or the RG state machine.
+//   - RG-owned in legacy RETH VRRP mode (UsesRethVRRP() == true) or without a
+//     compiled cluster stanza (cfg.Chassis.Cluster == nil): relay IFF all RETH
+//     VRRP instances for that RG are MASTER (read-only AllVRRPMaster() lookup).
 //
-// On a BACKUP node for the relay's RG the gate is CLOSED, so the relay drops
-// the client broadcast instead of forwarding a duplicate upstream.
+// On a BACKUP or held node for the relay's RG the gate is CLOSED, so the relay
+// drops the client broadcast instead of forwarding a duplicate upstream.
 func (d *Daemon) relayMasterGateOpen(ifaceName string) bool {
 	if d.cluster == nil {
 		return true
 	}
-	cfg := d.store.ActiveConfig()
+	var cfg *config.Config
+	if d.store != nil {
+		cfg = d.store.ActiveConfig()
+	}
 	rg, owned := d.relayRefRGIndexFor(cfg).Lookup(ifaceName)
 	if !owned || rg == 0 {
 		return true
 	}
-	return d.isRethMasterState(rg)
+	if rg < 0 {
+		return false
+	}
+	if cfg != nil && cfg.Chassis.Cluster != nil && !cfg.Chassis.Cluster.UsesRethVRRP() {
+		if d.cluster.KernelUpgradeHeld() {
+			return false
+		}
+		switch d.clusterRGOwnership(rg) {
+		case rgOwnershipOwner:
+			s := d.lookupRGState(rg)
+			return s == nil || !s.KernelUpgradeHeld()
+		case rgOwnershipNotOwner:
+			return false
+		default:
+			s := d.lookupRGState(rg)
+			return s != nil && s.IsActive()
+		}
+	}
+	s := d.lookupRGState(rg)
+	return s != nil && s.AllVRRPMaster()
 }
 
 // stripCIDR removes the /prefix from a CIDR string, returning just the IP.
