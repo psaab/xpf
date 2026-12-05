@@ -70,6 +70,167 @@ const (
 // misleading fence timeout.
 var ErrFailoverSuperseded = errors.New("failover superseded by concurrent reset; no transfer performed")
 
+// ErrRemoteTransferOutAborted is returned by ManualFailoverForRemoteTransfer,
+// ManualFailoverBatchForRemoteTransfer, and ManualFailoverOwnerless when
+// AbortRemoteTransferOut{,Batch} for the same reqID arrived before the
+// demotion committed (either before the request entered Manager due to
+// unordered receive goroutines, or while the owner-side pre-hook was running)
+// (#19344). Returning an error prevents demotion, prevents arming a lease for
+// the dead reqID, and prevents handleRemoteFailover{,Batch} from sending
+// failoverAckApplied.
+var ErrRemoteTransferOutAborted = errors.New("remote transfer-out aborted by requester before demotion")
+
+const (
+	// DefaultPreAbortedRemoteTransferOutTTL bounds how long an unleased,
+	// non-in-flight AbortRemoteTransferOut reqID is remembered per RG so a
+	// goroutine-reordered request arriving after its abort is fast-rejected
+	// without running the pre-hook or demoting (#19344). Sized well above the
+	// worst-case 60s demotion peer barrier + retries.
+	DefaultPreAbortedRemoteTransferOutTTL = 5 * time.Minute
+
+	// maxPreAbortedRemoteTransferOutPerRG caps remembered orphan/early aborts
+	// per RG so a flood of unknown reqIDs stays strictly O(1) in memory.
+	maxPreAbortedRemoteTransferOutPerRG = 64
+)
+
+// inFlightRemoteTransfer tracks one active remote transfer-out holding an RG's
+// failoverInProgress reservation while its pre-hook runs unlocked (#19344).
+// Stored by pointer so AbortRemoteTransferOut can latch aborted=true under
+// m.mu without risking eviction or TTL expiry during a long barrier wait.
+type inFlightRemoteTransfer struct {
+	owner   uint64
+	reqID   uint64
+	aborted bool
+}
+
+// preAbortedRemoteTransferOutEntry records one early/orphan
+// AbortRemoteTransferOut(rgID, reqID) arrival before the request entered
+// Manager (#19344).
+type preAbortedRemoteTransferOutEntry struct {
+	reqID     uint64
+	expiresAt time.Time
+}
+
+// SetPreAbortedRemoteTransferOutTTLForTesting overrides the TTL of remembered
+// pre-arrival AbortRemoteTransferOut entries for deterministic unit tests.
+func (m *Manager) SetPreAbortedRemoteTransferOutTTLForTesting(d time.Duration) {
+	m.mu.Lock()
+	m.preAbortedRemoteTransferOutTTL = d
+	m.mu.Unlock()
+}
+
+func (m *Manager) preAbortedRemoteTransferOutTTLLocked() time.Duration {
+	if m.preAbortedRemoteTransferOutTTL > 0 {
+		return m.preAbortedRemoteTransferOutTTL
+	}
+	return DefaultPreAbortedRemoteTransferOutTTL
+}
+
+func (m *Manager) prunePreAbortedRemoteTransferOutLocked(rgID int, now time.Time) {
+	entries := m.preAbortedRemoteTransferOut[rgID]
+	if len(entries) == 0 {
+		return
+	}
+	keep := entries[:0]
+	for _, e := range entries {
+		if now.Before(e.expiresAt) {
+			keep = append(keep, e)
+		}
+	}
+	clear(entries[len(keep):])
+	if len(keep) == 0 {
+		delete(m.preAbortedRemoteTransferOut, rgID)
+		return
+	}
+	m.preAbortedRemoteTransferOut[rgID] = keep
+}
+
+func (m *Manager) recordPreAbortedRemoteTransferOutLocked(rgID int, reqID uint64, now time.Time) {
+	if reqID == 0 {
+		return
+	}
+	if m.preAbortedRemoteTransferOut == nil {
+		m.preAbortedRemoteTransferOut = make(map[int][]preAbortedRemoteTransferOutEntry)
+	}
+	m.prunePreAbortedRemoteTransferOutLocked(rgID, now)
+	expiresAt := now.Add(m.preAbortedRemoteTransferOutTTLLocked())
+	entries := m.preAbortedRemoteTransferOut[rgID]
+	for i := range entries {
+		if entries[i].reqID == reqID {
+			copy(entries[i:], entries[i+1:])
+			entries[len(entries)-1] = preAbortedRemoteTransferOutEntry{reqID: reqID, expiresAt: expiresAt}
+			m.preAbortedRemoteTransferOut[rgID] = entries
+			return
+		}
+	}
+	if len(entries) >= maxPreAbortedRemoteTransferOutPerRG {
+		drop := len(entries) - maxPreAbortedRemoteTransferOutPerRG + 1
+		copy(entries, entries[drop:])
+		clear(entries[len(entries)-drop:])
+		entries = entries[:len(entries)-drop]
+	}
+	entries = append(entries, preAbortedRemoteTransferOutEntry{reqID: reqID, expiresAt: expiresAt})
+	m.preAbortedRemoteTransferOut[rgID] = entries
+}
+
+func (m *Manager) consumePreAbortedRemoteTransferOutLocked(rgID int, reqID uint64, now time.Time) bool {
+	if reqID == 0 {
+		return false
+	}
+	m.prunePreAbortedRemoteTransferOutLocked(rgID, now)
+	entries := m.preAbortedRemoteTransferOut[rgID]
+	for i := range entries {
+		if entries[i].reqID == reqID {
+			copy(entries[i:], entries[i+1:])
+			entries[len(entries)-1] = preAbortedRemoteTransferOutEntry{}
+			entries = entries[:len(entries)-1]
+			if len(entries) == 0 {
+				delete(m.preAbortedRemoteTransferOut, rgID)
+			} else {
+				m.preAbortedRemoteTransferOut[rgID] = entries
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) consumeAnyPreAbortedRemoteTransferOutLocked(rgIDs []int, reqID uint64, now time.Time) bool {
+	if reqID == 0 {
+		return false
+	}
+	aborted := false
+	for _, rgID := range rgIDs {
+		if m.consumePreAbortedRemoteTransferOutLocked(rgID, reqID, now) {
+			aborted = true
+		}
+	}
+	return aborted
+}
+
+func (m *Manager) registerInFlightRemoteTransferLocked(rgID int, owner, reqID uint64) *inFlightRemoteTransfer {
+	if m.inFlightRemoteTransferOut == nil {
+		m.inFlightRemoteTransferOut = make(map[int]*inFlightRemoteTransfer)
+	}
+	entry := &inFlightRemoteTransfer{owner: owner, reqID: reqID}
+	m.inFlightRemoteTransferOut[rgID] = entry
+	return entry
+}
+
+func (m *Manager) isInFlightRemoteTransferAborted(entries []*inFlightRemoteTransfer) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, e := range entries {
+		if e != nil && e.aborted {
+			return true
+		}
+	}
+	return false
+}
+
 func (o FailoverOutcome) String() string {
 	if o == FailoverSuperseded {
 		return "superseded"
@@ -185,7 +346,11 @@ func (m *Manager) reserveLocked(reserveIDs, snapshotIDs []int, checkActive, supe
 // reservation. Caller must hold m.mu.
 func (m *Manager) releaseReservationLocked(r *failoverReservation) {
 	for _, rgID := range r.ids {
-		m.releaseFailoverLocked(rgID, r.owners[rgID])
+		owner := r.owners[rgID]
+		m.releaseFailoverLocked(rgID, owner)
+		if cur := m.inFlightRemoteTransferOut[rgID]; cur != nil && cur.owner == owner {
+			delete(m.inFlightRemoteTransferOut, rgID)
+		}
 	}
 }
 
@@ -193,7 +358,10 @@ func (m *Manager) releaseReservationLocked(r *failoverReservation) {
 // logName is "manual failover" or "manual failover batch" (ForceSecondary
 // passes "manual failover", preserving its members' per-RG wording).
 // Call WITHOUT m.mu: the barrier waits on a peer round trip.
-func (m *Manager) runPreHook(ids []int, logName string) error {
+// When shouldAbort is non-nil and returns true (e.g. a remote transfer-out
+// received AbortRemoteTransferOut while waiting), runPreHook stops early
+// without running retries or remaining batch members (#19344).
+func (m *Manager) runPreHook(ids []int, logName string, shouldAbort func() bool) error {
 	m.mu.Lock()
 	preHook := m.preManualFailoverFn
 	retryTimeout := m.preManualFailoverRetryTimeout
@@ -203,9 +371,18 @@ func (m *Manager) runPreHook(ids []int, logName string) error {
 		return nil
 	}
 	for _, rgID := range ids {
+		if shouldAbort != nil && shouldAbort() {
+			return ErrRemoteTransferOutAborted
+		}
 		deadline := time.Now().Add(retryTimeout)
 		for attempts := 1; ; attempts++ {
+			if shouldAbort != nil && shouldAbort() {
+				return ErrRemoteTransferOutAborted
+			}
 			if err := preHook(rgID); err != nil {
+				if shouldAbort != nil && shouldAbort() {
+					return ErrRemoteTransferOutAborted
+				}
 				if !IsRetryablePreFailoverError(err) {
 					return fmt.Errorf("pre-failover prepare for redundancy group %d: %w", rgID, err)
 				}
@@ -318,7 +495,25 @@ func (m *Manager) ManualFailover(rgID int) (FailoverOutcome, error) {
 			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
 		}
 		return nil
-	}, nil, nil)
+	}, nil, nil, 0, false)
+}
+
+// ManualFailoverForRemoteTransfer serves a peer's remote transfer-out request
+// reqID for rgID (#19344). It fast-rejects requests already pre-aborted before
+// entry, tracks the in-flight request while runPreHook runs unlocked, and
+// atomically verifies no abort arrived, demotes to SecondaryHold, and arms the
+// #5079 auto-restore lease under one m.mu hold so AbortRemoteTransferOut can
+// never land in a pre-lease gap and be dropped as a no-op.
+func (m *Manager) ManualFailoverForRemoteTransfer(rgID int, reqID uint64) (FailoverOutcome, error) {
+	if m.UnkeyedAuthorityExpired() {
+		return FailoverApplied, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
+	}
+	return m.manualFailoverWithConfirm(rgID, func(rg *RedundancyGroupState, now time.Time) error {
+		if rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(now) {
+			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
+		}
+		return nil
+	}, nil, nil, reqID, true)
 }
 
 // ErrMastershipChanged is returned by ManualFailoverIfMastership when the
@@ -402,7 +597,7 @@ func (m *Manager) ManualFailoverIfMastership(rgID int, gen uint64) (FailoverOutc
 			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
 		}
 		return nil
-	}, nil, nil)
+	}, nil, nil, 0, false)
 }
 
 // ManualFailoverIfMastershipWithConfirm is ManualFailoverIfMastership extended
@@ -427,7 +622,7 @@ func (m *Manager) ManualFailoverIfMastershipWithConfirm(rgID int, gen uint64, co
 			return fmt.Errorf("%w (redundancy group %d)", ErrDualActiveHoldActive, rgID)
 		}
 		return nil
-	}, nil, confirm)
+	}, nil, confirm, 0, false)
 }
 
 func (m *Manager) dualActiveHoldDurationLocked() time.Duration {
@@ -610,18 +805,25 @@ func (m *Manager) ReleaseDualActiveTakeoverPrimary(rgID int, token uint64) bool 
 // beforeHold, when set, runs in that same critical section after the lease is
 // cleared and before the hold is written, so it sees the RG as it was.
 func (m *Manager) manualFailoverWith(rgID int, admit func(rg *RedundancyGroupState, now time.Time) error, beforeHold func(rg *RedundancyGroupState)) (FailoverOutcome, error) {
-	return m.manualFailoverWithConfirm(rgID, admit, beforeHold, nil)
+	return m.manualFailoverWithConfirm(rgID, admit, beforeHold, nil, 0, false)
 }
 
-func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyGroupState, now time.Time) error, beforeHold func(rg *RedundancyGroupState), confirm func() error) (FailoverOutcome, error) {
+func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyGroupState, now time.Time) error, beforeHold func(rg *RedundancyGroupState), confirm func() error, remoteReqID uint64, remoteTransfer bool) (FailoverOutcome, error) {
 	m.mu.Lock()
 	if m.UnkeyedAuthorityExpired() {
 		m.mu.Unlock()
 		return FailoverApplied, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
 	}
+	nowStart := time.Now()
+	if remoteTransfer && m.consumePreAbortedRemoteTransferOutLocked(rgID, remoteReqID, nowStart) {
+		m.mu.Unlock()
+		slog.Info("cluster: remote transfer-out rejected; already aborted before pre-hook (#19344)",
+			"rg", rgID, "req_id", remoteReqID)
+		return FailoverApplied, fmt.Errorf("%w (redundancy group %d, req_id %d)", ErrRemoteTransferOutAborted, rgID, remoteReqID)
+	}
 	if admit != nil {
 		if rg, ok := m.groups[rgID]; ok {
-			if err := admit(rg, time.Now()); err != nil {
+			if err := admit(rg, nowStart); err != nil {
 				m.mu.Unlock()
 				return FailoverApplied, err
 			}
@@ -632,6 +834,10 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 		m.mu.Unlock()
 		return FailoverApplied, rerr
 	}
+	var inFlight *inFlightRemoteTransfer
+	if remoteTransfer {
+		inFlight = m.registerInFlightRemoteTransferLocked(rgID, resv.owners[rgID], remoteReqID)
+	}
 	// #18715: the operator epoch moves once the command is admitted (it won
 	// the reservation), not before: a command refused at admission has no
 	// side effects.
@@ -639,15 +845,26 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 	staleFn := m.peerConfigStaleFn
 	m.mu.Unlock()
 
+	released := false
+	defer func() {
+		if !released {
+			m.mu.Lock()
+			m.releaseReservationLocked(resv)
+			m.mu.Unlock()
+		}
+	}()
+
 	// #9569: this demotes the local node, so the peer is what gets promoted.
 	if err := peerConfigStaleRefusal(staleFn, fmt.Sprintf("manual failover of redundancy group %d", rgID)); err != nil {
-		m.mu.Lock()
-		m.releaseReservationLocked(resv)
-		m.mu.Unlock()
 		return FailoverApplied, err
 	}
 
-	preHookErr := m.runPreHook([]int{rgID}, "manual failover")
+	var shouldAbort func() bool
+	if inFlight != nil {
+		entries := []*inFlightRemoteTransfer{inFlight}
+		shouldAbort = func() bool { return m.isInFlightRemoteTransferAborted(entries) }
+	}
+	preHookErr := m.runPreHook([]int{rgID}, "manual failover", shouldAbort)
 
 	var confirmErr error
 	var confirmElapsed time.Duration
@@ -657,6 +874,8 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 		var earlyErr error
 		var earlySuperseded bool
 		switch {
+		case inFlight != nil && inFlight.aborted:
+			earlyErr = fmt.Errorf("%w (redundancy group %d, req_id %d)", ErrRemoteTransferOutAborted, rgID, remoteReqID)
 		case len(missing) > 0 || changedSet:
 			earlyErr = fmt.Errorf("redundancy group %d not found", rgID)
 		case len(superseded) > 0:
@@ -669,6 +888,7 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 		}
 		if earlyErr != nil || earlySuperseded {
 			m.releaseReservationLocked(resv)
+			released = true
 			m.mu.Unlock()
 			if earlySuperseded {
 				slog.Info("cluster: manual failover superseded by reset before confirmation, abandoning", "rg", rgID)
@@ -684,8 +904,18 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	defer m.releaseReservationLocked(resv)
+	defer func() {
+		m.releaseReservationLocked(resv)
+		released = true
+	}()
 
+	// #19344: if AbortRemoteTransferOut landed while runPreHook (or confirm)
+	// ran unlocked, abort without demoting or arming any lease.
+	if inFlight != nil && inFlight.aborted {
+		slog.Info("cluster: remote transfer-out aborted during pre-hook; keeping owner state unchanged (#19344)",
+			"rg", rgID, "req_id", remoteReqID)
+		return FailoverApplied, fmt.Errorf("%w (redundancy group %d, req_id %d)", ErrRemoteTransferOutAborted, rgID, remoteReqID)
+	}
 	if preHookErr != nil {
 		return FailoverApplied, preHookErr
 	}
@@ -716,8 +946,9 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 		return FailoverSuperseded, nil
 	}
 	rg := m.groups[rgID]
+	now := time.Now()
 	if admit != nil {
-		if err := admit(rg, time.Now()); err != nil {
+		if err := admit(rg, now); err != nil {
 			return FailoverApplied, err
 		}
 	}
@@ -740,8 +971,14 @@ func (m *Manager) manualFailoverWithConfirm(rgID int, admit func(rg *RedundancyG
 	rg.transferCommitRolePinned = false
 	rg.ManualFailover = true
 	rg.manualFailoverDemotedFromPrimary = oldState == StatePrimary
-	rg.ManualFailoverAt = time.Now()
+	rg.ManualFailoverAt = now
 	m.setLocalRGStateLocked(rg, StateSecondaryHold)
+	if remoteTransfer {
+		// #19344: arm the #5079 auto-restore lease atomically inside the same
+		// m.mu hold that installs SecondaryHold, eliminating any pre-lease
+		// window where AbortRemoteTransferOut could be dropped as a no-op.
+		m.armRemoteTransferOutLeaseLocked([]int{rgID}, remoteReqID, now)
+	}
 	rg.FailoverCount++
 	if oldState != rg.State {
 		m.sendEvent(rg.GroupID, oldState, rg.State, "Manual failover")
@@ -810,7 +1047,7 @@ func (m *Manager) ForceSecondary() error {
 		m.mu.Unlock()
 	}()
 
-	if err := m.runPreHook(ids, "manual failover"); err != nil {
+	if err := m.runPreHook(ids, "manual failover", nil); err != nil {
 		return err
 	}
 
@@ -1544,7 +1781,20 @@ func (m *Manager) SetRemoteTransferOutLeaseDuration(d time.Duration) {
 func (m *Manager) ArmRemoteTransferOutLease(rgIDs []int, reqID uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	until := time.Now().Add(m.remoteTransferOutLease)
+	m.armRemoteTransferOutLeaseLocked(rgIDs, reqID, time.Now())
+}
+
+func (m *Manager) armRemoteTransferOutLeaseLocked(rgIDs []int, reqID uint64, now time.Time) {
+	if m.remoteTransferOutLeaseUntil == nil {
+		m.remoteTransferOutLeaseUntil = make(map[int]time.Time)
+	}
+	if m.remoteTransferOutLeaseReqID == nil {
+		m.remoteTransferOutLeaseReqID = make(map[int]uint64)
+	}
+	if m.remoteTransferOutLeaseChannel == nil {
+		m.remoteTransferOutLeaseChannel = make(map[int]transferChannelBinding)
+	}
+	until := now.Add(m.remoteTransferOutLease)
 	for _, rgID := range rgIDs {
 		rg, ok := m.groups[rgID]
 		if !ok || !rg.ManualFailover {
@@ -1553,9 +1803,6 @@ func (m *Manager) ArmRemoteTransferOutLease(rgIDs []int, reqID uint64) {
 		m.remoteTransferOutLeaseUntil[rgID] = until
 		m.remoteTransferOutLeaseReqID[rgID] = reqID
 		delete(m.remoteTransferOutLeaseAcked, rgID)
-		if m.remoteTransferOutLeaseChannel == nil {
-			m.remoteTransferOutLeaseChannel = make(map[int]transferChannelBinding)
-		}
 		binding := m.captureTransferChannelLocked()
 		m.remoteTransferOutLeaseChannel[rgID] = binding
 		slog.Info("cluster: armed remote transfer-out lease",
@@ -1640,6 +1887,15 @@ func (m *Manager) clearRemoteTransferOutLeaseLocked(rgID int) {
 	delete(m.remoteTransferOutLeaseAcked, rgID)
 }
 
+func (m *Manager) clearAllRemoteTransferOutLeasesLocked() {
+	for rgID := range m.remoteTransferOutLeaseReqID {
+		m.clearRemoteTransferOutLeaseLocked(rgID)
+	}
+	for rgID := range m.remoteTransferOutLeaseUntil {
+		m.clearRemoteTransferOutLeaseLocked(rgID)
+	}
+}
+
 // transferChannelBinding identifies the session-sync connection set a
 // remote transfer-out request was handled on (#18521 review round 2): the
 // published sync source and its connection-slot removal generation at the
@@ -1702,57 +1958,91 @@ func (m *Manager) transferChannelIntactLocked(rgID int) bool {
 }
 
 // AbortRemoteTransferOut restores this node after an abandoned transfer-out,
-// including a failed/timed-out ACK (#15164/#16592). It is reqID-bound exactly
-// like the lease clear: only the request that armed the current lease may
-// abort it, so a stale abort cannot restore an owner demoted by a newer
-// request. Restoring clears the manual hold, restores monitor-derived
-// weight, and re-runs election promptly instead of waiting for lease
-// expiry. A committed transfer has already cleared the lease, so a late
-// abort after commit is a no-op.
+// including a failed/timed-out ACK (#15164/#16592/#19344). It is reqID-bound:
+//   - If reqID currently owns rgID's armed lease, it clears the manual hold
+//     and lease, restores monitor-derived weight, and re-runs election promptly.
+//   - If reqID is currently in flight inside runPreHook (pre-demotion,
+//     pre-lease), it latches aborted=true on the live in-flight record so the
+//     request abandons without demoting or arming a lease when the pre-hook
+//     returns.
+//   - Otherwise (goroutine reorder before ManualFailoverForRemoteTransfer
+//     started, or late/orphan abort), it records (rgID, reqID) in the bounded,
+//     TTL-pruned pre-abort cache without disturbing any different leased or
+//     in-flight request.
 func (m *Manager) AbortRemoteTransferOut(rgID int, reqID uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	restored, err := m.abortRemoteTransferOutLocked(rgID, reqID, time.Now())
+	if restored {
+		if !m.stopped {
+			m.runElection()
+		}
+		if rg := m.groups[rgID]; rg != nil {
+			rg.restoringAbortedTransferPrimary = false
+			rg.restoringPostAckTransferPrimary = false
+		}
+	}
+	return err
+}
+
+func (m *Manager) abortRemoteTransferOutLocked(rgID int, reqID uint64, now time.Time) (bool, error) {
 	rg, ok := m.groups[rgID]
 	if !ok {
-		return fmt.Errorf("redundancy group %d not found", rgID)
+		return false, fmt.Errorf("redundancy group %d not found", rgID)
 	}
 	cur, leased := m.remoteTransferOutLeaseReqID[rgID]
-	if !leased || cur != reqID {
-		return nil
-	}
-	prior, hasPrior := m.takeOwnerlessPriorHoldLocked(rgID, reqID)
-	postAck := m.remoteTransferOutLeaseAcked[rgID]
-	m.clearRemoteTransferOutLeaseLocked(rgID)
-	if !rg.ManualFailover {
-		return nil
-	}
-	wasIncumbentPrimary := rg.manualFailoverDemotedFromPrimary
-	rg.ManualFailover = false
-	rg.forcedSecondary = false
-	rg.manualFailoverDemotedFromPrimary = false
-	rg.ManualFailoverAt = time.Time{}
-	m.manualFailoverRestoreWeightLocked(rg)
-	if hasPrior {
-		// #18715: the ownerless accept parked an RG that was already held
-		// (an operator Manual hold, or the ISSU drain pin). Put that hold
-		// back instead of restoring the node to ordinary election.
-		m.restoreOperatorHoldLocked(rgID, prior, "Prior hold restored after an aborted ownerless transfer")
-		slog.Info("cluster: remote transfer-out aborted by requester, restoring the hold this node had before it (#18715)",
-			"rg", rgID, "req_id", reqID, "drain_pin", prior.forcedSecondary)
-	} else {
-		if wasIncumbentPrimary {
-			rg.restoringAbortedTransferPrimary = true
-			rg.restoringPostAckTransferPrimary = postAck
+	if leased && cur == reqID {
+		if !rg.ManualFailover {
+			// #19344: dormant lease left behind after ManualFailover was
+			// cleared without clearing the lease maps. Clear it without
+			// touching ownerlessPriorHolds and fall through so a reused reqID
+			// from a restarted peer still latches an in-flight transfer or
+			// records a pre-abort instead of being swallowed as a no-op.
+			m.clearRemoteTransferOutLeaseLocked(rgID)
+		} else {
+			prior, hasPrior := m.takeOwnerlessPriorHoldLocked(rgID, reqID)
+			postAck := m.remoteTransferOutLeaseAcked[rgID]
+			m.clearRemoteTransferOutLeaseLocked(rgID)
+			wasIncumbentPrimary := rg.manualFailoverDemotedFromPrimary
+			rg.ManualFailover = false
+			rg.forcedSecondary = false
+			rg.manualFailoverDemotedFromPrimary = false
+			rg.ManualFailoverAt = time.Time{}
+			m.manualFailoverRestoreWeightLocked(rg)
+			if hasPrior {
+				// #18715: the ownerless accept parked an RG that was already held
+				// (an operator Manual hold, or the ISSU drain pin). Put that hold
+				// back instead of restoring the node to ordinary election.
+				m.restoreOperatorHoldLocked(rgID, prior, "Prior hold restored after an aborted ownerless transfer")
+				slog.Info("cluster: remote transfer-out aborted by requester, restoring the hold this node had before it (#18715)",
+					"rg", rgID, "req_id", reqID, "drain_pin", prior.forcedSecondary)
+			} else {
+				if wasIncumbentPrimary {
+					rg.restoringAbortedTransferPrimary = true
+					rg.restoringPostAckTransferPrimary = postAck
+				}
+				slog.Info("cluster: remote transfer-out aborted by requester, restoring owner", "rg", rgID, "req_id", reqID, "post_ack", postAck)
+			}
+			return true, nil
 		}
-		slog.Info("cluster: remote transfer-out aborted by requester, restoring owner", "rg", rgID, "req_id", reqID, "post_ack", postAck)
 	}
-	m.runElection()
-	rg.restoringAbortedTransferPrimary = false
-	rg.restoringPostAckTransferPrimary = false
-	return nil
+	if inFlight := m.inFlightRemoteTransferOut[rgID]; inFlight != nil && inFlight.reqID == reqID {
+		inFlight.aborted = true
+		slog.Info("cluster: remote transfer-out aborted while pre-hook in flight (#19344)",
+			"rg", rgID, "req_id", reqID)
+		return false, nil
+	}
+	if reqID != 0 && !m.stopped {
+		m.recordPreAbortedRemoteTransferOutLocked(rgID, reqID, now)
+		slog.Info("cluster: recorded pre-lease remote transfer-out abort (#19344)",
+			"rg", rgID, "req_id", reqID)
+	}
+	return false, nil
 }
 
 // AbortRemoteTransferOutBatch is the multi-RG form of AbortRemoteTransferOut.
+// Executes atomically under one m.mu hold so a racing batch failover observes
+// either every member pre-aborted or every member in-flight/leased (#19344).
 func (m *Manager) AbortRemoteTransferOutBatch(rgIDs []int, reqID uint64) error {
 	ids, err := normalizeFailoverRGIDs(rgIDs)
 	if err != nil {
@@ -1761,12 +2051,35 @@ func (m *Manager) AbortRemoteTransferOutBatch(rgIDs []int, reqID uint64) error {
 	if len(ids) == 1 {
 		return m.AbortRemoteTransferOut(ids[0], reqID)
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	var restoredIDs []int
+	var firstErr error
 	for _, rgID := range ids {
-		if err := m.AbortRemoteTransferOut(rgID, reqID); err != nil {
-			return err
+		restored, rerr := m.abortRemoteTransferOutLocked(rgID, reqID, now)
+		if rerr != nil {
+			if firstErr == nil {
+				firstErr = rerr
+			}
+			continue
+		}
+		if restored {
+			restoredIDs = append(restoredIDs, rgID)
 		}
 	}
-	return nil
+	if len(restoredIDs) > 0 {
+		if !m.stopped {
+			m.runElection()
+		}
+		for _, rgID := range restoredIDs {
+			if rg := m.groups[rgID]; rg != nil {
+				rg.restoringAbortedTransferPrimary = false
+				rg.restoringPostAckTransferPrimary = false
+			}
+		}
+	}
+	return firstErr
 }
 
 // debtDerivedWeightLocked returns the monitor-derived weight for an RG without
@@ -1923,13 +2236,32 @@ func (r BatchFailoverResult) Partial() bool { return len(r.Superseded) > 0 }
 // failed — an unknown member, a rejected pre-hook — and never for a supersede,
 // which is a correct outcome the caller must still be able to see.
 func (m *Manager) ManualFailoverBatch(rgIDs []int) (BatchFailoverResult, error) {
+	return m.manualFailoverBatchWith(rgIDs, 0, false)
+}
+
+// ManualFailoverBatchForRemoteTransfer is the multi-RG peer transfer-out
+// counterpart of ManualFailoverForRemoteTransfer (#19344): if any member is
+// pre-aborted before entry or aborted while runPreHook runs, the ENTIRE batch
+// aborts with ErrRemoteTransferOutAborted (no partial demotion, no leases
+// armed). Otherwise demotion and lease arming happen atomically under one m.mu
+// hold.
+func (m *Manager) ManualFailoverBatchForRemoteTransfer(rgIDs []int, reqID uint64) (BatchFailoverResult, error) {
+	return m.manualFailoverBatchWith(rgIDs, reqID, true)
+}
+
+func (m *Manager) manualFailoverBatchWith(rgIDs []int, remoteReqID uint64, remoteTransfer bool) (BatchFailoverResult, error) {
 	var res BatchFailoverResult
 	ids, err := normalizeFailoverRGIDs(rgIDs)
 	if err != nil {
 		return res, err
 	}
 	if len(ids) == 1 {
-		outcome, err := m.ManualFailover(ids[0])
+		var outcome FailoverOutcome
+		if remoteTransfer {
+			outcome, err = m.ManualFailoverForRemoteTransfer(ids[0], remoteReqID)
+		} else {
+			outcome, err = m.ManualFailover(ids[0])
+		}
 		if err != nil {
 			return res, err
 		}
@@ -1947,6 +2279,12 @@ func (m *Manager) ManualFailoverBatch(rgIDs []int) (BatchFailoverResult, error) 
 		return res, fmt.Errorf("%s", unkeyedAuthorityExpiredReason)
 	}
 	nowBatch := time.Now()
+	if remoteTransfer && m.consumeAnyPreAbortedRemoteTransferOutLocked(ids, remoteReqID, nowBatch) {
+		m.mu.Unlock()
+		slog.Info("cluster: remote batch transfer-out rejected; already aborted before pre-hook (#19344)",
+			"rgs", ids, "req_id", remoteReqID)
+		return res, fmt.Errorf("%w (redundancy groups %v, req_id %d)", ErrRemoteTransferOutAborted, ids, remoteReqID)
+	}
 	for _, rgID := range ids {
 		if rg, ok := m.groups[rgID]; ok && rg.dualActiveHoldConfirmed && rg.hasActiveDualActiveHold(nowBatch) {
 			m.mu.Unlock()
@@ -1958,23 +2296,52 @@ func (m *Manager) ManualFailoverBatch(rgIDs []int) (BatchFailoverResult, error) 
 		m.mu.Unlock()
 		return res, rerr
 	}
+	var inFlight []*inFlightRemoteTransfer
+	if remoteTransfer {
+		inFlight = make([]*inFlightRemoteTransfer, 0, len(ids))
+		for _, rgID := range ids {
+			inFlight = append(inFlight, m.registerInFlightRemoteTransferLocked(rgID, resv.owners[rgID], remoteReqID))
+		}
+	}
 	m.noteOperatorFailoverLocked(ids...) // #18715: once admitted
 	staleFn := m.peerConfigStaleFn
 	m.mu.Unlock()
 
+	released := false
+	defer func() {
+		if !released {
+			m.mu.Lock()
+			m.releaseReservationLocked(resv)
+			m.mu.Unlock()
+		}
+	}()
+
 	if err := peerConfigStaleRefusal(staleFn, fmt.Sprintf("manual failover of redundancy groups %v", ids)); err != nil {
-		m.mu.Lock()
-		m.releaseReservationLocked(resv)
-		m.mu.Unlock()
 		return res, err
 	}
 
-	preHookErr := m.runPreHook(ids, "manual failover batch")
+	var shouldAbort func() bool
+	if len(inFlight) > 0 {
+		shouldAbort = func() bool { return m.isInFlightRemoteTransferAborted(inFlight) }
+	}
+	preHookErr := m.runPreHook(ids, "manual failover batch", shouldAbort)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	defer m.releaseReservationLocked(resv)
+	defer func() {
+		m.releaseReservationLocked(resv)
+		released = true
+	}()
 
+	if remoteTransfer {
+		for _, e := range inFlight {
+			if e.aborted {
+				slog.Info("cluster: remote batch transfer-out aborted during pre-hook; keeping all owners unchanged (#19344)",
+					"rgs", ids, "req_id", remoteReqID)
+				return res, fmt.Errorf("%w (redundancy groups %v, req_id %d)", ErrRemoteTransferOutAborted, ids, remoteReqID)
+			}
+		}
+	}
 	if preHookErr != nil {
 		return res, preHookErr
 	}
@@ -2024,6 +2391,10 @@ func (m *Manager) ManualFailoverBatch(rgIDs []int) (BatchFailoverResult, error) 
 		rg.manualFailoverDemotedFromPrimary = oldState == StatePrimary
 		rg.ManualFailoverAt = now
 		m.setLocalRGStateLocked(rg, StateSecondaryHold)
+		if remoteTransfer {
+			// #19344: arm lease atomically inside the same m.mu hold as demotion.
+			m.armRemoteTransferOutLeaseLocked([]int{rgID}, remoteReqID, now)
+		}
 		rg.FailoverCount++
 		if oldState != rg.State {
 			m.sendEvent(rg.GroupID, oldState, rg.State, "Manual failover batch")

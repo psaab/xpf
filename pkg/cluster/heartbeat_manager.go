@@ -864,6 +864,7 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 			"ending the previous incarnation's failover holds")
 		m.history.Record(EventHeartbeat, -1, "Peer restarted (new incarnation, no peer loss detected)")
 		m.clearPeerIncarnationAuthorityLocked("peer restarted")
+		m.clearAllRemoteTransferOutLeasesLocked() // #19344: no dormant lease from the dead incarnation
 	}
 	localSession, localSequence := uint64(0), uint64(0)
 	if echoSupported {
@@ -1131,6 +1132,11 @@ func (m *Manager) handlePeerTimeout() {
 		}
 	}
 
+	// Peer lost (confirmed past any #15211 disable-rg-confirmed fence wait):
+	// drop all old-incarnation transfer-out leases before single-node election
+	// so no dormant lease survives to swallow a reused reqID after peer return
+	// (#19344).
+	m.clearAllRemoteTransferOutLeasesLocked()
 	// Peer lost: re-run single-node election.
 	m.electSingleNode()
 	// Attempt peer fencing if configured.
@@ -1556,6 +1562,15 @@ func (m *Manager) clearPeerIncarnationAuthorityLocked(reason string) {
 	m.cancelAllAbortedTransferRetriesLocked(reason)
 	m.cancelAllMemberShimTakeoversLocked(reason) // #19140: same incarnation rule
 	clear(m.ownerlessPriorHolds)
+	clear(m.preAbortedRemoteTransferOut) // #19344: reqIDs belong to the old peer incarnation
+	// #19344: abort any live in-flight remote transfer-out from the old peer
+	// incarnation so its unlocked pre-hook completion cannot demote this node
+	// after peer loss/restart. Map deletion stays with releaseReservationLocked.
+	for _, inFlight := range m.inFlightRemoteTransferOut {
+		if inFlight != nil {
+			inFlight.aborted = true
+		}
+	}
 	for _, rg := range m.groups {
 		if rg.dualActiveHoldToken != 0 {
 			slog.Info("cluster: clearing dual-active primaryship hold ("+reason+")", "rg", rg.GroupID)

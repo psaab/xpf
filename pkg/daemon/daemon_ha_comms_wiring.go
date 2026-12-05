@@ -620,7 +620,11 @@ func (d *Daemon) wireSessionSyncFailoverCallbacks(ss *cluster.SessionSync) {
 		// cannot actuate-and-forget before WaitFailoverApplied observes
 		// it. The applied-ack (sync layer) then waits on this barrier.
 		barrier := d.armFailoverActuation(rgID, reqID)
-		outcome, err := d.cluster.ManualFailover(rgID)
+		// #19344/#5079: atomically checks for pre-lease abort, demotes, and
+		// arms the reqID-bound auto-restore lease under one Manager.mu hold so
+		// an AbortRemoteTransferOut arriving before or during the pre-hook can
+		// never be dropped as a no-op.
+		outcome, err := d.cluster.ManualFailoverForRemoteTransfer(rgID, reqID)
 		if err != nil {
 			d.disarmFailoverActuation(rgID, reqID, barrier)
 			slog.Warn("cluster: remote failover failed", "rg", rgID, "err", err)
@@ -645,12 +649,6 @@ func (d *Daemon) wireSessionSyncFailoverCallbacks(ss *cluster.SessionSync) {
 			slog.Info("cluster: remote failover superseded by reset; no transfer performed",
 				"rg", rgID, "req_id", reqID)
 		}
-		// #5079: bind an auto-restore lease to this request. If the
-		// requester aborts after this ACK (or crashes / loses the fabric)
-		// and never sends a commit, electRG restores us when the lease
-		// expires so a failed coordinated failover cannot strand us
-		// secondary. The matching commit clears the lease.
-		d.cluster.ArmRemoteTransferOutLease([]int{rgID}, reqID)
 		return nil
 	}
 	ss.OnRemoteFailoverBatch = func(rgIDs []int, reqID uint64) error {
@@ -666,7 +664,10 @@ func (d *Daemon) wireSessionSyncFailoverCallbacks(ss *cluster.SessionSync) {
 		for _, rgID := range rgIDs {
 			barriers[rgID] = d.armFailoverActuation(rgID, reqID)
 		}
-		res, err := d.cluster.ManualFailoverBatch(rgIDs)
+		// #19344/#5079: atomically checks for pre-lease abort across the set,
+		// demotes applied members, and arms their reqID-bound leases under one
+		// Manager.mu hold.
+		res, err := d.cluster.ManualFailoverBatchForRemoteTransfer(rgIDs, reqID)
 		if err != nil {
 			for _, rgID := range rgIDs {
 				d.disarmFailoverActuation(rgID, reqID, barriers[rgID])
@@ -688,8 +689,6 @@ func (d *Daemon) wireSessionSyncFailoverCallbacks(ss *cluster.SessionSync) {
 			slog.Warn("cluster: remote batch failover partially applied; members superseded by reset",
 				"rgs", rgIDs, "applied", res.Applied, "superseded", res.Superseded, "req_id", reqID)
 		}
-		// #5079: bind auto-restore leases to this request across the set.
-		d.cluster.ArmRemoteTransferOutLease(rgIDs, reqID)
 		return nil
 	}
 	ss.OnRemoteFailoverCommit = func(rgID int, reqID uint64) error {
