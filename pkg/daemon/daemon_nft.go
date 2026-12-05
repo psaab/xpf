@@ -3106,15 +3106,17 @@ func buildHostInboundFilterPayloadWithUnzonedIngress(views []dpuserspace.ZoneHos
 		rules = append(rules, "  }")
 	}
 	for _, floodRule := range screenFloodRules {
-		if floodRule.SourceThreshold > 0 {
-			sourceType := "ipv4_addr"
-			if floodRule.Family == "ip6" {
-				sourceType = "ipv6_addr"
+		for _, reply := range []bool{true, false} {
+			if floodRule.SourceThreshold > 0 {
+				sourceType := "ipv4_addr"
+				if floodRule.Family == "ip6" {
+					sourceType = "ipv6_addr"
+				}
+				appendHostInboundScreenFloodSet(&rules, xnft.HostInboundScreenFloodSetName(floodRule, reply), sourceType, xnft.HostInboundScreenFloodMeterSize)
 			}
-			appendHostInboundScreenFloodSet(&rules, xnft.HostInboundScreenFloodSetName(floodRule), sourceType, xnft.HostInboundScreenFloodMeterSize)
-		}
-		if floodRule.AggregateThreshold > 0 {
-			appendHostInboundScreenFloodSet(&rules, xnft.HostInboundScreenFloodAggregateSetName(floodRule), "mark", 1)
+			if floodRule.AggregateThreshold > 0 {
+				appendHostInboundScreenFloodSet(&rules, xnft.HostInboundScreenFloodAggregateSetName(floodRule, reply), "mark", 1)
+			}
 		}
 	}
 	rules = append(rules, "  chain input {")
@@ -3551,8 +3553,9 @@ func emitHostInboundScreenFloodText(rules *[]string, screens []xnft.HostInboundS
 		if phase == xnft.HostInboundScreenFloodOriginalNonICMP && isICMP {
 			continue
 		}
+		reply := phase == xnft.HostInboundScreenFloodReplyDirection
 		prefix := ""
-		if phase == xnft.HostInboundScreenFloodReplyDirection {
+		if reply {
 			prefix = "ct state established,related ct direction reply "
 		}
 		emit := func(base string) {
@@ -3560,7 +3563,7 @@ func emitHostInboundScreenFloodText(rules *[]string, screens []xnft.HostInboundS
 				return
 			}
 			if screen.SourceThreshold > 0 {
-				source := prefix + base + " update @" + xnft.HostInboundScreenFloodSetName(screen) +
+				source := prefix + base + " update @" + xnft.HostInboundScreenFloodSetName(screen, reply) +
 					" { " + screen.Family + " saddr limit rate over " + strconv.FormatUint(uint64(screen.SourceThreshold), 10) +
 					"/second burst " + strconv.FormatUint(uint64(screen.SourceThreshold), 10) + " packets } counter name \"" +
 					xnft.HostInboundScreenFloodCounterName(screen, true) + "\""
@@ -3573,7 +3576,7 @@ func emitHostInboundScreenFloodText(rules *[]string, screens []xnft.HostInboundS
 				*rules = append(*rules, "    "+source)
 			}
 			if screen.AggregateThreshold > 0 {
-				global := prefix + base + " update @" + xnft.HostInboundScreenFloodAggregateSetName(screen) +
+				global := prefix + base + " update @" + xnft.HostInboundScreenFloodAggregateSetName(screen, reply) +
 					" { 0 limit rate over " + strconv.FormatUint(uint64(screen.AggregateThreshold), 10) +
 					"/second burst " + strconv.FormatUint(uint64(screen.AggregateThreshold), 10) + " packets } counter name \"" +
 					xnft.HostInboundScreenFloodCounterName(screen, false) + "\""
@@ -3628,9 +3631,9 @@ func hostInboundScreenFloodMatchesText(screen xnft.HostInboundScreenFloodRule, v
 	case "udp":
 		parts = append(parts, "meta l4proto 17")
 	case "icmp":
-		parts = append(parts, "meta l4proto 1")
+		parts = append(parts, "icmp type != { 3, 11, 12 }")
 	case "icmpv6":
-		parts = append(parts, "meta l4proto 58")
+		parts = append(parts, "icmpv6 type != { 1, 2, 3, 4, 133, 134, 135, 136 }")
 	case "tcp-syn":
 		parts = append(parts, "tcp flags & (syn | ack) == syn")
 	default:

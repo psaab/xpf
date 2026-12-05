@@ -32,6 +32,8 @@ const unzonedHostInboundZoneLabel = "junos-host"
 // policy accept) on the plan.
 func buildHostInboundNetlink(p *nlPlan, spec HostInboundSpec) {
 	declareHostInboundCounters(p, spec)
+	screenFloodRules := HostInboundScreenFloodRules(spec.Views)
+	declareHostInboundScreenFloodSets(p, screenFloodRules)
 	EmitZeroHopLimitLocalDrop(p, spec.NoIPv6RejectZeroHopLimit)
 	reinjectV4, reinjectV6 := hostInboundReinjectDestinations(spec.Views)
 
@@ -56,7 +58,6 @@ func buildHostInboundNetlink(p *nlPlan, spec HostInboundSpec) {
 				emit(verdictDrop()...)
 		}
 	}
-	screenFloodRules := HostInboundScreenFloodRules(spec.Views)
 	if len(spec.Programs) > 0 {
 		// junos-host path (#4146). #16862: mandatory L3 admits precede the
 		// fine jumps so a restricted permit's terminal drop cannot break ND.
@@ -1087,12 +1088,13 @@ func emitHostInboundScreenFloodNetlink(p *nlPlan, rules []HostInboundScreenFlood
 		if phase == HostInboundScreenFloodOriginalNonICMP && isICMP {
 			continue
 		}
+		reply := phase == HostInboundScreenFloodReplyDirection
 		var sourceSet, aggregateSet *expr.Dynset
 		if screen.SourceThreshold > 0 {
-			sourceSet = addHostInboundScreenFloodSet(p, screen, true)
+			sourceSet = addHostInboundScreenFloodSet(p, screen, true, reply)
 		}
 		if screen.AggregateThreshold > 0 && p.err == nil {
-			aggregateSet = addHostInboundScreenFloodSet(p, screen, false)
+			aggregateSet = addHostInboundScreenFloodSet(p, screen, false, reply)
 		}
 		emit := func(base func() *ruleAsm) {
 			if sourceSet != nil {
@@ -1135,9 +1137,9 @@ func emitHostInboundScreenFloodNetlink(p *nlPlan, rules []HostInboundScreenFlood
 				case "udp":
 					a.needL4proto(uint8(unix.IPPROTO_UDP))
 				case "icmp":
-					a.needL4proto(uint8(unix.IPPROTO_ICMP))
+					a.icmpTypeExcept(famV4, hostInboundScreenFloodExemptICMPv4Types)
 				case "icmpv6":
-					a.needL4proto(uint8(unix.IPPROTO_ICMPV6))
+					a.icmpTypeExcept(famV6, hostInboundScreenFloodExemptICMPv6Types)
 				case "tcp-syn":
 					a.tcpFlags(0x02, 0x10)
 				default:
@@ -1223,22 +1225,36 @@ func hostInboundScreenSourceKey(rule HostInboundScreenFloodRule) *expr.Payload {
 	}
 }
 
-func addHostInboundScreenFloodSet(p *nlPlan, rule HostInboundScreenFloodRule, source bool) *expr.Dynset {
+// declareHostInboundScreenFloodSets pre-declares all dynamic meter sets in the
+// same deterministic order as the text oracle so table dumps match regardless
+// of phase ordering (#19216).
+func declareHostInboundScreenFloodSets(p *nlPlan, rules []HostInboundScreenFloodRule) {
+	for _, rule := range rules {
+		for _, reply := range []bool{true, false} {
+			if rule.SourceThreshold > 0 {
+				ensureHostInboundScreenFloodSet(p, rule, true, reply)
+			}
+			if rule.AggregateThreshold > 0 {
+				ensureHostInboundScreenFloodSet(p, rule, false, reply)
+			}
+		}
+	}
+}
+
+func ensureHostInboundScreenFloodSet(p *nlPlan, rule HostInboundScreenFloodRule, source, reply bool) *nftables.Set {
 	if p.err != nil {
 		return nil
 	}
-	setName := HostInboundScreenFloodAggregateSetName(rule)
+	setName := HostInboundScreenFloodAggregateSetName(rule, reply)
 	keyType := nftables.TypeMark
 	size := uint32(1)
-	rate := rule.AggregateThreshold
 	if source {
-		setName = HostInboundScreenFloodSetName(rule)
+		setName = HostInboundScreenFloodSetName(rule, reply)
 		keyType = nftables.TypeIPAddr
 		if rule.Family == "ip6" {
 			keyType = nftables.TypeIP6Addr
 		}
 		size = HostInboundScreenFloodMeterSize
-		rate = rule.SourceThreshold
 	}
 	set := p.screenFloodSets[setName]
 	if set == nil {
@@ -1259,6 +1275,18 @@ func addHostInboundScreenFloodSet(p *nlPlan, rule HostInboundScreenFloodRule, so
 			p.screenFloodSets = make(map[string]*nftables.Set)
 		}
 		p.screenFloodSets[set.Name] = set
+	}
+	return set
+}
+
+func addHostInboundScreenFloodSet(p *nlPlan, rule HostInboundScreenFloodRule, source, reply bool) *expr.Dynset {
+	set := ensureHostInboundScreenFloodSet(p, rule, source, reply)
+	if set == nil {
+		return nil
+	}
+	rate := rule.AggregateThreshold
+	if source {
+		rate = rule.SourceThreshold
 	}
 	return &expr.Dynset{
 		SrcRegKey: 1,

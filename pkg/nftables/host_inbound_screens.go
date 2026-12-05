@@ -19,6 +19,18 @@ const HostInboundScreenFloodMeterTimeout = time.Minute
 // per-destination UDP/ICMP limits are followed by an 8x zone-saturation cap.
 const hostInboundScreenFloodSecondaryCeilingMultiplier uint32 = 8
 
+// hostInboundScreenFloodExemptICMPv4Types are mandatory ICMPv4 error/PMTUD
+// types (destination-unreachable=3, time-exceeded=11, parameter-problem=12)
+// excluded from host-inbound ICMP flood metering so echo-request floods cannot
+// starve PMTUD or error delivery (#19216).
+var hostInboundScreenFloodExemptICMPv4Types = []uint8{3, 11, 12}
+
+// hostInboundScreenFloodExemptICMPv6Types are mandatory ICMPv6 error/PMTUD
+// types (1-4) and Neighbor Discovery types (RS/RA/NS/NA: 133-136) excluded from
+// host-inbound ICMPv6 flood metering so echo-request floods cannot starve NUD
+// or PMTUD (#19216). Redirect (137) stays subject to flood metering.
+var hostInboundScreenFloodExemptICMPv6Types = []uint8{1, 2, 3, 4, 133, 134, 135, 136}
+
 // HostInboundScreenFloodRule is one normalized per-zone, per-family flood
 // screen. UDP and ICMP use per-source meters at their configured thresholds.
 // SYN uses its configured zone attack threshold and optional source threshold.
@@ -200,15 +212,25 @@ func sortedScreenVRFScopes(scopes map[string]map[string]struct{}) []config.HostI
 }
 
 // HostInboundScreenFloodSetName identifies the bounded dynamic source-meter set
-// for one normalized screen rule.
-func HostInboundScreenFloodSetName(rule HostInboundScreenFloodRule) string {
-	return hostInboundScreenFloodName("xpf_his_s_", rule, "source")
+// for one normalized screen rule and direction phase (reply vs original).
+func HostInboundScreenFloodSetName(rule HostInboundScreenFloodRule, reply bool) string {
+	scope := "source"
+	if reply {
+		scope = "reply-source"
+	}
+	return hostInboundScreenFloodName("xpf_his_s_", rule, scope)
 }
 
 // HostInboundScreenFloodAggregateSetName identifies the single-key dynamic
-// meter shared by reply- and original-direction rule placements.
-func HostInboundScreenFloodAggregateSetName(rule HostInboundScreenFloodRule) string {
-	return hostInboundScreenFloodName("xpf_his_a_", rule, "aggregate")
+// aggregate meter for one normalized screen rule and direction phase. Separate
+// reply and original sets prevent an original-direction flood from draining
+// firewall-originated reply buckets (#19216).
+func HostInboundScreenFloodAggregateSetName(rule HostInboundScreenFloodRule, reply bool) string {
+	scope := "aggregate"
+	if reply {
+		scope = "reply-aggregate"
+	}
+	return hostInboundScreenFloodName("xpf_his_a_", rule, scope)
 }
 
 // HostInboundScreenFloodCounterName identifies either the aggregate or

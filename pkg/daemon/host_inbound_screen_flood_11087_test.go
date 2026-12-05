@@ -28,20 +28,20 @@ func TestHostInboundScreenFloodTextOrder11087(t *testing.T) {
 
 	v4UDP := xnft.HostInboundScreenFloodRule{Zone: "wan", Family: "ip", Protocol: "udp", SourceThreshold: 3}
 	replyScreen := "ct state established,related ct direction reply iifname \"ge-0-0-0\" meta nfproto ipv4 meta l4proto 17 update @" +
-		xnft.HostInboundScreenFloodSetName(v4UDP) + " { ip saddr limit rate over 3/second burst 3 packets } counter name \"" +
+		xnft.HostInboundScreenFloodSetName(v4UDP, true) + " { ip saddr limit rate over 3/second burst 3 packets } counter name \"" +
 		xnft.HostInboundScreenFloodCounterName(v4UDP, true) + "\" drop"
 	if !strings.Contains(payload, "    "+replyScreen) {
 		t.Fatalf("reply-direction per-source screen is missing its ingress-family guard:\n%s", payload)
 	}
 	v6UDP := xnft.HostInboundScreenFloodRule{Zone: "wan", Family: "ip6", Protocol: "udp", SourceThreshold: 3}
 	v6ReplyScreen := "ct state established,related ct direction reply iifname \"ge-0-0-0\" meta nfproto ipv6 meta l4proto 17 update @" +
-		xnft.HostInboundScreenFloodSetName(v6UDP) + " { ip6 saddr limit rate over 3/second burst 3 packets } counter name \"" +
+		xnft.HostInboundScreenFloodSetName(v6UDP, true) + " { ip6 saddr limit rate over 3/second burst 3 packets } counter name \"" +
 		xnft.HostInboundScreenFloodCounterName(v6UDP, true) + "\" drop"
 	if !strings.Contains(payload, "    "+v6ReplyScreen) {
 		t.Fatalf("mixed-family ingress v6 screen is missing its family guard:\n%s", payload)
 	}
 	replyAggregate := "ct state established,related ct direction reply iifname \"ge-0-0-0\" meta nfproto ipv4 meta l4proto 17 update @" +
-		xnft.HostInboundScreenFloodAggregateSetName(v4UDP) + " { 0 limit rate over 24/second burst 24 packets } counter name \"" +
+		xnft.HostInboundScreenFloodAggregateSetName(v4UDP, true) + " { 0 limit rate over 24/second burst 24 packets } counter name \"" +
 		xnft.HostInboundScreenFloodCounterName(v4UDP, false) + "\" drop"
 	if !strings.Contains(payload, "    "+replyAggregate) {
 		t.Fatalf("reply-direction 8x zone ceiling is missing:\n%s", payload)
@@ -60,8 +60,8 @@ func TestHostInboundScreenFloodTextOrder11087(t *testing.T) {
 		afterReply = payload[afterReplyOffset:]
 	}
 	originalRule := strings.Index(afterReply, "    iifname \"ge-0-0-0\" meta nfproto ipv4 meta l4proto 17 update @")
-	originalICMPv4 := strings.Index(afterReply, "    iifname \"ge-0-0-0\" meta nfproto ipv4 meta l4proto 1 update @")
-	originalICMPv6 := strings.Index(afterReply, "    iifname \"ge-0-0-0\" meta nfproto ipv6 meta l4proto 58 update @")
+	originalICMPv4 := strings.Index(afterReply, "    iifname \"ge-0-0-0\" meta nfproto ipv4 icmp type != { 3, 11, 12 } update @")
+	originalICMPv6 := strings.Index(afterReply, "    iifname \"ge-0-0-0\" meta nfproto ipv6 icmpv6 type != { 1, 2, 3, 4, 133, 134, 135, 136 } update @")
 	if originalRule >= 0 {
 		originalRule += afterReplyOffset
 	}
@@ -88,8 +88,8 @@ func TestHostInboundScreenFloodTextOrder11087(t *testing.T) {
 		"meta nfproto ipv6",
 		"ip saddr limit rate over 2/second burst 2 packets",
 		"ip6 saddr limit rate over 2/second burst 2 packets",
-		"meta l4proto 1",
-		"meta l4proto 58",
+		"icmp type != { 3, 11, 12 }",
+		"icmpv6 type != { 1, 2, 3, 4, 133, 134, 135, 136 }",
 		"tcp flags & (syn | ack) == syn",
 		"limit rate over 11/second burst 11 packets",
 	} {
