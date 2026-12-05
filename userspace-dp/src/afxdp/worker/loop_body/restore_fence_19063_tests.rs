@@ -2330,3 +2330,446 @@ fn held_fabric_promoted_copy_self_heals_on_rg_failback_then_ages_19065() {
     assert!((1..=WORKERS).contains(&rt), "idle post-failback copy emits RT_FLOW Close: {rt}");
     assert!(!f.shared_present());
 }
+
+// ---------------------------------------------------------------------------
+// #19321: same-node sibling close fan-out must use LocalSiblingFanout origin
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// Build a 3-worker fixture with a one-port SNAT pool and a SharedPromote
+    /// forward+reverse session whose NAT decision reserves that single port on
+    /// every worker during activation prewarm.
+    fn with_snat_shared_promote_19321(
+        src_port: u16,
+    ) -> (Self, crate::nat::NatDecision, SessionKey) {
+        let mut key = udp_v4_key();
+        key.src_port = src_port;
+        let mut f = Self::with_key(0, key.clone());
+        let snat_ip: std::net::IpAddr = "203.0.113.1".parse().expect("snat ip");
+        let snat_port: u16 = 20_000;
+        f.forwarding.source_nat_rules =
+            crate::nat::parse_source_nat_rules(&[crate::SourceNATRuleSnapshot {
+                name: "snat-19321".to_string(),
+                from_zone: "lan".to_string(),
+                to_zone: "wan".to_string(),
+                source_addresses: vec!["0.0.0.0/0".to_string()],
+                pool_name: "pool-19321".to_string(),
+                pool_addresses: vec!["203.0.113.1/32".to_string()],
+                port_low: snat_port,
+                port_high: snat_port,
+                ..crate::SourceNATRuleSnapshot::default()
+            }]);
+        let nat = crate::nat::NatDecision {
+            rewrite_src: Some(snat_ip),
+            rewrite_src_port: Some(snat_port),
+            ..crate::nat::NatDecision::default()
+        };
+        f.row.decision.nat = nat;
+        // Re-publish the forward row with its SNAT decision (and publish its
+        // matching reverse companion so stale conditional closes capture the
+        // companion incarnation too).
+        let reverse_key = crate::session::reverse_session_key(&key, nat);
+        crate::afxdp::shared_ops::publish_shared_session(
+            &f.shared_sessions,
+            &f.shared_nat,
+            &f.shared_wire,
+            &f.indexes,
+            &f.row,
+        );
+        let mut rev_row = f.row.clone();
+        rev_row.key = reverse_key.clone();
+        rev_row.metadata.is_reverse = true;
+        crate::afxdp::shared_ops::publish_shared_session(
+            &f.shared_sessions,
+            &f.shared_nat,
+            &f.shared_wire,
+            &f.indexes,
+            &rev_row,
+        );
+        (f, nat, reverse_key)
+    }
+
+    fn flush_worker_deltas_19321(&mut self, w: usize, deltas: &[SessionDelta]) {
+        let queues = self.queues();
+        let by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> = queues
+            .iter()
+            .enumerate()
+            .map(|(idx, q)| (idx as u32, q.clone()))
+            .collect();
+        let peers: Vec<_> = queues
+            .iter()
+            .enumerate()
+            .filter(|(p, _)| *p != w)
+            .map(|(_, q)| q.clone())
+            .collect();
+        let shared_runtime = self.runtime.reader();
+        let worker = &mut self.workers[w];
+        super::flush_session_deltas_loop(
+            &mut worker.table,
+            &mut [],
+            SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            &self.shared_sessions,
+            &self.shared_nat,
+            &self.shared_wire,
+            &self.indexes,
+            &self.recent,
+            &peers,
+            &by_id,
+            &self.event_stream,
+            &self.forwarding,
+            &shared_runtime,
+            &mut worker.wedged,
+            &mut false,
+            &mut None,
+            w as u32,
+            deltas,
+        );
+    }
+}
+
+/// #19321 RED->GREEN (non-stale local close + stale conditional local close):
+/// Prewarm a `SharedPromote` forward+reverse pair with a SNAT reservation
+/// across 3 workers while owner RG 1 is locally active. Locally close on
+/// worker 0 and flush deltas (both non-stale `replicate_session_delete_repairing`
+/// and stale conditional `replicate_session_delete_conditional`), then drain
+/// sibling queues.
+///
+/// Assert:
+/// 1. ALL sibling forward+reverse `SharedPromote` rows are deleted,
+/// 2. ALL SNAT worker holder bits are released (one-port pool becomes free),
+/// 3. A replacement `WorkerLocalImport` for the same 5-tuple is accepted on
+///    every sibling worker,
+/// 4. Siblings emit zero extra Close deltas, and
+/// 5. `PEER_DELETE_REFUSED_LOCAL_OWNED` delta == 0.
+#[test]
+fn local_sibling_close_deletes_prewarmed_shared_promote_and_releases_snat_19321() {
+    for stale_conditional in [false, true] {
+        let mode = if stale_conditional {
+            "stale-conditional"
+        } else {
+            "non-stale"
+        };
+        let src_port = if stale_conditional { 41_932 } else { 41_931 };
+        let (mut f, nat, rev_key) = Fixture::with_snat_shared_promote_19321(src_port);
+        let fwd_key = f.row.key.clone();
+        let old_id = f.row.session_id;
+        let t0 = f.t0;
+
+        // Prewarm across all 3 workers under active RG 1 so every worker holds
+        // a SharedPromote forward+reverse pair and a SNAT worker holder bit.
+        f.activate(t0);
+        for w in 0..WORKERS {
+            assert_eq!(
+                f.workers[w]
+                    .table
+                    .entry_with_origin(&fwd_key)
+                    .map(|(_, _, o)| o),
+                Some(SessionOrigin::SharedPromote),
+                "{mode}: FIXTURE worker {w} forward must be SharedPromote"
+            );
+            assert!(
+                f.workers[w].table.entry_with_origin(&rev_key).is_some(),
+                "{mode}: FIXTURE worker {w} reverse must be installed by prewarm"
+            );
+            let _ = f.workers[w].table.drain_deltas(64);
+        }
+        assert!(
+            f.forwarding.source_nat_rules[0]
+                .pool_allocator
+                .debug_is_port_occupied(0, 20_000),
+            "{mode}: FIXTURE SNAT port must be occupied after 3-worker prewarm"
+        );
+
+        // Locally close the session on worker 0 and release worker 0's own SNAT
+        // holder bit (mirroring worker 0's local teardown before delta flush).
+        let now_ns = t0 + 2 * SEC;
+        f.workers[0].table.delete(&fwd_key);
+        f.workers[0].table.delete(&rev_key);
+        f.workers[0].table.emit_close_delta_with_origin(
+            fwd_key.clone(),
+            f.row.decision,
+            f.row.metadata.clone(),
+            SessionOrigin::SharedPromote,
+            false,
+            old_id,
+        );
+        let deltas = f.workers[0].table.drain_deltas(64);
+        assert_eq!(deltas.len(), 1, "{mode}: FIXTURE expected one Close delta");
+        crate::nat::release_source_nat_allocation_for_worker_with_hold(
+            &f.forwarding.iface_nat_allocators,
+            &f.forwarding.source_nat_rules,
+            &fwd_key,
+            nat,
+            false,
+            now_ns,
+            0,
+            None,
+        );
+        // Siblings 1 and 2 still hold SNAT worker bits, so the port is still
+        // occupied until their sibling delete commands execute.
+        assert!(
+            f.forwarding.source_nat_rules[0]
+                .pool_allocator
+                .debug_is_port_occupied(0, 20_000),
+            "{mode}: FIXTURE siblings 1 and 2 must still hold SNAT port before draining queues"
+        );
+
+        let replacement_id = old_id + 1;
+        if stale_conditional {
+            // Simulate a replacement incarnation installed on worker 0 before
+            // the old Close delta flushes: `close_delta_is_stale_incarnation`
+            // sees the new id on worker 0 and routes sibling fan-out through
+            // `replicate_session_delete_conditional` (scoped on `old_id`).
+            let mut local_replacement = f.row.clone();
+            local_replacement.origin = SessionOrigin::ForwardFlow;
+            local_replacement.session_id = replacement_id;
+            local_replacement.decision.nat = crate::nat::NatDecision::default();
+            assert!(
+                f.workers[0].table.upsert_synced_with_origin(
+                    local_replacement.into_session_install(now_ns),
+                    true
+                ),
+                "{mode}: FIXTURE worker 0 replacement install"
+            );
+            let _ = f.workers[0].table.drain_deltas(64);
+        }
+
+        let refused_before =
+            crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+        f.flush_worker_deltas_19321(0, &deltas);
+        // Drain sibling command queues under active RG 1.
+        f.apply_commands(now_ns);
+        let refused_after =
+            crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+
+        assert_eq!(
+            refused_after, refused_before,
+            "{mode}: #19321 same-node sibling close must NOT increment PEER_DELETE_REFUSED_LOCAL_OWNED"
+        );
+        if stale_conditional {
+            assert_eq!(
+                f.workers[0].table.session_id_for(&fwd_key),
+                replacement_id,
+                "{mode}: worker 0 replacement incarnation must survive stale close flush"
+            );
+        } else {
+            assert!(
+                f.workers[0].table.entry_with_origin(&fwd_key).is_none(),
+                "{mode}: worker 0 forward row deleted"
+            );
+        }
+        for w in 1..WORKERS {
+            assert!(
+                f.workers[w].table.entry_with_origin(&fwd_key).is_none(),
+                "{mode}: #19321 worker {w} forward SharedPromote row must be deleted by sibling fan-out"
+            );
+            assert!(
+                f.workers[w].table.entry_with_origin(&rev_key).is_none(),
+                "{mode}: #19321 worker {w} reverse SharedPromote row must be deleted by sibling fan-out"
+            );
+            assert_eq!(
+                f.workers[w].table.pending_delta_count(),
+                0,
+                "{mode}: #19321 sibling delete must stay silent (zero extra Close deltas on worker {w})"
+            );
+        }
+        assert!(
+            !f.forwarding.source_nat_rules[0]
+                .pool_allocator
+                .debug_is_port_occupied(0, 20_000),
+            "{mode}: #19321 SNAT pool port must be freed once all sibling holder bits release"
+        );
+
+        // Replacement WorkerLocalImport for the same 5-tuple must now be
+        // accepted on every sibling worker under active RG 1 (would be refused
+        // if a stale SharedPromote row survived).
+        let mut replacement = f.row.clone();
+        replacement.origin = SessionOrigin::WorkerLocalImport;
+        replacement.session_id = replacement_id;
+        replacement.decision.nat = crate::nat::NatDecision::default();
+        for w in 1..WORKERS {
+            f.workers[w]
+                .queue
+                .lock()
+                .expect("queue")
+                .push_back(WorkerCommand::UpsertSynced(replacement.clone()));
+        }
+        f.apply_commands(now_ns + SEC);
+        for w in 1..WORKERS {
+            assert_eq!(
+                f.workers[w].table.session_id_for(&fwd_key),
+                replacement_id,
+                "{mode}: #19321 worker {w} must accept replacement WorkerLocalImport after sibling close"
+            );
+            assert_eq!(
+                f.workers[w]
+                    .table
+                    .entry_with_origin(&fwd_key)
+                    .map(|(_, _, o)| o),
+                Some(SessionOrigin::WorkerLocalImport),
+                "{mode}: #19321 worker {w} replacement origin must be WorkerLocalImport"
+            );
+        }
+
+        // Identity-conditional mismatch guard: a late `DeleteLocalSiblingConditional`
+        // naming `old_id` must leave each sibling's live `replacement_id` row
+        // untouched without triggering #9048.
+        for w in 1..WORKERS {
+            f.workers[w].queue.lock().expect("queue").push_back(
+                WorkerCommand::DeleteLocalSiblingConditional {
+                    key: fwd_key.clone(),
+                    expected_id: old_id,
+                    companion: Some(rev_key.clone()),
+                    companion_expected_id: old_id,
+                },
+            );
+        }
+        let mismatch_refused_before =
+            crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+        f.apply_commands(now_ns + 2 * SEC);
+        assert_eq!(
+            crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test(),
+            mismatch_refused_before,
+            "{mode}: mismatched DeleteLocalSiblingConditional must not bump PEER_DELETE_REFUSED_LOCAL_OWNED"
+        );
+        for w in 1..WORKERS {
+            assert_eq!(
+                f.workers[w].table.session_id_for(&fwd_key),
+                replacement_id,
+                "{mode}: worker {w} replacement incarnation must survive mismatched DeleteLocalSiblingConditional"
+            );
+        }
+    }
+}
+
+/// #19321 positive #9048 control: true peer-sync `WorkerCommand::DeleteSynced`
+/// and `WorkerCommand::DeleteSyncedConditional` against an active
+/// `SharedPromote` row MUST still refuse and increment
+/// `PEER_DELETE_REFUSED_LOCAL_OWNED`.
+#[test]
+fn peer_sync_delete_still_refuses_active_shared_promote_9048_control_19321() {
+    let (mut f, _nat, rev_key) = Fixture::with_snat_shared_promote_19321(41_933);
+    let fwd_key = f.row.key.clone();
+    let old_id = f.row.session_id;
+    let t0 = f.t0;
+    f.activate(t0);
+
+    // Worker 1 receives unconditional peer-sync DeleteSynced;
+    // Worker 2 receives conditional peer-sync DeleteSyncedConditional.
+    f.workers[1]
+        .queue
+        .lock()
+        .expect("w1 queue")
+        .push_back(WorkerCommand::DeleteSynced(fwd_key.clone()));
+    f.workers[2].queue.lock().expect("w2 queue").push_back(
+        WorkerCommand::DeleteSyncedConditional {
+            key: fwd_key.clone(),
+            expected_id: old_id,
+            companion: Some(rev_key.clone()),
+            companion_expected_id: old_id,
+        },
+    );
+
+    let refused_before =
+        crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+    let global_before =
+        crate::afxdp::PEER_DELETE_REFUSED_LOCAL_OWNED.load(std::sync::atomic::Ordering::Relaxed);
+    f.apply_commands(t0 + 2 * SEC);
+    let refused_after =
+        crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+    let global_after =
+        crate::afxdp::PEER_DELETE_REFUSED_LOCAL_OWNED.load(std::sync::atomic::Ordering::Relaxed);
+
+    assert_eq!(
+        refused_after,
+        refused_before + 2,
+        "#9048 control: both peer-sync deletes must increment PEER_DELETE_REFUSED_LOCAL_OWNED \
+         (thread before={refused_before}, after={refused_after})"
+    );
+    assert!(
+        global_after >= global_before + 2,
+        "#9048 control: global PEER_DELETE_REFUSED_LOCAL_OWNED must advance by at least 2 \
+         (before={global_before}, after={global_after})"
+    );
+    for w in [1usize, 2usize] {
+        assert_eq!(
+            f.workers[w].table.session_id_for(&fwd_key),
+            old_id,
+            "#9048 control: worker {w} active SharedPromote forward row must survive peer-sync delete"
+        );
+        assert_eq!(
+            f.workers[w].table.session_id_for(&rev_key),
+            old_id,
+            "#9048 control: worker {w} active SharedPromote reverse row must survive peer-sync delete"
+        );
+    }
+    assert!(
+        f.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .debug_is_port_occupied(0, 20_000),
+        "#9048 control: refused peer-sync deletes must not release SNAT pool port"
+    );
+}
+
+/// #19321: `DeleteSyncedIfTableUnknown` (same-node install-table purge sibling
+/// fan-out) must also use `DeleteOrigin::LocalSiblingFanout` so an active
+/// `SharedPromote` row whose install table disappeared is purged rather than
+/// refused by #9048.
+#[test]
+fn delete_synced_if_table_unknown_purges_active_shared_promote_19321() {
+    let (mut f, _nat, _rev_key) = Fixture::with_snat_shared_promote_19321(41_934);
+    let fwd_key = f.row.key.clone();
+    let t0 = f.t0;
+    // Stamp the forward row with an unknown install-table domain/check pair so
+    // `install_table_purge_predicate` marks it purgeable.
+    let unknown_domain = 0x1932_1001;
+    let unknown_check = 0x1932_1002;
+    f.row.decision.install_table_domain = unknown_domain;
+    f.row.decision.install_table_check = unknown_check;
+    let mut sessions = SessionTable::new();
+    assert!(sessions.upsert_synced_with_origin(f.row.clone().into_session_install(t0), true));
+    assert_eq!(
+        sessions.entry_with_origin(&fwd_key).map(|(_, _, o)| o),
+        Some(SessionOrigin::SharedPromote)
+    );
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    queue
+        .lock()
+        .expect("queue")
+        .push_back(WorkerCommand::DeleteSyncedIfTableUnknown {
+            key: fwd_key.clone(),
+            domain: unknown_domain,
+            check: unknown_check,
+        });
+    let ha = ha_at(t0 + 2 * SEC);
+    let refused_before =
+        crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+    let results = crate::afxdp::session_glue::apply_worker_commands(
+        &queue,
+        &mut sessions,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &f.forwarding,
+        &ha,
+        &f.neighbors,
+        1,
+        &mut VecDeque::new(),
+    );
+    let refused_after =
+        crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+    assert_eq!(
+        refused_after, refused_before,
+        "#19321: DeleteSyncedIfTableUnknown must not trigger #9048 refusal"
+    );
+    assert!(
+        sessions.entry_with_origin(&fwd_key).is_none(),
+        "#19321: DeleteSyncedIfTableUnknown must purge active SharedPromote row"
+    );
+    assert!(
+        results.deleted_synced_keys.contains(&fwd_key),
+        "#19321: DeleteSyncedIfTableUnknown must record deleted key for flow-cache invalidation"
+    );
+}

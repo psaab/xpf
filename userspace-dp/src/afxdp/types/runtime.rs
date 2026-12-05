@@ -1314,6 +1314,11 @@ pub(in crate::afxdp) enum WorkerCommand {
     InstallPptpAssociation(crate::session::pptp::PptpCall),
     UpsertLocal(SyncedSessionEntry),
     DeleteSynced(SessionKey),
+    /// #19321: same-node sibling fan-out delete produced by
+    /// `replicate_session_delete` / `replicate_session_delete_repairing`.
+    /// Dispatches with `DeleteOrigin::LocalSiblingFanout` (no #9048 peer-owner
+    /// guard, silent, immediate BPF steering delete + NAT holder release).
+    DeleteLocalSibling(SessionKey),
     /// Locally initiated clear/delete; the worker harvests a local Close.
     DeleteLocalControl(SessionKey),
     /// #10512 scoped HA delete: like `DeleteSynced`, but the worker removes
@@ -1333,6 +1338,17 @@ pub(in crate::afxdp) enum WorkerCommand {
         /// shared reverse entry). 0 = not captured: on a scoped delete
         /// (`expected_id != 0`) the worker preserves any live companion;
         /// only an unscoped delete deletes it unconditionally.
+        companion_expected_id: u64,
+    },
+    /// #19321: identity-conditional same-node sibling fan-out delete produced
+    /// by `replicate_session_delete_conditional`. Identical identity/companion
+    /// scoping to `DeleteSyncedConditional`, but dispatched with
+    /// `DeleteOrigin::LocalSiblingFanout` so active `SharedPromote` sibling
+    /// copies are never refused by the #9048 peer-owner guard.
+    DeleteLocalSiblingConditional {
+        key: SessionKey,
+        expected_id: u64,
+        companion: Option<SessionKey>,
         companion_expected_id: u64,
     },
     DeletePolicyBatch {

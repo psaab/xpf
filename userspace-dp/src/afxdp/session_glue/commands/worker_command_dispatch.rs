@@ -92,21 +92,24 @@ pub(in crate::afxdp::session_glue) fn dispatch_worker_commands(
                     ctx.worker_id,
                 );
             }
+            WorkerCommand::DeleteLocalSibling(key) => {
+                super::handle_delete_local_sibling_command(ctx, key);
+            }
             WorkerCommand::DeleteLocalControl(key) => {
                 super::handle_delete_local_control_command(ctx, key);
             }
             WorkerCommand::DeleteSyncedConditional {
-                key,
-                expected_id,
-                companion,
-                companion_expected_id,
+                key, expected_id, companion, companion_expected_id,
             } => {
                 super::handle_delete_synced_conditional_command(
-                    ctx,
-                    key,
-                    expected_id,
-                    companion,
-                    companion_expected_id,
+                    ctx, key, expected_id, companion, companion_expected_id,
+                );
+            }
+            WorkerCommand::DeleteLocalSiblingConditional {
+                key, expected_id, companion, companion_expected_id,
+            } => {
+                super::handle_delete_local_sibling_conditional_command(
+                    ctx, key, expected_id, companion, companion_expected_id,
                 );
             }
             WorkerCommand::DeletePolicyBatch { items, applied, pending, report, intents } => {

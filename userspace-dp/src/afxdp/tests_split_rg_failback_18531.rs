@@ -2699,7 +2699,9 @@ fn alias_promoted_during_the_canonical_import_is_kept_18531() {
         assert!(
             !worker_commands.lock().unwrap().iter().any(|command| matches!(
                 command,
-                WorkerCommand::DeleteSynced(key) | WorkerCommand::DeleteLocalControl(key)
+                WorkerCommand::DeleteSynced(key)
+                    | WorkerCommand::DeleteLocalControl(key)
+                    | WorkerCommand::DeleteLocalSibling(key)
                     if *key == alias.key
             )),
             "no worker is told to delete the promoted alias ({family:?})"

@@ -2492,7 +2492,7 @@ impl crate::afxdp::ha::SessionDomain {
                 monotonic_nanos() / 1_000_000_000,
             )
         {
-            PEER_DELETE_REFUSED_LOCAL_OWNED.fetch_add(1, Ordering::Relaxed);
+            crate::afxdp::session_glue::note_peer_delete_refused_local_owned();
             return SyncedDeleteOutcome::RefusedLocalOwned;
         }
         // #9714 review round 2, finding 3: re-ask the decision UNDER THE LOCK, of
@@ -2574,7 +2574,7 @@ impl crate::afxdp::ha::SessionDomain {
                 });
                 match outcome {
                     SyncedDeleteOutcome::RefusedConcurrentLocalOwned => {
-                        PEER_DELETE_REFUSED_LOCAL_OWNED.fetch_add(1, Ordering::Relaxed);
+                        crate::afxdp::session_glue::note_peer_delete_refused_local_owned();
                     }
                     SyncedDeleteOutcome::RefusedStaleGeneration => {
                         self.sessions
@@ -2821,7 +2821,11 @@ impl crate::afxdp::ha::SessionDomain {
             let reverse_queued = match &reverse_key {
                 Some(reverse_key) if expected_id == 0 => worker_queue::push_bounded(
                     &mut pending,
-                    WorkerCommand::DeleteSynced(reverse_key.clone()),
+                    if peer_delete {
+                        WorkerCommand::DeleteSynced(reverse_key.clone())
+                    } else {
+                        WorkerCommand::DeleteLocalSibling(reverse_key.clone())
+                    },
                 ),
                 _ => true,
             };
@@ -6213,5 +6217,177 @@ mod rejected_mirror_reservation_10790_tests {
             assert_bare_tuple_index_matches_synced_19217(&coordinator);
             assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
         }
+    }
+
+    /// #19321 (R1 F1+F2): local-control delete (`peer_delete == false`) must
+    /// fan out `WorkerCommand::DeleteLocalSibling` for the reverse companion so
+    /// an active `SharedPromote` reverse row is deleted without tripping #9048,
+    /// while a peer-sync delete (`peer_delete == true`) keeps
+    /// `WorkerCommand::DeleteSynced` for both halves (preserving #9048 and
+    /// updating the current-thread refusal mirror via
+    /// `note_peer_delete_refused_local_owned()`).
+    #[test]
+    fn local_control_reverse_uses_local_sibling_while_peer_keeps_delete_synced_19321() {
+        let forwarding = nat64_forwarding();
+        let (coordinator, commands) = worker_registered_coordinator(forwarding.clone());
+        let now_ns = crate::afxdp::neighbor::monotonic_nanos();
+        let now_secs = now_ns / 1_000_000_000;
+        let mut active_ha = BTreeMap::new();
+        active_ha.insert(
+            1,
+            HAGroupRuntime {
+                active: true,
+                watchdog_timestamp: now_secs,
+                lease: HAGroupRuntime::active_lease_until(now_secs, now_secs),
+            },
+        );
+        coordinator.ha.rg_runtime.store(Arc::new(active_ha.clone()));
+
+        let fwd_key = v4_key();
+        let nat = NatDecision::default();
+        let rev_key = reverse_session_key(&fwd_key, nat);
+        let mut fwd_entry = synced_entry(fwd_key.clone(), nat, 1, 19_321);
+        fwd_entry.origin = SessionOrigin::SharedPromote;
+        let mut rev_entry = fwd_entry.clone();
+        rev_entry.key = rev_key.clone();
+        rev_entry.metadata.is_reverse = true;
+
+        // Publish SharedPromote forward+reverse into shared maps and install
+        // both into the worker table under active RG 1.
+        publish_shared_session(
+            &coordinator.sessions.synced,
+            &coordinator.sessions.nat,
+            &coordinator.sessions.forward_wire,
+            &coordinator.sessions.owner_rg_indexes,
+            &fwd_entry,
+        );
+        publish_shared_session(
+            &coordinator.sessions.synced,
+            &coordinator.sessions.nat,
+            &coordinator.sessions.forward_wire,
+            &coordinator.sessions.owner_rg_indexes,
+            &rev_entry,
+        );
+        let mut worker_table = SessionTable::new();
+        assert!(
+            worker_table
+                .upsert_synced_with_origin(fwd_entry.clone().into_session_install(now_ns), true)
+        );
+        assert!(
+            worker_table
+                .upsert_synced_with_origin(rev_entry.clone().into_session_install(now_ns), true)
+        );
+
+        // Part 1: peer-sync delete (`peer_delete == true`) of SharedPromote
+        // forward under active RG 1 is refused at coordinator AND increments
+        // the TLS mirror via `note_peer_delete_refused_local_owned()`.
+        let refused_before =
+            crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+        let peer_outcome = coordinator.session_domain.delete_synced(
+            fwd_key.clone(),
+            SyncedDeleteMode::PEER,
+            false,
+        );
+        let refused_after_peer =
+            crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test();
+        assert_eq!(peer_outcome, SyncedDeleteOutcome::RefusedLocalOwned);
+        assert_eq!(
+            refused_after_peer,
+            refused_before + 1,
+            "#19321 F1: coordinator #9048 refusal must route through note_peer_delete_refused_local_owned"
+        );
+        assert!(commands.lock().expect("commands").is_empty());
+
+        // Part 2: local-control delete (`peer_delete == false`, `expected_id == 0`)
+        // fans out DeleteLocalControl(fwd) + DeleteLocalSibling(rev), deleting
+        // both SharedPromote halves on the worker with zero #9048 refusals.
+        let local_outcome = coordinator.session_domain.delete_synced(
+            fwd_key.clone(),
+            SyncedDeleteMode::LOCAL,
+            false,
+        );
+        assert_eq!(local_outcome, SyncedDeleteOutcome::Applied);
+        {
+            let queued = commands.lock().expect("commands");
+            assert!(
+                queued
+                    .iter()
+                    .any(|c| matches!(c, WorkerCommand::DeleteLocalControl(k) if *k == fwd_key)),
+                "#19321 F2: local control forward delete must be DeleteLocalControl: {queued:?}"
+            );
+            assert!(
+                queued
+                    .iter()
+                    .any(|c| matches!(c, WorkerCommand::DeleteLocalSibling(k) if *k == rev_key)),
+                "#19321 F2: local control reverse delete must be DeleteLocalSibling: {queued:?}"
+            );
+        }
+        let neighbors = Arc::new(ShardedNeighborMap::new());
+        crate::afxdp::session_glue::apply_worker_commands(
+            &commands,
+            &mut worker_table,
+            SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            &forwarding,
+            &active_ha,
+            &neighbors,
+            0,
+            &mut VecDeque::new(),
+        );
+        assert_eq!(
+            crate::afxdp::session_glue::current_thread_peer_delete_refused_local_owned_for_test(),
+            refused_after_peer,
+            "#19321 F2: local-control reverse fan-out must NOT trigger #9048 refusal"
+        );
+        assert!(worker_table.entry_with_origin(&fwd_key).is_none());
+        assert!(
+            worker_table.entry_with_origin(&rev_key).is_none(),
+            "#19321 F2: active SharedPromote reverse row must be deleted by local-control clear"
+        );
+
+        // Part 3: positive control — applied peer-sync delete (`peer_delete == true`)
+        // of a SyncImport pair still fans out `WorkerCommand::DeleteSynced` for
+        // BOTH forward and reverse halves.
+        let mut peer_fwd = synced_entry(fwd_key.clone(), nat, 1, 19_322);
+        peer_fwd.origin = SessionOrigin::SyncImport;
+        let mut peer_rev = peer_fwd.clone();
+        peer_rev.key = rev_key.clone();
+        peer_rev.metadata.is_reverse = true;
+        publish_shared_session(
+            &coordinator.sessions.synced,
+            &coordinator.sessions.nat,
+            &coordinator.sessions.forward_wire,
+            &coordinator.sessions.owner_rg_indexes,
+            &peer_fwd,
+        );
+        publish_shared_session(
+            &coordinator.sessions.synced,
+            &coordinator.sessions.nat,
+            &coordinator.sessions.forward_wire,
+            &coordinator.sessions.owner_rg_indexes,
+            &peer_rev,
+        );
+        assert_eq!(
+            coordinator.session_domain.delete_synced(
+                fwd_key.clone(),
+                SyncedDeleteMode::PEER,
+                false,
+            ),
+            SyncedDeleteOutcome::Applied
+        );
+        let queued = commands.lock().expect("commands");
+        assert!(
+            queued
+                .iter()
+                .any(|c| matches!(c, WorkerCommand::DeleteSynced(k) if *k == fwd_key)),
+            "#9048 control: peer-sync forward delete must remain DeleteSynced: {queued:?}"
+        );
+        assert!(
+            queued
+                .iter()
+                .any(|c| matches!(c, WorkerCommand::DeleteSynced(k) if *k == rev_key)),
+            "#9048 control: peer-sync reverse delete must remain DeleteSynced: {queued:?}"
+        );
     }
 }

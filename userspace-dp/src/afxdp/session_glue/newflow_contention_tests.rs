@@ -767,7 +767,7 @@ fn replicate_session_delete_is_not_counted_as_an_upsert() {
             q.lock()
                 .expect("queue readable")
                 .iter()
-                .any(|c| matches!(c, WorkerCommand::DeleteSynced(k) if k == &key(40006))),
+                .any(|c| matches!(c, WorkerCommand::DeleteLocalSibling(k) if k == &key(40006))),
             "worker {worker} must still have received the delete"
         );
     }

@@ -660,6 +660,29 @@ pub(crate) static SESSION_DELETE_REPLICA_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// until it ages out, against a live flow torn down mid-transfer.
 pub(crate) static PEER_DELETE_REFUSED_LOCAL_OWNED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static CURRENT_THREAD_PEER_DELETE_REFUSED_LOCAL_OWNED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Increment `PEER_DELETE_REFUSED_LOCAL_OWNED` (and, in tests, the
+/// current-thread mirror so exact-zero assertions cannot flake under parallel
+/// test execution).
+#[inline]
+pub(in crate::afxdp) fn note_peer_delete_refused_local_owned() {
+    PEER_DELETE_REFUSED_LOCAL_OWNED.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    CURRENT_THREAD_PEER_DELETE_REFUSED_LOCAL_OWNED.with(|c| c.set(c.get() + 1));
+}
+
+/// Current-thread mirror of `PEER_DELETE_REFUSED_LOCAL_OWNED` for exact tests
+/// that must exclude unrelated tests' process-global refusal bumps.
+#[cfg(test)]
+pub(crate) fn current_thread_peer_delete_refused_local_owned_for_test() -> u64 {
+    CURRENT_THREAD_PEER_DELETE_REFUSED_LOCAL_OWNED.with(std::cell::Cell::get)
+}
+
 /// #8114 item 4: refused deletes whose owning worker was IDENTIFIED and whose
 /// NAT teardown was therefore run on its behalf.
 ///
@@ -749,9 +772,12 @@ pub(in crate::afxdp) fn replicate_session_delete(worker_commands: &[Arc<Mutex<Ve
 key: &SessionKey,) {
     for commands in worker_commands {
         // #1807: recover-and-push — `if let Ok` silently DROPPED the
-        // DeleteSynced replica for a poisoned worker queue.
+        // sibling delete replica for a poisoned worker queue.
+        // #19321: use `DeleteLocalSibling` (`DeleteOrigin::LocalSiblingFanout`)
+        // so same-node sibling closes are never refused by #9048.
         let mut pending = worker_queue::lock_recover(commands);
-        if !worker_queue::push_bounded(&mut pending, WorkerCommand::DeleteSynced(key.clone())) {
+        if !worker_queue::push_bounded(&mut pending, WorkerCommand::DeleteLocalSibling(key.clone()))
+        {
             // #8114 item 4: still unrepaired on this path — see
             // `replicate_session_delete_repairing`. Counted so the drop is not
             // silent even where it cannot be repaired.
@@ -833,8 +859,10 @@ pub(in crate::afxdp) fn replicate_session_delete_repairing(
     let mut outcome = DeleteReplicationOutcome::default();
     for commands in peer_worker_commands {
         let mut pending = worker_queue::lock_recover(commands);
-        let queued =
-            worker_queue::push_bounded(&mut pending, WorkerCommand::DeleteSynced(key.clone()));
+        let queued = worker_queue::push_bounded(
+            &mut pending,
+            WorkerCommand::DeleteLocalSibling(key.clone()),
+        );
         // Release the command queue BEFORE touching allocator mutexes: the two
         // are unrelated locks and holding both would invent an ordering, which
         // is the lock-graph change a green suite cannot see.
@@ -915,7 +943,7 @@ companion_expected_id: u64,) -> DeleteReplicationOutcome {
         let mut pending = worker_queue::lock_recover(commands);
         let queued = worker_queue::push_bounded(
             &mut pending,
-            WorkerCommand::DeleteSyncedConditional {
+            WorkerCommand::DeleteLocalSiblingConditional {
                 key: key.clone(),
                 expected_id,
                 companion: companion.clone(),

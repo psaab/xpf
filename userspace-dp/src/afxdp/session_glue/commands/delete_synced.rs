@@ -2,10 +2,11 @@ use super::super::*;
 use crate::afxdp::DeferredRedirectDelete;
 /// #17073: the caller contract of [`handle_delete_synced_with_guard`],
 /// encoded once here instead of as positional bools at every call site.
-/// The four real modes are exhaustive: `PeerSync`, `LocalClear`,
-/// `PolicyBatch`, and `#19047`'s `LocalCloseRetirement`. Each variant
-/// carries its peer-owner guard, close reason, NAT-release policy, and
-/// mirror timing together, so they can never be recombined incorrectly.
+/// The five real modes are exhaustive: `PeerSync`, `LocalSiblingFanout`,
+/// `LocalClear`, `PolicyBatch`, and `#19047`'s `LocalCloseRetirement`.
+/// Each variant carries its peer-owner guard, close reason, NAT-release
+/// policy, and mirror timing together, so they can never be recombined
+/// incorrectly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::afxdp::session_glue) enum DeleteOrigin {
     /// Peer-sync delete (`WorkerCommand::DeleteSynced` and its scoped
@@ -13,6 +14,15 @@ pub(in crate::afxdp::session_glue) enum DeleteOrigin {
     /// BPF mirror immediately, and emit no harvested close (the
     /// peer's local owner emits the one logical close).
     PeerSync,
+    /// #19321: same-node sibling fan-out (`WorkerCommand::DeleteLocalSibling`,
+    /// `WorkerCommand::DeleteLocalSiblingConditional`, and
+    /// `WorkerCommand::DeleteSyncedIfTableUnknown`). Originated by a local
+    /// worker on THIS node retiring a session, so the #9048 peer-owner guard
+    /// does not apply (even sibling `SharedPromote` copies must be torn down),
+    /// removes the BPF mirror immediately, releases this worker's NAT holder
+    /// bits, invalidates flow-cache slots via `deleted_keys`, and emits no
+    /// harvested close (the closing worker emits the one logical close).
+    LocalSiblingFanout,
     /// Local clear (`WorkerCommand::DeleteLocalControl`): no peer-owner
     /// guard, remove the BPF mirror immediately, and emit one
     /// harvested close with reason CLEAR.
@@ -57,7 +67,7 @@ impl DeleteOrigin {
     /// construction, independent of when the mirror rows are removed.
     pub(super) fn close_reason(self) -> Option<u8> {
         match self {
-            Self::PeerSync | Self::LocalCloseRetirement { .. } => None,
+            Self::PeerSync | Self::LocalSiblingFanout | Self::LocalCloseRetirement { .. } => None,
             Self::LocalClear => Some(crate::event_stream::codec::RT_FLOW_CLOSE_REASON_CLEAR),
             Self::PolicyBatch => {
                 Some(crate::event_stream::codec::RT_FLOW_CLOSE_REASON_POLICY_DELETE)
@@ -337,6 +347,120 @@ pub(in crate::afxdp::session_glue) fn handle_delete_synced_conditional(
     );
 }
 
+/// #19321: same-node sibling fan-out delete (`WorkerCommand::DeleteLocalSibling`
+/// and `WorkerCommand::DeleteSyncedIfTableUnknown`). Tears down even a sibling
+/// `SharedPromote` copy under an active RG without triggering the #9048
+/// peer-owner guard, releases this worker's NAT holder bit, deletes BPF
+/// steering immediately, records `deleted_keys` for flow-cache invalidation,
+/// and stays silent (no harvested close).
+pub(in crate::afxdp::session_glue) fn handle_delete_local_sibling(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    key: SessionKey,
+    now_ns: u64,
+    now_secs: u64,
+    deleted_keys: &mut Vec<SessionKey>,
+    worker_id: u32,
+) {
+    handle_delete_synced_with_guard(
+        sessions,
+        session_map,
+        forwarding,
+        ha_state,
+        key,
+        now_ns,
+        now_secs,
+        deleted_keys,
+        worker_id,
+        DeleteOrigin::LocalSiblingFanout,
+        &mut Vec::new(),
+        0,
+        None,
+    );
+}
+
+/// #19321: identity-conditional same-node sibling fan-out delete
+/// (`WorkerCommand::DeleteLocalSiblingConditional`). Removes the sibling's
+/// row (and matching companion) only when its live session id still matches,
+/// using `DeleteOrigin::LocalSiblingFanout` so active `SharedPromote` sibling
+/// copies are never refused by the #9048 peer-owner guard.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: mirrors handle_delete_synced_conditional signature"
+)]
+pub(in crate::afxdp::session_glue) fn handle_delete_local_sibling_conditional(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    key: SessionKey,
+    expected_id: u64,
+    now_ns: u64,
+    now_secs: u64,
+    deleted_keys: &mut Vec<SessionKey>,
+    worker_id: u32,
+    companion: Option<SessionKey>,
+    companion_expected_id: u64,
+) {
+    handle_delete_synced_with_guard(
+        sessions,
+        session_map,
+        forwarding,
+        ha_state,
+        key,
+        now_ns,
+        now_secs,
+        deleted_keys,
+        worker_id,
+        DeleteOrigin::LocalSiblingFanout,
+        &mut Vec::new(),
+        expected_id,
+        companion.map(|k| (k, companion_expected_id)),
+    );
+}
+
+pub(in crate::afxdp::session_glue) fn handle_delete_local_sibling_command(
+    ctx: &mut super::worker_command_dispatch::WorkerCommandDispatchContext<'_>,
+    key: SessionKey,
+) {
+    handle_delete_local_sibling(
+        ctx.sessions,
+        ctx.session_map,
+        ctx.forwarding,
+        ctx.ha_state,
+        key,
+        ctx.now_ns,
+        ctx.now_secs,
+        ctx.deleted_synced_keys,
+        ctx.worker_id,
+    );
+}
+
+pub(in crate::afxdp::session_glue) fn handle_delete_local_sibling_conditional_command(
+    ctx: &mut super::worker_command_dispatch::WorkerCommandDispatchContext<'_>,
+    key: SessionKey,
+    expected_id: u64,
+    companion: Option<SessionKey>,
+    companion_expected_id: u64,
+) {
+    handle_delete_local_sibling_conditional(
+        ctx.sessions,
+        ctx.session_map,
+        ctx.forwarding,
+        ctx.ha_state,
+        key,
+        expected_id,
+        ctx.now_ns,
+        ctx.now_secs,
+        ctx.deleted_synced_keys,
+        ctx.worker_id,
+        companion,
+        companion_expected_id,
+    );
+}
+
 /// #19047: synchronously retire one same-`session_id` local row that
 /// re-materialized on THIS worker while its own Close waited across an RX poll
 /// (parked behind a held tuple permit, left in the ring by a parking-budget
@@ -484,7 +608,7 @@ pub(in crate::afxdp::session_glue) fn handle_delete_synced_with_guard(
             !synced_entry_allows_local_replace(ha_state, lookup.metadata.owner_rg_id, now_secs)
         });
     if refuse {
-        PEER_DELETE_REFUSED_LOCAL_OWNED.fetch_add(1, Ordering::Relaxed);
+        note_peer_delete_refused_local_owned();
         return;
     }
     // #15950: deleting a PPTP control session (TCP/1723) by any non-expiry
@@ -670,6 +794,9 @@ mod local_close_retirement_19047_tests {
     #[test]
     fn local_close_retirement_bypasses_peer_owner_guard_under_active_ha_state_19047() {
         assert!(DeleteOrigin::PeerSync.enforces_peer_owner());
+        assert!(!DeleteOrigin::LocalSiblingFanout.enforces_peer_owner());
+        assert_eq!(DeleteOrigin::LocalSiblingFanout.close_reason(), None);
+        assert!(DeleteOrigin::LocalSiblingFanout.removes_mirror_immediately());
         assert!(!DeleteOrigin::LocalCloseRetirement { release_nat: true }.enforces_peer_owner());
         assert!(!DeleteOrigin::LocalCloseRetirement { release_nat: false }.enforces_peer_owner());
 
