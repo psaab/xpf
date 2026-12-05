@@ -12608,6 +12608,83 @@ fn tombstone_harvest_cap_transfers_drop_to_export_9856() {
     );
 }
 
+/// #19223: once the export buffer reports full (`f` returns `false`),
+/// `take_tombstones_for_export` must stop probing remaining tombstones on
+/// that tick (avoiding redundant delta builds and lock contention), discard
+/// non-matching entries, and retain every unshipped matching tombstone in
+/// exact FIFO order for retry.
+#[test]
+fn take_tombstones_for_export_short_circuits_on_full_and_preserves_order_19223() {
+    let mut table = SessionTable::new();
+    let make_key = |port: u16| {
+        let mut k = key_v4();
+        k.src_port = port;
+        k
+    };
+    for (port, owner_rg_id) in [(2001, 1), (2002, 1), (2099, 2), (2003, 1), (2004, 1)] {
+        let mut md = metadata();
+        md.owner_rg_id = owner_rg_id;
+        assert!(table.install_with_protocol(
+            make_key(port),
+            decision(),
+            md,
+            1_000,
+            PROTO_TCP,
+            TCP_SYN | TCP_ACK,
+        ));
+        let _ = table.drain_deltas(8);
+    }
+    let kick_epoch = table.current_epoch();
+    for port in [2001, 2002, 2099, 2003, 2004] {
+        table.delete(&make_key(port));
+    }
+
+    let mut probed = Vec::new();
+    let mut shipped = Vec::new();
+    let complete = table.take_tombstones_for_export(kick_epoch, &[1], |tombstone| {
+        probed.push(tombstone.key.src_port);
+        if shipped.is_empty() {
+            shipped.push(tombstone.key.src_port);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(!complete, "full signal must report incomplete");
+    assert_eq!(
+        shipped,
+        vec![2001],
+        "first matching tombstone shipped before buffer filled"
+    );
+    assert_eq!(
+        probed,
+        vec![2001, 2002],
+        "#19223: must short-circuit after the first full refusal instead of probing 2003 and 2004"
+    );
+    assert_eq!(
+        table
+            .tombstone_log
+            .iter()
+            .map(|t| t.key.src_port)
+            .collect::<Vec<_>>(),
+        vec![2002, 2003, 2004],
+        "refused and unprobed matching tombstones stay in FIFO order; non-matching RG 2099 is discarded"
+    );
+
+    let mut retried = Vec::new();
+    let complete2 = table.take_tombstones_for_export(kick_epoch, &[1], |tombstone| {
+        retried.push(tombstone.key.src_port);
+        true
+    });
+    assert!(complete2, "retry tick must complete once buffer accepts");
+    assert_eq!(
+        retried,
+        vec![2002, 2003, 2004],
+        "retry must deliver all retained tombstones in exact original order without duplicates"
+    );
+    assert!(table.tombstone_log.is_empty());
+}
+
 // === #10309: over-capacity expiry must lose no Close =====================
 //
 // The session-expiry pass emits one Close delta per expired forward session

@@ -9,14 +9,18 @@
 //!
 //! Entries are `(token, info)` tuples: the token stays OUTSIDE
 //! `SessionDeltaInfo` (W-F12 — no serde wire change, no fingerprint trip).
-//! Full policy is SPLIT: export OPENS report Full without counting (the
-//! worker pauses without advancing its cursor and retries next pass — never
-//! a drop); TOMBSTONES drop with a metric (the incremental Close + fresh
-//! take-generation backstop repairs them).
+//! Full policy is UNIFIED backpressure (#19223): both export OPENS and export
+//! TOMBSTONES report `Err(ExportBufferFull)` without counting a drop — the
+//! worker pauses without advancing its cursor, retains refused tombstones in
+//! `SessionTable::tombstone_log`, and retries next pass. `export_dropped`
+//! records only genuine tombstone loss (when `tombstone_log` itself overflows
+//! `MAX_TOMBSTONES_FOR_EXPORT`, transferred via
+//! `note_export_tombstone_drops`).
 
 use super::*;
 
-/// #9856: Full signal for export opens — pause, never drop.
+/// #9856 / #19223: Full signal for export pushes (opens and tombstones) —
+/// pause and retry, never a drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::afxdp) struct ExportBufferFull;
 
@@ -49,29 +53,30 @@ impl ExportBufferState {
         token: u64,
         info: SessionDeltaInfo,
     ) -> Result<(), ExportBufferFull> {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.len() >= EXPORT_BUFFER_CAP_ENTRIES {
-            return Err(ExportBufferFull);
-        }
-        self.export_generated.fetch_add(1, Ordering::Relaxed);
-        pending.push_back((token, info));
-        self.export_high_water
-            .fetch_max(pending.len() as u64, Ordering::Relaxed);
-        Ok(())
+        self.push_export_entry(token, info)
     }
 
-    /// Push an export TOMBSTONE for `token`. Full → drop + metric and
-    /// return `Err(Full)`. The worker leaves the tombstone queued for a
-    /// retry, while the per-window drop counter makes the eventual
-    /// control response fail closed even if the retry cannot complete.
+    /// Push an export TOMBSTONE for `token`. Full → `Err(Full)`, uncounted
+    /// (#19223): `SessionTable::take_tombstones_for_export` retains every
+    /// refused tombstone in `tombstone_log` and pauses the export cursor
+    /// until the control thread drains room — never a drop. Genuine
+    /// tombstone loss is recorded via [`Self::note_export_tombstone_drops`]
+    /// only when `tombstone_log` overflows `MAX_TOMBSTONES_FOR_EXPORT`.
     pub(in crate::afxdp) fn push_export_tombstone(
+        &self,
+        token: u64,
+        info: SessionDeltaInfo,
+    ) -> Result<(), ExportBufferFull> {
+        self.push_export_entry(token, info)
+    }
+
+    fn push_export_entry(
         &self,
         token: u64,
         info: SessionDeltaInfo,
     ) -> Result<(), ExportBufferFull> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.len() >= EXPORT_BUFFER_CAP_ENTRIES {
-            self.export_dropped.fetch_add(1, Ordering::Relaxed);
             return Err(ExportBufferFull);
         }
         self.export_generated.fetch_add(1, Ordering::Relaxed);
@@ -109,7 +114,9 @@ impl ExportBufferState {
         before - pending.len()
     }
 
-    /// Tombstone drops (opens never drop — Full is a pause signal).
+    /// Genuine tombstone drops (session-side `tombstone_log` overflow).
+    /// Full-buffer backpressure pauses both opens and tombstones without
+    /// incrementing this counter (#19223).
     pub(in crate::afxdp) fn export_dropped(&self) -> u64 {
         self.export_dropped.load(Ordering::Relaxed)
     }
@@ -123,7 +130,7 @@ impl ExportBufferState {
 
     /// Record tombstones that overflowed the bounded session-side harvest
     /// before they could reach this buffer. The active export fails closed on
-    /// the same cumulative metric as direct buffer drops.
+    /// this cumulative drop metric.
     pub(in crate::afxdp) fn note_export_tombstone_drops(&self, drops: u64) {
         self.export_dropped.fetch_add(drops, Ordering::Relaxed);
     }
@@ -215,15 +222,34 @@ mod tests {
         assert_eq!(b.drain_export(usize::MAX).len(), EXPORT_BUFFER_CAP_ENTRIES);
     }
 
-    /// Tombstones drop WITH a metric on a full buffer (incremental backstop).
+    /// #19223: tombstones report Full WITHOUT counting a drop (retained in
+    /// `SessionTable::tombstone_log` and retried on the next tick).
     #[test]
-    fn export_tombstones_drop_with_metric_on_full_9856() {
+    fn export_tombstones_pause_without_counting_drops_on_full_19223() {
         let b = ExportBufferState::new();
         for _ in 0..EXPORT_BUFFER_CAP_ENTRIES {
-            let _ = b.push_export_open(7, SessionDeltaInfo::default());
+            b.push_export_open(7, SessionDeltaInfo::default())
+                .expect("fixture fits");
         }
-        let _ = b.push_export_tombstone(7, SessionDeltaInfo::default());
-        assert_eq!(b.export_dropped(), 1);
+        assert_eq!(
+            b.push_export_tombstone(7, SessionDeltaInfo::default()),
+            Err(ExportBufferFull)
+        );
+        assert_eq!(
+            b.export_dropped(),
+            0,
+            "Full tombstones pause and retry; nothing is dropped"
+        );
+    }
+
+    /// #19223: genuine session-side tombstone harvest overflow must still
+    /// increment `export_dropped` so the export fails closed.
+    #[test]
+    fn note_export_tombstone_drops_increments_export_dropped_19223() {
+        let b = ExportBufferState::new();
+        assert_eq!(b.export_dropped(), 0);
+        b.note_export_tombstone_drops(3);
+        assert_eq!(b.export_dropped(), 3);
     }
 
     /// Stale-prefix/current-suffix: foreign-tagged leftovers are skipped

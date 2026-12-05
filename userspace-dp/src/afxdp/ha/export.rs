@@ -731,9 +731,10 @@ impl OwnerRgExportWait {
             }
         }
     }
-    /// True when a tombstone was refused by a full dedicated buffer after
-    /// this window opened. The baseline is per worker because the buffer
-    /// counters are intentionally cumulative telemetry.
+    /// True when tombstones were genuinely dropped (session-side
+    /// `tombstone_log` overflow) after this window opened. The baseline is
+    /// per worker because the buffer counters are intentionally cumulative
+    /// telemetry.
     fn export_dropped_in_window(&self) -> bool {
         self.export_buffers
             .iter()

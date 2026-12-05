@@ -8235,33 +8235,34 @@ impl SessionTable {
         );
         dropped == 0
     }
-    /// #9856: drain tombstones harvested by terminal removals for an active
-    /// owner-RG export. Entries outside this window are discarded because a
-    /// future export cannot include an already-removed incarnation.
+    /// #9856 / #19223: drain tombstones harvested by terminal removals for an
+    /// active owner-RG export. Entries outside this window are discarded
+    /// because a future export cannot include an already-removed incarnation.
     ///
     /// The callback returns false when the dedicated export buffer is full.
-    /// Matching tombstones then remain queued and the worker retries them
-    /// on a later pass without advancing its export cursor.
+    /// Once full, remaining matching tombstones stay retained in place in
+    /// original FIFO order without re-probing the callback (avoiding redundant
+    /// delta construction and export-buffer lock contention), while the worker
+    /// retries them on a later pass without advancing its export cursor.
     pub(crate) fn take_tombstones_for_export(
         &mut self,
         kick_epoch: u64,
         owner_rgs: &[i32],
         mut f: impl FnMut(&ExpiredSession) -> bool,
     ) -> bool {
-        let tombstones = std::mem::take(&mut self.tombstone_log);
-        let mut deferred = Vec::new();
         let mut complete = true;
-        for tombstone in tombstones {
+        self.tombstone_log.retain(|tombstone| {
             if tombstone.install_epoch <= kick_epoch
                 && owner_rgs.contains(&tombstone.metadata.owner_rg_id)
             {
-                if !f(&tombstone) {
-                    complete = false;
-                    deferred.push(tombstone);
+                if complete && f(tombstone) {
+                    return false;
                 }
+                complete = false;
+                return true;
             }
-        }
-        self.tombstone_log.extend(deferred);
+            false
+        });
         complete
     }
     /// Discard tombstones collected before a fresh export kick. A tombstone
