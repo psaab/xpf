@@ -532,8 +532,15 @@ the userspace dataplane admission boundary is in
   while the node can use its configured source: a bound target on a
   non-primary with no `secondary-ip-address`, or with a configured
   secondary source absent from the live target interface (#17759), is
-  unmeasurable. A not-completed probe then RELEASES any dampened down
-  state measured in a prior primary epoch (#16734), so the ip debt
+  unmeasurable. An unbound target (no `interface` configured) whose
+  non-primary `WriteTo` fails with an allowlisted routing/source-absence
+  error (`ENETUNREACH`, `EHOSTUNREACH`, `EINVAL` on FRR's cluster Null0
+  blackhole default, or `EADDRNOTAVAIL`) is likewise unmeasurable on that
+  node (#19218), while all other write errors fail closed (neutral) and an
+  independently-routable unbound target keeps measuring normally.
+  A not-completed probe then RELEASES any dampened down
+  state measured in a prior primary epoch (#16734, #19218) once its
+  dampening hold-down has elapsed, so the ip debt
   reconciles away and the demoted node becomes promotable again after
   upstream recovery instead of staying frozen at weight 0 for life.
   Only a clean address list without the configured address, or a clean
