@@ -14,6 +14,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/ipsec"
+	"github.com/psaab/xpf/pkg/routing"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
@@ -894,7 +895,19 @@ func pmechRoutePrefix(route netlink.Route) (netip.Prefix, string, bool) {
 			return netip.Prefix{}, "", false
 		}
 	} else {
-		parsed, err := netip.ParsePrefix(route.Dst.String())
+		dstFamily := route.Family
+		if dstFamily == 0 {
+			if _, bits := route.Dst.Mask.Size(); bits == 128 {
+				dstFamily = unix.AF_INET6
+			} else {
+				dstFamily = unix.AF_INET
+			}
+		}
+		formatted, ok := routing.FormatIPNetForFamily(route.Dst, dstFamily)
+		if !ok {
+			return netip.Prefix{}, "", false
+		}
+		parsed, err := netip.ParsePrefix(formatted)
 		if err != nil {
 			return netip.Prefix{}, "", false
 		}

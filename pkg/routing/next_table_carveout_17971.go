@@ -84,8 +84,9 @@ func nextTableDynamicCarveoutRules(
 		if err != nil {
 			continue
 		}
+		_, addressBits := dst.Mask.Size()
 		family := unix.AF_INET
-		if dst.IP.To4() == nil {
+		if addressBits == 128 {
 			family = unix.AF_INET6
 		}
 		if family != route.Family {
@@ -106,6 +107,16 @@ func nextTableDynamicCarveoutRules(
 	return rules
 }
 
+func carveoutRulePrefix(rule *netlink.Rule) string {
+	if rule == nil || rule.Dst == nil {
+		return ""
+	}
+	if formatted, ok := FormatIPNetForFamily(rule.Dst, rule.Family); ok {
+		return formatted
+	}
+	return rule.Dst.String()
+}
+
 // desiredMainCarveoutRules computes the complete desired slot-0 exception
 // set: configured statics (as in #17684) plus the live learned rows. The
 // dump runs FIRST — before any kernel mutation inside this reconcile —
@@ -123,7 +134,7 @@ func (n *nextTableManager) desiredMainCarveoutRules(
 	desired := nextTableMainCarveoutRules(routes, admittedLeakRoutes, definedInstances, ingressIfaces)
 	seen := make(map[nextTableCarveoutKey]struct{}, len(desired))
 	for _, rule := range desired {
-		seen[nextTableCarveoutKey{family: rule.Family, prefix: rule.Dst.String(), ifname: rule.IifName}] = struct{}{}
+		seen[nextTableCarveoutKey{family: rule.Family, prefix: carveoutRulePrefix(rule), ifname: rule.IifName}] = struct{}{}
 	}
 	if n.mainRoutes == nil {
 		return desired, nil
@@ -140,13 +151,14 @@ func (n *nextTableManager) desiredMainCarveoutRules(
 		if dynamic[i].Priority != dynamic[j].Priority {
 			return dynamic[i].Priority < dynamic[j].Priority
 		}
-		if dynamic[i].Dst.String() != dynamic[j].Dst.String() {
-			return dynamic[i].Dst.String() < dynamic[j].Dst.String()
+		pi, pj := carveoutRulePrefix(dynamic[i]), carveoutRulePrefix(dynamic[j])
+		if pi != pj {
+			return pi < pj
 		}
 		return dynamic[i].IifName < dynamic[j].IifName
 	})
 	for _, rule := range dynamic {
-		key := nextTableCarveoutKey{family: rule.Family, prefix: rule.Dst.String(), ifname: rule.IifName}
+		key := nextTableCarveoutKey{family: rule.Family, prefix: carveoutRulePrefix(rule), ifname: rule.IifName}
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -189,11 +201,12 @@ func (n *nextTableManager) reconcileMainCarveouts(
 			candidate := r
 			candidate.Type = unix.RTN_UNICAST
 			if delErr := n.ops.RuleDel(&candidate); delErr != nil && !isRuleAlreadyGone(delErr) {
+				prefix := carveoutRulePrefix(&r)
 				slog.Warn("failed to delete stale next-table main-table carve-out",
-					"priority", r.Priority, "destination", r.Dst, "err", delErr)
+					"priority", r.Priority, "destination", prefix, "err", delErr)
 				errs = append(errs, fmt.Errorf(
 					"delete stale next-table main-table carve-out destination %s iif %s: %w",
-					r.Dst, r.IifName, delErr))
+					prefix, r.IifName, delErr))
 			}
 		}
 	}
@@ -203,7 +216,7 @@ func (n *nextTableManager) reconcileMainCarveouts(
 			if !isRuleAlreadyPresent(err) {
 				errs = append(errs, fmt.Errorf(
 					"add next-table main-table carve-out destination %s iif %s: %w",
-					rule.Dst, rule.IifName, err))
+					carveoutRulePrefix(rule), rule.IifName, err))
 			}
 		} else {
 			added = append(added, rule)
@@ -214,7 +227,7 @@ func (n *nextTableManager) reconcileMainCarveouts(
 			if err := n.ops.RuleDel(rule); err != nil && !isRuleAlreadyGone(err) {
 				errs = append(errs, fmt.Errorf(
 					"roll back next-table main-table carve-out destination %s iif %s: %w",
-					rule.Dst, rule.IifName, err))
+					carveoutRulePrefix(rule), rule.IifName, err))
 			}
 		}
 	}

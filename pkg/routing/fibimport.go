@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 
@@ -351,6 +352,8 @@ func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(i
 		mtu = 0
 	}
 	if blackhole || reject {
+		isDefault := (family == netlink.FAMILY_V4 && dst == "0.0.0.0/0") ||
+			(family == netlink.FAMILY_V6 && dst == "::/0")
 		return LearnedRoute{
 			TableID:     tableID,
 			Family:      family,
@@ -358,7 +361,7 @@ func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(i
 			Destination: dst,
 			Discard:     blackhole,
 			Reject:      reject,
-			ClusterTerminal: (dst == "0.0.0.0/0" || dst == "::/0") &&
+			ClusterTerminal: isDefault &&
 				clusterStaticProtocol(r.Protocol) &&
 				r.Priority == clusterNull0KernelPriority,
 			Protocol: rtProtoName(r.Protocol),
@@ -385,6 +388,53 @@ func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(i
 	}, true
 }
 
+// ipNetToPrefixForFamily converts a netlink route/rule prefix into a canonical
+// masked netip.Prefix without Go's net.IPNet.String()/IP.To4() IPv4-mapped
+// IPv6 folding (#19219). Rejects masks or IP widths that contradict family.
+func ipNetToPrefixForFamily(dst *net.IPNet, family int) (netip.Prefix, bool) {
+	if dst == nil {
+		return netip.Prefix{}, false
+	}
+	ones, bits := dst.Mask.Size()
+	switch family {
+	case netlink.FAMILY_V6:
+		if len(dst.IP) != net.IPv6len || bits != 128 {
+			return netip.Prefix{}, false
+		}
+		pfx := netip.PrefixFrom(netip.AddrFrom16([16]byte(dst.IP)), ones).Masked()
+		if !pfx.IsValid() {
+			return netip.Prefix{}, false
+		}
+		return pfx, true
+	case netlink.FAMILY_V4:
+		ip4 := dst.IP.To4()
+		if ip4 == nil || bits != 32 {
+			return netip.Prefix{}, false
+		}
+		pfx := netip.PrefixFrom(netip.AddrFrom4([4]byte(ip4)), ones).Masked()
+		if !pfx.IsValid() {
+			return netip.Prefix{}, false
+		}
+		return pfx, true
+	default:
+		return netip.Prefix{}, false
+	}
+}
+
+// FormatIPNetForFamily renders a netlink route/rule prefix without Go's
+// net.IPNet.String() IPv4-mapped IPv6 folding (#19219). net.IPNet.String()
+// calls IP.To4() and slices Mask[12:], turning FAMILY_V6 ::ffff:192.0.2.0/120
+// into "192.0.2.0/24" and ::ffff:0:0/96 into "0.0.0.0/0". Using netip keeps
+// 16-byte IPv6 addresses in their "::ffff:a.b.c.d/<len>" form and rejects
+// masks or IP widths that contradict the netlink address family.
+func FormatIPNetForFamily(dst *net.IPNet, family int) (string, bool) {
+	pfx, ok := ipNetToPrefixForFamily(dst, family)
+	if !ok {
+		return "", false
+	}
+	return pfx.String(), true
+}
+
 // learnedRouteDestination renders the route prefix, normalising the kernel's
 // nil-Dst representation of a default route.
 //
@@ -395,12 +445,16 @@ func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(i
 // routeToEntry already does for the display path.
 func learnedRouteDestination(r netlink.Route, family int) (string, bool) {
 	if r.Dst != nil {
-		return r.Dst.String(), true
+		return FormatIPNetForFamily(r.Dst, family)
 	}
-	if family == netlink.FAMILY_V6 {
+	switch family {
+	case netlink.FAMILY_V6:
 		return "::/0", true
+	case netlink.FAMILY_V4:
+		return "0.0.0.0/0", true
+	default:
+		return "", false
 	}
-	return "0.0.0.0/0", true
 }
 
 // deadOrLinkDownNexthopFlags are the rtnh_flags bits (rtm_flags for a

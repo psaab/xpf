@@ -6104,6 +6104,47 @@ fn route_family_contradicts_destination_fails_closed() {
     ));
 }
 
+/// #19219: IPv4-mapped IPv6 prefixes formatted with their "::ffff:" prefix in
+/// inet6.0 must parse as Ipv6Net and install cleanly without RouteFamilyMismatch.
+#[test]
+fn ipv4_mapped_ipv6_routes_install_in_inet6_without_family_mismatch_19219() {
+    let snapshot = ConfigSnapshot {
+        routes: vec![
+            crate::RouteSnapshot {
+                table: "inet6.0".into(),
+                family: "inet6".into(),
+                destination: "::ffff:192.0.2.0/120".into(),
+                discard: true,
+                preference: 200,
+                ..Default::default()
+            },
+            crate::RouteSnapshot {
+                table: "inet6.0".into(),
+                family: "inet6".into(),
+                destination: "::ffff:0.0.0.0/96".into(),
+                discard: true,
+                preference: 200,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let state = try_build_forwarding_state_with_policy_counters(
+        &snapshot,
+        &crate::policy::PolicyCounterStore::default(),
+    )
+    .expect("IPv4-mapped IPv6 routes in inet6.0 must build without RouteFamilyMismatch");
+    let inet6 = state
+        .routes_v6
+        .get("inet6.0")
+        .expect("inet6.0 table must be populated");
+    assert_eq!(inet6.len(), 2, "expected both IPv4-mapped IPv6 routes in inet6.0");
+    assert!(
+        inet6.iter().all(|r| r.discard && !r.cluster_terminal),
+        "mapped routes must remain non-cluster-terminal discards"
+    );
+}
+
 /// #6568 (member 1): a route whose destination parses as NEITHER family fails
 /// the snapshot CLOSED via `RouteDestinationUnparseable`.
 ///

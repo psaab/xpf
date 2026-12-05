@@ -31,12 +31,185 @@ const FRA_DSCP = nl.FRA_DPORT_RANGE + 1
 // maxDSCP is the largest value the 6-bit DiffServ code point can hold.
 const maxDSCP = 63
 
-// dscpRuleOps is the production ruleOps. It embeds *netlink.Handle so RuleAdd /
-// RuleDel / RuleList remain the library's implementations, and adds the
+// dscpRuleOps is the production ruleOps. It embeds *netlink.Handle for normal
+// RuleList/RuleAdd/RuleDel operations, overrides RuleAdd/RuleDel for
+// IPv4-mapped IPv6 selectors where vishvananda/netlink@v1.3.1's nl.GetIPFamily
+// folds ::ffff:... to AF_INET and triggers EINVAL (#19219), and adds the
 // operations the library cannot express: the DSCP selector below, and the
 // #9819 l3mdev terminator in rule_l3mdev_linux.go.
 type dscpRuleOps struct {
 	*netlink.Handle
+}
+
+// fibRuleInvert mirrors netlink.FibRuleInvert (FIB_RULE_INVERT in uapi).
+const fibRuleInvert = 0x2
+
+// RuleAdd installs a policy-routing rule, encoding IPv4-mapped IPv6 selectors
+// directly so msg.Family stays AF_INET6 with a 16-byte address (#19219).
+func (o dscpRuleOps) RuleAdd(rule *netlink.Rule) error {
+	if ruleHasIPv4MappedIPv6(rule) {
+		return executeRawRuleRequest(rule, unix.RTM_NEWRULE,
+			unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK)
+	}
+	return o.Handle.RuleAdd(rule)
+}
+
+// RuleDel removes a policy-routing rule, encoding IPv4-mapped IPv6 selectors
+// directly so msg.Family stays AF_INET6 with a 16-byte address (#19219).
+func (o dscpRuleOps) RuleDel(rule *netlink.Rule) error {
+	if ruleHasIPv4MappedIPv6(rule) {
+		return executeRawRuleRequest(rule, unix.RTM_DELRULE, unix.NLM_F_ACK)
+	}
+	return o.Handle.RuleDel(rule)
+}
+
+func ipNetIsIPv4MappedIPv6(n *net.IPNet, ruleFamily int) bool {
+	if n == nil || n.IP == nil || n.IP.To4() == nil {
+		return false
+	}
+	_, bits := n.Mask.Size()
+	return ruleFamily == unix.AF_INET6 || bits == 128
+}
+
+func ruleHasIPv4MappedIPv6(rule *netlink.Rule) bool {
+	if rule == nil {
+		return false
+	}
+	return ipNetIsIPv4MappedIPv6(rule.Dst, rule.Family) ||
+		ipNetIsIPv4MappedIPv6(rule.Src, rule.Family)
+}
+
+// ruleIPFamily derives the netlink address family for a rule's IPNet without
+// vishvananda/netlink's nl.GetIPFamily (IP.To4()) IPv4-mapped IPv6 folding.
+func ruleIPFamily(n *net.IPNet, ruleFamily int) uint8 {
+	if n != nil {
+		if _, bits := n.Mask.Size(); bits == 128 {
+			return unix.AF_INET6
+		} else if bits == 32 {
+			return unix.AF_INET
+		}
+	}
+	if ruleFamily == unix.AF_INET || ruleFamily == unix.AF_INET6 {
+		return uint8(ruleFamily)
+	}
+	if n != nil && n.IP != nil {
+		return uint8(nl.GetIPFamily(n.IP))
+	}
+	return unix.AF_INET
+}
+
+// executeRawRuleRequest mirrors vishvananda/netlink@v1.3.1's ruleHandle but
+// uses ruleIPFamily/ruleIPBytes so AF_INET6 ::ffff:... rules carry msg.Family =
+// AF_INET6 and a 16-byte RTA_DST/RTA_SRC rather than AF_INET with Dst_len=120.
+func executeRawRuleRequest(rule *netlink.Rule, proto, flags int) error {
+	if rule == nil {
+		return fmt.Errorf("rule request: nil rule")
+	}
+	req := nl.NewNetlinkRequest(proto, flags)
+	native := nl.NativeEndian()
+
+	msg := nl.NewRtMsg()
+	msg.Family = unix.AF_INET
+	msg.Protocol = unix.RTPROT_BOOT
+	msg.Scope = unix.RT_SCOPE_UNIVERSE
+	msg.Table = unix.RT_TABLE_UNSPEC
+	msg.Type = rule.Type
+	if msg.Type == 0 && flags&unix.NLM_F_CREATE > 0 {
+		msg.Type = unix.RTN_UNICAST
+	}
+	if rule.Invert {
+		msg.Flags |= fibRuleInvert
+	}
+	if rule.Family != 0 {
+		msg.Family = uint8(rule.Family)
+	}
+	if rule.Table >= 0 && rule.Table < 256 {
+		msg.Table = uint8(rule.Table)
+	}
+	if rule.Tos != 0 {
+		msg.Tos = uint8(rule.Tos)
+	}
+	if rule.Goto >= 0 {
+		msg.Type = nl.FR_ACT_GOTO
+	}
+
+	var dstFamily uint8
+	var addrAttrs []*nl.RtAttr
+	if rule.Dst != nil && rule.Dst.IP != nil {
+		dstLen, _ := rule.Dst.Mask.Size()
+		msg.Dst_len = uint8(dstLen)
+		msg.Family = ruleIPFamily(rule.Dst, rule.Family)
+		dstFamily = msg.Family
+		addrAttrs = append(addrAttrs, nl.NewRtAttr(unix.RTA_DST, ruleIPBytes(rule.Dst.IP, msg.Family)))
+	}
+	if rule.Src != nil && rule.Src.IP != nil {
+		msg.Family = ruleIPFamily(rule.Src, rule.Family)
+		if dstFamily != 0 && dstFamily != msg.Family {
+			return fmt.Errorf("source and destination ip are not the same IP family")
+		}
+		srcLen, _ := rule.Src.Mask.Size()
+		msg.Src_len = uint8(srcLen)
+		addrAttrs = append(addrAttrs, nl.NewRtAttr(unix.RTA_SRC, ruleIPBytes(rule.Src.IP, msg.Family)))
+	}
+
+	req.AddData(msg)
+	for i := range addrAttrs {
+		req.AddData(addrAttrs[i])
+	}
+
+	if rule.Priority >= 0 {
+		req.AddData(nl.NewRtAttr(nl.FRA_PRIORITY, nl.Uint32Attr(uint32(rule.Priority))))
+	}
+	if rule.Mark != 0 || rule.Mask != nil {
+		req.AddData(nl.NewRtAttr(nl.FRA_FWMARK, nl.Uint32Attr(rule.Mark)))
+	}
+	if rule.Mask != nil {
+		req.AddData(nl.NewRtAttr(nl.FRA_FWMASK, nl.Uint32Attr(*rule.Mask)))
+	}
+	if rule.Flow >= 0 {
+		req.AddData(nl.NewRtAttr(nl.FRA_FLOW, nl.Uint32Attr(uint32(rule.Flow))))
+	}
+	if rule.TunID > 0 {
+		req.AddData(nl.NewRtAttr(nl.FRA_TUN_ID, nl.Uint32Attr(uint32(rule.TunID))))
+	}
+	if rule.Table >= 256 {
+		req.AddData(nl.NewRtAttr(nl.FRA_TABLE, nl.Uint32Attr(uint32(rule.Table))))
+	}
+	if rule.Table > 0 {
+		if rule.SuppressPrefixlen >= 0 {
+			req.AddData(nl.NewRtAttr(nl.FRA_SUPPRESS_PREFIXLEN, nl.Uint32Attr(uint32(rule.SuppressPrefixlen))))
+		}
+		if rule.SuppressIfgroup >= 0 {
+			req.AddData(nl.NewRtAttr(nl.FRA_SUPPRESS_IFGROUP, nl.Uint32Attr(uint32(rule.SuppressIfgroup))))
+		}
+	}
+	if rule.IifName != "" {
+		req.AddData(nl.NewRtAttr(nl.FRA_IIFNAME, nl.ZeroTerminated(rule.IifName)))
+	}
+	if rule.OifName != "" {
+		req.AddData(nl.NewRtAttr(nl.FRA_OIFNAME, nl.ZeroTerminated(rule.OifName)))
+	}
+	if rule.Goto >= 0 {
+		req.AddData(nl.NewRtAttr(nl.FRA_GOTO, nl.Uint32Attr(uint32(rule.Goto))))
+	}
+	if rule.IPProto > 0 {
+		req.AddData(nl.NewRtAttr(nl.FRA_IP_PROTO, nl.Uint32Attr(uint32(rule.IPProto))))
+	}
+	if rule.Dport != nil {
+		req.AddData(nl.NewRtAttr(nl.FRA_DPORT_RANGE, rulePortRangeBytes(native, rule.Dport)))
+	}
+	if rule.Sport != nil {
+		req.AddData(nl.NewRtAttr(nl.FRA_SPORT_RANGE, rulePortRangeBytes(native, rule.Sport)))
+	}
+	if rule.UIDRange != nil {
+		req.AddData(nl.NewRtAttr(nl.FRA_UID_RANGE, ruleUIDRangeBytes(native, rule.UIDRange)))
+	}
+	if rule.Protocol > 0 {
+		req.AddData(nl.NewRtAttr(nl.FRA_PROTOCOL, nl.Uint8Attr(rule.Protocol)))
+	}
+
+	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	return err
 }
 
 // RuleAddDSCP installs a policy-routing rule carrying a DSCP selector.
@@ -98,12 +271,12 @@ func (o dscpRuleOps) RuleAddDSCP(rule *netlink.Rule, dscp uint8) error {
 	if rule.Dst != nil && rule.Dst.IP != nil {
 		dstLen, _ := rule.Dst.Mask.Size()
 		msg.Dst_len = uint8(dstLen)
-		msg.Family = uint8(nl.GetIPFamily(rule.Dst.IP))
+		msg.Family = ruleIPFamily(rule.Dst, rule.Family)
 		dstFamily = msg.Family
 		addrAttrs = append(addrAttrs, nl.NewRtAttr(unix.RTA_DST, ruleIPBytes(rule.Dst.IP, msg.Family)))
 	}
 	if rule.Src != nil && rule.Src.IP != nil {
-		msg.Family = uint8(nl.GetIPFamily(rule.Src.IP))
+		msg.Family = ruleIPFamily(rule.Src, rule.Family)
 		if dstFamily != 0 && dstFamily != msg.Family {
 			return fmt.Errorf("dscp rule: source and destination are not the same IP family")
 		}
@@ -263,6 +436,16 @@ func rulePortRangeBytes(native interface {
 	b := make([]byte, 4)
 	native.PutUint16(b[0:2], r.Start)
 	native.PutUint16(b[2:4], r.End)
+	return b
+}
+
+// ruleUIDRangeBytes encodes FRA_UID_RANGE as two native-order u32s.
+func ruleUIDRangeBytes(native interface {
+	PutUint32([]byte, uint32)
+}, r *netlink.RuleUIDRange) []byte {
+	b := make([]byte, 8)
+	native.PutUint32(b[0:4], r.Start)
+	native.PutUint32(b[4:8], r.End)
 	return b
 }
 
