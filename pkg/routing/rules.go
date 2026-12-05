@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -439,6 +440,7 @@ func nextTableAdmittedRoutes(
 // main-table exception derivations compete against.
 type nextTableLeakPrefix struct {
 	dst       *net.IPNet
+	prefix    netip.Prefix
 	family    int
 	prefixLen int
 }
@@ -456,12 +458,21 @@ func nextTableAdmittedLeakPrefixes(admittedLeakRoutes []*config.StaticRoute) []n
 		if err != nil {
 			continue
 		}
-		prefixLen, _ := dst.Mask.Size()
+		prefixLen, addressBits := dst.Mask.Size()
 		family := unix.AF_INET
-		if dst.IP.To4() == nil {
+		if addressBits == 128 {
 			family = unix.AF_INET6
 		}
-		leakPrefixes = append(leakPrefixes, nextTableLeakPrefix{dst: dst, family: family, prefixLen: prefixLen})
+		pfx, ok := ipNetToPrefixForFamily(dst, family)
+		if !ok {
+			continue
+		}
+		leakPrefixes = append(leakPrefixes, nextTableLeakPrefix{
+			dst:       dst,
+			prefix:    pfx,
+			family:    family,
+			prefixLen: prefixLen,
+		})
 	}
 	return leakPrefixes
 }
@@ -481,8 +492,12 @@ func mintNextTableCarveout(
 	dst *net.IPNet, family int, ingressIfaces []string,
 ) []*netlink.Rule {
 	prefixLen, addressBits := dst.Mask.Size()
+	prefixStr, ok := FormatIPNetForFamily(dst, family)
+	if !ok {
+		return rules
+	}
 	for _, iif := range ingressIfaces {
-		key := nextTableCarveoutKey{family: family, prefix: dst.String(), ifname: iif}
+		key := nextTableCarveoutKey{family: family, prefix: prefixStr, ifname: iif}
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -523,8 +538,9 @@ func nextTableMainCarveoutRules(
 		if !ok {
 			continue
 		}
+		_, addressBits := dst.Mask.Size()
 		family := unix.AF_INET
-		if dst.IP.To4() == nil {
+		if addressBits == 128 {
 			family = unix.AF_INET6
 		}
 		if !nextTableCarveoutMatchesLeak(dst, family, leakPrefixes) {
@@ -540,10 +556,18 @@ func nextTableMainCarveoutRules(
 // that contains it — the merged-walk condition under which the Rust FIB
 // promotes the main-table outcome over the next-table candidate
 // (junos_next_table_winner's SourceTable arm).
+//
+// Uses netip.Prefix.Contains rather than net.IPNet.Contains so IPv4-mapped
+// IPv6 prefixes (::ffff:192.0.2.0/120) match IPv6 leaks such as ::/0 instead
+// of failing Contains after IP.To4() shrinks them to 4 bytes (#19219).
 func nextTableCarveoutMatchesLeak(dst *net.IPNet, family int, leakPrefixes []nextTableLeakPrefix) bool {
-	prefixLen, _ := dst.Mask.Size()
+	dstPrefix, ok := ipNetToPrefixForFamily(dst, family)
+	if !ok {
+		return false
+	}
 	for _, leak := range leakPrefixes {
-		if leak.family == family && prefixLen > leak.prefixLen && leak.dst.Contains(dst.IP) {
+		if leak.family == family && dstPrefix.Bits() > leak.prefixLen &&
+			leak.prefix.IsValid() && leak.prefix.Contains(dstPrefix.Addr()) {
 			return true
 		}
 	}
@@ -561,9 +585,11 @@ func staticRouteDestinationPrefix(destination string) (*net.IPNet, bool) {
 		return nil, false
 	}
 	bits := 128
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-		bits = 32
+	if !strings.Contains(destination, ":") {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+			bits = 32
+		}
 	}
 	return &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}, true
 }

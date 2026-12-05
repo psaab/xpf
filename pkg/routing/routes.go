@@ -305,7 +305,11 @@ func (rr *routeReader) routeToEntryWithLinkName(r netlink.Route, family int, lin
 	}
 
 	if r.Dst != nil {
-		entry.Destination = r.Dst.String()
+		if dst, ok := FormatIPNetForFamily(r.Dst, family); ok {
+			entry.Destination = dst
+		} else {
+			entry.Destination = r.Dst.String()
+		}
 	} else {
 		if family == netlink.FAMILY_V6 {
 			entry.Destination = "::/0"

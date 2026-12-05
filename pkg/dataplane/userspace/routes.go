@@ -242,15 +242,9 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 		// it never reaches the helper: the operator gets a diagnostic naming
 		// the route instead of a silent forwarding hole. The Rust side now
 		// fails the snapshot closed on the same condition as defence in depth.
-		if dest, ok := routeDestinationForWire(snap.Destination); ok {
-			snap.Destination = dest
-		} else {
-			slog.Warn("dropping route with an unusable destination from the "+
-				"helper FIB: it is neither a CIDR prefix nor a bare IP "+
-				"address, so the userspace dataplane cannot install it "+
-				"(#6568). Traffic to it will follow a less-specific route",
-				"destination", snap.Destination, "table", snap.Table,
-				"family", snap.Family, "discard", snap.Discard)
+		var ok bool
+		snap, ok = validateRouteSnapshotForWire(snap)
+		if !ok {
 			return
 		}
 		// #3770 (H8): the dedupe key includes NextHopWeights, Discard,
@@ -634,10 +628,18 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 				if !ribGroupReturnAuthorized(cfg, sourceName, peerName, family) {
 					continue
 				}
+				dst, ok := routing.FormatIPNetForFamily(rule.Dst, family)
+				if !ok {
+					slog.Warn("dropping ip-rule with invalid or family-mismatched "+
+						"destination from the helper FIB mirror (#19219)",
+						"family", familyStr, "priority", rule.Priority, "table", rule.Table,
+						"destination", rule.Dst.String())
+					continue
+				}
 				addLiveSnapshot(RouteSnapshot{
 					Table:        sourceName + suffix,
 					Family:       familyStr,
-					Destination:  rule.Dst.String(),
+					Destination:  dst,
 					NextTable:    peerName + suffix,
 					RulePriority: uint32(rule.Priority),
 				})
@@ -647,10 +649,18 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 			if !ok {
 				continue
 			}
+			dst, ok := routing.FormatIPNetForFamily(rule.Dst, family)
+			if !ok {
+				slog.Warn("dropping ip-rule with invalid or family-mismatched "+
+					"destination from the helper FIB mirror (#19219)",
+					"family", familyStr, "priority", rule.Priority, "table", rule.Table,
+					"destination", rule.Dst.String())
+				continue
+			}
 			addLiveSnapshot(RouteSnapshot{
 				Table:        mainTable,
 				Family:       familyStr,
-				Destination:  rule.Dst.String(),
+				Destination:  dst,
 				NextTable:    instName + suffix,
 				RulePriority: uint32(rule.Priority),
 			})
@@ -1216,6 +1226,52 @@ func routeDestinationForWire(dest string) (string, bool) {
 	return "", false
 }
 
+// validateRouteSnapshotForWire normalizes a snapshot row's destination for the
+// Rust FIB wire boundary (#6568) and enforces family agreement (#19219).
+func validateRouteSnapshotForWire(snap RouteSnapshot) (RouteSnapshot, bool) {
+	if dest, ok := routeDestinationForWire(snap.Destination); ok {
+		snap.Destination = dest
+	} else {
+		slog.Warn("dropping route with an unusable destination from the "+
+			"helper FIB: it is neither a CIDR prefix nor a bare IP "+
+			"address, so the userspace dataplane cannot install it "+
+			"(#6568). Traffic to it will follow a less-specific route",
+			"destination", snap.Destination, "table", snap.Table,
+			"family", snap.Family, "discard", snap.Discard)
+		return RouteSnapshot{}, false
+	}
+	if !routeDestinationMatchesFamily(snap.Destination, snap.Family) {
+		slog.Warn("dropping route whose destination address family "+
+			"contradicts its declared route family from the helper FIB (#19219)",
+			"destination", snap.Destination, "table", snap.Table,
+			"family", snap.Family, "discard", snap.Discard)
+		return RouteSnapshot{}, false
+	}
+	return snap, true
+}
+
+// routeDestinationMatchesFamily reports whether a wire-form destination's
+// address family agrees with a non-empty declared RouteSnapshot.Family
+// ("inet" or "inet6"), mirroring Rust route_family_mismatch (#3771/#19219).
+// Helper-refused padded masks (#12507) fail netip.ParsePrefix intentionally so
+// they still reach Rust to trigger fail-closed RouteDestinationUnparseable; for
+// those already-ParseCIDR-validated strings, fall back to the colon family
+// discriminator.
+func routeDestinationMatchesFamily(dest, family string) bool {
+	fam := strings.TrimSpace(family)
+	if fam == "" {
+		return true
+	}
+	wantV6 := strings.EqualFold(fam, "inet6")
+	if !wantV6 && !strings.EqualFold(fam, "inet") {
+		return false
+	}
+	if p, err := netip.ParsePrefix(dest); err == nil {
+		return p.Addr().Is6() == wantV6
+	}
+	return strings.Contains(dest, ":") == wantV6
+}
+
 // canonicalRoutePrefix mask-normalizes a CIDR for overlay matching and
 // returns "" when the input does not parse as a CIDR (#3772 M8). The
 // caller in applyRouteOverlay treats "" as "skip this entry", so an
@@ -1223,12 +1279,26 @@ func routeDestinationForWire(dest string) (string, bool) {
 // injected into the FIB verbatim as a garbage prefix. Previously the
 // function returned the raw string, contradicting this contract and its
 // own doc comment, and let a malformed overlay destination through.
+//
+// Keeps net.ParseCIDR so helper-supported zero-padded masks (e.g. "/08",
+// "/064") remain accepted identically to pre-#19219, then formats via
+// routing.FormatIPNetForFamily so IPv4-mapped IPv6 prefixes
+// ("::ffff:192.0.2.0/120") retain their IPv6 spelling instead of folding into
+// IPv4 ("192.0.2.0/24") (#19219).
 func canonicalRoutePrefix(s string) string {
 	_, n, err := net.ParseCIDR(s)
 	if err != nil || n == nil {
 		return ""
 	}
-	return n.String()
+	_, bits := n.Mask.Size()
+	family := netlink.FAMILY_V4
+	if bits == 128 {
+		family = netlink.FAMILY_V6
+	}
+	if formatted, ok := routing.FormatIPNetForFamily(n, family); ok {
+		return formatted
+	}
+	return ""
 }
 
 // #9132: visit each routing-instance member twice — explicit refs first, then
@@ -1779,6 +1849,13 @@ func addLearnedRouteSnapshots(cfg *config.Config, existing []RouteSnapshot, addS
 				"destination from the helper FIB (#7409)",
 				"destination", lr.Destination, "table", table,
 				"family", family, "protocol", lr.Protocol)
+			continue
+		}
+		if !routeDestinationMatchesFamily(dest, family) {
+			slog.Warn("dropping a kernel-learned route whose destination address "+
+				"family contradicts its route family from the helper FIB (#19219)",
+				"destination", lr.Destination, "wire_destination", dest,
+				"table", table, "family", family, "protocol", lr.Protocol)
 			continue
 		}
 		key := learnedRouteGapKey(table, family, dest)
