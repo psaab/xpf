@@ -1019,11 +1019,16 @@ The rest of the contract:
   them as fail-closed (`SessionExpiryProbe::IdleCrossed`), the same state a
   row has between crossing and the next 1 s GC tick. The window is only
   longer, by the lag above.
-- **With an unread event stream (R9 P1).** Each continuation iteration's
-  Close flush can wait one `WORKER_LOSSLESS_QUEUE_BUDGET` (1 s) against a
-  connected-but-unread stream. That latches loss-of-sync, and the same
-  iteration's #2442 resync re-exports every owned forward row, including the
-  not-yet-reaped tail of the cohort.
+- **With an unread event stream (R9 P1 / #19225).** On a freshly stalled
+  connected-but-unread stream, the first stalled iteration's incremental flush
+  waits at most one `WORKER_LOSSLESS_QUEUE_BUDGET` (1 s), latches loss-of-sync,
+  and arms the shared stream-scoped stall horizon (`loss_resync_probe_until_ns`,
+  5 s) plus 10 ms probe pacing (`incremental_lossless_not_before_ns`). Subsequent
+  iterations (including continuation Close flushes and `CommandExport` ticks)
+  skip inside the 10 ms quiet window (`SkipDeferred`) and zero-wait probe once
+  per 10 ms (`ProbeZeroWait`, 0 sleeps) rather than re-arming a 1 s wait every
+  iteration (#19225), while the owed #2442 resync re-exports every owned forward
+  row once the consumer drains.
   - #14646 gated bulk (LossResync) sends per flush CALL, so that resync paid
     one budget per 256-delta batch. The 1,280-pair cell at `956417850a`
     measured 1 incremental + 5 bulk waits, 6.0 s of worker loop in ONE
@@ -1078,6 +1083,13 @@ The rest of the contract:
       Go daemon's `userspaceStreamFallbackFence` (guarded by
       `userspaceDeltaSyncMu`) fences any remaining `StreamSeq == 0` fallback
       copies against newer streamed events (including streamed Closes).
+  - **#19225 cross-iteration incremental probe-first & pacing:** incremental
+    flushes now share `loss_resync_probe_until_ns` (5 s) and carry a 10 ms
+    `incremental_lossless_not_before_ns` quiet window (`SkipDeferred` ->
+    `ProbeZeroWait`), plus per-worker stderr warning rate-limiting. Clean
+    `LossResync` completion, 64 consecutive `ProbeZeroWait` successes
+    (`INCREMENTAL_PROBE_RECOVERY_STREAK`), disconnect, or quiet horizon expiry
+    restores `NormalWait`. Details in `event_stream/README.md`.
 
 **Why it exists.** RG activation (`RefreshOwnerRGS` → `refresh_for_ha_transition`)
 re-stamps every HA-managed row to the activation instant T0. With UDP's 60 s

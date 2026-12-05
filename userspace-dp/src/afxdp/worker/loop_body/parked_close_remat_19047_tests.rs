@@ -248,6 +248,7 @@ impl RematWorker19047 {
             &mut false,
             &mut None,
             0,
+            0,
             &deltas,
         );
     }
@@ -321,6 +322,7 @@ impl RematWorker19047 {
                 wedged,
                 &mut false,
                 &mut None,
+                now_ns,
                 0,
                 deltas,
             );
@@ -1082,6 +1084,7 @@ fn local_close_retirement_records_forward_wire_and_reverse_invalidations_19047()
         &mut w.wedged,
         &mut false,
         &mut None,
+        None,
         Some(&mut w.table),
         &mut deleted_local_keys,
     );
@@ -1297,6 +1300,7 @@ fn overflow_chunk_requeue_accounts_for_cancelled_ring_open_19047() {
             &mut false,
             &mut None,
             0,
+            0,
             deltas,
         );
         drop(hold_b);
@@ -1439,6 +1443,7 @@ fn mid_batch_permit_race_requeue_cancels_trailing_same_id_open_19047() {
         &mut w.wedged,
         &mut false,
         &mut None,
+        0,
         0,
         &batch,
     );
@@ -1835,6 +1840,7 @@ fn flush_session_deltas_loop_evicts_rematerialized_flow_cache_slots_and_preserve
         &mut w.wedged,
         &mut false,
         &mut None,
+        0,
         0,
         &[close],
     );

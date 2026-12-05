@@ -198,6 +198,7 @@ impl F1Worker {
             &mut false,
             &mut None,
             0,
+            0,
             deltas,
         );
     }
@@ -261,6 +262,7 @@ impl F1Worker {
                 wedged,
                 &mut false, // #18780 bulk (LossResync) latch
                 &mut None,
+                now_ns,
                 0,
                 deltas,
             );
@@ -755,6 +757,7 @@ impl F1Worker {
                 wedged,
                 &mut false, // #18780 bulk (LossResync) latch
                 &mut None,
+                now_ns,
                 0,
                 deltas,
             );

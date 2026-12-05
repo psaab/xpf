@@ -633,6 +633,40 @@ cluster-scoped.
            `WORKER_LOSSLESS_QUEUE_BUDGET` (`send_lossless_shared_deadline_bounds_slow_trickle_19045`,
            `slow_consumer_slot_trickle_stays_within_single_iteration_budget_19045`,
            `worker_loop_resets_lossless_wait_deadline_per_iteration_19045`).
+      - **#19225: incremental deltas share the stream-scoped stall horizon and
+        zero-wait probe pacing across worker iterations.** Previously only bulk
+        (`LossResync`) exports had cross-iteration zero-wait probe-first memory
+        (`#18780`/`#19048`); every worker-loop iteration reset
+        `worker_lossless_wedged` and `worker_lossless_wait_deadline`, so every
+        subsequent incremental flush re-armed a full 1 s
+        `WORKER_LOSSLESS_QUEUE_BUDGET` against a connected-but-unread stream
+        (collapsing forwarding to <= 1 RX sweep/s and starving `CommandExport`
+        when Go held `userspaceDeltaSyncMu` in `repayOwedFullResyncIfDue`).
+        `flush_session_deltas_loop` now forwards `loop_now_ns` so incremental
+        pushes consult `SessionTable::incremental_lossless_mode(now_ns)` against
+        the shared `loss_resync_probe_until_ns` horizon (`5 s`) and
+        `incremental_lossless_not_before_ns` (`10 ms` pacing):
+        - Inside the 10 ms quiet window (`SkipDeferred`): skip the lossless
+          stream push entirely (zero lossless `producer_seq_lock`, zero
+          lossless `EventFrame` allocation/encode, zero sleep, zero stderr
+          write), latch out-of-sync (`set_delta_loss`), and still run
+          local/shared/conntrack teardown, best-effort RT_FLOW emit, and RPC
+          fallback mirroring.
+        - Past 10 ms within the 5 s horizon (`ProbeZeroWait`): send with
+          `Duration::ZERO` (zero sleep, never arms/consumes the iteration
+          deadline); a refused probe refreshes both horizon and 10 ms pacing
+          while rate-limiting the stderr warning to once per 5 s; a slow
+          trickler freeing 1 slot/tick never oscillates back into 1 s waits.
+        - Clean `LossResync` completion, `INCREMENTAL_PROBE_RECOVERY_STREAK`
+          (64) consecutive `ProbeZeroWait` successes (restoring `NormalWait`
+          even when `LossResync` has 0 owned rows or is deferred by
+          `CommandExport`), stream disconnect (`!err.is_timeout()`), or quiet
+          horizon expiry clears the stall state and restores `NormalWait`
+          (`incremental_lossless_wait_not_rearmed_across_iterations_while_stalled_19225`,
+          `incremental_lossless_transient_wait_trickle_expiry_and_disconnect_19225`,
+          `skip_deferred_close_runs_teardown_rt_flow_and_fallback_19225`,
+          `incremental_probe_ok_streak_restores_normal_wait_without_loss_resync_19225`,
+          `worker_loop_passes_loop_now_ns_to_flush_session_deltas_loop_19225`).
     - Only the off-worker-loop paths (bulk export on connect
       `AllSessionsExport::push`, tunnel-remap purge `push_purge_close_deltas`)
       keep the longer 5 s `LOSSLESS_QUEUE_TIMEOUT` via `push_delta_lossless`,

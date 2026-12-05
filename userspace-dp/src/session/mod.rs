@@ -2303,6 +2303,33 @@ impl Drop for SessionTable {
     }
 }
 
+/// #19225: how an incremental (non-bulk) session-delta flush should approach
+/// the lossless event stream at the current worker-loop timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IncrementalLosslessMode {
+    /// No active connected-stall horizon: spend up to
+    /// `WORKER_LOSSLESS_QUEUE_BUDGET` (sharing the iteration deadline, #19045).
+    NormalWait,
+    /// Connected-stall horizon is active and the pacing interval has elapsed:
+    /// try a zero-wait probe (`Duration::ZERO`) without sleeping or arming the
+    /// iteration deadline.
+    ProbeZeroWait,
+    /// Connected-stall horizon is active and inside the pacing window: skip
+    /// the lossless stream push completely (zero lossless `producer_seq_lock`,
+    /// zero lossless `EventFrame` allocation/encode, zero sleep) and latch
+    /// out-of-sync so the delta still runs local/shared teardown, best-effort
+    /// RT_FLOW emit, and RPC fallback mirroring while keeping `LossResync`
+    /// owed.
+    SkipDeferred,
+}
+
+/// #19225 (R1 Seat 1): consecutive `ProbeZeroWait` incremental successes
+/// required to clear the stream-scoped probe horizon and restore `NormalWait`
+/// when `LossResync` has 0 owned rows to export or is deferred (e.g. during
+/// `CommandExport`). High enough that a slow slot-trickler freeing 1 slot/tick
+/// resets to 0 on its next refusal instead of oscillating back to 1 s waits.
+pub(crate) const INCREMENTAL_PROBE_RECOVERY_STREAK: u16 = 64;
+
 pub(crate) struct SessionTable {
     /// #18550: reader for this worker's RG activation epochs (the same
     /// `rg_epochs` the wheel's SELF-HEAL gate reads through `ExpireHaContext`).
@@ -2609,15 +2636,32 @@ pub(crate) struct SessionTable {
     loss_resync_resume_slot: Option<usize>,
     /// #18780/#19048: the next bulk push is a zero-wait probe.
     loss_resync_probe: bool,
-    /// #19048: stream-scoped probe-first horizon. While `now_ns <= until`, any
-    /// LossResync export — including a fresh loss episode or a post-RG-flip
-    /// restart from slot 0 — probes the stream with one zero-wait push before
-    /// spending `WORKER_LOSSLESS_QUEUE_BUDGET`. Armed/refreshed on each
-    /// connected-stream bulk refusal; cleared on clean export completion or
-    /// once `now_ns` passes the horizon.
+    /// #19048/#19225: stream-scoped probe-first horizon. While `now_ns <= until`,
+    /// both LossResync exports (including fresh loss episodes and post-RG-flip
+    /// restarts from slot 0) AND incremental session-delta flushes treat the
+    /// connected event stream as stalled and probe at zero wait instead of
+    /// re-arming `WORKER_LOSSLESS_QUEUE_BUDGET` (1 s) on every worker iteration.
+    /// Armed/refreshed on each connected-stream lossless timeout (incremental or
+    /// bulk); cleared on clean export completion, on stream disconnect, or once
+    /// `now_ns` passes the horizon.
     loss_resync_probe_until_ns: Option<u64>,
     /// #18780: a refused export defers its retry until this instant.
     loss_resync_not_before_ns: u64,
+    /// #19225: earliest timestamp at which an incremental session-delta flush
+    /// may issue a zero-wait stream probe while `loss_resync_probe_until_ns` is
+    /// active, avoiding per-tick lossless `producer_seq_lock` contention and
+    /// lossless frame allocation during a sustained stall.
+    incremental_lossless_not_before_ns: u64,
+    /// #19225 (R1 Seat 1): consecutive successful `ProbeZeroWait` incremental
+    /// pushes since the last refusal; reaching
+    /// `INCREMENTAL_PROBE_RECOVERY_STREAK` clears the stall horizon even when
+    /// `LossResync` pushes 0 rows or is deferred.
+    incremental_probe_ok_streak: u16,
+    /// #19225: per-worker stderr warning throttle for incremental lossless
+    /// failures so a sustained stall or disconnect does not issue a blocking
+    /// `write(2)` on stderr on every probe tick.
+    last_lossless_warn_ns: Option<u64>,
+    suppressed_lossless_warns: u64,
     delta_drained: u64,
     /// #1760: cumulative count of NAT reverse-key displacement events on
     /// `nat_reverse_index`. Incremented whenever the per-flow secondary-
@@ -3012,6 +3056,10 @@ impl SessionTable {
             loss_resync_probe: false,
             loss_resync_probe_until_ns: None,
             loss_resync_not_before_ns: 0,
+            incremental_lossless_not_before_ns: 0,
+            incremental_probe_ok_streak: 0,
+            last_lossless_warn_ns: None,
+            suppressed_lossless_warns: 0,
             delta_drained: 0,
             nat_reverse_key_collisions: 0,
             nat_reverse_key_collisions_distinct_src: 0,
@@ -8951,6 +8999,8 @@ impl SessionTable {
             Some(until_ns) if now_ns <= until_ns => true,
             Some(_) => {
                 self.loss_resync_probe_until_ns = None;
+                self.incremental_lossless_not_before_ns = 0;
+                self.incremental_probe_ok_streak = 0;
                 false
             }
             None => false,
@@ -8978,25 +9028,117 @@ impl SessionTable {
         std::mem::take(&mut self.loss_resync_probe)
     }
 
-    /// #19048: arm or refresh the stream-scoped probe-first horizon after a
-    /// connected LossResync refusal. Any export starting at or before
-    /// `until_ns` — even a fresh loss episode — probes with one zero-wait push
-    /// before spending a full `WORKER_LOSSLESS_QUEUE_BUDGET`.
+    /// #19048/#19225: arm or refresh the stream-scoped probe-first horizon
+    /// after a connected lossless refusal. Both LossResync exports and
+    /// incremental delta flushes starting at or before `until_ns` probe at zero
+    /// wait instead of spending a full `WORKER_LOSSLESS_QUEUE_BUDGET`.
     pub fn arm_loss_resync_probe_horizon(&mut self, until_ns: u64) {
-        self.loss_resync_probe_until_ns = Some(until_ns);
+        self.loss_resync_probe_until_ns = Some(
+            self.loss_resync_probe_until_ns
+                .map_or(until_ns, |prev| prev.max(until_ns)),
+        );
+        self.incremental_probe_ok_streak = 0;
     }
 
-    /// #19048: clear the stream-scoped probe-first horizon and retry deferral
-    /// after a LossResync export completes cleanly without refusal.
+    /// #19048/#19225: clear the stream-scoped probe-first horizon and retry
+    /// deferrals after a LossResync export completes cleanly without refusal,
+    /// after sustained incremental probe recovery, or when the stream
+    /// disconnects. Leaves `loss_resync_resume_slot` untouched so any owed
+    /// `LossResync` continuation still probes first (#18780/#19048).
     pub fn clear_loss_resync_probe_horizon(&mut self) {
         self.loss_resync_probe_until_ns = None;
         self.loss_resync_not_before_ns = 0;
+        self.incremental_lossless_not_before_ns = 0;
+        self.incremental_probe_ok_streak = 0;
+    }
+
+    /// #19225 (R1 Seat 1): record a successful incremental `ProbeZeroWait`
+    /// push. Once `INCREMENTAL_PROBE_RECOVERY_STREAK` consecutive probes
+    /// succeed without a refusal, clear the stream-scoped stall horizon to
+    /// restore `NormalWait` even when `LossResync` has 0 owned rows or is
+    /// deferred by `CommandExport`.
+    #[inline]
+    pub fn note_incremental_probe_success(&mut self) {
+        if self.loss_resync_probe_until_ns.is_none() {
+            return;
+        }
+        let next = self.incremental_probe_ok_streak.saturating_add(1);
+        if next >= INCREMENTAL_PROBE_RECOVERY_STREAK {
+            self.clear_loss_resync_probe_horizon();
+        } else {
+            self.incremental_probe_ok_streak = next;
+        }
     }
 
     /// #18780: defer the owed retry of a refused export until `not_before_ns`,
     /// so a stalled consumer is probed at a bounded rate, not per iteration.
     pub fn defer_loss_resync_until(&mut self, not_before_ns: u64) {
         self.loss_resync_not_before_ns = not_before_ns;
+    }
+
+    /// #19225: defer the next incremental zero-wait probe until `not_before_ns`
+    /// while the stream-scoped stall horizon is active.
+    #[inline]
+    pub fn defer_incremental_lossless_until(&mut self, not_before_ns: u64) {
+        self.incremental_lossless_not_before_ns =
+            self.incremental_lossless_not_before_ns.max(not_before_ns);
+    }
+
+    /// #19225: classify how an incremental (non-bulk) lossless delta push
+    /// should run at `now_ns`. Healthy fast path is a single `None` check on
+    /// `loss_resync_probe_until_ns` (zero locks, zero atomics, zero syscalls).
+    #[inline]
+    pub fn incremental_lossless_mode(&mut self, now_ns: u64) -> IncrementalLosslessMode {
+        match self.loss_resync_probe_until_ns {
+            Some(until_ns) if now_ns <= until_ns => {
+                if now_ns < self.incremental_lossless_not_before_ns {
+                    IncrementalLosslessMode::SkipDeferred
+                } else {
+                    IncrementalLosslessMode::ProbeZeroWait
+                }
+            }
+            Some(_) => {
+                self.loss_resync_probe_until_ns = None;
+                self.incremental_lossless_not_before_ns = 0;
+                self.incremental_probe_ok_streak = 0;
+                IncrementalLosslessMode::NormalWait
+            }
+            None => IncrementalLosslessMode::NormalWait,
+        }
+    }
+
+    /// #19225: record a connected-stream incremental lossless timeout (either
+    /// the initial `WORKER_LOSSLESS_QUEUE_BUDGET` wait or a refused zero-wait
+    /// probe). Arms/refreshes the shared stream-scoped probe horizon and paces
+    /// the next incremental probe by `retry_interval_ns` so subsequent worker
+    /// iterations do not re-arm the 1 s wait or spin on `producer_seq_lock`.
+    #[inline]
+    pub fn note_connected_incremental_lossless_timeout(
+        &mut self,
+        now_ns: u64,
+        retry_interval_ns: u64,
+        probe_horizon_ns: u64,
+    ) {
+        self.arm_loss_resync_probe_horizon(now_ns.saturating_add(probe_horizon_ns));
+        self.defer_incremental_lossless_until(now_ns.saturating_add(retry_interval_ns));
+    }
+
+    /// #19225: rate-limit incremental lossless-failure stderr warnings per
+    /// worker so sustained consumer stalls or disconnects log on first entry
+    /// and at most once per `min_interval_ns` thereafter instead of issuing a
+    /// blocking `write(2)` on stderr every probe tick.
+    #[inline]
+    pub fn take_lossless_warn_if_due(&mut self, now_ns: u64, min_interval_ns: u64) -> Option<u64> {
+        match self.last_lossless_warn_ns {
+            Some(last) if now_ns.saturating_sub(last) < min_interval_ns => {
+                self.suppressed_lossless_warns = self.suppressed_lossless_warns.saturating_add(1);
+                None
+            }
+            _ => {
+                self.last_lossless_warn_ns = Some(now_ns);
+                Some(std::mem::take(&mut self.suppressed_lossless_warns))
+            }
+        }
     }
 
     /// #18780: whether a LossResync may run at `now_ns`.

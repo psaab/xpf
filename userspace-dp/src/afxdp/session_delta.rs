@@ -732,6 +732,7 @@ pub(super) fn flush_session_deltas(
         worker_lossless_wedged,
         bulk_lossless_wedged,
         &mut lossless_wait_deadline,
+        None,
         current_sessions,
         None,
     )
@@ -762,6 +763,7 @@ pub(super) fn flush_session_deltas_with_local_invalidations(
     worker_lossless_wedged: &mut bool,
     bulk_lossless_wedged: &mut bool,
     lossless_wait_deadline: &mut Option<std::time::Instant>,
+    now_ns: Option<u64>,
     current_sessions: Option<&mut crate::session::SessionTable>,
     deleted_local_keys: &mut Vec<SessionKey>,
 ) -> bool {
@@ -785,6 +787,7 @@ pub(super) fn flush_session_deltas_with_local_invalidations(
         worker_lossless_wedged,
         bulk_lossless_wedged,
         lossless_wait_deadline,
+        now_ns,
         current_sessions,
         Some(deleted_local_keys),
     )
@@ -822,6 +825,10 @@ fn flush_session_deltas_inner(
     // #19045: single per-iteration lossless-wait deadline shared by both kinds
     // (including slow-drain successes). Lazily armed on the first Full wait.
     lossless_wait_deadline: &mut Option<std::time::Instant>,
+    // #19225: worker-loop monotonic timestamp (`loop_now_ns`) used to pace
+    // cross-iteration zero-wait probing for incremental deltas while the
+    // connected event stream is stalled (`None` in direct unit-test wrappers).
+    now_ns: Option<u64>,
     mut current_sessions: Option<&mut crate::session::SessionTable>,
     mut deleted_local_keys: Option<&mut Vec<SessionKey>>,
 ) -> bool {
@@ -1342,98 +1349,187 @@ fn flush_session_deltas_inner(
                     && !ha_superseded
                     && delta.origin != crate::session::SessionOrigin::MissingNeighborSeed
                 {
-                    // #18780 (review cycle 3) / #19048: a LossResync retry
-                    // within the stream refusal horizon (whether resuming an
-                    // owed episode or restarting from slot 0 after a fresh
-                    // loss or RG flip) first PROBES the stream with this one
-                    // push at a ZERO wait. A consumer that is still stalled
-                    // then costs the worker nothing, instead of one full
-                    // budget per retry; only an unprobed export (no recent
-                    // refusal), or one whose probe got through, waits.
-                    let probe = delta.bulk_resync
-                        && current_sessions
-                            .as_deref_mut()
-                            .is_some_and(|table| table.take_loss_resync_probe());
-                    let budget = if probe {
-                        std::time::Duration::ZERO
-                    } else {
-                        WORKER_LOSSLESS_QUEUE_BUDGET
-                    };
-                    // Test counters are classified by the BUDGET handed to the
-                    // push, not by the probe flag (#18780 minor fold, R8 J1):
-                    // a flagged probe that is given a non-zero budget counts
-                    // as a wait, so a cell can see that regression.
-                    #[cfg(test)]
-                    if budget.is_zero() {
-                        LOSS_RESYNC_PROBES_18780.with(|c| {
-                            let (attempts, refused) = c.get();
-                            c.set((attempts + 1, refused));
-                        });
-                    }
-                    let shared_deadline = if probe {
-                        None
-                    } else {
-                        Some(&mut *lossless_wait_deadline)
-                    };
-                    match es.push_delta_lossless_within_seq_deadline(
-                        delta,
-                        zone_name_to_id,
-                        budget,
-                        shared_deadline,
-                    ) {
-                        Ok(seq) => {
-                            // #16627: the stream now carries this delta;
-                            // stamp its sequence and skip the fallback
-                            // mirror below.
-                            streamed_seq = seq;
+                    // #19225: when the connected event stream has already timed
+                    // out within the stream-scoped probe horizon, incremental
+                    // deltas must NOT re-arm `WORKER_LOSSLESS_QUEUE_BUDGET`
+                    // (1 s) on every worker-loop iteration — doing so collapses
+                    // forwarding to <= 1 RX sweep/s (and starves CommandExport
+                    // while Go holds `userspaceDeltaSyncMu`). Inside the 10 ms
+                    // pacing window (`SkipDeferred`) skip the lossless push
+                    // completely (zero lossless `producer_seq_lock`, zero
+                    // lossless `EventFrame` encode/alloc, zero sleep) and latch
+                    // out-of-sync (local/shared teardown, best-effort RT_FLOW
+                    // emit, and RPC fallback mirroring still run, and
+                    // `LossResync` stays owed); past the pacing window
+                    // (`ProbeZeroWait`) try a zero-wait push so recovery is
+                    // observed within <= 10 ms with zero worker sleep.
+                    let incremental_mode = if !delta.bulk_resync {
+                        match (current_sessions.as_deref_mut(), now_ns) {
+                            (Some(table), Some(now_ns)) => table.incremental_lossless_mode(now_ns),
+                            _ => crate::session::IncrementalLosslessMode::NormalWait,
                         }
-                        Err(err) => {
-                            #[cfg(test)]
-                            if budget.is_zero() {
+                    } else {
+                        crate::session::IncrementalLosslessMode::NormalWait
+                    };
+                    if incremental_mode == crate::session::IncrementalLosslessMode::SkipDeferred {
+                        #[cfg(test)]
+                        INCREMENTAL_LOSSLESS_SKIPS_19225.with(|c| c.set(c.get() + 1));
+                        event_stream_out_of_sync = true;
+                    } else {
+                        // #18780 (review cycle 3) / #19048 / #19225: within the
+                        // stream refusal horizon, both bulk LossResync exports
+                        // and incremental flushes probe at ZERO wait instead of
+                        // spending another `WORKER_LOSSLESS_QUEUE_BUDGET`.
+                        let probe = if delta.bulk_resync {
+                            current_sessions
+                                .as_deref_mut()
+                                .is_some_and(|table| table.take_loss_resync_probe())
+                        } else {
+                            incremental_mode
+                                == crate::session::IncrementalLosslessMode::ProbeZeroWait
+                        };
+                        let budget = if probe {
+                            std::time::Duration::ZERO
+                        } else {
+                            WORKER_LOSSLESS_QUEUE_BUDGET
+                        };
+                        // Test counters are classified by the BUDGET handed to
+                        // the push, not by the probe flag (#18780 minor fold,
+                        // R8 J1): a flagged probe that is given a non-zero
+                        // budget counts as a wait, so a cell can see that
+                        // regression.
+                        #[cfg(test)]
+                        if budget.is_zero() {
+                            if delta.bulk_resync {
                                 LOSS_RESYNC_PROBES_18780.with(|c| {
                                     let (attempts, refused) = c.get();
-                                    c.set((attempts, refused + 1));
+                                    c.set((attempts + 1, refused));
                                 });
                             } else {
-                                LOSSLESS_FAILURES_18780.with(|c| {
-                                    let (incremental, bulk) = c.get();
-                                    c.set(if delta.bulk_resync {
-                                        (incremental, bulk + 1)
-                                    } else {
-                                        (incremental + 1, bulk)
-                                    });
+                                INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| {
+                                    let (attempts, refused) = c.get();
+                                    c.set((attempts + 1, refused));
                                 });
                             }
-                            if delta.bulk_resync {
-                                bulk_loss_this_batch = true;
-                                // #18780: a TIMEOUT means a CONNECTED stream
-                                // stayed full (`LosslessSendError::TimedOut`;
-                                // a not-connected stream or a dead producer
-                                // fails with another kind). Keep the resync
-                                // owed and record this row as where the owed
-                                // retry resumes (see above). A full-budget
-                                // timeout re-arms at most once per budget,
-                                // and a refused probe costs no wait.
-                                let timed_out = err.is_timeout();
-                                if timed_out
+                        }
+                        let shared_deadline = if probe {
+                            None
+                        } else {
+                            Some(&mut *lossless_wait_deadline)
+                        };
+                        match es.push_delta_lossless_within_seq_deadline(
+                            delta,
+                            zone_name_to_id,
+                            budget,
+                            shared_deadline,
+                        ) {
+                            Ok(seq) => {
+                                // #16627: the stream now carries this delta;
+                                // stamp its sequence and skip the fallback
+                                // mirror below.
+                                streamed_seq = seq;
+                                // #19225 (R1 Seat 1): sustained consecutive
+                                // incremental `ProbeZeroWait` successes prove
+                                // the consumer drained and restore `NormalWait`
+                                // even when `LossResync` pushes 0 rows or is
+                                // deferred by `CommandExport`.
+                                if !delta.bulk_resync
+                                    && probe
                                     && let Some(table) = current_sessions.as_deref_mut()
                                 {
-                                    table.owe_resync_after_refused_export(&delta.key);
+                                    table.note_incremental_probe_success();
                                 }
-                                if probe && timed_out {
-                                    // A refused PROBE is not a lost delta: the
-                                    // owed resync still covers this row, from
-                                    // this row's slot. Mirroring it into the
-                                    // fallback, or counting it as a drop, would
-                                    // repeat on every retry of the stall.
-                                    continue;
+                            }
+                            Err(err) => {
+                                #[cfg(test)]
+                                if budget.is_zero() {
+                                    if delta.bulk_resync {
+                                        LOSS_RESYNC_PROBES_18780.with(|c| {
+                                            let (attempts, refused) = c.get();
+                                            c.set((attempts, refused + 1));
+                                        });
+                                    } else {
+                                        INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| {
+                                            let (attempts, refused) = c.get();
+                                            c.set((attempts, refused + 1));
+                                        });
+                                    }
+                                } else {
+                                    LOSSLESS_FAILURES_18780.with(|c| {
+                                        let (incremental, bulk) = c.get();
+                                        c.set(if delta.bulk_resync {
+                                            (incremental, bulk + 1)
+                                        } else {
+                                            (incremental + 1, bulk)
+                                        });
+                                    });
                                 }
-                                es.record_dropped_frames(1);
-                            } else {
-                                event_stream_out_of_sync = true;
-                                eprintln!(
-                                    "xpf-event-stream: HA session-sync delta could not be queued losslessly ({err}); latching out-of-sync to force a full owner-RG resync"
-                                );
+                                let timed_out = err.is_timeout();
+                                if delta.bulk_resync {
+                                    bulk_loss_this_batch = true;
+                                    // #18780: a TIMEOUT means a CONNECTED stream
+                                    // stayed full (`LosslessSendError::TimedOut`;
+                                    // a not-connected stream or a dead producer
+                                    // fails with another kind). Keep the resync
+                                    // owed and record this row as where the owed
+                                    // retry resumes (see above). A full-budget
+                                    // timeout re-arms at most once per budget,
+                                    // and a refused probe costs no wait.
+                                    if timed_out
+                                        && let Some(table) = current_sessions.as_deref_mut()
+                                    {
+                                        table.owe_resync_after_refused_export(&delta.key);
+                                    } else if !timed_out
+                                        && let Some(table) = current_sessions.as_deref_mut()
+                                    {
+                                        table.clear_loss_resync_probe_horizon();
+                                    }
+                                    if probe && timed_out {
+                                        // A refused PROBE is not a lost delta:
+                                        // the owed resync still covers this row,
+                                        // from this row's slot. Mirroring it
+                                        // into the fallback, or counting it as
+                                        // a drop, would repeat on every retry
+                                        // of the stall.
+                                        continue;
+                                    }
+                                    es.record_dropped_frames(1);
+                                } else {
+                                    event_stream_out_of_sync = true;
+                                    let should_warn = if let (Some(table), Some(now_ns)) =
+                                        (current_sessions.as_deref_mut(), now_ns)
+                                    {
+                                        if timed_out {
+                                            table.note_connected_incremental_lossless_timeout(
+                                                now_ns,
+                                                crate::afxdp::LOSS_RESYNC_RETRY_INTERVAL_NS,
+                                                crate::afxdp::LOSS_RESYNC_PROBE_HORIZON_NS,
+                                            );
+                                        } else {
+                                            table.clear_loss_resync_probe_horizon();
+                                        }
+                                        table.take_lossless_warn_if_due(
+                                            now_ns,
+                                            crate::afxdp::LOSS_RESYNC_PROBE_HORIZON_NS,
+                                        )
+                                    } else {
+                                        Some(0)
+                                    };
+                                    if let Some(suppressed) = should_warn {
+                                        #[cfg(test)]
+                                        LOSSLESS_WARNS_EMITTED_19225
+                                            .with(|c| c.set(c.get() + 1));
+                                        if suppressed > 0 {
+                                            eprintln!(
+                                                "xpf-event-stream: HA session-sync delta could not be queued losslessly ({err}; suppressed={suppressed}); latching out-of-sync to force a full owner-RG resync"
+                                            );
+                                        } else {
+                                            eprintln!(
+                                                "xpf-event-stream: HA session-sync delta could not be queued losslessly ({err}); latching out-of-sync to force a full owner-RG resync"
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1633,6 +1729,18 @@ thread_local! {
 thread_local! {
     pub(in crate::afxdp) static LOSSLESS_FAILURES_18780: std::cell::Cell<(u64, u64)> =
         const { std::cell::Cell::new((0, 0)) };
+}
+
+// #19225: zero-budget incremental lossless probes on this thread, as
+// (attempted, refused), plus quiet-window skips and rate-limited stderr warns.
+#[cfg(test)]
+thread_local! {
+    pub(in crate::afxdp) static INCREMENTAL_LOSSLESS_PROBES_19225: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+    pub(in crate::afxdp) static INCREMENTAL_LOSSLESS_SKIPS_19225: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(in crate::afxdp) static LOSSLESS_WARNS_EMITTED_19225: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 fn session_delta_event(kind: SessionDeltaKind) -> &'static str {

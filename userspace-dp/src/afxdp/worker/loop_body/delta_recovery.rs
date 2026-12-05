@@ -19,27 +19,10 @@
 
 use super::*;
 
-// #18780 (review cycle 3): how long an export the stream refused waits before
-// its owed retry probes again. The probe is a zero-wait push, so this only
-// bounds how often a stalled consumer is asked, not how long a worker blocks;
-// 10 ms keeps a busy-polling worker from probing the shared producer lock every
-// iteration, and delays delivery after recovery by at most that much.
-pub(super) const LOSS_RESYNC_RETRY_INTERVAL_NS: u64 = 10_000_000;
-
-// #19048 (Residual 1): stream-scoped probe-first horizon after a connected
-// LossResync refusal. A churning worker's first stalled iteration spends one
-// incremental budget + one bulk budget (2 * WORKER_LOSSLESS_QUEUE_BUDGET = 2 s)
-// before the next iteration samples `loop_now_ns`, so the horizon must exceed
-// two budgets. Tying it to `HEARTBEAT_STALE_AFTER` (5 s) keeps every
-// consecutive stalled iteration — including fresh loss episodes and post-RG-flip
-// restarts from slot 0 — probing at zero wait (each refused probe refreshes
-// the horizon), while expiring cleanly after a quiet pause.
-pub(super) const LOSS_RESYNC_PROBE_HORIZON_NS: u64 = HEARTBEAT_STALE_AFTER.as_nanos() as u64;
-const _: () = assert!(
-    LOSS_RESYNC_PROBE_HORIZON_NS > LOSS_RESYNC_RETRY_INTERVAL_NS
-        && LOSS_RESYNC_PROBE_HORIZON_NS >= (WORKER_LOSSLESS_QUEUE_BUDGET.as_nanos() as u64) * 2,
-    "LOSS_RESYNC_PROBE_HORIZON_NS must exceed retry interval and one 2-budget stalled iteration (#19048)"
-);
+// #18780 / #19048 / #19225: canonical stall-pacing constants live in
+// `crate::afxdp` so both `delta_recovery` (bulk LossResync) and
+// `session_delta` (incremental flushes) share one definition.
+pub(super) use crate::afxdp::{LOSS_RESYNC_PROBE_HORIZON_NS, LOSS_RESYNC_RETRY_INTERVAL_NS};
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 #[inline(never)]
@@ -350,8 +333,9 @@ pub(super) fn run_delta_recovery(
         let (refused, pushed_any) =
             chunked_drain_as_you_export!(sessions.all_owner_rg_ids(), deferred_delta_cleanup);
         if refused {
-            sessions
-                .defer_loss_resync_until(loop_now_ns.saturating_add(LOSS_RESYNC_RETRY_INTERVAL_NS));
+            let next_probe_ns = loop_now_ns.saturating_add(LOSS_RESYNC_RETRY_INTERVAL_NS);
+            sessions.defer_loss_resync_until(next_probe_ns);
+            sessions.defer_incremental_lossless_until(next_probe_ns);
             sessions.arm_loss_resync_probe_horizon(
                 loop_now_ns.saturating_add(LOSS_RESYNC_PROBE_HORIZON_NS),
             );

@@ -527,6 +527,29 @@ const _: () = assert!(
     WORKER_LOSSLESS_QUEUE_BUDGET.as_nanos() * 2 <= HEARTBEAT_STALE_AFTER.as_nanos(),
     "WORKER_LOSSLESS_QUEUE_BUDGET must be well below HEARTBEAT_STALE_AFTER (#5468)"
 );
+// #18780 (review cycle 3) / #19225: how long a worker waits before probing a
+// connected-but-stalled event stream again (shared by owed LossResync retries
+// and incremental session-delta flushes). Probes are zero-wait pushes, so this
+// bounds how often a stalled consumer is asked, not how long a worker blocks;
+// 10 ms keeps busy-polling workers from hammering `producer_seq_lock` or
+// allocating frames every tick while bounding recovery lag to <= 10 ms.
+pub(in crate::afxdp) const LOSS_RESYNC_RETRY_INTERVAL_NS: u64 = 10_000_000;
+// #19048 / #19225: stream-scoped probe-first horizon after a connected lossless
+// timeout (incremental or bulk). A stalled first iteration can spend up to
+// `WORKER_LOSSLESS_QUEUE_BUDGET` (1 s, or 2 s across legacy 2-budget paths)
+// before the next iteration samples `loop_now_ns`, so the horizon must exceed
+// both the retry interval and two budgets. Tying it to `HEARTBEAT_STALE_AFTER`
+// (5 s) keeps every consecutive stalled iteration — incremental flushes,
+// fresh loss episodes, and post-RG-flip restarts — in zero-wait probe mode
+// (each refused probe refreshes the horizon), while expiring cleanly after a
+// quiet pause.
+pub(in crate::afxdp) const LOSS_RESYNC_PROBE_HORIZON_NS: u64 =
+    HEARTBEAT_STALE_AFTER.as_nanos() as u64;
+const _: () = assert!(
+    LOSS_RESYNC_PROBE_HORIZON_NS > LOSS_RESYNC_RETRY_INTERVAL_NS
+        && LOSS_RESYNC_PROBE_HORIZON_NS >= (WORKER_LOSSLESS_QUEUE_BUDGET.as_nanos() as u64) * 2,
+    "LOSS_RESYNC_PROBE_HORIZON_NS must exceed retry interval and one 2-budget stalled iteration (#19048)"
+);
 const MAX_RECENT_EXCEPTIONS: usize = 32;
 const MAX_RECENT_SESSION_DELTAS: usize = 64;
 const MAX_PENDING_SESSION_DELTAS: usize = 4096;

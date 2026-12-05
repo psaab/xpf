@@ -200,6 +200,9 @@ fn flush_session_deltas_loop(
     // #19045: the per-iteration total lossless-wait deadline shared by both
     // incremental and bulk pushes (including slow-drain successes).
     lossless_wait_deadline: &mut Option<std::time::Instant>,
+    // #19225: worker-loop monotonic timestamp for cross-iteration incremental
+    // probe-first / quiet-window pacing while a connected stream is stalled.
+    loop_now_ns: u64,
     worker_id: u32,
     deltas: &[SessionDelta],
 ) {
@@ -229,6 +232,7 @@ fn flush_session_deltas_loop(
                 &mut *worker_lossless_wedged,
                 &mut *bulk_lossless_wedged,
                 &mut *lossless_wait_deadline,
+                Some(loop_now_ns),
                 Some(&mut *sessions),
                 &mut deleted_local_keys,
             )
@@ -261,6 +265,7 @@ fn flush_session_deltas_loop(
                 &mut *worker_lossless_wedged,
                 &mut *bulk_lossless_wedged,
                 &mut *lossless_wait_deadline,
+                Some(loop_now_ns),
                 Some(&mut *sessions),
                 &mut deleted_local_keys,
             )
@@ -1368,6 +1373,7 @@ pub(crate) fn worker_loop(
                 wedged,
                 &mut worker_bulk_lossless_wedged,
                 &mut worker_lossless_wait_deadline,
+                loop_now_ns,
                 worker_id,
                 deltas,
             );

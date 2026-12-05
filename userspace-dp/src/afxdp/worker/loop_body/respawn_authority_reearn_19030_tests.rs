@@ -522,6 +522,7 @@ impl ReearnFixture {
                 &mut worker.wedged,
                 &mut false,
                 &mut None,
+                now_ns,
                 w as u32,
                 &deltas,
             );

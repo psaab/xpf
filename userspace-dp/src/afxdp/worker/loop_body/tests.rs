@@ -3686,6 +3686,10 @@ mod expiry_resync_lossless_wait_18780_tests {
         bulk_waits: u64,
         probe_attempts: u64,
         probe_refused: u64,
+        inc_probe_attempts: u64,
+        inc_probe_refused: u64,
+        inc_skips: u64,
+        warns_emitted: u64,
         reaped: usize,
         elapsed: std::time::Duration,
     }
@@ -3735,12 +3739,19 @@ mod expiry_resync_lossless_wait_18780_tests {
                 wedged,
                 &mut worker_bulk_lossless_wedged,
                 &mut worker_lossless_wait_deadline,
+                now_ns,
                 WORKER,
                 deltas,
             );
         };
         let before = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
         let probes_before = crate::afxdp::session_delta::LOSS_RESYNC_PROBES_18780.with(|c| c.get());
+        let inc_probes_before =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| c.get());
+        let inc_skips_before =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_SKIPS_19225.with(|c| c.get());
+        let warns_before =
+            crate::afxdp::session_delta::LOSSLESS_WARNS_EMITTED_19225.with(|c| c.get());
         let rows_before = sessions.len();
         let start = std::time::Instant::now();
         let skipped = run_session_housekeeping(
@@ -3803,11 +3814,21 @@ mod expiry_resync_lossless_wait_18780_tests {
         let elapsed = start.elapsed();
         let after = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
         let probes_after = crate::afxdp::session_delta::LOSS_RESYNC_PROBES_18780.with(|c| c.get());
+        let inc_probes_after =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| c.get());
+        let inc_skips_after =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_SKIPS_19225.with(|c| c.get());
+        let warns_after =
+            crate::afxdp::session_delta::LOSSLESS_WARNS_EMITTED_19225.with(|c| c.get());
         Iteration {
             incremental_waits: after.0 - before.0,
             bulk_waits: after.1 - before.1,
             probe_attempts: probes_after.0 - probes_before.0,
             probe_refused: probes_after.1 - probes_before.1,
+            inc_probe_attempts: inc_probes_after.0 - inc_probes_before.0,
+            inc_probe_refused: inc_probes_after.1 - inc_probes_before.1,
+            inc_skips: inc_skips_after - inc_skips_before,
+            warns_emitted: warns_after - warns_before,
             reaped,
             elapsed,
         }
@@ -3817,15 +3838,19 @@ mod expiry_resync_lossless_wait_18780_tests {
     /// while the event stream is connected but unread. Each iteration reaps
     /// one budget slice, its Close flush times out once and latches
     /// loss-of-sync, and the same iteration's resync re-exports the overdue
-    /// forward tail (1,152 rows after the first slice, 5 batches). The
-    /// iteration must wait at most ONE budget per kind; two iterations show
-    /// the bulk latch is per cycle (iteration 1 still attempts once, via a
-    /// zero-wait probe since #19048 keeps probe-first armed across fresh
-    /// episodes within `LOSS_RESYNC_PROBE_HORIZON_NS`).
+    /// forward tail (1,152 rows after the first slice, 5 batches).
+    /// - Iteration 0 pays ONE incremental budget wait, arming the stream-scoped
+    ///   probe horizon (#19048/#19225), so even its same-iteration bulk resync
+    ///   probes at zero wait.
+    /// - Iteration 1 (2 s later, inside `LOSS_RESYNC_PROBE_HORIZON_NS`) pays
+    ///   ZERO full-budget waits and ZERO retry sleeps: both its incremental
+    ///   Close flush and its bulk resync run one refused zero-wait probe.
     /// RED at 956417850a: 5 then 4 bulk waits (~6 s, then ~5 s, of worker loop
     /// in one iteration; `HEARTBEAT_STALE_AFTER` is 5 s).
+    /// RED at ce9afa1e5f (#19225): iteration 1 re-armed the 1 s incremental wait.
     #[test]
     fn expiry_continuation_resync_waits_one_budget_per_kind_18780() {
+        let sleeps = || crate::event_stream::LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.get());
         let t0 = 1_000 * SEC;
         let pairs = 1_280u32;
         let mut sessions = SessionTable::new();
@@ -3838,11 +3863,11 @@ mod expiry_resync_lossless_wait_18780_tests {
         let now = t0 + 61 * SEC;
         let mut reports = Vec::new();
         for iteration in 0..2u64 {
-            // Two seconds apart: a stalled iteration takes at least its one
-            // incremental budget, and a refused export defers its owed retry
-            // by `LOSS_RESYNC_RETRY_INTERVAL_NS` (#18780 review cycle 3) while
-            // staying inside `LOSS_RESYNC_PROBE_HORIZON_NS` (#19048).
+            // Two seconds apart: past `LOSS_RESYNC_RETRY_INTERVAL_NS` (10 ms)
+            // and inside `LOSS_RESYNC_PROBE_HORIZON_NS` (5 s, #19048/#19225).
+            let sleeps_before = sleeps();
             let it = run_iteration(&mut sessions, now + iteration * 2 * SEC, &event_stream);
+            let retry_sleeps = sleeps() - sleeps_before;
             assert_eq!(
                 it.reaped,
                 crate::session::EXPIRY_PASS_MAX_REAPS,
@@ -3850,21 +3875,46 @@ mod expiry_resync_lossless_wait_18780_tests {
             );
             assert!(sessions.expiry_backlog(), "premise: an expiry continuation is pending");
             reports.push(format!(
-                "iteration {iteration}: {} incremental + {} bulk lossless waits, probes=({}, {}), {:?}",
-                it.incremental_waits, it.bulk_waits, it.probe_attempts, it.probe_refused, it.elapsed
+                "iteration {iteration}: {} incremental + {} bulk waits, inc_probes=({}, {}), \
+                 bulk_probes=({}, {}), skips={}, sleeps={}, warns={}, {:?}",
+                it.incremental_waits,
+                it.bulk_waits,
+                it.inc_probe_attempts,
+                it.inc_probe_refused,
+                it.probe_attempts,
+                it.probe_refused,
+                it.inc_skips,
+                retry_sleeps,
+                it.warns_emitted,
+                it.elapsed
             ));
-            assert_eq!(
-                it.incremental_waits, 1,
-                "premise: the Close flush hit the unread stream once ({reports:?})"
-            );
             if iteration == 0 {
                 assert_eq!(
-                    (it.bulk_waits, it.probe_attempts),
-                    (1, 0),
-                    "#18780 (R9 P1): iteration 0's fresh resync must wait at most ONE lossless \
-                     budget for the bulk kind: {reports:?}"
+                    it.incremental_waits, 1,
+                    "premise: iteration 0's Close flush waited one budget ({reports:?})"
+                );
+                assert!(
+                    retry_sleeps > 0,
+                    "premise (positive control): iteration 0 slept ({reports:?})"
+                );
+                assert_eq!(
+                    (it.bulk_waits, it.probe_attempts, it.probe_refused),
+                    (0, 1, 1),
+                    "#18780/#19225: after iteration 0's incremental timeout armed the stream stall \
+                     horizon, the same iteration's bulk resync probes at zero wait ({reports:?})"
                 );
             } else {
+                assert_eq!(
+                    retry_sleeps, 0,
+                    "#19225: iteration {iteration} within the stall horizon must not re-arm a \
+                     blocking incremental wait ({reports:?})"
+                );
+                assert_eq!(
+                    (it.incremental_waits, it.inc_probe_attempts, it.inc_probe_refused),
+                    (0, 1, 1),
+                    "#19225: iteration {iteration} must probe the stalled stream at zero wait for \
+                     incremental Closes instead of re-arming a 1 s budget ({reports:?})"
+                );
                 assert_eq!(
                     (it.bulk_waits, it.probe_attempts, it.probe_refused),
                     (0, 1, 1),
@@ -3941,6 +3991,7 @@ mod expiry_resync_lossless_wait_18780_tests {
                 wedged,
                 &mut worker_bulk_lossless_wedged,
                 &mut worker_lossless_wait_deadline,
+                now_ns,
                 WORKER,
                 deltas,
             );
@@ -4031,6 +4082,7 @@ mod expiry_resync_lossless_wait_18780_tests {
                 wedged,
                 &mut worker_bulk_lossless_wedged,
                 &mut worker_lossless_wait_deadline,
+                now_ns,
                 WORKER,
                 deltas,
             );
@@ -4695,10 +4747,13 @@ mod expiry_resync_lossless_wait_18780_tests {
         assert!(!sessions.expiry_backlog(), "premise: no expiry continuation here");
         assert_eq!(it.incremental_waits, 1, "premise: its Close hit the unread stream once");
         assert_eq!(
-            it.bulk_waits, 1,
-            "#18780: a resync of 1,280 live rows waited {} bulk lossless budgets in one \
-             iteration ({:?}); the bulk gate must be per cycle",
-            it.bulk_waits, it.elapsed
+            (it.bulk_waits, it.probe_attempts, it.probe_refused),
+            (0, 1, 1),
+            "#18780/#19225: after the Close flush timed out on the unread stream, the same \
+             iteration's resync of 1,280 live rows probes at zero wait ({:?}) instead of waiting \
+             {} bulk budgets",
+            it.elapsed,
+            it.bulk_waits
         );
     }
 
@@ -5364,8 +5419,12 @@ mod expiry_resync_lossless_wait_18780_tests {
             "#19045: once the single iteration deadline expires, incremental must fail and wedge once"
         );
         assert_eq!(
-            it.bulk_waits, 1,
-            "#19045: bulk LossResync must observe the already-expired iteration deadline and fail once without waiting a second budget"
+            it.bulk_waits + it.probe_refused,
+            1,
+            "#19045/#19225: bulk LossResync must fail once without waiting a second budget \
+             (bulk_waits={}, probe_refused={})",
+            it.bulk_waits,
+            it.probe_refused
         );
         assert!(
             sessions.delta_loss_pending(),
@@ -5406,6 +5465,854 @@ mod expiry_resync_lossless_wait_18780_tests {
             loop_top < deadline_decl && deadline_decl < closure && closure < capture,
             "#19045: worker_lossless_wait_deadline must be reset per worker_loop iteration \
              and captured by flush_deltas"
+        );
+    }
+
+    /// #19225 helper: run one iteration's steady-state or active-CommandExport
+    /// `run_export_slice` flush (with a real `BindingWorker` so fallback copies
+    /// are observable), returning incremental lossless counters and sleeps.
+    struct ExportFlush {
+        incremental_waits: u64,
+        inc_probe_attempts: u64,
+        inc_probe_refused: u64,
+        inc_skips: u64,
+        warns_emitted: u64,
+        retry_sleeps: u64,
+    }
+
+    fn run_export_slice_flush(
+        sessions: &mut SessionTable,
+        bindings: &mut [BindingWorker],
+        now_ns: u64,
+        event_stream: &Option<crate::event_stream::EventStreamWorkerHandle>,
+        worker_export: &mut Option<WorkerExportState>,
+    ) -> ExportFlush {
+        let forwarding = ForwardingState::default();
+        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared_nat = Arc::new(Mutex::new(FastMap::default()));
+        let shared_wire = Arc::new(Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+        let recent = Arc::new(Mutex::new(VecDeque::new()));
+        let channel = crate::afxdp::types::RuntimeViewChannel::default();
+        let reader = channel.reader();
+        let lookup = WorkerBindingLookup::default();
+        let commands = crate::afxdp::empty_worker_commands_by_id();
+        let export_buffer = crate::afxdp::binding_state::ExportBufferState::default();
+        let ack = Arc::new(AtomicU64::new(0));
+        let mut echo_scratch = Vec::new();
+        let mut worker_lossless_wedged = false;
+        let mut worker_bulk_lossless_wedged = false;
+        let mut worker_lossless_wait_deadline: Option<std::time::Instant> = None;
+        let mut flush_deltas = |sessions: &mut SessionTable,
+                                bindings: &mut [BindingWorker],
+                                wedged: &mut bool,
+                                deltas: &[SessionDelta]| {
+            flush_session_deltas_loop(
+                sessions,
+                bindings,
+                SteeringMap::unshared_for_test(-1),
+                -1,
+                -1,
+                &shared,
+                &shared_nat,
+                &shared_wire,
+                &indexes,
+                &recent,
+                &[],
+                commands,
+                event_stream,
+                &forwarding,
+                &reader,
+                wedged,
+                &mut worker_bulk_lossless_wedged,
+                &mut worker_lossless_wait_deadline,
+                now_ns,
+                WORKER,
+                deltas,
+            );
+        };
+        let fails_before = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_before =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| c.get());
+        let skips_before =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_SKIPS_19225.with(|c| c.get());
+        let warns_before =
+            crate::afxdp::session_delta::LOSSLESS_WARNS_EMITTED_19225.with(|c| c.get());
+        let sleeps_before =
+            crate::event_stream::LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.get());
+        let (skip_tick, _) = run_export_slice(
+            sessions,
+            bindings,
+            &lookup,
+            &forwarding,
+            worker_export,
+            Vec::new(),
+            Vec::new(),
+            None,
+            &export_buffer,
+            &mut echo_scratch,
+            &mut Vec::new(),
+            &reader,
+            &shared,
+            &indexes,
+            &ack,
+            WORKER,
+            &mut flush_deltas,
+            &mut worker_lossless_wedged,
+        );
+        assert!(!skip_tick, "premise: no tuple-gate contention in export slice");
+        let fails_after = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_after =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| c.get());
+        let skips_after =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_SKIPS_19225.with(|c| c.get());
+        let warns_after =
+            crate::afxdp::session_delta::LOSSLESS_WARNS_EMITTED_19225.with(|c| c.get());
+        let sleeps_after =
+            crate::event_stream::LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.get());
+        ExportFlush {
+            incremental_waits: fails_after.0 - fails_before.0,
+            inc_probe_attempts: probes_after.0 - probes_before.0,
+            inc_probe_refused: probes_after.1 - probes_before.1,
+            inc_skips: skips_after - skips_before,
+            warns_emitted: warns_after - warns_before,
+            retry_sleeps: sleeps_after - sleeps_before,
+        }
+    }
+
+    /// #19225: incremental session-delta lossless wait must NOT re-arm a fresh
+    /// 1 s `WORKER_LOSSLESS_QUEUE_BUDGET` on every worker-loop iteration while
+    /// the connected event stream stays full/unread — including during an
+    /// active `CommandExport` where `run_delta_recovery` is deferred (the
+    /// `repayOwedFullResyncIfDue` -> `userspaceDeltaSyncMu` Go trigger).
+    ///
+    /// Pins:
+    /// 1. Iteration 0 pays 1 incremental budget wait (positive control), arms
+    ///    the stream-scoped stall horizon, mirrors to RPC fallback, latches
+    ///    `delta_loss_pending`, and logs 1 warning.
+    /// 2. Subsequent iterations inside the 10 ms quiet window (`SkipDeferred`)
+    ///    spend 0 waits, 0 probes, 0 retry sleeps, 0 stderr warnings, while
+    ///    still mirroring to RPC fallback and keeping `LossResync` owed.
+    /// 3. Iterations past 10 ms across the 5 s horizon (`+20 ms`, `+2 s`,
+    ///    `+4 s`, `+6 s`) run 1 refused zero-wait probe with 0 retry sleeps
+    ///    (and refresh the horizon past 5 s) while rate-limiting stderr warns.
+    /// 4. Recovery delivers new incremental deltas immediately via zero-wait
+    ///    probe without fallback mirroring, completes the owed `LossResync`
+    ///    with every owned row intact, and clears the stall horizon so a later
+    ///    stall regains its legitimate `NormalWait` budget.
+    #[test]
+    fn incremental_lossless_wait_not_rearmed_across_iterations_while_stalled_19225() {
+        let t0 = 1_000 * SEC;
+        let owned_initial = 3_000u32;
+        let mut sessions = SessionTable::new();
+        for i in 0..owned_initial {
+            install_pair(&mut sessions, i, t0);
+        }
+        let _ = sessions.drain_deltas(usize::MAX);
+        let (event_stream, rx) = unread_full_stream_with(4);
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        // Active multi-slice CommandExport (3,000 rows > 8 * 256 emit cap):
+        // defers `run_delta_recovery` across every stalled tick while
+        // `run_export_slice` still drains and flushes incremental deltas first.
+        let mut active_export = Some(WorkerExportState {
+            cursor: 0,
+            kick_epoch: u64::MAX,
+            owner_rgs: vec![1],
+            sequences: vec![1],
+            token: 1,
+        });
+        let mut next_id = 10_000u32;
+        let mut now = t0 + 10 * SEC;
+
+        // Iteration 0: first incremental Open hits full stream -> waits 1 budget.
+        install_pair(&mut sessions, next_id, now);
+        next_id += 1;
+        let first = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &event_stream,
+            &mut active_export,
+        );
+        assert!(active_export.is_some(), "premise: CommandExport stays active across slices");
+        assert_eq!(first.incremental_waits, 1, "premise: first stall iteration waits 1 budget");
+        assert!(first.retry_sleeps > 0, "premise (positive control): first stall slept");
+        assert_eq!(first.warns_emitted, 1, "premise: initial stall emits 1 warning");
+        assert!(sessions.delta_loss_pending(), "premise: incremental timeout owes LossResync");
+        let fb_after_first = bindings[0].live.snapshot().session_delta_pending;
+        assert!(fb_after_first >= 1, "premise: failed incremental delta mirrored to RPC fallback");
+
+        // Iterations inside the 10 ms quiet window: zero waits, zero probes,
+        // zero sleeps, zero warnings, fallback + delta_loss still maintained.
+        for offset_ms in [1u64, 5, 9] {
+            install_pair(&mut sessions, next_id, now + offset_ms * 1_000_000);
+            next_id += 1;
+            let fb_before = bindings[0].live.snapshot().session_delta_pending;
+            let it = run_export_slice_flush(
+                &mut sessions,
+                &mut bindings,
+                now + offset_ms * 1_000_000,
+                &event_stream,
+                &mut active_export,
+            );
+            assert!(active_export.is_some(), "premise: CommandExport still active at +{offset_ms}ms");
+            assert_eq!(
+                (it.incremental_waits, it.inc_probe_attempts, it.inc_skips, it.retry_sleeps),
+                (0, 0, 1, 0),
+                "#19225: iteration +{offset_ms}ms inside quiet window must skip without waiting \
+                 or probing"
+            );
+            assert_eq!(it.warns_emitted, 0, "#19225: quiet-window skip must not spam stderr");
+            assert!(
+                bindings[0].live.snapshot().session_delta_pending > fb_before,
+                "#19225: skipped incremental delta must still mirror to RPC fallback"
+            );
+            assert!(sessions.delta_loss_pending(), "LossResync remains owed");
+        }
+
+        // Iterations past 10 ms across > 5 s total (20 ms, +2 s, +4 s, +6 s):
+        // each runs ONE refused zero-wait probe with 0 retry sleeps and
+        // refreshes the stall horizon; stderr warnings stay rate-limited.
+        let mut total_probe_warns = 0u64;
+        for step_ns in [20 * 1_000_000, 2 * SEC, 2 * SEC, 2 * SEC] {
+            now += step_ns;
+            install_pair(&mut sessions, next_id, now);
+            next_id += 1;
+            let fb_before = bindings[0].live.snapshot().session_delta_pending;
+            let it = run_export_slice_flush(
+                &mut sessions,
+                &mut bindings,
+                now,
+                &event_stream,
+                &mut active_export,
+            );
+            assert!(active_export.is_some(), "premise: CommandExport still active at now={now}");
+            assert_eq!(
+                (
+                    it.incremental_waits,
+                    it.inc_probe_attempts,
+                    it.inc_probe_refused,
+                    it.inc_skips,
+                    it.retry_sleeps
+                ),
+                (0, 1, 1, 0, 0),
+                "#19225: stalled iteration past pacing window must run one zero-wait probe with \
+                 0 waits and 0 retry sleeps (now={now})"
+            );
+            total_probe_warns += it.warns_emitted;
+            assert!(
+                bindings[0].live.snapshot().session_delta_pending > fb_before,
+                "#19225: refused incremental probe must still mirror to RPC fallback"
+            );
+            assert!(sessions.delta_loss_pending(), "LossResync remains owed");
+        }
+        assert!(
+            total_probe_warns <= 1,
+            "#19225: 4 probes across 6 s must emit at most 1 rate-limited warning (got {total_probe_warns})"
+        );
+
+        // Recovery: CommandExport completes, reader drains the stream.
+        active_export = None;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = spawn_reader(rx, stop.clone());
+        // Wait briefly for the reader thread to drain the 4 filler frames.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        now += 20 * 1_000_000;
+        let fb_before_recovery = bindings[0].live.snapshot().session_delta_pending;
+        install_pair(&mut sessions, next_id, now);
+        next_id += 1;
+        let recovered_inc = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &event_stream,
+            &mut active_export,
+        );
+        assert_eq!(
+            (
+                recovered_inc.incremental_waits,
+                recovered_inc.inc_probe_refused,
+                recovered_inc.inc_skips,
+                recovered_inc.retry_sleeps
+            ),
+            (0, 0, 0, 0),
+            "#19225: once consumer drains, incremental zero-wait probe succeeds with 0 sleeps"
+        );
+        assert!(
+            recovered_inc.inc_probe_attempts >= 1,
+            "premise: incremental probe delivered the delta"
+        );
+        assert_eq!(
+            bindings[0].live.snapshot().session_delta_pending,
+            fb_before_recovery,
+            "#16627/#19225: stream-delivered incremental delta must not mirror to RPC fallback"
+        );
+
+        // Owed LossResync completes cleanly and clears the probe horizon.
+        run_until_delivered(&mut sessions, &mut bindings, now, &event_stream);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let frames = reader.join().expect("reader thread");
+        let received = received_open_payloads(&frames);
+        let expected = expected_open_payloads(&mut sessions);
+        let missing = expected.iter().filter(|p| !received.contains_key(*p)).count();
+        assert_eq!(
+            missing, 0,
+            "#19225: owed LossResync after stall recovery must deliver every owned session"
+        );
+
+        // Clean recovery cleared probe-first: a fresh stall 20 ms later runs NormalWait again.
+        let (fresh_full, _unread2) = unread_full_stream_with(4);
+        now += 20 * 1_000_000;
+        install_pair(&mut sessions, next_id, now);
+        let post_recovery = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &fresh_full,
+            &mut active_export,
+        );
+        assert_eq!(
+            (post_recovery.incremental_waits, post_recovery.inc_probe_attempts),
+            (1, 0),
+            "#19225: clean LossResync completion must restore NormalWait for future stalls"
+        );
+        assert!(
+            post_recovery.retry_sleeps > 0,
+            "#19225: restored NormalWait must wait legitimately for transient pauses"
+        );
+    }
+
+    /// #19225 companion: pins four boundary behaviors around incremental
+    /// lossless probing:
+    /// 1. Legitimate transient stall (40 ms) still waits and succeeds losslessly
+    ///    without arming `delta_loss_pending` or the stall horizon.
+    /// 2. Slow slot-trickler across iterations (1 free slot per tick with 2
+    ///    deltas per tick) delivers the 1st delta at 0 sleep and fails the 2nd
+    ///    at 0 sleep — never oscillating back to 1 s waits.
+    /// 3. Quiet horizon expiry (even with 0 owned sessions) restores NormalWait
+    ///    past `LOSS_RESYNC_PROBE_HORIZON_NS`.
+    /// 4. Disconnected stream (`NotConnected`) clears the connected-stall
+    ///    horizon so a fresh connection starts in `NormalWait`.
+    #[test]
+    fn incremental_lossless_transient_wait_trickle_expiry_and_disconnect_19225() {
+        let t0 = 1_000 * SEC;
+        let mut sessions = SessionTable::new();
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        let mut no_export: Option<WorkerExportState> = None;
+        let mut now = t0 + 10 * SEC;
+
+        // 1. Legitimate transient stall (40 ms): waits and succeeds losslessly.
+        let (transient_stream, transient_rx) = unread_full_stream_with(2);
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let mut drained = Vec::new();
+            while let Ok(f) = transient_rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                drained.push(f);
+                if drained.len() >= 3 {
+                    break;
+                }
+            }
+            drained
+        });
+        install_pair(&mut sessions, 1, now);
+        let transient = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &transient_stream,
+            &mut no_export,
+        );
+        let drained_frames = unblocker.join().expect("unblocker thread");
+        assert_eq!(
+            (transient.incremental_waits, transient.inc_probe_attempts, transient.inc_skips),
+            (0, 0, 0),
+            "#19225: transient 40 ms pause must succeed losslessly under NormalWait"
+        );
+        assert!(
+            transient.retry_sleeps > 0,
+            "premise: transient pause waited for a slot to free"
+        );
+        assert!(
+            !sessions.delta_loss_pending(),
+            "#19225: successful transient lossless wait must not latch delta_loss"
+        );
+        assert_eq!(
+            bindings[0].live.snapshot().session_delta_pending,
+            0,
+            "#19225: stream-delivered delta must not mirror to fallback"
+        );
+        assert!(
+            drained_frames.len() >= 3,
+            "premise: 2 fillers + 1 streamed Open arrived on the stream"
+        );
+
+        // 2. Slow slot-trickler across iterations cannot oscillate back into 1 s waits.
+        let (trickle_stream, trickle_rx) = unread_full_stream_with(2);
+        now += SEC;
+        install_pair(&mut sessions, 2, now);
+        let initial_stall = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &trickle_stream,
+            &mut no_export,
+        );
+        assert_eq!(initial_stall.incremental_waits, 1, "premise: initial stall arms horizon");
+        for round in 0..3u32 {
+            // Consumer frees exactly 1 slot; worker flushes 2 incremental Opens.
+            assert!(trickle_rx.try_recv().is_ok(), "premise: trickler freed 1 slot");
+            now += 20 * 1_000_000;
+            install_pair(&mut sessions, 10 + round * 2, now);
+            install_pair(&mut sessions, 11 + round * 2, now);
+            let it = run_export_slice_flush(
+                &mut sessions,
+                &mut bindings,
+                now,
+                &trickle_stream,
+                &mut no_export,
+            );
+            assert_eq!(
+                (it.incremental_waits, it.retry_sleeps),
+                (0, 0),
+                "#19225: slow-trickler round {round} must not re-enter 1 s wait after 1 slot frees"
+            );
+            assert_eq!(
+                (it.inc_probe_attempts, it.inc_probe_refused),
+                (2, 1),
+                "#19225: slow-trickler round {round} must deliver 1st delta and refuse 2nd at zero wait"
+            );
+        }
+
+        // 3. Quiet horizon expiry past LOSS_RESYNC_PROBE_HORIZON_NS restores NormalWait.
+        now += super::delta_recovery::LOSS_RESYNC_PROBE_HORIZON_NS + 1_000_000;
+        install_pair(&mut sessions, 100, now);
+        let after_expiry = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &trickle_stream,
+            &mut no_export,
+        );
+        assert_eq!(
+            (after_expiry.incremental_waits, after_expiry.inc_probe_attempts),
+            (1, 0),
+            "#19225: past LOSS_RESYNC_PROBE_HORIZON_NS, NormalWait must resume cleanly"
+        );
+
+        // 4. Disconnected stream clears the connected-stall horizon so a fresh
+        // connected stream starts in NormalWait.
+        let (disc_handle, _disc_rx) = crate::event_stream::test_worker_handle(
+            2,
+            crate::event_stream::DataplaneEventRateLimitConfig::default(),
+        );
+        let disc_stream = Some(disc_handle);
+        now += 20 * 1_000_000;
+        install_pair(&mut sessions, 101, now);
+        let disc = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &disc_stream,
+            &mut no_export,
+        );
+        assert_eq!(disc.retry_sleeps, 0, "premise: disconnected send fails instantly");
+        // Fresh connected full stream immediately after disconnect runs NormalWait.
+        let (reconnected_full, _rx2) = unread_full_stream_with(2);
+        now += 1_000_000;
+        install_pair(&mut sessions, 102, now);
+        let after_disc = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &reconnected_full,
+            &mut no_export,
+        );
+        assert_eq!(
+            (after_disc.incremental_waits, after_disc.inc_probe_attempts, after_disc.inc_skips),
+            (1, 0, 0),
+            "#19225: disconnect must clear connected-stall horizon so reconnected stream starts \
+             in NormalWait"
+        );
+    }
+
+    /// #19225 (R1 Seat 3 MAJOR #2): a `SkipDeferred` incremental Close inside
+    /// the 10 ms quiet window must still execute local + reverse teardown,
+    /// shared-map removal, peer-worker `DeleteSynced` replication, best-effort
+    /// RT_FLOW `SessionClose` emit, RPC fallback mirroring, and recent-delta
+    /// recording — skipping ONLY the blocking lossless stream push.
+    #[test]
+    fn skip_deferred_close_runs_teardown_rt_flow_and_fallback_19225() {
+        let t0 = 1_000 * SEC;
+        let now = t0 + 10 * SEC;
+        let mut sessions = SessionTable::new();
+        install_pair(&mut sessions, 0, t0);
+        let fwd = key(0);
+        let rev = crate::session::reverse_session_key(&fwd, NatDecision::default());
+        let session_id = sessions.session_id_for(&fwd);
+        let rev_session_id = sessions.session_id_for(&rev);
+        assert_ne!(session_id, 0, "premise: installed forward row carries a session_id");
+        assert_ne!(rev_session_id, 0, "premise: installed reverse row carries a session_id");
+        let _ = sessions.drain_deltas(usize::MAX);
+
+        let forwarding = ForwardingState::default();
+        let shared = Arc::new(Mutex::new(FastMap::default()));
+        let shared_nat = Arc::new(Mutex::new(FastMap::default()));
+        let shared_wire = Arc::new(Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+        let recent = Arc::new(Mutex::new(VecDeque::new()));
+        let channel = crate::afxdp::types::RuntimeViewChannel::default();
+        let reader = channel.reader();
+        let peer_q = Arc::new(Mutex::new(VecDeque::new()));
+        let peer_queues = vec![peer_q.clone()];
+        let commands_by_id: BTreeMap<u32, Arc<Mutex<VecDeque<WorkerCommand>>>> =
+            [(WORKER + 1, peer_q.clone())].into_iter().collect();
+
+        // Populate both forward and reverse entries in shared_sessions with
+        // their exact local session_ids (matching production publish).
+        for (k, is_rev, sid) in [(&fwd, false, session_id), (&rev, true, rev_session_id)] {
+            crate::afxdp::shared_ops::publish_shared_session(
+                &shared,
+                &shared_nat,
+                &shared_wire,
+                &indexes,
+                &SyncedSessionEntry {
+                    key: k.clone(),
+                    decision: decision(),
+                    metadata: metadata(is_rev),
+                    origin: crate::session::SessionOrigin::ForwardFlow,
+                    protocol: crate::ip_proto::PROTO_UDP,
+                    tcp_flags: 0,
+                    generation: 0,
+                    session_id: sid,
+                    tcp_close_class: 0,
+                    source_nat_static: None,
+                    persistent_lease_hold: None,
+                    leak_incarnation: 0,
+                    tcp_handshake_state: 0,
+                    pptp_call_ids: 0,
+                    fwd_packets: 1,
+                    rev_packets: 1,
+                    last_served_ns: now,
+                    sibling_last_seen_ns: 0,
+                },
+            );
+        }
+        assert!(shared.lock().unwrap().contains_key(&fwd), "premise: fwd in shared_sessions");
+        assert!(shared.lock().unwrap().contains_key(&rev), "premise: rev in shared_sessions");
+
+        let (event_stream, _unread) = unread_full_stream_with(4);
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+
+        // Iteration 0 at `now`: stall on an incremental Open so NormalWait
+        // times out and arms the 5 s horizon + 10 ms SkipDeferred quiet window.
+        install_pair(&mut sessions, 1, now);
+        let open_deltas = sessions.drain_deltas(usize::MAX);
+        assert!(!open_deltas.is_empty(), "premise: Open queued");
+        let mut wedged = false;
+        let mut bulk_wedged = false;
+        let mut deadline = None;
+        flush_session_deltas_loop(
+            &mut sessions,
+            &mut bindings,
+            SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            &shared,
+            &shared_nat,
+            &shared_wire,
+            &indexes,
+            &recent,
+            &peer_queues,
+            &commands_by_id,
+            &event_stream,
+            &forwarding,
+            &reader,
+            &mut wedged,
+            &mut bulk_wedged,
+            &mut deadline,
+            now,
+            WORKER,
+            &open_deltas,
+        );
+        assert!(wedged, "premise: initial stall wedged iteration 0");
+        let _ = bindings[0].live.drain_session_deltas(usize::MAX);
+        peer_q.lock().unwrap().clear();
+
+        // Iteration 1 at `now + 2 ms` (strictly inside 10 ms SkipDeferred):
+        // delete `fwd` and emit its incremental Close delta (leaving `rev`
+        // locally installed to prove local companion retirement runs too).
+        sessions.delete(&fwd);
+        sessions.emit_close_delta_with_origin(
+            fwd.clone(),
+            decision(),
+            metadata(false),
+            crate::session::SessionOrigin::ForwardFlow,
+            false,
+            session_id,
+        );
+        let close_deltas = sessions.drain_deltas(usize::MAX);
+        assert_eq!(close_deltas.len(), 1, "premise: one Close delta queued");
+        assert_eq!(close_deltas[0].kind, SessionDeltaKind::Close);
+
+        let rt_before = event_stream
+            .as_ref()
+            .expect("connected handle")
+            .dataplane_event_stats()
+            .session_close;
+        let recent_before = recent.lock().unwrap().len();
+        let fails_before = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_before =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| c.get());
+        let skips_before =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_SKIPS_19225.with(|c| c.get());
+        let warns_before =
+            crate::afxdp::session_delta::LOSSLESS_WARNS_EMITTED_19225.with(|c| c.get());
+        let sleeps_before = crate::event_stream::LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.get());
+
+        let mut wedged_1 = false;
+        let mut bulk_wedged_1 = false;
+        let mut deadline_1 = None;
+        flush_session_deltas_loop(
+            &mut sessions,
+            &mut bindings,
+            SteeringMap::unshared_for_test(-1),
+            -1,
+            -1,
+            &shared,
+            &shared_nat,
+            &shared_wire,
+            &indexes,
+            &recent,
+            &peer_queues,
+            &commands_by_id,
+            &event_stream,
+            &forwarding,
+            &reader,
+            &mut wedged_1,
+            &mut bulk_wedged_1,
+            &mut deadline_1,
+            now + 2 * 1_000_000,
+            WORKER,
+            &close_deltas,
+        );
+
+        let fails_after = crate::afxdp::session_delta::LOSSLESS_FAILURES_18780.with(|c| c.get());
+        let probes_after =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_PROBES_19225.with(|c| c.get());
+        let skips_after =
+            crate::afxdp::session_delta::INCREMENTAL_LOSSLESS_SKIPS_19225.with(|c| c.get());
+        let warns_after =
+            crate::afxdp::session_delta::LOSSLESS_WARNS_EMITTED_19225.with(|c| c.get());
+        let sleeps_after = crate::event_stream::LOSSLESS_RETRY_SLEEPS_18780.with(|c| c.get());
+        let rt_after = event_stream
+            .as_ref()
+            .expect("connected handle")
+            .dataplane_event_stats()
+            .session_close;
+
+        assert_eq!(
+            (
+                skips_after - skips_before,
+                fails_after.0 - fails_before.0,
+                probes_after.0 - probes_before.0,
+                sleeps_after - sleeps_before,
+                warns_after - warns_before,
+            ),
+            (1, 0, 0, 0, 0),
+            "#19225: Close inside quiet window must take SkipDeferred with 0 waits, 0 probes, \
+             0 sleeps, and 0 stderr warnings"
+        );
+        assert!(wedged_1, "#19225: SkipDeferred must still set per-cycle worker_lossless_wedged");
+        assert!(sessions.delta_loss_pending(), "#19225: SkipDeferred Close keeps LossResync owed");
+        assert_eq!(
+            sessions.session_id_for(&fwd),
+            0,
+            "#19225: local forward entry must stay retired"
+        );
+        assert_eq!(
+            sessions.session_id_for(&rev),
+            0,
+            "#19225: SkipDeferred Close must still retire local reverse companion"
+        );
+        assert!(
+            !shared.lock().unwrap().contains_key(&fwd)
+                && !shared.lock().unwrap().contains_key(&rev),
+            "#19225: SkipDeferred Close must still remove forward and reverse entries from \
+             shared_sessions"
+        );
+        assert!(
+            !peer_q.lock().unwrap().is_empty(),
+            "#19225: SkipDeferred Close must still replicate DeleteSynced to peer workers"
+        );
+        assert_eq!(
+            rt_after.queue_full,
+            rt_before.queue_full + 1,
+            "#19225: SkipDeferred Close must still invoke best-effort emit_session_close_rt_flow \
+             (hitting queue_full on the saturated channel)"
+        );
+        let fallback = bindings[0].live.drain_session_deltas(usize::MAX);
+        assert_eq!(
+            fallback.len(),
+            1,
+            "#19225: SkipDeferred Close must still mirror into RPC fallback"
+        );
+        assert_eq!(fallback[0].event, "close");
+        assert_eq!(fallback[0].stream_seq, 0);
+        assert!(
+            recent.lock().unwrap().len() > recent_before,
+            "#19225: SkipDeferred Close must still record in recent_session_deltas"
+        );
+    }
+
+    /// #19225 (R1 Seat 1 MINOR #1): sustained consecutive `ProbeZeroWait`
+    /// incremental successes (`INCREMENTAL_PROBE_RECOVERY_STREAK` = 64) clear
+    /// the stream-scoped stall horizon and restore `NormalWait` even when
+    /// `LossResync` pushes 0 rows (`owner_rgs.is_empty()`) or is deferred by
+    /// `CommandExport`, while preserving `loss_resync_resume_slot` so any owed
+    /// `LossResync` continuation still probes first.
+    #[test]
+    fn incremental_probe_ok_streak_restores_normal_wait_without_loss_resync_19225() {
+        let t0 = 1_000 * SEC;
+        let mut now = t0 + 10 * SEC;
+        let mut sessions = SessionTable::new();
+        let mut bindings = vec![BindingWorker::new_for_mirror_test(0, WORKER, 24, 0)];
+        let mut no_export: Option<WorkerExportState> = None;
+
+        // Stall with a single session that is then deleted so `owner_rgs` is
+        // empty (`LossResync` has `pushed_any == false` and cannot clear the
+        // horizon).
+        let (stalled_stream, _unread) = unread_full_stream_with(2);
+        install_pair(&mut sessions, 1, now);
+        let first = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &stalled_stream,
+            &mut no_export,
+        );
+        assert_eq!(first.incremental_waits, 1, "premise: initial timeout arms stall horizon");
+        let fwd1 = key(1);
+        let rev1 = crate::session::reverse_session_key(&fwd1, NatDecision::default());
+        sessions.delete(&fwd1);
+        sessions.delete(&rev1);
+        let _ = sessions.drain_deltas(usize::MAX);
+        assert!(
+            sessions.all_owner_rg_ids().is_empty(),
+            "premise: 0 owned rows so LossResync pushes nothing"
+        );
+        now += 20 * 1_000_000;
+        let empty_resync = run_resync(&mut sessions, &mut bindings, now, &stalled_stream);
+        assert_eq!(
+            (empty_resync.bulk_waits, empty_resync.probe_attempts),
+            (0, 0),
+            "premise: empty LossResync sends nothing and leaves stall horizon armed"
+        );
+        assert_eq!(
+            sessions.incremental_lossless_mode(now),
+            crate::session::IncrementalLosslessMode::ProbeZeroWait,
+            "premise: horizon still armed after empty LossResync"
+        );
+
+        // Consumer recovers (continuously draining stream). Flush
+        // `INCREMENTAL_PROBE_RECOVERY_STREAK - 1` (63) incremental Opens:
+        // horizon must STILL be active at 63, then clear on the 64th!
+        let (healthy_handle, healthy_rx) = crate::event_stream::test_worker_handle_connected(
+            256,
+            crate::event_stream::DataplaneEventRateLimitConfig::default(),
+        );
+        let healthy_stream = Some(healthy_handle);
+        let streak = crate::session::INCREMENTAL_PROBE_RECOVERY_STREAK as u32;
+        for i in 0..(streak - 1) {
+            install_pair(&mut sessions, 100 + i, now);
+            let it = run_export_slice_flush(
+                &mut sessions,
+                &mut bindings,
+                now,
+                &healthy_stream,
+                &mut no_export,
+            );
+            assert_eq!(
+                (it.incremental_waits, it.inc_probe_attempts, it.inc_probe_refused, it.retry_sleeps),
+                (0, 1, 0, 0),
+                "premise: recovery probe {i} succeeds at zero wait"
+            );
+            let _ = healthy_rx.try_recv();
+        }
+        assert_eq!(
+            sessions.incremental_lossless_mode(now),
+            crate::session::IncrementalLosslessMode::ProbeZeroWait,
+            "#19225 (R1 Seat 1): horizon must stay armed at streak={} (< {})",
+            streak - 1,
+            streak
+        );
+
+        // 64th consecutive ProbeZeroWait success clears the horizon immediately!
+        install_pair(&mut sessions, 100 + streak, now);
+        let threshold_it = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &healthy_stream,
+            &mut no_export,
+        );
+        assert_eq!(
+            (
+                threshold_it.incremental_waits,
+                threshold_it.inc_probe_attempts,
+                threshold_it.inc_probe_refused,
+                threshold_it.retry_sleeps,
+            ),
+            (0, 1, 0, 0),
+            "#19225: threshold probe succeeds at zero wait"
+        );
+        assert_eq!(
+            sessions.incremental_lossless_mode(now),
+            crate::session::IncrementalLosslessMode::NormalWait,
+            "#19225 (R1 Seat 1): {streak} consecutive ProbeZeroWait successes must restore \
+             NormalWait immediately without waiting for horizon expiry or LossResync"
+        );
+
+        // Positive control: a fresh full stream 1 ms later pays NormalWait.
+        let (fresh_full, _unread2) = unread_full_stream_with(2);
+        now += 1_000_000;
+        install_pair(&mut sessions, 500, now);
+        let post_streak = run_export_slice_flush(
+            &mut sessions,
+            &mut bindings,
+            now,
+            &fresh_full,
+            &mut no_export,
+        );
+        assert_eq!(
+            (post_streak.incremental_waits, post_streak.inc_probe_attempts, post_streak.inc_skips),
+            (1, 0, 0),
+            "#19225 (R1 Seat 1): after streak restoration, fresh stall must run NormalWait"
+        );
+        assert!(
+            post_streak.retry_sleeps > 0,
+            "#19225 (R1 Seat 1): restored NormalWait must wait legitimately"
+        );
+    }
+
+    /// #19225 SOURCE PIN: `worker_loop`'s per-iteration `flush_deltas` closure
+    /// must forward `loop_now_ns` into `flush_session_deltas_loop` so
+    /// cross-iteration incremental probe-first / quiet-window pacing stays live
+    /// in production.
+    #[test]
+    fn worker_loop_passes_loop_now_ns_to_flush_session_deltas_loop_19225() {
+        let src = include_str!("mod.rs");
+        let closure = src
+            .find("let mut flush_deltas = |")
+            .expect("#19225: flush_deltas closure is gone");
+        let after_closure = &src[closure..];
+        let call_end = after_closure
+            .find("};")
+            .expect("#19225: flush_deltas closure end not found");
+        let body = &after_closure[..call_end];
+        assert!(
+            body.contains("flush_session_deltas_loop(") && body.contains("loop_now_ns,"),
+            "#19225: worker_loop's flush_deltas closure must forward loop_now_ns into \
+             flush_session_deltas_loop"
         );
     }
 }

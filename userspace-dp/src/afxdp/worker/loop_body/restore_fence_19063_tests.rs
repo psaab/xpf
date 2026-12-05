@@ -388,6 +388,7 @@ impl Fixture {
                 // #18780: the per-drain-cycle bulk (LossResync) latch.
                 &mut false,
                 &mut None,
+                now_ns,
                 w as u32,
                 &deltas,
             );
@@ -1977,6 +1978,7 @@ impl Fixture {
                 &mut worker.wedged,
                 &mut false,
                 &mut None,
+                now_ns,
                 w as u32,
                 &deltas,
             );
@@ -2426,6 +2428,7 @@ impl Fixture {
             &mut worker.wedged,
             &mut false,
             &mut None,
+            0,
             w as u32,
             deltas,
         );

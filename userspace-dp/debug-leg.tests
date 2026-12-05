@@ -2605,6 +2605,7 @@ xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::restored_c
 xpf-userspace-dp	afxdp::worker::loop_body::restore_fence_19063_tests::reverse_only_service_on_another_worker_keeps_the_session_19063
 xpf-userspace-dp	afxdp::worker::loop_body::setup::worker_setup_harness::setup_wires_session_rg_epoch_reader_18550
 xpf-userspace-dp	afxdp::worker::loop_body::setup::worker_setup_harness::worker_setup_applies_the_session_limit_shard_18640
+xpf-userspace-dp	afxdp::worker::loop_body::tests::expiry_resync_lossless_wait_18780_tests::worker_loop_passes_loop_now_ns_to_flush_session_deltas_loop_19225
 xpf-userspace-dp	afxdp::worker::loop_body::tests::flow_cache_invalidation_tests::batched_fence_keeps_every_replica_of_paired_sessions_18780
 xpf-userspace-dp	afxdp::worker::loop_body::tests::flow_cache_invalidation_tests::delete_synced_snat_descriptor_is_not_reused
 xpf-userspace-dp	afxdp::worker::loop_body::tests::flow_cache_invalidation_tests::reaped_session_flow_cache_slot_is_invalidated
