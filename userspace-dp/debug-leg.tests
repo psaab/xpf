@@ -4495,6 +4495,7 @@ xpf-userspace-dp	session::tests::synack_without_final_ack_stays_on_the_opening_w
 xpf-userspace-dp	session::tests::synced_import_adopts_peer_session_id_5212
 xpf-userspace-dp	session::tests::synced_sessions_do_not_emit_deltas
 xpf-userspace-dp	session::tests::take_synced_local_only_removes_helper_local_sessions
+xpf-userspace-dp	session::tests::take_tombstones_for_export_short_circuits_on_full_and_preserves_order_19223
 xpf-userspace-dp	session::tests::tcp_fin_keeps_session_until_closing_timeout
 xpf-userspace-dp	session::tests::tcp_handshake_promotes_opening_to_established
 xpf-userspace-dp	session::tests::tcp_rst_uses_short_timeout_not_fin_timeout
