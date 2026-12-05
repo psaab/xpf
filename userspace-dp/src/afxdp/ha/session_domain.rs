@@ -1284,7 +1284,7 @@ impl SessionDomain {
     /// state. Every tuple is mechanically verified against the lease before
     /// its repair — an uncovered tuple is a caller bug that fails loud, never
     /// an unfenced repair. Returns false on any mirror-write failure.
-    fn repair_policy_bares(
+    pub(super) fn repair_policy_bares(
         &self,
         lease: &crate::afxdp::bpf_map::GateLease,
         conntrack_v4_fd: std::os::unix::io::RawFd,
@@ -1306,15 +1306,12 @@ impl SessionDomain {
                 .cloned()
                 .flatten()
                 .or_else(|| {
-                    crate::afxdp::shared_ops::lock_shared_recover(&self.sessions.synced)
-                        .values()
-                        .find(|candidate| {
-                            let mut candidate_bare = candidate.key.clone();
-                            candidate_bare.routing_domain = 0;
-                            candidate_bare.discriminator = Default::default();
-                            candidate_bare == *bare
-                        })
-                        .cloned()
+                    crate::afxdp::shared_ops::find_shared_bare_tuple_survivor(
+                        &self.sessions.synced,
+                        &self.sessions.owner_rg_indexes,
+                        bare,
+                        None,
+                    )
                 });
             match survivor {
                 Some(entry) => {

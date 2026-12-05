@@ -21,6 +21,57 @@ pub(in crate::afxdp) fn lookup_shared_session(
     // shared-session lookup into a spurious miss.
     lock_shared_recover(shared_sessions).get(key).cloned()
 }
+
+#[cfg(test)]
+std::thread_local! {
+    /// #19217: counts `shared_sessions` row probes executed by
+    /// `find_shared_bare_tuple_survivor` on this thread so unit tests can pin
+    /// O(1) (0 probes on no-collision, 1 probe on survivor) independent of
+    /// total shared table size N.
+    static BARE_TUPLE_SURVIVOR_ROWS_VISITED_19217: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::afxdp) fn bare_tuple_survivor_rows_visited_for_test() -> usize {
+    BARE_TUPLE_SURVIVOR_ROWS_VISITED_19217.with(|count| count.get())
+}
+
+/// #19217: O(1) lookup of any live shared-session survivor sharing `target`'s
+/// bare 5-tuple (ignoring `routing_domain` and `discriminator`), optionally
+/// excluding `exclude`.
+///
+/// Acquires `shared_sessions` then `bare_tuple_sessions` (the exact leaf lock
+/// order used by `publish_shared_session_inner`, `remove_shared_session_if`,
+/// `SharedSessionOwnerRgIndexes::clear`, `close_delta_is_stale_incarnation`,
+/// and `flush_deferred_conntrack_deletes`) so the primary map and its
+/// bare-tuple index are read atomically from one consistent generation.
+///
+/// In the normal no-collision case this performs ONE hash lookup in
+/// `bare_tuple_sessions` and ZERO lookups in `shared_sessions` (replacing the
+/// former O(N) `.values().find(...)` full-table scan under the global
+/// `shared_sessions` mutex).
+pub(in crate::afxdp) fn find_shared_bare_tuple_survivor(
+    shared_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    shared_owner_rg_indexes: &SharedSessionOwnerRgIndexes,
+    target: &SessionKey,
+    exclude: Option<&SessionKey>,
+) -> Option<SyncedSessionEntry> {
+    let sessions = lock_shared_recover(shared_sessions);
+    let bare_tuple_index = lock_shared_recover(&shared_owner_rg_indexes.bare_tuple_sessions);
+    let mut survivor = None;
+    bare_tuple_index.for_each_key_for_bare_tuple_excluding(target, exclude, |candidate_key| {
+        #[cfg(test)]
+        BARE_TUPLE_SURVIVOR_ROWS_VISITED_19217.with(|count| count.set(count.get() + 1));
+        if let Some(entry) = sessions.get(&candidate_key) {
+            survivor = Some(entry.clone());
+            false
+        } else {
+            true
+        }
+    });
+    survivor
+}
 /// #16019 fold: node-level reply evidence for the pressure-shed
 /// victim check. Reverse-row EXISTENCE is not reply proof — both
 /// companions are published at install, before any reply packet.

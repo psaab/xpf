@@ -2645,39 +2645,39 @@ impl crate::afxdp::ha::SessionDomain {
         // nothing.
         if let Some(entry) = removed_entry.as_ref() {
             let maps = self.bpf_maps.load();
-            let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
-            let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
-            let repair_or_delete = |target: &SessionKey| {
-                let mut target_bare = target.clone();
-                target_bare.routing_domain = 0;
-                target_bare.discriminator = Default::default();
-                let survivor = lock_shared_recover(&self.sessions.synced)
-                    .values()
-                    .find(|candidate| {
-                        candidate.key != entry.key && {
-                            let mut candidate_bare = candidate.key.clone();
-                            candidate_bare.routing_domain = 0;
-                            candidate_bare.discriminator = Default::default();
-                            candidate_bare == target_bare
-                        }
-                    })
-                    .cloned();
-                if let Some(survivor) = survivor {
-                    !matches!(
-                        self.publish_mirror_only(&survivor),
-                        crate::afxdp::bpf_map::ConntrackPublishResult::KernelError
-                            | crate::afxdp::bpf_map::ConntrackPublishResult::GateBusy
-                            | crate::afxdp::bpf_map::ConntrackPublishResult::NoMap
-                    )
-                } else {
-                    crate::afxdp::bpf_map::delete_bpf_conntrack_entry_under_gate(
-                        v4_fd, v6_fd, target,
-                    )
+            // #19217: when called from `clear_mirror_with_batch` (clear fence
+            // held), `clear_bpf_conntrack_maps` has already emptied both BPF
+            // conntrack maps and every remaining shared row is being removed in
+            // the same operation. Running `repair_or_delete` here would both
+            // issue redundant conntrack deletes and re-publish colliding-domain
+            // survivors back into the already-cleared conntrack map.
+            if clear_fence.is_none() {
+                let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
+                let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
+                let repair_or_delete = |target: &SessionKey| {
+                    let survivor = crate::afxdp::shared_ops::find_shared_bare_tuple_survivor(
+                        &self.sessions.synced,
+                        &self.sessions.owner_rg_indexes,
+                        target,
+                        Some(&entry.key),
+                    );
+                    if let Some(survivor) = survivor {
+                        !matches!(
+                            self.publish_mirror_only(&survivor),
+                            crate::afxdp::bpf_map::ConntrackPublishResult::KernelError
+                                | crate::afxdp::bpf_map::ConntrackPublishResult::GateBusy
+                                | crate::afxdp::bpf_map::ConntrackPublishResult::NoMap
+                        )
+                    } else {
+                        crate::afxdp::bpf_map::delete_bpf_conntrack_entry_under_gate(
+                            v4_fd, v6_fd, target,
+                        )
+                    }
+                };
+                mirror_delete_ok &= repair_or_delete(&entry.key);
+                if reverse_teardown && let Some(reverse) = reverse_key.as_ref() {
+                    mirror_delete_ok &= repair_or_delete(reverse);
                 }
-            };
-            mirror_delete_ok &= repair_or_delete(&entry.key);
-            if reverse_teardown && let Some(reverse) = reverse_key.as_ref() {
-                mirror_delete_ok &= repair_or_delete(reverse);
             }
             if let Some(session_map_fd) = maps.session_map_fd.as_ref() {
                 delete_session_map_entry_for_removed_session(
@@ -2724,7 +2724,7 @@ impl crate::afxdp::ha::SessionDomain {
                     );
                 }
             }
-        } else {
+        } else if clear_fence.is_none() {
             let maps = self.bpf_maps.load();
             let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
             let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
@@ -5655,5 +5655,563 @@ mod rejected_mirror_reservation_10790_tests {
             !alloc.debug_is_port_occupied(0, 51_079),
             "last worker release must free exactly once"
         );
+    }
+
+    fn assert_bare_tuple_index_matches_synced_19217(coordinator: &Coordinator) {
+        let synced = lock_shared_recover(&coordinator.session_domain.sessions.synced);
+        let index = lock_shared_recover(
+            &coordinator
+                .session_domain
+                .sessions
+                .owner_rg_indexes
+                .bare_tuple_sessions,
+        );
+        assert_eq!(
+            index.is_empty(),
+            synced.is_empty(),
+            "#19217: bare_tuple_sessions emptiness must match synced"
+        );
+        assert_eq!(
+            index.total_scope_count(),
+            synced.len(),
+            "#19217: bare_tuple_sessions scope count must match synced.len()"
+        );
+        let mut unique_tuples = std::collections::HashSet::new();
+        for key in synced.keys() {
+            unique_tuples.insert(key.bare_tuple());
+            assert!(
+                index.contains_key(key),
+                "#19217: bare_tuple_sessions missing live synced key {key:?}"
+            );
+        }
+        assert_eq!(
+            index.tuple_count(),
+            unique_tuples.len(),
+            "#19217: bare_tuple_sessions unique tuple count must match synced"
+        );
+    }
+
+    /// #19217 RED->GREEN: `clear_mirror_with_batch` already emptied both BPF
+    /// conntrack maps under the global clear fence before iterating keys, so
+    /// per-key teardown must NOT run `repair_or_delete` or re-publish a
+    /// colliding-domain survivor back into the cleared conntrack map.
+    #[test]
+    fn clear_mirror_skips_survivor_mirror_republish_19217() {
+        use crate::afxdp::bpf_map::{
+            ConntrackPublishResult, conntrack_publishes, take_conntrack_publish_guard,
+        };
+        use crate::afxdp::shared_ops::bare_tuple_survivor_rows_visited_for_test;
+
+        let coordinator = Coordinator::new();
+        install_test_conntrack_map(&coordinator);
+
+        let mut key_a = v4_key();
+        key_a.routing_domain = 1;
+        let mut key_b = v4_key();
+        key_b.routing_domain = 2;
+        let entry_a = synced_entry(key_a, NatDecision::default(), 1, 19_217_001);
+        let entry_b = synced_entry(key_b, NatDecision::default(), 1, 19_217_002);
+        publish_seeded_shared_entry(&coordinator, &entry_a);
+        publish_seeded_shared_entry(&coordinator, &entry_b);
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+        assert_eq!(
+            coordinator.session_domain.publish_mirror_only(&entry_a),
+            ConntrackPublishResult::Written
+        );
+
+        let _record_guard = take_conntrack_publish_guard();
+        let visited_before = bare_tuple_survivor_rows_visited_for_test();
+        let counts = coordinator
+            .session_domain
+            .clear_mirror_with_batch(64)
+            .expect("clear_mirror_with_batch must succeed");
+        assert_eq!(counts, (0, 0));
+        assert_eq!(
+            bare_tuple_survivor_rows_visited_for_test() - visited_before,
+            0,
+            "#19217: clear_mirror_with_batch must skip survivor lookup"
+        );
+        assert!(
+            conntrack_publishes().is_empty(),
+            "#19217: clear_mirror_with_batch must not re-publish colliding survivors \
+             into an already-cleared conntrack map; got {} publishes",
+            conntrack_publishes().len()
+        );
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.nat).is_empty());
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.forward_wire).is_empty());
+    }
+
+    /// #19217: deleting one of two same-bare-tuple entries (different routing
+    /// domains or different tunnel discriminators) repairs BOTH forward and
+    /// reverse conntrack mirror rows to the survivor in O(1); deleting the
+    /// final survivor cleanly deletes the conntrack, NAT, forward-wire, and
+    /// bare-tuple index rows with zero shared-row scans.
+    #[test]
+    fn synced_delete_repairs_survivor_and_deletes_last_in_o1_19217() {
+        use crate::afxdp::bpf_map::{
+            ConntrackPublishResult, conntrack_row_for_test, take_conntrack_publish_guard,
+        };
+        use crate::afxdp::shared_ops::bare_tuple_survivor_rows_visited_for_test;
+
+        let coordinator = Coordinator::new();
+        install_test_conntrack_map(&coordinator);
+
+        // Two tenants sharing the exact same bare 5-tuple in domains 1 and 2,
+        // with distinct metadata/NAT (non-NAT reverse also shares bare tuple).
+        let mut fwd_a_key = v4_key();
+        fwd_a_key.routing_domain = 1;
+        let mut fwd_b_key = v4_key();
+        fwd_b_key.routing_domain = 2;
+
+        let mut fwd_a = synced_entry(fwd_a_key.clone(), NatDecision::default(), 1, 19_217_101);
+        fwd_a.metadata.ingress_vlan_id = 101;
+        let mut fwd_b = synced_entry(fwd_b_key.clone(), NatDecision::default(), 1, 19_217_102);
+        fwd_b.metadata.ingress_vlan_id = 202;
+
+        let rev_a_key = reverse_session_key(&fwd_a_key, NatDecision::default());
+        let rev_b_key = reverse_session_key(&fwd_b_key, NatDecision::default());
+        let mut rev_a = synced_entry(rev_a_key.clone(), NatDecision::default(), 1, 19_217_101);
+        rev_a.metadata.is_reverse = true;
+        rev_a.metadata.ingress_vlan_id = 101;
+        let mut rev_b = synced_entry(rev_b_key.clone(), NatDecision::default(), 1, 19_217_102);
+        rev_b.metadata.is_reverse = true;
+        rev_b.metadata.ingress_vlan_id = 202;
+
+        for e in [&fwd_a, &rev_a, &fwd_b, &rev_b] {
+            publish_seeded_shared_entry(&coordinator, e);
+        }
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+        assert_eq!(
+            coordinator.session_domain.publish_mirror_only(&fwd_a),
+            ConntrackPublishResult::Written
+        );
+        assert_eq!(
+            coordinator.session_domain.publish_mirror_only(&rev_a),
+            ConntrackPublishResult::Written
+        );
+
+        // Delete tenant A: both forward and reverse mirror rows must be repaired
+        // to tenant B, probing only 1 survivor row per direction (2 total).
+        let _record_guard = take_conntrack_publish_guard();
+        let visited_before = bare_tuple_survivor_rows_visited_for_test();
+        let outcome = coordinator.session_domain.delete_synced(
+            fwd_a_key.clone(),
+            SyncedDeleteMode::LOCAL_MIRROR,
+            false,
+        );
+        assert_eq!(outcome, SyncedDeleteOutcome::Applied);
+        assert_eq!(
+            bare_tuple_survivor_rows_visited_for_test() - visited_before,
+            2,
+            "#19217: forward + reverse survivor repair must probe exactly 2 rows"
+        );
+        let repaired_fwd =
+            conntrack_row_for_test(&fwd_a_key).expect("forward mirror must survive for domain 2");
+        assert_eq!(repaired_fwd.key, fwd_b_key);
+        assert_eq!(repaired_fwd.session_id, fwd_b.session_id);
+        let repaired_rev =
+            conntrack_row_for_test(&rev_a_key).expect("reverse mirror must survive for domain 2");
+        assert_eq!(repaired_rev.key, rev_b_key);
+        assert_eq!(repaired_rev.session_id, rev_b.session_id);
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+
+        // Delete tenant B (no remaining survivor): both mirror rows deleted,
+        // zero shared_sessions probes, and all maps + index completely empty.
+        let visited_before = bare_tuple_survivor_rows_visited_for_test();
+        let outcome = coordinator.session_domain.delete_synced(
+            fwd_b_key.clone(),
+            SyncedDeleteMode::LOCAL_MIRROR,
+            false,
+        );
+        assert_eq!(outcome, SyncedDeleteOutcome::Applied);
+        assert_eq!(
+            bare_tuple_survivor_rows_visited_for_test() - visited_before,
+            0,
+            "#19217: deleting last entry with no survivor must visit 0 shared rows"
+        );
+        assert!(
+            conntrack_row_for_test(&fwd_b_key).is_none(),
+            "forward mirror row must be deleted when no survivor exists"
+        );
+        assert!(
+            conntrack_row_for_test(&rev_b_key).is_none(),
+            "reverse mirror row must be deleted when no survivor exists"
+        );
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.nat).is_empty());
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.forward_wire).is_empty());
+
+        // Tunnel-discriminator collision (GRE Keyed(1) vs Keyed(2)) in domain 0.
+        let mut gre_1 = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: crate::ip_proto::PROTO_GRE,
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            src_port: 0,
+            dst_port: 0,
+            discriminator: crate::session::TunnelDiscriminator::Keyed(1),
+            routing_domain: 0,
+        };
+        let mut gre_2 = gre_1.clone();
+        gre_2.discriminator = crate::session::TunnelDiscriminator::Keyed(2);
+        let e1 = synced_entry(gre_1.clone(), NatDecision::default(), 1, 19_217_201);
+        let e2 = synced_entry(gre_2.clone(), NatDecision::default(), 1, 19_217_202);
+        publish_seeded_shared_entry(&coordinator, &e1);
+        publish_seeded_shared_entry(&coordinator, &e2);
+        assert_eq!(
+            coordinator.session_domain.publish_mirror_only(&e1),
+            ConntrackPublishResult::Written
+        );
+        let outcome = coordinator.session_domain.delete_synced(
+            gre_1.clone(),
+            SyncedDeleteMode::LOCAL_MIRROR,
+            true,
+        );
+        assert_eq!(outcome, SyncedDeleteOutcome::Applied);
+        let repaired_gre =
+            conntrack_row_for_test(&gre_1).expect("GRE Keyed(2) survivor must repair mirror");
+        assert_eq!(repaired_gre.key, gre_2);
+        assert_eq!(repaired_gre.session_id, e2.session_id);
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+        gre_1.discriminator = crate::session::TunnelDiscriminator::Keyed(2);
+        assert_eq!(
+            coordinator
+                .session_domain
+                .delete_synced(gre_1, SyncedDeleteMode::LOCAL_MIRROR, true),
+            SyncedDeleteOutcome::Applied
+        );
+        assert!(conntrack_row_for_test(&gre_2).is_none());
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+    }
+
+    /// #19217: `bare_tuple_sessions` stays in exact 1-to-1 bijection with
+    /// `shared_sessions` across overwrites, NAT-changing replacements,
+    /// generation-mismatch & identity-mismatch refusals, multi-scope `One` <->
+    /// `Many` transitions, forward-only vs reverse teardown, and clear-all.
+    #[test]
+    fn bare_tuple_index_consistency_across_all_mutations_19217() {
+        let coordinator = Coordinator::new();
+        install_test_conntrack_map(&coordinator);
+
+        let mut base = v4_key();
+        base.src_port = 42_100;
+        let nat_a = NatDecision {
+            rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
+            rewrite_src_port: Some(52_100),
+            ..NatDecision::default()
+        };
+        let nat_b = NatDecision {
+            rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
+            rewrite_src_port: Some(52_101),
+            ..NatDecision::default()
+        };
+
+        // 1. Insert 3 domains sharing the same bare tuple (`One` -> `Many`).
+        for (domain, id) in [(1u32, 101u64), (2u32, 102u64), (3u32, 103u64)] {
+            let mut k = base.clone();
+            k.routing_domain = domain;
+            let entry = synced_entry(k.clone(), nat_a, 5, id);
+            publish_seeded_shared_entry(&coordinator, &entry);
+            let mut rev = synced_entry(reverse_session_key(&k, nat_a), nat_a, 5, id);
+            rev.metadata.is_reverse = true;
+            publish_seeded_shared_entry(&coordinator, &rev);
+        }
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+
+        // 2. Same-key overwrite with newer generation & different NAT.
+        let mut d1 = base.clone();
+        d1.routing_domain = 1;
+        let d1_overwrite = synced_entry(d1.clone(), nat_b, 9, 1011);
+        publish_seeded_shared_entry(&coordinator, &d1_overwrite);
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+
+        // 3. Stale-generation delete refusal must leave both synced and index intact.
+        assert_eq!(
+            coordinator
+                .session_domain
+                .delete_synced_session_gen(d1.clone(), 4, false),
+            SyncedDeleteOutcome::RefusedStaleGeneration
+        );
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+
+        // 4. Scoped identity-mismatch refusal must leave both synced and index intact.
+        let wrong_id = SyncedDeleteMode::peer_mirror_scoped(999_999).expect("nonzero");
+        assert_eq!(
+            coordinator
+                .session_domain
+                .delete_synced(d1.clone(), wrong_id, false),
+            SyncedDeleteOutcome::RefusedIdentity
+        );
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+
+        // 5. Forward-only delete removes only d1 (its old nat_a reverse remains).
+        assert_eq!(
+            coordinator.session_domain.delete_synced(
+                d1.clone(),
+                SyncedDeleteMode::LOCAL_MIRROR,
+                true
+            ),
+            SyncedDeleteOutcome::Applied
+        );
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+
+        // 6. Full forward+reverse teardown on domain 2 (`Many` -> `One` collapse).
+        let mut d2 = base.clone();
+        d2.routing_domain = 2;
+        assert_eq!(
+            coordinator.session_domain.delete_synced(
+                d2.clone(),
+                SyncedDeleteMode::LOCAL_MIRROR,
+                false
+            ),
+            SyncedDeleteOutcome::Applied
+        );
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+
+        // 7. Clear-all removes remaining rows (d3 fwd+rev and d1 orphan rev)
+        //    and leaves every map + bare_tuple_sessions empty.
+        coordinator
+            .session_domain
+            .clear_mirror_with_batch(2)
+            .expect("clear must succeed");
+        assert_bare_tuple_index_matches_synced_19217(&coordinator);
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.nat).is_empty());
+        assert!(lock_shared_recover(&coordinator.session_domain.sessions.forward_wire).is_empty());
+        assert!(
+            lock_shared_recover(
+                &coordinator
+                    .session_domain
+                    .sessions
+                    .owner_rg_indexes
+                    .bare_tuple_sessions
+            )
+            .is_empty()
+        );
+    }
+
+    /// #19217: O(1)-per-delete, O(1)-per-policy-repair, and O(N)-clear-all
+    /// scaling pinned deterministically via shared-row visit count at both
+    /// N=256 and N=4096 (plus wall-clock sanity bound at N=4096).
+    #[test]
+    fn synced_delete_policy_repair_and_clear_all_are_o1_per_row_19217() {
+        use crate::afxdp::bpf_map::{
+            CONNTRACK_TEST_MAP_FD, ConntrackPublishResult, conntrack_publishes,
+            conntrack_row_for_test, global_tuple_gate, take_conntrack_publish_guard,
+        };
+        use crate::afxdp::shared_ops::bare_tuple_survivor_rows_visited_for_test;
+
+        let make_key = |idx: u32, domain: u32| SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(Ipv4Addr::new(
+                10,
+                ((idx >> 16) & 0xff) as u8,
+                ((idx >> 8) & 0xff) as u8,
+                (idx & 0xff) as u8,
+            )),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            src_port: 10_000 + (idx % 50_000) as u16,
+            dst_port: 443,
+            discriminator: Default::default(),
+            routing_domain: domain,
+        };
+
+        // Part 1: scale invariance at N=256 and N=4096 background rows for
+        // delete_synced (no survivor & with survivor) and repair_policy_bares.
+        for background in [256u32, 4096u32] {
+            let coordinator = Coordinator::new();
+            install_test_conntrack_map(&coordinator);
+
+            for i in 0..background {
+                let k = make_key(i, 0);
+                let e = synced_entry(k, NatDecision::default(), 1, u64::from(i) + 1);
+                publish_seeded_shared_entry(&coordinator, &e);
+            }
+
+            // (a) Single non-colliding delete visits 0 shared rows regardless of N.
+            let target_unique = make_key(background + 10, 0);
+            let unique_entry = synced_entry(target_unique.clone(), NatDecision::default(), 1, 900_001);
+            let mut unique_rev = synced_entry(
+                reverse_session_key(&target_unique, NatDecision::default()),
+                NatDecision::default(),
+                1,
+                900_001,
+            );
+            unique_rev.metadata.is_reverse = true;
+            publish_seeded_shared_entry(&coordinator, &unique_entry);
+            publish_seeded_shared_entry(&coordinator, &unique_rev);
+            assert_eq!(
+                coordinator.session_domain.publish_mirror_only(&unique_entry),
+                ConntrackPublishResult::Written
+            );
+            assert_eq!(
+                coordinator.session_domain.publish_mirror_only(&unique_rev),
+                ConntrackPublishResult::Written
+            );
+            let before = bare_tuple_survivor_rows_visited_for_test();
+            assert_eq!(
+                coordinator.session_domain.delete_synced(
+                    target_unique.clone(),
+                    SyncedDeleteMode::LOCAL_MIRROR,
+                    false
+                ),
+                SyncedDeleteOutcome::Applied
+            );
+            assert_eq!(
+                bare_tuple_survivor_rows_visited_for_test() - before,
+                0,
+                "#19217: at N={background}, non-colliding delete must visit 0 shared rows"
+            );
+            assert!(conntrack_row_for_test(&target_unique).is_none());
+            assert!(conntrack_row_for_test(&unique_rev.key).is_none());
+
+            // (b) Single colliding delete visits exactly 1 survivor row regardless of N.
+            let col_a = make_key(background + 20, 1);
+            let col_b = make_key(background + 20, 2);
+            let e_a = synced_entry(col_a.clone(), NatDecision::default(), 1, 900_002);
+            let e_b = synced_entry(col_b.clone(), NatDecision::default(), 1, 900_003);
+            publish_seeded_shared_entry(&coordinator, &e_a);
+            publish_seeded_shared_entry(&coordinator, &e_b);
+            assert_eq!(
+                coordinator.session_domain.publish_mirror_only(&e_a),
+                ConntrackPublishResult::Written
+            );
+            let before = bare_tuple_survivor_rows_visited_for_test();
+            assert_eq!(
+                coordinator.session_domain.delete_synced(
+                    col_a.clone(),
+                    SyncedDeleteMode::LOCAL_MIRROR,
+                    true
+                ),
+                SyncedDeleteOutcome::Applied
+            );
+            assert_eq!(
+                bare_tuple_survivor_rows_visited_for_test() - before,
+                1,
+                "#19217: at N={background}, colliding forward-only delete must visit 1 survivor row"
+            );
+            assert_eq!(
+                conntrack_row_for_test(&col_a).expect("survivor repaired").key,
+                col_b
+            );
+
+            // (c) `repair_policy_bares`: 0 rows visited for absent tuple, 1 row for present tuple.
+            let absent_bare = make_key(background + 30, 0);
+            let stale_absent_mirror =
+                synced_entry(absent_bare.clone(), NatDecision::default(), 1, 900_004);
+            assert_eq!(
+                coordinator
+                    .session_domain
+                    .publish_mirror_only(&stale_absent_mirror),
+                ConntrackPublishResult::Written
+            );
+            let present_bare = make_key(background + 20, 0);
+            let bares = vec![absent_bare.clone(), present_bare.clone()];
+            let lease = global_tuple_gate()
+                .acquire_lease(bares.iter().cloned())
+                .expect("acquire batch lease");
+            lease.begin_finalizing().expect("begin finalizing");
+            let found = Arc::new(Mutex::new(vec![None, None]));
+            let before = bare_tuple_survivor_rows_visited_for_test();
+            assert!(coordinator.session_domain.repair_policy_bares(
+                &lease,
+                CONNTRACK_TEST_MAP_FD,
+                CONNTRACK_TEST_MAP_FD,
+                &bares,
+                &found,
+            ));
+            assert_eq!(
+                bare_tuple_survivor_rows_visited_for_test() - before,
+                1,
+                "#19217: at N={background}, repair_policy_bares must visit 0 (absent) + 1 (present) rows"
+            );
+            assert!(conntrack_row_for_test(&absent_bare).is_none());
+            assert_eq!(
+                conntrack_row_for_test(&present_bare)
+                    .expect("policy repair must republish survivor")
+                    .key,
+                col_b
+            );
+            drop(lease);
+        }
+
+        // Part 2: bulk delete of N=4096 distinct synced sessions via delete_synced.
+        {
+            const N: u32 = 4096;
+            let coordinator = Coordinator::new();
+            install_test_conntrack_map(&coordinator);
+            let mut keys = Vec::with_capacity(N as usize);
+            for i in 0..N {
+                let k = make_key(i, 0);
+                let e = synced_entry(k.clone(), NatDecision::default(), 1, u64::from(i) + 1);
+                publish_seeded_shared_entry(&coordinator, &e);
+                keys.push(k);
+            }
+            let before = bare_tuple_survivor_rows_visited_for_test();
+            let start = std::time::Instant::now();
+            for k in keys {
+                assert_eq!(
+                    coordinator.session_domain.delete_synced(
+                        k,
+                        SyncedDeleteMode::LOCAL,
+                        false
+                    ),
+                    SyncedDeleteOutcome::Applied
+                );
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(
+                bare_tuple_survivor_rows_visited_for_test() - before,
+                0,
+                "#19217: bulk delete of {N} distinct sessions must visit 0 shared rows"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "#19217: bulk delete of {N} synced sessions took {:?} (expected O(N))",
+                elapsed
+            );
+            assert_bare_tuple_index_matches_synced_19217(&coordinator);
+            assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        }
+
+        // Part 3: clear_mirror_with_batch over N=4096 synced sessions.
+        {
+            const N: u32 = 4096;
+            let coordinator = Coordinator::new();
+            install_test_conntrack_map(&coordinator);
+            for i in 0..N {
+                let k = make_key(i, i % 2);
+                let e = synced_entry(k, NatDecision::default(), 1, u64::from(i) + 1);
+                publish_seeded_shared_entry(&coordinator, &e);
+            }
+            let _record_guard = take_conntrack_publish_guard();
+            let before = bare_tuple_survivor_rows_visited_for_test();
+            let start = std::time::Instant::now();
+            coordinator
+                .session_domain
+                .clear_mirror_with_batch(512)
+                .expect("clear_mirror_with_batch(512) must succeed for 4096 rows");
+            let elapsed = start.elapsed();
+            assert_eq!(
+                bare_tuple_survivor_rows_visited_for_test() - before,
+                0,
+                "#19217: clear_mirror_with_batch over {N} rows must visit 0 shared rows"
+            );
+            assert!(
+                conntrack_publishes().is_empty(),
+                "#19217: clear_mirror_with_batch must perform 0 conntrack publishes"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "#19217: clear_mirror_with_batch over {N} rows took {:?} (expected O(N))",
+                elapsed
+            );
+            assert_bare_tuple_index_matches_synced_19217(&coordinator);
+            assert!(lock_shared_recover(&coordinator.session_domain.sessions.synced).is_empty());
+        }
     }
 }

@@ -544,6 +544,43 @@ impl SharedBareTupleScopes {
             }
         }
     }
+
+    fn for_each_scope_excluding(
+        &self,
+        excluded: Option<SessionScope>,
+        mut f: impl FnMut(SessionScope) -> bool,
+    ) {
+        match self {
+            Self::One(existing) => {
+                if excluded != Some(*existing) {
+                    let _ = f(*existing);
+                }
+            }
+            Self::Many(scopes) => {
+                for &scope in scopes {
+                    if excluded != Some(scope) && !f(scope) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(scopes) => scopes.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, scope: SessionScope) -> bool {
+        match self {
+            Self::One(existing) => *existing == scope,
+            Self::Many(scopes) => scopes.contains(&scope),
+        }
+    }
 }
 
 pub(in crate::afxdp) struct SharedSessionBareTupleIndex {
@@ -595,8 +632,49 @@ impl SharedSessionBareTupleIndex {
             .is_some_and(|scopes| scopes.has_other_scope(key.scope()))
     }
 
+    /// #19217: iterate every live shared-session key sharing `target`'s bare
+    /// 5-tuple (optionally excluding `exclude`) in O(1) for the no-collision
+    /// and singleton-survivor cases, stopping as soon as `f` returns `false`.
+    pub(in crate::afxdp) fn for_each_key_for_bare_tuple_excluding(
+        &self,
+        target: &SessionKey,
+        exclude: Option<&SessionKey>,
+        mut f: impl FnMut(SessionKey) -> bool,
+    ) {
+        let bare = target.bare_tuple();
+        let Some(scopes) = self.scopes.get(&bare) else {
+            return;
+        };
+        let excluded_scope = exclude
+            .filter(|excluded| excluded.bare_tuple() == bare)
+            .map(SessionKey::scope);
+        scopes.for_each_scope_excluding(excluded_scope, |scope| f(bare.with_scope(scope)));
+    }
+
     pub(in crate::afxdp) fn clear(&mut self) {
         self.scopes.clear();
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn tuple_count(&self) -> usize {
+        self.scopes.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn total_scope_count(&self) -> usize {
+        self.scopes.values().map(SharedBareTupleScopes::len).sum()
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn contains_key(&self, key: &SessionKey) -> bool {
+        self.scopes
+            .get(&key.bare_tuple())
+            .is_some_and(|scopes| scopes.contains(key.scope()))
     }
 }
 
@@ -1061,5 +1139,76 @@ mod bare_tuple_keyed_hash_tests_12778 {
         assert!(index.has_other_scope(&key));
         index.remove(&other_scope);
         assert!(!index.has_other_scope(&key));
+    }
+
+    #[test]
+    fn shared_bare_tuple_index_enumerates_survivors_excluding_removed_19217() {
+        let base = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: crate::afxdp::PROTO_TCP,
+            src_ip: "192.0.2.10".parse().unwrap(),
+            dst_ip: "198.51.100.20".parse().unwrap(),
+            src_port: 41_000,
+            dst_port: 443,
+            discriminator: Default::default(),
+            routing_domain: 1,
+        };
+        let d2 = SessionKey {
+            routing_domain: 2,
+            ..base
+        };
+        let d3 = SessionKey {
+            routing_domain: 3,
+            discriminator: crate::session::TunnelDiscriminator::Keyed(7),
+            ..base
+        };
+        let mut index = SharedSessionBareTupleIndex::default();
+        assert!(index.is_empty());
+
+        let collect = |index: &SharedSessionBareTupleIndex,
+                       target: &SessionKey,
+                       exclude: Option<&SessionKey>| {
+            let mut out = Vec::new();
+            index.for_each_key_for_bare_tuple_excluding(target, exclude, |k| {
+                out.push(k);
+                true
+            });
+            out
+        };
+
+        index.insert(&base);
+        assert_eq!(index.tuple_count(), 1);
+        assert_eq!(index.total_scope_count(), 1);
+        assert!(collect(&index, &base, Some(&base)).is_empty());
+        assert_eq!(collect(&index, &d2, None), vec![base.clone()]);
+
+        // Promote One -> Many with 3 scopes.
+        index.insert(&d2);
+        index.insert(&d3);
+        assert_eq!(index.tuple_count(), 1);
+        assert_eq!(index.total_scope_count(), 3);
+        let survivors = collect(&index, &base, Some(&base));
+        assert_eq!(survivors.len(), 2);
+        assert!(survivors.contains(&d2));
+        assert!(survivors.contains(&d3));
+
+        // Early-stop stops after first matching scope.
+        let mut visits = 0usize;
+        index.for_each_key_for_bare_tuple_excluding(&base, Some(&base), |_| {
+            visits += 1;
+            false
+        });
+        assert_eq!(visits, 1);
+
+        // Remove down to 1 scope (Many -> One) and then 0 scopes.
+        index.remove(&base);
+        index.remove(&d3);
+        assert_eq!(index.tuple_count(), 1);
+        assert_eq!(index.total_scope_count(), 1);
+        assert_eq!(collect(&index, &base, Some(&base)), vec![d2.clone()]);
+        index.remove(&d2);
+        assert!(index.is_empty());
+        assert_eq!(index.tuple_count(), 0);
+        assert_eq!(index.total_scope_count(), 0);
     }
 }

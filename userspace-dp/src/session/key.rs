@@ -184,6 +184,24 @@ pub(crate) struct BareSessionTuple {
     pub dst_port: u16,
 }
 
+impl BareSessionTuple {
+    /// Reconstruct the exact scoped `SessionKey` for `(self, scope)` on the
+    /// stack with zero allocation.
+    #[inline]
+    pub(crate) fn with_scope(self, scope: SessionScope) -> SessionKey {
+        SessionKey {
+            addr_family: self.addr_family,
+            protocol: self.protocol,
+            src_ip: self.src_ip,
+            dst_ip: self.dst_ip,
+            src_port: self.src_port,
+            dst_port: self.dst_port,
+            discriminator: scope.discriminator,
+            routing_domain: scope.routing_domain,
+        }
+    }
+}
+
 /// The two scope fields omitted from `BareSessionTuple`.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct SessionScope {
