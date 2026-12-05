@@ -801,6 +801,13 @@ func (m *Manager) applyFull(fc *FullConfig, current func() bool) error {
 		if err := bgpComposedChainCollision(fc); err != nil {
 			return err
 		}
+		// #19329 render-side belt: refuse to render when a direction-aware BGP
+		// import route-map alias collides with an operator policy-statement,
+		// reserved generated map, distinct import chain, composed chain, or
+		// narrowed alias in final frrName space.
+		if err := bgpImportAliasCollision19329(fc); err != nil {
+			return err
+		}
 		// #5872 render-side belt: refuse to render when the route-filter
 		// access-list names xpf generates for a `from prefix-list` materialized
 		// beside a same-family route-filter (renderFromPrefixListACL) would
@@ -967,9 +974,10 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 	// terminating `permit` (Junos BGP default-accept) rather than FRR's
 	// implicit deny — preventing a non-matching-route blackhole (#2998).
 	bgpAcceptDefault := collectAllBGPAcceptDefault(fc)
-	// #15157: single-policy export maps in originating instances carve
-	// their no-default tail to permit-BGP-only.
+	// #15157: single-policy and composed export maps in originating instances
+	// carve their no-default tail to permit-BGP-only.
 	bgpCarvedExport15157 := collectAllBGPExportCarved15157(fc)
+	bgpCarvedComposed15157 := collectAllBGPComposedExportCarved15157(fc)
 	qnhMetrics := buildQNHMetricSet11447(fc, fc.PolicyOptions)
 	policyOptions := fc.PolicyOptions
 	if policyOptions == nil && qnhMetrics != nil {
@@ -994,6 +1002,10 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 			// here beside the per-policy route-maps; FRR resolves the neighbor's
 			// `route-map <name>` reference regardless of definition order.
 			b.WriteString(m.renderComposedBGPChains(fc))
+			// #19329: direction-aware BGP import aliases specialize `from protocol`
+			// terms (dropping tautological `bgp`, omitting non-`bgp` terms) and
+			// keep inbound attachments off #15157/#16869 carved export tails.
+			b.WriteString(m.renderBGPImportAliases19329(fc))
 			b.WriteString(m.renderRedistComposedMaps15156(fc))
 			// #10129: suffix-narrowed fall-through and empty chains use a private
 			// alias with a trailing deny, preserving the kept member order and
@@ -1071,7 +1083,7 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 		globalMetrics = qnhMetrics.global
 	}
 	if fc.OSPF != nil || fc.OSPFv3 != nil || fc.BGP != nil || fc.RIP != nil || fc.ISIS != nil {
-		b.WriteString(m.generateProtocolsCluster15158(rOSPF, rOSPFv3, fc.BGP, rRIP, rISIS, "", ecmpMaxPaths, policyOptions, bgpAcceptDefault, globalMetrics, fc.ClusterMode, bfdSec))
+		b.WriteString(m.generateProtocolsSection19329(rOSPF, rOSPFv3, fc.BGP, rRIP, rISIS, "", ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, globalMetrics, fc.ClusterMode, bfdSec))
 	}
 
 	// 11. Per-VRF dynamic protocols
@@ -1087,13 +1099,13 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 			if qnhMetrics != nil && i < len(qnhMetrics.instances) {
 				instanceMetrics = qnhMetrics.instances[i]
 			}
-			b.WriteString(m.generateProtocolsCluster15158(
+			b.WriteString(m.generateProtocolsSection19329(
 				resolveOSPFIfNames(resolveIfName, inst.OSPF),
 				resolveOSPFv3IfNames(resolveIfName, inst.OSPFv3),
 				inst.BGP,
 				resolveRIPIfNames(resolveIfName, inst.RIP),
 				resolveISISIfNames(resolveIfName, inst.ISIS),
-				inst.VRFName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, instanceMetrics, fc.ClusterMode, bfdSec))
+				inst.VRFName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, instanceMetrics, fc.ClusterMode, bfdSec))
 		}
 	}
 

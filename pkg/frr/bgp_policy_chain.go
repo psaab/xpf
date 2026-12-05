@@ -293,7 +293,14 @@ func bgpEffectiveChains(bgp *config.BGPConfig, po *config.PolicyOptionsConfig, v
 	globalImportChain := bgpGlobalImportChain(bgp, po)
 	for _, n := range bgp.Neighbors {
 		visit(bgpNeighborExportChain(n, globalExportChain, po))
-		visit(bgpNeighborImportChain(n, globalImportChain, po))
+		// #19329: an import chain with `from protocol` renders through its own
+		// direction-aware BGP import alias instead of the shared composed chain
+		// map. Skip it here so import-only chains with `from protocol` do not
+		// emit an unreferenced composed map (if also exported, the export visit
+		// above still emits and guards the shared composed map).
+		if imp := bgpNeighborImportChain(n, globalImportChain, po); !bgpImportChainHasFromProtocols19329(imp, po) {
+			visit(imp)
+		}
 	}
 }
 
@@ -454,21 +461,7 @@ func (m *Manager) renderComposedBGPChains(fc *FullConfig) string {
 	if len(chains) == 0 {
 		return ""
 	}
-	carved := map[string]bool{}
-	markCarved := func(bgp *config.BGPConfig) {
-		if !bgpExportBGPOnlyDefault15157(bgp, fc.PolicyOptions) {
-			return
-		}
-		exportChains := map[string][]string{}
-		collectBGPComposedExportChains15157(bgp, fc.PolicyOptions, exportChains)
-		for name := range exportChains {
-			carved[name] = true
-		}
-	}
-	markCarved(fc.BGP)
-	for _, inst := range fc.Instances {
-		markCarved(inst.BGP)
-	}
+	carved := collectAllBGPComposedExportCarved15157(fc)
 	names := make([]string, 0, len(chains))
 	for name := range chains {
 		names = append(names, name)

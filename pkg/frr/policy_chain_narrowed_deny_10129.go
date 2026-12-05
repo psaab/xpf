@@ -42,26 +42,46 @@ func policyTermHasAuthoredMatch10129(term *config.PolicyTerm) bool {
 // survivors, while the survivor body decides whether a trailing deny is
 // reachable.
 func narrowedSurvivorShape10129(kept []string, po *config.PolicyOptionsConfig) string {
+	return narrowedSurvivorShapeForDirection19329(kept, po, false)
+}
+
+// narrowedSurvivorShapeForDirection19329 classifies the surviving member chain
+// for the actual direction being rendered. For BGP import sites whose kept
+// members carry `from protocol` clauses (#19329), it evaluates sequence bounds
+// and body shape against SpecializePolicyStatementForBGPImport19329 so an
+// unspecialized overflow from omitted non-BGP terms cannot misclassify the
+// survivor as "quarantined", drop the #10129 narrowed deny alias, and fall
+// back fail-open to `<kept>-xpf-bgp-in-xpf-chain` with trailing permit.
+func narrowedSurvivorShapeForDirection19329(kept []string, po *config.PolicyOptionsConfig, bgpImport bool) string {
 	if len(kept) == 0 {
 		return "empty"
 	}
 	if po == nil || po.PolicyStatements == nil {
 		return "empty"
 	}
+	stmts := po.PolicyStatements
+	if bgpImport && bgpImportChainHasFromProtocols19329(kept, po) {
+		stmts = make(map[string]*config.PolicyStatement, len(kept))
+		for _, name := range kept {
+			if ps := po.PolicyStatements[name]; ps != nil {
+				stmts[name] = config.SpecializePolicyStatementForBGPImport19329(ps)
+			}
+		}
+	}
 	// The renderer's #5701/#5732 quarantine uses these exact predicates and
 	// emits a bounded deny; classify it separately so census and alias
 	// eligibility never count an already-denied attachment as fall-through.
 	if len(kept) == 1 {
-		if ps := po.PolicyStatements[kept[0]]; ps != nil &&
+		if ps := stmts[kept[0]]; ps != nil &&
 			config.RouteMapSequenceCount(po, ps) > config.MaxRouteMapSequences {
 			return "quarantined"
 		}
-	} else if config.ComposedChainSequenceCount(po, po.PolicyStatements, kept) > config.MaxRouteMapSequences {
+	} else if config.ComposedChainSequenceCount(po, stmts, kept) > config.MaxRouteMapSequences {
 		return "quarantined"
 	}
 	sawEmpty := false
 	for _, name := range kept {
-		ps := po.PolicyStatements[name]
+		ps := stmts[name]
 		if ps == nil {
 			continue
 		}
@@ -104,7 +124,7 @@ func narrowedSurvivorShape10129(kept []string, po *config.PolicyOptionsConfig) s
 	if sawEmpty {
 		allEmpty := true
 		for _, name := range kept {
-			ps := po.PolicyStatements[name]
+			ps := stmts[name]
 			if ps != nil && (len(ps.Terms) != 0 || ps.DefaultAction != "") {
 				allEmpty = false
 				break
@@ -127,7 +147,7 @@ func narrowedAliasEligible10129(site narrowedChainSite, po *config.PolicyOptions
 	if len(site.Kept) == 0 || !site.GhostsAreSuffix {
 		return false
 	}
-	shape := narrowedSurvivorShape10129(site.Kept, po)
+	shape := narrowedSurvivorShapeForDirection19329(site.Kept, po, strings.HasSuffix(site.Where, " import"))
 	return shape == "fall-through" || shape == "empty"
 }
 
@@ -176,7 +196,7 @@ func narrowedGhostsAfterTerminator10821(site narrowedChainSite, po *config.Polic
 			continue
 		}
 		sawGhost = true
-		shape := narrowedSurvivorShape10129(prefix, po)
+		shape := narrowedSurvivorShapeForDirection19329(prefix, po, !export)
 		if shape != "terminating-default" && shape != "match-all" {
 			return false
 		}
@@ -225,8 +245,9 @@ func narrowedAliasCollision10129(fc *FullConfig) error {
 	}
 
 	type aliasIdentity struct {
-		raw  string
-		kept []string
+		raw       string
+		kept      []string
+		bgpImport bool
 	}
 	aliases := make(map[string]aliasIdentity)
 	operatorNames := make([]string, 0, len(fc.PolicyOptions.PolicyStatements))
@@ -242,7 +263,8 @@ func narrowedAliasCollision10129(fc *FullConfig) error {
 			}
 			continue
 		}
-		alias := narrowedAliasName10129(site.Kept)
+		bgpImport := narrowedSiteIsBGPImportSpecialized19329(site, fc.PolicyOptions)
+		alias := narrowedSiteAliasName19329(site, fc.PolicyOptions)
 		final := frrName(alias)
 		// Policy names are rendered through frrName too. Compare final FRR
 		// names, not only raw map keys, so a tolerant invalid alias cannot
@@ -257,10 +279,10 @@ func narrowedAliasCollision10129(fc *FullConfig) error {
 				return fmt.Errorf("narrowed BGP policy-chain alias %q (rendered %q) collides with reserved %s route-map (%s)", alias, final, reserved.kind, reserved.ref)
 			}
 		}
-		if prev, ok := aliases[final]; ok && !equalStringSlice(prev.kept, site.Kept) {
+		if prev, ok := aliases[final]; ok && (!equalStringSlice(prev.kept, site.Kept) || prev.bgpImport != bgpImport) {
 			return fmt.Errorf("narrowed BGP policy-chain alias %q (rendered %q) collides for distinct surviving chains %q and %q", alias, final, strings.Join(prev.kept, ","), strings.Join(site.Kept, ","))
 		}
-		aliases[final] = aliasIdentity{raw: alias, kept: append([]string(nil), site.Kept...)}
+		aliases[final] = aliasIdentity{raw: alias, kept: append([]string(nil), site.Kept...), bgpImport: bgpImport}
 	}
 
 	composed := make(map[string][]string)
@@ -290,7 +312,7 @@ func narrowedAliasNames10129(fc *FullConfig) []string {
 			if !narrowedAliasEligible10821(site, fc.PolicyOptions) {
 				continue
 			}
-			name := narrowedAliasName10129(site.Kept)
+			name := narrowedSiteAliasName19329(site, fc.PolicyOptions)
 			if _, ok := seen[name]; !ok {
 				seen[name] = struct{}{}
 				out = append(out, name)
@@ -302,28 +324,6 @@ func narrowedAliasNames10129(fc *FullConfig) []string {
 		add(inst.BGP)
 	}
 	sort.Strings(out)
-	return out
-}
-
-// narrowedAliasChains10129 returns one kept chain per eligible alias. The
-// collision belt must run before this is used; duplicate derivations are not
-// silently resolved.
-func narrowedAliasChains10129(fc *FullConfig) map[string][]string {
-	out := make(map[string][]string)
-	if fc == nil || fc.PolicyOptions == nil {
-		return out
-	}
-	add := func(bgp *config.BGPConfig) {
-		for _, site := range narrowedChainSites(bgp, fc.PolicyOptions) {
-			if narrowedAliasEligible10821(site, fc.PolicyOptions) {
-				out[narrowedAliasName10129(site.Kept)] = append([]string(nil), site.Kept...)
-			}
-		}
-	}
-	add(fc.BGP)
-	for _, inst := range fc.Instances {
-		add(inst.BGP)
-	}
 	return out
 }
 
@@ -351,7 +351,7 @@ func (m *Manager) narrowedAliasRef10129(n *config.BGPNeighbor, bgp *config.BGPCo
 	for _, site := range narrowedChainSites(bgp, po) {
 		if site.Where == suffix && equalStringSlice(site.Authored, authored) &&
 			equalStringSlice(site.Kept, kept) && narrowedAliasEligible10821(site, po) {
-			return narrowedAliasName10129(site.Kept)
+			return narrowedSiteAliasName19329(site, po)
 		}
 	}
 	return ""
@@ -359,21 +359,22 @@ func (m *Manager) narrowedAliasRef10129(n *config.BGPNeighbor, bgp *config.BGPCo
 
 // renderNarrowedAliases10129 emits every production narrowed alias definition
 // beside the ordinary policy maps. The attachment and definition paths share
-// narrowedAliasChains10129, so references and definitions are emitted
-// together by construction.
+// narrowedAliasSpecs19329 / narrowedSiteAliasName19329, so references and
+// definitions are emitted together by construction.
 func (m *Manager) renderNarrowedAliases10129(fc *FullConfig) string {
-	chains := narrowedAliasChains10129(fc)
-	if len(chains) == 0 {
+	specs := narrowedAliasSpecs19329(fc)
+	if len(specs) == 0 {
 		return ""
 	}
-	names := make([]string, 0, len(chains))
-	for name := range chains {
+	names := make([]string, 0, len(specs))
+	for name := range specs {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	var b strings.Builder
 	for _, name := range names {
-		_, rendered := m.renderNarrowedChainAlias10129(fc.PolicyOptions, chains[name])
+		spec := specs[name]
+		_, rendered := m.renderNarrowedChainAliasForDirection19329(fc.PolicyOptions, spec.kept, spec.bgpImport)
 		b.WriteString(rendered)
 	}
 	return b.String()
