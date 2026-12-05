@@ -14,6 +14,17 @@ import (
 // sequence at the top of the original arm statement-for-statement:
 // both incarnation records land before the generation reset below.
 func (s *SessionSync) handleBulkStart(conn net.Conn, payload []byte) bool {
+	// #19346: parse the optional sender RG ownership claim tail first so a
+	// malformed/truncated tail fails closed before touching incarnation state
+	// or opening a receive window. Legacy 8/24-byte payloads decode with
+	// hasSenderClaim=false and preserve historical behavior.
+	senderClaimedRGs, hasSenderClaim, err := parseBulkStartOwnerClaim(payload)
+	if err != nil {
+		slog.Warn("cluster sync: ignoring BulkStart with malformed sender ownership claim",
+			"err", err, "payload_len", len(payload),
+			"local", connLocalAddrString(conn), "remote", connRemoteAddrString(conn))
+		return false
+	}
 	var epoch uint64
 	if len(payload) >= 8 {
 		epoch = binary.LittleEndian.Uint64(payload[:8])
@@ -48,6 +59,10 @@ func (s *SessionSync) handleBulkStart(conn net.Conn, payload []byte) bool {
 	// restarted lower) is accepted by the install guard instead of being
 	// refused as stale (stale-RETAIN, the inverse of #2170).
 	zoneSnap := s.snapshotZoneOwnership()
+	if zoneSnap != nil {
+		zoneSnap.hasSenderClaim = hasSenderClaim
+		zoneSnap.senderClaimedRGs = senderClaimedRGs
+	}
 	s.bulkMu.Lock()
 	// #8966: GUARD THE START THE WAY THE END IS GUARDED.
 	//
@@ -222,6 +237,7 @@ func (s *SessionSync) handleBulkStart(conn net.Conn, payload []byte) bool {
 		"peer_boot_incarnation", inc.String(), "incarnation_switched", switched,
 		"retired_incarnation", pc.retired, "reboot_already_retired", pc.consumed,
 		"evicted_stale_incarnation_conn", pc.evicted,
+		"sender_claim_present", hasSenderClaim, "sender_claimed_rg_count", len(senderClaimedRGs),
 		"local", connLocalAddrString(conn), "remote", connRemoteAddrString(conn))
 	// #5084: a peer that primes without an incarnation gets today's
 	// generation-only ordering (fail open). Warn ONCE per connection, not

@@ -172,6 +172,13 @@ func (s *SessionSync) doBulkSyncWithBulkSend(bulkSendHeld bool) (retErr error) {
 type BulkSnapshot struct {
 	V4 []dataplane.SessionEntryV4
 	V6 []dataplane.SessionEntryV6
+	// OwnerRGIDs records the exact redundancy-group IDs this snapshot
+	// authoritatively covers when HasOwnerRGClaim is true (#19346). An empty
+	// slice with HasOwnerRGClaim=true explicitly declares the sender owns 0 RGs
+	// (e.g., standby cold-priming primary, #6031), distinguishing it from a
+	// snapshot produced without RG-ownership metadata.
+	OwnerRGIDs      []int
+	HasOwnerRGClaim bool
 }
 
 // BulkSync sends all locally-owned forward sessions to the peer inside a
@@ -266,6 +273,12 @@ type bulkWalk struct {
 	// generation when the snapshot was captured. Store-mirror rows are read
 	// during the window and remain stamped at their per-row send decision.
 	stampedAtDecision bool
+	// hasOwnerRGClaim / ownerRGIDs / ownerRGGens carry the sender's
+	// authoritative RG ownership claim for BulkStart (#19346).
+	hasOwnerRGClaim      bool
+	ownerRGIDs           []int
+	ownerRGGens          map[int]uint64
+	ownerRG0FromFallback bool
 }
 
 func (s *SessionSync) storeBulkWalk() *bulkWalk {
@@ -298,7 +311,13 @@ func (s *SessionSync) storeBulkWalk() *bulkWalk {
 }
 
 func snapshotBulkWalk(snap BulkSnapshot) *bulkWalk {
-	w := &bulkWalk{source: "table-truth", stampsAuthoritative: true, stampedAtDecision: true}
+	w := &bulkWalk{
+		source:              "table-truth",
+		stampsAuthoritative: true,
+		stampedAtDecision:   true,
+		hasOwnerRGClaim:     snap.HasOwnerRGClaim,
+		ownerRGIDs:          append([]int(nil), snap.OwnerRGIDs...),
+	}
 	w.forEachV4 = func(yield func(dataplane.SessionKey, dataplane.SessionValue) bool) error {
 		for _, e := range snap.V4 {
 			if !yield(e.Key, e.Value) {
@@ -397,14 +416,21 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 		"queue_len", len(s.sendCh),
 		"queue_cap", cap(s.sendCh))
 
-	// Send bulk start marker with epoch, plus this node's boot incarnation
-	// (#5084). The payload grows 8 -> 24 bytes as a length-gated trailing
-	// extension: an old receiver reads payload[:8] and ignores the tail, which
-	// is the same #2170 discipline the delete frames use. BulkStart is the
-	// carrier because the prime IS the claim event — the incarnation arrives in
-	// the frame that declares it current, so no connection is ever installed
-	// with an unknown incarnation.
-	startPayload := appendBootIncarnation(epochBuf[:], localBootIncarnation())
+	// Send bulk start marker with epoch, this node's boot incarnation (#5084),
+	// and when RG ownership context is available, the exact set of RGs this
+	// sender claims ownership of for this bulk window (#19346). Only
+	// readsDuringWindow walks synthesize a live sender claim here; a caller-
+	// supplied BulkSnapshot with HasOwnerRGClaim==false is framed without a
+	// post-snapshot claim to avoid TOCTOU over-claiming. An old receiver reads
+	// payload[:8] + payload[8:24] and ignores the tail (same #2170 discipline
+	// as delete frames).
+	if !walk.hasOwnerRGClaim && walk.readsDuringWindow {
+		walk.ownerRGIDs, walk.ownerRGGens, walk.ownerRG0FromFallback, walk.hasOwnerRGClaim = s.senderOwnerRGClaim()
+	}
+	startPayload, err := appendBulkStartOwnerClaim(epochBuf[:], localBootIncarnation(), walk.ownerRGIDs, walk.hasOwnerRGClaim)
+	if err != nil {
+		return fmt.Errorf("encode bulk start owner claim: %w", err)
+	}
 	if walk.holdBulkStart {
 		// Producers take queuedFrameMu for the channel send and sequence
 		// increment. Snapshot the accepted watermark while bulkStartMu is held;
@@ -421,7 +447,7 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	if walk.readsDuringWindow {
 		walk.fence = s.fence.epoch.Load() + 1
 	}
-	err := s.writeFrameLocked(conn, syncMsgBulkStart, startPayload, nil)
+	err = s.writeFrameLocked(conn, syncMsgBulkStart, startPayload, nil)
 	s.writeMu.Unlock()
 	if moved {
 		s.onStreamMoved(false)
@@ -577,6 +603,16 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 		"skipped", walk.skipped)
 	if walk.holdBulkStart && !s.waitQueuedFrameWatermark(walk.queuedFrameWatermark, walk.queuedFrameFailures) {
 		return fmt.Errorf("bulk sync queued incremental watermark did not complete")
+	}
+	// #19346: for store-mirror walks read AFTER BulkStart, verify the sender
+	// still owns every RG it claimed in BulkStart before writing BulkEnd. If an
+	// RG demoted mid-walk, abort without BulkEnd so the receiver never prunes
+	// against an incomplete walk.
+	if walk.readsDuringWindow && walk.hasOwnerRGClaim {
+		if err := s.verifySenderClaimedRGsStillOwned(walk.ownerRGIDs, walk.ownerRGGens, walk.ownerRG0FromFallback); err != nil {
+			s.clearPendingBulkAck()
+			return fmt.Errorf("bulk sync aborted before BulkEnd: %w", err)
+		}
 	}
 
 	// Record the pending bulk-ack epoch BEFORE writing the BulkEnd marker

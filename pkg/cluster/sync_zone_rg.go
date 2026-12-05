@@ -191,6 +191,91 @@ func (z *zoneOwnershipSnapshot) ambiguousZone(zoneID uint16) bool {
 	return ambiguousClusterSyncedZone(rgs, ok, func(rg int) bool { return z.primary[rg] })
 }
 
+// senderClaimsRG reports whether the bulk sender claimed ownership of rg
+// (#19346). Legacy BulkStarts without a claim tail return true so historical
+// reconciliation behavior is preserved across rolling upgrades.
+func (z *zoneOwnershipSnapshot) senderClaimsRG(rg int) bool {
+	if !z.hasSenderClaim {
+		return true
+	}
+	_, ok := z.senderClaimedRGs[rg]
+	return ok
+}
+
+// keepRG reports whether a session attributed to rg must be kept during stale
+// reconciliation: locally owned RGs, unknown RGs, and non-local RGs that the
+// sender did not claim (hand-off gap, #19346) are all kept.
+func (z *zoneOwnershipSnapshot) keepRG(rg int) bool {
+	primary, ok := z.primary[rg]
+	if !ok || primary {
+		return true
+	}
+	return !z.senderClaimsRG(rg)
+}
+
+// allNonLocalRGsClaimed reports whether every RG in zoneID that is not locally
+// primary on this receiver was claimed by the bulk sender (#19346).
+func (z *zoneOwnershipSnapshot) allNonLocalRGsClaimed(zoneID uint16) bool {
+	if !z.hasSenderClaim {
+		return true
+	}
+	rgs, ok := z.zoneRGs(zoneID)
+	if !ok {
+		return z.senderClaimsRG(0)
+	}
+	for _, rg := range rgs {
+		if z.primary[rg] {
+			continue
+		}
+		if !z.senderClaimsRG(rg) {
+			return false
+		}
+	}
+	return true
+}
+
+// unclaimedNonLocalRGs returns the sorted list of eligible configured/mapped
+// RGs that are not locally primary on this receiver and were not claimed by
+// the sender in BulkStart (#19346). RGs marked ineligible (StateDisabled or
+// dual-ineligible) are omitted so they do not deadlock BulkAck or rolling-
+// upgrade rejoin, while their sessions remain protected from pruning by
+// keepRG/shouldSync. Returns nil for legacy BulkStarts without a claim tail or
+// when every eligible non-local-primary RG was claimed by the sender.
+func (z *zoneOwnershipSnapshot) unclaimedNonLocalRGs() []int {
+	if !z.hasSenderClaim {
+		return nil
+	}
+	var unclaimed []int
+	if z.useRG {
+		for rg, primary := range z.primary {
+			if primary || z.ineligible[rg] {
+				continue
+			}
+			// RG 0 is always sampled when mastershipSnapshotFn != nil for the
+			// unmapped-zone fallback. Ignore an unconfigured RG 0 slot (not
+			// mapped in zoneRG/foldRG and generation == 0) so clusters without
+			// RG 0 do not withhold BulkAck over a nonexistent group.
+			if rg == 0 {
+				if _, mapped := z.mappedRGs[0]; !mapped && z.mastershipSnapshotFn != nil && z.primaryGenerations[0] == 0 {
+					continue
+				}
+			}
+			if !z.senderClaimsRG(rg) {
+				unclaimed = append(unclaimed, rg)
+			}
+		}
+		if _, has0 := z.primary[0]; !has0 && (z.hasFallbackPrimary || (len(z.mappedRGs) == 0 && len(z.primary) == 0)) {
+			if !z.fallbackPrimary && !z.fallbackIneligible && !z.ineligible[0] && !z.senderClaimsRG(0) {
+				unclaimed = append(unclaimed, 0)
+			}
+		}
+	} else if !z.fallbackPrimary && !z.fallbackIneligible && !z.ineligible[0] && !z.senderClaimsRG(0) {
+		unclaimed = append(unclaimed, 0)
+	}
+	slices.Sort(unclaimed)
+	return unclaimed
+}
+
 // shouldSyncV4 judges one v4 row by the bulk-start ownership answers this
 // snapshot was taken from. A resolved RG outside the bulk-start universe (a
 // skew the map-generation check did not catch) keeps the row: deleting on a
@@ -200,21 +285,20 @@ func (z *zoneOwnershipSnapshot) ambiguousZone(zoneID uint16) bool {
 // cluster-synced row in a multi-RG zone with mixed RG ownership must not be
 // kept by the zone approximation — BulkEnd would never purge a stale peer RG
 // row. Return false so ReconcileClusterBulk treats it as
-// not-locally-owned and, when it was not received in this bulk, deletes it.
-// When this node was primary for every RG at bulk start the row is owned
-// whichever RG created it (#15122) and must be kept. Local unattributable
-// rows keep the zone fallback (fail-closed: never delete on a guess).
+// not-locally-owned and, when it was not received in this bulk, deletes it —
+// unless a non-local RG in that zone was unclaimed by the sender (#19346), in
+// which case the row is kept. When this node was primary for every RG at bulk
+// start the row is owned whichever RG created it (#15122) and must be kept.
+// Local unattributable rows keep the zone fallback (fail-closed: never delete
+// on a guess).
 func (z *zoneOwnershipSnapshot) shouldSyncV4(val dataplane.SessionValue) bool {
 	if z.useRG {
 		if rg, ok := resolveSessionRG(val.IngressIfindex, val.IngressVlanID, val.IngressIfaceFold, z.foldFn, z.foldRG); ok {
-			if primary, ok := z.primary[rg]; ok {
-				return primary
-			}
-			return true
+			return z.keepRG(rg)
 		}
 		if val.Flags&dataplane.SessFlagClusterSynced != 0 {
 			if z.ambiguousZone(val.IngressZone) {
-				return false
+				return !z.allNonLocalRGsClaimed(val.IngressZone)
 			}
 		}
 	}
@@ -225,14 +309,11 @@ func (z *zoneOwnershipSnapshot) shouldSyncV4(val dataplane.SessionValue) bool {
 func (z *zoneOwnershipSnapshot) shouldSyncV6(val dataplane.SessionValueV6) bool {
 	if z.useRG {
 		if rg, ok := resolveSessionRG(val.IngressIfindex, val.IngressVlanID, val.IngressIfaceFold, z.foldFn, z.foldRG); ok {
-			if primary, ok := z.primary[rg]; ok {
-				return primary
-			}
-			return true
+			return z.keepRG(rg)
 		}
 		if val.Flags&dataplane.SessFlagClusterSynced != 0 {
 			if z.ambiguousZone(val.IngressZone) {
-				return false
+				return !z.allNonLocalRGsClaimed(val.IngressZone)
 			}
 		}
 	}

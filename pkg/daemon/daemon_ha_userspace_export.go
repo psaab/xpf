@@ -3,6 +3,7 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/config"
@@ -46,19 +47,37 @@ type userspaceEventStreamExporter interface {
 // Returns nil when there is no cluster manager or the config has no cluster/RGs;
 // every caller must tolerate an empty slice. Nil RG entries (#3494) are skipped.
 func (d *Daemon) primaryOwnerRGIDs(cfg *config.Config) []int {
+	rgIDs, _ := d.primaryOwnerRGIDsWithGenerations(cfg)
+	return rgIDs
+}
+
+// primaryOwnerRGIDsWithGenerations captures the redundancy groups for which
+// this node is local primary along with each group's mastership generation
+// (#19346), so bulk snapshot export can detect a mid-export demotion or
+// flip-away/flip-back before claiming the RG in BulkStart.
+func (d *Daemon) primaryOwnerRGIDsWithGenerations(cfg *config.Config) ([]int, map[int]uint64) {
 	if d.cluster == nil || cfg == nil || cfg.Chassis.Cluster == nil {
-		return nil
+		return nil, nil
 	}
 	var rgIDs []int
+	var gens map[int]uint64
 	for _, rg := range cfg.Chassis.Cluster.RedundancyGroups {
 		if rg == nil {
 			continue
 		}
-		if d.cluster.IsLocalPrimary(rg.ID) {
+		if _, seen := gens[rg.ID]; seen {
+			continue
+		}
+		primary, gen := d.cluster.LocalMastershipSnapshot(rg.ID)
+		if primary {
 			rgIDs = append(rgIDs, rg.ID)
+			if gens == nil {
+				gens = make(map[int]uint64)
+			}
+			gens[rg.ID] = gen
 		}
 	}
-	return rgIDs
+	return rgIDs, gens
 }
 
 func (d *Daemon) exportUserspaceOwnerRGSessionsWithConfig(
@@ -163,7 +182,12 @@ func (d *Daemon) userspaceBulkSnapshotWithConfig(
 	if !d.userspaceDeltaSchemaAdmits(0) {
 		return cluster.BulkSnapshot{}, errUserspaceDeltaSchemaWithheld
 	}
-	return sink.snapshot(), nil
+	snap := sink.snapshot()
+	// #19346: carry the exact exported owner-RG set on the snapshot (even when
+	// empty, #6031) so BulkStart declares exactly which RGs this window covers.
+	snap.OwnerRGIDs = append([]int(nil), rgIDs...)
+	snap.HasOwnerRGClaim = true
+	return snap, nil
 }
 
 // userspaceBulkSnapshot resolves the live daemon state and delegates to
@@ -189,5 +213,34 @@ func (d *Daemon) userspaceBulkSnapshot() (cluster.BulkSnapshot, error) {
 	if !ok {
 		return cluster.BulkSnapshot{}, errors.New("dataplane does not export owner-RG sessions")
 	}
-	return d.userspaceBulkSnapshotWithConfig(exporter, ss, cfg, d.primaryOwnerRGIDs(cfg))
+	rgIDs, preGens := d.primaryOwnerRGIDsWithGenerations(cfg)
+	snap, err := d.userspaceBulkSnapshotWithConfig(exporter, ss, cfg, rgIDs)
+	if err != nil {
+		return cluster.BulkSnapshot{}, err
+	}
+	return d.filterStableBulkOwnerClaim(snap, rgIDs, preGens), nil
+}
+
+// filterStableBulkOwnerClaim verifies post-export that every RG claimed in
+// snap remained locally primary at the exact mastership generation captured
+// before ExportOwnerRGSessionsPagedStream (#19346). Any RG that demoted or
+// flipped away and back during export is dropped from snap.OwnerRGIDs so
+// BulkStart never claims an RG whose ownership moved mid-export.
+func (d *Daemon) filterStableBulkOwnerClaim(snap cluster.BulkSnapshot, rgIDs []int, preGens map[int]uint64) cluster.BulkSnapshot {
+	if d.cluster == nil || len(preGens) == 0 {
+		return snap
+	}
+	stable := make([]int, 0, len(rgIDs))
+	for _, rgID := range rgIDs {
+		primaryNow, genNow := d.cluster.LocalMastershipSnapshot(rgID)
+		if !primaryNow || genNow != preGens[rgID] {
+			slog.Warn("cluster sync: sender RG mastership changed during bulk snapshot export; dropping RG from sender claim (#19346)",
+				"rg", rgID, "primary_after", primaryNow,
+				"gen_before", preGens[rgID], "gen_after", genNow)
+			continue
+		}
+		stable = append(stable, rgID)
+	}
+	snap.OwnerRGIDs = stable
+	return snap
 }
