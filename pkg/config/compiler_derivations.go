@@ -211,4 +211,12 @@ func resolveDerivedConfig(cfg *Config, opts compileOpts) {
 	// cannot take a *Config). Independent of it — order between the two
 	// does not matter.
 	stampResolvedInterfaceOverrides(cfg)
+
+	// #19253: exclude only the proxy-arp interface's OWN connected IPv4 subnet
+	// network and broadcast addresses (Bits() < 31), now that all interfaces,
+	// RETH members, and cluster NodeID are resolved regardless of section order.
+	// Carved NAT sub-blocks and routed/non-connected pool blocks keep their
+	// first and last addresses so SNAT/static/DNAT flows minted on them receive
+	// ARP answers.
+	pruneProxyARPConnectedSubnetEdges(cfg)
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net/netip"
 )
@@ -35,8 +36,9 @@ import (
 // different caps, so the prefix branch takes the range branch's number rather
 // than destination.rs's MAX_LOCAL_PREFIX_HOSTS (4096), which governs a
 // different surface (the userspace local-address set, not kernel neighbour
-// entries + a GARP each). A /24 is 254 usable hosts and fits; anything larger
-// is rejected at commit rather than silently truncated.
+// entries + a GARP each). A /24 is 256 addresses and fits (inclusive of block
+// endpoints, #19253); anything larger is rejected at commit rather than
+// silently truncated.
 //
 // OVER-BOUND BLOCKS ARE LEFT AUTHORED, ON PURPOSE. When the host count exceeds
 // the cap this function returns the value UNCHANGED. That keeps the offending
@@ -119,10 +121,16 @@ func proxyARPUnmap4In6(p netip.Prefix) netip.Prefix {
 // or already-diagnosed config installs, the third so the commit gate can see
 // and reject the oversized block.
 //
-// v4 excludes the network and broadcast addresses, which are not ARP targets. A
-// /31 is the RFC 3021 point-to-point exception: both addresses are usable, so
-// neither is excluded. v6 has no broadcast address and no reserved host id in
-// the general case, so every address in the block is expanded.
+// #19253: every address in the prefix (first..=last inclusive, 2^host_bits) is
+// expanded, matching the sibling `address <low> to <high>` range spelling
+// (expandAddressRange) and all NAT dataplane pool expanders (Rust SNAT
+// expand.rs, Go deterministic.go, static_nat.rs, destination.rs). A NAT pool
+// carved as a sub-prefix of a wider connected L2 subnet (e.g. 203.0.113.128/26
+// or /30 on a 203.0.113.1/24 WAN) or routed off-subnet uses its block edges as
+// ordinary unicast hosts; skipping them unconditionally left flows minted on
+// those addresses with no ARP answer. Connected-subnet network and broadcast
+// addresses are excluded separately in pruneProxyARPConnectedSubnetEdges once
+// interface subnets are compiled (P5).
 func expandProxyARPPrefix(value string) []string {
 	p, err := netip.ParsePrefix(value)
 	if err != nil {
@@ -151,9 +159,6 @@ func expandProxyARPPrefix(value string) []string {
 	// expand to the same host set, or the installed entries would depend on
 	// which address inside the block happened to be typed.
 	cur := p.Masked().Addr()
-	if addr.Is4() && p.Bits() < 31 {
-		cur = cur.Next() // skip the network address
-	}
 	out := make([]string, 0, n)
 	suffix := "/32"
 	if !addr.Is4() {
@@ -172,9 +177,10 @@ func expandProxyARPPrefix(value string) []string {
 	return out
 }
 
-// proxyARPPrefixHostCount returns the number of ARP/ND-addressable hosts in a
-// multi-host prefix, and false when that count cannot be represented (a v6
-// block wider than the cap can be, by many orders of magnitude).
+// proxyARPPrefixHostCount returns the number of addresses in a multi-host
+// prefix (2^(BitLen - Bits), inclusive of first and last, #19253), and false
+// when that count cannot be represented (a v6 block wider than the cap can be,
+// by many orders of magnitude).
 //
 // It is computed in a width that cannot wrap: the widest block this can be
 // asked about is bounded below by the caller's cap check, and a v6 prefix
@@ -195,14 +201,152 @@ func proxyARPPrefixHostCount(p netip.Prefix) (int, bool) {
 	if bits > 16 {
 		return 0, false
 	}
-	total := 1 << uint(bits)
-	if p.Addr().Is4() && p.Bits() < 31 {
-		total -= 2 // network + broadcast
+	return 1 << uint(bits), true
+}
+
+// pruneProxyARPConnectedSubnetEdges removes compiled single-host IPv4 proxy-ARP
+// addresses that equal the network or broadcast address of an IPv4 subnet
+// directly connected to the same interface (#19253).
+//
+// Why P5 (after compileSections) instead of P4 (expandProxyARPPrefix):
+//   - A carved NAT sub-block (e.g. 203.0.113.128/26 or /30 on a 203.0.113.1/24
+//     WAN) or a routed non-connected pool block (198.51.100.0/29 on a
+//     10.0.0.1/24 WAN) has ordinary unicast hosts at its block edges; pruning
+//     only against the interface's actual connected subnet(s) preserves those
+//     edges while still refusing to proxy-ARP or GARP the connected segment's
+//     own network (.0) and directed-broadcast (.255) addresses.
+//   - `security` may be authored before or after `interfaces`, so connected
+//     interface subnets are only complete once compileSections finishes.
+//
+// Connected /31 (RFC 3021) and /32 interface addresses have no network or
+// broadcast address and exclude nothing. IPv6 has no broadcast address and is
+// never pruned. Unexpanded over-cap prefixes (Bits() != 32) and unparseable
+// literals are left untouched so validateProxyARPAddressesStrict (P6b) still
+// sees and diagnoses them verbatim.
+func pruneProxyARPConnectedSubnetEdges(cfg *Config) {
+	if cfg == nil || len(cfg.Security.NAT.ProxyARP) == 0 || len(cfg.Interfaces.Interfaces) == 0 {
+		return
 	}
-	if total < 0 {
-		return 0, false
+	tunMap := cfg.TunnelNameMap()
+	connectedEdges := make(map[string]map[netip.Addr]struct{})
+	for ifName, ifc := range cfg.Interfaces.Interfaces {
+		if ifc == nil {
+			continue
+		}
+		for unitNum, unit := range ifc.Units {
+			if unit == nil || len(unit.Addresses) == 0 {
+				continue
+			}
+			unitRef := fmt.Sprintf("%s.%d", ifName, unitNum)
+			kernelIf := cfg.ResolveKernelIfNameWith(unitRef, tunMap)
+			if kernelIf == "" {
+				continue
+			}
+			for _, raw := range unit.Addresses {
+				netAddr, bcastAddr, ok := ipv4ConnectedSubnetEdges(raw)
+				if !ok {
+					continue
+				}
+				edges := connectedEdges[kernelIf]
+				if edges == nil {
+					edges = make(map[netip.Addr]struct{}, 2)
+					connectedEdges[kernelIf] = edges
+				}
+				edges[netAddr] = struct{}{}
+				edges[bcastAddr] = struct{}{}
+			}
+		}
 	}
-	return total, true
+	if len(connectedEdges) == 0 {
+		return
+	}
+	for _, entry := range cfg.Security.NAT.ProxyARP {
+		if entry == nil || len(entry.Addresses) == 0 {
+			continue
+		}
+		edges := proxyARPConnectedEdgesFor(cfg, entry.Interface, tunMap, connectedEdges)
+		if len(edges) == 0 {
+			continue
+		}
+		pruneCount := 0
+		for _, raw := range entry.Addresses {
+			if isPrunableProxyARPSubnetEdge(raw, edges) {
+				pruneCount++
+			}
+		}
+		if pruneCount == 0 {
+			continue
+		}
+		if pruneCount == len(entry.Addresses) {
+			entry.Addresses = nil
+			continue
+		}
+		filtered := make([]string, 0, len(entry.Addresses)-pruneCount)
+		for _, raw := range entry.Addresses {
+			if !isPrunableProxyARPSubnetEdge(raw, edges) {
+				filtered = append(filtered, raw)
+			}
+		}
+		entry.Addresses = filtered
+	}
+}
+
+// proxyARPConnectedEdgesFor looks up the connected IPv4 subnet edge set for a
+// proxy-arp interface ref. If the ref names a unit on a RETH member physical
+// interface (whose logical units live on its RedundantParent RETH), fall back
+// to resolving the corresponding unit on the parent RETH.
+func proxyARPConnectedEdgesFor(cfg *Config, ref string, tunMap map[string]string, connectedEdges map[string]map[netip.Addr]struct{}) map[netip.Addr]struct{} {
+	kernelIf := cfg.ResolveKernelIfNameWith(ref, tunMap)
+	if edges := connectedEdges[kernelIf]; len(edges) > 0 {
+		return edges
+	}
+	s := cfg.SplitInterfaceUnitRef(ref)
+	if _, ifc, ok := LookupInterfaceByLinuxName(cfg, s.Base); ok && ifc != nil && ifc.RedundantParent != "" {
+		parentRef := ifc.RedundantParent
+		if s.HasUnit {
+			parentRef = parentRef + "." + s.UnitTok
+		}
+		return connectedEdges[cfg.ResolveKernelIfNameWith(parentRef, tunMap)]
+	}
+	return nil
+}
+
+// ipv4ConnectedSubnetEdges returns the network and directed-broadcast addresses
+// of a connected IPv4 subnet prefix with length 1..30. /31 (RFC 3021), /32, /0,
+// IPv6, and unparseable strings return ok=false.
+func ipv4ConnectedSubnetEdges(raw string) (netip.Addr, netip.Addr, bool) {
+	p, err := netip.ParsePrefix(raw)
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	p = proxyARPUnmap4In6(p)
+	if !p.Addr().Is4() || p.Bits() < 1 || p.Bits() >= 31 {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	netAddr := p.Masked().Addr()
+	b := netAddr.As4()
+	netU32 := binary.BigEndian.Uint32(b[:])
+	hostMask := (uint32(1) << uint(32-p.Bits())) - 1
+	var bb [4]byte
+	binary.BigEndian.PutUint32(bb[:], netU32|hostMask)
+	return netAddr, netip.AddrFrom4(bb), true
+}
+
+// isPrunableProxyARPSubnetEdge reports whether a compiled proxy-ARP entry is a
+// single-host IPv4 address matching a connected subnet's network or broadcast
+// address. Over-cap multi-host prefixes (Bits() != 32), IPv6 addresses, and
+// unparseable literals return false so downstream validators see them verbatim.
+func isPrunableProxyARPSubnetEdge(raw string, edges map[netip.Addr]struct{}) bool {
+	p, err := netip.ParsePrefix(raw)
+	if err != nil {
+		return false
+	}
+	p = proxyARPUnmap4In6(p)
+	if !p.Addr().Is4() || p.Bits() != 32 {
+		return false
+	}
+	_, ok := edges[p.Addr()]
+	return ok
 }
 
 // proxyARPNonHostPrefixError reports a compiled proxy-ARP address that is still

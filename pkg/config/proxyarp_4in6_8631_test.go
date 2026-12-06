@@ -9,19 +9,17 @@ import (
 // #8631: `expandProxyARPPrefix` classified a `::ffff:` block as v6 while the
 // installer (`pkg/dataplane/proxyarp.go`, `addr.Is6() && !addr.Is4In6()`)
 // classified the identical literal as v4. The block therefore expanded under v6
-// rules — no network-address skip, `/128` suffix — into entries the installer
-// then programmed as AF_INET.
+// rules (`/128` suffix, v6 bit-space mask) into entries the installer then
+// programmed as AF_INET.
 //
-// THE COUNTS ARE THE ASSERTION, not the suffixes. A cell that checked only
-// `/32` vs `/128` passes on a half-fix that unmaps the address and leaves the
-// v6 host count, which is the more likely wrong repair: the mask is in v6
-// bit-space, so `::ffff:10.0.0.0/126` is four addresses and the v4-equivalent
-// mask is 126-96 = 30. v4 excludes the network AND broadcast addresses, so a
-// /30 is 2 hosts where a /126 is 4.
-//
-// (The issue body says a v4 /30 yields 3. Measured, it yields 2 —
-// `proxyARPPrefixHostCount` subtracts both the network and the broadcast
-// address. Asserting 3 would have failed against correct code.)
+// #19253 updated IPv4 prefix expansion to enumerate all 2^h block addresses
+// inclusively (matching `address <low> to <high>` and NAT pool expanders;
+// connected-subnet network/broadcast exclusion now lives in P5). The #8631
+// invariant still holds with full force: `::ffff:10.0.0.0/126` must convert
+// BOTH address and mask (126-96 = 30) and expand identically to `10.0.0.0/30`
+// as four v4 `/32` entries (`Is4() == true`). A naive fix that unmaps the
+// address while leaving the `/126` mask produces an invalid prefix and fails
+// to expand (`len == 1`, `!Is4()`).
 func TestProxyARPMappedV4BlockExpandsUnderV4Rules8631(t *testing.T) {
 	const mapped = "::ffff:10.0.0.0/126"
 	const plain = "10.0.0.0/30"
@@ -34,17 +32,16 @@ func TestProxyARPMappedV4BlockExpandsUnderV4Rules8631(t *testing.T) {
 			"denotes — the installer treats both as AF_INET.\n mapped %s -> %v\n plain  %s -> %v",
 			mapped, got, plain, want)
 	}
-	if len(got) != 2 {
-		t.Errorf("a /30 has 2 ARP-addressable hosts (network and broadcast "+
-			"excluded); got %d: %v", len(got), got)
+	if len(got) != 4 {
+		t.Errorf("a /30 expands to all 4 block addresses (#19253); got %d: %v", len(got), got)
 	}
 	for _, e := range got {
 		p, err := netip.ParsePrefix(e)
 		if err != nil {
 			t.Fatalf("expanded entry %q does not parse: %v", e, err)
 		}
-		if !p.Addr().Is4() {
-			t.Errorf("expanded entry %q is not a v4 address; a v4 address still "+
+		if !p.Addr().Is4() || p.Bits() != 32 {
+			t.Errorf("expanded entry %q is not a v4 /32 address; a v4 address still "+
 				"wearing a v6 mask is the invalid-prefix trap this fix exists to "+
 				"avoid, not a cosmetic difference", e)
 		}
