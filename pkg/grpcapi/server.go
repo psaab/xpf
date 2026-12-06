@@ -65,6 +65,14 @@ const maxRecvMsgSize = 16 << 20 // 16 MiB
 // contract while preventing a unary response from exhausting server memory.
 const maxSendMsgSize = maxRecvMsgSize + (1 << 20) // 17 MiB
 
+// FabricPeerMaxRecvMsgSize bounds each inbound gRPC response accepted by the
+// fabric peer dialers (Server.dialPeerReached and pkg/cli's
+// CLI.dialPeerReachedContext). Tracking maxSendMsgSize (17 MiB, matching #5321's
+// cmd/cli maxConfigRecvBytes = configstore.MaxConfigSize + 1 MiB) lets a full
+// 10,000-row IPv6 twice-NAT GetSessions page (~4.4 MiB, above grpc-go's 4 MiB
+// default) round-trip cleanly without leaving client receives unbounded (#19501).
+const FabricPeerMaxRecvMsgSize = maxSendMsgSize
+
 // maxConcurrentStreams caps how many RPCs one HTTP/2 connection may have in
 // flight (#6552). grpc-go's SERVER default is unlimited, so before this a
 // single connection could open an unbounded number of concurrent streams —

@@ -112,6 +112,14 @@ sibling files (same package, so unexported helpers stay reachable):
     node reports primary yet, `untargetedFencedResign` returns `codes.Unknown`
     (#19033). The console CLI has no caller context, so it has no cancellation
     check.
+  - **Fabric peer dialer receive cap (#19501, #5321 residual).** `peer.go`'s
+    `dialPeerReachedContext` sets
+    `grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(grpcapi.FabricPeerMaxRecvMsgSize))`
+    (`17 MiB`, matching the fabric server's outbound cap and `cmd/cli`'s
+    `#5321` cap) so `fetchPeerSessions` (which requests `Limit: 10000`) can
+    receive a full 10,000-row IPv6 twice-NAT peer page (~4.4-4.5 MiB) instead
+    of failing at grpc-go's 4 MiB default while keeping the hard 17 MiB
+    receive ceiling.
 - `cli_request_system.go` — `request system reboot|halt|power-off|zeroize`
   and `software` / `configuration` / `dynamic-dns`.
   - **`zeroize` runs the FULL shared wipe, not a partial config-only one

@@ -275,6 +275,24 @@ failure cannot replace the peer's diagnosis with a generic `Unavailable`.
 `TestUntargetedFailover*18559` in `untargeted_failover_18559_test.go`; the
 `RealPath*` ones serve a real peer on loopback.
 
+**Fabric peer dialer receive cap and message-size error classification (#19501, #5321 residual).**
+Both fabric peer dialers (`Server.dialPeerReached` in `server_diag.go` and
+`CLI.dialPeerReachedContext` in `pkg/cli/peer.go`) set
+`grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(FabricPeerMaxRecvMsgSize))`
+where `FabricPeerMaxRecvMsgSize = maxSendMsgSize` (`17 MiB`, matching
+`buildFabricServer`'s outbound cap and `#5321`'s `cmd/cli`
+`maxConfigRecvBytes = configstore.MaxConfigSize + 1 MiB`). Before `#19501`,
+grpc-go's 4 MiB default client receive cap rejected a full 10,000-row IPv6
+twice-NAT `GetSessions` page (~4.4-4.5 MiB) with client-side
+`codes.ResourceExhausted`, while `peerFetchErrorStatus` mapped every
+`ResourceExhausted` to `PEER_FETCH_STATUS_BUSY`. `IsPeerAdmissionResourceExhausted`
+(shared with `pkg/api`) excludes grpc-go transport message-size refusals
+(`larger than max` / `message too large`) so deterministic oversized-frame
+errors beyond the 17 MiB ceiling never misreport as admission `BUSY` and never
+satisfy `dialPeerReached`'s `#8597` scan-capacity liveness shortcut (while
+preserving `reached = true` for `#18559` and keeping server-side `#19221`
+inbound `fabricMaxRecvMsgSize = 64 KiB` unchanged).
+
 ### Peer hop markers are a listener capability, not a header (#5883)
 
 Two internal metadata keys bound cluster forwarding to one hop:

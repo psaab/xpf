@@ -111,6 +111,11 @@ func (c *CLI) dialPeerReachedContext(ctx context.Context) (*grpc.ClientConn, boo
 	}
 	dialOpts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// #19501 (#5321 residual): align client receive cap with the fabric
+		// server's maxSendMsgSize (17 MiB) so on-box CLI peer queries (which
+		// request up to Limit=10000 sessions) do not fail at grpc-go's 4 MiB
+		// default while preserving the hard 17 MiB ceiling.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(grpcapi.FabricPeerMaxRecvMsgSize)),
 		// #5324: authenticate every RPC we dial on the peer's fabric listener
 		// with the #4107 control-link PSK, mirroring the daemon-side dialer.
 		// The unary interceptor stamps each replay-protected mutation with a

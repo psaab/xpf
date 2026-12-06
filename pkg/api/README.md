@@ -3240,7 +3240,12 @@ the drop fails loudly instead of going quietly vacuous.
     local `"ok"` only for an UNSPECIFIED response so an older peer does not
     regress below #7294's behaviour during the upgrade window. REST and gRPC
     now agree on the word for a refusal, and the agreement is asserted rather
-    than either side being pinned to a literal.
+    than either side being pinned to a literal. **#19501** narrows both
+    surfaces' `peerFetchErrorStatus` (and `clearSessionsHandler`'s 429 arm)
+    through `grpcapi.IsPeerAdmissionResourceExhausted` so deterministic gRPC
+    transport message-size `ResourceExhausted` refusals (`larger than max` /
+    `message too large`) are not misclassified as transient admission `busy` /
+    HTTP 429.
     The path is currently UNREACHABLE — the REST handler stamps the session-walk
     lease before delegating, so `PeerSessions` takes `AcquireCtx`'s reuse arm and
     never returns `ErrBusy` — and #7294 item 3's separate remote budget is what

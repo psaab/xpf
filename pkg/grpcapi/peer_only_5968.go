@@ -3,6 +3,7 @@ package grpcapi
 import (
 	"context"
 	"log/slog"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -63,21 +64,51 @@ import (
 // classified the same fetch" would ALWAYS be a bug, so it is single-sourced
 // rather than bound by a test.
 
-// peerFetchErrorStatus classifies a peer-fetch ERROR (#8308).
+// isGRPCMessageSizeError reports whether err is a gRPC transport message-size
+// refusal (codes.ResourceExhausted emitted by grpc-go when an inbound or
+// outbound message exceeds MaxCallRecvMsgSize / MaxRecvMsgSize /
+// MaxSendMsgSize / MaxCallSendMsgSize or uint32 wire framing). Unlike
+// admission-limiter ResourceExhausted refusals, these are deterministic
+// frame-size failures and must NOT be classified as transient peer admission
+// BUSY (#19501) or treated as "peer alive at scan capacity" by the dialer
+// liveness probe.
+func isGRPCMessageSizeError(err error) bool {
+	if status.Code(err) != codes.ResourceExhausted {
+		return false
+	}
+	msg := strings.ToLower(status.Convert(err).Message())
+	return strings.Contains(msg, "larger than max") ||
+		strings.Contains(msg, "message too large")
+}
+
+// IsPeerAdmissionResourceExhausted reports whether err is a ResourceExhausted
+// refusal from a peer or local concurrency/admission gate rather than a gRPC
+// transport message-size limit refusal (#19501). Single-sourced here so
+// pkg/grpcapi and pkg/api classify peer fetch errors identically.
+func IsPeerAdmissionResourceExhausted(err error) bool {
+	return status.Code(err) == codes.ResourceExhausted && !isGRPCMessageSizeError(err)
+}
+
+// peerFetchErrorStatus classifies a peer-fetch ERROR (#8308, #19501).
 //
-// An admission refusal is NOT a partition. This node returns
-// codes.ResourceExhausted when it declines to ask the peer (see the three
-// sites below), which means the peer is reachable and the local budget said
-// no. Reporting that as UNREACHABLE sends an operator debugging a fabric
-// problem after a network fault that does not exist, and #8306 had already
-// fixed the wording on the REST surface — so before this, REST said "busy"
-// while gRPC said "unreachable" about the same event.
+// An admission refusal is NOT a partition. This node (or the peer's scan
+// limiter) returns codes.ResourceExhausted when concurrency admission says no,
+// which means the peer is reachable and busy. Reporting that as UNREACHABLE
+// sends an operator debugging a fabric problem after a network fault that does
+// not exist, and #8306 had already fixed the wording on the REST surface — so
+// before #8308, REST said "busy" while gRPC said "unreachable" about the same
+// event.
+//
+// #19501: gRPC transport message-size refusals (e.g. "grpc: received message
+// larger than max" or "trying to send message larger than max") also carry
+// codes.ResourceExhausted, but they are deterministic frame-size failures —
+// never transient admission busy — so they must NOT map to BUSY.
 //
 // Single-sourced for the same reason the attachPeer* helpers are: a divergence
 // between how the full path and the peer-only path classify the same fetch
 // would always be a bug.
 func peerFetchErrorStatus(perr error) pb.PeerFetchStatus {
-	if status.Code(perr) == codes.ResourceExhausted {
+	if IsPeerAdmissionResourceExhausted(perr) {
 		return pb.PeerFetchStatus_PEER_FETCH_STATUS_BUSY
 	}
 	return pb.PeerFetchStatus_PEER_FETCH_STATUS_UNREACHABLE

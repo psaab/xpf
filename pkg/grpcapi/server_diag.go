@@ -63,6 +63,11 @@ func (s *Server) dialPeerReached(ctx context.Context) (*grpc.ClientConn, bool, e
 	// keyed node dials tokenless (dual-accept).
 	dialOpts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// #19501 (#5321 residual): align client receive cap with the fabric
+		// server's maxSendMsgSize (17 MiB) so a full 10,000-row IPv6 twice-NAT
+		// GetSessions page (~4.4 MiB) is not rejected at grpc-go's 4 MiB default
+		// while preserving the hard 17 MiB DoS ceiling.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(FabricPeerMaxRecvMsgSize)),
 		grpc.WithPerRPCCredentials(fabricAuthCreds{keyFn: s.fabricAuthKey}),
 		grpc.WithUnaryInterceptor(s.fabricAuthUnaryClientInterceptor),
 		grpc.WithStreamInterceptor(FabricAuthStreamClientInterceptor),
@@ -162,7 +167,11 @@ func (s *Server) dialPeerReached(ctx context.Context) (*grpc.ClientConn, bool, e
 		// mean widening a fail-closed security allowlist (#4122) to buy a
 		// performance improvement. That trade wants its own decision, not a
 		// side effect of this one.
-		if err != nil && status.Code(err) == codes.ResourceExhausted {
+		// #19501: only admission ResourceExhausted proves scan-capacity liveness;
+		// a client/transport message-size ResourceExhausted (e.g., an oversized
+		// probe reply) must fail the probe and surface the peer's diagnosis while
+		// keeping reached=true (#18559).
+		if err != nil && IsPeerAdmissionResourceExhausted(err) {
 			slog.Debug("peer is alive but at scan capacity; treating as reachable",
 				"addr", peerAddr)
 			return conn, true, nil

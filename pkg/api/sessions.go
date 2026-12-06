@@ -22,6 +22,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/diagcmd"
+	"github.com/psaab/xpf/pkg/grpcapi"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -689,7 +690,7 @@ func sessionSummaryFromPB(p *pb.GetSessionSummaryResponse) *SessionSummary {
 	}
 }
 
-// peerFetchErrorStatus classifies a FAILED peer fetch.
+// peerFetchErrorStatus classifies a FAILED peer fetch (#7294, #8308, #19501).
 //
 // Not every failure is a partition. An admission refusal means the peer is
 // reachable and we declined to ask — folding that into "unreachable" sends an
@@ -698,13 +699,11 @@ func sessionSummaryFromPB(p *pb.GetSessionSummaryResponse) *SessionSummary {
 // (peer_only_5968.go), so the distinction is already on the error and only
 // needed carrying through.
 //
-// Scoped residual: pb.PeerFetchStatus has no BUSY member, so a gRPC client
-// still sees UNREACHABLE for a refusal. Adding an enum value is a wire change
-// whose rolling-upgrade behaviour (an older cli rendering an unknown number)
-// deserves its own decision rather than riding along here. This corrects the
-// surface an operator actually reads.
+// #19501: delegates to grpcapi.IsPeerAdmissionResourceExhausted so gRPC
+// transport message-size refusals (also codes.ResourceExhausted) are never
+// misclassified as transient admission "busy", keeping REST and gRPC identical.
 func peerFetchErrorStatus(err error) string {
-	if status.Code(err) == codes.ResourceExhausted {
+	if grpcapi.IsPeerAdmissionResourceExhausted(err) {
 		return "busy"
 	}
 	return "unreachable"
@@ -926,7 +925,9 @@ func (s *Server) clearSessionsHandler(w http.ResponseWriter, r *http.Request) {
 			code := http.StatusInternalServerError
 			switch st.Code() {
 			case codes.ResourceExhausted:
-				code = http.StatusTooManyRequests
+				if grpcapi.IsPeerAdmissionResourceExhausted(err) {
+					code = http.StatusTooManyRequests
+				}
 			case codes.Unavailable:
 				// The dp-loaded guard at the top of this handler already
 				// answers 503, so this arm is reachable only through a
