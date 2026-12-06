@@ -10,10 +10,106 @@ package frr
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 )
+
+type ospfRenderV2State12186 struct {
+	area     ospfRenderArea11400
+	settings config.OSPFInterfaceUnion12186
+}
+
+// collectOSPFv2Interfaces19255 merges same/equivalent-area fragments per
+// (areaKey, interfaceName) first so any fragment's Disable wins over
+// resolved-alias siblings in that area (#12186/#16572/#19255), then picks the
+// first active area per interface so disabled entries never enter
+// interfaceOrder or produce nameless/duplicate `interface` blocks. It also
+// returns the set of area keys that have at least one active (non-disabled)
+// interface before cross-area deduplication, for virtual-link #16631/#17694
+// accounting.
+func collectOSPFv2Interfaces19255(ospf *config.OSPFConfig, warn bool) (
+	renderedAreaByInterface map[string]ospfRenderV2State12186,
+	interfaceOrder []string,
+	activeAreaHasInterface map[string]bool,
+) {
+	if ospf == nil {
+		return nil, nil, nil
+	}
+	type areaIfaceKey struct {
+		areaKey string
+		name    string
+	}
+	type areaIfaceEntry struct {
+		area      ospfRenderArea11400
+		settings  config.OSPFInterfaceUnion12186
+		conflicts []string
+	}
+	byAreaIface := make(map[areaIfaceKey]*areaIfaceEntry)
+	areaIfaceOrder := make([]areaIfaceKey, 0)
+	for _, area := range ospf.Areas {
+		if area == nil {
+			continue
+		}
+		areaKey := ospfAreaIdentity11400(area.ID)
+		for _, iface := range area.Interfaces {
+			if iface == nil {
+				continue
+			}
+			if !validFRRInterfaceOperand(iface.Name) {
+				if warn {
+					slog.Warn("frr: omitting OSPF interface with an unrenderable name (#19255)",
+						"interface", sanitizeFRRValue(iface.Name), "area", sanitizeFRRValue(area.ID))
+				}
+				continue
+			}
+			key := areaIfaceKey{areaKey: areaKey, name: iface.Name}
+			entry, ok := byAreaIface[key]
+			if !ok {
+				entry = &areaIfaceEntry{
+					area: ospfRenderArea11400{key: areaKey, id: area.ID},
+				}
+				byAreaIface[key] = entry
+				areaIfaceOrder = append(areaIfaceOrder, key)
+			}
+			for _, field := range entry.settings.Merge(iface) {
+				if !slices.Contains(entry.conflicts, field) {
+					entry.conflicts = append(entry.conflicts, field)
+				}
+			}
+		}
+	}
+
+	renderedAreaByInterface = make(map[string]ospfRenderV2State12186, len(areaIfaceOrder))
+	interfaceOrder = make([]string, 0, len(areaIfaceOrder))
+	activeAreaHasInterface = make(map[string]bool)
+	for _, key := range areaIfaceOrder {
+		entry := byAreaIface[key]
+		if entry.settings.Disable || !validFRRInterfaceOperand(entry.settings.Name) {
+			continue
+		}
+		activeAreaHasInterface[entry.area.key] = true
+		if existing, seen := renderedAreaByInterface[key.name]; seen {
+			if warn {
+				slog.Warn("frr: dropping an OSPF interface assigned to multiple areas; keeping the first area (#11400)",
+					"interface", sanitizeFRRValue(key.name),
+					"first_area", sanitizeFRRValue(existing.area.id),
+					"dropped_area", sanitizeFRRValue(entry.area.id))
+			}
+			continue
+		}
+		if warn {
+			warnOSPFInterfaceConflict12186("OSPF", key.name, entry.conflicts)
+		}
+		renderedAreaByInterface[key.name] = ospfRenderV2State12186{
+			area:     entry.area,
+			settings: entry.settings,
+		}
+		interfaceOrder = append(interfaceOrder, key.name)
+	}
+	return renderedAreaByInterface, interfaceOrder, activeAreaHasInterface
+}
 
 // renderOSPF16125 renders the OSPFv2 stanza (including the trailing
 // virtual-link stanza) into b. Moved verbatim from
@@ -46,23 +142,20 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 		if ospf.PassiveDefault {
 			b.WriteString(" passive-interface default\n")
 		}
-		type passiveAreaState11400 struct {
-			key              string
-			directiveEmitted bool
-		}
-		passiveAreaByInterface := make(map[string]passiveAreaState11400)
+		renderedAreaByInterface, interfaceOrder, activeAreaHasInterface19255 := collectOSPFv2Interfaces19255(ospf, true)
+		passiveEmitted := make(map[string]bool)
 		for _, area := range ospf.Areas {
+			if area == nil {
+				continue
+			}
 			areaKey := ospfAreaIdentity11400(area.ID)
 			for _, iface := range area.Interfaces {
-				if iface.Disable {
+				if iface == nil || iface.Disable {
 					continue
 				}
-				firstArea, seen := passiveAreaByInterface[iface.Name]
-				if seen && firstArea.key != areaKey {
+				state, active := renderedAreaByInterface[iface.Name]
+				if !active || state.area.key != areaKey || passiveEmitted[iface.Name] {
 					continue
-				}
-				if !seen {
-					firstArea.key = areaKey
 				}
 				// OSPFv2 area membership is activated per-interface in the
 				// "interface <name>" block below via "ip ospf area <id>", NOT
@@ -74,15 +167,14 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 				// instance (#1712). passive-interface directives are
 				// independent of activation and remain under "router ospf".
 				if ospf.PassiveDefault {
-					if iface.NoPassive && !firstArea.directiveEmitted {
+					if iface.NoPassive {
 						fmt.Fprintf(b, " no passive-interface %s\n", iface.Name)
-						firstArea.directiveEmitted = true
+						passiveEmitted[iface.Name] = true
 					}
-				} else if iface.Passive && !firstArea.directiveEmitted {
+				} else if iface.Passive {
 					fmt.Fprintf(b, " passive-interface %s\n", iface.Name)
-					firstArea.directiveEmitted = true
+					passiveEmitted[iface.Name] = true
 				}
-				passiveAreaByInterface[iface.Name] = firstArea
 			}
 		}
 		// Collect valid virtual links for a trailing stanza (#15016).
@@ -91,6 +183,9 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 			vl   *config.OSPFVirtualLink
 		}
 		for _, area := range ospf.Areas {
+			if area == nil {
+				continue
+			}
 			if area.AreaType != "" {
 				if !validFRROSPFArea(area.ID) {
 					slog.Warn("frr: omitting an OSPF area stanza with an invalid area id (#9820)",
@@ -105,6 +200,9 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 				}
 			}
 			for _, vl := range area.VirtualLinks {
+				if vl == nil {
+					continue
+				}
 				// #9493: both operands are raw config strings. Omit a link the
 				// commit gate would refuse rather than emit a line FRR rejects.
 				if !validRouterID(vl.NeighborID) || config.ValidateOSPFArea(vl.TransitArea) != nil ||
@@ -142,34 +240,6 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 		// conflicting values; tolerant input keeps the first present value and
 		// warns. Area activation retains the first fragment's spelling, so the
 		// output intentionally follows fragment order.
-		type ospfRenderV2State12186 struct {
-			area     ospfRenderArea11400
-			settings config.OSPFInterfaceUnion12186
-		}
-		renderedAreaByInterface := make(map[string]ospfRenderV2State12186)
-		interfaceOrder := make([]string, 0)
-		for _, area := range ospf.Areas {
-			areaKey := ospfAreaIdentity11400(area.ID)
-			for _, iface := range area.Interfaces {
-				state, seen := renderedAreaByInterface[iface.Name]
-				if seen && state.area.key != areaKey {
-					slog.Warn("frr: dropping an OSPF interface assigned to multiple areas; keeping the first area (#11400)",
-						"interface", sanitizeFRRValue(iface.Name),
-						"first_area", sanitizeFRRValue(state.area.id),
-						"dropped_area", sanitizeFRRValue(area.ID))
-					continue
-				}
-				if !seen {
-					state.area = ospfRenderArea11400{key: areaKey, id: area.ID}
-					interfaceOrder = append(interfaceOrder, iface.Name)
-				}
-				if iface.Disable {
-					continue
-				}
-				warnOSPFInterfaceConflict12186("OSPF", iface.Name, state.settings.Merge(iface))
-				renderedAreaByInterface[iface.Name] = state
-			}
-		}
 		// Track actual activations, after duplicate-area and authentication
 		// omissions, rather than configured interface membership (#16631).
 		var activatedAreas16631 map[string]bool
@@ -185,16 +255,10 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 		if len(virtualLinks15016) != 0 {
 			activatedAreas16631 = make(map[string]bool)
 			transitAreaState16631 = make(map[string]transitAreaRenderState16631)
-			for _, area := range ospf.Areas {
-				areaKey := ospfAreaIdentity11400(area.ID)
-				for _, iface := range area.Interfaces {
-					if iface.Disable {
-						continue
-					}
-					state := transitAreaState16631[areaKey]
-					state.interfacePresent = true
-					transitAreaState16631[areaKey] = state
-				}
+			for areaKey := range activeAreaHasInterface19255 {
+				state := transitAreaState16631[areaKey]
+				state.interfacePresent = true
+				transitAreaState16631[areaKey] = state
 			}
 		}
 		noteAuthenticationRejection16631 := func(areaKey string) {
@@ -206,11 +270,11 @@ func (m *Manager) renderOSPF16125(b *strings.Builder, ospf *config.OSPFConfig, v
 			transitAreaState16631[areaKey] = state
 		}
 		for _, name := range interfaceOrder {
-			state := renderedAreaByInterface[name]
-			iface := state.settings.OSPFInterface
-			if iface.Disable {
+			state, ok := renderedAreaByInterface[name]
+			if !ok || state.settings.Disable || !validFRRInterfaceOperand(state.settings.Name) {
 				continue
 			}
+			iface := state.settings.OSPFInterface
 			// #14388 (DR6-H4): decide MD5 survivability BEFORE emitting the
 			// interface header. If AuthType is md5 but no key survives
 			// (all key-ids out of 1..255, all secrets empty, or all secrets

@@ -10,10 +10,94 @@ package frr
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 )
+
+type ospfRenderV3State12186 struct {
+	area     ospfRenderArea11400
+	settings config.OSPFv3InterfaceUnion12186
+}
+
+// collectOSPFv3Interfaces19255 is the OSPFv3 twin of
+// collectOSPFv2Interfaces19255 (#19255): merge same/equivalent-area fragments
+// per (areaKey, interfaceName) first so any fragment's Disable wins over
+// resolved-alias siblings in that area, then keep the first active area per
+// interface without emitting nameless or duplicate `interface` blocks.
+func collectOSPFv3Interfaces19255(ospfv3 *config.OSPFv3Config) (
+	renderedAreaByInterface map[string]ospfRenderV3State12186,
+	interfaceOrder []string,
+) {
+	if ospfv3 == nil {
+		return nil, nil
+	}
+	type areaIfaceKey struct {
+		areaKey string
+		name    string
+	}
+	type areaIfaceEntry struct {
+		area      ospfRenderArea11400
+		settings  config.OSPFv3InterfaceUnion12186
+		conflicts []string
+	}
+	byAreaIface := make(map[areaIfaceKey]*areaIfaceEntry)
+	areaIfaceOrder := make([]areaIfaceKey, 0)
+	for _, area := range ospfv3.Areas {
+		if area == nil {
+			continue
+		}
+		areaKey := ospfAreaIdentity11400(area.ID)
+		for _, iface := range area.Interfaces {
+			if iface == nil {
+				continue
+			}
+			if !validFRRInterfaceOperand(iface.Name) {
+				slog.Warn("frr: omitting OSPFv3 interface with an unrenderable name (#19255)",
+					"interface", sanitizeFRRValue(iface.Name), "area", sanitizeFRRValue(area.ID))
+				continue
+			}
+			key := areaIfaceKey{areaKey: areaKey, name: iface.Name}
+			entry, ok := byAreaIface[key]
+			if !ok {
+				entry = &areaIfaceEntry{
+					area: ospfRenderArea11400{key: areaKey, id: area.ID},
+				}
+				byAreaIface[key] = entry
+				areaIfaceOrder = append(areaIfaceOrder, key)
+			}
+			for _, field := range entry.settings.Merge(iface) {
+				if !slices.Contains(entry.conflicts, field) {
+					entry.conflicts = append(entry.conflicts, field)
+				}
+			}
+		}
+	}
+
+	renderedAreaByInterface = make(map[string]ospfRenderV3State12186, len(areaIfaceOrder))
+	interfaceOrder = make([]string, 0, len(areaIfaceOrder))
+	for _, key := range areaIfaceOrder {
+		entry := byAreaIface[key]
+		if entry.settings.Disable || !validFRRInterfaceOperand(entry.settings.Name) {
+			continue
+		}
+		if existing, seen := renderedAreaByInterface[key.name]; seen {
+			slog.Warn("frr: dropping an OSPFv3 interface assigned to multiple areas; keeping the first area (#11400)",
+				"interface", sanitizeFRRValue(key.name),
+				"first_area", sanitizeFRRValue(existing.area.id),
+				"dropped_area", sanitizeFRRValue(entry.area.id))
+			continue
+		}
+		warnOSPFInterfaceConflict12186("OSPFv3", key.name, entry.conflicts)
+		renderedAreaByInterface[key.name] = ospfRenderV3State12186{
+			area:     entry.area,
+			settings: entry.settings,
+		}
+		interfaceOrder = append(interfaceOrder, key.name)
+	}
+	return renderedAreaByInterface, interfaceOrder
+}
 
 // renderOSPFv316125 renders the OSPFv3 stanza (router block plus
 // per-interface blocks) into b. Moved verbatim from
@@ -68,36 +152,12 @@ func (m *Manager) renderOSPFv316125(b *strings.Builder, ospfv3 *config.OSPFv3Con
 		// conflicting values; tolerant input keeps the first present value and
 		// warns. Area activation retains the first fragment's spelling, so the
 		// output intentionally follows fragment order.
-		type ospfRenderV3State12186 struct {
-			area     ospfRenderArea11400
-			settings config.OSPFv3InterfaceUnion12186
-		}
-		renderedAreaByInterface := make(map[string]ospfRenderV3State12186)
-		interfaceOrder := make([]string, 0)
-		for _, area := range ospfv3.Areas {
-			areaKey := ospfAreaIdentity11400(area.ID)
-			for _, iface := range area.Interfaces {
-				if iface.Disable {
-					continue
-				}
-				state, seen := renderedAreaByInterface[iface.Name]
-				if seen && state.area.key != areaKey {
-					slog.Warn("frr: dropping an OSPFv3 interface assigned to multiple areas; keeping the first area (#11400)",
-						"interface", sanitizeFRRValue(iface.Name),
-						"first_area", sanitizeFRRValue(state.area.id),
-						"dropped_area", sanitizeFRRValue(area.ID))
-					continue
-				}
-				if !seen {
-					state.area = ospfRenderArea11400{key: areaKey, id: area.ID}
-					interfaceOrder = append(interfaceOrder, iface.Name)
-				}
-				warnOSPFInterfaceConflict12186("OSPFv3", iface.Name, state.settings.Merge(iface))
-				renderedAreaByInterface[iface.Name] = state
-			}
-		}
+		renderedAreaByInterface, interfaceOrder := collectOSPFv3Interfaces19255(ospfv3)
 		for _, name := range interfaceOrder {
-			state := renderedAreaByInterface[name]
+			state, ok := renderedAreaByInterface[name]
+			if !ok || state.settings.Disable || !validFRRInterfaceOperand(state.settings.Name) {
+				continue
+			}
 			iface := state.settings.OSPFv3Interface
 			fmt.Fprintf(b, "interface %s\n", iface.Name)
 			if validFRROSPFArea(state.area.id) {

@@ -192,6 +192,11 @@ func (m *Manager) renderISIS16125(b *strings.Builder, isis *config.ISISConfig, v
 				if iface == nil || iface.Disable {
 					continue
 				}
+				if !validFRRInterfaceOperand(iface.Name) {
+					slog.Warn("frr: omitting IS-IS interface with an unrenderable name (#19255)",
+						"interface", sanitizeFRRValue(iface.Name))
+					continue
+				}
 				if isisIfaceAuthBad14977[iface.Name] {
 					slog.Warn("frr: omitting IS-IS interface; its authentication cannot be rendered — "+
 						"refusing to activate it unauthenticated (#14977)",

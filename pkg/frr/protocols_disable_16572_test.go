@@ -12,6 +12,15 @@ import (
 // for a whole-protocol shut, and likewise for ospf3/isis/rip/bgp.
 // Controls pin that enabled siblings render byte-identically in kind.
 
+func assertNoBareInterfaceLine19255(t *testing.T, got string) {
+	t.Helper()
+	for _, line := range strings.Split(got, "\n") {
+		if strings.TrimSpace(line) == "interface" {
+			t.Fatalf("rendered bare nameless interface line (#19255):\n%s", got)
+		}
+	}
+}
+
 func TestOSPFInterfaceDisableRendersNothing16572(t *testing.T) {
 	m := New()
 	ospf := &config.OSPFConfig{Areas: []*config.OSPFArea{{ID: "0.0.0.0", Interfaces: []*config.OSPFInterface{
@@ -19,6 +28,7 @@ func TestOSPFInterfaceDisableRendersNothing16572(t *testing.T) {
 		{Name: "ge-0/0/1.0", Disable: true},
 	}}}}
 	got := m.generateProtocols(ospf, nil, nil, nil, nil, "", 0, nil, nil)
+	assertNoBareInterfaceLine19255(t, got)
 	if strings.Contains(got, "ge-0/0/1.0") {
 		t.Fatalf("disabled OSPF interface rendered:\n%s", got)
 	}
@@ -30,8 +40,23 @@ func TestOSPFInterfaceDisableRendersNothing16572(t *testing.T) {
 	// interface either.
 	ospf.Areas[0].Interfaces[1].Passive = true
 	got = m.generateProtocols(ospf, nil, nil, nil, nil, "", 0, nil, nil)
+	assertNoBareInterfaceLine19255(t, got)
 	if strings.Contains(got, "ge-0/0/1.0") {
 		t.Fatalf("disabled+passive OSPF interface rendered:\n%s", got)
+	}
+	// #19255: disabled in one area and enabled in another must render
+	// exactly one interface block (no bare `interface ` and no duplicate).
+	multi := &config.OSPFConfig{Areas: []*config.OSPFArea{
+		{ID: "0.0.0.0", Interfaces: []*config.OSPFInterface{{Name: "ge-0/0/1.0", Disable: true}}},
+		{ID: "0.0.0.1", Interfaces: []*config.OSPFInterface{{Name: "ge-0/0/1.0", Cost: 15}}},
+	}}
+	got = m.generateProtocols(multi, nil, nil, nil, nil, "", 0, nil, nil)
+	assertNoBareInterfaceLine19255(t, got)
+	if n := strings.Count(got, "\ninterface ge-0/0/1.0\n"); n != 1 {
+		t.Fatalf("disabled+enabled across areas rendered %d interface blocks; want 1:\n%s", n, got)
+	}
+	if !strings.Contains(got, " ip ospf area 0.0.0.1\n") || !strings.Contains(got, " ip ospf cost 15\n") {
+		t.Fatalf("enabled area missing after disabled earlier area:\n%s", got)
 	}
 }
 
@@ -57,6 +82,7 @@ func TestOSPF3DisableRendersNothing16572(t *testing.T) {
 		{Name: "ge-0/0/1.0", Disable: true},
 	}}}}
 	got := m.generateProtocols(nil, v3, nil, nil, nil, "", 0, nil, nil)
+	assertNoBareInterfaceLine19255(t, got)
 	if strings.Contains(got, "ge-0/0/1.0") {
 		t.Fatalf("disabled OSPFv3 interface rendered:\n%s", got)
 	}
@@ -76,6 +102,7 @@ func TestISISDisableRendersNothing16572(t *testing.T) {
 		{Name: "ge-0-0-1", Disable: true},
 	}}
 	got := m.generateProtocols(nil, nil, nil, nil, isis, "", 0, nil, nil)
+	assertNoBareInterfaceLine19255(t, got)
 	if strings.Contains(got, "ge-0-0-1") {
 		t.Fatalf("disabled IS-IS interface rendered:\n%s", got)
 	}

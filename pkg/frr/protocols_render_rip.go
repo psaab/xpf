@@ -108,6 +108,11 @@ func (m *Manager) renderRIP16125(b *strings.Builder, rip *config.RIPConfig, vrfS
 				if contested16625[iface] {
 					continue
 				}
+				if !validFRRInterfaceOperand(iface) {
+					slog.Warn("frr: omitting RIP interface with an unrenderable name (#19255)",
+						"interface", sanitizeFRRValue(iface))
+					continue
+				}
 				enrolled16625 = append(enrolled16625, iface)
 			}
 			// Any enrolled interface at all? If every interface is
@@ -146,7 +151,7 @@ func (m *Manager) renderRIP16125(b *strings.Builder, rip *config.RIPConfig, vrfS
 					fmt.Fprintf(b, " network %s\n", iface)
 				}
 				for _, iface := range rip.Passive {
-					if contested16625[iface] {
+					if contested16625[iface] || !validFRRInterfaceOperand(iface) {
 						continue
 					}
 					fmt.Fprintf(b, " passive-interface %s\n", iface)
@@ -176,6 +181,9 @@ func (m *Manager) renderRIP16125(b *strings.Builder, rip *config.RIPConfig, vrfS
 			}
 			if rip.AuthKey.Reveal() != "" {
 				for _, iface := range authIfaces16625 {
+					if !validFRRInterfaceOperand(iface) {
+						continue
+					}
 					fmt.Fprintf(b, "interface %s\n", iface)
 					// #9105: an ABSENT type is not `unrecognized`, so this warning could not
 					// fire for it -- and it renders the key in CLEARTEXT exactly as a

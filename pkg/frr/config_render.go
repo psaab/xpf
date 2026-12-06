@@ -131,23 +131,13 @@ func (m *Manager) generateInterfaceSettings(fc *FullConfig) string {
 	// must not suppress the generated point-to-point line.
 	ospfNetworkType := make(map[string]bool)
 	collectNetworkTypes := func(ospf *config.OSPFConfig) {
-		if ospf == nil {
+		if ospf == nil || ospf.Disable {
 			return
 		}
-		firstAreaByInterface := make(map[string]string)
-		for _, area := range ospf.Areas {
-			areaKey := ospfAreaIdentity11400(area.ID)
-			for _, iface := range area.Interfaces {
-				firstArea, seen := firstAreaByInterface[iface.Name]
-				if seen && firstArea != areaKey {
-					continue
-				}
-				if !seen {
-					firstAreaByInterface[iface.Name] = areaKey
-				}
-				if iface.NetworkType != "" {
-					ospfNetworkType[iface.Name] = true
-				}
+		rendered, _, _ := collectOSPFv2Interfaces19255(ospf, false)
+		for name, state := range rendered {
+			if state.settings.NetworkType != "" {
+				ospfNetworkType[name] = true
 			}
 		}
 	}
