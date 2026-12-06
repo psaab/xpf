@@ -152,8 +152,8 @@ func (d *Daemon) runGuardedSurfaceADDNSReconcile(ctx context.Context) {
 	if d.surfaceA.mgr == nil {
 		return
 	}
-	d.ddnsResetMu.Lock()
-	defer d.ddnsResetMu.Unlock()
+	d.ddnsResetMu.RLock()
+	defer d.ddnsResetMu.RUnlock()
 	if d.isResetting() {
 		return
 	}

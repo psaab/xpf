@@ -178,9 +178,6 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 	if want {
 		added := d.addDirectVIPs(rgID)
 		d.addDirectStableLinkLocal(rgID)
-		if !prev && !d.directVIPShuttingDown.Load() {
-			d.applyRethServicesForRG(rgID)
-		}
 		d.directVIPOwned[rgID] = true
 		var fastEpoch uint64
 		if !prev {
@@ -189,7 +186,10 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 			fastEpoch = d.bumpDirectVIPEpoch19050(rgID)
 		}
 		announce := !prev || added > 0
-		cfg := d.store.ActiveConfig()
+		var cfg *config.Config
+		if d.store != nil {
+			cfg = d.store.ActiveConfig()
+		}
 		d.directVIPMu.Unlock()
 		if !prev && !d.directVIPShuttingDown.Load() {
 			d.triggerFRRFastInstall19050(rgID, fastEpoch)
@@ -204,6 +204,14 @@ func (d *Daemon) applyDirectVIPOwnershipWith(rgID int, wantFn func(int) bool, re
 				go d.forceProbeNeighbors(cfg)
 				go d.resolveNeighbors(cfg) // covers cold/missing
 			}
+		}
+		// #19268: drive per-RG RETH services AFTER releasing directVIPMu,
+		// triggering FRR fast-install, and emitting the first takeover GARP/NA
+		// (matching the demotion arm's unlock-before-clearRethServicesForRG).
+		// Gate on the promotion epoch so a racing demotion or shutdown cannot
+		// start a stale service apply after ownership moved.
+		if !prev && !d.directVIPShuttingDown.Load() && d.directVIPEpoch19050(rgID) == fastEpoch {
+			d.applyRethServicesForRGWithEpoch(rgID, fastEpoch)
 		}
 		return
 	}

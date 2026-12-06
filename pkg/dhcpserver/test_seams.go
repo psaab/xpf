@@ -112,3 +112,12 @@ func (m *Manager) ApplyFailedForTesting() bool {
 	defer m.retryMu.Unlock()
 	return m.applyFailed
 }
+
+// HasPendingPreSeedForTesting reports whether pendingAsync currently carries a
+// queued takeover preApply callback (#19268). Used by cross-package tests to
+// synchronize deterministically without sleep.
+func (m *Manager) HasPendingPreSeedForTesting() bool {
+	m.asyncMu.Lock()
+	defer m.asyncMu.Unlock()
+	return m.pendingAsync != nil && m.pendingAsync.preApply != nil && len(m.pendingAsync.preSeedRGs) > 0
+}

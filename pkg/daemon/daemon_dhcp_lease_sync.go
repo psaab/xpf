@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -98,6 +99,13 @@ type dhcpLeaseSyncState struct {
 	// and join it: an unapplied generation would otherwise be waited on
 	// forever, and a fixture that exits first strands a live waiter.
 	seedWG sync.WaitGroup
+
+	// enqueueMu serializes (nextDHCPLeaseApplyAuthority, ApplyAsync*) under
+	// ddnsResetMu.RLock() so concurrent HA callers cannot invert
+	// authority.Generation against dhcpserver.Manager.applyGen (#19268). It is
+	// a short leaf-side enqueue mutex — never held by pre-seeding or across
+	// dhcpserver.Manager.mu.
+	enqueueMu sync.Mutex
 }
 
 // dhcpLeaseSyncEnabled reports whether #2239 lease sync is configured for this
@@ -416,6 +424,48 @@ func (d *Daemon) nudgeDHCPLeaseSync() {
 	}
 }
 
+func (d *Daemon) clearPendingDHCPPreSeed(rgID int) {
+	if async, ok := d.dhcpServer.(dhcpAsyncPreSeeder); ok {
+		async.PrunePendingPreSeedRG(rgID)
+	}
+}
+
+// runPendingDHCPPreSeed executes the coalesced takeover memfile pre-seed on
+// dhcpServer's singleton applyAsyncWorker (or ahead of a superseding non-clear
+// sync apply) immediately before m.apply (#19268). rgIDs is the exact
+// request-scoped set of promoted RGs carried on that request (never a global
+// shared map), and applyGen is passed through to withQuiescedPreSeedForGen so
+// supersession is checked under dhcpserver.Manager.mu before dhcp-disable.
+func (d *Daemon) runPendingDHCPPreSeed(applyGen uint64, rgIDs []int) {
+	ctx := d.applyCancelCtx()
+	if d.directVIPShuttingDown.Load() || d.isResetting() || ctx.Err() != nil || len(rgIDs) == 0 {
+		return
+	}
+	pending := make(map[int]bool, len(rgIDs))
+	for _, rgID := range rgIDs {
+		pending[rgID] = true
+	}
+	masters := d.snapshotRethMasterState()
+	anyPendingActive := false
+	for rgID := range pending {
+		if masters[rgID] {
+			anyPendingActive = true
+			break
+		}
+	}
+	if !anyPendingActive {
+		return
+	}
+	stillMastering := false
+	for otherRG, isMaster := range masters {
+		if isMaster && !pending[otherRG] {
+			stillMastering = true
+			break
+		}
+	}
+	d.preSeedDHCPLeaseMemfileCtxGen(ctx, applyGen, stillMastering)
+}
+
 // preSeedDHCPLeaseMemfile writes leases into the Kea memfile CSV(s) BEFORE Kea
 // is (re)started on takeover (#2239 Q3, the dup-alloc-window closer per SMR
 // NIT-1). Pre-seeding the memfile means the just-started Kea loads the in-use
@@ -437,22 +487,34 @@ func (d *Daemon) nudgeDHCPLeaseSync() {
 // generations, because a retained generation would resurrect state=2
 // rows on the Kea reload; declined rows are preserved with state=1.
 //
-// Called from the MASTER-takeover path BEFORE dhcpServer.ApplyAsync(start).
-// The VRRP event loop holds no applySem, so factory reset cannot block this
-// direct memfile writer by gate alone: it observes the reset generation AND
-// crosses ddnsResetMu, which factoryReset holds across the wipe and its
-// post-wipe lease verification. A resetting check alone cannot close the
-// race — a pre-seed already inside its write could land after the wipe's
-// final stat — but mutual exclusion with the wipe can: a pre-seed ordered
-// before the wipe has its output erased by it, and one ordered after aborts
-// on the still-set reset bit (success path) or correctly re-seeds for the
-// retained config (failed-reset path, bit cleared).
+// In production, runPendingDHCPPreSeed invokes this on dhcpServer's singleton
+// applyAsyncWorker immediately before m.apply (#19268) so HA event loops never
+// block on dhcpserver.Manager.mu or systemctl. The worker holds no applySem,
+// so factory reset cannot block this direct memfile writer by gate alone: it
+// observes the reset generation AND takes ddnsResetMu.RLock, which
+// factoryReset locks exclusively across the wipe and its post-wipe lease
+// verification. A resetting check alone cannot close the race — a pre-seed
+// already inside its write could land after the wipe's final stat — but mutual
+// exclusion with the wipe can: a pre-seed ordered before the wipe has its
+// output erased by it, and one ordered after aborts on the still-set reset bit
+// (success path) or correctly re-seeds for the retained config (failed-reset
+// path, bit cleared).
 func (d *Daemon) preSeedDHCPLeaseMemfile(stillMastering bool) {
-	if d.isResetting() {
+	d.preSeedDHCPLeaseMemfileCtxGen(d.applyCancelCtx(), 0, stillMastering)
+}
+
+func (d *Daemon) preSeedDHCPLeaseMemfileCtxGen(parentCtx context.Context, applyGen uint64, stillMastering bool) {
+	if d.isResetting() || d.directVIPShuttingDown.Load() {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
 		return
 	}
 	ss := d.getSessionSync()
-	if ss == nil || d.dhcpServer == nil {
+	if ss == nil || d.dhcpServer == nil || d.store == nil {
 		return
 	}
 	cc := d.clusterConfig()
@@ -460,13 +522,14 @@ func (d *Daemon) preSeedDHCPLeaseMemfile(stillMastering bool) {
 		return
 	}
 	cfg := d.store.ActiveConfig()
-	ctx, cancel := context.WithTimeout(context.Background(), dhcpLeaseReadTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, dhcpLeaseReadTimeout)
 	defer cancel()
 	now := time.Now()
-	d.ddnsResetMu.Lock()
-	defer d.ddnsResetMu.Unlock()
+	d.ddnsResetMu.RLock()
+	defer d.ddnsResetMu.RUnlock()
+	asyncPreSeeder, hasGenGuard := d.dhcpServer.(dhcpAsyncPreSeeder)
 	for _, family := range []int{4, 6} {
-		if d.isResetting() {
+		if d.isResetting() || d.directVIPShuttingDown.Load() || ctx.Err() != nil {
 			return
 		}
 		var snapshot dhcpserver.LeaseSyncSnapshot
@@ -480,13 +543,23 @@ func (d *Daemon) preSeedDHCPLeaseMemfile(stillMastering bool) {
 		}
 		authority := d.dhcpLeaseAuthority(cfg, family)
 		var err error
-		if family == 4 {
+		if hasGenGuard && applyGen != 0 {
+			if family == 4 {
+				err = asyncPreSeeder.PreSeedMemfileMerged4WithAuthorityForGen(ctx, applyGen, snapshot, now, stillMastering, authority)
+			} else {
+				err = asyncPreSeeder.PreSeedMemfileMerged6WithAuthorityForGen(ctx, applyGen, snapshot, now, stillMastering, authority)
+			}
+		} else if family == 4 {
 			err = d.dhcpServer.PreSeedMemfileMerged4WithAuthority(ctx, snapshot, now, stillMastering, authority)
 		} else {
 			err = d.dhcpServer.PreSeedMemfileMerged6WithAuthority(ctx, snapshot, now, stillMastering, authority)
 		}
 		if err != nil {
-			slog.Warn("cluster: DHCP lease memfile pre-seed failed (post-start lease-add is backstop)", "family", family, "err", err)
+			if errors.Is(err, dhcpserver.ErrPreSeedSuperseded) {
+				slog.Debug("cluster: DHCP lease memfile pre-seed skipped (superseded)", "family", family, "err", err)
+			} else {
+				slog.Warn("cluster: DHCP lease memfile pre-seed failed (post-start lease-add is backstop)", "family", family, "err", err)
+			}
 		} else {
 			peerCount := len(dhcpserver.PeerLeasesForAuthority(snapshot, family, authority))
 			slog.Info("cluster: DHCP leases pre-seeded into memfile before Kea start", "family", family, "count", peerCount)
@@ -902,18 +975,43 @@ func (d *Daemon) nextDHCPLeaseApplyAuthority(cfg *config.Config, masterState ...
 // must keep their tail pending when resetFenced is true; a zero generation
 // caused by a missing DHCP applier is not itself a reset-fenced skip.
 func (d *Daemon) enqueueDHCPApplyWithAuthorityState(cfg *config.DHCPServerConfig, reason string, fullCfg *config.Config, masters map[int]bool) (generation uint64, resetFenced bool) {
-	d.ddnsResetMu.Lock()
-	defer d.ddnsResetMu.Unlock()
+	return d.enqueueDHCPApplyWithPreSeedAndAuthorityState(cfg, reason, fullCfg, masters, false, 0, 0)
+}
+
+func (d *Daemon) enqueueDHCPApplyWithPreSeedAndAuthorityState(
+	cfg *config.DHCPServerConfig,
+	reason string,
+	fullCfg *config.Config,
+	masters map[int]bool,
+	wantPreSeed bool,
+	preSeedRG int,
+	expectedEpoch uint64,
+) (generation uint64, resetFenced bool) {
+	d.ddnsResetMu.RLock()
+	defer d.ddnsResetMu.RUnlock()
+	d.dhcpLeaseSync.enqueueMu.Lock()
+	defer d.dhcpLeaseSync.enqueueMu.Unlock()
 	if d.isResetting() {
 		return 0, true
 	}
-	if d.dhcpServer == nil {
+	if d.directVIPShuttingDown.Load() || d.dhcpServer == nil {
+		return 0, false
+	}
+	if expectedEpoch != 0 && d.directVIPEpoch19050(preSeedRG) != expectedEpoch {
 		return 0, false
 	}
 	if cfg == nil {
 		fullCfg = nil
 	}
 	authority := d.nextDHCPLeaseApplyAuthority(fullCfg, masters)
-	d.dhcpServer.ApplyAsyncWithLeaseAuthority(cfg, reason, authority)
+	var preApply dhcpserver.PreSeedFunc
+	if wantPreSeed {
+		preApply = d.runPendingDHCPPreSeed
+	}
+	if async, ok := d.dhcpServer.(dhcpAsyncPreSeeder); ok {
+		async.ApplyAsyncWithPreSeedAndLeaseAuthority(cfg, reason, authority, preApply, preSeedRG)
+	} else {
+		d.dhcpServer.ApplyAsyncWithLeaseAuthority(cfg, reason, authority)
+	}
 	return authority.Generation, false
 }

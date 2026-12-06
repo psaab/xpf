@@ -168,7 +168,10 @@ type Manager struct {
 	// whose apply body ran (guarded by mu). Set even when the apply
 	// errored: the newest state was ATTEMPTED, and replaying an older
 	// state over a failed newer one would regress desired state.
-	lastAppliedGen uint64
+	// lastAppliedGenAtomic mirrors lastAppliedGen for lock-free supersession
+	// checks in applyAsyncWorker before invoking an async preApply hook.
+	lastAppliedGen       uint64
+	lastAppliedGenAtomic atomic.Uint64
 	// shuttingDown latches at daemon shutdown (#6787). Once set, EVERY
 	// applier — sync Apply, ApplyClusterCommit, and the async worker —
 	// coerces its desired state to nil, so no late caller can restart Kea
@@ -228,6 +231,14 @@ type Manager struct {
 	asyncMu      sync.Mutex
 	pendingAsync *asyncApplyReq
 	asyncNotify  chan struct{}
+	// In-flight async apply tracking (#19268), guarded by asyncMu. Allows a
+	// racing non-clear sync ApplyClusterCommit (restartInactive=false) to wait
+	// for an already-popped preApply CSV write and promote restartInactive=true
+	// so Kea neither starts ahead of the pre-seed nor stays permanently stopped
+	// when the sync commit supersedes the in-flight async request.
+	inFlightAsyncGen       uint64
+	inFlightAsyncWantStart bool
+	inFlightPreSeedDone    chan struct{}
 	// asyncWorkerStarts counts worker goroutine launches; tests assert
 	// the sync.Once keeps it at 1 across ApplyAsync bursts.
 	asyncWorkerStarts atomic.Int32
@@ -309,15 +320,28 @@ func (m *Manager) LeaseAuthorityResult(family int) (generation uint64, scopes []
 	return r.generation, append([]LeaseScopeAuthority(nil), r.scopes...), r.applied
 }
 
+// PreSeedFunc runs takeover lease memfile pre-seeding on applyAsyncWorker (or
+// ahead of a superseding non-clear sync apply) for the exact coalesced set of
+// promoted RG IDs bound to that request, receiving the apply generation so
+// withQuiescedPreSeedForGen can verify non-supersession under m.mu before
+// issuing dhcp-disable (#19268).
+type PreSeedFunc func(applyGen uint64, rgIDs []int)
+
 // asyncApplyReq is one desired DHCP-server state for the ApplyAsync
 // worker. gen orders it against every other applier (sync and async);
 // reason is logging context only (which VRRP transition asked).
 // Lease authority is optional for compatibility with callers outside HA DHCP.
+// preApply and preSeedRGs, when non-nil/non-empty, run on applyAsyncWorker
+// immediately before m.apply (or ahead of a superseding non-clear sync apply)
+// so takeover lease pre-seeding executes off HA event loops without blocking
+// on m.mu or systemctl (#19268).
 type asyncApplyReq struct {
-	gen       uint64
-	cfg       *config.DHCPServerConfig
-	reason    string
-	authority *LeaseApplyAuthority
+	gen        uint64
+	cfg        *config.DHCPServerConfig
+	reason     string
+	authority  *LeaseApplyAuthority
+	preApply   PreSeedFunc
+	preSeedRGs map[int]struct{}
 }
 
 // New creates a new DHCP server manager.
@@ -345,7 +369,7 @@ func New() *Manager {
 // mean the request was superseded by a newer applier (gen ordering);
 // being superseded is not a failure — the newer desired state won.
 func (m *Manager) Apply(cfg *config.DHCPServerConfig) error {
-	return m.apply(m.applyGen.Add(1), cfg, true)
+	return m.applySyncWithPendingPreSeed(cfg, true)
 }
 
 // ApplyWithLeaseAuthority is the standalone synchronous counterpart to
@@ -353,7 +377,7 @@ func (m *Manager) Apply(cfg *config.DHCPServerConfig) error {
 // family's config/reconcile branch succeeds, so a config commit cannot leave
 // a stale proof from the previous generation.
 func (m *Manager) ApplyWithLeaseAuthority(cfg *config.DHCPServerConfig, authority LeaseApplyAuthority) error {
-	return m.apply(m.applyGen.Add(1), cfg, true, &authority)
+	return m.applySyncWithPendingPreSeed(cfg, true, &authority)
 }
 
 // ApplyClusterCommit reconciles for a cluster-mode config commit
@@ -368,28 +392,92 @@ func (m *Manager) ApplyWithLeaseAuthority(cfg *config.DHCPServerConfig, authorit
 // cleared exactly as in Apply. Fail-closed like Apply: generate/restart/stop
 // failures are returned so the commit surfaces them.
 func (m *Manager) ApplyClusterCommit(cfg *config.DHCPServerConfig) error {
-	return m.apply(m.applyGen.Add(1), cfg, false)
+	return m.applySyncWithPendingPreSeed(cfg, false)
 }
 
 // ApplyClusterCommitWithLeaseAuthority is the cluster-commit variant that
 // carries the daemon's current lease-authority generation into the worker.
 func (m *Manager) ApplyClusterCommitWithLeaseAuthority(cfg *config.DHCPServerConfig, authority LeaseApplyAuthority) error {
-	return m.apply(m.applyGen.Add(1), cfg, false, &authority)
+	return m.applySyncWithPendingPreSeed(cfg, false, &authority)
+}
+
+// applySyncWithPendingPreSeed allocates gen and coordinates with any older
+// queued or already-popped in-flight async takeover before running m.apply
+// (#19268):
+//   - For a non-clear apply (cfg != nil), if an older async takeover is
+//     already executing preApply, waits for that preApply to finish writing
+//     the CSV before calling m.apply; if an older queued preApply exists,
+//     steals and runs it under this caller's gen; and if either an older
+//     pending or in-flight non-clear async apply exists, promotes
+//     restartInactive to true so Kea is never left stopped when this sync
+//     commit supersedes the async start.
+//   - For a clear apply (cfg == nil) or shutdown, drops any older queued
+//     preApply without waiting on inFlightPreSeedDone (quiesceDHCPForReset
+//     holds ddnsResetMu.Lock while calling Apply(nil), so clear must never
+//     wait on a preApply that takes ddnsResetMu.RLock).
+func (m *Manager) applySyncWithPendingPreSeed(cfg *config.DHCPServerConfig, restartInactive bool, authority ...*LeaseApplyAuthority) error {
+	gen := m.applyGen.Add(1)
+	if cfg == nil || m.shuttingDown.Load() {
+		m.dropPendingPreSeed(gen)
+		return m.apply(gen, cfg, restartInactive, authority...)
+	}
+	preApply, rgIDs, waitPreSeed, wantStart := m.stealPendingOrInFlightPreSeed(gen)
+	if waitPreSeed != nil {
+		<-waitPreSeed
+	}
+	if wantStart {
+		restartInactive = true
+	}
+	if preApply != nil && !m.shuttingDown.Load() {
+		preApply(gen, rgIDs)
+	}
+	return m.apply(gen, cfg, restartInactive, authority...)
 }
 
 // ApplyAsyncWithLeaseAuthority is the HA transition entry point. The
 // authority payload is copied into the request and published only when the
 // corresponding family reaches its exact successful apply branch.
 func (m *Manager) ApplyAsyncWithLeaseAuthority(cfg *config.DHCPServerConfig, reason string, authority LeaseApplyAuthority) {
+	m.ApplyAsyncWithPreSeedAndLeaseAuthority(cfg, reason, authority, nil, 0)
+}
+
+// ApplyAsyncWithPreSeedAndLeaseAuthority is the HA takeover entry point whose
+// optional preApply hook and scoped preSeedRG run on the singleton
+// applyAsyncWorker immediately before m.apply (#19268). Running takeover
+// memfile pre-seeding on the worker keeps direct-mode VIP takeover,
+// watchClusterEvents, VRRP handlers, and the reconcile loop off m.mu and
+// systemctl while preserving pre-seed-before-restart ordering.
+func (m *Manager) ApplyAsyncWithPreSeedAndLeaseAuthority(cfg *config.DHCPServerConfig, reason string, authority LeaseApplyAuthority, preApply PreSeedFunc, preSeedRG int) {
 	cp := authority
 	cp.Scopes4 = append([]LeaseScopeAuthority(nil), authority.Scopes4...)
 	cp.Scopes6 = append([]LeaseScopeAuthority(nil), authority.Scopes6...)
+	var rgs map[int]struct{}
+	if preApply != nil {
+		rgs = map[int]struct{}{preSeedRG: {}}
+	}
 	m.enqueueAsync(&asyncApplyReq{
-		gen:       m.applyGen.Add(1),
-		cfg:       cfg,
-		reason:    reason,
-		authority: &cp,
+		gen:        m.applyGen.Add(1),
+		cfg:        cfg,
+		reason:     reason,
+		authority:  &cp,
+		preApply:   preApply,
+		preSeedRGs: rgs,
 	})
+}
+
+// PrunePendingPreSeedRG removes rgID from any queued async takeover pre-seed
+// request so a rapid promote->demote skips pre-seeding that RG without touching
+// Kea (#19268).
+func (m *Manager) PrunePendingPreSeedRG(rgID int) {
+	m.asyncMu.Lock()
+	if m.pendingAsync != nil {
+		delete(m.pendingAsync.preSeedRGs, rgID)
+		if len(m.pendingAsync.preSeedRGs) == 0 {
+			m.pendingAsync.preApply = nil
+			m.pendingAsync.preSeedRGs = nil
+		}
+	}
+	m.asyncMu.Unlock()
 }
 
 // apply is the shared reconcile body for every applier (sync Apply,
@@ -487,6 +575,7 @@ func (m *Manager) apply(gen uint64, cfg *config.DHCPServerConfig, restartInactiv
 	m.publishLeaseAuthority(6, auth, err6 == nil && applied6)
 
 	m.lastAppliedGen = gen
+	m.lastAppliedGenAtomic.Store(gen)
 	err := errors.Join(errs...)
 	// #6535: remember whether a completed apply converged, so a
 	// converger can re-drive it. lastAppliedGen deliberately still advances
@@ -517,7 +606,11 @@ func (m *Manager) publishLeaseAuthority(family int, authority *LeaseApplyAuthori
 	}
 	m.authorityMu.Lock()
 	defer m.authorityMu.Unlock()
-	m.authorityResults[authorityResultIndex(family)] = leaseAuthorityResult{
+	idx := authorityResultIndex(family)
+	if authority.Generation < m.authorityResults[idx].generation {
+		return
+	}
+	m.authorityResults[idx] = leaseAuthorityResult{
 		generation: authority.Generation,
 		scopes:     cp,
 		applied:    applied,
@@ -602,7 +695,9 @@ func (m *Manager) ClaimApplyRetry(now time.Time) bool {
 // means they are still serving and the operator needs to know.
 func (m *Manager) Shutdown() error {
 	m.shuttingDown.Store(true)
-	return m.apply(m.applyGen.Add(1), nil, true)
+	gen := m.applyGen.Add(1)
+	m.dropPendingPreSeed(gen)
+	return m.apply(gen, nil, true)
 }
 
 // ApplyAsync enqueues an authoritative Apply for cfg and returns
@@ -640,6 +735,62 @@ func (m *Manager) ApplyAsync(cfg *config.DHCPServerConfig, reason string) {
 // order and reach this mutex in the other; an unconditional overwrite
 // would let the older gen replace the newer one, and with the newer
 // gen never applied the lastAppliedGen check could not save it.
+func mergePreSeedRGs(dst, src map[int]struct{}) map[int]struct{} {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[int]struct{}, len(src))
+	}
+	for rg := range src {
+		dst[rg] = struct{}{}
+	}
+	return dst
+}
+
+func sortedPreSeedRGIDs(rgs map[int]struct{}) []int {
+	if len(rgs) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(rgs))
+	for rg := range rgs {
+		out = append(out, rg)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func (m *Manager) stealPendingOrInFlightPreSeed(gen uint64) (preApply PreSeedFunc, rgIDs []int, waitPreSeed <-chan struct{}, wantStart bool) {
+	m.asyncMu.Lock()
+	defer m.asyncMu.Unlock()
+	if m.inFlightAsyncWantStart && m.inFlightAsyncGen < gen {
+		wantStart = true
+		waitPreSeed = m.inFlightPreSeedDone
+	}
+	if m.pendingAsync != nil && m.pendingAsync.gen < gen {
+		if m.pendingAsync.cfg != nil {
+			wantStart = true
+		}
+		if m.pendingAsync.preApply != nil && len(m.pendingAsync.preSeedRGs) > 0 {
+			preApply = m.pendingAsync.preApply
+			rgIDs = sortedPreSeedRGIDs(m.pendingAsync.preSeedRGs)
+			// The queued async request is superseded by gen; clear the slot so
+			// applyAsyncWorker cannot run m.apply(oldGen) ahead of our preApply+m.apply.
+			m.pendingAsync = nil
+		}
+	}
+	return preApply, rgIDs, waitPreSeed, wantStart
+}
+
+func (m *Manager) dropPendingPreSeed(gen uint64) {
+	m.asyncMu.Lock()
+	if m.pendingAsync != nil && m.pendingAsync.gen < gen {
+		m.pendingAsync.preApply = nil
+		m.pendingAsync.preSeedRGs = nil
+	}
+	m.asyncMu.Unlock()
+}
+
 func (m *Manager) enqueueAsync(req *asyncApplyReq) {
 	m.asyncOnce.Do(func() {
 		m.asyncNotify = make(chan struct{}, 1)
@@ -648,7 +799,29 @@ func (m *Manager) enqueueAsync(req *asyncApplyReq) {
 	})
 	m.asyncMu.Lock()
 	if m.pendingAsync == nil || req.gen > m.pendingAsync.gen {
+		if req.cfg == nil {
+			req.preApply = nil
+			req.preSeedRGs = nil
+		} else if m.pendingAsync != nil && len(m.pendingAsync.preSeedRGs) > 0 {
+			// Latest-wins coalescing (#19268): merge any older pending takeover
+			// RG set into the newer non-clear request so a DHCP-less RG
+			// promotion or sibling RG demotion does not drop pending takeover
+			// pre-seeding, while keeping pre-seed RGs strictly scoped to this
+			// request.
+			req.preSeedRGs = mergePreSeedRGs(req.preSeedRGs, m.pendingAsync.preSeedRGs)
+			if req.preApply == nil {
+				req.preApply = m.pendingAsync.preApply
+			}
+		}
 		m.pendingAsync = req
+	} else if req.preApply != nil && len(req.preSeedRGs) > 0 && m.pendingAsync.cfg != nil {
+		// Preempted takeover producer reached asyncMu after a newer non-clear
+		// producer; merge its RG set and preserve its preApply hook on the
+		// winning pending slot.
+		m.pendingAsync.preSeedRGs = mergePreSeedRGs(m.pendingAsync.preSeedRGs, req.preSeedRGs)
+		if m.pendingAsync.preApply == nil {
+			m.pendingAsync.preApply = req.preApply
+		}
 	}
 	m.asyncMu.Unlock()
 	// Non-blocking wake: a token already in flight covers this set
@@ -669,11 +842,45 @@ func (m *Manager) applyAsyncWorker() {
 		m.asyncMu.Lock()
 		req := m.pendingAsync
 		m.pendingAsync = nil
+		var preSeedDone chan struct{}
+		runPreApply := false
+		var rgIDs []int
+		if req != nil {
+			if req.cfg != nil && !m.shuttingDown.Load() {
+				m.inFlightAsyncGen = req.gen
+				m.inFlightAsyncWantStart = true
+			}
+			if req.preApply != nil && len(req.preSeedRGs) > 0 && !m.shuttingDown.Load() && req.gen > m.lastAppliedGenAtomic.Load() {
+				runPreApply = true
+				rgIDs = sortedPreSeedRGIDs(req.preSeedRGs)
+				preSeedDone = make(chan struct{})
+				m.inFlightPreSeedDone = preSeedDone
+			}
+		}
 		m.asyncMu.Unlock()
 		if req == nil {
 			continue
 		}
-		if err := m.apply(req.gen, req.cfg, true, req.authority); err != nil {
+		if runPreApply {
+			func() {
+				defer func() {
+					m.asyncMu.Lock()
+					if m.inFlightPreSeedDone == preSeedDone {
+						m.inFlightPreSeedDone = nil
+					}
+					m.asyncMu.Unlock()
+					close(preSeedDone)
+				}()
+				req.preApply(req.gen, rgIDs)
+			}()
+		}
+		err := m.apply(req.gen, req.cfg, true, req.authority)
+		m.asyncMu.Lock()
+		if m.inFlightAsyncGen == req.gen {
+			m.inFlightAsyncWantStart = false
+		}
+		m.asyncMu.Unlock()
+		if err != nil {
 			slog.Warn("async DHCP server apply failed",
 				"reason", req.reason, "gen", req.gen, "err", err)
 		}

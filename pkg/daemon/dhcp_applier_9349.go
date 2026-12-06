@@ -71,6 +71,27 @@ type dhcpApplier interface {
 	ApplyFailedForTesting() bool
 }
 
+// dhcpAsyncPreSeeder is implemented by *dhcpserver.Manager so HA takeover
+// paths can run takeover memfile pre-seeding on the manager's singleton
+// applyAsyncWorker immediately before m.apply, keeping direct-mode VIP
+// takeover, watchClusterEvents, VRRP handlers, and the reconcile loop off
+// dhcpserver.Manager.mu and systemctl (#19268).
+type dhcpAsyncPreSeeder interface {
+	ApplyAsyncWithPreSeedAndLeaseAuthority(
+		cfg *config.DHCPServerConfig,
+		reason string,
+		authority dhcpserver.LeaseApplyAuthority,
+		preApply dhcpserver.PreSeedFunc,
+		preSeedRG int,
+	)
+	PrunePendingPreSeedRG(rgID int)
+	PreSeedMemfileMerged4WithAuthorityForGen(ctx context.Context, applyGen uint64, peer dhcpserver.LeaseSyncSnapshot, now time.Time, stillMastering bool, authority dhcpserver.LeaseSyncAuthority) error
+	PreSeedMemfileMerged6WithAuthorityForGen(ctx context.Context, applyGen uint64, peer dhcpserver.LeaseSyncSnapshot, now time.Time, stillMastering bool, authority dhcpserver.LeaseSyncAuthority) error
+}
+
 // The production implementation must satisfy it. A signature drift here is a
 // compile error rather than a silently unimplemented interface.
-var _ dhcpApplier = (*dhcpserver.Manager)(nil)
+var (
+	_ dhcpApplier        = (*dhcpserver.Manager)(nil)
+	_ dhcpAsyncPreSeeder = (*dhcpserver.Manager)(nil)
+)

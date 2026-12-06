@@ -520,8 +520,20 @@ type rethServicesEdgeStatus struct {
 // and is a no-op. Pending tails remain claimable after the previous attempt
 // has finished.
 func (d *Daemon) beginRethServicesEdge(rgID int, active bool) (generation, staleCompletions uint64, claim bool) {
+	return d.beginRethServicesEdgeWithEpoch(rgID, active, 0)
+}
+
+// beginRethServicesEdgeWithEpoch atomically checks an optional direct-mode
+// #19050 promotion epoch under rethServicesMu before claiming the edge, so a
+// racing demotion or shutdown after directVIPMu.Unlock() cannot leave a stale
+// promotion poisoning rethServices[rgID].active (#19268). Lock order is
+// rethServicesMu -> directVIPEpochMu (leaf lock).
+func (d *Daemon) beginRethServicesEdgeWithEpoch(rgID int, active bool, expectedEpoch uint64) (generation, staleCompletions uint64, claim bool) {
 	d.rethServicesMu.Lock()
 	defer d.rethServicesMu.Unlock()
+	if expectedEpoch != 0 && (d.directVIPShuttingDown.Load() || d.directVIPEpoch19050(rgID) != expectedEpoch) {
+		return 0, 0, false
+	}
 	if d.rethServices == nil {
 		d.rethServices = make(map[int]rethServicesEdgeStatus)
 	}
@@ -596,6 +608,9 @@ func (d *Daemon) driveRethServicesEdge(rgID int, tr rgTransition, noRethVRRP boo
 // ownership edge still runs while degraded so clear's proxy-ARP sweep is not
 // delayed behind config recovery.
 func (d *Daemon) convergeRethServices(rgID int) {
+	if d.directVIPShuttingDown.Load() {
+		return
+	}
 	desired := d.snapshotRethMasterState()[rgID]
 	state := d.rethServicesStateFor(rgID)
 	if desired == state.active && !state.pending {
@@ -2025,10 +2040,14 @@ func (d *Daemon) reconcileRGState() {
 					// activation re-announces.
 					d.clearLegacyNonVIPAnnounce(rgID, tr.ActivationSeq)
 				}
+			} else {
+				// #19268: converge any pending/stale service edge in direct
+				// mode too (e.g. after a racing demotion or failed-reset exit).
+				d.convergeRethServices(rgID)
 			}
 			anyRGChanged = true
-		} else if !noRethVRRP {
-			if !tr.Active {
+		} else {
+			if !noRethVRRP && !tr.Active {
 				// #17052: reconcile deactivation arm — explicitly drop
 				// the claimed activation generation on any pass that
 				// observes the RG inactive, so a deactivation whose
@@ -2037,17 +2056,18 @@ func (d *Daemon) reconcileRGState() {
 				// an inactive RG never re-claims.
 				d.clearLegacyNonVIPAnnounce(rgID, tr.ActivationSeq)
 			}
-			// #16696: level-triggered repair for a service edge no
-			// producer ran — handleClusterEvent's legacy-mode edge
-			// (pre-fix) or a sync-hold mirror refresh whose transition
-			// syncRGSyncHold discarded. No-op once converged.
+			// #16696 / #19268: level-triggered repair for lost, reset-fenced,
+			// or stale-completion service edges in both VRRP and direct modes.
+			// No-op once converged.
 			d.convergeRethServices(rgID)
-			// #17052: same lost-edge repair for the non-VIP announce:
-			// covers sync-hold release and any producer whose edge was
-			// consumed before it could run. No-op once claimed; keyed to
-			// the activation generation, so a steady-state tick at the
-			// same activation never re-sends.
-			d.convergeLegacyNonVIPAnnounce(rgID)
+			if !noRethVRRP {
+				// #17052: same lost-edge repair for the non-VIP announce:
+				// covers sync-hold release and any producer whose edge was
+				// consumed before it could run. No-op once claimed; keyed to
+				// the activation generation, so a steady-state tick at the
+				// same activation never re-sends.
+				d.convergeLegacyNonVIPAnnounce(rgID)
+			}
 		}
 		// Stable link-local: ensure correct on EVERY reconcile tick.
 		// The kernel preserves NODAD addresses across daemon restarts,
@@ -2443,16 +2463,23 @@ func (d *Daemon) reconcileBlackholeRoutes() {
 // transition — these services must only run on the primary to avoid
 // dual-router / dual-DHCP issues.
 func (d *Daemon) applyRethServicesForRG(rgID int) {
-	generation, staleCompletions, claimed := d.beginRethServicesEdge(rgID, true)
+	d.applyRethServicesForRGWithEpoch(rgID, 0)
+}
+
+func (d *Daemon) applyRethServicesForRGWithEpoch(rgID int, expectedEpoch uint64) {
+	generation, staleCompletions, claimed := d.beginRethServicesEdgeWithEpoch(rgID, true, expectedEpoch)
 	if !claimed {
 		return
+	}
+	epochStale := func() bool {
+		return expectedEpoch != 0 && (d.directVIPShuttingDown.Load() || d.directVIPEpoch19050(rgID) != expectedEpoch)
 	}
 	d.bumpIPsecRGOwnershipEpoch(rgID)
 	// The VRRP event loop holds no applySem, so a takeover racing factory
 	// reset would otherwise pre-seed prior leases and enqueue Kea applies
 	// against a half-wiped box. The enqueue is fenced itself; this guard
 	// covers the direct memfile pre-seed and the peer-seed goroutine.
-	if d.isResetting() {
+	if d.isResetting() || d.directVIPShuttingDown.Load() || epochStale() {
 		d.finishRethServicesEdge(rgID, generation, staleCompletions, true)
 		return
 	}
@@ -2471,6 +2498,10 @@ func (d *Daemon) applyRethServicesForRG(rgID int) {
 	// cannot race a concurrent commit/demotion; the state machine already
 	// marked rgID active before this call, so the snapshot includes it.
 	d.reconcileClusterRAServices(fmt.Sprintf("vrrp-master-rg%d", rgID))
+	if epochStale() {
+		d.finishRethServicesEdge(rgID, generation, staleCompletions, true)
+		return
+	}
 	var applyGen uint64
 	resetFenced := false
 	if d.dhcpServer != nil {
@@ -2489,36 +2520,40 @@ func (d *Daemon) applyRethServicesForRG(rgID int) {
 		// periodic converger relies on the edge to re-drive a failed apply.
 		takeoverWork := dhcpTakeoverWorkNeeded(cfg, rgID, masters)
 		if dhcpCfg != nil {
-			if takeoverWork {
-				// #2239 Q3: pre-seed the held peer leases into the Kea
-				// memfile BEFORE the (re)start so Kea loads the in-use
-				// bindings at boot and can never hand an in-use address to
-				// a different client even before the post-start lease-add
-				// seed runs (fully closes the duplicate-allocation window).
-				// Best-effort + fail-open; the post-start seed is the
-				// backstop.
-				//
-				// A later RG can transition while an earlier ApplyAsync restart
-				// still has Kea down. In that window, a peer-only fallback
-				// pre-seed would wipe leases for the already-MASTER RG. Keep the
-				// fallback union and its LFC generations whenever another RG is
-				// still MASTER; only the first/pure-backup takeover may replace
-				// them with the peer set.
-				stillMastering := false
-				for otherRG, isMaster := range masters {
-					if otherRG != rgID && isMaster {
-						stillMastering = true
-						break
+			if _, asyncPreSeed := d.dhcpServer.(dhcpAsyncPreSeeder); asyncPreSeed {
+				// #19268: run the takeover memfile pre-seed on dhcpServer's
+				// singleton applyAsyncWorker immediately before m.apply rather
+				// than inline on the HA event loop. withQuiescedPreSeedForGen
+				// takes m.mu (held across up to 15s systemctl restarts) and may
+				// shell out to systemctl is-active; running it inline stalled
+				// direct-mode takeover, watchClusterEvents, VRRP handlers, and
+				// the 2s reconcile loop behind a sibling RG's Kea restart.
+				applyGen, resetFenced = d.enqueueDHCPApplyWithPreSeedAndAuthorityState(
+					dhcpCfg, fmt.Sprintf("vrrp MASTER rg%d", rgID), cfg, masters, takeoverWork, rgID, expectedEpoch)
+			} else {
+				if takeoverWork && !epochStale() {
+					// Synchronous fallback for test fakes that do not implement
+					// dhcpAsyncPreSeeder (production *dhcpserver.Manager always
+					// takes the async worker branch above).
+					stillMastering := false
+					for otherRG, isMaster := range masters {
+						if otherRG != rgID && isMaster {
+							stillMastering = true
+							break
+						}
 					}
+					d.preSeedDHCPLeaseMemfile(stillMastering)
 				}
-				d.preSeedDHCPLeaseMemfile(stillMastering)
+				if !epochStale() {
+					// ApplyAsync (#1835 F2): Kea reconcile shells out to
+					// systemctl with a 15s bound; running it inline would
+					// block this VRRP event loop. Latest-wins coalescing in
+					// the manager keeps final state correct; failures are
+					// logged by the worker with this reason.
+					applyGen, resetFenced = d.enqueueDHCPApplyWithPreSeedAndAuthorityState(
+						dhcpCfg, fmt.Sprintf("vrrp MASTER rg%d", rgID), cfg, masters, false, rgID, expectedEpoch)
+				}
 			}
-			// ApplyAsync (#1835 F2): Kea reconcile shells out to
-			// systemctl with a 15s bound; running it inline would
-			// block this VRRP event loop. Latest-wins coalescing in
-			// the manager keeps final state correct; failures are
-			// logged by the worker with this reason.
-			applyGen, resetFenced = d.enqueueDHCPApplyWithAuthorityState(dhcpCfg, fmt.Sprintf("vrrp MASTER rg%d", rgID), cfg, masters)
 			if applyGen != 0 {
 				slog.Info("vrrp: DHCP server apply enqueued (MASTER)", "rg", rgID)
 			}
@@ -2535,13 +2570,17 @@ func (d *Daemon) applyRethServicesForRG(rgID int) {
 			// #16854: skipped when this edge moves no DHCP scope.
 			// The seed wait uses applyCancelCtx so daemon shutdown can cancel
 			// an unapplied generation instead of leaving a goroutine behind.
-			if takeoverWork && applyGen != 0 {
+			if takeoverWork && applyGen != 0 && !d.directVIPShuttingDown.Load() && !epochStale() {
 				if cc := d.clusterConfig(); cc != nil && cc.DHCPLeaseSync && d.getSessionSync() != nil {
 					d.spawnDHCPLeaseSeed(d.applyCancelCtx(), applyGen, dhcpLeaseSeedApplyWaitWarnAfter)
 					d.nudgeDHCPLeaseSync()
 				}
 			}
 		}
+	}
+	if epochStale() {
+		d.finishRethServicesEdge(rgID, generation, staleCompletions, true)
+		return
 	}
 	// #1387 inc-2: nudge the DDNS reconcile loop on MASTER takeover so
 	// records are re-published/refreshed within one loop iteration. The
@@ -2681,6 +2720,7 @@ func (d *Daemon) clearRethServicesForRG(rgID int) {
 		d.clearRethServicesFn(rgID)
 		return
 	}
+	d.clearPendingDHCPPreSeed(rgID)
 	generation, staleCompletions, claimed := d.beginRethServicesEdge(rgID, false)
 	if !claimed {
 		return

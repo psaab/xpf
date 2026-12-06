@@ -422,10 +422,13 @@ type Daemon struct {
 	// loop) so a hung DNS server can never wedge the loop or starve the
 	// nudge channel.
 	ddnsReconcileInFlight atomic.Bool
-	// ddnsResetMu serializes launch of DDNS reconcile passes and asynchronous
-	// DHCP applies with factory-reset quiescing. Once resetting is set and this
-	// mutex has been crossed, no new writer can race withdrawal or file erasure.
-	ddnsResetMu sync.Mutex
+	// ddnsResetMu serializes launch of DDNS reconcile passes, DHCP lease
+	// pre-seeding, and asynchronous DHCP applies (shared RLock) with
+	// factory-reset quiescing and wipe verification (exclusive Lock). Once
+	// resetting is set and the exclusive lock has been acquired, no new writer
+	// can race withdrawal or file erasure, while an in-flight async pre-seed
+	// cannot block concurrent HA DHCP enqueues or DDNS reconciles (#19268).
+	ddnsResetMu sync.RWMutex
 	// surfaceA groups the always-on Surface A (router/interface-address) DDNS
 	// manager plus its reconcile-supervision + per-warning-dedup state. This is
 	// increment 5 of the #4407 Daemon god-struct decomposition — pure field

@@ -94,8 +94,8 @@ func (d *Daemon) runDDNSReconcileTick(ctx context.Context) {
 // overlapped, so a wedged DNS server leaks at most one goroutine and the
 // loop keeps servicing ctx + the nudge channel.
 func (d *Daemon) runGuardedDDNSReconcile(ctx context.Context) {
-	d.ddnsResetMu.Lock()
-	defer d.ddnsResetMu.Unlock()
+	d.ddnsResetMu.RLock()
+	defer d.ddnsResetMu.RUnlock()
 	if d.ddns == nil || d.isResetting() {
 		return
 	}

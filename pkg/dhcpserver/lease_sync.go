@@ -713,6 +713,12 @@ func (m *Manager) getSyncLeasesWithSource(ctx context.Context, family int, now t
 	if socketErr == nil {
 		return leases, true, nil
 	}
+	if m.shuttingDown.Load() {
+		return nil, false, fmt.Errorf("kea v%d lease read: DHCP manager shutting down", family)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, fmt.Errorf("kea v%d lease read: %w", family, err)
+	}
 	unit := kea4Svc
 	if family == 6 {
 		unit = kea6Svc
@@ -950,13 +956,26 @@ func (m *Manager) controlSocket(family int) string {
 	return keaControlSocket4
 }
 
+// ErrPreSeedSuperseded reports that an async takeover memfile pre-seed was
+// already superseded by a newer apply generation under m.mu before dhcp-disable
+// was issued (#19268).
+var ErrPreSeedSuperseded = errors.New("DHCP lease pre-seed superseded by newer apply generation")
+
 // PreSeedMemfileMerged4WithAuthority is the v4 authority-aware takeover
 // pre-seed. Matching current-generation apply proof filters peer rows to
 // eligible scopes and removes stale local rows only where authority is known.
 // Missing or mismatched proof retains a conservative union, except peer rows
 // excluded by explicit negative scope authority.
 func (m *Manager) PreSeedMemfileMerged4WithAuthority(ctx context.Context, peer LeaseSyncSnapshot, now time.Time, stillMastering bool, authority LeaseSyncAuthority) error {
-	return m.withQuiescedPreSeed(ctx, 4, now, func(local []SyncLease, live bool) error {
+	return m.PreSeedMemfileMerged4WithAuthorityForGen(ctx, 0, peer, now, stillMastering, authority)
+}
+
+// PreSeedMemfileMerged4WithAuthorityForGen is PreSeedMemfileMerged4WithAuthority
+// guarded under m.mu by applyGen (0 = unconstrained): if a newer apply has
+// already run (applyGen <= m.lastAppliedGen), it returns ErrPreSeedSuperseded
+// before sending dhcp-disable (#19268).
+func (m *Manager) PreSeedMemfileMerged4WithAuthorityForGen(ctx context.Context, applyGen uint64, peer LeaseSyncSnapshot, now time.Time, stillMastering bool, authority LeaseSyncAuthority) error {
+	return m.withQuiescedPreSeedForGen(ctx, applyGen, 4, now, func(local []SyncLease, live bool) error {
 		if !live && !stillMastering {
 			return m.writeMemfile4ReplacingLFC(
 				m.leaseFile(4), mergeLeasesByAuthority(nil, peer, 4, authority, stillMastering), now)
@@ -968,7 +987,13 @@ func (m *Manager) PreSeedMemfileMerged4WithAuthority(ctx context.Context, peer L
 
 // PreSeedMemfileMerged6WithAuthority is the #10170 authority-aware v6 twin.
 func (m *Manager) PreSeedMemfileMerged6WithAuthority(ctx context.Context, peer LeaseSyncSnapshot, now time.Time, stillMastering bool, authority LeaseSyncAuthority) error {
-	return m.withQuiescedPreSeed(ctx, 6, now, func(local []SyncLease, live bool) error {
+	return m.PreSeedMemfileMerged6WithAuthorityForGen(ctx, 0, peer, now, stillMastering, authority)
+}
+
+// PreSeedMemfileMerged6WithAuthorityForGen is the v6 twin of
+// PreSeedMemfileMerged4WithAuthorityForGen (#19268).
+func (m *Manager) PreSeedMemfileMerged6WithAuthorityForGen(ctx context.Context, applyGen uint64, peer LeaseSyncSnapshot, now time.Time, stillMastering bool, authority LeaseSyncAuthority) error {
+	return m.withQuiescedPreSeedForGen(ctx, applyGen, 6, now, func(local []SyncLease, live bool) error {
 		if !live && !stillMastering {
 			return m.writeMemfile6ReplacingLFC(
 				m.leaseFile(6), mergeLeasesByAuthority(nil, peer, 6, authority, stillMastering), now)
@@ -978,15 +1003,27 @@ func (m *Manager) PreSeedMemfileMerged6WithAuthority(ctx context.Context, peer L
 	})
 }
 
-// withQuiescedPreSeed serializes takeover installation against this manager's
-// Apply calls and, when Kea is active, disables packet handling before reading
-// its live lease set. Successful quiescing remains in effect until ApplyAsync
-// restarts Kea on takeover; Kea's max-period is a fail-open recovery if that
-// restart never arrives. It invalidates the applied-config cache so an otherwise
-// unchanged configuration cannot suppress the required restart (#10896).
-func (m *Manager) withQuiescedPreSeed(ctx context.Context, family int, now time.Time, install func(local []SyncLease, live bool) error) error {
+// withQuiescedPreSeedForGen serializes takeover installation against this
+// manager's Apply calls and, when Kea is active, disables packet handling
+// before reading its live lease set. When applyGen != 0, supersession
+// (applyGen <= m.lastAppliedGen) is verified under m.mu BEFORE sending
+// dhcp-disable so a racing synchronous commit cannot orphan a 300s
+// dhcp-disable blackout (#19268). Successful quiescing remains in effect until
+// ApplyAsync (or a racing sync apply) restarts Kea; it invalidates
+// appliedConfig{4,6} so an otherwise unchanged configuration cannot suppress
+// the required restart (#10896).
+func (m *Manager) withQuiescedPreSeedForGen(ctx context.Context, applyGen uint64, family int, now time.Time, install func(local []SyncLease, live bool) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.shuttingDown.Load() {
+		return fmt.Errorf("pre-seed v%d: DHCP manager shutting down", family)
+	}
+	if applyGen != 0 && applyGen <= m.lastAppliedGen {
+		return fmt.Errorf("pre-seed v%d: gen %d <= %d: %w", family, applyGen, m.lastAppliedGen, ErrPreSeedSuperseded)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("pre-seed v%d: %w", family, err)
+	}
 
 	socket := m.controlSocket(family)
 	resp, disableErr := keaControl(ctx, m.keaDial, socket, keaCommand{
@@ -1008,6 +1045,12 @@ func (m *Manager) withQuiescedPreSeed(ctx context.Context, family int, now time.
 		}
 	}
 	if !quiesced {
+		if m.shuttingDown.Load() {
+			return fmt.Errorf("pre-seed v%d: DHCP manager shutting down", family)
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("pre-seed v%d: %w", family, err)
+		}
 		if disableErr == nil {
 			disableErr = fmt.Errorf("dhcp-disable: result=%d text=%q", resp.Result, resp.Text)
 		}
@@ -1030,6 +1073,12 @@ func (m *Manager) withQuiescedPreSeed(ctx context.Context, family int, now time.
 	}
 	if live != quiesced {
 		return fmt.Errorf("pre-seed v%d: live lease source and Kea quiesce state disagree; refusing memfile replacement", family)
+	}
+	if m.shuttingDown.Load() {
+		return fmt.Errorf("pre-seed v%d: DHCP manager shutting down", family)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("pre-seed v%d: %w", family, err)
 	}
 	return install(local, live)
 }
