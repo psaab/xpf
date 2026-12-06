@@ -196,9 +196,10 @@ type ProcessStatus struct {
 	// HA idle freshness uses HelperStatusMeasurementSequence instead.
 	HelperStatusObservationSequence uint64 `json:"helper_status_observation_sequence,omitempty"`
 
-	// #18689: manager-computed age of the last answered status poll. These
-	// fields are attached to Status()/CachedStatus() copies only; they are
-	// not helper protocol fields and never serialized.
+	// #18689/#19492: manager-computed age of the last decoded helper status
+	// published into the manager cache (not raw answered polls). These fields
+	// are attached to Status()/CachedStatus() copies only; they are not helper
+	// protocol fields and never serialized.
 	HelperStatusAge      time.Duration `json:"-"`
 	HelperStatusAgeKnown bool          `json:"-"`
 	HelperStatusStale    bool          `json:"-"`

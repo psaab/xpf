@@ -697,9 +697,12 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 			// worker's age, so two polls finishing behind a long m.mu holder
 			// would make a healthy helper's workers look frozen.
 			pollReturnedAt := time.Now()
-			// #18689: record answered-status freshness from the reply-return
-			// timestamp before acquiring m.mu. The tracker does its own
-			// generation check, so an old poll cannot refresh a replacement.
+			// #18689/#19492: record answered-status poll liveness from the
+			// reply-return timestamp before acquiring m.mu. The tracker checks
+			// generation so an old poll cannot refresh a replacement. Cache
+			// publication freshness (HelperStatusAgeAndStale) stays separate
+			// and only advances when recordHelperStatusLocked publishes an
+			// applied status.
 			if pollErr == nil || errors.Is(pollErr, errStatusDecode) {
 				m.liveTrack.noteAnsweredStatus(pollProcGen, pollReturnedAt)
 			}
@@ -767,7 +770,7 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 				// its applied generation before any reconciliation on this tick can
 				// publish another neighbor replace. m.mu is held for the whole poll.
 				m.seedNeighborReplaceGenerationLocked(status.ManagerNeighborGeneration)
-				if err := m.applyHelperStatusLocked(&status); err != nil {
+				if err := m.applyHelperStatusAtLocked(&status, pollReturnedAt); err != nil {
 					slog.Warn("userspace dataplane status sync failed", "err", err)
 				} else {
 					// Bindings watchdog (#473): verify the BPF map matches

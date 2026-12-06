@@ -75,14 +75,25 @@ const (
 	helperWatchdogTick = time.Second
 )
 
-// helperStatusClock is generation-local and independently readable. The
-// status loop updates it before acquiring Manager.mu, so status freshness
-// reflects the reply-return time even if publication waits behind that lock.
+// helperStatusClock is generation-local and independently readable without
+// acquiring Manager.mu or helperLivenessTracker.mu.
+//
+// It separates two distinct clocks (#18689, #19492):
+//   - answered/answeredAt: reply-return time of the latest status poll the
+//     helper answered (decoded or errStatusDecode), updated before acquiring
+//     Manager.mu or passing the #16653 publication fence.
+//   - published/publishedAt: observation time of the latest decoded helper
+//     status actually published into Manager.lastStatus / helperStatusView via
+//     recordHelperStatusLocked. Answered-but-unapplied polls (errStatusDecode,
+//     #16653-fenced replies, or applyHelperStatusLocked errors that fail
+//     userspace_ctrl closed) do not advance this clock.
 type helperStatusClock struct {
-	gen       uint64
-	startedAt time.Time
-	answered  atomic.Bool
-	elapsedAt atomic.Int64
+	gen         uint64
+	startedAt   time.Time
+	answered    atomic.Bool
+	answeredAt  atomic.Int64
+	published   atomic.Bool
+	publishedAt atomic.Int64
 }
 
 // workerRXPollTrack tracks one worker's monotonic RX-poll progress epoch
@@ -440,17 +451,42 @@ func (t *helperLivenessTracker) noteStatusWithRXEpochs(gen uint64, now time.Time
 	t.evaluateLocked(now)
 }
 
-// noteAnsweredStatus records the status-specific answer clock. It is called
-// by statusLoop only for successful and answered-but-undecodable replies.
-// The generation-local clock is atomic so reply time is recorded without
-// waiting for either the manager mutex or the tracker mutex.
+// noteAnsweredStatus records the status-specific poll-answer clock. It is
+// called by statusLoop for successful and answered-but-undecodable replies
+// before acquiring Manager.mu or passing the #16653 publication fence. It does
+// not advance cache-publication freshness (#19492).
 func (t *helperLivenessTracker) noteAnsweredStatus(gen uint64, at time.Time) {
 	clock := t.statusClock.Load()
 	if clock == nil || clock.gen != gen {
 		return
 	}
-	clock.elapsedAt.Store(int64(at.Sub(clock.startedAt)))
+	clock.answeredAt.Store(int64(at.Sub(clock.startedAt)))
 	clock.answered.Store(true)
+}
+
+// notePublishedStatus records the cache-publication freshness clock when a
+// decoded helper status is actually published into Manager.lastStatus /
+// helperStatusView (#19492). Answered-but-unapplied polls (errStatusDecode,
+// #16653-fenced replies, or status-apply failures that fail userspace_ctrl
+// closed) do not call this, so a frozen cached status ages to STALE on
+// schedule even while statusAnswerAge remains fresh.
+func (t *helperLivenessTracker) notePublishedStatus(gen uint64, at time.Time) {
+	clock := t.statusClock.Load()
+	if clock == nil || clock.gen != gen {
+		return
+	}
+	clock.publishedAt.Store(int64(at.Sub(clock.startedAt)))
+	clock.published.Store(true)
+}
+
+// clearPublishedStatus drops the cache-publication anchor when cached status
+// is cleared without retiring the generation (#19492).
+func (t *helperLivenessTracker) clearPublishedStatus(gen uint64) {
+	clock := t.statusClock.Load()
+	if clock == nil || clock.gen != gen {
+		return
+	}
+	clock.published.Store(false)
 }
 
 // noteAppliedForwardingReady records that an armed status has passed all
@@ -627,21 +663,56 @@ func (t *helperLivenessTracker) answerAge(now time.Time) time.Duration {
 }
 
 // statusAnswerAge is the age of the most recent status poll answered by this
-// generation. If it has not answered a status poll yet, a published cached
-// status uses the generation-start time as its conservative freshness anchor.
+// generation (decoded or errStatusDecode). If it has not answered a status
+// poll yet, a published cached status uses the generation-start time as its
+// conservative freshness anchor.
 func (t *helperLivenessTracker) statusAnswerAge(now time.Time, hasCachedStatus bool) time.Duration {
 	clock := t.statusClock.Load()
 	if clock == nil {
 		return -1
 	}
 	elapsedSinceStart := now.Sub(clock.startedAt)
+	var age time.Duration
 	if clock.answered.Load() {
-		return elapsedSinceStart - time.Duration(clock.elapsedAt.Load())
+		age = elapsedSinceStart - time.Duration(clock.answeredAt.Load())
+	} else if !hasCachedStatus {
+		return -1
+	} else {
+		age = elapsedSinceStart
 	}
+	// A concurrent noteAnsweredStatus or reset with a newer timestamp than the
+	// caller's sampled now must clamp to 0 rather than returning a negative
+	// duration that collides with the <0 undefined sentinel (#19492).
+	if age < 0 {
+		return 0
+	}
+	return age
+}
+
+// statusPublishAge is the age of the cached helper status currently served by
+// Status()/CachedStatus()/metrics (#19492). With no cached status or no live
+// generation it is undefined (-1). Before the first full publication via
+// recordHelperStatusLocked (e.g. startup ping cached via setLastStatusLocked),
+// generation-start time is used as the conservative freshness anchor (#18689).
+func (t *helperLivenessTracker) statusPublishAge(now time.Time, hasCachedStatus bool) time.Duration {
 	if !hasCachedStatus {
 		return -1
 	}
-	return elapsedSinceStart
+	clock := t.statusClock.Load()
+	if clock == nil {
+		return -1
+	}
+	elapsedSinceStart := now.Sub(clock.startedAt)
+	age := elapsedSinceStart
+	if clock.published.Load() {
+		age = elapsedSinceStart - time.Duration(clock.publishedAt.Load())
+	}
+	// Clamp concurrent-timestamp skew to 0 so a defined cache age never
+	// collides with the <0 undefined sentinel (#19492).
+	if age < 0 {
+		return 0
+	}
+	return age
 }
 
 // classifyControlRoundTrip maps a requestDetailedAtSocket outcome onto the

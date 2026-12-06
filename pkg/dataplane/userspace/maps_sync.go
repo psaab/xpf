@@ -523,6 +523,7 @@ func (m *Manager) setupUserspaceCPUMapLocked() bool {
 }
 
 func (m *Manager) failClosedUserspaceCtrlLocked(ctrlMap ctrlMapUpdater, ctrl userspaceCtrlValue, cause error) error {
+	m.ctrlFailedClosed = true
 	if ctrl.Enabled != 1 {
 		return cause
 	}
@@ -661,6 +662,7 @@ func (m *Manager) blindFailClosedUserspaceCtrlLocked(
 	cause error,
 	lookupErr error,
 ) error {
+	m.ctrlFailedClosed = true
 	disabled := userspaceCtrlValue{
 		Enabled:            0,
 		MetadataVersion:    userspaceMetadataVersion,
@@ -809,6 +811,10 @@ func (m *Manager) helperStatusMapsLocked() (ctrlMapUpdater, ctrlMapUpdater) {
 // do. #6429 split the per-domain steps into helper_status_apply.go; the order
 // of the steps, and what each early return skips, is unchanged.
 func (m *Manager) applyHelperStatusLocked(status *ProcessStatus) error {
+	return m.applyHelperStatusAtLocked(status, time.Now())
+}
+
+func (m *Manager) applyHelperStatusAtLocked(status *ProcessStatus, observedAt time.Time) error {
 	ctrlMap, bindingsMap := m.helperStatusMapsLocked()
 	if ctrlMap == nil {
 		return errors.New("userspace_ctrl map not loaded")
@@ -848,6 +854,7 @@ func (m *Manager) applyHelperStatusLocked(status *ProcessStatus) error {
 
 	if ctrl.Enabled == 0 {
 		if err := ctrlMap.Update(zero, ctrl, ebpf.UpdateAny); err != nil {
+			m.ctrlFailedClosed = true
 			return fmt.Errorf("disable userspace_ctrl from helper status: %w", err)
 		}
 		if m.ctrlWasEnabled {
@@ -914,7 +921,8 @@ func (m *Manager) applyHelperStatusLocked(status *ProcessStatus) error {
 		}
 	}
 
-	m.recordHelperStatusLocked(status)
+	m.ctrlFailedClosed = false
+	m.recordHelperStatusLocked(status, observedAt)
 	return nil
 }
 

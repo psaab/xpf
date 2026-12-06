@@ -1438,17 +1438,20 @@ count with time and adds a worker-progress input:
   generation is live (before the first helper, or after an intentional stop),
   so it never reads 0 for "never answered".
   **`xpf_userspace_helper_status_age_seconds`** is the age of the last
-  answered status poll in the live generation; `xpf_userspace_helper_status_stale`
-  is 1 at or beyond `helperWedgeMinSpan` (30 s), and 0 otherwise. Before the
-  first answered poll, a published cached status uses generation-start time as
-  its conservative age anchor (e.g. the startup ping's cached status becomes
-  stale after 30 s without an answered status poll). Before there is a cached
-  status, and whenever no generation is live, age is NaN and stale is 0. A
-  successful or answered-but-undecodable status poll clears staleness at its
-  reply-return time; silence and other failures do not. The status summary
-  prints the same age and appends `STALE` at the bound. Cached userspace series
-  remain visible; gate on the stale metric rather than interpreting retained
-  values as current.
+  decoded helper status published into the manager cache in the live
+  generation (#18689, #19492); `xpf_userspace_helper_status_stale` is 1 at or
+  beyond `helperWedgeMinSpan` (30 s), and 0 otherwise. Before the first full
+  publication, a cached status (such as startup ping) uses generation-start
+  time as its conservative age anchor and becomes stale after 30 s. Before
+  there is a cached status, and whenever no generation is live, age is NaN and
+  stale is 0. Answered-but-unapplied polls (`errStatusDecode` or failed
+  `applyHelperStatusLocked` that fails `userspace_ctrl` closed) keep the
+  separate answered-poll clock advancing without triggering spurious silence
+  kills, while letting the frozen cached status age to `STALE`; only a
+  successful publication via `recordHelperStatusLocked` resets cache freshness.
+  The status summary prints the same age and appends `STALE` at the bound.
+  Cached userspace series remain visible; gate on the stale metric rather than
+  interpreting retained values as current.
 
 Bound by `helper_liveness_18685_test.go` (the 90 s-cadence kill, the sparse
 kill, demote before kill, slow-but-answering, frozen worker demote and clear,

@@ -103,21 +103,22 @@ func (c *xpfCollector) initGlobalDescriptors() {
 	)
 	c.helperStatusAgeSeconds = prometheus.NewDesc(
 		"xpf_userspace_helper_status_age_seconds",
-		"Seconds since the userspace helper last answered a status poll. The "+
-			"clock is status-specific (not any control request) and refreshes "+
-			"on decoded or answered-but-undecodable replies (#18689). While a "+
-			"cached status exists before the first answered poll, the age is "+
-			"measured from generation start; otherwise it is NaN with no live "+
-			"generation.",
+		"Seconds since the manager last published a decoded userspace helper "+
+			"status into its status cache (#18689, #19492). Answered-but-"+
+			"unapplied polls (decode errors or failed status-apply that fails "+
+			"userspace_ctrl closed) do not reset this clock. While a cached "+
+			"status exists before the first full publication, the age is "+
+			"measured from generation start; otherwise it is NaN with no "+
+			"cached status or no live generation.",
 		nil, nil,
 	)
 	c.helperStatusStale = prometheus.NewDesc(
 		"xpf_userspace_helper_status_stale",
-		"1 when the last answered userspace helper status poll is at least "+
-			"30 seconds old (the #18685 helperWedgeMinSpan); before the first "+
-			"answer, a cached status uses generation-start age, with 1 at the "+
-			"same bound. Otherwise 0, including when no generation is live "+
-			"(#18689).",
+		"1 when the cached userspace helper status publication age is at "+
+			"least 30 seconds (the #18685 helperWedgeMinSpan); before the "+
+			"first full publication, a cached status uses generation-start "+
+			"age, with 1 at the same bound. Otherwise 0, including when no "+
+			"cached status exists or no generation is live (#18689, #19492).",
 		nil, nil,
 	)
 	c.helperElectionNotReady = prometheus.NewDesc(

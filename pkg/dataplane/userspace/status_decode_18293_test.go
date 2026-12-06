@@ -154,8 +154,11 @@ func TestStatusLoopUndecodableAnswersNoKill18293(t *testing.T) {
 			if kills != 0 {
 				t.Fatalf("kills = %d, want 0", kills)
 			}
-			if age, stale := m.HelperStatusAgeAndStale(); age < 0 || stale {
-				t.Fatalf("real errStatusDecode poll left status age/stale = %s/%v, want a fresh status answer", age, stale)
+			if age := m.liveTrack.statusAnswerAge(time.Now(), false); age < 0 || helperStatusStale(age) {
+				t.Fatalf("real errStatusDecode poll left statusAnswerAge = %s, want a fresh status answer", age)
+			}
+			if age, stale := m.HelperStatusAgeAndStale(); age >= 0 || stale {
+				t.Fatalf("real errStatusDecode poll with no published cache reported age/stale = %s/%v, want undefined/false", age, stale)
 			}
 			return
 		}

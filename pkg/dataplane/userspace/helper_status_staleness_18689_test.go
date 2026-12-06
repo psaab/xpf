@@ -11,14 +11,36 @@ import (
 func TestHelperStatusStalenessUsesStatusAnswersAndBound18689(t *testing.T) {
 	m := New()
 	now := time.Now()
+	m.procGen = 1
 	m.liveTrack.reset(1, now, false)
 	if age, stale := m.HelperStatusAgeAndStale(); age >= 0 || stale {
-		t.Fatalf("before a status answer age/stale = %s/%v, want undefined/false", age, stale)
+		t.Fatalf("before a published status age/stale = %s/%v, want undefined/false", age, stale)
 	}
+	if age := m.liveTrack.statusAnswerAge(now, false); age >= 0 {
+		t.Fatalf("before a status answer statusAnswerAge = %s, want undefined", age)
+	}
+
+	// #19492: answered-poll liveness and cache-publication freshness are tracked
+	// separately. Answering a status poll updates statusAnswerAge (while an
+	// unrelated control answer does not), and neither advances cache publication
+	// freshness without a published status.
 	m.liveTrack.noteAnsweredStatus(1, now.Add(-helperWedgeMinSpan+time.Second))
 	m.liveTrack.noteAnswered(1, now) // an unrelated control answer must not refresh status age
+	if age := m.liveTrack.statusAnswerAge(time.Now(), false); helperStatusStale(age) || age < helperWedgeMinSpan-time.Second {
+		t.Fatalf("other control answer refreshed statusAnswerAge: %s", age)
+	}
+	if age, stale := m.HelperStatusAgeAndStale(); age >= 0 || stale {
+		t.Fatalf("answered poll without cached status populated publication age: %s stale=%v", age, stale)
+	}
+
+	m.mu.Lock()
+	m.setLastStatusLocked(ProcessStatus{PID: 4242})
+	m.mu.Unlock()
+	m.liveTrack.notePublishedStatus(1, now.Add(-helperWedgeMinSpan+time.Second))
+	m.liveTrack.noteAnswered(1, now)
+	m.liveTrack.noteAnsweredStatus(1, time.Now()) // answered-but-unapplied poll must not refresh cache age
 	if age, stale := m.HelperStatusAgeAndStale(); stale || age < helperWedgeMinSpan-time.Second {
-		t.Fatalf("other control answer refreshed status age: %s stale=%v", age, stale)
+		t.Fatalf("unapplied answer refreshed published status age: %s stale=%v", age, stale)
 	}
 	if helperStatusStale(helperWedgeMinSpan - time.Nanosecond) {
 		t.Fatal("status age just below helperWedgeMinSpan is stale")
@@ -26,13 +48,16 @@ func TestHelperStatusStalenessUsesStatusAnswersAndBound18689(t *testing.T) {
 	if !helperStatusStale(helperWedgeMinSpan) {
 		t.Fatal("status age at helperWedgeMinSpan is not stale")
 	}
-	m.liveTrack.noteAnsweredStatus(1, time.Now())
+	m.liveTrack.notePublishedStatus(1, time.Now())
 	if age, stale := m.HelperStatusAgeAndStale(); age < 0 || stale {
-		t.Fatalf("one answered status did not clear stale: age=%s stale=%v", age, stale)
+		t.Fatalf("one published status did not clear stale: age=%s stale=%v", age, stale)
 	}
 	m.liveTrack.retire()
 	if age, stale := m.HelperStatusAgeAndStale(); age >= 0 || stale {
 		t.Fatalf("retired generation retained status age: age=%s stale=%v", age, stale)
+	}
+	if age := m.liveTrack.statusAnswerAge(time.Now(), true); age >= 0 {
+		t.Fatalf("retired generation retained statusAnswerAge: %s", age)
 	}
 }
 
@@ -67,7 +92,10 @@ func TestUnexpectedExitRetiresStatusAge18689(t *testing.T) {
 	gen := m.procGen
 	started := time.Now().Add(-2 * helperWedgeMinSpan)
 	m.liveTrack.reset(gen, started, false)
-	m.liveTrack.noteAnsweredStatus(gen, time.Now().Add(-helperWedgeMinSpan-time.Second))
+	m.setLastStatusLocked(ProcessStatus{PID: 4242})
+	staleAt := time.Now().Add(-helperWedgeMinSpan - time.Second)
+	m.liveTrack.noteAnsweredStatus(gen, staleAt)
+	m.liveTrack.notePublishedStatus(gen, staleAt)
 	exited := m.procSup.exited
 	m.mu.Unlock()
 
@@ -81,14 +109,23 @@ func TestUnexpectedExitRetiresStatusAge18689(t *testing.T) {
 	if age, stale := m.HelperStatusAgeAndStale(); age >= 0 || stale {
 		t.Fatalf("departed helper status age/stale = %s/%v, want undefined/false", age, stale)
 	}
-
-	m.liveTrack.reset(gen+1, time.Now(), false)
-	if age, stale := m.HelperStatusAgeAndStale(); age >= 0 || stale {
-		t.Fatalf("restart before its first answer retained status age: %s/%v, want undefined/false", age, stale)
+	if age := m.liveTrack.statusAnswerAge(time.Now(), false); age >= 0 {
+		t.Fatalf("departed helper statusAnswerAge = %s, want undefined", age)
 	}
-	m.liveTrack.noteAnsweredStatus(gen+1, time.Now())
+
+	m.mu.Lock()
+	m.procGen = gen + 1
+	m.liveTrack.reset(gen+1, time.Now(), false)
+	m.mu.Unlock()
+	if age, stale := m.HelperStatusAgeAndStale(); age >= 0 || stale {
+		t.Fatalf("restart before its first publication retained status age: %s/%v, want undefined/false", age, stale)
+	}
+	m.mu.Lock()
+	published := ProcessStatus{PID: 5151}
+	m.recordHelperStatusLocked(&published)
+	m.mu.Unlock()
 	if age, stale := m.HelperStatusAgeAndStale(); age < 0 || stale {
-		t.Fatalf("restart's first answered status age/stale = %s/%v, want fresh", age, stale)
+		t.Fatalf("restart's first published status age/stale = %s/%v, want fresh", age, stale)
 	}
 }
 
@@ -155,25 +192,30 @@ func TestStatusPollAnswersClearStalenessBeforePublicationFence18689(t *testing.T
 				t.Fatal("status poll did not enter hook")
 			}
 
-			// Simulate a concurrent status publication while the poll is off-lock.
-			// The reply below is fenced from cache publication but must still update
-			// the answered-status clock before that fence.
+			// Simulate a concurrent status mutation while the poll is off-lock.
+			// The reply below is fenced from cache publication: it must still
+			// update the lock-free answered-status clock before waiting on m.mu
+			// (#18689), while NOT clearing cache-publication staleness for the
+			// frozen cached status (#19492).
 			m.mu.Lock()
 			m.setLastStatusLocked(ProcessStatus{PID: 4242})
 			close(release)
 
 			deadline := time.Now().Add(2 * time.Second)
-			fresh := false
+			answeredFresh := false
 			for time.Now().Before(deadline) {
-				if age, stale := m.HelperStatusAgeAndStale(); age >= 0 && !stale {
-					fresh = true
+				if age := m.liveTrack.statusAnswerAge(time.Now(), true); age >= 0 && !helperStatusStale(age) {
+					answeredFresh = true
 					break
 				}
 				time.Sleep(time.Millisecond)
 			}
 			m.mu.Unlock()
-			if !fresh {
-				t.Fatal("answered status poll did not clear staleness before waiting for m.mu")
+			if !answeredFresh {
+				t.Fatal("answered status poll did not refresh statusAnswerAge before waiting for m.mu")
+			}
+			if age, stale := m.HelperStatusAgeAndStale(); age < helperWedgeMinSpan || !stale {
+				t.Fatalf("unapplied/fenced poll cleared cache-publication staleness: age=%s stale=%v, want stale", age, stale)
 			}
 			status, err := m.Status()
 			if err != nil {
@@ -182,8 +224,8 @@ func TestStatusPollAnswersClearStalenessBeforePublicationFence18689(t *testing.T
 			if status.PID != 4242 {
 				t.Fatalf("fenced poll replaced cached status PID with %d", status.PID)
 			}
-			if status.HelperStatusStale || !status.HelperStatusAgeKnown {
-				t.Fatalf("fresh status view has age-known=%v stale=%v", status.HelperStatusAgeKnown, status.HelperStatusStale)
+			if !status.HelperStatusStale || !status.HelperStatusAgeKnown {
+				t.Fatalf("frozen cached status view has age-known=%v stale=%v, want known/stale", status.HelperStatusAgeKnown, status.HelperStatusStale)
 			}
 		})
 	}

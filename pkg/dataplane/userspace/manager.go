@@ -691,11 +691,19 @@ type Manager struct {
 	// is replaced. Read under m.mu (existing snapshot lock).
 	neighborIndex map[neighborIndexKey]*NeighborSnapshot
 	// #1197: ifindex set for listener filter; rebuilt on config commit.
-	monitoredIfindexes     map[int]struct{}
-	lastBindingIndices     []uint32
-	neighborsPrewarmed     bool
-	ctrlEnableAt           time.Time
-	ctrlWasEnabled         bool
+	monitoredIfindexes map[int]struct{}
+	lastBindingIndices []uint32
+	neighborsPrewarmed bool
+	ctrlEnableAt       time.Time
+	ctrlWasEnabled     bool
+	// ctrlFailedClosed (#19492) is set when a status-apply or classifier-map
+	// failure drives userspace_ctrl to Enabled=0 (or fails while updating
+	// userspace_ctrl) without publishing a replacement m.lastStatus, so
+	// takeoverReadyForRGLocked cannot wave through a frozen lastStatus.Enabled
+	// == true while the shim is failed closed. Cleared on every clean
+	// applyHelperStatusAtLocked completion (when an authoritative replacement
+	// status is published) or when clearLastStatusLocked drops cached status.
+	ctrlFailedClosed       bool
 	initialCtrlCleanupDone bool
 	ctrlDisabledAt         uint64    // monotonic ktime_ns when ctrl was last disabled
 	lastDemotionTime       time.Time // wall clock when last RG demotion occurred

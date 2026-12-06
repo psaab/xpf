@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func (m *Manager) recordHelperStatusLocked(status *ProcessStatus) {
+func (m *Manager) recordHelperStatusLocked(status *ProcessStatus, observedAt ...time.Time) {
 	status.DataplaneMode = m.mode.String()
 	status.ConfiguredMode = m.configuredMode.String()
 	// #13294: the retained XDP shim counters live in a manager-owned pinned
@@ -50,9 +50,15 @@ func (m *Manager) recordHelperStatusLocked(status *ProcessStatus) {
 	// repeated CLI reads of this cache therefore carry the same value.
 	m.helperStatusObservationSequence++
 	status.HelperStatusObservationSequence = m.helperStatusObservationSequence
-	// #18689: callers that immediately format this returned status need the
-	// same age/stale view as Status()/CachedStatus(), without advancing the
-	// status-poll clock for unrelated control-request replies.
+	// #18689/#19492: stamp cache-publication freshness when a decoded helper
+	// status is actually published into m.lastStatus / m.helperStatusView,
+	// before stampHelperStatusLiveness so the returned copy and lock-free
+	// Status()/CachedStatus() readers agree on the new publication timestamp.
+	publishedAt := time.Now()
+	if len(observedAt) > 0 && !observedAt[0].IsZero() {
+		publishedAt = observedAt[0]
+	}
+	m.liveTrack.notePublishedStatus(m.procGen, publishedAt)
 	*status = m.stampHelperStatusLiveness(*status)
 	m.setLastStatusLocked(*status)
 	// #18775: feed per-link unstamped fabric-ingress drop counters from the
@@ -160,6 +166,8 @@ func (m *Manager) clearLastStatusLocked() {
 	m.lastStatus = ProcessStatus{}
 	m.helperStatusView.Store(nil)
 	m.helperStatusObserved = false
+	m.ctrlFailedClosed = false
+	m.liveTrack.clearPublishedStatus(m.procGen)
 	m.publishHAWatchdogSnapshotLocked()
 }
 
@@ -167,10 +175,12 @@ func helperStatusStale(age time.Duration) bool {
 	return age >= helperWedgeMinSpan
 }
 
-// HelperStatusAgeAndStale reports the age of the last answered status poll,
-// or the generation-start age while a cached status has never been answered.
-// A missing cached status or retired generation has undefined age (-1) and is
-// not stale.
+// HelperStatusAgeAndStale reports the age of the last decoded helper status
+// published into the manager cache (#18689, #19492), or the generation-start
+// age while a cached status has never had a full publication (e.g. startup
+// ping). Answered-but-unapplied polls (errStatusDecode or failed status apply)
+// do not refresh this clock. A missing cached status or retired generation has
+// undefined age (-1) and is not stale.
 func (m *Manager) HelperStatusAgeAndStale() (time.Duration, bool) {
 	if m == nil {
 		return -1, false
@@ -179,7 +189,7 @@ func (m *Manager) HelperStatusAgeAndStale() (time.Duration, bool) {
 }
 
 func (m *Manager) helperStatusAgeAndStale(hasCachedStatus bool) (time.Duration, bool) {
-	age := m.liveTrack.statusAnswerAge(time.Now(), hasCachedStatus)
+	age := m.liveTrack.statusPublishAge(time.Now(), hasCachedStatus)
 	return age, helperStatusStale(age)
 }
 

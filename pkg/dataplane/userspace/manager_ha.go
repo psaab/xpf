@@ -940,6 +940,8 @@ func (m *Manager) takeoverReadyForRGLocked(peerAlive bool, rgID int) (bool, []st
 	}
 	if !m.lastStatus.Enabled {
 		reasons = append(reasons, "userspace helper not enabled")
+	} else if m.ctrlFailedClosed {
+		reasons = append(reasons, "userspace ctrl not enabled (failed closed after status sync error)")
 	}
 	if !m.lastStatus.Capabilities.ForwardingSupported {
 		if len(m.lastStatus.Capabilities.UnsupportedReasons) > 0 {
