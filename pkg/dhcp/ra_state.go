@@ -336,6 +336,9 @@ func (m *Manager) waitForIPv6TimerOrRAWithPD(
 }
 
 func (m *Manager) refreshIPv6RouterState(ctx context.Context, key clientKey, ifaceName string, lease *Lease) (*Lease, bool) {
+	if lease == nil {
+		return nil, false
+	}
 	expired := *lease
 	expired.ClasslessRoutes = append([]LeaseRoute(nil), lease.ClasslessRoutes...)
 	expired.raRouteExpires = cloneRARouteExpiries(lease.raRouteExpires)

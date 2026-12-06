@@ -352,6 +352,9 @@ acquireLoop:
 // pointer because the cycle replaces and clears it.
 func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key clientKey, committed **Lease, committedPDs *[]DelegatedPrefix, leaseExpiryAt *time.Time, leaseExpiryPending *bool, stateless bool) bool {
 	for {
+		if (*committed) == nil {
+			return true
+		}
 		t1, t2Remaining, ok := renewalSchedule((*committed).LeaseTime, (*committedPDs), (*committed).RenewAt, (*committed).RebindAt)
 		if !ok {
 			// See runDHCPv4: a non-positive lease time is invalid and
@@ -374,6 +377,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*committedPDs) = nil
+			(*leaseExpiryPending) = false
 			break
 		}
 		leaseCtx := ctx
@@ -414,8 +418,9 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				m.abandonLeaseAfterExpiry(key, (*committed))
 				(*committed) = nil
 				(*committedPDs) = nil
+				(*leaseExpiryPending) = false
 				cancelLease()
-				break
+				return true
 			}
 		}
 		slog.Info("DHCPv6: T1 expired, renewing", "interface", ifaceName)
@@ -432,6 +437,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				m.abandonLeaseAfterExpiry(key, (*committed))
 				(*committed) = nil
 				(*committedPDs) = nil
+				(*leaseExpiryPending) = false
 				cancelLease()
 				break
 			}
@@ -464,6 +470,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*committedPDs) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
 			break
 		}
@@ -555,7 +562,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				continue t2WaitLoop
 			case waitOutcomeTimer:
 				break t2WaitLoop
-			default:
+			default: // waitOutcomeDone
 				if ctx.Err() != nil {
 					cancelLease()
 					m.cleanupV6OnCancel(key, ifaceName, (*committed))
@@ -564,8 +571,9 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				m.abandonLeaseAfterExpiry(key, (*committed))
 				(*committed) = nil
 				(*committedPDs) = nil
+				(*leaseExpiryPending) = false
 				cancelLease()
-				break
+				return true
 			}
 		}
 
@@ -582,6 +590,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				m.abandonLeaseAfterExpiry(key, (*committed))
 				(*committed) = nil
 				(*committedPDs) = nil
+				(*leaseExpiryPending) = false
 				cancelLease()
 				break
 			}
@@ -614,6 +623,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
 			(*committedPDs) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
 			break
 		}

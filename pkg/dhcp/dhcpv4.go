@@ -241,6 +241,9 @@ func (m *Manager) runDHCPv4(ctx context.Context, ifaceName string) {
 // pointer because the cycle both replaces and clears it.
 func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key clientKey, committed **Lease, leaseExpiryAt *time.Time, leaseExpiryPending *bool, forceDiscover bool) bool {
 	for {
+		if (*committed) == nil {
+			return true
+		}
 		t1, t2Remaining, ok := renewalSchedule((*committed).LeaseTime, nil, (*committed).RenewAt, (*committed).RebindAt)
 		if !ok {
 			// A non-positive lease time is invalid (RFC 2131 lease 0 is
@@ -254,7 +257,9 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 			select {
 			case <-m.after(reacquireBackstop):
 			case <-ctx.Done():
-				m.removeAddress(ifaceName, (*committed))
+				if (*committed) != nil && (*committed).Address.IsValid() {
+					m.removeAddress(ifaceName, (*committed))
+				}
 				m.mu.Lock()
 				delete(m.leases, key)
 				m.mu.Unlock()
@@ -268,6 +273,7 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 		if !time.Now().Before(deadline) {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
+			(*leaseExpiryPending) = false
 			break
 		}
 		leaseCtx, cancelLease := context.WithDeadline(ctx, deadline)
@@ -279,7 +285,9 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 		case <-leaseCtx.Done():
 			if ctx.Err() != nil {
 				cancelLease()
-				m.removeAddress(ifaceName, (*committed))
+				if (*committed) != nil && (*committed).Address.IsValid() {
+					m.removeAddress(ifaceName, (*committed))
+				}
 				m.mu.Lock()
 				delete(m.leases, key)
 				m.mu.Unlock()
@@ -288,8 +296,9 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 			}
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
-			break
+			return true
 		}
 
 		// T1 renewal attempt — unicast RENEW to the granting server,
@@ -322,6 +331,7 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 		if ctx.Err() == nil && leaseCtx.Err() != nil {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
 			break
 		}
@@ -342,6 +352,7 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 				"interface", ifaceName)
 			m.abandonLeaseAfterNAK(key, (*committed))
 			(*committed) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
 			break
 		}
@@ -354,7 +365,9 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 		case <-leaseCtx.Done():
 			if ctx.Err() != nil {
 				cancelLease()
-				m.removeAddress(ifaceName, (*committed))
+				if (*committed) != nil && (*committed).Address.IsValid() {
+					m.removeAddress(ifaceName, (*committed))
+				}
 				m.mu.Lock()
 				delete(m.leases, key)
 				m.mu.Unlock()
@@ -363,8 +376,9 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 			}
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
-			break
+			return true
 		}
 
 		// T2 rebind attempt — broadcast REBIND (#2994), bounded by the
@@ -395,6 +409,7 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 		if ctx.Err() == nil && leaseCtx.Err() != nil {
 			m.abandonLeaseAfterExpiry(key, (*committed))
 			(*committed) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
 			break
 		}
@@ -412,6 +427,7 @@ func (m *Manager) runV4RenewalCycle(ctx context.Context, ifaceName string, key c
 				"interface", ifaceName)
 			m.abandonLeaseAfterNAK(key, (*committed))
 			(*committed) = nil
+			(*leaseExpiryPending) = false
 			cancelLease()
 			break
 		}

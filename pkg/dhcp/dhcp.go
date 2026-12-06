@@ -1439,6 +1439,9 @@ func (m *Manager) applyAddress(ifaceName string, lease *Lease) error {
 
 // removeAddress removes the DHCP address and default route from the interface.
 func (m *Manager) removeAddress(ifaceName string, lease *Lease) {
+	if lease == nil {
+		return
+	}
 	if m.nlHandle == nil {
 		if m.removeAddressForTest != nil {
 			m.removeAddressForTest(ifaceName, lease)
