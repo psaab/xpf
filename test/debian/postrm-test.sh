@@ -15,8 +15,13 @@ set -e
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 POSTRM="${1:-$HERE/../../debian/xpf.postrm}"
 PRERM="${PRERM:-$HERE/../../debian/xpf.prerm}"
+POSTINST="${POSTINST:-$HERE/../../debian/xpf.postinst}"
+UNIT_DIR="${UNIT_DIR:-$HERE/../../scripts/image}"
 [ -f "$POSTRM" ] || { echo "postrm not found: $POSTRM" >&2; exit 1; }
 [ -f "$PRERM" ] || { echo "prerm not found: $PRERM" >&2; exit 1; }
+[ -f "$POSTINST" ] || { echo "postinst not found: $POSTINST" >&2; exit 1; }
+[ -f "$UNIT_DIR/xpf-transit-closed.service" ] || { echo "unit not found: $UNIT_DIR/xpf-transit-closed.service" >&2; exit 1; }
+[ -f "$UNIT_DIR/xpf-input-closed.service" ] || { echo "unit not found: $UNIT_DIR/xpf-input-closed.service" >&2; exit 1; }
 
 # Run the REAL postrm with overridden absolute path vars by editing the
 # script's var assignments to point under a temp ROOT. We do this by
@@ -33,9 +38,12 @@ patched_postrm() {
       -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred#" \
       -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
       -e "s#^DROPIN=.*#DROPIN=$ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf#" \
-      -e "s#^TRANSIT_CLOSED_REQUIRES_LINK=.*#TRANSIT_CLOSED_REQUIRES_LINK=$ROOT/etc/systemd/system/systemd-networkd.service.requires/xpf-transit-closed.service#" \
-      -e "s#^INPUT_CLOSED_REQUIRES_LINK=.*#INPUT_CLOSED_REQUIRES_LINK=$ROOT/etc/systemd/system/systemd-networkd.service.requires/xpf-input-closed.service#" \
-      -e "s#^INPUT_CLOSED_XPFD_REQUIRES_LINK=.*#INPUT_CLOSED_XPFD_REQUIRES_LINK=$ROOT/etc/systemd/system/xpfd.service.requires/xpf-input-closed.service#" \
+      -e "s#^SYSTEMD_ETC_DIR=.*#SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system#" \
+      -e "s#^DSH_ENABLED_DIR=.*#DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled#" \
+      -e "s#^DSH_MASKED_DIR=.*#DSH_MASKED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-masked#" \
+      -e "s#^TRANSIT_CLOSED_REQUIRES_LINK=.*#TRANSIT_CLOSED_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-transit-closed.service\"#" \
+      -e "s#^INPUT_CLOSED_REQUIRES_LINK=.*#INPUT_CLOSED_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-input-closed.service\"#" \
+      -e "s#^INPUT_CLOSED_XPFD_REQUIRES_LINK=.*#INPUT_CLOSED_XPFD_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/xpfd.service.requires/xpf-input-closed.service\"#" \
       -e "s#^TRANSIT_IPV4_SYSCTL=.*#TRANSIT_IPV4_SYSCTL=$ROOT/proc/sys/net/ipv4/ip_forward#" \
       -e "s#^EARLY_INPUT_HANDOFF_MARKER=.*#EARLY_INPUT_HANDOFF_MARKER=$ROOT/run/xpf/early-input-handoff.done#" \
       -e "s#^TRANSIT_IPV6_SYSCTL=.*#TRANSIT_IPV6_SYSCTL=$ROOT/proc/sys/net/ipv6/conf/all/forwarding#" \
@@ -52,17 +60,21 @@ patched_postrm() {
 # still exists when the generated stop hook would run.
 patched_prerm() {
     sed \
-      -e "s#^TRANSIT_CLOSED_REQUIRES_LINK=.*#TRANSIT_CLOSED_REQUIRES_LINK=$REQUIRES_LINK#" \
-      -e "s#^INPUT_CLOSED_REQUIRES_LINK=.*#INPUT_CLOSED_REQUIRES_LINK=$INPUT_REQUIRES_LINK#" \
-      -e "s#^INPUT_CLOSED_XPFD_REQUIRES_LINK=.*#INPUT_CLOSED_XPFD_REQUIRES_LINK=$INPUT_XPFD_REQUIRES_LINK#" \
+      -e "s#^SYSTEMD_ETC_DIR=.*#SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system#" \
+      -e "s#^DSH_ENABLED_DIR=.*#DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled#" \
+      -e "s#^DSH_MASKED_DIR=.*#DSH_MASKED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-masked#" \
+      -e "s#^TRANSIT_CLOSED_REQUIRES_LINK=.*#TRANSIT_CLOSED_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-transit-closed.service\"#" \
+      -e "s#^INPUT_CLOSED_REQUIRES_LINK=.*#INPUT_CLOSED_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-input-closed.service\"#" \
+      -e "s#^INPUT_CLOSED_XPFD_REQUIRES_LINK=.*#INPUT_CLOSED_XPFD_REQUIRES_LINK=\"\$SYSTEMD_ETC_DIR/xpfd.service.requires/xpf-input-closed.service\"#" \
       -e "s#\[ -d /run/systemd/system \]#false#" \
-      -e "s@^#DEBHELPER#\$@test ! -L \"$REQUIRES_LINK\" && test ! -L \"$INPUT_REQUIRES_LINK\" && test ! -L \"$INPUT_XPFD_REQUIRES_LINK\" || { echo \"FAIL: boot-barrier .requires link remained before generated stop hook\"; exit 1; }@" \
+      -e "s@^#DEBHELPER#\$@test ! -L \"\$TRANSIT_CLOSED_REQUIRES_LINK\" \&\& test ! -L \"\$INPUT_CLOSED_REQUIRES_LINK\" \&\& test ! -L \"\$INPUT_CLOSED_XPFD_REQUIRES_LINK\" || { echo \"FAIL: boot-barrier .requires link remained before generated stop hook\"; exit 1; }@" \
       "$PRERM" > "$ROOT/prerm"
     chmod +x "$ROOT/prerm"
 }
 
 run_scenario() {
     name="$1"
+    unset DPKG_ROOT DPKG_MAINTSCRIPT_PACKAGE || true
     ROOT=$(mktemp -d)
     STAGED="$ROOT/usr/local/share/xpf/staged"
     SBIN="$ROOT/usr/local/sbin"
@@ -94,6 +106,7 @@ run_scenario() {
     BINS="xpfd cli xpf-userspace-dp xpf-day0-config"
     patched_postrm
     "scenario_$name"
+    unset DPKG_ROOT DPKG_MAINTSCRIPT_PACKAGE || true
     rm -rf "$ROOT"
     echo "PASS $name"
 }
@@ -722,6 +735,531 @@ scenario_apt_pin_cleanup_marker_gated() {
 }
 
 
+# === #19525: real deb-systemd-helper + DPKG_ROOT boot-fence lifecycle ===
+#
+# Exercises the REAL debian/xpf.prerm, debian/xpf.postrm, and debian/xpf.postinst
+# spliced with Debian debhelper's real postinst-systemd-enable, prerm-systemd,
+# and postrm-systemd snippets against the real /usr/bin/deb-systemd-helper
+# operating inside an isolated DPKG_ROOT tree containing the real unit files
+# (scripts/image/xpf-transit-closed.service, scripts/image/xpf-input-closed.service).
+
+build_dsh_lifecycle_env() {
+    command -v deb-systemd-helper >/dev/null 2>&1 || {
+        echo "FAIL: real deb-systemd-helper binary not found in PATH (#19525 test requires it)" >&2
+        exit 1
+    }
+    DPKG_ROOT="$ROOT/dpkgroot"
+    export DPKG_ROOT
+    DPKG_MAINTSCRIPT_PACKAGE=xpf
+    export DPKG_MAINTSCRIPT_PACKAGE
+
+    DSH_UNITS_DIR="$DPKG_ROOT/usr/lib/systemd/system"
+    DSH_ETC="$DPKG_ROOT/etc/systemd/system"
+    DSH_STATE="$DPKG_ROOT/var/lib/systemd/deb-systemd-helper-enabled"
+    DSH_TRANSIT_WANTS="$DSH_ETC/sysinit.target.wants/xpf-transit-closed.service"
+    DSH_TRANSIT_REQ="$DSH_ETC/systemd-networkd.service.requires/xpf-transit-closed.service"
+    DSH_INPUT_WANTS="$DSH_ETC/sysinit.target.wants/xpf-input-closed.service"
+    DSH_INPUT_NET_REQ="$DSH_ETC/systemd-networkd.service.requires/xpf-input-closed.service"
+    DSH_INPUT_XPFD_REQ="$DSH_ETC/xpfd.service.requires/xpf-input-closed.service"
+    DSH_CALL_LOG="$ROOT/dsh-service-calls.log"
+    : > "$DSH_CALL_LOG"
+
+    mkdir -p "$DSH_UNITS_DIR" "$DSH_ETC" "$ROOT/bin" "$ROOT/etc/xpf"
+    # Cluster marker keeps postinst stage-only so we exercise the exact
+    # postinst configure -> debhelper systemd enablement path cleanly.
+    : > "$ROOT/etc/xpf/node-id"
+    build_hardened "0.0.5000+gaaaa"
+    # Extend the staged xpfd stub so postinst configure "" (seed-runtime) and
+    # configure <old-ver> (publish-generation) both succeed cleanly in $ROOT.
+    cat > "$STAGED/xpfd" <<'EOF'
+#!/bin/sh
+case "$1" in
+    seed-runtime)       exit 0 ;;
+    publish-generation) exit 0 ;;
+    upgrade)            exit 0 ;;
+    transit-barrier)    exit 0 ;;
+    input-barrier)      exit 0 ;;
+    version)            echo "xpfd 0.0.5000+gaaaa (commit x, built y)"; exit 0 ;;
+    *)                  exit 0 ;;
+esac
+EOF
+    chmod +x "$STAGED/xpfd"
+
+    # Recording shims for systemctl / deb-systemd-invoke in $ROOT/bin so any
+    # accidental live start of either boot-fence unit is caught immediately.
+    cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+echo "deb-systemd-invoke \$*" >> "$DSH_CALL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-invoke"
+
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$DSH_CALL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+
+    dsh_unpack_units
+
+    # Build the real maintainer scripts with debhelper's systemd snippets spliced
+    # at #DEBHELPER#. Notice SYSTEMD_ETC_DIR and DSH_ENABLED_DIR are left using
+    # the real ${DPKG_ROOT:-} production code path!
+    awk -v call_log="$DSH_CALL_LOG" '
+      /^[[:space:]]*#DEBHELPER#[[:space:]]*$/ {
+        print "if [ \"$1\" = \"remove\" ]; then"
+        print "    test ! -L \"$TRANSIT_CLOSED_REQUIRES_LINK\" && test ! -L \"$INPUT_CLOSED_REQUIRES_LINK\" && test ! -L \"$INPUT_CLOSED_XPFD_REQUIRES_LINK\" || { echo \"FAIL: .requires link remained before stop hook\"; exit 1; }"
+        print "    echo \"prerm-stop-hook\" >> \"" call_log "\""
+        print "    if [ -z \"${DPKG_ROOT:-}\" ] && [ -d /run/systemd/system ]; then"
+        print "        deb-systemd-invoke stop '\''xpf-transit-closed.service'\'' '\''xpf-input-closed.service'\'' >/dev/null || true"
+        print "    fi"
+        print "fi"
+        next
+      }
+      { print }
+    ' "$PRERM" > "$ROOT/dsh-prerm"
+    chmod +x "$ROOT/dsh-prerm"
+
+    # Patch non-DPKG_ROOT paths in postrm (STAGED/SBIN/VERSIONS/etc.) while
+    # preserving SYSTEMD_ETC_DIR and DSH_ENABLED_DIR using ${DPKG_ROOT:-}.
+    awk '
+      /^[[:space:]]*#DEBHELPER#[[:space:]]*$/ {
+        print "if [ \"$1\" = \"purge\" ]; then"
+        print "    deb-systemd-helper purge '\''xpf-transit-closed.service'\'' '\''xpf-input-closed.service'\'' >/dev/null || true"
+        print "fi"
+        next
+      }
+      { print }
+    ' "$ROOT/postrm" > "$ROOT/dsh-postrm"
+    chmod +x "$ROOT/dsh-postrm"
+
+    # Patch non-DPKG_ROOT paths in postinst and splice the exact debhelper
+    # postinst-systemd-enable autoscript for both --no-start boot-fence units.
+    sed \
+      -e "s#^STAGED=.*#STAGED=$ROOT/usr/local/share/xpf/staged#" \
+      -e "s#^SBIN=.*#SBIN=$ROOT/usr/local/sbin#" \
+      -e "s#^XPF_RUN_DIR=.*#XPF_RUN_DIR=$ROOT/run/xpf#" \
+      -e "s#^XPF_VERSIONS_DIR=.*#XPF_VERSIONS_DIR=$ROOT/var/lib/xpf/versions#" \
+      -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred#" \
+      -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
+      -e "s#^XPF_PROC_DIR=.*#XPF_PROC_DIR=$ROOT/proc#" \
+      -e "s#^XPF_SYSTEMD_SYSCTL=.*#XPF_SYSTEMD_SYSCTL=$ROOT/usr/lib/systemd/systemd-sysctl#" \
+      -e "s#^XPF_SYSTEMD_SYSCTL_FALLBACK=.*#XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl#" \
+      -e "s#^XPF_POLICY_RC_D=.*#XPF_POLICY_RC_D=$ROOT/usr/sbin/policy-rc.d#" \
+      -e "s#^\([[:space:]]*\)CURRENT_DIR=.*#\1CURRENT_DIR=$ROOT/var/lib/xpf/versions/current#" \
+      -e "s#/run/xpf/upgrade.lock#$ROOT/run/xpf/upgrade.lock#g" \
+      -e "s#/etc/xpf/node-id#$ROOT/etc/xpf/node-id#g" \
+      -e "s#/etc/xpf/appliance#$ROOT/etc/xpf/appliance#g" \
+      -e "s#/etc/xpf/\.configdb#$ROOT/etc/xpf/.configdb#g" \
+      -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
+      "$POSTINST" > "$ROOT/dsh-postinst.raw"
+
+    awk '
+      /^[[:space:]]*#DEBHELPER#[[:space:]]*$/ {
+        print "if [ \"$1\" = \"configure\" ] || [ \"$1\" = \"abort-upgrade\" ] || [ \"$1\" = \"abort-deconfigure\" ] || [ \"$1\" = \"abort-remove\" ]; then"
+        print "    for _u in xpf-transit-closed.service xpf-input-closed.service; do"
+        print "        deb-systemd-helper unmask \"$_u\" >/dev/null || true"
+        print "        if deb-systemd-helper --quiet was-enabled \"$_u\"; then"
+        print "            deb-systemd-helper enable \"$_u\" >/dev/null || true"
+        print "        else"
+        print "            deb-systemd-helper update-state \"$_u\" >/dev/null || true"
+        print "        fi"
+        print "    done"
+        print "fi"
+        next
+      }
+      { print }
+    ' "$ROOT/dsh-postinst.raw" > "$ROOT/dsh-postinst"
+    rm -f "$ROOT/dsh-postinst.raw"
+    chmod +x "$ROOT/dsh-postinst"
+}
+
+dsh_unpack_units() {
+    mkdir -p "$DSH_UNITS_DIR"
+    cp "$UNIT_DIR/xpf-transit-closed.service" "$DSH_UNITS_DIR/xpf-transit-closed.service"
+    cp "$UNIT_DIR/xpf-input-closed.service" "$DSH_UNITS_DIR/xpf-input-closed.service"
+}
+
+dsh_delete_units() {
+    rm -f "$DSH_UNITS_DIR/xpf-transit-closed.service" "$DSH_UNITS_DIR/xpf-input-closed.service"
+}
+
+dsh_assert_all_enabled() {
+    _ctx="$1"
+    for _l in "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ" "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ -L "$_l" ] || { echo "FAIL($_ctx): missing symlink $_l"; exit 1; }
+    done
+    deb-systemd-helper --quiet was-enabled xpf-transit-closed.service || {
+        echo "FAIL($_ctx): deb-systemd-helper was-enabled false for xpf-transit-closed.service"; exit 1; }
+    deb-systemd-helper --quiet is-enabled xpf-transit-closed.service || {
+        echo "FAIL($_ctx): deb-systemd-helper is-enabled false for xpf-transit-closed.service"; exit 1; }
+    deb-systemd-helper --quiet was-enabled xpf-input-closed.service || {
+        echo "FAIL($_ctx): deb-systemd-helper was-enabled false for xpf-input-closed.service"; exit 1; }
+    deb-systemd-helper --quiet is-enabled xpf-input-closed.service || {
+        echo "FAIL($_ctx): deb-systemd-helper is-enabled false for xpf-input-closed.service"; exit 1; }
+}
+
+dsh_assert_no_live_fence_start() {
+    _ctx="$1"
+    if grep -E '(start|restart|enable --now).*xpf-(transit|input)-closed' "$DSH_CALL_LOG" >/dev/null 2>&1; then
+        echo "FAIL($_ctx): boot-fence unit was started live during upgrade/reinstall:"
+        cat "$DSH_CALL_LOG"
+        exit 1
+    fi
+}
+
+# (a) Core #19525: enabled -> apt remove -> apt install (reinstall) -> upgrade
+# restores all three .requires symlinks and deb-systemd-helper enabled state
+# without starting either fence live.
+scenario_dsh_remove_reinstall_restores_boot_fence_requires() {
+    build_dsh_lifecycle_env
+    # 1. Fresh install
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh-install"
+
+    # 2. apt remove xpf (leaving config-files / rc state)
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+    # #10758: .requires links gone, sysinit.target.wants preserved
+    [ ! -L "$DSH_TRANSIT_REQ" ] && [ ! -L "$DSH_INPUT_NET_REQ" ] && [ ! -L "$DSH_INPUT_XPFD_REQ" ] || {
+        echo "FAIL(remove): .requires link survived remove"; exit 1; }
+    [ -L "$DSH_TRANSIT_WANTS" ] && [ -L "$DSH_INPUT_WANTS" ] || {
+        echo "FAIL(remove): sysinit.target.wants link unexpectedly deleted on remove"; exit 1; }
+    # deb-systemd-helper still considers both units was-enabled
+    deb-systemd-helper --quiet was-enabled xpf-transit-closed.service || {
+        echo "FAIL(remove): was-enabled flipped false on remove for transit fence"; exit 1; }
+    deb-systemd-helper --quiet was-enabled xpf-input-closed.service || {
+        echo "FAIL(remove): was-enabled flipped false on remove for input fence"; exit 1; }
+
+    # 3. apt install xpf (reinstall from rc state: postinst configure <old-ver>)
+    : > "$DSH_CALL_LOG"
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    dsh_assert_all_enabled "reinstall"
+    dsh_assert_no_live_fence_start "reinstall"
+
+    # 4. Subsequent apt upgrade keeps all three .requires links + state intact
+    : > "$DSH_CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    dsh_assert_all_enabled "post-reinstall-upgrade"
+    dsh_assert_no_live_fence_start "post-reinstall-upgrade"
+}
+
+# (a2) Same remove+reinstall lifecycle with $has_systemctl=1 inside DPKG_ROOT
+# (matching a real Ubuntu host where /usr/bin/systemctl exists in target root).
+scenario_dsh_remove_reinstall_with_systemctl_present() {
+    build_dsh_lifecycle_env
+    REAL_SYSTEMCTL=$(command -v systemctl || true)
+    [ -n "$REAL_SYSTEMCTL" ] || { echo "FAIL: real systemctl not found"; exit 1; }
+    # Provide an executable /usr/bin/systemctl inside DPKG_ROOT so
+    # deb-systemd-helper takes its $has_systemctl branch.
+    mkdir -p "$DPKG_ROOT/usr/bin"
+    cat > "$DPKG_ROOT/usr/bin/systemctl" <<EOF
+#!/bin/sh
+exec "$REAL_SYSTEMCTL" "\$@"
+EOF
+    chmod +x "$DPKG_ROOT/usr/bin/systemctl"
+    # Replace $ROOT/bin/systemctl shim with a logging wrapper around real
+    # systemctl so deb-systemd-helper's `systemctl --root=... preset` works.
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$DSH_CALL_LOG"
+exec "$REAL_SYSTEMCTL" "\$@"
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "has-systemctl-fresh"
+
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+
+    : > "$DSH_CALL_LOG"
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    dsh_assert_all_enabled "has-systemctl-reinstall"
+    dsh_assert_no_live_fence_start "has-systemctl-reinstall"
+}
+
+# (a3) Reinstall/upgrade after a pre-#19525 prerm deleted the .requires symlinks
+# without updating .dsh-also or per-link statefiles: new postinst repairs state
+# before #DEBHELPER# and restores all three .requires symlinks.
+scenario_dsh_legacy_prerm_remove_then_new_postinst_repairs_requires() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh"
+
+    # Simulate pre-#19525 prerm remove: delete only the 3 .requires symlinks,
+    # leaving .dsh-also and per-link statefiles stale.
+    rm -f "$DSH_TRANSIT_REQ" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"
+    rmdir "$(dirname "$DSH_TRANSIT_REQ")" "$(dirname "$DSH_INPUT_XPFD_REQ")" 2>/dev/null || true
+    # Prove the pre-fix state actually trips deb-systemd-helper was-enabled!
+    if deb-systemd-helper --quiet was-enabled xpf-transit-closed.service; then
+        echo "FAIL(precondition): expected was-enabled false after pre-#19525 remove"; exit 1
+    fi
+    if deb-systemd-helper --quiet was-enabled xpf-input-closed.service; then
+        echo "FAIL(precondition): expected was-enabled false after pre-#19525 remove"; exit 1
+    fi
+
+    : > "$DSH_CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    dsh_assert_all_enabled "legacy-prerm-repair"
+    dsh_assert_no_live_fence_start "legacy-prerm-repair"
+}
+
+# (a4) Direct debian/xpf.postrm fallback path: when a pre-#10758 prerm is
+# skipped and postrm remove scrubs the .requires links + syncs .dsh-also,
+# subsequent reinstall restores all three .requires links without live starts.
+scenario_dsh_postrm_fallback_syncs_state_and_reinstall_restores() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "postrm-fallback-fresh"
+
+    # Skip dsh-prerm; let dsh-postrm remove perform the fallback scrub + sync.
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+    [ ! -L "$DSH_TRANSIT_REQ" ] && [ ! -L "$DSH_INPUT_NET_REQ" ] && [ ! -L "$DSH_INPUT_XPFD_REQ" ] || {
+        echo "FAIL(postrm-fallback): .requires link survived postrm remove"; exit 1; }
+    [ -L "$DSH_TRANSIT_WANTS" ] && [ -L "$DSH_INPUT_WANTS" ] || {
+        echo "FAIL(postrm-fallback): sysinit.target.wants deleted by postrm remove"; exit 1; }
+    deb-systemd-helper --quiet was-enabled xpf-transit-closed.service || {
+        echo "FAIL(postrm-fallback): postrm remove flipped transit was-enabled false"; exit 1; }
+    deb-systemd-helper --quiet was-enabled xpf-input-closed.service || {
+        echo "FAIL(postrm-fallback): postrm remove flipped input was-enabled false"; exit 1; }
+
+    : > "$DSH_CALL_LOG"
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    dsh_assert_all_enabled "postrm-fallback-reinstall"
+    dsh_assert_no_live_fence_start "postrm-fallback-reinstall"
+}
+
+# (b1) Admin intentionally disabled both boot-fence units (`systemctl disable`,
+# removing sysinit.target.wants + .requires while .dsh-also remains): neither
+# upgrade nor remove+reinstall may restore the links.
+scenario_dsh_admin_disabled_not_restored_on_upgrade_or_reinstall() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh"
+
+    # Simulate `systemctl disable xpf-transit-closed.service xpf-input-closed.service`
+    rm -f "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ" \
+          "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"
+
+    # Normal upgrade must keep both disabled.
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    for _l in "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ" "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ ! -L "$_l" ] || { echo "FAIL(disabled-upgrade): restored $_l for admin-disabled unit"; exit 1; }
+    done
+    if deb-systemd-helper --quiet was-enabled xpf-transit-closed.service; then
+        echo "FAIL(disabled-upgrade): transit fence flipped enabled"; exit 1
+    fi
+    if deb-systemd-helper --quiet was-enabled xpf-input-closed.service; then
+        echo "FAIL(disabled-upgrade): input fence flipped enabled"; exit 1
+    fi
+
+    # remove + reinstall must also keep both disabled.
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    for _l in "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ" "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ ! -L "$_l" ] || { echo "FAIL(disabled-reinstall): restored $_l for admin-disabled unit"; exit 1; }
+    done
+    if deb-systemd-helper --quiet was-enabled xpf-transit-closed.service; then
+        echo "FAIL(disabled-reinstall): transit fence flipped enabled"; exit 1
+    fi
+    if deb-systemd-helper --quiet was-enabled xpf-input-closed.service; then
+        echo "FAIL(disabled-reinstall): input fence flipped enabled"; exit 1
+    fi
+}
+
+# (b2) Admin disabled ONLY xpf-transit-closed.service while leaving
+# xpf-input-closed.service enabled: remove+reinstall keeps transit disabled
+# and restores both input .requires links.
+scenario_dsh_admin_disabled_one_unit_restores_only_enabled_unit() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh"
+
+    # Admin disables only xpf-transit-closed.service.
+    rm -f "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ"
+
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+
+    [ ! -L "$DSH_TRANSIT_WANTS" ] && [ ! -L "$DSH_TRANSIT_REQ" ] || {
+        echo "FAIL(partial-disable): restored disabled xpf-transit-closed links"; exit 1; }
+    if deb-systemd-helper --quiet was-enabled xpf-transit-closed.service; then
+        echo "FAIL(partial-disable): disabled transit fence flipped enabled"; exit 1
+    fi
+    [ -L "$DSH_INPUT_WANTS" ] && [ -L "$DSH_INPUT_NET_REQ" ] && [ -L "$DSH_INPUT_XPFD_REQ" ] || {
+        echo "FAIL(partial-disable): failed to restore enabled xpf-input-closed links"; exit 1; }
+    deb-systemd-helper --quiet was-enabled xpf-input-closed.service || {
+        echo "FAIL(partial-disable): enabled input fence lost was-enabled state"; exit 1; }
+    deb-systemd-helper --quiet is-enabled xpf-input-closed.service || {
+        echo "FAIL(partial-disable): enabled input fence lost is-enabled state"; exit 1; }
+}
+
+# (b3) Admin masked a boot-fence unit (/etc/systemd/system/<unit> -> /dev/null):
+# covers all three paths so RequiredBy= is never re-coupled to a masked unit:
+#   - Legacy rm -f + mask + postinst configure
+#   - Path A: masked BEFORE apt remove -> prerm/postrm remove -> postinst configure
+#   - Path B: masked AFTER apt remove (while in rc state) -> postinst configure
+scenario_dsh_admin_masked_unit_not_restored() {
+    # Legacy path: stale .dsh-also after pre-#19525 rm + admin mask.
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "masked-legacy-fresh"
+    rm -f "$DSH_TRANSIT_REQ"
+    ln -sf /dev/null "$DSH_ETC/xpf-transit-closed.service"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    [ ! -L "$DSH_TRANSIT_REQ" ] || {
+        echo "FAIL(masked-legacy): restored .requires link for admin-masked unit"; exit 1; }
+    [ "$(readlink "$DSH_ETC/xpf-transit-closed.service")" = "/dev/null" ] || {
+        echo "FAIL(masked-legacy): disturbed admin /dev/null mask"; exit 1; }
+
+    # Path A: unit masked BEFORE apt remove -> reinstall.
+    rm -rf "$DPKG_ROOT"
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "masked-pathA-fresh"
+    ln -sf /dev/null "$DSH_ETC/xpf-transit-closed.service"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+    [ ! -L "$DSH_TRANSIT_REQ" ] || {
+        echo "FAIL(masked-pathA): prerm/postrm failed to remove .requires link (#10758)"; exit 1; }
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    [ ! -L "$DSH_TRANSIT_REQ" ] || {
+        echo "FAIL(masked-pathA): reinstall restored .requires link for pre-remove masked unit"; exit 1; }
+    [ "$(readlink "$DSH_ETC/xpf-transit-closed.service")" = "/dev/null" ] || {
+        echo "FAIL(masked-pathA): disturbed admin /dev/null mask"; exit 1; }
+    # Unmasked sibling unit still restores cleanly.
+    [ -L "$DSH_INPUT_WANTS" ] && [ -L "$DSH_INPUT_NET_REQ" ] && [ -L "$DSH_INPUT_XPFD_REQ" ] || {
+        echo "FAIL(masked-pathA): unmasked input fence did not restore on reinstall"; exit 1; }
+
+    # Path B: unit masked AFTER apt remove (during rc state) -> reinstall.
+    rm -rf "$DPKG_ROOT"
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "masked-pathB-fresh"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+    ln -sf /dev/null "$DSH_ETC/xpf-transit-closed.service"
+    dsh_unpack_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    [ ! -L "$DSH_TRANSIT_REQ" ] || {
+        echo "FAIL(masked-pathB): reinstall restored .requires link for rc-masked unit"; exit 1; }
+    [ "$(readlink "$DSH_ETC/xpf-transit-closed.service")" = "/dev/null" ] || {
+        echo "FAIL(masked-pathB): disturbed admin /dev/null mask"; exit 1; }
+    [ -L "$DSH_INPUT_WANTS" ] && [ -L "$DSH_INPUT_NET_REQ" ] && [ -L "$DSH_INPUT_XPFD_REQ" ] || {
+        echo "FAIL(masked-pathB): unmasked input fence did not restore on reinstall"; exit 1; }
+}
+
+# (c) Full normal apt upgrade (prerm upgrade -> postrm upgrade -> postinst
+# configure) preserves all three .requires links and enabled state without
+# starting either fence live.
+scenario_dsh_normal_upgrade_preserves_requires_without_start() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh"
+
+    : > "$DSH_CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" upgrade "0.0.5001+gbbbb"
+    dsh_assert_all_enabled "normal-upgrade-after-prerm"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" upgrade "0.0.5001+gbbbb"
+    dsh_assert_all_enabled "normal-upgrade-after-postrm"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure "0.0.5000+gaaaa"
+    dsh_assert_all_enabled "normal-upgrade"
+    dsh_assert_no_live_fence_start "normal-upgrade"
+}
+
+# (d1) abort-remove after prerm remove restores all three .requires links and
+# enabled state without starting either fence live.
+scenario_dsh_abort_remove_restores_requires_without_start() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh"
+
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    [ ! -L "$DSH_TRANSIT_REQ" ] && [ ! -L "$DSH_INPUT_NET_REQ" ] && [ ! -L "$DSH_INPUT_XPFD_REQ" ] || {
+        echo "FAIL(abort-remove): prerm did not remove .requires links"; exit 1; }
+
+    : > "$DSH_CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" abort-remove
+    dsh_assert_all_enabled "abort-remove"
+    dsh_assert_no_live_fence_start "abort-remove"
+}
+
+# (d2) apt purge cleans up all .requires links, sysinit.target.wants links,
+# .dsh-also files, and per-link statefiles with no leftover orphans.
+scenario_dsh_purge_cleans_up_requires_and_state() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh"
+
+    # apt remove followed by apt purge (including orphan temp file sweep)
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-prerm" remove
+    dsh_delete_units
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" remove
+    : > "$DSH_STATE/xpf-transit-closed.service.dsh-also.xpf-tmp.99999"
+    : > "$DSH_STATE/xpf-input-closed.service.dsh-also.xpf-tmp.99999"
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postrm" purge
+
+    for _l in "$DSH_TRANSIT_WANTS" "$DSH_TRANSIT_REQ" "$DSH_INPUT_WANTS" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ ! -L "$_l" ] && [ ! -e "$_l" ] || { echo "FAIL(purge): symlink survived purge: $_l"; exit 1; }
+    done
+    [ ! -e "$DSH_STATE/xpf-transit-closed.service.dsh-also" ] || {
+        echo "FAIL(purge): transit .dsh-also survived purge"; exit 1; }
+    [ ! -e "$DSH_STATE/xpf-input-closed.service.dsh-also" ] || {
+        echo "FAIL(purge): input .dsh-also survived purge"; exit 1; }
+    [ ! -d "$DSH_STATE" ] || {
+        echo "FAIL(purge): deb-systemd-helper-enabled dir not cleaned up on purge"; exit 1; }
+}
+
+# (e) Non-tautology proof: without the #19525 state sync/repair, real
+# deb-systemd-helper permanently drops all three .requires links on reinstall.
+scenario_dsh_oldbug_drops_requires_proves_nontautology() {
+    build_dsh_lifecycle_env
+    PATH="$ROOT/bin:$PATH" "$ROOT/dsh-postinst" configure ""
+    dsh_assert_all_enabled "fresh"
+
+    # Synthesize pre-#19525 remove + postinst: delete the 3 .requires symlinks
+    # without syncing .dsh-also, then run ONLY the debhelper snippet without
+    # prepare_boot_fence_requires_restore.
+    rm -f "$DSH_TRANSIT_REQ" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"
+    for _u in xpf-transit-closed.service xpf-input-closed.service; do
+        deb-systemd-helper unmask "$_u" >/dev/null || true
+        if deb-systemd-helper --quiet was-enabled "$_u"; then
+            deb-systemd-helper enable "$_u" >/dev/null || true
+        else
+            deb-systemd-helper update-state "$_u" >/dev/null || true
+        fi
+    done
+
+    for _l in "$DSH_TRANSIT_REQ" "$DSH_INPUT_NET_REQ" "$DSH_INPUT_XPFD_REQ"; do
+        [ ! -L "$_l" ] || {
+            echo "FAIL(non-tautology): pre-#19525 deb-systemd-helper unexpectedly recreated $_l"; exit 1; }
+    done
+    if deb-systemd-helper --quiet was-enabled xpf-transit-closed.service; then
+        echo "FAIL(non-tautology): pre-#19525 transit was-enabled unexpectedly true"; exit 1
+    fi
+    if deb-systemd-helper --quiet was-enabled xpf-input-closed.service; then
+        echo "FAIL(non-tautology): pre-#19525 input was-enabled unexpectedly true"; exit 1
+    fi
+}
+
+
 run_scenario remove_keeps_versions
 run_scenario remove_barrier_failure_keeps_sysctls_closed
 run_scenario transit_failure_still_removes_input_barrier
@@ -756,4 +1294,15 @@ run_scenario downgrade_keeps_staged_gen_at_floor
 run_scenario downgrade_empty_version_keeps_staged_gen
 run_scenario rerun_after_crash_removes_orphan_dropin
 run_scenario oldbug_leaves_orphan_proves_nontautology
+run_scenario dsh_remove_reinstall_restores_boot_fence_requires
+run_scenario dsh_remove_reinstall_with_systemctl_present
+run_scenario dsh_legacy_prerm_remove_then_new_postinst_repairs_requires
+run_scenario dsh_postrm_fallback_syncs_state_and_reinstall_restores
+run_scenario dsh_admin_disabled_not_restored_on_upgrade_or_reinstall
+run_scenario dsh_admin_disabled_one_unit_restores_only_enabled_unit
+run_scenario dsh_admin_masked_unit_not_restored
+run_scenario dsh_normal_upgrade_preserves_requires_without_start
+run_scenario dsh_abort_remove_restores_requires_without_start
+run_scenario dsh_purge_cleans_up_requires_and_state
+run_scenario dsh_oldbug_drops_requires_proves_nontautology
 echo "ALL POSTRM SCENARIOS PASSED"

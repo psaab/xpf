@@ -1085,6 +1085,27 @@ case (NOT implemented here — see #1922).
   until the verified cut (or the preinst migration) populates
   `versions/<v>/` and flips — early exposure of an unverified staged binary
   is exactly what this avoids.
+- BOOT-FENCE `RequiredBy=` LIFECYCLE (`#10758` + `#19525`): on `apt remove`
+  (`debian/xpf.prerm`, fallback `debian/xpf.postrm`), the three `.requires`
+  symlinks (`systemd-networkd.service.requires/xpf-transit-closed.service`,
+  `systemd-networkd.service.requires/xpf-input-closed.service`, and
+  `xpfd.service.requires/xpf-input-closed.service`) are removed BEFORE the
+  generated stop hook so stopping either fence never propagates a stop to
+  `systemd-networkd` or `xpfd`. When the corresponding `sysinit.target.wants`
+  symlink is still present and recorded in `deb-systemd-helper`'s `.dsh-also`
+  state and the unit is not admin-masked to `/dev/null`, removal also strips
+  that `.requires` entry from `.dsh-also` and deletes its per-link statefile
+  (honoring `DPKG_ROOT`); `debian/xpf.postinst` mirrors this repair before the
+  debhelper enablement snippet on `configure <old-ver>` and `abort-*` (healing
+  pre-`#19525` removals too, skipping units whose `sysinit.target.wants` link
+  is absent, and resyncing `.dsh-also` via `deb-systemd-helper update-state` if
+  an admin masked the unit to `/dev/null` while in `rc` state so `was-enabled`
+  stays false). Reinstalling from `rc` state (`apt remove xpf && apt install
+  xpf`) therefore restores all three `.requires` symlinks and
+  `deb-systemd-helper` enabled state without starting either fence live, while
+  preserving intentional `systemctl disable`, admin `/dev/null` masks, and
+  `apt purge` cleanup (including sweeping any orphan `.dsh-also.xpf-tmp.*`
+  temp files).
 
 ## Dogfood deploy
 

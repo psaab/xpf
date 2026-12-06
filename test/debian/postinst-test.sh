@@ -33,6 +33,9 @@ patched_postinst() {
       -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred#" \
       -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
       -e "s#^XPF_PROC_DIR=.*#XPF_PROC_DIR=$ROOT/proc#" \
+      -e "s#^SYSTEMD_ETC_DIR=.*#SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system#" \
+      -e "s#^DSH_ENABLED_DIR=.*#DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled#" \
+      -e "s#^DSH_MASKED_DIR=.*#DSH_MASKED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-masked#" \
       -e "s#^XPF_SYSTEMD_SYSCTL=.*#XPF_SYSTEMD_SYSCTL=$ROOT/usr/lib/systemd/systemd-sysctl#" \
       -e "s#^XPF_SYSTEMD_SYSCTL_FALLBACK=.*#XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl#" \
       -e "s#^XPF_POLICY_RC_D=.*#XPF_POLICY_RC_D=$ROOT/usr/sbin/policy-rc.d#" \
@@ -95,6 +98,12 @@ patched_postinst() {
         echo "FAIL: patched postinst missing rewritten proc path"; exit 1; }
     [ "$(grep -E '^XPF_SYSTEMD_RUN_DIR=' "$ROOT/postinst" || true)" = "XPF_SYSTEMD_RUN_DIR=$ROOT/run/systemd/system" ] || {
         echo "FAIL: patched postinst missing rewritten systemd run dir path"; exit 1; }
+    [ "$(grep -E '^SYSTEMD_ETC_DIR=' "$ROOT/postinst" || true)" = "SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system" ] || {
+        echo "FAIL: patched postinst missing rewritten SYSTEMD_ETC_DIR path"; exit 1; }
+    [ "$(grep -E '^DSH_ENABLED_DIR=' "$ROOT/postinst" || true)" = "DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled" ] || {
+        echo "FAIL: patched postinst missing rewritten DSH_ENABLED_DIR path"; exit 1; }
+    [ "$(grep -E '^DSH_MASKED_DIR=' "$ROOT/postinst" || true)" = "DSH_MASKED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-masked" ] || {
+        echo "FAIL: patched postinst missing rewritten DSH_MASKED_DIR path"; exit 1; }
     [ "$(grep -E '^XPF_SYSTEMD_SYSCTL=' "$ROOT/postinst" || true)" = "XPF_SYSTEMD_SYSCTL=$ROOT/usr/lib/systemd/systemd-sysctl" ] || {
         echo "FAIL: patched postinst missing rewritten systemd-sysctl path"; exit 1; }
     [ "$(grep -E '^XPF_SYSTEMD_SYSCTL_FALLBACK=' "$ROOT/postinst" || true)" = "XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl" ] || {

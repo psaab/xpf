@@ -80,9 +80,12 @@ DROPIN=/etc/systemd/system/xpfd.service.d/10-xpf-version.conf
 # remove without purge could leave links dangling. xpf.prerm removes them before
 # the generated stop hook; this postrm cleanup is an idempotent fallback for old
 # script flows. Only symlinks are ours.
-TRANSIT_CLOSED_REQUIRES_LINK=/etc/systemd/system/systemd-networkd.service.requires/xpf-transit-closed.service
-INPUT_CLOSED_REQUIRES_LINK=/etc/systemd/system/systemd-networkd.service.requires/xpf-input-closed.service
-INPUT_CLOSED_XPFD_REQUIRES_LINK=/etc/systemd/system/xpfd.service.requires/xpf-input-closed.service
+SYSTEMD_ETC_DIR="${DPKG_ROOT:-}/etc/systemd/system"
+DSH_ENABLED_DIR="${DPKG_ROOT:-}/var/lib/systemd/deb-systemd-helper-enabled"
+DSH_MASKED_DIR="${DPKG_ROOT:-}/var/lib/systemd/deb-systemd-helper-masked"
+TRANSIT_CLOSED_REQUIRES_LINK="$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-transit-closed.service"
+INPUT_CLOSED_REQUIRES_LINK="$SYSTEMD_ETC_DIR/systemd-networkd.service.requires/xpf-input-closed.service"
+INPUT_CLOSED_XPFD_REQUIRES_LINK="$SYSTEMD_ETC_DIR/xpfd.service.requires/xpf-input-closed.service"
 # #10751 early-input handoff marker: per-boot runtime state recording a
 # completed first handoff (daemon/input_barrier_gate_10751.go). A
 # purge+reinstall in one boot would otherwise see a previous daemon's marker
@@ -287,21 +290,76 @@ remove_runtime_dropin() {
     fi
 }
 
+# #19525: mirror xpf.prerm's deb-systemd-helper state sync when postrm's
+# fallback removes a .requires link for an enabled, unmasked boot-fence unit.
+clear_dsh_requires_state() {
+    _unit="$1"
+    _rel="$2"
+    _wants_link="$SYSTEMD_ETC_DIR/sysinit.target.wants/$_unit"
+    _mask_link="$SYSTEMD_ETC_DIR/$_unit"
+    _wants_entry="/etc/systemd/system/sysinit.target.wants/$_unit"
+    _req_entry="/etc/systemd/system/$_rel"
+    _dsh_state="$DSH_ENABLED_DIR/$_unit.dsh-also"
+    _link_state="$DSH_ENABLED_DIR/$_rel"
+
+    [ -L "$_wants_link" ] || return 0
+    if [ -L "$_mask_link" ] && [ ! -e "$DSH_MASKED_DIR/$_unit" ] && \
+       [ "$(readlink "$_mask_link" 2>/dev/null || true)" = "/dev/null" ]; then
+        return 0
+    fi
+    [ -f "$_dsh_state" ] && [ ! -L "$_dsh_state" ] || return 0
+    grep -qxF "$_wants_entry" "$_dsh_state" 2>/dev/null || return 0
+
+    if grep -qxF "$_req_entry" "$_dsh_state" 2>/dev/null; then
+        _tmp="$_dsh_state.xpf-tmp.$$"
+        rm -f "$_tmp" 2>/dev/null || true
+        if (umask 022; grep -vxF "$_req_entry" "$_dsh_state" > "$_tmp") 2>/dev/null && [ -s "$_tmp" ]; then
+            chmod 0644 "$_tmp" 2>/dev/null || true
+            if ! mv -f "$_tmp" "$_dsh_state" 2>/dev/null; then
+                rm -f "$_tmp" 2>/dev/null || true
+                return 0
+            fi
+        else
+            rm -f "$_tmp" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    rm -f "$_link_state" 2>/dev/null || true
+    rmdir "$(dirname "$_link_state")" 2>/dev/null || true
+}
+
+remove_barrier_requires_link() {
+    _unit="$1"
+    _rel="$2"
+    _requires_link="$3"
+    if [ -L "$_requires_link" ]; then
+        echo "xpf: removing legacy boot-barrier .requires link $_requires_link (#10758)" >&2
+        rm -f "$_requires_link"
+        rmdir "$(dirname "$_requires_link")" 2>/dev/null || true
+        clear_dsh_requires_state "$_unit" "$_rel"
+        removed_link=yes
+    fi
+}
+
 # remove_legacy_barrier_requires_links scrubs the pre-#10758 Requires links (plus
 # the #10751 xpfd Requires link) if an older script flow reaches postrm without
 # the new prerm removing them before the generated stop hook. Only symlinks
 # created by systemd enablement are ours; leave regular operator files alone.
 remove_legacy_barrier_requires_links() {
     removed_link=no
-    for requires_link in "$TRANSIT_CLOSED_REQUIRES_LINK" "$INPUT_CLOSED_REQUIRES_LINK" "$INPUT_CLOSED_XPFD_REQUIRES_LINK"; do
-        if [ -L "$requires_link" ]; then
-            echo "xpf: removing legacy boot-barrier .requires link $requires_link (#10758)" >&2
-            rm -f "$requires_link"
-            rmdir "$(dirname "$requires_link")" 2>/dev/null || true
-            removed_link=yes
-        fi
-    done
-    if [ "$removed_link" = yes ] && [ -d /run/systemd/system ]; then
+    remove_barrier_requires_link \
+        "xpf-transit-closed.service" \
+        "systemd-networkd.service.requires/xpf-transit-closed.service" \
+        "$TRANSIT_CLOSED_REQUIRES_LINK"
+    remove_barrier_requires_link \
+        "xpf-input-closed.service" \
+        "systemd-networkd.service.requires/xpf-input-closed.service" \
+        "$INPUT_CLOSED_REQUIRES_LINK"
+    remove_barrier_requires_link \
+        "xpf-input-closed.service" \
+        "xpfd.service.requires/xpf-input-closed.service" \
+        "$INPUT_CLOSED_XPFD_REQUIRES_LINK"
+    if [ "$removed_link" = yes ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
         systemctl daemon-reload 2>/dev/null || true
     fi
 }
@@ -384,6 +442,10 @@ case "$1" in
             # #14620: the transit ownership record is package-derived
             # runtime state; purge consumes it (after the restore above).
             rm -f "$TRANSIT_OWNED_FILE"
+            # #19525: sweep any orphan temp files from interrupted .dsh-also
+            # rewrites so debhelper's purge rmdir_if_empty cleans cleanly.
+            rm -f "$DSH_ENABLED_DIR/xpf-transit-closed.service.dsh-also.xpf-tmp".* \
+                  "$DSH_ENABLED_DIR/xpf-input-closed.service.dsh-also.xpf-tmp".* 2>/dev/null || true
         fi
         ;;
     upgrade)
