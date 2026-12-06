@@ -101,13 +101,29 @@ mouse_elephant_kill_cmd() { mouse_remote_job_kill_cmd iperf3 "$1" iperf3; }
 # Remote `sh -c` body that reports whether ANY iperf3 CLIENT is already
 # running on the traffic source. Exits 1 when one is (the rep must not
 # start: its elephants would share the class with a stranger), 0 when
-# the source is idle.
+# the source is idle, and 2 if pgrep itself errors or is unavailable
+# (fail-closed: a broken probe must not read as an idle source).
 #
-# The `[-]c` bracket is not decoration: `pgrep -f "iperf3 -c "` matches
-# the cmdline of the very `sh -c` that runs it, so the naive pattern
-# reports a stale client on a perfectly idle source, every time.
+# Anchors `iperf3` to argv[0] (bare `iperf3` or `.../iperf3`) so
+# unrelated binaries mentioning `iperf3` and `-c` (e.g. `grep iperf3 -c`,
+# `vim iperf3 -c q`, or `sh -c "iperf3 -s && grep -c ..."`) never false-
+# positive; in production, wrappers (`timeout`, `nohup`, `sh -c`) spawn a
+# real `iperf3` child whose argv[0] is `iperf3` or `/usr/bin/iperf3`.
+# Inspects each matched `iperf3` process's option tokens in POSIX sh with
+# globbing disabled (`set -f`): skips values of mandatory-arg options
+# (so `iperf3 -s --title -client` / `--logfile -client.log` are spared),
+# honors `--`, ignores server mode (`-s` / `--server`), and detects any
+# client invocation regardless of options before `-c` or GNU `--client`
+# (including unambiguous `--cl`..`--client` prefixes, `=` forms, attached
+# `-c<host>`, and bundled no-arg flags `[46JNRVZum]*c`).
+#
+# The `iperf[3]` bracket avoids self-matching the `sh -c` cmdline even
+# before the argv[0] anchor.
 mouse_elephant_stale_check_cmd() {
-    printf 'if pgrep -f "iperf3 [-]c " >/dev/null 2>&1; then exit 1; fi; exit 0'
+    # shellcheck disable=SC2016  # the single quotes are the point: this
+    # printf EMITS a shell snippet that runs on the REMOTE host, so shell
+    # variables must reach it unexpanded.
+    printf '%s' 'set -f; out=$(pgrep -af '\''^([^[:space:]]*/)?iperf[3]([[:space:]]|$)'\'' 2>/dev/null); rc=$?; if [ "$rc" -eq 1 ]; then exit 0; fi; if [ "$rc" -ne 0 ]; then exit 2; fi; printf '\''%s\n'\'' "$out" | { while read -r _pid _argv0 rest; do skip=0; srv=0; cli=0; for tok in $rest; do if [ "$skip" -eq 1 ]; then skip=0; continue; fi; case "$tok" in --) break ;; -s|--server) srv=1 ;; -c|-c*|--cl|--cli|--clie|--clien|--client|--cl=*|--cli=*|--clie=*|--clien=*|--client=*) cli=1 ;; -p|-f|-i|-I|-F|-A|-B|-X|-b|-t|-n|-k|-l|-P|-w|-C|-M|-S|-L|-O|-T|--port|--format|--interval|--pidfile|--file|--affinity|--bind|--bind-dev|--logfile|--title|--extra-data|--congestion|--cport|--connect-timeout|--bitrate|--time|--bytes|--blockcount|--length|--parallel|--window|--set-mss|--tos|--dscp|--flowlabel|--omit|--username|--xbind|--nstreams|--pacing-timer|--fq-rate|--rcv-timeout|--snd-timeout|--server-bitrate-limit|--idle-timeout|--server-max-duration|--rsa-private-key-path|--authorized-users-path|--time-skew-threshold) skip=1 ;; -[46JNRVZum]*) r=${tok#-}; while :; do case "$r" in [46JNRVZum]*) r=${r#?} ;; *) break ;; esac; done; case "$r" in c*) cli=1 ;; s*) srv=1 ;; esac ;; esac; done; if [ "$cli" -eq 1 ] && [ "$srv" -eq 0 ]; then exit 1; fi; done; exit 0; }'
 }
 
 # ---------------------------------------------------------------------------

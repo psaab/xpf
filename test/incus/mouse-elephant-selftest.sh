@@ -54,6 +54,7 @@ cleanup() {
 }
 trap cleanup EXIT
 fails=0
+skips=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 pass() { echo "ok: $*"; }
 
@@ -119,59 +120,193 @@ else
     pass "stop command is a clean no-op on a finished rep"
 fi
 
-# ---- 3. stale-client check, inside an isolated PID namespace.
+# ---- 3. stale-client check, inside an isolated PID namespace (#7159, #19546).
 #
 # The controls must run where the only visible processes are the ones
 # this test started. On a shared dev host any command line that merely
 # MENTIONS an iperf3 client -- an editor, a shell history line, the
 # writer of this very file -- is visible to pgrep, and the idle control
 # would fail for a reason that has nothing to do with the subject. For
-# the same reason the busy-process command line lives in its own script
+# the same reason each stand-in command line lives in its own script
 # file: putting it in the namespace driver's argv makes the driver
 # match its own pattern.
-cat > "${TMP}/busy.sh" <<'BUSY'
-#!/usr/bin/env bash
-exec -a "iperf3 -c 172.16.80.200 -p 5202" sleep 4243
-BUSY
-chmod +x "${TMP}/busy.sh"
+have_pidns() {
+    command -v unshare >/dev/null 2>&1 && unshare -Ufrp --mount-proc true 2>/dev/null
+}
+
 cat > "${TMP}/ns.sh" <<'NS'
 #!/usr/bin/env bash
-. "$1"
-sh -c "$(mouse_elephant_stale_check_cmd)"
-idle=$?
-"$2" &
-for _ in $(seq 1 50); do
-    pgrep -f "$3" >/dev/null 2>&1 && break
-    sleep 0.1
-done
-sh -c "$(mouse_elephant_stale_check_cmd)"
-busy=$?
-printf '%s %s\n' "$idle" "$busy"
+set -u
+lib="$1"
+proc_script="${2:-}"
+. "$lib" || exit 90
+bg=""
+cleanup_ns() {
+    pkill -f '[[:space:]][4]24[13]$' 2>/dev/null || true
+    if [[ -n "$bg" ]]; then
+        kill "$bg" 2>/dev/null || true
+        wait "$bg" 2>/dev/null || true
+    fi
+}
+trap cleanup_ns EXIT
+if [[ -n "$proc_script" ]]; then
+    "$proc_script" >/dev/null 2>&1 &
+    bg=$!
+    ready=0
+    for _ in $(seq 1 50); do
+        if pgrep -f '[[:space:]][4]243$' >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "stand-in process from $proc_script never appeared" >&2
+        exit 91
+    fi
+fi
+cmd=$(mouse_elephant_stale_check_cmd) || exit 92
+[[ -n "$cmd" ]] || exit 93
+sh -c "$cmd"
+rc=$?
+printf 'RESULT=%s\n' "$rc"
+exit 0
 NS
 chmod +x "${TMP}/ns.sh"
 
-ns_results=""
-if unshare -Ufrp --mount-proc true 2>/dev/null; then
-    ns_results=$(unshare -Ufrp --mount-proc \
-        bash "${TMP}/ns.sh" "$LIB" "${TMP}/busy.sh" 'sleep 4243' 2>/dev/null | tail -1)
+run_stale_ns_case() {
+    local label="$1" want_rc="$2" proc_script="${3:-}"
+    local out ns_rc got_rc
+    out=$(unshare -Ufrp --mount-proc \
+        bash "${TMP}/ns.sh" "$LIB" "$proc_script" 2>"${TMP}/ns.err")
+    ns_rc=$?
+    got_rc=$(printf '%s\n' "$out" | sed -n 's/^RESULT=//p' | tail -1)
+    if [[ "$ns_rc" -ne 0 || ! "$got_rc" =~ ^[0-9]+$ ]]; then
+        fail "stale-client ns driver failed for ${label} (ns_rc=${ns_rc}, out='${out}', err='$(cat "${TMP}/ns.err" 2>/dev/null)')"
+        return
+    fi
+    if [[ "$got_rc" != "$want_rc" ]]; then
+        fail "stale-client check (${label}): got rc=${got_rc}, want rc=${want_rc}"
+    else
+        pass "stale-client check (${label}): rc=${got_rc}"
+    fi
+}
+
+if ! have_pidns; then
+    if [[ "${XPF_REQUIRE_NETNS:-0}" == 1 ]]; then
+        fail "unprivileged PID namespaces unavailable; stale-client controls NOT run (XPF_REQUIRE_NETNS=1)"
+    else
+        # Not a pass: record the skip so this script exits 77 (SKIP)
+        # instead of 0 (PASS) in scripts/run-selftests.sh.
+        echo "SKIP: unprivileged PID namespaces unavailable; stale-client controls NOT run" >&2
+        skips=$((skips + 1))
+    fi
+else
+    # 3a. Truly idle PID namespace: catches self-matching patterns.
+    run_stale_ns_case "idle source" 0 ""
+
+    # 3b. Busy and negative controls: every iperf3 client argv shape used
+    # across the repo and general getopt_long forms (options before -c,
+    # --client and --cl..--client prefixes, attached -c, bundled no-arg
+    # short flags, full path) must exit 1; servers (including --title/-logfile
+    # values starting with -c), `-- -c`, and non-iperf3 argv[0] binaries
+    # (grep, vim, compound sh -c) must exit 0.
+    while IFS='|' read -r label want_rc fake_argv; do
+        cat > "${TMP}/proc.sh" <<PROC
+#!/usr/bin/env bash
+exec -a $(printf '%q' "$fake_argv") sleep 4243
+PROC
+        chmod +x "${TMP}/proc.sh"
+        run_stale_ns_case "$label" "$want_rc" "${TMP}/proc.sh"
+    done <<'CASES'
+direct iperf3 -c|1|iperf3 -c 172.16.80.200 -p 5202
+failover-client-lib --json-stream ... -c|1|iperf3 --json-stream --forceflush --connect-timeout 5000 -t 60 -c 172.16.80.200 -p 5201 -P 4
+failover-client-lib --connect-timeout -B ... -c|1|iperf3 --connect-timeout 3000 -B 172.16.50.10 -t 30 -c 172.16.80.200
+stress-failover --forceflush ... -c|1|iperf3 --forceflush --connect-timeout 5000 -t 60 -c 172.16.80.200
+cos-be-contention -J --forceflush -c|1|iperf3 -J --forceflush -c 172.16.80.200 -p 5202 -P 4 -t 30
+ha-validation -6 -J -c|1|iperf3 -6 -J -c 2001:db8::1 -p 5201 -P 4 -t 10
+full path /usr/bin/iperf3 -J -c|1|/usr/bin/iperf3 -J -c 172.16.80.200
+long option --client <host>|1|iperf3 --client 172.16.80.200 -p 5202
+long option -J --client=<host>|1|iperf3 -J --client=172.16.80.200 -p 5202
+getopt_long prefix --cl <host>|1|iperf3 --cl 172.16.80.200 -p 5202
+getopt_long prefix -J --cli=<host>|1|iperf3 -J --cli=172.16.80.200 -p 5202
+attached -c<host>|1|iperf3 -c172.16.80.200 -p 5202
+bundled short flags -4c|1|iperf3 -4c 172.16.80.200 -p 5202
+bundled short flags -Jc|1|iperf3 -Jc 172.16.80.200 -p 5202
+client with -T -s title before -c|1|iperf3 -T -s -c 172.16.80.200
+iperf3 server -s|0|iperf3 -s -p 5202
+iperf3 server --server -D|0|iperf3 --server -p 5202 -D
+iperf3 server with --connect-timeout/-C/-Tclient/-Icheck/client path|0|iperf3 -s --connect-timeout 5000 --logfile /tmp/iperf3-client.log -C cubic -Tclient -Icheck.pid
+iperf3 server with --title -client|0|iperf3 -s --title -client -p 5202
+iperf3 server with --logfile -client.log|0|iperf3 -s --logfile -client.log -p 5202
+iperf3 server --client-bogus prefix|0|iperf3 -s --client-bogus 1
+iperf3 end-of-options -- -c|0|iperf3 -- -c 172.16.80.200
+sh -c wrapping iperf3 -s (-c before iperf3)|0|sh -c iperf3 -s -p 5202
+compound sh -c with iperf3 -s and grep -c|0|sh -c iperf3 -s -p 5202 && grep -c ok /tmp/a
+non-iperf3 argv[0] grep iperf3 -c|0|grep iperf3 -c /tmp/foo.log
+non-iperf3 argv[0] vim iperf3 -c q|0|vim iperf3 -c q
+unrelated prefix binary myiperf3 -c|0|myiperf3 -c 172.16.80.200
+unrelated suffix binary iperf3-wrapper -c|0|iperf3-wrapper -c 172.16.80.200
+CASES
+
+    # 3c. Real NUL-separated multi-argv processes (argv[0] is literally
+    # `.../iperf3` or `iperf3`, with separate argv[1..N] tokens):
+    # (1) direct full-path iperf3 client, (2) real `timeout` spawning a child
+    # iperf3 client, and (3) simultaneous iperf3 server + iperf3 client.
+    cat > "${TMP}/hold.sh" <<'HOLD'
+#!/usr/bin/env bash
+sleep 4243
+HOLD
+    chmod +x "${TMP}/hold.sh"
+
+    cat > "${TMP}/proc-multi.sh" <<MULTI_WRAP
+#!/usr/bin/env bash
+exec -a "${TMP}/stale-bin/iperf3" bash "${TMP}/hold.sh" --json-stream --forceflush --connect-timeout 5000 -t 60 -c 172.16.80.200 -p 5201 -P 4 4243
+MULTI_WRAP
+    chmod +x "${TMP}/proc-multi.sh"
+    run_stale_ns_case "real multi-argv /.../iperf3 --json-stream ... -c" 1 "${TMP}/proc-multi.sh"
+
+    cat > "${TMP}/proc-timeout.sh" <<TIMEOUT_WRAP
+#!/usr/bin/env bash
+exec timeout -k 5 90 bash -c 'exec -a iperf3 bash "\$1" --json-stream --forceflush -t 60 -c 172.16.80.200 4243' _ "${TMP}/hold.sh"
+TIMEOUT_WRAP
+    chmod +x "${TMP}/proc-timeout.sh"
+    run_stale_ns_case "real timeout spawning child iperf3 --json-stream ... -c" 1 "${TMP}/proc-timeout.sh"
+
+    cat > "${TMP}/proc-both.sh" <<'BOTH_WRAP'
+#!/usr/bin/env bash
+(exec -a "iperf3 -s -p 5202" sleep 4241) &
+for _ in $(seq 1 50); do
+    pgrep -f '[[:space:]][4]241$' >/dev/null 2>&1 && break
+    sleep 0.05
+done
+exec -a "iperf3 --json-stream -c 172.16.80.200" sleep 4243
+BOTH_WRAP
+    chmod +x "${TMP}/proc-both.sh"
+    run_stale_ns_case "simultaneous iperf3 server and client" 1 "${TMP}/proc-both.sh"
 fi
 
-if [[ -z "$ns_results" ]]; then
-    # Not a pass. An unrunnable control is a third state, not a green
-    # one, so say so on stderr rather than counting it either way.
-    echo "SKIP: unprivileged PID namespaces unavailable; stale-client controls NOT run" >&2
+# 3d. Fail-closed probe-error controls (no PID namespace needed): missing or
+# failing pgrep must NOT report idle (rc 0); it must exit 2.
+env PATH=/nonexistent /bin/sh -c "$(mouse_elephant_stale_check_cmd)"
+missing_pgrep_rc=$?
+if [[ "$missing_pgrep_rc" == "2" ]]; then
+    pass "stale-client check fails closed (rc=2) when pgrep is unavailable"
 else
-    read -r idle_rc busy_rc <<< "$ns_results"
-    if [[ "$idle_rc" != "0" ]]; then
-        fail "stale-client check reports a stale client on an IDLE source (rc=$idle_rc; self-matching pattern?)"
-    else
-        pass "stale-client check passes on an idle source"
-    fi
-    if [[ "$busy_rc" == "0" ]]; then
-        fail "stale-client check passed while an iperf3 client was running"
-    else
-        pass "stale-client check fails when an iperf3 client is already running"
-    fi
+    fail "stale-client check did not fail closed without pgrep (got rc=${missing_pgrep_rc}, want 2)"
+fi
+mkdir -p "${TMP}/bad-pgrep"
+cat > "${TMP}/bad-pgrep/pgrep" <<'BADPGREP'
+#!/bin/sh
+exit 2
+BADPGREP
+chmod +x "${TMP}/bad-pgrep/pgrep"
+PATH="${TMP}/bad-pgrep:${PATH}" /bin/sh -c "$(mouse_elephant_stale_check_cmd)"
+bad_pgrep_rc=$?
+if [[ "$bad_pgrep_rc" == "2" ]]; then
+    pass "stale-client check fails closed (rc=2) when pgrep errors"
+else
+    fail "stale-client check did not fail closed on pgrep error (got rc=${bad_pgrep_rc}, want 2)"
 fi
 
 # ---- 4. the generic job layer, used by both mpstat samplers (#8270).
@@ -256,4 +391,9 @@ if [[ $fails -ne 0 ]]; then
     echo "mouse-elephant-selftest: $fails failure(s)" >&2
     exit 1
 fi
+if [[ $skips -ne 0 ]]; then
+    echo "SKIP: mouse-elephant-selftest: $skips section(s) skipped (unprivileged PID namespaces unavailable)" >&2
+    exit 77
+fi
 echo "mouse-elephant-selftest: all checks passed"
+exit 0

@@ -120,7 +120,8 @@ run_bash() {
 	if [ "$rc" -eq 0 ]; then
 		passl "$script"
 	elif [ "$rc" -eq 77 ]; then
-		skipl "$script ($(echo "$out" | grep -m1 -i skip || echo 'tool unavailable'))"
+		reason=$(printf '%s\n' "$out" | grep -m1 '^SKIP:' || printf '%s\n' "$out" | grep -m1 -i skip || echo 'tool unavailable')
+		skipl "$script ($reason)"
 	else
 		faill "$script"
 		echo "$out" | sed 's/^/      /'
@@ -140,7 +141,8 @@ run_shell() {
 	if [ "$rc" -eq 0 ]; then
 		passl "$script"
 	elif [ "$rc" -eq 77 ]; then
-		skipl "$script ($(echo "$out" | grep -m1 -i skip || echo 'tool unavailable'))"
+		reason=$(printf '%s\n' "$out" | grep -m1 '^SKIP:' || printf '%s\n' "$out" | grep -m1 -i skip || echo 'tool unavailable')
+		skipl "$script ($reason)"
 	else
 		faill "$script"
 		echo "$out" | sed 's/^/      /'
@@ -594,7 +596,10 @@ run_bash test/incus/failover-clock-selftest.sh
 run_bash test/incus/screen-probe-selftest.sh
 run_bash test/incus/v6-na-recovery-12495-selftest.sh
 run_bash test/incus/target-services-selftest.sh
-# #16213: the mouse target's systemd address unit (declarative .200 alias).
+# #16213, #19022, #19546: the mouse target's systemd address unit, real-listener
+# provider checks, and #19022 UDP echo PKTINFO reply-source cells. SKIPs (77)
+# when unprivileged user namespaces (or unshare/ip/ss) are unavailable;
+# XPF_REQUIRE_NETNS=1 turns that SKIP into a failure.
 run_bash test/incus/mouse-target-setup-selftest.sh
 run_bash test/incus/with-cluster-selftest.sh
 # #18987: the VM type guard uses the 7.0.1-supported JSON list interface.
@@ -636,12 +641,14 @@ run_bash test/incus/test-wire-properties-selftest.sh
 # unprivileged: the privileged netns pipeline (real probes, real nft drop,
 # real capture) runs via `make test-wire-gate-hermetic-lib` as root.
 run_bash test/incus/wire-gate-hermetic-selftest.sh --no-live
-# #7159: the mouse-latency elephant generator's remote lifecycle. Hermetic --
-# a fake iperf3 plus an unprivileged PID namespace; no incus, no cluster. The
-# defect it guards produced a CORRUPT MEASUREMENT, not an error: killing the
-# local incus-exec client left the remote 90 s iperf3 running, so the next rep
-# shared the shaped class with its own predecessor and the whole cell voided
-# with a plausible cwnd-not-settled reason. Needs bash.
+# #7159, #19546: the mouse-latency elephant generator's remote lifecycle and
+# stale-client guard. Hermetic -- a fake iperf3 plus an unprivileged PID
+# namespace; no incus, no cluster. The defect it guards produced a CORRUPT
+# MEASUREMENT, not an error: killing the local incus-exec client left the
+# remote 90 s iperf3 running, so the next rep shared the shaped class with its
+# own predecessor and the whole cell voided with a plausible cwnd-not-settled
+# reason. Needs bash; SKIPs (77) when unprivileged PID namespaces are
+# unavailable (XPF_REQUIRE_NETNS=1 turns that SKIP into a failure).
 run_bash test/incus/mouse-elephant-selftest.sh
 # #8302: the harness reachability census's own self-test. Hermetic (fixture
 # repos under a mktemp -d). It is a gate ABOUT gates, so every defence is

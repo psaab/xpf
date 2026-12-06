@@ -206,14 +206,51 @@ class RemoteJobLifecycleWiringTests(unittest.TestCase):
         cos_idx = SCRIPT.index('"${SCRIPT_DIR}/apply-cos-config.sh"')
         self.assertLess(guard_idx, cos_idx)
 
+    def test_stale_elephant_guard_distinguishes_busy_from_probe_and_exec_errors(self):
+        """#19546: rc=0 idle, rc=1 stale-client INVALID, rc=2/* ABORT exit 1."""
+        m = re.search(
+            r'(?ms)^set \+e\nincus_exec "\$SOURCE" sh -c "\$\(mouse_elephant_stale_check_cmd\)"'
+            r'.*?^esac$',
+            SCRIPT,
+        )
+        self.assertIsNotNone(m, "step 0a stale-client dispatch block must exist in test-mouse-latency.sh")
+        dispatch = m.group(0)
+        for fake_rc, want_exit, want_stderr, want_invalid in (
+            (0, 0, "", False),
+            (1, 0, "an iperf3 client is already running on src-box", True),
+            (2, 1, "ABORT: stale-elephant-client probe failed on src-box", False),
+            (127, 1, "ABORT: stale-elephant-client check failed on src-box (incus_exec rc=127)", False),
+        ):
+            with self.subTest(stale_rc=fake_rc), tempfile.TemporaryDirectory() as tmp:
+                harness = os.path.join(tmp, "step0a.sh")
+                with open(harness, "w") as f:
+                    f.write(
+                        "set -euo pipefail\n"
+                        'SOURCE="src-box"\n'
+                        f'OUT_DIR="{tmp}"\n'
+                        'mouse_elephant_stale_check_cmd() { printf "true"; }\n'
+                        f'incus_exec() {{ return {fake_rc}; }}\n'
+                        'invalidate() { : > "${OUT_DIR}/INVALID-$1"; echo "REP INVALID: $1" >&2; exit 0; }\n'
+                        + dispatch + "\n"
+                        'echo "CONTINUED"\n'
+                    )
+                proc = subprocess.run(["bash", harness], capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, want_exit, proc.stdout + proc.stderr)
+                invalid_marker = os.path.join(tmp, "INVALID-stale-elephant-client")
+                self.assertEqual(os.path.exists(invalid_marker), want_invalid)
+                if fake_rc == 0:
+                    self.assertIn("CONTINUED", proc.stdout)
+                    self.assertEqual(proc.stderr, "")
+                else:
+                    self.assertNotIn("CONTINUED", proc.stdout)
+                    self.assertIn(want_stderr, proc.stderr)
+                if fake_rc in (2, 127):
+                    self.assertNotIn("an iperf3 client is already running", proc.stderr)
+
     def test_every_remote_job_pidfile_is_swept_with_the_stale_artifacts(self):
         for _, job, _ in self.REMOTE_JOBS:
             with self.subTest(job=job):
                 self.assertIn("/tmp/%s-${REP_TAG}.pid" % job, SCRIPT)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TargetSplitWiringTests(unittest.TestCase):
@@ -467,3 +504,162 @@ class AbortIsDistinguishableTests(unittest.TestCase):
             # is down" — it must reach the artifact, not just stderr.
             self.assertIn("6201:OPEN", doc["verdict"]["target_services_scan"])
             self.assertEqual(doc["summaries"], {})
+
+
+class SelftestSkipContractTests(unittest.TestCase):
+    """#19546: netns/PID-ns selftests must exit 77 on SKIP, never 0 (PASS).
+
+    run_bash in scripts/run-selftests.sh maps rc 0 to PASS (discarding any
+    SKIP: output) and maps rc 77 to SKIP. Both mouse-elephant-selftest.sh and
+    mouse-target-setup-selftest.sh previously printed SKIP: and exited 0 when
+    unprivileged namespaces were unavailable, silently counting skipped
+    netns/PID-ns coverage (including the sole #19022 echo PKTINFO cells) as
+    PASS, and mouse-elephant-selftest.sh also masked a namespace-driver crash
+    as SKIP.
+    """
+
+    REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+    ELEPHANT_SELFTEST = pathlib.Path(__file__).with_name("mouse-elephant-selftest.sh")
+    TARGET_SETUP_SELFTEST = pathlib.Path(__file__).with_name("mouse-target-setup-selftest.sh")
+    RUN_SELFTESTS = REPO_ROOT / "scripts" / "run-selftests.sh"
+
+    def _stub_unshare_env(self, tmp, unshare_body, require_netns=None):
+        stub_dir = os.path.join(tmp, "stub-bin")
+        os.makedirs(stub_dir, exist_ok=True)
+        stub = os.path.join(stub_dir, "unshare")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\n" + unshare_body + "\n")
+        os.chmod(stub, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+        env.pop("XPF_REQUIRE_NETNS", None)
+        if require_netns is not None:
+            env["XPF_REQUIRE_NETNS"] = require_netns
+        return env
+
+    def test_mouse_elephant_selftest_exits_77_when_pidns_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._stub_unshare_env(tmp, "exit 1")
+            proc = subprocess.run(
+                ["bash", str(self.ELEPHANT_SELFTEST)],
+                cwd=str(self.REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 77, proc.stdout + proc.stderr)
+            self.assertIn("SKIP:", proc.stderr)
+            self.assertNotIn("all checks passed", proc.stdout)
+
+    def test_mouse_elephant_selftest_fails_when_require_netns_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._stub_unshare_env(tmp, "exit 1", require_netns="1")
+            proc = subprocess.run(
+                ["bash", str(self.ELEPHANT_SELFTEST)],
+                cwd=str(self.REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("FAIL:", proc.stderr)
+            self.assertIn("XPF_REQUIRE_NETNS=1", proc.stderr)
+
+    def test_mouse_elephant_selftest_does_not_mask_ns_driver_crash_as_skip(self):
+        # Probe `unshare -Ufrp --mount-proc true` succeeds, but the real ns.sh
+        # invocation crashes with empty output and non-zero rc. Must FAIL (1),
+        # never SKIP (77) or PASS (0).
+        stub_body = 'if [ "$*" = "-Ufrp --mount-proc true" ]; then exit 0; fi; exit 1'
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._stub_unshare_env(tmp, stub_body)
+            proc = subprocess.run(
+                ["bash", str(self.ELEPHANT_SELFTEST)],
+                cwd=str(self.REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("FAIL:", proc.stderr)
+            self.assertIn("stale-client ns driver failed", proc.stderr)
+            self.assertNotIn("SKIP:", proc.stderr)
+
+    def test_mouse_target_setup_selftest_exits_77_when_netns_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._stub_unshare_env(tmp, "exit 1")
+            proc = subprocess.run(
+                ["bash", str(self.TARGET_SETUP_SELFTEST)],
+                cwd=str(self.REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 77, proc.stdout + proc.stderr)
+            self.assertIn("SKIP:", proc.stdout + proc.stderr)
+            self.assertNotIn("all checks passed", proc.stdout)
+
+    def test_mouse_target_setup_selftest_fails_when_require_netns_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._stub_unshare_env(tmp, "exit 1", require_netns="1")
+            proc = subprocess.run(
+                ["bash", str(self.TARGET_SETUP_SELFTEST)],
+                cwd=str(self.REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("FAIL:", proc.stderr)
+            self.assertIn("XPF_REQUIRE_NETNS=1", proc.stderr)
+
+    def test_run_bash_classifies_both_selftests_as_skip_when_unshare_unavailable(self):
+        runner_src = self.RUN_SELFTESTS.read_text()
+        m_runner = re.search(
+            r"(?ms)^passl\(\) .*?^run_bash\(\) \{.*?^\}$",
+            runner_src,
+        )
+        self.assertIsNotNone(m_runner, "passl..run_bash block must exist in run-selftests.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._stub_unshare_env(tmp, "exit 1")
+            harness = os.path.join(tmp, "driver.sh")
+            with open(harness, "w") as f:
+                f.write(
+                    "set -u\n"
+                    f'TMPDIR="${{TMPDIR:-{tmp}}}"; GOTMPDIR="${{GOTMPDIR:-{tmp}}}"\n'
+                    "export TMPDIR GOTMPDIR\n"
+                    "PASS=0; FAIL=0; SKIP=0; FAILED_LEGS=''\n"
+                    + m_runner.group(0) + "\n"
+                    "run_bash test/incus/mouse-elephant-selftest.sh\n"
+                    "run_bash test/incus/mouse-target-setup-selftest.sh\n"
+                    'printf "COUNTS PASS=%s FAIL=%s SKIP=%s\\n" "$PASS" "$FAIL" "$SKIP"\n'
+                )
+            proc = subprocess.run(
+                ["sh", harness],
+                cwd=str(self.REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stderr, "", proc.stderr)
+            self.assertIn("COUNTS PASS=0 FAIL=0 SKIP=2", proc.stdout, proc.stdout + proc.stderr)
+            self.assertIn(
+                "SKIP: test/incus/mouse-elephant-selftest.sh (SKIP: unprivileged PID namespaces unavailable",
+                proc.stdout,
+            )
+            self.assertIn(
+                "SKIP: test/incus/mouse-target-setup-selftest.sh (SKIP: #19022: provider cells with real listeners",
+                proc.stdout,
+            )
+            self.assertNotIn("a skipped claim probe", proc.stdout)
+            self.assertNotIn("PASS:", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

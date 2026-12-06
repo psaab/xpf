@@ -286,11 +286,31 @@ fi
 # LOUD, attributed INVALID rather than a corrupted number. It also
 # catches the other way this happens: another agent driving traffic
 # from the same source container while this rep runs.
-if ! incus_exec "$SOURCE" sh -c "$(mouse_elephant_stale_check_cmd)" \
-        < /dev/null > /dev/null 2>&1; then
-    echo "an iperf3 client is already running on ${SOURCE}" >&2
-    invalidate "stale-elephant-client"
-fi
+# Exit codes from mouse_elephant_stale_check_cmd (#19546):
+#   0 = idle (no iperf3 client running),
+#   1 = stale iperf3 client running (INVALID-stale-elephant-client),
+#   2 = probe error (pgrep missing/failed; abort, do not misreport as busy),
+#   * = incus_exec transport/invocation error (abort).
+set +e
+incus_exec "$SOURCE" sh -c "$(mouse_elephant_stale_check_cmd)" \
+    < /dev/null > /dev/null 2>&1
+stale_rc=$?
+set -e
+case "$stale_rc" in
+    0) : ;;  # idle, ok
+    1)
+        echo "an iperf3 client is already running on ${SOURCE}" >&2
+        invalidate "stale-elephant-client"
+        ;;
+    2)
+        echo "ABORT: stale-elephant-client probe failed on ${SOURCE} (pgrep unavailable or errored, rc=2)" >&2
+        exit 1
+        ;;
+    *)
+        echo "ABORT: stale-elephant-client check failed on ${SOURCE} (incus_exec rc=${stale_rc})" >&2
+        exit 1
+        ;;
+esac
 
 # ---- step 1: CoS preflight (fixture-apply only, plan §3.3 + R4 MED 4).
 # Copilot R3 #5: apply-cos-config replicates from primary to peer, so

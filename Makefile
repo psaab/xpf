@@ -1314,7 +1314,10 @@ test-cluster-lock-lib:
 # target-services.sh is now the one place that knows that contract; this gates
 # its predicate (scoped, so an unrelated class does not block a two-port smoke)
 # and its diagnosis (the whole grid, every missing port named). Hermetic —
-# `incus` is stubbed, no cluster.
+# `incus` is stubbed, no cluster. mouse-target-setup-selftest.sh exits 77
+# when unprivileged user namespaces or unshare/ip/ss are unavailable (which
+# makes `make` fail non-zero, while scripts/run-selftests.sh classifies exit 77
+# as SKIP; XPF_REQUIRE_NETNS=1 turns that SKIP into a failure).
 test-target-services-lib:
 	bash ./test/incus/target-services-selftest.sh
 	bash ./test/incus/mouse-target-setup-selftest.sh
@@ -1387,10 +1390,14 @@ test-cos-apply-lib:
 # 90 s iperf3 running, so an early-INVALID rep handed its load to the next one
 # and a whole cell voided reporting cwnd-not-settled. Hermetic -- fake iperf3
 # on PATH plus an unprivileged PID namespace for the stale-client controls; no
-# incus, no cluster. Run it after touching test-mouse-latency.sh.
+# incus, no cluster. Run the Python wiring/skip-contract tests first so they
+# still execute on hosts without unprivileged PID namespaces before
+# mouse-elephant-selftest.sh exits 77 (which makes `make` fail non-zero, while
+# scripts/run-selftests.sh classifies exit 77 as SKIP; XPF_REQUIRE_NETNS=1
+# turns that SKIP into a failure). Run it after touching test-mouse-latency.sh.
 test-mouse-elephant-lib:
-	bash ./test/incus/mouse-elephant-selftest.sh
 	python3 -m unittest discover -s test/incus -p 'test_mouse_latency_shell_test.py'
+	bash ./test/incus/mouse-elephant-selftest.sh
 
 # Self-test the #7796 FBF DSCP ip-rule apply leg. The defect this guards is
 # INVISIBLE to a compile-side test: the pre-fix code built a well-formed

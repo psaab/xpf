@@ -46,6 +46,7 @@ cleanup_selftest() {
 }
 trap cleanup_selftest EXIT
 fails=0
+skips=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 pass() { echo "ok: $*"; }
 
@@ -575,6 +576,7 @@ netns_skip() { # <what>
         fail "$1 need unshare, ip, ss and unprivileged user namespaces (XPF_REQUIRE_NETNS=1)"
     else
         echo "SKIP: $1 (no unshare/ip/ss or unprivileged user namespaces)"
+        skips=$((skips + 1))
     fi
 }
 
@@ -703,9 +705,10 @@ fi
 # Here 127.0.0.1 is the primary and 127.0.0.3 the alias: 127/8 is local but
 # only 127.0.0.1 is the route's source. Cell C runs the harness's own
 # udp_session_probe.py (a connected socket) to the alias. Each control on the
-# primary address separates "wrong source" from "echo not running". SKIP
-# without unshare/ip/ss or unprivileged user namespaces (have_netns); XPF_REQUIRE_NETNS=1
-# turns that SKIP into a failure.
+# primary address separates "wrong source" from "echo not running". SKIPs the
+# whole script (exit 77) without unshare/ip/ss or unprivileged user namespaces
+# (have_netns), so run_bash classifies SKIP instead of PASS; XPF_REQUIRE_NETNS=1
+# turns that SKIP into a failure (exit 1).
 cat > "${TMP}/echo-client.py" <<'PY'
 import socket, subprocess, sys, time
 probe_script, probe_log = sys.argv[1], sys.argv[2]
@@ -1261,9 +1264,13 @@ $(<"${TMP}/up.out")"
     fi
 done
 
-if [[ $fails -eq 0 ]]; then
-    echo "mouse-target-setup selftest: all checks passed"
-    exit 0
+if [[ $fails -ne 0 ]]; then
+    echo "mouse-target-setup selftest: ${fails} check(s) FAILED" >&2
+    exit 1
 fi
-echo "mouse-target-setup selftest: ${fails} check(s) FAILED" >&2
-exit 1
+if [[ $skips -ne 0 ]]; then
+    echo "SKIP: mouse-target-setup selftest: ${skips} netns check group(s) skipped (no unshare/ip/ss or unprivileged user namespaces)" >&2
+    exit 77
+fi
+echo "mouse-target-setup selftest: all checks passed"
+exit 0
