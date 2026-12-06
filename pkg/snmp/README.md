@@ -856,12 +856,30 @@ packet handlers, and MIB view that call into them.
   kernel and contends with the interface reconcile and VRRP; an aggressive
   poller could amplify a single GETBULK into a netlink DoS. The snapshot is
   lazy: a PDU that never touches the ifTable/ifXTable (e.g. a system-group GET
-  of `sysUpTime`) triggers no dump at all. The public one-shot forms
+  of `sysUpTime`, a system-group GETNEXT/GETBULK whose responses stay within
+  `system`, or a GETNEXT/GETBULK probing past `ifXTable` at or above
+  `oidPastIfXTable`) triggers no dump at all (#19512). `findNextOIDSnap`
+  resolves OIDs strictly below `oidIfNumber` directly from `staticOIDs` and
+  short-circuits OIDs `>= oidPastIfXTable` to `nil`, while `findNextV1OIDSnapWith`
+  defers `len(snap.mibOIDs())` until a Counter64/empty node actually forces a
+  second loop step (preserving the #7433 step bound without waking `ifDataFn`
+  on v1 system walks), and mixed/spanning GETNEXT and GETBULK PDUs prewarm
+  `snap` or refresh pre-snapshot `sysUpTime.0` varbinds so `0 <= ifLastChange
+  <= sysUpTime` (#19513) still holds. On the daemon side, `buildSNMPIfData`
+  caches ethtool `LINKMODES_GET` link speeds per-agent with a 5s TTL
+  (`snmpLinkSpeedCache` in `pkg/daemon/daemon_snmp_speed_cache.go`), reuses a
+  single genetlink connection with transport-error redial (keeping the socket
+  alive across all kernel `NLMSG_ERROR` replies), skips non-physical virtual
+  link types (VRFs, tunnels, veths, bridges, loopback), inherits
+  VLAN/macvlan/ipvlan/ipvtap speeds from their local parent, and invalidates
+  affected entries (plus bond `MasterIndex`) on live netlink link events,
+  post-ENOBUFS monitor resyncs, and HA RG failovers (#19512). The public one-shot forms
   (`getOIDValue` / `findNextOID`) build a fresh single-use snapshot and are for
   single-object callers/tests only — multi-varbind handlers use the `*Snap`
   forms with one shared snapshot. `ifSnapshot` is not safe for concurrent use;
   each request builds its own. Fail-on-revert guard:
-  `TestV2cGetBulk_SingleLinkListPerPDU`.
+  `TestV2cGetBulk_SingleLinkListPerPDU`,
+  `TestSystemGroupGetNextAndGetBulkAvoidIfData19512`.
 - **The Serve loop budgets requests per source IP (#9917 F-139, #10113).** The
   loop stays strictly serial — which is what keeps the `lastPacket` v3-auth
   pattern safe — so one fast manager or valid-credential flood would otherwise

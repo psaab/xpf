@@ -166,6 +166,12 @@ var (
 	// 5=ifOutBroadcastPkts, 6=ifHCInOctets, 7=ifHCInUcastPkts,
 	// 10=ifHCOutOctets, 11=ifHCOutUcastPkts, 15=ifHighSpeed, 18=ifAlias
 	ifXTableColumns = []int{1, 2, 3, 4, 5, 6, 7, 10, 11, 15, 18}
+
+	// oidPastIfXTable is the smallest OID strictly greater than every served
+	// ifXTable entry (1.3.6.1.2.1.31.1.1.1.<maxCol+1>). Any GETNEXT/GETBULK
+	// probe >= oidPastIfXTable is guaranteed to be past the end of the MIB
+	// view without materializing the interface snapshot (#19512).
+	oidPastIfXTable = append(append([]int(nil), oidIfXTablePrefix...), ifXTableColumns[len(ifXTableColumns)-1]+1)
 )
 
 // IfData represents a single network interface for the SNMP ifTable/ifXTable.
@@ -843,11 +849,15 @@ func (s *ifSnapshot) get() []IfData {
 	return s.data
 }
 
-// prewarmForGET loads snap ahead of GET varbinds when any OID touches
+// prewarmForGET loads snap ahead of GET/GETNEXT varbinds when any OID touches
 // ifNumber/ifTable/ifXTable so sysUpTime is sampled after snap.get() (#19513).
+// OIDs at or past oidPastIfXTable cannot resolve to any served ifXTable column
+// and therefore skip prewarming (#19512).
 func (s *ifSnapshot) prewarmForGET(oids [][]int) {
 	for _, oid := range oids {
-		if oidEqual(oid, oidIfNumber) || oidHasPrefix(oid, oidIfTablePrefix) || oidHasPrefix(oid, oidIfXTablePrefix) {
+		if oidEqual(oid, oidIfNumber) ||
+			oidHasPrefix(oid, oidIfTablePrefix) ||
+			(oidHasPrefix(oid, oidIfXTablePrefix) && oidCompare(oid, oidPastIfXTable) < 0) {
 			s.get()
 			return
 		}
@@ -1415,7 +1425,9 @@ func (a *Agent) handleV1GetNext(community []byte, pduBody []byte) []byte {
 	snap := a.newIfSnapshot()
 	snap.prewarmForGET(oids)
 	varbinds := make([]varbind, 0, len(oids))
+	var preSnapSysUpTime []int
 	for i, oid := range oids {
+		wasLoaded := snap.loaded
 		nextOID, val, valTag := a.findNextV1OIDSnap(oid, snap)
 		if nextOID == nil {
 			// End of MIB view: v1 signals this as noSuchName on the whole PDU
@@ -1423,8 +1435,12 @@ func (a *Agent) handleV1GetNext(community []byte, pduBody []byte) []byte {
 			return a.buildResponseVersion(snmpVersion1, community, requestID,
 				errNoSuchName, i+1, echoVarbinds(oids))
 		}
+		if !wasLoaded && !snap.loaded && oidEqual(nextOID, oidSysUpTime) {
+			preSnapSysUpTime = append(preSnapSysUpTime, len(varbinds))
+		}
 		varbinds = append(varbinds, varbind{oid: nextOID, tag: valTag, value: val})
 	}
+	a.refreshSysUpTimeIfSnapshotLoaded(varbinds, preSnapSysUpTime, snap)
 
 	return a.boundGetResponseVersion(snmpVersion1, community, requestID, varbinds)
 }
@@ -1480,12 +1496,20 @@ func (a *Agent) findNextV1OIDSnapWith(
 	nextOID func([]int, *ifSnapshot) []int,
 ) ([]int, []byte, byte) {
 	cur := oid
-	// +1 so the bound can never be tighter than a legitimate walk: the first
-	// call may start below the view, and a walk that skips every OID in it is
-	// still correct.
-	maxSteps := len(snap.mibOIDs()) + 1
+	// #19512: compute maxSteps lazily ONLY if the loop actually skips a
+	// non-v1 node (steps >= 1). Since len(snap.mibOIDs())+1 >= 1, steps == 0
+	// can never trip steps > maxSteps; deferring snap.mibOIDs() until step 1
+	// avoids triggering an interface netlink/ethtool dump on system-group
+	// v1 GETNEXT requests while keeping the exact #7433 step bound intact.
+	var maxSteps int
 	for steps := 0; ; steps++ {
-		if steps > maxSteps {
+		if steps == 1 {
+			// +1 so the bound can never be tighter than a legitimate walk: the
+			// first call may start below the view, and a walk that skips every
+			// OID in it is still correct.
+			maxSteps = len(snap.mibOIDs()) + 1
+		}
+		if steps > 0 && steps > maxSteps {
 			slog.Warn("SNMP: v1 successor walk exceeded the MIB view length; the "+
 				"successor lookup is not strictly advancing (#7433)",
 				"start_oid", oid, "cursor", cur, "steps", steps, "view_len", maxSteps-1)
@@ -1648,19 +1672,40 @@ func (a *Agent) handleGetNext(community []byte, pduBody []byte) []byte {
 
 	// One interface snapshot for the whole PDU (#4013).
 	snap := a.newIfSnapshot()
+	snap.prewarmForGET(oids)
 	var varbinds []varbind
+	var preSnapSysUpTime []int
 	for _, oid := range oids {
 		nextOID := a.findNextOIDSnap(oid, snap)
 		if nextOID == nil {
 			// End of MIB view.
 			varbinds = append(varbinds, varbind{oid: oid, tag: tagEndOfMibView, value: nil})
 		} else {
+			if !snap.loaded && oidEqual(nextOID, oidSysUpTime) {
+				preSnapSysUpTime = append(preSnapSysUpTime, len(varbinds))
+			}
 			val, valTag := a.getOIDValueSnap(nextOID, snap)
 			varbinds = append(varbinds, varbind{oid: nextOID, tag: valTag, value: val})
 		}
 	}
+	a.refreshSysUpTimeIfSnapshotLoaded(varbinds, preSnapSysUpTime, snap)
 
 	return a.boundGetResponse(community, requestID, varbinds)
+}
+
+// refreshSysUpTimeIfSnapshotLoaded re-samples any sysUpTime.0 varbinds that
+// were emitted before snap.get() ran when a later varbind in the same PDU
+// loaded the interface snapshot (#19512, #19513). This preserves 0 <=
+// ifLastChange <= sysUpTime for mixed/spanning GETNEXT and GETBULK PDUs
+// without eagerly calling ifDataFn on pure system-group requests.
+func (a *Agent) refreshSysUpTimeIfSnapshotLoaded(varbinds []varbind, sysUpTimeIndices []int, snap *ifSnapshot) {
+	if !snap.loaded || len(sysUpTimeIndices) == 0 {
+		return
+	}
+	fresh := berEncodeTimeTicks(int(a.SysUpTime()))
+	for _, idx := range sysUpTimeIndices {
+		varbinds[idx].value = fresh
+	}
 }
 
 // boundGetResponse builds a v2c GET/GETNEXT GetResponse and enforces the local
@@ -1785,6 +1830,7 @@ func (a *Agent) handleGetBulk(community []byte, pduBody []byte) []byte {
 // endOfMibView placement of #5065 are untouched.
 func (a *Agent) buildBulkVarbinds(oids [][]int, nonRepeaters, maxRepetitions int, snap *ifSnapshot, maxBytes int) []varbind {
 	var varbinds []varbind
+	var preSnapSysUpTime []int
 	budget := bulkBudget{max: maxBytes}
 
 	// Non-repeaters: a single GETNEXT for each of the first nonRepeaters OIDs.
@@ -1794,11 +1840,15 @@ func (a *Agent) buildBulkVarbinds(oids [][]int, nonRepeaters, maxRepetitions int
 		if nextOID == nil {
 			vb = varbind{oid: oids[i], tag: tagEndOfMibView, value: nil}
 		} else {
+			if !snap.loaded && oidEqual(nextOID, oidSysUpTime) {
+				preSnapSysUpTime = append(preSnapSysUpTime, len(varbinds))
+			}
 			val, valTag := a.getOIDValueSnap(nextOID, snap)
 			vb = varbind{oid: nextOID, tag: valTag, value: val}
 		}
 		varbinds = append(varbinds, vb)
 		if budget.add(vb) {
+			a.refreshSysUpTimeIfSnapshotLoaded(varbinds, preSnapSysUpTime, snap)
 			return varbinds
 		}
 	}
@@ -1807,6 +1857,7 @@ func (a *Agent) buildBulkVarbinds(oids [][]int, nonRepeaters, maxRepetitions int
 	// across repetitions and emitted repetition-major.
 	repeaterCount := len(oids) - nonRepeaters
 	if repeaterCount <= 0 || maxRepetitions <= 0 {
+		a.refreshSysUpTimeIfSnapshotLoaded(varbinds, preSnapSysUpTime, snap)
 		return varbinds
 	}
 	cursors := make([][]int, repeaterCount)
@@ -1830,16 +1881,21 @@ func (a *Agent) buildBulkVarbinds(oids [][]int, nonRepeaters, maxRepetitions int
 				vb = varbind{oid: cursors[c], tag: tagEndOfMibView, value: nil}
 				exhausted[c] = true
 			default:
+				if !snap.loaded && oidEqual(nextOID, oidSysUpTime) {
+					preSnapSysUpTime = append(preSnapSysUpTime, len(varbinds))
+				}
 				val, valTag := a.getOIDValueSnap(nextOID, snap)
 				vb = varbind{oid: nextOID, tag: valTag, value: val}
 				cursors[c] = nextOID
 			}
 			varbinds = append(varbinds, vb)
 			if budget.add(vb) {
+				a.refreshSysUpTimeIfSnapshotLoaded(varbinds, preSnapSysUpTime, snap)
 				return varbinds
 			}
 		}
 	}
+	a.refreshSysUpTimeIfSnapshotLoaded(varbinds, preSnapSysUpTime, snap)
 	return varbinds
 }
 
@@ -2123,6 +2179,26 @@ func (a *Agent) findNextOID(oid []int) []int {
 // interface snapshot, so a GETNEXT/GETBULK walk reads the interface list once
 // per PDU rather than once per next-OID lookup.
 func (a *Agent) findNextOIDSnap(oid []int, snap *ifSnapshot) []int {
+	// #19512: avoid materializing snap.mibOIDs() (and triggering ifDataFn /
+	// netlink LinkList + ethtool) when the successor is statically determined:
+	//   1. Any OID strictly less than staticOIDs[last] (oidIfNumber) has its
+	//      successor in staticOIDs, which is always the leading sorted prefix
+	//      of mibOIDs() regardless of interface count. System-group GETNEXT /
+	//      GETBULK walks thus never touch ifDataFn until they step into
+	//      ifNumber/ifTable.
+	//   2. Any OID >= oidPastIfXTable is strictly greater than every served
+	//      OID (static, ifTable, ifXTable) and therefore always yields
+	//      endOfMibView (nil) without reading interfaces.
+	if len(staticOIDs) > 0 && oidCompare(oid, staticOIDs[len(staticOIDs)-1]) < 0 {
+		i := sort.Search(len(staticOIDs), func(i int) bool {
+			return oidCompare(staticOIDs[i], oid) > 0
+		})
+		return staticOIDs[i]
+	}
+	if len(oidPastIfXTable) > 0 && oidCompare(oid, oidPastIfXTable) >= 0 {
+		return nil
+	}
+
 	// #6597: binary search the per-PDU ordered MIB view instead of scanning it.
 	// sort.Search returns the first index whose OID sorts strictly after `oid`,
 	// which is exactly the GETNEXT successor.

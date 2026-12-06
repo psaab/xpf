@@ -436,6 +436,10 @@ func (a *Agent) handleV3Packet(msgBody []byte) []byte {
 		if err != nil {
 			return nil
 		}
+		if defaultContext {
+			snap.prewarmForGET(oids)
+		}
+		var preSnapSysUpTime []int
 		for _, oid := range oids {
 			if !defaultContext {
 				respVarbinds = append(respVarbinds, varbind{oid: oid, tag: tagEndOfMibView})
@@ -445,10 +449,14 @@ func (a *Agent) handleV3Packet(msgBody []byte) []byte {
 			if nextOID == nil {
 				respVarbinds = append(respVarbinds, varbind{oid: oid, tag: tagEndOfMibView})
 			} else {
+				if !snap.loaded && oidEqual(nextOID, oidSysUpTime) {
+					preSnapSysUpTime = append(preSnapSysUpTime, len(respVarbinds))
+				}
 				val, valTag := a.getOIDValueSnap(nextOID, snap)
 				respVarbinds = append(respVarbinds, varbind{oid: nextOID, tag: valTag, value: val})
 			}
 		}
+		a.refreshSysUpTimeIfSnapshotLoaded(respVarbinds, preSnapSysUpTime, snap)
 
 	case pduGetBulkRequest:
 		var oids [][]int

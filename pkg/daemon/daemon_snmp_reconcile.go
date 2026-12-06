@@ -5,9 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/mdlayher/genetlink"
-	nl "github.com/mdlayher/netlink"
-	"golang.org/x/sys/unix"
 	"hash/fnv"
 	"log/slog"
 	"net"
@@ -247,108 +244,6 @@ func snmpConfigHash(cfg *config.Config) uint64 {
 // than silently reported as an empty ifTable (#5523 C179-123).
 var snmpLinkLister = netlink.LinkList
 
-// snmpLinkSpeedReader reads the physical link rate in Mbps from ethtool's
-// generic-netlink LINKMODES_GET family. Missing or unsupported link rates are
-// represented as zero; TxQLen is unrelated to the interface's bandwidth.
-var snmpLinkSpeedReader = readSNMPLinkSpeeds
-
-func readSNMPLinkSpeeds(links []netlink.Link) map[int]uint32 {
-	speeds := make(map[int]uint32, len(links))
-	conn, err := genetlink.Dial(nil)
-	if err != nil {
-		return speeds
-	}
-	defer conn.Close()
-	family, err := conn.GetFamily("ethtool")
-	if err != nil {
-		return speeds
-	}
-	for _, link := range links {
-		attrs := link.Attrs()
-		if attrs.Name == "lo" || attrs.Index <= 0 {
-			continue
-		}
-		speed, err := readEthtoolLinkSpeed(conn, family.ID, attrs.Index)
-		if err == nil {
-			speeds[attrs.Index] = speed
-		}
-	}
-	return speeds
-}
-
-func readEthtoolLinkSpeed(conn *genetlink.Conn, familyID uint16, ifIndex int) (uint32, error) {
-	attrs := nl.NewAttributeEncoder()
-	attrs.Nested(uint16(unix.ETHTOOL_A_LINKMODES_HEADER), func(header *nl.AttributeEncoder) error {
-		header.Uint32(uint16(unix.ETHTOOL_A_HEADER_DEV_INDEX), uint32(ifIndex))
-		return nil
-	})
-	data, err := attrs.Encode()
-	if err != nil {
-		return 0, err
-	}
-	messages, err := conn.Execute(genetlink.Message{
-		Header: genetlink.Header{
-			Command: uint8(unix.ETHTOOL_MSG_LINKMODES_GET),
-			Version: 1,
-		},
-		Data: data,
-	}, familyID, nl.Request)
-	if err != nil {
-		return 0, err
-	}
-	for _, message := range messages {
-		if message.Header.Command != uint8(unix.ETHTOOL_MSG_LINKMODES_GET_REPLY) {
-			continue
-		}
-		speed, found, err := parseEthtoolLinkSpeed(message.Data)
-		if err != nil {
-			return 0, err
-		}
-		if found {
-			return speed, nil
-		}
-	}
-	return 0, fmt.Errorf("ethtool link-modes reply omitted link speed")
-}
-
-func parseEthtoolLinkSpeed(data []byte) (uint32, bool, error) {
-	attrs, err := nl.NewAttributeDecoder(data)
-	if err != nil {
-		return 0, false, err
-	}
-	var speed uint32
-	found := false
-	for attrs.Next() {
-		if attrs.Type() == uint16(unix.ETHTOOL_A_LINKMODES_SPEED) {
-			speed = attrs.Uint32()
-			found = true
-		}
-	}
-	if err := attrs.Err(); err != nil {
-		return 0, false, err
-	}
-	if speed == ^uint32(0) { // Linux SPEED_UNKNOWN is -1, encoded as all ones.
-		return 0, found, nil
-	}
-	return speed, found, nil
-}
-
-func snmpIfSpeedValues(speedMbps uint32) (ifSpeed, ifHighSpeed uint32) {
-	if speedMbps == 0 || speedMbps == ^uint32(0) {
-		return 0, 0
-	}
-	ifHighSpeed = speedMbps
-	// ifSpeed is 32-bit bits/s; saturate rates beyond its range while
-	// ifHighSpeed retains the full ethtool rate in Mbps.
-	maxSpeed := ^uint32(0)
-	if speedMbps > maxSpeed/1_000_000 {
-		ifSpeed = maxSpeed
-	} else {
-		ifSpeed = speedMbps * 1_000_000
-	}
-	return ifSpeed, ifHighSpeed
-}
-
 // snmpIfDataWarnInterval bounds how often buildSNMPIfData emits its
 // netlink-failure warning. buildSNMPIfData runs once per SNMP poll and a
 // manager may poll several times a second, so a persistently failing
@@ -575,11 +470,12 @@ func (d *Daemon) daemonSNMPRethInfos() []snmpRethInfo {
 
 // recordSNMPRethRGTransition updates synthetic bondless RETH ifLastChange
 // timestamps when an RG's primary ownership changes in handleClusterEventMerged
-// (#19513), so between-poll Primary <-> Secondary failovers stamp exact
-// failover time without taking snmpReconMu.
+// (#19513), and invalidates the owning member's cached ethtool link speed
+// (#19512) so post-failover polls refresh without taking snmpReconMu.
 func (d *Daemon) recordSNMPRethRGTransition(rg int, primary bool) {
 	tracker := d.snmpLastChange.Load()
-	if tracker == nil {
+	speedCache := d.snmpSpeedCache.Load()
+	if tracker == nil && speedCache == nil {
 		return
 	}
 	now := time.Now()
@@ -587,13 +483,31 @@ func (d *Daemon) recordSNMPRethRGTransition(rg int, primary bool) {
 		if r.RedundancyGroup != rg {
 			continue
 		}
-		rethOper := 2
-		if primary {
-			if link, err := d.fabricLinkByName(r.MemberName); err == nil && link != nil && link.Attrs() != nil && linkOperUp(link.Attrs()) {
-				rethOper = 1
+		var memberLink netlink.Link
+		if link, err := d.fabricLinkByName(r.MemberName); err == nil && link != nil && link.Attrs() != nil {
+			memberLink = link
+		}
+		if speedCache != nil {
+			if memberLink != nil && memberLink.Attrs().Index > 0 {
+				attrs := memberLink.Attrs()
+				speedCache.invalidate(attrs.Index)
+				if attrs.ParentIndex > 0 {
+					speedCache.invalidate(attrs.ParentIndex)
+				}
+				if attrs.MasterIndex > 0 {
+					speedCache.invalidate(attrs.MasterIndex)
+				}
+			} else {
+				speedCache.invalidateAll()
 			}
 		}
-		tracker.recordTransition(snmpRethIndexBase+r.Index, rethOper, now)
+		if tracker != nil {
+			rethOper := 2
+			if primary && memberLink != nil && linkOperUp(memberLink.Attrs()) {
+				rethOper = 1
+			}
+			tracker.recordTransition(snmpRethIndexBase+r.Index, rethOper, now)
+		}
 	}
 }
 
@@ -640,26 +554,33 @@ func synthesizeRethRows(kernelRows []snmp.IfData, reths []snmpRethInfo, now time
 // buildSNMPKernelIfData returns only kernel (netlink) rows, without
 // reth synthesis. It is the member-row source for synthesizeRethRows.
 func buildSNMPKernelIfData() []snmp.IfData {
-	return buildSNMPIfDataWith(false, snmpLastChangeTracker, nil)
+	return buildSNMPIfDataWith(false, snmpLastChangeTracker, nil, nil)
 }
 
 // buildSNMPIfData returns the live interface table for the SNMP ifTable /
 // ifXTable, read from netlink at call time, using the standalone fallback
 // lastChangeTracker and snmpRethSource. Production agents wire
 // d.buildSNMPIfData(tracker) via startSNMPLocked so each agent instance uses
-// its own startTime-anchored tracker and daemon-scoped reth resolver (#19513).
+// its own startTime-anchored tracker, bounded ethtool speed cache, and
+// daemon-scoped reth resolver (#19513, #19512).
 func buildSNMPIfData() []snmp.IfData {
-	return buildSNMPIfDataWith(true, snmpLastChangeTracker, nil)
+	return buildSNMPIfDataWith(true, snmpLastChangeTracker, nil, nil)
 }
 
 // buildSNMPIfData returns the live interface table for this daemon's SNMP
 // agent, anchored to tracker's agent-startTime epoch and this daemon's active
-// config / cluster state (#19513).
+// config / cluster state and per-agent ethtool speed cache (#19513, #19512).
+// When no agent speed cache is installed (stopped/unstarted daemon), it falls
+// back to the one-shot reader without allocating a persistent genetlink FD.
 func (d *Daemon) buildSNMPIfData(tracker *lastChangeTracker) []snmp.IfData {
-	return buildSNMPIfDataWith(true, tracker, d.daemonSNMPRethInfos)
+	var speedCache *snmpLinkSpeedCache
+	if d != nil {
+		speedCache = d.snmpSpeedCache.Load()
+	}
+	return buildSNMPIfDataWith(true, tracker, speedCache, d.daemonSNMPRethInfos)
 }
 
-func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, rethFn func() []snmpRethInfo) []snmp.IfData {
+func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *snmpLinkSpeedCache, rethFn func() []snmpRethInfo) []snmp.IfData {
 	if tracker == nil {
 		tracker = snmpLastChangeTracker
 	}
@@ -694,7 +615,13 @@ func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, rethFn func(
 	}
 	var speedMbpsByIndex map[int]uint32
 	if len(links) > 0 {
-		speedMbpsByIndex = snmpLinkSpeedReader(links)
+		if speedCache != nil {
+			speedMbpsByIndex = speedCache.read(links, snmpLinkSpeedReader)
+		} else if snmpLinkSpeedReader != nil {
+			speedMbpsByIndex = snmpLinkSpeedReader(links)
+		} else {
+			speedMbpsByIndex = readSNMPLinkSpeeds(links)
+		}
 	}
 	var result []snmp.IfData
 	for _, link := range links {
@@ -1026,6 +953,9 @@ func (d *Daemon) startSNMPLocked(cfg *config.Config) error {
 	// day-2 enable, and VRF-rebind restarts, with pre-start states reading 0
 	// per RFC 2863 and no cross-restart/cross-daemon tracker leakage.
 	tracker := newLastChangeTracker(agent.StartTime())
+	// #19512: per-agent TTL + event-invalidated ethtool link-speed cache with
+	// a persistent genetlink connection scoped to this agent's lifetime/netns.
+	speedCache := newSNMPLinkSpeedCache(snmpLinkSpeedCacheTTL)
 	if vrfDevice == "" {
 		slog.Warn("SNMP management VRF is not configured; serving from main routing table")
 	}
@@ -1056,6 +986,9 @@ func (d *Daemon) startSNMPLocked(cfg *config.Config) error {
 	wg := &sync.WaitGroup{}
 	d.snmpAgent = agent
 	d.snmpLastChange.Store(tracker)
+	if prevCache := d.snmpSpeedCache.Swap(speedCache); prevCache != nil {
+		prevCache.close()
+	}
 	d.snmpCtx = ctx
 	d.snmpCancel = cancel
 	d.snmpWg = wg
@@ -1158,6 +1091,9 @@ func (d *Daemon) teardownSNMPLocked() {
 	}
 	d.snmpAgent = nil
 	d.snmpLastChange.Store(nil)
+	if oldCache := d.snmpSpeedCache.Swap(nil); oldCache != nil {
+		oldCache.close()
+	}
 	d.snmpCtx = nil
 	d.snmpCancel = nil
 	d.snmpWg = nil

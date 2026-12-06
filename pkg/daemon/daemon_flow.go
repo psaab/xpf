@@ -1069,6 +1069,16 @@ func (d *Daemon) monitorLinkState(ctx context.Context) {
 			if attrs == nil || attrs.Name == "lo" {
 				return
 			}
+			// #19512: invalidate cached ethtool speed for any non-lo link that
+			// received a kernel link notification (carrier flap, speed
+			// renegotiation, bond slave change, or RTM_DELLINK), plus its bond
+			// master (MasterIndex) whose aggregate speed depends on slave state.
+			if cache := d.snmpSpeedCache.Load(); cache != nil {
+				cache.invalidate(attrs.Index)
+				if attrs.MasterIndex > 0 {
+					cache.invalidate(attrs.MasterIndex)
+				}
+			}
 			if !seeded {
 				// Retry initial seed before treating streamed events as live
 				// transitions; if listing still fails, seed this link silently
@@ -1100,6 +1110,15 @@ func (d *Daemon) resyncLinkState(prevOper map[int]bool, emit bool) bool {
 	if err != nil {
 		slog.Warn("SNMP link monitor: link re-sync failed", "err", err)
 		return false
+	}
+	// #19512: on post-ENOBUFS/resubscribe catch-up (emit == true), netlink
+	// events may have been dropped while unsubscribed, so a link could have
+	// flapped and renegotiated speed while ending up in the same oper state.
+	// Flush the speed cache so the next SNMP poll re-reads fresh speeds.
+	if emit {
+		if cache := d.snmpSpeedCache.Load(); cache != nil {
+			cache.invalidateAll()
+		}
 	}
 	for _, l := range links {
 		attrs := l.Attrs()
@@ -1149,6 +1168,9 @@ func (d *Daemon) applyLinkState(prevOper map[int]bool, index int, name string, u
 		return // no change
 	}
 	prevOper[index] = up
+	if cache := d.snmpSpeedCache.Load(); cache != nil {
+		cache.invalidate(index)
+	}
 	if tracker := d.snmpLastChange.Load(); tracker != nil {
 		now := time.Now()
 		oper := 2

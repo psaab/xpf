@@ -739,15 +739,16 @@ type Daemon struct {
 	// the reconcile against itself; the agent's own cfgMu still guards the
 	// live authorization/community swap done by UpdateConfig.
 	snmpReconMu        sync.Mutex
-	snmpCtx            context.Context                   // lifetime context for the agent + monitor goroutines
-	snmpCancel         context.CancelFunc                // cancels snmpCtx (day-2 disable / shutdown)
-	snmpWg             *sync.WaitGroup                   // joins the listener + link-state monitor goroutines
-	snmpHash           uint64                            // FxHash-free FNV of the SNMP stanza and its management-VRF bind
-	snmpHashSet        bool                              // true once snmpHash reflects a running agent
-	snmpVRFDevice      string                            // VRF device pinned by the running listener; empty means main table
-	snmpVRFIndex       int                               // kernel ifindex of snmpVRFDevice at listener start; 0 = main table / unknown (#16626)
-	snmpMonitorRunning bool                              // true while the link-state monitor goroutine is live
-	snmpLastChange     atomic.Pointer[lastChangeTracker] // per-agent ifLastChange tracker anchored to snmpAgent.StartTime() (#19513)
+	snmpCtx            context.Context                    // lifetime context for the agent + monitor goroutines
+	snmpCancel         context.CancelFunc                 // cancels snmpCtx (day-2 disable / shutdown)
+	snmpWg             *sync.WaitGroup                    // joins the listener + link-state monitor goroutines
+	snmpHash           uint64                             // FxHash-free FNV of the SNMP stanza and its management-VRF bind
+	snmpHashSet        bool                               // true once snmpHash reflects a running agent
+	snmpVRFDevice      string                             // VRF device pinned by the running listener; empty means main table
+	snmpVRFIndex       int                                // kernel ifindex of snmpVRFDevice at listener start; 0 = main table / unknown (#16626)
+	snmpMonitorRunning bool                               // true while the link-state monitor goroutine is live
+	snmpLastChange     atomic.Pointer[lastChangeTracker]  // per-agent ifLastChange tracker anchored to snmpAgent.StartTime() (#19513)
+	snmpSpeedCache     atomic.Pointer[snmpLinkSpeedCache] // per-agent TTL + event-invalidated ethtool link-speed cache (#19512)
 	// Cumulative SNMP trap counters survive Agent replacement during
 	// disable/re-enable and management-VRF changes. Guarded by snmpReconMu.
 	snmpTrapsEnqueued uint64
