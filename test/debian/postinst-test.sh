@@ -410,6 +410,150 @@ EOF
     fi
 }
 
+# === #19535: seed-failure fallback must preserve foreign sbin symlinks ===
+# Combining a foreign symlink at $SBIN/xpfd and $SBIN/cli with a failing
+# seed-runtime stub must leave both foreign symlinks untouched while falling
+# back uncontested names direct-to-staged.
+scenario_first_install_seed_failure_preserves_foreign_symlinks() {
+    mkdir -p "$STAGED" "$SBIN" "$ROOT/opt/tools"
+    for b in $BINS; do
+        printf 'staged-%s\n' "$b" > "$STAGED/$b"
+        chmod 0755 "$STAGED/$b"
+    done
+    cat > "$STAGED/xpfd" <<'EOF'
+#!/bin/sh
+case "$1" in
+    seed-runtime) exit 1 ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod 0755 "$STAGED/xpfd"
+    printf 'foreign-xpfd\n' > "$ROOT/opt/tools/xpfd"
+    printf 'foreign-cli\n' > "$ROOT/opt/tools/cli"
+    chmod 0755 "$ROOT/opt/tools/xpfd" "$ROOT/opt/tools/cli"
+    ln -s "$ROOT/opt/tools/xpfd" "$SBIN/xpfd"
+    ln -s "$ROOT/opt/tools/cli" "$SBIN/cli"
+
+    "$ROOT/postinst" configure "" 2> "$ROOT/stderr.txt"
+
+    for b in xpfd cli; do
+        [ -L "$SBIN/$b" ] || { echo "FAIL: foreign $b symlink was removed on seed failure"; exit 1; }
+        [ "$(readlink "$SBIN/$b")" = "$ROOT/opt/tools/$b" ] || {
+            echo "FAIL: foreign $b symlink was overwritten on seed failure to $(readlink "$SBIN/$b")"; exit 1; }
+        [ ! -e "$SBIN/$b.xpf-saved" ] && [ ! -L "$SBIN/$b.xpf-saved" ] || {
+            echo "FAIL: foreign $b symlink was needlessly moved aside on seed failure"; exit 1; }
+    done
+    for b in $BINS; do
+        case "$b" in xpfd|cli) continue ;; esac
+        [ -L "$SBIN/$b" ] || { echo "FAIL: uncontested $b link absent after seed failure"; exit 1; }
+        [ "$(readlink "$SBIN/$b")" = "$STAGED/$b" ] || {
+            echo "FAIL: uncontested $b fallback is not direct-staged (got $(readlink "$SBIN/$b"))"; exit 1; }
+    done
+    grep -q 'WARNING seed-runtime failed' "$ROOT/stderr.txt" || {
+        echo "FAIL: seed-failure fallback warning not printed"; exit 1; }
+    grep -q 'preserving existing' "$ROOT/stderr.txt" || {
+        echo "FAIL: foreign-symlink preservation warning not printed"; exit 1; }
+}
+
+# #19535 step-5 failure: seed-runtime succeeds through step 4 (repointing
+# xpf-owned links to versions/current/<bin> while skipping foreign symlinks)
+# and then fails at step 5 (e.g. staged-gen Publish error). The fallback loop
+# must treat versions/current/<bin> as xpf-owned (repointing them back to
+# $STAGED/<bin>) while preserving both resolvable and dangling foreign symlinks.
+scenario_first_install_seed_step5_failure_repoints_current_and_preserves_foreign() {
+    mkdir -p "$STAGED" "$SBIN" "$ROOT/opt/tools"
+    for b in $BINS; do
+        printf 'staged-%s\n' "$b" > "$STAGED/$b"
+        chmod 0755 "$STAGED/$b"
+    done
+    printf 'foreign-xpfd\n' > "$ROOT/opt/tools/xpfd"
+    chmod 0755 "$ROOT/opt/tools/xpfd"
+    ln -s "$ROOT/opt/tools/xpfd" "$SBIN/xpfd"
+    # Dangling foreign symlink at cli (target intentionally absent).
+    ln -s "$ROOT/opt/tools/dangling-cli" "$SBIN/cli"
+
+    cat > "$STAGED/xpfd" <<EOF
+#!/bin/sh
+case "\$1" in
+    seed-runtime)
+        mkdir -p "$VERSIONS/1.0.0"
+        for b in $BINS; do cp "$STAGED/\$b" "$VERSIONS/1.0.0/\$b"; done
+        ln -sfn 1.0.0 "$CURRENT"
+        for b in $BINS; do
+            if [ -L "$SBIN/\$b" ] && [ "\$(readlink "$SBIN/\$b")" != "$STAGED/\$b" ] && [ "\$(readlink "$SBIN/\$b")" != "$CURRENT/\$b" ]; then
+                :
+            else
+                ln -sfnT "$CURRENT/\$b" "$SBIN/\$b"
+            fi
+        done
+        exit 1 ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod 0755 "$STAGED/xpfd"
+
+    "$ROOT/postinst" configure "" 2> "$ROOT/stderr.txt"
+
+    [ -L "$SBIN/xpfd" ] && [ "$(readlink "$SBIN/xpfd")" = "$ROOT/opt/tools/xpfd" ] || {
+        echo "FAIL: foreign xpfd symlink was overwritten on step-5 seed failure (got $(readlink "$SBIN/xpfd" 2>/dev/null || echo missing))"; exit 1; }
+    [ -L "$SBIN/cli" ] && [ "$(readlink "$SBIN/cli")" = "$ROOT/opt/tools/dangling-cli" ] || {
+        echo "FAIL: dangling foreign cli symlink was overwritten on step-5 seed failure (got $(readlink "$SBIN/cli" 2>/dev/null || echo missing))"; exit 1; }
+    for b in $BINS; do
+        case "$b" in xpfd|cli) continue ;; esac
+        [ -L "$SBIN/$b" ] || { echo "FAIL: xpf-owned $b link absent after step-5 seed failure"; exit 1; }
+        [ "$(readlink "$SBIN/$b")" = "$STAGED/$b" ] || {
+            echo "FAIL: xpf-owned $b link stayed at $(readlink "$SBIN/$b") instead of falling back to $STAGED/$b"; exit 1; }
+    done
+    for b in xpfd cli; do
+        [ ! -e "$SBIN/$b.xpf-saved" ] && [ ! -L "$SBIN/$b.xpf-saved" ] || {
+            echo "FAIL: foreign $b symlink was needlessly moved aside on step-5 seed failure"; exit 1; }
+    done
+}
+
+# #19535 control: on seed failure, a pre-existing regular file is still saved
+# to .xpf-saved and linked to staged, while pre-existing xpf-owned links
+# (both $STAGED/<bin> and versions/current/<bin>) and absent names all fall
+# back direct-to-staged without spurious foreign-symlink warnings.
+scenario_first_install_seed_failure_regular_file_and_own_links_control() {
+    mkdir -p "$STAGED" "$SBIN"
+    for b in $BINS; do
+        printf 'staged-%s\n' "$b" > "$STAGED/$b"
+        chmod 0755 "$STAGED/$b"
+    done
+    cat > "$STAGED/xpfd" <<'EOF'
+#!/bin/sh
+case "$1" in
+    seed-runtime) exit 1 ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod 0755 "$STAGED/xpfd"
+    printf 'operator-regular\n' > "$SBIN/cli"
+    chmod 0600 "$SBIN/cli"
+    ln -s "$STAGED/xpfd" "$SBIN/xpfd"
+    ln -s "$CURRENT/xpf-userspace-dp" "$SBIN/xpf-userspace-dp"
+
+    "$ROOT/postinst" configure "" 2> "$ROOT/stderr.txt"
+
+    [ ! -L "$SBIN/cli.xpf-saved" ] && [ -f "$SBIN/cli.xpf-saved" ] || {
+        echo "FAIL: foreign regular cli was not preserved at cli.xpf-saved on seed failure"; exit 1; }
+    [ "$(cat "$SBIN/cli.xpf-saved")" = "operator-regular" ] || {
+        echo "FAIL: preserved cli.xpf-saved content changed on seed failure"; exit 1; }
+    for b in $BINS; do
+        [ -L "$SBIN/$b" ] || { echo "FAIL: control $b link absent after seed failure"; exit 1; }
+        [ "$(readlink "$SBIN/$b")" = "$STAGED/$b" ] || {
+            echo "FAIL: control $b did not fall back to $STAGED/$b (got $(readlink "$SBIN/$b"))"; exit 1; }
+    done
+    for b in $BINS; do
+        [ "$b" = cli ] && continue
+        [ ! -e "$SBIN/$b.xpf-saved" ] && [ ! -L "$SBIN/$b.xpf-saved" ] || {
+            echo "FAIL: control $b unexpectedly created $b.xpf-saved"; exit 1; }
+    done
+    if grep -q 'preserving existing symlink' "$ROOT/stderr.txt"; then
+        echo "FAIL: own staged/current symlinks triggered a false foreign-symlink warning"; exit 1
+    fi
+}
+
 
 # === #2000 CORE: an absent sbin link is recovered THROUGH versions/current ===
 # Delete ONE sbin link, run the upgrade-configure branch, assert the repaired
@@ -1601,6 +1745,9 @@ run_scenario first_install_preserves_foreign_directory
 run_scenario first_install_refuses_when_saved_name_taken
 run_scenario first_install_recreates_own_staged_symlink
 run_scenario first_install_seed_failure_no_foreign_still_falls_back
+run_scenario first_install_seed_failure_preserves_foreign_symlinks
+run_scenario first_install_seed_step5_failure_repoints_current_and_preserves_foreign
+run_scenario first_install_seed_failure_regular_file_and_own_links_control
 run_scenario first_install_starts_barrier_without_daemon
 run_scenario first_install_injects_barrier_with_active_unhanded_daemon
 run_scenario first_install_skips_barrier_when_table_live

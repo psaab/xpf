@@ -506,10 +506,11 @@ exist.
   the managed sbin names survives first install (#15240): a pre-existing
   non-symlink is moved aside to `<path>.xpf-saved` with a warning (the
   postinst refuses rather than overwrite either file if that name is
-  taken), a symlink pointing anywhere other than our staged path is left
-  untouched, and `seed-runtime` likewise skips sbin entries that are not
-  its own staged/current links. Package removal deletes only links the
-  package owns, so preserved operator files are never lost.
+  taken), a symlink pointing anywhere other than our staged or
+  `versions/current` path is left untouched, and both `seed-runtime` and
+  the seed-failure fallback loop (#19535) likewise skip sbin entries that
+  are not our own staged/current links. Package removal deletes only links
+  the package owns, so preserved operator files are never lost.
 - **B — legacy-migration snapshot (`debian/xpf.preinst`, self-contained
   shell).** A host installed BEFORE this layout has sbin → `staged/` and no
   `versions/current`. On its next upgrade the preinst — running BEFORE

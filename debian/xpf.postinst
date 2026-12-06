@@ -190,7 +190,7 @@ clear_upgrade_failure() {
     fi
 }
 
-# #15240: preserve foreign content at the managed sbin names on first
+# #15240/#19535: preserve foreign content at the managed sbin names on first
 # install. $SBIN is admin-owned (/usr/local/sbin): a regular file, a
 # foreign symlink, or a directory at a managed name predates this package
 # and must survive install AND removal — the postrm removes only links
@@ -201,20 +201,28 @@ clear_upgrade_failure() {
 # or directory) is first moved aside to <path>.xpf-saved (never
 # overwritten; if that name is also taken the install aborts under set -e
 # rather than destroy anything), and a symlink pointing anywhere other
-# than our staged path is left untouched and never repointed. A symlink
-# already pointing at $STAGED/<bin> is our own prior attempt (postinst
+# than our staged or versions/current path is left untouched and never
+# repointed. A symlink already pointing at $STAGED/<bin> or
+# $XPF_VERSIONS_DIR/current/<bin> is our own prior attempt (postinst
 # retry after a partial first install) and is re-created idempotently.
-# Symlinks owned by us are replaced by seed-runtime / the fallback loop
-# exactly as before.
+# Both seed-runtime (seed.go step 4) and the seed-failure fallback loop
+# enforce the same ownership check so foreign symlinks survive seed
+# failure too.
+sbin_link_is_owned() {
+    [ -L "$SBIN/$1" ] || return 1
+    _own_existing=$(readlink "$SBIN/$1" 2>/dev/null || true)
+    [ "$_own_existing" = "$STAGED/$1" ] || [ "$_own_existing" = "$XPF_VERSIONS_DIR/current/$1" ]
+}
+
 establish_sbin_link() {
     _b="$1"
     _link="$SBIN/$_b"
     _target="$STAGED/$_b"
     if [ -L "$_link" ]; then
-        _existing=$(readlink "$_link" 2>/dev/null || true)
-        if [ "$_existing" = "$_target" ]; then
+        if sbin_link_is_owned "$_b"; then
             : # our own link from a prior attempt; recreated below
         else
+            _existing=$(readlink "$_link" 2>/dev/null || true)
             echo "xpf: preserving existing symlink $_link -> $_existing" \
                  "(not an xpf-managed target); not replacing it" >&2
             return 0
@@ -271,13 +279,23 @@ case "$1" in
                      "direct-staged sbin links (next upgrade will migrate)" >&2
                 mkdir -p "$SBIN"
                 for b in $BINS; do
-                    # ln -sfnT replaces a pre-existing symlink atomically and
-                    # FAILS (under set -e) rather than nesting a symlink
-                    # INSIDE a real directory at the link path. Foreign
-                    # content was already moved aside or left untouched by
-                    # establish_sbin_link above (#15240), so this loop only
-                    # re-creates links it established.
-                    ln -sfnT "$STAGED/$b" "$SBIN/$b"
+                    # #15240/#19535: preserve any foreign entry (symlink or
+                    # non-symlink) left untouched by establish_sbin_link above
+                    # or created concurrently. Only absent names and xpf-owned
+                    # symlinks (pointing at $STAGED/$b or through
+                    # $XPF_VERSIONS_DIR/current/$b if seed-runtime failed after
+                    # step 4) are repointed direct to staged.
+                    if [ ! -e "$SBIN/$b" ] && [ ! -L "$SBIN/$b" ]; then
+                        ln -sfnT "$STAGED/$b" "$SBIN/$b"
+                    elif sbin_link_is_owned "$b"; then
+                        # ln -sfnT replaces a pre-existing symlink atomically
+                        # and FAILS (under set -e) rather than nesting a
+                        # symlink INSIDE a real directory at the link path.
+                        ln -sfnT "$STAGED/$b" "$SBIN/$b"
+                    else
+                        echo "xpf: preserving existing $SBIN/$b" \
+                             "(not an xpf-managed target); not replacing it on seed fallback" >&2
+                    fi
                 done
             fi
             # === #10751 fresh-install barrier (fail-closed until first apply) ===

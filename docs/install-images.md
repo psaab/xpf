@@ -132,10 +132,11 @@ Pipeline (offline — the image is never booted to provision it):
      daemon. `versions/` is maintainer-script-managed runtime state, never
      in dpkg's file list, so dpkg only ever writes `staged/`.
    - **Direct-staged fallback** — if `seed-runtime` FAILS, `postinst`
-     prints a warning and points the sbin symlinks straight at
-     `staged/*` so the daemon still launches (degraded: the next upgrade
-     takes the legacy-migration `preinst` path). This is the ONLY case
-     where the live symlinks point into the staging path.
+     prints a warning and points the absent and xpf-owned sbin symlinks
+     straight at `staged/*` (preserving foreign sbin entries, #15240/#19535)
+     so the daemon still launches (degraded: the next upgrade takes the
+     legacy-migration `preinst` path). This is the ONLY case where the live
+     symlinks point into the staging path.
    - **Clustered upgrade (stage-only)** — on an upgrade where
      `/etc/xpf/node-id` is present, `postinst` STAGES only and does NOT
      cut. A clustered node is cut solely by `xpfd upgrade --rolling`,
