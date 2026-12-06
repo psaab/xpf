@@ -63,7 +63,7 @@ func ValidateRIPAuthKeyLength(raw string) error {
 			"frr-reload and RIP never comes up — shorten the key to at most %d characters (#15013)",
 			n, MaxRIPAuthKeyLen, MaxRIPAuthKeyLen)
 	}
-	return nil
+	return validateFRRAuthKeyNotIPv619496("RIP authentication-key", raw)
 }
 
 // validateRIPAuthKeyLengthStrict rejects a compiled RIP key longer

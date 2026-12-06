@@ -1930,6 +1930,24 @@ R22 #5).
   is NOT covered by this gate** (it is cosmetic, not a security secret, and
   historically multi-word); it remains control-char-sanitized only — a
   follow-up if FRR's `description` token ever needs the same treatment.
+- **Auth secrets that parse as IPv6 literals or prefixes are rejected at
+  commit and withheld fail-closed at render (#19496).** FRR's
+  `/usr/lib/frr/frr-reload.py` passes every `:`-bearing line (excluding only
+  `evpn mh es` and `ipv6 add`) through `get_normalized_ipv6_line()`, which
+  splits on spaces and rewrites any `:`-bearing word parsed by Python's
+  `ipaddress.ip_network(word, strict=False)` (when `/` is present) or
+  `ipaddress.IPv6Address(word)` (lowercasing, zero-compressing, stripping
+  leading zeros in prefix lengths, and zero-masking host bits) before sending
+  the diff to `vtysh` while `/etc/frr/frr.conf` retains the verbatim key.
+  `config.FRRReloadParsesAsIPv6` (`pkg/config/frr_auth_ipv6_19496.go`) is the
+  SSOT predicate enforced across the routing auth schema leaf validators
+  (BGP, OSPF MD5/simple, IS-IS, RIP), `validateFRRAuthValuesStrict` (strict
+  reject; lenient load warns under `opts.lenientFRRAuthValues` so `#1960`
+  persisted configs still boot), and `pkg/frr`'s `authTokenOrOmit` belt
+  (triggering `#14977`/`#14388` fail-closed withholding on the enclosing
+  BGP neighbor, OSPF interface/MD5 key, IS-IS stanza/interface, or RIP
+  enrollment). Non-IPv6 colon-bearing secrets (e.g. `my:secret:key`) are
+  unaffected by `frr-reload.py` and remain accepted.
 - **Community members and as-path regexes get the render-side sanitize belt
   (#4097).** `generatePolicyOptions` renders a `policy-options community
   <name> members <value>` member as `bgp community-list <kind> <name> permit

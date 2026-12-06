@@ -61,6 +61,14 @@ import (
 // are plaintext even when they begin `$9$`; a retained tolerant blob
 // is marked undecodable and omitted. Only a directly constructed,
 // unprocessed renderer input takes the belt's decode fallback.
+//
+// #19496 extends the same belt to secrets that FRR's frr-reload.py
+// get_normalized_ipv6_line() parses as an IPv6Address or non-strict
+// ip_network (config.FRRReloadParsesAsIPv6), which frr-reload.py would
+// silently lowercase, zero-compress, or host-mask before sending to
+// vtysh while frr.conf keeps the verbatim key. Omitting the token via
+// authTokenOrOmit triggers the existing #14977/#14388 fail-closed
+// withholding at every BGP/OSPF/IS-IS/RIP caller.
 
 // frrAuthTokenUnsafe reports whether s cannot be emitted as a single vtysh
 // token. It delegates to config.FRRSingleToken (#17035, R4-Q42-06): the
@@ -126,14 +134,23 @@ func authTokenOrOmit(kind string, s *config.Secret) (string, bool) {
 			"secret_len", secretLen)
 		return "", false
 	}
-	if !frrAuthTokenUnsafe(resolved) {
-		return sanitizeFRRValue(resolved), true
+	if frrAuthTokenUnsafe(resolved) {
+		slog.Warn("frr: OMITTING a routing authentication line whose secret is not a "+
+			"single vtysh token (#9050) — the adjacency will not authenticate; "+
+			"re-set the key without whitespace",
+			"protocol", kind,
+			"secret_len", len(resolved),
+			"has_space", strings.ContainsAny(resolved, " \t"))
+		return "", false
 	}
-	slog.Warn("frr: OMITTING a routing authentication line whose secret is not a "+
-		"single vtysh token (#9050) — the adjacency will not authenticate; "+
-		"re-set the key without whitespace",
-		"protocol", kind,
-		"secret_len", len(resolved),
-		"has_space", strings.ContainsAny(resolved, " \t"))
-	return "", false
+	if config.FRRReloadParsesAsIPv6(resolved) {
+		slog.Warn("frr: OMITTING a routing authentication line whose secret parses as "+
+			"an IPv6 address or prefix (#19496) — frr-reload.py rewrites IPv6-parsable "+
+			"tokens before sending them to vtysh; re-set the key so it does not parse "+
+			"as an IPv6 literal",
+			"protocol", kind,
+			"secret_len", len(resolved))
+		return "", false
+	}
+	return sanitizeFRRValue(resolved), true
 }

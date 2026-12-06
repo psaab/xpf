@@ -531,7 +531,8 @@ func frrTokenUnsafeIndex(s string) int {
 }
 
 // validateFRRAuthValuesStrict hard-rejects a dynamic-routing authentication
-// secret that cannot be rendered as a single FRR/vtysh token (#2889):
+// secret that cannot be rendered verbatim through FRR/vtysh and
+// frr-reload.py (#2889, #19496):
 //
 //   - a BGP neighbor TCP-MD5 password (`neighbor <addr> password ...`)
 //   - an OSPF interface authentication key (`ip ospf message-digest-key`
@@ -551,12 +552,20 @@ func frrTokenUnsafeIndex(s string) int {
 // only widen the split. Quoting is not an option here, so the safe contract
 // is to reject the value at commit, naming the field.
 //
+// #19496: FRR's frr-reload.py additionally passes every ":"-bearing line
+// through get_normalized_ipv6_line(), rewriting any word that parses as an
+// IPv6Address or non-strict ip_network (lowercasing, zero-compressing,
+// masking host bits) before sending to vtysh, while frr.conf retains the
+// original value. Reject IPv6-parsable secrets here too (using the same
+// FRRReloadParsesAsIPv6 SSOT predicate shared with the schema validators and
+// pkg/frr's fail-closed authTokenOrOmit render belt).
+//
 // On the tolerant load / peer-sync paths the call site downgrades this to a
 // warning (opts.lenientFRRAuthValues) so an already-persisted or peer-synced
 // config carrying such a value still BOOTS (#1960 fail-closed-on-load
-// class); the render path strips control chars and the offending line stays
-// inert / single-line. Commit / commit-check stay strict. Mirrors
-// validateRoutingExportReferencesStrict.
+// class); the render path withholds unrenderable secrets fail-closed
+// (authTokenOrOmit, #9050/#14977). Commit / commit-check stay strict.
+// Mirrors validateRoutingExportReferencesStrict.
 func validateFRRAuthValuesStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil
@@ -568,13 +577,26 @@ func validateFRRAuthValuesStrict(cfg *Config) error {
 		"the whitespace/control characters from the value"
 
 	checkKey := func(scope, field string, s Secret) error {
-		if s.Reveal() == "" {
+		raw := s.Reveal()
+		if raw == "" {
 			return nil
 		}
-		if i := frrTokenUnsafeIndex(s.Reveal()); i >= 0 {
+		val := raw
+		if s.Provenance() == Junos9Unprocessed {
+			if decoded, err := DecodeJunos9Secret(raw); err == nil {
+				val = decoded
+			}
+		}
+		if i := frrTokenUnsafeIndex(val); i >= 0 {
 			return fmt.Errorf("%s%s contains whitespace or a control "+
 				"character (at byte offset %d) that cannot be represented "+
 				"in FRR config — %s", scope, field, i, why)
+		}
+		if s.Provenance() != Junos9Undecodable && FRRReloadParsesAsIPv6(val) {
+			return fmt.Errorf("%s%s parses as an IPv6 address or prefix, which "+
+				"FRR's frr-reload.py rewrites (lowercasing, zero-compressing, or "+
+				"masking host bits) before sending to vtysh — choose a key that "+
+				"does not parse as an IPv6 literal (#19496)", scope, field)
 		}
 		return nil
 	}

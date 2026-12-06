@@ -101,7 +101,7 @@ func ValidateBGPAuthKeyLength(raw string) error {
 			"TCP-MD5 and failing every frr-reload — shorten the key to at most %d bytes (#19296)",
 			n, MaxBGPAuthKeyLen, MaxBGPAuthKeyLen)
 	}
-	return nil
+	return validateFRRAuthKeyNotIPv619496("BGP authentication-key", raw)
 }
 
 // ValidateISISAuthKeyLength is the setSchema typed-leaf validator for IS-IS
@@ -118,7 +118,7 @@ func ValidateISISAuthKeyLength(raw string) error {
 			"a longer key on every frr-reload — shorten the key to at most %d bytes (#19296)",
 			n, MaxISISAuthKeyLen, MaxISISAuthKeyLen)
 	}
-	return nil
+	return validateFRRAuthKeyNotIPv619496("IS-IS authentication-key", raw)
 }
 
 // validateBGPAuthKeyLengthStrict rejects any BGP authentication-key longer

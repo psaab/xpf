@@ -97,7 +97,7 @@ func ValidateOSPFMD5KeyLength(raw string) error {
 			"and re-adds it — shorten the key to at most %d bytes (#16628)",
 			n, MaxOSPFMD5KeyLen, MaxOSPFMD5KeyLen)
 	}
-	return nil
+	return validateFRRAuthKeyNotIPv619496("OSPF MD5 key", raw)
 }
 
 // ValidateOSPFSimplePasswordLength is the setSchema typed-leaf
@@ -118,7 +118,7 @@ func ValidateOSPFSimplePasswordLength(raw string) error {
 			"and re-adds it — shorten the password to at most %d bytes (#16628)",
 			n, MaxOSPFSimplePasswordLen, MaxOSPFSimplePasswordLen)
 	}
-	return nil
+	return validateFRRAuthKeyNotIPv619496("OSPF simple-password", raw)
 }
 
 // validateOSPFKeyLengthStrict rejects a compiled OSPF key longer than
