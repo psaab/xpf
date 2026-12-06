@@ -239,11 +239,30 @@ func resolveShowConfigurationWords(words []string) ([]string, bool) {
 	return words[2:], true
 }
 
-func (s *Server) completionValueProvider() config.ValueProvider {
+func (s *Server) activeValueProvider() config.ValueProvider {
 	if s == nil || s.store == nil {
 		return nil
 	}
-	return s.valueProvider
+	return func(hint config.ValueHint, path []string) []config.SchemaCompletion {
+		cfg := s.store.ActiveConfig()
+		if cfg == nil {
+			return nil
+		}
+		return config.ProvideValues(cfg, hint, path, false)
+	}
+}
+
+func (s *Server) sessionValueProvider(sessionID string, allowOwnerless bool) config.ValueProvider {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return func(hint config.ValueHint, path []string) []config.SchemaCompletion {
+		cfg, catalogueSuppressed := s.completionConfigForSession(sessionID, allowOwnerless)
+		if cfg == nil {
+			return nil
+		}
+		return config.ProvideValues(cfg, hint, path, catalogueSuppressed)
+	}
 }
 
 func (s *Server) completeOperationalPairs(words []string, partial string) []completionPair {
@@ -258,7 +277,7 @@ func (s *Server) completeOperationalPairsAuth(words []string, partial string, au
 		if !auth.showConfigPathAllowed(subPath) {
 			return nil
 		}
-		schemaCompletions := config.CompleteSetPathWithValues(subPath, auth.wrapProvider(s))
+		schemaCompletions := config.CompleteSetPathWithValues(subPath, auth.wrapProvider(s, false))
 		if schemaCompletions != nil {
 			var pairs []completionPair
 			for _, sc := range schemaCompletions {
@@ -314,7 +333,7 @@ func (s *Server) completeConfigPairsAuth(words []string, partial string, auth *c
 		if !auth.configPathAllowed(effective) {
 			return nil
 		}
-		schemaCompletions := config.CompleteSetPathWithValues(effective, auth.wrapProvider(s))
+		schemaCompletions := config.CompleteSetPathWithValues(effective, auth.wrapProvider(s, true))
 		if schemaCompletions == nil {
 			return nil
 		}
@@ -353,21 +372,27 @@ func (s *Server) completeConfigPairsAuth(words []string, partial string, auth *c
 	}
 }
 
-// completionConfig returns the config completion draws from and whether
-// the predefined catalogue is suppressed (#15272 B24-04, #5763): in
-// config mode a candidate compile cached by generation; otherwise (or
-// uncompilable candidate) the active config. Catalogue suppressed until
-// the first commit.
-func (s *Server) completionConfig() (*config.Config, bool) {
+// completionConfigForSession returns the config config-mode completion draws
+// from for sessionID and whether the predefined catalogue is suppressed
+// (#15272 B24-04, #5763, #19500): when sessionID owns the config lock (or
+// allowOwnerless is true for an ownerless legacy fixture), the generation-
+// cached candidate compile read atomically under the store read lock;
+// otherwise (foreign lock or uncompilable candidate) the active config.
+func (s *Server) completionConfigForSession(sessionID string, allowOwnerless bool) (*config.Config, bool) {
 	if s == nil || s.store == nil {
 		return nil, false
 	}
-	if s.store.InConfigMode() {
-		if cfg, ok := s.store.CandidateConfigForCompletion(); ok {
-			return cfg, !s.store.EverCommitted()
-		}
+	if cfg, suppressed, ok := s.store.CandidateConfigForCompletionAs(sessionID, allowOwnerless); ok {
+		return cfg, suppressed
 	}
 	return s.store.ActiveConfig(), false
+}
+
+// completionConfig returns the ownerless/direct completion snapshot kept for
+// direct valueProvider callers/tests (#15272 B24-04, #5763, #19500). It never
+// reads a candidate owned by a named session.
+func (s *Server) completionConfig() (*config.Config, bool) {
+	return s.completionConfigForSession("", true)
 }
 
 // valueProvider delegates to the shared config.ProvideValues (#16160).

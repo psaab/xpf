@@ -198,10 +198,16 @@ func (a completionAuthz) providerHintAllowed(hint config.ValueHint, path []strin
 	return true
 }
 
-// wrapValueProvider returns the provider completions may use: live
-// values only where providerHintAllowed permits.
-func (c *CLI) wrapValueProvider(a *completionAuthz) config.ValueProvider {
-	base := c.valueProvider
+// wrapValueProvider returns the provider completions may use: live values
+// only where providerHintAllowed permits. Operational completion
+// (`show configuration <path>`, including `run show configuration <path>`)
+// passes allowCandidate=false so it always reads ActiveConfig without
+// consulting or compiling any uncommitted candidate (#19500).
+func (c *CLI) wrapValueProvider(a *completionAuthz, allowCandidate bool) config.ValueProvider {
+	base := c.activeValueProvider
+	if allowCandidate {
+		base = c.valueProvider
+	}
 	if a.unrestricted {
 		return base
 	}
@@ -352,7 +358,9 @@ func (a completionAuthz) operationalLiveAllowed(words []string) bool {
 }
 
 // treeConfigFor returns the config the cmdtree walkers may draw dynamic
-// values from for words, or nil when live values are denied there.
+// values from for operational words (including `run ...` in config mode),
+// or nil when live values are denied there. Operational commands query
+// active runtime state, never an uncommitted candidate (#19500).
 func (c *CLI) treeConfigFor(a *completionAuthz, words []string) *config.Config {
 	if c == nil || c.store == nil {
 		return nil
@@ -360,11 +368,7 @@ func (c *CLI) treeConfigFor(a *completionAuthz, words []string) *config.Config {
 	if !a.operationalLiveAllowed(words) {
 		return nil
 	}
-	if !a.unrestricted {
-		return c.store.ActiveConfig()
-	}
-	cfg, _ := c.completionConfig()
-	return cfg
+	return c.store.ActiveConfig()
 }
 
 // --- shared candidate computation (TAB + `?`) --------------------------
@@ -409,7 +413,7 @@ func (c *CLI) completeOperationalGated(a *completionAuthz, words []string, parti
 		if !a.showConfigPathAllowed(subPath) {
 			return nil
 		}
-		schemaCompletions := config.CompleteSetPathWithValues(subPath, c.wrapValueProvider(a))
+		schemaCompletions := config.CompleteSetPathWithValues(subPath, c.wrapValueProvider(a, false))
 		if schemaCompletions != nil {
 			var candidates []completionCandidate
 			for _, sc := range schemaCompletions {
@@ -478,7 +482,7 @@ func (c *CLI) completeConfigWithDescAuth(a *completionAuthz, words []string, par
 		if !a.configPathAllowed(effective) {
 			return nil
 		}
-		schemaCompletions := config.CompleteSetPathWithValues(effective, c.wrapValueProvider(a))
+		schemaCompletions := config.CompleteSetPathWithValues(effective, c.wrapValueProvider(a, true))
 		if schemaCompletions == nil {
 			return nil
 		}

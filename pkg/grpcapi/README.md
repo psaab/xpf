@@ -21,6 +21,11 @@ tab completion. The wire schema is `proto/xpf/v1`.
   Refreshes `SO_BINDTODEVICE` on every listener attempt when the binding can
   converge while the comms epoch is retrying.
 - Tab completion: `Complete` RPC (`server_complete.go`), backed by `pkg/cmdtree`.
+  Operational completion (`ConfigMode=false`, including `show configuration <path>`,
+  and `run ...` inside config mode) draws live values strictly from `ActiveConfig`;
+  config-mode completion (`ConfigMode=true`) reads the uncommitted candidate only
+  when the caller holds `PermConfig` and `connSessionID(ctx)` owns the config lock
+  (`Store.CandidateConfigForCompletionAs`, #19500).
 
 ## Trust boundary (loopback-only, #5035 + per-principal, #5278)
 

@@ -88,6 +88,19 @@ exempt in `checkConfigModePerm` so a session whose class is downgraded
 mid-session (#16071) can still leave configuration mode; the unset-class
 legacy no-RBAC mode is unchanged.
 
+**Completion candidate isolation is per-session and mode-scoped (#19500).**
+Operational completion (`Complete{ConfigMode:false}` on gRPC, operational
+`show configuration <path>` and `run ...` on both gRPC and CLI) always draws
+reference values and command-tree dynamic values strictly from `ActiveConfig`,
+never consulting or compiling any uncommitted candidate. Config-mode
+completion (`Complete{ConfigMode:true}` / CLI config-mode verbs) draws from
+the uncommitted candidate only when the caller holds `PermConfig` AND its
+own session (`connSessionID(ctx)` on gRPC, `local-cli` on the in-process
+console) owns the configuration lock, checked atomically under the store
+read lock via `Store.CandidateConfigForCompletionAs`. A `PermView` caller or
+non-holding `PermConfig`/super-user session therefore never enumerates
+another session's uncommitted objects or triggers candidate compilation.
+
 `super-user` is the only class that holds the destructive **maintenance**
 permission (`PermMaint`), which it reaches through `PermAll`. `operator` has
 `control` (so it can run benign `request`/`test` commands) but **not**

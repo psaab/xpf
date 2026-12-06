@@ -326,24 +326,38 @@ func completePipeFilter(text string) (candidates []completionCandidate, handled 
 	return candidates, true
 }
 
-// completionConfig returns the config completion draws from and whether
-// the predefined catalogue is suppressed (#15272 B24-04, #5763): in
-// config mode a candidate compile cached by generation, so candidate-
-// created names are offered and candidate-deleted names are not;
-// otherwise (or when the candidate does not compile) the active config.
-// The catalogue stays suppressed until the first commit (#5763).
+// completionConfig returns the config config-mode completion draws from and
+// whether the predefined catalogue is suppressed (#15272 B24-04, #5763,
+// #19278, #19500): when this console holds PermConfig (or legacy no-RBAC)
+// and owns the local-cli lock (or an ownerless test fixture), the
+// generation-cached candidate compile read atomically under the store read
+// lock; otherwise (foreign lock, PermView-only, or uncompilable candidate)
+// the active config. The catalogue stays suppressed until the first commit.
 func (c *CLI) completionConfig() (*config.Config, bool) {
 	if c == nil || c.store == nil {
 		return nil, false
 	}
-	if c.inConfigModeForCompletion() && (c.UserClass() == "" || c.checkPermission([]string{"configure"}) == nil) {
-		if cfg, ok := c.store.CandidateConfigForCompletion(); ok {
+	if c.UserClass() == "" || c.checkPermission([]string{"configure"}) == nil {
+		if cfg, suppressed, ok := c.store.CandidateConfigForCompletionAs(localConfigSessionID, true); ok {
 			// #5763: the predefined catalogue is gated on a committed
 			// config, not on candidate presence.
-			return cfg, !c.store.EverCommitted()
+			return cfg, suppressed
 		}
 	}
 	return c.store.ActiveConfig(), false
+}
+
+// activeValueProvider draws reference values strictly from ActiveConfig
+// without consulting or compiling any uncommitted candidate (#19500).
+func (c *CLI) activeValueProvider(hint config.ValueHint, path []string) []config.SchemaCompletion {
+	if c == nil || c.store == nil {
+		return nil
+	}
+	cfg := c.store.ActiveConfig()
+	if cfg == nil {
+		return nil
+	}
+	return config.ProvideValues(cfg, hint, path, false)
 }
 
 // valueProvider delegates to the shared config.ProvideValues (#16160).

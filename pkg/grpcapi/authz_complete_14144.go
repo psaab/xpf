@@ -67,6 +67,7 @@ import (
 type completionAuth struct {
 	ctx            context.Context
 	unrestricted   bool // superuser, or a legacy direct (non-RPC) caller path
+	canConfigure   bool // principal holds PermConfig (or legacy direct caller)
 	identified     bool
 	hasClass       bool
 	cfg            *config.Config
@@ -83,12 +84,14 @@ type completionAuth struct {
 // no principal exists on that path, and the pre-#14144 behaviour (schema plus
 // live values from the store) is preserved there. The RPC handler never uses
 // it — it resolves completionAuthFor from the admitted principal.
-func legacyCompletionAuth() completionAuth { return completionAuth{unrestricted: true} }
+func legacyCompletionAuth() completionAuth {
+	return completionAuth{unrestricted: true, canConfigure: true}
+}
 
 func (s *Server) completionAuthFor(ctx context.Context) completionAuth {
 	p, identified := s.completionPrincipal(ctx)
 	if identified && p.Superuser {
-		return completionAuth{unrestricted: true, identified: true}
+		return completionAuth{ctx: ctx, unrestricted: true, canConfigure: true, identified: true}
 	}
 	a := completionAuth{ctx: ctx, identified: identified, hasClass: p.Class != ""}
 	if !identified || p.Class == "" {
@@ -102,6 +105,7 @@ func (s *Server) completionAuthFor(ctx context.Context) completionAuth {
 		a.opErr = true
 		return a
 	}
+	a.canConfigure = authz.Authorize(cfg, p, config.PermConfig) == nil
 	if rules, ok, err := config.ConfigurationLoginRegexesFor(cfg, p.Class); err != nil {
 		a.confErr = true
 	} else {
@@ -208,11 +212,32 @@ func (a completionAuth) providerHintAllowed(hint config.ValueHint, path []string
 	return true
 }
 
+func (a completionAuth) sessionID() string {
+	if a.ctx == nil {
+		return ""
+	}
+	return connSessionID(a.ctx)
+}
+
 // wrapProvider returns the value provider Complete may use: live values only
-// where providerPathAllowed permits, schema placeholders otherwise (the
+// where providerHintAllowed permits, schema placeholders otherwise (the
 // provider returning nil leaves placeholders/keywords intact).
-func (a completionAuth) wrapProvider(s *Server) config.ValueProvider {
-	base := s.completionValueProvider()
+//
+// allowCandidate gates access to an uncommitted candidate (#19500):
+// operational completion (ConfigMode=false, e.g. `show configuration <path>`)
+// MUST pass false so PermView and operational callers always draw from
+// ActiveConfig without consulting or compiling any uncommitted candidate.
+// Config-mode completion (ConfigMode=true) passes true, which still requires
+// PermConfig (`a.canConfigure`) and session-lock ownership via
+// CandidateConfigForCompletionAs.
+func (a completionAuth) wrapProvider(s *Server, allowCandidate bool) config.ValueProvider {
+	var base config.ValueProvider
+	if allowCandidate && a.canConfigure {
+		sid := a.sessionID()
+		base = s.sessionValueProvider(sid, sid == "")
+	} else {
+		base = s.activeValueProvider()
+	}
 	if a.unrestricted {
 		return base
 	}
@@ -384,7 +409,9 @@ func (a completionAuth) operationalAllowed(words []string) bool {
 }
 
 // treeConfig returns the config the cmdtree walkers may draw dynamic values
-// from for words, or nil when live values are denied there.
+// from for operational words (including `run ...` in config mode), or nil
+// when live values are denied there. Operational commands query active
+// runtime state, never another session's uncommitted candidate (#19500).
 func (a completionAuth) treeConfig(s *Server, words []string) *config.Config {
 	if s == nil || s.store == nil {
 		return nil
@@ -392,9 +419,5 @@ func (a completionAuth) treeConfig(s *Server, words []string) *config.Config {
 	if !a.operationalAllowed(words) {
 		return nil
 	}
-	if !a.unrestricted {
-		return s.store.ActiveConfig()
-	}
-	cfg, _ := s.completionConfig()
-	return cfg
+	return s.store.ActiveConfig()
 }

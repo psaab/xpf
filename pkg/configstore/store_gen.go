@@ -265,6 +265,55 @@ func (s *Store) CandidateConfigForCompletion() (*config.Config, bool) {
 	if s.candidate == nil || !s.configDir {
 		return nil, false
 	}
+	return s.candidateConfigForCompletionLocked()
+}
+
+// CandidateConfigForCompletionAs returns the compiled candidate config and
+// whether the predefined catalogue stays suppressed (!everCommitted, #5763)
+// for sessionID under a single read lock (#19500).
+//
+// It returns (nil, false, false) — without acquiring completionMu or compiling
+// s.candidate — whenever:
+//   - configuration mode is inactive or candidate is nil;
+//   - a named session holds the lock and differs from sessionID (including
+//     empty sessionID);
+//   - the lock is ownerless (holder == "") and either !allowOwnerless or
+//     sessionID was previously reclaimed (#9632/#14990);
+//   - the candidate fails to compile.
+//
+// Checking holder ownership, compiling/reading the generation cache, and
+// reading everCommitted under the same RLock eliminates both cross-session
+// candidate disclosure (including TOCTOU handoffs) and RLock compile
+// contention from non-owning or PermView callers.
+func (s *Store) CandidateConfigForCompletionAs(sessionID string, allowOwnerless bool) (*config.Config, bool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.candidate == nil || !s.configDir {
+		return nil, false, false
+	}
+	holder := s.effectiveHolderLocked()
+	if holder != "" {
+		if sessionID == "" || holder != sessionID {
+			return nil, false, false
+		}
+	} else {
+		if !allowOwnerless {
+			return nil, false, false
+		}
+		if sessionID != "" {
+			if _, reclaimed := s.reclaimedHolders[sessionID]; reclaimed {
+				return nil, false, false
+			}
+		}
+	}
+	compiled, ok := s.candidateConfigForCompletionLocked()
+	if !ok {
+		return nil, false, false
+	}
+	return compiled, !s.everCommitted, true
+}
+
+func (s *Store) candidateConfigForCompletionLocked() (*config.Config, bool) {
 	gen := s.candidateGen
 	s.completionMu.Lock()
 	if s.completionCacheGen == gen && s.completionCacheOK {
